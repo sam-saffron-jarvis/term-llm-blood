@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database upgrades](B8b.md), [Zen](B8c.md) and [OpenCode effort routing](B8g.md) verified; SDK still required |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Databases](B8b.md), [Zen](B8c.md), [OpenCode](B8g.md) and [delegated Grok](B8h.md) verified for documented cases; SDK still required |
 
 ## Acceptance
 
@@ -183,3 +183,11 @@ All four unpinned `-high` requests failed before HTTP on standalone B8f and comp
 For unadvertised suffixes Go can guess Chat Completions. This implementation refuses that route change. Tests checked both selector and base permissions, 84 reserved-family controls, four tool continuations and Web startup policy.
 
 Final verification: 1,380 native tests, 1,048 executable scripts, Go controls and independent review passed.
+
+## B8h · Stream Grok Responses through a scoped proxy
+
+Pinned Go and standalone Blood discovered the Grok profile, used the dynamically advertised mount and streamed the final answer. B8g without its SDK stopped before HTTP. The positive comparison also exercised an approved file read, its exact paired result, opaque reasoning data and the 64,000-token output clamp.
+
+The follow-up stays on its original binding. Fresh turns rediscover the route. Failed or incomplete streams do not dispatch new tools or retry through a different transport. Direct login, effort selection and unported options still need the adapter at this checkpoint.
+
+Final verification: 1,382 native tests, 1,051 executable scripts, Go controls and independent review passed.

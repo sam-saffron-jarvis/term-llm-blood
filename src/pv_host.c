@@ -16,6 +16,7 @@ static json_t *review_snapshot;
 #include <fcntl.h>
 
 extern void gpt_reset(void);
+extern int b8h_grok_calls_pending(void);
 extern size_t gpt_drain(const char *, size_t, unsigned, uint8_t *, size_t);
 extern void gpt_start_provider(const char *);
 enum OcProtocol { OC_CHAT, OC_RESPONSES, OC_MESSAGES, OC_GEMINI };
@@ -42,11 +43,14 @@ static struct ProviderState {
         size_t signature_bytes, call_serial;
         uint64_t deadline;
     } oc;
+    json_t *grok_items, *grok_pairs;
+    size_t grok_bytes;
+    char grok_launch[257], grok_mount[513], grok_session[33];
     struct {
         char root[2048], token[8192], model[257];
         uint64_t deadline;
         int phase;
-    } delegated;
+    } delegated, grok_replay;
     CURL *easy; CURLM *multi; struct curl_slist *headers;
     char *bytes; size_t length, capacity;
     const char *sdk_bytes; size_t sdk_length;
@@ -55,6 +59,7 @@ static const char *field(json_t *obj,const char *key) {
     json_t *v=json_object_get(obj,key);const char *s=json_string_value(v);
     return s && strlen(s)==json_string_length(v) ? s : "";
 }
+#include "b8h_replay.inc"
 static size_t reply(uint8_t *out, size_t cap, int ok, const char *s) {
     if(!s || !cap || strlen(s)>=cap)return 0;
     size_t n=strlen(s);out[0]=ok?'+':'-';memcpy(out+1,s,n);return n+1;
@@ -85,6 +90,8 @@ void pv_cancel(void) {
     if(pv.acy_live){a35_stop();pv.acy_live=0;}
     if(pv.agy_delegated && pv.bytes)explicit_bzero(pv.bytes,pv.length);
     if(pv.running && pv.sdk)pv_sdk_stop();
+    json_decref(pv.grok_items);pv.grok_items=NULL;
+    if(!pv.grok_replay.phase)b8h_drop_items();
     if(pv.delegated.phase){explicit_bzero(&pv.delegated,sizeof pv.delegated);pv.sdk=1;}
     if(pv.oc.active){
         if(pv.oc.scoped_stage){
@@ -102,7 +109,7 @@ void pv_cancel(void) {
     close_http();free(pv.bytes);pv.bytes=NULL;pv.capacity=pv.length=0;
     pv.sdk_bytes=NULL;pv.sdk_length=0;pv.running=0;
 }
-void pv_close(void){pv_cancel();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
+void pv_close(void){pv_cancel();b8h_drop_items();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
 
 // Web owns one immutable launch configuration, not a shared inference
 // session. Drop the previous selection, tokens, signatures and transfer
@@ -347,6 +354,9 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     if(!error){
         install_selection(&next);
         if(pv.oc.scoped_replay)b8f_forget_scope();
+        pv.grok_launch[0]=0;
+        if(!mode && !strcmp(name,"grok") && !strcmp(pv.spec->name,"grok") &&
+            ml<sizeof pv.grok_launch) memcpy(pv.grok_launch,id,ml+1);
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
         if(!mode && !strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go") &&
             ml<sizeof pv.oc.launch) memcpy(pv.oc.launch,id,ml+1);
@@ -375,7 +385,8 @@ static int http_start_impl(const char *url,const char *body,uint64_t ms,int publ
     if(!url || !ms || ms>86400000 || (public_metadata && (body || pv.headers || pv.easy || pv.multi)))return -1;
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
     const char *accept = !body ? "Accept: application/json" :
-        pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI) ?
+        (pv.delegated.phase && !strcmp(pv.name,"grok")) ||
+        (pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI)) ?
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
     if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
         add_header(accept) ||
@@ -478,6 +489,10 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     const char *data=pv.sdk?pv.sdk_bytes:pv.bytes;size_t n=pv.sdk?pv.sdk_length:pv.length;
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
+    // Only a fully received, decoded tool batch can continue a scoped turn.
+    if(pv.delegated.phase && pv.grok_mount[0] && !strcmp(pv.name,"grok") &&
+       status==200 && cap && result<=cap && b8h_grok_calls_pending())
+        pv.grok_replay=pv.delegated;
     if(pv.oc.live && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
         pv.oc.live_confirmed=1;
     return result;
@@ -831,5 +846,8 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
     return ok;
 }
 
+static void b8h_submitted(const uint8_t *mount, size_t n);
+static int b8h_principal(const uint8_t *mount, size_t n);
 #include "d33_transport.inc"
+#include "b8h_binding.inc"
 #include "a35_transport.inc"

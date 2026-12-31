@@ -8,6 +8,7 @@ static const char *text(json_t *obj, const char *key) {
 
 /* Only CLI request fields cross this boundary, never the config object. */
 extern json_t *d34_gwire(json_t *, json_t *, const char *);
+extern json_t *b8h_grok_request(json_t *);
 json_t *d33_body(const PvSpec *spec, json_t *entry, json_t *body, const char *thinking) {
     if (!spec || !json_is_object(body)) return NULL;
     size_t i,j;
@@ -23,6 +24,7 @@ json_t *d33_body(const PvSpec *spec, json_t *entry, json_t *body, const char *th
     }
     if (!strcmp(spec->wire,"anthropic")) return pv_anthropic_request(body,entry);
     if (!strcmp(spec->wire,"gemini")) return d34_gwire(body,entry,thinking);
+    if (!strcmp(spec->name,"grok")) return b8h_grok_request(body);
     if (!strcmp(spec->wire,"responses")) return pv_responses_request(body,entry);
     if (strcmp(spec->wire,"chat") && strcmp(spec->name,"zen")) return NULL;
     static const char *keys[]={"model","messages","tools","tool_choice","temperature","top_p","stop","reasoning_effort","max_tokens","response_format","parallel_tool_calls",NULL};

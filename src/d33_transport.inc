@@ -6,9 +6,12 @@ extern int d33_headers(const char *, const char *, int, struct curl_slist **);
 extern json_t *d33_body(const PvSpec *, json_t *, json_t *, const char *);
 extern int d34_tag(char *, size_t, const char *);
 extern int d34_extra_headers(const char *, struct curl_slist **);
+extern int b8h_grok_headers(const json_t *, struct curl_slist **);
+extern int b8h_grok_config(json_t *, json_t *, const char *);
 
 enum { D33_DISCOVERY=1, D33_READY, D33_CATALOG, D33_STREAM };
-static int d33_http(int phase, const char *url, const char *wire) {
+static int d33_http_request(int phase, const char *url, const char *wire, const json_t *request) {
+    const int grok_stream = phase == D33_STREAM && !strcmp(pv.name,"grok");
     const int discovery = phase == D33_DISCOVERY;
     uint64_t now = oc_ms();
     if (!now || now >= pv.delegated.deadline) return 0;
@@ -16,10 +19,15 @@ static int d33_http(int phase, const char *url, const char *wire) {
     pv.delegated.phase = phase;
     if (d33_headers(pv.spec->name, pv.delegated.token, discovery, &pv.headers) ||
         (phase == D33_CATALOG && d34_extra_headers(pv.spec->name, &pv.headers)) ||
+        (grok_stream && b8h_grok_headers(request, &pv.headers)) ||
         http_start(url, wire, discovery && ms > 10000 ? 10000 : ms)) return 0;
     pv.running = 1;
-    if (wire) gpt_start_provider(!strcmp(pv.name,"zen") ? "chat" : pv.spec->wire);
+    if (wire) gpt_start_provider(grok_stream ? "grok-responses" : !strcmp(pv.name,"zen") ? "chat" : pv.spec->wire);
     return 1;
+}
+
+static int d33_http(int phase, const char *url, const char *wire) {
+    return d33_http_request(phase,url,wire,NULL);
 }
 
 // 3 is allowed only before doing I/O, never after a failed native attempt.
@@ -41,7 +49,10 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     if (!pv.sdk) return 3;
     if (ml && (json_is_true(json_object_get(pv.entry,"use_websocket")) || *field(pv.entry,"service_tier"))) return 3;
     // Catalog support does not authorize changing inference transports.
-    if (ml && (!strcmp(pv.name,"chatgpt") || !strcmp(pv.name,"copilot") || !strcmp(pv.name,"grok"))) return 3;
+    if (ml && (!strcmp(pv.name,"chatgpt") || !strcmp(pv.name,"copilot"))) return 3;
+    if (ml && !strcmp(pv.name,"grok") && (reviewing || pv.rebind || strcmp(pv.spec->name,"grok") ||
+        strlen(pv.grok_launch)!=ml || memcmp(model,pv.grok_launch,ml) ||
+        !b8h_grok_config(pv.root,pv.entry,pv.grok_launch))) return 3;
     // Keep Go's alias/effort resolver when a provider needs custom model metadata.
     json_t *models=json_object_get(pv.entry,"models"), *item;
     if (ml && models) {
@@ -111,14 +122,17 @@ uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,siz
     if (end<1 || !img_valid_root(url) || (size_t)end+sl>=sizeof url) return 0;
     memcpy(url+end,suffix,sl);url[end+sl]=0;
     if (!len) return d33_http(D33_CATALOG,url,NULL);
+    const int grok = !strcmp(pv.name,"grok");
+    if (grok && (sl != sizeof("/responses") - 1 || memcmp(suffix,"/responses",sl))) return 0;
     json_t *message=json_loadb((const char*)body,len,JSON_REJECT_DUPLICATES,NULL);
     const char *selected=pv.delegated.model;
     if (!strcmp(pv.name,"zen") && (!strcasecmp(selected,"bigpickle") || !strcasecmp(selected,"big_pickle"))) selected="big-pickle";
     json_t *data=message && !strcmp(field(message,"model"),selected)
         ? d33_body(pv.spec,pv.entry,message,settings) : NULL;
     json_decref(message);
-    char *encoded=data ? json_dumps(data,JSON_COMPACT) : NULL;
+    char *encoded=data && (!grok || !b8h_attach_items(data)) ? json_dumps(data,JSON_COMPACT) : NULL;
+    int ok=encoded && (!grok || (strlen(encoded)<=GPT_LIMIT && b8h_principal(mount,n))) && d33_http_request(D33_STREAM,url,encoded,data);
+    if (ok && grok) b8h_submitted(mount,n);
     json_decref(data);
-    int ok=encoded && d33_http(D33_STREAM,url,encoded);
     free(encoded);return ok;
 }

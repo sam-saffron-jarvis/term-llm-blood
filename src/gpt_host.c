@@ -2,9 +2,13 @@
 #include "lt.h"
 #include "b3_steer.h"
 #include "swarm_native.h"
-static const char *protocol;
 #include <stdlib.h>
 #include <string.h>
+
+static const char *protocol;
+static bool grok_stream, grok_refusal;
+extern int b8h_grok_event(json_t *);
+extern int b8h_grok_seal(json_t *);
 
 extern int gpt_final_text(Gpt *s,json_t *response);
 static Gpt stream;
@@ -12,16 +16,20 @@ static size_t consumed;
 static const char *failure;
 
 void gpt_reset(void) {
-    protocol=NULL;
+    protocol=NULL;grok_stream=grok_refusal=false;
     json_decref(stream.queue); json_decref(stream.calls);
     free(stream.pending); free(stream.event_data);
     memset(&stream,0,sizeof stream); consumed=0;failure=NULL;
 }
 void gpt_start_provider(const char *wire){
     gpt_reset();
-    stream.keep_streamed_arguments = !strcmp(wire, "opencode-responses");
+    grok_stream = !strcmp(wire, "grok-responses");
+    stream.keep_streamed_arguments = grok_stream || !strcmp(wire, "opencode-responses");
     protocol = stream.keep_streamed_arguments ? "responses" : wire;
     stream.queue=json_array();stream.calls=json_object();
+}
+int b8h_grok_calls_pending(void) {
+    return stream.completed && !stream.failed && json_object_size(stream.calls) != 0;
 }
 int gpt_uses_responses(void){return !protocol || !strcmp(protocol,"responses");}
 char *gpt_prepare(const uint8_t *body,size_t len) {
@@ -78,6 +86,10 @@ int gpt_event(Gpt *s,json_t *event) {
         s->error=gpt_failure(event);s->failed=true;return -1;
     }
     if(s->completed)return -1;
+    if (grok_stream) {
+        if (b8h_grok_event(event)) return -1;
+        if (gpt_refusal_event(event)) grok_refusal=true;
+    }
     if (s->scoped_worker && gpt_refusal_event(event)) s->worker_refusal = true;
     // A refusal supersedes tentative text and any collected calls. Do not
     // expose the provider's refusal body or dispatch a partial tool batch.
@@ -97,6 +109,10 @@ int gpt_event(Gpt *s,json_t *event) {
         }
         if(gpt_final_text(s,response))return -1;
         json_t *calls=gpt_calls(s,response); if(!calls)return -1;
+        if (grok_stream && json_array_size(calls) && (grok_refusal || b8h_grok_seal(calls))) {
+            json_decref(calls);
+            return -1;
+        }
         json_t *delta=json_object(),*usage=gpt_usage(response);
         bool tools=json_array_size(calls)>0;
         if(tools)json_object_set(delta,"tool_calls",calls);

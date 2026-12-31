@@ -611,3 +611,5 @@ int pv_d33_mode(json_t *root, const char *name) {
     if (!endpoint || ((named || !strcmp(name, "vllm")) && *skip_space(endpoint))) return -1;
     return 1;
 }
+
+#include "b8h_grok_route.inc"
