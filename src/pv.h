@@ -11,6 +11,7 @@ json_t *pv_yaml(const uint8_t *data,size_t n); // returns object, keys as Go con
 json_t *pv_index(json_t *root); // public object keyed by provider name={type,model,configured:bool,enabled:bool,wire,models:[string],allowed_models:[string]}, no secrets
 json_t *pv_entry(json_t *root,const char *name); // borrowed object or NULL
 int pv_uses_sdk(json_t *root,const char *name); // -1 invalid; 0 direct; 1 SDK for proxy-managed routes / special credentials
+const PvSpec *b8k_named_spec(json_t *root,const char *name); // eligible direct custom profile, not a model grant
 int b8d_oc_direct(json_t *root, json_t *entry); // custom-base classifier only
 size_t pv_go_space(const unsigned char *s); // byte width of a leading Go whitespace rune, or zero
 int b8f_oc_delegated(json_t *root, json_t *entry); // canonical scoped classifier only

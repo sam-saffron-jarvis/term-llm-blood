@@ -121,14 +121,22 @@ static void index_budgets(json_t *entry, json_t *block)
     else json_decref(limits);
 }
 
-static int index_add(json_t *index, const char *name, json_t *block, const PvSpec *spec)
+static int index_add(json_t *index, const char *name, json_t *block, const PvSpec *spec,
+                     const PvSpec *named_direct)
 {
     json_t *flag = json_object_get(block, "enabled");
     bool enabled = !flag || json_is_null(flag) || json_is_true(flag);
     json_t *raw_model = json_object_get(block, "model");
     const char *model = index_model(raw_model);
-    if (!model && !strcmp(name, "zen") && !strcmp(spec->name, "zen"))
+    if (!model && !strcmp(spec->name, "zen") && (!strcmp(name, "zen") || named_direct)) {
         model = b8c_zen_config_model(index_string(raw_model, INDEX_MODEL_MAX));
+        // A non-ID spelling cannot match a restricted named profile's exact list.
+        if (model && named_direct && json_array_size(json_object_get(block, "allowed_models")))
+            model = "";
+    }
+    // OpenCode Go requires a model. Its built-in YAML default belongs only
+    // to the canonical key; a named profile may still select one explicitly.
+    if (!model && named_direct && !strcmp(spec->name, "opencode-go")) model = "";
     if (!model) model = spec->model ? spec->model : "";
 
     json_t *models = index_models(json_object_get(block, "models"), false, &enabled);
@@ -143,6 +151,10 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
     json_decref(models);
     json_decref(allowed);
     if (!entry) return -1;
+    if (named_direct && json_object_set_new(entry, "b8k_direct_family", json_string(named_direct->name))) {
+        json_decref(entry);
+        return -1;
+    }
     if (block && strcmp(spec->wire, "chatgpt")) index_budgets(entry, block);
     return json_object_set_new(index, name, entry);
 }
@@ -159,7 +171,7 @@ json_t *pv_index(json_t *root)
         json_t *block = json_object_get(providers, builtin->name);
         if (block && !json_is_null(block) && !json_is_object(block)) continue;
         const PvSpec *spec = index_spec(block, builtin);
-        if (spec && index_add(index, builtin->name, block, spec)) goto fail;
+        if (spec && index_add(index, builtin->name, block, spec, NULL)) goto fail;
     }
 
     size_t scanned = 0, custom = 0;
@@ -173,7 +185,7 @@ json_t *pv_index(json_t *root)
         if (!json_is_object(block)) continue;
         const PvSpec *spec = index_spec(block, pv_spec(generic_type));
         if (!spec) continue;
-        if (index_add(index, name, block, spec)) goto fail;
+        if (index_add(index, name, block, spec, b8k_named_spec(root, name))) goto fail;
         ++custom;
     }
     // Metadata only: membership never grants permission or probes a service.

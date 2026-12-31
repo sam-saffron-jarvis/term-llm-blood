@@ -2,15 +2,15 @@ namespace harness
 
 priv const D34_ZBODY_INVALID: str = "invalid delegated Zen chat request"
 
-// Call only for selected Zen chat, before checking either model allowlist.
-priv fn d34_zbody(body: str) -> Result<str,str> {
+// Only named custom Zen opts into the Go opencompat effort parser.
+priv fn d34_zbody(body: str, named: bool = false) -> Result<str,str> {
     if body.len() > OC_REQUEST_MODEL_BODY_LIMIT { return .Err(D34_ZBODY_INVALID) }
     let (syntax_error, _) = b22_json_error(body)
     if !syntax_error.is_empty() { return .Err(D34_ZBODY_INVALID) }
-    d34_zbody_decode(body) catch { _ => .Err(D34_ZBODY_INVALID) }
+    d34_zbody_decode(body,named) catch { _ => .Err(D34_ZBODY_INVALID) }
 }
 
-priv fn d34_zbody_decode(body: str) -> Result<str,str> fails { std.json.Bad, std.Malformed } {
+priv fn d34_zbody_decode(body: str, named: bool) -> Result<str,str> fails { std.json.Bad, std.Malformed } {
     let docs = std.json.Cursor.new(body)
     let .Some(root) = docs.next_doc()? else { return .Err(D34_ZBODY_INVALID) }
     if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
@@ -18,12 +18,28 @@ priv fn d34_zbody_decode(body: str) -> Result<str,str> fails { std.json.Bad, std
     }
     let selected = root.field("model")?.as_str()?
     let model = d34_zen_model(selected)
+    let effort = ""
+    if named {
+        // Unlike OpenCode Go, ParseModelEffort is case-sensitive, excludes
+        // -none and has no availability lookup. Explicit effort wins.
+        for suffix in ["minimal", "medium", "xhigh", "high", "low", "max"] {
+            if model.ends_with("-${suffix}") {
+                model = model[..model.len() - suffix.len() - 1].clone()
+                effort = suffix.clone()
+                break
+            }
+        }
+    }
     if !pv_selector_valid_model(model) { return .Err(D34_ZBODY_INVALID) }
     if model == selected { return .Ok(body.clone()) }
 
     let out = "{"
     while (root.next_field()?) is .Some(field) {
         let key = field.key_str()?
+        if key == "reasoning_effort" && !effort.is_empty() {
+            if field.value.kind()? == .Null || b22_go_trim(field.value.as_str()?).is_empty() { continue }
+            effort = ""
+        }
         if out.len() > 1 { out.push(",") }
         out.push(std.json.encode(key))
         out.push(":")
@@ -34,6 +50,7 @@ priv fn d34_zbody_decode(body: str) -> Result<str,str> fails { std.json.Bad, std
             out.push(std.text.from_utf8_slice(field.value.raw()?)?)
         }
     }
+    if !effort.is_empty() { b09_push_member(mut out,"reasoning_effort",std.json.encode(effort)) }
     out.push("}")
     .Ok(out)
 }

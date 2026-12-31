@@ -222,8 +222,9 @@ static bool reviewing;
 // or live model listing may bind Zen to the existing Chat Completions wire.
 static PvSpec zen_chat;
 static int bind_direct_zen(void) {
-    if (reviewing || strcmp(pv.name, "zen") || strcmp(pv.spec->name, "zen") ||
-        !b8c_zen_direct(pv.root, pv.name)) return 0;
+    if (reviewing || !pv.spec || strcmp(pv.spec->name, "zen")) return 0;
+    if (!strcmp(pv.name, "zen") ? !b8c_zen_direct(pv.root, pv.name) :
+                                  b8k_named_spec(pv.root, pv.name) != pv.spec) return 0;
     zen_chat = *pv.spec;
     zen_chat.wire = "chat";
     pv.spec = &zen_chat;
@@ -361,6 +362,11 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     const char *error=prepare_selection(&next,path,n,name);
     if(!error && (!pv_valid_model(id) || !pv_allowed(next.entry,id)))error="model not permitted by provider policy";
     if(!error && mode)error=validate_rebind(&next,id);
+    const int foreground = !error && !mode && !reviewing && !lt_child_mode() &&
+        !sw_proc_workspace_root() && !b3_steer_attached();
+    const int named_oc = foreground && !strcmp(next.spec->name,"opencode-go") &&
+        b8k_named_spec(next.root,name)==next.spec;
+    if(named_oc && (pv.oc.active || pv.delegated.phase || pv.acy_live))error="provider route is busy";
     if(!error && mode){
         // Retire only foreground-owned state; the YAML objects and the
         // independent image/Guardian bindings survive the commit.
@@ -371,7 +377,12 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     }
     if(!error){
         install_selection(&next);
-        if(pv.oc.scoped_replay)b8f_forget_scope();
+        if(named_oc){
+            // A new alias launch must not inherit another key's transport,
+            // catalog resolution, credentials or opaque tool history.
+            oc_clear_signatures();
+            explicit_bzero(&pv.oc,sizeof pv.oc);
+        }else if(pv.oc.scoped_replay)b8f_forget_scope();
         pv.grok_launch[0]=0;
         if(!mode && !strcmp(name,"grok") && !strcmp(pv.spec->name,"grok") &&
             ml<sizeof pv.grok_launch) memcpy(pv.grok_launch,id,ml+1);
@@ -381,19 +392,20 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
         if(!mode && !strcmp(name,"copilot") && !strcmp(pv.spec->name,"copilot") &&
             ml<sizeof pv.copilot.launch) memcpy(pv.copilot.launch,id,ml+1);
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
-        if(!mode && !strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go") &&
+        if(!mode && (named_oc || (!strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go"))) &&
             ml<sizeof pv.oc.launch) memcpy(pv.oc.launch,id,ml+1);
-        if(!mode)bind_direct_zen();
+        if(!mode && (!strcmp(name,"zen") || (foreground && strcmp(id,"fast"))))bind_direct_zen();
     }
     json_decref(restored);
     // Signal the actual bound wire, not merely the requested provider name.
     // Web normalizes Zen aliases only for this direct wire.
-    return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":"ok"));
+    return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":named_oc?"O":"ok"));
 }
 #define B8D_CATALOG_LIMIT (4u * 1024u * 1024u)
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
-    size_t limit = pv.oc.live && pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
+    size_t limit = (pv.oc.live || (pv.oc.active && pv.oc.listing && strcmp(pv.name,"opencode-go"))) &&
+        pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
     if (pv.oc.scoped_stage == B8F_DISCOVERY || pv.copilot.stage == B8I_DISCOVERY) limit = 1024u * 1024u;
     if (pv.oc.scoped_stage == B8F_PUBLIC) limit = GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
@@ -524,7 +536,7 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
         pv.oc.live_confirmed=1;
     return result;
 }
-static int fetch_models(void){
+static uint64_t fetch_models(void){
     // OAuth and delegated listing must use exactly their bound SDK route.
     if(!strcmp(pv.spec->wire,"chatgpt"))pv.sdk=1;
     pv.running=1;
@@ -534,7 +546,7 @@ static int fetch_models(void){
         int rc=http_start(url,NULL,20000);free(url);if(rc)return 0;
     }
     uint64_t status;do {status=pv_step(0);}while(status==3);
-    return status==200;
+    return status;
 }
 static json_t *discover(json_t *info,int stale){
     if(stale || !pv.spec->list || strstr(pv.spec->name,"-bin")){
@@ -545,11 +557,13 @@ static json_t *discover(json_t *info,int stale){
         json_array_extend(ids,json_object_get(info,"allowed_models"));
         return ids;
     }
-    if(!fetch_models())return NULL;
+    if(fetch_models()!=200)return NULL;
     const char *p=pv.sdk?pv.sdk_bytes:pv.bytes;
     json_t *doc=json_loadb(p?p:"",pv.sdk?pv.sdk_length:pv.length,JSON_REJECT_DUPLICATES,NULL);
     json_t *ids=pv_models_decode(pv.spec->name,doc);json_decref(doc);return ids;
 }
+static int b8k_oc_list(void);
+
 uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t rlen,uint8_t *out,size_t cap){
     json_t *args=json_loadb((const char*)request,rlen,JSON_REJECT_DUPLICATES,NULL);
     json_t *index=pv.root?pv_index(pv.root):NULL;
@@ -571,18 +585,27 @@ uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t
         error="model discovery failed; check provider configuration or use --stale";
         json_t *info=json_object_get(index,name);
         if(!json_is_true(json_object_get(info,"enabled")))goto done;
-        if(!stale && bind_direct_zen()){
-            // Only a bounded successful response crosses into Blood for Zen
-            // decoding, allowlist intersection and ID-only formatting. Never
+        const PvSpec *named = !stale ? b8k_named_spec(pv.root, name) : NULL;
+        const int named_oc = named && !strcmp(named->name,"opencode-go");
+        if(named_oc || (!stale && bind_direct_zen())){
+            // Only bounded successful raw catalogs cross into Blood. Never
             // retry a transport or catalog error through the SDK.
-            if(fetch_models() && pv.length && pv.length<cap){
-                out[0]='Z';
+            uint64_t status=0;
+            if(!named_oc)status=fetch_models();
+            else if(b8k_oc_list()){do {status=pv_step(0);}while(status==3);}
+            if(status==200 && pv.length && pv.length<cap){
+                out[0]=named_oc?'O':'Z';
                 memcpy(out+1,pv.bytes,pv.length);
                 result=1+pv.length;
+            }else if(named && status>=100 && status!=200){
+                char msg[96];
+                snprintf(msg,sizeof msg,"model discovery failed (HTTP %u); not retried",(unsigned)status);
+                result=reply(out,cap,0,msg);
             }
             pv_cancel();
             goto done;
         }
+        if(named){pv_cancel();goto done;}
         json_t *ids=discover(info,stale);
         if(ids){
             json_t *filtered=json_array(),*id;size_t i;
@@ -752,7 +775,10 @@ static int oc_transfer(int discovery, const char *body) {
         snprintf(routing, sizeof routing, "session_id: %s", pv.oc.session);
         if (add_header(routing)) { free(direct); return 0; }
     }
-    int failed = (!discovery && (add_header("x-opencode-client: term-llm") || add_header(session))) ||
+    // Go's direct catalog GET carries client attribution but not a session ID.
+    const int named_catalog = !body && !pv.oc.delegated && strcmp(pv.name,"opencode-go");
+    int failed = (!discovery && (add_header("x-opencode-client: term-llm") ||
+                                 (!named_catalog && add_header(session)))) ||
                  http_start(direct ? direct : url, body, discovery && ms > 10000 ? 10000 : ms);
     free(direct);
     if (failed) return 0;
@@ -761,6 +787,8 @@ static int oc_transfer(int discovery, const char *body) {
     if (body) gpt_start_provider(responses ? "opencode-responses" : messages ? "opencode-messages" : wire);
     return 1;
 }
+#include "b8k_transport.inc"
+
 // 1 ready; 2 poll discovery first; 3 different provider type or SDK-only config.
 uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, size_t len,
                        uint64_t ms, uint64_t protocol, const uint8_t *model, size_t ml) {

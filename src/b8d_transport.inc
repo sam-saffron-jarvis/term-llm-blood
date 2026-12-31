@@ -7,9 +7,13 @@ uint64_t term_b8d_oc_catalog(const uint8_t *selected, size_t len, uint64_t ms) {
     uint64_t now = oc_ms();
     if (!now || !ms || ms > 86400000 || pv.running || pv.oc.active || pv.delegated.phase ||
         !len || len >= sizeof pv.oc.launch || memchr(selected, 0, len)) return 0;
-    if (!pv.spec || !pv.sdk || strcmp(pv.name, "opencode-go") || strcmp(pv.spec->name, "opencode-go") ||
-        reviewing || pv.rebind || lt_child_mode() != 0 || sw_proc_workspace_root() || b3_steer_attached() ||
-        strlen(pv.oc.launch) != len || memcmp(pv.oc.launch, selected, len) || !b8d_oc_direct(pv.root, pv.entry)) return 3;
+    const int named = strcmp(pv.name, "opencode-go") != 0;
+    if (!pv.spec || !pv.sdk || strcmp(pv.spec->name, "opencode-go") || (named && !b8k_bound_oc()) ||
+        reviewing || pv.rebind || lt_child_mode() != 0 || sw_proc_workspace_root() || b3_steer_attached()) return 3;
+    // Once a named launch is bound, a mismatched request must not turn into
+    // an SDK launch. Keep the canonical binder's existing pre-dispatch gates.
+    if (strlen(pv.oc.launch) != len || memcmp(pv.oc.launch, selected, len) ||
+        (!named && !b8d_oc_direct(pv.root, pv.entry))) return named ? 0 : 3;
     if (!pv_allowed(pv.entry, pv.oc.launch)) return 0;
 
     PvSpec chat = *pv.spec;

@@ -397,6 +397,8 @@ static int command_reference(json_t *value, unsigned depth) {
     return 0;
 }
 
+static const PvSpec *b8k_named_candidate(json_t *root, const char *name);
+
 int pv_uses_sdk(json_t *root, const char *name) {
     if (!json_is_object(root) || !pv_valid_name(name)) return -1;
     json_t *providers = json_object_get(root, "providers");
@@ -431,8 +433,10 @@ int pv_uses_sdk(json_t *root, const char *name) {
         sdk = 1;
     }
     const char *model = field(entry, "model");
-    if (!model || (*model && !pv_valid_model(model) &&
-        (!b8c_zen_config_model(model) || !b8c_zen_direct(root, name)))) return -1;
+    if (!model) return -1;
+    if (*model && !pv_valid_model(model) &&
+        (!b8c_zen_config_model(model) || strcmp(spec->name, "zen") ||
+         (!b8c_zen_direct(root, name) && !b8k_named_candidate(root, name)))) return -1;
     static const char *const expandable[] = {"api_key", "base_url", "url", "app_url", "app_title", NULL};
     for (size_t i = 0; expandable[i]; ++i) {
         int ref = ref_kind(field(entry, expandable[i]), i == 0);
@@ -456,46 +460,66 @@ int pv_uses_sdk(json_t *root, const char *name) {
     return sdk;
 }
 
+static int custom_opencode_root(const char *base) {
+    if (!base) return 0;
+    const char *authority = !strncmp(base, "https://", 8) ? base + 8 :
+                            !strncmp(base, "http://", 7) ? base + 7 : NULL;
+    if (!authority) return 0;
+    // Exclude the stock gateway and its subdomains. pv_endpoint also
+    // validates the full URL, including its authority and path.
+    size_t host_len = strcspn(authority, ":/");
+    while (host_len && authority[host_len - 1] == '.') --host_len;
+    static const char stock[] = "opencode.ai";
+    size_t n = sizeof stock - 1;
+    return !(host_len >= n && !strncasecmp(authority + host_len - n, stock, n) &&
+             (host_len == n || authority[host_len - n - 1] == '.'));
+}
+
+static int unscoped_custom_root(json_t *root, json_t *entry) {
+    // A configured active scope may register a mount overlapping the explicit
+    // base, even when the local provider name is outside its allowlist.
+    json_t *proxy = json_object_get(root, "proxy");
+    json_t *providers = json_object_get(proxy, "providers");
+    const char *url = field(proxy, "url");
+    if (!url || (*url && (!json_is_array(providers) || json_array_size(providers)))) return 0;
+    const char *name;
+    json_t *value;
+    json_object_foreach(json_object_get(root, "providers"), name, value) {
+        if (json_object_get(value, "proxy")) return 0;
+    }
+    return custom_opencode_root(field(entry, "base_url"));
+}
+
+static int scalar_models(json_t *entry) {
+    // Scalar models are autocomplete metadata, never grants or aliases.
+    // Structured model configuration (which can change inference) stays with Go.
+    json_t *models = json_object_get(entry, "models"), *item;
+    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
+    size_t i;
+    json_array_foreach(models, i, item)
+        if (!pv_valid_model(text(item))) return 0;
+    return 1;
+}
+
 /* Only a verified, explicit custom API root can suppress Go's public
  * metadata. Classify after pv_uses_sdk validation; this is not a grant. */
-int b8d_oc_direct(json_t *root, json_t *entry) {
+static int oc_direct_config(json_t *root, json_t *entry, int named) {
     static const char *const keys[] = {
         "type", "enabled", "api_key", "credentials", "base_url", "headers",
-        "model", "fast_model", "allowed_models", NULL
+        "model", "fast_model", "models", "allowed_models", NULL
     };
     static const char *const reserved[] = {
         "anthropic-version", "x-goog-user-project", "x-goog-api-client",
         "openai-beta", "origin", "session-id", "session_id", NULL
     };
     if (!keys_are(entry, keys) || pv_oc_mode(root, entry) != 0) return 0;
+    if (json_object_get(entry, "models") && (!named || !scalar_models(entry))) return 0;
     // As with direct Zen, leave ambiguous YAML scalars to the Go loader.
     const char *key = field(entry, "api_key"), *fast = field(entry, "fast_model");
     if (!key || scalar_type_ambiguous(skip_space(key)) || !strcmp(skip_space(key), "~") ||
         !fast || (*fast && !pv_valid_model(fast))) return 0;
     const char *name;
     json_t *value;
-    // A configured active scope may register a mount overlapping the explicit
-    // base, even when the local provider name is outside its allowlist.
-    json_t *proxy = json_object_get(root, "proxy");
-    json_t *providers = json_object_get(proxy, "providers");
-    const char *url = field(proxy, "url");
-    if (!url || (*url && (!providers || json_array_size(providers)))) return 0;
-    json_object_foreach(json_object_get(root, "providers"), name, value) {
-        if (json_object_get(value, "proxy")) return 0;
-    }
-    const char *base = field(entry, "base_url");
-    if (!base) return 0;
-    const char *authority = !strncmp(base, "https://", 8) ? base + 8 :
-                            !strncmp(base, "http://", 7) ? base + 7 : NULL;
-    if (!authority) return 0;
-    // The new route is custom-base-only, not an alternate stock gateway or
-    // public metadata path. pv_endpoint validates the full URL and both paths.
-    size_t host_len = strcspn(authority, ":/");
-    while (host_len && authority[host_len - 1] == '.') --host_len;
-    static const char stock[] = "opencode.ai";
-    size_t n = sizeof stock - 1;
-    if (host_len >= n && !strncasecmp(authority + host_len - n, stock, n) &&
-        (host_len == n || authority[host_len - n - 1] == '.')) return 0;
     // Use native header validation as well; these additional names are reserved
     // by Go across all OpenCode protocols, not just by the native Chat codec.
     json_object_foreach(json_object_get(entry, "headers"), name, value) {
@@ -503,6 +527,10 @@ int b8d_oc_direct(json_t *root, json_t *entry) {
             if (!strcasecmp(name, reserved[i])) return 0;
     }
     return 1;
+}
+
+int b8d_oc_direct(json_t *root, json_t *entry) {
+    return unscoped_custom_root(root, entry) && oc_direct_config(root, entry, 0);
 }
 
 /* Go decodes URL escapes and cleans file paths; the existing native resolver
@@ -542,26 +570,18 @@ int b8f_oc_delegated(json_t *root, json_t *entry) {
     if (ref && (ref < 0 || strncmp(url, "https://", 8) || !b8j_literal_file_ref(token))) return 0;
     const char *fast = field(entry, "fast_model");
     if (!fast || (*fast && !pv_valid_model(fast))) return 0;
-    // Scalar models are autocomplete metadata, never grants or aliases.
-    // Structured model configuration (which can change inference) stays with Go.
-    json_t *models = json_object_get(entry, "models"), *item;
-    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
-    size_t i;
-    json_array_foreach(models, i, item)
-        if (!pv_valid_model(text(item))) return 0;
-    return 1;
+    return scalar_models(entry);
 }
 
 /* Classification only, not selection validation. Keep the SDK wire in the
  * registry: only a validated foreground request opts into native Zen.
  * Go's Zen factory uses the API root and an API key, and does not consume an
  * exact chat URL. Do not let the native compatible path reinterpret one. */
-int b8c_zen_direct(json_t *root, const char *name) {
+static int zen_direct_config(json_t *root, const char *name) {
     static const char *const direct_keys[] = {
         "type", "enabled", "base_url", "api_key", "credentials", "headers",
         "model", "fast_model", "models", "allowed_models", NULL
     };
-    if (!name || strcmp(name, "zen")) return 0;
     json_t *entry = pv_entry(root, name);
     const PvSpec *spec = entry_spec(entry, name);
     if (!spec || strcmp(spec->name, "zen") || (entry && !keys_are(entry, direct_keys))) return 0;
@@ -586,12 +606,41 @@ int b8c_zen_direct(json_t *root, const char *name) {
     // change if preparing or running the native transport fails.
     const char *fast = field(entry, "fast_model");
     if (!fast || (*fast && !pv_valid_model(fast))) return 0;
-    json_t *models = json_object_get(entry, "models"), *item;
-    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
-    size_t i;
-    json_array_foreach(models, i, item)
-        if (!pv_valid_model(text(item))) return 0; // Structured model aliases/options stay with Go.
-    return 1;
+    return scalar_models(entry);
+}
+
+int b8c_zen_direct(json_t *root, const char *name) {
+    return name && !strcmp(name, "zen") && zen_direct_config(root, name);
+}
+
+// Identify an ordinary, newly named provider from its own explicit block.
+// Even a proxy allowlist that omits this name can register another binding
+// with the same API root. Delegate those configurations to the SDK instead
+// of assuming the custom base proves an independent direct connection.
+static const PvSpec *b8k_named_candidate(json_t *root, const char *name) {
+    if (!pv_valid_name(name) || pv_spec(name) || opencode_part(name)) return NULL;
+    size_t len = strlen(name);
+    if (len >= 4 && !strcmp(name + len - 4, "-bin")) return NULL;
+    json_t *entry = pv_entry(root, name);
+    const char *type = field(entry, "type");
+    if (!entry || !type || (strcmp(type, "zen") && strcmp(type, "opencode-go"))) return NULL;
+    if (!unscoped_custom_root(root, entry)) return NULL;
+    if (!strcmp(type, "zen")) {
+        if (!zen_direct_config(root, name)) return NULL;
+    } else if (!oc_direct_config(root, entry, 1)) return NULL;
+
+    const PvSpec *spec = pv_spec(type);
+    PvSpec chat = *spec;
+    chat.wire = "chat";
+    char *endpoint = pv_endpoint(&chat, entry, "", 1);
+    if (!endpoint) return NULL;
+    free(endpoint);
+    return spec;
+}
+
+const PvSpec *b8k_named_spec(json_t *root, const char *name) {
+    const PvSpec *spec = b8k_named_candidate(root, name);
+    return spec && pv_uses_sdk(root, name) == 1 ? spec : NULL;
 }
 
 /* Classify only the already-validated choose() snapshot. proxy_route() also

@@ -62,36 +62,42 @@ needs { ConfigYaml, ImageNative, std.sys.Env, std.sys.Stdio } {
     }
     if request.command == "models" { request.name = pv_name(cfg, request.name) }
     let file = config_path(path)
+    let family = if request.command == "models" { b8k_direct_family(cfg, request.name) } else { "" }
+    let named_live = !request.stale && !family.is_empty()
+    if named_live && request.refresh { return cli_error("--refresh is only supported for ChatGPT model listings") }
     if request.command == "models" && request.name == "opencode-go" && !request.stale {
         match oc_models(file, cfg.pv_json, request.json) {
             .Ok(handled) => if handled { return 0 },
             .Err(message) => return cli_error(message),
         }
     }
-    if request.command == "models" && !request.stale {
+    if request.command == "models" && !request.stale && !named_live {
         match d33_models(file, request.name, cfg.pv_json, request.json) {
             .Ok(handled) => if handled { return 0 },
             .Err(message) => return cli_error(message),
         }
     }
     let wire = std.json.encode(request)
-    let zen_live = request.command == "models" && request.name == "zen" && !request.stale
-    let out = std.bytes.Bytes.zeroed(if zen_live { D33_CATALOG_BYTES + 1 } else { 4 * 1024 * 1024 })
+    let zen_live = request.command == "models" && !request.stale && (request.name == "zen" || family == "zen")
+    let oc_live = named_live && family == "opencode-go"
+    let out = std.bytes.Bytes.zeroed(if zen_live { D33_CATALOG_BYTES + 1 } else if oc_live { 4194305 } else { 4 * 1024 * 1024 })
     let n = ImageNative.pv_list(std.bytes.of_str(file), std.bytes.of_str(wire), mut out.slice_mut(0, out.len()))
     let invalid = "invalid native provider catalog response"
     if n == 0 || n > out.len() { return cli_error(invalid) }
     let packet = out.view_range(0, n)
     let status = packet[0]
-    // 'Z' is a successful, bounded raw direct Zen catalog. No SDK or stale
-    // retry is allowed if validation of the response fails here.
-    if status != 43u8 && status != 45u8 && !(zen_live && status == 90u8) { return cli_error(invalid) }
+    // Z/O deliver successful, bounded raw direct catalogs. A malformed
+    // response never falls through to the SDK or to stale discovery.
+    if status != 43u8 && status != 45u8 && !(zen_live && status == 90u8) && !(oc_live && status == 79u8) { return cli_error(invalid) }
     let payload = packet[1..n]
     let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return cli_error(invalid) }
     for byte in payload {
         if byte == 0u8 { return cli_error(invalid) }
     }
-    if status == 90u8 {
-        let output = match b8c_zen_catalog_output(text, cfg.pv_json, request.json) {
+    if status == 90u8 || status == 79u8 {
+        let rendered = if status == 90u8 { b8c_zen_catalog_output(text, cfg.pv_json, request.json, request.name) }
+            else { b8k_oc_catalog_output(text, cfg.pv_json, request.name, request.json) }
+        let output = match rendered {
             .Ok(value) => value,
             .Err(message) => return cli_error(message),
         }
