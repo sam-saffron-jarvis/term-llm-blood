@@ -601,26 +601,30 @@ done:;
 // the discovery document, chooses models and constructs provider JSON.
 extern int pv_oc_mode(json_t *, json_t *);
 extern int cfg_provider_token(const char *, const char *, char *, size_t);
+extern int d34_tag(char *, size_t, const char *);
 extern int img_valid_root(const char *);
 static uint64_t oc_ms(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
     return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
-static int oc_prepare(int mode) {
+static int oc_prepare_transport(int delegated, int scoped) {
     if (pv.oc.prepared) return 1;
-    pv.oc.delegated = mode == 1;
-    if (pv.oc.delegated) {
+    pv.oc.delegated = delegated;
+    if (delegated) {
         json_t *p = json_object_get(pv.root, "proxy");
-        const char *root = field(p, "url"), *token = field(p, "token");
+        const char *root = field(p, "url"), *token = field(p, "token"), *tag = field(p, "tag");
         if (!img_valid_root(root) || strlen(root) >= sizeof pv.oc.root || !*token ||
-            strlen(token) >= sizeof pv.oc.token || *field(p, "tag"))
+            strlen(token) >= sizeof pv.oc.token || (!scoped && *tag))
             return 0;
         strcpy(pv.oc.root, root);
         strcpy(pv.oc.token, token);
         size_t n = strlen(root);
         if (n && root[n - 1] == '/') pv.oc.root[n - 1] = 0;
         if (!cfg_provider_token(pv.path, root, pv.oc.token, sizeof pv.oc.token)) return 0;
+        // Go enforces the proxy token minimum on the resolved value.
+        if (scoped && (strlen(pv.oc.token) < 16 || !d34_tag(pv.oc.token, sizeof pv.oc.token, tag)))
+            return 0;
     }
     unsigned char id[16];
     if (getrandom(id, sizeof id, 0) != sizeof id) return 0;
@@ -630,6 +634,7 @@ static int oc_prepare(int mode) {
     pv.oc.prepared = 1;
     return 1;
 }
+static int oc_prepare(int mode) { return oc_prepare_transport(mode == 1, 0); }
 // Opaque provider metadata belongs only to the active local tool chain. It
 // never becomes assistant text, a tool argument, a session field or a trace.
 static void oc_clear_signatures(void) {

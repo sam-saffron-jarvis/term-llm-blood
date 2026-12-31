@@ -505,22 +505,51 @@ int b8d_oc_direct(json_t *root, json_t *entry) {
     return 1;
 }
 
-/* Keep SDK-only configuration outside the new scoped path, before any
- * discovery or local credential reads. Go replaces local base/key/headers
- * with the discovered binding, so these ordinary overrides cannot direct it. */
+/* Go decodes URL escapes and cleans file paths; the existing native resolver
+ * opens the literal path. Only opt in when those spellings select the same path. */
+static int b8j_literal_file_ref(const char *s) {
+    if (strncmp(s, "file:///", 8)) return 0;
+    const char *part = s + 8;
+    for (const char *p = part; ; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || !c) {
+            size_t n = (size_t)(p - part);
+            if (!n || (n == 1 && part[0] == '.') ||
+                (n == 2 && part[0] == '.' && part[1] == '.')) return 0;
+            if (!c) return 1;
+            part = p + 1;
+        } else if (!alnum_ascii(c) && !strchr("-._~", c)) return 0;
+    }
+}
+
+/* Startup inference only, after choose() validates the Go configuration.
+ * The legacy classifier still governs pins, listing and rebinding. Go
+ * replaces local base/key/headers with the discovered proxy binding. */
 int b8f_oc_delegated(json_t *root, json_t *entry) {
     static const char *const keys[] = {
         "type", "enabled", "api_key", "credentials", "base_url", "headers",
-        "model", "fast_model", "allowed_models", NULL
+        "model", "fast_model", "models", "allowed_models", NULL
     };
-    if ((entry && !keys_are(entry, keys)) || pv_oc_mode(root, entry) != 1 || header_policy(entry)) return 0;
+    if ((entry && !keys_are(entry, keys)) || !oc_delegated(root) || header_policy(entry)) return 0;
     json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
     if (selections(json_object_get(proxy, "providers"), providers, 0) ||
         selections(json_object_get(proxy, "direct"), providers, 1)) return 0;
-    const char *token = field(proxy, "token"), *fast = field(entry, "fast_model");
-    // This launch path must not acquire a file/secret resolver. In particular,
-    // proxy-token references retain their pre-existing SDK handling.
-    return ref_kind(token, 1) == 0 && fast && (!*fast || pv_valid_model(fast));
+    const char *url = field(proxy, "url"), *token = field(proxy, "token"), *tag = field(proxy, "tag");
+    if (!url || !tag || !strncasecmp(skip_space(url), "srv://", 6)) return 0;
+    // Leave type-ambiguous YAML tag scalars to Go's weak string decoder.
+    if (*tag && scalar_type_ambiguous(tag)) return 0;
+    int ref = ref_kind(token, 1);
+    if (ref && (ref < 0 || strncmp(url, "https://", 8) || !b8j_literal_file_ref(token))) return 0;
+    const char *fast = field(entry, "fast_model");
+    if (!fast || (*fast && !pv_valid_model(fast))) return 0;
+    // Scalar models are autocomplete metadata, never grants or aliases.
+    // Structured model configuration (which can change inference) stays with Go.
+    json_t *models = json_object_get(entry, "models"), *item;
+    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
+    size_t i;
+    json_array_foreach(models, i, item)
+        if (!pv_valid_model(text(item))) return 0;
+    return 1;
 }
 
 /* Classification only, not selection validation. Keep the SDK wire in the

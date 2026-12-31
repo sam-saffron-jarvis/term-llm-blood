@@ -158,6 +158,8 @@ static bool cfg_scalar_valid(const yaml_event_t *event, const struct cfg_field *
 
 /* Bearer credentials use the RFC 6750 b64token alphabet. */
 static bool cfg_bearer(const unsigned char *s, size_t len) {
+    // Validate the full byte span before any C-string use of the bearer.
+    if (memchr(s, 0, len)) return false;
     size_t i = 0;
     for (; i < len && s[i] != '='; ++i) {
         unsigned char c = s[i];

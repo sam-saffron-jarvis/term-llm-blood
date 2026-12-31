@@ -20,7 +20,9 @@ uint64_t term_b8f_oc_start(const uint8_t *selected, size_t len, uint64_t ms) {
                    !pv_allowed(pv.entry, pv.oc.live_wire))) return 0;
     if (!replay) {
         b8f_forget_scope();
-        if (!b8f_public_prepare() || !oc_prepare(1)) { b8f_forget_scope(); return 0; }
+        // Prepare the scoped token once, including any caller tag. A continuation
+        // keeps this token and mount; it does not resolve or tag the token again.
+        if (!b8f_public_prepare() || !oc_prepare_transport(1, 1)) { b8f_forget_scope(); return 0; }
         pv.oc.protocol = OC_CHAT;
     }
     pv.oc.deadline = now + ms;

@@ -71,6 +71,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Honor advertised OpenCode effort and token budgets](B8g.md)** — Resolve exact model IDs first, then apply advertised effort levels to supported delegated routes.
 - **[Stream Grok Responses through a scoped proxy](B8h.md)** — Use an eligible plain Grok model through a v2 proxy, including approved tool calls and multi-turn Web Responses.
 - **[Select Copilot protocols from the scoped catalog](B8i.md)** — Route delegated models to Chat Completions or Responses using the advertised endpoint.
+- **[Accept existing OpenCode Go YAML options](B8j.md)** — Use scalar model lists, scoped proxy tags and eligible HTTPS file references on supported delegated paths.
 
 ## Where to look
 
