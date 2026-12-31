@@ -24,16 +24,49 @@ static int d33_http_request(int phase, const char *url, const char *wire, const 
     if (d33_headers(pv.spec->name, pv.delegated.token, discovery, &pv.headers) ||
         (phase == D33_CATALOG && d34_extra_headers(pv.spec->name, &pv.headers)) ||
         (grok_stream && b8h_grok_headers(request, &pv.headers)) ||
-        (pv.copilot.stage == B8I_POST && b8i_headers(request)) ||
+        (pv.copilot.stage == B8I_POST && b8o_selected_is("copilot") && b8i_headers(request)) ||
         http_start(url, wire, ms)) return 0;
     pv.running = 1;
-    if (wire) gpt_start_provider(pv.copilot.stage == B8I_POST ? (pv.copilot.responses ? "copilot-responses" : "chat") :
+    if (wire) gpt_start_provider(pv.copilot.stage == B8I_POST ? (pv.copilot.responses ? "scoped-responses" : "chat") :
                                 grok_stream ? "grok-responses" : !strcmp(pv.name,"zen") ? "chat" : pv.spec->wire);
     return 1;
 }
 
 static int d33_http(int phase, const char *url, const char *wire) {
     return d33_http_request(phase,url,wire,NULL);
+}
+
+// Shared GET only after the caller has checked this exact local binding.
+static uint64_t d33_discover(const uint8_t *model,size_t ml,uint64_t ms,int scoped) {
+    json_t *proxy = json_object_get(pv.root,"proxy");
+    const char *root=field(proxy,"url"), *token=field(proxy,"token");
+    size_t len=strlen(root);
+    if (!img_valid_root(root) || len>=sizeof pv.delegated.root || !*token ||
+        strlen(token)>=sizeof pv.delegated.token) return 3;
+    pv.sdk = 0;
+    pv.delegated.phase=D33_DISCOVERY;
+    strcpy(pv.delegated.provider,pv.name);
+    if (ml) {
+        memcpy(pv.delegated.model,model,ml);
+        if (!pv_allowed(pv.entry,pv.delegated.model)) goto fail;
+    }
+    memcpy(pv.delegated.root,root,len+1);
+    if (len && root[len-1]=='/') pv.delegated.root[len-1]=0;
+    strcpy(pv.delegated.token,token);
+    if (!cfg_provider_token(pv.path,root,pv.delegated.token,sizeof pv.delegated.token)) goto fail;
+    if (!d34_tag(pv.delegated.token, sizeof pv.delegated.token, field(proxy,"tag"))) goto fail;
+    uint64_t now=oc_ms();
+    if (!now) goto fail;
+    pv.delegated.deadline=now+ms;
+    char url[2200];
+    snprintf(url,sizeof url,"%s/_proxy/client/v2/providers",pv.delegated.root);
+    if (scoped) {
+        pv.copilot.stage=B8I_DISCOVERY;
+        pv.copilot.attempted=1;
+    }
+    if (d33_http(D33_DISCOVERY,url,NULL)) return 2;
+fail:
+    pv_cancel();return 0;
 }
 
 // 3 is allowed only before doing I/O, never after a failed native attempt.
@@ -78,35 +111,7 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     int mode = pv_d33_mode(pv.root,pv.name);
     if (!mode) return 3;
     if (mode!=1 || ml>=sizeof pv.delegated.model || (ml && memchr(model,0,ml))) return 0;
-    json_t *proxy = json_object_get(pv.root,"proxy");
-    const char *root=field(proxy,"url"), *token=field(proxy,"token");
-    size_t len=strlen(root);
-    if (!img_valid_root(root) || len>=sizeof pv.delegated.root || !*token ||
-        strlen(token)>=sizeof pv.delegated.token) return 3;
-    pv.sdk = 0;
-    pv.delegated.phase=D33_DISCOVERY;
-    strcpy(pv.delegated.provider,pv.name);
-    if (ml) {
-        memcpy(pv.delegated.model,model,ml);
-        if (!pv_allowed(pv.entry,pv.delegated.model)) goto fail;
-    }
-    memcpy(pv.delegated.root,root,len+1);
-    if (len && root[len-1]=='/') pv.delegated.root[len-1]=0;
-    strcpy(pv.delegated.token,token);
-    if (!cfg_provider_token(pv.path,root,pv.delegated.token,sizeof pv.delegated.token)) goto fail;
-    if (!d34_tag(pv.delegated.token, sizeof pv.delegated.token, field(proxy,"tag"))) goto fail;
-    uint64_t now=oc_ms();
-    if (!now) goto fail;
-    pv.delegated.deadline=now+ms;
-    char url[2200];
-    snprintf(url,sizeof url,"%s/_proxy/client/v2/providers",pv.delegated.root);
-    if (copilot) {
-        pv.copilot.stage=B8I_DISCOVERY;
-        pv.copilot.attempted=1;
-    }
-    if (d33_http(D33_DISCOVERY,url,NULL)) return 2;
-fail:
-    pv_cancel();return 0;
+    return d33_discover(model,ml,ms,copilot);
 }
 uint64_t term_d33_name(uint8_t *out,size_t cap) {
     size_t n=strlen(pv.name);

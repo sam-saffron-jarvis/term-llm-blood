@@ -59,6 +59,8 @@ static struct ProviderState {
         char grok_model[257], grok_effort[16];
         uint64_t grok_limit;
     } delegated, grok_replay, copilot_replay;
+    // Shared scoped binding for Copilot and Bedrock Responses. A Bedrock
+    // turn skips the Copilot catalog and never installs Copilot headers.
     struct {
         char launch[257], mount[513], id[257], effort[128], session[33];
         uint64_t output_limit;
@@ -89,6 +91,7 @@ uint64_t term_b8o_profile(void) {
     if (strcmp(kind, pv.spec->name)) return 0;
     if (!strcmp(kind, "grok")) return 2;
     if (!strcmp(kind, "copilot")) return 3;
+    if (!strcmp(kind, "bedrock")) return 4;
     return 0;
 }
 
@@ -422,8 +425,9 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
         if(pv.copilot.attempted)b8h_drop_items();
         explicit_bzero(&pv.copilot,sizeof pv.copilot);
         explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
-        if(!mode && scoped_kind && !strcmp(scoped_kind,"copilot") &&
-            (foreground || !strcmp(name,"copilot")) && ml<sizeof pv.copilot.launch)
+        if(!mode && scoped_kind && ml<sizeof pv.copilot.launch &&
+            ((!strcmp(scoped_kind,"copilot") && (foreground || !strcmp(name,"copilot"))) ||
+             (!strcmp(scoped_kind,"bedrock") && foreground)))
             memcpy(pv.copilot.launch,id,ml+1);
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
         if(!mode && (named_oc || (!strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go"))) &&
@@ -460,7 +464,8 @@ static int http_start_impl(const char *url,const char *body,uint64_t ms,int publ
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
     if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
         add_header(accept) ||
-        (body && pv.copilot.stage != B8I_POST && add_header("Content-Type: application/json")))return -1;
+        (body && !(pv.copilot.stage == B8I_POST && b8o_selected_is("copilot")) &&
+         add_header("Content-Type: application/json")))return -1;
 #define SET(k,v) if(curl_easy_setopt(pv.easy,CURLOPT_##k,v)!=CURLE_OK)return -1
     SET(URL,url);SET(HTTPHEADER,pv.headers);SET(PROXY,"");SET(NOSIGNAL,1L);
     SET(FOLLOWLOCATION,0L);SET(PROTOCOLS_STR,"https,http");SET(SSL_VERIFYPEER,1L);SET(SSL_VERIFYHOST,2L);
@@ -947,6 +952,7 @@ static void b8h_submitted(const uint8_t *mount, size_t n);
 static int b8h_principal(const uint8_t *mount, size_t n);
 #include "d33_transport.inc"
 #include "b8i_transport.inc"
+#include "b8p_transport.inc"
 #include "b8h_binding.inc"
 #include "b8m_grok_transport.inc"
 #include "a35_transport.inc"

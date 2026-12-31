@@ -10,6 +10,7 @@ static const struct {
     {"zen", "Authorization: Bearer "},
     {"chatgpt", "Authorization: Bearer "},
     {"copilot", "Authorization: Bearer "},
+    {"bedrock", "Authorization: Bearer "},
     {"grok", "Authorization: Bearer "},
     {"openrouter", "Authorization: Bearer "},
     {"xai", "Authorization: Bearer "},

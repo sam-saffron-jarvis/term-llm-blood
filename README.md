@@ -77,6 +77,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Resolve delegated Grok reasoning levels](B8m.md)** — Apply catalog effort settings and output caps while keeping ordinary model requests on their previous route.
 - **[Use tagged Grok and Copilot routes](B8n.md)** — Keep a proxy tag on the same authorized binding from discovery through tool follow-up.
 - **[Bind named Grok and Copilot profiles by their selected key](B8o.md)** — Use the profile name for discovery and authorization and its type for wire format.
+- **[Run delegated Bedrock OpenAI Responses natively](B8p.md)** — Keep full Bedrock model IDs and reasoning settings through approved tool calls.
 
 ## Where to look
 

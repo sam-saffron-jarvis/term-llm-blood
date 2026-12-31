@@ -23,7 +23,7 @@ void gpt_reset(void) {
 }
 void gpt_start_provider(const char *wire){
     gpt_reset();
-    replay_stream = !strcmp(wire, "grok-responses") || !strcmp(wire, "copilot-responses");
+    replay_stream = !strcmp(wire, "grok-responses") || !strcmp(wire, "scoped-responses");
     stream.keep_streamed_arguments = replay_stream || !strcmp(wire, "opencode-responses");
     protocol = stream.keep_streamed_arguments ? "responses" : wire;
     stream.queue=json_array();stream.calls=json_object();

@@ -19,7 +19,8 @@ int b8f_oc_delegated(json_t *root, json_t *entry); // canonical scoped classifie
 int b8c_zen_direct(json_t *root,const char *name); // classifier only; not an authorization check
 const char *b8c_zen_config_model(const char *model); // canonical alias or NULL
 json_t *d33_body(const PvSpec *spec,json_t *entry,json_t *body,const char *thinking);
-const char *b8o_scoped_kind(json_t *root,const char *name); // static Grok/Copilot codec, not route authorization
+const char *b8o_scoped_kind(json_t *root,const char *name); // static scoped codec, not route authorization
+int b8p_scoped_config(json_t *root,const char *name,const char *selector);
 int pv_agy_delegated(json_t *root); // canonical agy-bin proxy intent after pv_uses_sdk validation
 int pv_valid_name(const char *s); int pv_valid_model(const char *s);
 int pv_allowed(json_t *entry,const char *model); // 1 allowed else 0

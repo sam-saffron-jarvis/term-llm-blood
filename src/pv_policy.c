@@ -681,7 +681,8 @@ const char *b8o_scoped_kind(json_t *root, const char *name) {
         !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
     json_t *entry = pv_entry(root, name);
     const PvSpec *spec = entry_spec(entry, name);
-    if (!spec || (strcmp(spec->name, "grok") && strcmp(spec->name, "copilot"))) return NULL;
+    if (!spec || (strcmp(spec->name, "grok") && strcmp(spec->name, "copilot") &&
+                  strcmp(spec->name, "bedrock"))) return NULL;
     if (!strcmp(name, spec->name)) return spec->name;
     const char *explicit_type = field(entry, "type");
     return !pv_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) ? spec->name : NULL;
@@ -692,7 +693,7 @@ static int b8n_scoped_proxy_config(json_t *root);
 /* Classify only the already-validated choose() snapshot. proxy_route() also
  * returns SDK for unrelated selectors that Go must resolve; that does not
  * establish delegation for this provider. Match the exact selection here. */
-int pv_d33_mode(json_t *root, const char *name) {
+static int scoped_mode(json_t *root, const char *name) {
     static const char *const canonical[] = {
         "openrouter", "xai", "venice", "nearai", "sambanova", "obscurify",
         "openai", "anthropic", "gemini", "vllm", "zen", "chatgpt", "grok", "copilot", NULL
@@ -751,6 +752,27 @@ static int b8n_scoped_proxy_config(json_t *root) {
            !ref_kind(field(proxy, "token"), 1) &&
            !selections(json_object_get(proxy, "providers"), providers, 0) &&
            !selections(json_object_get(proxy, "direct"), providers, 1);
+}
+
+// Keep Bedrock out of generic inference, listing and live rebind. Its only
+// native entry point is the preflighted foreground Responses adapter.
+int pv_d33_mode(json_t *root, const char *name) {
+    const char *kind = b8o_scoped_kind(root, name);
+    return kind && !strcmp(kind, "bedrock") ? 0 : scoped_mode(root, name);
+}
+
+int b8p_scoped_config(json_t *root, const char *name, const char *selector) {
+    static const char *const keys[] = {
+        "type", "enabled", "model", "allowed_models", "models", "fast_model",
+        "model_map", "region", "base_url", "api_key", "credentials", "headers", NULL
+    };
+    json_t *entry = pv_entry(root, name);
+    if (!keys_are(entry, keys) || header_policy(entry) || !scalar_models(entry) ||
+        !*selector || !strcmp(selector, "fast") || scalar_type_ambiguous(name) ||
+        ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0)) return 0;
+    const char *fast = field(entry, "fast_model"), *region = field(entry, "region");
+    return fast && (!*fast || pv_valid_model(fast)) && region && (!*region || identifier(region,64,"-")) &&
+           b8n_scoped_proxy_config(root) && scoped_mode(root, name) == 1;
 }
 
 #include "b8h_grok_route.inc"
