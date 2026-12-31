@@ -13,6 +13,8 @@ json_t *pv_entry(json_t *root,const char *name); // borrowed object or NULL
 int pv_uses_sdk(json_t *root,const char *name); // -1 invalid; 0 direct; 1 SDK for proxy-managed routes / special credentials
 const PvSpec *b8k_named_spec(json_t *root,const char *name); // eligible direct custom profile, not a model grant
 const PvSpec *b8l_named_spec(json_t *root,const char *name); // eligible scoped alias; discovery must still authorize this ID
+const PvSpec *b8r_listing_spec(json_t *root,const char *name); // named listing only; exact discovery ID remains required
+int img_valid_root(const char *root); // native URL syntax, no I/O
 int b8d_oc_direct(json_t *root, json_t *entry); // custom-base classifier only
 size_t pv_go_space(const unsigned char *s); // byte width of a leading Go whitespace rune, or zero
 int b8f_oc_delegated(json_t *root, json_t *entry); // canonical scoped classifier only

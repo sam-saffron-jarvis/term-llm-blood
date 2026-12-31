@@ -926,6 +926,7 @@ uint64_t term_oc_read(uint8_t *out, size_t cap) {
     return size;
 }
 #include "b8d_transport.inc"
+#include "b8r_transport.inc"
 #include "b8f_transport.inc"
 
 uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, size_t len) {

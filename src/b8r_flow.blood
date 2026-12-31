@@ -1,0 +1,65 @@
+namespace harness
+
+// Catalog authority is the exact selected YAML key's discovery row, not the
+// canonical profile, the route name or the public metadata provider key.
+priv fn b8r_discovery(doc: str, name: str) -> Result<(str,Vec<str>),str> {
+    let (syntax_error, _) = b22_json_error(doc)
+    if !syntax_error.is_empty() { return .Err("malformed OpenCode Go proxy discovery response") }
+    let mount = d33_mount(doc,name,"opencode-go")?
+    let policy = d33_model_policy(doc,name)?
+    let consolidated = b8f_discovery_consolidated(doc,name,true) catch { _ => return .Err("malformed OpenCode Go proxy discovery configuration") }
+    if !consolidated { return .Err("unsupported OpenCode Go proxy discovery configuration") }
+    .Ok((mount,policy))
+}
+
+priv fn b8r_catalog_get(phase: str, limit: u64) -> Result<str,str> needs { ImageNative } {
+    loop {
+        let status = ImageNative.step(0)
+        if status != 3 && status != 4 { return b8f_document(status,phase,limit) }
+    }
+}
+
+priv fn b8r_models(path: str, name: str, index: str, as_json: bool, refresh: bool) -> Result<bool,str>
+needs { ImageNative, std.sys.Stdio } {
+    let state = ImageNative.b8r_oc_list(std.bytes.of_str(path),std.bytes.of_str(name),30000,if refresh { 1 } else { 0 })
+    // Only an unsupported local selection before discovery can fall through.
+    if state == 3 { return .Ok(false) }
+    if state == 5 { return .Err("provider is disabled") }
+    if state == 6 { return .Err("--refresh is only supported for ChatGPT model listings") }
+    if state != 2 && state != 4 { return .Err("cannot open delegated OpenCode Go model catalog; check provider policy and proxy configuration") }
+    defer { let _ = ImageNative.gpt_stop() }
+
+    let local = (d33_local_rules(index,name) catch { _ => .Err("invalid provider configuration") })?
+    let doc = b8r_catalog_get("discovery",1048576)?
+    let (mount,policy) = b8r_discovery(doc,name)?
+    if ImageNative.b8f_oc_scoped(std.bytes.of_str(mount)) != 1 {
+        return .Err("cannot open scoped OpenCode Go availability catalog")
+    }
+    let catalog = b8r_catalog_get("availability catalog",4194304)?
+    let ids = b8r_ids(catalog)?
+
+    // Metadata augments an already authorized catalog. Its failure is not a
+    // retry or alternate route; the validated availability stays authoritative.
+    let public_doc = if ImageNative.b8f_oc_public() == 1 {
+        match b8r_catalog_get("public metadata catalog",B8G_PUBLIC_BYTES) {
+            .Ok(value) => move value,
+            .Err(_) => "",
+        }
+    } else { "" }
+    // Discovery supplies display pins only when YAML did not set its own list.
+    let output = b8r_output(ids.view_of(),public_doc,local.view_of(),policy.view_of(),name,as_json,state == 2)?
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(output)) catch { std.sys.IoError { .. } => return .Err("cannot write stdout") }
+    .Ok(true)
+}
+
+test "named OpenCode Go listing uses the selected mount and same-row policy without requiring a model selector" {
+    let doc = r#"{"providers":[{"id":"opencode-go","family":"inference","config":{"allowed_models":["decoy"]},"routes":[{"name":"canonical-mount","profile":"opencode-go","local_prefix":"/canonical/","websocket":false}]},{"id":"lab","family":"inference","config":{"type":"opencode-go","allowed_models":["literal-high"]},"routes":[{"name":"lab-mount","profile":"opencode-go","local_prefix":"/lab/","websocket":false}]}]}"#
+    let (mount,policy) = b8r_discovery(doc,"lab").value()?
+    assert mount == "/lab" && policy == ["literal-high"]
+    assert b8r_discovery(doc.replace(r#","websocket":false"#,""),"lab").is_ok()
+    assert b8r_discovery(doc.replace(r#""websocket":false"#,r#""websocket":true"#),"lab").is_err()
+    assert b8r_discovery(doc,"Lab").is_err()
+    assert b8r_discovery(doc,"lab-mount").is_err()
+    assert b8r_discovery(doc.replace("/canonical/","/lab/"),"lab").is_err()
+    assert b8r_discovery(doc.replace(r#""type":"opencode-go""#,r#""type":"openai""#),"lab").is_err()
+}

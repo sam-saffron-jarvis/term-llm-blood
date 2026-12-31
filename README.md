@@ -79,6 +79,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Bind named Grok and Copilot profiles by their selected key](B8o.md)** — Use the profile name for discovery and authorization and its type for wire format.
 - **[Run delegated Bedrock OpenAI Responses natively](B8p.md)** — Keep full Bedrock model IDs and reasoning settings through approved tool calls.
 - **[Stream delegated Bedrock Anthropic Messages natively](B8q.md)** — Decode AWS EventStream and SSE on the selected Bedrock proxy route.
+- **[List live models for named delegated OpenCode Go profiles](B8r.md)** — Fetch the selected profile’s model list without a warm inference cache.
 
 ## Where to look
 

@@ -603,6 +603,17 @@ const PvSpec *b8l_named_spec(json_t *root, const char *name) {
     return pv_spec(type);
 }
 
+const PvSpec *b8r_listing_spec(json_t *root, const char *name) {
+    // Do not opt the special debug selector or Go's retired selector in.
+    if (!name || !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
+    const PvSpec *spec = b8l_named_spec(root, name);
+    if (!spec) return NULL;
+    // Keep Go-valid roots that the native transfer cannot represent (for
+    // example, paths with repeated trailing slashes) on the SDK before
+    // opening discovery. Never normalize a base into a different mount.
+    return img_valid_root(field(json_object_get(root, "proxy"), "url")) ? spec : NULL;
+}
+
 /* Classification only, not selection validation. Keep the SDK wire in the
  * registry: only a validated foreground request opts into native Zen.
  * Go's Zen factory uses the API root and an API key, and does not consume an
