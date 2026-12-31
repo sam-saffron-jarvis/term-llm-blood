@@ -26,7 +26,7 @@ enum { B1_DEPTH = 32, B1_VISITS = 8192, B1_GLOB_MAX = 200,
 static const char *const bad_path = "workspace path must be relative, without hidden or traversal components";
 static const char *const bad_root = "workspace scope no longer identifies the approved directory";
 
-static bool relative_path(const char *s, bool dot) {
+bool b1_workspace_relative(const char *s, bool dot) {
     if (!s || !*s || strnlen(s, PATH_MAX) == PATH_MAX) return false;
     if (dot && !strcmp(s, ".")) return true;
     unsigned depth = 0;
@@ -48,7 +48,7 @@ static bool relative_path(const char *s, bool dot) {
 
 int b1_workspace_pin(const char *relative, char **absolute, const char **err) {
     *absolute = NULL;
-    if (!relative_path(relative, false)) { *err = bad_path; return -1; }
+    if (!b1_workspace_relative(relative, false)) { *err = bad_path; return -1; }
     return lt_child_pin(relative, absolute, err);
 }
 
@@ -105,7 +105,7 @@ typedef struct {
 } B1Pattern;
 
 static bool pattern_init(B1Pattern *pattern, const char *value) {
-    if (!value || strlen(value) > B1_PATTERN || !relative_path(value, true)) return false;
+    if (!value || strlen(value) > B1_PATTERN || !b1_workspace_relative(value, true)) return false;
     strcpy(pattern->text, value);
     char *save = NULL;
     for (char *part = strtok_r(pattern->text, "/", &save); part; part = strtok_r(NULL, "/", &save))
@@ -154,7 +154,7 @@ static bool validate(const char *name, json_t *args, bool scope_paths, const cha
     if (!scope_paths) return true;
     bool file = !strcmp(name, "read_file");
     const char *path = lt_str(args, "path");
-    if ((file || path) && !relative_path(path, !file)) { *err = bad_path; return false; }
+    if ((file || path) && !b1_workspace_relative(path, !file)) { *err = bad_path; return false; }
     if (file) return true;
     const char *p = lt_str(args, "pattern");
     if (!strcmp(name, "glob")) {
@@ -169,6 +169,10 @@ static bool validate(const char *name, json_t *args, bool scope_paths, const cha
     }
     *err = "invalid workspace search pattern";
     return false;
+}
+
+bool b1_workspace_validate(const char *name, json_t *args, const char **err) {
+    return validate(name, args, true, err);
 }
 
 typedef struct {
@@ -360,7 +364,7 @@ static void search(B1Search *s, size_t len, unsigned depth) {
     for (struct dirent *entry; !stop(s) && (entry = readdir(dir));) {
         if (!spend(s)) break; // count rejected entries too
         const char *name = entry->d_name;
-        if (!relative_path(name, false)) continue;
+        if (!b1_workspace_relative(name, false)) continue;
         size_t n = strlen(name), slash = len > 0;
         if (len + slash + n >= sizeof s->path) { s->truncated = true; continue; }
         if (slash) s->path[len] = '/';
@@ -428,8 +432,7 @@ static char *walk_search(int rootfd, const char *root, const char *name, json_t 
     return result;
 }
 
-char *b1_workspace_tool(int fd, const char *name, json_t *args, const char **err) {
-    const char *root = worker_root(fd);
+char *b1_workspace_tool_at(int fd, const char *root, const char *name, json_t *args, const char **err) {
     if (!root || !lt_child_root_valid(fd, root)) { *err = bad_root; return NULL; }
     if (!validate(name, args, true, err)) return NULL;
     bool own_deadline = !cm_local_deadline_ms();
@@ -452,6 +455,10 @@ char *b1_workspace_tool(int fd, const char *name, json_t *args, const char **err
     return text;
 }
 
+char *b1_workspace_tool(int fd, const char *name, json_t *args, const char **err) {
+    return b1_workspace_tool_at(fd, worker_root(fd), name, args, err);
+}
+
 static bool wire_string(const uint8_t *s, size_t n, size_t max) {
     return n <= max && (!n || (s && !memchr(s, '\0', n)));
 }
@@ -471,6 +478,10 @@ uint64_t term_b1_read(const uint8_t *raw_op, size_t op_len, int64_t fd,
         team_fd = b1_workspace_pin(cwd, &team_root, &err);
         free(cwd);
         if (team_fd >= 0) { snprintf(number, sizeof number, "%d", team_fd); text = number; }
+    } else if (!strcmp(op, "root") && fd >= 0 && fd == team_fd && team_root &&
+               lt_child_root_valid(team_fd, team_root)) {
+        // Trusted, terminal-only B2 disclosure. Never use this path as a grant.
+        text = team_root;
     } else if (!strcmp(op, "close") && fd >= 0 && fd == team_fd) {
         close(team_fd);
         team_fd = -1;

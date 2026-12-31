@@ -56,7 +56,7 @@ priv fn b1_swarm_tools_valid(names: [str], scoped: bool) -> bool {
     have_reader
 }
 
-priv fn swarm_job_decode_scoped(packet: str, scoped: bool) -> Result<SwarmJob,str> {
+priv fn swarm_job_parse(packet: str) -> Result<SwarmJob,str> {
     if packet.len() > SWARM_JOB_LIMIT || packet.contains("\0") { return .Err(SWARM_BAD_JOB) }
     let exact = swarm_job_shape(packet) catch { _ => return .Err(SWARM_BAD_JOB) }
     if !exact { return .Err(SWARM_BAD_JOB) }
@@ -72,10 +72,15 @@ priv fn swarm_job_decode_scoped(packet: str, scoped: bool) -> Result<SwarmJob,st
     }
     if !job.base.starts_with("chatgpt:/") || job.base.len() > SWARM_BASE_LIMIT { return .Err(SWARM_BAD_JOB) }
     let prefix = job.base[8..].clone()
-    if !img_route_safe("$prefix/") || job.model.is_empty() || gpt_select(CliConfig {}, "chatgpt", job.model).is_err() ||
-       !b1_swarm_tools_valid(job.tools.view_of(), scoped) {
+    if !img_route_safe("$prefix/") || job.model.is_empty() || gpt_select(CliConfig {}, "chatgpt", job.model).is_err() {
         return .Err(SWARM_BAD_JOB)
     }
+    .Ok(job)
+}
+
+priv fn swarm_job_decode_scoped(packet: str, scoped: bool) -> Result<SwarmJob,str> {
+    let job = swarm_job_parse(packet)?
+    if !b1_swarm_tools_valid(job.tools.view_of(), scoped) { return .Err(SWARM_BAD_JOB) }
     .Ok(job)
 }
 
@@ -89,7 +94,7 @@ priv fn swarm_worker_failure(message: str) -> SwarmOutcome {
     let safe = match message {
         "interrupted" | "swarm member timed out" | "swarm max-turns exceeded" |
         "invalid provider tool call" | "provider requested an unadvertised tool" |
-        "board tool failed" | "provider refused" | "provider round failed" |
+        "builder tool failed" | "board tool failed" | "provider refused" | "provider round failed" |
         "provider returned no final text" | "provider final text exceeds 8 KiB" |
         "provider request exceeds 8 MiB" | "cannot encode provider request" |
         "cannot reopen delegated proxy" | "delegated proxy root changed" |
@@ -99,7 +104,7 @@ priv fn swarm_worker_failure(message: str) -> SwarmOutcome {
     SwarmOutcome { output: "", error: safe }
 }
 
-priv fn swarm_worker_rounds(job: SwarmJob, scoped: bool) -> Result<str,str>
+priv fn swarm_worker_rounds(job: SwarmJob, scoped: bool, build: bool) -> Result<str,str>
 needs { ConfigYaml, ImageNative, MdParser, SwarmNative, McpNative, std.sys.Env, std.sys.Signals,
         std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll } {
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
@@ -109,7 +114,7 @@ needs { ConfigYaml, ImageNative, MdParser, SwarmNative, McpNative, std.sys.Env, 
     defer { let _ = ImageNative.close() }
     if gpt_open(job.config_path).is_err() { return .Err("cannot reopen delegated proxy") }
     if swarm_native("root_match").is_err() { return .Err("delegated proxy root changed") }
-    swarm_turns(watcher, job, scoped)
+    swarm_turns(watcher, job, scoped, build)
 }
 
 priv fn swarm_worker_outcome(result: Result<str,str>) -> SwarmOutcome {
@@ -128,18 +133,22 @@ needs { ConfigYaml, ImageNative, MdParser, SwarmNative, McpNative, std.sys.Env, 
         std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll } {
     // This proof must precede reading fd 0 (which would otherwise be public
     // stdin) and any config or provider operation.
-    if swarm_native("child_check").is_err() { return 1 }
+    let .Ok(mode) = swarm_native("child_check") else { return 1 }
+    let build = mode == "build" || mode == "build,test"
+    if !build && !mode.is_empty() { return 1 }
     let .Ok(input) = v12_read_stdin(SWARM_JOB_LIMIT) else { return 1 }
     let .Some(packet) = input else { return 1 }
     // An inherited descriptor, verified by the private launcher gate, grants
     // scope. The provider and the sealed JSON job cannot supply a workspace.
     let scoped = swarm_native("workspace") is .Ok("4")
-    let decoded = if scoped { swarm_job_decode_scoped(packet, true) } else { swarm_job_decode(packet) }
+    if build && !scoped { return 1 }
+    let decoded = if build { b2_swarm_job_decode(packet, mode == "build,test") }
+        else if scoped { swarm_job_decode_scoped(packet, true) } else { swarm_job_decode(packet) }
     let .Ok(job) = decoded else { return 1 }
     // Protect the actual config (including an explicit --config path) before
     // accepting provider requests. The path is from the sealed launcher job.
     if scoped && swarm_native("workspace_protect", job.config_path).is_err() { return 1 }
-    let outcome = swarm_worker_outcome(swarm_worker_rounds(job, scoped))
+    let outcome = swarm_worker_outcome(swarm_worker_rounds(job, scoped, build))
     let wire = std.json.encode(outcome)
     // Pipe framing is one JSON document followed by EOF, not stdout JSONL.
     if wire.len() > 65536 { return 1 }

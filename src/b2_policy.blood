@@ -1,0 +1,149 @@
+namespace harness
+
+priv const B2_TOOLS: str = "read_file,glob,grep,edit_file,write_file,shell"
+priv const B2_TEAM_SIZE: u64 = 2
+
+priv fn b2_has_readers(names: str) -> bool {
+    local_contains(names, "read_file") || local_contains(names, "glob") || local_contains(names, "grep")
+}
+
+priv fn b2_has_writers(names: str) -> bool {
+    local_contains(names, "edit_file") || local_contains(names, "write_file")
+}
+
+priv fn b2_profile_tools(profile: AgentProfile, ceiling: str) -> str {
+    let tools: Vec<str> = []
+    for name in B2_TOOLS.split(",") {
+        if local_contains(ceiling, name) && agent_has(profile.enabled.view_of(), name) && agent_allows(profile, name) {
+            tools.push(name.clone())
+        }
+    }
+    std.text.join(tools, ",")
+}
+
+// As with B1, compute this against the actual trusted interactive offer, then
+// retain it only after session opt-in on the validated pinned route. It is a
+// ceiling, not authorization: every isolated launch still needs its own modal.
+pub fn b2_parent_tools(profile: AgentProfile, final_names: str, opt_in: bool) -> str {
+    if b1_parent_readers(profile, final_names, opt_in).is_empty() { return "" }
+    let tools = b2_profile_tools(profile, final_names)
+    if !b2_has_writers(tools) { return "" }
+    tools
+}
+
+// Validate early for consent rendering. The native runner validates again and
+// never invokes a shell or searches PATH. Match its fixed `python3 PATH.py`
+// grammar with no alternate command spelling, quoting, or normalization.
+priv fn b2_test_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+pub fn b2_validate_test_command(command: str) -> bool {
+    if command.len() > 256 || !command.starts_with("python3 ") { return false }
+    let path = command[8..].clone()
+    if !path.ends_with(".py") { return false }
+    for part in path.split("/") {
+        if part.is_empty() { return false }
+        let first = part.byte(0)
+        if !b2_test_alnum(first) && first != '_' { return false }
+        let i: u64 = 1
+        while i < part.len() {
+            let c = part.byte(i)
+            if !b2_test_alnum(c) && c != '_' && c != '-' && c != '.' { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+// Caller must resolve via s52_worker_profile to preserve named registry
+// precedence, built-in opt-out and both pinned model allowlists. An installed
+// profile shadowing the developer key is not the built-in developer.
+pub fn b2_worker_tools(profile: AgentProfile, parent_tools: str, test_command: str) -> Result<str,str> {
+    if profile.key != "developer" || profile.source != "builtin" {
+        return .Err("isolated builds require the built-in developer profile")
+    }
+    let candidates = b2_profile_tools(profile, parent_tools)
+    if !b2_has_readers(candidates) || !b2_has_writers(candidates) {
+        return .Err("isolated build has no effective workspace reader or writer")
+    }
+    let shell = local_contains(candidates, "shell")
+    if !test_command.is_empty() {
+        if !b2_validate_test_command(test_command) { return .Err("unsupported isolated test_command; use python3 followed by one relative .py path") }
+        if !shell { return .Err("isolated test_command requires shell permission in both profiles") }
+        return .Ok(move candidates)
+    }
+    // Canonical projection always places shell last. No test grant is exposed
+    // to the worker when the exact command was omitted at launch.
+    if shell { return .Ok(candidates[..candidates.len() - 6].clone()) }
+    .Ok(move candidates)
+}
+
+priv fn b2_schema_properties(parent_tools: str) -> str {
+    let build = r#""build":{"type":"boolean","enum":[true],"description":"With cwd, explicitly request an isolated private build by the built-in developer(s). Separate terminal consent required; never auto-applies changes."}"#
+    let test_prop = if local_contains(parent_tools, "shell") {
+        r#", "test_command":{"type":"string","minLength":12,"maxLength":256,"description":"Optional, only with build:true: preapprove exactly python3 <relative-path.py> for an isolated run. No shell syntax or additional arguments."}"#
+    } else { "" }
+    "$build$test_prop"
+}
+
+test "B2 parent and built-in developer ceilings require explicit permission and never imply shell" {
+    let parent = AgentProfile {
+        key: "fixture", source: "user", chat_root: "/synthetic", chat_no_spawn: true,
+        chat_spawn_parallel: 2, chat_spawn_swarm_parallel: 2,
+        enabled: ["spawn_agent", "spawn_script", "read_file", "glob", "edit_file", "write_file", "shell"],
+        pref_disabled: ["glob", "write_file"],
+    }
+    let selected = "spawn_agent,read_file,glob,edit_file,write_file,shell,grep"
+    assert b2_parent_tools(parent, selected, false).is_empty()
+    assert b2_parent_tools(parent, "spawn_agent,read_file,shell", true).is_empty()
+    let parent_tools = b2_parent_tools(parent, selected, true)
+    assert parent_tools == "read_file,edit_file,shell"
+    let .Some(dev) = builtin_raw("developer") else { assert false; return }
+    assert b2_worker_tools(dev, parent_tools, "") == .Ok("read_file,edit_file")
+    assert b2_worker_tools(dev, parent_tools, "python3 test.py") == .Ok("read_file,edit_file,shell")
+    assert b2_worker_tools(dev, "read_file,edit_file", "python3 test.py").is_err()
+    dev.pref_disabled = ["shell"]
+    assert b2_worker_tools(dev, parent_tools, "python3 test.py").is_err()
+    dev.pref_enabled = ["read_file", "shell"]
+    assert b2_worker_tools(dev, parent_tools, "").is_err()
+    dev.pref_enabled = []
+    dev.source = "user"
+    assert b2_worker_tools(dev, parent_tools, "").is_err()
+}
+
+test "B2 test operand accepts one visible workspace Python file only" {
+    assert b2_validate_test_command("python3 tests/check-ok.py")
+    for command in ["", "python3 /test.py", "python3 ./test.py", "python3 tests/../test.py", "python3 .test.py",
+                   "python3 -test.py", "python3 tests/-check.py", "python3 tests/.py", "python3 test.py;ls", "python3 test.py more.py", "python3\ttest.py", "python3 test.py\n",
+                   "python3 -I -S test.py", "python3 tests//test.py", "python3 tests/é.py", "python3  test.py"] {
+        assert !b2_validate_test_command(command)
+    }
+}
+
+
+test "B2 roster adds only top-level opt-in fields and leaves B1 counts and parsing intact" {
+    let rows = r#"{"agent":"developer","prompt":"one"},{"agent":"developer","prompt":"two"}"#
+    let build = "{\"agents\":[$rows],\"cwd\":\"repo\",\"build\":true,\"test_command\":\"python3 test.py\"}"
+    let request = b1_roster_parse(build, 6, true, true).value()?
+    assert request.build && request.rows.len() == 2 && request.cwd == "repo"
+    assert request.test_command == "python3 test.py"
+    assert b1_roster_parse(build, 6, true).is_err()
+    let plain = "{\"agents\":[$rows],\"cwd\":\"repo\"}"
+    assert !b1_roster_parse(plain, 6, true, true).value()?.build
+    let other = r#"{"agent":"reviewer","prompt":"three"}"#
+    assert b1_roster_parse("{\"agents\":[$rows,$other],\"cwd\":\"repo\"}", 6, true, true).value()?.rows.len() == 3
+    assert b1_roster_parse("{\"agents\":[$rows,$other],\"cwd\":\"repo\",\"build\":true}", 6, true, true).is_err()
+    for suffix in [r#", "build":true"#, r#", "cwd":"repo", "build":false"#,
+                   r#", "cwd":"repo", "test_command":"python3 test.py"#,
+                   r#", "cwd":"repo", "build":true, "\u0062uild":true"#] {
+        assert b1_roster_parse("{\"agents\":[$rows]$suffix}", 6, true, true).is_err()
+    }
+    let ordinary = b1_roster_schema(6, true)
+    assert b2_roster_schema(6, true, "") == ordinary
+    let with_build = b2_roster_schema(6, true, "read_file,edit_file,shell")
+    assert mcp_body("{}", with_build).is_ok()
+    assert with_build.contains(r#""test_command""#)
+    assert b2_roster_schema(6, true, "read_file,edit_file").contains(r#""build""#)
+    assert !b2_roster_schema(6, true, "read_file,edit_file").contains(r#""test_command""#)
+}

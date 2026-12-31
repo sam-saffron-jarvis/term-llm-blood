@@ -66,8 +66,8 @@ priv fn b1_swarm_turn_defs(tools: [str], scoped: bool) -> Result<str,str> needs 
     .Ok(defs)
 }
 
-priv fn swarm_turn_calls(reply: B40ReplayTurn, tools: [str], scoped: bool) -> Result<Vec<B36HistoryCall>,str>
-needs { McpNative } {
+priv fn swarm_turn_calls(reply: B40ReplayTurn, tools: [str], scoped: bool, build: bool) -> Result<Vec<B36HistoryCall>,str>
+needs { McpNative, SwarmNative } {
     if reply.finish_reason != "tool_calls" || reply.tool_calls.is_empty() ||
        reply.tool_calls.len() > SWARM_TURN_CALL_LIMIT { return .Err("invalid provider tool call") }
 
@@ -86,7 +86,7 @@ needs { McpNative } {
         let board = call.name == "board_read" || call.name == "board_post"
         let reader = scoped && code_read_bit(call.name) != 0
         let advertised = false
-        if board || reader {
+        if board || reader || build {
             for name in tools {
                 if name == call.name { advertised = true; break }
             }
@@ -94,6 +94,7 @@ needs { McpNative } {
         if !advertised { return .Err("provider requested an unadvertised tool") }
         // Validate the full batch before even board_post can have an effect.
         let valid = if board { swarm_board_validate(call.name, call.arguments).is_ok() }
+            else if build { b2_worker_action("build_validate", call.name, call.arguments).is_ok() }
             else { b1_validate(call.name, call.arguments).is_ok() }
         if !valid { return .Err("invalid provider tool call") }
         calls.push(B36HistoryCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
@@ -101,12 +102,16 @@ needs { McpNative } {
     .Ok(move calls)
 }
 
-pub fn swarm_turns(watcher: std.sys.SignalWatcher, job: SwarmJob, scoped: bool) -> Result<str,str>
+pub fn swarm_turns(watcher: std.sys.SignalWatcher, job: SwarmJob, scoped: bool, build: bool) -> Result<str,str>
 needs { SwarmNative, ImageNative, MdParser, McpNative, std.sys.Stdio, std.sys.Tty, std.sys.Net,
         std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     let deadline = std.sys.Clock.now() + SWARM_TRANSFER_NS
-    let builder = v04_request_new_with_system(job.system, job.prompt)
-    let defs = b1_swarm_turn_defs(job.tools.view_of(), scoped)?
+    let system = job.system.clone()
+    if build {
+        system.push("\nOnly the advertised tools are available in your private copy. Use relative paths. The supervisor collects the final patch; it is not applied. If shell is offered, run the exact approved test command once, after the last edit. No writes are permitted afterward.\n")
+    }
+    let builder = v04_request_new_with_system(system, job.prompt)
+    let defs = if build { b2_worker_defs(job.tools.view_of())? } else { b1_swarm_turn_defs(job.tools.view_of(), scoped)? }
     let cursor: u64 = 0
     for turn in 0..job.max_turns {
         let _ = swarm_turn_now(watcher, deadline)?
@@ -133,11 +138,14 @@ needs { SwarmNative, ImageNative, MdParser, McpNative, std.sys.Stdio, std.sys.Tt
         // Each POST counts. A tool exchange is useful only if another POST can
         // carry its results; never dispatch any tool on a last request.
         if turn + 1 >= job.max_turns { return .Err("swarm max-turns exceeded") }
-        let calls = swarm_turn_calls(reply, job.tools.view_of(), scoped)?
+        let calls = swarm_turn_calls(reply, job.tools.view_of(), scoped, build)?
         let results: Vec<(str,str)> = []
         for call in calls {
             let _ = swarm_turn_now(watcher, deadline)?
-            let result: Result<str,str> = if scoped && code_read_bit(call.name) != 0 {
+            let action = build && call.name != "board_read" && call.name != "board_post"
+            let result: Result<str,str> = if action {
+                b2_worker_action("build_tool", call.name, call.arguments)
+            } else if scoped && code_read_bit(call.name) != 0 {
                 // FD 4 is the scope proven by child_check and the workspace
                 // gate. Tool arguments cannot change or reopen that grant.
                 match b1_read(4, call.name, call.arguments) {
@@ -152,6 +160,7 @@ needs { SwarmNative, ImageNative, MdParser, McpNative, std.sys.Stdio, std.sys.Tt
                 .Ok(value) => results.push((call.id.clone(), value)),
                 .Err(message) => {
                     if message == "interrupted" { return .Err("interrupted") }
+                    if action { return .Err("builder tool failed") }
                     return .Err("board tool failed")
                 },
             }

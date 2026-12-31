@@ -8,6 +8,10 @@ Experimental port of [term-llm](https://github.com/term-llm/term-llm). The goal 
 
 In an eligible interactive chat, ask the developer to read a file in `repo/` using `cwd: "repo"`. The terminal shows the directory and tools before you approve. Omitting `cwd` gives the worker no workspace. [Setup, examples and limits](B1.md).
 
+## Try isolated builders
+
+For a small, reviewable edit, add `build: true` to a scoped developer assignment. This opts into a **private copy**, not permission to modify your project. Review the returned diff and the test outcome separately. [Examples, limits and platform requirements](B2.md). For a local demonstration, run `python3 -B tests/b2_repository.py "$PWD/term-llm"` from a full Git clone on a supported Linux host. No model account is required for that test.
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

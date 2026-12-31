@@ -1,0 +1,51 @@
+namespace harness
+
+// No builder flag is accepted on the public worker packet. The native launch
+// proof, never a model-supplied tool name, selects this validation path.
+priv fn b2_swarm_job_decode(packet: str, test_approved: bool) -> Result<SwarmJob,str> {
+    let job = swarm_job_parse(packet)?
+    if job.member > 2 || job.max_turns > 4 { return .Err(SWARM_BAD_JOB) }
+    let seen: Set<str> = Set.new()
+    let reader = false
+    let writer = false
+    let test_tool = false
+    let board_read = false
+    let board_post = false
+    for name in job.tools {
+        if !seen.insert(name.clone()) { return .Err(SWARM_BAD_JOB) }
+        match name {
+            "read_file" | "glob" | "grep" => { reader = true },
+            "edit_file" | "write_file" => { writer = true },
+            "shell" => { test_tool = true },
+            "board_read" => { board_read = true },
+            "board_post" => { board_post = true },
+            _ => return .Err(SWARM_BAD_JOB),
+        }
+    }
+    if !reader || !writer || test_tool != test_approved || board_read != board_post ||
+        (!board_read && job.member != 1) { return .Err(SWARM_BAD_JOB) }
+    .Ok(job)
+}
+
+priv fn b2_worker_action(op: str, name: str, args: str = "") -> Result<str,str> needs { SwarmNative } {
+    // Bound allocation before escaping. Native dispatch checks the final
+    // envelope against the same 256 KiB ceiling before parsing it.
+    if args.len() > SWARM_NATIVE_PACKET_CAP { return .Err("builder tool arguments exceed limit") }
+    // Keep the original argument string intact, including duplicate keys. The
+    // native side strictly decodes and validates against the sealed grant.
+    let payload = "{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(args)}}"
+    swarm_native(op, payload)
+}
+
+priv fn b2_worker_defs(tools: [str]) -> Result<str,str> needs { SwarmNative } {
+    let board = swarm_board_defs(tools)
+    let defs = board[0..board.len() - 1].clone()
+    for name in tools {
+        if name == "board_read" || name == "board_post" { continue }
+        let def = b2_worker_action("build_define", name)?
+        if defs.len() > 1 { defs.push(",") }
+        defs.push(def)
+    }
+    defs.push("]")
+    .Ok(move defs)
+}

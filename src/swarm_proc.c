@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "swarm_native.h"
 #include "b1_read.h"
+#include "b2_copy.h"
+#include "b2_team.h"
 #include "lt.h"
 
 #include <errno.h>
@@ -28,7 +30,7 @@
 
 enum {
     SLOT_COUNT = 128, JOB_MAX = 1024 * 1024, PACKET_MAX = 64 * 1024,
-    ROOT_MAX = 2048, BOARD_FD = 3, WORKSPACE_FD = 4, FIRST_TEMP_FD = 5,
+    ROOT_MAX = 2048, BOARD_FD = 3, WORKSPACE_FD = 4, FIRST_TEMP_FD = B2_TEAM_EVIDENCE_FD + 1,
     SIZE_SEALS = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK,
     INPUT_SEALS = SIZE_SEALS | F_SEAL_WRITE,
     EXEC_FAILED = 127,
@@ -38,7 +40,9 @@ struct swarm_slot {
     pid_t pid;
     int output;
     size_t len;
-    bool eof;
+    bool eof, build_started, build_done;
+    b2_copy *copy;
+    int evidence_fd;
     uint8_t packet[PACKET_MAX];
 };
 
@@ -49,6 +53,8 @@ static struct sigaction saved_pipe;
 static char parent_root[ROOT_MAX], checked_root[ROOT_MAX];
 static char parent_workspace_root[PATH_MAX], checked_workspace_root[PATH_MAX];
 static int workspace_fd = -1;
+static bool parent_build;
+static char parent_test[257];
 
 /* A tracked PID is still our child (possibly a zombie), so its PID and group
  * cannot be recycled. Kill the PID as well: setsid may not have run yet. */
@@ -73,12 +79,23 @@ static void release_slot(struct swarm_slot *slot) {
     slot->eof = false;
 }
 
+static void release_build(struct swarm_slot *slot) {
+    if (slot->evidence_fd >= 0) close(slot->evidence_fd);
+    slot->evidence_fd = -1;
+    b2_copy_free(slot->copy);
+    slot->copy = NULL;
+    slot->build_done = false;
+}
+
 static void drain_slots(void) {
     for (unsigned i = 0; i < SLOT_COUNT; i++) kill_slot(&slots[i]);
     for (unsigned i = 0; i < SLOT_COUNT; i++) {
-        if (slots[i].pid <= 0) continue;
-        (void)wait_slot(&slots[i], NULL, 0);
-        release_slot(&slots[i]);
+        if (slots[i].pid > 0) {
+            (void)wait_slot(&slots[i], NULL, 0);
+            release_slot(&slots[i]);
+        }
+        if (slots[i].copy) release_build(&slots[i]);
+        slots[i].build_started = false;
     }
 }
 
@@ -117,11 +134,43 @@ size_t sw_proc_begin(const char *root, int workspace, uint8_t *out, size_t cap) 
     return sw_packet(true, NULL, 0, out, cap);
 }
 
+size_t sw_proc_begin_build(const char *root, int workspace, const char *test,
+                           uint8_t *out, size_t cap) {
+    if (workspace < 0 || !b2_team_test_valid(test))
+        return sw_error("invalid approved builder scope", out, cap);
+    size_t n = sw_proc_begin(root, workspace, out, cap);
+    if (!n || out[0] != '+') return n;
+    // Pin contents once before any worker starts, including a concurrent team.
+    // Copy-time credential checks use the trusted parent configuration.
+    char error[192];
+    slots[0].evidence_fd = -1;
+    if (!lt_child_root_valid(workspace_fd, parent_workspace_root)) {
+        (void)sw_proc_stop(out, cap);
+        return sw_error("approved builder workspace is unavailable", out, cap);
+    }
+    if (b2_copy_create_at(workspace_fd, parent_workspace_root, &slots[0].copy, error, sizeof error) < 0) {
+        (void)sw_proc_stop(out, cap);
+        return sw_error(error, out, cap);
+    }
+    if (!lt_child_root_valid(workspace_fd, parent_workspace_root)) {
+        (void)sw_proc_stop(out, cap);
+        return sw_error("approved builder workspace changed during snapshot", out, cap);
+    }
+    close(workspace_fd);
+    workspace_fd = -1;
+    explicit_bzero(parent_workspace_root, sizeof parent_workspace_root);
+    memcpy(parent_test, test, strlen(test) + 1);
+    parent_build = true;
+    return n;
+}
+
 void sw_proc_reap(void) {
     drain_slots();
     if (workspace_fd >= 0) close(workspace_fd);
     workspace_fd = -1;
     explicit_bzero(parent_workspace_root, sizeof parent_workspace_root);
+    explicit_bzero(parent_test, sizeof parent_test);
+    parent_build = false;
     broken = true;
 }
 
@@ -169,26 +218,35 @@ fail:
 
 /* Retain ordinary TLS/transport configuration but never a stale private
  * launch context. Compose all application-owned env entries before fork. */
-static char **worker_env(char *owner, char *root, char *board, char *workspace) {
+static char **worker_env(char *owner, char *root, char *board, char *workspace, char *test) {
     size_t count = 0;
     while (environ[count]) count++;
-    char **env = calloc(count + 5, sizeof(*env));
+    char **env = calloc(count + 6, sizeof(*env));
     if (!env) return NULL;
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
         if (!strncmp(environ[i], "TERM_LLM_CHILD", sizeof("TERM_LLM_CHILD") - 1) ||
             !strncmp(environ[i], "TERM_LLM_SWARM_", sizeof("TERM_LLM_SWARM_") - 1)) continue;
+        // The builder broker needs only trusted proxy TLS/guard settings.
+        // The separately sandboxed test receives none of these settings.
+        if (test && strncmp(environ[i], "HOME=", 5) &&
+            strncmp(environ[i], "XDG_CONFIG_HOME=", 16) &&
+            strncmp(environ[i], "XDG_DATA_HOME=", 14) &&
+            strncmp(environ[i], "XDG_STATE_HOME=", 15) &&
+            strncmp(environ[i], "SSL_CERT_FILE=", 14) &&
+            strncmp(environ[i], "SSL_CERT_DIR=", 13)) continue;
         env[n++] = environ[i];
     }
     env[n++] = owner;
     env[n++] = root;
     env[n++] = board;
-    if (workspace) env[n] = workspace;
+    if (workspace) env[n++] = workspace;
+    if (test) env[n] = test;
     return env;
 }
 
 static void worker_exec(pid_t owner, int input, int output, int quiet, int board,
-                        int workspace, char **env) {
+                        int workspace, int evidence, char **env) {
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != owner || setsid() < 0 ||
         dup2(input, STDIN_FILENO) < 0 || dup2(output, STDOUT_FILENO) < 0 ||
         dup2(quiet, STDERR_FILENO) < 0)
@@ -199,7 +257,10 @@ static void worker_exec(pid_t owner, int input, int output, int quiet, int board
         close(BOARD_FD);
     }
     if (workspace >= 0 && dup2(workspace, WORKSPACE_FD) < 0) _exit(EXEC_FAILED);
-    if (close_range(workspace >= 0 ? FIRST_TEMP_FD : WORKSPACE_FD, UINT_MAX, 0) < 0)
+    if (evidence >= 0 && dup2(evidence, B2_TEAM_EVIDENCE_FD) < 0) _exit(EXEC_FAILED);
+    unsigned first_close = evidence >= 0 ? FIRST_TEMP_FD :
+        workspace >= 0 ? B2_TEAM_EVIDENCE_FD : WORKSPACE_FD;
+    if (close_range(first_close, UINT_MAX, 0) < 0)
         _exit(EXEC_FAILED);
 
     struct sigaction defaults = {.sa_handler = SIG_DFL};
@@ -225,17 +286,36 @@ size_t sw_proc_spawn(unsigned index, const uint8_t *job, size_t len, int board_f
     int input = -1, quiet = -1, board = -1, pipefd[2] = {-1, -1};
     char owner_env[64], root_env[sizeof(SW_ROOT) + ROOT_MAX];
     char workspace_env[sizeof(SW_WORKSPACE_ROOT) + PATH_MAX];
+    char test_env[sizeof(B2_TEAM_TEST_ENV) + sizeof parent_test];
     char **env = NULL;
+    int member_workspace = workspace_fd;
+    struct swarm_slot *slot = &slots[index];
+    const char *workspace_root = parent_workspace_root;
     pid_t owner = getpid(), pid = -1;
     snprintf(owner_env, sizeof owner_env, SW_OWNER "=%ld", (long)owner);
     snprintf(root_env, sizeof root_env, SW_ROOT "=%s", parent_root);
-    if (workspace_fd >= 0) {
-        if (board_fd < 0 || !lt_child_root_valid(workspace_fd, parent_workspace_root))
-            goto done;
-        snprintf(workspace_env, sizeof workspace_env, SW_WORKSPACE_ROOT "=%s", parent_workspace_root);
+    if (parent_build) {
+        if (index >= B2_TEAM_MEMBER_MAX || slot->build_started || !slots[0].copy ||
+            (index != 0 && !slots[0].build_started)) goto done;
+        if (index != 0) {
+            char error[192];
+            slot->evidence_fd = -1;
+            if (b2_copy_create(b2_copy_baseline_fd(slots[0].copy), &slot->copy, error, sizeof error) < 0)
+                goto done;
+        }
+        if (!slot->copy || (slot->evidence_fd = raise_fd(b2_team_evidence_create())) < 0) goto done;
+        member_workspace = raise_fd(fcntl(b2_copy_workspace_fd(slot->copy), F_DUPFD_CLOEXEC, FIRST_TEMP_FD));
+        if (member_workspace < 0) goto done;
+        workspace_root = b2_copy_workspace(slot->copy);
+        snprintf(test_env, sizeof test_env, B2_TEAM_TEST_ENV "=%s", parent_test);
+    }
+    if (member_workspace >= 0) {
+        if (!workspace_root || board_fd < 0 || !lt_child_root_valid(member_workspace, workspace_root) ||
+            strlen(workspace_root) >= PATH_MAX) goto done;
+        snprintf(workspace_env, sizeof workspace_env, SW_WORKSPACE_ROOT "=%s", workspace_root);
     }
     env = worker_env(owner_env, root_env, board_fd >= 0 ? SW_BOARD "=1" : SW_BOARD "=0",
-                     workspace_fd >= 0 ? workspace_env : NULL);
+                     member_workspace >= 0 ? workspace_env : NULL, parent_build ? test_env : NULL);
     if (!env || (input = job_input(job, len)) < 0 ||
         (quiet = raise_fd(open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW))) < 0 ||
         pipe2(pipefd, O_CLOEXEC) < 0)
@@ -251,8 +331,10 @@ size_t sw_proc_spawn(unsigned index, const uint8_t *job, size_t len, int board_f
     sigset_t all, previous;
     if (sigfillset(&all) < 0 || pthread_sigmask(SIG_BLOCK, &all, &previous) != 0) goto done;
     pid = fork();
-    if (pid == 0) worker_exec(owner, input, pipefd[1], quiet, board, workspace_fd, env);
+    if (pid == 0) worker_exec(owner, input, pipefd[1], quiet, board, member_workspace,
+                              parent_build ? slot->evidence_fd : -1, env);
     if (pid > 0) {
+        if (parent_build) slot->build_started = true;
         slots[index].pid = pid;
         slots[index].output = pipefd[0];
         pipefd[0] = -1;
@@ -260,6 +342,7 @@ size_t sw_proc_spawn(unsigned index, const uint8_t *job, size_t len, int board_f
     if (pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0) pid = -1;
 
 done:
+    if (parent_build && member_workspace >= 0) close(member_workspace);
     if (input >= 0) close(input);
     if (quiet >= 0) close(quiet);
     if (board >= 0) close(board);
@@ -286,6 +369,7 @@ size_t sw_proc_poll(unsigned index, uint8_t *out, size_t cap) {
             kill_slot(slot);
             (void)wait_slot(slot, NULL, 0);
             release_slot(slot);
+            if (slot->copy) release_build(slot);
             return sw_error(SW_MEMBER_ERROR, out, cap);
         }
         if (n > 0) {
@@ -307,11 +391,26 @@ size_t sw_proc_poll(unsigned index, uint8_t *out, size_t cap) {
     }
 
     if (!WIFEXITED(status) && !WIFSIGNALED(status)) return sw_packet(true, NULL, 0, out, cap);
-    size_t reply = WIFEXITED(status) && !WEXITSTATUS(status) && slot->len
-        ? sw_packet(true, slot->packet, slot->len, out, cap)
-        : sw_error(SW_MEMBER_ERROR, out, cap);
+    bool success = WIFEXITED(status) && !WEXITSTATUS(status) && slot->len;
+    size_t reply = success ? sw_packet(true, slot->packet, slot->len, out, cap)
+                           : sw_error(SW_MEMBER_ERROR, out, cap);
     release_slot(slot);
+    if (slot->copy) {
+        if (success && reply) slot->build_done = true;
+        else release_build(slot);
+    }
     return reply;
+}
+
+size_t sw_proc_patch_build(unsigned index, uint8_t *out, size_t cap) {
+    if (!active || broken || !parent_build || index >= B2_TEAM_MEMBER_MAX ||
+        slots[index].pid || !slots[index].copy || !slots[index].build_done)
+        return sw_error("builder evidence unavailable", out, cap);
+    struct swarm_slot *slot = &slots[index];
+    size_t n = b2_team_evidence(b2_copy_baseline_fd(slot->copy), b2_copy_workspace_fd(slot->copy),
+                               slot->evidence_fd, out, cap);
+    release_build(slot);
+    return n;
 }
 
 static bool descriptor_target(int fd, const char *name, bool exact) {
@@ -370,6 +469,13 @@ bool sw_proc_child_check(bool *board_enabled) {
     if (workspace && (!enabled || strnlen(workspace, sizeof checked_workspace_root) >= sizeof checked_workspace_root ||
         !lt_child_root_valid(WORKSPACE_FD, workspace) || fcntl(WORKSPACE_FD, F_SETFD, FD_CLOEXEC) < 0))
         return false;
+    const char *test = getenv(B2_TEAM_TEST_ENV);
+    if (test) {
+        struct stat input;
+        if (!workspace || fstat(STDIN_FILENO, &input) < 0 ||
+            !b2_team_child_init(STDIN_FILENO, (size_t)input.st_size, B2_TEAM_EVIDENCE_FD, test))
+            return false;
+    }
     if (getppid() != parent) return false;
     if (workspace) memcpy(checked_workspace_root, workspace, strlen(workspace) + 1);
     memcpy(checked_root, root, strlen(root) + 1);

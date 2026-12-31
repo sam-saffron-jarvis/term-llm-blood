@@ -16,7 +16,28 @@ priv fn b1_consent_reader_names(readers: str) -> str {
     out
 }
 
-priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "") -> str {
+// Render only the fixed tools admitted to an isolated builder. Shell in
+// this list means an exact test command, never the parent shell tool.
+priv fn b2_consent_tool_names(tools: str) -> str {
+    let seen = ""
+    let out = ""
+    let reader = false
+    let writer = false
+    for name in tools.split(",") {
+        if !local_contains("read_file,glob,grep,edit_file,write_file,shell", name) || local_contains(seen, name) { return "" }
+        if local_contains("read_file,glob,grep", name) { reader = true }
+        if local_contains("edit_file,write_file", name) { writer = true }
+        if !out.is_empty() {
+            seen.push(",")
+            out.push(", ")
+        }
+        seen.push(name)
+        out.push(if name == "shell" { "shell (approved test only)" } else { name })
+    }
+    if reader && writer { move out } else { "" }
+}
+
+priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "", worker_build: str = "") -> str {
     if names.is_empty() { return "" }
     let delegation = spawn_cap > 0 && spawn_cap <= 32 && swarm_cap >= 2 && swarm_cap <= 8
     if (spawn_cap != 0 || swarm_cap != 0) && !delegation { return "" }
@@ -26,6 +47,15 @@ priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, 
     if scoped {
         for reader in worker_readers.split(",") {
             if !local_contains(names, reader) { return "" }
+        }
+    }
+    let builder = !worker_build.is_empty()
+    let build_names = if builder { b2_consent_tool_names(worker_build) } else { "" }
+    if builder {
+        if !scoped || build_names.is_empty() { return "" }
+        for name in worker_build.split(",") {
+            if !local_contains(names, name) { return "" }
+            if local_contains("read_file,glob,grep", name) && !local_contains(worker_readers, name) { return "" }
         }
     }
     // Never display profile text or bundle paths; allow only the fixed names.
@@ -69,6 +99,10 @@ priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, 
             out.push("\nTeams: swarm_run (2-$swarm_cap workers, shared board only without cwd).\n")
             out.push("Optional read-only subdirectory: $readers (subject to worker profiles).\n")
         } else { out.push("\nTeams: swarm_run (2-$swarm_cap workers, shared board only).\n") }
+        if builder {
+            out.push("Isolated build (build:true + cwd): $build_names.\n")
+            out.push("Built-in developer only; each build has a separate scope approval.\n")
+        }
         out.push("Each launch, continuation, or team needs separate approval.\n")
         out.push("Workers use this chat's pinned ChatGPT model.\n")
     }
@@ -77,8 +111,8 @@ priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, 
     out
 }
 
-priv fn t52_consent_frame(names: str, size: std.sys.Winsize, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "") -> str {
-    let summary = t52_consent_summary(names, spawn_cap, swarm_cap, worker_readers)
+priv fn t52_consent_frame(names: str, size: std.sys.Winsize, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "", worker_build: str = "") -> str {
+    let summary = t52_consent_summary(names, spawn_cap, swarm_cap, worker_readers, worker_build)
     if summary.is_empty() || size.cols < 28 { return "" }
     let width = size.cols.to_u64() - 1
     let frame = ui_wrap(summary, width, "")
@@ -112,11 +146,11 @@ needs { McpNative, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.sys.Poll, st
     .Ok((key == "y" || key == "Y") && current.cols == size.cols && current.rows == size.rows)
 }
 
-priv fn t52_consent(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "") -> Result<bool,str>
+priv fn t52_consent(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "", worker_build: str = "") -> Result<bool,str>
 needs { McpNative, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.sys.Poll, std.sys.Clock } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
     let size = ui_size()
-    let frame = t52_consent_frame(names, size, spawn_cap, swarm_cap, worker_readers)
+    let frame = t52_consent_frame(names, size, spawn_cap, swarm_cap, worker_readers, worker_build)
     if frame.is_empty() { return .Ok(false) }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return .Err("cannot watch session approval signals"),
@@ -170,4 +204,17 @@ test "B1 session disclosure names only the parent-approved reader ceiling" {
     assert t52_consent_summary("glob,memory_recall,$family", 6, 8, "read_file").is_empty()
     assert t52_consent_summary("read_file,memory_recall", 0, 0, "read_file").is_empty()
     assert !t52_consent_summary(names, 6, 8).contains("cwd")
+}
+
+test "B2 startup disclosure cannot grant tools outside the session ceiling" {
+    let family = s52_profile_spawn_names()
+    let names = "read_file,grep,edit_file,shell,memory_recall,$family"
+    let ceiling = "read_file,edit_file,shell"
+    let text = t52_consent_summary(names, 6, 8, "read_file", ceiling)
+    assert text.contains("Isolated build (build:true + cwd): read_file, edit_file, shell (approved test only).")
+    assert !t52_consent_summary(names, 6, 8, "read_file").contains("Isolated build")
+    assert t52_consent_summary(names, 6, 8, "read_file", "read_file,write_file").is_empty()
+    assert t52_consent_summary(names, 6, 8, "read_file", "read_file,grep,edit_file").is_empty()
+    assert t52_consent_summary(names, 6, 8, "read_file", "read_file,shell").is_empty()
+    assert t52_consent_summary(names, 6, 8, "read_file", "read_file,edit_file,edit_file").is_empty()
 }

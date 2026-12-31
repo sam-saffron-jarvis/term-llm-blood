@@ -1,6 +1,7 @@
 #pragma once
 
 #include <jansson.h>
+#include <stdbool.h>
 #include <stddef.h>
 
 /* Strict project-relative proper subdirectory. On success the caller owns
@@ -12,6 +13,11 @@ const char *b1_workspace_root(int fd);
  * tools are implemented. A caller must enforce its own per-worker ceiling. */
 json_t *b1_workspace_definition(const char *name);
 char *b1_workspace_tool(int fd, const char *name, json_t *args, const char **err);
+
+/* Reused by a native builder bound to its own trusted workspace identity. */
+bool b1_workspace_relative(const char *path, bool dot);
+bool b1_workspace_validate(const char *name, json_t *args, const char **err);
+char *b1_workspace_tool_at(int fd, const char *root, const char *name, json_t *args, const char **err);
 
 /* Shared native loading and formatting. The caller owns fd and returned text. */
 char *b1_load_fd(int fd, size_t limit, size_t *len, const char **err);

@@ -53,6 +53,8 @@ needs { ImageNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
     local_interactive(watcher, mut s, call, readers)
 }
 
+// Explicit single builds use the same foreground supervisor as teams, with
+// one job and no board tools. No builder ever enters the resumable pool.
 priv fn s52_team_interactive(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, call: CodeCall) -> Result<str,str>
 needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
     // Calls dispatch serially. No single launch can start while this team is
@@ -61,9 +63,17 @@ needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
         .Ok(state) => { if state != "idle" { return .Ok("Tool error: individual workers are still active") } },
         .Err(error) => return .Ok("Tool error: $error"),
     }
-    let roster = match b1_roster_ready(cfg, s.launch_model, call.arguments, s.swarm_cap, s.worker_readers) {
+    let request = if call.name == "spawn_agent" {
+        b2_spawn_ready(cfg, s.launch_model, call.arguments, s.worker_build)
+    } else {
+        b2_roster_ready(cfg, s.launch_model, call.arguments, s.swarm_cap, s.worker_readers, s.worker_build)
+    }
+    let roster = match request {
         .Ok(value) => value,
         .Err(error) => return .Ok("Tool error: $error"),
+    }
+    if roster.build && (s.worker_build.is_empty() || roster.cwd.is_empty() || roster.build_tools.len() != roster.members.len()) {
+        return .Ok("Tool error: isolated build unavailable")
     }
     // Keep the same concrete directory pinned across the approval modal,
     // launch, supervision and teardown, including denial and cancellation.
@@ -74,11 +84,21 @@ needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
         }
     }
     defer { if workspace >= 0 { b1_close(workspace) } }
-    let approved = if workspace < 0 { s52_swarm_consent(watcher, mut s, call.arguments)? }
+    let approved = if roster.build {
+        let .Ok(source) = b1_read_native("root", workspace, "", "") else {
+            return .Ok("Tool error: approved build source unavailable")
+        }
+        b2_build_consent(watcher, mut s, call.name, call.arguments, source, roster.build_tools.view_of(), roster.test_command)?
+    } else if workspace < 0 { s52_swarm_consent(watcher, mut s, call.arguments)? }
         else { b1_swarm_consent(watcher, mut s, call.arguments, roster.cwd, roster.readers.view_of())? }
     if !approved { return .Ok("Tool call denied by user") }
     let _ = code_chat_signal(watcher)?
-    match s52_engine(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.readers.view_of()) {
+    let outcome = if roster.build {
+        s52_engine_build(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.build_tools.view_of(), roster.test_command)
+    } else {
+        s52_engine(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.readers.view_of())
+    }
+    match outcome {
         .Ok(value) => .Ok(value),
         .Err(error) => {
             if error == "exit" || error == "interrupted" { .Err(error) }
@@ -108,11 +128,13 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
         let model = if crossed { s.launch_model } else { s.model }
         let route = std.json.encode("$provider:$model")
         let _ = local_native("turn","{\"provider\":$route}")?
-        let merged = mcp_body(body,s.local_defs)?
+        // Keep the trusted B1 catalog intact across saved-session switches.
+        let merged = if s.worker_build.is_empty() { mcp_body(body,s.local_defs)? }
+            else { mcp_body(body,b2_spawn_schema(s.local_defs, s.worker_build)?)? }
         body = move merged
     }
     if s.swarm_cap >= 2 {
-        let merged = mcp_body(body, b1_roster_schema(s.swarm_cap, !s.worker_readers.is_empty()))?
+        let merged = mcp_body(body, b2_roster_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build))?
         body = move merged
     }
     if !s.mcp.is_empty() { let merged = mcp_body(body,s.mcp)?; body = move merged }
@@ -172,7 +194,8 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
             let builtin = local_contains(s.local_names,c.name)
             let script = s.code_enabled && local_script(c.name)
             let single = s.spawn_cap > 0 && (c.name == "spawn_agent" || c.name == "continue_agent")
-            let receipt = if team { s52_team_interactive(watcher,mut s,cfg,c)? }
+            let build = single && c.name == "spawn_agent" && b2_spawn_requested(c.arguments)
+            let receipt = if team || build { s52_team_interactive(watcher,mut s,cfg,c)? }
             else if single { s52_single_interactive(watcher,mut s,cfg,c)? }
             else if builtin { local_interactive(watcher,mut s,c)? } else if script {
                 let budget_ms = code_chat_turn_budget(s)?
@@ -194,7 +217,12 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                     session_note_tool(mut s.session_tools,"mcp")
                 }
             }
-            if s.code_trace.len() < 32768 {
+            // Keep native build evidence inspectable even when a model omits
+            // or misstates it. Only the live detail view gets this local trace.
+            if build || (team && b2_spawn_requested(c.arguments)) {
+                if !s.code_trace.is_empty() { s.code_trace.push("\n") }
+                s.code_trace.push(b2_build_trace(c.name, receipt))
+            } else if s.code_trace.len() < 32768 {
                 if !s.code_trace.is_empty() { s.code_trace.push("\n") }
                 if team { s.code_trace.push("swarm_run | Status: ${tool_outcome(c.name, receipt)}") }
                 else { s.code_trace.push(code_trace(c.name,c.arguments,receipt)) }

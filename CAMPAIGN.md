@@ -7,8 +7,8 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | S52 · starting point | After opt-in, launch a single tool-less worker and a board-only team from native chat | Previously verified on 0.0.25 |
 | B0 · toolchain | Rebuild on Blood 0.0.28, preserve the inherited test suite | Verified |
 | B1 · readers | A child and a team can find and read real files under an approved root, without write access | [Verified](B1.md) |
-| B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | In progress |
-| B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | Queued |
+| B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | [Verified, constrained tests](B2.md) |
+| B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | In progress |
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | Queued |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | Queued |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | Queued |
@@ -37,3 +37,11 @@ Single workers and concurrent team members can read an approved existing project
 The [paired PTY test](tests/b1_parity.py) asks the built-in developer to read a fresh random value from `repo/beacon.txt`, with a decoy in the parent directory. The Go reference (v0.9.170) and B1 both returned the value in a completed child receipt and displayed the answer (four Responses requests). B0 rejected the same `cwd` before launching the worker (two requests). The test uses a local provider. The provider selector is the same; Go sends it literally and Blood splits off effort. Approval UI and supported tool sets differ. This proves relative workspace reads, not equivalent confinement or full team parity.
 
 Run `python3 -B tests/b1_parity.py /absolute/path/to/binary MODE` with `go`, `b0` or `b1` for the corresponding expected outcome. `tests/test_b1_journey.py` separately checks continuation and concurrent team reads with the board. Final checks: 1,253 native tests, 964 CLI scripts, Go controls and independent re-review passed.
+
+## B2 · isolated builders
+
+The [repository exercise](tests/b2_repository.py) unpacks the entire B1 commit and adds a small checker (1,979 files total). Two concurrent developers read the same line in `src/b1_profile.blood`, coordinate through the board, edit the error message differently, and run the approved Python check in separate working copies. Both patches passed `git apply --check` and reproduced the expected bytes when applied independently. The original tree was unchanged. The provider is scripted on loopback; the terminal, workers, file operations, checks, and patch application are real. This is not a self-hosted compiler build.
+
+The [paired journey](tests/b2_parity.py) uses the same underlying read, edit and test assignment. Go edits a disposable copy directly, with separate shell approval. B1 rejects the build arguments; B2 returns a verified diff from a private copy. The new modes are deliberately narrower than Go: one or two foreground developers, bounded text changes and an optional exact `python3 path.py` test under Linux Landlock and seccomp. No arbitrary shell and no automatic patch application. [Details](B2.md).
+
+Final verification: 1,263 native tests, 966 executable scripts, the Go controls and independent re-review passed. Coverage includes the 32 MiB / 4,096-entry source boundary, escaped edits, switching saved sessions and cancellation.

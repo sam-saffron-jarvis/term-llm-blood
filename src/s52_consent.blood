@@ -49,7 +49,62 @@ needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys
     s52_swarm_decision(watcher, mut s, args, scope)
 }
 
-priv fn s52_swarm_decision(watcher: std.sys.SignalWatcher, mut s: ChatState, args: str, scope: str) -> Result<bool,str>
+priv fn b2_build_scope(tool: str, quoted_cwd: str, tools: [str], quoted_command: str = "") -> str {
+    let team = tool == "swarm_run"
+    if team {
+        if tools.len() < 2 || tools.len() > 8 { return "" }
+    } else if tool != "spawn_agent" || tools.len() != 1 { return "" }
+    if quoted_cwd.is_empty() { return "" }
+    let scope = "Isolated build on this chat's pinned model.\n"
+    scope.push("Source subdirectory: $quoted_cwd (one private copy per worker).\n")
+    if team { scope.push("Every worker has board_read and board_post.\n") }
+    scope.push("Tools by assignment order:\n")
+    let allow_test = !quoted_command.is_empty()
+    let index: u64 = 0
+    for csv in tools {
+        let admitted = b2_consent_tool_names(csv)
+        if admitted.is_empty() || local_contains(csv, "shell") != allow_test { return "" }
+        index += 1
+        scope.push("$index: $admitted\n")
+    }
+    if quoted_command.is_empty() { scope.push("No test command; shell disabled.\n") }
+    else {
+        scope.push("Exact isolated test command: $quoted_command\n")
+        scope.push("Once per copy; the worker can edit the test before running it.\n")
+    }
+    scope.push("Inputs and tool results may reach the selected provider.\n")
+    scope.push("Review the returned patch; nothing is applied to the source.")
+    move scope
+}
+
+// Quote validated values with the same ASCII-safe renderer as the exact
+// arguments, so controls cannot change the modal's trusted scope.
+priv fn b2_consent_quote(value: str) -> str needs { McpNative } {
+    let prefix = "{\"value\":"
+    let encoded = std.json.encode(value)
+    let preview = match mcp_native("preview", "$prefix$encoded}") {
+        .Ok(v) => v,
+        .Err(_) => return "",
+    }
+    if preview.len() < prefix.len() + 3 || !preview.starts_with(prefix) || !preview.ends_with("\"}") { return "" }
+    preview[prefix.len()..preview.len() - 1].clone()
+}
+
+// Only call for the validated B2 launch. The positional tool list and command
+// must be the exact grant used to open each private copy, not model-written
+// text. The caller must not downgrade a denied build to a B1 launch.
+priv fn b2_build_consent(watcher: std.sys.SignalWatcher, mut s: ChatState, tool: str, args: str, cwd: str, tools: [str], test_command: str = "") -> Result<bool,str>
+needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    if cwd.is_empty() { return .Ok(false) }
+    let quoted_cwd = b2_consent_quote(cwd)
+    let quoted_command = if test_command.is_empty() { "" } else { b2_consent_quote(test_command) }
+    if !test_command.is_empty() && quoted_command.is_empty() { return .Ok(false) }
+    let scope = b2_build_scope(tool, quoted_cwd, tools, quoted_command)
+    if scope.is_empty() { return .Ok(false) }
+    s52_swarm_decision(watcher, mut s, args, scope, tool, true)
+}
+
+priv fn s52_swarm_decision(watcher: std.sys.SignalWatcher, mut s: ChatState, args: str, scope: str, tool: str = "swarm_run", build: bool = false) -> Result<bool,str>
 needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
     let preview = match mcp_native("preview", args) {
@@ -59,7 +114,7 @@ needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys
     loop {
         let size = ui_size()
         let frame = if scope.is_empty() { s52_swarm_frame(preview, size, s.color) }
-            else { mcp_confirm("swarm_run", preview, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), s.color, scope) }
+            else { mcp_confirm(tool, preview, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), s.color, scope) }
         if frame.is_empty() || McpNative.prompt() == 0 { return .Ok(false) }
         let _ = info_draw(frame, "")?
         s.previous = ""
@@ -79,6 +134,14 @@ needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys
         }
         if pending.is_some() { return .Err("exit") }
         let _ = chat_draw(mut s)?
+        if build {
+            let now = ui_size()
+            if now.cols != size.cols || now.rows != size.rows { return .Ok(false) }
+            let late = std.sys.Signals.try_recv(watcher) catch {
+                std.sys.IoError { .. } => return .Err("exit"),
+            }
+            if late.is_some() { return .Err("exit") }
+        }
         return .Ok(true)
     }
 }
@@ -123,4 +186,20 @@ test "B1 scoped team approval maps each reader set to its assignment" {
     assert b1_swarm_scope("\"repo\"", ["read_file", ""]).is_empty()
     assert b1_swarm_scope("\"repo\"", ["read_file", "grep,shell"]).is_empty()
     assert b1_swarm_scope("\"repo\"", ["read_file", "grep,grep"]).is_empty()
+}
+
+test "B2 launch approval names each effective grant and the exact test" {
+    let scope = b2_build_scope("swarm_run", "\"repo\"", ["read_file,edit_file,shell", "grep,write_file,shell"], "\"python3 tests/check.py\"")
+    assert scope.contains("Isolated build")
+    assert scope.contains("Source subdirectory: \"repo\" (one private copy per worker).")
+    assert scope.contains("1: read_file, edit_file, shell (approved test only)\n2: grep, write_file, shell (approved test only)")
+    assert scope.contains("Exact isolated test command: \"python3 tests/check.py\"")
+    assert scope.contains("nothing is applied to the source")
+    assert mcp_confirm("swarm_run", "{}", 100, 24, false, scope).contains("Scope:\n> Isolated build")
+    assert mcp_confirm("swarm_run", "{}", 60, 5, false, scope).is_empty()
+    assert b2_build_scope("spawn_agent", "\"repo\"", ["read_file,edit_file"]).contains("No test command; shell disabled.")
+    assert b2_build_scope("spawn_agent", "\"repo\"", ["read_file,edit_file,shell"]).is_empty()
+    assert b2_build_scope("swarm_run", "\"repo\"", ["read_file,edit_file"]).is_empty()
+    assert b2_build_scope("spawn_agent", "\"repo\"", ["read_file,edit_file"], "\"python3 check.py\"").is_empty()
+    assert b2_build_scope("spawn_agent", "\"repo\"", ["read_file,edit_file,continue_agent"]).is_empty()
 }
