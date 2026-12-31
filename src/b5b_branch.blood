@@ -1,0 +1,208 @@
+namespace harness
+
+// The cursor is a prefix length in the immutable, completed transcript. -1
+// means the full tip (and is the default for old B5a companions).
+priv fn b5b_branch_tip(turns: i64, cursor: i64) -> i64 {
+    if cursor < 0 { turns } else { cursor }
+}
+
+priv fn b5b_branch_match(turn: B5ATurn, saved: SessionTurn) -> bool {
+    turn.user == saved.user_text && turn.assistant == saved.assistant_text
+}
+
+// Untagged B5a context may be a tail, with intentional gaps. Match backwards
+// so repeated identical exchanges set a conservative compaction boundary.
+// Never infer a tool call from transcript text or stored tool names.
+priv fn b5b_branch_normalize(mut record: B5ARecord, detail: SessionDetail) -> bool {
+    if record.turns < 0 || record.turns != detail.turns.len().to_i64() ||
+        record.cursor < -1 || (record.cursor >= 0 && record.cursor >= record.turns) ||
+        record.context.summary_through < 0 || record.context.summary_through > record.turns {
+        return false
+    }
+    let before = record.turns + 1
+    let i = record.context.turns.len()
+    while i > 0 {
+        i -= 1
+        let seq = record.context.turns[i].seq
+        if seq == 0 {
+            // Zero is used only by B5a. An explicitly clipped record must
+            // already have unambiguous positions for all its retained turns.
+            if record.cursor >= 0 { return false }
+            let found = before - 1
+            while found > record.context.summary_through {
+                if b5b_branch_match(record.context.turns[i], detail.turns[(found - 1).to_u64()]) { break }
+                found -= 1
+            }
+            if found <= record.context.summary_through { return false }
+            record.context.turns[i].seq = found
+            before = found
+        } else {
+            if seq <= record.context.summary_through || seq >= before ||
+                !b5b_branch_match(record.context.turns[i], detail.turns[(seq - 1).to_u64()]) { return false }
+            before = seq
+        }
+    }
+    if !record.context.summary.is_empty() && record.context.summary_through == 0 {
+        // In B5a the summary is sourced only from before the retained tail.
+        // When there is no matched tail, do not allow clipping the summary.
+        record.context.summary_through = before - 1
+    }
+    b5b_branch_tip(record.turns, record.cursor) >= record.context.summary_through
+}
+
+priv fn b5b_branch_context(s: ChatState) -> B5AContext {
+    if s.b5a.cursor < 0 { return s.b5a.working.clone() }
+    b5b_branch_prefix(s.b5a.working, s.b5a.cursor)
+}
+
+priv fn b5b_branch_prefix(context: B5AContext, through: i64) -> B5AContext {
+    let out = B5AContext {}
+    if context.summary_through <= through {
+        out.summary = context.summary.clone()
+        out.summary_through = context.summary_through
+    }
+    for turn in context.turns {
+        if turn.seq > 0 && turn.seq <= through { out.turns.push(turn.clone()) }
+    }
+    out
+}
+
+priv fn b5b_branch_idle(s: ChatState) -> bool needs { McpNative, SwarmNative } {
+    if !s.b4b_job.handle.is_empty() { return false }
+    if !s.b3_enabled && s.spawn_cap == 0 && s.swarm_cap == 0 { return true }
+    !b3_team_busy() && !b3_event_pending() && (local_native("agent_idle", "{}") is .Ok("idle"))
+}
+
+priv fn b5b_branch_active_detail(s: ChatState) -> Result<SessionDetail,str>
+needs { SessionNative, std.sys.Env } {
+    if !session_store_id(s.session_id) { return .Err("No active saved session.") }
+    if s.b5a.enabled { return b5b_chat_resume(s.session_db, s.session_id) }
+    session_resume(s.session_db, s.session_id)
+}
+
+priv fn b5b_branch_move(mut s: ChatState, redo: bool) -> Result<bool,str>
+needs { SessionNative, std.sys.Env, McpNative, SwarmNative } {
+    if !s.b5a.enabled { return .Err("Undo and redo require operational continuity.") }
+    if !b5b_branch_idle(s) { return .Err("Wait for active workers to finish before changing the transcript.") }
+    if s.session_id.is_empty() { return .Ok(false) }
+    if !b5a_current(s) { return .Err(B5A_DISK_WARNING) }
+    let tip = b5b_branch_tip(s.b5a.turns, s.b5a.cursor)
+    if redo && tip == s.b5a.turns { return .Ok(false) }
+    if !redo && tip == 0 { return .Ok(false) }
+    if !redo && tip <= s.b5a.working.summary_through {
+        return .Err("Cannot undo into compacted history.")
+    }
+    let through = if redo { tip + 1 } else { tip - 1 }
+    let detail = b5b_branch_active_detail(s)?
+    if detail.session.id != s.session_id || detail.turns.len().to_i64() != s.b5a.turns {
+        return .Err(B5A_DISK_WARNING)
+    }
+    let prefix = detail.turns.view_of()[0..through.to_u64()]
+    let history = chat_resume_history(prefix)
+    let edit = chat_recall_seed(prefix)
+    let prior = s.b5a.cursor
+    s.b5a.cursor = if through == s.b5a.turns { -1 } else { through }
+    let working = s.b5a.working.clone()
+    if b5a_commit(mut s, move working).is_err() {
+        s.b5a.cursor = prior
+        if !b5a_current(s) { s.b5a.fault = true }
+        return .Err(B5A_DISK_WARNING)
+    }
+    // The live B3 request path has its own worker replay envelope. Switch a
+    // now-idle B3 editor to the clipped, validated continuity projection.
+    if s.b3_enabled { chat_revoke_branch_launch_grant(mut s) }
+    chat_replace_saved_view(mut s, move history, move edit)
+    .Ok(true)
+}
+
+priv fn b5b_branch_fork(mut s: ChatState) -> Result<i64,str>
+needs { SessionNative, std.sys.Env, McpNative, CodeNative, SwarmNative } {
+    let detail = b5b_branch_active_detail(s)?
+    let through = if s.b5a.enabled { b5b_branch_tip(s.b5a.turns, s.b5a.cursor) } else { detail.turns.len().to_i64() }
+    let _ = chat_branch_saved(mut s, detail, through)?
+    .Ok(through)
+}
+
+priv fn b5b_branch_diverge(mut s: ChatState) -> Result<bool,str>
+needs { SessionNative, std.sys.Env, McpNative, CodeNative, SwarmNative } {
+    if s.b5a.cursor < 0 { return .Ok(false) }
+    if !s.b5a.enabled { return .Err("Start a new chat or restart before sending from this cursor.") }
+    if !s.attached.is_empty() { return .Err("Clear attachments before branching; use /file clear.") }
+    let _ = b5b_branch_fork(mut s)?
+    .Ok(true)
+}
+
+// Build and publish a new companion using only the clipped context, current
+// trusted binding, and bounded historical events. Never mutate the source's
+// companion. In case of ambiguous publication, leave both DB rows intact and
+// keep the editor on the source; do not retry or roll back external effects.
+priv struct B5BBranch {
+    id: str,
+    continuity: B5AState,
+}
+
+priv fn b5b_branch_publish(s: ChatState, path: str, prefix: [SessionTurn]) -> Result<B5BBranch,str>
+needs { SessionNative, std.sys.Env } {
+    let through = prefix.len().to_i64()
+    let events: Vec<B5BEvent> = []
+    let evidence_tip = if s.b5a.cursor < 0 && through == s.b5a.turns { through + 1 } else { through }
+    for event in b5b_recovery_events(s.b5a.events, s.b5a.turns)? {
+        // A same-tip fork should not hide effects from a final interrupted
+        // attempt; older anchors intentionally exclude later branch history.
+        if event.seq <= evidence_tip { events.push(event.clone()) }
+    }
+    let working = b5b_branch_prefix(s.b5a.working, through)
+    if through < s.b5a.working.summary_through {
+        // A tree anchor can predate compaction. Re-seed from bounded visible
+        // text only; compacted-away tool evidence is not recoverable.
+        let start = prefix.len() - std.num.min(prefix.len(), B5A_SAFE_TURNS)
+        for i in start..prefix.len() {
+            let turn = prefix[i]
+            let user = b5a_safe_text(turn.user_text)
+            let assistant = b5a_safe_text(turn.assistant_text)
+            if user.is_empty() || assistant.is_empty() || assistant == B5A_SAFE_OMITTED { continue }
+            working.turns.push(B5ATurn { seq: turn.seq, user: move user, assistant: move assistant })
+        }
+        working = b5a_fit(working, s.context_limit)?
+    }
+    let branch = session_branch(path, s.session_id, through, s.b5a.owner, true)?
+    if through > 0 {
+        let copied = session_resume(s.session_db, branch.id)?
+        if copied.turns.len() != prefix.len() || copied.session.provider != s.provider || copied.session.model != s.model {
+            return .Err("Saved branch differs from the selected transcript; still on the original session.")
+        }
+        for i in 0..prefix.len() {
+            if copied.turns[i].seq != prefix[i].seq || copied.turns[i].user_text != prefix[i].user_text ||
+                copied.turns[i].assistant_text != prefix[i].assistant_text {
+                return .Err("Saved branch differs from the selected transcript; still on the original session.")
+            }
+        }
+    }
+    if !b5a_current(s) { return .Err(B5A_DISK_WARNING) }
+    let child = ChatState {
+        session_db: s.session_db.clone(), session_id: branch.id.clone(), provider: s.provider.clone(), model: s.model.clone(),
+        b5a: B5AState { enabled: true, restored: true, owner: s.b5a.owner.clone(), root: s.b5a.root.clone(),
+            turns: through, events: std.json.encode(events) },
+    }
+    if b5a_commit(mut child, move working).is_err() {
+        return .Err("Could not confirm branch continuity; still on the original session.")
+    }
+    .Ok(B5BBranch { id: branch.id.clone(), continuity: move child.b5a })
+}
+
+test "branch prefix retains complete tool rounds at their saved sequence and never future summary" {
+    let context = B5AContext { summary: "initial compacted facts", summary_through: 3, turns: [
+        B5ATurn { seq: 5, user: "first", assistant: "done", rounds: [B5ARound { pairs: [
+            B5APair { id: "edit-1", name: "edit_file", arguments: "{}", result: "receipt" },
+        ] }] },
+        B5ATurn { seq: 6, user: "future", assistant: "future reply" },
+    ] }
+    let before = b5b_branch_prefix(context, 2)
+    assert before.summary.is_empty() && before.turns.is_empty()
+    let fork = b5b_branch_prefix(context, 5)
+    assert fork.summary == context.summary && fork.summary_through == 3
+    assert fork.turns.len() == 1 && fork.turns[0].seq == 5
+    assert fork.turns[0].rounds[0].pairs[0].id == "edit-1"
+    assert context.turns.len() == 2 && context.turns[1].user == "future"
+    assert b5b_branch_tip(6, -1) == 6 && b5b_branch_tip(6, 0) == 0
+}

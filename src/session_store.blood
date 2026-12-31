@@ -171,11 +171,9 @@ priv fn session_store_ref(wire: str) -> Result<SessionRef,str> {
     .Ok(move saved)
 }
 
-/// Save only the visible completed turn and bounded usage deltas. No history,
-/// config, receipts or provider payloads are accepted by this boundary.
-pub fn session_save(path: str, id: str, mode: str, provider: str, model: str, user: str, answer: str,
+priv fn session_save_packet(path: str, id: str, mode: str, provider: str, model: str, user: str, answer: str,
                     tools: [str], update_provider: bool = false, input_tokens: u64 = 0,
-                    output_tokens: u64 = 0, usage_measured: bool = false, agent: str = "") -> Result<SessionRef,str> needs { SessionNative } {
+                    output_tokens: u64 = 0, usage_measured: bool = false, agent: str = "") -> Result<SessionSavePacket,str> {
     if path.is_empty() || (!id.is_empty() && !session_store_id(id)) || (mode != "ask" && mode != "chat") ||
         input_tokens > 9223372036854775807 || output_tokens > 9223372036854775807 {
         return .Err(SESSION_STORE_UNAVAILABLE)
@@ -187,7 +185,7 @@ pub fn session_save(path: str, id: str, mode: str, provider: str, model: str, us
         if names.len() >= 64 { break }
         session_note_tool(mut names, name)
     }
-    let payload = std.json.encode(SessionSavePacket {
+    .Ok(SessionSavePacket {
         // Appends, including saved-session switches, never claim an existing transcript.
         agent: if id.is_empty() && mode == "chat" { agent.clone() } else { "" },
         id: id.clone(), mode: mode.clone(), provider: session_store_label(provider), model: session_store_label(model),
@@ -196,18 +194,47 @@ pub fn session_save(path: str, id: str, mode: str, provider: str, model: str, us
         input_tokens: input_tokens.to_i64(), output_tokens: output_tokens.to_i64(),
         usage_measured: usage_measured || input_tokens > 0 || output_tokens > 0,
     })
-    let wire = session_native("save", path, payload)?
+}
+
+/// Save only the visible completed turn and bounded usage deltas. No history,
+/// config, receipts or provider payloads are accepted by this boundary.
+pub fn session_save(path: str, id: str, mode: str, provider: str, model: str, user: str, answer: str,
+                    tools: [str], update_provider: bool = false, input_tokens: u64 = 0,
+                    output_tokens: u64 = 0, usage_measured: bool = false, agent: str = "") -> Result<SessionRef,str> needs { SessionNative } {
+    let packet = session_save_packet(path,id,mode,provider,model,user,answer,tools,update_provider,
+        input_tokens,output_tokens,usage_measured,agent)?
+    session_publish_packet(path,packet)
+}
+
+priv fn session_publish_packet(path: str, packet: SessionSavePacket, expected: i64 = -1) -> Result<SessionRef,str> needs { SessionNative } {
+    let payload = std.json.encode(packet)
+    let wire = if expected < 0 { session_native("save",path,payload)? } else {
+        session_native("continuity_append",path,"${payload[..payload.len()-1]},\"expected_turns\":$expected}")?
+    }
     let saved = session_store_ref(wire)?
-    if !id.is_empty() && saved.id != id { return .Err(SESSION_STORE_UNAVAILABLE) }
+    if !packet.id.is_empty() && saved.id != packet.id { return .Err(SESSION_STORE_UNAVAILABLE) }
     .Ok(move saved)
+}
+
+// Reserve the canonical row, not a fabricated user/assistant pair. Only a
+// successfully bound companion makes this zero-turn row eligible for chat.
+priv fn session_continuity_reserve(path: str, provider: str, model: str, agent: str) -> Result<SessionRef,str> needs { SessionNative } {
+    let p = std.json.encode(session_store_label(provider))
+    let m = std.json.encode(session_store_label(model))
+    let a = std.json.encode(agent)
+    let wire = session_native("continuity_reserve",path,"{\"provider\":$p,\"model\":$m,\"agent\":$a}")?
+    session_store_ref(wire)
 }
 
 /// Copy a completed prefix by full ID. The native writer resolves the anchor
 /// and copies stored rows atomically; no transcript data is sent in the packet.
-pub fn session_branch(path: str, source_id: str, through: i64) -> Result<SessionRef,str> needs { SessionNative } {
-    if path.is_empty() || !session_store_id(source_id) || through < 1 { return .Err(SESSION_STORE_UNAVAILABLE) }
+pub fn session_branch(path: str, source_id: str, through: i64, agent: str = "", operational: bool = false) -> Result<SessionRef,str> needs { SessionNative } {
+    if path.is_empty() || !session_store_id(source_id) || through < (if operational { 0 } else { 1 }) { return .Err(SESSION_STORE_UNAVAILABLE) }
     let key = std.json.encode(source_id)
-    let wire = session_native("branch", path, "{\"source_id\":$key,\"through\":$through}")?
+    let wire = if operational {
+        let a = std.json.encode(agent)
+        session_native("continuity_branch",path,"{\"source_id\":$key,\"through\":$through,\"agent\":$a}")?
+    } else { session_native("branch", path, "{\"source_id\":$key,\"through\":$through}")? }
     let saved = session_store_ref(wire)?
     if saved.id == source_id { return .Err(SESSION_STORE_UNAVAILABLE) }
     .Ok(move saved)
@@ -282,11 +309,26 @@ pub fn session_show(path: str, selector: str) -> Result<SessionDetail,str> needs
     session_store_detail(wire)
 }
 
-priv fn session_store_detail(wire: str) -> Result<SessionDetail,str> {
+priv fn b5b_chat_resume(raw_db: str, selector: str) -> Result<SessionDetail,str> needs { SessionNative, std.sys.Env } {
+    if v12_is_blank(raw_db) { return .Err("session storage is disabled; cannot resume") }
+    let path = session_path(raw_db)?
+    let key = b33_trim_space(selector)
+    if key.len() > 512 { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let encoded = std.json.encode(key)
+    let wire = match session_native("continuity_show", path, "{\"selector\":$encoded}") {
+        .Ok(value) => move value,
+        .Err(message) if key.is_empty() && message == "session not found" => return .Err("no session to resume"),
+        .Err(message) => return .Err(message.clone()),
+    }
+    session_store_detail(wire,true)
+}
+
+priv fn session_store_detail(wire: str, allow_zero_chat: bool = false) -> Result<SessionDetail,str> {
     let valid = session_store_document(wire, .Object) catch { _ => false }
     if !valid { return .Err(SESSION_STORE_UNAVAILABLE) }
     let detail = std.json.decode<SessionDetail>(wire) catch { _ => return .Err(SESSION_STORE_UNAVAILABLE) }
-    if !session_store_meta(mut detail.session) || detail.turns.len() != detail.session.user_turns.to_u64() {
+    if !session_store_meta(mut detail.session, allow_zero_chat && detail.session.mode == "chat") ||
+        detail.turns.len() != detail.session.user_turns.to_u64() {
         return .Err(SESSION_STORE_UNAVAILABLE)
     }
     for i in 0..detail.turns.len() {

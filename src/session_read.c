@@ -8,12 +8,14 @@
 #define SHOW_MAX_TURNS 4096
 #define META "s.number,s.id,s.mode,s.provider,s.model,s.created_at,s.updated_at," \
              "(SELECT count(*) FROM blood_turns WHERE session_number=s.number)"
+#define HAS_TURNS "EXISTS(SELECT 1 FROM blood_turns WHERE session_number=s.number)"
+#define CAN_RESUME "(" HAS_TURNS " OR (s.mode='chat' AND blood_continuity_present(s.id)))"
 #define FIND_TEXT(column) "instr(CAST(lower(" column ") AS BLOB),CAST(lower(?1) AS BLOB))"
 
 static const char list_sql[] =
     "SELECT " META ",(SELECT user_text FROM blood_turns "
     "WHERE session_number=s.number AND seq=1) FROM blood_sessions s "
-    "WHERE (?1='' OR s.provider=?1) AND (?2='' OR s.mode=?2) "
+    "WHERE (?1='' OR s.provider=?1) AND (?2='' OR s.mode=?2) AND " HAS_TURNS " "
     "ORDER BY s.updated_at DESC,s.number DESC LIMIT ?3";
 
 /* Select the last matching pair per session, then sort sessions by recency.
@@ -64,7 +66,7 @@ static json_t *row_meta(sqlite3_stmt *stmt) {
         sqlite3_column_type(stmt, 7) != SQLITE_INTEGER) return NULL;
     sqlite3_int64 number = sqlite3_column_int64(stmt, 0);
     sqlite3_int64 count = sqlite3_column_int64(stmt, 7);
-    if (number <= 0 || count <= 0) return NULL;
+    if (number <= 0 || count < 0) return NULL;
     json_t *meta = json_pack("{s:I,s:I}", "number", (json_int_t)number,
                              "user_turns", (json_int_t)count);
     if (!meta || !add_meta_labels(stmt, meta)) {
@@ -227,7 +229,7 @@ static int find_meta(sqlite3 *db, const char *sql, const char *selector, sqlite3
     sqlite3_stmt *stmt = NULL;
     int result = -1;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK ||
-        (number ? sqlite3_bind_int64(stmt, 1, number) : bind_text(stmt, 1, selector)) != SQLITE_OK)
+        (selector && (number ? sqlite3_bind_int64(stmt, 1, number) : bind_text(stmt, 1, selector)) != SQLITE_OK))
         goto done;
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
@@ -695,19 +697,30 @@ static json_t *row_turn_checked(sqlite3_stmt *stmt, size_t expected, bool *unsup
     return turn;
 }
 
-static json_t *read_show(sqlite3 *db, json_t *in, size_t budget, const char **err, bool named) {
+static json_t *read_show(sqlite3 *db, json_t *in, size_t budget, const char **err, bool named,
+                          bool recovery) {
     const char *selector = input_string(in, "selector", 512);
     sqlite3_stmt *stmt = NULL, *names = NULL;
     json_t *meta = NULL, *turns = NULL, *detail = NULL, *result = NULL;
-    if (!selector || !*selector) goto done;
+    if (!selector || (!*selector && !recovery)) goto done;
     sqlite3_int64 number = positive_number(selector);
-    if (number && find_meta(db, "SELECT " META " FROM blood_sessions s WHERE s.number=?1",
-                            selector, number, &meta, err)) goto done;
-    if (!meta && find_meta(db, "SELECT " META " FROM blood_sessions s WHERE s.id=?1",
-                           selector, 0, &meta, err)) goto done;
-    if (!meta && find_meta(db, "SELECT " META " FROM blood_sessions s "
-                           "WHERE substr(s.id,1,length(?1))=?1 LIMIT 2",
-                           selector, 0, &meta, err)) goto done;
+    if (!*selector) {
+        if (find_meta(db, "SELECT " META " FROM blood_sessions s WHERE " CAN_RESUME
+                      " ORDER BY s.updated_at DESC,s.number DESC LIMIT 1", NULL, 0, &meta, err)) goto done;
+    } else {
+        if (number && find_meta(db, recovery ?
+                "SELECT " META " FROM blood_sessions s WHERE s.number=?1 AND " CAN_RESUME :
+                "SELECT " META " FROM blood_sessions s WHERE s.number=?1 AND " HAS_TURNS,
+                selector, number, &meta, err)) goto done;
+        if (!meta && find_meta(db, recovery ?
+                "SELECT " META " FROM blood_sessions s WHERE s.id=?1 AND " CAN_RESUME :
+                "SELECT " META " FROM blood_sessions s WHERE s.id=?1 AND " HAS_TURNS,
+                selector, 0, &meta, err)) goto done;
+        if (!meta && find_meta(db, recovery ?
+                "SELECT " META " FROM blood_sessions s WHERE substr(s.id,1,length(?1))=?1 AND " CAN_RESUME " LIMIT 2" :
+                "SELECT " META " FROM blood_sessions s WHERE substr(s.id,1,length(?1))=?1 AND " HAS_TURNS " LIMIT 2",
+                selector, 0, &meta, err)) goto done;
+    }
     if (!meta) {
         *err = SESSION_ERR_NOT_FOUND;
         goto done;
@@ -759,7 +772,8 @@ json_t *session_read(sqlite3 *db, const char *op, json_t *in, size_t budget, con
     *err = SESSION_ERR_UNAVAILABLE;
     if (!strcmp(op, "list")) return read_hits(db, false, in, budget, err, named);
     if (!strcmp(op, "search")) return read_hits(db, true, in, budget, err, named);
-    if (!strcmp(op, "show")) return read_show(db, in, budget, err, named);
+    if (!strcmp(op, "show")) return read_show(db, in, budget, err, named, false);
+    if (!strcmp(op, "continuity_show")) return read_show(db, in, budget, err, named, true);
     return NULL;
 }
 

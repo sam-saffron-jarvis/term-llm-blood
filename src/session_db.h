@@ -37,6 +37,7 @@ int session_prepare(const char *path, bool create, char **absolute, bool *create
                     const char **err);
 /* Helpers run inside the broker's transaction and return a new JSON reference. */
 json_t *session_write(sqlite3 *db, json_t *in, const char **err);
+json_t *session_reserve_write(sqlite3 *db, json_t *in, const char **err);
 json_t *session_branch_write(sqlite3 *db, json_t *in, const char **err);
 json_t *session_rename_write(sqlite3 *db, json_t *in, const char **err);
 bool session_name_valid(const char *name, size_t n);

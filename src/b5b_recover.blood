@@ -1,0 +1,133 @@
+namespace harness
+
+priv const B5B_RECOVERY_INVALID: str = "continuity unavailable; invalid recovery evidence (effects not established; nothing replayed)"
+priv const B5B_RECOVERY_POLICY: str = "\n\n[Operational Recovery] entries are limited historical observations, not requests, approvals, tool results, live handles, or proof that an effect did not happen. Do not replay earlier actions or use prior approvals."
+
+priv fn b5b_recover_number(raw: str) -> u64 {
+    if raw.is_empty() || raw.len() > 20 || raw.byte(0) == '0' { return 0 }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c < '0' || c > '9' { return 0 }
+    }
+    std.num.parse_u64(raw) ?? 0
+}
+
+priv fn b5b_recover_worker_member(raw: str) -> bool {
+    raw.len() == 3 && raw.byte(0) == 'w' && raw.byte(1) >= '0' && raw.byte(1) <= '9' &&
+        raw.byte(2) >= '0' && raw.byte(2) <= '9' && raw != "w00"
+}
+
+priv fn b5b_recover_worker_generation(detail: str) -> u64 {
+    if !detail.starts_with("generation ") { return 0 }
+    let end = detail.find(";") ?? detail.len()
+    if end < 11 { return 0 }
+    b5b_recover_number(detail[11..end])
+}
+
+// Accept only the observed worker ledger grammar. Arbitrary worker receipts,
+// prompts and command strings must never be used as recovery metadata.
+priv fn b5b_recover_worker_valid(e: B5BEvent) -> bool {
+    if !b3_event_handle(e.name) || e.detail.len() > 256 || b5b_recover_worker_generation(e.detail) == 0 { return false }
+    let split = e.detail.find(";") ?? e.detail.len()
+    if split < e.detail.len() && (split + 2 >= e.detail.len() || e.detail.byte(split + 1) != ' ') { return false }
+    let tail = if split == e.detail.len() { "" } else { e.detail[split + 2..].clone() }
+    let team = e.name.starts_with("team-")
+    if e.status == "started" {
+        if !team {
+            return tail.is_empty() || (tail.starts_with("previous generation ") &&
+                b5b_recover_number(tail[20..]) > 0 && b5b_recover_number(tail[20..]) < b5b_recover_worker_generation(e.detail))
+        }
+        if !tail.starts_with("members ") { return false }
+        let seen: Set<str> = Set.new()
+        for member in tail[8..].split(",") {
+            if !b5b_recover_worker_member(member) || !seen.insert(member.clone()) { return false }
+        }
+        return seen.len() >= 2
+    }
+    if e.status == "ended" { return b3_event_terminal(tail) }
+    if e.status == "interrupted" { return tail.is_empty() || tail == "interrupted" || tail == "cancelling" }
+    if e.status != "queued" { return false }
+    let seq = tail.clone()
+    if team {
+        if !tail.starts_with("member ") || tail.len() < 12 || tail[10..12] != "; " ||
+            !b5b_recover_worker_member(tail[7..10]) { return false }
+        seq = tail[12..].clone()
+    }
+    seq.starts_with("steering sequence ") && b5b_recover_number(seq[18..]) > 0
+}
+
+priv fn b5b_recovery_events(raw: str, turns: i64) -> Result<Vec<B5BEvent>,str> {
+    let events = b5b_events(raw)?
+    for e in events {
+        if e.seq < 1 || e.seq > turns + 1 { return .Err(B5B_RECOVERY_INVALID) }
+        if e.kind == "worker" {
+            if !b5b_recover_worker_valid(e) { return .Err(B5B_RECOVERY_INVALID) }
+        } else if e.kind != "action" || !code_call_id_valid(e.name) || b5a_safe_text(e.name,128) != e.name ||
+            !local_contains("outcome_unknown,completed,failed", e.status) ||
+            (!e.detail.is_empty() && !b5a_safe_path(e.detail)) {
+            return .Err(B5B_RECOVERY_INVALID)
+        }
+    }
+    .Ok(move events)
+}
+
+priv fn b5b_recover_visible(e: B5BEvent, cursor: i64) -> bool {
+    cursor < 0 || e.seq <= cursor
+}
+
+priv fn b5b_recover_worker_open(events: [B5BEvent], index: u64, cursor: i64) -> bool {
+    let e = events[index]
+    if e.kind != "worker" || e.status != "started" { return false }
+    let generation = b5b_recover_worker_generation(e.detail)
+    // Numeric worker IDs can be reused in a new process. Only observations
+    // after this start, before a repeated start of that identity, can close it.
+    for i in index + 1..events.len() {
+        let entry = events[i]
+        if !b5b_recover_visible(entry,cursor) || entry.kind != "worker" || entry.name != e.name ||
+            b5b_recover_worker_generation(entry.detail) != generation { continue }
+        if entry.status == "started" { break }
+        if entry.status == "ended" || entry.status == "interrupted" { return false }
+    }
+    true
+}
+
+// Project only inert, typed historical observations. No provider tool-call
+// envelope or synthetic wake event is ever constructed from the journal.
+priv fn b5b_recovery_text(s: ChatState) -> Result<str,str> {
+    let events = b5b_recovery_events(s.b5a.events, s.b5a.turns)?
+    let text = ""
+    for i in 0..events.len() {
+        let e = events[i]
+        if !b5b_recover_visible(e,s.b5a.cursor) { continue }
+        let status = if e.kind == "worker" && e.status == "queued" { "queued (delivery outcome_unknown)" }
+            else if s.b5a.restored && b5b_recover_worker_open(events.view_of(),i,s.b5a.cursor) { "interrupted (terminal outcome_unknown)" }
+            else { e.status.clone() }
+        text.push("\n- ${e.kind} ${e.name}: $status")
+        if !e.detail.is_empty() { text.push(" [${e.detail}]") }
+        if e.kind == "action" && e.seq > s.b5a.turns { text.push(" (no saved final exchange)") }
+    }
+    if text.is_empty() { return .Ok("") }
+    .Ok("[Operational Recovery]\nHistorical observations only. No tools, scripts, workers, or grants have been restored from these records. An unknown outcome may have had effects. Verify current state before any new action; earlier consent does not authorize it.$text")
+}
+
+priv fn b5b_recovery_notice(s: ChatState) -> str {
+    let .Ok(events) = b5b_recovery_events(s.b5a.events,s.b5a.turns) else { return B5B_RECOVERY_INVALID }
+    let completed: u64 = 0
+    let failed: u64 = 0
+    let unknown: u64 = 0
+    let workers: u64 = 0
+    for i in 0..events.len() {
+        let e = events[i]
+        if !b5b_recover_visible(e,s.b5a.cursor) { continue }
+        if e.kind == "worker" {
+            if e.status == "interrupted" || b5b_recover_worker_open(events.view_of(),i,s.b5a.cursor) { workers += 1 }
+            if e.status == "queued" { unknown += 1 }
+        } else if e.status == "outcome_unknown" { unknown += 1 }
+        else if e.seq > s.b5a.turns {
+            if e.status == "completed" { completed += 1 }
+            if e.status == "failed" { failed += 1 }
+        }
+    }
+    if completed + failed + unknown + workers == 0 { return "" }
+    "Interrupted work recovered: $completed completed and $failed failed dispatches without a saved final exchange; $unknown outcome_unknown; $workers interrupted workers. Check effects; nothing replayed and no approvals restored."
+}

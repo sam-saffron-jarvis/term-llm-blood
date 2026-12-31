@@ -1,3 +1,5 @@
+> **Unverified work in progress.** This branch is an incomplete source snapshot. It is not a release. Build and test the verified `main` branch instead.
+
 # term-llm in Blood
 
 Experimental port of [term-llm](https://github.com/term-llm/term-llm). The goal is to run the same workflows with the same configuration and approval decisions. This is a separate implementation, not an upstream release.

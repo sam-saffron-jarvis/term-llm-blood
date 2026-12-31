@@ -112,7 +112,7 @@ priv fn b3_steering_scope(status: str, control: B3TeamControl) -> str fails { st
 }
 
 priv fn b3_dispatch(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, call: CodeCall) -> Result<str,str>
-needs { SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+needs { SwarmNative, McpNative, MdParser, ProfileNative, SessionNative, std.sys.Env, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
     if !s.b3_enabled || s.spawn_cap == 0 || s.swarm_cap < 2 || s.provider != "chatgpt" || s.model != s.launch_model {
         return .Err("advanced delegation is unavailable")
     }
@@ -127,7 +127,10 @@ needs { SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Si
         let scope = b3_team_scope(roster)
         if !b3_consent(watcher, mut s, call, scope)? { return .Ok("Tool call denied by user") }
         let _ = code_chat_signal(watcher)?
-        return b3_team_launch(roster, s.guard_path, s.base, fd, s.swarm_cap)
+        let count = roster.members.len()
+        let receipt = b3_team_launch(roster, s.guard_path, s.base, fd, s.swarm_cap)?
+        b5b_worker_observe(mut s, call, receipt, count)
+        return .Ok(move receipt)
     }
     let handle = code_trace_field(std.json.Cursor.new(call.arguments), "handle") catch { _ => "" }
     if handle.starts_with("team-") {
@@ -139,17 +142,25 @@ needs { SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Si
             if scope.is_empty() { return .Err("background member is not running") }
             if !b3_consent(watcher, mut s, call, scope)? { return .Ok("Tool call denied by user") }
         }
-        return b3_team_control(watcher, mut s, call)
+        let receipt = b3_team_control(watcher, mut s, call)?
+        b5b_worker_observe(mut s, call, receipt)
+        return .Ok(move receipt)
     }
     let req = local_request(call.name, call.arguments)
-    if call.name == "wait_agent" { return b3_solo_wait(watcher, mut s, call, req) }
-    if call.name == "cancel_agent" { return local_native("b3_call", req) }
+    if call.name == "wait_agent" || call.name == "cancel_agent" {
+        let receipt = if call.name == "wait_agent" { b3_solo_wait(watcher, mut s, call, req)? }
+                      else { local_native("b3_call", req)? }
+        b5b_worker_observe(mut s, call, receipt)
+        return .Ok(move receipt)
+    }
     if b3_team_busy() { return .Err("a team is still active") }
     let scope = b3_solo_note(cfg, s, call, req)?
     defer { let _ = local_native("agent_forget", "{}") }
     if !b3_consent(watcher, mut s, call, scope)? { return .Ok("Tool call denied by user") }
     let _ = code_chat_signal(watcher)?
-    local_native("b3_confirmed", req)
+    let receipt = local_native("b3_confirmed", req)?
+    b5b_worker_observe(mut s, call, receipt)
+    .Ok(move receipt)
 }
 
 test "B3 replay retains only actual delegation pairs in mixed tool batches" {
