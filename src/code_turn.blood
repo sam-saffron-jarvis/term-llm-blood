@@ -21,7 +21,7 @@ priv fn code_chat_turn_budget(s: ChatState) -> Result<u64,str> needs { std.sys.C
     let timeout = if s.timeout == 0 { CHAT_TRANSFER_DEFAULT_NS } else { s.timeout }
     let elapsed = std.sys.Clock.now() - s.start
     if elapsed >= timeout || timeout - elapsed < 1000000 { return .Err("chat timeout: deadline exceeded") }
-    .Ok(std.num.min(2250,(timeout - elapsed) / 1000000))
+    .Ok(std.num.min(if s.b4b_epoch != 0 { 180000 } else { 2250 }, (timeout - elapsed) / 1000000))
 }
 
 // Resolve named worker policy before any approval or child request. The
@@ -118,7 +118,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
         let wire = chat_skill_wire(initial, activation)?
         return chat_transfer(watcher,mut s,base,wire)
     }
-    let body = if s.code_enabled { code_tools(initial)? } else { initial.clone() }
+    let body = if s.code_enabled { code_tools(initial, b4b_active(s), s.b4b_team_cap >= 2)? } else { initial.clone() }
     if !s.local_names.is_empty() {
         // /model can change the winning model between turns, not the provider
         // or its opened transport. Pass the same selector as this turn uses.
@@ -196,7 +196,8 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
             let intro = if first { stream.turn.content.clone() } else { "" }
             first = false
             let team = c.name == "swarm_run"
-            let sensitive = s.b4a_enabled && local_contains(s.b4a_private, c.name)
+            let sensitive = (s.b4a_enabled && local_contains(s.b4a_private, c.name)) ||
+                (s.b4b_epoch != 0 && local_script(c.name))
             tool_rows_start(mut s, c.name, if team || sensitive { "" } else { c.arguments.clone() }, intro)
             let _ = chat_draw(mut s)?
             if c.name == "search_skills" {
@@ -230,13 +231,14 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                         "Tool error: $error"
                     },
                 }
-            } else if s.swarm_cap > 0 && (team || single) && b3_team_busy() {
+            } else if (s.swarm_cap > 0 || s.b4b_serial != 0) && (team || single) && b3_team_busy() {
                 "Tool error: a background team is still active"
             } else if team || build { s52_team_interactive(watcher,mut s,cfg,c)? }
             else if single { s52_single_interactive(watcher,mut s,cfg,c)? }
             else if builtin { local_interactive(watcher,mut s,c)? } else if script {
                 let budget_ms = code_chat_turn_budget(s)?
-                code_chat_call(watcher,c.name,c.arguments,s.code_read,budget_ms)?
+                if s.b4b_epoch != 0 { b4b_bridge(watcher, mut s, cfg, c, budget_ms)? }
+                else { code_chat_call(watcher,c.name,c.arguments,s.code_read,budget_ms)? }
             } else { mcp_interactive(watcher,mut s,c)? }
             // Remember each admitted pair immediately, even if a later tool
             // in this batch is interrupted before the next transfer.
@@ -287,7 +289,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
 }
 
 priv fn code_command(watcher: std.sys.SignalWatcher, mut s: ChatState,line: str) -> Result<(),str>
-needs { CodeNative, std.sys.Signals } {
+needs { CodeNative, SwarmNative, McpNative, std.sys.Signals } {
     let _ = code_chat_signal(watcher)?
     let code = line[5..].trim()
     if code == "on" && !s.profile_code_allowed {
@@ -295,6 +297,7 @@ needs { CodeNative, std.sys.Signals } {
         return .Ok(())
     }
     if code == "on" || code == "off" {
+        if code == "off" { b4b_revoke(mut s) }
         s.code_enabled = code == "on"
         if !s.code_enabled { code_reset() }
         s.notice = if s.code_enabled { "Code Mode on · isolated JavaScript" } else { "Code Mode off · cells and state cleared" }

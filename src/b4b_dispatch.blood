@@ -1,0 +1,269 @@
+namespace harness
+
+priv const B4B_READERS: str = "read_file,glob,grep"
+priv const B4B_WRITERS: str = "edit_file,write_file"
+priv const B4B_SESSION: str = "session_search,session_read"
+priv const B4B_SKILLS: str = "activate_skill,read_skill_resource"
+
+// Intersect B4a's effective installed profile with the narrow bridge surface.
+// Never expose shell, legacy memory, media, delegation, workspace management,
+// MCP, or cells themselves as ordinary JS bindings.
+priv fn b4b_dispatch_names(profile: AgentProfile, local_names: str, skill_names: str) -> str {
+    if b4a_profile_eligible(profile).is_err() { return "" }
+    let custom = ""
+    for tool in b4a_profile_custom(profile) {
+        // Only identifier-safe B4a names reach here. Also omit the JS and
+        // worker names reserved by cm_rpc_name, even for a custom script.
+        if local_contains("memory_recall,memory_inspect,memory_write,constructor,prototype,then,board_read,board_post", tool.name) { continue }
+        custom = b4a_join([custom.clone(), tool.name.clone()])
+    }
+    let names = ""
+    for name in local_names.split(",") {
+        if local_contains(B4B_READERS,name) || local_contains(B4B_WRITERS,name) ||
+            local_contains(B4B_SESSION,name) || local_contains(custom,name) {
+            names = b4a_join([names.clone(), name.clone()])
+        }
+    }
+    for name in skill_names.split(",") {
+        if local_contains(B4B_SKILLS,name) { names = b4a_join([names.clone(), name.clone()]) }
+    }
+    names
+}
+
+// Compile descriptors from the same live schemas supplied to the provider.
+// This is discovery only; native dispatch validates the original schema.
+priv fn b4b_dispatch_describe(local_defs: str, skill_defs: str, names: str) -> Result<str,str>
+fails { std.json.Bad, std.Malformed } {
+    let invalid = "Invalid bridge tool catalog"
+    let seen = ""
+    let out = "["
+    for source in [local_defs.clone(),skill_defs.clone()] {
+        if source.is_empty() { continue }
+        let array = std.json.Cursor.new(source)
+        if array.kind()? != .Array { return .Err(invalid) }
+        while (array.next_elem()?) is .Some(tool) {
+            let fun = tool.field("function")?
+            let name = fun.field("name")?.as_str()?
+            if !local_contains(names,name) { continue }
+            if local_contains(seen,name) { return .Err(invalid) }
+            let params = fun.field("parameters")?
+            if params.kind()? != .Object { return .Err(invalid) }
+            let schema = std.text.from_utf8_slice(params.raw()?)?
+            let label = std.json.encode(name)
+            let description = std.json.encode(fun.field("description")?.as_str()?)
+            if !seen.is_empty() { out.push(",") }
+            out.push("{\"name\":$label,\"description\":$description,\"inputSchema\":$schema}")
+            seen = b4a_join([seen.clone(), name.clone()])
+        }
+    }
+    for name in names.split(",") {
+        if !name.is_empty() && !local_contains(seen,name) { return .Err(invalid) }
+    }
+    out.push("]")
+    .Ok(move out)
+}
+
+priv fn b4b_dispatch_catalog(s: ChatState) -> Result<str,str> {
+    if !b4b_active(s) { return .Err("Code Mode host bridge is not enabled") }
+    let .Some(profile) = s.b4a_profile else { return .Err("No installed profile is active") }
+    let names = b4b_dispatch_names(profile,s.local_names,s.b4a_names)
+    b4b_dispatch_describe(s.local_defs,s.b4a_defs,names) catch { _ => .Err("Invalid bridge tool catalog") }
+}
+
+priv fn b4b_dispatch_reply(text: str, failed: bool, timed_out: bool = false) -> str needs { McpNative } {
+    let bytes = std.bytes.Bytes.zeroed(16384)
+    let err = if failed { 1u64 } else { 0u64 }
+    let timed = if timed_out { 1u64 } else { 0u64 }
+    let n = McpNative.b4b_tool_reply(std.bytes.of_str(text),err,timed,mut bytes.slice_mut(0,bytes.len()))
+    if n > 0 && n <= bytes.len() {
+        let result = bytes.to_str_range(0,n) catch { _ => "" }
+        if !result.is_empty() { return move result }
+    }
+    r#"{"text":"Tool result could not be encoded; operation not retried","isError":true,"timedOut":false}"#
+}
+
+// Use the exact same approval frame and paste-safe modal reader as direct
+// tools, with a scope label and a deadline that is independent of max_wait.
+// Only a single raw y after disclosure and a stable window authorizes a call.
+priv fn b4b_dispatch_decision(watcher: std.sys.SignalWatcher, mut s: ChatState,
+    name: str, args: str, exact: str, scope: str) -> Result<bool,str>
+needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
+    loop {
+        let _ = code_chat_signal(watcher)?
+        if !b4b_active(s) || McpNative.b4b_tool_scope(2,0) != 0 { return .Ok(false) }
+        let size = ui_size()
+        let cols = std.num.max(2,size.cols.to_u64()) - 1
+        let frame = mcp_confirm(name,exact,cols,size.rows.to_u64(),s.color,scope)
+        let display = if name == "edit_file" { tool_approval_edit_frame(frame,args,cols,size.rows.to_u64()) } else { frame }
+        if display.is_empty() || McpNative.prompt() == 0 { return .Ok(false) }
+        let _ = info_draw(display, "")?
+        s.previous = ""
+        let ready = false
+        loop {
+            if McpNative.b4b_tool_scope(2,0) != 0 { break }
+            let key_ready = ui_await_input(watcher,size,true) catch { _ => return .Err("Approval input failed") }
+            if key_ready.is_none() { return .Err("exit") }
+            if key_ready is .Some(true) { ready = true; break }
+            let now = ui_size()
+            if now.cols != size.cols || now.rows != size.rows { break }
+        }
+        let _ = code_chat_signal(watcher)?
+        if McpNative.b4b_tool_scope(2,0) != 0 { return .Ok(false) }
+        if !ready { continue }
+        let key = chat_key()?
+        if key == "<eof>" { return .Err("exit") }
+        if key == "<ctrl-c>" { return .Err("interrupted") }
+        if key != "y" && key != "Y" { return .Ok(false) }
+        if McpNative.prompt() == 0 { return .Ok(false) }
+        let current = ui_size()
+        if current.cols != size.cols || current.rows != size.rows { continue }
+        let _ = chat_draw(mut s)?
+        let _ = code_chat_signal(watcher)?
+        let after = ui_size()
+        if after.cols != size.cols || after.rows != size.rows { return .Ok(false) }
+        return .Ok(b4b_active(s) && McpNative.b4b_tool_scope(2,0) == 0)
+    }
+}
+
+priv fn b4b_dispatch_status(text: str) -> str needs { McpNative } {
+    let status = McpNative.b4b_tool_scope(2,0)
+    if status == 1 { return b4b_dispatch_reply("Bridge tool deadline exceeded; operation not retried",true,true) }
+    b4b_dispatch_reply(text,true)
+}
+
+// B4a skill policy applies unchanged: installed selected instructions only,
+// then one referenced text file at a time, under its existing native checks.
+priv fn b4b_dispatch_skill(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig,
+    profile: AgentProfile, name: str, args: str) -> Result<str,str>
+needs { ProfileNative, MdParser, McpNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    let resource = name == "read_skill_resource"
+    let parsed = b4a_skill_args(args,resource) catch { _ => .Err("Invalid skill arguments") }
+    let (skill, value) = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return .Ok(b4b_dispatch_reply(e,true)),
+    }
+    let selected = match skill_run_selection(profile.skills) {
+        .Ok(v) => v,
+        .Err(e) => return .Ok(b4b_dispatch_reply(e,true)),
+    }
+    let doc = match skill_find(s.skill_run.catalog.view_of(),skill) {
+        .Ok(v) => v,
+        .Err(e) => return .Ok(b4b_dispatch_reply(e,true)),
+    }
+    if !b4a_skill_selected(selected,doc) {
+        return .Ok(b4b_dispatch_reply("Skill is not available for activation in this profile",true))
+    }
+    if resource && (!local_contains(s.b4a_skill_active,skill) || !b4a_skill_mentions(doc.body,value)) {
+        return .Ok(b4b_dispatch_reply("Only text references named by an activated installed skill can be read",true))
+    }
+    let exact = match mcp_native("preview",args) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(b4b_dispatch_reply("Invalid skill arguments",true)),
+    }
+    let scope = if resource { "Code Mode: read one referenced text file from this installed skill. Text may reach the provider; no scripts or tools are loaded." }
+        else { "Code Mode: load this installed skill's instructions for the selected provider. No scripts or tools are loaded; references need separate approval." }
+    if !b4b_dispatch_decision(watcher,mut s,name,args,exact,scope)? {
+        return .Ok(b4b_dispatch_status("Tool call denied: skill approval not granted"))
+    }
+    if resource {
+        return .Ok(match b4a_skill_read_reference(cfg,doc,value) {
+            .Ok(text) => b4b_dispatch_reply("# Skill reference: $skill/$value\n\n**Source:** installed skill\n\n$text",false),
+            .Err(e) => b4b_dispatch_status(e),
+        })
+    }
+    let instructions = match skill_activation(doc,"",true) {
+        .Ok(v) => v,
+        .Err(e) => return .Ok(b4b_dispatch_reply(e,true)),
+    }
+    if !local_contains(s.b4a_skill_active,skill) {
+        s.b4a_skill_active = b4a_join([s.b4a_skill_active.clone(),skill.clone()])
+    }
+    let text = if value.is_empty() { instructions } else { "**Task context:** $value\n\n$instructions" }
+    .Ok(b4b_dispatch_reply(text,false))
+}
+
+// One already broker-claimed callback. The same local registry checks and
+// executes the call; bridge authority alone never means `confirmed`.
+priv fn b4b_dispatch(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig,
+    name: str, args: str, deadline_ms: u64) -> Result<str,str>
+needs { ProfileNative, MdParser, McpNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    let denied = "Tool is not enabled for this Code Mode bridge"
+    if !b4b_active(s) { return .Ok(b4b_dispatch_reply(denied,true)) }
+    let .Some(profile) = s.b4a_profile else { return .Ok(b4b_dispatch_reply(denied,true)) }
+    let names = b4b_dispatch_names(profile,s.local_names,s.b4a_names)
+    if !local_contains(names,name) { return .Ok(b4b_dispatch_reply(denied,true)) }
+    let kind = b09_check_fragment(args) catch { _ => return .Ok(b4b_dispatch_reply("Invalid tool arguments",true)) }
+    if kind != .Object || args.len() > 8192 { return .Ok(b4b_dispatch_reply("Invalid tool arguments",true)) }
+    if McpNative.b4b_tool_scope(1,deadline_ms) != 0 { return .Ok(b4b_dispatch_reply("Bridge tool unavailable",true)) }
+    defer { let _ = McpNative.b4b_tool_scope(0,0) }
+    let _ = code_chat_signal(watcher)?
+    if McpNative.b4b_tool_scope(2,0) != 0 { return .Ok(b4b_dispatch_status("Bridge tool unavailable")) }
+    if local_contains(s.b4a_names,name) { return b4b_dispatch_skill(watcher,mut s,cfg,profile,name,args) }
+
+    let request = local_request(name,args)
+    let mode = match local_native("check",request) {
+        .Ok(v) => v,
+        .Err(e) => return .Ok(b4b_dispatch_status("Tool error: $e")),
+    }
+    defer { if mode == "profile_confirm" { let _ = local_native("b4a_forget", "{}") } }
+    if mode == "profile_confirm" && !local_contains(B4B_READERS,name) && !local_contains(B4B_WRITERS,name) {
+        let note = match local_native("b4a_note",request) {
+            .Ok(v) => v,
+            .Err(e) => return .Ok(b4b_dispatch_status("Tool error: $e")),
+        }
+        let preview = b4a_approval_preview(note) catch { _ => .Err("Invalid approved profile scope") }
+        let (exact, scope) = match preview {
+            .Ok(v) => v,
+            .Err(e) => return .Ok(b4b_dispatch_reply("Tool call denied: $e",true)),
+        }
+        if !b4b_dispatch_decision(watcher,mut s,name,args,exact,"Code Mode host bridge\n$scope")? {
+            return .Ok(b4b_dispatch_status("Tool call denied by user or approval unavailable"))
+        }
+    } else if mode == "confirm" && local_contains(B4B_WRITERS,name) {
+        let exact = match mcp_native("preview",args) {
+            .Ok(v) => v,
+            .Err(_) => return .Ok(b4b_dispatch_reply("Invalid tool arguments",true)),
+        }
+        let scope = "Code Mode host bridge: write within the existing parent workspace policy."
+        if !b4b_dispatch_decision(watcher,mut s,name,args,exact,scope)? {
+            return .Ok(b4b_dispatch_status("Tool call denied by user or approval unavailable"))
+        }
+    } else if mode != "ready" || !local_contains(B4B_READERS,name) {
+        return .Ok(b4b_dispatch_reply("Required native authorization is unavailable",true))
+    }
+    let _ = code_chat_signal(watcher)?
+    if !b4b_active(s) || McpNative.b4b_tool_scope(2,0) != 0 { return .Ok(b4b_dispatch_status(denied)) }
+    let op = if mode == "ready" { "call" } else { "confirmed" }
+    .Ok(match local_native(op,request) {
+        .Ok(text) => b4b_dispatch_reply(text,false),
+        .Err(e) => if mode == "profile_confirm" && e == "Custom script timed out" {
+            b4b_dispatch_reply("Tool error: $e",true,true)
+        } else { b4b_dispatch_status("Tool error: $e") },
+    })
+}
+
+test "Bridge discovery derives only descriptors selected from active schemas" {
+    let local = r#"[{"type":"function","function":{"name":"shell","description":"shell","parameters":{}}},{"type":"function","function":{"name":"glob","description":"glob","parameters":{"type":"object"}}}]"#
+    assert b4b_dispatch_describe(local,"","glob")? == .Ok(r#"[{"name":"glob","description":"glob","inputSchema":{"type":"object"}}]"#)
+    assert b4b_dispatch_describe(local,"","")? == .Ok("[]")
+    assert (b4b_dispatch_describe(local,"","grep")?).is_err()
+    assert (b4b_dispatch_describe(local,local,"glob")?).is_err()
+}
+
+
+test "Bridge excludes non-admitted B4a tools and honors custom declaration ceilings" {
+    let profile = AgentProfile {
+        source: "user", chat_root: "/synthetic", key: "fixture",
+        b4a_custom: [B4ACustom {name: "fixture_echo", description: "fixture", script: "scripts/echo.py", schema: "{}", env: "{}", timeout_seconds: 1},
+            B4ACustom {name: "memory_write", description: "fixture", script: "scripts/write.py", schema: "{}", env: "{}", timeout_seconds: 1}],
+        pref_disabled: ["fixture_echo"],
+    }
+    for reserved in ["then", "constructor", "prototype", "board_post", "board_read"] {
+        profile.b4a_custom.push(B4ACustom { name: reserved.clone(), description: "fixture", script: "scripts/echo.py", schema: "{}", env: "{}", timeout_seconds: 1 })
+    }
+    let local = "edit_file,read_file,fixture_echo,shell,manage_workspace,memory_write,spawn_agent,then,constructor,prototype,board_post,board_read"
+    assert b4b_dispatch_names(profile,local,"activate_skill,search_skills") == "edit_file,read_file,activate_skill"
+    profile.pref_disabled = []
+    assert b4b_dispatch_names(profile,local,"activate_skill,read_skill_resource") == "edit_file,read_file,fixture_echo,activate_skill,read_skill_resource"
+}

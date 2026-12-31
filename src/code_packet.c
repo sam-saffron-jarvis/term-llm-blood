@@ -1,4 +1,4 @@
-#include "code.h"
+#include "b4b_rpc.h"
 
 #include <string.h>
 
@@ -80,11 +80,8 @@ invalid:
     return NULL;
 }
 
-static bool valid_request_name(const json_t *value) {
-    if (!json_is_string(value)) return false;
-    const char *name = json_string_value(value);
-    size_t len = json_string_length(value);
-    if (len == 0 || name[0] < 'a' || name[0] > 'z') return false;
+static bool identifier(const char *name, size_t len) {
+    if (!name || len == 0 || name[0] < 'a' || name[0] > 'z') return false;
     for (size_t i = 1; i < len; i++) {
         char ch = name[i];
         if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '_')
@@ -93,7 +90,30 @@ static bool valid_request_name(const json_t *value) {
     return true;
 }
 
-json_t *cm_request(const char *wire, size_t len, uint32_t expected) {
+static bool name_is(const char *name, size_t len, const char *literal) {
+    return len == strlen(literal) && memcmp(name, literal, len) == 0;
+}
+
+bool cm_rpc_name(const char *name, size_t len) {
+    if (len > CM_RPC_MAX_NAME || !identifier(name, len)) return false;
+    static const char *const reserved[] = {
+        "constructor", "prototype", "then",
+        "code_mode", "spawn_script", "wait_script", "cancel_script",
+        "swarm_run", "spawn_agent", "wait_agent", "cancel_agent",
+        "continue_agent", "queue_agent", "list_agents", "wait_for_jobs",
+        "board_read", "board_post",
+    };
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++) {
+        if (name_is(name, len, reserved[i])) return false;
+    }
+    return true;
+}
+
+bool cm_rpc_request_name(const char *name, size_t len) {
+    return name && (name_is(name, len, CM_RPC_SWARM) || cm_rpc_name(name, len));
+}
+
+static json_t *request_packet(const char *wire, size_t len, uint32_t expected, bool bridged) {
     if (!wire || len < 2 || len > CM_MAX_REQUEST || wire[0] != 'Q' ||
         expected == 0 || !bounded_packet(wire + 1, len - 1, CM_MAX_REQUEST_DEPTH))
         return NULL;
@@ -103,10 +123,44 @@ json_t *cm_request(const char *wire, size_t len, uint32_t expected) {
     if (!packet) return NULL;
     if (json_is_object(packet) && json_object_size(packet) == 3) {
         json_t *id = json_object_get(packet, "id");
+        json_t *name = json_object_get(packet, "name");
+        const char *str = json_string_value(name);
+        size_t size = json_string_length(name);
         if (json_is_integer(id) && json_integer_value(id) == (json_int_t)expected &&
-            valid_request_name(json_object_get(packet, "name")) &&
+            (bridged ? cm_rpc_request_name(str, size) : identifier(str, size)) &&
             json_is_object(json_object_get(packet, "arguments")))
             return packet;
+    }
+    json_decref(packet);
+    return NULL;
+}
+
+json_t *cm_request(const char *wire, size_t len, uint32_t expected) {
+    return request_packet(wire, len, expected, false);
+}
+
+json_t *cm_b4b_request(const char *wire, size_t len, uint32_t expected) {
+    return request_packet(wire, len, expected, true);
+}
+
+json_t *cm_rpc_reply(const char *wire, size_t len, bool typed) {
+    if (!wire || !len || len > CM_MAX_REPLY || !bounded_packet(wire, len, CM_PACKET_DEPTH))
+        return NULL;
+    json_t *packet = json_loadb(wire, len, JSON_REJECT_DUPLICATES, NULL);
+    if (json_is_object(packet)) {
+        size_t fields = json_object_size(packet);
+        if (fields == 1) {
+            size_t error_len = json_string_length(json_object_get(packet, "error"));
+            if ((error_len > 0 && error_len <= 4089) ||
+                (typed && json_is_object(json_object_get(packet, "value"))))
+                return packet;
+        } else if (!typed && fields == 3) {
+            json_t *text = json_object_get(packet, "text");
+            if (json_is_string(text) && json_string_length(text) <= CM_MAX_REPLY_TEXT &&
+                json_is_boolean(json_object_get(packet, "isError")) &&
+                json_is_boolean(json_object_get(packet, "timedOut")))
+                return packet;
+        }
     }
     json_decref(packet);
     return NULL;

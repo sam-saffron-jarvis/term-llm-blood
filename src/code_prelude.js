@@ -1,9 +1,11 @@
-(async function (code, snapshot, roster, nativeCall) {
+(async function (code, snapshot, roster, nativeCall, bridged) {
   "use strict";
 
   // Keep these in sync with code.h. QuickJS has no TextEncoder or OS modules.
   const MAX_CODE = 65536, MAX_STATE = 65536, MAX_OUT = 32768, MAX_PACKET = 131072;
   const MAX_REQUEST = 8192, MAX_REQUEST_DEPTH = 32;
+  // Keep this internal name and roster limit in sync with b4b_rpc.h.
+  const SWARM_CALL = "swarm.run", MAX_ROSTER = 64;
   const AsyncFunction = (async function () {}).constructor;
   const { create, freeze, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor, defineProperty } = Object;
   const arrayPrototype = Array.prototype;
@@ -90,6 +92,8 @@
         const size = strict ? dataProperty(item, "length", kind) : item.length;
         if (strict && (!isInteger(size) || size < 0 || size > limit))
           throw new SafeError(kind + " has an invalid array length");
+        if (strict && bridged && ownKeys(item).length !== size + 1)
+          throw new SafeError(kind + " contains array properties not representable in JSON");
         for (let i = 0; i < size; i++) {
           if (i) spend(1);
           if (strict) {
@@ -168,41 +172,56 @@
     }
   }
 
+  function hostCall(name, args, overhead) {
+    if (toolBusy) throw toolError("invalid_arguments");
+    toolBusy = true;
+    try {
+      // The private callable blocks until it has copied a reply. Holding
+      // the guard through validation also blocks reentry from proxy traps.
+      return nativeCall(name, toolArguments(args, MAX_REQUEST - overhead));
+    } finally {
+      toolBusy = false;
+    }
+  }
+
   function installTools() {
     if (roster === undefined || (isArray(roster) && roster.length === 0)) {
       freeze(tools);
       return;
     }
-    if (!isArray(roster) || roster.length > 3 || typeof nativeCall !== "function")
+    if (!isArray(roster) || roster.length > (bridged ? MAX_ROSTER : 3) || typeof nativeCall !== "function")
       throw new SafeError("invalid tool roster");
+    let hasSwarm = false;
     for (let i = 0; i < roster.length; i++) {
       const entry = roster[i];
       if (!entry || typeof entry !== "object") throw new SafeError("invalid tool roster");
       const { name, description, inputSchema } = entry;
-      if ((name !== "read_file" && name !== "grep" && name !== "glob") ||
+      // Names in bridged rosters are checked by cm_rpc_request_name in C.
+      if (typeof name !== "string" || (!bridged &&
+          name !== "read_file" && name !== "grep" && name !== "glob") ||
           own(descriptions, name) || typeof description !== "string" ||
           !inputSchema || typeof inputSchema !== "object" || isArray(inputSchema))
         throw new SafeError("invalid tool roster");
-      descriptions[name] = stringify({ name, description, inputSchema });
       // Account for the complete frame (including the tag and a full uint32 id).
       const overhead = ('Q{"id":4294967295,"name":"' + name + '","arguments":}').length;
-      tools[name] = async (args) => {
-        if (toolBusy) throw toolError("invalid_arguments");
-        toolBusy = true;
-        try {
-          // The private callable blocks until it has copied a reply. Holding
-          // the guard through validation also blocks reentry from proxy traps.
-          return nativeCall(name, toolArguments(args, MAX_REQUEST - overhead));
-        } finally {
-          toolBusy = false;
-        }
-      };
+      if (name === SWARM_CALL) {
+        if (hasSwarm) throw new SafeError("invalid tool roster");
+        hasSwarm = true;
+        const swarm = create(null);
+        swarm.run = async (args) => hostCall(name, args, overhead).value;
+        const descriptor = create(null);
+        descriptor.value = freeze(swarm);
+        defineProperty(globalThis, "swarm", descriptor);
+      } else {
+        descriptions[name] = stringify({ name, description, inputSchema });
+        tools[name] = async (args) => hostCall(name, args, overhead);
+      }
     }
     freeze(tools);
   }
 
   function exposedTools() {
-    if (ownKeys(tools).length === 0) return tools;
+    if (!bridged && ownKeys(tools).length === 0) return tools;
     // Match Go's denial on invocation without adding denied registry entries.
     const prototypeNames = new SafeSet(ownKeys(plainPrototype));
     const deny = () => { throw toolError("unknown_tool"); };

@@ -20,6 +20,10 @@ Choose `a` at the startup offer when advanced delegation is available. You can a
 
 Type `/profile on` before the first turn in a fresh `chat @name`. Review the listed tools. Custom scripts, memory writes, skill resources and session lookups require individual approval. Local scripts have your OS permissions. [Usage and limits](B4a.md).
 
+## Run approved host tools and teams from Code Mode
+
+In a fresh eligible `chat @name`, decline the legacy startup grant and type `/profile code` before your first message. Review the list of tools. Model cells can use `await tools.read_file(...)` or `await swarm.run(...)` when eligible. Writes, script calls and teams still require their own approval. [Usage and limits](B4b.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

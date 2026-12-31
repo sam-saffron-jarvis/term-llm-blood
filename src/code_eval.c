@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "code.h"
+#include "b4b_rpc.h"
 #include "vendor/quickjs/quickjs.h"
 #include "code_prelude.h"
 
@@ -19,21 +19,77 @@ static int cm_deadline_expired(const struct timespec *deadline) {
            (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
 }
 
-static int cm_expired(JSRuntime *rt, void *opaque) {
-    (void)rt;
-    return cm_deadline_expired(opaque);
-}
-
 #define CM_EVAL_ERROR(text) "{\"ok\":false,\"output\":\"\",\"writes\":{},\"error\":\"Error: " text "\"}"
 
 struct cm_eval_rpc {
-    const struct timespec *deadline;
+    struct timespec deadline;
+    struct timespec wall;
     const struct cm_reply *reply;
     uint32_t sent;
     size_t received;
+    size_t roster_count;
+    char names[CM_RPC_MAX_ROSTER][CM_RPC_MAX_NAME + 1];
+    bool bridged;
     bool broken;
     bool limited;
 };
+
+static int cm_expired(JSRuntime *rt, void *opaque) {
+    (void)rt;
+    const struct cm_eval_rpc *rpc = opaque;
+    return (rpc->bridged && cm_deadline_expired(&rpc->wall)) || cm_deadline_expired(&rpc->deadline);
+}
+
+// Only actual bridged waits pause the active script deadline; the absolute
+// wall deadline and the parent's independent deadline remain in force.
+static int cm_resume(struct cm_eval_rpc *rpc, const struct timespec *sent_at) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    rpc->deadline.tv_sec += now.tv_sec - sent_at->tv_sec;
+    rpc->deadline.tv_nsec += now.tv_nsec - sent_at->tv_nsec;
+    if (rpc->deadline.tv_nsec < 0) {
+        rpc->deadline.tv_sec--;
+        rpc->deadline.tv_nsec += 1000000000L;
+    } else if (rpc->deadline.tv_nsec >= 1000000000L) {
+        rpc->deadline.tv_sec++;
+        rpc->deadline.tv_nsec -= 1000000000L;
+    }
+    return 0;
+}
+
+// Validate and copy the launch-time names independently of guest JS. The
+// parent checks the same roster and current policy before any real effect.
+static bool cm_eval_roster(struct cm_eval_rpc *rpc, const char *roster_wire) {
+    if (!roster_wire)
+        return !rpc->reply;
+    size_t len = strnlen(roster_wire, CM_MAX_STATE + 1);
+    if (!len || len > CM_MAX_STATE)
+        return false;
+    json_t *roster = json_loadb(roster_wire, len, JSON_REJECT_DUPLICATES, NULL);
+    bool ok = false;
+    if (!json_is_array(roster) || json_array_size(roster) > CM_RPC_MAX_ROSTER ||
+        (json_array_size(roster) && !rpc->reply))
+        goto done;
+    size_t i;
+    json_t *entry;
+    json_array_foreach(roster, i, entry) {
+        json_t *key = json_object_get(entry, "name");
+        const char *name = json_string_value(key);
+        size_t n = json_string_length(key);
+        if (!cm_rpc_request_name(name, n))
+            goto done;
+        for (size_t j = 0; j < i; ++j)
+            if (!strcmp(rpc->names[j], name))
+                goto done;
+        memcpy(rpc->names[i], name, n + 1);
+    }
+    rpc->roster_count = json_array_size(roster);
+    ok = true;
+done:
+    json_decref(roster);
+    return ok;
+}
 
 static JSValue cm_call_error(JSContext *ctx, const char *message) {
     JSValue error = JS_NewError(ctx);
@@ -54,15 +110,24 @@ static JSValue cm_transport_error(JSContext *ctx, struct cm_eval_rpc *rpc) {
     return cm_call_error(ctx, "code tool transport failed");
 }
 
-static bool cm_tool_name(const char *name) {
+static bool cm_tool_name(const struct cm_eval_rpc *rpc, const char *name, size_t len) {
+    if (memchr(name, '\0', len))
+        return false;
+    if (rpc->bridged) {
+        for (size_t i = 0; i < rpc->roster_count; ++i)
+            if (!strcmp(name, rpc->names[i]))
+                return true;
+        return false;
+    }
     return !strcmp(name, "read_file") || !strcmp(name, "grep") || !strcmp(name, "glob");
 }
 
-static JSValue cm_read_reply(JSContext *ctx, struct cm_eval_rpc *rpc) {
-    const struct timespec pause = { .tv_nsec = 1000000L };
+static JSValue cm_read_reply(JSContext *ctx, struct cm_eval_rpc *rpc,
+                             const struct timespec *sent_at, bool typed) {
+    const struct timespec pause = { .tv_nsec = rpc->bridged ? 5000000L : 1000000L };
     const struct cm_reply *reply = rpc->reply;
     for (;;) {
-        if (cm_deadline_expired(rpc->deadline))
+        if (cm_deadline_expired(rpc->bridged ? &rpc->wall : &rpc->deadline))
             return cm_transport_error(ctx, rpc);
         uint32_t published = atomic_load_explicit(&reply->id, memory_order_acquire);
         if (published == rpc->sent)
@@ -70,6 +135,9 @@ static JSValue cm_read_reply(JSContext *ctx, struct cm_eval_rpc *rpc) {
         if (published != rpc->sent - 1 || (nanosleep(&pause, NULL) < 0 && errno != EINTR))
             return cm_transport_error(ctx, rpc);
     }
+
+    if (rpc->bridged && cm_resume(rpc, sent_at) != 0)
+        return cm_transport_error(ctx, rpc);
 
     // The parent publishes once per request and cannot advance the mailbox
     // before this cell sends another request. Never parse from shared memory.
@@ -82,10 +150,11 @@ static JSValue cm_read_reply(JSContext *ctx, struct cm_eval_rpc *rpc) {
     char copy[CM_MAX_REPLY + 1];
     memcpy(copy, reply->data, length);
     copy[length] = '\0';
-    if (cm_deadline_expired(rpc->deadline) || memchr(copy, '\0', length))
+    if (cm_expired(NULL, rpc) || memchr(copy, '\0', length))
         return cm_transport_error(ctx, rpc);
 
-    json_t *wire = json_loadb(copy, length, JSON_REJECT_DUPLICATES, NULL);
+    json_t *wire = rpc->bridged ? cm_rpc_reply(copy, length, typed)
+                               : json_loadb(copy, length, JSON_REJECT_DUPLICATES, NULL);
     if (!json_is_object(wire)) {
         json_decref(wire);
         return cm_transport_error(ctx, rpc);
@@ -98,10 +167,10 @@ static JSValue cm_read_reply(JSContext *ctx, struct cm_eval_rpc *rpc) {
         const char *message = json_string_value(error);
         if (!strcmp(message, "limit_exceeded")) rpc->limited = true;
         result = cm_call_error(ctx, message);
-    } else if (json_object_size(wire) == 3 && json_is_string(text) &&
+    } else if (rpc->bridged || (json_object_size(wire) == 3 && json_is_string(text) &&
                json_string_length(text) <= CM_MAX_REPLY_TEXT &&
                json_is_boolean(json_object_get(wire, "isError")) &&
-               json_is_boolean(json_object_get(wire, "timedOut"))) {
+               json_is_boolean(json_object_get(wire, "timedOut")))) {
         result = JS_ParseJSON(ctx, copy, length, "<code tool reply>");
         if (JS_IsException(result))
             rpc->broken = true;
@@ -118,7 +187,7 @@ static JSValue cm_native_call(JSContext *ctx, JSValueConst this_value,
     struct cm_eval_rpc *rpc = JS_GetContextOpaque(ctx);
     if (!rpc || !rpc->reply)
         return cm_call_error(ctx, "code tool transport unavailable");
-    if (rpc->broken || cm_deadline_expired(rpc->deadline))
+    if (rpc->broken || cm_expired(NULL, rpc))
         return cm_transport_error(ctx, rpc);
     if (rpc->limited || rpc->sent >= CM_MAX_CALLS || rpc->received >= CM_MAX_REPLY_TOTAL)
         return cm_call_error(ctx, "limit_exceeded");
@@ -132,7 +201,9 @@ static JSValue cm_native_call(JSContext *ctx, JSValueConst this_value,
     char packet[CM_MAX_REQUEST];
     uint32_t id = rpc->sent + 1;
     int prefix = -1;
-    if (!memchr(name, '\0', name_len) && cm_tool_name(name))
+    const bool typed = rpc->bridged && name_len == sizeof(CM_RPC_SWARM) - 1 &&
+                       !strcmp(name, CM_RPC_SWARM);
+    if (cm_tool_name(rpc, name, name_len))
         prefix = snprintf(packet, sizeof(packet), "Q{\"id\":%u,\"name\":\"%s\",\"arguments\":", (unsigned)id, name);
     JS_FreeCString(ctx, name);
     if (prefix < 0 || (size_t)prefix >= sizeof(packet))
@@ -150,27 +221,34 @@ static JSValue cm_native_call(JSContext *ctx, JSValueConst this_value,
         return cm_call_error(ctx, fits ? "invalid code tool arguments" : "code tool request byte limit exceeded");
     size_t length = (size_t)prefix + args_len;
     packet[length++] = '}';
-    if (cm_deadline_expired(rpc->deadline) || write(3, packet, length) != (ssize_t)length)
+    struct timespec sent_at = {0};
+    if (cm_expired(NULL, rpc) ||
+        (rpc->bridged && clock_gettime(CLOCK_MONOTONIC, &sent_at) != 0) ||
+        write(3, packet, length) != (ssize_t)length)
         return cm_transport_error(ctx, rpc);
     rpc->sent = id;
-    return cm_read_reply(ctx, rpc);
+    return cm_read_reply(ctx, rpc, &sent_at, typed);
 }
 
 char *cm_eval(const char *code, const char *snapshot, unsigned timeout_ms,
-              const char *roster_json, const struct cm_reply *reply) {
+              const char *roster_json, const struct cm_reply *reply, bool bridged) {
     if (!code || !snapshot)
         return NULL;
 
-    struct timespec deadline;
-    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+    struct cm_eval_rpc rpc = { .reply = reply, .bridged = bridged };
+    if (clock_gettime(CLOCK_MONOTONIC, &rpc.deadline) != 0)
         return NULL;
+    rpc.wall = rpc.deadline;
+    rpc.wall.tv_sec += 180; // Independent backstop for orphaned bridges.
+    if (bridged && !cm_eval_roster(&rpc, roster_json))
+        return strdup(CM_EVAL_ERROR("invalid tool roster"));
     if (timeout_ms > 2000)
         timeout_ms = 2000;
-    deadline.tv_sec += timeout_ms / 1000;
-    deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000L;
+    rpc.deadline.tv_sec += timeout_ms / 1000;
+    rpc.deadline.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    if (rpc.deadline.tv_nsec >= 1000000000L) {
+        rpc.deadline.tv_sec++;
+        rpc.deadline.tv_nsec -= 1000000000L;
     }
 
     JSRuntime *rt = JS_NewRuntime();
@@ -178,15 +256,14 @@ char *cm_eval(const char *code, const char *snapshot, unsigned timeout_ms,
         return NULL;
     JS_SetMemoryLimit(rt, 32u * 1024u * 1024u);
     JS_SetCanBlock(rt, false);
-    JS_SetInterruptHandler(rt, cm_expired, &deadline);
+    JS_SetInterruptHandler(rt, cm_expired, &rpc);
 
-    struct cm_eval_rpc rpc = { .deadline = &deadline, .reply = reply };
     char *packet = NULL;
     const char *failure = CM_EVAL_ERROR("script evaluation failed");
     JSContext *ctx = JS_NewContext(rt);
     JSValue fn = JS_UNDEFINED, promise = JS_UNDEFINED, result = JS_UNDEFINED;
-    JSValue args[4] = {JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED};
-    if (!ctx || cm_expired(rt, &deadline) || cm_bind_sleep(ctx) != 0)
+    JSValue args[5] = {JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED};
+    if (!ctx || cm_expired(rt, &rpc) || cm_bind_sleep(ctx) != 0)
         goto done;
 
     if (roster_json) {
@@ -223,14 +300,15 @@ char *cm_eval(const char *code, const char *snapshot, unsigned timeout_ms,
     if (JS_IsException(args[0]))
         goto done;
     args[1] = JS_ParseJSON(ctx, snapshot, strlen(snapshot), "<code snapshot>");
-    if (!JS_IsObject(args[1]) || JS_IsArray(args[1]) || cm_expired(rt, &deadline))
+    if (!JS_IsObject(args[1]) || JS_IsArray(args[1]) || cm_expired(rt, &rpc))
         goto done;
 
-    promise = JS_Call(ctx, fn, JS_UNDEFINED, 4, args);
+    args[4] = JS_NewBool(ctx, bridged);
+    promise = JS_Call(ctx, fn, JS_UNDEFINED, 5, args);
     JSPromiseStateEnum state;
     while ((state = JS_PromiseState(ctx, promise)) == JS_PROMISE_PENDING) {
         JSContext *job_ctx;
-        if (cm_expired(rt, &deadline))
+        if (cm_expired(rt, &rpc))
             goto done;
         int ran = JS_ExecutePendingJob(rt, &job_ctx);
         if (ran == 0) {
@@ -241,7 +319,7 @@ char *cm_eval(const char *code, const char *snapshot, unsigned timeout_ms,
         if (ran < 0)
             goto done;
     }
-    if (state != JS_PROMISE_FULFILLED || cm_expired(rt, &deadline))
+    if (state != JS_PROMISE_FULFILLED || cm_expired(rt, &rpc))
         goto done;
 
     result = JS_PromiseResult(ctx, promise);
@@ -270,7 +348,7 @@ done:
         JS_FreeContext(ctx);
     }
     JS_FreeRuntime(rt);
-    if (cm_expired(NULL, &deadline)) {
+    if (cm_expired(NULL, &rpc)) {
         free(packet);
         return strdup(CM_EVAL_ERROR("script timed out"));
     }

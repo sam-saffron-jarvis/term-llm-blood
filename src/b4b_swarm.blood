@@ -1,0 +1,198 @@
+namespace harness
+
+priv const B4B_SWARM_SHAPE: str = "swarm.run requires {agents:[{agent,prompt,model?,count?}],model?}; unsupported, duplicate or invalid field"
+
+priv fn b4b_swarm_assign(value: std.json.Cursor, default_pin: str, limit: u64) -> Result<(B3Assignment, u64),str>
+fails { std.json.Bad, std.Malformed } {
+    if value.kind()? != .Object { return .Err(B4B_SWARM_SHAPE) }
+    let name: Option<str> = .None
+    let prompt: Option<str> = .None
+    let model: Option<str> = .None
+    let count: Option<u64> = .None
+    let fields = value.clone()
+    while (fields.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "agent" if name.is_none() => name = .Some(field.value.as_str()?),
+            "prompt" if prompt.is_none() => prompt = .Some(field.value.as_str()?),
+            "model" if model.is_none() => model = .Some(field.value.as_str()?),
+            "count" if count.is_none() => {
+                if field.value.kind()? != .Number { return .Err(B4B_SWARM_SHAPE) }
+                for byte in field.value.raw()? {
+                    if byte < '0' || byte > '9' { return .Err(B4B_SWARM_SHAPE) }
+                }
+                let n = field.value.as_u64()?
+                if n == 0 || n > limit { return .Err("swarm.run count exceeds the remaining team capacity or is zero") }
+                count = .Some(n)
+            },
+            _ => return .Err(B4B_SWARM_SHAPE),
+        }
+    }
+    let pin = model ?? default_pin.clone()
+    let row = b3_assignment(move name, move prompt, .Some(move pin))?
+    .Ok((move row, count ?? 1))
+}
+
+priv fn b4b_swarm_roster_args(args: str, parent: str, limit: u64) -> Result<(Vec<B3Assignment>,Option<str>),str>
+fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(args)
+    let .Some(root) = docs.next_doc()? else { return .Err(B4B_SWARM_SHAPE) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(B4B_SWARM_SHAPE) }
+    let agents: Option<std.json.Cursor> = .None
+    let model: Option<str> = .None
+    while (root.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "agents" if agents.is_none() => {
+                if field.value.kind()? != .Array { return .Err(B4B_SWARM_SHAPE) }
+                agents = .Some(field.value.clone())
+            },
+            "model" if model.is_none() => model = .Some(field.value.as_str()?),
+            _ => return .Err(B4B_SWARM_SHAPE),
+        }
+    }
+    let .Some(items) = agents else { return .Err(B4B_SWARM_SHAPE) }
+    let pin = model.clone() ?? parent.clone()
+    let rows: Vec<B3Assignment> = []
+    let error = "swarm.run requires between 2 and $limit expanded team members"
+    while (items.next_elem()?) is .Some(item) {
+        if rows.len() >= limit { return .Err(error) }
+        let (row, copies) = (b4b_swarm_assign(item, pin, limit - rows.len())?)?
+        for _ in 0..copies { rows.push(row.clone()) }
+    }
+    if rows.len() < 2 { return .Err(error) }
+    .Ok((move rows, move model))
+}
+
+priv fn b4b_swarm_ready(cfg: CliConfig, s: ChatState, args: str, limit: u64) -> Result<B1Roster,str>
+needs { SwarmNative, ProfileNative, std.sys.Env } {
+    if args.len() > V03_BODY_LIMIT { return .Err("swarm.run arguments exceed 1 MiB") }
+    let (rows, default_pin) = (b4b_swarm_roster_args(args, "chatgpt:${s.launch_model}", limit) catch { _ => .Err(B4B_SWARM_SHAPE) })?
+    // Validate a supplied default even when every row overrides it. Never
+    // accept a provider or option silently, or infer aliases from spelling.
+    if default_pin is .Some(pin) { let _ = b3_route_resolve(cfg, pin)? }
+    let members: Vec<SwarmReady> = []
+    let routes: Vec<B3Route> = []
+    for row in rows {
+        let n = members.len() + 1
+        let route = b3_route_resolve(cfg, row.model)?
+        let profile = b3_route_worker(cfg, row.agent, route)?
+        members.push(SwarmReady {
+            id: "w0$n", agent: row.agent.clone(), model: route.selector.clone(),
+            system: profile.system.clone(), prompt: row.prompt.clone(),
+            max_turns: std.num.min(S52_ROSTER_TURNS, effective_max_turns(profile.max_turns)),
+        })
+        routes.push(move route)
+    }
+    .Ok(B1Roster { members: move members, readers: [], cwd: "", b3_routes: move routes })
+}
+
+priv fn b4b_swarm_scope(roster: B1Roster) -> str needs { McpNative } {
+    let text = "Concurrent team with a fresh shared board. Each worker has board_read and board_post. No workspace access, writes or shell.\n"
+    for slot in 0..roster.members.len() {
+        let member = roster.members[slot]
+        let agent = b2_consent_quote(member.agent)
+        let pin = b2_consent_quote("chatgpt:${roster.b3_routes[slot].selector}")
+        if agent.is_empty() || pin.is_empty() { return "" }
+        text.push("${member.id}. $agent: $pin (up to ${member.max_turns} turns)\n")
+    }
+    text.push("125s native team deadline; tied to this cell and chat. No automatic parent continuation.\n")
+    text.push("Assignments and board content may be sent to the selected provider.")
+    text
+}
+
+// The positive observation admits this callback. A terminal grant cannot
+// become authority after that observation expires, even if the key was queued.
+priv fn b4b_swarm_decision(watcher: std.sys.SignalWatcher, mut s: ChatState, args: str, scope: str, deadline_ms: u64) -> Result<bool,str>
+needs { McpNative, MdParser, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    if scope.is_empty() || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) {
+        return .Ok(false)
+    }
+    let preview = mcp_native("preview", args)?
+    let size = ui_size()
+    let frame = mcp_confirm("swarm.run", preview, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), s.color, scope)
+    if frame.is_empty() { return .Err("Cannot disclose the complete swarm.run request in this terminal") }
+    if std.sys.Clock.now() / 1000000 >= deadline_ms { return .Err("swarm.run approval expired") }
+    if McpNative.prompt() == 0 { return .Err("Cannot clear pending swarm.run approval input") }
+    let _ = info_draw(frame, "")?
+    s.previous = ""
+    let accepted = false
+    while std.sys.Clock.now() / 1000000 < deadline_ms {
+        let ready = ui_await_input(watcher, size, true) catch {
+            std.sys.IoError { .. } => return .Err("Approval input failed"),
+        }
+        if ready.is_none() { return .Err("exit") }
+        let actual = ui_size()
+        if actual.cols != size.cols || actual.rows != size.rows { break }
+        if ready is .Some(false) { continue }
+        let key = chat_key()?
+        if key == "<eof>" { return .Err("exit") }
+        if key == "<ctrl-c>" { return .Err("interrupted") }
+        if McpNative.prompt() == 0 { break }
+        accepted = key == "y" || key == "Y"
+        break
+    }
+    let _ = chat_draw(mut s)?
+    let _ = code_chat_signal(watcher)?
+    let late = ui_size()
+    .Ok(accepted && late.cols == size.cols && late.rows == size.rows && std.sys.Clock.now() / 1000000 < deadline_ms)
+}
+
+// Start only once for a claimed QuickJS request. The callback pump owns the
+// returned handle and never lets scripts supply one to poll or cancel.
+priv fn b4b_swarm_start(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, args: str, deadline_ms: u64) -> Result<str,str>
+needs { SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    let cap = std.num.min(s.b4b_team_cap, S52_ROSTER_MAX)
+    let epoch = s.b4b_epoch
+    if !b4b_active(s) || cap < 2 || !local_contains(s.local_names, "spawn_agent") ||
+       s.b3_enabled || s.provider != "chatgpt" || !s.base.starts_with("chatgpt:/") || s.model != s.launch_model {
+        return .Err("swarm.run is not authorized in this chat")
+    }
+    let _ = code_chat_signal(watcher)?
+    let _ = s52_parent_route(cfg, s.launch_model)?
+    if b3_team_busy() || local_native("agent_idle", "{}")? != "idle" { return .Err("workers are still active") }
+    let roster = b4b_swarm_ready(cfg, s, args, cap)?
+    let scope = b4b_swarm_scope(roster)
+    let payload = b3_team_packets(roster, s.guard_path, s.base, -1, cap)?
+    if !b4b_swarm_decision(watcher, mut s, args, scope, deadline_ms)? { return .Err("Tool call denied by user or approval expired") }
+    if !b4b_active(s) || s.b4b_epoch != epoch || std.sys.Clock.now() / 1000000 >= deadline_ms {
+        return .Err("swarm.run authorization expired")
+    }
+    let _ = code_chat_signal(watcher)?
+    let handle = swarm_native("b3_team_start", payload)?
+    if !b3_team_handle(handle) { return .Err("team launch acknowledgement invalid; do not retry") }
+    .Ok(move handle)
+}
+
+priv fn b4b_swarm_poll(handle: str) -> Result<Option<str>,str> needs { SwarmNative } {
+    if !b3_team_handle(handle) { return .Err("invalid bridged team handle") }
+    let status = swarm_native("b3_team_status", handle)?
+    if !(b3_team_terminal(status) catch { _ => .Err("invalid bridged team status") })? { return .Ok(.None) }
+    let receipt = swarm_native("b3_team_receipt", handle)?
+    let normal = "{\"value\":$receipt}"
+    if normal.len() <= 16384 { return .Ok(.Some(move normal)) }
+    // Suppress duplicate native delivery even when the detail packet exceeds
+    // the QuickJS mailbox. Preserve statuses and route metadata, not clipped
+    // or invalid JSON, and tell the script that worker output was omitted.
+    let bounded = "{\"value\":{\"output_omitted\":true,${status[1..]}}"
+    if bounded.len() > 16384 { return .Err("bridged team receipt exceeds the mailbox limit") }
+    .Ok(.Some(move bounded))
+}
+
+priv fn b4b_swarm_cancel(handle: str) -> () needs { SwarmNative } {
+    if b3_team_handle(handle) { let _ = swarm_native("b3_team_cancel", handle) }
+}
+
+test "B4b swarm accepts bounded counted rosters and never ignores unsupported fields" {
+    let model = "chatgpt:gpt-6.2-sol-medium"
+    let raw = r#"{"agents":[{"agent":"developer","prompt":"inspect","count":2}]}"#
+    let (rows, fallback) = b4b_swarm_roster_args(raw, model, 2)?.value()?
+    assert fallback.is_none() && rows.len() == 2 && rows[1].model == model && rows[0].agent == "developer"
+    assert b4b_swarm_roster_args(raw, model, 1)?.is_err()
+    let pinned = r#"{"model":"chatgpt:own-medium","agents":[{"agent":"developer","prompt":"first","model":"chatgpt:other-high"},{"agent":"developer","prompt":"second"}]}"#
+    let (distinct, default_pin) = b4b_swarm_roster_args(pinned, model, 2)?.value()?
+    assert distinct[0].model == "chatgpt:other-high" && distinct[1].model == "chatgpt:own-medium"
+    assert default_pin is .Some("chatgpt:own-medium")
+    for field in [r#""count":2.0"#, r#""count":0"#, r#""count":2,"count":2"#, r#""count":2,"cwd":"work""#] {
+        assert (b4b_swarm_roster_args(raw.replace(r#""count":2"#, field), model, 2) catch { _ => .Err(B4B_SWARM_SHAPE) }).is_err()
+    }
+    assert b4b_swarm_roster_args(r#"{"agents":[],"agents":[]}"#, model, 2)?.is_err()
+}

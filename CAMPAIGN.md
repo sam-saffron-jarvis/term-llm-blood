@@ -9,8 +9,8 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B1 · readers | A child and a team can find and read real files under an approved root, without write access | [Verified](B1.md) |
 | B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | [Verified, constrained tests](B2.md) |
 | B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Verified in-session](B3.md) |
-| B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles verified](B4a.md); Code Mode next |
-| B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | Queued |
+| B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles](B4a.md) and [Code Mode](B4b.md) verified for documented tools |
+| B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | In progress: durable history and compaction |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | Queued |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
 | B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | Queued |
@@ -63,3 +63,11 @@ Final verification: 1,281 native tests and 972 executable scripts, Go controls a
 The session test now starts a real profile chat, saves it, exits and finds it in a fresh chat. It excludes foreign and unowned records. The stale-hash memory test checks both the unchanged fragment and a failed terminal status. One earlier suite run saw the historical web fixture exit before readiness; three unchanged isolated runs and the full rerun passed. No cause was established.
 
 Final verification: 1,290 native tests, 980 executable scripts, Go controls and independent re-review passed.
+
+## B4b · Run approved host tools and teams from Code Mode
+
+[The JavaScript comparison](tests/b4b_parity.py) uses the same installed profile and cell across Go, B4a and B4b. The cell discovered a custom schema, read a fresh value and passed it to a real Python tool. Go and B4b succeeded with different consent flows. B4a offered the direct tools but not the bridge. The profile can use Go’s `spawn_script` lifecycle shorthand; an explicit denial of a required control still wins.
+
+[The concurrent team test](tests/test_b4b_teams.py) requires two workers to exchange fresh data through the native board. The pending-cell test verifies no replay after cancelling an approved team wait. The local provider is scripted; QuickJS, the tools and workers are real. This does not add arbitrary shell access or memory fragment tools to JavaScript.
+
+Final verification: 1,296 native tests, 985 executable scripts, Go controls and independent re-review passed.

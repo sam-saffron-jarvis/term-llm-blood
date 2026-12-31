@@ -5,7 +5,7 @@ namespace harness
 priv const CODE_WAIT_PROPERTIES: str = r#""max_wait":{"type":"integer","minimum":0,"maximum":600,"description":"Wait budget in seconds; default 60; 0 polls."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":100000,"description":"Visible text budget per observation; default 10000."}"#
 priv const CODE_CELL_PROPERTY: str = r#""cell_id":{"type":"string","description":"Cell ID from a spawn_script receipt."}"#
 
-priv fn code_tool_definitions() -> Vec<B09ToolSpec> {
+priv fn code_tool_definitions(bridged: bool, swarm_available: bool) -> Vec<B09ToolSpec> {
     let spawn = r#"{"type":"object","properties":{"code":{"type":"string","description":"Async JavaScript function body, without code fences."},"label":{"type":"string","maxLength":76,"description":"Optional user-visible label; a single line, no @."},"#
     spawn.push(CODE_WAIT_PROPERTIES)
     spawn.push(r#"},"required":["code"],"additionalProperties":false}"#)
@@ -17,10 +17,17 @@ priv fn code_tool_definitions() -> Vec<B09ToolSpec> {
     let cancel = r#"{"type":"object","properties":{"#
     cancel.push(CODE_CELL_PROPERTY)
     cancel.push(r#"},"required":["cell_id"],"additionalProperties":false}"#)
+    let spawn_description = "Run a local QuickJS cell (async function body, no fences). Use text(value) or return a value for output. load(key) reads chat state; store(key,value) stages a JSON state write (null deletes), committed only on success. Use await sleep(ms) for a delay of 0–1000 ms. Up to eight live cells; each has a 2-second deadline. The cell itself has no filesystem, network, shell, Node, or imports. Only when read tools are explicitly admitted: Object.keys(tools) lists the admitted names, describeTools([name]) returns {name,description,inputSchema} in the requested order (omit the argument for all admitted tools), and await tools.NAME(args) returns native {text,isError,timedOut}; check isError and timedOut, because calls reject on a denied name, malformed arguments, or a bridge failure."
+    if bridged {
+        spawn_description = "Run a local QuickJS cell (async function body, no fences). Use text(value) or return a value. load(key) reads chat state; store(key,value) stages JSON writes (null deletes), committed only on success. Use await sleep(ms) for 0–1000 ms. Up to eight live cells; up to 2 seconds of evaluation excluding host waits, and a 180-second absolute ceiling. No direct filesystem, network, shell, Node, imports, or nested cells. Object.keys(tools) lists only admitted names. await describeTools([name]) returns {name,description,inputSchema} in order (omit the argument for all admitted tools). await tools[name](args) returns {text,isError,timedOut}; check both flags and handle rejections. Every bridge call uses native chat policy and any required separate approval. Up to 16 calls per cell; 8 KiB request frames, 16 KiB replies, 64 KiB total reply bytes. A zero-wait poll does not dispatch host requests; use a positive wait to admit them."
+        if swarm_available {
+            spawn_description.push(" Use await swarm.run({agents:[{agent,prompt,model?,count?},...],model?}) to request a native team of 2–8 workers, subject to the profile's lower cap. Each request requires approval. The typed result has a members array; swarm.run is not a tool registry entry. No other options are supported.")
+        }
+    }
     [
         B09ToolSpec {
             name: "spawn_script",
-            description: "Run a local QuickJS cell (async function body, no fences). Use text(value) or return a value for output. load(key) reads chat state; store(key,value) stages a JSON state write (null deletes), committed only on success. Use await sleep(ms) for a delay of 0–1000 ms. Up to eight live cells; each has a 2-second deadline. The cell itself has no filesystem, network, shell, Node, or imports. Only when read tools are explicitly admitted: Object.keys(tools) lists the admitted names, describeTools([name]) returns {name,description,inputSchema} in the requested order (omit the argument for all admitted tools), and await tools.NAME(args) returns native {text,isError,timedOut}; check isError and timedOut, because calls reject on a denied name, malformed arguments, or a bridge failure.",
+            description: spawn_description,
             schema: spawn,
         },
         B09ToolSpec {
@@ -49,14 +56,14 @@ priv fn code_tools_separator(body: str) -> str fails { std.json.Bad, B09ChatEnco
 }
 
 // Only called for opted-in requests; retain the exact encoded prompt and flags.
-priv fn code_tools(body: str) -> Result<str,str> {
+priv fn code_tools(body: str, bridged: bool = false, swarm_available: bool = false) -> Result<str,str> {
     let too_large = v03_http_error_text(V03HttpError.RequestTooLarge)
     if body.len() > V03_BODY_LIMIT { return .Err(too_large) }
     if !body.ends_with("}") { return .Err("cannot add code tools: expected a request object ending in }") }
     let separator = code_tools_separator(body) catch { _ => return .Err("cannot add code tools: expected a JSON request object without tools") }
     let suffix = separator.clone()
     suffix.push(r#""tools":["#)
-    let specs = code_tool_definitions()
+    let specs = code_tool_definitions(bridged, swarm_available)
     for i in 0..specs.len() {
         if i > 0 { suffix.push(",") }
         let definition = encode_openai_chat_tool(specs[i]) catch { _ => return .Err("cannot encode code tools") }
