@@ -755,7 +755,7 @@ static int b8n_scoped_proxy_config(json_t *root) {
 }
 
 // Keep Bedrock out of generic inference, listing and live rebind. Its only
-// native entry point is the preflighted foreground Responses adapter.
+// native entry point is the preflighted foreground Bedrock adapter.
 int pv_d33_mode(json_t *root, const char *name) {
     const char *kind = b8o_scoped_kind(root, name);
     return kind && !strcmp(kind, "bedrock") ? 0 : scoped_mode(root, name);

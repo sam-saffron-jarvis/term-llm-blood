@@ -78,6 +78,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Use tagged Grok and Copilot routes](B8n.md)** — Keep a proxy tag on the same authorized binding from discovery through tool follow-up.
 - **[Bind named Grok and Copilot profiles by their selected key](B8o.md)** — Use the profile name for discovery and authorization and its type for wire format.
 - **[Run delegated Bedrock OpenAI Responses natively](B8p.md)** — Keep full Bedrock model IDs and reasoning settings through approved tool calls.
+- **[Stream delegated Bedrock Anthropic Messages natively](B8q.md)** — Decode AWS EventStream and SSE on the selected Bedrock proxy route.
 
 ## Where to look
 

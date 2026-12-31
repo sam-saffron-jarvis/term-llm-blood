@@ -6,7 +6,8 @@
 #include <string.h>
 
 static const char *protocol;
-static bool replay_stream, replay_refusal, tool_finish;
+static bool replay_stream, replay_refusal, tool_finish, binary_stream;
+extern int b8q_feed(Gpt *, const char *, size_t, bool);
 extern int b8h_grok_event(json_t *);
 extern int b8h_grok_seal(json_t *);
 
@@ -16,7 +17,7 @@ static size_t consumed;
 static const char *failure;
 
 void gpt_reset(void) {
-    protocol=NULL;replay_stream=replay_refusal=tool_finish=false;
+    protocol=NULL;replay_stream=replay_refusal=tool_finish=binary_stream=false;
     json_decref(stream.queue); json_decref(stream.calls);
     free(stream.pending); free(stream.event_data);
     memset(&stream,0,sizeof stream); consumed=0;failure=NULL;
@@ -25,6 +26,8 @@ void gpt_start_provider(const char *wire){
     gpt_reset();
     replay_stream = !strcmp(wire, "grok-responses") || !strcmp(wire, "scoped-responses");
     stream.keep_streamed_arguments = replay_stream || !strcmp(wire, "opencode-responses");
+    binary_stream = !strcmp(wire, "bedrock-eventstream");
+    stream.bedrock_messages = binary_stream || !strcmp(wire,"bedrock-messages");
     protocol = stream.keep_streamed_arguments ? "responses" : wire;
     stream.queue=json_array();stream.calls=json_object();
 }
@@ -59,15 +62,25 @@ int gpt_emit(Gpt *s,json_t *delta,const char *finish,json_t *usage) {
 }
 int gpt_event(Gpt *s,json_t *event) {
     if(protocol){
-        if (!strcmp(protocol,"opencode-messages")) {
-            // The OpenCode Messages adapter must not finish a partial tool use.
+        bool bedrock = s->bedrock_messages;
+        if (bedrock || !strcmp(protocol,"opencode-messages")) {
+            // Scoped Messages adapters must not finish a partial tool use.
             const char *kind = json_string_value(json_object_get(event, "type"));
+            // A unary Messages object cannot replace a streamed message_stop.
+            if (bedrock && (!kind || !strcmp(kind,"message") || json_object_get(event,"error"))) return -1;
+            if (bedrock && strcmp(kind,"message_start") && strcmp(kind,"ping") &&
+                !json_object_get(s->calls,"started") &&
+                (!strncmp(kind,"content_block_",14) || !strcmp(kind,"message_delta"))) return -1;
             if (kind && !strcmp(kind, "message_start")) {
                 if (json_object_get(s->calls, "started")) return -1;
                 if (json_object_set_new(s->calls, "started", json_true())) return -1;
             }
             if (kind && !strcmp(kind, "message_stop")) {
                 if (!json_object_get(s->calls, "started")) return -1;
+                if (bedrock && json_object_get(s->calls,"next_tool")) {
+                    const char *stop=json_string_value(json_object_get(s->calls,"stop_reason"));
+                    if (!stop || strcmp(stop,"tool_use")) return -1;
+                }
                 const char *key;
                 json_t *tool;
                 json_object_foreach(json_object_get(s->calls, "blocks"), key, tool) {
@@ -133,7 +146,8 @@ size_t gpt_drain(const char *data,size_t len,unsigned status,uint8_t *out,size_t
     if(!cap)return 0;
     if(status!=200 && status!=3 && status!=4) {
         if(!failure)failure=gpt_http_error(status);
-    } else if(!failure && (len<consumed || len>GPT_LIMIT || gpt_feed(&stream,data?data+consumed:"",len-consumed,status==200))) {
+    } else if(!failure && (len<consumed || len>GPT_LIMIT ||
+              (binary_stream ? b8q_feed : gpt_feed)(&stream,data?data+consumed:"",len-consumed,status==200))) {
         failure=stream.error?stream.error:"ChatGPT: invalid or incomplete response";
     }
     consumed=len;

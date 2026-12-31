@@ -1,4 +1,4 @@
-#include "gpt.h"
+#include "pv.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +8,7 @@
 typedef struct {
     enum { FEED_UNKNOWN, FEED_SSE, FEED_JSON, FEED_EOF } mode;
     size_t event_capacity;
+    enum { SSE_DATA, SSE_IGNORE, SSE_ERROR } bedrock_event;
     char bytes[];
 } FeedState;
 
@@ -51,15 +52,32 @@ static int dispatch(Gpt *s, json_t *event) {
 }
 
 static int feed_record(Gpt *s) {
+    FeedState *state = (FeedState *)s->pending;
+    int event_type = state->bedrock_event;
+    state->bedrock_event = SSE_DATA;
     if (!s->event_len) return 0;
     // Every data line appended one LF. SSE removes the final one on dispatch.
     const char *data = s->event_data;
     size_t n = s->event_len - 1;
     s->event_len = 0;
+    if (s->bedrock_messages) {
+        // Go skips whitespace-only SSE records before interpreting event names.
+        // Reuse the final LF slot for a terminator; do not trim nonblank JSON.
+        s->event_data[n] = '\0';
+        const unsigned char *p = (const unsigned char *)data;
+        size_t width;
+        while ((width = pv_go_space(p))) p += width;
+        if (!*p) return 0;
+    }
     while (n && json_space(*data)) { ++data; --n; }
     while (n && json_space(data[n - 1])) --n;
     // The sentinel is not a Responses completion event.
-    if (n == 6 && memcmp(data, "[DONE]", n) == 0) return 0;
+    if (n == 6 && memcmp(data, "[DONE]", n) == 0) {
+        if (s->bedrock_messages && !s->completed) return feed_error(s, "Bedrock: missing message_stop");
+        return 0;
+    }
+    if (event_type == SSE_IGNORE) return 0;
+    if (event_type == SSE_ERROR) return feed_error(s, "Bedrock: SSE provider error");
     json_t *event = json_loadb(data, n, JSON_REJECT_DUPLICATES, NULL);
     int rc = json_is_object(event) ? dispatch(s, event) : feed_error(s, "Invalid ChatGPT event JSON");
     json_decref(event);
@@ -69,6 +87,22 @@ static int feed_record(Gpt *s) {
 static int feed_line(Gpt *s, const char *line, size_t n) {
     if (n && line[n - 1] == '\r') --n;
     if (!n) return feed_record(s);
+    // Bedrock's SSE source uses the named event before inspecting JSON.
+    // In particular a ping/extension cannot smuggle a terminal or tool call.
+    if (s->bedrock_messages && n >= 6 && !memcmp(line, "event:", 6)) {
+        static const char *const names[] = {"message_start", "message_delta", "message_stop",
+            "content_block_start", "content_block_delta", "content_block_stop"};
+        size_t start = n > 6 && line[6] == ' ' ? 7 : 6;
+        const char *name = line + start;
+        size_t len = n - start;
+        FeedState *state = (FeedState *)s->pending;
+        state->bedrock_event = len ? SSE_IGNORE : SSE_DATA;
+        if (len == 5 && !memcmp(name, "error", len)) state->bedrock_event = SSE_ERROR;
+        for (size_t i = 0; i < sizeof names / sizeof *names; ++i) {
+            if (len == strlen(names[i]) && !memcmp(name, names[i], len)) state->bedrock_event = SSE_DATA;
+        }
+        return 0;
+    }
     if (n < 4 || memcmp(line, "data", 4) != 0 || (n > 4 && line[4] != ':')) return 0;
     size_t value = n > 4 ? 5 : 4;
     if (value < n && line[value] == ' ') ++value;
@@ -161,6 +195,13 @@ int gpt_feed(Gpt *s, const char *data, size_t n, bool eof) {
         if (eof && feed_json(s) < 0) return -1;
     } else {
         if (n && feed_sse(s, data, n) < 0) return -1;
+        if (eof && s->bedrock_messages && s->pending) {
+            // Go dispatches the last SSE record at a clean HTTP EOF even
+            // without the final blank line. An incomplete JSON event fails.
+            if (s->used && feed_line(s, ((FeedState *)s->pending)->bytes, s->used) < 0) return -1;
+            s->used = 0;
+            if (feed_record(s) < 0) return -1;
+        }
         if (eof && (s->used || s->event_len))
             return feed_error(s, "Truncated ChatGPT response stream");
     }

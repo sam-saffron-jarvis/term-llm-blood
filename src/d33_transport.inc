@@ -27,7 +27,8 @@ static int d33_http_request(int phase, const char *url, const char *wire, const 
         (pv.copilot.stage == B8I_POST && b8o_selected_is("copilot") && b8i_headers(request)) ||
         http_start(url, wire, ms)) return 0;
     pv.running = 1;
-    if (wire) gpt_start_provider(pv.copilot.stage == B8I_POST ? (pv.copilot.responses ? "scoped-responses" : "chat") :
+    if (wire) gpt_start_provider(b8q_messages() ? "bedrock-messages" :
+                                pv.copilot.stage == B8I_POST ? (pv.copilot.responses ? "scoped-responses" : "chat") :
                                 grok_stream ? "grok-responses" : !strcmp(pv.name,"zen") ? "chat" : pv.spec->wire);
     return 1;
 }

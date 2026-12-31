@@ -1,4 +1,4 @@
-// Bedrock Responses is a foreground, proxy-only codec, not an AWS client.
+// Bedrock is a foreground, proxy-only codec, not an AWS client.
 // Reuse the scoped Responses binding, deadline and opaque tool replay. Keep
 // the registry SDK-backed for every other protocol and call site.
 static int b8p_candidate(void) {
@@ -16,7 +16,9 @@ uint64_t term_b8p_config(const uint8_t *selector,size_t sl,uint8_t *out,size_t c
     json_t *config = json_pack("{s:s}","provider",pv.name);
     if (!config) return 0;
     json_t *map = json_object_get(pv.entry,"model_map");
-    if (map && json_object_set(config,"model_map",map)) {
+    json_t *region = json_object_get(pv.entry,"region");
+    if ((map && json_object_set(config,"model_map",map)) ||
+        (region && json_object_set(config,"region",region))) {
         json_decref(config);
         return 0;
     }
@@ -34,8 +36,7 @@ uint64_t term_b8p_start(const uint8_t *selector,size_t sl,const uint8_t *id,size
     return d33_discover(selector,sl,ms,1);
 }
 
-uint64_t term_b8p_submit(const uint8_t *mount,size_t ml,const uint8_t *id,size_t n,
-                         const uint8_t *wire,size_t len,const uint8_t *effort,size_t el) {
+static int b8p_bind_mount(const uint8_t *mount,size_t ml,int responses) {
     if (!b8o_selected_is("bedrock") || !pv.copilot.attempted || pv.delegated.phase!=D33_READY ||
         !b8o_delegated_provider() || pv.running) return 0;
     if (pv.copilot.stage==B8I_DISCOVERY) {
@@ -45,6 +46,12 @@ uint64_t term_b8p_submit(const uint8_t *mount,size_t ml,const uint8_t *id,size_t
         memcpy(pv.copilot.mount,mount,ml);
         pv.copilot.mount[ml]=0;
         pv.copilot.stage=B8I_READY;
-    } else if (ml || !pv.copilot.responses || !*pv.copilot.mount) return 0;
+    } else if (pv.copilot.stage!=B8I_READY || ml || pv.copilot.responses!=responses || !*pv.copilot.mount) return 0;
+    return 1;
+}
+
+uint64_t term_b8p_submit(const uint8_t *mount,size_t ml,const uint8_t *id,size_t n,
+                         const uint8_t *wire,size_t len,const uint8_t *effort,size_t el) {
+    if (!b8p_bind_mount(mount,ml,1)) return 0;
     return b8i_scoped_submit(id,n,1,wire,len,effort,el,0);
 }

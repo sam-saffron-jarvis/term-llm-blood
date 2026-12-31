@@ -59,10 +59,11 @@ static struct ProviderState {
         char grok_model[257], grok_effort[16];
         uint64_t grok_limit;
     } delegated, grok_replay, copilot_replay;
-    // Shared scoped binding for Copilot and Bedrock Responses. A Bedrock
+    // Shared scoped binding for Copilot and Bedrock. A Bedrock
     // turn skips the Copilot catalog and never installs Copilot headers.
     struct {
         char launch[257], mount[513], id[257], effort[128], session[33];
+        char invoke[832]; // Blood-encoded Bedrock Messages operation, pinned per turn
         uint64_t output_limit;
         enum B8iStage stage;
         int attempted, get_complete, responses;
@@ -122,6 +123,7 @@ static void b8i_forget_turn(void) {
     explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
     explicit_bzero(pv.copilot.session,sizeof pv.copilot.session);
     pv.copilot.mount[0]=pv.copilot.id[0]=pv.copilot.effort[0]=0;
+    pv.copilot.invoke[0]=0;
     pv.copilot.responses=0;
     pv.copilot.output_limit=0;
 }
@@ -441,6 +443,12 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
 }
 #define B8D_CATALOG_LIMIT (4u * 1024u * 1024u)
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
+static int b8q_messages(void) {
+    return pv.copilot.stage==B8I_POST && *pv.copilot.invoke;
+}
+static int b8q_success(long status) {
+    return status>=200 && status<300 && b8q_messages();
+}
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
     size_t limit = (pv.oc.live || (pv.oc.active && pv.oc.listing && strcmp(pv.name,"opencode-go"))) &&
         pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
@@ -449,6 +457,19 @@ static size_t receive(char *data,size_t size,size_t count,void *ctx){
     if (pv.oc.scoped_stage == B8F_PUBLIC) limit = GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
     (void)ctx;
+    // Select the decoder once, before any body bytes have been consumed.
+    // Like Go, treat non-AWS media as SSE, never sniff or retry a frame.
+    if (!pv.length && b8q_messages()) {
+        char *type=NULL;
+        if (curl_easy_getinfo(pv.easy,CURLINFO_CONTENT_TYPE,&type)!=CURLE_OK) return 0;
+        if (type) {
+            static const char aws[]="application/vnd.amazon.eventstream";
+            type+=strspn(type," \t");
+            size_t n=strcspn(type,";");
+            while (n && (type[n-1]==' ' || type[n-1]=='\t')) --n;
+            if (n==sizeof aws-1 && !strncasecmp(type,aws,n)) gpt_start_provider("bedrock-eventstream");
+        }
+    }
     size_t amount=size*count,need=pv.length+amount;
     if(need>pv.capacity){size_t next=pv.capacity?pv.capacity:16384;while(next<need)next*=2;
         char *p=realloc(pv.bytes,next);if(!p)return 0;pv.bytes=p;pv.capacity=next;}
@@ -458,12 +479,12 @@ static int add_header(const char *s){struct curl_slist *list=curl_slist_append(p
 static int http_start_impl(const char *url,const char *body,uint64_t ms,int public_metadata){
     if(!url || !ms || ms>86400000 || (public_metadata && (body || pv.headers || pv.easy || pv.multi)))return -1;
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
-    const char *accept = !body ? "Accept: application/json" :
+    const char *accept = !body || b8q_messages() ? "Accept: application/json" :
         pv.copilot.stage == B8I_POST || (b8o_delegated_provider() && b8o_selected_is("grok")) ||
         (pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI)) ?
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
     if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
-        add_header(accept) ||
+        add_header(accept) || (b8q_messages() && add_header("Anthropic-Version: 2023-06-01")) ||
         (body && !(pv.copilot.stage == B8I_POST && b8o_selected_is("copilot")) &&
          add_header("Content-Type: application/json")))return -1;
 #define SET(k,v) if(curl_easy_setopt(pv.easy,CURLOPT_##k,v)!=CURLE_OK)return -1
@@ -553,7 +574,7 @@ uint64_t pv_step(uint64_t keyboard){
         pv.copilot.get_complete=1;
     if (status==200 && pv.delegated.grok_stage==B8M_CATALOG)
         pv.delegated.grok_get_complete=1;
-    return (uint64_t)status;
+    return b8q_success(status) ? 200 : (uint64_t)status;
 }
 uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     if(status==0 && pv.sdk && !strcmp(pv.name,"agy-bin"))
@@ -564,7 +585,10 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
         char msg[140];snprintf(msg,sizeof msg,"provider request failed (HTTP %u); not retried",(unsigned)status);
         return reply(out,cap,0,status==1?"provider timed out; not retried":status==0?"provider transport failed; not retried":msg);
     }
-    if(!pv.sdk){long code=0;if(curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || code!=200)return 0;}
+    if(!pv.sdk){
+        long code=0;
+        if(curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || (code!=200 && !b8q_success(code)))return 0;
+    }
     const char *data=pv.sdk?pv.sdk_bytes:pv.bytes;size_t n=pv.sdk?pv.sdk_length:pv.length;
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
@@ -953,6 +977,7 @@ static int b8h_principal(const uint8_t *mount, size_t n);
 #include "d33_transport.inc"
 #include "b8i_transport.inc"
 #include "b8p_transport.inc"
+#include "b8q_transport.inc"
 #include "b8h_binding.inc"
 #include "b8m_grok_transport.inc"
 #include "a35_transport.inc"

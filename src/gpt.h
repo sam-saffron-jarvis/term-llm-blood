@@ -17,6 +17,7 @@ typedef struct {
     json_t *queue; // initialized as empty array of ChatCompletions chunks for Blood ask_event
     size_t text_bytes, reasoning_bytes;
     bool completed, failed;
+    bool bedrock_messages; // strict Messages streaming only (SSE or binary)
     bool scoped_worker, worker_refusal; // private delegated Responses streams only
     bool keep_streamed_arguments; // OpenCode Responses can finish with an empty snapshot.
     const char *error;
