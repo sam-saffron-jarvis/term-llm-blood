@@ -74,11 +74,27 @@ static const char *shape_sql =
     "JOIN pragma_index_list(s.name) c WHERE s.type='table' AND c.origin='c' "
     "UNION ALL SELECT 'T',s.name,s.tbl_name,'',0,0,0,'' FROM main.sqlite_schema s WHERE s.type IN "
     "('trigger','view')) ORDER BY 1,2,3,4,5,6,7,8";
+// The short-lived v38 side-session release added three columns and a self FK.
+// Go v39 removes the side rows but leaves all three columns on surviving roots.
+// Compare that variant against its own complete shape, never ignore extra fields.
+static int session_shape_variant(sqlite3 *db, sqlite3 *fresh) {
+    int overlay = d22_num(db, "SELECT count(*) FROM pragma_table_xinfo('sessions') "
+                              "WHERE name IN ('root_id','kind','side_state')");
+    if (!overlay)
+        return 0;
+    if (overlay != 3 || d22_num(db, "SELECT EXISTS(SELECT 1 FROM sessions WHERE kind IS NOT 'root')") != 0)
+        return -1;
+    return d22_exec(fresh, "ALTER TABLE sessions ADD COLUMN root_id TEXT REFERENCES sessions(id);"
+                           "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'root' "
+                           "CHECK (kind IN ('root', 'side'));"
+                           "ALTER TABLE sessions ADD COLUMN side_state TEXT;");
+}
 int d22_shape(sqlite3 *db, const char *kind) {
     sqlite3 *fresh = NULL;
     sqlite3_stmt *x = NULL, *y = NULL;
     int result = -1;
     if (sqlite3_open(":memory:", &fresh) || d22_fresh(fresh, kind) ||
+        (!strcmp(kind, "sessions") && session_shape_variant(db, fresh)) ||
         sqlite3_prepare_v2(fresh, shape_sql, -1, &x, NULL) ||
         sqlite3_prepare_v2(db, shape_sql, -1, &y, NULL))
         goto end;

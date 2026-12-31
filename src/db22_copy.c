@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "db22.h"
+#include "b8a_migrate.h"
 #include "db22_pin.inc"
 #include <errno.h>
 #include <unistd.h>
@@ -10,7 +11,7 @@
 #include <limits.h>
 #include <sys/prctl.h>
 // The only Go dependency for the DB commands is the explicitly requested
-// historical migrator. It cannot be reached from serve, ask, chat or check.
+// historical proxy migrator. It cannot be reached from serve, ask, chat or check.
 static int pinned_helper(void) {
     char path[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
@@ -41,13 +42,13 @@ static int pinned_helper(void) {
     }
     return fd;
 }
-static int migrate(const char *kind, char *copy) {
+static int migrate_proxy(char *copy) {
     int fd = pinned_helper();
     if (fd < 0)
         return -1;
     pid_t child = fork();
     if (child == 0) {
-        char *args[] = {"term-llm-db-migrate", (char *)kind, copy, NULL};
+        char *args[] = {"term-llm-db-migrate", "proxy", copy, NULL};
         char *env[] = {"PATH=/usr/bin:/bin", "HOME=/nonexistent", "GOMAXPROCS=2", NULL};
         int out = open("/dev/null", O_RDWR);
         if (out < 0 || dup2(out, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
@@ -115,27 +116,17 @@ static int upgrade_copy(const char *kind, char *file) {
         if (d22_exec(db, "PRAGMA foreign_keys=ON;BEGIN IMMEDIATE;") || d22_job_schema(db) ||
             d22_exec(db, "COMMIT"))
             goto done;
-    } else if (!strcmp(kind, "sessions") && d22_num(db, "SELECT version FROM schema_version") == 86) {
-        if (d22_exec(db, "BEGIN IMMEDIATE; CREATE TABLE session_spill_counters (session_id TEXT PRIMARY "
-                         "KEY REFERENCES sessions(id) ON DELETE CASCADE,last_reserved INTEGER NOT NULL "
-                         "DEFAULT 0 CHECK (last_reserved >= 0));UPDATE schema_version SET version=87 "
-                         "WHERE version=86;COMMIT"))
+    } else if (!strcmp(kind, "sessions")) {
+        if (b8a_migrate(db) != SQLITE_OK)
             goto done;
     } else if (d22_current(db, kind)) {
-        if (d22_num(db, "PRAGMA application_id") != 0)
-            goto done;
-        if (!strcmp(kind, "jobs") && d22_table(db, "jobs_v2") != 1)
-            goto done;
-        if (!strcmp(kind, "proxy") &&
-            (d22_table(db, "configuration") != 1 || d22_num(db, "PRAGMA user_version") < 1))
-            goto done;
-        if (!strcmp(kind, "sessions") &&
-            (d22_table(db, "sessions") != 1 || d22_table(db, "messages") != 1))
+        if (strcmp(kind, "proxy") || d22_num(db, "PRAGMA application_id") != 0 ||
+            d22_table(db, "configuration") != 1 || d22_num(db, "PRAGMA user_version") < 1)
             goto done;
         if (sqlite3_close(db))
             goto done;
         db = NULL;
-        if (migrate(kind, file) ||
+        if (migrate_proxy(file) ||
             sqlite3_open_v2(file, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL))
             goto done;
     }

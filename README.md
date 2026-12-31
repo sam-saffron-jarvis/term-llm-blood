@@ -52,6 +52,10 @@ Use `serve jobs` and the ordinary v2 `jobs` client to schedule a named, read-onl
 
 A named Web agent can queue work and keep talking. After two one-time decisions, `queue_agent` returns a run ID before the worker finishes. Refresh the original conversation for an opted-in completion notice, then use `wait_for_jobs` with that ID for the stored result. [Usage and limits](B7b.md).
 
+## Migrate historical sessions without running Go
+
+`db migrate sessions SOURCE NEW-COPY` can upgrade historical offline Go session stores to v87 without the migration companion. Use a private copy, stop writers first, and leave the original untouched. This is not a live database upgrade. [Usage and limits](B8a.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.
