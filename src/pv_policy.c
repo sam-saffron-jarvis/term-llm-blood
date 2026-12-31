@@ -613,3 +613,26 @@ int pv_d33_mode(json_t *root, const char *name) {
 }
 
 #include "b8h_grok_route.inc"
+
+// Startup-only Copilot inference, after choose() and before discovery. Leave
+// model mappings, custom routing and credential resolvers with the SDK. Go
+// replaces static local endpoint/key/headers with the delegated binding.
+int b8i_copilot_config(json_t *root, json_t *entry, const char *model) {
+    static const char *const keys[] = {
+        "type", "enabled", "model", "allowed_models", "models", "fast_model",
+        "base_url", "api_key", "credentials", "headers", NULL
+    };
+    if (!keys_are(entry, keys) || header_policy(entry) || !strcmp(model, "fast") ||
+        ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0)) return 0;
+    json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
+    if (!proxy || *field(proxy, "tag") || ref_kind(field(proxy, "token"), 1) ||
+        selections(json_object_get(proxy, "providers"), providers, 0) ||
+        selections(json_object_get(proxy, "direct"), providers, 1)) return 0;
+    const char *fast = field(entry, "fast_model");
+    if (!fast || (*fast && !pv_valid_model(fast))) return 0;
+    json_t *models = json_object_get(entry, "models"), *item;
+    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
+    size_t i;
+    json_array_foreach(models, i, item) if (!pv_valid_model(text(item))) return 0;
+    return 1;
+}

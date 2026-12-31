@@ -53,6 +53,10 @@ priv fn gpt_begin(mut stream: AskStream,base: str,body: str,timeout: u64,followu
         if base == "native:/agy-bin" { return a35_begin(mut stream,body,ms) }
         if base == "native:/opencode-go" && oc_begin(mut stream,body,ms)? { return .Ok(true) }
         if base == "native:/grok" && b8h_grok_round(body,ms,followup)? { return .Ok(true) }
+        if base == "native:/copilot" && b8i_copilot_round(stream,body,ms,followup)? {
+            stream.d33_name = "copilot"
+            return .Ok(true)
+        }
         if d33_begin(mut stream,body,ms)? { return .Ok(true) }
         let buf = std.bytes.Bytes.zeroed(1024)
         let n = ImageNative.pv_begin(std.bytes.of_str(body),ms,mut buf.slice_mut(0,buf.len()))
@@ -90,6 +94,12 @@ priv fn gpt_pump(mut stream: AskStream, status: u64, mode: AskEventMode = .Gener
     }
     if status == 3 || status == 4 { return .Ok(false) }
     if status != 200 || !stream.stopped { return .Err("incomplete ChatGPT response") }
+    // Never dispatch a partial or refused Copilot tool batch. The native
+    // continuation is armed only by a successful tool_calls terminal event.
+    if stream.d33_name == "copilot" && !stream.turn.tool_calls.is_empty() &&
+        (stream.turn.finish_reason != "tool_calls" || !stream.turn.refusal.is_empty()) {
+        return .Err("incomplete or refused Copilot tool batch")
+    }
     stream.done = true
     .Ok(true)
 }
@@ -97,7 +107,7 @@ priv fn gpt_pump(mut stream: AskStream, status: u64, mode: AskEventMode = .Gener
 priv fn gpt_chat(watcher: std.sys.SignalWatcher,mut s: ChatState,base: str,body: str,followup: bool) -> Result<AskStream,str>
 needs { ImageNative, MdParser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals } {
     defer { let _ = ImageNative.gpt_stop() }
-    let stream = AskStream { builtin_models: s.builtin_models.clone() }
+    let stream = AskStream { builtin_models: s.builtin_models.clone(), b8i_engine_turn: true }
     let _ = gpt_begin(mut stream,base,body,s.timeout,followup)?
     let draw: u64 = 0
     loop {
@@ -115,7 +125,12 @@ needs { ImageNative, MdParser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Std
             if key == "<eof>" { return .Err("exit") }
             chat_transfer_input(mut s,key)
         }
-        if gpt_pump(mut stream,status)? { return .Ok(stream) }
+        if gpt_pump(mut stream,status)? {
+            // Only a newly resolved Copilot turn supplies a scoped budget.
+            // A zero drops stale metadata; replay keeps the current turn's.
+            if stream.b8i_input_limit is .Some(limit) { s.context_limit = limit }
+            return .Ok(stream)
+        }
         s.stream_tokens = stream.output_tokens
         if stream.turn.content.len() != s.partial.len() { s.partial = stream.turn.content.clone(); s.activity = now }
     }
@@ -124,7 +139,7 @@ needs { ImageNative, MdParser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Std
 priv fn gpt_ask(watcher: std.sys.SignalWatcher,mut out: AskOutput,base: str,body: str) -> Result<AskStream,str>
 needs { ImageNative,MdParser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals } {
     defer { let _ = ImageNative.gpt_stop() }
-    let stream = AskStream { builtin_models: out.flags.builtin_models.clone() }
+    let stream = AskStream { builtin_models: out.flags.builtin_models.clone(), b8i_engine_turn: !out.quiet_reply }
     let _ = gpt_begin(mut stream,base,body,out.timeout,out.turns > 1)?
     let plain_preview = !out.quiet_reply && !out.rich && !out.flags.json &&
         !out.flags.allow_read && out.flags.mcp.is_empty() && out.flags.local_names.is_empty() &&

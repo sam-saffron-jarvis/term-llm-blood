@@ -70,6 +70,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Route delegated OpenCode models by their live catalog](B8f.md)** — Stream Chat Completions, Responses, Messages or Gemini using the authorized proxy route and separate public metadata.
 - **[Honor advertised OpenCode effort and token budgets](B8g.md)** — Resolve exact model IDs first, then apply advertised effort levels to supported delegated routes.
 - **[Stream Grok Responses through a scoped proxy](B8h.md)** — Use an eligible plain Grok model through a v2 proxy, including approved tool calls and multi-turn Web Responses.
+- **[Select Copilot protocols from the scoped catalog](B8i.md)** — Route delegated models to Chat Completions or Responses using the advertised endpoint.
 
 ## Where to look
 

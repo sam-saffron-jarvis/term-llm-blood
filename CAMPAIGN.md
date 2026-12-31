@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Databases](B8b.md), [Zen](B8c.md), [OpenCode](B8g.md) and [delegated Grok](B8h.md) verified for documented cases; SDK still required |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database migrations](B8b.md), [OpenCode](B8g.md), [Grok](B8h.md) and [Copilot](B8i.md) verified in scope; SDK remains |
 
 ## Acceptance
 
@@ -191,3 +191,11 @@ Pinned Go and standalone Blood discovered the Grok profile, used the dynamically
 The follow-up stays on its original binding. Fresh turns rediscover the route. Failed or incomplete streams do not dispatch new tools or retry through a different transport. Direct login, effort selection and unported options still need the adapter at this checkpoint.
 
 Final verification: 1,382 native tests, 1,051 executable scripts, Go controls and independent review passed.
+
+## B8i · Select Copilot protocols from the scoped catalog
+
+Pinned Go and the standalone CLI streamed answers and completed a real file-read follow-up on both protocols. B8h without the SDK stopped before HTTP. The same unfamiliar ID switched protocols when its scoped catalog entry changed. Go required explicit workspace consent in the read fixture.
+
+The checks covered incomplete streams, approvals, preview and decline, Web policy and no fallback after failed inference. Direct Copilot login remains outside this native path.
+
+Final verification: 1,390 native tests, 1,056 executable scripts, Go controls and independent review passed.

@@ -6,7 +6,7 @@
 #include <string.h>
 
 static const char *protocol;
-static bool grok_stream, grok_refusal;
+static bool replay_stream, replay_refusal, tool_finish;
 extern int b8h_grok_event(json_t *);
 extern int b8h_grok_seal(json_t *);
 
@@ -16,21 +16,22 @@ static size_t consumed;
 static const char *failure;
 
 void gpt_reset(void) {
-    protocol=NULL;grok_stream=grok_refusal=false;
+    protocol=NULL;replay_stream=replay_refusal=tool_finish=false;
     json_decref(stream.queue); json_decref(stream.calls);
     free(stream.pending); free(stream.event_data);
     memset(&stream,0,sizeof stream); consumed=0;failure=NULL;
 }
 void gpt_start_provider(const char *wire){
     gpt_reset();
-    grok_stream = !strcmp(wire, "grok-responses");
-    stream.keep_streamed_arguments = grok_stream || !strcmp(wire, "opencode-responses");
+    replay_stream = !strcmp(wire, "grok-responses") || !strcmp(wire, "copilot-responses");
+    stream.keep_streamed_arguments = replay_stream || !strcmp(wire, "opencode-responses");
     protocol = stream.keep_streamed_arguments ? "responses" : wire;
     stream.queue=json_array();stream.calls=json_object();
 }
 int b8h_grok_calls_pending(void) {
     return stream.completed && !stream.failed && json_object_size(stream.calls) != 0;
 }
+int b8i_tool_batch_complete(void) { return tool_finish && stream.completed && !stream.failed && !failure; }
 int gpt_uses_responses(void){return !protocol || !strcmp(protocol,"responses");}
 char *gpt_prepare(const uint8_t *body,size_t len) {
     gpt_reset();
@@ -52,7 +53,9 @@ int gpt_emit(Gpt *s,json_t *delta,const char *finish,json_t *usage) {
     if(!chunk)return -1;
     if(finish)json_object_set_new(json_array_get(json_object_get(chunk,"choices"),0),"finish_reason",json_string(finish));
     if(usage)json_object_set(chunk,"usage",usage);
-    return json_array_append_new(s->queue,chunk);
+    int rc = json_array_append_new(s->queue,chunk);
+    if (!rc && finish) tool_finish = !strcmp(finish,"tool_calls");
+    return rc;
 }
 int gpt_event(Gpt *s,json_t *event) {
     if(protocol){
@@ -86,9 +89,9 @@ int gpt_event(Gpt *s,json_t *event) {
         s->error=gpt_failure(event);s->failed=true;return -1;
     }
     if(s->completed)return -1;
-    if (grok_stream) {
+    if (replay_stream) {
         if (b8h_grok_event(event)) return -1;
-        if (gpt_refusal_event(event)) grok_refusal=true;
+        if (gpt_refusal_event(event)) replay_refusal=true;
     }
     if (s->scoped_worker && gpt_refusal_event(event)) s->worker_refusal = true;
     // A refusal supersedes tentative text and any collected calls. Do not
@@ -109,7 +112,7 @@ int gpt_event(Gpt *s,json_t *event) {
         }
         if(gpt_final_text(s,response))return -1;
         json_t *calls=gpt_calls(s,response); if(!calls)return -1;
-        if (grok_stream && json_array_size(calls) && (grok_refusal || b8h_grok_seal(calls))) {
+        if (replay_stream && json_array_size(calls) && (replay_refusal || b8h_grok_seal(calls))) {
             json_decref(calls);
             return -1;
         }

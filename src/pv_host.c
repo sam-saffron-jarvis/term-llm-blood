@@ -17,8 +17,11 @@ static json_t *review_snapshot;
 
 extern void gpt_reset(void);
 extern int b8h_grok_calls_pending(void);
+extern int b8i_tool_batch_complete(void);
 extern size_t gpt_drain(const char *, size_t, unsigned, uint8_t *, size_t);
 extern void gpt_start_provider(const char *);
+enum { D33_DISCOVERY=1, D33_READY, D33_CATALOG, D33_STREAM };
+enum B8iStage { B8I_IDLE, B8I_DISCOVERY, B8I_CATALOG, B8I_READY, B8I_POST };
 enum OcProtocol { OC_CHAT, OC_RESPONSES, OC_MESSAGES, OC_GEMINI };
 enum B8fStage {
     B8F_IDLE, B8F_DISCOVERY, B8F_MOUNT, B8F_AVAILABILITY, B8F_PUBLIC_READY,
@@ -50,7 +53,13 @@ static struct ProviderState {
         char root[2048], token[8192], model[257];
         uint64_t deadline;
         int phase;
-    } delegated, grok_replay;
+    } delegated, grok_replay, copilot_replay;
+    struct {
+        char launch[257], mount[513], id[257], effort[128], session[33];
+        uint64_t output_limit;
+        enum B8iStage stage;
+        int attempted, get_complete, responses;
+    } copilot;
     CURL *easy; CURLM *multi; struct curl_slist *headers;
     char *bytes; size_t length, capacity;
     const char *sdk_bytes; size_t sdk_length;
@@ -78,6 +87,13 @@ int pv_active(void){return pv.running;}
 extern void a35_stop(void);
 extern uint64_t a35_step(int);
 static void oc_clear_signatures(void);
+static void b8i_forget_turn(void) {
+    explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
+    explicit_bzero(pv.copilot.session,sizeof pv.copilot.session);
+    pv.copilot.mount[0]=pv.copilot.id[0]=pv.copilot.effort[0]=0;
+    pv.copilot.responses=0;
+    pv.copilot.output_limit=0;
+}
 static void b8f_forget_scope(void) {
     oc_clear_signatures();
     explicit_bzero(pv.oc.token, sizeof pv.oc.token);
@@ -88,10 +104,12 @@ static void b8f_forget_scope(void) {
 }
 void pv_cancel(void) {
     if(pv.acy_live){a35_stop();pv.acy_live=0;}
-    if(pv.agy_delegated && pv.bytes)explicit_bzero(pv.bytes,pv.length);
+    if((pv.agy_delegated || pv.copilot.stage) && pv.bytes)explicit_bzero(pv.bytes,pv.length);
     if(pv.running && pv.sdk)pv_sdk_stop();
     json_decref(pv.grok_items);pv.grok_items=NULL;
-    if(!pv.grok_replay.phase)b8h_drop_items();
+    if(!pv.grok_replay.phase && !pv.copilot_replay.phase)b8h_drop_items();
+    if(pv.copilot.attempted && !pv.copilot_replay.phase)b8i_forget_turn();
+    pv.copilot.stage=B8I_IDLE;pv.copilot.get_complete=0;
     if(pv.delegated.phase){explicit_bzero(&pv.delegated,sizeof pv.delegated);pv.sdk=1;}
     if(pv.oc.active){
         if(pv.oc.scoped_stage){
@@ -357,6 +375,11 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
         pv.grok_launch[0]=0;
         if(!mode && !strcmp(name,"grok") && !strcmp(pv.spec->name,"grok") &&
             ml<sizeof pv.grok_launch) memcpy(pv.grok_launch,id,ml+1);
+        if(pv.copilot.attempted)b8h_drop_items();
+        explicit_bzero(&pv.copilot,sizeof pv.copilot);
+        explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
+        if(!mode && !strcmp(name,"copilot") && !strcmp(pv.spec->name,"copilot") &&
+            ml<sizeof pv.copilot.launch) memcpy(pv.copilot.launch,id,ml+1);
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
         if(!mode && !strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go") &&
             ml<sizeof pv.oc.launch) memcpy(pv.oc.launch,id,ml+1);
@@ -371,7 +394,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
     size_t limit = pv.oc.live && pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
-    if (pv.oc.scoped_stage == B8F_DISCOVERY) limit = 1024u * 1024u;
+    if (pv.oc.scoped_stage == B8F_DISCOVERY || pv.copilot.stage == B8I_DISCOVERY) limit = 1024u * 1024u;
     if (pv.oc.scoped_stage == B8F_PUBLIC) limit = GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
     (void)ctx;
@@ -385,12 +408,12 @@ static int http_start_impl(const char *url,const char *body,uint64_t ms,int publ
     if(!url || !ms || ms>86400000 || (public_metadata && (body || pv.headers || pv.easy || pv.multi)))return -1;
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
     const char *accept = !body ? "Accept: application/json" :
-        (pv.delegated.phase && !strcmp(pv.name,"grok")) ||
+        pv.copilot.stage == B8I_POST || (pv.delegated.phase && !strcmp(pv.name,"grok")) ||
         (pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI)) ?
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
     if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
         add_header(accept) ||
-        (body && add_header("Content-Type: application/json")))return -1;
+        (body && pv.copilot.stage != B8I_POST && add_header("Content-Type: application/json")))return -1;
 #define SET(k,v) if(curl_easy_setopt(pv.easy,CURLOPT_##k,v)!=CURLE_OK)return -1
     SET(URL,url);SET(HTTPHEADER,pv.headers);SET(PROXY,"");SET(NOSIGNAL,1L);
     SET(FOLLOWLOCATION,0L);SET(PROTOCOLS_STR,"https,http");SET(SSL_VERIFYPEER,1L);SET(SSL_VERIFYHOST,2L);
@@ -474,6 +497,8 @@ uint64_t pv_step(uint64_t keyboard){
     if(status==200 && (pv.oc.scoped_stage==B8F_DISCOVERY ||
        pv.oc.scoped_stage==B8F_AVAILABILITY || pv.oc.scoped_stage==B8F_PUBLIC))
         pv.oc.scoped_get_complete=1;
+    if(status==200 && (pv.copilot.stage==B8I_DISCOVERY || pv.copilot.stage==B8I_CATALOG))
+        pv.copilot.get_complete=1;
     return (uint64_t)status;
 }
 uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
@@ -493,6 +518,8 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     if(pv.delegated.phase && pv.grok_mount[0] && !strcmp(pv.name,"grok") &&
        status==200 && cap && result<=cap && b8h_grok_calls_pending())
         pv.grok_replay=pv.delegated;
+    if(pv.copilot.stage==B8I_POST && status==200 && cap && result<=cap && b8i_tool_batch_complete())
+        pv.copilot_replay=pv.delegated;
     if(pv.oc.live && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
         pv.oc.live_confirmed=1;
     return result;
@@ -849,5 +876,6 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
 static void b8h_submitted(const uint8_t *mount, size_t n);
 static int b8h_principal(const uint8_t *mount, size_t n);
 #include "d33_transport.inc"
+#include "b8i_transport.inc"
 #include "b8h_binding.inc"
 #include "a35_transport.inc"

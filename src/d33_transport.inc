@@ -8,8 +8,8 @@ extern int d34_tag(char *, size_t, const char *);
 extern int d34_extra_headers(const char *, struct curl_slist **);
 extern int b8h_grok_headers(const json_t *, struct curl_slist **);
 extern int b8h_grok_config(json_t *, json_t *, const char *);
-
-enum { D33_DISCOVERY=1, D33_READY, D33_CATALOG, D33_STREAM };
+extern int b8i_copilot_config(json_t *, json_t *, const char *);
+static int b8i_headers(const json_t *);
 static int d33_http_request(int phase, const char *url, const char *wire, const json_t *request) {
     const int grok_stream = phase == D33_STREAM && !strcmp(pv.name,"grok");
     const int discovery = phase == D33_DISCOVERY;
@@ -17,12 +17,16 @@ static int d33_http_request(int phase, const char *url, const char *wire, const 
     if (!now || now >= pv.delegated.deadline) return 0;
     uint64_t ms = pv.delegated.deadline - now;
     pv.delegated.phase = phase;
+    if (discovery && ms > 10000) ms=10000;
+    if (pv.copilot.stage == B8I_CATALOG && ms > 30000) ms=30000;
     if (d33_headers(pv.spec->name, pv.delegated.token, discovery, &pv.headers) ||
         (phase == D33_CATALOG && d34_extra_headers(pv.spec->name, &pv.headers)) ||
         (grok_stream && b8h_grok_headers(request, &pv.headers)) ||
-        http_start(url, wire, discovery && ms > 10000 ? 10000 : ms)) return 0;
+        (pv.copilot.stage == B8I_POST && b8i_headers(request)) ||
+        http_start(url, wire, ms)) return 0;
     pv.running = 1;
-    if (wire) gpt_start_provider(grok_stream ? "grok-responses" : !strcmp(pv.name,"zen") ? "chat" : pv.spec->wire);
+    if (wire) gpt_start_provider(pv.copilot.stage == B8I_POST ? (pv.copilot.responses ? "copilot-responses" : "chat") :
+                                grok_stream ? "grok-responses" : !strcmp(pv.name,"zen") ? "chat" : pv.spec->wire);
     return 1;
 }
 
@@ -48,8 +52,11 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     } else if (!ml || !pv.spec || !pv.sdk) return 3;
     if (!pv.sdk) return 3;
     if (ml && (json_is_true(json_object_get(pv.entry,"use_websocket")) || *field(pv.entry,"service_tier"))) return 3;
-    // Catalog support does not authorize changing inference transports.
-    if (ml && (!strcmp(pv.name,"chatgpt") || !strcmp(pv.name,"copilot"))) return 3;
+    if (ml && !strcmp(pv.name,"chatgpt")) return 3;
+    const int copilot = ml && !strcmp(pv.name,"copilot");
+    if (copilot && (reviewing || pv.rebind || strcmp(pv.spec->name,"copilot") ||
+        strlen(pv.copilot.launch)!=ml || memcmp(model,pv.copilot.launch,ml) ||
+        !b8i_copilot_config(pv.root,pv.entry,pv.copilot.launch))) return 3;
     if (ml && !strcmp(pv.name,"grok") && (reviewing || pv.rebind || strcmp(pv.spec->name,"grok") ||
         strlen(pv.grok_launch)!=ml || memcmp(model,pv.grok_launch,ml) ||
         !b8h_grok_config(pv.root,pv.entry,pv.grok_launch))) return 3;
@@ -62,6 +69,7 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     }
     if (ml && (!strcmp(pv.name,"vllm") || !strcmp(pv.spec->name,"openai_compatible")) && *field(pv.entry,"reasoning_effort")) return 3;
     if (ml && !strcmp(pv.name,"venice") && memchr(model,':',ml)) return 3;
+    if (copilot && pv.copilot.attempted) return 0;
     int mode = pv_d33_mode(pv.root,pv.name);
     if (!mode) return 3;
     if (mode!=1 || ml>=sizeof pv.delegated.model || (ml && memchr(model,0,ml))) return 0;
@@ -86,6 +94,10 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     pv.delegated.deadline=now+ms;
     char url[2200];
     snprintf(url,sizeof url,"%s/_proxy/client/v2/providers",pv.delegated.root);
+    if (copilot) {
+        pv.copilot.stage=B8I_DISCOVERY;
+        pv.copilot.attempted=1;
+    }
     if (d33_http(D33_DISCOVERY,url,NULL)) return 2;
 fail:
     pv_cancel();return 0;
@@ -100,12 +112,15 @@ uint64_t term_d33_read(uint8_t *out,size_t cap) {
     int phase=pv.delegated.phase;
     if ((phase!=D33_DISCOVERY && phase!=D33_CATALOG) || !pv.running || !pv.easy ||
         curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || code!=200 ||
-        !pv.length || pv.length>cap) return 0;
+        !pv.length || pv.length>cap ||
+        (pv.copilot.stage && !pv.copilot.get_complete)) return 0;
     size_t n=pv.length;
     memcpy(out,pv.bytes,n);
     close_http();free(pv.bytes);pv.bytes=NULL;pv.length=pv.capacity=0;pv.running=0;
     // Page requests reuse only this snapshot and the original deadline.
     pv.delegated.phase=D33_READY;
+    if (pv.copilot.stage==B8I_CATALOG) pv.copilot.stage=B8I_READY;
+    pv.copilot.get_complete=0;
     return n;
 }
 uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,size_t sl,
@@ -114,7 +129,7 @@ uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,siz
     if (tl >= sizeof settings || (tl && (strcmp(pv.name,"gemini") || !len || memchr(thinking,0,tl)))) return 0;
     if (tl) memcpy(settings,thinking,tl);
     settings[tl]=0;
-    if (pv.delegated.phase!=D33_READY || pv.running || !n || n>512 || mount[0]!='/' ||
+    if (pv.copilot.stage || pv.delegated.phase!=D33_READY || pv.running || !n || n>512 || mount[0]!='/' ||
         mount[n-1]=='/' || memchr(mount,0,n) || !sl || sl>4096 || suffix[0]!='/' ||
         memchr(suffix,0,sl) || len>GPT_LIMIT || (!!len != !!*pv.delegated.model)) return 0;
     char url[6800];
