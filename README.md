@@ -13,11 +13,11 @@ Experimental port of [term-llm](https://github.com/term-llm/term-llm). The goal 
 
 ## Build
 
-The S52 starting point targets [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) on Linux x86-64. Use the version specified for your checkout: the package format changes across SDK releases. Install the system development libraries for OpenSSL, libevent, Jansson, libseccomp, libcurl, libyaml, libpng, giflib and SQLite.
+This checkout targets [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) on Linux x86-64. Use the version specified for your checkout: the package format changes across SDK releases. Install the system development libraries for OpenSSL, libevent, Jansson, libseccomp, libcurl, libyaml, libpng, giflib and SQLite.
 
 ```sh
 export BLOOD=/absolute/path/to/blood
-(cd src && "$BLOOD" --frozen pkg fetch)
+(cd src && "$BLOOD" pkg fetch --frozen)
 ./build.sh
 ./term-llm --help
 python3 -B tests/test_s52_journey.py "$PWD/term-llm"
