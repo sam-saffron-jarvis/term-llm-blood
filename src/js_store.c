@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "db22.h"
+#include "b7b_enqueue.h"
 #include <event2/http.h>
 #include <event2/keyvalq_struct.h>
 #include <sys/file.h>
@@ -30,7 +31,9 @@ int js_id(const char *prefix, char out[40]) {
 int js_sql(sqlite3 *db, const char *sql) {
     return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
 }
-sqlite3 *js_open(void) {
+sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
+    if (!leaf || !*leaf || strchr(leaf, '/') || !strcmp(leaf, ".") || !strcmp(leaf, "..") || !recover)
+        return NULL;
     const char *home = getenv("HOME"), *xdg = getenv("XDG_DATA_HOME");
     char dir[4000], path[4096];
     struct stat s;
@@ -49,36 +52,47 @@ sqlite3 *js_open(void) {
     mkdir(dir, 0700);
     if (lstat(dir, &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077))
         return NULL;
-    snprintf(path, sizeof path, "%s/jobs.sqlite3", dir);
-    int fd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-    if (fd < 0 || fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077) ||
-        s.st_nlink != 1)
+    n = snprintf(path, sizeof path, "%s/%s", dir, leaf);
+    if (n < 1 || n >= (int)sizeof path)
         return NULL;
+    sqlite3 *db = NULL;
+    int fd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return NULL;
+    if (fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077) ||
+        s.st_nlink != 1)
+        goto fail;
     // The listener can exit just before its scheduler finishes reaping a
     // worker and commits the interrupted receipt. Allow a bounded handover,
     // never a second owner or a separate lock inode after a path replacement.
     for (int i = 0; flock(fd, LOCK_EX | LOCK_NB); ++i) {
         if (errno != EWOULDBLOCK || i >= 50)
-            return NULL;
+            goto fail;
         usleep(10000);
     }
     struct stat locked;
     if (lstat(path, &locked) || locked.st_dev != s.st_dev || locked.st_ino != s.st_ino ||
         locked.st_nlink != 1 || locked.st_uid != geteuid() || (locked.st_mode & 077))
-        return NULL;
-    sqlite3 *db = NULL;
+        goto fail;
     if (sqlite3_open_v2(path, &db,
                         SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
                             SQLITE_OPEN_PRIVATECACHE,
                         NULL) != SQLITE_OK)
-        return NULL;
+        goto fail;
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4194304);
     if (js_sql(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE") ||
-        d22_scheduler(db) || js_recover(db) || js_sql(db, "COMMIT")) {
-        sqlite3_close(db);
-        return NULL;
-    }
+        d22_scheduler(db) || recover(db) || js_sql(db, "COMMIT"))
+        goto fail;
+    // The private scheduler process owns fd until exit. The worker exec does
+    // not inherit it, and failed open attempts never retain a lease.
     return db;
+fail:
+    sqlite3_close(db);
+    close(fd);
+    return NULL;
+}
+sqlite3 *js_open(void) {
+    return js_open_store("jobs.sqlite3", js_recover);
 }
 int js_put(sqlite3 *db, const char *table, json_t *doc, time_t due) {
     return !strcmp(table, "jobs") ? d22_put_job(db, doc, due) : d22_put_run(db, doc);

@@ -2,9 +2,11 @@
 #include "b7a_events.h"
 #include "b7a_result.h"
 #include "b7a_worker.h"
+#include "b7b_enqueue.h"
 #include "js.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -31,6 +33,16 @@ static struct {
     B7aEvents events;
 } current;
 static int channel = -1;
+static pid_t private_service_pid;
+static volatile sig_atomic_t stopping;
+
+/* These bindings come only from the installed web listener's startup, not
+ * from incoming requests. */
+struct web_scope {
+    int dirfd;
+    const char *workspace;
+    const char *endpoint;
+};
 static long millis(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -41,6 +53,39 @@ static void close_fd(int *fd) {
         close(*fd);
         *fd = -1;
     }
+}
+static void request_stop(int sig) {
+    (void)sig;
+    stopping = 1;
+}
+static void stop_private_service(void) {
+    close_fd(&channel);
+    if (private_service_pid <= 0)
+        return;
+    long until = millis() + 1000;
+    for (;;) {
+        pid_t child = waitpid(private_service_pid, NULL, WNOHANG);
+        if (child == private_service_pid || (child < 0 && errno != EINTR))
+            break;
+        if (millis() >= until) {
+            /* Its PID still belongs to our unreaped child. The actor has
+             * its own parent-death guard; don't block exit indefinitely. */
+            (void)kill(private_service_pid, SIGKILL);
+            (void)waitpid(private_service_pid, NULL, WNOHANG);
+            break;
+        }
+        (void)poll(NULL, 0, 5);
+    }
+    private_service_pid = 0;
+}
+static int private_cwd(const struct web_scope *scope) {
+    struct stat pinned, current_dir;
+    char physical[PATH_MAX];
+    return fstat(scope->dirfd, &pinned) || !realpath(scope->workspace, physical) ||
+           strcmp(physical, scope->workspace) || stat(physical, &current_dir) ||
+           pinned.st_dev != current_dir.st_dev || pinned.st_ino != current_dir.st_ino ||
+           fchdir(scope->dirfd) || !getcwd(physical, sizeof physical) ||
+           strcmp(physical, scope->workspace);
 }
 static void drain_pipe(struct capture *c, int discard) {
     if (c->fd < 0)
@@ -113,15 +158,18 @@ static int legacy_config(json_t *opts) {
  * before the self-exec removes the serve process's ambient environment. */
 extern const char *b7a_tools_check_launch(const char *, const char *, const char *);
 
-static int launch(sqlite3 *db, json_t *job, const char *cfg) {
+static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_scope *scope) {
     json_t *opts = json_object_get(job, "runner_config"), *args = json_object_get(opts, "args");
     const char *cwd = js_text(opts, "cwd"), *cmd = js_text(opts, "command"), *dbpath = NULL;
-    char *argv[260] = {0}, *env[6] = {"PATH=/usr/bin:/bin", "LANG=C.UTF-8", NULL};
-    char home[4200], conf[4200], registry[4200], model[512];
+    char *argv[260] = {0}, *env[7] = {"PATH=/usr/bin:/bin", "LANG=C.UTF-8", NULL};
+    char home[4200], conf[4200], registry[4200], model[512], endpoint[4200];
     int input = -1, out[2] = {-1, -1}, err[2] = {-1, -1}, events[2] = {-1, -1};
     int rc = -1;
     json_int_t timeout = json_integer_value(json_object_get(job, "timeout_seconds"));
     if (timeout < 1 || timeout > 86400)
+        return -1;
+    if (scope && (!current.named || strcmp(cwd, scope->workspace) ||
+                  !b7b_launch_allowed(db, job, cfg)))
         return -1;
     if (current.llm) {
         const char *dir = getenv("HOME");
@@ -144,6 +192,10 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg) {
                     return -1;
                 snprintf(registry, sizeof registry, "XDG_CONFIG_HOME=%s", xdg);
                 env[4] = registry;
+            }
+            if (scope) {
+                snprintf(endpoint, sizeof endpoint, "TERM_LLM_B7B_ENDPOINT=%s", scope->endpoint);
+                env[env[4] ? 5 : 4] = endpoint;
             }
             argv[0] = "term-llm";
             argv[1] = "__b7a-job";
@@ -204,15 +256,19 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg) {
                 cfg = absolute;
                 snprintf(conf, sizeof conf, "TERM_LLM_CONFIG=%s", cfg);
             }
+            /* The private scheduler changed to / at startup. Apply every
+             * existing B7a exclusion there, then enter the pinned root. */
+            if (scope && (b7a_tools_check_launch(cwd, cfg, dbpath) || private_cwd(scope)))
+                _exit(69);
             if (dup2(input, B7A_INPUT_FD) < 0 || dup2(events[1], B7A_PROGRESS_FD) < 0 ||
                 close_range(B7A_FIRST_TEMP_FD, ~0u, 0) ||
                 prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L))
                 _exit(126);
-            if (b7a_tools_check_launch(cwd, cfg, dbpath))
+            if (!scope && b7a_tools_check_launch(cwd, cfg, dbpath))
                 _exit(69);
         } else if (close_range(3, ~0u, 0))
             _exit(126);
-        if (*cwd && chdir(cwd))
+        if (!scope && *cwd && chdir(cwd))
             _exit(current.named ? 69 : 126);
         signal(SIGPIPE, SIG_DFL);
         sigset_t clear;
@@ -321,7 +377,7 @@ static int active_tick(sqlite3 *db) {
     json_decref(r);
     return rc;
 }
-static int tick(sqlite3 *db, const char *cfg) {
+static int tick(sqlite3 *db, const char *cfg, const struct web_scope *scope) {
     if (current.pid)
         return active_tick(db);
     json_t *r =
@@ -345,7 +401,7 @@ static int tick(sqlite3 *db, const char *cfg) {
         !js_sql(db, "BEGIN IMMEDIATE"))
         rc = commit(db, js_put(db, "runs", r, 0) ||
                             js_event(db, current.rid, "running", "Worker started"));
-    if (!rc && (!job || launch(db, job, cfg)))
+    if (!rc && (!job || launch(db, job, cfg, scope)))
         rc = finish(db, r, "failed", 126);
     json_decref(job);
     json_decref(r);
@@ -381,7 +437,7 @@ static int transfer(int fd, void *p, size_t n, int send_msg) {
     size_t done = 0;
     while (done < n) {
         long left = until - millis();
-        if (left <= 0)
+        if (left <= 0 || stopping)
             return -1;
         ssize_t k = send_msg ? send(fd, (char *)p + done, n - done, MSG_NOSIGNAL | MSG_DONTWAIT)
                              : recv(fd, (char *)p + done, n - done, MSG_DONTWAIT);
@@ -400,22 +456,24 @@ static int transfer(int fd, void *p, size_t n, int send_msg) {
     }
     return 0;
 }
-static int service(int fd, const char *cfg) {
+static int service(int fd, const char *cfg, const struct web_scope *scope, const char *parent) {
     umask(077);
     if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
         return 1;
-    sqlite3 *db = js_open();
+    sqlite3 *db = scope ? b7b_open(cfg, parent, scope->workspace) : js_open();
     if (!db)
         return 1;
-    int due;
-    do {
-        due = js_due(db, 1);
-        struct pollfd owner = {fd, 0, 0};
-        if (poll(&owner, 1, 0) > 0 && (owner.revents & (POLLHUP | POLLERR | POLLNVAL))) {
-            due = -1;
-            break;
-        }
-    } while (due == 1);
+    int due = 0;
+    if (!scope) {
+        do {
+            due = js_due(db, 1);
+            struct pollfd owner = {fd, 0, 0};
+            if (poll(&owner, 1, 0) > 0 && (owner.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                due = -1;
+                break;
+            }
+        } while (due == 1);
+    }
     uint32_t ok = 1;
     if (due < 0 || transfer(fd, &ok, sizeof ok, 1)) {
         sqlite3_close(db);
@@ -423,7 +481,7 @@ static int service(int fd, const char *cfg) {
     }
     struct pollfd p[4] = {{fd, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}, {-1, POLLIN, 0}};
     time_t prev = 0;
-    for (;;) {
+    while (!stopping) {
         p[1].fd = current.pid ? current.out.fd : -1;
         p[2].fd = current.pid ? current.err.fd : -1;
         p[3].fd = current.pid ? current.progress_fd : -1;
@@ -444,7 +502,8 @@ static int service(int fd, const char *cfg) {
             json_t *req = json_loadb(buf, len, JSON_REJECT_DUPLICATES, NULL);
             free(buf);
             int code = 400;
-            json_t *res = req ? js_dispatch(db, req, &code) : NULL;
+            json_t *res = req ? (scope ? b7b_dispatch(db, req, &code) : js_dispatch(db, req, &code))
+                              : NULL;
             json_decref(req);
             char *body = res ? json_dumps(res, JSON_COMPACT) : NULL;
             json_decref(res);
@@ -459,51 +518,96 @@ static int service(int fd, const char *cfg) {
             if (fail)
                 break;
         }
-        time_t now = time(NULL);
-        if (now != prev) {
-            prev = now;
-            for (int i = 0; i < 64 && js_due(db, 0) > 0; i++) {
+        if (stopping)
+            break;
+        if (!scope) {
+            time_t now = time(NULL);
+            if (now != prev) {
+                prev = now;
+                for (int i = 0; i < 64 && js_due(db, 0) > 0; i++) {
+                }
             }
         }
-        if (tick(db, cfg))
+        if (tick(db, cfg, scope))
             break;
     }
     shutdown_worker(db);
     sqlite3_close(db);
     return 0;
 }
+static int private_service(int fd, pid_t listener, const uint8_t *data, size_t size) {
+    /* A foreground interrupt must not reach this service as a process-group
+     * signal. Exit when the listener (not a browser or response) goes away. */
+    struct sigaction stop = {.sa_handler = request_stop};
+    sigemptyset(&stop.sa_mask);
+    sigset_t mask;
+    sigemptyset(&mask);
+    if (setpgid(0, 0) || sigaction(SIGTERM, &stop, NULL) ||
+        sigprocmask(SIG_SETMASK, &mask, NULL) ||
+        prctl(PR_SET_PDEATHSIG, (unsigned long)SIGTERM, 0L, 0L, 0L) || getppid() != listener)
+        return 1;
+    json_t *options = json_loadb((const char *)data, size, JSON_REJECT_DUPLICATES, NULL);
+    const char *file = js_text(options, "file"), *parent = js_text(options, "parent"),
+               *workspace = js_text(options, "workspace"), *endpoint = js_text(options, "endpoint");
+    struct web_scope scope = {.dirfd = -1, .workspace = workspace, .endpoint = endpoint};
+    char physical[PATH_MAX], cfg[PATH_MAX];
+    int rc = 1;
+    if (json_object_size(options) == 4 && *file && *parent && *endpoint && strlen(endpoint) < 4096 &&
+        *workspace == '/' && workspace[1] && realpath(file, cfg) &&
+        getcwd(physical, sizeof physical) && !strcmp(workspace, physical) &&
+        (scope.dirfd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC)) >= 0 &&
+        !private_cwd(&scope) && !chdir("/") && !stopping)
+        rc = service(fd, cfg, &scope, parent);
+    close_fd(&scope.dirfd);
+    json_decref(options);
+    return rc;
+}
 uint64_t term_js(uint64_t op, const uint8_t *data, size_t size, uint8_t *out, size_t cap) {
-    if (!op) {
-        if (size >= 4096 || channel >= 0)
+    if (op == 0 || op == 2) {
+        if ((!data && size) || (op == 2 && !size) || size >= (op == 2 ? 65536 : 4096) ||
+            channel >= 0 || private_service_pid > 0)
             return 0;
         int pair[2];
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair))
             return 0;
-        pid_t pid = fork();
+        pid_t owner = getpid(), pid = fork();
         if (pid < 0) {
             close(pair[0]);
             close(pair[1]);
             return 0;
         }
         if (!pid) {
-            char cfg[4096];
-            memcpy(cfg, data, size);
-            cfg[size] = 0;
             close(pair[0]);
             if (dup2(pair[1], 3) < 0 || close_range(4, ~0u, 0))
                 _exit(1);
-            _exit(service(3, cfg));
+            if (op == 2)
+                _exit(private_service(3, owner, data, size));
+            char cfg[4096];
+            if (size)
+                memcpy(cfg, data, size);
+            cfg[size] = 0;
+            _exit(service(3, cfg, NULL, NULL));
         }
         channel = pair[0];
         close(pair[1]);
+        if (op == 2) {
+            private_service_pid = pid;
+            if (atexit(stop_private_service)) {
+                stop_private_service();
+                return 0;
+            }
+        }
         uint32_t ready = 0;
         if (!transfer(channel, &ready, 4, 0) && ready == 1)
             return 1;
-        close_fd(&channel);
+        if (op == 2)
+            stop_private_service();
+        else
+            close_fd(&channel);
         return 0;
     }
     uint32_t len = (uint32_t)size, hdr[2];
-    if (channel < 0 || size > 1048576)
+    if (channel < 0 || size > 1048576 || op != (private_service_pid > 0 ? 3 : 1))
         return 0;
     if (transfer(channel, &len, 4, 1) || transfer(channel, (void *)data, size, 1) ||
         transfer(channel, hdr, 8, 0) || hdr[1] > cap || transfer(channel, out, hdr[1], 0)) {

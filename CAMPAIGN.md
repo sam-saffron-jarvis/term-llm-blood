@@ -12,7 +12,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles](B4a.md) and [Code Mode](B4b.md) verified for documented tools |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
-| B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Scheduled agent execution](B7a.md) verified; delivery to the originating chat next |
+| B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
 | B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | Queued |
 
 ## Acceptance
@@ -119,3 +119,11 @@ Pinned Go and Blood both executed the same definition and used the real workspac
 A completed refusal is a failed job but still a measured turn. The fixture recorded 23 input and 9 output tokens for one such reply without returning the text. A cancelled or truncated second reply did not count as complete. This first path is local, single-worker, explicitly read-only, and does not create a persistent agent session. See [B7a](B7a.md).
 
 Final verification: 1,348 native tests, 1,013 executable scripts, Go controls and independent re-review passed.
+
+## B7b · Queue a detached worker and collect the result
+
+Chromium completed another parent turn while a real background worker was held. On release, exactly one scoped file read yielded a fresh value and one notice appeared on refresh. The originating conversation could collect the result after restart. Another conversation could not. An interrupted job became `worker_lost` without replay. With notifications off the result remained available but no card appeared.
+
+Pinned Go ran the detached task and an automatic notice turn. B7a had scheduled jobs but no web queue tool. B7b requires separate decisions for launching and for the workspace read scope. Its durable notice is visible on refresh or reopen; it does not initiate inference, live push, or an external message. See [B7b](B7b.md) for the exact policy and lifecycle.
+
+Final verification: 1,356 native tests, 1,017 executable scripts, Go controls and independent review passed.

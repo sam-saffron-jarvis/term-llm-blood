@@ -48,6 +48,10 @@ A named web agent can delegate to an explicitly allowed installed worker. Approv
 
 Use `serve jobs` and the ordinary v2 `jobs` client to schedule a named, read-only agent. An explicit workspace and tool policy are required. The server runs the job in a separate process; the client can follow the active run and its recorded tool events. [Usage and limits](B7a.md).
 
+## Queue a detached worker and collect the result
+
+A named Web agent can queue work and keep talking. After two one-time decisions, `queue_agent` returns a run ID before the worker finishes. Refresh the original conversation for an opted-in completion notice, then use `wait_for_jobs` with that ID for the stored result. [Usage and limits](B7b.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

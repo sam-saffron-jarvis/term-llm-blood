@@ -18,12 +18,19 @@ priv struct WebConfig { file: str, web: bool, jobs: bool, api: bool, base: str, 
 @derive(std.Json)
 priv struct WebRequest { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", }
 
+@derive(std.Json)
+priv struct B7BServiceStart { file: str, parent: str, workspace: str, endpoint: str }
+
 priv fn web_send(status: u64, body: str) needs { ImageNative } {
     let _ = ImageNative.web_reply(status,std.bytes.of_str(body))
 }
 
-priv fn web_dispatch(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<B6AProfile>, mut runs: WsRuns) needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
-    if req.path.starts_with("/v2/") { js_dispatch(req); return }
+priv fn web_dispatch(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<B6AProfile>, jobs: bool, mut runs: WsRuns) needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    if req.path.starts_with("/v2/") {
+        if jobs && profile.is_none() { js_dispatch(req) }
+        else { web_send(404,"{\"error\":{\"message\":\"Not found\"}}") }
+        return
+    }
     if ws_recovery_route(req.path) {
         let ctl = std.bytes.Bytes.zeroed(1)
         let handle = if req.handle != 0 { req.handle } else { ImageNative.web_run_ctl(0,mut ctl.slice_mut(0,1)) }
@@ -81,6 +88,7 @@ priv fn web_main(args: [str], path: str) -> u8 needs { McpNative, ConfigYaml, Im
     } else { "" }
     // Resolve the installed profile and pin the read boundary before binding.
     // A browser can never select a profile or widen the launch permissions.
+    let service_endpoint = ""
     let profile: Option<B6AProfile> = if !opts.agent.is_empty() {
         let canonical = match b6a_profile_config(source,snapshot) {
             .Ok(value) => move value,
@@ -93,6 +101,18 @@ priv fn web_main(args: [str], path: str) -> u8 needs { McpNative, ConfigYaml, Im
         selected.tools = match b6a_tools_open(selected.names,if snapshot.is_some() { file.clone() } else { "" },opts.read_dir) {
             .Ok(value) => move value,
             .Err(e) => return cli_error(e),
+        }
+        // Detached history and its owning chat must survive together. In
+        // ephemeral sessions retain B6a/B6c tools, not orphaned B7b grants.
+        if !selected.cfg.sessions_enabled {
+            selected.queue = false
+            selected.wait = false
+        }
+        if selected.queue && selected.wait {
+            service_endpoint = match b7b_profile_route(selected,snapshot) {
+                .Ok(value) => move value,
+                .Err(e) => return cli_error(e),
+            }
         }
         .Some(move selected)
     } else { .None }
@@ -123,6 +143,15 @@ priv fn web_main(args: [str], path: str) -> u8 needs { McpNative, ConfigYaml, Im
         if ImageNative.js(0,std.bytes.of_str(file),mut init.slice_mut(0,1)) != 1 { return cli_error("cannot open private scheduler; check storage and active instances") }
     }
     if opts.web && !ws_open_store(cfg.sessions_enabled,profile) { return cli_error("cannot open private web history; another instance may already be running") }
+    if profile is .Some(pinned) && !service_endpoint.is_empty() {
+        // This runtime-only mode does not set WebConfig.jobs and does not
+        // expose any of the public routes or the program runner.
+        let spec = std.json.encode(B7BServiceStart {
+            file: file.clone(), parent: pinned.key.clone(), workspace: pinned.tools.workspace.clone(), endpoint: move service_endpoint,
+        })
+        let init = std.bytes.Bytes.zeroed(1)
+        if ImageNative.js(2,std.bytes.of_str(spec),mut init.slice_mut(0,1)) != 1 { return cli_error("cannot open installed web agent's private job scheduler") }
+    }
     let buf = std.bytes.Bytes.zeroed(1048576)
     let serial: u64 = 0
     let runs = WsRuns {}
@@ -151,7 +180,7 @@ priv fn web_main(args: [str], path: str) -> u8 needs { McpNative, ConfigYaml, Im
             }
         }
         if opts.web || (opts.jobs && req.path.starts_with("/v2/")) {
-            web_dispatch(req,name,model,cfg,path,profile,mut runs)
+            web_dispatch(req,name,model,cfg,path,profile,opts.jobs,mut runs)
         } else {
             web_send(404,"{\"error\":{\"message\":\"Not found\"}}")
         }

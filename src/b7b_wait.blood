@@ -1,0 +1,168 @@
+namespace harness
+
+priv const B7B_WAIT_INVALID: str = "wait_for_jobs requires up to 8 distinct run_ids or job_ids and an optional positive integer poll_interval_seconds"
+priv const B7B_WAIT_BUDGET: u64 = 5000000000
+priv const B7B_WAIT_WIRE: u64 = 410000
+
+priv struct B7BWaitArgs {
+    run_ids: Vec<str> = [],
+    job_ids: Vec<str> = [],
+    poll: u64 = 5,
+}
+
+priv fn b7b_wait_ids(value: std.json.Cursor) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let cursor = value.clone()
+    if cursor.kind()? != .Array { return .Err(B7B_WAIT_INVALID) }
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    while (cursor.next_elem()?) is .Some(item) {
+        let id = item.as_str()?.trim()
+        if ids.len() >= 8 || id.len() > 128 || !b6c_spawn_visible(id,false) || !seen.insert(id.clone()) {
+            return .Err(B7B_WAIT_INVALID)
+        }
+        ids.push(id.clone())
+    }
+    if ids.is_empty() { return .Err(B7B_WAIT_INVALID) }
+    .Ok(move ids)
+}
+
+priv fn b7b_wait_decode(raw: str) -> Result<B7BWaitArgs,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    if b09_check_fragment(raw)? != .Object { return .Err(B7B_WAIT_INVALID) }
+    let fields = std.json.Cursor.new(raw)
+    if !oc_assistant_unique(fields)? { return .Err(B7B_WAIT_INVALID) }
+    let args = B7BWaitArgs {}
+    while (fields.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "run_ids" => {
+                let .Ok(ids) = b7b_wait_ids(field.value)? else { return .Err(B7B_WAIT_INVALID) }
+                args.run_ids = move ids
+            },
+            "job_ids" => {
+                let .Ok(ids) = b7b_wait_ids(field.value)? else { return .Err(B7B_WAIT_INVALID) }
+                args.job_ids = move ids
+            },
+            "poll_interval_seconds" => {
+                args.poll = field.value.as_u64()?
+                if args.poll == 0 { return .Err(B7B_WAIT_INVALID) }
+            },
+            _ => return .Err(B7B_WAIT_INVALID),
+        }
+    }
+    let count = args.run_ids.len() + args.job_ids.len()
+    if count == 0 || count > 8 { return .Err(B7B_WAIT_INVALID) }
+    .Ok(move args)
+}
+
+priv fn b7b_wait_parse(raw: str) -> Result<B7BWaitArgs,str> {
+    if raw.len() > 8192 { return .Err(B7B_WAIT_INVALID) }
+    b7b_wait_decode(raw) catch { _ => .Err(B7B_WAIT_INVALID) }
+}
+
+priv struct B7BWaitReply {
+    result: str = "",
+    pending: bool = false,
+    missing: bool = false,
+    oversize: bool = false,
+}
+
+priv fn b7b_wait_reply(raw: str) -> B7BWaitReply fails { std.json.Bad, std.Malformed } {
+    let fields = std.json.Cursor.new(raw)
+    let reply = B7BWaitReply {}
+    while (fields.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "results" => reply.result = std.text.from_utf8_slice(field.value.raw()?)?,
+            "pending" => reply.pending = field.value.as_bool()?,
+            "missing" => reply.missing = field.value.as_bool()?,
+            "oversize" => reply.oversize = field.value.as_bool()?,
+            _ => {},
+        }
+    }
+    move reply
+}
+
+priv fn b7b_wait_error(code: str, message: str) -> B6AToolResult {
+    B6AToolResult { error: true, text: "{\"error\":{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}" }
+}
+
+priv fn b7b_wait_collect(watcher: std.sys.SignalWatcher, mut out: AskOutput, chat: WebChat, args: B7BWaitArgs) -> Result<B6AToolResult,str>
+needs { ImageNative, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
+    // The owner never comes from provider arguments or notice text. The
+    // private C scheduler verifies this tuple before reading its run store.
+    let request = "{\"action\":\"wait-snapshot\",\"owner_session\":${std.json.encode(chat.id)},\"owner_agent\":${std.json.encode(chat.agent)},\"run_ids\":${std.json.encode(args.run_ids)},\"job_ids\":${std.json.encode(args.job_ids)}}"
+    let interval = std.num.min(args.poll,5) * 1000000000
+    let cutoff = std.sys.Clock.now() + B7B_WAIT_BUDGET
+    let poll = std.sys.Poll.open() catch { _ => return .Err("cannot wait for job results") }
+    defer { try std.sys.Poll.close(mut poll) }
+    loop {
+        let _ = b6a_round_check(watcher,mut out)?
+        let .Ok(raw) = b7b_rpc(request,B7B_WAIT_WIRE) else {
+            return .Ok(b7b_wait_error("unavailable","Job results are unavailable"))
+        }
+        let reply = b7b_wait_reply(raw) catch { _ =>
+            return .Ok(b7b_wait_error("unavailable","Invalid job result snapshot"))
+        }
+        if reply.oversize {
+            return .Ok(b7b_wait_error("result_too_large","Split the wait into smaller batches to retrieve full results"))
+        }
+        if reply.result.is_empty() {
+            return .Ok(b7b_wait_error("unavailable","Job results are unavailable"))
+        }
+        // The bounded foreground wait is not the background worker deadline.
+        // A nonterminal state is reported as observed, never relabeled failed
+        // or timed_out. A normal terminal failed/cancelled run is actual data.
+        let now = std.sys.Clock.now()
+        if !reply.pending || now >= cutoff {
+            return .Ok(B6AToolResult { text: reply.result.clone(), error: reply.missing })
+        }
+        let next = std.num.min(now + interval,cutoff)
+        loop {
+            let _ = b6a_round_check(watcher,mut out)?
+            let at = std.sys.Clock.now()
+            if at >= next { break }
+            let events: Vec<std.sys.PollEvent> = []
+            let _ = std.sys.Poll.wait(mut poll,mut events,.Some(std.num.min(next - at,20000000))) catch { _ =>
+                return .Err("job readback interrupted")
+            }
+        }
+    }
+}
+
+priv fn b7b_wait_execute(watcher: std.sys.SignalWatcher, mut out: AskOutput, chat: WebChat, call: CodeCall) -> Result<B6AHistoryPair,str>
+needs { ImageNative, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
+    if call.name != "wait_for_jobs" { return .Err("invalid job readback tool") }
+    let parsed = b7b_wait_parse(call.arguments)
+    let shown = if parsed.is_ok() { call.arguments.clone() } else { "{}" }
+    let _ = b6a_round_check(watcher,mut out)?
+    if !b6a_tool_start(mut out,call.id,call.name,shown) { return .Err("cannot publish job readback activity") }
+    let result = match move parsed {
+        .Ok(args) => b7b_wait_collect(watcher,mut out,chat,args)?,
+        .Err(e) => b7b_wait_error("invalid_params",e),
+    }
+    let _ = b6a_round_check(watcher,mut out)?
+    if !b6a_tool_end(mut out,call.id,!result.error) { return .Err("cannot publish job readback result") }
+    .Ok(B6AHistoryPair {
+        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+        result: result.text.clone(), failed: result.error,
+    })
+}
+
+test "B7b wait validates Go IDs and cadence without accepting a new owner" {
+    let args = b7b_wait_parse(r#"{"run_ids":[" run_fixture "],"job_ids":["job_fixture"],"poll_interval_seconds":1}"#).value()?
+    assert args.run_ids[0] == "run_fixture" && args.job_ids[0] == "job_fixture" && args.poll == 1
+    for raw in [r#"{}"#, r#"[]"#, r#"{"run_ids":[]}"#, r#"{"run_ids":[8]}"#,
+                r#"{"run_ids":["x"," x "]}"#, r#"{"run_ids":["x\u0000y"]}"#,
+                r#"{"run_ids":["x"],"owner_session":"another-chat"}"#,
+                r#"{"run_ids":["x"],"run_ids":["y"]}"#,
+                r#"{"run_ids":["x"],"poll_interval_seconds":0}"#,
+                r#"{"run_ids":["x"],"poll_interval_seconds":-1}"#,
+                r#"{"run_ids":["x"],"poll_interval_seconds":1.5}"#,
+                r#"{"run_ids":["a","b","c","d","e"],"job_ids":["f","g","h","i"]}"#] {
+        assert b7b_wait_parse(raw).is_err()
+    }
+}
+
+test "B7b wait extracts the exact native response array" {
+    let reply = b7b_wait_reply(r#"{"results":[{"status":"succeeded","response":"complete\nresponse"}],"pending":false,"missing":false}"#)?
+    assert reply.result == r#"[{"status":"succeeded","response":"complete\nresponse"}]"#
+    assert !reply.pending && !reply.missing && !reply.oversize
+}
