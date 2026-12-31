@@ -8,7 +8,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B0 · toolchain | Rebuild on Blood 0.0.28, preserve the inherited test suite | Verified |
 | B1 · readers | A child and a team can find and read real files under an approved root, without write access | [Verified](B1.md) |
 | B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | [Verified, constrained tests](B2.md) |
-| B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | In progress |
+| B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Integration paused](https://github.com/sam-saffron-jarvis/term-llm-blood/tree/wip/b3-orchestration) |
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | Queued |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | Queued |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | Queued |
@@ -45,3 +45,7 @@ The [repository exercise](tests/b2_repository.py) unpacks the entire B1 commit a
 The [paired journey](tests/b2_parity.py) uses the same underlying read, edit and test assignment. Go edits a disposable copy directly, with separate shell approval. B1 rejects the build arguments; B2 returns a verified diff from a private copy. The new modes are deliberately narrower than Go: one or two foreground developers, bounded text changes and an optional exact `python3 path.py` test under Linux Landlock and seccomp. No arbitrary shell and no automatic patch application. [Details](B2.md).
 
 Final verification: 1,263 native tests, 966 executable scripts, the Go controls and independent re-review passed. Coverage includes the 32 MiB / 4,096-entry source boundary, escaped edits, switching saved sessions and cancellation.
+
+## B3 · integration paused
+
+The provider stopped four tasks, including integration. The separate [source snapshot](https://github.com/sam-saffron-jarvis/term-llm-blood/tree/wip/b3-orchestration) is incomplete and unverified. B2 remains the last accepted build.
