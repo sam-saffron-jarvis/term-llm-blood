@@ -1,0 +1,35 @@
+# term-llm in Blood
+
+Experimental port of [term-llm](https://github.com/term-llm/term-llm). The goal is to run the same workflows with the same configuration and approval decisions. This is a separate implementation, not an upstream release.
+
+**Start with the [campaign ledger](CAMPAIGN.md)** for current status, acceptance tests and remaining gaps.
+
+## Where to look
+
+- `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.
+- `tests/` — executable-level tests, including isolated home directories, local provider fixtures and real PTY drivers.
+- `provider-sdk/` and `compat22/` — optional Go components for specific transports and database migration. They are still needed for some workflows.
+- [S52 reference](S52.md) — historical manual from the binary distribution. Its bundled binaries, demo assets and private lab paths are not part of this source repository.
+
+## Build
+
+The S52 starting point targets [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) on Linux x86-64. Use the version specified for your checkout: the package format changes across SDK releases. Install the system development libraries for OpenSSL, libevent, Jansson, libseccomp, libcurl, libyaml, libpng, giflib and SQLite.
+
+```sh
+export BLOOD=/absolute/path/to/blood
+(cd src && "$BLOOD" --frozen pkg fetch)
+./build.sh
+./term-llm --help
+python3 -B tests/test_s52_journey.py "$PWD/term-llm"
+```
+
+The main build checks the package, runs native tests and compiles an optimized executable. Run it locally from the checkout, alongside rather than over your existing CLI. The Python tests need Python 3 and some also need PTY, image or network-fixture dependencies. The external historical baseline suite is not required for the build.
+
+The optional helpers target the upstream Go tree at `721c9686607bf9bb97703061be88c7a424c90db4`. With a clean checkout of that revision and Go modules already cached:
+
+```sh
+./build-provider-sdk.sh "$GO_CHECKOUT"
+python3 compat22/build.py "$GO_CHECKOUT" "$PWD/term-llm-db-migrate"
+```
+
+MIT. See [LICENSE](LICENSE), [third-party notices](licenses/) and the licenses accompanying vendored source.
