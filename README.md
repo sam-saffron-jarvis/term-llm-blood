@@ -74,6 +74,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Accept existing OpenCode Go YAML options](B8j.md)** — Use scalar model lists, scoped proxy tags and eligible HTTPS file references on supported delegated paths.
 - **[Use named direct Zen and OpenCode Go profiles](B8k.md)** — Keep the selected YAML key distinct from the provider type for inference and live model listings.
 - **[Select named OpenCode Go profiles through a proxy](B8l.md)** — Match the selected YAML name to the advertised proxy route for eligible unpinned models.
+- **[Resolve delegated Grok reasoning levels](B8m.md)** — Apply catalog effort settings and output caps while keeping ordinary model requests on their previous route.
 
 ## Where to look
 

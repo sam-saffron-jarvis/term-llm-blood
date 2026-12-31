@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database migrations](B8b.md) and [provider progress](B8l.md) verified within documented scope; SDK still required |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database migrations](B8b.md) and [provider progress](B8m.md) verified within documented scope; SDK still required |
 
 ## Acceptance
 
@@ -217,3 +217,9 @@ Final verification: 1,396 native tests, 1,063 executable scripts, Go controls an
 Go and the standalone candidate completed plain Chat Completions and high-effort Responses on distinct profile names and mounts. B8k needed the SDK before HTTP. The controls checked provider and model ceilings, approvals and startup bindings. Named live listing and pinned families still required the SDK at this checkpoint.
 
 Final verification: 1,398 native tests, 1,068 executable scripts, Go controls and independent review passed.
+
+## B8m · Resolve delegated Grok reasoning levels
+
+Go and standalone Blood sent the resolved model and reasoning settings through the authorized Responses mount. The previous standalone build could not submit the effort requests. Tests checked literal ID precedence, approval of both the selected and resolved model, per-turn policy and tool continuation.
+
+Final verification: 1,405 native tests, 1,072 executable scripts, Go controls and independent review passed.

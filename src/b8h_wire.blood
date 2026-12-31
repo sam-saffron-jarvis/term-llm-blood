@@ -45,10 +45,11 @@ fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
     .Ok(true)
 }
 
-priv fn b8h_grok_encode(body: str) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+priv fn b8h_grok_encode(body: str, resolved: str, effort: str, output_limit: u64) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
     let root = std.json.Cursor.new(body)
     if !oc_assistant_unique(root)? { return .Err(B8H_INVALID) }
-    let model = root.field("model")?.as_str()?
+    let selected = root.field("model")?.as_str()?
+    let model = if resolved.is_empty() { selected } else { resolved.clone() }
     if !pv_selector_valid_model(model) { return .Err(B8H_INVALID) }
     let out = r#"{"stream":true,"store":false,"text":{"verbosity":"low"},"include":["reasoning.encrypted_content"]"#
     b09_push_member(mut out,"model",std.json.encode(model))
@@ -73,23 +74,25 @@ priv fn b8h_grok_encode(body: str) -> Result<str,str> fails { std.json.Bad, std.
         }
     }
     if root.opt_field("max_tokens")? is .Some(value) {
-        let cap = oc_limit(std.text.from_utf8_slice(value.raw()?)?,b8h_grok_limit(model))?
+        // Go prefers a positive exact bound from the catalog, even if it is
+        // greater than a generic family cap. No absent max is synthesized.
+        let limit = if output_limit > 0 { output_limit } else { b8h_grok_limit(model) }
+        let cap = oc_limit(std.text.from_utf8_slice(value.raw()?)?,limit)?
         b09_push_member(mut out,"max_output_tokens",cap)
     }
-    if root.opt_field("reasoning_effort")? is .Some(value) {
-        let effort = b22_go_trim(value.as_str()?)
-        if !effort.is_empty() {
-            b09_push_member(mut out,"reasoning","{\"effort\":${std.json.encode(effort)},\"summary\":\"auto\"}")
-        }
+    let preferred = if root.opt_field("reasoning_effort")? is .Some(value) { b22_go_trim(value.as_str()?) } else { "" }
+    let reasoning = if preferred.is_empty() { effort.clone() } else { preferred }
+    if !reasoning.is_empty() {
+        b09_push_member(mut out,"reasoning","{\"effort\":${std.json.encode(reasoning)},\"summary\":\"auto\"}")
     }
     out.push("}")
     .Ok(out)
 }
 
-priv fn b8h_grok_wire(body: str) -> Result<str,str> {
+priv fn b8h_grok_wire(body: str, model: str = "", effort: str = "", output_limit: u64 = 0) -> Result<str,str> {
     let (error, _) = b22_json_error(body)
     if !error.is_empty() { return .Err(B8H_INVALID) }
-    b8h_grok_encode(body) catch { _ => .Err(B8H_INVALID) }
+    b8h_grok_encode(body,model,effort,output_limit) catch { _ => .Err(B8H_INVALID) }
 }
 
 test "Grok Responses lifts system messages and admits only stateless request fields" {

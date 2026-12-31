@@ -49,7 +49,7 @@ static int b8h_principal(const uint8_t *mount, size_t n) {
 }
 
 // Result 1: no native tool chain (normal discovery or existing SDK path).
-// A longer result is the exact mount admitted by Blood on this turn.
+// A longer result contains the exact mount and selection admitted this turn.
 uint64_t term_b8h_grok_round(uint64_t followup, uint64_t ms, uint8_t *mount, size_t cap) {
     if (pv.running || pv.delegated.phase || pv.oc.active || !ms || ms > 86400000) return 0;
     if (!followup) {
@@ -59,12 +59,16 @@ uint64_t term_b8h_grok_round(uint64_t followup, uint64_t ms, uint8_t *mount, siz
         return 1;
     }
     if (!pv.grok_replay.phase) return pv.grok_mount[0] ? 0 : 1;
-    size_t n = strlen(pv.grok_mount);
+    const char *model = pv.grok_replay.grok_stage == B8M_BOUND ? pv.grok_replay.grok_model : pv.grok_replay.model;
     uint64_t now = oc_ms();
     if (!now || reviewing || pv.rebind || !pv.sdk || strcmp(pv.name, "grok") ||
-        n < 2 || n > cap || strcmp(pv.grok_launch, pv.grok_replay.model) ||
-        !pv_allowed(pv.entry, pv.grok_launch)) return 0;
-    memcpy(mount, pv.grok_mount, n);
+        !pv.grok_mount[0] || strcmp(pv.grok_launch, pv.grok_replay.model) ||
+        !pv_allowed(pv.entry, pv.grok_launch) || !pv_allowed(pv.entry, model)) return 0;
+    json_t *choice = json_pack("{s:s,s:s,s:s,s:s,s:I}","mount",pv.grok_mount,"selected",pv.grok_replay.model,
+        "model",model,"effort",pv.grok_replay.grok_effort,"limit",(json_int_t)pv.grok_replay.grok_limit);
+    size_t n = choice ? json_dumpb(choice,(char *)mount,cap,JSON_COMPACT) : 0;
+    json_decref(choice);
+    if (n < 2 || n > cap) return 0;
     pv.delegated = pv.grok_replay;
     explicit_bzero(&pv.grok_replay, sizeof pv.grok_replay);
     pv.delegated.deadline = now + ms;

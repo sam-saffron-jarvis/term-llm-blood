@@ -1,0 +1,63 @@
+namespace harness
+
+priv fn b8m_grok_role(stream: AskStream, model: str) -> Result<bool,str> {
+    if stream.builtin_models.is_empty() { return .Ok(true) }
+    let role = AgentProfile { source: "builtin", allowed_models: stream.builtin_models.clone() }
+    builtin_model_check(role,"grok",model)
+}
+
+priv fn b8m_grok_catalog_begin(mut stream: AskStream, doc: str, mount: str) -> Result<bool,str> needs { ImageNative } {
+    if ImageNative.b8m_grok_catalog(std.bytes.of_str(mount)) != 1 {
+        return .Err("cannot start scoped Grok catalog request; not retried")
+    }
+    stream.b8m_grok_doc = doc.clone()
+    stream.b8m_grok_mount = mount.clone()
+    .Ok(false)
+}
+
+priv fn b8m_grok_catalog_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs { ImageNative } {
+    let doc = d33_document(status,D34_GROK_CATALOG_BYTES)?
+    let catalog = b8m_grok_parse_catalog(doc)?
+    let selector = d33_request_model(stream.d33_pending)?
+    // Startup and helper requests are pinned to the original concrete
+    // selection. Neither live rebinding nor discovery overrides it.
+    let target = b8m_grok_resolve(catalog.view_of(),selector,selector)
+    let _ = b8m_grok_discovery_model(stream.b8m_grok_doc,selector,target.model)?
+    let _ = b8m_grok_admit_base(stream.b8m_grok_doc,target.model)?
+    let _ = b8m_grok_role(stream,target.model)?
+    let wire = b8h_grok_wire(stream.d33_pending,target.model,target.effort,target.output_limit)?
+    let mount = std.bytes.of_str(stream.b8m_grok_mount)
+    if ImageNative.b8m_grok_bind(mount,std.bytes.of_str(target.model),std.bytes.of_str(target.effort),target.output_limit) != 1 {
+        return .Err("resolved Grok model not allowed by original provider allowed_models or binding")
+    }
+    let _ = b8m_grok_submit(stream.b8m_grok_mount,target.model,wire)?
+    stream.d33_pending = ""
+    stream.d33_name = ""
+    stream.b8m_grok_doc = ""
+    stream.b8m_grok_mount = ""
+    .Ok(false)
+}
+
+priv fn b8m_grok_submit(mount: str, model: str, wire: str) -> Result<bool,str> needs { ImageNative } {
+    let suffix = d33_suffix("grok",model,false)?
+    if ImageNative.d33_submit(std.bytes.of_str(mount),std.bytes.of_str(suffix),std.bytes.of_str(wire),std.bytes.of_str("")) != 1 {
+        return .Err("cannot submit delegated Grok Responses request; not retried")
+    }
+    .Ok(true)
+}
+
+test "scoped Grok wire uses the resolved model and the exact catalog cap" {
+    let body = r#"{"model":"grok-4.6-high","messages":[{"role":"user","content":"hi"}],"max_tokens":90000}"#
+    let wire = b8h_grok_wire(body,"grok-4.6","high",80000).value()?
+    let root = std.json.Cursor.new(wire)
+    assert root.field("model")?.as_str()? == "grok-4.6"
+    let reasoning = root.field("reasoning")?
+    assert reasoning.field("effort")?.as_str()? == "high" && reasoning.field("summary")?.as_str()? == "auto"
+    assert root.field("max_output_tokens")?.as_u64()? == 80000
+    let no_budget = b8h_grok_wire(body.replace(",\"max_tokens\":90000",""),"grok-4.6","high",80000).value()?
+    assert std.json.Cursor.new(no_budget).opt_field("max_output_tokens")?.is_none()
+    let explicit = b8h_grok_wire(body.replace("90000}","90000,\"reasoning_effort\":\" low \"}"),"grok-4.6","high",0).value()?
+    let explicit_root = std.json.Cursor.new(explicit)
+    assert explicit_root.field("reasoning")?.field("effort")?.as_str()? == "low"
+    assert explicit_root.field("max_output_tokens")?.as_u64()? == 64000
+}

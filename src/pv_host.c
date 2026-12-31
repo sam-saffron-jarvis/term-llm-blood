@@ -21,6 +21,7 @@ extern int b8i_tool_batch_complete(void);
 extern size_t gpt_drain(const char *, size_t, unsigned, uint8_t *, size_t);
 extern void gpt_start_provider(const char *);
 enum { D33_DISCOVERY=1, D33_READY, D33_CATALOG, D33_STREAM };
+enum B8mGrokStage { B8M_NONE, B8M_CATALOG, B8M_RESOLVE, B8M_BOUND };
 enum B8iStage { B8I_IDLE, B8I_DISCOVERY, B8I_CATALOG, B8I_READY, B8I_POST };
 enum OcProtocol { OC_CHAT, OC_RESPONSES, OC_MESSAGES, OC_GEMINI };
 enum B8fStage {
@@ -53,6 +54,10 @@ static struct ProviderState {
         char root[2048], token[8192], model[257];
         uint64_t deadline;
         int phase;
+        enum B8mGrokStage grok_stage;
+        int grok_get_complete;
+        char grok_model[257], grok_effort[16];
+        uint64_t grok_limit;
     } delegated, grok_replay, copilot_replay;
     struct {
         char launch[257], mount[513], id[257], effort[128], session[33];
@@ -387,7 +392,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
             explicit_bzero(&pv.oc,sizeof pv.oc);
         }else if(pv.oc.scoped_replay)b8f_forget_scope();
         pv.grok_launch[0]=0;
-        if(!mode && !strcmp(name,"grok") && !strcmp(pv.spec->name,"grok") &&
+        if(foreground && !strcmp(name,"grok") && !strcmp(pv.spec->name,"grok") &&
             ml<sizeof pv.grok_launch) memcpy(pv.grok_launch,id,ml+1);
         if(pv.copilot.attempted)b8h_drop_items();
         explicit_bzero(&pv.copilot,sizeof pv.copilot);
@@ -410,6 +415,7 @@ static size_t receive(char *data,size_t size,size_t count,void *ctx){
     size_t limit = (pv.oc.live || (pv.oc.active && pv.oc.listing && strcmp(pv.name,"opencode-go"))) &&
         pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
     if (pv.oc.scoped_stage == B8F_DISCOVERY || pv.copilot.stage == B8I_DISCOVERY) limit = 1024u * 1024u;
+    if (pv.delegated.grok_stage == B8M_CATALOG) limit = 1024u * 1024u;
     if (pv.oc.scoped_stage == B8F_PUBLIC) limit = GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
     (void)ctx;
@@ -514,6 +520,8 @@ uint64_t pv_step(uint64_t keyboard){
         pv.oc.scoped_get_complete=1;
     if(status==200 && (pv.copilot.stage==B8I_DISCOVERY || pv.copilot.stage==B8I_CATALOG))
         pv.copilot.get_complete=1;
+    if (status==200 && pv.delegated.grok_stage==B8M_CATALOG)
+        pv.delegated.grok_get_complete=1;
     return (uint64_t)status;
 }
 uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
@@ -530,7 +538,7 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
     // Only a fully received, decoded tool batch can continue a scoped turn.
-    if(pv.delegated.phase && pv.grok_mount[0] && !strcmp(pv.name,"grok") &&
+    if(pv.delegated.phase==D33_STREAM && pv.grok_mount[0] && !strcmp(pv.name,"grok") &&
        status==200 && cap && result<=cap && b8h_grok_calls_pending())
         pv.grok_replay=pv.delegated;
     if(pv.copilot.stage==B8I_POST && status==200 && cap && result<=cap && b8i_tool_batch_complete())
@@ -914,4 +922,5 @@ static int b8h_principal(const uint8_t *mount, size_t n);
 #include "d33_transport.inc"
 #include "b8i_transport.inc"
 #include "b8h_binding.inc"
+#include "b8m_grok_transport.inc"
 #include "a35_transport.inc"

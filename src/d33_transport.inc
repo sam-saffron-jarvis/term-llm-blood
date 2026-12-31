@@ -18,6 +18,7 @@ static int d33_http_request(int phase, const char *url, const char *wire, const 
     uint64_t ms = pv.delegated.deadline - now;
     pv.delegated.phase = phase;
     if (discovery && ms > 10000) ms=10000;
+    if (pv.delegated.grok_stage == B8M_CATALOG && ms > 2000) ms=2000;
     if (pv.copilot.stage == B8I_CATALOG && ms > 30000) ms=30000;
     if (d33_headers(pv.spec->name, pv.delegated.token, discovery, &pv.headers) ||
         (phase == D33_CATALOG && d34_extra_headers(pv.spec->name, &pv.headers)) ||
@@ -113,7 +114,8 @@ uint64_t term_d33_read(uint8_t *out,size_t cap) {
     if ((phase!=D33_DISCOVERY && phase!=D33_CATALOG) || !pv.running || !pv.easy ||
         curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || code!=200 ||
         !pv.length || pv.length>cap ||
-        (pv.copilot.stage && !pv.copilot.get_complete)) return 0;
+        (pv.copilot.stage && !pv.copilot.get_complete) ||
+        (pv.delegated.grok_stage == B8M_CATALOG && !pv.delegated.grok_get_complete)) return 0;
     size_t n=pv.length;
     memcpy(out,pv.bytes,n);
     close_http();free(pv.bytes);pv.bytes=NULL;pv.length=pv.capacity=0;pv.running=0;
@@ -121,6 +123,8 @@ uint64_t term_d33_read(uint8_t *out,size_t cap) {
     pv.delegated.phase=D33_READY;
     if (pv.copilot.stage==B8I_CATALOG) pv.copilot.stage=B8I_READY;
     pv.copilot.get_complete=0;
+    if (pv.delegated.grok_stage==B8M_CATALOG) pv.delegated.grok_stage=B8M_RESOLVE;
+    pv.delegated.grok_get_complete=0;
     return n;
 }
 uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,size_t sl,
@@ -138,9 +142,15 @@ uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,siz
     memcpy(url+end,suffix,sl);url[end+sl]=0;
     if (!len) return d33_http(D33_CATALOG,url,NULL);
     const int grok = !strcmp(pv.name,"grok");
-    if (grok && (sl != sizeof("/responses") - 1 || memcmp(suffix,"/responses",sl))) return 0;
+    if (grok && (sl != sizeof("/responses") - 1 || memcmp(suffix,"/responses",sl) ||
+        (pv.delegated.grok_stage != B8M_NONE &&
+         (pv.delegated.grok_stage != B8M_BOUND || n != strlen(pv.grok_mount) || memcmp(mount,pv.grok_mount,n))))) return 0;
     json_t *message=json_loadb((const char*)body,len,JSON_REJECT_DUPLICATES,NULL);
     const char *selected=pv.delegated.model;
+    if (grok) {
+        if (pv.delegated.grok_stage == B8M_BOUND) selected=pv.delegated.grok_model;
+        if (!pv_allowed(pv.entry,selected)) { json_decref(message); return 0; }
+    }
     if (!strcmp(pv.name,"zen") && (!strcasecmp(selected,"bigpickle") || !strcasecmp(selected,"big_pickle"))) selected="big-pickle";
     json_t *data=message && !strcmp(field(message,"model"),selected)
         ? d33_body(pv.spec,pv.entry,message,settings) : NULL;
