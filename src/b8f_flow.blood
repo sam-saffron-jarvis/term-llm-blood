@@ -1,10 +1,11 @@
 namespace harness
 
-// Pinned models have already had first refusal. A false result is strictly
+// Pins have first refusal on canonical launches only. A false result is strictly
 // pre-dispatch; native errors never pass through to another route or the SDK.
-priv fn b8f_begin(mut stream: AskStream, body: str, selected: str, ms: u64) -> Result<bool,str> needs { ImageNative } {
+priv fn b8f_begin(mut stream: AskStream, body: str, selected: str, ms: u64, followup: bool = false) -> Result<bool,str> needs { ImageNative } {
     if !b8g_candidate(selected) { return .Ok(false) }
-    let state = ImageNative.b8f_oc_start(std.bytes.of_str(selected),ms)
+    let key = b8l_oc_key(stream)
+    let state = ImageNative.b8f_oc_start(std.bytes.of_str(selected),ms,std.bytes.of_str(key),if followup { 1 } else { 0 })
     if state == 3 { return .Ok(false) }
     if state >= 4 && state <= 7 {
         // Native storage reuses a completed decision only for this same launch.
@@ -18,50 +19,60 @@ priv fn b8f_begin(mut stream: AskStream, body: str, selected: str, ms: u64) -> R
     .Ok(true)
 }
 
-// Use the pinned adapter's mount decoder, plus the delegated inference model
-// policy. These checks are authoritative; public metadata never enters them.
+// The pinned path uses the original canonical mount decoder. Named routes
+// also validate route owners and collisions independently of profile type.
 priv fn b8f_discovery(doc: str, model: str) -> Result<str,str> {
     let (mount, _) = b8g_discovery(doc,model)?
     .Ok(mount)
 }
 
-priv fn b8g_discovery(doc: str, model: str) -> Result<(str,Vec<str>),str> {
+priv fn b8g_discovery(doc: str, model: str, key: str = "opencode-go") -> Result<(str,Vec<str>),str> {
     let (syntax_error, _) = b22_json_error(doc)
     if !syntax_error.is_empty() { return .Err("malformed OpenCode Go proxy discovery response") }
-    let prefix = oc_route(doc)?
-    let policy = d33_model_policy(doc,"opencode-go")?
+    let prefix = if key == "opencode-go" { oc_route(doc)? } else { d33_mount(doc,key,"opencode-go")? }
+    let policy = d33_model_policy(doc,key)?
     if !d33_model_admitted(policy.view_of(),model) {
         return .Err("OpenCode Go model is not allowed by proxy discovery allowed_models")
     }
-    let consolidated = b8f_discovery_consolidated(doc) catch { _ => return .Err("malformed OpenCode Go proxy discovery configuration") }
+    let consolidated = b8f_discovery_consolidated(doc,key) catch { _ => return .Err("malformed OpenCode Go proxy discovery configuration") }
     if !consolidated { return .Err("unsupported OpenCode Go proxy discovery configuration") }
     .Ok((prefix,policy))
 }
 
-priv fn b8f_discovery_consolidated(doc: str) -> bool fails { std.json.Bad, D33PolicyInvalid } {
+priv fn b8f_discovery_consolidated(doc: str, key: str) -> bool fails { std.json.Bad, D33PolicyInvalid } {
     let docs = std.json.Cursor.new(doc)
     let .Some(root) = docs.next_doc()? else { return false }
     let providers = d33_policy_required(root,"providers")?
+    let matched = false
     while (providers.next_elem()?) is .Some(provider) {
-        if d33_policy_required(provider,"id")?.as_str()? != "opencode-go" { continue }
+        let selected = d33_policy_required(provider,"id")?.as_str()? == key
+        if !selected && key == "opencode-go" { continue }
         let routes = d33_policy_required(provider,"routes")?
         while (routes.next_elem()?) is .Some(route) {
+            // Go folds JSON fields. Do not ignore a second spelling that
+            // could hide a conflicting route name or mount on another row.
+            let name = d33_policy_required(route,"name")?.as_str()?
+            let _ = d33_policy_required(route,"local_prefix")?.as_str()?
+            if !selected { continue }
             let profile = d33_policy_required(route,"profile")?.as_str()?
             // Never infer a subroot when discovery grants separate protocol
             // mounts or advertises a competing inference route on this ID.
             if profile != "opencode-go" { return false }
-            let name = d33_policy_required(route,"name")?.as_str()?
-            if !pv_selector_valid_name(name) { return false }
-            let _ = d33_policy_required(route,"local_prefix")?
-            let _ = d33_policy_required(route,"websocket")?
+            if !pv_selector_valid_name(name) || d33_policy_required(route,"websocket")?.as_bool()? { return false }
         }
-        let .Some(config) = d33_policy_field(provider,"config")? else { return true }
+        if !selected { continue }
+        matched = true
+        let .Some(config) = d33_policy_field(provider,"config")? else { continue }
+        if key != "opencode-go" {
+            if !b8l_discovery_config(config)? { return false }
+            continue
+        }
         let .Some(kind) = d33_policy_field(config,"type")? else { return true }
         if kind.kind()? == .Null { return true }
         let declared = kind.as_str()?
         return declared.is_empty() || declared == "opencode-go"
     }
-    false
+    matched
 }
 
 // All GETs are advanced by the caller's existing native stream step loop.
@@ -71,7 +82,7 @@ priv fn b8f_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs {
     if status == 3 || status == 4 { return .Ok(false) }
     if stream.b8f_phase == 1 {
         let doc = oc_document(status,1048576)?
-        let (mount, policy) = b8g_discovery(doc,stream.b8f_selected)?
+        let (mount, policy) = b8g_discovery(doc,stream.b8f_selected,b8l_oc_key(stream))?
         stream.b8g_policy = move policy
         if ImageNative.b8f_oc_scoped(std.bytes.of_str(mount)) != 1 {
             return .Err("cannot open scoped OpenCode Go availability catalog")
@@ -110,10 +121,7 @@ priv fn b8f_document(status: u64, phase: str, limit: u64) -> Result<str,str> nee
 
 priv fn b8f_send(mut stream: AskStream, body: str, target: OcTarget, protocol: u64) -> Result<bool,str> needs { ImageNative } {
     // The launch allowlist and built-in role are independent of catalog data.
-    if !stream.builtin_models.is_empty() {
-        let role = AgentProfile { source: "builtin", allowed_models: stream.builtin_models.clone() }
-        let _ = builtin_model_check(role,"opencode-go",target.model)?
-    }
+    let _ = b8k_wire_check(stream,target.model)?
     if ImageNative.b8g_oc_allowed(std.bytes.of_str(target.model),protocol,target.limit,target.high_budget,target.max_budget) != 1 {
         return .Err("cannot bind delegated OpenCode Go wire model; check allowed_models and protocol capabilities")
     }

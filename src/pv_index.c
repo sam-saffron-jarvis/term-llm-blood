@@ -122,7 +122,7 @@ static void index_budgets(json_t *entry, json_t *block)
 }
 
 static int index_add(json_t *index, const char *name, json_t *block, const PvSpec *spec,
-                     const PvSpec *named_direct)
+                     const PvSpec *named_direct, bool named_scoped)
 {
     json_t *flag = json_object_get(block, "enabled");
     bool enabled = !flag || json_is_null(flag) || json_is_true(flag);
@@ -136,7 +136,7 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
     }
     // OpenCode Go requires a model. Its built-in YAML default belongs only
     // to the canonical key; a named profile may still select one explicitly.
-    if (!model && named_direct && !strcmp(spec->name, "opencode-go")) model = "";
+    if (!model && (named_scoped || (named_direct && !strcmp(spec->name, "opencode-go")))) model = "";
     if (!model) model = spec->model ? spec->model : "";
 
     json_t *models = index_models(json_object_get(block, "models"), false, &enabled);
@@ -171,7 +171,7 @@ json_t *pv_index(json_t *root)
         json_t *block = json_object_get(providers, builtin->name);
         if (block && !json_is_null(block) && !json_is_object(block)) continue;
         const PvSpec *spec = index_spec(block, builtin);
-        if (spec && index_add(index, builtin->name, block, spec, NULL)) goto fail;
+        if (spec && index_add(index, builtin->name, block, spec, NULL, false)) goto fail;
     }
 
     size_t scanned = 0, custom = 0;
@@ -185,7 +185,9 @@ json_t *pv_index(json_t *root)
         if (!json_is_object(block)) continue;
         const PvSpec *spec = index_spec(block, pv_spec(generic_type));
         if (!spec) continue;
-        if (index_add(index, name, block, spec, b8k_named_spec(root, name))) goto fail;
+        const PvSpec *direct = b8k_named_spec(root, name);
+        bool scoped = b8l_named_spec(root, name) == spec;
+        if (index_add(index, name, block, spec, direct, scoped)) goto fail;
         ++custom;
     }
     // Metadata only: membership never grants permission or probes a service.

@@ -1,21 +1,30 @@
 /* Blood interprets both documents and selects a codec. Keep the bound proxy
  * transport under the launch snapshot, never under public metadata authority. */
-uint64_t term_b8f_oc_start(const uint8_t *selected, size_t len, uint64_t ms) {
+uint64_t term_b8f_oc_start(const uint8_t *selected, size_t len, uint64_t ms,
+                            const uint8_t *key, size_t kn, uint64_t followup) {
     uint64_t now = oc_ms();
-    if (!now || !ms || ms > 86400000 || pv.running || pv.oc.active || pv.delegated.phase ||
-        !len || len >= sizeof pv.oc.launch || memchr(selected, 0, len)) return 0;
-    if (!pv.spec || !pv.sdk || strcmp(pv.name, "opencode-go") || strcmp(pv.spec->name, "opencode-go") ||
+    if (!now || !ms || ms > 86400000 || followup > 1 || pv.running || pv.oc.active || pv.delegated.phase ||
+        !len || len >= sizeof pv.oc.launch || memchr(selected, 0, len) ||
+        !kn || strlen(pv.name) != kn || memcmp(pv.name, key, kn)) return 0;
+    const int named = strcmp(pv.name, "opencode-go") != 0;
+    if (!pv.spec || !pv.sdk || strcmp(pv.spec->name, "opencode-go") ||
         reviewing || pv.rebind || lt_child_mode() != 0 || sw_proc_workspace_root() || b3_steer_attached() ||
-        strlen(pv.oc.launch) != len || memcmp(pv.oc.launch, selected, len) || !b8f_oc_delegated(pv.root, pv.entry))
-        return 3;
+        !(named ? b8l_named_spec(pv.root, pv.name) == pv.spec : b8f_oc_delegated(pv.root, pv.entry)))
+        return named && followup ? 0 : 3;
+    // A named binding is launch-only; mismatched requests are not SDK work.
+    if (strlen(pv.oc.launch) != len || memcmp(pv.oc.launch, selected, len)) return named ? 0 : 3;
     if (!pv_allowed(pv.entry, pv.oc.launch)) return 0;
+
+    // A named launch discovers again on each new user turn, but may only
+    // continue a tool round using the binding completed in that same turn.
+    if (named && followup && !pv.oc.scoped_replay) return 0;
 
     json_t *proxy = json_object_get(pv.root, "proxy");
     const char *root = field(proxy, "url"), *token = field(proxy, "token");
     if (strlen(root) >= sizeof pv.oc.root || !img_valid_root(root) ||
         !*token || strlen(token) >= sizeof pv.oc.token) return 3;
 
-    const int replay = pv.oc.scoped_replay;
+    const int replay = pv.oc.scoped_replay && (!named || followup);
     if (replay && (!pv.oc.prepared || !pv.oc.delegated || !*pv.oc.mount ||
                    !pv_allowed(pv.entry, pv.oc.live_wire))) return 0;
     if (!replay) {

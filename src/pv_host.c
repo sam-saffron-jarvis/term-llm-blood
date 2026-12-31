@@ -364,8 +364,11 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     if(!error && mode)error=validate_rebind(&next,id);
     const int foreground = !error && !mode && !reviewing && !lt_child_mode() &&
         !sw_proc_workspace_root() && !b3_steer_attached();
-    const int named_oc = foreground && !strcmp(next.spec->name,"opencode-go") &&
-        b8k_named_spec(next.root,name)==next.spec;
+    // Preserve the selected block and its SDK fallback. Only mark a named
+    // foreground launch; the canonical pinned encoders never see aliases.
+    const int oc_launch = foreground && !strcmp(next.spec->name,"opencode-go");
+    const int scoped_oc = oc_launch && b8l_named_spec(next.root,name)==next.spec;
+    const int named_oc = scoped_oc || (oc_launch && b8k_named_spec(next.root,name)==next.spec);
     if(named_oc && (pv.oc.active || pv.delegated.phase || pv.acy_live))error="provider route is busy";
     if(!error && mode){
         // Retire only foreground-owned state; the YAML objects and the
@@ -399,7 +402,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     json_decref(restored);
     // Signal the actual bound wire, not merely the requested provider name.
     // Web normalizes Zen aliases only for this direct wire.
-    return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":named_oc?"O":"ok"));
+    return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":scoped_oc?"S":named_oc?"O":"ok"));
 }
 #define B8D_CATALOG_LIMIT (4u * 1024u * 1024u)
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };

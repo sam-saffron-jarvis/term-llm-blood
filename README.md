@@ -73,6 +73,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Select Copilot protocols from the scoped catalog](B8i.md)** — Route delegated models to Chat Completions or Responses using the advertised endpoint.
 - **[Accept existing OpenCode Go YAML options](B8j.md)** — Use scalar model lists, scoped proxy tags and eligible HTTPS file references on supported delegated paths.
 - **[Use named direct Zen and OpenCode Go profiles](B8k.md)** — Keep the selected YAML key distinct from the provider type for inference and live model listings.
+- **[Select named OpenCode Go profiles through a proxy](B8l.md)** — Match the selected YAML name to the advertised proxy route for eligible unpinned models.
 
 ## Where to look
 

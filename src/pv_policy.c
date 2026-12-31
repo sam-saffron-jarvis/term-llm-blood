@@ -550,15 +550,15 @@ static int b8j_literal_file_ref(const char *s) {
     }
 }
 
-/* Startup inference only, after choose() validates the Go configuration.
- * The legacy classifier still governs pins, listing and rebinding. Go
- * replaces local base/key/headers with the discovered proxy binding. */
-int b8f_oc_delegated(json_t *root, json_t *entry) {
+/* Shared startup-scoped configuration subset. Go replaces local base,
+ * key and headers with the discovered binding (bindProxyProvider). Neither
+ * the canonical nor a named path reads those fields for proxy transport. */
+static int oc_scoped_config(json_t *root, json_t *entry) {
     static const char *const keys[] = {
         "type", "enabled", "api_key", "credentials", "base_url", "headers",
         "model", "fast_model", "models", "allowed_models", NULL
     };
-    if ((entry && !keys_are(entry, keys)) || !oc_delegated(root) || header_policy(entry)) return 0;
+    if ((entry && !keys_are(entry, keys)) || header_policy(entry)) return 0;
     json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
     if (selections(json_object_get(proxy, "providers"), providers, 0) ||
         selections(json_object_get(proxy, "direct"), providers, 1)) return 0;
@@ -571,6 +571,36 @@ int b8f_oc_delegated(json_t *root, json_t *entry) {
     const char *fast = field(entry, "fast_model");
     if (!fast || (*fast && !pv_valid_model(fast))) return 0;
     return scalar_models(entry);
+}
+
+/* Keep the canonical launch gate separate from named identity. The legacy
+ * classifier still governs pins, listing and rebinding. */
+int b8f_oc_delegated(json_t *root, json_t *entry) {
+    return oc_delegated(root) && oc_scoped_config(root, entry);
+}
+
+const PvSpec *b8l_named_spec(json_t *root, const char *name) {
+    if (!pv_valid_name(name) || pv_spec(name) || opencode_part(name)) return NULL;
+    size_t len = strlen(name);
+    // Go validates discovery IDs independently of YAML key syntax. Its loader
+    // folds YAML map keys but discovery and proxy selectors remain exact.
+    if (len > 64 || strpbrk(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") ||
+        (len >= 4 && !strcmp(name + len - 4, "-bin"))) return NULL;
+    json_t *entry = pv_entry(root, name);
+    const char *type = field(entry, "type");
+    if (!entry || !type || strcmp(type, "opencode-go")) return NULL;
+
+    json_t *proxy = json_object_get(root, "proxy");
+    const char *url = field(proxy, "url");
+    json_t *list = json_object_get(proxy, "providers");
+    json_t *direct = json_object_get(proxy, "direct");
+    // Go selects advertised provider IDs, then excludes both direct IDs and
+    // direct route profiles. Selecting the canonical profile is not a grant
+    // for a custom name, even when the types match.
+    if (!url || !*url || (list && !has(list, name)) ||
+        has(direct, name) || has(direct, "opencode-go")) return NULL;
+    if (pv_uses_sdk(root, name) != 1 || !oc_scoped_config(root, entry)) return NULL;
+    return pv_spec(type);
 }
 
 /* Classification only, not selection validation. Keep the SDK wire in the
