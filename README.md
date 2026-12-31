@@ -17,13 +17,13 @@ This checkout targets [Blood 0.0.28](https://github.com/anomalyco/blood/releases
 
 ```sh
 export BLOOD=/absolute/path/to/blood
-(cd src && "$BLOOD" pkg fetch --frozen)
+(cd src && "$BLOOD" pkg fetch && "$BLOOD" pkg fetch --frozen)
 ./build.sh
 ./term-llm --help
 python3 -B tests/test_s52_journey.py "$PWD/term-llm"
 ```
 
-The main build checks the package, runs native tests and compiles an optimized executable. Run it locally from the checkout, alongside rather than over your existing CLI. The Python tests need Python 3 and some also need PTY, image or network-fixture dependencies. The external historical baseline suite is not required for the build.
+On a fresh machine the first fetch verifies the locked dependencies and creates local provenance receipts. Starting with `--frozen` alone fails until those receipts exist. The main build checks the package, runs native tests and compiles an optimized executable. Run it locally from the checkout, alongside rather than over your existing CLI. The Python tests need Python 3 and some also need PTY, image or network-fixture dependencies. The external historical baseline suite is not required for the build.
 
 The optional helpers target the upstream Go tree at `721c9686607bf9bb97703061be88c7a424c90db4`. With a clean checkout of that revision and Go modules already cached:
 
