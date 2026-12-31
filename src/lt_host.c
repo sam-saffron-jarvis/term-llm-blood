@@ -12,7 +12,7 @@
 const char *lt_provider, *lt_config, *lt_base, *lt_proxy;
 char *lt_system, *lt_persona;
 static json_t *enabled;
-static bool child_read;
+static bool child_read, advanced;
 static unsigned spawn_cap, workspace;
 
 // A second action requires a new decision, not a queued keystroke from the last one.
@@ -61,6 +61,7 @@ static bool s52_agent_schema(const char *name,json_t *fn,json_t *schema) {
 }
 
 static void local_reset(void) {
+    advanced=false;
     lt_agents_close(); lt_media_close(); lt_workspace_close();
     free(lt_persona); lt_persona=NULL;
     free(lt_system); lt_system=NULL;
@@ -347,6 +348,31 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
             return NULL;
         }
         return result;
+    }
+    // B3 operations are private dispatcher verbs, never model-controlled tool
+    // names. The advanced argument schemas are checked by the manager rather
+    // than weakening the registered legacy schemas (including model denial).
+    if(!strncmp(op,"b3_",3)) {
+        if(mode || !spawn_cap) return NULL;
+        if(!strcmp(op,"b3_enable") && !json_object_size(req) && isatty(0) && isatty(1) && isatty(2)) {
+            advanced=true;
+            return strdup("ok");
+        }
+        if(!strcmp(op,"b3_reset") && !json_object_size(req)) {
+            advanced=false;
+            b3_agent_reset();
+            return strdup("ok");
+        }
+        const char *name=local_text(req,"name");
+        json_t *args=json_object_get(req,"arguments");
+        if(!advanced || !name || !s52_agent_tool(name) || !json_object_get(enabled,name) ||
+           !json_is_object(args) || !isatty(0) || !isatty(2)) return NULL;
+        bool control=!strcmp(op,"b3_call") || !strcmp(op,"b3_collect");
+        if(agent_launch(name)==control) return NULL;
+        unsigned readers=lt_workspace_readers(local_text(req,"workspace_readers"));
+        if(json_object_get(req,"workspace_readers") &&
+           (strcmp(op,"b3_note") || !readers || (readers & ~workspace))) return NULL;
+        return b3_agent_tool(op+3,name,args,spawn_cap,workspace,readers,err);
     }
     if(!strcmp(op,"agent_idle")) {
         if(mode!=0 || !spawn_cap || json_object_size(req))return NULL;

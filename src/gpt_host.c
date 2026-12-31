@@ -1,5 +1,6 @@
 #include "pv.h"
 #include "lt.h"
+#include "b3_steer.h"
 #include "swarm_native.h"
 static const char *protocol;
 #include <stdlib.h>
@@ -25,7 +26,9 @@ void gpt_start_provider(const char *wire){
 int gpt_uses_responses(void){return !protocol || !strcmp(protocol,"responses");}
 char *gpt_prepare(const uint8_t *body,size_t len) {
     gpt_reset();
-    stream.scoped_worker = lt_child_mode() == 4 || sw_proc_workspace_root() != NULL;
+    // The refusal gate also protects tool-less and board-only B3 runs:
+    // a terminal refusal must supersede tentative text, even without a cwd.
+    stream.scoped_worker = lt_child_mode() == 4 || sw_proc_workspace_root() != NULL || b3_steer_attached();
     stream.queue=json_array();stream.calls=json_object();
     if(!stream.queue || !stream.calls || len>GPT_LIMIT)return NULL;
     json_t *input=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);

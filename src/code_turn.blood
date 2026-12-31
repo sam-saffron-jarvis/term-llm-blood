@@ -110,6 +110,7 @@ needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
 // Tool exposure is opt-in. Reuse chat transport for every continuation.
 priv fn code_turn(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, base: str, initial: str, activation: str = "") -> Result<AskStream,str>
 needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
+    s.b3_replay = ""
     let search_defs = skill_search_defs(s.skill_run)
     let search_enabled = !search_defs.is_empty()
     // With no advertised tools, keep chat_submit's existing failed-turn path.
@@ -129,12 +130,16 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
         let route = std.json.encode("$provider:$model")
         let _ = local_native("turn","{\"provider\":$route}")?
         // Keep the trusted B1 catalog intact across saved-session switches.
-        let merged = if s.worker_build.is_empty() { mcp_body(body,s.local_defs)? }
-            else { mcp_body(body,b2_spawn_schema(s.local_defs, s.worker_build)?)? }
+        let defs = b2_spawn_schema(s.local_defs, s.worker_build)?
+        let merged = if s.b3_enabled {
+            mcp_body(body, b3_tools_schema(defs)?)?
+        } else { mcp_body(body, defs)? }
         body = move merged
     }
     if s.swarm_cap >= 2 {
-        let merged = mcp_body(body, b2_roster_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build))?
+        let defs = if s.b3_enabled { b3_swarm_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build) }
+                   else { b2_roster_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build) }
+        let merged = mcp_body(body, defs)?
         body = move merged
     }
     if !s.mcp.is_empty() { let merged = mcp_body(body,s.mcp)?; body = move merged }
@@ -177,6 +182,12 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
         s.notice = ""
         let first = true
         for c in calls {
+            // A response or a cooperative wait may end mid-paste. Never let
+            // the suffix reach an approval reader as individual keystrokes.
+            while s.paste.active || s.paste.opener != 0 {
+                let _ = code_chat_turn_budget(s)?
+                let _ = b3_wait_pause(watcher, mut s)?
+            }
             let intro = if first { stream.turn.content.clone() } else { "" }
             first = false
             let team = c.name == "swarm_run"
@@ -195,12 +206,26 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
             let script = s.code_enabled && local_script(c.name)
             let single = s.spawn_cap > 0 && (c.name == "spawn_agent" || c.name == "continue_agent")
             let build = single && c.name == "spawn_agent" && b2_spawn_requested(c.arguments)
-            let receipt = if team || build { s52_team_interactive(watcher,mut s,cfg,c)? }
+            let advanced = s.b3_enabled && b3_advanced_call(c)
+            let receipt = if advanced {
+                match b3_dispatch(watcher, mut s, cfg, c) {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        if error == "exit" || error == "interrupted" { return .Err(error) }
+                        "Tool error: $error"
+                    },
+                }
+            } else if s.swarm_cap > 0 && (team || single) && b3_team_busy() {
+                "Tool error: a background team is still active"
+            } else if team || build { s52_team_interactive(watcher,mut s,cfg,c)? }
             else if single { s52_single_interactive(watcher,mut s,cfg,c)? }
             else if builtin { local_interactive(watcher,mut s,c)? } else if script {
                 let budget_ms = code_chat_turn_budget(s)?
                 code_chat_call(watcher,c.name,c.arguments,s.code_read,budget_ms)?
             } else { mcp_interactive(watcher,mut s,c)? }
+            // Remember each admitted pair immediately, even if a later tool
+            // in this batch is interrupted before the next transfer.
+            if advanced { let _ = b3_remember_call(mut s, c, receipt)? }
             tool_rows_end(mut s, receipt)
             if !s.guard_event.is_empty() {
                 if !s.tool_rows.is_empty() {
@@ -224,7 +249,10 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                 s.code_trace.push(b2_build_trace(c.name, receipt))
             } else if s.code_trace.len() < 32768 {
                 if !s.code_trace.is_empty() { s.code_trace.push("\n") }
-                if team { s.code_trace.push("swarm_run | Status: ${tool_outcome(c.name, receipt)}") }
+                if team {
+                    let summary = b3_trace(c.name, receipt) ?? "swarm_run | Status: ${tool_outcome(c.name, receipt)}"
+                    s.code_trace.push(summary)
+                }
                 else { s.code_trace.push(code_trace(c.name,c.arguments,receipt)) }
             }
             results.push(move receipt)

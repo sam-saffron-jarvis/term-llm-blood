@@ -89,19 +89,27 @@ needs { SessionNative, std.sys.Env } {
     .Ok(true)
 }
 
-// Failed exchanges stay visible but never enter the next request. No implicit
-// retry: a cancelled HTTP request may already have reached the provider.
+// Failed replies stay visible but never enter the next request. Completed B3
+// tool pairs can still be replayed as evidence, never executed again locally.
 priv fn chat_submit(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, line: str,
-                    activation: str = "", initial_turn: bool = false) -> Result<bool,str>
+                    activation: str = "", initial_turn: bool = false,
+                    event: Option<B3Event> = .None) -> Result<bool,str>
 needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
     s.session_tools.clear()
-    let prompt = "${s.attached}$line"
-    let body = match chat_request(s, prompt) {
+    s.b3_replay = ""
+    let waking = event.is_some()
+    let prompt = if waking { "" } else { "${s.attached}$line" }
+    let request = chat_request(s, prompt, event)
+    // Keep the terminal record even if a too-large receipt prevents a wake.
+    if event is .Some(completion) { b3_idle_record(mut s, completion) }
+    let body = match request {
         .Ok(v) => v,
         .Err(msg) => { s.notice = msg.clone(); return .Ok(true) },
     }
-    s.attached = ""
-    s.history.push(ChatMsg { role: "user", author: s.user.clone(), authored:line.clone(), text: prompt })
+    if !waking {
+        s.attached = ""
+        s.history.push(ChatMsg { role: "user", author: s.user.clone(), authored:line.clone(), text: prompt })
+    }
     s.partial = ""
     s.stream_tokens = 0
     s.busy = true
@@ -117,7 +125,9 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     let result = code_turn(watcher, mut s, cfg, base, body, activation)
     s.busy = false
     let elapsed = std.sys.Clock.now() - s.start
-    let answer = ChatMsg { role: "assistant", trace: s.code_trace.clone(), text: "", model: s.model.clone(), elapsed }
+    let answer = ChatMsg { role: "assistant", trace: s.code_trace.clone(), source: s.b3_replay.clone(),
+        text: "", model: s.model.clone(), elapsed }
+    s.b3_replay = ""
     match result {
         .Ok(stream) => {
             answer.text = if !stream.turn.content.is_empty() { stream.turn.content.clone() } else { stream.turn.refusal.clone() }
@@ -155,7 +165,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
         let last = s.history.len()-1
         s.history[last].failed = true
     }
-    let save = !answer.failed && !s.session_db.is_empty() && !v12_is_blank(ask_clean(answer.text))
+    let save = !waking && !answer.failed && !s.session_db.is_empty() && !v12_is_blank(ask_clean(answer.text))
     // Transfer the display ledger once. A later provider error never changes
     // the outcome of a tool that has already finished.
     answer.tool_rows = s.tool_rows.clone()
@@ -174,7 +184,6 @@ priv fn chat_loop(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConf
 needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Net,std.sys.Tty,std.sys.Signals } {
     if !initial.trim().is_empty() && !chat_submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
     let notice_at: u64 = 0
-    let paste = chat_paste_new()
     loop {
         // Only transient messages time out. Never dismiss a decision or
         // a storage warning, and never let an old timer clear a new notice.
@@ -184,19 +193,43 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             let now = std.sys.Clock.now()
             if notice_at == 0 { notice_at = now }
             let duration: u64 = if s.quit_at != 0 { 2000000000 } else { 3000000000 }
-            if now - notice_at >= duration { s.notice = ""; notice_at = 0 }
+            if now - notice_at >= duration { s.notice = ""; s.quit_at = 0; notice_at = 0 }
         } else { notice_at = 0 }
         let _ = chat_draw(mut s)?
         // A SIGWINCH between paint and wait must not make a stale frame
         // the new baseline. Compare against the dimensions actually painted.
         let painted = ui_size()
         if painted.rows.to_u64() != s.rows || painted.cols.to_u64() != s.cols { continue }
-        let ready = ui_await_input(watcher, painted, notice_at != 0) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
+        // While jobs are live, let the existing blocking terminal wait return
+        // on its bounded tick. Prefer queued input, especially Enter/quit and
+        // split bracketed pastes, over starting a new provider transfer.
+        // Cancellation suppresses notices immediately; keep reaping the team
+        // even after a saved session switch has dropped its launch grant.
+        let retiring = s.swarm_cap > 0 && b3_team_busy()
+        let pending = s.b3_enabled && b3_event_pending()
+        let ready = ui_await_input(watcher, painted, notice_at != 0 || pending || retiring) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
         if ready.is_none() { return .Ok(true) }
-        if ready is .Some(false) { continue }
+        if ready is .Some(false) {
+            if pending || retiring { b3_tick() }
+            if pending {
+                if b3_idle_safe(s) {
+                    match b3_event_next() {
+                        .Ok(.Some(event)) => {
+                            notice_at = 0
+                            if event.mode == "continue" {
+                                if !chat_submit(watcher, mut s, cfg, "", "", false, .Some(move event))? { return .Ok(true) }
+                            } else { b3_idle_record(mut s, event) }
+                        },
+                        .Ok(.None) => {},
+                        .Err(_) => { s.notice = "warning: background completion could not be read" },
+                    }
+                }
+            }
+            continue
+        }
         // A pending opener or frame belongs to the composer until resolved.
         // Pending batches return to the draw/wait loop for resize and signals.
-        let key = if s.panel.is_empty() || paste.opener != 0 || paste.active { chat_editor_key(mut paste)? } else { chat_key()? }
+        let key = if s.panel.is_empty() || s.paste.opener != 0 || s.paste.active { chat_editor_key(mut s.paste)? } else { chat_key()? }
         if key == "<eof>" { return .Ok(true) }
         if key == "<ignore>" { continue }
         if key == "<paste-too-large>" || (s.panel.is_empty() && key.starts_with("<paste>")) {
@@ -209,7 +242,9 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         }
         notice_at = 0
         if chat_in_saved_panel(s) {
+            let was_advanced = s.b3_enabled
             chat_saved_key(mut s, key)
+            if was_advanced && !s.b3_enabled { b3_reset() }
             continue
         }
         if !s.panel.is_empty() { chat_panel_key(mut s,key); continue }
@@ -262,6 +297,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-d>" && s.edit.text.is_empty() { return .Ok(true) }
         if key == "<ctrl-y>" { chat_copy(mut s); continue }
         if key == "<ctrl-k>" || key == "<ctrl-n>" {
+            b3_idle_clear(mut s)
             code_reset(); let _ = local_native("clear","{}")
             let _ = chat_command(mut s, if key == "<ctrl-n>" { "/new" } else { "/clear" })
             s.attached = ""
@@ -281,7 +317,11 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             continue
         }
         chat_remember(mut s.edit)
-        if chat_saved_command(mut s, line) { continue }
+        let was_advanced = s.b3_enabled
+        if chat_saved_command(mut s, line) {
+            if was_advanced && !s.b3_enabled { b3_reset() }
+            continue
+        }
         s.scroll = 0
         if line == "/file clear" { s.attached = ""; s.notice = "Attachments cleared"; continue }
         if line.trim() == "/code" || line.trim().starts_with("/code ") {
@@ -294,8 +334,11 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             }
             continue
         }
-        let lower = std.text.lower(line.trim())
-        if lower == "/clear" || lower == "/new" || lower.starts_with("/clear ") || lower.starts_with("/new ") { code_reset(); let _ = local_native("clear","{}") }
+        let command = std.text.lower(text[..at])
+        if command == "/clear" || command == "/new" {
+            b3_idle_clear(mut s)
+            code_reset(); let _ = local_native("clear","{}")
+        }
         if chat_panel_command(mut s,line) { continue }
         let action = chat_command(mut s, line)
         if action == "quit" { return .Ok(true) }

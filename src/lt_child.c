@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "lt.h"
+#include "b3_steer.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +21,7 @@
 #define CHILD_BASE "TERM_LLM_CHILD_BASE"
 #define CHILD_PROXY "TERM_LLM_CHILD_PROXY"
 #define CHILD_READERS "TERM_LLM_CHILD_READERS"
-enum { CHILD_READY_FD = 3, CHILD_ROOT_FD, CHILD_PROGRESS_FD, CHILD_FIRST_TEMP_FD };
+enum { CHILD_READY_FD = 3, CHILD_ROOT_FD, CHILD_PROGRESS_FD, CHILD_FIRST_TEMP_FD = B3_STEER_FD + 1 };
 
 static bool child_root_fd(int fd)
 {
@@ -70,12 +71,16 @@ int lt_child_mode(void)
     const char *root = getenv(CHILD_ROOT);
     const char *base = getenv(CHILD_BASE), *proxy = getenv(CHILD_PROXY);
     const char *readers = getenv(CHILD_READERS);
+    const char *steer = getenv(B3_STEER_ENV);
+    // A swarm worker may independently carry the steering marker and is
+    // authenticated by its own launch gate, not this ordinary-ask marker.
     if (!mode) return root || base || proxy || readers ? -1 : 0;
     if (!base || !*base || !proxy || (!!*proxy != !strncmp(base, "chatgpt:/", 9))) return -1;
     bool read_scope = strcmp(mode, "read") == 0;
     bool delegated = strcmp(mode, "delegated") == 0;
     bool workspace = strcmp(mode, "workspace") == 0;
     if ((delegated || workspace) && !*proxy) return -1;
+    if (steer && ((!delegated && !workspace) || strcmp(steer, "1"))) return -1;
     if (workspace ? !lt_child_tools() : readers != NULL) return -1;
     if (read_scope || workspace) {
         if (!root || root[0] != '/' || !root[1] || !child_root_fd(CHILD_ROOT_FD)) return -1;
@@ -110,6 +115,7 @@ bool lt_child_ready(bool readable)
         (flags & (O_ACCMODE | O_PATH)) != O_WRONLY ||
         fstat(CHILD_READY_FD, &st) < 0 || !S_ISFIFO(st.st_mode)) return false;
     if (readable && !lt_child_root_valid(CHILD_ROOT_FD, getenv(CHILD_ROOT))) return false;
+    if (!b3_steer_child_attach()) return false;
     const char event = readable ? 'R' : 'N';
     ssize_t n;
     do { n = write(CHILD_READY_FD, &event, 1); } while (n < 0 && errno == EINTR);
@@ -161,11 +167,11 @@ static int child_pipe(int fds[2], int flags)
 
 /* Allocate the vector before fork; inherit configuration and the same route's
  * credentials, but never carry an old private child context forward. */
-static char **child_env(char *mode, char *root, char *base, char *proxy, char *readers)
+static char **child_env(char *mode, char *root, char *base, char *proxy, char *readers, bool steer)
 {
     size_t count = 0;
     while (environ[count]) count++;
-    char **env = calloc(count + 6, sizeof(*env));
+    char **env = calloc(count + 7, sizeof(*env));
     if (!env) return NULL;
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
@@ -173,7 +179,8 @@ static char **child_env(char *mode, char *root, char *base, char *proxy, char *r
             strncmp(environ[i], CHILD_ROOT "=", sizeof(CHILD_ROOT)) != 0 &&
             strncmp(environ[i], CHILD_BASE "=", sizeof(CHILD_BASE)) != 0 &&
             strncmp(environ[i], CHILD_PROXY "=", sizeof(CHILD_PROXY)) != 0 &&
-            strncmp(environ[i], CHILD_READERS "=", sizeof(CHILD_READERS)) != 0)
+            strncmp(environ[i], CHILD_READERS "=", sizeof(CHILD_READERS)) != 0 &&
+            strncmp(environ[i], B3_STEER_ENV "=", sizeof(B3_STEER_ENV)) != 0)
             env[n++] = environ[i];
     }
     if (mode) env[n++] = mode;
@@ -181,6 +188,7 @@ static char **child_env(char *mode, char *root, char *base, char *proxy, char *r
     if (base) env[n++] = base;
     if (proxy) env[n++] = proxy;
     if (readers) env[n++] = readers;
+    if (steer) env[n++] = B3_STEER_ENV "=1";
     env[n] = NULL;
     return env;
 }
@@ -221,13 +229,15 @@ static bool child_started(int fd, char *event)
 static pid_t child_launch(const char *prompt, const char *system, const char *name,
                           const char *cwd, int rootfd, bool delegated, unsigned workspace,
                           int *outfd, int *progressfd,
-                          bool *readable, const char **err)
+                          bool *readable, const char *selector, int steerfd, int *readyfd, const char **err)
 {
     /* ask accepts a redirected regular file without a positional operand. */
     const size_t prompt_max = 20 * 1024 * 1024;
     const size_t system_max = 128 * 1024 - 1;
     *outfd = -1;
     if (progressfd) *progressfd = -1;
+    bool background = readyfd != NULL;
+    if (background) *readyfd = -1;
     size_t len = prompt ? strnlen(prompt, prompt_max + 1) : 0;
     if (!len || len > prompt_max) {
         *err = "invalid child prompt length";
@@ -243,7 +253,12 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
         return -1;
     }
     bool ordinary = progressfd != NULL;
-    bool read_scope = ordinary && rootfd >= 0;
+    bool read_scope = ordinary && rootfd >= 0 && (!background || workspace);
+    if (background && (!delegated || !ordinary || !selector || strncmp(selector, "chatgpt:", 8) ||
+                       !selector[8] || steerfd < 0 || !child_root_fd(rootfd))) {
+        *err = "invalid background child launch";
+        return -1;
+    }
     if ((workspace && (!delegated || !read_scope || !lt_workspace_csv(workspace))) ||
         (delegated && (!ordinary || (read_scope && !workspace) || strncmp(lt_provider, "chatgpt:", 8) ||
                        !lt_provider[8] || !lt_base || strncmp(lt_base, "chatgpt:/", 9) || !lt_proxy || !*lt_proxy))) {
@@ -270,14 +285,14 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
         return -1;
     }
     char *dir = NULL;
-    if (!read_scope) {
+    if (!read_scope && !background) {
         dir = lt_path(cwd && *cwd ? cwd : ".", false, false, err);
         if (!dir) return -1;
     }
 
     *err = ordinary ? "local child startup validation failed" : "cannot start child ask";
     char *agent_arg = NULL, *root_env = NULL, *base_env = NULL, *proxy_env = NULL, *readers_env = NULL, **env = NULL;
-    int input = -1, nullfd = -1, pinned = -1;
+    int input = -1, nullfd = -1, pinned = -1, steer_copy = -1;
     int out[2] = {-1, -1}, ready[2] = {-1, -1}, progress[2] = {-1, -1};
     pid_t result = -1;
     if (ordinary && (!lt_base || !*lt_base || !lt_proxy ||
@@ -288,7 +303,7 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
     if (workspace && !(readers_env = child_value(CHILD_READERS "=", lt_workspace_csv(workspace)))) goto done;
     env = child_env(ordinary ? (workspace ? CHILD_MARKER "=workspace" : read_scope ? CHILD_MARKER "=read" :
                                delegated ? CHILD_MARKER "=delegated" : CHILD_MARKER "=none") : NULL,
-                    root_env, base_env, proxy_env, readers_env);
+                    root_env, base_env, proxy_env, readers_env, background);
     if (!env) goto done;
 
     char *argv[13];
@@ -304,7 +319,7 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
     argv[argc++] = "--no-spinner";
     argv[argc++] = "--timeout=120s";
     argv[argc++] = "-p";
-    argv[argc++] = (char *)lt_provider;
+    argv[argc++] = (char *)(background ? selector : lt_provider);
     if (ordinary) {
         argv[argc++] = agent_arg;
         argv[argc++] = read_scope && !workspace ? "--tools=read_file" : "--tools=none";
@@ -319,16 +334,18 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
     if (fwrite(prompt, 1, len, tmp) == len && fflush(tmp) == 0 && fseek(tmp, 0, SEEK_SET) == 0)
         input = fcntl(fileno(tmp), F_DUPFD_CLOEXEC, CHILD_FIRST_TEMP_FD);
     fclose(tmp);
-    if (input < 0 || child_pipe(out, 0) || child_pipe(ready, 0) || fcntl(out[0], F_SETFL, O_NONBLOCK) < 0)
+    if (input < 0 || child_pipe(out, 0) || child_pipe(ready, background ? O_NONBLOCK : 0) || fcntl(out[0], F_SETFL, O_NONBLOCK) < 0)
         goto done;
     if (ordinary) {
         nullfd = child_raise(open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW));
         if (nullfd < 0 || child_pipe(progress, O_NONBLOCK)) goto done;
     }
-    if (read_scope) {
+    if (read_scope || background) {
         pinned = fcntl(rootfd, F_DUPFD_CLOEXEC, CHILD_FIRST_TEMP_FD);
         if (pinned < 0) goto done;
     }
+
+    if (background && (steer_copy = fcntl(steerfd, F_DUPFD_CLOEXEC, CHILD_FIRST_TEMP_FD)) < 0) goto done;
 
     pid_t owner = getpid();
     pid_t pid = fork();
@@ -336,7 +353,7 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
     if (pid == 0) {
         int report = ready[1];
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != owner || setsid() < 0 ||
-            (read_scope ? fchdir(pinned) : chdir(dir)) < 0 || dup2(input, STDIN_FILENO) < 0 ||
+            (pinned >= 0 ? fchdir(pinned) : chdir(dir)) < 0 || dup2(input, STDIN_FILENO) < 0 ||
             dup2(out[1], STDOUT_FILENO) < 0 || dup2(ordinary ? nullfd : out[1], STDERR_FILENO) < 0 ||
             dup3(report, CHILD_READY_FD, ordinary ? 0 : O_CLOEXEC) < 0)
             goto child_fail;
@@ -350,6 +367,11 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
             if (dup2(progress[1], CHILD_PROGRESS_FD) < 0) goto child_fail;
         } else {
             close(CHILD_PROGRESS_FD);
+        }
+        if (background) {
+            if (dup2(steer_copy, B3_STEER_FD) < 0) goto child_fail;
+        } else {
+            close(B3_STEER_FD);
         }
         if (close_range(CHILD_FIRST_TEMP_FD, ~0u, 0) < 0) goto child_fail;
 
@@ -370,7 +392,13 @@ child_fail:
     // validated the child profile, transport, and effective tool ceiling.
     char byte;
     bool started;
-    if (ordinary) {
+    if (background) {
+        // The parent monitor owns this nonblocking startup gate. Ask cannot
+        // issue a request until it has validated the profile, route and tools.
+        *readyfd = ready[0];
+        ready[0] = -1;
+        started = true;
+    } else if (ordinary) {
         started = child_started(ready[0], &byte) && (workspace ? byte == 'R' : byte == 'N' || read_scope);
         if (started) *readable = byte == 'R';
     } else {
@@ -396,6 +424,7 @@ done:
     if (input >= 0) close(input);
     if (nullfd >= 0) close(nullfd);
     if (pinned >= 0) close(pinned);
+    if (steer_copy >= 0) close(steer_copy);
     for (size_t i = 0; i < 2; i++) {
         if (out[i] >= 0) close(out[i]);
         if (ready[i] >= 0) close(ready[i]);
@@ -413,11 +442,19 @@ done:
 
 pid_t lt_child(const char *prompt, const char *system, const char *cwd, int *outfd, const char **err)
 {
-    return child_launch(prompt, system, NULL, cwd, -1, false, 0, outfd, NULL, NULL, err);
+    return child_launch(prompt, system, NULL, cwd, -1, false, 0, outfd, NULL, NULL, NULL, -1, NULL, err);
 }
 
 pid_t lt_child_agent(const char *prompt, const char *name, const char *cwd, int rootfd, bool delegated, unsigned workspace,
                      int *outfd, int *progressfd, bool *readable, const char **err)
 {
-    return child_launch(prompt, NULL, name, cwd, rootfd, delegated, workspace, outfd, progressfd, readable, err);
+    return child_launch(prompt, NULL, name, cwd, rootfd, delegated, workspace, outfd, progressfd, readable, NULL, -1, NULL, err);
+}
+
+pid_t b3_child_launch(const char *prompt, const char *name, const char *cwd, int anchor,
+                      unsigned workspace, const char *selector, int steerfd,
+                      int *outfd, int *progressfd, int *readyfd, const char **err)
+{
+    return child_launch(prompt, NULL, name, cwd, anchor, true, workspace,
+                        outfd, progressfd, NULL, selector, steerfd, readyfd, err);
 }

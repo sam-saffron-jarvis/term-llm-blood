@@ -1,14 +1,24 @@
 namespace harness
 
 extern service SwarmNative {
+    fn route(selector: [u8], mut output: [u8]) -> u64 = "term_b3_route";
+    fn event(op: [u8], mut out: [u8]) -> u64 = "term_b3_event";
     fn run(op: [u8], payload: [u8], slot: u64, mut out: [u8]) -> u64 = "term_swarm";
 }
 
 priv const SWARM_NATIVE_PACKET_CAP: u64 = 256 * 1024
 
+// B3 returns up to eight escaped 8 KiB outputs, possibly nested inside
+// a completion event. Other swarm operations keep their existing bounds.
+priv const B3_RESULT_PACKET_CAP: u64 = 512 * 1024
+
 priv fn swarm_native_packet(packet: [u8]) -> Result<str,str> {
+    swarm_packet_bounded(packet, SWARM_NATIVE_PACKET_CAP)
+}
+
+priv fn swarm_packet_bounded(packet: [u8], limit: u64) -> Result<str,str> {
     let invalid = "invalid native swarm response"
-    if packet.len() == 0 || packet.len() > SWARM_NATIVE_PACKET_CAP { return .Err(invalid) }
+    if packet.len() == 0 || packet.len() > limit { return .Err(invalid) }
     let status = packet[0]
     if status != 43u8 && status != 45u8 { return .Err(invalid) }
     let text = std.text.from_utf8_slice(packet[1..packet.len()]) catch {
@@ -27,6 +37,8 @@ priv fn swarm_native_packet(packet: [u8]) -> Result<str,str> {
 
 pub fn swarm_native(op: str, payload: str = "", slot: u64 = 0) -> Result<str,str> needs { SwarmNative } {
     let cap: u64 = match op {
+        "b3_team_receipt" => B3_RESULT_PACKET_CAP,
+        "b3_team_status" | "b3_team_cancel" | "b3_team_steer" => SWARM_NATIVE_PACKET_CAP,
         "manifest" | "board_read" | "build_tool" => SWARM_NATIVE_PACKET_CAP,
         "build_define" | "build_validate" => 4096,
         "poll" => 64 * 1024 + 1,
@@ -36,7 +48,7 @@ pub fn swarm_native(op: str, payload: str = "", slot: u64 = 0) -> Result<str,str
     let n = SwarmNative.run(std.bytes.of_str(op), std.bytes.of_str(payload), slot, mut out.slice_mut(0, out.len()))
     // Never retry: an operation may have taken effect before returning an invalid frame.
     if n == 0 || n > out.len() { return .Err("invalid native swarm response length") }
-    swarm_native_packet(out.view_range(0, n))
+    swarm_packet_bounded(out.view_range(0, n), cap)
 }
 
 test "swarm native packets accept empty and UTF-8 success and fixed errors" {

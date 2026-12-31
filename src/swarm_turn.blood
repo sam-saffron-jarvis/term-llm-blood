@@ -113,10 +113,25 @@ needs { SwarmNative, ImageNative, MdParser, McpNative, std.sys.Stdio, std.sys.Tt
     let builder = v04_request_new_with_system(system, job.prompt)
     let defs = if build { b2_worker_defs(job.tools.view_of())? } else { b1_swarm_turn_defs(job.tools.view_of(), scoped)? }
     let cursor: u64 = 0
+    let steering = !build && b3_steer_active()
+    let pending_ack = false
     for turn in 0..job.max_turns {
         let _ = swarm_turn_now(watcher, deadline)?
+        // Starting the first POST preserves the exact approved assignment.
+        // In later iterations no tool call is left without its result here.
+        if steering && turn > 0 && !pending_ack {
+            let prompt = b3_steer_take(false)?
+            if !prompt.is_empty() {
+                builder.push_text("user", prompt)
+                pending_ack = true
+            }
+        }
         let body = swarm_turn_body(builder, job.model, defs)?
         let now = swarm_turn_now(watcher, deadline)?
+        if pending_ack {
+            let _ = b3_steer_ack()?
+            pending_ack = false
+        }
         let out = AskOutput {
             flags: AskFlags {}, start: now, timeout: deadline - now,
             rich: false, color: false, interactive: false, spinner: false, quiet_reply: true,
@@ -126,13 +141,27 @@ needs { SwarmNative, ImageNative, MdParser, McpNative, std.sys.Stdio, std.sys.Tt
         let reply = match result {
             .Ok(value) => value,
             .Err(message) => {
-                if message == "interrupted" { return .Err("interrupted") }
+                if message == "interrupted" || (steering && b3_steer_transport_lost(message)) { return .Err("interrupted") }
                 // The generic transport can include provider-controlled diagnostics.
                 return .Err("provider round failed")
             },
         }
         if !reply.refusal.is_empty() { return .Err("provider refused") }
-        if reply.tool_calls.is_empty() { return swarm_final_text(reply) }
+        if reply.tool_calls.is_empty() {
+            let answer = swarm_final_text(reply)?
+            if steering && turn + 1 < job.max_turns {
+                let prompt = b3_steer_take(true)?
+                if !prompt.is_empty() {
+                    // Keep the completed reply available to the next worker
+                    // request without publishing it as the run's final result.
+                    builder.push_assistant(reply.content, [], reply.reasoning)
+                    builder.push_text("user", prompt)
+                    pending_ack = true
+                    continue
+                }
+            } else if steering { b3_steer_finish() }
+            return .Ok(move answer)
+        }
         if reply.finish_reason != "tool_calls" { return .Err("provider round failed") }
 
         // Each POST counts. A tool exchange is useful only if another POST can

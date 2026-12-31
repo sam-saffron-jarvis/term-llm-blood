@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "swarm_native.h"
 #include "b2_team.h"
+#include "b3_team.h"
 #include "lt.h"
 
 #include <errno.h>
@@ -33,12 +34,19 @@ static bool is(const uint8_t *data, size_t len, const char *text) {
 uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
                     size_t len, uint64_t slot, uint8_t *out, size_t cap) {
     if (!out || !cap) return 0;
+    const char *b3_prefix = "b3_team_";
+    if (op_len >= strlen(b3_prefix) && !memcmp(op, b3_prefix, strlen(b3_prefix))) {
+        if (parent_active || child_checked || lt_child_mode() != 0)
+            return sw_error("background team requires an idle native parent launcher", out, cap);
+        return b3_team_dispatch(op, op_len, payload, len, slot, out, cap);
+    }
     if (is(op, op_len, "manifest") && !slot && !parent_active && !child_checked)
         return sw_manifest(payload, len, out, cap);
     bool scoped_begin = is(op, op_len, "begin_workspace");
     bool build_begin = is(op, op_len, "begin_build");
     if (!parent_active && !child_checked &&
         (scoped_begin || build_begin || (is(op, op_len, "begin") && !slot))) {
+        if (b3_team_busy()) return sw_error("a background team is still active", out, cap);
         size_t n;
         if (build_begin) {
             char test[257];

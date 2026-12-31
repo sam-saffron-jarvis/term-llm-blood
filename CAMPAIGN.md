@@ -8,8 +8,8 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B0 · toolchain | Rebuild on Blood 0.0.28, preserve the inherited test suite | Verified |
 | B1 · readers | A child and a team can find and read real files under an approved root, without write access | [Verified](B1.md) |
 | B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | [Verified, constrained tests](B2.md) |
-| B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Integration paused](https://github.com/sam-saffron-jarvis/term-llm-blood/tree/wip/b3-orchestration) |
-| B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | Queued |
+| B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Verified in-session](B3.md) |
+| B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | In progress: profiles and tools |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | Queued |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | Queued |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
@@ -46,6 +46,12 @@ The [paired journey](tests/b2_parity.py) uses the same underlying read, edit and
 
 Final verification: 1,263 native tests, 966 executable scripts, the Go controls and independent re-review passed. Coverage includes the 32 MiB / 4,096-entry source boundary, escaped edits, switching saved sessions and cancellation.
 
-## B3 · integration paused
+## B3 · routed background work
 
-The provider stopped four tasks, including integration. The separate [source snapshot](https://github.com/sam-saffron-jarvis/term-llm-blood/tree/wip/b3-orchestration) is incomplete and unverified. B2 remains the last accepted build.
+The [positive route comparison](tests/b3_route_comparison.py) uses a Sol Medium parent and requests an Astra High developer in an approved subdirectory. Both Go and B3 sent the child request with the correct model and effort and returned a fresh file value, not the decoy in the parent directory. B2 rejected the new arguments. Go waited by default, whereas B3 returned a handle and the parent explicitly collected it.
+
+The [separate team journey](tests/b3_parity.py) uses the port’s `swarm_run` API. Two differently routed workers remain busy while the parent answers another question. Both file results arrive in one idle wake. Go does not expose this exact tool, and B2 rejects the new arguments; neither is a positive team-parity control. Both experiments use a synthetic loopback provider with real PTYs and worker processes.
+
+[Advanced delegation](B3.md) is opt-in. Interrupted work is not silently repeated. Cross-process resumption belongs to B5; builders remain foreground-only. The earlier interrupted snapshot on `wip/b3-orchestration` is superseded by the integrated work on `main`.
+
+Final verification: 1,281 native tests and 972 executable scripts, Go controls and independent re-review. Coverage includes a delayed paste during a wake, generation handoff, all eight 8 KiB team outputs and switching saved sessions with work active.

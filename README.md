@@ -12,6 +12,10 @@ In an eligible interactive chat, ask the developer to read a file in `repo/` usi
 
 For a small, reviewable edit, add `build: true` to a scoped developer assignment. This opts into a **private copy**, not permission to modify your project. Review the returned diff and the test outcome separately. [Examples, limits and platform requirements](B2.md). For a local demonstration, run `python3 -B tests/b2_repository.py "$PWD/term-llm"` from a full Git clone on a supported Linux host. No model account is required for that test.
 
+## Keep chatting while workers run
+
+Choose `a` at the startup offer when advanced delegation is available. You can assign a model and effort to each worker, steer or cancel by handle, and request one parent response when results arrive. `y` keeps the earlier defaults. [Routes, approval and lifecycle](B3.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.
