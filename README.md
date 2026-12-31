@@ -56,11 +56,15 @@ A named Web agent can queue work and keep talking. After two one-time decisions,
 
 `db migrate sessions SOURCE NEW-COPY` can upgrade historical offline Go session stores to v87 without the migration companion. Use a private copy, stop writers first, and leave the original untouched. This is not a live database upgrade. [Usage and limits](B8a.md).
 
+## Migrate all three historical stores without the Go helper
+
+The CLI can now make validated offline copies of supported proxy, session and jobs stores without a Go migration executable. Older origin-only proxy grants cannot be preserved safely and require new grants. [Usage and limits](B8b.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.
 - `tests/` — executable-level tests, including isolated home directories, local provider fixtures and real PTY drivers.
-- `provider-sdk/` and `compat22/` — optional Go components for specific transports and database migration. They are still needed for some workflows.
+- `provider-sdk/` — optional Go provider adapter, still needed for some transports. `compat22/` contains historical database fixtures and the reference implementation for differential tests, not a runtime dependency.
 - [S52 reference](S52.md) — historical manual from the binary distribution. Its bundled binaries, demo assets and private lab paths are not part of this source repository.
 
 ## Build
@@ -77,11 +81,12 @@ python3 -B tests/test_s52_journey.py "$PWD/term-llm"
 
 On a fresh machine the first fetch verifies the locked dependencies and creates local provenance receipts. Starting with `--frozen` alone fails until those receipts exist. The main build checks the package, runs native tests and compiles an optimized executable. Run it locally from the checkout, alongside rather than over your existing CLI. The Python tests need Python 3 and some also need PTY, image or network-fixture dependencies. The external historical baseline suite is not required for the build.
 
-The optional helpers target the upstream Go tree at `721c9686607bf9bb97703061be88c7a424c90db4`. With a clean checkout of that revision and Go modules already cached:
+The optional provider adapter and test-only migration oracle target the upstream Go tree at `721c9686607bf9bb97703061be88c7a424c90db4`. With a clean checkout of that revision and Go modules already cached:
 
 ```sh
 ./build-provider-sdk.sh "$GO_CHECKOUT"
-python3 compat22/build.py "$GO_CHECKOUT" "$PWD/term-llm-db-migrate"
+# Optional test oracle only. Keep it out of the runtime directory.
+python3 compat22/build.py "$GO_CHECKOUT" /absolute/path/to/private-test-bin/term-llm-db-migrate
 ```
 
 MIT. See [LICENSE](LICENSE), [third-party notices](licenses/) and the licenses accompanying vendored source.

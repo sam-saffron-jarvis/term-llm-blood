@@ -1,76 +1,12 @@
 #define _GNU_SOURCE
 #include "db22.h"
 #include "b8a_migrate.h"
-#include "db22_pin.inc"
+#include "b8b_migrate.h"
 #include <errno.h>
 #include <unistd.h>
-#include <openssl/evp.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <limits.h>
-#include <sys/prctl.h>
-// The only Go dependency for the DB commands is the explicitly requested
-// historical proxy migrator. It cannot be reached from serve, ask, chat or check.
-static int pinned_helper(void) {
-    char path[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (n < 1 || n >= (ssize_t)sizeof(path) - 1)
-        return -1;
-    path[n] = 0;
-    char *leaf = strrchr(path, '/');
-    if (!leaf || leaf - path > PATH_MAX - 48)
-        return -1;
-    strcpy(leaf + 1, "term-llm-db-migrate");
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0)
-        return -1;
-    struct stat st;
-    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && (st.st_uid == geteuid() || st.st_uid == 0) &&
-             !(st.st_mode & 022) && st.st_size == D22_SIZE;
-    EVP_MD_CTX *md = EVP_MD_CTX_new();
-    unsigned char buf[32768], sum[32];
-    unsigned int len = 0;
-    ok = ok && md && EVP_DigestInit_ex(md, EVP_sha256(), NULL);
-    while (ok && (n = read(fd, buf, sizeof buf)) > 0)
-        ok = EVP_DigestUpdate(md, buf, n);
-    ok = ok && !n && EVP_DigestFinal_ex(md, sum, &len) && len == 32 && !memcmp(sum, d22_pin, 32);
-    EVP_MD_CTX_free(md);
-    if (!ok) {
-        close(fd);
-        return -1;
-    }
-    return fd;
-}
-static int migrate_proxy(char *copy) {
-    int fd = pinned_helper();
-    if (fd < 0)
-        return -1;
-    pid_t child = fork();
-    if (child == 0) {
-        char *args[] = {"term-llm-db-migrate", "proxy", copy, NULL};
-        char *env[] = {"PATH=/usr/bin:/bin", "HOME=/nonexistent", "GOMAXPROCS=2", NULL};
-        int out = open("/dev/null", O_RDWR);
-        if (out < 0 || dup2(out, 0) < 0 || dup2(out, 1) < 0 || dup2(out, 2) < 0 ||
-            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
-            _exit(126);
-        if (fd != 3 && dup3(fd, 3, O_CLOEXEC) < 0)
-            _exit(126);
-        if (close_range(4, ~0u, 0))
-            _exit(126);
-        fexecve(3, args, env);
-        _exit(127);
-    }
-    close(fd);
-    if (child < 0)
-        return -1;
-    int status = 0;
-    pid_t p;
-    do {
-        p = waitpid(child, &status, 0);
-    } while (p < 0 && errno == EINTR);
-    return p == child && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -1;
-}
 static int legacy_session(sqlite3 *db) {
     // Private Blood CLI schemas v1/v2. Transcribe only after validating the
     // original broker layout. Original private source never changes.
@@ -119,16 +55,10 @@ static int upgrade_copy(const char *kind, char *file) {
     } else if (!strcmp(kind, "sessions")) {
         if (b8a_migrate(db) != SQLITE_OK)
             goto done;
-    } else if (d22_current(db, kind)) {
-        if (strcmp(kind, "proxy") || d22_num(db, "PRAGMA application_id") != 0 ||
-            d22_table(db, "configuration") != 1 || d22_num(db, "PRAGMA user_version") < 1)
-            goto done;
-        if (sqlite3_close(db))
-            goto done;
-        db = NULL;
-        if (migrate_proxy(file) ||
-            sqlite3_open_v2(file, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL))
-            goto done;
+    } else if (!strcmp(kind, "proxy")) {
+        if (b8b_migrate(db) == SQLITE_OK)
+            rc = 0;
+        goto done; /* b8b_migrate validates the upgraded copy before commit. */
     }
     rc = d22_current(db, kind) || d22_shape(db, kind) || d22_integrity(db) ? -1 : 0;
 done:

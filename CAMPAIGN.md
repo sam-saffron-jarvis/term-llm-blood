@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [88 session starts verified without helpers](B8a.md); older proxy schemas and some providers still need Go |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [108/108 database starts](B8b.md); provider adapter still required for some routes |
 
 ## Acceptance
 
@@ -135,3 +135,11 @@ The unchanged historical suite used the same 108 synthetic inputs with only the 
 The session chain is one evolving fixture, not 88 independent real databases. We also compared schema, typed data and full-text search against copies upgraded by the pinned Go migration executable, tested seven populated variants and rejected future versions without publishing a destination. [B8a](B8a.md) documents limits, checks and reproduction.
 
 Final verification: 1,356 native tests, 1,021 executable scripts, Go controls and independent review passed.
+
+## B8b · Migrate all three historical stores without the Go helper
+
+With only the candidate executable present, 88 session, 17 proxy and 3 job inputs matched the logical schema and data of the pinned Go upgrades: **108/108**, up from **92/108** on B8a. The database companion is no longer shipped. Three representative upgrades were traced and launched no second executable. The v1 and populated v7 proxy cases succeeded with the Go migration tool and the new CLI, while B8a without its sibling refused both.
+
+Review found that an unrelated high-precision JSON decimal could round during the v9 rewrite. Targeted edits now preserve it. Both populated decimal cases matched Go, and an out-of-range number was refused without publishing a copy. These are synthetic offline migrations, not an in-place or live-store upgrade. The provider SDK is still required for some routes.
+
+Final verification: 1,356 native tests, 1,027 executable scripts, Go controls and independent review passed.
