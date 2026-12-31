@@ -65,6 +65,7 @@ The CLI can now make validated offline copies of supported proxy, session and jo
 These workflows run with the Blood CLI alone in isolated tests. The links describe the exact configurations, restrictions and remaining dependencies. A local protocol fixture does not certify a live service.
 
 - **[Run direct Zen requests without the provider adapter](B8c.md)** — Stream answers, list non-free model IDs and complete approved tool calls on supported direct configurations.
+- **[Resolve new OpenCode Go chat models on custom endpoints](B8d.md)** — Look up ordinary model IDs on an explicit direct base before starting Chat Completions.
 
 ## Where to look
 

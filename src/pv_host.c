@@ -2,6 +2,9 @@
 // snapshot. No bearer, endpoint, error body or config JSON crosses the FFI.
 #include "pv.h"
 #include "g26.h"
+#include "lt.h"
+#include "b3_steer.h"
+#include "swarm_native.h"
 static json_t *review_snapshot;
 #include <unistd.h>
 #include <sys/random.h>
@@ -23,9 +26,10 @@ static struct ProviderState {
     int sdk, running, agy_delegated, acy_tools, acy_live, rebind;
     struct {
         char root[2048], mount[514], token[8192], session[64];
-        int prepared, delegated, active, listing, phase, adaptive;
+        int prepared, delegated, active, listing, phase, adaptive, live_chat, live_confirmed;
         enum OcProtocol protocol;
         char path_model[257], selection[257];
+        char launch[257], live_wire[257];
         json_t *signatures;
         size_t signature_bytes, call_serial;
         uint64_t deadline;
@@ -65,11 +69,26 @@ void pv_cancel(void) {
     if(pv.agy_delegated && pv.bytes)explicit_bzero(pv.bytes,pv.length);
     if(pv.running && pv.sdk)pv_sdk_stop();
     if(pv.delegated.phase){explicit_bzero(&pv.delegated,sizeof pv.delegated);pv.sdk=1;}
-    if(pv.oc.active){pv.oc.phase=0;pv.oc.active=0;pv.sdk=1;}
+    if(pv.oc.active){
+        if(pv.oc.live_chat && !pv.oc.live_confirmed)pv.oc.live_wire[0]=0;
+        pv.oc.phase=0;pv.oc.active=0;pv.oc.live_chat=0;pv.oc.live_confirmed=0;pv.sdk=1;
+    }
     close_http();free(pv.bytes);pv.bytes=NULL;pv.capacity=pv.length=0;
     pv.sdk_bytes=NULL;pv.sdk_length=0;pv.running=0;
 }
 void pv_close(void){pv_cancel();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
+
+// Web owns one immutable launch configuration, not a shared inference
+// session. Drop the previous selection, tokens, signatures and transfer
+// state even on failure. The next turn must pass prepare_selection again.
+uint64_t term_pv_finish_turn(void) {
+    json_t *root = pv.root, *snapshot = pv.snapshot;
+    pv.root = pv.snapshot = NULL;
+    pv_close();
+    pv.root = root;
+    pv.snapshot = snapshot;
+    return 0;
+}
 
 // Public metadata is used for pure model resolution in Blood. Hold the same
 // snapshot for native requests rather than re-reading YAML per tool round.
@@ -301,15 +320,22 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     }
     if(!error){
         install_selection(&next);
+        pv.oc.launch[0]=pv.oc.live_wire[0]=0;
+        if(!mode && !strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go") &&
+            ml<sizeof pv.oc.launch) memcpy(pv.oc.launch,id,ml+1);
         if(!mode)bind_direct_zen();
     }
     json_decref(restored);
     // Signal the actual bound wire, not merely the requested provider name.
-    // Web Responses can then retain only this route's validated launch snapshot.
+    // Web normalizes Zen aliases only for this direct wire.
     return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":"ok"));
 }
+#define B8D_CATALOG_LIMIT (4u * 1024u * 1024u)
+enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
-    (void)ctx;if(!size||!count||count>(GPT_LIMIT-pv.length)/size)return 0;
+    size_t limit = pv.oc.live_chat && pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
+    if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
+    (void)ctx;
     size_t amount=size*count,need=pv.length+amount;
     if(need>pv.capacity){size_t next=pv.capacity?pv.capacity:16384;while(next<need)next*=2;
         char *p=realloc(pv.bytes,next);if(!p)return 0;pv.bytes=p;pv.capacity=next;}
@@ -408,6 +434,8 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     const char *data=pv.sdk?pv.sdk_bytes:pv.bytes;size_t n=pv.sdk?pv.sdk_length:pv.length;
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
+    if(pv.oc.live_chat && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
+        pv.oc.live_confirmed=1;
     return result;
 }
 static int fetch_models(void){
@@ -609,7 +637,8 @@ static int oc_transfer(int discovery, const char *body) {
         PvSpec chat = *pv.spec;
         chat.wire = wire;
         if (discovery || pv_headers(&chat, pv.entry, pv.name, &pv.headers)) return 0;
-        direct = pv_endpoint(&chat, pv.entry, pv.oc.path_model, pv.oc.listing);
+        direct = pv_endpoint(&chat, pv.entry, pv.oc.path_model,
+                             pv.oc.listing || (pv.oc.live_chat && !body));
         if (!direct) return 0;
     }
     snprintf(session, sizeof session, "x-opencode-session: %s", pv.oc.session);
@@ -627,7 +656,7 @@ static int oc_transfer(int discovery, const char *body) {
     free(direct);
     if (failed) return 0;
     pv.running = 1;
-    pv.oc.phase = discovery ? 1 : body ? 3 : 2;
+    pv.oc.phase = discovery ? OC_DISCOVERY_PHASE : body ? OC_STREAM_PHASE : OC_CATALOG_PHASE;
     if (body) gpt_start_provider(responses ? "opencode-responses" : messages ? "opencode-messages" : wire);
     return 1;
 }
@@ -639,6 +668,7 @@ uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, s
     if (!len && choose(path, n, "opencode-go")) return 0;
     if (!pv.spec || strcmp(pv.name, "opencode-go")) return 0;
     if (strcmp(pv.spec->name, "opencode-go")) return 3;
+    pv.oc.live_wire[0] = 0;
     if (len) {
         char id[257];
         if (len >= sizeof id || memchr(selected, 0, len)) return 0;
@@ -672,7 +702,8 @@ uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, s
 // Deliver bounded successful GET responses only. Never return HTTP errors.
 uint64_t term_oc_read(uint8_t *out, size_t cap) {
     long code = 0;
-    if (!pv.oc.active || !pv.running || (pv.oc.phase != 1 && pv.oc.phase != 2) || !pv.easy ||
+    if (!pv.oc.active || !pv.running ||
+        (pv.oc.phase != OC_DISCOVERY_PHASE && pv.oc.phase != OC_CATALOG_PHASE) || !pv.easy ||
         curl_easy_getinfo(pv.easy, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK || code != 200 ||
         !pv.length || pv.length > cap)
         return 0;
@@ -686,6 +717,8 @@ uint64_t term_oc_read(uint8_t *out, size_t cap) {
     pv.oc.phase = 0;
     return size;
 }
+#include "b8d_transport.inc"
+
 uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, size_t len) {
     if (!pv.oc.active || pv.oc.phase || pv.running || (pv.oc.listing != (len == 0)) || len > GPT_LIMIT)
         return 0;
@@ -700,6 +733,16 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
         pv.oc.mount[n] = 0;
     }
     if (pv.oc.delegated && !*pv.oc.mount) return 0;
+    char accepted[sizeof pv.oc.live_wire] = "";
+    if (pv.oc.live_chat) {
+        json_t *doc = json_loadb((const char *)body, len, JSON_REJECT_DUPLICATES, NULL);
+        const char *model = field(doc, "model");
+        size_t ml = strlen(model);
+        int allowed = term_b8d_oc_allowed((const uint8_t *)model, ml);
+        if (allowed) memcpy(accepted, model, ml + 1);
+        json_decref(doc);
+        if (!allowed) return 0;
+    }
     char *wire = NULL;
     if (len) {
         if (memchr(body, 0, len)) return 0;
@@ -712,6 +755,7 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
     }
     int ok = oc_transfer(0, wire);
     free(wire);
+    if (ok && pv.oc.live_chat) strcpy(pv.oc.live_wire, accepted);
     return ok;
 }
 

@@ -11,6 +11,7 @@ json_t *pv_yaml(const uint8_t *data,size_t n); // returns object, keys as Go con
 json_t *pv_index(json_t *root); // public object keyed by provider name={type,model,configured:bool,enabled:bool,wire,models:[string],allowed_models:[string]}, no secrets
 json_t *pv_entry(json_t *root,const char *name); // borrowed object or NULL
 int pv_uses_sdk(json_t *root,const char *name); // -1 invalid; 0 direct; 1 SDK for proxy-managed routes / special credentials
+int b8d_oc_direct(json_t *root, json_t *entry); // custom-base classifier only
 int b8c_zen_direct(json_t *root,const char *name); // classifier only; not an authorization check
 const char *b8c_zen_config_model(const char *model); // canonical alias or NULL
 json_t *d33_body(const PvSpec *spec,json_t *entry,json_t *body,const char *thinking);

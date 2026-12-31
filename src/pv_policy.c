@@ -455,6 +455,55 @@ int pv_uses_sdk(json_t *root, const char *name) {
     return sdk;
 }
 
+/* Only a verified, explicit custom API root can suppress Go's public
+ * metadata. Classify after pv_uses_sdk validation; this is not a grant. */
+int b8d_oc_direct(json_t *root, json_t *entry) {
+    static const char *const keys[] = {
+        "type", "enabled", "api_key", "credentials", "base_url", "headers",
+        "model", "fast_model", "allowed_models", NULL
+    };
+    static const char *const reserved[] = {
+        "anthropic-version", "x-goog-user-project", "x-goog-api-client",
+        "openai-beta", "origin", "session-id", "session_id", NULL
+    };
+    if (!keys_are(entry, keys) || pv_oc_mode(root, entry) != 0) return 0;
+    // As with direct Zen, leave ambiguous YAML scalars to the Go loader.
+    const char *key = field(entry, "api_key"), *fast = field(entry, "fast_model");
+    if (!key || scalar_type_ambiguous(skip_space(key)) || !strcmp(skip_space(key), "~") ||
+        !fast || (*fast && !pv_valid_model(fast))) return 0;
+    const char *name;
+    json_t *value;
+    // A configured active scope may register a mount overlapping the explicit
+    // base, even when the local provider name is outside its allowlist.
+    json_t *proxy = json_object_get(root, "proxy");
+    json_t *providers = json_object_get(proxy, "providers");
+    const char *url = field(proxy, "url");
+    if (!url || (*url && (!providers || json_array_size(providers)))) return 0;
+    json_object_foreach(json_object_get(root, "providers"), name, value) {
+        if (json_object_get(value, "proxy")) return 0;
+    }
+    const char *base = field(entry, "base_url");
+    if (!base) return 0;
+    const char *authority = !strncmp(base, "https://", 8) ? base + 8 :
+                            !strncmp(base, "http://", 7) ? base + 7 : NULL;
+    if (!authority) return 0;
+    // The new route is custom-base-only, not an alternate stock gateway or
+    // public metadata path. pv_endpoint validates the full URL and both paths.
+    size_t host_len = strcspn(authority, ":/");
+    while (host_len && authority[host_len - 1] == '.') --host_len;
+    static const char stock[] = "opencode.ai";
+    size_t n = sizeof stock - 1;
+    if (host_len >= n && !strncasecmp(authority + host_len - n, stock, n) &&
+        (host_len == n || authority[host_len - n - 1] == '.')) return 0;
+    // Use native header validation as well; these additional names are reserved
+    // by Go across all OpenCode protocols, not just by the native Chat codec.
+    json_object_foreach(json_object_get(entry, "headers"), name, value) {
+        for (size_t i = 0; reserved[i]; ++i)
+            if (!strcasecmp(name, reserved[i])) return 0;
+    }
+    return 1;
+}
+
 /* Classification only, not selection validation. Keep the SDK wire in the
  * registry: only a validated foreground request opts into native Zen.
  * Go's Zen factory uses the API root and an API key, and does not consume an
