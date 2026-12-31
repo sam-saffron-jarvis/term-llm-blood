@@ -12,12 +12,15 @@ json_t *pv_index(json_t *root); // public object keyed by provider name={type,mo
 json_t *pv_entry(json_t *root,const char *name); // borrowed object or NULL
 int pv_uses_sdk(json_t *root,const char *name); // -1 invalid; 0 direct; 1 SDK for proxy-managed routes / special credentials
 int b8d_oc_direct(json_t *root, json_t *entry); // custom-base classifier only
+size_t pv_go_space(const unsigned char *s); // byte width of a leading Go whitespace rune, or zero
+int b8f_oc_delegated(json_t *root, json_t *entry); // canonical scoped classifier only
 int b8c_zen_direct(json_t *root,const char *name); // classifier only; not an authorization check
 const char *b8c_zen_config_model(const char *model); // canonical alias or NULL
 json_t *d33_body(const PvSpec *spec,json_t *entry,json_t *body,const char *thinking);
 int pv_agy_delegated(json_t *root); // canonical agy-bin proxy intent after pv_uses_sdk validation
 int pv_valid_name(const char *s); int pv_valid_model(const char *s);
 int pv_allowed(json_t *entry,const char *model); // 1 allowed else 0
+char *pv_oc_escape_model(const char *model); // validated Gemini segment; release with curl_free
 char *pv_endpoint(const PvSpec *spec,json_t *entry,const char *model,int listing); // safe fully composed URL
 int pv_headers(const PvSpec *spec,json_t *entry,const char *name,struct curl_slist **headers); // 0 ok -1 fail
 json_t *pv_chat_request(json_t *body,json_t *entry,const char *type);

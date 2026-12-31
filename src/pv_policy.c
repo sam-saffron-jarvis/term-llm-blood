@@ -67,10 +67,8 @@ static const char *skip_space(const char *s) {
     return s;
 }
 
-/* The public model index rejects arbitrary non-ID strings. Recognize only
- * the Go/Blood Zen aliases before applying that restriction to the configured
- * model. The Blood selector still normalizes explicit CLI model selectors. */
-static size_t zen_space(const unsigned char *s) {
+// Width of the first UTF-8 whitespace rune recognized by Go strings.TrimSpace.
+size_t pv_go_space(const unsigned char *s) {
     if (space_ascii(*s)) return 1;
     if (s[0] == 0xc2 && (s[1] == 0x85 || s[1] == 0xa0)) return 2;
     if (s[0] == 0xe1 && s[1] == 0x9a && s[2] == 0x80) return 3;
@@ -81,11 +79,14 @@ static size_t zen_space(const unsigned char *s) {
     return 0;
 }
 
+/* The public model index rejects arbitrary non-ID strings. Recognize only
+ * the Go/Blood Zen aliases before applying that restriction to the configured
+ * model. The Blood selector still normalizes explicit CLI model selectors. */
 const char *b8c_zen_config_model(const char *model) {
     if (!model || strnlen(model, 257) > 256) return NULL;
     const unsigned char *s = (const unsigned char *)model;
     size_t n;
-    while ((n = zen_space(s))) s += n;
+    while ((n = pv_go_space(s))) s += n;
     for (const char *c = "bigpickle"; *c; ++c) {
         if (*c == 'p' && (*s == ' ' || *s == '_')) ++s;
         if (*c == 'i' && s[0] == 0xc4 && s[1] == 0xb0) { s += 2; continue; }
@@ -93,7 +94,7 @@ const char *b8c_zen_config_model(const char *model) {
         if (*s != (unsigned char)*c && *s != (unsigned char)(*c - 'a' + 'A')) return NULL;
         ++s;
     }
-    while ((n = zen_space(s))) s += n;
+    while ((n = pv_go_space(s))) s += n;
     return *s ? NULL : "big-pickle";
 }
 
@@ -502,6 +503,24 @@ int b8d_oc_direct(json_t *root, json_t *entry) {
             if (!strcasecmp(name, reserved[i])) return 0;
     }
     return 1;
+}
+
+/* Keep SDK-only configuration outside the new scoped path, before any
+ * discovery or local credential reads. Go replaces local base/key/headers
+ * with the discovered binding, so these ordinary overrides cannot direct it. */
+int b8f_oc_delegated(json_t *root, json_t *entry) {
+    static const char *const keys[] = {
+        "type", "enabled", "api_key", "credentials", "base_url", "headers",
+        "model", "fast_model", "allowed_models", NULL
+    };
+    if ((entry && !keys_are(entry, keys)) || pv_oc_mode(root, entry) != 1 || header_policy(entry)) return 0;
+    json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
+    if (selections(json_object_get(proxy, "providers"), providers, 0) ||
+        selections(json_object_get(proxy, "direct"), providers, 1)) return 0;
+    const char *token = field(proxy, "token"), *fast = field(entry, "fast_model");
+    // This launch path must not acquire a file/secret resolver. In particular,
+    // proxy-token references retain their pre-existing SDK handling.
+    return ref_kind(token, 1) == 0 && fast && (!*fast || pv_valid_model(fast));
 }
 
 /* Classification only, not selection validation. Keep the SDK wire in the

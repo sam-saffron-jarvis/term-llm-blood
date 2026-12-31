@@ -19,6 +19,10 @@ extern void gpt_reset(void);
 extern size_t gpt_drain(const char *, size_t, unsigned, uint8_t *, size_t);
 extern void gpt_start_provider(const char *);
 enum OcProtocol { OC_CHAT, OC_RESPONSES, OC_MESSAGES, OC_GEMINI };
+enum B8fStage {
+    B8F_IDLE, B8F_DISCOVERY, B8F_MOUNT, B8F_AVAILABILITY, B8F_PUBLIC_READY,
+    B8F_PUBLIC, B8F_SELECT, B8F_READY, B8F_POST
+};
 static struct ProviderState {
     json_t *root, *entry, *snapshot;
     const PvSpec *spec;
@@ -28,6 +32,10 @@ static struct ProviderState {
         char root[2048], mount[514], token[8192], session[64];
         int prepared, delegated, active, listing, phase, adaptive, live, live_confirmed;
         enum OcProtocol protocol;
+        enum B8fStage scoped_stage;
+        int scoped_get_complete, scoped_replay;
+        uint64_t scoped_limit;
+        char public_endpoint[8192];
         char path_model[257], selection[257];
         char launch[257], live_wire[257];
         json_t *signatures;
@@ -64,12 +72,27 @@ static void close_http(void) {
 int pv_active(void){return pv.running;}
 extern void a35_stop(void);
 extern uint64_t a35_step(int);
+static void oc_clear_signatures(void);
+static void b8f_forget_scope(void) {
+    oc_clear_signatures();
+    explicit_bzero(pv.oc.token, sizeof pv.oc.token);
+    pv.oc.root[0]=pv.oc.mount[0]=pv.oc.session[0]=pv.oc.live_wire[0]=0;
+    pv.oc.prepared=pv.oc.delegated=pv.oc.scoped_replay=0;
+    pv.oc.scoped_limit=0;
+    pv.oc.public_endpoint[0]=0;
+}
 void pv_cancel(void) {
     if(pv.acy_live){a35_stop();pv.acy_live=0;}
     if(pv.agy_delegated && pv.bytes)explicit_bzero(pv.bytes,pv.length);
     if(pv.running && pv.sdk)pv_sdk_stop();
     if(pv.delegated.phase){explicit_bzero(&pv.delegated,sizeof pv.delegated);pv.sdk=1;}
     if(pv.oc.active){
+        if(pv.oc.scoped_stage){
+            if(pv.oc.live_confirmed)pv.oc.scoped_replay=1;
+            else b8f_forget_scope();
+            pv.oc.scoped_stage=B8F_IDLE;
+            pv.oc.scoped_get_complete=0;
+        }
         if(pv.oc.live){
             if(!pv.oc.live_confirmed)pv.oc.live_wire[0]=0;
             pv.oc.path_model[0]=0;
@@ -323,6 +346,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     }
     if(!error){
         install_selection(&next);
+        if(pv.oc.scoped_replay)b8f_forget_scope();
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
         if(!mode && !strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go") &&
             ml<sizeof pv.oc.launch) memcpy(pv.oc.launch,id,ml+1);
@@ -337,6 +361,8 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
     size_t limit = pv.oc.live && pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
+    if (pv.oc.scoped_stage == B8F_DISCOVERY) limit = 1024u * 1024u;
+    if (pv.oc.scoped_stage == B8F_PUBLIC) limit = GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
     (void)ctx;
     size_t amount=size*count,need=pv.length+amount;
@@ -345,13 +371,13 @@ static size_t receive(char *data,size_t size,size_t count,void *ctx){
     memcpy(pv.bytes+pv.length,data,amount);pv.length=need;return amount;
 }
 static int add_header(const char *s){struct curl_slist *list=curl_slist_append(pv.headers,s);if(!list)return -1;pv.headers=list;return 0;}
-static int http_start(const char *url,const char *body,uint64_t ms){
-    if(!url || !ms || ms>86400000)return -1;
+static int http_start_impl(const char *url,const char *body,uint64_t ms,int public_metadata){
+    if(!url || !ms || ms>86400000 || (public_metadata && (body || pv.headers || pv.easy || pv.multi)))return -1;
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
     const char *accept = !body ? "Accept: application/json" :
         pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI) ?
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
-    if((!pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
+    if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
         add_header(accept) ||
         (body && add_header("Content-Type: application/json")))return -1;
 #define SET(k,v) if(curl_easy_setopt(pv.easy,CURLOPT_##k,v)!=CURLE_OK)return -1
@@ -359,19 +385,28 @@ static int http_start(const char *url,const char *body,uint64_t ms){
     SET(FOLLOWLOCATION,0L);SET(PROTOCOLS_STR,"https,http");SET(SSL_VERIFYPEER,1L);SET(SSL_VERIFYHOST,2L);
     // Go's HTTPS client honors the operator's system trust bundle. Retain
     // peer + host verification; never interpret a workspace-relative CA path.
-    if (pv.delegated.phase && !strncmp(url,"https://",8)) {
+    if (!public_metadata && (pv.delegated.phase || pv.oc.scoped_stage) && !strncmp(url,"https://",8)) {
         const char *bundle = getenv("SSL_CERT_FILE");
         if (bundle && *bundle) {
             if (*bundle != '/') return -1;
             SET(CAINFO,bundle);
         }
     }
-    SET(USERAGENT,"term-llm/blood");SET(WRITEFUNCTION,receive);SET(CONNECTTIMEOUT_MS,10000L);SET(TIMEOUT_MS,(long)ms);
+    if(public_metadata){
+        SET(PATH_AS_IS,1L);SET(NETRC,(long)CURL_NETRC_IGNORED);
+    }else{
+        SET(USERAGENT,"term-llm/blood");
+    }
+    SET(WRITEFUNCTION,receive);SET(CONNECTTIMEOUT_MS,10000L);SET(TIMEOUT_MS,(long)ms);
     if(body){SET(POSTFIELDSIZE_LARGE,(curl_off_t)strlen(body));SET(COPYPOSTFIELDS,body);}
 #undef SET
     pv.multi=curl_multi_init();if(!pv.multi || curl_multi_add_handle(pv.multi,pv.easy)!=CURLM_OK)return -1;
     return 0;
 }
+static int http_start(const char *url,const char *body,uint64_t ms){
+    return http_start_impl(url,body,ms,0);
+}
+#include "b8f_public.inc"
 static int sdk_start(json_t *body,const char *model,int listing,uint64_t ms){
     json_t *packet=json_pack("{s:s,s:s,s:s,s:O,s:b,s:O}","Kind",pv.spec->name,"Name",pv.name,"Model",model,"Snapshot",pv.snapshot,"List",listing,"Body",body?body:json_null());
     if(packet && !strcmp(pv.spec->name,"agy-bin") && !strcmp(pv.name,"agy-bin") &&
@@ -425,6 +460,9 @@ uint64_t pv_step(uint64_t keyboard){
     if(!msg || msg->msg!=CURLMSG_DONE)return 0;
     if(msg->data.result==CURLE_OPERATION_TIMEDOUT)return 1;
     if(msg->data.result!=CURLE_OK || curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK || status<100)return 0;
+    if(status==200 && (pv.oc.scoped_stage==B8F_DISCOVERY ||
+       pv.oc.scoped_stage==B8F_AVAILABILITY || pv.oc.scoped_stage==B8F_PUBLIC))
+        pv.oc.scoped_get_complete=1;
     return (uint64_t)status;
 }
 uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
@@ -615,7 +653,8 @@ static int oc_transfer(int discovery, const char *body) {
     uint64_t now = oc_ms();
     if (!now || now >= pv.oc.deadline) return 0;
     uint64_t ms = pv.oc.deadline - now;
-    char url[2700], session[96], *direct = NULL;
+    const int b8f = pv.oc.scoped_stage != B8F_IDLE;
+    char url[3500], session[96], *direct = NULL;
     const int gemini = body && pv.oc.protocol == OC_GEMINI;
     const int messages = body && pv.oc.protocol == OC_MESSAGES;
     const int responses = body && pv.oc.protocol == OC_RESPONSES;
@@ -623,9 +662,14 @@ static int oc_transfer(int discovery, const char *body) {
     if (pv.oc.delegated) {
         const char *path = discovery ? "/_proxy/client/v2/providers" : !body ? "/models" :
                            messages ? "/messages/v1/messages" : responses ? "/responses" : "/chat/completions";
-        char google_path[400];
+        char google_path[830];
         if (gemini) {
-            snprintf(google_path, sizeof google_path, "/gemini/models/%s:streamGenerateContent?alt=sse", pv.oc.path_model);
+            char *escaped = b8f ? pv_oc_escape_model(pv.oc.path_model) : NULL;
+            if (b8f && !escaped) return 0;
+            int size = snprintf(google_path, sizeof google_path, "/gemini/models/%s:streamGenerateContent?alt=sse",
+                                b8f ? escaped : pv.oc.path_model);
+            curl_free(escaped);
+            if (size < 0 || (size_t)size >= sizeof google_path) return 0;
             path = google_path;
         }
         if (snprintf(url, sizeof url, "%s%s%s", pv.oc.root, discovery ? "" : pv.oc.mount, path) >= (int)sizeof url) return 0;
@@ -638,7 +682,11 @@ static int oc_transfer(int discovery, const char *body) {
             rc = add_header(auth);
         }
         explicit_bzero(auth, sizeof auth);
-        if (rc || add_header("X-Term-LLM-Proxy-App: term-llm-blood")) return 0;
+        if (rc) return 0;
+        if (b8f && discovery) {
+            if (add_header("X-Term-LLM-Proxy-Capabilities: classification, classification-default, "
+                           "classification-names, embedding-names, embedding-default, stall-guard, mcp")) return 0;
+        } else if (add_header(b8f ? "X-Term-LLM-Proxy-App: term-llm" : "X-Term-LLM-Proxy-App: term-llm-blood")) return 0;
     } else {
         PvSpec chat = *pv.spec;
         chat.wire = wire;
@@ -674,6 +722,7 @@ uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, s
     if (!len && choose(path, n, "opencode-go")) return 0;
     if (!pv.spec || strcmp(pv.name, "opencode-go")) return 0;
     if (strcmp(pv.spec->name, "opencode-go")) return 3;
+    if (pv.oc.scoped_replay) b8f_forget_scope();
     pv.oc.live_wire[0] = 0;
     if (len) {
         char id[257];
@@ -708,6 +757,16 @@ uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, s
 // Deliver bounded successful GET responses only. Never return HTTP errors.
 uint64_t term_oc_read(uint8_t *out, size_t cap) {
     long code = 0;
+    enum B8fStage next = B8F_IDLE;
+    if (pv.oc.scoped_stage) {
+        if (!pv.oc.scoped_get_complete) return 0;
+        switch (pv.oc.scoped_stage) {
+        case B8F_DISCOVERY: next = B8F_MOUNT; break;
+        case B8F_AVAILABILITY: next = B8F_PUBLIC_READY; break;
+        case B8F_PUBLIC: next = B8F_SELECT; break;
+        default: return 0;
+        }
+    }
     if (!pv.oc.active || !pv.running ||
         (pv.oc.phase != OC_DISCOVERY_PHASE && pv.oc.phase != OC_CATALOG_PHASE) || !pv.easy ||
         curl_easy_getinfo(pv.easy, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK || code != 200 ||
@@ -721,13 +780,17 @@ uint64_t term_oc_read(uint8_t *out, size_t cap) {
     pv.capacity = pv.length = 0;
     pv.running = 0;
     pv.oc.phase = 0;
+    pv.oc.scoped_stage = next;
+    pv.oc.scoped_get_complete = 0;
     return size;
 }
 #include "b8d_transport.inc"
+#include "b8f_transport.inc"
 
 uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, size_t len) {
     if (!pv.oc.active || pv.oc.phase || pv.running || (pv.oc.listing != (len == 0)) || len > GPT_LIMIT)
         return 0;
+    if (pv.oc.scoped_stage && (pv.oc.scoped_stage != B8F_READY || n || !len)) return 0;
     if (n) {
         if (!pv.oc.delegated || *pv.oc.mount || n >= sizeof pv.oc.mount || mount[0] != '/' ||
             memchr(mount, 0, n))
@@ -760,9 +823,11 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
         free(wire);
         return 0;
     }
+    if (pv.oc.scoped_stage) pv.oc.scoped_stage = B8F_POST;
     int ok = oc_transfer(0, wire);
     free(wire);
     if (ok && pv.oc.live) strcpy(pv.oc.live_wire, pv.oc.path_model);
+    if (!ok && pv.oc.scoped_stage) pv_cancel();
     return ok;
 }
 

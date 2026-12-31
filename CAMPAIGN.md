@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Databases](B8b.md), [Zen](B8c.md) and [three direct OpenCode families](B8e.md) verified; SDK still required |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database migrations](B8b.md), [Zen](B8c.md), direct and [delegated OpenCode](B8f.md) verified for documented configurations; SDK still required |
 
 ## Acceptance
 
@@ -167,3 +167,11 @@ On the same isolated custom base, Go and the new CLI issued a model lookup follo
 The standalone controls exercised signed Gemini tool replies, edit approval, Web turns and cancellation without a retry. The three direct families now pass; four delegated examples still required the provider adapter at this checkpoint.
 
 Final verification: 1,364 native tests, 1,042 executable scripts, Go controls and independent review passed.
+
+## B8f · Route delegated OpenCode models by their live catalog
+
+Go and the standalone CLI completed eight delegated cases, including all four protocols under the same new model ID. B8e alone made no HTTP requests in those cases. Separate loopback origins verified that the public catalog supplies metadata only. A fresh randomized ID also completed an approved file-read round trip on each protocol.
+
+Four historical tests exposed discovery traffic on near-misses of pinned IDs. Unrecognized variants in those 21 families now stay on the previous SDK path before native I/O. All 42 boundary cases and a distinct-family positive control passed. The original three direct and four delegated plain probes now all complete. Effort suffixes for new delegated IDs still require the SDK here.
+
+Final verification: 1,369 native tests, 1,045 executable scripts, Go controls and independent review passed.

@@ -124,6 +124,21 @@ static char *escape_model(const char *model)
     return curl_easy_escape(NULL, model, (int)strlen(model));
 }
 
+char *pv_oc_escape_model(const char *model)
+{
+    char *encoded = escape_model(model);
+    if (!encoded) return NULL;
+    // Match Go's PathEscape for accepted selector characters: slashes stay
+    // encoded but a colon is literal in a path segment.
+    char *dst = encoded;
+    for (const char *src = encoded; *src;) {
+        if (!strncmp(src, "%3A", 3)) { *dst++ = ':'; src += 3; }
+        else *dst++ = *src++;
+    }
+    *dst = '\0';
+    return encoded;
+}
+
 char *pv_endpoint(const PvSpec *spec, json_t *entry, const char *model, int listing)
 {
     if (!spec || !spec->wire) return NULL;
@@ -178,18 +193,8 @@ char *pv_endpoint(const PvSpec *spec, json_t *entry, const char *model, int list
         suffix = !strcmp(spec->name, "opencode-go") &&
                  (root_len < 3 || strncmp(url + root_len - 3, "/v1", 3)) ? "/v1/messages" : "/messages";
     } else if (gemini) {
-        encoded = escape_model(model);
+        encoded = !strcmp(spec->name, "opencode-go") ? pv_oc_escape_model(model) : escape_model(model);
         if (!encoded) return NULL;
-        if (!strcmp(spec->name, "opencode-go")) {
-            // Match Go's url.PathEscape for accepted selector characters:
-            // slashes stay encoded but a colon is literal in a path segment.
-            char *dst = encoded;
-            for (const char *src = encoded; *src;) {
-                if (!strncmp(src, "%3A", 3)) { *dst++ = ':'; src += 3; }
-                else *dst++ = *src++;
-            }
-            *dst = '\0';
-        }
         prefix = "/models/";
         escaped = encoded;
         suffix = ":streamGenerateContent?alt=sse";
