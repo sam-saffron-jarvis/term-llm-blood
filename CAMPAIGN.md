@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [108 database starts](B8b.md), [Zen](B8c.md) and [custom OpenCode chat](B8d.md) verified; SDK still required |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Databases](B8b.md), [Zen](B8c.md) and [three direct OpenCode families](B8e.md) verified; SDK still required |
 
 ## Acceptance
 
@@ -159,3 +159,11 @@ Pinned Go and the isolated Blood CLI both sent `GET /v1/models` and then `POST /
 A tool follow-up reuses its resolved binding. Web Responses keep startup configuration but reset transfer state at each turn. Direct unpinned Gemini, Muse Spark and four delegated protocol probes still needed the SDK at this checkpoint.
 
 Final verification: 1,362 native tests, 1,038 executable scripts, Go controls and independent review passed.
+
+## B8e · Route new Muse Spark and Gemini models
+
+On the same isolated custom base, Go and the new CLI issued a model lookup followed by the correct protocol-specific requests. Muse Spark completed two Responses submissions around a real approved file read; Gemini streamed an answer using its model-specific endpoint. B8d without the SDK stopped before I/O in both cases.
+
+The standalone controls exercised signed Gemini tool replies, edit approval, Web turns and cancellation without a retry. The three direct families now pass; four delegated examples still required the provider adapter at this checkpoint.
+
+Final verification: 1,364 native tests, 1,042 executable scripts, Go controls and independent review passed.

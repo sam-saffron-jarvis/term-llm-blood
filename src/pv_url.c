@@ -180,6 +180,16 @@ char *pv_endpoint(const PvSpec *spec, json_t *entry, const char *model, int list
     } else if (gemini) {
         encoded = escape_model(model);
         if (!encoded) return NULL;
+        if (!strcmp(spec->name, "opencode-go")) {
+            // Match Go's url.PathEscape for accepted selector characters:
+            // slashes stay encoded but a colon is literal in a path segment.
+            char *dst = encoded;
+            for (const char *src = encoded; *src;) {
+                if (!strncmp(src, "%3A", 3)) { *dst++ = ':'; src += 3; }
+                else *dst++ = *src++;
+            }
+            *dst = '\0';
+        }
         prefix = "/models/";
         escaped = encoded;
         suffix = ":streamGenerateContent?alt=sse";

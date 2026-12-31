@@ -26,7 +26,7 @@ static struct ProviderState {
     int sdk, running, agy_delegated, acy_tools, acy_live, rebind;
     struct {
         char root[2048], mount[514], token[8192], session[64];
-        int prepared, delegated, active, listing, phase, adaptive, live_chat, live_confirmed;
+        int prepared, delegated, active, listing, phase, adaptive, live, live_confirmed;
         enum OcProtocol protocol;
         char path_model[257], selection[257];
         char launch[257], live_wire[257];
@@ -70,8 +70,11 @@ void pv_cancel(void) {
     if(pv.running && pv.sdk)pv_sdk_stop();
     if(pv.delegated.phase){explicit_bzero(&pv.delegated,sizeof pv.delegated);pv.sdk=1;}
     if(pv.oc.active){
-        if(pv.oc.live_chat && !pv.oc.live_confirmed)pv.oc.live_wire[0]=0;
-        pv.oc.phase=0;pv.oc.active=0;pv.oc.live_chat=0;pv.oc.live_confirmed=0;pv.sdk=1;
+        if(pv.oc.live){
+            if(!pv.oc.live_confirmed)pv.oc.live_wire[0]=0;
+            pv.oc.path_model[0]=0;
+        }
+        pv.oc.phase=0;pv.oc.active=0;pv.oc.live=0;pv.oc.live_confirmed=0;pv.sdk=1;
     }
     close_http();free(pv.bytes);pv.bytes=NULL;pv.capacity=pv.length=0;
     pv.sdk_bytes=NULL;pv.sdk_length=0;pv.running=0;
@@ -333,7 +336,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
 #define B8D_CATALOG_LIMIT (4u * 1024u * 1024u)
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
-    size_t limit = pv.oc.live_chat && pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
+    size_t limit = pv.oc.live && pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
     (void)ctx;
     size_t amount=size*count,need=pv.length+amount;
@@ -345,8 +348,11 @@ static int add_header(const char *s){struct curl_slist *list=curl_slist_append(p
 static int http_start(const char *url,const char *body,uint64_t ms){
     if(!url || !ms || ms>86400000)return -1;
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
+    const char *accept = !body ? "Accept: application/json" :
+        pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI) ?
+        "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
     if((!pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
-        add_header(body?"Accept: text/event-stream, application/json":"Accept: application/json") ||
+        add_header(accept) ||
         (body && add_header("Content-Type: application/json")))return -1;
 #define SET(k,v) if(curl_easy_setopt(pv.easy,CURLOPT_##k,v)!=CURLE_OK)return -1
     SET(URL,url);SET(HTTPHEADER,pv.headers);SET(PROXY,"");SET(NOSIGNAL,1L);
@@ -434,7 +440,7 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     const char *data=pv.sdk?pv.sdk_bytes:pv.bytes;size_t n=pv.sdk?pv.sdk_length:pv.length;
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
-    if(pv.oc.live_chat && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
+    if(pv.oc.live && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
         pv.oc.live_confirmed=1;
     return result;
 }
@@ -638,7 +644,7 @@ static int oc_transfer(int discovery, const char *body) {
         chat.wire = wire;
         if (discovery || pv_headers(&chat, pv.entry, pv.name, &pv.headers)) return 0;
         direct = pv_endpoint(&chat, pv.entry, pv.oc.path_model,
-                             pv.oc.listing || (pv.oc.live_chat && !body));
+                             pv.oc.listing || (pv.oc.live && !body));
         if (!direct) return 0;
     }
     snprintf(session, sizeof session, "x-opencode-session: %s", pv.oc.session);
@@ -733,15 +739,16 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
         pv.oc.mount[n] = 0;
     }
     if (pv.oc.delegated && !*pv.oc.mount) return 0;
-    char accepted[sizeof pv.oc.live_wire] = "";
-    if (pv.oc.live_chat) {
-        json_t *doc = json_loadb((const char *)body, len, JSON_REJECT_DUPLICATES, NULL);
-        const char *model = field(doc, "model");
-        size_t ml = strlen(model);
-        int allowed = term_b8d_oc_allowed((const uint8_t *)model, ml);
-        if (allowed) memcpy(accepted, model, ml + 1);
-        json_decref(doc);
-        if (!allowed) return 0;
+    if (pv.oc.live) {
+        // Gemini carries the model in the URL, not in its JSON body. For
+        // the other wires the body must agree with the exact bound ID.
+        if (!*pv.oc.path_model || !pv_allowed(pv.entry, pv.oc.path_model)) return 0;
+        if (pv.oc.protocol != OC_GEMINI) {
+            json_t *doc = json_loadb((const char *)body, len, JSON_REJECT_DUPLICATES, NULL);
+            int same = !strcmp(field(doc, "model"), pv.oc.path_model);
+            json_decref(doc);
+            if (!same) return 0;
+        }
     }
     char *wire = NULL;
     if (len) {
@@ -755,7 +762,7 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
     }
     int ok = oc_transfer(0, wire);
     free(wire);
-    if (ok && pv.oc.live_chat) strcpy(pv.oc.live_wire, accepted);
+    if (ok && pv.oc.live) strcpy(pv.oc.live_wire, pv.oc.path_model);
     return ok;
 }
 

@@ -4,44 +4,52 @@ namespace harness
 // native binder to prove this is the configured direct custom OpenCode Go
 // base and to authorize the selected ID. Neither gate receives the prompt.
 priv fn b8d_begin(mut stream: AskStream, body: str, selected: str, ms: u64) -> Result<bool,str> needs { ImageNative } {
-    if !b8d_candidate(selected) { return .Ok(false) }
+    let protocol = b8d_live_protocol(std.text.lower(selected))
+    if !b8d_candidate(selected,protocol) { return .Ok(false) }
     let state = ImageNative.b8d_oc_catalog(std.bytes.of_str(selected),ms)
     if state == 3 { return .Ok(false) }
     // Tool rounds reuse only a successful decision for this exact bound
     // selector: 1 = literal, 4 = split. Recheck policy before every POST.
     if state == 1 || state == 4 {
-        return b8d_send(mut stream,body,b8d_target(selected,state == 1)?)
+        return b8d_send(mut stream,body,b8d_target(selected,state == 1,protocol)?,protocol)
     }
     if state != 2 { return .Err("cannot open direct OpenCode Go catalog; check provider configuration and model policy") }
     stream.b8d_pending = body.clone()
     .Ok(true)
 }
 
-// Advance a single bound request from /models to Chat Completions. The
+// Advance a single bound request from /models to the selected stream. The
 // caller's normal step loop owns cancellation, rendering, and stream events.
 // Once discovery is attempted an error is terminal; never retry via the SDK.
 priv fn b8d_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs { ImageNative } {
     if status == 3 || status == 4 { return .Ok(false) }
     let doc = oc_document(status,4194304)?
     let selected = oc_request_model(stream.b8d_pending)?
-    let target = b8d_resolve(selected,doc)?
+    let protocol = b8d_live_protocol(std.text.lower(selected))
+    let target = b8d_resolve(selected,doc,protocol)?
     let body = std.mem.replace<str>(mut stream.b8d_pending, "")
-    let _ = b8d_send(mut stream,body,target)?
+    let _ = b8d_send(mut stream,body,target,protocol)?
     .Ok(false)
 }
 
-priv fn b8d_send(mut stream: AskStream, body: str, target: OcTarget) -> Result<bool,str> needs { ImageNative } {
+priv fn b8d_send(mut stream: AskStream, body: str, target: OcTarget, protocol: u64) -> Result<bool,str> needs { ImageNative } {
     // Provider and built-in agent allowlists are independent. Neither a
     // catalog miss nor a tool continuation may bypass the latter by splitting.
     if !stream.builtin_models.is_empty() {
         let role = AgentProfile { source: "builtin", allowed_models: stream.builtin_models.clone() }
         let _ = builtin_model_check(role,"opencode-go",target.model)?
     }
-    if ImageNative.b8d_oc_allowed(std.bytes.of_str(target.model)) != 1 {
+    if ImageNative.b8d_oc_allowed(std.bytes.of_str(target.model),protocol) != 1 {
         return .Err("OpenCode Go wire model not permitted by allowed_models")
     }
-    let wire = oc_wire(body,target)?
+    let wire = match protocol {
+        0 => oc_wire(body,target)?,
+        1 => ocr_wire(body,target)?,
+        3 => ocg_wire(body,target)?,
+        _ => return .Err("unsupported OpenCode Go live protocol"),
+    }
     let _ = oc_submit("",wire)?
-    stream.oc_native = true
+    // Only Chat replays assistant reasoning as reasoning_content.
+    stream.oc_native = protocol == 0
     .Ok(true)
 }

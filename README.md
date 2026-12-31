@@ -66,6 +66,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 
 - **[Run direct Zen requests without the provider adapter](B8c.md)** — Stream answers, list non-free model IDs and complete approved tool calls on supported direct configurations.
 - **[Resolve new OpenCode Go chat models on custom endpoints](B8d.md)** — Look up ordinary model IDs on an explicit direct base before starting Chat Completions.
+- **[Route new Muse Spark and Gemini models](B8e.md)** — Use Responses or Gemini streaming for unpinned models on a direct OpenCode Go custom base.
 
 ## Where to look
 
