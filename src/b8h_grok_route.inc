@@ -8,10 +8,7 @@ int b8h_grok_config(json_t *root, json_t *entry, const char *model) {
         "base_url", "api_key", "credentials", "headers", NULL
     };
     if (!keys_are(entry,keys) || header_policy(entry) || !scalar_models(entry) || !strcmp(model,"fast")) return 0;
-    json_t *proxy = json_object_get(root,"proxy"), *providers = json_object_get(root,"providers");
-    if (!proxy || *field(proxy,"tag") || ref_kind(field(proxy,"token"),1) ||
-        selections(json_object_get(proxy,"providers"),providers,0) ||
-        selections(json_object_get(proxy,"direct"),providers,1)) return 0;
+    if (!b8n_scoped_proxy_config(root)) return 0;
     const char *configured = field(entry,"model"), *fast = field(entry,"fast_model");
     // The launch selector replaces the default for this binding, just as Go
     // applies its provider/model overrides before constructing the provider.

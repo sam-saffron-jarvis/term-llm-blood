@@ -720,6 +720,18 @@ int pv_d33_mode(json_t *root, const char *name) {
     return 1;
 }
 
+// Scoped inference uses the literal caller token path it already supported.
+// pv_yaml drops scalar styles; defer ambiguous tag spellings to Go rather
+// than risk attributing a request to a different label (e.g. true -> "1").
+static int b8n_scoped_proxy_config(json_t *root) {
+    json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
+    const char *tag = field(proxy, "tag");
+    return proxy && tag && !(*tag && scalar_type_ambiguous(tag)) &&
+           !ref_kind(field(proxy, "token"), 1) &&
+           !selections(json_object_get(proxy, "providers"), providers, 0) &&
+           !selections(json_object_get(proxy, "direct"), providers, 1);
+}
+
 #include "b8h_grok_route.inc"
 
 // Startup-only Copilot inference, after choose() and before discovery. Leave
@@ -732,10 +744,7 @@ int b8i_copilot_config(json_t *root, json_t *entry, const char *model) {
     };
     if (!keys_are(entry, keys) || header_policy(entry) || !strcmp(model, "fast") ||
         ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0)) return 0;
-    json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
-    if (!proxy || *field(proxy, "tag") || ref_kind(field(proxy, "token"), 1) ||
-        selections(json_object_get(proxy, "providers"), providers, 0) ||
-        selections(json_object_get(proxy, "direct"), providers, 1)) return 0;
+    if (!b8n_scoped_proxy_config(root)) return 0;
     const char *fast = field(entry, "fast_model");
     if (!fast || (*fast && !pv_valid_model(fast))) return 0;
     json_t *models = json_object_get(entry, "models"), *item;
