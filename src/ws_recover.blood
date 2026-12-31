@@ -1,16 +1,16 @@
 namespace harness
 
-priv fn ws_state_sid(path: str) -> str {
+priv fn ws_state_sid(path: str, suffix: str = "/state") -> str {
     if !path.starts_with("/v1/sessions/") { return "" }
     let rest = path[13..]
     let cut = rest.find("/") ?? return ""
-    if cut == 0 || rest[cut..] != "/state" { return "" }
+    if cut == 0 || rest[cut..] != suffix { return "" }
     rest[0..cut].clone()
 }
 
 priv fn ws_recovery_route(path: str) -> bool {
     // Include unknown response suffixes so they always produce the same 404.
-    path.starts_with("/v1/responses/") || !ws_state_sid(path).is_empty()
+    path.starts_with("/v1/responses/") || !ws_state_sid(path).is_empty() || !ws_state_sid(path,"/approval").is_empty()
 }
 
 priv fn ws_after(query: str) -> Option<u64> {
@@ -72,7 +72,7 @@ priv fn ws_snapshot(run: WsRun) -> str {
     let created = started / 1000
     let latest = run.latest
     let floor = run.floor
-    let messages = if run.text.is_empty() { "[]" } else {
+    let messages = if !run.tools.is_empty() { b6a_checkpoint_messages(run) } else if run.text.is_empty() { "[]" } else {
         let item = std.json.encode("msg_${run.slot.response}")
         let content = std.json.encode(run.text)
         let status = std.json.encode(run.status)
@@ -80,7 +80,7 @@ priv fn ws_snapshot(run: WsRun) -> str {
     }
     let body = "{\"id\":$rid,\"object\":\"response\",\"session_id\":${std.json.encode(run.slot.id)},\"provider\":${std.json.encode(run.provider)},\"model\":${std.json.encode(run.model)}"
     body.push(",\"created\":$created,\"started_at\":$started,\"previous_response_id\":${std.json.encode(run.previous)},\"client_message_id\":${std.json.encode(run.slot.client)}")
-    body.push(",\"status\":${std.json.encode(run.status)},\"last_sequence_number\":$latest,\"run_epoch\":1,\"recovery\":{\"sequence_number\":$latest,\"min_replay_after\":$floor,\"messages\":$messages}}")
+    body.push(",\"status\":${std.json.encode(run.status)},\"last_sequence_number\":$latest,\"run_epoch\":1,\"recovery\":{\"sequence_number\":$latest,\"min_replay_after\":$floor,\"messages\":$messages${b6a_interactions(run,true)}}}")
     body
 }
 
@@ -191,9 +191,18 @@ priv fn ws_recover(req: WebRequest, handle: u64, mut runs: WsRuns) needs { Image
     // During inference, the transport also queues the client's exact startup
     // GETs. Use the same read handlers and provider identity as idle dispatch.
     if req.method == "GET" {
+        if runs.active is .Some(run) {
+            if !run.agent.is_empty() && !ws_recovery_route(req.path) {
+                let data = if req.path == "/v1/health" { r#"{"status":"ok"}"# } else if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" {
+                    ws_query(req,runs.active)
+                } else { b6a_web_read(req.path,run.provider,run.model,run.agent,true) }
+                if data.is_empty() { ws_recover_missing(handle) } else { ws_recover_reply(handle,200,"",data) }
+                return
+            }
+        }
         if req.path == "/v1/capabilities" || req.path == "/v1/providers" {
             if runs.active is .Some(run) {
-                ws_recover_reply(handle, 200, "", web_read(req.path,run.provider,run.model))
+                ws_recover_reply(handle, 200, "", b6a_web_read(req.path,run.provider,run.model,run.agent,!run.agent.is_empty()))
             } else { ws_recover_missing(handle) }
             return
         }
@@ -203,6 +212,8 @@ priv fn ws_recover(req: WebRequest, handle: u64, mut runs: WsRuns) needs { Image
             return
         }
     }
+    let decision = ws_state_sid(req.path,"/approval")
+    if !decision.is_empty() { b6a_decide(req,handle,decision,mut runs); return }
     let sid = ws_state_sid(req.path)
     if !sid.is_empty() {
         if !req.sid.is_empty() && req.sid != sid { ws_recover_missing(handle); return }

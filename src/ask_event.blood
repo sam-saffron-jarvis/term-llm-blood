@@ -44,7 +44,7 @@ pub fn ask_event(mut stream: AskStream, data: str) -> Result<bool,str> {
     ask_event_mode(mut stream, data, .General)
 }
 
-priv enum AskEventMode { General, ApiText, WebText, }
+priv enum AskEventMode { General, ApiText, WebText, WebAgent, }
 
 priv fn ask_event_mode(mut stream: AskStream, data: str, mode: AskEventMode) -> Result<bool,str> {
     let trimmed = data.trim()
@@ -60,7 +60,8 @@ priv fn ask_event_mode(mut stream: AskStream, data: str, mode: AskEventMode) -> 
 }
 
 priv fn ask_event_decode(mut stream: AskStream, data: str, mode: AskEventMode) -> Result<bool,str> fails { std.json.Bad } {
-    let text_only = !(mode is .General)
+    let agent = mode is .WebAgent
+    let text_only = !(mode is .General) && !agent
     let docs = std.json.Cursor.new(data)
     let .Some(root) = docs.next_doc()? else { return .Err("empty ask stream event") }
     if !docs.at_end() || root.kind()? != .Object {
@@ -88,15 +89,18 @@ priv fn ask_event_decode(mut stream: AskStream, data: str, mode: AskEventMode) -
                 return .Err("expected one choice in ask stream event")
             }
             reason = choice.str_or("finish_reason", "")?
-            if text_only && !reason.is_empty() && reason != "stop" { return .Err(WA_UPSTREAM_ERROR) }
+            if (text_only || agent) && !reason.is_empty() && reason != "stop" && !(agent && reason == "tool_calls") {
+                return .Err(WA_UPSTREAM_ERROR)
+            }
             if (choice.opt_field("delta")?) is .Some(delta) {
-                if text_only && !wa_text_delta(delta, mode is .WebText)? { return .Err(WA_UPSTREAM_ERROR) }
+                if (text_only || agent) && !wa_text_delta(delta, !(mode is .ApiText))? { return .Err(WA_UPSTREAM_ERROR) }
                 let role = delta.str_or("role", "")?
                 if !role.is_empty() && role != "assistant" {
                     return .Err("expected an assistant ask stream delta")
                 }
                 content = ask_content(delta)?
                 refusal = delta.str_or("refusal", "")?
+                if agent && !refusal.is_empty() { return .Err(WA_UPSTREAM_ERROR) }
                 reasoning = delta.str_or("reasoning", "")?
                 if reasoning.is_empty() { reasoning = delta.str_or("reasoning_content", "")? }
                 let parsed_calls = ask_calls(delta, mut calls)

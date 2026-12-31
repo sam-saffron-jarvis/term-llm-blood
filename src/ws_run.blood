@@ -54,7 +54,7 @@ priv fn ws_record_delta(mut runs: WsRuns, text: str) -> bool needs { ImageNative
     let written = run.text.len()
     let ok = !run.cancelled_requested && text.len() <= 262144 && text.len() >= written
     if ok && text.len() > written {
-        let frame = web_delta(run.slot.response,ws_seq(run),text[written..])
+        let frame = if run.agent.is_empty() { web_delta(run.slot.response,ws_seq(run),text[written..]) } else { b6a_segment_delta(run,text[written..]) }
         run.text = text.clone()
         ws_publish(mut run,frame)
     }
@@ -96,11 +96,12 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
     .Ok(reply.content.clone())
 }
 
-priv fn ws_commit(mut chat: WebChat, input: WebInput, slot: WebSlot, answer: str, mut out: AskOutput) -> bool
+priv fn ws_commit(mut chat: WebChat, input: WebInput, slot: WebSlot, result: B6ATurnResult, mut out: AskOutput) -> bool
 needs { ImageNative, std.sys.Clock } {
     if chat.id.is_empty() { chat.id = slot.id.clone(); chat.number = slot.number; chat.created = slot.at }
     chat.updated = slot.at
-    chat.turns.push(WebTurn { user: input.text.clone(), answer: answer.clone(), client: slot.client.clone(), response: slot.response.clone(), at: slot.at })
+    let rounds = b6a_history_retain(result.rounds.view_of())
+    chat.turns.push(WebTurn { user: input.text.clone(), answer: result.answer.clone(), rounds: move rounds, client: slot.client.clone(), response: slot.response.clone(), at: slot.at })
     let history = std.json.encode(chat)
     let summary = std.json.encode(ws_meta(chat))
     let payload = if history.len() <= 4000000 { "{\"chat\":$history,\"summary\":$summary}" } else { "" }
@@ -109,9 +110,17 @@ needs { ImageNative, std.sys.Clock } {
     ws_storage(4,payload,32) == "{}"
 }
 
-priv fn ws_settle(mut runs: WsRuns, committed: bool, now: u64) needs { ImageNative } {
+priv fn ws_settle(mut runs: WsRuns, committed: bool, now: u64) needs { ImageNative, std.sys.Clock } {
     let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
     let .Some(run) = move active else { return }
+    if run.pending.is_some() { b6a_resolve(mut run,"cancelled") }
+    if !run.tools.is_empty() {
+        let last = run.tools.len() - 1
+        if run.tools[last].status == "running" {
+            let id = run.tools[last].id.clone()
+            let _ = b6a_record_end(mut run,id,false)
+        }
+    }
     let seq = ws_seq(run)
     let frame = if run.cancelled_requested {
         run.status = "cancelled"
@@ -131,11 +140,12 @@ priv fn ws_settle(mut runs: WsRuns, committed: bool, now: u64) needs { ImageNati
     ws_terminal(mut runs,now)
 }
 
-priv fn ws_post(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, mut runs: WsRuns)
-needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+priv fn ws_post(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<B6AProfile>, mut runs: WsRuns)
+needs { McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     ws_prune(mut runs,std.sys.Clock.now())
     if runs.active.is_some() { ws_error(409,"Response already running"); return }
     let .Ok(input) = web_input(req.body) else { ws_error(400,"Expected one user text message and stream:true"); return }
+    if !b6a_profile_request(profile,input.agent) { ws_error(400,"Agent is fixed at startup"); return }
     if (!input.provider.is_empty() && input.provider != name) || (!input.model.is_empty() && input.model != model) {
         ws_error(400,"Provider and model are fixed at startup"); return
     }
@@ -145,10 +155,24 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
         let .Some(prior) = ws_load(req.sid) else { ws_error(404,"Session not found"); return }
         move prior
     }
+    let workspace = if profile is .Some(p) { p.tools.workspace.clone() } else { "" }
+    if chat.id.is_empty() {
+        if profile is .Some(p) {
+            chat.agent = p.key.clone()
+            chat.root = p.root.clone()
+            chat.workspace = workspace.clone()
+        }
+    }
+    if !b6a_profile_binding(profile,chat.agent,chat.root) || workspace != chat.workspace {
+        ws_error(409,"Session belongs to another agent or workspace"); return
+    }
     if chat.model != model || chat.provider != name || (!input.previous.is_empty() && input.previous != ws_meta(chat).last) {
         ws_error(409,"Stale session or changed provider; reload or start a new chat"); return
     }
-    let .Ok(body) = web_provider_request(chat,input.text) else { ws_error(400,"Invalid message history"); return }
+    let body = if profile.is_some() { "" } else {
+        let .Ok(value) = web_provider_request(chat,input.text) else { ws_error(400,"Invalid message history"); return }
+        move value
+    }
     if body.len() > 1048576 || chat.turns.len() >= 256 { ws_error(413,"Conversation limit reached; start a new chat"); return }
     let ctl = std.bytes.Bytes.zeroed(1)
     let handle = ImageNative.web_run_ctl(1,mut ctl.slice_mut(0,1))
@@ -168,14 +192,25 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
     // A disconnect observed after start only removes this subscriber.
     if ImageNative.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
     let run = ws_begin(slot,name,model,input.previous)
+    run.agent = chat.agent.clone()
+    run.root = chat.root.clone()
+    run.workspace = chat.workspace.clone()
     run.fresh_session = chat.id.is_empty()
     run.listeners.push(WsListener { handle, after: 0 })
     ws_publish(mut run,web_created(slot.response,model))
     runs.active = .Some(move run)
     let ledger = std.mem.replace<WsRuns>(mut runs,WsRuns {})
     let out = AskOutput { flags: AskFlags {}, start: std.sys.Clock.now(), timeout: WS_TIMEOUT_NS, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
-    let committed = match ws_transfer(cfg,path,chat,body,mut out) {
-        .Ok(answer) => ws_commit(mut chat,input,slot,answer,mut out),
+    let transfer: Result<B6ATurnResult,str> = if profile is .Some(p) {
+        b6a_transfer(p,chat,input,mut out)
+    } else {
+        match ws_transfer(cfg,path,chat,body,mut out) {
+            .Ok(answer) => .Ok(B6ATurnResult { answer: move answer }),
+            .Err(e) => .Err(move e),
+        }
+    }
+    let committed = match move transfer {
+        .Ok(result) => ws_commit(mut chat,input,slot,result,mut out),
         .Err(_) => { let _ = ws_tick(mut out); false },
     }
     let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)

@@ -11,7 +11,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Verified in-session](B3.md) |
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles](B4a.md) and [Code Mode](B4b.md) verified for documented tools |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
-| B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | Queued |
+| B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Installed agent and browser approvals](B6a.md) verified; uploads and children next |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
 | B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | Queued |
 
@@ -87,3 +87,11 @@ The crash test interrupted the CLI after an approved edit reached disk but befor
 Go and B5b both excluded a write pair from the next request after undo, restored it after redo and retained the earlier read. B5a did not recognize the commands. A fork kept the source conversation intact. This is bounded historical evidence, not restoration of running processes, and undo cannot cross a compacted boundary. See [B5b](B5b.md).
 
 Final verification: 1,311 native tests, 998 executable scripts, Go controls and independent re-review passed.
+
+## B6a · Approve a file read in the existing Web UI
+
+Real Chromium kept the same pending decision across a reload. Allow once opened the requested file exactly once, the streamed follow-up carried the evidence and the answer displayed its fresh value. A later prompt in the same session used that history without repeating the read. Denial did not open the target. Authenticated cancellation also worked, but while the decision is open the existing browser modal blocks Stop; Deny rejects the tool and continues the response.
+
+The HTTP comparison used the same repository task with an interrupted stream. Go approved workspace access for the session, B6a approved a single call, and B5b rejected the named-agent web request while its plain text control worked. This is an opt-in, loopback, read-only workflow. See [B6a](B6a.md) for exact prerequisites and limits.
+
+Final verification: 1,323 native tests, 1,001 executable scripts, Go controls and independent re-review passed.

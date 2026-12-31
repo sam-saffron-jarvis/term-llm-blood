@@ -8,6 +8,16 @@ priv fn ws_storage(op: u64, payload: str, cap: u64) -> str needs { ImageNative }
     out.to_str_range(0,n) catch { _ => "" }
 }
 
+priv fn ws_open_store(persist: bool, profile: Option<B6AProfile>) -> bool needs { ImageNative } {
+    if profile is .Some(pinned) {
+        let agent = std.json.encode(pinned.key)
+        let root = std.json.encode(pinned.root)
+        let workspace = std.json.encode(pinned.tools.workspace)
+        return ws_storage(0,"{\"persist\":$persist,\"agent\":$agent,\"root\":$root,\"workspace\":$workspace}",1) == "ok"
+    }
+    ws_storage(0,if persist { "disk" } else { "" },1) == "ok"
+}
+
 priv fn ws_load(id: str) -> Option<WebChat> needs { ImageNative } {
     if id.is_empty() { return .None }
     let key = std.json.encode(id)
@@ -19,7 +29,7 @@ priv fn ws_load(id: str) -> Option<WebChat> needs { ImageNative } {
 priv fn ws_meta(c: WebChat) -> WebSummary {
     let count = c.turns.len()
     let last = if count == 0 { "" } else { c.turns[count - 1].response.clone() }
-    WebSummary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last }
+    WebSummary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone() }
 }
 
 priv fn ws_bootstrap_chat(selector: str, active: Option<WsRun>, allow_number: bool = false) -> Option<WebChat> needs { ImageNative } {
@@ -28,7 +38,7 @@ priv fn ws_bootstrap_chat(selector: str, active: Option<WsRun>, allow_number: bo
         if run.fresh_session && (run.slot.id == selector || (allow_number && selector == "$number")) {
             // The first turn is not durable yet. Project canonical metadata only;
             // the response checkpoint, not session history, holds the partial text.
-            return .Some(WebChat { id: run.slot.id.clone(), number, provider: run.provider.clone(), model: run.model.clone(), title: "", created: run.slot.at, updated: run.slot.at, turns: [] })
+            return .Some(WebChat { id: run.slot.id.clone(), number, provider: run.provider.clone(), model: run.model.clone(), title: "", created: run.slot.at, updated: run.slot.at, turns: [], agent: run.agent.clone(), root: run.root.clone(), workspace: run.workspace.clone() })
         }
     }
     ws_load(selector)
@@ -51,11 +61,12 @@ priv fn ws_query(req: WebRequest, active: Option<WsRun> = .None) -> str needs { 
     if req.path.starts_with("/v1/sessions/") {
         let sub = req.path[13..]
         let cut = sub.find("/") ?? sub.len()
-        let .Some(chat) = ws_load(sub[0..cut]) else { return "" }
+        let .Some(chat) = ws_bootstrap_chat(sub[0..cut],active) else { return "" }
         if sub[cut..] == "/skills" { return web_inventory("/v1/skills") }
         if sub[cut..] == "/tree" { return "{\"nodes\":[],\"edges\":[]}" }
         let suffix = sub[cut..]
         let summary = ws_meta(chat)
+        if suffix == "/runtime/approvals" && !chat.agent.is_empty() { return b6a_approval_policy(true) }
         if suffix == "/state" { return web_state(summary) }
         if suffix == "" { return web_summary(summary) }
         return web_aux(suffix,summary)

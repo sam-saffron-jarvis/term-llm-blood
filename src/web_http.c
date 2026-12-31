@@ -11,6 +11,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <sys/random.h>
 #include "web_assets.inc"
 #include "lv24.h"
 #include "lv24_page.inc"
@@ -63,10 +64,10 @@ static int authorized(struct evhttp_request *r){
     if(!value || strncmp(value,"Bearer ",7) || strlen(value+7)!=strlen(secret))return 0;
     unsigned diff=0;for(size_t i=0;secret[i];i++)diff|=(unsigned char)secret[i]^(unsigned char)value[7+i];return !diff;
 }
-static int is_session(const char *s){
-    if(!*s || strlen(s)>128)return 0;
-    return strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==strlen(s);
+static int is_session_prefix(const char *s,size_t n){
+    return n>0 && n<=128 && strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==n;
 }
+static int is_session(const char *s){return is_session_prefix(s,strlen(s));}
 static void shell(struct evhttp_request *r,int auth){
     struct evbuffer *b=evbuffer_new();if(!b){evhttp_send_error(r,500,NULL);return;}
     const char *p=web_index,*hit;
@@ -211,6 +212,15 @@ uint64_t term_web_run_ctl(uint64_t op,uint8_t *out,size_t cap){
         return slot->ticket;
     }
     if(op==3){run_busy=0;return 1;}
+    if(op==4 && run_busy && cap>=32 && json_is_true(json_object_get(config,"approvals"))){
+        unsigned char nonce[16];
+        static const char hex[]="0123456789abcdef";
+        if(getrandom(nonce,sizeof nonce,0)!=sizeof nonce)return 0;
+        for(size_t i=0;i<sizeof nonce;i++){
+            out[2*i]=hex[nonce[i]>>4];out[2*i+1]=hex[nonce[i]&15];
+        }
+        return 32;
+    }
     if(op!=2||!run_busy)return 0;
     event_base_loop(loop,EVLOOP_NONBLOCK);
     struct run_request *slot;
@@ -377,10 +387,19 @@ static void idle_tick(evutil_socket_t fd,short events,void *data){
     (void)fd;(void)events;(void)data;
     idle_wake=1;event_base_loopbreak(loop);
 }
-static const char *state_suffix(const char *path){
+static const char *session_suffix(const char *path,const char *suffix){
     if(strncmp(path,"/v1/sessions/",13))return NULL;
     const char *id=path+13,*tail=strchr(id,'/');
-    return tail&&tail!=id&&!strcmp(tail,"/state")?tail:NULL;
+    return tail&&tail!=id&&!strcmp(tail,suffix)?tail:NULL;
+}
+static int duplicate_header(const struct evkeyvalq *headers,const char *name){
+    int seen=0;
+    for(const struct evkeyval *kv=headers->tqh_first;kv;kv=kv->next.tqe_next){
+        if(strcasecmp(kv->key,name))continue;
+        if(seen)return 1;
+        seen=1;
+    }
+    return 0;
 }
 static const char *recovery_sid(struct evkeyvalq *in){
     const char *sid=NULL;
@@ -444,8 +463,9 @@ static void receive(struct evhttp_request *r,void *opaque){
     int health=api && !strcmp(path,"/healthz");
     int completion=api && !strcmp(path,"/v1/chat/completions");
     int metadata=api && !web && (!strcmp(path,"/v1/models") || !strcmp(path,"/v1/providers"));
-    const char *state=web?state_suffix(path):NULL;
-    int recovery=web && (state || !strncmp(path,"/v1/responses/",14));
+    const char *state=web?session_suffix(path,"/state"):NULL;
+    const char *approval=web?session_suffix(path,"/approval"):NULL;
+    int recovery=web && (state || approval || !strncmp(path,"/v1/responses/",14));
     int priority=recovery && (!state || cmd==EVHTTP_REQ_GET);
     // Reserve extended methods for route-specific Allow responses.
     if(!health && !completion && !metadata && !recovery && !(cmd&WEB_METHODS) && (web||jobs))return evhttp_send_error(r,501,NULL);
@@ -472,8 +492,19 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(query && *query)return error_json(r,400);
         return lv_http(r,path,cmd);
     }
+    if(approval && (!*secret || !json_is_true(json_object_get(config,"approvals"))))return recovery_missing(r);
+    if(approval && duplicate_header(in,"Authorization"))return error_json(r,401);
     const char *sid=recovery?recovery_sid(in):evhttp_find_header(in,"X-Term-LLM-Session-ID");
     if(recovery&&!sid)return recovery_missing(r);
+    if(approval){
+        const char *id=path+13;
+        size_t id_len=(size_t)(approval-id);
+        if(!is_session_prefix(id,id_len) || (*sid&&(strlen(sid)!=id_len||memcmp(sid,id,id_len))))return recovery_missing(r);
+        if(cmd!=EVHTTP_REQ_POST)return method_error(r,"POST");
+        if(query)return error_json(r,400);
+        if(duplicate_header(in,"Content-Type")||!completion_json(in))return error_json(r,415);
+        if(duplicate_header(in,"Idempotency-Key"))return error_json(r,400);
+    }
     if(state&&cmd!=EVHTTP_REQ_GET){
         size_t id_len=(size_t)(state-(path+13));
         if(*sid&&(strlen(sid)!=id_len||memcmp(sid,path+13,id_len)))return recovery_missing(r);
@@ -484,11 +515,20 @@ static void receive(struct evhttp_request *r,void *opaque){
     if((pending||run_busy)&&!read&&!(run_busy&&priority))return error_json(r,409);
     if(completion && !completion_json(in))return error_json(r,415);
     struct evbuffer *input=evhttp_request_get_input_buffer(r);size_t len=evbuffer_get_length(input);
+    if(approval&&len>4096)return error_json(r,413);
     const char *body=len?(const char*)evbuffer_pullup(input,-1):"";
     if(!body || memchr(body,0,len))return error_json(r,400);
+    if(approval){
+        // Keep JSON syntax and duplicate-key handling unambiguous before an
+        // approval request enters the auxiliary queue. Blood owns semantics.
+        json_t *decision=json_loadb(body,len,JSON_REJECT_DUPLICATES,NULL);
+        int object=json_is_object(decision);
+        json_decref(decision);
+        if(!object)return error_json(r,400);
+    }
     const char *method=(cmd==EVHTTP_REQ_GET||(!recovery&&read))?"GET":cmd==EVHTTP_REQ_POST?"POST":
         cmd==EVHTTP_REQ_PATCH?"PATCH":cmd==EVHTTP_REQ_DELETE?"DELETE":"OTHER";
-    const char *key=recovery?NULL:evhttp_find_header(in,"Idempotency-Key");
+    const char *key=recovery&&!approval?NULL:evhttp_find_header(in,"Idempotency-Key");
     if(key&&!is_session(key))return error_json(r,400);
     if(!recovery&&!completion&&!read&&(!jobs||len)){
         if(!jobs&&(cmd!=EVHTTP_REQ_POST||strcmp(path,"/v1/responses")))return error_json(r,405);
@@ -518,7 +558,13 @@ static void receive(struct evhttp_request *r,void *opaque){
         "selected_owner",selected_owner):NULL;
     if(!recovery&&query&&*query)evhttp_clear_headers(&fields);
     if(!req)return error_json(r,400);
-    if(run_busy&&(priority||bootstrap||(web&&cmd==EVHTTP_REQ_GET&&!len&&startup_read(path,query,sid))))return run_enqueue(r,req);
+    // A waiting approval cannot drain ordinary queued reads after inference:
+    // Chromium can exhaust all per-host sockets with metadata requests, leaving
+    // no connection for the decision. Service bounded authenticated reads via
+    // the same run queue (never a second response, mutation, or event feed).
+    int metadata_read=web && cmd==EVHTTP_REQ_GET && !len &&
+        (startup_read(path,query,sid) || (json_is_true(json_object_get(config,"approvals")) && strcmp(path,"/v1/events")));
+    if(run_busy&&(priority||bootstrap||metadata_read))return run_enqueue(r,req);
     char *encoded=json_dumps(req,JSON_COMPACT);json_decref(req);
     if(!encoded)return error_json(r,503);
     if(pending||run_busy){
@@ -534,6 +580,7 @@ uint64_t term_web_open(const uint8_t *json,size_t size,uint64_t port){
     if(loop||port<1||port>65535)return 0;
     config=json_loadb((const char*)json,size,JSON_REJECT_DUPLICATES,NULL);
     if(!config || !(mount=setting("base")) || !(secret=setting("token")) || !setting("yes") || !setting("no") || !setting("title") || strlen(mount)>900)return 0;
+    if(json_is_true(json_object_get(config,"approvals")) && (!*secret || !json_is_true(json_object_get(config,"web"))))return 0;
     snprintf(expected,sizeof expected,"http://127.0.0.1:%lu",(unsigned long)port);
     snprintf(local,sizeof local,"http://localhost:%lu",(unsigned long)port);
     if(*secret && json_is_true(json_object_get(config,"web")))lv_load(setting("file"));

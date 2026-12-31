@@ -1,0 +1,126 @@
+namespace harness
+
+// The suspended transfer owns the validated plan. Only its random interaction
+// ID can release it; no browser-supplied tool name, arguments or grants.
+priv struct B6AApproval { id: str, payload: str, }
+priv struct B6ADecision { id: str, outcome: str, at: u64, }
+priv struct B6AChoice { id: str = "", response: str = "", outcome: str = "", }
+
+priv fn b6a_choice(raw: str) -> Option<B6AChoice> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    if b09_check_fragment(raw)? != .Object { return .None }
+    let fields = std.json.Cursor.new(raw)
+    if !oc_assistant_unique(fields)? { return .None }
+    let request = B6AChoice {}
+    let cancelled = false
+    while (fields.next_field()?) is .Some(field) {
+        let value = field.value
+        match field.key_str()? {
+            "approval_id" => request.id = value.as_str()?.clone(),
+            "response_id" => {
+                request.response = value.as_str()?.clone()
+                if request.response.is_empty() { return .None }
+            },
+            "resume_auto" => { if value.as_bool()? { return .None } },
+            "cancelled" => cancelled = value.as_bool()?,
+            "choice" => {
+                request.outcome = match value.as_u64()? {
+                    0 => "accepted",
+                    1 => "denied",
+                    _ => return .None,
+                }
+            },
+            _ => return .None,
+        }
+    }
+    if request.id.is_empty() || cancelled != request.outcome.is_empty() { return .None }
+    if cancelled { request.outcome = "cancelled-by-user" }
+    .Some(move request)
+}
+
+priv fn b6a_receipt(item: B6ADecision) -> str {
+    let id = std.json.encode(item.id)
+    let result = std.json.encode(item.outcome)
+    let at = item.at
+    "{\"kind\":\"approval\",\"request_id\":$id,\"approval_id\":$id,\"outcome\":$result,\"resolved_at\":$at}"
+}
+
+priv fn b6a_interactions(run: WsRun, snapshot: bool) -> str {
+    if run.agent.is_empty() { return "" }
+    let wire = ",\"resolved_interactions\":["
+    for i in 0..run.decisions.len() {
+        if i > 0 { wire.push(",") }
+        wire.push(b6a_receipt(run.decisions[i]))
+    }
+    wire.push("]")
+    if run.pending is .Some(prompt) {
+        let payload = prompt.payload
+        if snapshot { wire.push(",\"events\":[{\"event\":\"response.approval.prompt\",\"payload\":$payload}]") }
+        else { wire.push(",\"pending_approval\":$payload,\"pending_approvals\":[$payload]") }
+    }
+    wire
+}
+
+priv fn b6a_resolve(mut run: WsRun, outcome: str) needs { ImageNative, std.sys.Clock } {
+    let .Some(prompt) = std.mem.replace<Option<B6AApproval>>(mut run.pending,.None) else { return }
+    let item = B6ADecision { id: prompt.id.clone(), outcome: outcome.clone(), at: std.sys.Clock.wall().ns.to_u64() / 1000000 }
+    let frame = web_frame("response.approval.resolved",ws_seq(run),b6a_receipt(item))
+    run.decisions.push(move item)
+    ws_publish(mut run,frame)
+}
+
+priv fn b6a_decided(handle: u64, item: B6ADecision, status: str) needs { ImageNative } {
+    let result = std.json.encode(item.outcome)
+    let at = item.at
+    ws_recover_reply(handle,200,"","{\"status\":\"$status\",\"outcome\":$result,\"resolved_at\":$at}")
+}
+
+priv fn b6a_already(handle: u64, sid: str, choice: B6AChoice, run: WsRun) -> bool needs { ImageNative } {
+    if run.slot.id != sid || (!choice.response.is_empty() && choice.response != run.slot.response) { return false }
+    for item in run.decisions {
+        if item.id == choice.id { b6a_decided(handle,item,"already_resolved"); return true }
+    }
+    false
+}
+
+priv fn b6a_decide(req: WebRequest, handle: u64, sid: str, mut runs: WsRuns) needs { ImageNative, std.sys.Clock } {
+    if req.method != "POST" { ws_recover_method(handle,"POST"); return }
+    if !req.sid.is_empty() && req.sid != sid { ws_recover_missing(handle); return }
+    let parsed = b6a_choice(req.body) catch { _ => .None }
+    let .Some(choice) = move parsed else {
+        ws_recover_reply(handle,400,"",r#"{"error":{"message":"Invalid approval decision"}}"#)
+        return
+    }
+    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+    if (move active) is .Some(run) {
+        let done = b6a_already(handle,sid,choice,run)
+        if run.pending is .Some(prompt) {
+            let matches = prompt.id == choice.id && run.slot.id == sid &&
+                (choice.response.is_empty() || choice.response == run.slot.response)
+            if !done && matches && !run.cancelled_requested && run.status == "in_progress" {
+                b6a_resolve(mut run,choice.outcome)
+                b6a_decided(handle,run.decisions[run.decisions.len()-1],"ok")
+                done = true
+            }
+        }
+        runs.active = .Some(move run)
+        if done { return }
+    }
+    for run in runs.recent { if b6a_already(handle,sid,choice,run) { return } }
+    ws_recover_reply(handle,409,"",r#"{"error":{"message":"No matching pending approval"}}"#)
+}
+
+test "web approval accepts only one explicit operation decision" {
+    let .Some(allow) = b6a_choice(r#"{"approval_id":"a","response_id":"r","choice":0,"resume_auto":false}"#)? else { assert false; return }
+    assert allow.id == "a" && allow.response == "r" && allow.outcome == "accepted"
+    let .Some(deny) = b6a_choice(r#"{"approval_id":"a","choice":1}"#)? else { assert false; return }
+    assert deny.outcome == "denied"
+    let .Some(dismiss) = b6a_choice(r#"{"approval_id":"a","cancelled":true}"#)? else { assert false; return }
+    assert dismiss.outcome == "cancelled-by-user"
+    for raw in [r#"{"approval_id":"a"}"#, r#"{"choice":0}"#,
+                r#"{"approval_id":"a","choice":0,"cancelled":true}"#,
+                r#"{"approval_id":"a","choice":0,"resume_auto":true}"#,
+                r#"{"approval_id":"a","choice":0,"path":"other"}"#,
+                r#"{"approval_id":"a","choice":1,"choice":0}"#] {
+        assert b6a_choice(raw)?.is_none()
+    }
+}

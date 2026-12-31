@@ -1,0 +1,45 @@
+namespace harness
+
+priv fn b6a_prompt(mut runs: WsRuns, id: str, plan: B6AToolPlan) -> bool needs { ImageNative } {
+    let .Some(run) = std.mem.replace<Option<WsRun>>(mut runs.active,.None) else { return false }
+    let ok = !run.agent.is_empty() && run.pending.is_none() && !run.cancelled_requested && run.decisions.len() < 64
+    if ok {
+        let rid = std.json.encode(run.slot.response)
+        let relative = std.json.Cursor.new(plan.arguments).field("path").as_str() catch { _ => "." }
+        let path = std.json.encode("${plan.workspace}/$relative")
+        let body = std.json.encode(b6a_tool_target(plan))
+        let payload = "{\"approval_id\":\"$id\",\"response_id\":$rid,\"body\":$body,\"path\":$path,\"is_write\":false,"
+        payload.push(r#""scope":"local","title":"Allow repository inspection?","intro":"This operation may send file contents to the configured provider.","resume_auto_available":false,"options":[{"index":0,"choice":"once","label":"Allow once"},{"index":1,"choice":"deny","label":"Deny"}]}"#)
+        let frame = web_frame("response.approval.prompt",ws_seq(run),payload)
+        run.pending = .Some(B6AApproval { id: id.clone(), payload: move payload })
+        ws_publish(mut run,frame)
+    }
+    runs.active = .Some(move run)
+    ok
+}
+
+priv fn b6a_await_approval(watcher: std.sys.SignalWatcher, mut out: AskOutput, plan: B6AToolPlan) -> Result<bool,str>
+needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Poll } {
+    let buf = std.bytes.Bytes.zeroed(32)
+    if ImageNative.web_run_ctl(4,mut buf.slice_mut(0,32)) != 32 { return .Err("cannot reserve web approval") }
+    let id = buf.to_str_range(0,32) catch { _ => return .Err("invalid web approval") }
+    let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None) else { return .Err("no web response") }
+    let sent = b6a_prompt(mut runs,id,plan)
+    out.web_runs = .Some(move runs)
+    if !sent { return .Err("cannot publish web approval") }
+    let poll = std.sys.Poll.open() catch { _ => return .Err("cannot wait for approval") }
+    defer { try std.sys.Poll.close(mut poll) }
+    // Keep servicing the same authorized recovery queue even after the
+    // original SSE listener goes away. Never take input from the local tty.
+    loop {
+        let _ = b6a_round_check(watcher,mut out)?
+        let .Some(ledger) = out.web_runs else { return .Err("no web run") }
+        let .Some(run) = ledger.active else { return .Err("no web response") }
+        if run.pending.is_none() {
+            for item in run.decisions { if item.id == id { return .Ok(item.outcome == "accepted") } }
+            return .Err("no matching decision")
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(20000000)) catch { _ => return .Err("approval interrupted") }
+    }
+}

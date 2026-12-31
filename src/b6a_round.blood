@@ -1,0 +1,128 @@
+namespace harness
+
+// Web agents reuse the native Chat Completions history, schema merger,
+// fragment assembler and streaming receive path. No tools are executed until
+// the completed wire turn validates and its exact request receives consent.
+priv fn b6a_request(history: B36ChatHistory, model: str, defs: str) -> Result<str,str> {
+    let messages = v04_message_fragments(history.messages_json(),false,[]) catch {
+        _ => return .Err("cannot encode web agent history"),
+    }
+    let body = encode_openai_chat_request(B09ChatRequest {
+        model: model.clone(), messages, tools: [], max_output_tokens: 0,
+        stream: true, include_usage: .None,
+    }) catch { _ => return .Err("cannot encode web agent request") }
+    mcp_body(body,defs)
+}
+
+priv fn b6a_tool_target(plan: B6AToolPlan) -> str {
+    "${plan.name} ${plan.arguments}\nWorkspace: ${plan.workspace}"
+}
+
+priv fn b6a_round_check(watcher: std.sys.SignalWatcher, mut out: AskOutput) -> Result<bool,str>
+needs { ImageNative, std.sys.Clock, std.sys.Signals } {
+    if !ws_tick(mut out) { return .Err("web run interrupted") }
+    if ask_interruption(watcher,out) is .Some(message) { return .Err(message.clone()) }
+    .Ok(true)
+}
+
+priv fn b6a_transfer(profile: B6AProfile, chat: WebChat, input: WebInput, mut out: AskOutput) -> Result<B6ATurnResult,str>
+needs { ImageNative, McpNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    // Never hand a tool context to a delegated transport or non-loopback
+    // origin. The startup resolver has already checked the effective route.
+    let base = profile.cfg.base_url.clone()
+    let endpoint = v03_parse_base_url(base) catch { _ => return .Err("unsupported web agent provider") }
+    if profile.provider != "ollama" || endpoint.ip.octets()[0] != 127 { return .Err("unsupported web agent provider") }
+    let defs = b6a_tools_definitions(profile.tools)?
+    let history = b6a_history(chat,profile.system,input.text)
+    let rounds: Vec<B6AHistoryRound> = []
+    let ids: Set<str> = Set.new()
+    let limit = if profile.max_turns > 0 && profile.max_turns < 8 { profile.max_turns.to_u64() } else { 8 }
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
+    defer { try std.sys.Signals.close(move watcher) }
+    out.web_agent = true
+    loop {
+        let wire = b6a_request(history,chat.model,defs)?
+        if wire.len() > 1048576 { return .Err("web agent history too large") }
+        let _ = b6a_round_check(watcher,mut out)?
+        let reply = ask_receive(watcher,mut out,base,wire,rounds.len())?
+        if !reply.refusal.is_empty() { return .Err("web agent reply refused") }
+        if reply.finish_reason == "stop" && reply.tool_calls.is_empty() && !reply.content.trim().is_empty() {
+            // ask_receive has already emitted each complete text delta live.
+            return .Ok(B6ATurnResult { answer: reply.content.clone(), rounds: move rounds })
+        }
+        if reply.finish_reason != "tool_calls" || reply.tool_calls.is_empty() { return .Err("incomplete web agent response") }
+        if rounds.len() >= limit { return .Err("web agent tool round limit reached") }
+        let calls = code_calls(AskStream { turn: reply.clone() })?
+        let plans: Vec<B6AToolPlan> = []
+        for call in calls {
+            if !ids.insert(call.id.clone()) { return .Err("duplicate web agent call ID") }
+            let plan = b6a_tools_plan(profile.tools,call)?
+            // Validate the activity payload before any call in the batch runs.
+            if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
+            plans.push(move plan)
+        }
+        let pairs: Vec<B6AHistoryPair> = []
+        for i in 0..calls.len() {
+            let call = calls[i]
+            let plan = plans[i]
+            let _ = b6a_round_check(watcher,mut out)?
+            if !b6a_tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
+            let approved = b6a_await_approval(watcher,mut out,plan)?
+            // A disconnected subscriber does not affect this check. An
+            // explicit response cancellation (or deadline) does.
+            let _ = b6a_round_check(watcher,mut out)?
+            let result = b6a_tools_execute(plan,approved)
+            if !b6a_tool_end(mut out,call.id,!result.error) { return .Err("cannot publish web agent tool result") }
+            pairs.push(B6AHistoryPair {
+                id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                result: result.text.clone(), failed: result.error,
+            })
+        }
+        // Pair each real tool result (or explicit denial) with the original
+        // call ID in the next native provider POST, never in a fake answer.
+        let round = B6AHistoryRound { content: reply.content.clone(), pairs: move pairs }
+        b6a_history_round(mut history,round)
+        rounds.push(move round)
+        if !b6a_next_segment(mut out) { return .Err("cannot advance web agent response") }
+    }
+}
+
+test "B6a WebAgent streaming mode assembles real tool calls without enabling legacy functions" {
+    let stream = AskStream {}
+    let opening = r#"{"choices":[{"delta":{"content":"Checking.","tool_calls":[{"index":0,"id":"native-a","type":"function","function":{"name":"read_file","arguments":"{"}}]}}]}"#
+    assert ask_event_mode(mut stream,opening,.WebAgent) == .Ok(true)
+    let closing = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#
+    assert ask_event_mode(mut stream,closing,.WebAgent) == .Ok(false)
+    assert ask_event_mode(mut stream,"[DONE]",.WebAgent) == .Ok(false)
+    let calls = code_calls(stream).value()?
+    assert calls.len() == 1 && calls[0].id == "native-a" && calls[0].name == "read_file"
+    assert calls[0].arguments == r#"{"path":"note.txt"}"#
+    let bad = AskStream {}
+    assert ask_event_mode(mut bad,opening,.WebText).is_err()
+    assert ask_event_mode(mut bad,r#"{"choices":[{"delta":{"function_call":{"name":"legacy"}}}]}"#,.WebAgent).is_err()
+}
+
+
+test "B6a provider wire keeps installed instructions and a matched native result" {
+    let history = B36ChatHistory { entries: [] }
+    history.push_text("system","Synthetic installed instructions")
+    history.push_text("user","Read a scoped note")
+    let round = B6AHistoryRound { pairs: [ B6AHistoryPair {
+        id: "native-a", name: "read_file", arguments: r#"{"path":"note.txt"}"#, result: "real scoped result",
+    } ] }
+    b6a_history_round(mut history,round)
+    let definition = r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]"#
+    let wire = b6a_request(history,"local-fixture",definition).value()?
+    let root = std.json.Cursor.new(wire)
+    assert root.field("model")?.as_str()? == "local-fixture" && root.field("stream")?.as_bool()?
+    assert root.field("tools")?.index(0)?.field("function")?.field("name")?.as_str()? == "read_file"
+    let messages = root.field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "system"
+    assert messages.index(0)?.field("content")?.as_str()? == "Synthetic installed instructions"
+    let call = messages.index(2)?.field("tool_calls")?.index(0)?
+    assert call.field("id")?.as_str()? == "native-a"
+    assert call.field("function")?.field("arguments")?.as_str()? == r#"{"path":"note.txt"}"#
+    let result = messages.index(3)?
+    assert result.field("role")?.as_str()? == "tool" && result.field("tool_call_id")?.as_str()? == "native-a"
+    assert result.field("content")?.as_str()? == "real scoped result"
+}

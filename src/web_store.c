@@ -17,7 +17,15 @@
 static sqlite3 *db;
 static int lockfd = -1;
 static int execute(const char *sql) { return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK; }
-static int store_open(int persist) {
+static int path_contains(const char *outer, const char *inner) {
+    size_t n = strlen(outer);
+    return n && !strncmp(outer, inner, n) &&
+           (outer[n - 1] == '/' || inner[n] == '\0' || inner[n] == '/');
+}
+static int paths_overlap(const char *a, const char *b) {
+    return path_contains(a, b) || path_contains(b, a);
+}
+static int store_open(int persist, const char *workspace) {
     if (db)
         return 0;
     char path[4096] = ":memory:";
@@ -28,7 +36,7 @@ static int store_open(int persist) {
         char dir[4040];
         int n = xdg && *xdg == '/' ? snprintf(dir, sizeof dir, "%s/term-llm-blood", xdg)
                                    : snprintf(dir, sizeof dir, "%s/.local/share/term-llm-blood", home);
-        if (n < 0 || n >= (int)sizeof dir)
+        if (n < 0 || n >= (int)sizeof dir || (workspace && paths_overlap(dir, workspace)))
             return 0;
         for (char *p = dir + 1; *p; p++)
             if (*p == '/') {
@@ -40,6 +48,13 @@ static int store_open(int persist) {
         struct stat s;
         if (lstat(dir, &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077))
             return 0;
+        if (workspace) {
+            char *physical = realpath(dir, NULL);
+            int separate = physical && !paths_overlap(physical, workspace);
+            free(physical);
+            if (!separate)
+                return 0;
+        }
         snprintf(path, sizeof path, "%s/web.sqlite3", dir);
         lockfd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
         if (lockfd < 0 || fstat(lockfd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() ||
@@ -54,12 +69,123 @@ static int store_open(int persist) {
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 8388608);
     return d22_web_open(db) == 0;
 }
+// Immutable startup binding. Keep these out of the public API: only the
+// installed agent label is part of the frontend's session metadata.
+static json_t *binding;
 static const char *getstr(json_t *j, const char *key) {
-    return json_string_value(json_object_get(j, key));
+    json_t *field = json_object_get(j, key);
+    const char *s = json_string_value(field);
+    return s && strlen(s) == json_string_length(field) ? s : NULL;
 }
+static const char *bound(const char *key) { return binding ? getstr(binding, key) : ""; }
+static uint64_t open_store(const uint8_t *data, size_t len) {
+    if (db)
+        return 0;
+    if (!len || (len == 4 && !memcmp(data, "disk", 4)))
+        return store_open(len != 0, NULL);
+    json_t *arg = json_loadb((const char *)data, len, JSON_REJECT_DUPLICATES, NULL);
+    json_t *persist = json_object_get(arg, "persist");
+    const char *agent = getstr(arg, "agent"), *root = getstr(arg, "root"),
+               *workspace = getstr(arg, "workspace");
+    if (!agent || !*agent || !root || *root != '/' || !workspace || *workspace != '/' ||
+        !json_is_boolean(persist) || !store_open(json_is_true(persist), workspace)) {
+        json_decref(arg);
+        return 0;
+    }
+    binding = arg;
+    return 1;
+}
+
+// 1 = owned session, 0 = absent ID, -1 = different binding, archived, or error.
+// Always compare the installed registry root and the startup workspace, never
+// a cookie, request setting, or a path restored from disk.
+static int owned(const char *id) {
+    static const char query[] =
+        "SELECT COALESCE(agent,''),COALESCE(cwd,''),origin,COALESCE(archived,0),"
+        "COALESCE((SELECT value FROM metadata WHERE key='blood.web.root.'||s.id),'') "
+        "FROM sessions s WHERE id=?1";
+    sqlite3_stmt *s = NULL;
+    int result = -1;
+    if (sqlite3_prepare_v2(db, query, -1, &s, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK)
+        goto done;
+    int rc = sqlite3_step(s);
+    if (rc == SQLITE_DONE) {
+        result = 0;
+    } else if (rc == SQLITE_ROW) {
+        const char *agent = (const char *)sqlite3_column_text(s, 0);
+        const char *cwd = (const char *)sqlite3_column_text(s, 1);
+        const char *origin = (const char *)sqlite3_column_text(s, 2);
+        const char *root = (const char *)sqlite3_column_text(s, 4);
+        if (agent && cwd && origin && root && !strcmp(origin, "web") &&
+            !sqlite3_column_int(s, 3) && !strcmp(agent, bound("agent")) &&
+            ((!binding && !*root) ||
+             (binding && !strcmp(root, bound("root")) && !strcmp(cwd, bound("workspace")))))
+            result = 1;
+    }
+done:
+    sqlite3_finalize(s);
+    return result;
+}
+
+static json_t *list(void) {
+    json_t *rows = d22_web_list(db);
+    for (size_t i = json_array_size(rows); i > 0; --i) {
+        json_t *row = json_array_get(rows, i - 1);
+        const char *id = getstr(row, "id");
+        if (!id || owned(id) != 1) {
+            json_array_remove(rows, i - 1);
+        } else if (binding && json_object_set_new(row, "agent", json_string(bound("agent")))) {
+            json_decref(rows);
+            return NULL;
+        }
+    }
+    return rows;
+}
+
+static json_t *load(const char *selector) {
+    json_t *chat = d22_web_read(db, selector);
+    const char *id = getstr(chat, "id");
+    sqlite3_stmt *s = NULL;
+    if (!id || owned(id) != 1)
+        goto fail;
+    if (!binding)
+        return chat;
+    if (json_object_set_new(chat, "agent", json_string(bound("agent"))) ||
+        json_object_set_new(chat, "root", json_string(bound("root"))) ||
+        json_object_set_new(chat, "workspace", json_string(bound("workspace"))) ||
+        sqlite3_prepare_v2(db, "SELECT value FROM metadata WHERE key='blood.web.rounds.'||?1||'.'||?2",
+                           -1, &s, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK)
+        goto fail;
+    size_t i;
+    json_t *turn;
+    json_array_foreach(json_object_get(chat, "turns"), i, turn) {
+        const char *response = getstr(turn, "response");
+        if (!response || sqlite3_bind_text(s, 2, response, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_step(s) != SQLITE_ROW)
+            goto fail;
+        const char *data = (const char *)sqlite3_column_text(s, 0);
+        size_t bytes = (size_t)sqlite3_column_bytes(s, 0);
+        json_t *rounds = data && bytes <= 32800 ? json_loadb(data, bytes, JSON_REJECT_DUPLICATES, NULL) : NULL;
+        if (!json_is_array(rounds)) {
+            json_decref(rounds);
+            goto fail;
+        }
+        if (json_object_set_new(turn, "rounds", rounds) || sqlite3_reset(s) != SQLITE_OK)
+            goto fail;
+    }
+    sqlite3_finalize(s);
+    return chat;
+fail:
+    sqlite3_finalize(s);
+    json_decref(chat);
+    return NULL;
+}
+
 static json_t *admit(json_t *arg) {
     const char *id = getstr(arg, "id"), *client = getstr(arg, "client");
-    if (!id || !client || strlen(client) > 256)
+    if (!id || !client || strlen(client) > 256 || (*id && owned(id) != 1))
         return NULL;
     struct timespec t;
     struct tm tm;
@@ -101,25 +227,72 @@ static json_t *admit(json_t *arg) {
     return json_pack("{s:s,s:I,s:s,s:s,s:I}", "id", id, "number", (json_int_t)number, "client", client,
                      "response", response, "at", (json_int_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
+static int first_binding(const char *id) {
+    sqlite3_stmt *s = NULL;
+    static const char sql[] =
+        "UPDATE sessions SET agent=?2,cwd=?3,approval_mode='prompt' WHERE id=?1";
+    int ok = sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK &&
+             sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(s, 2, bound("agent"), -1, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_bind_text(s, 3, bound("workspace"), -1, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db) == 1;
+    sqlite3_finalize(s);
+    s = NULL;
+    ok = ok && sqlite3_prepare_v2(db, "INSERT INTO metadata VALUES('blood.web.root.'||?1,?2)", -1,
+                                  &s, NULL) == SQLITE_OK &&
+         sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+         sqlite3_bind_text(s, 2, bound("root"), -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    return ok;
+}
+
+static int save_rounds(const char *id, json_t *turn) {
+    const char *response = getstr(turn, "response");
+    json_t *rounds = json_object_get(turn, "rounds");
+    if (!response || !json_is_array(rounds))
+        return 0;
+    char *json = json_dumps(rounds, JSON_COMPACT);
+    sqlite3_stmt *s = NULL;
+    static const char sql[] = "INSERT INTO metadata VALUES('blood.web.rounds.'||?1||'.'||?2,?3)";
+    int ok = json && strlen(json) <= 32800 &&
+             sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK &&
+             sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(s, 2, response, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(s, 3, json, -1, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    free(json);
+    return ok;
+}
+
 static json_t *save(json_t *val) {
-    if (!execute("BEGIN IMMEDIATE"))
+    json_t *chat = json_object_get(val, "chat");
+    json_t *turns = json_object_get(chat, "turns");
+    const char *id = getstr(chat, "id");
+    size_t count = json_array_size(turns);
+    if (!id || !*id || !count || !execute("BEGIN IMMEDIATE"))
         return NULL;
-    if (!d22_web_save(db, val) && execute("COMMIT"))
+    int owner = owned(id);
+    if (owner >= 0 && !d22_web_save(db, val) &&
+        (!binding || ((owner == 1 || first_binding(id)) &&
+                      save_rounds(id, json_array_get(turns, count - 1)))) &&
+        execute("COMMIT"))
         return json_object();
     execute("ROLLBACK");
     return NULL;
 }
 uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *out, size_t cap) {
     if (op == 0)
-        return store_open(len > 0);
+        return open_store(data, len);
     if (!db)
         return 0;
     json_t *v = NULL,
            *arg = len ? json_loadb((const char *)data, len, JSON_REJECT_DUPLICATES, NULL) : NULL;
     if (op == 1)
-        v = d22_web_list(db);
+        v = list();
     if (op == 2 && getstr(arg, "id"))
-        v = d22_web_read(db, getstr(arg, "id"));
+        v = load(getstr(arg, "id"));
     if (op == 3 && arg)
         v = admit(arg);
     if (op == 4 && arg)

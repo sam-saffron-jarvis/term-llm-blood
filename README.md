@@ -32,6 +32,10 @@ Start a fresh `chat --session-db ./history.db`, enable `/continuity on` before t
 
 With continuity enabled, `/undo`, `/redo` and `/fork` change the conversation, not files on disk. On restart, check the recovery note before retrying an interrupted action. An unknown outcome means the action may already have happened. [Usage and limits](B5b.md).
 
+## Approve a file read in the existing Web UI
+
+The unchanged browser frontend can now use a named Blood agent. In a dedicated workspace, start bearer-authenticated `serve web --agent NAME --approval prompt --read-dir "$(pwd -P)"`. Read, glob and grep each require one-time consent. Plain web is still text-only. [Usage and limits](B6a.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.
