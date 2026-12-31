@@ -1,0 +1,100 @@
+namespace harness
+
+priv const B3_LAUNCH_PROPERTIES: str = r#""background":{"type":"boolean","enum":[true],"description":"Use advanced background execution. Omit for the legacy path; never combine with build."},"wake":{"type":"boolean","default":false,"description":"With background:true, automatically continue this chat when the run completes. Omit or set false for a notice only."}"#
+priv const B3_MODEL_SCHEMA: str = r#"{"type":"string","description":"Required only with background:true. Exact allowed chatgpt:model-with-effort pin (for example chatgpt:gpt-6.2-sol-medium). No fallback."}"#
+priv const B3_CONTROL_PROPERTIES: str = r#""handle":{"type":"string","pattern":"^(agent|team)-[0-9]+$","description":"Use an advanced handle returned in this chat."},"generation":{"type":"integer","minimum":1,"description":"Required with handle: generation from the receipt."}"#
+priv const B3_WAIT_PROPERTY: str = r#""wait":{"type":"integer","minimum":0,"maximum":30,"default":0,"description":"Advanced handle only: observation seconds; zero reports current status."}"#
+priv const B3_CONTINUE_PROPERTIES: str = r#""prompt":{"type":"string","minLength":1,"maxLength":65536,"description":"Required with handle: one correction at a safe point, or a new assignment for a stopped solo worker."},"member":{"type":"string","pattern":"^w0[1-8]$","description":"Required only for a running team; exact member ID."}"#
+
+priv fn b3_schema_description(name: str) -> str {
+    match name {
+        "spawn_agent" => " With background:true, supply one exact ChatGPT model-with-effort pin. This is non-build, needs separate approval and returns a handle immediately; omit background for legacy.",
+        "wait_agent" => " For an advanced solo or team, supply handle and generation (instead of agent_ids) and optional wait in seconds (default zero, reports status).",
+        "cancel_agent" => " For an advanced solo or team, supply handle and generation instead of agent_id.",
+        "continue_agent" => " For advanced handle addressing, supply handle, generation, and prompt instead of legacy arguments. A running worker receives a correction at a safe point; a stopped solo worker starts a new generation. Supply member for a running team.",
+        _ => "",
+    }
+}
+
+// Only project the chat definitions after the explicit `a` choice. No changes
+// to the native catalog, MCP registration, Code Mode or non-chat callers.
+priv fn b3_schema_object(object: std.json.Cursor, name: str, level: u64) -> str fails { std.json.Bad, std.Malformed } {
+    let out = "{"
+    let fields = object.clone()
+    let child = if level == 0 { "function" } else if level == 1 { "parameters" } else { "properties" }
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let value = if level < 3 && key == child {
+            b3_schema_object(field.value, name, level + 1)?
+        } else if level == 1 && key == "description" {
+            let description = field.value.as_str()?
+            let base = if name == "spawn_agent" { description.replace("No model override.", "No override for legacy launches.") }
+                       else if name == "continue_agent" { description.replace("no live steering.", "no live steering for legacy children.") }
+                       else { move description }
+            std.json.encode("$base${b3_schema_description(name)}")
+        } else if level == 3 && name == "spawn_agent" && key == "model" {
+            B3_MODEL_SCHEMA
+        } else if level == 2 && key == "required" && name != "spawn_agent" {
+            // Legacy and advanced controls have different required keys.
+            // Dispatch validates the complete shape in either branch.
+            let required = std.text.from_utf8_slice(field.value.raw()?)?
+            let advanced = if name == "continue_agent" { r#"["handle","generation","prompt"]"# }
+                           else { r#"["handle","generation"]"# }
+            if out.len() > 1 { out.push(",") }
+            out.push("\"anyOf\":[{\"required\":$required},{\"required\":$advanced}]")
+            continue
+        } else { std.text.from_utf8_slice(field.value.raw()?)? }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(key))
+        out.push(":")
+        out.push(value)
+    }
+    if level == 3 {
+        if out.len() > 1 { out.push(",") }
+        if name == "spawn_agent" { out.push(B3_LAUNCH_PROPERTIES) }
+        else {
+            out.push(B3_CONTROL_PROPERTIES)
+            if name == "wait_agent" { out.push(",$B3_WAIT_PROPERTY") }
+            if name == "continue_agent" { out.push(",$B3_CONTINUE_PROPERTIES") }
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn b3_schema_tools_decode(defs: str) -> Result<str,str> fails { std.json.Bad, std.Malformed } {
+    let invalid = "cannot extend the chat delegation tool definitions"
+    let docs = std.json.Cursor.new(defs)
+    let .Some(array) = docs.next_doc()? else { return .Err(invalid) }
+    if !docs.at_end() || array.kind()? != .Array { return .Err(invalid) }
+    let out = "["
+    while (array.next_elem()?) is .Some(row) {
+        let function = row.field("function")?
+        let name = function.field("name")?.as_str()?
+        let value = if local_contains("spawn_agent,wait_agent,cancel_agent,continue_agent", name) {
+            b3_schema_object(row, name, 0)?
+        } else { std.text.from_utf8_slice(row.raw()?)? }
+        if out.len() > 1 { out.push(",") }
+        out.push(value)
+    }
+    out.push("]")
+    .Ok(move out)
+}
+
+pub fn b3_tools_schema(defs: str) -> Result<str,str> {
+    b3_schema_tools_decode(defs) catch { _ => .Err("cannot extend the chat delegation tool definitions") }
+}
+
+test "B3 chat definitions preserve builds and expose route pins and generation controls" {
+    let solo = r#"[{"type":"function","function":{"name":"spawn_agent","description":"Test","parameters":{"properties":{"cwd":{"type":"string"},"model":{"type":"string"}}}}},{"type":"function","function":{"name":"continue_agent","description":"Test","parameters":{"properties":{"agent_id":{"type":"string"}},"required":["agent_id"]}}}]"#
+    let base = b2_spawn_schema(solo, "read_file,write_file").value()?
+    let advanced = b3_tools_schema(base).value()?
+    assert mcp_body("{}", advanced).is_ok()
+    assert advanced.contains(r#""background":{"type":"boolean""#)
+    assert advanced.contains(r#""build":{"type":"boolean""#)
+    assert advanced.contains(r#""anyOf":[{"required":["agent_id"]},{"required":["handle","generation","prompt"]}]"#)
+    let team = b3_swarm_schema(2, false, "")
+    assert mcp_body("{}", team).is_ok()
+    assert team.contains(r#""model":{"type":"string""#) && !team.contains(r#""cwd":{"type":"string""#)
+    assert !s52_roster_schema(2).contains(r#""background":{"type":"boolean""#)
+}

@@ -20,6 +20,11 @@ char *lt_agent_note(const char *name,json_t *args,bool child_read,unsigned spawn
 char *lt_agent_name(const char *name,json_t *args,unsigned spawn_cap,unsigned workspace,const char **err);
 char *lt_agent_scope(const char *name,json_t *args,unsigned spawn_cap,unsigned workspace,const char **err);
 bool lt_agents_idle(void);
+// Private interactive dispatch: caller enforces the B3 session and schema.
+// name/model/scope discover a target; note pins approval; confirmed consumes it.
+char *b3_agent_tool(const char *op, const char *name, json_t *args, unsigned spawn_cap,
+                    unsigned workspace, unsigned readers, const char **err);
+void b3_agent_reset(void);
 void lt_agents_close(void);
 void lt_agent_forget(void);
 extern const char *lt_provider, *lt_config; // selected provider:model and absolute explicit config (or empty)
@@ -85,6 +90,11 @@ pid_t lt_child(const char *prompt,const char *system,const char *cwd,int *outfd,
 // reported by the child only after startup validation, before any request.
 pid_t lt_child_agent(const char *prompt,const char *name,const char *cwd,int rootfd,bool delegated,unsigned workspace,
                     int *outfd,int *progressfd,bool *readable,const char **err);
+// Background child: borrowed anchor, selector and steering fd; returned read
+// ends are owned and nonblocking. No provider request before startup validation.
+pid_t b3_child_launch(const char *prompt, const char *name, const char *cwd, int anchor,
+                      unsigned workspace, const char *selector, int steerfd,
+                      int *outfd, int *progressfd, int *readyfd, const char **err);
 // Private launch mode: 0 parent, 1 tool-less child, 2 read child,
 // 3 tool-less chat delegation child, 4 approved workspace child, -1 invalid.
 unsigned lt_workspace_readers(const char *csv); // only a nonempty canonical subset

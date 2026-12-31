@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include "lt.h"
 #include "b1_read.h"
+#include "b3_event.h"
+#include "b3_steer.h"
+#include "gpt.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -18,7 +21,7 @@
 #include <unistd.h>
 
 enum { SLOT_LIMIT = LT_AGENT_SLOT_LIMIT, OUTPUT_LIMIT = 8192, PROMPT_LIMIT = 32768, WAIT_LIMIT = 30 };
-enum state { RUNNING, COMPLETED, FAILED, CANCELLED };
+enum state { RUNNING, COMPLETED, FAILED, CANCELLED, INTERRUPTED, EMPTY };
 
 struct agent {
     pid_t pid;
@@ -27,6 +30,13 @@ struct agent {
     enum state state, reaped_state;
     bool readable, cancel_requested, stopping, timed_out, truncated, collected, refused;
     struct timespec deadline, settled;
+    // Advanced-only state; selector identifies this slot as a B3 handle.
+    char *selector;
+    b3_steer *steer;
+    enum b3_event_mode notice;
+    int readyfd;
+    bool ready, retired;
+    struct timespec startup_deadline, kill_deadline;
     int generation, read_ok, read_error;
     unsigned workspace; // retained ceiling; a continuation may only narrow it
     char id[32], job[32], run[32], label[305];
@@ -53,7 +63,16 @@ static bool preview_continue;
 static unsigned preview_readers;
 static int preview_generation;
 static char *preview_cwd;
-static const char *const states[] = {"running", "completed", "failed", "cancelled"};
+static struct {
+    json_t *args;
+    int fd, generation;
+    bool continuing, steering;
+    unsigned readers;
+    char *cwd;
+} b3_preview = { .fd = -1 };
+static const char *const states[] = {"running", "completed", "failed", "cancelled", "interrupted"};
+static json_t *b3_row(const struct agent *a, bool output);
+static void clear(struct agent *a);
 
 static struct timespec now(void) {
     struct timespec t;
@@ -71,6 +90,14 @@ static void drop_fd(int *fd) {
     *fd = -1;
 }
 
+static void b3_forget_preview(void) {
+    drop_fd(&b3_preview.fd);
+    json_decref(b3_preview.args);
+    b3_preview.args = NULL;
+    free(b3_preview.cwd);
+    b3_preview.cwd = NULL;
+}
+
 static void forget_preview(void) {
     drop_fd(&preview_fd);
     json_decref(preview_args);
@@ -84,6 +111,7 @@ static void forget_preview(void) {
 void lt_agent_forget(void) {
     pthread_mutex_lock(&lock);
     forget_preview();
+    b3_forget_preview();
     pthread_mutex_unlock(&lock);
 }
 
@@ -115,16 +143,43 @@ static bool drain(struct agent *a, bool progress) {
     return *fd < 0;
 }
 
-static bool kill_group(pid_t pid) {
-    if (kill(-pid, SIGKILL) == 0) return true;
-    return errno == ESRCH && kill(pid, SIGKILL) == 0;
+static bool signal_group(pid_t pid, int sig) {
+    if (kill(-pid, sig) == 0) return true;
+    return errno == ESRCH && kill(pid, sig) == 0;
 }
 
-static void stop(struct agent *a, bool timeout) {
-    if (!a->stopping && kill_group(a->pid)) {
+static struct timespec add_ms(struct timespec t, long ms) {
+    t.tv_sec += ms / 1000;
+    t.tv_nsec += (ms % 1000) * 1000000;
+    if (t.tv_nsec >= 1000000000) {
+        ++t.tv_sec;
+        t.tv_nsec -= 1000000000;
+    }
+    return t;
+}
+
+static void stop(struct agent *a, struct timespec t, bool timeout) {
+    if (a->stopping) {
+        if (a->selector && reached(t, a->kill_deadline)) signal_group(a->pid, SIGKILL);
+        return;
+    }
+    if (signal_group(a->pid, a->selector ? SIGTERM : SIGKILL)) {
         a->stopping = true;
         a->timed_out = timeout;
+        if (a->selector) {
+            a->kill_deadline = add_ms(t, 500);
+            b3_steer_seal(a->steer);
+        }
     }
+}
+
+static void b3_startup(struct agent *a) {
+    char ack = 0;
+    ssize_t n;
+    do { n = read(a->readyfd, &ack, 1); } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    a->ready = n == 1 && ack == (a->workspace ? 'R' : 'N');
+    drop_fd(&a->readyfd);
 }
 
 static void reap(struct agent *a, struct timespec t) {
@@ -132,23 +187,34 @@ static void reap(struct agent *a, struct timespec t) {
     // Observe without reaping so the group ID cannot be reused before cleanup.
     if (waitid(P_PID, (id_t)a->pid, &si, WEXITED | WNOHANG | WNOWAIT) == 0) {
         if (!si.si_pid) {
-            if (closing || a->cancel_requested) stop(a, false);
-            else if (reached(t, a->deadline)) stop(a, true);
+            if (closing || a->cancel_requested) stop(a, t, false);
+            else if (reached(t, a->deadline) ||
+                     (a->selector && !a->ready && reached(t, a->startup_deadline))) stop(a, t, true);
             return;
         }
-        kill_group(a->pid);
+        signal_group(a->pid, SIGKILL);
         pid_t reaped = waitpid(a->pid, NULL, WNOHANG);
         if (reaped != a->pid && !(reaped < 0 && errno == ECHILD)) return;
-        // Private workspace worker exit code from v03_live_run; no provider
-        // text is parsed or copied into the parent error receipt.
+        if (a->selector && a->readyfd >= 0) b3_startup(a);
+        // A refusal exit code is not an interrupted provider connection.
         a->refused = a->workspace && si.si_code == CLD_EXITED && si.si_status == 77;
-        if (si.si_code == CLD_EXITED && si.si_status == 0) a->reaped_state = COMPLETED;
-        else if (a->stopping && !a->timed_out && si.si_code == CLD_KILLED && si.si_status == SIGKILL)
-            a->reaped_state = CANCELLED;
-        else a->reaped_state = FAILED;
-        if (si.si_code != CLD_KILLED || si.si_status != SIGKILL) a->timed_out = false;
+        if (a->selector) {
+            if (a->ready && si.si_code == CLD_EXITED && si.si_status == 0) a->reaped_state = COMPLETED;
+            else if (a->stopping && !a->timed_out) a->reaped_state = CANCELLED;
+            // B3's private worker exit 78 marks an incomplete/dropped
+            // transport, distinct from deterministic provider/tool errors.
+            else if (a->timed_out || si.si_code != CLD_EXITED || si.si_status == 78)
+                a->reaped_state = INTERRUPTED;
+            else a->reaped_state = FAILED;
+        } else {
+            if (si.si_code == CLD_EXITED && si.si_status == 0) a->reaped_state = COMPLETED;
+            else if (a->stopping && !a->timed_out && si.si_code == CLD_KILLED && si.si_status == SIGKILL)
+                a->reaped_state = CANCELLED;
+            else a->reaped_state = FAILED;
+            if (si.si_code != CLD_KILLED || si.si_status != SIGKILL) a->timed_out = false;
+        }
     } else if (errno == ECHILD) {
-        a->reaped_state = FAILED;
+        a->reaped_state = a->selector ? INTERRUPTED : FAILED;
     } else {
         return;
     }
@@ -156,6 +222,7 @@ static void reap(struct agent *a, struct timespec t) {
 }
 
 static void service(struct agent *a, struct timespec t) {
+    if (a->selector && a->readyfd >= 0) b3_startup(a);
     if (a->pid > 0) reap(a, t);
     bool output_done = drain(a, false);
     bool progress_done = drain(a, true);
@@ -166,6 +233,22 @@ static void service(struct agent *a, struct timespec t) {
     drop_fd(&a->progressfd);
     a->settled = now();
     a->state = a->reaped_state;
+    if (a->selector) {
+        drop_fd(&a->readyfd);
+        b3_steer_seal(a->steer);
+        static const enum b3_event_status statuses[] = {
+            [COMPLETED] = B3_EVENT_COMPLETED, [FAILED] = B3_EVENT_FAILED,
+            [CANCELLED] = B3_EVENT_CANCELLED, [INTERRUPTED] = B3_EVENT_INTERRUPTED,
+        };
+        if (a->notice != B3_EVENT_NONE) {
+            json_t *receipt = b3_row(a, true);
+            char *encoded = receipt ? json_dumps(receipt, JSON_COMPACT) : NULL;
+            b3_event_finish(a->id, (uint64_t)a->generation, statuses[a->state], encoded);
+            free(encoded);
+            json_decref(receipt);
+        }
+    }
+    if (a->retired) clear(a);
     pthread_cond_broadcast(&changed);
 }
 
@@ -177,7 +260,7 @@ static void wake_worker(void) {
 
 static void *pump(void *unused) {
     (void)unused;
-    struct pollfd fds[2 * SLOT_LIMIT + 1];
+    struct pollfd fds[3 * SLOT_LIMIT + 1];
     pthread_mutex_lock(&lock);
     for (;;) {
         size_t n = 1;
@@ -193,6 +276,7 @@ static void *pump(void *unused) {
             if (a->state != RUNNING) continue;
             active = true;
             if (a->fd >= 0) fds[n++] = (struct pollfd){ .fd = a->fd, .events = POLLIN };
+            if (a->selector && a->readyfd >= 0) fds[n++] = (struct pollfd){ .fd = a->readyfd, .events = POLLIN };
             if (a->progressfd >= 0) fds[n++] = (struct pollfd){ .fd = a->progressfd, .events = POLLIN };
         }
         if (closing && !active) break;
@@ -303,7 +387,12 @@ static void clear(struct agent *a) {
     free(a->system);
     free(a->cwd);
     free(a->prompt);
-    *a = (struct agent){ .fd = -1, .progressfd = -1, .anchor = -1 };
+    if (a->selector) {
+        drop_fd(&a->readyfd);
+        b3_steer_destroy(a->steer);
+        free(a->selector);
+    }
+    *a = (struct agent){ .state = EMPTY, .fd = -1, .progressfd = -1, .anchor = -1, .readyfd = -1 };
 }
 
 // The table is locked for launch/continue, so two callers cannot both use
@@ -423,10 +512,13 @@ static void wait_until(struct agent **targets, size_t n, int wait, bool any, boo
     }
 }
 
+// B3 identities are not addressable by legacy controls, including legacy
+// list/wait-based automation that only understands the B2 contracts.
 static struct agent *lookup(const char *id, const char *kind) {
     if (!id || !*id) return NULL;
     for (size_t i = 0; i < count; ++i) {
         struct agent *a = &agents[i];
+        if (a->state == EMPTY || a->selector) continue;
         const char *key = !strcmp(kind, "agent_ids") ? (*a->job ? "" : a->id) :
                           !strcmp(kind, "run_ids") ? (*a->job ? a->run : "") :
                           !strcmp(kind, "job_ids") ? a->job : a->id;
@@ -496,12 +588,20 @@ static bool parse_spawn(json_t *args, bool job, bool child_read, unsigned spawn_
     return true;
 }
 
+static struct agent *free_slot(const char **err) {
+    for (size_t i = 0; i < count; ++i)
+        if (agents[i].state == EMPTY) return &agents[i];
+    if (count < SLOT_LIMIT) return &agents[count];
+    *err = "local agent table is full";
+    return NULL;
+}
+
 static json_t *spawn(json_t *args, bool job, bool child_read, unsigned spawn_cap,
                      unsigned workspace, const char **err) {
     struct spawn_args s;
     if (!parse_spawn(args, job, child_read, spawn_cap, workspace, &s, err)) return NULL;
-    if (count == SLOT_LIMIT) { *err = "local agent table is full"; return NULL; }
-    struct agent *a = &agents[count];
+    struct agent *a = free_slot(err);
+    if (!a) return NULL;
     *a = (struct agent){ .fd = -1, .progressfd = -1, .anchor = -1, .readable = s.readable };
     a->name = strdup(s.name);
     a->prompt = strdup(s.prompt);
@@ -532,7 +632,7 @@ static json_t *spawn(json_t *args, bool job, bool child_read, unsigned spawn_cap
                 spawn_cap, s.workspace ? preview_readers : 0, err)) goto fail;
     snprintf(a->id, sizeof(a->id), "agent-%llu", serial);
     if (job) snprintf(a->job, sizeof(a->job), "job-%llu", serial);
-    ++count;
+    if (a == &agents[count]) ++count;
     wait_until(&a, 1, s.wait, false, false);
     return row(a, true);
 fail:
@@ -659,7 +759,8 @@ static json_t *list(json_t *args, const char **err) {
     if (!rows) return NULL;
     for (size_t i = 0; i < count; ++i) {
         struct agent *a = &agents[i];
-        if (*a->job || (*filter && strcmp(filter, "all") && strcmp(filter, states[a->state]))) continue;
+        if (a->state == EMPTY || a->selector || *a->job ||
+            (*filter && strcmp(filter, "all") && strcmp(filter, states[a->state]))) continue;
         if (json_array_append_new(rows, row(a, false)) < 0) { json_decref(rows); return NULL; }
     }
     return rows;
@@ -836,6 +937,7 @@ char *lt_agents(const char *name, json_t *args, bool child_read, unsigned spawn_
 void lt_agents_close(void) {
     pthread_mutex_lock(&lock);
     forget_preview();
+    b3_forget_preview();
     if (!worker_live) { pthread_mutex_unlock(&lock); return; }
     closing = true;
     wake_worker();
@@ -848,5 +950,368 @@ void lt_agents_close(void) {
     close(wake_fd);
     wake_fd = -1;
     pthread_cond_destroy(&changed);
+    pthread_mutex_unlock(&lock);
+}
+
+// B3 is separate from legacy JSON shape/approval handling but shares the same
+// bounded run table and output/reap monitor. Advanced calls cannot use legacy
+// IDs to access a slot, nor reinterpret a rejected legacy override as opt-in.
+static json_t *b3_row(const struct agent *a, bool output) {
+    char body[OUTPUT_LIMIT + 1] = "";
+    if (output && a->state == COMPLETED) safe_output(a, body);
+    const char *status = a->state == RUNNING && a->cancel_requested ? "cancelling" : states[a->state];
+    const char *error = "";
+    if (a->state == FAILED) error = a->refused ? "provider refused" :
+        a->ready ? "background agent failed" : "background agent startup validation failed";
+    if (a->state == INTERRUPTED) error = a->timed_out ? "background agent execution deadline exceeded" :
+        "background agent interrupted; use explicit new instructions to continue";
+    uint64_t queued, ack;
+    b3_steer_state(a->steer, &queued, &ack);
+    return json_pack("{s:s,s:i,s:s,s:s,s:s,s:s,s:s,s:s,s:b,s:i,s:i,s:I,s:I}",
+        "handle", a->id, "generation", a->generation, "run_id", a->run, "status", status,
+        "agent", a->name, "model", a->selector, "output", body, "error", error,
+        "truncated", a->truncated, "read_ok", a->read_ok, "read_error", a->read_error,
+        "steer_queued", (json_int_t)queued, "steer_applied", (json_int_t)ack);
+}
+
+static struct agent *b3_lookup(json_t *args, const char **err) {
+    const char *id = text(json_object_get(args, "handle"), false, 31);
+    json_t *gen = json_object_get(args, "generation");
+    json_int_t generation = json_integer_value(gen);
+    if (!id || !*id || !json_is_integer(gen) || generation < 1 || generation > INT_MAX) {
+        *err = "expected a background agent handle and positive generation";
+        return NULL;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        struct agent *a = &agents[i];
+        if (!a->selector || a->retired || strcmp(a->id, id)) continue;
+        if (a->generation == generation) return a;
+        *err = "stale background agent generation";
+        return NULL;
+    }
+    *err = "unknown background agent handle";
+    return NULL;
+}
+
+static bool b3_keys(json_t *args, const char *const *keys, size_t n) {
+    const char *key;
+    json_t *value;
+    json_object_foreach(args, key, value) {
+        size_t i = 0;
+        while (i < n && strcmp(key, keys[i])) ++i;
+        if (i == n) return false;
+    }
+    return true;
+}
+#define B3_KEYS(args, ...) b3_keys((args), (const char *const[]){__VA_ARGS__}, \
+                                  sizeof((const char *const[]){__VA_ARGS__}) / sizeof(const char *))
+
+static bool b3_nonblank(const char *value) {
+    return value && value[strspn(value, " \t\r\n\v\f")] != '\0';
+}
+
+static bool b3_exact_selector(const char *selector) {
+    if (!selector || strncmp(selector, "chatgpt:", 8)) return false;
+    json_t *decoded = gpt_model(selector + 8, NULL);
+    bool valid = json_is_string(json_object_get(json_object_get(decoded, "reasoning"), "effort"));
+    json_decref(decoded);
+    return valid;
+}
+
+static bool b3_launch(struct agent *a, const char *prompt, unsigned cap, unsigned readers, const char **err) {
+    if (!cap_available(cap, err)) return false;
+    if (a->generation == INT_MAX || serial == ULLONG_MAX) {
+        *err = "background agent generation limit reached";
+        return false;
+    }
+    if (!start_worker()) { *err = "cannot start agent output worker"; return false; }
+    int steerfd = -1;
+    b3_steer *steer = b3_steer_create(&steerfd);
+    if (!steer) { *err = "cannot allocate child steering channel"; return false; }
+    unsigned long long run = ++serial;
+    if (!a->generation) snprintf(a->id, sizeof(a->id), "agent-%llu", run);
+    uint64_t generation = (uint64_t)a->generation + 1;
+    if (!b3_event_begin(a->id, generation, a->notice)) {
+        close(steerfd);
+        b3_steer_destroy(steer);
+        *err = "background completion queue is full";
+        return false;
+    }
+    int fd, progressfd, readyfd;
+    pid_t pid = b3_child_launch(prompt, a->name, a->cwd, b3_preview.fd, readers, a->selector, steerfd,
+                               &fd, &progressfd, &readyfd, err);
+    close(steerfd);
+    if (pid <= 0) {
+        b3_event_suppress(a->id, generation);
+        b3_steer_destroy(steer);
+        return false;
+    }
+    if (a->generation) b3_event_suppress(a->id, (uint64_t)a->generation);
+    b3_steer_destroy(a->steer);
+    a->steer = steer;
+    a->workspace = readers;
+    a->readable = readers != 0;
+    a->pid = pid;
+    a->fd = fd;
+    a->progressfd = progressfd;
+    a->readyfd = readyfd;
+    a->state = RUNNING;
+    struct timespec t = now();
+    a->startup_deadline = add_ms(t, 5000);
+    a->deadline = add_ms(t, LT_CHAT_AGENT_DEADLINE * 1000);
+    a->ready = a->cancel_requested = a->stopping = a->timed_out = a->truncated = a->refused = false;
+    a->len = 0;
+    a->read_ok = a->read_error = 0;
+    a->generation = (int)generation;
+    snprintf(a->run, sizeof(a->run), "run-%llu", run);
+    wake_worker();
+    return true;
+}
+
+// Scope and model are derived from trusted state. The full assignment text is
+// already displayed as the approval's Arguments; only print extra context.
+static char *b3_note(const char *cwd, const char *model, unsigned readers,
+                     enum b3_event_mode notice, bool steering, const char **err) {
+    char *note = NULL;
+    json_t *value = json_string(cwd);
+    char *path = value ? json_dumps(value, JSON_ENCODE_ANY | JSON_ENSURE_ASCII) : NULL;
+    json_decref(value);
+    if (path && !strchr(path, '\177') && asprintf(&note,
+            "%s. Route: %s. Cwd: %s. Tools: %s.%s\nCompletion: %s.",
+            steering ? "Queue one instruction for the running generation's next safe point" :
+                       "Start a background worker with the exact pinned ChatGPT model and effort",
+            model, path, readers ? lt_workspace_csv(readers) : "none",
+            readers ? " The worker may send approved workspace data to ChatGPT; no extra roots." : " No workspace access.",
+            notice == B3_EVENT_CONTINUE ? "notify and automatically continue the parent when idle" : "notify only") < 0) note = NULL;
+    free(path);
+    if (!note) *err = "cannot display a safe background agent approval";
+    return note;
+}
+
+static char *b3_prepare(const char *op, json_t *args, struct agent *a, const char *name,
+                        const char *model, const char *cwd, unsigned available, unsigned readers,
+                        enum b3_event_mode notice, const char **err) {
+    if (!strcmp(op, "name")) return strdup(name);
+    if (!strcmp(op, "model")) return strdup(model);
+    if (!strcmp(op, "scope")) return strdup(lt_workspace_csv(available));
+    bool steering = a && a->state == RUNNING;
+    if (steering && (a->cancel_requested || b3_steer_state(a->steer, NULL, NULL))) {
+        *err = "background agent is not accepting steering";
+        return NULL;
+    }
+    if (!steering && ((readers & ~available) || (!!readers != !!available))) {
+        *err = "background workspace requires an effective approved reader set";
+        return NULL;
+    }
+    char *absolute = NULL;
+    int fd = -1;
+    if (!steering) {
+        if (a) {
+            fd = verify_scope(a, err);
+            if (fd >= 0) absolute = strdup(a->cwd);
+        } else {
+            fd = available ? b1_workspace_pin(cwd, &absolute, err) : pin_scope("", false, &absolute, err);
+        }
+        if (fd < 0 || !absolute) {
+            if (fd >= 0) { close(fd); *err = "cannot allocate background scope"; }
+            free(absolute);
+            return NULL;
+        }
+    }
+    char *note = b3_note(steering ? a->cwd : absolute, model, steering ? a->workspace : readers,
+                         notice, steering, err);
+    json_t *copy = note ? json_deep_copy(args) : NULL;
+    if (!copy) {
+        if (note) *err = "cannot allocate background approval preview";
+        if (fd >= 0) close(fd);
+        free(absolute);
+        free(note);
+        return NULL;
+    }
+    b3_preview.args = copy;
+    b3_preview.fd = fd;
+    b3_preview.cwd = absolute;
+    b3_preview.generation = a ? a->generation : 0;
+    b3_preview.continuing = a != NULL;
+    b3_preview.steering = steering;
+    b3_preview.readers = readers;
+    return note;
+}
+
+static json_t *b3_start(const char *name, const char *prompt, const char *model, const char *cwd, unsigned cap,
+                        unsigned workspace, enum b3_event_mode notice, const char **err) {
+    struct agent *a = free_slot(err);
+    if (!a) return NULL;
+    *a = (struct agent){ .state = EMPTY, .fd = -1, .progressfd = -1, .anchor = -1, .readyfd = -1, .notice = notice };
+    a->name = strdup(name);
+    a->selector = strdup(model);
+    a->anchor = workspace ? b1_workspace_pin(cwd, &a->cwd, err) : pin_scope("", false, &a->cwd, err);
+    if (a->anchor < 0) goto fail;
+    if (!a->name || !a->selector) { *err = "cannot allocate background agent"; goto fail; }
+    if (!b3_preview.cwd || strcmp(a->cwd, b3_preview.cwd) || !lt_child_same_directory(a->anchor, b3_preview.fd) ||
+        (workspace && !lt_child_root_valid(b3_preview.fd, b3_preview.cwd))) {
+        *err = "background agent cwd changed since approval preview";
+        goto fail;
+    }
+    if (!b3_launch(a, prompt, cap, b3_preview.readers, err)) goto fail;
+    if (a == &agents[count]) ++count;
+    return b3_row(a, true);
+fail:
+    clear(a);
+    return NULL;
+}
+
+static json_t *b3_continue(struct agent *a, const char *prompt, unsigned cap, const char **err) {
+    if (b3_preview.generation != a->generation || b3_preview.steering != (a->state == RUNNING)) {
+        *err = "background agent changed since continuation approval; check its current status";
+        return NULL;
+    }
+    if (b3_preview.steering) {
+        if (a->cancel_requested) { *err = "background agent is cancelling"; return NULL; }
+        uint64_t seq;
+        int queued = b3_steer_submit(a->steer, (const uint8_t *)prompt, strlen(prompt), &seq);
+        if (queued != 1) {
+            *err = queued == 0 ? "a steering instruction is already pending" : "background agent is not accepting steering";
+            return NULL;
+        }
+        json_t *row = b3_row(a, false);
+        if (!row || json_object_set_new(row, "steering", json_string("queued")) ||
+                    json_object_set_new(row, "steer_sequence", json_integer((json_int_t)seq))) {
+            json_decref(row);
+            return NULL;
+        }
+        return row;
+    }
+    int fd = verify_scope(a, err);
+    if (fd < 0) return NULL;
+    bool same = b3_preview.cwd && !strcmp(a->cwd, b3_preview.cwd) && lt_child_same_directory(fd, b3_preview.fd);
+    close(fd);
+    if (!same) { *err = "background agent cwd changed since continuation approval"; return NULL; }
+    // A stopped generation does not have a live conversation to resume. Safe
+    // context is the last complete output only. Never replay the old prompt,
+    // tool requests, unapplied steering, or partial output after interruption.
+    char *framed = NULL;
+    if (a->state == COMPLETED) {
+        char previous[OUTPUT_LIMIT + 1];
+        safe_output(a, previous);
+        if (*previous && asprintf(&framed, "Previous completed worker response (context only):\n%s\n\nNew instructions:\n%s",
+                                  previous, prompt) < 0) {
+            *err = "cannot allocate background continuation prompt";
+            return NULL;
+        }
+    }
+    bool launched = b3_launch(a, framed ? framed : prompt, cap, b3_preview.readers, err);
+    free(framed);
+    return launched ? b3_row(a, true) : NULL;
+}
+
+char *b3_agent_tool(const char *op, const char *name, json_t *args, unsigned cap, unsigned workspace,
+                    unsigned readers, const char **err) {
+    *err = "invalid background agent arguments";
+    if (!op || !name || !json_is_object(args) || !cap || cap > SLOT_LIMIT || lt_child_mode() != 0 ||
+        !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO) ||
+        !lt_provider || strncmp(lt_provider, "chatgpt:", 8) || !lt_base || strncmp(lt_base, "chatgpt:/", 9) ||
+        !lt_proxy || !*lt_proxy || !lt_workspace_csv(workspace) || !lt_workspace_csv(readers)) return NULL;
+    bool spawn = !strcmp(name, "spawn_agent"), resume = !strcmp(name, "continue_agent");
+    bool wait = !strcmp(name, "wait_agent"), cancel = !strcmp(name, "cancel_agent");
+    bool note = !strcmp(op, "note"), approved = !strcmp(op, "confirmed");
+    bool prep = note || !strcmp(op, "name") || !strcmp(op, "model") || !strcmp(op, "scope");
+    bool claim = !strcmp(op, "collect"); // nonblocking terminal claim after a cooperative host wait
+    bool call = !strcmp(op, "call");
+    if (!(spawn || resume ? prep || approved : wait ? call || claim : cancel && call)) return NULL;
+    char *result = NULL;
+    json_t *receipt = NULL;
+    pthread_mutex_lock(&lock);
+    if (note) b3_forget_preview();
+    if (closing) { *err = "background agents are shutting down"; goto done; }
+    struct agent *a = spawn ? NULL : b3_lookup(args, err);
+    if (!spawn && !a) goto done;
+    if (wait || cancel) {
+        json_t *budget = json_object_get(args, "wait");
+        int ticks = seconds(budget, 0, 0);
+        if ((wait && (!B3_KEYS(args, "handle", "generation", "wait") || (budget && json_is_null(budget)) ||
+                      ticks < 0 || ticks > LT_CHAT_AGENT_WAIT_LIMIT)) ||
+            (cancel && !B3_KEYS(args, "handle", "generation"))) goto done;
+        if (cancel && a->state == RUNNING && a->pid > 0) {
+            a->cancel_requested = true;
+            b3_steer_seal(a->steer);
+            b3_event_suppress(a->id, (uint64_t)a->generation);
+            wake_worker();
+        }
+        if (wait && !claim && a->state == RUNNING) wait_until(&a, 1, ticks, false, false);
+        if (a->retired || a->state == EMPTY || (uint64_t)a->generation != (uint64_t)lt_int(args, "generation", 0)) {
+            *err = "background agent changed while waiting";
+            goto done;
+        }
+        *err = "cannot encode background agent status";
+        receipt = b3_row(a, true);
+        if (receipt && wait && (ticks > 0 || claim) && a->state != RUNNING)
+            b3_event_suppress(a->id, (uint64_t)a->generation);
+        goto done;
+    }
+    const char *prompt = text(json_object_get(args, "prompt"), false,
+        a && a->state == RUNNING ? B3_STEER_LIMIT : PROMPT_LIMIT);
+    if (!b3_nonblank(prompt)) goto done;
+    const char *agent_name, *model, *cwd = "";
+    unsigned available;
+    enum b3_event_mode notice;
+    if (spawn) {
+        json_t *path = json_object_get(args, "cwd"), *wake = json_object_get(args, "wake");
+        agent_name = text(json_object_get(args, "agent_name"), false, 128);
+        model = text(json_object_get(args, "model"), false, 264);
+        cwd = path ? text(path, false, 4095) : "";
+        if (!B3_KEYS(args, "agent_name", "prompt", "model", "background", "cwd", "wake") ||
+            !json_is_true(json_object_get(args, "background")) || !b3_nonblank(agent_name) || !b3_exact_selector(model) ||
+            (wake && !json_is_boolean(wake)) || (path && (!b3_nonblank(cwd) || !workspace))) goto done;
+        available = path ? workspace : 0;
+        notice = json_is_true(wake) ? B3_EVENT_CONTINUE : B3_EVENT_NOTICE;
+    } else {
+        if (!B3_KEYS(args, "handle", "generation", "prompt")) goto done;
+        agent_name = a->name;
+        model = a->selector;
+        available = workspace & a->workspace;
+        if (a->workspace && !available) { *err = "the original workspace scope is no longer enabled"; goto done; }
+        notice = a->notice;
+    }
+    if (prep) {
+        if ((spawn || (a && a->state != RUNNING)) && !cap_available(cap, err)) goto done;
+        result = b3_prepare(op, args, a, agent_name, model, cwd, available, readers, notice, err);
+        goto done;
+    }
+    if (!b3_preview.args || !json_equal(args, b3_preview.args) || b3_preview.continuing != resume ||
+        (b3_preview.readers & ~available) || (!b3_preview.steering && (!!b3_preview.readers != !!available))) {
+        *err = "background agent requires its exact terminal approval preview";
+        goto done;
+    }
+    *err = "cannot encode background agent result; check status before retrying";
+    receipt = spawn ? b3_start(agent_name, prompt, model, cwd, cap, available, notice, err) :
+                      b3_continue(a, prompt, cap, err);
+done:
+    if (approved) b3_forget_preview();
+    pthread_mutex_unlock(&lock);
+    if (receipt) result = json_dumps(receipt, JSON_COMPACT);
+    json_decref(receipt);
+    if (result) *err = NULL;
+    return result;
+}
+
+void b3_agent_reset(void) {
+    pthread_mutex_lock(&lock);
+    b3_forget_preview();
+    for (size_t i = 0; i < count; ++i) {
+        struct agent *a = &agents[i];
+        if (!a->selector) continue;
+        b3_event_suppress(a->id, (uint64_t)a->generation);
+        if (a->state == RUNNING) {
+            // Disarm notifications synchronously; let the existing monitor
+            // retire the cancelling process without blocking editor reset.
+            a->notice = B3_EVENT_NONE;
+            a->retired = a->cancel_requested = true;
+            b3_steer_seal(a->steer);
+            wake_worker();
+        } else {
+            clear(a);
+        }
+    }
     pthread_mutex_unlock(&lock);
 }

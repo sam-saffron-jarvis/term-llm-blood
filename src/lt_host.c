@@ -348,6 +348,25 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
         }
         return result;
     }
+    // B3 operations are private dispatcher verbs, never model-controlled tool
+    // names. The advanced argument schemas are checked by the manager rather
+    // than weakening the registered legacy schemas (including model denial).
+    if(!strncmp(op,"b3_",3)) {
+        if(mode || !spawn_cap) return NULL;
+        if(!strcmp(op,"b3_reset") && !json_object_size(req)) {
+            b3_agent_reset();
+            return strdup("ok");
+        }
+        const char *name=local_text(req,"name");
+        json_t *args=json_object_get(req,"arguments");
+        if(!name || !s52_agent_tool(name) || !json_object_get(enabled,name) ||
+           !json_is_object(args) || !isatty(0) || !isatty(2)) return NULL;
+        if(agent_launch(name)==(!strcmp(op,"b3_call"))) return NULL;
+        unsigned readers=lt_workspace_readers(local_text(req,"workspace_readers"));
+        if(json_object_get(req,"workspace_readers") &&
+           (strcmp(op,"b3_note") || !readers || (readers & ~workspace))) return NULL;
+        return b3_agent_tool(op+3,name,args,spawn_cap,workspace,readers,err);
+    }
     if(!strcmp(op,"agent_idle")) {
         if(mode!=0 || !spawn_cap || json_object_size(req))return NULL;
         return strdup(lt_agents_idle()?"idle":"busy");

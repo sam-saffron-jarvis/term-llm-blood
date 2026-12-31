@@ -178,6 +178,8 @@ pub fn v03_live_run(
     workspace_worker: bool = false,
 ) -> u8
 needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Signals } {
+    let steering = streaming && base_url.starts_with("chatgpt:") && b3_steer_active()
+    defer { if steering { b3_steer_finish() } }
     let has_images = !images.is_empty()
     let save_session = streaming && !session.db.is_empty()
     let session_tools: Vec<str> = []
@@ -189,6 +191,9 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, std.sys.Fs,
     let out = AskOutput {
         flags: flags.clone(), start: std.sys.Clock.now(), timeout: timeout,
         rich: rich, color: rich && ui_color(),
+        // Native solo may finish a reply only to continue with queued steering.
+        // Do not leak that intermediate reply onto its final-result stdout.
+        quiet_reply: steering,
         interactive: rich, spinner: ui_spin_enabled(rich, flags.no_spinner),
         png_reply_guard: has_images,
     }
@@ -218,7 +223,20 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, std.sys.Fs,
     let output_limit_cap: u64 = if max_output_tokens > 0 { max_output_tokens.to_u64() } else { 0 }
     let live_timeout_ns: u64 = 120_000_000_000
     let invalid_turns: u64 = 0
+    let pending_ack = false
     for turn in 0..limit {
+        // Only consume at a request boundary, once the previous tool batch
+        // has been completely dispatched and paired with its results.
+        if steering && turn > 0 && !pending_ack {
+            let prompt = match b3_steer_take(false) {
+                .Ok(value) => value,
+                .Err(error) => return ask_fail(out, error),
+            }
+            if !prompt.is_empty() {
+                builder.push_text("user", prompt)
+                pending_ack = true
+            }
+        }
         let body = builder.encode_request(options) catch {
             std.json.Bad { .. } => return ask_fail(out, "cannot encode live request at turn $turn"),
             B09ChatEncodeError.NoMessages => return ask_fail(out, "cannot encode live request at turn $turn"),
@@ -259,10 +277,19 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, std.sys.Fs,
         }
         let live_turn = if streaming {
             if ask_interruption(watcher, out) is .Some(error) { return ask_fail(out, error) }
+            if pending_ack {
+                if b3_steer_ack() is .Err(error) { return ask_fail(out, error) }
+                pending_ack = false
+            }
             out.turns = turn + 1
             match ask_receive(watcher, mut out, base_url, body, turn) {
                 .Ok(value) => value,
-                .Err(message) => return ask_fail(out, if has_images { v03_image_receive_error(message) } else { message }),
+                .Err(message) => {
+                    // Private advanced solo receipt: transport loss is not a
+                    // completed answer, and must not reissue the failed POST.
+                    if steering && b3_steer_transport_lost(message) { return 78 }
+                    return ask_fail(out, if has_images { v03_image_receive_error(message) } else { message })
+                },
             }
         } else {
             let response = v03_post_json(base_url, body, bearer, live_timeout_ns) catch {
@@ -296,6 +323,20 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, std.sys.Fs,
             return ask_fail(out, message)
         }
         if select_final_assistant_text(.Some(text.clone()), live_turn.tool_calls.len()) is .Some(final_text) {
+            if steering {
+                if turn + 1 < limit && live_turn.finish_reason == "stop" && live_turn.refusal.is_empty() {
+                    let prompt = match b3_steer_take(true) {
+                        .Ok(value) => value,
+                        .Err(error) => return ask_fail(out, error),
+                    }
+                    if !prompt.is_empty() {
+                        builder.push_assistant(live_turn.content, [], live_turn.reasoning)
+                        builder.push_text("user", prompt)
+                        pending_ack = true
+                        continue
+                    }
+                } else { b3_steer_finish() }
+            }
             if streaming {
                 let status = ask_end(mut out, final_text, turn + 1)
                 if status == 0 && save_session && !v12_is_blank(ask_clean(final_text)) {

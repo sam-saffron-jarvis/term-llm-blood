@@ -1,3 +1,5 @@
+> **Work in progress, not a release.** B3 integration was interrupted. This snapshot is incomplete and has not passed build or runtime checks. Use [main](https://github.com/sam-saffron-jarvis/term-llm-blood/tree/main) for the last verified build.
+
 # term-llm in Blood
 
 Experimental port of [term-llm](https://github.com/term-llm/term-llm). The goal is to run the same workflows with the same configuration and approval decisions. This is a separate implementation, not an upstream release.
