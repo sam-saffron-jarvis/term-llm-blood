@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "lt.h"
 #include "b1_read.h"
+#include "b4a_dispatch.h"
 #include "g26.h"
 #include "code.h"
 #include "lt_catalog.inc"
@@ -19,7 +20,6 @@ static unsigned spawn_cap, workspace;
 uint64_t term_local_prompt(void) {
     return tcflush(STDIN_FILENO, TCIFLUSH)==0 ? 1 : 0;
 }
-int lt_validate_name(json_t *,const char **);
 char *lt_enrich(const char *,const char **);
 void lt_media_close(void);
 
@@ -62,6 +62,7 @@ static bool s52_agent_schema(const char *name,json_t *fn,json_t *schema) {
 
 static void local_reset(void) {
     advanced=false;
+    b4a_host_close();
     lt_agents_close(); lt_media_close(); lt_workspace_close();
     free(lt_persona); lt_persona=NULL;
     free(lt_system); lt_system=NULL;
@@ -121,10 +122,13 @@ static char *start(json_t *req,int mode,const char **err) {
     workspace=readers;
     spawn_cap=cap ? (unsigned)json_integer_value(cap) : 0;
     json_t *catalog=json_loads(lt_catalog_json,JSON_REJECT_DUPLICATES,NULL);
+    json_t *profile=json_object_get(req,"profile_tools");
     enabled=json_object();
     json_t *defs=json_array();
     char *copy=strdup(names), *save=NULL, *result=NULL;
     if(!copy || !enabled || !defs || !json_is_array(catalog)) goto done;
+    if(profile && json_is_true(opt_in)){*err="Invalid installed profile tool grant";goto done;}
+    if(!b4a_host_open(profile,catalog,mode,err))goto done;
     for(char *n=strtok_r(copy,",",&save);n;n=strtok_r(NULL,",",&save)) {
         if(!mode_allows_tool(mode,n)){*err="Tool is not enabled in child mode";goto done;}
         if(mode==4) {
@@ -143,7 +147,11 @@ static char *start(json_t *req,int mode,const char **err) {
             memory_added |= memory_bit;
             continue;
         }
-        if((memory_allowed || spawn_cap) && !t52_workspace_name(n) && !(spawn_cap && s52_agent_tool(n))){
+        if(b4a_host_has(n)) {
+            if(!b4a_host_add(n,defs,enabled)){*err="Invalid installed profile tool roster";goto done;}
+            continue;
+        }
+        if((profile || memory_allowed || spawn_cap) && !t52_workspace_name(n) && !(spawn_cap && s52_agent_tool(n))){
             *err="Invalid chat tool grant";goto done;
         }
         size_t i; json_t *entry;
@@ -158,6 +166,7 @@ static char *start(json_t *req,int mode,const char **err) {
         if(!json_object_get(enabled,n)){*err="missing local tool schema";goto done;}
     }
     if(memory_added!=memory_allowed){*err="Invalid memory tool grant";goto done;}
+    if(!b4a_host_all_added()){*err="Invalid installed profile tool roster";goto done;}
     if(spawn_cap && !json_object_get(enabled,"spawn_agent")){*err="Invalid chat delegation grant";goto done;}
     for(unsigned bit=1;bit<=4;bit<<=1) {
         if((workspace & bit) && !json_object_get(enabled,lt_workspace_csv(bit))) {
@@ -192,6 +201,8 @@ static char *invoke_checked(const char *op,json_t *req,int mode,const char **err
     const char *name=json_string_value(identity);
     json_t *schema=mode_allows_tool(mode,name)?json_object_get(enabled,name):NULL;
     if(!schema){*err="Tool is not enabled";return NULL;}
+    if(b4a_host_has(name))return b4a_host_call(op,name,args,mode,reviewed,err);
+    b4a_host_forget();
     if(t52_tool(name))return t52_invoke(op,name,schema,args,mode,reviewed,err);
     for(size_t i=0;i<sizeof registry/sizeof registry[0];i++) {
         const struct binding *b=registry+i;
@@ -295,6 +306,11 @@ char *cm_lt_invoke(uint32_t mask,const char *name,json_t *args,const char **err)
     return text;
 }
 static char *internal_request(const char *op,json_t *req,int mode,const char **err) {
+    if(!strcmp(op,"b4a_forget")) {
+        if(mode || json_object_size(req))return NULL;
+        b4a_host_forget();
+        return strdup("ok");
+    }
     if(mode==0 && !strncmp(op,"guard_",6)) {
         if(!strcmp(op,"guard_take")) {
             json_t *call=g26_take(req,err);
@@ -308,6 +324,7 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
             json_t *call=json_object_get(req,"call");
             const char *name=lt_str(call,"name");
             if(t52_tool(name)){*err="Guardian does not review memory tools";return NULL;}
+            if(b4a_host_has(name)){*err="Guardian does not review installed profile tools";return NULL;}
             if(spawn_cap && agent_launch(name)){*err="Guardian does not review delegated agent launches";return NULL;}
             char *check=invoke_checked("check",call,mode,err,false);
             bool ok=check && !strcmp(check,"confirm");free(check);

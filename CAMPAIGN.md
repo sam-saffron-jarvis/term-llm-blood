@@ -9,7 +9,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B1 · readers | A child and a team can find and read real files under an approved root, without write access | [Verified](B1.md) |
 | B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | [Verified, constrained tests](B2.md) |
 | B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Verified in-session](B3.md) |
-| B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | In progress: profiles and tools |
+| B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles verified](B4a.md); Code Mode next |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | Queued |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | Queued |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
@@ -55,3 +55,11 @@ The [separate team journey](tests/b3_parity.py) uses the port’s `swarm_run` AP
 [Advanced delegation](B3.md) is opt-in. Interrupted work is not silently repeated. Cross-process resumption belongs to B5; builders remain foreground-only. The earlier interrupted snapshot on `wip/b3-orchestration` is superseded by the integrated work on `main`.
 
 Final verification: 1,281 native tests and 972 executable scripts, Go controls and independent re-review. Coverage includes a delayed paste during a wake, generation handoff, all eight 8 KiB team outputs and switching saved sessions with work active.
+
+## B4a · Use an installed agent profile
+
+[The profile comparison](tests/b4a_parity.py) runs the same Go agent YAML and Python JSON script on three executables against a loopback provider. Go and B4a returned matching JSON and each ran the script once. B3 did not advertise or run it. B4a adds an exact script approval beyond Go’s workspace consent. No implicit consent or restored grants.
+
+The session test now starts a real profile chat, saves it, exits and finds it in a fresh chat. It excludes foreign and unowned records. The stale-hash memory test checks both the unchanged fragment and a failed terminal status. One earlier suite run saw the historical web fixture exit before readiness; three unchanged isolated runs and the full rerun passed. No cause was established.
+
+Final verification: 1,290 native tests, 980 executable scripts, Go controls and independent re-review passed.

@@ -16,6 +16,10 @@ For a small, reviewable edit, add `build: true` to a scoped developer assignment
 
 Choose `a` at the startup offer when advanced delegation is available. You can assign a model and effort to each worker, steer or cancel by handle, and request one parent response when results arrive. `y` keeps the earlier defaults. [Routes, approval and lifecycle](B3.md).
 
+## Use an installed agent profile
+
+Type `/profile on` before the first turn in a fresh `chat @name`. Review the listed tools. Custom scripts, memory writes, skill resources and session lookups require individual approval. Local scripts have your OS permissions. [Usage and limits](B4a.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

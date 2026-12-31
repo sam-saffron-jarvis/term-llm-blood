@@ -13,6 +13,7 @@ LT_TOOL(glob); LT_TOOL(grep); LT_TOOL(shell); LT_TOOL(ask_user);
 LT_TOOL(view_image); LT_TOOL(show_media); LT_TOOL(inspect_media); LT_TOOL(image_generate);
 LT_TOOL(manage_workspace); LT_TOOL(run_agent_script); LT_TOOL(initiate_handover);
 int lt_validate(json_t *schema, json_t *args, const char **err);
+int lt_validate_name(json_t *name, const char **err);
 enum { LT_AGENT_SLOT_LIMIT = 32, LT_CHAT_AGENT_DEADLINE = 120, LT_CHAT_AGENT_WAIT_LIMIT = 30 };
 char *lt_agents(const char *name,json_t *args,bool child_read,unsigned spawn_cap,unsigned workspace,const char **err);
 char *lt_agent_note(const char *name,json_t *args,bool child_read,unsigned spawn_cap,

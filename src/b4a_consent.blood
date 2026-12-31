@@ -1,0 +1,123 @@
+namespace harness
+
+priv const B4A_CONSENT_TITLE: str = "Enable installed profile for this chat?"
+priv const B4A_CONSENT_HINT: str = "y/N (Enter or Esc declines)"
+priv const B4A_PROFILE_USAGE: str = "/profile on | off | status"
+
+// Only effective registry identifiers belong in the disclosure. Descriptions,
+// script output and other profile text cannot supply labels or decision hints.
+priv fn b4a_consent_frame(names: str, single: u64, swarm: u64, sessions: bool, size: std.sys.Winsize, color: bool) -> str {
+    if names.len() > 4096 || single > 32 || swarm == 1 || swarm > 8 { return "" }
+    let visible = ""
+    if !names.is_empty() {
+        for name in names.split(",") {
+            if name.is_empty() || name.len() > 128 { return "" }
+            for i in 0..name.len() {
+                let b = name.byte(i)
+                if !(b >= 0x61 && b <= 0x7a || b >= 0x41 && b <= 0x5a || b >= 0x30 && b <= 0x39 || b == 0x5f || b == 0x2d || b == 0x2e) { return "" }
+            }
+            if !visible.is_empty() { visible.push(", ") }
+            visible.push(name)
+        }
+    }
+    if visible.is_empty() { visible.push("None") }
+    let scope = "Applies only to this conversation. Results may be sent to the selected provider.\n"
+    scope.push("Sensitive calls require separate approval of their exact arguments.\n")
+    scope.push("Approved local scripts run outside a sandbox. No tools run on enablement.")
+    if local_contains(names, "shell") { scope.push("\nShell is not sandboxed.") }
+    if single > 0 { scope.push("\nUp to $single individual workers on the launch-pinned route.") }
+    if swarm > 0 { scope.push("\nUp to $swarm team workers on the launch-pinned route.") }
+    if sessions { scope.push("\nSession history: bounded, profile-scoped access in this chat's local session DB.") }
+    approval_frame(B4A_CONSENT_TITLE, "Effective tools:", visible, B4A_CONSENT_HINT,
+        std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), color, scope)
+}
+
+// Reuse the chat's alternate screen and signal watcher, without entering a
+// second raw mode. Drain queued input before the disclosure; a paste event
+// never counts as a yes. A resize invalidates the entire decision.
+priv fn b4a_consent_decision(watcher: std.sys.SignalWatcher, mut s: ChatState, plan: B4APlan) -> Result<bool,str>
+needs { McpNative, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
+    let size = ui_size()
+    let frame = b4a_consent_frame(plan.names, plan.single, plan.swarm, !plan.db.is_empty(), size, s.color)
+    if frame.is_empty() { return .Err("Cannot display complete profile consent. Enlarge the terminal and retry.") }
+    if McpNative.prompt() == 0 { return .Err("Cannot clear pending profile approval input.") }
+    s.previous = ""
+    s.prior_caret = ""
+    let _ = ui_write("\x1b[?25l")?
+    let _ = info_draw(frame, "")?
+    let ready = ui_await_input(watcher, size) catch { std.sys.IoError { .. } => return .Err("Profile approval input failed.") }
+    if ready.is_none() { return .Err("exit") }
+    if ready is .Some(false) { return .Ok(false) }
+    let key = chat_key()?
+    if key == "<eof>" { return .Err("exit") }
+    if McpNative.prompt() == 0 { return .Ok(false) }
+    if key != "y" && key != "Y" { return .Ok(false) }
+    let current = ui_size()
+    if current.cols != size.cols || current.rows != size.rows { return .Ok(false) }
+    let interrupted = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("exit") }
+    if interrupted.is_some() { return .Err("exit") }
+    .Ok(true)
+}
+
+priv fn b4a_profile_status(s: ChatState) -> str {
+    if s.b4a_enabled { return "Installed profile is on for this chat." }
+    if s.b4a_profile.is_some() { return "Installed profile is off for this chat." }
+    "Installed profile unavailable for this chat."
+}
+
+priv fn b4a_profile_command(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, path: str,
+                            args: str, pasted: bool, fresh: bool) -> Result<bool,str>
+needs { McpNative, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    match std.text.lower(args) {
+        "" | "status" => s.notice = b4a_profile_status(s),
+        "off" => {
+            if s.b4a_enabled {
+                b4a_off(mut s)
+                s.notice = "Installed profile disabled for this chat."
+            } else { s.notice = b4a_profile_status(s) }
+        },
+        "on" => {
+            if s.b4a_enabled { s.notice = b4a_profile_status(s); return .Ok(true) }
+            if pasted { s.notice = "Type /profile on directly to request a profile grant."; return .Ok(true) }
+            if !fresh { s.notice = "Use /profile on before the first turn of a fresh chat."; return .Ok(true) }
+            let plan = match b4a_prepare(s, cfg, path) {
+                .Ok(prepared) => move prepared,
+                .Err(message) => { s.notice = message.clone(); return .Ok(true) },
+            }
+            match b4a_consent_decision(watcher, mut s, plan) {
+                .Ok(true) => {
+                    s.notice = match b4a_on(mut s, move plan) {
+                        .Ok(_) => "Installed profile enabled for this chat.",
+                        .Err(message) => message.clone(),
+                    }
+                },
+                .Ok(false) => s.notice = "Installed profile declined.",
+                .Err(message) => {
+                    if message == "exit" { return .Ok(false) }
+                    s.notice = message.clone()
+                },
+            }
+        },
+        _ => s.notice = "Usage: $B4A_PROFILE_USAGE",
+    }
+    .Ok(true)
+}
+
+// Only a completed switch revokes and rules out enablement on restored history.
+priv fn b4a_consent_saved_switch(mut s: ChatState, prior_id: str) needs { McpNative } {
+    if s.session_id == prior_id { return }
+    b4a_off(mut s)
+    s.b4a_profile = .None
+}
+
+test "B4a disclosure fits completely and shows only validated names" {
+    let size = std.sys.Winsize { cols: 80, rows: 24, x_pixels: 0, y_pixels: 0 }
+    let frame = b4a_consent_frame("glob,fixture_echo,session_search", 3, 0, true, size, false)
+    assert frame.starts_with(B4A_CONSENT_TITLE) && frame.ends_with(B4A_CONSENT_HINT)
+    assert frame.contains("glob, fixture_echo, session_search") && frame.contains("Up to 3 individual workers")
+    assert frame.contains("Session history:") && !frame.contains("team workers")
+    assert b4a_consent_frame("fixture\nforged", 0, 0, false, size, false).is_empty()
+    let tiny = std.sys.Winsize { cols: 80, rows: 4, x_pixels: 0, y_pixels: 0 }
+    assert b4a_consent_frame("glob", 0, 0, false, tiny, false).is_empty()
+}

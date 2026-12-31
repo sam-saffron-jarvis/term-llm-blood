@@ -281,11 +281,14 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
     const char *err = NULL;
     if (!json_is_object(in)) goto done;
     bool create = false;
+    const char *agent = NULL;
     if (operation->kind == SESSION_SAVE) {
         json_t *id = json_object_get(in, "id");
         json_t *input_tokens = json_object_get(in, "input_tokens");
         json_t *output_tokens = json_object_get(in, "output_tokens");
-        if (json_object_size(in) != 11 || !json_is_string(id) ||
+        json_t *owner = json_object_get(in, "agent");
+        if (json_object_size(in) != 12 || !json_is_string(id) || !json_is_string(owner) ||
+            json_string_length(owner) > 255 ||
             !json_is_boolean(json_object_get(in, "usage_measured")) ||
             !json_is_integer(input_tokens) || json_integer_value(input_tokens) < 0 ||
             !json_is_integer(output_tokens) || json_integer_value(output_tokens) < 0) {
@@ -294,6 +297,12 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         }
         /* Appending never creates a database, even if the old path vanished. */
         create = json_string_length(id) == 0;
+        if (json_string_length(owner)) {
+            const char *mode = json_string_value(json_object_get(in, "mode"));
+            agent = json_string_value(owner);
+            if (!create || !mode || strcmp(mode, "chat") || strpbrk(agent, "/\\") ||
+                !strcmp(agent, ".") || !strcmp(agent, "..")) goto done;
+        }
     }
 
     char name[SESSION_MAX_PATH + 1];
@@ -309,6 +318,9 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         struct stat identity;
         bool named = false;
         if (!private_identity(absolute, &identity)) goto done;
+        // A fresh installed chat needs a canonical store: the private v1/v2
+        // schema has no owner field. Never convert or claim legacy rows here.
+        if (created && agent) go_store = true;
         if (!created) {
             if (!open_db(absolute, false, &db) || !same_file(absolute, &identity) ||
                 !sql(db, "BEGIN"))
@@ -329,7 +341,8 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             /* Validate again under the writer lock before touching existing data. */
             if (!same_file(absolute, &identity) || !open_db(absolute, true, &db) ||
                 !same_file(absolute, &identity) || !sql(db, "BEGIN IMMEDIATE") ||
-                (created && !init_store(db)) || (go_store ? d22_projection(db)!=0 : !verify_store(db, &named)))
+                (created && (go_store ? d22_fresh(db, "sessions") != 0 : !init_store(db))) ||
+                (go_store ? d22_projection(db)!=0 : !verify_store(db, &named)))
                 goto done;
             if (operation->kind == SESSION_RENAME) {
                 /* Upgrade and rename are one transaction, including reply validation. */
@@ -347,7 +360,7 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         }
     }
 
-    if (!result || (write && go_store && d22_flush(db)) || (write && !bounded_file(db))) goto done;
+    if (!result || (write && go_store && d22_flush(db, agent)) || (write && !bounded_file(db))) goto done;
     /* Check encoding and size before committing a write; never retry it. */
     if (json_dump_callback(result, append_reply, &reply, JSON_COMPACT) != 0) {
         err = SESSION_ERR_TOO_LARGE;

@@ -1,0 +1,116 @@
+namespace harness
+
+// Derived only from launch state. Nothing below is supplied by a provider,
+// saved transcript or script. Preparing a disclosure never opens a tool host.
+priv struct B4APlan {
+    names: str,
+    single: u64,
+    swarm: u64,
+    db: str,
+    path: str,
+    local: str,
+    payload: str,
+    memory: Option<LocalMemory>,
+    skill_names: str,
+    skill_defs: str,
+    private_names: str,
+}
+
+priv fn b4a_join(groups: [str]) -> str {
+    let result = ""
+    for group in groups {
+        if group.is_empty() { continue }
+        if !result.is_empty() { result.push(",") }
+        result.push(group)
+    }
+    result
+}
+
+priv fn b4a_prepare(s: ChatState, cfg: CliConfig, path: str) -> Result<B4APlan,str>
+needs { std.sys.Env } {
+    let unavailable = "Installed profile unavailable for this chat."
+    let .Some(profile) = s.b4a_profile else { return .Err(unavailable) }
+    if s.b4a_enabled || s.busy || !s.history.is_empty() || !s.session_id.is_empty() ||
+        !s.local_names.is_empty() || !s.mcp.is_empty() || s.b3_enabled || s.spawn_cap != 0 || s.swarm_cap != 0 ||
+        !s.guard.base.is_empty() || s.provider != s.launch_provider || s.model != s.launch_model {
+        return .Err(unavailable)
+    }
+    let _ = b4a_profile_eligible(profile)?
+    let regular = b4a_local_names(profile)
+    let memory_names = t52_memory_names(profile)
+    let memory: Option<LocalMemory> = .None
+    if !memory_names.is_empty() {
+        memory = .Some(LocalMemory { root: profile.chat_root.clone(), key: profile.key.clone(), names: memory_names.clone() })
+    }
+    let db = if profile.b4a_session_history && !s.session_db.is_empty() { session_path(s.session_db)? } else { "" }
+    let (extra, payload) = b4a_registry(profile, db)?
+    if !local_contains(extra, "session_read") && !local_contains(extra, "session_search") { db = "" }
+    let (skill_names, skill_defs) = if s.b4a_cli_skills || profile.skills.trim().is_empty() { ("", "") }
+        else { b4a_skill_registry(profile, s.skill_run)? }
+
+    // gpt_base established this transport at startup. Never reopen it or
+    // discover a new route when a chat command is typed.
+    let limits = if s.provider == "chatgpt" && s.base.starts_with("chatgpt:/") && s52_parent_route(cfg, s.model) == .Ok(true) {
+        b4a_delegate_limits(profile)
+    } else { S52Limits {} }
+    let children = if limits.single > 0 { b4a_delegate_names() } else { "" }
+    let local = b4a_join([regular, memory_names.clone(), extra.clone(), children])
+    let teams = if limits.swarm >= 2 { "swarm_run" } else { "" }
+    let names = b4a_join([local.clone(), skill_names.clone(), teams])
+    if names.is_empty() { return .Err("No supported profile tools available for this chat.") }
+    let private_names = b4a_join([memory_names, extra, skill_names.clone()])
+    .Ok(B4APlan { names: move names, single: limits.single, swarm: limits.swarm,
+        db: move db, path: path.clone(), local: move local, payload: move payload, memory: move memory,
+        skill_names: move skill_names, skill_defs: move skill_defs, private_names: move private_names })
+}
+
+// Called synchronously after the full disclosure and a fresh terminal grant.
+// Commit nothing until the native host has accepted the complete selection.
+priv fn b4a_on(mut s: ChatState, move plan: B4APlan) -> Result<(),str> needs { McpNative } {
+    let defs = if plan.local.is_empty() { "" } else {
+        match local_open(plan.local, s.provider, s.model, plan.path, s.base, false, plan.memory, plan.single, "", plan.payload) {
+            .Ok(value) => move value,
+            .Err(message) => {
+                let _ = McpNative.local_close()
+                return .Err(message)
+            },
+        }
+    }
+    // Swap only our own inactive-limits suffix; preserve a typed /system.
+    if s.system == s.session_system {
+        let prompt = s.system[..s.b4a_system_end].clone()
+        if !prompt.is_empty() { prompt.push("\n\n") }
+        prompt.push("## Native chat capability limits\nInstalled profile tools enabled: ${plan.names}. Use only advertised tools. Sensitive calls require separate terminal approval. No profile setting grants automatic execution.")
+        if plan.single > 0 {
+            prompt.push(" Individual workers are tool-less on the pinned parent model, with up to ${plan.single} concurrent workers.")
+        }
+        if plan.swarm > 0 { prompt.push(" Collaborative teams of 2–${plan.swarm} have only their team board; no concurrent individual workers.") }
+        s.b4a_system = prompt.clone()
+        s.system = move prompt
+    }
+    s.local_names = move plan.local
+    s.local_defs = move defs
+    s.spawn_cap = plan.single
+    s.swarm_cap = plan.swarm
+    s.b4a_names = move plan.skill_names
+    s.b4a_defs = move plan.skill_defs
+    s.b4a_private = move plan.private_names
+    s.b4a_enabled = true
+    .Ok(())
+}
+
+priv fn b4a_off(mut s: ChatState) needs { McpNative } {
+    if !s.b4a_enabled { return }
+    let _ = McpNative.local_close()
+    if !s.b4a_system.is_empty() && s.system == s.b4a_system { s.system = s.session_system.clone() }
+    s.b4a_system = ""
+    s.local_names = ""
+    s.local_defs = ""
+    s.spawn_cap = 0
+    s.swarm_cap = 0
+    s.b4a_names = ""
+    s.b4a_defs = ""
+    s.b4a_private = ""
+    s.b4a_skill_active = ""
+    s.b4a_enabled = false
+}

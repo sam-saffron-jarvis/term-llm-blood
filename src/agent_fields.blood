@@ -10,7 +10,7 @@ priv fn agent_int(value: std.json.Cursor) -> i64 fails { std.json.Bad } {
     value.as_i64()?
 }
 
-priv fn agent_tool_list(value: std.json.Cursor, ceiling: bool, chat: bool = false, chat_pref: bool = false) -> Result<Vec<str>,str> fails { std.json.Bad } {
+priv fn agent_tool_list(value: std.json.Cursor, ceiling: bool, chat: bool, chat_pref: bool, declared: [str]) -> Result<Vec<str>,str> fails { std.json.Bad } {
     let names: Vec<str> = []
     if value.kind()? == .Null { return .Ok(names) }
     if value.kind()? != .Array { return .Err("agent tool restrictions must be lists of tool names") }
@@ -19,8 +19,8 @@ priv fn agent_tool_list(value: std.json.Cursor, ceiling: bool, chat: bool = fals
         let raw = item.as_str()?
         let name = if raw == "show_image" { "show_media" } else { raw }
         if !local_contains(LOCAL_ALL, name) && name != "inspect_media" && !local_script(name) &&
-            !(chat && j52_policy_unavailable_tool(name)) &&
-            !((chat || chat_pref) && (t52_profile_restriction(name) || name == "swarm_run")) {
+            !((chat || chat_pref) && (j52_policy_unavailable_tool(name) || b4a_skill_tool_name(name) ||
+                t52_profile_restriction(name) || name == "swarm_run" || agent_has(declared, name))) {
             return .Err("agent tool restriction names an unsupported tool")
         }
         // Retain unavailable names; dropping the only member of a ceiling
@@ -93,22 +93,31 @@ priv fn agent_template_directive(text: str) -> bool {
 priv fn agent_tools(mut p: AgentProfile, value: std.json.Cursor, chat: bool) -> Result<bool,str> fails { std.json.Bad } {
     if value.kind()? == .Null { return .Ok(true) }
     if value.kind()? != .Object { return .Err("agent tools must be a mapping") }
+    // Decode declarations first so deny lists can name them irrespective of
+    // YAML key order. The legacy T52 recognizer remains independent.
+    if chat && (value.opt_field("custom")?) is .Some(custom) {
+        let (matches, declared) = (j52_policy_custom_declarations(custom, p.key)?)?
+        p.chat_memory = move matches
+        p.chat_custom_count = declared.len()
+        p.b4a_custom_names = move declared
+        match b4a_custom_parse(custom) {
+            .Ok(tools) => p.b4a_custom = move tools,
+            .Err(_) => p.b4a_error = "unsupported installed custom tool declaration",
+        }
+    }
     let cursor = value.clone()
     while (cursor.next_field()?) is .Some(field) {
         match field.key_str()? {
             "enabled" => {
-                p.enabled = (agent_tool_list(field.value, true, chat)?)?
+                p.enabled = (agent_tool_list(field.value, true, chat, false, [])?)?
                 if chat && j52_has_unavailable_tool(p.enabled.view_of()) {
                     j52_mark_inactive(mut p, "session recall")
                 }
             },
-            "disabled" => p.disabled = (agent_tool_list(field.value, false, chat)?)?,
+            "disabled" => p.disabled = (agent_tool_list(field.value, false, chat, false, p.b4a_custom_names.view_of())?)?,
             "custom" => {
                 if chat {
-                    let (matches, count) = (j52_policy_custom_declarations(field.value, p.key)?)?
-                    p.chat_memory = move matches
-                    p.chat_custom_count = count
-                    if count != 0 { j52_mark_inactive(mut p, "custom tools") }
+                    if p.chat_custom_count != 0 { j52_mark_inactive(mut p, "custom tools") }
                 } else if !agent_inert(field.value)? { return .Err("agent custom tools are unsupported") }
             },
             _ => return .Err("unknown field in agent tools"),
@@ -227,8 +236,8 @@ priv fn agent_apply_preferences(profile: AgentProfile, settings: str) -> Result<
             "provider" => { let value = agent_string(v)?.trim(); if !value.is_empty() { p.provider = value.clone() } },
             "model" => { let value = agent_string(v)?.trim(); if !value.is_empty() { p.model = value.clone() } },
             "max_turns" => { if v.kind()? != .Null { p.max_turns = agent_int(v)? } },
-            "tools_enabled" => p.pref_enabled = (agent_tool_list(v, true, false, named_chat)?)?,
-            "tools_disabled" => p.pref_disabled = (agent_tool_list(v, false, false, named_chat)?)?,
+            "tools_enabled" => p.pref_enabled = (agent_tool_list(v, true, false, named_chat, p.b4a_custom_names.view_of())?)?,
+            "tools_disabled" => p.pref_disabled = (agent_tool_list(v, false, false, named_chat, p.b4a_custom_names.view_of())?)?,
             "allowed_models" => {
                 if is_builtin {
                     let entries = (agent_model_list(v)?)?

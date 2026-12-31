@@ -87,7 +87,7 @@ static int legacy_session(sqlite3 *db) {
         (v == 1 &&
          d22_exec(db,
                   "CREATE TABLE blood_session_names(number INTEGER PRIMARY KEY,name TEXT NOT NULL)")) ||
-        d22_flush(db))
+        d22_flush(db, NULL))
         return -1;
     if (d22_num(db, "SELECT (SELECT count(*) FROM sessions)=(SELECT count(*) FROM blood_sessions) AND "
                     "(SELECT count(*) FROM messages)=2*(SELECT count(*) FROM blood_turns)") != 1)

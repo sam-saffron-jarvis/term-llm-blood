@@ -82,7 +82,8 @@ needs { SessionNative, std.sys.Env } {
     // A resume alone does not replace the saved provider. Only an explicit
     // cross-provider switch updates it, atomically with a completed exchange.
     let saved = session_save(path, s.session_id, "chat", s.provider, s.history[last].model,
-        line, s.history[last].text, s.session_tools.view_of(), s.session_provider_changed)?
+        line, s.history[last].text, s.session_tools.view_of(), s.session_provider_changed,
+        0, 0, false, s.session_agent)?
     s.session_id = saved.id.clone()
     s.session_provider_changed = false
     s.history[last - 1].saved_user = session_safe_text(line, SESSION_STORE_VISIBLE_LIMIT)
@@ -182,7 +183,10 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
 
 priv fn chat_loop(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, path: str, initial: str) -> Result<bool,str>
 needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Net,std.sys.Tty,std.sys.Signals } {
-    if !initial.trim().is_empty() && !chat_submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
+    defer { b4a_off(mut s) }
+    let fresh = initial.trim().is_empty()
+    if !fresh && !chat_submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
+    let draft_pasted = false
     let notice_at: u64 = 0
     loop {
         // Only transient messages time out. Never dismiss a decision or
@@ -235,6 +239,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<paste-too-large>" || (s.panel.is_empty() && key.starts_with("<paste>")) {
             if s.panel.is_empty() {
                 s.notice = chat_apply_paste(mut s.edit, key)
+                if key.starts_with("<paste>") && s.notice.is_empty() { draft_pasted = true }
                 s.quit_at = 0
                 notice_at = 0
             }
@@ -243,8 +248,10 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         notice_at = 0
         if chat_in_saved_panel(s) {
             let was_advanced = s.b3_enabled
+            let prior_id = s.session_id.clone()
             chat_saved_key(mut s, key)
             if was_advanced && !s.b3_enabled { b3_reset() }
+            b4a_consent_saved_switch(mut s, prior_id)
             continue
         }
         if !s.panel.is_empty() { chat_panel_key(mut s,key); continue }
@@ -267,7 +274,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-e>" { s.details = !s.details; s.notice = if s.details { "Details on" } else { "Details off" }; continue }
         if key == "<ctrl-l>" { s.previous = ""; continue }
         if key == "<tab>" {
-            let commands = palette_commands("")
+            let commands = palette_commands("", s.b4a_profile.is_some())
             if chat_complete(mut s.edit,commands.view_of()) {
                 s.notice = ""
             } else {
@@ -297,6 +304,9 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-d>" && s.edit.text.is_empty() { return .Ok(true) }
         if key == "<ctrl-y>" { chat_copy(mut s); continue }
         if key == "<ctrl-k>" || key == "<ctrl-n>" {
+            b4a_off(mut s)
+            fresh = true
+            draft_pasted = false
             b3_idle_clear(mut s)
             code_reset(); let _ = local_native("clear","{}")
             let _ = chat_command(mut s, if key == "<ctrl-n>" { "/new" } else { "/clear" })
@@ -304,13 +314,22 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             s.edit = ChatEdit {}
             continue
         }
-        if key == "<esc>" { chat_edit_discard(mut s.edit); s.scroll = 0; continue }
+        if key == "<esc>" { chat_edit_discard(mut s.edit); draft_pasted = false; s.scroll = 0; continue }
         if key != "<enter>" { let _ = chat_main_edit(mut s.edit,key,s.cols,s.rows); continue }
         if s.edit.text.trim().is_empty() { continue }
         let line = s.edit.text.clone()
         let text = b33_trim_space(line)
         let at = chat_command_word(text)
-        if std.text.lower(text[..at]) == "/save" {
+        let command = std.text.lower(text[..at])
+        let pasted = draft_pasted
+        draft_pasted = false
+        if command == "/profile" {
+            // A local consent request is not provider text or prompt recall.
+            chat_edit_discard(mut s.edit)
+            if !b4a_profile_command(watcher, mut s, cfg, path, text[at..].trim(), pasted, fresh)? { return .Ok(true) }
+            continue
+        }
+        if command == "/save" {
             // Metadata-only commands must not replace any recalled prompts.
             chat_name_saved(mut s, text[at..])
             chat_edit_discard(mut s.edit)
@@ -318,8 +337,10 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         }
         chat_remember(mut s.edit)
         let was_advanced = s.b3_enabled
+        let prior_id = s.session_id.clone()
         if chat_saved_command(mut s, line) {
             if was_advanced && !s.b3_enabled { b3_reset() }
+            b4a_consent_saved_switch(mut s, prior_id)
             continue
         }
         s.scroll = 0
@@ -334,8 +355,9 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             }
             continue
         }
-        let command = std.text.lower(text[..at])
         if command == "/clear" || command == "/new" {
+            b4a_off(mut s)
+            fresh = true
             b3_idle_clear(mut s)
             code_reset(); let _ = local_native("clear","{}")
         }
@@ -343,6 +365,8 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         let action = chat_command(mut s, line)
         if action == "quit" { return .Ok(true) }
         if action == "model" {
+            let prior_model = s.model.clone()
+            let prior_provider = s.provider.clone()
             s.notice = match chat_model_apply(mut s, cfg, path, chat_model_argument(line)) {
                 .Ok(true) => {
                     s.session_provider_changed = true
@@ -350,6 +374,10 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
                 },
                 .Ok(false) => "Model: ${s.provider}:${s.model}",
                 .Err(message) => message.clone(),
+            }
+            if s.provider != prior_provider || s.model != prior_model {
+                b4a_off(mut s)
+                s.b4a_profile = .None
             }
             notice_at = 0
             continue
@@ -359,6 +387,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             if std.text.lower(token) == "/skills" {
                 match chat_skill_command(mut s, line) {
                     .Ok(.Some((authored, activation))) => {
+                        fresh = false
                         if !chat_submit(watcher, mut s, cfg, authored, activation)? { return .Ok(true) }
                     },
                     .Ok(.None) => {},
@@ -368,6 +397,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             continue
         }
         if action != "send" { continue }
+        fresh = false
         if !chat_submit(watcher, mut s, cfg, line)? { return .Ok(true) }
     }
 }

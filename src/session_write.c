@@ -131,7 +131,7 @@ static bool save_turn_row(sqlite3 *db, sqlite3_int64 number, const char *model,
 
 json_t *session_write(sqlite3 *db, json_t *in, const char **err) {
     *err = "invalid session save";
-    if (!json_is_object(in) || json_object_size(in) != 11) return NULL;
+    if (!json_is_object(in) || json_object_size(in) != 12) return NULL;
     const char *id = save_string(json_object_get(in, "id"), 32);
     const char *mode = save_string(json_object_get(in, "mode"), 4);
     const char *provider = save_string(json_object_get(in, "provider"), SESSION_MAX_METADATA);

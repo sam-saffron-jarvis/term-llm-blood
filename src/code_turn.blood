@@ -114,7 +114,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
     let search_defs = skill_search_defs(s.skill_run)
     let search_enabled = !search_defs.is_empty()
     // With no advertised tools, keep chat_submit's existing failed-turn path.
-    if !search_enabled && !s.code_enabled && s.mcp.is_empty() && s.local_names.is_empty() {
+    if !search_enabled && !s.code_enabled && s.mcp.is_empty() && s.local_names.is_empty() && s.b4a_defs.is_empty() {
         let wire = chat_skill_wire(initial, activation)?
         return chat_transfer(watcher,mut s,base,wire)
     }
@@ -143,6 +143,10 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
         body = move merged
     }
     if !s.mcp.is_empty() { let merged = mcp_body(body,s.mcp)?; body = move merged }
+    if s.b4a_enabled && !s.b4a_defs.is_empty() {
+        let merged = mcp_body(body, s.b4a_defs)?
+        body = move merged
+    }
     if search_enabled { let merged = mcp_body(body,search_defs)?; body = move merged }
     let input: u64 = 0
     let output: u64 = 0
@@ -172,6 +176,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                 if s.swarm_cap < 2 { return .Err("Tool is not enabled") }
                 continue
             }
+            if s.b4a_enabled && local_contains(s.b4a_names, c.name) { continue }
             if s.code_enabled && local_script(c.name) { continue }
             if local_contains(s.local_names,c.name) { continue }
             if s.mcp.is_empty() || !mcp_known(c.name) { return .Err("Tool is not enabled") }
@@ -191,7 +196,8 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
             let intro = if first { stream.turn.content.clone() } else { "" }
             first = false
             let team = c.name == "swarm_run"
-            tool_rows_start(mut s, c.name, if team { "" } else { c.arguments.clone() }, intro)
+            let sensitive = s.b4a_enabled && local_contains(s.b4a_private, c.name)
+            tool_rows_start(mut s, c.name, if team || sensitive { "" } else { c.arguments.clone() }, intro)
             let _ = chat_draw(mut s)?
             if c.name == "search_skills" {
                 let receipt = match skill_search(s.skill_run,c.arguments) {
@@ -202,12 +208,21 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                 results.push(move receipt)
                 continue
             }
+            let skill = s.b4a_enabled && local_contains(s.b4a_names, c.name)
             let builtin = local_contains(s.local_names,c.name)
             let script = s.code_enabled && local_script(c.name)
             let single = s.spawn_cap > 0 && (c.name == "spawn_agent" || c.name == "continue_agent")
             let build = single && c.name == "spawn_agent" && b2_spawn_requested(c.arguments)
             let advanced = s.b3_enabled && b3_advanced_call(c)
-            let receipt = if advanced {
+            let receipt = if skill {
+                match b4a_skill_dispatch(watcher, mut s, cfg, c) {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        if error == "exit" || error == "interrupted" { return .Err(error) }
+                        "Tool error: $error"
+                    },
+                }
+            } else if advanced {
                 match b3_dispatch(watcher, mut s, cfg, c) {
                     .Ok(value) => value,
                     .Err(error) => {
@@ -236,7 +251,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                 s.guard_event = ""
             }
             if !s.session_db.is_empty() {
-                if builtin || script || team {
+                if builtin || script || team || skill {
                     session_note_tool(mut s.session_tools,c.name)
                 } else {
                     session_note_tool(mut s.session_tools,"mcp")
@@ -249,7 +264,10 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                 s.code_trace.push(b2_build_trace(c.name, receipt))
             } else if s.code_trace.len() < 32768 {
                 if !s.code_trace.is_empty() { s.code_trace.push("\n") }
-                if team {
+                if sensitive {
+                    // Exact arguments belong in the grant, not the Inspector.
+                    s.code_trace.push("${c.name} | Status: ${tool_outcome(c.name, receipt)}")
+                } else if team {
                     let summary = b3_trace(c.name, receipt) ?? "swarm_run | Status: ${tool_outcome(c.name, receipt)}"
                     s.code_trace.push(summary)
                 }

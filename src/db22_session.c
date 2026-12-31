@@ -77,15 +77,23 @@ static int flush_usage(sqlite3 *db) {
                         "FROM temp.d22_usage u WHERE s.id=u.id;");
 }
 
-int d22_flush(sqlite3 *db) {
-    // Newly created sessions have no main row. Never rewrite pre-existing parts.
-    if (d22_exec(db, "INSERT INTO "
-                     "main.sessions(number,id,mode,provider,provider_key,model,created_at,updated_at,"
-                     "origin,name,summary) SELECT "
-                     "number,id,mode,provider,provider,model,created_at,updated_at,'tui','',coalesce(("
-                     "SELECT substr(user_text,1,120) FROM blood_turns t WHERE t.session_number=s.number "
-                     "AND t.seq=1),'') FROM blood_sessions s WHERE NOT EXISTS(SELECT 1 FROM d22_before "
-                     "b WHERE b.number=s.number);"
+int d22_flush(sqlite3 *db, const char *agent) {
+    // The broker sets agent only on a single new installed chat. Bind at
+    // creation; appends and renames must never change a prior row's owner.
+    static const char insert[] =
+        "INSERT INTO main.sessions(number,id,mode,provider,provider_key,model,created_at,updated_at,"
+        "origin,name,agent,summary) SELECT "
+        "number,id,mode,provider,provider,model,created_at,updated_at,'tui','',?1,coalesce(("
+        "SELECT substr(user_text,1,120) FROM blood_turns t WHERE t.session_number=s.number "
+        "AND t.seq=1),'') FROM blood_sessions s WHERE NOT EXISTS(SELECT 1 FROM d22_before "
+        "b WHERE b.number=s.number)";
+    sqlite3_stmt *create = NULL;
+    int ok = sqlite3_prepare_v2(db, insert, -1, &create, NULL) == SQLITE_OK &&
+             sqlite3_bind_text(create, 1, agent, -1, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_step(create) == SQLITE_DONE && (!agent || sqlite3_changes(db) == 1);
+    if (sqlite3_finalize(create) != SQLITE_OK || !ok)
+        return -1;
+    if (d22_exec(db,
                      "CREATE TEMP TABLE d22_append AS SELECT t.*,s.id,s.updated_at FROM blood_turns t "
                      "JOIN blood_sessions s ON s.number=t.session_number LEFT JOIN d22_before b ON "
                      "b.number=s.number WHERE t.seq>coalesce(b.turns,0);"))

@@ -29,7 +29,7 @@ int d22_session_rows_selected(sqlite3 *, sqlite3_int64 number);
 int d22_projection(sqlite3 *);
 /* Requires validated Go schema and registered d22_time. Zero may mean no pairs. */
 int d22_projection_selected(sqlite3 *, sqlite3_int64 number);
-int d22_flush(sqlite3 *);
+int d22_flush(sqlite3 *, const char *);
 int d22_web_open(sqlite3 *);
 int d22_proxy_old(sqlite3 *, int64_t);
 int d22_grant_insert(sqlite3 *, const char *, json_t *);
