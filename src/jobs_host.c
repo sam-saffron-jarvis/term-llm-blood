@@ -95,7 +95,8 @@ done:
     return ok;
 }
 static const char *field(json_t *j, const char *k) { return json_string_value(json_object_get(j, k)); }
-// Top bit represents an HTTP status, zero a local/transport failure.
+// Returns a byte count, 10,000,000 + an HTTP status, or zero on transport failure.
+// For a bounded local definition validation reply, return 20,000,000 + byte count.
 uint64_t term_jobs_io(uint64_t op, const uint8_t *wire, size_t len, uint8_t *out, size_t cap) {
     json_t *j = json_loadb((const char *)wire, len, JSON_REJECT_DUPLICATES, NULL);
     if (!j)
@@ -149,6 +150,16 @@ uint64_t term_jobs_io(uint64_t op, const uint8_t *wire, size_t len, uint8_t *out
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (status < 200 || status > 299) {
         result = 10000000 + status;
+        // Only accept detailed validation failures for local definition mutations.
+        // A remote jobs endpoint must not be able to write its error to the terminal.
+        const char local[] = "http://127.0.0.1";
+        char *peer = NULL;
+        if (status == 400 && *body && (!strcmp(method, "POST") || !strcmp(method, "PATCH")) &&
+            !strncmp(server, local, sizeof(local) - 1) &&
+            strchr(":/", server[sizeof(local) - 1]) && buf.n && buf.n <= 1024 &&
+            curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &peer) == CURLE_OK && peer &&
+            !strcmp(peer, "127.0.0.1"))
+            result = 20000000 + buf.n;
         goto done;
     }
     json_t *reply = json_loadb((const char *)out, buf.n, JSON_REJECT_DUPLICATES, NULL);

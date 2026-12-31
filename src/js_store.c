@@ -52,7 +52,19 @@ sqlite3 *js_open(void) {
     snprintf(path, sizeof path, "%s/jobs.sqlite3", dir);
     int fd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (fd < 0 || fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077) ||
-        s.st_nlink != 1 || flock(fd, LOCK_EX | LOCK_NB))
+        s.st_nlink != 1)
+        return NULL;
+    // The listener can exit just before its scheduler finishes reaping a
+    // worker and commits the interrupted receipt. Allow a bounded handover,
+    // never a second owner or a separate lock inode after a path replacement.
+    for (int i = 0; flock(fd, LOCK_EX | LOCK_NB); ++i) {
+        if (errno != EWOULDBLOCK || i >= 50)
+            return NULL;
+        usleep(10000);
+    }
+    struct stat locked;
+    if (lstat(path, &locked) || locked.st_dev != s.st_dev || locked.st_ino != s.st_ino ||
+        locked.st_nlink != 1 || locked.st_uid != geteuid() || (locked.st_mode & 077))
         return NULL;
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(path, &db,
@@ -121,7 +133,11 @@ int js_due(sqlite3 *db, int startup) {
     int once = !strcmp(kind, "once");
     int bad = js_sql(db, "BEGIN IMMEDIATE");
     if (!bad && (!startup || !strcmp(js_text(job, "misfire_policy"), "run"))) {
-        json_t *r = js_queue(db, job, kind, scheduled);
+        // Go labels autonomous runs "schedule", not the job's trigger type.
+        // Retain the historical labels for existing program and text jobs.
+        int named = !strcmp(js_text(job, "runner_type"), "llm") &&
+                    json_object_get(json_object_get(job, "runner_config"), "agent_name");
+        json_t *r = js_queue(db, job, named ? "schedule" : kind, scheduled);
         json_decref(r);
     }
     if (once)

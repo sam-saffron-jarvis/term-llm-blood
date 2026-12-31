@@ -1,7 +1,7 @@
-#include "js.h"
+#include "b7a_result.h"
 
 /* A process can emit arbitrary bytes, or be clipped mid-codepoint. */
-static json_t *js_output(const char *text) {
+json_t *js_output(const char *text) {
     if (!text)
         text = "";
     json_t *value = json_string(text);

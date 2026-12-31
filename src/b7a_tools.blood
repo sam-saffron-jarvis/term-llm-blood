@@ -1,0 +1,87 @@
+namespace harness
+
+extern service B7AToolsNative {
+    fn scope(op: u64, payload: [u8], mut out: [u8]) -> u64 = "term_b7a_tools";
+}
+
+priv struct B7ATools { active: bool = false }
+priv struct B7AToolPlan { name: str, arguments: str }
+
+priv fn b7a_tools_native(op: u64, payload: str) -> Result<str,str> needs { B7AToolsNative } {
+    let cap: u64 = if op == 3 { 48 * 1024 + 1 } else { 16 * 1024 + 1 }
+    let out = std.bytes.Bytes.zeroed(cap)
+    let n = B7AToolsNative.scope(op,std.bytes.of_str(payload),mut out.slice_mut(0,cap))
+    if n == 0 || n > cap { return .Err("invalid or oversized job read request or result") }
+    let text = out.to_str_range(1,n) catch { std.Malformed { .. } => return .Err("invalid job read result") }
+    let status = out.view_of()[0]
+    if status == 43u8 { return .Ok(move text) }
+    if status == 45u8 { return .Err(move text) }
+    .Err("invalid job read result")
+}
+
+// Only call after the current job's explicit read_dir:[cwd] and tools:read_file
+// have passed definition and effective installed-profile checks. The native
+// scope is verified against the worker's actual cwd, not model arguments.
+priv fn b7a_tools_open(cwd: str, config: str) -> Result<B7ATools,str> needs { B7AToolsNative } {
+    let _ = b7a_tools_native(0,"{\"cwd\":${std.json.encode(cwd)},\"config\":${std.json.encode(config)}}")?
+    .Ok(B7ATools { active: true })
+}
+
+priv fn b7a_tools_close(scope: B7ATools) needs { B7AToolsNative } {
+    if scope.active { let _ = b7a_tools_native(1,"") }
+}
+
+priv fn b7a_tools_definitions(scope: B7ATools) -> Result<str,str> needs { McpNative } {
+    if !scope.active { return .Err("job read scope is not open") }
+    let definition = b1_definition("read_file")?
+    .Ok("[$definition]")
+}
+
+// Planning canonicalizes the arguments without opening a target. No model
+// supplied name other than read_file has either validation or execution.
+priv fn b7a_tools_plan(scope: B7ATools, call: CodeCall) -> Result<B7AToolPlan,str> needs { B7AToolsNative } {
+    if !scope.active || call.name != "read_file" { return .Err("tool is not enabled for this job") }
+    let args = b7a_tools_native(2,call.arguments)?
+    .Ok(B7AToolPlan { name: "read_file", arguments: move args })
+}
+
+priv fn b7a_tools_error(reason: str) -> B6AToolResult {
+    B6AToolResult { text: "Tool error: $reason", error: true }
+}
+
+priv fn b7a_tools_execute(scope: B7ATools, plan: B7AToolPlan, deadline_ns: u64) -> B6AToolResult
+needs { B7AToolsNative, McpNative, std.sys.Clock } {
+    if !scope.active || plan.name != "read_file" { return b7a_tools_error("tool is not enabled for this job") }
+    let now = std.sys.Clock.now() / 1000000
+    let deadline = std.num.min(now + 3000,deadline_ns / 1000000)
+    if deadline <= now || McpNative.b4b_tool_scope(1,deadline) != 0 {
+        return b7a_tools_error("job read deadline unavailable or exceeded")
+    }
+    defer { let _ = McpNative.b4b_tool_scope(0,0) }
+    if McpNative.b4b_tool_scope(2,0) != 0 { return b7a_tools_error("job read interrupted") }
+    match b7a_tools_native(3,plan.arguments) {
+        .Ok(value) => B6AToolResult { text: move value, error: false },
+        .Err(reason) => b7a_tools_error(reason),
+    }
+}
+
+test "B7a job readers do not use an absent or unrelated capability" {
+    provide { B7AToolsNative, McpNative, std.sys.Clock.Fixed } {
+        let closed = B7ATools {}
+        let active = B7ATools { active: true }
+        assert b7a_tools_definitions(closed).is_err()
+        let defs = b7a_tools_definitions(active).value()?
+        let list = std.json.Cursor.new(defs)
+        assert list.index(0)?.field("function")?.field("name")?.as_str()? == "read_file"
+        assert list.next_elem()?.is_some() && list.next_elem()?.is_none()
+        for name in ["shell","glob","grep","write_file","manage_workspace","spawn_agent"] {
+            let call = CodeCall { id: "synthetic", name: name.clone(), arguments: r#"{"path":"sample.txt"}"# }
+            assert b7a_tools_plan(active,call).is_err()
+            let outcome = b7a_tools_execute(active,B7AToolPlan { name: name.clone(), arguments: call.arguments.clone() },1)
+            assert outcome.error && outcome.text.contains("not enabled")
+        }
+        let read = CodeCall { id: "synthetic", name: "read_file", arguments: r#"{"path":"sample.txt"}"# }
+        assert b7a_tools_plan(closed,read).is_err()
+        assert b7a_tools_plan(active,read).is_err()
+    }
+}

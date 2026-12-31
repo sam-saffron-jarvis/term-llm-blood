@@ -12,7 +12,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles](B4a.md) and [Code Mode](B4b.md) verified for documented tools |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
-| B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
+| B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Scheduled agent execution](B7a.md) verified; delivery to the originating chat next |
 | B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | Queued |
 
 ## Acceptance
@@ -111,3 +111,11 @@ In real Chromium the parent read the first file, launched a named worker on its 
 The same browser task worked on pinned Go under a session workspace grant. B6b completed the parent read but did not launch the worker. B6c used three one-time decisions: parent read, launch and child read. This proves the user journey, not identical permission or lifecycle semantics. The existing frontend assets are unchanged. See [B6c](B6c.md) for the exact one-level, one-worker limits.
 
 Final verification: 1,342 native tests, 1,008 executable scripts, Go controls and independent re-review passed.
+
+## B7a · Run an installed agent in the background
+
+Pinned Go and Blood both executed the same definition and used the real workspace value in the answer. The earlier B6c build rejected the definition before inference. Four separate runs, including a once trigger and a manual cron run, made four reads and eight provider requests. The once job disabled itself, and triggering the cron job manually did not move its next occurrence. Restart did not replay interrupted work.
+
+A completed refusal is a failed job but still a measured turn. The fixture recorded 23 input and 9 output tokens for one such reply without returning the text. A cancelled or truncated second reply did not count as complete. This first path is local, single-worker, explicitly read-only, and does not create a persistent agent session. See [B7a](B7a.md).
+
+Final verification: 1,348 native tests, 1,013 executable scripts, Go controls and independent re-review passed.

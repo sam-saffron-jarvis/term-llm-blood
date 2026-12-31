@@ -189,10 +189,27 @@ static int runnable(sqlite3 *db) {
         "coalesce(json_type(runner_config,'$.args'),'array')!='array' OR EXISTS(SELECT 1 FROM "
         "json_each(j.runner_config,'$.args') WHERE type!='text') OR EXISTS(SELECT 1 FROM "
         "json_each(j.runner_config) WHERE key NOT IN ('command','args','cwd','shell') OR (key='shell' "
-        "AND type!='false')) WHEN 'llm' THEN "
+        "AND type!='false')) WHEN 'llm' THEN CASE WHEN json_type(runner_config,'$.agent_name') "
+        "IS NOT NULL THEN "
+        // A stored named job must retain explicit authority at rest. The private
+        // child also repeats the full definition and current profile checks.
+        "json_type(runner_config,'$.agent_name')!='text' OR "
+        "trim(json_extract(runner_config,'$.agent_name'))='' OR "
+        "json_type(runner_config,'$.instructions') IS NOT 'text' OR "
+        "json_type(runner_config,'$.cwd') IS NOT 'text' OR "
+        "json_extract(runner_config,'$.cwd') NOT GLOB '/?*' OR "
+        "json_extract(runner_config,'$.tools') IS NOT 'read_file' OR "
+        "json_array_length(runner_config,'$.read_dir') IS NOT 1 OR "
+        "json_extract(runner_config,'$.read_dir[0]') IS NOT json_extract(runner_config,'$.cwd') OR "
+        "json_type(runner_config,'$.persist_session') IS NOT 'false' OR "
+        "json_type(runner_config,'$.max_turns') IS NOT 'integer' OR "
+        "json_extract(runner_config,'$.max_turns') NOT BETWEEN 1 AND 8 OR "
+        "EXISTS(SELECT 1 FROM json_each(j.runner_config) WHERE key NOT IN "
+        "('agent_name','instructions','cwd','provider','model','tools','read_dir','max_turns',"
+        "'persist_session') OR (key IN ('provider','model') AND type!='text')) ELSE "
         "coalesce(json_extract(runner_config,'$.provider'),'ollama')!='ollama' OR "
         "coalesce(json_type(runner_config,'$.instructions'),'')!='text' OR EXISTS(SELECT 1 FROM "
-        "json_each(j.runner_config) WHERE key NOT IN ('instructions','provider','model','cwd')) ELSE 1 "
+        "json_each(j.runner_config) WHERE key NOT IN ('instructions','provider','model','cwd')) END ELSE 1 "
         "END";
     return d22_num(db, unsafe) == 0 ? 0 : -1;
 }

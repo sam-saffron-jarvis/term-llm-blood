@@ -44,6 +44,10 @@ In the named web agent, use **Add → Upload file** for up to four UTF-8 `.txt` 
 
 A named web agent can delegate to an explicitly allowed installed worker. Approve its launch, watch its progress, and reload while it runs. A child file read needs a separate decision. The worker runs inside one parent response; it is not a detached session. [Usage and limits](B6c.md).
 
+## Run an installed agent in the background
+
+Use `serve jobs` and the ordinary v2 `jobs` client to schedule a named, read-only agent. An explicit workspace and tool policy are required. The server runs the job in a separate process; the client can follow the active run and its recorded tool events. [Usage and limits](B7a.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.
