@@ -68,6 +68,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Resolve new OpenCode Go chat models on custom endpoints](B8d.md)** — Look up ordinary model IDs on an explicit direct base before starting Chat Completions.
 - **[Route new Muse Spark and Gemini models](B8e.md)** — Use Responses or Gemini streaming for unpinned models on a direct OpenCode Go custom base.
 - **[Route delegated OpenCode models by their live catalog](B8f.md)** — Stream Chat Completions, Responses, Messages or Gemini using the authorized proxy route and separate public metadata.
+- **[Honor advertised OpenCode effort and token budgets](B8g.md)** — Resolve exact model IDs first, then apply advertised effort levels to supported delegated routes.
 
 ## Where to look
 

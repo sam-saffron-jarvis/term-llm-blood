@@ -19,18 +19,18 @@ priv fn b8f_reserved_family(selected: str) -> bool {
     }
 }
 
-// Keep preflight pure. Legacy pinned spellings, the cross-provider fast
-// selector and effort-suffixed requests need their existing dispatch paths.
+// Keep preflight pure. Legacy pinned spellings and the cross-provider fast
+// selector need their existing dispatch paths. Effort suffixes may be literal.
 priv fn b8f_candidate(selected: str) -> bool {
     if !pv_selector_valid_model(selected) || selected.contains("://") { return false }
-    // Any plain selector might resolve to a Gemini path. Reject unsafe
+    // Any selector might resolve to a Gemini path. Reject unsafe
     // segments before discovery, not after we have received the family hint.
     if selected.ends_with("/") || selected.contains("//") { return false }
     for part in selected.split("/") {
         if part == "." || part == ".." { return false }
     }
     let folded = std.text.lower(selected)
-    folded != "fast" && !b8d_pinned(folded) && b8d_live_effort(folded,folded).is_empty()
+    folded != "fast" && !b8d_pinned(folded)
 }
 
 // The requested ID and JSON schema names are ASCII. Only Kelvin sign and
@@ -60,35 +60,13 @@ priv fn b8f_catalog_key(object: std.json.Cursor, name: str, folded: bool) -> Opt
     found
 }
 
-priv fn b8f_available_id(doc: str, selected: str) -> Result<str,str> fails { std.json.Bad } {
-    let docs = std.json.Cursor.new(doc)
-    let .Some(root) = docs.next_doc()? else { return .Err(B8D_CATALOG_INVALID) }
-    if !docs.at_end() || root.kind()? != .Object { return .Err(B8D_CATALOG_INVALID) }
-    let .Some(rows_key) = b8f_catalog_key(root,"data",true)? else { return .Err(B8D_CATALOG_INVALID) }
-    let rows = root.field(rows_key)?
-    if rows.kind()? != .Array { return .Err(B8D_CATALOG_INVALID) }
-    let folded = std.text.lower(selected)
-    let matches: Vec<str> = []
-    let count: u64 = 0
-    while (rows.next_elem()?) is .Some(row) {
-        count += 1
-        if count > 4096 { return .Err("OpenCode Go live model catalog has too many items") }
-        let id = b8d_catalog_id(row)?
-        if b8f_ascii_fold(b22_go_trim(id)) == folded { matches.push(id) }
-    }
-    if matches.is_empty() { return .Err(B8F_MODEL_MISSING) }
-    // Go sorts by trimmed ID before building its case-insensitive map. Keep
-    // the raw spelling for the exact public map join, not for the wire ID.
-    matches.sort_by { a, b => std.text.cmp(b22_go_trim(b),b22_go_trim(a)).then(std.text.cmp(b,a)) }
-    .Ok(matches[0].clone())
-}
-
+// Exact-only projection of the same scoped scan used for effort variants.
 priv fn b8f_available(selected: str, doc: str) -> Result<str,str> {
-    if !b8f_candidate(selected) { return .Err("unsupported OpenCode Go delegated model selection") }
-    if doc.len() > 4194304 { return .Err("OpenCode Go live model catalog is too large") }
-    let (syntax_error, _) = b22_json_error(doc)
-    if !syntax_error.is_empty() { return .Err(B8D_CATALOG_INVALID) }
-    b8f_available_id(doc,selected) catch { _ => .Err(B8D_CATALOG_INVALID) }
+    let ids = b8g_available(selected,doc)?
+    if ids.len() != 1 || b8f_ascii_fold(b22_go_trim(ids[0])) != std.text.lower(selected) {
+        return .Err(B8F_MODEL_MISSING)
+    }
+    .Ok(ids[0].clone())
 }
 
 priv fn b8f_catalog_string(object: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
@@ -109,50 +87,11 @@ priv fn b8f_metadata_protocol(raw: str) -> u64 {
     0
 }
 
-priv fn b8f_metadata_limit(model: std.json.Cursor) -> u64 fails { std.json.Bad } {
-    let .Some(limit_key) = b8f_catalog_key(model,"limit",true)? else { return 0 }
-    let limit = model.field(limit_key)?
-    let .Some(output_key) = b8f_catalog_key(limit,"output",true)? else { return 0 }
-    let output = limit.field(output_key)?
-    if output.kind()? == .Null { return 0 }
-    let n = output.as_i64()?
-    if n > 0 { n.to_u64() } else { 0 }
-}
-
-priv fn b8f_public_target(selected: str, id: str, doc: str) -> Result<(OcTarget,u64),str> fails { std.json.Bad } {
-    let docs = std.json.Cursor.new(doc)
-    let .Some(root) = docs.next_doc()? else { return .Err(B8F_METADATA_INVALID) }
-    if !docs.at_end() || root.kind()? != .Object { return .Err(B8F_METADATA_INVALID) }
-    let fallback = (OcTarget { model: selected.clone() }, b8d_live_protocol(std.text.lower(selected)))
-    let .Some(provider_key) = b8f_catalog_key(root,"opencode-go",false)? else { return .Ok(fallback) }
-    let provider = root.field(provider_key)?
-    let npm = b8f_catalog_string(provider,"npm")?
-    let .Some(models_key) = b8f_catalog_key(provider,"models",true)? else { return .Ok(fallback) }
-    let models = provider.field(models_key)?
-    let .Some(model_key) = b8f_catalog_key(models,id,false)? else { return .Ok(fallback) }
-    let model = models.field(model_key)?
-    let marker = npm
-    if (b8f_catalog_key(model,"provider",true)?) is .Some(route_key) {
-        let route = model.field(route_key)?
-        let endpoint = b8f_catalog_string(route,"endpoint")?
-        let model_npm = b8f_catalog_string(route,"npm")?
-        // Go picks the first literally nonempty value, even whitespace, then
-        // normalizes it for classification. An unknown value means Chat.
-        if !endpoint.is_empty() { marker = endpoint }
-        else if !model_npm.is_empty() { marker = model_npm }
-    }
-    let limit = b8f_metadata_limit(model)?
-    .Ok((OcTarget { model: selected.clone(), limit: limit }, b8f_metadata_protocol(marker)))
-}
-
-// Pass only IDs already proved by b8f_available. A public-only row cannot
-// confer availability, change the selected wire ID or choose a destination.
+// Resolve a literal with the same protocol, output and reasoning metadata as
+// variants. Preserve caller spelling and never infer an effort from the ID.
 priv fn b8f_catalog_resolve(selected: str, id: str, doc: str) -> Result<(OcTarget,u64),str> {
     if !b8f_candidate(selected) || b8f_ascii_fold(b22_go_trim(id)) != std.text.lower(selected) {
         return .Err(B8F_MODEL_MISSING)
     }
-    if doc.len() > 8388608 { return .Err("OpenCode Go public model metadata is too large") }
-    let (syntax_error, _) = b22_json_error(doc)
-    if !syntax_error.is_empty() { return .Err(B8F_METADATA_INVALID) }
-    b8f_public_target(selected,id,doc) catch { _ => .Err(B8F_METADATA_INVALID) }
+    .Ok(b8g_route(selected,"",b8g_catalog_metadata(id,doc)?))
 }

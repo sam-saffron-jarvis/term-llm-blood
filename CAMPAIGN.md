@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database migrations](B8b.md), [Zen](B8c.md), direct and [delegated OpenCode](B8f.md) verified for documented configurations; SDK still required |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database upgrades](B8b.md), [Zen](B8c.md) and [OpenCode effort routing](B8g.md) verified; SDK still required |
 
 ## Acceptance
 
@@ -175,3 +175,11 @@ Go and the standalone CLI completed eight delegated cases, including all four pr
 Four historical tests exposed discovery traffic on near-misses of pinned IDs. Unrecognized variants in those 21 families now stay on the previous SDK path before native I/O. All 42 boundary cases and a distinct-family positive control passed. The original three direct and four delegated plain probes now all complete. Effort suffixes for new delegated IDs still require the SDK here.
 
 Final verification: 1,369 native tests, 1,045 executable scripts, Go controls and independent review passed.
+
+## B8g · Honor advertised OpenCode effort and token budgets
+
+All four unpinned `-high` requests failed before HTTP on standalone B8f and completed on Go and B8g. With the same synthetic limits, the wire fields matched: `reasoning_effort` on Chat, `reasoning.effort` on Responses and a 1,500-token thinking budget on Messages and Gemini. Advertised `max` used 3,000 tokens in the budget cases. Literal IDs still win.
+
+For unadvertised suffixes Go can guess Chat Completions. This implementation refuses that route change. Tests checked both selector and base permissions, 84 reserved-family controls, four tool continuations and Web startup policy.
+
+Final verification: 1,380 native tests, 1,048 executable scripts, Go controls and independent review passed.

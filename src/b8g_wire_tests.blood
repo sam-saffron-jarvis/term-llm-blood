@@ -1,0 +1,45 @@
+namespace harness
+
+priv const B8G_WIRE_BODY: str = r#"{"messages":[{"role":"user","content":"hello"}]}"#
+
+// Exercise the existing shared codec boundary, including explicit overrides
+// that the loopback CLI effort selectors cannot set directly.
+test "B8g Chat and Responses encode the effective effort and request cap" {
+    let target = OcTarget { model: "future-wire", effort: "turbo", limit: 126, delegated: true }
+    let body = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":127,"reasoning_effort":" HiGh "}"#
+    let chat = oc_wire(body,target.clone()).value()?
+    assert chat.contains(r#""reasoning_effort":"HiGh""#)
+    assert chat.contains(r#""max_tokens":126"#)
+    let responses = ocr_wire(body,target.clone()).value()?
+    assert responses.contains(r#""reasoning":{"effort":"HiGh","summary":"auto"}"#)
+    assert responses.contains(r#""max_output_tokens":126"#)
+    assert oc_wire(B8G_WIRE_BODY,target.clone()).value()?.contains(r#""reasoning_effort":"turbo""#)
+    assert ocr_wire(B8G_WIRE_BODY,target).value()?.contains(r#""effort":"turbo""#)
+}
+
+test "B8g Messages clips budget after max tokens without converting it to effort" {
+    let target = OcTarget { model: "future-wire", effort: "high", limit: 4096, delegated: true, high_budget: 1500, max_budget: 3000 }
+    let base = ocm_wire(B8G_WIRE_BODY,target.clone()).value()?
+    assert base.contains(r#""max_tokens":4096"#) && base.contains(r#""budget_tokens":1500"#)
+    assert !base.contains("output_config")
+    let explicit = r#"{"messages":[{"role":"user","content":"hello"}],"reasoning_effort":" MaX ","max_tokens":1750}"#
+    let clipped = ocm_wire(explicit,target.clone()).value()?
+    assert clipped.contains(r#""budget_tokens":1749"#) && !clipped.contains("output_config")
+    let tiny = ocm_wire(explicit.replace("1750","1"),target.clone()).value()?
+    assert tiny.contains(r#""max_tokens":1,"#) && !tiny.contains("thinking") && !tiny.contains("output_config")
+    let level = ocm_wire(explicit.replace("MaX","LoW"),target).value()?
+    assert level.contains(r#""output_config":{"effort":"low"}"#) && !level.contains("thinking")
+    let unlimited = OcTarget { model: "future-wire", delegated: true }
+    assert ocm_max(unlimited.clone(), "") == .Ok("32000")
+    assert ocm_max(unlimited, "35000") == .Ok("35000")
+}
+
+test "B8g Gemini budget takes precedence over levels and is independent of the request output cap" {
+    let target = OcTarget { model: "future-wire", effort: "high", limit: 4096, delegated: true, high_budget: 1500, max_budget: 3000 }
+    let budget = ocg_generation(r#"{"max_tokens":1,"reasoning_effort":" MaX "}"#,target.clone()).value()?
+    assert budget == r#"{"maxOutputTokens":1,"thinkingConfig":{"thinkingBudget":3000}}"#
+    assert ocg_generation(r#"{"max_tokens":4097,"reasoning_effort":"  "}"#,target.clone()) == .Ok(r#"{"maxOutputTokens":4096,"thinkingConfig":{"thinkingBudget":1500}}"#)
+    assert ocg_generation(r#"{"reasoning_effort":" LoW "}"#,target) == .Ok(r#"{"thinkingConfig":{"thinkingLevel":"LOW"}}"#)
+    let unknown = OcTarget { model: "future-wire", effort: "turbo", delegated: true }
+    assert ocg_generation("{}",unknown) == .Ok("{}")
+}

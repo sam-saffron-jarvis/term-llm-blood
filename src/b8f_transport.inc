@@ -17,7 +17,7 @@ uint64_t term_b8f_oc_start(const uint8_t *selected, size_t len, uint64_t ms) {
 
     const int replay = pv.oc.scoped_replay;
     if (replay && (!pv.oc.prepared || !pv.oc.delegated || !*pv.oc.mount ||
-                   strcmp(pv.oc.live_wire, pv.oc.launch))) return 0;
+                   !pv_allowed(pv.entry, pv.oc.live_wire))) return 0;
     if (!replay) {
         b8f_forget_scope();
         if (!b8f_public_prepare() || !oc_prepare(1)) { b8f_forget_scope(); return 0; }
@@ -61,18 +61,44 @@ uint64_t term_b8f_oc_public(void) {
     return 1;
 }
 
-uint64_t term_b8f_oc_limit(void) {
-    return pv.oc.scoped_replay && pv.oc.scoped_stage == B8F_SELECT ? pv.oc.scoped_limit : 0;
+/* Return only the previously approved wire ID and limits, never either
+ * catalog or any provider configuration. No lookup on a continuation. */
+uint64_t term_b8g_oc_replay(uint8_t *out, size_t cap) {
+    if (!pv.oc.scoped_replay || pv.oc.scoped_stage != B8F_SELECT) return 0;
+    size_t len = strlen(pv.oc.live_wire);
+    if (!len || len > cap) return 0;
+    memcpy(out, pv.oc.live_wire, len);
+    return len;
 }
 
-uint64_t term_b8f_oc_allowed(const uint8_t *model, size_t len, uint64_t protocol, uint64_t limit) {
+uint64_t term_b8g_oc_limit(uint64_t field) {
+    if (!pv.oc.scoped_replay || pv.oc.scoped_stage != B8F_SELECT) return 0;
+    if (field == 1) return pv.oc.scoped_high;
+    if (field == 2) return pv.oc.scoped_max;
+    return pv.oc.scoped_limit;
+}
+
+uint64_t term_b8g_oc_allowed(const uint8_t *model, size_t len, uint64_t protocol, uint64_t limit,
+                             uint64_t high, uint64_t maximum) {
     if (pv.oc.scoped_stage != B8F_SELECT || pv.running || pv.oc.phase || protocol > OC_GEMINI ||
-        !len || len != strlen(pv.oc.launch) || memcmp(model, pv.oc.launch, len) ||
+        !len || len >= sizeof pv.oc.path_model || memchr(model, 0, len) ||
         !pv_allowed(pv.entry, pv.oc.launch)) return 0;
-    if (pv.oc.scoped_replay && (protocol != pv.oc.protocol || limit != pv.oc.scoped_limit)) return 0;
-    memcpy(pv.oc.path_model, pv.oc.launch, len + 1);
+    char id[sizeof pv.oc.path_model];
+    memcpy(id, model, len);
+    id[len] = 0;
+    /* Only an unchanged selector or a scoped spelling of its base is legal.
+     * The prefix comparison is folded, but *both* policy checks are exact. */
+    size_t selected = strlen(pv.oc.launch);
+    if (strcmp(id, pv.oc.launch) && (len + 1 >= selected || pv.oc.launch[len] != '-' ||
+                                    strncasecmp(id, pv.oc.launch, len))) return 0;
+    if (!pv_allowed(pv.entry, id)) return 0;
+    if (pv.oc.scoped_replay && (strcmp(id, pv.oc.live_wire) || protocol != pv.oc.protocol ||
+        limit != pv.oc.scoped_limit || high != pv.oc.scoped_high || maximum != pv.oc.scoped_max)) return 0;
+    memcpy(pv.oc.path_model, id, len + 1);
     pv.oc.protocol = (enum OcProtocol)protocol;
     pv.oc.scoped_limit = limit;
+    pv.oc.scoped_high = high;
+    pv.oc.scoped_max = maximum;
     pv.oc.scoped_stage = B8F_READY;
     return 1;
 }

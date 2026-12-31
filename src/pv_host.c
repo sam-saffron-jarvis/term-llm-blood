@@ -34,7 +34,7 @@ static struct ProviderState {
         enum OcProtocol protocol;
         enum B8fStage scoped_stage;
         int scoped_get_complete, scoped_replay;
-        uint64_t scoped_limit;
+        uint64_t scoped_limit, scoped_high, scoped_max;
         char public_endpoint[8192];
         char path_model[257], selection[257];
         char launch[257], live_wire[257];
@@ -78,7 +78,7 @@ static void b8f_forget_scope(void) {
     explicit_bzero(pv.oc.token, sizeof pv.oc.token);
     pv.oc.root[0]=pv.oc.mount[0]=pv.oc.session[0]=pv.oc.live_wire[0]=0;
     pv.oc.prepared=pv.oc.delegated=pv.oc.scoped_replay=0;
-    pv.oc.scoped_limit=0;
+    pv.oc.scoped_limit=pv.oc.scoped_high=pv.oc.scoped_max=0;
     pv.oc.public_endpoint[0]=0;
 }
 void pv_cancel(void) {
