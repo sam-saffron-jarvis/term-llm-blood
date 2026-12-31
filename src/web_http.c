@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <sys/random.h>
 #include "web_assets.inc"
+#include "b6b_http.h"
 #include "lv24.h"
 #include "lv24_page.inc"
 static struct event_base *loop;
@@ -465,10 +466,12 @@ static void receive(struct evhttp_request *r,void *opaque){
     int metadata=api && !web && (!strcmp(path,"/v1/models") || !strcmp(path,"/v1/providers"));
     const char *state=web?session_suffix(path,"/state"):NULL;
     const char *approval=web?session_suffix(path,"/approval"):NULL;
+    const char *upload_owner=web && *secret && !strcmp(path,"/uploads") &&
+        json_is_true(json_object_get(config,"uploads"))?setting("upload_owner"):NULL;
     int recovery=web && (state || approval || !strncmp(path,"/v1/responses/",14));
     int priority=recovery && (!state || cmd==EVHTTP_REQ_GET);
     // Reserve extended methods for route-specific Allow responses.
-    if(!health && !completion && !metadata && !recovery && !(cmd&WEB_METHODS) && (web||jobs))return evhttp_send_error(r,501,NULL);
+    if(!health && !completion && !metadata && !recovery && !upload_owner && !(cmd&WEB_METHODS) && (web||jobs))return evhttp_send_error(r,501,NULL);
     if(!web && !jobs && !health && !completion && !metadata)return error_json(r,404);
     int auth=!health && authorized(r);
     if(read && web && !jobs && !health){
@@ -477,8 +480,22 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(!strcmp(path,"/") || !strcmp(path,"/index.html") || (!strncmp(path,"/s/",3)&&is_session(path+3)) || (!strncmp(path,"/chat/",6)&&is_session(path+6)))return shell(r,auth);
         for(size_t i=0;i<sizeof web_assets/sizeof *web_assets;i++)if(!strcmp(path,web_assets[i].route))return reply(r,200,web_assets[i].mime,web_assets[i].data,web_assets[i].size);
     }
-    if(!health && !jobs && strncmp(path,"/v1/",4) && strncmp(path,"/admin/",7))return error_json(r,404);
+    if(!health && !jobs && !upload_owner && strncmp(path,"/v1/",4) && strncmp(path,"/admin/",7))return error_json(r,404);
     if(!health && !auth)return error_json(r,401);
+    if(upload_owner){
+        if(duplicate_header(in,"Authorization"))return error_json(r,401);
+        if(cmd!=EVHTTP_REQ_POST)return method_error(r,"POST");
+        if(query)return error_json(r,400);
+        if(writing && !pending)return error_json(r,503);
+        if(pending||run_busy)return error_json(r,409);
+        int status=500;
+        json_t *result=b6b_http_upload(r,upload_owner,&status);
+        char *encoded=result?json_dumps(result,JSON_COMPACT):NULL;
+        json_decref(result);
+        if(!encoded)return error_json(r,500);
+        reply(r,status,"application/json; charset=utf-8",encoded,strlen(encoded));
+        free(encoded);return;
+    }
     if(health){
         if(!read)return method_error(r,"GET, HEAD");
         // No provider, session or pending-slot state is needed for liveness.
@@ -581,6 +598,10 @@ uint64_t term_web_open(const uint8_t *json,size_t size,uint64_t port){
     config=json_loadb((const char*)json,size,JSON_REJECT_DUPLICATES,NULL);
     if(!config || !(mount=setting("base")) || !(secret=setting("token")) || !setting("yes") || !setting("no") || !setting("title") || strlen(mount)>900)return 0;
     if(json_is_true(json_object_get(config,"approvals")) && (!*secret || !json_is_true(json_object_get(config,"web"))))return 0;
+    if(json_is_true(json_object_get(config,"uploads"))){
+        const char *owner=setting("upload_owner");
+        if(!owner || !*owner || !json_is_true(json_object_get(config,"approvals")))return 0;
+    }
     snprintf(expected,sizeof expected,"http://127.0.0.1:%lu",(unsigned long)port);
     snprintf(local,sizeof local,"http://localhost:%lu",(unsigned long)port);
     if(*secret && json_is_true(json_object_get(config,"web")))lv_load(setting("file"));

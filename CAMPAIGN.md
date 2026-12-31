@@ -11,7 +11,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Verified in-session](B3.md) |
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles](B4a.md) and [Code Mode](B4b.md) verified for documented tools |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
-| B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Installed agent and browser approvals](B6a.md) verified; uploads and children next |
+| B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Browser approvals](B6a.md) and [text/image uploads](B6b.md) verified; child activity next |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
 | B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | Queued |
 
@@ -95,3 +95,11 @@ Real Chromium kept the same pending decision across a reload. Allow once opened 
 The HTTP comparison used the same repository task with an interrupted stream. Go approved workspace access for the session, B6a approved a single call, and B5b rejected the named-agent web request while its plain text control worked. This is an opt-in, loopback, read-only workflow. See [B6a](B6a.md) for exact prerequisites and limits.
 
 Final verification: 1,323 native tests, 1,001 executable scripts, Go controls and independent re-review passed.
+
+## B6b · Attach UTF-8 text and PNG images
+
+Go and Blood delivered the same document and image to a local provider in one user turn. The fixture checked all 133 UTF-8 bytes and the original 306-byte PNG and its pixels. Go added a path hint; Blood used ordered parts without it. B6a rejected uploads but its ordinary named chat worked. Chromium verified file selection, rendered attachments after reload, and a single separately approved workspace read.
+
+A rejected oversized turn now leaves its uploads usable: removing one file and retrying sent the three remaining original references without uploading again. After admission the references are single-use. Bytes expire after an hour or server shutdown. Metadata can outlast them; in that case the server refuses to silently continue without the files. See [B6b](B6b.md) for the limits.
+
+Final verification: 1,329 native tests, 1,005 executable scripts, Go controls and independent re-review passed.

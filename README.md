@@ -36,6 +36,10 @@ With continuity enabled, `/undo`, `/redo` and `/fork` change the conversation, n
 
 The unchanged browser frontend can now use a named Blood agent. In a dedicated workspace, start bearer-authenticated `serve web --agent NAME --approval prompt --read-dir "$(pwd -P)"`. Read, glob and grep each require one-time consent. Plain web is still text-only. [Usage and limits](B6a.md).
 
+## Attach UTF-8 text and PNG images
+
+In the named web agent, use **Add → Upload file** for up to four UTF-8 `.txt` or PNG files, each at most 64 KiB. Uploaded bytes are temporary, not part of a durable conversation backup. The agent still needs separate approval to read the workspace. [Usage and limits](B6b.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

@@ -1,0 +1,185 @@
+namespace harness
+
+priv struct B6BRoundHistory {
+    history: B36ChatHistory,
+    // Indexed by emitted user message, not by raw message index: the native
+    // history projection owns the assistant/tool pairing and wire ordering.
+    // Empty entries pass the original B36 text-only messages through unchanged.
+    users: Vec<str> = [],
+    media_bytes: u64 = 0,
+}
+
+priv fn b6b_round_has_attachments(chat: WebChat, input: WebInput) -> bool {
+    if !input.attachments.is_empty() || !input.upload_ids.is_empty() { return true }
+    for turn in chat.turns {
+        if !turn.attachments.is_empty() { return true }
+    }
+    false
+}
+
+priv fn b6b_round_file_text(filename: str, text: str) -> str {
+    // Match Go's embedded .txt representation. Choose a longer fence than
+    // any in the file, in one pass even for adversarial runs of backticks.
+    let longest: u64 = 2
+    let streak: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 96 {
+            streak += 1
+            if streak > longest { longest = streak }
+        } else { streak = 0 }
+    }
+    let fence = std.text.repeat("`",longest + 1)
+    "--- BEGIN USER-PROVIDED FILE: $filename (text/plain) ---\n${fence}text\n$text\n$fence\n--- END USER-PROVIDED FILE: $filename ---\n\n"
+}
+
+priv fn b6b_round_text_part(mut message: str, text: str) {
+    message.push(r#"{"type":"text","text":"#)
+    message.push(std.json.encode(text))
+    message.push("}")
+}
+
+priv fn b6b_round_user(text: str, attachments: [B6BAttachment], prompt_index: u64) -> Result<str,str> {
+    let missing = "Attachment content is unavailable; start a new chat and upload again"
+    if prompt_index > attachments.len() || attachments.len() > b6b_upload_max_count() { return .Err("Invalid attachment order or count") }
+    let message = r#"{"role":"user","content":["#
+    let comma = false
+    let slots = attachments.len() + 1
+    for i in 0..slots {
+        if i == prompt_index && !text.is_empty() {
+            if comma { message.push(",") }
+            b6b_round_text_part(mut message,text)
+            comma = true
+        }
+        if i == attachments.len() { break }
+        let part = attachments[i]
+        // Raw bytes, format and MIME were attested by the upload store. Do
+        // not interpret the filename/ID as a path or fetch a remote URL here.
+        if part.size_bytes == 0 || part.size_bytes > b6b_upload_max_bytes() || part.data.is_empty() { return .Err(missing) }
+        if comma { message.push(",") }
+        if part.media_type == "text/plain" {
+            if part.data.len() != part.size_bytes { return .Err(missing) }
+            b6b_round_text_part(mut message,b6b_round_file_text(part.filename,part.data))
+        } else if part.media_type == "image/png" {
+            if part.data.len() != ((part.size_bytes + 2) / 3) * 4 { return .Err(missing) }
+            message.push(r#"{"type":"image_url","image_url":{"url":"#)
+            let raw = part.data
+            message.push(std.json.encode("data:image/png;base64,$raw"))
+            message.push("}}")
+        } else {
+            return .Err("Unsupported attachment media type")
+        }
+        comma = true
+    }
+    message.push("]}")
+    .Ok(move message)
+}
+
+priv fn b6b_round_push_user(mut prepared: B6BRoundHistory, text: str, attachments: [B6BAttachment], prompt_index: u64) -> Result<bool,str> {
+    if attachments.is_empty() {
+        if !text.is_empty() {
+            prepared.history.push_text("user",text)
+            prepared.users.push("")
+        }
+    } else {
+        let user = b6b_round_user(text,attachments,prompt_index)?
+        if user.len() > V03_BODY_LIMIT - prepared.media_bytes { return .Err("Attachment history exceeds provider request limit") }
+        prepared.media_bytes += user.len()
+        // B36 skips empty text messages. Use a private placeholder only for
+        // an attachment-only turn; the wire projection replaces by ordinal.
+        prepared.history.push_text("user",if text.is_empty() { " " } else { text })
+        prepared.users.push(move user)
+    }
+    .Ok(true)
+}
+
+priv fn b6b_round_prepare(chat: WebChat, system: str, input: WebInput) -> Result<B6BRoundHistory,str> {
+    if !b6b_round_has_attachments(chat,input) {
+        return .Ok(B6BRoundHistory { history: b6a_history(chat,system,input.text) })
+    }
+    if input.attachments.len() != input.upload_ids.len() { return .Err("Attachment content is unavailable") }
+    let prepared = B6BRoundHistory { history: B36ChatHistory { entries: [] } }
+    if !system.is_empty() { prepared.history.push_text("system",system) }
+    for turn in chat.turns {
+        let _ = b6b_round_push_user(mut prepared,turn.user,turn.attachments.view_of(),turn.attachment_prompt_index)?
+        for round in turn.rounds { b6a_history_round(mut prepared.history,round) }
+        prepared.history.push_text("assistant",turn.answer)
+    }
+    let _ = b6b_round_push_user(mut prepared,input.text,input.attachments.view_of(),input.attachment_prompt_index)?
+    .Ok(move prepared)
+}
+
+priv fn b6b_round_messages(history: B36ChatHistory, users: [str]) -> Vec<str> fails { std.json.Bad, V04RequestError } {
+    let json = history.messages_json()
+    if users.is_empty() { return v04_message_fragments(json,false,[])? }
+    let cursor = std.json.Cursor.new(json)
+    let fragments: Vec<str> = []
+    let next_user: u64 = 0
+    while (cursor.next_elem()?) is .Some(message) {
+        if message.field("role")?.as_str()? == "user" {
+            if next_user >= users.len() { fail .InvalidMessagesJSON }
+            let user = users[next_user]
+            next_user += 1
+            if !user.is_empty() {
+                fragments.push(user.clone())
+                continue
+            }
+        }
+        fragments.push(v04_raw_json(message)?)
+    }
+    if next_user != users.len() { fail .InvalidMessagesJSON }
+    fragments
+}
+
+priv fn b6b_round_preflight(chat: WebChat, profile: B6AProfile, input: WebInput) -> Result<bool,str> needs { McpNative } {
+    if !b6b_round_has_attachments(chat,input) { return .Ok(true) }
+    let prepared = b6b_round_prepare(chat,profile.system,input)?
+    let defs = b6a_tools_definitions(profile.tools)?
+    let _ = b6a_request(prepared.history,chat.model,defs,prepared.users.view_of())?
+    .Ok(true)
+}
+
+test "B6b provider history carries one multimodal user message through matched tool results and later turns" {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2c0AAAAASUVORK5CYII="
+    let file = "雪 and \"quotes\"\n```\n<not markup>\n"
+    let prompt = "  literal regular prompt  "
+    let input = WebInput { text: prompt.clone(), client: "c1", previous: "", provider: "ollama", model: "local-fixture",
+        attachments: [
+            B6BAttachment { upload_id: "txt", filename: "test.txt", media_type: "text/plain", size_bytes: file.len(), data: file.clone() },
+            B6BAttachment { upload_id: "png", filename: "test.png", media_type: "image/png", size_bytes: 68, data: png.clone() },
+        ], upload_ids: ["txt","png"], attachment_prompt_index: 1,
+    }
+    let chat = WebChat { id: "sid", number: 1, provider: "ollama", model: "local-fixture", title: "test", created: 1, updated: 1, turns: [] }
+    let initial = b6b_round_prepare(chat,"Installed fixture instructions",input).value()?
+    let wire_first = b6a_request(initial.history,chat.model,"[]",initial.users.view_of()).value()?
+    let messages = std.json.Cursor.new(wire_first).field("messages")?
+    assert messages.index(0)?.field("content")?.as_str()? == "Installed fixture instructions"
+    let content = messages.index(1)?.field("content")?
+    assert content.index(0)?.field("text")?.as_str()? == "--- BEGIN USER-PROVIDED FILE: test.txt (text/plain) ---\n````text\n$file\n````\n--- END USER-PROVIDED FILE: test.txt ---\n\n"
+    assert content.index(1)?.field("text")?.as_str()? == prompt
+    assert content.index(2)?.field("image_url")?.field("url")?.as_str()? == "data:image/png;base64,$png"
+    let round = B6AHistoryRound { pairs: [ B6AHistoryPair { id: "approve-me", name: "read_file", arguments: r#"{"path":"workspace.txt"}"#, result: "Read actual workspace evidence" } ] }
+    b6a_history_round(mut initial.history,round)
+    let wire_tool = b6a_request(initial.history,chat.model,"[]",initial.users.view_of()).value()?
+    let replay = std.json.Cursor.new(wire_tool).field("messages")?
+    assert v04_raw_json(replay.index(1)?)? == initial.users[0]
+    assert replay.index(2)?.field("tool_calls")?.index(0)?.field("id")?.as_str()? == "approve-me"
+    assert replay.index(3)?.field("role")?.as_str()? == "tool"
+    assert replay.index(3)?.field("tool_call_id")?.as_str()? == "approve-me"
+    assert replay.index(3)?.field("content")?.as_str()? == "Read actual workspace evidence"
+    for _ in 0..4 { assert replay.next_elem()?.is_some() }
+    assert replay.next_elem()?.is_none()
+    chat.turns.push(WebTurn { user: prompt.clone(), answer: "First answer", client: "c1", response: "r1", at: 1, rounds: [round.clone()],
+        attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index })
+    let next = WebInput { text: "Later prompt", client: "c2", previous: "r1", provider: "ollama", model: "local-fixture" }
+    let resumed = b6b_round_prepare(chat,"Installed fixture instructions",next).value()?
+    let wire_resumed = b6a_request(resumed.history,chat.model,"[]",resumed.users.view_of()).value()?
+    let later = std.json.Cursor.new(wire_resumed).field("messages")?
+    assert v04_raw_json(later.index(1)?)? == initial.users[0]
+    assert later.index(3)?.field("tool_call_id")?.as_str()? == "approve-me"
+    assert later.index(4)?.field("content")?.as_str()? == "First answer"
+    assert later.index(5)?.field("content")?.as_str()? == "Later prompt"
+    for _ in 0..6 { assert later.next_elem()?.is_some() }
+    assert later.next_elem()?.is_none()
+    chat.turns[0].attachments[1].data = ""
+    assert b6b_round_prepare(chat,"Installed fixture instructions",next).is_err()
+}

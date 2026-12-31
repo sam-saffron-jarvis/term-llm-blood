@@ -101,7 +101,13 @@ needs { ImageNative, std.sys.Clock } {
     if chat.id.is_empty() { chat.id = slot.id.clone(); chat.number = slot.number; chat.created = slot.at }
     chat.updated = slot.at
     let rounds = b6a_history_retain(result.rounds.view_of())
-    chat.turns.push(WebTurn { user: input.text.clone(), answer: result.answer.clone(), rounds: move rounds, client: slot.client.clone(), response: slot.response.clone(), at: slot.at })
+    chat.turns.push(WebTurn { user: input.text.clone(), answer: result.answer.clone(), rounds: move rounds,
+        attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index, client: slot.client.clone(), response: slot.response.clone(), at: slot.at })
+    // Only references and display metadata cross the durable store boundary.
+    // The next load hydrates them for this session from process-local RAM.
+    for i in 0..chat.turns.len() {
+        for j in 0..chat.turns[i].attachments.len() { chat.turns[i].attachments[j].data = "" }
+    }
     let history = std.json.encode(chat)
     let summary = std.json.encode(ws_meta(chat))
     let payload = if history.len() <= 4000000 { "{\"chat\":$history,\"summary\":$summary}" } else { "" }
@@ -144,7 +150,11 @@ priv fn ws_post(req: WebRequest, name: str, model: str, cfg: CliConfig, path: st
 needs { McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     ws_prune(mut runs,std.sys.Clock.now())
     if runs.active.is_some() { ws_error(409,"Response already running"); return }
-    let .Ok(input) = web_input(req.body) else { ws_error(400,"Expected one user text message and stream:true"); return }
+    let input = match web_input(req.body) {
+        .Ok(value) => move value,
+        .Err(reason) => { ws_error(400,if profile.is_some() { reason } else { "Expected one user text message and stream:true" }); return },
+    }
+    if !input.upload_ids.is_empty() && profile.is_none() { ws_error(400,"Uploads require an installed web agent"); return }
     if !b6a_profile_request(profile,input.agent) { ws_error(400,"Agent is fixed at startup"); return }
     if (!input.provider.is_empty() && input.provider != name) || (!input.model.is_empty() && input.model != model) {
         ws_error(400,"Provider and model are fixed at startup"); return
@@ -169,11 +179,27 @@ needs { McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio
     if chat.model != model || chat.provider != name || (!input.previous.is_empty() && input.previous != ws_meta(chat).last) {
         ws_error(409,"Stale session or changed provider; reload or start a new chat"); return
     }
+    if !b6b_history_available(chat) {
+        ws_error(410,"Historical attachments are no longer available; start a new chat and upload again"); return
+    }
     let body = if profile.is_some() { "" } else {
         let .Ok(value) = web_provider_request(chat,input.text) else { ws_error(400,"Invalid message history"); return }
         move value
     }
     if body.len() > 1048576 || chat.turns.len() >= 256 { ws_error(413,"Conversation limit reached; start a new chat"); return }
+    // The composer keeps its completed uploads after a rejected send. Check
+    // the actual encoded request before consuming either IDs or client key.
+    if profile is .Some(p) {
+        if b6b_input_preview(mut input) is .Err(status) {
+            ws_error(status,"Upload unavailable, expired or already submitted; upload again"); return
+        }
+        if b6b_round_preflight(chat,p,input) is .Err(reason) {
+            let hint = if input.upload_ids.is_empty() { "Shorten the prompt or start a new chat" } else {
+                "Reduce the batch and retry with the remaining attachments, or start a new chat"
+            }
+            ws_error(413,"$reason. $hint (1 MiB provider request limit)."); return
+        }
+    }
     let ctl = std.bytes.Bytes.zeroed(1)
     let handle = ImageNative.web_run_ctl(1,mut ctl.slice_mut(0,1))
     if handle == 0 { return }
@@ -188,6 +214,12 @@ needs { McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio
         ws_recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
         return
     } }
+    // Recheck and consume once, after preflight. As with the client ID, an
+    // admitted upload remains consumed on cancellation or provider failure.
+    if !b6b_input_claim(slot.id,input) {
+        ws_recover_reply(handle,410,"",r#"{"error":{"message":"Upload expired before admission; upload again"}}"#)
+        return
+    }
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
     if ImageNative.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }

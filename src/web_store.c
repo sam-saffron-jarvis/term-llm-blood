@@ -3,6 +3,7 @@
 // before dispatch, even when the upstream connection ends ambiguously.
 #define _GNU_SOURCE
 #include "db22.h"
+#include "b6b_store.h"
 #include <sqlite3.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -143,6 +144,60 @@ static json_t *list(void) {
     return rows;
 }
 
+static int attachment_refs(json_t *refs, json_t *index) {
+    size_t i, count = json_array_size(refs);
+    json_t *ref;
+    if (!json_is_array(refs) || !count || count > B6B_UPLOAD_MAX_COUNT || !json_is_integer(index) ||
+        json_integer_value(index) < 0 || json_integer_value(index) > (json_int_t)count)
+        return 0;
+    json_array_foreach(refs, i, ref) {
+        const char *id = getstr(ref, "upload_id");
+        const char *name = getstr(ref, "filename"), *mime = getstr(ref, "media_type");
+        json_t *size = json_object_get(ref, "size_bytes");
+        if (!id || strlen(id) != B6B_UPLOAD_ID_CAP - 1 || strncmp(id, "upl_", 4) || !name || !*name ||
+            !mime || (strcmp(mime, "image/png") && strcmp(mime, "text/plain")) ||
+            !json_is_integer(size) || json_integer_value(size) < 1 || json_integer_value(size) > B6B_UPLOAD_MAX_BYTES)
+            return 0;
+    }
+    return 1;
+}
+
+static int load_attachments(sqlite3_stmt *s, const char *session, json_t *turn) {
+    if (sqlite3_column_type(s, 1) == SQLITE_NULL)
+        return 1; // B6a, or an ordinary text turn.
+    const char *data = (const char *)sqlite3_column_text(s, 1);
+    size_t len = (size_t)sqlite3_column_bytes(s, 1);
+    json_t *packet = data && len <= 8192 ? json_loadb(data, len, JSON_REJECT_DUPLICATES, NULL) : NULL;
+    json_t *refs = json_object_get(packet, "attachments");
+    json_t *index = json_object_get(packet, "prompt_index");
+    int ok = 0;
+    if (!attachment_refs(refs, index))
+        goto done;
+    size_t i;
+    json_t *ref;
+    json_array_foreach(refs, i, ref) {
+        // Never accept payloads from SQLite. Only the live, exact-session store
+        // may supply media bytes and only when its attested metadata matches.
+        json_object_del(ref, "data");
+        json_t *upload = b6b_store_attachment(bound("agent"), session, getstr(ref, "upload_id"));
+        const char *name = getstr(upload, "filename"), *mime = getstr(upload, "media_type");
+        json_t *payload = json_object_get(upload, "data");
+        int matches = name && !strcmp(name, getstr(ref, "filename")) &&
+                      mime && !strcmp(mime, getstr(ref, "media_type")) &&
+                      json_equal(json_object_get(upload, "size_bytes"), json_object_get(ref, "size_bytes")) &&
+                      json_is_string(payload) && json_string_length(payload);
+        int failed = matches && json_object_set(ref, "data", payload);
+        json_decref(upload);
+        if (failed)
+            goto done;
+    }
+    ok = !json_object_set(turn, "attachments", refs) &&
+         !json_object_set(turn, "attachment_prompt_index", index);
+done:
+    json_decref(packet);
+    return ok;
+}
+
 static json_t *load(const char *selector) {
     json_t *chat = d22_web_read(db, selector);
     const char *id = getstr(chat, "id");
@@ -154,7 +209,9 @@ static json_t *load(const char *selector) {
     if (json_object_set_new(chat, "agent", json_string(bound("agent"))) ||
         json_object_set_new(chat, "root", json_string(bound("root"))) ||
         json_object_set_new(chat, "workspace", json_string(bound("workspace"))) ||
-        sqlite3_prepare_v2(db, "SELECT value FROM metadata WHERE key='blood.web.rounds.'||?1||'.'||?2",
+        sqlite3_prepare_v2(db, "SELECT value,(SELECT value FROM metadata WHERE "
+                               "key='blood.web.attachments.'||?1||'.'||?2) FROM metadata WHERE "
+                               "key='blood.web.rounds.'||?1||'.'||?2",
                            -1, &s, NULL) != SQLITE_OK ||
         sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK)
         goto fail;
@@ -172,7 +229,8 @@ static json_t *load(const char *selector) {
             json_decref(rounds);
             goto fail;
         }
-        if (json_object_set_new(turn, "rounds", rounds) || sqlite3_reset(s) != SQLITE_OK)
+        if (json_object_set_new(turn, "rounds", rounds) || !load_attachments(s, id, turn) ||
+            sqlite3_reset(s) != SQLITE_OK)
             goto fail;
     }
     sqlite3_finalize(s);
@@ -266,6 +324,47 @@ static int save_rounds(const char *id, json_t *turn) {
     return ok;
 }
 
+static int save_attachments(const char *id, json_t *turn) {
+    const char *response = getstr(turn, "response");
+    json_t *attachments = json_object_get(turn, "attachments");
+    if (!json_array_size(attachments))
+        return !attachments || json_is_array(attachments);
+    json_t *index = json_object_get(turn, "attachment_prompt_index");
+    if (!response || !attachment_refs(attachments, index))
+        return 0;
+    json_t *refs = json_array();
+    if (!refs)
+        return 0;
+    size_t i;
+    json_t *attachment;
+    json_array_foreach(attachments, i, attachment) {
+        // Allowlist exactly the immutable, bounded metadata. Do not include
+        // data even if accidentally supplied by the caller.
+        json_t *ref = json_pack("{s:s,s:s,s:s,s:O}", "upload_id", getstr(attachment, "upload_id"),
+                                "filename", getstr(attachment, "filename"), "media_type",
+                                getstr(attachment, "media_type"), "size_bytes",
+                                json_object_get(attachment, "size_bytes"));
+        if (!ref || json_array_append_new(refs, ref)) {
+            json_decref(refs);
+            return 0;
+        }
+    }
+    json_t *packet = json_pack("{s:o,s:O}", "attachments", refs, "prompt_index", index);
+    char *json = packet ? json_dumps(packet, JSON_COMPACT) : NULL;
+    json_decref(packet);
+    sqlite3_stmt *s = NULL;
+    static const char sql[] = "INSERT INTO metadata VALUES('blood.web.attachments.'||?1||'.'||?2,?3)";
+    int ok = json && strlen(json) <= 8192 &&
+             sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK &&
+             sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(s, 2, response, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(s, 3, json, -1, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_step(s) == SQLITE_DONE;
+    sqlite3_finalize(s);
+    free(json);
+    return ok;
+}
+
 static json_t *save(json_t *val) {
     json_t *chat = json_object_get(val, "chat");
     json_t *turns = json_object_get(chat, "turns");
@@ -274,9 +373,10 @@ static json_t *save(json_t *val) {
     if (!id || !*id || !count || !execute("BEGIN IMMEDIATE"))
         return NULL;
     int owner = owned(id);
+    json_t *last = json_array_get(turns, count - 1);
     if (owner >= 0 && !d22_web_save(db, val) &&
-        (!binding || ((owner == 1 || first_binding(id)) &&
-                      save_rounds(id, json_array_get(turns, count - 1)))) &&
+        (!binding || ((owner == 1 || first_binding(id)) && save_rounds(id, last) &&
+                      save_attachments(id, last))) &&
         execute("COMMIT"))
         return json_object();
     execute("ROLLBACK");
@@ -287,6 +387,8 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         return open_store(data, len);
     if (!db)
         return 0;
+    if (op == 5 || op == 6)
+        return binding ? b6b_pending(bound("agent"), op == 6, data, len, out, cap) : 0;
     json_t *v = NULL,
            *arg = len ? json_loadb((const char *)data, len, JSON_REJECT_DUPLICATES, NULL) : NULL;
     if (op == 1)
