@@ -1,0 +1,264 @@
+namespace harness
+
+priv const B5B_SEARCH_RESULT: u64 = 4096
+priv const B5B_SEARCH_ROWS: u64 = 64
+priv const B5B_GREP_LIMIT: str = "[Grep results truncated.]"
+priv const B5B_GLOB_COUNT: str = "[Results truncated at 200 files]"
+priv const B5B_GLOB_LIMIT: str = "[Results truncated by search limits]"
+priv const B5B_GLOB_EMPTY: str = "No files matched the pattern."
+priv const B5B_GREP_EMPTY: str = "No matches found."
+
+priv fn b5b_safe_decimal(text: str, maximum: u64) -> bool {
+    if text.is_empty() || text.len() > 9 || (text.len() > 1 && text.byte(0) == '0') { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    (std.num.parse_u64(text) ?? (maximum + 1)) <= maximum
+}
+
+// lt_edit.c emits a fixed receipt after a successful save (or a no-op).
+// This is completion evidence, not proof that the file actually changed.
+priv fn b5b_safe_edit_result(result: str) -> bool {
+    let prefix = "Edited file: replaced "
+    let separator = " lines with "
+    if result.len() > 85 || !result.starts_with(prefix) { return false }
+    let first = result.find(separator) ?? 0
+    if first <= prefix.len() || result.byte(prefix.len()) == '0' ||
+        !b5b_safe_decimal(result[prefix.len()..first], 1048576) { return false }
+    let start = first + separator.len()
+    let ending = result.find_from(" lines", start) ?? 0
+    if ending <= start || !b5b_safe_decimal(result[start..ending], 1048576) { return false }
+    let suffix = result[ending..]
+    suffix == " lines." || suffix == " lines (context match)." || suffix == " lines (elided match)."
+}
+
+priv fn b5b_safe_edit_fallback(path: str = B5A_SAFE_PATH_OMITTED) -> str {
+    let label = std.json.encode(path)
+    let omitted = std.json.encode(B5A_SAFE_OMITTED)
+    "{\"path\":$label,\"old_text\":$omitted,\"new_text\":$omitted}"
+}
+
+priv fn b5b_safe_edit_args(args: str) -> str fails { std.json.Bad } {
+    if args.len() > B5A_SAFE_ARGUMENTS { return b5b_safe_edit_fallback() }
+    let docs = std.json.Cursor.new(args)
+    let .Some(doc) = docs.next_doc()? else { return b5b_safe_edit_fallback() }
+    if !docs.at_end() || doc.kind()? != .Object { return b5b_safe_edit_fallback() }
+    let path: Option<str> = .None
+    let old: Option<str> = .None
+    let new_text: Option<str> = .None
+    while (doc.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key == "path" && path.is_none() { path = .Some(field.value.as_str()?) }
+        else if key == "old_text" && old.is_none() { old = .Some(field.value.as_str()?) }
+        else if key == "new_text" && new_text.is_none() { new_text = .Some(field.value.as_str()?) }
+        else { return b5b_safe_edit_fallback() }
+    }
+    let .Some(label) = path else { return b5b_safe_edit_fallback() }
+    if !b5a_safe_path(label) { return b5b_safe_edit_fallback() }
+    let .Some(search) = old else { return b5b_safe_edit_fallback() }
+    let .Some(replace) = new_text else { return b5b_safe_edit_fallback() }
+    // Filter decoded fields as well as the source JSON: Unicode escapes can
+    // otherwise hide assignment labels. Keep neither side of a private edit.
+    if search.is_empty() || b5a_safe_text(args,B5A_SAFE_ARGUMENTS) != args ||
+        b5a_safe_text(search,B5A_SAFE_ARGUMENTS) != search ||
+        b5a_safe_text(replace,B5A_SAFE_ARGUMENTS) != replace {
+        return b5b_safe_edit_fallback(label)
+    }
+    args.clone()
+}
+
+priv fn b5b_safe_search_fallback() -> (str,bool,bool) {
+    let label = std.json.encode(B5A_SAFE_PATH_OMITTED)
+    let omitted = std.json.encode(B5A_SAFE_OMITTED)
+    ("{\"path\":$label,\"pattern\":$omitted}",false,false)
+}
+
+// Validate glob-like filters as paths too. Wildcard punctuation is not
+// path data, but literal components like .env and *.pem still expose labels.
+priv fn b5b_safe_pattern_path(text: str) -> bool {
+    if text.is_empty() { return true }
+    let shape = text.replace("*","x").replace("?","x").replace("[","x").replace("]","x")
+        .replace("{","x").replace("}","x").replace(",","x").replace("!","x")
+    b5a_safe_path(shape)
+}
+
+// All supported native search arguments and types are explicit. The third
+// return value is grep's filename-only mode, needed to validate its rows.
+priv fn b5b_safe_search_args(args: str, grep: bool) -> (str,bool,bool) fails { std.json.Bad } {
+    if args.len() > B5A_SAFE_ARGUMENTS || b5a_safe_text(args,B5A_SAFE_ARGUMENTS) != args {
+        return b5b_safe_search_fallback()
+    }
+    let docs = std.json.Cursor.new(args)
+    let .Some(doc) = docs.next_doc()? else { return b5b_safe_search_fallback() }
+    if !docs.at_end() || doc.kind()? != .Object { return b5b_safe_search_fallback() }
+    let seen: Vec<str> = []
+    let pattern = false
+    let filenames = false
+    while (doc.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        for prior in seen { if prior == key { return b5b_safe_search_fallback() } }
+        seen.push(key.clone())
+        if key == "path" {
+            if !grep && field.value.kind()? == .Null { continue }
+            let path = field.value.as_str()?
+            if !path.is_empty() && path != "." && !b5a_safe_path(path) { return b5b_safe_search_fallback() }
+        } else if key == "pattern" || (grep && (key == "include" || key == "exclude" || key == "type")) {
+            let value = field.value.as_str()?
+            // An escaped spelling can search for credentials without spelling
+            // the sensitive token literally. Keep straightforward queries.
+            if value == B5A_SAFE_OMITTED || value.contains("\\") || b5a_safe_text(value,512) != value {
+                return b5b_safe_search_fallback()
+            }
+            if (!grep || key == "include" || key == "exclude") && !b5b_safe_pattern_path(value) {
+                return b5b_safe_search_fallback()
+            }
+            if key == "pattern" { pattern = true }
+        } else if grep && (key == "files_with_matches" || key == "multiline") {
+            let flag = field.value.as_bool()?
+            if key == "files_with_matches" { filenames = flag }
+        } else if grep && (key == "context_lines" || key == "max_results") {
+            let number = field.value.as_i64()?
+            if key == "context_lines" && (number < 0 || number > 20) { return b5b_safe_search_fallback() }
+            if key == "max_results" && (number < 1 || number > 1000) { return b5b_safe_search_fallback() }
+        } else { return b5b_safe_search_fallback() }
+    }
+    if !pattern { return b5b_safe_search_fallback() }
+    (args.clone(),true,filenames)
+}
+
+priv fn b5b_safe_result_path(path: str, workspace: str) -> Option<str> {
+    // With a workspace this is live native output: strip exactly that root.
+    // Without one this is a stored pair: only the projected form is valid.
+    let relative = path
+    if !workspace.is_empty() {
+        let prefix = "$workspace/"
+        if !path.starts_with(prefix) { return .None }
+        relative = path[prefix.len()..]
+    }
+    if !b5a_safe_path(relative) { return .None }
+    .Some(relative.clone())
+}
+
+priv fn b5b_safe_glob_unit(unit: u8) -> bool {
+    unit == 'B' || unit == 'K' || unit == 'M' || unit == 'G' || unit == 'T' || unit == 'P' || unit == 'E'
+}
+
+priv fn b5b_safe_glob_row(row: str, workspace: str) -> Option<str> {
+    if !row.starts_with("[f] ") && !row.starts_with("[d] ") { return .None }
+    // Preserve the fixed metadata columns, only replace the absolute path.
+    let at: u64 = 4
+    while at < row.len() && row.byte(at) == ' ' { at += 1 }
+    let size_end = row.find_from("  ", at) ?? row.len()
+    if size_end <= at + 1 || size_end + 20 >= row.len() ||
+        !b5b_safe_glob_unit(row.byte(size_end - 1)) { return .None }
+    let size = row[at..size_end - 1]
+    if !b5b_safe_decimal(size, 999999999) { return .None }
+    let date_at = size_end + 2
+    for i in 0..16 {
+        let c = row.byte(date_at + i)
+        if i == 4 || i == 7 { if c != '-' { return .None } }
+        else if i == 10 { if c != ' ' { return .None } }
+        else if i == 13 { if c != ':' { return .None } }
+        else if c < '0' || c > '9' { return .None }
+    }
+    let path_at = date_at + 18
+    if row.byte(path_at - 2) != ' ' || row.byte(path_at - 1) != ' ' { return .None }
+    let .Some(path) = b5b_safe_result_path(row[path_at..].clone(),workspace) else { return .None }
+    .Some("${row[..path_at]}$path")
+}
+
+priv fn b5b_safe_grep_row(row: str, workspace: str, filenames: bool) -> Option<str> {
+    if filenames { return b5b_safe_result_path(row,workspace) }
+    let begin: u64 = if workspace.is_empty() { 0 } else { workspace.len() + 1 }
+    if begin >= row.len() || (!workspace.is_empty() && !row.starts_with("$workspace/")) { return .None }
+    // Match and context use path:N: and path-N- respectively. Reject
+    // ambiguous filename spellings rather than treating a private suffix
+    // as matched text. Context also cannot have escapes from native output.
+    let path_end: u64 = 0
+    for i in begin..row.len() {
+        let sep = row.byte(i)
+        if sep != ':' && sep != '-' { continue }
+        let end = i + 1
+        while end < row.len() && row.byte(end) >= '0' && row.byte(end) <= '9' { end += 1 }
+        if end == i + 1 || end >= row.len() || row.byte(end) != sep ||
+            row.byte(i + 1) == '0' || !b5b_safe_decimal(row[i + 1..end], 262144) { continue }
+        if path_end != 0 { return .None }
+        path_end = i
+    }
+    if path_end == 0 { return .None }
+    let .Some(path) = b5b_safe_result_path(row[..path_end].clone(),workspace) else { return .None }
+    .Some("$path${row[path_end..]}")
+}
+
+priv fn b5b_safe_search_result(result: str, grep: bool, filenames: bool, workspace: str) -> str {
+    if result == (if grep { B5B_GREP_EMPTY } else { B5B_GLOB_EMPTY }) { return result.clone() }
+    if result.is_empty() || result.len() > B5B_SEARCH_RESULT { return B5A_SAFE_RESULT_OMITTED }
+    let value = ""
+    let start: u64 = 0
+    let rows: u64 = 0
+    while start < result.len() {
+        if rows == B5B_SEARCH_ROWS { return B5A_SAFE_RESULT_OMITTED }
+        rows += 1
+        let end = result.find_from("\n",start) ?? result.len()
+        let row = result[start..end].clone()
+        let last = end >= result.len() - 1
+        if grep && row == B5B_GREP_LIMIT && last {
+            value.push(row)
+        } else if !grep && (row == B5B_GLOB_COUNT || row == B5B_GLOB_LIMIT) && last {
+            value.push(row)
+        } else if !grep && row.is_empty() && !last &&
+            (result[end + 1..] == B5B_GLOB_COUNT || result[end + 1..] == B5B_GLOB_LIMIT) {
+            // lt_glob.c separates its optional truncation marker by a blank line.
+        } else {
+            let projected = if grep { b5b_safe_grep_row(row,workspace,filenames) } else { b5b_safe_glob_row(row,workspace) }
+            let .Some(safe) = projected else { return B5A_SAFE_RESULT_OMITTED }
+            if safe.contains("\\") || b5a_safe_text(safe,B5B_SEARCH_RESULT) != safe {
+                return B5A_SAFE_RESULT_OMITTED
+            }
+            value.push(safe)
+        }
+        if end < result.len() { value.push("\n") }
+        start = end + 1
+    }
+    if b5a_safe_text(value,B5B_SEARCH_RESULT) != value { return B5A_SAFE_RESULT_OMITTED }
+    value
+}
+
+// Check the real native success framing before capture, including when the
+// privacy projector will intentionally replace an otherwise completed result.
+priv fn b5b_safe_search_completed(name: str, receipt: str) -> bool {
+    if name == "glob" {
+        return receipt == B5B_GLOB_EMPTY || receipt == B5B_GLOB_COUNT || receipt == B5B_GLOB_LIMIT ||
+            receipt.starts_with("[f] ") || receipt.starts_with("[d] ")
+    }
+    name == "grep" && (receipt == B5B_GREP_EMPTY || receipt == "$B5B_GREP_LIMIT\n" ||
+        (receipt.starts_with("/") && receipt.ends_with("\n")))
+}
+
+test "continuity projects only bounded native edit and search history" {
+    let edit = r#"{"path":"notes.txt","old_text":"first draft","new_text":"second draft"}"#
+    let changed = "Edited file: replaced 1 lines with 1 lines."
+    let .Some(pair) = b5a_safe_pair("e","edit_file",edit,changed,true) else { assert false; return }
+    assert pair.arguments == edit && pair.result == changed
+    assert b5b_safe_edit_result("Edited file: replaced 4 lines with 0 lines (elided match).")
+    assert !b5b_safe_edit_result("Edited file: replaced 0 lines with 1 lines.")
+    assert !b5b_safe_edit_result("Edited file: replaced 1 lines with 1 lines. extra content")
+    let hidden = r#"{"path":"notes.txt","old_text":"api_\u006bey=hidden-old","new_text":"hidden-value"}"#
+    let .Some(omitted) = b5a_safe_pair("x","edit_file",hidden,changed,true) else { assert false; return }
+    assert omitted.arguments == b5b_safe_edit_fallback("notes.txt") && omitted.result == changed
+    let query = r#"{"pattern":"shoreline","context_lines":1,"max_results":2}"#
+    let live = "/test/home/notes.txt-1-preceding\n/test/home/notes.txt:2:shoreline data\n"
+    let .Some(grep) = b5a_safe_pair("g","grep",query,live,true,"/test/home") else { assert false; return }
+    assert grep.arguments == query && grep.result == "notes.txt-1-preceding\nnotes.txt:2:shoreline data\n"
+    let list = "[f]   17B  2026-01-01 01:23  /test/home/notes.txt"
+    let .Some(glob) = b5a_safe_pair("l","glob",r#"{"pattern":"*.txt"}"#,list,true,"/test/home") else { assert false; return }
+    assert glob.result == "[f]   17B  2026-01-01 01:23  notes.txt"
+    let context = B5AContext { turns: [B5ATurn { user: "Look up evidence", assistant: "Done",
+        rounds: [B5ARound { pairs: [pair,omitted,grep,glob] }] }] }
+    assert b5a_safe_context(context)
+    assert b5b_safe_search_result(live,true,false,"") == B5A_SAFE_RESULT_OMITTED
+    assert b5b_safe_search_result(live,true,false,"/test/home2") == B5A_SAFE_RESULT_OMITTED
+    assert b5b_safe_search_result("/test/home/private.txt:1:unlabeled\n",true,false,"/test/home") == B5A_SAFE_RESULT_OMITTED
+    assert b5b_safe_search_result("/test/home/notes.txt:1:token=hidden\n",true,false,"/test/home") == B5A_SAFE_RESULT_OMITTED
+    assert b5b_safe_search_result("/test/home/notes.txt:1:${std.text.repeat("z",4096)}\n",true,false,"/test/home") == B5A_SAFE_RESULT_OMITTED
+}

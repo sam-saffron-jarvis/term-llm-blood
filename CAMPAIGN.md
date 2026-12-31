@@ -10,7 +10,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | [Verified, constrained tests](B2.md) |
 | B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Verified in-session](B3.md) |
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles](B4a.md) and [Code Mode](B4b.md) verified for documented tools |
-| B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction and cold resume verified](B5a.md); interrupted work next |
+| B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | Queued |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
 | B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | Queued |
@@ -79,3 +79,11 @@ The executable journey made a real read and an approved write, compacted and res
 This is opt-in, local and deliberately lossy. It keeps eligible read/write pairs and a bounded working context in a private companion beside the explicit database. It does not yet account for effects interrupted before a turn finishes. See [B5a](B5a.md) for the storage and provider limits.
 
 Final verification: 1,308 native tests, 990 executable scripts, Go controls and independent re-review passed.
+
+## B5b · Recover interrupted work and branch a chat
+
+The crash test interrupted the CLI after an approved edit reached disk but before the provider finished. On a first turn and after an earlier checkpoint, the edit happened once. A second restart after an unrelated successful turn still identified the edit as missing its final exchange. Forcing the receipt save to fail left the outcome unknown rather than replaying the edit. A separate two-worker test recovered the interrupted team and pending steering without recreating a process or a permission.
+
+Go and B5b both excluded a write pair from the next request after undo, restored it after redo and retained the earlier read. B5a did not recognize the commands. A fork kept the source conversation intact. This is bounded historical evidence, not restoration of running processes, and undo cannot cross a compacted boundary. See [B5b](B5b.md).
+
+Final verification: 1,311 native tests, 998 executable scripts, Go controls and independent re-review passed.

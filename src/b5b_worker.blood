@@ -1,0 +1,112 @@
+namespace harness
+
+// The native B3 dispatcher owns the actual receipt. Project only lifecycle
+// metadata: assignments, worker output, and mailbox text do not cross this
+// boundary, even if they happen to look like lifecycle fields.
+priv fn b5b_worker_from_receipt(call: CodeCall, receipt: str, team_count: u64) -> Option<B5BEvent>
+fails { std.json.Bad, std.Malformed } {
+    let row = std.json.Cursor.new(receipt)
+    let handle = row.field("handle")?.as_str()?
+    let generation = row.field("generation")?.as_u64()?
+    let current = row.field("status")?.as_str()?
+    if !b3_event_handle(handle) || generation == 0 { return .None }
+    let team = handle.starts_with("team-")
+    if team && generation != 1 { return .None }
+    let detail = "generation $generation"
+    let label = ""
+    if call.name == "spawn_agent" {
+        if team || generation != 1 || current != "running" { return .None }
+        label = "started"
+    } else if call.name == "swarm_run" {
+        if !team || team_count < 2 || team_count > S52_ROSTER_MAX ||
+           (current != "queued" && current != "running" && !b3_event_terminal(current)) {
+            return .None
+        }
+        detail.push("; members w01")
+        for i in 2..team_count + 1 { detail.push(",w0$i") }
+        label = "started"
+    } else {
+        let args = std.json.Cursor.new(call.arguments)
+        let prior = args.field("generation")?.as_u64()?
+        if prior == 0 || args.field("handle")?.as_str()? != handle { return .None }
+        if call.name == "continue_agent" {
+            if row.opt_field("steering")? is .Some(steering) {
+                if steering.as_str()? != "queued" || generation != prior || current != "running" { return .None }
+                let key = if team { "steering_sequence" } else { "steer_sequence" }
+                let sequence = row.field(key)?.as_u64()?
+                if sequence == 0 { return .None }
+                if team {
+                    let member = row.field("member")?.as_str()?
+                    if member != args.field("member")?.as_str()? || member.len() != 3 || !member.starts_with("w0") ||
+                       member.byte(2) < '1' || member.byte(2) > '8' { return .None }
+                    detail.push("; member $member")
+                }
+                detail.push("; steering sequence $sequence")
+                label = "queued"
+            } else {
+                if team || generation <= prior || generation - prior != 1 || current != "running" { return .None }
+                detail.push("; previous generation $prior")
+                label = "started"
+            }
+        } else if (call.name == "wait_agent" || call.name == "cancel_agent") && generation == prior && b3_event_terminal(current) {
+            detail.push("; $current")
+            label = "ended"
+        } else { return .None }
+    }
+    .Some(B5BEvent { kind: "worker", name: move handle, status: move label, detail: move detail })
+}
+
+priv fn b5b_worker_write(mut s: ChatState, event: B5BEvent) needs { SessionNative, std.sys.Env } {
+    if !s.b5a.enabled || s.b5a.blocked || s.b5a.fault { return }
+    if b5b_event(mut s, event).is_err() {
+        // A secondary persistence failure must not disguise a successful
+        // native action as a failure or induce a retry. Do block further
+        // effect dispatch under this continuity state.
+        s.b5a.fault = true
+        s.notice = B5A_DISK_WARNING
+    }
+}
+
+priv fn b5b_worker_fast_team(receipt: str) -> Option<B5BEvent> fails { std.json.Bad, std.Malformed } {
+    let row = std.json.Cursor.new(receipt)
+    let status = row.field("status")?.as_str()?
+    let handle = row.field("handle")?.as_str()?
+    if !b3_event_terminal(status) || !b3_team_handle(handle) || row.field("generation")?.as_u64()? != 1 {
+        return .None
+    }
+    .Some(B5BEvent { kind: "worker", name: move handle, status: "ended", detail: "generation 1; $status" })
+}
+
+priv fn b5b_worker_observe(mut s: ChatState, call: CodeCall, receipt: str, team_count: u64 = 0)
+needs { SessionNative, std.sys.Env } {
+    if !s.b5a.enabled || s.b5a.blocked || s.b5a.fault { return }
+    let projected = b5b_worker_from_receipt(call, receipt, team_count) catch { _ => .None }
+    if projected is .Some(event) { b5b_worker_write(mut s, event) }
+    // Very fast teams can finish before the launch receipt is rendered. Keep
+    // both the acknowledged relationship and its observed terminal state.
+    if call.name == "swarm_run" {
+        let terminal = b5b_worker_fast_team(receipt) catch { _ => .None }
+        if terminal is .Some(event) { b5b_worker_write(mut s, event) }
+    }
+}
+
+priv fn b5b_worker_completion(mut s: ChatState, event: B3Event) needs { SessionNative, std.sys.Env } {
+    if !s.b5a.enabled || s.b5a.blocked || s.b5a.fault ||
+       !b3_event_handle(event.handle) || event.generation == 0 || !b3_event_terminal(event.status) { return }
+    // An idle observation is not a new user exchange. Attach it to the
+    // latest checkpoint, never before the (possibly interrupted) launch or
+    // steering turn it belongs to: that would leak it across an undo/fork.
+    let .Ok(events) = b5b_events(s.b5a.events) else { return }
+    let seq = std.num.max(s.b5a.turns, 1)
+    let prefix = "generation ${event.generation}"
+    let detail = "$prefix; ${event.status}"
+    for prior in events {
+        if prior.kind != "worker" || prior.name != event.handle { continue }
+        if prior.detail == prefix || prior.detail.starts_with("$prefix;") {
+            if prior.status == "ended" && prior.detail == detail && prior.seq >= seq { return }
+            seq = std.num.max(seq, prior.seq)
+        }
+    }
+    b5b_worker_write(mut s, B5BEvent { seq: seq, kind: "worker", name: event.handle.clone(),
+        status: "ended", detail: move detail })
+}

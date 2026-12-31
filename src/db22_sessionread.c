@@ -36,12 +36,15 @@
     "AND coalesce(s.mode,'chat') IN ('ask','chat','exec') "                        \
     "AND d22_time(s.created_at) IS NOT NULL AND d22_time(s.updated_at) IS NOT NULL " \
     filter                                                                       \
-    "AND EXISTS (SELECT count(*) FROM d22_msgs m WHERE m.session_id" binary "=s.id " \
+    "AND ((s.mode='chat' AND s.origin='tui' AND s.provider_key=s.provider "      \
+    "AND s.user_turns=0 AND s.transcript_rev=0 AND NOT EXISTS "                   \
+    "(SELECT 1 FROM main.messages m WHERE m.session_id" binary "=s.id)) "       \
+    "OR EXISTS (SELECT count(*) FROM d22_msgs m WHERE m.session_id" binary "=s.id " \
     "HAVING count(*)>0 AND count(*)%2=0 AND min(m.sequence)=0 "                    \
     "AND max(m.sequence)=count(*)-1 AND sum(CASE "                                \
     "WHEN typeof(m.sequence)<>'integer' OR coalesce(m.compaction_tail,0)<>0 "      \
     "OR m.role" binary " IS NOT (CASE WHEN m.sequence%2=0 THEN 'user' ELSE 'assistant' END) " \
-    "THEN 1 ELSE " BAD_PARTS(extra) " END)=0)"
+    "THEN 1 ELSE " BAD_PARTS(extra) " END)=0))"
 
 #define MATERIALIZE_TURNS(binary, receipt)                                        \
     "INSERT INTO temp.blood_turns(session_number,seq,model,user_text,assistant_text,tools_json) " \

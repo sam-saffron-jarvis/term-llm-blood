@@ -28,6 +28,10 @@ In a fresh eligible `chat @name`, decline the legacy startup grant and type `/pr
 
 Start a fresh `chat --session-db ./history.db`, enable `/continuity on` before the first turn, and use `/compact` to trim older exchanges. Resume with the same database and `--resume`. A completed tool result can return as evidence, never as permission to run it again. [Usage and limits](B5a.md).
 
+## Recover interrupted work and branch a chat
+
+With continuity enabled, `/undo`, `/redo` and `/fork` change the conversation, not files on disk. On restart, check the recovery note before retrying an interrupted action. An unknown outcome means the action may already have happened. [Usage and limits](B5b.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

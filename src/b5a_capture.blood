@@ -4,7 +4,7 @@ namespace harness
 // and companion-store encoded byte limits. Never split a tool call batch.
 priv const B5A_CAPTURE_BYTES: u64 = 32768
 
-// These success shapes originate in lt_read.c. Accepting
+// These success shapes originate in native tool implementations. Accepting
 // arbitrary text would admit denial/error receipts from the same dispatch.
 // The caller must separately establish foreground native provenance.
 priv fn b5a_capture_completed(name: str, receipt: str) -> bool {
@@ -14,7 +14,9 @@ priv fn b5a_capture_completed(name: str, receipt: str) -> bool {
         if sep == 0 || sep > 20 { return false }
         return (std.num.parse_u64(receipt[..sep]) ?? 0) > 0
     }
-    name == "write_file" && b5a_safe_write_result(receipt)
+    if name == "write_file" { return b5a_safe_write_result(receipt) }
+    if name == "edit_file" { return b5b_safe_edit_result(receipt) }
+    b5b_safe_search_completed(name,receipt)
 }
 
 priv fn b5a_capture_bytes(round: B5ARound) -> u64 {
@@ -32,7 +34,22 @@ priv fn b5a_capture_has_id(rounds: [B5ARound], id: str) -> bool {
     false
 }
 
-priv fn b5a_capture_batch(mut state: B5AState, calls: [CodeCall], results: [str], content: str) {
+// Resolve the same native cwd used by scoped foreground search. It serves
+// only to remove host paths from receipts, is never stored, and cannot grant
+// access. An unresolved root leaves absolute rows explicitly omitted.
+priv fn b5b_capture_native(mut state: B5AState, calls: [CodeCall], results: [str], content: str)
+needs { std.sys.Fs } {
+    let workspace = ""
+    for call in calls {
+        if call.name == "grep" || call.name == "glob" {
+            workspace = std.sys.Fs.resolve(".") catch { _ => "" }
+            break
+        }
+    }
+    b5a_capture_batch(mut state,calls,results,content,workspace)
+}
+
+priv fn b5a_capture_batch(mut state: B5AState, calls: [CodeCall], results: [str], content: str, workspace: str = "") {
     if state.pending.len() >= B5A_SAFE_ROUNDS || calls.is_empty() || calls.len() > B5A_SAFE_PAIRS ||
         calls.len() != results.len() { return }
     let bytes: u64 = 0
@@ -45,7 +62,7 @@ priv fn b5a_capture_batch(mut state: B5AState, calls: [CodeCall], results: [str]
         let call = calls[i]
         let receipt = results[i]
         if !b5a_capture_completed(call.name, receipt) { return }
-        let .Some(pair) = b5a_safe_pair(call.id, call.name, call.arguments, receipt, call.name == "read_file") else { return }
+        let .Some(pair) = b5a_safe_pair(call.id, call.name, call.arguments, receipt, true, workspace) else { return }
         // A reused ID must not make later wire reconstruction ambiguous.
         for prior in pairs { if prior.id == pair.id { return } }
         if b5a_capture_has_id(state.pending.view_of(), pair.id) { return }

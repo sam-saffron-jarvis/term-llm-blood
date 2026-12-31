@@ -109,14 +109,15 @@ needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
 
 // Tool exposure is opt-in. Reuse chat transport for every continuation.
 priv fn code_turn(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, base: str, initial: str, activation: str = "") -> Result<AskStream,str>
-needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
+needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNative, SwarmNative, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
     s.b3_replay = ""
     s.b5a.pending.clear()
+    s.b5a.paired_actions.clear()
     let finished = false
     defer {
-        // B5a is an exchange boundary, not an in-flight journal. Retain
-        // nothing from a transfer that exits before its final response.
-        if !finished { s.b5a.pending.clear() }
+        // Structured pairs require a final response. B5b action/worker
+        // observations have a separate durable lifecycle.
+        if !finished { s.b5a.pending.clear(); s.b5a.paired_actions.clear() }
     }
     let search_defs = skill_search_defs(s.skill_run)
     let search_enabled = !search_defs.is_empty()
@@ -159,6 +160,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
     let output: u64 = 0
     let round: u64 = 0
     loop {
+        if s.b5a.enabled && !b5a_current(s) { return .Err(b5b_record_fault(mut s)) }
         let base_wire = if !s.local_names.is_empty() && round > 0 { local_native("wire",body)? } else { body.clone() }
         let wire = chat_skill_wire(base_wire, activation)?
         let stream = chat_transfer(watcher,mut s,base,wire)?
@@ -174,6 +176,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
         round += 1
         let calls = code_calls(stream)?
         let results: Vec<str> = []
+        let actions: Vec<u64> = []
         let capture = s.b5a.enabled && !s.b5a.blocked
         // Validate the entire batch before running any of its calls.
         for c in calls {
@@ -230,6 +233,12 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
             // even if the provider calls it by the same name.
             if !builtin || skill || script || team || single || advanced ||
                 local_contains(s.b4a_names, c.name) { capture = false }
+            // Commit before entering the dispatch wrapper (including any
+            // approval modal). This does not assert consent was granted, but
+            // covers even a process kill immediately after a native effect.
+            let file_native = builtin && !skill && !advanced && (c.name == "edit_file" || c.name == "write_file")
+            let action = if file_native { b5b_action_begin(mut s,c.name,c.arguments)? }
+                else { b5b_action_begin(mut s,c.name)? }
             let receipt = if skill {
                 match b4a_skill_dispatch(watcher, mut s, cfg, c) {
                     .Ok(value) => value,
@@ -255,6 +264,15 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
                 if s.b4b_epoch != 0 { b4b_bridge(watcher, mut s, cfg, c, budget_ms)? }
                 else { code_chat_call(watcher,c.name,c.arguments,s.code_read,budget_ms)? }
             } else { mcp_interactive(watcher,mut s,c)? }
+            if action >= 0 {
+                if capture { actions.push(action.to_u64()) }
+                let script_native = script && !skill && !advanced && !builtin
+                let status = b5b_action_outcome(c.name,receipt,file_native,script_native)
+                if b5b_action_end(mut s,action,status) is .Err(message) {
+                    tool_rows_end(mut s, receipt)
+                    return .Err(message.clone())
+                }
+            }
             // Remember each admitted pair immediately, even if a later tool
             // in this batch is interrupted before the next transfer.
             if advanced { let _ = b3_remember_call(mut s, c, receipt)? }
@@ -292,7 +310,15 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
             }
             results.push(move receipt)
         }
-        if capture { b5a_capture_batch(mut s.b5a, calls.view_of(), results.view_of(), stream.turn.content) }
+        if capture {
+            let prior = s.b5a.pending.len()
+            b5b_capture_native(mut s.b5a, calls.view_of(), results.view_of(), stream.turn.content)
+            // Capture accepts or rejects the entire batch. Only its exact
+            // dispatches can be superseded by the resulting historical pairs.
+            if s.b5a.pending.len() > prior {
+                for index in actions { s.b5a.paired_actions.push(index) }
+            }
+        }
         // Restore the transcript after a modal, even while the next request connects.
         s.activity = std.sys.Clock.now()
         let _ = chat_draw(mut s)?
@@ -305,7 +331,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
 }
 
 priv fn code_command(watcher: std.sys.SignalWatcher, mut s: ChatState,line: str) -> Result<(),str>
-needs { CodeNative, SwarmNative, McpNative, std.sys.Signals } {
+needs { CodeNative, SwarmNative, McpNative, SessionNative, std.sys.Env, std.sys.Signals } {
     let _ = code_chat_signal(watcher)?
     let code = line[5..].trim()
     if code == "on" && !s.profile_code_allowed {
@@ -324,7 +350,15 @@ needs { CodeNative, SwarmNative, McpNative, std.sys.Signals } {
         return .Ok(())
     }
     let read_mask = if s.code_enabled { s.code_read } else { 0u64 }
+    let action = match b5b_action_begin(mut s,"spawn_script") {
+        .Ok(index) => index,
+        .Err(message) => { s.notice = message.clone(); return .Ok(()) },
+    }
     let receipt = code_chat_call(watcher,"spawn_script",code_local_args(code),read_mask)?
+    if action >= 0 {
+        let status = b5b_action_outcome("spawn_script",receipt,false,true)
+        if b5b_action_end(mut s,action,status) is .Err(message) { s.notice = message.clone() }
+    }
     let output = code_local_result(receipt)
     s.history.push(ChatMsg {role: "code", text: output, source: code.clone()})
     s.scroll = 0

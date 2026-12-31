@@ -129,9 +129,49 @@ static bool save_turn_row(sqlite3 *db, sqlite3_int64 number, const char *model,
     return sqlite3_finalize(stmt) == SQLITE_OK && ok;
 }
 
+json_t *session_reserve_write(sqlite3 *db, json_t *in, const char **err) {
+    *err = "invalid session save";
+    const char *provider = save_string(json_object_get(in, "provider"), SESSION_MAX_METADATA);
+    const char *model = save_string(json_object_get(in, "model"), SESSION_MAX_METADATA);
+    if (!provider || !*provider || !single_line(provider) || !model || !*model || !single_line(model))
+        return NULL;
+    *err = "cannot save session";
+    if (sqlite3_get_autocommit(db)) return NULL;
+    sqlite3_int64 number = 0;
+    return save_session_row(db, "", "chat", provider, model, false, &number, err);
+}
+
+// Recheck the exact completed-count boundary under BEGIN IMMEDIATE. In
+// particular an ordinary editor or a second prepared append cannot slip an
+// intervening turn between the journal check and this transcript write.
+static bool append_at(sqlite3 *db, const char *id, const char *provider, const char *model,
+                      sqlite3_int64 expected) {
+#define APPEND_AT_SQL \
+        "SELECT 1 FROM blood_sessions s WHERE s.id=?1 AND s.mode='chat' " \
+        "AND s.provider=?2 AND s.model=?3 AND (SELECT count(*)=?4 AND " \
+        "count(CASE WHEN typeof(seq)<>'integer' OR seq NOT BETWEEN 1 AND ?4 THEN 1 END)=0 " \
+        "FROM blood_turns WHERE session_number=s.number)"
+    static const char sql[] = APPEND_AT_SQL;
+    static const char projected_sql[] = APPEND_AT_SQL
+        " AND EXISTS(SELECT 1 FROM main.sessions g WHERE g.id=s.id AND g.user_turns=?4 "
+        "AND g.transcript_rev=2*?4 AND g.provider=g.provider_key AND g.provider=?2)";
+#undef APPEND_AT_SQL
+    bool projected = sqlite3_table_column_metadata(db, "temp", "blood_sessions", "number",
+                                                   NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, projected ? projected_sql : sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, provider, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 3, model, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 4, expected) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW &&
+        sqlite3_step(stmt) == SQLITE_DONE;
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
+}
+
 json_t *session_write(sqlite3 *db, json_t *in, const char **err) {
     *err = "invalid session save";
-    if (!json_is_object(in) || json_object_size(in) != 12) return NULL;
+    json_t *expected = json_object_get(in, "expected_turns");
+    if (!json_is_object(in) || json_object_size(in) != (expected ? 13 : 12)) return NULL;
     const char *id = save_string(json_object_get(in, "id"), 32);
     const char *mode = save_string(json_object_get(in, "mode"), 4);
     const char *provider = save_string(json_object_get(in, "provider"), SESSION_MAX_METADATA);
@@ -156,6 +196,9 @@ json_t *session_write(sqlite3 *db, json_t *in, const char **err) {
 
     *err = "cannot save session";
     if (sqlite3_get_autocommit(db)) return NULL;
+    if (expected && (!json_is_integer(expected) || json_integer_value(expected) < 0 || !*id ||
+                     strcmp(mode, "chat") || json_is_true(update_provider) ||
+                     !append_at(db, id, provider, model, json_integer_value(expected)))) return NULL;
     char *tools_json = json_dumps(tools, JSON_COMPACT);
     if (!tools_json) return NULL;
     sqlite3_int64 number = 0;
@@ -197,21 +240,24 @@ static bool branch_copy_prefix(sqlite3 *db, sqlite3_int64 source, sqlite3_int64 
 
 json_t *session_branch_write(sqlite3 *db, json_t *in, const char **err) {
     *err = "invalid session branch";
-    if (!json_is_object(in) || json_object_size(in) != 2) return NULL;
+    json_t *owner = json_object_get(in, "agent");
+    bool operational = owner != NULL;
+    if (!json_is_object(in) || json_object_size(in) != (operational ? 3 : 2)) return NULL;
     const char *id = save_string(json_object_get(in, "source_id"), 32);
     json_t *anchor = json_object_get(in, "through");
     if (!id || !*id || !save_id_valid(id) || !json_is_integer(anchor)) return NULL;
     sqlite3_int64 through = json_integer_value(anchor);
-    if (through < 1) return NULL;
+    if (through < (operational ? 0 : 1)) return NULL;
 
     *err = "cannot branch session";
     if (sqlite3_get_autocommit(db)) return NULL;
     // The unique (session_number, seq) key makes this an exact contiguous prefix
     // once all sequences in the range are integers and the count equals through.
     static const char sql[] =
-        "SELECT s.number,s.provider,t.model FROM blood_sessions s "
-        "JOIN blood_turns t ON t.session_number=s.number AND t.seq=?2 "
-        "WHERE s.id=?1 AND s.number>0 AND (SELECT count(*)=?2 "
+        "SELECT s.number,s.provider,CASE WHEN ?2=0 THEN s.model ELSE t.model END FROM blood_sessions s "
+        "LEFT JOIN blood_turns t ON t.session_number=s.number AND t.seq=?2 "
+        "WHERE s.id=?1 AND s.number>0 AND (?2=0 OR t.seq IS NOT NULL) "
+        "AND (?3=0 OR s.mode='chat') AND (SELECT count(*)=?2 "
         "AND count(CASE WHEN typeof(seq)<>'integer' THEN 1 END)=0 FROM blood_turns "
         "WHERE session_number=s.number AND seq BETWEEN 1 AND ?2)";
     sqlite3_stmt *stmt = NULL;
@@ -220,7 +266,8 @@ json_t *session_branch_write(sqlite3 *db, json_t *in, const char **err) {
     bool found = false;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK ||
         sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) != SQLITE_OK ||
-        sqlite3_bind_int64(stmt, 2, through) != SQLITE_OK) goto done;
+        sqlite3_bind_int64(stmt, 2, through) != SQLITE_OK ||
+        sqlite3_bind_int(stmt, 3, operational) != SQLITE_OK) goto done;
     int rc = sqlite3_step(stmt);
     if (rc != SQLITE_ROW) {
         if (rc == SQLITE_DONE) *err = SESSION_ERR_NOT_FOUND;

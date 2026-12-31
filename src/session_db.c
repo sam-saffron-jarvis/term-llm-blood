@@ -4,6 +4,7 @@
 #include "session_db.h"
 #include "db22.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -15,7 +16,8 @@
 #define SESSION_STRINGIFY_(x) #x
 #define SESSION_STRINGIFY(x) SESSION_STRINGIFY_(x)
 
-enum session_op_kind { SESSION_READ, SESSION_INSPECT, SESSION_SAVE, SESSION_BRANCH, SESSION_RENAME };
+enum session_op_kind { SESSION_READ, SESSION_INSPECT, SESSION_SAVE, SESSION_BRANCH, SESSION_RENAME,
+                       SESSION_RESERVE, SESSION_APPEND, SESSION_CONTINUITY_BRANCH };
 
 struct session_op {
     const char *name;
@@ -25,6 +27,10 @@ struct session_op {
 
 static const struct session_op operations[] = {
     {"save", 4u * 1024u, SESSION_SAVE},
+    {"continuity_reserve", 4u * 1024u, SESSION_RESERVE},
+    {"continuity_append", 4u * 1024u, SESSION_APPEND},
+    {"continuity_branch", 4u * 1024u, SESSION_CONTINUITY_BRANCH},
+    {"continuity_show", 8u * 1024u * 1024u, SESSION_READ},
     {"branch", 4u * 1024u, SESSION_BRANCH},
     {"rename", 4u * 1024u, SESSION_RENAME},
     {"list", 1024u * 1024u, SESSION_READ},
@@ -260,6 +266,53 @@ static uint64_t error_reply(uint8_t *out, size_t cap, const char *err) {
     return n + 1;
 }
 
+// An interrupted first turn is selectable only when there is a companion
+// leaf to validate. If present but unsafe or corrupted, cold resume must fail
+// closed rather than silently replace it with another conversation.
+static void continuity_present(sqlite3_context *ctx, int argc, sqlite3_value **args) {
+    (void)argc;
+    const char *id = (const char *)sqlite3_value_text(args[0]);
+    if (!id || sqlite3_value_bytes(args[0]) != 32 || strlen(id) != 32) {
+        sqlite3_result_int(ctx, 0);
+        return;
+    }
+    for (int i = 0; i < 32; ++i) {
+        if ((i == 8 || i == 15) ? id[i] != '-' : !strchr(i < 16 ? "0123456789" : "0123456789abcdef", id[i])) {
+            sqlite3_result_int(ctx, 0);
+            return;
+        }
+    }
+    char *leaf = sqlite3_mprintf("%s.b5a-%s.json", (const char *)sqlite3_user_data(ctx), id);
+    if (!leaf) {
+        sqlite3_result_error_nomem(ctx);
+        return;
+    }
+    struct stat st;
+    bool exists = lstat(leaf, &st) == 0 || (errno != ENOENT && errno != ENAMETOOLONG);
+    sqlite3_free(leaf);
+    sqlite3_result_int(ctx, exists);
+}
+
+static bool valid_agent(json_t *value) {
+    if (!json_is_string(value) || json_string_length(value) > 255) return false;
+    const char *agent = json_string_value(value);
+    return strlen(agent) == json_string_length(value) && !strpbrk(agent, "/\\") &&
+        strcmp(agent, ".") && strcmp(agent, "..");
+}
+
+static bool branch_owner_matches(sqlite3 *db, json_t *in) {
+    const char *id = json_string_value(json_object_get(in, "source_id"));
+    const char *agent = json_string_value(json_object_get(in, "agent"));
+    sqlite3_stmt *stmt = NULL;
+    bool ok = id && agent && sqlite3_prepare_v2(db,
+        "SELECT 1 FROM main.sessions WHERE id=?1 AND mode='chat' AND coalesce(agent,'')=?2",
+        -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, agent, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW && sqlite3_step(stmt) == SQLITE_DONE;
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
+}
+
 uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
                          size_t path_n, const uint8_t *payload, size_t payload_n,
                          uint8_t *out, size_t cap) {
@@ -271,23 +324,36 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
 
     const bool inspect = operation->kind == SESSION_INSPECT;
     const bool write = !inspect && operation->kind != SESSION_READ;
+    const bool recovery_show = !strcmp(operation->name, "continuity_show");
     const char *legacy_op = operation->name + (inspect ? sizeof("inspect_") - 1 : 0);
     struct reply_buffer reply = {out, cap < operation->reply_cap ? cap : operation->reply_cap, 1};
     json_t *in = json_loadb((const char *)payload, payload_n, JSON_REJECT_DUPLICATES, NULL);
     json_t *result = NULL;
     sqlite3 *db = NULL;
     char *absolute = NULL;
+    int append_lock = -1;
     bool created = false, ok = false, go_store=false;
     const char *err = NULL;
     if (!json_is_object(in)) goto done;
     bool create = false;
     const char *agent = NULL;
-    if (operation->kind == SESSION_SAVE) {
+    if (operation->kind == SESSION_RESERVE || operation->kind == SESSION_CONTINUITY_BRANCH) {
+        json_t *owner = json_object_get(in, "agent");
+        if (json_object_size(in) != 3 || !valid_agent(owner)) goto done;
+        create = operation->kind == SESSION_RESERVE;
+        if (json_string_length(owner)) agent = json_string_value(owner);
+    } else if (operation->kind == SESSION_BRANCH && json_object_size(in) != 2) {
+        goto done;
+    } else if (operation->kind == SESSION_SAVE || operation->kind == SESSION_APPEND) {
+        bool append = operation->kind == SESSION_APPEND;
         json_t *id = json_object_get(in, "id");
         json_t *input_tokens = json_object_get(in, "input_tokens");
         json_t *output_tokens = json_object_get(in, "output_tokens");
         json_t *owner = json_object_get(in, "agent");
-        if (json_object_size(in) != 12 || !json_is_string(id) || !json_is_string(owner) ||
+        if (json_object_size(in) != (append ? 14 : 12) || !json_is_string(id) || !json_is_string(owner) ||
+            (append ? (!json_string_length(id) || json_string_length(owner) ||
+                       !json_is_integer(json_object_get(in, "expected_turns")))
+                    : json_object_get(in, "expected_turns") != NULL) ||
             json_string_length(owner) > 255 ||
             !json_is_boolean(json_object_get(in, "usage_measured")) ||
             !json_is_integer(input_tokens) || json_integer_value(input_tokens) < 0 ||
@@ -311,7 +377,7 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
     /* The POSIX gate checks the fixed header before SQLite sees the path. */
     int prepared = session_prepare(name, create, &absolute, &created, &err);
     if (prepared == 1) {
-        if (write || strcmp(legacy_op, "show") == 0)
+        if (write || recovery_show || strcmp(legacy_op, "show") == 0)
             err = SESSION_ERR_NOT_FOUND;
         else result = json_array();
     } else if (prepared == 0) {
@@ -348,14 +414,25 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
                 /* Upgrade and rename are one transaction, including reply validation. */
                 if (!named && !enable_names(db)) goto done;
                 result = session_rename_write(db, in, &err);
-            } else if (operation->kind == SESSION_BRANCH) {
+            } else if (operation->kind == SESSION_BRANCH || operation->kind == SESSION_CONTINUITY_BRANCH) {
+                if (go_store && operation->kind == SESSION_CONTINUITY_BRANCH && !branch_owner_matches(db, in))
+                    goto done;
                 result = session_branch_write(db, in, &err);
+            } else if (operation->kind == SESSION_RESERVE) {
+                result = session_reserve_write(db, in, &err);
             } else {
+                if (operation->kind == SESSION_APPEND) {
+                    append_lock = b5b_append_lock(db, go_store, absolute, &identity, in);
+                    if (append_lock < 0 || json_object_del(in, "expected_nonce")) goto done;
+                }
                 result = session_write(db, in, &err);
             }
         } else if (go_store && inspect) {
             result = session_inspect_go(db, operation->name, in, reply.cap - 1, &err);
         } else {
+            if (recovery_show && sqlite3_create_function_v2(db, "blood_continuity_present", 1,
+                    SQLITE_UTF8 | SQLITE_DIRECTONLY, absolute, continuity_present, NULL, NULL, NULL) != SQLITE_OK)
+                goto done;
             result = session_read(db, legacy_op, in, reply.cap - 1, &err, named);
         }
     }
@@ -374,6 +451,7 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
 
 done:
     close_db(db);
+    if (append_lock >= 0) close(append_lock);
     free(absolute);
     json_decref(result);
     json_decref(in);

@@ -95,8 +95,22 @@ needs { SessionNative, std.sys.Env } {
 priv fn chat_submit(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, line: str,
                     activation: str = "", initial_turn: bool = false,
                     event: Option<B3Event> = .None) -> Result<bool,str>
-needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
-    if s.b5a.enabled && !b5a_current(s) {
+needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
+    // A failed revocation must not turn into an unfenced transcript append
+    // that strands the current owner's companion.
+    if !s.b5a.enabled && !s.b5a.nonce.is_empty() {
+        s.notice = "warning: Continuity removal unconfirmed; request not sent. Retry /continuity off or /new."
+        return .Ok(true)
+    }
+    // Sending after an undo forks before inference, without inheriting a
+    // capability grant or modifying the cursor of the saved original.
+    if s.b5a.cursor >= 0 {
+        if b5b_branch_diverge(mut s) is .Err(message) {
+            s.notice = message.clone()
+            return .Ok(true)
+        }
+    }
+    if s.b5a.enabled && b5b_prepare_turn(mut s).is_err() {
         s.notice = "warning: Continuity stale or unavailable; request not sent. Restart or /continuity off."
         return .Ok(true)
     }
@@ -128,6 +142,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.skipped_tools = 0
     let _ = chat_draw(mut s)?
     let base = s.base.clone()
+    let previous_events = s.b5a.events.clone()
     let result = code_turn(watcher, mut s, cfg, base, body, activation)
     s.busy = false
     let elapsed = std.sys.Clock.now() - s.start
@@ -180,7 +195,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.skipped_tools = 0
     s.history.push(move answer)
     if save && s.b5a.enabled {
-        if b5a_save_exchange(mut s,line,exclude).is_err() {
+        if b5a_save_exchange(mut s,line,exclude,previous_events).is_err() {
             s.b5a.fault = true
             s.notice = B5A_DISK_WARNING
         }
@@ -189,6 +204,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
         if chat_save_exchange(mut s, line).is_err() { s.notice = "warning: session save failed" }
     }
     s.b5a.pending.clear()
+    s.b5a.paired_actions.clear()
     .Ok(true)
 }
 
@@ -236,6 +252,12 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
                     match b3_event_next() {
                         .Ok(.Some(event)) => {
                             notice_at = 0
+                            b5b_worker_completion(mut s, event)
+                            if s.b5a.enabled && s.b5a.fault {
+                                b3_idle_record(mut s, event)
+                                s.notice = B5A_DISK_WARNING
+                                continue
+                            }
                             if event.mode == "continue" {
                                 if !chat_submit(watcher, mut s, cfg, "", "", false, .Some(move event))? { return .Ok(true) }
                             } else { b3_idle_record(mut s, event) }
@@ -339,6 +361,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         let command = std.text.lower(text[..at])
         let pasted = draft_pasted
         draft_pasted = false
+        if b5b_ui_command(mut s, command, text[at..].trim())? { continue }
         if command == "/continuity" || command == "/compact" {
             // Consent and compaction guidance are local controls, not prompts or recall entries.
             chat_edit_discard(mut s.edit)
