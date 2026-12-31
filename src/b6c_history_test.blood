@@ -1,0 +1,71 @@
+namespace harness
+
+test "B6c committed history pairs terminal child evidence with its original call and no child route" {
+    let rounds: Vec<B6AHistoryRound> = [B6AHistoryRound { reasoning: "private reasoning", pairs: [
+        B6AHistoryPair { id: "spawn-1", name: "spawn_agent", arguments: r#"{"prompt":"private plan"}"#,
+            result: "raw worker response", spawn: .Some(B6CReceipt { started: true, status: "completed",
+                agent_name: "inspector", model: "local-child:tiny", label: "Independent review", calls_started: 1,
+                output: "Worker observed a synthetic marker." }) },
+    ] }]
+    let retained = b6a_history_retain(rounds.view_of())
+    assert retained.len() == 1 && retained[0].reasoning.is_empty()
+    let disk = std.json.encode(retained)
+    assert !disk.contains("private plan") && !disk.contains("private reasoning") && !disk.contains("raw worker response")
+    let decoded = std.json.decode<Vec<B6AHistoryRound>>(disk)?
+    let chat = WebChat { id: "s", number: 1, provider: "ollama", model: "tiny", title: "Inspect", created: 1, updated: 1, turns: [
+        WebTurn { user: "Inspect", answer: "Done", client: "c1", response: "r1", at: 1, rounds: move decoded,
+            attachments: [B6BAttachment { upload_id: "test-ref", filename: "source.txt", media_type: "text/plain", size_bytes: 12, data: "private upload" }] },
+    ] }
+    let history = b6a_history(chat,"Fixture system","Continue")
+    let messages = std.json.Cursor.new(history.messages_json())
+    assert messages.index(2)?.field("tool_calls")?.index(0)?.field("id")?.as_str()? == "spawn-1"
+    let provider = messages.index(3)?
+    assert provider.field("tool_call_id")?.as_str()? == "spawn-1"
+    let wire = std.json.Cursor.new(provider.field("content")?.as_str()?)
+    assert wire.field("output")?.as_str()? == "Worker observed a synthetic marker."
+    assert wire.field("model")?.as_str()? == "local-child:tiny"
+    let projection = web_bodies(chat)
+    assert !projection.contains("private upload") && !projection.contains("session_id") && !projection.contains("handle")
+    let ui = std.json.Cursor.new(projection).field("messages")?
+    assert ui.index(0)?.field("parts")?.index(1)?.field("filename")?.as_str()? == "source.txt"
+    let parts = ui.index(1)?.field("parts")?
+    let call = parts.index(0)?
+    let result = parts.index(1)?
+    assert call.field("type")?.as_str()? == "tool_call"
+    assert result.field("type")?.as_str()? == "tool_result"
+    assert call.field("tool_call_id")?.as_str()? == result.field("tool_call_id")?.as_str()?
+    assert !result.field("tool_error")?.as_bool()?
+    assert result.field("spawn_agent_tool_calls")?.as_u64()? == 1
+    assert result.field("spawn_agent")?.field("status")?.as_str()? == "completed"
+    assert result.field("spawn_agent")?.field("output")?.as_str()? == "Worker observed a synthetic marker."
+    assert result.opt_field("tool_info")?.is_none()
+}
+
+test "B6c rejected proposals never invent started child activity or retain task text" {
+    for status in ["denied","rejected"] {
+        let rounds: Vec<B6AHistoryRound> = [B6AHistoryRound { pairs: [B6AHistoryPair {
+            id: "rejected-1", name: "spawn_agent", arguments: r#"{"prompt":"private task"}"#, result: "untrusted result",
+            failed: true, spawn: .Some(B6CReceipt { status: status.clone(), calls_started: 7,
+                agent_name: "unchecked worker", output: "unverified evidence", error: "Synthetic rejection" }),
+        }] }]
+        let kept = b6a_history_retain(rounds.view_of())
+        assert kept.len() == 1 && kept[0].pairs[0].arguments == "{}"
+        let .Some(receipt) = kept[0].pairs[0].spawn else { assert false; return }
+        assert !receipt.started && receipt.calls_started == 0 && receipt.agent_name.is_empty() && receipt.output.is_empty()
+        assert std.json.Cursor.new(b6c_spawn_result(receipt)).field("status")?.as_str()? == status
+        let projected = ""
+        b6c_history_transcript(mut projected,kept[0].pairs[0])
+        assert !projected.contains("spawn_agent_tool_calls") && !projected.contains("unchecked worker")
+        assert projected.contains(r#""tool_error":true"#) && projected.contains(r#""tool_info":"Synthetic rejection""#)
+    }
+}
+
+test "B6c receipt screens sensitive child output before persistence or provider continuation" {
+    let receipt = B6CReceipt { status: "completed", started: true,
+        agent_name: "tiny-reader", label: "api_key=hidden-label", output: "token=hidden-result" }
+    let wire = b6c_spawn_result(receipt)
+    assert !wire.contains("hidden-label") && !wire.contains("hidden-result")
+    let root = std.json.Cursor.new(wire)
+    assert root.field("output")?.as_str()? == B5A_SAFE_OMITTED
+    assert root.field("status")?.as_str()? == "completed"
+}

@@ -11,7 +11,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | [Verified in-session](B3.md) |
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | [Profiles](B4a.md) and [Code Mode](B4b.md) verified for documented tools |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
-| B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Browser approvals](B6a.md) and [text/image uploads](B6b.md) verified; child activity next |
+| B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | Queued |
 | B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | Queued |
 
@@ -103,3 +103,11 @@ Go and Blood delivered the same document and image to a local provider in one us
 A rejected oversized turn now leaves its uploads usable: removing one file and retrying sent the three remaining original references without uploading again. After admission the references are single-use. Bytes expire after an hour or server shutdown. Metadata can outlast them; in that case the server refuses to silently continue without the files. See [B6b](B6b.md) for the limits.
 
 Final verification: 1,329 native tests, 1,005 executable scripts, Go controls and independent re-review passed.
+
+## B6c · Delegate a read from the browser
+
+In real Chromium the parent read the first file, launched a named worker on its own model, reattached while that worker was running and approved the second read. The fresh value reached the matching parent call, appeared once in the expanded child card and survived a later prompt without another launch or read. Denial, Stop, timeout, and a missing worker were exercised separately.
+
+The same browser task worked on pinned Go under a session workspace grant. B6b completed the parent read but did not launch the worker. B6c used three one-time decisions: parent read, launch and child read. This proves the user journey, not identical permission or lifecycle semantics. The existing frontend assets are unchanged. See [B6c](B6c.md) for the exact one-level, one-worker limits.
+
+Final verification: 1,342 native tests, 1,008 executable scripts, Go controls and independent re-review passed.

@@ -2,8 +2,10 @@ namespace harness
 
 // The suspended transfer owns the validated plan. Only its random interaction
 // ID can release it; no browser-supplied tool name, arguments or grants.
-priv struct B6AApproval { id: str, payload: str, }
-priv struct B6ADecision { id: str, outcome: str, at: u64, }
+priv struct B6AApproval {
+    id: str, payload: str, cutoff: u64 = 0, bound_response: bool = false,
+}
+priv struct B6ADecision { id: str, outcome: str, at: u64, bound_response: bool = false, }
 priv struct B6AChoice { id: str = "", response: str = "", outcome: str = "", }
 
 priv fn b6a_choice(raw: str) -> Option<B6AChoice> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
@@ -62,7 +64,8 @@ priv fn b6a_interactions(run: WsRun, snapshot: bool) -> str {
 
 priv fn b6a_resolve(mut run: WsRun, outcome: str) needs { ImageNative, std.sys.Clock } {
     let .Some(prompt) = std.mem.replace<Option<B6AApproval>>(mut run.pending,.None) else { return }
-    let item = B6ADecision { id: prompt.id.clone(), outcome: outcome.clone(), at: std.sys.Clock.wall().ns.to_u64() / 1000000 }
+    let item = B6ADecision { id: prompt.id.clone(), outcome: outcome.clone(),
+        at: std.sys.Clock.wall().ns.to_u64() / 1000000, bound_response: prompt.bound_response }
     let frame = web_frame("response.approval.resolved",ws_seq(run),b6a_receipt(item))
     run.decisions.push(move item)
     ws_publish(mut run,frame)
@@ -75,9 +78,12 @@ priv fn b6a_decided(handle: u64, item: B6ADecision, status: str) needs { ImageNa
 }
 
 priv fn b6a_already(handle: u64, sid: str, choice: B6AChoice, run: WsRun) -> bool needs { ImageNative } {
-    if run.slot.id != sid || (!choice.response.is_empty() && choice.response != run.slot.response) { return false }
+    if run.slot.id != sid { return false }
     for item in run.decisions {
-        if item.id == choice.id { b6a_decided(handle,item,"already_resolved"); return true }
+        if item.id == choice.id && b6c_approval_owner(item.bound_response,choice.response,run.slot.response) {
+            b6a_decided(handle,item,"already_resolved")
+            return true
+        }
     }
     false
 }
@@ -95,10 +101,15 @@ priv fn b6a_decide(req: WebRequest, handle: u64, sid: str, mut runs: WsRuns) nee
         let done = b6a_already(handle,sid,choice,run)
         if run.pending is .Some(prompt) {
             let matches = prompt.id == choice.id && run.slot.id == sid &&
-                (choice.response.is_empty() || choice.response == run.slot.response)
+                b6c_approval_owner(prompt.bound_response,choice.response,run.slot.response)
             if !done && matches && !run.cancelled_requested && run.status == "in_progress" {
-                b6a_resolve(mut run,choice.outcome)
-                b6a_decided(handle,run.decisions[run.decisions.len()-1],"ok")
+                if b6c_approval_expired(prompt.cutoff,std.sys.Clock.now()) {
+                    b6a_resolve(mut run,"expired")
+                    ws_recover_reply(handle,409,"",r#"{"error":{"message":"Approval deadline elapsed"}}"#)
+                } else {
+                    b6a_resolve(mut run,choice.outcome)
+                    b6a_decided(handle,run.decisions[run.decisions.len()-1],"ok")
+                }
                 done = true
             }
         }

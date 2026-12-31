@@ -26,16 +26,17 @@ needs { ImageNative, std.sys.Clock, std.sys.Signals } {
 }
 
 priv fn b6a_transfer(profile: B6AProfile, chat: WebChat, input: WebInput, mut out: AskOutput) -> Result<B6ATurnResult,str>
-needs { ImageNative, McpNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+needs { ImageNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     // Never hand a tool context to a delegated transport or non-loopback
     // origin. The startup resolver has already checked the effective route.
     let base = profile.cfg.base_url.clone()
     let endpoint = v03_parse_base_url(base) catch { _ => return .Err("unsupported web agent provider") }
     if profile.provider != "ollama" || endpoint.ip.octets()[0] != 127 { return .Err("unsupported web agent provider") }
-    let defs = b6a_tools_definitions(profile.tools)?
+    let defs = b6c_definitions(profile)?
     let prepared = b6b_round_prepare(chat,profile.system,input)?
     let rounds: Vec<B6AHistoryRound> = []
     let ids: Set<str> = Set.new()
+    let spawn_attempted = false
     let limit = if profile.max_turns > 0 && profile.max_turns < 8 { profile.max_turns.to_u64() } else { 8 }
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
@@ -53,30 +54,44 @@ needs { ImageNative, McpNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Ne
         if reply.finish_reason != "tool_calls" || reply.tool_calls.is_empty() { return .Err("incomplete web agent response") }
         if rounds.len() >= limit { return .Err("web agent tool round limit reached") }
         let calls = code_calls(AskStream { turn: reply.clone() })?
-        let plans: Vec<B6AToolPlan> = []
+        let has_spawn = false
         for call in calls {
             if !ids.insert(call.id.clone()) { return .Err("duplicate web agent call ID") }
-            let plan = b6a_tools_plan(profile.tools,call)?
-            // Validate the activity payload before any call in the batch runs.
-            if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
-            plans.push(move plan)
+            if call.name == "spawn_agent" { has_spawn = true }
         }
         let pairs: Vec<B6AHistoryPair> = []
-        for i in 0..calls.len() {
-            let call = calls[i]
-            let plan = plans[i]
-            let _ = b6a_round_check(watcher,mut out)?
-            if !b6a_tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
-            let approved = b6a_await_approval(watcher,mut out,plan)?
-            // A disconnected subscriber does not affect this check. An
-            // explicit response cancellation (or deadline) does.
-            let _ = b6a_round_check(watcher,mut out)?
-            let result = b6a_tools_execute(plan,approved)
-            if !b6a_tool_end(mut out,call.id,!result.error) { return .Err("cannot publish web agent tool result") }
-            pairs.push(B6AHistoryPair {
-                id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
-                result: result.text.clone(), failed: result.error,
-            })
+        if has_spawn && profile.spawn {
+            // Treat delegation as a single, synchronous operation. In
+            // particular, never execute a reader from a mixed batch before
+            // discovering a delegation attempt elsewhere in that batch.
+            if calls.len() != 1 { return .Err("spawn_agent must be the only call in its tool round") }
+            let attempt = !spawn_attempted
+            spawn_attempted = true
+            pairs.push(b6c_round_spawn(watcher,mut out,profile,calls[0],attempt)?)
+        } else {
+            let plans: Vec<B6AToolPlan> = []
+            for call in calls {
+                let plan = b6a_tools_plan(profile.tools,call)?
+                // Validate the activity payload before any call in the batch runs.
+                if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
+                plans.push(move plan)
+            }
+            for i in 0..calls.len() {
+                let call = calls[i]
+                let plan = plans[i]
+                let _ = b6a_round_check(watcher,mut out)?
+                if !b6a_tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
+                let approved = b6a_await_approval(watcher,mut out,plan)?
+                // A disconnected subscriber does not affect this check. An
+                // explicit response cancellation (or deadline) does.
+                let _ = b6a_round_check(watcher,mut out)?
+                let result = b6a_tools_execute(plan,approved)
+                if !b6a_tool_end(mut out,call.id,!result.error) { return .Err("cannot publish web agent tool result") }
+                pairs.push(B6AHistoryPair {
+                    id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                    result: result.text.clone(), failed: result.error,
+                })
+            }
         }
         // Pair each real tool result (or explicit denial) with the original
         // call ID in the next native provider POST, never in a fake answer.

@@ -40,6 +40,10 @@ The unchanged browser frontend can now use a named Blood agent. In a dedicated w
 
 In the named web agent, use **Add → Upload file** for up to four UTF-8 `.txt` or PNG files, each at most 64 KiB. Uploaded bytes are temporary, not part of a durable conversation backup. The agent still needs separate approval to read the workspace. [Usage and limits](B6b.md).
 
+## Delegate a read from the browser
+
+A named web agent can delegate to an explicitly allowed installed worker. Approve its launch, watch its progress, and reload while it runs. A child file read needs a separate decision. The worker runs inside one parent response; it is not a detached session. [Usage and limits](B6c.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

@@ -1,0 +1,119 @@
+namespace harness
+
+// Absolute counters for the one synchronous worker tied to a real spawn call.
+// This is an activity projection, not a child session or background-job ID.
+priv struct B6CProgress {
+    seq: u64,
+    state: str,
+    phase: str = "",
+    calls_started: u64 = 0,
+    calls_active: u64 = 0,
+    current_tool: str = "",
+    last_activity_at: u64 = 0,
+}
+
+priv fn b6c_progress_json(progress: B6CProgress) -> str {
+    let seq = progress.seq
+    let state = std.json.encode(progress.state)
+    let started = progress.calls_started
+    let active = progress.calls_active
+    let at = progress.last_activity_at
+    let body = "{\"seq\":$seq,\"state\":$state,\"calls_started\":$started,\"calls_active\":$active,\"last_activity_at\":$at"
+    if !progress.phase.is_empty() { body.push(",\"phase\":${std.json.encode(progress.phase)}") }
+    if !progress.current_tool.is_empty() { body.push(",\"current_tool\":${std.json.encode(progress.current_tool)}") }
+    body.push("}")
+    body
+}
+
+priv fn b6c_progress_frame(id: str, seq: u64, progress: B6CProgress) -> str {
+    let call = std.json.encode(id)
+    let payload = b6c_progress_json(progress)
+    // Replay uses sequence_number; seq is independent and monotonic per call.
+    web_frame("response.tool_exec.progress",seq,"{\"call_id\":$call,\"tool_name\":\"spawn_agent\",${payload[1..]}")
+}
+
+priv fn b6c_record_progress(mut run: WsRun, id: str, state: str, phase: str, calls_started: u64, current_tool: str) -> bool
+needs { ImageNative, std.sys.Clock } {
+    if run.cancelled_requested || run.status != "in_progress" { return false }
+    if state != "starting" && state != "running" && state != "waiting" { return false }
+    if phase.len() > 24 || current_tool.len() > 64 || (calls_started == 0 && !current_tool.is_empty()) { return false }
+    for i in 0..run.tools.len() {
+        if run.tools[i].id != id || run.tools[i].name != "spawn_agent" || run.tools[i].status != "running" { continue }
+        let seq = if run.tools[i].progress is .Some(previous) {
+            if calls_started < previous.calls_started { return false }
+            previous.seq + 1
+        } else { 1 }
+        let progress = B6CProgress {
+            seq, state: state.clone(), phase: phase.clone(), calls_started,
+            calls_active: if current_tool.is_empty() { 0 } else { 1 }, current_tool: current_tool.clone(),
+            last_activity_at: std.sys.Clock.wall().ns.to_u64() / 1000000,
+        }
+        let frame = b6c_progress_frame(id,ws_seq(run),progress)
+        run.tools[i].progress = .Some(move progress)
+        ws_publish(mut run,frame)
+        return true
+    }
+    false
+}
+
+priv fn b6c_progress(mut out: AskOutput, id: str, state: str, phase: str = "", calls_started: u64 = 0, current_tool: str = "") -> bool
+needs { ImageNative, std.sys.Clock } {
+    let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None) else { return false }
+    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+    let ok = match move active {
+        .Some(run) => {
+            let recorded = b6c_record_progress(mut run,id,state,phase,calls_started,current_tool)
+            runs.active = .Some(move run)
+            recorded
+        },
+        .None => false,
+    }
+    out.web_runs = .Some(move runs)
+    ok
+}
+
+priv fn b6c_progress_snapshot(out: AskOutput, id: str) -> Option<B6CProgress> {
+    let .Some(runs) = out.web_runs else { return .None }
+    let .Some(run) = runs.active else { return .None }
+    for tool in run.tools.view_of() {
+        if tool.id == id { return tool.progress.clone() }
+    }
+    .None
+}
+
+priv fn b6c_progress_terminal(progress: B6CProgress, success: bool, cancelled: bool, at: u64) -> B6CProgress {
+    let state = if cancelled { "cancelled" } else if success { "completed" } else { "failed" }
+    B6CProgress {seq: progress.seq + 1, state, calls_started: progress.calls_started, last_activity_at: at}
+}
+
+test "B6c checkpoint preserves actual waiting child work after replay eviction" {
+    let run = ws_test_run("worker-response")
+    run.agent = "fixture-parent"
+    run.pending = .Some(B6AApproval {id: "read-once", payload: r#"{"approval_id":"read-once","response_id":"worker-response"}"#})
+    let tool = B6aToolActivity {
+        id: "spawn-1", name: "spawn_agent", args: "{}", segment: 0, started: 100, monotonic_start: 1,
+        progress: .Some(B6CProgress {seq: 3, state: "waiting", phase: "waiting", calls_started: 1,
+            calls_active: 1, current_tool: "read_file", last_activity_at: 110}),
+    }
+    let .Some(progress) = tool.progress else { assert false; return }
+    ws_append(mut run,b6c_progress_frame(tool.id,ws_seq(run),progress))
+    assert run.frames[0].wire.contains("event: response.tool_exec.progress\n")
+    assert run.frames[0].wire.contains("\"sequence_number\":1,\"call_id\":\"spawn-1\",\"tool_name\":\"spawn_agent\",\"seq\":3")
+    run.tools.push(move tool)
+    for _ in 0..WS_REPLAY_COUNT { ws_append(mut run,"evict") }
+    assert run.floor == 1
+    let snapshot = std.json.Cursor.new(ws_snapshot(run))
+    assert snapshot.field("id")?.as_str()? == "worker-response"
+    let recovery = snapshot.field("recovery")?
+    assert recovery.field("events")?.index(0)?.field("payload")?.field("approval_id")?.as_str()? == "read-once"
+    let row = recovery.field("messages")?.index(0)?.field("tools")?.index(0)?
+    let child = row.field("subagent_progress")?
+    assert child.field("state")?.as_str()? == "waiting"
+    assert child.field("seq")?.as_u64()? == 3
+    assert child.field("calls_started")?.as_u64()? == 1 && child.field("calls_active")?.as_u64()? == 1
+    assert child.field("current_tool")?.as_str()? == "read_file"
+    let .Some(active) = run.tools[0].progress else { assert false; return }
+    let terminal = b6c_progress_terminal(active,false,true,123)
+    assert terminal.seq == 4 && terminal.state == "cancelled" && terminal.calls_started == 1
+    assert terminal.calls_active == 0 && terminal.current_tool.is_empty() && terminal.phase.is_empty()
+}

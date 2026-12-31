@@ -7,6 +7,7 @@ priv struct B6AHistoryPair {
     arguments: str,
     result: str,
     failed: bool = false,
+    spawn: Option<B6CReceipt> = .None,
 }
 
 @derive(std.Json)
@@ -27,7 +28,12 @@ priv fn b6a_history_round(mut history: B36ChatHistory, round: B6AHistoryRound) {
         calls.push(B36HistoryCall { id: pair.id.clone(), name: pair.name.clone(), arguments: pair.arguments.clone() })
     }
     history.push_assistant(round.content,move calls,round.reasoning)
-    for pair in round.pairs { history.push_tool_result(pair.id,pair.result) }
+    for pair in round.pairs {
+        let result = if pair.result.is_empty() && pair.name == "spawn_agent" {
+            if pair.spawn is .Some(receipt) { b6c_spawn_result(receipt) } else { "" }
+        } else { pair.result.clone() }
+        history.push_tool_result(pair.id,result)
+    }
 }
 
 priv fn b6a_history(chat: WebChat, system: str, text: str) -> B36ChatHistory {
@@ -48,9 +54,34 @@ priv fn b6a_history(chat: WebChat, system: str, text: str) -> B36ChatHistory {
 priv fn b6a_history_retain(rounds: [B6AHistoryRound]) -> Vec<B6AHistoryRound> {
     let kept: Vec<B6AHistoryRound> = []
     let used: u64 = 0
+    // Prefer the actual worker receipt over earlier bulky foreground reads.
+    // There can be at most one started worker in a browser response.
+    let reserve: u64 = 0
+    for round in rounds {
+        if round.pairs.len() != 1 || round.pairs[0].name != "spawn_agent" { continue }
+        if round.pairs[0].spawn is .Some(receipt) {
+            if !receipt.started { continue }
+            if b6c_history_spawn_pair(round.pairs[0]) is .Some(pair) {
+                reserve = std.json.encode(B6AHistoryRound { content: b5a_safe_text(round.content,2048), pairs: [move pair] }).len()
+                break
+            }
+        }
+    }
     for round in rounds {
         if kept.len() >= B5A_SAFE_ROUNDS { break }
         if round.pairs.is_empty() || round.pairs.len() > B5A_SAFE_PAIRS { continue }
+        if round.pairs.len() == 1 && round.pairs[0].name == "spawn_agent" {
+            let .Some(pair) = b6c_history_spawn_pair(round.pairs[0]) else { continue }
+            if pair.spawn is .Some(receipt) {
+                if receipt.started { reserve = 0 }
+            }
+            let screened = B6AHistoryRound { content: b5a_safe_text(round.content,2048), pairs: [move pair] }
+            let n = std.json.encode(screened).len()
+            if n > 32768 - used - reserve { continue }
+            used += n
+            kept.push(move screened)
+            continue
+        }
         let pairs: Vec<B6AHistoryPair> = []
         for pair in round.pairs {
             if pair.name != "read_file" && pair.name != "glob" && pair.name != "grep" { break }
@@ -68,7 +99,10 @@ priv fn b6a_history_retain(rounds: [B6AHistoryRound]) -> Vec<B6AHistoryRound> {
         if pairs.len() != round.pairs.len() { continue }
         let screened = B6AHistoryRound { content: b5a_safe_text(round.content), pairs: move pairs }
         let n = std.json.encode(screened).len()
-        if n > 32768 - used { break }
+        if n > 32768 - used - reserve {
+            if reserve > 0 { continue }
+            break
+        }
         used += n
         kept.push(move screened)
     }

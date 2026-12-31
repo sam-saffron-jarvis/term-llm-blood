@@ -10,6 +10,8 @@ priv struct B6aToolActivity {
     ended: u64 = 0,
     elapsed: u64 = 0,
     status: str = "running",
+    progress: Option<B6CProgress> = .None,
+    result: str = "",
 }
 
 priv fn b6a_start_frame(tool: B6aToolActivity, seq: u64) -> str {
@@ -27,8 +29,10 @@ priv fn b6a_end_frame(tool: B6aToolActivity, seq: u64) -> str {
     let ended = tool.ended
     let elapsed = tool.elapsed
     let success = if tool.status == "done" { "true" } else { "false" }
-    // Keep tool results in the paired provider history, not in activity frames.
-    web_frame("response.tool_exec.end", seq, "{\"call_id\":$id,\"tool_name\":$name,\"success\":$success,\"started_at\":$started,\"ended_at\":$ended,\"duration_ms\":$elapsed}")
+    // Ordinary read results stay in provider history. B6c projects only the
+    // sanitized spawn result, never a child provider transcript/read output.
+    let extra = if tool.result.is_empty() { "" } else { ",\"output\":${std.json.encode(tool.result)}" }
+    web_frame("response.tool_exec.end", seq, "{\"call_id\":$id,\"tool_name\":$name,\"success\":$success,\"started_at\":$started,\"ended_at\":$ended,\"duration_ms\":$elapsed$extra}")
 }
 
 priv fn b6a_record_start(mut run: WsRun, id: str, name: str, args: str) -> bool needs { ImageNative, std.sys.Clock } {
@@ -56,14 +60,24 @@ priv fn b6a_tool_start(mut out: AskOutput, id: str, name: str, args: str) -> boo
     ok
 }
 
-priv fn b6a_record_end(mut run: WsRun, id: str, success: bool) -> bool needs { ImageNative, std.sys.Clock } {
+priv fn b6a_record_end(mut run: WsRun, id: str, success: bool, result: str = "") -> bool needs { ImageNative, std.sys.Clock } {
     for i in 0..run.tools.len() {
         if run.tools[i].id != id || run.tools[i].status != "running" { continue }
         let started = run.tools[i].started
         let mark = run.tools[i].monotonic_start
         run.tools[i].ended = std.num.max(started, std.sys.Clock.wall().ns.to_u64() / 1000000)
         run.tools[i].elapsed = (std.sys.Clock.now() - mark) / 1000000
-        run.tools[i].status = if success { "done" } else { "error" }
+        let ok = success && !run.cancelled_requested
+        run.tools[i].status = if ok { "done" } else { "error" }
+        if run.tools[i].name == "spawn_agent" && !run.cancelled_requested && result.len() <= 65536 {
+            run.tools[i].result = result.clone()
+        }
+        if run.tools[i].progress is .Some(progress) {
+            let terminal = b6c_progress_terminal(progress,ok,run.cancelled_requested,run.tools[i].ended)
+            let progress_frame = b6c_progress_frame(id,ws_seq(run),terminal)
+            run.tools[i].progress = .Some(move terminal)
+            ws_publish(mut run,progress_frame)
+        }
         let frame = b6a_end_frame(run.tools[i], ws_seq(run))
         ws_publish(mut run, frame)
         return true
@@ -71,12 +85,12 @@ priv fn b6a_record_end(mut run: WsRun, id: str, success: bool) -> bool needs { I
     false
 }
 
-priv fn b6a_tool_end(mut out: AskOutput, id: str, success: bool) -> bool needs { ImageNative, std.sys.Clock } {
+priv fn b6a_tool_end(mut out: AskOutput, id: str, success: bool, result: str = "") -> bool needs { ImageNative, std.sys.Clock } {
     let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs, .None) else { return false }
     let active = std.mem.replace<Option<WsRun>>(mut runs.active, .None)
     let ok = match move active {
         .Some(run) => {
-            let ended = b6a_record_end(mut run, id, success)
+            let ended = b6a_record_end(mut run, id, success, result)
             runs.active = .Some(move run)
             ended
         },
@@ -132,6 +146,12 @@ priv fn b6a_tool_checkpoint(tool: B6aToolActivity, active: bool) -> str {
             let elapsed = tool.elapsed
             row.push(",\"ended_at\":$ended,\"duration_ms\":$elapsed")
         }
+    }
+    if tool.progress is .Some(progress) {
+        row.push(",\"subagent_progress\":${b6c_progress_json(progress)}")
+    }
+    if !tool.result.is_empty() {
+        row.push(",\"result\":${std.json.encode(tool.result)}")
     }
     row.push("}")
     row
