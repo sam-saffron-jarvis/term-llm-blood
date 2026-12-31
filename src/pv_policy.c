@@ -67,6 +67,36 @@ static const char *skip_space(const char *s) {
     return s;
 }
 
+/* The public model index rejects arbitrary non-ID strings. Recognize only
+ * the Go/Blood Zen aliases before applying that restriction to the configured
+ * model. The Blood selector still normalizes explicit CLI model selectors. */
+static size_t zen_space(const unsigned char *s) {
+    if (space_ascii(*s)) return 1;
+    if (s[0] == 0xc2 && (s[1] == 0x85 || s[1] == 0xa0)) return 2;
+    if (s[0] == 0xe1 && s[1] == 0x9a && s[2] == 0x80) return 3;
+    if (s[0] == 0xe2 && s[1] == 0x80 &&
+        ((s[2] >= 0x80 && s[2] <= 0x8a) || s[2] == 0xa8 || s[2] == 0xa9 || s[2] == 0xaf)) return 3;
+    if (s[0] == 0xe2 && s[1] == 0x81 && s[2] == 0x9f) return 3;
+    if (s[0] == 0xe3 && s[1] == 0x80 && s[2] == 0x80) return 3;
+    return 0;
+}
+
+const char *b8c_zen_config_model(const char *model) {
+    if (!model || strnlen(model, 257) > 256) return NULL;
+    const unsigned char *s = (const unsigned char *)model;
+    size_t n;
+    while ((n = zen_space(s))) s += n;
+    for (const char *c = "bigpickle"; *c; ++c) {
+        if (*c == 'p' && (*s == ' ' || *s == '_')) ++s;
+        if (*c == 'i' && s[0] == 0xc4 && s[1] == 0xb0) { s += 2; continue; }
+        if (*c == 'k' && s[0] == 0xe2 && s[1] == 0x84 && s[2] == 0xaa) { s += 3; continue; }
+        if (*s != (unsigned char)*c && *s != (unsigned char)(*c - 'a' + 'A')) return NULL;
+        ++s;
+    }
+    while ((n = zen_space(s))) s += n;
+    return *s ? NULL : "big-pickle";
+}
+
 /* Structural validation only: Go owns discovery, credential resolution and
  * proxy registration. curl's URL API parses without connecting or doing DNS. */
 static int proxy_url(const char *raw, int scoped) {
@@ -400,7 +430,8 @@ int pv_uses_sdk(json_t *root, const char *name) {
         sdk = 1;
     }
     const char *model = field(entry, "model");
-    if (!model || (*model && !pv_valid_model(model))) return -1;
+    if (!model || (*model && !pv_valid_model(model) &&
+        (!b8c_zen_config_model(model) || !b8c_zen_direct(root, name)))) return -1;
     static const char *const expandable[] = {"api_key", "base_url", "url", "app_url", "app_title", NULL};
     for (size_t i = 0; expandable[i]; ++i) {
         int ref = ref_kind(field(entry, expandable[i]), i == 0);
@@ -422,6 +453,48 @@ int pv_uses_sdk(json_t *root, const char *name) {
     if (env && (!json_is_object(env) || json_object_size(env))) return -1;
     if (sdk && command_reference(root, 0)) return -1;
     return sdk;
+}
+
+/* Classification only, not selection validation. Keep the SDK wire in the
+ * registry: only a validated foreground request opts into native Zen.
+ * Go's Zen factory uses the API root and an API key, and does not consume an
+ * exact chat URL. Do not let the native compatible path reinterpret one. */
+int b8c_zen_direct(json_t *root, const char *name) {
+    static const char *const direct_keys[] = {
+        "type", "enabled", "base_url", "api_key", "credentials", "headers",
+        "model", "fast_model", "models", "allowed_models", NULL
+    };
+    if (!name || strcmp(name, "zen")) return 0;
+    json_t *entry = pv_entry(root, name);
+    const PvSpec *spec = entry_spec(entry, name);
+    if (!spec || strcmp(spec->name, "zen") || (entry && !keys_are(entry, direct_keys))) return 0;
+
+    json_t *proxy = json_object_get(root, "proxy");
+    const char *proxy_base = field(proxy, "url");
+    json_t *selected = json_object_get(proxy, "providers");
+    // An active nonempty allowlist can also select discovered route aliases;
+    // absence of the local name in that list does not prove a direct route.
+    if (!proxy_base || (*proxy_base &&
+        !(selected ? json_array_size(selected) == 0 : has(json_object_get(proxy, "direct"), name))))
+        return 0;
+    if (proxy_route(root, json_object_get(root, "providers"), name) != 0) return 0;
+
+    const char *base = field(entry, "base_url"), *key = field(entry, "api_key");
+    if (ref_kind(base, 0) != 0 || ref_kind(key, 1) != 0 || header_policy(entry) != 0) return 0;
+    // The YAML projection does not distinguish quoted strings from implicit
+    // scalars; leave ambiguous credential spellings to the Go loader.
+    if (scalar_type_ambiguous(skip_space(key)) || !strcmp(skip_space(key), "~")) return 0;
+    // Missing explicit credentials use the Zen registry's ZEN_API_KEY in
+    // pv_headers, just as Go does. Scopes and credential resolution don't
+    // change if preparing or running the native transport fails.
+    const char *fast = field(entry, "fast_model");
+    if (!fast || (*fast && !pv_valid_model(fast))) return 0;
+    json_t *models = json_object_get(entry, "models"), *item;
+    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
+    size_t i;
+    json_array_foreach(models, i, item)
+        if (!pv_valid_model(text(item))) return 0; // Structured model aliases/options stay with Go.
+    return 1;
 }
 
 /* Classify only the already-validated choose() snapshot. proxy_route() also

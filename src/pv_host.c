@@ -145,6 +145,21 @@ static void install_selection(const struct ProviderState *next) {
     memcpy(pv.name,next->name,sizeof pv.name);memcpy(pv.path,next->path,sizeof pv.path);
     pv.spec=next->spec;pv.entry=next->entry;pv.sdk=next->sdk;pv.agy_delegated=next->agy_delegated;
 }
+static bool reviewing;
+
+// Keep the registry SDK-backed: neither a Guardian override nor a live
+// switch may acquire a new direct route. Only an already validated launch
+// or live model listing may bind Zen to the existing Chat Completions wire.
+static PvSpec zen_chat;
+static int bind_direct_zen(void) {
+    if (reviewing || strcmp(pv.name, "zen") || strcmp(pv.spec->name, "zen") ||
+        !b8c_zen_direct(pv.root, pv.name)) return 0;
+    zen_chat = *pv.spec;
+    zen_chat.wire = "chat";
+    pv.spec = &zen_chat;
+    pv.sdk = 0;
+    return 1;
+}
 static const char *choose(const uint8_t *path,size_t n,const char *name) {
     struct ProviderState next={.root=pv.root};
     const char *error=prepare_selection(&next,path,n,name);
@@ -154,7 +169,6 @@ static const char *choose(const uint8_t *path,size_t n,const char *name) {
 // A review runs only between complete foreground requests. Keep the primary
 // route, per-provider state and original config snapshot intact across it.
 static struct ProviderState primary;
-static bool reviewing;
 
 static PvSpec ollama_review;
 void g26_pop(void) {
@@ -285,9 +299,14 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
         pv_close();
         pv.root=next.root;pv.snapshot=next.snapshot;pv.rebind=1;
     }
-    if(!error)install_selection(&next);
+    if(!error){
+        install_selection(&next);
+        if(!mode)bind_direct_zen();
+    }
     json_decref(restored);
-    return reply(out,cap,!error,error?error:"ok");
+    // Signal the actual bound wire, not merely the requested provider name.
+    // Web Responses can then retain only this route's validated launch snapshot.
+    return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":"ok"));
 }
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
     (void)ctx;if(!size||!count||count>(GPT_LIMIT-pv.length)/size)return 0;
@@ -345,7 +364,8 @@ static const char *begin(json_t *body,uint64_t ms){
     char *url=pv_endpoint(pv.spec,pv.entry,model,0);
     if(!url)return "invalid or missing provider endpoint";
     json_t *data=NULL;
-    if(!strcmp(wire,"chat"))data=pv_chat_request(body,pv.entry,pv.spec->name);
+    if(pv.spec==&zen_chat)data=d33_body(pv.spec,pv.entry,body,"");
+    else if(!strcmp(wire,"chat"))data=pv_chat_request(body,pv.entry,pv.spec->name);
     else if(!strcmp(wire,"anthropic"))data=pv_anthropic_request(body,pv.entry);
     else if(!strcmp(wire,"gemini"))data=pv_gemini_request(body,pv.entry);
     else if(!strcmp(wire,"responses"))data=pv_responses_request(body,pv.entry);
@@ -390,6 +410,18 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
     return result;
 }
+static int fetch_models(void){
+    // OAuth and delegated listing must use exactly their bound SDK route.
+    if(!strcmp(pv.spec->wire,"chatgpt"))pv.sdk=1;
+    pv.running=1;
+    if(pv.sdk){if(sdk_start(NULL,"",1,30000))return 0;}
+    else {
+        char *url=pv_endpoint(pv.spec,pv.entry,"",1);
+        int rc=http_start(url,NULL,20000);free(url);if(rc)return 0;
+    }
+    uint64_t status;do {status=pv_step(0);}while(status==3);
+    return status==200;
+}
 static json_t *discover(json_t *info,int stale){
     if(stale || !pv.spec->list || strstr(pv.spec->name,"-bin")){
         json_t *ids=json_deep_copy(json_object_get(info,"models"));
@@ -399,16 +431,7 @@ static json_t *discover(json_t *info,int stale){
         json_array_extend(ids,json_object_get(info,"allowed_models"));
         return ids;
     }
-    // OAuth and delegated listing must use exactly their bound SDK route.
-    if(!strcmp(pv.spec->wire,"chatgpt"))pv.sdk=1;
-    pv.running=1;
-    if(pv.sdk){if(sdk_start(NULL,"",1,30000))return NULL;}
-    else {
-        char *url=pv_endpoint(pv.spec,pv.entry,"",1);
-        int rc=http_start(url,NULL,20000);free(url);if(rc)return NULL;
-    }
-    uint64_t status;do {status=pv_step(0);}while(status==3);
-    if(status!=200)return NULL;
+    if(!fetch_models())return NULL;
     const char *p=pv.sdk?pv.sdk_bytes:pv.bytes;
     json_t *doc=json_loadb(p?p:"",pv.sdk?pv.sdk_length:pv.length,JSON_REJECT_DUPLICATES,NULL);
     json_t *ids=pv_models_decode(pv.spec->name,doc);json_decref(doc);return ids;
@@ -418,6 +441,7 @@ uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t
     json_t *index=pv.root?pv_index(pv.root):NULL;
     const char *name=field(args,"name"),*error="invalid or unsupported provider configuration";
     char *text=NULL;
+    size_t result=0;
     if(!index || !args)goto done;
     int as_json=json_is_true(json_object_get(args,"json"));
     if(*name && (!pv_valid_name(name)||!json_object_get(index,name))){error="unknown provider";goto done;}
@@ -433,6 +457,18 @@ uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t
         error="model discovery failed; check provider configuration or use --stale";
         json_t *info=json_object_get(index,name);
         if(!json_is_true(json_object_get(info,"enabled")))goto done;
+        if(!stale && bind_direct_zen()){
+            // Only a bounded successful response crosses into Blood for Zen
+            // decoding, allowlist intersection and ID-only formatting. Never
+            // retry a transport or catalog error through the SDK.
+            if(fetch_models() && pv.length && pv.length<cap){
+                out[0]='Z';
+                memcpy(out+1,pv.bytes,pv.length);
+                result=1+pv.length;
+            }
+            pv_cancel();
+            goto done;
+        }
         json_t *ids=discover(info,stale);
         if(ids){
             json_t *filtered=json_array(),*id;size_t i;
@@ -442,7 +478,8 @@ uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t
         pv_cancel();
     }
 done:;
-    size_t result=reply(out,cap,text!=NULL,text?text:error);free(text);json_decref(args);json_decref(index);return result;
+    if(!result)result=reply(out,cap,text!=NULL,text?text:error);
+    free(text);json_decref(args);json_decref(index);return result;
 }
 
 // Private transport for Blood's OpenCode adapter. Same curl multi, deadlines,

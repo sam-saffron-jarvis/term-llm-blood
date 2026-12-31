@@ -60,6 +60,12 @@ A named Web agent can queue work and keep talking. After two one-time decisions,
 
 The CLI can now make validated offline copies of supported proxy, session and jobs stores without a Go migration executable. Older origin-only proxy grants cannot be preserved safely and require new grants. [Usage and limits](B8b.md).
 
+## Standalone CLI progress
+
+These workflows run with the Blood CLI alone in isolated tests. The links describe the exact configurations, restrictions and remaining dependencies. A local protocol fixture does not certify a live service.
+
+- **[Run direct Zen requests without the provider adapter](B8c.md)** — Stream answers, list non-free model IDs and complete approved tool calls on supported direct configurations.
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

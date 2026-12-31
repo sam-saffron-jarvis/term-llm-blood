@@ -125,7 +125,10 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
 {
     json_t *flag = json_object_get(block, "enabled");
     bool enabled = !flag || json_is_null(flag) || json_is_true(flag);
-    const char *model = index_model(json_object_get(block, "model"));
+    json_t *raw_model = json_object_get(block, "model");
+    const char *model = index_model(raw_model);
+    if (!model && !strcmp(name, "zen") && !strcmp(spec->name, "zen"))
+        model = b8c_zen_config_model(index_string(raw_model, INDEX_MODEL_MAX));
     if (!model) model = spec->model ? spec->model : "";
 
     json_t *models = index_models(json_object_get(block, "models"), false, &enabled);

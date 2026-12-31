@@ -75,17 +75,28 @@ needs { ConfigYaml, ImageNative, std.sys.Env, std.sys.Stdio } {
         }
     }
     let wire = std.json.encode(request)
-    let out = std.bytes.Bytes.zeroed(4 * 1024 * 1024)
+    let zen_live = request.command == "models" && request.name == "zen" && !request.stale
+    let out = std.bytes.Bytes.zeroed(if zen_live { D33_CATALOG_BYTES + 1 } else { 4 * 1024 * 1024 })
     let n = ImageNative.pv_list(std.bytes.of_str(file), std.bytes.of_str(wire), mut out.slice_mut(0, out.len()))
     let invalid = "invalid native provider catalog response"
     if n == 0 || n > out.len() { return cli_error(invalid) }
     let packet = out.view_range(0, n)
     let status = packet[0]
-    if status != 43u8 && status != 45u8 { return cli_error(invalid) }
+    // 'Z' is a successful, bounded raw direct Zen catalog. No SDK or stale
+    // retry is allowed if validation of the response fails here.
+    if status != 43u8 && status != 45u8 && !(zen_live && status == 90u8) { return cli_error(invalid) }
     let payload = packet[1..n]
     let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return cli_error(invalid) }
     for byte in payload {
         if byte == 0u8 { return cli_error(invalid) }
+    }
+    if status == 90u8 {
+        let output = match b8c_zen_catalog_output(text, cfg.pv_json, request.json) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(output)) catch { std.sys.IoError { .. } => return cli_error("cannot write stdout") }
+        return 0
     }
     if status == 45u8 {
         if text.is_empty() { return cli_error(invalid) }

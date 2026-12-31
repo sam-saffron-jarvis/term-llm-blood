@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [108/108 database starts](B8b.md); provider adapter still required for some routes |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [108/108 database starts](B8b.md) and [direct Zen](B8c.md) verified; other SDK routes remain |
 
 ## Acceptance
 
@@ -143,3 +143,11 @@ With only the candidate executable present, 88 session, 17 proxy and 3 job input
 Review found that an unrelated high-precision JSON decimal could round during the v9 rewrite. Targeted edits now preserve it. Both populated decimal cases matched Go, and an out-of-range number was refused without publishing a copy. These are synthetic offline migrations, not an in-place or live-store upgrade. The provider SDK is still required for some routes.
 
 Final verification: 1,356 native tests, 1,027 executable scripts, Go controls and independent review passed.
+
+## B8c · Run direct Zen requests without the provider adapter
+
+A copied CLI used the same custom loopback base, model and configuration as the pinned Go binary. Both sent two authorized inference requests (including an alias) and one catalog request; B8b without the provider adapter failed before HTTP. The catalog comparison is about IDs, not pricing.
+
+Testing the shared route caught a second-turn Web Responses failure. The direct Zen route now keeps its validated startup configuration between turns while checking each selected model. The controls also cover a Guardian denial, a paired read result, print-only exec and edit preview, decline and approval. Other credential modes and transports still use the SDK.
+
+Final verification: 1,358 native tests, 1,033 executable scripts, Go controls and independent review passed.
