@@ -1,0 +1,354 @@
+namespace harness
+
+priv const A52_RECORD_BYTES: u64 = 2 * 1024 * 1024 - 3 // exclude OK\n
+priv const A52_MAX_SOURCE_LINE: u64 = 1024 * 1024 + 1
+priv const A52_MAX_DEPTH: u64 = 64 // exclusive
+priv const A52_MAX_RECORDS: u64 = 16384
+priv const A52_MAX_PATH_BYTES: u64 = 1024
+priv const A52_MAX_UNKNOWN: u64 = 128
+
+priv fn a52_analyse_invalid() -> Vec<A52Finding> {
+    let findings = Vec.new()
+    findings.push(a52_problem("INVALID", "", ""))
+    findings
+}
+
+priv fn a52_analyse_decimal(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+struct A52UnknownKey {
+    path: str,
+    line: str,
+}
+
+// Build a folded dotted path only for literal headers fields. Ancestry is
+// tracked by raw key, so skipped warnings never hide a loader-visible map.
+priv fn a52_is_header_map(ancestors: Vec<str>, depth: u64) -> bool {
+    let path = ""
+    for i in 0..depth {
+        path.push(ancestors[i])
+        path.push(".")
+    }
+    path.push("headers")
+    a52_known(path, depth)
+}
+
+pub fn a52_analyse(records: str) -> Vec<A52Finding> {
+    if records.len() > A52_RECORD_BYTES { return a52_analyse_invalid() }
+    let paths = Vec.with_capacity<str>(A52_MAX_DEPTH)
+    let unknown = Vec.new()
+    let deprecated = ""
+    let at: u64 = 0
+    let count: u64 = 0
+    let next_depth: u64 = 0
+    let skip_depth = A52_MAX_DEPTH
+    let mcp_seen = false
+    let mcp_duplicate = false
+    let mcp_servers = false
+    let strict_mcp_invalid = false
+    let strict_settings_invalid = false
+    let strict_root = ""
+    let memory_secrets = false
+    let provider_keepalive = false
+    let ancestors = Vec.with_capacity<str>(A52_MAX_DEPTH)
+    let header_depth = A52_MAX_DEPTH
+    let header_names: Set<str> = Set.new()
+    let header_duplicate = false
+    while at < records.len() {
+        count += 1
+        if count > A52_MAX_RECORDS { return a52_analyse_invalid() }
+        let end = std.text.find_byte_in(records, at, records.len(), 10)
+        if end == records.len() { return a52_analyse_invalid() }
+        let first = std.text.find_byte_in(records, at, end, 9)
+        if first == end || first - at > 3 { return a52_analyse_invalid() }
+        let second = std.text.find_byte_in(records, first + 1, end, 9)
+        if second == end || second - first > 8 { return a52_analyse_invalid() }
+        // A leading '-' is the absence bit, not a negative depth (even -0).
+        let absent = first > at && records.byte(at) == '-'
+        let depth_start = if absent { at + 1 } else { at }
+        let depth_text = records[depth_start..first]
+        let line = records[first + 1..second]
+        if depth_text.len() > 2 || !a52_analyse_decimal(depth_text) || !a52_analyse_decimal(line) {
+            return a52_analyse_invalid()
+        }
+        let depth = std.num.parse_u64(depth_text) ?? A52_MAX_DEPTH
+        let source_line = std.num.parse_u64(line) ?? 0
+        if depth >= A52_MAX_DEPTH || depth > next_depth || source_line == 0 || source_line > A52_MAX_SOURCE_LINE {
+            return a52_analyse_invalid()
+        }
+        next_depth = depth + 1
+        at = end + 1
+        let key = records[second + 1..end]
+        if key.len() > A52_MAX_PATH_BYTES || key.contains("\t") { return a52_analyse_invalid() }
+
+        // The loader folds case but follows raw mapping ancestry. Its scopes
+        // are independent of the dotted warning pass (e.g. provider names
+        // containing dots may get a parent warning, hiding child warnings).
+        let folded = std.text.lower(key)
+        if depth == 0 {
+            strict_root = folded.clone()
+            if strict_root == "mcp" {
+                if mcp_seen { mcp_duplicate = true }
+                mcp_seen = true
+            }
+        }
+        if depth == 1 {
+            memory_secrets = strict_root == "memory" && folded == "secrets"
+            mcp_servers = strict_root == "mcp" && key == "servers"
+            if strict_root == "mcp" && !mcp_servers { strict_mcp_invalid = true }
+        }
+        if depth == 2 { provider_keepalive = strict_root == "providers" && folded == "prompt_cache_keepalive" }
+        if depth == 3 && mcp_servers && key != "agents" { strict_mcp_invalid = true }
+        if !absent {
+            if depth == 1 && strict_root == "memory" {
+                if folded != "exclude_paths" && folded != "secrets" { strict_settings_invalid = true }
+            } else if depth == 2 && memory_secrets {
+                if folded != "disable" && folded != "patterns" { strict_settings_invalid = true }
+            } else if (depth == 1 && strict_root == "prompt_cache_keepalive") || (depth == 3 && provider_keepalive) {
+                if folded != "enabled" && folded != "interval" && folded != "max_requests" { strict_settings_invalid = true }
+            }
+        }
+
+        if !header_duplicate {
+            if depth <= header_depth { header_depth = A52_MAX_DEPTH }
+            if header_depth < A52_MAX_DEPTH {
+                // The loader checks immediate names only, even for null values.
+                if depth == header_depth + 1 && !header_names.insert(std.text.lower(b22_go_trim(key))) {
+                    header_duplicate = true
+                }
+            } else {
+                while ancestors.len() > depth { let _ = ancestors.pop() ?? "" }
+                if folded == "headers" && a52_is_header_map(ancestors, depth) {
+                    header_depth = depth
+                    header_names = Set.new()
+                }
+                ancestors.push(move folded)
+            }
+        }
+
+        // Warning traversal has its own ancestry and stop conditions.
+        if depth > skip_depth { continue }
+        skip_depth = A52_MAX_DEPTH
+        while paths.len() > depth { let _ = paths.pop() ?? "" }
+        let path_len = if depth > 0 { paths[depth - 1].len() + 1 + key.len() } else { key.len() }
+        if path_len > A52_MAX_PATH_BYTES { return a52_analyse_invalid() }
+        let path = if depth > 0 { "${paths[depth - 1]}.$key" } else { key.clone() }
+        if depth == 0 && key == "provider" { deprecated = line.clone() }
+
+        // The mcp.servers visitor treats names as opaque and only examines
+        // literal fields immediately below a name. Everywhere else use dotted
+        // lookup, even if strict loading rejected the literal parent key.
+        let mcp_name = depth > 0 && paths[depth - 1] == "mcp.servers"
+        let mcp_field = depth > 1 && paths[depth - 2] == "mcp.servers"
+        let known = if mcp_name { true }
+            else if mcp_field { key == "agents" }
+            else { a52_known(path, depth) }
+        if !known {
+            if unknown.len() == A52_MAX_UNKNOWN { return a52_analyse_invalid() }
+            unknown.push(A52UnknownKey { path: path.clone(), line: line.clone() })
+            skip_depth = depth
+        } else if mcp_field {
+            skip_depth = depth
+        } else {
+            paths.push(move path)
+        }
+    }
+
+    // Validate the complete stream before doing suggestion work or returning
+    // any warnings. An invalid or excessive stream yields only the error.
+    let findings = Vec.with_capacity<A52Finding>(unknown.len() + 2)
+    for key in unknown { findings.push(a52_unknown(key.path, key.line)) }
+    if !deprecated.is_empty() { findings.push(a52_deprecated(deprecated)) }
+    if mcp_duplicate || header_duplicate || strict_mcp_invalid || strict_settings_invalid {
+        let detail = if mcp_duplicate { "config contains duplicate case-variant MCP keys" }
+            else if header_duplicate { "config contains a duplicate case-insensitive HTTP header" }
+            else if strict_mcp_invalid { "MCP policy contains an unknown field" }
+            else { "config policy contains an unknown field" }
+        findings.push(A52Finding {
+            title: "config failed validation",
+            severity: "error",
+            detail: detail,
+            remedy: "term-llm falls back to defaults while this fails",
+            fixable: false,
+        })
+    }
+    findings
+}
+
+test "a52 analyser skips by mapping depth, keeping literal dots and source order" {
+    let records = "0\t1\tprovider\n0\t2\tbad.group\n1\t3\tignored.group\n2\t4\tignored\n0\t5\tbad.group.peer\n0\t6\tproviders\n1\t7\tollama\n2\t8\tmodle\n"
+    let findings = a52_analyse(records)
+    assert findings.len() == 5
+    assert findings[0].title == "unknown config key \"provider\""
+    assert findings[1].title == "unknown config key \"bad.group\""
+    assert findings[2].title == "unknown config key \"bad.group.peer\""
+    assert findings[3].title == "unknown config key \"providers.ollama.modle\""
+    assert findings[3].detail.starts_with("line 8:")
+    for i in 0..4 { assert findings[i].severity == "warn" }
+    assert findings[4].title == "deprecated config key \"provider\""
+    assert findings[4].severity == "info"
+}
+
+test "a52 analyser uses raw MCP field keys and ignores field descendants" {
+    let records = "0\t1\tmcp\n1\t2\tservers\n2\t3\talpha.beta\n3\t4\tagents\n4\t5\tignored\n3\t6\tnot.agents\n4\t7\tignored\n2\t8\tother\n3\t9\tagents\n"
+    let findings = a52_analyse(records)
+    assert findings.len() == 2
+    assert findings[0].title == "unknown config key \"mcp.servers.alpha.beta.not.agents\""
+    assert findings[0].detail.starts_with("line 6:")
+    assert findings[1].title == "config failed validation"
+    assert findings[1].severity == "error"
+    assert findings[1].detail == "MCP policy contains an unknown field"
+    assert !findings[1].fixable
+}
+
+test "a52 analyser emits one strict error after warnings and deprecations" {
+    let records = "0\t1\tmcp\n1\t2\tserver\n2\t3\tignored\n1\t4\tservers\n2\t5\talpha.beta\n3\t6\tagent\n0\t7\tprovider\n"
+    let findings = a52_analyse(records)
+    assert findings.len() == 5
+    assert findings[0].title == "unknown config key \"mcp.server\""
+    assert findings[1].title == "unknown config key \"mcp.servers.alpha.beta.agent\""
+    assert findings[2].title == "unknown config key \"provider\""
+    assert findings[3].title == "deprecated config key \"provider\""
+    assert findings[4].title == "config failed validation"
+    assert findings[4].severity == "error"
+}
+
+test "a52 analyser distinguishes literal MCP fields from flattened paths" {
+    // The ordinary warning pass recognizes this dotted path, but the raw
+    // key is not the allowed literal field "servers".
+    let strict = a52_analyse("0\t1\tmcp\n1\t2\tservers.fixture.agents\n")
+    assert strict.len() == 1
+    assert strict[0].title == "config failed validation"
+    assert strict[0].severity == "error"
+
+    let unrelated = a52_analyse("0\t1\tmcp.servers\n1\t2\tfixture\n2\t3\tagent\n0\t4\tmcq\n1\t5\tservers\n2\t6\tfixture\n3\t7\tagent\n")
+    assert unrelated.len() == 2
+    assert unrelated[0].title == "unknown config key \"mcp.servers.fixture.agent\""
+    assert unrelated[0].severity == "warn"
+    assert unrelated[1].title == "unknown config key \"mcq\""
+    assert unrelated[1].severity == "warn"
+
+    assert a52_analyse("0\t1\tmcp\n1\t2\tservers\n2\t3\talpha.beta\n3\t4\tagents\n").is_empty()
+}
+
+test "a52 folded MCP root validates literal fields despite skipped warnings" {
+    let valid = a52_analyse("0\t1\tMCP\n1\t2\tservers\n2\t3\tfixture\n3\t4\tagents\n")
+    assert valid.len() == 1
+    assert valid[0].title == "unknown config key \"MCP\""
+    for wire in ["0\t1\tMCP\n1\t2\tservers\n2\t3\tfixture\n3\t4\tagent\n",
+                 "0\t1\tMCP\n1\t2\tServers\n2\t3\tfixture\n3\t4\tagents\n"] {
+        let findings = a52_analyse(wire)
+        assert findings.len() == 2
+        assert findings[0].title == valid[0].title
+        assert findings[1].title == "config failed validation"
+        assert findings[1].severity == "error"
+    }
+    let empty = a52_analyse("-0\t1\tmcp\n-0\t2\tMCP\n")
+    assert empty.len() == 2
+    assert empty[0].title == valid[0].title
+    assert empty[1].severity == "error"
+}
+
+test "a52 warns below a dotted MCP path independently of strict key errors" {
+    let findings = a52_analyse("0\t1\tmcp\n1\t2\tservers.fixture\n2\t3\tagent\n")
+    assert findings.len() == 2
+    assert findings[0].title == "unknown config key \"mcp.servers.fixture.agent\""
+    assert findings[0].detail.starts_with("line 3:")
+    assert findings[1].severity == "error"
+    assert a52_analyse("0\t1\tmcp.servers.fixture.agents\n").is_empty()
+}
+
+test "a52 header collision checks are scoped to known raw maps" {
+    let findings = a52_analyse("0\t1\tProviders\n1\t2\tollama\n2\t3\tHeaders\n3\t4\t X-Fixture \n-3\t5\tx-fixture\n")
+    assert findings.len() == 2
+    assert findings[0].title == "unknown config key \"Providers\""
+    assert findings[1].title == "config failed validation"
+    assert findings[1].severity == "error"
+    assert !findings[1].detail.contains("ixture")
+    let padded = a52_analyse("0\t1\tproviders\n1\t2\tollama\n2\t3\theaders\n3\t4\tX-Fixture\n3\t5\t \u{00a0}x-fixture\u{3000} \n")
+    assert padded.len() == 1
+    assert padded[0].severity == "error"
+
+    let distinct = "0\t1\tproviders\n1\t2\tollama\n2\t3\theaders\n3\t4\tX-Fixture\n3\t5\tX-Other\n2\t6\tenv\n3\t7\tFLAG\n3\t8\tflag\n1\t9\tother\n2\t10\theaders\n3\t11\tx-fixture\n"
+    assert a52_analyse(distinct).is_empty()
+    let unknown = a52_analyse("0\t1\tunknown\n1\t2\theaders\n2\t3\tX-Fixture\n2\t4\tx-fixture\n")
+    assert unknown.len() == 1
+    assert unknown[0].severity == "warn"
+}
+
+test "a52 analyser fails closed on excessive warnings, records, and paths" {
+    let warnings = std.text.repeat("0\t1\tunrecognized\n", 129)
+    let descendants = std.text.repeat("1\t2\tignored\n", 16384)
+    let repeated_records = "0\t1\tunrecognized\n$descendants"
+    let suffix = std.text.repeat("x", 1024)
+    let long_path = "0\t1\tproviders\n1\t2\t$suffix\n"
+    for wire in [warnings, repeated_records, long_path] {
+        let findings = a52_analyse(wire)
+        assert findings.len() == 1
+        assert findings[0].severity == "error"
+        assert !findings[0].fixable
+    }
+}
+
+test "a52 strict memory and keepalive reject only retained unknown fields" {
+    for wire in ["0\t1\tmemory\n1\t2\texlude_paths\n",
+        "0\t1\tmemory\n1\t2\tsecrets\n2\t3\tpattens\n",
+        "0\t1\tprompt_cache_keepalive\n1\t2\tenabeld\n",
+        "0\t1\tproviders\n1\t2\tfixture\n2\t3\tprompt_cache_keepalive\n3\t4\tintervel\n"] {
+        let findings = a52_analyse(wire)
+        assert findings.len() == 2
+        assert findings[0].severity == "warn"
+        assert findings[1].title == "config failed validation"
+        assert findings[1].severity == "error"
+    }
+    let absent = a52_analyse("-0\t1\tmemory\n-1\t2\toops\n-2\t3\thidden\n-0\t4\tprompt_cache_keepalive\n-1\t5\tintervel\n")
+    assert absent.len() == 2
+    assert absent[0].severity == "warn"
+    assert absent[1].severity == "warn"
+
+    let mixed = a52_analyse("0\t1\tmemory\n1\t2\toops\n0\t3\tmcp\n-1\t4\tserver\n")
+    assert mixed.len() == 3
+    assert mixed[2].detail == "MCP policy contains an unknown field"
+    assert mixed[2].severity == "error"
+}
+
+test "a52 validates raw strict scope independently of flattened warnings" {
+    let literal = a52_analyse("0\t1\tmemory.secrets\n1\t2\toops\n0\t3\tproviders\n1\t4\tfixture.prompt_cache_keepalive\n2\t5\toops\n")
+    assert literal.len() == 2
+    assert literal[0].severity == "warn"
+    assert literal[1].severity == "warn"
+    let dotted_field = a52_analyse("0\t1\tmemory\n1\t2\tsecrets.patterns\n")
+    assert dotted_field.len() == 1
+    assert dotted_field[0].severity == "error"
+    let dotted_provider = a52_analyse("0\t1\tproviders\n1\t2\talpha.beta\n2\t3\tprompt_cache_keepalive\n3\t4\tintervel\n")
+    assert dotted_provider.len() == 2
+    assert dotted_provider[0].title == "unknown config key \"providers.alpha.beta\""
+    assert dotted_provider[1].severity == "error"
+    let casefolded = a52_analyse("0\t1\tMEMORY\n1\t2\tSECRETS\n2\t3\tPATTERNS\n")
+    assert casefolded.len() == 1
+    assert casefolded[0].severity == "warn"
+}
+
+test "a52 analyser accepts signed two-digit depths" {
+    let deep = "0\t1\thidden\n1\t2\ta\n2\t3\ta\n3\t4\ta\n4\t5\ta\n5\t6\ta\n6\t7\ta\n7\t8\ta\n8\t9\ta\n9\t10\ta\n-10\t11\ta\n"
+    let findings = a52_analyse(deep)
+    assert findings.len() == 1
+    assert findings[0].severity == "warn"
+}
+
+test "a52 analyser rejects malformed records and accepts an empty stream" {
+    assert a52_analyse("").is_empty()
+    for wire in ["1\t1\tbogus\n", "0\t1\tbad\n2\t2\tignored\n", "0\t0\tbad\n",
+        "0\t1\tbad\textra\n", "0\t1\tmissing-lf", "0 1\tbad\n", "x\t1\tbad\n",
+        "-\t1\tbad\n", "--0\t1\tbad\n", "+0\t1\tbad\n", "-000\t1\tbad\n", "000\t1\tbad\n"] {
+        let findings = a52_analyse(wire)
+        assert findings.len() == 1
+        assert findings[0].severity == "error"
+    }
+}

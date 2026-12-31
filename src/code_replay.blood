@@ -1,0 +1,63 @@
+namespace harness
+
+// Locate the closing bracket of the top-level messages array, not a quoted
+// or nested lookalike. Splicing there leaves all existing fields untouched.
+priv fn code_replay_position(body: str) -> Result<(u64,bool),str> fails { std.json.Bad } {
+    let invalid = "invalid chat request messages for code replay"
+    // The outbound request is our own compact encoder's output. Obtain
+    // the exact top-level value; a nested cursor's offset is relative.
+    let root = std.json.Cursor.new(body)
+    let .Some(array) = root.opt_field("messages")? else { return .Err(invalid) }
+    if array.kind()? != .Array { return .Err(invalid) }
+    let raw = array.raw()?
+    let needle = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return .Err(invalid) }
+    let start = body.find(needle) ?? body.len()
+    if start == body.len() { return .Err(invalid) }
+    let items = std.json.Cursor.new(raw)
+    .Ok((start + raw.len() - 1, items.next_elem()?.is_some()))
+}
+
+priv fn code_replay(body: str, calls: [CodeCall], results: [str], content: str, reasoning: str = "") -> Result<str,str> {
+    if calls.len() != results.len() { return .Err("code replay call and result counts differ") }
+    let too_large = v03_http_error_text(V03HttpError.RequestTooLarge)
+    // Reject oversize raw inputs before allocating their escaped strings.
+    let raw_size = body.len() + content.len() + reasoning.len()
+    if raw_size > V03_BODY_LIMIT { return .Err(too_large) }
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if call.id.is_empty() { return .Err("code replay tool call has no ID") }
+        raw_size += call.id.len() + call.name.len() + call.arguments.len() + results[i].len()
+        if raw_size > V03_BODY_LIMIT { return .Err(too_large) }
+    }
+    let (at, has_messages) = (code_replay_position(body) catch {
+        std.json.Bad { .. } => .Err("invalid chat request messages for code replay"),
+    })?
+    let added = if has_messages { "," } else { "" }
+    added.push("{\"role\":\"assistant\",\"content\":")
+    added.push(ask_json_string(content))
+    if !reasoning.is_empty() {
+        added.push(",\"reasoning_content\":")
+        added.push(ask_json_string(reasoning))
+    }
+    added.push(",\"tool_calls\":[")
+    for i in 0..calls.len() {
+        if body.len() + added.len() > V03_BODY_LIMIT { return .Err(too_large) }
+        if i > 0 { added.push(",") }
+        let call = calls[i]
+        let id = ask_json_string(call.id)
+        let name = ask_json_string(call.name)
+        let args = ask_json_string(call.arguments)
+        added.push("{\"id\":$id,\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":$args}}")
+    }
+    added.push("]}")
+    for i in 0..calls.len() {
+        if body.len() + added.len() > V03_BODY_LIMIT { return .Err(too_large) }
+        added.push(",")
+        added.push(openai_tool_result_message_json(calls[i].id, results[i]))
+    }
+    if body.len() + added.len() > V03_BODY_LIMIT { return .Err(too_large) }
+    let replay = body[0..at].clone()
+    replay.push(added)
+    replay.push(body[at..body.len()])
+    .Ok(replay)
+}

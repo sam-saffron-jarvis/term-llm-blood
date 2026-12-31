@@ -1,0 +1,116 @@
+namespace harness
+
+// Compact validated fragments without decoding numbers or changing escaped strings.
+priv fn mcp_body_compact(raw: str) -> str {
+    let out = ""
+    let quoted = false
+    let escaped = false
+    let start: u64 = 0
+    for (at, ch) in raw.char_indices() {
+        if quoted {
+            if escaped { escaped = false }
+            else if ch == 92 { escaped = true }
+            else if ch == 34 { quoted = false }
+        } else if ch == 34 {
+            quoted = true
+        } else if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+            out.push(raw[start..at])
+            start = at + 1
+        }
+    }
+    out.push(raw[start..])
+    out
+}
+
+priv fn mcp_body_append_tools(mut out: str, source: std.json.Cursor) -> bool fails { std.json.Bad, std.Malformed } {
+    let array = source.clone()
+    if array.kind()? != .Array { return false }
+    while (array.next_elem()?) is .Some(tool) {
+        if tool.kind()? != .Object || tool.field("type")?.as_str()? != "function" { return false }
+        let function = tool.field("function")?
+        if function.kind()? != .Object || function.field("name")?.as_str()?.is_empty() { return false }
+        if !out.is_empty() { out.push(",") }
+        out.push(std.text.from_utf8_slice(tool.raw()?)?)
+    }
+    true
+}
+
+priv fn mcp_body_merge(body: str, tools: str) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    let invalid = "cannot add MCP tools: invalid request or tool definitions"
+    if b09_check_fragment(body)? != .Object || b09_check_fragment(tools)? != .Array { return .Err(invalid) }
+    let fields = std.json.Cursor.new(body)
+    let out = "{"
+    let definitions = ""
+    let had_tools = false
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key == "tools" {
+            if had_tools || !mcp_body_append_tools(mut definitions, field.value)? { return .Err(invalid) }
+            had_tools = true
+        } else {
+            if out.len() > 1 { out.push(",") }
+            out.push(std.json.encode(key))
+            out.push(":")
+            out.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        }
+    }
+    if !mcp_body_append_tools(mut definitions, std.json.Cursor.new(tools))? { return .Err(invalid) }
+    if had_tools || !definitions.is_empty() {
+        if out.len() > 1 { out.push(",") }
+        out.push("\"tools\":[")
+        out.push(definitions)
+        out.push("]")
+    }
+    out.push("}")
+    .Ok(mcp_body_compact(out))
+}
+
+// Preserve existing Code Mode definitions before appending the MCP catalog.
+priv fn mcp_body(body: str, tools: str) -> Result<str,str> {
+    let too_large = v03_http_error_text(V03HttpError.RequestTooLarge)
+    if body.len() > V03_BODY_LIMIT || tools.len() > V03_BODY_LIMIT { return .Err(too_large) }
+    let merged = (mcp_body_merge(body, tools) catch {
+        _ => .Err("cannot add MCP tools: invalid request or tool definitions"),
+    })?
+    if merged.len() > V03_BODY_LIMIT { return .Err(too_large) }
+    .Ok(merged)
+}
+
+priv const MCP_BODY_TEST_TOOL: str = r#"{"type":"function","function":{"name":"demo__add","parameters":{"type":"object"}}}"#
+
+test "MCP body merges only the top-level tools and preserves JSON strings and numbers" {
+    let request = r#" { "messages" : [ { "role": "user", "content": "雪 \"tools\"  \\ end" } ], "nested": {"tools":[]}, "number": 1e+02 } "#
+    let .Ok(wire) = mcp_body(request, " [ $MCP_BODY_TEST_TOOL ] ") else { assert false; return }
+    let prefix = r#"{"messages":[{"role":"user","content":"雪 \"tools\"  \\ end"}],"nested":{"tools":[]},"number":1e+02,"tools":["#
+    assert wire == "$prefix$MCP_BODY_TEST_TOOL]}"
+    let .Ok(empty) = mcp_body("{ }", " [ ] ") else { assert false; return }
+    assert empty == "{}"
+}
+
+test "MCP body retains Code Mode definitions in their original order" {
+    let .Ok(code) = code_tools("{}") else { assert false; return }
+    let .Ok(wire) = mcp_body(code, "[$MCP_BODY_TEST_TOOL]") else { assert false; return }
+    assert wire == "${code[0..code.len() - 2]},$MCP_BODY_TEST_TOOL]}"
+}
+
+test "MCP body rejects malformed, ambiguous and non-function inputs" {
+    let tools = "[$MCP_BODY_TEST_TOOL]"
+    assert mcp_body("[]", tools).is_err()
+    assert mcp_body("{} {}", tools).is_err()
+    assert mcp_body(r#"{"tools":null}"#, tools).is_err()
+    assert mcp_body(r#"{"tools":[],"\u0074ools":[]}"#, tools).is_err()
+    assert mcp_body("{}", "{} ").is_err()
+    assert mcp_body("{}", "[] []").is_err()
+    assert mcp_body("{}", "[{},]").is_err()
+    assert mcp_body("{}", "[null]").is_err()
+}
+
+test "MCP body enforces the transport cap after merge, inclusively" {
+    let tools = "[$MCP_BODY_TEST_TOOL]"
+    let .Ok(wire) = mcp_body(r#"{"prompt":""}"#, tools) else { assert false; return }
+    let payload = std.text.repeat("x", V03_BODY_LIMIT - wire.len())
+    let .Ok(full) = mcp_body("{\"prompt\":\"$payload\"}", tools) else { assert false; return }
+    assert full.len() == V03_BODY_LIMIT
+    assert mcp_body("{\"prompt\":\"${payload}x\"}", tools).is_err()
+    assert mcp_body("{}", std.text.repeat(" ", V03_BODY_LIMIT + 1)).is_err()
+}

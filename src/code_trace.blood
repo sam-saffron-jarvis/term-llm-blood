@@ -1,0 +1,148 @@
+namespace harness
+
+// Keep one physical line in both Inspector views. Strip escape sequences before
+// flattening whitespace, and remove bidi controls that could reorder receipts.
+priv fn code_trace_clip(text: str, limit: u64) -> str {
+    let clean = ask_clean(text)
+    let out = ""
+    for (at, c) in clean.char_indices() {
+        if c == 0x061c || c == 0x200e || c == 0x200f ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x206f) {
+            continue
+        }
+        if c == 9 || c == 10 || c == 0x2028 || c == 0x2029 {
+            out.push(" ")
+        } else {
+            let scalar = std.text.decode_char(clean, at)
+            out.push(clean[at..at + scalar.len])
+        }
+        if out.len() > limit {
+            let end = out.floor_char_boundary(limit - 3)
+            return "${out[..end]}…"
+        }
+    }
+    out
+}
+
+priv fn code_trace_field(doc: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(field) = doc.opt_field(key)? else { return "" }
+    if field.kind()? != .Str { return "" }
+    field.as_str()?
+}
+
+priv fn code_trace_args(raw: str) -> str fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(raw)
+    let .Some(doc) = docs.next_doc()? else { return raw.clone() }
+    if !docs.at_end() { return raw.clone() }
+    if doc.kind()? == .Str { return doc.as_str()? }
+    if doc.kind()? == .Object {
+        let source = code_trace_field(doc, "code")?
+        if !source.is_empty() { return "Source: $source" }
+        let id = code_trace_field(doc, "cell_id")?
+        if !id.is_empty() { return "Cell: $id" }
+    }
+    raw.clone()
+}
+
+priv fn code_trace_result(raw: str) -> (str, str, str, str) fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(raw)
+    let .Some(doc) = docs.next_doc()? else { return ("", "", raw.clone(), "") }
+    if !docs.at_end() { return ("", "", raw.clone(), "") }
+    if doc.kind()? == .Str { return ("", "", doc.as_str()?, "") }
+    if doc.kind()? == .Object {
+        let status = code_trace_field(doc, "status")?
+        let id = code_trace_field(doc, "cell_id")?
+        let output = code_trace_field(doc, "output")?
+        let error = code_trace_field(doc, "error")?
+        if !status.is_empty() || !id.is_empty() || !output.is_empty() || !error.is_empty() {
+            return (status, id, output, error)
+        }
+    }
+    ("", "", raw.clone(), "")
+}
+
+/// A local-only tool summary, never the receipt sent back to the model.
+pub fn code_trace(name: str, args: str, result: str) -> str {
+    // Memory arguments belong only in the approval modal, and the raw
+    // receipt belongs only in the approved provider continuation.
+    if name == "memory_recall" || name == "memory_inspect" {
+        let status = tool_outcome(name, result)
+        return "$name | Status: $status"
+    }
+    if child_trace(name, result) is .Some(trace) { return trace }
+    let title = code_trace_clip(name, 96)
+    let out = if title.is_empty() { "Code tool" } else { title }
+    let input = code_trace_args(args) catch { std.json.Bad { .. } => args.clone() }
+    if !input.is_empty() { out.push(" | ${code_trace_clip(input, 1536)}") }
+    let (status, id, output, error) = code_trace_result(result) catch {
+        std.json.Bad { .. } => ("", "", result.clone(), ""),
+    }
+    if !status.is_empty() { out.push(" | Status: ${code_trace_clip(status, 64)}") }
+    if !id.is_empty() { out.push(" | Receipt: ${code_trace_clip(id, 128)}") }
+    if !error.is_empty() {
+        out.push(" | Error: ")
+        let limit = if output.is_empty() { 4096 - out.len() } else { 512 }
+        out.push(code_trace_clip(error, limit))
+    }
+    if !output.is_empty() {
+        out.push(" | Output: ")
+        out.push(code_trace_clip(output, 4096 - out.len()))
+    }
+    out
+}
+
+test "code trace decodes source and receipt strings for Inspector" {
+    let args = "{\"code\":\"text(\\\"hi\\\");\\nreturn \\u96ea\"}"
+    let result = "{\"status\":\"completed\",\"cell_id\":\"s1\",\"output\":\"hi\\n\\u96ea\",\"error\":\"\"}"
+    assert code_trace("spawn_script", args, result) ==
+        "spawn_script | Source: text(\"hi\"); return 雪 | Status: completed | Receipt: s1 | Output: hi 雪"
+}
+
+test "code trace sanitizes decoded terminal controls and handles plain output" {
+    let args = "{\"cell_id\":\"s1\"}"
+    let result = "{\"status\":\"failed\",\"error\":\"a\\u001b[2Jb\\t\\u0085\\u202Ec\"}"
+    assert code_trace("wait_script", args, result) == "wait_script | Cell: s1 | Status: failed | Error: ab c"
+    assert code_trace("cancel_script", "bad JSON", "not JSON\r\nnext") == "cancel_script | bad JSON | Output: not JSON next"
+    assert code_trace("wait_script", "", "\"a\\nb\"") == "wait_script | Output: a b"
+}
+
+test "code trace preserves unrelated local and MCP receipt formatting" {
+    let args = "{\"path\":\"fixture.txt\"}"
+    let result = "\"1: hello\\n2: world\""
+    assert code_trace("read_file", args, result) ==
+        "read_file | $args | Output: 1: hello 2: world"
+    assert code_trace("fixture__list_agents", "{}", "ok\nnext") ==
+        "fixture__list_agents | {} | Output: ok next"
+    assert code_trace("queue_agent", "{}", "{\"status\":\"queued\",\"output\":\"queued job\"}") ==
+        "queue_agent | {} | Status: queued | Output: queued job"
+}
+
+test "code trace rejects unknown ordinary child data without replaying it" {
+    let args = "{\"prompt\":\"private prompt\"}"
+    let result = "{\"unknown\":\"raw receipt data\\nsecond line\"}"
+    for name in ["spawn_agent", "wait_agent", "continue_agent", "cancel_agent", "list_agents"] {
+        let trace = code_trace(name, args, result)
+        assert trace.starts_with(name) && trace.len() <= 4096
+        assert !trace.contains("private prompt") && !trace.contains("raw receipt data") && !trace.contains("\n")
+    }
+}
+
+test "code trace preserves source and receipt when clipping UTF-8 output" {
+    let long = ""
+    for i in 0..2200 { long.push("雪") }
+    let args = "{\"code\":\"$long\"}"
+    let result = "{\"status\":\"failed\",\"output\":\"$long\",\"error\":\"$long\"}"
+    let trace = code_trace("spawn_script", args, result)
+    assert trace.len() <= 4096 && trace.len() >= 4094
+    assert trace.contains("Source: 雪") && trace.contains("… | Status: failed | Error: 雪")
+    assert trace.contains("… | Output: 雪") && trace.ends_with("雪…")
+    assert !trace.contains("�")
+}
+
+
+test "memory tool trace keeps only its name and status" {
+    assert code_trace("memory_recall", r#"{"queries":["hidden query"]}"#, r#"{"ok":true,"text":"hidden memory"}"#) ==
+        "memory_recall | Status: ok"
+    assert code_trace("memory_inspect", r#"{"path":"fragments/private/example.md"}"#, "Tool call denied by user") ==
+        "memory_inspect | Status: denied"
+}

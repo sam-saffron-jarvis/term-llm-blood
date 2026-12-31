@@ -1,0 +1,62 @@
+namespace harness
+
+priv fn d33_models_get(limit: u64) -> Result<str,str> needs { ImageNative } {
+    loop {
+        let status = ImageNative.step(0)
+        if status != 3 && status != 4 { return d33_document(status,limit) }
+    }
+}
+
+priv fn d33_models_target(doc: str, name: str) -> Result<(str,str),str> {
+    let mount = d33_route(doc,name,"")?
+    let _ = d34_compatible(doc,name)?
+    let suffix = d34_page(name,"")?
+    .Ok((mount,suffix))
+}
+
+priv fn d33_models(path: str, name: str, index: str, as_json: bool) -> Result<bool,str>
+needs { ImageNative, std.sys.Stdio } {
+    if path.is_empty() || name.is_empty() { return .Ok(false) }
+    let state = ImageNative.d33_start(std.bytes.of_str(path),std.bytes.of_str(name),std.bytes.of_str(""),30000)
+    // Only a pre-dispatch miss may fall through to the legacy catalog.
+    if state == 3 { return .Ok(false) }
+    if state == 5 { return .Err("provider is disabled") }
+    defer { let _ = ImageNative.gpt_stop() }
+    if state != 2 { return .Err("cannot open delegated model catalog; check provider policy and proxy configuration") }
+    let active = d33_provider_name()?
+    let doc = d33_models_get(1048576)?
+    let (mount,suffix) = d33_models_target(doc,active)?
+    // Check both policies before requesting the first page. Publish only
+    // after validating and merging every page from the selected mount.
+    let local = (d33_local_rules(index,active) catch { _ => .Err("invalid provider configuration") })?
+    let policy = d33_model_policy(doc,active)?
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let tokens: Set<str> = Set.new()
+    let total: u64 = 0
+    loop {
+        if ImageNative.d33_submit(std.bytes.of_str(mount),std.bytes.of_str(suffix),std.bytes.of_str(""),std.bytes.of_str("")) != 1 {
+            return .Err("cannot start delegated model catalog request")
+        }
+        let catalog = d33_models_get(8388608)?
+        total += catalog.len()
+        if total > 33554432 { return .Err("delegated catalog exceeds byte limit") }
+        let page = d34_decode(active,catalog)?
+        let _ = d34_add(mut ids,mut seen,page.view_of())?
+        let token = d34_next(active,catalog)?
+        if token.is_empty() { break }
+        if tokens.len() >= 31 || !tokens.insert(token.clone()) { return .Err("invalid or excessive catalog pagination") }
+        suffix = d34_page(active,token)?
+    }
+    let output = d34_render(ids.view_of(),local.view_of(),policy.view_of(),active,as_json)?
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(output)) catch { std.sys.IoError { .. } => return .Err("cannot write stdout") }
+    .Ok(true)
+}
+
+test "delegated models selects the exact advertised mount and listing suffix" {
+    let doc = "{\"revision\":1,\"providers\":[{\"id\":\"openrouter\",\"family\":\"inference\",\"routes\":[{\"name\":\"openrouter\",\"profile\":\"openrouter\",\"local_prefix\":\"/fixture/catalog/\",\"websocket\":false}]}]}"
+    let (mount,suffix) = d33_models_target(doc,"openrouter").value()?
+    assert mount == "/fixture/catalog"
+    assert suffix == "/models"
+    assert d33_models_target(doc,"openai").is_err()
+}

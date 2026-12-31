@@ -1,0 +1,174 @@
+namespace harness
+
+priv struct LoopHistory {
+    limit: u64,
+    oldest: u64 = 0,
+    entries: Vec<str> = [],
+}
+
+priv fn loop_history_text(answer: str) -> str {
+    let trimmed = b14_trim_space(answer)
+    if trimmed.len() <= 500 { return trimmed.to_owned() }
+    let end = trimmed.floor_char_boundary(500)
+    "${trimmed[0..end]}..."
+}
+
+priv fn loop_seconds(elapsed: u64) -> u64 {
+    let whole = elapsed / 1000000000
+    let fraction = elapsed % 1000000000
+    // Match Go's %.0f rounding, including an exact half-second tie.
+    if fraction > 500000000 || (fraction == 500000000 && whole % 2 == 1) { return whole + 1 }
+    whole
+}
+
+priv fn loop_history_add(mut history: LoopHistory, number: u64, elapsed: u64, summary: str) {
+    if history.limit == 0 { return }
+    let seconds = loop_seconds(elapsed)
+    let entry = "### Iteration $number (${seconds}s)\n$summary\n\n"
+    if history.entries.len() < history.limit {
+        history.entries.push(entry)
+    } else {
+        history.entries[history.oldest] = entry
+        history.oldest = (history.oldest + 1) % history.limit
+    }
+}
+
+priv fn loop_history_render(history: LoopHistory) -> str {
+    let count = history.entries.len()
+    if count == 0 { return "" }
+    let text = "\n\n## Previous Iterations\n\n"
+    for i in 0..count {
+        text.push(history.entries[(history.oldest + i) % count])
+    }
+    text
+}
+
+priv fn loop_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
+    let pending = std.sys.Signals.try_recv(watcher) catch {
+        std.sys.IoError { .. } => return .Err("cannot check loop signals"),
+    }
+    .Ok(pending.is_some())
+}
+
+priv fn loop_stop(watcher: std.sys.SignalWatcher, opts: LoopOptions, attempted: u64) -> Result<bool,str>
+needs { LoopFileNative, std.sys.Fs, std.sys.Stdio, std.sys.Signals } {
+    if loop_signal(watcher)? { return .Ok(true) }
+    let done = loop_done(opts.done_path, opts.marker)?
+    if loop_signal(watcher)? { return .Ok(true) }
+    if done {
+        return ui_write("[loop] Done condition met after $attempted iterations\n")
+    }
+    let maximum = opts.maximum
+    if attempted == maximum {
+        return ui_write("[loop] Max iterations ($maximum) reached\n")
+    }
+    .Ok(false)
+}
+
+priv fn loop_stdout(answer: str) -> Result<(),str> needs { std.sys.Stdio } {
+    // loop_turn has already sanitized the reply for output and history.
+    let text = answer.clone()
+    if !text.ends_with("\n") { text.push("\n") }
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return .Err("cannot write loop reply to stdout"),
+    }
+    .Ok(())
+}
+
+priv fn loop_flow(watcher: std.sys.SignalWatcher, opts: LoopOptions, path: str) -> Result<(),str>
+needs { LoopFileNative, ConfigYaml, ProfileNative, ImageNative, MdParser, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    if loop_stop(watcher, opts, 0)? { return .Ok(()) }
+    let route = loop_route(opts, path)?
+    let history = LoopHistory { limit: opts.history }
+    let maximum = opts.maximum
+    let attempted: u64 = 0
+    loop {
+        if loop_signal(watcher)? { return .Ok(()) }
+        // Expand only from the original argv prompt, not from reply history.
+        let prompt = loop_expand(opts.prompt)?
+        let prior = loop_history_render(history)
+        if prior.len() > LOOP_PROMPT_CAP - prompt.len() {
+            return .Err("loop prompt with history exceeds 512 KiB")
+        }
+        prompt.push(prior)
+        if loop_signal(watcher)? { return .Ok(()) }
+        let number = attempted + 1
+        let _ = ui_write("[loop] Iteration $number/$maximum\n")?
+        if loop_signal(watcher)? { return .Ok(()) }
+        let started = std.sys.Clock.now()
+        let turn = loop_turn(watcher, route, prompt)
+        let elapsed = std.sys.Clock.now() - started
+        match turn {
+            .Interrupted => return .Ok(()),
+            .Fatal(message) => return .Err(message),
+            .Failed => {
+                if loop_signal(watcher)? { return .Ok(()) }
+                let _ = ui_write("[loop] Iteration $number failed: provider request failed\n")?
+                loop_history_add(mut history, number, elapsed, "FAILED: provider request failed")
+            },
+            .Answer(answer) => {
+                if loop_signal(watcher)? { return .Ok(()) }
+                loop_stdout(answer)?
+                let _ = ui_write("[loop] Iteration $number completed\n")?
+                if history.limit > 0 {
+                    let text = loop_history_text(answer)
+                    let summary = if text.is_empty() { "" } else { "Output: $text" }
+                    loop_history_add(mut history, number, elapsed, summary)
+                }
+            },
+        }
+        attempted = number
+        // This is also the next attempt's head: a final reply can satisfy the
+        // predicate, so completion takes precedence even on the last attempt.
+        if loop_stop(watcher, opts, attempted)? { return .Ok(()) }
+    }
+}
+
+priv fn loop_error(message: str) -> u8 needs { std.sys.Stdio } {
+    let _ = ui_write("term-llm: $message\n")
+    1
+}
+
+pub fn run_loop(args: [str], path: str) -> u8
+needs { LoopFileNative, ConfigYaml, ProfileNative, McpNative, ImageNative, MdParser, std.sys.Env, std.sys.Fs, std.sys.Net,
+        std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let opts = match loop_args(args) {
+        .Ok(value) => value,
+        .Err(message) => return loop_error(message),
+    }
+    if !(local_native("child_mode", "{}") is .Ok("parent")) {
+        return loop_error("loop requires a top-level invocation")
+    }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return loop_error("cannot watch loop signals"),
+    }
+    let result = loop_flow(watcher, opts, path)
+    std.sys.Signals.close(move watcher) catch {
+        std.sys.IoError { .. } => return loop_error("cannot close loop signal watcher"),
+    }
+    match result {
+        .Ok(_) => 0,
+        .Err(message) => loop_error(message),
+    }
+}
+
+test "A48 loop history clips trimmed UTF-8 at a complete rune" {
+    let prefix = ""
+    for _ in 0..499 { prefix.push("x") }
+    assert loop_history_text("\u{2003}${prefix}é tail\u{00a0}") == "$prefix..."
+    assert loop_history_text("\u{2003}${prefix}x\u{00a0}") == "${prefix}x"
+    assert loop_history_text("\u{2003}\n\u{00a0}").is_empty()
+}
+
+test "A48 loop history keeps the newest entries oldest first and formats elapsed seconds" {
+    let disabled = LoopHistory { limit: 0 }
+    loop_history_add(mut disabled, 1, 0, "Output: ignored")
+    assert loop_history_render(disabled) == ""
+    let history = LoopHistory { limit: 2 }
+    assert loop_history_render(history) == ""
+    loop_history_add(mut history, 1, 0, "Output: evicted")
+    loop_history_add(mut history, 2, 1500000000, "FAILED: provider request failed")
+    loop_history_add(mut history, 3, 2500000000, "Output: retained")
+    assert loop_history_render(history) == "\n\n## Previous Iterations\n\n### Iteration 2 (2s)\nFAILED: provider request failed\n\n### Iteration 3 (2s)\nOutput: retained\n\n"
+}

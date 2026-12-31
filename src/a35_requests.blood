@@ -1,0 +1,105 @@
+namespace harness
+
+priv fn a35_init() -> str {
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"term-llm","version":"0.0.25"}}}"#
+}
+
+priv fn a35_new(cwd: str, system: str) -> str {
+    let dir = ask_json_string(cwd)
+    let system_json = ask_json_string(system)
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":$dir,\"mcpServers\":[],\"_meta\":{\"antigravity\":{\"systemPrompt\":{\"append\":$system_json}}}}}"
+}
+
+priv fn a35_option(id: u64, sid: str, key: str, value: str) -> str {
+    let session = ask_json_string(sid)
+    let config = ask_json_string(key)
+    let selected = ask_json_string(value)
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":$session,\"configId\":$config,\"value\":$selected}}"
+}
+
+priv fn a35_prompt_array(blocks: str) -> bool fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(blocks)
+    let .Some(array) = docs.next_doc()? else { return false }
+    docs.at_end() && array.kind()? == .Array && oc_assistant_unique(array)?
+}
+
+// An empty result signals invalid blocks; the caller must not write it.
+priv fn a35_prompt(sid: str, blocks: str) -> str {
+    let (syntax_error, _) = b22_json_error(blocks)
+    if !syntax_error.is_empty() || !(a35_prompt_array(blocks) catch { _ => false }) { return "" }
+    let session = ask_json_string(sid)
+    // Valid JSON only permits literal CR/LF between tokens, never inside strings.
+    let prompt = blocks.replace("\r", "").replace("\n", "").replace(" ", r"\u2028").replace(" ", r"\u2029")
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/prompt\",\"params\":{\"sessionId\":$session,\"prompt\":$prompt}}"
+}
+
+priv fn a35_cancel(sid: str) -> str {
+    let session = ask_json_string(sid)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":$session}}"
+}
+
+test "A35 ACP initializes with protocol v1 and no native filesystem or terminal access" {
+    let root = std.json.Cursor.new(a35_init())
+    assert root.field("jsonrpc")?.as_str()? == "2.0"
+    assert root.field("id")?.as_u64()? == 1
+    assert root.field("method")?.as_str()? == "initialize"
+    let params = root.field("params")?
+    assert params.field("protocolVersion")?.as_u64()? == 1
+    let caps = params.field("clientCapabilities")?
+    assert !caps.field("terminal")?.as_bool()?
+    assert !caps.field("fs")?.field("readTextFile")?.as_bool()?
+    assert !caps.field("fs")?.field("writeTextFile")?.as_bool()?
+}
+
+test "A35 ACP opens a session with escaped append metadata and applies option IDs" {
+    let cwd = "/fixture/\"neutral\"\\"
+    let system = "雪\r\nKeep rules."
+    let opened = a35_new(cwd, system)
+    assert !opened.contains("\n") && !opened.contains("\r")
+    let root = std.json.Cursor.new(opened)
+    assert root.field("id")?.as_u64()? == 2
+    assert root.field("method")?.as_str()? == "session/new"
+    let params = root.field("params")?
+    assert params.field("cwd")?.as_str()? == cwd
+    let servers = params.field("mcpServers")?
+    assert servers.kind()? == .Array && servers.next_elem()?.is_none()
+    let gravity = params.field("_meta")?.field("antigravity")?
+    assert gravity.field("systemPrompt")?.field("append")?.as_str()? == system
+    let ids: [u64] = [3, 4]
+    for id in ids {
+        let session = "synthetic\"sid\n"
+        let option = std.json.Cursor.new(a35_option(id, session, "model", "gemini-4-neon-high"))
+        assert option.field("id")?.as_u64()? == id
+        assert option.field("method")?.as_str()? == "session/set_config_option"
+        let settings = option.field("params")?
+        assert settings.field("sessionId")?.as_str()? == session
+        assert settings.field("configId")?.as_str()? == "model"
+        assert settings.field("value")?.as_str()? == "gemini-4-neon-high"
+    }
+}
+
+test "A35 ACP sends raw blocks on one line and cancels without a response ID" {
+    let sid = "synthetic\"\\\n"
+    let wire = a35_prompt(sid, "[\r\n {\"type\":\"text\",\"text\":\"first\\nsecond \"}\r\n]")
+    assert !wire.contains("\r") && !wire.contains("\n") && !wire.contains(" ")
+    let root = std.json.Cursor.new(wire)
+    assert root.field("id")?.as_u64()? == 5
+    assert root.field("method")?.as_str()? == "session/prompt"
+    let params = root.field("params")?
+    assert params.field("sessionId")?.as_str()? == sid
+    let blocks = params.field("prompt")?
+    let .Some(block) = blocks.next_elem()? else { assert false; return }
+    assert block.field("type")?.as_str()? == "text"
+    assert block.field("text")?.as_str()? == "first\nsecond "
+    assert blocks.next_elem()?.is_none()
+    let cancel = std.json.Cursor.new(a35_cancel(sid))
+    assert cancel.field("method")?.as_str()? == "session/cancel"
+    assert cancel.opt_field("id")?.is_none()
+    assert cancel.field("params")?.field("sessionId")?.as_str()? == sid
+}
+
+test "A35 ACP rejects invalid or ambiguous raw blocks without exposing them" {
+    for bad in ["", "{}", "null", "[] {}", "[1,]", "[1\n2]", r#"[{"text":"a","te\u0078t":"b"}]"#] {
+        assert a35_prompt("fixture", bad).is_empty()
+    }
+}

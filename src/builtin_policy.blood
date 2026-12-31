@@ -1,0 +1,101 @@
+namespace harness
+
+/// Check a final provider name and model ID, not a combined CLI selector.
+pub fn builtin_model_check(p: AgentProfile, provider: str, model: str) -> Result<bool,str> {
+    if p.source != "builtin" || p.allowed_models.is_empty() { return .Ok(true) }
+    if !provider.is_empty() && !model.is_empty() {
+        for entry in p.allowed_models.view_of() {
+            let at = entry.find(":") ?? entry.len()
+            if at == entry.len() { continue }
+            if entry[..at] != provider { continue }
+            // Later colons are part of the model ID (e.g. Ollama tags).
+            let allowed = entry[at + 1..]
+            if allowed == "*" || (allowed == model && !allowed.contains("*")) { return .Ok(true) }
+        }
+    }
+    .Err("agent model is not permitted by allowed_models")
+}
+
+/// Resolve the winning selector exactly as ask/chat do, before provider I/O.
+/// cfg already includes the applicable command and agent defaults. The native
+/// child transport revalidates its inherited route through this same check.
+pub fn builtin_route_check(p: AgentProfile, cfg: CliConfig, provider: str, model: str) -> Result<bool,str> {
+    if p.source != "builtin" { return .Ok(true) }
+    let effective_model = resolve_model(cfg, provider, model)?
+    let effective_provider = pv_name(cfg, provider)
+    builtin_model_check(p, effective_provider, effective_model)
+}
+
+test "built-in allowlist matches full model literals and provider-scoped wildcards" {
+    let p = AgentProfile { source: "builtin", allowed_models: ["ollama:fixture:9b", "chatgpt:*"] }
+    assert builtin_model_check(p, "ollama", "fixture:9b").value()?
+    assert builtin_model_check(p, "chatgpt", "gpt-fixture-high").value()?
+    for (provider, model) in [("ollama", "fixture"), ("ollama", "fixture:9b:extra"), ("ollama", "Fixture:9b"),
+        ("ollama", "fixture:9b "), ("ollama:fixture", "9b"), ("chatgpt-other", "gpt-fixture-high"), ("chatgpt", "")] {
+        assert builtin_model_check(p, provider, model).error()?.contains("allowed_models")
+    }
+    let exact = AgentProfile { source: "builtin", allowed_models: ["chatgpt:gpt-fixture", "*:fixture", "ollama:fixture:*"] }
+    assert builtin_model_check(exact, "chatgpt", "gpt-fixture").value()?
+    assert builtin_model_check(exact, "chatgpt", "gpt-fixture-high").is_err()
+    assert builtin_model_check(exact, "ollama", "fixture").is_err()
+    assert builtin_model_check(exact, "ollama", "fixture:9b").is_err()
+    assert builtin_model_check(exact, "ollama", "fixture:*").is_err()
+}
+
+test "built-in route policy checks split ask and chat selectors ahead of unsupported inherited routes" {
+    let p = AgentProfile { source: "builtin", allowed_models: ["ollama:fixture:9b", "chatgpt:*"] }
+    let cfg = CliConfig { provider: "fixture-backend:fixture-model", model: "fixture:7b" }
+    let ask = v12_parse_ask_cli(["-p", "ollama:fixture:9b", "@developer", "test"], false).value()?
+    let chat = chat_args(["-p", "ollama:fixture:9b", "@developer"]).value()?
+    assert ask.provider == "ollama" && ask.model == "fixture:9b"
+    assert chat.provider == "ollama" && chat.model == "fixture:9b"
+    assert builtin_route_check(p, cfg, ask.provider, ask.model).value()?
+    assert builtin_route_check(p, cfg, chat.provider, chat.model).value()?
+    assert builtin_route_check(p, cfg, "ollama:fixture:9b", "").value()?
+    assert builtin_route_check(p, cfg, "ollama:fixture:9b", "fixture:7b").error()?.contains("allowed_models")
+    assert builtin_route_check(p, cfg, "ollama", "").error()?.contains("allowed_models")
+    assert builtin_route_check(p, cfg, "", "").error()?.contains("unsupported provider")
+}
+
+test "built-in route policy uses winning defaults and native backend validation" {
+    let p = AgentProfile { source: "builtin", allowed_models: ["chatgpt:gpt-fixture-medium"] }
+    let cfg = CliConfig { provider: "chatgpt:gpt-fixture-medium", gpt_model: "gpt-fixture-low" }
+    assert builtin_route_check(p, cfg, "", "").value()?
+    assert builtin_route_check(p, cfg, "chatgpt", "").error()?.contains("allowed_models")
+    assert builtin_route_check(p, cfg, "", "gpt-fixture-high").error()?.contains("allowed_models")
+    assert builtin_route_check(p, cfg, "chatgpt:", "").error()? == "invalid ChatGPT model identifier"
+    assert builtin_route_check(AgentProfile { source: "builtin" }, cfg, "chatgpt", "").value()?
+    assert builtin_route_check(AgentProfile { source: "builtin" }, cfg, "unsupported", "").is_err()
+    let user = AgentProfile { source: "user", allowed_models: ["ollama:fixture"] }
+    assert builtin_model_check(user, "chatgpt", "gpt-fixture").value()?
+    assert builtin_route_check(user, cfg, "unsupported", "").value()?
+}
+
+test "built-in route policy uses pv_name for native providers without crossing providers" {
+    let p = AgentProfile { source: "builtin", allowed_models: ["lab:fixture", "lab:other:tag"] }
+    let json = "{\"ollama\":{\"enabled\":true,\"allowed_models\":[]},\"chatgpt\":{\"enabled\":true,\"allowed_models\":[]},\"lab\":{\"enabled\":true,\"model\":\"fixture\",\"allowed_models\":[]}}"
+    let cfg = CliConfig { provider: "chatgpt:gpt-fixture", pv_json: json.clone() }
+    // A direct provider selection wins over the inherited ChatGPT default.
+    assert builtin_route_check(p, cfg, "lab", "").value()?
+    assert builtin_route_check(p, cfg, "lab:fixture", "").value()?
+    assert builtin_route_check(p, cfg, "lab", "fixture").value()?
+    assert builtin_route_check(p, cfg, "lab:other:tag", "").value()?
+    assert builtin_route_check(p, cfg, "lab", "other").error()?.contains("allowed_models")
+    assert builtin_route_check(p, cfg, "", "").error()?.contains("allowed_models")
+    assert builtin_route_check(p, cfg, "ollama:fixture", "").error()?.contains("allowed_models")
+    assert builtin_route_check(p, cfg, "chatgpt:gpt-fixture", "").error()?.contains("allowed_models")
+
+    // The configured provider also resolves through pv_name, not an Ollama fallback.
+    let configured = CliConfig { provider: "lab:fixture", pv_json: json }
+    assert builtin_route_check(p, configured, "", "").value()?
+    assert builtin_route_check(p, configured, "", "fixture").value()?
+    let wildcard = AgentProfile { source: "builtin", allowed_models: ["lab:*"] }
+    assert builtin_route_check(wildcard, configured, "lab:anything", "").value()?
+    let pinned = CliConfig {
+        provider: "lab:fixture",
+        pv_json: "{\"lab\":{\"enabled\":true,\"model\":\"fixture\",\"allowed_models\":[\"fixture\",\"cli-model\"]}}",
+    }
+    assert builtin_route_check(p, pinned, "lab:fixture", "cli-model").error()?.contains("allowed_models")
+    let allow_cli = AgentProfile { source: "builtin", allowed_models: ["lab:cli-model"] }
+    assert builtin_route_check(allow_cli, pinned, "lab", "cli-model").value()?
+}

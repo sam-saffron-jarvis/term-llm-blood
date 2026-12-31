@@ -1,0 +1,101 @@
+namespace harness
+
+priv fn chat_title(s: ChatState, cols: u64) -> str {
+    let model = ask_status_single_line(s.model).trim()
+    let title = if model.is_empty() { "term-llm chat" } else { "term-llm chat · $model" }
+    ui_style("bold", info_screen_fit(title, cols), s.color)
+}
+
+priv fn f25_options(full: str, short: str) -> Vec<str> {
+    if full.is_empty() { return [""] }
+    if full == short || short.is_empty() { return [full.clone(), ""] }
+    [full.clone(), short.clone(), ""]
+}
+
+// Go tries the most informative right-hand activity first, then progressively
+// shorter left-hand candidates. Only display capabilities active in this chat.
+priv fn chat_status(s: ChatState, cols: u64, now: u64) -> str {
+    if cols == 0 { return "" }
+    let notice = f25_notice(s.notice,cols,s.color)
+    if !notice.is_empty() { return notice }
+    let agent = ask_status_single_line(s.agent_label).trim()
+    let model = f25_model(s.model,s.provider)
+    let identity = f25_join([agent.clone(),model.clone()],false)
+    let left = ui_style("muted",identity,s.color)
+    let badge = g26_badge(!s.guard.base.is_empty(),s.color)
+    let usage = ui_style("muted",f25_usage(s),s.color)
+    // The Blood-only team tool is not part of the native local roster.
+    let display_names = if s.swarm_cap < 2 { s.local_names.clone() }
+        else if s.local_names.is_empty() { "swarm_run" } else { "${s.local_names},swarm_run" }
+    let tools = f25_options(f25_tools(display_names,false,s.color), f25_tools(display_names,true,s.color))
+    let servers = f25_options(f25_mcp(s.footer_mcp,false,s.color), f25_mcp(s.footer_mcp,true,s.color))
+    let variants: u64 = if s.busy { 4 } else { 1 }
+    for i in 0..variants {
+        if s.busy && i == 0 && s.stream_tokens == 0 { continue }
+        let right = f25_right(s,now,i)
+        for u in 0..2 {
+            if u == 0 && usage.is_empty() { continue }
+            let meter = if u == 0 { usage.clone() } else { "" }
+            let base = f25_join([left.clone(),badge.clone(),meter.clone()],s.color)
+            for tool in tools {
+                for server in servers {
+                    let candidate = f25_join([base.clone(),tool.clone(),server.clone()],s.color)
+                    if f25_compose(candidate,right,cols) is .Some(line) { return line }
+                }
+            }
+            if !badge.is_empty() {
+                let minimal = f25_join([left.clone(),meter.clone()],s.color)
+                if f25_compose(minimal,right,cols) is .Some(line) { return line }
+            }
+            if u == 0 {
+                if f25_compose(meter,right,cols) is .Some(line) { return line }
+            }
+        }
+    }
+    let right = f25_right(s,now,3)
+    let width = std.text.str_width(ui_paint_plain(right))
+    if width >= cols { return ui_style("muted",info_screen_fit(ui_paint_plain(right),cols),s.color) }
+    let clipped = ui_style("muted",info_screen_fit(identity,cols-width-1),s.color)
+    f25_compose(clipped,right,cols) ?? ""
+}
+
+test "chat title, notices and zero-width status are safe" {
+    let s = ChatState { model: "雪\x1b[2J\nmini\r", notice: "Error: e\u{301}雪\x1b]0;hidden\u{7}\tfailed\u{2028}again", color: false }
+    assert chat_title(s, 80) == "term-llm chat · 雪 mini"
+    assert chat_title(s, 17) == "term-llm chat · "
+    assert chat_title(s, 0) == ""
+    assert chat_status(s, 80, 0) == "Error: e\u{301}雪 failed again"
+    assert chat_status(s, 9, 0) == "Error: e\u{301}"
+    assert chat_status(s, 0, 0) == ""
+}
+
+test "developer shrinks tools before identity as in Go" {
+    let s = ChatState { model: "qwen3.5:9b", agent_label: "developer", color: false,
+        local_names: "read_file,write_file,edit_file,glob,grep,shell,ask_user" }
+    assert chat_status(s,32,0)=="developer · qwen3.5:9b · tools:7"
+    assert chat_status(s,31,0)=="developer · qwen3.5:9b"
+    assert chat_status(s,20,0)=="developer · qwen3.5"
+    s.busy = true
+    assert chat_status(s,48,0)=="developer · qwen3.5:9b · tools:7  ⣽  Thinking 0s"
+}
+
+test "chat busy footer stays bounded with or without animation" {
+    let s = ChatState { model: "fixture", color: true, busy: true }
+    for width in 1..56 {
+        let row = chat_status(s,width,0)
+        assert std.text.str_width(ui_paint_plain(row)) <= width
+    }
+    s.spin = false
+    assert ui_paint_plain(chat_status(s,21,0)) == "fixture   Thinking 0s"
+    s.notice = "Cancelled"
+    assert ui_paint_plain(chat_status(s,21,0)) == "Cancelled"
+}
+
+
+test "chat footer includes the separate team tool only with a live grant" {
+    let s = ChatState { model: "fixture", color: false,
+        local_names: "read_file,glob,grep,edit_file,write_file,shell,memory_recall,memory_inspect,spawn_agent,wait_agent,list_agents,continue_agent,cancel_agent" }
+    assert chat_status(s,80,0).contains("tools:13")
+    s.swarm_cap = 8
+    assert chat_status(s,80,0).contains("tools:14")
+}

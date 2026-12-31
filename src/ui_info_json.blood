@@ -1,0 +1,195 @@
+namespace harness
+
+@derive(std.Json)
+priv struct UiInfoRequest {
+    model: str
+    messages: Vec<B20TextMessage>
+    stream: bool
+}
+
+/// Match Go's help prompts, requesting text deltas from Chat Completions.
+pub fn ui_info_body(model: str, command: str, shell: str) -> str {
+    let system = """
+        You are a friendly CLI tutor. Explain $shell commands in detail. Be comprehensive, educational, and memorable.
+
+        Please cover these sections:
+
+        ## What It Does
+        Explain the command's purpose and what it accomplishes in plain language.
+
+        ## Breaking Down the Command
+        Explain each part of the command: the base command, every flag, every argument, pipes, redirections, etc. Use a bullet point for each component.
+
+        ## Common Flags & Options
+        List 4-6 other commonly used flags for this command that the user might find useful.
+
+        ## Memorization Tips
+        Provide mnemonics, patterns, or memory tricks to help remember the syntax. Be creative and memorable!
+
+        ## History & Background
+        Brief background on where this command came from (Unix history, GNU coreutils, original author, when it was created, etc.).
+
+        ## Related Commands
+        List 2-3 related commands the user might find useful, with a one-line description of each.
+
+        ## More Examples
+        Show 2-3 additional practical examples of this command for different use cases.
+
+        Format your response in clear, readable markdown. Be concise but thorough.
+        """
+    let user = "Explain this command:\n\n```sh\n$command\n```"
+    std.json.encode(UiInfoRequest {
+        model: model.clone(),
+        messages: [B20TextMessage { role: "system", content: system }, B20TextMessage { role: "user", content: user }],
+        stream: true,
+    })
+}
+
+/// Only visible assistant text is returned; provider diagnostics are not echoed.
+pub fn ui_info_text(content: str) -> Result<str,str> {
+    ui_info_decode(content) catch {
+        std.json.Bad { .. } => .Err("malformed command help reply"),
+    }
+}
+
+priv fn ui_info_decode(content: str) -> Result<str,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(content)
+    let .Some(root) = docs.next_doc()? else { return .Err("empty command help reply") }
+    if !docs.at_end() || root.kind()? != .Object {
+        return .Err("expected one command help reply object")
+    }
+    if (root.opt_field("error")?) is .Some(_) {
+        return .Err("provider returned an error instead of command help")
+    }
+    if (root.opt_str("object")?) is .Some(kind) && kind != "chat.completion" {
+        return .Err("expected a non-stream chat completion")
+    }
+    if (root.get_field("choices")?) is .Some(field) {
+        let choices = field.clone()
+        let .Some(choice) = choices.next_elem()? else { return .Err("no command help choice returned") }
+        return ui_info_message(choice.field("message")?, choice.str_or("finish_reason", "")?)?
+    }
+    // Native Ollama chat replies have a top-level message and completion flag.
+    if !root.bool_or("done", false)? {
+        return .Err("expected a complete command help reply")
+    }
+    ui_info_message(root.field("message")?, root.str_or("done_reason", "")?)?
+}
+
+priv fn ui_info_message(message: std.json.Cursor, finish: str) -> Result<str,str> fails { std.json.Bad } {
+    if finish != "stop" && finish != "length" && !finish.is_empty() {
+        return .Err("command help reply did not complete successfully")
+    }
+    if message.field("role")?.as_str()? != "assistant" {
+        return .Err("expected an assistant command help message")
+    }
+    if (message.opt_str("refusal")?) is .Some(refusal) && !refusal.is_empty() {
+        return .Err("provider refused to return command help")
+    }
+    if (message.opt_field("tool_calls")?) is .Some(field) {
+        let calls = field.clone()
+        if calls.next_elem()?.is_some() {
+            return .Err("unexpected tool call in command help reply")
+        }
+    }
+    if (message.opt_field("function_call")?) is .Some(_) {
+        return .Err("unexpected function call in command help reply")
+    }
+    let .Some(field) = message.opt_field("content")? else {
+        return .Err("no command help text returned")
+    }
+    let content = field.clone()
+    let visible = ""
+    if content.kind()? == .Array {
+        while (content.next_elem()?) is .Some(part) {
+            let kind = part.field("type")?.as_str()?
+            if kind == "refusal" {
+                return .Err("provider refused to return command help")
+            }
+            if kind == "text" {
+                visible.push(part.field("text")?.as_str()?)
+            }
+        }
+    } else {
+        visible = content.as_str()?
+    }
+    let text = ui_info_sanitize(visible)
+    if !chat_has_visible_text(text) {
+        return .Err("no command help text returned")
+    }
+    .Ok(text)
+}
+
+// Keep Markdown line breaks, but reuse the chooser's denylist for terminal
+// controls and invisible formatting characters. A tab becomes visible spacing.
+priv fn ui_info_sanitize(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let end = at + decoded.len
+        let scalar = text[at..end]
+        if scalar == "\t" {
+            out.push("    ")
+        } else if scalar == "\n" || safe_suggestion_text(scalar) {
+            out.push(scalar)
+        }
+        at = end
+    }
+    out
+}
+
+test "ui_info request is text-only and escapes arbitrary model and command bytes" {
+    let model = "model\"name"
+    let command = "grep '雪'   \"a b\" \\path"
+    let root = std.json.Cursor.new(ui_info_body(model, command, "zsh"))
+    assert root.field("model")?.as_str()? == model
+    assert root.field("stream")?.as_bool()?
+    assert root.get_field("tools")?.is_none()
+    assert root.get_field("tool_choice")?.is_none()
+    let messages = root.field("messages")?
+    let system = messages.index(0)?
+    let user = messages.index(1)?
+    assert system.field("role")?.as_str()? == "system"
+    let prompt = system.field("content")?.as_str()?
+    assert prompt.starts_with("You are a friendly CLI tutor. Explain zsh commands in detail.")
+    assert prompt.contains("\n\n## Breaking Down the Command\n")
+    assert prompt.ends_with("Be concise but thorough.")
+    assert user.field("role")?.as_str()? == "user"
+    assert user.field("content")?.as_str()? == "Explain this command:\n\n```sh\n$command\n```"
+}
+
+test "ui_info reply keeps multiline Markdown and Unicode but removes terminal controls" {
+    let body = "{\"object\":\"chat.completion\",\"error\":null,\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"tool_calls\":[],\"function_call\":null,\"content\":\"## What It Does\\r\\n\\n\\t雪\\u001b\\u0007\\u009b\\u202e\\u007f\"}}]}"
+    let .Ok(text) = ui_info_text(body) else {
+        assert false
+        return
+    }
+    assert text == "## What It Does\n\n    雪"
+}
+
+test "ui_info rejects malformed and non-text replies" {
+    assert ui_info_text("not JSON").is_err()
+    assert ui_info_text("{\"choices\":[]}").is_err()
+    assert ui_info_text("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null}}]}").is_err()
+    assert ui_info_text("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\",\"tool_calls\":[{}]}}]}").is_err()
+    assert ui_info_text("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]} {}").is_err()
+    let .Err(message) = ui_info_text("{\"error\":{\"message\":\"untrusted diagnostics\"}}") else {
+        assert false
+        return
+    }
+    assert message == "provider returned an error instead of command help"
+}
+
+test "ui_info accepts complete Ollama chat replies but not an unfinished message" {
+    let body = "{\"model\":\"fixture\",\"done\":true,\"done_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Visible help.\",\"thinking\":\"hidden thought\"}}"
+    assert ui_info_text(body) == .Ok("Visible help.")
+    assert ui_info_text("{\"done\":false,\"message\":{\"role\":\"assistant\",\"content\":\"partial\"}}").is_err()
+    assert ui_info_text("{\"done\":true,\"message\":{\"role\":\"assistant\",\"content\":\"not help\",\"tool_calls\":[{}]}}").is_err()
+}
+
+test "ui_info concatenates only visible text parts and still sanitizes them" {
+    let body = "{\"object\":\"chat.completion\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Step \"},{\"type\":\"reasoning\",\"text\":\"hidden\"},{\"type\":\"text\",\"text\":\"one\\u001b.\"}],\"reasoning_content\":\"hidden\"}}]}"
+    assert ui_info_text(body) == .Ok("Step one.")
+    assert ui_info_text("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"hidden\"}]}}]}").is_err()
+}

@@ -1,0 +1,62 @@
+namespace harness
+
+priv fn oc_test_route_doc(prefix: str) -> str {
+    let encoded = std.json.encode(prefix)
+    "{\"revision\":11,\"providers\":[{\"id\":\"opencode-go\",\"family\":\"inference\",\"routes\":[{\"name\":\"opencode-go\",\"profile\":\"opencode-go\",\"local_prefix\":$encoded,\"websocket\":false}]}]}"
+}
+
+test "oc route selects one opencode-go primary mount among reordered unrelated routes" {
+    let discovery = "{\"revision\":11,\"providers\":[{\"routes\":[{\"local_prefix\":\"/other/\",\"profile\":\"opencode-go\"},{\"profile\":\"chatgpt\",\"local_prefix\":\"/chat/\"}],\"family\":\"inference\",\"id\":\"chatgpt\"},{\"family\":\"inference\",\"routes\":[{\"name\":\"opencode-go\",\"websocket\":false,\"profile\":\"opencode-go\",\"local_prefix\":\"/fixture/oc/\"},{\"profile\":\"other\",\"local_prefix\":\"/ignored/\"}],\"id\":\"opencode-go\"}],\"defaults\":{\"chat\":\"ignored\"}}"
+    assert oc_route(discovery) == .Ok("/fixture/oc")
+    let valid = oc_test_route_doc("/fixture/oc/")
+    assert oc_route(valid) == .Ok("/fixture/oc")
+    assert oc_route(valid.replace("\"id\":\"opencode-go\"", "\"id\":\"other\"")).is_err()
+    assert oc_route(valid.replace("\"inference\"", "\"media\"")).is_err()
+    assert oc_route(valid.replace("\"profile\":\"opencode-go\"", "\"profile\":\"future\"")).is_err()
+    assert oc_route(valid.replace("[{\"id\"", "[{\"id\":\"opencode-go\",\"family\":\"inference\",\"routes\":[]},{\"id\"")).is_err()
+    assert oc_route(valid.replace("[{\"name\":", "[{\"name\":\"opencode-go\",\"profile\":\"opencode-go\",\"local_prefix\":\"/different/\"},{\"name\":")).is_err()
+}
+
+test "oc route rejects ambiguous keys including escaped spellings" {
+    let valid = oc_test_route_doc("/fixture/oc/")
+    for json in [
+        valid.replace("\"providers\":", "\"providers\":[],\"providers\":"),
+        valid.replace("\"providers\":", "\"provi\\u0064ers\":[],\"providers\":"),
+        valid.replace("\"id\":", "\"id\":\"other\",\"id\":"),
+        valid.replace("\"id\":", "\"i\\u0064\":\"other\",\"id\":"),
+        valid.replace("\"family\":", "\"family\":\"media\",\"family\":"),
+        valid.replace("\"routes\":", "\"routes\":[],\"routes\":"),
+        valid.replace("\"profile\":", "\"profile\":\"other\",\"profile\":"),
+        valid.replace("\"profile\":", "\"profi\\u006ce\":\"other\",\"profile\":"),
+        valid.replace("\"local_prefix\":", "\"local_prefix\":\"/shadow/\",\"local_prefix\":"),
+        valid.replace("\"local_prefix\":", "\"local_pre\\u0066ix\":\"/shadow/\",\"local_prefix\":"),
+    ] {
+        assert oc_route(json).is_err()
+    }
+}
+
+test "oc route rejects malformed documents and overlong mounts" {
+    let valid = oc_test_route_doc("/fixture/oc/")
+    for json in ["", "{}", "[]", "{\"providers\":{}}", "{\"providers\":[null]}",
+        "{\"providers\":[{\"id\":\"opencode-go\"}]}", "$valid {}", "$valid rubbish", "{\"revision\":"] {
+        assert oc_route(json).is_err()
+    }
+    assert oc_route(valid.replace("\"/fixture/oc/\"", "null")).is_err()
+    assert oc_route(valid.replace("\"/fixture/oc/\"", "[\"/fixture/oc/\"]")).is_err()
+    let longest = "/${std.text.repeat("a", 510)}/"
+    assert oc_route(oc_test_route_doc(longest)) == .Ok(longest[0..longest.len() - 1].clone())
+    let overlong = "/${std.text.repeat("a", 511)}/"
+    assert oc_route(oc_test_route_doc(overlong)).is_err()
+}
+
+test "oc route rejects nonliteral and unsafe mount prefixes" {
+    let escaped = oc_test_route_doc("/fixture/oc/").replace("\"/fixture/oc/\"", "\"\\/fixture\\/oc\\/\"")
+    assert oc_route(escaped) == .Ok("/fixture/oc")
+    for prefix in ["", "/", "/mount", "mount/", "https://host/", "//host/", "/x//y/", "/./a/",
+        "/a/../b/", "/a/%2e%2e/", "/a\\b/", "/a?b/", "/a#b/", "/a:b/", "/a;b/", "/a b/",
+        "/a\tb/", "/a\nb/", "/a\"b/", "/a'b/", "/雪/", "/a\u{0}b/", "/a\u{7f}b/",
+        "/_proxy/a/", "/healthz/a/", "/assets/a/"] {
+        assert oc_route(oc_test_route_doc(prefix)).is_err()
+    }
+    assert oc_route(oc_test_route_doc("/.valid/a..b/")) == .Ok("/.valid/a..b")
+}

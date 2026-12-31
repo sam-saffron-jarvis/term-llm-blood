@@ -1,0 +1,90 @@
+namespace harness
+
+// Apply to the current transport request only, after any native wire rewrite.
+// The base request used for tool replay and chat history never holds this text.
+priv fn chat_skill_overlay(body: str, activation: str) -> str fails { std.json.Bad, std.Malformed } {
+    let fields = std.json.Cursor.new(body)
+    let out = "{"
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key != "messages" {
+            out.push(std.text.from_utf8_slice(field.value.raw()?)?)
+            continue
+        }
+        let messages = field.value.clone()
+        let first = messages.next_elem()?
+        let system = ""
+        let has_system = false
+        if first is .Some(row) && row.str_or("role", "")? == "system" {
+            has_system = true
+            system = row.field("content")?.as_str()?
+            if !system.is_empty() { system.push("\n\n") }
+        }
+        system.push(activation)
+        out.push("[{\"role\":\"system\",\"content\":${std.json.encode(system)}}")
+        if !has_system && first is .Some(row) {
+            out.push(",")
+            out.push(std.text.from_utf8_slice(row.raw()?)?)
+        }
+        while (messages.next_elem()?) is .Some(row) {
+            out.push(",")
+            out.push(std.text.from_utf8_slice(row.raw()?)?)
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn chat_skill_wire(body: str, activation: str) -> Result<str,str> {
+    if activation.is_empty() { return .Ok(body.clone()) }
+    let wire = chat_skill_overlay(body, activation) catch { _ => return .Err("cannot prepare skill instructions for this turn") }
+    if wire.len() > V03_BODY_LIMIT { return .Err(v03_http_error_text(V03HttpError.RequestTooLarge)) }
+    .Ok(wire)
+}
+
+priv fn chat_skill_token(line: str) -> (str,str) {
+    let text = line.trim()
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        at += 1
+    }
+    (text[..at].clone(), text[at..].trim().clone())
+}
+
+priv fn chat_skill_command(mut s: ChatState, line: str) -> Result<Option<(str,str)>,str> {
+    if !s.skill_run.enabled { return .Err("Skills are not enabled for this session") }
+    if !s.skill_run.catalog_error.is_empty() { return .Err(s.skill_run.catalog_error.clone()) }
+    let (_, tail) = chat_skill_token(line)
+    let (command, operands) = chat_skill_token(tail)
+    let usage = "Usage: /skills [list|show NAME|run NAME [arguments]]"
+    match std.text.lower(command) {
+        "" | "list" => {
+            if !operands.is_empty() { return .Err(usage) }
+            chat_panel_open(mut s, "skills")
+            s.skill_panel = profile_skill_list(s.skill_run.catalog.view_of())
+            .Ok(.None)
+        },
+        "show" => {
+            let (name, extra) = chat_skill_token(operands)
+            if name.is_empty() || !extra.is_empty() { return .Err(usage) }
+            let doc = skill_find(s.skill_run.catalog.view_of(), name)?
+            chat_panel_open(mut s, "skills")
+            s.skill_panel = profile_skill_show(doc)
+            .Ok(.None)
+        },
+        "run" => {
+            let (name, args) = chat_skill_token(operands)
+            if name.is_empty() { return .Err(usage) }
+            let doc = skill_find(s.skill_run.catalog.view_of(), name)?
+            let activation = skill_activation(doc, args, false)?
+            .Ok(.Some((line.trim().clone(), move activation)))
+        },
+        _ => .Err(usage),
+    }
+}

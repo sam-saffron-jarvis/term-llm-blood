@@ -1,0 +1,263 @@
+namespace harness
+
+priv fn md_edge_dest_is_space(ch: u8) -> bool { ch == ' ' || (ch >= 9 && ch <= 13) }
+
+priv fn md_edge_dest_space(raw: str, start: u64) -> u64 {
+    let at = start
+    while at < raw.len() && md_edge_dest_is_space(raw.byte(at)) { at += 1 }
+    at
+}
+
+priv fn md_edge_dest_escape(raw: str, at: u64) -> bool {
+    if raw.byte(at) != '\\' || at + 1 >= raw.len() { return false }
+    let next = raw.byte(at + 1)
+    next >= '!' && next <= '~' && !std.text.is_ascii_alnum(next)
+}
+
+// Return byte bounds for the destination and the end of the inline tail.
+priv fn md_edge_dest_tail(raw: str, open: u64) -> Option<(u64, u64, u64)> {
+    if open >= raw.len() || raw.byte(open) != '(' { return .None }
+    let start = md_edge_dest_space(raw, open + 1)
+    if start == raw.len() { return .None }
+    let angle = raw.byte(start) == '<'
+    let from = if angle { start + 1 } else { start }
+    let at = from
+    let depth: u64 = 0
+    while at < raw.len() {
+        let ch = raw.byte(at)
+        if md_edge_dest_escape(raw, at) {
+            at += 2
+            continue
+        }
+        if angle {
+            if ch == '>' { break }
+            if ch == '<' || ch == '\n' || ch == '\r' { return .None }
+        } else if ch == '(' {
+            depth += 1
+            if depth > 32 { return .None }
+        } else if ch == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        } else if md_edge_dest_is_space(ch) { break }
+        at += 1
+    }
+    if at == raw.len() || depth != 0 { return .None }
+    let to = at
+    if angle { at += 1 }
+    let space = md_edge_dest_space(raw, at)
+    if space < raw.len() && space > at && raw.byte(space) != ')' {
+        let quote = raw.byte(space)
+        if quote != '\'' && quote != '"' && quote != '(' { return .None }
+        let closer = if quote == '(' { ')' } else { quote }
+        at = space + 1
+        while at < raw.len() && raw.byte(at) != closer {
+            if md_edge_dest_escape(raw, at) { at += 2 }
+            else if quote == '(' && raw.byte(at) == '(' { return .None }
+            else { at += 1 }
+        }
+        if at == raw.len() { return .None }
+        at = md_edge_dest_space(raw, at + 1)
+    } else { at = space }
+    if at == raw.len() || raw.byte(at) != ')' { return .None }
+    .Some((from, to, at + 1))
+}
+
+priv fn md_edge_dest_autolink(raw: str, start: u64) -> u64 {
+    let from = start + 1
+    let at = from
+    if at < raw.len() && std.text.is_ascii_alpha(raw.byte(at)) {
+        at += 1
+        while at < raw.len() && at - from <= 32 {
+            let ch = raw.byte(at)
+            if ch == ':' && at - from >= 2 {
+                at += 1
+                while at < raw.len() {
+                    let next = raw.byte(at)
+                    if next == '>' { return at + 1 }
+                    if next <= ' ' || next == '<' || next == 127 { break }
+                    at += 1
+                }
+                break
+            }
+            if !std.text.is_ascii_alnum(ch) && ch != '+' && ch != '-' && ch != '.' { break }
+            at += 1
+        }
+    }
+    at = from
+    while at < raw.len() {
+        let ch = raw.byte(at)
+        let local = std.text.is_ascii_alnum(ch) || match ch {
+            '.' | '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true,
+            _ => false,
+        }
+        if !local { break }
+        at += 1
+    }
+    if at == from || at == raw.len() || raw.byte(at) != '@' { return start }
+    at += 1
+    while at < raw.len() && std.text.is_ascii_alnum(raw.byte(at)) {
+        let label = at
+        at += 1
+        while at < raw.len() && at - label < 63 && (std.text.is_ascii_alnum(raw.byte(at)) || raw.byte(at) == '-') { at += 1 }
+        if at == raw.len() || raw.byte(at - 1) == '-' { break }
+        if raw.byte(at) == '>' { return at + 1 }
+        if raw.byte(at) != '.' { break }
+        at += 1
+    }
+    start
+}
+
+// Raw HTML and autolinks in the label can contain literal closing brackets.
+priv fn md_edge_dest_angle(raw: str, start: u64) -> u64 {
+    let suffix = raw[start..raw.len()]
+    let special = if suffix.starts_with("<!--") { "-->" }
+        else if suffix.starts_with("<![CDATA[") { "]]>" }
+        else if suffix.starts_with("<?") { "?>" }
+        else if start + 2 < raw.len() && raw.byte(start + 1) == '!' && std.text.is_ascii_alpha(raw.byte(start + 2)) { ">" }
+        else { "" }
+    if !special.is_empty() {
+        let from = if special == "-->" { start + 4 } else if special == "]]>" { start + 9 } else { start + 2 }
+        let end = raw.find_from(special, from) ?? raw.len()
+        return if end < raw.len() { end + special.len() } else { start }
+    }
+    let autolink = md_edge_dest_autolink(raw, start)
+    if autolink > start { return autolink }
+    let at = start + 1
+    let closing = at < raw.len() && raw.byte(at) == '/'
+    if closing { at += 1 }
+    if at == raw.len() || !std.text.is_ascii_alpha(raw.byte(at)) { return start }
+    while at < raw.len() && (std.text.is_ascii_alnum(raw.byte(at)) || raw.byte(at) == '-') { at += 1 }
+    while at < raw.len() {
+        let from = md_edge_dest_space(raw, at)
+        if from == raw.len() { break }
+        let first = raw.byte(from)
+        if first == '>' { return from + 1 }
+        if first == '/' && !closing && from + 1 < raw.len() && raw.byte(from + 1) == '>' { return from + 2 }
+        if closing || from == at || !(std.text.is_ascii_alpha(first) || first == '_' || first == ':') { break }
+        at = from + 1
+        while at < raw.len() {
+            let ch = raw.byte(at)
+            if !(std.text.is_ascii_alnum(ch) || ch == '_' || ch == ':' || ch == '.' || ch == '-') { break }
+            at += 1
+        }
+        let eq = md_edge_dest_space(raw, at)
+        if eq == raw.len() || raw.byte(eq) != '=' { continue }
+        at = md_edge_dest_space(raw, eq + 1)
+        if at == raw.len() { break }
+        let quote = raw.byte(at)
+        if quote == '\'' || quote == '"' {
+            at += 1
+            while at < raw.len() && raw.byte(at) != quote { at += 1 }
+            if at == raw.len() { break }
+            at += 1
+        } else {
+            let value = at
+            while at < raw.len() {
+                let ch = raw.byte(at)
+                if md_edge_dest_is_space(ch) || ch == '"' || ch == '\'' || ch == '=' || ch == '<' || ch == '>' || ch == '`' { break }
+                at += 1
+            }
+            if at == value { break }
+        }
+    }
+    start
+}
+
+/// Extract an inline link or image's destination verbatim, without angle
+/// delimiters or a title. This is display data, not a decoded navigation URL.
+pub fn md_edge_dest(raw: str) -> Option<str> {
+    if !raw.ends_with(")") { return .None }
+    let at: u64 = if raw.starts_with("![") { 2 } else if raw.starts_with("[") { 1 } else { return .None }
+    let depth: u64 = 1
+    // Populate on the first code span. When a search reaches EOF, its cache
+    // records the last possible closer for each allowed run length.
+    let ticks: Vec<u64> = []
+    let scanned = false
+    while at < raw.len() {
+        let ch = raw.byte(at)
+        if md_edge_dest_escape(raw, at) {
+            at += 2
+            continue
+        }
+        if ch == '`' {
+            let start = at
+            while at < raw.len() && raw.byte(at) == '`' { at += 1 }
+            let count = at - start
+            if count > 1000 { continue }
+            if ticks.is_empty() { ticks = Vec.filled<u64>(1001, 0) }
+            if scanned && ticks[count] < at { continue }
+            let scan = at
+            while scan < raw.len() {
+                if raw.byte(scan) != '`' {
+                    scan += 1
+                    continue
+                }
+                let run = scan
+                while scan < raw.len() && raw.byte(scan) == '`' { scan += 1 }
+                let size = scan - run
+                if size <= 1000 && ticks[size] < run { ticks[size] = run }
+                if size == count {
+                    at = scan
+                    break
+                }
+            }
+            if at == start + count { scanned = true }
+            continue
+        }
+        if ch == '<' {
+            let end = md_edge_dest_angle(raw, at)
+            if end > at {
+                at = end
+                continue
+            }
+        }
+        if ch == '[' { depth += 1 }
+        if ch == ']' {
+            depth -= 1
+            match md_edge_dest_tail(raw, at + 1) {
+                .Some((from, to, end)) => {
+                    if depth == 0 {
+                        // All offsets are at ASCII separators or string boundaries.
+                        if end != raw.len() { return .None }
+                        return .Some(raw[from..to].clone())
+                    }
+                    at = end
+                    continue
+                },
+                .None => if depth == 0 { return .None },
+            }
+        }
+        at += 1
+    }
+    .None
+}
+
+test "md edge dest keeps exact bytes through escapes, nesting and titles" {
+    assert (md_edge_dest("[go](foo\\(and(bar)\\)&auml;)") ?? "") == "foo\\(and(bar)\\)&auml;"
+    assert (md_edge_dest("![pic](<雪 > 'caption')") ?? "") == "雪 "
+    assert (md_edge_dest("[x](<a\\>b>\n(a \\( title))") ?? "") == "a\\>b"
+    assert (md_edge_dest("[x](\"title\")") ?? "") == "\"title\""
+    assert (md_edge_dest("[x](  )") ?? "bad") == ""
+    assert (md_edge_dest("[x](<>)") ?? "bad") == ""
+}
+
+test "md edge dest skips brackets in protected labels and nested tails" {
+    assert (md_edge_dest("[![text](<a[b>)](url)") ?? "") == "url"
+    assert (md_edge_dest("[x \\[ `](` <tag title=\"](x)\">](good \"fake](bad\")") ?? "") == "good"
+    assert (md_edge_dest("[x ` [nested]](real)") ?? "") == "real"
+    assert (md_edge_dest("[x < b](real)") ?? "") == "real"
+    assert (md_edge_dest("[x <a:b](url>)") ?? "") == "url>"
+    assert (md_edge_dest("![look <https://a.example/](x)>](outer)") ?? "") == "outer"
+}
+
+test "md edge dest rejects references, autolinks, and truncated markup" {
+    assert md_edge_dest("[label][ref]").is_none()
+    assert md_edge_dest("[label][]").is_none()
+    assert md_edge_dest("[label]").is_none()
+    assert md_edge_dest("<scheme:a(b)>").is_none()
+    assert md_edge_dest("[x](<雪)").is_none()
+    assert md_edge_dest("[x](/broken(end)").is_none()
+    assert md_edge_dest("[x](dest stray)").is_none()
+    assert md_edge_dest("[x](dest \"unterminated)").is_none()
+    assert md_edge_dest("[x](dest) suffix)").is_none()
+}

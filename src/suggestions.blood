@@ -1,0 +1,227 @@
+namespace harness
+
+priv struct B07InvalidSuggestions {
+    priv message: str
+}
+
+/// Decode a complete non-stream reply. Provider content and error details are
+/// never returned as commands or echoed back as diagnostics.
+pub fn decode_suggestions(body: str, count: i64) -> Result<Vec<Suggestion>,str> {
+    if count < 1 { return .Err("suggestion count must be positive") }
+    let items = b07_decode(body) catch {
+        std.json.Bad { .. } => return .Err("malformed suggestion reply"),
+        B07InvalidSuggestions { message } => return .Err(message)
+    }
+    // Scores have a fixed range. Scan each rank in wire order to keep ties stable.
+    let ranked: Vec<Suggestion> = []
+    let score: i64 = 10
+    while score >= 1 {
+        for item in items {
+            if item.likelihood == score {
+                ranked.push(Suggestion { command: item.command.clone(), explanation: item.explanation.clone(), likelihood: score })
+                if ranked.len() == count.to_u64() { return .Ok(ranked) }
+            }
+        }
+        score -= 1
+    }
+    .Ok(ranked)
+}
+
+priv fn b07_check_document(text: str) fails { std.json.Bad, B07InvalidSuggestions } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(doc) = docs.next_doc()? else {
+        fail B07InvalidSuggestions { message: "empty suggestion reply or arguments" }
+    }
+    if !docs.at_end() || doc.kind()? != .Object {
+        fail B07InvalidSuggestions { message: "expected a single JSON object" }
+    }
+}
+
+// Unlike an ordinary lookup, do not silently accept ambiguous duplicate keys.
+priv fn b07_member(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad, B07InvalidSuggestions } {
+    let fields = object.clone()
+    let found = false
+    while (fields.next_field()?) is .Some(field) {
+        if field.key_eq(key) {
+            if found { fail B07InvalidSuggestions { message: "duplicate field in suggestion reply" } }
+            found = true
+        }
+    }
+    object.get_field(key)?
+}
+
+priv fn b07_required(object: std.json.Cursor, key: str) -> std.json.Cursor fails { std.json.Bad, B07InvalidSuggestions } {
+    let .Some(field) = b07_member(object, key)? else {
+        fail B07InvalidSuggestions { message: "missing required field in suggestion reply" }
+    }
+    field
+}
+
+priv fn b07_decode(body: str) -> Vec<Suggestion> fails { std.json.Bad, B07InvalidSuggestions } {
+    b07_check_document(body)?
+    let reply = std.json.Cursor.new(body)
+    if (b07_member(reply, "error")?) is .Some(error) && error.kind()? != .Null {
+        fail B07InvalidSuggestions { message: "provider returned an error instead of suggestions" }
+    }
+    if (b07_member(reply, "object")?) is .Some(kind) && kind.as_str()? != "chat.completion" {
+        fail B07InvalidSuggestions { message: "expected a non-stream chat completion" }
+    }
+    let choices = b07_required(reply, "choices")?
+    let items: Vec<Suggestion> = []
+    while (choices.next_elem()?) is .Some(choice) {
+        let reason = b07_required(choice, "finish_reason")?.as_str()?
+        // Some OpenAI-compatible backends use stop even when sending tool calls.
+        if reason != "tool_calls" && reason != "stop" {
+            fail B07InvalidSuggestions { message: "suggestion reply did not complete successfully" }
+        }
+        let message = b07_required(choice, "message")?
+        if b07_required(message, "role")?.as_str()? != "assistant" {
+            fail B07InvalidSuggestions { message: "expected an assistant message" }
+        }
+        // Companion prose can be present, but never contributes any suggestions.
+        if (b07_member(message, "content")?) is .Some(content) && content.kind()? != .Null {
+            let _ = content.as_str()?
+        }
+        if (b07_member(message, "refusal")?) is .Some(refusal) && refusal.kind()? != .Null && !refusal.as_str()?.is_empty() {
+            fail B07InvalidSuggestions { message: "provider refused to return suggestions" }
+        }
+        let calls = b07_required(message, "tool_calls")?
+        let before = items.len()
+        while (calls.next_elem()?) is .Some(call) {
+            if b07_required(call, "type")?.as_str()? != "function" {
+                fail B07InvalidSuggestions { message: "unexpected suggestion tool type" }
+            }
+            let function = b07_required(call, "function")?
+            if b07_required(function, "name")?.as_str()? != "suggest_commands" {
+                fail B07InvalidSuggestions { message: "unexpected tool in suggestion reply" }
+            }
+            let arguments = b07_required(function, "arguments")?.as_str()?
+            b07_decode_arguments(arguments, mut items)?
+        }
+        if items.len() == before {
+            fail B07InvalidSuggestions { message: "no suggestion tool calls returned" }
+        }
+    }
+    if items.is_empty() { fail B07InvalidSuggestions { message: "no suggestions returned" } }
+    items
+}
+
+priv fn b07_decode_arguments(arguments: str, mut items: Vec<Suggestion>) fails { std.json.Bad, B07InvalidSuggestions } {
+    b07_check_document(arguments)?
+    let args = std.json.Cursor.new(arguments)
+    let suggestions = b07_required(args, "suggestions")?
+    b07_exact_fields(args, 1)?
+    let before = items.len()
+    while (suggestions.next_elem()?) is .Some(entry) {
+        b07_exact_fields(entry, 3)?
+        let command = b07_required(entry, "command")?.as_str()?
+        let explanation = b07_required(entry, "explanation")?.as_str()?
+        let likelihood = b07_required(entry, "likelihood")?.as_i64()?
+        if likelihood < 1 || likelihood > 10 || !b07_safe_text(command) || !b07_safe_text(explanation) {
+            fail B07InvalidSuggestions { message: "invalid command, explanation, or likelihood in suggestion" }
+        }
+        items.push(Suggestion { command, explanation, likelihood })
+    }
+    if items.len() == before {
+        fail B07InvalidSuggestions { message: "suggestion tool call returned no suggestions" }
+    }
+}
+
+// Required members are checked separately; reject extra tool argument fields.
+priv fn b07_exact_fields(object: std.json.Cursor, expected: u64) fails { std.json.Bad, B07InvalidSuggestions } {
+    let fields = object.clone()
+    let count: u64 = 0
+    while fields.next_field()?.is_some() { count += 1 }
+    if count != expected { fail B07InvalidSuggestions { message: "unexpected fields in suggestion arguments" } }
+}
+
+priv fn b07_safe_text(text: str) -> bool {
+    safe_suggestion_text(text) && chat_has_visible_text(text)
+}
+
+priv fn b07_test_call(name: str, arguments_json: str) -> str {
+    let encoded_name = std.json.encode(name)
+    "{\"id\":\"call_test\",\"type\":\"function\",\"function\":{\"name\":$encoded_name,\"arguments\":$arguments_json}}"
+}
+
+priv fn b07_test_reply(calls: str, finish: str) -> str {
+    "{\"object\":\"chat.completion\",\"choices\":[{\"finish_reason\":\"$finish\",\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$calls]}}]}"
+}
+
+priv fn b07_test_arguments(command: str, explanation: str, likelihood: str) -> str {
+    let cmd = std.json.encode(command)
+    let why = std.json.encode(explanation)
+    "{\"suggestions\":[{\"command\":$cmd,\"explanation\":$why,\"likelihood\":$likelihood}]}"
+}
+
+priv fn b07_test_decode(arguments: str) -> Result<Vec<Suggestion>,str> {
+    let call = b07_test_call("suggest_commands", std.json.encode(arguments))
+    decode_suggestions(b07_test_reply(call, "tool_calls"), 1)
+}
+
+test "suggestions rank all calls, keep ties stable, and cap count" {
+    let first = "{\"suggestions\":[{\"command\":\"ls\",\"explanation\":\"Список\",\"likelihood\":2},{\"command\":\"ls -l\",\"explanation\":\"Long listing\",\"likelihood\":10}]}"
+    let second = b07_test_arguments("ls -lS", "Sort by size", "10")
+    let a = b07_test_call("suggest_commands", std.json.encode(first))
+    let b = b07_test_call("suggest_commands", std.json.encode(second))
+    let body = b07_test_reply("$a,$b", "stop")
+    let items = decode_suggestions(body, 2).ok().get()?
+    assert items.len() == 2
+    assert items[0].command == "ls -l"
+    assert items[1].command == "ls -lS"
+    let all = decode_suggestions(body, 20).ok().get()?
+    assert all.len() == 3
+    assert all[2].explanation == "Список"
+    assert decode_suggestions(body, 0).is_err()
+}
+
+test "suggestions reject non-completion, empty, plain text, and unfinished replies" {
+    for bad in ["", "ls", "{}", "{\"choices\":[]}", "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ls\"}}]}", "{\"choices\":{}}", "{\"error\":{\"message\":\"fake\"}}"] {
+        assert decode_suggestions(bad, 1).is_err()
+    }
+    let call = b07_test_call("suggest_commands", std.json.encode(b07_test_arguments("ls", "List", "5")))
+    for reason in ["length", "content_filter", "truncated", ""] {
+        assert decode_suggestions(b07_test_reply(call, reason), 1).is_err()
+    }
+    let valid = b07_test_reply(call, "tool_calls")
+    assert decode_suggestions("$valid{}", 1).is_err()
+    assert decode_suggestions(valid[0..valid.len()-1].clone(), 1).is_err()
+}
+
+test "suggestions validate every call and require string arguments on the wire" {
+    let arguments = b07_test_arguments("ls", "List", "10")
+    let good = b07_test_call("suggest_commands", std.json.encode(arguments))
+    let object_argument = b07_test_call("suggest_commands", arguments)
+    let unknown = b07_test_call("other_tool", std.json.encode(arguments))
+    assert decode_suggestions(b07_test_reply(object_argument, "tool_calls"), 1).is_err()
+    assert decode_suggestions(b07_test_reply("$good,$unknown", "tool_calls"), 1).is_err()
+    for bad in ["", "{", "null", "[]", "{}", "{\"suggestions\":[]}", "{\"suggestions\":null}", "{\"suggestions\":[{}]}", "{\"suggestions\":[],\"suggestions\":[]}"] {
+        assert b07_test_decode(bad).is_err()
+    }
+    assert b07_test_decode("$arguments{}").is_err()
+    assert b07_test_decode("{\"suggestions\":[{\"command\":\"ls\",\"command\":\"pwd\",\"explanation\":\"List\",\"likelihood\":1}]}").is_err()
+}
+
+test "suggestions accept only integer scores in range and safe nonblank text" {
+    for bad in ["0", "11", "-1", "5.0", "1e0", "\"5\"", "null", "true", "99999999999999999999999", "01", "+1"] {
+        assert b07_test_decode(b07_test_arguments("ls", "List", bad)).is_err()
+    }
+    assert b07_test_decode(b07_test_arguments("printf '%s' 'okay'", "Print", "1")).is_ok()
+    for bad in ["", "   ", "\u{3000}", "ls\nwhoami", "a\tX", "a\rX", "a\u{0}X", "a\u{1b}X", "a\u{7f}X", "a\u{9b}X", "a\u{2028}X", "a\u{202e}X"] {
+        assert b07_test_decode(b07_test_arguments(bad, "List", "5")).is_err()
+        assert b07_test_decode(b07_test_arguments("ls", bad, "5")).is_err()
+    }
+}
+
+
+test "suggestions reject malformed JSON even when it surrounds a valid command" {
+    let args = b07_test_arguments("ls", "List", "5")
+    let valid = b07_test_reply(b07_test_call("suggest_commands", std.json.encode(args)), "tool_calls")
+    let prefix = valid[0..valid.len()-1].clone()
+    assert decode_suggestions("$prefix,}", 1).is_err()
+    assert decode_suggestions(valid.replace("chat.completion", "chat.completion.chunk"), 1).is_err()
+    assert decode_suggestions(valid.replace("\"choices\":", "\"choices\":[],\"choices\":"), 1).is_err()
+    assert b07_test_decode(args.replace("]}", ",]}")).is_err()
+    assert b07_test_decode(args.replace("\"ls\"", "\"\\ud800\"")).is_err()
+    assert b07_test_decode(args.replace("\"ls\"", "\"\\q\"")).is_err()
+}

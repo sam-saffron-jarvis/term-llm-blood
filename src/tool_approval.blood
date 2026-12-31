@@ -1,0 +1,93 @@
+namespace harness
+
+// This describes the submitted strings, not the matched file contents. Only
+// preview simple, short literal edits, without normalizing or clipping text.
+priv fn tool_approval_edit_row(args: str) -> str fails { std.json.Bad } {
+    if args.len() > 1024 { return "" }
+    let docs = std.json.Cursor.new(args)
+    let .Some(doc) = docs.next_doc()? else { return "" }
+    if !docs.at_end() || doc.kind()? != .Object { return "" }
+    let path: Option<str> = .None
+    let before: Option<str> = .None
+    let after: Option<str> = .None
+    while (doc.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "path" => {
+                if path.is_some() { return "" }
+                path = .Some(field.value.as_str()?)
+            },
+            "old_text" => {
+                if before.is_some() { return "" }
+                before = .Some(field.value.as_str()?)
+            },
+            "new_text" => {
+                if after.is_some() { return "" }
+                after = .Some(field.value.as_str()?)
+            },
+            _ => return "",
+        }
+    }
+    let .Some(file) = path else { return "" }
+    let .Some(old) = before else { return "" }
+    let .Some(replacement) = after else { return "" }
+    if file.is_empty() || old.is_empty() || old == replacement { return "" }
+    if old.len() > 48 || replacement.len() > 48 { return "" }
+    let lower_path = std.text.lower(file)
+    if lower_path.contains(".env") || lower_path.contains("credential") || lower_path.contains("secret") ||
+        lower_path.contains(".ssh/") || lower_path.ends_with(".pem") { return "" }
+    for text in [file, old.clone(), replacement.clone()] {
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b < 0x20 || b > 0x7e { return "" }
+        }
+        if text.contains("<<<elided>>>") || tool_summary_sensitive(text) { return "" }
+    }
+    // Quote rather than trim or flatten; embedded +/- and quotes remain data.
+    let minus = std.json.encode(old)
+    let plus = std.json.encode(replacement)
+    "Edit preview: - $minus  + $plus"
+}
+
+// Overlay nothing unless the complete, independently validated frame and the
+// supplemental row both fit. Keep every original byte in its original order.
+priv fn tool_approval_edit_frame(frame: str, args: str, cols: u64, rows: u64) -> str {
+    if frame.is_empty() { return "" }
+    let change = tool_approval_edit_row(args) catch { _ => return frame.clone() }
+    if change.is_empty() || change.len() > cols { return frame.clone() }
+    let used: u64 = 1
+    for i in 0..frame.len() {
+        if frame.byte(i) == 0x0a { used += 1 }
+    }
+    if used >= rows { return frame.clone() }
+    let at = frame.find("\n") ?? frame.len()
+    if at == frame.len() { return frame.clone() }
+    "${frame[..at]}\n$change${frame[at..]}"
+}
+
+test "Edit preview leaves the full approval unchanged except for one spare row" {
+    let args = "{\"new_text\":\" + \",\"path\":\"note\",\"old_text\":\" - \"}"
+    let base = mcp_confirm("edit_file", args, 80, 4, false)
+    assert !base.is_empty()
+    assert tool_approval_edit_frame(base, args, 80, 5) == "Allow edit_file?\nEdit preview: - \" - \"  + \" + \"\nArguments:\n| $args\ny/n (Esc denies)"
+    assert tool_approval_edit_frame(base, args, 80, 4) == base
+    assert tool_approval_edit_frame(base, args, 20, 5) == base
+    assert tool_approval_edit_frame("", args, 80, 5).is_empty()
+}
+
+test "Edit preview falls back for ambiguous, unsafe or nonliteral arguments" {
+    let base = "Allow edit_file?\nArguments:\n| {}\ny/n (Esc denies)"
+    for args in [
+        r#"{"path":"note","old_text":"a","old_text":"b","new_text":"c"}"#,
+        r#"{"path":"note","old_text":"a\n","new_text":"b"}"#,
+        r#"{"path":"note","old_text":"a\u001b","new_text":"b"}"#,
+        r#"{"path":"note","old_text":"a\u202e","new_text":"b"}"#,
+        r#"{"path":"note","old_text":"a<<<elided>>>b","new_text":"c"}"#,
+        r#"{"path":"note","old_text":"token = fixture","new_text":"b"}"#,
+        r#"{"path":".env.local","old_text":"a","new_text":"b"}"#,
+        r#"{"path":"note","old_text":"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz","new_text":"b"}"#,
+        r#"{"path":"note","old_text":"a","new_text":"b"} {}"#,
+        r#"{"path":"note","old_text":"a","new_text":false}"#,
+    ] {
+        assert tool_approval_edit_frame(base, args, 80, 10) == base
+    }
+}

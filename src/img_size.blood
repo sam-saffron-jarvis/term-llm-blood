@@ -1,0 +1,124 @@
+namespace harness
+
+// Go's strings.TrimSpace uses Unicode White_Space, not ASCII-only trim.
+priv fn img_size_space(c: std.text.Char) -> bool {
+    (c >= 0x09 && c <= 0x0d) || c == 0x20 || c == 0x85 || c == 0xa0 ||
+    c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 ||
+    c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn img_size_trim(raw: str) -> view str {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end {
+        let ch = std.text.decode_char(raw, start)
+        if !img_size_space(ch.c) { break }
+        start += ch.len
+    }
+    while start < end {
+        let prev = raw.floor_char_boundary(end - 1)
+        if !img_size_space(std.text.decode_char(raw, prev).c) { break }
+        end = prev
+    }
+    raw[start..end]
+}
+
+priv fn img_size_component(raw: str) -> i64 {
+    // Go's Atoi allows a leading plus, but not whitespace or separators.
+    let start: u64 = if raw.starts_with("+") { 1 } else { 0 }
+    for at in start..raw.len() {
+        let digit = raw.byte(at)
+        if digit < '0' || digit > '9' { return 0 }
+    }
+    std.num.parse_i64(raw[start..raw.len()]) ?? 0
+}
+
+priv fn img_size_ratio(aspect: str) -> (i64, i64) {
+    let parts = std.text.split_once(aspect, ":") catch {
+        std.NotFound => return (1, 1)
+    }
+    let w = img_size_component(parts.before)
+    let h = img_size_component(parts.after)
+    if w <= 0 || h <= 0 { return (1, 1) }
+    let (short, long) = if w < h { (w, h) } else { (h, w) }
+    if long > short.wrapping_mul(3) { return (1, 1) }
+
+    let a = w
+    let b = h
+    while b != 0 {
+        let remainder = a % b
+        a = b
+        b = remainder
+    }
+    (w / a, h / a)
+}
+
+/// Match Go's ChatGPT size selection, including the flexible size fallback.
+pub fn img_size(size: str, aspect: str) -> str {
+    let size = img_size_trim(size)
+    let aspect = img_size_trim(aspect)
+    if size == "" && aspect == "" { return "auto" }
+
+    let max_edge: i64 = 3840
+    let max_pixels: i64 = 8_294_400
+    let min_pixels: i64 = 655_360
+    let target: i64 = match size {
+        "4K" | "4k" => max_pixels,
+        "2K" | "2k" => 2048 * 2048,
+        _ => 1024 * 1024,
+    }
+    let (w, h) = img_size_ratio(aspect)
+    // The reduced ratio has at least one odd component, so the LCM of
+    // the scales needed for 16-pixel alignment on both axes is always 16.
+    let step: i64 = 16
+    // Preserve Go's signed integer products for extreme aspect components.
+    let ratio_pixels = w.wrapping_mul(h)
+    let scale = if ratio_pixels > 0 {
+        std.f64.sqrt(target.to_f64() / ratio_pixels.to_f64()).to_i64() / step * step
+    } else { 0 }
+    if scale < step { scale = step }
+
+    let width = w.wrapping_mul(scale)
+    let height = h.wrapping_mul(scale)
+    while scale > step && (width > max_edge || height > max_edge || width.wrapping_mul(height) > max_pixels) {
+        scale -= step
+        width = w.wrapping_mul(scale)
+        height = h.wrapping_mul(scale)
+    }
+    while width.wrapping_mul(height) < min_pixels {
+        let next = scale + step
+        let next_width = w.wrapping_mul(next)
+        let next_height = h.wrapping_mul(next)
+        if next_width > max_edge || next_height > max_edge || next_width.wrapping_mul(next_height) > max_pixels { break }
+        scale = next
+        width = next_width
+        height = next_height
+    }
+    if width <= 0 || height <= 0 { return "1024x1024" }
+    "${width}x$height"
+}
+
+test "image size matches Go ChatGPT and GPT Image 2 goldens" {
+    assert img_size("", "") == "auto"
+    assert img_size("\u{a0}", "\u{3000}\x0b") == "auto"
+    assert img_size("1K", "") == "1024x1024"
+    assert img_size("auto", "") == "1024x1024"
+    assert img_size("", "16:9") == "1280x720"
+    assert img_size(" \u{85}2k ", "\u{2003}+032:+018\t") == "2560x1440"
+    assert img_size("2K", "9:16") == "1440x2560"
+    assert img_size("4K", "9:16") == "2160x3840"
+    assert img_size("4K", "4:3") == "3264x2448"
+    assert img_size("4K", "1:1") == "2880x2880"
+}
+
+test "image size matches Go ratio fallbacks and scaling boundaries" {
+    assert img_size("4K", "3:1") == "3840x1280"
+    assert img_size("", "4:1") == "1024x1024"
+    for aspect in ["16: 9", "9:3:1", "-16:9", "0:1", "1_6:9", "9223372036854775808:9"] {
+        assert img_size("2K", aspect) == "2048x2048"
+    }
+    assert img_size("", "43:41") == "1376x1312"
+    // Go keeps the smallest aligned exact ratio even when it exceeds the limits.
+    assert img_size("4K", "1001:1000") == "16016x16000"
+    assert img_size("", "2305843009213693953:2305843009213693955") == "480x1440"
+}

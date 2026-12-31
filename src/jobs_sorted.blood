@@ -1,0 +1,117 @@
+namespace harness
+
+priv struct JobsSortRow {
+    raw: str,
+    dated: u64,
+    second: i64,
+    fraction: str,
+    index: u64,
+}
+
+priv fn jobs_sort_decimal(bytes: [u8], start: u64, end: u64) -> i64 {
+    let n: i64 = 0
+    for i in start..end {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 { return -1 }
+        n = n * 10 + (b.to_i64() - 48)
+    }
+    n
+}
+
+priv fn jobs_sort_month_days(month: i64, leap: bool) -> i64 {
+    match month {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+priv fn jobs_sort_stamp(text: str) -> Option<(i64,str)> {
+    let b = std.bytes.of_str(text)
+    if b.len() < 20 || b[4] != 45u8 || b[7] != 45u8 || b[10] != 84u8 ||
+        b[13] != 58u8 || b[16] != 58u8 { return .None }
+    let year = jobs_sort_decimal(b, 0, 4)
+    let month = jobs_sort_decimal(b, 5, 7)
+    let day = jobs_sort_decimal(b, 8, 10)
+    let hour = jobs_sort_decimal(b, 11, 13)
+    let minute = jobs_sort_decimal(b, 14, 16)
+    let second = jobs_sort_decimal(b, 17, 19)
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if year < 0 || month < 1 || month > 12 || day < 1 || day > jobs_sort_month_days(month, leap) ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return .None }
+
+    let zone: u64 = 19
+    let fraction = ""
+    if b[zone] == 46u8 {
+        zone = zone + 1
+        let start = zone
+        while zone < b.len() && b[zone] >= 48u8 && b[zone] <= 57u8 { zone = zone + 1 }
+        if zone == start || zone == b.len() { return .None }
+        let end = zone
+        while end > start && b[end - 1] == 48u8 { end = end - 1 }
+        fraction = text[start..end].clone()
+    }
+
+    let offset: i64 = 0
+    if b[zone] == 90u8 {
+        if b.len() != zone + 1 { return .None }
+    } else {
+        if b.len() != zone + 6 || (b[zone] != 43u8 && b[zone] != 45u8) || b[zone + 3] != 58u8 {
+            return .None
+        }
+        let h = jobs_sort_decimal(b, zone + 1, zone + 3)
+        let m = jobs_sort_decimal(b, zone + 4, zone + 6)
+        if h < 0 || h > 23 || m < 0 || m > 59 { return .None }
+        offset = h * 3600 + m * 60
+        if b[zone] == 45u8 { offset = -offset }
+    }
+
+    // Count Gregorian days from year zero, then apply the supplied UTC offset.
+    let days = 365 * year + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400 + day - 1
+    let m: i64 = 1
+    while m < month {
+        days = days + jobs_sort_month_days(m, leap)
+        m = m + 1
+    }
+    .Some((days * 86400 + hour * 3600 + minute * 60 + second - offset, fraction))
+}
+
+priv fn jobs_sorted_array(raw: str) -> Result<str,str> fails { std.json.Bad, std.Malformed } {
+    let check = std.json.Cursor.new(raw)
+    if check.kind()? != .Array { return .Err("expected a jobs array") }
+    check.skip_value()?
+    if !check.at_end() { return .Err("invalid jobs array") }
+    let cursor = std.json.Cursor.new(raw)
+    let rows: Vec<JobsSortRow> = []
+    while (cursor.next_elem()?) is .Some(row) {
+        let index = rows.len()
+        let text = std.text.from_utf8_slice(row.raw()?)?
+        if jobs_sort_stamp(jobs_value(row, "created_at")) is .Some((second, fraction)) {
+            rows.push(JobsSortRow { raw: text, dated: 1, second, fraction, index })
+        } else {
+            rows.push(JobsSortRow { raw: text, dated: 0, second: 0, fraction: "", index })
+        }
+    }
+    rows.sort_by { a, b => std.Ord.cmp(b.dated, a.dated).then(std.Ord.cmp(b.second, a.second)).then(std.text.cmp(b.fraction, a.fraction)).then(std.Ord.cmp(a.index, b.index)) }
+    let out = "["
+    for i in 0..rows.len() {
+        if i != 0 { out.push(",") }
+        out.push(rows[i].raw)
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+priv fn jobs_sorted(raw: str) -> Result<str,str> {
+    jobs_sorted_array(raw) catch {
+        std.json.Bad { .. } => .Err("invalid jobs array"),
+        std.Malformed { .. } => .Err("invalid UTF-8 in jobs array"),
+    }
+}
+
+test "jobs sort timestamps by instant while preserving raw rows and ties" {
+    let raw = r#"[{"id":0},{"created_at":"2025-12-31T23:59:59.99Z"},{"n":1e+2, "created_at":"2025-12-31T19:00:00.100-05:00"},{"created_at":"2026-01-01T00:00:00.1Z"},{"created_at":"2026-01-01T00:00:00.11Z"},{"created_at":null}]"#
+    let expected = r#"[{"created_at":"2026-01-01T00:00:00.11Z"},{"n":1e+2, "created_at":"2025-12-31T19:00:00.100-05:00"},{"created_at":"2026-01-01T00:00:00.1Z"},{"created_at":"2025-12-31T23:59:59.99Z"},{"id":0},{"created_at":null}]"#
+    let .Ok(sorted) = jobs_sorted(raw) else { assert false; return }
+    assert sorted == expected
+}

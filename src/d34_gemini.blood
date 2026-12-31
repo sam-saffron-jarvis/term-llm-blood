@@ -1,0 +1,85 @@
+namespace harness
+
+priv fn d34_gemini_decode(catalog: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(catalog)
+    let .Some(root) = docs.next_doc()? else { return .Err(D33_BAD_CATALOG) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(D33_BAD_CATALOG)
+    }
+
+    let ids: Vec<str> = []
+    // A Google page may omit models when it has nothing to return.
+    let .Some(rows) = root.opt_field("models")? else { return .Ok(ids) }
+    if rows.kind()? == .Null { return .Ok(ids) }
+    if rows.kind()? != .Array { return .Err(D33_BAD_CATALOG) }
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0
+    while (rows.next_elem()?) is .Some(row) {
+        if row.kind()? == .Null { continue }
+        if row.kind()? != .Object { return .Err(D33_BAD_CATALOG) }
+        let id = if (row.opt_field("name")?) is .Some(name) {
+            match name.kind()? {
+                .Null => "",
+                .Str => d33_clean_id(name.as_str()?, true),
+                _ => return .Err(D33_BAD_CATALOG),
+            }
+        } else { "" }
+        let .Some(methods) = row.opt_field("supportedGenerationMethods")? else { continue }
+        if methods.kind()? == .Null { continue }
+        if methods.kind()? != .Array { return .Err(D33_BAD_CATALOG) }
+        let generates = false
+        while (methods.next_elem()?) is .Some(method) {
+            if method.kind()? == .Null { continue }
+            if method.kind()? != .Str { return .Err(D33_BAD_CATALOG) }
+            if method.as_str()? == "generateContent" { generates = true }
+        }
+        // Go also removes an optional resource prefix when checking for Lyria.
+        if !generates || id.is_empty() || id.starts_with("lyria-") || id.starts_with("models/lyria-") {
+            continue
+        }
+        if !seen.insert(id.clone()) { continue }
+        bytes += id.len() + 1
+        if bytes > D33_ID_BYTES { return .Err("delegated model catalog has too many ID bytes") }
+        ids.push(id)
+    }
+    .Ok(ids)
+}
+
+priv fn d34_gemini_ids(catalog: str) -> Result<Vec<str>,str> {
+    if catalog.len() > D33_CATALOG_BYTES { return .Err("delegated model catalog is too large") }
+    let (syntax_error, _) = b22_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(D33_BAD_CATALOG) }
+    d34_gemini_decode(catalog) catch { _ => .Err(D33_BAD_CATALOG) }
+}
+
+test "A34 Gemini catalog admits generateContent models in first eligible wire order" {
+    let rows = std.text.join([
+        r#"{"name":"models/gemma-a","supportedGenerationMethods":["countTokens"]}"#,
+        r#"{"name":" models/gemini-z ","supportedGenerationMethods":[null,"countTokens","generateContent"]}"#,
+        r#"{"name":"models/embed","supportedGenerationMethods":["embedContent"]}"#,
+        r#"{"name":"models/lyria-3.5","supportedGenerationMethods":["generateContent"]}"#,
+        r#"{"name":"models/models/lyria-fixture","supportedGenerationMethods":["generateContent"]}"#,
+        r#"{"name":"models/","supportedGenerationMethods":["generateContent"]}"#,
+        r#"{"name":"models/Bad-ID","supportedGenerationMethods":["GenerateContent"]}"#,
+        r#"{"name":"models/invalid id","supportedGenerationMethods":["generateContent"]}"#,
+        r#"{"name":"models/unknown"}"#,
+        r#"{"name":"models/gemma-a","supportedGenerationMethods":["generate\u0043ontent"]}"#,
+        r#"{"name":"gemini-z","supportedGenerationMethods":["generateContent"]}"#,
+    ], ",")
+    let ids = d34_gemini_ids("{\"models\":[$rows],\"nextPageToken\":\"opaque+token=\"}").value()?
+    assert ids.len() == 2 && ids[0] == "gemini-z" && ids[1] == "gemma-a"
+}
+
+test "A34 Gemini catalog distinguishes empty pages from malformed data" {
+    for empty in [r#"{"nextPageToken":"continue"}"#, r#"{"models":null}"#, r#"{"models":[null,{"name":null}]}"#] {
+        assert d34_gemini_ids(empty).value()?.is_empty()
+    }
+    for bad in ["[]", "null", "{} {}", r#"{"models":[1,]}"#, r#"{"models":{}}"#,
+                r#"{"models":[{"name":1}]}"#,
+                r#"{"models":[{"supportedGenerationMethods":"generateContent"}]}"#,
+                r#"{"models":[{"name":"ok","supportedGenerationMethods":["generateContent",1]}]}"#,
+                r#"{"models":[{"name":"ok","extra":{"x":1,"\u0078":2}}]}"#,
+                r#"{"models":[],"m\u006fdels":[]}"#] {
+        assert d34_gemini_ids(bad).error()? == D33_BAD_CATALOG
+    }
+}

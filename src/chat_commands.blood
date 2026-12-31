@@ -1,0 +1,201 @@
+namespace harness
+
+priv fn chat_command_word(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() {
+        let scalar = std.text.decode_char(text, at)
+        if std.text.is_whitespace(scalar.c) { break }
+        at += scalar.len
+    }
+    at
+}
+
+priv fn chat_command_label(text: str) -> str {
+    ask_clean(text).replace("\n", " ").replace("\t", " ").replace("\u{2028}", " ").replace("\u{2029}", " ")
+}
+
+// Extract the selector without interpreting it; route selection handles validation.
+priv fn chat_model_argument(line: str) -> str {
+    let text = std.text.trim(line)
+    let at = chat_command_word(text)
+    if std.text.lower(text[..at]) != "/model" { return "" }
+    std.text.trim(text[at..text.len()]).clone()
+}
+
+priv fn chat_command_provider(name: str) -> str {
+    let selected = std.text.trim(name)
+    let at = selected.find(":") ?? selected.len()
+    selected[..at].clone()
+}
+
+priv fn chat_command_user_valid(name: str) -> bool {
+    if name.len() > 256 { return false }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < name.len() {
+        let scalar = std.text.decode_char(name, at)
+        if scalar.c < 0x20 || (scalar.c >= 0x7f && scalar.c <= 0x9f) { return false }
+        count += 1
+        if count > 128 { return false }
+        at += scalar.len
+    }
+    true
+}
+
+priv fn chat_command_stats(s: ChatState) -> str {
+    let input: u64 = 0
+    let output: u64 = 0
+    for message in s.history {
+        input += message.input
+        output += message.output
+    }
+    let count = s.history.len()
+    "$count messages · $input input tokens · $output output tokens"
+}
+
+priv fn chat_command(mut s: ChatState, line: str) -> str {
+    let text = std.text.trim(line)
+    if text.starts_with("!") { return "unknown" }
+    if !text.starts_with("/") { return "send" }
+    let at = chat_command_word(text)
+    let command = std.text.lower(text[0..at])
+    let args = std.text.trim(text[at..text.len()])
+    match command {
+        "/quit" | "/exit" => return "quit",
+        "/clear" | "/new" => {
+            s.code_trace = ""
+            s.tool_rows.clear()
+            s.skipped_tools = 0
+            s.session_id = ""
+            s.session_provider_changed = false
+            s.session_tools.clear()
+            s.history.clear()
+            s.cached_lines.clear()
+            s.cached_cols = 0
+            s.edit = ChatEdit {}
+            s.scroll = 0
+            s.max_scroll = 0
+            s.help = false
+            s.previous = ""
+            s.attached = ""
+            s.partial = ""
+            s.start = 0
+            s.activity = 0
+            s.quit_at = 0
+            s.notice = ""
+        },
+        "/help" => s.help = true,
+        "/stats" => s.notice = chat_command_stats(s),
+        "/system" => {
+            if args.is_empty() {
+                let current = chat_command_label(s.system)
+                s.notice = if current.is_empty() { "No system prompt set." } else { "System prompt: $current" }
+            } else {
+                s.system = args.clone()
+                s.notice = "System prompt updated."
+            }
+        },
+        "/model" => {
+            if !args.is_empty() { return "model" }
+            let provider = chat_command_provider(s.provider)
+            let current = chat_command_label(s.model)
+            s.notice = "Current model: ${provider}:$current"
+        },
+        "/thinking" => {
+            if args.is_empty() {
+                s.thinking = !s.thinking
+                s.notice = if s.thinking { "Thinking display on." } else { "Thinking display off." }
+            } else {
+                s.notice = "Usage: /thinking"
+            }
+        },
+        "/user" => {
+            if args.is_empty() {
+                let name = chat_command_label(s.user)
+                s.notice = if name.is_empty() { "New turns are unattributed." } else { "Current user: $name" }
+            } else if args == "off" {
+                s.user = ""
+                s.notice = "New turns are unattributed."
+            } else if chat_command_user_valid(args) {
+                s.user = args.clone()
+                let name = chat_command_label(args)
+                s.notice = "New turns attributed to $name."
+            } else {
+                s.notice = "User name must contain no controls and fit within 256 bytes and 128 characters."
+            }
+        },
+        _ => return "unknown",
+    }
+    "handled"
+}
+
+test "chat commands distinguish local control from ordinary prompts" {
+    let s = ChatState { model: "fixture", notice: "unchanged" }
+    assert chat_command(mut s, "hello /quit") == "send"
+    assert chat_command(mut s, "  /QUIT  ") == "quit"
+    assert chat_command(mut s, "/exit") == "quit"
+    for line in [" /bogus", " /file a.txt", "/export", "/copy", "\t!echo unsafe", "/"] {
+        assert chat_command(mut s, line) == "unknown"
+    }
+    assert s.notice == "unchanged"
+}
+
+test "chat commands manage preferences" {
+    let s = ChatState { model: "fixture" }
+    assert chat_command(mut s, "/model") == "handled" && s.notice == "Current model: ollama:fixture"
+    assert chat_command(mut s, "/system first  line\nsecond") == "handled" && s.system == "first  line\nsecond"
+    assert chat_command(mut s, "/system") == "handled" && s.notice == "System prompt: first  line second"
+    assert chat_command(mut s, "/thinking") == "handled" && s.thinking
+    assert chat_command(mut s, "/thinking") == "handled" && !s.thinking
+    assert chat_command(mut s, "/user Ada Lovelace") == "handled" && s.user == "Ada Lovelace"
+    assert chat_command(mut s, "/user Bad\tName") == "handled" && s.user == "Ada Lovelace"
+    assert chat_command(mut s, "/user") == "handled" && s.notice == "Current user: Ada Lovelace"
+    assert chat_command(mut s, "/user off") == "handled" && s.user.is_empty()
+}
+
+test "chat model command extracts selectors without changing the current route" {
+    let s = ChatState { provider: "chatgpt", model: "gpt-6.2-sol-medium", context_limit: 4000 }
+    assert chat_command(mut s, " \t/MODEL\t ") == "handled"
+    assert s.notice == "Current model: chatgpt:gpt-6.2-sol-medium"
+    for line in ["", "hello /model ollama:new", "/models ollama:new", "/model \t"] {
+        assert chat_model_argument(line).is_empty()
+    }
+    for selector in ["ollama:new:tag", "chatgpt:gpt-6.2-sol-high", "gpt-6.2-sol", "chatgpt:",
+        "chatgpt: bad", "chatgpt:has space", "chatgpt:bad\u{7}model"] {
+        let line = " \t/MoDeL\t$selector \t"
+        assert chat_model_argument(line) == selector
+        assert chat_command(mut s, line) == "model"
+        assert s.provider == "chatgpt" && s.model == "gpt-6.2-sol-medium" && s.context_limit == 4000
+        assert s.notice == "Current model: chatgpt:gpt-6.2-sol-medium"
+    }
+}
+
+test "chat stats report usage and fresh commands preserve preferences" {
+    for command in ["/clear", "/new"] {
+        let s = ChatState { model: "fixture", system: "instruction", user: "Ada", thinking: true,
+            color: false, spin: false, timeout: 20, scroll: 2, max_scroll: 3, attached: "attachment",
+            session_db: "history.db", session_id: "saved-session", session_tools: ["read_file"],
+            history: [ChatMsg { role: "user", text: "hi" },
+                ChatMsg { role: "assistant", text: "hello", input: 4, output: 6 }] }
+        assert chat_command(mut s, "/stats") == "handled"
+        assert s.notice == "2 messages · 4 input tokens · 6 output tokens"
+        assert chat_command(mut s, "/help") == "handled" && s.help
+        assert s.session_id == "saved-session" && s.session_tools.len() == 1
+        assert chat_command(mut s, command) == "handled"
+        assert s.history.is_empty() && s.scroll == 0 && s.max_scroll == 0 && !s.help && s.attached.is_empty()
+        assert s.session_id.is_empty() && s.session_tools.is_empty()
+        assert s.session_db == "history.db"
+        assert s.model == "fixture" && s.system == "instruction" && s.user == "Ada" && s.thinking
+        assert !s.color && !s.spin && s.timeout == 20
+    }
+}
+
+
+test "new and model command dispatch preserve the selected built-in policy" {
+    let s = ChatState { model: "foo:1", builtin_key: "developer", builtin_models: ["ollama:foo:1", "ollama:foo:2"] }
+    assert chat_command(mut s, "/new") == "handled"
+    assert chat_command(mut s, "/model ollama:foo:3") == "model"
+    assert s.model == "foo:1" && s.notice.is_empty()
+    assert s.builtin_key == "developer" && s.builtin_models.len() == 2
+    assert s.builtin_models[0] == "ollama:foo:1" && s.builtin_models[1] == "ollama:foo:2"
+}

@@ -1,0 +1,78 @@
+namespace harness
+
+// Select the backend by name, even if its model or configured type is invalid.
+// A bad ChatGPT selection must reach gpt_select's error, not the Ollama path.
+priv fn gpt_selected(cfg: CliConfig, provider: str) -> bool {
+    let selected = if provider.is_empty() { cfg.provider } else { provider }
+    selected == "chatgpt" || selected.starts_with("chatgpt:")
+}
+
+priv fn gpt_select(cfg: CliConfig, provider: str, model: str) -> Result<str, str> {
+    if !gpt_selected(cfg, provider) {
+        return .Err("unsupported ChatGPT provider selector")
+    }
+    if !cfg.gpt_type.is_empty() && cfg.gpt_type != "chatgpt" {
+        return .Err("providers.chatgpt.type must be chatgpt")
+    }
+    let selected = if provider.is_empty() { cfg.provider } else { provider }
+    let value = if !model.is_empty() {
+        model.clone()
+    } else if selected.starts_with("chatgpt:") {
+        selected["chatgpt:".len()..].clone()
+    } else if !cfg.gpt_model.is_empty() {
+        cfg.gpt_model.clone()
+    } else {
+        // config.DefaultProviderModel("chatgpt") in Go.
+        "gpt-6.1-sol-medium".clone()
+    }
+    // The wire adapter owns effort parsing. Validate the entire ID while
+    // keeping it byte-for-byte intact, including any reasoning suffix.
+    if value.is_empty() || value.len() > 256 {
+        return .Err("invalid ChatGPT model identifier")
+    }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alnum && (i == 0 || (c != '-' && c != '.' && c != '_')) {
+            return .Err("invalid ChatGPT model identifier")
+        }
+    }
+    .Ok(value)
+}
+
+test "ChatGPT selector uses the effective provider without falling back" {
+    let cfg = CliConfig { provider: "chatgpt:gpt-6.2-sol-medium" }
+    assert gpt_selected(cfg, "")
+    assert gpt_selected(cfg, "chatgpt")
+    assert gpt_selected(cfg, "chatgpt:")
+    assert !gpt_selected(cfg, "ollama:chatgpt")
+    assert !gpt_selected(cfg, "chatgpt-other:gpt-6")
+    assert !gpt_selected(CliConfig {}, "")
+    assert gpt_select(cfg, "ollama", "gpt-6").is_err()
+    let wrong = CliConfig { provider: "chatgpt", gpt_type: "synthetic_private_value" }
+    assert gpt_selected(wrong, "")
+    assert gpt_select(wrong, "", "gpt-6").error()? == "providers.chatgpt.type must be chatgpt"
+}
+
+test "ChatGPT model precedence preserves the exact effort suffix" {
+    let cfg = CliConfig { provider: "chatgpt:gpt-6.2-sol-medium", gpt_model: "gpt-6.1-sol-low", gpt_type: "chatgpt" }
+    assert gpt_select(cfg, "", "").value()? == "gpt-6.2-sol-medium"
+    assert gpt_select(cfg, "chatgpt:gpt-6.3-sol-xhigh", "").value()? == "gpt-6.3-sol-xhigh"
+    assert gpt_select(cfg, "chatgpt:gpt-6.3-sol-xhigh", "GPT-6.2-sol-high").value()? == "GPT-6.2-sol-high"
+    assert gpt_select(cfg, "chatgpt", "").value()? == "gpt-6.1-sol-low"
+    assert gpt_select(CliConfig { model: "ollama-only" }, "chatgpt", "").value()? == "gpt-6.1-sol-medium"
+}
+
+test "ChatGPT rejects unsafe winning models without echoing them" {
+    let cfg = CliConfig { provider: "chatgpt", gpt_model: "gpt-safe" }
+    for bad in ["synthetic private", "gpt-next\n", "gpt\u{0}next", "gpt/next", "gpt:next", "gpt?next", "gpt雪", "-next", ".."] {
+        assert gpt_select(cfg, "", bad).error()? == "invalid ChatGPT model identifier"
+        assert gpt_select(cfg, "chatgpt:$bad", "").error()? == "invalid ChatGPT model identifier"
+    }
+    let longest = std.text.repeat("a", 256)
+    assert gpt_select(cfg, "", longest).value()? == longest
+    assert gpt_select(cfg, "", "${longest}a").is_err()
+    assert gpt_select(cfg, "chatgpt:", "").is_err()
+    assert gpt_select(CliConfig { provider: "chatgpt", gpt_model: "bad/model" }, "", "").is_err()
+    assert gpt_select(CliConfig { provider: "chatgpt", gpt_model: "bad/model" }, "", "gpt-safe").value()? == "gpt-safe"
+}

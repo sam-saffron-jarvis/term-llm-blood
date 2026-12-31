@@ -1,0 +1,59 @@
+namespace harness
+
+priv fn ocm_test_tool_body(extra: str) -> str {
+    let schema = r#"{"type":"object","\u0024defs":{"limit":{"type":"integer","maximum":9007199254740993}},"properties":{"value":{"\u0024ref":"\u0023/\u0024defs/limit"},"weight":{"default":1.2300e+02}}}"#
+    "{\"model\":\"qwen4-max\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"description\":\"find 雪\",\"parameters\":$schema,\"strict\":true}}]$extra}"
+}
+
+test "ocm_wire preserves tool schema dollar references and exact numbers" {
+    let .Some(target) = oc_resolve("qwen4-max", "messages") else { assert false; return }
+    let .Ok(wire) = ocm_wire(ocm_test_tool_body(""), target) else { assert false; return }
+    let tool = std.json.Cursor.new(wire).field("tools")?.index(0)?
+    assert tool.field("name")?.as_str()? == "lookup"
+    assert tool.field("description")?.as_str()? == "find 雪"
+    for key in ["type", "function", "parameters", "strict"] {
+        assert tool.opt_field(key)?.is_none()
+    }
+    let schema = tool.field("input_schema")?
+    assert schema.field("type")?.as_str()? == "object"
+    let max = schema.field("$$defs")?.field("limit")?.field("maximum")?
+    let props = schema.field("properties")?
+    assert props.field("value")?.field("$$ref")?.as_str()? == "#/$$defs/limit"
+    let weight = props.field("weight")?.field("default")?
+    assert max.kind()? == .Number && std.text.from_utf8_slice(max.raw()?)? == "9007199254740993"
+    assert weight.kind()? == .Number && std.text.from_utf8_slice(weight.raw()?)? == "1.2300e+02"
+}
+
+test "ocm_wire translates default and explicit auto parallel choices" {
+    let .Some(target) = oc_resolve("qwen4-max", "messages") else { assert false; return }
+    for (extra, disabled) in [("", true),
+                              (r#", "tool_choice":"auto","parallel_tool_calls":false"#, true),
+                              (r#", "tool_choice":"auto","parallel_tool_calls":true"#, false)] {
+        let .Ok(wire) = ocm_wire(ocm_test_tool_body(extra), target.clone()) else { assert false; return }
+        let out = std.json.Cursor.new(wire)
+        let choice = out.field("tool_choice")?
+        assert choice.field("type")?.as_str()? == "auto"
+        assert choice.field("disable_parallel_tool_use")?.as_bool()? == disabled
+        assert out.opt_field("parallel_tool_calls")?.is_none()
+    }
+}
+
+test "ocm_wire translates named required and none choices without an auto parallel flag" {
+    let .Some(target) = oc_resolve("qwen4-max", "messages") else { assert false; return }
+    let named = r#"{"type":"function","function":{"name":"l\u006fokup"}}"#
+    for (raw, kind) in [(named, "tool"), ("\"required\"", "any"), ("\"none\"", "none")] {
+        let extra = ",\"tool_choice\":$raw,\"parallel_tool_calls\":false"
+        let .Ok(wire) = ocm_wire(ocm_test_tool_body(extra), target.clone()) else { assert false; return }
+        let choice = std.json.Cursor.new(wire).field("tool_choice")?
+        assert choice.field("type")?.as_str()? == kind
+        assert choice.opt_field("disable_parallel_tool_use")?.is_none()
+        if kind == "tool" {
+            assert choice.field("name")?.as_str()? == "lookup"
+            assert choice.opt_field("function")?.is_none()
+        } else {
+            assert choice.opt_field("name")?.is_none()
+        }
+    }
+    let invalid = ocm_test_tool_body(r#", "tool_choice":{"type":"function","function":{}}"#)
+    assert ocm_wire(invalid, target).is_err()
+}

@@ -1,0 +1,151 @@
+namespace harness
+
+priv const SKILL_SEARCH_QUERY_BYTES: u64 = 256
+priv const SKILL_SEARCH_LIMIT: u64 = 10
+priv const SKILL_SEARCH_INVALID: str = "search_skills expects a JSON object with exactly one string field, query"
+priv const SKILL_SEARCH_DEFS: str = r#"[{"type":"function","function":{"name":"search_skills","description":"Search for skills by keyword. Returns matching skill names and descriptions.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Search query — matches against skill names and descriptions"}},"required":["query"],"additionalProperties":false}}}]"#
+
+// skill_setup applies the configured model-invocation policy to this snapshot.
+// Do not use user_invocable as a substitute for model_invocable.
+priv fn skill_search_eligible(doc: SkillDoc) -> bool {
+    doc.model_invocable && doc.unsupported.is_empty() && !doc.name.is_empty()
+}
+
+pub fn skill_search_defs(run: SkillRun) -> str {
+    if !run.enabled || !run.discover { return "" }
+    for doc in run.catalog {
+        if skill_search_eligible(doc) { return SKILL_SEARCH_DEFS }
+    }
+    ""
+}
+
+priv fn skill_search_query(raw: str) -> Result<str,str> fails { std.json.Bad, B09ChatEncodeError } {
+    let (syntax_error, _) = b22_json_error(raw)
+    if !syntax_error.is_empty() || b09_check_fragment(raw)? != .Object { return .Err(SKILL_SEARCH_INVALID) }
+    let fields = std.json.Cursor.new(raw)
+    let .Some(field) = fields.next_field()? else { return .Err(SKILL_SEARCH_INVALID) }
+    if field.key_str()? != "query" || field.value.kind()? != .Str {
+        return .Err(SKILL_SEARCH_INVALID)
+    }
+    let query = field.value.as_str()?
+    if (fields.next_field()?) is .Some(_) { return .Err(SKILL_SEARCH_INVALID) }
+    if query.len() > SKILL_SEARCH_QUERY_BYTES { return .Err("search_skills query exceeds 256 bytes") }
+    let trimmed = b22_go_trim(query)
+    if trimmed.is_empty() { return .Err("search_skills query must not be empty") }
+    .Ok(trimmed)
+}
+
+priv fn skill_search_terms(lower: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let start: u64 = 0
+    for (at, ch) in lower.char_indices() {
+        if std.text.is_whitespace(ch) {
+            if start < at { terms.push(lower[start..at].clone()) }
+            start = at + std.text.decode_char(lower, at).len
+        }
+    }
+    if start < lower.len() { terms.push(lower[start..].clone()) }
+    terms
+}
+
+priv fn skill_search_score(doc: SkillDoc, terms: [str]) -> u64 {
+    if !skill_search_eligible(doc) { return 0 }
+    let name = std.text.lower(doc.name)
+    let description = std.text.lower(doc.description)
+    let score: u64 = 0
+    for term in terms {
+        if name == term { score += 100 }
+        else if name.contains(term) { score += 50 }
+        if description.contains(term) { score += 25 }
+    }
+    score
+}
+
+// Keep only a bounded rendering, without truncating UTF-8 or emitting controls.
+priv fn skill_search_display(text: str, limit: u64) -> str {
+    let out = ""
+    for (at, ch) in text.char_indices() {
+        let end = at + std.text.decode_char(text, at).len
+        if end > limit { break }
+        let scalar = text[at..end]
+        if std.text.is_whitespace(ch) { out.push(" ") }
+        else if safe_suggestion_text(scalar) { out.push(scalar) }
+    }
+    out
+}
+
+priv fn skill_search_name_before(a: str, b: str) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) }
+    }
+    a.len() < b.len()
+}
+
+pub fn skill_search(run: SkillRun, args_json: str) -> Result<str,str> {
+    if skill_search_defs(run).is_empty() { return .Err("search_skills is not available") }
+    // Leave room for JSON escapes, but bound parser work before decoding.
+    if args_json.len() > 2048 { return .Err("search_skills arguments exceed 2048 bytes") }
+    let query = (skill_search_query(args_json) catch {
+        _ => .Err(SKILL_SEARCH_INVALID),
+    })?
+    let terms = skill_search_terms(std.text.lower(query))
+    let scores: Vec<u64> = []
+    for doc in run.catalog { scores.push(skill_search_score(doc, terms.view_of())) }
+
+    let rows = ""
+    let count: u64 = 0
+    // At most ten scans of the bounded scored catalog; ties use Go's name order.
+    for _ in 0..SKILL_SEARCH_LIMIT {
+        let best = scores.len()
+        for i in 0..scores.len() {
+            if scores[i] == 0 { continue }
+            if best == scores.len() || scores[i] > scores[best] ||
+                (scores[i] == scores[best] && skill_search_name_before(run.catalog[i].name, run.catalog[best].name)) {
+                best = i
+            }
+        }
+        if best == scores.len() { break }
+        let doc = run.catalog[best]
+        let name = skill_search_display(doc.name, 64)
+        let desc = skill_search_display(doc.description, 512)
+        // Source must be a label, never a registry path.
+        let source = match doc.source {
+            "local" | "project" => "local",
+            "user" => "user",
+            _ => "unknown",
+        }
+        rows.push("- **$name** — $desc (source: $source)\n")
+        scores[best] = 0
+        count += 1
+    }
+    let display = skill_search_display(query, SKILL_SEARCH_QUERY_BYTES)
+    if count == 0 { return .Ok("No skills found matching: $display") }
+    .Ok("Found $count skill(s) matching \"$display\":\n\n$rows")
+}
+
+test "skill discovery ranks matches without exposing hidden metadata or bodies" {
+    let run = SkillRun { enabled: true, discover: true, catalog: [
+        SkillDoc { name: "zebra", description: "HIKing tips", source: "local" },
+        SkillDoc { name: "trail", description: "Hiking tips", source: "user" },
+        SkillDoc { name: "hiking", description: "A guide", source: "user", body: "Private instructions" },
+        SkillDoc { name: "hidden", description: "Hiking", model_invocable: false },
+        SkillDoc { name: "unsupported", description: "Hiking", unsupported: "explicit requirement" },
+    ] }
+    assert !skill_search_defs(run).is_empty()
+    let .Ok(reply) = skill_search(run, r#"{"query":"HIKING"}"#) else { assert false; return }
+    assert reply == "Found 3 skill(s) matching \"HIKING\":\n\n- **hiking** — A guide (source: user)\n- **trail** — Hiking tips (source: user)\n- **zebra** — HIKing tips (source: local)\n"
+}
+
+test "skill discovery rejects invalid queries and fabricated disabled calls" {
+    let run = SkillRun { enabled: true, discover: true, catalog: [SkillDoc { name: "hiking" }] }
+    let disabled = SkillRun { enabled: true, catalog: [SkillDoc { name: "hiking" }] }
+    assert skill_search_defs(disabled).is_empty()
+    assert skill_search(disabled, r#"{"query":"hiking"}"#).is_err()
+    for args in ["", "{}", "[]", r#"{"query":null}"#, r#"{"query":" \t "}"#,
+                 r#"{"query":"hiking","extra":false}"#, r#"{"query":"hiking","query":"other"}"#,
+                 r#"{"query":"hiking",}"#] {
+        assert skill_search(run, args).is_err()
+    }
+    let overlong = std.text.repeat("a", SKILL_SEARCH_QUERY_BYTES + 1)
+    assert skill_search(run, "{\"query\":\"$overlong\"}").is_err()
+}

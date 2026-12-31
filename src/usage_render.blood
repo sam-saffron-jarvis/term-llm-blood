@@ -1,0 +1,265 @@
+namespace harness
+
+priv fn usage_json_tokens(mut out: str, count: UsageCount) {
+    out.push("\"inputTokens\":${count.input},\"outputTokens\":${count.output}")
+    out.push(",\"cacheWriteTokens\":${count.cache_write},\"cacheReadTokens\":${count.cache_read}")
+}
+
+priv fn usage_json_summary(mut out: str, count: UsageCount, models: Vec<str>) {
+    usage_json_tokens(mut out, count)
+    // The aggregator checks this composite sum as well as each counter.
+    let tokens = count.input + count.output + count.cache_write + count.cache_read
+    out.push(",\"reasoningTokens\":0,\"totalTokens\":$tokens,\"totalCost\":")
+    std.text.push_f64_shortest(mut out, count.cost)
+    out.push(",\"modelsUsed\":")
+    if models.is_empty() {
+        out.push("null")
+    } else {
+        out.push("[")
+        for i in 0..models.len() {
+            if i > 0 { out.push(",") }
+            out.push(std.json.encode(models[i]))
+        }
+        out.push("]")
+    }
+}
+
+pub fn usage_json(report: UsageReport) -> str {
+    if report.daily.is_empty() { return "{\"daily\":[],\"totals\":{}}\n" }
+    let out = "{\"daily\":["
+    for i in 0..report.daily.len() {
+        let day = report.daily[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"date\":")
+        out.push(std.json.encode(day.date))
+        out.push(",")
+        usage_json_summary(mut out, day.count, day.models_used)
+        out.push(",\"breakdown\":[")
+        for j in 0..day.breakdown.len() {
+            let part = day.breakdown[j]
+            if j > 0 { out.push(",") }
+            out.push("{\"model\":")
+            out.push(std.json.encode(part.model))
+            out.push(",")
+            usage_json_tokens(mut out, part.count)
+            out.push(",\"cost\":")
+            std.text.push_f64_shortest(mut out, part.count.cost)
+            out.push("}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"totals\":{")
+    usage_json_summary(mut out, report.totals, report.models_used)
+    out.push("}}\n")
+    out
+}
+
+priv fn usage_display_tokens(n: i64) -> str {
+    if n < 1000 { return "$n" }
+    let units = ["k", "M", "B", "T", "P", "E"]
+    let unit: u64 = 0
+    let divisor: i64 = 1000
+    while unit < 5 && n / divisor >= 1000 {
+        unit += 1
+        divisor *= 1000
+    }
+    let step = divisor / 100
+    let hundredths = n / step
+    if n % step >= step / 2 { hundredths += 1 }
+    if hundredths == 100000 && unit < 5 { return "1${units[unit + 1]}" }
+    let whole = hundredths / 100
+    let fraction = hundredths % 100
+    let suffix = units[unit]
+    if fraction == 0 { return "$whole$suffix" }
+    if fraction % 10 == 0 { return "$whole.${fraction / 10}$suffix" }
+    if fraction < 10 { return "$whole.0$fraction$suffix" }
+    "$whole.$fraction$suffix"
+}
+
+// Large finite costs are already whole dollars. Rescale to an exact integer
+// and restore its binary exponent in base 1e9 without overflowing a counter.
+priv fn usage_huge_dollars(cost: f64) -> str {
+    let mantissa = cost
+    let shifts: u64 = 0
+    while mantissa >= 9007199254740992.0 {
+        mantissa /= 2.0
+        shifts += 1
+    }
+    let value = mantissa.to_i64()
+    let base: i64 = 1000000000
+    let digits: Vec<i64> = [value % base, value / base]
+    while shifts > 0 {
+        let batch = if shifts >= 29 { 29 } else { shifts }
+        let factor = (1u64 << batch).to_i64()
+        let carry: i64 = 0
+        for i in 0..digits.len() {
+            let next = digits[i] * factor + carry
+            digits[i] = next % base
+            carry = next / base
+        }
+        if carry > 0 { digits.push(carry) }
+        shifts -= batch
+    }
+    let i = digits.len() - 1
+    let out = "${digits[i]}"
+    while i > 0 {
+        i -= 1
+        let chunk = "${digits[i]}"
+        out.push(std.text.repeat("0", 9 - chunk.len()))
+        out.push(chunk)
+    }
+    out
+}
+
+priv fn usage_display_money(cost: f64) -> str {
+    let out = "$$"
+    if cost >= 9223372036854775808.0 {
+        out.push(usage_huge_dollars(cost))
+        out.push(".00")
+        return out
+    }
+    let whole = cost.to_i64()
+    let cents: i64 = 0
+    let fraction = cost - whole.to_f64()
+    if fraction >= 0.005 {
+        // Work from the exact binary fraction, not a rounded cost * 100.
+        // This preserves Go's ties-to-even USD formatting (e.g. 0.125).
+        let denominator: i64 = 9007199254740992
+        while fraction < 0.5 {
+            fraction *= 2.0
+            denominator *= 2
+        }
+        let numerator = (fraction * 9007199254740992.0).to_i64() * 100
+        cents = numerator / denominator
+        let tail = numerator % denominator
+        if tail * 2 > denominator || (tail * 2 == denominator && cents % 2 != 0) { cents += 1 }
+    }
+    if cents == 100 {
+        whole += 1
+        cents = 0
+    }
+    out.push("$whole.")
+    if cents < 10 { out.push("0") }
+    out.push("$cents")
+    out
+}
+
+priv fn usage_display_model(model: str) -> str {
+    let label = model.clone()
+    if label.starts_with("anthropic/") { label = label[10..].clone() }
+    if label.starts_with("openai/") { label = label[7..].clone() }
+    if label.starts_with("google/") { label = label[7..].clone() }
+    if label.starts_with("claude-") {
+        let dash = label.rfind("-") ?? 0
+        if dash > 6 && label.len() - dash == 9 { label = label[..dash].clone() }
+    }
+    if label.starts_with("gemini-") && label.ends_with("-preview") {
+        label = label[..label.len() - 8].clone()
+    }
+    let out = "  "
+    let length: u64 = 0
+    let cells: u64 = 0
+    for c in label.chars() {
+        let hidden = c < 0x20 || (c >= 0x7f && c <= 0x9f) || chat_key_hidden(c)
+        let width = if hidden { 1 } else { std.text.char_width(c) }
+        if length == 32 || cells + width > 32 {
+            out.push("…")
+            break
+        }
+        if hidden { out.push("?") } else { out.push_char(c) }
+        cells += width
+        length += 1
+    }
+    if length == 0 { out.push("unknown") }
+    out
+}
+
+priv fn usage_table_cell(mut out: str, text: str, width: u64, right: bool) {
+    let cells: u64 = 0
+    for c in text.chars() { cells += std.text.char_width(c) }
+    let pad = if width > cells { std.text.repeat(" ", width - cells) } else { "" }
+    if right { out.push(pad) }
+    out.push(text)
+    if !right { out.push(pad) }
+    out.push("  ")
+}
+
+priv fn usage_table_row(mut out: str, label: str, count: UsageCount) {
+    usage_table_cell(mut out, label, 37, false)
+    usage_table_cell(mut out, usage_display_tokens(count.input), 5, true)
+    usage_table_cell(mut out, usage_display_tokens(count.output), 6, true)
+    usage_table_cell(mut out, usage_display_tokens(count.cache_write), 11, true)
+    usage_table_cell(mut out, usage_display_tokens(count.cache_read), 10, true)
+    out.push(usage_display_money(count.cost))
+    out.push("\n")
+}
+
+pub fn usage_table(report: UsageReport, range: UsageRange) -> str {
+    if report.daily.is_empty() { return "No usage data found for the specified date range.\n" }
+    let out = "Usage from ${range.first_day} to ${range.last_day}\n\n"
+    usage_table_cell(mut out, "Date", 37, false)
+    usage_table_cell(mut out, "Input", 5, true)
+    usage_table_cell(mut out, "Output", 6, true)
+    usage_table_cell(mut out, "Cache Write", 11, true)
+    usage_table_cell(mut out, "Cache Read", 10, true)
+    out.push("Cost\n")
+    let separator = std.text.repeat("─", 83)
+    out.push("$separator\n")
+    for day in report.daily {
+        usage_table_row(mut out, day.date, day.count)
+        for part in day.breakdown {
+            usage_table_row(mut out, usage_display_model(part.model), part.count)
+        }
+    }
+    out.push("$separator\n")
+    usage_table_row(mut out, "term-llm", report.totals)
+    usage_table_row(mut out, "Total", report.totals)
+    out
+}
+
+pub fn usage_help() -> str {
+    let text = """
+        Show recorded token usage and costs from local term-llm logs.
+
+        Usage:
+          term-llm usage -p term-llm [flags]
+
+        Flags:
+          -p, --provider string                Select the local source (required: term-llm)
+              --since string                   Start date (YYYYMMDD, inclusive)
+              --until string                   End date (YYYYMMDD, inclusive)
+              --json[=true|false]               Output as JSON
+              --breakdown[=true|false]          Show per-model breakdown (always on for term-llm)
+              --include-external[=true|false]   Include externally tracked term-llm rows (off by default)
+          -h, --help[=true|false]               Show help
+
+        Reads logs under $$XDG_DATA_HOME/term-llm/usage, or under
+        $$HOME/.local/share/term-llm/usage when XDG_DATA_HOME is unset or empty.
+        The default range is the last seven local calendar days including today;
+        explicit dates use UTC. Only positive recorded costs are summed;
+        unrecorded costs are not estimated. The provider flag selects the log
+        source, not a model filter. Live usage and limits are unavailable.
+
+        Examples:
+          term-llm usage -p term-llm
+          term-llm usage -p term-llm --since 20261228 --until 20261228 --json
+          term-llm usage -p term-llm --json --include-external
+        """
+    if !text.ends_with("\n") { text.push("\n") }
+    text
+}
+
+test "usage formatting preserves compact tokens and half-even cents" {
+    assert usage_display_tokens(999995) == "1M"
+    assert usage_display_tokens(12345) == "12.35k"
+    assert usage_display_money(0.125) == "$$0.12"
+    assert usage_display_money(0.375) == "$$0.38"
+    assert usage_display_money(0.995) == "$$0.99"
+    assert usage_display_money(9223372036854775808.0) == "$$9223372036854775808.00"
+}
+
+test "usage model display shortens aliases without rendering controls" {
+    assert usage_display_model("anthropic/claude-4-sonnet-20250514") == "  claude-4-sonnet"
+    assert usage_display_model("google/gemini-3-flash-preview") == "  gemini-3-flash"
+    assert usage_display_model("a\u{1b}\n\u{202e}雪") == "  a???雪"
+}

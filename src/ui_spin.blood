@@ -1,0 +1,118 @@
+namespace harness
+
+priv fn ui_spin_elapsed(mut out: std.bytes.Bytes, elapsed_ns: u64) {
+    let seconds = elapsed_ns / 1000000000 + (if elapsed_ns % 1000000000 >= 500000000 { 1 } else { 0 })
+    let minutes = seconds / 60
+    let hours = minutes / 60
+    let days = hours / 24
+    if days > 0 {
+        out.push_u64(days)
+        out.push_byte(100)
+        if hours % 24 < 10 { out.push_byte(48) }
+    }
+    if hours > 0 {
+        out.push_u64(hours % 24)
+        out.push_byte(104)
+        if minutes % 60 < 10 { out.push_byte(48) }
+    }
+    if minutes > 0 {
+        out.push_u64(minutes % 60)
+        out.push_byte(109)
+        if seconds % 60 < 10 { out.push_byte(48) }
+    }
+    out.push_u64(seconds % 60)
+    out.push_byte(115)
+}
+
+priv const UI_SPIN_NS: u64 = 100000000
+
+// The caller decides whether it has an interactive output surface. Environment
+// policy never controls whether keyboard cancellation or menus are available.
+priv fn ui_env_on(name: str) -> bool needs { std.sys.Env } {
+    let s = std.text.ascii_lower_str((std.sys.Env.var(name) ?? "").trim())
+    !s.is_empty() && s != "0" && s != "false" && s != "no" && s != "off"
+}
+
+priv fn ui_spin_enabled(eligible: bool, disabled: bool) -> bool needs { std.sys.Env } {
+    eligible && !disabled && (std.sys.Env.var("TERM") ?? "") != "dumb" &&
+        !ui_env_on("CI") && !ui_env_on("TERM_LLM_NO_SPINNER")
+}
+
+priv fn ui_hex(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+// theme.spinner is a colour, never a string of terminal commands.
+priv fn ui_spinner_sgr(raw: str) -> str {
+    let fallback = "38;2;211;134;155"
+    let value = raw.trim()
+    if value.starts_with("#") && value.len() == 7 {
+        let sgr = "38;2"
+        for i in 0..3 {
+            let .Some(high) = ui_hex(value.byte(1 + 2*i)) else { return fallback }
+            let .Some(low) = ui_hex(value.byte(2 + 2*i)) else { return fallback }
+            let channel = high*16 + low
+            sgr.push(";$channel")
+        }
+        return sgr
+    }
+    let n = std.num.parse_u64(value) ?? 256
+    if n < 256 { return "38;5;$n" }
+    fallback
+}
+
+pub fn ui_progress(elapsed_ns: u64, color: bool, label: str, cancel: bool, cols: u64, tint: str = "") -> str {
+    let frames: [str; 8] = ["⣽ ", "⣻ ", "⢿ ", "⡿ ", "⣟ ", "⣯ ", "⣷ ", "⣾ "]
+    let out = std.bytes.Bytes.new()
+    if color { out.push_str("\x1b[${ui_spinner_sgr(tint)}m") }
+    out.push_str(frames[elapsed_ns / UI_SPIN_NS % 8])
+    if color { out.push_str("\x1b[m") }
+    out.push_str(" $label ")
+    ui_spin_elapsed(mut out, elapsed_ns)
+    let base = out.to_str() ?? ""
+    let width = std.text.str_width(ui_paint_plain(base))
+    if width > cols {
+        let plain = ui_paint_plain(base)
+        // Labels are internal ASCII and the first cell is the only wide encoding.
+        if cols == 0 { return "" }
+        return plain[..std.num.min(plain.len(), cols+2)].clone()
+    }
+    if cancel && width + 16 <= cols { return "$base ${ui_style("muted", "(esc to cancel)", color)}" }
+    base
+}
+
+priv fn ui_spin(elapsed_ns: u64, color: bool) -> str {
+    ui_progress(elapsed_ns, color, "Thinking", true, 80)
+}
+
+test "progress fits narrow terminals and validates theme.spinner" {
+    assert ui_progress(0, false, "Thinking", true, 1) == "⣽"
+    assert ui_progress(0, false, "Thinking", true, 15) == "⣽  Thinking 0s"
+    assert ui_spinner_sgr("#12AAf0") == "38;2;18;170;240"
+    assert ui_spinner_sgr("123") == "38;5;123"
+    assert ui_spinner_sgr("999") == ui_spinner_sgr("")
+}
+
+test "spinner matches the first captured frame and palette" {
+    assert ui_spin(0, false) == "⣽  Thinking 0s (esc to cancel)"
+    assert ui_spin(0, true) == "\u{1b}[38;2;211;134;155m⣽ \u{1b}[m Thinking 0s \u{1b}[38;2;146;131;116m(esc to cancel)\u{1b}[m"
+}
+
+test "spinner cycles every 100ms and rounds elapsed time like Go" {
+    assert ui_spin(99999999, false).starts_with("⣽ ")
+    assert ui_spin(100000000, false).starts_with("⣻ ")
+    assert ui_spin(200000000, false).starts_with("⢿ ")
+    assert ui_spin(300000000, false).starts_with("⡿ ")
+    assert ui_spin(400000000, false).starts_with("⣟ ")
+    assert ui_spin(499999999, false) == "⣟  Thinking 0s (esc to cancel)"
+    assert ui_spin(500000000, false) == "⣯  Thinking 1s (esc to cancel)"
+    assert ui_spin(600000000, false).starts_with("⣷ ")
+    assert ui_spin(700000000, false).starts_with("⣾ ")
+    assert ui_spin(800000000, false).starts_with("⣽ ")
+    assert ui_spin(59500000000, false).contains("Thinking 1m00s ")
+    assert ui_spin(3599500000000, false).contains("Thinking 1h00m00s ")
+    assert ui_spin(86401000000000, false).contains("Thinking 1d00h00m01s ")
+}

@@ -1,0 +1,273 @@
+namespace harness
+
+// Reverse video is a cursor attribute, not a palette color. Keep it with
+// NO_COLOR too: the physical cursor is hidden while chat owns the screen.
+priv fn chat_composer_cursor(text: str) -> str {
+    "\x1b[7m$text\x1b[27m"
+}
+
+priv fn chat_composer_cells(text: str, at: u64, width: u64, room: u64) -> u64 {
+    // Tabs must not reach the terminal. An isolated zero-width cluster
+    // could otherwise combine with the prompt, or give an invisible cursor.
+    if text.byte(at) == '\t' { std.num.min(2, room) }
+    else if width == 0 || width > room { 1 }
+    else { width }
+}
+
+// In a one-row viewport, scroll the current logical line horizontally.
+// Retain preceding graphemes only while the cursor target fits alongside them.
+priv fn chat_composer_left(text: str, pos: u64, room: u64) -> u64 {
+    let from = pos
+    while from > 0 && text.byte(from - 1) != '\n' { from -= 1 }
+    let at = from
+    let used: u64 = 0
+    while at < text.len() && text.byte(at) != '\n' {
+        let cluster = std.text.cluster_at(text, at)
+        used += chat_composer_cells(text, at, cluster.width, room)
+        if pos < cluster.end { break }
+        at = cluster.end
+    }
+    if at == text.len() || text.byte(at) == '\n' { used += 1 }
+    let left = from
+    while used > room {
+        let cluster = std.text.cluster_at(text, left)
+        used -= chat_composer_cells(text, left, cluster.width, room)
+        left = cluster.end
+    }
+    left
+}
+
+priv fn chat_composer_room(cols: u64) -> u64 {
+    if cols >= 3 { cols - 2 } else { cols }
+}
+
+priv struct ChatComposerRow {
+    from: u64,
+    to: u64,
+    used: u64,
+    logical_end: bool,
+}
+
+priv fn chat_composer_row(text: str, from: u64, room: u64, wrap_words: bool) -> ChatComposerRow {
+    let to = from
+    let used: u64 = 0
+    let gap = from
+    let gap_cells: u64 = 0
+    while to < text.len() && text.byte(to) != '\n' {
+        let cluster = std.text.cluster_at(text, to)
+        let cells = chat_composer_cells(text, to, cluster.width, room)
+        if cells > room - used {
+            // Prefer a word boundary without dropping cursorable whitespace.
+            if wrap_words && gap > from && text.byte(to) != ' ' && text.byte(to) != '\t' {
+                to = gap
+                used = gap_cells
+            }
+            break
+        }
+        used += cells
+        if text.byte(to) == ' ' || text.byte(to) == '\t' {
+            gap = cluster.end
+            gap_cells = used
+        }
+        to = cluster.end
+    }
+    let logical_end = to == text.len() || text.byte(to) == '\n'
+    ChatComposerRow { from: from, to: to, used: used, logical_end: logical_end }
+}
+
+priv fn chat_composer_end_cell(row: ChatComposerRow, room: u64) -> bool {
+    row.logical_end && row.used < room
+}
+
+priv fn chat_composer_next(row: ChatComposerRow, len: u64, room: u64, keep_end: bool) -> Option<u64> {
+    // A full logical row defers its end cursor and newline to a blank row.
+    if !row.logical_end || (keep_end && !chat_composer_end_cell(row, room)) { .Some(row.to) }
+    else if row.to == len { .None }
+    else { .Some(row.to + 1) }
+}
+
+priv fn chat_composer_column(text: str, row: ChatComposerRow, room: u64, pos: u64) -> Option<u64> {
+    if pos == row.to && chat_composer_end_cell(row, room) { return .Some(row.used) }
+    if pos < row.from || pos >= row.to { return .None }
+    let at = row.from
+    let used: u64 = 0
+    while at < pos {
+        let cluster = std.text.cluster_at(text, at)
+        used += chat_composer_cells(text, at, cluster.width, room)
+        at = cluster.end
+    }
+    if at == pos { .Some(used) } else { .None }
+}
+
+priv fn chat_composer_fit_cursor(text: str, row: ChatComposerRow, room: u64, col: u64) -> u64 {
+    let best = row.from
+    let at = row.from
+    let used: u64 = 0
+    while at < row.to && used <= col {
+        best = at
+        let cluster = std.text.cluster_at(text, at)
+        used += chat_composer_cells(text, at, cluster.width, room)
+        at = cluster.end
+    }
+    if chat_composer_end_cell(row, room) && row.used <= col { row.to } else { best }
+}
+
+priv fn chat_composer_vertical(mut e: ChatEdit, cols: u64, up: bool) -> bool {
+    // Rows need raw byte offsets. Don't move when sanitizing the draft would
+    // change them, or when a supplied cursor doesn't name a grapheme boundary.
+    let len = e.text.len()
+    if cols == 0 || len > CHAT_EDIT_BYTES || e.pos > len || ask_clean(e.text) != e.text { return false }
+    let room = chat_composer_room(cols)
+    let from: u64 = 0
+    let previous: u64 = 0
+    while from <= e.pos {
+        let row = chat_composer_row(e.text, from, room, true)
+        // Include cursor-only rows as possible destinations; painting only
+        // materializes one while the cursor is there.
+        let next = chat_composer_next(row, len, room, true)
+        if chat_composer_column(e.text, row, room, e.pos) is .Some(col) {
+            let target = if up {
+                if from == 0 { return false }
+                previous
+            } else if next is .Some(start) { start } else { return false }
+            let adjacent = chat_composer_row(e.text, target, room, true)
+            e.pos = chat_composer_fit_cursor(e.text, adjacent, room, col)
+            return true
+        }
+        previous = from
+        if next is .Some(start) { from = start } else { break }
+    }
+    false
+}
+
+/// Composer rows, already bounded to the caller's width and height budget.
+pub fn chat_composer(e: ChatEdit, cols: u64, limit: u64, color: bool) -> Vec<str> {
+    if limit == 0 { return [] }
+    if cols == 0 { return [""] }
+    let raw_pos = e.text.floor_char_boundary(std.num.min(e.pos, e.text.len()))
+    let text = ask_clean(e.text)
+    let pos = if text.len() == e.text.len() { raw_pos }
+        else { std.num.min(ask_clean(e.text[..raw_pos]).len(), text.len()) }
+    let prompt = if cols < 3 { "" } else if color { ui_style("highlighted", "❯ ", true) }
+        else { ui_style("bold", "❯ ", true) }
+    let room = chat_composer_room(cols)
+    if text.is_empty() {
+        let hint = info_screen_fit("Type a message...", room)
+        let body = chat_composer_cursor("T")
+        body.push(hint[1..])
+        return ["$prompt${ui_style("muted", body, color)}"]
+    }
+
+    let rows: Vec<str> = []
+    let count: u64 = 0
+    let cursor_seen = false
+    let from = if limit == 1 { chat_composer_left(text, pos, room) } else { 0 }
+    while true {
+        let layout = chat_composer_row(text, from, room, limit > 1)
+        let end_cursor = layout.logical_end && layout.to == pos
+        let row = prompt.clone()
+        let at = from
+        while at < layout.to {
+            let cluster = std.text.cluster_at(text, at)
+            let glyph = if text.byte(at) == '\t' {
+                if room == 1 { " " } else { "  " }
+            } else if cluster.width == 0 || cluster.width > room { "�" }
+            else { text[at..cluster.end].clone() }
+            if at <= pos && pos < cluster.end {
+                row.push(chat_composer_cursor(glyph))
+                cursor_seen = true
+            } else { row.push(glyph) }
+            at = cluster.end
+        }
+        if end_cursor && chat_composer_end_cell(layout, room) {
+            row.push(chat_composer_cursor(" "))
+            cursor_seen = true
+        }
+        // Only keep the last `limit` rows. Stop once we have a viewport
+        // containing the cursor, so huge pastes don't accumulate render rows.
+        if count < limit { rows.push(move row) }
+        else { rows[count % limit] = move row }
+        count += 1
+        if cursor_seen && count >= limit { break }
+        if chat_composer_next(layout, text.len(), room, end_cursor) is .Some(start) {
+            from = start
+        } else { break }
+    }
+
+    let visible: Vec<str> = []
+    let start = count - std.num.min(count, limit)
+    for i in start..count { visible.push(rows[i % limit].clone()) }
+    visible
+}
+
+test "chat composer shows styled cursor with and without a color palette" {
+    let empty = chat_composer(ChatEdit {}, 24, 2, true)
+    assert empty.len() == 1
+    assert ui_paint_plain(empty[0]) == "❯ Type a message..."
+    assert empty[0].contains("\x1b[7mT\x1b[27m")
+    let middle = chat_composer(ChatEdit { text: "a👩‍💻z", pos: 1 }, 20, 1, false)
+    assert middle[0] == "\x1b[1m❯ \x1b[ma\x1b[7m👩‍💻\x1b[27mz"
+}
+
+test "chat composer scrolls the cursor into view in narrow and multiline panes" {
+    let horizontal = chat_composer(ChatEdit { text: "0123456789", pos: 10 }, 6, 1, false)
+    assert horizontal[0] == "\x1b[1m❯ \x1b[m789\x1b[7m \x1b[27m"
+    let wrapped = chat_composer(ChatEdit { text: "top\nabcdefghi\nlast", pos: 13 }, 5, 2, false)
+    assert wrapped.len() == 2
+    assert wrapped[0] == "\x1b[1m❯ \x1b[mghi"
+    assert wrapped[1] == "\x1b[1m❯ \x1b[m\x1b[7m \x1b[27m"
+    let narrow = chat_composer(ChatEdit { text: "界\r\x1b[2JZ", pos: 0 }, 1, 1, false)
+    assert narrow[0] == "\x1b[7m�\x1b[27m"
+}
+
+test "composer vertical movement follows word wraps and the full-width end cell" {
+    let e = ChatEdit { text: "ab cdefg", pos: 2 }
+    let before = chat_composer(e, 7, 4, false)
+    assert before.len() == 2 && before[0] == "\x1b[1m❯ \x1b[mab\x1b[7m \x1b[27m"
+    assert !chat_composer_vertical(mut e, 7, true)
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == 5
+    assert chat_composer_vertical(mut e, 7, true) && e.pos == 2
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == 5
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == 8
+    let at_end = chat_composer(e, 7, 4, false)
+    assert at_end.len() == 3 && at_end[2] == "\x1b[1m❯ \x1b[m\x1b[7m \x1b[27m"
+    assert !chat_composer_vertical(mut e, 7, false)
+    assert chat_composer_vertical(mut e, 7, true) && e.pos == 3
+}
+
+test "composer vertical movement fits tabs and wide graphemes, including empty lines" {
+    let e = ChatEdit { text: "ab\n界\tz\n\u{301}\n\nq", pos: 1 }
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == 3
+    e.pos = 2
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == "ab\n界".len()
+    let on_tab = chat_composer(e, 7, 8, false)
+    assert on_tab[1] == "\x1b[1m❯ \x1b[m界\x1b[7m  \x1b[27mz"
+    assert on_tab[2] == "\x1b[1m❯ \x1b[m�" && on_tab[3] == "\x1b[1m❯ \x1b[m"
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == "ab\n界\tz".len()
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == "ab\n界\tz\n".len()
+    assert chat_edit(mut e, "<right>") && e.pos == "ab\n界\tz\n\u{301}".len()
+    assert chat_composer_vertical(mut e, 7, false) && e.pos == "ab\n界\tz\n\u{301}\n".len()
+    assert chat_composer_vertical(mut e, 7, true) && e.pos == "ab\n界\tz\n".len()
+}
+
+test "composer vertical movement fits single-cell replacements in a one-column viewport" {
+    let e = ChatEdit { text: "\t界\nq", pos: 0 }
+    assert chat_composer_vertical(mut e, 1, false) && e.pos == 1
+    let on_wide = chat_composer(e, 1, 4, false)
+    assert on_wide[0] == " " && on_wide[1] == "\x1b[7m�\x1b[27m"
+    assert chat_composer_vertical(mut e, 1, false) && e.pos == "\t界".len()
+    assert chat_composer_vertical(mut e, 1, false) && e.pos == "\t界\n".len()
+    assert chat_composer_vertical(mut e, 1, true) && e.pos == "\t界".len()
+}
+
+test "composer vertical movement refuses unsafe offsets and sanitized text" {
+    let interior = "a👩".len()
+    let e = ChatEdit { text: "a👩‍💻z\na", pos: interior }
+    assert !chat_composer_vertical(mut e, 8, false) && e.pos == interior
+    e.pos = 2
+    assert !chat_composer_vertical(mut e, 8, false) && e.pos == 2
+    e.text = "a\x1b[2J\nb"
+    e.pos = 0
+    assert !chat_composer_vertical(mut e, 8, false) && e.pos == 0
+    assert !chat_composer_vertical(mut e, 0, false) && e.pos == 0
+}

@@ -1,0 +1,160 @@
+namespace harness
+
+priv struct UsageOptions {
+    provider: str = "",
+    since: str = "",
+    until: str = "",
+    json: bool = false,
+    include_external: bool = false,
+    help: bool = false,
+}
+
+priv fn usage_parse(args: [str]) -> Result<UsageOptions,str> {
+    let opts = UsageOptions {}
+    let operand = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--" {
+            if i < args.len() { operand = true }
+            break
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            operand = true
+            continue
+        }
+
+        let end = arg.len()
+        let value_at = end
+        let attached = false
+        let flag = if arg.starts_with("--") {
+            let split = arg.find("=") ?? end
+            if split < end { attached = true; value_at = split + 1 }
+            arg[..split].clone()
+        } else {
+            // A shorthand cluster may contain help switches before -p;
+            // the value-taking -p consumes the rest of its token.
+            let at: u64 = 1
+            while at < end && arg.byte(at) == 'h' {
+                at += 1
+                if at < end && arg.byte(at) == '=' { break }
+                opts.help = true
+            }
+            if at == end { continue }
+            if arg.byte(at) == '=' && at > 1 {
+                attached = true
+                value_at = at + 1
+                "--help"
+            } else if arg.byte(at) == 'p' {
+                if at + 1 < end {
+                    attached = true
+                    value_at = if arg.byte(at + 1) == '=' { at + 2 } else { at + 1 }
+                }
+                "--provider"
+            } else {
+                return .Err("unsupported usage option; see term-llm usage --help")
+            }
+        }
+
+        match flag {
+            "--provider" | "--since" | "--until" => {
+                let value = if attached {
+                    arg[value_at..].clone()
+                } else {
+                    if i == args.len() { return .Err("$flag requires a value") }
+                    // Even a flag-looking token is the detached string value.
+                    let next = args[i].clone()
+                    i += 1
+                    next
+                }
+                match flag {
+                    "--provider" => opts.provider = value,
+                    "--since" => opts.since = value,
+                    _ => opts.until = value,
+                }
+            },
+            "--json" | "--include-external" | "--breakdown" | "--help" | "--no-session" => {
+                let enabled = if attached {
+                    let .Some(value) = session_bool(arg[value_at..]) else {
+                        return .Err("invalid boolean for $flag")
+                    }
+                    value
+                } else { true }
+                match flag {
+                    "--json" => opts.json = enabled,
+                    "--include-external" => opts.include_external = enabled,
+                    "--help" => opts.help = enabled,
+                    // Explicit term-llm always breaks down by model; no session is opened.
+                    _ => {},
+                }
+            },
+            _ => return .Err("unsupported usage option; see term-llm usage --help"),
+        }
+    }
+    if operand && !opts.help { return .Err("usage takes no positional arguments") }
+    .Ok(opts)
+}
+
+pub fn usage_main(args: [str]) -> u8 needs { UsageNative, std.sys.Env, std.sys.Stdio } {
+    let opts = match usage_parse(args) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    if opts.help { return print_cli(usage_help()) }
+    match opts.provider {
+        "term-llm" => {},
+        "" | "all" | "claude" | "claude-code" => {
+            return cli_error("usage supports only the local term-llm log source; select --provider term-llm")
+        },
+        "agy-bin" | "chatgpt" | "grok" | "claude-bin" | "cursor-bin" | "opencode-go" | "openrouter" | "copilot" => {
+            return cli_error("live usage and limits are unavailable for ${opts.provider}; select --provider term-llm for local recorded usage")
+        },
+        _ => return cli_error("unknown usage provider; select --provider term-llm for local recorded usage"),
+    }
+    let range = match usage_range(opts.since, opts.until) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let rows = match usage_load() {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let report = match usage_report(rows, range, opts.include_external) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    if report.missing_cost {
+        std.sys.Stdio.eprintln("Warning: some usage has no recorded cost; totals include only recorded costs.")
+    }
+    print_cli(if opts.json { usage_json(report) } else { usage_table(report, range) })
+}
+
+test "usage parses Go string and boolean forms with last value winning" {
+    let .Ok(opts) = usage_parse(["--provider=all", "-p=claude-code", "-pterm-llm", "--since", "-h",
+        "--since=20261228", "--until", "20261229", "--json=TRUE", "--json=0", "--include-external=f",
+        "--include-external", "--breakdown=False", "--no-session=T", "--"]) else {
+        assert false
+        return
+    }
+    assert opts.provider == "term-llm" && opts.since == "20261228" && opts.until == "20261229"
+    assert !opts.json && opts.include_external && !opts.help
+}
+
+test "usage help respects detached values, literal boundary, and last value" {
+    let .Ok(literal) = usage_parse(["-p", "--help"]) else { assert false; return }
+    assert literal.provider == "--help" && !literal.help
+    assert usage_parse(["-pterm-llm", "--", "-h"]).is_err()
+    let .Ok(help) = usage_parse(["--help=false", "-hpterm-llm", "--since", "bad"]) else { assert false; return }
+    assert help.help && help.provider == "term-llm"
+    let .Ok(disabled) = usage_parse(["-h", "--help=False"]) else { assert false; return }
+    assert !disabled.help
+}
+
+test "usage rejects malformed or foreign flags and unexpected operands" {
+    for flag in ["--until", "--json=", "--include-external=yes", "--breakdown=TrUe", "--no-session=bad",
+        "--help=bad", "--model", "--group-by", "--copilot-model", "--daily", "--session-db", "-x", "false"] {
+        assert usage_parse(["-pterm-llm", flag.clone()]).is_err()
+    }
+    assert usage_parse(["-pterm-llm", "--json", "false"]).is_err()
+}

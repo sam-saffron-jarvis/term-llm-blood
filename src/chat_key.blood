@@ -1,0 +1,340 @@
+namespace harness
+
+priv const CHAT_PASTE_TIME_NS: u64 = 5000000000
+priv const CHAT_PASTE_BATCH: u64 = 4096
+priv const CHAT_PASTE_CSI: str = "200~"
+
+priv fn chat_key_hidden(c: u32) -> bool {
+    c == 0x61C || c == 0x200E || c == 0x200F || (c >= 0x2028 && c <= 0x202E) ||
+        (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF
+}
+
+priv fn chat_key_paste_text(raw: [u8]) -> str {
+    let text = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let scalar = std.bytes.decode_utf8_at(raw, at) catch {
+            std.Malformed { .. } => {
+                at += 1
+                continue
+            }
+        }
+        at += scalar.len
+        let c = scalar.c
+        if c == 13 {
+            if at == raw.len() || raw[at] != 10 { text.push("\n") }
+        } else if !chat_key_hidden(c) {
+            text.push(std.text.from_scalar(c))
+        }
+    }
+    let out = "<paste>"
+    out.push(ask_clean(text))
+    out
+}
+
+priv fn chat_key_paste_result(paste: ChatPaste) -> str {
+    if paste.overflow { return "<paste-too-large>" }
+    chat_key_paste_text(paste.data.view_of())
+}
+
+priv fn chat_key_paste_legacy() -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let paste = chat_paste_new()
+    chat_paste_begin(mut paste)
+    let poll = std.sys.Poll.open()?
+    defer { try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.with_capacity(1)
+    let deadline = std.sys.Clock.now() + CHAT_PASTE_TIME_NS
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return "<eof>" }
+        let b = match ui_key_wait(mut poll, mut events, mut bytes, std.num.min(UI_PASTE_WAIT_NS, deadline - now))? {
+            .Byte { value } => value,
+            // Legacy callers exit on incomplete frames rather than letting
+            // a delayed suffix cross to another input owner as ordinary keys.
+            _ => return "<eof>",
+        }
+        if chat_paste_push(mut paste, b) { return chat_key_paste_result(paste) }
+    }
+    "<eof>"
+}
+
+priv fn chat_key_paste_batch(mut paste: ChatPaste) -> Result<str, str>
+needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.with_capacity(1)
+    for _ in 0..CHAT_PASTE_BATCH {
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0 { break }
+        let event = events[0]
+        if event.error || event.hangup { return .Err("failed to read terminal paste") }
+        if !event.readable { break }
+        // Consume one byte at a time so a complete closer leaves the next
+        // ordinary key in stdin, even when both arrived in the same write.
+        let b = match ui_key_read(mut bytes)? {
+            .Byte { value } => value,
+            .Eof => return .Err("failed to read terminal paste"),
+            .Timeout => break,
+        }
+        if chat_paste_push(mut paste, b) { return .Ok(chat_key_paste_result(paste)) }
+    }
+    .Ok("<ignore>")
+}
+
+priv fn chat_key_sequence(prefix: u8, text: str) -> str {
+    if prefix == '[' && text.ends_with("M") {
+        if text.starts_with("<64;") { return "<wheel-up>" }
+        if text.starts_with("<65;") { return "<wheel-down>" }
+    }
+    if prefix == '[' && text == CHAT_PASTE_CSI { return "<paste-start>" }
+    match text {
+        "A" => "<up>",
+        "B" => "<down>",
+        "C" => "<right>",
+        "D" => "<left>",
+        "H" | "1~" | "7~" => "<home>",
+        "F" | "4~" | "8~" => "<end>",
+        "1;5A" if prefix == '[' => "<ctrl-up>",
+        "1;5B" if prefix == '[' => "<ctrl-down>",
+        "1;5H" | "1;5~" | "7;5~" | "7^" if prefix == '[' => "<ctrl-home>",
+        "1;5F" | "4;5~" | "8;5~" | "8^" if prefix == '[' => "<ctrl-end>",
+        // rxvt uses lowercase SS3 for Ctrl and lowercase CSI for Shift.
+        "a" if prefix == 'O' => "<ctrl-up>",
+        "b" if prefix == 'O' => "<ctrl-down>",
+        "5~" => "<page-up>",
+        "6~" => "<page-down>",
+        "3~" => "<delete>",
+        "M" if prefix == 'O' => "<enter>",
+        "Z" | "9;2u" if prefix == '[' => "<shift-tab>",
+        "13u" if prefix == '[' => "<enter>",
+        "13;2u" | "13;3u" | "27;2;13~" | "27;3;13~" if prefix == '[' => "<newline>",
+        _ => "<ignore>",
+    }
+}
+
+priv fn chat_key_escape(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+                         mut bytes: std.bytes.Bytes, mut opener: u64) -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let seq = std.bytes.Bytes.with_capacity(16)
+    while true {
+        seq.clear()
+        let prefix = if opener != 0 {
+            for i in 0..(opener - 1) { seq.push_byte(CHAT_PASTE_CSI.byte(i)) }
+            opener = 0
+            '['
+        } else {
+            match ui_key_wait(mut poll, mut events, mut bytes, UI_KEY_WAIT_NS)? {
+                .Byte { value } => value,
+                .Eof => return "<eof>",
+                .Timeout => return "<esc>",
+            }
+        }
+        if prefix == 27 { continue }
+        if prefix == 13 || prefix == 10 { return "<newline>" }
+        if prefix != '[' && prefix != 'O' { return "<esc>" }
+
+        while seq.len() < 32 {
+            let b = match ui_key_wait(mut poll, mut events, mut bytes, UI_KEY_WAIT_NS)? {
+                .Byte { value } => value,
+                .Eof => return "<eof>",
+                .Timeout => {
+                    // A lone Escape still times out as a key. A possible paste
+                    // opener must never release its suffix as ordinary input.
+                    if prefix == '[' && seq.len() < CHAT_PASTE_CSI.len() {
+                        let text = seq.to_str() catch { std.Malformed { .. } => return "<ignore>" }
+                        if CHAT_PASTE_CSI.starts_with(text) {
+                            opener = seq.len() + 1
+                            return "<ignore>"
+                        }
+                    }
+                    return "<esc>"
+                },
+            }
+            // A fresh escape can start a paste even after an incomplete CSI.
+            if b == 27 { break }
+            if b < 32 || b > 126 { return "<ignore>" }
+            seq.push_byte(b)
+            if b >= 64 {
+                let text = seq.to_str() catch { std.Malformed { .. } => return "<ignore>" }
+                return chat_key_sequence(prefix, text)
+            }
+        }
+        if seq.len() == 32 { return "<ignore>" }
+    }
+    "<ignore>"
+}
+
+priv fn chat_key_scalar(first: u8, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+                         mut bytes: std.bytes.Bytes, mut opener: u64) -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let width: u64 = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    let scalar = std.bytes.Bytes.with_capacity(width)
+    scalar.push_byte(first)
+    while scalar.len() < width {
+        match ui_key_wait(mut poll, mut events, mut bytes, UI_KEY_WAIT_NS)? {
+            .Byte { value } => {
+                if value == 27 { return chat_key_escape(mut poll, mut events, mut bytes, mut opener)? }
+                if value < 128 || value >= 192 { return "<ignore>" }
+                scalar.push_byte(value)
+            },
+            .Eof => return "<eof>",
+            .Timeout => return "<ignore>",
+        }
+    }
+    let decoded = std.bytes.decode_utf8_at(scalar.view_of(), 0) catch {
+        std.Malformed { .. } => return "<ignore>"
+    }
+    if decoded.c <= 159 || chat_key_hidden(decoded.c) { return "<ignore>" }
+    std.text.from_scalar(decoded.c)
+}
+
+priv fn chat_key_ascii(first: u8) -> str {
+    match first {
+        1 => "<ctrl-a>",
+        2 => "<ctrl-b>",
+        3 => "<ctrl-c>",
+        4 => "<ctrl-d>",
+        5 => "<ctrl-e>",
+        6 => "<ctrl-f>",
+        8 => "<ctrl-h>",
+        9 => "<tab>",
+        // Raw Enter is CR; Ctrl+J supplies LF without submitting.
+        10 => "<newline>",
+        11 => "<ctrl-k>",
+        12 => "<ctrl-l>",
+        13 => "<enter>",
+        14 => "<ctrl-n>",
+        15 => "<ctrl-o>",
+        16 => "<ctrl-p>",
+        18 => "<ctrl-r>",
+        20 => "<ctrl-t>",
+        21 => "<ctrl-u>",
+        23 => "<ctrl-w>",
+        25 => "<ctrl-y>",
+        26 => "<ctrl-z>",
+        127 => "<backspace>",
+        _ => if first >= 32 && first < 127 { std.text.from_scalar(first.to_u32()) } else { "<ignore>" },
+    }
+}
+
+priv fn chat_key_inner(mut opener: u64) -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(1)
+    let first: u8 = if opener != 0 { 27 } else {
+        match ui_key_read(mut bytes)? {
+            .Byte { value } => value,
+            _ => return "<eof>",
+        }
+    }
+    if first != 27 && (first < 194 || first > 244) { return chat_key_ascii(first) }
+
+    let poll = std.sys.Poll.open()?
+    defer { try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if first == 27 { return chat_key_escape(mut poll, mut events, mut bytes, mut opener)? }
+    chat_key_scalar(first, mut poll, mut events, mut bytes, mut opener)?
+}
+
+/// Read a key on reported stdin readiness, keeping incomplete paste frames
+/// with the idle composer so its wait loop can process resize and signals.
+priv fn chat_editor_key(mut paste: ChatPaste) -> Result<str, str>
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    if paste.active {
+        return chat_key_paste_batch(mut paste) catch {
+            std.sys.IoError { .. } => .Err("failed to read terminal paste"),
+        }
+    }
+    let pending = paste.opener != 0
+    let key = chat_key_inner(mut paste.opener) catch {
+        std.sys.IoError { .. } => return .Err("failed to read terminal key")
+    }
+    if pending && key == "<eof>" { return .Err("failed to read terminal paste") }
+    if key == "<paste-start>" {
+        chat_paste_begin(mut paste)
+        return .Ok("<ignore>")
+    }
+    .Ok(move key)
+}
+
+/// Read a key or a bounded, complete paste for legacy busy and modal readers.
+pub fn chat_key() -> Result<str, str> needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let opener: u64 = 0
+    let key = chat_key_inner(mut opener) catch {
+        std.sys.IoError { .. } => return .Err("failed to read terminal key")
+    }
+    // Legacy readers cannot keep incomplete paste state across calls.
+    if opener != 0 { return .Ok("<eof>") }
+    if key == "<paste-start>" {
+        let result = chat_key_paste_legacy() catch {
+            // The legacy callers interpret this as exit, not a recoverable
+            // turn error that could hand unread paste bytes to the composer.
+            std.sys.IoError { .. } => return .Ok("<eof>"),
+        }
+        return .Ok(move result)
+    }
+    .Ok(move key)
+}
+
+test "chat key distinguishes enter, newline, backspace, and tabs" {
+    assert chat_key_ascii(13) == "<enter>"
+    assert chat_key_ascii(10) == "<newline>"
+    assert chat_key_ascii(127) == "<backspace>"
+    assert chat_key_ascii(8) == "<ctrl-h>"
+    assert chat_key_ascii(9) == "<tab>"
+    assert chat_key_sequence('[', "Z") == "<shift-tab>"
+    assert chat_key_sequence('[', "13;2u") == "<newline>"
+}
+
+test "chat key distinguishes normal and application arrows from Ctrl arrows" {
+    assert chat_key_sequence('[', "A") == "<up>"
+    assert chat_key_sequence('[', "B") == "<down>"
+    assert chat_key_sequence('[', "C") == "<right>"
+    assert chat_key_sequence('[', "D") == "<left>"
+    assert chat_key_sequence('O', "A") == "<up>"
+    assert chat_key_sequence('O', "B") == "<down>"
+    assert chat_key_sequence('O', "C") == "<right>"
+    assert chat_key_sequence('O', "D") == "<left>"
+    assert chat_key_sequence('[', "1;5A") == "<ctrl-up>"
+    assert chat_key_sequence('[', "1;5B") == "<ctrl-down>"
+    assert chat_key_sequence('O', "a") == "<ctrl-up>"
+    assert chat_key_sequence('O', "b") == "<ctrl-down>"
+    assert chat_key_sequence('[', "a") == "<ignore>"
+    assert chat_key_sequence('[', "b") == "<ignore>"
+}
+
+test "chat key recognizes Ctrl Home and End without changing regular Home and End" {
+    assert chat_key_sequence('O', "H") == "<home>"
+    assert chat_key_sequence('O', "F") == "<end>"
+    assert chat_key_sequence('[', "1~") == "<home>"
+    assert chat_key_sequence('[', "4~") == "<end>"
+    assert chat_key_sequence('[', "1;5H") == "<ctrl-home>"
+    assert chat_key_sequence('[', "1;5F") == "<ctrl-end>"
+    assert chat_key_sequence('[', "1;5~") == "<ctrl-home>"
+    assert chat_key_sequence('[', "4;5~") == "<ctrl-end>"
+    assert chat_key_sequence('[', "7;5~") == "<ctrl-home>"
+    assert chat_key_sequence('[', "8;5~") == "<ctrl-end>"
+    assert chat_key_sequence('[', "7^") == "<ctrl-home>"
+    assert chat_key_sequence('[', "8^") == "<ctrl-end>"
+}
+
+test "chat key recognizes only the exact CSI paste opener" {
+    assert chat_key_sequence('[', "200~") == "<paste-start>"
+    assert chat_key_sequence('O', "200~") == "<ignore>"
+    assert chat_key_sequence('[', "0200~") == "<ignore>"
+    assert chat_key_sequence('[', "201~") == "<ignore>"
+}
+
+test "chat paste preserves line breaks and Unicode but removes unsafe bytes" {
+    let raw = std.bytes.Bytes.with_capacity(32)
+    raw.push_bytes(std.bytes.of_str("雪\r\nhi\r\t\x03\x1b[2J\u{202e}"))
+    raw.push_byte(255)
+    raw.push_bytes(std.bytes.of_str("🧪"))
+    raw.push_byte(226)
+    assert chat_key_paste_text(raw.view_of()) == "<paste>雪\nhi\n\t🧪"
+}

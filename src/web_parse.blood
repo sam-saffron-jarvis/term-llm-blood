@@ -1,0 +1,162 @@
+namespace harness
+
+priv fn web_parse(args: [str]) -> Result<WebOptions, str> {
+    let out = WebOptions {}
+    let explicit_base = false
+    let auth_set = false
+    let no_auth_set = false
+    let no_auth = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "web" || arg == "jobs" || arg == "api" {
+            if arg == "web" && !out.web { out.web = true; continue }
+            if arg == "jobs" && !out.jobs { out.jobs = true; continue }
+            if arg == "api" && !out.api { out.api = true; continue }
+            return .Err("duplicate serve platform")
+        }
+        let end = arg.len()
+        let eq = arg.find("=") ?? end
+        let flag = arg[0..eq]
+        match flag {
+            "--help" | "-h" | "--no-auth" | "--no-search" => {
+                let enabled = if eq == end { true } else {
+                    match arg[eq + 1..end] {
+                        "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
+                        "0" | "f" | "F" | "false" | "FALSE" | "False" => false,
+                        _ => return .Err("invalid boolean for $flag"),
+                    }
+                }
+                if flag == "--help" || flag == "-h" { out.help = enabled }
+                if flag == "--no-auth" {
+                    no_auth_set = true
+                    no_auth = enabled
+                }
+                // Search is always off for the native web foundation.
+            },
+            "--platform" | "--host" | "--port" | "--base-path" | "--title" |
+            "-p" | "--provider" | "--token" | "--auth" => {
+                let value = if eq < end { arg[eq + 1..end].clone() } else {
+                    if i == args.len() { return .Err("flag needs an argument: $flag") }
+                    let next = args[i].clone()
+                    i += 1
+                    next
+                }
+                match flag {
+                    "--platform" => {
+                        let (web,jobs,api) = js_platform(value)?
+                        if (web && out.web) || (jobs && out.jobs) || (api && out.api) {
+                            return .Err("duplicate serve platform")
+                        }
+                        out.web = out.web || web
+                        out.jobs = out.jobs || jobs
+                        out.api = out.api || api
+                    },
+                    "--host" => {
+                        if value != "127.0.0.1" { return .Err("--host must be 127.0.0.1") }
+                        out.host = value
+                    },
+                    "--port" => {
+                        match web_port(value) {
+                            .Ok(port) => out.port = port,
+                            .Err(_) => return .Err("--port must be a decimal number from 1 to 65535"),
+                        }
+                    },
+                    "--base-path" => {
+                        explicit_base = true
+                        match web_base(value) {
+                            .Ok(base) => out.base = base,
+                            .Err(_) => return .Err("invalid --base-path"),
+                        }
+                    },
+                    "--title" => out.title = value,
+                    "-p" | "--provider" => out.provider = value,
+                    "--token" => out.token = value,
+                    "--auth" => {
+                        if value != "none" && value != "bearer" {
+                            return .Err("--auth must be none or bearer")
+                        }
+                        auth_set = true
+                        out.auth = value
+                    },
+                    _ => {},
+                }
+            },
+            _ => return .Err("unknown serve argument"),
+        }
+    }
+    if !out.web && !out.api && out.jobs && !explicit_base { out.base = "" }
+    if !out.help && !out.web && !out.jobs && !out.api {
+        return .Err("serve requires web, jobs, or api")
+    }
+    if no_auth_set {
+        let mode = if no_auth { "none" } else { "bearer" }
+        if auth_set && out.auth != mode { return .Err("--auth conflicts with --no-auth") }
+        out.auth = mode
+    }
+    // The caller resolves the environment fallback and enforces a bearer token.
+    .Ok(out)
+}
+
+test "web parse accepts both platform forms and leaves bearer token resolution to caller" {
+    let .Ok(defaults) = web_parse(["web"]) else {
+        assert false
+        return
+    }
+    assert defaults.host == "127.0.0.1" && defaults.port == 8080 && defaults.base == "/ui"
+    assert defaults.web && !defaults.jobs && !defaults.api
+    assert defaults.auth == "bearer" && defaults.token == ""
+    let .Ok(options) = web_parse(["--platform=web", "--port", "65535", "--base-path=/chat/",
+        "--title=local=web", "-p", "ollama:tiny", "--no-search", "--no-auth"]) else {
+        assert false
+        return
+    }
+    assert options.port == 65535 && options.base == "/chat" && options.title == "local=web"
+    assert options.provider == "ollama:tiny" && options.auth == "none"
+    let .Ok(help) = web_parse(["-h"]) else {
+        assert false
+        return
+    }
+    assert help.help
+}
+
+test "serve parse keeps api explicit and preserves jobs-only base handling" {
+    let .Ok(api) = web_parse(["api"]) else { assert false; return }
+    assert api.api && !api.web && !api.jobs && api.base == "/ui" && api.auth == "bearer"
+    let .Ok(web_api) = web_parse(["web", "api", "--base-path=/"]) else { assert false; return }
+    assert web_api.api && web_api.web && !web_api.jobs && web_api.base == ""
+    let .Ok(jobs_api) = web_parse(["--platform", "jobs,api"]) else { assert false; return }
+    assert jobs_api.api && jobs_api.jobs && !jobs_api.web && jobs_api.base == "/ui"
+    let .Ok(mixed) = web_parse(["api", "--platform=jobs,web"]) else { assert false; return }
+    assert mixed.api && mixed.jobs && mixed.web && mixed.base == "/ui"
+    let .Ok(jobs) = web_parse(["jobs"]) else { assert false; return }
+    assert !jobs.api && jobs.jobs && !jobs.web && jobs.base == ""
+    let .Ok(custom_jobs) = web_parse(["jobs", "--base-path=/custom/"]) else { assert false; return }
+    assert custom_jobs.base == "/custom"
+}
+
+test "serve parse rejects repeated platforms across selection forms" {
+    assert web_parse(["api", "api"]).is_err()
+    assert web_parse(["web", "--platform=api,web"]).is_err()
+    assert web_parse(["--platform=api,jobs", "api"]).is_err()
+    assert web_parse(["--platform=api", "--platform=web,api"]).is_err()
+}
+
+test "web parse rejects unsupported platform, listener, paths, ports and auth conflicts" {
+    assert web_parse([]).is_err() && web_parse(["--platform", "telegram"]).is_err()
+    assert web_parse(["api", "telegram"]).is_err()
+    assert web_parse(["web", "--host=0.0.0.0"]).is_err()
+    assert web_parse(["web", "--base-path=/a/../b"]).is_err()
+    assert web_parse(["web", "--port=65536"]).is_err()
+    assert web_parse(["web", "--auth=passkey"]).is_err()
+    assert web_parse(["web", "--no-auth", "--auth=bearer"]).is_err()
+    assert web_parse(["web", "--auth=bearer", "--no-auth"]).is_err()
+    assert web_parse(["api", "--no-auth", "--auth=bearer"]).is_err()
+    assert web_parse(["web", "--token"]).is_err()
+    let .Err(message) = web_parse(["web", "--unknown=not-for-output"]) else {
+        assert false
+        return
+    }
+    assert message == "unknown serve argument"
+}

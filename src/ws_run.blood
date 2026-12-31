@@ -1,0 +1,189 @@
+namespace harness
+
+priv const WS_AUX_CAP: u64 = 8192
+priv const WS_TIMEOUT_NS: u64 = 120000000000
+priv const WS_DONE: str = "data: [DONE]\n\n"
+
+priv fn ws_error(status: u64, message: str) needs { ImageNative } {
+    let encoded = std.json.encode(message)
+    web_send(status,"{\"error\":{\"message\":$encoded}}")
+}
+
+priv fn ws_running(runs: WsRuns) -> bool {
+    let .Some(run) = runs.active else { return false }
+    !run.cancelled_requested
+}
+
+// Pump only bounded, authorized auxiliary requests. Delivery failures never
+// make the provider loop stop; only run state can request that it unwind.
+priv fn ws_tick(mut out: AskOutput) -> bool needs { ImageNative, std.sys.Clock } {
+    let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
+    let .Some(runs) = move ledger else { return false }
+    let running = ws_pump(mut runs)
+    out.web_runs = .Some(move runs)
+    running
+}
+
+priv fn ws_pump(mut runs: WsRuns) -> bool needs { ImageNative, std.sys.Clock } {
+    ws_prune(mut runs,std.sys.Clock.now())
+    if ws_running(runs) {
+        let buf = std.bytes.Bytes.zeroed(WS_AUX_CAP)
+        for _ in 0..8 {
+            let n = ImageNative.web_run_ctl(2,mut buf.slice_mut(0,buf.len()))
+            if n == 0 { break }
+            let raw = buf.to_str_range(0,n) catch { _ => continue }
+            let req = std.json.decode<WebRequest>(raw) catch { _ => continue }
+            ws_recover(req,req.handle,mut runs)
+            if !ws_running(runs) { break }
+        }
+    }
+    ws_running(runs)
+}
+
+priv fn ws_delta(mut out: AskOutput, text: str) -> bool needs { ImageNative } {
+    let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
+    let .Some(runs) = move ledger else { return false }
+    let ok = ws_record_delta(mut runs,text)
+    out.web_runs = .Some(move runs)
+    ok
+}
+
+priv fn ws_record_delta(mut runs: WsRuns, text: str) -> bool needs { ImageNative } {
+    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+    let .Some(run) = move active else { return false }
+    let written = run.text.len()
+    let ok = !run.cancelled_requested && text.len() <= 262144 && text.len() >= written
+    if ok && text.len() > written {
+        let frame = web_delta(run.slot.response,ws_seq(run),text[written..])
+        run.text = text.clone()
+        ws_publish(mut run,frame)
+    }
+    runs.active = .Some(move run)
+    ok
+}
+
+priv fn ws_text_message(json: str) -> bool {
+    try {
+        let choices = std.json.Cursor.new(json).field("choices")?
+        let .Some(choice) = choices.next_elem()? else { return false }
+        if choices.next_elem()?.is_some() { return false }
+        wa_text_delta(choice.field("message")?,true)?
+    } catch { _ => false }
+}
+
+priv fn ws_transfer(cfg: CliConfig, path: str, chat: WebChat, body: str, mut out: AskOutput) -> Result<str,str>
+needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    if !ws_tick(mut out) { return .Err("web run interrupted") }
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
+    defer { try std.sys.Signals.close(move watcher) }
+    defer { let _ = ImageNative.close() }
+    let base = if chat.provider == "ollama" { cfg.base_url.clone() } else if chat.provider == "chatgpt" {
+        let _ = gpt_open(path)?
+        let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
+        let wait = ImgWait { start: out.start, spin: false, keyboard: false, color: false, tint: "", web_runs: move ledger }
+        let discovered = gpt_discover_wait(watcher,mut wait)
+        out.web_runs = std.mem.replace<Option<WsRuns>>(mut wait.web_runs,.None)
+        discovered?
+    } else {
+        pv_open(path,chat.provider,chat.model,true)?
+    }
+    if !ws_tick(mut out) { return .Err("web run interrupted") }
+    let reply = ask_receive(watcher,mut out,base,body,0)?
+    if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || reply.content.is_empty() {
+        return .Err("incomplete response")
+    }
+    if !ws_delta(mut out,reply.content) { return .Err("web run interrupted") }
+    .Ok(reply.content.clone())
+}
+
+priv fn ws_commit(mut chat: WebChat, input: WebInput, slot: WebSlot, answer: str, mut out: AskOutput) -> bool
+needs { ImageNative, std.sys.Clock } {
+    if chat.id.is_empty() { chat.id = slot.id.clone(); chat.number = slot.number; chat.created = slot.at }
+    chat.updated = slot.at
+    chat.turns.push(WebTurn { user: input.text.clone(), answer: answer.clone(), client: slot.client.clone(), response: slot.response.clone(), at: slot.at })
+    let history = std.json.encode(chat)
+    let summary = std.json.encode(ws_meta(chat))
+    let payload = if history.len() <= 4000000 { "{\"chat\":$history,\"summary\":$summary}" } else { "" }
+    // No event-loop pump from here through the store and terminal publication.
+    if !ws_tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout || payload.is_empty() { return false }
+    ws_storage(4,payload,32) == "{}"
+}
+
+priv fn ws_settle(mut runs: WsRuns, committed: bool, now: u64) needs { ImageNative } {
+    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+    let .Some(run) = move active else { return }
+    let seq = ws_seq(run)
+    let frame = if run.cancelled_requested {
+        run.status = "cancelled"
+        let id = std.json.encode(run.slot.response)
+        web_frame("response.cancelled",seq,"{\"response_id\":$id,\"response\":{\"id\":$id,\"object\":\"response\",\"status\":\"cancelled\"}}")
+    } else if committed {
+        run.status = "completed"
+        web_finished(run.slot.response,run.model,seq,run.text)
+    } else {
+        run.status = "failed"
+        web_failed(run.slot.response,seq)
+    }
+    let end = if frame.ends_with(WS_DONE) { frame.len() - WS_DONE.len() } else { frame.len() }
+    ws_publish(mut run,frame[..end].clone())
+    ws_finish_listeners(mut run)
+    runs.active = .Some(move run)
+    ws_terminal(mut runs,now)
+}
+
+priv fn ws_post(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, mut runs: WsRuns)
+needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    ws_prune(mut runs,std.sys.Clock.now())
+    if runs.active.is_some() { ws_error(409,"Response already running"); return }
+    let .Ok(input) = web_input(req.body) else { ws_error(400,"Expected one user text message and stream:true"); return }
+    if (!input.provider.is_empty() && input.provider != name) || (!input.model.is_empty() && input.model != model) {
+        ws_error(400,"Provider and model are fixed at startup"); return
+    }
+    let chat = if req.sid.is_empty() {
+        WebChat { id: "", number: 0, provider: name.clone(), model: model.clone(), title: web_title(input.text), created: 0, updated: 0, turns: [] }
+    } else {
+        let .Some(prior) = ws_load(req.sid) else { ws_error(404,"Session not found"); return }
+        move prior
+    }
+    if chat.model != model || chat.provider != name || (!input.previous.is_empty() && input.previous != ws_meta(chat).last) {
+        ws_error(409,"Stale session or changed provider; reload or start a new chat"); return
+    }
+    let .Ok(body) = web_provider_request(chat,input.text) else { ws_error(400,"Invalid message history"); return }
+    if body.len() > 1048576 || chat.turns.len() >= 256 { ws_error(413,"Conversation limit reached; start a new chat"); return }
+    let ctl = std.bytes.Bytes.zeroed(1)
+    let handle = ImageNative.web_run_ctl(1,mut ctl.slice_mut(0,1))
+    if handle == 0 { return }
+    defer { let _ = ImageNative.web_run_ctl(3,mut ctl.slice_mut(0,1)) }
+
+    let client = std.json.encode(if input.client.is_empty() { req.request_key } else { input.client })
+    let sid = std.json.encode(chat.id)
+    let number = chat.number
+    let raw = ws_storage(3,"{\"id\":$sid,\"number\":$number,\"client\":$client}",4096)
+    if raw == "{}" { ws_recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}"); return }
+    let slot = std.json.decode<WebSlot>(raw) catch { _ => {
+        ws_recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
+        return
+    } }
+    // No event-loop pump between transport reservation and starting the POST.
+    // A disconnect observed after start only removes this subscriber.
+    if ImageNative.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
+    let run = ws_begin(slot,name,model,input.previous)
+    run.fresh_session = chat.id.is_empty()
+    run.listeners.push(WsListener { handle, after: 0 })
+    ws_publish(mut run,web_created(slot.response,model))
+    runs.active = .Some(move run)
+    let ledger = std.mem.replace<WsRuns>(mut runs,WsRuns {})
+    let out = AskOutput { flags: AskFlags {}, start: std.sys.Clock.now(), timeout: WS_TIMEOUT_NS, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
+    let committed = match ws_transfer(cfg,path,chat,body,mut out) {
+        .Ok(answer) => ws_commit(mut chat,input,slot,answer,mut out),
+        .Err(_) => { let _ = ws_tick(mut out); false },
+    }
+    let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
+    match move ledger {
+        .Some(restored) => {
+            runs = move restored
+            ws_settle(mut runs,committed,std.sys.Clock.now())
+        },
+        .None => {},
+    }
+}

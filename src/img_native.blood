@@ -1,0 +1,139 @@
+namespace harness
+
+// Files, libyaml, libcurl/TLS, PNG/GIF codecs and desktop clipboard only.
+// Generation, routing and terminal protocols live in Blood.
+extern service ImageNative {
+    fn mem23(settings: [u8]) -> u64 = "term_mem23";
+    fn db22(settings: [u8]) -> u64 = "term_db22";
+    fn proxy(settings: [u8]) -> u64 = "term_proxy";
+    fn js(op: u64, data: [u8], mut out: [u8]) -> u64 = "term_js";
+    fn jobs_io(op: u64, wire: [u8], mut out: [u8]) -> u64 = "term_jobs_io";
+    fn web_store(op: u64, data: [u8], mut out: [u8]) -> u64 = "term_web_store";
+    fn web_stream(op: u64, data: [u8]) -> u64 = "term_web_stream";
+    fn web_run_ctl(op: u64, mut out: [u8]) -> u64 = "term_web_run_ctl";
+    fn web_run_reply(handle: u64, status: u64, allow: [u8], body: [u8]) -> u64 = "term_web_run_reply";
+    fn web_run_sse(handle: u64, op: u64, data: [u8]) -> u64 = "term_web_run_sse";
+    fn web_open(settings: [u8], port: u64) -> u64 = "term_web_open";
+    fn web_next(mut output: [u8]) -> u64 = "term_web_next";
+    fn web_reply(code: u64, body: [u8]) -> u64 = "term_web_reply";
+    fn a35_start(model: [u8], tools: u64, ms: u64) -> u64 = "term_a35_start";
+    fn a35_bind(mount: [u8]) -> u64 = "term_a35_bind";
+    fn a35_ready() -> u64 = "term_a35_ready";
+    fn a35_read(kind: u64, mut out: [u8]) -> u64 = "term_a35_read";
+    fn a35_send(kind: u64, body: [u8]) -> u64 = "term_a35_send";
+    fn d33_start(path: [u8], name: [u8], model: [u8], ms: u64) -> u64 = "term_d33_start";
+    fn d33_name(mut out: [u8]) -> u64 = "term_d33_name";
+    fn d33_read(mut out: [u8]) -> u64 = "term_d33_read";
+    fn d33_submit(mount: [u8], suffix: [u8], body: [u8], thinking: [u8]) -> u64 = "term_d33_submit";
+    fn oc_start(path: [u8], selected: [u8], ms: u64, protocol: u64, path_model: [u8]) -> u64 = "term_oc_start";
+    fn oc_submit(mount: [u8], body: [u8]) -> u64 = "term_oc_submit";
+    fn oc_read(mut output: [u8]) -> u64 = "term_oc_read";
+    fn pv_open(path: [u8], name: [u8], model: [u8], mode: u64, mut out: [u8]) -> u64 = "term_pv_open";
+    fn pv_begin(body: [u8], ms: u64, mut out: [u8]) -> u64 = "term_pv_begin";
+    fn pv_list(path: [u8], request: [u8], mut out: [u8]) -> u64 = "term_pv_list";
+    fn gpt_read(status: u64, mut output: [u8]) -> u64 = "term_gpt_read";
+    fn gpt_stop() -> u64 = "term_gpt_stop";
+    fn open(path: [u8], mut output: [u8]) -> u64 = "term_img_open";
+    fn guard_open(path: [u8], mut output: [u8]) -> u64 = "term_guard_open";
+    fn close() -> u64 = "term_img_close";
+    fn http(prefix: [u8], body: [u8], action: u64, timeout_ms: u64) -> u64 = "term_img_http";
+    fn step(keyboard: u64) -> u64 = "term_img_step";
+    fn read(mut output: [u8]) -> u64 = "term_img_read";
+    fn pixels(data: [u8], width: u64, height: u64, mut output: [u8]) -> u64 = "term_img_pixels";
+    fn gif(data: [u8], frames: u64) -> u64 = "term_img_gif";
+    fn save(path: [u8], data: [u8], automatic: u64, check_only: u64) -> u64 = "term_img_save";
+    fn clip(data: [u8], gif: u64) -> u64 = "term_img_clip";
+}
+
+priv struct ImgWait {
+    start: u64,
+    spin: bool,
+    keyboard: bool,
+    color: bool,
+    tint: str,
+    next: u64 = 0,
+    web_runs: Option<WsRuns> = .None,
+}
+
+priv fn img_request(prefix: str, body: str, action: u64, ms: u64, mut wait: ImgWait, watcher: std.sys.SignalWatcher) -> Result<str,str>
+needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let status = ImageNative.http(std.bytes.of_str(prefix), std.bytes.of_str(body), action, ms)
+    while status == 3 {
+        if wait.web_runs.is_some() {
+            let ledger = std.mem.replace<Option<WsRuns>>(mut wait.web_runs,.None)
+            let .Some(runs) = move ledger else { return .Err("web run unavailable") }
+            let running = ws_pump(mut runs)
+            wait.web_runs = .Some(move runs)
+            if !running { return .Err("web run interrupted") }
+        }
+        let signal = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("cannot watch image signals") }
+        if signal.is_some() { return .Err("interrupted") }
+        let now = std.sys.Clock.now()
+        if wait.spin && now >= wait.next {
+            let frame = ui_progress(now - wait.start, wait.color, "Generating image", wait.keyboard, ui_size().cols.to_u64(), wait.tint)
+            if ui_write("\r\x1b[2K$frame") is .Err(msg) { return .Err(msg) }
+            wait.next = now + UI_SPIN_NS
+        }
+        status = ImageNative.step(if wait.keyboard { 1 } else { 0 })
+        if status == 4 {
+            let key = match ui_key() { .Ok(v) => v, .Err(_) => return .Err("interrupted") }
+            if key == "<esc>" || key == "<ctrl-c>" || key == "<eof>" { return .Err("interrupted") }
+            status = 3
+        }
+    }
+    if status == 1 { return .Err(if action == 0 { "proxy discovery timeout" } else { "image request timed out; generation may still finish remotely. No retry sent." }) }
+    if status == 2 { return .Err("image proxy response exceeds the byte limit or could not be buffered") }
+    if status == 0 { return .Err(if action == 0 { "cannot reach image proxy; check its URL, network and TLS" } else { "image transfer failed; the provider may have received it. No retry sent." }) }
+    if status != 200 { return .Err(img_http_error(status, action == 0)) }
+    let buffer = std.bytes.Bytes.zeroed(16384)
+    let n = ImageNative.read(mut buffer.slice_mut(0, buffer.len()))
+    if n == 0 || n > 36*1024*1024 { return .Err("invalid image proxy response length") }
+    if n > buffer.len() {
+        // Only copy a buffered reply. Never send a second generation.
+        buffer.resize(n, 0)
+        if ImageNative.read(mut buffer.slice_mut(0, n)) != n { return .Err("cannot read image reply") }
+    } else { buffer.resize(n, 0) }
+    let text = buffer.into_str() catch { std.Malformed { .. } => return .Err("image proxy response was not UTF-8") }
+    .Ok(move text)
+}
+
+priv fn img_transfer(payload: str, edit: bool, budget: u64, mut wait: ImgWait, watcher: std.sys.SignalWatcher) -> Result<std.bytes.Bytes,str>
+needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let doc = match img_request("", "", 0, std.num.min(10000, budget), mut wait, watcher) {
+        .Ok(text) => text,
+        .Err(msg) => return .Err(msg),
+    }
+    let prefix = match img_route(doc) { .Ok(v) => v, .Err(msg) => return .Err(msg) }
+    let elapsed = (std.sys.Clock.now() - wait.start)/1000000
+    if elapsed >= budget { return .Err("image timeout before generation") }
+    let body = match img_request(prefix, payload, if edit { 2 } else { 1 }, budget-elapsed, mut wait, watcher) {
+        .Ok(text) => text,
+        .Err(msg) => return .Err(msg),
+    }
+    img_response(body)
+}
+
+priv fn img_generate(payload: str, edit: bool, budget: u64, interactive: bool, spin: bool, tint: str) -> Result<std.bytes.Bytes,str>
+needs { ImageNative, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return .Err("cannot watch image signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    let stdin = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let keyboard = interactive && std.sys.Stdio.is_tty(0)
+    let mode: Option<std.sys.TtyMode> = .None
+    if keyboard {
+        let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => return .Err("cannot enter terminal mode") }
+        mode = .Some(saved)
+        if spin { let _ = ui_write("\x1b[?25l\x1b[?2004h") }
+    }
+    let wait = ImgWait { start: std.sys.Clock.now(), spin, keyboard, color: ui_color(), tint: tint.clone() }
+    let result = img_transfer(payload, edit, budget, mut wait, watcher)
+    if spin { let _ = ui_write("\r\x1b[2K") }
+    if mode is .Some(saved) {
+        if spin { let _ = ui_write("\x1b[?2004l\x1b[?25h") }
+        std.sys.Tty.restore(stdin, saved) catch { std.sys.IoError { .. } => return .Err("cannot restore terminal mode") }
+    }
+    result
+}

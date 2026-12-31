@@ -1,0 +1,50 @@
+namespace harness
+
+priv fn jobs_active_page(raw: str, name: str) -> Result<(str,u64,bool),str> {
+    let invalid = "invalid runs array"
+    let docs = std.json.Cursor.new(raw)
+    let doc = docs.next_doc() catch { _ => return .Err(invalid) }
+    let .Some(rows) = doc else { return .Err(invalid) }
+    let kind = rows.kind() catch { _ => return .Err(invalid) }
+    if !docs.at_end() || kind != .Array { return .Err(invalid) }
+
+    let out = "["
+    let total: u64 = 0
+    let active = false
+    let job_name = std.json.encode(name)
+    while (rows.next_elem() catch { _ => return .Err(invalid) }) is .Some(row) {
+        total = total + 1
+        let status = jobs_value(row, "status")
+        if status != "queued" && status != "claimed" && status != "running" { continue }
+        if active { out.push(",") }
+        active = true
+        let job_id = std.json.encode(jobs_value(row, "job_id"))
+        let run_id = std.json.encode(jobs_value(row, "id"))
+        let state = std.json.encode(status)
+        let scheduled = std.json.encode(jobs_value(row, "scheduled_for"))
+        let worker = std.json.encode(jobs_value(row, "worker_id"))
+        out.push("{\"job_id\":$job_id,\"job_name\":$job_name,\"run_id\":$run_id,\"status\":$state,\"scheduled_for\":$scheduled")
+        let started = jobs_value(row, "started_at")
+        if !started.is_empty() { out.push(",\"started_at\":${std.json.encode(started)}") }
+        out.push(",\"worker_id\":$worker}")
+    }
+    out.push("]")
+    .Ok((out,total,active))
+}
+
+test "jobs active page counts all rows and projects only active fields" {
+    let raw = r#"[{"id":"run_q","job_id":"job_1","status":"queued","started_at":null,"stdout":"secret"},{"id":"run_c","status":"claimed","env":{"KEY":"secret"}},{"id":"run_r","status":"running","started_at":"2026-01-02T03:04:05Z","worker_id":"w1"},{"id":"run_done","status":"succeeded"}]"#
+    let (out,total,active) = jobs_active_page(raw, "a\"b").value()?
+    assert total == 4 && active
+    assert !out.contains("secret") && !out.contains("run_done")
+    let rows = std.json.Cursor.new(out)
+    assert rows.index(0)?.field("run_id")?.as_str()? == "run_q"
+    assert rows.index(0)?.field("job_name")?.as_str()? == "a\"b"
+    assert rows.index(0)?.get_field("started_at")?.is_none()
+    assert rows.index(1)?.field("status")?.as_str()? == "claimed"
+    assert rows.index(2)?.field("started_at")?.as_str()? == "2026-01-02T03:04:05Z"
+    assert rows.index(2)?.field("worker_id")?.as_str()? == "w1"
+    let (empty,count,has_active) = jobs_active_page(r#"[{"status":"succeeded"}]"#, "job").value()?
+    assert empty == "[]" && count == 1 && !has_active
+    assert jobs_active_page("{}", "job").is_err()
+}

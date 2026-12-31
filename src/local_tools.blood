@@ -1,0 +1,216 @@
+namespace harness
+
+// Measured with Go ask --tools all on a standalone config. Script execution
+// and media inspection are separate opt-ins, as on the Go command line.
+priv const LOCAL_ALL: str = "ask_user,cancel_agent,continue_agent,edit_file,glob,grep,image_generate,initiate_handover,list_agents,manage_workspace,queue_agent,read_file,run_agent_script,shell,show_media,spawn_agent,unified_diff,view_image,wait_agent,wait_for_jobs,write_file"
+
+priv fn local_contains(names: str, name: str) -> bool {
+    if names.is_empty() || name.is_empty() || name.contains(",") { return false }
+    for n in names.split(",") { if n == name { return true } }
+    false
+}
+
+priv fn local_selection(value: str) -> Result<(str,bool),str> {
+    let raw = value.trim()
+    if raw == "none" { return .Ok(("",false)) }
+    if raw == "all" || raw == "*" { return .Ok((LOCAL_ALL.clone(),false)) }
+    let names = ""
+    let code = false
+    if raw.is_empty() { return .Err("--tools needs a name") }
+    for part in raw.split(",") {
+        let key = part.trim()
+        let name = if key == "show_image" { "show_media" } else { key.clone() }
+        if name == "spawn_script" && !code { code = true; continue }
+        if (name != "inspect_media" && !local_contains(LOCAL_ALL,name)) || local_contains(names,name) {
+            return .Err("--tools: unknown or repeated tool name")
+        }
+        if !names.is_empty() { names.push(",") }
+        names.push(name)
+    }
+    if local_contains(names,"spawn_agent") {
+        for control in ["wait_agent","continue_agent","cancel_agent","list_agents"] {
+            if !local_contains(names,control) { names.push(",$control") }
+        }
+    }
+    if !code && names.is_empty() { return .Err("--tools needs a name") }
+    .Ok((move names,code))
+}
+
+priv fn code_read_bit(name: str) -> u64 {
+    match name {
+        "read_file" => 1,
+        "grep" => 2,
+        "glob" => 4,
+        _ => 0,
+    }
+}
+
+// Only literal tokens in a valid flag value can opt in, never expanded names.
+priv fn code_read_mask(value: str) -> u64 {
+    if local_selection(value).is_err() { return 0 }
+    let mask: u64 = 0
+    for part in value.split(",") { mask = mask | code_read_bit(part.trim()) }
+    mask
+}
+
+// The live selection can remove an opt-in, but cannot add one.
+priv fn code_read_effective(mask: u64, names: str) -> u64 {
+    let selected: u64 = 0
+    for name in names.split(",") { selected = selected | code_read_bit(name) }
+    mask & selected
+}
+
+// Check the original flag value, never the expanded or profile-filtered names.
+priv fn local_child_opt_in(value: str) -> bool {
+    let spawn = false
+    let read = false
+    for part in value.split(",") {
+        let name = part.trim()
+        if name == "spawn_agent" { spawn = true }
+        if name == "read_file" { read = true }
+    }
+    spawn && read && !local_selection(value).is_err()
+}
+
+priv fn local_native(op: str,payload: str) -> Result<str,str> needs { McpNative } {
+    let limit: u64 = if op == "check" || op == "turn" || op == "clear" ||
+        op == "child_mode" || op == "agent_note" || op == "agent_forget" || op == "agent_name" || op == "agent_idle" { 4096 } else { 4*1024*1024 }
+    let buffer = std.bytes.Bytes.zeroed(limit)
+    let n = McpNative.local(std.bytes.of_str(op),std.bytes.of_str(payload),mut buffer.slice_mut(0,limit))
+    if n == 0 || n > limit { return .Err("Local result too large; operation not retried") }
+    let text = buffer.to_str_range(1,n) catch { std.Malformed { .. } => return .Err("Local result was not UTF-8") }
+    if buffer.view_of()[0] == 43u8 { .Ok(move text) } else { .Err(move text) }
+}
+
+// Built only from a trusted installed chat profile after terminal consent.
+priv struct LocalMemory {
+    root: str,
+    key: str,
+    names: str,
+}
+
+priv fn local_open(names: str, provider: str, model: str,path: str,base: str,child_read: bool = false,
+    memory: Option<LocalMemory> = .None, spawn_cap: u64 = 0) -> Result<str,str> needs { McpNative } {
+    let p = std.json.encode("$provider:$model")
+    let config = std.json.encode(path)
+    let transport = std.json.encode(base)
+    let read = if child_read { "true" } else { "false" }
+    let selection = std.json.encode(names)
+    let extra = ""
+    if memory is .Some(scope) {
+        let root = std.json.encode(scope.root)
+        let key = std.json.encode(scope.key)
+        let tools: Vec<str> = []
+        for name in scope.names.split(",") { tools.push(name.clone()) }
+        let enabled = std.json.encode(tools)
+        extra = ",\"memory\":{\"root\":$root,\"key\":$key,\"names\":$enabled}"
+    }
+    if spawn_cap > 0 { extra.push(",\"spawn_cap\":$spawn_cap") }
+    local_native("open","{\"names\":$selection,\"provider\":$p,\"config\":$config,\"base\":$transport,\"child_read\":$read$extra}")
+}
+
+priv fn local_request(name: str,args: str) -> str {
+    let key = std.json.encode(name)
+    "{\"name\":$key,\"arguments\":$args}"
+}
+
+priv fn local_child_approval(name: str,args: str) -> Result<str,str> needs { McpNative } {
+    if name != "spawn_agent" && name != "continue_agent" { return .Ok("") }
+    local_native("agent_note",local_request(name,args))
+}
+
+priv fn local_interactive(watcher: std.sys.SignalWatcher,mut s: ChatState,call: CodeCall) -> Result<str,str>
+needs { ImageNative,MdParser, McpNative,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty } {
+    let request = local_request(call.name,call.arguments)
+    let mode = match local_native("check",request) {
+        .Ok(v) => v,
+        .Err(e) => return .Ok("Tool error: $e"),
+    }
+    if s.spawn_cap > 0 && (call.name == "spawn_agent" || call.name == "continue_agent") {
+        if mode != "confirm" { return .Ok("Tool call denied: native child approval unavailable") }
+        return mcp_interactive(watcher,mut s,call,true)
+    }
+    if mode == "confirm" && !s.guard.base.is_empty() && g26_eligible(call.name) {
+        return g26_chat(watcher,mut s,call,request)
+    }
+    if mode == "confirm" { return mcp_interactive(watcher,mut s,call,true) }
+    if call.name == "ask_user" || call.name == "show_media" {
+        let _ = ui_write("\x1b[2J\x1b[H")?
+        s.previous = ""
+    }
+    match local_native("call",request) {
+        .Ok(v) => {
+            if call.name == "show_media" {
+                let _ = ui_write("\r\n[Enter or Esc to return to chat]")?
+                loop {
+                    let ready = ui_await_input(watcher,ui_size()) catch { std.sys.IoError { .. } => return .Err("Preview input failed") }
+                    if ready.is_none() { return .Err("exit") }
+                    if ready is .Some(false) { continue }
+                    let key = chat_key()?
+                    if key == "<ctrl-c>" { return .Err("interrupted") }
+                    if key == "<eof>" { return .Err("exit") }
+                    if key == "<enter>" || key == "<esc>" || key == "q" { break }
+                }
+            }
+            .Ok(move v)
+        },
+        .Err(e) => .Ok("Tool error: $e"),
+    }
+}
+
+priv fn local_ask(watcher: std.sys.SignalWatcher,name: str,args: str,out: AskOutput) -> Result<B01Output,str>
+needs { ImageNative,MdParser,McpNative,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty } {
+    let req = local_request(name,args)
+    let mode = match local_native("check",req) {
+        .Ok(v) => v,
+        .Err(e) => return .Ok(b01_tool_error(e)),
+    }
+    if mode == "confirm" && !out.flags.guard.base.is_empty() && g26_eligible(name) {
+        return g26_ask(watcher,out,req)
+    }
+    if mode == "confirm" { return .Ok(mcp_ask(watcher,name,args,true)) }
+    match local_native("call",req) {
+        .Ok(v) => .Ok(B01Output {text:v}),
+        .Err(e) => .Ok(b01_tool_error(e)),
+    }
+}
+
+priv fn local_script(name: str) -> bool {
+    name == "spawn_script" || name == "wait_script" || name == "cancel_script"
+}
+
+test "all matches standalone Go and never implies script or optional inspection" {
+    let .Ok((names,code)) = local_selection("all") else { assert false; return }
+    assert names.split(",").len() == 21 && !code && !local_contains(names,"inspect_media")
+    assert !local_contains(names,"shell,grep") && !local_contains(names,"read")
+    let .Ok((selected,cells)) = local_selection("glob, spawn_agent,spawn_script") else { assert false; return }
+    assert cells && local_contains(selected,"wait_agent") && !local_contains(selected,"queue_agent")
+    assert local_selection("glob,glob").is_err() && local_selection("shell,unknown").is_err()
+}
+
+test "child read requires both literal names in valid CSV" {
+    assert local_child_opt_in(" read_file , spawn_agent ")
+    assert local_child_opt_in("spawn_agent,show_image,read_file,spawn_script")
+    assert !local_child_opt_in("all") && !local_child_opt_in("*") && !local_child_opt_in("none")
+    assert !local_child_opt_in("spawn_agent") && !local_child_opt_in("read_file,continue_agent")
+    assert !local_child_opt_in("spawn_agent,read") && !local_child_opt_in("spawn_agent,Read_File")
+    assert !local_child_opt_in("spawn_agent,read_file,all") && !local_child_opt_in("spawn_agent,read_file,")
+    assert !local_child_opt_in("spawn_agent,read_file,read_file")
+    assert !local_child_opt_in("spawn_agent,read_file,show_image,show_media")
+}
+
+test "code reads require valid literal opt-ins" {
+    assert code_read_mask("all") == 0 && code_read_mask("*") == 0 && code_read_mask("none") == 0
+    assert code_read_mask("read_file") == 1 && code_read_mask("grep") == 2 && code_read_mask("glob") == 4
+    assert code_read_mask("\tgrep, spawn_script, glob , read_file  ") == 7
+    assert code_read_mask("read_file,grep_extra") == 0 && code_read_mask("spawn_script,not_glob") == 0
+    assert code_read_mask("read_file,read_file") == 0 && code_read_mask("glob,") == 0
+}
+
+test "profile-filtered code reads intersect exact native names" {
+    let mask = code_read_mask("glob,grep,spawn_script")
+    assert code_read_effective(mask,"read_file,glob,shell") == 4
+    assert code_read_effective(mask,"glob_extra,not_grep,read_file") == 0
+    assert code_read_effective(mask,"") == 0 && code_read_effective(code_read_mask("all"),LOCAL_ALL) == 0
+    assert code_read_effective(15,"read_file,grep,glob") == 7
+}

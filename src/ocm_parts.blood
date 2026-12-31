@@ -1,0 +1,54 @@
+namespace harness
+
+priv fn ocm_parts_decode(raw: str) -> Result<str,str> fails { std.json.Bad, B09ChatEncodeError } {
+    let invalid = "invalid Messages content part"
+    if b09_check_fragment(raw)? != .Array { return .Err(invalid) }
+    let parts = std.json.Cursor.new(raw)
+    let out = "["
+    while (parts.next_elem()?) is .Some(part) {
+        if part.kind()? != .Object || !oc_assistant_unique(part)? { return .Err(invalid) }
+        if out.len() > 1 { out.push(",") }
+        match part.field("type")?.as_str()? {
+            "input_text" => {
+                let text = part.field("text")?.as_str()?.clone()
+                if text.contains("\0") { return .Err(invalid) }
+                out.push("{\"type\":\"text\",\"text\":")
+                out.push(std.json.encode(text))
+                out.push("}")
+            },
+            "input_image" => {
+                let url = part.field("image_url")?.as_str()?.clone()
+                if !ocr_parts_image_url(url) { return .Err(invalid) }
+                let comma = url.find(",") catch { std.NotFound { .. } => return .Err(invalid) }
+                let media_type = url["data:".len()..comma - ";base64".len()].clone()
+                let data = url[comma + 1..]
+                out.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\"")
+                b09_push_member(mut out, "media_type", std.json.encode(media_type))
+                b09_push_member(mut out, "data", std.json.encode(data))
+                out.push("}}")
+            },
+            _ => return .Err(invalid),
+        }
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+priv fn ocm_parts(raw: str) -> Result<str,str> {
+    ocm_parts_decode(raw) catch { _ => .Err("invalid Messages content part") }
+}
+
+test "Messages parts preserve order and convert inline images to base64 sources" {
+    let raw = r#"[{"type":"input_text","text":"a\n\"b\""},{"type":"input_image","image_url":"data:image/webp;base64,+/8=","detail":"low"},{"type":"input_text","text":"end"}]"#
+    let expected = r#"[{"type":"text","text":"a\n\"b\""},{"type":"image","source":{"type":"base64","media_type":"image/webp","data":"+/8="}},{"type":"text","text":"end"}]"#
+    assert ocm_parts(raw) == .Ok(expected)
+}
+
+test "Messages parts reject remote images and malformed content" {
+    for url in ["https://example.invalid/image", "//example.invalid/image", "data:image/png;base64,AA=A"] {
+        assert ocm_parts("[{\"type\":\"input_image\",\"image_url\":\"$url\"}]").is_err()
+    }
+    for raw in [r#"[{"type":"input_text","text":null}]"#, r#"[{"type":"file"}]"#, "[] []"] {
+        assert ocm_parts(raw).is_err()
+    }
+}

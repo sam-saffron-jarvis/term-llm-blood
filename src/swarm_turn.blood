@@ -1,0 +1,130 @@
+namespace harness
+
+priv const SWARM_TRANSFER_NS: u64 = 120_000_000_000
+priv const SWARM_REQUEST_LIMIT: u64 = 8 * 1024 * 1024
+priv const SWARM_ANSWER_LIMIT: u64 = 8 * 1024
+priv const SWARM_TURN_CALL_LIMIT: u64 = 8
+
+priv fn swarm_turn_body(builder: V04RequestBuilder, model: str, defs: str) -> Result<str,str> {
+    let body = builder.encode_request(V04RequestOptions {
+        model: model.clone(), stream: true, include_usage: .None, include_read_file_tool: false,
+    }) catch { _ => return .Err("cannot encode provider request") }
+    if body.len() > SWARM_REQUEST_LIMIT { return .Err("provider request exceeds 8 MiB") }
+    if defs.is_empty() { return .Ok(body) }
+    // Reuse the JSON-only merger. Its public wrapper also imposes the smaller
+    // legacy HTTP limit; use the same merger directly above that envelope.
+    let merged = if body.len() + defs.len() + 16 <= V03_BODY_LIMIT {
+        mcp_body(body, defs)
+    } else {
+        mcp_body_merge(body, defs) catch { _ => .Err("cannot encode provider request") }
+    }
+    let wire = match merged {
+        .Ok(value) => value,
+        .Err(_) => return .Err("cannot encode provider request"),
+    }
+    if wire.len() > SWARM_REQUEST_LIMIT { return .Err("provider request exceeds 8 MiB") }
+    .Ok(wire)
+}
+
+priv fn swarm_turn_now(watcher: std.sys.SignalWatcher, deadline: u64) -> Result<u64,str>
+needs { std.sys.Clock, std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch {
+        std.sys.IoError { .. } => return .Err("provider round failed"),
+    }
+    if signal.is_some() { return .Err("interrupted") }
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .Err("swarm member timed out") }
+    .Ok(now)
+}
+
+priv fn swarm_final_text(reply: B40ReplayTurn) -> Result<str,str> {
+    if !reply.refusal.is_empty() { return .Err("provider refused") }
+    if reply.finish_reason != "stop" || !reply.tool_calls.is_empty() {
+        return .Err("provider round failed")
+    }
+    let text = b22_go_trim(reply.content)
+    if text.is_empty() { return .Err("provider returned no final text") }
+    if text.len() > SWARM_ANSWER_LIMIT { return .Err("provider final text exceeds 8 KiB") }
+    .Ok(text)
+}
+
+priv fn swarm_turn_calls(reply: B40ReplayTurn, tools: [str]) -> Result<Vec<B36HistoryCall>,str> {
+    if reply.finish_reason != "tool_calls" || reply.tool_calls.is_empty() ||
+       reply.tool_calls.len() > SWARM_TURN_CALL_LIMIT { return .Err("invalid provider tool call") }
+
+    // The pinned Responses adapter assembles fragments and emits each full
+    // call once, in index order, at response.completed. Do not infer fallback IDs.
+    let calls: Vec<B36HistoryCall> = []
+    let ids: Set<str> = Set.new()
+    let previous: i64 = -1
+    for call in reply.tool_calls {
+        let .Some(index) = call.index else { return .Err("invalid provider tool call") }
+        let key = call.id.trim()
+        if index <= previous || key.is_empty() || !ids.insert(move key) || call.arguments.is_empty() {
+            return .Err("invalid provider tool call")
+        }
+        previous = index
+        let advertised = false
+        if call.name == "board_read" || call.name == "board_post" {
+            for name in tools {
+                if name == call.name { advertised = true; break }
+            }
+        }
+        if !advertised { return .Err("provider requested an unadvertised tool") }
+        if swarm_board_validate(call.name, call.arguments).is_err() { return .Err("invalid provider tool call") }
+        calls.push(B36HistoryCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+    }
+    .Ok(move calls)
+}
+
+pub fn swarm_turns(watcher: std.sys.SignalWatcher, job: SwarmJob) -> Result<str,str>
+needs { SwarmNative, ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net,
+        std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let deadline = std.sys.Clock.now() + SWARM_TRANSFER_NS
+    let builder = v04_request_new_with_system(job.system, job.prompt)
+    let defs = if job.tools.is_empty() { "" } else { swarm_board_defs(job.tools.view_of()) }
+    let cursor: u64 = 0
+    for turn in 0..job.max_turns {
+        let _ = swarm_turn_now(watcher, deadline)?
+        let body = swarm_turn_body(builder, job.model, defs)?
+        let now = swarm_turn_now(watcher, deadline)?
+        let out = AskOutput {
+            flags: AskFlags {}, start: now, timeout: deadline - now,
+            rich: false, color: false, interactive: false, spinner: false, quiet_reply: true,
+        }
+        let result = ask_receive(watcher, mut out, job.base, body, turn)
+        let _ = swarm_turn_now(watcher, deadline)?
+        let reply = match result {
+            .Ok(value) => value,
+            .Err(message) => {
+                if message == "interrupted" { return .Err("interrupted") }
+                // The generic transport can include provider-controlled diagnostics.
+                return .Err("provider round failed")
+            },
+        }
+        if !reply.refusal.is_empty() { return .Err("provider refused") }
+        if reply.tool_calls.is_empty() { return swarm_final_text(reply) }
+        if reply.finish_reason != "tool_calls" { return .Err("provider round failed") }
+
+        // Each POST counts. A tool exchange is useful only if another POST can
+        // carry its results; never perform board effects on a last request.
+        if turn + 1 >= job.max_turns { return .Err("swarm max-turns exceeded") }
+        let calls = swarm_turn_calls(reply, job.tools.view_of())?
+        let results: Vec<(str,str)> = []
+        for call in calls {
+            let _ = swarm_turn_now(watcher, deadline)?
+            let result = swarm_board_call_until(watcher, job, call.name, call.arguments, mut cursor, deadline)
+            let _ = swarm_turn_now(watcher, deadline)?
+            match result {
+                .Ok(value) => results.push((call.id.clone(), value)),
+                .Err(message) => {
+                    if message == "interrupted" { return .Err("interrupted") }
+                    return .Err("board tool failed")
+                },
+            }
+        }
+        builder.push_assistant(reply.content, move calls)
+        for (id, text) in results { builder.push_tool_result(id, text) }
+    }
+    .Err("swarm max-turns exceeded")
+}

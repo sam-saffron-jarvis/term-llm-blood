@@ -1,0 +1,360 @@
+namespace harness
+
+priv fn ask_flag_bool(flag: str, value: str) -> Result<bool, str> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Ok(false),
+        _ => .Err("invalid boolean for $flag: '$value'"),
+    }
+}
+
+/// Extract live ask options while preserving inherited options and operands for
+/// v12. Detached values can look like options, `--`, or agent shortcuts.
+pub fn ask_flags(args: [str]) -> Result<AskFlags, str> {
+    let out = AskFlags {}
+    let tools_set = false
+    let marked: Vec<u64> = []
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if arg.len() > 1 && arg.starts_with("@") { marked.push(out.args.len()) }
+            out.args.push(arg)
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            out.args.push(arg)
+            continue
+        }
+
+        // -t takes no separate value and may precede other shorthands, e.g.
+        // -tfpath. -t=BOOL consumes the rest of the token as its value.
+        let short_at: u64 = 1
+        if arg.starts_with("-t") {
+            while short_at + 1 < arg.len() && arg.byte(short_at) == 't' && arg.byte(short_at + 1) != '=' {
+                out.text = true
+                short_at += 1
+            }
+        }
+        if short_at > 1 {
+            if arg.byte(short_at) == '-' {
+                return .Err("invalid shorthand flag: $arg")
+            }
+            arg = "-${arg[short_at..arg.len()]}"
+        }
+        let end = arg.len()
+        let value_start = end
+        let inline = false
+        let flag = if arg.starts_with("--") {
+            let at = arg.find("=") ?? end
+            if at < end {
+                value_start = at + 1
+                inline = true
+            }
+            arg[0..at].clone()
+        } else if arg.starts_with("-f") || arg.starts_with("-a") || arg == "-t" || arg.starts_with("-t=") {
+            if end > 2 {
+                value_start = if arg.byte(2) == '=' { 3 } else { 2 }
+                inline = true
+            }
+            arg[0..2].clone()
+        } else {
+            arg.clone()
+        }
+        match flag {
+            "-t" | "--text" | "--json" | "--stats" | "--porcelain" | "--trace" | "--no-spinner" | "--no-search" | "--no-web-fetch" => {
+                let enabled = if inline {
+                    match ask_flag_bool(flag, arg[value_start..end]) {
+                        .Ok(value) => value,
+                        .Err(message) => return .Err(message),
+                    }
+                } else { true }
+                match flag {
+                    "-t" | "--text" => out.text = enabled,
+                    "--json" => out.json = enabled,
+                    "--stats" => out.stats = enabled,
+                    "--porcelain" => out.porcelain = enabled,
+                    "--trace" => out.trace = enabled,
+                    "--no-spinner" => out.no_spinner = enabled,
+                    _ => {}, // Search and web fetching are unavailable either way.
+                }
+            },
+            "--auto" => {
+                if !out.approval_cli.is_empty() { return .Err("approval flags are mutually exclusive") }
+                if inline && !ask_flag_bool("--auto",arg[value_start..end])? { return .Err("use --approval prompt") }
+                out.approval_cli = "auto"
+            },
+            "--strict-mcp-config" => {
+                out.mcp_strict = if inline { ask_flag_bool(flag,arg[value_start..end])? } else { true }
+            },
+            "--approval" | "--mcp" | "--mcp-config" | "--tools" | "--file" | "-f" | "--timeout" | "--inline-max-bytes" | "--agent" | "-a" | "--skills" => {
+                let value = if inline {
+                    arg[value_start..end].clone()
+                } else {
+                    if i == args.len() { return .Err("flag needs an argument: $flag") }
+                    let next = args[i].clone()
+                    i += 1
+                    next
+                }
+                if flag == "--approval" {
+                    if !out.approval_cli.is_empty() { return .Err("approval flags are mutually exclusive") }
+                    out.approval_cli = g26_flag(value)?
+                } else if flag == "--mcp" || flag == "--mcp-config" {
+                    if value.trim().is_empty() { return .Err("$flag requires a value") }
+                    if flag == "--mcp" { out.mcp_names = value } else { out.mcp_sources.push(value) }
+                } else if flag == "--tools" {
+                    if tools_set { return .Err("--tools may only be specified once") }
+                    tools_set = true
+                    let (selected,cells) = local_selection(value)?
+                    out.code_read = code_read_mask(value)
+                    out.child_read = local_child_opt_in(value)
+                    out.allow_read = selected == "read_file" && !cells
+                    if !out.allow_read { out.local_names = selected }
+                    out.code_enabled = cells
+                } else if flag == "--agent" || flag == "-a" {
+                    out.agent = value
+                } else if flag == "--skills" {
+                    out.skills = .Some(value)
+                } else if flag == "--timeout" {
+                    if value.is_empty() { return .Err("--timeout requires a nonempty duration") }
+                    out.timeout = value
+                } else if flag == "--inline-max-bytes" {
+                    out.inline_max_bytes = value
+                } else {
+                    if value.is_empty() { return .Err("$flag requires a nonempty path") }
+                    out.files.push(value)
+                }
+            },
+            _ => {
+                if i < args.len() && (arg == "-m" || arg == "--system-message" || arg == "-p" ||
+                    arg == "--provider" || arg == "--max-turns" || arg == "--max-output-tokens") {
+                    out.args.push(arg)
+                    out.args.push(args[i].clone())
+                    i += 1
+                } else {
+                    out.args.push(arg)
+                }
+            },
+        }
+    }
+    // The final explicit value wins, unless empty. Otherwise strip every
+    // marked operand and use the last shortcut, regardless of `--`.
+    if out.agent.is_empty() && !marked.is_empty() {
+        let next: u64 = 0
+        let forwarded: Vec<str> = []
+        for j in 0..out.args.len() {
+            let value = out.args[j].clone()
+            if next < marked.len() && marked[next] == j {
+                out.agent = value[1..value.len()].clone()
+                next += 1
+            } else {
+                forwarded.push(value)
+            }
+        }
+        out.args = forwarded
+    }
+    .Ok(out)
+}
+
+test "ask flags preserve inherited values and the positional marker" {
+    let .Ok(flags) = ask_flags(["-m", "--", "--provider", "--tools", "--max-turns", "2",
+        "--max-output-tokens=30", "hello", "--", "--trace", "-f", "--timeout=1s"]) else {
+        assert false
+        return
+    }
+    assert !flags.trace && !flags.allow_read && flags.timeout.is_empty() && flags.files.is_empty()
+    let .Ok(parsed) = v12_parse_ask_cli(flags.args, false) else {
+        assert false
+        return
+    }
+    assert parsed.system_message == .Some("--")
+    assert parsed.provider == "--tools"
+    assert parsed.max_turns == 2 && parsed.max_output_tokens == 30
+    assert parsed.prompt == "hello --trace -f --timeout=1s"
+    for flag in ["-m", "--system-message", "-p", "--provider", "--max-turns", "--max-output-tokens"] {
+        let .Ok(scanned) = ask_flags([flag.clone(), "--trace"]) else {
+            assert false
+            return
+        }
+        assert !scanned.trace && scanned.args.len() == 2 && scanned.args[1] == "--trace"
+    }
+}
+
+test "ask flags extract output settings and literal repeatable files" {
+    let .Ok(flags) = ask_flags(["hello", "--text=false", "-tfé.txt:2-", "--file", "--json",
+        "--file=a,b", "-f= path ", "--no-search", "--no-web-fetch", "--porcelain", "--json=true",
+        "--trace", "--tools", "read_file", "--timeout=1s", "--timeout", "500ms", "world"]) else {
+        assert false
+        return
+    }
+    assert flags.text && flags.porcelain && flags.json && flags.trace && flags.allow_read
+    assert flags.timeout == "500ms"
+    assert flags.files.len() == 4
+    assert flags.files[0] == "é.txt:2-" && flags.files[1] == "--json"
+    assert flags.files[2] == "a,b" && flags.files[3] == " path "
+    assert flags.args.len() == 2 && flags.args[0] == "hello" && flags.args[1] == "world"
+    let .Ok(other) = ask_flags(["--tools=read_file", "-t", "-t=false", "--no-search=false", "--timeout=-1s"]) else {
+        assert false
+        return
+    }
+    assert other.allow_read && !other.text && other.timeout == "-1s"
+}
+
+test "ask stats is an attached-only boolean and the last setting wins" {
+    let .Ok(off) = ask_flags(["--stats", "--stats=false", "question"]) else {
+        assert false
+        return
+    }
+    assert !off.stats && off.args.len() == 1 && off.args[0] == "question"
+
+    let .Ok(on) = ask_flags(["--stats=false", "--stats", "false"]) else {
+        assert false
+        return
+    }
+    assert on.stats && on.args.len() == 1 && on.args[0] == "false"
+
+    let .Ok(attached) = ask_flags(["--stats=false", "--stats=TRUE"]) else {
+        assert false
+        return
+    }
+    assert attached.stats && attached.args.is_empty()
+    assert ask_flags(["--stats=maybe"]).is_err()
+    assert ask_flags(["--stats="]).is_err()
+}
+
+test "ask stats leaves detached option values and literal operands alone" {
+    let .Ok(flags) = ask_flags(["--file", "--stats", "--system-message", "--stats=maybe",
+        "question", "--", "--stats", "--stats=true"]) else {
+        assert false
+        return
+    }
+    assert !flags.stats && flags.files.len() == 1 && flags.files[0] == "--stats"
+    let .Ok(parsed) = v12_parse_ask_cli(flags.args, false) else { assert false; return }
+    assert parsed.system_message == .Some("--stats=maybe")
+    assert parsed.prompt == "question --stats --stats=true"
+}
+
+test "ask flags reject missing and unsupported values" {
+    for flag in ["--tools", "--file", "-f", "--timeout", "--tools=", "--file=", "-f=", "--timeout=",
+        "--tools=read_file,unknown", "--text=sometimes", "--no-web-fetch=maybe", "--agent", "-a", "--skills"] {
+        assert ask_flags([flag.clone()]).is_err()
+    }
+}
+
+test "ask flags mark child reads only on a validated literal tool list" {
+    for args in [["--tools=spawn_agent,read_file", "hello"],
+        ["--tools", " read_file, spawn_agent, show_image "]] {
+        let .Ok(flags) = ask_flags(args) else { assert false; return }
+        assert flags.child_read && !flags.allow_read
+    }
+    for value in ["all", "*", "none", "spawn_agent", "read_file", "spawn_agent,show_image"] {
+        let .Ok(flags) = ask_flags(["--tools", value.clone()]) else { assert false; return }
+        assert !flags.child_read
+    }
+    for value in ["spawn_agent,read_file,unknown", "spawn_agent,read_file,read_file"] {
+        assert ask_flags(["--tools", value.clone()]).is_err()
+    }
+    for args in [["--tools=spawn_agent,read_file", "--tools=all"], ["--tools=all", "--tools=spawn_agent,read_file"],
+        ["--tools=spawn_agent,read_file", "--tools="], ["--tools=spawn_agent,read_file", "--tools"]] {
+        assert ask_flags(args).is_err()
+    }
+    let .Ok(positional) = ask_flags(["hello", "--", "--tools=spawn_agent,read_file", "--tools", "spawn_agent,read_file"]) else {
+        assert false
+        return
+    }
+    assert !positional.child_read && positional.local_names.is_empty()
+    assert positional.args.len() == 5 && positional.args[2] == "--tools=spawn_agent,read_file"
+    assert positional.args[3] == "--tools" && positional.args[4] == "spawn_agent,read_file"
+    let .Ok(selected) = ask_flags(["--tools=spawn_agent,read_file", "--", "--tools=none"]) else {
+        assert false
+        return
+    }
+    assert selected.child_read && selected.args.len() == 2 && selected.args[1] == "--tools=none"
+}
+
+test "ask flags capture code read authority only from accepted literal tools" {
+    let .Ok(literal) = ask_flags(["--tools", " grep, spawn_script, read_file, glob "]) else {
+        assert false
+        return
+    }
+    assert literal.code_enabled && literal.code_read == 7 && !literal.allow_read
+    let .Ok(direct) = ask_flags(["--tools=read_file"]) else { assert false; return }
+    assert direct.code_read == 1 && direct.allow_read && !direct.code_enabled && direct.local_names.is_empty()
+    for value in ["all", "*", "none", "spawn_script"] {
+        let .Ok(flags) = ask_flags(["--tools", value.clone()]) else { assert false; return }
+        assert flags.code_read == 0
+    }
+    for args in [["--", "--tools=read_file"], ["--provider", "--tools=read_file"]] {
+        let .Ok(flags) = ask_flags(args) else { assert false; return }
+        assert flags.code_read == 0
+    }
+    assert ask_flags(["--tools=spawn_script,grep,grep"]).is_err()
+    assert ask_flags(["--tools=read_file", "--tools=glob"]).is_err()
+}
+
+test "ask extracts only positional agent shortcuts, even after double dash" {
+    let .Ok(flags) = ask_flags(["@first", "-m", "@system", "--provider", "@provider",
+        "--file", "@attachment", "--skills", "@skill", "hello", "--", "-a", "@café", "@", "world"]) else {
+        assert false
+        return
+    }
+    assert flags.agent == "café" && flags.skills == .Some("@skill")
+    assert flags.files.len() == 1 && flags.files[0] == "@attachment"
+    let .Ok(parsed) = v12_parse_ask_cli(flags.args, false) else {
+        assert false
+        return
+    }
+    assert parsed.system_message == .Some("@system") && parsed.provider == "@provider"
+    assert parsed.prompt == "hello -a @ world"
+
+    for flag in ["--max-turns", "--max-output-tokens"] {
+        let .Ok(scanned) = ask_flags([flag.clone(), "@invalid", "@agent"]) else {
+            assert false
+            return
+        }
+        assert scanned.agent == "agent" && scanned.args.len() == 2 && scanned.args[1] == "@invalid"
+        assert v12_parse_ask_cli(scanned.args, true).is_err()
+    }
+}
+
+test "ask leaves shortcuts literal when the last explicit agent is nonempty" {
+    let .Ok(flags) = ask_flags(["@before", "-a", "@value", "--agent=named", "-ta=final",
+        "--skills=one,+", "--", "@after", "--skills=literal"]) else {
+        assert false
+        return
+    }
+    assert flags.text && flags.agent == "final" && flags.skills == .Some("one,+")
+    assert flags.args.len() == 4 && flags.args[0] == "@before" && flags.args[1] == "--"
+    assert flags.args[2] == "@after" && flags.args[3] == "--skills=literal"
+
+    let .Ok(other) = ask_flags(["-aattached", "@fallback", "--agent=", "--skills", "--", "--trace", "--skills="]) else {
+        assert false
+        return
+    }
+    assert other.agent == "fallback" && other.trace && other.skills == .Some("") && other.args.is_empty()
+    let .Ok(detached) = ask_flags(["--skills", "--", "@literal", "-a", "@value"]) else {
+        assert false
+        return
+    }
+    assert detached.agent == "@value" && detached.skills == .Some("--")
+    assert detached.args.len() == 1 && detached.args[0] == "@literal"
+}
+
+test "ask inline byte overrides consume only their own opaque values" {
+    let .Ok(flags) = ask_flags(["--inline-max-bytes=2MiB", "--inline-max-bytes", "@opaque", "q", "--", "--inline-max-bytes=0"]) else {
+        assert false
+        return
+    }
+    assert flags.inline_max_bytes == "@opaque" && flags.agent.is_empty()
+    assert flags.args.len() == 3 && flags.args[0] == "q" && flags.args[1] == "--" && flags.args[2] == "--inline-max-bytes=0"
+
+    let .Ok(reset) = ask_flags(["--inline-max-bytes", "--", "--text", "--inline-max-bytes="]) else {
+        assert false
+        return
+    }
+    assert reset.inline_max_bytes.is_empty() && reset.text && reset.args.is_empty()
+    assert ask_flags(["--inline-max-bytes"]).is_err()
+}

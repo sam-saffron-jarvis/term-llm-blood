@@ -1,0 +1,95 @@
+namespace harness
+
+// The active prompt is not in history yet. Never deduplicate by text: a
+// repeated question in a later turn is a separate message.
+priv fn chat_request(s: ChatState, prompt: str) -> Result<str,str> {
+    if prompt.is_empty() { return .Err("chat prompt is empty") }
+
+    let too_large = v03_http_error_text(V03HttpError.RequestTooLarge)
+    // Reserve a lower bound for the wire size before cloning messages; the
+    // exact check after encoding also accounts for JSON escaping and metadata.
+    let size = s.model.len() + s.system.len() + prompt.len()
+    if size > V03_BODY_LIMIT { return .Err(too_large) }
+    let builder = v04_request_new_with_system(s.system, "")
+    let i: u64 = 1
+    while i < s.history.len() {
+        let user = s.history[i - 1]
+        let assistant = s.history[i]
+        i += 1
+        if user.role != "user" || assistant.role != "assistant" || user.failed || assistant.failed ||
+            user.text.is_empty() || assistant.text.is_empty() {
+            continue
+        }
+        size += user.text.len() + assistant.text.len() + 61 // Two JSON object envelopes.
+        if size > V03_BODY_LIMIT { return .Err(too_large) }
+        builder.push_text("user", user.text)
+        builder.push_text("assistant", assistant.text)
+    }
+    builder.push_text("user", prompt)
+    let body = builder.encode_request(V04RequestOptions {
+        model: s.model.clone(), stream: true, include_usage: .Some(true), include_read_file_tool: false,
+    }) catch { _ => return .Err("cannot encode chat request") }
+    if body.len() > V03_BODY_LIMIT { return .Err(too_large) }
+    .Ok(body)
+}
+
+@derive(std.Json)
+priv struct ChatRequestFixture {
+    model: str,
+    messages: Vec<B20TextMessage>,
+}
+
+test "chat request keeps system and completed turns before the current prompt" {
+    let prompt = "  say \"hi\"\n雪 <&> \\  "
+    let s = ChatState { model: "local-model", system: "\n keep this literal \t", history: [
+        ChatMsg { role: "user", text: prompt.clone() },
+        ChatMsg { role: "assistant", text: "first answer", reasoning: "not sent" },
+        ChatMsg { role: "user", text: "second" },
+        ChatMsg { role: "assistant", text: "second answer" },
+    ] }
+    let request = chat_request(s, prompt)
+    assert request.is_ok()
+    if request is .Ok(body) {
+        let wire = std.json.decode<ChatRequestFixture>(body)?
+        assert wire.model == "local-model"
+        assert wire.messages.len() == 6
+        assert wire.messages[0].role == "system" && wire.messages[0].content == "\n keep this literal \t"
+        assert wire.messages[1].role == "user" && wire.messages[1].content == prompt
+        assert wire.messages[2].role == "assistant" && wire.messages[2].content == "first answer"
+        assert wire.messages[3].role == "user" && wire.messages[3].content == "second"
+        assert wire.messages[4].role == "assistant" && wire.messages[4].content == "second answer"
+        assert wire.messages[5].role == "user" && wire.messages[5].content == prompt
+        assert body.contains("\"stream\":true") && body.contains("\"stream_options\":{\"include_usage\":true}")
+        assert !body.contains("\"tools\"") && !body.contains("\"reasoning_content\"")
+    }
+}
+
+test "chat request omits cancelled and unmatched turns without dropping later replies" {
+    let s = ChatState { model: "model", history: [
+        ChatMsg { role: "user", text: "cancelled" },
+        ChatMsg { role: "assistant", text: "partial answer", failed: true },
+        ChatMsg { role: "user", text: "failed prompt", failed: true },
+        ChatMsg { role: "assistant", text: "unused reply" },
+        ChatMsg { role: "user", text: "orphan" },
+        ChatMsg { role: "user", text: "success" },
+        ChatMsg { role: "assistant", text: "answer" },
+        ChatMsg { role: "user", text: "pending" },
+    ] }
+    let request = chat_request(s, "new")
+    assert request.is_ok()
+    if request is .Ok(body) {
+        let wire = std.json.decode<ChatRequestFixture>(body)?
+        assert wire.messages.len() == 3
+        assert wire.messages[0].content == "success"
+        assert wire.messages[1].content == "answer"
+        assert wire.messages[2].content == "new"
+    }
+}
+
+test "chat request enforces the HTTP body cap including JSON escaping" {
+    let s = ChatState { model: "model" }
+    assert chat_request(s, "").is_err()
+    assert chat_request(s, std.text.repeat("é", V03_BODY_LIMIT / 2 + 1)).is_err()
+    assert chat_request(s, std.text.repeat("<", V03_BODY_LIMIT / 6)).is_err()
+    assert chat_request(s, std.text.repeat("a", V03_BODY_LIMIT - 512)).is_ok()
+}

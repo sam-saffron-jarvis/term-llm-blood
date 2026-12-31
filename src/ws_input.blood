@@ -1,0 +1,60 @@
+namespace harness
+
+priv fn web_input(body: str) -> Result<WebInput,str> {
+    web_input_decode(body) catch { _ => .Err("invalid web request") }
+}
+
+priv fn web_input_decode(body: str) -> Result<WebInput,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    if b09_check_fragment(body)? != .Object { return .Err("expected a request object") }
+    let fields = std.json.Cursor.new(body)
+    if !oc_assistant_unique(fields)? { return .Err("duplicate web request field") }
+    let stream = false
+    let raw = ""
+    let client = ""
+    let previous = ""
+    let provider = ""
+    let model = ""
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let value = field.value
+        match key {
+            "stream" => {
+                if !value.as_bool()? { return .Err("stream must be true") }
+                stream = true
+            },
+            "input" => {
+                if !raw.is_empty() { return .Err("duplicate input") }
+                raw = std.text.from_utf8_slice(value.raw()?)?
+            },
+            "client_message_id" => { client = value.as_str()?.clone() },
+            "previous_response_id" => { previous = value.as_str()?.clone() },
+            "provider" => { provider = value.as_str()?.clone() },
+            "model" => { model = value.as_str()?.clone() },
+            "agent" => {
+                if !value.as_str()?.is_empty() { return .Err("agents are not supported") }
+            },
+            "project" | "project_id" => {
+                if !value.as_str()?.is_empty() { return .Err("projects are not supported") }
+            },
+            "attachments" | "tools" | "tool_choice" => { return .Err("tools are not supported") },
+            _ => {},
+        }
+    }
+    if !stream { return .Err("stream must be true") }
+    if raw.is_empty() { return .Err("input is required") }
+    let (text, embedded) = web_message(raw)?
+    if text.trim().is_empty() { return .Err("input must not be blank") }
+    if !client.is_empty() && !embedded.is_empty() && client != embedded { return .Err("conflicting message identifiers") }
+    if client.is_empty() { client = move embedded }
+    if client.len() > 128 || client.contains("\0") { return .Err("invalid message identifier") }
+    .Ok(WebInput { text: move text, client: move client, previous: move previous, provider: move provider, model: move model })
+}
+
+test "web input accepts browser text requests and rejects unsupported options" {
+    let .Ok(input) = web_input(r#"{"stream":true,"include_server_tools":true,"no_project":true,"agent":"","provider":"ollama","model":"tiny","previous_response_id":"r1","input":[{"type":"message","role":"user","client_message_id":"c1","content":"hello"}]}"#) else { assert false; return }
+    assert input.text == "hello" && input.client == "c1"
+    assert input.provider == "ollama" && input.model == "tiny" && input.previous == "r1"
+    assert web_input(r#"{"input":"hello"}"#) is .Err(_)
+    assert web_input(r#"{"stream":true,"tools":[],"input":"hello"}"#) is .Err(_)
+    assert web_input(r#"{"stream":true,"project":"p1","input":"hello"}"#) is .Err(_)
+}

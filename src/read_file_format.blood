@@ -1,0 +1,111 @@
+namespace harness
+
+/// Number and clip a byte buffer like Go's streamLineNumberedRange. The returned
+/// bytes preserve even a partial UTF-8 sequence at the byte cap.
+pub fn format_read_file_bytes(content: [u8], start_line: i64, end_line: i64, max_lines: i64, max_bytes: i64) -> Result<std.bytes.Bytes, str> {
+    let start = std.num.max(start_line, 1)
+    let byte_cap = std.num.max(max_bytes, 0).to_u64()
+    let output = std.bytes.Bytes.with_capacity(std.num.min(byte_cap, 4096))
+    let pos: u64 = 0
+    let line: i64 = 1
+    let selected: i64 = 0
+    let truncated = false
+    let total_known = false
+
+    loop {
+        // An empty file, or a newline at EOF, creates a final empty line.
+        let implicit_empty = pos == content.len
+        let in_range = line >= start && (end_line <= 0 || line <= end_line)
+        if in_range {
+            selected += 1
+            if selected > max_lines {
+                truncated = true
+                total_known = implicit_empty
+                break
+            }
+            let prefix = if selected == 1 { "$line: " } else { "\n$line: " }
+            if !b24_append_prefix(mut output, prefix, byte_cap) {
+                truncated = true
+                total_known = implicit_empty
+                break
+            }
+        }
+
+        // Stop at the first byte that cannot be written. No later line can
+        // affect the result, and current line length is not needed.
+        while pos < content.len && content[pos] != '\n' {
+            if in_range {
+                if output.len() == byte_cap {
+                    truncated = true
+                    break
+                }
+                output.push_byte(content[pos])
+            }
+            pos += 1
+        }
+        if truncated {
+            break
+        }
+        if pos == content.len {
+            total_known = true
+            break
+        }
+        if end_line > 0 && line >= std.num.max(start, end_line) {
+            break
+        }
+        // The only remaining possibility is a newline. Another line follows
+        // even if it contains zero bytes.
+        pos += 1
+        line += 1
+    }
+
+    if total_known && start_line > 0 && start > line {
+        return .Err("Error [INVALID_PARAMS]: start_line $start_line exceeds file length $line")
+    }
+    if selected == 0 {
+        output.push_str("No content in requested range.")
+    } else if truncated {
+        if total_known {
+            output.push_str("\n\n[Output truncated. Total lines: $line. Use start_line/end_line for pagination.]")
+        } else {
+            output.push_str("\n\n[Output truncated. Use start_line/end_line for pagination.]")
+        }
+    }
+    .Ok(move output)
+}
+
+priv fn b24_append_prefix(mut out: std.bytes.Bytes, prefix: str, byte_cap: u64) -> bool {
+    let remaining = byte_cap - out.len()
+    let count = std.num.min(remaining, prefix.len())
+    out.push_str(prefix[0..count])
+    count == prefix.len()
+}
+
+/// Same caps as Go DefaultOutputLimits. Negative or zero range bounds mean default.
+/// Invalid UTF-8 is replaced per byte, matching Go encoding/json when it emits a result.
+pub fn format_read_file(content: [u8], start_line: i64 = 0, end_line: i64 = 0, max_lines: i64 = 2000, max_bytes: i64 = 51200) -> Result<str, str> {
+    match format_read_file_bytes(content, start_line, end_line, max_lines, max_bytes) {
+        .Ok(bytes) => .Ok(b24_go_text(bytes.view_of())),
+        .Err(message) => .Err(message),
+    }
+}
+
+priv fn b24_go_text(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len)
+            let pos: u64 = 0
+            while pos < bytes.len {
+                let width = std.bytes.utf8_step(bytes, pos) ?? 0
+                if width == 0 {
+                    out.push_str("�")
+                    pos += 1
+                } else {
+                    out.push_bytes(bytes[pos..pos + width])
+                    pos += width
+                }
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        },
+    }
+}

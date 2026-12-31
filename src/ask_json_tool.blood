@@ -1,0 +1,162 @@
+namespace harness
+
+// Compact validated arguments like Go's json.RawMessage marshaler, preserving
+// field order, duplicate keys, numeric spelling, and existing string escapes.
+priv fn ask_json_raw_args(args: str) -> str {
+    if args.is_empty() { return "null" }
+    let (error, _) = b22_json_error(args)
+    if !error.is_empty() { return "{}" }
+    let out = ""
+    let in_string = false
+    let escaped = false
+    let start: u64 = 0
+    for (at, c) in args.char_indices() {
+        if in_string {
+            if escaped { escaped = false }
+            else if c == 92 { escaped = true }
+            else if c == 34 { in_string = false }
+        } else if c == 34 {
+            in_string = true
+        } else if c == 32 || c == 9 || c == 10 || c == 13 {
+            out.push(args[start..at])
+            start = at + 1
+        }
+    }
+    out.push(args[start..])
+    out.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e").replace(" ", r"\u2028").replace(" ", r"\u2029")
+}
+
+/// Go's read_file execution preview, also used for the completion event.
+pub fn ask_json_tool_info(name: str, args: str) -> str {
+    if args.is_empty() { return "" }
+    let (error, _) = b22_json_error(args)
+    if !error.is_empty() { return "(invalid JSON arguments)" }
+    if name == "read_file" {
+        let parsed = validate_read_file_arguments(args)
+        if parsed.error.is_none() {
+            let path = parsed.path
+            let start = parsed.start_line
+            let end = parsed.end_line
+            let preview = if start > 0 && end > 0 { "$path:$start-$end" }
+                else if start > 0 { "$path:$start-" }
+                else if end > 0 { "$path:1-$end" }
+                else { path.clone() }
+            if preview.starts_with("(") { return preview }
+            return "($preview)"
+        }
+    }
+    ask_json_generic_info(args) catch { std.json.Bad { .. } => "" }
+}
+
+priv struct AskJSONToolField {
+    key: str,
+    value: str,
+    offset: u64,
+}
+
+// Like Go's core.ExtractToolInfo, show up to five scalar arguments in key
+// order. When a key is repeated, its last value wins for the summary only.
+priv fn ask_json_generic_info(args: str) -> str fails { std.json.Bad } {
+    let object = std.json.Cursor.new(args)
+    if object.kind()? != .Object { return "" }
+    let fields: Vec<AskJSONToolField> = []
+    while (object.next_field()?) is .Some(field) {
+        let value = match field.value.kind()? {
+            .Str => field.value.as_str()?,
+            .Number => ask_json_tool_number(field.value.as_f64()?),
+            .Bool => if field.value.as_bool()? { "true" } else { "false" },
+            _ => "",
+        }
+        let offset = fields.len()
+        fields.push(AskJSONToolField { key: field.key_str()?, value, offset })
+    }
+    fields.sort_by { a, b => std.text.cmp(a.key, b.key).then(std.Ord.cmp(a.offset, b.offset)) }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if i + 1 < fields.len() && field.key == fields[i + 1].key { continue }
+        if field.value.is_empty() { continue }
+        if values.len() == 6 { break }
+        keys.push(field.key.clone())
+        let value = if field.value.len() > 200 { "${ask_json_tool_prefix(field.value, 197)}..." } else { field.value.clone() }
+        values.push(value)
+    }
+    if values.is_empty() { return "" }
+    if values.len() == 1 { return "(${values[0]})" }
+    let out = "("
+    for i in 0..values.len() {
+        if i > 0 { out.push(", ") }
+        if i == 5 { out.push("...") }
+        else { out.push("${keys[i]}:${values[i]}") }
+    }
+    out.push(")")
+    if out.len() > 500 { return "${ask_json_tool_prefix(out, 496)}...)" }
+    out
+}
+
+priv fn ask_json_tool_prefix(text: str, limit: u64) -> str {
+    let end = text.floor_char_boundary(limit)
+    let out = text[0..end].clone()
+    for i in end..limit { out.push("�") }
+    out
+}
+
+priv fn ask_json_tool_number(n: f64) -> str {
+    if n >= -9223372036854775808.0 && n < 9223372036854775808.0 {
+        let integer = n.to_i64()
+        if n == integer.to_f64() { return "$integer" }
+    }
+    let out = ""
+    std.text.push_f64_shortest(mut out, n)
+    out
+}
+
+pub fn ask_json_call(seq: u64, ts: str, id: str, name: str, args: str) -> str {
+    let args_json = ask_json_raw_args(args)
+    let id_json = ask_json_string(id)
+    let info_json = ask_json_string(ask_json_tool_info(name, args))
+    let name_json = ask_json_string(name)
+    let ts_json = ask_json_string(ts)
+    "{\"args\":$args_json,\"call_id\":$id_json,\"info\":$info_json,\"name\":$name_json,\"seq\":$seq,\"ts\":$ts_json,\"type\":\"tool.started\"}\n"
+}
+
+/// `text` is the tool preview, not the tool output. Go does not include tool
+/// output (including file contents) in the JSONL tool.completed record.
+pub fn ask_json_result(seq: u64, ts: str, id: str, name: str, text: str, failed: bool) -> str {
+    let id_json = ask_json_string(id)
+    let info_json = ask_json_string(text)
+    let name_json = ask_json_string(name)
+    let success = if failed { "false" } else { "true" }
+    let ts_json = ask_json_string(ts)
+    "{\"call_id\":$id_json,\"info\":$info_json,\"name\":$name_json,\"seq\":$seq,\"success\":$success,\"ts\":$ts_json,\"type\":\"tool.completed\"}\n"
+}
+
+test "ask JSON tool events match the Go envelope and read_file preview" {
+    let ts = "2026-12-28T08:12:14Z"
+    let args = "{\n \"path\": \"雪<&>.csv\", \"start_line\": 2, \"end_line\": 5\n}"
+    let call = ask_json_call(2, ts, "read1", "read_file", args)
+    assert call == "{\"args\":{\"path\":\"雪\\u003c\\u0026\\u003e.csv\",\"start_line\":2,\"end_line\":5},\"call_id\":\"read1\",\"info\":\"(雪\\u003c\\u0026\\u003e.csv:2-5)\",\"name\":\"read_file\",\"seq\":2,\"ts\":\"2026-12-28T08:12:14Z\",\"type\":\"tool.started\"}\n"
+    let preview = ask_json_tool_info("read_file", args)
+    let result = ask_json_result(3, ts, "read1", "read_file", preview, true)
+    assert result == "{\"call_id\":\"read1\",\"info\":\"(雪\\u003c\\u0026\\u003e.csv:2-5)\",\"name\":\"read_file\",\"seq\":3,\"success\":false,\"ts\":\"2026-12-28T08:12:14Z\",\"type\":\"tool.completed\"}\n"
+    assert ask_json_result(3, ts, "read1", "read_file", preview, false).contains("\"success\":true")
+}
+
+test "ask JSON tool args remain one raw document with no injected records" {
+    let ts = "2026-12-28T08:12:14Z"
+    assert ask_json_call(1, ts, "r", "read_file", "").starts_with("{\"args\":null,")
+    assert ask_json_raw_args(" { \"z\": 1e+20, \"z\": \"a \\n b \" }\r\n") == "{\"z\":1e+20,\"z\":\"a \\n b\\u2028\"}"
+    let invalid = ask_json_call(1, ts, "r\n", "read_file", "{\"path\":\"secret\"} {}")
+    assert invalid.lines().len() == 1
+    assert invalid.starts_with("{\"args\":{},")
+    assert invalid.contains("(invalid JSON arguments)")
+    assert !invalid.contains("secret")
+}
+
+test "ask JSON tool info keeps Go scalar fallback and range shapes" {
+    assert ask_json_tool_info("read_file", "{\"path\":\"file\",\"end_line\":5}") == "(file:1-5)"
+    assert ask_json_tool_info("read_file", "{\"path\":\"file\",\"start_line\":3}") == "(file:3-)"
+    assert ask_json_tool_info("read_file", "{\"start_line\":true,\"path\":\"file\",\"path\":\"other\"}") == "(path:other, start_line:true)"
+    assert ask_json_tool_info("unknown", "{\"z\":{},\"b\":3.0,\"a\":\"test\",\"c\":null}") == "(a:test, b:3)"
+}

@@ -1,0 +1,145 @@
+namespace harness
+
+/// Match Go's Agent Skills name grammar for both directory names and selectors.
+pub fn skill_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") ||
+        name.ends_with("-") || name.contains("--") { return false }
+    for c in name.chars() {
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false }
+    }
+    true
+}
+
+priv fn skill_manifest_split(manifest: str) -> Result<(str,str),str> {
+    if manifest.len() > 65536 || manifest.contains("\0") {
+        return .Err("SKILL.md exceeds the 64 KiB limit or contains NUL")
+    }
+    let opened = false
+    let front_start: u64 = 0
+    let at: u64 = 0
+    while at < manifest.len() {
+        let end = at
+        while end < manifest.len() && manifest.byte(end) != '\n' { end += 1 }
+        let next = if end < manifest.len() { end + 1 } else { end }
+        let line_end = if end < manifest.len() && end > at && manifest.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line = manifest[at..line_end]
+        // A YAML block scalar may contain an indented `---`; only a whole,
+        // unindented delimiter line opens or closes the fenced map.
+        if line == "---" {
+            if opened {
+                if at == front_start { return .Err("SKILL.md frontmatter is empty") }
+                return .Ok((manifest[front_start..at].clone(), manifest[next..].trim().clone()))
+            }
+            opened = true
+            front_start = next
+        } else if !opened && !line.trim().is_empty() {
+            return .Err("SKILL.md must start with a YAML frontmatter fence")
+        }
+        at = next
+    }
+    .Err("SKILL.md requires opening and closing YAML frontmatter fences")
+}
+
+priv fn skill_manifest_description(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + std.text.decode_char(text, at).len
+        let scalar = text[at..end]
+        if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+        } else if safe_suggestion_text(scalar) {
+            out.push(scalar)
+        }
+        at = end
+    }
+    out.trim().clone()
+}
+
+priv fn skill_manifest_metadata(directory: str, source: str, json: str, body: str) -> Result<SkillDoc,str> fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(json)
+    if fields.kind()? != .Object { return .Err("SKILL.md frontmatter must be a map") }
+    let doc = SkillDoc { source: source.clone() }
+    while (fields.next_field()?) is .Some(field) {
+        let value = field.value
+        let unsupported = match field.key_str()? {
+            "name" => { doc.name = value.as_str()?; "" },
+            "description" => {
+                let text = value.as_str()?
+                if text.len() > 1024 { return .Err("SKILL.md description exceeds 1024 bytes") }
+                doc.description = skill_manifest_description(text)
+                ""
+            },
+            "user-invocable" => { doc.user_invocable = value.as_bool()?; "" },
+            "disable-model-invocation" => { doc.model_invocable = !value.as_bool()?; "" },
+            "license" | "compatibility" => {
+                if value.kind()? != .Null { let _ = value.as_str()? }
+                ""
+            },
+            "argument-hint" => { let _ = value.as_str()?; "" },
+            "metadata" => {
+                let kind = value.kind()?
+                if kind != .Object && kind != .Null { return .Err("SKILL.md metadata must be a map") }
+                ""
+            },
+            "context" => {
+                if value.kind()? == .Str && value.as_str()?.trim() == "main" { "" }
+                else { "unsupported skill context; only main is available" }
+            },
+            "agent" | "model" => "unsupported skill agent/model override",
+            "allowed-tools" => "unsupported skill allowed-tools restriction",
+            "tools" | "custom-tools" | "script" | "scripts" | "mcp" | "code" | "code-mode" => "unsupported skill tool, script, MCP, or code requirement",
+            _ => "unsupported SKILL.md frontmatter field; use instruction-only skill metadata",
+        }
+        if doc.unsupported.is_empty() && !unsupported.is_empty() { doc.unsupported = unsupported }
+    }
+    if doc.name != directory || !skill_name_valid(doc.name) {
+        return .Err("SKILL.md name must match its directory and use a valid skill name")
+    }
+    if doc.description.is_empty() { return .Err("SKILL.md requires a nonempty description") }
+    // Keep the diagnostic independent of invocation visibility, and do not retain
+    // inactive instructions for unsupported bundles. No Markdown is interpreted.
+    if doc.unsupported.is_empty() { doc.body = body.clone() }
+    .Ok(move doc)
+}
+
+pub fn skill_decode(directory: str, source: str, manifest: str) -> Result<SkillDoc,str> needs { ProfileNative } {
+    if !skill_name_valid(directory) { return .Err("invalid skill directory name") }
+    let (yaml, body) = skill_manifest_split(manifest)?
+    let metadata = bundle_yaml("skill", yaml)?
+    skill_manifest_metadata(directory, source, metadata, body) catch {
+        std.json.Bad { .. } => .Err("SKILL.md contains an invalid metadata value"),
+    }
+}
+
+test "skill fences are exact and leave Markdown and argument markers literal" {
+    let marker = r"$ARGUMENTS"
+    let input = "---\r\nname: example\r\ndescription: |\r\n  ---\r\n---\r\n\r\n[ref](references/info.md)\r\n$marker"
+    let .Ok((yaml, body)) = skill_manifest_split(input) else { assert false; return }
+    assert yaml.contains("  ---\r\n")
+    assert body == "[ref](references/info.md)\r\n$marker"
+    assert skill_manifest_split("---\nname: example\n--- ").is_err()
+    assert skill_manifest_split("---\nname: example\n").is_err()
+    assert skill_manifest_split("---\n---\n\0").is_err()
+}
+
+test "skill names are exact safe folder identities" {
+    assert skill_name_valid("x") && skill_name_valid("x-10")
+    assert !skill_name_valid("../x") && !skill_name_valid("X") && !skill_name_valid("x--y")
+    assert !skill_name_valid("-x") && !skill_name_valid("x-")
+}
+
+test "instruction-only skills are main-context and invocable by default" {
+    let metadata = r#"{"name":"demo","description":"Description","context":"main","metadata":{"includes":"references/private.md"}}"#
+    let .Ok(doc) = skill_manifest_metadata("demo", "user", metadata, "Literal body")? else { assert false; return }
+    assert doc.name == "demo" && doc.source == "user" && doc.body == "Literal body"
+    assert doc.unsupported.is_empty() && doc.user_invocable && doc.model_invocable
+}
+
+test "skill invocation visibility never masks unsupported capabilities" {
+    let metadata = "{\"name\":\"demo\",\"description\":\"Hello\\u001b\\nthere\",\"user-invocable\":false,\"disable-model-invocation\":true,\"allowed-tools\":[]}"
+    let .Ok(doc) = skill_manifest_metadata("demo", "user", metadata, "never activated")? else { assert false; return }
+    assert doc.description == "Hello there" && !doc.user_invocable && !doc.model_invocable
+    assert doc.unsupported.contains("allowed-tools") && doc.body.is_empty()
+    assert skill_manifest_metadata("shadow", "user", metadata, "")?.is_err()
+}

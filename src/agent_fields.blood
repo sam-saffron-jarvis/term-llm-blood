@@ -1,0 +1,269 @@
+namespace harness
+
+priv fn agent_string(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    if value.kind()? == .Null { return "" }
+    value.as_str()?
+}
+
+priv fn agent_int(value: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    if value.kind()? == .Null { return 0 }
+    value.as_i64()?
+}
+
+priv fn agent_tool_list(value: std.json.Cursor, ceiling: bool, chat: bool = false, chat_pref: bool = false) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    if value.kind()? == .Null { return .Ok(names) }
+    if value.kind()? != .Array { return .Err("agent tool restrictions must be lists of tool names") }
+    let cursor = value.clone()
+    while (cursor.next_elem()?) is .Some(item) {
+        let raw = item.as_str()?
+        let name = if raw == "show_image" { "show_media" } else { raw }
+        if !local_contains(LOCAL_ALL, name) && name != "inspect_media" && !local_script(name) &&
+            !(chat && j52_policy_unavailable_tool(name)) &&
+            !((chat || chat_pref) && (t52_profile_restriction(name) || name == "swarm_run")) {
+            return .Err("agent tool restriction names an unsupported tool")
+        }
+        // Retain unavailable names; dropping the only member of a ceiling
+        // would incorrectly make the profile unrestricted.
+        names.push(name)
+    }
+    if ceiling && names.is_empty() { return .Err("empty agent tool allowlists are unsupported; omit the field or use --tools none") }
+    .Ok(names)
+}
+
+// Only known, non-operative values may be ignored. In particular an explicitly
+// set empty allowlist can itself impose policy and must not be treated as absent.
+priv fn agent_inert(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let cursor = value.clone()
+    match cursor.kind()? {
+        .Null => true,
+        .Str => cursor.as_str()?.is_empty(),
+        .Bool => !cursor.as_bool()?,
+        .Number => (cursor.as_i64() catch { _ => return false }) == 0,
+        .Array => cursor.next_elem()?.is_none(),
+        .Object => cursor.next_field()?.is_none(),
+    }
+}
+
+priv fn agent_nested_inert(group: str, value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if value.kind()? == .Null { return true }
+    if value.kind()? != .Object { return false }
+    let cursor = value.clone()
+    while (cursor.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let known = match group {
+            "shell" => key == "allow" || key == "auto_run" || key == "scripts",
+            "read" => key == "dirs",
+            "spawn" => key == "max_parallel" || key == "max_swarm_parallel" || key == "max_depth" || key == "timeout" || key == "allowed_agents" || key == "agent_models",
+            "memory" => key == "insights_expansion" || key == "insights_max_tokens",
+            "output_tool" => key == "name" || key == "param" || key == "description" || key == "schema",
+            "platform_messages" => key == "web_developer_message" || key == "telegram_developer_message" || key == "chat_developer_message" || key == "jobs_developer_message",
+            _ => false,
+        }
+        if !known { return false }
+        if key == "allow" || key == "dirs" || key == "allowed_agents" {
+            if field.value.kind()? != .Null { return false }
+        } else if !agent_inert(field.value)? { return false }
+    }
+    true
+}
+
+priv fn agent_template_directive(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("{{", at) ?? text.len()
+        if start == text.len() { break }
+        let end = start + 2
+        while end < text.len() && text.byte(end) != '{' && text.byte(end) != '}' { end += 1 }
+        at = end
+        if end + 1 >= text.len() || text.byte(end) != '}' || text.byte(end+1) != '}' { continue }
+        at = end + 2
+        let expr = text[start+2..end].trim()
+        let prefix = expr[..(expr.find(":") ?? expr.len())].trim()
+        if expr.starts_with("!") || (expr.contains(":") && (prefix == "file" || prefix == "env")) { return true }
+        if local_contains("date,datetime,datetime_rfc3339,time,year,weekday,timezone,timezone_abbr,timezone_offset,utc_date,utc_datetime,cwd,cwd_name,home,user,git_branch,git_repo,git_diff_stat,files,file_count,os,host_facts,host_notes,platform,provider,model,provider_model,resource_dir,handover_dir,handover_path,agents,file_tracking_instructions", expr) { return true }
+    }
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[[[") && trimmed.ends_with("]]]") { return true }
+    }
+    false
+}
+
+priv fn agent_tools(mut p: AgentProfile, value: std.json.Cursor, chat: bool) -> Result<bool,str> fails { std.json.Bad } {
+    if value.kind()? == .Null { return .Ok(true) }
+    if value.kind()? != .Object { return .Err("agent tools must be a mapping") }
+    let cursor = value.clone()
+    while (cursor.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "enabled" => {
+                p.enabled = (agent_tool_list(field.value, true, chat)?)?
+                if chat && j52_has_unavailable_tool(p.enabled.view_of()) {
+                    j52_mark_inactive(mut p, "session recall")
+                }
+            },
+            "disabled" => p.disabled = (agent_tool_list(field.value, false, chat)?)?,
+            "custom" => {
+                if chat {
+                    let (matches, count) = (j52_policy_custom_declarations(field.value, p.key)?)?
+                    p.chat_memory = move matches
+                    p.chat_custom_count = count
+                    if count != 0 { j52_mark_inactive(mut p, "custom tools") }
+                } else if !agent_inert(field.value)? { return .Err("agent custom tools are unsupported") }
+            },
+            _ => return .Err("unknown field in agent tools"),
+        }
+    }
+    if !p.enabled.is_empty() && !p.disabled.is_empty() { return .Err("agent tools.enabled and tools.disabled cannot both be nonempty") }
+    .Ok(true)
+}
+
+priv fn agent_decode_fields(key: str, source: str, metadata: str, system: str, chat: bool = false) -> Result<AgentProfile,str> fails { std.json.Bad } {
+    let p = AgentProfile { key: key.clone(), name: key.clone(), source: source.clone(), system: system.clone() }
+    let fields = std.json.Cursor.new(metadata)
+    while (fields.next_field()?) is .Some(field) {
+        let f = field.key_str()?
+        let v = field.value
+        match f {
+            "name" => { let name = agent_string(v)?; if !name.trim().is_empty() { p.name = name } },
+            "description" => p.description = agent_string(v)?,
+            "provider" => p.provider = agent_string(v)?.trim().clone(),
+            "model" => p.model = agent_string(v)?.trim().clone(),
+            "default_prompt" => p.default_prompt = agent_string(v)?,
+            "max_turns" => p.max_turns = agent_int(v)?,
+            "skills" => p.skills = agent_string(v)?,
+            "tools" => { let _ = (agent_tools(mut p, v, chat)?)? },
+            "agents_md" => {
+                if v.kind()? != .Null && !(v.kind()? == .Bool && !v.as_bool()?) &&
+                    !(v.kind()? == .Str && local_contains("auto,false", v.as_str()?)) {
+                    return .Err("agent agents_md must be auto or false; project instructions are not loaded")
+                }
+            },
+            "gist_id" => { let _ = agent_string(v)? },
+            "allowed_models" => { if v.kind()? != .Null { return .Err("agent model allowlists are unsupported") } },
+            "shell" | "spawn" | "memory" => {
+                if chat {
+                    let _ = (j52_inactive_policy(mut p, f, v)?)?
+                } else if !agent_nested_inert(f, v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            "search" | "session_history" => {
+                if chat {
+                    let _ = (j52_inactive_policy(mut p, f, v)?)?
+                } else if !agent_inert(v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            "platform_messages" => {
+                if chat {
+                    p.chat_developer = (j52_platform_chat(v)?)?
+                } else if !agent_nested_inert(f, v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            "project_instructions" => {
+                if !chat { return .Err("unknown agent.yaml field") }
+                if !j52_project_instructions_disabled(v)? {
+                    return .Err("agent project_instructions must be false; project instructions are not loaded")
+                }
+            },
+            "read" | "output_tool" => {
+                if !agent_nested_inert(f, v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            "workspace" | "time_grounding" | "output" | "on_complete" |
+            "include" | "mcp" | "enable_handover" | "handover_mode" | "handover_script" => {
+                if !agent_inert(v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            _ => return .Err("unknown agent.yaml field"),
+        }
+    }
+    if (!chat && agent_template_directive(system)) || agent_template_directive(p.default_prompt) {
+        return .Err("agent prompt template or include directives are unsupported; use literal instructions")
+    }
+    agent_validate_defaults(p)?
+    .Ok(move p)
+}
+
+pub fn agent_decode(key: str, source: str, metadata_json: str, system: str) -> Result<AgentProfile,str> {
+    agent_decode_fields(key, source, metadata_json, system) catch { _ => .Err("invalid agent.yaml field type") }
+}
+
+// Only the registry's trusted, named interactive chat path may use this
+// decoder. The resolved route and trusted bundle location are needed to
+// render its SYSTEM, so parsing itself does not expand any directives.
+pub fn agent_decode_chat(key: str, metadata_json: str, system: str) -> Result<AgentProfile,str> {
+    agent_decode_fields(key, "user", metadata_json, system, true) catch { _ => .Err("invalid agent.yaml field type") }
+}
+
+priv fn agent_model_list(value: std.json.Cursor) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let entries: Vec<str> = []
+    if value.kind()? == .Null { return .Ok(entries) }
+    if value.kind()? != .Array { return .Err("allowed_models must be a list of provider:model or provider:* entries") }
+    let cursor = value.clone()
+    while (cursor.next_elem()?) is .Some(item) {
+        let invalid = "invalid allowed_models entry; expected provider:model or provider:*"
+        if item.kind()? != .Str { return .Err(invalid) }
+        let entry = item.as_str()?
+        let colon = entry.find(":") ?? entry.len()
+        if colon == 0 || colon + 1 >= entry.len() || entry.contains(" ") || entry.contains("\t") || entry.contains("\r") || entry.contains("\n") {
+            return .Err(invalid)
+        }
+        let provider = entry[..colon]
+        let model = entry[colon+1..]
+        if provider.contains("*") || (model != "*" && model.contains("*")) { return .Err(invalid) }
+        entries.push(entry)
+    }
+    .Ok(entries)
+}
+
+priv fn agent_apply_preferences(profile: AgentProfile, settings: str) -> Result<AgentProfile,str> fails { std.json.Bad } {
+    let p = profile.clone()
+    let is_builtin = p.source == "builtin"
+    let named_chat = p.source == "user" && !p.chat_root.is_empty()
+    let .Some(agents) = std.json.Cursor.new(settings).opt_field("agents")? else { return .Ok(p) }
+    if agents.kind()? == .Null { return .Ok(p) }
+    let .Some(pref) = agents.opt_field("preferences")? else { return .Ok(p) }
+    if pref.kind()? == .Null { return .Ok(p) }
+    let .Some(fields) = pref.opt_field(p.key)? else { return .Ok(p) }
+    if fields.kind()? == .Null { return .Ok(p) }
+    while (fields.next_field()?) is .Some(field) {
+        let v = field.value
+        match field.key_str()? {
+            "provider" => { let value = agent_string(v)?.trim(); if !value.is_empty() { p.provider = value.clone() } },
+            "model" => { let value = agent_string(v)?.trim(); if !value.is_empty() { p.model = value.clone() } },
+            "max_turns" => { if v.kind()? != .Null { p.max_turns = agent_int(v)? } },
+            "tools_enabled" => p.pref_enabled = (agent_tool_list(v, true, false, named_chat)?)?,
+            "tools_disabled" => p.pref_disabled = (agent_tool_list(v, false, false, named_chat)?)?,
+            "allowed_models" => {
+                if is_builtin {
+                    let entries = (agent_model_list(v)?)?
+                    if !entries.is_empty() { p.allowed_models = move entries }
+                } else if v.kind()? != .Null { return .Err("unsupported policy in selected agent preferences") }
+            },
+            "spawn_allowed_agents" | "shell_allow" | "mcp" => {
+                if v.kind()? != .Null { return .Err("unsupported policy in selected agent preferences") }
+            },
+            "spawn_max_depth" => {
+                if is_builtin {
+                    // Accept the Go preference's type without changing the native spawn ceiling.
+                    let _ = agent_int(v) catch { _ => return .Err("spawn_max_depth must be an integer") }
+                } else if !agent_inert(v)? { return .Err("unsupported requirement in selected agent preferences") }
+                if named_chat && v.kind()? != .Null { p.chat_spawn_pref_override = true }
+            },
+            "spawn_max_parallel" | "spawn_max_swarm_parallel" | "spawn_timeout" => {
+                if !agent_inert(v)? { return .Err("unsupported requirement in selected agent preferences") }
+                // Go overrides a manifest ceiling even for explicit zero.
+                // Preserve legacy parsing but do not enable S52 on an override
+                // the scoped host cannot enforce.
+                if named_chat && v.kind()? != .Null { p.chat_spawn_pref_override = true }
+            },
+            "shell_auto_run" | "search" => {
+                if !agent_inert(v)? { return .Err("unsupported requirement in selected agent preferences") }
+            },
+            _ => return .Err("unknown field in selected agent preferences"),
+        }
+    }
+    if !p.pref_enabled.is_empty() && !p.pref_disabled.is_empty() { return .Err("agent preference tool allowlist and denylist cannot both be nonempty") }
+    // Only trusted built-in routing defaults can wait for the winning CLI selectors.
+    if !is_builtin { agent_validate_defaults(p)? }
+    .Ok(move p)
+}
+
+pub fn agent_preferences(profile: AgentProfile, settings_json: str) -> Result<AgentProfile,str> {
+    agent_apply_preferences(profile, settings_json) catch { _ => .Err("invalid selected agent preferences") }
+}

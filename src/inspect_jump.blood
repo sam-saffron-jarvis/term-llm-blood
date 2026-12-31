@@ -1,0 +1,138 @@
+namespace harness
+
+/// Jump relative to the viewport's top physical row, not the composer cursor.
+/// `height` is the full terminal height, as passed to chat_screen.
+priv fn chat_jump(mut s: ChatState, cols: u64, height: u64, older: bool) needs { MdParser } {
+    if cols == 0 || height == 0 {
+        s.max_scroll = 0
+        s.scroll = 0
+        return
+    }
+    // Use the same chrome and wrapped composer as chat_screen. The one-row
+    // fallback has no transcript even though it can display the composer.
+    let room = chat_screen_room(height)
+    let limit = chat_composer_limit(height)
+    let composer_rows = if room > 0 { std.num.min(chat_composer(s.edit, cols, limit, s.color).len(), limit) } else { 0 }
+    let viewport = room - composer_rows
+    if viewport == 0 || s.history.is_empty() {
+        s.max_scroll = 0
+        s.scroll = 0
+        return
+    }
+
+    // Count the same blocks and separators as chat_history_lines, retaining
+    // roles so assistant text beginning with the prompt cue is not an anchor.
+    let anchors: Vec<u64> = []
+    let count: u64 = 0
+    let hint = !s.details
+    for msg in s.history {
+        let block = chat_history_block(msg, cols, s.color, s.thinking, s.details, hint)
+        if msg.role == "assistant" && !msg.tool_rows.is_empty() { hint = false }
+        if block.is_empty() { continue }
+        if count > 0 { count += 1 }
+        if msg.role == "user" { anchors.push(count) }
+        count += block.len()
+    }
+    if s.busy {
+        let block = chat_history_pending(s, cols, hint)
+        if !block.is_empty() {
+            if count > 0 { count += 1 }
+            count += block.len()
+        }
+    }
+
+    s.max_scroll = count - std.num.min(count, viewport)
+    s.scroll = std.num.min(s.scroll, s.max_scroll)
+    if anchors.is_empty() { return }
+    let current = s.max_scroll - s.scroll
+    let target = if older { current } else { s.max_scroll }
+    for anchor in anchors {
+        if older {
+            if anchor >= current { break }
+            target = anchor
+        } else if anchor > current && anchor <= s.max_scroll {
+            target = anchor
+            break
+        }
+    }
+    s.scroll = s.max_scroll - target
+}
+
+test "chat jump walks real prompt rows in both directions and preserves the draft" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: true, edit: ChatEdit { text: "draft\nend", pos: 9 }, history: [
+            ChatMsg { role: "user", text: "first" }, ChatMsg { role: "assistant", text: "❯ fake prompt" },
+            ChatMsg { role: "user", text: "second" }, ChatMsg { role: "user", text: "   " },
+            ChatMsg { role: "user", text: "third" }, ChatMsg { role: "assistant", text: "tail" }] }
+        chat_jump(mut s, 24, 7, true)
+        assert s.max_scroll == 7 && s.max_scroll - s.scroll == 6
+        chat_jump(mut s, 24, 7, true)
+        assert s.max_scroll - s.scroll == 4
+        chat_jump(mut s, 24, 7, true)
+        assert s.scroll == s.max_scroll
+        chat_jump(mut s, 24, 7, true)
+        assert s.scroll == s.max_scroll
+        chat_jump(mut s, 24, 7, false)
+        assert s.max_scroll - s.scroll == 4
+        chat_jump(mut s, 24, 7, false)
+        assert s.max_scroll - s.scroll == 6
+        chat_jump(mut s, 24, 7, false)
+        assert s.scroll == 0 && s.edit.text == "draft\nend" && s.edit.pos == 9
+        // A taller viewport reaches the bottom before the third anchor can top-align.
+        chat_jump(mut s, 24, 9, true)
+        assert s.max_scroll == 5 && s.max_scroll - s.scroll == 4
+        chat_jump(mut s, 24, 9, false)
+        assert s.scroll == 0
+    }
+}
+
+test "chat jump and paint agree on short narrow transcript geometry" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, edit: ChatEdit { text: "long draft\nmore draft", pos: 21 }, history: [
+            ChatMsg { role: "user", text: "first wraps twice" }, ChatMsg { role: "user", text: "last prompt" }] }
+        for height in 3..9 {
+            let frame = chat_screen(mut s, 9, height, 0)
+            let painted_max = s.max_scroll
+            assert frame.split("\n").len() <= height && painted_max > 0
+            chat_jump(mut s, 9, height, true)
+            assert s.max_scroll == painted_max && s.scroll <= painted_max
+        }
+    }
+}
+
+test "chat jump measures wrapped history and streamed rows and clamps newer jumps" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, busy: true, partial: "some streaming words", history: [
+            ChatMsg { role: "user", text: "first wraps twice" }, ChatMsg { role: "user", text: "last" }] }
+        let rows = chat_history_lines(s, 9)
+        chat_jump(mut s, 9, 6, true)
+        assert s.max_scroll + 2 == rows.len()
+        assert rows[s.max_scroll - s.scroll].contains("last")
+        chat_jump(mut s, 9, 6, true)
+        assert s.scroll == s.max_scroll
+        chat_jump(mut s, 9, 20, false)
+        assert s.scroll == 0 && s.max_scroll == 0
+        s.scroll = 100
+        chat_jump(mut s, 9, 1, true)
+        assert s.scroll == 0 && s.max_scroll == 0
+    }
+}
+
+test "prompt jumps include compact and expanded tool rows during the next turn" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, busy: true,
+            tool_rows: [ChatToolRow { name: "grep", info: "/fare/" }],
+            history: [ChatMsg { role: "user", text: "first" },
+                ChatMsg { role: "assistant", text: "done", trace: "Read the file", model: "fixture",
+                    tool_rows: [ChatToolRow { name: "read_file", info: "fare.rb", status: "ok" }] },
+                ChatMsg { role: "user", text: "second" }] }
+        for expand in [false, true] {
+            s.details = expand
+            s.scroll = 0
+            let rows = chat_history_lines(s, 40)
+            chat_jump(mut s, 40, 6, true)
+            assert s.max_scroll + 2 == rows.len()
+            assert rows[s.max_scroll - s.scroll].contains("second")
+        }
+    }
+}

@@ -1,0 +1,472 @@
+#include "pv.h"
+#include <arpa/inet.h>
+#include <strings.h>
+
+#define PV_POLICY_TEXT_MAX 8192
+#define PV_POLICY_LIST_MAX 4096
+
+static int alnum_ascii(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+
+static int identifier(const char *s, size_t max, const char *extra) {
+    if (!s || !alnum_ascii((unsigned char)*s)) return 0;
+    for (size_t i = 1; s[i]; ++i)
+        if (i >= max || (!alnum_ascii((unsigned char)s[i]) && !strchr(extra, s[i])))
+            return 0;
+    return 1;
+}
+
+int pv_valid_name(const char *s) { return identifier(s, 128, "-_"); }
+int pv_valid_model(const char *s) { return identifier(s, 256, "-_./:"); }
+
+static const char *text(json_t *v) {
+    const char *s = json_string_value(v);
+    size_t n = json_string_length(v);
+    return s && n <= PV_POLICY_TEXT_MAX && !memchr(s, 0, n) ? s : NULL;
+}
+
+static const char *field(json_t *obj, const char *key) {
+    json_t *v = json_object_get(obj, key);
+    return v ? text(v) : "";
+}
+
+static int enabled(json_t *entry) {
+    if (entry && !json_is_object(entry)) return 0;
+    json_t *v = json_object_get(entry, "enabled");
+    return !v || json_is_true(v);
+}
+
+/* The entire list must be valid even when a match occurs before a bad item. */
+static int model_allowed(json_t *entry, const char *model) {
+    json_t *list = json_object_get(entry, "allowed_models");
+    if (!list) return 1;
+    if (!json_is_array(list) || json_array_size(list) > PV_POLICY_LIST_MAX) return 0;
+    int match = !model || json_array_size(list) == 0;
+    size_t i;
+    json_t *v;
+    json_array_foreach(list, i, v) {
+        const char *id = text(v);
+        if (!pv_valid_model(id)) return 0;
+        if (model && !strcmp(id, model)) match = 1;
+    }
+    return match;
+}
+
+int pv_allowed(json_t *entry, const char *model) {
+    return pv_valid_model(model) && enabled(entry) && model_allowed(entry, model);
+}
+
+static int space_ascii(unsigned char c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+static const char *skip_space(const char *s) {
+    while (space_ascii((unsigned char)*s)) ++s;
+    return s;
+}
+
+/* Structural validation only: Go owns discovery, credential resolution and
+ * proxy registration. curl's URL API parses without connecting or doing DNS. */
+static int proxy_url(const char *raw, int scoped) {
+    char url[PV_POLICY_TEXT_MAX + 1];
+    raw = skip_space(raw);
+    size_t len = strlen(raw);
+    while (len && space_ascii((unsigned char)raw[len - 1])) --len;
+    if (!len || strcspn(raw, "?#\\") < len) return 0;
+    memcpy(url, raw, len);
+    url[len] = 0;
+    int http = !strncasecmp(url, "http://", 7);
+    int srv = !strncasecmp(url, "srv://", 6);
+    if (!http && !srv && strncasecmp(url, "https://", 8)) return 0;
+    const char *authority = strchr(url, ':') + 3;
+    const char *path = strchr(authority, '/');
+    size_t hostlen = path ? (size_t)(path - authority) : strlen(authority);
+    if (!hostlen || memchr(authority, '@', hostlen)) return 0;
+    if (scoped) {
+        if (!path || path[1] == '\0' || strchr(path, '%')) return 0;
+        const char *end = path + strlen(path);
+        while (end > path && end[-1] == '/') --end;
+        if (end == path) return 0;
+        for (const char *p = path; p + 1 < end; ++p)
+            if (p[0] == '/' && p[1] == '/') return 0;
+        if (authority[hostlen - 1] == ':') return 0;
+    }
+    if (srv) {
+        const char *end = authority + hostlen;
+        const char *p = authority;
+        if (*p++ != '_') return 0;
+        const char *label = p;
+        while (p < end && (alnum_ascii((unsigned char)*p) || *p == '-')) ++p;
+        if (p == label || end - p < 7 || strncasecmp(p, "._tcp.", 6)) return 0;
+        p += 6;
+        while (p < end) {
+            label = p;
+            while (p < end && (alnum_ascii((unsigned char)*p) || *p == '-')) ++p;
+            if (p == label || (p < end && *p++ != '.')) return 0;
+        }
+    }
+    CURLU *u = curl_url();
+    if (!u) return 0;
+    char *host = NULL, *decoded = NULL, *port = NULL;
+    int ok = 0;
+    if (curl_url_set(u, CURLUPART_URL, url, CURLU_DISALLOW_USER | CURLU_PATH_AS_IS |
+                    (srv ? CURLU_NON_SUPPORT_SCHEME : 0)) ||
+        curl_url_get(u, CURLUPART_HOST, &host, 0) || !*host ||
+        curl_url_get(u, CURLUPART_PATH, &decoded, CURLU_URLDECODE)) goto done;
+    if (scoped && !curl_url_get(u, CURLUPART_PORT, &port, 0) && !strcmp(port, "0")) goto done;
+    if (http) {
+        /* Check the raw host: curl canonicalizes integer/octal/short IPv4. */
+        const char *p = authority, *end = p + hostlen;
+        int v6 = *p == '[';
+        if (v6) {
+            ++p;
+            end = memchr(p, ']', hostlen - 1);
+            if (!end) goto done;
+        } else {
+            const char *colon = memchr(p, ':', hostlen);
+            if (colon) end = colon;
+        }
+        char ip[INET6_ADDRSTRLEN];
+        size_t n = (size_t)(end - p);
+        if (!n || n >= sizeof ip) goto done;
+        memcpy(ip, p, n);
+        ip[n] = 0;
+        struct in_addr a4;
+        struct in6_addr a6;
+        if (v6) {
+            if (inet_pton(AF_INET6, ip, &a6) != 1 ||
+                !(IN6_IS_ADDR_LOOPBACK(&a6) ||
+                  (IN6_IS_ADDR_V4MAPPED(&a6) && a6.s6_addr[12] == 127))) goto done;
+        } else if (strcmp(ip, "localhost") &&
+                   (inet_pton(AF_INET, ip, &a4) != 1 || (ntohl(a4.s_addr) >> 24) != 127)) goto done;
+    }
+    for (const char *p = decoded; *p;) {
+        const char *end = p + strcspn(p, "/");
+        size_t n = (size_t)(end - p);
+        if ((n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.') ||
+            memchr(p, '\\', n)) goto done;
+        p = *end ? end + 1 : end;
+    }
+    ok = 1;
+done:
+    curl_free(host);
+    curl_free(decoded);
+    curl_free(port);
+    curl_url_cleanup(u);
+    return ok;
+}
+
+static int ref_kind(const char *raw, int credential) {
+    if (!raw || strstr(raw, "$(")) return -1;  /* No shell-backed resolution. */
+    for (const unsigned char *p = (const unsigned char *)raw; *p; ++p)
+        if ((*p < 0x20 && *p != '\t') || *p == 0x7f) return -1;
+    const char *s = skip_space(raw);
+    if (!strncmp(s, "op://", 5) || !strncmp(s, "file://", 7) ||
+        !strncmp(s, "srv://", 6)) return 1;
+    if ((credential && strstr(s, "://")) || !strncasecmp(s, "op://", 5) ||
+        !strncasecmp(s, "file://", 7) || !strncasecmp(s, "srv://", 6)) return -1;
+    return strchr(s, '$') != NULL;  /* Go expands configured environment references. */
+}
+
+static int token_ok(const char *s, int scoped) {
+    int kind = ref_kind(s, 1);
+    if (kind) return kind > 0;
+    s = skip_space(s);
+    size_t n = strlen(s);
+    while (n && space_ascii((unsigned char)s[n - 1])) --n;
+    if (n < 16 || (scoped && !strncmp(s, "admin_", 6))) return 0;
+    for (size_t i = 0; i < n; ++i)
+        if (space_ascii((unsigned char)s[i])) return 0;
+    return 1;
+}
+
+static int has(json_t *list, const char *name) {
+    size_t i;
+    json_t *v;
+    json_array_foreach(list, i, v) {
+        const char *s = text(v);
+        if (s && !strcmp(s, name)) return 1;
+    }
+    return 0;
+}
+
+static int opencode_part(const char *name) {
+    return !strcmp(name, "opencode-go-messages") || !strcmp(name, "opencode-go-gemini");
+}
+
+static int scalar_type_ambiguous(const char *s) {
+    /* pv_yaml preserves scalar spelling, but Go requires actual strings in
+     * proxy.providers. Let Go distinguish quoted names from YAML primitives. */
+    static const char *const words[] = {"true", "false", "null", "yes", "no", "on", "off", "y", "n", NULL};
+    if (*s >= '0' && *s <= '9') return 1;
+    for (size_t i = 0; words[i]; ++i)
+        if (!strcasecmp(s, words[i])) return 1;
+    return 0;
+}
+
+/* Return 1 if Go must validate an unfamiliar selector or scalar type. */
+static int selections(json_t *list, json_t *providers, int direct) {
+    if (!list) return 0;
+    if (!json_is_array(list) || json_array_size(list) > PV_POLICY_LIST_MAX) return -1;
+    json_t *seen = json_object();
+    if (!seen) return -1;
+    int state = 0;
+    size_t i;
+    json_t *v;
+    json_array_foreach(list, i, v) {
+        const char *s = text(v);
+        if (!s) { state = -1; break; }
+        int mcp = !strncmp(s, "mcp:", 4);
+        if (!(mcp ? identifier(s + 4, 64, "-_") : pv_valid_name(s)) ||
+            (opencode_part(s) && (!direct || !has(list, "opencode-go"))) ||
+            json_object_get(seen, s) || json_object_set_new(seen, s, json_true())) {
+            state = -1;
+            break;
+        }
+        if (scalar_type_ambiguous(s) ||
+            (!mcp && !pv_spec(s) && !json_object_get(providers, s))) state = 1;
+    }
+    json_decref(seen);
+    return state;
+}
+
+static int keys_are(json_t *object, const char *const *known) {
+    if (!json_is_object(object)) return 0;
+    const char *key;
+    json_t *v;
+    json_object_foreach(object, key, v) {
+        (void)v;
+        size_t i = 0;
+        while (known[i] && strcmp(key, known[i])) ++i;
+        if (!known[i]) return 0;
+    }
+    return 1;
+}
+
+static const PvSpec *entry_spec(json_t *entry, const char *name) {
+    if (entry && !json_is_object(entry)) return NULL;
+    const char *type = field(entry, "type");
+    if (!type) return NULL;
+    if (*type) return pv_spec(type);
+    if (strcmp(name, "openai_compatible")) {
+        const PvSpec *builtin = pv_spec(name);
+        if (builtin) return builtin;
+    }
+    return entry ? pv_spec("openai_compatible") : NULL;
+}
+
+static int proxy_route(json_t *root, json_t *providers, const char *name) {
+    static const char *const global_keys[] = {"url", "token", "tag", "providers", "direct", NULL};
+    static const char *const scoped_keys[] = {"url", "token", NULL};
+    json_t *proxy = json_object_get(root, "proxy");
+    if (proxy && !keys_are(proxy, global_keys)) return -1;
+    const char *url = field(proxy, "url"), *token = field(proxy, "token"), *tag = field(proxy, "tag");
+    if (!url || !token || !tag || (*tag && !identifier(tag, 64, "._-"))) return -1;
+    json_t *list = json_object_get(proxy, "providers"), *direct = json_object_get(proxy, "direct");
+    int allow_state = selections(list, providers, 0), direct_state = selections(direct, providers, 1);
+    if (allow_state < 0 || direct_state < 0 || (list && json_array_size(direct))) return -1;
+    if (!*url && (*token || json_array_size(list) || json_array_size(direct))) return -1;
+    if (*url && !proxy_url(url, 0)) return -1;
+    int active = *url && (!list || json_array_size(list));
+    if (active && !token_ok(token, 0)) return -1;
+
+    int scoped = 0;
+    const char *key;
+    json_t *entry;
+    json_object_foreach(providers, key, entry) {
+        json_t *own = json_object_get(entry, "proxy");
+        if (!own) continue;
+        const PvSpec *spec = entry_spec(entry, key);
+        if (!spec || strcmp(spec->name, "claude-bin") || !keys_are(own, scoped_keys) ||
+            (!list && *url) || has(list, key)) return -1;
+        const char *own_url = field(own, "url");
+        if (!own_url || !proxy_url(own_url, 1) || !token_ok(field(own, "token"), 1)) return -1;
+        if (!strcmp(name, key)) scoped = 1;
+    }
+    if (scoped || !active) return scoped;
+    /* Grok's canonical inference companion shares the parent's selection.
+     * Unfamiliar selectors may be discovered integrations; leave them to Go. */
+    int grok_bin = !strcmp(name, "grok-bin");
+    if (allow_state || direct_state) return 1;
+    if (list) return has(list, name) || (grok_bin && has(list, "grok"));
+    return !(has(direct, name) || (grok_bin && has(direct, "grok")));
+}
+
+/* An SDK request alone does not imply delegation: agy always uses ACP.
+ * Match Go's explicit [] (none), allowlist, and proxy.direct exceptions.
+ * The SDK must independently resolve the same route, never silently switch. */
+int pv_agy_delegated(json_t *root) {
+    json_t *proxy = json_object_get(root, "proxy");
+    const char *url = field(proxy, "url");
+    if (!url || !*url) return 0;
+    json_t *providers = json_object_get(proxy, "providers");
+    return providers ? has(providers, "agy-bin") : !has(json_object_get(proxy, "direct"), "agy-bin");
+}
+
+// Called only after pv_uses_sdk validated this snapshot. A named selection
+// must not borrow a different provider's scope through the SDK catch-all.
+static int oc_delegated(json_t *root) {
+    json_t *proxy=json_object_get(root,"proxy");
+    const char *url=field(proxy,"url");
+    if(!url || !*url)return 0;
+    json_t *providers=json_object_get(proxy,"providers");
+    return providers ? has(providers,"opencode-go") : !has(json_object_get(proxy,"direct"),"opencode-go");
+}
+
+static int header_policy(json_t *entry) {
+    json_t *headers = json_object_get(entry, "headers");
+    if (!headers) return 0;
+    if (!json_is_object(headers) || json_object_size(headers) > 64) return -1;
+    int sdk = 0;
+    const char *key;
+    json_t *v;
+    json_object_foreach(headers, key, v) {
+        if (!*key || strlen(key) > 128) return -1;
+        for (const unsigned char *p = (const unsigned char *)key; *p; ++p)
+            if (!alnum_ascii(*p) && !strchr("!#$%&'*+-.^_`|~", *p)) return -1;
+        int ref = ref_kind(text(v), 0);
+        if (ref < 0) return -1;
+        sdk |= ref;
+    }
+    return sdk;
+}
+
+// Preserve A11's SDK path for non-native credential resolvers and proxy
+// features. This choice is made before opening any file or network request.
+int pv_oc_mode(json_t *root, json_t *entry) {
+    if (oc_delegated(root)) {
+        json_t *proxy = json_object_get(root, "proxy");
+        const char *url = field(proxy, "url"), *key = field(proxy, "token");
+        if (*field(proxy, "tag") || !strncmp(url, "srv://", 6) ||
+            (ref_kind(key, 1) && strncmp(key, "file:///", 8))) return 2;
+        return 1;
+    }
+    if (ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0) ||
+        *field(entry, "url") || header_policy(entry)) return 2;
+    return 0;
+}
+
+/* The Go loader can touch more than the selected entry, including proxy
+ * tokens and its default provider. Never pass shell substitutions to it. */
+static int command_reference(json_t *value, unsigned depth) {
+    if (depth > 64) return 1;
+    const char *s = json_string_value(value);
+    if (s) return memchr(s, 0, json_string_length(value)) != NULL || strstr(s, "$(") != NULL;
+    const char *key;
+    json_t *child;
+    json_object_foreach(value, key, child) {
+        (void)key;
+        if (command_reference(child, depth + 1)) return 1;
+    }
+    size_t i;
+    json_array_foreach(value, i, child)
+        if (command_reference(child, depth + 1)) return 1;
+    return 0;
+}
+
+int pv_uses_sdk(json_t *root, const char *name) {
+    if (!json_is_object(root) || !pv_valid_name(name)) return -1;
+    json_t *providers = json_object_get(root, "providers");
+    if (providers && !json_is_object(providers)) return -1;
+    json_t *entry = json_object_get(providers, name);
+    const PvSpec *spec = entry_spec(entry, name);
+    if (!spec || !enabled(entry) || !model_allowed(entry, NULL)) return -1;
+    const char *mode = field(root, "provider_discovery");
+    if (!mode || (*mode && strcmp(mode, "auto") && strcmp(mode, "env") && strcmp(mode, "config")) ||
+        (!entry && !strcmp(mode, "config"))) return -1;
+    const char *key;
+    json_t *v;
+    json_object_foreach(root, key, v) {
+        (void)v;
+        if (!strncmp(key, "proxy.", 6) || !strncmp(key, "providers.", 10)) return -1;
+    }
+    json_object_foreach(providers, key, v) {
+        (void)v;
+        if (strchr(key, '.')) return -1;
+    }
+    json_object_foreach(entry, key, v) {
+        (void)v;
+        if (strchr(key, '.')) return -1;
+    }
+    int sdk = proxy_route(root, providers, name);
+    if (sdk < 0) return -1;
+    sdk |= !strcmp(spec->wire, "sdk");
+    const char *credentials = field(entry, "credentials");
+    if (!credentials) return -1;
+    if (*credentials && strcmp(credentials, "api_key")) {
+        if (strcmp(spec->name, "anthropic") || strcmp(credentials, "claude")) return -1;
+        sdk = 1;
+    }
+    const char *model = field(entry, "model");
+    if (!model || (*model && !pv_valid_model(model))) return -1;
+    static const char *const expandable[] = {"api_key", "base_url", "url", "app_url", "app_title", NULL};
+    for (size_t i = 0; expandable[i]; ++i) {
+        int ref = ref_kind(field(entry, expandable[i]), i == 0);
+        if (ref < 0) return -1;
+        sdk |= ref;
+    }
+    int headers = header_policy(entry);
+    if (headers < 0) return -1;
+    sdk |= headers;
+    json_t *websocket = json_object_get(entry, "use_websocket");
+    if (websocket && !json_is_boolean(websocket)) return -1;
+    if (json_is_true(websocket)) {
+        if (strcmp(spec->wire, "responses") && strcmp(spec->wire, "chatgpt")) return -1;
+        sdk = 1;
+    }
+    json_t *hooks = json_object_get(entry, "enable_hooks");
+    if (hooks && !json_is_false(hooks)) return -1;
+    json_t *env = json_object_get(entry, "env");
+    if (env && (!json_is_object(env) || json_object_size(env))) return -1;
+    if (sdk && command_reference(root, 0)) return -1;
+    return sdk;
+}
+
+/* Classify only the already-validated choose() snapshot. proxy_route() also
+ * returns SDK for unrelated selectors that Go must resolve; that does not
+ * establish delegation for this provider. Match the exact selection here. */
+int pv_d33_mode(json_t *root, const char *name) {
+    static const char *const canonical[] = {
+        "openrouter", "xai", "venice", "nearai", "sambanova", "obscurify",
+        "openai", "anthropic", "gemini", "vllm", "zen", "chatgpt", "grok", "copilot", NULL
+    };
+    if (!json_is_object(root) || !pv_valid_name(name)) return -1;
+    json_t *entry = pv_entry(root, name);
+    const PvSpec *spec = entry_spec(entry, name);
+    if (!spec) return -1;
+    int named = entry && !pv_spec(name) && !strcmp(spec->name, "openai_compatible");
+    if (!named) {
+        if (strcmp(spec->name, name)) return 0;
+        size_t i = 0;
+        while (canonical[i] && strcmp(name, canonical[i])) ++i;
+        if (!canonical[i]) return 0;
+    }
+
+    json_t *proxy = json_object_get(root, "proxy");
+    const char *url = field(proxy, "url"), *tag = field(proxy, "tag");
+    const char *token = field(proxy, "token");
+    if (!url || !tag || !token) return -1;
+    if (!*url || json_object_get(entry, "proxy")) return 0;
+    json_t *list = json_object_get(proxy, "providers");
+    json_t *direct = json_object_get(proxy, "direct");
+    if (list ? !has(list, name) : has(direct, name)) return 0;
+    /* Go also honors the compatible profile as a direct exception; it is
+     * never an allowlist shortcut for a named provider. */
+    if (named && has(direct, "openai-compatible")) return 0;
+    if ((list && scalar_type_ambiguous(name)) ||
+        !strncasecmp(skip_space(url), "srv://", 6)) return 0;
+
+    int ref = ref_kind(token, 1);
+    if (ref < 0 || !token_ok(token, 0)) return -1;
+    if (ref) {
+        if (strncmp(token, "file:///", 8) || strpbrk(token + 8, "#?$")) return 0;
+        if (!token[8] || strpbrk(token + 8, "\t\r\n")) return -1;
+    }
+    /* Delegation overrides base_url, API keys, and headers. Go separately
+     * gates exact compatible/vLLM chat URLs rather than rebasing them. */
+    const char *endpoint = field(entry, "url");
+    if (!endpoint || ((named || !strcmp(name, "vllm")) && *skip_space(endpoint))) return -1;
+    return 1;
+}

@@ -1,0 +1,59 @@
+namespace harness
+
+priv fn oc_filter_decode(index: str, ids: [str]) -> Result<Vec<str>,str> fails { std.json.Bad, ImgRouteInvalid } {
+    let docs = std.json.Cursor.new(index)
+    let .Some(root) = docs.next_doc()? else { return .Err("invalid provider configuration") }
+    if !docs.at_end() || root.kind()? != .Object { return .Err("invalid provider configuration") }
+    let entry = img_route_field(root, "opencode-go")?
+    if entry.kind()? != .Object { return .Err("invalid provider configuration") }
+    if !img_route_field(entry, "enabled")?.as_bool()? { return .Err("provider is disabled") }
+    let allowed = img_route_field(entry, "allowed_models")?
+    if allowed.kind()? != .Array { return .Err("invalid provider allowed_models") }
+
+    // Validate the entire policy before using it. Only an explicit, valid
+    // empty array means unrestricted, and the index caps this list at 64.
+    let rules: Vec<str> = []
+    while (allowed.next_elem()?) is .Some(item) {
+        let id = item.as_str()?
+        if rules.len() >= 64 || !pv_selector_valid_model(id) || id.contains("://") {
+            return .Err("invalid provider allowed_models")
+        }
+        rules.push(move id)
+    }
+
+    let filtered: Vec<str> = []
+    for id in ids {
+        if rules.is_empty() || rules.contains(id) { filtered.push(id.clone()) }
+    }
+    .Ok(filtered)
+}
+
+priv fn oc_filter(index: str, ids: [str]) -> Result<Vec<str>,str> {
+    oc_filter_decode(index, ids) catch { _ => .Err("invalid provider configuration") }
+}
+
+test "opencode-go model filtering preserves catalog order and exact IDs" {
+    let index = "{\"opencode-go\":{\"enabled\":true,\"allowed_models\":[\"other\",\"deepseek-v4-pro\",\"deepseek-v4.1-flash\"]}}"
+    let ids = ["deepseek-v4.1-flash", "DeepSeek-v4-pro", "deepseek-v4-pro-fast", "deepseek-v4-pro"]
+    let filtered = oc_filter(index, ids).value()?
+    assert filtered.len() == 2
+    assert filtered[0] == "deepseek-v4.1-flash"
+    assert filtered[1] == "deepseek-v4-pro"
+    let unrestricted = oc_filter("{\"opencode-go\":{\"enabled\":true,\"allowed_models\":[]}}", ids).value()?
+    assert unrestricted.len() == 4
+}
+
+test "opencode-go model filtering fails closed on malformed or disabled policy" {
+    for index in [
+        "{}",
+        "{\"opencode-go\":{\"allowed_models\":[]}}",
+        "{\"opencode-go\":{\"enabled\":false,\"allowed_models\":[]}}",
+        "{\"opencode-go\":{\"enabled\":true}}",
+        "{\"opencode-go\":{\"enabled\":true,\"allowed_models\":null}}",
+        "{\"opencode-go\":{\"enabled\":true,\"allowed_models\":[\"deepseek-v4-pro\",1]}}",
+        "{\"opencode-go\":{\"enabled\":true,\"allowed_models\":[],\"allowed_\\u006dodels\":[\"other\"]}}",
+        "{\"opencode-go\":{\"enabled\":true,\"allowed_models\":[]}} {}",
+    ] {
+        assert oc_filter(index, ["deepseek-v4-pro"]).is_err()
+    }
+}

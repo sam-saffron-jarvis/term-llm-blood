@@ -1,0 +1,121 @@
+namespace harness
+
+priv fn ui_edit_previous(text: str, at: u64) -> u64 {
+    if at == 0 { 0 } else { text.floor_char_boundary(at - 1) }
+}
+
+priv fn ui_edit_next(text: str, at: u64) -> u64 {
+    if at == text.len() { at } else { at + std.text.decode_char(text, at).len }
+}
+
+priv fn ui_edit_word_start(text: str, at: u64) -> u64 {
+    let start = at
+    let in_word = false
+    while start > 0 {
+        let prev = ui_edit_previous(text, start)
+        let space = std.text.is_whitespace(std.text.decode_char(text, prev).c)
+        if in_word && space { break }
+        in_word = !space
+        start = prev
+    }
+    start
+}
+
+priv fn ui_edit_replace(mut state: UiState, start: u64, end: u64, insert: str) {
+    if start != end || !insert.is_empty() {
+        let text = state.text[0..start].clone()
+        text.push(insert)
+        text.push(state.text[end..state.text.len()])
+        state.text = move text
+    }
+    state.pos = start + insert.len()
+}
+
+/// Edit one Unicode scalar at a time; state.pos is a UTF-8 byte offset.
+pub fn ui_edit(mut state: UiState, key: str) {
+    let len = state.text.len()
+    let pos = state.text.floor_char_boundary(std.num.min(state.pos, len))
+    state.pos = pos
+    match key {
+        "<left>" => { state.pos = ui_edit_previous(state.text, pos) },
+        "<right>" => { state.pos = ui_edit_next(state.text, pos) },
+        "<home>" => { state.pos = 0 },
+        "<end>" => { state.pos = len },
+        "<backspace>" => {
+            let start = ui_edit_previous(state.text, pos)
+            ui_edit_replace(mut state, start, pos, "")
+        },
+        "<delete>" | "<ctrl-d>" => {
+            let end = ui_edit_next(state.text, pos)
+            ui_edit_replace(mut state, pos, end, "")
+        },
+        "<ctrl-u>" => ui_edit_replace(mut state, 0, pos, ""),
+        "<ctrl-k>" => ui_edit_replace(mut state, pos, len, ""),
+        "<ctrl-w>" => {
+            let start = ui_edit_word_start(state.text, pos)
+            ui_edit_replace(mut state, start, pos, "")
+        },
+        _ => {
+            if !key.is_empty() && ui_edit_next(key, 0) == key.len() && safe_suggestion_text(key) &&
+                std.text.char_count(state.text) < 500 {
+                ui_edit_replace(mut state, pos, pos, key)
+            }
+        },
+    }
+}
+
+test "interactive text editing keeps UTF-8 byte positions" {
+    let state = UiState { cursor: 3 }
+    for key in ["é", "🙂", "a", "<left>", "中"] {
+        ui_edit(mut state, key)
+    }
+    assert state.text == "é🙂中a"
+    assert state.pos == 9
+    ui_edit(mut state, "<left>")
+    ui_edit(mut state, "<backspace>")
+    assert state.text == "é中a"
+    assert state.pos == 2
+    ui_edit(mut state, "<delete>")
+    assert state.text == "éa"
+    ui_edit(mut state, "<right>")
+    ui_edit(mut state, "<ctrl-d>")
+    assert state.pos == 3
+    assert state.text == "éa"
+    ui_edit(mut state, "<home>")
+    ui_edit(mut state, "<ctrl-d>")
+    assert state.text == "a"
+    assert state.pos == 0
+    assert state.cursor == 3
+}
+
+test "interactive word and line deletion preserve untouched text" {
+    let state = UiState { text: "first　é🙂 tail" }
+    ui_edit(mut state, "<end>")
+    for _ in 0..4 { ui_edit(mut state, "<left>") }
+    ui_edit(mut state, "<ctrl-w>")
+    assert state.text == "first　tail"
+    assert state.pos == 8
+    ui_edit(mut state, "<ctrl-u>")
+    assert state.text == "tail"
+    assert state.pos == 0
+    ui_edit(mut state, "<right>")
+    ui_edit(mut state, "<ctrl-k>")
+    assert state.text == "t"
+    assert state.pos == 1
+}
+
+test "interactive text editing accepts at most 500 scalars and ignores other events" {
+    let state = UiState {}
+    for _ in 0..501 { ui_edit(mut state, "🙂") }
+    assert state.text.len() == 2000
+    assert state.pos == 2000
+    ui_edit(mut state, "<backspace>")
+    for key in ["<ignore>", "<end-of-input>", "", "ab", "\n", "\x1b", "\t", "\u{202e}"] {
+        ui_edit(mut state, key)
+    }
+    assert state.text.len() == 1996
+    assert state.pos == 1996
+    ui_edit(mut state, "a")
+    assert state.text.len() == 1997
+    assert state.pos == 1997
+}

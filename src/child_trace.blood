@@ -1,0 +1,111 @@
+namespace harness
+
+priv fn child_trace_id(id: str) -> bool {
+    if id.len() <= 6 || id.len() > 31 || !id.starts_with("agent-") { return false }
+    for i in 6..id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn child_trace_row(row: std.json.Cursor, detail_limit: u64) -> Option<str> fails { std.json.Bad } {
+    if row.kind()? != .Object { return .None }
+    let id = row.field("agent_id")?.as_str()?
+    let status = row.field("status")?.as_str()?
+    let generation = row.field("run_generation")?.as_i64()?
+    let ok = row.field("read_ok")?.as_i64()?
+    let errors = row.field("read_error")?.as_i64()?
+    if !child_trace_id(id) || generation < 1 || ok < 0 || errors < 0 { return .None }
+    if status != "running" && status != "completed" && status != "failed" && status != "cancelled" {
+        return .None
+    }
+    let out = "Status: $status | Agent: $id | Generation: $generation | Reads: $ok ok, $errors failed"
+    if detail_limit > 0 {
+        if status == "failed" {
+            let error = code_trace_clip(code_trace_field(row, "error")?, detail_limit)
+            let diagnostic = if error.is_empty() { "local child failed" } else { error }
+            out.push(" | Error: $diagnostic")
+        } else if status == "completed" {
+            let output = code_trace_clip(code_trace_field(row, "output")?, detail_limit)
+            if !output.is_empty() { out.push(" | Output: $output") }
+        }
+    }
+    .Some(out)
+}
+
+priv fn child_trace_receipt(name: str, raw: str) -> Option<str> fails { std.json.Bad } {
+    // Native receipts have at most 32 rows, each with up to 8 KiB of final text.
+    if raw.len() > 1048576 { return .None }
+    let docs = std.json.Cursor.new(raw)
+    let .Some(doc) = docs.next_doc()? else { return .None }
+    if !docs.at_end() { return .None }
+    if name != "wait_agent" && name != "list_agents" {
+        return child_trace_row(doc, 3840)?
+    }
+    if doc.kind()? != .Array { return .None }
+    let items = doc.clone()
+    let rows = ""
+    let count: u64 = 0
+    while (items.next_elem()?) is .Some(item) {
+        count += 1
+        if count > 32 { return .None }
+        let limit: u64 = if name == "list_agents" || count > 4 { 0 } else { 768 }
+        let .Some(summary) = child_trace_row(item, limit)? else { return .None }
+        if count <= 4 { rows.push(" | [$summary]") }
+    }
+    if count > 4 { rows.push(" | +${count - 4} more") }
+    .Some("Rows: $count$rows")
+}
+
+/// Summarize ordinary child lifecycle receipts without falling back to raw tool text or arguments.
+priv fn child_trace(name: str, result: str) -> Option<str> {
+    if name != "spawn_agent" && name != "continue_agent" && name != "cancel_agent" &&
+        name != "wait_agent" && name != "list_agents" { return .None }
+    let diagnostic = if result.starts_with("Tool call denied") {
+        "Status: denied | Error: local child call was not approved"
+    } else if result.starts_with("Tool error:") {
+        "Status: failed | Error: local child tool failed"
+    } else {
+        "Status: failed | Error: unrecognized local child receipt"
+    }
+    let decoded = child_trace_receipt(name, result) catch { std.json.Bad { .. } => .None }
+    let body = decoded ?? diagnostic
+    .Some(code_trace_clip("$name | $body", 4096))
+}
+
+test "child trace shows actual generation and read counts and sanitizes final text" {
+    let raw = "{\"agent_id\":\"agent-7\",\"run_generation\":2,\"read_ok\":3,\"read_error\":1,\"status\":\"completed\",\"output\":\"ok\\u001b[2J\\nnext\\u202e\",\"prompt\":\"SECRET PROMPT\",\"read_file\":{\"output\":\"SECRET READ\"}}"
+    let trace = child_trace("continue_agent", raw) ?? ""
+    assert trace == "continue_agent | Status: completed | Agent: agent-7 | Generation: 2 | Reads: 3 ok, 1 failed | Output: ok next"
+    assert child_trace("queue_agent", raw).is_none()
+}
+
+test "child trace lists four rows without final text and counts remaining workers" {
+    let row = "{\"agent_id\":\"agent-1\",\"run_generation\":1,\"read_ok\":0,\"read_error\":0,\"status\":\"completed\",\"output\":\"not-for-list\"}"
+    let list = child_trace("list_agents", "[$row,$row,$row,$row,$row]") ?? ""
+    assert list.contains("Rows: 5 | [Status: completed") && list.ends_with("+1 more")
+    assert !list.contains("not-for-list")
+    assert (child_trace("wait_agent", "[$row]") ?? "").contains("Output: not-for-list")
+    assert child_trace("list_agents", "[]") == .Some("list_agents | Rows: 0")
+}
+
+test "child trace distinguishes denial failure and unknown JSON without echoing them" {
+    let denied = child_trace("spawn_agent", "Tool call denied by user") ?? ""
+    assert denied.contains("Status: denied") && !denied.contains("Agent:")
+    let error = child_trace("spawn_agent", "Tool error: /private/example") ?? ""
+    assert error.contains("Status: failed") && !error.contains("/private/")
+    let invalid = child_trace("wait_agent", "[{\"status\":\"completed\",\"output\":\"SECRET\"}]") ?? ""
+    assert invalid.contains("Status: failed") && !invalid.contains("SECRET") && !invalid.contains("Status: completed")
+    let failed = child_trace("cancel_agent", "{\"agent_id\":\"agent-1\",\"run_generation\":1,\"read_ok\":0,\"read_error\":1,\"status\":\"failed\",\"error\":\"child exited\",\"output\":\"partial answer\"}") ?? ""
+    assert failed.contains("Status: failed") && failed.contains("Error: child exited") && !failed.contains("partial answer")
+}
+
+test "child trace clips large unicode output without breaking a scalar or line" {
+    let long = ""
+    for i in 0..2200 { long.push("雪") }
+    let row = "{\"agent_id\":\"agent-1\",\"run_generation\":1,\"read_ok\":1,\"read_error\":0,\"status\":\"completed\",\"output\":\"$long\"}"
+    let trace = child_trace("spawn_agent", row) ?? ""
+    assert trace.len() <= 4096 && trace.ends_with("雪…")
+    assert !trace.contains("�") && !trace.contains("\n")
+}

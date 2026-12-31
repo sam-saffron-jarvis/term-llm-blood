@@ -1,0 +1,267 @@
+namespace harness
+
+priv const MCP_MANAGE_INVALID_URL: str = "expected a valid absolute HTTP(S) MCP server URL without userinfo"
+
+priv fn mcp_manage_url_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn mcp_manage_url_hex(b: u8) -> u8 {
+    if mcp_manage_url_digit(b) { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    16
+}
+
+priv fn mcp_manage_url_unreserved(b: u8) -> bool {
+    mcp_manage_url_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+        b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+priv fn mcp_manage_url_subdelim(b: u8) -> bool {
+    match b {
+        '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' => true,
+        _ => false,
+    }
+}
+
+// Return the decoded byte or a sentinel outside the byte range.
+priv fn mcp_manage_url_escape(text: str, at: u64) -> u64 {
+    if text.len() - at < 3 { return 256 }
+    let hi = mcp_manage_url_hex(text.byte(at + 1))
+    let lo = mcp_manage_url_hex(text.byte(at + 2))
+    if hi == 16 || lo == 16 { return 256 }
+    hi.to_u64() * 16 + lo.to_u64()
+}
+
+priv fn mcp_manage_url_unescape(text: str, host: bool) -> Result<str,str> {
+    if !text.contains("%") { return .Ok(text.clone()) }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '%' {
+            let decoded = mcp_manage_url_escape(text, at)
+            if decoded == 256 || (host && decoded < 128) { return .Err(MCP_MANAGE_INVALID_URL) }
+            out.push_byte(decoded.to_u8())
+            at += 3
+        } else {
+            out.push_byte(b)
+            at += 1
+        }
+    }
+    let result = out.to_str() catch { std.Malformed { .. } => return .Err(MCP_MANAGE_INVALID_URL) }
+    .Ok(result)
+}
+
+priv fn mcp_manage_url_has_space_or_control(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) || std.text.is_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn mcp_manage_url_port(suffix: str) -> bool {
+    if suffix.is_empty() { return true }
+    if suffix.byte(0) != ':' || suffix.len() == 1 { return false }
+    let value: u64 = 0
+    for i in 1..suffix.len() {
+        let b = suffix.byte(i)
+        if !mcp_manage_url_digit(b) { return false }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 { return false }
+    }
+    true
+}
+
+priv fn mcp_manage_url_ipv4(text: str) -> bool {
+    if text.ends_with(".") { return false }
+    let count: u64 = 0
+    for group in text.split(".") {
+        if group.is_empty() || group.len() > 3 || (group.len() > 1 && group.byte(0) == '0') { return false }
+        let value: u64 = 0
+        for i in 0..group.len() {
+            let b = group.byte(i)
+            if !mcp_manage_url_digit(b) { return false }
+            value = value * 10 + (b - '0').to_u64()
+        }
+        if value > 255 { return false }
+        count += 1
+    }
+    count == 4
+}
+
+// Count explicit IPv6 words; an IPv4 tail consumes two. Nine means invalid.
+priv fn mcp_manage_url_ipv6_words(text: str, allow_ipv4: bool) -> u64 {
+    if text.is_empty() { return 0 }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < text.len() {
+        let end = text.find_from(":", at) ?? text.len()
+        let group = text[at..end]
+        if group.contains(".") {
+            if !allow_ipv4 || end != text.len() || !mcp_manage_url_ipv4(group) { return 9 }
+            return count + 2
+        }
+        if group.is_empty() || group.len() > 4 { return 9 }
+        for i in 0..group.len() {
+            if mcp_manage_url_hex(group.byte(i)) == 16 { return 9 }
+        }
+        count += 1
+        if end == text.len() { return count }
+        at = end + 1
+    }
+    9
+}
+
+priv fn mcp_manage_url_ipv6(text: str) -> bool {
+    let gap = text.find("::") ?? text.len()
+    if gap < text.len() {
+        let before = mcp_manage_url_ipv6_words(text[..gap], false)
+        let after = mcp_manage_url_ipv6_words(text[gap + 2..], true)
+        return before + after < 8
+    }
+    mcp_manage_url_ipv6_words(text, true) == 8
+}
+
+priv fn mcp_manage_url_host(authority: str) -> Result<str,str> {
+    if authority.is_empty() || authority.contains("@") { return .Err(MCP_MANAGE_INVALID_URL) }
+    if authority.starts_with("[") {
+        let close = authority.find("]") catch { std.NotFound { .. } => return .Err(MCP_MANAGE_INVALID_URL) }
+        if !mcp_manage_url_port(authority[close + 1..]) { return .Err(MCP_MANAGE_INVALID_URL) }
+        let literal = authority[1..close]
+        let zone_at = literal.find("%") ?? literal.len()
+        let address = literal[..zone_at]
+        if !mcp_manage_url_ipv6(address) { return .Err(MCP_MANAGE_INVALID_URL) }
+        if zone_at == literal.len() { return .Ok(address.clone()) }
+        let suffix = literal[zone_at..]
+        if !suffix.starts_with("%25") || suffix.len() == 3 { return .Err(MCP_MANAGE_INVALID_URL) }
+        let zone = suffix[3..]
+        for i in 0..zone.len() {
+            if !mcp_manage_url_unreserved(zone.byte(i)) { return .Err(MCP_MANAGE_INVALID_URL) }
+        }
+        return .Ok("${address}%${zone}")
+    }
+    let end = authority.find(":") ?? authority.len()
+    if end == 0 || !mcp_manage_url_port(authority[end..]) { return .Err(MCP_MANAGE_INVALID_URL) }
+    let raw_host = authority[..end].clone()
+    let host = mcp_manage_url_unescape(raw_host, true)?
+    if mcp_manage_url_has_space_or_control(host) { return .Err(MCP_MANAGE_INVALID_URL) }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b < 128 && !mcp_manage_url_unreserved(b) && !mcp_manage_url_subdelim(b) {
+            return .Err(MCP_MANAGE_INVALID_URL)
+        }
+    }
+    .Ok(host)
+}
+
+priv fn mcp_manage_url_tail_valid(tail: str) -> bool {
+    let at: u64 = 0
+    let fragment = false
+    while at < tail.len() {
+        let b = tail.byte(at)
+        if b == '%' {
+            if mcp_manage_url_escape(tail, at) == 256 { return false }
+            at += 3
+            continue
+        }
+        if b == '#' {
+            if fragment { return false }
+            fragment = true
+        } else if b < 128 && !mcp_manage_url_unreserved(b) && !mcp_manage_url_subdelim(b) &&
+            b != '/' && b != '?' && b != ':' && b != '@' && b != '[' && b != ']' {
+            return false
+        }
+        at += 1
+    }
+    true
+}
+
+priv fn mcp_manage_url_name_edge(b: u8) -> bool { b == '-' || b == '.' || b == '_' }
+
+priv fn mcp_manage_url_clean(name: str) -> str {
+    let cleaned = std.bytes.Bytes.new()
+    // Go's simple lowercase mapping has two non-ASCII inputs that become ASCII.
+    let lower = std.text.lower(name.replace("İ", "i").replace("K", "k"))
+    for c in lower.chars() {
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 {
+            cleaned.push_byte(c.to_u8())
+        } else {
+            cleaned.push_byte('-')
+        }
+    }
+    let ascii = cleaned.to_str() ?? ""
+    let start: u64 = 0
+    let end = ascii.len()
+    while start < end && mcp_manage_url_name_edge(ascii.byte(start)) { start += 1 }
+    while start < end && mcp_manage_url_name_edge(ascii.byte(end - 1)) { end -= 1 }
+    let trimmed = ascii[start..end].clone()
+    let name = trimmed.replace("__", "-")
+    if name.is_empty() { return "server" }
+    if name.len() <= 64 { return name }
+    let limit: u64 = 64
+    while mcp_manage_url_name_edge(name.byte(limit - 1)) { limit -= 1 }
+    name[..limit].clone()
+}
+
+/// Parse only the URL syntax, then follow Go's DeriveNameFromURL rules. The
+/// caller validates the result as a catalog name, including reserved names.
+pub fn mcp_manage_url_name(url: str) -> Result<str,str> {
+    let sep = url.find("://") catch { std.NotFound { .. } => return .Err(MCP_MANAGE_INVALID_URL) }
+    let scheme = url[..sep]
+    if (scheme != "http" && scheme != "https") || mcp_manage_url_has_space_or_control(url) {
+        return .Err(MCP_MANAGE_INVALID_URL)
+    }
+    let start = sep + 3
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' {
+        end += 1
+    }
+    let tail = url[end..]
+    if !mcp_manage_url_tail_valid(tail) { return .Err(MCP_MANAGE_INVALID_URL) }
+    let authority = url[start..end].clone()
+    let host = mcp_manage_url_host(authority)?
+    let path_end: u64 = 0
+    while path_end < tail.len() && tail.byte(path_end) != '?' && tail.byte(path_end) != '#' { path_end += 1 }
+    let encoded_path = tail[..path_end].clone()
+    let path = mcp_manage_url_unescape(encoded_path, false)?
+    let host_start: u64 = 0
+    for prefix in ["www.", "api.", "mcp."] {
+        if host[host_start..].starts_with(prefix) { host_start += prefix.len() }
+    }
+    let host_end = host.len()
+    for suffix in [".com", ".io", ".ai", ".dev"] {
+        if host[host_start..host_end].ends_with(suffix) { host_end -= suffix.len() }
+    }
+    let host_label = host[host_start..host_end].clone()
+    let name = host_label.replace(".", "-")
+    let segment_start: u64 = 0
+    while segment_start < path.len() && path.byte(segment_start) == '/' { segment_start += 1 }
+    if segment_start < path.len() {
+        let segment_end = path.find_from("/", segment_start) ?? path.len()
+        let segment = path[segment_start..segment_end]
+        if segment != "mcp" { name.push("-$segment") }
+    }
+    .Ok(mcp_manage_url_clean(name))
+}
+
+test "MCP URL derivation uses host and decoded first path component only" {
+    assert mcp_manage_url_name("https://www.api.mcp.Example.dev.ai.io.com:443/%2Fmcp/rest?q=x#y") == .Ok("example")
+    assert mcp_manage_url_name("https://WWW.api.Example.COM/MCP") == .Ok("www-api-example-com-mcp")
+    assert mcp_manage_url_name("http://127.0.0.1:8377/Team%20A%2Fother") == .Ok("127-0-0-1-team-a")
+    assert mcp_manage_url_name("https://[2001:db8::1]:80/%C4%B0__%E2%98%83x") == .Ok("2001-db8--1-i--x")
+    assert mcp_manage_url_name("http://[::ffff:192.0.2.1]") == .Ok("ffff-192-0-2-1")
+    assert mcp_manage_url_name("http://[::]") == .Ok("server")
+    assert mcp_manage_url_name("https://[fe80::1%25eth0]:443/mcp") == .Ok("fe80--1-eth0")
+    let host = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz01234567890"
+    assert mcp_manage_url_name("https://$host/tool") == .Ok(host)
+}
+
+test "MCP managed URLs reject malformed syntax without exposing operands" {
+    for url in ["file://localhost/path", "https:/host", "http:///empty", "http://u:p@host",
+        "https://host:abc", "https://host:65536", "https://host:", "https://host/bad%XY",
+        "https://host/?query=%", "https://host/has space", "https://host\\evil",
+        "http://[xyz]", "http://[::1", "http://[::1]more", "http://[1::2::3]",
+        "http://[1:2:3:4:5:6:7:8::]", "http://[::ffff:192.0.2.256]", "http://::1"] {
+        assert mcp_manage_url_name(url) == .Err(MCP_MANAGE_INVALID_URL)
+    }
+}

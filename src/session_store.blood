@@ -1,0 +1,461 @@
+namespace harness
+
+@derive(std.Json)
+pub struct SessionRef {
+    number: i64,
+    id: str,
+}
+
+@derive(std.Json)
+pub struct SessionMeta {
+    number: i64,
+    id: str,
+    mode: str,
+    provider: str,
+    model: str,
+    created_at: str,
+    updated_at: str,
+    user_turns: i64,
+    name: str = "",
+    input_tokens: Option<i64> = .None,
+    output_tokens: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct SessionTurn {
+    seq: i64,
+    model: str,
+    user_text: str,
+    assistant_text: str,
+    tools: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SessionDetail {
+    session: SessionMeta,
+    turns: Vec<SessionTurn>,
+}
+
+/// The visible inspection view is deliberately not a replayable transcript.
+pub enum SessionInspection {
+    Legacy { detail: SessionDetail },
+    Visible { detail: SessionVisibleDetail },
+}
+
+pub struct SessionVisibleDetail {
+    session: SessionMeta,
+    status: str,
+    messages: Vec<SessionVisibleMessage>,
+}
+
+pub struct SessionVisibleMessage {
+    sequence: i64,
+    turn_index: i64,
+    role: str,
+    text_content: str,
+    tool_summaries: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SessionHit {
+    session: SessionMeta,
+    snippet: str,
+}
+
+pub struct AskSession {
+    db: str = "",
+    provider: str = "",
+    user: str = "",
+    id: str = "",
+    turns: Vec<SessionTurn> = [],
+}
+
+@derive(std.Json)
+priv struct SessionSavePacket {
+    id: str,
+    mode: str,
+    provider: str,
+    model: str,
+    user_text: str,
+    assistant_text: str,
+    tools: Vec<str>,
+    update_provider: bool,
+    input_tokens: i64,
+    output_tokens: i64,
+    usage_measured: bool,
+}
+
+priv const SESSION_STORE_UNAVAILABLE: str = "session storage unavailable"
+priv const SESSION_STORE_VISIBLE_LIMIT: u64 = 16384
+priv const SESSION_STORE_LABEL_LIMIT: u64 = 256
+priv const SESSION_STORE_SNIPPET_LIMIT: u64 = 768
+
+/// Expand exactly the consented path, once. Leave path components intact for
+/// native no-follow validation rather than resolving them on the Blood side.
+pub fn session_path(raw: str) -> Result<str,str> needs { std.sys.Env } {
+    if v12_is_blank(raw) || raw.contains("\0") || raw == ":memory:" || raw.starts_with("file:") {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    if !raw.starts_with("~/") { return .Ok(raw.clone()) }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .Err(SESSION_STORE_UNAVAILABLE) }
+    if !home.starts_with("/") { return .Err(SESSION_STORE_UNAVAILABLE) }
+    .Ok("$home${raw[1..]}")
+}
+
+priv fn session_store_label(text: str) -> str {
+    // Detect marked blobs both before and after single-line normalization,
+    // which can turn a whitespace separator into a literal space.
+    let clean = session_safe_text(text, std.num.max(text.len(), 16))
+    session_safe_text(ask_status_single_line(clean), SESSION_STORE_LABEL_LIMIT)
+}
+
+priv fn session_store_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..32 {
+        let c = id.byte(i)
+        if i == 8 || i == 15 {
+            if c != '-' { return false }
+        } else if !(c >= '0' && c <= '9') && !(i >= 16 && c >= 'a' && c <= 'f') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn session_store_name_valid(name: str) -> bool {
+    if name.len() > SESSION_STORE_LABEL_LIMIT { return false }
+    for c in name.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) || chat_key_hidden(c) { return false }
+    }
+    true
+}
+
+priv fn session_store_time(value: str) -> bool {
+    if value.len() < 20 || value.len() > 32 || !value.ends_with("Z") { return false }
+    for c in value.chars() {
+        if !(c >= 48 && c <= 57) && c != 45 && c != 58 && c != 46 && c != 84 && c != 90 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn session_store_meta(mut meta: SessionMeta, inspection: bool = false) -> bool {
+    if meta.number <= 0 || !session_store_id(meta.id) || meta.user_turns < 0 ||
+        (!inspection && meta.user_turns == 0) ||
+        (meta.mode != "ask" && meta.mode != "chat" && meta.mode != "exec") ||
+        !session_store_time(meta.created_at) || !session_store_time(meta.updated_at) ||
+        meta.provider.len() > SESSION_STORE_LABEL_LIMIT || meta.model.len() > SESSION_STORE_LABEL_LIMIT ||
+        !session_store_name_valid(meta.name) || (meta.input_tokens ?? 0) < 0 || (meta.output_tokens ?? 0) < 0 {
+        return false
+    }
+    meta.provider = session_store_label(meta.provider)
+    meta.model = session_store_label(meta.model)
+    meta.name = session_store_label(meta.name)
+    true
+}
+
+priv fn session_store_document(wire: str, kind: std.json.Kind) -> bool fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(wire)
+    let .Some(doc) = docs.next_doc()? else { return false }
+    if !docs.at_end() { return false }
+    doc.kind()? == kind
+}
+
+priv fn session_store_ref(wire: str) -> Result<SessionRef,str> {
+    let valid = session_store_document(wire, .Object) catch { _ => false }
+    if !valid { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let saved = std.json.decode<SessionRef>(wire) catch { _ => return .Err(SESSION_STORE_UNAVAILABLE) }
+    if saved.number <= 0 || !session_store_id(saved.id) { return .Err(SESSION_STORE_UNAVAILABLE) }
+    .Ok(move saved)
+}
+
+/// Save only the visible completed turn and bounded usage deltas. No history,
+/// config, receipts or provider payloads are accepted by this boundary.
+pub fn session_save(path: str, id: str, mode: str, provider: str, model: str, user: str, answer: str,
+                    tools: [str], update_provider: bool = false, input_tokens: u64 = 0,
+                    output_tokens: u64 = 0, usage_measured: bool = false) -> Result<SessionRef,str> needs { SessionNative } {
+    if path.is_empty() || (!id.is_empty() && !session_store_id(id)) || (mode != "ask" && mode != "chat") ||
+        input_tokens > 9223372036854775807 || output_tokens > 9223372036854775807 {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    let final_text = session_safe_text(answer, SESSION_STORE_VISIBLE_LIMIT)
+    if v12_is_blank(final_text) { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let names: Vec<str> = []
+    for name in tools {
+        if names.len() >= 64 { break }
+        session_note_tool(mut names, name)
+    }
+    let payload = std.json.encode(SessionSavePacket {
+        id: id.clone(), mode: mode.clone(), provider: session_store_label(provider), model: session_store_label(model),
+        user_text: session_safe_text(user, SESSION_STORE_VISIBLE_LIMIT), assistant_text: final_text, tools: names,
+        update_provider: update_provider && !id.is_empty(),
+        input_tokens: input_tokens.to_i64(), output_tokens: output_tokens.to_i64(),
+        usage_measured: usage_measured || input_tokens > 0 || output_tokens > 0,
+    })
+    let wire = session_native("save", path, payload)?
+    let saved = session_store_ref(wire)?
+    if !id.is_empty() && saved.id != id { return .Err(SESSION_STORE_UNAVAILABLE) }
+    .Ok(move saved)
+}
+
+/// Copy a completed prefix by full ID. The native writer resolves the anchor
+/// and copies stored rows atomically; no transcript data is sent in the packet.
+pub fn session_branch(path: str, source_id: str, through: i64) -> Result<SessionRef,str> needs { SessionNative } {
+    if path.is_empty() || !session_store_id(source_id) || through < 1 { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let key = std.json.encode(source_id)
+    let wire = session_native("branch", path, "{\"source_id\":$key,\"through\":$through}")?
+    let saved = session_store_ref(wire)?
+    if saved.id == source_id { return .Err(SESSION_STORE_UNAVAILABLE) }
+    .Ok(move saved)
+}
+
+// Accept exactly one name field; extra or repeated fields are not a write acknowledgement.
+priv fn session_store_rename_name(wire: str) -> str fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(wire)
+    let .Some(doc) = docs.next_doc()? else { return "" }
+    if !docs.at_end() || doc.kind()? != .Object { return "" }
+    let .Some(field) = doc.next_field()? else { return "" }
+    if field.key_str()? != "name" || doc.next_field()?.is_some() { return "" }
+    field.value.as_str()?
+}
+
+/// Name an existing session by full ID; an empty request selects a native timestamp name.
+pub fn session_rename(path: str, id: str, name: str) -> Result<str,str> needs { SessionNative } {
+    if path.is_empty() || !session_store_id(id) || !session_store_name_valid(name) {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    let key = std.json.encode(id)
+    let label = std.json.encode(name)
+    let wire = session_native("rename", path, "{\"id\":$key,\"name\":$label}")?
+    let saved = session_store_rename_name(wire) catch { _ => return .Err(SESSION_STORE_UNAVAILABLE) }
+    if saved.is_empty() || !session_store_name_valid(saved) || (!name.is_empty() && saved != name) {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    .Ok(move saved)
+}
+
+priv fn session_store_hits(wire: str, limit: u64, inspection: bool = false) -> Result<Vec<SessionHit>,str> {
+    let valid = session_store_document(wire, .Array) catch { _ => false }
+    if !valid { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let hits = std.json.decode<Vec<SessionHit>>(wire) catch { _ => return .Err(SESSION_STORE_UNAVAILABLE) }
+    if hits.len() > limit { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let input_cap = if inspection { SESSION_STORE_VISIBLE_LIMIT } else { SESSION_STORE_SNIPPET_LIMIT }
+    for i in 0..hits.len() {
+        let hit = hits[i].clone()
+        if !session_store_meta(mut hit.session, inspection) || hit.snippet.len() > input_cap {
+            return .Err(SESSION_STORE_UNAVAILABLE)
+        }
+        hit.snippet = ask_status_single_line(session_safe_text(hit.snippet, SESSION_STORE_SNIPPET_LIMIT))
+        hits[i] = hit
+    }
+    .Ok(hits)
+}
+
+pub fn session_list(path: str, limit: i64, provider: str, mode: str) -> Result<Vec<SessionHit>,str> needs { SessionNative } {
+    session_store_list(path, limit, provider, mode, false)
+}
+
+pub fn session_inspect_list(path: str, limit: i64, provider: str, mode: str) -> Result<Vec<SessionHit>,str> needs { SessionNative } {
+    session_store_list(path, limit, provider, mode, true)
+}
+
+priv fn session_store_list(path: str, limit: i64, provider: str, mode: str, inspection: bool) -> Result<Vec<SessionHit>,str> needs { SessionNative } {
+    if path.is_empty() || limit < 1 || limit > 100 || provider.len() > SESSION_STORE_LABEL_LIMIT ||
+        (mode != "" && mode != "ask" && mode != "chat" && mode != "exec") {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    let p = std.json.encode(provider)
+    let m = std.json.encode(mode)
+    let op = if inspection { "inspect_list" } else { "list" }
+    let wire = session_native(op, path, "{\"limit\":$limit,\"provider\":$p,\"mode\":$m}")?
+    session_store_hits(wire, limit.to_u64(), inspection)
+}
+
+pub fn session_show(path: str, selector: str) -> Result<SessionDetail,str> needs { SessionNative } {
+    if path.is_empty() || selector.is_empty() || selector.len() > 512 { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let key = std.json.encode(selector)
+    let wire = session_native("show", path, "{\"selector\":$key}")?
+    session_store_detail(wire)
+}
+
+priv fn session_store_detail(wire: str) -> Result<SessionDetail,str> {
+    let valid = session_store_document(wire, .Object) catch { _ => false }
+    if !valid { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let detail = std.json.decode<SessionDetail>(wire) catch { _ => return .Err(SESSION_STORE_UNAVAILABLE) }
+    if !session_store_meta(mut detail.session) || detail.turns.len() != detail.session.user_turns.to_u64() {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    for i in 0..detail.turns.len() {
+        let turn = detail.turns[i].clone()
+        if turn.seq != i.to_i64() + 1 || turn.model.len() > SESSION_STORE_LABEL_LIMIT ||
+            turn.user_text.len() > SESSION_STORE_VISIBLE_LIMIT || turn.assistant_text.len() > SESSION_STORE_VISIBLE_LIMIT ||
+            turn.tools.len() > 64 || v12_is_blank(turn.assistant_text) {
+            return .Err(SESSION_STORE_UNAVAILABLE)
+        }
+        let names: Vec<str> = []
+        for name in turn.tools.view_of() { session_note_tool(mut names, name) }
+        if names.len() != turn.tools.len() { return .Err(SESSION_STORE_UNAVAILABLE) }
+        turn.model = session_store_label(turn.model)
+        turn.user_text = session_safe_text(turn.user_text, SESSION_STORE_VISIBLE_LIMIT)
+        turn.assistant_text = session_safe_text(turn.assistant_text, SESSION_STORE_VISIBLE_LIMIT)
+        detail.turns[i] = turn
+    }
+    .Ok(detail)
+}
+
+pub fn session_inspect_show(path: str, selector: str) -> Result<SessionInspection,str> needs { SessionNative } {
+    if path.is_empty() || selector.is_empty() || selector.len() > 512 { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let key = std.json.encode(selector)
+    let wire = session_native("inspect_show", path, "{\"selector\":$key}")?
+    session_inspect_decode(wire) catch { _ => .Err(SESSION_STORE_UNAVAILABLE) }
+}
+
+// Require one occurrence of each expected key and no unexpected fields, with
+// two optional scalar usage keys only in the visible-message session header. Never
+// accept a raw-message body mixed into the legacy envelope.
+priv fn session_inspect_fields(doc: std.json.Cursor, keys: [str], allow_usage: bool = false) -> bool fails { std.json.Bad } {
+    if doc.kind()? != .Object { return false }
+    let fields = doc.clone()
+    let seen: Vec<str> = []
+    let required: u64 = 0
+    while (fields.next_field()?) is .Some(field) {
+        let name = field.key_str()?
+        let known = false
+        for key in keys {
+            if key == name { known = true }
+        }
+        if known { required += 1 }
+        else if !allow_usage || (name != "input_tokens" && name != "output_tokens") { return false }
+        for key in seen.view_of() {
+            if key == name { return false }
+        }
+        seen.push(name)
+    }
+    required == keys.len()
+}
+
+priv fn session_inspect_decode(wire: str) -> Result<SessionInspection,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(wire)
+    let .Some(doc) = docs.next_doc()? else { return .Err(SESSION_STORE_UNAVAILABLE) }
+    if !docs.at_end() || doc.kind()? != .Object { return .Err(SESSION_STORE_UNAVAILABLE) }
+    if session_inspect_fields(doc, ["session", "turns"])? {
+        let detail = session_store_detail(wire)?
+        let inspection: SessionInspection = .Legacy { detail: move detail }
+        return .Ok(move inspection)
+    }
+    if !session_inspect_fields(doc, ["session", "status", "messages"])? { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let detail = (session_inspect_visible(doc)?)?
+    let inspection: SessionInspection = .Visible { detail: move detail }
+    .Ok(move inspection)
+}
+
+priv fn session_inspect_visible(doc: std.json.Cursor) -> Result<SessionVisibleDetail,str> fails { std.json.Bad } {
+    let meta = doc.field("session")?
+    if !session_inspect_fields(meta,
+        ["number", "id", "mode", "provider", "model", "created_at", "updated_at", "user_turns", "name"], true)? {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    let raw = std.text.from_utf8_slice(meta.raw()?) catch { _ => return .Err(SESSION_STORE_UNAVAILABLE) }
+    let session = std.json.decode<SessionMeta>(raw) catch { _ => return .Err(SESSION_STORE_UNAVAILABLE) }
+    if !session_store_meta(mut session, true) { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let status = match doc.field("status")?.as_str()? {
+        "complete" => "complete",
+        "error" => "error",
+        "interrupted" => "interrupted",
+        _ => "active",
+    }
+    let rows = doc.field("messages")?
+    if rows.kind()? != .Array { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let messages: Vec<SessionVisibleMessage> = []
+    let previous: i64 = -1
+    let users: i64 = 0
+    let count: u64 = 0
+    while (rows.next_elem()?) is .Some(row) {
+        if count >= 4096 { return .Err(SESSION_STORE_UNAVAILABLE) }
+        count += 1
+        let message = (session_inspect_message(row)?)?
+        if message.sequence <= previous { return .Err(SESSION_STORE_UNAVAILABLE) }
+        previous = message.sequence
+        if message.role == "user" { users += 1 }
+        if message.role != "assistant" || !v12_is_blank(message.text_content) || !message.tool_summaries.is_empty() {
+            messages.push(move message)
+        }
+    }
+    if users > session.user_turns { return .Err(SESSION_STORE_UNAVAILABLE) }
+    .Ok(SessionVisibleDetail { session: move session, status: status, messages: move messages })
+}
+
+priv fn session_inspect_message(row: std.json.Cursor) -> Result<SessionVisibleMessage,str> fails { std.json.Bad } {
+    if !session_inspect_fields(row, ["sequence", "turn_index", "role", "fragments"])? { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let sequence = row.field("sequence")?.as_i64()?
+    let turn = row.field("turn_index")?.as_i64()?
+    let role = row.field("role")?.as_str()?
+    if sequence < 0 || turn < 0 || (role != "user" && role != "assistant" && role != "tool") {
+        return .Err(SESSION_STORE_UNAVAILABLE)
+    }
+    let parts = row.field("fragments")?
+    if parts.kind()? != .Array { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let text = ""
+    let has_text = false
+    let tools: Vec<str> = []
+    while (parts.next_elem()?) is .Some(part) {
+        if !session_inspect_fields(part, ["kind", "text"])? { return .Err(SESSION_STORE_UNAVAILABLE) }
+        let kind = part.field("kind")?.as_str()?
+        let value = part.field("text")?.as_str()?
+        if kind == "text" && role != "tool" {
+            if has_text { text.push("\n") }
+            if text.len() + value.len() > SESSION_STORE_VISIBLE_LIMIT { return .Err(SESSION_STORE_UNAVAILABLE) }
+            text.push(value)
+            has_text = true
+        } else {
+            let label = if kind == "tool_call" && role == "assistant" { "Tool call" }
+                else if kind == "tool_result" && role == "tool" { "Tool result" }
+                else { return .Err(SESSION_STORE_UNAVAILABLE) }
+            if tools.len() >= 64 { return .Err(SESSION_STORE_UNAVAILABLE) }
+            tools.push(session_inspect_tool_label(label, value))
+        }
+    }
+    if role == "tool" && tools.is_empty() { tools.push("Tool result") }
+    .Ok(SessionVisibleMessage {
+        sequence: sequence, turn_index: turn, role: move role,
+        text_content: session_safe_text(text, SESSION_STORE_VISIBLE_LIMIT), tool_summaries: move tools,
+    })
+}
+
+priv fn session_inspect_tool_label(label: str, name: str) -> str {
+    // Reuse the exact bounded ASCII identifier policy, but never pass through
+    // the inspected marker itself when validation fails.
+    let names: Vec<str> = []
+    session_note_tool(mut names, name)
+    if names.is_empty() { return label.clone() }
+    let safe = session_store_label(names[0])
+    "$label: $safe"
+}
+
+pub fn session_search(path: str, query: str) -> Result<Vec<SessionHit>,str> needs { SessionNative } {
+    if path.is_empty() || v12_is_blank(query) || query.len() > 512 { return .Err(SESSION_STORE_UNAVAILABLE) }
+    let text = std.json.encode(query)
+    let wire = session_native("search", path, "{\"query\":$text}")?
+    session_store_hits(wire, 20)
+}
+
+test "session names enforce a UTF-8 byte budget and reject display controls" {
+    let label = ""
+    for i in 0..128 { label.push("é") }
+    assert session_store_name_valid("")
+    assert session_store_name_valid(label)
+    assert !session_store_name_valid("${label}a")
+    assert !session_store_name_valid("a\0b")
+    assert !session_store_name_valid("a\nb")
+    assert !session_store_name_valid("a\u{009f}b")
+    assert !session_store_name_valid("a\u{202e}b")
+    assert !session_store_name_valid("a\u{feff}b")
+}
+
+test "session rename acknowledgement has exactly one string name" {
+    assert (session_store_rename_name("{\"name\":\"雪\\\"\"}")?) == "雪\""
+    assert (session_store_rename_name("{\"name\":\"a\",\"name\":\"b\"}")?) == ""
+    assert (session_store_rename_name("{\"name\":\"a\"} {}")?) == ""
+    assert (session_store_rename_name("{\"label\":\"a\"}")?) == ""
+}

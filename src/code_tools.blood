@@ -1,0 +1,173 @@
+namespace harness
+
+// Argument shapes mirror internal/codemode/tool/exec.go. Descriptions only
+// advertise capabilities of the isolated Blood runtime.
+priv const CODE_WAIT_PROPERTIES: str = r#""max_wait":{"type":"integer","minimum":0,"maximum":600,"description":"Wait budget in seconds; default 60; 0 polls."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":100000,"description":"Visible text budget per observation; default 10000."}"#
+priv const CODE_CELL_PROPERTY: str = r#""cell_id":{"type":"string","description":"Cell ID from a spawn_script receipt."}"#
+
+priv fn code_tool_definitions() -> Vec<B09ToolSpec> {
+    let spawn = r#"{"type":"object","properties":{"code":{"type":"string","description":"Async JavaScript function body, without code fences."},"label":{"type":"string","maxLength":76,"description":"Optional user-visible label; a single line, no @."},"#
+    spawn.push(CODE_WAIT_PROPERTIES)
+    spawn.push(r#"},"required":["code"],"additionalProperties":false}"#)
+    let wait = r#"{"type":"object","properties":{"#
+    wait.push(CODE_CELL_PROPERTY)
+    wait.push(",")
+    wait.push(CODE_WAIT_PROPERTIES)
+    wait.push(r#"},"required":["cell_id"],"additionalProperties":false}"#)
+    let cancel = r#"{"type":"object","properties":{"#
+    cancel.push(CODE_CELL_PROPERTY)
+    cancel.push(r#"},"required":["cell_id"],"additionalProperties":false}"#)
+    [
+        B09ToolSpec {
+            name: "spawn_script",
+            description: "Run a local QuickJS cell (async function body, no fences). Use text(value) or return a value for output. load(key) reads chat state; store(key,value) stages a JSON state write (null deletes), committed only on success. Use await sleep(ms) for a delay of 0–1000 ms. Up to eight live cells; each has a 2-second deadline. The cell itself has no filesystem, network, shell, Node, or imports. Only when read tools are explicitly admitted: Object.keys(tools) lists the admitted names, describeTools([name]) returns {name,description,inputSchema} in the requested order (omit the argument for all admitted tools), and await tools.NAME(args) returns native {text,isError,timedOut}; check isError and timedOut, because calls reject on a denied name, malformed arguments, or a bridge failure.",
+            schema: spawn,
+        },
+        B09ToolSpec {
+            name: "wait_script",
+            description: "Observe output or status for a cell created by spawn_script. A wait timeout does not cancel the cell; wait again if it is still running.",
+            schema: wait,
+        },
+        B09ToolSpec {
+            name: "cancel_script",
+            description: "Stop a cell created by spawn_script and discard uncommitted writes. Returns the existing terminal status if the cell has already finished.",
+            schema: cancel,
+        },
+    ]
+}
+
+// Validate the insertion point and disallow a second top-level tools member.
+priv fn code_tools_separator(body: str) -> str fails { std.json.Bad, B09ChatEncodeError } {
+    if b09_check_fragment(body)? != .Object { fail .ExpectedObject }
+    let cursor = std.json.Cursor.new(body)
+    let separator = ""
+    while (cursor.next_field()?) is .Some(field) {
+        if field.key_str()? == "tools" { fail .InvalidJSONFragment }
+        separator = ","
+    }
+    separator
+}
+
+// Only called for opted-in requests; retain the exact encoded prompt and flags.
+priv fn code_tools(body: str) -> Result<str,str> {
+    let too_large = v03_http_error_text(V03HttpError.RequestTooLarge)
+    if body.len() > V03_BODY_LIMIT { return .Err(too_large) }
+    if !body.ends_with("}") { return .Err("cannot add code tools: expected a request object ending in }") }
+    let separator = code_tools_separator(body) catch { _ => return .Err("cannot add code tools: expected a JSON request object without tools") }
+    let suffix = separator.clone()
+    suffix.push(r#""tools":["#)
+    let specs = code_tool_definitions()
+    for i in 0..specs.len() {
+        if i > 0 { suffix.push(",") }
+        let definition = encode_openai_chat_tool(specs[i]) catch { _ => return .Err("cannot encode code tools") }
+        suffix.push(definition)
+    }
+    suffix.push("]}")
+    let end = body.len() - 1
+    if end + suffix.len() > V03_BODY_LIMIT { return .Err(too_large) }
+    let out = body[0..end].clone()
+    out.push(suffix)
+    .Ok(out)
+}
+
+@derive(std.Json)
+priv struct CodeToolTestProperty {
+    r#type: str,
+    minimum: Option<u64> = .None,
+    maximum: Option<u64> = .None,
+    maxLength: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct CodeToolTestProperties {
+    code: Option<CodeToolTestProperty> = .None,
+    label: Option<CodeToolTestProperty> = .None,
+    cell_id: Option<CodeToolTestProperty> = .None,
+    max_wait: Option<CodeToolTestProperty> = .None,
+    max_output_tokens: Option<CodeToolTestProperty> = .None,
+}
+
+@derive(std.Json)
+priv struct CodeToolTestParameters {
+    r#type: str,
+    properties: CodeToolTestProperties,
+    required: Vec<str>,
+    additionalProperties: bool,
+}
+
+@derive(std.Json)
+priv struct CodeToolTestFunction {
+    name: str,
+    parameters: CodeToolTestParameters,
+}
+
+@derive(std.Json)
+priv struct CodeToolTestEntry {
+    r#type: str,
+    function: CodeToolTestFunction,
+}
+
+@derive(std.Json)
+priv struct CodeToolTestWire {
+    tools: Vec<CodeToolTestEntry>,
+}
+
+test "code tools inject the three Go-compatible function schemas without changing the request" {
+    let body = r#"{"messages":[{"role":"user","content":"雪 \"tools\"}"}],"stream":true,"stream_options":{"include_usage":true}}"#
+    let .Ok(wire) = code_tools(body) else { assert false; return }
+    assert wire.starts_with(body[0..body.len() - 1])
+    let decoded = std.json.decode<CodeToolTestWire>(wire)?
+    assert decoded.tools.len() == 3
+    for i in 0..3 {
+        let entry = decoded.tools[i]
+        assert entry.r#type == "function"
+        let expected_name = if i == 0 { "spawn_script" } else if i == 1 { "wait_script" } else { "cancel_script" }
+        assert entry.function.name == expected_name
+        let schema = entry.function.parameters
+        let props = schema.properties
+        assert schema.r#type == "object" && !schema.additionalProperties
+        assert schema.required.len() == 1
+        assert schema.required[0] == (if i == 0 { "code" } else { "cell_id" })
+        if i == 0 {
+            let .Some(code) = props.code else { assert false; return }
+            let .Some(label) = props.label else { assert false; return }
+            assert code.r#type == "string" && label.r#type == "string"
+            assert label.maxLength == .Some(76) && props.cell_id.is_none()
+        } else {
+            let .Some(cell) = props.cell_id else { assert false; return }
+            assert cell.r#type == "string" && props.code.is_none() && props.label.is_none()
+        }
+        if i < 2 {
+            let .Some(wait) = props.max_wait else { assert false; return }
+            let .Some(tokens) = props.max_output_tokens else { assert false; return }
+            assert wait.r#type == "integer" && wait.minimum == .Some(0) && wait.maximum == .Some(600)
+            assert tokens.r#type == "integer" && tokens.minimum == .Some(1) && tokens.maximum == .Some(100000)
+        } else {
+            assert props.max_wait.is_none() && props.max_output_tokens.is_none()
+        }
+    }
+}
+
+test "code tools reject non-objects, duplicate tools, and trailing bytes" {
+    assert code_tools("").is_err()
+    assert code_tools("{} ").is_err()
+    assert code_tools("[{}").is_err()
+    assert code_tools(r#"{"tools":[]}"#).is_err()
+    assert code_tools(r#"{} {}"#).is_err()
+    let .Ok(wire) = code_tools("{ \n}") else { assert false; return }
+    let decoded = std.json.decode<CodeToolTestWire>(wire)?
+    assert decoded.tools.len() == 3
+}
+
+test "code tools enforce the final request byte cap inclusively" {
+    let body = r#"{"prompt":""}"#
+    let .Ok(wire) = code_tools(body) else { assert false; return }
+    let exact = r#"{"prompt":""#
+    exact.push(std.text.repeat("a", V03_BODY_LIMIT - wire.len()))
+    exact.push(r#""}"#)
+    let .Ok(full) = code_tools(exact) else { assert false; return }
+    assert full.len() == V03_BODY_LIMIT
+    let bigger = exact[0..exact.len() - 2].clone()
+    bigger.push(r#"a"}"#)
+    assert code_tools(bigger).is_err()
+}

@@ -1,0 +1,178 @@
+namespace harness
+
+priv const CHAT_TRANSFER_TICK_NS: u64 = 50000000
+priv const CHAT_TRANSFER_DEFAULT_NS: u64 = 120000000000
+
+// Apply a completed paste event, returning only a fixed, payload-free notice.
+priv fn chat_apply_paste(mut e: ChatEdit, key: str) -> str {
+    if key == "<paste-too-large>" { return "Paste exceeds 128 KiB; draft unchanged" }
+    if !chat_edit_insert_paste(mut e, key[7..]) { return "Paste exceeds draft limit; draft unchanged" }
+    ""
+}
+
+// Keep busy input local: scroll the transcript, toggle details, or edit
+// the next draft without submitting it or dispatching modal shortcuts.
+priv fn chat_transfer_input(mut s: ChatState, key: str) {
+    if key == "<paste-too-large>" || key.starts_with("<paste>") {
+        let warning = chat_apply_paste(mut s.edit, key)
+        if !warning.is_empty() { s.notice = move warning }
+        return
+    }
+    let step = if key == "<wheel-up>" || key == "<wheel-down>" { 3 } else { std.num.max(s.rows, 6) - 5 }
+    match key {
+        "<page-up>" | "<wheel-up>" => { s.scroll = std.num.min(s.max_scroll, s.scroll + step) },
+        "<page-down>" | "<wheel-down>" => { s.scroll = std.num.max(s.scroll, step) - step },
+        "<ctrl-e>" => {
+            s.details = !s.details
+            // Do not mask progress, cancellation hints, or the next idle footer.
+        },
+        "<enter>" => {},
+        _ => { let _ = chat_edit(mut s.edit, key) },
+    }
+}
+
+priv fn chat_transfer(watcher: std.sys.SignalWatcher, mut s: ChatState, base: str, body: str) -> Result<AskStream,str>
+needs { ImageNative, MdParser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
+    chat_transfer_inner(watcher, mut s, base, body) catch {
+        std.sys.IoError { .. } => .Err("live provider request failed: I/O error"),
+        V03HttpError.Timeout => .Err("chat timeout: deadline exceeded"),
+        V03HttpError.InvalidUrl => .Err(v03_http_error_text(V03HttpError.InvalidUrl)),
+        V03HttpError.RequestTooLarge => .Err(v03_http_error_text(V03HttpError.RequestTooLarge)),
+        V03HttpError.ResponseTooLarge => .Err(v03_http_error_text(V03HttpError.ResponseTooLarge)),
+        V03HttpError.BadResponse => .Err(v03_http_error_text(V03HttpError.BadResponse)),
+    }
+}
+
+priv fn chat_transfer_inner(watcher: std.sys.SignalWatcher, mut s: ChatState, base: str, body: str) -> Result<AskStream,str>
+needs { ImageNative, MdParser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals }
+fails { std.sys.IoError, V03HttpError } {
+    if pv_stream(base) { return gpt_chat(watcher,mut s,base,body) }
+    let endpoint = v03_parse_base_url(base)?
+    let request = v03_http_request(endpoint, body)?
+    let poll = std.sys.Poll.open()?
+    defer { try std.sys.Poll.close(mut poll) }
+    if std.sys.Signals.poll_fd(watcher) is .Some(signal_fd) {
+        std.sys.Poll.register_fd(mut poll, signal_fd, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))?
+    }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    let (fd, connecting) = match std.sys.Net.connect_start(std.sys.SocketAddr.v4(endpoint.ip, endpoint.port))? {
+        .Connected { fd } => (move fd, false),
+        .InProgress { fd } => (move fd, true),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+    let out = AskOutput {
+        flags: AskFlags {}, start: s.start, timeout: s.timeout,
+        rich: false, color: false, interactive: false, spinner: false,
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    let sent: u64 = 0
+    let cursor: u64 = 0
+    let stream = AskStream {}
+    let timeout = if s.timeout == 0 { CHAT_TRANSFER_DEFAULT_NS } else { s.timeout }
+    s.activity = std.sys.Clock.now()
+    let last_draw: u64 = 0
+    loop {
+        if std.sys.Signals.try_recv(watcher)?.is_some() { return .Err("exit") }
+        let now = std.sys.Clock.now()
+        if now - s.start >= timeout { return .Err("chat timeout: deadline exceeded") }
+        // The same tick services spinner animation and window size changes
+        // even when neither the provider nor stdin is readable.
+        if last_draw == 0 || now - last_draw >= CHAT_TRANSFER_TICK_NS {
+            if chat_draw(mut s) is .Err(message) { return .Err(message.clone()) }
+            last_draw = now
+        }
+        let before_wait = std.sys.Clock.now()
+        if before_wait - s.start >= timeout { return .Err("chat timeout: deadline exceeded") }
+        let wait = if stream.done { 0 } else { std.num.min(CHAT_TRANSFER_TICK_NS, timeout - (before_wait - s.start)) }
+        events.clear()
+        std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
+        if std.sys.Signals.try_recv(watcher)?.is_some() { return .Err("exit") }
+        let ready = false
+        let read_key = false
+        for event in events {
+            if event.token.raw == 2 {
+                if event.error || event.hangup { return .Err("exit") }
+                if event.readable {
+                    read_key = true
+                    let key = match chat_key() { .Ok(value) => value, .Err(_) => return .Err("exit") }
+                    if key == "<eof>" { return .Err("exit") }
+                    if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
+                    chat_transfer_input(mut s, key)
+                }
+            } else if event.token.raw == token.raw { ready = true }
+        }
+        // Drain input already queued at completion without waiting for new
+        // keystrokes; a queued Enter still belongs to the busy screen.
+        if stream.done {
+            if read_key { continue }
+            return .Ok(move stream)
+        }
+        if !ready { continue }
+        if std.sys.Clock.now() - s.start >= timeout { return .Err("chat timeout: deadline exceeded") }
+        if connecting { std.sys.Net.connect_finish(fd)?; connecting = false }
+        if sent < request.len() {
+            let n = std.sys.Net.send_from(fd, request, sent) catch {
+                std.sys.IoError { kind, path } => {
+                    if kind is .WouldBlock { continue }
+                    fail std.sys.IoError { kind: kind, path: path.clone() }
+                },
+            }
+            if n == 0 { return .Err("live provider request failed: cannot send request") }
+            sent += n
+            if sent == request.len() { std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))? }
+            continue
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 16384) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .WouldBlock { continue }
+                fail std.sys.IoError { kind: kind, path: path.clone() }
+            },
+        }
+        let result = ask_parse_bytes(mut out, mut stream, rx.view_of(), n == 0, mut cursor, 1)
+        s.stream_tokens = stream.output_tokens
+        if stream.turn.content.len() != s.partial.len() {
+            s.partial = stream.turn.content.clone()
+            s.activity = std.sys.Clock.now()
+        }
+        match result {
+            .Ok(true) => continue,
+            .Ok(false) => { if n == 0 { return .Err("incomplete chat response") } },
+            .Err(message) => return .Err(message.clone()),
+        }
+    }
+}
+
+test "chat streaming accepts bounded paging and wheel scrolling without altering the draft" {
+    let s = ChatState { model: "fixture", rows: 24, max_scroll: 21 }
+    chat_transfer_input(mut s, "<paste>next draft")
+    chat_transfer_input(mut s, "<page-up>")
+    assert s.scroll == 19
+    chat_transfer_input(mut s, "<wheel-up>")
+    assert s.scroll == 21
+    chat_transfer_input(mut s, "<wheel-down>")
+    assert s.scroll == 18
+    chat_transfer_input(mut s, "<page-down>")
+    assert s.scroll == 0
+    chat_transfer_input(mut s, "<enter>")
+    assert s.edit.text == "next draft"
+    assert s.edit.pos == "next draft".len()
+}
+
+test "chat streaming toggles details without changing the draft or opening panels" {
+    let s = ChatState { model: "fixture", busy: true }
+    chat_transfer_input(mut s, "<paste>next draft")
+    chat_transfer_input(mut s, "<left>")
+    let pos = s.edit.pos
+    chat_transfer_input(mut s, "<ctrl-e>")
+    assert s.details
+    assert s.notice.is_empty()
+    chat_transfer_input(mut s, "<ctrl-e>")
+    assert !s.details
+    assert s.notice.is_empty()
+    assert s.edit.text == "next draft"
+    assert s.edit.pos == pos
+    assert s.panel.is_empty()
+}

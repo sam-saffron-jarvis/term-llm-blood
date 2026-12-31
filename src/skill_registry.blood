@@ -1,0 +1,130 @@
+namespace harness
+
+priv struct SkillRegistryRoot {
+    path: str,
+    source: str,
+    names: Vec<str>,
+}
+
+priv fn skill_registry_project(settings: str) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(settings)
+    let .Some(skills) = root.opt_field("skills")? else { return false }
+    if skills.kind()? is .Null { return false }
+    let .Some(opt_in) = skills.opt_field("include_project_skills")? else { return false }
+    if opt_in.kind()? is .Null { return false }
+    opt_in.as_bool()?
+}
+
+priv fn skill_registry_root(path: str, source: str) -> Result<SkillRegistryRoot,str>
+needs { ProfileNative } {
+    let names = match bundle_list(path) {
+        .Ok(value) => move value,
+        .Err(message) => return .Err("cannot scan $source skill root: $message"),
+    }
+    .Ok(SkillRegistryRoot { path: path.clone(), source: source.clone(), names: move names })
+}
+
+priv fn skill_registry_roots(cfg: CliConfig, user_only: bool) -> Result<Vec<SkillRegistryRoot>,str>
+needs { ProfileNative, std.sys.Env } {
+    let roots: Vec<SkillRegistryRoot> = []
+    if !user_only {
+        let enabled = skill_registry_project(cfg.profiles.settings_json) catch {
+            std.json.Bad { .. } => return .Err("skills.include_project_skills must be a boolean"),
+        }
+        if enabled { roots.push(skill_registry_root("./.skills", "local")?) }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    // Relative environment paths must not implicitly discover project skills.
+    let config = if xdg.starts_with("/") { xdg.clone() } else if home.starts_with("/") { "$home/.config" } else { "" }
+    if !config.is_empty() { roots.push(skill_registry_root("$config/term-llm/skills", "user")?) }
+    if home.starts_with("/") { roots.push(skill_registry_root("$home/.skills", "user")?) }
+    .Ok(move roots)
+}
+
+priv fn skill_registry_manifest(root: str, name: str) -> Result<Option<str>,str>
+needs { ProfileNative } {
+    // Errors are not absence: unsafe or unreadable uppercase manifests cannot
+    // expose either the lowercase spelling or a lower-priority installation.
+    match bundle_read(root, name, "SKILL.md") {
+        .Ok(.None) => bundle_read(root, name, "skill.md"),
+        .Ok(.Some(text)) => .Ok(.Some(text.clone())),
+        .Err(message) => .Err(message.clone()),
+    }
+}
+
+priv fn skill_registry_entry(root: SkillRegistryRoot, name: str) -> Option<SkillDoc>
+needs { ProfileNative } {
+    let message = match skill_registry_manifest(root.path, name) {
+        .Ok(.None) => return .None,
+        .Ok(.Some(text)) => match skill_decode(name, root.source, text) {
+            .Ok(doc) => return .Some(move doc),
+            .Err(error) => error.clone(),
+        },
+        .Err(error) => error.clone(),
+    }
+    // Keep only identity and the safe diagnostic for invalid bundles.
+    .Some(SkillDoc { name: name.clone(), source: root.source.clone(), unsupported: message,
+        user_invocable: false, model_invocable: false })
+}
+
+priv fn skill_registry_contains(names: [str], name: str) -> bool {
+    for item in names { if item == name { return true } }
+    false
+}
+
+pub fn skill_catalog(cfg: CliConfig, user_only: bool) -> Result<Vec<SkillDoc>,str>
+needs { ProfileNative, std.sys.Env } {
+    let roots = skill_registry_roots(cfg, user_only)?
+    let names: Vec<str> = []
+    for root in roots {
+        for name in root.names {
+            if skill_name_valid(name) && !skill_registry_contains(names.view_of(), name) {
+                names.push(name.clone())
+            }
+        }
+    }
+    names.sort()
+    let out: Vec<SkillDoc> = []
+    for name in names {
+        for root in roots {
+            if !skill_registry_contains(root.names.view_of(), name) { continue }
+            if skill_registry_entry(root, name) is .Some(doc) {
+                out.push(move doc)
+                break
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn skill_find(items: [SkillDoc], name: str) -> Result<SkillDoc,str> {
+    if !skill_name_valid(name) {
+        return .Err("invalid skill name: use 1–64 lowercase letters, digits or single hyphens between them")
+    }
+    for doc in items {
+        if doc.name != name { continue }
+        if !doc.unsupported.is_empty() { return .Err("skill is unavailable: ${doc.unsupported}") }
+        return .Ok(doc.clone())
+    }
+    .Err("skill not found; use 'skills' to list local skills")
+}
+
+test "skill lookup is exact and rejects the first unsupported identity" {
+    let entries: Vec<SkillDoc> = [
+        SkillDoc { name: "blocked", source: "local", unsupported: "unsafe manifest" },
+        SkillDoc { name: "blocked", source: "user", body: "lower-priority body" },
+        SkillDoc { name: "example", source: "user", user_invocable: false },
+    ]
+    assert skill_find(entries.view_of(), "example").value()?.name == "example"
+    assert skill_find(entries.view_of(), "blocked").is_err()
+    assert skill_find(entries.view_of(), "exam").is_err()
+    assert skill_find(entries.view_of(), "Example").is_err()
+}
+
+test "project skill scanning requires a boolean opt-in" {
+    assert !skill_registry_project("{}")?
+    assert !skill_registry_project("{\"skills\":{\"include_project_skills\":null}}")?
+    assert !skill_registry_project("{\"skills\":{\"include_project_skills\":false}}")?
+    assert skill_registry_project("{\"skills\":{\"include_project_skills\":true}}")?
+}

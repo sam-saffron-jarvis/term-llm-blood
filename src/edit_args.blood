@@ -1,0 +1,188 @@
+namespace harness
+
+pub struct EditOptions {
+    request: str = "",
+    files: Vec<str> = [],
+    provider: str = "",
+    system_message: str = "",
+    diff_format: str = "",
+    context: Vec<str> = [],
+    dry_run: bool = false,
+}
+
+priv const EDIT_REQUEST_MAX_BYTES: u64 = 65536
+
+priv fn edit_value_flag(arg: str) -> str {
+    match arg {
+        "-f" | "--file" => "file",
+        "-c" | "--context" => "context",
+        "-p" | "--provider" => "provider",
+        "-m" | "--system-message" => "system-message",
+        "--diff-format" => "diff-format",
+        _ => "",
+    }
+}
+
+/// Used by pre-I/O help dispatch to distinguish a flag value from an option.
+pub fn edit_flag_takes_value(arg: str) -> bool {
+    !edit_value_flag(arg).is_empty()
+}
+
+/// Parse argv without opening files, reading stdin, or selecting a provider.
+pub fn parse_edit(args: [str]) -> Result<EditOptions,str> {
+    let opts = EditOptions {}
+    let literal = false
+    let have_request = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if literal || !arg.starts_with("-") || arg == "-" {
+            if have_request { opts.request.push(" ") }
+            if opts.request.len() > EDIT_REQUEST_MAX_BYTES ||
+                arg.len() > EDIT_REQUEST_MAX_BYTES - opts.request.len() {
+                return .Err("edit request exceeds 64 KiB")
+            }
+            opts.request.push(arg)
+            have_request = true
+            continue
+        }
+        if arg == "--" { literal = true; continue }
+
+        let end = arg.len()
+        let value_start = end
+        let attached = false
+        let flag = if arg.starts_with("--") {
+            let at = arg.find("=") ?? end
+            if at < end { attached = true; value_start = at + 1 }
+            arg[0..at].clone()
+        } else {
+            if end > 2 {
+                attached = true
+                value_start = if arg.byte(2) == '=' { 3 } else { 2 }
+            }
+            match arg.byte(1) {
+                'f' => "-f",
+                'c' => "-c",
+                'p' => "-p",
+                'm' => "-m",
+                _ => return .Err("unsupported edit option; see term-llm edit --help"),
+            }
+        }
+        if flag == "--dry-run" || flag == "--no-session" {
+            let enabled = if attached {
+                let .Some(value) = session_bool(arg[value_start..end]) else {
+                    return .Err("invalid boolean for $flag")
+                }
+                value
+            } else { true }
+            if flag == "--dry-run" { opts.dry_run = enabled }
+            continue
+        }
+
+        let name = edit_value_flag(flag)
+        if name.is_empty() { return .Err("unsupported edit option; see term-llm edit --help") }
+        let value = if attached {
+            arg[value_start..end].clone()
+        } else {
+            if i == args.len() { return .Err("--$name requires a value") }
+            let next = args[i].clone()
+            i += 1
+            next
+        }
+        match name {
+            "file" => {
+                if opts.files.len() >= 8 { return .Err("edit accepts at most eight -f/--file targets") }
+                if value.is_empty() { return .Err("--file requires a nonempty path") }
+                opts.files.push(value)
+            },
+            "context" => {
+                if opts.context.len() >= 4 { return .Err("edit accepts at most four -c/--context files") }
+                if value.is_empty() { return .Err("--context requires a nonempty path") }
+                opts.context.push(value)
+            },
+            "provider" => opts.provider = value,
+            "system-message" => opts.system_message = value,
+            "diff-format" => {
+                if value != "" && value != "auto" && value != "replace" && value != "udiff" {
+                    return .Err("--diff-format must be auto, replace, or udiff")
+                }
+                opts.diff_format = if value.is_empty() { "auto" } else { value }
+            },
+            _ => {},
+        }
+    }
+    if opts.request.trim().is_empty() { return .Err("edit requires a request") }
+    if opts.files.is_empty() { return .Err("edit requires at least one -f/--file target") }
+    .Ok(opts)
+}
+
+test "edit argv preserves interspersed request tokens and literal values" {
+    let .Ok(opts) = parse_edit(["change", "-cnotes", "-f=target:2-", "--context", "-h",
+        "-pollama:family:tag", "-m", "  use = literal  ", "--diff-format=replace", "this",
+        "--dry-run", "--dry-run=False", "--no-session=true", "--", "--help", "--yolo"]) else {
+        assert false
+        return
+    }
+    assert opts.request == "change this --help --yolo"
+    assert opts.files.len() == 1 && opts.files[0] == "target:2-"
+    assert opts.context.len() == 2 && opts.context[0] == "notes" && opts.context[1] == "-h"
+    assert opts.provider == "ollama:family:tag"
+    assert opts.system_message == "  use = literal  "
+    assert opts.diff_format == "replace"
+    assert !opts.dry_run
+}
+
+test "edit argv accepts eight ordered literal targets in mixed flag forms" {
+    let .Ok(opts) = parse_edit(["request", "-f", "first.txt:2-", "--file=second,part.txt",
+        "-fthird.txt", "--file", "-h", "-f=fifth.txt", "-fsixth.txt", "-fseventh.txt", "-feighth.txt"]) else {
+        assert false
+        return
+    }
+    assert opts.files.len() == 8
+    assert opts.files[0] == "first.txt:2-"
+    assert opts.files[1] == "second,part.txt"
+    assert opts.files[2] == "third.txt"
+    assert opts.files[3] == "-h"
+    assert opts.files[4] == "fifth.txt"
+    assert opts.files[5] == "sixth.txt"
+    assert opts.files[6] == "seventh.txt"
+    assert opts.files[7] == "eighth.txt"
+}
+
+test "edit argv rejects unsupported modes, malformed values, and excess files" {
+    for flag in ["--auto", "--yolo", "--debug", "--mcp", "--tools", "--resume", "--session-db", "--dry-run=", "--dry-run=garbage", "--diff-format=fuzzy"] {
+        assert parse_edit(["request", "-ftarget", flag.clone()]).is_err()
+    }
+    let .Err(message) = parse_edit(["request", "-fa", "-fb", "-fc", "-fd", "-fe", "-ff", "-fg", "-fh",
+        "--file=\x1b[31m"]) else {
+        assert false
+        return
+    }
+    assert message == "edit accepts at most eight -f/--file targets"
+    assert parse_edit(["request", "--file="]).is_err()
+    assert parse_edit(["request", "-f"]).is_err()
+    assert parse_edit(["request"]).is_err()
+    assert parse_edit(["  ", "-ftarget"]).is_err()
+    assert parse_edit(["request", "-ftarget", "-ca", "-cb", "-cc", "-cd", "-ce"]).is_err()
+}
+
+test "edit argv bounds request bytes without reflecting bad flag values" {
+    let full = std.text.repeat("é", 32768)
+    assert parse_edit(["-ftarget", full.clone()]).is_ok()
+    assert parse_edit(["-ftarget", full, ""]).is_err()
+    let .Err(message) = parse_edit(["-ftarget", "request", "--dry-run=\x1b[31m"]) else {
+        assert false
+        return
+    }
+    assert message == "invalid boolean for --dry-run"
+}
+
+test "edit help skips only bare value flags" {
+    for flag in ["-f", "--file", "-c", "--context", "-p", "--provider", "-m", "--system-message", "--diff-format"] {
+        assert edit_flag_takes_value(flag)
+    }
+    for flag in ["--", "--dry-run", "--no-session", "-c-h", "-f=", "--diff-format=auto", "--help", "--tools"] {
+        assert !edit_flag_takes_value(flag)
+    }
+}

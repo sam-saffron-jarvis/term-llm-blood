@@ -1,0 +1,155 @@
+namespace harness
+
+priv const S52_ROSTER_MAX: u64 = 8
+priv const S52_ROSTER_TURNS: u64 = 4
+priv const S52_ROSTER_PROMPT_LIMIT: u64 = 65536
+priv const S52_ROSTER_SHAPE: str = "swarm_run requires exactly an agents array of {agent, prompt} objects"
+
+priv struct S52Assignment {
+    agent: str,
+    prompt: str,
+}
+
+// Chat-only definition. Do not add it to the native local tool catalog or
+// reuse the CLI manifest schema (which permits tools and model overrides).
+pub fn s52_roster_schema(cap: u64) -> str {
+    let limit = std.num.min(cap, S52_ROSTER_MAX)
+    if limit < 2 { return "[]" }
+    let prefix = r#"[{"type":"function","function":{"name":"swarm_run","description":"Run named agents concurrently on the current ChatGPT model with a shared board. Each launch requires terminal approval. Workers have only board_read and board_post.","parameters":{"type":"object","additionalProperties":false,"required":["agents"],"properties":{"agents":{"type":"array","minItems":2,"maxItems": "#
+    let suffix = r#", "items":{"type":"object","additionalProperties":false,"required":["agent","prompt"],"properties":{"agent":{"type":"string","minLength":1,"maxLength":255},"prompt":{"type":"string","minLength":1,"maxLength":65536}}}}}}}}]"#
+    "$prefix$limit$suffix"
+}
+
+priv fn s52_roster_assignment(fields: std.json.Cursor) -> Result<S52Assignment,str> fails { std.json.Bad, std.Malformed } {
+    if fields.kind()? != .Object { return .Err(S52_ROSTER_SHAPE) }
+    let agent: Option<str> = .None
+    let prompt: Option<str> = .None
+    let cursor = fields.clone()
+    while (cursor.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "agent" => {
+                if agent.is_some() { return .Err(S52_ROSTER_SHAPE) }
+                agent = .Some(field.value.as_str()?)
+            },
+            "prompt" => {
+                if prompt.is_some() { return .Err(S52_ROSTER_SHAPE) }
+                prompt = .Some(field.value.as_str()?)
+            },
+            _ => return .Err(S52_ROSTER_SHAPE),
+        }
+    }
+    let .Some(name) = agent else { return .Err(S52_ROSTER_SHAPE) }
+    let .Some(text) = prompt else { return .Err(S52_ROSTER_SHAPE) }
+    if !agent_registry_name(name) || name.starts_with("@") || b33_trim_space(name) != name {
+        return .Err("swarm_run requires an agent name, not a path or selector")
+    }
+    if text.len() > S52_ROSTER_PROMPT_LIMIT || text.contains("\0") || b33_trim_space(text).is_empty() {
+        return .Err("swarm_run prompts must be nonblank, NUL-free, and at most 64 KiB")
+    }
+    .Ok(S52Assignment { agent: name, prompt: text })
+}
+
+priv fn s52_roster_decode(raw: str, limit: u64) -> Result<Vec<S52Assignment>,str> fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(raw)
+    let .Some(root) = docs.next_doc()? else { return .Err(S52_ROSTER_SHAPE) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(S52_ROSTER_SHAPE) }
+    let .Some(field) = root.next_field()? else { return .Err(S52_ROSTER_SHAPE) }
+    if field.key_str()? != "agents" { return .Err(S52_ROSTER_SHAPE) }
+    let items = field.value
+    if items.kind()? != .Array || (root.next_field()?).is_some() {
+        return .Err(S52_ROSTER_SHAPE)
+    }
+    let rows: Vec<S52Assignment> = []
+    let count_error = "swarm_run requires between 2 and $limit agents"
+    while (items.next_elem()?) is .Some(item) {
+        if rows.len() >= limit { return .Err(count_error) }
+        let row = (s52_roster_assignment(item)?)?
+        rows.push(move row)
+    }
+    if rows.len() < 2 { return .Err(count_error) }
+    .Ok(rows)
+}
+
+priv fn s52_roster_parse(raw: str, cap: u64) -> Result<Vec<S52Assignment>,str> {
+    let limit = std.num.min(cap, S52_ROSTER_MAX)
+    if limit < 2 { return .Err("swarm_run is unavailable with this profile limit") }
+    if raw.len() > V03_BODY_LIMIT { return .Err("swarm_run arguments exceed 1 MiB") }
+    s52_roster_decode(raw, limit) catch { _ => .Err(S52_ROSTER_SHAPE) }
+}
+
+// Validate the whole request before resolving any profiles, and resolve them
+// before approval or provider traffic. The selector is always the pinned model.
+pub fn s52_roster_ready(cfg: CliConfig, model: str, raw: str, cap: u64) -> Result<Vec<SwarmReady>,str>
+needs { ProfileNative, std.sys.Env } {
+    let rows = s52_roster_parse(raw, cap)?
+    let ready: Vec<SwarmReady> = []
+    let profiles: Map<str,AgentProfile> = Map.new()
+    for row in rows.view_of() {
+        let n = ready.len() + 1
+        let id = "w0$n"
+        if !profiles.contains_str(row.agent) {
+            let profile = match s52_worker_profile(cfg, row.agent, model) {
+                .Ok(value) => value,
+                .Err(message) => return .Err("swarm_run preflight $id: $message"),
+            }
+            profiles.insert(row.agent.clone(), move profile)
+        }
+        let .Some(profile) = profiles.lookup(row.agent) else { return .Err("cannot resolve swarm_run profile") }
+        let max_turns = std.num.min(S52_ROSTER_TURNS, effective_max_turns(profile.max_turns))
+        ready.push(SwarmReady {
+            id: move id, agent: row.agent.clone(), model: model.clone(),
+            system: profile.system.clone(), prompt: row.prompt.clone(), max_turns: max_turns,
+        })
+    }
+    .Ok(ready)
+}
+
+priv const S52_TEST_PAIR: str = r#"{"agents":[{"agent":"developer","prompt":" First "},{"prompt":"Second\nline","agent":"developer"}]}"#
+
+test "chat swarm definition merges as a single named tool" {
+    let wire = mcp_body("{}", s52_roster_schema(3)).value()?
+    assert wire.contains(r#""name":"swarm_run""#)
+    assert wire.contains(r#""minItems":2,"maxItems":3"#)
+    assert s52_roster_schema(99).contains("\"maxItems\": 8")
+    assert s52_roster_schema(1) == "[]"
+}
+
+test "chat swarm roster preserves literal prompts and applies its count bound" {
+    let rows = s52_roster_parse(S52_TEST_PAIR, 2).value()?
+    assert rows.len() == 2
+    assert rows[0].agent == "developer" && rows[0].prompt == " First " && rows[1].prompt == "Second\nline"
+    assert s52_roster_parse(S52_TEST_PAIR, 1).is_err()
+    let row = r#"{"agent":"developer","prompt":"x"}"#
+    let nine = "{\"agents\":[$row,$row,$row,$row,$row,$row,$row,$row,$row]}"
+    assert s52_roster_parse(nine, 50).is_err()
+    let third = r#",{"agent":"developer","prompt":"x"}]}"#
+    let three = "${S52_TEST_PAIR[0..S52_TEST_PAIR.len() - 2]}$third"
+    assert s52_roster_parse(three, 2).is_err()
+    assert s52_roster_parse(three, 3).value()?.len() == 3
+}
+
+test "chat swarm roster rejects duplicates, trailing documents, overrides and unsafe prompts" {
+    assert s52_roster_parse("$S52_TEST_PAIR {}", 8).is_err()
+    for doc in [
+        r#"{"agents":[]}"#,
+        r#"{"agents":[],"\u0061gents":[]}"#,
+        r#"{"agents":[],"tools":[]}"#,
+        r#"{"agents":null}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"only one"}]}"#,
+    ] { assert s52_roster_parse(doc, 8).is_err() }
+    let other = r#",{"agent":"developer","prompt":"ok"}]}"#
+    for row in [
+        r#"{"agent":"developer","\u0061gent":"reviewer","prompt":"x"}"#,
+        r#"{"agent":"developer","prompt":"one","\u0070rompt":"two"}"#,
+        r#"{"agent":"developer","prompt":"x","model":"chatgpt:override"}"#,
+        r#"{"agent":"developer","prompt":"x","cwd":"elsewhere"}"#,
+        r#"{"agent":"developer","prompt":"x","tools":[]}"#,
+        r#"{"agent":"developer","prompt":"x","execute":"ignored"}"#,
+        r#"{"agent":"@developer","prompt":"x"}"#,
+        r#"{"agent":"profiles/developer","prompt":"x"}"#,
+        r#"{"agent":"developer","prompt":null}"#,
+        r#"{"agent":"developer","prompt":"\u0000"}"#,
+        r#"{"agent":"developer","prompt":"\n\u3000"}"#,
+        r#"{"agent":"developer"}"#,
+    ] { assert s52_roster_parse("{\"agents\":[$row$other", 8).is_err() }
+}

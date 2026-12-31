@@ -1,0 +1,311 @@
+namespace harness
+
+pub fn md_lex_blood_span(mut out: Vec<InfoSpan>, line: str, start: u64, end: u64, role: str) {
+    if end > start {
+        out.push(InfoSpan { text: line[start..end].clone(), role: role.clone() })
+    }
+}
+
+pub fn md_lex_blood_name_char(line: str, at: u64, first: bool) -> bool {
+    if at == line.len() { return false }
+    let c = line.byte(at)
+    if c < 128 {
+        return c == '_' || std.text.is_ascii_alpha(c) || (!first && std.text.is_ascii_digit(c))
+    }
+    let scalar = std.text.decode_char(line, at).c
+    if first { std.text.is_alphabetic(scalar) } else { std.text.is_alphanumeric(scalar) }
+}
+
+pub fn md_lex_blood_name_end(line: str, start: u64) -> u64 {
+    let end = start
+    while md_lex_blood_name_char(line, end, false) {
+        end += std.text.scalar_len(line.byte(end))
+    }
+    end
+}
+
+pub fn md_lex_blood_space_end(line: str, start: u64) -> u64 {
+    let end = start
+    while end < line.len() && (line.byte(end) == ' ' || line.byte(end) == '\t') { end += 1 }
+    end
+}
+
+pub fn md_lex_blood_name_role(word: str, next: u8, raw: bool) -> str {
+    if !raw {
+        match word {
+            "namespace" | "priv" | "pub" | "export" | "extern" => { return "pink" }
+            "let" | "const" | "fn" | "type" | "struct" | "enum" | "trait" | "impl" |
+            "linear" | "service" | "layer" | "shareable" | "test" | "mut" | "move" | "view" |
+            "if" | "else" | "is" | "while" | "for" | "in" | "loop" | "break" | "continue" |
+            "return" | "match" | "try" | "catch" | "fail" | "fails" | "needs" | "provide" |
+            "defer" | "errdefer" | "where" | "requires" | "ensures" | "from" | "scope" |
+            "fork" | "all" | "race" | "race_ok" | "assert" => { return "blue" }
+            "bool" | "str" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" |
+            "i64" | "f32" | "f64" | "simd" => { return "italic_blue" }
+            "true" | "false" => { return "purple" }
+            _ => { }
+        }
+    }
+    if std.text.is_ascii_upper(word.byte(0)) || next == '(' { "green" } else { "white" }
+}
+
+pub fn md_lex_blood_digits(line: str, start: u64, radix: u8) -> u64 {
+    let end = start
+    while end < line.len() {
+        let c = line.byte(end)
+        let digit = if std.text.is_ascii_digit(c) { c - '0' }
+                    else if std.text.is_ascii_hexdigit(c) { std.text.ascii_lower(c) - 'a' + 10 }
+                    else { 255 }
+        if digit >= radix && c != '_' { break }
+        end += 1
+    }
+    end
+}
+
+pub fn md_lex_blood_number(line: str, start: u64) -> u64 {
+    let radix: u8 = if line.byte(start) == '0' && start + 1 < line.len() {
+        match line.byte(start + 1) {
+            'b' => 2,
+            'o' => 8,
+            'x' => 16,
+            _ => 10,
+        }
+    } else { 10 }
+    let end = md_lex_blood_digits(line, start + if radix == 10 { 0 } else { 2 }, radix)
+    if radix == 10 {
+        // A decimal point must not consume a range delimiter or member access.
+        if end + 1 < line.len() && line.byte(end) == '.' && std.text.is_ascii_digit(line.byte(end + 1)) {
+            end = md_lex_blood_digits(line, end + 1, 10)
+        }
+        if end < line.len() && (line.byte(end) == 'e' || line.byte(end) == 'E') {
+            end += 1
+            if end < line.len() && (line.byte(end) == '+' || line.byte(end) == '-') { end += 1 }
+            end = md_lex_blood_digits(line, end, 10)
+        }
+    }
+    if end < line.len() && (line.byte(end) == 'u' || line.byte(end) == 'i' || line.byte(end) == 'f') {
+        let suffix = md_lex_blood_digits(line, end + 1, 10)
+        if !md_lex_blood_name_char(line, suffix, false) {
+            match line[end..suffix] {
+                "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64" => { return suffix }
+                _ => { }
+            }
+        }
+    }
+    end
+}
+
+pub fn md_lex_blood_hashes(line: str, start: u64) -> u64 {
+    let end = start
+    while end < line.len() && line.byte(end) == '#' { end += 1 }
+    end
+}
+
+pub fn md_lex_blood_raw_end(line: str, start: u64, hashes: u64) -> u64 {
+    let at = start
+    while at < line.len() {
+        if line.byte(at) == '"' {
+            at += 1
+            let limit = std.num.min(line.len(), at + hashes)
+            let end = at
+            while end < limit && line.byte(end) == '#' { end += 1 }
+            if end == at + hashes { return end }
+            at = end
+        } else { at += std.text.scalar_len(line.byte(at)) }
+    }
+    at
+}
+
+pub fn md_lex_blood_escape_end(line: str, start: u64) -> u64 {
+    if start == line.len() { return start }
+    let c = line.byte(start)
+    if c == 'x' {
+        let end = start + 1
+        while end < line.len() && end - start <= 2 && std.text.is_ascii_hexdigit(line.byte(end)) { end += 1 }
+        return end
+    }
+    if c == 'u' && start + 1 < line.len() && line.byte(start + 1) == '{' {
+        let end = start + 2
+        while end < line.len() && std.text.is_ascii_hexdigit(line.byte(end)) { end += 1 }
+        if end < line.len() && line.byte(end) == '}' { end += 1 }
+        return end
+    }
+    start + std.text.scalar_len(c)
+}
+
+pub fn md_lex_blood_quoted(mut out: Vec<InfoSpan>, line: str, start: u64, open: u64, format: bool, depth: u64) -> u64 {
+    let quote = line.byte(open)
+    let triple = quote == '"' && line[open..].starts_with("\"\"\"")
+    let at = open + if triple { 3 } else { 1 }
+    let text = start
+    while at < line.len() {
+        let c = line.byte(at)
+        if c == quote && (!triple || line[at..].starts_with("\"\"\"")) {
+            at += if triple { 3 } else { 1 }
+            break
+        }
+        if c == '\\' {
+            md_lex_blood_span(mut out, line, text, at, "yellow")
+            let end = md_lex_blood_escape_end(line, at + 1)
+            md_lex_blood_span(mut out, line, at, end, "purple")
+            at = end
+            text = at
+        } else if format && c == '$' && at + 1 < line.len() {
+            let next = line.byte(at + 1)
+            if next == '$' || md_lex_blood_name_char(line, at + 1, true) {
+                md_lex_blood_span(mut out, line, text, at, "yellow")
+                let end = if next == '$' { at + 2 } else { md_lex_blood_name_end(line, at + 1) }
+                md_lex_blood_span(mut out, line, at, end, if next == '$' { "purple" } else { "pink" })
+                at = end
+                text = at
+            } else if next == '{' && depth < 8 {
+                md_lex_blood_span(mut out, line, text, at, "yellow")
+                md_lex_blood_span(mut out, line, at, at + 2, "pink")
+                at = md_lex_blood_code(mut out, line, at + 2, depth + 1)
+                text = at
+            } else { at += 1 }
+        } else { at += std.text.scalar_len(c) }
+    }
+    md_lex_blood_span(mut out, line, text, at, "yellow")
+    at
+}
+
+pub fn md_lex_blood_operator(ch: u8) -> bool {
+    match ch {
+        '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '!' | '?' | '&' | '|' | '^' | '~' => true,
+        _ => false,
+    }
+}
+
+pub fn md_lex_blood_operator_end(line: str, at: u64) -> u64 {
+    match line[at..] {
+        s if s.starts_with("<<=") || s.starts_with(">>=") || s.starts_with("..=") => at + 3,
+        s if s.starts_with("..") || s.starts_with("->") || s.starts_with("=>") ||
+             s.starts_with("&&") || s.starts_with("||") || s.starts_with("??") ||
+             s.starts_with("<<") || s.starts_with(">>") => at + 2,
+        _ => if at + 1 < line.len() && line.byte(at + 1) == '=' && md_lex_blood_operator(line.byte(at)) {
+            at + 2
+        } else { at + 1 },
+    }
+}
+
+pub fn md_lex_blood_code(mut out: Vec<InfoSpan>, line: str, start: u64, depth: u64) -> u64 {
+    let at = start
+    let braces: u64 = 0
+    let function_name = false
+    while at < line.len() {
+        let ch = line.byte(at)
+        let rest = line[at..]
+        if rest.starts_with("//") {
+            md_lex_blood_span(mut out, line, at, line.len(), "gray")
+            return line.len()
+        }
+        if depth > 0 {
+            if ch == '{' { braces += 1 }
+            if ch == '}' {
+                if braces == 0 {
+                    md_lex_blood_span(mut out, line, at, at + 1, "pink")
+                    return at + 1
+                }
+                braces -= 1
+            }
+        }
+        if ch == ' ' || ch == '\t' {
+            let end = md_lex_blood_space_end(line, at)
+            md_lex_blood_span(mut out, line, at, end, "white")
+            at = end
+            continue
+        }
+        if ch == 'r' {
+            let quote = md_lex_blood_hashes(line, at + 1)
+            if quote < line.len() && line.byte(quote) == '"' {
+                let end = md_lex_blood_raw_end(line, quote + 1, quote - at - 1)
+                md_lex_blood_span(mut out, line, at, end, "yellow")
+                at = end
+                function_name = false
+                continue
+            }
+        }
+        let raw_name = rest.starts_with("r#") && md_lex_blood_name_char(line, at + 2, true)
+        let decorator = ch == '@' && md_lex_blood_name_char(line, at + 1, true)
+        if ch == '"' || ch == '\'' || rest.starts_with("b\"") {
+            at = md_lex_blood_quoted(mut out, line, at, at + if ch == 'b' { 1 } else { 0 }, ch == '"', depth)
+        } else if std.text.is_ascii_digit(ch) {
+            let end = md_lex_blood_number(line, at)
+            md_lex_blood_span(mut out, line, at, end, "purple")
+            at = end
+        } else if decorator || raw_name || md_lex_blood_name_char(line, at, true) {
+            let name = at + if raw_name { 2 } else if decorator { 1 } else { 0 }
+            let end = md_lex_blood_name_end(line, name)
+            let word = line[name..end]
+            let next_at = md_lex_blood_space_end(line, end)
+            let next: u8 = if next_at < line.len() { line.byte(next_at) } else { 0 }
+            let role = if decorator || function_name { "green" } else { md_lex_blood_name_role(word, next, raw_name) }
+            md_lex_blood_span(mut out, line, at, end, role)
+            function_name = !raw_name && !decorator && word == "fn"
+            at = end
+            continue
+        } else if md_lex_blood_operator(ch) || rest.starts_with("..") {
+            let end = md_lex_blood_operator_end(line, at)
+            md_lex_blood_span(mut out, line, at, end, "pink")
+            at = end
+        } else {
+            let end = at + std.text.scalar_len(ch)
+            md_lex_blood_span(mut out, line, at, end, "white")
+            at = end
+        }
+        function_name = false
+    }
+    at
+}
+
+/// Highlight one sanitized physical Blood source line; no state crosses a line break.
+pub fn md_lex_blood(line: str) -> Vec<InfoSpan> {
+    let spans: Vec<InfoSpan> = []
+    let _ = md_lex_blood_code(mut spans, line, 0, 0)
+    spans
+}
+
+test "md lex blood highlights a declaration and range without losing whitespace" {
+    let spans = md_lex_blood("\tpub fn count<T>(x: u64) -> bool { x in 0..=0xFFu64 } // note")
+    assert spans[0].text == "\t" && spans[0].role == "white"
+    assert spans[1].text == "pub" && spans[1].role == "pink"
+    assert spans[3].text == "fn" && spans[3].role == "blue"
+    assert spans[5].text == "count" && spans[5].role == "green"
+    assert spans[13].text == "u64" && spans[13].role == "italic_blue"
+    assert spans[16].text == "->" && spans[16].role == "pink"
+    assert spans[26].text == "0" && spans[26].role == "purple"
+    assert spans[27].text == "..=" && spans[27].role == "pink"
+    assert spans[28].text == "0xFFu64" && spans[28].role == "purple"
+    assert spans[32].text == "// note" && spans[32].role == "gray"
+}
+
+test "md lex blood highlights string interpolation but not dollars in raw or byte strings" {
+    let spans = md_lex_blood(r###""pré $名 ${f({x: 1})}\n$$" r##"$x"#"## b"$x""###)
+    assert spans[0].text == "\"pré " && spans[0].role == "yellow"
+    assert spans[1].text == r"$名" && spans[1].role == "pink"
+    assert spans[3].text == r"${" && spans[3].role == "pink"
+    assert spans[4].text == "f" && spans[4].role == "green"
+    assert spans[11].text == "}" && spans[11].role == "white"
+    assert spans[13].text == "}" && spans[13].role == "pink"
+    assert spans[14].text == r"\n" && spans[14].role == "purple"
+    assert spans[15].text == r"$$" && spans[15].role == "purple"
+    assert spans[18].text == r###"r##"$x"#"##"### && spans[18].role == "yellow"
+    assert spans[20].text == r#"b"$x""# && spans[20].role == "yellow"
+}
+
+test "md lex blood round trips incomplete syntax and Unicode at every character boundary" {
+    let sample = r###"@derive(Copy) fn r#if() { "👩‍💻 $$ $é ${f(r#""#)} \u{1f600} \xG" + '\'' + b"x" r##"unfinished"#"###
+    for end in 0..=sample.len() {
+        if sample.is_char_boundary(end) {
+            let line = sample[..end]
+            let reconstructed = ""
+            for span in md_lex_blood(line) {
+                assert !span.text.is_empty()
+                reconstructed.push(span.text)
+            }
+            assert reconstructed == line
+        }
+    }
+    assert md_lex_blood("").is_empty()
+}

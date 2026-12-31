@@ -1,0 +1,62 @@
+namespace harness
+
+test "oc wire clamps glm-5.4 max_tokens to the matched chat model limit" {
+    let .Some(target) = oc_match("glm-5.4-high") else { assert false; return }
+    assert target.model == "glm-5.4"
+    assert target.effort == "high"
+    assert target.limit == 131072
+    let base = r#"{"model":"glm-5.4-high","messages":[{"role":"user","content":"hi"}]"#
+    let .Ok(clamped) = oc_wire("${base},\"max_tokens\":200000}", target.clone()) else { assert false; return }
+    let out = std.json.Cursor.new(clamped)
+    assert out.field("model")?.as_str()? == "glm-5.4"
+    let clamped_raw = std.text.from_utf8_slice(out.field("max_tokens")?.raw()?)?
+    assert clamped_raw == "131072"
+    let .Ok(exact) = oc_wire("${base},\"max_tokens\":131072}", target.clone()) else { assert false; return }
+    assert exact.contains("\"max_tokens\":131072")
+    let .Ok(smaller) = oc_wire("${base},\"max_tokens\":4096}", target) else { assert false; return }
+    let smaller_out = std.json.Cursor.new(smaller)
+    let smaller_raw = std.text.from_utf8_slice(smaller_out.field("max_tokens")?.raw()?)?
+    assert smaller_raw == "4096"
+}
+
+test "oc wire keeps glm-5.4 tool schemas raw and lets explicit reasoning_effort win" {
+    let .Some(target) = oc_match("glm-5.4-high") else { assert false; return }
+    let body = r#"{"model":"glm-5.4-high","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup","description":"find \\ 雪 \"x\"","parameters":{"type":"object","properties":{"limit":{"type":"integer","minimum":-0.50,"maximum":1e+02},"tags":{"type":"array","items":{"type":"string","enum":["雪","a\\b"]}},"nested":{"type":"object","properties":{"flag":{"type":"boolean"}},"additionalProperties":false}},"required":["limit","tags"]}}}],"tool_choice":{"type":"function","function":{"name":"lookup"}},"reasoning_effort":"max","max_tokens":200000}"#
+    let .Ok(wire) = oc_wire(body, target.clone()) else { assert false; return }
+    let input = std.json.Cursor.new(body)
+    let out = std.json.Cursor.new(wire)
+    assert out.field("model")?.as_str()? == "glm-5.4"
+    assert out.field("reasoning_effort")?.as_str()? == "max"
+    let effort_count: u64 = 0
+    let max_tokens_count: u64 = 0
+    let counts = std.json.Cursor.new(wire)
+    while (counts.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "reasoning_effort" => {
+                effort_count += 1
+                assert field.value.as_str()? == "max"
+            },
+            "max_tokens" => {
+                max_tokens_count += 1
+                assert std.text.from_utf8_slice(field.value.raw()?)? == "131072"
+            },
+            _ => (),
+        }
+    }
+    assert effort_count == 1 && max_tokens_count == 1
+    let in_tools_raw = std.text.from_utf8_slice(input.field("tools")?.raw()?)?
+    let out_tools_raw = std.text.from_utf8_slice(out.field("tools")?.raw()?)?
+    assert out_tools_raw == in_tools_raw
+    let in_params_raw = std.text.from_utf8_slice(input.field("tools")?.index(0)?.field("function")?.field("parameters")?.raw()?)?
+    let out_params_raw = std.text.from_utf8_slice(out.field("tools")?.index(0)?.field("function")?.field("parameters")?.raw()?)?
+    assert out_params_raw == in_params_raw
+    assert out_params_raw.contains("\"minimum\":-0.50")
+    assert out_params_raw.contains("\"maximum\":1e+02")
+    let in_choice_raw = std.text.from_utf8_slice(input.field("tool_choice")?.raw()?)?
+    let out_choice_raw = std.text.from_utf8_slice(out.field("tool_choice")?.raw()?)?
+    assert out_choice_raw == in_choice_raw
+    let .Ok(low) = oc_wire(body.replace("\"reasoning_effort\":\"max\"", "\"reasoning_effort\":\"low\""), target.clone()) else { assert false; return }
+    assert std.json.Cursor.new(low).field("reasoning_effort")?.as_str()? == "low"
+    let .Ok(defaulted) = oc_wire(body.replace("\"reasoning_effort\":\"max\",", ""), target) else { assert false; return }
+    assert std.json.Cursor.new(defaulted).field("reasoning_effort")?.as_str()? == "high"
+}

@@ -1,0 +1,84 @@
+namespace harness
+
+priv fn d34_copilot_text(object: std.json.Cursor, key: str) -> str fails { std.json.Bad, D33PolicyInvalid } {
+    let .Some(value) = d33_policy_field(object, key)? else { return "" }
+    if value.kind()? == .Null { return "" }
+    value.as_str()?
+}
+
+priv fn d34_copilot_nested_text(row: std.json.Cursor, object: str, key: str) -> str fails { std.json.Bad, D33PolicyInvalid } {
+    let .Some(value) = d33_policy_field(row, object)? else { return "" }
+    if value.kind()? == .Null { return "" }
+    d34_copilot_text(value, key)?
+}
+
+priv fn d34_copilot_decode(catalog: str) -> Result<Vec<str>,str> fails { std.json.Bad, D33PolicyInvalid } {
+    let docs = std.json.Cursor.new(catalog)
+    let .Some(root) = docs.next_doc()? else { return .Err(D33_BAD_CATALOG) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(D33_BAD_CATALOG)
+    }
+
+    let ids: Vec<str> = []
+    let .Some(rows) = d33_policy_field(root, "data")? else { return .Ok(ids) }
+    if rows.kind()? == .Null { return .Ok(ids) }
+    if rows.kind()? != .Array { return .Err(D33_BAD_CATALOG) }
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0
+    while (rows.next_elem()?) is .Some(row) {
+        if row.kind()? == .Null { continue }
+        let id = d33_clean_id(d34_copilot_text(row, "id")?, false)
+        let capability = d34_copilot_nested_text(row, "capabilities", "type")?
+        let policy = d34_copilot_nested_text(row, "policy", "state")?
+        let visible = if (d33_policy_field(row, "model_picker_enabled")?) is .Some(picker) {
+            picker.kind()? == .Null || picker.as_bool()?
+        } else { true }
+        // Match Go's listed predicate; advertised endpoints pick an inference
+        // protocol, not eligibility. Older rows may omit all listing metadata.
+        if !visible || policy == "disabled" || (capability != "" && capability != "chat") { continue }
+        if id.is_empty() || !seen.insert(id.clone()) { continue }
+        bytes += id.len() + 1
+        if bytes > D33_ID_BYTES { return .Err("delegated model catalog has too many ID bytes") }
+        ids.push(id)
+    }
+    .Ok(ids)
+}
+
+priv fn d34_copilot_ids(catalog: str) -> Result<Vec<str>,str> {
+    if catalog.len() > D33_CATALOG_BYTES { return .Err("delegated model catalog is too large") }
+    let (syntax_error, _) = b22_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(D33_BAD_CATALOG) }
+    d34_copilot_decode(catalog) catch { _ => .Err(D33_BAD_CATALOG) }
+}
+
+test "A34 Copilot catalog lists only eligible chat IDs in first eligible wire order" {
+    let ids = d34_copilot_ids(r#"{"data":[
+        {"id":"later","capabilities":{"type":"embeddings"}},
+        {"id":" z-response ","capabilities":{"type":"chat"},"supported_endpoints":["/responses"]},
+        {"id":"hidden","model_picker_enabled":false,"capabilities":{"type":"chat"}},
+        {"id":"disabled","model_picker_enabled":true,"policy":{"state":"disabled"}},
+        {"id":"legacy","capabilities":null,"policy":null,"model_picker_enabled":null},
+        {"id":"later","capabilities":{"type":"ch\u0061t"},"supported_endpoints":["/chat/completions"]},
+        {"id":"z-response"},
+        {"id":"image","capabilities":{"type":"image"}},
+        {"id":"wrong-case","capabilities":{"type":"Chat"}},
+        {"id":"invalid id"}, {"id":null}, null
+    ]}"#).value()?
+    assert ids.len() == 3 && ids[0] == "z-response" && ids[1] == "legacy" && ids[2] == "later"
+}
+
+test "A34 Copilot catalog distinguishes empty pages from malformed or ambiguous data" {
+    for empty in ["{}", r#"{"data":null}"#, r#"{"data":[{},null]}"#] {
+        assert d34_copilot_ids(empty).value()?.is_empty()
+    }
+    for bad in ["[]", "null", "{} {}", r#"{"data":[1,]}"#, r#"{"data":{}}"#,
+                r#"{"data":[7]}"#, r#"{"data":[{"id":true}]}"#,
+                r#"{"data":[{"id":"ok"},{"id":"bad","model_picker_enabled":"false"}]}"#,
+                r#"{"data":[{"capabilities":{"type":false}}]}"#,
+                r#"{"data":[{"policy":[]}] }"#,
+                r#"{"data":[{"id":"hidden","MODEL_PICKER_ENABLED":false}]}"#,
+                r#"{"data":[{"capabilities":{"type":"chat","t\u0079pe":"image"}}]}"#,
+                r#"{"data":[],"d\u0061ta":[]}"#] {
+        assert d34_copilot_ids(bad).error()? == D33_BAD_CATALOG
+    }
+}

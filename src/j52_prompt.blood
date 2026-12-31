@@ -1,0 +1,164 @@
+namespace harness
+
+priv const J52_SYSTEM_LIMIT: u64 = 64 * 1024
+priv const J52_PROMPT_LIMIT: u64 = 128 * 1024
+priv const J52_SLOT_LIMIT: u64 = 256
+priv const J52_INCLUDE_LIMIT: u64 = 16
+priv const J52_LIMIT_ERROR: str = "named chat agent prompt exceeds the native size limit"
+
+priv struct J52PromptSlot {
+    start: u64,
+    end: u64,
+    kind: str,
+    argument: str,
+}
+
+// Scan only the authored system template. Unknown placeholders are literal;
+// neither their contents nor UTF-8 byte offsets are used as commands or paths.
+priv fn j52_prompt_slots(system: str) -> Result<Vec<J52PromptSlot>,str> {
+    if system.len() > J52_SYSTEM_LIMIT { return .Err(J52_LIMIT_ERROR) }
+    for line in system.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[[[") && trimmed.ends_with("]]]") {
+            return .Err("model-gated template directives are unavailable in native chat agent prompts")
+        }
+    }
+    let slots: Vec<J52PromptSlot> = []
+    let at: u64 = 0
+    let includes: u64 = 0
+    while at < system.len() {
+        let start = system.find_from("{{", at) ?? system.len()
+        if start == system.len() { break }
+        let close = start + 2
+        while close < system.len() && system.byte(close) != '{' && system.byte(close) != '}' { close += 1 }
+        at = close
+        if close + 1 >= system.len() || system.byte(close) != '}' || system.byte(close + 1) != '}' { continue }
+        at = close + 2
+        let expr = system[start + 2..close].trim()
+        let colon = expr.find(":") ?? expr.len()
+        let kind = ""
+        let argument = ""
+        if expr.starts_with("!") {
+            argument = expr[1..].trim()
+            if argument.is_empty() { continue }
+            kind = "literal"
+        } else if colon < expr.len() {
+            let directive = expr[..colon].trim()
+            if directive == "env" { return .Err("environment templates are unavailable in native chat agent prompts") }
+            if directive != "file" { continue }
+            argument = expr[colon + 1..].trim()
+            if argument != "memory/personality.md" && argument != "memory/core.md" && argument != "memory/recent.md" {
+                return .Err("unsupported chat agent file template; only memory/personality.md, memory/core.md, and memory/recent.md are allowed")
+            }
+            includes += 1
+            if includes > J52_INCLUDE_LIMIT { return .Err("too many chat agent memory inclusions") }
+            kind = "file"
+        } else {
+            kind = match expr {
+                "weekday" | "date" | "timezone" | "home" | "provider_model" | "platform" => expr.clone(),
+                _ => continue,
+            }
+        }
+        if slots.len() >= J52_SLOT_LIMIT { return .Err("too many chat agent template substitutions") }
+        slots.push(J52PromptSlot { start: start, end: at, kind: move kind, argument: move argument })
+    }
+    .Ok(move slots)
+}
+
+// Explicit --system overrides still validate unsupported authored directives,
+// but do not read memory or evaluate anything in the overriding text.
+pub fn j52_validate_system(system: str) -> Result<bool,str> {
+    let _ = j52_prompt_slots(system)?
+    .Ok(true)
+}
+
+priv fn j52_prompt_push(mut out: str, value: str) -> Result<bool,str> {
+    if out.len() + value.len() > J52_PROMPT_LIMIT { return .Err(J52_LIMIT_ERROR) }
+    out.push(value)
+    .Ok(true)
+}
+
+// Native chat carries platform context in a labeled section of its single
+// system prompt. Go's platform text is literal, not part of template expansion.
+pub fn j52_chat_context(system: str, chat_developer: str) -> Result<str,str> {
+    if system.len() > J52_PROMPT_LIMIT || chat_developer.len() > J52_SYSTEM_LIMIT { return .Err(J52_LIMIT_ERROR) }
+    let out = system.clone()
+    let developer = chat_developer.trim()
+    if !developer.is_empty() {
+        if !out.is_empty() { let _ = j52_prompt_push(mut out, "\n\n")? }
+        let _ = j52_prompt_push(mut out, "## Chat platform instructions\n\n")?
+        let _ = j52_prompt_push(mut out, developer)?
+    }
+    .Ok(move out)
+}
+
+pub fn j52_prompt(system: str, chat_developer: str, root: str, bundle: str, provider_model: str) -> Result<str,str>
+needs { ProfileNative, std.sys.Env } {
+    let slots = j52_prompt_slots(system)?
+    let out = ""
+    let copied: u64 = 0
+    let facts: Option<J52PromptFacts> = .None
+    let memory: Map<str,str> = Map.new()
+    for slot in slots {
+        let _ = j52_prompt_push(mut out, system[copied..slot.start])?
+        if slot.kind == "literal" {
+            let _ = j52_prompt_push(mut out, "{{")?
+            let _ = j52_prompt_push(mut out, slot.argument)?
+            let _ = j52_prompt_push(mut out, "}}")?
+        } else if slot.kind == "file" {
+            if memory.lookup(slot.argument) is .None {
+                let .Some(body) = j52_context(root, bundle, slot.argument)? else {
+                    return .Err("chat agent memory file is missing; restore the referenced file in the agent's memory directory")
+                }
+                memory.insert(slot.argument.clone(), move body)
+            }
+            let .Some(body) = memory.lookup(slot.argument) else { return .Err("chat agent memory context is unavailable") }
+            let _ = j52_prompt_push(mut out, body)?
+        } else if slot.kind == "provider_model" {
+            let _ = j52_prompt_push(mut out, provider_model)?
+        } else if slot.kind == "platform" {
+            let _ = j52_prompt_push(mut out, "chat")?
+        } else {
+            if facts.is_none() { facts = .Some(j52_prompt_facts()?) }
+            let .Some(value) = facts else { return .Err("chat agent prompt facts are unavailable") }
+            let fact = match slot.kind {
+                "weekday" => value.weekday.clone(),
+                "date" => value.date.clone(),
+                "timezone" => value.timezone.clone(),
+                "home" => value.home.clone(),
+                _ => return .Err("invalid native chat agent prompt substitution"),
+            }
+            let _ = j52_prompt_push(mut out, fact)?
+        }
+        copied = slot.end
+    }
+    let _ = j52_prompt_push(mut out, system[copied..])?
+    j52_chat_context(out, chat_developer)
+}
+
+test "chat agent prompt scanner requires allowlisted files and rejects environment lookups" {
+    for system in ["{{file:../private.md}}", "{{file:/private.md}}", "{{file:memory/private.md}}", "{{file:}}", "{{ env : TEST_SECRET }}"] {
+        let err = j52_validate_system(system).error()?
+        assert !err.contains("TEST_SECRET") && !err.contains("private.md")
+    }
+    assert j52_validate_system("{{!env:TEST_SECRET}} {{!file:/private.md}} {{unknown}} {{ file : memory/core.md }}") == .Ok(true)
+    assert j52_validate_system("before\n  [[[other:model]]]\nafter").is_err()
+    assert j52_validate_system(std.text.repeat("é", J52_SYSTEM_LIMIT / 2 + 1)).is_err()
+    assert j52_validate_system(std.text.repeat("{{date}}", J52_SLOT_LIMIT + 1)).is_err()
+    assert j52_validate_system(std.text.repeat("{{file:memory/core.md}}", J52_INCLUDE_LIMIT + 1)).is_err()
+}
+
+test "chat agent prompt preserves UTF-8 and never expands inserted or escaped tokens" {
+    provide { ProfileNative, std.sys.SystemEnv } {
+        let out = j52_prompt("A雪 {{! env:TEST_SECRET }} {{platform}} {{provider_model}} {{unknown}}.",
+            "  CLI only {{file:/private.md}}  ", "", "", "ollama:{{date}}").value()?
+        assert out == "A雪 {{env:TEST_SECRET}} chat ollama:{{date}} {{unknown}}.\n\n## Chat platform instructions\n\nCLI only {{file:/private.md}}"
+    }
+}
+
+test "chat agent prompt keeps literal system overrides and enforces aggregate size" {
+    assert j52_chat_context("{{env:TEST_SECRET}}", "") == .Ok("{{env:TEST_SECRET}}")
+    assert j52_chat_context("", "CLI context") == .Ok("## Chat platform instructions\n\nCLI context")
+    assert j52_chat_context(std.text.repeat("a", J52_PROMPT_LIMIT), "x").is_err()
+    assert j52_chat_context("", std.text.repeat("x", J52_SYSTEM_LIMIT + 1)).is_err()
+}

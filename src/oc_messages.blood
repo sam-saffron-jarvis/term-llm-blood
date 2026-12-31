@@ -1,0 +1,76 @@
+namespace harness
+
+priv fn oc_messages_decode(raw: str, deepseek: bool) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    if b09_check_fragment(raw)? != .Array { return .Err("expected a messages array") }
+    let messages = std.json.Cursor.new(raw)
+    let out = "["
+    while (messages.next_elem()?) is .Some(message) {
+        if message.kind()? != .Object { return .Err("expected a message object") }
+        let fields = message.clone()
+        let role = ""
+        while (fields.next_field()?) is .Some(field) {
+            if field.key_eq("role") {
+                if !role.is_empty() { return .Err("duplicate message role") }
+                role = field.value.as_str()?.clone()
+                if role.is_empty() { return .Err("empty message role") }
+            }
+        }
+        let item = std.text.from_utf8_slice(message.raw()?)?
+        if out.len() > 1 { out.push(",") }
+        match role {
+            "assistant" => {
+                if deepseek { out.push(oc_assistant(item)?) }
+                else { out.push(oc_chat_assistant(item)?) }
+            },
+            "system" | "developer" | "user" | "tool" | "function" => out.push(item),
+            _ => return .Err("invalid message role"),
+        }
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+priv fn oc_messages(raw: str) -> Result<str,str> {
+    oc_messages_decode(raw,true) catch {
+        _ => .Err("invalid messages array JSON or message role"),
+    }
+}
+
+priv fn oc_chat_messages(raw: str) -> Result<str,str> {
+    oc_messages_decode(raw,false) catch { _ => .Err("invalid chat messages") }
+}
+
+test "OpenCode messages rewrite only assistant history" {
+    let user = "{ \"role\": \"user\", \"content\": \"雪 \\\"assistant\\\"\", \"meta\": 1e+02 }"
+    let assistant = "{\"role\":\"assi\\u0073tant\",\"content\":null}"
+    let tool = "{ \"role\": \"tool\", \"tool_call_id\": \"call_1\", \"content\": \"ok\", \"reasoning\": null }"
+    let .Ok(rewritten) = oc_assistant(assistant) else { assert false; return }
+    assert rewritten.contains("\"reasoning_content\":\"\"")
+    assert oc_messages("[ $user, $assistant, $tool ]") == .Ok("[$user,$rewritten,$tool]")
+}
+
+test "OpenCode messages reject malformed arrays and ambiguous or invalid roles" {
+    for raw in ["{}", "[] []", "[{},]", "[null]", "[{}]", "[{\"role\":null}]", "[{\"role\":\"bogus\"}]", "[{\"role\":\"user\",\"r\\u006fle\":\"assistant\"}]"] {
+        assert oc_messages(raw).is_err()
+    }
+}
+
+test "OpenCode chat rewrites only assistants in mixed history" {
+    let system = "{ \"role\": \"system\", \"content\": \"rules\" }"
+    let developer = "{ \"role\": \"developer\", \"content\": \"instructions\" }"
+    let user = "{ \"r\\u006fle\": \"u\\u0073er\", \"content\": \"雪\", \"meta\": 1e+02 }"
+    let tool = "{ \"role\": \"tool\", \"tool_call_id\": \"call_1\", \"content\": \"ok\", \"reasoning\": null }"
+    let function_result = "{ \"role\": \"function\", \"name\": \"lookup\", \"content\": \"done\" }"
+    let reasoning = "{\"role\":\"assi\\u0073tant\",\"content\":null,\"reasoning\":\"think\\nnext\"}"
+    let normalized = "{\"role\":\"assi\\u0073tant\",\"content\":null,\"reasoning_content\":\"think\\nnext\"}"
+    let plain = "{\"role\":\"assistant\",\"content\":\"done\"}"
+    let empty = "{\"role\":\"assistant\",\"content\":\"done\",\"reasoning_content\":\"\"}"
+    assert oc_chat_messages("[ $system, $developer, $user, $reasoning, $tool, $function_result, $empty ]") == .Ok("[$system,$developer,$user,$normalized,$tool,$function_result,$plain]")
+    assert oc_chat_messages("[ ]") == .Ok("[]")
+}
+
+test "OpenCode chat rejects malformed arrays, invalid roles and invalid assistants" {
+    for raw in ["{}", "[] []", "[{},]", "[null]", "[{}]", "[{\"role\":null}]", "[{\"role\":\"\"}]", "[{\"role\":\"bogus\"}]", "[{\"role\":\"user\",\"r\\u006fle\":\"assistant\"}]", "[{\"role\":\"assistant\",\"reasoning\":false}]"] {
+        assert oc_chat_messages(raw).is_err()
+    }
+}

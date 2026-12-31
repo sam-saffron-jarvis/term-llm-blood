@@ -1,0 +1,78 @@
+namespace harness
+
+// Render only compiled-in Go prompts. No context discovery or I/O occurs here.
+priv fn builtin_prompt(raw: str) -> str {
+    // These corpus-specific references otherwise look like real paths even
+    // when their substituted directory is not available.
+    let resources = raw.replace("{{resource_dir}}/styles.md", "bundled styles reference (unavailable)").replace("{{resource_dir}}/recipes/", "bundled recipe library (unavailable)")
+    let text = resources.replace("{{home}}/.config/term-llm/agents/<name>/", "user agent directory (path not supplied)").replace("{{home}}/.config/term-llm/mcp.json", "MCP configuration file (path not supplied)")
+    let out = ""
+    let at: u64 = 0
+    let copied: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("{{", at) ?? text.len()
+        if start == text.len() { break }
+        let end = start + 2
+        while end < text.len() && text.byte(end) != '{' && text.byte(end) != '}' { end += 1 }
+        at = end
+        if end + 1 >= text.len() || text.byte(end) != '}' || text.byte(end + 1) != '}' { continue }
+        at = end + 2
+        let expr = text[start + 2..end].trim()
+        if expr.is_empty() { continue }
+        out.push(text[copied..start])
+        if expr.starts_with("!") {
+            // Emit Go's documented literal examples, never rescan the output.
+            out.push("{{")
+            out.push(expr[1..].trim())
+            out.push("}}")
+        } else {
+            let value = match expr {
+                "git_repo" => "current",
+                "repo_name" => "current project",
+                "git_diff_stat" => "No diff summary supplied.",
+                "user" | "home" | "os" | "platform" => "not supplied",
+                "host_facts" => "No host facts supplied.",
+                "host_notes" => "No host notes supplied.",
+                "resource_dir" => "bundled resources unavailable",
+                "handover_dir" | "handover_path" => "no handover path available",
+                "file_tracking_instructions" => "",
+                _ => "context not supplied",
+            }
+            out.push(value)
+        }
+        copied = at
+    }
+    out.push(text[copied..])
+    out
+}
+
+pub fn builtin_render(p: AgentProfile) -> AgentProfile {
+    let rendered = p.clone()
+    if p.source != "builtin" { return rendered }
+    let system = builtin_prompt(p.system)
+    system.push("\n\n## Blood runtime boundary\nUse only the tools offered for this request, within their granted permissions. This port does not load Go bundle resources, hooks, agent scripts, or automatic project instructions. Bundled web tools, /handover, and term-llm contain operations are unavailable. Do not work around these limits or invent missing paths or results; explain the limit and continue in chat when possible.\n")
+    rendered.system = move system
+    rendered.default_prompt = builtin_prompt(p.default_prompt)
+    move rendered
+}
+
+test "builtin rendering expands system and default prompt without resolving escaped examples" {
+    let profile = AgentProfile {
+        source: "builtin", enabled: ["read_file"],
+        system: "项目: {{ repo_name }}. Example: {{ ! git_repo }} and {{!env:NAME}}.",
+        default_prompt: "Inspect the {{git_repo}} project ({{!agents}}).",
+    }
+    let rendered = builtin_render(profile)
+    assert rendered.system.starts_with("项目: current project. Example: {{git_repo}} and {{env:NAME}}.")
+    assert rendered.system.contains("Blood runtime boundary")
+    assert rendered.default_prompt == "Inspect the current project ({{agents}})."
+    assert rendered.enabled.len() == 1 && rendered.enabled[0] == "read_file"
+}
+
+test "builtin rendering leaves other profile sources untouched" {
+    let rendered = builtin_render(AgentProfile {
+        source: "user", key: "developer", system: "{{git_repo}}", default_prompt: "{{!agents}}",
+    })
+    assert rendered.system == "{{git_repo}}"
+    assert rendered.default_prompt == "{{!agents}}"
+}

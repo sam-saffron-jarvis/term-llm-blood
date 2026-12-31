@@ -1,0 +1,162 @@
+namespace harness
+
+priv const EXEC_STDIN_LIMIT: u64 = 524288
+priv const EXEC_SHELL: str = "/bin/sh"
+
+// Keep the legacy ollama and chatgpt flows exactly; every other syntactically
+// valid provider is resolved and validated against the shared native index.
+priv fn exec_reply_route(cfg: CliConfig, provider: str, model: str) -> Result<(str,str),str> {
+    let name = pv_name(cfg, provider)
+    if name.is_empty() { return .Err("invalid provider selector") }
+    if name == "ollama" || name == "chatgpt" {
+        let resolved = resolve_model(cfg, provider, model)?
+        return .Ok((name, resolved))
+    }
+    let selector = if provider.is_empty() { cfg.provider.clone() } else { provider.clone() }
+    let (_, inline_selector) = split_ask_provider_model(selector)
+    if selector.contains(":") && inline_selector.is_empty() {
+        return .Err("invalid provider selector")
+    }
+    let inline = if !model.is_empty() { model.clone() } else { inline_selector }
+    let resolved = pv_model(cfg, name.clone(), inline, "")?
+    .Ok((name, resolved))
+}
+
+pub fn run_exec(args: [str], cfg: CliConfig, path: str) -> u8
+needs { ConfigYaml, ImageNative, MdParser, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Tty, std.sys.Signals } {
+    let options = match parse_exec(args) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    // Reject unapproved execution before reading input or contacting the provider.
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+    let allow = std.sys.Env.var("TERM_LLM_ALLOW_AUTORUN") ?? ""
+    let auto = match exec_gate(options.print_only, options.auto_pick, tty, allow) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let stdin_text = match v12_read_stdin(EXEC_STDIN_LIMIT) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let context = match exec_context(options.files, stdin_text) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { .. } => return cli_error("cannot resolve current directory"),
+    }
+    let instructions = if options.system_message.is_empty() { cfg.instructions } else { options.system_message }
+    let count = if options.maximum > 0 { options.maximum } else { cfg.suggestions }
+    let system = exec_system(EXEC_SHELL, cwd, instructions, count)
+    let prompt = options.prompt.clone()
+    let (provider, model) = match exec_reply_route(cfg, options.provider, options.model) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let delegated = provider == "chatgpt"
+    let base = if delegated {
+        match gpt_base(path) {
+            .Ok(v) => v,
+            .Err(msg) => return cli_error(msg),
+        }
+    } else if provider == "ollama" {
+        cfg.base_url.clone()
+    } else {
+        match pv_open(path, provider, model.clone()) {
+            .Ok(v) => v,
+            .Err(msg) => return cli_error(msg),
+        }
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    let interactive = tty && term != "dumb"
+    let spinner = ui_spin_enabled(interactive, options.no_spinner)
+    while true {
+        let user = exec_user(prompt, context)
+        let body = match exec_request(model, system, user, count) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        let content = match ui_fetch(base, body, interactive, spinner, cfg.spinner_color) {
+            .Ok(.Some(value)) => value,
+            .Ok(.None) => return 0,
+            .Err(message) => return cli_error(message),
+        }
+        let items = match decode_suggestions(content, count) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        if items.is_empty() { return cli_error("no command suggestions") }
+        if !ui_safe(items) { return cli_error("unsafe text in command suggestion") }
+        let selected = ""
+        if auto {
+            selected = items[0].command.clone()
+        } else if !interactive {
+            selected = match choose_command(items, options.print_only) {
+                .Ok(.Some(command)) => command,
+                .Ok(.None) => return 0,
+                .Err(message) => return cli_error(message),
+            }
+        } else {
+            while true {
+                let choice = match ui_session(items, base, model, spinner, cfg.spinner_color) {
+                    .Ok(value) => value,
+                    .Err(message) => return cli_error(message),
+                }
+                match choice {
+                    .Cancel => return 0,
+                    .Pick { index } => {
+                        selected = items[index].command.clone()
+                        break
+                    },
+                    .Refine { text } => {
+                        prompt = match ui_refine(prompt, text) {
+                            .Ok(value) => value,
+                            .Err(message) => return cli_error(message),
+                        }
+                        break
+                    },
+                    .Info { .. } => return cli_error("unexpected selector action"),
+                }
+            }
+            if selected.is_empty() { continue }
+        }
+        if options.print_only {
+            std.sys.Stdio.write_out_no_sigpipe("$selected\n") catch {
+                std.sys.IoError { .. } => return cli_error("cannot write command to stdout"),
+            }
+            return 0
+        }
+        if ui_write("$selected\n") is .Err(message) { return cli_error(message) }
+        return run_command(selected, EXEC_SHELL)
+    }
+    0
+}
+
+test "exec route preserves legacy Ollama and ChatGPT model selection" {
+    let cfg = CliConfig { provider: "ollama:default:tag", model: "configured:tag", gpt_model: "gpt-6.1-sol-medium" }
+    assert exec_reply_route(cfg, "", "") == .Ok(("ollama", "default:tag"))
+    assert exec_reply_route(cfg, "ollama", "") == .Ok(("ollama", "configured:tag"))
+    assert exec_reply_route(cfg, "ollama:flag:tag", "") == .Ok(("ollama", "flag:tag"))
+    assert exec_reply_route(cfg, "ollama:flag:tag", "cli:tag") == .Ok(("ollama", "cli:tag"))
+    assert exec_reply_route(cfg, "chatgpt", "") == .Ok(("chatgpt", "gpt-6.1-sol-medium"))
+    assert exec_reply_route(cfg, "chatgpt:gpt-x", "") == .Ok(("chatgpt", "gpt-x"))
+}
+
+test "exec route resolves native providers without falling back" {
+    let index = "{\"lab\":{\"enabled\":true,\"model\":\"base\",\"allowed_models\":[]},\"off\":{\"enabled\":false,\"model\":\"off\",\"allowed_models\":[]},\"pinned\":{\"enabled\":true,\"model\":\"one\",\"allowed_models\":[\"only\"]}}"
+    let cfg = CliConfig { provider: "lab:inline", pv_json: index.clone(), pv_override_name: "lab", pv_override_model: "override" }
+    assert exec_reply_route(cfg, "", "") == .Ok(("lab", "inline"))
+    assert exec_reply_route(cfg, "lab", "") == .Ok(("lab", "override"))
+    let plain = CliConfig { provider: "lab", pv_json: index.clone() }
+    assert exec_reply_route(plain, "", "") == .Ok(("lab", "base"))
+    assert exec_reply_route(plain, "lab:flag:tag", "") == .Ok(("lab", "flag:tag"))
+    assert exec_reply_route(plain, "lab", "explicit") == .Ok(("lab", "explicit"))
+    assert exec_reply_route(plain, "pinned", "only") == .Ok(("pinned", "only"))
+    assert exec_reply_route(plain, "pinned", "other").error()? == "model is not in provider allowed_models"
+    assert exec_reply_route(plain, "off", "").error()? == "provider is disabled"
+    assert exec_reply_route(plain, "missing", "").error()? == "unsupported provider"
+    assert exec_reply_route(CliConfig { provider: "" }, "", "").error()? == "invalid provider selector"
+    let trailing = CliConfig { provider: "lab:", pv_json: index.clone() }
+    assert exec_reply_route(trailing, "", "").error()? == "invalid provider selector"
+}

@@ -1,0 +1,212 @@
+namespace harness
+
+/// Validate positional MCP arguments (after parent flag handling) and preserve
+/// them verbatim for the host, which interprets run's trailing operands.
+pub fn mcp_cli_args(args: [str]) -> Result<str, str> {
+    if args.is_empty() { return .Err("usage: term-llm mcp path | list | info SERVER | run SERVER TOOL [key=value|JSON]...") }
+    match args[0] {
+        "path" | "list" => {
+            if args.len() != 1 { return .Err("mcp path and list take no arguments") }
+        },
+        "info" => {
+            if args.len() != 2 || args[1].is_empty() { return .Err("mcp info requires one server name") }
+        },
+        "run" => {
+            if args.len() < 3 || args[1].is_empty() || args[2].is_empty() {
+                return .Err("mcp run requires a server and tool name")
+            }
+        },
+        _ => return .Err("unsupported mcp command; see term-llm mcp --help"),
+    }
+
+    let out = "["
+    let i: u64 = 0
+    while i < args.len() {
+        if i != 0 { out.push(",") }
+        out.push(std.json.encode(args[i]))
+        i += 1
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+pub struct McpManageArgs {
+    pub op: str,
+    pub name: str,
+    pub entry: str,
+}
+
+pub fn mcp_is_manage(op: str) -> bool {
+    op == "add" || op == "status" || op == "remove"
+}
+
+priv fn mcp_manage_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !std.text.is_ascii_alnum(name.byte(0)) || name.contains("__") {
+        return false
+    }
+    for ch in std.bytes.of_str(name) {
+        if !std.text.is_ascii_alnum(ch) && ch != '.' && ch != '-' && ch != '_' { return false }
+    }
+    // Dots become underscores in the provider's WebMCP namespace check.
+    let lower = std.text.ascii_lower_str(name)
+    !(lower == "webmcp" || lower == "webmcp." || lower == "webmcp_" ||
+        lower.starts_with("webmcp..") || lower.starts_with("webmcp._") || lower.starts_with("webmcp_."))
+}
+
+priv fn mcp_manage_blank(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let scalar = std.text.decode_char(text, i)
+        if !std.text.is_whitespace(scalar.c) { return false }
+        i += scalar.len
+    }
+    true
+}
+
+priv fn mcp_manage_stdio(name: str, args: [str], at: u64) -> Result<McpManageArgs, str> {
+    if at >= args.len() || mcp_manage_blank(args[at]) {
+        return .Err("mcp add requires a nonblank stdio command after --")
+    }
+    if !mcp_manage_name_ok(name) { return .Err("invalid or reserved MCP server name") }
+    let entry = "{\"command\":"
+    entry.push(std.json.encode(args[at]))
+    let i = at + 1
+    if i < args.len() {
+        entry.push(",\"args\":[")
+        while i < args.len() {
+            if i != at + 1 { entry.push(",") }
+            entry.push(std.json.encode(args[i]))
+            i += 1
+        }
+        entry.push("]")
+    }
+    entry.push("}")
+    .Ok(McpManageArgs { op: "add", name: name.clone(), entry: entry })
+}
+
+priv fn mcp_manage_wants_help(args: [str]) -> bool {
+    let help = false
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--help" || arg == "-h" { help = true }
+        if arg.starts_with("--help=") || arg.starts_with("-h=") {
+            let start = if arg.starts_with("--") { 7u64 } else { 3u64 }
+            if session_bool(arg[start..]) is .Some(value) { help = value }
+        }
+    }
+    help
+}
+
+/// Parse management operands before opening the catalog. After an add's `--`,
+/// command and arguments are data, not flags (including another literal `--`).
+pub fn mcp_manage_args(args: [str]) -> Result<McpManageArgs, str> {
+    if args.is_empty() || !mcp_is_manage(args[0]) { return .Err("unsupported MCP management command") }
+    let op = args[0]
+    let operand = ""
+    let seen = false
+    let literal = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !literal {
+            if arg == "--" {
+                if op == "add" {
+                    if !seen { return .Err("mcp add requires a server name before --") }
+                    return mcp_manage_stdio(operand, args, i)
+                }
+                literal = true
+                continue
+            }
+            if arg == "--no-session" || arg == "--help" || arg == "-h" { continue }
+            if arg.starts_with("--help=") || arg.starts_with("-h=") {
+                let start = if arg.starts_with("--") { 7u64 } else { 3u64 }
+                if session_bool(arg[start..]).is_none() { return .Err("invalid boolean for --help") }
+                continue
+            }
+            let prefix = "--no-session="
+            if arg.starts_with(prefix) {
+                if session_bool(arg[prefix.len()..]).is_none() { return .Err("invalid boolean for --no-session") }
+                continue
+            }
+            if arg.starts_with("-") && arg != "-" { return .Err("unsupported MCP management option") }
+        }
+        if seen { return .Err("too many MCP management operands") }
+        seen = true
+        operand = arg.clone()
+    }
+
+    if op == "status" && !seen { return .Ok(McpManageArgs { op: "status", name: "", entry: "" }) }
+    if op == "add" {
+        let .Ok(name) = mcp_manage_url_name(operand) else { return .Err("mcp add requires an HTTP(S) URL or NAME -- COMMAND [ARG...]") }
+        if !mcp_manage_name_ok(name) { return .Err("invalid or reserved MCP server name") }
+        let entry = "{\"type\":\"http\",\"url\":"
+        entry.push(std.json.encode(operand))
+        entry.push("}")
+        return .Ok(McpManageArgs { op: "add", name: name, entry: entry })
+    }
+    if !mcp_manage_name_ok(operand) { return .Err("invalid or reserved MCP server name") }
+    .Ok(McpManageArgs { op: op.clone(), name: operand, entry: "" })
+}
+
+test "mcp management preserves literal stdio arguments" {
+    let .Ok(req) = mcp_manage_args(["add", "To.ol_1-x", "--no-session=FALSE", "--", " cmd ", "", " é ", "--", "--help", "--timeout", "--no-session=x"]) else {
+        assert false
+        return
+    }
+    assert req.op == "add" && req.name == "To.ol_1-x"
+    assert req.entry == "{\"command\":\" cmd \",\"args\":[\"\",\" é \",\"--\",\"--help\",\"--timeout\",\"--no-session=x\"]}"
+    let .Ok(lone) = mcp_manage_args(["add", "demo", "--", "--help"]) else { assert false; return }
+    assert lone.entry == "{\"command\":\"--help\"}"
+}
+
+test "mcp management validates operands and keeps URL values verbatim" {
+    let .Ok(url) = mcp_manage_args(["add", "https://www.example.com:8443/mcp?a=1"]) else { assert false; return }
+    assert url.name == "example" && url.entry == "{\"type\":\"http\",\"url\":\"https://www.example.com:8443/mcp?a=1\"}"
+    let .Ok(all) = mcp_manage_args(["status", "--no-session", "--"]) else { assert false; return }
+    assert all.name == "" && all.entry == ""
+    let .Ok(named) = mcp_manage_args(["remove", "--", "Name"]) else { assert false; return }
+    assert named.name == "Name" && named.entry == ""
+    assert mcp_manage_args(["add", "https://example.com/mcp", "--"]).is_err()
+    assert mcp_manage_args(["add", "demo", "--", " \t "]).is_err()
+    assert mcp_manage_args(["add", "demo", "--timeout=1s", "--", "cmd"]).is_err()
+    assert mcp_manage_args(["status", ""]).is_err()
+    assert mcp_manage_args(["status", "--no-session=x"]).is_err()
+    assert mcp_manage_args(["status", "one", "two"]).is_err()
+    assert mcp_manage_args(["remove"]).is_err()
+    for invalid in ["-dash", "_underscore", "é", "a__b", "WEBMCP", "WebMCP.", "WebMCP_", "webmcp..tool", "webmcp._tool", "webmcp_.tool"] {
+        assert mcp_manage_args(["remove", "--", invalid.clone()]).is_err()
+    }
+    assert mcp_manage_args(["remove", "webmcp.tool"]).is_ok()
+    assert mcp_manage_args(["remove", std.text.repeat("a", 64)]).is_ok()
+    assert mcp_manage_args(["remove", std.text.repeat("a", 65)]).is_err()
+}
+
+test "mcp CLI accepts supported positional shapes" {
+    assert mcp_cli_args(["path"]) == .Ok("[\"path\"]")
+    assert mcp_cli_args(["list"]) == .Ok("[\"list\"]")
+    assert mcp_cli_args(["info", "demo"]) == .Ok("[\"info\",\"demo\"]")
+    assert mcp_cli_args(["run", "demo", "add"]) == .Ok("[\"run\",\"demo\",\"add\"]")
+}
+
+test "mcp CLI preserves raw run operands" {
+    let .Ok(encoded) = mcp_cli_args(["run", "demo", "echo", " value=with spaces ", "", "next", "{\"v\":\"é\"}", "x=line\nnext\\tail"]) else {
+        assert false
+        return
+    }
+    assert encoded == "[\"run\",\"demo\",\"echo\",\" value=with spaces \",\"\",\"next\",\"{\\\"v\\\":\\\"é\\\"}\",\"x=line\\nnext\\\\tail\"]"
+}
+
+test "mcp CLI rejects unsupported and malformed command shapes" {
+    assert mcp_cli_args([]).is_err()
+    assert mcp_cli_args(["browse"]).is_err()
+    assert mcp_cli_args(["path", "extra"]).is_err()
+    assert mcp_cli_args(["list", "extra"]).is_err()
+    assert mcp_cli_args(["info"]).is_err()
+    assert mcp_cli_args(["info", ""]).is_err()
+    assert mcp_cli_args(["info", "demo", "extra"]).is_err()
+    assert mcp_cli_args(["run"]).is_err()
+    assert mcp_cli_args(["run", "demo"]).is_err()
+    assert mcp_cli_args(["run", "", "add"]).is_err()
+    assert mcp_cli_args(["run", "demo", ""]).is_err()
+}

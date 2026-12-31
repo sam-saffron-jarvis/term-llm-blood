@@ -1,0 +1,80 @@
+namespace harness
+
+priv const UI_FETCH_TIMEOUT_NS: u64 = 120000000000
+
+/// Fetch with a cancellable inline spinner on an active terminal. Return only
+/// after restoring the terminal, so subsequent errors or menus start cleanly.
+pub fn ui_fetch(base: str, body: str, active: bool, spinner: bool = true, tint: str = "") -> Result<Option<str>, str>
+needs { ImageNative, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Net } {
+    let reply = if active {
+        ui_fetch_active(base, body, spinner, tint)
+    } else {
+        if pv_stream(base) { gpt_exec(base,body,false,false,tint) } else { ui_fetch_plain(base, body) }
+    }
+    match reply {
+        .Ok(.None) => .Ok(.None),
+        .Ok(.Some(response)) => {
+            if response.status != 200 {
+                return .Err("provider returned HTTP ${response.status}")
+            }
+            .Ok(.Some(response.content.clone()))
+        },
+        .Err(message) => .Err(message),
+    }
+}
+
+priv fn ui_fetch_plain(base: str, body: str) -> Result<Option<V03HttpResponse>, str>
+needs { std.sys.Poll, std.sys.Clock, std.sys.Net } {
+    let response = v03_post_json(base, body, "", UI_FETCH_TIMEOUT_NS) catch {
+        std.sys.IoError { .. } => return .Err("provider request failed: I/O error"),
+        V03HttpError.InvalidUrl => return .Err(v03_http_error_text(V03HttpError.InvalidUrl)),
+        V03HttpError.RequestTooLarge => return .Err(v03_http_error_text(V03HttpError.RequestTooLarge)),
+        V03HttpError.ResponseTooLarge => return .Err(v03_http_error_text(V03HttpError.ResponseTooLarge)),
+        V03HttpError.BadResponse => return .Err(v03_http_error_text(V03HttpError.BadResponse)),
+        V03HttpError.Timeout => return .Err(v03_http_error_text(V03HttpError.Timeout)),
+    }
+    .Ok(.Some(response))
+}
+
+priv fn ui_fetch_active(base: str, body: str, spinner: bool, tint: str) -> Result<Option<V03HttpResponse>, str>
+needs { ImageNative, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Net } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return .Err("cannot watch terminal signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    let stdin = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let mode = std.sys.Tty.raw_mode(stdin) catch {
+        std.sys.IoError { .. } => return .Err("cannot set terminal raw mode"),
+    }
+    let color = ui_color()
+    let start = std.sys.Clock.now()
+    let painted: Result<bool, str> = if spinner {
+        let cols = ui_size().cols.to_u64()
+        let first = ui_progress(0, color, "Thinking", true, cols, tint)
+        ui_write("\r\u{1b}[2K\u{1b}[?25l\u{1b}[?2004h$first")
+    } else {
+        .Ok(true)
+    }
+    let reply: Result<Option<V03HttpResponse>, str> = match painted {
+        .Ok(_) => if pv_stream(base) { gpt_exec(base,body,true,spinner,tint) } else { ui_post(watcher, base, body, start, color, spinner, tint) },
+        .Err(message) => .Err(message),
+    }
+    // Both cleanup operations are required even after a failed paint or POST.
+    // Restoring input mode also flushes unread input from the spinner session.
+    let cleared: Result<bool, str> = if spinner {
+        ui_write("\r\u{1b}[2K\u{1b}[?2004l\u{1b}[?25h")
+    } else {
+        .Ok(true)
+    }
+    std.sys.Tty.restore(stdin, mode) catch {
+        std.sys.IoError { .. } => return .Err("cannot restore terminal mode"),
+    }
+    match reply {
+        .Err(message) => .Err(message),
+        .Ok(value) => match cleared {
+            .Err(message) => .Err(message),
+            .Ok(_) => .Ok(value),
+        },
+    }
+}

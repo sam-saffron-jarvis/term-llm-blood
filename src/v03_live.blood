@@ -1,0 +1,651 @@
+namespace harness
+
+// Wave2 live mode (v03): a second execution mode for the integrated harness
+// copy in this directory. Offline replay still runs b01_run unchanged.
+// Live mode builds each provider request with v04's V04RequestBuilder from the
+// actual committed history (prompt, assistant tool calls, real tool results)
+// and POSTs it to a local OpenAI-compatible provider.
+//
+// Go references (721c9686):
+// - internal/llm/providers/opencompat/openai_compat.go: applyHeaders,
+//   makeChatRequest, requestAt, Stream (non-200 rejected before decoding;
+//   request built from buildCompatMessages + buildCompatTools).
+// - internal/llm/engine/turn_completion.go: assistant/tool result history is
+//   committed before the next provider request.
+// - internal/llm/engine/unknown_tool.go, turn_limits.go: loop diagnostics.
+//
+// The --live fixture transport retains stream=false and v03_post_json.
+// Interactive ask and pipelines use ask_receive for SSE or whole JSON.
+
+@derive(std.Json)
+priv struct V03LiveFixture {
+    prompt: str
+    max_turns: Option<i64> = .None,
+    model: Option<str> = .None,
+    responses: Option<Vec<std.json.Value>> = .None,
+}
+
+@derive(std.Json)
+priv struct V03ServeFixture {
+    prompt: Option<str> = .None,
+    max_turns: Option<i64> = .None,
+    model: Option<str> = .None,
+    responses: Vec<std.json.Value> = [],
+}
+
+pub enum V03WireError {
+    InvalidResponse { turn: u64 }
+    ProviderError { message: str }
+}
+
+priv enum V03ServerError {
+    BadRequest
+    TooLarge
+}
+
+priv struct V03ServerRequest {
+    method: str,
+    path: str,
+    body: str,
+}
+
+/// Decode one non-streaming Chat Completions response body into the replay
+/// turn shape. Mirrors B40ReplayProvider.next: provider error envelope first,
+/// then choices[0] with role assistant.
+pub fn v03_decode_live_turn(body: str, turn: u64) -> B40ReplayTurn fails { V03WireError } {
+    let error = openai_provider_error(std.json.Cursor.new(body), "", "OpenAI-compatible") catch {
+        std.json.Bad { .. } => fail .InvalidResponse { turn: turn },
+    }
+    if error is .Some(message) {
+        fail .ProviderError { message: message.clone() }
+    }
+    let reply = std.json.decode<B40WireResponse>(body) catch {
+        std.json.Bad { .. } => fail .InvalidResponse { turn: turn },
+    }
+    let .Some(choice) = reply.choices.get_view(0) else {
+        fail .InvalidResponse { turn: turn }
+    }
+    if choice.message.role != "assistant" {
+        fail .InvalidResponse { turn: turn }
+    }
+    let deltas: Vec<B14ToolDelta> = []
+    if choice.message.tool_calls is .Some(calls) {
+        for call in calls {
+            let delta = B14ToolDelta { id: call.id.clone() ?? "", index: call.index }
+            if call.function is .Some(fun) {
+                delta.name = fun.name.clone() ?? ""
+                delta.arguments = fun.arguments.clone() ?? ""
+            }
+            deltas.push(delta)
+        }
+    }
+    let primary_reasoning = choice.message.reasoning.clone() ?? ""
+    B40ReplayTurn {
+        content: choice.message.content.clone() ?? "",
+        refusal: choice.message.refusal.clone() ?? "",
+        reasoning: if primary_reasoning.is_empty() { choice.message.reasoning_content.clone() ?? "" } else { primary_reasoning },
+        tool_calls: deltas,
+        finish_reason: choice.finish_reason.clone() ?? "",
+    }
+}
+
+// Provider error envelopes may reflect the request, including its data URLs.
+// Only pass through exact local diagnostics for an image-bearing request.
+priv fn v03_image_receive_error(message: str) -> str {
+    if message == "interrupted" || message == "ask timeout" || message == "ask timeout: deadline exceeded" ||
+        message == "live provider request failed: I/O error" || message == ASK_PNG_REPLY_ECHO ||
+        message == v03_http_error_text(V03HttpError.InvalidUrl) ||
+        message == v03_http_error_text(V03HttpError.RequestTooLarge) ||
+        message == v03_http_error_text(V03HttpError.ResponseTooLarge) {
+        return message.clone()
+    }
+    "Ollama request failed with PNG attachments"
+}
+
+priv const V03_PNG_HEADER: str = "iVBORw0KGgoAAAANSUhEUg"
+priv const V03_PNG_TOOL_ECHO: str = "provider echoed PNG data in a tool call"
+priv const V03_PNG_TOOL_UNCHECKED: str = "cannot inspect provider tool arguments on a PNG turn"
+
+// Inspect decoded strings and keys, including nested fields and duplicate keys.
+// Bound traversal of untrusted arguments and fail closed if inspection fails.
+priv fn v03_png_tool_check(node: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
+    if depth == 64 { return V03_PNG_TOOL_UNCHECKED }
+    let value = node.clone()
+    match value.kind()? {
+        .Str => {
+            if value.as_str()?.contains(V03_PNG_HEADER) { return V03_PNG_TOOL_ECHO }
+        },
+        .Object => {
+            while (value.next_field()?) is .Some(field) {
+                if field.key_str()?.contains(V03_PNG_HEADER) { return V03_PNG_TOOL_ECHO }
+                let error = v03_png_tool_check(field.value, depth + 1)?
+                if !error.is_empty() { return error }
+            }
+        },
+        .Array => {
+            while (value.next_elem()?) is .Some(item) {
+                let error = v03_png_tool_check(item, depth + 1)?
+                if !error.is_empty() { return error }
+            }
+        },
+        _ => {},
+    }
+    ""
+}
+
+priv fn v03_png_tool_arguments(raw: str) -> str fails { std.json.Bad } {
+    // Check the raw bytes first, even when the arguments are not valid JSON.
+    if raw.contains(V03_PNG_HEADER) { return V03_PNG_TOOL_ECHO }
+    let text = b22_go_trim(raw)
+    if text.is_empty() { return "" }
+    let docs = std.json.Cursor.new(text)
+    let .Some(value) = docs.next_doc()? else { return V03_PNG_TOOL_UNCHECKED }
+    if !docs.at_end() { return V03_PNG_TOOL_UNCHECKED }
+    v03_png_tool_check(value, 0)?
+}
+
+test "PNG tool argument check decodes values and keys and fails closed" {
+    assert v03_png_tool_arguments(r#"{"value":["\u0069VBORw0KGgoAAAANSUhEUg"]}"#)? == V03_PNG_TOOL_ECHO
+    assert v03_png_tool_arguments(r#"{"extra":[{"iV\u0042ORw0KGgoAAAANSUhEUg":0}]}"#)? == V03_PNG_TOOL_ECHO
+    assert v03_png_tool_arguments(r#"{"value":"iVBORw0KGgoAAAANSUhEUg"#)? == V03_PNG_TOOL_ECHO
+    assert v03_png_tool_arguments(r#"{"path":"notes.txt","extra":[null,42,"ok"]}"#)? == ""
+    assert v03_png_tool_arguments(r#"{"value":"\\u0069VBORw0KGgoAAAANSUhEUg"}"#)? == ""
+    assert v03_png_tool_arguments("{} {}")? == V03_PNG_TOOL_UNCHECKED
+}
+
+/// Run the Chat Completions loop against a local/LAN OpenAI-compatible
+/// provider. The request body on turn N contains the current system prompt (when
+/// non-empty), any saved dialogue, the current user prompt, and every tool call
+/// and result committed during this run in Go's committed order.
+///
+/// Defaults after `bearer` preserve legacy wave2 `--live` fixture callers.
+pub fn v03_live_run(
+    watcher: std.sys.SignalWatcher,
+    base_url: str,
+    model: str,
+    prompt: str,
+    max_turns: i64,
+    bearer: str = "",
+    system_prompt: str = "",
+    max_output_tokens: i64 = 0,
+    allow_read: bool = true,
+    trace: bool = true,
+    streaming: bool = false,
+    flags: AskFlags = AskFlags {},
+    timeout: u64 = 0,
+    session: AskSession = AskSession {},
+    images: [AskPng] = [],
+) -> u8
+needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Signals } {
+    let has_images = !images.is_empty()
+    let save_session = streaming && !session.db.is_empty()
+    let session_tools: Vec<str> = []
+    // Derive dispatch authority from the same immutable schema we advertise.
+    let skill_defs = skill_search_defs(flags.skill_run)
+    let skill_search_enabled = !skill_defs.is_empty()
+    let terminal = streaming && std.sys.Stdio.is_tty(1)
+    let rich = terminal && std.sys.Stdio.is_tty(0) && !ui_env_on("CI") && !flags.text && !flags.porcelain && !flags.json && (std.sys.Env.var("TERM") ?? "") != "dumb"
+    let out = AskOutput {
+        flags: flags.clone(), start: std.sys.Clock.now(), timeout: timeout,
+        rich: rich, color: rich && ui_color(),
+        interactive: rich, spinner: ui_spin_enabled(rich, flags.no_spinner),
+        png_reply_guard: has_images,
+    }
+    if flags.json {
+        if !ask_emit(ask_json_start(0, ask_stamp(), model, allow_read, flags.local_names, flags.code_enabled, skill_search_enabled)) { return 1 }
+        out.seq = 1
+    }
+    let limit = effective_max_turns(max_turns)
+    let resuming = !session.id.is_empty()
+    let builder = if resuming {
+        session_resume_builder(system_prompt, prompt, session.turns.view_of())
+    } else {
+        let fresh = v04_request_new_with_system(system_prompt, prompt)
+        if has_images { fresh.set_ask_images(images) }
+        move fresh
+    }
+    // The delegated Responses adapter caps its input at GPT_LIMIT (gpt.h),
+    // while the OpenAI-compatible transport accepts at most V03_BODY_LIMIT.
+    let request_cap: u64 = if streaming && base_url.starts_with("chatgpt:") { 8 * 1024 * 1024 } else { V03_BODY_LIMIT }
+    let options = V04RequestOptions {
+        model: model.clone(),
+        stream: streaming,
+        include_usage: if flags.json || (streaming && (flags.stats || save_session)) { .Some(true) } else { .None },
+        include_read_file_tool: allow_read,
+        max_output_tokens: max_output_tokens,
+    }
+    let output_limit_cap: u64 = if max_output_tokens > 0 { max_output_tokens.to_u64() } else { 0 }
+    let live_timeout_ns: u64 = 120_000_000_000
+    let invalid_turns: u64 = 0
+    for turn in 0..limit {
+        let body = builder.encode_request(options) catch {
+            std.json.Bad { .. } => return ask_fail(out, "cannot encode live request at turn $turn"),
+            B09ChatEncodeError.NoMessages => return ask_fail(out, "cannot encode live request at turn $turn"),
+            B09ChatEncodeError.ExpectedObject => return ask_fail(out, "cannot encode live request at turn $turn"),
+            B09ChatEncodeError.InvalidJSONFragment => return ask_fail(out, "cannot encode live request at turn $turn"),
+            B09ChatEncodeError.NonfiniteNumber => return ask_fail(out, "cannot encode live request at turn $turn"),
+            V04RequestError.InvalidMessagesJSON => return ask_fail(out, "cannot encode live request at turn $turn"),
+        }
+        if flags.code_enabled {
+            let merged = match code_tools(body) { .Ok(v) => v, .Err(e) => return ask_fail(out,e) }
+            body = move merged
+        }
+        if !flags.local_defs.is_empty() {
+            let merged = match mcp_body(body,flags.local_defs) { .Ok(v) => v, .Err(e) => return ask_fail(out,e) }
+            body = move merged
+            if turn > 0 {
+                let wire = match local_native("wire",body) { .Ok(v) => v, .Err(e) => return ask_fail(out,e) }
+                body = move wire
+            }
+        }
+        if !flags.mcp.is_empty() {
+            let merged = match mcp_body(body, flags.mcp) {
+                .Ok(v) => v,
+                .Err(msg) => return ask_fail(out,msg),
+            }
+            body = move merged
+        }
+        if skill_search_enabled {
+            let merged = match mcp_body(body, skill_defs) {
+                .Ok(v) => v,
+                .Err(msg) => return ask_fail(out, msg),
+            }
+            body = move merged
+        }
+        // Measure the final encoded body, including escaping and current tools.
+        if (resuming || has_images) && body.len() > request_cap {
+            return ask_fail(out, v03_http_error_text(V03HttpError.RequestTooLarge))
+        }
+        let live_turn = if streaming {
+            if ask_interruption(watcher, out) is .Some(error) { return ask_fail(out, error) }
+            out.turns = turn + 1
+            match ask_receive(watcher, mut out, base_url, body, turn) {
+                .Ok(value) => value,
+                .Err(message) => return ask_fail(out, if has_images { v03_image_receive_error(message) } else { message }),
+            }
+        } else {
+            let response = v03_post_json(base_url, body, bearer, live_timeout_ns) catch {
+                std.sys.IoError { .. } => return ask_fail(out, "live provider request failed: I/O error"),
+                V03HttpError.InvalidUrl => return ask_fail(out, "live provider request failed: ${v03_http_error_text(V03HttpError.InvalidUrl)}"),
+                V03HttpError.RequestTooLarge => return ask_fail(out, "live provider request failed: ${v03_http_error_text(V03HttpError.RequestTooLarge)}"),
+                V03HttpError.ResponseTooLarge => return ask_fail(out, "live provider request failed: ${v03_http_error_text(V03HttpError.ResponseTooLarge)}"),
+                V03HttpError.BadResponse => return ask_fail(out, "live provider request failed: ${v03_http_error_text(V03HttpError.BadResponse)}"),
+                V03HttpError.Timeout => return ask_fail(out, "live provider request failed: ${v03_http_error_text(V03HttpError.Timeout)}"),
+            }
+            if response.status != 200 {
+                return ask_fail(out, openai_status_error("OpenAI-compatible", response.status.to_i64(), response.content))
+            }
+            v03_decode_live_turn(response.content, turn) catch {
+                V03WireError.InvalidResponse { turn: bad_turn } => return ask_fail(out, "invalid live response at turn $bad_turn: expected an assistant choice"),
+                V03WireError.ProviderError { message } => return ask_fail(out, message.clone()),
+            }
+        }
+        let termination = ChatTermination.new()
+        termination.observe_finish(live_turn.finish_reason)
+        let visible = termination.observe_content(live_turn.content, live_turn.refusal)
+        // The compatible endpoint may return a single JSON reply rather than
+        // SSE. Check the merged final text before output or tool dispatch too.
+        if has_images && visible.contains(V03_PNG_HEADER) { return ask_fail(out, ASK_PNG_REPLY_ECHO) }
+        let text = if live_turn.reasoning.is_empty() || chat_has_visible_text(visible) { visible } else { "" }
+        let has_calls = !live_turn.tool_calls.is_empty()
+        if termination.output_limit_error("OpenAI-compatible", output_limit_cap, has_calls, chat_has_visible_text(text)) is .Some(message) {
+            return ask_fail(out, message)
+        }
+        if select_final_assistant_text(.Some(text.clone()), live_turn.tool_calls.len()) is .Some(final_text) {
+            if streaming {
+                let status = ask_end(mut out, final_text, turn + 1)
+                if status == 0 && save_session && !v12_is_blank(ask_clean(final_text)) {
+                    v03_save_session(session, model, final_text, session_tools.view_of(),
+                                     out.input, out.output, out.usage_measured)
+                }
+                return status
+            }
+            std.sys.Stdio.write_out("$final_text\n") catch { std.sys.IoError { .. } => return ask_fail(out, "cannot write final response") }
+            return 0
+        }
+        if !allow_read && flags.mcp.is_empty() && flags.local_names.is_empty() && !flags.code_enabled && !skill_search_enabled {
+            return ask_fail(out, "tools are disabled: provider requested tool execution (enable with --tools read_file)")
+        }
+        if streaming && out.written > 0 && !flags.json && !ask_emit("\n") { return 1 }
+        out.written = 0
+        out.previous.clear()
+        out.last_draw = 0
+        let call_state = B14ToolDeltaState.new()
+        call_state.add(live_turn.tool_calls.view_of())
+        call_state.validate() catch {
+            B14ToolDeltaError.MissingID { index } => return ask_fail(out, "OpenAI-compatible stream missing tool call id for tool call $index"),
+            B14ToolDeltaError.MissingName { index } => return ask_fail(out, "OpenAI-compatible stream missing tool name for tool call $index"),
+        }
+        let seen: Set<str> = Set.new()
+        let calls: Vec<B40ReplayToolCall> = []
+        let invalid: Vec<Option<B22InvalidToolArguments>> = []
+        let trace_arguments: Vec<str> = []
+        for call in call_state.replay_calls() {
+            if has_images {
+                if call.name.contains(V03_PNG_HEADER) || call.id.contains(V03_PNG_HEADER) {
+                    return ask_fail(out, V03_PNG_TOOL_ECHO)
+                }
+                let error = v03_png_tool_arguments(call.arguments) catch { _ => V03_PNG_TOOL_UNCHECKED }
+                if !error.is_empty() { return ask_fail(out, error) }
+            }
+            let id = b22_go_trim(call.id)
+            if seen.insert(id) {
+                let normalized = sanitize_tool_arguments(call.arguments)
+                calls.push(B40ReplayToolCall {
+                    id: call.id.clone(), kind: "function",
+                    function: B40ReplayFunction { name: call.name.clone(), arguments: b22_go_trim(normalized.arguments) },
+                })
+                trace_arguments.push(normalized.arguments)
+                invalid.push(normalized.invalid)
+            }
+        }
+        let assistant = B01AssistantMessage { content: text, tool_calls: calls, reasoning_content: live_turn.reasoning }
+        // Commit the assistant turn to the request history before executing
+        // its calls, exactly like Go's run loop / turn_completion.go.
+        let history_calls: Vec<B36HistoryCall> = []
+        for call in assistant.tool_calls {
+            history_calls.push(B36HistoryCall {
+                id: call.id.clone(),
+                name: call.function.name.clone(),
+                arguments: call.function.arguments.clone(),
+            })
+        }
+        builder.push_assistant(assistant.content.clone(), move history_calls, assistant.reasoning_content.clone())
+        if trace {
+            for i in 0..assistant.tool_calls.len() {
+                let call = assistant.tool_calls[i]
+                std.sys.Stdio.eprintln(std.json.encode(B01CallTrace {
+                    id: call.id.clone(), name: call.function.name.clone(), arguments: trace_arguments[i].clone(),
+                }))
+            }
+        }
+        let bad_calls: u64 = 0
+        let bad_name = ""
+        let bad_parse = ""
+        for i in 0..assistant.tool_calls.len() {
+            let call = assistant.tool_calls[i]
+            if ask_interruption(watcher, out) is .Some(error) { return ask_fail(out, error) }
+            let name = call.function.name
+            if flags.json {
+                if !ask_emit(ask_json_call(out.seq, ask_stamp(), call.id, name, call.function.arguments)) { return 1 }
+                out.seq += 1
+            }
+            out.calls += 1
+            let result = if invalid[i] is .Some(info) {
+                bad_calls += 1
+                bad_name = name.clone()
+                bad_parse = info.parse_error.clone()
+                b01_tool_error(format_invalid_tool_arguments_error(name, info, termination.reason()))
+            } else {
+                if name == "search_skills" {
+                    if !skill_search_enabled {
+                        b01_tool_error(unknown_tool_error(name))
+                    } else {
+                        if save_session { session_note_tool(mut session_tools, name) }
+                        match skill_search(flags.skill_run, call.function.arguments) {
+                            .Ok(text) => B01Output { text: text },
+                            .Err(error) => b01_tool_error(error),
+                        }
+                    }
+                } else if !flags.mcp.is_empty() && mcp_known(name) {
+                    if save_session { session_note_tool(mut session_tools, "mcp") }
+                    mcp_ask(watcher,name,call.function.arguments)
+                } else if local_contains(flags.local_names,name) {
+                    if save_session { session_note_tool(mut session_tools, name) }
+                    match local_ask(watcher,name,call.function.arguments,out) {
+                        .Ok(v) => v,
+                        .Err(e) => return ask_fail(out,e),
+                    }
+                } else if flags.code_enabled && local_script(name) {
+                    if ask_interruption(watcher, out) is .Some(error) { return ask_fail(out, error) }
+                    let budget_ms: u64 = 2250
+                    if out.timeout != 0 {
+                        let elapsed = std.sys.Clock.now() - out.start
+                        // Do not round up or enter native code with an exhausted budget.
+                        if elapsed >= out.timeout { return ask_fail(out, "ask timeout: deadline exceeded") }
+                        let remaining_ms = (out.timeout - elapsed) / 1_000_000
+                        if remaining_ms == 0 { return ask_fail(out, "ask timeout: deadline exceeded") }
+                        if remaining_ms < budget_ms { budget_ms = remaining_ms }
+                    }
+                    if save_session { session_note_tool(mut session_tools, name) }
+                    let read_mask: u64 = if streaming { flags.code_read } else { 0 }
+                    let receipt = code_native(name, call.function.arguments, read_mask, budget_ms)
+                    if ask_interruption(watcher, out) is .Some(error) { return ask_fail(out, error) }
+                    B01Output { text: receipt }
+                } else if allow_read && name == "read_file" {
+                    if save_session { session_note_tool(mut session_tools, "read_file") }
+                    b01_execute(name, call.function.arguments)
+                } else if allow_read || skill_search_enabled {
+                    b01_tool_error(unknown_tool_error(name))
+                } else { b01_tool_error("Tool is not enabled") }
+            }
+            if rich && !trace {
+                let status = ask_status(name, call.function.arguments, out.color, result.is_error)
+                if !status.is_empty() { std.sys.Stdio.eprintln(status) }
+            }
+            if trace {
+                let result_trace = B01ResultTrace { id: call.id.clone(), name: name.clone(), content: result.text.clone(), is_error: result.is_error }
+                std.sys.Stdio.eprintln(std.json.encode(result_trace))
+            }
+            if flags.json {
+                if !ask_emit(ask_json_result(out.seq, ask_stamp(), call.id, name, ask_json_tool_info(name, call.function.arguments), result.is_error)) { return 1 }
+                out.seq += 1
+            }
+            builder.push_tool_result(call.id.clone(), result.text.clone())
+        }
+        invalid_turns = invalid_tool_argument_turns(invalid_turns, assistant.tool_calls.len(), bad_calls)
+        if invalid_turns >= B22_MAX_INVALID_ARGUMENT_TURNS {
+            return ask_fail(out, invalid_tool_argument_loop_error(invalid_turns, bad_name, bad_parse))
+        }
+        if replay_turn_exit(turn, limit, has_calls) is .TurnLimit {
+            return ask_fail(out, max_turns_exceeded_error(limit))
+        }
+    }
+    ask_fail(out, max_turns_exceeded_error(limit))
+}
+
+priv fn v03_save_session(session: AskSession, model: str, answer: str, tools: [str],
+                         input_tokens: u64, output_tokens: u64, usage_measured: bool)
+needs { SessionNative, std.sys.Env, std.sys.Stdio } {
+    let path = match session_path(session.db) {
+        .Ok(value) => value,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("warning: session could not be saved")
+            return
+        },
+    }
+    if !session_save(path, session.id, "ask", session.provider, model, session.user, answer, tools,
+                     false, input_tokens, output_tokens, usage_measured).is_ok() {
+        std.sys.Stdio.eprintln("warning: session could not be saved")
+    }
+}
+
+priv fn v03_env_base_url() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BENCH_BASE_URL") is .Some(value) {
+        if !value.is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    if std.sys.Env.var("HARNESS_BASE_URL") is .Some(value) {
+        if !value.is_empty() {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn v03_live_fixture_main(path: str, base: str) -> u8
+needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Signals } {
+    let json = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return b01_fatal("cannot read fixture: $path"),
+        std.Malformed { .. } => return b01_fatal("fixture is not UTF-8: $path"),
+    }
+    let fixture = std.json.decode<V03LiveFixture>(json) catch {
+        std.json.Bad { at, expected, .. } => return b01_fatal("invalid fixture JSON at byte $at: expected $expected"),
+    }
+    let model = fixture.model.clone() ?? "fixture-model"
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return b01_fatal("cannot watch ask signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    v03_live_run(watcher, base, model, fixture.prompt, fixture.max_turns ?? 0, "")
+}
+
+priv fn v03_server_decimal(text: str) -> u64 fails { V03ServerError } {
+    if text.is_empty() {
+        fail .BadRequest
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 {
+            fail .BadRequest
+        }
+    }
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => fail .BadRequest,
+        std.Overflow { .. } => fail .BadRequest,
+    }
+}
+
+// Read one complete HTTP/1.1 request (headers + Content-Length body) from a
+// blocking client socket. Used only by the loopback simulated provider.
+priv fn v03_read_request(client: std.os.Fd) -> V03ServerRequest needs { std.sys.Net } fails { V03ServerError } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let header_end: u64 = 0
+    while header_end == 0 {
+        if rx.len() >= 65536 {
+            fail .TooLarge
+        }
+        let n = std.sys.Net.recv_upto(client, mut rx, 4096) catch { std.sys.IoError { .. } => fail .BadRequest }
+        if n == 0 {
+            fail .BadRequest
+        }
+        header_end = v03_header_end(rx.view_of())
+    }
+    if header_end > 65536 {
+        fail .TooLarge
+    }
+    let head_text = std.text.from_utf8_slice(rx.view_of()[0..header_end - 4]) catch {
+        std.Malformed { .. } => fail .BadRequest,
+    }
+    let lines = head_text.split("\r\n")
+    if lines.len() == 0 {
+        fail .BadRequest
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 {
+        fail .BadRequest
+    }
+    let method = parts[0].clone()
+    let path = parts[1].clone()
+    let content_length: u64 = 0
+    let saw_length = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let colon = line.find(":") catch { std.NotFound { .. } => fail .BadRequest }
+        if v03_header_name(line, colon, "content-length") {
+            if saw_length {
+                fail .BadRequest
+            }
+            saw_length = true
+            content_length = v03_server_decimal(line[colon + 1..line.len()].trim())?
+        } else if v03_header_name(line, colon, "transfer-encoding") {
+            fail .BadRequest
+        }
+    }
+    if !saw_length {
+        fail .BadRequest
+    }
+    if content_length > 1048576 {
+        fail .TooLarge
+    }
+    let total = header_end + content_length
+    while rx.len() < total {
+        let want = std.num.min(total - rx.len(), 4096)
+        let n = std.sys.Net.recv_upto(client, mut rx, want) catch { std.sys.IoError { .. } => fail .BadRequest }
+        if n == 0 {
+            fail .BadRequest
+        }
+    }
+    let body = std.text.from_utf8_slice(rx.view_of()[header_end..total]) catch {
+        std.Malformed { .. } => fail .BadRequest,
+    }
+    V03ServerRequest { method: method, path: path, body: body }
+}
+
+priv fn v03_send_http(client: std.os.Fd, status_line: str, content_type: str, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = "HTTP/1.1 $status_line\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let bytes = std.bytes.of_str(out)
+    std.sys.Net.send(client, bytes.view_of())?
+}
+
+// Serve one connection. Returns true when the fixture response was logged and
+// sent; wrong method/path/bad framing get a 4xx and leave the turn unconsumed.
+priv fn v03_serve_one(move client: std.os.Fd, response_wire: str, request_index: u64) -> bool
+needs { std.sys.Net, std.sys.Stdio } {
+    defer std.sys.Net.close_quiet(move client)
+    let parsed = v03_read_request(client) catch {
+        V03ServerError.BadRequest => {
+            let _ = try v03_send_http(client, "400 Bad Request", "application/json", "{\"error\":\"bad request\"}")
+            return false
+        },
+        V03ServerError.TooLarge => {
+            let _ = try v03_send_http(client, "413 Payload Too Large", "application/json", "{\"error\":\"too large\"}")
+            return false
+        },
+    }
+    if parsed.method != "POST" {
+        let _ = try v03_send_http(client, "405 Method Not Allowed", "application/json", "{\"error\":\"method not allowed\"}")
+        return false
+    }
+    if !parsed.path.ends_with("/chat/completions") {
+        let _ = try v03_send_http(client, "404 Not Found", "application/json", "{\"error\":\"not found\"}")
+        return false
+    }
+    // One request body per stderr line, parseable as JSONL by verifiers.
+    std.sys.Stdio.eprintln(parsed.body)
+    let _ = request_index
+    let _ = try v03_send_http(client, "200 OK", "application/json", response_wire)
+    true
+}
+
+/// Loopback simulated provider: serves fixture.responses in order as plain
+/// JSON Chat Completions responses on 127.0.0.1:<ephemeral>/v1/chat/completions.
+priv fn v03_serve_main(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net } {
+    let json = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return b01_fatal("cannot read fixture: $path"),
+        std.Malformed { .. } => return b01_fatal("fixture is not UTF-8: $path"),
+    }
+    let fixture = std.json.decode<V03ServeFixture>(json) catch {
+        std.json.Bad { at, expected, .. } => return b01_fatal("invalid fixture JSON at byte $at: expected $expected"),
+    }
+    let responses = fixture.responses
+    if responses.is_empty() {
+        return b01_fatal("simulated provider fixture has no responses")
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
+        std.sys.IoError { .. } => return b01_fatal("simulated provider: cannot listen on 127.0.0.1"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => return b01_fatal("simulated provider: cannot read listening port"),
+    }
+    let banner = "LISTENING http://127.0.0.1:${port.to_u64()}/v1\n"
+    std.sys.Stdio.write_out(banner) catch { std.sys.IoError { .. } => return b01_fatal("simulated provider: cannot write banner") }
+    for turn in 0..responses.len() {
+        let wire = responses[turn].encode()
+        loop {
+            let client = std.sys.Net.accept(listener) catch {
+                std.sys.IoError { .. } => return b01_fatal("simulated provider: accept failed"),
+            }
+            if v03_serve_one(move client, wire, turn) {
+                break
+            }
+        }
+    }
+    0
+}
+

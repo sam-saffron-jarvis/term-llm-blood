@@ -1,0 +1,339 @@
+#include "session_db.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define SESSION_TIMESTAMP "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+#define SESSION_ID "strftime('%Y%m%d-%H%M%S','now') || '-' || lower(hex(randomblob(8)))"
+#define SESSION_MAX_TRANSCRIPT (16 * 1024)
+#define SESSION_MAX_METADATA 256
+#define SESSION_MAX_TOOLS 64
+#define SESSION_MAX_TOOL_NAME 64
+
+static const char *save_string(json_t *value, size_t cap) {
+    if (!json_is_string(value)) return NULL;
+    size_t len = json_string_length(value);
+    const char *text = json_string_value(value);
+    if (len > cap || memchr(text, '\0', len)) return NULL;
+    return text;
+}
+
+static bool single_line(const char *text) {
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        if (*p < 0x20 || *p == 0x7f) return false;
+    }
+    return true;
+}
+
+static bool save_id_valid(const char *id) {
+    if (!*id) return true;
+    if (strlen(id) != 32) return false;
+    for (size_t i = 0; i < 32; ++i) {
+        char c = id[i];
+        if (i == 8 || i == 15) {
+            if (c != '-') return false;
+        } else if (!(c >= '0' && c <= '9') && !(i >= 16 && c >= 'a' && c <= 'f')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool save_tools_valid(json_t *tools) {
+    if (!json_is_array(tools) || json_array_size(tools) > SESSION_MAX_TOOLS) return false;
+    size_t index;
+    json_t *value;
+    json_array_foreach(tools, index, value) {
+        const char *name = save_string(value, SESSION_MAX_TOOL_NAME);
+        if (!name || !*name) return false;
+        for (const char *p = name; *p; ++p) {
+            char c = *p;
+            if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+                !(c >= '0' && c <= '9') && c != '_') return false;
+        }
+    }
+    return true;
+}
+
+// Both branches reserve or select a number inside the broker's transaction.
+// UPDATE uses the full ID and never falls back to INSERT, even on a miss.
+static json_t *save_session_row(sqlite3 *db, const char *id, const char *mode,
+                                const char *provider, const char *model, bool update_provider,
+                                sqlite3_int64 *number, const char **err) {
+    static const char create_sql[] =
+        "INSERT INTO blood_sessions(number,id,mode,provider,model,created_at,updated_at) "
+        "SELECT n+1," SESSION_ID ",?1,?3,?2," SESSION_TIMESTAMP "," SESSION_TIMESTAMP " "
+        "FROM (SELECT COALESCE(MAX(number),0) AS n FROM blood_sessions) "
+        "WHERE n BETWEEN 0 AND 9223372036854775806 RETURNING number,id";
+    static const char append_sql[] =
+        "UPDATE blood_sessions SET model=?2,provider=coalesce(?3,provider),updated_at=" SESSION_TIMESTAMP " "
+        "WHERE id=?1 AND number>0 RETURNING number,id";
+    bool create = !*id;
+    const char *create_stmt = create_sql;
+    if(sqlite3_table_column_metadata(db,"temp","blood_sessions","number",NULL,NULL,NULL,NULL,NULL)==SQLITE_OK)
+        create_stmt="INSERT INTO blood_sessions(number,id,mode,provider,model,created_at,updated_at) "
+            "SELECT n+1," SESSION_ID ",?1,?3,?2," SESSION_TIMESTAMP "," SESSION_TIMESTAMP " FROM (SELECT coalesce(max(number),0) AS n FROM main.sessions) WHERE n BETWEEN 0 AND 9223372036854775806 RETURNING number,id";
+    sqlite3_stmt *stmt = NULL;
+    json_t *reply = NULL;
+    if (sqlite3_prepare_v2(db, create ? create_stmt : append_sql, -1, &stmt, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 1, create ? mode : id, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 2, model, -1, SQLITE_STATIC) != SQLITE_OK ||
+        (create || update_provider ? sqlite3_bind_text(stmt, 3, provider, -1, SQLITE_STATIC)
+                                  : sqlite3_bind_null(stmt, 3)) != SQLITE_OK) goto done;
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        if (!create && rc == SQLITE_DONE) *err = SESSION_ERR_NOT_FOUND;
+        goto done;
+    }
+    *number = sqlite3_column_int64(stmt, 0);
+    const unsigned char *saved_id = sqlite3_column_text(stmt, 1);
+    if (*number <= 0 || !saved_id) goto done;
+    reply = json_pack("{s:I,s:s}", "number", (json_int_t)*number, "id", (const char *)saved_id);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+        json_decref(reply);
+        reply = NULL;
+    }
+ done:
+    if (sqlite3_finalize(stmt) != SQLITE_OK) {
+        json_decref(reply);
+        reply = NULL;
+    }
+    return reply;
+}
+
+static bool save_turn_row(sqlite3 *db, sqlite3_int64 number, const char *model,
+                          const char *user, const char *answer, const char *tools_json,
+                          sqlite3_int64 input_tokens, sqlite3_int64 output_tokens, bool usage_measured) {
+    static const char sql[] =
+        "INSERT INTO blood_turns(session_number,seq,model,user_text,assistant_text,tools_json) "
+        "SELECT ?1,n+1,?2,?3,?4,?5 FROM (SELECT COALESCE(MAX(seq),0) AS n "
+        "FROM blood_turns WHERE session_number=?1) WHERE n BETWEEN 0 AND 9223372036854775806";
+    static const char projected_sql[] =
+        "INSERT INTO temp.blood_turns(session_number,seq,model,user_text,assistant_text,tools_json,"
+        "input_tokens,output_tokens,usage_measured) SELECT ?1,n+1,?2,?3,?4,?5,?6,?7,?8 "
+        "FROM (SELECT COALESCE(MAX(seq),0) AS n FROM temp.blood_turns WHERE session_number=?1) "
+        "WHERE n BETWEEN 0 AND 9223372036854775806";
+    bool projected = sqlite3_table_column_metadata(db, "temp", "blood_sessions", "number",
+                                                   NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, projected ? projected_sql : sql, -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 1, number) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 2, model, -1, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 3, user, -1, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 4, answer, -1, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 5, tools_json, -1, SQLITE_STATIC) == SQLITE_OK &&
+              (!projected || (sqlite3_bind_int64(stmt, 6, input_tokens) == SQLITE_OK &&
+                              sqlite3_bind_int64(stmt, 7, output_tokens) == SQLITE_OK &&
+                              sqlite3_bind_int(stmt, 8, usage_measured) == SQLITE_OK)) &&
+              sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1;
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
+}
+
+json_t *session_write(sqlite3 *db, json_t *in, const char **err) {
+    *err = "invalid session save";
+    if (!json_is_object(in) || json_object_size(in) != 11) return NULL;
+    const char *id = save_string(json_object_get(in, "id"), 32);
+    const char *mode = save_string(json_object_get(in, "mode"), 4);
+    const char *provider = save_string(json_object_get(in, "provider"), SESSION_MAX_METADATA);
+    const char *model = save_string(json_object_get(in, "model"), SESSION_MAX_METADATA);
+    const char *user = save_string(json_object_get(in, "user_text"), SESSION_MAX_TRANSCRIPT);
+    const char *answer = save_string(json_object_get(in, "assistant_text"), SESSION_MAX_TRANSCRIPT);
+    json_t *tools = json_object_get(in, "tools");
+    json_t *update_provider = json_object_get(in, "update_provider");
+    json_t *input = json_object_get(in, "input_tokens");
+    json_t *output = json_object_get(in, "output_tokens");
+    json_t *measured = json_object_get(in, "usage_measured");
+    if (!json_is_integer(input) || !json_is_integer(output) || !json_is_boolean(measured)) return NULL;
+    sqlite3_int64 input_tokens = json_integer_value(input);
+    sqlite3_int64 output_tokens = json_integer_value(output);
+    bool usage_measured = json_is_true(measured);
+    if (input_tokens < 0 || output_tokens < 0 ||
+        (!usage_measured && (input_tokens != 0 || output_tokens != 0))) return NULL;
+    if (!id || !save_id_valid(id) || !mode || (strcmp(mode, "ask") && strcmp(mode, "chat")) ||
+        !provider || !*provider || !single_line(provider) || !model || !single_line(model) ||
+        !user || !answer || !*answer || !save_tools_valid(tools) || !json_is_boolean(update_provider) ||
+        (json_is_true(update_provider) && (!*id || strcmp(mode, "chat")))) return NULL;
+
+    *err = "cannot save session";
+    if (sqlite3_get_autocommit(db)) return NULL;
+    char *tools_json = json_dumps(tools, JSON_COMPACT);
+    if (!tools_json) return NULL;
+    sqlite3_int64 number = 0;
+    json_t *reply = save_session_row(db, id, mode, provider, model, json_is_true(update_provider), &number, err);
+    if (reply && !save_turn_row(db, number, model, user, answer, tools_json,
+                                input_tokens, output_tokens, usage_measured)) {
+        json_decref(reply);
+        reply = NULL;
+    }
+    free(tools_json);
+    if (reply) *err = NULL;
+    return reply;
+}
+
+static bool branch_metadata(sqlite3_stmt *stmt, int column, char *out) {
+    if (sqlite3_column_type(stmt, column) != SQLITE_TEXT) return false;
+    const char *text = (const char *)sqlite3_column_text(stmt, column);
+    if (!text) return false;
+    size_t len = (size_t)sqlite3_column_bytes(stmt, column);
+    if (len > SESSION_MAX_METADATA || memchr(text, '\0', len) || !single_line(text)) return false;
+    memcpy(out, text, len + 1);
+    return true;
+}
+
+static bool branch_copy_prefix(sqlite3 *db, sqlite3_int64 source, sqlite3_int64 child,
+                               sqlite3_int64 through) {
+    static const char sql[] =
+        "INSERT INTO blood_turns(session_number,seq,model,user_text,assistant_text,tools_json) "
+        "SELECT ?1,seq,model,user_text,assistant_text,tools_json FROM blood_turns "
+        "WHERE session_number=?2 AND seq BETWEEN 1 AND ?3";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 1, child) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 2, source) == SQLITE_OK &&
+              sqlite3_bind_int64(stmt, 3, through) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes64(db) == through;
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
+}
+
+json_t *session_branch_write(sqlite3 *db, json_t *in, const char **err) {
+    *err = "invalid session branch";
+    if (!json_is_object(in) || json_object_size(in) != 2) return NULL;
+    const char *id = save_string(json_object_get(in, "source_id"), 32);
+    json_t *anchor = json_object_get(in, "through");
+    if (!id || !*id || !save_id_valid(id) || !json_is_integer(anchor)) return NULL;
+    sqlite3_int64 through = json_integer_value(anchor);
+    if (through < 1) return NULL;
+
+    *err = "cannot branch session";
+    if (sqlite3_get_autocommit(db)) return NULL;
+    // The unique (session_number, seq) key makes this an exact contiguous prefix
+    // once all sequences in the range are integers and the count equals through.
+    static const char sql[] =
+        "SELECT s.number,s.provider,t.model FROM blood_sessions s "
+        "JOIN blood_turns t ON t.session_number=s.number AND t.seq=?2 "
+        "WHERE s.id=?1 AND s.number>0 AND (SELECT count(*)=?2 "
+        "AND count(CASE WHEN typeof(seq)<>'integer' THEN 1 END)=0 FROM blood_turns "
+        "WHERE session_number=s.number AND seq BETWEEN 1 AND ?2)";
+    sqlite3_stmt *stmt = NULL;
+    sqlite3_int64 source = 0, child = 0;
+    char provider[SESSION_MAX_METADATA + 1], model[SESSION_MAX_METADATA + 1];
+    bool found = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt, 2, through) != SQLITE_OK) goto done;
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        if (rc == SQLITE_DONE) *err = SESSION_ERR_NOT_FOUND;
+        goto done;
+    }
+    source = sqlite3_column_int64(stmt, 0);
+    found = branch_metadata(stmt, 1, provider) && *provider && branch_metadata(stmt, 2, model) &&
+            sqlite3_step(stmt) == SQLITE_DONE;
+ done:
+    if (sqlite3_finalize(stmt) != SQLITE_OK || !found) return NULL;
+    json_t *reply = save_session_row(db, "", "chat", provider, model, false, &child, err);
+    if (reply && !branch_copy_prefix(db, source, child, through)) {
+        json_decref(reply);
+        return NULL;
+    }
+    if (reply) *err = NULL;
+    return reply;
+}
+
+bool session_name_valid(const char *name, size_t n) {
+    if (!name || !n || n > SESSION_MAX_NAME) return false;
+    for (size_t i = 0; i < n;) {
+        uint32_t c = (unsigned char)name[i++];
+        if (c >= 0x80) {
+            size_t rest;
+            uint32_t min;
+            if (c >= 0xc2 && c <= 0xdf) {
+                rest = 1;
+                min = 0x80;
+                c &= 0x1f;
+            } else if (c >= 0xe0 && c <= 0xef) {
+                rest = 2;
+                min = 0x800;
+                c &= 0xf;
+            } else if (c >= 0xf0 && c <= 0xf4) {
+                rest = 3;
+                min = 0x10000;
+                c &= 0x7;
+            } else {
+                return false;
+            }
+            if (rest > n - i) return false;
+            for (size_t j = 0; j < rest; ++j) {
+                unsigned char next = (unsigned char)name[i++];
+                if ((next & 0xc0) != 0x80) return false;
+                c = (c << 6) | (next & 0x3f);
+            }
+            if (c < min || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) return false;
+        }
+        // Match the chat editor's control and hidden-character filter.
+        if (c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x61c ||
+            c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) || c == 0xfeff) return false;
+    }
+    return true;
+}
+
+static sqlite3_int64 rename_touch_session(sqlite3 *db, const char *id, const char **err) {
+    static const char sql[] =
+        "UPDATE blood_sessions SET updated_at=" SESSION_TIMESTAMP " "
+        "WHERE id=?1 AND number>0 RETURNING number";
+    sqlite3_stmt *stmt = NULL;
+    sqlite3_int64 number = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK) {
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE) {
+            *err = SESSION_ERR_NOT_FOUND;
+        } else if (rc == SQLITE_ROW) {
+            number = sqlite3_column_int64(stmt, 0);
+            if (sqlite3_step(stmt) != SQLITE_DONE) number = 0;
+        }
+    }
+    if (sqlite3_finalize(stmt) != SQLITE_OK) {
+        *err = SESSION_ERR_UNAVAILABLE;
+        return 0;
+    }
+    return number;
+}
+
+json_t *session_rename_write(sqlite3 *db, json_t *in, const char **err) {
+    *err = SESSION_ERR_UNAVAILABLE;
+    if (sqlite3_get_autocommit(db) || !json_is_object(in) || json_object_size(in) != 2)
+        return NULL;
+    const char *id = save_string(json_object_get(in, "id"), 32);
+    json_t *value = json_object_get(in, "name");
+    const char *name = save_string(value, SESSION_MAX_NAME);
+    size_t len = json_string_length(value);
+    if (!id || !*id || !save_id_valid(id) || !name || (len && !session_name_valid(name, len)))
+        return NULL;
+
+    sqlite3_int64 number = rename_touch_session(db, id, err);
+    if (number <= 0) return NULL;
+    static const char sql[] =
+        "INSERT INTO blood_session_names(number,name) VALUES "
+        "(?1,CASE WHEN ?2='' THEN 'session-' || strftime('%s','now') ELSE ?2 END) "
+        "ON CONFLICT(number) DO UPDATE SET name=excluded.name RETURNING name";
+    sqlite3_stmt *stmt = NULL;
+    json_t *reply = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_int64(stmt, 1, number) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, name, (int)len, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_TEXT) {
+        const char *stored = (const char *)sqlite3_column_text(stmt, 0);
+        size_t stored_len = (size_t)sqlite3_column_bytes(stmt, 0);
+        if (session_name_valid(stored, stored_len)) reply = json_pack("{s:s}", "name", stored);
+        ok = sqlite3_step(stmt) == SQLITE_DONE;
+    }
+    if (sqlite3_finalize(stmt) != SQLITE_OK || !ok) {
+        json_decref(reply);
+        return NULL;
+    }
+    if (reply) *err = NULL;
+    return reply;
+}

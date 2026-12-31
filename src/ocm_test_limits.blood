@@ -1,0 +1,57 @@
+namespace harness
+
+priv fn ocm_limits_body(model: str, options: str) -> str {
+    let body = "{\"model\":${std.json.encode(model)},\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":false"
+    body.push(options)
+    body.push("}")
+    body
+}
+
+test "ocm_wire clamps max_tokens to the model limit and rejects zero" {
+    let .Some(target) = oc_resolve("minimax-m3", "messages") else { assert false; return }
+    let .Ok(wire) = ocm_wire(ocm_limits_body("minimax-m3", ",\"max_tokens\":200000"), target.clone()) else { assert false; return }
+    let out = std.json.Cursor.new(wire)
+    assert out.field("model")?.as_str()? == "minimax-m3"
+    assert out.field("stream")?.as_bool()?
+    assert std.text.from_utf8_slice(out.field("max_tokens")?.raw()?)? == "131072"
+    assert ocm_wire(ocm_limits_body("minimax-m3", ",\"max_tokens\":0"), target).is_err()
+}
+
+test "ocm_wire bounds Qwen thinking below an explicit tiny max_tokens" {
+    let .Some(target) = oc_resolve("qwen3.7-plus", "messages") else { assert false; return }
+    for maximum in ["2", "1"] {
+        let body = ocm_limits_body("qwen3.7-plus", ",\"max_tokens\":${maximum},\"reasoning_effort\":\"max\"")
+        let .Ok(wire) = ocm_wire(body, target.clone()) else { assert false; return }
+        let out = std.json.Cursor.new(wire)
+        assert std.text.from_utf8_slice(out.field("max_tokens")?.raw()?)? == maximum
+        assert out.get_field("output_config")?.is_none()
+        if maximum == "2" {
+            let thinking = out.field("thinking")?
+            assert thinking.field("type")?.as_str()? == "enabled"
+            assert std.text.from_utf8_slice(thinking.field("budget_tokens")?.raw()?)? == "1"
+        } else {
+            assert out.get_field("thinking")?.is_none()
+        }
+    }
+}
+
+test "ocm_wire defaults Haiku to 128000 max_tokens with adaptive thinking" {
+    let .Some(target) = oc_resolve("claude-haiku-5-5", "messages") else { assert false; return }
+    let .Ok(wire) = ocm_wire(ocm_limits_body("claude-haiku-5-5", ""), target) else { assert false; return }
+    let out = std.json.Cursor.new(wire)
+    assert std.text.from_utf8_slice(out.field("max_tokens")?.raw()?)? == "128000"
+    assert out.field("thinking")?.field("type")?.as_str()? == "adaptive"
+    assert out.get_field("output_config")?.is_none()
+}
+
+test "ocm_wire gives explicit effort precedence over the model suffix" {
+    let .Some(target) = oc_resolve("qwen4-max-high", "messages") else { assert false; return }
+    let body = ocm_limits_body("qwen4-max-high", ",\"reasoning_effort\":\"low\"")
+    let .Ok(wire) = ocm_wire(body, target) else { assert false; return }
+    let out = std.json.Cursor.new(wire)
+    assert out.field("model")?.as_str()? == "qwen4-max"
+    assert std.text.from_utf8_slice(out.field("max_tokens")?.raw()?)? == "32000"
+    assert out.field("output_config")?.field("effort")?.as_str()? == "low"
+    assert out.get_field("reasoning_effort")?.is_none()
+    assert out.get_field("thinking")?.is_none()
+}

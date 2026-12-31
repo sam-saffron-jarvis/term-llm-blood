@@ -1,0 +1,349 @@
+namespace harness
+
+@derive(std.Eq)
+pub enum MdLexLuaState { Base, FuncName, Label, Goto, Single, Double }
+
+// Keep Chroma token boundaries even when several token kinds use the same color.
+@derive(std.Eq)
+pub enum MdLexLuaKind {
+    Error, Space, Shebang, Comment, LongComment, LongString, Single, Double, Escape,
+    Hex, Float, Integer, Punctuation, Operator, WordOperator, Reserved, Declaration,
+    Constant, Name, Class, Function, Label,
+}
+
+pub fn md_lex_lua_role(kind: MdLexLuaKind) -> str {
+    match kind {
+        .Error => "red",
+        .Shebang | .Comment | .LongComment => "gray",
+        .LongString | .Single | .Double => "yellow",
+        .Escape | .Hex | .Float | .Integer => "purple",
+        .Operator | .WordOperator => "pink",
+        .Reserved | .Declaration | .Constant => "blue",
+        .Class | .Function => "green",
+        _ => "white",
+    }
+}
+
+pub fn md_lex_lua_name_start(ch: u8) -> bool {
+    ch == '_' || std.text.is_ascii_alpha(ch)
+}
+
+pub fn md_lex_lua_digit(line: str, at: u64) -> bool {
+    if at >= line.len() { return false }
+    let ch = line.byte(at)
+    if ch < 128 { return std.text.is_ascii_digit(ch) }
+    // Chroma's \d matches Unicode decimal digits, including in exponents and escapes.
+    let c = std.text.scalar_at(line, at)
+    if (c >= 0x116d0 && c <= 0x116e3) || (c >= 0x1d7ce && c <= 0x1d7ff) { return true }
+    if c < 0x660 { return false }
+    let starts: [u32; 69] = [
+        0x660u32, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66,
+        0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20,
+        0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+        0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0,
+        0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x10d40, 0x11066,
+        0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0,
+        0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50, 0x11d50, 0x11da0,
+        0x11de0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0,
+        0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0,
+    ]
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let first = starts[mid]
+        if c < first { hi = mid }
+        else if c > first + 9 { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+pub fn md_lex_lua_word(line: str, at: u64) -> bool {
+    let ch = line.byte(at)
+    if ch < 128 { return md_lex_lua_name_start(ch) || std.text.is_ascii_digit(ch) }
+    let c = std.text.scalar_at(line, at)
+    std.text.is_alphabetic(std.text.decode_char(line, at).c) || md_lex_lua_digit(line, at) ||
+        (c >= 0x300 && c <= 0x36f) || c == 0x200c || c == 0x200d ||
+        (c >= 0x203f && c <= 0x2040) || c == 0x2054 || (c >= 0xfe33 && c <= 0xfe34) ||
+        (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f
+}
+
+pub fn md_lex_lua_word_end(line: str, at: u64) -> u64 {
+    let next = at
+    while next < line.len() && md_lex_lua_word(line, next) {
+        next += std.text.scalar_len(line.byte(next))
+    }
+    next
+}
+
+pub fn md_lex_lua_space_end(line: str, at: u64) -> u64 {
+    let next = at
+    while next < line.len() {
+        let scalar = std.text.decode_char(line, next)
+        if !std.text.is_whitespace(scalar.c) { break }
+        next += scalar.len
+    }
+    next
+}
+
+// Index the nearest subsequent ]=...=] for each opening [=...=[. A reverse
+// pass avoids rescanning malformed lines full of unmatched long-bracket openers.
+pub fn md_lex_lua_long_ends(line: str) -> Map<u64, u64> {
+    let ends = Map.new<u64, u64>()
+    if !line.contains("[[") && !line.contains("[=") { return ends }
+    let closes = Map.new<u64, u64>()
+    let right = line.len()
+    let equals: u64 = 0
+    let at = line.len()
+    while at > 0 {
+        at = line.char_start_before(at)
+        let ch = line.byte(at)
+        if ch == '=' {
+            equals += 1
+            continue
+        }
+        if (ch == '[' || ch == ']') && right < line.len() && line.byte(right) == ch {
+            if ch == ']' {
+                closes.insert(equals, right + 1)
+            } else {
+                // `right` is the end of the opener: its closer must begin after it.
+                match closes.lookup(equals) {
+                    .Some(end) => ends.insert(at, end),
+                    .None => {},
+                }
+            }
+        }
+        right = at
+        equals = 0
+    }
+    ends
+}
+
+pub fn md_lex_lua_long_end(ends: Map<u64, u64>, at: u64) -> u64 {
+    match ends.lookup(at) { .Some(end) => end, .None => at }
+}
+
+pub fn md_lex_lua_digits(line: str, start: u64, hex: bool) -> u64 {
+    let at = start
+    while at < line.len() && (md_lex_lua_digit(line, at) ||
+        (hex && std.text.is_ascii_hexdigit(line.byte(at)))) {
+        at += std.text.scalar_len(line.byte(at))
+    }
+    at
+}
+
+pub fn md_lex_lua_exponent(line: str, at: u64, marker: u8) -> u64 {
+    if at >= line.len() || std.text.ascii_lower(line.byte(at)) != marker { return at }
+    let start = at + 1
+    if start < line.len() && (line.byte(start) == '+' || line.byte(start) == '-') { start += 1 }
+    let end = md_lex_lua_digits(line, start, false)
+    if end > start { end } else { at }
+}
+
+pub fn md_lex_lua_number(line: str, at: u64) -> (u64, MdLexLuaKind) {
+    if line.matches_at(at, "0x") || line.matches_at(at, "0X") {
+        let end = md_lex_lua_digits(line, at + 2, true)
+        if end < line.len() && line.byte(end) == '.' { end = md_lex_lua_digits(line, end + 1, true) }
+        return (md_lex_lua_exponent(line, end, 'p'), .Hex)
+    }
+    let end = md_lex_lua_digits(line, at, false)
+    if end < line.len() && line.byte(end) == '.' {
+        let fraction = md_lex_lua_digits(line, end + 1, false)
+        if at < end || fraction > end + 1 { return (md_lex_lua_exponent(line, fraction, 'e'), .Float) }
+    }
+    if end == at { return (at, .Error) }
+    let exponent = md_lex_lua_exponent(line, end, 'e')
+    if exponent > end { (exponent, .Float) } else { (end, .Integer) }
+}
+
+pub fn md_lex_lua_escape_end(line: str, at: u64) -> u64 {
+    let start = at + 1
+    if start == line.len() { return start }
+    let ch = line.byte(start)
+    if ch == 'a' || ch == 'b' || ch == 'f' || ch == 'n' || ch == 'r' || ch == 't' ||
+        ch == 'v' || ch == '\\' || ch == '\'' || ch == '"' { return start + 1 }
+    if ch == 'z' { return md_lex_lua_space_end(line, start + 1) }
+    if ch == 'x' && start + 2 < line.len() && std.text.is_ascii_hexdigit(line.byte(start + 1)) &&
+        std.text.is_ascii_hexdigit(line.byte(start + 2)) { return start + 3 }
+    if line.matches_at(start, "u{") {
+        let end = start + 2
+        while end < line.len() && std.text.is_ascii_hexdigit(line.byte(end)) { end += 1 }
+        if end > start + 2 && end < line.len() && line.byte(end) == '}' { return end + 1 }
+    }
+    let end = start
+    let count: u64 = 0
+    while count < 3 && md_lex_lua_digit(line, end) {
+        end += std.text.scalar_len(line.byte(end))
+        count += 1
+    }
+    end
+}
+
+pub fn md_lex_lua_operator(ch: u8) -> bool {
+    ch == '=' || ch == '<' || ch == '>' || ch == '|' || ch == '~' || ch == '&' ||
+        ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' || ch == '#' || ch == '^'
+}
+
+pub fn md_lex_lua_keyword(word: str) -> MdLexLuaKind {
+    match word {
+        "and" | "or" | "not" => .WordOperator,
+        "break" | "do" | "else" | "elseif" | "end" | "for" | "if" | "in" | "repeat" |
+        "return" | "then" | "until" | "while" | "goto" | "function" => .Reserved,
+        "local" => .Declaration,
+        "true" | "false" | "nil" => .Constant,
+        _ => .Name,
+    }
+}
+
+/// Highlight one sanitized physical Lua source line without losing source bytes.
+pub fn md_lex_lua(line: str) -> Vec<InfoSpan> {
+    let out: Vec<InfoSpan> = []
+    if line.starts_with("#!") { return [InfoSpan { text: line.clone(), role: md_lex_lua_role(.Shebang) }] }
+    let ends = md_lex_lua_long_ends(line)
+    let at: u64 = 0
+    let state: MdLexLuaState = .Base
+    let previous: MdLexLuaKind = .Error
+    let start: u64 = 0
+    while at < line.len() {
+        let ch = line.byte(at)
+        let next = at + std.text.scalar_len(ch)
+        let kind: MdLexLuaKind = .Error
+        if state == .Single || state == .Double {
+            kind = if state == .Single { .Single } else { .Double }
+            if ch == '\\' {
+                next = md_lex_lua_escape_end(line, at)
+                kind = if next > at + 1 { .Escape } else { .Error }
+            } else if (state == .Single && ch == '\'') || (state == .Double && ch == '"') {
+                state = .Base
+            }
+        } else if line.matches_at(at, "--") {
+            let end = md_lex_lua_long_end(ends, at + 2)
+            kind = if end > at + 2 { .LongComment } else { .Comment }
+            next = if end > at + 2 { end } else { line.len() }
+        } else if std.text.is_whitespace(std.text.decode_char(line, at).c) {
+            kind = .Space
+            next = md_lex_lua_space_end(line, at)
+        } else if state != .Base {
+            if state == .Label && line.matches_at(at, "::") {
+                kind = .Punctuation
+                next = at + 2
+                state = .Base
+            } else if state == .FuncName && (ch == '.' || ch == ':' || ch == '(') {
+                kind = .Punctuation
+                if ch == '(' { state = .Base }
+            } else if md_lex_lua_word(line, at) && !md_lex_lua_digit(line, at) {
+                next = md_lex_lua_word_end(line, at)
+                if state == .FuncName {
+                    let after = md_lex_lua_space_end(line, next)
+                    if after < line.len() && (line.byte(after) == '.' || line.byte(after) == ':') {
+                        kind = .Class
+                    } else {
+                        kind = .Function
+                        state = .Base
+                    }
+                } else {
+                    kind = .Label
+                    if state == .Goto { state = .Base }
+                }
+            }
+        } else if ch == '\'' || ch == '"' {
+            state = if ch == '\'' { .Single } else { .Double }
+            kind = if ch == '\'' { .Single } else { .Double }
+        } else if ch == '[' && md_lex_lua_long_end(ends, at) > at {
+            kind = .LongString
+            next = md_lex_lua_long_end(ends, at)
+        } else if md_lex_lua_name_start(ch) {
+            next = md_lex_lua_word_end(line, next)
+            let word = line[at..next].clone()
+            kind = md_lex_lua_keyword(word)
+            if word == "function" { state = .FuncName }
+            if word == "goto" { state = .Goto }
+            if kind == .Name && next + 1 < line.len() && line.byte(next) == '.' &&
+                md_lex_lua_name_start(line.byte(next + 1)) {
+                next = md_lex_lua_word_end(line, next + 2)
+            }
+        } else {
+            let (end, number) = md_lex_lua_number(line, at)
+            if end > at {
+                kind = number
+                next = end
+            } else if line.matches_at(at, "::") {
+                kind = .Punctuation
+                next = at + 2
+                state = .Label
+            } else if line.matches_at(at, "...") {
+                kind = .Punctuation
+                next = at + 3
+            } else if line.matches_at(at, "..") {
+                kind = .Operator
+                next = at + 2
+            } else if md_lex_lua_operator(ch) {
+                kind = .Operator
+                while next < line.len() && md_lex_lua_operator(line.byte(next)) { next += 1 }
+            } else if ch == '[' || ch == ']' || ch == '{' || ch == '}' || ch == '(' || ch == ')' ||
+                ch == '.' || ch == ',' || ch == ':' || ch == ';' {
+                kind = .Punctuation
+            }
+        }
+        if kind != previous {
+            if start < at {
+                out.push(InfoSpan { text: line[start..at].clone(), role: md_lex_lua_role(previous) })
+            }
+            start = at
+            previous = kind
+        }
+        at = next
+    }
+    if start < at { out.push(InfoSpan { text: line[start..at].clone(), role: md_lex_lua_role(previous) }) }
+    out
+}
+
+pub fn md_lex_lua_test_spans(line: str, texts: [str], roles: [str]) {
+    let tokens = md_lex_lua(line)
+    assert tokens.len() == texts.len() && texts.len() == roles.len()
+    let joined = std.text.Builder.with_capacity(line.len())
+    let at: u64 = 0
+    while at < tokens.len() {
+        assert tokens[at].text == texts[at] && tokens[at].role == roles[at]
+        joined.push_str(tokens[at].text)
+        at += 1
+    }
+    assert joined.to_str() == line
+}
+
+test "markdown Lua colors function declarations, operators, and numeric forms" {
+    md_lex_lua_test_spans("local function a.b:c(x) return 0x2.p+3 .. .5e-2 end",
+        ["local", " ", "function", " ", "a", ".", "b", ":", "c", "(", "x", ")", " ",
+            "return", " ", "0x2.p+3", " ", "..", " ", ".5e-2", " ", "end"],
+        ["blue", "white", "blue", "white", "green", "white", "green", "white", "green", "white", "white", "white", "white",
+            "blue", "white", "purple", "white", "pink", "white", "purple", "white", "blue"])
+    md_lex_lua_test_spans("::done:: goto done", ["::", "done", "::", " ", "goto", " ", "done"],
+        ["white", "white", "white", "white", "blue", "white", "white"])
+    md_lex_lua_test_spans("if a and not false then", ["if", " ", "a", " ", "and", " ", "not", " ", "false", " ", "then"],
+        ["blue", "white", "white", "white", "pink", "white", "pink", "white", "blue", "white", "blue"])
+}
+
+test "markdown Lua preserves comment, string, and partial UTF-8 source bytes" {
+    md_lex_lua_test_spans("#!/usr/bin/lua", ["#!/usr/bin/lua"], ["gray"])
+    md_lex_lua_test_spans("--[==[a]=]🦉]==] [=[é]=] --尾", ["--[==[a]=]🦉]==]", " ", "[=[é]=]", " ", "--尾"],
+        ["gray", "white", "yellow", "white", "gray"])
+    md_lex_lua_test_spans("[[unfinished [==[a]=]b]==] [==[ ",
+        ["[[", "unfinished", " ", "[==[a]=]b]==]", " ", "[", "==", "[", " "],
+        ["white", "white", "white", "yellow", "white", "white", "pink", "white", "white"])
+    md_lex_lua_test_spans("'é\\n\\u{1f989}\\q🦉", ["'é", "\\n\\u{1f989}", "\\", "q🦉"],
+        ["yellow", "purple", "red", "yellow"])
+    md_lex_lua_test_spans("function ñ.世界(éx)", ["function", " ", "ñ", ".", "世界", "(", "é", "x", ")"],
+        ["blue", "white", "green", "white", "green", "white", "red", "white", "white"])
+    md_lex_lua_test_spans("١٩.٣e٢\t", ["١٩.٣e٢", "\t"], ["purple", "white"])
+    assert md_lex_lua("").is_empty()
+}
+
+
+test "markdown Lua keeps comment boundaries and the first matching long closer" {
+    md_lex_lua_test_spans("function mod --[[ hi ]] .m()", ["function", " ", "mod", " ", "--[[ hi ]]", " ", ".", "m", "()"],
+        ["blue", "white", "green", "white", "gray", "white", "white", "white", "white"])
+    md_lex_lua_test_spans("[=[a]=] + [=[b]=]", ["[=[a]=]", " ", "+", " ", "[=[b]=]"],
+        ["yellow", "white", "pink", "white", "yellow"])
+    md_lex_lua_test_spans("--[=[not closed ]==] ", ["--[=[not closed ]==] "], ["gray"])
+}

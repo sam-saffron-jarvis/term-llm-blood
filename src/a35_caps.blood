@@ -1,0 +1,65 @@
+namespace harness
+
+priv const A35_CAPS_REQUIRED: str = "agy-bin safe mode requires ACP v1 loadSession, resume, image and antigravity.systemPrompt.append support; update agy (tested with 1.5.25)"
+
+// The caller has already matched the RPC response; validate only its result.
+priv fn a35_caps(result: str) -> Result<bool,str> {
+    let (syntax_error, _) = b22_json_error(result)
+    if !syntax_error.is_empty() { return .Err(A35_CAPS_REQUIRED) }
+    let valid = a35_caps_check(result) catch { _ => false }
+    if valid { .Ok(true) } else { .Err(A35_CAPS_REQUIRED) }
+}
+
+priv fn a35_caps_check(result: str) -> bool fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(result)
+    let .Some(root) = docs.next_doc()? else { return false }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? { return false }
+
+    let version = root.field("protocolVersion")?
+    if version.raw()?.len() != 1 || version.as_i64()? != 1 { return false }
+    let caps = root.field("agentCapabilities")?
+    if !caps.field("loadSession")?.as_bool()? || !caps.field("promptCapabilities")?.field("image")?.as_bool()? {
+        return false
+    }
+    // Pinned ACP SupportsResume treats any advertised value except null or
+    // false as present (normally the feature is represented by an object).
+    let resume = caps.field("sessionCapabilities")?.field("resume")?
+    let present = match resume.kind()? {
+        .Null => false,
+        .Bool => resume.as_bool()?,
+        _ => true,
+    }
+    present && caps.field("_meta")?.field("antigravity")?.field("systemPrompt")?.field("append")?.as_bool()?
+}
+
+priv const A35_CAPS_FIXTURE: str = r#"{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false},"sessionCapabilities":{"resume":{}},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}},"future":[null]}"#
+
+test "A35 capabilities require no optional features beyond the pinned contract" {
+    assert a35_caps(A35_CAPS_FIXTURE) == .Ok(true)
+    assert a35_caps(A35_CAPS_FIXTURE.replace(r#""resume":{}"#, r#""resume":true"#)) == .Ok(true)
+    assert a35_caps(A35_CAPS_FIXTURE.replace(r#""image":true"#, r#""im\u0061ge":true"#)) == .Ok(true)
+}
+
+test "A35 capabilities reject missing, unsupported or malformed features without echoing input" {
+    for (original, replacement) in [
+        (r#""protocolVersion":1"#, r#""protocolVersion":2"#),
+        (r#""protocolVersion":1"#, r#""protocolVersion":1.0"#),
+        (r#""protocolVersion":1"#, r#""protocolVersion":"1"#),
+        (r#""loadSession":true"#, r#""loadSession":false"#),
+        (r#""image":true"#, r#""image":false"#),
+        (r#""image":true"#, r#""image":"true"#),
+        (r#""resume":{}"#, r#""resume":false"#),
+        (r#""resume":{}"#, r#""resume":null"#),
+        (r#""resume":{}"#, r#""close":{}"#),
+        (r#""append":true"#, r#""append":false"#),
+        (r#""append":true"#, r#""append":1"#),
+        (r#""_meta"#, r#""meta"#),
+        (r#""append":true"#, r#""append":true,"app\u0065nd":false"#),
+        (r#"[null]"#, r#"[null,]"#),
+    ] {
+        assert a35_caps(A35_CAPS_FIXTURE.replace(original, replacement)) == .Err(A35_CAPS_REQUIRED)
+    }
+    for bad in ["", "null", "[]", "{} {}", r#"{"result":{},"id":1}"#] {
+        assert a35_caps(bad) == .Err(A35_CAPS_REQUIRED)
+    }
+}

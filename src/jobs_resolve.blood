@@ -1,0 +1,59 @@
+namespace harness
+
+priv fn jobs_resolve(raw: str, key: str) -> Result<str,str> {
+    let reference = b33_trim_space(key)
+    if reference.is_empty() { return .Err("job id/name is required") }
+
+    let rows = std.json.Cursor.new(raw)
+    let kind = rows.kind() catch { _ => return .Err("invalid jobs response") }
+    if kind != .Array { return .Err("invalid jobs response") }
+
+    let exact_ids = 0u64
+    let exact_names = 0u64
+    let prefix_ids = 0u64
+    let named_id = ""
+    let prefixed_id = ""
+    while true {
+        let next = rows.next_elem() catch { _ => return .Err("invalid jobs response") }
+        let .Some(row) = next else { break }
+        let id = jobs_value(row, "id")
+        if id == reference { exact_ids += 1 }
+        if jobs_value(row, "name") == reference {
+            exact_names += 1
+            named_id = id.clone()
+        }
+        if id.starts_with(reference) {
+            prefix_ids += 1
+            prefixed_id = id.clone()
+        }
+    }
+
+    let selected = if exact_ids == 1 { reference.clone() }
+        else if exact_names == 1 { named_id.clone() }
+        else if prefix_ids == 1 { prefixed_id.clone() }
+        else {
+            let quoted = std.json.encode(reference)
+            if exact_names > 1 || prefix_ids > 1 {
+                return .Err("job reference $quoted is ambiguous")
+            }
+            return .Err("job $quoted not found")
+        }
+    if !jobs_id(selected) { return .Err("invalid job id") }
+    .Ok(move selected)
+}
+
+test "jobs resolve applies Go priorities and rejects unsafe selected IDs" {
+    let rows = r#"[{"id":"build","name":"other"},{"id":"build-next","name":"weekly"},{"id":"report","name":"build"},{"id":"daily","name":"weekly"},{"id":"daily-next","name":"daily"},{"id":"safe-other","name":"safe"},{"id":"safe-next","name":"safe"},{"id":"../bad","name":"unsafe"},{"id":"unsafe-fallback","name":"other"}]"#
+    assert jobs_resolve(rows, " build ").value()? == "build"
+    assert jobs_resolve(rows, "daily").value()? == "daily"
+    let .Err(ambiguous) = jobs_resolve(rows, "weekly") else { assert false; return }
+    assert ambiguous == "job reference \"weekly\" is ambiguous"
+    assert jobs_resolve(rows, "report").value()? == "report"
+    assert jobs_resolve(rows, "build-n").value()? == "build-next"
+    assert jobs_resolve(rows, "safe").is_err()
+    let .Err(missing) = jobs_resolve(rows, "missing") else { assert false; return }
+    assert missing == "job \"missing\" not found"
+    assert jobs_resolve(rows, "unsafe").is_err()
+    assert jobs_resolve(r#"[{"id":"deploy-a","name":"deploy"},{"id":"deploy-b"}]"#, "deploy").value()? == "deploy-a"
+    assert jobs_resolve(r#"[{"id":"roll-1","name":"roll"},{"id":"backup","name":"roll"}]"#, "roll").value()? == "roll-1"
+}

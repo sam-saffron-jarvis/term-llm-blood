@@ -1,0 +1,107 @@
+namespace harness
+
+extern service UsageNative {
+    fn open(base: [u8]) -> i64 = "term_usage_open";
+    fn read(handle: i64, mut out: [u8]) -> i64 = "term_usage_read";
+    fn close(handle: i64) -> i32 = "term_usage_close";
+    fn local_bound(days: i32, end: i32, mut out: [u8]) -> i64 = "term_usage_local_bound";
+}
+
+priv const USAGE_READ_BYTES: u64 = 65536
+priv const USAGE_MAX_BYTES: u64 = 256 * 1024 * 1024
+priv const USAGE_MAX_LINE: u64 = 10 * 1024 * 1024
+priv const USAGE_MAX_ROWS: u64 = 250000
+priv const USAGE_READ_ERROR: str = "could not read local term-llm usage logs"
+
+priv fn usage_data_base() -> Result<str,str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(base) {
+        if !base.starts_with("/") { return .Err("local usage requires an absolute XDG_DATA_HOME") }
+        return .Ok(move base)
+    }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        return .Err("local usage requires XDG_DATA_HOME or an absolute HOME")
+    }
+    if !home.starts_with("/") { return .Err("local usage requires an absolute HOME") }
+    .Ok("$home/.local/share")
+}
+
+pub fn usage_load() -> Result<Vec<UsageRow>,str> needs { UsageNative, std.sys.Env } {
+    let base = usage_data_base()?
+    let handle = UsageNative.open(std.bytes.of_str(base))
+    if handle < 0 { return .Err(USAGE_READ_ERROR) }
+    if handle == 0 { return .Ok([]) }
+    // The stream helper can return on any hard error. Always close before
+    // handing any rows back, including after a successful read.
+    let loaded = usage_read_rows(handle)
+    if UsageNative.close(handle) != 0 { return .Err(USAGE_READ_ERROR) }
+    move loaded
+}
+
+priv fn usage_read_rows(handle: i64) -> Result<Vec<UsageRow>,str> needs { UsageNative } {
+    let rows: Vec<UsageRow> = []
+    let line = std.bytes.Bytes.with_capacity(4096)
+    let buf = std.bytes.Bytes.zeroed(USAGE_READ_BYTES)
+    let total: u64 = 0
+    loop {
+        // One extra byte distinguishes exact-budget EOF from an overrun.
+        let cap = std.num.min(USAGE_READ_BYTES, USAGE_MAX_BYTES - total + 1)
+        let n = UsageNative.read(handle, mut buf.slice_mut(0, cap))
+        if n == 0 { break }
+        if n == -2 {
+            usage_read_line(line.view_of(), mut rows)?
+            line.clear()
+            continue
+        }
+        if n < 0 { return .Err(USAGE_READ_ERROR) }
+        let size = n.to_u64()
+        if size > cap { return .Err(USAGE_READ_ERROR) }
+        if size > USAGE_MAX_BYTES - total { return .Err("local usage logs exceed the byte limit") }
+        total += size
+        let _ = usage_read_chunk(buf.view_range(0, size), mut line, mut rows)?
+    }
+    if !line.is_empty() { return .Err(USAGE_READ_ERROR) }
+    .Ok(move rows)
+}
+
+priv fn usage_read_chunk(chunk: [u8], mut line: std.bytes.Bytes, mut rows: Vec<UsageRow>) -> Result<(),str> {
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] != 10u8 { continue }
+        let part = chunk[start..i]
+        if part.len() > USAGE_MAX_LINE - line.len() { return .Err("local usage log line exceeds the byte limit") }
+        if line.is_empty() {
+            usage_read_line(part, mut rows)?
+        } else {
+            line.push_bytes(part)
+            usage_read_line(line.view_of(), mut rows)?
+            line.clear()
+        }
+        start = i + 1
+    }
+    let tail = chunk[start..chunk.len()]
+    if tail.len() > USAGE_MAX_LINE - line.len() { return .Err("local usage log line exceeds the byte limit") }
+    if !tail.is_empty() { line.push_bytes(tail) }
+    .Ok(())
+}
+
+priv fn usage_read_line(bytes: [u8], mut rows: Vec<UsageRow>) -> Result<(),str> {
+    if bytes.is_empty() { return .Ok(()) }
+    let text = std.text.from_utf8_slice(bytes) catch { _ => return .Ok(()) }
+    if usage_decode(text) is .Some(row) {
+        if rows.len() >= USAGE_MAX_ROWS { return .Err("local usage logs exceed the row limit") }
+        rows.push(move row)
+    }
+    .Ok(())
+}
+
+test "usage frames synthetic lines across chunks" {
+    let rows: Vec<UsageRow> = []
+    let line = std.bytes.Bytes.new()
+    let fixture = "{\"timestamp\":\"2026-12-28T12:00:00Z\",\"input_tokens\":200,\"cost_usd\":0.125}\n"
+    let data = std.bytes.of_str(fixture)
+    assert usage_read_chunk(data[..15], mut line, mut rows).is_ok()
+    assert line.len() == 15 && rows.is_empty()
+    assert usage_read_chunk(data[15..], mut line, mut rows).is_ok()
+    assert line.is_empty() && rows.len() == 1
+    assert rows[0].count.input == 200
+}

@@ -1,0 +1,71 @@
+namespace harness
+
+// HTML numeric references use the Windows-1252 mappings for C1 bytes,
+// leaving unassigned bytes as their original control scalars.
+priv const MD_EDGE_NUMERIC_C1: [u32; 32] = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+]
+
+/// Decode a numeric reference from the start of raw, returning its byte
+/// length or zero for no match. The rendering caller sanitizes the result.
+pub fn md_edge_numeric(raw: str) -> (str, u64) {
+    if raw.len() <= 3 || !raw.starts_with("&#") { return ("", 0) }
+    let at: u64 = 2
+    let base: u64 = 10
+    if raw.byte(at) == 'x' || raw.byte(at) == 'X' {
+        base = 16
+        at += 1
+    }
+    let value: u64 = 0
+    while at < raw.len() {
+        let b = raw.byte(at)
+        let digit = if b >= '0' && b <= '9' { (b - '0').to_u64() }
+            else if base == 16 && b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+            else if base == 16 && b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+            else { break }
+        // Go accumulates in a 32-bit rune, wrapping on overflow.
+        value = (value * base + digit) % 0x100000000
+        at += 1
+    }
+    if at < raw.len() && raw.byte(at) == ';' { at += 1 }
+    // Go counts the optional semicolon and hex marker in this cutoff.
+    if at <= 3 { return ("", 0) }
+    if value >= 0x80 && value <= 0x9f {
+        return (std.text.from_scalar(MD_EDGE_NUMERIC_C1[value - 0x80]), at)
+    }
+    if value == 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+        return ("\u{fffd}", at)
+    }
+    (std.text.from_scalar(value.to_u32()), at)
+}
+
+test "md edge numeric matches Go's malformed reference boundaries" {
+    for raw in ["", "&", "&#", "&#1", "&#1雪", "&#;suffix", "&#xg", "no entity"] {
+        let (text, n) = md_edge_numeric(raw)
+        assert text == "" && n == 0
+    }
+    let (hex, h) = md_edge_numeric("&#X1f642雪")
+    assert hex == "🙂" && h == 8
+    let (decimal, d) = md_edge_numeric("&#65a;")
+    assert decimal == "A" && d == 4
+    let (empty_hex, e) = md_edge_numeric("&#x;")
+    assert empty_hex == "\u{fffd}" && e == 4
+    let (single, s) = md_edge_numeric("&#9;")
+    assert single == "\t" && s == 4
+}
+
+test "md edge numeric remaps C1 and replaces invalid scalars" {
+    let (euro, e) = md_edge_numeric("&#x80;")
+    assert euro == "€" && e == 6
+    let (control, c) = md_edge_numeric("&#157;")
+    assert control == "\u{9d}" && c == 6
+    let (wrapped, w) = md_edge_numeric("&#4294967361;")
+    assert wrapped == "A" && w == 13
+    for raw in ["&#0;", "&#xD800;", "&#xDFFF;", "&#1114112;", "&#xFFFFFFFF;"] {
+        let (text, n) = md_edge_numeric(raw)
+        assert text == "\u{fffd}" && n == raw.len()
+    }
+}

@@ -1,0 +1,149 @@
+namespace harness
+
+@derive(std.Json)
+priv struct SwarmJob {
+    config_path: str,
+    base: str,
+    model: str,
+    system: str,
+    prompt: str,
+    id: str,
+    member: u64,
+    max_turns: u64,
+    tools: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct SwarmOutcome {
+    output: str,
+    error: str,
+}
+
+priv const SWARM_JOB_LIMIT: u64 = 1048576
+// "chatgpt:" plus a 512-byte discovery route without its trailing slash.
+priv const SWARM_BASE_LIMIT: u64 = 519
+priv const SWARM_WORKER_OUTPUT_LIMIT: u64 = 8192
+priv const SWARM_BAD_JOB: str = "invalid swarm job packet"
+
+// Verify the exact decoded keys before deriving values. In particular a
+// duplicate or unknown key cannot silently override a checked field.
+priv fn swarm_job_shape(packet: str) -> bool fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(packet)
+    let .Some(root) = docs.next_doc()? else { return false }
+    if !docs.at_end() || root.kind()? != .Object { return false }
+    let seen: u64 = 0
+    while (root.next_field()?) is .Some(field) {
+        let bit: u64 = 1
+        for key in ["config_path", "base", "model", "system", "prompt", "id", "member", "max_turns", "tools"] {
+            if field.key_eq(key) { break }
+            bit *= 2
+        }
+        if bit == 512 || (seen & bit) != 0 { return false }
+        seen = seen | bit
+    }
+    seen == 511
+}
+
+priv fn swarm_job_decode(packet: str) -> Result<SwarmJob,str> {
+    if packet.len() > SWARM_JOB_LIMIT || packet.contains("\0") { return .Err(SWARM_BAD_JOB) }
+    let exact = swarm_job_shape(packet) catch { _ => return .Err(SWARM_BAD_JOB) }
+    if !exact { return .Err(SWARM_BAD_JOB) }
+    let job = std.json.decode<SwarmJob>(packet) catch { _ => return .Err(SWARM_BAD_JOB) }
+    if job.member == 0 || job.member > 128 || job.max_turns == 0 || job.max_turns > 9223372036854775807 {
+        return .Err(SWARM_BAD_JOB)
+    }
+    let number = job.member
+    let expected = if number < 10 { "w0$number" } else { "w$number" }
+    if job.id != expected || job.config_path.is_empty() || job.config_path.contains("\0") ||
+       job.prompt.len() > 65536 || v12_is_blank(job.prompt) || job.prompt.contains("\0") || job.system.contains("\0") {
+        return .Err(SWARM_BAD_JOB)
+    }
+    if !job.base.starts_with("chatgpt:/") || job.base.len() > SWARM_BASE_LIMIT { return .Err(SWARM_BAD_JOB) }
+    let prefix = job.base[8..].clone()
+    if !img_route_safe("$prefix/") || job.model.is_empty() || gpt_select(CliConfig {}, "chatgpt", job.model).is_err() ||
+       swarm_validate_tools(job.tools.view_of()).is_err() {
+        return .Err(SWARM_BAD_JOB)
+    }
+    .Ok(job)
+}
+
+// Only exact known diagnostics may leave the worker. Neither native errors
+// nor provider response bodies are safe to emit verbatim.
+priv fn swarm_worker_failure(message: str) -> SwarmOutcome {
+    let safe = match message {
+        "interrupted" | "swarm member timed out" | "swarm max-turns exceeded" |
+        "invalid provider tool call" | "provider requested an unadvertised tool" |
+        "board tool failed" | "provider refused" | "provider round failed" |
+        "provider returned no final text" | "provider final text exceeds 8 KiB" |
+        "provider request exceeds 8 MiB" | "cannot encode provider request" |
+        "cannot reopen delegated proxy" | "delegated proxy root changed" |
+        "cannot watch swarm worker signals" => message.clone(),
+        _ => "provider round failed",
+    }
+    SwarmOutcome { output: "", error: safe }
+}
+
+priv fn swarm_worker_rounds(job: SwarmJob) -> Result<str,str>
+needs { ConfigYaml, ImageNative, MdParser, SwarmNative, std.sys.Env, std.sys.Signals,
+        std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return .Err("cannot watch swarm worker signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    defer { let _ = ImageNative.close() }
+    if gpt_open(job.config_path).is_err() { return .Err("cannot reopen delegated proxy") }
+    if swarm_native("root_match").is_err() { return .Err("delegated proxy root changed") }
+    swarm_turns(watcher, job)
+}
+
+priv fn swarm_worker_outcome(result: Result<str,str>) -> SwarmOutcome {
+    let text = match result {
+        .Ok(value) => value,
+        .Err(message) => return swarm_worker_failure(message),
+    }
+    if text.len() > SWARM_WORKER_OUTPUT_LIMIT { return swarm_worker_failure("provider final text exceeds 8 KiB") }
+    if v12_is_blank(text) { return swarm_worker_failure("provider returned no final text") }
+    if text.contains("\0") { return swarm_worker_failure("provider round failed") }
+    SwarmOutcome { output: text.trim().clone(), error: "" }
+}
+
+priv fn swarm_worker() -> u8
+needs { ConfigYaml, ImageNative, MdParser, SwarmNative, std.sys.Env, std.sys.Fs,
+        std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll } {
+    // This proof must precede reading fd 0 (which would otherwise be public
+    // stdin) and any config or provider operation.
+    if swarm_native("child_check").is_err() { return 1 }
+    let .Ok(input) = v12_read_stdin(SWARM_JOB_LIMIT) else { return 1 }
+    let .Some(packet) = input else { return 1 }
+    let .Ok(job) = swarm_job_decode(packet) else { return 1 }
+    let outcome = swarm_worker_outcome(swarm_worker_rounds(job))
+    let wire = std.json.encode(outcome)
+    // Pipe framing is one JSON document followed by EOF, not stdout JSONL.
+    if wire.len() > 65536 { return 1 }
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(wire)) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+test "swarm worker accepts only a single exact safe job packet" {
+    let job = SwarmJob {
+        config_path: "fixture.yaml", base: "chatgpt:/fixture", model: "gpt-6.2-sol-medium",
+        system: "", prompt: "synthetic prompt", id: "w01", member: 1, max_turns: 2, tools: [],
+    }
+    let packet = std.json.encode(job)
+    assert swarm_job_decode(packet).is_ok()
+    assert swarm_job_decode("${packet}{}").is_err()
+    assert swarm_job_decode(packet.replace("\"member\":", "\"member\":1,\"member\":")).is_err()
+    assert swarm_job_decode(packet.replace("\"member\":", "\"extra\":1,\"member\":")).is_err()
+    assert swarm_job_decode(packet.replace("w01", "w02")).is_err()
+    assert swarm_job_decode(packet.replace("chatgpt:/fixture", "chatgpt:/fixture/../bad")).is_err()
+    assert swarm_job_decode(std.text.repeat(" ", SWARM_JOB_LIMIT + 1)).is_err()
+}
+
+test "swarm worker outcome limits content and never copies untrusted errors" {
+    let answer = swarm_worker_outcome(.Ok(" answer \n"))
+    assert answer.output == "answer" && answer.error.is_empty()
+    assert swarm_worker_outcome(.Ok("\u{a0}")).output.is_empty()
+    assert swarm_worker_outcome(.Ok(std.text.repeat("a", 8193))).error == "provider final text exceeds 8 KiB"
+    assert swarm_worker_outcome(.Err("fixture auth and raw body")).error == "provider round failed"
+    assert swarm_worker_outcome(.Err("swarm max-turns exceeded")).error == "swarm max-turns exceeded"
+}

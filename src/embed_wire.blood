@@ -1,0 +1,126 @@
+namespace harness
+
+pub struct EmbedResult {
+    pub model: str,
+    pub dimensions: u64,
+    pub embeddings: Vec<EmbedVector>,
+    pub usage: Option<EmbedUsage>,
+}
+
+pub struct EmbedVector {
+    pub text: str,
+    pub index: u64,
+    pub vector: Vec<f64>,
+}
+
+pub struct EmbedUsage {
+    pub prompt_tokens: i64 = 0,
+    pub total_tokens: i64 = 0,
+}
+
+priv const EMBED_BAD_RESPONSE: str = "invalid embedding response"
+
+priv fn embed_request_body(model: str, texts: [str], dimensions: u64, task_type: str) -> str {
+    let model_lower = std.text.lower(model)
+    let query = task_type == "RETRIEVAL_QUERY" && model_lower.contains("qwen3") && model_lower.contains("embedding")
+    let out = "{\"model\":${std.json.encode(model)},\"input\":["
+    for i in 0..texts.len() {
+        if i > 0 { out.push(",") }
+        if query {
+            let text = texts[i]
+            let prepared = "Instruct: Given a user question, retrieve relevant passages that answer it\nQuery: $text"
+            out.push(std.json.encode(prepared))
+        } else {
+            out.push(std.json.encode(texts[i]))
+        }
+    }
+    out.push("],\"encoding_format\":\"float\"")
+    if dimensions > 0 { out.push(",\"dimensions\":$dimensions") }
+    out.push("}")
+    out
+}
+
+priv fn embed_wire_integer(value: std.json.Cursor) -> Result<i64,str> fails { std.json.Bad } {
+    if value.kind()? != .Number { return .Err(EMBED_BAD_RESPONSE) }
+    // As with Go's JSON integer fields, decimal and exponent syntax is not integral here.
+    for byte in value.raw()? {
+        if byte == '.' || byte == 'e' || byte == 'E' { return .Err(EMBED_BAD_RESPONSE) }
+    }
+    .Ok(value.as_i64()?)
+}
+
+priv fn embed_wire_counter(usage: std.json.Cursor, key: str) -> Result<i64,str> fails { std.json.Bad } {
+    let .Some(value) = usage.get_field(key)? else { return .Ok(0) }
+    if value.kind()? == .Null { return .Ok(0) }
+    embed_wire_integer(value)?}
+
+priv fn embed_wire_usage(response: std.json.Cursor) -> Result<Option<EmbedUsage>,str> fails { std.json.Bad } {
+    let .Some(usage) = response.get_field("usage")? else { return .Ok(.None) }
+    if usage.kind()? == .Null { return .Ok(.None) }
+    if usage.kind()? != .Object { return .Err(EMBED_BAD_RESPONSE) }
+    let prompt_tokens = (embed_wire_counter(usage, "prompt_tokens")?)?
+    let total_tokens = (embed_wire_counter(usage, "total_tokens")?)?
+    if prompt_tokens > 0 || total_tokens > 0 {
+        return .Ok(.Some(EmbedUsage { prompt_tokens, total_tokens }))
+    }
+    .Ok(.None)
+}
+
+priv fn embed_wire_vector(array: std.json.Cursor) -> Result<Vec<f64>,str> fails { std.json.Bad } {
+    if array.kind()? != .Array { return .Err(EMBED_BAD_RESPONSE) }
+    let vector: Vec<f64> = []
+    let cursor = array.clone()
+    while (cursor.next_elem()?) is .Some(value) {
+        if vector.len() >= 16384 || value.kind()? != .Number { return .Err(EMBED_BAD_RESPONSE) }
+        let component = value.as_f64()?
+        if !std.f64.is_finite(component) { return .Err(EMBED_BAD_RESPONSE) }
+        vector.push(component)
+    }
+    if vector.len() == 0 { return .Err(EMBED_BAD_RESPONSE) }
+    .Ok(vector)
+}
+
+priv fn embed_decode_response(body: str, texts: [str]) -> Result<EmbedResult,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(body)
+    let .Some(response) = docs.next_doc()? else { return .Err(EMBED_BAD_RESPONSE) }
+    if !docs.at_end() || response.kind()? != .Object { return .Err(EMBED_BAD_RESPONSE) }
+    let model = ""
+    if (response.get_field("model")?) is .Some(field) {
+        if field.kind()? != .Null { model = field.as_str()?.clone() }
+    }
+    let usage = (embed_wire_usage(response)?)?
+    let data = response.field("data")?
+    if data.kind()? != .Array { return .Err(EMBED_BAD_RESPONSE) }
+    let embeddings: Vec<EmbedVector> = []
+    let dimensions: u64 = 0
+    while (data.next_elem()?) is .Some(item) {
+        let position = embeddings.len()
+        if position >= texts.len() || item.kind()? != .Object { return .Err(EMBED_BAD_RESPONSE) }
+        let raw_index = (embed_wire_integer(item.field("index")?)?)?
+        if raw_index < 0 || raw_index.to_u64() >= texts.len() { return .Err(EMBED_BAD_RESPONSE) }
+        let index = raw_index.to_u64()
+        for previous in embeddings {
+            if previous.index == index { return .Err(EMBED_BAD_RESPONSE) }
+        }
+        let vector = (embed_wire_vector(item.field("embedding")?)?)?
+        if position == 0 { dimensions = vector.len() }
+        if vector.len() != dimensions { return .Err(EMBED_BAD_RESPONSE) }
+        // The Go provider joins source text by wire position, not by index.
+        embeddings.push(EmbedVector { text: texts[position].clone(), index, vector })
+    }
+    if dimensions == 0 || embeddings.len() != texts.len() { return .Err(EMBED_BAD_RESPONSE) }
+    .Ok(EmbedResult { model, dimensions, embeddings, usage })
+}
+
+pub fn embed_request(route: EmbedRoute, texts: [str], dimensions: u64, task_type: str) -> Result<EmbedResult,str>
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if texts.len() == 0 || texts.len() > 128 { return .Err("invalid embedding input count") }
+    let endpoint = v03_parse_embed_url(route.base_url) catch { _ => return .Err("invalid embedding endpoint") }
+    let body = embed_request_body(route.model, texts, dimensions, task_type)
+    let response = v03_post_json_at(endpoint, body, route.bearer) catch { _ => return .Err("embedding request failed") }
+    if response.status != 200 { return .Err("embedding request failed (HTTP ${response.status})") }
+    // Check the entire document, including unknown fields the decoder would skip.
+    let (syntax_error, _) = b22_json_error(response.content)
+    if !syntax_error.is_empty() { return .Err(EMBED_BAD_RESPONSE) }
+    embed_decode_response(response.content, texts) catch { _ => .Err(EMBED_BAD_RESPONSE) }
+}

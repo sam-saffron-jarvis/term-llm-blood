@@ -1,0 +1,127 @@
+#include "db22.h"
+#include "session_db.h"
+int d22_web_open(sqlite3 *db) {
+    if (d22_register_time(db) ||
+        d22_exec(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE"))
+        return -1;
+    int n = d22_num(
+        db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'");
+    if (n == 0) {
+        if (d22_fresh(db, "sessions"))
+            goto fail;
+    } else if (n == 2 && d22_table(db, "admitted") == 1 && d22_table(db, "chats") == 1 &&
+               d22_num(db, "PRAGMA user_version") == 0) {
+        if (d22_fresh(db, "sessions") || d22_web_old(db))
+            goto fail;
+    }
+    if (!d22_current(db, "sessions") && !d22_integrity(db) && !d22_exec(db, "COMMIT"))
+        return 0;
+fail:
+    d22_exec(db, "ROLLBACK");
+    return -1;
+}
+static int projection_tables(sqlite3 *db) {
+    return d22_exec(db,
+                    "CREATE TEMP TABLE blood_sessions(number INTEGER PRIMARY KEY,id TEXT UNIQUE NOT "
+                    "NULL,mode TEXT,provider TEXT,model TEXT,created_at TEXT,updated_at TEXT);"
+                    "CREATE TEMP TABLE blood_session_names(number INTEGER PRIMARY KEY,name TEXT NOT NULL);"
+                    "CREATE TEMP TABLE blood_turns(session_number INTEGER,seq INTEGER,model TEXT,user_text "
+                    "TEXT,assistant_text TEXT,tools_json TEXT,"
+                    "input_tokens INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK(typeof(input_tokens)='integer' AND input_tokens>=0),"
+                    "output_tokens INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK(typeof(output_tokens)='integer' AND output_tokens>=0),"
+                    "usage_measured INTEGER NOT NULL DEFAULT 0 CHECK(usage_measured IN (0,1)),"
+                    "PRIMARY KEY(session_number,seq));");
+}
+
+// These shadows exist only for the lifetime of a CLI operation. The durable
+// store stays canonical. Only append pairs or update explicitly changed names.
+int d22_projection(sqlite3 *db) {
+    if (d22_register_time(db) || d22_current(db, "sessions") || projection_tables(db) ||
+        d22_session_rows(db))
+        return -1;
+    return d22_exec(
+        db, "CREATE TEMP TABLE d22_before AS SELECT s.*,n.name,(SELECT count(*) FROM blood_turns t "
+            "WHERE t.session_number=s.number) AS turns FROM blood_sessions s LEFT JOIN "
+            "blood_session_names n USING(number);CREATE INDEX temp.idx_old22 ON d22_before(number);");
+}
+
+int d22_projection_selected(sqlite3 *db, sqlite3_int64 number) {
+    if (number <= 0 || projection_tables(db))
+        return -1;
+    return d22_session_rows_selected(db, number);
+}
+
+static int flush_usage(sqlite3 *db) {
+    // The legacy copy path also calls d22_flush, but its main.blood_turns has no usage.
+    int projected = d22_num(db, "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema "
+                                "WHERE type='table' AND name='blood_turns')");
+    if (projected <= 0)
+        return projected;
+    // Include observed zero, but never normalize totals when no counts were reported.
+    // The TEMP column checks keep SUM on integers, where overflow fails the statement.
+    if (d22_exec(db, "CREATE TEMP TABLE d22_usage AS SELECT id,SUM(input_tokens) AS input_delta,"
+                     "SUM(output_tokens) AS output_delta FROM temp.d22_append "
+                     "WHERE usage_measured=1 GROUP BY id;") ||
+        d22_num(db, "SELECT EXISTS(SELECT 1 FROM temp.d22_usage u JOIN main.sessions s USING(id) WHERE "
+                    "typeof(coalesce(s.input_tokens,0))!='integer' OR "
+                    "typeof(coalesce(s.output_tokens,0))!='integer' OR "
+                    "coalesce(s.input_tokens,0) NOT BETWEEN 0 AND 9223372036854775807-u.input_delta OR "
+                    "coalesce(s.output_tokens,0) NOT BETWEEN 0 AND 9223372036854775807-u.output_delta)") != 0)
+        return -1;
+    // Both operands and their sum are now in range, under the same write transaction.
+    return d22_exec(db, "UPDATE main.sessions AS s SET "
+                        "input_tokens=coalesce(s.input_tokens,0)+u.input_delta,"
+                        "output_tokens=coalesce(s.output_tokens,0)+u.output_delta "
+                        "FROM temp.d22_usage u WHERE s.id=u.id;");
+}
+
+int d22_flush(sqlite3 *db) {
+    // Newly created sessions have no main row. Never rewrite pre-existing parts.
+    if (d22_exec(db, "INSERT INTO "
+                     "main.sessions(number,id,mode,provider,provider_key,model,created_at,updated_at,"
+                     "origin,name,summary) SELECT "
+                     "number,id,mode,provider,provider,model,created_at,updated_at,'tui','',coalesce(("
+                     "SELECT substr(user_text,1,120) FROM blood_turns t WHERE t.session_number=s.number "
+                     "AND t.seq=1),'') FROM blood_sessions s WHERE NOT EXISTS(SELECT 1 FROM d22_before "
+                     "b WHERE b.number=s.number);"
+                     "CREATE TEMP TABLE d22_append AS SELECT t.*,s.id,s.updated_at FROM blood_turns t "
+                     "JOIN blood_sessions s ON s.number=t.session_number LEFT JOIN d22_before b ON "
+                     "b.number=s.number WHERE t.seq>coalesce(b.turns,0);"))
+        return -1;
+    if (flush_usage(db))
+        return -1;
+    sqlite3_stmt *s = NULL;
+    int rc;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT id,(seq-1)*2+EXISTS(SELECT 1 FROM main.messages m WHERE m.session_id=d22_append.id "
+            "AND sequence=0 AND role='system'),user_text,assistant_text,updated_at FROM d22_append "
+            "ORDER BY session_number,seq",
+            -1, &s, NULL))
+        return -1;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+#define COL(i) ((const char *)sqlite3_column_text(s, i))
+        if (d22_pair(db, COL(0), sqlite3_column_int(s, 1), COL(2), COL(3), COL(4), "", ""))
+            break;
+#undef COL
+    }
+    if (sqlite3_finalize(s) || rc != SQLITE_DONE)
+        return -1;
+    return d22_exec(
+        db, "INSERT INTO main.metadata(key,value) SELECT 'blood.tools.'||id||'.'||seq,tools_json FROM "
+            "d22_append WHERE tools_json!='[]';"
+            "UPDATE main.sessions AS actual SET name=n.name,updated_at=s.updated_at FROM blood_sessions "
+            "s JOIN blood_session_names n USING(number) LEFT JOIN d22_before b USING(number) WHERE "
+            "actual.id=s.id AND n.name IS NOT b.name;"
+            "UPDATE main.sessions AS actual SET "
+            "provider=CASE WHEN s.provider IS NOT coalesce(nullif(actual.provider_key,''),actual.provider) "
+            "THEN s.provider ELSE actual.provider END,"
+            "provider_key=CASE WHEN s.provider IS NOT coalesce(nullif(actual.provider_key,''),actual.provider) "
+            "THEN s.provider ELSE actual.provider_key END,"
+            "updated_at=s.updated_at,model=s.model,last_user_message_at=s.updated_at,last_message_at=s."
+            "updated_at,transcript_rev=transcript_rev+2*a.n,user_turns=coalesce(user_turns,0)+a.n,llm_"
+            "turns=coalesce(llm_turns,0)+a.n FROM blood_sessions s JOIN (SELECT id,count(*) n FROM "
+            "d22_append GROUP BY id) a ON a.id=s.id WHERE actual.id=s.id;");
+}

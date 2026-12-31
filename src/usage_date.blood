@@ -1,0 +1,171 @@
+namespace harness
+
+@derive(Copy)
+pub struct UsageInstant {
+    pub seconds: i64,
+    pub nanos: i64,
+}
+
+pub struct UsageStamp {
+    pub instant: UsageInstant,
+    pub day: str,
+}
+
+pub struct UsageRange {
+    pub since: UsageInstant,
+    pub until: UsageInstant,
+    pub first_day: str,
+    pub last_day: str,
+}
+
+pub fn usage_instant_before(a: UsageInstant, b: UsageInstant) -> bool {
+    a.seconds < b.seconds || (a.seconds == b.seconds && a.nanos < b.nanos)
+}
+
+priv fn usage_date_decimal(bytes: [u8], start: u64, end: u64) -> i64 {
+    let n: i64 = 0
+    for at in start..end {
+        let digit = bytes[at]
+        if digit < 48u8 || digit > 57u8 { return -1 }
+        n = n * 10 + digit.to_i64() - 48
+    }
+    n
+}
+
+priv fn usage_date_month_days(month: i64, leap: bool) -> i64 {
+    match month {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+priv fn usage_date_midnight(year: i64, month: i64, day: i64) -> Option<i64> {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    if year < 0 || month < 1 || month > 12 || day < 1 || day > usage_date_month_days(month, leap) {
+        return .None
+    }
+    // Count from year zero, then subtract the day number of 1970-01-01.
+    let days = 365 * year + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400 + day - 1
+    let m: i64 = 1
+    while m < month {
+        days += usage_date_month_days(m, leap)
+        m += 1
+    }
+    .Some((days - 719528) * 86400)
+}
+
+priv fn usage_date_offset(bytes: [u8], at: u64) -> Option<i64> {
+    if at == bytes.len() { return .None }
+    let sign = bytes[at]
+    if sign == 90u8 {
+        if bytes.len() != at + 1 { return .None }
+        return .Some(0)
+    }
+    if bytes.len() - at != 6 || (sign != 43u8 && sign != 45u8) || bytes[at + 3] != 58u8 {
+        return .None
+    }
+    let hour = usage_date_decimal(bytes, at + 1, at + 3)
+    let minute = usage_date_decimal(bytes, at + 4, at + 6)
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 { return .None }
+    let offset = hour * 3600 + minute * 60
+    .Some(if sign == 45u8 { -offset } else { offset })
+}
+
+pub fn usage_timestamp(text: str) -> Option<UsageStamp> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() < 20 || bytes[4] != 45u8 || bytes[7] != 45u8 || bytes[10] != 84u8 ||
+        bytes[13] != 58u8 || bytes[16] != 58u8 { return .None }
+    let midnight = usage_date_midnight(usage_date_decimal(bytes, 0, 4),
+        usage_date_decimal(bytes, 5, 7), usage_date_decimal(bytes, 8, 10)) ?? return .None
+    let hour = usage_date_decimal(bytes, 11, 13)
+    let minute = usage_date_decimal(bytes, 14, 16)
+    let second = usage_date_decimal(bytes, 17, 19)
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return .None }
+
+    let at: u64 = 19
+    let nanos: i64 = 0
+    if bytes[at] == 46u8 {
+        at += 1
+        let start = at
+        while at < bytes.len() && bytes[at] >= 48u8 && bytes[at] <= 57u8 {
+            // Match Go's time.Time precision; validate but truncate excess digits.
+            if at - start < 9 { nanos = nanos * 10 + bytes[at].to_i64() - 48 }
+            at += 1
+        }
+        let digits = at - start
+        if digits == 0 { return .None }
+        while digits < 9 {
+            nanos *= 10
+            digits += 1
+        }
+    }
+    let offset = usage_date_offset(bytes, at) ?? return .None
+    let seconds = midnight + hour * 3600 + minute * 60 + second - offset
+    .Some(UsageStamp { instant: UsageInstant { seconds: seconds, nanos: nanos }, day: text[0..10].clone() })
+}
+
+priv fn usage_date_explicit(text: str, end: bool) -> Option<UsageStamp> {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() != 8 { return .None }
+    let midnight = usage_date_midnight(usage_date_decimal(bytes, 0, 4),
+        usage_date_decimal(bytes, 4, 6), usage_date_decimal(bytes, 6, 8)) ?? return .None
+    let year = text[0..4]
+    let month = text[4..6]
+    let day = text[6..8]
+    let seconds = if end { midnight + 86399 } else { midnight }
+    .Some(UsageStamp { instant: UsageInstant { seconds: seconds, nanos: 0 }, day: "$year-$month-$day" })
+}
+
+priv fn usage_date_local(days: i32, end: i32) -> Option<UsageStamp> needs { UsageNative } {
+    let label = std.bytes.Bytes.zeroed(10)
+    let seconds = UsageNative.local_bound(days, end, mut label.slice_mut(0, label.len()))
+    if seconds == std.i64.MIN { return .None }
+    let day = std.text.from_utf8_slice(label.view_of()) catch { _ => return .None }
+    .Some(UsageStamp { instant: UsageInstant { seconds: seconds, nanos: 0 }, day: day })
+}
+
+pub fn usage_range(since: str, until: str) -> Result<UsageRange,str> needs { UsageNative } {
+    let start = usage_date_explicit(since, false)
+    let end = usage_date_explicit(until, true)
+    if since != "" && (start is .None) { return .Err("invalid --since date (expected YYYYMMDD)") }
+    if until != "" && (end is .None) { return .Err("invalid --until date (expected YYYYMMDD)") }
+    let first = if start is .Some(value) { value } else {
+        usage_date_local(-6, 0) ?? return .Err("could not determine local start date")
+    }
+    let last = if end is .Some(value) { value } else {
+        usage_date_local(0, 1) ?? return .Err("could not determine local end date")
+    }
+    .Ok(UsageRange { since: first.instant, until: last.instant, first_day: first.day, last_day: last.day })
+}
+
+test "usage dates are strict Gregorian UTC bounds" {
+    for bad in ["19000229", "21000229", "20260431", "20260001", "20260100", "2026-01-01", "2026111"] {
+        assert usage_date_explicit(bad, false) is .None
+    }
+    let .Some(leap) = usage_date_explicit("20000229", false) else { assert false; return }
+    assert leap.day == "2000-02-29" && leap.instant.seconds == 951782400
+    let .Some(end) = usage_date_explicit("19700101", true) else { assert false; return }
+    assert end.instant.seconds == 86399 && end.instant.nanos == 0
+    let .Some(after) = usage_timestamp("1970-01-01T23:59:59.000000001Z") else { assert false; return }
+    assert usage_instant_before(end.instant, after.instant)
+}
+
+test "usage timestamps retain the recorded day but compare in UTC" {
+    let .Some(shifted) = usage_timestamp("1969-12-31T19:00:00.012345678999-05:00") else { assert false; return }
+    let .Some(utc) = usage_timestamp("1970-01-01T00:00:00.012345678Z") else { assert false; return }
+    assert shifted.day == "1969-12-31" && utc.day == "1970-01-01"
+    assert shifted.instant.seconds == 0 && shifted.instant.nanos == 12345678
+    assert !usage_instant_before(shifted.instant, utc.instant) && !usage_instant_before(utc.instant, shifted.instant)
+    let .Some(negative) = usage_timestamp("1970-01-01T00:29:59.5+00:30") else { assert false; return }
+    assert negative.instant.seconds == -1 && negative.instant.nanos == 500000000
+    assert usage_instant_before(negative.instant, utc.instant)
+    let .Some(future) = usage_timestamp("9999-12-31T23:59:59.999999999Z") else { assert false; return }
+    assert future.instant.seconds == 253402300799 && future.instant.nanos == 999999999
+    assert usage_instant_before(negative.instant, future.instant)
+    for bad in ["2026-02-29T00:00:00Z", "2026-12-28T24:00:00Z", "2026-12-28T00:00:60Z",
+        "2026-12-28T00:00:00.Z", "2026-12-28T00:00:00+24:00", "2026-12-28T00:00:00-00:60",
+        "2026-12-28T00:00:00.123", "2026-12-28T00:00:00Zextra"] {
+        assert usage_timestamp(bad) is .None
+    }
+}

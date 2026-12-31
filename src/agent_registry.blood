@@ -1,0 +1,239 @@
+namespace harness
+
+priv struct AgentRegistryRoot {
+    priv path: str
+    priv source: str
+}
+
+priv fn agent_registry_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." { return false }
+    for c in name.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return false }
+        match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => return false,
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn agent_registry_safe_path(path: str) -> bool {
+    for c in path.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return false }
+    }
+    for part in path.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+priv fn agent_registry_user_root() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    if xdg.starts_with("/") { return "$xdg/term-llm/agents" }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.starts_with("/") { return "$home/.config/term-llm/agents" }
+    ""
+}
+
+priv fn agent_registry_builtin_setting(settings_json: str) -> bool fails { std.json.Bad, std.Malformed } {
+    let .Some(agents) = std.json.Cursor.new(settings_json).get_field("agents")? else { return true }
+    if agents.kind()? == .Null { return true }
+    agents.bool_or("use_builtin", true)?
+}
+
+pub fn builtin_enabled(cfg: CliConfig) -> Result<bool, str> {
+    let enabled = agent_registry_builtin_setting(cfg.profiles.settings_json) catch {
+        _ => return .Err("invalid agents settings"),
+    }
+    .Ok(enabled)
+}
+
+priv fn agent_registry_configured(settings_json: str) -> Result<Vec<str>, str> fails { std.json.Bad, std.Malformed } {
+    let roots: Vec<str> = []
+    let invalid = "agents.search_paths must contain at most eight absolute directories"
+    let .Some(agents) = std.json.Cursor.new(settings_json).get_field("agents")? else { return .Ok(roots) }
+    if agents.kind()? == .Null { return .Ok(roots) }
+    let .Some(paths) = agents.get_field("search_paths")? else { return .Ok(roots) }
+    if paths.kind()? == .Null { return .Ok(roots) }
+    if paths.kind()? != .Array { return .Err(invalid) }
+    while (paths.next_elem()?) is .Some(item) {
+        if roots.len() >= 8 || item.kind()? != .Str { return .Err(invalid) }
+        let path = item.as_str()?
+        if !path.starts_with("/") || !agent_registry_safe_path(path) { return .Err(invalid) }
+        roots.push(path)
+    }
+    .Ok(roots)
+}
+
+priv fn agent_registry_roots(cfg: CliConfig) -> Result<Vec<AgentRegistryRoot>, str> needs { std.sys.Env } {
+    let roots: Vec<AgentRegistryRoot> = []
+    let user = agent_registry_user_root()
+    if !user.is_empty() {
+        if !agent_registry_safe_path(user) { return .Err("unsafe user agent directory") }
+        roots.push(AgentRegistryRoot { path: user, source: "user" })
+    }
+    let configured = (agent_registry_configured(cfg.profiles.settings_json) catch {
+        _ => .Err("invalid agents settings"),
+    })?
+    let seen: Set<str> = Set.new()
+    for root in roots { let _ = seen.insert(root.path.clone()) }
+    for path in configured {
+        if seen.insert(path.clone()) { roots.push(AgentRegistryRoot { path: path.clone(), source: "search-path" }) }
+    }
+    .Ok(roots)
+}
+
+// A genuinely absent manifest is the sole condition that permits exact lookup
+// to move on to a lower-priority root. Keep I/O, YAML and field errors distinct.
+priv fn agent_registry_read(root: str, bundle: str, key: str, source: str, chat: bool = false) -> Result<Option<AgentProfile>, str> needs { ProfileNative } {
+    let .Some(manifest) = bundle_read(root, bundle, "agent.yaml")? else { return .Ok(.None) }
+    let metadata = bundle_yaml("agent", manifest)?
+    let system = bundle_read(root, bundle, "system.md")? ?? ""
+    if chat && source == "user" {
+        let profile = agent_decode_chat(key, metadata, system)?
+        profile.chat_root = root.clone()
+        return .Ok(.Some(move profile))
+    }
+    let profile = agent_decode(key, source, metadata, system)?
+    .Ok(.Some(move profile))
+}
+
+priv fn agent_registry_explicit(selector: str) -> Result<AgentProfile, str> needs { ProfileNative } {
+    if !agent_registry_safe_path(selector) { return .Err("unsafe explicit agent directory") }
+    let end = selector.len()
+    while end > 0 && selector.byte(end - 1) == '/' { end -= 1 }
+    let path = selector[..end].clone()
+    let start = (path.rfind("/") ?? 0) + 1
+    if start >= end || !agent_registry_name(path[start..]) { return .Err("invalid explicit agent directory name") }
+    let .Some(profile) = agent_registry_read(path, "", path[start..], "local")? else {
+        return .Err("explicit agent directory is missing agent.yaml")
+    }
+    // Explicit paths must not inherit registry preferences from their basename.
+    .Ok(move profile)
+}
+
+// Resolve only an exact registry key. Absence allows the caller to choose a
+// fallback; unsafe or invalid definitions and preferences remain errors.
+priv fn agent_find_named_inner(cfg: CliConfig, selector: str, chat: bool) -> Result<Option<AgentProfile>, str> needs { ProfileNative, std.sys.Env } {
+    if !agent_registry_name(selector) { return .Err("invalid agent lookup name") }
+    let enabled = builtin_enabled(cfg)?
+    let roots = agent_registry_roots(cfg)?
+    for root in roots {
+        if (agent_registry_read(root.path, selector, selector, root.source, chat)?) is .Some(profile) {
+            let effective = agent_preferences(profile, cfg.profiles.settings_json)?
+            return .Ok(.Some(move effective))
+        }
+    }
+    if enabled {
+        if builtin_raw(selector) is .Some(profile) {
+            let effective = agent_preferences(builtin_render(profile), cfg.profiles.settings_json)?
+            return .Ok(.Some(move effective))
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn agent_find_named(cfg: CliConfig, selector: str) -> Result<Option<AgentProfile>, str> needs { ProfileNative, std.sys.Env } {
+    agent_find_named_inner(cfg, selector, false)
+}
+
+// Only interactive chat selects this entry point. Explicit and search-path
+// bundles, built-ins and all other consumers still take their original paths.
+pub fn agent_find_chat(cfg: CliConfig, selector: str) -> Result<AgentProfile, str> needs { ProfileNative, std.sys.Env } {
+    if selector.starts_with("/") || selector.starts_with("./") {
+        return agent_registry_explicit(selector)
+    }
+    let .Some(profile) = agent_find_named_inner(cfg, selector, true)? else {
+        return .Err("agent not found; use 'term-llm agents' to list available agents")
+    }
+    .Ok(move profile)
+}
+
+pub fn agent_find(cfg: CliConfig, selector: str, paths: bool = true) -> Result<AgentProfile, str> needs { ProfileNative, std.sys.Env } {
+    if paths && (selector.starts_with("/") || selector.starts_with("./")) {
+        return agent_registry_explicit(selector)
+    }
+    let .Some(profile) = agent_find_named(cfg, selector)? else {
+        return .Err("agent not found; use 'term-llm agents' to list available agents")
+    }
+    .Ok(move profile)
+}
+
+pub fn agent_list(cfg: CliConfig, user_only: bool, builtin_only: bool = false) -> Result<Vec<AgentProfile>, str> needs { ProfileNative, std.sys.Env } {
+    let enabled = builtin_enabled(cfg)?
+    let roots = agent_registry_roots(cfg)?
+    let user_profiles: Vec<AgentProfile> = []
+    let seen: Map<str, bool> = Map.new()
+    let order: Vec<str> = []
+    let groups: Map<str, Vec<AgentProfile>> = Map.new()
+    // Scan in lookup order, then display in Go's stable source/root/key order.
+    for root in roots {
+        // Go treats configured search directories as user-installed for --user.
+        if user_only && root.source != "user" && root.source != "search-path" { continue }
+        let entries = bundle_list(root.path)?
+        entries.sort()
+        let group: Vec<AgentProfile> = []
+        for entry in entries {
+            if !agent_registry_name(entry) || seen.contains_str(entry) { continue }
+            // A catalog lists valid definitions; exact lookup still reports
+            // errors for an earlier unsafe/malformed definition with this key.
+            if agent_registry_read(root.path, entry, entry, root.source) is .Ok(.Some(profile)) {
+                seen.insert(entry.clone(), true)
+                if builtin_only { continue }
+                let listed = profile
+                listed.system = ""
+                if root.source == "user" { user_profiles.push(move listed) }
+                else { group.push(move listed) }
+            }
+        }
+        if !group.is_empty() {
+            order.push(root.path.clone())
+            groups.insert(root.path.clone(), move group)
+        }
+    }
+    let profiles: Vec<AgentProfile> = []
+    if enabled && !user_only {
+        let keys = builtin_names()
+        for key in keys {
+            if seen.contains_str(key) { continue }
+            if builtin_raw(key) is .Some(profile) {
+                profile.system = ""
+                profiles.push(move profile)
+            }
+        }
+    }
+    for profile in user_profiles { profiles.push(profile.clone()) }
+    order.sort()
+    for path in order {
+        if groups.lookup(path) is .Some(group) {
+            for profile in group { profiles.push(profile.clone()) }
+        }
+    }
+    .Ok(profiles)
+}
+
+test "agent registry validates exact portable lookup keys and rejects traversal" {
+    for name in ["reviewer", "QA reviewer", "a.b_c-d", "工程师"] { assert agent_registry_name(name) }
+    for name in ["", ".", "..", "a/b", "a\\b", "a:b", "a?b", "a\nb", "a\u{85}b"] { assert !agent_registry_name(name) }
+    // Directory selectors may be valid paths, but never exact named keys.
+    for path in ["/local/bundle", "./local/bundle", "../local/bundle"] { assert !agent_registry_name(path) }
+    assert agent_registry_safe_path("./local/bundle")
+    assert !agent_registry_safe_path("./local/../bundle")
+}
+
+test "agent registry enables embedded agents by default and validates the switch" {
+    assert builtin_enabled(CliConfig {}).value()?
+    for settings in [r#"{"agents":null}"#, r#"{"agents":{}}"#, r#"{"agents":{"use_builtin":true}}"#] {
+        assert builtin_enabled(CliConfig { profiles: ProfileConfig { settings_json: settings.clone() } }).value()?
+    }
+    assert !builtin_enabled(CliConfig { profiles: ProfileConfig { settings_json: r#"{"agents":{"use_builtin":false}}"# } }).value()?
+    assert builtin_enabled(CliConfig { profiles: ProfileConfig { settings_json: r#"{"agents":{"use_builtin":"false"}}"# } }).is_err()
+}
+
+test "agent registry reads bounded configured roots without changing priority" {
+    let roots = agent_registry_configured(r#"{"agents":{"search_paths":["/z","/a"]}}"#)?.value()?
+    assert roots.len() == 2 && roots[0] == "/z" && roots[1] == "/a"
+    assert agent_registry_configured(r#"{"agents":null}"#)?.value()?.is_empty()
+    assert agent_registry_configured(r#"{"agents":{"search_paths":["./a"]}}"#)?.is_err()
+    assert agent_registry_configured(r#"{"agents":{"search_paths":["/1","/2","/3","/4","/5","/6","/7","/8","/9"]}}"#)?.is_err()
+}

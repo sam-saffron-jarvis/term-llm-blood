@@ -1,0 +1,196 @@
+namespace harness
+
+priv struct InfoLineSpans {
+    index: u64 = 0,
+    start: u64 = 0,
+}
+
+// Locate intersections with the original runs only after choosing the wrap
+// boundary. Styles are reopened on each row, not carried in terminal state.
+priv fn info_lines_emit(mut row: str, mut cursor: InfoLineSpans, spans: [InfoSpan], from: u64, to: u64, replacement: bool, color: bool) {
+    while cursor.index < spans.len() && cursor.start < to {
+        let span = spans[cursor.index]
+        let end = cursor.start + span.text.len()
+        if end > from {
+            let a = std.num.max(from, cursor.start) - cursor.start
+            let b = std.num.min(to, end) - cursor.start
+            if a < b {
+                if replacement {
+                    row.push(info_style(span.role, "�", color))
+                    return
+                }
+                let value = span.text[a..b].clone()
+                if span.role == "strike" {
+                    row.push(info_style("strike", info_style("prose", value, color), color))
+                } else { row.push(info_style(span.role, value, color)) }
+            }
+        }
+        if end > to { return }
+        cursor.start = end
+        cursor.index += 1
+    }
+}
+
+// Prefixes contain only text and our own SGR sequences. Only very narrow
+// terminals need clipping; map the visible byte cutoff back to styled bytes.
+priv fn info_lines_prefix(raw: str, plain: str, cells: u64, available: u64) -> str {
+    if cells <= available { return raw.clone() }
+    let cut: u64 = 0
+    let used: u64 = 0
+    while cut < plain.len() {
+        let cluster = std.text.cluster_at(plain, cut)
+        if cluster.width > available - used { break }
+        used += cluster.width
+        cut = cluster.end
+    }
+    if cut == 0 { return "" }
+    if plain.len() == raw.len() { return raw[..cut].clone() }
+    let at: u64 = 0
+    let bytes: u64 = 0
+    while bytes < cut {
+        if raw.byte(at) == 0x1b {
+            // ui_paint_plain recognizes the same SGR-only prefix grammar.
+            let end = at + 2
+            while end < raw.len() && ((raw.byte(end) >= '0' && raw.byte(end) <= ':') || raw.byte(end) == ';') {
+                end += 1
+            }
+            if at + 1 < raw.len() && raw.byte(at + 1) == '[' && end < raw.len() && raw.byte(end) == 'm' {
+                at = end + 1
+                continue
+            }
+        }
+        at += 1
+        bytes += 1
+    }
+    "${raw[..at]}\u{1b}[m"
+}
+
+/// Wrap sanitized Markdown spans to terminal cells, including styled prefixes.
+pub fn info_lines(spans: [InfoSpan], width: u64, first: str, rest: str, color: bool) -> Vec<str> {
+    let plain = ""
+    for span in spans { plain.push(span.text) }
+    // Segment the full string: a grapheme may cross an inline style boundary.
+    let first_plain = ui_paint_plain(first)
+    let rest_plain = ui_paint_plain(rest)
+    let first_cells = std.text.str_width(first_plain)
+    let rest_cells = std.text.str_width(rest_plain)
+    let cols = std.num.max(width, 1)
+    let rows: Vec<str> = []
+    let cursor = InfoLineSpans {}
+    let from: u64 = 0
+    // Go measures each scalar at word boundaries, but hard wrapping must
+    // never tear apart a joined emoji. Use the wider estimate only to break
+    // at a space, and only if the line really needs wrapping.
+    let joined = plain.contains("\u{200d}") && std.text.str_width(plain) > cols
+    let splitting = false
+    while true {
+        let raw = if rows.is_empty() { first } else { rest }
+        let prefix = if rows.is_empty() { first_plain } else { rest_plain }
+        let cells = if rows.is_empty() { first_cells } else { rest_cells }
+        let need = if from == plain.len() || plain.byte(from) == '\n' { 0 }
+            else { std.num.min(std.text.cluster_at(plain, from).width, cols) }
+        let row = info_lines_prefix(raw, prefix, cells, cols - need)
+        let room = cols - (if cells <= cols - need { cells } else { std.text.str_width(ui_paint_plain(row)) })
+        let at = from
+        let used: u64 = 0
+        let word_cells: u64 = 0
+        let gap_start = from
+        let gap_end = from
+        let replacement = false
+        while at < plain.len() && plain.byte(at) != '\n' {
+            let cluster = std.text.cluster_at(plain, at)
+            let space = cluster.end == at + 1 && plain.byte(at) == ' '
+            if space {
+                if at != gap_end || at == from { gap_start = at }
+                gap_end = cluster.end
+            }
+            // Go wraps words before hard-splitting long ones. A fragment
+            // finishing an oversized word therefore ends its own logical row.
+            if joined {
+                for ch in plain[at..cluster.end].chars() { word_cells += std.text.char_width(ch) }
+                if word_cells > room && gap_start > from { break }
+            }
+            if splitting && space && at > from { break }
+            if cluster.width > room - used {
+                if at == from {
+                    // A wide grapheme cannot be displayed in a one-cell row.
+                    replacement = true
+                    at = cluster.end
+                }
+                break
+            }
+            used += cluster.width
+            at = cluster.end
+        }
+        let to = at
+        let next = at
+        let hard = at < plain.len() && plain.byte(at) == '\n'
+        let end = at == plain.len()
+        if hard {
+            next += 1
+        } else if !end && !replacement && gap_start > from {
+            // A separator that caused the overflow may extend past the scan.
+            to = gap_start
+            next = gap_end
+            while next < plain.len() && plain.byte(next) == ' ' {
+                let cluster = std.text.cluster_at(plain, next)
+                if cluster.end != next + 1 { break }
+                next = cluster.end
+            }
+            if next < plain.len() && plain.byte(next) == '\n' {
+                hard = true
+                next += 1
+            }
+        }
+        splitting = !end && !hard && gap_start == from && next == at && plain.byte(at) != ' '
+        info_lines_emit(mut row, mut cursor, spans, from, to, replacement, color)
+        rows.push(move row)
+        if end || (!hard && next == plain.len()) { return rows }
+        from = next
+    }
+    rows
+}
+
+test "info lines wrap words across span boundaries and retain styling" {
+    let spans = [InfoSpan { text: "one " }, InfoSpan { text: "two th", role: "strong" }, InfoSpan { text: "ree" }]
+    let quote = info_style("quote", "│ ", true)
+    let rows = info_lines(spans, 9, quote, "  ", true)
+    assert rows.len() == 2
+    assert rows[0] == "${quote}${info_style("prose", "one ", true)}${info_style("strong", "two", true)}"
+    assert rows[1] == "  ${info_style("strong", "th", true)}${info_style("prose", "ree", true)}"
+}
+
+test "info lines split long words without splitting a cross-span grapheme" {
+    let spans = [InfoSpan { text: "a界e" }, InfoSpan { text: "\u{0301}z", role: "strong" }]
+    let rows = info_lines(spans, 3, "", "", true)
+    assert rows.len() == 2
+    assert ui_paint_plain(rows[0]) == "a界"
+    assert ui_paint_plain(rows[1]) == "e\u{0301}z"
+    let narrow = info_lines([InfoSpan { text: "界x" }], 1, "123. ", "   ", false)
+    assert narrow.len() == 2
+    assert narrow[0] == "�"
+    assert narrow[1] == "x"
+}
+
+test "info lines preserve hard breaks and discard wrapping separators" {
+    let rows = info_lines([InfoSpan { text: "aa    bb\n\nc\n" }], 5, "> ", "  ", false)
+    assert rows.len() == 5
+    assert rows[0] == "> aa"
+    assert rows[1] == "  bb"
+    assert rows[2] == "  "
+    assert rows[3] == "  c"
+    assert rows[4] == "  "
+}
+
+test "info lines clip wide styled prefixes without losing a hard break" {
+    let prefix = info_style("heading", "## ", true)
+    let rows = info_lines([InfoSpan { text: "界   \nx" }], 3, prefix, "", true)
+    assert rows.len() == 2
+    assert rows[0] == "${info_style("heading", "#", true)}${info_style("prose", "界", true)}"
+    assert ui_paint_plain(rows[1]) == "x"
+}
+
+test "a hard-split word ends before the next word" {
+    let rows = info_lines([InfoSpan { text:"abcdefghij abc" }], 8, "", "", false)
+    assert rows.len() == 3 && rows[0] == "abcdefgh" && rows[1] == "ij" && rows[2] == "abc"
+}

@@ -1,0 +1,341 @@
+namespace harness
+
+pub struct MdLexJsToken {
+    pub end: u64,
+    pub kind: str,
+    pub regex_next: bool = false,
+}
+
+pub fn md_lex_js_next(line: str, at: u64) -> u64 {
+    at + std.text.scalar_len(line.byte(at))
+}
+
+pub fn md_lex_js_space(line: str, at: u64) -> bool {
+    std.text.is_whitespace(std.text.decode_char(line, at).c)
+}
+
+pub fn md_lex_js_digit(ch: u8) -> bool {
+    ch >= '0' && ch <= '9'
+}
+
+pub fn md_lex_js_alpha(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+}
+
+pub fn md_lex_js_hex(ch: u8) -> bool {
+    md_lex_js_digit(ch) || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+}
+
+pub fn md_lex_js_wordchar(line: str, at: u64) -> bool {
+    if at == line.len() { return false }
+    let ch = line.byte(at)
+    md_lex_js_alpha(ch) || md_lex_js_digit(ch) || ch == '_' ||
+        (ch >= 128 && std.text.is_alphanumeric(std.text.decode_char(line, at).c))
+}
+
+pub fn md_lex_js_name_part(line: str, at: u64, first: bool) -> u64 {
+    let ch = line.byte(at)
+    if ch == '$' || (ch == '_' && first) || md_lex_js_alpha(ch) || md_lex_js_digit(ch) {
+        return at + 1
+    }
+    if ch >= 128 && std.text.is_alphanumeric(std.text.decode_char(line, at).c) {
+        return md_lex_js_next(line, at)
+    }
+    if ch == '\\' && line.len() - at >= 6 && line.byte(at + 1) == 'u' {
+        for i in at + 2 .. at + 6 {
+            if !md_lex_js_hex(line.byte(i)) { return at }
+        }
+        return at + 6
+    }
+    at
+}
+
+pub fn md_lex_js_word(line: str, at: u64) -> MdLexJsToken {
+    if md_lex_js_alpha(line.byte(at)) {
+        let end = at + 1
+        while end < line.len() && md_lex_js_alpha(line.byte(end)) { end += 1 }
+        if !md_lex_js_wordchar(line, end) {
+            let kind = match line[at..end] {
+                "for" | "in" | "while" | "do" | "break" | "return" | "continue" | "switch" |
+                "case" | "default" | "if" | "else" | "throw" | "try" | "catch" | "finally" |
+                "new" | "delete" | "typeof" | "instanceof" | "void" | "yield" | "this" | "of" => "keyword",
+                "var" | "let" | "with" | "function" => "declaration",
+                "abstract" | "async" | "await" | "boolean" | "byte" | "char" | "class" | "const" |
+                "debugger" | "double" | "enum" | "export" | "extends" | "final" | "float" | "goto" |
+                "implements" | "import" | "int" | "interface" | "long" | "native" | "package" | "private" |
+                "protected" | "public" | "short" | "static" | "super" | "synchronized" | "throws" |
+                "transient" | "using" | "volatile" => "reserved",
+                "true" | "false" | "null" | "NaN" | "Infinity" | "undefined" => "constant",
+                "Array" | "Boolean" | "Date" | "Error" | "Function" | "Math" | "netscape" | "Number" |
+                "Object" | "Packages" | "RegExp" | "String" | "Promise" | "Proxy" | "sun" | "decodeURI" |
+                "decodeURIComponent" | "encodeURI" | "encodeURIComponent" | "eval" | "isFinite" | "isNaN" |
+                "isSafeInteger" | "parseFloat" | "parseInt" | "document" | "window" => "builtin",
+                _ => "",
+            }
+            if kind != "" {
+                let regex_next = kind == "keyword" || kind == "declaration"
+                return MdLexJsToken { end: end, kind: move kind, regex_next: regex_next }
+            }
+        }
+    }
+    let end = md_lex_js_name_part(line, at, true)
+    if end == at { return MdLexJsToken { end: md_lex_js_next(line, at), kind: "error" } }
+    while end < line.len() {
+        let next = md_lex_js_name_part(line, end, false)
+        if next == end { break }
+        end = next
+    }
+    MdLexJsToken { end: end, kind: "name" }
+}
+
+pub fn md_lex_js_number(line: str, at: u64) -> MdLexJsToken {
+    let limit = line.len()
+    let end = at + 1
+    while end < limit && md_lex_js_digit(line.byte(end)) { end += 1 }
+    if end < limit && line.byte(end) == '.' {
+        end += 1
+        while end < limit && md_lex_js_digit(line.byte(end)) { end += 1 }
+        return MdLexJsToken { end: end, kind: "float" }
+    }
+    if end < limit && (line.byte(end) == 'e' || line.byte(end) == 'E') {
+        let tail = end + 1
+        if tail < limit && (line.byte(tail) == '+' || line.byte(tail) == '-') { tail += 1 }
+        if tail < limit && md_lex_js_digit(line.byte(tail)) {
+            while tail < limit && md_lex_js_digit(line.byte(tail)) { tail += 1 }
+            return MdLexJsToken { end: tail, kind: "float" }
+        }
+    }
+    if line.byte(at) == '0' && at + 2 < limit {
+        let base = line.byte(at + 1)
+        let tail = at + 2
+        while tail < limit {
+            let ch = line.byte(tail)
+            if !((base == 'x' || base == 'X') && md_lex_js_hex(ch)) &&
+                !((base == 'o' || base == 'O') && ch >= '0' && ch <= '7') &&
+                !((base == 'b' || base == 'B') && (ch == '0' || ch == '1')) { break }
+            tail += 1
+        }
+        if tail > at + 2 {
+            let kind = match base { 'x' | 'X' => "hex", 'o' | 'O' => "octal", _ => "binary" }
+            return MdLexJsToken { end: tail, kind: kind }
+        }
+    }
+    while end < limit && (md_lex_js_digit(line.byte(end)) || line.byte(end) == '_') { end += 1 }
+    MdLexJsToken { end: end, kind: "integer" }
+}
+
+pub fn md_lex_js_quote_end(line: str, at: u64, quote: u8) -> u64 {
+    let i = at + 1
+    let fallback = at
+    while i < line.len() {
+        let ch = line.byte(i)
+        if ch == quote { return i + 1 }
+        if ch == '\\' && i + 1 < line.len() {
+            let next = line.byte(i + 1)
+            if next == quote { fallback = i + 2 }
+            if next == quote || next == '\\' {
+                i += 2
+                continue
+            }
+        }
+        i = md_lex_js_next(line, i)
+    }
+    // The Chroma pattern also allows a backslash as a literal if the escape
+    // branch fails to find a closing quote.
+    fallback
+}
+
+pub fn md_lex_js_regex_end(line: str, at: u64) -> u64 {
+    let i = at + 1
+    let bracket = false
+    while i < line.len() {
+        let ch = line.byte(i)
+        if ch == '\\' {
+            i += 1
+            if i == line.len() { return at }
+        } else if bracket {
+            if ch == ']' { bracket = false }
+        } else if ch == '[' {
+            bracket = true
+        } else if ch == '/' {
+            if i == at + 1 { return at }
+            i += 1
+            while i < line.len() {
+                let flag = line.byte(i)
+                if !(flag == 'g' || flag == 'i' || flag == 'm' || flag == 'u' || flag == 'y') { break }
+                i += 1
+            }
+            return if md_lex_js_wordchar(line, i) { at } else { i }
+        }
+        i = md_lex_js_next(line, i)
+    }
+    at
+}
+
+pub fn md_lex_js_operator_end(line: str, at: u64) -> u64 {
+    let rest = line[at..line.len()]
+    if rest.starts_with("++") || rest.starts_with("--") || rest.starts_with("&&") || rest.starts_with("||") {
+        return at + 2
+    }
+    let ch = line.byte(at)
+    if ch == '~' || ch == '?' || ch == ':' || (ch == '\\' && at + 1 == line.len()) { return at + 1 }
+    if !(ch == '<' || ch == '>' || ch == '=' || ch == '!' || ch == '-' || ch == '+' ||
+        ch == '*' || ch == '%' || ch == '&' || ch == '|' || ch == '^' || ch == '/') { return at }
+    let end = at + 1
+    if end < line.len() && line.byte(end) == ch && (ch == '<' || ch == '>' || ch == '=') {
+        end += 1
+        if ch == '>' && end < line.len() && line.byte(end) == '>' { end += 1 }
+    }
+    if end < line.len() && line.byte(end) == '=' { end += 1 }
+    end
+}
+
+pub fn md_lex_js_root(line: str, at: u64, regex: bool, mut no_block_close: bool) -> MdLexJsToken {
+    let limit = line.len()
+    let ch = line.byte(at)
+    let rest = line[at..limit]
+    if md_lex_js_space(line, at) {
+        let end = md_lex_js_next(line, at)
+        while end < limit && md_lex_js_space(line, end) { end = md_lex_js_next(line, end) }
+        return MdLexJsToken { end: end, kind: "text", regex_next: regex }
+    }
+    if at == 0 && (rest.starts_with("#!/") || rest.starts_with("#! /")) {
+        return MdLexJsToken { end: limit, kind: "hashbang" }
+    }
+    if rest.starts_with("<!--") { return MdLexJsToken { end: at + 4, kind: "comment", regex_next: regex } }
+    if rest.starts_with("//") { return MdLexJsToken { end: limit, kind: "line_comment" } }
+    if !no_block_close && rest.starts_with("/*") {
+        let close = line.find_from("*/", at + 2) ?? limit
+        if close < limit { return MdLexJsToken { end: close + 2, kind: "block_comment", regex_next: regex } }
+        // No later opener can have a close either; avoid rescanning the suffix.
+        no_block_close = true
+    }
+    if regex && ch == '/' {
+        let end = md_lex_js_regex_end(line, at)
+        if end > at { return MdLexJsToken { end: end, kind: "regex" } }
+        return MdLexJsToken { end: limit, kind: "error" }
+    }
+    if md_lex_js_digit(ch) { return md_lex_js_number(line, at) }
+    if rest.starts_with("...") { return MdLexJsToken { end: at + 3, kind: "punctuation" } }
+    if rest.starts_with("=>") { return MdLexJsToken { end: at + 2, kind: "punctuation" } }
+    let end = md_lex_js_operator_end(line, at)
+    if end > at { return MdLexJsToken { end: end, kind: "operator", regex_next: true } }
+    if ch == '{' || ch == '(' || ch == '[' || ch == ';' || ch == ',' {
+        return MdLexJsToken { end: at + 1, kind: "punctuation", regex_next: true }
+    }
+    if ch == '}' || ch == ')' || ch == ']' || ch == '.' { return MdLexJsToken { end: at + 1, kind: "punctuation" } }
+    if ch == '"' || ch == '\'' {
+        let close = md_lex_js_quote_end(line, at, ch)
+        if close > at {
+            return MdLexJsToken { end: close, kind: if ch == '"' { "double" } else { "single" } }
+        }
+    }
+    md_lex_js_word(line, at)
+}
+
+pub fn md_lex_js_role(kind: str) -> str {
+    match kind {
+        "keyword" | "declaration" | "reserved" | "constant" => "blue",
+        "name" => "green",
+        "integer" | "float" | "hex" | "octal" | "binary" => "purple",
+        "single" | "double" | "template" | "interp" | "regex" => "yellow",
+        "operator" => "pink",
+        "comment" | "hashbang" | "line_comment" | "block_comment" => "gray",
+        "error" => "red",
+        _ => "white",
+    }
+}
+
+/// Tokenize a sanitized physical line with the JavaScript Chroma rule order.
+/// Keep token kinds distinct until emission, even when their colors coincide.
+pub fn md_lex_js(line: str) -> Vec<InfoSpan> {
+    let out: Vec<InfoSpan> = []
+    let states: Vec<u8> = []
+    let at: u64 = 0
+    let start: u64 = 0
+    let kind = ""
+    let no_block_close = false
+    let regex = !line.is_empty() && (md_lex_js_space(line, 0) || line.starts_with("/") || line.starts_with("<!--"))
+    while at < line.len() {
+        let ch = line.byte(at)
+        let state = if states.is_empty() { 0 } else { states[states.len() - 1] }
+        let token = if state == 1 {
+            if ch == '`' {
+                let _ = states.pop() ?? 0
+                MdLexJsToken { end: at + 1, kind: "template" }
+            } else if ch == '$' && at + 1 < line.len() && line.byte(at + 1) == '{' {
+                states.push(2)
+                MdLexJsToken { end: at + 2, kind: "interp" }
+            } else {
+                let end = at + 1
+                if ch == '\\' && end < line.len() {
+                    end = md_lex_js_next(line, end)
+                } else if ch != '\\' && ch != '$' {
+                    end = md_lex_js_next(line, at)
+                    while end < line.len() && line.byte(end) != '`' && line.byte(end) != '\\' && line.byte(end) != '$' {
+                        end = md_lex_js_next(line, end)
+                    }
+                }
+                MdLexJsToken { end: end, kind: "template" }
+            }
+        } else if state == 2 && ch == '}' {
+            let _ = states.pop() ?? 0
+            MdLexJsToken { end: at + 1, kind: "interp" }
+        } else if ch == '`' {
+            states.push(1)
+            MdLexJsToken { end: at + 1, kind: "template" }
+        } else {
+            md_lex_js_root(line, at, regex, mut no_block_close)
+        }
+        if kind != token.kind || at - start >= 8192 {
+            if start < at { out.push(InfoSpan { text: line[start..at].clone(), role: md_lex_js_role(kind) }) }
+            kind = token.kind.clone()
+            start = at
+        }
+        regex = token.regex_next
+        at = token.end
+    }
+    if start < at { out.push(InfoSpan { text: line[start..at].clone(), role: md_lex_js_role(kind) }) }
+    out
+}
+
+pub fn md_lex_js_test_roles(line: str) -> str {
+    let roles = ""
+    for span in md_lex_js(line) {
+        roles.push(span.role)
+        roles.push(":")
+        roles.push(span.text)
+        roles.push("|")
+    }
+    roles
+}
+
+test "markdown JavaScript declarations, builtins, operators, numbers and comments" {
+    assert md_lex_js_test_roles("const café = Math.max(0x2a, -1.5); // 雪") ==
+        "blue:const|white: |green:café|white: |pink:=|white: |white:Math|white:.|green:max|white:(|purple:0x2a|white:,|white: |pink:-|purple:1.5|white:);|white: |gray:// 雪|"
+    assert md_lex_js_test_roles("#!/usr/bin/env node") == "gray:#!/usr/bin/env node|"
+    assert md_lex_js_test_roles("a / b /* comment */ / c") ==
+        "green:a|white: |pink:/|white: |green:b|white: |gray:/* comment */|white: |pink:/|white: |green:c|"
+}
+
+test "markdown JavaScript regex, escaped strings and template interpolation" {
+    assert md_lex_js_test_roles(r"return /a[\/]b/gi.test('c\'d')") ==
+        r"blue:return|white: |yellow:/a[\/]b/gi|white:.|green:test|white:(|yellow:'c\'d'|white:)|"
+    assert md_lex_js_test_roles(r"`hi ${name + `${2}`}!`") ==
+        r"yellow:`hi |yellow:${|green:name|white: |pink:+|white: |yellow:`|yellow:${|purple:2|yellow:}|yellow:`|yellow:}|yellow:!`|"
+}
+
+test "markdown JavaScript unfinished lines retain every source byte" {
+    assert md_lex_js_test_roles("let x = \"雪") == "blue:let|white: |green:x|white: |pink:=|white: |red:\"|green:雪|"
+    assert md_lex_js_test_roles("return /[未完") == "blue:return|white: |red:/[未完|"
+    assert md_lex_js_test_roles("a /* b /* c") == "green:a|white: |pink:/*|white: |green:b|white: |pink:/*|white: |green:c|"
+    let lines = ["", "\t  ", "const 雪 = 🙂", "é \"\"", r"`雪 ${名 + `内\", "/*unfinished", r"\u0061_⛄$"]
+    for line in lines {
+        let joined = ""
+        for span in md_lex_js(line) {
+            assert !span.text.is_empty()
+            joined.push(span.text)
+        }
+        assert joined == line
+    }
+}

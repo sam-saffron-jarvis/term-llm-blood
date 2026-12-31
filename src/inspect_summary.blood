@@ -1,0 +1,92 @@
+namespace harness
+
+// An individual provider usage value can fill a u64; don't wrap totals.
+priv fn inspect_summary_add(total: u64, value: u64) -> u64 {
+    let ceiling: u64 = 18446744073709551615
+    total + std.num.min(value, ceiling - total)
+}
+
+priv fn inspect_summary_duration(ns: u64) -> str {
+    if ns < 1000000000 { return "${ns / 1000000}ms" }
+    let out = std.bytes.Bytes.new()
+    ui_spin_elapsed(mut out, ns)
+    out.to_str() ?? ""
+}
+
+// Pack related metrics if there is room, otherwise give each its own row.
+priv fn inspect_summary_group(mut rows: Vec<str>, fields: [str], cols: u64) {
+    let row = ""
+    for field in fields {
+        if row.is_empty() { row = field.clone(); continue }
+        let next = "$row · $field"
+        if std.text.str_width(next) <= cols {
+            row = next
+        } else {
+            rows.push(info_screen_fit(row, cols))
+            row = field.clone()
+        }
+    }
+    if !row.is_empty() { rows.push(info_screen_fit(row, cols)) }
+}
+
+priv fn inspect_summary(s: ChatState, cols: u64) -> Vec<str> {
+    if cols == 0 { return [] }
+    let model = ask_status_single_line(s.model).trim()
+    let label = if model.is_empty() { "Unknown" } else { model.clone() }
+    let turns: u64 = 0
+    let replies: u64 = 0
+    let failures: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let total: u64 = 0
+    let last: u64 = 0
+    for msg in s.history {
+        input = inspect_summary_add(input, msg.input)
+        output = inspect_summary_add(output, msg.output)
+        if msg.role == "user" { turns += 1 }
+        if msg.role == "assistant" {
+            // The originating user message is also flagged when a turn fails.
+            if msg.failed { failures += 1 } else { replies += 1 }
+            total = inspect_summary_add(total, msg.elapsed)
+            last = msg.elapsed
+        }
+    }
+    let rows: Vec<str> = [info_screen_fit("Model: $label", cols)]
+    inspect_summary_group(mut rows, ["Messages: ${s.history.len()}", "Turns: $turns", "Replies: $replies", "Failures: $failures"], cols)
+    inspect_summary_group(mut rows, ["Input tokens: $input", "Output tokens: $output"], cols)
+    if total > 0 {
+        let fields: Vec<str> = ["Total time: ${inspect_summary_duration(total)}"]
+        if last > 0 { fields.push("Last turn: ${inspect_summary_duration(last)}") }
+        inspect_summary_group(mut rows, fields.view_of(), cols)
+    } else {
+        rows.push(info_screen_fit("Timing: unavailable", cols))
+    }
+    rows
+}
+
+test "inspector summarizes usage and counts a failed turn once" {
+    let s = ChatState {
+        model: "new-model", system: "never render this prompt",
+        history: [ChatMsg { role: "user", text: "never render this message" },
+                  ChatMsg { role: "assistant", text: "reply", input: 13, output: 5, elapsed: 1200000000 },
+                  ChatMsg { role: "user", text: "question", failed: true },
+                  ChatMsg { role: "assistant", text: "error", failed: true, elapsed: 800000000 }],
+    }
+    let summary = ""
+    for row in inspect_summary(s, 80) { summary.push("$row\n") }
+    for metric in ["new-model", "Messages: 4", "Turns: 2", "Replies: 1", "Failures: 1", "Input tokens: 13", "Output tokens: 5", "Total time: 2s", "Last turn: 800ms"] {
+        assert summary.contains(metric)
+    }
+    assert !summary.contains("never render")
+}
+
+test "inspector summary sanitizes model names and fits terminal columns" {
+    let s = ChatState { model: "界\x1b[2J\nx\r\u{2028}y" }
+    let rows = inspect_summary(s, 16)
+    assert rows[0] == "Model: 界 x y"
+    for row in rows {
+        assert std.text.str_width(row) <= 16
+        assert !row.contains("\n") && !row.contains("\r") && !row.contains("\x1b")
+    }
+    assert inspect_summary(s, 0).is_empty()
+}

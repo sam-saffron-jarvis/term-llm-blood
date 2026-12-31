@@ -1,0 +1,47 @@
+namespace harness
+
+priv fn ocg_tool(raw: str) -> Result<str,str> {
+    ocg_tool_decode(raw) catch { _ => .Err("invalid Gemini function tool") }
+}
+
+priv fn ocg_tool_decode(raw: str) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    let invalid = "invalid Gemini function tool"
+    if b09_check_fragment(raw)? != .Object { return .Err(invalid) }
+    let tool = std.json.Cursor.new(raw)
+    if tool.field("type")?.as_str()? != "function" || !oc_assistant_unique(tool)? { return .Err(invalid) }
+    let name = tool.field("name")?
+    if name.as_str()?.is_empty() { return .Err(invalid) }
+    let parameters = tool.field("parameters")?
+    let schema = match parameters.kind()? {
+        .Object => ocg_schema(std.text.from_utf8_slice(parameters.raw()?)?)?,
+        .Null => "{\"type\":\"OBJECT\"}",
+        _ => return .Err(invalid),
+    }
+
+    let out = "{\"functionDeclarations\":[{\"name\":"
+    out.push(std.text.from_utf8_slice(name.raw()?)?)
+    while (tool.next_field()?) is .Some(field) {
+        if field.key_eq("description") {
+            if !field.value.as_str()?.is_empty() {
+                b09_push_member(mut out, "description", std.text.from_utf8_slice(field.value.raw()?)?)
+            }
+            break
+        }
+    }
+    b09_push_member(mut out, "parameters", schema)
+    out.push("}]}")
+    .Ok(out)
+}
+
+test "Gemini tool wraps a single declaration and converts parameters" {
+    let raw = "{\"type\":\"function\",\"name\":\"lookup\",\"description\":\"find\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false}}"
+    assert ocg_tool(raw) == .Ok("{\"functionDeclarations\":[{\"name\":\"lookup\",\"description\":\"find\",\"parameters\":{\"type\":\"OBJECT\"}}]}")
+    assert ocg_tool("{\"type\":\"function\",\"name\":\"ping\",\"description\":\"\",\"parameters\":null}") == .Ok("{\"functionDeclarations\":[{\"name\":\"ping\",\"parameters\":{\"type\":\"OBJECT\"}}]}")
+}
+
+test "Gemini tool rejects invalid flat function definitions" {
+    let raw = "{\"type\":\"function\",\"name\":\"ping\",\"parameters\":null}"
+    assert ocg_tool(raw.replace("null", "[]")).is_err()
+    assert ocg_tool(raw.replace("null", "null,\"description\":false")).is_err()
+    assert ocg_tool(raw.replace("function", "custom")).is_err()
+}

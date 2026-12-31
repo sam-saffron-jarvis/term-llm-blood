@@ -1,0 +1,124 @@
+/* Blood owns the discovery decision and operation path. curl, credentials,
+ * existing wire codecs, and the cancellation deadline stay in this process.
+ * No local provider key or endpoint is consulted for an authorized mount. */
+extern int pv_d33_mode(json_t *, const char *);
+extern int d33_headers(const char *, const char *, int, struct curl_slist **);
+extern json_t *d33_body(const PvSpec *, json_t *, json_t *, const char *);
+extern int d34_tag(char *, size_t, const char *);
+extern int d34_extra_headers(const char *, struct curl_slist **);
+
+enum { D33_DISCOVERY=1, D33_READY, D33_CATALOG, D33_STREAM };
+static int d33_http(int phase, const char *url, const char *wire) {
+    const int discovery = phase == D33_DISCOVERY;
+    uint64_t now = oc_ms();
+    if (!now || now >= pv.delegated.deadline) return 0;
+    uint64_t ms = pv.delegated.deadline - now;
+    pv.delegated.phase = phase;
+    if (d33_headers(pv.spec->name, pv.delegated.token, discovery, &pv.headers) ||
+        (phase == D33_CATALOG && d34_extra_headers(pv.spec->name, &pv.headers)) ||
+        http_start(url, wire, discovery && ms > 10000 ? 10000 : ms)) return 0;
+    pv.running = 1;
+    if (wire) gpt_start_provider(!strcmp(pv.name,"zen") ? "chat" : pv.spec->wire);
+    return 1;
+}
+
+// 3 is allowed only before doing I/O, never after a failed native attempt.
+uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t nl,
+                        const uint8_t *model,size_t ml,uint64_t ms) {
+    if (pv.running || pv.delegated.phase || pv.oc.active || !ms || ms>86400000) return 0;
+    if (nl) {
+        char id[sizeof pv.name];
+        if (nl>=sizeof id || ml || memchr(name,0,nl)) return 0;
+        memcpy(id,name,nl);id[nl]=0;
+        if (!pv.root) return 3;
+        if (!pv_spec(id) && !pv_entry(pv.root,id)) return 3; // Preserve the registry unknown-provider diagnostic.
+        int selection=pv_d33_mode(pv.root,id);
+        if (!selection) return 3;
+        if (selection<0) return 0;
+        if (json_is_false(json_object_get(pv_entry(pv.root,id),"enabled"))) return 5;
+        if (choose(path,n,id)) return 0;
+    } else if (!ml || !pv.spec || !pv.sdk) return 3;
+    if (!pv.sdk) return 3;
+    if (ml && (json_is_true(json_object_get(pv.entry,"use_websocket")) || *field(pv.entry,"service_tier"))) return 3;
+    // Catalog support does not authorize changing inference transports.
+    if (ml && (!strcmp(pv.name,"chatgpt") || !strcmp(pv.name,"copilot") || !strcmp(pv.name,"grok"))) return 3;
+    // Keep Go's alias/effort resolver when a provider needs custom model metadata.
+    json_t *models=json_object_get(pv.entry,"models"), *item;
+    if (ml && models) {
+        size_t i;
+        if (!json_is_array(models)) return 3;
+        json_array_foreach(models,i,item) if (!json_is_string(item)) return 3;
+    }
+    if (ml && (!strcmp(pv.name,"vllm") || !strcmp(pv.spec->name,"openai_compatible")) && *field(pv.entry,"reasoning_effort")) return 3;
+    if (ml && !strcmp(pv.name,"venice") && memchr(model,':',ml)) return 3;
+    int mode = pv_d33_mode(pv.root,pv.name);
+    if (!mode) return 3;
+    if (mode!=1 || ml>=sizeof pv.delegated.model || (ml && memchr(model,0,ml))) return 0;
+    json_t *proxy = json_object_get(pv.root,"proxy");
+    const char *root=field(proxy,"url"), *token=field(proxy,"token");
+    size_t len=strlen(root);
+    if (!img_valid_root(root) || len>=sizeof pv.delegated.root || !*token ||
+        strlen(token)>=sizeof pv.delegated.token) return 3;
+    pv.sdk = 0;
+    pv.delegated.phase=D33_DISCOVERY;
+    if (ml) {
+        memcpy(pv.delegated.model,model,ml);
+        if (!pv_allowed(pv.entry,pv.delegated.model)) goto fail;
+    }
+    memcpy(pv.delegated.root,root,len+1);
+    if (len && root[len-1]=='/') pv.delegated.root[len-1]=0;
+    strcpy(pv.delegated.token,token);
+    if (!cfg_provider_token(pv.path,root,pv.delegated.token,sizeof pv.delegated.token)) goto fail;
+    if (!d34_tag(pv.delegated.token, sizeof pv.delegated.token, field(proxy,"tag"))) goto fail;
+    uint64_t now=oc_ms();
+    if (!now) goto fail;
+    pv.delegated.deadline=now+ms;
+    char url[2200];
+    snprintf(url,sizeof url,"%s/_proxy/client/v2/providers",pv.delegated.root);
+    if (d33_http(D33_DISCOVERY,url,NULL)) return 2;
+fail:
+    pv_cancel();return 0;
+}
+uint64_t term_d33_name(uint8_t *out,size_t cap) {
+    size_t n=strlen(pv.name);
+    if (!pv.delegated.phase || n>cap) return 0;
+    memcpy(out,pv.name,n);return n;
+}
+uint64_t term_d33_read(uint8_t *out,size_t cap) {
+    long code=0;
+    int phase=pv.delegated.phase;
+    if ((phase!=D33_DISCOVERY && phase!=D33_CATALOG) || !pv.running || !pv.easy ||
+        curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || code!=200 ||
+        !pv.length || pv.length>cap) return 0;
+    size_t n=pv.length;
+    memcpy(out,pv.bytes,n);
+    close_http();free(pv.bytes);pv.bytes=NULL;pv.length=pv.capacity=0;pv.running=0;
+    // Page requests reuse only this snapshot and the original deadline.
+    pv.delegated.phase=D33_READY;
+    return n;
+}
+uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,size_t sl,
+                         const uint8_t *body,size_t len,const uint8_t *thinking,size_t tl) {
+    char settings[512];
+    if (tl >= sizeof settings || (tl && (strcmp(pv.name,"gemini") || !len || memchr(thinking,0,tl)))) return 0;
+    if (tl) memcpy(settings,thinking,tl);
+    settings[tl]=0;
+    if (pv.delegated.phase!=D33_READY || pv.running || !n || n>512 || mount[0]!='/' ||
+        mount[n-1]=='/' || memchr(mount,0,n) || !sl || sl>4096 || suffix[0]!='/' ||
+        memchr(suffix,0,sl) || len>GPT_LIMIT || (!!len != !!*pv.delegated.model)) return 0;
+    char url[6800];
+    int end=snprintf(url,sizeof url,"%s%.*s",pv.delegated.root,(int)n,(const char *)mount);
+    if (end<1 || !img_valid_root(url) || (size_t)end+sl>=sizeof url) return 0;
+    memcpy(url+end,suffix,sl);url[end+sl]=0;
+    if (!len) return d33_http(D33_CATALOG,url,NULL);
+    json_t *message=json_loadb((const char*)body,len,JSON_REJECT_DUPLICATES,NULL);
+    const char *selected=pv.delegated.model;
+    if (!strcmp(pv.name,"zen") && (!strcasecmp(selected,"bigpickle") || !strcasecmp(selected,"big_pickle"))) selected="big-pickle";
+    json_t *data=message && !strcmp(field(message,"model"),selected)
+        ? d33_body(pv.spec,pv.entry,message,settings) : NULL;
+    json_decref(message);
+    char *encoded=data ? json_dumps(data,JSON_COMPACT) : NULL;
+    json_decref(data);
+    int ok=encoded && d33_http(D33_STREAM,url,encoded);
+    free(encoded);return ok;
+}

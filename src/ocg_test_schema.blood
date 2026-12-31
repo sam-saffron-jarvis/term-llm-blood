@@ -1,0 +1,44 @@
+namespace harness
+
+test "ocg tools converts nested schemas and preserves escaped names" {
+    let raw = r#"[{"type":"function","function":{"name":"l\u006fokup","description":"Find records","parameters":{"type":"object","required":["rec\u006frds"],"additionalProperties":false,"properties":{"rec\u006frds":{"type":"array","description":"Matching records","items":{"type":"object","required":["\u96ea\"key"],"properties":{"\u96ea\"key":{"type":"integer","minimum":1},"active":{"type":"boolean"},"weight":{"type":"number"},"label":{"type":"string"}}}}}}}}]"#
+    let .Ok(encoded) = ocg_tools(raw) else { assert false; return }
+    let out = std.json.Cursor.new(encoded)
+    assert out.kind()? == .Array
+    let decl = out.index(0)?.field("functionDeclarations")?.index(0)?
+    assert decl.field("name")?.as_str()? == "lookup"
+    assert decl.field("description")?.as_str()? == "Find records"
+    let params = decl.field("parameters")?
+    assert params.field("type")?.as_str()? == "OBJECT"
+    assert params.field("required")?.index(0)?.as_str()? == "records"
+    assert params.opt_field("additionalProperties")?.is_none()
+    let records = params.field("properties")?.field("records")?
+    assert records.field("type")?.as_str()? == "ARRAY"
+    assert records.field("description")?.as_str()? == "Matching records"
+    let item = records.field("items")?
+    assert item.field("type")?.as_str()? == "OBJECT"
+    assert item.field("required")?.index(3)?.as_str()? == "雪\"key"
+    let props = item.field("properties")?
+    for (name, kind) in [("雪\"key", "INTEGER"), ("active", "BOOLEAN"), ("weight", "NUMBER"), ("label", "STRING")] {
+        assert props.field(name)?.field("type")?.as_str()? == kind
+    }
+    assert props.field("雪\"key")?.opt_field("minimum")?.is_none()
+}
+
+test "ocg tools uses Go STRING fallback for unsupported nested schema kinds" {
+    for kind in ["null", "date"] {
+        let raw = "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\",\"properties\":{\"values\":{\"type\":\"array\",\"items\":{\"type\":\"$kind\"}}}}}}]"
+        let .Ok(json) = ocg_tools(raw) else { assert false; return }
+        let decl = std.json.Cursor.new(json).index(0)?.field("functionDeclarations")?.index(0)?
+        assert decl.field("parameters")?.field("properties")?.field("values")?.field("items")?.field("type")?.as_str()? == "STRING"
+    }
+}
+
+test "ocg choice restricts named function calling to the decoded name" {
+    let raw = r#"{"type":"function","function":{"name":"l\u006fokup"}}"#
+    let .Ok(encoded) = ocg_choice(raw) else { assert false; return }
+    let config = std.json.Cursor.new(encoded).field("functionCallingConfig")?
+    assert config.field("mode")?.as_str()? == "ANY"
+    assert config.field("allowedFunctionNames")?.index(0)?.as_str()? == "lookup"
+    assert ocg_choice(r#"{"type":"function","function":{}}"#).is_err()
+}

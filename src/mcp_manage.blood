@@ -1,0 +1,46 @@
+namespace harness
+
+extern service McpCatalogNative {
+    fn read(edit: u64, mut out: [u8]) -> i64 = "term_mcp_catalog_read";
+    fn commit(data: [u8]) -> i64 = "term_mcp_catalog_commit";
+    fn end() -> i64 = "term_mcp_catalog_end";
+}
+
+priv const MCP_CATALOG_CAP: u64 = 1024 * 1024
+priv const MCP_CATALOG_INVALID: str = "invalid MCP config document"
+priv const MCP_CATALOG_TOO_LARGE: str = "MCP config exceeds size limit"
+
+priv fn mcp_catalog_error(code: i64, fallback: str) -> str {
+    if code == -2 { return MCP_CATALOG_INVALID }
+    if code == -3 { return MCP_CATALOG_TOO_LARGE }
+    fallback.clone()
+}
+
+pub fn mcp_manage(args: [str]) -> Result<str,str> needs { McpCatalogNative } {
+    let req = mcp_manage_args(args)?
+    let editing = req.op == "add" || req.op == "remove"
+    if !editing && req.op != "status" { return .Err("unsupported MCP management command") }
+    let edit = if editing { 1u64 } else { 0u64 }
+    let buffer = std.bytes.Bytes.zeroed(MCP_CATALOG_CAP)
+    let n = McpCatalogNative.read(edit, mut buffer.slice_mut(0, buffer.len()))
+    if n <= 0 { return .Err(mcp_catalog_error(n, "MCP config is unavailable or unsafe")) }
+    // A successful edit read holds the catalog lock until end, including on
+    // decoding, validation and commit errors.
+    defer {
+        if editing { let _ = McpCatalogNative.end() }
+    }
+    let size = n.to_u64()
+    if size > buffer.len() { return .Err(MCP_CATALOG_TOO_LARGE) }
+    let text = buffer.to_str_range(0, size) catch { std.Malformed { .. } => return .Err(MCP_CATALOG_INVALID) }
+    if !editing { return mcp_manage_status(text, req.name) }
+
+    let updated = mcp_manage_edit(text, req)?
+    let data = std.bytes.of_str(updated)
+    if data.len() > MCP_CATALOG_CAP { return .Err(MCP_CATALOG_TOO_LARGE) }
+    let code = McpCatalogNative.commit(data)
+    if code != 0 { return .Err(mcp_catalog_error(code, "could not commit MCP config")) }
+
+    let name = req.name
+    if req.op == "add" { .Ok("Added '$name' to config\n") }
+    else { .Ok("Removed '$name' from config\n") }
+}

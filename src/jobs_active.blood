@@ -1,0 +1,76 @@
+namespace harness
+
+priv const JOBS_ACTIVE_PAGE_SIZE: u64 = 10
+// Bound requests per job even if a server ignores offset.
+priv const JOBS_ACTIVE_MAX_PAGES: u64 = 100
+
+priv struct JobsActiveRow {
+    raw: str,
+    scheduled: str,
+    id: str,
+}
+
+priv fn jobs_active(o: JobsOpts, raw: str) -> Result<str,str>
+needs { ImageNative } {
+    let jobs = std.json.Cursor.new(raw)
+    let kind = jobs.kind() catch { _ => return .Err("invalid jobs array") }
+    if kind != .Array { return .Err("invalid jobs array") }
+    let rows: Vec<JobsActiveRow> = []
+    while (jobs.next_elem() catch { _ => return .Err("invalid jobs array") }) is .Some(job) {
+        let id = jobs_value(job, "id")
+        if !jobs_id(id) { return .Err("invalid job ID in jobs response") }
+        let name = jobs_value(job, "name")
+        for page in 0..JOBS_ACTIVE_MAX_PAGES {
+            let offset = page * JOBS_ACTIVE_PAGE_SIZE
+            let route = JobsRoute {
+                method: "GET",
+                path: "/v2/runs?limit=${JOBS_ACTIVE_PAGE_SIZE}&offset=$offset&summary=true&job_id=$id",
+            }
+            let body = jobs_http(o, route, "")?
+            let runs = jobs_data(body)?
+            let (projected, count, active) = jobs_active_page(runs, name)?
+            if count == 0 || !active { break }
+            jobs_active_append(mut rows, projected)?
+            if count < JOBS_ACTIVE_PAGE_SIZE { break }
+        }
+    }
+    .Ok(jobs_active_finish(mut rows))
+}
+
+priv fn jobs_active_append(mut rows: Vec<JobsActiveRow>, raw: str) -> Result<bool,str> {
+    let array = std.json.Cursor.new(raw)
+    while (array.next_elem() catch { _ => return .Err("invalid active runs array") }) is .Some(row) {
+        let bytes = row.raw() catch { _ => return .Err("invalid active run") }
+        let literal = std.text.from_utf8_slice(bytes) catch { _ => return .Err("invalid active run") }
+        let scheduled = jobs_value(row, "scheduled_for")
+        rows.push(JobsActiveRow {
+            raw: literal,
+            // Ignore the UTC suffix so an exact second sorts before its fractions.
+            scheduled: if scheduled.ends_with("Z") { scheduled[0..scheduled.len()-1].clone() } else { scheduled },
+            id: jobs_value(row, "run_id"),
+        })
+    }
+    .Ok(true)
+}
+
+priv fn jobs_active_finish(mut rows: Vec<JobsActiveRow>) -> str {
+    rows.sort_by { a, b => std.text.cmp(b.scheduled, a.scheduled).then(std.text.cmp(a.id, b.id)) }
+    let out = "["
+    for row in rows {
+        if out.len() > 1 { out.push(",") }
+        out.push(row.raw)
+    }
+    out.push("]")
+    out
+}
+
+test "jobs active joins pages and sorts by schedule then run ID" {
+    let rows: Vec<JobsActiveRow> = []
+    assert jobs_active_finish(mut rows) == "[]"
+    let older = r#"{"run_id":"run_old","scheduled_for":"2026-01-01T00:00:00Z"}"#
+    let newer_b = r#"{"run_id":"run_b","scheduled_for":"2026-01-01T00:00:00.1Z"}"#
+    let newer_a = r#"{"run_id":"run_a","scheduled_for":"2026-01-01T00:00:00.1Z"}"#
+    assert jobs_active_append(mut rows, "[$older,$newer_b]") == .Ok(true)
+    assert jobs_active_append(mut rows, "[$newer_a]") == .Ok(true)
+    assert jobs_active_finish(mut rows) == "[$newer_a,$newer_b,$older]"
+}

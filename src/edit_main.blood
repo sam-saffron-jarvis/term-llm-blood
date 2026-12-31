@@ -1,0 +1,162 @@
+namespace harness
+
+pub fn run_edit(args: [str], cfg: CliConfig, path: str) -> u8
+needs { EditNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Tty, std.sys.Signals } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return edit_failure("cannot watch edit signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    defer { let _ = edit_native("reset", "") }
+    match edit_flow(watcher, args, cfg, path) {
+        .Ok(status) => status,
+        .Err(message) => {
+            // A failed read, provider request, or review may also race a signal.
+            if message == "interrupted" { return 130 }
+            if edit_check_signal(watcher) is .Err("interrupted") { return 130 }
+            edit_failure(message)
+        },
+    }
+}
+
+priv fn edit_check_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str>
+needs { std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch {
+        std.sys.IoError { .. } => return .Err("cannot check for edit interruption"),
+    }
+    if signal.is_some() { return .Err("interrupted") }
+    .Ok(true)
+}
+
+priv fn edit_failure(message: str) -> u8 needs { std.sys.Stdio } {
+    // Only safe diagnostics are passed by the stages. Also keep any text
+    // derived from argv on one printable line, even on a terminal.
+    let safe = ""
+    for i in 0..std.num.min(message.len(), 512) {
+        let ch = message.byte(i)
+        if ch >= 32 && ch <= 126 { safe.push(message[i..i + 1]) } else { safe.push("?") }
+    }
+    if message.len() > 512 { safe.push("...") }
+    let _ = ui_write("term-llm: $safe\n")
+    1
+}
+
+priv fn edit_write_preview(text: str) -> Result<bool,str> needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return .Err("cannot write edit preview to stdout"),
+    }
+    .Ok(true)
+}
+
+priv fn edit_flow(watcher: std.sys.SignalWatcher, args: [str], cfg: CliConfig, path: str) -> Result<u8,str>
+needs { EditNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Tty, std.sys.Signals } {
+    let opts = parse_edit(args)?
+    let targets: Vec<EditTarget> = []
+    for spec in opts.files {
+        let target = edit_target(spec)?
+        for prior in targets {
+            if prior.label == target.label { return .Err("duplicate edit target") }
+        }
+        targets.push(move target)
+    }
+    let batch = targets.len() > 1
+    let requested = if opts.diff_format.is_empty() { cfg.edit_diff_format.clone() } else { opts.diff_format.clone() }
+    let format = match requested {
+        "" | "auto" | "replace" => "replace",
+        "udiff" => "udiff",
+        _ => return .Err("edit diff format must be auto, replace, or udiff"),
+    }
+    if batch && format == "udiff" { return .Err("multi-file edits require replace diff format (udiff is single-file only)") }
+    if format == "udiff" && (targets[0].first != 0 || targets[0].last != 0) {
+        return .Err("line ranges require replace diff format")
+    }
+    let snapshots: Vec<str> = []
+    let total: u64 = 0
+    for target in targets {
+        let _ = edit_check_signal(watcher)?
+        let before = edit_native("snapshot", target.label)?
+        let _ = edit_bounds(before, target)?
+        total += before.len()
+        if total > 512 * 1024 { return .Err("edit snapshots exceed 512 KiB total") }
+        snapshots.push(move before)
+    }
+    let _ = edit_check_signal(watcher)?
+    let context = edit_context(watcher, opts)?
+    let instructions = if opts.system_message.is_empty() { cfg.edit_instructions.clone() } else { opts.system_message.clone() }
+    let (system, user) = if batch {
+        edit_batch_prompts(opts, targets, snapshots, context, instructions)
+    } else {
+        edit_prompts(opts, targets[0], snapshots[0], context, instructions, format)
+    }
+    let interactive = !opts.dry_run && edit_interactive()
+    let _ = edit_check_signal(watcher)?
+    let reply = edit_reply(watcher, cfg, path, opts, system, user, interactive)?
+    let _ = edit_check_signal(watcher)?
+    let blocks = if batch {
+        edit_batch_blocks(reply, targets)?
+    } else {
+        let unused: Vec<str> = []
+        move unused
+    }
+    let changes: Vec<Option<str>> = []
+    let diff = ""
+    for i in 0..targets.len() {
+        let _ = edit_check_signal(watcher)?
+        let before = snapshots[i]
+        let target = targets[i]
+        let block = if batch { blocks[i] } else { reply }
+        let proposed = edit_plan(block, before, target, format)?
+        if proposed is .Some(after) {
+            if after != before {
+                let patch = edit_diff(target.label, before, after)?
+                if diff.len() + patch.len() > 4 * 1024 * 1024 { return .Err("combined edit preview exceeds 4 MiB") }
+                diff.push(patch)
+                changes.push(.Some(after.clone()))
+                continue
+            }
+        }
+        changes.push(.None)
+    }
+    let _ = edit_check_signal(watcher)?
+    if diff.is_empty() {
+        let _ = edit_write_preview("No edits proposed\n")?
+        return .Ok(3)
+    }
+    if !interactive {
+        if !opts.dry_run { let _ = ui_write("term-llm: non-TTY; preview only (no files written)\n")? }
+        let _ = edit_write_preview(diff)?
+        return .Ok(0)
+    }
+    match edit_review(watcher, diff)? {
+        .Apply => {
+            // The snapshot slots own the destinations. Stage only the bytes
+            // used to draw the approved diff, retaining argv slot indices.
+            if !batch {
+                let _ = edit_check_signal(watcher)?
+                if changes[0] is .Some(after) {
+                    let _ = edit_native("commit", after)?
+                    return .Ok(0)
+                }
+                return .Err("missing approved edit")
+            }
+            for i in 0..changes.len() {
+                let _ = edit_check_signal(watcher)?
+                if changes[i] is .Some(after) {
+                    let slot = "01234567"[i..i + 1]
+                    let _ = edit_native("stage", "${slot}${after}")?
+                }
+            }
+            let _ = edit_check_signal(watcher)?
+            // Once publication starts, report its actual outcome, even if
+            // a signal races a failure or an incomplete rollback.
+            match edit_native("batch", "") {
+                .Ok(_) => .Ok(0),
+                .Err(message) => .Ok(edit_failure(message)),
+            }
+        },
+        .Decline => {
+            let _ = edit_check_signal(watcher)?
+            .Ok(2)
+        },
+        .Cancel => .Ok(130),
+    }
+}

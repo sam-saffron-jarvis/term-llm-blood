@@ -1,0 +1,96 @@
+namespace harness
+
+@derive(std.Json)
+priv struct PvListRequest {
+    command: str,
+    name: str = "",
+    builtin: bool = false,
+    configured: bool = false,
+    json: bool = false,
+    stale: bool = false,
+    refresh: bool = false,
+}
+
+priv fn pv_list_args(args: [str]) -> Result<PvListRequest,str> {
+    if args.is_empty() { return .Err("expected providers or models") }
+    let command = args[0]
+    let providers = command == "providers"
+    if !providers && command != "models" { return .Err("expected providers or models") }
+    let request = PvListRequest { command: command.clone() }
+    let i: u64 = 1
+    let operands_only = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if !operands_only {
+            if arg == "--" { operands_only = true; continue }
+            if arg == "--json" { request.json = true; continue }
+            if providers && arg == "--builtin" { request.builtin = true; continue }
+            if providers && arg == "--configured" { request.configured = true; continue }
+            if !providers && arg == "--stale" { request.stale = true; continue }
+            if !providers && arg == "--refresh" { request.refresh = true; continue }
+            if !providers && (arg == "-p" || arg == "--provider" || arg.starts_with("--provider=")) {
+                let value = if arg.starts_with("--provider=") {
+                    arg[11..].clone()
+                } else {
+                    if i == args.len() { return .Err("models: --provider requires a name") }
+                    let next = args[i].clone()
+                    i += 1
+                    next
+                }
+                if value.is_empty() || value.starts_with("-") { return .Err("models: --provider requires a name") }
+                request.name = value
+                continue
+            }
+            if arg.starts_with("-") {
+                return .Err(if providers { "providers: unsupported option" } else { "models: unsupported option" })
+            }
+        }
+        if !providers { return .Err("models: unexpected positional argument; use --provider NAME") }
+        if arg.is_empty() || !request.name.is_empty() { return .Err("providers: expected at most one nonempty name") }
+        request.name = arg.clone()
+    }
+    if request.stale && request.refresh { return .Err("models: choose --stale or --refresh") }
+    .Ok(move request)
+}
+
+priv fn pv_commands(args: [str], cfg: CliConfig, path: str) -> u8
+needs { ConfigYaml, ImageNative, std.sys.Env, std.sys.Stdio } {
+    let request = match pv_list_args(args) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    if request.command == "models" { request.name = pv_name(cfg, request.name) }
+    let file = config_path(path)
+    if request.command == "models" && request.name == "opencode-go" && !request.stale {
+        match oc_models(file, cfg.pv_json, request.json) {
+            .Ok(handled) => if handled { return 0 },
+            .Err(message) => return cli_error(message),
+        }
+    }
+    if request.command == "models" && !request.stale {
+        match d33_models(file, request.name, cfg.pv_json, request.json) {
+            .Ok(handled) => if handled { return 0 },
+            .Err(message) => return cli_error(message),
+        }
+    }
+    let wire = std.json.encode(request)
+    let out = std.bytes.Bytes.zeroed(4 * 1024 * 1024)
+    let n = ImageNative.pv_list(std.bytes.of_str(file), std.bytes.of_str(wire), mut out.slice_mut(0, out.len()))
+    let invalid = "invalid native provider catalog response"
+    if n == 0 || n > out.len() { return cli_error(invalid) }
+    let packet = out.view_range(0, n)
+    let status = packet[0]
+    if status != 43u8 && status != 45u8 { return cli_error(invalid) }
+    let payload = packet[1..n]
+    let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return cli_error(invalid) }
+    for byte in payload {
+        if byte == 0u8 { return cli_error(invalid) }
+    }
+    if status == 45u8 {
+        if text.is_empty() { return cli_error(invalid) }
+        return cli_error(text)
+    }
+    std.sys.Stdio.write_out_no_sigpipe(payload) catch { std.sys.IoError { .. } => return cli_error("cannot write stdout") }
+    0
+}

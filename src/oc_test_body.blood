@@ -1,0 +1,109 @@
+namespace harness
+
+test "oc wire rewrites envelope and preserves numbers schemas tool choice and user spelling" {
+    let body = r#"{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"snow \u96ea 雪 back\\slash \"quoted\"\nline 😀"},{"role":"user","content":[{"type":"text","text":"part 雪"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA==","detail":"low"}}]}],"tools":[{"type":"function","function":{"name":"lookup","description":"find \\ 雪 \"x\"","parameters":{"type":"object","properties":{"limit":{"type":"integer","minimum":-0.50,"maximum":1e+02},"tags":{"type":"array","items":{"type":"string","enum":["雪","a\\b"]}},"nested":{"type":"object","properties":{"flag":{"type":"boolean"}},"additionalProperties":false}},"required":["limit","tags"]}}}],"tool_choice":{"type":"function","function":{"name":"lookup"}},"max_tokens":9007199254740993,"temperature":1e-7,"top_p":0.70,"unknown":{"nested":[1.2300,2e+03,{"deep":"\u0041\\B\"雪"}]},"stream":false,"stream_options":{"include_usage":false}}"#
+    let target = OcTarget { model: "deepseek-v4-pro-fast", effort: "high" }
+    let .Ok(wire) = oc_wire(body, target) else { assert false; return }
+    let input = std.json.Cursor.new(body)
+    let out = std.json.Cursor.new(wire)
+    assert out.kind()? == .Object
+    assert out.field("model")?.as_str()? == "deepseek-v4-pro-fast"
+    assert out.field("reasoning_effort")?.as_str()? == "high"
+    assert out.field("stream")?.as_bool()?
+    assert out.field("stream_options")?.field("include_usage")?.as_bool()?
+
+    let counts = std.json.Cursor.new(wire)
+    let model_count: u64 = 0
+    let stream_count: u64 = 0
+    let options_count: u64 = 0
+    let effort_count: u64 = 0
+    while (counts.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "model" => model_count += 1,
+            "stream" => stream_count += 1,
+            "stream_options" => options_count += 1,
+            "reasoning_effort" => effort_count += 1,
+            _ => (),
+        }
+    }
+    assert model_count == 1 && stream_count == 1 && options_count == 1 && effort_count == 1
+
+    let in_tools = input.field("tools")?
+    let out_tools = out.field("tools")?
+    let in_tools_raw = std.text.from_utf8_slice(in_tools.raw()?)?
+    let out_tools_raw = std.text.from_utf8_slice(out_tools.raw()?)?
+    assert out_tools_raw == in_tools_raw
+    let function = out_tools.index(0)?.field("function")?
+    assert function.field("name")?.as_str()? == "lookup"
+    assert function.field("description")?.as_str()? == "find \\ 雪 \"x\""
+    let parameters = function.field("parameters")?
+    assert !parameters.field("properties")?.field("nested")?.field("additionalProperties")?.as_bool()?
+    let properties = parameters.field("properties")?
+    let limit = properties.field("limit")?
+    let minimum = limit.field("minimum")?
+    let maximum = limit.field("maximum")?
+    let minimum_raw = std.text.from_utf8_slice(minimum.raw()?)?
+    let maximum_raw = std.text.from_utf8_slice(maximum.raw()?)?
+    assert minimum_raw == "-0.50" && maximum_raw == "1e+02"
+    let enum_values = properties.field("tags")?.field("items")?.field("enum")?
+    assert enum_values.index(0)?.as_str()? == "雪"
+    assert enum_values.index(1)?.as_str()? == "a\\b"
+
+    let in_choice = input.field("tool_choice")?
+    let out_choice = out.field("tool_choice")?
+    let in_choice_raw = std.text.from_utf8_slice(in_choice.raw()?)?
+    let out_choice_raw = std.text.from_utf8_slice(out_choice.raw()?)?
+    assert out_choice_raw == in_choice_raw
+    assert out_choice.field("function")?.field("name")?.as_str()? == "lookup"
+
+    for (key, expected) in [("max_tokens", "9007199254740993"), ("temperature", "1e-7"), ("top_p", "0.70")] {
+        let number = out.field(key)?
+        let number_raw = std.text.from_utf8_slice(number.raw()?)?
+        assert number.kind()? == .Number && number_raw == expected
+    }
+
+    let in_unknown = input.field("unknown")?
+    let out_unknown = out.field("unknown")?
+    let in_unknown_raw = std.text.from_utf8_slice(in_unknown.raw()?)?
+    let out_unknown_raw = std.text.from_utf8_slice(out_unknown.raw()?)?
+    assert out_unknown_raw == in_unknown_raw
+    let unknown_items = out_unknown.field("nested")?
+    let first_unknown = unknown_items.index(0)?
+    let second_unknown = unknown_items.index(1)?
+    let first_unknown_raw = std.text.from_utf8_slice(first_unknown.raw()?)?
+    let second_unknown_raw = std.text.from_utf8_slice(second_unknown.raw()?)?
+    assert first_unknown_raw == "1.2300" && second_unknown_raw == "2e+03"
+    assert unknown_items.index(2)?.field("deep")?.as_str()? == "A\\B\"雪"
+
+    let in_messages = input.field("messages")?
+    let out_messages = out.field("messages")?
+    let in_user = in_messages.index(0)?
+    let out_user = out_messages.index(0)?
+    let in_user_raw = std.text.from_utf8_slice(in_user.raw()?)?
+    let out_user_raw = std.text.from_utf8_slice(out_user.raw()?)?
+    assert out_user_raw == in_user_raw
+    assert out_user.field("role")?.as_str()? == "user"
+    assert out_user.field("content")?.as_str()? == "snow 雪 雪 back\\slash \"quoted\"\nline 😀"
+    let in_parts = in_messages.index(1)?
+    let out_parts = out_messages.index(1)?
+    let in_parts_raw = std.text.from_utf8_slice(in_parts.raw()?)?
+    let out_parts_raw = std.text.from_utf8_slice(out_parts.raw()?)?
+    assert out_parts_raw == in_parts_raw
+    assert out_parts.field("content")?.kind()? == .Array
+}
+
+test "oc wire rejects malformed bodies and duplicate top level keys" {
+    for body in [
+        "",
+        "{",
+        "[]",
+        "\"text\"",
+        r#"{"model":"deepseek-v4-pro","messages":{}}"#,
+        r#"{"model":"deepseek-v4-pro","messages":null}"#,
+        r#"{"model":"deepseek-v4-pro","model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"x"}]}"#,
+        r#"{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"x"}],"\u006dodel":"deepseek-v4.1-flash"}"#,
+        r#"{"model":"deepseek-v4-pro","messages":[{"role":"user","content":"x"}],"stream":true,"stream":false}"#,
+    ] {
+        assert oc_wire(body, OcTarget { model: "deepseek-v4.1-flash", effort: "max" }).is_err()
+    }
+}

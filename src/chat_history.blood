@@ -1,0 +1,201 @@
+namespace harness
+
+pub struct B36HistoryCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+priv struct B36HistoryEntry {
+    role: str,
+    content: str,
+    reasoning: str = "",
+    calls: Vec<B36HistoryCall> = [],
+    tool_call_id: str = "",
+}
+
+pub struct B36ChatHistory {
+    priv entries: Vec<B36HistoryEntry>,
+}
+
+pub fn B36ChatHistory.new(prompt: str) -> B36ChatHistory {
+    B36ChatHistory { entries: [B36HistoryEntry { role: "user", content: prompt.clone() }] }
+}
+
+pub fn B36ChatHistory.push_assistant(mut history: B36ChatHistory, content: str, move calls: Vec<B36HistoryCall>, reasoning: str = "") {
+    history.entries.push(B36HistoryEntry { role: "assistant", content: content.clone(), reasoning: reasoning.clone(), calls: move calls })
+}
+
+pub fn B36ChatHistory.push_tool_result(mut history: B36ChatHistory, id: str, content: str) {
+    history.entries.push(B36HistoryEntry { role: "tool", content: content.clone(), tool_call_id: id.clone() })
+}
+
+pub fn B36ChatHistory.push_text(mut history: B36ChatHistory, role: str, content: str) {
+    history.entries.push(B36HistoryEntry { role: role.clone(), content: content.clone() })
+}
+
+priv struct B36PendingCall {
+    id: str,
+    paired: bool = false,
+}
+
+priv struct B36Pairs {
+    calls: Vec<B36PendingCall>,
+    call_starts: Vec<u64>,
+    tool_results: Vec<bool>,
+}
+
+@derive(std.Json)
+priv struct B36WireFunction {
+    @std.Json(omit_empty)
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Json)
+priv struct B36WireCall {
+    id: str,
+    r#type: str,
+    function: B36WireFunction,
+}
+
+@derive(std.Json)
+priv struct B36WireMessage {
+    role: str,
+    content: str,
+    @std.Json(omit_empty)
+    tool_calls: Vec<B36WireCall> = [],
+    @std.Json(omit_empty)
+    tool_call_id: str = "",
+    @std.Json(omit_empty)
+    reasoning_content: str = "",
+}
+
+// Match only later results; duplicate call IDs are paired FIFO. Trim IDs
+// for lookup only; the original IDs go into the actual replay message.
+priv fn b36_pair_calls(entries: Vec<B36HistoryEntry>) -> B36Pairs {
+    let pairs = B36Pairs { calls: [], call_starts: [], tool_results: [] }
+    for entry in entries {
+        pairs.call_starts.push(pairs.calls.len())
+        let matched = false
+        if entry.role == "assistant" {
+            for call in entry.calls {
+                pairs.calls.push(B36PendingCall { id: call.id.trim() })
+            }
+        } else if entry.role == "tool" {
+            let id = entry.tool_call_id.trim()
+            if id != "" {
+                for pending in mut pairs.calls {
+                    if !pending.paired && pending.id == id {
+                        pending.paired = true
+                        matched = true
+                        break
+                    }
+                }
+            }
+        }
+        pairs.tool_results.push(matched)
+    }
+    pairs
+}
+
+// Go resultsFirst moves interleaved user messages only; developer messages
+// remain in place and are fused into the next user message during projection.
+priv fn b36_order_entries(entries: Vec<B36HistoryEntry>, pairs: B36Pairs) -> Vec<u64> {
+    let ordered: Vec<u64> = []
+    let held: Vec<u64> = []
+    let waiting: u64 = 0
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.role == "user" && waiting > 0 {
+            held.push(i)
+            continue
+        }
+        if entry.role == "assistant" {
+            let start = pairs.call_starts[i]
+            for j in 0..entry.calls.len() {
+                if pairs.calls[start + j].paired {
+                    waiting += 1
+                }
+            }
+        } else if pairs.tool_results[i] {
+            waiting -= 1
+        }
+        ordered.push(i)
+        if waiting == 0 {
+            for j in held {
+                ordered.push(j)
+            }
+            held.clear()
+        }
+    }
+    for j in held {
+        ordered.push(j)
+    }
+    ordered
+}
+
+priv fn b36_wire_arguments(arguments: str) -> str {
+    let args = arguments.trim()
+    let valid = try std.json.Value.parse(args)
+    if valid.is_err() { "{}" } else { args }
+}
+
+priv fn b36_developer_block(text: str) -> str {
+    "<developer>\n$text\n</developer>"
+}
+
+// Build the text-only OpenAI-compatible messages array for a complete prefix.
+// This is a projection: it does not modify or discard the recorded history.
+pub fn B36ChatHistory.messages_json(history: B36ChatHistory) -> str {
+    let pairs = b36_pair_calls(history.entries)
+    let ordered = b36_order_entries(history.entries, pairs)
+    let messages: Vec<B36WireMessage> = []
+    let developer = ""
+    for i in ordered {
+        let entry = history.entries[i]
+        if entry.role == "developer" {
+            if entry.content != "" {
+                if developer != "" {
+                    developer.push("\n\n")
+                }
+                developer.push(entry.content)
+            }
+        } else if entry.role == "tool" {
+            if pairs.tool_results[i] {
+                messages.push(B36WireMessage { role: "tool", content: entry.content.clone(), tool_call_id: entry.tool_call_id.clone() })
+            }
+        } else if entry.role == "user" || entry.role == "system" || entry.role == "assistant" {
+            let text = entry.content.clone()
+            if entry.role == "user" && developer != "" {
+                let block = b36_developer_block(developer)
+                text = "$block\n\n$text"
+                developer = ""
+            }
+            let calls: Vec<B36WireCall> = []
+            if entry.role == "assistant" {
+                let start = pairs.call_starts[i]
+                for j in 0..entry.calls.len() {
+                    let call = entry.calls[j]
+                    let pending = pairs.calls[start + j]
+                    if pending.paired {
+                        calls.push(B36WireCall { id: call.id.clone(), r#type: "function", function: B36WireFunction { name: call.name.clone(), arguments: b36_wire_arguments(call.arguments) } })
+                    } else if pending.id != "" {
+                        let id = call.id
+                        let name = call.name
+                        let args = call.arguments
+                        text.push("[tool call interrupted — id:$id name:$name args:$args]")
+                    }
+                }
+            }
+            if text != "" || entry.reasoning != "" || !calls.is_empty() {
+                messages.push(B36WireMessage { role: entry.role.clone(), content: move text, tool_calls: move calls, reasoning_content: entry.reasoning.clone() })
+            }
+        }
+    }
+    if developer != "" {
+        messages.push(B36WireMessage { role: "user", content: b36_developer_block(developer) })
+    }
+    let json = std.json.encode(messages)
+    json.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e").replace(" ", r"\u2028").replace(" ", r"\u2029")
+}

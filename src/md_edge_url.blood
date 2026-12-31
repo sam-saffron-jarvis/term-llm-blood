@@ -1,0 +1,96 @@
+namespace harness
+
+priv fn md_edge_url_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+// cmark URL entities require a semicolon and enforce CommonMark's digit
+// limits. In particular they do not use HTML's Windows-1252 C1 remapping.
+priv fn md_edge_url_numeric(raw: str, start: u64, end: u64) -> (str, u64) {
+    let at = start
+    let base: u32 = 10
+    let limit: u64 = 7
+    if at < end && (raw.byte(at) == 'x' || raw.byte(at) == 'X') {
+        at += 1
+        base = 16
+        limit = 6
+    }
+    let first = at
+    let scalar: u32 = 0
+    while at < end && at - first < limit {
+        let b = raw.byte(at)
+        let digit: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if base == 16 && b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+            else if base == 16 && b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+            else { break }
+        scalar = scalar * base + digit
+        at += 1
+    }
+    if at == first || at == end || raw.byte(at) != ';' { return ("", 0) }
+    if scalar == 0 || (scalar >= 0xd800 && scalar <= 0xdfff) || scalar > 0x10ffff {
+        scalar = 0xfffd
+    }
+    (std.text.from_scalar(scalar), at + 1)
+}
+
+priv fn md_edge_url_entity(raw: str, start: u64, end: u64) -> (str, u64) needs { MdParser } {
+    if start == end { return ("", 0) }
+    if raw.byte(start) == '#' { return md_edge_url_numeric(raw, start + 1, end) }
+    let at = start
+    while at < end && at - start < 32 && std.text.is_ascii_alnum(raw.byte(at)) { at += 1 }
+    if at < end && at - start >= 2 && raw.byte(at) == ';' {
+        let entity = md_named(raw[start..at])
+        if !entity.is_empty() { return (entity, at + 1) }
+    }
+    ("", 0)
+}
+
+/// Accept an extracted raw destination only if it decodes to the parser's
+/// destination. cmark trims ASCII whitespace, expands entities once, then
+/// strips backslashes before ASCII punctuation (including entity output).
+pub fn md_edge_url(raw: str, decoded: str) -> bool needs { MdParser } {
+    let start: u64 = 0
+    let end = raw.len()
+    while start < end && md_edge_url_space(raw.byte(start)) { start += 1 }
+    while start < end && md_edge_url_space(raw.byte(end - 1)) { end -= 1 }
+    let expanded = ""
+    let chunk = start
+    let at = start
+    while at < end {
+        if raw.byte(at) == '&' {
+            let (entity, next) = md_edge_url_entity(raw, at + 1, end)
+            if next != 0 {
+                expanded.push(raw[chunk..at])
+                expanded.push(entity)
+                at = next
+                chunk = at
+                continue
+            }
+        }
+        at += 1
+    }
+    expanded.push(raw[chunk..end])
+    // Do not collapse differences by sanitizing just for the equality check.
+    // If the parsed destination lost controls, leave it unchanged.
+    md_edge_plain(expanded) == decoded
+}
+
+test "md_edge_url validates reference and inline destination spelling" {
+    provide { MdParser } {
+        assert md_edge_url("雪/\\(x\\)?q=&quot;a&quot;&amp;b", "雪/(x)?q=\"a\"&b")
+        assert md_edge_url("a&bsol;*\\φ\\7", "a*\\φ\\7")
+        assert md_edge_url(" \tpath with spaces ", "path with spaces")
+        assert md_edge_url("", "")
+        assert !md_edge_url("other&amp;path", "same&path")
+        assert !md_edge_url("a&Tab;b", "ab")
+        assert !md_edge_url("a&#27;[2Jb", "ab")
+    }
+}
+
+test "md_edge_url only expands CommonMark entities once" {
+    provide { MdParser } {
+        assert md_edge_url("&#128;&#x1F642;&#0000000;&#xD800;&#9999999;", "\u{80}🙂���")
+        assert md_edge_url("&amp;copy;&copy&noSuchName;&#00000001;&#x0000001;&#65", "&copy;&copy&noSuchName;&#00000001;&#x0000001;&#65")
+        assert !md_edge_url("&amp;copy;", "©")
+        assert !md_edge_url("&#128;", "€")
+        assert !md_edge_url("&copy", "©")
+    }
+}

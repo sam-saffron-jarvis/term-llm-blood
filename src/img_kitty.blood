@@ -1,0 +1,59 @@
+namespace harness
+
+/// Place a validated PNG inline at the supplied, prefit terminal size.
+pub fn img_kitty(data: [u8], cols: u64, rows: u64) -> str {
+    if data.len() == 0 || cols == 0 || rows == 0 { return "" }
+    let alphabet = std.enc.Base64.Standard
+    let out = std.text.with_capacity(std.enc.base64_encoded_len(data.len(), alphabet))
+
+    // Scroll room into view before placing the image; moving down afterwards
+    // must not scroll the placement off the bottom of the screen.
+    for i in 0..rows { out.push("\r\n") }
+    out.push("\x1b[${rows}A")
+
+    // 3072 source bytes encode to 4096 bytes with no padding between chunks.
+    let at: u64 = 0
+    while at < data.len() {
+        let count = std.num.min(3072, data.len() - at)
+        let end = at + count
+        let more = if end < data.len() { "1" } else { "0" }
+        if at == 0 {
+            out.push("\x1b_Ga=T,t=d,f=100,c=$cols,r=$rows,C=1,q=2,m=$more;")
+        } else {
+            out.push("\x1b_Gm=$more;")
+        }
+        std.enc.push_base64(mut out, data[at..end], count, alphabet)
+        out.push("\x1b\\")
+        at = end
+    }
+
+    // C=1 leaves the cursor at the placement origin. Return it to the prompt.
+    out.push("\x1b[${rows}B")
+    out
+}
+
+test "image kitty sends exact one-shot PNG and cursor bytes" {
+    assert img_kitty([251, 255], 12, 2) ==
+        "\r\n\r\n\x1b[2A\x1b_Ga=T,t=d,f=100,c=12,r=2,C=1,q=2,m=0;+/8=\x1b\\\x1b[2B"
+}
+
+test "image kitty emits no empty final chunk at the 4096-byte boundary" {
+    let bytes = std.Vec.filled<u8>(3072, 0)
+    let payload = std.text.repeat("A", 4096)
+    assert img_kitty(bytes.view_of(), 1, 1) ==
+        "\r\n\x1b[1A\x1b_Ga=T,t=d,f=100,c=1,r=1,C=1,q=2,m=0;$payload\x1b\\\x1b[1B"
+}
+
+test "image kitty emits bounded continuation chunks and pads only the tail" {
+    let bytes = std.Vec.filled<u8>(6144, 0)
+    bytes.push(255)
+    let payload = std.text.repeat("A", 4096)
+    assert img_kitty(bytes.view_of(), 1, 1) ==
+        "\r\n\x1b[1A\x1b_Ga=T,t=d,f=100,c=1,r=1,C=1,q=2,m=1;$payload\x1b\\\x1b_Gm=1;$payload\x1b\\\x1b_Gm=0;/w==\x1b\\\x1b[1B"
+}
+
+test "image kitty skips empty data and zero-size placements" {
+    assert img_kitty([], 12, 2) == ""
+    assert img_kitty([255], 0, 2) == ""
+    assert img_kitty([255], 12, 0) == ""
+}

@@ -1,0 +1,387 @@
+namespace harness
+
+/// Parse chat flags without consulting config, stdin, or a provider.
+priv fn chat_args(args: [str]) -> Result<ChatOpts, str> {
+    let opts = ChatOpts {}
+    let operands: Vec<str> = []
+    let prompt_set = false
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            operands.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            continue
+        }
+
+        let end = arg.len()
+        let value_start = end
+        let inline_value = false
+        let flag = if arg.starts_with("--") {
+            let at = arg.find("=") ?? end
+            if at < end {
+                value_start = at + 1
+                inline_value = true
+            }
+            arg[2..at].clone()
+        } else {
+            if end > 2 {
+                value_start = if arg.byte(2) == '=' { 3 } else { 2 }
+                inline_value = true
+            }
+            match arg.byte(1) {
+                'p' => "provider",
+                'm' => "system-message",
+                'q' => "prompt",
+                'a' => "agent",
+                _ => return .Err("unknown chat option; see term-llm chat --help"),
+            }
+        }
+        if flag == "auto" {
+            if !opts.approval_cli.is_empty() { return .Err("approval flags are mutually exclusive") }
+            if inline_value && !ask_flag_bool("--auto",arg[value_start..end])? { return .Err("use --approval prompt") }
+            opts.approval_cli = "auto"
+            continue
+        }
+        if flag == "no-spinner" {
+            opts.no_spinner = if inline_value {
+                match ask_flag_bool("--no-spinner", arg[value_start..end]) {
+                    .Ok(enabled) => enabled,
+                    .Err(message) => return .Err(message),
+                }
+            } else { true }
+            continue
+        }
+        if flag == "strict-mcp-config" {
+            opts.mcp_strict = if inline_value {
+                match ask_flag_bool("--strict-mcp-config", arg[value_start..end]) {
+                    .Ok(enabled) => enabled,
+                    .Err(_) => return .Err("invalid boolean for --strict-mcp-config"),
+                }
+            } else { true }
+            continue
+        }
+        if flag != "provider" && flag != "system-message" && flag != "timeout" && flag != "prompt" &&
+            flag != "tools" && flag != "mcp" && flag != "mcp-config" && flag != "agent" &&
+            flag != "skills" && flag != "approval" && flag != "max-turns" {
+            return .Err("unknown chat option; see term-llm chat --help")
+        }
+        let value = if inline_value {
+            arg[value_start..end].clone()
+        } else {
+            if i == args.len() { return .Err("--$flag requires a value") }
+            let next = args[i].clone()
+            i += 1
+            next
+        }
+        match flag {
+            "approval" => {
+                if !opts.approval_cli.is_empty() { return .Err("approval flags are mutually exclusive") }
+                opts.approval_cli = g26_flag(value)?
+            },
+            "mcp" => opts.mcp = value,
+            "mcp-config" => opts.mcp_sources.push(value),
+            "agent" => opts.agent = b33_trim_space(value),
+            "skills" => opts.skills = .Some(value),
+            "max-turns" => {
+                let .Some(n) = b33_parse_int(value) else {
+                    return .Err("invalid --max-turns: expected signed integer")
+                }
+                opts.max_turns = .Some(n)
+            },
+            "tools" => {
+                if opts.tools_explicit { return .Err("--tools may only be specified once") }
+                let (selected,cells) = local_selection(value)?
+                opts.child_read = local_child_opt_in(value)
+                opts.code_read = code_read_mask(value)
+                opts.local_names = selected
+                opts.code_enabled = cells
+                opts.tools_explicit = true
+            },
+            "provider" => {
+                let at = value.find(":") ?? value.len()
+                let model = if at < value.len() { value[at + 1..value.len()].clone() } else { "" }
+                if at == 0 || (at < value.len() && model.trim().is_empty()) {
+                    return .Err("-p/--provider requires NAME[:MODEL]")
+                }
+                // Validate the spelling only; the provider registry owns resolution.
+                let pos: u64 = 0
+                while pos < at {
+                    let c = value.byte(pos)
+                    if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                        return .Err("invalid -p/--provider name: use ASCII letters, digits, hyphens, or underscores")
+                    }
+                    pos += 1
+                }
+                opts.provider = value[0..at].clone()
+                opts.model = model
+            },
+            "system-message" => {
+                opts.system = value
+                opts.system_set = true
+            },
+            "timeout" => match ask_deadline(value) {
+                .Ok(nanos) => opts.timeout = nanos,
+                .Err(message) => return .Err(message),
+            },
+            "prompt" => {
+                opts.initial = value
+                prompt_set = true
+            },
+            _ => {},
+        }
+    }
+    // Extract only parsed operands, even after -- and with an explicit agent.
+    let at_agent = ""
+    let words = ""
+    let have_word = false
+    for arg in operands.view_of() {
+        if arg.len() > 1 && arg.starts_with("@") {
+            at_agent = arg[1..arg.len()].clone()
+        } else if !prompt_set {
+            if have_word { words.push(" ") }
+            words.push(arg)
+            have_word = true
+        }
+    }
+    if opts.agent.is_empty() { opts.agent = at_agent }
+    // Explicit prompt wins over positional words, including an empty override.
+    if !prompt_set { opts.initial = words }
+    .Ok(opts)
+}
+
+test "chat args allow an empty launch and leave config defaults unset" {
+    let .Ok(opts) = chat_args([]) else {
+        assert false
+        return
+    }
+    assert opts.provider == "" && opts.model == ""
+    assert opts.system == "" && !opts.system_set && opts.initial == ""
+    assert !opts.no_spinner && opts.timeout == 0 && !opts.code_enabled && !opts.child_read
+    assert opts.code_read == 0
+    assert opts.mcp == "" && opts.mcp_sources.is_empty() && !opts.mcp_strict
+    assert opts.agent == "" && !opts.skills.is_some() && !opts.max_turns.is_some()
+}
+
+test "chat args select developer after the explicit provider route" {
+    let .Ok(opts) = chat_args(["-p", "ollama:qwen3.5:9b", "@developer", "hello @person"]) else {
+        assert false
+        return
+    }
+    assert opts.provider == "ollama" && opts.model == "qwen3.5:9b"
+    assert opts.agent == "developer" && opts.initial == "hello @person" && !opts.tools_explicit
+}
+
+test "chat args retain explicit agent and disabled tools with a literal prompt mention" {
+    let .Ok(opts) = chat_args(["-p", "ollama:qwen3.5:9b", "@developer", "--agent", "explicit",
+        "--tools=none", "--prompt", "@literal"]) else {
+        assert false
+        return
+    }
+    assert opts.provider == "ollama" && opts.model == "qwen3.5:9b"
+    assert opts.agent == "explicit" && opts.initial == "@literal"
+    assert opts.tools_explicit && opts.local_names == "" && !opts.code_enabled && !opts.child_read
+    assert opts.code_read == 0
+}
+
+test "chat args select the last positional agent and preserve other operands" {
+    let .Ok(opts) = chat_args(["@one", "", "hello", "-m", "@system", "--mcp-config", "@source",
+        "--", "@two", "@", "--agent=literal", "@é"]) else {
+        assert false
+        return
+    }
+    assert opts.agent == "é" && opts.initial == " hello @ --agent=literal"
+    assert opts.system == "@system" && opts.mcp_sources[0] == "@source"
+}
+
+test "chat args apply agent flag precedence without changing prompt or skill values" {
+    let .Ok(opts) = chat_args(["-aold", "--agent", " new ", "--skills=one,+",
+        "before", "@ignored", "-q", "@literal", "--", "@also-ignored"]) else {
+        assert false
+        return
+    }
+    assert opts.agent == "new" && opts.initial == "@literal"
+    let .Some(skills) = opts.skills else {
+        assert false
+        return
+    }
+    assert skills == "one,+"
+    let .Ok(positional) = chat_args(["-a=explicit", "hello", "@ignored", "end"]) else {
+        assert false
+        return
+    }
+    assert positional.agent == "explicit" && positional.initial == "hello end"
+    let .Ok(fallback) = chat_args(["--agent=", "@fallback", "--skills", ""]) else {
+        assert false
+        return
+    }
+    let .Some(empty) = fallback.skills else {
+        assert false
+        return
+    }
+    assert fallback.agent == "fallback" && empty == ""
+}
+
+test "chat args distinguish a supplied max-turns and reject missing selection values" {
+    let .Ok(opts) = chat_args(["--max-turns", "5", "--max-turns=0", "@profile"]) else {
+        assert false
+        return
+    }
+    let .Some(turns) = opts.max_turns else {
+        assert false
+        return
+    }
+    assert turns == 0 && opts.agent == "profile"
+    for flag in ["--agent", "-a", "--skills", "--max-turns", "--max-turns=invalid"] {
+        assert chat_args([flag.clone()]).is_err()
+    }
+}
+
+test "chat args preserve initial words and parse interleaved options" {
+    let .Ok(opts) = chat_args(["hello", "-pollama:family:tag", "-m", "  be literal  ",
+        "--no-spinner", "world", "--timeout=1s250ms", "--", "-", "--ignored", "é"]) else {
+        assert false
+        return
+    }
+    assert opts.initial == "hello world - --ignored é"
+    assert opts.provider == "ollama" && opts.model == "family:tag"
+    assert opts.system_set && opts.system == "  be literal  "
+    assert opts.no_spinner && opts.timeout == 1250000000
+}
+
+test "chat args apply scalar overrides and preserve explicit empty values" {
+    let .Ok(opts) = chat_args(["--provider=ollama:old", "-p", "ollama", "--system-message=",
+        "--no-spinner", "--no-spinner=false", "-qfirst", "--prompt", "--", "words"]) else {
+        assert false
+        return
+    }
+    assert opts.provider == "ollama" && opts.model == ""
+    assert opts.system_set && opts.system == ""
+    assert !opts.no_spinner && opts.initial == "--"
+    let .Ok(empty) = chat_args(["--prompt=", "words"]) else {
+        assert false
+        return
+    }
+    assert empty.initial == ""
+}
+
+test "chat args reject unsupported options and invalid values" {
+    assert chat_args(["--provider=zen:tag"]).value()?.provider == "zen"
+    for flag in ["--help", "--debug", "-x", "--=x", "--provider=", "--provider=zen!:tag", "-pollama:",
+        "--provider=ollama: ", "--no-spinner=maybe", "--timeout=", "--timeout=-1ms", "--timeout=2"] {
+        assert chat_args([flag.clone()]).is_err()
+    }
+    for flag in ["-p", "-m", "-q", "--provider", "--system-message", "--prompt", "--timeout"] {
+        assert chat_args(["words", flag.clone()]).is_err()
+    }
+}
+
+test "chat args recognize tools only as an explicit option" {
+    let .Ok(split) = chat_args(["hello", "--tools", "spawn_script", "world"]) else {
+        assert false
+        return
+    }
+    assert split.tools_explicit && split.code_enabled && split.initial == "hello world"
+    let .Ok(inline) = chat_args(["--tools=spawn_script"]) else {
+        assert false
+        return
+    }
+    assert inline.tools_explicit && inline.code_enabled
+    let .Ok(disabled) = chat_args(["--tools", "none", "--", "--tools=spawn_script"]) else {
+        assert false
+        return
+    }
+    assert disabled.tools_explicit && !disabled.code_enabled && disabled.initial == "--tools=spawn_script"
+    let .Ok(literal) = chat_args(["--", "--tools=none"]) else {
+        assert false
+        return
+    }
+    assert !literal.tools_explicit && literal.initial == "--tools=none"
+}
+
+test "chat args capture literal Code Mode read tools without enabling cells" {
+    let .Ok(reads) = chat_args(["--tools", "read_file, grep, glob"]) else {
+        assert false
+        return
+    }
+    assert reads.code_read == 7 && !reads.code_enabled && !reads.child_read
+    let .Ok(cells) = chat_args(["--tools=spawn_script,grep"]) else {
+        assert false
+        return
+    }
+    assert cells.code_read == 2 && cells.code_enabled && !cells.child_read
+    for broad in ["all", "*", "none", "spawn_script"] {
+        let .Ok(opts) = chat_args(["--tools=$broad"]) else { assert false; return }
+        assert opts.code_read == 0
+    }
+    let .Ok(operand) = chat_args(["--", "--tools=read_file"]) else { assert false; return }
+    assert operand.code_read == 0
+}
+
+test "chat args require literal child read opt-in" {
+    let .Ok(explicit) = chat_args(["hello", "--tools", "read_file, spawn_agent", "world"]) else {
+        assert false
+        return
+    }
+    assert explicit.child_read && explicit.initial == "hello world"
+    for broad in ["all", "*"] {
+        let .Ok(opts) = chat_args(["--tools=$broad"]) else { assert false; return }
+        assert local_contains(opts.local_names,"spawn_agent") && local_contains(opts.local_names,"read_file")
+        assert !opts.child_read
+    }
+    let .Ok(spawn_only) = chat_args(["--tools=spawn_agent", "--", "--tools=spawn_agent,read_file"]) else {
+        assert false
+        return
+    }
+    assert !spawn_only.child_read && spawn_only.initial == "--tools=spawn_agent,read_file"
+    assert chat_args(["--tools=spawn_agent,read_file", "--tools=all"]).is_err()
+}
+
+test "chat args reject invalid or repeated tools options" {
+    assert chat_args(["--tools"]).is_err()
+    assert chat_args(["--tools="]).is_err()
+    assert chat_args(["--tools", "shell"]).is_ok()
+    assert chat_args(["--tools", "shill"]).is_err()
+    assert chat_args(["--tools=spawn_script,spawn_script"]).is_err()
+    assert chat_args(["--tools=spawn_script", "--tools", "spawn_script"]).is_err()
+    assert chat_args(["--tools", "none", "--tools=spawn_script"]).is_err()
+}
+
+test "chat args preserve MCP selection and ordered literal config sources" {
+    let .Ok(opts) = chat_args(["hello", "--mcp", "a,b", "--mcp-config", "dir/a,b.json",
+        "--mcp-config={\"mcpServers\":{}}", "--strict-mcp-config", "world", "--", "--mcp=ignored"]) else {
+        assert false
+        return
+    }
+    assert opts.mcp == "a,b" && opts.mcp_strict
+    assert opts.mcp_sources.len() == 2
+    assert opts.mcp_sources[0] == "dir/a,b.json"
+    assert opts.mcp_sources[1] == "{\"mcpServers\":{}}"
+    assert opts.initial == "hello world --mcp=ignored"
+}
+
+test "chat args apply MCP scalar overrides without consuming boolean operands" {
+    let .Ok(opts) = chat_args(["--mcp=old", "--mcp=", "--strict-mcp-config", "false",
+        "--strict-mcp-config=F"]) else {
+        assert false
+        return
+    }
+    assert opts.mcp == "" && !opts.mcp_strict && opts.initial == "false"
+    let .Ok(enabled) = chat_args(["--strict-mcp-config=1"]) else {
+        assert false
+        return
+    }
+    assert enabled.mcp_strict
+}
+
+test "chat args reject missing MCP values and invalid strict booleans" {
+    for flag in ["--mcp", "--mcp-config", "--strict-mcp-config=", "--strict-mcp-config=maybe"] {
+        assert chat_args([flag.clone()]).is_err()
+    }
+}

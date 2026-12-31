@@ -1,0 +1,70 @@
+namespace harness
+
+extern service AskStdinNative {
+    fn stage(data: [u8], mut out: [u8]) -> u64 = "term_ask_stdin_stage";
+    fn cleanup() -> u64 = "term_ask_stdin_cleanup";
+}
+
+priv const ASK_STDIN_STAGE_PATH_CAP: u64 = 4096
+
+pub fn ask_stage_stdin(text: str) -> Result<str, str> needs { AskStdinNative } {
+    let buf = std.bytes.Bytes.zeroed(ASK_STDIN_STAGE_PATH_CAP)
+    let n = AskStdinNative.stage(std.bytes.of_str(text), mut buf.slice_mut(0, buf.len()))
+    if n == 0 {
+        if !ask_cleanup_stdin() { return .Err("stage stdin file: could not save or clean up temporary file") }
+        return .Err("stage stdin file: could not save temporary file")
+    }
+    let path = ask_stdin_stage_path(buf, n)
+    if path.is_err() && !ask_cleanup_stdin() {
+        return .Err("stage stdin file: invalid temporary path and cleanup failed")
+    }
+    move path
+}
+
+priv fn ask_stdin_stage_path(buf: std.bytes.Bytes, n: u64) -> Result<str, str> {
+    let invalid = "stage stdin file: invalid temporary path"
+    if n == 0 || n > buf.len() { return .Err(invalid) }
+    let path = buf.to_str_range(0, n) catch { std.Malformed { .. } => return .Err(invalid) }
+    if !path.starts_with("/") || !path.ends_with("/stdin.txt") || path == "/stdin.txt" || path.contains("\0") {
+        return .Err(invalid)
+    }
+    .Ok(move path)
+}
+
+pub fn ask_cleanup_stdin() -> bool needs { AskStdinNative } {
+    AskStdinNative.cleanup() == 1
+}
+
+pub fn ask_stdin_notice(path: str, size: u64) -> str {
+    let quoted = b22_quote(path)
+    "[User uploaded file: \"stdin.txt\" (MIME type: \"text/plain\", size: $size bytes). Contents are not included in model context. Saved local path: $quoted. Use available file or shell tools to inspect it.]\n\n"
+}
+
+test "staged paths require bounded UTF-8 and an absolute stdin filename" {
+    let good = "/synthetic/stdin.txt"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(good)
+    buf.push_byte(0)
+    assert ask_stdin_stage_path(buf, good.len()) == .Ok(good)
+    assert ask_stdin_stage_path(buf, buf.len()).is_err()
+    assert ask_stdin_stage_path(buf, buf.len() + 1).is_err()
+    for path in ["relative/stdin.txt", "/stdin.txt", "/synthetic\0/stdin.txt", "/synthetic/other.txt"] {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(path)
+        assert ask_stdin_stage_path(raw, raw.len()).is_err()
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("/synthetic/")
+    raw.push_byte(0xff)
+    raw.push_str("/stdin.txt")
+    assert ask_stdin_stage_path(raw, raw.len()).is_err()
+}
+
+test "staged stdin notice matches Go without embedding contents" {
+    assert ask_stdin_notice("/synthetic/雪/stdin.txt", 16384) == "[User uploaded file: \"stdin.txt\" (MIME type: \"text/plain\", size: 16384 bytes). Contents are not included in model context. Saved local path: \"/synthetic/雪/stdin.txt\". Use available file or shell tools to inspect it.]\n\n"
+}
+
+test "staged stdin notice quotes path controls and delimiters" {
+    let notice = ask_stdin_notice("/synthetic\"\\\n\u{1b}\u{202e}/stdin.txt", 1)
+    assert notice.contains(r#"Saved local path: "/synthetic\"\\\n\x1b\u202e/stdin.txt"."#)
+}

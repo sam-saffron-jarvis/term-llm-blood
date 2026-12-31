@@ -1,0 +1,115 @@
+namespace harness
+
+priv const CHAT_PASTE_BYTES: u64 = 131072
+priv const CHAT_PASTE_END: str = "\x1b[201~"
+
+priv struct ChatPaste {
+    active: bool,
+    overflow: bool,
+    matched: u64,
+    // Zero when no CSI opener is pending; otherwise '[' plus matched body bytes.
+    opener: u64,
+    data: std.bytes.Bytes,
+}
+
+priv fn chat_paste_new() -> ChatPaste {
+    ChatPaste { active: false, overflow: false, matched: 0, opener: 0, data: std.bytes.Bytes.with_capacity(256) }
+}
+
+priv fn chat_paste_begin(mut p: ChatPaste) {
+    p.data.clear()
+    p.matched = 0
+    p.overflow = false
+    p.active = true
+}
+
+// Push a byte after the opener. A possible closer is held out of the raw
+// payload until it mismatches, so a paste at the exact cap can still close.
+priv fn chat_paste_push(mut p: ChatPaste, b: u8) -> bool {
+    if !p.active { return false }
+    if b == CHAT_PASTE_END.byte(p.matched) {
+        p.matched += 1
+        if p.matched != CHAT_PASTE_END.len() { return false }
+        p.matched = 0
+        p.active = false
+        return true
+    }
+
+    // ESC occurs only at the start of the closer, so only the current
+    // byte can start a new candidate after a mismatch.
+    let restart = b == CHAT_PASTE_END.byte(0)
+    if !p.overflow {
+        let count = p.matched + (if restart { 0 } else { 1 })
+        if count > CHAT_PASTE_BYTES - p.data.len() {
+            p.overflow = true
+            p.data.clear()
+        } else {
+            for i in 0..p.matched { p.data.push_byte(CHAT_PASTE_END.byte(i)) }
+            if !restart { p.data.push_byte(b) }
+        }
+    }
+    p.matched = if restart { 1 } else { 0 }
+    false
+}
+
+test "chat paste replays a false closer and rematches an overlapping ESC" {
+    let p = chat_paste_new()
+    assert !chat_paste_push(mut p, 'z')
+    chat_paste_begin(mut p)
+    let payload = "a\x1b[201Xb\x1b[20"
+    for i in 0..payload.len() { assert !chat_paste_push(mut p, payload.byte(i)) }
+    assert p.active && !p.overflow && p.matched == 4
+    assert p.data.len() == payload.len() - 4
+    let last = CHAT_PASTE_END.len() - 1
+    for i in 0..last {
+        assert !chat_paste_push(mut p, CHAT_PASTE_END.byte(i))
+    }
+    assert chat_paste_push(mut p, '~')
+    assert !p.active && !p.overflow
+    assert !chat_paste_push(mut p, 'z')
+    assert p.data.len() == payload.len()
+    for i in 0..payload.len() { assert p.data.view_of()[i] == payload.byte(i) }
+}
+
+test "chat paste accepts the exact raw cap without counting the closer" {
+    let p = chat_paste_new()
+    chat_paste_begin(mut p)
+    for _ in 0..(CHAT_PASTE_BYTES - 1) { assert !chat_paste_push(mut p, 'x') }
+    assert !chat_paste_push(mut p, 'y')
+    for i in 0..(CHAT_PASTE_END.len() - 1) {
+        assert !chat_paste_push(mut p, CHAT_PASTE_END.byte(i))
+        assert !p.overflow && p.data.len() == CHAT_PASTE_BYTES
+    }
+    assert chat_paste_push(mut p, '~')
+    assert !p.active && !p.overflow && p.data.len() == CHAT_PASTE_BYTES
+    assert p.data.view_of()[CHAT_PASTE_BYTES - 1] == 'y'
+}
+
+test "chat paste latches overflow through the exact close and can be reused" {
+    let p = chat_paste_new()
+    chat_paste_begin(mut p)
+    for _ in 0..CHAT_PASTE_BYTES { assert !chat_paste_push(mut p, 'x') }
+    assert !chat_paste_push(mut p, 27)
+    assert !p.overflow && p.matched == 1
+    // The second ESC proves the first was the first excess payload byte.
+    assert !chat_paste_push(mut p, 27)
+    assert p.active && p.overflow && p.data.len() == 0 && p.matched == 1
+    let discarded = "[201X\r/quit\r"
+    for i in 0..discarded.len() { assert !chat_paste_push(mut p, discarded.byte(i)) }
+    assert p.active && p.overflow && p.data.len() == 0
+    let last = CHAT_PASTE_END.len() - 1
+    for i in 0..last {
+        assert !chat_paste_push(mut p, CHAT_PASTE_END.byte(i))
+    }
+    assert chat_paste_push(mut p, '~')
+    assert !p.active && p.overflow && p.data.len() == 0
+
+    chat_paste_begin(mut p)
+    assert p.active && !p.overflow && p.matched == 0 && p.data.len() == 0
+    assert !chat_paste_push(mut p, 'a')
+    for i in 0..last {
+        assert !chat_paste_push(mut p, CHAT_PASTE_END.byte(i))
+    }
+    assert chat_paste_push(mut p, '~')
+    assert !p.active && !p.overflow && p.data.len() == 1 && p.data.view_of()[0] == 'a'
+}

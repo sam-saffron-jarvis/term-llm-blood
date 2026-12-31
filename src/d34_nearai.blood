@@ -1,0 +1,101 @@
+namespace harness
+
+priv fn d34_nearai_modalities(architecture: std.json.Cursor, key: str, output: bool) -> bool fails { std.json.Bad } {
+    let .Some(values) = architecture.opt_field(key)? else { return true }
+    if values.kind()? == .Null { return true }
+    if values.kind()? != .Array {
+        fail std.json.Bad { at: values.offset(), expected: "modality array", found: .Other }
+    }
+    let any = false
+    let text = false
+    let blocked = false
+    while (values.next_elem()?) is .Some(value) {
+        if value.kind()? == .Null { continue }
+        let label = std.text.lower(b33_trim_space(value.as_str()?))
+        if label.is_empty() { continue }
+        any = true
+        if label == "text" { text = true }
+        if output {
+            if label == "embedding" || label == "image" || label == "score" { blocked = true }
+        } else if label == "audio" { blocked = true }
+    }
+    !blocked && (!output || !any || text)
+}
+
+priv fn d34_nearai_decode(catalog: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(catalog)
+    let .Some(root) = docs.next_doc()? else { return .Err(D33_BAD_CATALOG) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(D33_BAD_CATALOG)
+    }
+    let ids: Vec<str> = []
+    let .Some(rows) = root.opt_field("models")? else { return .Ok(ids) }
+    if rows.kind()? == .Null { return .Ok(ids) }
+    if rows.kind()? != .Array { return .Err(D33_BAD_CATALOG) }
+
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0
+    while (rows.next_elem()?) is .Some(row) {
+        if row.kind()? == .Null { continue }
+        if row.kind()? != .Object { return .Err(D33_BAD_CATALOG) }
+        let id = if (row.opt_field("modelId")?) is .Some(value) {
+            if value.kind()? == .Null { "" } else { d33_clean_id(value.as_str()?, false) }
+        } else { "" }
+        if (row.opt_field("metadata")?) is .Some(metadata) && metadata.kind()? != .Null {
+            if metadata.kind()? != .Object { return .Err(D33_BAD_CATALOG) }
+            if (metadata.opt_field("architecture")?) is .Some(arch) && arch.kind()? != .Null {
+                if arch.kind()? != .Object { return .Err(D33_BAD_CATALOG) }
+                let input_chat = d34_nearai_modalities(arch, "inputModalities", false)?
+                let output_chat = d34_nearai_modalities(arch, "outputModalities", true)?
+                if !input_chat || !output_chat { continue }
+            }
+        }
+        let lower = std.text.lower(id)
+        if id.is_empty() || lower.contains("privacy-filter") || lower.contains("reranker") { continue }
+        if !seen.insert(id.clone()) { continue }
+        bytes += id.len() + 1
+        if bytes > D33_ID_BYTES { return .Err("delegated model catalog has too many ID bytes") }
+        ids.push(id)
+    }
+    .Ok(ids)
+}
+
+priv fn d34_nearai_ids(catalog: str) -> Result<Vec<str>,str> {
+    if catalog.len() > D33_CATALOG_BYTES { return .Err("delegated model catalog is too large") }
+    let (syntax_error, _) = b22_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(D33_BAD_CATALOG) }
+    d34_nearai_decode(catalog) catch { _ => .Err(D33_BAD_CATALOG) }
+}
+
+test "A34 NEAR catalog applies Go chat exclusions and keeps first eligible wire order" {
+    let ids = d34_nearai_ids(r#"{"models":[
+        {"modelId":"fixture/a","metadata":{"architecture":{"inputModalities":["text","\u00a0AuDiO  "]}}},
+        {"modelId":" fixture/z:tag ","metadata":{"architecture":{"inputModalities":["image"],"outputModalities":[" \u3000TeXt ","video"]}}},
+        {"modelId":"fixture/RERANKER-v2"},
+        {"modelId":"fixture/PRIVACY-FILTER"},
+        {"modelId":"fixture/embedding","metadata":{"architecture":{"outputModalities":["text","EmBeDdInG"]}}},
+        {"modelId":"fixture/image","metadata":{"architecture":{"outputModalities":["image"]}}},
+        {"modelId":"fixture/scorer","metadata":{"architecture":{"outputModalities":["score"]}}},
+        {"modelId":"fixture/audio-output","metadata":{"architecture":{"outputModalities":["audio"]}}},
+        {"modelId":"fixture/a","metadata":{"architecture":{"outputModalities":[null,"\t","\u3000"]}}},
+        {"modelId":"fixture/z:tag"},
+        {"modelId":"fixture/Z:tag","metadata":{"architecture":null}},
+        {"modelId":"bad id"}, {"modelId":""}, {"id":"wrong-field"}, null
+    ]}"#).value()?
+    assert ids.len() == 3 && ids[0] == "fixture/z:tag" && ids[1] == "fixture/a" && ids[2] == "fixture/Z:tag"
+}
+
+test "A34 NEAR catalog rejects malformed or ambiguous JSON with static errors" {
+    for empty in ["{}", r#"{"models":null}"#, r#"{"models":[{"modelId":null},{}]}"#] {
+        assert d34_nearai_ids(empty).value()?.is_empty()
+    }
+    for bad in ["[]", "null", "{} {}", r#"{"models":[null,]}"#, r#"{"models":{}}"#,
+                r#"{"models":[false]}"#, r#"{"models":[{"modelId":1}]}"#,
+                r#"{"models":[{"metadata":1}]}"#,
+                r#"{"models":[{"metadata":{"architecture":1}}]}"#,
+                r#"{"models":[{"metadata":{"architecture":{"inputModalities":"text"}}}]}"#,
+                r#"{"models":[{"metadata":{"architecture":{"outputModalities":["score",1]}}}]}"#,
+                r#"{"models":[{"modelId":"ok","extra":{"a":1,"\u0061":2}}]}"#] {
+        assert d34_nearai_ids(bad).error()? == D33_BAD_CATALOG
+    }
+}

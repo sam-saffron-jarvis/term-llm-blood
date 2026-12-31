@@ -1,0 +1,113 @@
+namespace harness
+
+// A common prefix must end between clusters in every matching command.
+priv fn chat_completion_shared(first: str, next: str, limit: u64) -> u64 {
+    let at: u64 = 0
+    while at < limit && at < next.len() {
+        let end = std.text.cluster_at(first, at).end
+        if end > limit || end != std.text.cluster_at(next, at).end || first[at..end] != next[at..end] { break }
+        at = end
+    }
+    at
+}
+
+// Return the command-token splice or, if it won't make progress, a notice.
+priv fn chat_completion(e: ChatEdit, commands: [str]) -> (u64, str, str) {
+    if !e.text.starts_with("/") { return (0, "", "") }
+    let end = chat_command_word(e.text)
+    let pos = e.pos
+    if pos == 0 || pos > end || pos != chat_edit_boundary(e.text, pos) ||
+        end != chat_edit_boundary(e.text, end) { return (0, "", "") }
+    let prefix = std.text.lower(e.text[0..pos])
+    let first = ""
+    let common: u64 = 0
+    let unique = true
+    let hint = "Matches: "
+    let shown: u64 = 0
+    let omitted = false
+    for command in commands {
+        if !std.text.lower(command).starts_with(prefix) || command == first ||
+            chat_command_word(command) != command.len() { continue }
+        if first.is_empty() {
+            first = command.clone()
+            common = command.len()
+        } else {
+            unique = false
+            common = chat_completion_shared(first, command, common)
+        }
+        // Allow at most five names and 96 bytes, including an omission marker.
+        if shown == 5 || hint.len() + command.len() + 6 > 96 {
+            omitted = true
+            continue
+        }
+        if shown > 0 { hint.push(", ") }
+        hint.push(command)
+        shown += 1
+    }
+    if first.is_empty() { return (0, "", "") }
+
+    let completion = first[0..common].clone()
+    if unique && end == e.text.len() { completion.push(" ") }
+    let room = CHAT_EDIT_BYTES - std.num.min(e.text.len() - end, CHAT_EDIT_BYTES)
+    if (unique || std.text.lower(completion).len() > prefix.len()) &&
+        completion != e.text[0..end] && completion.len() <= room {
+        return (end, move completion, "")
+    }
+    if unique || shown == 0 { return (0, "", "") }
+    if omitted { hint.push(" …") }
+    (0, "", move hint)
+}
+
+// Complete the leading command token without changing arguments or other lines.
+priv fn chat_complete(mut e: ChatEdit, commands: [str]) -> bool {
+    let (end, completion, _) = chat_completion(e, commands)
+    if completion.is_empty() { return false }
+    chat_edit_replace(mut e, 0, end, completion)
+    true
+}
+
+priv fn chat_completion_hint(e: ChatEdit, commands: [str]) -> str {
+    let (_, _, hint) = chat_completion(e, commands)
+    hint
+}
+
+test "chat slash completion inserts a unique command and preserves arguments" {
+    let e = ChatEdit { text: "/in", pos: 3 }
+    assert chat_complete(mut e, ["/inspect", "/help"])
+    assert e.text == "/inspect " && e.pos == e.text.len()
+    assert !chat_complete(mut e, ["/inspect"])
+
+    e.text = "/in old\nline"
+    e.pos = 3
+    assert chat_complete(mut e, ["/inspect"])
+    assert e.text == "/inspect old\nline" && e.pos == "/inspect".len()
+    e.pos = e.text.len()
+    assert !chat_complete(mut e, ["/inspect"])
+    assert chat_completion_hint(e, ["/inspect"]).is_empty()
+
+    e.text = "/IN"
+    e.pos = 3
+    assert chat_completion_hint(e, ["/insight", "/inspect"]).is_empty()
+    assert chat_complete(mut e, ["/insight", "/inspect"])
+    assert e.text == "/ins" && e.pos == 4
+    assert chat_completion_hint(e, ["/insight", "/inspect"]) == "Matches: /insight, /inspect"
+}
+
+test "chat slash completion extends only to a shared UTF-8 boundary" {
+    let e = ChatEdit { text: "/", pos: 1 }
+    assert !chat_complete(mut e, ["/é", "/ê"])
+    assert e.text == "/" && e.pos == 1
+    assert chat_complete(mut e, ["/éx", "/éy"])
+    assert e.text == "/é" && e.pos == e.text.len()
+    e.pos = 2
+    assert !chat_complete(mut e, ["/éx"])
+    assert e.text == "/é" && e.pos == 2
+
+    e.text = "/"
+    e.pos = 1
+    assert !chat_complete(mut e, ["/a", "/a\u{301}"])
+    e.text = "/a\u{301}"
+    e.pos = 2
+    assert !chat_complete(mut e, ["/abc"])
+    assert chat_completion_hint(e, ["/abc", "/ade"]).is_empty()
+}

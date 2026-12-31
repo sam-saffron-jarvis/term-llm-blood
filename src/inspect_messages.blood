@@ -1,0 +1,158 @@
+namespace harness
+
+priv fn inspect_message_label(msg: ChatMsg) -> str {
+    let role = match msg.role {
+        "user" => "User",
+        "assistant" => "Assistant",
+        "developer" => "Developer",
+        "tool" => "Tool",
+        "code" => "Code",
+        "error" => "Error",
+        "event" => "Event",
+        _ => ask_status_single_line(msg.role).trim(),
+    }
+    let label = if role.is_empty() { "Message" } else { role }
+    let author = ask_status_single_line(msg.author).trim()
+    if !author.is_empty() { label.push(" ($author)") }
+    if msg.failed { label.push(" [failed]") }
+    label
+}
+
+priv fn inspect_message_time(ns: u64) -> str {
+    if ns < 1000000 { return "<1ms" }
+    let ms = ns / 1000000
+    if ms < 1000 { return "${ms}ms" }
+    let seconds = ms / 1000
+    let hundredths = ms % 1000 / 10
+    if hundredths == 0 { return "${seconds}s" }
+    let pad = if hundredths < 10 { "0" } else { "" }
+    "$seconds.$pad${hundredths}s"
+}
+
+priv fn inspect_message_metrics(msg: ChatMsg) -> str {
+    let model = ask_status_single_line(msg.model).trim()
+    let parts: Vec<str> = []
+    if !model.is_empty() { parts.push("Model: $model") }
+    if msg.elapsed > 0 { parts.push("Time: ${inspect_message_time(msg.elapsed)}") }
+    if msg.input > 0 || msg.output > 0 {
+        parts.push("Tokens: ${msg.input} in / ${msg.output} out")
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn inspect_message_preview(text: str, cols: u64) -> str {
+    let width = std.num.min(100, cols)
+    if width == 0 { return "" }
+    if std.text.str_width(text) <= width { return text.clone() }
+    "${info_screen_fit(text, width - 1).trim_end()}…"
+}
+
+priv fn inspect_message_body(text: str, cols: u64) -> Vec<str> {
+    let clean = ask_clean(text).replace("\u{2028}", "\n").replace("\u{2029}", "\n").replace("\t", "    ")
+    info_lines([InfoSpan { text: move clean }], cols, "", "", false)
+}
+
+// Code output and traces are literal: keep whitespace at soft wrap boundaries.
+priv fn inspect_message_literal(text: str, cols: u64) -> Vec<str> {
+    transcript_literal(text.replace("\u{2028}", "\n").replace("\u{2029}", "\n"), cols)
+}
+
+/// Render history only; the System Prompt has its own inspector section.
+priv fn inspect_messages(s: ChatState, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if cols == 0 { return rows }
+    for msg in s.history {
+        if msg.role == "system" { continue }
+        let label = inspect_message_label(msg)
+        let metrics = inspect_message_metrics(msg)
+        if s.expanded {
+            if !rows.is_empty() { rows.push("") }
+            let header = info_lines([InfoSpan { text: move label, role: "strong" }], cols, "", "", s.color)
+            rows.append_move(move header)
+        } else {
+            let text = ask_status_single_line(msg.text).trim()
+            let preview = if text.is_empty() { "(no text)" } else { text }
+            let prefix = "$label: "
+            let used = std.text.str_width(prefix)
+            if used + 8 <= cols {
+                rows.push("${ui_style("bold", prefix, s.color)}${inspect_message_preview(preview, cols - used)}")
+            } else {
+                rows.push(ui_style("bold", inspect_message_preview(label, cols), s.color))
+                rows.push(inspect_message_preview(preview, cols))
+            }
+        }
+        if !metrics.is_empty() {
+            let stats = info_lines([InfoSpan { text: move metrics, role: "muted" }], cols, "", "", s.color)
+            rows.append_move(move stats)
+        }
+        if s.expanded {
+            if !msg.text.is_empty() {
+                rows.push(ui_style("muted", info_screen_fit("Text", cols), s.color))
+                let body = if msg.role == "code" {
+                    inspect_message_literal(msg.text, cols)
+                } else { inspect_message_body(msg.text, cols) }
+                rows.append_move(move body)
+            }
+            if !msg.reasoning.is_empty() {
+                rows.push(ui_style("muted", info_screen_fit("Reasoning", cols), s.color))
+                let reasoning = inspect_message_body(msg.reasoning, cols)
+                rows.append_move(move reasoning)
+            }
+            if msg.role == "assistant" && !msg.trace.is_empty() {
+                rows.push(ui_style("muted", info_screen_fit("Tool Trace", cols), s.color))
+                let trace = inspect_message_literal(msg.trace, cols)
+                rows.append_move(move trace)
+            }
+        }
+    }
+    rows
+}
+
+test "inspector previews roles, authors and metrics without system or hidden reasoning" {
+    let s = ChatState { model: "local", color: false, history: [
+        ChatMsg { role: "system", text: "separate prompt" },
+        ChatMsg { role: "user", author: "Sam", text: "hello\nworld" },
+        ChatMsg { role: "assistant", model: "local", text: "answer", reasoning: "hidden thought", input: 42, output: 5, elapsed: 1230000000 },
+    ] }
+    let rows = std.text.join(inspect_messages(s, 80), "\n")
+    assert rows.contains("User") && rows.contains("Sam") && rows.contains("hello world")
+    assert rows.contains("Assistant") && rows.contains("local") && rows.contains("1.23s")
+    assert rows.contains("42 in") && rows.contains("5 out")
+    assert !rows.contains("separate prompt") && !rows.contains("hidden thought")
+}
+
+test "expanded inspector wraps full plain text and reasoning into safe physical rows" {
+    let s = ChatState { model: "local", color: true, expanded: true, history: [
+        ChatMsg { role: "assistant", text: "first\r\n界界界界界界\x1b[2J\tlast", reasoning: "\x1b]0;hidden\u{7}thought\nend" },
+    ] }
+    let rendered = ""
+    for row in inspect_messages(s, 10) {
+        let plain = ui_paint_plain(row)
+        assert ask_clean(plain) == plain && !plain.contains("\n") && !plain.contains("\t")
+        assert std.text.str_width(plain) <= 10
+        rendered.push(plain)
+    }
+    assert rendered.contains("Reasoning") && rendered.contains("thought") && rendered.contains("end")
+    assert rendered.contains("first") && rendered.contains("界界界界界界") && rendered.contains("last")
+    assert !rendered.contains("hidden")
+}
+
+test "inspector shows local code and keeps assistant traces expanded-only" {
+    let s = ChatState { model: "local", color: false, history: [
+        ChatMsg { role: "code", text: "local  result\n  continued", trace: "not assistant" },
+        ChatMsg { role: "assistant", text: "answer", trace: "abc   def\x1b[2J\u{2028}界界\n\ntrace end" },
+    ] }
+    let compact = std.text.join(inspect_messages(s, 80), "\n")
+    assert compact.contains("Code: local") && !compact.contains("abc   def") && !compact.contains("Tool Trace")
+    s.expanded = true
+    assert std.text.join(inspect_messages(s, 80), "\n").contains("Tool Trace")
+    let rows = inspect_messages(s, 8)
+    let expanded = std.text.join(rows, "\n")
+    assert expanded.contains("local  r\nesult\n  contin\nued")
+    assert expanded.contains("abc   de\nf\n界界\n\ntrace en\nd")
+    assert !expanded.contains("not assistant")
+    for row in rows {
+        assert ask_clean(row) == row && !row.contains("\u{2028}") && !row.contains("\n")
+        assert std.text.str_width(row) <= 8
+    }
+}

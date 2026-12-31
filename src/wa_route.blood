@@ -1,0 +1,162 @@
+namespace harness
+
+priv const WA_ROUTE_ERROR: str = "chat completions provider is unavailable"
+
+priv fn wa_base(raw: str) -> Result<str,str> {
+    let endpoint = v03_parse_base_url(raw) catch { _ => return .Err(WA_ROUTE_ERROR) }
+    let octets = endpoint.ip.octets()
+    if octets[0] != 127 { return .Err(WA_ROUTE_ERROR) }
+    // The shared transport accepts arbitrary local mounts. Here only the two
+    // exact chat paths (and their supported base forms) may receive prompts.
+    let authority = raw["http://".len()..]
+    let slash = authority.find("/") ?? authority.len()
+    match authority[slash..] {
+        "" | "/" | "/v1" | "/v1/" | "/v1/chat/completions" | "/v1/chat/completions/" |
+        "/chat/completions" | "/chat/completions/" => {},
+        _ => return .Err(WA_ROUTE_ERROR),
+    }
+    .Ok("http://${endpoint.ip.text()}:${endpoint.port.to_u64()}${endpoint.path}")
+}
+
+priv fn wa_projection_decode(doc: str) -> Result<(str,str),str> fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(doc)
+    let .Some(root) = docs.next_doc()? else { return .Err(WA_ROUTE_ERROR) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(WA_ROUTE_ERROR) }
+    // Any other top-level field, including a false/null policy marker, denies
+    // the route. The projector only emits entry and presence markers.
+    let .Some(field) = root.next_field()? else { return .Err(WA_ROUTE_ERROR) }
+    if field.key_str()? != "entry" || field.value.kind()? != .Object || (root.next_field()?).is_some() {
+        return .Err(WA_ROUTE_ERROR)
+    }
+    let entry = field.value
+    let raw = ""
+    let kind = "ollama"
+    let saw_base = false
+    let saw_type = false
+    while (entry.next_field()?) is .Some(setting) {
+        match setting.key_str()? {
+            "base_url" => {
+                if saw_base { return .Err(WA_ROUTE_ERROR) }
+                saw_base = true
+                raw = setting.value.as_str()?
+            },
+            "type" => {
+                if saw_type { return .Err(WA_ROUTE_ERROR) }
+                saw_type = true
+                kind = setting.value.as_str()?
+                if kind != "ollama" && kind != "openai_compatible" { return .Err(WA_ROUTE_ERROR) }
+            },
+            // Includes credentials, selected provider headers and alternate URLs.
+            _ => return .Err(WA_ROUTE_ERROR),
+        }
+    }
+    .Ok((wa_base(raw)?, kind))
+}
+
+priv fn wa_projection(doc: str) -> Result<(str,str),str> {
+    wa_projection_decode(doc) catch { _ => .Err(WA_ROUTE_ERROR) }
+}
+
+priv fn wa_registered(index: str, kind: str) -> bool fails { std.json.Bad } {
+    let entry = std.json.Cursor.new(index).field("ollama")?
+    let wire = if kind == "ollama" { "ollama" } else { "chat" }
+    entry.field("type")?.as_str()? == kind && entry.field("wire")?.as_str()? == wire
+}
+
+// Metadata describes the configured selection, not upstream readiness. In
+// particular, a disabled Ollama entry still has a configured model to report.
+priv fn wa_identity(cfg: CliConfig, provider: str) -> Result<(str,str),str> {
+    let (name, inline) = web_selector(cfg, provider)?
+    let model = if !inline.is_empty() { inline.clone() }
+        else if name == "ollama" { cfg.model.clone() }
+        else { resolve_model(cfg, name, "").ok() ?? "" }
+    .Ok((name, model))
+}
+
+// Authorize exactly the identity already selected from the same YAML snapshot.
+priv fn wa_route(snapshot: str, cfg: CliConfig, provider: str, model: str) -> Result<str,str> needs { ProfileNative } {
+    let selected = if provider.is_empty() { cfg.provider } else { provider }
+    let colon = selected.find(":") ?? selected.len()
+    if selected[..colon] != "ollama" || model.trim().is_empty() { return .Err(WA_ROUTE_ERROR) }
+    let .Ok(projection) = bundle_yaml("loop-config", snapshot) else { return .Err(WA_ROUTE_ERROR) }
+    let (base, kind) = wa_projection(projection)?
+    let registered = wa_registered(cfg.pv_json, kind) catch { _ => false }
+    if !registered || resolve_model(cfg, "ollama", model) != .Ok(model.clone()) { return .Err(WA_ROUTE_ERROR) }
+    .Ok(base)
+}
+
+priv fn wa_snapshot(snapshot: str, provider: str) -> Result<(str,str),str> needs { ConfigYaml, ProfileNative } {
+    let .Ok(cfg) = parse_config(snapshot) else { return .Err(WA_ROUTE_ERROR) }
+    let .Ok((_, model)) = wa_identity(cfg, provider) else { return .Err(WA_ROUTE_ERROR) }
+    .Ok((wa_route(snapshot, cfg, provider, model)?, model))
+}
+
+test "chat completions requires literal loopback HTTP with a port and supported chat path" {
+    assert wa_base("http://127.0.0.1:1") == .Ok("http://127.0.0.1:1/v1/chat/completions")
+    assert wa_base("http://127.31.2.9:65535/v1/") == .Ok("http://127.31.2.9:65535/v1/chat/completions")
+    for path in ["/chat/completions", "/v1/chat/completions"] {
+        let endpoint = "http://127.0.0.1:9$path"
+        assert wa_base(endpoint) == .Ok(endpoint.clone())
+    }
+    for raw in ["", "http://", "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+                "https://127.0.0.1:9", "http://10.0.0.2:9", "http://localhost:9", "http://127.1:9",
+                "http://127.0.00.1:9", "http://user@127.0.0.1:9", "http://127.0.0.1:9//",
+                "http://127.0.0.1:9/v1//", "http://127.0.0.1:9/admin", "http://127.0.0.1:9/v1/../chat/completions",
+                "http://127.0.0.1:9/%76%31", "http://127.0.0.1:9/v1?x=1", "http://127.0.0.1:9/v1#x",
+                "http://127.0.0.1:9\\v1", r#"http://127.0.0.1:9/$VAR"#] {
+        assert wa_base(raw) == .Err(WA_ROUTE_ERROR)
+    }
+}
+
+test "chat completions projection is closed to overrides and malformed documents" {
+    let base = r#""base_url":"http://127.0.0.1:9/v1""#
+    let endpoint = "http://127.0.0.1:9/v1/chat/completions"
+    assert wa_projection("{\"entry\":{$base}}") == .Ok((endpoint.clone(), "ollama"))
+    assert wa_projection("{\"entry\":{$base,\"type\":\"ollama\"}}") == .Ok((endpoint.clone(), "ollama"))
+    assert wa_projection("{\"entry\":{$base,\"type\":\"openai_compatible\"}}") == .Ok((endpoint.clone(), "openai_compatible"))
+    for setting in [r#""api_key":"""#, r#""headers_present":false"#, r#""url":null"#,
+                    r#""type":"openai""#, r#""type":null"#, r#""type":"ollama","type":"ollama""#] {
+        assert wa_projection("{\"entry\":{$base,$setting}}") == .Err(WA_ROUTE_ERROR)
+    }
+    for doc in ["{}", r#"{"entry":[]}"#, r#"{"entry":{}}"#, r#"{"entry":{"base_url":false}}"#,
+                "{\"entry\":{$base,$base}}", "{\"entry\":{$base}} {}", "{\"entry\":{$base},\"entry\":{$base}}",
+                "{\"entry\":{$base},\"proxy_present\":false}", "{\"route_override_present\":null,\"entry\":{$base}}"] {
+        assert wa_projection(doc) == .Err(WA_ROUTE_ERROR)
+    }
+}
+
+test "chat completions requires the matching registered wire and type" {
+    provide { ProfileNative } {
+        let snapshot = "providers:\n  ollama:\n    base_url: http://127.0.0.1:9/v1\n"
+        for index in [r#"{"ollama":{"enabled":true,"type":"ollama","wire":"chat","allowed_models":[]}}"#,
+                      r#"{"ollama":{"enabled":true,"type":"openai_compatible","wire":"chat","allowed_models":[]}}"#,
+                      r#"{"local":{"enabled":true,"type":"ollama","wire":"ollama","allowed_models":[]}}"#] {
+            assert wa_route(snapshot, CliConfig { pv_json: index.clone() }, "ollama:tiny", "tiny") == .Err(WA_ROUTE_ERROR)
+        }
+    }
+}
+
+test "chat completions snapshot matches startup identity and enforces registered provider policy" {
+    provide { ConfigYaml, ProfileNative } {
+        let base = "http://127.0.0.1:9/v1"
+        let endpoint = "$base/chat/completions"
+        let fixture = "default_provider: ollama\nproviders:\n  ollama: {type: openai_compatible, base_url: '$base', model: tiny}\n"
+        assert wa_snapshot(fixture, "") == .Ok((endpoint.clone(), "tiny"))
+        let snapshot = "default_provider: ollama:tiny:tag\nproviders:\n  ollama:\n    base_url: $base\n    model: default\n    allowed_models: ['tiny:tag', other]\n"
+        for kind in ["ollama", "openai_compatible"] {
+            let doc = "${snapshot}    type: $kind\n"
+            for selector in ["", "ollama", "ollama:tiny:tag"] {
+                assert wa_snapshot(doc, selector) == .Ok((endpoint.clone(), "tiny:tag"))
+            }
+            assert wa_snapshot(doc, "ollama:other") == .Ok((endpoint.clone(), "other"))
+            for selector in ["ollama:", "ollama:denied", "chatgpt:tiny:tag", "Ollama:tiny:tag"] {
+                assert wa_snapshot(doc, selector) == .Err(WA_ROUTE_ERROR)
+            }
+        }
+        for setting in ["enabled: false", "type: openai", "api_key: null", "headers: {}", "url: ''"] {
+            assert wa_snapshot("${snapshot}    $setting\n", "ollama:tiny:tag") == .Err(WA_ROUTE_ERROR)
+        }
+        assert wa_snapshot("${snapshot}proxy: {}\n", "ollama:tiny:tag") == .Err(WA_ROUTE_ERROR)
+        assert wa_snapshot("default_provider: ollama:tiny", "") == .Err(WA_ROUTE_ERROR)
+    }
+}

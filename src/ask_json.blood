@@ -1,0 +1,90 @@
+namespace harness
+
+// Match Go's JSON string encoding, including its HTML and JavaScript escapes.
+priv fn ask_json_string(text: str) -> str {
+    std.json.encode(text).replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e").replace(" ", r"\u2028").replace(" ", r"\u2029")
+}
+
+pub fn ask_json_start(seq: u64, ts: str, model: str, tools: bool, names: str = "", code: bool = false, skill_search: bool = false) -> str {
+    let tool_names = if tools { "read_file" } else { names.clone() }
+    if code {
+        if !tool_names.is_empty() { tool_names.push(",") }
+        tool_names.push("spawn_script,wait_script,cancel_script")
+    }
+    if skill_search {
+        if !tool_names.is_empty() { tool_names.push(",") }
+        tool_names.push("search_skills")
+    }
+    let model_json = ask_json_string(model)
+    let time_json = ask_json_string(ts)
+    // The local stream has no persisted session ID or Go provider label.
+    "{\"agent\":null,\"mcp\":\"\",\"model\":$model_json,\"resuming\":false,\"search\":false,\"seq\":$seq,\"tools\":\"$tool_names\",\"ts\":$time_json,\"type\":\"session.started\",\"yolo\":false}\n"
+}
+
+pub fn ask_json_delta(seq: u64, ts: str, text: str) -> str {
+    let text_json = ask_json_string(text)
+    let time_json = ask_json_string(ts)
+    "{\"seq\":$seq,\"text\":$text_json,\"ts\":$time_json,\"type\":\"text.delta\"}\n"
+}
+
+pub fn ask_json_usage(seq: u64, ts: str, input: u64, output: u64) -> str {
+    let time_json = ask_json_string(ts)
+    "{\"input_tokens\":$input,\"output_tokens\":$output,\"seq\":$seq,\"ts\":$time_json,\"type\":\"usage\"}\n"
+}
+
+pub fn ask_json_end(seq: u64, ts: str, input: u64, output: u64, duration_ms: u64, turns: u64, calls: u64) -> str {
+    let time_json = ask_json_string(ts)
+    let done_seq = seq + 1
+    // Only report measured counts and duration; cache and phase metrics are unavailable.
+    // Go's done.tokens is the completion token count, not prompt plus completion.
+    "{\"duration_ms\":$duration_ms,\"input_tokens\":$input,\"llm_calls\":$turns,\"output_tokens\":$output,\"seq\":$seq,\"tool_calls\":$calls,\"ts\":$time_json,\"type\":\"stats\"}\n{\"seq\":$done_seq,\"tokens\":$output,\"ts\":$time_json,\"type\":\"done\"}\n"
+}
+
+pub fn ask_json_error(seq: u64, ts: str, message: str) -> str {
+    let message_json = ask_json_string(message)
+    let time_json = ask_json_string(ts)
+    "{\"message\":$message_json,\"seq\":$seq,\"ts\":$time_json,\"type\":\"error\"}\n"
+}
+
+test "ask JSON start reports the local model and enabled tool without a fabricated session" {
+    let ts = "2026-12-28T08:12:14Z"
+    let start = ask_json_start(0, ts, "local\"model", true)
+    assert start == "{\"agent\":null,\"mcp\":\"\",\"model\":\"local\\\"model\",\"resuming\":false,\"search\":false,\"seq\":0,\"tools\":\"read_file\",\"ts\":\"2026-12-28T08:12:14Z\",\"type\":\"session.started\",\"yolo\":false}\n"
+    let disabled = std.json.Cursor.new(ask_json_start(0, ts, "local", false))
+    assert disabled.field("tools")?.as_str()? == ""
+}
+
+test "ask JSON start reports skill discovery as a tool, not web search" {
+    let start = std.json.Cursor.new(ask_json_start(0, "2026-12-28T08:12:14Z", "local", false, "", false, true))
+    assert start.field("tools")?.as_str()? == "search_skills"
+    assert !start.field("search")?.as_bool()?
+}
+
+test "ask JSON deltas and errors escape newlines and retain the original text" {
+    let ts = "2026-12-28T08:12:14Z"
+    let text = "雪<&>\n\r\t\"\\  "
+    let delta = ask_json_delta(1, ts, text)
+    assert delta.lines().len() == 1
+    assert delta.ends_with("\n")
+    assert delta.contains(r"\u003c\u0026\u003e\n\r\t")
+    assert delta.contains(r"\u2028\u2029")
+    let event = std.json.Cursor.new(delta)
+    assert event.field("text")?.as_str()? == text
+    assert event.field("type")?.as_str()? == "text.delta"
+    let error = ask_json_error(2, ts, text)
+    assert error.lines().len() == 1
+    assert error.ends_with("\n")
+    let event = std.json.Cursor.new(error)
+    assert event.field("message")?.as_str()? == text
+    assert event.field("type")?.as_str()? == "error"
+}
+
+test "ask JSON usage emits one record with exact counts including zero" {
+    let usage = ask_json_usage(4, "2026-12-28T08:12:16Z", 120, 0)
+    assert usage == "{\"input_tokens\":120,\"output_tokens\":0,\"seq\":4,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"usage\"}\n"
+}
+
+test "ask JSON final records have adjacent sequence numbers and exact counters" {
+    let end = ask_json_end(5, "2026-12-28T08:12:16Z", 17, 8, 2186, 2, 1)
+    assert end == "{\"duration_ms\":2186,\"input_tokens\":17,\"llm_calls\":2,\"output_tokens\":8,\"seq\":5,\"tool_calls\":1,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"stats\"}\n{\"seq\":6,\"tokens\":8,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"done\"}\n"
+}

@@ -1,0 +1,161 @@
+namespace harness
+
+// Native listener, one connection worker per downstream. TLS uses system OpenSSL.
+priv fn p30_native(raw: str, port: u64) -> u64 needs { std.sys.Threads, std.sys.Net, std.sys.Dns, std.sys.Poll, P28Native } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {backlog: 256}) catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => return 0 }
+    if !p30_register(listener, mut poller) || P28Native.init30(std.bytes.of_str(raw)) == 0 { return 2 }
+    let pool=std.sync.Shared.new_mutex<Vec<P31Idle>>(Vec.new<P31Idle>())
+    let slots = P28Native.state30(3)
+    let threads = Vec.new_linear<std.sys.Thread<u64>>()
+    while P28Native.state30(0) == 0 {
+        let ready = p30_wait(listener, mut poller)
+        threads = p30_reap(move threads)
+        if !ready { continue }
+        while P28Native.state30(0)==0 {
+            // Continuous arrivals can keep accept readable forever. Reap finished
+            // handles inside the burst, not only when the poller next wakes.
+            if std.Vec.len_linear(threads) >= slots-8 { threads = p30_reap(move threads) }
+            let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
+            if std.Vec.len_linear(threads) >= slots { std.sys.Net.close_quiet(move fd); continue }
+            match p30_spawn(move fd, std.sync.Shared.share(pool)) {
+                .Some(t) => std.Vec.push_linear(mut threads, move t),
+                .None => {},
+            }
+        }
+    }
+    let _ = P28Native.tune(listener.borrow().raw_fd(),4)
+    let _ = P28Native.state30(1)
+    p30_join(move threads)
+    std.sync.Shared.release_mutex_with<Vec<P31Idle>>(move pool, |move entries:Vec<P31Idle>| {
+        for i in 0..entries.len() {std.sys.Net.close_quiet(std.os.from_raw(entries[i].raw))}
+    })
+    let _ = P28Native.state30(2)
+    if P28Native.state30(5)!=0 { return 0 }
+    3
+}
+priv fn p30_close(move fd: Option<std.os.Fd>) needs { std.sys.Net, P28Native } {
+    match move fd { .Some(f) => { let _=P28Native.tls_free(); let _=P28Native.tune(f.borrow().raw_fd(),3); std.sys.Net.close_quiet(move f) }, .None => {} }
+}
+priv fn p31_open(ep:P31Endpoint) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns, P28Native } {
+    let limit=P28Native.state30(6)
+    let .Some(fd) = p31_dial(ep.host,ep.port,if limit<10000 { limit } else { 10000 }) else { return .None }
+    if (try std.sys.Net.set_nonblocking(fd,false)) is .Err || P28Native.tune(fd.borrow().raw_fd(),1)==0 {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    if ep.tls && P28Native.tls(fd.borrow().raw_fd(),std.bytes.of_str(ep.host))!=1 {
+        p30_close(.Some(move fd))
+        return .None
+    }
+    .Some(move fd)
+}
+
+// Only the prevalidated operator URL and the matched route suffix are text.
+priv fn p31_plan(req:P30Head, info:[u8], body:[u8]) -> Option<(P31Endpoint, std.bytes.Bytes)> {
+    let a=std.bytes.find_byte(info,0,info.len,0)
+    if a>=info.len { return .None }
+    let b=std.bytes.find_byte(info,a+1,info.len,0)
+    if b+1>=info.len { return .None }
+    let url=http.text(info,0,a) catch { _ => return .None }
+    let suffix=http.text(info,a+1,b) catch { _ => return .None }
+    let .Some(ep)=p31_endpoint(url) else { return .None }
+    let query = req.path.find("?") ?? req.path.len()
+    let target="${ep.base}$suffix${req.path[query..]}"
+    let wire=p31_request(req.verb,target,info[b+1..],body,ep.authority)
+    .Some((ep,wire))
+}
+priv fn p30_worker(move job:P31Job) -> u64 needs { std.sys.Net, std.sys.Dns, P28Native } {
+    let P31Job {fd,pool}=move job
+    defer std.sync.Shared.release_mutex(move pool)
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, false)) is .Err || P28Native.tune(fd.borrow().raw_fd(),0) == 0 { return 0 }
+    let max = P28Native.state30(4)
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let tmp = std.bytes.Bytes.zeroed(65536)
+    let upstream: Option<std.os.Fd> = .None
+    let secure=false
+    let previous=0u64
+    while P28Native.state30(0) == 0 {
+        let end = p30_head(fd, mut buf)
+        if end == 0 || P28Native.tune(fd.borrow().raw_fd(),9)==0 { break }
+        let .Some(req) = p30_parse(buf.view_of(),end,4294967295) else {
+            let _ = p31_reply(fd,400,[],false,"",false)
+            break
+        }
+        let head_only=req.verb=="HEAD"
+        let admin=req.path.starts_with("/_proxy/api/")
+        let limit=if admin { 65536u64 } else { max }
+        if !p30_filter(buf.view_range(0,end)) { let _ = p31_reply(fd,403,[],false,req.path,head_only); break }
+        if admin && req.verb!="GET" && !p31_admin_json(buf.view_of(),end) { let _=p31_reply(fd,400,[],false,req.path,head_only);break }
+        if req.size>limit { let _ = p31_reply(fd,413,[],false,req.path,head_only);break }
+        let body=std.bytes.Bytes.new()
+        if req.chunked {
+            let err=p31_upload(fd,mut buf,end,limit,mut body)
+            if err!=0 { let _=p31_reply(fd,err,[],false,req.path,head_only);break }
+        } else {
+            let total=end+req.size
+            while buf.len()<total {
+                let left=total-buf.len()
+                let n=std.sys.Net.recv_upto(fd,mut buf,if left>65536 {65536} else {left}) ?? 0
+                if n==0 { break }
+            }
+            if buf.len()<total { break }
+            body.push_bytes(buf.view_range(end,total))
+            buf.consume(total)
+        }
+        // Match and audit the path, not caller query values. Admin filters are local.
+        let cut=if admin {req.path.len()} else {req.path.find("?") ?? req.path.len()}
+        let action=P28Native.action(std.bytes.of_str(req.verb),std.bytes.of_str(req.path[..cut]),std.bytes.of_str(req.auth),body.view_of(),mut tmp.slice_mut(0,65536))
+        let len=action%4294967296
+        let status=action/4294967296
+        if status == 100 {
+            if P28Native.tune(fd.borrow().raw_fd(),11)==0 {
+                let _=P28Native.terminal(499,0,0,[])
+                break
+            }
+            let route=P28Native.state30(7)
+            if previous!=route { p30_close(std.mem.replace<Option<std.os.Fd>>(mut upstream,.None)) }
+            previous=route
+            let changed=P28Native.state30(8)
+            if changed!=0 {
+                body.resize(changed,0)
+                if P28Native.copy31(mut body.slice_mut(0,changed))==0 { let _=P28Native.terminal(500,0,0,[]);break }
+            }
+            let plan=p31_plan(req,tmp.view_range(0,len),body.view_of())
+            p30_clear(mut tmp.slice_mut(0,len))
+            let .Some((ep,wire))=plan else {
+                let _=P28Native.terminal(502,0,0,[])
+                let _=p31_reply(fd,502,[],false,req.path,head_only)
+                break
+            }
+            secure=ep.tls
+            if !secure && upstream is .None { p30_close(std.mem.replace<Option<std.os.Fd>>(mut upstream,p31_pick(pool,route))) }
+            let candidate: Option<std.os.Fd> = match std.mem.replace<Option<std.os.Fd>>(mut upstream,.None) {
+                .None => p31_open(ep), .Some(old) => .Some(move old),
+            }
+            let .Some(peer) = move candidate else {
+                let _ = P28Native.terminal(502,0,0,[])
+                let _ = p31_reply(fd,502,[],false,req.path,head_only)
+                break
+            }
+            let result = p30_transfer(fd,peer,wire.view_of(),ep.tls,head_only,req.keep)
+            wire.zeroize()
+            if result == 2 { p30_close(std.mem.replace<Option<std.os.Fd>>(mut upstream,.Some(move peer))) } else { p30_close(.Some(move peer)) }
+            if result == 0 { break }
+        } else if len>65536 {
+            let large=std.bytes.Bytes.zeroed(len)
+            if P28Native.copy31(mut large.slice_mut(0,len))==0 || !p31_reply(fd,status,large.view_of(),req.keep,req.path,head_only) {break}
+        } else if !p31_reply(fd,status,tmp.view_range(0,len),req.keep,req.path,head_only) { break }
+        if !req.keep || P28Native.tune(fd.borrow().raw_fd(),10)==0 { break }
+    }
+    if secure {p30_close(move upstream)} else {p31_park(pool,previous,move upstream)}
+    let _ = P28Native.tune(fd.borrow().raw_fd(),2)
+    0
+}
+priv fn p30_clear(mut data: [u8]) {
+    for i in 0..data.len() { data[i] = 0u8 }
+}

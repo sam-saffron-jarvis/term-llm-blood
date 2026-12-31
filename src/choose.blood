@@ -1,0 +1,176 @@
+namespace harness
+
+// Reject C0/C1 controls, DEL, Unicode line separators and format controls
+// (including bidi overrides and zero-width controls) before displaying anything.
+priv fn safe_suggestion_text(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == 0xAD ||
+            (c >= 0x600 && c <= 0x605) || c == 0x61C || c == 0x6DD || c == 0x70F ||
+            (c >= 0x890 && c <= 0x891) || c == 0x8E2 || c == 0x180E ||
+            (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) ||
+            (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF || c == 0xFFFD || (c >= 0xFFF9 && c <= 0xFFFB) ||
+            c == 0x110BD || c == 0x110CD || (c >= 0x13430 && c <= 0x1343F) ||
+            (c >= 0x1BCA0 && c <= 0x1BCA3) || (c >= 0x1D173 && c <= 0x1D17A) ||
+            c == 0xE0001 || (c >= 0xE0020 && c <= 0xE007F) {
+            return false
+        }
+    }
+    true
+}
+
+// Validate the whole batch before either chooser writes a frame or prompt.
+pub fn ui_safe(items: [Suggestion]) -> bool {
+    for i in 0..items.len() {
+        let item = items[i]
+        if item.command.trim().is_empty() || !safe_suggestion_text(item.command) || !safe_suggestion_text(item.explanation) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn choose_prompt(text: str) -> Result<Option<str>, str> needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return .Err("failed to write command chooser prompt")
+    }
+    // Read exactly one complete line, without waiting for EOF or consuming
+    // input intended for the next prompt or the selected command's stdin.
+    let bytes = std.bytes.Bytes.with_capacity(128)
+    while bytes.len() < 128 {
+        let read = std.sys.Stdio.read_in_max(mut bytes, 1) catch {
+            std.sys.IoError { .. } => return .Err("failed to read command chooser response")
+        }
+        if read == 0 {
+            return .Ok(.None)
+        }
+        let end = bytes.len() - 1
+        if bytes.view_of()[end] == '\n' {
+            let line = std.text.from_utf8_slice(bytes.view_of()[0..end]) catch {
+                std.Malformed { .. } => return .Err("command chooser response is not valid UTF-8")
+            }
+            return .Ok(.Some(line.trim()))
+        }
+    }
+    .Err("command chooser response is too long")
+}
+
+pub fn choose_command(items: Vec<Suggestion>, print_only: bool) -> Result<Option<str>, str> needs { std.sys.Stdio } {
+    if items.is_empty() {
+        return .Ok(.None)
+    }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        return .Err("interactive selection requires a terminal on stdin and stderr")
+    }
+    if !ui_safe(items) {
+        return .Err("unsafe text in command suggestion")
+    }
+    let menu = "Suggested commands:\n"
+    for i in 0..items.len() {
+        let item = items[i]
+        menu.push("  ${i + 1}) ${item.command}\n")
+        if !item.explanation.is_empty() {
+            menu.push("     ${item.explanation}\n")
+        }
+    }
+    menu.push("Select a command by number (Enter or q to cancel): ")
+    let selection = match choose_prompt(menu) {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => return .Ok(.None),
+        .Err(message) => return .Err(message),
+    }
+    for c in selection.chars() {
+        if c < '0' || c > '9' {
+            return .Ok(.None)
+        }
+    }
+    let number = std.num.parse_u64(selection) ?? 0
+    if number == 0 || number > items.len() {
+        return .Ok(.None)
+    }
+    let command = items[number - 1].command.clone()
+    if print_only {
+        return .Ok(.Some(command))
+    }
+    match choose_prompt("\nRun this command?\n  $command\nConfirm [y/N]: ") {
+        .Ok(.Some(answer)) => {
+            let lower = std.text.ascii_lower_str(answer)
+            if lower == "y" || lower == "yes" {
+                return .Ok(.Some(command))
+            }
+            .Ok(.None)
+        },
+        .Ok(.None) => .Ok(.None),
+        .Err(message) => .Err(message),
+    }
+}
+
+priv fn choose_test_items() -> Vec<Suggestion> {
+    [Suggestion { command: "printf '%s' first", explanation: "First choice", likelihood: 10 },
+     Suggestion { command: "printf '%s' second", explanation: "Second choice", likelihood: 8 }]
+}
+
+test "chooser shows numbered commands on stderr and requires both decisions" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("2\nYES\nleftover\n")
+        let result = choose_command(choose_test_items(), false)
+        assert result is .Ok(.Some("printf '%s' second"))
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("1) printf '%s' first")
+        assert err.contains("2) printf '%s' second")
+        assert err.contains("Run this command?\n  printf '%s' second")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        assert std.sys.Stdio.CaptureControl.stdin_left() == 9
+    }
+}
+
+test "chooser cancels unless selection and confirmation are affirmative complete lines" {
+    for input in ["", "\n", "q\n", "yes\n", "1 yes\n", "0\n", "3\n", "1", "1\n", "1\n\n", "1\nn\n", "1\nyes"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text(input)
+            assert choose_command(choose_test_items(), false) is .Ok(.None)
+        }
+    }
+}
+
+test "chooser print-only accepts selection without reading a second line" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("1\nunused\n")
+        assert choose_command(choose_test_items(), true) is .Ok(.Some("printf '%s' first"))
+        assert !(std.sys.Stdio.Capture.stderr_text()?).contains("Confirm")
+        assert std.sys.Stdio.CaptureControl.stdin_left() == 7
+    }
+}
+
+test "chooser refuses pipes and rejects untrusted controls before writing" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("1\nyes\n")
+        assert choose_command(choose_test_items(), false).is_err()
+        std.sys.Stdio.Capture.set_tty(true)
+        for bad in ["line\nbreak", "carriage\rreturn", "tab\there", "right\u{202E}left"] {
+            let items = choose_test_items()
+            items.push(Suggestion { command: "printf inert", explanation: bad.clone(), likelihood: 1 })
+            assert choose_command(items, false).is_err()
+        }
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        assert std.sys.Stdio.CaptureControl.stdin_left() == 6
+    }
+}
+
+test "UI suggestion safety checks both display fields across the batch" {
+    let items = choose_test_items()
+    items.push(Suggestion { command: "printf 'café'", explanation: "", likelihood: 1 })
+    assert ui_safe(items)
+    for bad in ["line\nbreak", "\u{1B}[2J", "\u{9B}2J", "\u{2028}", "\u{202E}", "\u{200B}", "\u{FFFD}"] {
+        let bad_command = choose_test_items()
+        bad_command.push(Suggestion { command: bad.clone(), explanation: "Details", likelihood: 1 })
+        assert !ui_safe(bad_command)
+        let bad_explanation = choose_test_items()
+        bad_explanation.push(Suggestion { command: "printf inert", explanation: bad.clone(), likelihood: 1 })
+        assert !ui_safe(bad_explanation)
+    }
+    let blank = [Suggestion { command: "   ", explanation: "Details", likelihood: 1 }]
+    assert !ui_safe(blank)
+}

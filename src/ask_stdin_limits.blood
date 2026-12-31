@@ -1,0 +1,143 @@
+namespace harness
+
+pub struct AskStdinLimits {
+    pub inline_max: u64,
+    pub hard_max: u64,
+}
+
+priv fn ask_stdin_size_unit(suffix: str) -> f64 {
+    match std.text.lower(b33_trim_space(suffix)) {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1000.0,
+        "ki" | "kib" => 1024.0,
+        "m" | "mb" => 1000000.0,
+        "mi" | "mib" => 1048576.0,
+        "g" | "gb" => 1000000000.0,
+        "gi" | "gib" => 1073741824.0,
+        "t" | "tb" => 1000000000000.0,
+        "ti" | "tib" => 1099511627776.0,
+        "p" | "pb" => 1000000000000000.0,
+        "pi" | "pib" => 1125899906842624.0,
+        "e" | "eb" => 1000000000000000000.0,
+        "ei" | "eib" => 1152921504606846976.0,
+        _ => 0.0,
+    }
+}
+
+priv fn ask_stdin_size_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn ask_stdin_inline_override(spec: str, hard: u64) -> Result<u64, str> {
+    let invalid = "invalid --inline-max-bytes: expected a byte count or size"
+    let end: u64 = 0
+    let dot = false
+    while end < spec.len() {
+        let c = spec.byte(end)
+        if c == '.' {
+            if dot { return .Err(invalid) }
+            dot = true
+        } else if !ask_stdin_size_digit(c) && c != ',' {
+            break
+        }
+        end += 1
+    }
+    let unit = ask_stdin_size_unit(spec[end..])
+    if unit == 0.0 { return .Err(invalid) }
+
+    // go-humanize removes grouping commas before parsing a decimal float.
+    // Normalize the decimal to JSON number syntax to use the native f64 decoder.
+    let digits = spec[..end].clone()
+    let number = digits.replace(",", "")
+    if number.is_empty() || number == "." { return .Err(invalid) }
+    let start: u64 = 0
+    while start + 1 < number.len() && number.byte(start) == '0' && ask_stdin_size_digit(number.byte(start + 1)) {
+        start += 1
+    }
+    let number = number[start..].clone()
+    if number.starts_with(".") { number = "0$number" }
+    if number.ends_with(".") { number.push("0") }
+    let value = std.json.Cursor.new(number).as_f64() catch { _ => return .Err(invalid) }
+    let bytes = value * unit
+    if !std.f64.is_finite(bytes) { return .Err(invalid) }
+    if bytes < 1.0 { return .Err("invalid --inline-max-bytes: expected a positive size") }
+    // Go truncates fractional bytes. Bound the truncated result without first
+    // casting an unchecked float; hard is at most 20 MiB and exact in f64.
+    if bytes >= hard.to_f64() + 1.0 {
+        return .Err("invalid --inline-max-bytes: must not exceed ask.stdin_max_bytes ($hard)")
+    }
+    .Ok(bytes.to_u64())
+}
+
+pub fn ask_stdin_limits(cfg: CliConfig, raw_override: str) -> Result<AskStdinLimits, str> {
+    let inline = cfg.ask_stdin_inline_max_bytes
+    let hard = cfg.ask_stdin_max_bytes
+    if inline <= 0 { return .Err("invalid ask.stdin_inline_max_bytes $inline: expected a positive integer") }
+    if hard <= 0 { return .Err("invalid ask.stdin_max_bytes $hard: expected a positive integer") }
+    if hard > 20_971_520 { return .Err("invalid ask.stdin_max_bytes $hard: maximum supported value is 20971520") }
+    if inline > hard {
+        return .Err("invalid ask stdin limits: ask.stdin_inline_max_bytes ($inline) must not exceed ask.stdin_max_bytes ($hard)")
+    }
+    let hard_max = hard.to_u64()
+    let override_text = b33_trim_space(raw_override)
+    let inline_max = if override_text.is_empty() { inline.to_u64() } else { ask_stdin_inline_override(override_text, hard_max)? }
+    .Ok(AskStdinLimits { inline_max: inline_max, hard_max: hard_max })
+}
+
+// Unlike read_all_bytes, stop as soon as hard+1 bytes have arrived,
+// even if the pipe writer has not closed its end. Return raw bytes so the
+// public ask caller can classify attachments before validating text.
+pub fn ask_read_stdin(hard: u64) -> Result<Option<std.bytes.Bytes>, str> needs { std.sys.Stdio, std.sys.Fs } {
+    if !v12_has_stdin() { return .Ok(.None) }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= hard {
+        let n = std.sys.Stdio.read_in_max(mut bytes, hard + 1 - bytes.len()) catch {
+            std.sys.IoError { .. } => return .Err("failed to read stdin")
+        }
+        if n == 0 { break }
+    }
+    if bytes.len() > hard { return .Err("stdin exceeds ask.stdin_max_bytes limit of $hard bytes") }
+    .Ok(.Some(move bytes))
+}
+
+test "ask stdin inline override accepts Go size units and decimal syntax" {
+    let cfg = CliConfig {}
+    assert ask_stdin_limits(cfg, "4096").value()?.inline_max == 4096
+    assert ask_stdin_limits(cfg, "512K").value()?.inline_max == 512000
+    assert ask_stdin_limits(cfg, "32kB").value()?.inline_max == 32000
+    assert ask_stdin_limits(cfg, "2MiB").value()?.inline_max == 2097152
+    assert ask_stdin_limits(cfg, "\u{a0}001.5\t Ki\u{2003}").value()?.inline_max == 1536
+    assert ask_stdin_limits(cfg, ".5MB").value()?.inline_max == 500000
+    assert ask_stdin_limits(cfg, "1,024. B").value()?.inline_max == 1024
+    assert ask_stdin_limits(cfg, "1.9").value()?.inline_max == 1
+}
+
+test "ask stdin validates the configured pair before applying any override" {
+    for cfg in [CliConfig { ask_stdin_inline_max_bytes: 0 },
+                CliConfig { ask_stdin_inline_max_bytes: -1 },
+                CliConfig { ask_stdin_max_bytes: 0 },
+                CliConfig { ask_stdin_max_bytes: 20_971_521 },
+                CliConfig { ask_stdin_max_bytes: 4096 }] {
+        assert ask_stdin_limits(cfg, "1").is_err()
+    }
+    let cfg = CliConfig { ask_stdin_inline_max_bytes: 4096, ask_stdin_max_bytes: 32768 }
+    for omitted in ["", "\t \u{2003}"] {
+        let limits = ask_stdin_limits(cfg, omitted).value()?
+        assert limits.inline_max == 4096 && limits.hard_max == 32768
+    }
+    let limits = ask_stdin_limits(cfg, "32KiB").value()?
+    assert limits.inline_max == 32768 && limits.hard_max == 32768
+    assert ask_stdin_limits(cfg, "32768.9").value()?.inline_max == 32768
+    assert ask_stdin_limits(cfg, "32769").error()?.contains("must not exceed ask.stdin_max_bytes")
+}
+
+test "ask stdin inline override rejects malformed, zero and overflowing sizes without echoing input" {
+    let cfg = CliConfig {}
+    for bad in ["0", "0.5B", "0KiB", "-1", "+1", ".", "1.2.3", "1e3", "1 2KB", "1 Ki B",
+                "18446744073709551616", "9999999999999999999999999999999999999999GiB", "21MiB"] {
+        assert ask_stdin_limits(cfg, bad).is_err()
+    }
+    let invalid = ask_stdin_limits(cfg, "fixture-malformed-option").error()?
+    assert !invalid.contains("fixture-malformed-option")
+    assert ask_stdin_limits(cfg, "20MiB").value()?.inline_max == 20_971_520
+}

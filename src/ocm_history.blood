@@ -1,0 +1,111 @@
+namespace harness
+
+priv fn ocm_history(input: str) -> Result<str,str> {
+    ocm_history_decode(input) catch { _ => .Err("invalid OpenCode Go Messages history") }
+}
+
+// The input is the flattened, paired history produced by ocr_input.
+priv fn ocm_history_decode(input: str) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    let invalid = "invalid OpenCode Go Messages history"
+    if b09_check_fragment(input)? != .Array { return .Err(invalid) }
+    let items = std.json.Cursor.new(input)
+    let system = "["
+    let messages = "["
+    let prev_role = ""
+    while (items.next_elem()?) is .Some(item) {
+        if item.kind()? != .Object || !oc_assistant_unique(item)? { return .Err(invalid) }
+        let role = ""
+        let blocks = ""
+        match item.field("type")?.as_str()? {
+            "message" => {
+                role = item.field("role")?.as_str()?.clone()
+                if role != "system" && role != "developer" && role != "user" && role != "assistant" { return .Err(invalid) }
+                let content = item.field("content")?
+                let raw = std.text.from_utf8_slice(content.raw()?)?
+                match content.kind()? {
+                    .Str => {
+                        let block = "{\"type\":\"text\",\"text\":$raw}"
+                        if role == "system" {
+                            if system.len() > 1 { system.push(",") }
+                            system.push(block)
+                            continue
+                        }
+                        if role == "developer" {
+                            // A developer update is conversational, not a new system policy.
+                            let text = content.as_str()?
+                            let wrapped = std.json.encode("<developer>\n$text\n</developer>\n\n")
+                            block = "{\"type\":\"text\",\"text\":$wrapped}"
+                            role = "user"
+                        }
+                        blocks = "[$block]"
+                    },
+                    .Array => {
+                        if role != "user" { return .Err(invalid) }
+                        blocks = ocm_parts(raw)?
+                    },
+                    _ => return .Err(invalid),
+                }
+            },
+            "function_call" => {
+                role = "assistant"
+                let block = ocm_call(std.text.from_utf8_slice(item.raw()?)?)?
+                blocks = "[$block]"
+            },
+            "function_call_output" => {
+                role = "user"
+                let block = ocm_result(std.text.from_utf8_slice(item.raw()?)?)?
+                blocks = "[$block]"
+            },
+            _ => return .Err(invalid),
+        }
+
+        let parts = std.json.Cursor.new(blocks)
+        while (parts.next_elem()?) is .Some(part) {
+            if prev_role != role {
+                if !prev_role.is_empty() { messages.push("]},") }
+                messages.push("{\"role\":")
+                messages.push(std.json.encode(role))
+                messages.push(",\"content\":[")
+                prev_role = role.clone()
+            } else {
+                messages.push(",")
+            }
+            messages.push(std.text.from_utf8_slice(part.raw()?)?)
+        }
+    }
+    if !prev_role.is_empty() { messages.push("]}") }
+    messages.push("]")
+    let out = "{\"messages\":$messages"
+    if system.len() > 1 {
+        system.push("]")
+        b09_push_member(mut out, "system", system)
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+test "OpenCode Go Messages separates system and coalesces parallel tool blocks" {
+    let chat = r#"[{"role":"system","content":"rules\n雪"},{"role":"user","content":[{"type":"text","text":"start"}]},{"role":"developer","content":"more"},{"role":"assistant","content":"checking","tool_calls":[{"id":"a","function":{"name":"lookup","arguments":"{}"}},{"id":"b","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"first"},{"role":"tool","tool_call_id":"a","content":"second"},{"role":"user","content":"next"}]"#
+    let history = ocm_history(ocr_input_decode(chat,true)?.value()?).value()?
+    let cursor = std.json.Cursor.new(history)
+    assert cursor.field("system")?.index(0)?.field("text")?.as_str()? == "rules\n雪"
+    assert cursor.field("messages")?.index(0)?.field("content")?.index(1)?.field("text")?.as_str()? == "<developer>\nmore\n</developer>\n\n"
+    let turns = cursor.field("messages")?
+    assert turns.index(0)?.field("content")?.index(0)?.field("type")?.as_str()? == "text"
+    let calls = turns.index(1)?.field("content")?
+    assert calls.index(0)?.field("text")?.as_str()? == "checking"
+    assert calls.index(1)?.field("id")?.as_str()? == "a"
+    assert calls.index(2)?.field("id")?.as_str()? == "b"
+    let results = turns.index(2)?.field("content")?
+    assert results.index(0)?.field("tool_use_id")?.as_str()? == "b"
+    assert results.index(1)?.field("tool_use_id")?.as_str()? == "a"
+    assert results.index(2)?.field("text")?.as_str()? == "next"
+}
+
+test "OpenCode Go Messages rejects malformed flattened history" {
+    for raw in ["{}", "[] []", "[null]", r#"[{"type":"reasoning"}]"#,
+                r#"[{"type":"message","role":"developer","content":[]}]"#,
+                r#"[{"type":"message","role":"user","content":"x","conte\u006et":"y"}]"#] {
+        assert ocm_history(raw).is_err()
+    }
+}

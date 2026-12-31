@@ -1,0 +1,135 @@
+namespace harness
+
+pub enum EditDecision { Apply, Decline, Cancel }
+
+pub fn edit_interactive() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) &&
+        !ui_env_on("CI") && std.text.ascii_lower_str(std.sys.Env.var("TERM") ?? "") != "dumb"
+}
+
+priv fn edit_review_size() -> Result<std.sys.Winsize,str> needs { std.sys.Tty } {
+    // Unlike advisory UI sizing, an unknown viewport cannot authorize a write.
+    let stderr = std.os.from_raw(2i32)
+    defer { let _ = std.os.into_raw(move stderr) }
+    let size = std.sys.Tty.winsize(stderr) catch {
+        std.sys.IoError { .. } => return .Err("cannot measure terminal for edit review; use --dry-run"),
+    }
+    if size.cols == 0 || size.rows == 0 { return .Err("cannot measure terminal for edit review; use --dry-run") }
+    .Ok(size)
+}
+
+priv fn edit_review_same_size(size: std.sys.Winsize) -> Result<bool,str> needs { std.sys.Tty } {
+    let now = edit_review_size()?
+    .Ok(now.cols == size.cols && now.rows == size.rows)
+}
+
+priv fn edit_review_interrupted(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch {
+        std.sys.IoError { .. } => return .Err("cannot check edit review signals"),
+    }
+    .Ok(signal.is_some())
+}
+
+// Discard pre-prompt typeahead without interpreting it as approval. An escape
+// may begin a paste/sequence that straddles the prompt, so it declines instead.
+priv fn edit_review_pending(reject_printable: bool) -> Result<Option<EditDecision>,str>
+needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    for _ in 0..8 {
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0 {
+            if poll.was_interrupted() { continue }
+            return .Ok(.None)
+        }
+        for event in events {
+            if event.error { return .Err("edit review terminal input failed") }
+            if event.hangup { return .Ok(.Some(.Decline)) }
+            if !event.readable { continue }
+            bytes.clear()
+            if std.sys.Stdio.read_in_max(mut bytes, 256)? == 0 { return .Ok(.Some(.Decline)) }
+            let decline = reject_printable
+            for i in 0..bytes.len() {
+                let b = bytes.view_of()[i]
+                if b == 3 { return .Ok(.Some(.Cancel)) }
+                if b < 32 || b >= 127 { decline = true }
+            }
+            if decline { return .Ok(.Some(.Decline)) }
+        }
+    }
+    // Busy or ambiguous input is not a fresh keypress.
+    .Ok(.Some(.Decline))
+}
+
+priv fn edit_review_clear(reject_printable: bool) -> Result<Option<EditDecision>,str> needs { std.sys.Poll, std.sys.Stdio } {
+    edit_review_pending(reject_printable) catch {
+        std.sys.IoError { .. } => .Err("cannot check pending edit review input"),
+    }
+}
+
+priv fn edit_review_view(watcher: std.sys.SignalWatcher, diff: str) -> Result<EditDecision,str>
+needs { std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    loop {
+        if edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
+        let size = edit_review_size()?
+        let cols = std.num.max(2, size.cols.to_u64()) - 1
+        let frame = approval_frame("Proposed edit", "Diff:", diff, "Apply? y/n (Esc declines)", cols, size.rows.to_u64(), false)
+        if frame.is_empty() { return .Err("cannot show the complete edit in this terminal; use --dry-run or a narrower edit") }
+
+        // Show the complete proposal before offering the decision. Input queued
+        // during the request or while drawing the diff is not approval.
+        let footer = frame.rfind("\n") ?? 0
+        if footer == 0 { return .Err("cannot draw edit review") }
+        let body = frame[..footer]
+        let _ = info_draw(body, "")?
+        let pending = edit_review_clear(false)?
+        if edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
+        if pending is .Some(decision) { return .Ok(decision) }
+        if !edit_review_same_size(size)? { continue }
+        let _ = info_draw(frame, body)?
+
+        let ready = ui_await_input(watcher, size) catch {
+            std.sys.IoError { .. } => return .Err("cannot wait for edit review input"),
+        }
+        if ready.is_none() { return .Ok(.Cancel) }
+        if ready is .Some(false) { continue }
+        // ui_await_input can observe a key before noticing a simultaneous
+        // resize. Do not authorize against the old viewport.
+        if !edit_review_same_size(size)? { continue }
+        let key = ui_key()?
+        if key == "<ctrl-c>" || edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
+        if key != "y" && key != "Y" { return .Ok(.Decline) }
+        if !edit_review_same_size(size)? { continue }
+        // If Ctrl+C, EOF or a conflicting key arrived with y, do not apply.
+        let trailing = edit_review_clear(true)?
+        if edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
+        if trailing is .Some(decision) { return .Ok(decision) }
+        if !edit_review_same_size(size)? { continue }
+        return .Ok(.Apply)
+    }
+}
+
+pub fn edit_review(watcher: std.sys.SignalWatcher, diff: str) -> Result<EditDecision,str>
+needs { std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    if !edit_interactive() { return .Err("interactive edit review requires a terminal; use --dry-run") }
+    let input = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move input) }
+    let mode = std.sys.Tty.raw_mode(input) catch {
+        std.sys.IoError { .. } => return .Err("cannot enter terminal edit review mode"),
+    }
+    let result: Result<EditDecision,str> = match ui_write("\x1b[?1049h\x1b[?25l\x1b[?2004h") {
+        .Ok(_) => edit_review_view(watcher, diff),
+        .Err(message) => .Err(message),
+    }
+    // Attempt both restorations even on failed setup, input, or drawing;
+    // never release an approval unless both restorations succeeded.
+    let cleanup = ui_write("\x1b[?2004l\x1b[?1049l\x1b[?25h")
+    std.sys.Tty.restore(input, mode) catch {
+        std.sys.IoError { .. } => return .Err("cannot restore terminal after edit review"),
+    }
+    let _ = cleanup?
+    result
+}

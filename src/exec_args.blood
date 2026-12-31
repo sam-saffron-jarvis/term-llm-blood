@@ -1,0 +1,215 @@
+namespace harness
+
+priv fn exec_args_switch(value: str) -> Result<bool, str> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Ok(false),
+        _ => .Err("invalid boolean for --print-only, --no-spinner or --auto-pick"),
+    }
+}
+
+// Syntax only: resolution against configured or built-in providers happens in
+// run_exec. Names follow the shared native provider identifier rules.
+priv fn exec_provider_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alnum && (i == 0 || (c != '-' && c != '_')) { return false }
+    }
+    true
+}
+
+/// Parse exec arguments without reading stdin or opening any context files.
+pub fn parse_exec(args: [str]) -> Result<ExecOptions, str> {
+    let opts = ExecOptions {}
+    let have_operand = false
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if have_operand { opts.prompt.push(" ") }
+            opts.prompt.push(arg)
+            have_operand = true
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            continue
+        }
+
+        let end = arg.len()
+        let value_start = end
+        let inline_value = false
+        let flag = if arg.starts_with("--") {
+            let at = arg.find("=") ?? end
+            if at < end {
+                value_start = at + 1
+                inline_value = true
+            }
+            arg[2..at].clone()
+        } else {
+            if end > 2 {
+                let equals = arg.byte(2) == '='
+                if arg.byte(1) == 'a' && !equals {
+                    return .Err("unknown exec option; see term-llm exec --help")
+                }
+                value_start = if equals { 3 } else { 2 }
+                inline_value = true
+            }
+            match arg.byte(1) {
+                'a' => "auto-pick",
+                'f' => "file",
+                'm' => "system-message",
+                'n' => "max",
+                'p' => "provider",
+                _ => return .Err("unknown exec option; see term-llm exec --help"),
+            }
+        }
+        if flag == "no-spinner" || flag == "print-only" || flag == "auto-pick" {
+            let enabled = if inline_value {
+                match exec_args_switch(arg[value_start..end]) {
+                    .Ok(value) => value,
+                    .Err(message) => return .Err(message),
+                }
+            } else { true }
+            if flag == "print-only" { opts.print_only = enabled }
+            else if flag == "no-spinner" { opts.no_spinner = enabled }
+            else { opts.auto_pick = enabled }
+            continue
+        }
+        if flag != "provider" && flag != "system-message" && flag != "max" && flag != "file" {
+            return .Err("unknown exec option; see term-llm exec --help")
+        }
+        let value = if inline_value {
+            arg[value_start..end].clone()
+        } else {
+            if i == args.len() {
+                if flag == "provider" {
+                    return .Err("-p/--provider requires PROVIDER[:MODEL]; use --print-only to print without running")
+                }
+                return .Err("--$flag requires a value")
+            }
+            let next = args[i].clone()
+            i += 1
+            next
+        }
+        match flag {
+            "provider" => {
+                let (provider, model) = split_ask_provider_model(value)
+                if !exec_provider_name_valid(provider) || (value.contains(":") && model.is_empty()) {
+                    return .Err("-p/--provider requires PROVIDER[:MODEL] with a valid provider name; use --print-only to print without running")
+                }
+                opts.provider = provider
+                opts.model = model
+            },
+            "system-message" => opts.system_message = value,
+            "max" => {
+                let maximum = std.num.parse_i64(value) ?? -1
+                if maximum < 0 || maximum > 20 {
+                    return .Err("--max must be an integer from 0 to 20 (0 uses config)")
+                }
+                opts.maximum = maximum
+            },
+            "file" => {
+                if value.is_empty() { return .Err("--file requires a nonempty path") }
+                opts.files.push(value)
+            },
+            _ => {},
+        }
+    }
+    if opts.prompt.trim().is_empty() { return .Err("exec requires a request") }
+    .Ok(opts)
+}
+
+test "exec args default to config and require a request" {
+    let .Ok(opts) = parse_exec(["list files"]) else {
+        assert false
+        return
+    }
+    assert opts.prompt == "list files"
+    assert opts.provider == ""
+    assert opts.model == ""
+    assert opts.maximum == 0
+    assert !opts.print_only && !opts.auto_pick
+    assert opts.files.is_empty()
+    assert parse_exec([]).is_err()
+    assert parse_exec(["--print-only", "  "]).is_err()
+}
+
+test "exec args preserve values and positional order" {
+    let .Ok(opts) = parse_exec(["list", "-n2", "--provider=ollama:family:tag", "-m", "  use = literal  ",
+        "--file=a,b", "-f", " path with spaces ", "--print-only", "-a", "files", "--", "-n7", "é"]) else {
+        assert false
+        return
+    }
+    assert opts.prompt == "list files -n7 é"
+    assert opts.provider == "ollama"
+    assert opts.model == "family:tag"
+    assert opts.system_message == "  use = literal  "
+    assert opts.maximum == 2
+    assert opts.print_only && opts.auto_pick
+    assert opts.files.len() == 2
+    assert opts.files[0] == "a,b"
+    assert opts.files[1] == " path with spaces "
+}
+
+test "exec args accept long equals and repeated scalar options" {
+    let .Ok(opts) = parse_exec(["-p", "ollama:old", "-pollama", "-n=0", "--max=20", "--auto-pick=true",
+        "--print-only", "--print-only=false", "--system-message=--literal=x", "-"]) else {
+        assert false
+        return
+    }
+    assert opts.prompt == "-"
+    assert opts.provider == "ollama"
+    assert opts.model == ""
+    assert opts.maximum == 20
+    assert !opts.print_only && opts.auto_pick
+    assert opts.system_message == "--literal=x"
+}
+
+test "exec args reject unsupported flags and bad values" {
+    for flag in ["--bogus", "--debug=1", "-s", "---max=2", "--=2", "-ax", "--print-only=garbage",
+        "--auto-pick=", "-n-1", "-n21", "--max=2.5", "--max=9223372036854775808", "--max=",
+        "--file=", "--provider=:model", "--provider=ollama:"] {
+        assert parse_exec([flag.clone(), "request"]).is_err()
+    }
+    for flag in ["-p", "-m", "-f", "-n"] {
+        assert parse_exec(["request", flag.clone()]).is_err()
+    }
+    assert parse_exec(["-p", "print this", "request"]).is_err()
+}
+
+test "exec args accept arbitrary provider selectors and trim their parts" {
+    let .Ok(opts) = parse_exec(["-p", " openai:gpt-5 ", "--print-only", "request"]) else {
+        assert false
+        return
+    }
+    assert opts.provider == "openai" && opts.model == "gpt-5"
+    let .Ok(lab) = parse_exec(["--provider=lab-a:org/model:v1", "request"]) else {
+        assert false
+        return
+    }
+    assert lab.provider == "lab-a" && lab.model == "org/model:v1"
+    let .Ok(bare) = parse_exec(["-p", "openrouter", "request"]) else {
+        assert false
+        return
+    }
+    assert bare.provider == "openrouter" && bare.model == ""
+    let .Ok(tag) = parse_exec(["--provider", "ollama:family:tag", "request"]) else {
+        assert false
+        return
+    }
+    assert tag.provider == "ollama" && tag.model == "family:tag"
+}
+
+test "exec args reject empty and malformed provider selectors" {
+    for value in ["", " ", ":", ":model", "lab:", "lab: ", "two words", "bad/name", "-leading", "café",
+        std.text.repeat("a", 129)] {
+        assert parse_exec(["--provider=$value", "request"]).is_err()
+    }
+    assert parse_exec(["-p", "", "request"]).is_err()
+    assert parse_exec(["--provider=", "request"]).is_err()
+}

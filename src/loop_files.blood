@@ -1,0 +1,135 @@
+namespace harness
+
+extern service LoopFileNative {
+    fn open_file(path: [u8]) -> i32 = "term_loop_open";
+}
+
+pub const LOOP_PROMPT_CAP: u64 = 524288
+priv const LOOP_FILE_CAP: u64 = 524288
+priv const LOOP_FILE_ERROR: str = "cannot safely read loop file"
+priv const LOOP_PROMPT_LIMIT_ERROR: str = "loop prompt exceeds 512 KiB"
+
+priv fn loop_read_file(path: str) -> Result<Option<std.bytes.Bytes>,str> needs { LoopFileNative, std.sys.Fs } {
+    let raw = LoopFileNative.open_file(std.bytes.of_str(path))
+    if raw == -1 { return .Ok(.None) }
+    if raw < 0 { return .Err(LOOP_FILE_ERROR) }
+    let fd = std.os.from_raw(raw)
+    let result = loop_read_fd(fd)
+    std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => return .Err(LOOP_FILE_ERROR) }
+    let bytes = result?
+    .Ok(.Some(move bytes))
+}
+
+priv fn loop_read_fd(fd: std.os.Fd) -> Result<std.bytes.Bytes,str> needs { std.sys.Fs } {
+    // The native opener verifies the pinned inode. Read at most one byte past
+    // the cap, including if the file grows between open and EOF.
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= LOOP_FILE_CAP {
+        let n = std.sys.Fs.read_some_max(fd, mut bytes, LOOP_FILE_CAP + 1 - bytes.len()) catch {
+            std.sys.IoError { .. } => return .Err(LOOP_FILE_ERROR)
+        }
+        if n == 0 { return .Ok(move bytes) }
+    }
+    .Err("loop file exceeds 512 KiB")
+}
+
+// Match arbitrary bytes in linear time, even for long, repetitive markers.
+priv fn loop_contains_bytes(data: [u8], marker: [u8]) -> bool {
+    let size = marker.len
+    if size == 0 || size > data.len { return false }
+    let prefix = Vec.with_capacity<u64>(size)
+    prefix.push(0)
+    let matched: u64 = 0
+    for i in 1..size {
+        while matched > 0 && marker[i] != marker[matched] { matched = prefix[matched - 1] }
+        if marker[i] == marker[matched] { matched += 1 }
+        prefix.push(matched)
+    }
+    matched = 0
+    for byte in data {
+        while matched > 0 && byte != marker[matched] { matched = prefix[matched - 1] }
+        if byte == marker[matched] { matched += 1 }
+        if matched == size { return true }
+    }
+    false
+}
+
+pub fn loop_done(path: str, marker: str) -> Result<bool,str> needs { LoopFileNative, std.sys.Fs } {
+    let file = loop_read_file(path)?
+    let .Some(bytes) = file else { return .Ok(false) }
+    .Ok(loop_contains_bytes(bytes.view_of(), std.bytes.of_str(marker)))
+}
+
+// Return the opening brace and the first closing brace of a match of
+// {{([^}]+)}}. When a close is not doubled, no opener before it can match.
+priv fn loop_next_inline(source: [u8], start: u64) -> Option<(u64,u64)> {
+    let end = source.len
+    let at = start
+    while at + 1 < end {
+        at = std.bytes.find_byte(source, at, end, '{')
+        if at + 1 >= end { break }
+        if source[at + 1] != '{' { at += 1; continue }
+        let close = std.bytes.find_byte(source, at + 2, end, '}')
+        if close + 1 >= end { break }
+        if close > at + 2 && source[close + 1] == '}' { return .Some((at, close)) }
+        at = close + 1
+    }
+    .None
+}
+
+priv fn loop_inline_text(raw_path: [u8]) -> Result<str,str> needs { LoopFileNative, std.sys.Fs } {
+    let raw = std.text.from_utf8_slice(raw_path) catch { std.Malformed { .. } => return .Err(LOOP_FILE_ERROR) }
+    let path = b33_trim_space(raw)
+    let missing = "[ERROR: cannot read file]"
+    // A whitespace-only capture matches Go's pattern, but names no file.
+    if path.is_empty() { return .Ok(missing) }
+    let file = loop_read_file(path)?
+    let .Some(bytes) = file else { return .Ok(missing) }
+    let data = bytes.view_of()
+    if std.bytes.find_byte(data, 0, data.len, 0) != data.len { return .Err("loop inline file contains NUL") }
+    let text = bytes.into_str() catch { std.Malformed { .. } => return .Err("loop inline file is not valid UTF-8") }
+    .Ok(text)
+}
+
+priv fn loop_append(mut prompt: std.bytes.Bytes, part: [u8]) -> Result<bool,str> {
+    if part.len > LOOP_PROMPT_CAP - prompt.len() { return .Err(LOOP_PROMPT_LIMIT_ERROR) }
+    prompt.push_bytes(part)
+    .Ok(true)
+}
+
+pub fn loop_expand(prompt: str) -> Result<str,str> needs { LoopFileNative, std.sys.Fs } {
+    let source = std.bytes.of_str(prompt)
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    loop {
+        let .Some((open, close)) = loop_next_inline(source, copied) else { break }
+        let _ = loop_append(mut out, source[copied..open])?
+        let inline = loop_inline_text(source[open + 2..close])?
+        let _ = loop_append(mut out, std.bytes.of_str(inline))?
+        // Only scan the original prompt, never the inserted bytes.
+        copied = close + 2
+    }
+    let _ = loop_append(mut out, source[copied..prompt.len()])?
+    let text = out.into_str() catch { std.Malformed { .. } => return .Err("loop prompt is not valid UTF-8") }
+    .Ok(text)
+}
+
+test "loop completion matches exact bytes across lines with repeated prefixes" {
+    let sample = std.bytes.Bytes.new()
+    sample.push_byte(255)
+    sample.push_str("aaab\nc:\0")
+    let data = sample.view_of()
+    assert loop_contains_bytes(data, std.bytes.of_str("aab\nc:"))
+    assert loop_contains_bytes(data, std.bytes.of_str(":\0"))
+    assert !loop_contains_bytes(data, std.bytes.of_str("ab\r\nc:"))
+    assert !loop_contains_bytes(data, std.bytes.of_str("aaaab"))
+}
+
+test "loop scanner finds Go matches without accepting empty or split closing braces" {
+    let source = std.bytes.of_str("{{}} {{bad} {{a\nb}} {{{x}} {{unterminated")
+    let .Some((first, close)) = loop_next_inline(source, 0) else { assert false; return }
+    assert std.bytes.eq(source[first + 2..close], std.bytes.of_str("a\nb"))
+    let .Some((second, end)) = loop_next_inline(source, close + 2) else { assert false; return }
+    assert std.bytes.eq(source[second + 2..end], std.bytes.of_str("{x"))
+    assert loop_next_inline(source, end + 2).is_none()
+}

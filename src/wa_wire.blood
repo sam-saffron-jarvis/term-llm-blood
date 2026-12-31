@@ -1,0 +1,113 @@
+namespace harness
+
+priv struct WaMeta {
+    id: str,
+    created: i64,
+    model: str,
+}
+
+priv const WA_UPSTREAM_ERROR: str = "upstream completion failed"
+
+priv fn wa_error(kind: str, message: str) -> str {
+    "{\"error\":{\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn wa_fields(meta: WaMeta, object_name: str) -> str {
+    "\"id\":${std.json.encode(meta.id)},\"object\":${std.json.encode(object_name)},\"created\":${meta.created},\"model\":${std.json.encode(meta.model)}"
+}
+
+priv fn wa_final(meta: WaMeta, text: str, input: u64, output: u64, measured: bool) -> str {
+    let fields = wa_fields(meta, "chat.completion")
+    let body = "{$fields,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(text)}},\"finish_reason\":\"stop\"}]"
+    if measured {
+        let total = input + std.num.min(output, std.u64.MAX - input)
+        body.push(",\"usage\":{\"prompt_tokens\":$input,\"completion_tokens\":$output,\"total_tokens\":$total}")
+    }
+    body.push("}")
+    body
+}
+
+priv fn wa_chunk(meta: WaMeta, text: str, first: bool, finished: bool) -> str {
+    let fields = wa_fields(meta, "chat.completion.chunk")
+    if finished {
+        return "data: {$fields,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    }
+    let role = if first { "\"role\":\"assistant\"," } else { "" }
+    "data: {$fields,\"choices\":[{\"index\":0,\"delta\":{${role}\"content\":${std.json.encode(text)}},\"finish_reason\":null}]}\n\n"
+}
+
+priv fn wa_sse_error() -> str {
+    let error = wa_error("server_error", WA_UPSTREAM_ERROR)
+    "data: $error\n\n"
+}
+
+test "A49 final completion escapes JSON and distinguishes unknown and zero usage" {
+    let meta = WaMeta { id: "id\"\r", created: 123, model: "模\t\\" }
+    let text = "line\n雪\u{1}\\\""
+    let body = wa_final(meta, text, 0, 0, false)
+    let docs = std.json.Cursor.new(body)
+    let .Some(root) = docs.next_doc()? else { assert false; return }
+    assert docs.at_end()
+    assert root.field("id")?.as_str()? == meta.id
+    assert root.field("object")?.as_str()? == "chat.completion"
+    assert root.field("created")?.as_i64()? == 123
+    assert root.field("model")?.as_str()? == meta.model
+    assert root.opt_field("usage")? is .None
+    let choice = root.field("choices")?.index(0)?
+    assert choice.field("index")?.as_u64()? == 0
+    assert choice.field("message")?.field("role")?.as_str()? == "assistant"
+    assert choice.field("message")?.field("content")?.as_str()? == text
+    assert choice.field("finish_reason")?.as_str()? == "stop"
+    let zero_body = wa_final(meta, text, 0, 0, true)
+    let zero = std.json.Cursor.new(zero_body).field("usage")?
+    assert zero.field("prompt_tokens")?.as_u64()? == 0
+    assert zero.field("completion_tokens")?.as_u64()? == 0
+    assert zero.field("total_tokens")?.as_u64()? == 0
+    let measured_body = wa_final(meta, text, 3, 5, true)
+    let measured = std.json.Cursor.new(measured_body).field("usage")?
+    assert measured.field("prompt_tokens")?.as_u64()? == 3
+    assert measured.field("completion_tokens")?.as_u64()? == 5
+    assert measured.field("total_tokens")?.as_u64()? == 8
+}
+
+test "A49 SSE escapes deltas and separates success and failure terminals" {
+    let meta = WaMeta { id: "id\"\r", created: 123, model: "模\t\\" }
+    let text = "line\r\n雪\u{1}\\\""
+    let first = wa_chunk(meta, text, true, false)
+    let next = wa_chunk(meta, "界", false, false)
+    let stop = wa_chunk(meta, "ignored", true, true)
+    for frame in [first.clone(), next.clone(), stop.clone()] {
+        let end = frame.find("\n") ?? frame.len()
+        assert frame.starts_with("data: ") && frame[end..].starts_with("\n\n")
+        let root = std.json.Cursor.new(frame[6..end])
+        assert root.field("id")?.as_str()? == meta.id
+        assert root.field("model")?.as_str()? == meta.model
+        assert root.field("created")?.as_i64()? == 123
+        assert root.field("object")?.as_str()? == "chat.completion.chunk"
+    }
+    let first_end = first.find("\n") ?? first.len()
+    assert first[first_end..] == "\n\n"
+    let first_delta = std.json.Cursor.new(first[6..first_end]).field("choices")?.index(0)?.field("delta")?
+    assert first_delta.field("role")?.as_str()? == "assistant"
+    assert first_delta.field("content")?.as_str()? == text
+    let next_end = next.find("\n") ?? next.len()
+    assert next[next_end..] == "\n\n"
+    let next_delta = std.json.Cursor.new(next[6..next_end]).field("choices")?.index(0)?.field("delta")?
+    assert next_delta.opt_field("role")? is .None
+    assert next_delta.field("content")?.as_str()? == "界"
+    let stop_end = stop.find("\n") ?? stop.len()
+    let final_choice = std.json.Cursor.new(stop[6..stop_end]).field("choices")?.index(0)?
+    assert final_choice.field("delta")?.raw()? == std.bytes.of_str("{}").view_of()
+    assert final_choice.field("finish_reason")?.as_str()? == "stop"
+    assert stop[stop_end..] == "\n\ndata: [DONE]\n\n"
+    let message = "invalid\r\n雪\""
+    let body = wa_error("invalid_request_error", message)
+    assert std.json.Cursor.new(body).field("error")?.field("message")?.as_str()? == message
+    let err = wa_sse_error()
+    let err_end = err.find("\n") ?? err.len()
+    assert err.starts_with("data: ") && err[err_end..] == "\n\n"
+    let error = std.json.Cursor.new(err[6..err_end]).field("error")?
+    assert error.field("type")?.as_str()? == "server_error"
+    assert error.field("message")?.as_str()? == WA_UPSTREAM_ERROR
+    assert !err.contains("[DONE]") && !err.contains("finish_reason")
+}

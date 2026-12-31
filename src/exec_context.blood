@@ -1,0 +1,167 @@
+namespace harness
+
+priv const EXEC_CONTEXT_LIMIT: u64 = 524288
+priv const EXEC_CONTEXT_TOO_LARGE: str = "exec context exceeds 512 KiB"
+
+/// Format literal files and nonempty stdin with Go's FormatFilesXML markers.
+/// The aggregate limit includes the marker lines and their separators.
+pub fn exec_context(files: Vec<str>, stdin_text: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let stdin = stdin_text ?? ""
+    let stdin_start = "<<<<< STDIN >>>>>\n"
+    let stdin_end = "<<<<< END STDIN >>>>>"
+    let stdin_size = if stdin == "" { 0 } else {
+        stdin_start.len() + stdin.len() + exec_context_missing_lf(stdin) + stdin_end.len()
+    }
+    let stdin_reserve = stdin_size + (if stdin_size > 0 && files.len() > 0 { 1 } else { 0 })
+    if stdin_reserve > EXEC_CONTEXT_LIMIT {
+        return .Err(EXEC_CONTEXT_TOO_LARGE)
+    }
+    let file_limit = EXEC_CONTEXT_LIMIT - stdin_reserve
+    for path in files.view_of() {
+        if path == "" || path.contains("\0") {
+            return .Err("invalid exec context file path")
+        }
+        let sep = if out.len() == 0 { "" } else { "\n" }
+        let start = "<<<<< FILE: "
+        let after_path = " >>>>>\n"
+        let end = "<<<<< END FILE >>>>>"
+        let framing = sep.len() + start.len() + path.len() + after_path.len() + end.len()
+        if framing > file_limit - out.len() {
+            return .Err(EXEC_CONTEXT_TOO_LARGE)
+        }
+        let budget = file_limit - out.len() - framing
+        let text = exec_context_read(path, budget)?
+        if text.len() + exec_context_missing_lf(text) > budget {
+            return .Err(EXEC_CONTEXT_TOO_LARGE)
+        }
+        out.push_str(sep)
+        out.push_str(start)
+        out.push_str(path)
+        out.push_str(after_path)
+        exec_context_append_body(mut out, text, end)
+    }
+    if stdin_size > 0 {
+        if out.len() > 0 {
+            out.push_str("\n")
+        }
+        out.push_str(stdin_start)
+        exec_context_append_body(mut out, stdin, stdin_end)
+    }
+    let result = out.into_str() catch { std.Malformed { .. } => return .Err("exec context is not valid UTF-8") }
+    .Ok(result)
+}
+
+priv fn exec_context_missing_lf(text: str) -> u64 {
+    if text.ends_with("\n") { 0 } else { 1 }
+}
+
+priv fn exec_context_append_body(mut out: std.bytes.Bytes, text: str, end: str) {
+    out.push_str(text)
+    if exec_context_missing_lf(text) > 0 {
+        out.push_str("\n")
+    }
+    out.push_str(end)
+}
+
+priv fn exec_context_read(path: str, budget: u64) -> Result<str, str> needs { std.sys.Fs } {
+    // Open nonblocking so a FIFO cannot hang before the descriptor type check.
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { .. } => return .Err("failed to open exec context file")
+    }
+    let result = exec_context_read_fd(fd, budget)
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => return .Err("failed to close exec context file")
+    }
+    result
+}
+
+priv fn exec_context_read_fd(fd: std.os.Fd, budget: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => return .Err("failed to stat exec context file")
+    }
+    if !(info.kind is .File) {
+        return .Err("exec context requires regular files")
+    }
+    if info.len > budget {
+        return .Err(EXEC_CONTEXT_TOO_LARGE)
+    }
+    let bytes = std.bytes.Bytes.new()
+    // Do not trust stat alone: detect growth and size-zero pseudo-files.
+    while bytes.len() <= budget {
+        let n = std.sys.Fs.read_some_max(fd, mut bytes, budget + 1 - bytes.len()) catch {
+            std.sys.IoError { .. } => return .Err("failed to read exec context file")
+        }
+        if n == 0 {
+            let text = bytes.into_str() catch {
+                std.Malformed { .. } => return .Err("exec context file is not valid UTF-8")
+            }
+            return .Ok(text)
+        }
+    }
+    .Err(EXEC_CONTEXT_TOO_LARGE)
+}
+
+test "exec context matches Go markers and treats paths literally" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("exec-context")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let first = dir.join("hé*[?].txt:1-2")?
+        let second = dir.join("clipboard")?
+        std.sys.write_text(first, "α\n")?
+        std.sys.write_text(second, "")?
+        let .Ok(text) = exec_context([first.clone(), second.clone()], .Some("from stdin")) else {
+            assert false
+            return
+        }
+        assert text == "<<<<< FILE: $first >>>>>\nα\n<<<<< END FILE >>>>>\n<<<<< FILE: $second >>>>>\n\n<<<<< END FILE >>>>>\n<<<<< STDIN >>>>>\nfrom stdin\n<<<<< END STDIN >>>>>"
+    }
+}
+
+test "exec context omits absent or empty stdin" {
+    provide { std.sys.SystemFs } {
+        assert exec_context([], .None) is .Ok("")
+        assert exec_context([], .Some("")) is .Ok("")
+        assert exec_context([], .Some(" x\n\n")) is .Ok("<<<<< STDIN >>>>>\n x\n\n<<<<< END STDIN >>>>>")
+    }
+}
+
+test "exec context rejects unavailable, nonregular or malformed inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("exec-context-errors")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let valid = dir.join("valid")?
+        let invalid = dir.join("invalid")?
+        let missing = dir.join("missing*")?
+        std.sys.write_text(valid, "good")?
+        std.sys.Fs.write(invalid, [255u8])?
+        assert exec_context([valid.clone(), missing], .Some("stdin")).is_err()
+        assert exec_context([valid.clone(), invalid], .None).is_err()
+        assert exec_context([dir.path().clone()], .None).is_err()
+        assert exec_context(["$valid\0suffix"], .None).is_err()
+    }
+}
+
+test "exec context enforces one aggregate byte limit without truncation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let empty_stdin_frame = "<<<<< STDIN >>>>>\n\n<<<<< END STDIN >>>>>"
+        let budget = EXEC_CONTEXT_LIMIT - empty_stdin_frame.len()
+        let stdin = std.text.repeat("a", budget)
+        let .Ok(exact) = exec_context([], .Some(stdin.clone())) else {
+            assert false
+            return
+        }
+        assert exact.len() == EXEC_CONTEXT_LIMIT
+        assert exec_context([], .Some("${stdin}a")).is_err()
+
+        let dir = std.r#test.TempDir.with_prefix("exec-context-limit")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("file")?
+        std.sys.write_text(path, std.text.repeat("é", 150000))?
+        assert exec_context([path.clone()], .None).is_ok()
+        assert exec_context([path.clone(), path.clone()], .None).is_err()
+        assert exec_context([path.clone()], .Some(stdin)).is_err()
+        std.sys.write_text(path, std.text.repeat("a", EXEC_CONTEXT_LIMIT + 1))?
+        assert exec_context([path], .None).is_err()
+    }
+}

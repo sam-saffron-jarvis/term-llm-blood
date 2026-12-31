@@ -1,0 +1,58 @@
+namespace harness
+
+
+// The caller supplies a validated origin-form target, Host authority and bearer bytes.
+// Construct fresh headers rather than forwarding caller headers.
+priv fn p31_request(verb: str, target: str, key: [u8], body: [u8], authority: str) -> std.bytes.Bytes {
+    let has_body = p31_has_body(verb)
+    let out = std.bytes.Bytes.with_capacity(256 + target.len() + key.len + authority.len() + body.len)
+    out.push_str(verb)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(authority)
+    out.push_str("\r\nAuthorization: Bearer ")
+    out.push_bytes(key)
+    out.push_str("\r\nAccept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n")
+    if has_body {
+        if body.len != 0 {
+            out.push_str("Content-Type: application/json\r\n")
+        }
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if has_body {
+        out.push_bytes(body)
+    }
+    out
+}
+
+test "A31 native upstream request uses route authority and byte length" {
+    let key = std.bytes.of_str("fixture-token")
+    let post = p31_request("POST", "/v1/chat/completions?q=1", key, std.bytes.of_str("\"é\""), "api.example.test:8443")
+    assert post.to_str()? == "POST /v1/chat/completions?q=1 HTTP/1.1\r\nHost: api.example.test:8443\r\nAuthorization: Bearer fixture-token\r\nAccept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n\"é\""
+    let put = p31_request("PUT", "/v1/models/fixture", key, std.bytes.of_str("{}"), "[::1]:8080")
+    assert put.to_str()?.ends_with("Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+    let patch = p31_request("PATCH", "/v1/models/fixture", key, [], "api.example.test")
+    assert patch.to_str()?.ends_with("Connection: keep-alive\r\nContent-Length: 0\r\n\r\n")
+}
+
+test "A31 static methods do not send unframed payloads" {
+    let key = std.bytes.of_str("fixture-token")
+    let get = p31_request("GET", "/v1/models?limit=1", key, std.bytes.of_str("{}"), "api.example.test")
+    assert get.to_str()? == "GET /v1/models?limit=1 HTTP/1.1\r\nHost: api.example.test\r\nAuthorization: Bearer fixture-token\r\nAccept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"
+    assert !p31_has_body("HEAD")
+    assert !p31_has_body("DELETE")
+    assert !p31_has_body("OPTIONS")
+}
+test "native upstream HTTP request framing" {
+    let key = std.bytes.of_str("fixture-token")
+    let post = p31_request("POST", "/v1/chat/completions", key, std.bytes.of_str("\"é\""), "127.0.0.1:65535")
+    assert post.to_str()? == "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:65535\r\nAuthorization: Bearer fixture-token\r\nAccept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n\"é\""
+    let get = p31_request("GET", "/v1/models?limit=1", key, [], "127.0.0.1:80")
+    assert get.to_str()? == "GET /v1/models?limit=1 HTTP/1.1\r\nHost: 127.0.0.1:80\r\nAuthorization: Bearer fixture-token\r\nAccept: application/json, text/event-stream\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n\r\n"
+    let empty = p31_request("POST", "/v1/chat/completions", key, [], "127.0.0.1:80")
+    assert empty.to_str()?.ends_with("\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n")
+}

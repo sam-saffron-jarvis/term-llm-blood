@@ -1,0 +1,448 @@
+namespace harness
+
+pub fn md_lex_cpp_emit(mut out: Vec<InfoSpan>, line: str, start: u64, end: u64, role: str) {
+    if start < end { out.push(InfoSpan { text: line[start..end].clone(), role: role.clone() }) }
+}
+
+pub fn md_lex_cpp_alpha(c: u8) -> bool {
+    c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn md_lex_cpp_digit(c: u8, base: u8) -> bool {
+    (c >= '0' && c <= '9' && c - '0' < base) ||
+        (base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+}
+
+pub fn md_lex_cpp_word(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() {
+        let c = line.byte(at)
+        if md_lex_cpp_alpha(c) || md_lex_cpp_digit(c, 10) { at += 1 }
+        else if c >= 128 {
+            let ch = std.text.decode_char(line, at)
+            if !std.text.is_alphanumeric(ch.c) { break }
+            at += ch.len
+        } else { break }
+    }
+    at
+}
+
+pub fn md_lex_cpp_space(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() {
+        let ch = std.text.decode_char(line, at)
+        if !std.text.is_whitespace(ch.c) { break }
+        at += ch.len
+    }
+    at
+}
+
+pub fn md_lex_cpp_digits(line: str, start: u64, base: u8, separators: bool) -> u64 {
+    let at = start
+    while at < line.len() && md_lex_cpp_digit(line.byte(at), base) {
+        at += 1
+        if separators && at + 1 < line.len() && line.byte(at) == '\'' && md_lex_cpp_digit(line.byte(at + 1), base) {
+            at += 1
+        }
+    }
+    at
+}
+
+pub fn md_lex_cpp_suffix(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() {
+        let c = line.byte(at)
+        if c != 'l' && c != 'L' && c != 'u' && c != 'U' { break }
+        at += 1
+    }
+    at
+}
+
+pub fn md_lex_cpp_number(line: str, start: u64) -> u64 {
+    let n = line.len()
+    let whole = md_lex_cpp_digits(line, start, 10, false)
+    let point = whole < n && line.byte(whole) == '.'
+    let part = if point { md_lex_cpp_digits(line, whole + 1, 10, false) } else { whole }
+    if part < n && (line.byte(part) == 'e' || line.byte(part) == 'E') {
+        let exp = part + 1
+        if exp < n && (line.byte(exp) == '+' || line.byte(exp) == '-') { exp += 1 }
+        let end = md_lex_cpp_digits(line, exp, 10, false)
+        if end > exp { return md_lex_cpp_suffix(line, end) }
+    }
+    if part < n && (line.byte(part) == 'f' || line.byte(part) == 'F') { return part + 1 }
+    if point { return part }
+
+    if line.byte(start) == '0' && start + 1 < n {
+        let c = line.byte(start + 1)
+        let base: u8 = if c == 'x' || c == 'X' { 16 } else if c == 'b' || c == 'B' { 2 } else { 8 }
+        let digits = if base == 8 { start } else { start + 2 }
+        let end = md_lex_cpp_digits(line, digits, base, true)
+        if end > start + 1 && end > digits { return md_lex_cpp_suffix(line, end) }
+    }
+    md_lex_cpp_suffix(line, md_lex_cpp_digits(line, start, 10, true))
+}
+
+pub fn md_lex_cpp_word_role(word: str) -> str {
+    match word {
+        "reinterpret_cast" | "static_assert" | "thread_local" | "dynamic_cast" | "static_cast" |
+        "const_cast" | "co_return" | "protected" | "namespace" | "consteval" | "constexpr" |
+        "typename" | "co_await" | "co_yield" | "operator" | "restrict" | "explicit" | "template" |
+        "override" | "noexcept" | "requires" | "decltype" | "alignof" | "private" | "alignas" |
+        "virtual" | "mutable" | "nullptr" | "concept" | "export" | "friend" | "typeid" | "throws" |
+        "public" | "delete" | "final" | "throw" | "catch" | "using" | "this" | "new" | "try" |
+        "class" | "struct" | "enum" | "union" | "restricted" | "volatile" | "continue" | "register" |
+        "default" | "typedef" | "extern" | "switch" | "sizeof" | "static" | "return" | "while" |
+        "const" | "break" | "goto" | "else" | "case" | "auto" | "for" | "asm" | "if" | "do" |
+        "bool" | "int" | "long" | "float" | "short" | "double" | "char" | "char8_t" | "char16_t" |
+        "char32_t" | "wchar_t" | "unsigned" | "signed" | "void" | "__inline" | "_inline" | "thread" |
+        "inline" | "naked" | "__m128i" | "__m128d" | "__m128" | "__m64" | "__forceinline" |
+        "__identifier" | "__unaligned" | "__declspec" | "__fastcall" | "__stdcall" | "__finally" |
+        "__except" | "__assume" | "__int32" | "__cdecl" | "__int64" | "__based" | "__leave" |
+        "__int16" | "__raise" | "__noop" | "__int8" | "__w64" | "__try" | "__asm" => "blue",
+        _ => {
+            let start: u64 = if word.starts_with("uint") { 4 } else if word.starts_with("int") { 3 } else { return "white" }
+            let width = if word[start..word.len()].starts_with("_fast") { start + 5 }
+                else if word[start..word.len()].starts_with("_least") { start + 6 } else { start }
+            let suffix = word[width..word.len()]
+            if suffix == "8_t" || suffix == "16_t" || suffix == "32_t" || suffix == "64_t" { "blue" } else { "white" }
+        },
+    }
+}
+
+pub fn md_lex_cpp_escape(line: str, start: u64) -> u64 {
+    let next = start + 1
+    if next == line.len() { return next }
+    let c = line.byte(next)
+    if c == '\\' || c == 'a' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't' ||
+        c == 'v' || c == '"' || c == '\'' { return next + 1 }
+    let max: u64 = if c == 'x' || c == 'u' { 4 } else if c == 'U' { 8 } else { 3 }
+    let min: u64 = if c == 'x' { 2 } else if c == 'u' || c == 'U' { max } else { 1 }
+    let base: u8 = if c == 'x' || c == 'u' || c == 'U' { 16 } else { 8 }
+    let first = if base == 16 { next + 1 } else { next }
+    let end = first
+    while end < line.len() && end - first < max && md_lex_cpp_digit(line.byte(end), base) { end += 1 }
+    if end - first >= min { end } else { next }
+}
+
+pub fn md_lex_cpp_string(mut out: Vec<InfoSpan>, line: str, start: u64, quote: u64) -> u64 {
+    let at = quote + 1
+    let plain = start
+    while at < line.len() {
+        let c = line.byte(at)
+        if c == '"' {
+            at += 1
+            break
+        }
+        if c == '\\' {
+            let next = md_lex_cpp_escape(line, at)
+            if next > at + 1 {
+                md_lex_cpp_emit(mut out, line, plain, at, "yellow")
+                md_lex_cpp_emit(mut out, line, at, next, "purple")
+                plain = next
+            }
+            at = next
+        } else { at += 1 }
+    }
+    md_lex_cpp_emit(mut out, line, plain, at, "yellow")
+    at
+}
+
+pub fn md_lex_cpp_char(line: str, quote: u64) -> u64 {
+    let first = quote + 1
+    if first == line.len() || line.byte(first) == '\'' { return quote }
+    let end = first
+    if line.byte(first) == '\\' {
+        let at = first + 1
+        if at == line.len() { return quote }
+        end = at + std.text.decode_char(line, at).len
+        if end < line.len() && line.byte(end) == '\'' { return end + 1 }
+        if line.byte(at) == 'x' {
+            end = at + 1
+            while end < line.len() && end - at <= 2 && md_lex_cpp_digit(line.byte(end), 16) { end += 1 }
+        } else {
+            while end < line.len() && end - at < 3 && md_lex_cpp_digit(line.byte(end), 8) && md_lex_cpp_digit(line.byte(at), 8) { end += 1 }
+        }
+    } else { end += std.text.decode_char(line, first).len }
+    if end < line.len() && line.byte(end) == '\'' { end + 1 } else { quote }
+}
+
+pub fn md_lex_cpp_raw(line: str, start: u64, mut budget: u64) -> u64 {
+    let first = start + 2
+    let at = first
+    let count: u64 = 0
+    while at < line.len() && count <= 16 {
+        if line.byte(at) == '(' {
+            let close = ")${line[first..at]}\""
+            let limit = line.floor_char_boundary(std.num.min(line.len(), at + 1 + budget))
+            let found = std.text.find_sub_in(line, at + 1, limit, close)
+            if found is .Some(end) {
+                budget -= end + close.len() - at - 1
+                return end + close.len()
+            }
+            budget -= limit - at - 1
+            return start
+        }
+        let ch = std.text.decode_char(line, at)
+        if ch.c == ')' || ch.c == '\\' || std.text.is_whitespace(ch.c) { break }
+        at += ch.len
+        count += 1
+    }
+    start
+}
+
+// The root rules mark declarations, but do not color arbitrary call names.
+// Return both the name offset and the body brace so the caller can stay in
+// Chroma's function state until the corresponding closing brace.
+pub fn md_lex_cpp_decl(line: str, start: u64, mut budget: u64) -> (u64, u64) {
+    let n = line.len()
+    let at = md_lex_cpp_word(line, start)
+    if at == start { return (n, n) }
+    while at < n && budget > 0 {
+        let before = at
+        at = md_lex_cpp_space(line, at)
+        while at < n && line.byte(at) == '*' { at = md_lex_cpp_space(line, at + 1) }
+        if at == before || at == n || !md_lex_cpp_alpha(line.byte(at)) { break }
+        let name = at
+        at = md_lex_cpp_word(line, at)
+        budget -= std.num.min(budget, at - before)
+        let open = md_lex_cpp_space(line, at)
+        if open < n && line.byte(open) == '(' {
+            let pos = open + 1
+            let closed = false
+            while pos < n && budget > 0 {
+                budget -= 1
+                let c = line.byte(pos)
+                if c == '}' || c == ';' || (c == '{' && closed) {
+                    if closed && c != '}' { return (name, if c == '{' { pos } else { n }) }
+                    break
+                }
+                if c == ')' { closed = true }
+                pos += 1
+            }
+            break
+        }
+    }
+    (n, n)
+}
+
+pub fn md_lex_cpp_block(line: str, start: u64) -> u64 {
+    let end = line.find_from("*/", start + 2) ?? line.len()
+    if end < line.len() { end + 2 } else { end }
+}
+
+pub fn md_lex_cpp_macro(mut out: Vec<InfoSpan>, line: str, start: u64) {
+    let n = line.len()
+    let at = start + 1
+    // Monokai gives preprocessor text, header paths, and comments the
+    // same foreground. Only the gap in a recognized include is Text.
+    if line[at..n].starts_with("include") {
+        let keyword = at + 7
+        let path = md_lex_cpp_space(line, keyword)
+        if keyword < path && path + 1 < n {
+            let c = line.byte(path)
+            if c == '<' || c == '"' {
+                let close = std.text.find_byte_in(line, path + 1, n, if c == '<' { '>' } else { '"' })
+                if close < n && close > path + 1 {
+                    md_lex_cpp_emit(mut out, line, start, keyword, "gray")
+                    md_lex_cpp_emit(mut out, line, keyword, path, "white")
+                    md_lex_cpp_emit(mut out, line, path, close + 1, "gray")
+                    md_lex_cpp_emit(mut out, line, close + 1, n, "gray")
+                    return
+                }
+            }
+        }
+    }
+    md_lex_cpp_emit(mut out, line, start, n, "gray")
+}
+
+/// Highlight one sanitized C++ code line with Chroma's Monokai roles.
+/// Each invocation is independent, as in the Go code-block renderer.
+pub fn md_lex_cpp(line: str) -> Vec<InfoSpan> {
+    let out: Vec<InfoSpan> = []
+    let n = line.len()
+    let at: u64 = 0
+    let root = true
+    let class_name = false
+    let enum_class = false
+    let fn_name = n
+    let fn_brace = n
+    let fn_depth: u64 = 0
+    let lookahead = n * 3
+    let raw_budget = n * 3
+    let attr_last: u64 = 0
+    let scan: u64 = 0
+    while scan + 1 < n {
+        if line.byte(scan) == ']' && line.byte(scan + 1) == ']' { attr_last = scan }
+        scan += 1
+    }
+
+    // A directive may be preceded by indentation and a single block comment.
+    let directive = md_lex_cpp_space(line, 0)
+    if directive < n && line[directive..n].starts_with("/*") {
+        directive = md_lex_cpp_space(line, md_lex_cpp_block(line, directive))
+    }
+
+    while at < n {
+        let c = line.byte(at)
+        let start = at
+        let whitespace = md_lex_cpp_space(line, at)
+        if whitespace > at {
+            at = whitespace
+            md_lex_cpp_emit(mut out, line, start, at, "white")
+            continue
+        }
+        if c == '#' && at == directive {
+            md_lex_cpp_macro(mut out, line, at)
+            break
+        }
+        if line[at..n].starts_with("//") {
+            md_lex_cpp_emit(mut out, line, at, n, "gray")
+            break
+        }
+        if line[at..n].starts_with("/*") {
+            at = md_lex_cpp_block(line, at)
+            md_lex_cpp_emit(mut out, line, start, at, "gray")
+            continue
+        }
+        if root {
+            let (name, brace) = md_lex_cpp_decl(line, at, mut lookahead)
+            fn_name = name
+            fn_brace = brace
+            root = false
+        }
+        if attr_last > at + 2 && line[at..n].starts_with("[[") {
+            at = attr_last + 2
+            md_lex_cpp_emit(mut out, line, start, at, "green")
+            continue
+        }
+        if line[at..n].starts_with("R\"") {
+            let raw = md_lex_cpp_raw(line, at, mut raw_budget)
+            if raw > at {
+                at = raw
+                md_lex_cpp_emit(mut out, line, start, at, "yellow")
+                continue
+            }
+        }
+        let quote = if line[at..n].starts_with("u8\"") { at + 2 }
+            else if line[at..n].starts_with("u\"") || line[at..n].starts_with("U\"") ||
+                line[at..n].starts_with("L\"") || line[at..n].starts_with("L'") { at + 1 }
+            else { at }
+        if line.byte(quote) == '"' {
+            at = md_lex_cpp_string(mut out, line, at, quote)
+            continue
+        }
+        if line.byte(quote) == '\'' {
+            let end = md_lex_cpp_char(line, quote)
+            if end > quote {
+                at = end
+                md_lex_cpp_emit(mut out, line, start, at, "yellow")
+                continue
+            }
+        }
+
+        let role = "white"
+        if md_lex_cpp_alpha(c) {
+            at = md_lex_cpp_word(line, at)
+            let word = line[start..at]
+            if start == fn_name {
+                role = "green"
+            } else if class_name && !(enum_class && word == "class") {
+                role = "green"
+                class_name = false
+                enum_class = false
+            } else {
+                role = md_lex_cpp_word_role(word)
+                class_name = word == "class" || word == "struct" || word == "enum" || word == "union"
+                enum_class = word == "enum"
+                if role == "white" && word != "true" && word != "false" && word != "NULL" {
+                    let colon = md_lex_cpp_space(line, at)
+                    if colon < n && line.byte(colon) == ':' && (colon + 1 == n || line.byte(colon + 1) != ':') {
+                        at = colon + 1
+                    }
+                }
+            }
+        } else if md_lex_cpp_digit(c, 10) || (c == '.' && at + 1 < n && md_lex_cpp_digit(line.byte(at + 1), 10)) {
+            at = md_lex_cpp_number(line, at)
+            role = "purple"
+        } else if line[at..n].starts_with("*/") {
+            at += 2
+            role = "red"
+        } else {
+            at += std.text.decode_char(line, at).len
+            if c == '{' {
+                if fn_depth > 0 || start == fn_brace { fn_depth += 1 }
+                else { root = true }
+            } else if c == '}' {
+                if fn_depth > 0 { fn_depth -= 1 }
+                root = fn_depth == 0
+            } else if c == ';' { root = fn_depth == 0 }
+            if c == '>' || c == '{' {
+                class_name = false
+                enum_class = false
+            }
+            if c == '~' || c == '!' || c == '%' || c == '^' || c == '&' || c == '*' || c == '+' ||
+                c == '=' || c == '|' || c == '?' || c == ':' || c == '<' || c == '>' || c == '/' || c == '-' {
+                role = "pink"
+            } else if c != '(' && c != ')' && c != '[' && c != ']' && c != ',' && c != '.' && c != ';' && c != '{' && c != '}' {
+                role = "red"
+            }
+        }
+        md_lex_cpp_emit(mut out, line, start, at, role)
+    }
+    out
+}
+
+pub fn md_lex_cpp_test_role(spans: [InfoSpan], token: str, role: str) -> bool {
+    for span in spans {
+        if span.text == token && span.role == role { return true }
+    }
+    false
+}
+
+test "C++ uses Chroma roles for declarations, types, literals, and comments" {
+    let spans = md_lex_cpp("int *hello(uint_least16_t n) { return 0x1'fUL + n; } // note")
+    assert md_lex_cpp_test_role(spans, "int", "blue")
+    assert md_lex_cpp_test_role(spans, "*", "pink")
+    assert md_lex_cpp_test_role(spans, "hello", "green")
+    assert md_lex_cpp_test_role(spans, "uint_least16_t", "blue")
+    assert md_lex_cpp_test_role(spans, "return", "blue")
+    assert md_lex_cpp_test_role(spans, "0x1'fUL", "purple")
+    assert md_lex_cpp_test_role(spans, "// note", "gray")
+    let cls = md_lex_cpp("enum class [[nodiscard]] Shape { round };")
+    assert md_lex_cpp_test_role(cls, "class", "blue")
+    assert md_lex_cpp_test_role(cls, "[[nodiscard]]", "green")
+    assert md_lex_cpp_test_role(cls, "Shape", "green")
+    assert md_lex_cpp_test_role(md_lex_cpp("std::cout << true;"), "true", "white")
+}
+
+test "C++ retains every source byte for Unicode and unfinished tokens" {
+    for line in ["", "\t", "\t/*雪*/ #include <vector> // 🇦🇺", "auto café = u8\"雪\\n👋\";",
+        "R\"tag(é\"雪)tag\"", "std::vector<雪> values = { 1e-3, 0b10'01 };", "\"unfinished \\x",
+        "L'雪' /* open", "#define X a/*x*/+b", "'", "#", "*/", "double x = .5F;"] {
+        let rebuilt = ""
+        for span in md_lex_cpp(line) {
+            assert !span.text.is_empty()
+            rebuilt.push(span.text)
+        }
+        assert rebuilt == line
+    }
+    let text = md_lex_cpp("u8\"雪\\n👋\"")
+    assert md_lex_cpp_test_role(text, "u8\"雪", "yellow")
+    assert md_lex_cpp_test_role(text, "\\n", "purple")
+    assert md_lex_cpp_test_role(md_lex_cpp("R\"tag(é\"雪)tag\""), "R\"tag(é\"雪)tag\"", "yellow")
+    assert md_lex_cpp_test_role(md_lex_cpp("#include <vector>"), "<vector>", "gray")
+}
+
+test "C++ preserves all UTF-8 prefixes while a code line is streaming" {
+    let line = "auto café = f(0b01'1ull, u8\"雪\\n🥝\"); /* 🧪 */"
+    let at: u64 = 0
+    while at <= line.len() {
+        if line.is_char_boundary(at) {
+            let prefix = line[0..at]
+            let rebuilt = ""
+            for span in md_lex_cpp(prefix) { rebuilt.push(span.text) }
+            assert rebuilt == prefix
+        }
+        at += 1
+    }
+}

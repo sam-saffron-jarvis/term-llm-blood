@@ -1,0 +1,75 @@
+namespace harness
+
+priv struct JobsOpts {
+    action: str = "list", key: str = "", server: str = "", token: str = "",
+    timeout: u64 = 15000, json: bool = false, all: bool = false, cancel: bool = false,
+    limit: u64 = 0, offset: u64 = 0, file: str = "", data: str = "", help: bool = false,
+}
+priv struct JobsRoute { method: str, path: str, }
+@derive(std.Json)
+priv struct JobsPacket { method: str = "", path: str = "", file: str = "", body: str, server: str = "", token: str = "", timeout: u64 = 0, }
+
+priv fn jobs_io(op: u64, packet: JobsPacket) -> Result<str,str> needs { ImageNative } {
+    let wire = std.json.encode(packet)
+    let cap: u64 = if op == 0 { 131072 } else { 4194304 }
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let n = ImageNative.jobs_io(op,std.bytes.of_str(wire),mut buf.slice_mut(0,cap))
+    if n >= 10000000 { let status = n - 10000000; return .Err("Jobs API HTTP $status") }
+    if n == 0 || n > cap {
+        if op == 0 { return .Err("expected one nonempty JSON or YAML object (64 KiB maximum)") }
+        return .Err("Jobs API unavailable or invalid response; check --server, --timeout and authorization. A submitted mutation may have completed; check state before retrying.")
+    }
+    let result = buf.to_str_range(0,n) catch { _ => return .Err("invalid jobs data") }
+    .Ok(move result)
+}
+
+priv fn jobs_http(o: JobsOpts, route: JobsRoute, body: str) -> Result<str,str> needs { ImageNative } {
+    jobs_io(1,JobsPacket { method: route.method.clone(), path: route.path.clone(), body: body.clone(), server: o.server.clone(), token: o.token.clone(), timeout: o.timeout })
+}
+priv fn jobs_fetch(o: JobsOpts) -> Result<str,str> needs { ImageNative } {
+    let raw = jobs_http(o, JobsRoute { method: "GET", path: "/v2/jobs?limit=500" }, "")?
+    jobs_data(raw)
+}
+priv fn jobs_run(o: JobsOpts) -> Result<str,str> needs { ImageNative } {
+    let op = o.action
+    if op == "active" || op == "list" {
+        let raw = jobs_fetch(o)?
+        if op == "active" {
+            let list = jobs_active(o,raw)?
+            if o.json { return .Ok(list) }
+            return jobs_run_table(list,true)
+        }
+        let list = jobs_sorted(raw)?
+        if o.json { return .Ok(list) }
+        let recent = "[]"
+        if jobs_http(o,JobsRoute { method: "GET", path: "/v2/runs?limit=500&offset=0&summary=true" },"") is .Ok(r) {
+            if jobs_data(r) is .Ok(rows) { recent = rows.clone() }
+        }
+        return jobs_table(list,o.all,recent)
+    }
+    let body = if op == "create" || op == "update" { jobs_io(0,JobsPacket {file:o.file.clone(),body:o.data.clone()})? } else { "" }
+    let id = if !o.key.is_empty() && !op.starts_with("run-") && !o.key.starts_with("job_") {
+        let rows = jobs_fetch(o)?
+        jobs_resolve(rows,o.key)?
+    } else { o.key.clone() }
+    let route = jobs_route(o,id)?
+    let raw = jobs_http(o,route,body)?
+    if op == "runs" || op == "run-events" {
+        let data = jobs_data(raw)?
+        if o.json { return .Ok(data) }
+        if op == "runs" { return jobs_run_table(data,false) }
+        return jobs_events(data)
+    }
+    .Ok(raw)
+}
+priv fn jobs_main(args: [str]) -> u8 needs { ImageNative, std.sys.Env, std.sys.Stdio } {
+    let o = match jobs_parse(args) { .Ok(v) => v, .Err(e) => return cli_error(e), }
+    if o.help { return print_cli(jobs_help()) }
+    if o.server.is_empty() { o.server = std.sys.Env.var_non_empty("TERM_LLM_JOBS_SERVER") ?? "http://127.0.0.1:8080" }
+    if o.token.is_empty() { o.token = std.sys.Env.var("TERM_LLM_JOBS_TOKEN") ?? "" }
+    while o.server.ends_with("/") { o.server = o.server[..o.server.len()-1].clone() }
+    match jobs_run(o) {
+        .Err(e) => cli_error(e),
+        .Ok(text) => if text.ends_with("\n") { print_cli(text) } else { print_cli("$text\n") },
+    }
+}

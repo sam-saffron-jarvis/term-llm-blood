@@ -1,0 +1,316 @@
+namespace harness
+
+priv fn chat_history_markdown(text: str, cols: u64, color: bool, muted: bool = false) -> Vec<str> needs { MdParser } {
+    let rows: Vec<str> = []
+    for row in ask_markdown(text, cols, color && !muted) {
+        // Markdown can intentionally preserve a tab from an HTML entity.
+        // Screen rows cannot depend on the terminal's tab-stop settings.
+        if row.contains("\t") || row.contains("\n") {
+            let plain = md_edge_expand_tabs(ui_paint_plain(row).replace("\n", " "), 0)
+            rows.push(info_style("muted", info_screen_fit(plain, cols), color && muted))
+        } else {
+            rows.push(info_screen_fit(info_style("muted", row, color && muted), cols))
+        }
+    }
+    rows
+}
+
+priv fn chat_history_user_bar(move rows: Vec<str>, cols: u64, color: bool) -> Vec<str> {
+    if !color { return rows }
+    let styled: Vec<str> = []
+    let bg = "\x1b[48;2;60;56;54m"
+    for row in rows {
+        let cells = std.text.str_width(ui_paint_plain(row))
+        let padding = std.text.repeat(" ", cols - std.num.min(cells, cols))
+        // Restore the background after the prompt and prose style resets.
+        let line = row.replace("\x1b[m", "\x1b[0;48;2;60;56;54m")
+        styled.push("$bg$line$padding\x1b[m")
+    }
+    styled
+}
+
+priv fn chat_history_meta(msg: ChatMsg, cols: u64, color: bool) -> Vec<str> {
+    let text = ask_clean(msg.model).replace("\n", " ").replace("\t", " ").trim().clone()
+    if msg.elapsed > 0 {
+        if !text.is_empty() { text.push(" · ") }
+        if msg.elapsed < 1000000000 {
+            text.push(if msg.elapsed < 1000000 { "<1ms" } else { "${msg.elapsed / 1000000}ms" })
+        } else {
+            let elapsed = std.bytes.Bytes.new()
+            ui_spin_elapsed(mut elapsed, msg.elapsed)
+            text.push(elapsed.to_str() ?? "")
+        }
+    }
+    if msg.input > 0 || msg.output > 0 {
+        if !text.is_empty() { text.push(" · ") }
+        text.push("Usage: ${msg.input} in / ${msg.output} out tok")
+    }
+    if text.is_empty() { return [] }
+    info_lines([InfoSpan { text: move text, role: "muted" }], cols, "", "", color)
+}
+
+priv fn chat_history_literal(text: str, cols: u64, color: bool, role: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    let clean = ask_clean(text)
+    if clean.is_empty() { return rows }
+    for line in clean.split("\n") {
+        let expanded = md_edge_expand_tabs(line, 0)
+        for row in md_code_rows([InfoSpan { text: move expanded }], cols, false) {
+            // An indivisible grapheme wider than the screen must not spill.
+            let fitted = if std.text.str_width(row) > cols { "�" } else { row }
+            rows.push(info_style(role, fitted, color))
+        }
+    }
+    rows
+}
+
+priv fn chat_history_message(msg: ChatMsg, cols: u64, color: bool, thinking: bool) -> Vec<str> needs { MdParser } {
+    if msg.role == "code" {
+        let role = if msg.failed || msg.text.starts_with("Error") { "error" } else { "code" }
+        let output = chat_history_literal(msg.text, cols, color, role)
+        if msg.source.is_empty() { return output }
+        let rows = chat_history_literal("/code ${msg.source}", cols, color, "muted")
+        rows.append_move(move output)
+        return rows
+    }
+    if (msg.failed && msg.role != "user") || msg.role == "error" {
+        let detail = ask_clean(msg.text).replace("\t", "  ").trim()
+        let text = if detail.is_empty() { "Error" } else if detail.starts_with("Error:") { detail } else { "Error: $detail" }
+        return info_lines([InfoSpan { text: move text, role: "error" }], cols, "", "", color)
+    }
+    if msg.role == "user" {
+        let raw = ask_clean(msg.text).replace("\t", "  ")
+        let author = ask_clean(msg.author).replace("\n", " ").replace("\t", " ").trim().clone()
+        let text = if author.is_empty() { raw.trim_end().clone() }
+            else if raw.trim().is_empty() { "$author:" } else { "$author: ${raw.trim_end()}" }
+        if text.trim().is_empty() { return [] }
+        let prompt = ui_style("highlighted", "❯", color)
+        let spans = [InfoSpan { text: move text }]
+        // At widths where the cue and text cannot share a row, keep both.
+        if cols <= 2 {
+            let rows: Vec<str> = [prompt.clone()]
+            let body = info_lines(spans, cols, "", "", color)
+            rows.append_move(move body)
+            return chat_history_user_bar(move rows, cols, color)
+        }
+        let rows = info_lines(spans, cols, "$prompt ", "  ", color)
+        return chat_history_user_bar(move rows, cols, color)
+    }
+    if msg.role != "assistant" { return [] }
+    let rows: Vec<str> = []
+    if thinking && !msg.reasoning.is_empty() {
+        let thought = chat_history_markdown(msg.reasoning, cols, color, true)
+        if !thought.is_empty() {
+            rows.push(info_screen_fit(info_style("muted", "▾ Thought", color), cols))
+            rows.append_move(move thought)
+        }
+    }
+    let body = chat_history_markdown(msg.text, cols, color)
+    if !body.is_empty() {
+        if !rows.is_empty() { rows.push("") }
+        rows.append_move(move body)
+    }
+    rows
+}
+
+priv fn chat_history_activity(items: [ChatToolRow], skipped: u64, cols: u64, color: bool, hint: bool,
+        move body: Vec<str>) -> Vec<str> {
+    let rows = tool_row_lines(items, skipped, cols, color, hint)
+    if !body.is_empty() {
+        if !rows.is_empty() { rows.push("") }
+        rows.append_move(move body)
+    }
+    rows
+}
+
+priv fn chat_history_block(msg: ChatMsg, cols: u64, color: bool, thinking: bool, details: bool,
+        hint: bool) -> Vec<str> needs { MdParser } {
+    let body = chat_history_message(msg, cols, color, thinking || details)
+    if msg.role != "assistant" { return body }
+    let block = chat_history_activity(msg.tool_rows.view_of(), msg.skipped_tools, cols, color, hint && !details, move body)
+    if details {
+        let meta = chat_history_meta(msg, cols, color)
+        block.append_move(move meta)
+        let trace = chat_history_literal(msg.trace, cols, color, "muted")
+        block.append_move(move trace)
+    }
+    block
+}
+
+priv fn chat_history_pending(s: ChatState, cols: u64, hint: bool) -> Vec<str> needs { MdParser } {
+    if !s.busy { return [] }
+    let body = if s.partial.is_empty() { [] } else { chat_history_markdown(s.partial, cols, s.color) }
+    let rows = chat_history_activity(s.tool_rows.view_of(), s.skipped_tools, cols, s.color, hint && !s.details, move body)
+    if s.details && !s.code_trace.is_empty() {
+        let trace = chat_history_literal(s.code_trace, cols, s.color, "muted")
+        rows.append_move(move trace)
+    }
+    rows
+}
+
+/// Physical transcript rows, without a final separator. The pending prompt
+/// already lives in history; only the pending response is rendered separately.
+priv fn chat_history_lines(s: ChatState, cols: u64) -> Vec<str> needs { MdParser } {
+    let rows: Vec<str> = []
+    let width = std.num.max(1, cols)
+    let hint = !s.details
+    for msg in s.history {
+        let block = chat_history_block(msg, width, s.color, s.thinking, s.details, hint)
+        if msg.role == "assistant" && !msg.tool_rows.is_empty() { hint = false }
+        if !block.is_empty() {
+            if !rows.is_empty() { rows.push("") }
+            rows.append_move(move block)
+        }
+    }
+    let pending = chat_history_pending(s, width, hint)
+    if !pending.is_empty() {
+        if !rows.is_empty() { rows.push("") }
+        rows.append_move(move pending)
+    }
+    rows
+}
+
+test "chat history shows the pending prompt once and renders streamed Markdown" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, busy: true, partial: "**new**", user: "latest",
+            history: [ChatMsg { role: "user", text: "first" }, ChatMsg { role: "assistant", text: "**old**" }, ChatMsg { role: "user", text: "latest" }] }
+        let rows = chat_history_lines(s, 80)
+        assert rows.len() == 7
+        assert rows[0] == "❯ first" && rows[2] == "old" && rows[4] == "❯ latest" && rows[6] == "new"
+        s.busy = false
+        s.history.push(ChatMsg { role: "assistant", text: "**new**" })
+        let done = chat_history_lines(s, 80)
+        assert done.len() == 7 && done[6] == "new"
+        assert chat_history_lines(ChatState { model: "fixture" }, 80).is_empty()
+    }
+}
+
+test "chat history distinguishes errors and reveals reasoning only on request" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, history: [
+            ChatMsg { role: "assistant", text: "answer", reasoning: "**thought**" },
+            ChatMsg { role: "assistant", text: "HTTP 500", failed: true }] }
+        let hidden = chat_history_lines(s, 80)
+        assert hidden.len() == 3 && hidden[0] == "answer" && hidden[2] == "Error: HTTP 500"
+        s.thinking = true
+        let shown = chat_history_lines(s, 80)
+        assert shown.len() == 6 && shown[0] == "▾ Thought" && shown[1] == "thought"
+        assert shown[3] == "answer" && shown[5] == "Error: HTTP 500"
+    }
+}
+
+test "chat history rows are fitted and terminal safe" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", history: [
+            ChatMsg { role: "user", text: "界界\x1b[2J\tword\r\nline" },
+            ChatMsg { role: "assistant", text: "\x1b]52;c;hidden\u{7}**界界** a&Tab;b\n\n```\n123456789\n```" }] }
+        let rows = chat_history_lines(s, 5)
+        assert !rows.is_empty() && rows[rows.len() - 1] != ""
+        for row in rows {
+            let plain = ui_paint_plain(row)
+            assert ask_clean(plain) == plain && !plain.contains("\t") && !plain.contains("\n")
+            assert !plain.contains("hidden") && std.text.str_width(plain) <= 5
+        }
+        let narrow = chat_history_lines(ChatState { model: "fixture", color: false,
+            history: [ChatMsg { role: "user", text: "x" }] }, 1)
+        assert narrow.len() == 2 && narrow[0] == "❯" && narrow[1] == "x"
+    }
+}
+
+test "chat history details show model, elapsed time, usage, and reasoning" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, history: [
+            ChatMsg { role: "user", author: "Ada\x1b[2J", text: "question" },
+            ChatMsg { role: "assistant", model: "served-model", elapsed: 275000000, input: 13, output: 7,
+                text: "answer", reasoning: "private thought" }] }
+        let hidden = chat_history_lines(s, 80)
+        assert hidden.len() == 3 && hidden[0].contains("Ada") && hidden[0].contains("question") && hidden[2] == "answer"
+        s.details = true
+        let shown = chat_history_lines(s, 80)
+        assert shown[3].contains("private thought") && shown[5] == "answer"
+        assert shown[6].contains("served-model") && shown[6].contains("275ms")
+        assert shown[6].contains("13 in") && shown[6].contains("7 out")
+        s.color = true
+        let styled = chat_history_lines(s, 24)
+        assert styled[0].starts_with("\x1b[48;2;60;56;54m")
+        assert std.text.str_width(ui_paint_plain(styled[0])) == 24
+        assert !styled[0].contains("\x1b[2J")
+    }
+}
+
+test "chat history wraps local code output and errors literally" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, history: [
+            ChatMsg { role: "code", text: "  **x**\r\n\t<&>\x1b[2J\n\nlast" },
+            ChatMsg { role: "code", failed: true, text: "Error: **bad**" }] }
+        let rows = chat_history_lines(s, 8)
+        assert rows.len() == 8
+        assert rows[0] == "  **x**" && rows[1] == "        " && rows[2] == "<&>"
+        assert rows[3] == "" && rows[4] == "last" && rows[5] == ""
+        assert rows[6] == "Error: *" && rows[7] == "*bad**"
+        s.color = true
+        let styled = chat_history_lines(s, 8)
+        assert styled[6] == info_style("error", rows[6], true)
+        for row in styled {
+            let plain = ui_paint_plain(row)
+            assert ask_clean(plain) == plain && !plain.contains("\t") && !plain.contains("\n")
+            assert std.text.str_width(plain) <= 8 && !row.contains("\x1b[2J")
+        }
+    }
+}
+
+test "chat history shows literal assistant tool trace only in details" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, thinking: true, history: [
+            ChatMsg { role: "assistant", text: "**done**", trace: "`tool`\x1b]52;c;hidden\u{7}\n界" }] }
+        let hidden = chat_history_lines(s, 8)
+        assert hidden.len() == 1 && hidden[0] == "done"
+        s.details = true
+        let shown = chat_history_lines(s, 8)
+        assert shown.len() == 3 && shown[0] == "done" && shown[1] == "`tool`" && shown[2] == "界"
+        let narrow = chat_history_lines(s, 1)
+        assert narrow[narrow.len() - 1] == "�"
+    }
+}
+
+test "chat history places completed and active tools in order with just one expand hint" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, busy: true, history: [
+            ChatMsg { role: "user", text: "first" },
+            ChatMsg { role: "assistant", text: "**old**", tool_rows: [
+                ChatToolRow { name: "read_file", info: "fare.rb", status: "ok", intro: "I will look." },
+                ChatToolRow { name: "grep", info: "/fare/ in fare.rb", status: "ok" }] },
+            ChatMsg { role: "user", text: "latest" }], tool_rows: [ChatToolRow { name: "glob" }] }
+        let active = chat_history_lines(s, 80)
+        assert active.len() == 11 && active[0] == "❯ first" && active[2].contains("I will look.")
+        assert active[3].starts_with("● read_file (fare.rb)") && active[3].contains("(CTRL+e to expand)")
+        assert active[4] == "● grep (/fare/ in fare.rb)" && active[5] == "" && active[6] == "old"
+        assert active[8] == "❯ latest" && active[9] == "" && active[10] == "○ glob"
+        s.partial = "**new**"
+        let streaming = chat_history_lines(s, 80)
+        assert streaming.len() == 13 && streaming[11] == "" && streaming[12] == "new"
+        s.busy = false
+        s.history.push(ChatMsg { role: "assistant", text: "**new**", tool_rows: [ChatToolRow { name: "glob", status: "ok" }] })
+        let done = chat_history_lines(s, 80)
+        assert done.len() == 13 && done[10] == "● glob" && done[11] == "" && done[12] == "new"
+    }
+}
+
+test "chat history details preserve thinking and trace alongside tool rows" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, history: [
+            ChatMsg { role: "assistant", text: "answer", reasoning: "private thought", trace: "literal receipt",
+                tool_rows: [ChatToolRow { name: "read_file", status: "denied" }] },
+            ChatMsg { role: "assistant", text: "interrupted", failed: true,
+                tool_rows: [ChatToolRow { name: "grep", status: "failed" }] }] }
+        let hidden = chat_history_lines(s, 80)
+        assert hidden.len() == 7 && hidden[0].contains("denied") && hidden[0].contains("(CTRL+e to expand)")
+        assert hidden[2] == "answer" && hidden[4].contains("failed") && !hidden[4].contains("CTRL+e")
+        assert hidden[6] == "Error: interrupted"
+        s.details = true
+        let shown = chat_history_lines(s, 80)
+        assert shown.len() == 11 && shown[0].contains("denied") && !shown[0].contains("CTRL+e")
+        assert shown[2] == "▾ Thought" && shown[3] == "private thought" && shown[5] == "answer"
+        assert shown[6] == "literal receipt" && shown[8].contains("failed") && shown[10] == "Error: interrupted"
+    }
+}

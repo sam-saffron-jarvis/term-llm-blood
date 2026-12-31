@@ -1,0 +1,52 @@
+namespace harness
+
+priv const EDIT_PLAN_FILE_LIMIT: u64 = 256 * 1024
+priv const EDIT_PLAN_REPLY_LIMIT: u64 = 256 * 1024
+
+/// Replay untrusted wire text as a proposal, never as a command or a path.
+/// The only native operations used here transform bytes in memory.
+pub fn edit_plan(reply: str, before: str, target: EditTarget, format: str) -> Result<Option<str>,str> needs { EditNative } {
+    if reply.len() > EDIT_PLAN_REPLY_LIMIT { return .Err("edit reply exceeds 256 KiB") }
+    if before.len() > EDIT_PLAN_FILE_LIMIT { return .Err("edit target exceeds 256 KiB") }
+    if before.contains("\0") { return .Err("edit target contains NUL") }
+
+    // The selected format fixes both the wire grammar and the replay engine;
+    // a failed parse or application never falls back to the other format.
+    if format == "udiff" {
+        if target.first != 0 || target.last != 0 {
+            return .Err("unified diff cannot edit a line range")
+        }
+        let proposal = edit_parse(reply, target.label, format)?
+        if proposal.patch.is_empty() { return .Ok(.None) }
+        let source = std.json.encode(before)
+        let label = std.json.encode(target.label)
+        let patch = std.json.encode(proposal.patch)
+        let after = edit_native("udiff", "{\"before\":$source,\"label\":$label,\"patch\":$patch}")?
+        if after.len() > EDIT_PLAN_FILE_LIMIT { return .Err("proposed edit exceeds 256 KiB") }
+        if after == before { return .Ok(.None) }
+        return .Ok(.Some(move after))
+    }
+    if format != "replace" { return .Err("invalid edit format") }
+
+    let (first, last) = edit_bounds(before, target)?
+    let proposal = edit_parse(reply, target.label, format)?
+    if proposal.pairs.is_empty() { return .Ok(.None) }
+
+    // The offsets belong to the original, not to intermediate replays. Keep
+    // the prefix/suffix out of the matcher and count them in the size budget.
+    let budget = EDIT_PLAN_FILE_LIMIT - (before.len() - (last - first))
+    let selected = before[first..last].clone()
+    for pair in proposal.pairs.view_of() {
+        let source = std.json.encode(selected)
+        let search = std.json.encode(pair.search)
+        let replacement = std.json.encode(pair.replacement)
+        selected = edit_native("replace", "{\"before\":$source,\"search\":$search,\"replacement\":$replacement}")?
+        if selected.len() > budget { return .Err("proposed edit exceeds 256 KiB") }
+    }
+    if selected == before[first..last] { return .Ok(.None) }
+
+    let after = before[..first].clone()
+    after.push(selected)
+    after.push(before[last..])
+    .Ok(.Some(move after))
+}

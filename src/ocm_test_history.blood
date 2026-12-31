@@ -1,0 +1,61 @@
+namespace harness
+
+test "Messages history lifts system text and groups parallel tools without unescaping output" {
+    let raw = r#"[{"role":"system","content":"rules"},{"role":"developer","content":"more rules"},{"role":"user","content":"hello"},{"role":"user","content":[{"type":"text","text":"detail"}]},{"role":"assistant","content":"checking","reasoning_content":"hidden","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}},{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_b","content":"{\"n\":1}\n\t\\雪"},{"role":"tool","tool_call_id":"call_a","content":"null"},{"role":"assistant","content":"done"}]"#
+    let out = ocm_history(ocr_input_decode(raw,true)?.value()?).value()?
+    assert b09_check_fragment(out)? == .Object
+    assert !out.contains("hidden")
+    let root = std.json.Cursor.new(out)
+    let system = root.field("system")?
+    for expected in ["rules"] {
+        let .Some(block) = system.next_elem()? else { assert false; return }
+        assert block.field("type")?.as_str()? == "text"
+        assert block.field("text")?.as_str()? == expected
+    }
+    assert system.next_elem()? is .None
+
+    let messages = root.field("messages")?
+    let roles = messages.clone()
+    for expected in ["user", "assistant", "user", "assistant"] {
+        let .Some(message) = roles.next_elem()? else { assert false; return }
+        assert message.field("role")?.as_str()? == expected
+    }
+    assert roles.next_elem()? is .None
+
+    let user = messages.index(0)?.field("content")?
+    for expected in ["<developer>\nmore rules\n</developer>\n\n", "hello", "detail"] {
+        let .Some(block) = user.next_elem()? else { assert false; return }
+        assert block.field("type")?.as_str()? == "text"
+        assert block.field("text")?.as_str()? == expected
+    }
+    assert user.next_elem()? is .None
+
+    let assistant = messages.index(1)?.field("content")?
+    let .Some(text) = assistant.next_elem()? else { assert false; return }
+    assert text.field("type")?.as_str()? == "text" && text.field("text")?.as_str()? == "checking"
+    for id in ["call_a", "call_b"] {
+        let .Some(call) = assistant.next_elem()? else { assert false; return }
+        assert call.field("type")?.as_str()? == "tool_use" && call.field("id")?.as_str()? == id
+        assert call.field("input")?.kind()? == .Object
+        if id == "call_a" {
+            assert call.field("name")?.as_str()? == "read_file"
+            assert call.field("input")?.field("path")?.as_str()? == "a.txt"
+        }
+    }
+    assert assistant.next_elem()? is .None
+
+    let results = messages.index(2)?.field("content")?
+    for id in ["call_b", "call_a"] {
+        let .Some(result) = results.next_elem()? else { assert false; return }
+        assert result.field("type")?.as_str()? == "tool_result" && result.field("tool_use_id")?.as_str()? == id
+        let expected = if id == "call_b" { "{\"n\":1}\n\t\\雪" } else { "null" }
+        assert result.field("content")?.as_str()? == expected
+    }
+    assert results.next_elem()? is .None
+    assert messages.index(3)?.field("content")?.index(0)?.field("text")?.as_str()? == "done"
+}
+
+test "Messages history rejects malformed flattened input" {
+    assert ocm_history("{}").is_err()
+    assert ocm_history("[null]").is_err()
+}

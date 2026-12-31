@@ -1,0 +1,175 @@
+namespace harness
+
+priv const UI_KEY_WAIT_NS: u64 = 50000000
+priv const UI_PASTE_WAIT_NS: u64 = 1000000000
+
+priv enum UiKeyByte {
+    Byte { value: u8 }
+    Eof
+    Timeout
+}
+
+priv fn ui_key_read(mut bytes: std.bytes.Bytes) -> UiKeyByte
+needs { std.sys.Stdio } fails { std.sys.IoError } {
+    bytes.clear()
+    let n = std.sys.Stdio.read_in_max(mut bytes, 1)?
+    if n == 0 { return .Eof }
+    .Byte { value: bytes.view_of()[0] }
+}
+
+priv fn ui_key_wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+                    mut bytes: std.bytes.Bytes, timeout: u64) -> UiKeyByte
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + timeout
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Timeout }
+        events.clear()
+        if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? > 0 {
+            return ui_key_read(mut bytes)?
+        }
+        if !poll.was_interrupted() { return .Timeout }
+    }
+    .Timeout
+}
+
+priv fn ui_key_paste(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+                     mut bytes: std.bytes.Bytes) -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    // No paste bytes are interpreted as keys (including Enter or Ctrl+C).
+    // Stream the terminator match, independently of the size of the payload.
+    let end = std.bytes.of_str("\u{1b}[201~")
+    let matched: u64 = 0
+    while matched < end.len() {
+        match ui_key_wait(mut poll, mut events, mut bytes, UI_PASTE_WAIT_NS)? {
+            .Byte { value } => {
+                if value == end[matched] {
+                    matched += 1
+                } else {
+                    matched = if value == 27 { 1 } else { 0 }
+                }
+            },
+            .Eof => return "<eof>",
+            // Fail closed if the terminator never arrives. Remaining input
+            // may still contain pasted Enter and cannot be used for approval.
+            .Timeout => return "<esc>",
+        }
+    }
+    "<ignore>"
+}
+
+priv fn ui_key_escape(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+                      mut bytes: std.bytes.Bytes) -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let prefix = match ui_key_wait(mut poll, mut events, mut bytes, UI_KEY_WAIT_NS)? {
+        .Byte { value } => value,
+        .Eof => return "<eof>",
+        .Timeout => return "<esc>",
+    }
+    if prefix == 27 { return "<esc>" }
+    if prefix != '[' && prefix != 'O' { return "<esc>" }
+
+    let seq = std.bytes.Bytes.with_capacity(16)
+    while seq.len() < 16 {
+        let b = match ui_key_wait(mut poll, mut events, mut bytes, UI_KEY_WAIT_NS)? {
+            .Byte { value } => value,
+            .Eof => return "<eof>",
+            .Timeout => return "<esc>",
+        }
+        // CSI/SS3 final bytes are in 0x40..0x7E. Never dispatch a control
+        // byte encountered inside a sequence as a standalone key.
+        if b < 32 || b > 126 { return "<esc>" }
+        seq.push_byte(b)
+        if b >= 64 {
+            let text = seq.to_str() catch { std.Malformed { .. } => return "<esc>" }
+            if prefix == '[' && text == "200~" {
+                return ui_key_paste(mut poll, mut events, mut bytes)?
+            }
+            // SGR mouse reporting is enabled inside Info only. Never turn
+            // a click, a release or a wheel event into a selector action.
+            if prefix == '[' && text.ends_with("M") {
+                if text.starts_with("<64;") { return "<wheel-up>" }
+                if text.starts_with("<65;") { return "<wheel-down>" }
+            }
+            return match text {
+                "A" => "<up>",
+                "B" => "<down>",
+                "C" => "<right>",
+                "D" => "<left>",
+                "H" => "<home>",
+                "F" => "<end>",
+                "1~" | "7~" => "<home>",
+                "4~" | "8~" => "<end>",
+                "5~" => "<page-up>",
+                "6~" => "<page-down>",
+                "3~" => "<delete>",
+                _ => "<ignore>",
+            }
+        }
+    }
+    "<esc>"
+}
+
+priv fn ui_key_scalar(first: u8, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
+                      mut bytes: std.bytes.Bytes) -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let width: u64 = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+    let scalar = std.bytes.Bytes.with_capacity(width)
+    scalar.push_byte(first)
+    while scalar.len() < width {
+        match ui_key_wait(mut poll, mut events, mut bytes, UI_KEY_WAIT_NS)? {
+            .Byte { value } => {
+                // Do not swallow the ESC that may begin a bracketed paste.
+                if value == 27 { return ui_key_escape(mut poll, mut events, mut bytes)? }
+                if value < 128 || value >= 192 { return "<ignore>" }
+                scalar.push_byte(value)
+            },
+            .Eof => return "<eof>",
+            .Timeout => return "<ignore>",
+        }
+    }
+    let decoded = std.bytes.decode_utf8_at(scalar.view_of(), 0) catch {
+        std.Malformed { .. } => return "<ignore>"
+    }
+    let c = decoded.c
+    if c <= 159 || c == 0x61C || c == 0x200E || c == 0x200F ||
+        (c >= 0x2028 && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF {
+        return "<ignore>"
+    }
+    std.text.from_scalar(c)
+}
+
+priv fn ui_key_inner() -> str
+needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.with_capacity(1)
+    let first = match ui_key_read(mut bytes)? {
+        .Byte { value } => value,
+        _ => return "<eof>",
+    }
+    if first == 27 || (first >= 194 && first <= 244) {
+        let poll = std.sys.Poll.open()?
+        defer { try std.sys.Poll.close(mut poll) }
+        std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        if first == 27 { return ui_key_escape(mut poll, mut events, mut bytes)? }
+        return ui_key_scalar(first, mut poll, mut events, mut bytes)?
+    }
+    match first {
+        3 => "<ctrl-c>",
+        4 => "<ctrl-d>",
+        8 | 127 => "<backspace>",
+        10 | 13 => "<enter>",
+        11 => "<ctrl-k>",
+        21 => "<ctrl-u>",
+        23 => "<ctrl-w>",
+        _ => if first >= 32 && first < 127 { std.text.from_scalar(first.to_u32()) } else { "<ignore>" },
+    }
+}
+
+/// Read one key from raw stdin; the caller owns TTY and bracketed-paste modes.
+pub fn ui_key() -> Result<str, str> needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    let key = ui_key_inner() catch {
+        std.sys.IoError { .. } => return .Err("failed to read terminal key")
+    }
+    .Ok(move key)
+}

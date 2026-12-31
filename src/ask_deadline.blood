@@ -1,0 +1,96 @@
+namespace harness
+
+priv fn ask_deadline_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn ask_deadline_unit(unit: str) -> u64 {
+    match unit {
+        "ns" => 1,
+        "us" | "µs" | "μs" => 1000,
+        "ms" => 1000000,
+        "s" => 1000000000,
+        "m" => 60000000000,
+        "h" => 3600000000000,
+        _ => 0,
+    }
+}
+
+/// Parse a nonnegative Go duration into nanoseconds; zero disables the deadline.
+pub fn ask_deadline(spec: str) -> Result<u64, str> {
+    let invalid = "invalid --timeout duration"
+    let end = spec.len()
+    if end == 0 { return .Err(invalid) }
+    let cap: u64 = 9_223_372_036_854_775_807
+    let negative = spec.byte(0) == '-'
+    let at: u64 = if negative || spec.byte(0) == '+' { 1 } else { 0 }
+    if spec[at..end] == "0" { return .Ok(0) }
+    if at == end { return .Err(invalid) }
+    let total: u64 = 0
+    while at < end {
+        let start = at
+        let whole: u64 = 0
+        while at < end && ask_deadline_digit(spec.byte(at)) {
+            let digit = (spec.byte(at) - '0').to_u64()
+            if whole > (cap - digit) / 10 { return .Err(invalid) }
+            whole = whole * 10 + digit
+            at += 1
+        }
+        let had_whole = at != start
+        let fraction: u64 = 0
+        let scale: f64 = 1.0
+        if at < end && spec.byte(at) == '.' {
+            at += 1
+            let fraction_start = at
+            let saturated = false
+            while at < end && ask_deadline_digit(spec.byte(at)) {
+                let digit = (spec.byte(at) - '0').to_u64()
+                // Match Go's bounded float64 conversion of each component's fraction.
+                if !saturated {
+                    if fraction > (cap + 1 - digit) / 10 {
+                        saturated = true
+                    } else {
+                        fraction = fraction * 10 + digit
+                        scale *= 10.0
+                    }
+                }
+                at += 1
+            }
+            if !had_whole && at == fraction_start { return .Err(invalid) }
+        } else if !had_whole {
+            return .Err(invalid)
+        }
+        let unit_start = at
+        while at < end && spec.byte(at) != '.' && !ask_deadline_digit(spec.byte(at)) {
+            at += 1
+        }
+        let unit = ask_deadline_unit(spec[unit_start..at])
+        if unit == 0 || whole > (cap - total) / unit { return .Err(invalid) }
+        total += whole * unit
+        if fraction != 0 {
+            let nanos = (fraction.to_f64() * (unit.to_f64() / scale)).to_u64()
+            if nanos > cap - total { return .Err(invalid) }
+            total += nanos
+        }
+    }
+    if negative && total != 0 { return .Err("--timeout must not be negative") }
+    .Ok(total)
+}
+
+test "ask timeout accepts Go decimal and compound durations" {
+    assert ask_deadline("+1h2m3.5s4ms5us6ns") == .Ok(3723504005006)
+    assert ask_deadline(".5s2.ms3µs4μs") == .Ok(502007000)
+    assert ask_deadline(".3333333333333333333333333333h") == .Ok(1200000000000)
+    assert ask_deadline("1.9ns0.9ns") == .Ok(1)
+    assert ask_deadline("0") == .Ok(0)
+    assert ask_deadline("0s") == .Ok(0)
+    assert ask_deadline("-0") == .Ok(0)
+}
+
+test "ask timeout rejects malformed, negative and overflowing durations" {
+    for spec in ["", "1", ".", ".s", "00", "1d", "1e3s", "1s-2s", "1 s", " 1s", "1s ", "-1ns", "1💥", "1..2s", "9223372036854775808ns", "9223372036854775807ns1ns", "9223372036.854775808s"] {
+        assert ask_deadline(spec).is_err()
+    }
+    assert ask_deadline("9223372036854775807ns") == .Ok(9223372036854775807)
+    assert ask_deadline("9223372036.854775807s") == .Ok(9223372036854775807)
+}

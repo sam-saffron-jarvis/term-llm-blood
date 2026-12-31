@@ -1,0 +1,321 @@
+namespace harness
+
+pub fn md_lex_yaml_has(line: str, at: u64, prefix: str) -> bool {
+    let n = prefix.len()
+    if at + n > line.len() { return false }
+    for i in 0..n {
+        if line.byte(at + i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+pub fn md_lex_yaml_step(line: str, at: u64) -> u64 {
+    at + std.text.scalar_len(line.byte(at))
+}
+
+pub fn md_lex_yaml_space(line: str, at: u64) -> bool {
+    at < line.len() && std.text.is_whitespace(std.text.decode_char(line, at).c)
+}
+
+pub fn md_lex_yaml_word(line: str, at: u64) -> bool {
+    if at >= line.len() { return false }
+    let ch = line.byte(at)
+    if ch < 128 { return ch == '_' || std.text.is_ascii_alnum(ch) }
+    let scalar = std.text.decode_char(line, at).c
+    // Chroma uses Unicode word boundaries, including connector punctuation
+    // and nonspacing marks rather than treating all numeric symbols as digits.
+    std.text.is_alphabetic(scalar) || md_lex_yaml_digit(line, at) ||
+        (scalar >= 0x0300 && scalar <= 0x036f) || (scalar >= 0x1ab0 && scalar <= 0x1ace) ||
+        (scalar >= 0x1dc0 && scalar <= 0x1dff) || (scalar >= 0x20d0 && scalar <= 0x20dc) ||
+        scalar == 0x200c || scalar == 0x200d || scalar == 0x203f || scalar == 0x2040 || scalar == 0x2054 ||
+        scalar == 0xfe33 || scalar == 0xfe34 || (scalar >= 0xfe4d && scalar <= 0xfe4f) || scalar == 0xff3f
+}
+
+pub fn md_lex_yaml_digit(line: str, at: u64) -> bool {
+    if at == line.len() { return false }
+    if line.byte(at) < 128 { return std.text.is_ascii_digit(line.byte(at)) }
+    let cp = std.text.scalar_at(line, at)
+    // The non-ASCII zero codepoints of the Unicode 17.0 decimal-digit sets.
+    for zero in "٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𐵀𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑛐𑛚𑜰𑣠𑥐𑯰𑱐𑵐𑶠𑷠𑽐𖄰𖩠𖫀𖭐𖵰𜳰𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞗱𞥐🯰".chars() {
+        let base: u32 = zero
+        if cp >= base && cp < base + 10 { return true }
+    }
+    false
+}
+
+pub fn md_lex_yaml_digits(line: str, at: u64, limit: u64) -> u64 {
+    let end = at
+    let count: u64 = 0
+    while count < limit && md_lex_yaml_digit(line, end) {
+        end = md_lex_yaml_step(line, end)
+        count += 1
+    }
+    end
+}
+
+pub fn md_lex_yaml_date(line: str, at: u64) -> u64 {
+    let end = at
+    for n in [4u64, 2, 2] {
+        if end != at {
+            if !md_lex_yaml_has(line, end, "-") { return at }
+            end += 1
+        }
+        let next = md_lex_yaml_digits(line, end, n)
+        if std.text.char_count(line[end..next]) != n { return at }
+        end = next
+    }
+    if !md_lex_yaml_has(line, end, "T") && !md_lex_yaml_has(line, end, " ") { return end }
+    let clock = end + 1
+    for n in 0..3 {
+        if n != 0 {
+            if !md_lex_yaml_has(line, clock, ":") { return end }
+            clock += 1
+        }
+        let next = md_lex_yaml_digits(line, clock, 2)
+        if std.text.char_count(line[clock..next]) != 2 { return end }
+        clock = next
+    }
+    if md_lex_yaml_has(line, clock, ".") {
+        let fraction = md_lex_yaml_digits(line, clock + 1, line.len())
+        if fraction > clock + 1 { clock = fraction }
+    }
+    if md_lex_yaml_has(line, clock, "Z") { return clock + 1 }
+    let zone = clock
+    while md_lex_yaml_space(line, zone) { zone = md_lex_yaml_step(line, zone) }
+    if zone != clock && (md_lex_yaml_has(line, zone, "+") || md_lex_yaml_has(line, zone, "-")) {
+        let offset = md_lex_yaml_digits(line, zone + 1, line.len())
+        if offset > zone + 1 { return offset }
+    }
+    clock
+}
+
+pub fn md_lex_yaml_number(line: str, at: u64) -> u64 {
+    let before = at > 0 && md_lex_yaml_word(line, line.char_start_before(at))
+    if before == md_lex_yaml_word(line, at) { return at }
+    let start = if md_lex_yaml_has(line, at, "+") || md_lex_yaml_has(line, at, "-") { at + 1 } else { at }
+    for word in [".inf", ".nan"] {
+        let end = start + word.len()
+        if md_lex_yaml_has(line, start, word) && !md_lex_yaml_word(line, end) { return end }
+    }
+    let hex = md_lex_yaml_has(line, start, "0x")
+    if hex || md_lex_yaml_has(line, start, "0o") {
+        let end = start + 2
+        while end < line.len() {
+            let ch = line.byte(end)
+            if hex {
+                if !md_lex_yaml_digit(line, end) && !(ch >= 'a' && ch <= 'f') { break }
+            } else if ch < '0' || ch > '7' { break }
+            end = md_lex_yaml_step(line, end)
+        }
+        if end > start + 2 && !md_lex_yaml_word(line, end) { return end }
+    }
+    let int_end = md_lex_yaml_digits(line, start, line.len())
+    let end = int_end
+    if md_lex_yaml_has(line, end, ".") { end = md_lex_yaml_digits(line, end + 1, line.len()) }
+    if end == start || (end == start + 1 && int_end == start) { return at }
+    if md_lex_yaml_has(line, end, "e") {
+        let sign = end + 1
+        let digits = if md_lex_yaml_has(line, sign, "+") || md_lex_yaml_has(line, sign, "-") { sign + 1 } else { sign }
+        let exponent = md_lex_yaml_digits(line, digits, line.len())
+        if exponent != digits && !md_lex_yaml_word(line, exponent) { return exponent }
+    }
+    // The trailing word boundary can require backing up over a bare dot.
+    if md_lex_yaml_word(line, line.char_start_before(end)) != md_lex_yaml_word(line, end) { return end }
+    if int_end > start && md_lex_yaml_has(line, int_end, ".") { return int_end }
+    at
+}
+
+pub fn md_lex_yaml_quote(line: str, at: u64, quote: u8) -> u64 {
+    let end = at + 1
+    let fallback = at
+    while end < line.len() {
+        if line.byte(end) == quote { return end + 1 }
+        if line.byte(end) == '\\' && end + 1 < line.len() {
+            end += 1
+            if line.byte(end) == quote { fallback = end + 1 }
+        }
+        end = md_lex_yaml_step(line, end)
+    }
+    fallback
+}
+
+pub fn md_lex_yaml_key(line: str, at: u64, mut checked: u64) -> u64 {
+    if at < checked { return line.len() }
+    let end = at
+    while end < line.len() {
+        let ch = line.byte(end)
+        if ch == '"' || ch == '{' || ch == '#' || md_lex_yaml_has(line, end, "//") { break }
+        if md_lex_yaml_has(line, end, ": ") { return end }
+        end = md_lex_yaml_step(line, end)
+    }
+    checked = end
+    line.len()
+}
+
+pub fn md_lex_yaml_emit(mut spans: Vec<InfoSpan>, line: str, start: u64, end: u64, role: str) {
+    if end > start { spans.push(InfoSpan { text: line[start..end].clone(), role: role.clone() }) }
+}
+
+/// Monokai roles for one sanitized physical line, matching Chroma's loose
+/// lexer rather than interpreting YAML syntax or carrying multiline state.
+pub fn md_lex_yaml(line: str) -> Vec<InfoSpan> {
+    let spans: Vec<InfoSpan> = []
+    let at: u64 = 0
+    let key_checked: u64 = 0
+    let last_quote_key = line.rfind("\": ") catch { NotFound => 0 }
+    let run: u64 = 0
+    let last = ""
+    let last_role = "white"
+    while at < line.len() {
+        let ch = line.byte(at)
+        let end = md_lex_yaml_step(line, at)
+        let token = "text"
+        let role = "white"
+        if md_lex_yaml_space(line, at) {
+            token = "space"
+            while md_lex_yaml_space(line, end) { end = md_lex_yaml_step(line, end) }
+        } else if at == 0 && (md_lex_yaml_has(line, at, "---") || md_lex_yaml_has(line, at, "...")) {
+            token = "namespace"
+            end = 3
+        } else if ch == '#' || md_lex_yaml_has(line, at, "//") {
+            token = "comment"
+            role = "gray"
+            end = line.len()
+        } else {
+            let list = if ch == '?' { end } else { at }
+            while md_lex_yaml_space(line, list) { list = md_lex_yaml_step(line, list) }
+            let tag = if md_lex_yaml_has(line, at, "!!") { at + 2 } else if ch == '&' || ch == '*' { end } else { line.len() }
+            if md_lex_yaml_has(line, list, "- ") {
+                end = list + 2
+            } else if tag < line.len() && !md_lex_yaml_space(line, tag) {
+                token = "directive"
+                role = "gray"
+                end = tag
+                while end < line.len() && !md_lex_yaml_space(line, end) { end = md_lex_yaml_step(line, end) }
+            } else if at == 0 && md_lex_yaml_has(line, at, "%include") && md_lex_yaml_space(line, 8) &&
+                md_lex_yaml_step(line, 8) < line.len() {
+                token = "directive"
+                role = "gray"
+                end = line.len()
+            } else {
+                let quoted_key = at
+                if ch == '"' && end < last_quote_key && line.byte(end) != '"' && line.byte(end) != '#' {
+                    quoted_key = last_quote_key + 3
+                }
+                let key = md_lex_yaml_key(line, at, mut key_checked)
+                if quoted_key > at {
+                    token = "key"
+                    role = "pink"
+                    end = quoted_key
+                } else if key > at && key < line.len() {
+                    token = "key"
+                    role = "pink"
+                    end = key
+                } else {
+                    let keyword = at
+                    for word in ["false", "False", "FALSE", "true", "True", "TRUE", "null", "Off", "off", "yes", "Yes", "YES", "OFF",
+                        "On", "ON", "no", "No", "on", "NO", "n", "N", "Y", "y"] {
+                        if md_lex_yaml_has(line, at, word) && !md_lex_yaml_word(line, at + word.len()) { keyword = at + word.len() }
+                    }
+                    let quote = if ch == '"' || ch == '\'' { md_lex_yaml_quote(line, at, ch) } else { at }
+                    let date = if md_lex_yaml_digit(line, at) { md_lex_yaml_date(line, at) } else { at }
+                    let number = if date == at { md_lex_yaml_number(line, at) } else { at }
+                    if keyword > at {
+                        token = "constant"
+                        role = "blue"
+                        end = keyword
+                    } else if quote > at {
+                        token = if ch == '"' { "double" } else { "single" }
+                        role = "yellow"
+                        end = quote
+                    } else if date > at {
+                        token = "date"
+                        role = "yellow"
+                        end = date
+                    } else if number > at {
+                        token = "number"
+                        role = "purple"
+                        end = number
+                    } else if ch == '?' || ch == ':' || ch == ',' || ch == '[' || ch == ']' {
+                        token = "punctuation"
+                    } else if ch != '{' && ch != '}' && ch != '!' && ch != '-' && ch != '*' && ch != '&' && ch != '@' {
+                        token = "literal"
+                        role = "purple"
+                        let hash = line.len()
+                        let slash = line.len()
+                        // Greedy scalar text leaves just one space before the
+                        // last comment marker, preferring the hash rule.
+                        for i in end..line.len() {
+                            if md_lex_yaml_has(line, i, " #") { hash = i }
+                            if md_lex_yaml_has(line, i, " //") { slash = i }
+                        }
+                        end = if hash < line.len() { hash } else { slash }
+                    }
+                }
+            }
+        }
+        if last != token {
+            md_lex_yaml_emit(mut spans, line, run, at, last_role)
+            run = at
+            last = move token
+            last_role = move role
+        }
+        at = end
+    }
+    md_lex_yaml_emit(mut spans, line, run, at, last_role)
+    spans
+}
+
+test "markdown yaml matches Chroma mapping keys, escaped strings and comments" {
+    let spans = md_lex_yaml("  - clé: \"hé\\\"llo\" # fin")
+    assert spans.len() == 8
+    assert spans[0].text == "  " && spans[0].role == "white"
+    assert spans[1].text == "- " && spans[1].role == "white"
+    assert spans[2].text == "clé" && spans[2].role == "pink"
+    assert spans[3].text == ":" && spans[3].role == "white"
+    assert spans[5].text == "\"hé\\\"llo\"" && spans[5].role == "yellow"
+    assert spans[7].text == "# fin" && spans[7].role == "gray"
+    let quoted = md_lex_yaml("\"clé\": true")
+    assert quoted[0].text == "\"clé\": " && quoted[0].role == "pink"
+    assert quoted[1].role == "blue"
+    let bare = md_lex_yaml("key:")
+    assert bare.len() == 1 && bare[0].role == "purple"
+}
+
+test "markdown yaml matches Chroma scalar roles" {
+    let flow = md_lex_yaml("[1, -2, 0x0f, 2.5e-2, FALSE]")
+    assert flow[1].text == "1" && flow[1].role == "purple"
+    assert flow[4].text == "-" && flow[4].role == "white"
+    assert flow[5].text == "2" && flow[5].role == "purple"
+    assert flow[8].text == "0x0f" && flow[8].role == "purple"
+    assert flow[11].text == "2.5e-2" && flow[11].role == "purple"
+    assert flow[14].text == "FALSE" && flow[14].role == "blue"
+    let date = md_lex_yaml("2009-06-15T13:45:30.1Z # time")
+    assert date[0].text == "2009-06-15T13:45:30.1Z" && date[0].role == "yellow"
+    let comment = md_lex_yaml("word  # first # last")
+    assert comment[0].text == "word  # first" && comment[0].role == "purple"
+    assert comment[2].text == "# last" && comment[2].role == "gray"
+    let tag = md_lex_yaml("!!bool true")
+    assert tag[0].role == "gray" && tag[2].role == "blue"
+}
+
+test "markdown yaml preserves unfinished, non-ASCII and empty lines byte for byte" {
+    for line in ["", "---", "%-", "  -.inf", "[{!&*", "x: |-", "- café: \"unfinished 🌊", "日: ١٢٣", "x: &a  // note",
+        "a: [普通, true]", "\t\t", "👩‍💻"] {
+        let roundtrip = ""
+        for span in md_lex_yaml(line) {
+            assert !span.text.is_empty()
+            roundtrip.push(span.text)
+        }
+        assert roundtrip == line
+    }
+}
+
+test "markdown yaml respects word boundaries next to Unicode" {
+    let combining = md_lex_yaml("trué")
+    assert combining.len() == 1 && combining[0].role == "purple"
+    let superscript = md_lex_yaml("true²")
+    assert superscript.len() == 2 && superscript[0].role == "blue"
+    let date = md_lex_yaml("١٢٣٤-٠١-٢٥")
+    assert date.len() == 1 && date[0].role == "yellow"
+}

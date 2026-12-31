@@ -1,0 +1,188 @@
+namespace harness
+
+priv const SKILL_RUN_PRELOAD_LIMIT: u64 = 131072
+priv const SKILL_RUN_SELECTION_LIMIT: u64 = 8192
+priv const SKILL_RUN_NAME_LIMIT: u64 = 32
+
+priv struct SkillRunSettings {
+    enabled: bool = true,
+    auto_invoke: bool = true,
+    project: bool = false,
+    never_auto: Vec<str> = [],
+}
+
+priv struct SkillRunSelection {
+    off: bool = false,
+    discover: bool = false,
+    names: Vec<str> = [],
+}
+
+priv fn skill_run_read_settings(wire: str) -> Result<SkillRunSettings,str> fails { std.json.Bad } {
+    let invalid = "invalid skills configuration: expected a map with boolean settings and string lists"
+    let root = std.json.Cursor.new(wire)
+    let .Some(cfg) = root.opt_field("skills")? else { return .Ok(SkillRunSettings {}) }
+    if cfg.kind()? == .Null { return .Ok(SkillRunSettings {}) }
+    if cfg.kind()? != .Object { return .Err(invalid) }
+    if cfg.bool_or("allow_project_script_tools", false)? || cfg.bool_or("allow_project_code_modules", false)? {
+        return .Err("project skill scripts and code modules are not supported; disable them in skills configuration")
+    }
+    if cfg.bool_or("include_ecosystem_paths", false)? {
+        return .Err("ecosystem skill discovery is not supported; disable skills.include_ecosystem_paths")
+    }
+    if (cfg.opt_field("always_enabled")?) is .Some(allow) && allow.kind()? != .Null {
+        if allow.kind()? != .Array { return .Err(invalid) }
+        let entries = allow.clone()
+        // Go pins metadata when truncating its prompt catalog. Blood uses
+        // on-demand search instead: these names never preload or grant access.
+        while (entries.next_elem()?) is .Some(name) {
+            if name.kind()? != .Str { return .Err(invalid) }
+        }
+    }
+    let never_auto: Vec<str> = []
+    if (cfg.opt_field("never_auto")?) is .Some(names) && names.kind()? != .Null {
+        if names.kind()? != .Array { return .Err(invalid) }
+        let entries = names.clone()
+        while (entries.next_elem()?) is .Some(name) { never_auto.push(name.as_str()?) }
+    }
+    .Ok(SkillRunSettings {
+        enabled: cfg.bool_or("enabled", true)?,
+        auto_invoke: cfg.bool_or("auto_invoke", true)?,
+        project: cfg.bool_or("include_project_skills", false)?,
+        never_auto: move never_auto,
+    })
+}
+
+priv fn skill_run_selection(raw: str) -> Result<SkillRunSelection,str> {
+    if raw.len() > SKILL_RUN_SELECTION_LIMIT { return .Err("skill selection is too long") }
+    let text = std.text.trim(raw)
+    if text == "none" { return .Ok(SkillRunSelection { off: true }) }
+    if text == "all" || text == "*" { return .Ok(SkillRunSelection { discover: true }) }
+    let out = SkillRunSelection {}
+    for item in text.split(",") {
+        let name = std.text.trim(item)
+        if name.is_empty() { continue }
+        if name == "+" {
+            out.discover = true
+            continue
+        }
+        if !skill_name_valid(name) { return .Err("invalid skill selector; use a skill name or none, all, *, or +") }
+        let seen = false
+        for prior in out.names {
+            if prior == name { seen = true; break }
+        }
+        if seen { continue }
+        if out.names.len() == SKILL_RUN_NAME_LIMIT { return .Err("too many skills requested for preload") }
+        out.names.push(name.clone())
+    }
+    .Ok(move out)
+}
+
+priv fn skill_run_preload(items: [SkillDoc], names: [str]) -> Result<str,str> {
+    if names.is_empty() { return .Ok("") }
+    let out = "<preloaded_skills>\nThe following skill instructions are already loaded. Avoid redundant activation; explicit reloads are allowed.\n\n"
+    let end = "\n</preloaded_skills>"
+    for i in 0..names.len() {
+        let doc = skill_find(items, names[i])?
+        let block = skill_activation(doc, "", true)?
+        let separator = if i == 0 { "" } else { "\n\n" }
+        if out.len() + block.len() + end.len() + separator.len() > SKILL_RUN_PRELOAD_LIMIT {
+            return .Err("preloaded skill instructions exceed the size limit; select fewer skills")
+        }
+        out.push(separator)
+        out.push(block)
+    }
+    out.push(end)
+    .Ok(move out)
+}
+
+pub fn skill_setup(cfg: CliConfig, cli: Option<str>, profile: str, for_chat: bool = false) -> Result<SkillRun,str> needs { ProfileNative, std.sys.Env } {
+    let settings = (skill_run_read_settings(cfg.profiles.settings_json) catch {
+        std.json.Bad { .. } => .Err("invalid skills configuration: expected a map with boolean settings and string lists"),
+    })?
+    let explicit = cli ?? ""
+    let from_cli = !explicit.is_empty()
+    let from_profile = !from_cli && !profile.is_empty()
+    let profile_selection = skill_run_selection(profile)?
+    if profile_selection.discover {
+        return .Err("agent profiles cannot enable skill discovery; use --skills explicitly")
+    }
+    let selection = if from_cli { skill_run_selection(explicit)? } else { profile_selection }
+    let cli_enables = from_cli && (selection.discover || !selection.names.is_empty())
+    if selection.off || (!settings.enabled && !cli_enables) { return .Ok(SkillRun {}) }
+    let discover = from_cli && selection.discover && settings.auto_invoke
+
+    // Runtime discovery is explicit. A plain ask neither scans the registry
+    // nor adds skill text; chat still needs a catalog for typed commands.
+    let needs_catalog = selection.discover || !selection.names.is_empty()
+    if !for_chat && !needs_catalog { return .Ok(SkillRun { enabled: true }) }
+    let user_only = (from_profile && !for_chat) || !settings.project
+    let catalog = match skill_catalog(cfg, user_only) {
+        .Ok(items) => move items,
+        .Err(message) => {
+            // Only the typed chat commands need this optional catalog. Keep the
+            // error, not a partial catalog, and report it when the user asks.
+            if !needs_catalog { return .Ok(SkillRun { enabled: true, catalog_error: message }) }
+            return .Err(message)
+        },
+    }
+    let preload = if from_profile && !user_only && !selection.names.is_empty() {
+        // A profile can reference only user-installed bundles, independently
+        // of project entries admitted for explicitly typed chat commands.
+        let users = skill_catalog(cfg, true)?
+        skill_run_preload(users.view_of(), selection.names.view_of())?
+    } else {
+        skill_run_preload(catalog.view_of(), selection.names.view_of())?
+    }
+    if !for_chat && !discover { return .Ok(SkillRun { enabled: true, preload: move preload }) }
+    for i in 0..catalog.len() {
+        // Strip only model visibility; never gate a typed user invocation on
+        // the discovery policy. A noninteractive ask needs no retained bodies.
+        if !for_chat { catalog[i].body = "" }
+        if !settings.auto_invoke || !catalog[i].unsupported.is_empty() {
+            catalog[i].model_invocable = false
+        } else {
+            for name in settings.never_auto {
+                if catalog[i].name == name { catalog[i].model_invocable = false; break }
+            }
+        }
+    }
+    .Ok(SkillRun { enabled: true, discover, catalog: move catalog, preload: move preload })
+}
+
+test "skill selectors preserve named order and deduplicate" {
+    let pick = skill_run_selection(" two, two,+, , one ").value()?
+    assert pick.discover && !pick.off
+    assert pick.names.len() == 2 && pick.names[0] == "two" && pick.names[1] == "one"
+    for mode in ["all", "*", "+"] {
+        let discovery = skill_run_selection(mode).value()?
+        assert discovery.discover && discovery.names.is_empty()
+    }
+    assert skill_run_selection(" none ").value()?.off
+    assert skill_run_selection("../bad").is_err()
+}
+
+test "skill preload wraps selected instructions in order and bounds their aggregate" {
+    let docs: Vec<SkillDoc> = [
+        SkillDoc { name: "one", body: r"$ARGUMENTS[0] one", user_invocable: false },
+        SkillDoc { name: "two", body: "fixture two", model_invocable: false },
+    ]
+    let xml = skill_run_preload(docs.view_of(), ["two", "one"]).value()?
+    assert xml.starts_with("<preloaded_skills>\n") && xml.ends_with("\n</preloaded_skills>")
+    assert xml.contains("fixture two\n\n# Skill: one") && xml.contains(r"$ARGUMENTS[0] one")
+    let text = std.text.repeat("x", 50000)
+    let large: Vec<SkillDoc> = [SkillDoc { name: "one", body: text.clone() },
+        SkillDoc { name: "two", body: text.clone() }, SkillDoc { name: "three", body: text.clone() }]
+    assert skill_run_preload(large.view_of(), ["one", "two"]).is_ok()
+    assert skill_run_preload(large.view_of(), ["one", "two", "three"]).is_err()
+}
+
+test "skill config reads invocation vetoes and rejects capability opt-ins" {
+    let cfg = skill_run_read_settings(r#"{"skills":{"enabled":false,"auto_invoke":false,"never_auto":["manual"]}}"#)?.value()?
+    assert !cfg.enabled && !cfg.auto_invoke && !cfg.project
+    assert cfg.never_auto.len() == 1 && cfg.never_auto[0] == "manual"
+    assert skill_run_read_settings(r#"{"skills":{"always_enabled":["manual"]}}"#)?.is_ok()
+    for wire in [r#"{"skills":{"allow_project_script_tools":true}}"#, r#"{"skills":{"allow_project_code_modules":true}}"#,
+        r#"{"skills":{"include_ecosystem_paths":true}}"#, r#"{"skills":{"always_enabled":"manual"}}"#, r#"{"skills":{"always_enabled":[1]}}"#] {
+        assert skill_run_read_settings(wire)?.is_err()
+    }
+}

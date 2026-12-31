@@ -1,0 +1,165 @@
+namespace harness
+
+// Literal text hard-wraps at grapheme boundaries without dropping
+// spaces at the wrap point. Expand tabs so all rows have stable cell widths.
+priv fn transcript_literal(text: str, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let clean = ask_clean(text)
+    if clean.is_empty() { return rows }
+    for source in clean.split("\n") {
+        let line = md_edge_expand_tabs(source, 0)
+        let start = 0u64
+        let at = 0u64
+        let used = 0u64
+        while at < line.len() {
+            let cluster = std.text.cluster_at(line, at)
+            if cluster.width > cols - used && at > start {
+                rows.push(line[start..at].clone())
+                start = at
+                used = 0
+            }
+            if cluster.width > cols {
+                rows.push("�")
+                start = cluster.end
+            } else {
+                used += cluster.width
+            }
+            at = cluster.end
+        }
+        if start < line.len() || line.is_empty() { rows.push(line[start..].clone()) }
+    }
+    rows
+}
+
+priv fn transcript_append(mut rows: Vec<str>, msg: ChatMsg, turn: u64, cols: u64, color: bool, raw: bool, expanded: bool) needs { MdParser } {
+    let role = match msg.role {
+        "user" => "User",
+        "assistant" => "Assistant",
+        "system" => "System",
+        "tool" => "Tool",
+        "code" => "Local result",
+        "error" => "Error",
+        _ => ask_status_single_line(msg.role),
+    }
+    let label = if turn == 0 { role.clone() } else { "Turn $turn · $role" }
+    let author = ask_status_single_line(msg.author).trim()
+    if !author.is_empty() { label.push(" · $author") }
+    let failed = msg.failed || msg.role == "error"
+    if failed { label.push(" · Failed") }
+    if !rows.is_empty() { rows.push("") }
+    let heading = info_lines([InfoSpan { text: move label, role: if failed { "error" } else { "heading" } }], cols, "", "", color)
+    rows.append_move(move heading)
+
+    if expanded {
+        let model = ask_status_single_line(msg.model).trim()
+        let meta = ""
+        if !model.is_empty() { meta.push("Model: $model") }
+        if msg.input != 0 || msg.output != 0 {
+            if !meta.is_empty() { meta.push(" · ") }
+            meta.push("Tokens: ${msg.input} in / ${msg.output} out")
+        }
+        if msg.elapsed != 0 {
+            if !meta.is_empty() { meta.push(" · ") }
+            meta.push("Elapsed: ${msg.elapsed / 1000000} ms")
+        }
+        if !meta.is_empty() {
+            let details = info_lines([InfoSpan { text: move meta, role: "muted" }], cols, "", "", color)
+            rows.append_move(move details)
+        }
+        if !msg.reasoning.is_empty() {
+            let label = info_lines([InfoSpan { text: "Reasoning", role: "muted" }], cols, "", "", color)
+            rows.append_move(move label)
+            let reasoning = if raw { transcript_literal(msg.reasoning, cols) } else { chat_history_markdown(msg.reasoning, cols, color, true) }
+            rows.append_move(move reasoning)
+        }
+        if msg.role == "assistant" && !msg.trace.is_empty() {
+            let trace = transcript_literal(msg.trace, cols)
+            if !trace.is_empty() {
+                let label = info_lines([InfoSpan { text: "Tool trace", role: "muted" }], cols, "", "", color)
+                rows.append_move(move label)
+                rows.append_move(move trace)
+            }
+        }
+    }
+    let body = if raw || msg.role == "code" { transcript_literal(msg.text, cols) }
+        else if failed || msg.role == "user" || msg.role == "assistant" { chat_history_message(msg, cols, color, false) }
+        else { chat_history_markdown(msg.text, cols, color) }
+    rows.append_move(move body)
+}
+
+priv fn transcript_rows(s: ChatState, cols: u64) -> Vec<str> needs { MdParser } {
+    let rows: Vec<str> = []
+    if cols == 0 { return rows }
+    let turn = 0u64
+    let color = s.color && !s.raw_text
+    for msg in s.history {
+        if msg.role == "user" { turn += 1 }
+        // Local code results are standalone, not part of a prompted turn.
+        transcript_append(mut rows, msg, if msg.role == "code" { 0 } else { turn }, cols, color, s.raw_text, s.expanded)
+    }
+    if s.busy && !s.partial.is_empty() {
+        let pending = ChatMsg { role: "assistant", text: s.partial.clone(), model: s.model.clone() }
+        transcript_append(mut rows, pending, turn, cols, color, s.raw_text, s.expanded)
+    }
+    rows
+}
+
+test "transcript preserves turn order and exposes details only when expanded" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, history: [
+            ChatMsg { role: "user", author: "Avery", text: "question" },
+            ChatMsg { role: "assistant", text: "**answer**", reasoning: "*thought*", model: "fixture-model", input: 12, output: 5, elapsed: 150000000 },
+            ChatMsg { role: "user", text: "retry", failed: true },
+            ChatMsg { role: "assistant", text: "HTTP 500", failed: true },
+        ] }
+        let normal = std.text.join(transcript_rows(s, 80), "\n")
+        assert normal.contains("Turn 1 · User · Avery") && normal.contains("\nanswer\n") && !normal.contains("**answer**")
+        assert normal.contains("Turn 2 · Assistant · Failed") && normal.contains("HTTP 500")
+        assert !normal.contains("fixture-model") && !normal.contains("thought")
+        s.expanded = true
+        let expanded = std.text.join(transcript_rows(s, 80), "\n")
+        assert expanded.contains("fixture-model") && expanded.contains("12 in / 5 out") && expanded.contains("150 ms")
+        assert expanded.contains("\nthought\n")
+        s.raw_text = true
+        let raw = std.text.join(transcript_rows(s, 80), "\n")
+        assert raw.contains("**answer**") && raw.contains("*thought*")
+    }
+}
+
+test "raw transcript is escape-free and preserves whitespace across wrapping" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", raw_text: true, history: [
+            ChatMsg { role: "assistant", text: "  a  界b\x1b]52;c;hidden\u{7}\r\n\n\t**x**" },
+        ] }
+        let rows = transcript_rows(s, 5)
+        assert std.text.join(rows, "\n").contains("  a  \n界b\n\n")
+        for row in rows {
+            assert ask_clean(row) == row && !row.contains("hidden") && !row.contains("\t") && !row.contains("\n")
+            assert std.text.str_width(row) <= 5
+        }
+    }
+}
+
+test "transcript keeps local results standalone and shows assistant tool traces only when expanded" {
+    provide { MdParser } {
+        let s = ChatState { model: "fixture", color: false, busy: true, partial: "pending", history: [
+            ChatMsg { role: "code", text: "**local**\x1b]52;c;hidden-local\u{7}", trace: "ignored-trace" },
+            ChatMsg { role: "user", text: "first" },
+            ChatMsg { role: "assistant", text: "answer", trace: "**tool call**\x1b[2J\r\n\tresult" },
+            ChatMsg { role: "code", text: "Error: local failure", failed: true },
+            ChatMsg { role: "user", text: "second" },
+        ] }
+        let normal = std.text.join(transcript_rows(s, 80), "\n")
+        assert normal.starts_with("Local result\n**local**\n\nTurn 1 · User")
+        assert normal.contains("\nLocal result · Failed\nError: local failure\n\nTurn 2 · User")
+        assert normal.ends_with("Turn 2 · Assistant\npending")
+        assert !normal.contains("Tool trace") && !normal.contains("tool call") && !normal.contains("hidden-local")
+        s.expanded = true
+        let expanded = std.text.join(transcript_rows(s, 80), "\n")
+        assert expanded.contains("Turn 1 · Assistant\nTool trace\n**tool call**\n")
+        assert !expanded.contains("ignored-trace") && !expanded.contains("\x1b") && !expanded.contains("\r") && !expanded.contains("\t")
+        s.raw_text = true
+        let raw = std.text.join(transcript_rows(s, 80), "\n")
+        assert raw.contains("Tool trace\n**tool call**\n") && ask_clean(raw) == raw
+    }
+}

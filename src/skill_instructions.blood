@@ -1,0 +1,161 @@
+namespace harness
+
+priv const SKILL_ARGUMENT_MARKER: str = r"$ARGUMENTS"
+priv const SKILL_ARGUMENT_LIMIT: u64 = 64 * 1024
+priv const SKILL_ACTIVATION_LIMIT: u64 = 128 * 1024
+priv const SKILL_ACTIVATION_SIZE_ERROR: str = "skill instructions exceed the activation size limit"
+
+// Match Go's invocation lexer, not a shell: only ASCII space, tab, CR and LF
+// delimit, and backslash is literal inside single quotes.
+priv fn skill_parse_arguments(raw: str) -> Result<Vec<str>, str> {
+    let args: Vec<str> = []
+    let current = ""
+    let quote: u8 = 0
+    let escaped = false
+    let started = false
+    for (_, ch) in raw.char_indices() {
+        if escaped {
+            current.push_char(ch)
+            escaped = false
+        } else if quote != 0 {
+            if ch == quote { quote = 0 }
+            else if quote == 34 && ch == 92 { escaped = true }
+            else { current.push_char(ch) }
+        } else if ch == 34 || ch == 39 {
+            quote = if ch == 34 { 34 } else { 39 }
+            started = true
+        } else if ch == 92 {
+            escaped = true
+            started = true
+        } else if ch == 32 || ch == 9 || ch == 13 || ch == 10 {
+            if started {
+                args.push(current.clone())
+                current = ""
+                started = false
+            }
+        } else {
+            current.push_char(ch)
+            started = true
+        }
+    }
+    if escaped { return .Err("unterminated escaped argument") }
+    if quote != 0 { return .Err("unterminated quoted argument") }
+    if started { args.push(current) }
+    .Ok(args)
+}
+
+// The optional bracket suffix matches only a complete sequence of digits.
+// Saturating at count keeps even arbitrarily long indices safe and preserves
+// the distinction between an out-of-range index and a malformed suffix.
+priv fn skill_argument_index(body: str, start: u64, count: u64) -> (u64, Option<u64>) {
+    if start >= body.len() || body.byte(start) != '[' { return (start, .None) }
+    let at = start + 1
+    let index: u64 = 0
+    while at < body.len() {
+        let ch = body.byte(at)
+        if ch < '0' || ch > '9' { break }
+        if index < count {
+            index = std.num.min(count, index * 10 + (ch - '0').to_u64())
+        }
+        at += 1
+    }
+    if at == start + 1 || at == body.len() || body.byte(at) != ']' { return (start, .None) }
+    (at + 1, .Some(index))
+}
+
+priv fn skill_activation_append(mut out: str, piece: str) -> bool {
+    if piece.len() > SKILL_ACTIVATION_LIMIT - out.len() { return false }
+    out.push(piece)
+    true
+}
+
+priv fn skill_append_invocation(mut out: str, body: str, raw: str) -> Result<bool, str> {
+    if raw.len() > SKILL_ARGUMENT_LIMIT { return .Err("skill invocation arguments exceed the size limit") }
+    let args = skill_parse_arguments(raw)?
+    let at: u64 = 0
+    while true {
+        let marker = body.find_from(SKILL_ARGUMENT_MARKER, at) ?? body.len()
+        if !skill_activation_append(mut out, body[at..marker]) { return .Err(SKILL_ACTIVATION_SIZE_ERROR) }
+        if marker == body.len() { break }
+        let (end, index) = skill_argument_index(body, marker + SKILL_ARGUMENT_MARKER.len(), args.len())
+        if index is .Some(slot) {
+            if slot < args.len() && !skill_activation_append(mut out, args[slot]) {
+                return .Err(SKILL_ACTIVATION_SIZE_ERROR)
+            }
+        } else if !skill_activation_append(mut out, raw) {
+            return .Err(SKILL_ACTIVATION_SIZE_ERROR)
+        }
+        at = end
+    }
+    if at == 0 && chat_has_visible_text(raw) {
+        if !skill_activation_append(mut out, "\n\n---\n\n## Invocation arguments\n\n") ||
+            !skill_activation_append(mut out, raw) { return .Err(SKILL_ACTIVATION_SIZE_ERROR) }
+    }
+    .Ok(true)
+}
+
+/// Render an instruction-only activation. The caller owns any aggregate
+/// preload block or per-turn overlay; this function changes no session state.
+pub fn skill_activation(doc: SkillDoc, raw: str, preload: bool) -> Result<str, str> {
+    if !doc.unsupported.is_empty() {
+        return .Err("skill cannot be activated; check its manifest for unsupported requirements")
+    }
+    if !preload && !doc.user_invocable {
+        return .Err("user activation is not permitted: user-invocable is false")
+    }
+    if doc.name.len() + doc.source.len() + doc.description.len() > SKILL_ARGUMENT_LIMIT ||
+        doc.body.len() > SKILL_ARGUMENT_LIMIT { return .Err(SKILL_ACTIVATION_SIZE_ERROR) }
+    // Source is the registry label, never a physical path or resource listing.
+    let out = "# Skill: ${doc.name}\n\n**Source:** ${doc.source}\n**Description:** ${doc.description}\n\n---\n\n"
+    if preload {
+        if !skill_activation_append(mut out, doc.body) { return .Err(SKILL_ACTIVATION_SIZE_ERROR) }
+    } else {
+        let _ = skill_append_invocation(mut out, doc.body, raw)?
+    }
+    .Ok(out)
+}
+
+test "skill invocation expands raw and indexed arguments exactly once" {
+    let doc = SkillDoc { name: "demo", source: "user", description: "Demo skill",
+        body: r"$ARGUMENTS[0]|$ARGUMENTS[01]|$ARGUMENTS[2]|$ARGUMENTS[3]|$ARGUMENTS[999999999999999999999]|$ARGUMENTS[x]|$ARGUMENTS" }
+    let raw = r#"'$ARGUMENTS[2]' "two words" escaped\ space """#
+    let .Ok(text) = skill_activation(doc, raw, false) else { assert false; return }
+    assert text.starts_with("# Skill: demo\n\n**Source:** user\n**Description:** Demo skill\n\n---\n\n")
+    // Malformed bracket syntax leaves the suffix literal after raw expansion.
+    let tail = r#"$ARGUMENTS[2]|two words|escaped space|||"#
+    assert text.ends_with("${tail}${raw}[x]|${raw}")
+}
+
+test "skill invocation validates quoting even without placeholders and appends literal arguments" {
+    let doc = SkillDoc { name: "demo", body: "instructions" }
+    assert skill_activation(doc, "unfinished\\", false).is_err()
+    assert skill_activation(doc, "'unfinished", false).is_err()
+    let raw = r#"  $(command) "$HOME" *.md "#
+    let .Ok(text) = skill_activation(doc, raw, false) else { assert false; return }
+    assert text.ends_with("instructions\n\n---\n\n## Invocation arguments\n\n${raw}")
+    let .Ok(blank) = skill_activation(doc, " \t\r\n\u{a0}", false) else { assert false; return }
+    assert blank.ends_with("---\n\ninstructions")
+}
+
+test "skill lexer concatenates quoted segments, preserves Unicode and distinguishes empty arguments" {
+    let raw = r#"é'\字'"\"" "" x\ y"#
+    let .Ok(args) = skill_parse_arguments(raw) else { assert false; return }
+    assert args.len() == 3
+    assert args[0] == "é\\字\"" && args[1] == "" && args[2] == "x y"
+}
+
+test "skill preload bypasses invocation bits and parsing but rejects unsupported requirements" {
+    let doc = SkillDoc { name: "demo", body: r"$ARGUMENTS $ARGUMENTS[0]", user_invocable: false, model_invocable: false }
+    assert skill_activation(doc, "", false).is_err()
+    let .Ok(text) = skill_activation(doc, "'unfinished", true) else { assert false; return }
+    assert text.ends_with(r"$ARGUMENTS $ARGUMENTS[0]")
+    let unsupported = SkillDoc { name: "forked", unsupported: "context: fork" }
+    assert skill_activation(unsupported, "", true).is_err()
+    assert skill_activation(unsupported, "", false).is_err()
+}
+
+test "skill activation rejects placeholder amplification" {
+    let doc = SkillDoc { name: "demo", body: std.text.repeat(SKILL_ARGUMENT_MARKER, 64) }
+    let raw = std.text.repeat("x", 4096)
+    assert skill_activation(doc, raw, false).is_err()
+}

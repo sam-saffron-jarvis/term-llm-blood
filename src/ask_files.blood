@@ -1,0 +1,146 @@
+namespace harness
+
+priv const ASK_FILES_LIMIT: u64 = 524288
+
+pub struct AskFileInputs {
+    pub text: Vec<B20InlineFile> = [],
+    pub images: Vec<AskPng> = [],
+    pub image_bytes: u64 = 0,
+}
+
+/// Load literal, regular UTF-8 files in argument order. The budget counts
+/// all source bytes read, including any lines subsequently discarded.
+pub fn ask_files(specs: [str]) -> Result<Vec<B20InlineFile>, str> needs { std.sys.Fs } {
+    let files: Vec<B20InlineFile> = []
+    let remaining = ASK_FILES_LIMIT
+    for spec in specs {
+        if spec.contains("\0") {
+            return .Err("invalid ask attachment path")
+        }
+        let range = ask_range(spec)?
+        let ranged = range.path != spec
+        let raw = ask_read_attachment(range.path, remaining)?
+        remaining -= raw.len()
+        files.push(ask_text_attachment(move raw, range, ranged)?)
+    }
+    .Ok(files)
+}
+
+/// Classify literal ask attachments from their bytes before decoding text or
+/// selecting lines. Text and images each retain their source argument order.
+pub fn ask_file_inputs(specs: [str], hard: u64) -> Result<AskFileInputs, str> needs { std.sys.Fs, ImageNative } {
+    let inputs = AskFileInputs {}
+    let remaining = ASK_FILES_LIMIT
+    for spec in specs {
+        if spec.contains("\0") {
+            return .Err("invalid ask attachment path")
+        }
+        let range = ask_range(spec)?
+        let ranged = range.path != spec
+        let raw = ask_read_attachment(range.path, remaining)?
+        remaining -= raw.len()
+        let png_limit = std.num.min(hard, ASK_PNG_LIMIT - inputs.image_bytes)
+        if (ask_png(raw.view_of(), png_limit)?) is .Some(image) {
+            if ranged {
+                return .Err("ask PNG attachments do not support line ranges")
+            }
+            inputs.image_bytes += image.size
+            inputs.images.push(move image)
+        } else {
+            inputs.text.push(ask_text_attachment(move raw, range, ranged)?)
+        }
+    }
+    .Ok(move inputs)
+}
+
+/// Match Go ask's formatAskFileRegion: normalize the first line and omit
+/// the upper bound for a selection through end of file.
+pub fn ask_attachment_label(range: AskRange) -> str {
+    let start = if range.start == 0 { 1 } else { range.start }
+    let prefix = "${range.path}:$start-"
+    if range.end == 0 { prefix } else { "$prefix${range.end}" }
+}
+
+priv fn ask_read_attachment(path: str, remaining: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    // Open nonblocking so special files such as FIFOs cannot hang before
+    // the bounded reader checks the descriptor's type.
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { .. } => return .Err("failed to open ask attachment file")
+    }
+    let result = ask_read_attachment_fd(fd, remaining)
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => return .Err("failed to close ask attachment file")
+    }
+    result
+}
+
+priv fn ask_read_attachment_fd(fd: std.os.Fd, remaining: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, remaining) catch {
+        std.sys.IoError { .. } => return .Err("cannot read ask attachment (expected regular files within the 512 KiB total limit)")
+    }
+    .Ok(move bytes)
+}
+
+priv fn ask_text_attachment(move raw: std.bytes.Bytes, range: AskRange, ranged: bool) -> Result<B20InlineFile, str> {
+    let text = raw.into_str() catch {
+        std.Malformed { .. } => return .Err("ask attachment file is not valid UTF-8")
+    }
+    if text.contains("\0") {
+        return .Err("ask attachment file contains a NUL byte")
+    }
+    if !ranged {
+        return .Ok(B20InlineFile { path: range.path.clone(), content: text })
+    }
+    let path = ask_attachment_label(range)
+    let content = ask_slice(text, range)?
+    .Ok(B20InlineFile { path: path, content: content })
+}
+
+test "ask files reads literal paths and formats Go range labels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("ask-files")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("café[?]*.txt")?
+        let clipboard = dir.join("clipboard")?
+        std.sys.write_text(path, "α\nβ\nγ\n")?
+        std.sys.write_text(clipboard, "literal clipboard name")?
+        let files = ask_files(["$path:-02", "${path}:002-0", clipboard.clone()]).ok().get()?
+        assert files.len() == 3
+        assert files[0].path == "$path:1-2" && files[0].content == "α\nβ"
+        assert files[1].path == "$path:2-" && files[1].content == "β\nγ\n"
+        assert files[2].path == clipboard && files[2].content == "literal clipboard name"
+    }
+}
+
+test "ask files rejects unavailable, nonregular, or nontext inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("ask-files-errors")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let invalid = dir.join("invalid")?
+        let binary = dir.join("nul")?
+        std.sys.Fs.write(invalid, [255u8])?
+        std.sys.write_text(binary, "x\0y")?
+        assert ask_files([invalid]).is_err()
+        assert ask_files([binary.clone()]).is_err()
+        assert ask_files([dir.path().clone()]).is_err()
+        assert ask_files([dir.join("missing")?]).is_err()
+        assert ask_files(["$binary\0suffix"]).is_err()
+    }
+}
+
+test "ask files bounds aggregate source bytes without truncation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("ask-files-limit")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("half")?
+        let empty = dir.join("empty")?
+        let large = dir.join("large")?
+        std.sys.write_text(path, std.text.repeat("é", ASK_FILES_LIMIT / 4))?
+        std.sys.write_text(empty, "")?
+        std.sys.write_text(large, "first\n${std.text.repeat("a", ASK_FILES_LIMIT)}")?
+        assert ask_files([path.clone(), path.clone(), empty]).is_ok()
+        assert ask_files(["$path:2-2", "$path:2-2", "$path:2-2"]).is_err()
+        assert ask_files([path.clone(), path.clone(), path]).is_err()
+        assert ask_files(["$large:1-1"]).is_err()
+    }
+}

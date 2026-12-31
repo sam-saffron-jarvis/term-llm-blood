@@ -1,0 +1,366 @@
+#define _GNU_SOURCE
+#include "lt.h"
+#include "g26.h"
+#include "code.h"
+#include "lt_catalog.inc"
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <termios.h>
+
+const char *lt_provider, *lt_config, *lt_base, *lt_proxy;
+char *lt_system, *lt_persona;
+static json_t *enabled;
+static bool child_read;
+static unsigned spawn_cap;
+
+// A second action requires a new decision, not a queued keystroke from the last one.
+uint64_t term_local_prompt(void) {
+    return tcflush(STDIN_FILENO, TCIFLUSH)==0 ? 1 : 0;
+}
+int lt_validate(json_t *,json_t *,const char **);
+int lt_validate_name(json_t *,const char **);
+char *lt_enrich(const char *,const char **);
+void lt_media_close(void);
+
+static const char *local_text(json_t *req,const char *key) {
+    json_t *value=json_object_get(req,key);
+    const char *s=json_string_value(value);
+    return s && strlen(s)==json_string_length(value) ? s : NULL;
+}
+#include "t52_host.inc"
+
+static bool agent_launch(const char *name) {
+    return name && (!strcmp(name,"spawn_agent") || !strcmp(name,"continue_agent"));
+}
+static bool s52_agent_tool(const char *name) {
+    return agent_launch(name) || !strcmp(name,"wait_agent") || !strcmp(name,"list_agents") || !strcmp(name,"cancel_agent");
+}
+static bool s52_agent_schema(const char *name,json_t *fn,json_t *schema) {
+    if(!agent_launch(name))return true;
+    bool spawn=!strcmp(name,"spawn_agent");
+    json_t *props=json_object_get(schema,"properties");
+    if(spawn) {
+        json_object_del(props,"cwd");
+        json_object_del(props,"model");
+        json_object_del(props,"notify_when_done");
+        if(json_object_set_new(json_object_get(props,"timeout"),"maximum",json_integer(LT_CHAT_AGENT_DEADLINE)))return false;
+    } else json_object_del(props,"force");
+    return !json_object_set_new(json_object_get(props,"wait"),"maximum",json_integer(LT_CHAT_AGENT_WAIT_LIMIT)) &&
+        !json_object_set_new(fn,"description",json_string(spawn ?
+            "With explicit terminal approval, start a tool-less child using this chat's pinned model." :
+            "With explicit terminal approval, resume a stopped tool-less child from this chat."));
+}
+
+static void local_reset(void) {
+    lt_agents_close(); lt_media_close(); lt_workspace_close();
+    free(lt_persona); lt_persona=NULL;
+    free(lt_system); lt_system=NULL;
+}
+uint64_t term_local_close(void) {
+    g26_close();local_reset();
+    json_decref(enabled); enabled=NULL;
+    t52_close();
+    child_read=false; spawn_cap=0;
+    free((void*)lt_provider); lt_provider=NULL;
+    free((void*)lt_config); lt_config=NULL;
+    free((void*)lt_base); lt_base=NULL;
+    free((void*)lt_proxy); lt_proxy=NULL;
+    return 0;
+}
+static bool mode_allows_tool(int mode,const char *name) {
+    return mode==0 || (mode==2 && !strcmp(name,"read_file"));
+}
+static char *start(json_t *req,int mode,const char **err) {
+    term_local_close();
+    const char *names=local_text(req,"names"), *provider=local_text(req,"provider"), *path=lt_str(req,"config");
+    const char *base=local_text(req,"base");
+    const char *proxy=base && !strncmp(base,"chatgpt:/",9) ? lt_img_root() : "";
+    json_t *opt_in=json_object_get(req,"child_read");
+    if(!names || !provider || !path || !base || !*base || !proxy || (opt_in && !json_is_boolean(opt_in))) return NULL;
+    json_t *cap=json_object_get(req,"spawn_cap");
+    if(cap && (mode!=0 || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO) || json_is_true(opt_in) ||
+        !json_is_integer(cap) || json_integer_value(cap)<1 || json_integer_value(cap)>LT_AGENT_SLOT_LIMIT ||
+        strncmp(provider,"chatgpt:",8) || !provider[8] || strncmp(base,"chatgpt:/",9) || !*proxy)) {
+        *err="Invalid chat delegation grant";
+        return NULL;
+    }
+    unsigned memory_allowed=0, memory_added=0;
+    if(!t52_open(json_object_get(req,"memory"),mode,opt_in,&memory_allowed)){
+        *err="Invalid memory tool grant";
+        term_local_close();
+        return NULL;
+    }
+    lt_provider=strdup(provider); lt_config=*path?realpath(path,NULL):strdup("");
+    lt_base=strdup(base); lt_proxy=strdup(proxy);
+    if(!lt_provider || !lt_config || !lt_base || !lt_proxy){
+        *err="cannot resolve local tool configuration";
+        term_local_close();
+        return NULL;
+    }
+    if(mode==2)lt_config_child_protect_init();
+    spawn_cap=cap ? (unsigned)json_integer_value(cap) : 0;
+    json_t *catalog=json_loads(lt_catalog_json,JSON_REJECT_DUPLICATES,NULL);
+    enabled=json_object();
+    json_t *defs=json_array();
+    char *copy=strdup(names), *save=NULL, *result=NULL;
+    if(!copy || !enabled || !defs || !json_is_array(catalog)) goto done;
+    for(char *n=strtok_r(copy,",",&save);n;n=strtok_r(NULL,",",&save)) {
+        if(!mode_allows_tool(mode,n)){*err="Tool is not enabled in child mode";goto done;}
+        unsigned memory_bit=t52_tool(n);
+        if(memory_bit){
+            if(!(memory_allowed & memory_bit) || (memory_added & memory_bit) || !t52_add(memory_bit,defs,enabled)){
+                *err="Invalid memory tool grant";goto done;
+            }
+            memory_added |= memory_bit;
+            continue;
+        }
+        if((memory_allowed || spawn_cap) && !t52_workspace_name(n) && !(spawn_cap && s52_agent_tool(n))){
+            *err="Invalid chat tool grant";goto done;
+        }
+        size_t i; json_t *entry;
+        json_array_foreach(catalog,i,entry) {
+            json_t *fn=json_object_get(entry,"function"); const char *name=lt_str(fn,"name");
+            if(!name || strcmp(name,n)) continue;
+            json_t *schema=json_object_get(fn,"parameters");
+            if(spawn_cap && !s52_agent_schema(n,fn,schema))goto done;
+            if(json_object_set(enabled,n,schema) || json_array_append(defs,entry))goto done;
+            break;
+        }
+        if(!json_object_get(enabled,n)){*err="missing local tool schema";goto done;}
+    }
+    if(memory_added!=memory_allowed){*err="Invalid memory tool grant";goto done;}
+    if(spawn_cap && !json_object_get(enabled,"spawn_agent")){*err="Invalid chat delegation grant";goto done;}
+    result=json_dumps(defs,JSON_COMPACT);
+    child_read=result && mode==0 && json_is_true(opt_in) &&
+        json_object_get(enabled,"spawn_agent") && json_object_get(enabled,"read_file");
+ done:
+    free(copy); json_decref(catalog); json_decref(defs);
+    if(!result) term_local_close();
+    return result;
+}
+
+// The authority to call a tool comes from the CLI, never a model-provided
+// field. The separate confirmed operation is issued only by the terminal UI.
+struct binding { const char *name; LtTool fn; bool confirm; };
+#define B(name,ask) {#name,lt_##name,ask}
+static const struct binding registry[]={
+    B(read_file,false),B(write_file,true),B(edit_file,true),B(unified_diff,true),
+    B(glob,false),B(grep,false),B(shell,true),B(ask_user,false),
+    B(view_image,false),B(show_media,false),B(inspect_media,false),B(image_generate,true),
+    B(manage_workspace,true),B(initiate_handover,true),B(run_agent_script,true),
+    {"spawn_agent",NULL,true},{"queue_agent",NULL,true},{"continue_agent",NULL,true},
+    {"list_agents",NULL,false},{"wait_agent",NULL,false},{"cancel_agent",NULL,false},
+    {"wait_for_jobs",NULL,false}
+};
+static char *invoke_checked(const char *op,json_t *req,int mode,const char **err,bool reviewed) {
+    json_t *identity=json_object_get(req,"name"), *args=json_object_get(req,"arguments");
+    if(lt_validate_name(identity,err))return NULL;
+    const char *name=json_string_value(identity);
+    json_t *schema=mode_allows_tool(mode,name)?json_object_get(enabled,name):NULL;
+    if(!schema){*err="Tool is not enabled";return NULL;}
+    if(t52_tool(name))return t52_invoke(op,name,schema,args,mode,reviewed,err);
+    for(size_t i=0;i<sizeof registry/sizeof registry[0];i++) {
+        const struct binding *b=registry+i;
+        if(strcmp(b->name,name)) continue;
+        if(lt_validate(schema,args,err))return NULL;
+        bool ordinary_launch=agent_launch(name);
+        if(spawn_cap && ordinary_launch && (reviewed || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))){
+            *err="Delegated agent denied: interactive approval required";return NULL;
+        }
+        if(!strcmp(op,"agent_name")) {
+            if(!spawn_cap || mode!=0 || !ordinary_launch){*err="No delegated agent launch";return NULL;}
+            return lt_agent_name(name,args,spawn_cap,err);
+        }
+        if(!strcmp(op,"agent_note")) {
+            if(mode!=0 || !ordinary_launch){*err="No child scope note for this tool";return NULL;}
+            // The manager takes its lock to inspect a retained continuation scope.
+            return lt_agent_note(name,args,child_read,spawn_cap,err);
+        }
+        bool confirm=b->confirm;
+        if(!strcmp(name,"manage_workspace") && lt_str(args,"action") && !strcmp(lt_str(args,"action"),"list"))confirm=false;
+        if(!strcmp(op,"check"))return strdup(confirm?"confirm":"ready");
+        if(confirm && !reviewed && (strcmp(op,"confirmed") || !isatty(0) || !isatty(2))){*err="Tool denied: interactive approval required";return NULL;}
+        if(strcmp(op,"confirmed") && strcmp(op,"call"))return NULL;
+        if(!b->fn)return lt_agents(name,args,ordinary_launch && child_read,spawn_cap,err);
+        char *result=b->fn(args,err);
+        // Mode 2 admits only read_file; report once, after actual dispatch.
+        if(mode==2)lt_child_progress(result?'R':'E');
+        return result;
+    }
+    *err="unknown local tool";return NULL;
+}
+// Code Mode exposes only these concrete builtin bindings, in discovery order.
+// Descriptions and validation schemas still come from the native registry.
+static const struct { const char *name; uint32_t bit; LtTool fn; } cm_read_tools[]={
+    {"glob",CM_READ_GLOB,lt_glob}, {"grep",CM_READ_GREP,lt_grep},
+    {"read_file",CM_READ_FILE,lt_read_file}
+};
+static json_t *cm_read_schema(uint32_t mask,const char *name) {
+    for(size_t j=0;j<sizeof cm_read_tools/sizeof cm_read_tools[0];j++) {
+        if(!(mask & cm_read_tools[j].bit) || strcmp(name,cm_read_tools[j].name))continue;
+        json_t *schema=json_object_get(enabled,name);
+        if(!json_is_object(schema))return NULL;
+        for(size_t i=0;i<sizeof registry/sizeof registry[0];i++) {
+            const struct binding *b=registry+i;
+            if(!strcmp(b->name,name))return b->fn==cm_read_tools[j].fn && !b->confirm ? schema : NULL;
+        }
+    }
+    return NULL;
+}
+json_t *cm_lt_describe(uint32_t mask) {
+    json_t *roster=json_array();
+    if(!roster || !enabled || !(mask & CM_READ_MASK) || lt_child_mode()!=0)return roster;
+    json_t *catalog=json_loads(lt_catalog_json,JSON_REJECT_DUPLICATES,NULL);
+    if(!json_is_array(catalog))goto fail;
+    for(size_t j=0;j<sizeof cm_read_tools/sizeof cm_read_tools[0];j++) {
+        const char *name=cm_read_tools[j].name;
+        json_t *schema=cm_read_schema(mask,name);
+        if(!schema)continue;
+        const char *description=NULL;
+        size_t i; json_t *entry;
+        json_array_foreach(catalog,i,entry) {
+            json_t *fn=json_object_get(entry,"function");
+            const char *candidate=lt_str(fn,"name");
+            if(candidate && !strcmp(candidate,name)){description=lt_str(fn,"description");break;}
+        }
+        if(!description)goto fail;
+        json_t *copy=json_deep_copy(schema);
+        if(!copy)goto fail;
+        json_t *definition=json_pack("{s:s,s:s,s:O}","name",name,"description",description,"inputSchema",copy);
+        json_decref(copy);
+        if(!definition || json_array_append_new(roster,definition))goto fail;
+    }
+    json_decref(catalog);
+    return roster;
+ fail:
+    json_decref(catalog);
+    json_decref(roster);
+    return NULL;
+}
+char *cm_lt_invoke(uint32_t mask,const char *name,json_t *args,const char **err) {
+    int mode=lt_child_mode();
+    json_t *schema=mode==0 && name ? cm_read_schema(mask,name) : NULL;
+    if(!schema){*err="unknown_tool";return NULL;}
+    // Distinguish malformed arguments from handler errors on the broker wire.
+    // invoke still validates and authorizes every call along the native path.
+    if(lt_validate(schema,args,NULL)){*err="invalid_arguments";return NULL;}
+    json_t *req=json_pack("{s:s,s:O}","name",name,"arguments",args);
+    if(!req){*err="tool_unavailable";return NULL;}
+    char *text=invoke_checked("call",req,mode,err,false);
+    json_decref(req);
+    return text;
+}
+static char *internal_request(const char *op,json_t *req,int mode,const char **err) {
+    if(mode==0 && !strncmp(op,"guard_",6)) {
+        if(!strcmp(op,"guard_take")) {
+            json_t *call=g26_take(req,err);
+            if (!call) return NULL;
+            char *result=invoke_checked("confirmed",call,mode,err,true);
+            json_decref(call);
+            if (!result) *err="Allowed tool failed: check the result before retrying";
+            return result;
+        }
+        if(!strcmp(op,"guard_start")) {
+            json_t *call=json_object_get(req,"call");
+            const char *name=lt_str(call,"name");
+            if(t52_tool(name)){*err="Guardian does not review memory tools";return NULL;}
+            if(spawn_cap && agent_launch(name)){*err="Guardian does not review delegated agent launches";return NULL;}
+            char *check=invoke_checked("check",call,mode,err,false);
+            bool ok=check && !strcmp(check,"confirm");free(check);
+            if(!ok)return NULL;
+        }
+        return g26_control(op,req,err);
+    }
+    if(!strcmp(op,"child_mode")) {
+        if(json_object_size(req))return NULL;
+        if(mode==2 && !lt_child_root_valid(4,getenv("TERM_LLM_CHILD_ROOT"))){
+            *err="Invalid child launch root";
+            return NULL;
+        }
+        return strdup(mode==0?"parent":mode==1?"none":mode==2?"read":"delegated");
+    }
+    if(!strcmp(op,"child_base")) {
+        const char *base=local_text(req,"base");
+        if(mode==0 || json_object_size(req)!=1 || !base)return NULL;
+        const char *pinned=lt_child_base(base);
+        if(!pinned){*err="Local child transport changed";return NULL;}
+        return strdup(pinned);
+    }
+    if(!strcmp(op,"child_ready")) {
+        if(mode==0 || json_object_size(req))return NULL;
+        bool readable=mode==2 && json_object_get(enabled,"read_file");
+        char *result=strdup("ok");
+        if(result && !lt_child_ready(readable)){
+            free(result);
+            *err="Cannot confirm local child startup";
+            return NULL;
+        }
+        return result;
+    }
+    if(!strcmp(op,"agent_idle")) {
+        if(mode!=0 || !spawn_cap || json_object_size(req))return NULL;
+        return strdup(lt_agents_idle()?"idle":"busy");
+    }
+    if(!strcmp(op,"agent_forget")) {
+        if(mode!=0 || json_object_size(req))return NULL;
+        lt_agent_forget();
+        return strdup("ok");
+    }
+    if(!strcmp(op,"legacy_agent")) {
+        if(mode==0){*err="Legacy child profiles require child mode";return NULL;}
+        const char *name=lt_str(req,"name");
+        if(json_object_size(req)!=1 || !name || strlen(name)!=json_string_length(json_object_get(req,"name")))return NULL;
+        return lt_profile(name,err);
+    }
+    if(!strcmp(op,"open"))return start(req,mode,err);
+    if(!strcmp(op,"turn")) {
+        const char *route=local_text(req,"provider");
+        const char *colon=route?strchr(route,':'):NULL;
+        const char *old=lt_provider?strchr(lt_provider,':'):NULL;
+        if(mode!=0 || json_object_size(req)!=1 || !colon || !old || !colon[1] ||
+           colon-route!=old-lt_provider || strncmp(route,lt_provider,colon-route))return NULL;
+        if(spawn_cap && strcmp(route,lt_provider)){*err="Delegated chat model is pinned";return NULL;}
+        char *selected=strdup(route);
+        if(!selected)return NULL;
+        free((void*)lt_provider); lt_provider=selected;
+        lt_media_close();
+        return strdup("ok");
+    }
+    return invoke_checked(op,req,mode,err,false);
+}
+static char *wire(const char *body,const char **err) {
+    char *out=lt_enrich(body,err);
+    if(!out || !lt_system)return out;
+    json_t *obj=json_loads(out,JSON_REJECT_DUPLICATES,NULL);free(out);out=NULL;
+    json_t *messages=json_object_get(obj,"messages");
+    if(json_is_array(messages)) {
+        // Replace the session's system instruction, not the user's messages.
+        const char *role=lt_str(json_array_get(messages,0),"role");
+        if(role && !strcmp(role,"system"))json_array_remove(messages,0);
+        if(!json_array_insert_new(messages,0,json_pack("{s:s,s:s}","role","system","content",lt_system)))out=json_dumps(obj,JSON_COMPACT);
+    }
+    json_decref(obj);return out;
+}
+uint64_t term_local(const uint8_t *operation,size_t olen,const uint8_t *payload,size_t plen,uint8_t *out,size_t cap) {
+    if(!cap || olen>12 || memchr(operation,0,olen) || plen>16*1024*1024)return 0;
+    char op[13];memcpy(op,operation,olen);op[olen]=0;
+    char *result=NULL; const char *err=NULL;
+    int mode=lt_child_mode();
+    if(mode<0) {
+        err="Invalid child launch context";
+    } else if(!strcmp(op,"wire")) {
+        char *body=strndup((const char*)payload,plen);
+        if(body)result=wire(body,&err);
+        free(body);
+    } else if(!strcmp(op,"clear")){local_reset();result=strdup("ok");}
+    else {
+        json_t *req=json_loadb((const char*)payload,plen,JSON_REJECT_DUPLICATES,NULL);
+        if(json_is_object(req))result=internal_request(op,req,mode,&err);
+        json_decref(req);
+    }
+    const char *text=result?result:(err?err:"invalid local tool request");
+    size_t len=strlen(text);out[0]=result?'+':'-';
+    if(len<cap)memcpy(out+1,text,len);
+    free(result);return len<cap?len+1:0;
+}

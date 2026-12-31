@@ -1,0 +1,76 @@
+namespace harness
+
+/// OpenAI-compatible finish metadata, independent of the response transport.
+pub struct ChatTermination {
+    priv raw: str
+    priv saw_length: bool
+    priv saw_refusal: bool
+}
+
+pub fn ChatTermination.new() -> ChatTermination {
+    ChatTermination { raw: "", saw_length: false, saw_refusal: false }
+}
+
+/// Retain the latest nonempty provider reason and remember any exact "length".
+pub fn ChatTermination.observe_finish(mut state: ChatTermination, reason: str) {
+    if !reason.is_empty() {
+        state.raw = reason.clone()
+    }
+    state.saw_length = state.saw_length || reason == "length"
+}
+
+/// Merge refusal into the visible text without doubling a mirrored refusal.
+pub fn ChatTermination.observe_content(mut state: ChatTermination, content: str, refusal: str) -> str {
+    let visible = content.clone()
+    if !refusal.is_empty() {
+        state.saw_refusal = true
+        if refusal != content {
+            visible.push(refusal)
+        }
+    }
+    visible
+}
+
+/// An explicit refusal takes precedence over the original finish reason.
+pub fn ChatTermination.reason(state: ChatTermination) -> str {
+    if state.saw_refusal {
+        "refusal"
+    } else {
+        state.raw.clone()
+    }
+}
+
+/// Equivalent to Go strings.TrimSpace(text) != "" for Unicode White_Space.
+pub fn chat_has_visible_text(text: str) -> bool {
+    for c in text.chars() {
+        if !b38_is_space(c) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn b38_is_space(c: u32) -> bool {
+    (c >= 0x09 && c <= 0x0d) || c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f ||
+        c == 0x205f || c == 0x3000
+}
+
+/// Decide whether the output limit prevents returning a response or dispatching tools.
+/// A completed frame may still return partial visible text, but never a truncated call.
+/// max_output_tokens = 0 leaves the (unknown) numeric limit out of the error.
+pub fn ChatTermination.output_limit_error(state: ChatTermination, provider: str, max_output_tokens: u64, has_tool_calls: bool, has_visible_text: bool) -> Option<str> {
+    if !state.saw_length || (!has_tool_calls && has_visible_text) {
+        return .None
+    }
+    let detail = if has_tool_calls {
+        "response truncated, tool call not executed"
+    } else {
+        "response truncated with no usable output"
+    }
+    if max_output_tokens > 0 {
+        .Some("${provider}: output token limit ($max_output_tokens) reached — $detail")
+    } else {
+        .Some("${provider}: output token limit reached — $detail")
+    }
+}

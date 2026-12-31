@@ -1,0 +1,93 @@
+namespace harness
+
+priv struct P30Capture {
+    status: u64 = 502, kind: u64 = 0, bytes: u64 = 0, sent: bool = false,
+    sample: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+priv fn p30_body(fd: std.os.Fd, mut state: P30Capture, data: [u8]) -> bool needs { std.sys.Net, P28Native } {
+    if data.len() == 0 { return true }
+    if state.bytes == 0 { let _ = P28Native.terminal(0,0,0,[]) }
+    state.bytes += data.len()
+    if state.kind != 0 && state.bytes <= 4194304 { state.sample.push_bytes(data) }
+    p30_chunk(fd,data)
+}
+// TLS only wraps the existing socket. Both paths share HTTP framing and accounting.
+priv fn p31_recv(peer:std.os.Fd,mut buf:std.bytes.Bytes,tls:bool,cap:u64) -> u64 needs {std.sys.Net,P28Native} {
+    let ready=P28Native.tune(peer.borrow().raw_fd(),8)
+    if ready!=1 {return if ready==2 {65537} else {65538}}
+    if !tls { return std.sys.Net.recv_upto(peer,mut buf,cap) ?? 65537u64 }
+    let at=buf.len()
+    buf.resize(at+cap,0)
+    let n=P28Native.tls_read(mut buf.slice_mut(at,at+cap))
+    if n>cap {buf.truncate(at);return 65537}
+    buf.truncate(at+n)
+    n
+}
+priv fn p30_stream(fd: std.os.Fd, peer: std.os.Fd, wire: [u8], mut state: P30Capture, tls:bool, head_only:bool, keep:bool) -> u64 needs { std.sys.Net, P28Native } {
+    if P28Native.tune(fd.borrow().raw_fd(),11)==0 { state.status=499;return 0 }
+    if tls {
+        if P28Native.tls_send(wire)!=1 {return 0}
+    } else if (try std.sys.Net.send(peer,wire)) is .Err { return 0 }
+    let buf=std.bytes.Bytes.with_capacity(16384)
+    let scan=0u64
+    while buf.len()<16384 {
+        let cap=16384-buf.len()
+        let n=p31_recv(peer,mut buf,tls,cap)
+        if n>cap { state.status=if n==65538 {502} else {504}; return 0 }
+        if n==0 {return 0}
+        if (http.scan_head(buf.view_of(),mut scan) ?? 0u64)!=0 { break }
+    }
+    let head = http.parse_reply_head(buf.view_of(),head_only) catch { http.BadReply { .. } => return 0 }
+    let code=head.status.to_u64()
+    if code<200 || code>=300 { if code>=400 && code<=599 { state.status=code };return 0 }
+    state.kind = p30_mime(head)
+    buf.consume(head.body_start)
+    if head_only || code==204 {
+        if buf.len()!=0 { return 0 }
+        state.status=code
+        return if p30_reuse(head) {2} else {1}
+    }
+    let header=p31_header(code,state.kind,keep,false)
+    if (try std.sys.Net.send(fd,std.bytes.of_str(header))) is .Err { return 0 }
+    state.sent=true
+    let decoder = http.ChunkedDecoder.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        match head.framing {
+            .Empty => break,
+            .Sized {len} => {
+                if buf.len() > len-state.bytes || !p30_body(fd,mut state,buf.view_of()) { return 0 }
+                if state.bytes==len { break }
+            },
+            .UntilClose => { if !p30_body(fd,mut state,buf.view_of()) { return 0 } },
+            .Chunked => {
+                chunk.clear()
+                let used = http.ChunkedDecoder.feed(mut decoder,buf.view_of(),mut chunk) catch { http.BadReply { .. } => return 0 }
+                if used!=buf.len() || !p30_body(fd,mut state,chunk.view_of()) { return 0 }
+                if decoder.is_done() { break }
+            },
+        }
+        buf.clear()
+        let n = p31_recv(peer,mut buf,tls,65536)
+        if n>65536 { state.status=if n==65538 {502} else {504};return 0 }
+        if n==0 { if head.framing is .UntilClose { break }; return 0 }
+    }
+    state.status=code
+    if p30_reuse(head) { 2 } else { 1 }
+}
+priv fn p30_transfer(fd: std.os.Fd, peer: std.os.Fd, wire: [u8],tls:bool,head_only:bool,keep:bool) -> u64 needs { std.sys.Net, P28Native } {
+    let state = P30Capture {}
+    let result = p30_stream(fd,peer,wire,mut state,tls,head_only,keep)
+    let ok = P28Native.terminal(state.status,state.kind,state.bytes,state.sample.view_of())
+    if !state.sent {
+        if result!=0 && ok!=0 {
+            let h=p31_header(state.status,state.kind,keep,true)
+            if (try std.sys.Net.send(fd,std.bytes.of_str(h))) is .Err {return 0}
+            return result
+        }
+        let _=p31_reply(fd,if ok==0 {503} else {state.status},[],false,"",head_only)
+        return 0
+    }
+    if result == 0 || ok == 0 || !p30_chunk(fd,[]) { return 0 }
+    result
+}

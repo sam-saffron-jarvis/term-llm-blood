@@ -1,0 +1,68 @@
+namespace harness
+
+priv fn d33_test_grant_doc(fields: str) -> str {
+    let doc = r#"{"revision":1,"providers":[{"id":"vllm","family":"inference","routes":[{"name":"vllm","profile":"vllm","local_prefix":"/fixture/vllm/","websocket":false}],"config":{"allowed_models":["other-provider-model"]}},{"id":"openrouter","family":"inference","routes":[{"name":"openrouter","profile":"openrouter","local_prefix":"/fixture/openrouter/","websocket":false}]"#
+    doc.push(fields)
+    doc.push("}]}")
+    doc
+}
+
+priv fn d33_test_grant_list(entries: str) -> str {
+    d33_test_grant_doc(",\"config\":{\"allowed_models\":[$entries]}")
+}
+
+test "d33 model policy leaves absent and empty discovery grants unrestricted" {
+    for fields in ["", r#", "config":{}"#, r#", "config":{"model":"default-id"}"#,
+        r#", "config":{"allowed_models":[]}"#] {
+        let doc = d33_test_grant_doc(fields)
+        assert d33_allowed(doc, "openrouter", "org/model:tag") == .Ok(true)
+        assert d33_allowed(doc, "openrouter", "not-in-other-provider") == .Ok(true)
+        assert d33_allowed(doc, "vllm", "org/model:tag") == .Ok(false)
+    }
+}
+
+test "d33 model policy treats explicit null config and list as absent as in Go" {
+    for fields in [r#", "config":null"#, r#", "config":{"allowed_models":null}"#] {
+        assert d33_allowed(d33_test_grant_doc(fields), "openrouter", "org/model:tag") == .Ok(true)
+    }
+}
+
+test "d33 model policy matches literal model IDs without granting prefix or cross-provider matches" {
+    let doc = d33_test_grant_list(r#""org/model:tag","org/second","org/model:tag""#)
+    for model in ["org/model:tag", "org/second"] {
+        assert d33_allowed(doc, "openrouter", model) == .Ok(true)
+    }
+    for model in ["org/model", "org/model:tag-preview", "ORG/model:tag", "other-provider-model"] {
+        assert d33_allowed(doc, "openrouter", model) == .Ok(false)
+    }
+}
+
+test "d33 model policy rejects malformed grant containers and ambiguous grant keys" {
+    for fields in [r#", "config":[]"#, r#", "config":true"#, r#", "config":"grants""#,
+        r#", "config":{"allowed_models":{}}"#, r#", "config":{"allowed_models":"org/model:tag"}"#,
+        r#", "config":{"allowed_models":1}"#, r#", "config":{"allowed_models":false}"#,
+        r#", "config":{}, "config":{"allowed_models":["org/model:tag"]}"#,
+        r#", "config":{"allowed_models":[],"allowed_\u006dodels":["org/model:tag"]}"#] {
+        assert d33_allowed(d33_test_grant_doc(fields), "openrouter", "org/model:tag").is_err()
+    }
+}
+
+test "d33 model policy rejects mixed malformed grants even after an exact match" {
+    for invalid in [r#"null"#, r#"1"#, r#"true"#, r#"[]"#, r#"{}"#, r#""""#,
+        r#""org/*""#, r#""org/model?""#, r#""org/model tag""#, r#""org/model\ttag""#,
+        r#""org/model\u00a0tag""#, r#""org/model\u2028tag""#] {
+        let after = d33_test_grant_list("\"org/model:tag\",$invalid")
+        let before = d33_test_grant_list("$invalid,\"org/model:tag\"")
+        assert d33_allowed(after, "openrouter", "org/model:tag").is_err()
+        assert d33_allowed(before, "openrouter", "org/model:tag").is_err()
+    }
+}
+
+test "d33 model policy accepts 256 raw grants and rejects 257 before matching or deduplicating" {
+    let prefix = std.text.repeat("\"spare\",", 255)
+    let at_limit = d33_test_grant_list("${prefix}\"org/model:tag\"")
+    assert d33_allowed(at_limit, "openrouter", "org/model:tag") == .Ok(true)
+    assert d33_allowed(at_limit, "openrouter", "not-listed") == .Ok(false)
+    let over_limit = d33_test_grant_list("\"org/model:tag\",${prefix}\"spare\"")
+    assert d33_allowed(over_limit, "openrouter", "org/model:tag").is_err()
+}

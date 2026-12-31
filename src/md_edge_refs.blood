@@ -1,0 +1,409 @@
+namespace harness
+
+priv fn md_edge_refs_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+priv fn md_edge_refs_horizontal(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn md_edge_refs_escaped(text: str, at: u64) -> bool {
+    if text.byte(at) != '\\' || at + 1 >= text.len() { return false }
+    let c = text.byte(at + 1)
+    (c >= '!' && c <= '/') || (c >= ':' && c <= '@') ||
+        (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+priv fn md_edge_refs_label_end(text: str, start: u64) -> u64 {
+    let at = start + 1
+    let line_break = false
+    while at < text.len() && at - start <= 1001 {
+        let c = text.byte(at)
+        if c == ']' { return at }
+        if c == '[' || c == 0 { break }
+        if c == '\n' {
+            if line_break { break }
+            line_break = true
+        } else if !md_edge_refs_horizontal(c) && c != '\r' { line_break = false }
+        at += if md_edge_refs_escaped(text, at) { 2 } else { 1 }
+    }
+    text.len()
+}
+
+priv fn md_edge_refs_key(label: str) -> str {
+    if label.len() > 1000 { return "" }
+    let out = ""
+    let space = false
+    for c in label.chars() {
+        if c == ' ' || (c >= 9 && c <= 13) {
+            space = !out.is_empty()
+        } else {
+            if space { out.push(" "); space = false }
+            md_edge_refs_fold(mut out, c)
+        }
+    }
+    out
+}
+
+/// Return the normalized reference label of a source link or image.
+pub fn md_edge_ref(raw: str) -> str {
+    let start: u64 = if raw.starts_with("![") { 1 } else if raw.starts_with("[") { 0 } else { return "" }
+    // Index matching code-span delimiters; brackets inside them are literal.
+    let later = Map.new<u64, u64>()
+    let closes = Map.new<u64, u64>()
+    if raw.contains("`") {
+        let end = raw.len()
+        while end > start + 1 {
+            let first = end - 1
+            if raw.byte(first) != '`' { end = first; continue }
+            while first > start + 1 && raw.byte(first - 1) == '`' { first -= 1 }
+            let count = end - first
+            if later.lookup(count) is .Some(next) { closes.insert(first, next + count) }
+            if count > 1 && raw.byte(first - 1) == '\\' {
+                if later.lookup(count - 1) is .Some(next) { closes.insert(first + 1, next + count - 1) }
+            }
+            later.insert(count, first)
+            end = first
+        }
+    }
+    let depth: u64 = 1
+    let at = start + 1
+    while at < raw.len() {
+        if md_edge_refs_escaped(raw, at) { at += 2; continue }
+        let c = raw.byte(at)
+        if c == '`' {
+            if closes.lookup(at) is .Some(next) { at = next; continue }
+            while at < raw.len() && raw.byte(at) == '`' { at += 1 }
+            continue
+        }
+        if c == '[' { depth += 1 }
+        if c == ']' {
+            depth -= 1
+            if depth == 0 { break }
+        }
+        at += 1
+    }
+    if at == raw.len() { return "" }
+    let after = at + 1
+    if after < raw.len() {
+        if raw.byte(after) != '[' { return "" }
+        let end = md_edge_refs_label_end(raw, after)
+        if end == raw.len() || end + 1 != raw.len() { return "" }
+        let key = md_edge_refs_key(raw[after + 1..end])
+        if !key.is_empty() { return key }
+    }
+    if md_edge_refs_label_end(raw, start) != at { return "" }
+    md_edge_refs_key(raw[start + 1..at])
+}
+
+priv fn md_edge_refs_skip(text: str, start: u64, newline: bool) -> u64 {
+    let at = start
+    while at < text.len() && md_edge_refs_horizontal(text.byte(at)) { at += 1 }
+    if at < text.len() && text.byte(at) == '\r' { at += 1 }
+    if newline && at < text.len() && text.byte(at) == '\n' {
+        at += 1
+        while at < text.len() && md_edge_refs_horizontal(text.byte(at)) { at += 1 }
+    }
+    at
+}
+
+// Value bounds and cursor after the destination token.
+priv fn md_edge_refs_destination(text: str, start: u64) -> Option<(u64, u64, u64)> {
+    if start >= text.len() || md_edge_refs_space(text.byte(start)) { return .None }
+    let at = start
+    if text.byte(at) == '<' {
+        at += 1
+        while at < text.len() {
+            let c = text.byte(at)
+            if c == '>' { return .Some((start + 1, at, at + 1)) }
+            if c == '<' || c == '\n' || c == '\r' { return .None }
+            at += if md_edge_refs_escaped(text, at) { 2 } else { 1 }
+        }
+        return .None
+    }
+    let depth: u64 = 0
+    while at < text.len() {
+        if md_edge_refs_escaped(text, at) { at += 2; continue }
+        let c = text.byte(at)
+        if md_edge_refs_space(c) { break }
+        if c == '(' {
+            depth += 1
+            if depth > 32 { return .None }
+        } else if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        at += 1
+    }
+    if at == start || depth != 0 { return .None }
+    .Some((start, at, at))
+}
+
+priv fn md_edge_refs_line_end(text: str, start: u64) -> Option<u64> {
+    let at = md_edge_refs_skip(text, start, false)
+    if at == text.len() { return .Some(at) }
+    if text.byte(at) == '\n' { return .Some(at + 1) }
+    .None
+}
+
+priv fn md_edge_refs_title_end(text: str, start: u64) -> Option<u64> {
+    if start == text.len() { return .None }
+    let opener = text.byte(start)
+    if opener != '"' && opener != '\'' && opener != '(' { return .None }
+    let closer = if opener == '(' { ')' } else { opener }
+    let at = start + 1
+    let line_break = false
+    while at < text.len() && at - start <= 65536 {
+        if md_edge_refs_escaped(text, at) { at += 2; line_break = false; continue }
+        let c = text.byte(at)
+        if c == closer { return md_edge_refs_line_end(text, at + 1) }
+        if c == '(' && opener == '(' { return .None }
+        if c == '\n' {
+            if line_break { return .None }
+            line_break = true
+        } else if !md_edge_refs_horizontal(c) && c != '\r' { line_break = false }
+        at += 1
+    }
+    .None
+}
+
+priv fn md_edge_refs_definition(text: str, start: u64) -> Option<(str, str, u64)> {
+    let label_end = md_edge_refs_label_end(text, start)
+    if label_end + 1 >= text.len() || text.byte(label_end + 1) != ':' { return .None }
+    let key = md_edge_refs_key(text[start + 1..label_end])
+    if key.is_empty() { return .None }
+    let url = md_edge_refs_skip(text, label_end + 2, true)
+    let .Some((first, last, next)) = md_edge_refs_destination(text, url) else { return .None }
+    let title = md_edge_refs_skip(text, next, true)
+    if title > next {
+        if md_edge_refs_title_end(text, title) is .Some(end) {
+            return .Some((move key, text[first..last].clone(), end))
+        }
+    }
+    let .Some(end) = md_edge_refs_line_end(text, next) else { return .None }
+    .Some((move key, text[first..last].clone(), end))
+}
+
+/// Collect raw source candidates; the caller must confirm them against cmark URLs.
+pub fn md_edge_refs(source: [str]) -> Map<str, str> {
+    let refs = Map.new<str, str>()
+    let possible = false
+    for line in source { if line.contains("]:") { possible = true; break } }
+    if !possible { return refs }
+    let text = ""
+    // Offsets for physical lines, with block boundaries and indented code noted.
+    let lines: Vec<(u64, u64, bool)> = []
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    let quote: u64 = 0
+    for line in source {
+        let content: u64 = 0
+        let depth: u64 = 0
+        let first = md_edge_refs_skip(line, content, false)
+        while first < line.len() && first - content <= 3 && line.byte(first) == '>' {
+            depth += 1
+            content = first + 1
+            if content < line.len() && md_edge_refs_horizontal(line.byte(content)) { content += 1 }
+            first = md_edge_refs_skip(line, content, false)
+        }
+        if depth != quote {
+            lines.push((text.len(), text.len(), false))
+            text.push("\n")
+            fence = 0
+            quote = depth
+        }
+        let part = line[content..line.len()]
+        let at = md_edge_refs_skip(part, 0, false)
+        let indented = at >= 4 || part[..at].contains("\t")
+        let ch: u8 = if at < part.len() { part.byte(at) } else { 0 }
+        let end = at
+        if !indented && (ch == '`' || ch == '~') {
+            while end < part.len() && part.byte(end) == ch { end += 1 }
+        }
+        if fence != 0 {
+            if ch == fence && end - at >= fence_len && part[end..part.len()].trim().is_empty() { fence = 0 }
+            lines.push((text.len(), text.len(), false))
+            text.push("\n")
+            continue
+        }
+        if end - at >= 3 && (ch == '~' || !part[end..part.len()].contains("`")) {
+            fence = ch
+            fence_len = end - at
+            lines.push((text.len(), text.len(), false))
+            text.push("\n")
+            continue
+        }
+        lines.push((text.len() + at, text.len() + part.len(), indented))
+        text.push(part)
+        text.push("\n")
+    }
+    let consumed: u64 = 0
+    let paragraph = false
+    for (first, last, indented) in lines {
+        if first < consumed { continue }
+        if first == last { paragraph = false; continue }
+        if indented { continue }
+        let content = text[first..last]
+        if paragraph && (content.starts_with("=") || content.starts_with("-")) {
+            let marker = text.byte(first)
+            let end = first + 1
+            while end < last && text.byte(end) == marker { end += 1 }
+            if md_edge_refs_skip(text, end, false) == last { paragraph = false; continue }
+        }
+        let start = first
+        let block = info_prefix(content)
+        if block.kind == "list" {
+            paragraph = false
+            while start < last && !md_edge_refs_horizontal(text.byte(start)) { start += 1 }
+            start = md_edge_refs_skip(text, start, false)
+        }
+        if !paragraph && start < last && text.byte(start) == '[' {
+            if md_edge_refs_definition(text, start) is .Some((key, value, end)) {
+                consumed = end
+                if !refs.contains_str(key) { refs.insert(move key, move value) }
+                continue
+            }
+        }
+        paragraph = block.kind == "paragraph" || block.kind == "list"
+    }
+    refs
+}
+
+// Full case-fold expansions from vendored cmark case_fold.inc; std handles simple folds.
+priv fn md_edge_refs_fold(mut out: str, ch: std.text.Char) {
+    match ch {
+        0xdf => out.push("ss"),
+        0x130 => out.push("i\u{307}"),
+        0x149 => out.push("\u{2bc}n"),
+        0x1f0 => out.push("j\u{30c}"),
+        0x390 => out.push("\u{3b9}\u{308}\u{301}"),
+        0x3b0 => out.push("\u{3c5}\u{308}\u{301}"),
+        0x587 => out.push("\u{565}\u{582}"),
+        0x1e96 => out.push("h\u{331}"),
+        0x1e97 => out.push("t\u{308}"),
+        0x1e98 => out.push("w\u{30a}"),
+        0x1e99 => out.push("y\u{30a}"),
+        0x1e9a => out.push("a\u{2be}"),
+        0x1e9e => out.push("ss"),
+        0x1f50 => out.push("\u{3c5}\u{313}"),
+        0x1f52 => out.push("\u{3c5}\u{313}\u{300}"),
+        0x1f54 => out.push("\u{3c5}\u{313}\u{301}"),
+        0x1f56 => out.push("\u{3c5}\u{313}\u{342}"),
+        0x1f80 => out.push("\u{1f00}\u{3b9}"),
+        0x1f81 => out.push("\u{1f01}\u{3b9}"),
+        0x1f82 => out.push("\u{1f02}\u{3b9}"),
+        0x1f83 => out.push("\u{1f03}\u{3b9}"),
+        0x1f84 => out.push("\u{1f04}\u{3b9}"),
+        0x1f85 => out.push("\u{1f05}\u{3b9}"),
+        0x1f86 => out.push("\u{1f06}\u{3b9}"),
+        0x1f87 => out.push("\u{1f07}\u{3b9}"),
+        0x1f88 => out.push("\u{1f00}\u{3b9}"),
+        0x1f89 => out.push("\u{1f01}\u{3b9}"),
+        0x1f8a => out.push("\u{1f02}\u{3b9}"),
+        0x1f8b => out.push("\u{1f03}\u{3b9}"),
+        0x1f8c => out.push("\u{1f04}\u{3b9}"),
+        0x1f8d => out.push("\u{1f05}\u{3b9}"),
+        0x1f8e => out.push("\u{1f06}\u{3b9}"),
+        0x1f8f => out.push("\u{1f07}\u{3b9}"),
+        0x1f90 => out.push("\u{1f20}\u{3b9}"),
+        0x1f91 => out.push("\u{1f21}\u{3b9}"),
+        0x1f92 => out.push("\u{1f22}\u{3b9}"),
+        0x1f93 => out.push("\u{1f23}\u{3b9}"),
+        0x1f94 => out.push("\u{1f24}\u{3b9}"),
+        0x1f95 => out.push("\u{1f25}\u{3b9}"),
+        0x1f96 => out.push("\u{1f26}\u{3b9}"),
+        0x1f97 => out.push("\u{1f27}\u{3b9}"),
+        0x1f98 => out.push("\u{1f20}\u{3b9}"),
+        0x1f99 => out.push("\u{1f21}\u{3b9}"),
+        0x1f9a => out.push("\u{1f22}\u{3b9}"),
+        0x1f9b => out.push("\u{1f23}\u{3b9}"),
+        0x1f9c => out.push("\u{1f24}\u{3b9}"),
+        0x1f9d => out.push("\u{1f25}\u{3b9}"),
+        0x1f9e => out.push("\u{1f26}\u{3b9}"),
+        0x1f9f => out.push("\u{1f27}\u{3b9}"),
+        0x1fa0 => out.push("\u{1f60}\u{3b9}"),
+        0x1fa1 => out.push("\u{1f61}\u{3b9}"),
+        0x1fa2 => out.push("\u{1f62}\u{3b9}"),
+        0x1fa3 => out.push("\u{1f63}\u{3b9}"),
+        0x1fa4 => out.push("\u{1f64}\u{3b9}"),
+        0x1fa5 => out.push("\u{1f65}\u{3b9}"),
+        0x1fa6 => out.push("\u{1f66}\u{3b9}"),
+        0x1fa7 => out.push("\u{1f67}\u{3b9}"),
+        0x1fa8 => out.push("\u{1f60}\u{3b9}"),
+        0x1fa9 => out.push("\u{1f61}\u{3b9}"),
+        0x1faa => out.push("\u{1f62}\u{3b9}"),
+        0x1fab => out.push("\u{1f63}\u{3b9}"),
+        0x1fac => out.push("\u{1f64}\u{3b9}"),
+        0x1fad => out.push("\u{1f65}\u{3b9}"),
+        0x1fae => out.push("\u{1f66}\u{3b9}"),
+        0x1faf => out.push("\u{1f67}\u{3b9}"),
+        0x1fb2 => out.push("\u{1f70}\u{3b9}"),
+        0x1fb3 => out.push("\u{3b1}\u{3b9}"),
+        0x1fb4 => out.push("\u{3ac}\u{3b9}"),
+        0x1fb6 => out.push("\u{3b1}\u{342}"),
+        0x1fb7 => out.push("\u{3b1}\u{342}\u{3b9}"),
+        0x1fbc => out.push("\u{3b1}\u{3b9}"),
+        0x1fc2 => out.push("\u{1f74}\u{3b9}"),
+        0x1fc3 => out.push("\u{3b7}\u{3b9}"),
+        0x1fc4 => out.push("\u{3ae}\u{3b9}"),
+        0x1fc6 => out.push("\u{3b7}\u{342}"),
+        0x1fc7 => out.push("\u{3b7}\u{342}\u{3b9}"),
+        0x1fcc => out.push("\u{3b7}\u{3b9}"),
+        0x1fd2 => out.push("\u{3b9}\u{308}\u{300}"),
+        0x1fd3 => out.push("\u{3b9}\u{308}\u{301}"),
+        0x1fd6 => out.push("\u{3b9}\u{342}"),
+        0x1fd7 => out.push("\u{3b9}\u{308}\u{342}"),
+        0x1fe2 => out.push("\u{3c5}\u{308}\u{300}"),
+        0x1fe3 => out.push("\u{3c5}\u{308}\u{301}"),
+        0x1fe4 => out.push("\u{3c1}\u{313}"),
+        0x1fe6 => out.push("\u{3c5}\u{342}"),
+        0x1fe7 => out.push("\u{3c5}\u{308}\u{342}"),
+        0x1ff2 => out.push("\u{1f7c}\u{3b9}"),
+        0x1ff3 => out.push("\u{3c9}\u{3b9}"),
+        0x1ff4 => out.push("\u{3ce}\u{3b9}"),
+        0x1ff6 => out.push("\u{3c9}\u{342}"),
+        0x1ff7 => out.push("\u{3c9}\u{342}\u{3b9}"),
+        0x1ffc => out.push("\u{3c9}\u{3b9}"),
+        0xfb00 => out.push("ff"),
+        0xfb01 => out.push("fi"),
+        0xfb02 => out.push("fl"),
+        0xfb03 => out.push("ffi"),
+        0xfb04 => out.push("ffl"),
+        0xfb05 => out.push("st"),
+        0xfb06 => out.push("st"),
+        0xfb13 => out.push("\u{574}\u{576}"),
+        0xfb14 => out.push("\u{574}\u{565}"),
+        0xfb15 => out.push("\u{574}\u{56b}"),
+        0xfb16 => out.push("\u{57e}\u{576}"),
+        0xfb17 => out.push("\u{574}\u{56d}"),
+        _ => std.text.push_char(mut out, std.text.fold_char(ch)),
+    }
+}
+
+test "md edge refs use one label key for explicit, collapsed, shortcut and image forms" {
+    assert md_edge_ref("[literal [nested] `]`][  MIXED\n Key  ]") == "mixed key"
+    assert md_edge_ref("![Straße][]") == md_edge_ref("[STRASSE]")
+    assert md_edge_ref("[Σ]") == md_edge_ref("[ς]")
+    assert md_edge_ref("[escaped\\] bracket]") == "escaped\\] bracket"
+    assert md_edge_ref("[not a ref](/url)").is_empty()
+    assert md_edge_ref("[nested [brackets]]").is_empty()
+    assert md_edge_ref("<https://example.com>").is_empty()
+}
+
+test "md edge refs preserve raw destinations, titles and first definitions" {
+    let refs = md_edge_refs(["[Mixed\tKEY]: <a &amp; 雪> \"title\"", "[mixed key]: /later", "[two]:", "  /(b\\)c)/x\\*", "  'multiline", "title'", "[empty]: <>", "[ok]: /value", "[bad]: /(unclosed"])
+    assert refs.len() == 4
+    assert (refs.lookup_str("mixed key") ?? "missing") == "a &amp; 雪"
+    assert (refs.lookup_str("two") ?? "missing") == "/(b\\)c)/x\\*"
+    assert (refs.lookup_str("empty") ?? "missing") == ""
+    assert (refs.lookup_str("ok") ?? "missing") == "/value"
+}
+
+test "md edge refs skip code and paragraph lookalikes and allow container definitions" {
+    let refs = md_edge_refs(["```md", "[key]: /fenced", "```", "    [key]: /indented", "", "> [key]: /quoted", "", "- [item]: /list", "", "Paragraph", "[shadow]: /not-a-definition"])
+    assert refs.len() == 2
+    assert (refs.lookup_str("key") ?? "missing") == "/quoted"
+    assert (refs.lookup_str("item") ?? "missing") == "/list"
+}
+
+test "md edge refs accept multiline labels after a setext heading" {
+    let refs = md_edge_refs(["Heading", "=", "[ Split", "  Label ]: /c&amp;d"])
+    assert refs.len() == 1
+    assert (refs.lookup_str(md_edge_ref("[split label]")) ?? "missing") == "/c&amp;d"
+}

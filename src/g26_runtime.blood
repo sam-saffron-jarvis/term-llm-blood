@@ -1,0 +1,142 @@
+namespace harness
+
+// A transport is available only after policy, target, model permission and
+// local selection have all been checked. No CLI input can name this route.
+priv struct G26Guard {
+    base: str = "",
+    timeout: u64 = 0,
+    warning: bool = false,
+}
+
+priv fn g26_setup(surface: str, cli: str, names: str, resume: bool, file: str) -> Result<G26Guard,str>
+needs { McpNative, ImageNative, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return .Err("cannot watch Guardian signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    g26_prepare(surface,cli,names,resume,file,watcher)
+}
+
+priv fn g26_prepare(surface: str, cli: str, names: str, resume: bool, file: str, watcher: std.sys.SignalWatcher) -> Result<G26Guard,str>
+needs { McpNative, ImageNative, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll } {
+    let needed = g26_eligible(names)
+    let interactive = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+    let key = std.json.encode(cli)
+    let raw = local_native("guard_setup", "{\"surface\":\"$surface\",\"cli\":$key,\"resume\":$resume,\"needed\":$needed,\"interactive\":$interactive}")?
+    if raw == "prompt" { return .Ok(G26Guard {}) }
+    if raw == "warn" { return .Ok(G26Guard { warning:true }) }
+    let parts = raw.split("\n")
+    if parts.len() != 2 { return .Err("invalid Guardian route") }
+    let route = parts[0].clone()
+    if route == "discover" {
+        let buf = std.bytes.Bytes.zeroed(2 * 1048576 + 128)
+        route = ""
+        if ImageNative.guard_open(std.bytes.of_str(file),mut buf.slice_mut(0,buf.len())) != 0 {
+            match gpt_discover(watcher) {
+                .Ok(found) => { route = found.clone() },
+                .Err(message) => {
+                    if surface == "ask" && message == "interrupted" { return .Err("interrupted") }
+                },
+            }
+        }
+        if !route.starts_with("chatgpt:/") {
+            if interactive { return .Ok(G26Guard {warning:true}) }
+            return .Err("auto approval unavailable: check Guardian proxy")
+        }
+    }
+    if !pv_stream(route) { return .Err("invalid Guardian route") }
+    let ms = b33_parse_int(parts[1]) ?? 0
+    if ms <= 0 || ms > 86400000 { return .Err("invalid Guardian timeout") }
+    .Ok(G26Guard {base:move route,timeout:ms.to_u64()*1000000})
+}
+
+priv fn g26_review(watcher: std.sys.SignalWatcher,mut s: ChatState,req: str,chat: bool) -> Result<str,str>
+needs { ImageNative,McpNative,MdParser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio } {
+    let evidence = g26_history(s)
+    let budget = s.guard.timeout
+    let start = std.sys.Clock.now()
+    if s.timeout > 0 {
+        if start-s.start >= s.timeout { return .Err("timeout") }
+        budget = std.num.min(budget,s.timeout-(start-s.start))
+    }
+    // Cleanup in the order transfer -> provider -> pending action. Nothing
+    // survives cancellation, failed setup, truncated streams or denial.
+    defer { let _ = local_native("guard_abort","{}") }
+    let body = local_native("guard_start","{\"call\":$req,\"messages\":$evidence}")?
+    let stream = AskStream {}
+    {
+        defer { let _ = ImageNative.gpt_stop() }
+        let _ = gpt_begin(mut stream,s.guard.base,body,budget)?
+        loop {
+            let _ = code_chat_signal(watcher)?
+            if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
+            let status = ImageNative.step(if chat { 1 } else { 0 })
+            if status == 1 { return .Err("timeout") }
+            if status == 4 && chat {
+                let key = chat_key()?
+                if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
+                if key == "<eof>" { return .Err("exit") }
+                chat_transfer_input(mut s,key)
+                let _ = chat_draw(mut s)?
+            }
+            if gpt_pump(mut stream,status)? { break }
+        }
+    }
+    let _ = code_chat_signal(watcher)?
+    if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
+    if !stream.done || !stream.stopped || !stream.turn.tool_calls.is_empty() || !stream.turn.refusal.is_empty() ||
+       stream.turn.finish_reason != "stop" || stream.turn.content.len() > 32768 { return .Err("invalid review") }
+    let answer = std.json.encode(stream.turn.content)
+    // Only this operation can consume the pending action. The native side
+    // checks the decision and revalidates the original scope before dispatch.
+    match local_native("guard_take","{\"answer\":$answer}") {
+        .Ok(value) => { s.guard_event = g26_summary(stream.turn.content,true); .Ok(move value) },
+        .Err(e) => {
+            if e == "Guardian denied action" { s.guard_event = g26_summary(stream.turn.content,false) }
+            if e.starts_with("Local result") { return .Err("Allowed tool failed: result unavailable; do not retry") }
+            .Err(e.clone())
+        },
+    }
+}
+
+priv fn g26_issue(reason: str) -> str {
+    if reason == "timeout" { return "Guardian: timeout; action denied" }
+    if reason == "Guardian denied action" { return "Guardian: denied" }
+    if reason.starts_with("Allowed tool failed:") { return reason.clone() }
+    "Guardian: review failed; action denied"
+}
+
+priv fn g26_chat(watcher: std.sys.SignalWatcher,mut s: ChatState,call: CodeCall,req: str) -> Result<str,str>
+needs { ImageNative,McpNative,MdParser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio } {
+    s.guard_event = ""
+    s.notice = g26_activity(call.name)
+    let _ = chat_draw(mut s)?
+    let result = g26_review(watcher,mut s,req,true)
+    s.notice = ""
+    match result {
+        .Ok(text) => .Ok(move text),
+        .Err(reason) => {
+            if reason == "exit" || reason == "interrupted" { return .Err(reason.clone()) }
+            if s.guard_event.is_empty() { s.guard_event = g26_issue(reason) }
+            if reason.starts_with("Allowed tool failed:") { return .Ok("Tool error: $reason") }
+            let message = g26_issue(reason)
+            .Ok("Tool call denied: $message. Do not retry this action or achieve the same outcome through a workaround.")
+        },
+    }
+}
+
+priv fn g26_ask(watcher: std.sys.SignalWatcher, out: AskOutput, req: str) -> Result<B01Output,str>
+needs { ImageNative,McpNative,MdParser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio } {
+    let s = ChatState { model:"", guard:out.flags.guard.clone(), timeout:out.timeout, start:out.start,
+        history:[ChatMsg {role:"user",text:"",authored:out.flags.guard_user.clone()}] }
+    match g26_review(watcher,mut s,req,false) {
+        .Ok(text) => { std.sys.Stdio.eprintln(s.guard_event); .Ok(B01Output {text:move text}) },
+        .Err(reason) => {
+            if reason == "exit" || reason == "interrupted" { return .Err("interrupted") }
+            let issue = g26_issue(reason)
+            std.sys.Stdio.eprintln(if s.guard_event.is_empty() { issue } else { s.guard_event })
+            if issue.starts_with("Allowed tool failed:") { return .Ok(b01_tool_error(issue)) }
+            .Ok(b01_tool_error("$issue. Do not retry this action or achieve the same outcome through a workaround."))
+        },
+    }
+}

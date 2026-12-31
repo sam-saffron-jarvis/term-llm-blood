@@ -1,0 +1,89 @@
+namespace harness
+
+priv fn ocr_items_decode(raw: str, preserve_system: bool) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    let invalid = "invalid Responses history message"
+    if b09_check_fragment(raw)? != .Object { return .Err(invalid) }
+    let fields = std.json.Cursor.new(raw)
+    if !oc_assistant_unique(fields)? { return .Err(invalid) }
+    let role = fields.field("role")?.as_str()?.clone()
+    let calls = fields.opt_field("tool_calls")?
+    if role != "assistant" && calls.is_some() { return .Err(invalid) }
+    if role == "tool" {
+        let result = ocr_result(raw)?
+        return .Ok("[$result]")
+    }
+    let mapped = match role {
+        "system" => if preserve_system { "system" } else { "developer" },
+        "developer" => "developer",
+        "user" => "user",
+        "assistant" => "assistant",
+        _ => return .Err(invalid),
+    }
+
+    let content = ""
+    let has_content = false
+    if (fields.opt_field("content")?) is .Some(value) {
+        match value.kind()? {
+            .Str => {
+                has_content = true
+                if !value.as_str()?.is_empty() {
+                    content = std.text.from_utf8_slice(value.raw()?)?
+                }
+            },
+            .Array => {
+                if role != "user" { return .Err(invalid) }
+                has_content = true
+                content = ocr_parts(std.text.from_utf8_slice(value.raw()?)?)?
+            },
+            .Null => { if role != "assistant" { return .Err(invalid) } },
+            _ => return .Err(invalid),
+        }
+    }
+    let out = "["
+    if !content.is_empty() {
+        let item = "{\"type\":\"message\""
+        b09_push_member(mut item, "role", std.json.encode(mapped))
+        b09_push_member(mut item, "content", content)
+        item.push("}")
+        out.push(item)
+    }
+    if calls is .Some(calls_array) {
+        let items = calls_array.clone()
+        if items.kind()? != .Array { return .Err(invalid) }
+        while (items.next_elem()?) is .Some(item) {
+            if out.len() > 1 { out.push(",") }
+            out.push(ocr_call(std.text.from_utf8_slice(item.raw()?)?)?)
+        }
+    }
+    if !has_content && out.len() == 1 { return .Err(invalid) }
+    out.push("]")
+    .Ok(out)
+}
+
+priv fn ocr_items(raw: str) -> Result<str,str> {
+    ocr_items_decode(raw,false) catch { _ => .Err("invalid Responses history message") }
+}
+
+test "Responses history messages preserve text and assistant call order without reasoning" {
+    assert ocr_items("{\"role\":\"system\",\"content\":\"rules\\n雪\"}") == .Ok("[{\"type\":\"message\",\"role\":\"developer\",\"content\":\"rules\\n雪\"}]")
+    let first = "{\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}"
+    let second = "{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}"
+    let .Ok(items) = ocr_items("{\"role\":\"assistant\",\"reasoning_content\":\"private\",\"tool_calls\":[$first,$second],\"content\":\"checking\"}") else { assert false; return }
+    let cursor = std.json.Cursor.new(items)
+    assert !items.contains("private")
+    assert cursor.index(0)?.field("content")?.as_str()? == "checking"
+    assert cursor.index(1)?.field("call_id")?.as_str()? == "call_a"
+    assert cursor.index(2)?.field("call_id")?.as_str()? == "call_b"
+    let .Ok(only_calls) = ocr_items("{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$first]}") else { assert false; return }
+    assert std.json.Cursor.new(only_calls).index(0)?.field("type")?.as_str()? == "function_call"
+}
+
+test "Responses history rejects invalid message types and roles" {
+    for raw in ["[]", "{} {}", "{\"role\":false}", "{\"role\":\"function\",\"content\":\"x\"}",
+                "{\"role\":\"user\",\"content\":null}", "{\"role\":\"assistant\",\"content\":[]}",
+                "{\"role\":\"assistant\",\"content\":\"x\",\"tool_calls\":{}}",
+                "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[null]}",
+                "{\"role\":\"user\",\"content\":\"x\",\"conte\\u006et\":\"y\"}"] {
+        assert ocr_items(raw).is_err()
+    }
+}

@@ -1,0 +1,172 @@
+namespace harness
+
+priv fn mcp_cli(args: [str], path: str) -> Result<str,str> needs { McpNative } {
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    let timeout: u64 = 30000
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--timeout" || arg.starts_with("--timeout=") {
+            let duration = if arg == "--timeout" {
+                if i >= args.len() { return .Err("--timeout needs a duration") }
+                i += 1
+                args[i-1].clone()
+            } else { arg[10..].clone() }
+            timeout = std.num.max(1,ask_deadline(duration)? / 1000000)
+            if timeout > 600000 { return .Err("MCP timeout exceeds 10 minutes") }
+        } else { rest.push(arg.clone()) }
+    }
+    let operands = mcp_cli_args(rest.view_of())?
+    let yaml = std.json.encode(path)
+    mcp_native("cli","{\"yaml\":$yaml,\"args\":$operands,\"timeout\":$timeout,\"sources\":[]}")
+}
+
+priv fn run_mcp(args: [str], path: str) -> u8 needs { McpNative,McpCatalogNative,std.sys.Stdio } {
+    if !args.is_empty() && mcp_is_manage(args[0]) {
+        if mcp_manage_wants_help(args[1..]) { return print_cli(mcp_manage_help(args[0])) }
+        return match mcp_manage(args) {
+            .Ok(out) => if out.is_empty() { 0 } else { print_cli(out) },
+            .Err(err) => cli_error(err),
+        }
+    }
+    if args.is_empty() || wants_help(args) { return print_cli(mcp_help()) }
+    let result = mcp_cli(args,path)
+    mcp_close()
+    if result is .Ok(out) {
+        let text = ask_clean(out)
+        if !text.ends_with("\n") { text.push("\n") }
+        return print_cli(text)
+    }
+    if result is .Err(err) { return cli_error(err) }
+    1
+}
+
+priv fn mcp_start(mut s: ChatState, opts: ChatOpts, path: str, cancel_fd: i32 = -1) -> Result<bool,str> needs { McpNative } {
+    if opts.mcp.is_empty() { return .Ok(false) }
+    let sources = std.json.encode(opts.mcp_sources)
+    let names = std.json.encode(opts.mcp)
+    let yaml = std.json.encode(path)
+    let strict = if opts.mcp_strict { "true" } else { "false" }
+    let timeout = if opts.timeout == 0 { 30000 } else { std.num.max(1,opts.timeout/1000000) }
+    let request = "{\"servers\":$names,\"sources\":$sources,\"strict\":$strict,\"yaml\":$yaml,\"timeout\":$timeout}"
+    s.mcp = mcp_native("open",request,cancel_fd)?
+    s.mcp_info = mcp_native("info","{}")?
+    // Connected server lines start in column zero; tool rows are indented.
+    s.footer_mcp = ""
+    for line in s.mcp_info.split("\n") {
+        if line.starts_with(" ") || (!line.ends_with(" (stdio)") && !line.ends_with(" (http)")) { continue }
+        let end = line.find(" (") ?? line.len()
+        if end < line.len() {
+            if !s.footer_mcp.is_empty() { s.footer_mcp.push(",") }
+            s.footer_mcp.push(line[..end])
+        }
+    }
+    .Ok(true)
+}
+
+priv fn mcp_known(name: str) -> bool needs { McpNative } {
+    let key = std.json.encode(name)
+    mcp_native("check","{\"name\":$key}").is_ok()
+}
+
+priv fn mcp_approval_note(name: str,args: str,local: bool) -> Result<str,str> needs { McpNative } {
+    if !local { return .Ok("") }
+    let denial = "Tool call denied: cannot verify child scope"
+    match local_child_approval(name,args) {
+        .Ok(note) => {
+            if note.is_empty() && (name == "spawn_agent" || name == "continue_agent") { return .Err(denial) }
+            .Ok(note)
+        },
+        .Err(_) => .Err(denial),
+    }
+}
+
+priv fn mcp_forget_approval(name: str, local: bool) needs { McpNative } {
+    if local && (name == "spawn_agent" || name == "continue_agent") {
+        let _ = local_native("agent_forget", "{}")
+    }
+}
+
+// Display the exact arguments, not a model-written summary. A resize must
+// redraw the complete prompt before any answer can authorize execution.
+priv fn mcp_interactive(watcher: std.sys.SignalWatcher, mut s: ChatState, call: CodeCall,local: bool = false) -> Result<str,str>
+needs { MdParser, McpNative,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty } {
+    let preview = mcp_native("preview",call.arguments)?
+    let kind = if local { "Tool" } else { "MCP" }
+    defer { mcp_forget_approval(call.name, local) }
+    let note = match mcp_approval_note(call.name,call.arguments,local) {
+        .Ok(v) => v,
+        .Err(err) => return .Ok(err),
+    }
+    loop {
+        let size = ui_size()
+        let cols = std.num.max(2,size.cols.to_u64())-1
+        let exact = mcp_confirm(call.name,preview,cols,size.rows.to_u64(),s.color,note)
+        let frame = if local && call.name == "edit_file" {
+            tool_approval_edit_frame(exact,call.arguments,cols,size.rows.to_u64())
+        } else { exact }
+        if frame.is_empty() { return .Ok("$kind call denied: cannot display all arguments safely") }
+        if McpNative.prompt() == 0 { return .Ok("$kind call denied: terminal unavailable") }
+        let _ = info_draw(frame,"")?
+        s.previous = ""
+        let ready = ui_await_input(watcher,size) catch { std.sys.IoError { .. } => return .Err("Approval input failed") }
+        if ready.is_none() { return .Err("exit") }
+        if ready is .Some(false) { continue }
+        let key = chat_key()?
+        if key == "<eof>" { return .Err("exit") }
+        if key == "<ctrl-c>" { return .Err("interrupted") }
+        if key != "y" && key != "Y" { return .Ok("$kind call denied by user") }
+        let current = ui_size()
+        if current.cols != size.cols || current.rows != size.rows { continue }
+        let name = std.json.encode(call.name)
+        let args = call.arguments
+        let req = "{\"name\":$name,\"arguments\":$args}"
+        // Dismiss the prompt before blocking in a potentially slow tool.
+        let _ = chat_draw(mut s)?
+        let result = if local { local_native("confirmed",req) } else { mcp_native("call",req) }
+        return match result {
+            .Ok(output) => .Ok(output),
+            .Err(err) => .Ok("$kind error: $err"),
+        }
+    }
+}
+
+priv fn mcp_ask(watcher: std.sys.SignalWatcher,name: str,args: str,local: bool = false) -> B01Output
+needs { McpNative,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty } {
+    let kind = if local { "Tool" } else { "MCP" }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
+        return b01_tool_error("$kind call denied: interactive approval required")
+    }
+    let preview = match mcp_native("preview",args) {
+        .Ok(v) => v,
+        .Err(_) => return b01_tool_error("Invalid MCP arguments"),
+    }
+    defer { mcp_forget_approval(name, local) }
+    let note = match mcp_approval_note(name,args,local) {
+        .Ok(v) => v,
+        .Err(err) => return b01_tool_error(err),
+    }
+    let size = ui_size()
+    let frame = mcp_confirm(name,preview,std.num.max(2,size.cols.to_u64())-1,size.rows.to_u64(),false,note)
+    if frame.is_empty() { return b01_tool_error("$kind call denied: arguments do not fit") }
+    let input = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move input) }
+    let mode = std.sys.Tty.raw_mode(input) catch { std.sys.IoError { .. } => return b01_tool_error("$kind call denied: terminal unavailable") }
+    if McpNative.prompt() == 0 {
+        try std.sys.Tty.restore(input,mode)
+        return b01_tool_error("$kind call denied: terminal unavailable")
+    }
+    std.sys.Stdio.eprintln(frame.replace("\n","\r\n"))
+    let ready = ui_await_input(watcher,size) catch { std.sys.IoError { .. } => .None }
+    let allowed = if ready is .Some(true) { chat_key() == .Ok("y") } else { false }
+    let current = ui_size()
+    std.sys.Tty.restore(input,mode) catch { std.sys.IoError { .. } => return b01_tool_error("$kind call denied: terminal restore failed") }
+    if !allowed || current.cols != size.cols || current.rows != size.rows { return b01_tool_error("$kind call denied by user") }
+    let key = std.json.encode(name)
+    let result = if local { local_native("confirmed",local_request(name,args)) } else { mcp_native("call","{\"name\":$key,\"arguments\":$preview}") }
+    match result {
+        .Ok(text) => B01Output { text },
+        .Err(err) => b01_tool_error(err),
+    }
+}

@@ -1,0 +1,150 @@
+namespace harness
+
+priv const A35_RPC_INVALID: str = "invalid ACP JSON-RPC envelope"
+
+// Bound the nesting before walking decoded keys recursively. Quoted brackets
+// are ignored; b22_json_error and Cursor handle actual syntax validation.
+priv fn a35_rpc_depth(line: str) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..line.len() {
+        let byte = line.byte(i)
+        if quoted {
+            if escaped { escaped = false }
+            else if byte == '\\' { escaped = true }
+            else if byte == '"' { quoted = false }
+        } else if byte == '"' { quoted = true }
+        else if byte == '{' || byte == '[' {
+            depth += 1
+            if depth > 64 { return false }
+        } else if byte == '}' || byte == ']' { if depth == 0 { return false }; depth -= 1 }
+    }
+    true
+}
+
+priv fn a35_rpc_error(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if value.kind()? != .Object { return false }
+    let code = value.field("code")?
+    if code.kind()? != .Number { return false }
+    let _ = value.field("message")?.as_str()?
+    for byte in code.raw()? {
+        if byte == '.' || byte == 'e' || byte == 'E' { return false }
+    }
+    let fields = value.clone()
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key != "code" && key != "message" && key != "data" { return false }
+    }
+    true
+}
+
+priv fn a35_rpc_decode(line: str) -> Result<(str,str,str),str> fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(line)
+    let .Some(root) = docs.next_doc()? else { return .Err(A35_RPC_INVALID) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(A35_RPC_INVALID)
+    }
+
+    let version = false
+    let method = ""
+    let id = ""
+    let params = ""
+    let response = ""
+    let payload = ""
+    while (root.next_field()?) is .Some(field) {
+        let value = field.value
+        match field.key_str()? {
+            "jsonrpc" => {
+                if value.as_str()? != "2.0" { return .Err(A35_RPC_INVALID) }
+                version = true
+            },
+            "method" => {
+                method = value.as_str()?.clone()
+                if method.is_empty() || method == "result" || method == "error" || method.starts_with("rpc.") {
+                    return .Err(A35_RPC_INVALID)
+                }
+            },
+            "id" => {
+                let kind = value.kind()?
+                if kind != .Str && kind != .Number && kind != .Null { return .Err(A35_RPC_INVALID) }
+                if kind == .Str { let _ = value.as_str()? }
+                id = std.text.from_utf8_slice(value.raw()?)?
+            },
+            "params" => {
+                let kind = value.kind()?
+                if kind != .Object && kind != .Array { return .Err(A35_RPC_INVALID) }
+                params = std.text.from_utf8_slice(value.raw()?)?
+            },
+            "result" => {
+                if !response.is_empty() { return .Err(A35_RPC_INVALID) }
+                response = "result"
+                payload = std.text.from_utf8_slice(value.raw()?)?
+            },
+            "error" => {
+                if !response.is_empty() || !a35_rpc_error(value)? { return .Err(A35_RPC_INVALID) }
+                response = "error"
+                payload = std.text.from_utf8_slice(value.raw()?)?
+            },
+            _ => return .Err(A35_RPC_INVALID),
+        }
+    }
+    if !version { return .Err(A35_RPC_INVALID) }
+    if !method.is_empty() {
+        if !response.is_empty() || id == "null" { return .Err(A35_RPC_INVALID) }
+        return .Ok((method, id, if params.is_empty() { "{}" } else { params }))
+    }
+    if response.is_empty() || id.is_empty() || !params.is_empty() || (id == "null" && response != "error") {
+        return .Err(A35_RPC_INVALID)
+    }
+    .Ok((response, id, payload))
+}
+
+priv fn a35_rpc(line: str) -> Result<(str,str,str),str> {
+    let (syntax_error, _) = b22_json_error(line)
+    if !syntax_error.is_empty() || !a35_rpc_depth(line) { return .Err(A35_RPC_INVALID) }
+    a35_rpc_decode(line) catch { _ => .Err(A35_RPC_INVALID) }
+}
+
+test "A35 RPC preserves raw IDs, params and response payloads" {
+    assert a35_rpc(r#"{"params":{ "nested": [1, true] },"id":"\u0061","method":"session/request_permission","jsonrpc":"2.0"}"#) ==
+        .Ok(("session/request_permission", r#""\u0061""#, r#"{ "nested": [1, true] }"#))
+    assert a35_rpc(r#"{"jsonrpc":"2.0","method":"session/update"}"#) == .Ok(("session/update", "", "{}"))
+    assert a35_rpc(r#"{"jsonrpc":"2.0","method":"fixture","id":-3.5e+2,"params":["{}", 2]}"#) ==
+        .Ok(("fixture", "-3.5e+2", r#"["{}", 2]"#))
+    assert a35_rpc(r#"{"jsonrpc":"2.0","result":null,"id":9223372036854775808}"#) ==
+        .Ok(("result", "9223372036854775808", "null"))
+    assert a35_rpc(r#"{"jsonrpc":"2.0","error":{"code":-32700,"message":"parse error","data":[]},"id":null}"#) ==
+        .Ok(("error", "null", r#"{"code":-32700,"message":"parse error","data":[]}"#))
+}
+
+test "A35 RPC fails closed with one redacted error" {
+    for line in ["", "[]", r#"{"method":"fixture"}"#, r#"{"jsonrpc":2,"method":"fixture"}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture"} {}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture",}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","id":01}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","id":true}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","id":null}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","params":null}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","params":{"x":1,"\u0078":2}}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","m\u0065thod":"fixture"}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","extra":"redaction-canary"}"#,
+        r#"{"jsonrpc":"2.0","method":"fixture","result":1,"id":1}"#,
+        r#"{"jsonrpc":"2.0","method":""}"#, r#"{"jsonrpc":"2.0","method":"r\u0065sult"}"#,
+        r#"{"jsonrpc":"2.0","method":"error"}"#, r#"{"jsonrpc":"2.0","method":"rpc.fixture"}"#,
+        r#"{"jsonrpc":"2.0","result":{}}"#, r#"{"jsonrpc":"2.0","result":{},"params":{},"id":1}"#,
+        r#"{"jsonrpc":"2.0","error":{"code":-1,"message":"x"},"result":null,"id":1}"#,
+        r#"{"jsonrpc":"2.0","error":{"code":-1.5,"message":"x"},"id":1}"#,
+        r#"{"jsonrpc":"2.0","error":{"code":-1},"id":1}"#, r#"{"jsonrpc":"2.0","error":null,"id":1}"#] {
+        assert a35_rpc(line) == .Err(A35_RPC_INVALID)
+    }
+}
+
+test "A35 RPC rejects pathological nesting before recursive key validation" {
+    let line = r#"{"jsonrpc":"2.0","id":1,"result":"#
+    for _ in 0..64 { line.push("[") }
+    line.push("null")
+    for _ in 0..64 { line.push("]") }
+    line.push("}")
+    assert a35_rpc(line) == .Err(A35_RPC_INVALID)
+}

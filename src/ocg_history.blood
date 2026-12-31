@@ -1,0 +1,115 @@
+namespace harness
+
+priv fn ocg_history(input: str) -> Result<str,str> {
+    ocg_history_decode(input) catch { _ => .Err("invalid OpenCode Go Gemini history") }
+}
+
+// The flattened IR already validates pairing; names still need to be recovered by ID.
+priv fn ocg_history_decode(input: str) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    let invalid = "invalid OpenCode Go Gemini history"
+    if b09_check_fragment(input)? != .Array { return .Err(invalid) }
+    let items = std.json.Cursor.new(input)
+    let names: Map<str,str> = Map.new()
+    let system = ""
+    let has_system = false
+    let contents = "["
+    let prev_role = ""
+    while (items.next_elem()?) is .Some(item) {
+        if item.kind()? != .Object || !oc_assistant_unique(item)? { return .Err(invalid) }
+        let role = ""
+        let blocks = ""
+        match item.field("type")?.as_str()? {
+            "message" => {
+                role = item.field("role")?.as_str()?.clone()
+                if role != "system" && role != "developer" && role != "user" && role != "assistant" { return .Err(invalid) }
+                let content = item.field("content")?
+                let raw = std.text.from_utf8_slice(content.raw()?)?
+                match content.kind()? {
+                    .Str => {
+                        if role == "system" {
+                            if has_system { system.push("\n\n") }
+                            system.push(content.as_str()?)
+                            has_system = true
+                            continue
+                        }
+                        if role == "developer" {
+                            let text = content.as_str()?
+                            let wrapped = std.json.encode("<developer>\n$text\n</developer>\n\n")
+                            blocks = "[{\"text\":$wrapped}]"
+                            role = "user"
+                        } else {
+                            blocks = "[{\"text\":$raw}]"
+                            if role == "assistant" { role = "model" }
+                        }
+                    },
+                    .Array => {
+                        if role != "user" { return .Err(invalid) }
+                        blocks = ocg_parts(raw)?
+                    },
+                    _ => return .Err(invalid),
+                }
+            },
+            "function_call" => {
+                role = "model"
+                let block = ocg_call(std.text.from_utf8_slice(item.raw()?)?)?
+                let id = item.field("call_id")?.as_str()?.clone()
+                let name = item.field("name")?.as_str()?.clone()
+                names.insert(id, name)
+                blocks = "[$block]"
+            },
+            "function_call_output" => {
+                role = "user"
+                let id = item.field("call_id")?.as_str()?.clone()
+                let .Some(name) = names.lookup_str(id) else { return .Err(invalid) }
+                let block = ocg_result(std.text.from_utf8_slice(item.raw()?)?, name)?
+                blocks = "[$block]"
+            },
+            _ => return .Err(invalid),
+        }
+        let parts = std.json.Cursor.new(blocks)
+        while (parts.next_elem()?) is .Some(part) {
+            if prev_role != role {
+                if !prev_role.is_empty() { contents.push("]},") }
+                contents.push("{\"role\":")
+                contents.push(std.json.encode(role))
+                contents.push(",\"parts\":[")
+                prev_role = role.clone()
+            } else {
+                contents.push(",")
+            }
+            contents.push(std.text.from_utf8_slice(part.raw()?)?)
+        }
+    }
+    if !prev_role.is_empty() { contents.push("]}") }
+    contents.push("]")
+    let out = "{\"contents\":$contents"
+    if has_system {
+        let text = std.json.encode(system)
+        b09_push_member(mut out, "systemInstruction", "{\"role\":\"user\",\"parts\":[{\"text\":$text}]}")
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+test "OpenCode Go Gemini history groups tool parts and maps reversed outputs by ID" {
+    let chat = r#"[{"role":"system","content":"one"},{"role":"developer","content":"policy"},{"role":"user","content":[{"type":"text","text":"start"}]},{"role":"system","content":"two"},{"role":"assistant","content":"checking","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}},{"id":"b","function":{"name":"list","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"first"},{"role":"tool","tool_call_id":"\u0061","content":"second"}]"#
+    let history = ocg_history(ocr_input_decode(chat,true)?.value()?).value()?
+    let cursor = std.json.Cursor.new(history)
+    assert cursor.field("systemInstruction")?.field("parts")?.index(0)?.field("text")?.as_str()? == "one\n\ntwo"
+    let turns = cursor.field("contents")?
+    assert turns.index(0)?.field("parts")?.index(0)?.field("text")?.as_str()? == "<developer>\npolicy\n</developer>\n\n"
+    assert turns.index(0)?.field("parts")?.index(1)?.field("text")?.as_str()? == "start"
+    assert turns.index(1)?.field("role")?.as_str()? == "model"
+    let calls = turns.index(1)?.field("parts")?
+    assert calls.index(0)?.field("text")?.as_str()? == "checking"
+    assert calls.index(1)?.field("functionCall")?.field("id")?.as_str()? == "a"
+    assert calls.index(2)?.field("functionCall")?.field("id")?.as_str()? == "b"
+    assert turns.index(2)?.field("role")?.as_str()? == "user"
+    let results = turns.index(2)?.field("parts")?
+    assert results.index(0)?.field("functionResponse")?.field("name")?.as_str()? == "list"
+    assert results.index(1)?.field("functionResponse")?.field("name")?.as_str()? == "read"
+}
+
+test "OpenCode Go Gemini history rejects a result without its call name" {
+    assert ocg_history(r#"[{"type":"function_call_output","call_id":"missing","output":"x"}]"#).is_err()
+}

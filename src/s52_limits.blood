@@ -1,0 +1,93 @@
+namespace harness
+
+pub struct S52Limits {
+    pub single: u64 = 0,
+    pub swarm: u64 = 0,
+}
+
+pub fn s52_profile_spawn_names() -> str {
+    "spawn_agent,wait_agent,list_agents,continue_agent,cancel_agent"
+}
+
+// Only the interactive T52 consent caller may act on this projection, after
+// checking the actual parent route. The script marker is not a JS grant.
+pub fn s52_profile_limits(profile: AgentProfile) -> S52Limits {
+    if profile.source != "user" || profile.chat_root.is_empty() || !profile.chat_no_spawn || profile.chat_spawn_pref_override {
+        return S52Limits {}
+    }
+    if profile.chat_spawn_parallel < 1 || profile.chat_spawn_parallel > 32 || profile.chat_spawn_swarm_parallel < 2 {
+        return S52Limits {}
+    }
+    for marker in ["spawn_agent", "spawn_script"] {
+        if !agent_has(profile.enabled.view_of(), marker) ||
+            (!profile.pref_enabled.is_empty() && !agent_has(profile.pref_enabled.view_of(), marker)) {
+            return S52Limits {}
+        }
+    }
+    // Selecting spawn_agent means selecting its native lifecycle family, as
+    // with --tools. Explicit denies always win, including individual controls.
+    for name in "spawn_agent,wait_agent,list_agents,continue_agent,cancel_agent,spawn_script,swarm_run".split(",") {
+        if agent_has(profile.disabled.view_of(), name) || agent_has(profile.pref_disabled.view_of(), name) {
+            return S52Limits {}
+        }
+    }
+    S52Limits {
+        single: profile.chat_spawn_parallel.to_u64(),
+        swarm: std.num.min(8u64, profile.chat_spawn_swarm_parallel.to_u64()),
+    }
+}
+
+// Only remove the spawn inactivity notice after both caps are enforced and
+// separately disclosed. Leave all other T52/J52 labels intact.
+pub fn s52_profile_inactive(profile: AgentProfile, active_memory: str) -> str {
+    let effective = profile.clone()
+    let labels: Vec<str> = []
+    for label in profile.chat_inactive {
+        if label != "spawn settings" { labels.push(label.clone()) }
+    }
+    effective.chat_inactive = move labels
+    t52_profile_inactive(effective, active_memory)
+}
+
+test "S52 requires a named chat manifest with both explicit delegation markers and supported caps" {
+    let profile = agent_decode_chat("example", "{\"tools\":{\"enabled\":[\"read_file\",\"spawn_agent\",\"spawn_script\"]},\"spawn\":{\"max_parallel\":6,\"max_swarm_parallel\":50},\"search\":true}", "").value()?
+    assert profile.chat_no_spawn
+    assert s52_profile_limits(profile).single == 0
+    profile.chat_root = "/synthetic"
+    let caps = s52_profile_limits(profile)
+    assert caps.single == 6 && caps.swarm == 8
+    assert s52_profile_inactive(profile, "") == "web search"
+    assert t52_profile_inactive(profile, "") == "spawn settings, web search"
+    assert agent_limit_tools(profile, s52_profile_spawn_names(), true) == ("", false)
+    profile.chat_spawn_swarm_parallel = 2
+    assert s52_profile_limits(profile).swarm == 2
+    profile.chat_spawn_swarm_parallel = 0
+    assert s52_profile_limits(profile).single == 0
+    profile.chat_spawn_swarm_parallel = 50
+    profile.chat_spawn_parallel = 33
+    assert s52_profile_limits(profile).swarm == 0
+    profile.chat_spawn_parallel = 6
+    profile.enabled = ["read_file", "spawn_agent"]
+    assert s52_profile_limits(profile).single == 0
+}
+
+test "S52 preference policies cannot add delegation and can deny explicit family selections" {
+    let profile = AgentProfile {
+        key: "example", source: "user", chat_root: "/synthetic", chat_no_spawn: true,
+        chat_spawn_parallel: 3, chat_spawn_swarm_parallel: 4,
+        enabled: ["spawn_agent", "spawn_script"],
+    }
+    let allowed = agent_preferences(profile, "{\"agents\":{\"preferences\":{\"example\":{\"tools_enabled\":[\"spawn_agent\",\"spawn_script\"]}}}}").value()?
+    assert s52_profile_limits(allowed).single == 3
+    for policy in [
+        "\"tools_enabled\":[\"spawn_agent\"]",
+        "\"tools_disabled\":[\"wait_agent\"]",
+        "\"tools_disabled\":[\"swarm_run\"]",
+        "\"spawn_max_swarm_parallel\":0",
+    ] {
+        let settings = "{\"agents\":{\"preferences\":{\"example\":{$policy}}}}"
+        let effective = agent_preferences(profile, settings).value()?
+        let caps = s52_profile_limits(effective)
+        assert caps.single == 0 && caps.swarm == 0
+    }
+}

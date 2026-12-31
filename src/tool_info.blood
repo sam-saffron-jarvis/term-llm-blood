@@ -1,0 +1,78 @@
+namespace harness
+
+priv fn tool_read_info(args: str) -> str {
+    let path = tool_safe_summary(tool_field(args, "path"))
+    if path.is_empty() { return "" }
+    let start = std.num.parse_u64(tool_field(args, "start_line")) ?? 0
+    let end = std.num.parse_u64(tool_field(args, "end_line")) ?? 0
+    if end > 0 {
+        let first = if start > 0 { start } else { 1 }
+        return "$path:$first-$end"
+    }
+    if start > 0 { return "$path:$start-" }
+    path
+}
+
+priv fn tool_find_info(name: str, args: str) -> str {
+    let pattern = tool_safe_summary(tool_field(args, "pattern"))
+    if pattern.is_empty() { return "" }
+    let label = if name == "grep" {
+        // Match Go's short regex preview without splitting a UTF-8 character.
+        if pattern.len() > 30 {
+            let end = pattern.floor_char_boundary(27)
+            "/${pattern[..end]}.../"
+        } else { "/$pattern/" }
+    } else { pattern }
+    let path = tool_safe_summary(tool_field(args, "path"))
+    if path.is_empty() { label } else { "$label in $path" }
+}
+
+// Only display selected fields. Never fall back to the serialized arguments.
+priv fn tool_info(name: str, args: str) -> str {
+    let info = match name {
+        "read_file" => tool_read_info(args),
+        "edit_file" => tool_field(args, "path"),
+        "write_file" => tool_field(args, "path"),
+        "unified_diff" => "",
+        "grep" => tool_find_info(name, args),
+        "glob" => tool_find_info(name, args),
+        "shell" => tool_shell_info(args),
+        _ => tool_other_info(name, args),
+    }
+    tool_safe_summary(info)
+}
+
+test "collapsed read file uses Go line range labels" {
+    assert tool_info("read_file", "{\"path\":\"fare.rb\"}") == "fare.rb"
+    assert tool_info("read_file", "{\"path\":\"fare.rb\",\"start_line\":3,\"end_line\":9}") == "fare.rb:3-9"
+    assert tool_info("read_file", "{\"path\":\"fare.rb\",\"start_line\":3}") == "fare.rb:3-"
+    assert tool_info("read_file", "{\"path\":\"fare.rb\",\"end_line\":9}") == "fare.rb:1-9"
+    assert tool_info("read_file", "{\"path\":\"fare.rb\",\"start_line\":-1,\"end_line\":0}") == "fare.rb"
+    assert tool_info("read_file", "{\"start_line\":3}").is_empty()
+}
+
+test "collapsed grep and glob summarize only their pattern and optional path" {
+    assert tool_info("grep", "{\"pattern\":\"fare\",\"path\":\"fare.rb\",\"intent\":\"hidden\"}") == "/fare/ in fare.rb"
+    assert tool_info("grep", "{\"pattern\":\"fare\"}") == "/fare/"
+    assert tool_info("glob", "{\"path\":\"src\",\"pattern\":\"**/*.rb\"}") == "**/*.rb in src"
+    assert tool_info("glob", "{\"pattern\":\"**/*.rb\"}") == "**/*.rb"
+    assert tool_info("grep", "{\"path\":\"fare.rb\"}").is_empty()
+    let pattern = std.text.repeat("é", 16)
+    let args = "{\"pattern\":\"$pattern\"}"
+    let prefix = std.text.repeat("é", 13)
+    assert tool_info("grep", args) == "/$prefix.../"
+}
+
+test "collapsed file operations never display their payload" {
+    let large = std.text.repeat("never show this line\n", 2048)
+    let content = std.json.encode(large)
+    let info = tool_info("write_file", "{\"path\":\"fare.rb\",\"content\":$content}")
+    assert info.is_empty() || info == "fare.rb"
+    assert tool_info("write_file", "{\"path\":\"fare.rb\",\"content\":\"hello world\"}") == "fare.rb"
+    assert tool_info("edit_file", "{\"old_text\":\"old\",\"path\":\"fare.rb\",\"new_text\":\"new\"}") == "fare.rb"
+    assert tool_info("unified_diff", "{\"diff\":$content}").is_empty()
+    assert tool_info("read_file", "raw arguments must never be a fallback").is_empty()
+    let path = std.text.repeat("src/", 64)
+    let clipped = tool_info("read_file", "{\"path\":\"$path\"}")
+    assert clipped.len() <= 180
+}

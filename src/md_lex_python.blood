@@ -1,0 +1,436 @@
+namespace harness
+
+@derive(Copy)
+pub struct MdLexPythonFrame {
+    pub quote: u8 = 0,
+    pub delimiters: u64 = 0,
+    pub raw: bool = false,
+    pub formatted: bool = false,
+}
+
+pub struct MdLexPythonSpans {
+    pub spans: Vec<InfoSpan> = [],
+    pub start: u64 = 0,
+    pub role: str = "white",
+}
+
+pub fn md_lex_python_emit(line: str, mut out: MdLexPythonSpans, at: u64, role: str) {
+    if role == out.role { return }
+    if at > out.start {
+        out.spans.push(InfoSpan { text: line[out.start..at].clone(), role: out.role.clone() })
+    }
+    out.start = at
+    out.role = role.clone()
+}
+
+pub fn md_lex_python_byte(line: str, at: u64) -> u8 {
+    if at < line.len() { line.byte(at) } else { 0 }
+}
+
+pub fn md_lex_python_quote(b: u8) -> bool { b == '"' || b == '\'' }
+
+pub fn md_lex_python_delimiters(line: str, at: u64, quote: u8) -> u64 {
+    if md_lex_python_byte(line, at + 1) == quote && md_lex_python_byte(line, at + 2) == quote { 3 } else { 1 }
+}
+
+pub fn md_lex_python_name(line: str, at: u64) -> u64 {
+    if at >= line.len() { return at }
+    let first = std.text.decode_char(line, at)
+    if first.c != '_' && !std.text.is_alphabetic(first.c) { return at }
+    let end = at + first.len
+    while end < line.len() {
+        let ch = std.text.decode_char(line, end)
+        if ch.c != '_' && !std.text.is_alphanumeric(ch.c) { break }
+        end += ch.len
+    }
+    end
+}
+
+pub fn md_lex_python_space(line: str, at: u64) -> u64 {
+    let end = at
+    while end < line.len() {
+        let ch = std.text.decode_char(line, end)
+        if !std.text.is_whitespace(ch.c) { break }
+        end += ch.len
+    }
+    end
+}
+
+pub fn md_lex_python_digit(b: u8, base: u64) -> bool {
+    if base == 16 { return std.text.is_ascii_hexdigit(b) }
+    b >= '0' && b.to_u64() < 48 + base
+}
+
+pub fn md_lex_python_digits(line: str, at: u64, base: u64, prefix_underscore: bool) -> u64 {
+    let end = at
+    if prefix_underscore && md_lex_python_byte(line, end) == '_' && md_lex_python_digit(md_lex_python_byte(line, end + 1), base) {
+        end += 1
+    }
+    while md_lex_python_digit(md_lex_python_byte(line, end), base) {
+        end += 1
+        if md_lex_python_byte(line, end) == '_' && md_lex_python_digit(md_lex_python_byte(line, end + 1), base) { end += 1 }
+    }
+    end
+}
+
+pub fn md_lex_python_number(line: str, at: u64) -> u64 {
+    let whole = md_lex_python_digits(line, at, 10, false)
+    let dotted = md_lex_python_byte(line, whole) == '.' && (whole > at || std.text.is_ascii_digit(md_lex_python_byte(line, whole + 1)))
+    let end = if dotted { md_lex_python_digits(line, whole + 1, 10, false) } else { whole }
+    if end == at { return at }
+    let suffix = std.text.ascii_lower(md_lex_python_byte(line, end))
+    if suffix == 'e' {
+        let exp = end + 1
+        let sign = md_lex_python_byte(line, exp)
+        if sign == '+' || sign == '-' { exp += 1 }
+        let after = md_lex_python_digits(line, exp, 10, false)
+        if after > exp {
+            if !dotted && md_lex_python_byte(line, after) == 'j' { return after + 1 }
+            return after
+        }
+    }
+    if !dotted && line.byte(at) == '0' && whole == at + 1 {
+        let marker = std.text.ascii_lower(md_lex_python_byte(line, whole))
+        let base: u64 = if marker == 'x' { 16 } else if marker == 'o' { 8 } else if marker == 'b' { 2 } else { 0 }
+        if base != 0 {
+            let after = md_lex_python_digits(line, whole + 1, base, true)
+            if after > whole + 1 { return after }
+        }
+    }
+    end
+}
+
+pub fn md_lex_python_string_start(line: str, at: u64) -> u64 {
+    let first = std.text.ascii_lower(line.byte(at))
+    if md_lex_python_quote(first) { return at }
+    if first != 'u' && first != 'b' && first != 'r' && first != 'f' { return line.len() }
+    let second = std.text.ascii_lower(md_lex_python_byte(line, at + 1))
+    if md_lex_python_quote(second) { return at + 1 }
+    if (first == 'r' && (second == 'b' || second == 'f')) || ((first == 'b' || first == 'f') && second == 'r') {
+        if md_lex_python_quote(md_lex_python_byte(line, at + 2)) { return at + 2 }
+    }
+    line.len()
+}
+
+pub fn md_lex_python_doc_end(line: str) -> u64 {
+    let at = md_lex_python_space(line, 0)
+    let open = at
+    while open < at + 2 {
+        let b = std.text.ascii_lower(md_lex_python_byte(line, open))
+        if b != 'r' && b != 'u' && b != 'b' { break }
+        open += 1
+    }
+    let q = md_lex_python_byte(line, open)
+    if !md_lex_python_quote(q) || md_lex_python_delimiters(line, open, q) != 3 { return at }
+    let close = open + 3
+    while close + 2 < line.len() {
+        if line.byte(close) == q && md_lex_python_delimiters(line, close, q) == 3 { return close + 3 }
+        // Only return offsets after ASCII quote bytes, never inside a scalar.
+        close += 1
+    }
+    at
+}
+
+pub fn md_lex_python_escape(line: str, at: u64, frame: MdLexPythonFrame, last_brace: u64) -> u64 {
+    let next = md_lex_python_byte(line, at + 1)
+    if frame.formatted && (line.byte(at) == '{' || line.byte(at) == '}') && next == line.byte(at) { return at + 2 }
+    if line.byte(at) != '\\' { return at }
+    if frame.delimiters == 1 && (next == '\\' || next == frame.quote) { return at + 2 }
+    if frame.raw { return at }
+    if next == '\\' || md_lex_python_quote(next) || next == 'a' || next == 'b' || next == 'f' || next == 'n' || next == 'r' || next == 't' || next == 'v' {
+        return at + 2
+    }
+    if md_lex_python_digit(next, 8) {
+        let end = at + 2
+        while end < at + 4 && md_lex_python_digit(md_lex_python_byte(line, end), 8) { end += 1 }
+        return end
+    }
+    if next == 'N' && last_brace > at + 2 && md_lex_python_byte(line, at + 2) == '{' {
+        let end = at + 3
+        while end < line.len() {
+            if line.byte(end) == '}' { return end + 1 }
+            end += 1
+        }
+    }
+    let hex_len: u64 = if next == 'x' { 2 } else if next == 'u' { 4 } else if next == 'U' { 8 } else { 0 }
+    if hex_len > 0 {
+        let end = at + 2
+        while end < at + 2 + hex_len && std.text.is_ascii_hexdigit(md_lex_python_byte(line, end)) { end += 1 }
+        if end == at + 2 + hex_len { return end }
+    }
+    at
+}
+
+pub fn md_lex_python_format_end(line: str, at: u64) -> u64 {
+    let end = at
+    if line.byte(at) == '=' { end = md_lex_python_space(line, at + 1) }
+    if md_lex_python_byte(line, end) == '!' {
+        let flag = md_lex_python_byte(line, end + 1)
+        if flag != 's' && flag != 'r' && flag != 'a' && flag != 'f' { return at }
+        end += 2
+    }
+    let tail = md_lex_python_byte(line, end)
+    if tail == ':' || tail == '}' { end + 1 } else { at }
+}
+
+pub fn md_lex_python_decorator(line: str, at: u64) -> u64 {
+    let end = md_lex_python_name(line, at + 1)
+    if end == at + 1 { return end }
+    loop {
+        let dot = md_lex_python_space(line, end)
+        if md_lex_python_byte(line, dot) != '.' { break }
+        let next = md_lex_python_space(line, dot + 1)
+        let name_end = md_lex_python_name(line, next)
+        if name_end == next { break }
+        end = name_end
+    }
+    end
+}
+
+pub fn md_lex_python_word_role(word: str, root: bool, after_dot: bool) -> str {
+    match word {
+        "in" | "is" | "and" | "or" | "not" => return "pink",
+        "False" | "True" | "None" | "lambda" | "yield" | "await" | "else" | "for" | "if" => return "blue",
+        "nonlocal" | "continue" | "finally" | "except" | "assert" | "global" | "return" | "raise" | "while" |
+        "break" | "async" | "pass" | "elif" | "with" | "try" | "del" | "as" | "match" | "case" => if root { return "blue" },
+        _ => {},
+    }
+    if md_lex_python_magic(word) { return "green" }
+    if !after_dot {
+        match word {
+            "PendingDeprecationWarning" | "ConnectionAbortedError" | "ConnectionRefusedError" |
+            "UnicodeTranslateError" | "ConnectionResetError" | "ModuleNotFoundError" | "NotImplementedError" |
+            "FloatingPointError" | "UnicodeDecodeError" | "DeprecationWarning" | "UnicodeEncodeError" |
+            "NotADirectoryError" | "ProcessLookupError" | "ZeroDivisionError" | "IsADirectoryError" |
+            "FileNotFoundError" | "UnboundLocalError" | "ChildProcessError" | "EnvironmentError" |
+            "IndentationError" | "InterruptedError" | "BlockingIOError" | "ArithmeticError" |
+            "ConnectionError" | "BrokenPipeError" | "FileExistsError" | "ResourceWarning" | "PermissionError"
+            | "RuntimeWarning" | "ReferenceError" | "AttributeError" | "AssertionError" | "UnicodeWarning" |
+            "RecursionError" | "BaseException" | "OverflowError" | "SyntaxWarning" | "FutureWarning" |
+            "ImportWarning" | "UnicodeError" | "TimeoutError" | "WindowsError" | "RuntimeError" |
+            "BytesWarning" | "SystemError" | "UserWarning" | "MemoryError" | "ImportError" | "LookupError" |
+            "BufferError" | "SyntaxError" | "ValueError" | "IndexError" | "NameError" | "Exception" |
+            "TypeError" | "TabError" | "EOFError" | "KeyError" | "VMSError" | "Warning" | "OSError" |
+            "IOError" | "StopAsyncIteration" | "KeyboardInterrupt" | "StopIteration" | "GeneratorExit" |
+            "SystemExit" => return "green",
+            _ => {},
+        }
+    }
+    "white"
+}
+
+pub fn md_lex_python_magic(word: str) -> bool {
+    match word {
+        "__instancecheck__" | "__subclasscheck__" | "__getattribute__" | "__length_hint__" | "__rfloordiv__" |
+        "__ifloordiv__" | "__itruediv__" | "__contains__" | "__floordiv__" | "__rtruediv__" | "__reversed__" |
+        "__setitem__" | "__complex__" | "__rdivmod__" | "__delattr__" | "__rmatmul__" | "__ilshift__" |
+        "__prepare__" | "__delitem__" | "__rrshift__" | "__imatmul__" | "__rlshift__" | "__setattr__" |
+        "__truediv__" | "__getitem__" | "__missing__" | "__getattr__" | "__irshift__" | "__rshift__" |
+        "__format__" | "__invert__" | "__matmul__" | "__divmod__" | "__delete__" | "__aenter__" | "__lshift__"
+        | "__await__" | "__bytes__" | "__anext__" | "__aiter__" | "__aexit__" | "__round__" | "__float__" |
+        "__enter__" | "__index__" | "__iadd__" | "__ipow__" | "__rpow__" | "__iter__" | "__init__" |
+        "__ixor__" | "__rmul__" | "__rmod__" | "__imul__" | "__imod__" | "__iand__" | "__hash__" | "__rsub__"
+        | "__exit__" | "__rxor__" | "__bool__" | "__call__" | "__rand__" | "__next__" | "__radd__" |
+        "__isub__" | "__repr__" | "__set__" | "__add__" | "__new__" | "__neg__" | "__xor__" | "__and__" |
+        "__mul__" | "__mod__" | "__sub__" | "__len__" | "__str__" | "__ror__" | "__ior__" | "__pos__" |
+        "__del__" | "__get__" | "__dir__" | "__abs__" | "__int__" | "__pow__" | "__eq__" | "__gt__" | "__le__"
+        | "__lt__" | "__ne__" | "__or__" | "__ge__" => true,
+        _ => false,
+    }
+}
+
+/// Highlight one already-sanitized physical line. Only byte ranges are emitted;
+/// malformed input and unfinished string/interpolation frames never discard text.
+pub fn md_lex_python(line: str) -> Vec<InfoSpan> {
+    let out = MdLexPythonSpans {}
+    let frames: Vec<MdLexPythonFrame> = []
+    let at = md_lex_python_doc_end(line)
+    let leading = md_lex_python_space(line, 0)
+    if at > leading { md_lex_python_emit(line, mut out, leading, "yellow") }
+    let name_state = ""
+    let group_depth: u64 = 0
+    let last_brace = std.text.rfind(line, "}") ?? 0
+    while at < line.len() {
+        let b = line.byte(at)
+        let root = frames.is_empty()
+        let frame = if root { MdLexPythonFrame {} } else { frames[frames.len() - 1] }
+        let end = at + std.text.decode_char(line, at).len
+        let role = "white"
+        if frame.quote != 0 {
+            let escape = md_lex_python_escape(line, at, frame, last_brace)
+            role = "yellow"
+            if escape > at {
+                role = "purple"
+                end = escape
+            } else if b == frame.quote && (frame.delimiters == 1 || md_lex_python_delimiters(line, at, b) == 3) {
+                end = at + frame.delimiters
+                let _ = frames.pop() ?? MdLexPythonFrame {}
+            } else if frame.formatted && b == '{' {
+                frames.push(MdLexPythonFrame { delimiters: group_depth })
+                group_depth = 0
+            }
+        } else {
+            let word_end = md_lex_python_name(line, at)
+            let word = line[at..word_end]
+            let space_end = md_lex_python_space(line, at)
+            let string_at = md_lex_python_string_start(line, at)
+            let number_end = md_lex_python_number(line, at)
+            let format_end = if !root && group_depth == 0 { md_lex_python_format_end(line, at) } else { at }
+            if format_end > at {
+                role = "yellow"
+                end = format_end
+                let saved = frames.pop() ?? MdLexPythonFrame {}
+                group_depth = saved.delimiters
+            } else if !root && (b == '(' || b == '[' || b == '{') {
+                group_depth += 1
+            } else if !root && group_depth > 0 && (b == ')' || b == ']' || b == '}') {
+                group_depth -= 1
+            } else if name_state != "" && word_end > at {
+                end = word_end
+                if name_state == "class" || name_state == "def" {
+                    role = "green"
+                    name_state = ""
+                } else if name_state == "from" && word == "None" {
+                    name_state = ""
+                }
+            } else if (name_state == "from" || name_state == "import") && b == '.' {
+                // Dotted module names are white, not dot operators.
+            } else if (name_state == "from" || name_state == "import") && space_end > at && md_lex_python_name(line, space_end) > space_end &&
+                ((name_state == "from" && line[space_end..md_lex_python_name(line, space_end)] == "import") ||
+                (name_state == "import" && line[space_end..md_lex_python_name(line, space_end)] == "as" && md_lex_python_space(line, space_end + 2) > space_end + 2)) {
+                md_lex_python_emit(line, mut out, at, "white")
+                at = space_end
+                if name_state == "from" {
+                    role = "pink"
+                    end = at + 6
+                    name_state = ""
+                } else {
+                    role = "blue"
+                    end = at + 2
+                    // Retain import state after the whitespace consumed by the alias rule.
+                    let alias = md_lex_python_space(line, end)
+                    md_lex_python_emit(line, mut out, at, role)
+                    md_lex_python_emit(line, mut out, end, "white")
+                    at = alias
+                    continue
+                }
+            } else if name_state == "import" && (b == ',' || (space_end > at && md_lex_python_byte(line, space_end) == ',')) {
+                md_lex_python_emit(line, mut out, at, "white")
+                md_lex_python_emit(line, mut out, space_end, "pink")
+                md_lex_python_emit(line, mut out, space_end + 1, "white")
+                at = md_lex_python_space(line, space_end + 1)
+                continue
+            } else {
+                name_state = ""
+                if root && b == '#' {
+                    role = "gray"
+                    end = line.len()
+                } else if string_at < line.len() {
+                    let q = line.byte(string_at)
+                    let delimiters = md_lex_python_delimiters(line, string_at, q)
+                    let first = std.text.ascii_lower(b)
+                    let second = if string_at == at + 2 { std.text.ascii_lower(line.byte(at + 1)) } else { 0 }
+                    frames.push(MdLexPythonFrame { quote: q, delimiters: delimiters, raw: first == 'r' || second == 'r', formatted: first == 'f' || second == 'f' })
+                    role = "yellow"
+                    end = string_at + delimiters
+                } else if space_end > at {
+                    end = space_end
+                } else if number_end > at {
+                    role = "purple"
+                    end = number_end
+                } else if word_end > at {
+                    end = word_end
+                    let space = md_lex_python_space(line, end)
+                    if root && space > end && (word == "def" || word == "class" || word == "from" || word == "import") {
+                        role = if word == "def" || word == "class" { "blue" } else { "pink" }
+                        md_lex_python_emit(line, mut out, at, role)
+                        md_lex_python_emit(line, mut out, end, "white")
+                        name_state = word.clone()
+                        at = space
+                        continue
+                    }
+                    if (word == "yield" || (!root && word == "async")) && md_lex_python_byte(line, end) == ' ' {
+                        let part = md_lex_python_name(line, end + 1)
+                        let next = line[end + 1..part]
+                        if (word == "yield" && next == "from") || (word == "async" && next == "for") { end = part }
+                    }
+                    role = if end > word_end { "blue" } else { md_lex_python_word_role(word, root, at > 0 && line.byte(at - 1) == '.') }
+                } else if b == '@' {
+                    end = md_lex_python_decorator(line, at)
+                    role = if end > at + 1 { "green" } else { "pink" }
+                } else if b == '=' || b == '<' || b == '>' || b == '+' || b == '-' || b == '~' || b == '/' || b == '*' || b == '%' || b == '&' || b == '^' || b == '|' || b == '.' ||
+                    ((b == '!' || b == ':') && md_lex_python_byte(line, end) == '=') {
+                    role = "pink"
+                    if (b == '!' || b == ':') && md_lex_python_byte(line, end) == '=' { end += 1 }
+                } else if b != '[' && b != ']' && b != '{' && b != '}' && b != ':' && b != '(' && b != ')' && b != ',' && b != ';' && !(root && b == '\\') {
+                    role = "red"
+                }
+            }
+        }
+        md_lex_python_emit(line, mut out, at, role)
+        at = end
+    }
+    if out.start < line.len() {
+        out.spans.push(InfoSpan { text: line[out.start..].clone(), role: out.role.clone() })
+    }
+    out.spans
+}
+
+pub fn md_lex_python_expect(line: str, expected: [InfoSpan]) {
+    let got = md_lex_python(line)
+    assert got.len() == expected.len()
+    for i in 0..got.len() {
+        assert got[i].text == expected[i].text
+        assert got[i].role == expected[i].role
+    }
+}
+
+test "python declaration, Unicode, operators, numbers, and comment" {
+    md_lex_python_expect("  def café(x=0x_f): # note", [
+        InfoSpan { text: "  ", role: "white" }, InfoSpan { text: "def", role: "blue" },
+        InfoSpan { text: " ", role: "white" }, InfoSpan { text: "café", role: "green" },
+        InfoSpan { text: "(x", role: "white" }, InfoSpan { text: "=", role: "pink" },
+        InfoSpan { text: "0x_f", role: "purple" }, InfoSpan { text: "): ", role: "white" },
+        InfoSpan { text: "# note", role: "gray" },
+    ])
+}
+
+test "python formatted strings retain nested expression colors" {
+    md_lex_python_expect(r#"f"{{界}} {n * 2!r}""#, [
+        InfoSpan { text: "f\"", role: "yellow" }, InfoSpan { text: "{{", role: "purple" },
+        InfoSpan { text: "界", role: "yellow" }, InfoSpan { text: "}}", role: "purple" },
+        InfoSpan { text: " {", role: "yellow" }, InfoSpan { text: "n ", role: "white" },
+        InfoSpan { text: "*", role: "pink" }, InfoSpan { text: " ", role: "white" },
+        InfoSpan { text: "2", role: "purple" }, InfoSpan { text: "!r}\"", role: "yellow" },
+    ])
+}
+
+test "python incomplete lines, escapes, and Unicode preserve bytes" {
+    for line in ["", "  ", "  from .élan import", "x := fr'🧪{foo[3", "x = '\\u12", "  \"\"\"do\\ncs\"\"\"", "  e\u{0301} ? 0b2 .1e-"] {
+        let reconstructed = ""
+        for span in md_lex_python(line) {
+            assert !span.text.is_empty()
+            reconstructed.push(span.text)
+        }
+        assert reconstructed == line
+    }
+    md_lex_python_expect("'é\\n", [InfoSpan { text: "'é", role: "yellow" }, InfoSpan { text: "\\n", role: "purple" }])
+}
+
+test "python namespace state, inherited styles, and malformed characters" {
+    md_lex_python_expect("import a.b as c, d", [
+        InfoSpan { text: "import", role: "pink" }, InfoSpan { text: " a.b ", role: "white" },
+        InfoSpan { text: "as", role: "blue" }, InfoSpan { text: " c", role: "white" },
+        InfoSpan { text: ",", role: "pink" }, InfoSpan { text: " d", role: "white" },
+    ])
+    md_lex_python_expect("raise AttributeError(self.__getattr__(?))", [
+        InfoSpan { text: "raise", role: "blue" }, InfoSpan { text: " ", role: "white" },
+        InfoSpan { text: "AttributeError", role: "green" }, InfoSpan { text: "(self", role: "white" },
+        InfoSpan { text: ".", role: "pink" }, InfoSpan { text: "__getattr__", role: "green" },
+        InfoSpan { text: "(", role: "white" }, InfoSpan { text: "?", role: "red" },
+        InfoSpan { text: "))", role: "white" },
+    ])
+    md_lex_python_expect("   \"\"\"a\\nb\"\"\"", [
+        InfoSpan { text: "   ", role: "white" }, InfoSpan { text: "\"\"\"a\\nb\"\"\"", role: "yellow" },
+    ])
+}

@@ -1,0 +1,166 @@
+namespace harness
+
+pub fn agent_validate_defaults(p: AgentProfile) -> Result<bool,str> {
+    let (provider, inline) = split_ask_provider_model(p.provider)
+    if !p.provider.is_empty() && (!pv_selector_valid_name(provider) || (provider.ends_with("-bin") && provider != "agy-bin")) {
+        return .Err("agent requests an unsupported provider")
+    }
+    if p.provider.contains(":") && inline.trim().is_empty() { return .Err("agent provider has an empty model selector") }
+    // On Go these special model values select a different route. A profile
+    // only supplies defaults; the final route must still pass provider policy.
+    if std.text.lower(p.model) == "fast" { return .Err("agent fast model routing is unsupported; use a literal model") }
+    let (prefix, _) = split_ask_provider_model(p.model)
+    if p.model.contains(":") && (local_contains("ollama,chatgpt,openai,openai-compatible,anthropic,claude,gemini,google,openrouter,opencode-go,venice", prefix) || prefix.ends_with("-bin")) {
+        return .Err("agent model routing is unsupported; specify provider and model separately")
+    }
+    if provider == "chatgpt" && (p.provider.contains(":") || !p.model.is_empty()) {
+        let cfg = CliConfig { provider: "chatgpt" }
+        let model = if !p.model.is_empty() { p.model } else { inline }
+        let _ = gpt_select(cfg, "chatgpt", model)?
+    }
+    if provider == "agy-bin" && (p.provider.contains(":") || !p.model.is_empty()) {
+        let model = if !p.model.is_empty() { p.model } else { inline }
+        if !pv_selector_valid_model(model) { return .Err("invalid provider model identifier") }
+    }
+    .Ok(true)
+}
+
+priv fn agent_provider_type(pv_json: str, name: str) -> str fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(pv_json)
+    let .Some(root) = docs.next_doc()? else { return "" }
+    if !docs.at_end() || root.kind()? != .Object { return "" }
+    let .Some(entry) = root.opt_field(name)? else { return "" }
+    if entry.kind()? != .Object { return "" }
+    let .Some(kind) = entry.opt_field("type")? else { return "" }
+    kind.as_str()?
+}
+
+priv fn agent_provider_is_gated_bin(pv_json: str, name: str) -> bool {
+    if name.is_empty() || pv_json == "{}" { return false }
+    let kind = agent_provider_type(pv_json, name) catch { _ => "" }
+    kind.ends_with("-bin") && (name != "agy-bin" || kind != "agy-bin")
+}
+
+pub fn agent_defaults(cfg: CliConfig, p: AgentProfile, command: str) -> Result<CliConfig,str> {
+    // A caller with an explicit provider already cleared the built-in's route.
+    // Never let an unsupported configured route silently select a transport.
+    if p.source == "builtin" { let _ = agent_validate_defaults(p)? }
+    let (provider, _) = split_ask_provider_model(p.provider)
+    if agent_provider_is_gated_bin(cfg.pv_json, provider) {
+        return .Err("agent requests an unsupported provider")
+    }
+    let out = cfg.clone()
+    if !p.provider.is_empty() { out.provider = p.provider.clone() }
+    if !p.model.is_empty() { config_provider_model(mut out, p.model) }
+    if p.max_turns > 0 {
+        if command == "ask" { out.ask_max_turns = p.max_turns }
+        else { out.chat_max_turns = p.max_turns }
+    }
+    .Ok(move out)
+}
+
+priv fn agent_has(names: [str], name: str) -> bool {
+    for item in names { if item == name { return true } }
+    false
+}
+
+priv fn agent_allows(p: AgentProfile, name: str) -> bool {
+    (p.enabled.is_empty() || agent_has(p.enabled.view_of(), name)) &&
+        (p.pref_enabled.is_empty() || agent_has(p.pref_enabled.view_of(), name)) &&
+        !agent_has(p.disabled.view_of(), name) && !agent_has(p.pref_disabled.view_of(), name)
+}
+
+pub fn agent_code_allowed(p: AgentProfile) -> bool {
+    for name in ["spawn_script", "wait_script", "cancel_script"] {
+        if !agent_allows(p, name) { return false }
+    }
+    true
+}
+
+pub fn agent_limit_tools(p: AgentProfile, names: str, code: bool) -> (str,bool) {
+    let spawn = agent_allows(p, "spawn_agent")
+    for name in ["wait_agent", "continue_agent", "cancel_agent", "list_agents"] {
+        if !agent_allows(p, name) { spawn = false }
+    }
+    let limited = ""
+    for name in names.split(",") {
+        if name.is_empty() || (name == "spawn_agent" && !spawn) || !agent_allows(p, name) { continue }
+        if !limited.is_empty() { limited.push(",") }
+        limited.push(name)
+    }
+    (limited, code && agent_code_allowed(p))
+}
+
+test "provider-only profile changes keep command and base models scoped to their provider" {
+    let cfg = CliConfig {
+        model: "local-base", gpt_model: "gpt-base",
+        ask_provider: "chatgpt", ask_model: "gpt-ask",
+        chat_provider: "ollama", chat_model: "local-chat",
+    }
+    let ask = config_command(cfg, "ask")
+    assert resolve_model(ask, "", "").value()? == "gpt-ask"
+    let local = agent_defaults(ask, AgentProfile { provider: "ollama" }, "ask").value()?
+    assert resolve_model(local, "", "").value()? == "local-base"
+    let chat = config_command(cfg, "chat")
+    assert resolve_model(chat, "", "").value()? == "local-chat"
+    let gpt = agent_defaults(chat, AgentProfile { provider: "chatgpt" }, "chat").value()?
+    assert resolve_model(gpt, "", "").value()? == "gpt-base"
+}
+
+test "profile restrictions intersect after CLI expansion and cannot re-enable a family" {
+    let p = AgentProfile { enabled: ["spawn_agent", "read_file", "grep"], pref_disabled: ["grep"] }
+    let (full, script) = local_selection("all").value()?
+    assert agent_limit_tools(p, full, script) == ("read_file", false)
+    assert agent_limit_tools(p, "", true) == ("", false)
+    let p2 = AgentProfile { disabled: ["wait_agent", "wait_script"] }
+    let (names, code) = local_selection("spawn_agent,spawn_script,grep").value()?
+    let (limited, allowed) = agent_limit_tools(p2, names, code)
+    assert !allowed && !local_contains(limited, "spawn_agent") && !local_contains(limited, "wait_agent")
+    assert local_contains(limited, "grep")
+}
+
+// Only explicitly selected embedded roles have interactive defaults. YAML
+// bundles and preferences never grant capabilities. The host still asks for
+// approval for writes and shell commands; protocol tools are separate opt-ins.
+pub fn builtin_chat_tools(p: AgentProfile) -> str {
+    if p.source != "builtin" || p.enabled.is_empty() { return "" }
+    let (names, _) = agent_limit_tools(p, "read_file,write_file,edit_file,glob,grep,shell,ask_user", false)
+    names
+}
+
+test "built-in chat tools are bounded by both the role and preferences" {
+    let .Some(dev) = builtin_raw("developer") else { assert false; return }
+    let names = builtin_chat_tools(dev)
+    assert local_contains(names, "edit_file") && local_contains(names, "read_file")
+    assert !local_contains(names, "spawn_agent") && !local_contains(names, "spawn_script")
+    assert !local_contains(names, "image_generate") && !local_contains(names, "manage_workspace")
+    dev.pref_enabled = ["read_file", "image_generate"]
+    assert builtin_chat_tools(dev) == "read_file"
+    dev.source = "user"
+    assert builtin_chat_tools(dev).is_empty()
+    for key in builtin_names() {
+        let .Some(raw) = builtin_raw(key) else { assert false; return }
+        assert raw.key == key && !raw.system.is_empty() && !raw.enabled.is_empty()
+    }
+}
+
+test "canonical agy-bin is admitted for agent defaults while other companions stay gated" {
+    let pv = "{\"agy-bin\":{\"type\":\"agy-bin\",\"enabled\":true,\"model\":\"gemini-3.6-flash-high\",\"allowed_models\":[\"gemini-4-neon-high\"]},\"my-agy\":{\"type\":\"agy-bin\",\"enabled\":true,\"model\":\"gemini-4-neon-high\",\"allowed_models\":[]},\"claude-bin\":{\"type\":\"claude-bin\",\"enabled\":true,\"model\":\"sonnet\",\"allowed_models\":[]}}"
+    let cfg = CliConfig { provider: "ollama", model: "local", pv_json: pv }
+    let dev = AgentProfile {
+        source: "builtin",
+        provider: "agy-bin",
+        model: "gemini-4-neon-high",
+        allowed_models: ["agy-bin:gemini-4-neon-high"],
+    }
+    let effective = agent_defaults(cfg, dev, "chat").value()?
+    assert resolve_model(effective, "", "").value()? == "gemini-4-neon-high"
+    assert builtin_route_check(dev, effective, "", "").value()?
+    assert builtin_route_check(dev, effective, "agy-bin:gemini-4-neon-low", "").is_err()
+    assert resolve_model(effective, "agy-bin:gemini-4-neon", "").is_err()
+    assert agent_defaults(cfg, AgentProfile { source: "builtin", provider: "my-agy", model: "gemini-4-neon-high" }, "chat").is_err()
+    for gated in ["claude-bin", "grok-bin", "cursor-bin", "vibe-bin", "custom-bin"] {
+        assert agent_validate_defaults(AgentProfile { provider: gated.clone() }).is_err()
+    }
+    assert agent_validate_defaults(AgentProfile { model: "agy-bin:gemini-4-neon-high" }).is_err()
+}

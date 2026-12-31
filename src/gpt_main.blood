@@ -1,0 +1,208 @@
+namespace harness
+
+// A private base marker carries only the validated provider route. Bearer
+// material stays in the command-scoped native curl session, never in argv.
+priv fn gpt_base(path: str) -> Result<str,str>
+needs { ConfigYaml, ImageNative, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return .Err("cannot watch ChatGPT signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    gpt_base_with_watcher(path, watcher)
+}
+
+// Open the native transport without contacting the proxy. Local children use
+// the parent's already-discovered mount, after checking the opened proxy root.
+priv fn gpt_open(path: str) -> Result<bool,str> needs { ConfigYaml, ImageNative, std.sys.Env } {
+    let file = config_path(path)
+    let buf = std.bytes.Bytes.zeroed(2 * 1048576 + 128)
+    if ImageNative.open(std.bytes.of_str(file),mut buf.slice_mut(0,buf.len())) == 0 {
+        return .Err("ChatGPT requires a configured delegated proxy with chatgpt selected; no direct login or fallback")
+    }
+    .Ok(true)
+}
+
+priv fn gpt_base_with_watcher(path: str, watcher: std.sys.SignalWatcher) -> Result<str,str>
+needs { ConfigYaml, ImageNative, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let _ = gpt_open(path)?
+    gpt_discover(watcher)
+}
+
+priv fn gpt_discover(watcher: std.sys.SignalWatcher) -> Result<str,str>
+needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let wait = ImgWait { start: std.sys.Clock.now(), spin: false, keyboard: false, color: false, tint: "" }
+    gpt_discover_wait(watcher,mut wait)
+}
+
+priv fn gpt_discover_wait(watcher: std.sys.SignalWatcher, mut wait: ImgWait) -> Result<str,str>
+needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    let doc = match img_request("","",0,10000,mut wait,watcher) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg.replace("image proxy","ChatGPT proxy").replace("image","ChatGPT")),
+    }
+    let prefix = match img_route(doc) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("ChatGPT proxy discovery has no unambiguous, safe ChatGPT route"),
+    }
+    .Ok("chatgpt:$prefix")
+}
+
+priv fn gpt_begin(mut stream: AskStream,base: str,body: str,timeout: u64) -> Result<bool,str> needs { ImageNative } {
+    if base.starts_with("native:/") {
+        let ms = if timeout == 0 { 120000 } else { std.num.max(1,timeout/1000000) }
+        if base == "native:/agy-bin" { return a35_begin(mut stream,body,ms) }
+        if base == "native:/opencode-go" && oc_begin(mut stream,body,ms)? { return .Ok(true) }
+        if d33_begin(mut stream,body,ms)? { return .Ok(true) }
+        let buf = std.bytes.Bytes.zeroed(1024)
+        let n = ImageNative.pv_begin(std.bytes.of_str(body),ms,mut buf.slice_mut(0,buf.len()))
+        return pv_result(buf,n)
+    }
+    if !base.starts_with("chatgpt:/") { return .Err("invalid ChatGPT route") }
+    let ms = if timeout == 0 { 120000 } else { std.num.max(1,timeout/1000000) }
+    if ImageNative.http(std.bytes.of_str(base[8..]),std.bytes.of_str(body),3,ms) != 3 {
+        return .Err("could not prepare ChatGPT Responses request")
+    }
+    .Ok(true)
+}
+
+// Drain only complete SSE records. The native queue is consumed once even
+// when a read must grow; growing the destination never reissues a POST.
+priv fn gpt_pump(mut stream: AskStream, status: u64, mode: AskEventMode = .General) -> Result<bool,str> needs { ImageNative } {
+    if stream.acp.phase != 0 { return a35_poll(mut stream,status) }
+    if !stream.d33_pending.is_empty() { return d33_poll(mut stream,status) }
+    if !stream.oc_pending.is_empty() { return oc_poll(mut stream,status) }
+    let bytes = std.bytes.Bytes.zeroed(65536)
+    let n = ImageNative.gpt_read(status,mut bytes.slice_mut(0,bytes.len()))
+    if n > bytes.len() {
+        bytes.resize(8 * 1048576,0)
+        n = ImageNative.gpt_read(status,mut bytes.slice_mut(0,bytes.len()))
+        if n > bytes.len() { return .Err("ChatGPT response is too large") }
+    }
+    if n > 0 {
+        let data = bytes.to_str_range(1,n) catch { std.Malformed { .. } => return .Err("invalid ChatGPT response encoding") }
+        if bytes.view_of()[0] == 45 { return .Err(data) }
+        for line in data.split("\n") {
+            if !line.is_empty() { let _ = ask_event_mode(mut stream,line,mode)? }
+        }
+    }
+    if status == 3 || status == 4 { return .Ok(false) }
+    if status != 200 || !stream.stopped { return .Err("incomplete ChatGPT response") }
+    stream.done = true
+    .Ok(true)
+}
+
+priv fn gpt_chat(watcher: std.sys.SignalWatcher,mut s: ChatState,base: str,body: str) -> Result<AskStream,str>
+needs { ImageNative, MdParser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals } {
+    defer { let _ = ImageNative.gpt_stop() }
+    let stream = AskStream {}
+    let _ = gpt_begin(mut stream,base,body,s.timeout)?
+    let draw: u64 = 0
+    loop {
+        let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("exit") }
+        if sig.is_some() { return .Err("exit") }
+        let now = std.sys.Clock.now()
+        if s.timeout > 0 && now-s.start >= s.timeout { return .Err("chat timeout: deadline exceeded") }
+        if now-draw >= CHAT_TRANSFER_TICK_NS { let _ = chat_draw(mut s)?; draw = now }
+        let status = ImageNative.step(1)
+        if status == 4 {
+            let key = chat_key()?
+            if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
+            if key == "<eof>" { return .Err("exit") }
+            chat_transfer_input(mut s,key)
+        }
+        if gpt_pump(mut stream,status)? { return .Ok(stream) }
+        s.stream_tokens = stream.output_tokens
+        if stream.turn.content.len() != s.partial.len() { s.partial = stream.turn.content.clone(); s.activity = now }
+    }
+}
+
+priv fn gpt_ask(watcher: std.sys.SignalWatcher,mut out: AskOutput,base: str,body: str) -> Result<AskStream,str>
+needs { ImageNative,MdParser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals } {
+    defer { let _ = ImageNative.gpt_stop() }
+    let stream = AskStream {}
+    let _ = gpt_begin(mut stream,base,body,out.timeout)?
+    let plain_preview = !out.quiet_reply && !out.rich && !out.flags.json &&
+        !out.flags.allow_read && out.flags.mcp.is_empty() && out.flags.local_names.is_empty() &&
+        !out.flags.code_enabled && skill_search_defs(out.flags.skill_run).is_empty()
+    // Coalesce the start of a plain stream so a terminal failure in the same
+    // burst wins over tentative text. Longer tool-free streams remain live;
+    // bytes already sent to a pipe cannot be withdrawn on a later failure.
+    let preview_at: u64 = 0
+    out.activity = std.sys.Clock.now()
+    loop {
+        if ask_interruption(watcher,out) is .Some(err) { return .Err(err) }
+        if !out.web_rid.is_empty() && !ws_tick(mut out) { return .Err("web run interrupted") }
+        if !ask_spin(mut out,std.sys.Clock.now()) { return .Err("cannot write progress") }
+        let status = ImageNative.step(if out.interactive { 1 } else { 0 })
+        if status == 4 {
+            let key = ui_key()?
+            if key == "<esc>" || key == "<ctrl-c>" || key == "<eof>" { return .Err("interrupted") }
+        }
+        let web = !out.web_rid.is_empty()
+        let done = gpt_pump(mut stream,status,if web { .WebText } else { .General })?
+        if web && (!stream.turn.tool_calls.is_empty() || !ws_delta(mut out,stream.turn.content)) { return .Err("web stream failed") }
+        if out.quiet_reply && stream.turn.content.len() > EDIT_REPLY_LIMIT { return .Err("edit provider reply exceeds 256 KiB") }
+        if plain_preview && preview_at == 0 && !stream.turn.content.is_empty() {
+            preview_at = std.sys.Clock.now() + 150_000_000
+        }
+        let preview_ready = plain_preview && !done && preview_at != 0 && std.sys.Clock.now() >= preview_at
+        if !out.quiet_reply && (out.rich || out.flags.json || preview_ready) && stream.turn.tool_calls.is_empty() {
+            if !ask_update(mut out, stream.turn.content,false) { return .Err("cannot write answer") }
+        }
+        if done { return .Ok(stream) }
+    }
+}
+
+priv fn gpt_info(watcher: std.sys.SignalWatcher,mut page: InfoPage,base: str,body: str) -> InfoOutcome
+needs { ImageNative,MdParser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals } {
+    defer { let _ = ImageNative.gpt_stop() }
+    let stream = AskStream {}
+    if gpt_begin(mut stream,base,body,120000000000) is .Err(message) { return .Failed { message: message.clone() } }
+    loop {
+        let signal = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Interrupted }
+        if signal.is_some() { return .Interrupted }
+        let status = ImageNative.step(1)
+        if status == 4 && info_input(mut page) != .Ok(true) { return .Closed }
+        let done = match gpt_pump(mut stream,status) {
+            .Ok(v) => v,
+            .Err(message) => return .Failed { message: message.clone() },
+        }
+        if page.stream.text.len() != stream.turn.content.len() { page.dirty = true; page.stream.text = stream.turn.content.clone() }
+        if done { page.stream.done = true; return .Finished }
+        if info_refresh(mut page,false) is .Err(message) { return .Failed { message: message.clone() } }
+    }
+}
+
+priv fn gpt_exec(base: str, body: str, active: bool, spinner: bool, tint: str) -> Result<Option<V03HttpResponse>,str>
+needs { ImageNative,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Tty,std.sys.Env } {
+    defer { let _ = ImageNative.gpt_stop() }
+    let stream = AskStream {}
+    let _ = gpt_begin(mut stream,base,body,120000000000)?
+    let start = std.sys.Clock.now()
+    let last = start
+    loop {
+        let status = ImageNative.step(if active { 1 } else { 0 })
+        if status == 4 {
+            let key = ui_key()?
+            if key == "<esc>" || key == "<ctrl-c>" || key == "<eof>" { return .Ok(.None) }
+        }
+        let now = std.sys.Clock.now()
+        if active && spinner && now-last >= UI_SPIN_NS {
+            let frame = ui_progress(now-start,ui_color(),"Thinking",true,ui_size().cols.to_u64(),tint)
+            let _ = ui_write("\r\x1b[2K$frame")?
+            last = now
+        }
+        if gpt_pump(mut stream,status)? { break }
+    }
+    if stream.turn.tool_calls.is_empty() { return .Err("ChatGPT returned no structured command suggestions") }
+    let calls = code_calls(stream)?
+    let wire = "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"role\":\"assistant\",\"tool_calls\":["
+    for i in 0..calls.len() {
+        if i>0 { wire.push(",") }
+        let name = std.json.encode(calls[i].name)
+        let args = std.json.encode(calls[i].arguments)
+        wire.push("{\"type\":\"function\",\"function\":{\"name\":$name,\"arguments\":$args}}")
+    }
+    wire.push("]}}]}")
+    .Ok(.Some(V03HttpResponse { status: 200, content: wire }))
+}

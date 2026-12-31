@@ -1,0 +1,93 @@
+namespace harness
+
+// Unavailable tools are recognized only in the scoped chat manifest decoder.
+// Keep them in the ceiling; an unavailable-only ceiling is still a ceiling.
+pub fn j52_policy_unavailable_tool(name: str) -> bool {
+    name == "session_search" || name == "session_read"
+}
+
+priv fn j52_policy_bool(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    value.kind()? != .Null && value.as_bool()?
+}
+
+priv fn j52_policy_int(value: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    if value.kind()? == .Null { return 0 }
+    value.as_i64()?
+}
+
+priv fn j52_policy_wildcard(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if value.kind()? != .Array { return false }
+    let items = value.clone()
+    let .Some(item) = items.next_elem()? else { return false }
+    item.kind()? == .Str && item.as_str()? == "*" && items.next_elem()?.is_none()
+}
+
+priv fn j52_policy_empty_mapping(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if value.kind()? == .Null { return true }
+    if value.kind()? != .Object { return false }
+    let fields = value.clone()
+    fields.next_field()?.is_none()
+}
+
+// This projection returns only whether a fixed inactivity label is needed.
+// It must never be used to configure a tool, history access, or approval.
+pub fn j52_policy_field(group: str, value: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    if group == "search" || group == "session_history" { return .Ok(j52_policy_bool(value)?) }
+    if group != "shell" && group != "spawn" && group != "memory" { return .Err("unknown inert agent feature") }
+    if value.kind()? == .Null { return .Ok(false) }
+    if value.kind()? != .Object { return .Err("agent feature settings must be a mapping") }
+    let active = false
+    let fields = value.clone()
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let item = field.value
+        if group == "shell" {
+            match key {
+                "auto_run" => { if j52_policy_bool(item)? { active = true } },
+                "allow" => {
+                    if item.kind()? != .Null {
+                        if !j52_policy_wildcard(item)? { return .Err("agent shell allowlist restrictions are unsupported") }
+                        active = true
+                    }
+                },
+                "scripts" => {
+                    if !j52_policy_empty_mapping(item)? {
+                        return .Err("agent named shell scripts are unsupported")
+                    }
+                },
+                _ => return .Err("unknown field in agent shell settings"),
+            }
+        } else if group == "spawn" {
+            match key {
+                "max_parallel" | "max_swarm_parallel" => {
+                    let n = j52_policy_int(item)?
+                    if n < 0 { return .Err("agent spawn limits must be nonnegative integers") }
+                    if n > 0 { active = true }
+                },
+                "max_depth" | "timeout" => {
+                    if j52_policy_int(item)? != 0 { return .Err("agent spawn depth and timeout restrictions are unsupported") }
+                },
+                "allowed_agents" => {
+                    if item.kind()? != .Null { return .Err("agent spawn allowlist restrictions are unsupported") }
+                },
+                "agent_models" => {
+                    if !j52_policy_empty_mapping(item)? {
+                        return .Err("agent spawn model restrictions are unsupported")
+                    }
+                },
+                _ => return .Err("unknown field in agent spawn settings"),
+            }
+        } else {
+            match key {
+                "insights_expansion" => { if j52_policy_bool(item)? { active = true } },
+                "insights_max_tokens" => {
+                    let n = j52_policy_int(item)?
+                    if n < 0 { return .Err("agent insight token budget must be nonnegative") }
+                    if n > 0 { active = true }
+                },
+                _ => return .Err("unknown field in agent memory settings"),
+            }
+        }
+    }
+    .Ok(active)
+}

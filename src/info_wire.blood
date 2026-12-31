@@ -1,0 +1,107 @@
+namespace harness
+
+// Parse a cumulative HTTP response without waiting for the whole body. Keep
+// its contents as bytes: a socket read may end inside a UTF-8 code point.
+pub fn info_wire(rx: [u8], eof: bool) -> Result<InfoWire, str> {
+    let header_bytes = std.num.min(rx.len(), V03_HEADER_LIMIT)
+    let end = v03_header_end(rx[0..header_bytes])
+    if end == 0 {
+        if eof || header_bytes == V03_HEADER_LIMIT {
+            return .Err(v03_http_error_text(V03HttpError.BadResponse))
+        }
+        return .Ok(InfoWire {})
+    }
+    let head = v03_parse_head(rx[0..end - 4]) catch {
+        V03HttpError.BadResponse => return .Err(v03_http_error_text(V03HttpError.BadResponse)),
+        V03HttpError.ResponseTooLarge => return .Err(v03_http_error_text(V03HttpError.ResponseTooLarge)),
+        _ => return .Err(v03_http_error_text(V03HttpError.BadResponse)),
+    }
+    let raw = rx[end..rx.len()]
+    let body = std.bytes.Bytes.new()
+    let complete = match head.framing {
+        .ContentLength { len } => {
+            body.push_bytes(raw[0..std.num.min(raw.len(), len)])
+            raw.len() >= len
+        },
+        .Chunked => info_chunks(raw, mut body)?,
+        .UntilClose => {
+            if raw.len() > V03_BODY_LIMIT {
+                return .Err(v03_http_error_text(V03HttpError.ResponseTooLarge))
+            }
+            body.push_bytes(raw)
+            eof
+        },
+    }
+    if body.len() > V03_BODY_LIMIT {
+        return .Err(v03_http_error_text(V03HttpError.ResponseTooLarge))
+    }
+    if eof && !complete {
+        return .Err(v03_http_error_text(V03HttpError.BadResponse))
+    }
+    .Ok(InfoWire { status: head.status, body, complete })
+}
+
+priv fn info_wire_sample(raw: str, eof: bool) -> Result<InfoWire, str> {
+    let bytes = std.bytes.of_str(raw)
+    info_wire(bytes.view_of(), eof)
+}
+
+test "info wire waits for a complete HTTP head" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r"
+    let .Ok(wire) = info_wire_sample(raw, false) else { assert false; return }
+    assert wire.status == 0
+    assert wire.body.is_empty()
+    assert !wire.complete
+    assert info_wire_sample(raw, true).is_err()
+    assert info_wire_sample("HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n", false).is_err()
+    assert info_wire_sample("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n", false).is_err()
+}
+
+test "info wire exposes length-delimited bytes early" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"
+    let .Ok(partial) = info_wire_sample(raw, false) else { assert false; return }
+    assert partial.status == 200
+    assert partial.body.to_str()? == "hel"
+    assert !partial.complete
+    assert info_wire_sample(raw, true).is_err()
+    let .Ok(full) = info_wire_sample("${raw}lo", false) else { assert false; return }
+    assert full.body.to_str()? == "hello"
+    assert full.complete
+}
+
+test "info wire keeps an incomplete UTF-8 sequence as bytes" {
+    let bytes = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\né")
+    let .Ok(partial) = info_wire(bytes[0..bytes.len() - 1], false) else { assert false; return }
+    assert partial.body.len() == 1
+    assert !partial.complete
+    let .Ok(full) = info_wire(bytes.view_of(), false) else { assert false; return }
+    assert full.body.to_str()? == "é"
+    assert full.complete
+}
+
+test "info wire completes close-delimited responses only on EOF" {
+    let raw = "HTTP/1.0 500 Error\r\nContent-Type: text/plain\r\n\r\nerror"
+    let .Ok(partial) = info_wire_sample(raw, false) else { assert false; return }
+    assert partial.status == 500
+    assert partial.body.to_str()? == "error"
+    assert !partial.complete
+    let .Ok(full) = info_wire_sample(raw, true) else { assert false; return }
+    assert full.body.to_str()? == "error"
+    assert full.complete
+}
+
+test "info wire delegates chunks and rejects a truncated chunked response" {
+    let prefix = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel"
+    let .Ok(split) = info_wire_sample(prefix, false) else { assert false; return }
+    assert split.body.to_str()? == "hel"
+    assert !split.complete
+    let raw = "${prefix}lo\r\n"
+    let .Ok(partial) = info_wire_sample(raw, false) else { assert false; return }
+    assert partial.status == 200
+    assert partial.body.to_str()? == "hello"
+    assert !partial.complete
+    assert info_wire_sample(raw, true).is_err()
+    let .Ok(full) = info_wire_sample("${raw}0\r\n\r\n", false) else { assert false; return }
+    assert full.body.to_str()? == "hello"
+    assert full.complete
+}

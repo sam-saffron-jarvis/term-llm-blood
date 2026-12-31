@@ -1,0 +1,176 @@
+namespace harness
+
+pub struct SwarmArgs {
+    pub agent: str = "",
+    pub prompt: str = "",
+    pub file: str = "",
+    pub selector: str = "",
+    pub count: i64 = 0,
+    pub concurrency: i64 = 0,
+    pub max_turns: i64 = 0,
+    pub json: bool = false,
+    pub tools: Option<Vec<str>> = .None,
+}
+
+pub struct SwarmAssignment {
+    pub agent: str,
+    pub model: str = "",
+    pub prompt: str,
+    pub count: i64 = 1,
+}
+
+pub struct SwarmMember {
+    pub id: str,
+    pub agent: str,
+    pub selector: str,
+    pub prompt: str,
+}
+
+pub struct SwarmPlan {
+    pub members: Vec<SwarmMember>,
+    pub tools: Vec<str>,
+}
+
+pub fn swarm_validate_tools(names: [str]) -> Result<bool, str> {
+    let read = false
+    let post = false
+    for name in names {
+        match name {
+            "board_read" => {
+                if read { return .Err("duplicate swarm tool: board_read") }
+                read = true
+            },
+            "board_post" => {
+                if post { return .Err("duplicate swarm tool: board_post") }
+                post = true
+            },
+            _ => return .Err("unknown swarm tool; available tools: board_read, board_post"),
+        }
+    }
+    .Ok(true)
+}
+
+pub fn swarm_tools(text: str) -> Result<Vec<str>, str> {
+    let trimmed = b33_trim_space(text)
+    if trimmed == "none" { return .Ok([]) }
+    let missing = "--swarm-tools requires comma-separated tool names or 'none'"
+    if trimmed.is_empty() || trimmed.ends_with(",") { return .Err(missing) }
+    let names: Vec<str> = []
+    for part in trimmed.split(",") {
+        let name = b33_trim_space(part)
+        if name.is_empty() { return .Err(missing) }
+        names.push(name)
+    }
+    let _ = swarm_validate_tools(names.view_of())?
+    .Ok(names)
+}
+
+priv fn swarm_select_tools(declared: Option<Vec<str>>, override_tools: Option<Vec<str>>) -> Result<Vec<str>, str> {
+    // An override replaces a valid declaration; it must not mask a bad one.
+    if declared is .Some(names) {
+        if swarm_validate_tools(names.view_of()) is .Err(message) {
+            return .Err("swarm manifest static subset: $message")
+        }
+    }
+    if override_tools is .Some(names) {
+        let _ = swarm_validate_tools(names.view_of())?
+        let copy: Vec<str> = []
+        for name in names.view_of() { copy.push(name.clone()) }
+        return .Ok(move copy)
+    }
+    if declared is .Some(names) {
+        let copy: Vec<str> = []
+        for name in names.view_of() { copy.push(name.clone()) }
+        return .Ok(move copy)
+    }
+    .Ok(["board_read", "board_post"])
+}
+
+priv fn swarm_expand(assignments: [SwarmAssignment], fallback: str) -> Result<Vec<SwarmMember>, str> {
+    if assignments.is_empty() { return .Err("swarm must contain at least one assignment") }
+    let total: i64 = 0
+    let row: u64 = 0
+    // Validate the whole roster and bound aggregate size before expanding it.
+    for item in assignments {
+        row += 1
+        if !agent_registry_name(item.agent) || item.agent.starts_with("@") || b33_trim_space(item.agent) != item.agent {
+            return .Err("swarm assignment $row: invalid agent name")
+        }
+        if item.prompt.len() > 65536 {
+            return .Err("swarm assignment $row: prompt exceeds 64 KiB")
+        }
+        if b33_trim_space(item.prompt).is_empty() {
+            return .Err("swarm assignment $row: prompt must not be blank")
+        }
+        if item.count < 1 || item.count > 128 {
+            return .Err("swarm assignment $row: count must be between 1 and 128")
+        }
+        if item.count > 128 - total { return .Err("swarm cannot exceed 128 members") }
+        total += item.count
+    }
+
+    let members: Vec<SwarmMember> = []
+    for item in assignments {
+        let model = b33_trim_space(item.model)
+        let selector = if model.is_empty() { fallback.clone() } else { model }
+        let i: i64 = 0
+        while i < item.count {
+            let n = members.len() + 1
+            let id = if n < 10 { "w0$n" } else { "w$n" }
+            members.push(SwarmMember { id: id, agent: item.agent.clone(), selector: selector.clone(), prompt: item.prompt.clone() })
+            i += 1
+        }
+    }
+    .Ok(members)
+}
+
+pub fn swarm_plan(opts: SwarmArgs) -> Result<SwarmPlan, str> needs { SwarmNative } {
+    if opts.concurrency < 0 || opts.concurrency > 128 {
+        return .Err("swarm concurrency must be between 0 and 128")
+    }
+    if opts.max_turns < 0 { return .Err("swarm max-turns must not be negative") }
+
+    let (assignments, declared): (Vec<SwarmAssignment>, Option<Vec<str>>) = if !opts.file.is_empty() {
+        if !opts.agent.is_empty() || !opts.prompt.is_empty() || opts.count != 0 {
+            return .Err("a swarm manifest cannot be combined with an agent, prompt, or count")
+        }
+        swarm_manifest(opts.file)?
+    } else {
+        let agent = if opts.agent.is_empty() { "developer" } else { opts.agent.clone() }
+        let count = if opts.count == 0 { 1 } else { opts.count }
+        let inline: Vec<SwarmAssignment> = [SwarmAssignment { agent: agent, prompt: opts.prompt.clone(), count: count }]
+        (inline, .None)
+    }
+    let tools = swarm_select_tools(declared, opts.tools)?
+    let members = match swarm_expand(assignments.view_of(), b33_trim_space(opts.selector)) {
+        .Ok(value) => move value,
+        .Err(message) => {
+            if !opts.file.is_empty() { return .Err("swarm manifest static subset: $message") }
+            return .Err(message)
+        },
+    }
+    .Ok(SwarmPlan { members: members, tools: tools })
+}
+
+test "swarm plans expand in stable order and enforce the aggregate bound" {
+    let items: Vec<SwarmAssignment> = [
+        SwarmAssignment { agent: "developer", prompt: " sample ", count: 9 },
+        SwarmAssignment { agent: "reviewer", model: " chatgpt:override ", prompt: "two", count: 119 },
+    ]
+    let .Ok(members) = swarm_expand(items.view_of(), "chatgpt:fallback") else { assert false; return }
+    assert members.len() == 128
+    assert members[0].id == "w01" && members[8].id == "w09" && members[9].id == "w10"
+    assert members[8].prompt == " sample " && members[8].selector == "chatgpt:fallback"
+    assert members[127].id == "w128" && members[127].agent == "reviewer" && members[127].selector == "chatgpt:override"
+    items.push(SwarmAssignment { agent: "developer", prompt: "overflow" })
+    assert swarm_expand(items.view_of(), "") is .Err(_)
+}
+
+test "swarm tools reject invalid declarations even with an override" {
+    assert swarm_tools("board_read, board_read") is .Err(_)
+    assert swarm_tools("board_post,") is .Err(_)
+    assert swarm_tools("unknown") is .Err(_)
+    let .Ok(disabled) = swarm_tools(" none ") else { assert false; return }
+    assert disabled.is_empty()
+    assert swarm_select_tools(.Some(["unknown"]), .Some(disabled)) is .Err(_)
+}

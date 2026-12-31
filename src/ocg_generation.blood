@@ -1,0 +1,72 @@
+namespace harness
+
+priv const OCG_GENERATION_INVALID: str = "invalid OpenCode Go Gemini generation options"
+
+priv fn ocg_generation(body: str, target: OcTarget) -> Result<str,str> {
+    let (syntax_error, _) = b22_json_error(body)
+    if !syntax_error.is_empty() { return .Err(OCG_GENERATION_INVALID) }
+    ocg_generation_decode(body, target) catch { _ => .Err(OCG_GENERATION_INVALID) }
+}
+
+priv fn ocg_generation_decode(body: str, target: OcTarget) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    let fields = std.json.Cursor.new(body)
+    if b09_check_fragment(body)? != .Object || !oc_assistant_unique(fields)? { return .Err(OCG_GENERATION_INVALID) }
+
+    let out = "{"
+    let effort = target.effort.clone()
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let value = field.value
+        match key {
+            "max_tokens" => {
+                let raw = std.text.from_utf8_slice(value.raw()?)?
+                let maximum = oc_limit(raw, target.limit)?
+                ocg_generation_member(mut out, "maxOutputTokens", maximum)
+            },
+            "temperature" | "top_p" => {
+                if value.kind()? != .Number { return .Err(OCG_GENERATION_INVALID) }
+                let name = if key == "top_p" { "topP" } else { "temperature" }
+                ocg_generation_member(mut out, name, std.text.from_utf8_slice(value.raw()?)?)
+            },
+            "reasoning_effort" => {
+                if value.kind()? != .Null {
+                    let explicit = value.as_str()?
+                    if !explicit.trim().is_empty() { effort = explicit.clone() }
+                }
+            },
+            _ => (),
+        }
+    }
+    let level = ocg_level(effort)?
+    if !level.is_empty() {
+        let thinking = "{\"thinkingLevel\":${std.json.encode(level)}}"
+        ocg_generation_member(mut out, "thinkingConfig", thinking)
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+priv fn ocg_generation_member(mut out: str, key: str, raw: str) {
+    if out.len() > 1 {
+        b09_push_member(mut out, key, raw)
+    } else {
+        out.push(std.json.encode(key))
+        out.push(":")
+        out.push(raw)
+    }
+}
+
+test "Gemini generation translates explicit options and omits absent options" {
+    let target = OcTarget { model: "gemini-4-argon", effort: "high", limit: 1024 }
+    let body = r#"{"max_tokens":1025,"temperature":0,"top_p":9e-1,"reasoning_effort":"low","tools":[],"generationConfig":null}"#
+    assert ocg_generation(body, target) == .Ok(r#"{"maxOutputTokens":1024,"temperature":0,"topP":9e-1,"thinkingConfig":{"thinkingLevel":"LOW"}}"#)
+    assert ocg_generation(r#"{"reasoning_effort":" "}"#, target) == .Ok(r#"{"thinkingConfig":{"thinkingLevel":"HIGH"}}"#)
+    assert ocg_generation("{}", OcTarget { model: "gemini-4-argon", limit: 1024 }) == .Ok("{}")
+}
+
+test "Gemini generation rejects malformed options" {
+    let target = OcTarget { model: "gemini-4-argon" }
+    for raw in [r#"{"max_tokens":1.0}"#, r#"{"temperature":"0"}"#, r#"{"top_p":null}"#, r#"{"reasoning_effort":true}"#, r#"{"top_p":0,"top_p":1}"#] {
+        assert ocg_generation(raw, target).is_err()
+    }
+}

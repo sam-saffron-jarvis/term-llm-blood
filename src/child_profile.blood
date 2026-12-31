@@ -1,0 +1,95 @@
+namespace harness
+
+pub struct ChildProfile {
+    pub system: str = "",
+    pub read: bool = false,
+    pub max_turns: i64 = 0,
+}
+
+priv fn child_manifest_profile(profile: AgentProfile, ceiling: str) -> ChildProfile {
+    // Only an installed manifest's explicit grant can authorize child reads.
+    // Embedded tool lists describe the agent, not an opt-in to the child scope.
+    let read = false
+    if profile.source != "builtin" && ceiling == "read" && agent_has(profile.enabled.view_of(), "read_file") {
+        let (names, _) = agent_limit_tools(profile, "read_file", false)
+        read = names == "read_file"
+    }
+    let max_turns = if profile.max_turns > 0 && profile.max_turns < 8 { profile.max_turns } else { 8 }
+    ChildProfile { system: profile.system.clone(), read, max_turns }
+}
+
+// The native legacy reader cannot distinguish installed text from its own
+// default/developer fallback. Read those two installed prompts without fallback
+// so disabling built-ins cannot accidentally admit either native default.
+priv fn child_legacy_system(name: str) -> Result<Option<str>,str> needs { ProfileNative, std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if !home.starts_with("/") || home.len() <= 1 { return .Ok(.None) }
+    if !agent_registry_safe_path(home) { return .Err("unsafe legacy agent directory") }
+    for part in home.split("/") {
+        if part == "." { return .Err("unsafe legacy agent directory") }
+    }
+    let .Some(raw) = bundle_read("$home/.config/term-llm/agents", name, "system.md")? else { return .Ok(.None) }
+    let system = raw.replace("\r\n", "\n")
+    for c in system.chars() {
+        if (c < 0x20 && c != '\t' && c != '\n') || (c >= 0x7f && c <= 0x9f) {
+            return .Err("installed agent profile must be plain UTF-8 text")
+        }
+    }
+    if system.is_empty() { return .Err("installed agent profile must be plain UTF-8 text") }
+    .Ok(.Some(move system))
+}
+
+pub fn child_profile(cfg: CliConfig, name: str, ceiling: str, provider: str = "", model: str = "") -> Result<ChildProfile,str>
+needs { ProfileNative, McpNative, std.sys.Env } {
+    if ceiling != "none" && ceiling != "read" { return .Err("invalid child profile ceiling") }
+    let native_default = name == "default" || name == "developer"
+    if (agent_find_named(cfg, name)?) is .Some(profile) {
+        if profile.source == "builtin" {
+            // Never apply profile defaults to a child: use its inherited route.
+            let _ = builtin_route_check(profile, cfg, provider, model)?
+            if native_default && (child_legacy_system(name)?) is .Some(system) {
+                return .Ok(ChildProfile { system: move system })
+            }
+        }
+        return .Ok(child_manifest_profile(profile, ceiling))
+    }
+    // Exact lookup propagates malformed/unsafe manifest errors. Absent a typed
+    // profile, still honor the policy for the native default/developer routes.
+    if native_default {
+        let installed = child_legacy_system(name)?
+        if installed.is_none() && !builtin_enabled(cfg)? {
+            return .Err("installed agent profile unavailable; builtin agents disabled")
+        }
+        let legacy = AgentProfile { key: name.clone(), name: name.clone(), source: "builtin" }
+        let policy = agent_preferences(legacy, cfg.profiles.settings_json)?
+        let _ = builtin_route_check(policy, cfg, provider, model)?
+        if installed is .Some(system) { return .Ok(ChildProfile { system: move system }) }
+    }
+    // The native fallback remains tool-less and does not select a model.
+    let key = std.json.encode(name)
+    let system = local_native("legacy_agent", "{\"name\":$key}")?
+    .Ok(ChildProfile { system: move system })
+}
+
+test "child manifest read requires both the native ceiling and an explicit manifest grant" {
+    let profile = AgentProfile { system: "literal system", enabled: ["read_file", "shell"], skills: "unused", max_turns: 3 }
+    let child = child_manifest_profile(profile, "read")
+    assert child.read && child.max_turns == 3 && child.system == "literal system"
+    assert !child_manifest_profile(profile, "none").read
+    assert !child_manifest_profile(AgentProfile {}, "read").read
+    assert !child_manifest_profile(AgentProfile { enabled: ["grep"] }, "read").read
+    assert !child_manifest_profile(AgentProfile { pref_enabled: ["read_file"] }, "read").read
+    let builtin = AgentProfile { source: "builtin", enabled: ["read_file"], pref_enabled: ["read_file"] }
+    assert !child_manifest_profile(builtin, "read").read
+}
+
+test "child preferences can remove read and manifest turns are bounded" {
+    let restricted = AgentProfile { enabled: ["read_file"], pref_disabled: ["read_file"], max_turns: 500 }
+    let child = child_manifest_profile(restricted, "read")
+    assert !child.read && child.max_turns == 8
+    assert !child_manifest_profile(AgentProfile { enabled: ["read_file"], pref_enabled: ["grep"] }, "read").read
+    assert child_manifest_profile(AgentProfile {}, "none").max_turns == 8
+    assert child_manifest_profile(AgentProfile { max_turns: -2 }, "none").max_turns == 8
+    let legacy = ChildProfile {}
+    assert !legacy.read && legacy.max_turns == 0
+}

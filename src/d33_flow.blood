@@ -1,0 +1,81 @@
+namespace harness
+
+priv fn d33_get_status(status: u64) -> Result<bool,str> {
+    if status == 200 { return .Ok(true) }
+    if status == 1 { return .Err("delegated provider request timed out") }
+    if status == 0 { return .Err("delegated provider transport failed") }
+    return .Err("delegated provider request failed (HTTP $status)")
+}
+
+// Only read successful, bounded GET replies. Error bodies never enter Blood.
+priv fn d33_document(status: u64, limit: u64) -> Result<str,str> needs { ImageNative } {
+    let _ = d33_get_status(status)?
+    let out = std.bytes.Bytes.zeroed(limit)
+    let n = ImageNative.d33_read(mut out.slice_mut(0,out.len()))
+    if n == 0 || n > limit { return .Err("invalid or oversized delegated provider response") }
+    let doc = out.to_str_range(0,n) catch { std.Malformed { .. } => return .Err("invalid delegated provider response encoding") }
+    .Ok(doc)
+}
+
+priv fn d33_provider_name() -> Result<str,str> needs { ImageNative } {
+    let out = std.bytes.Bytes.zeroed(128)
+    let n = ImageNative.d33_name(mut out.slice_mut(0,out.len()))
+    if n == 0 || n > out.len() { return .Err("invalid delegated provider name") }
+    let name = out.to_str_range(0,n) catch { std.Malformed { .. } => return .Err("invalid delegated provider name") }
+    if !pv_selector_valid_name(name) { return .Err("invalid delegated provider name") }
+    .Ok(name)
+}
+
+priv fn d33_request_model(body: str) -> Result<str,str> {
+    match oc_request_model(body) {
+        .Ok(model) => .Ok(move model),
+        .Err(_) => .Err("invalid provider request model"),
+    }
+}
+
+// C identifies the already-selected provider (including a Guardian override).
+// Only a pre-dispatch 'unhandled' result can proceed to the legacy transport.
+priv fn d33_begin(mut stream: AskStream, body: str, ms: u64) -> Result<bool,str> needs { ImageNative } {
+    let model = d33_request_model(body)?
+    let state = ImageNative.d33_start(std.bytes.of_str(""),std.bytes.of_str(""),std.bytes.of_str(model),ms)
+    if state == 3 { return .Ok(false) }
+    if state != 2 { return .Err("cannot open delegated provider route; check provider policy and proxy configuration") }
+    stream.d33_name = d33_provider_name()?
+    stream.d33_pending = body.clone()
+    .Ok(true)
+}
+
+priv fn d33_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs { ImageNative } {
+    if status == 3 || status == 4 { return .Ok(false) }
+    let doc = d33_document(status,1048576)?
+    let model = d33_request_model(stream.d33_pending)?
+    let mount = d33_route(doc,stream.d33_name,model)?
+    let _ = d34_compatible(doc,stream.d33_name)?
+    let target = model.clone()
+    let thinking = ""
+    if stream.d33_name == "gemini" {
+        let (base, settings) = d34_think(model)?
+        target = move base
+        thinking = move settings
+    }
+    if stream.d33_name == "zen" { stream.d33_pending = d34_zbody(stream.d33_pending)? }
+    let suffix = d33_suffix(stream.d33_name,target,false)?
+    if ImageNative.d33_submit(std.bytes.of_str(mount),std.bytes.of_str(suffix),std.bytes.of_str(stream.d33_pending),std.bytes.of_str(thinking)) != 1 {
+        return .Err("cannot start delegated provider request; check request capabilities and deadline")
+    }
+    stream.d33_pending = ""
+    stream.d33_name = ""
+    .Ok(false)
+}
+
+test "delegated provider GET errors distinguish timeout, transport and HTTP status" {
+    assert d33_get_status(200) == .Ok(true)
+    assert d33_get_status(1) == .Err("delegated provider request timed out")
+    assert d33_get_status(0) == .Err("delegated provider transport failed")
+    assert d33_get_status(403) == .Err("delegated provider request failed (HTTP 403)")
+}
+
+test "delegated provider model comes only from the original envelope" {
+    assert d33_request_model("{\"nested\":{\"model\":\"wrong\"},\"mo\\u0064el\":\"vendor/model-v1\"}") == .Ok("vendor/model-v1")
+    assert d33_request_model("{\"model\":\"one\",\"model\":\"two\"}") == .Err("invalid provider request model")
+}

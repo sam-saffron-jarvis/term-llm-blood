@@ -1,0 +1,107 @@
+namespace harness
+
+// Frames contain printable text, LF and our own SGR styles. Remove styles
+// before measuring so a styled span (even inside a grapheme) adds no cells.
+priv fn ui_paint_plain(frame: str) -> str {
+    let plain = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < frame.len() {
+        if frame.byte(i) == 0x1B && frame.byte(i + 1) == '[' {
+            let end = i + 2
+            while end < frame.len() && ((frame.byte(end) >= '0' && frame.byte(end) <= ':') || frame.byte(end) == ';') {
+                end += 1
+            }
+            if end < frame.len() && frame.byte(end) == 'm' {
+                plain.push(frame[start..i])
+                i = end + 1
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    plain.push(frame[start..])
+    plain
+}
+
+priv fn ui_paint_rows(frame: str, width: u64, height: u64) -> u64 {
+    if frame.is_empty() { return 0 }
+    let plain = ui_paint_plain(frame)
+    let rows: u64 = 1
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < plain.len() && rows < height {
+        if plain.byte(i) == '\n' {
+            rows += 1
+            col = 0
+            i += 1
+        } else {
+            let cluster = std.text.cluster_at(plain, i)
+            let cells = std.num.min(cluster.width, width)
+            if cells > width - col {
+                rows += 1
+                col = 0
+            }
+            // Reaching the right edge only sets pending autowrap. A newline
+            // there advances one row, not two; zero-width text never wraps.
+            col += cells
+            i = cluster.end
+        }
+    }
+    rows
+}
+
+priv fn ui_paint_bytes(frame: str, previous: u64) -> str {
+    if frame.is_empty() && previous == 0 { return "" }
+    let bytes = "\r"
+    // Clear only the rows the old frame owned. Start at the current (last)
+    // row and walk up, so even a shorter repaint leaves no stale content.
+    if previous > 0 {
+        bytes.push("\u{1b}[2K")
+        for i in 1..previous {
+            bytes.push("\u{1b}[1A\u{1b}[2K")
+        }
+    }
+    bytes.push(frame.replace("\n", "\r\n"))
+    bytes
+}
+
+pub fn ui_paint(frame: str, previous: u64, width: u64, height: u64) -> Result<u64, str> needs { std.sys.Stdio } {
+    let cols: u64 = if width == 0 { 80 } else { width }
+    let rows: u64 = if height == 0 { 24 } else { height }
+    let bytes = ui_paint_bytes(frame, std.num.min(previous, rows))
+    if !bytes.is_empty() {
+        match ui_write(bytes) {
+            .Ok(_) => (),
+            .Err(message) => return .Err(message),
+        }
+    }
+    // Rows scrolled off the top are no longer addressable by cursor-up.
+    .Ok(ui_paint_rows(frame, cols, rows))
+}
+
+test "inline painter counts visual rows with delayed wrap and styled Unicode" {
+    assert ui_paint_rows("", 4, 24) == 0
+    assert ui_paint_rows("abcd\n\nx", 4, 24) == 3
+    assert ui_paint_rows("ab界x", 4, 24) == 2
+    assert ui_paint_rows("abc界xy", 4, 24) == 2
+    assert ui_paint_rows("a界界界", 3, 24) == 3
+    assert ui_paint_rows("\u{1b}[38;2;1;2;3mabcd\u{1b}[m\u{0301}", 4, 24) == 1
+    assert ui_paint_rows("abcdx\ny\nz", 4, 2) == 2
+}
+
+test "inline painter clears only owned rows and emits no trailing newline" {
+    assert ui_paint_bytes("a\nb", 0) == "\ra\r\nb"
+    assert ui_paint_bytes("x", 3) == "\r\u{1b}[2K\u{1b}[1A\u{1b}[2K\u{1b}[1A\u{1b}[2Kx"
+    assert ui_paint_bytes("", 1) == "\r\u{1b}[2K"
+    assert ui_paint_bytes("", 0) == ""
+}
+
+test "inline painter clamps both previous and new extents to the visible screen" {
+    provide { std.sys.Stdio.Capture } {
+        assert ui_paint("abcde\nlast", 100, 4, 2) is .Ok(2)
+        assert (std.sys.Stdio.Capture.stderr_text()?) == "\r\u{1b}[2K\u{1b}[1A\u{1b}[2Kabcde\r\nlast"
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}

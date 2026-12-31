@@ -1,0 +1,87 @@
+#define _GNU_SOURCE
+#include "swarm_native.h"
+#include "lt.h"
+
+#include <errno.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static int board_fd = -1;
+static bool parent_active, child_checked;
+
+enum { SWARM_SLOTS = 128, CHILD_BOARD_FD = 3 };
+
+size_t sw_packet(bool ok, const void *data, size_t len, uint8_t *out, size_t cap) {
+    if (!out || len >= cap || (len && !data)) return 0;
+    out[0] = ok ? '+' : '-';
+    if (len) memcpy(out + 1, data, len);
+    return len + 1;
+}
+
+size_t sw_error(const char *error, uint8_t *out, size_t cap) {
+    return sw_packet(false, error, strlen(error), out, cap);
+}
+
+static bool is(const uint8_t *data, size_t len, const char *text) {
+    return len == strlen(text) && !memcmp(data, text, len);
+}
+
+uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
+                    size_t len, uint64_t slot, uint8_t *out, size_t cap) {
+    if (!out || !cap) return 0;
+    if (is(op, op_len, "manifest") && !slot && !parent_active && !child_checked)
+        return sw_manifest(payload, len, out, cap);
+    if (is(op, op_len, "begin") && !slot && !parent_active && !child_checked) {
+        if (len && !is(payload, len, "board")) return sw_error("invalid swarm board selection", out, cap);
+        size_t n = sw_proc_begin(lt_img_root(), out, cap);
+        if (!n || out[0] != '+') return n;
+        if (len) {
+            board_fd = sw_board_create();
+            if (board_fd < 0) {
+                (void)sw_proc_stop(out, cap);
+                return sw_error("cannot create swarm board", out, cap);
+            }
+        }
+        parent_active = true;
+        return n;
+    }
+    if (is(op, op_len, "child_check") && !len && !slot && !parent_active && !child_checked) {
+        bool board;
+        if (!sw_proc_child_check(&board)) return sw_error("invalid swarm worker launch", out, cap);
+        child_checked = true;
+        if (board) board_fd = CHILD_BOARD_FD;
+        return sw_packet(true, NULL, 0, out, cap);
+    }
+    if (is(op, op_len, "root_match") && !len && !slot && child_checked) {
+        if (!sw_proc_root_match(lt_img_root())) return sw_error("delegated proxy root changed", out, cap);
+        return sw_packet(true, NULL, 0, out, cap);
+    }
+    if (is(op, op_len, "spawn") && parent_active && slot < SWARM_SLOTS)
+        return sw_proc_spawn((unsigned)slot, payload, len, board_fd, out, cap);
+    if (is(op, op_len, "poll") && parent_active && !len && slot < SWARM_SLOTS)
+        return sw_proc_poll((unsigned)slot, out, cap);
+    if (is(op, op_len, "reap") && parent_active && !len && !slot) {
+        sw_proc_reap();
+        return sw_packet(true, NULL, 0, out, cap);
+    }
+    if (is(op, op_len, "stop") && !len && !slot && !child_checked) {
+        size_t n = sw_proc_stop(out, cap);
+        if (board_fd >= 0) close(board_fd);
+        board_fd = -1;
+        parent_active = false;
+        return n;
+    }
+    if (is(op, op_len, "pause") && !len && slot <= 25 && (parent_active || child_checked)) {
+        struct timespec delay = { .tv_nsec = (long)slot * 1000000L };
+        if (nanosleep(&delay, NULL) < 0 && errno != EINTR)
+            return sw_error("cannot wait for swarm activity", out, cap);
+        return sw_packet(true, NULL, 0, out, cap);
+    }
+    if (is(op, op_len, "board_post") && board_fd >= 0 &&
+        ((parent_active && !slot) || (child_checked && slot && slot <= SWARM_SLOTS)))
+        return sw_board_post(board_fd, slot, payload, len, out, cap);
+    if (is(op, op_len, "board_read") && !len && child_checked && board_fd >= 0)
+        return sw_board_read(board_fd, slot, out, cap);
+    return sw_error("invalid native swarm operation", out, cap);
+}

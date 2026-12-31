@@ -1,0 +1,118 @@
+namespace harness
+
+// Port of internal/prompt.SuggestSchema. Only the validated integer count
+// is interpolated; prompt text is encoded separately as a JSON string.
+priv fn exec_request_schema(count: i64) -> str {
+    """
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "suggestions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "command": {"type": "string", "description": "The shell command to execute"},
+              "explanation": {"type": "string", "description": "Brief explanation of what the command does"},
+              "likelihood": {"type": "integer", "description": "How likely this command matches user intent (1=unlikely, 10=very likely)"}
+            },
+            "required": ["command", "explanation", "likelihood"]
+          },
+          "minItems": $count,
+          "maxItems": $count
+        }
+      },
+      "required": ["suggestions"]
+    }
+    """
+}
+
+pub fn exec_request(model: str, system: str, user: str, count: i64) -> Result<str,str> {
+    if count < 1 || count > 20 {
+        return .Err("suggestion count must be between 1 and 20")
+    }
+    let name = "suggest_commands"
+    let req = B09ChatRequest {
+        model: model.clone(),
+        messages: [
+            std.json.encode(B20TextMessage { role: "system", content: system.clone() }),
+            std.json.encode(B20TextMessage { role: "user", content: user.clone() }),
+        ],
+        tools: [B09ToolSpec {
+            name: name.clone(),
+            description: "Suggest shell commands based on user input.",
+            schema: exec_request_schema(count),
+        }],
+        tool_choice_mode: "name",
+        tool_choice_name: name.clone(),
+        stream: false,
+        include_usage: .None,
+    }
+    let body = encode_openai_chat_request(req) catch {
+        std.json.Bad { .. } => return .Err("cannot encode command suggestion request"),
+        B09ChatEncodeError.NoMessages | B09ChatEncodeError.ExpectedObject |
+        B09ChatEncodeError.InvalidJSONFragment | B09ChatEncodeError.NonfiniteNumber =>
+            return .Err("cannot encode command suggestion request"),
+    }
+    .Ok(body)
+}
+
+test "exec request encodes literal messages and one forced non-streaming tool" {
+    let system = "Rules: \"literal\" \\ café\n"
+    let user = "look up \"name\"\twith \\ and 雪\r\n"
+    let model = "tag:quoted\"model"
+    let .Ok(body) = exec_request(model, system, user, 4) else {
+        assert false
+        return
+    }
+    let root = std.json.Cursor.new(body)
+    assert root.field("model")?.as_str()? == model
+    assert !body.contains("\"stream\"")
+    assert !body.contains("\"stream_options\"")
+    assert !root.field("parallel_tool_calls")?.as_bool()?
+    let messages = root.field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "system"
+    assert messages.index(0)?.field("content")?.as_str()? == system
+    assert messages.index(1)?.field("role")?.as_str()? == "user"
+    assert messages.index(1)?.field("content")?.as_str()? == user
+    let choice = root.field("tool_choice")?
+    assert choice.field("type")?.as_str()? == "function"
+    assert choice.field("function")?.field("name")?.as_str()? == "suggest_commands"
+    let tools = root.field("tools")?
+    let .Some(tool) = tools.next_elem()? else {
+        assert false
+        return
+    }
+    assert tools.next_elem()?.is_none()
+    assert tool.field("type")?.as_str()? == "function"
+    let function = tool.field("function")?
+    assert function.field("name")?.as_str()? == "suggest_commands"
+    let schema = function.field("parameters")?
+    assert schema.field("type")?.as_str()? == "object"
+    assert !schema.field("additionalProperties")?.as_bool()?
+    assert schema.field("required")?.index(0)?.as_str()? == "suggestions"
+    let suggestions = schema.field("properties")?.field("suggestions")?
+    assert suggestions.field("type")?.as_str()? == "array"
+    assert suggestions.field("minItems")?.as_u64()? == 4
+    assert suggestions.field("maxItems")?.as_u64()? == 4
+    let item = suggestions.field("items")?
+    assert item.field("type")?.as_str()? == "object"
+    assert !item.field("additionalProperties")?.as_bool()?
+    let required = item.field("required")?
+    assert required.index(0)?.as_str()? == "command"
+    assert required.index(1)?.as_str()? == "explanation"
+    assert required.index(2)?.as_str()? == "likelihood"
+    let props = item.field("properties")?
+    assert props.field("command")?.field("type")?.as_str()? == "string"
+    assert props.field("explanation")?.field("type")?.as_str()? == "string"
+    assert props.field("likelihood")?.field("type")?.as_str()? == "integer"
+}
+
+test "exec request enforces CLI suggestion bounds" {
+    assert exec_request("model", "system", "user", 0).is_err()
+    assert exec_request("model", "system", "user", 1).is_ok()
+    assert exec_request("model", "system", "user", 20).is_ok()
+    assert exec_request("model", "system", "user", 21).is_err()
+}

@@ -1,0 +1,68 @@
+namespace harness
+
+/// Select automatically or ask interactively. The caller must still print
+/// instead of executing whenever print_only is set.
+pub fn exec_gate(print_only: bool, auto_pick: bool, tty: bool, allow: str) -> Result<bool, str> {
+    if print_only {
+        return .Ok(auto_pick || !tty)
+    }
+    if auto_pick {
+        if allow != "1" {
+            return .Err("auto-pick requires TERM_LLM_ALLOW_AUTORUN=1 to execute; use --print-only to preview")
+        }
+        return .Ok(true)
+    }
+    if !tty {
+        return .Err("non-interactive exec requires --print-only or --auto-pick")
+    }
+    .Ok(false)
+}
+
+/// The caller must have obtained approval before invoking this function.
+pub fn run_command(command: str, shell: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if shell != "/bin/sh" {
+        return cli_error("exec requires /bin/sh")
+    }
+    if command.is_empty() || std.text.find_byte_from(command, 0, { b => b == 0 }).is_some() {
+        return cli_error("invalid command")
+    }
+    let argv: Vec<std.bytes.Bytes> = [std.text.into_bytes("/bin/sh"), std.text.into_bytes("-c"), std.text.into_bytes(command.clone())]
+    let child = std.sys.RawCommand.new(move argv)
+    let status = std.sys.run_raw_inherit(child, std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }) catch {
+        std.sys.IoError { .. } => return cli_error("failed to run /bin/sh"),
+    }
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => cli_error("unknown command exit status"),
+    }
+}
+
+test "exec gate prints without requiring autorun permission" {
+    assert exec_gate(true, false, false, "") is .Ok(true)
+    assert exec_gate(true, true, false, "") is .Ok(true)
+    assert exec_gate(true, false, true, "1") is .Ok(false)
+    assert exec_gate(true, true, true, "") is .Ok(true)
+}
+
+test "exec gate requires explicit batch mode without a tty" {
+    assert exec_gate(false, false, false, "") is .Err(_)
+    assert exec_gate(false, false, false, "1") is .Err(_)
+    assert exec_gate(false, false, true, "") is .Ok(false)
+    assert exec_gate(false, false, true, "1") is .Ok(false)
+}
+
+test "exec gate requires the exact autorun opt-in even on a tty" {
+    for tty in [false, true] {
+        for denied in ["", "true", "01", " 1", "1 "] {
+            assert exec_gate(false, true, tty, denied) is .Err(_)
+        }
+        assert exec_gate(false, true, tty, "1") is .Ok(true)
+    }
+}

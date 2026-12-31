@@ -1,0 +1,108 @@
+namespace harness
+
+priv fn chat_export_text(history: [ChatMsg]) -> str {
+    let out = "# Chat Export\n\n"
+    for msg in history {
+        let heading = match msg.role {
+            "user" => "## User",
+            "assistant" => "## Assistant",
+            _ => continue,
+        }
+        // A failed exchange is meaningful even without visible body text.
+        if msg.text.is_empty() && !msg.failed { continue }
+        out.push(heading)
+        let author = ask_status_single_line(msg.author).trim()
+        if !author.is_empty() {
+            out.push(" (")
+            for c in author.chars() {
+                // Author metadata stays literal and cannot open inline Markdown.
+                if c == '\\' || c == '`' || c == '*' || c == '_' || c == '[' || c == ']' ||
+                   c == '<' || c == '>' || c == '&' || c == '~' || c == '!' || c == '(' || c == ')' {
+                    out.push("\\")
+                }
+                out.push_char(c)
+            }
+            out.push(")")
+        }
+        if msg.failed { out.push(" (failed)") }
+        out.push("\n\n")
+        if !msg.text.is_empty() {
+            out.push(msg.text)
+            out.push("\n\n")
+        }
+    }
+    out
+}
+
+priv fn chat_export(history: [ChatMsg], path: str) -> Result<bool,str> needs { std.sys.Fs } {
+    if path.trim() == "" || path.contains("\0") {
+        return .Err("Usage: /export <new Markdown file>")
+    }
+    let text = chat_export_text(history)
+    if text == "# Chat Export\n\n" { return .Err("No messages to export") }
+    chat_export_new(path, text)
+}
+
+priv fn chat_export_new(path: str, text: str) -> Result<bool,str> needs { std.sys.Fs } {
+    if path == "" || path.contains("\0") { return .Err("Cannot create export file") }
+    // CreateNew atomically refuses any occupied destination, including dangling
+    // symlinks. Supply private permissions at open, never chmod after creation.
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32) catch {
+        std.sys.IoError { kind: .Exists, .. } => return .Err("Export destination already exists")
+        std.sys.IoError { .. } => return .Err("Cannot create export file")
+    }
+    std.sys.Fs.write_all(file, std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => {
+            // Don't unlink by path: it may already name a different file.
+            std.sys.Fs.close_quiet(move file)
+            return .Err("Cannot write export; the new file may be incomplete")
+        }
+    }
+    std.sys.Fs.close(move file) catch {
+        std.sys.IoError { .. } => return .Err("Cannot close export; the new file may be incomplete")
+    }
+    .Ok(true)
+}
+
+test "chat export preserves authored Markdown and excludes private fields" {
+    let history = [
+        ChatMsg { role: "system", text: "system prompt" },
+        ChatMsg { role: "user", text: "  **café**  \n\n- item\r\n" },
+        ChatMsg { role: "assistant", text: "```sh\nprintf 'ok'\n```", reasoning: "private reasoning", model: "model metadata" },
+        ChatMsg { role: "assistant", text: "", reasoning: "reasoning only" },
+    ]
+    assert chat_export_text(history) == "# Chat Export\n\n## User\n\n  **café**  \n\n- item\r\n\n\n## Assistant\n\n```sh\nprintf 'ok'\n```\n\n"
+    assert chat_export_text([]) == "# Chat Export\n\n"
+}
+
+test "chat export labels named authors and failed turns without reasoning" {
+    let text = chat_export_text([
+        ChatMsg { role: "user", author: "Riley", text: "prompt", failed: true },
+        ChatMsg { role: "assistant", author: "café\n### [bot]", text: "partial answer", reasoning: "hidden thought", failed: true },
+        ChatMsg { role: "assistant", text: "", failed: true, reasoning: "hidden failure" },
+    ])
+    assert text.contains("## User (Riley) (failed)") && text.contains("prompt")
+    assert text.contains("(café ### \\[bot\\]) (failed)") && text.contains("partial answer")
+    assert !text.contains("\n###") && !text.contains("hidden")
+    assert text.contains("## Assistant (failed)")
+}
+
+test "chat export creates only a private new destination" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("chat-export")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("with spaces.md")?
+        let link = dir.join("dangling.md")?
+        let target = dir.join("missing.md")?
+        let history = [ChatMsg { role: "user", text: "*test*" }]
+        assert chat_export([], path).is_err()
+        assert !std.sys.Fs.exists(path)?
+        assert chat_export(history, path).is_ok()
+        assert (std.sys.Fs.stat(path)?.mode & 63u16) == 0u16
+        assert chat_export([ChatMsg { role: "user", text: "replacement" }], path).is_err()
+        assert std.sys.Fs.read_text(path)? == chat_export_text(history)
+        std.sys.Fs.symlink(target, link)?
+        assert chat_export(history, link).is_err()
+        assert !std.sys.Fs.exists(target)?
+    }
+}

@@ -1,0 +1,89 @@
+namespace harness
+
+priv fn a35_update(params: str, sid: str, tools: str) -> Result<(str,str),str> {
+    let (syntax_error, _) = b22_json_error(params)
+    if !syntax_error.is_empty() { return .Err("invalid ACP session update") }
+    a35_update_decode(params, sid, tools) catch { _ => .Err("invalid ACP session update") }
+}
+
+priv fn a35_update_decode(params: str, sid: str, tools: str) -> Result<(str,str),str> fails { std.json.Bad } {
+    let invalid = "invalid ACP session update"
+    let root = std.json.Cursor.new(params)
+    if root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(invalid)
+    }
+    if sid.is_empty() || root.field("sessionId")?.as_str()? != sid {
+        return .Err("ACP session mismatch")
+    }
+    let update = root.field("update")?
+    let kind = update.field("sessionUpdate")?.as_str()?.clone()
+    match kind {
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            let content = update.field("content")?
+            if content.field("type")?.as_str()? != "text" { return .Err(invalid) }
+            let delta = content.field("text")?.as_str()?.clone()
+            if kind == "agent_message_chunk" { .Ok((delta, "")) }
+            else { .Ok(("", delta)) }
+        },
+        "tool_call" | "tool_call_update" => {
+            // Notifications are not proposals. A stateless check cannot trust an
+            // ID-only status update as evidence of a previously registered call.
+            if !a35_update_bridge(update, tools)? { return .Err("unexpected ACP tool notice") }
+            .Ok(("", ""))
+        },
+        "user_message_chunk" | "usage_update" | "plan" | "current_mode_update" |
+        "available_commands_update" | "config_option_update" | "session_info_update" => .Ok(("", "")),
+        _ => .Err(invalid),
+    }
+}
+
+priv fn a35_update_bridge(update: std.json.Cursor, tools: str) -> bool fails { std.json.Bad } {
+    if update.field("toolCallId")?.as_str()?.is_empty() { return false }
+    let .Some(name_field) = update.get_field("name")? else { return false }
+    let name = name_field.as_str()?
+    let prefix = "mcp_term-llm_"
+    if name.starts_with(prefix) {
+        let bare = name[prefix.len()..]
+        return !bare.is_empty() && a35_registered(tools, bare)
+    }
+    if name != "call_mcp_tool" { return false }
+    let input = update.field("rawInput")?
+    if input.field("ServerName")?.as_str()? != "term-llm" { return false }
+    let bare = input.field("ToolName")?.as_str()?
+    !bare.is_empty() && a35_registered(tools, bare)
+}
+
+test "ACP updates decode text, separate thought, and ignore known metadata" {
+    assert a35_update(r#"{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"a\n\u96ea"}}}"#, "s", "[]") == .Ok(("a\n雪", ""))
+    assert a35_update(r#"{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"think"}}}"#, "s", "[]") == .Ok(("", "think"))
+    assert a35_update(r#"{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":2,"size":10}}"#, "s", "[]") == .Ok(("", ""))
+    assert a35_update(r#"{"sessionId":"s","update":{"sessionUpdate":"plan","entries":[]}}"#, "s", "[]") == .Ok(("", ""))
+}
+
+test "ACP updates reject wrong sessions and malformed or ambiguous frames" {
+    for params in [r#"{"sessionId":"other","update":{"sessionUpdate":"usage_update"}}"#,
+                   r#"{"sessionId":"s","session\u0049d":"s","update":{"sessionUpdate":"usage_update"}}"#,
+                   r#"{"sessionId":"s","update":{"sessionUpdate":"usage_update"}} {}"#,
+                   r#"{"sessionId":"s","update":{"sessionUpdate":"unknown"}}"#,
+                   r#"{"sessionId":"s","update":{"sessionUpdate":"usage_update","extra":[1,]}}"#,
+                   r#"{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":false}}}"#,
+                   r#"{"sessionId":"s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"image","text":"x"}}}"#] {
+        assert a35_update(params, "s", "[]").is_err()
+    }
+}
+
+test "ACP tool notices only accept registered eager or lazy bridge identities" {
+    let tools = r#"[{"name":"lookup","description":"","inputSchema":{"type":"object"},"_meta":{"antigravity/alwaysLoad":true}}]"#
+    let eager = r#"{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"id","name":"mcp_term-llm_lookup"}}"#
+    let lazy = r#"{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"id","name":"call_mcp_tool","rawInput":{"ServerName":"term-llm","ToolName":"lookup"},"status":"completed","content":[]}}"#
+    assert a35_update(eager, "s", tools) == .Ok(("", ""))
+    assert a35_update(lazy, "s", tools) == .Ok(("", ""))
+    assert a35_update(eager, "s", "[]") == .Err("unexpected ACP tool notice")
+    for bad in [eager.replace("mcp_term-llm_lookup", "lookup"),
+                eager.replace("mcp_term-llm_lookup", "mcp_term-llm_unregistered"),
+                lazy.replace("term-llm", "another-bridge"),
+                lazy.replace("lookup", "unregistered"),
+                r#"{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"id","status":"completed","content":[]}}"#] {
+        assert a35_update(bad, "s", tools) == .Err("unexpected ACP tool notice")
+    }
+}

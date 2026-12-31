@@ -1,0 +1,55 @@
+namespace harness
+
+// Parse cells with links or entities as inline text. A fixed prefix prevents
+// a cell beginning with a list marker, heading, etc. from becoming a block.
+// Only resolved document references can supply a destination outside the cell.
+priv fn md_table_prepare_cell(mut table: MdTable, cell: str, refs: Map<str, str>) needs { MdParser } {
+    if (!cell.contains("[") && !cell.contains("&")) || table.rich.contains(cell) { return }
+    let input = "x $cell"
+    let at: u64 = 0
+    while !refs.is_empty() && at < cell.len() {
+        let open = std.text.find_byte_in(cell, at, cell.len(), '[')
+        if open == cell.len() { break }
+        let close = std.text.find_byte_in(cell, open + 1, cell.len(), ']')
+        if close == cell.len() { break }
+        let label = cell[open..close+1]
+        if refs.lookup(label) is .Some(url) && url.len() < 4096 && input.len() < 131072 {
+            input.push("\n\n$label: <$url>")
+        }
+        at = close + 1
+    }
+    let nodes = md_parse(input)
+    if nodes.len() < 3 || nodes[1].kind != "paragraph" || nodes[1].end != nodes.len() { return }
+    md_terminal_nodes(mut nodes, ["x $cell"], cell)
+    let spans = md_inline(nodes, 2, nodes[1].end, "prose")
+    if spans.is_empty() || !spans[0].text.starts_with("x ") { return }
+    spans[0].text = spans[0].text[2..].clone()
+    for i in 0..spans.len() { spans[i].text = md_inline_clean(spans[i].text).replace("\n", " ") }
+    let struck = md_strike(spans)
+    let linked = md_autolinks(struck)
+    table.rich.insert(cell.clone(), move linked)
+}
+
+pub fn md_table_prepare(mut table: MdTable, nodes: [MdNode], parent: u64, source: [str]) needs { MdParser } {
+    let refs = Map.new<str, str>()
+    for i in parent+1..nodes[parent].end {
+        let n = nodes[i]
+        if (n.kind != "link" && n.kind != "image") || n.first != n.last || n.meta.contains("\n") || n.meta.contains(">") { continue }
+        let .Some(raw) = md_edge_slice(source, n.first, n.first_col, n.last, n.last_col) else { continue }
+        if !raw.ends_with("]") || md_edge_ref(raw).is_empty() { continue }
+        let start = raw.len() - 1
+        while start > 0 && raw.byte(start) != '[' { start -= 1 }
+        let label = if raw[start..] == "[]" { raw[(if raw.starts_with("!") { 1 } else { 0 })..start].clone() } else { raw[start..].clone() }
+        refs.insert(move label, n.meta.clone())
+    }
+    for i in 0..table.header.len() {
+        let value = table.header[i].clone()
+        md_table_prepare_cell(mut table, value, refs)
+    }
+    for r in 0..table.rows.len() {
+        for i in 0..table.rows[r].len() {
+            let value = table.rows[r][i].clone()
+            md_table_prepare_cell(mut table, value, refs)
+        }
+    }
+}

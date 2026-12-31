@@ -1,0 +1,81 @@
+namespace harness
+
+priv fn ocr_parts_image_url(url: str) -> bool {
+    let comma = url.find(",") catch { std.NotFound { .. } => return false }
+    match url[..comma] {
+        "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64" | "data:image/gif;base64" => (),
+        _ => return false,
+    }
+    let data = url[comma + 1..]
+    if data.is_empty() || data.len() % 4 != 0 { return false }
+    let padding: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+    let end = data.len() - padding
+    for i in 0..end {
+        let b = data.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '/' { return false }
+    }
+    // Standard base64 requires zero unused bits in the last sextet.
+    let last = data[end - 1..end]
+    if padding == 2 { return "AQgw".contains(last) }
+    if padding == 1 { return "AEIMQUYcgkosw048".contains(last) }
+    true
+}
+
+priv fn ocr_parts_decode(raw: str) -> Result<str,str> fails { std.json.Bad, B09ChatEncodeError } {
+    let invalid = "invalid user content part"
+    if b09_check_fragment(raw)? != .Array { return .Err(invalid) }
+    let parts = std.json.Cursor.new(raw)
+    let out = "["
+    while (parts.next_elem()?) is .Some(part) {
+        if part.kind()? != .Object || !oc_assistant_unique(part)? { return .Err(invalid) }
+        if out.len() > 1 { out.push(",") }
+        match part.field("type")?.as_str()? {
+            "text" => {
+                let text = part.field("text")?.as_str()?.clone()
+                if text.contains("\0") { return .Err(invalid) }
+                out.push("{\"type\":\"input_text\",\"text\":")
+                out.push(std.json.encode(text))
+            },
+            "image_url" => {
+                let image = part.field("image_url")?
+                let url = image.field("url")?.as_str()?.clone()
+                if !ocr_parts_image_url(url) { return .Err(invalid) }
+                out.push("{\"type\":\"input_image\",\"image_url\":")
+                out.push(std.json.encode(url))
+                if image.opt_field("detail")? is .Some(value) {
+                    let detail = value.as_str()?
+                    match detail {
+                        "" => (),
+                        "auto" | "low" | "high" => b09_push_member(mut out, "detail", std.json.encode(detail)),
+                        _ => return .Err(invalid),
+                    }
+                }
+            },
+            _ => return .Err(invalid),
+        }
+        out.push("}")
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+priv fn ocr_parts(raw: str) -> Result<str,str> {
+    ocr_parts_decode(raw) catch { _ => .Err("invalid user content part") }
+}
+
+test "Responses user parts preserve order and translate text and inline images" {
+    let raw = r#"[{"type":"text","text":"a\n\"b\""},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA==","detail":"low"}},{"type":"text","text":"end"}]"#
+    let expected = r#"[{"type":"input_text","text":"a\n\"b\""},{"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"low"},{"type":"input_text","text":"end"}]"#
+    assert ocr_parts(raw) == .Ok(expected)
+    assert ocr_parts(r#"[{"type":"image_url","image_url":{"url":"data:image/webp;base64,+/8="}}]"#) == .Ok(r#"[{"type":"input_image","image_url":"data:image/webp;base64,+/8="}]"#)
+}
+
+test "Responses user parts reject unsupported and ambiguous input without echoing it" {
+    for url in ["https://example.invalid/secret", "//example.invalid/image", "file:///secret", "/tmp/image.png", "data:image/svg+xml;base64,AA==", "data:image/png,AA==", "data:image/png;base64,", "data:image/png;base64,AA=A", "data:image/png;base64,AB==", "data:image/png;base64,AA-_"] {
+        let raw = "[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$url\"}}]"
+        assert ocr_parts(raw) == .Err("invalid user content part")
+    }
+    for raw in [r#"[{"type":"file"}]"#, r#"[{"type":"text","text":null}]"#, r#"[{"type":"text","text":"x","te\u0078t":"y"}]"#, "[] []"] {
+        assert ocr_parts(raw).is_err()
+    }
+}

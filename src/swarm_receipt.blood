@@ -1,0 +1,74 @@
+namespace harness
+
+// Keep only the public member fields. The packet that carried the outcome
+// (and any diagnostics from obtaining it) must never reach stdout.
+priv fn swarm_receipt_json(id: str, agent: str, model: str, output: str, error: str) -> str {
+    let id_json = ask_json_string(id)
+    let agent_json = ask_json_string(agent)
+    let model_json = ask_json_string(model)
+    let field = if error.is_empty() { "output" } else { "error" }
+    let text = ask_json_string(if error.is_empty() { output } else { error })
+    "{\"id\":$id_json,\"agent\":$agent_json,\"model\":$model_json,\"provider\":\"chatgpt\",\"$field\":$text}\n"
+}
+
+priv fn swarm_receipt_plain_text(text: str, multiline: bool) -> str {
+    let clean = ask_clean(text)
+    let out = ""
+    let start: u64 = 0
+    for (at, c) in clean.char_indices() {
+        if c == 0x061c || c == 0x200e || c == 0x200f ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x206f) ||
+            (!multiline && (c == 0x09 || c == 0x0a || c == 0x2028 || c == 0x2029)) {
+            out.push(clean[start..at])
+            start = at + std.text.decode_char(clean, at).len
+        }
+    }
+    out.push(clean[start..])
+    out
+}
+
+priv fn swarm_receipt_plain(id: str, agent: str, model: str, output: str, error: str) -> str {
+    let safe_id = swarm_receipt_plain_text(id, false)
+    let safe_agent = swarm_receipt_plain_text(agent, false)
+    let safe_model = swarm_receipt_plain_text(model, false)
+    let label = "$safe_id @$safe_agent (chatgpt:$safe_model)"
+    if !error.is_empty() {
+        let safe_error = swarm_receipt_plain_text(error, false)
+        return "$label\nerror: $safe_error\n"
+    }
+    let safe_output = swarm_receipt_plain_text(output, true)
+    let trimmed = safe_output.trim()
+    if trimmed.is_empty() { return "$label\n" }
+    "$label\n$trimmed\n"
+}
+
+/// Write exactly one final receipt. The parent must stop and reap on failure.
+pub fn swarm_emit(member: SwarmReady, output: str, error: str, json: bool) -> Result<bool,str>
+needs { std.sys.Stdio } {
+    if (output.is_empty() && error.is_empty()) || (!output.is_empty() && !error.is_empty()) {
+        return .Err("invalid swarm outcome")
+    }
+    let text = if json {
+        swarm_receipt_json(member.id, member.agent, member.model, output, error)
+    } else {
+        swarm_receipt_plain(member.id, member.agent, member.model, output, error)
+    }
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return .Err("cannot write swarm receipt to stdout"),
+    }
+    .Ok(true)
+}
+
+test "swarm JSON receipts keep UTF-8 and escape newlines inside one record" {
+    assert swarm_receipt_json("w01", "developer", "gpt-sol-medium", "雪\n\"quoted\"", "") ==
+        "{\"id\":\"w01\",\"agent\":\"developer\",\"model\":\"gpt-sol-medium\",\"provider\":\"chatgpt\",\"output\":\"雪\\n\\\"quoted\\\"\"}\n"
+    assert swarm_receipt_json("w02", "developer", "gpt-sol-medium", "", "not started: interrupted") ==
+        "{\"id\":\"w02\",\"agent\":\"developer\",\"model\":\"gpt-sol-medium\",\"provider\":\"chatgpt\",\"error\":\"not started: interrupted\"}\n"
+}
+
+test "swarm plain receipts keep multiline answers without terminal sequences" {
+    assert swarm_receipt_plain("w01", "developer", "gpt-sol-medium", " \x1b[2J雪\u{202e}\r\nsecond\x1b]0;hidden\u{7}  ", "") ==
+        "w01 @developer (chatgpt:gpt-sol-medium)\n雪\nsecond\n"
+    assert swarm_receipt_plain("w02", "developer", "gpt-sol-medium", "", "interrupted") ==
+        "w02 @developer (chatgpt:gpt-sol-medium)\nerror: interrupted\n"
+}

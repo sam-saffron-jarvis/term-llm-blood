@@ -1,0 +1,48 @@
+#include "a51.h"
+#include <yaml.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "a51_tokens.inc"
+#include "a51_tree.inc"
+#include "a51_site.inc"
+
+bool a51_scan(const char *data, size_t len, const a51_key *key, a51_site *site) {
+    if (!data || len > A51_LIMIT || !key || !key->count || key->count > 3 || !site) {
+        return false;
+    }
+    for (size_t i = 0; i < key->count; ++i) {
+        if (!key->part[i] || !key->part[i][0]) return false;
+    }
+
+    // Token preflight rejects constructs the composer would hide, such as aliases.
+    // libyaml requires a fresh parser when switching from scanning to composing.
+    if (!a51_tokens(data, len)) return false;
+    yaml_parser_t parser;
+    if (!yaml_parser_initialize(&parser)) return false;
+    yaml_parser_set_input_string(&parser, (const unsigned char *)data, len);
+
+    bool ok = false;
+    a51_site found = {0};
+    yaml_document_t doc;
+    if (yaml_parser_load(&parser, &doc)) {
+        yaml_node_t *root = yaml_document_get_root_node(&doc);
+        if (!root) {
+            // A rootless load is end of stream, not an explicit empty document.
+            found.action = A51_APPEND;
+            found.start = found.end = len;
+            ok = true;
+        } else if (root && root->type == YAML_MAPPING_NODE) {
+            yaml_document_t tail;
+            if (yaml_parser_load(&parser, &tail)) {
+                bool eof = !yaml_document_get_root_node(&tail);
+                yaml_document_delete(&tail);
+                ok = eof && a51_tree(&doc) && a51_locate(&doc, data, len, key, &found);
+            }
+        }
+        yaml_document_delete(&doc);
+    }
+    yaml_parser_delete(&parser);
+    if (ok) *site = found;
+    return ok;
+}

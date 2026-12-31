@@ -1,0 +1,160 @@
+namespace harness
+
+priv const TRANSCRIBE_MAX_AUDIO: u64 = 8388608
+
+priv struct TranscribeArgs {
+    file: str = "",
+    count: u64 = 0,
+    provider: str = "",
+    language: str = "",
+    model: str = "",
+    porcelain: bool = false,
+    help: bool = false,
+}
+
+priv fn transcribe_args(args: [str]) -> Result<TranscribeArgs,str> {
+    let opts = TranscribeArgs {}
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if opts.count == 0 { opts.file = arg.clone() }
+            opts.count += 1
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            continue
+        }
+        let eq = arg.find("=") ?? arg.len()
+        let equals = eq < arg.len()
+        let flag = if arg.starts_with("--") {
+            if eq == 2 || arg.starts_with("---") { return .Err("bad transcribe flag syntax") }
+            arg[2..eq].clone()
+        } else {
+            // The only shorthand is -h. Like pflag, accept repeated -h in a cluster.
+            for at in 1..eq {
+                if arg.byte(at) != 'h' { return .Err("unknown transcribe shorthand flag") }
+            }
+            if eq == 1 { return .Err("bad transcribe flag syntax") }
+            "help"
+        }
+        match flag {
+            "help" | "porcelain" | "no-session" | "timestamps" => {
+                let enabled = if equals {
+                    session_bool(arg[eq + 1..]) ?? return .Err("invalid boolean for --$flag")
+                } else { true }
+                if flag == "help" { opts.help = enabled }
+                if flag == "porcelain" { opts.porcelain = enabled }
+                // Neither supported route emits timestamp metadata or uses sessions.
+            },
+            "provider" | "language" | "model" => {
+                let value = if equals { arg[eq + 1..].clone() } else {
+                    // A detached option owns its next argument, even "--" or "--help".
+                    if i == args.len() { return .Err("flag needs an argument: --$flag") }
+                    let next = args[i].clone()
+                    i += 1
+                    next
+                }
+                match flag {
+                    "provider" => opts.provider = value,
+                    "language" => opts.language = value,
+                    "model" => opts.model = value,
+                    _ => {},
+                }
+            },
+            _ => return .Err("unknown transcribe flag"),
+        }
+    }
+    .Ok(opts)
+}
+
+priv fn transcribe_has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        if ch.c < 0x20 || (ch.c >= 0x7F && ch.c <= 0x9F) || ch.c == 0x2028 || ch.c == 0x2029 {
+            return true
+        }
+        i += ch.len
+    }
+    false
+}
+
+priv fn transcribe_basename(file: str) -> Result<str,str> {
+    if file.is_empty() || file.contains("\0") { return .Err("invalid audio file path") }
+    let start = (file.rfind("/") ?? return transcribe_validate_basename(file)) + 1
+    transcribe_validate_basename(file[start..])
+}
+
+priv fn transcribe_validate_basename(name: str) -> Result<str,str> {
+    if name.is_empty() || name.len() > 255 { return .Err("invalid audio filename length") }
+    let valid = std.text.from_utf8_slice(std.bytes.of_str(name)) catch {
+        std.Malformed { .. } => return .Err("audio filename must be valid UTF-8"),
+    }
+    if transcribe_has_control(valid) { return .Err("audio filename contains a control character") }
+    .Ok(valid)
+}
+
+priv fn transcribe_mime(basename: str) -> Result<str,str> {
+    let dot = basename.rfind(".") ?? return .Err("unsupported audio extension")
+    match std.text.lower(basename[dot..]) {
+        ".ogg" => .Ok("audio/ogg"),
+        ".mp3" => .Ok("audio/mpeg"),
+        ".wav" => .Ok("audio/wav"),
+        ".m4a" | ".mp4" => .Ok("audio/mp4"),
+        ".flac" => .Ok("audio/flac"),
+        ".webm" => .Ok("audio/webm"),
+        _ => .Err("unsupported audio extension"),
+    }
+}
+
+priv fn transcribe_language(raw: str) -> Result<str,str> {
+    let valid = std.text.from_utf8_slice(std.bytes.of_str(raw)) catch {
+        std.Malformed { .. } => return .Err("transcription language must be valid UTF-8"),
+    }
+    let language = b33_trim_space(valid)
+    if language.len() > 256 { return .Err("transcription language exceeds 256 bytes") }
+    if transcribe_has_control(language) { return .Err("transcription language contains a control character") }
+    .Ok(language)
+}
+
+priv fn transcribe_generate(opts: TranscribeArgs, path: str) -> Result<str,str>
+needs { ConfigYaml, ProfileNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let language = transcribe_language(opts.language)?
+    let basename = transcribe_basename(opts.file)?
+    let mime = transcribe_mime(basename)?
+    // The literal operand is opened only as a regular file, without following a final symlink.
+    let audio = std.sys.Fs.read_regular_bounded_nofollow(opts.file, TRANSCRIBE_MAX_AUDIO + 1) catch {
+        std.sys.IoError { .. } => return .Err("cannot read bounded regular audio file"),
+    }
+    if audio.len() == 0 { return .Err("audio file is empty") }
+    if audio.len() > TRANSCRIBE_MAX_AUDIO { return .Err("audio file exceeds 8 MiB") }
+    let route = transcribe_route(path, opts.provider, opts.model)?
+    if !opts.porcelain { std.sys.Stdio.eprintln("Transcribing $basename ($mime)...") }
+    transcribe_request(route, basename, audio.view_of(), language)
+}
+
+priv fn transcribe_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch {
+        std.sys.IoError { .. } => return cli_error("cannot write stdout"),
+    }
+    0
+}
+
+pub fn transcribe_main(args: [str], path: str) -> u8
+needs { ConfigYaml, ProfileNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let opts = match transcribe_args(args) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    if opts.help { return transcribe_stdout(cli_help("transcribe")) }
+    if opts.count != 1 { return cli_error("expected exactly one audio file") }
+    let text = match transcribe_generate(opts, path) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    transcribe_stdout("${text}\n")
+}

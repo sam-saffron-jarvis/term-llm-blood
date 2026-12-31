@@ -1,0 +1,124 @@
+namespace harness
+
+/// Consume one complete SSE data payload. Only sanitized assistant text changes
+/// the visible content; the caller tracks completion via stopped and done.
+pub fn info_event(mut state: InfoStream, data: str) -> Result<bool,str> {
+    if data.trim() == "[DONE]" {
+        state.done = true
+        return .Ok(false)
+    }
+    if state.done { return .Err("unexpected command help data after [DONE]") }
+    info_event_decode(mut state, data) catch {
+        std.json.Bad { .. } => .Err("malformed command help stream event"),
+    }
+}
+
+priv fn info_event_decode(mut state: InfoStream, data: str) -> Result<bool,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(data)
+    let .Some(root) = docs.next_doc()? else { return .Err("empty command help stream event") }
+    if !docs.at_end() || root.kind()? != .Object {
+        return .Err("expected one command help stream event object")
+    }
+    if (root.opt_field("error")?) is .Some(_) {
+        return .Err("provider returned an error in the command help stream")
+    }
+    let usage = root.opt_field("usage")?
+    let .Some(choices) = root.opt_field("choices")? else {
+        if usage.is_some() { return .Ok(false) }
+        return .Err("missing choices in command help stream event")
+    }
+    if choices.kind()? != .Array { return .Err("invalid command help stream choices") }
+    let .Some(choice) = choices.next_elem()? else { return .Ok(false) }
+    if choices.next_elem()?.is_some() {
+        return .Err("expected one choice in command help stream event")
+    }
+
+    let reason = choice.str_or("finish_reason", "")?
+    if reason == "tool_calls" || reason == "function_call" {
+        return .Err("unexpected tool call in command help stream")
+    }
+    if reason == "length" { return .Err("provider stopped command help at its output limit") }
+    if !reason.is_empty() && reason != "stop" {
+        return .Err("command help stream did not complete successfully")
+    }
+    let content = ""
+    if (choice.opt_field("delta")?) is .Some(delta) {
+        if delta.kind()? != .Object { return .Err("invalid command help stream delta") }
+        if (delta.opt_field("function_call")?) is .Some(_) {
+            return .Err("unexpected tool call in command help stream")
+        }
+        if (delta.opt_field("tool_calls")?) is .Some(field) {
+            let calls = field.clone()
+            if calls.kind()? != .Array || calls.next_elem()?.is_some() {
+                return .Err("unexpected tool call in command help stream")
+            }
+        }
+        let role = delta.str_or("role", "")?
+        if !role.is_empty() && role != "assistant" {
+            return .Err("expected an assistant command help delta")
+        }
+        if !delta.str_or("refusal", "")?.is_empty() {
+            return .Err("provider refused to return command help")
+        }
+        if (delta.opt_field("content")?) is .Some(text) {
+            content = ui_info_sanitize(info_event_content(text)?)
+        }
+    } else if reason.is_empty() {
+        return .Err("missing command help stream delta")
+    }
+
+    if !content.is_empty() {
+        if state.stopped { return .Err("unexpected command help text after stop") }
+        state.text.push(content)
+    }
+    if reason == "stop" { state.stopped = true }
+    .Ok(!content.is_empty())
+}
+
+priv fn info_event_content(content: std.json.Cursor) -> str fails { std.json.Bad } {
+    if content.kind()? != .Array { return content.as_str()? }
+    let text = ""
+    let parts = content.clone()
+    while (parts.next_elem()?) is .Some(part) {
+        if part.str_or("type", "")? == "text" {
+            text.push(part.field("text")?.as_str()?)
+        }
+    }
+    text
+}
+
+test "info_event emits only sanitized visible deltas and tracks terminal markers" {
+    let state = InfoStream {}
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}") == .Ok(false)
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\",\"reasoning\":\"private\"}}]}") == .Ok(false)
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}") == .Ok(true)
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":\"雪\\u001b\\u202e\\u0007\\n\"},\"finish_reason\":\"stop\"}]}") == .Ok(true)
+    assert state.text == "Hello 雪\n"
+    assert state.stopped && !state.done
+    assert info_event(mut state, "{\"choices\":[],\"usage\":{\"completion_tokens\":2}}") == .Ok(false)
+    assert info_event(mut state, " [DONE] ") == .Ok(false)
+    assert state.stopped && state.done
+}
+
+test "info_event handles explicit text parts and sanitized empty content" {
+    let state = InfoStream {}
+    assert info_event(mut state, "{\"usage\":{\"total_tokens\":2}}") == .Ok(false)
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":\"\\u001b\"}}]}") == .Ok(false)
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"reasoning\",\"text\":\"hidden\"},{\"type\":\"text\",\"text\":\"b\"}],\"tool_calls\":[]}}]}") == .Ok(true)
+    assert state.text == "ab"
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}") == .Ok(false)
+    assert state.stopped && !state.done
+}
+
+test "info_event rejects malformed payloads and tool calls without applying text" {
+    let state = InfoStream { text: "earlier text" }
+    assert info_event(mut state, "{").is_err()
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":\"not applied\"}}]} {}").is_err()
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":12},\"finish_reason\":\"stop\"}]}").is_err()
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":\"not applied\",\"tool_calls\":[{\"id\":\"secret\"}]},\"finish_reason\":\"stop\"}]}").is_err()
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"secret\"}}}]}").is_err()
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}").is_err()
+    assert info_event(mut state, "{\"choices\":[{\"delta\":{\"content\":\"not applied\"},\"finish_reason\":\"length\"}]}").is_err()
+    assert info_event(mut state, "{\"error\":{\"message\":\"secret\"}}") == .Err("provider returned an error in the command help stream")
+    assert state.text == "earlier text" && !state.stopped && !state.done
+}

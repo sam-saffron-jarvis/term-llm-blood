@@ -1,0 +1,82 @@
+namespace harness
+
+priv const MCP_STATUS_INVALID: str = "invalid MCP config document"
+priv const MCP_STATUS_UNKNOWN: str = "unknown MCP server"
+
+// Read only configuration indicators. An explicit header is authoritative even
+// when its value is empty or deferred; the value must never be resolved here.
+priv fn mcp_status_auth_label(entry: std.json.Cursor) -> Result<str,str> fails { std.json.Bad } {
+    if (entry.opt_field("oauth")?) is .Some(oauth) && oauth.kind()? != .Null {
+        if oauth.kind()? != .Object { return .Err(MCP_STATUS_INVALID) }
+        if (oauth.opt_field("disabled")?) is .Some(disabled) && disabled.kind()? != .Null {
+            if disabled.as_bool()? { return .Ok("not needed") }
+        }
+    }
+    if (entry.opt_field("headers")?) is .Some(headers) && headers.kind()? != .Null {
+        if headers.kind()? != .Object { return .Err(MCP_STATUS_INVALID) }
+        let fields = headers
+        while (fields.next_field()?) is .Some(header) {
+            if std.text.ascii_lower_str(header.key_str()?) == "authorization" {
+                return .Ok("not needed")
+            }
+        }
+    }
+    .Ok("not checked (OAuth unsupported)")
+}
+
+priv fn mcp_status_row(entry: std.json.Cursor, name: str) -> Result<str,str> fails { std.json.Bad } {
+    if entry.kind()? != .Object { return .Err(MCP_STATUS_INVALID) }
+    // The native validator requires a nonempty URL for HTTP and allows an
+    // empty URL on stdio. Test the encoded string length without decoding it.
+    if (entry.opt_field("url")?) is .Some(url) {
+        if url.kind()? != .Str { return .Err(MCP_STATUS_INVALID) }
+        if url.raw()?.len() > 2 {
+            let label = (mcp_status_auth_label(entry)?)?
+            return .Ok("$name\n  transport: http\n  authentication: $label\n")
+        }
+    }
+    .Ok("$name\n  transport: stdio\n  authentication: not needed\n")
+}
+
+priv fn mcp_status_decode(text: str, name: str) -> Result<str,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(text)
+    let .Some(root) = docs.next_doc()? else { return .Err(MCP_STATUS_INVALID) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(MCP_STATUS_INVALID) }
+    if mcp_doc_has_servers_alias(root)? { return .Err(MCP_STATUS_INVALID) }
+    let .Some(servers) = root.opt_field("servers")? else {
+        return if name.is_empty() { .Ok("") } else { .Err(MCP_STATUS_UNKNOWN) }
+    }
+    if servers.kind()? == .Null {
+        return if name.is_empty() { .Ok("") } else { .Err(MCP_STATUS_UNKNOWN) }
+    }
+    if servers.kind()? != .Object { return .Err(MCP_STATUS_INVALID) }
+
+    let names: Vec<str> = []
+    let rows: Map<str,str> = Map.new()
+    while (servers.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if !name.is_empty() {
+            if key == name { return mcp_status_row(field.value, key)? }
+            continue
+        }
+        let row = (mcp_status_row(field.value, key)?)?
+        names.push(key.clone())
+        rows.insert(key.clone(), row)
+    }
+    if !name.is_empty() { return .Err(MCP_STATUS_UNKNOWN) }
+
+    names.sort()
+    let out = ""
+    for key in names {
+        let .Some(row) = rows.lookup(key) else { return .Err(MCP_STATUS_INVALID) }
+        if !out.is_empty() { out.push("\n") }
+        out.push(row)
+    }
+    .Ok(out)
+}
+
+/// Project a native-validated local catalog snapshot, with no runtime effects.
+/// Only the validated server identifiers and fixed status labels are emitted.
+pub fn mcp_manage_status(text: str, name: str) -> Result<str,str> {
+    mcp_status_decode(text, name) catch { _ => .Err(MCP_STATUS_INVALID) }
+}

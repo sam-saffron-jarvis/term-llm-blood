@@ -1,0 +1,95 @@
+namespace harness
+
+// OSC (unlike the other terminal strings) can also end with BEL. All
+// terminal strings can end with ST, or be cancelled by CAN or SUB.
+priv fn ask_clean_string_end(text: str, start: u64, osc: bool) -> u64 {
+    let at = start
+    while at < text.len() {
+        let scalar = std.text.decode_char(text, at)
+        at = at + scalar.len
+        if scalar.c == 0x9c || scalar.c == 0x18 || scalar.c == 0x1a || (osc && scalar.c == 0x07) {
+            return at
+        }
+        if scalar.c == 0x1b && at < text.len() && text.byte(at) == '\\' {
+            return at + 1
+        }
+    }
+    at
+}
+
+priv fn ask_clean_csi_end(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() {
+        let b = text.byte(at)
+        if b >= 0x40 && b <= 0x7e { return at + 1 }
+        if b < 0x20 || b > 0x3f { break }
+        at = at + 1
+    }
+    at
+}
+
+priv fn ask_clean_esc_end(text: str, start: u64) -> u64 {
+    if start == text.len() { return start }
+    let b = text.byte(start)
+    if b == '[' { return ask_clean_csi_end(text, start + 1) }
+    if b == ']' || b == 'P' || b == 'X' || b == '^' || b == '_' {
+        return ask_clean_string_end(text, start + 1, b == ']')
+    }
+    let at = start
+    while at < text.len() && text.byte(at) >= 0x20 && text.byte(at) <= 0x2f {
+        at = at + 1
+    }
+    if at < text.len() && text.byte(at) >= 0x30 && text.byte(at) <= 0x7e {
+        return at + 1
+    }
+    at
+}
+
+/// Sanitize untrusted cumulative answer text before TTY styling or painting.
+/// Keep Markdown, tabs and Unicode; discard CR, preserving the LF of CRLF.
+pub fn ask_clean(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let scalar = std.text.decode_char(text, at)
+        let c = scalar.c
+        let next = at + scalar.len
+        if c == 0x09 || c == 0x0a || (c >= 0x20 && (c < 0x7f || c > 0x9f)) {
+            at = next
+            continue
+        }
+        out.push(text[start..at])
+        at = next
+        if c == 0x1b {
+            at = ask_clean_esc_end(text, at)
+        } else if c == 0x9b {
+            at = ask_clean_csi_end(text, at)
+        } else if c == 0x90 || c == 0x98 || c == 0x9d || c == 0x9e || c == 0x9f {
+            at = ask_clean_string_end(text, at, c == 0x9d)
+        }
+        start = at
+    }
+    out.push(text[start..at])
+    out
+}
+
+test "ask_clean preserves Markdown and Unicode while normalizing line endings" {
+    let clean = "## 雪\n\n- **bold**\t`👩‍💻` e\u{301}\n"
+    assert ask_clean(clean) == clean
+    assert ask_clean("a\r\nb\rc\n\t\u{0}\u{7}\u{7f}\u{85}d") == "a\nbc\n\td"
+}
+
+test "ask_clean removes terminal escape sequences and their payloads" {
+    assert ask_clean("a\x1b[2Jb\u{9b}31mc\x1b(Bd\x1b7e") == "abcde"
+    assert ask_clean("a\x1b]52;c;secret\u{7}b\u{9d}8;;https://example.test\x1b\\c\x1b]8;;\u{9c}") == "abc"
+    assert ask_clean("a\x1bPignore\u{7}me\x1b\\b\u{9f}ignore me\u{9c}c\x1bXignored\u{18}d") == "abcd"
+}
+
+test "ask_clean hides unfinished escapes until a cumulative update completes them" {
+    assert ask_clean("before\x1b") == "before"
+    assert ask_clean("before\x1b[2") == "before"
+    assert ask_clean("before\x1b[2Jafter") == "beforeafter"
+    assert ask_clean("before\x1b]0;unfinished") == "before"
+    assert ask_clean("before\x1b\n雪") == "before\n雪"
+}

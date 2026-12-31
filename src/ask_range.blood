@@ -1,0 +1,104 @@
+namespace harness
+
+/// Split an optional :START-END suffix from a literal file path. Like Go,
+/// leave non-matching suffixes in the path, and treat zero as an open bound.
+pub fn ask_range(spec: str) -> Result<AskRange, str> {
+    if spec.is_empty() || spec.contains("\n") {
+        return .Err("invalid file spec: $spec")
+    }
+    let colon = spec.rfind(":") ?? 0
+    if colon > 0 {
+        let suffix = spec[colon + 1..]
+        let dash = std.text.find_byte_in(suffix, 0, suffix.len(), 45)
+        if dash < suffix.len() {
+            let first = suffix[0..dash]
+            let last = suffix[dash + 1..]
+            if ask_range_digits(first) && ask_range_digits(last) {
+                let start = ask_range_number(first, "start")?
+                let end = ask_range_number(last, "end")?
+                return .Ok(AskRange { path: spec[0..colon].clone(), start: std.num.max(start, 1), end: end })
+            }
+        }
+    }
+    .Ok(AskRange { path: spec.clone() })
+}
+
+priv fn ask_range_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 { return false }
+    }
+    true
+}
+
+priv fn ask_range_number(text: str, bound: str) -> Result<u64, str> {
+    if text.is_empty() { return .Ok(0) }
+    let value = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => return .Err("invalid $bound line: $text"),
+        std.Overflow { .. } => return .Err("invalid $bound line: $text"),
+    }
+    // Go's strconv.Atoi accepts at most a signed 64-bit line number here.
+    if value > 9223372036854775807 { return .Err("invalid $bound line: $text") }
+    .Ok(value)
+}
+
+/// Select inclusive lines using LF as the separator (retaining CR as data).
+/// A trailing LF creates a final empty line, just as Go's strings.Split does.
+pub fn ask_slice(text: str, range: AskRange) -> Result<str, str> {
+    let first = std.num.max(range.start, 1)
+    if range.end != 0 && range.end < first { return .Ok("") }
+    let line: u64 = 1
+    let offset: u64 = 0
+    let size = text.len()
+    while line < first {
+        let next = std.text.find_byte_in(text, offset, size, 10)
+        if next == size { return .Ok("") }
+        offset = next + 1
+        line += 1
+    }
+    if range.end == 0 { return .Ok(text[offset..].clone()) }
+    let tail = offset
+    while tail < size {
+        tail = std.text.find_byte_in(text, tail, size, 10)
+        if tail == size || line == range.end { return .Ok(text[offset..tail].clone()) }
+        tail += 1
+        line += 1
+    }
+    .Ok(text[offset..].clone())
+}
+
+test "ask range parses closed and open Go file specs" {
+    let closed = ask_range("café:report.txt:002-3").ok().get()?
+    assert closed.path == "café:report.txt" && closed.start == 2 && closed.end == 3
+    let start = ask_range("notes:11-").ok().get()?
+    assert start.path == "notes" && start.start == 11 && start.end == 0
+    let end = ask_range("notes:-22").ok().get()?
+    assert end.path == "notes" && end.start == 1 && end.end == 22
+    let open = ask_range("notes:-").ok().get()?
+    assert open.path == "notes" && open.start == 1 && open.end == 0
+    let zeros = ask_range("notes:0-0").ok().get()?
+    assert zeros.path == "notes" && zeros.start == 1 && zeros.end == 0
+}
+
+test "ask range keeps literal colons and rejects invalid numeric bounds" {
+    let path = ask_range("report:30.log").ok().get()?
+    assert path.path == "report:30.log" && path.start == 1 && path.end == 0
+    assert ask_range("notes:1-2-3").ok().get()?.path == "notes:1-2-3"
+    assert ask_range(":-").ok().get()?.path == ":-"
+    assert ask_range("") is .Err("invalid file spec: ")
+    assert ask_range("notes\n:1-2") is .Err("invalid file spec: notes\n:1-2")
+    assert ask_range("notes:9223372036854775808-") is .Err("invalid start line: 9223372036854775808")
+    assert ask_range("notes:-99999999999999999999") is .Err("invalid end line: 99999999999999999999")
+}
+
+test "ask range selects exact Unicode and newline bytes" {
+    let text = "one\r\ndéux\r\n三\n"
+    assert ask_slice(text, AskRange { path: "f", start: 2, end: 3 }) is .Ok("déux\r\n三")
+    assert ask_slice(text, AskRange { path: "f", end: 1 }) is .Ok("one\r")
+    assert ask_slice(text, AskRange { path: "f", start: 3 }) is .Ok("三\n")
+    assert ask_slice(text, AskRange { path: "f", start: 2, end: 12 }) is .Ok("déux\r\n三\n")
+    assert ask_slice(text, AskRange { path: "f", start: 4, end: 4 }) is .Ok("")
+    assert ask_slice(text, AskRange { path: "f", start: 9 }) is .Ok("")
+    assert ask_slice(text, AskRange { path: "f", start: 3, end: 2 }) is .Ok("")
+    assert ask_slice("", AskRange { path: "f" }) is .Ok("")
+}

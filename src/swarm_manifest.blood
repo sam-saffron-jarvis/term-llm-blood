@@ -1,0 +1,124 @@
+namespace harness
+
+priv const SWARM_MANIFEST_FIELDS: str = "swarm manifest static subset: invalid field or field type"
+priv const SWARM_MANIFEST_COUNT: str = "swarm manifest static subset: count must be an integer between 1 and 128"
+
+priv fn swarm_manifest_count(value: std.json.Cursor) -> Result<i64,str> fails { std.json.Bad } {
+    if value.kind()? != .Number { return .Err(SWARM_MANIFEST_COUNT) }
+    // The native compact document preserves the JSON integer/real distinction.
+    for byte in value.raw()? {
+        if byte < 48u8 || byte > 57u8 { return .Err(SWARM_MANIFEST_COUNT) }
+    }
+    let count = value.as_i64() catch { _ => return .Err(SWARM_MANIFEST_COUNT) }
+    if count < 1 || count > 128 { return .Err(SWARM_MANIFEST_COUNT) }
+    .Ok(count)
+}
+
+priv fn swarm_manifest_agent(value: std.json.Cursor) -> Result<SwarmAssignment,str> fails { std.json.Bad } {
+    if value.kind()? != .Object { return .Err(SWARM_MANIFEST_FIELDS) }
+    let fields = value.clone()
+    let agent: Option<str> = .None
+    let prompt: Option<str> = .None
+    let model = ""
+    let count: i64 = 1
+    while (fields.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "agent" => agent = .Some(field.value.as_str()?),
+            "prompt" => prompt = .Some(field.value.as_str()?),
+            "model" => model = b33_trim_space(field.value.as_str()?),
+            "count" => count = (swarm_manifest_count(field.value)?)?,
+            _ => return .Err(SWARM_MANIFEST_FIELDS),
+        }
+    }
+    let .Some(name) = agent else { return .Err("swarm manifest static subset: assignment requires an agent string") }
+    let .Some(text) = prompt else { return .Err("swarm manifest static subset: assignment requires a prompt string") }
+    .Ok(SwarmAssignment { agent: name, prompt: text, model: model, count: count })
+}
+
+priv fn swarm_manifest_tools(value: std.json.Cursor) -> Result<Option<Vec<str>>,str> fails { std.json.Bad } {
+    if value.kind()? == .Null { return .Ok(.None) }
+    if value.kind()? != .Array {
+        return .Err("swarm manifest static subset: tools must be an array or null")
+    }
+    let items = value.clone()
+    let names: Vec<str> = []
+    while (items.next_elem()?) is .Some(item) {
+        if item.kind()? != .Str {
+            return .Err("swarm manifest static subset: tools must be built-in names; executable tool definitions are unsupported")
+        }
+        names.push(item.as_str()?)
+    }
+    // Keep the declaration distinct from any CLI override. The planner
+    // validates built-in names and duplicates before selecting the override.
+    .Ok(.Some(names))
+}
+
+priv fn swarm_manifest_fields(doc: str) -> Result<(Vec<SwarmAssignment>,Option<Vec<str>>),str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(doc)
+    if root.kind()? != .Object { return .Err(SWARM_MANIFEST_FIELDS) }
+    let assignments: Vec<SwarmAssignment> = []
+    let tools: Option<Vec<str>> = .None
+    let total: i64 = 0
+    while (root.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "agents" => {
+                let items = field.value
+                if items.kind()? != .Array {
+                    return .Err("swarm manifest static subset: agents must be an array")
+                }
+                while (items.next_elem()?) is .Some(item) {
+                    let assignment = (swarm_manifest_agent(item)?)?
+                    if assignment.count > 128 - total { return .Err("swarm manifest static subset: swarm cannot exceed 128 members") }
+                    total += assignment.count
+                    assignments.push(assignment)
+                }
+            },
+            "tools" => tools = (swarm_manifest_tools(field.value)?)?,
+            _ => return .Err(SWARM_MANIFEST_FIELDS),
+        }
+    }
+    if assignments.is_empty() { return .Err("swarm manifest static subset: agents must be a nonempty array") }
+    .Ok((assignments, tools))
+}
+
+priv fn swarm_manifest_decode(doc: str) -> Result<(Vec<SwarmAssignment>,Option<Vec<str>>),str> {
+    swarm_manifest_fields(doc) catch { _ => .Err(SWARM_MANIFEST_FIELDS) }
+}
+
+pub fn swarm_manifest(path: str) -> Result<(Vec<SwarmAssignment>,Option<Vec<str>>),str> needs { SwarmNative } {
+    // Native owns the explicit file open, literal module envelope and strict
+    // JSON validation (including duplicate keys); Blood walks the safe shape.
+    let doc = swarm_native("manifest", path)?
+    swarm_manifest_decode(doc)
+}
+
+test "swarm manifest defaults count only on absence and distinguishes empty tools" {
+    let .Ok((rows, tools)) = swarm_manifest_decode(r#"{"agents":[{"agent":"developer","prompt":" sample ","model":" chatgpt:fixture "}],"tools":[]}"#) else { assert false; return }
+    assert rows.len() == 1 && rows[0].count == 1
+    assert rows[0].prompt == " sample " && rows[0].model == "chatgpt:fixture"
+    let .Some(names) = tools else { assert false; return }
+    assert names.is_empty()
+    for doc in [
+        r#"{"agents":[{"agent":"developer","prompt":"sample"}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"sample"}],"tools":null}"#,
+    ] {
+        let .Ok((_, defaults)) = swarm_manifest_decode(doc) else { assert false; return }
+        assert defaults.is_none()
+    }
+}
+
+test "swarm manifest rejects unexpected fields, counts, and executable definitions" {
+    for doc in [
+        r#"{"agents":[]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":null}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x","model":null}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x","count":null}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x","count":0}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x","count":1.0}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x","count":"1"}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x","count":128},{"agent":"developer","prompt":"y"}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x","profile":"elsewhere"}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x"}],"tools":[{"name":"board_post","execute":"ignored"}]}"#,
+        r#"{"agents":[{"agent":"developer","prompt":"x"}],"extra":true}"#,
+    ] { assert swarm_manifest_decode(doc) is .Err(_) }
+}

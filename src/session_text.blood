@@ -1,0 +1,117 @@
+namespace harness
+
+priv fn session_credential_key(key: str) -> bool {
+    match key {
+        "authorization" | "password" | "token" | "access_token" | "api_key" | "api-key" | "secret" => true,
+        _ => false,
+    }
+}
+
+priv fn session_sensitive_text(text: str) -> bool {
+    let lower = std.text.lower(text)
+    if lower.contains("bearer ") || lower.contains("http://") || lower.contains("https://") ||
+        lower.contains("file://") || lower.contains("<<<<< file:") ||
+        lower.contains("<<<<< stdin >>>>>") || lower.contains("<<<<< end file >>>>>") ||
+        lower.contains("<<<<< end stdin >>>>>") || lower.contains("--- begin user-provided file:") ||
+        lower.contains("--- end user-provided file:") {
+        return true
+    }
+
+    for line in lower.replace("\u{2028}", "\n").replace("\u{2029}", "\n").split("\n") {
+        let colon = line.find(":") ?? line.len()
+        let equals = line.find("=") ?? line.len()
+        let sep = std.num.min(colon, equals)
+        if sep < line.len() && session_credential_key(line[..sep].trim()) { return true }
+        for marker in ["-----begin ", "-----end "] {
+            let at = line.find(marker) ?? line.len()
+            if at == line.len() { continue }
+            let tail = line[at + marker.len()..]
+            if tail.starts_with("private key-----") || tail.contains(" private key-----") ||
+                tail.contains(" private key block-----") { return true }
+        }
+    }
+
+    // JSON permits whitespace (including a line break) before the key colon.
+    let at: u64 = 0
+    while at < lower.len() {
+        let quote = lower.find_from("\"", at) ?? lower.len()
+        if quote == lower.len() { break }
+        at = quote + 1
+        let close = lower.find_from("\"", at) ?? lower.len()
+        if close == lower.len() { break }
+        if session_credential_key(lower[at..close]) && lower[close + 1..].trim_start().starts_with(":") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn session_strip_controls(text: str) -> str {
+    let clean = ask_clean(text)
+    let out = ""
+    let start: u64 = 0
+    for (at, c) in clean.char_indices() {
+        if c == 0x061c || c == 0x200e || c == 0x200f ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x206f) {
+            out.push(clean[start..at])
+            start = at + std.text.decode_char(clean, at).len
+        }
+    }
+    out.push(clean[start..])
+    out
+}
+
+/// Limited recognizable-blob filtering, not a detector for arbitrary secrets.
+pub fn session_safe_text(text: str, cap: u64) -> str {
+    let clean = session_strip_controls(text)
+    // Preserve line boundaries for detection even when ask_clean removes a bare CR.
+    let safe = if session_sensitive_text(clean) ||
+        (text.contains("\r") && session_sensitive_text(session_strip_controls(text.replace("\r", "\n")))) {
+        "[redacted]"
+    } else { clean }
+    safe[..safe.floor_char_boundary(std.num.min(cap, safe.len()))].clone()
+}
+
+/// Summarize attempted dispatches. Callers must pass a known enabled name or `mcp`.
+pub fn session_note_tool(mut tools: Vec<str>, name: str) {
+    if tools.len() >= 64 || name.is_empty() || name.len() > 64 { return }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '_') { return }
+    }
+    tools.push(name.clone())
+}
+
+test "session text strips terminal and bidi controls and clips on scalar boundaries" {
+    assert session_safe_text("a\x1b[31m雪\u{202e}\u{2067}\r\n\t!\x1b]0;title\x07", 100) == "a雪\n\t!"
+    assert session_safe_text("a雪!", 3) == "a"
+    assert session_safe_text("a雪!", 4) == "a雪"
+    assert session_safe_text("a雪!", 0) == ""
+}
+
+test "session text redacts marked blobs anywhere before clipping" {
+    for sample in [
+        "-----BEGIN PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----", "bEaReR example",
+        "{\"PASSWORD\" \n: \"example\"}", "\t Authorization : example", "\tTOKEN = example",
+        "Access_Token: example", "API_KEY=example", "api-key: example", "secret = example",
+        "<<<<< FiLe: example >>>>>", "<<<<< StDiN >>>>>", "<<<<< END FILE >>>>>", "<<<<< END STDIN >>>>>",
+        "API_\u{202e}KEY=example", "first\rPassword: example",
+    ] {
+        assert session_safe_text("abcdefghijklmnop\n$sample", 10) == "[redacted]"
+    }
+    let harmless = "Explain the API_KEY setting, token counts, and \"password\" as a term.\n-----BEGIN PUBLIC KEY-----"
+    assert session_safe_text(harmless, 256) == harmless
+}
+
+test "session tool summaries preserve order and repeats with bounded ASCII names" {
+    let tools: Vec<str> = []
+    let max_name = std.text.repeat("x", 64)
+    for name in ["", "read_file", "bad-name", "雪", "read_file", "mcp", max_name.clone(), "${max_name}x"] {
+        session_note_tool(mut tools, name)
+    }
+    assert tools.len() == 4
+    assert tools[0] == "read_file" && tools[1] == "read_file" && tools[2] == "mcp" && tools[3] == max_name
+    for _ in 0..64 { session_note_tool(mut tools, "Code_1") }
+    assert tools.len() == 64 && tools[63] == "Code_1"
+}

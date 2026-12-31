@@ -1,0 +1,234 @@
+#define _GNU_SOURCE
+#include "db22.h"
+#include "db22_schema.inc"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
+int d22_exec(sqlite3 *db, const char *sql) {
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK ? 0 : -1;
+}
+int d22_num(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *q = NULL;
+    int n = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW &&
+        sqlite3_column_type(q, 0) == SQLITE_INTEGER) {
+        sqlite3_int64 v = sqlite3_column_int64(q, 0);
+        if (v >= 0 && v <= INT32_MAX && sqlite3_step(q) == SQLITE_DONE)
+            n = v;
+    }
+    return sqlite3_finalize(q) ? -1 : n;
+}
+int d22_table(sqlite3 *db, const char *name) {
+    char *sql =
+        sqlite3_mprintf("SELECT COUNT(*) FROM main.sqlite_schema WHERE type='table' AND name=%Q", name);
+    if (!sql)
+        return -1;
+    int n = d22_num(db, sql);
+    sqlite3_free(sql);
+    return n;
+}
+int d22_fresh(sqlite3 *db, const char *kind) {
+    if (!strcmp(kind, "jobs"))
+        return d22_exec(db, ddl_jobs);
+    if (!strcmp(kind, "sessions"))
+        return d22_exec(db, ddl_sessions);
+    if (!strcmp(kind, "proxy"))
+        return d22_exec(db, ddl_proxy);
+    return -1;
+}
+int d22_job_indexes(sqlite3 *db) { return d22_exec(db, ddl_job_indexes); }
+int d22_job_marker(sqlite3 *db) { return d22_exec(db, ddl_job_marker); }
+int d22_current(sqlite3 *db, const char *kind) {
+    if (d22_num(db, "PRAGMA application_id") != 0)
+        return -1;
+    if (!strcmp(kind, "jobs"))
+        return d22_job_version(db) == 2 && d22_num(db, req_jobs) == 1 ? 0 : -1;
+    if (!strcmp(kind, "sessions"))
+        return d22_num(db, "SELECT CASE WHEN id=1 THEN version END FROM schema_version") == 87 &&
+                       d22_num(db, req_sessions) == 1
+                   ? 0
+                   : -1;
+    if (!strcmp(kind, "proxy"))
+        return d22_num(db, "PRAGMA user_version") == 17 && d22_num(db, req_proxy) == 1 &&
+                       d22_num(db, "SELECT count(*) FROM configuration WHERE id=1 AND revision>=0 AND "
+                                   "json_valid(data)") == 1
+                   ? 0
+                   : -1;
+    return -1;
+}
+// ALTER-based migrations can legitimately reorder columns. Compare by
+// name rather than ordinal position and require each canonical index key.
+static const char *shape_sql =
+    "SELECT * FROM (SELECT 'C' as kind,s.name as object,c.name AS item,c.type AS def,c.[notnull] AS "
+    "nn,c.pk AS primary_key,c.hidden AS hide,coalesce(c.dflt_value,'<null>') AS fallback FROM "
+    "main.sqlite_schema s JOIN pragma_table_xinfo(s.name) c WHERE s.type='table' AND s.name NOT LIKE "
+    "'sqlite_%' AND s.name NOT GLOB 'messages_fts_*' "
+    "UNION ALL SELECT 'I',s.name,ifnull(c.name,'<expression>'),c.coll,c.desc,c.key,c.seqno,s.tbl_name "
+    "FROM main.sqlite_schema s JOIN pragma_index_xinfo(s.name) c WHERE s.type='index' AND c.key AND "
+    "s.name NOT LIKE 'sqlite_%' "
+    "UNION ALL SELECT 'F',s.name,c.[from],c.[to],c.on_update,c.on_delete,c.seq,c.[table] FROM "
+    "main.sqlite_schema s JOIN pragma_foreign_key_list(s.name) c WHERE s.type='table' AND s.name NOT "
+    "LIKE 'sqlite_%' "
+    "UNION ALL SELECT 'K',s.name,c.name,c.origin,c.[unique],c.partial,0,'' FROM main.sqlite_schema s "
+    "JOIN pragma_index_list(s.name) c WHERE s.type='table' AND c.origin='c' "
+    "UNION ALL SELECT 'T',s.name,s.tbl_name,'',0,0,0,'' FROM main.sqlite_schema s WHERE s.type IN "
+    "('trigger','view')) ORDER BY 1,2,3,4,5,6,7,8";
+int d22_shape(sqlite3 *db, const char *kind) {
+    sqlite3 *fresh = NULL;
+    sqlite3_stmt *x = NULL, *y = NULL;
+    int result = -1;
+    if (sqlite3_open(":memory:", &fresh) || d22_fresh(fresh, kind) ||
+        sqlite3_prepare_v2(fresh, shape_sql, -1, &x, NULL) ||
+        sqlite3_prepare_v2(db, shape_sql, -1, &y, NULL))
+        goto end;
+    for (;;) {
+        int a = sqlite3_step(x), b = sqlite3_step(y);
+        if (a != b)
+            break;
+        if (a == SQLITE_DONE) {
+            result = 0;
+            break;
+        }
+        if (a != SQLITE_ROW)
+            break;
+        for (int i = 0; i < 8; i++) {
+            if (sqlite3_column_type(x, i) != sqlite3_column_type(y, i))
+                goto end;
+            const char *left = (const char *)sqlite3_column_text(x, i),
+                       *right = (const char *)sqlite3_column_text(y, i);
+            if (!left || !right || strcmp(left, right))
+                goto end;
+        }
+    }
+end:
+    sqlite3_finalize(x);
+    sqlite3_finalize(y);
+    if (fresh)
+        sqlite3_close(fresh);
+    return result;
+}
+// Only new private paths or closed, checkpointed files. Never replay a WAL
+// or create a journal when inspecting a file. Refuse partial identities.
+static int offline(const char *path) {
+    const char *suffix[] = {"-wal", "-shm", "-journal"};
+    struct stat st;
+    for (int i = 0; i < 3; i++) {
+        char s[4108];
+        snprintf(s, sizeof s, "%s%s", path, suffix[i]);
+        if (!lstat(s, &st) || errno != ENOENT)
+            return -1;
+    }
+    return 0;
+}
+uint64_t term_db22(const uint8_t *buf, size_t size) {
+    json_t *o = json_loadb((const char *)buf, size, JSON_REJECT_DUPLICATES, NULL);
+    const char *path = js_text(o, "path"), *kind = js_text(o, "kind");
+    int create = !strcmp(js_text(o, "op"), "init");
+    if (!strcmp(js_text(o, "op"), "migrate")) {
+        int code = d22_copy(kind, path, js_text(o, "dest"));
+        int v = !strcmp(kind, "sessions") ? 87 : !strcmp(kind, "jobs") ? 2 : 17;
+        json_decref(o);
+        return code ? 0 : v;
+    }
+    if (*path != '/' || strlen(path) > 4096 || offline(path)) {
+        json_decref(o);
+        return 0;
+    }
+    int fd = open(
+        path, O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (create ? (O_RDWR | O_CREAT | O_EXCL) : O_RDONLY),
+        0600);
+    if (fd < 0) {
+        json_decref(o);
+        return 0;
+    }
+    struct stat st, id;
+    sqlite3 *db = NULL;
+    int version = 0;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) ||
+        st.st_nlink != 1)
+        goto done;
+    char *uri = sqlite3_mprintf("file:%s?mode=ro&immutable=1", path);
+    if (!uri || strpbrk(path, "?#%") ||
+        sqlite3_open_v2(create ? path : uri, &db,
+                        SQLITE_OPEN_NOFOLLOW |
+                            (create ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY | SQLITE_OPEN_URI),
+                        NULL)) {
+        sqlite3_free(uri);
+        goto done;
+    }
+    sqlite3_free(uri);
+    if (lstat(path, &id) || id.st_ino != st.st_ino || id.st_dev != st.st_dev)
+        goto done;
+    if (d22_exec(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;") ||
+        d22_exec(db, create ? "BEGIN IMMEDIATE" : "BEGIN") || (create && d22_fresh(db, kind)) ||
+        d22_current(db, kind) || d22_shape(db, kind) || d22_integrity(db) || d22_exec(db, "COMMIT"))
+        goto done;
+    version = !strcmp(kind, "sessions") ? 87 : !strcmp(kind, "jobs") ? 2 : 17;
+done:
+    if (db)
+        sqlite3_close(db);
+    if (!version && create && !fstat(fd, &st) && !lstat(path, &id) && id.st_dev == st.st_dev &&
+        id.st_ino == st.st_ino)
+        unlink(path);
+    close(fd);
+    json_decref(o);
+    return version;
+}
+// Validate pre-existing definitions before recovery. A foreign scheduler
+// must not silently execute a different subset of a Go command or policy.
+static int runnable(sqlite3 *db) {
+    const char *unsafe =
+        "SELECT count(*) FROM jobs_v2 j WHERE concurrency_policy!='forbid' OR max_concurrent_runs!=1 OR "
+        "timeout_seconds NOT BETWEEN 1 AND 86400 OR misfire_policy NOT IN ('run','skip') OR "
+        "(retry_policy IS NOT NULL AND (json_type(retry_policy)!='object' OR EXISTS(SELECT 1 FROM "
+        "json_each(j.retry_policy) WHERE key!='max_attempts' OR value!=1))) OR trigger_type NOT IN "
+        "('manual','once','cron') OR (next_run_at IS NOT NULL AND d22_time(next_run_at) IS NULL) OR "
+        "json_type(runner_config)!='object' OR CASE runner_type WHEN 'program' THEN "
+        "coalesce(substr(json_extract(runner_config,'$.command'),1,1), '')!='/' OR "
+        "coalesce(json_type(runner_config,'$.args'),'array')!='array' OR EXISTS(SELECT 1 FROM "
+        "json_each(j.runner_config,'$.args') WHERE type!='text') OR EXISTS(SELECT 1 FROM "
+        "json_each(j.runner_config) WHERE key NOT IN ('command','args','cwd','shell') OR (key='shell' "
+        "AND type!='false')) WHEN 'llm' THEN "
+        "coalesce(json_extract(runner_config,'$.provider'),'ollama')!='ollama' OR "
+        "coalesce(json_type(runner_config,'$.instructions'),'')!='text' OR EXISTS(SELECT 1 FROM "
+        "json_each(j.runner_config) WHERE key NOT IN ('instructions','provider','model','cwd')) ELSE 1 "
+        "END";
+    return d22_num(db, unsafe) == 0 ? 0 : -1;
+}
+int d22_job_schema(sqlite3 *db) {
+    if (d22_register_time(db) || d22_num(db, "PRAGMA application_id") != 0 ||
+        d22_num(db, "PRAGMA user_version") != 0)
+        return -1;
+    int count = d22_num(
+        db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'");
+    if (count == 0) {
+        if (d22_fresh(db, "jobs"))
+            return -1;
+    } else if (d22_table(db, "jobs_v2_schema_version") == 1) {
+        int v = d22_job_version(db);
+        if (v == 1) {
+            if (d22_job_indexes(db) ||
+                d22_exec(db, "UPDATE jobs_v2_schema_version SET version=2 WHERE id=1"))
+                return -1;
+        } else if (v != 2)
+            return -1;
+    } else if (count == 3 && d22_table(db, "jobs_v2") == 1) {
+        if (d22_legacy_jobs(db))
+            return -1;
+    } else if (count == 3 && d22_table(db, "jobs") == 1 && d22_table(db, "runs") == 1 &&
+               d22_table(db, "events") == 1 &&
+               d22_num(db, "SELECT count(*) FROM sqlite_schema WHERE name IN "
+                           "('e_run','r_job','r_status','j_due') AND type='index'") == 4) {
+        if (d22_private_jobs(db))
+            return -1;
+    } else
+        return -1;
+    return d22_current(db, "jobs") || d22_integrity(db) ? -1 : 0;
+}
+int d22_scheduler(sqlite3 *db) {
+    return d22_job_schema(db) || runnable(db) || d22_jobs_view(db) || d22_runs_view(db) ||
+                   d22_events_view(db)
+               ? -1
+               : 0;
+}

@@ -1,0 +1,77 @@
+namespace harness
+
+// Go's encoding/json adds HTML and JavaScript line-separator escapes.
+priv fn img_payload_quote(text: str) -> str {
+    std.json.encode(text).replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e").replace(" ", r"\u2028").replace(" ", r"\u2029")
+}
+
+priv fn img_payload_option(value: str) -> str {
+    let trimmed = value.trim()
+    if trimmed == "" { "auto" } else { trimmed }
+}
+
+/// Encode the Codex Images request using resolved model, size and MIME.
+/// GIF options are prevalidated decimal integers, or empty when omitted.
+pub fn img_payload(a: ImgArgs, model: str, prompt: str, size: str, mime: str, input: [u8]) -> str {
+    let out = "{"
+    if input.len() != 0 {
+        out.push("\"images\":[{\"image_url\":\"data:")
+        let quoted_mime = img_payload_quote(mime)
+        out.push(quoted_mime[1..quoted_mime.len() - 1])
+        out.push(";base64,")
+        std.enc.push_base64(mut out, input, input.len(), .Standard)
+        out.push("\"}],")
+    } else if a.gif {
+        if a.frames != "" {
+            out.push("\"frame_count\":")
+            std.text.push_i64(mut out, std.num.parse_i64(a.frames) ?? 0)
+            out.push(",")
+        }
+        if a.duration != "" {
+            out.push("\"frame_duration_ms\":")
+            std.text.push_i64(mut out, std.num.parse_i64(a.duration) ?? 0)
+            out.push(",")
+        }
+        out.push("\"output_format\":\"gif\",")
+    }
+    out.push("\"model\":")
+    out.push(img_payload_quote(model))
+    out.push(",\"prompt\":")
+    out.push(img_payload_quote(prompt))
+    out.push(",\"background\":")
+    out.push(img_payload_quote(img_payload_option(a.background)))
+    out.push(",\"quality\":")
+    out.push(img_payload_quote(img_payload_option(a.quality)))
+    out.push(",\"size\":")
+    out.push(img_payload_quote(size))
+    out.push("}")
+    out
+}
+
+test "image payload generation encodes Go string escaping and option defaults" {
+    let empty = std.bytes.Bytes.new()
+    let a = ImgArgs { background: "", quality: "" }
+    let prompt = std.json.decode<str>(r#""雪🦉<&>\u2028\u2029\u0000\u001b\b\f\n\r\t\"\\/\u007f""#)?
+    let json = img_payload(a, "custom<&>", prompt, "auto", "image/png", empty.view_of())
+    let expect = r#"{"model":"custom\u003c\u0026\u003e","prompt":"雪🦉\u003c\u0026\u003e\u2028\u2029\u0000\u001b\b\f\n\r\t\"\\/"#
+    expect.push_scalar(127)
+    expect.push(r#"","background":"auto","quality":"auto","size":"auto"}"#)
+    assert json == expect
+}
+
+test "image payload GIF fields are independently optional flat JSON integers" {
+    let empty = std.bytes.Bytes.new()
+    let defaults = r#""output_format":"gif","model":"gpt-image-2","prompt":"owl","background":"auto","quality":"auto","size":"auto"}"#
+    assert img_payload(ImgArgs { gif: true }, "gpt-image-2", "owl", "auto", "", empty.view_of()) == "{${defaults}"
+    assert img_payload(ImgArgs { gif: true, frames: "008" }, "gpt-image-2", "owl", "auto", "", empty.view_of()) == std.text.concat(r#"{"frame_count":8,"#, defaults)
+    assert img_payload(ImgArgs { gif: true, duration: "+0125" }, "gpt-image-2", "owl", "auto", "", empty.view_of()) == std.text.concat(r#"{"frame_duration_ms":125,"#, defaults)
+    assert img_payload(ImgArgs { gif: true, frames: "8", duration: "125" }, "gpt-image-2", "owl", "auto", "", empty.view_of()) == std.text.concat(r#"{"frame_count":8,"frame_duration_ms":125,"#, defaults)
+}
+
+test "image payload edit uses one standard padded base64 image URL and no GIF fields" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(251)
+    bytes.push_byte(255)
+    let json = img_payload(ImgArgs { gif: true, frames: "8", duration: "125", quality: "high", background: "transparent" }, "gpt-image-2", "owl", "1024x1536", "image/webp", bytes.view_of())
+    assert json == r#"{"images":[{"image_url":"data:image/webp;base64,+/8="}],"model":"gpt-image-2","prompt":"owl","background":"transparent","quality":"high","size":"1024x1536"}"#
+}

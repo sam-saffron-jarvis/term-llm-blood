@@ -1,0 +1,87 @@
+namespace harness
+
+// Only the visible dialogue becomes request history. Stored metadata and tool
+// summaries are useful in the browser, but never become chat messages.
+priv fn chat_resume_history(turns: [SessionTurn]) -> Vec<ChatMsg> {
+    let history: Vec<ChatMsg> = []
+    for turn in turns {
+        history.push(ChatMsg {
+            role: "user", text: session_resume_user(turn.user_text), saved_user: turn.user_text.clone(),
+        })
+        history.push(ChatMsg { role: "assistant", text: turn.assistant_text.clone() })
+    }
+    history
+}
+
+priv fn chat_restore_saved(mut s: ChatState, id: str, move history: Vec<ChatMsg>, move edit: ChatEdit)
+needs { McpNative, CodeNative } {
+    if id == s.session_id || !session_store_id(id) || history.is_empty() { return }
+
+    // The caller staged a validated transcript and its recall entries. Reset
+    // per-conversation state, not the launch configuration or tool policy.
+    code_reset()
+    let _ = local_native("clear", "{}")
+    s.session_id = id.clone()
+    s.session_provider_changed = false
+    s.system = s.session_system.clone()
+    s.history = move history
+    s.edit = move edit
+    s.session_tools.clear()
+    s.code_trace = ""
+    s.tool_rows.clear()
+    s.skipped_tools = 0
+    s.attached = ""
+    s.partial = ""
+    s.busy = false
+    s.start = 0
+    s.activity = 0
+    s.cached_lines.clear()
+    s.cached_cols = 0
+    s.cached_count = 0
+    s.cached_thought = false
+    s.cached_details = false
+    s.scroll = 0
+    s.max_scroll = 0
+    s.help = false
+    s.saved = ChatSavedPanel {}
+    chat_panel_open(mut s, "")
+}
+
+priv fn chat_branch_saved(mut s: ChatState, detail: SessionDetail, through: i64) -> Result<bool,str>
+needs { SessionNative, std.sys.Env, McpNative, CodeNative } {
+    let source_id = detail.session.id.clone()
+    if !session_store_id(source_id) || source_id != s.session_id {
+        return .Err("branch source is not the active saved session")
+    }
+    if through < 1 || through > detail.turns.len().to_i64() || through > detail.session.user_turns {
+        return .Err("invalid saved turn to branch from")
+    }
+    let prefix = detail.turns.view_of()[0..through.to_u64()]
+    for i in 0..prefix.len() {
+        if prefix[i].seq != i.to_i64() + 1 || v12_is_blank(prefix[i].assistant_text) {
+            return .Err("invalid saved turn to branch from")
+        }
+    }
+    let history = chat_resume_history(prefix)
+    let edit = chat_recall_seed(prefix)
+    let path = session_path(s.session_db)?
+    let branch = session_branch(path, source_id, through)?
+    chat_restore_saved(mut s, branch.id, move history, move edit)
+    .Ok(true)
+}
+
+test "chat resume projects saved dialogue only, preserving blank-user turns" {
+    let turns: Vec<SessionTurn> = [
+        SessionTurn { seq: 1, model: "old-model", user_text: " \t", assistant_text: "first answer", tools: ["read_file"] },
+        SessionTurn { seq: 2, model: "old-model", user_text: "next question", assistant_text: "next answer", tools: ["shell"] },
+    ]
+    let history = chat_resume_history(turns.view_of())
+    assert history.len() == 4
+    assert history[0].role == "user" && history[0].text == "[input not saved]"
+    assert history[1].role == "assistant" && history[1].text == "first answer"
+    assert history[2].role == "user" && history[2].text == "next question"
+    assert history[3].role == "assistant" && history[3].text == "next answer"
+    for message in history {
+        assert message.model.is_empty() && message.trace.is_empty() && message.reasoning.is_empty()
+    }
+}

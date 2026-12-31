@@ -1,0 +1,258 @@
+namespace harness
+
+priv fn print_cli(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return cli_error("cannot write stdout") }
+    0
+}
+
+priv fn known_command(name: str) -> bool {
+    name == "db" || name == "jobs" || name == "serve" || name == "providers" || name == "models" || name == "mcp" || name == "image" || name == "embed" || name == "transcribe" || name == "chat" || name == "ask" || name == "exec" || name == "edit" || name == "loop" || name == "swarm" || name == "config" || name == "doctor" || name == "sessions" || name == "usage" || name == "agents" || name == "skills" || name == "help" || name == "version"
+}
+
+// Don't turn a literal flag value (or an operand after --) into help.
+priv fn wants_help(args: [str], command: str = "") -> bool {
+    if command == "swarm" { return swarm_wants_help(args) }
+    if command == "embed" { return embed_wants_help(args) }
+    let take_value = false
+    for arg in args {
+        if take_value { take_value = false; continue }
+        if arg == "--" { return false }
+        if arg == "--help" || arg == "-h" { return true }
+        take_value = if command == "loop" { loop_flag_takes_value(arg) } else if command == "edit" { edit_flag_takes_value(arg) } else {
+            arg != "--limit" && arg != "--session-db" && arg != "--mode" &&
+                (command == "ask" || !arg.starts_with("-t")) && session_flag_takes_value(arg, command)
+        }
+    }
+    false
+}
+
+test "help skips detached profile values only on supported commands" {
+    assert !wants_help(["-a", "--help"], "ask")
+    assert !wants_help(["-tta", "-h"], "ask")
+    assert !wants_help(["--agent", "-h", "--skills", "--help"], "chat")
+    assert wants_help(["--skills", "--", "--help"], "ask")
+    assert wants_help(["--agent=name", "--help"], "chat")
+    assert wants_help(["-a", "--help"], "agents")
+    assert wants_help(["--skills", "--help"], "exec")
+}
+
+test "swarm help ignores opaque values and literal prompt words" {
+    assert !wants_help(["--concurrency", "--help"], "swarm")
+    assert !wants_help(["--swarm-tools", "-h"], "swarm")
+    assert !wants_help(["--", "--help"], "swarm")
+    assert wants_help(["--count=3", "--help"], "swarm")
+    assert wants_help(["--count", "3", "-h"], "swarm")
+    assert known_command("swarm") && !known_command("__swarm-member")
+}
+
+test "loop help preserves detached and literal operands" {
+    assert !wants_help(["-m", "--help"], "loop")
+    assert !wants_help(["--done", "--help"], "loop")
+    assert !wants_help(["--", "--help"], "loop")
+    assert wants_help(["--history=2", "--help"], "loop")
+    assert wants_help(["-m", "--", "--help"], "loop")
+}
+
+priv fn cli_main(args: [str]) -> u8
+needs { std.sys.Threads, P28Native, McpNative, McpCatalogNative, CodeNative, MdParser, ConfigYaml, AskStdinNative, ImageNative, SessionNative, EditNative, ProfileNative, SwarmNative, UsageNative, LoopFileNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Tty, std.sys.Signals } {
+    // Only the native worker's exact argv takes this route. The worker checks
+    // its private launch descriptors and marker before reading any config.
+    if args.len() == 1 && args[0] == "__swarm-member" { return swarm_worker() }
+    let index: u64 = 0
+    let path = std.sys.Env.var("TERM_LLM_CONFIG") ?? ""
+    if !args.is_empty() {
+        if args[0] == "--config" {
+            if args.len() < 2 { return cli_error("--config requires a path") }
+            path = args[1].clone()
+            index = 2
+        } else if args[0].starts_with("--config=") {
+            path = args[0][9..args[0].len()].clone()
+            index = 1
+        }
+        if index > 0 && path.is_empty() { return cli_error("--config requires a path") }
+    }
+    if index == args.len() { return print_cli(cli_help("")) }
+    // Doctor has its own strict flag parser and must not load normal config.
+    if args[index] == "doctor" { return a52_command(args[index + 1..], path) }
+    if args[index] == "help" && index + 2 == args.len() && args[index + 1] == "doctor" {
+        return print_cli(cli_help("doctor"))
+    }
+    // Pass config operands verbatim so unrelated flags cannot turn into an edit.
+    if args[index] == "config" && index + 1 < args.len() {
+        let rest = args[index + 1..]
+        let verb = rest[0]
+        if verb == "path" || verb == "get" || verb == "set" {
+            if wants_help(rest, "config") { return print_cli(cli_help("config")) }
+            if verb == "get" && rest.len() > 1 && rest[1].starts_with("embed.") {
+                return config_get(rest, path)
+            }
+            return a51_command(rest, path)
+        }
+    }
+    if args[index] == "memory" { return mem23_main(args[index + 1..]) }
+    if args[index] == "db" { return d22_main(args[index + 1..]) }
+    if args[index] == "jobs" { return jobs_main(args[index + 1..]) }
+    if args[index] == "serve" && index + 1 < args.len() && args[index + 1] == "proxy" { return px_main(args[index + 2..]) }
+    if args[index] == "serve" { return web_main(args[index + 1..],path) }
+    // Isolated commands keep their flags out of the session scanner and
+    // accept an inert inherited --no-session prefix.
+    let command_at = index
+    let valid_prefix = true
+    while command_at < args.len() {
+        let flag = args[command_at]
+        if flag != "--no-session" && !flag.starts_with("--no-session=") { break }
+        if flag != "--no-session" && session_bool(flag[13..]).is_none() { valid_prefix = false }
+        command_at += 1
+    }
+    if command_at < args.len() && (args[command_at] == "models" || args[command_at] == "providers") {
+        let command = args[command_at]
+        if wants_help(args[command_at + 1..],command) { return print_cli(cli_help(command)) }
+        if !valid_prefix { return cli_error("invalid boolean for --no-session") }
+        let cfg = match load_config(path) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        defer { let _ = ImageNative.close() }
+        return pv_commands(args[command_at..],cfg,path)
+    }
+    if command_at < args.len() && args[command_at] == "embed" {
+        let rest = args[command_at + 1..]
+        if !valid_prefix { return cli_error("invalid boolean for --no-session") }
+        if wants_help(rest, "embed") { return print_cli(cli_help("embed")) }
+        return embed_main(rest, path)
+    }
+    if command_at < args.len() && args[command_at] == "transcribe" {
+        if !valid_prefix { return cli_error("invalid boolean for --no-session") }
+        let rest = args[command_at + 1..]
+        if command_at == index { return transcribe_main(rest, path) }
+        let forwarded_args: Vec<str> = []
+        for flag in args[index..command_at] { forwarded_args.push(flag.clone()) }
+        for arg in rest { forwarded_args.push(arg.clone()) }
+        return transcribe_main(forwarded_args.view_of(), path)
+    }
+    if command_at < args.len() && args[command_at] == "loop" {
+        if !valid_prefix { return cli_error("invalid boolean for --no-session") }
+        for flag in args[index..command_at] {
+            if flag != "--no-session" && session_bool(flag[13..]) != .Some(true) {
+                return cli_error("loop requires --no-session to be true when specified")
+            }
+        }
+        let rest = args[command_at + 1..]
+        if wants_help(rest, "loop") { return print_cli(cli_help("loop")) }
+        return run_loop(rest, path)
+    }
+    if command_at < args.len() && args[command_at] == "swarm" {
+        let rest = args[command_at + 1..]
+        if wants_help(rest, "swarm") { return print_cli(cli_help("swarm")) }
+        if !valid_prefix { return cli_error("invalid boolean for --no-session") }
+        return run_swarm(rest, path)
+    }
+    if command_at < args.len() && args[command_at] == "edit" {
+        let rest = args[command_at + 1..]
+        if wants_help(rest, "edit") { return print_cli(cli_help("edit")) }
+        if !valid_prefix { return cli_error("invalid boolean for --no-session") }
+        let cfg = match load_config(path) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        defer { let _ = ImageNative.close() }
+        return run_edit(rest, cfg, path)
+    }
+    if command_at < args.len() && args[command_at] == "usage" {
+        let usage_args: Vec<str> = []
+        for flag in args[index..command_at] { usage_args.push(flag.clone()) }
+        for arg in args[command_at + 1..] { usage_args.push(arg.clone()) }
+        return usage_main(usage_args.view_of())
+    }
+    if command_at + 1 < args.len() && args[command_at] == "mcp" && mcp_is_manage(args[command_at + 1]) {
+        if !valid_prefix { return cli_error("invalid boolean for --no-session") }
+        return run_mcp(args[command_at + 1..], path)
+    }
+    // The legacy session scanner preserves the original argv for non-session
+    // commands. Reject a session DB prefix here without echoing its value.
+    let after_session = command_at
+    while after_session < args.len() {
+        let flag = args[after_session]
+        if flag == "--session-db" && after_session + 1 < args.len() {
+            after_session += 2
+        } else if flag.starts_with("--session-db=") || flag == "--no-session" || flag.starts_with("--no-session=") {
+            after_session += 1
+        } else {
+            break
+        }
+    }
+    if after_session > command_at && after_session < args.len() && args[after_session] == "transcribe" {
+        return cli_error("unsupported global flag for transcribe; use term-llm transcribe --help")
+    }
+    if after_session > command_at && after_session < args.len() && args[after_session] == "loop" {
+        return cli_error("unsupported global flag for loop; use term-llm loop --help")
+    }
+    let scanned = match session_scan(args[index..args.len()]) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let command_args = scanned.args.view_of()
+    if command_args.is_empty() { return print_cli(cli_help("")) }
+    let name = command_args[0]
+    let rest = command_args[1..command_args.len()]
+    if name == "--help" || name == "-h" { return print_cli(cli_help("")) }
+    if name == "help" {
+        if rest.is_empty() { return print_cli(cli_help("")) }
+        if rest[0] == "-h" || rest[0] == "--help" { return print_cli(cli_help("help")) }
+        if rest.len() != 1 || !known_command(rest[0]) { return cli_error("unknown help topic: ${rest[0]}; use term-llm --help") }
+        return print_cli(cli_help(rest[0]))
+    }
+    if name == "loop" { return cli_error("unsupported global flag for loop; use term-llm loop --help") }
+    if name == "embed" { return cli_error("unsupported global flag for embed; use term-llm embed --help") }
+    if name == "transcribe" { return cli_error("unsupported global flag for transcribe; use term-llm transcribe --help") }
+    if name == "mcp" { return run_mcp(rest,path) }
+    if name == "image" { return img_run(rest, path) }
+    if name == "--version" || name == "version" {
+        if wants_help(rest) { return print_cli(cli_help("version")) }
+        if !rest.is_empty() { return cli_error("version takes no arguments") }
+        return print_cli("term-llm • Blood 0.0.25 port (Go baseline 721c9686)\n")
+    }
+    if !known_command(name) {
+        if index == 0 && (name == "--live" || name == "--serve" || (args.len() == 1 && name.ends_with(".json"))) {
+            return run_fixture(args)
+        }
+        return cli_error("unknown command: $name; use term-llm --help")
+    }
+    if name == "sessions" { return run_sessions(rest, scanned.options, path) }
+    if wants_help(rest, name) { return print_cli(cli_help(name)) }
+    if name == "config" {
+        if rest.len() == 1 && rest[0] == "example" { return config_output(rest, CliConfig {}) }
+        if rest.is_empty() || (rest.len() == 1 && rest[0] == "show") {
+            let (cfg, embed) = match load_config_show(path) {
+                .Ok(value) => value,
+                .Err(message) => return cli_error(message),
+            }
+            return config_output(rest, cfg, embed)
+        }
+    }
+    let with_profiles = scanned.options.resume.is_none() &&
+        (name == "ask" || name == "chat" || name == "agents" || name == "skills")
+    let cfg = match load_config(path, with_profiles, name == "agents" || name == "skills") {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    if name == "config" { return config_output(rest, cfg) }
+    if name == "agents" { return run_agents(rest, cfg) }
+    if name == "skills" { return run_skills(rest, cfg) }
+    defer { let _ = ImageNative.close() }
+    if name == "providers" || name == "models" { return pv_commands(command_args, cfg, path) }
+    let selected = config_command(cfg, name)
+    let session_db = if !scanned.options.disabled && selected.sessions_enabled && !v12_is_blank(scanned.options.db) {
+        scanned.options.db.clone()
+    } else { "" }
+    if name == "chat" { return run_chat(rest, selected,path,session_db,scanned.options.resume) }
+    if name == "ask" { return run_ask(rest, selected,path,session_db,scanned.options.resume) }
+    run_exec(rest, selected,path)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, P28Native, McpNative, McpCatalogNative, CodeNative, MdParser, ConfigYaml, AskStdinNative, ImageNative, SessionNative, EditNative, ProfileNative, SwarmNative, UsageNative, LoopFileNative } {
+        let args = std.os.args()
+        cli_main(args.view_of())
+    }
+}

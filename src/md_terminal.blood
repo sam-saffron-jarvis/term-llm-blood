@@ -1,0 +1,96 @@
+namespace harness
+
+// cmark indexes code continuation bytes after stripping indentation and
+// container prefixes. Link titles may instead use one flattened byte offset.
+// Only reuse these candidates when the decoded content also matches.
+priv fn md_terminal_source(n: MdNode, lines: [str]) -> Option<str> {
+    if n.first == 0 || n.first > lines.len() || n.first_col == 0 { return .None }
+    let line = lines[n.first-1]
+    let start = n.first_col-1
+    if start > line.len() || !line.is_char_boundary(start) { return .None }
+    if n.kind == "code" && n.last > n.first && n.last <= lines.len() {
+        let rows = md_edge_lines(lines[n.first-1..n.last])
+        let raw = line[start..].clone()
+        for i in 1..rows.len() {
+            let part = std.text.trim_start_view(rows[i])
+            raw.push("\n")
+            if i == rows.len()-1 {
+                if n.last_col > part.len() || !part.is_char_boundary(n.last_col) { return .None }
+                raw.push(part[..n.last_col])
+            } else { raw.push(part) }
+        }
+        return .Some(move raw)
+    }
+    if (n.kind == "link" || n.kind == "image") && n.last == n.first && n.last_col > line.len() {
+        let length = n.last_col-start
+        let raw = line[start..].clone()
+        for i in n.first..lines.len() {
+            let part = std.text.trim_start_view(lines[i])
+            raw.push("\n")
+            if raw.len() + part.len() >= length {
+                let remaining = length-raw.len()
+                if !part.is_char_boundary(remaining) { return .None }
+                raw.push(part[..remaining])
+                return .Some(move raw)
+            }
+            raw.push(part)
+        }
+        return .None
+    }
+    md_edge_slice(lines, n.first, n.first_col, n.last, n.last_col)
+}
+
+// Preserve cmark's structure. These presentation decisions need source
+// spelling that its normalized AST intentionally does not retain. Ignore
+// uncertain offsets (lazy continuation, container prefixes, partial input).
+priv fn md_terminal_leaf(mut node: MdNode, lines: [str], refs: Map<str,str>) needs { MdParser } {
+    let kind = node.kind
+    if kind == "code" && node.first == node.last { return }
+    if kind != "code" && kind != "link" && kind != "image" && kind != "text" { return }
+    let .Some(raw) = md_terminal_source(node, lines) else { return }
+    if kind == "text" {
+        // Goldmark unescapes Markdown punctuation *before* HTML entities.
+        // Compare with cmark first so source mapping cannot substitute text.
+        if raw.contains("&") && ask_clean(md_cmark_unescape(raw)) == node.text {
+            node.text = md_edge_text(raw)
+        }
+    } else if kind == "code" {
+        if md_edge_code_matches(raw, node.text) { node.text = md_edge_code(raw) }
+    } else {
+        let candidate = md_edge_dest(raw)
+        if candidate.is_none() && !refs.is_empty() {
+            let key = md_edge_ref(raw)
+            if !key.is_empty() { candidate = refs.lookup(key) }
+        }
+        if candidate is .Some(url) {
+            if url != node.meta && md_edge_url(url, node.meta) { node.meta = ask_clean(url) }
+        }
+    }
+}
+
+priv fn md_terminal_nodes(mut nodes: Vec<MdNode>, lines: [str], text: str) needs { MdParser } {
+    let references: Map<str,str> = Map.new()
+    let entities = text.contains("&")
+    let links = (entities || text.contains("\\")) && text.contains("]")
+    if links && text.contains("]:") { references = md_edge_refs(lines) }
+    for i in 0..nodes.len() {
+        let kind = nodes[i].kind
+        if kind == "code" || (entities && kind == "text") || (links && (kind == "link" || kind == "image")) {
+            md_terminal_leaf(mut nodes[i], lines, references)
+        }
+    }
+}
+
+// Input tabs were already normalized. A tab *decoded* from an entity is
+// different: preserve the native tab stop where it fits on the terminal.
+priv fn md_terminal_tabs(mut spans: Vec<InfoSpan>, start: u64, width: u64) {
+    let column = start
+    for i in 0..spans.len() {
+        if spans[i].text.contains("\t") {
+            let cells = md_edge_tab_width(spans[i].text, column)
+            if column + cells >= width { spans[i].text = md_edge_expand_tabs(spans[i].text, column) }
+            column += cells
+        } else if spans[i].text == "\n" { column = 0 }
+        else { column += std.text.str_width(spans[i].text) }
+    }
+}

@@ -1,0 +1,289 @@
+namespace harness
+
+priv fn chat_without_children(names: str) -> str {
+    let out = ""
+    for name in names.split(",") {
+        if name.is_empty() || local_contains("spawn_agent,queue_agent,continue_agent,wait_agent,cancel_agent,list_agents,wait_for_jobs", name) { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push(name)
+    }
+    out
+}
+
+pub fn run_chat(args: [str], cfg: CliConfig, path: str, session_db: str = "", resume: Option<str> = .None) -> u8
+needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Tty, std.sys.Signals } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) ||
+        (std.sys.Env.var("TERM") ?? "") == "dumb" {
+        return cli_error("chat requires an interactive terminal on stdin, stdout, and stderr (TERM must not be dumb)")
+    }
+    let opts = match chat_args(args) {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    if resume.is_some() && (!opts.agent.is_empty() || opts.skills.is_some()) {
+        return cli_error("chat --resume cannot be combined with a new agent or --skills selection")
+    }
+    // Load and project only an explicitly requested session, before any
+    // provider or tool setup. Fresh startup never reads the session store.
+    let session_id = ""
+    let history: Vec<ChatMsg> = []
+    let edit = ChatEdit {}
+    if resume is .Some(selector) {
+        let saved = match session_resume(session_db, selector) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        let turns = saved.turns.view_of()
+        session_id = saved.session.id.clone()
+        history = chat_resume_history(turns)
+        edit = chat_recall_seed(turns)
+    }
+    let effective = cfg.clone()
+    let builtin_key = ""
+    let agent_label = ""
+    let builtin_models: Vec<str> = []
+    let agent_system = ""
+    let agent_skills = ""
+    let chat_root = ""
+    let chat_developer = ""
+    let chat_inactive = ""
+    let candidate_memory = ""
+    let candidate_tools = ""
+    let candidate_inactive = ""
+    let delegation = S52Limits {}
+    let delegation_inactive = ""
+    let local_names = opts.local_names.clone()
+    let code_enabled = opts.code_enabled
+    let profile_code_allowed = true
+    if !opts.agent.is_empty() {
+        let profile = match agent_find_chat(cfg, opts.agent) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        agent_label = profile.key.clone()
+        if profile.source == "builtin" {
+            builtin_key = profile.key.clone()
+            builtin_models = profile.allowed_models.clone()
+        }
+        agent_system = profile.system.clone()
+        agent_skills = profile.skills.clone()
+        chat_root = profile.chat_root.clone()
+        chat_developer = profile.chat_developer.clone()
+        chat_inactive = std.text.join(profile.chat_inactive, ", ")
+        if !opts.tools_explicit && resume.is_none() && profile.source == "user" && !chat_root.is_empty() {
+            candidate_tools = t52_profile_tools(profile)
+            if !candidate_tools.is_empty() {
+                candidate_memory = t52_memory_names(profile)
+                candidate_inactive = t52_profile_inactive(profile, candidate_memory)
+                if opts.mcp.is_empty() && opts.mcp_sources.is_empty() {
+                    delegation = s52_profile_limits(profile)
+                    if delegation.single > 0 && delegation.swarm > 0 {
+                        delegation_inactive = s52_profile_inactive(profile, candidate_memory)
+                    }
+                }
+            }
+        }
+        if profile.source == "builtin" && !opts.tools_explicit {
+            local_names = builtin_chat_tools(profile)
+        }
+        let (names, code) = agent_limit_tools(profile, local_names, code_enabled)
+        // A declared parallel ceiling cannot be applied to the native child
+        // pool. Do not expose that pool, even if independently requested.
+        local_names = if profile.chat_no_spawn { chat_without_children(names) } else { move names }
+        code_enabled = code
+        profile_code_allowed = agent_code_allowed(profile)
+        // A CLI provider selector overrides the whole profile provider/model pair.
+        if !opts.provider.is_empty() {
+            profile.provider = ""
+            profile.model = ""
+        }
+        effective = match agent_defaults(cfg, profile, "chat") {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        if builtin_route_check(profile, effective, opts.provider, opts.model) is .Err(message) {
+            return cli_error(message)
+        }
+    }
+    let skills = if resume.is_some() { SkillRun {} } else {
+        match skill_setup(effective, opts.skills, agent_skills, true) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+    }
+    let name = pv_name(effective, opts.provider)
+    let selected_model = if name == "chatgpt" || name == "ollama" {
+        resolve_model(effective, opts.provider, opts.model)
+    } else {
+        let (_, inline) = split_ask_provider_model(if opts.provider.is_empty() { effective.provider } else { opts.provider })
+        pv_model(effective, name, inline, opts.model)
+    }
+    let model = match selected_model {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    let system = if !chat_root.is_empty() {
+        let resolved: Result<str,str> = if opts.system_set {
+            // Preserve the literal CLI override without reading unused memory.
+            if j52_validate_system(agent_system) is .Err(message) { return cli_error(message) }
+            if chat_developer.is_empty() { .Ok(opts.system.clone()) }
+            else { j52_chat_context(opts.system, chat_developer) }
+        } else if v12_is_blank(agent_system) {
+            if chat_developer.is_empty() { .Ok(effective.chat_instructions.clone()) }
+            else { j52_chat_context(effective.chat_instructions, chat_developer) }
+        } else {
+            j52_prompt(agent_system, chat_developer, chat_root, agent_label, "$name:$model")
+        }
+        match resolved {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+    } else if opts.system_set { opts.system.clone() }
+        else if !v12_is_blank(agent_system) { agent_system }
+        else { effective.chat_instructions.clone() }
+    if !skills.preload.is_empty() {
+        if !system.is_empty() { system.push("\n\n") }
+        system.push(skills.preload)
+    }
+    // Profile declarations are ceilings, not grants. Before the extended
+    // prompt, validate the pinned model and local delegated transport without
+    // contacting the proxy. Preserve the original T52 choice if unavailable.
+    let offered = candidate_tools.clone()
+    if delegation.single > 0 && delegation.swarm > 0 && name == "chatgpt" &&
+        s52_parent_route(effective, model) == .Ok(true) && gpt_open(path).is_ok() {
+        let names = "$candidate_tools,${s52_profile_spawn_names()}"
+        if !t52_consent_frame(names, ui_size(), delegation.single, delegation.swarm).is_empty() {
+            offered = move names
+        }
+    }
+    if offered == candidate_tools { delegation = S52Limits {} }
+    let memory: Option<LocalMemory> = .None
+    if !offered.is_empty() {
+        match t52_consent(offered, delegation.single, delegation.swarm) {
+            .Ok(true) => {
+                local_names = move offered
+                chat_inactive = if delegation.single > 0 { delegation_inactive } else { candidate_inactive }
+                memory = .Some(LocalMemory { root: chat_root.clone(), key: agent_label.clone(), names: candidate_memory })
+            },
+            .Ok(false) => { delegation = S52Limits {} },
+            .Err(message) => return cli_error(message),
+        }
+    }
+    if !chat_inactive.is_empty() || memory.is_some() {
+        if !system.is_empty() { system.push("\n\n") }
+        system.push("## Native chat capability limits\n")
+        if memory.is_some() { system.push("Session tools enabled: $local_names. Memory calls require individual user approval.\n") }
+        if delegation.single > 0 {
+            system.push("swarm_run is enabled for collaborative teams of 2–${delegation.swarm} agents. Individual workers are tool-less and limited to ${delegation.single} concurrent workers; team workers have only the team board. Teams cannot start while individual workers are active. Each launch, continuation, and team requires separate terminal approval. All workers use the pinned parent model.\n")
+        }
+        if !chat_inactive.is_empty() { system.push("Inactive profile features: $chat_inactive. These settings do not grant tools or approvals. ") }
+        system.push("Use only the tools offered for this request under their existing permissions. Do not claim to have used inactive features or invent substitutes or results.")
+    }
+    let base = if name == "chatgpt" {
+        match gpt_base(path) {
+            .Ok(v) => v,
+            .Err(msg) => return cli_error(msg),
+        }
+    } else if name == "ollama" {
+        effective.base_url.clone()
+    } else {
+        match pv_open(path, name, model, !opts.provider.is_empty(), true) {
+            .Ok(v) => v,
+            .Err(msg) => return cli_error(msg),
+        }
+    }
+    let max_turns = opts.max_turns ?? effective.chat_max_turns
+    let s = ChatState {
+        builtin_key: move builtin_key,
+        agent_label: move agent_label,
+        builtin_models: move builtin_models,
+        context_limit: f25_config_limit(effective.pv_json,name,model) catch { _ => 0 },
+        base: base.clone(),
+        spawn_cap: delegation.single,
+        swarm_cap: delegation.swarm,
+        launch_provider: name.clone(),
+        launch_model: model.clone(),
+        model: model,
+        provider: name,
+        code_enabled: code_enabled,
+        profile_code_allowed: profile_code_allowed,
+        code_rounds: if max_turns > 0 && max_turns < 8 { max_turns.to_u64() } else { 8 },
+        skill_run: move skills,
+        system: system.clone(),
+        session_system: system,
+        history: history,
+        edit: move edit,
+        color: ui_color(),
+        spin: ui_spin_enabled(true, opts.no_spinner),
+        tint: cfg.spinner_color.clone(),
+        timeout: opts.timeout,
+        session_db: session_db.clone(),
+        session_id: session_id,
+    }
+    defer { mcp_close(); let _ = McpNative.local_close() }
+    if !local_names.is_empty() {
+        s.local_names = local_names.clone()
+        // Saved history cannot grant tools; require literal CLI opt-in and the effective profile ceiling.
+        let child_read = opts.child_read && local_contains(s.local_names,"spawn_agent") && local_contains(s.local_names,"read_file")
+        s.local_defs = match local_open(s.local_names,s.provider,s.model,path,base,child_read,memory,s.spawn_cap) {
+            .Ok(v) => v,
+            .Err(e) => return cli_error(e),
+        }
+        // Freeze the literal Code Mode read opt-in against the opened native selection.
+        s.code_read = code_read_effective(opts.code_read,s.local_names)
+        if memory.is_some() {
+            let active = s.local_names.replace(",", ", ")
+            if s.swarm_cap > 0 { active.push(", swarm_run") }
+            std.sys.Stdio.eprintln("term-llm: Session tools enabled: $active")
+        }
+    }
+    s.guard_path = config_path(path)
+    s.guard = match g26_setup("chat",opts.approval_cli,s.local_names,resume.is_some(),s.guard_path) {
+        .Ok(v) => v,
+        .Err(e) => return cli_error(e),
+    }
+    if s.guard.warning { s.notice = "warning: Guardian unavailable; using prompt mode (check policy and provider)" }
+    if mcp_start(mut s,opts,path) is .Err(err) { return cli_error(err) }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
+        std.sys.IoError { .. } => return cli_error("cannot watch terminal signals"),
+    }
+    defer { try std.sys.Signals.close(move watcher) }
+    let input = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move input) }
+    if !chat_inactive.is_empty() {
+        let notice = "Agent features inactive in native chat: $chat_inactive"
+        // Keep the complete notice on the main screen, even at narrow widths
+        // or with a nonempty initial prompt that clears the status message.
+        std.sys.Stdio.eprintln("term-llm: $notice")
+        if s.notice.is_empty() { s.notice = move notice }
+    }
+    let mode = std.sys.Tty.raw_mode(input) catch {
+        std.sys.IoError { .. } => return cli_error("cannot enter terminal input mode"),
+    }
+    let result: Result<bool, str> = match ui_write("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b]12;#c0c0c0\x1b\\\x1b[1 q\x1b[H") {
+        .Ok(_) => {
+            // Interactive startup only auto-submits a user-supplied message.
+            let status = chat_loop(watcher, mut s, effective, path, opts.initial)
+            code_reset()
+            status
+        },
+        .Err(message) => .Err(message),
+    }
+    // Even a failed entry write can have applied some of the terminal modes.
+    // Attempt both restorations before reporting a failure on the main screen.
+    let cleanup = ui_write("\x1b]112\x1b\\\x1b[0 q\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
+    std.sys.Tty.restore(input, mode) catch {
+        std.sys.IoError { .. } => return cli_error("cannot restore terminal input mode"),
+    }
+    if cleanup is .Err(message) { return cli_error(message) }
+    match result {
+        .Ok(_) => 0,
+        .Err(message) => cli_error(message),
+    }
+}
+
+
+test "chat drops native child tools when launch cannot enforce declared spawn ceilings" {
+    assert chat_without_children("spawn_agent,queue_agent,continue_agent,wait_agent,cancel_agent,list_agents,wait_for_jobs,glob,read_file") == "glob,read_file"
+    assert chat_without_children("queue_agent,continue_agent") == ""
+}

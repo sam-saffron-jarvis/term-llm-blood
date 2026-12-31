@@ -1,0 +1,96 @@
+namespace harness
+
+// Measure in code points so truncation never splits a UTF-8 sequence.
+priv fn jobs_run_column(out_value: str, width: u64, truncate: bool) -> str {
+    let len = out_value.len()
+    let count: u64 = 0
+    let cut: u64 = 0
+    for i in 0..len {
+        let b = out_value.byte(i)
+        if b < 128 || b >= 192 {
+            if truncate && count == width - 3 { cut = i }
+            count += 1
+        }
+    }
+    if truncate && count > width { return "${out_value[..cut]}..." }
+    let out = out_value.clone()
+    while count < width {
+        out.push(" ")
+        count += 1
+    }
+    out
+}
+
+priv fn jobs_run_cell(row: std.json.Cursor, key: str) -> str {
+    let value = jobs_cell(jobs_value(row, key))
+    if value.is_empty() { return "-" }
+    value
+}
+
+// Keep the offset from the server; the renderer does not consult local TZ.
+priv fn jobs_run_stamp(row: std.json.Cursor, key: str, active: bool) -> str {
+    let stamp = jobs_run_cell(row, key)
+    if active && stamp == "0001-01-01T00:00:00Z" { return "-" }
+    if stamp.len() <= 20 || stamp.byte(19) != '.' { return stamp }
+    // Only remove fractional seconds when the prefix is an RFC3339 date/time.
+    if stamp.byte(4) != '-' || stamp.byte(7) != '-' || stamp.byte(10) != 'T' ||
+        stamp.byte(13) != ':' || stamp.byte(16) != ':' || stamp.byte(18) < '0' || stamp.byte(18) > '9' {
+        return stamp
+    }
+    let i: u64 = 20
+    while i < stamp.len() && stamp.byte(i) >= '0' && stamp.byte(i) <= '9' { i += 1 }
+    if i == 20 || i == stamp.len() { return stamp }
+    let suffix = stamp.byte(i)
+    if suffix != 'Z' && suffix != '+' && suffix != '-' { return stamp }
+    "${stamp[..19]}${stamp[i..]}"
+}
+
+priv fn jobs_run_active_line(job: str, name: str, run: str, status: str, started: str, scheduled: str, worker: str) -> str {
+    "${jobs_run_column(job, 24, false)} ${jobs_run_column(name, 24, true)} ${jobs_run_column(run, 24, false)} ${jobs_run_column(status, 8, false)} ${jobs_run_column(started, 20, true)} ${jobs_run_column(scheduled, 20, true)} ${jobs_run_column(worker, 24, true)}\n"
+}
+
+priv fn jobs_run_history_line(run: str, job: str, status: str, trigger: str, scheduled: str) -> str {
+    "${jobs_run_column(run, 24, false)} ${jobs_run_column(job, 24, false)} ${jobs_run_column(status, 8, false)} ${jobs_run_column(trigger, 20, false)} ${jobs_run_column(scheduled, 20, false)}\n"
+}
+
+priv fn jobs_run_table(raw: str, active: bool) -> Result<str,str> {
+    jobs_run_table_decode(raw, active) catch { _ => .Err("invalid runs array") }
+}
+
+priv fn jobs_run_table_decode(raw: str, active: bool) -> Result<str,str> fails { std.json.Bad } {
+    let rows = std.json.Cursor.new(raw)
+    if rows.kind()? != .Array { return .Err("invalid runs array") }
+    let out = ""
+    while (rows.next_elem()?) is .Some(row) {
+        if row.kind()? != .Object { return .Err("invalid run row") }
+        if out.is_empty() {
+            if active {
+                out.push(jobs_run_active_line("JOB_ID", "JOB_NAME", "RUN_ID", "STATUS", "STARTED_AT", "SCHEDULED_FOR", "WORKER_ID"))
+            } else {
+                out.push(jobs_run_history_line("RUN_ID", "JOB_ID", "STATUS", "TRIGGER", "SCHEDULED_FOR"))
+            }
+        }
+        let job = jobs_run_cell(row, "job_id")
+        let status = jobs_run_cell(row, "status")
+        let scheduled = jobs_run_stamp(row, "scheduled_for", active)
+        if active {
+            out.push(jobs_run_active_line(job, jobs_run_cell(row, "job_name"), jobs_run_cell(row, "run_id"),
+                status, jobs_run_stamp(row, "started_at", true), scheduled, jobs_run_cell(row, "worker_id")))
+        } else {
+            out.push(jobs_run_history_line(jobs_run_cell(row, "id"), job, status, jobs_run_cell(row, "trigger"), scheduled))
+        }
+    }
+    if out.is_empty() { return .Ok(if active { "No active runs found.\n" } else { "No runs found.\n" }) }
+    .Ok(out)
+}
+
+test "jobs run tables use the matching run ID and empty state" {
+    let .Ok(empty) = jobs_run_table("[]", true) else { assert false; return }
+    assert empty == "No active runs found.\n"
+    let raw = "[{\"id\":\"run_history\",\"run_id\":\"run_active\",\"scheduled_for\":\"2026-01-02T03:04:05.123Z\"}]"
+    let .Ok(history) = jobs_run_table(raw, false) else { assert false; return }
+    let .Ok(active) = jobs_run_table(raw, true) else { assert false; return }
+    assert history.contains("run_history") && !history.contains("run_active")
+    assert active.contains("run_active") && !active.contains("run_history")
+    assert active.contains("2026-01-02T03:04:05Z")
+}

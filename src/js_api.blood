@@ -1,0 +1,27 @@
+namespace harness
+
+priv struct JsRoute { action: str, id: str = "", }
+@derive(std.Json)
+priv struct JsCall { action: str, id: str, body: str, query: str, }
+
+priv fn js_dispatch(req: WebRequest) needs { ImageNative } {
+    let .Ok(route) = js_route(req.method,req.path) else { ws_error(404,"No such jobs endpoint"); return }
+    if route.action == "create" || route.action == "update" {
+        if req.body.len() > 65536 { ws_error(413,"Job definition exceeds 64 KiB"); return }
+        if js_body(req.body,route.action == "update") is .Err(e) { ws_error(400,e); return }
+    } else if !req.body.is_empty() && req.body != "{}" { ws_error(400,"Unexpected body"); return }
+    let wire = std.json.encode(JsCall { action: route.action.clone(), id: route.id.clone(), body: req.body.clone(), query: req.query.clone() })
+    let buf = std.bytes.Bytes.zeroed(4194304)
+    let result = ImageNative.js(1,std.bytes.of_str(wire),mut buf.slice_mut(0,buf.len()))
+    if result == 0 { ws_error(503,"Scheduler unavailable; check state before retrying"); return }
+    let code = result / 10000000
+    let n = result % 10000000
+    if n == 0 {
+        let err = match code {
+            400 => "Invalid job, schedule or query", 404 => "Job or run not found", 409 => "Job disabled or already active", 413 => "Response too large; request fewer rows", _ => "Job store unavailable",
+        }
+        ws_error(code,err); return
+    }
+    let raw = buf.to_str_range(0,n) catch { _ => { ws_error(500,"Invalid job response"); return } }
+    web_send(code,raw)
+}

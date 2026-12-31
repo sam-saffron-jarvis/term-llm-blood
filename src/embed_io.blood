@@ -1,0 +1,69 @@
+namespace harness
+
+priv const EMBED_MAX_INPUTS: u64 = 128
+priv const EMBED_MAX_INPUT_BYTES: u64 = 524288
+priv const EMBED_INPUT_TOO_LARGE: str = "embedding input exceeds 512 KiB"
+priv const EMBED_TOO_MANY_INPUTS: str = "embedding input exceeds 128 texts"
+
+priv fn embed_stdin_bytes(limit: u64) -> Result<std.bytes.Bytes,str> needs { std.sys.Stdio, std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Stdio.is_tty(0) { return .Ok(move bytes) }
+    let .Some(stat) = std.sys.Stdio.stdin_stat() else { return .Ok(move bytes) }
+    // Ignore /dev/null (and other empty character devices) without reading it.
+    let kind = stat.mode & 0xF000
+    if kind == 0x2000 && stat.len == 0 { return .Ok(move bytes) }
+    if kind != 0x8000 && kind != 0x1000 { return .Err("embedding stdin must be a regular file or pipe") }
+    // Read at most one byte beyond the budget. Do not wait for EOF once exceeded.
+    while bytes.len() <= limit {
+        let n = std.sys.Stdio.read_in_max(mut bytes, limit + 1 - bytes.len()) catch {
+            std.sys.IoError { .. } => return .Err("cannot read embedding stdin")
+        }
+        if n == 0 { break }
+    }
+    if bytes.len() > limit { return .Err(EMBED_INPUT_TOO_LARGE) }
+    .Ok(move bytes)
+}
+
+pub fn embed_collect(texts: [str], files: [str]) -> Result<Vec<str>,str> needs { std.sys.Fs, std.sys.Stdio } {
+    if texts.len() > EMBED_MAX_INPUTS || files.len() > EMBED_MAX_INPUTS - texts.len() {
+        return .Err(EMBED_TOO_MANY_INPUTS)
+    }
+    let inputs: Vec<str> = []
+    let remaining = EMBED_MAX_INPUT_BYTES
+    for text in texts {
+        if text.len() > remaining { return .Err(EMBED_INPUT_TOO_LARGE) }
+        let value = std.text.from_utf8_slice(std.bytes.of_str(text)) catch {
+            std.Malformed { .. } => return .Err("embedding argument is not valid UTF-8")
+        }
+        remaining -= text.len()
+        inputs.push(value)
+    }
+    for path in files {
+        if path.is_empty() || path.contains("\0") { return .Err("invalid embedding input file path") }
+        // Use the literal path. The bounded reader checks the open descriptor's
+        // type and does not follow a symlink in the final path component.
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, remaining + 1) catch {
+            std.sys.IoError { .. } => return .Err("cannot read bounded regular embedding input file")
+        }
+        if bytes.len() > remaining { return .Err(EMBED_INPUT_TOO_LARGE) }
+        remaining -= bytes.len()
+        let value = std.text.from_utf8_slice(bytes.view_of()) catch {
+            std.Malformed { .. } => return .Err("embedding input file is not valid UTF-8")
+        }
+        inputs.push(value)
+    }
+    let bytes = embed_stdin_bytes(remaining)?
+    let raw = bytes.into_str() catch { std.Malformed { .. } => return .Err("embedding stdin is not valid UTF-8") }
+    let text = b33_trim_space(raw)
+    if !text.is_empty() {
+        if inputs.len() == EMBED_MAX_INPUTS { return .Err(EMBED_TOO_MANY_INPUTS) }
+        inputs.push(text)
+    }
+    if inputs.is_empty() { return .Err("no input text provided: supply as arguments, via stdin, or with -f") }
+    .Ok(move inputs)
+}
+
+pub fn embed_export(path: str, text: str) -> Result<bool,str> needs { std.sys.Fs } {
+    if b33_trim_space(path).is_empty() || path.contains("\0") { return .Err("Cannot create export file") }
+    chat_export_new(path, text)
+}

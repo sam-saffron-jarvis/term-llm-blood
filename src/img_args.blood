@@ -1,0 +1,169 @@
+namespace harness
+
+priv fn img_args_bool(flag: str, value: str) -> Result<bool, str> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Ok(false),
+        _ => .Err("invalid boolean for --$flag"),
+    }
+}
+
+/// Parse image options and join prompt operands without validating the request.
+pub fn img_args(args: [str]) -> Result<ImgArgs, str> {
+    let out = ImgArgs {}
+    let have_operand = false
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if have_operand { out.prompt.push(" ") }
+            out.prompt.push(arg)
+            have_operand = true
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            continue
+        }
+
+        let end = arg.len()
+        let long = arg.starts_with("--")
+        let at: u64 = 1
+        // A short boolean may be followed by another shorthand in the same token.
+        while at < end {
+            let flag = if long {
+                let eq = arg.find("=") ?? end
+                if eq == 2 || arg.starts_with("---") { return .Err("bad image flag syntax") }
+                at = eq
+                arg[2..eq].clone()
+            } else {
+                let short = arg.byte(at)
+                at += 1
+                match short {
+                    'h' => "help",
+                    'd' => "debug",
+                    'i' => "input",
+                    'o' => "output",
+                    'p' => "provider",
+                    's' => "size",
+                    'q' => "quality",
+                    _ => return .Err("unknown image shorthand flag"),
+                }
+            }
+
+            let equals = at < end && arg.byte(at) == '='
+            match flag {
+                "help" | "debug" | "gif" | "no-display" | "no-clipboard" | "no-spinner" | "no-save" => {
+                    let enabled = if equals {
+                        match img_args_bool(flag, arg[at + 1..end]) {
+                            .Ok(value) => value,
+                            .Err(message) => return .Err(message),
+                        }
+                    } else { true }
+                    match flag {
+                        "help" => out.help = enabled,
+                        "debug" => out.debug = enabled,
+                        "gif" => out.gif = enabled,
+                        "no-display" => out.no_display = enabled,
+                        "no-clipboard" => out.no_clipboard = enabled,
+                        "no-spinner" => out.no_spinner = enabled,
+                        "no-save" => out.no_save = enabled,
+                        _ => {},
+                    }
+                    if long || equals { break }
+                },
+                "input" | "output" | "provider" | "size" | "aspect-ratio" | "quality" |
+                "background" | "frame-count" | "frame-duration-ms" | "timeout" => {
+                    let value = if at < end {
+                        let start = if equals { at + 1 } else { at }
+                        arg[start..end].clone()
+                    } else {
+                        // Even a token spelling --help or -- belongs to this option.
+                        if i == args.len() { return .Err("flag needs an argument: --$flag") }
+                        let next = args[i].clone()
+                        i += 1
+                        next
+                    }
+                    match flag {
+                        "input" => {
+                            if value.is_empty() { return .Err("--input requires a nonempty path") }
+                            if !out.input.is_empty() { return .Err("multiple inputs are not supported") }
+                            out.input = value
+                        },
+                        "output" => {
+                            if value.is_empty() { return .Err("--output requires a nonempty path") }
+                            out.output = value
+                        },
+                        "provider" => { out.provider = value; out.provider_set = true },
+                        "size" => out.size = value,
+                        "aspect-ratio" => out.aspect = value,
+                        "quality" => out.quality = value,
+                        "background" => out.background = value,
+                        "frame-count" => out.frames = value,
+                        "frame-duration-ms" => out.duration = value,
+                        "timeout" => out.timeout = value,
+                        _ => {},
+                    }
+                    break
+                },
+                _ => return .Err("unknown image flag"),
+            }
+        }
+    }
+    .Ok(out)
+}
+
+test "image args start with defaults and permit an absent prompt" {
+    let .Ok(out) = img_args([]) else {
+        assert false
+        return
+    }
+    assert out.prompt == "" && out.provider == "chatgpt" && out.timeout == "1h"
+    assert out.quality == "auto" && out.background == "auto"
+    assert out.input == "" && out.output == "" && out.size == "" && out.aspect == ""
+    assert out.frames == "" && out.duration == ""
+    assert !out.help && !out.gif && !out.no_display && !out.no_clipboard
+    assert !out.no_spinner && !out.no_save && !out.debug
+}
+
+test "image args preserve interleaved operands and literal option values" {
+    let .Ok(out) = img_args(["", "draw", "-ié=a,b.png", "it", "-s=", "-pchatgpt:model", "-q", "--help",
+        "-o-", "--aspect-ratio=arbitrary", "--frame-count=-3", "--frame-duration-ms", "later",
+        "--timeout", "--", "--background=", "-", "--", "-h", "--gif", "--"]) else {
+        assert false
+        return
+    }
+    assert out.prompt == " draw it - -h --gif --"
+    assert !out.help && !out.gif && out.quality == "--help" && out.timeout == "--"
+    assert out.input == "é=a,b.png" && out.output == "-" && out.provider == "chatgpt:model"
+    assert out.size == "" && out.aspect == "arbitrary" && out.background == ""
+    assert out.frames == "-3" && out.duration == "later"
+}
+
+test "image args recognize help and parse Go boolean spellings" {
+    let .Ok(out) = img_args(["prompt", "-dh", "--debug=0", "--gif=T", "--no-display", "--no-clipboard=1",
+        "--no-spinner=True", "--no-save", "--no-save=F"]) else {
+        assert false
+        return
+    }
+    assert out.prompt == "prompt" && out.help && !out.debug && out.gif && !out.no_save
+    assert out.no_display && out.no_clipboard && out.no_spinner
+    let .Ok(overridden) = img_args(["--help", "-h=false", "--output=--help", "-o", "-h", "--input=-"]) else {
+        assert false
+        return
+    }
+    assert !overridden.help && overridden.output == "-h" && overridden.input == "-"
+}
+
+test "image args reject malformed options, missing values and multiple inputs" {
+    for flag in ["--unknown", "--width", "-x", "-é", "---gif", "--=gif", "--gif=", "-h=maybe",
+        "-i", "--input", "-o", "--output", "-p", "--provider", "-s", "--size", "-q", "--quality",
+        "--aspect-ratio", "--background", "--frame-count", "--frame-duration-ms", "--timeout"] {
+        assert img_args(["prompt", flag.clone()]).is_err()
+    }
+    assert img_args(["--input=a,b", "-ia,b"]).is_err()
+    assert img_args(["--input="]).is_err() && img_args(["-i", ""]).is_err()
+    assert img_args(["-o="]).is_err() && img_args(["--output", ""]).is_err()
+}

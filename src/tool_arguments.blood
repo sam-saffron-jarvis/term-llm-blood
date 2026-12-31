@@ -1,0 +1,356 @@
+namespace harness
+
+pub struct B22InvalidToolArguments {
+    pub parse_error: str
+    pub parse_offset: u64
+    pub raw_bytes: u64
+    pub raw_runes: u64
+    pub tail_snippet: str
+    pub truncated: bool
+    pub incomplete_reason: str
+}
+
+pub struct B22ToolArguments {
+    pub arguments: str
+    pub invalid: Option<B22InvalidToolArguments>
+}
+
+pub const B22_MAX_INVALID_ARGUMENT_TURNS: u64 = 3
+
+/// Syntax validation, not schema validation. Valid non-object JSON passes
+/// through unchanged and can still fail when the selected tool decodes it.
+pub fn sanitize_tool_arguments(raw: str, allow_empty: bool = true, truncated: bool = false, incomplete_reason: str = "") -> B22ToolArguments {
+    let text = b22_go_trim(raw)
+    let parse_error = ""
+    let parse_offset: u64 = 0
+    if text.is_empty() {
+        if allow_empty && !truncated {
+            return B22ToolArguments { arguments: "{}", invalid: .None }
+        }
+        parse_error = "empty arguments (expected a JSON object)"
+    } else {
+        let (message, offset) = b22_json_error(text)
+        parse_error = message
+        parse_offset = offset
+        if parse_error.is_empty() && !truncated {
+            return B22ToolArguments { arguments: raw.clone(), invalid: .None }
+        }
+    }
+    let info = B22InvalidToolArguments {
+        parse_error,
+        parse_offset,
+        raw_bytes: raw.len(),
+        raw_runes: std.text.char_count(raw),
+        tail_snippet: b22_tail(text, parse_offset),
+        truncated,
+        incomplete_reason: b22_go_trim(incomplete_reason)
+    }
+    B22ToolArguments { arguments: "{}", invalid: .Some(info) }
+}
+
+pub fn tool_arguments_truncated(reason: str) -> bool {
+    let key = std.text.lower(b22_go_trim(reason)).replace("-", "_").replace(" ", "_")
+    if key.starts_with("response.") { key = key[9..].clone() }
+    if key.starts_with("finish_reason_") { key = key[14..].clone() }
+    match key {
+        "length" | "model_length" | "max_tokens" | "max_output_tokens"
+        | "max_completion_tokens" | "max_length" | "model_context_window_exceeded"
+        | "truncated" | "incomplete" => true,
+        _ => false
+    }
+}
+
+pub fn format_invalid_tool_arguments_error(tool_name: str, info: B22InvalidToolArguments, termination_reason: str = "") -> str {
+    let name = b22_go_trim(tool_name)
+    if name.is_empty() { name = "(unnamed)" }
+    let quoted = b22_quote(name)
+    let truncated = info.truncated
+    let reason = b22_go_trim(info.incomplete_reason)
+    if !truncated && tool_arguments_truncated(termination_reason) {
+        truncated = true
+        if reason.is_empty() { reason = b22_go_trim(termination_reason) }
+    }
+    let caption = if info.parse_error.is_empty() && truncated { "truncated" } else { "invalid JSON" }
+    let text = "Error: $caption arguments for tool $quoted — the call was NOT executed.\n"
+    if !info.parse_error.is_empty() {
+        let error = info.parse_error
+        if info.parse_offset > 0 {
+            text.push("Parse error: $error (byte offset ${info.parse_offset}).\n")
+        } else {
+            text.push("Parse error: $error.\n")
+        }
+    }
+    text.push("Payload size: ${info.raw_bytes} bytes (${info.raw_runes} chars).\n")
+    if truncated {
+        if reason.is_empty() {
+            text.push("Provider status: response was truncated/incomplete.\n")
+        } else {
+            text.push("Provider status: response was truncated/incomplete (reason: $reason).\n")
+        }
+    }
+    if !info.tail_snippet.is_empty() { text.push("Tail near failure: ${info.tail_snippet}\n") }
+    text.push("How to recover: retry with valid JSON arguments. Do not re-send the same oversized payload; for large content, split it into smaller pieces (for example, write a smaller initial file and then edit/append in chunks).")
+    text
+}
+
+/// Call once per completed turn; a mixed or tool-less turn resets the count.
+pub fn invalid_tool_argument_turns(previous: u64, local_calls: u64, invalid_calls: u64, client_handoff: bool = false) -> u64 {
+    if local_calls == 0 || local_calls != invalid_calls || client_handoff { return 0 }
+    previous + 1
+}
+
+pub fn invalid_tool_argument_loop_error(turn_count: u64, last_name: str, parse_error: str) -> str {
+    let name = b22_go_trim(last_name)
+    let error = b22_go_trim(parse_error)
+    let base = "stopped after $turn_count consecutive turns of invalid tool-call JSON arguments"
+    if !name.is_empty() {
+        let quoted = b22_quote(name)
+        if !error.is_empty() { return "$base (last tool $quoted: $error)" }
+        return "$base (last tool $quoted)"
+    }
+    if error.is_empty() { base } else { "$base ($error)" }
+}
+
+// Go strings.TrimSpace includes Unicode White_Space, not just ASCII bytes.
+priv fn b22_go_trim(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let next = std.text.decode_char(text, start)
+        if !std.text.is_whitespace(next.c) { break }
+        start += next.len
+    }
+    let end = text.len()
+    while end > start {
+        let previous = std.text.char_start_before(text, end)
+        if !std.text.is_whitespace(std.text.decode_char(text, previous).c) { break }
+        end = previous
+    }
+    text[start..end].clone()
+}
+
+/// Bound the borrowed diagnostic window to 200 scalars, with an early
+/// window around a mid-payload failure. Inputs here are UTF-8 Blood strings.
+priv fn b22_tail(text: str, offset: u64) -> str {
+    if text.is_empty() { return "" }
+    let end = text.len()
+    if offset > 0 && offset < end && end - offset > 64 {
+        end = offset + 32
+        while !text.is_char_boundary(end) { end += 1 }
+    }
+    let start = end
+    let count: u64 = 0
+    while start > 0 && count < 200 {
+        start = std.text.char_start_before(text, start)
+        count += 1
+    }
+    let snippet = if start > 0 { "..." } else { "" }
+    snippet.push(text[start..end])
+    if end < text.len() { snippet.push("...") }
+    b22_quote(snippet)
+}
+
+/// Go uses strconv.Quote, not JSON quoting, for human-facing diagnostics.
+priv fn b22_quote(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str(r"\\"),
+            7 => out.push_str(r"\a"),
+            8 => out.push_str(r"\b"),
+            9 => out.push_str(r"\t"),
+            10 => out.push_str(r"\n"),
+            11 => out.push_str(r"\v"),
+            12 => out.push_str(r"\f"),
+            13 => out.push_str(r"\r"),
+            _ => {
+                if c < 32 || c == 127 {
+                    out.push_str(r"\x")
+                    b22_hex(mut out, c, 2)
+                } else if (c >= 128 && c <= 160) || c == 173
+                    || c == 0x061c || c == 0x180e || c == 0xfeff
+                    || (c != 32 && std.text.is_whitespace(c))
+                    || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e)
+                    || (c >= 0x2060 && c <= 0x206f) {
+                    out.push_str(r"\u")
+                    b22_hex(mut out, c, 4)
+                } else {
+                    out.push_str(std.text.from_scalar(c))
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+priv fn b22_hex(mut out: std.bytes.Bytes, c: u32, width: u64) {
+    let remaining = width
+    while remaining > 0 {
+        remaining -= 1
+        let nibble = (c.to_u64() >> (remaining * 4)) & 15
+        out.push_byte(std.enc.hex_digit_lower(nibble))
+    }
+}
+
+priv fn b22_bad_character(c: u8, context: str, offset: u64) -> (str, u64) {
+    let quoted = if c == '\'' { "'\\''" }
+        else if c == '"' { "'\"'" }
+        else {
+            let scalar = std.text.from_scalar(c.to_u32())
+            let escaped = b22_quote(scalar)
+            "'${escaped[1..escaped.len() - 1]}'"
+        }
+    ("invalid character $quoted $context", offset)
+}
+
+@derive(Copy, Eq)
+priv enum B22JsonState {
+    Value, FirstArrayValue, FirstObjectKey, ObjectKey, AfterValue, Finished,
+    String, Escape, HexEscape, Literal, Minus, Zero, Integer, DecimalPoint,
+    Fraction, Exponent, ExponentSign, ExponentDigits
+}
+
+@derive(Copy)
+priv enum B22JsonFrame { Key, ObjectValue, Array }
+
+/// Scan one JSON value, with encoding/json-compatible diagnostic contexts and
+/// byte offsets. A stack models nested composites without recursive calls.
+/// The synthetic trailing space is also how Go finalizes pending tokens.
+priv fn b22_json_error(text: str) -> (str, u64) {
+    let frames: Vec<B22JsonFrame> = []
+    let state = B22JsonState.Value
+    let literal = ""
+    let remaining: u64 = 0
+    for i in 0..=text.len() {
+        let c: u8 = if i < text.len() { text.byte(i) } else { ' ' }
+        let offset = if i < text.len() { i + 1 } else { i }
+        let digit = c >= '0' && c <= '9'
+        match state {
+            .String => {
+                if c == '"' { state = .AfterValue }
+                else if c == '\\' { state = .Escape }
+                else if c < 32 { return b22_bad_character(c, "in string literal", offset) }
+                continue
+            },
+            .Escape => {
+                if std.json.is_simple_escape(c) { state = .String }
+                else if c == 'u' { state = .HexEscape; remaining = 4 }
+                else { return b22_bad_character(c, "in string escape code", offset) }
+                continue
+            },
+            .HexEscape => {
+                if !(digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+                    return b22_bad_character(c, r"in \u hexadecimal character escape", offset)
+                }
+                remaining -= 1
+                if remaining == 0 { state = .String }
+                continue
+            },
+            .Literal => {
+                let expected = literal.len() - remaining
+                if c != literal.byte(expected) {
+                    let wanted = literal[expected..expected + 1]
+                    return b22_bad_character(c, "in literal $literal (expecting '$wanted')", offset)
+                }
+                remaining -= 1
+                if remaining == 0 { state = .AfterValue }
+                continue
+            },
+            .Minus => {
+                if !digit { return b22_bad_character(c, "in numeric literal", offset) }
+                state = if c == '0' { .Zero } else { .Integer }
+                continue
+            },
+            .DecimalPoint => {
+                if !digit { return b22_bad_character(c, "after decimal point in numeric literal", offset) }
+                state = .Fraction
+                continue
+            },
+            .Exponent | .ExponentSign => {
+                if state == .Exponent && (c == '+' || c == '-') { state = .ExponentSign }
+                else if digit { state = .ExponentDigits }
+                else { return b22_bad_character(c, "in exponent of numeric literal", offset) }
+                continue
+            },
+            .Zero | .Integer | .Fraction | .ExponentDigits => {
+                if digit && state != .Zero { continue }
+                if c == '.' && (state == .Zero || state == .Integer) { state = .DecimalPoint; continue }
+                if (c == 'e' || c == 'E') && state != .ExponentDigits { state = .Exponent; continue }
+                state = .AfterValue
+            },
+            _ => ()
+        }
+        if state == .AfterValue && frames.is_empty() { state = .Finished }
+        if std.json.is_ws(c) { continue }
+        match state {
+            .FirstArrayValue => {
+                if c == ']' {
+                    let _ = frames.pop() ?? .Array
+                    state = .AfterValue
+                    continue
+                }
+                state = .Value
+            },
+            .FirstObjectKey => {
+                if c == '}' {
+                    let _ = frames.pop() ?? .Key
+                    state = .AfterValue
+                    continue
+                }
+                state = .ObjectKey
+            },
+            _ => ()
+        }
+        match state {
+            .Value => {
+                match c {
+                    '{' | '[' => {
+                        if frames.len() == 10000 { return b22_bad_character(c, "exceeded max depth", offset) }
+                        if c == '{' { frames.push(.Key); state = .FirstObjectKey }
+                        else { frames.push(.Array); state = .FirstArrayValue }
+                    },
+                    '"' => { state = .String },
+                    '-' => { state = .Minus },
+                    't' | 'f' | 'n' => {
+                        literal = if c == 't' { "true" } else if c == 'f' { "false" } else { "null" }
+                        remaining = literal.len() - 1
+                        state = .Literal
+                    },
+                    _ => {
+                        if !digit { return b22_bad_character(c, "looking for beginning of value", offset) }
+                        state = if c == '0' { .Zero } else { .Integer }
+                    }
+                }
+            },
+            .ObjectKey => {
+                if c != '"' { return b22_bad_character(c, "looking for beginning of object key string", offset) }
+                state = .String
+            },
+            .AfterValue => {
+                let last = frames.len() - 1
+                match frames[last] {
+                    .Key => {
+                        if c != ':' { return b22_bad_character(c, "after object key", offset) }
+                        frames[last] = .ObjectValue
+                        state = .Value
+                    },
+                    .ObjectValue => {
+                        if c == ',' { frames[last] = .Key; state = .ObjectKey }
+                        else if c == '}' { let _ = frames.pop() ?? .ObjectValue }
+                        else { return b22_bad_character(c, "after object key:value pair", offset) }
+                    },
+                    .Array => {
+                        if c == ',' { state = .Value }
+                        else if c == ']' { let _ = frames.pop() ?? .Array }
+                        else { return b22_bad_character(c, "after array element", offset) }
+                    }
+                }
+            },
+            .Finished => { return b22_bad_character(c, "after top-level value", offset) },
+            _ => ()
+        }
+    }
+    if state == .Finished { ("", 0) } else { ("unexpected end of JSON input", text.len()) }
+}

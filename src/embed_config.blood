@@ -1,0 +1,214 @@
+namespace harness
+
+pub struct EmbedRoute {
+    pub base_url: str
+    pub model: str
+    pub bearer: str
+}
+
+priv const EMBED_INVALID_CONFIG: str = "invalid embedding configuration"
+priv const EMBED_UNAVAILABLE_KEY: str = "embedding config key is missing or unsupported"
+
+priv struct EmbedConfigEntry {
+    priv name: str
+    priv model: Option<str> = .None
+    priv base_url: str = ""
+    priv api_key: str = ""
+    priv has_headers: bool = false
+}
+
+priv struct EmbedConfigDoc {
+    priv selector: Option<str> = .None
+    priv providers: Vec<EmbedConfigEntry> = []
+    priv proxy_present: bool = false
+}
+
+pub fn load_embed_config(path: str) -> Result<str,str> needs { ConfigYaml, ProfileNative, std.sys.Env, std.sys.Fs } {
+    let file = config_path(path)
+    if file.is_empty() { return .Ok("{}") }
+    let .Some(text) = config_read_file(file, !path.is_empty())? else { return .Ok("{}") }
+    match bundle_yaml("embed-config", text) {
+        .Ok(doc) => .Ok(doc),
+        .Err(_) => .Err(EMBED_INVALID_CONFIG),
+    }
+}
+
+priv fn embed_config_safe_line(value: str) -> bool {
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 { return false }
+    }
+    true
+}
+
+priv fn embed_config_valid_name(name: str) -> bool {
+    if b33_trim_space(name).is_empty() || name.contains(":") || !embed_config_safe_line(name) { return false }
+    match name {
+        "gemini" | "openai" | "chatgpt" | "venice" | "jina" | "voyage" | "ollama" => false,
+        _ => true,
+    }
+}
+
+priv fn embed_config_decode_entry(name: str, entry: std.json.Cursor) -> Result<EmbedConfigEntry,str> fails { std.json.Bad, std.Malformed } {
+    if !embed_config_valid_name(name) || entry.kind()? != .Object { return .Err(EMBED_INVALID_CONFIG) }
+    let result = EmbedConfigEntry { name: name.clone() }
+    let cursor = entry.clone()
+    while (cursor.next_field()?) is .Some(field) {
+        let value = field.value
+        match field.key_str()? {
+            "type" => {
+                let kind = b33_trim_space(value.as_str()?)
+                if !kind.is_empty() && kind != "openai_compatible" { return .Err(EMBED_INVALID_CONFIG) }
+            },
+            "model" => result.model = .Some(value.as_str()?),
+            "base_url" => result.base_url = value.as_str()?,
+            "api_key" => result.api_key = value.as_str()?,
+            "headers" => {
+                if value.kind()? != .Object { return .Err(EMBED_INVALID_CONFIG) }
+                while (value.next_field()?) is .Some(header) {
+                    let _ = header.value.as_str()?
+                    result.has_headers = true
+                }
+            },
+            _ => return .Err(EMBED_INVALID_CONFIG),
+        }
+    }
+    .Ok(result)
+}
+
+priv fn embed_config_decode(doc: str) -> Result<EmbedConfigDoc,str> fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(doc)
+    let .Some(root) = docs.next_doc()? else { return .Err(EMBED_INVALID_CONFIG) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(EMBED_INVALID_CONFIG) }
+    let result = EmbedConfigDoc {}
+    while (root.next_field()?) is .Some(field) {
+        let value = field.value
+        match field.key_str()? {
+            "proxy_present" => {
+                if !value.as_bool()? { return .Err(EMBED_INVALID_CONFIG) }
+                result.proxy_present = true
+            },
+            "embed" => {
+                if value.kind()? != .Object { return .Err(EMBED_INVALID_CONFIG) }
+                while (value.next_field()?) is .Some(field) {
+                    let member = field.value
+                    match field.key_str()? {
+                        "provider" => result.selector = .Some(member.as_str()?),
+                        "providers" => {
+                            if member.kind()? != .Object { return .Err(EMBED_INVALID_CONFIG) }
+                            while (member.next_field()?) is .Some(provider) {
+                                let entry = (embed_config_decode_entry(provider.key_str()?, provider.value)?)?
+                                result.providers.push(entry)
+                            }
+                        },
+                        _ => return .Err(EMBED_INVALID_CONFIG),
+                    }
+                }
+            },
+            _ => return .Err(EMBED_INVALID_CONFIG),
+        }
+    }
+    .Ok(result)
+}
+
+priv fn embed_config_parse(doc: str) -> Result<EmbedConfigDoc,str> {
+    embed_config_decode(doc) catch { _ => .Err(EMBED_INVALID_CONFIG) }
+}
+
+// Enforce a literal RFC 6750 bearer token, never Go's op://, srv://,
+// file://, $(...), $VAR or ${VAR} resolution (including malformed references).
+priv fn embed_config_bearer_valid(token: str) -> bool {
+    if token.is_empty() { return true }
+    let padding = false
+    for i in 0..token.len() {
+        let c = token.byte(i)
+        if c == '=' {
+            if i == 0 { return false }
+            padding = true
+        } else {
+            if padding { return false }
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+            if c != '-' && c != '.' && c != '_' && c != '~' && c != '+' && c != '/' { return false }
+        }
+    }
+    true
+}
+
+pub fn embed_select(doc: str, selector: str) -> Result<EmbedRoute,str> {
+    let cfg = embed_config_parse(doc)?
+    if cfg.proxy_present { return .Err("embedding proxy policy is not supported") }
+    let explicit = b33_trim_space(selector)
+    let selected = if explicit.is_empty() { b33_trim_space(cfg.selector ?? "") } else { explicit }
+    let colon = selected.find(":") ?? selected.len()
+    let name = b33_trim_space(selected[..colon])
+    if !embed_config_valid_name(name) { return .Err("a named embedding provider is required") }
+    let inline = if colon < selected.len() { b33_trim_space(selected[colon + 1..selected.len()]) } else { "" }
+    for provider in cfg.providers {
+        if provider.name != name { continue }
+        if provider.has_headers { return .Err("embedding provider headers are not supported") }
+        let model = if inline.is_empty() { b33_trim_space(provider.model ?? "") } else { inline }
+        if model.is_empty() { return .Err("an embedding model is required") }
+        let base_url = b33_trim_space(provider.base_url)
+        if !embed_config_safe_line(provider.base_url) { return .Err("embedding provider requires a loopback HTTP base URL") }
+        let endpoint = try v03_parse_embed_url(base_url)
+        if endpoint.is_err() { return .Err("embedding provider requires a loopback HTTP base URL") }
+        let bearer = b33_trim_space(provider.api_key)
+        if !embed_config_safe_line(provider.api_key) || !embed_config_bearer_valid(bearer) {
+            return .Err("embedding provider requires a literal bearer token or no key")
+        }
+        return .Ok(EmbedRoute { base_url: base_url, model: model, bearer: bearer })
+    }
+    .Err("embedding provider is not configured")
+}
+
+priv fn embed_config_get_line(value: str) -> Result<str,str> {
+    if !embed_config_safe_line(value) { return .Err(EMBED_UNAVAILABLE_KEY) }
+    .Ok("$value\n")
+}
+
+pub fn embed_config_get(doc: str, key: str) -> Result<str,str> {
+    let cfg = embed_config_parse(doc)?
+    if key == "embed.provider" {
+        let .Some(value) = cfg.selector else { return .Err(EMBED_UNAVAILABLE_KEY) }
+        return embed_config_get_line(value)
+    }
+    let prefix = "embed.providers."
+    let suffix = ".model"
+    if key.starts_with(prefix) && key.ends_with(suffix) && key.len() > prefix.len() + suffix.len() {
+        let name = key[prefix.len()..key.len() - suffix.len()]
+        if !name.contains(".") {
+            for provider in cfg.providers {
+                if provider.name != name { continue }
+                let .Some(model) = provider.model else { return .Err(EMBED_UNAVAILABLE_KEY) }
+                return embed_config_get_line(model)
+            }
+        }
+    }
+    .Err(EMBED_UNAVAILABLE_KEY)
+}
+
+// This fragment is for inspection, not for reconstructing a connection.
+pub fn embed_config_show(doc: str) -> Result<str,str> {
+    let cfg = embed_config_parse(doc)?
+    let out = std.bytes.Bytes.new()
+    if cfg.selector is .Some(selector) {
+        out.push_str("embed:\n  provider: ")
+        config_output_scalar(mut out, selector)
+        out.push_byte(10)
+    }
+    let have_models = false
+    for provider in cfg.providers {
+        let .Some(model) = provider.model else { continue }
+        if !have_models {
+            if out.len() == 0 { out.push_str("embed:\n") }
+            out.push_str("  providers:\n")
+            have_models = true
+        }
+        out.push_str("    ")
+        config_output_scalar(mut out, provider.name)
+        out.push_str(":\n      model: ")
+        config_output_scalar(mut out, model)
+        out.push_byte(10)
+    }
+    let text = out.into_str() catch { _ => return .Err(EMBED_INVALID_CONFIG) }
+    .Ok(text)
+}

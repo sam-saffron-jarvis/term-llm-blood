@@ -1,0 +1,299 @@
+namespace harness
+
+pub struct MdLexHtmlOutput {
+    pub spans: Vec<InfoSpan> = [],
+    pub kind: str = "",
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+}
+
+pub fn md_lex_html_flush(mut out: MdLexHtmlOutput, line: str) {
+    if out.start == out.end { return }
+    let role = match out.kind {
+        "tag" | "operator" => "pink",
+        "attribute" => "green",
+        "value" => "yellow",
+        "comment" | "declaration" => "gray",
+        "error" => "red",
+        _ => "white",
+    }
+    out.spans.push(InfoSpan { text: line[out.start..out.end].clone(), role })
+}
+
+pub fn md_lex_html_emit(mut out: MdLexHtmlOutput, line: str, end: u64, kind: str) {
+    if end == out.end { return }
+    // Chroma coalesces adjacent tokens by token kind, not foreground color.
+    if kind != out.kind || out.end - out.start >= 8192 {
+        md_lex_html_flush(mut out, line)
+        out.kind = kind.clone()
+        out.start = out.end
+    }
+    out.end = end
+}
+
+pub fn md_lex_html_space(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() {
+        let ch = std.text.decode_char(line, at)
+        if !std.text.is_whitespace(ch.c) { break }
+        at += ch.len
+    }
+    at
+}
+
+pub fn md_lex_html_name(line: str, start: u64, tag: bool) -> u64 {
+    let at = start
+    while at < line.len() {
+        let ch = std.text.decode_char(line, at)
+        if !(std.text.is_alphanumeric(ch.c) || ch.c == '_' || ch.c == ':' || ch.c == '-' ||
+             (tag && ch.c == '.') || (ch.c >= 0x0300 && ch.c <= 0x036f)) { break }
+        at += ch.len
+    }
+    at
+}
+
+pub fn md_lex_html_ci(line: str, at: u64, literal: str) -> bool {
+    if at + literal.len() > line.len() { return false }
+    for i in 0..literal.len() {
+        if std.text.ascii_lower(line.byte(at + i)) != literal.byte(i) { return false }
+    }
+    true
+}
+
+pub struct MdLexHtmlClose {
+    pub slash: u64 = 0,
+    pub name: u64 = 0,
+    pub name_end: u64 = 0,
+    pub end: u64 = 0,
+}
+
+pub fn md_lex_html_close(line: str, at: u64, required: str) -> MdLexHtmlClose {
+    let slash = md_lex_html_space(line, at + 1)
+    if slash == line.len() || line.byte(slash) != '/' { return MdLexHtmlClose {} }
+    let name = md_lex_html_space(line, slash + 1)
+    let name_end = if required.is_empty() { md_lex_html_name(line, name, true) }
+        else if md_lex_html_ci(line, name, required) { name + required.len() }
+        else { return MdLexHtmlClose {} }
+    if name == name_end { return MdLexHtmlClose {} }
+    let right = md_lex_html_space(line, name_end)
+    if right == line.len() || line.byte(right) != '>' { return MdLexHtmlClose {} }
+    MdLexHtmlClose { slash, name, name_end, end: right + 1 }
+}
+
+pub fn md_lex_html_emit_close(mut out: MdLexHtmlOutput, line: str, at: u64, close: MdLexHtmlClose) {
+    md_lex_html_emit(mut out, line, at + 1, "punctuation")
+    md_lex_html_emit(mut out, line, close.slash, "text")
+    md_lex_html_emit(mut out, line, close.slash + 1, "punctuation")
+    md_lex_html_emit(mut out, line, close.name, "text")
+    md_lex_html_emit(mut out, line, close.name_end, "tag")
+    md_lex_html_emit(mut out, line, close.end - 1, "text")
+    md_lex_html_emit(mut out, line, close.end, "punctuation")
+}
+
+pub fn md_lex_html_tag(mut out: MdLexHtmlOutput, line: str) {
+    let limit = line.len()
+    let value = false
+    while out.end < limit {
+        let at = out.end
+        let ch = line.byte(at)
+        if value {
+            let end = if ch == '"' || ch == '\'' { std.text.find_byte_in(line, at + 1, limit, ch) }
+                else { limit }
+            if end < limit {
+                md_lex_html_emit(mut out, line, end + 1, "value")
+                value = false
+                continue
+            }
+            // No closing quote: Chroma tries the unquoted rule, including the opening quote.
+            let bare_end = at
+            while bare_end < limit && line.byte(bare_end) != '>' {
+                let decoded = std.text.decode_char(line, bare_end)
+                if std.text.is_whitespace(decoded.c) { break }
+                bare_end += decoded.len
+            }
+            if bare_end > at {
+                md_lex_html_emit(mut out, line, bare_end, "value")
+                value = false
+                continue
+            }
+        } else {
+            let space = md_lex_html_space(line, at)
+            if space > at {
+                md_lex_html_emit(mut out, line, space, "text")
+                continue
+            }
+            let name_end = md_lex_html_name(line, at, false)
+            if name_end > at {
+                let eq = md_lex_html_space(line, name_end)
+                if eq < limit && line.byte(eq) == '=' {
+                    md_lex_html_emit(mut out, line, eq, "attribute")
+                    md_lex_html_emit(mut out, line, eq + 1, "operator")
+                    md_lex_html_emit(mut out, line, md_lex_html_space(line, eq + 1), "text")
+                    value = true
+                } else {
+                    md_lex_html_emit(mut out, line, name_end, "attribute")
+                }
+                continue
+            }
+            let right = if ch == '/' { md_lex_html_space(line, at + 1) } else { at }
+            if right < limit && line.byte(right) == '>' {
+                if ch == '/' {
+                    md_lex_html_emit(mut out, line, at + 1, "punctuation")
+                    md_lex_html_emit(mut out, line, right, "text")
+                }
+                md_lex_html_emit(mut out, line, right + 1, "punctuation")
+                return
+            }
+        }
+        md_lex_html_emit(mut out, line, at + std.text.decode_char(line, at).len, "error")
+    }
+}
+
+pub fn md_lex_html_raw(mut out: MdLexHtmlOutput, line: str, name: str) {
+    let at = out.end
+    let limit = line.len()
+    while at < limit {
+        at = std.text.find_byte_in(line, at, limit, '<')
+        if at == limit { break }
+        let close = md_lex_html_close(line, at, name)
+        if close.end > 0 {
+            // Keep embedded source literal; this lexer has no JS/CSS dependency.
+            md_lex_html_emit(mut out, line, at, "text")
+            md_lex_html_emit_close(mut out, line, at, close)
+            return
+        }
+        at += 1
+    }
+    // Chroma's raw-text rule needs a closing tag on this same physical line.
+    while out.end < limit {
+        md_lex_html_emit(mut out, line, out.end + std.text.decode_char(line, out.end).len, "error")
+    }
+}
+
+/// Highlight one sanitized physical line of HTML without modifying its bytes.
+pub fn md_lex_html(line: str) -> Vec<InfoSpan> {
+    let out = MdLexHtmlOutput {}
+    let limit = line.len()
+    // Bound failed delimiter lookahead on repeated, unmatched introducers.
+    let last_cdata = std.text.rfind(line, "]]>") ?? 0
+    let last_pi = std.text.rfind(line, "?>") ?? 0
+    let last_gt = std.text.rfind(line, ">") ?? 0
+    let no_entity_before: u64 = 0
+    while out.end < limit {
+        let at = out.end
+        let ch = line.byte(at)
+        if ch == '&' {
+            if at >= no_entity_before {
+                let end = at + 1
+                while end < limit {
+                    if line.byte(end) == ';' { break }
+                    let decoded = std.text.decode_char(line, end)
+                    if std.text.is_whitespace(decoded.c) { break }
+                    end += decoded.len
+                }
+                if end < limit && line.byte(end) == ';' {
+                    md_lex_html_emit(mut out, line, end + 1, "entity")
+                    continue
+                }
+                no_entity_before = end
+            }
+        } else if ch == '<' {
+            if std.text.matches_at(line, at, "<!--") {
+                // Break up the body like the Chroma comment state for long comments.
+                md_lex_html_emit(mut out, line, at + 4, "comment")
+                while out.end < limit {
+                    let body = out.end
+                    if std.text.matches_at(line, body, "-->") {
+                        md_lex_html_emit(mut out, line, body + 3, "comment")
+                        break
+                    }
+                    let end = if line.byte(body) == '-' { body + 1 }
+                        else { std.text.find_byte_in(line, body, limit, '-') }
+                    md_lex_html_emit(mut out, line, end, "comment")
+                }
+                continue
+            }
+            if last_cdata >= at + 9 && md_lex_html_ci(line, at, "<![cdata[") {
+                let end = std.text.find_from(line, "]]>", at + 9) ?? last_cdata
+                md_lex_html_emit(mut out, line, end + 3, "declaration")
+                continue
+            }
+            if last_pi >= at + 2 && std.text.matches_at(line, at, "<?") {
+                let end = std.text.find_from(line, "?>", at + 2) ?? last_pi
+                md_lex_html_emit(mut out, line, end + 2, "declaration")
+                continue
+            }
+            if last_gt >= at + 2 && std.text.matches_at(line, at, "<!") {
+                let end = std.text.find_byte_in(line, at + 2, limit, '>')
+                md_lex_html_emit(mut out, line, end + 1, "declaration")
+                continue
+            }
+            let name = md_lex_html_space(line, at + 1)
+            let raw = if md_lex_html_ci(line, name, "script") { "script" }
+                else if md_lex_html_ci(line, name, "style") { "style" } else { "" }
+            let name_end = if raw.is_empty() { md_lex_html_name(line, name, true) } else { name + raw.len() }
+            if name_end > name {
+                md_lex_html_emit(mut out, line, at + 1, "punctuation")
+                md_lex_html_emit(mut out, line, name, "text")
+                md_lex_html_emit(mut out, line, name_end, "tag")
+                md_lex_html_tag(mut out, line)
+                if !raw.is_empty() { md_lex_html_raw(mut out, line, raw) }
+                continue
+            }
+            let close = md_lex_html_close(line, at, "")
+            if close.end > 0 {
+                md_lex_html_emit_close(mut out, line, at, close)
+                continue
+            }
+        } else {
+            let end = at
+            while end < limit && line.byte(end) != '<' && line.byte(end) != '&' {
+                end += std.text.scalar_len(line.byte(end))
+            }
+            md_lex_html_emit(mut out, line, end, "text")
+            continue
+        }
+        md_lex_html_emit(mut out, line, at + 1, "error")
+    }
+    md_lex_html_flush(mut out, line)
+    out.spans
+}
+
+test "HTML colors tag punctuation, attribute assignments, values and entities" {
+    let spans = md_lex_html("<svg:path disabled café = '雪 &amp;' />é&amp;</svg:path>")
+    let pieces = ["<", "svg:path", " ", "disabled", " ", "café ", "=", " ", "'雪 &amp;'", " ", "/>", "é", "&amp;", "</", "svg:path", ">"]
+    let roles = ["white", "pink", "white", "green", "white", "green", "pink", "white", "yellow", "white", "white", "white", "white", "white", "pink", "white"]
+    assert spans.len() == pieces.len()
+    for i in 0..pieces.len() {
+        assert spans[i].text == pieces[i] && spans[i].role == roles[i]
+    }
+}
+
+test "HTML distinguishes comments, declarations, partial tags and malformed input" {
+    let spans = md_lex_html("<!DOCTYPE html><?x?><![cDaTa[x>y]]><!-- a-b -->")
+    assert spans.len() == 2
+    assert spans[0].role == "gray" && spans[0].text == "<!DOCTYPE html><?x?><![cDaTa[x>y]]>"
+    assert spans[1].role == "gray" && spans[1].text == "<!-- a-b -->"
+    let partial = md_lex_html("<a x=\"雪 冬")
+    assert partial[5].role == "yellow" && partial[5].text == "\"雪"
+    assert partial[7].role == "green" && partial[7].text == "冬"
+    let bad = md_lex_html("<a 😃>")
+    assert bad[3].role == "red" && bad[3].text == "😃"
+    let raw = md_lex_html("<SCRIPT>雪")
+    assert raw[3].role == "red" && raw[3].text == "雪"
+}
+
+test "HTML preserves every UTF-8 prefix of markup while streaming" {
+    let line = "<!DOCTYPE html><!-- 雪 --><style>p{color:red}</sTYle><a b=\"é\">hi &amp; < / a >"
+    for end in 0..(line.len() + 1) {
+        if !line.is_char_boundary(end) { continue }
+        let prefix = line[0..end]
+        let spans = md_lex_html(prefix)
+        let rebuilt = ""
+        for span in spans {
+            assert !span.text.is_empty()
+            rebuilt.push(span.text)
+        }
+        assert rebuilt == prefix
+    }
+}

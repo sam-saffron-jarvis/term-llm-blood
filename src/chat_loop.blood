@@ -1,0 +1,330 @@
+namespace harness
+
+// Saved dialogue modes own their input and viewport, not the chat editor.
+priv fn chat_in_saved_panel(s: ChatState) -> bool {
+    s.panel == "saved-list" || s.panel == "saved-preview" || s.panel == "saved-tree"
+}
+
+// One screen owner. A resize invalidates all row addresses; normal paints use
+// the same changed-row renderer as the selector's Info view.
+priv fn chat_draw(mut s: ChatState) -> Result<bool,str>
+needs { MdParser, std.sys.Clock, std.sys.Stdio, std.sys.Tty } {
+    let size = ui_size()
+    let cols = std.num.max(1, size.cols.to_u64())
+    let rows = size.rows.to_u64()
+    if s.cols != cols || s.rows != rows {
+        s.previous = ""
+        s.cols = cols
+        s.rows = rows
+    }
+    s.caret = ""
+    let frame = if chat_in_saved_panel(s) {
+        chat_saved_screen(mut s, cols, rows)
+    } else if s.panel.is_empty() {
+        chat_screen(mut s, cols, rows, std.sys.Clock.now())
+    } else {
+        chat_panel_screen(mut s, cols, rows)
+    }
+    // CUP cancels autowrap on the last column. A left/right key may move
+    // the hardware caret without changing a single rendered glyph.
+    if frame == s.previous && s.caret == s.prior_caret { return .Ok(false) }
+    let _ = info_draw(frame, s.previous)?
+    let cursor = if s.caret.is_empty() { "\x1b[?25l" } else { "${s.caret}\x1b[?25h" }
+    let _ = ui_write(cursor)?
+    s.prior_caret = s.caret.clone()
+    s.previous = frame
+    .Ok(true)
+}
+
+priv fn chat_copy(mut s: ChatState) needs { std.sys.Stdio } {
+    let i = s.history.len()
+    while i > 0 {
+        i -= 1
+        if s.history[i].role != "assistant" || s.history[i].failed { continue }
+        let data = std.bytes.of_str(s.history[i].text)
+        if data.len() > 65536 { s.notice = "Reply too large for terminal clipboard. Use /export PATH."; return }
+        let osc = "\x1b]52;c;"
+        std.enc.push_base64(mut osc, data, data.len(), .Standard)
+        osc.push("\x07")
+        s.notice = if ui_write(osc).is_ok() { "Sent to terminal clipboard (OSC 52)" } else { "Clipboard failed" }
+        return
+    }
+    s.notice = "No assistant reply to copy"
+}
+
+priv fn chat_extra(mut s: ChatState, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if line == "/copy" { chat_copy(mut s); return }
+    if line.starts_with("/file ") {
+        match chat_attach(line[6..].trim()) {
+            .Ok(prefix) => {
+                if prefix.len() + s.attached.len() > 524288 { s.notice = "Attachments exceed 512 KiB"; return }
+                s.attached.push(prefix)
+                s.notice = "Attached for next turn • /file clear removes attachments"
+            },
+            .Err(msg) => s.notice = msg.clone(),
+        }
+        return
+    }
+    if line.starts_with("/export ") {
+        s.notice = match chat_export(s.history, line[8..].trim()) {
+            .Ok(_) => "Exported conversation",
+            .Err(msg) => msg.clone(),
+        }
+        return
+    }
+    s.notice = "Unknown command • /help"
+}
+
+priv fn chat_save_exchange(mut s: ChatState, line: str) -> Result<bool,str>
+needs { SessionNative, std.sys.Env } {
+    let path = session_path(s.session_db)?
+    let last = s.history.len() - 1
+    // A resume alone does not replace the saved provider. Only an explicit
+    // cross-provider switch updates it, atomically with a completed exchange.
+    let saved = session_save(path, s.session_id, "chat", s.provider, s.history[last].model,
+        line, s.history[last].text, s.session_tools.view_of(), s.session_provider_changed)?
+    s.session_id = saved.id.clone()
+    s.session_provider_changed = false
+    s.history[last - 1].saved_user = session_safe_text(line, SESSION_STORE_VISIBLE_LIMIT)
+    .Ok(true)
+}
+
+// Failed exchanges stay visible but never enter the next request. No implicit
+// retry: a cancelled HTTP request may already have reached the provider.
+priv fn chat_submit(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, line: str,
+                    activation: str = "", initial_turn: bool = false) -> Result<bool,str>
+needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
+    s.session_tools.clear()
+    let prompt = "${s.attached}$line"
+    let body = match chat_request(s, prompt) {
+        .Ok(v) => v,
+        .Err(msg) => { s.notice = msg.clone(); return .Ok(true) },
+    }
+    s.attached = ""
+    s.history.push(ChatMsg { role: "user", author: s.user.clone(), authored:line.clone(), text: prompt })
+    s.partial = ""
+    s.stream_tokens = 0
+    s.busy = true
+    s.start = std.sys.Clock.now()
+    s.activity = s.start
+    s.scroll = 0
+    s.notice = ""
+    s.code_trace = ""
+    s.tool_rows.clear()
+    s.skipped_tools = 0
+    let _ = chat_draw(mut s)?
+    let base = s.base.clone()
+    let result = code_turn(watcher, mut s, cfg, base, body, activation)
+    s.busy = false
+    let elapsed = std.sys.Clock.now() - s.start
+    let answer = ChatMsg { role: "assistant", trace: s.code_trace.clone(), text: "", model: s.model.clone(), elapsed }
+    match result {
+        .Ok(stream) => {
+            answer.text = if !stream.turn.content.is_empty() { stream.turn.content.clone() } else { stream.turn.refusal.clone() }
+            answer.reasoning = stream.turn.reasoning.clone()
+            answer.input = stream.input_tokens
+            answer.output = stream.output_tokens
+            if !stream.turn.tool_calls.is_empty() || answer.text.trim().is_empty() {
+                answer.failed = true
+                answer.text = if !stream.turn.tool_calls.is_empty() { "Tools are disabled" } else { "Provider returned no visible answer" }
+            }
+        },
+        .Err(msg) => {
+            if msg == "exit" { return .Ok(false) }
+            tool_rows_abort(mut s, msg == "interrupted")
+            answer.failed = true
+            let reason = if msg == "interrupted" {
+                s.quit_at = 0
+                s.session_tools.clear()
+                // Idle submissions already enter recall. A startup prompt has
+                // no editor submission, so remember only its authored text.
+                if initial_turn && s.edit.text.is_empty() {
+                    let limit = chat_edit_prefix(line, CHAT_EDIT_BYTES)
+                    let key = chat_key_paste_text(std.bytes.of_str(line[..limit]))
+                    let _ = chat_edit(mut s.edit, key)
+                    chat_remember(mut s.edit)
+                }
+                "Cancelled"
+            } else { ask_status_single_line(msg) }
+            answer.text = if s.partial.is_empty() { reason.clone() } else { "${s.partial}\n\n$reason" }
+            s.notice = reason
+        },
+    }
+    s.partial = ""
+    if answer.failed {
+        let last = s.history.len()-1
+        s.history[last].failed = true
+    }
+    let save = !answer.failed && !s.session_db.is_empty() && !v12_is_blank(ask_clean(answer.text))
+    // Transfer the display ledger once. A later provider error never changes
+    // the outcome of a tool that has already finished.
+    answer.tool_rows = s.tool_rows.clone()
+    answer.skipped_tools = s.skipped_tools
+    s.tool_rows.clear()
+    s.skipped_tools = 0
+    s.history.push(move answer)
+    if save {
+        // Keep storage errors separate from inference and the in-memory history.
+        if chat_save_exchange(mut s, line).is_err() { s.notice = "warning: session save failed" }
+    }
+    .Ok(true)
+}
+
+priv fn chat_loop(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, path: str, initial: str) -> Result<bool,str>
+needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Net,std.sys.Tty,std.sys.Signals } {
+    if !initial.trim().is_empty() && !chat_submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
+    let notice_at: u64 = 0
+    let paste = chat_paste_new()
+    loop {
+        // Only transient messages time out. Never dismiss a decision or
+        // a storage warning, and never let an old timer clear a new notice.
+        let transient = !s.notice.is_empty() && s.panel.is_empty() && s.approval.is_empty() &&
+            !s.notice.starts_with("warning:") && !s.notice.starts_with("Attached for next turn")
+        if transient {
+            let now = std.sys.Clock.now()
+            if notice_at == 0 { notice_at = now }
+            let duration: u64 = if s.quit_at != 0 { 2000000000 } else { 3000000000 }
+            if now - notice_at >= duration { s.notice = ""; notice_at = 0 }
+        } else { notice_at = 0 }
+        let _ = chat_draw(mut s)?
+        // A SIGWINCH between paint and wait must not make a stale frame
+        // the new baseline. Compare against the dimensions actually painted.
+        let painted = ui_size()
+        if painted.rows.to_u64() != s.rows || painted.cols.to_u64() != s.cols { continue }
+        let ready = ui_await_input(watcher, painted, notice_at != 0) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
+        if ready.is_none() { return .Ok(true) }
+        if ready is .Some(false) { continue }
+        // A pending opener or frame belongs to the composer until resolved.
+        // Pending batches return to the draw/wait loop for resize and signals.
+        let key = if s.panel.is_empty() || paste.opener != 0 || paste.active { chat_editor_key(mut paste)? } else { chat_key()? }
+        if key == "<eof>" { return .Ok(true) }
+        if key == "<ignore>" { continue }
+        if key == "<paste-too-large>" || (s.panel.is_empty() && key.starts_with("<paste>")) {
+            if s.panel.is_empty() {
+                s.notice = chat_apply_paste(mut s.edit, key)
+                s.quit_at = 0
+                notice_at = 0
+            }
+            continue
+        }
+        notice_at = 0
+        if chat_in_saved_panel(s) {
+            chat_saved_key(mut s, key)
+            continue
+        }
+        if !s.panel.is_empty() { chat_panel_key(mut s,key); continue }
+        if key == "<shift-tab>" {
+            if !s.guard.base.is_empty() {
+                s.guard = G26Guard {}
+                s.notice = ""
+            } else if g26_eligible(s.local_names) {
+                match g26_prepare("chat","auto",s.local_names,false,s.guard_path,watcher) {
+                    .Ok(next) => { s.guard=move next; s.notice=if s.guard.warning { "Guardian unavailable; using prompt mode" } else { "" } },
+                    .Err(_) => s.notice="Guardian unavailable; using prompt mode",
+                }
+            }
+            continue
+        }
+        if key == "<ctrl-t>" { chat_panel_open(mut s,"mcp"); continue }
+        if key == "<ctrl-o>" { chat_panel_open(mut s,"inspect"); continue }
+        if key == "<ctrl-p>" { chat_panel_open(mut s,"palette"); continue }
+        if key == "<ctrl-h>" { chat_panel_open(mut s,"help"); continue }
+        if key == "<ctrl-e>" { s.details = !s.details; s.notice = if s.details { "Details on" } else { "Details off" }; continue }
+        if key == "<ctrl-l>" { s.previous = ""; continue }
+        if key == "<tab>" {
+            let commands = palette_commands("")
+            if chat_complete(mut s.edit,commands.view_of()) {
+                s.notice = ""
+            } else {
+                let hint = chat_completion_hint(s.edit,commands.view_of())
+                if !hint.is_empty() { s.notice = move hint }
+            }
+            continue
+        }
+        if key == "<ctrl-up>" || key == "<ctrl-down>" {
+            let width = s.cols
+            let height = s.rows
+            chat_jump(mut s,width,height,key == "<ctrl-up>")
+            continue
+        }
+        let step = if key == "<wheel-up>" || key == "<wheel-down>" { 3 } else { std.num.max(s.rows, 6) - 5 }
+        if key == "<page-up>" || key == "<wheel-up>" { s.scroll = std.num.min(s.max_scroll, s.scroll + step); continue }
+        if key == "<page-down>" || key == "<wheel-down>" { s.scroll = std.num.max(s.scroll,step) - step; continue }
+        if key == "<ctrl-c>" {
+            let now = std.sys.Clock.now()
+            if s.quit_at != 0 && now - s.quit_at <= 2000000000 { return .Ok(true) }
+            s.quit_at = now
+            s.notice = "Press Ctrl+C again to quit"
+            continue
+        }
+        s.quit_at = 0
+        s.notice = ""
+        if key == "<ctrl-d>" && s.edit.text.is_empty() { return .Ok(true) }
+        if key == "<ctrl-y>" { chat_copy(mut s); continue }
+        if key == "<ctrl-k>" || key == "<ctrl-n>" {
+            code_reset(); let _ = local_native("clear","{}")
+            let _ = chat_command(mut s, if key == "<ctrl-n>" { "/new" } else { "/clear" })
+            s.attached = ""
+            s.edit = ChatEdit {}
+            continue
+        }
+        if key == "<esc>" { chat_edit_discard(mut s.edit); s.scroll = 0; continue }
+        if key != "<enter>" { let _ = chat_main_edit(mut s.edit,key,s.cols,s.rows); continue }
+        if s.edit.text.trim().is_empty() { continue }
+        let line = s.edit.text.clone()
+        let text = b33_trim_space(line)
+        let at = chat_command_word(text)
+        if std.text.lower(text[..at]) == "/save" {
+            // Metadata-only commands must not replace any recalled prompts.
+            chat_name_saved(mut s, text[at..])
+            chat_edit_discard(mut s.edit)
+            continue
+        }
+        chat_remember(mut s.edit)
+        if chat_saved_command(mut s, line) { continue }
+        s.scroll = 0
+        if line == "/file clear" { s.attached = ""; s.notice = "Attachments cleared"; continue }
+        if line.trim() == "/code" || line.trim().starts_with("/code ") {
+            match code_command(watcher,mut s,line.trim()) {
+                .Ok(_) => {},
+                .Err(msg) => {
+                    if msg == "exit" { return .Ok(true) }
+                    return .Err(msg.clone())
+                },
+            }
+            continue
+        }
+        let lower = std.text.lower(line.trim())
+        if lower == "/clear" || lower == "/new" || lower.starts_with("/clear ") || lower.starts_with("/new ") { code_reset(); let _ = local_native("clear","{}") }
+        if chat_panel_command(mut s,line) { continue }
+        let action = chat_command(mut s, line)
+        if action == "quit" { return .Ok(true) }
+        if action == "model" {
+            s.notice = match chat_model_apply(mut s, cfg, path, chat_model_argument(line)) {
+                .Ok(true) => {
+                    s.session_provider_changed = true
+                    "Switched model to ${s.provider}:${s.model}"
+                },
+                .Ok(false) => "Model: ${s.provider}:${s.model}",
+                .Err(message) => message.clone(),
+            }
+            notice_at = 0
+            continue
+        }
+        if action == "unknown" {
+            let (token, _) = chat_skill_token(line)
+            if std.text.lower(token) == "/skills" {
+                match chat_skill_command(mut s, line) {
+                    .Ok(.Some((authored, activation))) => {
+                        if !chat_submit(watcher, mut s, cfg, authored, activation)? { return .Ok(true) }
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => s.notice = e.clone(),
+                }
+            } else { chat_extra(mut s, line) }
+            continue
+        }
+        if action != "send" { continue }
+        if !chat_submit(watcher, mut s, cfg, line)? { return .Ok(true) }
+    }
+}

@@ -1,0 +1,174 @@
+namespace harness
+
+pub struct AskArgs {
+    pub prompt: str,
+    pub provider: str,
+    pub model: str,
+    pub max_turns: i64,
+    pub max_turns_set: bool,
+    pub max_output_tokens: i64,
+}
+
+// Lexical split from config.ParseProviderModel; no catalog or provider access.
+pub fn split_ask_provider_model(spec: str) -> (str, str) {
+    let at = spec.find(":") ?? spec.len()
+    if at == spec.len() {
+        return (b33_trim_space(spec), "")
+    }
+    (b33_trim_space(spec[0..at]), b33_trim_space(spec[at + 1..spec.len()]))
+}
+
+// Parse the supported ask flags after the subcommand, preserving pflag's
+// positional interleaving, `--` marker, attached values, and last-value wins.
+pub fn parse_ask_args(args: [str], has_stdin: bool) -> Result<AskArgs, str> {
+    let prompt = ""
+    let have_operand = false
+    let provider_flag = ""
+    let max_turns: i64 = 50
+    let max_turns_set = false
+    let max_output_tokens: i64 = 0
+    let positional_only = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if have_operand {
+                prompt.push(" ")
+            }
+            prompt.push(arg)
+            have_operand = true
+            continue
+        }
+        if arg == "--" {
+            positional_only = true
+            continue
+        }
+
+        let flag = ""
+        let value_start = arg.len()
+        let inline_value = false
+        if arg.starts_with("--") {
+            let at = arg.find("=") ?? arg.len()
+            if at == 2 || arg.starts_with("---") {
+                return .Err("bad flag syntax: $arg")
+            }
+            flag = arg[2..at].clone()
+            if at < arg.len() {
+                value_start = at + 1
+                inline_value = true
+            }
+            if flag != "provider" && flag != "max-turns" && flag != "max-output-tokens" {
+                return .Err("unknown flag: --$flag")
+            }
+        } else if arg.starts_with("-p") {
+            flag = "provider"
+            if arg.len() > 2 {
+                value_start = if arg.byte(2) == '=' { 3 } else { 2 }
+                inline_value = true
+            }
+        } else {
+            return .Err("unknown shorthand flag: $arg")
+        }
+
+        let value = if inline_value {
+            arg[value_start..arg.len()].clone()
+        } else {
+            if i == args.len() {
+                return .Err("flag needs an argument: $arg")
+            }
+            let next = args[i].clone()
+            i += 1
+            next
+        }
+        if flag == "provider" {
+            provider_flag = value
+        } else {
+            let .Some(n) = b33_parse_int(value) else {
+                return .Err("invalid argument '$value' for '--$flag': expected signed integer")
+            }
+            if flag == "max-turns" {
+                max_turns = n
+                max_turns_set = true
+            } else {
+                max_output_tokens = n
+            }
+        }
+    }
+    if prompt.is_empty() && !has_stdin {
+        return .Err("question required (or use @agent with a default prompt)")
+    }
+    let (provider, model) = split_ask_provider_model(provider_flag)
+    if !provider_flag.is_empty() && provider.is_empty() {
+        return .Err("invalid provider format: '$provider_flag'")
+    }
+    .Ok(AskArgs { prompt, provider, model, max_turns, max_turns_set, max_output_tokens })
+}
+
+// Go strings.TrimSpace follows Unicode White_Space, unlike Blood str.trim.
+priv fn b33_is_space(c: std.text.Char) -> bool {
+    (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 ||
+    c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 ||
+    c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn b33_trim_space(value: str) -> str {
+    let start: u64 = 0
+    let end = value.len()
+    while start < end {
+        let ch = std.text.decode_char(value, start)
+        if !b33_is_space(ch.c) { break }
+        start += ch.len
+    }
+    while end > start {
+        let last = value.floor_char_boundary(end - 1)
+        if !b33_is_space(std.text.decode_char(value, last).c) { break }
+        end = last
+    }
+    value[start..end].clone()
+}
+
+// pflag.IntVar uses strconv.ParseInt with base 0 and a native Go int.
+// The port targets the same signed 64-bit range on the SDK's host.
+priv fn b33_parse_int(value: str) -> Option<i64> {
+    let end = value.len()
+    if end == 0 { return .None }
+    let negative = value.byte(0) == '-'
+    let i: u64 = if negative || value.byte(0) == '+' { 1 } else { 0 }
+    if i == end { return .None }
+    let base: u64 = 10
+    let prev_digit = false
+    if value.byte(i) == '0' && end - i >= 2 {
+        let prefix = value.byte(i + 1)
+        base = if prefix == 'x' || prefix == 'X' { 16 }
+            else if prefix == 'o' || prefix == 'O' { 8 }
+            else if prefix == 'b' || prefix == 'B' { 2 }
+            else { 8 }
+        if prefix == 'x' || prefix == 'X' || prefix == 'o' || prefix == 'O' || prefix == 'b' || prefix == 'B' {
+            i += 2
+            prev_digit = true
+        }
+    }
+    if i == end { return .None }
+    let cap: u64 = if negative { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    let n: u64 = 0
+    while i < end {
+        let c = value.byte(i)
+        i += 1
+        if c == '_' {
+            if !prev_digit { return .None }
+            prev_digit = false
+            continue
+        }
+        let digit: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 }
+            else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 }
+            else { return .None }
+        if digit >= base || n > (cap - digit) / base { return .None }
+        n = n * base + digit
+        prev_digit = true
+    }
+    if !prev_digit { return .None }
+    if negative && n == cap { return .Some(std.i64.MIN) }
+    .Some(if negative { -n.to_i64() } else { n.to_i64() })
+}

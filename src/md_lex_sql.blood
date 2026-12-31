@@ -1,0 +1,246 @@
+namespace harness
+
+// Chroma coalesces adjacent tokens by kind, even when several kinds share a color.
+@derive(Copy, Eq)
+pub enum MdLexSqlKind {
+    Whitespace, LineComment, BlockComment, SingleQuote, DoubleQuote,
+    Keyword, Builtin, Operator, Integer, Name, Punctuation, Error,
+}
+
+pub fn md_lex_sql_role(kind: MdLexSqlKind) -> str {
+    match kind {
+        .LineComment | .BlockComment => "gray",
+        .SingleQuote | .DoubleQuote => "yellow",
+        .Keyword => "blue",
+        .Operator => "pink",
+        .Integer => "purple",
+        .Error => "red",
+        _ => "white",
+    }
+}
+
+pub fn md_lex_sql_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+pub fn md_lex_sql_letter(c: u32) -> bool { c >= 'a' && c <= 'z' }
+
+pub fn md_lex_sql_word(c: std.text.Char) -> bool {
+    if c < 128 {
+        return md_lex_sql_letter(c) || (c >= 'A' && c <= 'Z') || md_lex_sql_digit(c) || c == '_'
+    }
+    std.text.is_alphanumeric(c) || c == 0x200c || c == 0x200d || c == 0x203f || c == 0x2040 ||
+        c == 0x2054 || c == 0xfe33 || c == 0xfe34 || (c >= 0xfe4d && c <= 0xfe4f) || c == 0xff3f ||
+        (c >= 0x0300 && c <= 0x036f)
+}
+
+// Generic SQL, not a dialect: Chroma uses only ASCII decimal integer tokens.
+pub fn md_lex_sql_integer_end(line: str, start: u64) -> u64 {
+    let at = start + 1
+    while at < line.len() && md_lex_sql_digit(line.byte(at).to_u32()) { at += 1 }
+    at
+}
+
+pub fn md_lex_sql_quote_end(line: str, start: u64, quote: u8) -> u64 {
+    let at = start + 1
+    while at < line.len() {
+        if line.byte(at) == quote {
+            at += 1
+            if at == line.len() || line.byte(at) != quote { break }
+        }
+        at += 1
+    }
+    at
+}
+
+pub fn md_lex_sql_comment_end(line: str, start: u64) -> u64 {
+    let at = start + 2
+    let depth: u64 = 1
+    while at + 1 < line.len() {
+        if line.byte(at) == '/' && line.byte(at + 1) == '*' {
+            depth += 1
+            at += 2
+        } else if line.byte(at) == '*' && line.byte(at + 1) == '/' {
+            depth -= 1
+            at += 2
+            if depth == 0 { return at }
+        } else {
+            at += 1
+        }
+    }
+    line.len()
+}
+
+pub fn md_lex_sql_word_end(line: str, start: u64, dollar: bool) -> u64 {
+    let at = start
+    while at < line.len() {
+        let scalar = std.text.decode_char(line, at)
+        if !md_lex_sql_word(scalar.c) && !(dollar && scalar.c == '$') { break }
+        at += scalar.len
+    }
+    at
+}
+
+pub fn md_lex_sql_key(line: str, start: u64, end: u64) -> str {
+    let out = ""
+    let at = start
+    while at < end {
+        let scalar = std.text.decode_char(line, at)
+        let c = std.text.lower_char(scalar.c)
+        if !md_lex_sql_letter(c) && c != '_' && !md_lex_sql_digit(c) { return "" }
+        out.push_byte(c.to_u8())
+        at += scalar.len
+    }
+    out
+}
+
+// The keyword and built-in lists are from Chroma 2.27.0's embedded sql.xml.
+// TEMP is omitted because Chroma's literal leading space is consumed by its
+// whitespace rule first. END-EXEC is handled before ordinary keyword lookup.
+pub fn md_lex_sql_is_keyword(key: str) -> bool {
+    if key.is_empty() { return false }
+    let group = match key.byte(0) {
+        'a' => "|abort|abs|absolute|access|ada|add|admin|after|aggregate|alias|all|allocate|alter|analyse|analyze|and|any|are|as|asc|asensitive|assertion|assignment|asymmetric|at|atomic|authorization|avg|",
+        'b' => "|backward|before|begin|between|bit_length|bitvar|both|breadth|by|",
+        'c' => "|c|cache|call|called|cardinality|cascade|cascaded|case|cast|catalog|catalog_name|chain|char_length|character_length|character_set_catalog|character_set_name|character_set_schema|characteristics|check|checked|checkpoint|class|class_origin|clob|close|cluster|coalsece|cobol|collate|collation|collation_catalog|collation_name|collation_schema|column|column_name|command_function|command_function_code|comment|commit|committed|completion|condition_number|connect|connection|connection_name|constraint|constraint_catalog|constraint_name|constraint_schema|constraints|constructor|contains|continue|conversion|convert|copy|corresponting|count|create|createdb|createuser|cross|cube|current|current_date|current_path|current_role|current_time|current_timestamp|current_user|cursor|cursor_name|cycle|",
+        'd' => "|data|database|datetime_interval_code|datetime_interval_precision|day|deallocate|declare|default|defaults|deferrable|deferred|defined|definer|delete|delimiter|delimiters|deref|desc|describe|descriptor|destroy|destructor|deterministic|diagnostics|dictionary|disconnect|dispatch|distinct|do|domain|drop|dynamic|dynamic_function|dynamic_function_code|",
+        'e' => "|each|else|elsif|encoding|encrypted|end|equals|escape|every|except|exception|excluding|exclusive|exec|execute|existing|exists|explain|external|extract|",
+        'f' => "|false|fetch|final|first|for|force|foreign|fortran|forward|found|free|freeze|from|full|function|",
+        'g' => "|g|general|generated|get|global|go|goto|grant|granted|group|grouping|",
+        'h' => "|handler|having|hierarchy|hold|host|",
+        'i' => "|identity|if|ignore|ilike|immediate|immutable|implementation|implicit|in|including|increment|index|inditcator|infix|inherits|initialize|initially|inner|inout|input|insensitive|insert|instantiable|instead|intersect|into|invoker|is|isnull|isolation|iterate|",
+        'j' => "|join|",
+        'k' => "|key|key_member|key_type|",
+        'l' => "|lancompiler|language|large|last|lateral|leading|left|length|less|level|like|limit|listen|load|local|localtime|localtimestamp|location|locator|lock|lower|",
+        'm' => "|map|match|max|maxvalue|message_length|message_octet_length|message_text|method|min|minute|minvalue|mod|mode|modifies|modify|month|more|move|mumps|",
+        'n' => "|names|national|natural|nchar|nclob|new|next|no|nocreatedb|nocreateuser|none|not|nothing|notify|notnull|null|nullable|nullif|",
+        'o' => "|object|octet_length|of|off|offset|oids|old|on|only|open|operation|operator|option|options|or|order|ordinality|out|outer|output|overlaps|overlay|overriding|owner|",
+        'p' => "|pad|paramater_name|paramater_ordinal_position|paramater_specific_schema|parameter|parameter_mode|parameter_specific_catalog|parameter_specific_name|parameters|partial|pascal|pendant|placing|pli|position|postfix|precision|prefix|preorder|prepare|preserve|primary|prior|privileges|procedural|procedure|public|",
+        'r' => "|read|reads|recheck|recursive|ref|references|referencing|reindex|relative|rename|repeatable|replace|reset|restart|restrict|result|return|returned_length|returned_octet_length|returned_sqlstate|returns|revoke|right|role|rollback|rollup|routine|routine_catalog|routine_name|routine_schema|row|row_count|rows|rule|",
+        's' => "|save_point|scale|schema|schema_name|scope|scroll|search|second|security|select|self|sensitive|serializable|server_name|session|session_user|set|setof|sets|share|show|similar|simple|size|some|source|space|specific|specific_name|specifictype|sql|sqlcode|sqlerror|sqlexception|sqlstate|sqlwarninig|stable|start|state|statement|static|statistics|stdin|stdout|storage|strict|structure|stype|subclass_origin|sublist|substring|sum|symmetric|sysid|system|system_user|",
+        't' => "|table|table_name|template|temporary|terminate|than|then|timestamp|timezone_hour|timezone_minute|to|toast|trailing|transaction|transaction_active|transactions_committed|transactions_rolled_back|transform|transforms|translate|translation|treat|trigger|trigger_catalog|trigger_name|trigger_schema|trim|true|truncate|trusted|type|",
+        'u' => "|uncommitted|under|unencrypted|union|unique|unknown|unlisten|unnamed|unnest|until|update|upper|usage|user|user_defined_type_catalog|user_defined_type_name|user_defined_type_schema|using|",
+        'v' => "|vacuum|valid|validator|values|variable|verbose|version|view|volatile|",
+        'w' => "|when|whenever|where|with|without|work|write|",
+        'y' => "|year|",
+        'z' => "|zone|",
+        _ => return false,
+    }
+    group.contains("|${key}|")
+}
+
+pub fn md_lex_sql_is_builtin(key: str) -> bool {
+    match key {
+        "array" | "bigint" | "binary" | "bit" | "blob" | "boolean" | "char" |
+        "character" | "date" | "dec" | "decimal" | "float" | "int" | "int8" |
+        "integer" | "interval" | "number" | "numeric" | "real" | "serial" | "serial8" |
+        "smallint" | "text" | "varchar" | "varying" =>
+            true,
+        _ => false,
+    }
+}
+
+pub fn md_lex_sql_name(line: str, start: u64, after_first: u64) -> (u64, MdLexSqlKind) {
+    let end = md_lex_sql_word_end(line, after_first, false)
+    // The longest keyword is 27 ASCII scalars; skip normalization for long names.
+    if end - start <= 27 * 3 {
+        let key = md_lex_sql_key(line, start, end)
+        if key == "end" && end + 5 <= line.len() && line.is_char_boundary(end + 5) &&
+            std.text.eq_fold(line[end..end + 5], "-exec") &&
+            (end + 5 == line.len() || !md_lex_sql_word(std.text.decode_char(line, end + 5).c)) {
+            return (end + 5, .Keyword)
+        }
+        if md_lex_sql_is_keyword(key) { return (end, .Keyword) }
+        if md_lex_sql_is_builtin(key) { return (end, .Builtin) }
+    }
+    if end < line.len() && line.byte(end) == '$' {
+        return (md_lex_sql_word_end(line, end + 1, true), .Name)
+    }
+    (end, .Name)
+}
+
+pub fn md_lex_sql_token(line: str, at: u64) -> (u64, MdLexSqlKind) {
+    let scalar = std.text.decode_char(line, at)
+    let c = scalar.c
+    let next = at + scalar.len
+    if std.text.is_whitespace(c) {
+        let end = next
+        while end < line.len() {
+            let following = std.text.decode_char(line, end)
+            if !std.text.is_whitespace(following.c) { break }
+            end += following.len
+        }
+        return (end, .Whitespace)
+    }
+    if c == '-' && next < line.len() && line.byte(next) == '-' { return (line.len(), .LineComment) }
+    if c == '/' && next < line.len() && line.byte(next) == '*' { return (md_lex_sql_comment_end(line, at), .BlockComment) }
+    if c == '\'' { return (md_lex_sql_quote_end(line, at, '\''), .SingleQuote) }
+    if c == '"' { return (md_lex_sql_quote_end(line, at, '"'), .DoubleQuote) }
+    if c == '_' || md_lex_sql_letter(std.text.lower_char(c)) { return md_lex_sql_name(line, at, next) }
+    if md_lex_sql_digit(c) { return (md_lex_sql_integer_end(line, at), .Integer) }
+    let kind: MdLexSqlKind = match c {
+        '+' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' | '%' | '^' | '&' | '|' | '`' | '?' | '-' => .Operator,
+        ';' | ':' | '(' | ')' | '[' | ']' | ',' | '.' => .Punctuation,
+        _ => .Error,
+    }
+    (next, kind)
+}
+
+/// Color one sanitized physical SQL line, preserving the original UTF-8 bytes.
+pub fn md_lex_sql(line: str) -> Vec<InfoSpan> {
+    let out: Vec<InfoSpan> = []
+    let at: u64 = 0
+    let start: u64 = 0
+    let previous = MdLexSqlKind.Error
+    while at < line.len() {
+        let (end, kind) = md_lex_sql_token(line, at)
+        if kind != previous || at - start >= 8192 {
+            if at > start {
+                out.push(InfoSpan { text: line[start..at].clone(), role: md_lex_sql_role(previous) })
+            }
+            start = at
+            previous = kind
+        }
+        at = end
+    }
+    if at > start {
+        out.push(InfoSpan { text: line[start..at].clone(), role: md_lex_sql_role(previous) })
+    }
+    out
+}
+
+// Compare the token stream (including same-color token boundaries), not just
+// visible keywords or selected substrings.
+pub fn md_lex_sql_expect(line: str, expected: [(str, str)]) {
+    let spans = md_lex_sql(line)
+    assert spans.len() == expected.len()
+    let rejoined = ""
+    let i: u64 = 0
+    while i < spans.len() {
+        assert spans[i].text == expected[i].0 && spans[i].role == expected[i].1
+        rejoined.push(spans[i].text)
+        i += 1
+    }
+    assert rejoined == line
+}
+
+test "SQL markdown lexer recognizes pinned generic tokens without dropping bytes" {
+    md_lex_sql_expect("SeLeCt x::INT, -12.5 AS n; -- keep", [
+        ("SeLeCt", "blue"), (" ", "white"), ("x", "white"), ("::", "white"), ("INT", "white"),
+        (",", "white"), (" ", "white"), ("-", "pink"), ("12", "purple"), (".", "white"),
+        ("5", "purple"), (" ", "white"), ("AS", "blue"), (" ", "white"), ("n", "white"),
+        (";", "white"), (" ", "white"), ("-- keep", "gray"),
+    ])
+    md_lex_sql_expect(r"end-EXEC int8$1 temp table_nameé", [
+        ("end-EXEC", "blue"), (" ", "white"), ("int8", "white"), ("$", "red"), ("1", "purple"),
+        (" ", "white"), ("temp", "white"), (" ", "white"), ("table_nameé", "white"),
+    ])
+}
+
+test "SQL markdown lexer preserves Unicode, escaping and incomplete tokens" {
+    md_lex_sql_expect("'café''x'\"a\"\"b\"/* outer /* 中 */ unfinished", [
+        ("'café''x'", "yellow"), ("\"a\"\"b\"", "yellow"), ("/* outer /* 中 */ unfinished", "gray"),
+    ])
+    md_lex_sql_expect("/* closed */-- next", [("/* closed */", "gray"), ("-- next", "gray")])
+    md_lex_sql_expect("SELECTé\t中🙂\"open", [("SELECTé", "white"), ("\t", "white"), ("中🙂", "red"), ("\"open", "yellow")])
+    md_lex_sql_expect("\t  ", [("\t  ", "white")])
+    assert md_lex_sql("").is_empty()
+}

@@ -1,0 +1,203 @@
+namespace harness
+
+// Scale each vector independently before accumulating, so finite components
+// near either end of the f64 range still yield a meaningful cosine.
+priv fn embed_output_scale(vector: [f64]) -> f64 {
+    let scale = 0.0
+    for value in vector {
+        let magnitude = if value < 0.0 { -value } else { value }
+        if magnitude > scale { scale = magnitude }
+    }
+    scale
+}
+
+priv fn embed_output_cosine(a: [f64], b: [f64]) -> f64 {
+    let scale_a = embed_output_scale(a)
+    let scale_b = embed_output_scale(b)
+    if scale_a == 0.0 || scale_b == 0.0 { return 0.0 }
+    let dot = 0.0
+    let norm_a = 0.0
+    let norm_b = 0.0
+    for i in 0..a.len() {
+        let x = a[i] / scale_a
+        let y = b[i] / scale_b
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+    }
+    let score = dot / std.f64.sqrt(norm_a * norm_b)
+    // A nearly parallel pair can round slightly outside the cosine range.
+    if score > 1.0 { 1.0 } else if score < -1.0 { -1.0 } else { score }
+}
+
+priv fn embed_output_fixed(score: f64) -> str {
+    let negative = score < 0.0
+    let magnitude = if negative { -score } else { score }
+    // Split at a binary boundary before multiplying to avoid rounding a
+    // product onto a decimal halfway point. The high product is exact.
+    let high = (magnitude * 67108864.0).to_u64().to_f64() / 67108864.0
+    let scaled = high * 1000000.0
+    let tail = (magnitude - high) * 1000000.0
+    let micros = scaled.to_u64()
+    let remainder = (scaled - micros.to_f64()) + tail
+    if remainder > 0.5 || (remainder == 0.5 && micros % 2 != 0) { micros += 1 }
+    let whole = micros / 1000000
+    let digits = "${micros % 1000000}"
+    let sign = if negative { "-" } else { "" }
+    let zeros = "000000"
+    "$sign$whole.${zeros[..6 - digits.len()]}$digits"
+}
+
+priv fn embed_output_label(text: str) -> str {
+    let label = ""
+    for c in text.chars() {
+        // Do not let line breaks, terminal escapes or bidi controls alter the
+        // display of this row (or any other row).
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) || chat_key_hidden(c) {
+            label.push(" ")
+        } else {
+            label.push_char(c)
+        }
+        if label.len() > 60 {
+            let end = label.floor_char_boundary(57)
+            return "${label[..end]}..."
+        }
+    }
+    label
+}
+
+priv fn embed_output_similarity(rows: [EmbedVector]) -> Result<str,str> {
+    if rows.len() < 2 { return .Err("similarity mode requires at least 2 inputs") }
+    let first = rows[0].vector.view_of()
+    if rows.len() == 2 {
+        let score = embed_output_cosine(first, rows[1].vector.view_of())
+        return .Ok("${embed_output_fixed(score)}\n")
+    }
+    let scores: Vec<f64> = []
+    for i in 1..rows.len() {
+        scores.push(embed_output_cosine(first, rows[i].vector.view_of()))
+    }
+    let used = std.bytes.Bytes.zeroed(scores.len())
+    let out = ""
+    // The batch limit is 128. Scanning the remaining scores in wire order is
+    // small and keeps equal scores in that order, regardless of provider index.
+    for rank in 1..rows.len() {
+        let best = scores.len()
+        for i in 0..scores.len() {
+            if used.view_of()[i] == 0 && (best == scores.len() || scores[i] > scores[best]) {
+                best = i
+            }
+        }
+        used.set(best, 1)
+        let score = embed_output_fixed(scores[best])
+        let label = embed_output_label(rows[best + 1].text)
+        out.push("$rank. $score  $label\n")
+    }
+    .Ok(out)
+}
+
+priv fn embed_output_array(mut out: str, vector: [f64], pretty: bool) {
+    out.push("[")
+    for i in 0..vector.len() {
+        if i > 0 { out.push(",") }
+        if pretty { out.push("\n        ") }
+        std.text.push_f64_shortest(mut out, vector[i])
+    }
+    if pretty { out.push("\n      ") }
+    out.push("]")
+}
+
+priv fn embed_output_json(mut out: str, result: EmbedResult) {
+    let model = ask_json_string(result.model)
+    out.push("{\n  \"model\": $model,\n  \"dimensions\": ${result.dimensions},\n  \"embeddings\": [")
+    for i in 0..result.embeddings.len() {
+        if i > 0 { out.push(",") }
+        let row = result.embeddings[i]
+        let text = ask_json_string(row.text)
+        out.push("\n    {\n      \"text\": $text,\n      \"index\": ${row.index},\n      \"vector\": ")
+        embed_output_array(mut out, row.vector.view_of(), true)
+        out.push("\n    }")
+    }
+    out.push("\n  ]")
+    if result.usage is .Some(usage) {
+        if usage.prompt_tokens > 0 || usage.total_tokens > 0 {
+            out.push(",\n  \"usage\": {\n    \"prompt_tokens\": ${usage.prompt_tokens},\n    \"total_tokens\": ${usage.total_tokens}\n  }")
+        }
+    }
+    out.push("\n}\n")
+}
+
+pub fn embed_render(result: EmbedResult, format: str, similarity: bool) -> Result<str,str> {
+    let count = result.embeddings.len()
+    if count == 0 || count > 128 || result.dimensions == 0 || result.dimensions > 16384 {
+        return .Err("invalid embedding result")
+    }
+    for row in result.embeddings.view_of() {
+        if row.vector.len() != result.dimensions { return .Err("invalid embedding result") }
+        for value in row.vector.view_of() {
+            if !std.f64.is_finite(value) { return .Err("invalid embedding result") }
+        }
+    }
+    if similarity { return embed_output_similarity(result.embeddings.view_of()) }
+    let out = ""
+    match format {
+        "json" => embed_output_json(mut out, result),
+        "array" => {
+            for row in result.embeddings.view_of() {
+                embed_output_array(mut out, row.vector.view_of(), false)
+                out.push("\n")
+            }
+        },
+        "plain" => {
+            if count != 1 { return .Err("plain format only supports a single input") }
+            for value in result.embeddings[0].vector.view_of() {
+                std.text.push_f64_shortest(mut out, value)
+                out.push("\n")
+            }
+        },
+        _ => return .Err("unknown embedding format (valid: json, array, plain)"),
+    }
+    .Ok(out)
+}
+
+test "embed cosine stays finite for extreme scales and returns zero for zero norms" {
+    let huge = 1.0
+    let ten: f64 = 10.0
+    for i in 0..308 { huge *= ten }
+    let tiny = 1.0 / huge
+    assert embed_output_fixed(embed_output_cosine([huge, huge], [tiny, tiny])) == "1.000000"
+    assert embed_output_fixed(embed_output_cosine([0.0, 0.0], [1.0, 1.0])) == "0.000000"
+    assert embed_output_fixed(embed_output_cosine([1.0, 0.0], [-1.0, 0.0])) == "-1.000000"
+    assert embed_output_fixed(0.0078125) == "0.007812"
+    assert embed_output_fixed(0.0234375) == "0.023438"
+}
+
+test "embed labels fit sixty UTF-8 bytes and cannot break ranking lines" {
+    assert embed_output_label("a\t雪\n\r\x1b[0m\u{2028}b") == "a 雪   [0m b"
+    let text = "a${std.text.repeat("雪", 21)}"
+    let label = embed_output_label(text)
+    assert label == "a${std.text.repeat("雪", 18)}..."
+    assert label.len() <= 60
+}
+
+test "embed ranks equal scores in wire order and JSON keeps the response indices" {
+    let result = EmbedResult {
+        model: "fixture",
+        dimensions: 2,
+        usage: .Some(EmbedUsage { prompt_tokens: 3, total_tokens: 4 }),
+        embeddings: [
+            EmbedVector { index: 2, text: "query", vector: [1.0, 0.0] },
+            EmbedVector { index: 1, text: "candidate\n1", vector: [0.0, 2.0] },
+            EmbedVector { index: 0, text: "candidate 2", vector: [0.0, -1.0] },
+        ],
+    }
+    let ranking = embed_output_similarity(result.embeddings.view_of()).value()?
+    assert ranking == "1. 0.000000  candidate 1\n2. 0.000000  candidate 2\n"
+    let rendered = embed_render(result, "json", false).value()?
+    let json = std.json.Cursor.new(rendered)
+    assert json.field("embeddings")?.index(0)?.field("index")?.as_i64()? == 2
+    assert json.field("embeddings")?.index(1)?.field("text")?.as_str()? == "candidate\n1"
+    assert json.field("embeddings")?.index(2)?.field("vector")?.index(1)?.as_f64()? == -1.0
+    assert json.field("usage")?.field("total_tokens")?.as_i64()? == 4
+    assert rendered.ends_with("\n")
+}

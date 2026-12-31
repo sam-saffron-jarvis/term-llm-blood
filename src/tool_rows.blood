@@ -1,0 +1,86 @@
+namespace harness
+
+priv const TOOL_ROWS_LIMIT: u64 = 64
+priv const TOOL_ROW_TEXT_BYTES: u64 = 1024
+
+priv fn tool_rows_start(mut s: ChatState, name: str, args: str, intro: str) {
+    let count = s.tool_rows.len()
+    if count >= TOOL_ROWS_LIMIT {
+        let skip = count - TOOL_ROWS_LIMIT + 1
+        let kept: Vec<ChatToolRow> = []
+        for i in skip..count {
+            let row = s.tool_rows[i]
+            kept.push(ChatToolRow {
+                name: row.name.clone(), info: row.info.clone(), guardian: row.guardian.clone(),
+                status: row.status.clone(), intro: row.intro.clone(),
+            })
+        }
+        s.tool_rows = move kept
+        s.skipped_tools += skip
+    }
+    s.tool_rows.push(ChatToolRow {
+        name: code_trace_clip(name, TOOL_ROW_TEXT_BYTES),
+        info: tool_info(name, args),
+        intro: code_trace_clip(intro, TOOL_ROW_TEXT_BYTES),
+    })
+}
+
+// Calls dispatch serially. Only the tail can represent the active call;
+// pending async receipts belong to completed dispatches, not this call.
+priv fn tool_rows_end(mut s: ChatState, receipt: str) {
+    let count = s.tool_rows.len()
+    if count == 0 || s.tool_rows[count - 1].status != "running" { return }
+    let row = s.tool_rows.pop() ?? ChatToolRow {}
+    row.status = tool_outcome(row.name, receipt)
+    s.tool_rows.push(move row)
+}
+
+priv fn tool_rows_abort(mut s: ChatState, cancelled: bool) {
+    let count = s.tool_rows.len()
+    if count == 0 || s.tool_rows[count - 1].status != "running" { return }
+    let row = s.tool_rows.pop() ?? ChatToolRow {}
+    row.status = if cancelled { "cancelled" } else { "failed" }
+    s.tool_rows.push(move row)
+}
+
+test "tool rows record summaries and settle without storing receipts" {
+    let s = ChatState { model: "fixture" }
+    tool_rows_end(mut s, "stray receipt")
+    tool_rows_abort(mut s, false)
+    assert s.tool_rows.is_empty()
+    tool_rows_start(mut s, "read_file", r#"{"path":"fare.rb"}"#, "Checking\n\x1b[31mthe\u{202e} file")
+    assert s.tool_rows.len() == 1
+    assert s.tool_rows[0].name == "read_file" && s.tool_rows[0].info == "fare.rb"
+    assert s.tool_rows[0].intro == "Checking the file" && s.tool_rows[0].status == "running"
+    tool_rows_end(mut s, "fixture file contents")
+    tool_rows_abort(mut s, false)
+    assert s.tool_rows.len() == 1 && s.tool_rows[0].status == "ok"
+    assert s.tool_rows[0].info == "fare.rb" && s.tool_rows[0].intro == "Checking the file"
+}
+
+test "tool rows abort only the current call, leaving async receipts pending" {
+    let s = ChatState { model: "fixture", tool_rows: [ChatToolRow { name: "spawn_script", status: "pending" }] }
+    tool_rows_abort(mut s, false)
+    tool_rows_end(mut s, "stray receipt")
+    assert s.tool_rows[0].status == "pending"
+    tool_rows_start(mut s, "read_file", "{}", "")
+    tool_rows_abort(mut s, true)
+    tool_rows_abort(mut s, false)
+    assert s.tool_rows[0].status == "pending" && s.tool_rows[1].status == "cancelled"
+    tool_rows_start(mut s, "read_file", "{}", "")
+    tool_rows_abort(mut s, false)
+    assert s.tool_rows[2].status == "failed"
+}
+
+test "tool rows retain the latest 64 calls and clip intro on a UTF-8 boundary" {
+    let s = ChatState { model: "fixture" }
+    let intro = ""
+    for _ in 0..400 { intro.push("界") }
+    for i in 0..66 {
+        tool_rows_start(mut s, "mcp__fixture__$i", "{}", if i == 65 { intro.clone() } else { "" })
+        tool_rows_abort(mut s, false)
+    }
+    assert s.skipped_tools == 2 && s.tool_rows.len() == 64
+    assert s.tool_rows[0].name == "mcp__fixture__2" && s.tool_rows[63].name == "mcp__fixture__65"
+    assert s.tool_rows[63].intro.len() <= 1024 && s.tool_rows[63].intro.ends_with("…")
+}

@@ -1,0 +1,336 @@
+namespace harness
+
+@derive(Copy, Eq)
+pub enum MdLexShellState { Root, String, Paren, Math, Backtick, Curly, Assignment }
+
+@derive(Copy, Eq)
+pub enum MdLexShellToken {
+    Text, Keyword, Builtin, Comment, Escape, Variable, Operator, Heredoc,
+    Backtick, Double, Single, Punctuation, Number, Interpol, Error,
+}
+
+pub fn md_lex_shell_role(token: MdLexShellToken) -> str {
+    match token {
+        .Keyword => "blue",
+        .Operator => "pink",
+        .Comment => "gray",
+        .Number | .Escape => "purple",
+        .Double | .Single | .Heredoc | .Backtick | .Interpol => "yellow",
+        .Error => "red",
+        _ => "white",
+    }
+}
+
+pub fn md_lex_shell_emit(mut out: Vec<InfoSpan>, line: str, start: u64, end: u64, token: MdLexShellToken) {
+    out.push(InfoSpan { text: line[start..end].clone(), role: md_lex_shell_role(token) })
+}
+
+pub fn md_lex_shell_space(line: str, at: u64) -> bool {
+    at < line.len() && std.text.is_whitespace(std.text.decode_char(line, at).c)
+}
+
+pub fn md_lex_shell_word(line: str, at: u64) -> bool {
+    at < line.len() && (line.byte(at) == '_' || std.text.is_alphanumeric(std.text.decode_char(line, at).c))
+}
+
+pub fn md_lex_shell_word_end(line: str, start: u64) -> u64 {
+    let at = start
+    while md_lex_shell_word(line, at) { at += std.text.decode_char(line, at).len }
+    at
+}
+
+pub fn md_lex_shell_space_end(line: str, start: u64) -> u64 {
+    let at = start
+    while md_lex_shell_space(line, at) { at += std.text.decode_char(line, at).len }
+    at
+}
+
+pub fn md_lex_shell_digit_end(line: str, start: u64) -> u64 {
+    let at = start
+    while at < line.len() && std.text.is_ascii_digit(line.byte(at)) { at += 1 }
+    at
+}
+
+pub fn md_lex_shell_data(line: str, at: u64) -> bool {
+    !md_lex_shell_space(line, at) && match line.byte(at) {
+        '=' | '[' | ']' | '{' | '}' | '(' | ')' | '$' | '"' | '\'' | '`' | '\\' | '<' | '&' | '|' | ';' => false,
+        _ => true,
+    }
+}
+
+pub fn md_lex_shell_keyword(word: str) -> bool {
+    match word {
+        "if" | "fi" | "else" | "while" | "do" | "done" | "for" | "then" | "return" |
+        "function" | "case" | "select" | "continue" | "until" | "esac" | "elif" => true,
+        _ => false,
+    }
+}
+
+pub fn md_lex_shell_builtin(word: str) -> bool {
+    match word {
+        "alias" | "bg" | "bind" | "break" | "builtin" | "caller" | "cd" | "command" |
+        "compgen" | "complete" | "declare" | "dirs" | "disown" | "echo" | "enable" | "eval" |
+        "exec" | "exit" | "export" | "false" | "fc" | "fg" | "getopts" | "hash" | "help" |
+        "history" | "jobs" | "kill" | "let" | "local" | "logout" | "popd" | "printf" | "pushd" |
+        "pwd" | "read" | "readonly" | "set" | "shift" | "shopt" | "source" | "suspend" |
+        "test" | "time" | "times" | "trap" | "true" | "type" | "typeset" | "ulimit" | "umask" |
+        "unalias" | "unset" | "wait" => true,
+        _ => false,
+    }
+}
+
+// A zero end signals that Chroma's complete quoted-string rule did not match.
+pub fn md_lex_shell_quote_end(line: str, start: u64, quote: u8, escapes: bool) -> u64 {
+    let at = start
+    while at < line.len() {
+        let ch = line.byte(at)
+        if ch == quote { return at + 1 }
+        if quote == '"' && ch == '$' { return 0 }
+        if ch == '\\' && escapes {
+            at += 1
+            if at == line.len() { return 0 }
+        }
+        at += std.text.decode_char(line, at).len
+    }
+    0
+}
+
+// Chroma sees one physical line, so this rule only matches a here-document
+// whose opening word and later backreference are both present on that line.
+// Bound work on repeated incomplete openers, keeping ordinary text on failure.
+pub fn md_lex_shell_heredoc(line: str, start: u64, mut budget: u64) -> u64 {
+    let at = start + 2
+    if at < line.len() && line.byte(at) == '-' { at += 1 }
+    at = md_lex_shell_space_end(line, at)
+    if at < line.len() && line.byte(at) == '\'' { at += 1 }
+    if at < line.len() && line.byte(at) == '\\' { at += 1 }
+    let end = md_lex_shell_word_end(line, at)
+    let word_end = if end == line.len() && end > at { std.text.char_start_before(line, end) } else { end }
+    while word_end > at && budget > 0 {
+        let word = line[at..word_end]
+        let scan = word_end + std.text.decode_char(line, word_end).len
+        let last = line.len() - word.len()
+        while scan <= last && budget > 0 {
+            budget -= 1
+            if line.byte(scan) == line.byte(at) {
+                if line[scan..line.len()].starts_with(word) { return scan + word.len() }
+                budget -= std.num.min(budget, word.len())
+            }
+            scan += std.text.decode_char(line, scan).len
+        }
+        word_end = std.text.char_start_before(line, word_end)
+    }
+    0
+}
+
+pub fn md_lex_shell_interp(line: str, at: u64, mut stack: Vec<MdLexShellState>) -> (u64, MdLexShellToken) {
+    let tail = line[at..line.len()]
+    if tail.starts_with(r"$((") {
+        stack.push(.Math)
+        return (at + 3, .Keyword)
+    }
+    if tail.starts_with(r"$(") {
+        stack.push(.Paren)
+        return (at + 2, .Keyword)
+    }
+    if tail.starts_with(r"${") {
+        stack.push(.Curly)
+        return (at + if tail.starts_with(r"${#") { 3 } else { 2 }, .Interpol)
+    }
+    let next = at + 1
+    if next < line.len() {
+        let ch = line.byte(next)
+        if std.text.is_ascii_alpha(ch) || ch == '_' { return (md_lex_shell_word_end(line, next), .Variable) }
+        if std.text.is_ascii_digit(ch) { return (md_lex_shell_digit_end(line, next), .Variable) }
+        if "#$?!_*@-".contains(line[next..next + std.text.decode_char(line, next).len]) {
+            return (next + 1, .Variable)
+        }
+    }
+    (next, .Text)
+}
+
+pub fn md_lex_shell_next(line: str, at: u64, mut stack: Vec<MdLexShellState>, mut heredoc_budget: u64) -> (u64, MdLexShellToken) {
+    let ch = line.byte(at)
+    let size = std.text.decode_char(line, at).len
+    let state = stack[stack.len() - 1]
+    let tail = line[at..line.len()]
+    if (state == .Paren && ch == ')') || (state == .Math && tail.starts_with("))")) {
+        let _ = stack.pop() ?? .Root
+        return (at + if state == .Math { 2 } else { 1 }, .Keyword)
+    }
+    if state == .Backtick && ch == '`' {
+        let _ = stack.pop() ?? .Root
+        return (at + 1, .Backtick)
+    }
+    if state == .Assignment {
+        if md_lex_shell_space(line, at) { return (md_lex_shell_space_end(line, at), .Text) }
+        let _ = stack.pop() ?? .Root
+        return (at + if ch == '+' { 2 } else { 1 }, .Operator)
+    }
+    if state == .String {
+        if ch == '"' {
+            let _ = stack.pop() ?? .Root
+            return (at + 1, .Double)
+        }
+        if ch == '$' { return md_lex_shell_interp(line, at, mut stack) }
+        if ch == '\\' {
+            let next = at + 1
+            if next == line.len() { return (next, .Error) }
+            return (next + std.text.decode_char(line, next).len, .Double)
+        }
+        let end = at + size
+        while end < line.len() && line.byte(end) != '"' && line.byte(end) != '$' && line.byte(end) != '\\' {
+            end += std.text.decode_char(line, end).len
+        }
+        return (end, .Double)
+    }
+    if state == .Curly {
+        if ch == '}' {
+            let _ = stack.pop() ?? .Root
+            return (at + 1, .Interpol)
+        }
+        if tail.starts_with(":-") { return (at + 2, .Keyword) }
+        if md_lex_shell_word(line, at) { return (md_lex_shell_word_end(line, at), .Variable) }
+        if ch == ':' { return (at + 1, .Punctuation) }
+        let end = at
+        while end < line.len() && match line.byte(end) {
+            '}' | ':' | '"' | '\'' | '`' | '$' | '\\' => false,
+            _ => true,
+        } { end += std.text.decode_char(line, end).len }
+        if end > at { return (end, .Punctuation) }
+    }
+    if state == .Math {
+        if "-+*/%^|&".contains(line[at..at + size]) { return (at + 1, .Operator) }
+        let end = md_lex_shell_digit_end(line, at)
+        if end > at {
+            if end < line.len() && line.byte(end) == '#' {
+                let base_end = md_lex_shell_digit_end(line, end + 1)
+                if base_end == line.len() || line.byte(end + 1) != ' ' { return (base_end, .Number) }
+            }
+            return (end, .Number)
+        }
+    }
+
+    // Root rule ordering matters: keywords and assignments can take priority
+    // over a generic word, but none should match midway through one.
+    if md_lex_shell_word(line, at) && (at == 0 || !md_lex_shell_word(line, std.text.char_start_before(line, at))) {
+        let end = md_lex_shell_word_end(line, at)
+        let word = line[at..end]
+        if md_lex_shell_keyword(word) { return (end, .Keyword) }
+        if end < line.len() && (md_lex_shell_space(line, end) || line.byte(end) == ')' || line.byte(end) == '`') &&
+            md_lex_shell_builtin(word) { return (end, .Builtin) }
+        let sign = md_lex_shell_space_end(line, end)
+        if sign < line.len() && (line.byte(sign) == '=' || line[sign..line.len()].starts_with("+=")) {
+            stack.push(.Assignment)
+            return (end, .Variable)
+        }
+    }
+    if ch == '#' { return (line.len(), .Comment) }
+    if ch == '\\' && at + 1 < line.len() { return (at + 1 + std.text.decode_char(line, at + 1).len, .Escape) }
+    if "[]{}()=".contains(line[at..at + size]) { return (at + 1, .Operator) }
+    if tail.starts_with("<<<") { return (at + 3, .Operator) }
+    if tail.starts_with("<<") {
+        let end = md_lex_shell_heredoc(line, at, mut heredoc_budget)
+        if end > at { return (end, .Heredoc) }
+    }
+    if tail.starts_with("&&") || tail.starts_with("||") { return (at + 2, .Operator) }
+    if ch == '`' {
+        stack.push(.Backtick)
+        return (at + 1, .Backtick)
+    }
+    if ch == '"' || tail.starts_with(r#"$""#) {
+        let opening = at + if ch == '$' { 1 } else { 0 }
+        let end = md_lex_shell_quote_end(line, opening + 1, '"', true)
+        if end > at { return (end, .Double) }
+        if ch == '"' {
+            stack.push(.String)
+            return (at + 1, .Double)
+        }
+    }
+    if ch == '\'' || tail.starts_with(r"$'") {
+        let opening = at + if ch == '$' { 1 } else { 0 }
+        let end = md_lex_shell_quote_end(line, opening + 1, '\'', ch == '$')
+        if end > at { return (end, .Single) }
+    }
+    if ch == ';' || ch == '&' || ch == '|' { return (at + 1, .Punctuation) }
+    if md_lex_shell_space(line, at) { return (md_lex_shell_space_end(line, at), .Text) }
+    let digits = md_lex_shell_digit_end(line, at)
+    if digits > at && (digits == line.len() || line.byte(digits) == ' ') { return (digits, .Number) }
+    if md_lex_shell_data(line, at) {
+        let end = at + size
+        while end < line.len() && md_lex_shell_data(line, end) { end += std.text.decode_char(line, end).len }
+        return (end, .Text)
+    }
+    if ch == '<' { return (at + 1, .Text) }
+    if ch == '$' { return md_lex_shell_interp(line, at, mut stack) }
+    (at + size, .Error)
+}
+
+/// Highlight a sanitized physical Bash line without carrying state across lines.
+pub fn md_lex_shell(line: str) -> Vec<InfoSpan> {
+    let out: Vec<InfoSpan> = []
+    let stack: Vec<MdLexShellState> = [.Root]
+    let at: u64 = 0
+    let start: u64 = 0
+    let previous: MdLexShellToken = .Text
+    let heredoc_budget = line.len() * 8
+    while at < line.len() {
+        let (end, token) = md_lex_shell_next(line, at, mut stack, mut heredoc_budget)
+        if token != previous || at - start >= 8192 {
+            if at > start { md_lex_shell_emit(mut out, line, start, at, previous) }
+            previous = token
+            start = at
+        }
+        at = end
+    }
+    if at > start { md_lex_shell_emit(mut out, line, start, at, previous) }
+    out
+}
+
+// Compare individual spans, since distinct white tokens still lead to
+// separate ANSI runs in the Go renderer.
+pub fn md_lex_shell_check(line: str, expected: [(str, str)]) {
+    let tokens = md_lex_shell(line)
+    assert tokens.len() == expected.len()
+    let rejoined = ""
+    for i in 0..tokens.len() {
+        let (text, role) = expected[i]
+        assert tokens[i].text == text && tokens[i].role == role
+        rejoined.push(tokens[i].text)
+    }
+    assert rejoined == line
+}
+
+test "md shell highlights Bash conditions, quotes, variables, and comments" {
+    md_lex_shell_check(r#"if test "$HOME" = "café"; then echo 42 # hello"#, [
+        ("if", "blue"), (" ", "white"), ("test", "white"), (" ", "white"),
+        ("\"", "yellow"), (r"$HOME", "white"), ("\"", "yellow"), (" ", "white"),
+        ("=", "pink"), (" ", "white"), ("\"café\"", "yellow"), (";", "white"),
+        (" ", "white"), ("then", "blue"), (" ", "white"), ("echo", "white"),
+        (" ", "white"), ("42", "purple"), (" ", "white"), ("# hello", "gray"),
+    ])
+}
+
+test "md shell handles nested substitutions in a partial quoted line" {
+    md_lex_shell_check(r#"echo "unfinished ${NAME:-$(pwd)}"#, [
+        ("echo", "white"), (" ", "white"), ("\"unfinished ", "yellow"),
+        (r"${", "yellow"), ("NAME", "white"), (r":-$(", "blue"),
+        ("pwd", "white"), (")", "blue"), ("}", "yellow"),
+    ])
+    md_lex_shell_check(r"value+=`echo $((16#ff + 2))` && printf '%s' $?", [
+        ("value", "white"), ("+=", "pink"), ("`", "yellow"), ("echo", "white"),
+        (" ", "white"), (r"$((", "blue"), ("16#", "purple"), ("ff ", "white"),
+        ("+", "pink"), (" ", "white"), ("2", "purple"), ("))", "blue"),
+        ("`", "yellow"), (" ", "white"), ("&&", "pink"), (" ", "white"),
+        ("printf", "white"), (" ", "white"), ("'%s'", "yellow"), (" ", "white"), (r"$?", "white"),
+    ])
+}
+
+test "md shell preserves Unicode escapes and malformed streaming prefixes" {
+    md_lex_shell_check(r"\é '😀 \" , [(r"\é", "purple"), (" ", "white"),
+                                   ("'", "red"), ("😀 ", "white"), (r"\", "red")])
+    md_lex_shell_check("cat <<EOF text EOF tail", [("cat ", "white"),
+                       ("<<EOF text EOF", "yellow"), (" tail", "white")])
+    md_lex_shell_check("cat <<EOF", [("cat <<EOF", "white")])
+    assert md_lex_shell("").is_empty()
+}

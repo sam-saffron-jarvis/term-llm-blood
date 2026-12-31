@@ -1,0 +1,243 @@
+namespace harness
+
+priv struct ChatSavedPanel {
+    rows: Vec<SessionHit> = [],
+    detail: Option<SessionDetail> = .None,
+    edit: ChatEdit = ChatEdit {},
+    query: str = "",
+    searching: bool = false,
+    selected: u64 = 0,
+    top: u64 = 0,
+    limit: u64 = 0,
+    message: str = "",
+    list_top: u64 = 0,
+}
+
+priv const CHAT_SAVED_QUERY_BYTES: u64 = 512
+
+priv fn chat_saved_close(mut s: ChatState) {
+    s.saved = ChatSavedPanel {}
+    chat_panel_open(mut s, "")
+}
+
+priv fn chat_saved_selected_id(panel: ChatSavedPanel) -> str {
+    if panel.selected >= panel.rows.len() { return "" }
+    panel.rows[panel.selected].session.id.clone()
+}
+
+priv fn chat_saved_hits(raw_db: str, query: str) -> Result<Vec<SessionHit>,str>
+needs { SessionNative, std.sys.Env } {
+    if v12_is_blank(raw_db) { return .Err("session storage is disabled; cannot resume") }
+    let path = session_path(raw_db)?
+    if query.is_empty() { return session_list(path, 100, "", "") }
+    session_search(path, query)
+}
+
+// Do not replace the displayed rows or committed query when a read fails.
+priv fn chat_saved_refresh(mut s: ChatState, query: str, preferred: str)
+needs { SessionNative, std.sys.Env } {
+    match chat_saved_hits(s.session_db, query) {
+        .Err(message) => s.saved.message = message.clone(),
+        .Ok(rows) => {
+            s.saved.selected = 0
+            if !preferred.is_empty() {
+                for i in 0..rows.len() {
+                    if rows[i].session.id == preferred { s.saved.selected = i; break }
+                }
+            }
+            s.saved.rows = move rows
+            s.saved.query = query.clone()
+            s.saved.top = 0
+            s.saved.limit = 0
+            s.saved.message = ""
+        },
+    }
+}
+
+priv fn chat_saved_restore(mut s: ChatState, detail: SessionDetail) -> Result<bool,str>
+needs { McpNative, CodeNative } {
+    let id = detail.session.id.clone()
+    if id == s.session_id {
+        if !s.panel.is_empty() { chat_saved_close(mut s) }
+        return .Ok(true)
+    }
+    if !session_store_id(id) || detail.turns.is_empty() { return .Err("no completed turns to resume") }
+    let history = chat_resume_history(detail.turns.view_of())
+    let edit = chat_recall_seed(detail.turns.view_of())
+    let number = detail.session.number
+    chat_restore_saved(mut s, id, move history, move edit)
+    s.guard=G26Guard {}
+    s.notice = "Resumed session #$number"
+    .Ok(true)
+}
+
+priv fn chat_saved_command(mut s: ChatState, line: str) -> bool
+needs { SessionNative, std.sys.Env, McpNative, CodeNative } {
+    let text = b33_trim_space(line)
+    if !text.starts_with("/") { return false }
+    let end = 0u64
+    while end < text.len() {
+        let scalar = std.text.decode_char(text, end)
+        if std.text.is_whitespace(scalar.c) { break }
+        end += scalar.len
+    }
+    let command = std.text.lower(text[0..end])
+    let arg = b33_trim_space(text[end..])
+    if command == "/resume" || command == "/r" {
+        if arg.is_empty() {
+            chat_panel_open(mut s, "saved-list")
+            s.saved = ChatSavedPanel {}
+            let preferred = s.session_id.clone()
+            chat_saved_refresh(mut s, "", preferred)
+        } else {
+            match session_resume(s.session_db, arg) {
+                .Err(message) => s.notice = message.clone(),
+                .Ok(detail) => {
+                    if chat_saved_restore(mut s, detail) is .Err(message) { s.notice = message.clone() }
+                },
+            }
+        }
+        return true
+    }
+    if command != "/tree" { return false }
+    if !arg.is_empty() { s.notice = "Usage: /tree"; return true }
+    chat_panel_open(mut s, "saved-tree")
+    s.saved = ChatSavedPanel {}
+    if s.session_id.is_empty() {
+        s.saved.message = "No active saved session · use /resume or complete a saved turn"
+        return true
+    }
+    match session_resume(s.session_db, s.session_id) {
+        .Err(message) => s.saved.message = message.clone(),
+        .Ok(detail) => {
+            s.saved.selected = std.num.max(1, detail.turns.len()) - 1
+            s.saved.detail = .Some(move detail)
+        },
+    }
+    true
+}
+
+priv fn chat_saved_edit_query(mut edit: ChatEdit, key: str) {
+    if key == "<newline>" { return }
+    if key.starts_with("<paste>") {
+        let budget = CHAT_SAVED_QUERY_BYTES - std.num.min(edit.text.len(), CHAT_SAVED_QUERY_BYTES)
+        let text = key[7..]
+        let taken = chat_edit_prefix(text, budget)
+        chat_edit_replace(mut edit, edit.pos, edit.pos, text[0..taken])
+        return
+    }
+    let next = edit.clone()
+    if chat_edit(mut next, key) && next.text.len() <= CHAT_SAVED_QUERY_BYTES {
+        edit.text = next.text.clone()
+        edit.pos = next.pos
+    }
+}
+
+priv fn chat_saved_search_key(mut s: ChatState, key: str)
+needs { SessionNative, std.sys.Env } {
+    match key {
+        "<esc>" | "<ctrl-c>" => {
+            s.saved.searching = false
+            s.saved.edit = ChatEdit {}
+        },
+        "<enter>" => {
+            let query = b33_trim_space(s.saved.edit.text).clone()
+            let preferred = chat_saved_selected_id(s.saved)
+            s.saved.searching = false
+            s.saved.edit = ChatEdit {}
+            chat_saved_refresh(mut s, query, preferred)
+        },
+        _ => chat_saved_edit_query(mut s.saved.edit, key),
+    }
+}
+
+priv fn chat_saved_list_action(mut s: ChatState, preview: bool)
+needs { SessionNative, std.sys.Env, McpNative, CodeNative } {
+    let id = chat_saved_selected_id(s.saved)
+    if id.is_empty() { return }
+    if !preview && id == s.session_id { chat_saved_close(mut s); return }
+    match session_resume(s.session_db, id) {
+        .Err(message) => s.saved.message = message.clone(),
+        .Ok(detail) => {
+            if preview {
+                s.saved.detail = .Some(move detail)
+                s.saved.list_top = s.saved.top
+                s.saved.top = 0
+                s.saved.limit = 0
+                s.saved.message = ""
+                s.panel = "saved-preview"
+            } else if chat_saved_restore(mut s, detail) is .Err(message) {
+                s.saved.message = message.clone()
+            }
+        },
+    }
+}
+
+priv fn chat_saved_key(mut s: ChatState, key: str)
+needs { SessionNative, std.sys.Env, McpNative, CodeNative } {
+    if s.saved.searching { chat_saved_search_key(mut s, key); return }
+    let preview = s.panel == "saved-preview"
+    let tree = s.panel == "saved-tree"
+    if key == "q" || key == "<esc>" || key == "<ctrl-c>" {
+        if preview {
+            // The result set was not refreshed, so selected still names the
+            // same full ID even after scrolling the preview or resizing.
+            s.panel = "saved-list"
+            s.saved.detail = .None
+            s.saved.top = s.saved.list_top
+            s.saved.limit = 0
+            s.saved.message = ""
+        } else { chat_saved_close(mut s) }
+        return
+    }
+    if key == "<enter>" {
+        if !preview && !tree { chat_saved_list_action(mut s, false); return }
+        // Restore/branch may clear the modal; own the snapshot across that mutation.
+        if s.saved.detail.clone() is .Some(detail) {
+            if preview {
+                if chat_saved_restore(mut s, detail) is .Err(message) { s.saved.message = message.clone() }
+            } else if s.saved.selected < detail.turns.len() {
+                let through = detail.turns[s.saved.selected].seq
+                match chat_branch_saved(mut s, detail, through) {
+                    .Ok(_) => s.notice = "Branched through turn $through",
+                    .Err(message) => s.saved.message = message.clone(),
+                }
+            }
+        }
+        return
+    }
+    if !preview && !tree {
+        if key == "i" { chat_saved_list_action(mut s, true); return }
+        if key == "/" || key == "<tab>" {
+            s.saved.edit = ChatEdit { text: s.saved.query.clone(), pos: s.saved.query.len() }
+            s.saved.searching = true
+            return
+        }
+    }
+    let height = std.num.max(3, s.rows) - 2
+    match key {
+        "<up>" | "<down>" | "j" | "k" | "<page-up>" | "<page-down>" | "g" | "G" | "<home>" | "<end>" => {
+            if preview { s.saved.top = info_scroll(key, s.saved.top, s.saved.limit, height); return }
+            let count = if tree {
+                if s.saved.detail is .Some(detail) { detail.turns.len() } else { 0 }
+            } else { s.saved.rows.len() }
+            s.saved.selected = info_scroll(key, s.saved.selected, std.num.max(1, count) - 1, height)
+        },
+        _ => {},
+    }
+}
+
+test "saved search input preserves literal punctuation and bounds grapheme paste" {
+    let edit = ChatEdit { text: "%_[]", pos: 4 }
+    chat_saved_edit_query(mut edit, "<paste>/*?'")
+    assert edit.text == "%_[]/*?'"
+    edit.text = std.text.repeat("x", CHAT_SAVED_QUERY_BYTES - 1)
+    edit.pos = edit.text.len()
+    chat_saved_edit_query(mut edit, "<paste>界")
+    assert edit.text.len() == CHAT_SAVED_QUERY_BYTES - 1
+    chat_saved_edit_query(mut edit, "_")
+    chat_saved_edit_query(mut edit, "y")
+    assert edit.text.len() == CHAT_SAVED_QUERY_BYTES && edit.text.ends_with("_")
+    chat_saved_edit_query(mut edit, "<backspace>")
+    assert edit.text.len() == CHAT_SAVED_QUERY_BYTES - 1
+}

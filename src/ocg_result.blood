@@ -1,0 +1,40 @@
+namespace harness
+
+priv fn ocg_result(raw: str, name: str) -> Result<str,str> {
+    ocg_result_decode(raw, name) catch { _ => .Err("invalid Gemini function call output") }
+}
+
+priv fn ocg_result_decode(raw: str, name: str) -> Result<str,str> fails { std.json.Bad, std.Malformed, B09ChatEncodeError } {
+    let invalid = "invalid Gemini function call output"
+    if name.trim().is_empty() || b09_check_fragment(raw)? != .Object { return .Err(invalid) }
+    let fields = std.json.Cursor.new(raw)
+    if !oc_assistant_unique(fields)? || fields.field("type")?.as_str()? != "function_call_output" { return .Err(invalid) }
+    let id = fields.field("call_id")?
+    if id.as_str()?.trim().is_empty() { return .Err(invalid) }
+    let output = fields.field("output")?
+    if output.kind()? != .Str { return .Err(invalid) }
+
+    // Copy the JSON string literal without interpreting the tool's output.
+    let response = "{\"output\":"
+    response.push(std.text.from_utf8_slice(output.raw()?)?)
+    response.push("}")
+    let out = "{\"functionResponse\":{\"id\":"
+    out.push(std.text.from_utf8_slice(id.raw()?)?)
+    b09_push_member(mut out, "name", std.json.encode(name))
+    b09_push_member(mut out, "response", response)
+    out.push("}}")
+    .Ok(out)
+}
+
+test "Gemini function response preserves tool output as a literal string" {
+    let id = "\"call_\\u0031\""
+    for output in ["\"\"", "\"{\\\"n\\\":1e+02}\"", "\"雪\\n\\u0000\""] {
+        assert ocg_result("{\"type\":\"function_call_output\",\"call_id\":$id,\"output\":$output}", "lookup") == .Ok("{\"functionResponse\":{\"id\":$id,\"name\":\"lookup\",\"response\":{\"output\":$output}}}")
+    }
+}
+
+test "Gemini function response requires a call ID, name and string output" {
+    assert ocg_result("{\"type\":\"function_call_output\",\"output\":\"\"}", "lookup").is_err()
+    assert ocg_result("{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":\"\"}", "").is_err()
+    assert ocg_result("{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":{}}", "lookup").is_err()
+}

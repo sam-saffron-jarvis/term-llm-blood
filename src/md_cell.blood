@@ -1,0 +1,338 @@
+namespace harness
+
+@derive(Copy)
+struct MdCellDelimiter {
+    span: u64,
+    marker: u8,
+    length: u64,
+    can_open: bool,
+    can_close: bool,
+    left: u64 = 0,
+    right: u64 = 0,
+    opens: u64 = 0,
+    closes: u64 = 0,
+}
+
+@derive(Copy)
+struct MdCellOpen { size: u64, previous: u64 }
+
+priv fn md_cell_delimiter(text: str, start: u64, end: u64, span: u64) -> MdCellDelimiter {
+    let before: std.text.Char = if start == 0 { 32 } else {
+        std.text.decode_char(text, text.char_start_before(start)).c
+    }
+    let after: std.text.Char = if end == text.len() { 32 } else { std.text.decode_char(text, end).c }
+    let marker = text.byte(start)
+    let left_space = std.text.is_whitespace(before)
+    let right_space = std.text.is_whitespace(after)
+    let left_punct = md_strike_punct(before)
+    let right_punct = md_strike_punct(after)
+    let left = !right_space && (!right_punct || left_space || left_punct)
+    let right = !left_space && (!left_punct || right_space || right_punct)
+    MdCellDelimiter { span: span, marker: marker, length: end - start,
+        can_open: left && (marker != '_' || !right || left_punct),
+        can_close: right && (marker != '_' || !left || right_punct) }
+}
+
+priv fn md_cell_emphasis(mut runs: Vec<MdCellDelimiter>) -> Vec<MdCellOpen> {
+    let pending: Vec<u64> = []
+    let opens: Vec<MdCellOpen> = []
+    let budget = runs.len() * 16
+    for i in 0..runs.len() {
+        let closer = runs[i]
+        let search = pending.len()
+        while closer.can_close && closer.left < closer.length && search > 0 && budget > 0 {
+            search -= 1
+            budget -= 1
+            let index = pending[search]
+            let opener = runs[index]
+            if opener.marker != closer.marker { continue }
+            // The CommonMark rule of three prevents intraword runs from
+            // stealing a match when their lengths sum to a multiple of three.
+            if (opener.can_close || closer.can_open) && (opener.length + closer.length) % 3 == 0 &&
+                (opener.length % 3 != 0 || closer.length % 3 != 0) { continue }
+            let size = std.num.min(2, std.num.min(opener.length - opener.left - opener.right, closer.length - closer.left))
+            opener.right += size
+            closer.left += size
+            opens.push(MdCellOpen { size: size, previous: opener.opens })
+            opener.opens = opens.len()
+            closer.closes += 1
+            runs[index] = opener
+            pending.truncate(if opener.left + opener.right == opener.length { search } else { search + 1 })
+            search = pending.len()
+        }
+        runs[i] = closer
+        if closer.can_open && closer.left < closer.length { pending.push(i) }
+    }
+    opens
+}
+
+// Lex code and escapes ahead of emphasis. Only unescaped source delimiters
+// enter the matching stack, and only text leaves inherit the active style.
+priv fn md_cell_inline(text: str) -> Vec<InfoSpan> {
+    let tokens: Vec<InfoSpan> = []
+    let runs: Vec<MdCellDelimiter> = []
+    let plain = ""
+    let at: u64 = 0
+    let end = text.len()
+    let budget = end * 16
+    while at < end {
+        let ch = text.byte(at)
+        if info_inline_escape(text, at, end) {
+            if text.byte(at + 1) == '~' {
+                if !plain.is_empty() { tokens.push(InfoSpan { text: plain.clone() }); plain = "" }
+                tokens.push(InfoSpan { text: "~", role: "cell_escape" })
+            } else { plain.push(text[at + 1..at + 2]) }
+            at += 2
+            continue
+        }
+        if ch == '*' || ch == '_' {
+            let next = info_inline_run(text, at, end)
+            if !plain.is_empty() { tokens.push(InfoSpan { text: plain.clone() }); plain = "" }
+            runs.push(md_cell_delimiter(text, at, next, tokens.len()))
+            tokens.push(InfoSpan { text: text[at..next].clone() })
+            at = next
+            continue
+        }
+        if ch == '`' {
+            let next = info_inline_run(text, at, end)
+            let count = next - at
+            let close = info_inline_code_end(text, next, end, count, mut budget)
+            if close < end {
+                if !plain.is_empty() { tokens.push(InfoSpan { text: plain.clone() }); plain = "" }
+                let raw = text[next..close]
+                let value = if raw.starts_with(" ") && raw.ends_with(" ") && !raw.trim().is_empty() {
+                    raw[1..raw.len() - 1].clone()
+                } else { raw.clone() }
+                tokens.push(InfoSpan { text: move value, role: "code" })
+                at = close + count
+            } else {
+                plain.push(text[at..next])
+                at = next
+            }
+            continue
+        }
+        if ch == '[' && budget > 0 {
+            let label = info_inline_pair(text, at + 1, end, '[', ']', mut budget)
+            if label > at + 1 && label + 1 < end && text.byte(label + 1) == '(' {
+                let close = info_inline_pair(text, label + 2, end, '(', ')', mut budget)
+                if close < end {
+                    if !plain.is_empty() { tokens.push(InfoSpan { text: plain.clone() }); plain = "" }
+                    let label_spans = info_inline(text[at + 1..label].clone())
+                    tokens.append_move(move label_spans)
+                    at = close + 1
+                    continue
+                }
+            }
+        }
+        let next = at + std.text.decode_char(text, at).len
+        plain.push(text[at..next])
+        at = next
+    }
+    if !plain.is_empty() { tokens.push(InfoSpan { text: move plain }) }
+
+    let opens = md_cell_emphasis(mut runs)
+    let styles: Vec<u64> = []
+    let out: Vec<InfoSpan> = []
+    let run: u64 = 0
+    for i in 0..tokens.len() {
+        let span = tokens[i]
+        let value = span.text.clone()
+        let opening: u64 = 0
+        if run < runs.len() && runs[run].span == i {
+            let r = runs[run]
+            styles.truncate(styles.len() - r.closes)
+            value = span.text[r.left..r.length - r.right].clone()
+            opening = r.opens
+            run += 1
+        }
+        if !value.is_empty() {
+            let inherited = if styles.is_empty() { "prose" } else if styles[styles.len() - 1] == 1 { "em" } else { "strong" }
+            let role = if span.role == "prose" { inherited } else if span.role == "cell_escape" {
+                "cell_escape_$inherited"
+            } else { span.role.clone() }
+            out.push(InfoSpan { text: move value, role: move role })
+        }
+        while opening > 0 {
+            let entry = opens[opening - 1]
+            styles.push(entry.size)
+            opening = entry.previous
+        }
+    }
+    out
+}
+
+priv fn md_cell_strike_emit(mut out: Vec<InfoSpan>, spans: [InfoSpan], mut cursor: MdStrikeCursor, end: u64, emit: bool, struck: bool) {
+    while cursor.at < end && cursor.span < spans.len() {
+        let span = spans[cursor.span]
+        let limit = cursor.base + span.text.len()
+        let next = std.num.min(limit, end)
+        if emit && cursor.at < next {
+            let role = if md_strike_literal(span.role) { span.role.clone() } else if struck { "strike" }
+                else if span.role.starts_with("cell_escape_") { span.role[12..span.role.len()].clone() }
+                else { span.role.clone() }
+            out.push(InfoSpan { text: span.text[cursor.at - cursor.base..next - cursor.base].clone(), role: move role })
+        }
+        cursor.at = next
+        if next == limit { cursor.span += 1; cursor.base = limit }
+    }
+}
+
+priv fn md_cell_strike(spans: [InfoSpan]) -> Vec<InfoSpan> {
+    // Match with the shared strike rules, distinguishing an escaped tilde
+    // from an eligible delimiter (but retaining it for flanking decisions).
+    let proxy: Vec<InfoSpan> = []
+    let text = ""
+    for span in spans {
+        let role = if span.role.starts_with("cell_escape_") { "code" } else { span.role.clone() }
+        proxy.push(InfoSpan { text: span.text.clone(), role: move role })
+        text.push(span.text)
+    }
+    let runs = md_strike_runs(proxy.view_of())
+    let matched = md_strike_match(mut runs, text)
+    let out: Vec<InfoSpan> = []
+    let cursor = MdStrikeCursor {}
+    let depth: u64 = 0
+    if matched {
+        for run in runs {
+            if run.opens == 0 && run.closes == 0 { continue }
+            md_cell_strike_emit(mut out, spans, mut cursor, run.start, true, depth > 0)
+            depth -= run.closes
+            md_cell_strike_emit(mut out, spans, mut cursor, run.start + run.removed_left, false, false)
+            md_cell_strike_emit(mut out, spans, mut cursor, run.end - run.removed_right, true, depth > 0)
+            md_cell_strike_emit(mut out, spans, mut cursor, run.end, false, false)
+            depth += run.opens
+        }
+    }
+    md_cell_strike_emit(mut out, spans, mut cursor, text.len(), true, false)
+    out
+}
+
+// Unmatched emphasis runs and escapes can split a URL into multiple tokens.
+// Rejoin equivalent adjacent leaves before the shared prose linkifier.
+priv fn md_cell_join(spans: [InfoSpan]) -> Vec<InfoSpan> {
+    let out: Vec<InfoSpan> = []
+    let role = ""
+    let text = ""
+    for span in spans {
+        if role != span.role {
+            if !text.is_empty() { out.push(InfoSpan { text: move text, role: move role }) }
+            text = ""
+            role = span.role.clone()
+        }
+        text.push(span.text)
+    }
+    if !text.is_empty() { out.push(InfoSpan { text: move text, role: move role }) }
+    out
+}
+
+pub fn md_cell_spans(text: str, header: bool) -> Vec<InfoSpan> {
+    // Cells are single logical lines. Expand tabs like the Go TTY renderer
+    // so they neither reach the terminal nor depend on the column position.
+    let clean = ask_clean(text).replace("\n", " ").replace("\t", "  ")
+    let inline = md_cell_inline(clean.trim())
+    let joined = md_cell_join(inline.view_of())
+    let linked = md_autolinks(joined.view_of())
+    let struck = md_cell_strike(linked.view_of())
+    let final_spans = md_cell_join(struck.view_of())
+    if !header { return final_spans }
+
+    let spans: Vec<InfoSpan> = []
+    for span in final_spans {
+        let role = if span.role == "prose" { "table_header" } else { span.role.clone() }
+        spans.push(InfoSpan { text: span.text.clone(), role: move role })
+    }
+    spans
+}
+
+// Layout and measurement must agree on exactly the same resolved inline
+// content. Ordinary cells keep their existing fast path.
+pub fn md_table_spans(table: MdTable, text: str, header: bool) -> Vec<InfoSpan> {
+    if table.rich.lookup(text) is .Some(spans) {
+        let result: Vec<InfoSpan> = []
+        for span in spans {
+            let role = if header && span.role == "prose" { "table_header" } else { span.role.clone() }
+            result.push(InfoSpan { text: span.text.clone(), role: move role })
+        }
+        return result
+    }
+    md_cell_spans(text, header)
+}
+
+pub fn md_table_wrap(table: MdTable, text: str, width: u64, header: bool, color: bool) -> Vec<str> {
+    info_lines(md_table_spans(table, text, header), width, "", "", color)
+}
+
+/// Wrap a cell without adding alignment padding or table borders.
+pub fn md_cell(text: str, width: u64, header: bool, color: bool) -> Vec<str> {
+    info_lines(md_cell_spans(text, header), width, "", "", color)
+}
+
+/// Measure a rendered cell or row fragment, not unparsed Markdown source.
+pub fn md_cell_width(text: str) -> u64 {
+    std.text.str_width(ui_paint_plain(text))
+}
+
+test "markdown cell wraps styled words without carrying terminal state" {
+    let rows = md_cell("**The Goonies**", 7, false, true)
+    assert rows.len() == 2
+    assert rows[0] == info_style("strong", "The", true)
+    assert rows[1] == info_style("strong", "Goonies", true)
+    assert md_cell_width(rows[0]) == 3
+    assert md_cell_width(rows[1]) == 7
+
+    let spans = md_cell_spans("A *B* `C`", true)
+    assert spans[0].role == "table_header"
+    assert spans[1].role == "em"
+    assert spans[2].role == "table_header"
+    assert spans[3].role == "code"
+    let header = md_cell("A *B*", 10, true, true)
+    assert header.len() == 1
+    assert header[0] == "${info_style("table_header", "A ", true)}${info_style("em", "B", true)}"
+}
+
+test "markdown cell measures visible graphemes across style boundaries" {
+    let rows = md_cell("a界e\u{0301}z", 3, false, false)
+    assert rows.len() == 2
+    assert rows[0] == "a界"
+    assert rows[1] == "e\u{0301}z"
+    assert md_cell_width(rows[0]) == 3
+    assert md_cell_width(rows[1]) == 2
+    assert md_cell_width("\x1b[1;38;2;1;2;3me\x1b[0m\u{0301}👩‍💻") == 3
+}
+
+test "markdown cell keeps one logical line and drops user terminal controls" {
+    let rows = md_cell("  a\t**b**\n\x1b[2Jc\x1b]52;c;ignored\x07  ", 20, false, false)
+    assert rows.len() == 1
+    assert rows[0] == "a  b c"
+    let blank = md_cell(" \t ", 0, true, true)
+    assert blank.len() == 1 && blank[0] == ""
+    let narrow = md_cell("abc", 0, false, false)
+    assert narrow.len() == 3 && narrow[0] == "a" && narrow[2] == "c"
+}
+
+
+test "markdown cell resolves shared emphasis closers and unmatched punctuation" {
+    let spans = md_cell_spans("**bold and *em*** *em and **bold***", false)
+    assert spans.len() == 5
+    assert spans[0].text == "bold and " && spans[0].role == "strong"
+    assert spans[1].text == "em" && spans[1].role == "em"
+    assert spans[3].text == "em and " && spans[3].role == "em"
+    assert spans[4].text == "bold" && spans[4].role == "strong"
+    let both = md_cell_spans("***both***", false)
+    assert both.len() == 1 && both[0].text == "both" && both[0].role == "strong"
+    let literal = md_cell("a_word_b * loose* \\*literal*", 80, false, false)
+    assert literal.len() == 1 && literal[0] == "a_word_b * loose* *literal*"
+}
+
+test "markdown cell strikes prose while keeping code and escaped tildes literal" {
+    let spans = md_cell_spans("~~old `~x~ www.example.org`~~ \\~literal~ www.example.org/a_b", true)
+    assert spans.len() == 4
+    assert spans[0].text == "old " && spans[0].role == "strike"
+    assert spans[1].text == "~x~ www.example.org" && spans[1].role == "code"
+    assert spans[2].text == " ~literal~ " && spans[2].role == "table_header"
+    assert spans[3].text == "http://www.example.org/a_b" && spans[3].role == "link"
+    let struck_link = md_cell_spans("~~www.example.org~~", false)
+    assert struck_link.len() == 1 && struck_link[0].text == "http://www.example.org"
+    let url = md_cell_spans("https://example.org/a/~x~b", false)
+    assert url.len() == 1 && url[0].text == "https://example.org/a/~x~b" && url[0].role == "link"
+}

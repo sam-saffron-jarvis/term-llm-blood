@@ -1,0 +1,95 @@
+namespace harness
+
+priv fn jobs_table(raw: str, all: bool, runs: str) -> Result<str,str> {
+    jobs_table_decode(raw, all, runs) catch { _ => .Err("invalid jobs or run summaries") }
+}
+
+priv fn jobs_table_decode(raw: str, all: bool, runs: str) -> Result<str,str> fails { std.json.Bad } {
+    let summaries = std.json.Cursor.new(runs)
+    let items = std.json.Cursor.new(raw)
+    if items.kind()? != .Array || summaries.kind()? != .Array {
+        return .Err("expected jobs and run summary arrays")
+    }
+
+    // The summaries endpoint returns newest-first. Active runs should not erase
+    // the last completed result, and older runs should not overwrite either one.
+    let active: Map<str,str> = Map.new()
+    let last: Map<str,str> = Map.new()
+    while (summaries.next_elem()?) is .Some(run) {
+        let id = jobs_value(run, "job_id")
+        let status = jobs_value(run, "status")
+        if id.is_empty() || status.is_empty() { continue }
+        if status == "queued" || status == "claimed" || status == "running" {
+            if active.lookup_str(id).is_none() { active.insert(id, status) }
+        } else if last.lookup_str(id).is_none() {
+            last.insert(id, status)
+        }
+    }
+
+    let rows: Vec<Vec<str>> = [["ID", "NAME", "ENABLED", "RUNNER", "TRIGGER", "STATUS", "LAST_RUN", "NEXT_RUN"]]
+    let hidden: u64 = 0
+    while (items.next_elem()?) is .Some(job) {
+        let id = jobs_value(job, "id")
+        let name = jobs_value(job, "name")
+        let runner = jobs_value(job, "runner_type")
+        let trigger = jobs_value(job, "trigger_type")
+        let terminal = last.lookup_str(id)
+        if !all && trigger == "manual" && runner == "llm" && terminal.is_some() {
+            hidden += 1
+            continue
+        }
+        let enabled = jobs_table_enabled(job)
+        let idle = if enabled { "-" } else { "disabled" }
+        let status = active.lookup_str(id) ?? idle
+        let next_run = jobs_value(job, "next_run_at")
+        rows.push([
+            jobs_table_cell(id), jobs_table_cell(name), if enabled { "true" } else { "false" },
+            jobs_table_cell(runner), jobs_table_cell(trigger), jobs_table_cell(status),
+            jobs_table_cell(terminal ?? "-"), jobs_table_cell(next_run),
+        ])
+    }
+
+    if rows.len() == 1 {
+        if hidden != 0 {
+            return .Ok("No active jobs. $hidden completed agent job(s) hidden — use --all to show.\n")
+        }
+        return .Ok("No jobs found.\n")
+    }
+    let widths: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for row in rows {
+        for i in 0..row.len() {
+            widths[i] = std.num.max(widths[i], std.text.str_width(row[i]))
+        }
+    }
+    let out = ""
+    for row in rows {
+        for i in 0..row.len() {
+            out.push(row[i])
+            if i + 1 < row.len() {
+                out.push(std.text.repeat(" ", widths[i] - std.text.str_width(row[i]) + 2))
+            }
+        }
+        out.push("\n")
+    }
+    if hidden != 0 { out.push("\n$hidden completed agent job(s) hidden. Use --all to show.\n") }
+    .Ok(out)
+}
+
+priv fn jobs_table_enabled(job: std.json.Cursor) -> bool {
+    let field = job.field("enabled") catch { _ => return false }
+    field.as_bool() catch { _ => false }
+}
+
+priv fn jobs_table_cell(value: str) -> str {
+    let cell = jobs_cell(value)
+    if cell.is_empty() { "-" } else { cell }
+}
+
+test "jobs table keeps the newest active and terminal statuses separate" {
+    let jobs = r#"[{"id":"job_a","name":"Nightly\njob","enabled":true,"runner_type":"command","trigger_type":"cron"}]"#
+    let runs = r#"[{"job_id":"other","status":"cancelled"},{"job_id":"job_a","status":"running"},{"job_id":"job_a","status":"failed"},{"job_id":"job_a","status":"succeeded"}]"#
+    let .Ok(out) = jobs_table(jobs, false, runs) else { assert false; return }
+    assert out.contains("job_a") && out.contains("Nightly job") && out.contains("command") && out.contains("cron")
+    assert out.contains("true") && out.contains("running") && out.contains("failed")
+    assert !out.contains("succeeded") && !out.contains("cancelled")
+}

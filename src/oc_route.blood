@@ -1,0 +1,110 @@
+namespace harness
+
+/// Select the canonical OpenCode Go HTTP mount from proxy v2 discovery.
+priv fn oc_route(doc: str) -> Result<str,str> {
+    if doc.len() > 1048576 { return .Err("proxy discovery response is too large") }
+    let mount = oc_route_decode(doc) catch {
+        std.json.Bad { .. } => return .Err("malformed proxy discovery response"),
+        ImgRouteInvalid { message } => return .Err(message),
+    }
+    .Ok(mount)
+}
+
+priv fn oc_route_decode(doc: str) -> str fails { std.json.Bad, ImgRouteInvalid } {
+    let docs = std.json.Cursor.new(doc)
+    let .Some(root) = docs.next_doc()? else {
+        fail ImgRouteInvalid { message: "empty proxy discovery response" }
+    }
+    if !docs.at_end() || root.kind()? != .Object {
+        fail ImgRouteInvalid { message: "expected one proxy discovery object" }
+    }
+    let providers = img_route_field(root, "providers")?
+    if providers.kind()? != .Array {
+        fail ImgRouteInvalid { message: "expected a proxy discovery providers array" }
+    }
+
+    let seen = false
+    let selected = ""
+    let prefixes: Vec<str> = []
+    while (providers.next_elem()?) is .Some(provider) {
+        if img_route_field(provider, "id")?.as_str()? != "opencode-go" {
+            // Other providers cannot select the mount. Only inspect their
+            // advertised prefixes, so malformed unrelated metadata is inert.
+            let fields = provider.clone()
+            while (fields.next_field()?) is .Some(field) {
+                if !field.key_eq("routes") || field.value.kind()? != .Array { continue }
+                let routes = field.value
+                while (routes.next_elem()?) is .Some(route) {
+                    if route.kind()? != .Object { continue }
+                    let entries = route.clone()
+                    while (entries.next_field()?) is .Some(entry) {
+                        if entry.key_eq("local_prefix") && entry.value.kind()? == .Str {
+                            prefixes.push(entry.value.as_str()?)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if seen || img_route_field(provider, "family")?.as_str()? != "inference" {
+            fail ImgRouteInvalid { message: "invalid or duplicate OpenCode Go discovery provider" }
+        }
+        seen = true
+        let routes = img_route_field(provider, "routes")?
+        if routes.kind()? != .Array {
+            fail ImgRouteInvalid { message: "expected an OpenCode Go discovery routes array" }
+        }
+        while (routes.next_elem()?) is .Some(route) {
+            let prefix = img_route_field(route, "local_prefix")?.as_str()?
+            // The Go catalog's profile identifies the protocol; route names
+            // can be customized. Go spells the flag "websocket".
+            if img_route_field(route, "profile")?.as_str()? == "opencode-go" {
+                if !selected.is_empty() {
+                    fail ImgRouteInvalid { message: "multiple OpenCode Go primary proxy routes" }
+                }
+                if img_route_field(route, "name")?.as_str()?.is_empty() ||
+                    img_route_field(route, "websocket")?.as_bool()? || !img_route_safe(prefix) {
+                    fail ImgRouteInvalid { message: "invalid OpenCode Go primary proxy route" }
+                }
+                selected = prefix.clone()
+            }
+            prefixes.push(prefix)
+        }
+    }
+    if selected.is_empty() {
+        fail ImgRouteInvalid { message: "proxy discovery has no OpenCode Go primary route" }
+    }
+
+    // Go rejects overlapping mounts as well as exact duplicates.
+    let matches: u64 = 0
+    for prefix in prefixes {
+        if prefix == selected {
+            matches += 1
+        } else if !prefix.is_empty() && (prefix.starts_with(selected) || selected.starts_with(prefix)) {
+            fail ImgRouteInvalid { message: "overlapping OpenCode Go proxy route prefix" }
+        }
+    }
+    if matches != 1 {
+        fail ImgRouteInvalid { message: "duplicate OpenCode Go proxy route prefix" }
+    }
+    selected[0..selected.len() - 1].clone()
+}
+
+priv fn oc_route_fixture() -> str {
+    "{\"revision\":11,\"providers\":[{\"id\":\"other\",\"routes\":[{\"local_prefix\":\"/other/\",\"profile\":\"opencode-go\"}]},{\"id\":\"opencode-go\",\"family\":\"inference\",\"routes\":[{\"name\":\"custom\",\"profile\":\"opencode-go\",\"local_prefix\":\"/fixture/oc/\",\"websocket\":false}]}]}"
+}
+
+test "OpenCode Go discovery selects the explicit primary HTTP profile" {
+    assert oc_route(oc_route_fixture()) == .Ok("/fixture/oc")
+}
+
+test "OpenCode Go discovery rejects unsafe or ambiguous primary mounts" {
+    let doc = oc_route_fixture()
+    assert oc_route(doc.replace("/other/", "/fixture/oc/")).is_err()
+    assert oc_route(doc.replace("/other/", "/fixture/")).is_err()
+    assert oc_route(doc.replace("/fixture/oc/", "/fixture/../oc/")).is_err()
+    assert oc_route(doc.replace("\"websocket\":false", "\"websocket\":true")).is_err()
+    assert oc_route(doc.replace("\"websocket\":false", "\"websocket\":true,\"websocke\\u0074\":false")).is_err()
+    assert oc_route(doc.replace("\"local_prefix\":\"/fixture/oc/\"", "\"local_prefix\":\"/other/\",\"local_prefix\":\"/fixture/oc/\"")).is_err()
+    assert oc_route(doc.replace("\"name\":\"custom\"", "\"name\":\"other\",\"profile\":\"opencode-go\",\"local_prefix\":\"/second/\",\"websocket\":false},{\"name\":\"custom\"")).is_err()
+}

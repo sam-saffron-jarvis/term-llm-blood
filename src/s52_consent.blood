@@ -1,0 +1,74 @@
+namespace harness
+
+priv fn s52_swarm_frame(preview: str, size: std.sys.Winsize, color: bool) -> str {
+    let scope = "One team on this chat's pinned ChatGPT model.\n"
+    scope.push("Assignments go to the selected provider. Workers can share data on their temporary board.\n")
+    scope.push("Only board_read and board_post; no workspace, memory, or code tools.")
+    mcp_confirm("swarm_run", preview, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), color, scope)
+}
+
+// This decision applies only to the validated call in the current dispatch.
+// No approval mode, native MCP grant, or queued input authorizes a team.
+priv fn s52_swarm_consent(watcher: std.sys.SignalWatcher, mut s: ChatState, args: str) -> Result<bool,str>
+needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
+    let preview = match mcp_native("preview", args) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(false),
+    }
+    loop {
+        let size = ui_size()
+        let frame = s52_swarm_frame(preview, size, s.color)
+        if frame.is_empty() || McpNative.prompt() == 0 { return .Ok(false) }
+        let _ = info_draw(frame, "")?
+        s.previous = ""
+        let ready = ui_await_input(watcher, size) catch {
+            std.sys.IoError { .. } => return .Err("Approval input failed"),
+        }
+        if ready.is_none() { return .Err("exit") }
+        if ready is .Some(false) { continue }
+        let key = chat_key()?
+        if key == "<eof>" { return .Err("exit") }
+        if key == "<ctrl-c>" { return .Err("interrupted") }
+        if key != "y" && key != "Y" { return .Ok(false) }
+        let current = ui_size()
+        if current.cols != size.cols || current.rows != size.rows { continue }
+        let pending = std.sys.Signals.try_recv(watcher) catch {
+            std.sys.IoError { .. } => return .Err("exit"),
+        }
+        if pending.is_some() { return .Err("exit") }
+        let _ = chat_draw(mut s)?
+        return .Ok(true)
+    }
+}
+
+test "S52 disclosure includes the whole opted-in tool set and exact caps" {
+    let family = s52_profile_spawn_names()
+    let names = "read_file,glob,grep,edit_file,write_file,shell,memory_recall,memory_inspect,$family"
+    let size = std.sys.Winsize { cols: 80, rows: 24, x_pixels: 0, y_pixels: 0 }
+    let frame = t52_consent_frame(names, size, 6, 8)
+    assert frame.starts_with("Enable these tools for this chat session only?")
+    assert frame.ends_with("y/N (Enter or Esc declines)")
+    for name in family.split(",") { assert frame.contains(name) }
+    for text in ["up to 6 active, no tools", "swarm_run (2-8 workers, shared board only)", "memory_inspect", "Shell is not sandboxed."] {
+        assert frame.contains(text)
+    }
+    assert t52_consent_summary(names, 6, 0).is_empty()
+    assert t52_consent_summary(names, 33, 8).is_empty()
+    assert t52_consent_summary(names, 6, 9).is_empty()
+    assert t52_consent_summary("memory_recall,spawn_agent", 6, 8).is_empty()
+    assert t52_consent_summary("memory_recall,$family,spawn_agent", 6, 8).is_empty()
+    assert t52_consent_summary("memory_recall,$family,swarm_run", 6, 8).is_empty()
+    assert t52_consent_frame(names, std.sys.Winsize { cols: 80, rows: 4, x_pixels: 0, y_pixels: 0 }, 6, 8).is_empty()
+}
+
+test "S52 approval shows exact assignments with a separate trusted scope" {
+    let size = std.sys.Winsize { cols: 100, rows: 24, x_pixels: 0, y_pixels: 0 }
+    let args = "{\"agents\":[{\"agent\":\"developer\",\"prompt\":\"a  b\"}]}"
+    let frame = s52_swarm_frame(args, size, false)
+    assert frame.starts_with("Allow swarm_run?\nArguments:\n| $args\nScope:\n> One team")
+    assert frame.contains("Only board_read and board_post; no workspace, memory, or code tools.")
+    assert frame.ends_with("y/n (Esc denies)")
+    assert s52_swarm_frame("{}\x1b[2J", size, false).is_empty()
+    assert s52_swarm_frame(args, std.sys.Winsize { cols: 100, rows: 4, x_pixels: 0, y_pixels: 0 }, false).is_empty()
+}
