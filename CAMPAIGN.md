@@ -6,8 +6,8 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | --- | --- | --- |
 | S52 · starting point | After opt-in, launch a single tool-less worker and a board-only team from native chat | Previously verified on 0.0.25 |
 | B0 · toolchain | Rebuild on Blood 0.0.28, preserve the inherited test suite | Verified |
-| B1 · readers | A child and a team can find and read real files under an approved root, without write access | In progress |
-| B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | Queued |
+| B1 · readers | A child and a team can find and read real files under an approved root, without write access | [Verified](B1.md) |
+| B2 · builders | Isolated workers can edit and test with approval, returning verified patches without changing the parent tree | In progress |
 | B3 · orchestration | Route individual members, steer a running job, receive completion asynchronously and recover interrupted work | Queued |
 | B4 · agent compatibility | Run ordinary profiles, skills, custom tools, memory writes, session search and Code Mode including swarm.run | Queued |
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | Queued |
@@ -29,3 +29,11 @@ The Linux x86-64 SDK archive for 0.0.28 matched the release SHA-256 `6722f48ec04
 The optimized build passed 1,244 native tests, 961 executable scripts and the configuration, exec, ask and historical Go controls. One preceding run timed out at `/quit` in `test_n04_chat_skill.py`. The same executable passed that script three times in isolation and passed the full rerun. No test was changed. The cause of that intermittent timeout is not established.
 
 A clean GitHub clone without the two Go helpers also passed the native suite and S52 PTY journey. Fetching dependencies before the frozen check populated the empty cache without modifying the lockfile. The extracted package and installed CLI passed both S52 scripts. Rollback to S52 was exercised, including a real automatic rollback when the smoke harness set an incorrect launcher home.
+
+## B1 · approved workspace readers
+
+Single workers and concurrent team members can read an approved existing project subdirectory in interactive chat. [Examples and restrictions](B1.md). The parent and worker must both allow each tool. Dropped cancellation signals, incomplete searches over large files and worker refusals accompanying tool calls are covered by regression tests.
+
+The [paired PTY test](tests/b1_parity.py) asks the built-in developer to read a fresh random value from `repo/beacon.txt`, with a decoy in the parent directory. The Go reference (v0.9.170) and B1 both returned the value in a completed child receipt and displayed the answer (four Responses requests). B0 rejected the same `cwd` before launching the worker (two requests). The test uses a local provider. The provider selector is the same; Go sends it literally and Blood splits off effort. Approval UI and supported tool sets differ. This proves relative workspace reads, not equivalent confinement or full team parity.
+
+Run `python3 -B tests/b1_parity.py /absolute/path/to/binary MODE` with `go`, `b0` or `b1` for the corresponding expected outcome. `tests/test_b1_journey.py` separately checks continuation and concurrent team reads with the board. Final checks: 1,253 native tests, 964 CLI scripts, Go controls and independent re-review passed.

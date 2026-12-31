@@ -13,11 +13,23 @@ priv struct S52Assignment {
 // Chat-only definition. Do not add it to the native local tool catalog or
 // reuse the CLI manifest schema (which permits tools and model overrides).
 pub fn s52_roster_schema(cap: u64) -> str {
+    b1_roster_schema(cap, false)
+}
+
+pub fn b1_roster_schema(cap: u64, workspace: bool) -> str {
     let limit = std.num.min(cap, S52_ROSTER_MAX)
     if limit < 2 { return "[]" }
-    let prefix = r#"[{"type":"function","function":{"name":"swarm_run","description":"Run named agents concurrently on the current ChatGPT model with a shared board. Each launch requires terminal approval. Workers have only board_read and board_post.","parameters":{"type":"object","additionalProperties":false,"required":["agents"],"properties":{"agents":{"type":"array","minItems":2,"maxItems": "#
-    let suffix = r#", "items":{"type":"object","additionalProperties":false,"required":["agent","prompt"],"properties":{"agent":{"type":"string","minLength":1,"maxLength":255},"prompt":{"type":"string","minLength":1,"maxLength":65536}}}}}}}}]"#
-    "$prefix$limit$suffix"
+    let scope = if workspace {
+        "Without cwd, workers have only board_read and board_post. With cwd, the whole roster also requests profile-approved read-only tools in that existing project subdirectory."
+    } else { "Workers have only board_read and board_post." }
+    let description = std.json.encode("Run named agents concurrently on the current ChatGPT model with a shared board. Each launch requires terminal approval. $scope")
+    let prefix = r#"[{"type":"function","function":{"name":"swarm_run","description":"#
+    let parameters = r#","parameters":{"type":"object","additionalProperties":false,"required":["agents"],"properties":{"agents":{"type":"array","minItems":2,"maxItems": "#
+    let assignments = r#", "items":{"type":"object","additionalProperties":false,"required":["agent","prompt"],"properties":{"agent":{"type":"string","minLength":1,"maxLength":255},"prompt":{"type":"string","minLength":1,"maxLength":65536}}}}"#
+    let cwd = if workspace {
+        r#", "cwd":{"type":"string","minLength":1,"description":"Existing relative project subdirectory shared by all workers. Omit for board-only workers. The workspace root itself (.) is not allowed."}"#
+    } else { "" }
+    "$prefix$description$parameters$limit$assignments$cwd}}}}]"
 }
 
 priv fn s52_roster_assignment(fields: std.json.Cursor) -> Result<S52Assignment,str> fails { std.json.Bad, std.Malformed } {
@@ -49,16 +61,34 @@ priv fn s52_roster_assignment(fields: std.json.Cursor) -> Result<S52Assignment,s
     .Ok(S52Assignment { agent: name, prompt: text })
 }
 
-priv fn s52_roster_decode(raw: str, limit: u64) -> Result<Vec<S52Assignment>,str> fails { std.json.Bad, std.Malformed } {
+priv struct B1RosterRequest {
+    rows: Vec<S52Assignment>,
+    cwd: str,
+}
+
+priv fn b1_roster_decode(raw: str, limit: u64, workspace: bool) -> Result<B1RosterRequest,str> fails { std.json.Bad, std.Malformed } {
     let docs = std.json.Cursor.new(raw)
     let .Some(root) = docs.next_doc()? else { return .Err(S52_ROSTER_SHAPE) }
     if !docs.at_end() || root.kind()? != .Object { return .Err(S52_ROSTER_SHAPE) }
-    let .Some(field) = root.next_field()? else { return .Err(S52_ROSTER_SHAPE) }
-    if field.key_str()? != "agents" { return .Err(S52_ROSTER_SHAPE) }
-    let items = field.value
-    if items.kind()? != .Array || (root.next_field()?).is_some() {
-        return .Err(S52_ROSTER_SHAPE)
+    let agents: Option<std.json.Cursor> = .None
+    let cwd: Option<str> = .None
+    while (root.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "agents" => {
+                if agents.is_some() || field.value.kind()? != .Array { return .Err(S52_ROSTER_SHAPE) }
+                agents = .Some(field.value.clone())
+            },
+            "cwd" => {
+                if !workspace { return .Err(S52_ROSTER_SHAPE) }
+                if cwd.is_some() { return .Err("swarm_run accepts only one top-level cwd") }
+                let path = field.value.as_str()?
+                if !b1_roster_cwd(path) { return .Err("swarm_run cwd must be a relative project subdirectory") }
+                cwd = .Some(move path)
+            },
+            _ => return .Err(S52_ROSTER_SHAPE),
+        }
     }
+    let .Some(items) = agents else { return .Err(S52_ROSTER_SHAPE) }
     let rows: Vec<S52Assignment> = []
     let count_error = "swarm_run requires between 2 and $limit agents"
     while (items.next_elem()?) is .Some(item) {
@@ -67,14 +97,19 @@ priv fn s52_roster_decode(raw: str, limit: u64) -> Result<Vec<S52Assignment>,str
         rows.push(move row)
     }
     if rows.len() < 2 { return .Err(count_error) }
-    .Ok(rows)
+    .Ok(B1RosterRequest { rows: move rows, cwd: cwd ?? "" })
 }
 
-priv fn s52_roster_parse(raw: str, cap: u64) -> Result<Vec<S52Assignment>,str> {
+priv fn b1_roster_parse(raw: str, cap: u64, workspace: bool) -> Result<B1RosterRequest,str> {
     let limit = std.num.min(cap, S52_ROSTER_MAX)
     if limit < 2 { return .Err("swarm_run is unavailable with this profile limit") }
     if raw.len() > V03_BODY_LIMIT { return .Err("swarm_run arguments exceed 1 MiB") }
-    s52_roster_decode(raw, limit) catch { _ => .Err(S52_ROSTER_SHAPE) }
+    b1_roster_decode(raw, limit, workspace) catch { _ => .Err(S52_ROSTER_SHAPE) }
+}
+
+priv fn s52_roster_parse(raw: str, cap: u64) -> Result<Vec<S52Assignment>,str> {
+    let request = b1_roster_parse(raw, cap, false)?
+    .Ok(move request.rows)
 }
 
 // Validate the whole request before resolving any profiles, and resolve them
@@ -82,9 +117,16 @@ priv fn s52_roster_parse(raw: str, cap: u64) -> Result<Vec<S52Assignment>,str> {
 pub fn s52_roster_ready(cfg: CliConfig, model: str, raw: str, cap: u64) -> Result<Vec<SwarmReady>,str>
 needs { ProfileNative, std.sys.Env } {
     let rows = s52_roster_parse(raw, cap)?
+    let roster = b1_roster_profiles(cfg, model, rows.view_of(), "", "")?
+    .Ok(move roster.members)
+}
+
+priv fn b1_roster_profiles(cfg: CliConfig, model: str, rows: [S52Assignment], cwd: str, parent_readers: str) -> Result<B1Roster,str>
+needs { ProfileNative, std.sys.Env } {
     let ready: Vec<SwarmReady> = []
+    let readers: Vec<str> = []
     let profiles: Map<str,AgentProfile> = Map.new()
-    for row in rows.view_of() {
+    for row in rows {
         let n = ready.len() + 1
         let id = "w0$n"
         if !profiles.contains_str(row.agent) {
@@ -95,13 +137,18 @@ needs { ProfileNative, std.sys.Env } {
             profiles.insert(row.agent.clone(), move profile)
         }
         let .Some(profile) = profiles.lookup(row.agent) else { return .Err("cannot resolve swarm_run profile") }
+        if !cwd.is_empty() {
+            let names = b1_profile_readers(profile, parent_readers)
+            if names.is_empty() { return .Err("swarm_run preflight $id: no effective workspace read tools") }
+            readers.push(move names)
+        }
         let max_turns = std.num.min(S52_ROSTER_TURNS, effective_max_turns(profile.max_turns))
         ready.push(SwarmReady {
             id: move id, agent: row.agent.clone(), model: model.clone(),
             system: profile.system.clone(), prompt: row.prompt.clone(), max_turns: max_turns,
         })
     }
-    .Ok(ready)
+    .Ok(B1Roster { members: move ready, readers: move readers, cwd: cwd.clone() })
 }
 
 priv const S52_TEST_PAIR: str = r#"{"agents":[{"agent":"developer","prompt":" First "},{"prompt":"Second\nline","agent":"developer"}]}"#

@@ -19,6 +19,7 @@
 #define CHILD_ROOT "TERM_LLM_CHILD_ROOT"
 #define CHILD_BASE "TERM_LLM_CHILD_BASE"
 #define CHILD_PROXY "TERM_LLM_CHILD_PROXY"
+#define CHILD_READERS "TERM_LLM_CHILD_READERS"
 enum { CHILD_READY_FD = 3, CHILD_ROOT_FD, CHILD_PROGRESS_FD, CHILD_FIRST_TEMP_FD };
 
 static bool child_root_fd(int fd)
@@ -28,17 +29,55 @@ static bool child_root_fd(int fd)
     return flags >= 0 && (flags & O_PATH) && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+// The CSV is a native capability representation, not a user-supplied tool list.
+static const char *const reader_csv[] = {
+    "", "read_file", "glob", "read_file,glob", "grep", "read_file,grep", "glob,grep", "read_file,glob,grep"
+};
+
+unsigned lt_workspace_readers(const char *csv)
+{
+    for (unsigned i = 1; csv && i < sizeof reader_csv / sizeof *reader_csv; ++i)
+        if (!strcmp(csv, reader_csv[i])) return i;
+    return 0;
+}
+
+unsigned lt_workspace_reader(const char *name)
+{
+    unsigned bit = lt_workspace_readers(name);
+    return bit && (bit & (bit - 1)) == 0 ? bit : 0;
+}
+
+const char *lt_workspace_csv(unsigned readers)
+{
+    return readers < sizeof reader_csv / sizeof *reader_csv ? reader_csv[readers] : NULL;
+}
+
+const char *lt_child_tools(void)
+{
+    const char *csv = getenv(CHILD_READERS);
+    return lt_workspace_readers(csv) ? csv : NULL;
+}
+
+bool lt_child_workspace_valid(void)
+{
+    const char *root = getenv(CHILD_ROOT);
+    return root && lt_child_root_valid(CHILD_ROOT_FD, root);
+}
+
 int lt_child_mode(void)
 {
     const char *mode = getenv(CHILD_MARKER);
     const char *root = getenv(CHILD_ROOT);
     const char *base = getenv(CHILD_BASE), *proxy = getenv(CHILD_PROXY);
-    if (!mode) return root || base || proxy ? -1 : 0;
+    const char *readers = getenv(CHILD_READERS);
+    if (!mode) return root || base || proxy || readers ? -1 : 0;
     if (!base || !*base || !proxy || (!!*proxy != !strncmp(base, "chatgpt:/", 9))) return -1;
     bool read_scope = strcmp(mode, "read") == 0;
     bool delegated = strcmp(mode, "delegated") == 0;
-    if (delegated && !*proxy) return -1;
-    if (read_scope) {
+    bool workspace = strcmp(mode, "workspace") == 0;
+    if ((delegated || workspace) && !*proxy) return -1;
+    if (workspace ? !lt_child_tools() : readers != NULL) return -1;
+    if (read_scope || workspace) {
         if (!root || root[0] != '/' || !root[1] || !child_root_fd(CHILD_ROOT_FD)) return -1;
     } else if ((!delegated && strcmp(mode, "none") != 0) || root) {
         return -1;
@@ -47,7 +86,7 @@ int lt_child_mode(void)
     int flags = fcntl(CHILD_PROGRESS_FD, F_GETFL);
     if (flags < 0 || (flags & (O_ACCMODE | O_NONBLOCK | O_PATH)) != (O_WRONLY | O_NONBLOCK) ||
         fstat(CHILD_PROGRESS_FD, &st) < 0 || !S_ISFIFO(st.st_mode)) return -1;
-    return read_scope ? 2 : delegated ? 3 : 1;
+    return workspace ? 4 : read_scope ? 2 : delegated ? 3 : 1;
 }
 
 // Ollama has no native proxy session; compare its actual normalized base.
@@ -82,7 +121,8 @@ bool lt_child_ready(bool readable)
 void lt_child_progress(char event)
 {
     int saved = errno;
-    if ((event == 'R' || event == 'E') && lt_child_mode() == 2) {
+    int mode = lt_child_mode();
+    if ((event == 'R' || event == 'E') && (mode == 2 || mode == 4)) {
         // A reset can retire the reader. A best-effort counter must not kill ask.
         sigset_t pipe, old, pending;
         sigemptyset(&pipe);
@@ -121,24 +161,26 @@ static int child_pipe(int fds[2], int flags)
 
 /* Allocate the vector before fork; inherit configuration and the same route's
  * credentials, but never carry an old private child context forward. */
-static char **child_env(char *mode, char *root, char *base, char *proxy)
+static char **child_env(char *mode, char *root, char *base, char *proxy, char *readers)
 {
     size_t count = 0;
     while (environ[count]) count++;
-    char **env = calloc(count + 5, sizeof(*env));
+    char **env = calloc(count + 6, sizeof(*env));
     if (!env) return NULL;
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
         if (strncmp(environ[i], CHILD_MARKER "=", sizeof(CHILD_MARKER)) != 0 &&
             strncmp(environ[i], CHILD_ROOT "=", sizeof(CHILD_ROOT)) != 0 &&
             strncmp(environ[i], CHILD_BASE "=", sizeof(CHILD_BASE)) != 0 &&
-            strncmp(environ[i], CHILD_PROXY "=", sizeof(CHILD_PROXY)) != 0)
+            strncmp(environ[i], CHILD_PROXY "=", sizeof(CHILD_PROXY)) != 0 &&
+            strncmp(environ[i], CHILD_READERS "=", sizeof(CHILD_READERS)) != 0)
             env[n++] = environ[i];
     }
     if (mode) env[n++] = mode;
     if (root) env[n++] = root;
     if (base) env[n++] = base;
     if (proxy) env[n++] = proxy;
+    if (readers) env[n++] = readers;
     env[n] = NULL;
     return env;
 }
@@ -177,7 +219,8 @@ static bool child_started(int fd, char *event)
 }
 
 static pid_t child_launch(const char *prompt, const char *system, const char *name,
-                          const char *cwd, int rootfd, bool delegated, int *outfd, int *progressfd,
+                          const char *cwd, int rootfd, bool delegated, unsigned workspace,
+                          int *outfd, int *progressfd,
                           bool *readable, const char **err)
 {
     /* ask accepts a redirected regular file without a positional operand. */
@@ -201,8 +244,9 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
     }
     bool ordinary = progressfd != NULL;
     bool read_scope = ordinary && rootfd >= 0;
-    if (delegated && (!ordinary || read_scope || strncmp(lt_provider, "chatgpt:", 8) ||
-        !lt_provider[8] || !lt_base || strncmp(lt_base, "chatgpt:/", 9) || !lt_proxy || !*lt_proxy)) {
+    if ((workspace && (!delegated || !read_scope || !lt_workspace_csv(workspace))) ||
+        (delegated && (!ordinary || (read_scope && !workspace) || strncmp(lt_provider, "chatgpt:", 8) ||
+                       !lt_provider[8] || !lt_base || strncmp(lt_base, "chatgpt:/", 9) || !lt_proxy || !*lt_proxy))) {
         *err = "invalid delegated child launch";
         return -1;
     }
@@ -220,7 +264,8 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
         *err = "invalid agent name";
         return -1;
     }
-    if (read_scope && (!cwd || cwd[0] != '/' || !cwd[1] || !child_root_fd(rootfd))) {
+    if (read_scope && (!cwd || cwd[0] != '/' || !cwd[1] || !child_root_fd(rootfd) ||
+                       (workspace && !lt_child_root_valid(rootfd, cwd)))) {
         *err = "invalid pinned child working directory";
         return -1;
     }
@@ -231,7 +276,7 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
     }
 
     *err = ordinary ? "local child startup validation failed" : "cannot start child ask";
-    char *agent_arg = NULL, *root_env = NULL, *base_env = NULL, *proxy_env = NULL, **env = NULL;
+    char *agent_arg = NULL, *root_env = NULL, *base_env = NULL, *proxy_env = NULL, *readers_env = NULL, **env = NULL;
     int input = -1, nullfd = -1, pinned = -1;
     int out[2] = {-1, -1}, ready[2] = {-1, -1}, progress[2] = {-1, -1};
     pid_t result = -1;
@@ -240,9 +285,10 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
         !(base_env = child_value(CHILD_BASE "=", lt_base)) ||
         !(proxy_env = child_value(CHILD_PROXY "=", lt_proxy)))) goto done;
     if (read_scope && !(root_env = child_value(CHILD_ROOT "=", cwd))) goto done;
-    env = child_env(ordinary ? (read_scope ? CHILD_MARKER "=read" :
+    if (workspace && !(readers_env = child_value(CHILD_READERS "=", lt_workspace_csv(workspace)))) goto done;
+    env = child_env(ordinary ? (workspace ? CHILD_MARKER "=workspace" : read_scope ? CHILD_MARKER "=read" :
                                delegated ? CHILD_MARKER "=delegated" : CHILD_MARKER "=none") : NULL,
-                    root_env, base_env, proxy_env);
+                    root_env, base_env, proxy_env, readers_env);
     if (!env) goto done;
 
     char *argv[13];
@@ -261,7 +307,7 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
     argv[argc++] = (char *)lt_provider;
     if (ordinary) {
         argv[argc++] = agent_arg;
-        argv[argc++] = read_scope ? "--tools=read_file" : "--tools=none";
+        argv[argc++] = read_scope && !workspace ? "--tools=read_file" : "--tools=none";
     } else {
         argv[argc++] = "-m";
         argv[argc++] = (char *)system;
@@ -325,7 +371,7 @@ child_fail:
     char byte;
     bool started;
     if (ordinary) {
-        started = child_started(ready[0], &byte) && (byte == 'N' || read_scope);
+        started = child_started(ready[0], &byte) && (workspace ? byte == 'R' : byte == 'N' || read_scope);
         if (started) *readable = byte == 'R';
     } else {
         ssize_t n;
@@ -356,6 +402,7 @@ done:
         if (progress[i] >= 0) close(progress[i]);
     }
     free(env);
+    free(readers_env);
     free(proxy_env);
     free(base_env);
     free(root_env);
@@ -366,11 +413,11 @@ done:
 
 pid_t lt_child(const char *prompt, const char *system, const char *cwd, int *outfd, const char **err)
 {
-    return child_launch(prompt, system, NULL, cwd, -1, false, outfd, NULL, NULL, err);
+    return child_launch(prompt, system, NULL, cwd, -1, false, 0, outfd, NULL, NULL, err);
 }
 
-pid_t lt_child_agent(const char *prompt, const char *name, const char *cwd, int rootfd, bool delegated,
+pid_t lt_child_agent(const char *prompt, const char *name, const char *cwd, int rootfd, bool delegated, unsigned workspace,
                      int *outfd, int *progressfd, bool *readable, const char **err)
 {
-    return child_launch(prompt, NULL, name, cwd, rootfd, delegated, outfd, progressfd, readable, err);
+    return child_launch(prompt, NULL, name, cwd, rootfd, delegated, workspace, outfd, progressfd, readable, err);
 }

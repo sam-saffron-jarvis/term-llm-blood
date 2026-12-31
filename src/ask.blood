@@ -3,7 +3,7 @@ namespace harness
 // Session scanning already removed --no-session. Accept only the ordinary
 // native child's internal argv; its question is on stdin, not in arguments.
 priv fn ask_child_args(args: [str], mode: str) -> bool {
-    if mode != "read" && mode != "none" && mode != "delegated" { return false }
+    if mode != "read" && mode != "none" && mode != "delegated" && mode != "workspace" { return false }
     if args.len() != 7 || args[0] != "--text" || args[1] != "--no-spinner" ||
         args[2] != "--timeout=120s" || args[3] != "-p" || !args[5].starts_with("--agent=") ||
         args[5].len() == "--agent=".len() { return false }
@@ -12,7 +12,7 @@ priv fn ask_child_args(args: [str], mode: str) -> bool {
     if colon + 1 >= route.len() || (route[0..colon] != "ollama" && route[0..colon] != "chatgpt") {
         return false
     }
-    if mode == "delegated" && route[0..colon] != "chatgpt" { return false }
+    if (mode == "delegated" || mode == "workspace") && route[0..colon] != "chatgpt" { return false }
     let tools = if mode == "read" { "--tools=read_file" } else { "--tools=none" }
     args[6] == tools
 }
@@ -69,7 +69,20 @@ needs { ConfigYaml, AskStdinNative, ImageNative, McpNative, CodeNative, MdParser
         // the verbatim model when public CLI parsing trimmed the selector.
         let native_model = args[4][parsed.provider.len() + 1..].clone()
         let model = if parsed.model == native_model { parsed.model } else { native_model }
-        let profile = if mode == "delegated" {
+        let profile = if mode == "workspace" {
+            if !gpt_selected(cfg, args[4]) { return cli_error("invalid workspace child transport") }
+            let approved = match local_native("child_tools", "{}") {
+                .Ok(value) => value,
+                .Err(message) => return cli_error(message),
+            }
+            match b1_child_profile(cfg, flags.agent, model, approved) {
+                .Ok(value) => {
+                    if value.workspace_readers != approved { return cli_error("workspace child tool ceiling changed") }
+                    move value
+                },
+                .Err(message) => return cli_error(message),
+            }
+        } else if mode == "delegated" {
             if !gpt_selected(cfg, args[4]) { return cli_error("invalid delegated child transport") }
             match s52_worker_profile(cfg, flags.agent, model) {
                 .Ok(value) => {
@@ -89,7 +102,14 @@ needs { ConfigYaml, AskStdinNative, ImageNative, McpNative, CodeNative, MdParser
         // --tools=read_file normally selects a standalone fast path. A child
         // must instead use the scoped native host for every read.
         flags.allow_read = false
-        flags.local_names = if mode == "read" && profile.read { "read_file" } else { "" }
+        if mode == "workspace" {
+            flags.local_names = profile.workspace_readers.clone()
+            agent_system.push("\n\n## Approved read-only workspace\nUse only these offered tools: ${flags.local_names}. Resolve paths relative to the approved workspace. Do not modify files, run commands, or delegate.")
+        } else if mode == "read" && profile.read {
+            flags.local_names = "read_file"
+        } else {
+            flags.local_names = ""
+        }
     } else if !flags.agent.is_empty() {
         let parsed = match v12_parse_ask_cli(flags.args, true) {
             .Ok(value) => value,
@@ -265,7 +285,9 @@ needs { ConfigYaml, AskStdinNative, ImageNative, McpNative, CodeNative, MdParser
         .Ok(value) => value,
         .Err(message) => return cli_error(message),
     }
-    if mode == "delegated" && route != "chatgpt:$model" { return cli_error("delegated child model changed") }
+    if (mode == "delegated" || mode == "workspace") && route != "chatgpt:$model" {
+        return cli_error("delegated child model changed")
+    }
     let delegated = gpt_selected(effective, route)
     let provider = pv_name(effective, route)
     let base = if child {
@@ -335,7 +357,7 @@ needs { ConfigYaml, AskStdinNative, ImageNative, McpNative, CodeNative, MdParser
     // setup must all succeed before publishing a new generation.
     if child && local_native("child_ready", "{}") is .Err(message) { return cli_error(message) }
     v03_live_run(watcher, base, model, ask.user_prompt, turns, "",
-        system, ask.max_output_tokens, flags.allow_read, flags.trace, true, flags, timeout, session, inputs.images.view_of())
+        system, ask.max_output_tokens, flags.allow_read, flags.trace, true, flags, timeout, session, inputs.images.view_of(), mode == "workspace")
 }
 
 priv fn ask_setup_check(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
@@ -365,6 +387,16 @@ test "marked ask accepts only the native stdin launch and matching tool ceiling"
     }
     assert !ask_child_args(["--text", "--no-spinner", "--timeout=120s", "-p", "ollama:fixture",
         "--agent=reader", "--tools=read_file", "--skills=fixture"], "read")
+}
+
+test "workspace child accepts only the pinned ChatGPT native argv with no public tools" {
+    let good = ["--text", "--no-spinner", "--timeout=120s", "-p", "chatgpt:fixture",
+        "--agent=developer", "--tools=none"]
+    assert ask_child_args(good, "workspace")
+    assert !ask_child_args(["--text", "--no-spinner", "--timeout=120s", "-p", "ollama:fixture",
+        "--agent=developer", "--tools=none"], "workspace")
+    assert !ask_child_args(["--text", "--no-spinner", "--timeout=120s", "-p", "chatgpt:fixture",
+        "--agent=developer", "--tools=read_file,glob,grep"], "workspace")
 }
 
 test "ask agent shorthand keeps the provider and model separate without selecting tools" {

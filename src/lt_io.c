@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "lt.h"
+#include "b1_read.h"
 #include "code.h"
 
 #include <errno.h>
@@ -78,7 +79,7 @@ static int lt_io_open_parent_read(const char *path, const char **err) {
 }
 
 // Read an already-open descriptor; the caller retains ownership of the fd.
-static char *lt_io_load_fd(int fd, size_t limit, size_t *len, const char **err) {
+char *b1_load_fd(int fd, size_t limit, size_t *len, const char **err) {
     struct stat st;
     char *buf = NULL;
     const char *failure = "could not read regular file";
@@ -151,7 +152,7 @@ char *lt_load(const char *path, size_t limit, size_t *len, const char **err) {
         return NULL;
     }
     if (fd < 0) return NULL;
-    char *buf = lt_io_load_fd(fd, limit, len, err);
+    char *buf = b1_load_fd(fd, limit, len, err);
     close(fd);
     return buf;
 }

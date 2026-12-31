@@ -9,6 +9,34 @@ static bool has_type(json_t *item, const char *type) {
            memcmp(json_string_value(value), type, len) == 0;
 }
 
+static bool refusal_message(json_t *item) {
+    if (!has_type(item, "message")) return false;
+    size_t i;
+    json_t *part;
+    json_array_foreach(json_object_get(item, "content"), i, part) {
+        if (has_type(part, "refusal")) return true;
+    }
+    return false;
+}
+
+// Worker policy must see the refusal even when text has already streamed,
+// when a message snapshot is the only signal, or when calls accompany it.
+bool gpt_refusal_event(json_t *event) {
+    if (has_type(event, "response.refusal.delta") || has_type(event, "response.refusal.done")) return true;
+    if (has_type(event, "response.content_part.added") || has_type(event, "response.content_part.done"))
+        return has_type(json_object_get(event, "part"), "refusal");
+    if (has_type(event, "response.output_item.added") || has_type(event, "response.output_item.done"))
+        return refusal_message(json_object_get(event, "item"));
+    if (has_type(event, "response.completed")) {
+        size_t i;
+        json_t *item;
+        json_array_foreach(json_object_get(json_object_get(event, "response"), "output"), i, item) {
+            if (refusal_message(item)) return true;
+        }
+    }
+    return false;
+}
+
 int gpt_final_text(Gpt *s, json_t *response) {
     // Final output repeats streamed deltas; use it only as a fallback.
     if (s->text_bytes != 0) return 0;

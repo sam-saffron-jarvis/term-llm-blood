@@ -48,7 +48,26 @@ priv fn swarm_final_text(reply: B40ReplayTurn) -> Result<str,str> {
     .Ok(text)
 }
 
-priv fn swarm_turn_calls(reply: B40ReplayTurn, tools: [str]) -> Result<Vec<B36HistoryCall>,str> {
+priv fn b1_swarm_turn_defs(tools: [str], scoped: bool) -> Result<str,str> needs { McpNative } {
+    if tools.is_empty() { return .Ok("") }
+    let board = swarm_board_defs(tools)
+    if !scoped { return .Ok(board) }
+    let defs = board[0..board.len() - 1].clone()
+    for name in tools {
+        if code_read_bit(name) == 0 { continue }
+        let def = match b1_definition(name) {
+            .Ok(value) => value,
+            .Err(_) => return .Err("cannot load workspace read tools"),
+        }
+        if defs.len() > 1 { defs.push(",") }
+        defs.push(def)
+    }
+    defs.push("]")
+    .Ok(defs)
+}
+
+priv fn swarm_turn_calls(reply: B40ReplayTurn, tools: [str], scoped: bool) -> Result<Vec<B36HistoryCall>,str>
+needs { McpNative } {
     if reply.finish_reason != "tool_calls" || reply.tool_calls.is_empty() ||
        reply.tool_calls.len() > SWARM_TURN_CALL_LIMIT { return .Err("invalid provider tool call") }
 
@@ -64,25 +83,30 @@ priv fn swarm_turn_calls(reply: B40ReplayTurn, tools: [str]) -> Result<Vec<B36Hi
             return .Err("invalid provider tool call")
         }
         previous = index
+        let board = call.name == "board_read" || call.name == "board_post"
+        let reader = scoped && code_read_bit(call.name) != 0
         let advertised = false
-        if call.name == "board_read" || call.name == "board_post" {
+        if board || reader {
             for name in tools {
                 if name == call.name { advertised = true; break }
             }
         }
         if !advertised { return .Err("provider requested an unadvertised tool") }
-        if swarm_board_validate(call.name, call.arguments).is_err() { return .Err("invalid provider tool call") }
+        // Validate the full batch before even board_post can have an effect.
+        let valid = if board { swarm_board_validate(call.name, call.arguments).is_ok() }
+            else { b1_validate(call.name, call.arguments).is_ok() }
+        if !valid { return .Err("invalid provider tool call") }
         calls.push(B36HistoryCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
     }
     .Ok(move calls)
 }
 
-pub fn swarm_turns(watcher: std.sys.SignalWatcher, job: SwarmJob) -> Result<str,str>
-needs { SwarmNative, ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net,
+pub fn swarm_turns(watcher: std.sys.SignalWatcher, job: SwarmJob, scoped: bool) -> Result<str,str>
+needs { SwarmNative, ImageNative, MdParser, McpNative, std.sys.Stdio, std.sys.Tty, std.sys.Net,
         std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     let deadline = std.sys.Clock.now() + SWARM_TRANSFER_NS
     let builder = v04_request_new_with_system(job.system, job.prompt)
-    let defs = if job.tools.is_empty() { "" } else { swarm_board_defs(job.tools.view_of()) }
+    let defs = b1_swarm_turn_defs(job.tools.view_of(), scoped)?
     let cursor: u64 = 0
     for turn in 0..job.max_turns {
         let _ = swarm_turn_now(watcher, deadline)?
@@ -107,13 +131,22 @@ needs { SwarmNative, ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.
         if reply.finish_reason != "tool_calls" { return .Err("provider round failed") }
 
         // Each POST counts. A tool exchange is useful only if another POST can
-        // carry its results; never perform board effects on a last request.
+        // carry its results; never dispatch any tool on a last request.
         if turn + 1 >= job.max_turns { return .Err("swarm max-turns exceeded") }
-        let calls = swarm_turn_calls(reply, job.tools.view_of())?
+        let calls = swarm_turn_calls(reply, job.tools.view_of(), scoped)?
         let results: Vec<(str,str)> = []
         for call in calls {
             let _ = swarm_turn_now(watcher, deadline)?
-            let result = swarm_board_call_until(watcher, job, call.name, call.arguments, mut cursor, deadline)
+            let result: Result<str,str> = if scoped && code_read_bit(call.name) != 0 {
+                // FD 4 is the scope proven by child_check and the workspace
+                // gate. Tool arguments cannot change or reopen that grant.
+                match b1_read(4, call.name, call.arguments) {
+                    .Ok(text) => .Ok(text),
+                    .Err(_) => .Ok("Tool error: workspace read failed"),
+                }
+            } else {
+                swarm_board_call_until(watcher, job, call.name, call.arguments, mut cursor, deadline)
+            }
             let _ = swarm_turn_now(watcher, deadline)?
             match result {
                 .Ok(value) => results.push((call.id.clone(), value)),

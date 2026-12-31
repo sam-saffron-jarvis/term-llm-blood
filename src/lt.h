@@ -12,10 +12,13 @@ LT_TOOL(read_file); LT_TOOL(write_file); LT_TOOL(edit_file); LT_TOOL(unified_dif
 LT_TOOL(glob); LT_TOOL(grep); LT_TOOL(shell); LT_TOOL(ask_user);
 LT_TOOL(view_image); LT_TOOL(show_media); LT_TOOL(inspect_media); LT_TOOL(image_generate);
 LT_TOOL(manage_workspace); LT_TOOL(run_agent_script); LT_TOOL(initiate_handover);
+int lt_validate(json_t *schema, json_t *args, const char **err);
 enum { LT_AGENT_SLOT_LIMIT = 32, LT_CHAT_AGENT_DEADLINE = 120, LT_CHAT_AGENT_WAIT_LIMIT = 30 };
-char *lt_agents(const char *name,json_t *args,bool child_read,unsigned spawn_cap,const char **err);
-char *lt_agent_note(const char *name,json_t *args,bool child_read,unsigned spawn_cap,const char **err);
-char *lt_agent_name(const char *name,json_t *args,unsigned spawn_cap,const char **err);
+char *lt_agents(const char *name,json_t *args,bool child_read,unsigned spawn_cap,unsigned workspace,const char **err);
+char *lt_agent_note(const char *name,json_t *args,bool child_read,unsigned spawn_cap,
+                    unsigned workspace,unsigned readers,const char **err);
+char *lt_agent_name(const char *name,json_t *args,unsigned spawn_cap,unsigned workspace,const char **err);
+char *lt_agent_scope(const char *name,json_t *args,unsigned spawn_cap,unsigned workspace,const char **err);
 bool lt_agents_idle(void);
 void lt_agents_close(void);
 void lt_agent_forget(void);
@@ -80,10 +83,15 @@ pid_t lt_child(const char *prompt,const char *system,const char *cwd,int *outfd,
 // Ordinary child: rootfd is borrowed (-1 for tool-less). On success the caller
 // owns both nonblocking read ends. The profile's effective read ceiling is
 // reported by the child only after startup validation, before any request.
-pid_t lt_child_agent(const char *prompt,const char *name,const char *cwd,int rootfd,bool delegated,
+pid_t lt_child_agent(const char *prompt,const char *name,const char *cwd,int rootfd,bool delegated,unsigned workspace,
                     int *outfd,int *progressfd,bool *readable,const char **err);
 // Private launch mode: 0 parent, 1 tool-less child, 2 read child,
-// 3 tool-less chat delegation child, -1 invalid.
+// 3 tool-less chat delegation child, 4 approved workspace child, -1 invalid.
+unsigned lt_workspace_readers(const char *csv); // only a nonempty canonical subset
+unsigned lt_workspace_reader(const char *name);
+const char *lt_workspace_csv(unsigned readers);
+const char *lt_child_tools(void); // immutable launch ceiling; NULL if invalid
+bool lt_child_workspace_valid(void);
 int lt_child_mode(void);
 const char *lt_child_base(const char *proposed);
 bool lt_child_ready(bool readable);

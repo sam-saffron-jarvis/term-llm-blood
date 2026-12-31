@@ -45,7 +45,7 @@ fails { std.sys.IoError } {
     .Ok(())
 }
 
-priv fn s52_engine_run(watcher: std.sys.SignalWatcher, members: [SwarmReady], packets: [str]) -> Result<str,str>
+priv fn s52_engine_run(watcher: std.sys.SignalWatcher, members: [SwarmReady], packets: [str], workspace_fd: i64) -> Result<str,str>
 needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock }
 fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
@@ -55,9 +55,14 @@ fails { std.sys.IoError } {
         std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     }
     let events: Vec<std.sys.PollEvent> = []
-    let _ = s52_engine_check(watcher, mut poll, mut events, 0)?
-    let _ = swarm_native("begin", "board")?
-    // stop kills/reaps tracked workers and releases the board and proxy-root
+    // Propagate both poll I/O failures and the returned cancellation Result.
+    let _ = (s52_engine_check(watcher, mut poll, mut events, 0)?)?
+    if workspace_fd >= 0 {
+        let _ = swarm_native("begin_workspace", "board", workspace_fd.to_u64())?
+    } else {
+        let _ = swarm_native("begin", "board")?
+    }
+    // stop kills/reaps workers and releases the board and native workspace
     // pin on every exit path. This tool never writes standalone receipts.
     defer { let _ = swarm_native("stop") }
     let _ = swarm_board_seed(members)?
@@ -72,7 +77,7 @@ fails { std.sys.IoError } {
     // Admit the whole approved roster before waiting for any worker, so
     // members may rendezvous on the board regardless of roster order.
     for slot in 0..packets.len() {
-        let _ = s52_engine_check(watcher, mut poll, mut events, 0)?
+        let _ = (s52_engine_check(watcher, mut poll, mut events, 0)?)?
         if swarm_native("spawn", packets[slot], slot).is_err() {
             // The attempt may have taken effect before an invalid reply.
             // Do not retry or report this member as definitively not started.
@@ -84,7 +89,7 @@ fails { std.sys.IoError } {
         active += 1
     }
     while active != 0 && failure.is_empty() {
-        let _ = s52_engine_check(watcher, mut poll, mut events, 0)?
+        let _ = (s52_engine_check(watcher, mut poll, mut events, 0)?)?
         if std.sys.Clock.now() >= deadline {
             failure = "swarm timed out"
             break
@@ -110,9 +115,9 @@ fails { std.sys.IoError } {
             }
             active -= 1
         }
-        if active != 0 && failure.is_empty() { let _ = s52_engine_check(watcher, mut poll, mut events, 25_000_000)? }
+        if active != 0 && failure.is_empty() { let _ = (s52_engine_check(watcher, mut poll, mut events, 25_000_000)?)? }
     }
-    let _ = s52_engine_check(watcher, mut poll, mut events, 0)?
+    let _ = (s52_engine_check(watcher, mut poll, mut events, 0)?)?
     if !failure.is_empty() {
         let _ = swarm_native("reap")?
         for slot in 0..members.len() {
@@ -127,17 +132,33 @@ fails { std.sys.IoError } {
 
 /// Execute one already approved roster using the open parent proxy. Each
 /// invocation creates a new board, native worker pool, and ordered receipt.
-pub fn s52_engine(watcher: std.sys.SignalWatcher, members: [SwarmReady], path: str, base: str) -> Result<str,str>
+pub fn s52_engine(watcher: std.sys.SignalWatcher, members: [SwarmReady], path: str, base: str,
+                  workspace_fd: i64, reader_sets: [str]) -> Result<str,str>
 needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
     if members.len() < 2 || members.len() > 8 { return .Err("invalid approved swarm roster") }
+    let scoped = workspace_fd >= 0
+    if (scoped && reader_sets.len() != members.len()) || (!scoped && (workspace_fd != -1 || !reader_sets.is_empty())) {
+        return .Err("invalid approved swarm workspace")
+    }
     let packets: Vec<str> = []
     for slot in 0..members.len() {
         if members[slot].max_turns > 4 || members[slot].model != members[0].model { return .Err("invalid approved swarm roster") }
-        let packet = swarm_run_job(members[slot], ["board_read", "board_post"], path, base, slot)
-        if swarm_job_decode(packet).is_err() { return .Err("invalid approved swarm worker job") }
+        let tools: Vec<str> = ["board_read", "board_post"]
+        if scoped {
+            let readers = reader_sets[slot]
+            if readers.is_empty() || readers.ends_with(",") { return .Err("invalid approved swarm workspace") }
+            for reader in readers.split(",") {
+                if reader != "read_file" && reader != "glob" && reader != "grep" {
+                    return .Err("invalid approved swarm workspace")
+                }
+                tools.push(reader.clone())
+            }
+        }
+        let packet = swarm_run_job(members[slot], tools.view_of(), path, base, slot)
+        if swarm_job_decode_scoped(packet, scoped).is_err() { return .Err("invalid approved swarm worker job") }
         packets.push(move packet)
     }
-    s52_engine_run(watcher, members, packets.view_of()) catch {
+    s52_engine_run(watcher, members, packets.view_of(), workspace_fd) catch {
         std.sys.IoError { .. } => .Err("exit"),
     }
 }

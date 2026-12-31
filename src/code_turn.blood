@@ -32,9 +32,25 @@ needs { ImageNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
         .Ok(value) => value,
         .Err(error) => return .Ok("Tool error: $error"),
     }
-    if s52_worker_profile(cfg, agent, s.launch_model) is .Err(error) { return .Ok("Tool error: $error") }
+    let profile = match s52_worker_profile(cfg, agent, s.launch_model) {
+        .Ok(value) => value,
+        .Err(error) => return .Ok("Tool error: $error"),
+    }
+    // For continuations the native supervisor returns the retained ceiling,
+    // not a new grant. A scoped call must never silently become tool-less.
+    let readers = ""
+    if !s.worker_readers.is_empty() {
+        let scope = match local_native("agent_scope", local_request(call.name, call.arguments)) {
+            .Ok(value) => value,
+            .Err(error) => return .Ok("Tool error: $error"),
+        }
+        if !scope.is_empty() {
+            readers = b1_profile_readers(profile, scope)
+            if readers.is_empty() { return .Ok("Tool error: worker has no approved workspace tools") }
+        }
+    }
     let _ = code_chat_signal(watcher)?
-    local_interactive(watcher, mut s, call)
+    local_interactive(watcher, mut s, call, readers)
 }
 
 priv fn s52_team_interactive(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, call: CodeCall) -> Result<str,str>
@@ -45,13 +61,24 @@ needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
         .Ok(state) => { if state != "idle" { return .Ok("Tool error: individual workers are still active") } },
         .Err(error) => return .Ok("Tool error: $error"),
     }
-    let members = match s52_roster_ready(cfg, s.launch_model, call.arguments, s.swarm_cap) {
+    let roster = match b1_roster_ready(cfg, s.launch_model, call.arguments, s.swarm_cap, s.worker_readers) {
         .Ok(value) => value,
         .Err(error) => return .Ok("Tool error: $error"),
     }
-    if !s52_swarm_consent(watcher, mut s, call.arguments)? { return .Ok("Tool call denied by user") }
+    // Keep the same concrete directory pinned across the approval modal,
+    // launch, supervision and teardown, including denial and cancellation.
+    let workspace = if roster.cwd.is_empty() { -1i64 } else {
+        match b1_open(roster.cwd) {
+            .Ok(fd) => fd,
+            .Err(error) => return .Ok("Tool error: $error"),
+        }
+    }
+    defer { if workspace >= 0 { b1_close(workspace) } }
+    let approved = if workspace < 0 { s52_swarm_consent(watcher, mut s, call.arguments)? }
+        else { b1_swarm_consent(watcher, mut s, call.arguments, roster.cwd, roster.readers.view_of())? }
+    if !approved { return .Ok("Tool call denied by user") }
     let _ = code_chat_signal(watcher)?
-    match s52_engine(watcher, members.view_of(), s.guard_path, s.base) {
+    match s52_engine(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.readers.view_of()) {
         .Ok(value) => .Ok(value),
         .Err(error) => {
             if error == "exit" || error == "interrupted" { .Err(error) }
@@ -85,7 +112,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SwarmNative
         body = move merged
     }
     if s.swarm_cap >= 2 {
-        let merged = mcp_body(body, s52_roster_schema(s.swarm_cap))?
+        let merged = mcp_body(body, b1_roster_schema(s.swarm_cap, !s.worker_readers.is_empty()))?
         body = move merged
     }
     if !s.mcp.is_empty() { let merged = mcp_body(body,s.mcp)?; body = move merged }

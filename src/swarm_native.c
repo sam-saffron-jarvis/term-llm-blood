@@ -3,6 +3,8 @@
 #include "lt.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -32,9 +34,13 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
     if (!out || !cap) return 0;
     if (is(op, op_len, "manifest") && !slot && !parent_active && !child_checked)
         return sw_manifest(payload, len, out, cap);
-    if (is(op, op_len, "begin") && !slot && !parent_active && !child_checked) {
-        if (len && !is(payload, len, "board")) return sw_error("invalid swarm board selection", out, cap);
-        size_t n = sw_proc_begin(lt_img_root(), out, cap);
+    bool scoped_begin = is(op, op_len, "begin_workspace");
+    if (!parent_active && !child_checked &&
+        (scoped_begin || (is(op, op_len, "begin") && !slot))) {
+        if ((scoped_begin && (!is(payload, len, "board") || slot > INT_MAX)) ||
+            (len && !is(payload, len, "board")))
+            return sw_error("invalid swarm board selection", out, cap);
+        size_t n = sw_proc_begin(lt_img_root(), scoped_begin ? (int)slot : -1, out, cap);
         if (!n || out[0] != '+') return n;
         if (len) {
             board_fd = sw_board_create();
@@ -51,6 +57,22 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
         if (!sw_proc_child_check(&board)) return sw_error("invalid swarm worker launch", out, cap);
         child_checked = true;
         if (board) board_fd = CHILD_BOARD_FD;
+        return sw_packet(true, NULL, 0, out, cap);
+    }
+    if (is(op, op_len, "workspace") && !len && !slot && child_checked && sw_proc_workspace_root())
+        return sw_packet(true, "4", 1, out, cap);
+    if (is(op, op_len, "workspace_protect") && !slot && child_checked) {
+        const char *workspace = sw_proc_workspace_root();
+        if (!workspace || lt_config || !len || len >= PATH_MAX || memchr(payload, 0, len) ||
+            !lt_child_root_valid(4, workspace))
+            return sw_error("cannot protect scoped worker configuration", out, cap);
+        char path[PATH_MAX];
+        memcpy(path, payload, len);
+        path[len] = '\0';
+        lt_config = realpath(path, NULL);
+        if (!lt_config) return sw_error("cannot protect scoped worker configuration", out, cap);
+        // Snapshot the sealed job's actual config/token before opening transport.
+        lt_config_child_protect_init();
         return sw_packet(true, NULL, 0, out, cap);
     }
     if (is(op, op_len, "root_match") && !len && !slot && child_checked) {

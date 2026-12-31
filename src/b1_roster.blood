@@ -1,0 +1,56 @@
+namespace harness
+
+pub struct B1Roster {
+    pub members: Vec<SwarmReady>,
+    // In member order, for approval and dispatch. Empty only on the legacy path.
+    pub readers: Vec<str>,
+    pub cwd: str,
+}
+
+// Syntax only. The interactive caller must open and hold the concrete native
+// workspace descriptor before asking for consent and through worker exit.
+priv fn b1_roster_cwd(path: str) -> bool {
+    if path.is_empty() || path.len() >= 4096 || path.starts_with("/") || path.ends_with("/") {
+        return false
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part.len() > 255 || part.starts_with(".") { return false }
+    }
+    for c in path.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == '\\' { return false }
+    }
+    true
+}
+
+pub fn b1_roster_ready(cfg: CliConfig, model: str, raw: str, cap: u64, parent_readers: str) -> Result<B1Roster,str>
+needs { ProfileNative, std.sys.Env } {
+    let request = b1_roster_parse(raw, cap, !parent_readers.is_empty())?
+    b1_roster_profiles(cfg, model, request.rows.view_of(), request.cwd, parent_readers)
+}
+
+test "workspace swarm schema exposes one optional top-level cwd only with readers" {
+    assert b1_roster_schema(3, false) == s52_roster_schema(3)
+    assert !s52_roster_schema(3).contains(r#""cwd""#)
+    assert b1_roster_schema(1, true) == "[]"
+    let wire = mcp_body("{}", b1_roster_schema(3, true)).value()?
+    assert wire.contains(r#""required":["agents"]"#)
+    assert wire.contains(r#""minItems":2,"maxItems":3"#)
+    assert wire.contains(r#""cwd":{"type":"string","minLength":1"#)
+}
+
+test "workspace swarm parser requires one safe relative cwd and rejects it without readers" {
+    let args = r#"{"agent":"developer","prompt":"inspect"},{"agent":"developer","prompt":"check"}"#
+    let doc = "{\"cwd\":\"repo/dir\",\"agents\":[$args]}"
+    let request = b1_roster_parse(doc, 2, true).value()?
+    assert request.cwd == "repo/dir" && request.rows.len() == 2
+    assert b1_roster_parse(doc, 2, false).is_err()
+    assert b1_roster_parse(doc, 1, true).is_err()
+    assert b1_roster_parse("{\"agents\":[$args]}", 2, true).value()?.cwd.is_empty()
+    for path in ["", ".", "./repo", "repo/.", "repo/..", "repo//dir", "repo/", "repo/.dir", "/repo", "repo\\dir", "repo\n", "repo\0"] {
+        let encoded = std.json.encode(path)
+        assert b1_roster_parse("{\"agents\":[$args],\"cwd\":$encoded}", 2, true).is_err()
+    }
+    for extra in [r#""cwd":null"#, r#""cwd":7"#, r#""cwd":["repo"]"#, r#""cwd":"repo","\u0063wd":"other""#] {
+        assert b1_roster_parse("{\"agents\":[$args],$extra}", 2, true).is_err()
+    }
+}

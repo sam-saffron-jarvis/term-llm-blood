@@ -4,6 +4,10 @@ Experimental port of [term-llm](https://github.com/term-llm/term-llm). The goal 
 
 **Start with the [campaign ledger](CAMPAIGN.md)** for current status, acceptance tests and remaining gaps.
 
+## Try a read-only worker
+
+In an eligible interactive chat, ask the developer to read a file in `repo/` using `cwd: "repo"`. The terminal shows the directory and tools before you approve. Omitting `cwd` gives the worker no workspace. [Setup, examples and limits](B1.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

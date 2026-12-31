@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "swarm_native.h"
+#include "b1_read.h"
 #include "lt.h"
 
 #include <errno.h>
@@ -20,13 +21,14 @@
 #define SW_OWNER "TERM_LLM_SWARM_OWNER"
 #define SW_ROOT "TERM_LLM_SWARM_ROOT"
 #define SW_BOARD "TERM_LLM_SWARM_BOARD"
+#define SW_WORKSPACE_ROOT "TERM_LLM_SWARM_WORKSPACE_ROOT"
 #define SW_JOB_NAME "term-swarm-job"
 #define SW_LAUNCH_ERROR "swarm launcher failed"
 #define SW_MEMBER_ERROR "member process failed"
 
 enum {
     SLOT_COUNT = 128, JOB_MAX = 1024 * 1024, PACKET_MAX = 64 * 1024,
-    ROOT_MAX = 2048, BOARD_FD = 3, FIRST_TEMP_FD = 4,
+    ROOT_MAX = 2048, BOARD_FD = 3, WORKSPACE_FD = 4, FIRST_TEMP_FD = 5,
     SIZE_SEALS = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK,
     INPUT_SEALS = SIZE_SEALS | F_SEAL_WRITE,
     EXEC_FAILED = 127,
@@ -45,6 +47,8 @@ static struct swarm_slot slots[SLOT_COUNT];
 static bool active, broken, checked;
 static struct sigaction saved_pipe;
 static char parent_root[ROOT_MAX], checked_root[ROOT_MAX];
+static char parent_workspace_root[PATH_MAX], checked_workspace_root[PATH_MAX];
+static int workspace_fd = -1;
 
 /* A tracked PID is still our child (possibly a zombie), so its PID and group
  * cannot be recycled. Kill the PID as well: setsid may not have run yet. */
@@ -78,19 +82,35 @@ static void drain_slots(void) {
     }
 }
 
-size_t sw_proc_begin(const char *root, uint8_t *out, size_t cap) {
+size_t sw_proc_begin(const char *root, int workspace, uint8_t *out, size_t cap) {
     struct sigaction child, ignore = {.sa_handler = SIG_IGN};
     if (!out || !cap || active || checked || lt_child_mode() != 0 ||
         !root || strnlen(root, sizeof parent_root) >= sizeof parent_root || !img_valid_root(root))
         return sw_error(SW_LAUNCH_ERROR, out, cap);
 
+    // The original path and descriptor were captured *before* consent.
+    // Never reopen by name to repair a missing or replaced approved root.
+    const char *approved = NULL;
+    int pin = -1;
+    if (workspace >= 0) {
+        approved = b1_workspace_root(workspace);
+        if (!approved || strlen(approved) >= sizeof parent_workspace_root ||
+            !lt_child_root_valid(workspace, approved) ||
+            (pin = fcntl(workspace, F_DUPFD_CLOEXEC, FIRST_TEMP_FD)) < 0)
+            return sw_error("approved swarm workspace is unavailable", out, cap);
+    }
+
     /* Don't launch if the surrounding process can auto-reap or otherwise
      * take tracked PIDs out from under waitpid and kill. */
     if (sigaction(SIGCHLD, NULL, &child) < 0 || child.sa_handler != SIG_DFL ||
         (child.sa_flags & SA_NOCLDWAIT) || sigemptyset(&ignore.sa_mask) < 0 ||
-        sigaction(SIGPIPE, &ignore, &saved_pipe) < 0)
+        sigaction(SIGPIPE, &ignore, &saved_pipe) < 0) {
+        if (pin >= 0) close(pin);
         return sw_error(SW_LAUNCH_ERROR, out, cap);
+    }
 
+    workspace_fd = pin;
+    if (approved) memcpy(parent_workspace_root, approved, strlen(approved) + 1);
     memcpy(parent_root, root, strlen(root) + 1);
     active = true;
     broken = false;
@@ -99,6 +119,9 @@ size_t sw_proc_begin(const char *root, uint8_t *out, size_t cap) {
 
 void sw_proc_reap(void) {
     drain_slots();
+    if (workspace_fd >= 0) close(workspace_fd);
+    workspace_fd = -1;
+    explicit_bzero(parent_workspace_root, sizeof parent_workspace_root);
     broken = true;
 }
 
@@ -116,10 +139,7 @@ size_t sw_proc_stop(uint8_t *out, size_t cap) {
 static size_t launch_error(uint8_t *out, size_t cap) {
     /* Keep the SIGPIPE guard until the scheduler accounts for admitted jobs
      * and stops. A broken launcher cannot admit work or retain workers. */
-    if (!broken) {
-        broken = true;
-        drain_slots();
-    }
+    if (!broken) sw_proc_reap();
     return sw_error(SW_LAUNCH_ERROR, out, cap);
 }
 
@@ -149,10 +169,10 @@ fail:
 
 /* Retain ordinary TLS/transport configuration but never a stale private
  * launch context. Compose all application-owned env entries before fork. */
-static char **worker_env(char *owner, char *root, char *board) {
+static char **worker_env(char *owner, char *root, char *board, char *workspace) {
     size_t count = 0;
     while (environ[count]) count++;
-    char **env = calloc(count + 4, sizeof(*env));
+    char **env = calloc(count + 5, sizeof(*env));
     if (!env) return NULL;
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
@@ -162,11 +182,13 @@ static char **worker_env(char *owner, char *root, char *board) {
     }
     env[n++] = owner;
     env[n++] = root;
-    env[n] = board;
+    env[n++] = board;
+    if (workspace) env[n] = workspace;
     return env;
 }
 
-static void worker_exec(pid_t owner, int input, int output, int quiet, int board, char **env) {
+static void worker_exec(pid_t owner, int input, int output, int quiet, int board,
+                        int workspace, char **env) {
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != owner || setsid() < 0 ||
         dup2(input, STDIN_FILENO) < 0 || dup2(output, STDOUT_FILENO) < 0 ||
         dup2(quiet, STDERR_FILENO) < 0)
@@ -176,7 +198,9 @@ static void worker_exec(pid_t owner, int input, int output, int quiet, int board
     } else {
         close(BOARD_FD);
     }
-    if (close_range(FIRST_TEMP_FD, UINT_MAX, 0) < 0) _exit(EXEC_FAILED);
+    if (workspace >= 0 && dup2(workspace, WORKSPACE_FD) < 0) _exit(EXEC_FAILED);
+    if (close_range(workspace >= 0 ? FIRST_TEMP_FD : WORKSPACE_FD, UINT_MAX, 0) < 0)
+        _exit(EXEC_FAILED);
 
     struct sigaction defaults = {.sa_handler = SIG_DFL};
     sigemptyset(&defaults.sa_mask);
@@ -200,11 +224,18 @@ size_t sw_proc_spawn(unsigned index, const uint8_t *job, size_t len, int board_f
 
     int input = -1, quiet = -1, board = -1, pipefd[2] = {-1, -1};
     char owner_env[64], root_env[sizeof(SW_ROOT) + ROOT_MAX];
+    char workspace_env[sizeof(SW_WORKSPACE_ROOT) + PATH_MAX];
     char **env = NULL;
     pid_t owner = getpid(), pid = -1;
     snprintf(owner_env, sizeof owner_env, SW_OWNER "=%ld", (long)owner);
     snprintf(root_env, sizeof root_env, SW_ROOT "=%s", parent_root);
-    env = worker_env(owner_env, root_env, board_fd >= 0 ? SW_BOARD "=1" : SW_BOARD "=0");
+    if (workspace_fd >= 0) {
+        if (board_fd < 0 || !lt_child_root_valid(workspace_fd, parent_workspace_root))
+            goto done;
+        snprintf(workspace_env, sizeof workspace_env, SW_WORKSPACE_ROOT "=%s", parent_workspace_root);
+    }
+    env = worker_env(owner_env, root_env, board_fd >= 0 ? SW_BOARD "=1" : SW_BOARD "=0",
+                     workspace_fd >= 0 ? workspace_env : NULL);
     if (!env || (input = job_input(job, len)) < 0 ||
         (quiet = raise_fd(open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW))) < 0 ||
         pipe2(pipefd, O_CLOEXEC) < 0)
@@ -220,7 +251,7 @@ size_t sw_proc_spawn(unsigned index, const uint8_t *job, size_t len, int board_f
     sigset_t all, previous;
     if (sigfillset(&all) < 0 || pthread_sigmask(SIG_BLOCK, &all, &previous) != 0) goto done;
     pid = fork();
-    if (pid == 0) worker_exec(owner, input, pipefd[1], quiet, board, env);
+    if (pid == 0) worker_exec(owner, input, pipefd[1], quiet, board, workspace_fd, env);
     if (pid > 0) {
         slots[index].pid = pid;
         slots[index].output = pipefd[0];
@@ -335,11 +366,20 @@ bool sw_proc_child_check(bool *board_enabled) {
             !has_seals(BOARD_FD, SIZE_SEALS, F_SEAL_WRITE))
             return false;
     }
+    const char *workspace = getenv(SW_WORKSPACE_ROOT);
+    if (workspace && (!enabled || strnlen(workspace, sizeof checked_workspace_root) >= sizeof checked_workspace_root ||
+        !lt_child_root_valid(WORKSPACE_FD, workspace) || fcntl(WORKSPACE_FD, F_SETFD, FD_CLOEXEC) < 0))
+        return false;
     if (getppid() != parent) return false;
+    if (workspace) memcpy(checked_workspace_root, workspace, strlen(workspace) + 1);
     memcpy(checked_root, root, strlen(root) + 1);
     checked = true;
     *board_enabled = enabled;
     return true;
+}
+
+const char *sw_proc_workspace_root(void) {
+    return checked && checked_workspace_root[0] ? checked_workspace_root : NULL;
 }
 
 bool sw_proc_root_match(const char *root) {

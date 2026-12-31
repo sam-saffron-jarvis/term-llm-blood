@@ -17,11 +17,13 @@ typedef struct {
     json_t *queue; // initialized as empty array of ChatCompletions chunks for Blood ask_event
     size_t text_bytes, reasoning_bytes;
     bool completed, failed;
+    bool scoped_worker, worker_refusal; // private delegated Responses streams only
     bool keep_streamed_arguments; // OpenCode Responses can finish with an empty snapshot.
     const char *error;
 } Gpt;
 int gpt_feed(Gpt *s,const char *data,size_t n,bool eof);
 int gpt_event(Gpt *s,json_t *event); // parent owns dispatch
+bool gpt_refusal_event(json_t *event);
 int gpt_text(Gpt *s,json_t *event); // text, refusal and reasoning deltas
 int gpt_call(Gpt *s,json_t *event); // output_item.added/done, function_call_arguments.delta/done, collect only
 json_t *gpt_calls(Gpt *s,json_t *response); // returns ChatCompletions delta.tool_calls array, [] if none, fall back to response.output

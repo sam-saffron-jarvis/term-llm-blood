@@ -1,9 +1,33 @@
 namespace harness
 
-priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0) -> str {
+// Render a fixed allowlist, never arbitrary profile text or tool metadata.
+priv fn b1_consent_reader_names(readers: str) -> str {
+    let seen = ""
+    let out = ""
+    for name in readers.split(",") {
+        if !local_contains("read_file,glob,grep", name) || local_contains(seen, name) { return "" }
+        if !out.is_empty() {
+            seen.push(",")
+            out.push(", ")
+        }
+        seen.push(name)
+        out.push(name)
+    }
+    out
+}
+
+priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "") -> str {
     if names.is_empty() { return "" }
     let delegation = spawn_cap > 0 && spawn_cap <= 32 && swarm_cap >= 2 && swarm_cap <= 8
     if (spawn_cap != 0 || swarm_cap != 0) && !delegation { return "" }
+    let scoped = !worker_readers.is_empty()
+    let readers = if scoped { b1_consent_reader_names(worker_readers) } else { "" }
+    if scoped && (!delegation || readers.is_empty()) { return "" }
+    if scoped {
+        for reader in worker_readers.split(",") {
+            if !local_contains(names, reader) { return "" }
+        }
+    }
     // Never display profile text or bundle paths; allow only the fixed names.
     let workspace = ""
     let memory = ""
@@ -38,9 +62,13 @@ priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0) 
     out.push("Installed profile's read-only memory scripts: $memory\n")
     out.push("Each memory call requires your approval of its arguments.\n")
     if delegation {
-        out.push("Individual workers (up to $spawn_cap active, no tools):\n")
+        if scoped { out.push("Individual workers (up to $spawn_cap active, no tools without cwd):\n") }
+        else { out.push("Individual workers (up to $spawn_cap active, no tools):\n") }
         out.push(spawn.replace(",", ", "))
-        out.push("\nTeams: swarm_run (2-$swarm_cap workers, shared board only).\n")
+        if scoped {
+            out.push("\nTeams: swarm_run (2-$swarm_cap workers, shared board only without cwd).\n")
+            out.push("Optional read-only subdirectory: $readers (subject to worker profiles).\n")
+        } else { out.push("\nTeams: swarm_run (2-$swarm_cap workers, shared board only).\n") }
         out.push("Each launch, continuation, or team needs separate approval.\n")
         out.push("Workers use this chat's pinned ChatGPT model.\n")
     }
@@ -49,8 +77,8 @@ priv fn t52_consent_summary(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0) 
     out
 }
 
-priv fn t52_consent_frame(names: str, size: std.sys.Winsize, spawn_cap: u64 = 0, swarm_cap: u64 = 0) -> str {
-    let summary = t52_consent_summary(names, spawn_cap, swarm_cap)
+priv fn t52_consent_frame(names: str, size: std.sys.Winsize, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "") -> str {
+    let summary = t52_consent_summary(names, spawn_cap, swarm_cap, worker_readers)
     if summary.is_empty() || size.cols < 28 { return "" }
     let width = size.cols.to_u64() - 1
     let frame = ui_wrap(summary, width, "")
@@ -84,11 +112,11 @@ needs { McpNative, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.sys.Poll, st
     .Ok((key == "y" || key == "Y") && current.cols == size.cols && current.rows == size.rows)
 }
 
-priv fn t52_consent(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0) -> Result<bool,str>
+priv fn t52_consent(names: str, spawn_cap: u64 = 0, swarm_cap: u64 = 0, worker_readers: str = "") -> Result<bool,str>
 needs { McpNative, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.sys.Poll, std.sys.Clock } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
     let size = ui_size()
-    let frame = t52_consent_frame(names, size, spawn_cap, swarm_cap)
+    let frame = t52_consent_frame(names, size, spawn_cap, swarm_cap, worker_readers)
     if frame.is_empty() { return .Ok(false) }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return .Err("cannot watch session approval signals"),
@@ -129,4 +157,17 @@ test "session tool consent must fit the terminal in full" {
     assert full.ends_with("y/N (Enter or Esc declines)")
     assert full.contains("Shell is not sandboxed.")
     assert t52_consent_frame(names, std.sys.Winsize { cols: 80, rows: 2, x_pixels: 0, y_pixels: 0 }).is_empty()
+}
+
+test "B1 session disclosure names only the parent-approved reader ceiling" {
+    let family = s52_profile_spawn_names()
+    let names = "read_file,glob,grep,memory_recall,$family"
+    let text = t52_consent_summary(names, 6, 8, "read_file,grep")
+    assert text.contains("no tools without cwd")
+    assert text.contains("shared board only without cwd")
+    assert text.contains("Optional read-only subdirectory: read_file, grep (subject to worker profiles).")
+    assert t52_consent_summary(names, 6, 8, "read_file,shell").is_empty()
+    assert t52_consent_summary("glob,memory_recall,$family", 6, 8, "read_file").is_empty()
+    assert t52_consent_summary("read_file,memory_recall", 0, 0, "read_file").is_empty()
+    assert !t52_consent_summary(names, 6, 8).contains("cwd")
 }

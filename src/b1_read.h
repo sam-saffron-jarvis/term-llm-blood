@@ -1,0 +1,19 @@
+#pragma once
+
+#include <jansson.h>
+#include <stddef.h>
+
+/* Strict project-relative proper subdirectory. On success the caller owns
+ * the O_PATH fd and absolute name; both describe the consent-time identity. */
+int b1_workspace_pin(const char *relative, char **absolute, const char **err);
+/* Borrow original absolute name of a live descriptor from b1_open only. */
+const char *b1_workspace_root(int fd);
+/* The launch context supplies an immutable original root; only these three
+ * tools are implemented. A caller must enforce its own per-worker ceiling. */
+json_t *b1_workspace_definition(const char *name);
+char *b1_workspace_tool(int fd, const char *name, json_t *args, const char **err);
+
+/* Shared native loading and formatting. The caller owns fd and returned text. */
+char *b1_load_fd(int fd, size_t limit, size_t *len, const char **err);
+char *b1_read_lines(int fd, json_t *args, const char **err);
+char *b1_read_text(const char *bytes, size_t len, const char **err);

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "lt.h"
+#include "b1_read.h"
 #include "code.h"
 
 #include <stdio.h>
@@ -34,7 +35,7 @@ static size_t utf8_width(const unsigned char *p, size_t len) {
     return width;
 }
 
-static char *read_text(const char *bytes, size_t len, const char **err) {
+char *b1_read_text(const char *bytes, size_t len, const char **err) {
     const unsigned char *p = (const unsigned char *)bytes;
     char *text = malloc(4 * len + 1);
     if (!text) {
@@ -87,7 +88,7 @@ static bool append_read(char *out, size_t *used, const char *p, size_t len) {
     return take == len;
 }
 
-LT_TOOL(read_file) {
+static char *read_lines(int fd, json_t *args, const char **err) {
     const char *path = file_path_arg(args, err);
     if (!path) return NULL;
     json_t *start_arg = json_object_get(args, "start_line");
@@ -101,7 +102,8 @@ LT_TOOL(read_file) {
     if (start < 1) start = 1;
 
     size_t len;
-    char *data = lt_load(path, FILE_LIMIT, &len, err);
+    char *data = fd < 0 ? lt_load(path, FILE_LIMIT, &len, err)
+                        : b1_load_fd(fd, FILE_LIMIT, &len, err);
     if (!data) return NULL;
     if (memchr(data, '\0', len < 512 ? len : 512)) {
         free(data);
@@ -153,7 +155,7 @@ LT_TOOL(read_file) {
     }
     if (!selected) {
         static const char empty[] = "No content in requested range.";
-        return read_text(empty, sizeof(empty) - 1, err);
+        return b1_read_text(empty, sizeof(empty) - 1, err);
     }
     if (truncated) {
         if (total_known)
@@ -163,7 +165,17 @@ LT_TOOL(read_file) {
             used += (size_t)snprintf(out + used, sizeof(out) - used,
                 "\n\n[Output truncated. Use start_line/end_line for pagination.]");
     }
-    return read_text(out, used, err);
+    return b1_read_text(out, used, err);
+}
+
+LT_TOOL(read_file) {
+    return read_lines(-1, args, err);
+}
+
+char *b1_read_lines(int fd, json_t *args, const char **err) {
+    if (fd >= 0) return read_lines(fd, args, err);
+    *err = "invalid workspace read descriptor";
+    return NULL;
 }
 
 LT_TOOL(write_file) {

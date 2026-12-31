@@ -11,6 +11,46 @@ priv fn s52_swarm_frame(preview: str, size: std.sys.Winsize, color: bool) -> str
 // No approval mode, native MCP grant, or queued input authorizes a team.
 priv fn s52_swarm_consent(watcher: std.sys.SignalWatcher, mut s: ChatState, args: str) -> Result<bool,str>
 needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    s52_swarm_decision(watcher, mut s, args, "")
+}
+
+priv fn b1_swarm_scope(quoted_cwd: str, readers: [str]) -> str {
+    if quoted_cwd.is_empty() || readers.len() < 2 || readers.len() > 8 { return "" }
+    let scope = "One team on this chat's pinned ChatGPT model.\n"
+    scope.push("Read-only workspace (relative to this project): $quoted_cwd\n")
+    scope.push("Every worker has board_read and board_post. Reads by assignment order:\n")
+    let index: u64 = 0
+    for csv in readers {
+        let names = b1_consent_reader_names(csv)
+        if names.is_empty() { return "" }
+        index += 1
+        scope.push("$index: $names\n")
+    }
+    scope.push("Assignments, read results and board messages may reach the selected provider.\n")
+    scope.push("No writes, shell, memory, code or further delegation.")
+    scope
+}
+
+// Only call after validating and pinning the workspace and resolving the
+// per-member tools. Do not turn malformed scoped requests into legacy consent.
+priv fn b1_swarm_consent(watcher: std.sys.SignalWatcher, mut s: ChatState, args: str, cwd: str, readers: [str]) -> Result<bool,str>
+needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    if cwd.is_empty() { return .Ok(false) }
+    let prefix = "{\"cwd\":"
+    let path = std.json.encode(cwd)
+    let quoted = match mcp_native("preview", "$prefix$path}") {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(false),
+    }
+    // The native preview makes the JSON string ASCII-safe for the terminal.
+    if quoted.len() < prefix.len() + 3 || !quoted.starts_with(prefix) || !quoted.ends_with("\"}") { return .Ok(false) }
+    let scope = b1_swarm_scope(quoted[prefix.len()..quoted.len() - 1], readers)
+    if scope.is_empty() { return .Ok(false) }
+    s52_swarm_decision(watcher, mut s, args, scope)
+}
+
+priv fn s52_swarm_decision(watcher: std.sys.SignalWatcher, mut s: ChatState, args: str, scope: str) -> Result<bool,str>
+needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
     let preview = match mcp_native("preview", args) {
         .Ok(v) => v,
@@ -18,7 +58,8 @@ needs { MdParser, McpNative, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys
     }
     loop {
         let size = ui_size()
-        let frame = s52_swarm_frame(preview, size, s.color)
+        let frame = if scope.is_empty() { s52_swarm_frame(preview, size, s.color) }
+            else { mcp_confirm("swarm_run", preview, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), s.color, scope) }
         if frame.is_empty() || McpNative.prompt() == 0 { return .Ok(false) }
         let _ = info_draw(frame, "")?
         s.previous = ""
@@ -71,4 +112,15 @@ test "S52 approval shows exact assignments with a separate trusted scope" {
     assert frame.ends_with("y/n (Esc denies)")
     assert s52_swarm_frame("{}\x1b[2J", size, false).is_empty()
     assert s52_swarm_frame(args, std.sys.Winsize { cols: 100, rows: 4, x_pixels: 0, y_pixels: 0 }, false).is_empty()
+}
+
+test "B1 scoped team approval maps each reader set to its assignment" {
+    let scope = b1_swarm_scope("\"repo\"", ["read_file,glob", "grep"])
+    assert scope.contains("Read-only workspace (relative to this project): \"repo\"")
+    assert scope.contains("Every worker has board_read and board_post.")
+    assert scope.contains("1: read_file, glob\n2: grep\n")
+    assert scope.contains("read results and board messages may reach the selected provider")
+    assert b1_swarm_scope("\"repo\"", ["read_file", ""]).is_empty()
+    assert b1_swarm_scope("\"repo\"", ["read_file", "grep,shell"]).is_empty()
+    assert b1_swarm_scope("\"repo\"", ["read_file", "grep,grep"]).is_empty()
 }

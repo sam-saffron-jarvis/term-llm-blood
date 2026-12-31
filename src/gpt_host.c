@@ -1,4 +1,6 @@
 #include "pv.h"
+#include "lt.h"
+#include "swarm_native.h"
 static const char *protocol;
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,7 @@ void gpt_start_provider(const char *wire){
 int gpt_uses_responses(void){return !protocol || !strcmp(protocol,"responses");}
 char *gpt_prepare(const uint8_t *body,size_t len) {
     gpt_reset();
+    stream.scoped_worker = lt_child_mode() == 4 || sw_proc_workspace_root() != NULL;
     stream.queue=json_array();stream.calls=json_object();
     if(!stream.queue || !stream.calls || len>GPT_LIMIT)return NULL;
     json_t *input=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
@@ -72,11 +75,23 @@ int gpt_event(Gpt *s,json_t *event) {
         s->error=gpt_failure(event);s->failed=true;return -1;
     }
     if(s->completed)return -1;
+    if (s->scoped_worker && gpt_refusal_event(event)) s->worker_refusal = true;
+    // A refusal supersedes tentative text and any collected calls. Do not
+    // expose the provider's refusal body or dispatch a partial tool batch.
+    if (s->worker_refusal && strcmp(type, "response.completed")) return 0;
     if(!strcmp(type,"response.completed")) {
         json_t *response=json_object_get(event,"response");
         if(!json_is_object(response))return -1;
         const char *status=json_string_value(json_object_get(response,"status"));
         if(status && strcmp(status,"completed"))return -1;
+        if (s->worker_refusal) {
+            json_t *delta = json_pack("{s:s}", "refusal", "provider refused");
+            if (!delta) return -1;
+            int rc = gpt_emit(s, delta, "stop", NULL);
+            json_decref(delta);
+            s->completed = rc == 0;
+            return rc;
+        }
         if(gpt_final_text(s,response))return -1;
         json_t *calls=gpt_calls(s,response); if(!calls)return -1;
         json_t *delta=json_object(),*usage=gpt_usage(response);

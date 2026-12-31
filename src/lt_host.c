@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "lt.h"
+#include "b1_read.h"
 #include "g26.h"
 #include "code.h"
 #include "lt_catalog.inc"
@@ -12,13 +13,12 @@ const char *lt_provider, *lt_config, *lt_base, *lt_proxy;
 char *lt_system, *lt_persona;
 static json_t *enabled;
 static bool child_read;
-static unsigned spawn_cap;
+static unsigned spawn_cap, workspace;
 
 // A second action requires a new decision, not a queued keystroke from the last one.
 uint64_t term_local_prompt(void) {
     return tcflush(STDIN_FILENO, TCIFLUSH)==0 ? 1 : 0;
 }
-int lt_validate(json_t *,json_t *,const char **);
 int lt_validate_name(json_t *,const char **);
 char *lt_enrich(const char *,const char **);
 void lt_media_close(void);
@@ -41,15 +41,23 @@ static bool s52_agent_schema(const char *name,json_t *fn,json_t *schema) {
     bool spawn=!strcmp(name,"spawn_agent");
     json_t *props=json_object_get(schema,"properties");
     if(spawn) {
-        json_object_del(props,"cwd");
+        if(workspace) {
+            json_t *cwd=json_object_get(props,"cwd");
+            if(!cwd || json_object_set_new(cwd,"description",json_string(
+                "Optional existing relative subdirectory of the current project. Omit for a tool-less child. Scoped reads require explicit terminal approval.")) ||
+                json_object_set_new(cwd,"minLength",json_integer(1)) ||
+                json_object_set_new(cwd,"maxLength",json_integer(4095)))return false;
+        } else json_object_del(props,"cwd");
         json_object_del(props,"model");
         json_object_del(props,"notify_when_done");
         if(json_object_set_new(json_object_get(props,"timeout"),"maximum",json_integer(LT_CHAT_AGENT_DEADLINE)))return false;
     } else json_object_del(props,"force");
     return !json_object_set_new(json_object_get(props,"wait"),"maximum",json_integer(LT_CHAT_AGENT_WAIT_LIMIT)) &&
         !json_object_set_new(fn,"description",json_string(spawn ?
-            "With explicit terminal approval, start a tool-less child using this chat's pinned model." :
-            "With explicit terminal approval, resume a stopped tool-less child from this chat."));
+            (workspace ? "With explicit terminal approval, start a child using this chat's pinned model. Optional cwd enables only approved workspace reads." :
+                         "With explicit terminal approval, start a tool-less child using this chat's pinned model.") :
+            (workspace ? "With explicit terminal approval, resume a stopped child from this chat, retaining at most its originally approved workspace scope." :
+                         "With explicit terminal approval, resume a stopped tool-less child from this chat.")));
 }
 
 static void local_reset(void) {
@@ -61,7 +69,7 @@ uint64_t term_local_close(void) {
     g26_close();local_reset();
     json_decref(enabled); enabled=NULL;
     t52_close();
-    child_read=false; spawn_cap=0;
+    child_read=false; spawn_cap=workspace=0;
     free((void*)lt_provider); lt_provider=NULL;
     free((void*)lt_config); lt_config=NULL;
     free((void*)lt_base); lt_base=NULL;
@@ -69,7 +77,8 @@ uint64_t term_local_close(void) {
     return 0;
 }
 static bool mode_allows_tool(int mode,const char *name) {
-    return mode==0 || (mode==2 && !strcmp(name,"read_file"));
+    return mode==0 || (mode==2 && !strcmp(name,"read_file")) ||
+        (mode==4 && (lt_workspace_reader(name) & lt_workspace_readers(lt_child_tools())));
 }
 static char *start(json_t *req,int mode,const char **err) {
     term_local_close();
@@ -85,6 +94,15 @@ static char *start(json_t *req,int mode,const char **err) {
         *err="Invalid chat delegation grant";
         return NULL;
     }
+    json_t *grant=json_object_get(req,"workspace_readers");
+    unsigned readers=lt_workspace_readers(local_text(req,"workspace_readers"));
+    const char *pinned=mode==4 ? lt_child_base("") : NULL;
+    if((grant && (!cap || !readers)) || (mode==4 &&
+        (json_is_true(opt_in) || !lt_child_workspace_valid() || strcmp(names,lt_child_tools()) ||
+         !pinned || strcmp(base,pinned) || strncmp(provider,"chatgpt:",8) || !provider[8]))) {
+        *err="Invalid child workspace reader grant";
+        return NULL;
+    }
     unsigned memory_allowed=0, memory_added=0;
     if(!t52_open(json_object_get(req,"memory"),mode,opt_in,&memory_allowed)){
         *err="Invalid memory tool grant";
@@ -98,7 +116,8 @@ static char *start(json_t *req,int mode,const char **err) {
         term_local_close();
         return NULL;
     }
-    if(mode==2)lt_config_child_protect_init();
+    if(mode==2 || mode==4)lt_config_child_protect_init();
+    workspace=readers;
     spawn_cap=cap ? (unsigned)json_integer_value(cap) : 0;
     json_t *catalog=json_loads(lt_catalog_json,JSON_REJECT_DUPLICATES,NULL);
     enabled=json_object();
@@ -107,6 +126,14 @@ static char *start(json_t *req,int mode,const char **err) {
     if(!copy || !enabled || !defs || !json_is_array(catalog)) goto done;
     for(char *n=strtok_r(copy,",",&save);n;n=strtok_r(NULL,",",&save)) {
         if(!mode_allows_tool(mode,n)){*err="Tool is not enabled in child mode";goto done;}
+        if(mode==4) {
+            json_t *entry=b1_workspace_definition(n);
+            json_t *schema=json_object_get(json_object_get(entry,"function"),"parameters");
+            bool ok=entry && schema && !json_object_set(enabled,n,schema) && !json_array_append(defs,entry);
+            json_decref(entry);
+            if(!ok){*err="missing child workspace reader schema";goto done;}
+            continue;
+        }
         unsigned memory_bit=t52_tool(n);
         if(memory_bit){
             if(!(memory_allowed & memory_bit) || (memory_added & memory_bit) || !t52_add(memory_bit,defs,enabled)){
@@ -131,6 +158,11 @@ static char *start(json_t *req,int mode,const char **err) {
     }
     if(memory_added!=memory_allowed){*err="Invalid memory tool grant";goto done;}
     if(spawn_cap && !json_object_get(enabled,"spawn_agent")){*err="Invalid chat delegation grant";goto done;}
+    for(unsigned bit=1;bit<=4;bit<<=1) {
+        if((workspace & bit) && !json_object_get(enabled,lt_workspace_csv(bit))) {
+            *err="Child workspace readers exceed the parent tool grant";goto done;
+        }
+    }
     result=json_dumps(defs,JSON_COMPACT);
     child_read=result && mode==0 && json_is_true(opt_in) &&
         json_object_get(enabled,"spawn_agent") && json_object_get(enabled,"read_file");
@@ -168,24 +200,34 @@ static char *invoke_checked(const char *op,json_t *req,int mode,const char **err
         if(spawn_cap && ordinary_launch && (reviewed || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))){
             *err="Delegated agent denied: interactive approval required";return NULL;
         }
-        if(!strcmp(op,"agent_name")) {
+        if(!strcmp(op,"agent_name") || !strcmp(op,"agent_scope")) {
             if(!spawn_cap || mode!=0 || !ordinary_launch){*err="No delegated agent launch";return NULL;}
-            return lt_agent_name(name,args,spawn_cap,err);
+            return !strcmp(op,"agent_name") ? lt_agent_name(name,args,spawn_cap,workspace,err) :
+                                              lt_agent_scope(name,args,spawn_cap,workspace,err);
         }
         if(!strcmp(op,"agent_note")) {
             if(mode!=0 || !ordinary_launch){*err="No child scope note for this tool";return NULL;}
             // The manager takes its lock to inspect a retained continuation scope.
-            return lt_agent_note(name,args,child_read,spawn_cap,err);
+            unsigned readers=lt_workspace_readers(local_text(req,"workspace_readers"));
+            if(json_object_get(req,"workspace_readers") && (!workspace || !readers)) {
+                lt_agent_forget();
+                *err="Invalid approved child workspace readers";
+                return NULL;
+            }
+            return lt_agent_note(name,args,child_read,spawn_cap,workspace,readers,err);
         }
         bool confirm=b->confirm;
         if(!strcmp(name,"manage_workspace") && lt_str(args,"action") && !strcmp(lt_str(args,"action"),"list"))confirm=false;
         if(!strcmp(op,"check"))return strdup(confirm?"confirm":"ready");
         if(confirm && !reviewed && (strcmp(op,"confirmed") || !isatty(0) || !isatty(2))){*err="Tool denied: interactive approval required";return NULL;}
         if(strcmp(op,"confirmed") && strcmp(op,"call"))return NULL;
-        if(!b->fn)return lt_agents(name,args,ordinary_launch && child_read,spawn_cap,err);
-        char *result=b->fn(args,err);
-        // Mode 2 admits only read_file; report once, after actual dispatch.
-        if(mode==2)lt_child_progress(result?'R':'E');
+        if(!b->fn)return lt_agents(name,args,ordinary_launch && child_read,spawn_cap,workspace,err);
+        char *result=NULL;
+        if(mode==4) {
+            if(lt_child_workspace_valid())result=b1_workspace_tool(4,name,args,err);
+            else *err="Child workspace no longer identifies the approved directory";
+        } else result=b->fn(args,err);
+        if(mode==2 || mode==4)lt_child_progress(result?'R':'E');
         return result;
     }
     *err="unknown local tool";return NULL;
@@ -274,11 +316,15 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
     }
     if(!strcmp(op,"child_mode")) {
         if(json_object_size(req))return NULL;
-        if(mode==2 && !lt_child_root_valid(4,getenv("TERM_LLM_CHILD_ROOT"))){
+        if((mode==2 || mode==4) && !lt_child_workspace_valid()){
             *err="Invalid child launch root";
             return NULL;
         }
-        return strdup(mode==0?"parent":mode==1?"none":mode==2?"read":"delegated");
+        return strdup(mode==0?"parent":mode==1?"none":mode==2?"read":mode==4?"workspace":"delegated");
+    }
+    if(!strcmp(op,"child_tools")) {
+        if(mode!=4 || json_object_size(req) || !lt_child_workspace_valid())return NULL;
+        return strdup(lt_child_tools());
     }
     if(!strcmp(op,"child_base")) {
         const char *base=local_text(req,"base");
@@ -289,7 +335,11 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
     }
     if(!strcmp(op,"child_ready")) {
         if(mode==0 || json_object_size(req))return NULL;
-        bool readable=mode==2 && json_object_get(enabled,"read_file");
+        if(mode==4 && (!json_is_object(enabled) || !json_object_size(enabled))) {
+            *err="Child workspace readers were not opened";
+            return NULL;
+        }
+        bool readable=mode==4 || (mode==2 && json_object_get(enabled,"read_file"));
         char *result=strdup("ok");
         if(result && !lt_child_ready(readable)){
             free(result);
