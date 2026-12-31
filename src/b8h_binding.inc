@@ -51,7 +51,7 @@ static int b8h_principal(const uint8_t *mount, size_t n) {
 // Result 1: no native tool chain (normal discovery or existing SDK path).
 // A longer result contains the exact mount and selection admitted this turn.
 uint64_t term_b8h_grok_round(uint64_t followup, uint64_t ms, uint8_t *mount, size_t cap) {
-    if (pv.running || pv.delegated.phase || pv.oc.active || !ms || ms > 86400000) return 0;
+    if (!b8o_selected_is("grok") || pv.running || pv.delegated.phase || pv.oc.active || !ms || ms > 86400000) return 0;
     if (!followup) {
         b8h_drop_items();
         explicit_bzero(&pv.grok_replay, sizeof pv.grok_replay);
@@ -61,7 +61,7 @@ uint64_t term_b8h_grok_round(uint64_t followup, uint64_t ms, uint8_t *mount, siz
     if (!pv.grok_replay.phase) return pv.grok_mount[0] ? 0 : 1;
     const char *model = pv.grok_replay.grok_stage == B8M_BOUND ? pv.grok_replay.grok_model : pv.grok_replay.model;
     uint64_t now = oc_ms();
-    if (!now || reviewing || pv.rebind || !pv.sdk || strcmp(pv.name, "grok") ||
+    if (!now || reviewing || pv.rebind || !pv.sdk || strcmp(pv.name,pv.grok_replay.provider) ||
         !pv.grok_mount[0] || strcmp(pv.grok_launch, pv.grok_replay.model) ||
         !pv_allowed(pv.entry, pv.grok_launch) || !pv_allowed(pv.entry, model)) return 0;
     json_t *choice = json_pack("{s:s,s:s,s:s,s:s,s:I}","mount",pv.grok_mount,"selected",pv.grok_replay.model,

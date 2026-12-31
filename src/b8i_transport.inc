@@ -30,7 +30,7 @@ static int b8i_url(char *out, size_t cap, const char *mount, const char *suffix)
 }
 
 uint64_t term_b8i_copilot_catalog(const uint8_t *mount, size_t n) {
-    if (pv.copilot.stage!=B8I_DISCOVERY || pv.delegated.phase!=D33_READY || pv.running ||
+    if (pv.copilot.stage!=B8I_DISCOVERY || pv.delegated.phase!=D33_READY || !b8o_delegated_provider() || pv.running ||
         n<2 || n>=sizeof pv.copilot.mount || mount[0]!='/' || mount[n-1]=='/' || memchr(mount,0,n)) return 0;
     // As with d33_submit, validate the composed path without normalization.
     // This exact admitted mount is the sole input to every subsequent URL.
@@ -47,7 +47,7 @@ uint64_t term_b8i_copilot_catalog(const uint8_t *mount, size_t n) {
 uint64_t term_b8i_copilot_submit(const uint8_t *id, size_t n, uint64_t responses,
                                   const uint8_t *body, size_t len, const uint8_t *effort,
                                   size_t el, uint64_t output_limit) {
-    if (pv.copilot.stage!=B8I_READY || pv.delegated.phase!=D33_READY || pv.running ||
+    if (pv.copilot.stage!=B8I_READY || pv.delegated.phase!=D33_READY || !b8o_delegated_provider() || pv.running ||
         !n || n>=sizeof pv.copilot.id || memchr(id,0,n) || responses>1 || !len || len>GPT_LIMIT ||
         el>=sizeof pv.copilot.effort || (el && memchr(effort,0,el)) || output_limit>INT64_MAX) return 0;
     char model[sizeof pv.copilot.id], url[2700];
@@ -90,7 +90,7 @@ done:
 // 1: no admitted Copilot turn to continue. 0: cannot continue safely. A
 // longer result exposes only route metadata, never mount, bearer or session.
 uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap) {
-    if (followup>1 || pv.running || pv.delegated.phase || pv.oc.active || !ms || ms>86400000) return 0;
+    if (followup>1 || !b8o_selected_is("copilot") || pv.running || pv.delegated.phase || pv.oc.active || !ms || ms>86400000) return 0;
     if (!followup) {
         if (pv.copilot.attempted) b8h_drop_items();
         b8i_forget_turn();
@@ -100,7 +100,7 @@ uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap
     if (!pv.copilot.attempted) return 1;
     uint64_t now=oc_ms();
     if (!pv.copilot_replay.phase || !now || reviewing || pv.rebind || !pv.sdk ||
-        strcmp(pv.name,"copilot") || strcmp(pv.copilot.launch,pv.copilot_replay.model) ||
+        strcmp(pv.name,pv.copilot_replay.provider) || strcmp(pv.copilot.launch,pv.copilot_replay.model) ||
         !pv_allowed(pv.entry,pv.copilot.launch) || !pv_allowed(pv.entry,pv.copilot.id)) return 0;
     json_t *choice=json_pack("{s:s,s:s,s:b,s:s,s:I}","selected",pv.copilot.launch,"id",pv.copilot.id,
         "responses",pv.copilot.responses,"effort",pv.copilot.effort,"output_limit",(json_int_t)pv.copilot.output_limit);

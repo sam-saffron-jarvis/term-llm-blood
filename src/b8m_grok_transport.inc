@@ -1,7 +1,7 @@
 /* Scoped Grok inference catalog, not the account or public catalog. The
  * already-admitted mount, bearer and turn deadline stay in d33's snapshot. */
 uint64_t term_b8m_grok_catalog(const uint8_t *mount, size_t n) {
-    if (pv.running || pv.sdk || reviewing || pv.rebind || strcmp(pv.name,"grok") ||
+    if (pv.running || pv.sdk || reviewing || pv.rebind || !b8o_selected_is("grok") || !b8o_delegated_provider() ||
         pv.delegated.phase != D33_READY || pv.delegated.grok_stage || !*pv.delegated.model ||
         strcmp(pv.delegated.model,pv.grok_launch) || !pv_allowed(pv.entry,pv.delegated.model) ||
         n < 2 || n >= sizeof pv.grok_mount || mount[0] != '/' || mount[n-1] == '/' || memchr(mount,0,n)) return 0;
@@ -16,7 +16,7 @@ uint64_t term_b8m_grok_catalog(const uint8_t *mount, size_t n) {
 
 uint64_t term_b8m_grok_bind(const uint8_t *mount, size_t n, const uint8_t *model, size_t ml,
                              const uint8_t *effort, size_t el, uint64_t output_limit) {
-    if (pv.running || pv.sdk || reviewing || pv.rebind || strcmp(pv.name,"grok") ||
+    if (pv.running || pv.sdk || reviewing || pv.rebind || !b8o_selected_is("grok") || !b8o_delegated_provider() ||
         pv.delegated.phase != D33_READY || pv.delegated.grok_stage != B8M_RESOLVE ||
         n != strlen(pv.grok_mount) || memcmp(mount,pv.grok_mount,n) ||
         !ml || ml >= sizeof pv.delegated.grok_model || memchr(model,0,ml) ||

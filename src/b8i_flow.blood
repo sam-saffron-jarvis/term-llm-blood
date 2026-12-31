@@ -2,11 +2,11 @@ namespace harness
 
 // Called after d33_route and d34_compatible. A selected mount may not import
 // alternate routes, model aliases or unimplemented server-side settings.
-priv fn b8i_discovery_config(doc: str, model: str) -> bool fails { std.json.Bad, D33PolicyInvalid } {
+priv fn b8i_discovery_config(doc: str, model: str, name: str = "copilot") -> bool fails { std.json.Bad, D33PolicyInvalid } {
     let root = std.json.Cursor.new(doc)
     let providers = d33_policy_required(root,"providers")?
     while (providers.next_elem()?) is .Some(provider) {
-        if d33_policy_required(provider,"id")?.as_str()? != "copilot" { continue }
+        if d33_policy_required(provider,"id")?.as_str()? != name { continue }
         let routes = d33_policy_required(provider,"routes")?
         while (routes.next_elem()?) is .Some(route) {
             if d33_policy_required(route,"profile")?.as_str()? != "copilot" { return false }
@@ -30,9 +30,10 @@ priv fn b8i_discovery_config(doc: str, model: str) -> bool fails { std.json.Bad,
 }
 
 priv fn b8i_catalog_begin(mut stream: AskStream, doc: str, mount: str, model: str) -> Result<bool,str> needs { ImageNative } {
-    let supported = b8i_discovery_config(doc,model) catch { _ => false }
-    if !supported { return .Err("unsupported Copilot proxy discovery configuration") }
-    stream.b8i_policy = d33_model_policy(doc,"copilot")?
+    let invalid = "unsupported Copilot proxy discovery configuration"
+    let supported = b8i_discovery_config(doc,model,stream.d33_name) catch { _ => return .Err(invalid) }
+    if !supported { return .Err(invalid) }
+    stream.b8i_policy = d33_model_policy(doc,stream.d33_name)?
     if ImageNative.b8i_copilot_catalog(std.bytes.of_str(mount)) != 1 {
         return .Err("cannot start scoped Copilot catalog request")
     }
@@ -67,7 +68,7 @@ priv fn b8i_catalog_poll(mut stream: AskStream, status: u64) -> Result<bool,str>
 priv fn b8i_send(stream: AskStream, body: str, target: B8iModel) -> Result<bool,str> needs { ImageNative } {
     if !stream.builtin_models.is_empty() {
         let role = AgentProfile { source: "builtin", allowed_models: stream.builtin_models.clone() }
-        let _ = builtin_model_check(role,"copilot",target.id)?
+        let _ = builtin_model_check(role,stream.d33_name,target.id)?
     }
     let wire = b8i_copilot_wire(body,target.id,target.responses,target.effort,target.output_limit,stream.b8i_engine_turn)?
     if ImageNative.b8i_copilot_submit(std.bytes.of_str(target.id),if target.responses { 1 } else { 0 },
@@ -86,7 +87,7 @@ priv fn b8i_replay_target(doc: str, selected: str) -> Result<B8iModel,str> fails
 
 // Never rediscover during a tool continuation. Only the native, completed
 // in-turn binding may return these fields; none are read from tool output.
-priv fn b8i_copilot_round(stream: AskStream, body: str, ms: u64, followup: bool) -> Result<bool,str> needs { ImageNative } {
+priv fn b8i_copilot_round(mut stream: AskStream, body: str, ms: u64, followup: bool) -> Result<bool,str> needs { ImageNative } {
     let out = std.bytes.Bytes.zeroed(1024)
     let n = ImageNative.b8i_round(if followup { 1 } else { 0 },ms,mut out.slice_mut(0,out.len()))
     if n == 1 { return .Ok(false) }
@@ -96,6 +97,7 @@ priv fn b8i_copilot_round(stream: AskStream, body: str, ms: u64, followup: bool)
     let model = d33_request_model(body)?
     let replay = b8i_replay_target(doc,model) catch { _ => return .Err(invalid) }
     let target = replay?
+    stream.d33_name = d33_provider_name()?
     b8i_send(stream,body,target)
 }
 

@@ -11,7 +11,8 @@ extern int b8h_grok_config(json_t *, json_t *, const char *);
 extern int b8i_copilot_config(json_t *, json_t *, const char *);
 static int b8i_headers(const json_t *);
 static int d33_http_request(int phase, const char *url, const char *wire, const json_t *request) {
-    const int grok_stream = phase == D33_STREAM && !strcmp(pv.name,"grok");
+    if (!b8o_delegated_provider()) return 0;
+    const int grok_stream = phase == D33_STREAM && b8o_selected_is("grok");
     const int discovery = phase == D33_DISCOVERY;
     uint64_t now = oc_ms();
     if (!now || now >= pv.delegated.deadline) return 0;
@@ -54,11 +55,14 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     if (!pv.sdk) return 3;
     if (ml && (json_is_true(json_object_get(pv.entry,"use_websocket")) || *field(pv.entry,"service_tier"))) return 3;
     if (ml && !strcmp(pv.name,"chatgpt")) return 3;
-    const int copilot = ml && !strcmp(pv.name,"copilot");
-    if (copilot && (reviewing || pv.rebind || strcmp(pv.spec->name,"copilot") ||
+    const int copilot = ml && b8o_selected_is("copilot");
+    const int grok = ml && b8o_selected_is("grok");
+    if (ml && ((!copilot && !strcmp(pv.spec->name,"copilot")) ||
+              (!grok && !strcmp(pv.spec->name,"grok")))) return 3;
+    if (copilot && (reviewing || pv.rebind ||
         strlen(pv.copilot.launch)!=ml || memcmp(model,pv.copilot.launch,ml) ||
         !b8i_copilot_config(pv.root,pv.entry,pv.copilot.launch))) return 3;
-    if (ml && !strcmp(pv.name,"grok") && (reviewing || pv.rebind || strcmp(pv.spec->name,"grok") ||
+    if (grok && (reviewing || pv.rebind ||
         strlen(pv.grok_launch)!=ml || memcmp(model,pv.grok_launch,ml) ||
         !b8h_grok_config(pv.root,pv.entry,pv.grok_launch))) return 3;
     // Keep Go's alias/effort resolver when a provider needs custom model metadata.
@@ -81,6 +85,7 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
         strlen(token)>=sizeof pv.delegated.token) return 3;
     pv.sdk = 0;
     pv.delegated.phase=D33_DISCOVERY;
+    strcpy(pv.delegated.provider,pv.name);
     if (ml) {
         memcpy(pv.delegated.model,model,ml);
         if (!pv_allowed(pv.entry,pv.delegated.model)) goto fail;
@@ -105,13 +110,13 @@ fail:
 }
 uint64_t term_d33_name(uint8_t *out,size_t cap) {
     size_t n=strlen(pv.name);
-    if (!pv.delegated.phase || n>cap) return 0;
+    if (!b8o_delegated_provider() || n>cap) return 0;
     memcpy(out,pv.name,n);return n;
 }
 uint64_t term_d33_read(uint8_t *out,size_t cap) {
     long code=0;
     int phase=pv.delegated.phase;
-    if ((phase!=D33_DISCOVERY && phase!=D33_CATALOG) || !pv.running || !pv.easy ||
+    if ((phase!=D33_DISCOVERY && phase!=D33_CATALOG) || !b8o_delegated_provider() || !pv.running || !pv.easy ||
         curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || code!=200 ||
         !pv.length || pv.length>cap ||
         (pv.copilot.stage && !pv.copilot.get_complete) ||
@@ -133,7 +138,7 @@ uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,siz
     if (tl >= sizeof settings || (tl && (strcmp(pv.name,"gemini") || !len || memchr(thinking,0,tl)))) return 0;
     if (tl) memcpy(settings,thinking,tl);
     settings[tl]=0;
-    if (pv.copilot.stage || pv.delegated.phase!=D33_READY || pv.running || !n || n>512 || mount[0]!='/' ||
+    if (pv.copilot.stage || pv.delegated.phase!=D33_READY || !b8o_delegated_provider() || pv.running || !n || n>512 || mount[0]!='/' ||
         mount[n-1]=='/' || memchr(mount,0,n) || !sl || sl>4096 || suffix[0]!='/' ||
         memchr(suffix,0,sl) || len>GPT_LIMIT || (!!len != !!*pv.delegated.model)) return 0;
     char url[6800];
@@ -141,10 +146,10 @@ uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,siz
     if (end<1 || !img_valid_root(url) || (size_t)end+sl>=sizeof url) return 0;
     memcpy(url+end,suffix,sl);url[end+sl]=0;
     if (!len) return d33_http(D33_CATALOG,url,NULL);
-    const int grok = !strcmp(pv.name,"grok");
+    const int grok = b8o_selected_is("grok");
     if (grok && (sl != sizeof("/responses") - 1 || memcmp(suffix,"/responses",sl) ||
-        (pv.delegated.grok_stage != B8M_NONE &&
-         (pv.delegated.grok_stage != B8M_BOUND || n != strlen(pv.grok_mount) || memcmp(mount,pv.grok_mount,n))))) return 0;
+        (pv.delegated.grok_stage != B8M_NONE && pv.delegated.grok_stage != B8M_BOUND) ||
+        (pv.grok_mount[0] && (n != strlen(pv.grok_mount) || memcmp(mount,pv.grok_mount,n))))) return 0;
     json_t *message=json_loadb((const char*)body,len,JSON_REJECT_DUPLICATES,NULL);
     const char *selected=pv.delegated.model;
     if (grok) {

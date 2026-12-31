@@ -51,7 +51,7 @@ static struct ProviderState {
     size_t grok_bytes;
     char grok_launch[257], grok_mount[513], grok_session[33];
     struct {
-        char root[2048], token[8192], model[257];
+        char root[2048], token[8192], model[257], provider[256];
         uint64_t deadline;
         int phase;
         enum B8mGrokStage grok_stage;
@@ -69,6 +69,29 @@ static struct ProviderState {
     char *bytes; size_t length, capacity;
     const char *sdk_bytes; size_t sdk_length;
 } pv;
+
+// The installed codec is separate from the selected provider key. All
+// delegated operations retain the exact key that opened the transfer.
+static int b8o_selected_is(const char *codec) {
+    const char *kind = b8o_scoped_kind(pv.root,pv.name);
+    return kind && pv.spec && !strcmp(kind,codec) && !strcmp(pv.spec->name,codec);
+}
+static int b8o_delegated_provider(void) {
+    return pv.delegated.phase && !strcmp(pv.delegated.provider,pv.name);
+}
+
+// Read the installed codec, never a discovery hint. The exact selection is
+// still exposed separately by term_d33_name and remains the policy key.
+uint64_t term_b8o_profile(void) {
+    if (!pv.spec || !pv.root) return 1;
+    const char *kind = b8o_scoped_kind(pv.root, pv.name);
+    if (!kind) return 1;
+    if (strcmp(kind, pv.spec->name)) return 0;
+    if (!strcmp(kind, "grok")) return 2;
+    if (!strcmp(kind, "copilot")) return 3;
+    return 0;
+}
+
 static const char *field(json_t *obj,const char *key) {
     json_t *v=json_object_get(obj,key);const char *s=json_string_value(v);
     return s && strlen(s)==json_string_length(v) ? s : "";
@@ -311,7 +334,8 @@ static int delegated_config(const struct ProviderState *next) {
 static int d33_can_rebind(const struct ProviderState *next,const char *model) {
     const char *name=next->name;
     if(pv_d33_mode(next->root,name)!=1 || strlen(model)>=sizeof next->delegated.model ||
-       !strcmp(name,"chatgpt") || !strcmp(name,"copilot") || !strcmp(name,"grok"))return 0;
+       !strcmp(name,"chatgpt") || !strcmp(name,"copilot") || !strcmp(name,"grok") ||
+       b8o_scoped_kind(next->root,name))return 0;
     // Match the inference (not catalog) pre-dispatch gates in term_d33_start.
     json_t *entry=next->entry;
     if(json_is_true(json_object_get(entry,"use_websocket")) || *field(entry,"service_tier") ||
@@ -391,14 +415,16 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
             oc_clear_signatures();
             explicit_bzero(&pv.oc,sizeof pv.oc);
         }else if(pv.oc.scoped_replay)b8f_forget_scope();
+        const char *scoped_kind=b8o_scoped_kind(pv.root,name);
         pv.grok_launch[0]=0;
-        if(foreground && !strcmp(name,"grok") && !strcmp(pv.spec->name,"grok") &&
+        if(foreground && scoped_kind && !strcmp(scoped_kind,"grok") &&
             ml<sizeof pv.grok_launch) memcpy(pv.grok_launch,id,ml+1);
         if(pv.copilot.attempted)b8h_drop_items();
         explicit_bzero(&pv.copilot,sizeof pv.copilot);
         explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
-        if(!mode && !strcmp(name,"copilot") && !strcmp(pv.spec->name,"copilot") &&
-            ml<sizeof pv.copilot.launch) memcpy(pv.copilot.launch,id,ml+1);
+        if(!mode && scoped_kind && !strcmp(scoped_kind,"copilot") &&
+            (foreground || !strcmp(name,"copilot")) && ml<sizeof pv.copilot.launch)
+            memcpy(pv.copilot.launch,id,ml+1);
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
         if(!mode && (named_oc || (!strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go"))) &&
             ml<sizeof pv.oc.launch) memcpy(pv.oc.launch,id,ml+1);
@@ -429,7 +455,7 @@ static int http_start_impl(const char *url,const char *body,uint64_t ms,int publ
     if(!url || !ms || ms>86400000 || (public_metadata && (body || pv.headers || pv.easy || pv.multi)))return -1;
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
     const char *accept = !body ? "Accept: application/json" :
-        pv.copilot.stage == B8I_POST || (pv.delegated.phase && !strcmp(pv.name,"grok")) ||
+        pv.copilot.stage == B8I_POST || (b8o_delegated_provider() && b8o_selected_is("grok")) ||
         (pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI)) ?
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
     if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
@@ -538,10 +564,10 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
     // Only a fully received, decoded tool batch can continue a scoped turn.
-    if(pv.delegated.phase==D33_STREAM && pv.grok_mount[0] && !strcmp(pv.name,"grok") &&
+    if(pv.delegated.phase==D33_STREAM && b8o_delegated_provider() && b8o_selected_is("grok") && pv.grok_mount[0] &&
        status==200 && cap && result<=cap && b8h_grok_calls_pending())
         pv.grok_replay=pv.delegated;
-    if(pv.copilot.stage==B8I_POST && status==200 && cap && result<=cap && b8i_tool_batch_complete())
+    if(pv.copilot.stage==B8I_POST && b8o_delegated_provider() && status==200 && cap && result<=cap && b8i_tool_batch_complete())
         pv.copilot_replay=pv.delegated;
     if(pv.oc.live && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
         pv.oc.live_confirmed=1;

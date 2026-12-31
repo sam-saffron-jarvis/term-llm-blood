@@ -26,6 +26,7 @@ uint64_t term_a35_start(const uint8_t *model, size_t ml, uint64_t tools, uint64_
     pv.acy_tools = tools != 0;
     pv.delegated.deadline = now + ms;
     pv.delegated.phase = D33_READY;
+    strcpy(pv.delegated.provider, pv.name);
     pv.sdk = 0;
     if (!pv.agy_delegated)
         return a35_worker(NULL);

@@ -673,6 +673,22 @@ const PvSpec *b8k_named_spec(json_t *root, const char *name) {
     return spec && pv_uses_sdk(root, name) == 1 ? spec : NULL;
 }
 
+/* Only the exact configured name contributes type provenance. Discovery can
+ * confirm it, but must not promote an untyped alias to a subscription codec. */
+const char *b8o_scoped_kind(json_t *root, const char *name) {
+    // Go reserves debug for an internal provider and rejects gemini-cli.
+    if (!identifier(name, 64, "-_") || opencode_part(name) ||
+        !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
+    json_t *entry = pv_entry(root, name);
+    const PvSpec *spec = entry_spec(entry, name);
+    if (!spec || (strcmp(spec->name, "grok") && strcmp(spec->name, "copilot"))) return NULL;
+    if (!strcmp(name, spec->name)) return spec->name;
+    const char *explicit_type = field(entry, "type");
+    return !pv_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) ? spec->name : NULL;
+}
+
+static int b8n_scoped_proxy_config(json_t *root);
+
 /* Classify only the already-validated choose() snapshot. proxy_route() also
  * returns SDK for unrelated selectors that Go must resolve; that does not
  * establish delegation for this provider. Match the exact selection here. */
@@ -686,7 +702,8 @@ int pv_d33_mode(json_t *root, const char *name) {
     const PvSpec *spec = entry_spec(entry, name);
     if (!spec) return -1;
     int named = entry && !pv_spec(name) && !strcmp(spec->name, "openai_compatible");
-    if (!named) {
+    const char *scoped_kind = b8o_scoped_kind(root, name);
+    if (!named && !scoped_kind) {
         if (strcmp(spec->name, name)) return 0;
         size_t i = 0;
         while (canonical[i] && strcmp(name, canonical[i])) ++i;
@@ -701,11 +718,15 @@ int pv_d33_mode(json_t *root, const char *name) {
     json_t *list = json_object_get(proxy, "providers");
     json_t *direct = json_object_get(proxy, "direct");
     if (list ? !has(list, name) : has(direct, name)) return 0;
-    /* Go also honors the compatible profile as a direct exception; it is
-     * never an allowlist shortcut for a named provider. */
-    if (named && has(direct, "openai-compatible")) return 0;
+    /* Go also honors the route profile as a direct exception. The profile
+     * is never an allowlist shortcut for a named provider. */
+    if ((named && has(direct, "openai-compatible")) ||
+        (scoped_kind && has(direct, scoped_kind))) return 0;
     if ((list && scalar_type_ambiguous(name)) ||
         !strncasecmp(skip_space(url), "srv://", 6)) return 0;
+    // Named catalogs use the same caller-token and tag admission as named
+    // inference. Do not tighten the older canonical catalog behavior.
+    if (scoped_kind && strcmp(name, scoped_kind) && !b8n_scoped_proxy_config(root)) return 0;
 
     int ref = ref_kind(token, 1);
     if (ref < 0 || !token_ok(token, 0)) return -1;

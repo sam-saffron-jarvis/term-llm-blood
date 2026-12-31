@@ -76,6 +76,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Select named OpenCode Go profiles through a proxy](B8l.md)** — Match the selected YAML name to the advertised proxy route for eligible unpinned models.
 - **[Resolve delegated Grok reasoning levels](B8m.md)** — Apply catalog effort settings and output caps while keeping ordinary model requests on their previous route.
 - **[Use tagged Grok and Copilot routes](B8n.md)** — Keep a proxy tag on the same authorized binding from discovery through tool follow-up.
+- **[Bind named Grok and Copilot profiles by their selected key](B8o.md)** — Use the profile name for discovery and authorization and its type for wire format.
 
 ## Where to look
 
