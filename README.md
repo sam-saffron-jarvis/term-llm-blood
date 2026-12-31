@@ -24,6 +24,10 @@ Type `/profile on` before the first turn in a fresh `chat @name`. Review the lis
 
 In a fresh eligible `chat @name`, decline the legacy startup grant and type `/profile code` before your first message. Review the list of tools. Model cells can use `await tools.read_file(...)` or `await swarm.run(...)` when eligible. Writes, script calls and teams still require their own approval. [Usage and limits](B4b.md).
 
+## Compact a working chat and resume it after restart
+
+Start a fresh `chat --session-db ./history.db`, enable `/continuity on` before the first turn, and use `/compact` to trim older exchanges. Resume with the same database and `--resume`. A completed tool result can return as evidence, never as permission to run it again. [Usage and limits](B5a.md).
+
 ## Where to look
 
 - `src/` — Blood application and C host bindings. Start with `entry.blood`, `chat_session.blood`, `code_turn.blood` and `swarm_turn.blood`.

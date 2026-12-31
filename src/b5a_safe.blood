@@ -1,0 +1,259 @@
+namespace harness
+
+priv const B5A_SAFE_DIALOGUE: u64 = 8192
+priv const B5A_SAFE_READ: u64 = 4096
+priv const B5A_SAFE_SUMMARY: u64 = 4096
+priv const B5A_SAFE_ARGUMENTS: u64 = 1024
+priv const B5A_SAFE_CONTEXT_BYTES: u64 = 65536
+priv const B5A_SAFE_TURNS: u64 = 32
+priv const B5A_SAFE_ROUNDS: u64 = 8
+priv const B5A_SAFE_PAIRS: u64 = 8
+priv const B5A_SAFE_OMITTED: str = "[Text omitted by continuity privacy or size limit.]"
+priv const B5A_SAFE_RESULT_OMITTED: str = "[Completed historical call; result text omitted by continuity.]"
+priv const B5A_SAFE_PATH_OMITTED: str = "[path omitted by continuity]"
+
+priv fn b5a_safe_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn b5a_safe_key(key: str) -> bool {
+    if session_credential_key(key) { return true }
+    for suffix in ["password", "passphrase", "passwd", "credential", "credentials", "token", "secret", "api_key", "api-key", "private_key", "private-key", "access_key", "access-key", "client_secret"] {
+        if key == suffix || key.ends_with("_$suffix") || key.ends_with("-$suffix") { return true }
+    }
+    key == "apikey" || key == "privatekey" || key == "cookie" || key == "set-cookie" || key == "proxy-authorization"
+}
+
+// This is conservative recognizable-secret filtering, not an arbitrary-secret
+// detector. It is a second boundary after selecting trusted, narrow origins.
+// In particular never pass instructions, attachments, state, grants, or output
+// from external/scripting tools to this text function as a means of saving them.
+priv fn b5a_safe_text(text: str, cap: u64 = B5A_SAFE_DIALOGUE) -> str {
+    if text.len() > cap { return B5A_SAFE_OMITTED }
+    for c in text.chars() {
+        if (c < 0x20 && c != 9 && c != 10) || (c >= 0x7f && c <= 0x9f) || chat_key_hidden(c) ||
+            (c >= 0x200b && c <= 0x200d) || c == 0x2060 || c == 0xfffd ||
+            (b33_is_space(c) && c != 9 && c != 10 && c != 32) {
+            return B5A_SAFE_OMITTED
+        }
+    }
+    if session_safe_text(text, cap) != text { return B5A_SAFE_OMITTED }
+    let lower = std.text.lower(text)
+    for marker in ["github_pat_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "xoxb-", "xoxp-", "sk-proj-", "sk-ant-", "sk_live_", "sk_test_", "sk-", "glpat-", "npm_", "pypi-", "akia", "asia", "aiza", "eyj", "bearer ", "bearer\t", "bearer\n", "basic auth", "data:image/", "data:audio/", "data:application/", "://", "-----begin ", "-----end ", "<<<<<", ">>>>>", "\\x1b", "\\u001b"] {
+        if lower.contains(marker) {
+            // Some prefixes are normal substrings (e.g. 'Asia', 'eyj').
+            // Require a token-length spelling for these short signatures.
+            if marker == "sk-" || marker == "npm_" || marker == "akia" || marker == "asia" || marker == "aiza" || marker == "eyj" {
+                let start: u64 = 0
+                while start < lower.len() {
+                    let at = lower.find_from(marker, start) ?? lower.len()
+                    if at == lower.len() { break }
+                    let end = at + marker.len()
+                    start = end
+                    while start < lower.len() && b5a_safe_word_byte(lower.byte(start)) { start += 1 }
+                    if start - at >= 16 && (at == 0 || !b5a_safe_word_byte(lower.byte(at - 1))) { return B5A_SAFE_OMITTED }
+                }
+                continue
+            }
+            return B5A_SAFE_OMITTED
+        }
+    }
+    // Identify inline, quoted and prefixed assignment labels, including the
+    // `12: ` prefix attached by the native reader. Keep benign prose verbatim.
+    for at in 0..lower.len() {
+        if lower.byte(at) != ':' && lower.byte(at) != '=' { continue }
+        let end = at
+        while end > 0 {
+            let b = lower.byte(end - 1)
+            if b != ' ' && b != '\t' && b != '\n' && b != '"' && b != 39 && b != 96 { break }
+            end -= 1
+        }
+        let begin = end
+        while begin > 0 && b5a_safe_word_byte(lower.byte(begin - 1)) { begin -= 1 }
+        if begin < end && b5a_safe_key(lower[begin..end]) { return B5A_SAFE_OMITTED }
+    }
+    text.clone()
+}
+
+// Only simple relative paths. This never replaces native path enforcement.
+// Do not retain hidden, config, key, database, environment, credential,
+// auth or similarly named paths even if a live read was explicitly allowed.
+priv fn b5a_safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 512 || b5a_safe_text(path,512) != path { return false }
+    for part in std.text.lower(path).split("/") {
+        if part.is_empty() || part.starts_with(".") || part.contains(".env") || part.contains(".b5a-") { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !b5a_safe_word_byte(b) && b != '.' { return false }
+        }
+        for term in ["secret", "credential", "password", "private", "token", "auth", "config", "cookie", "vault", "id_rsa", "id_ed25519", "keyring"] {
+            if part.contains(term) { return false }
+        }
+        for suffix in [".env", ".key", ".pem", ".p12", ".pfx", ".kdbx", ".db", ".sqlite", ".sqlite3", "-journal", "-wal", "-shm"] {
+            if part.ends_with(suffix) { return false }
+        }
+    }
+    true
+}
+
+// Only documented native read_file/write_file keys, checked after decoding.
+// The input's bytes are preserved when every known field is safe. Otherwise
+// projection uses valid minimal arguments with explicit omitted values.
+priv fn b5a_safe_args(args: str, reader: bool) -> (str,bool) fails { std.json.Bad } {
+    let omitted_path = std.json.encode(B5A_SAFE_PATH_OMITTED)
+    let omitted_content = std.json.encode(B5A_SAFE_OMITTED)
+    let fallback = if reader { "{\"path\":$omitted_path}" } else { "{\"path\":$omitted_path,\"content\":$omitted_content}" }
+    if args.len() > B5A_SAFE_ARGUMENTS { return (fallback,false) }
+    let docs = std.json.Cursor.new(args)
+    let .Some(doc) = docs.next_doc()? else { return (fallback,false) }
+    if !docs.at_end() || doc.kind()? != .Object { return (fallback,false) }
+    let path = ""
+    let content = ""
+    let seen_path = false
+    let seen_content = false
+    let seen_first = false
+    let seen_last = false
+    while (doc.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key == "path" && !seen_path {
+            seen_path = true
+            path = field.value.as_str()?
+        } else if !reader && key == "content" && !seen_content {
+            seen_content = true
+            content = field.value.as_str()?
+        } else if reader && key == "start_line" && !seen_first {
+            seen_first = true
+            let _ = field.value.as_i64()?
+        } else if reader && key == "end_line" && !seen_last {
+            seen_last = true
+            let _ = field.value.as_i64()?
+        } else { return (fallback,false) }
+    }
+    if !seen_path || (!reader && !seen_content) { return (fallback,false) }
+    let path_ok = b5a_safe_path(path)
+    if path_ok && b5a_safe_text(args,B5A_SAFE_ARGUMENTS) == args &&
+        (reader || b5a_safe_text(content,B5A_SAFE_ARGUMENTS) == content) { return (args.clone(),true) }
+    if !path_ok { return (fallback,false) }
+    let label = std.json.encode(path)
+    if reader { return ("{\"path\":$label}",false) }
+    ("{\"path\":$label,\"content\":$omitted_content}",true)
+}
+
+priv fn b5a_safe_write_result(result: str) -> bool {
+    if !result.starts_with("Wrote ") || !result.ends_with(" bytes.") || result.len() < 14 || result.len() > 20 { return false }
+    let amount = result[6..result.len() - 7]
+    let count: u64 = 0
+    for i in 0..amount.len() {
+        let b = amount.byte(i)
+        if b < '0' || b > '9' { return false }
+        count = count * 10 + (b - '0').to_u64()
+    }
+    amount.len() > 0 && count <= 1048576 && (amount.len() == 1 || amount.byte(0) != '0')
+}
+
+// Called only after a trusted native dispatch completed. This signature is
+// not a grant, does not execute tools and never sees approval input. Sanitize
+// the call and matching result together: never create an orphan tool message.
+priv fn b5a_safe_pair(id: str, name: str, args: str, result: str, read_body: bool = false) -> Option<B5APair> {
+    if id.is_empty() || id.len() > 128 || b5a_safe_text(id,128) != id { return .None }
+    for i in 0..id.len() {
+        if !b5a_safe_word_byte(id.byte(i)) { return .None }
+    }
+    let reader = name == "read_file"
+    if !reader && name != "write_file" { return .None }
+    let (arguments, path_ok) = b5a_safe_args(args,reader) catch {
+        _ => b5a_safe_args("{}",reader) catch { _ => return .None },
+    }
+    let safe_result = if reader {
+        if path_ok && read_body && !result.is_empty() && result != B5A_SAFE_OMITTED && b5a_safe_text(result,B5A_SAFE_READ) == result {
+            result.clone()
+        } else { B5A_SAFE_RESULT_OMITTED }
+    } else if b5a_safe_write_result(result) { result.clone() } else { B5A_SAFE_RESULT_OMITTED }
+    .Some(B5APair { id: id.clone(), name: name.clone(), arguments: move arguments, result: move safe_result })
+}
+
+priv fn b5a_safe_round(round: B5ARound, read_body: bool = false) -> Option<B5ARound> {
+    if round.pairs.is_empty() || round.pairs.len() > B5A_SAFE_PAIRS { return .None }
+    let pairs: Vec<B5APair> = []
+    for call in round.pairs {
+        let .Some(pair) = b5a_safe_pair(call.id,call.name,call.arguments,call.result,read_body) else { return .None }
+        for prior in pairs { if prior.id == pair.id { return .None } }
+        pairs.push(move pair)
+    }
+    .Some(B5ARound { content: b5a_safe_text(round.content), pairs: move pairs })
+}
+
+// Fail closed when reading typed companion data. Reapply the projection and
+// require a fixed point. JSON shape, binding and compare-and-swap checks are
+// independent store responsibilities, not a consequence of filtering text.
+priv fn b5a_safe_context(context: B5AContext) -> bool {
+    if context.turns.len() > B5A_SAFE_TURNS || b5a_safe_text(context.summary,B5A_SAFE_SUMMARY) != context.summary { return false }
+    let raw = context.summary.len()
+    let ids: Vec<str> = []
+    for turn in context.turns {
+        if turn.user.is_empty() || turn.assistant.is_empty() || turn.rounds.len() > B5A_SAFE_ROUNDS ||
+            b5a_safe_text(turn.user) != turn.user || b5a_safe_text(turn.assistant) != turn.assistant { return false }
+        raw += turn.user.len() + turn.assistant.len()
+        if raw > B5A_SAFE_CONTEXT_BYTES { return false }
+        for round in turn.rounds {
+            if b5a_safe_text(round.content) != round.content || round.pairs.is_empty() || round.pairs.len() > B5A_SAFE_PAIRS { return false }
+            raw += round.content.len()
+            for pair in round.pairs {
+                let .Some(safe) = b5a_safe_pair(pair.id,pair.name,pair.arguments,pair.result,true) else { return false }
+                if safe.arguments != pair.arguments || safe.result != pair.result { return false }
+                raw += pair.id.len() + pair.name.len() + pair.arguments.len() + pair.result.len()
+                if raw > B5A_SAFE_CONTEXT_BYTES { return false }
+                for id in ids { if id == pair.id { return false } }
+                ids.push(pair.id.clone())
+            }
+        }
+    }
+    std.json.encode(context).len() <= B5A_SAFE_CONTEXT_BYTES
+}
+
+test "continuity preserves safe text byte-for-byte and never keeps oversized prefixes" {
+    let text = "  Keep 雪 and token counts.\n\tnotes  "
+    assert b5a_safe_text(text) == text
+    assert b5a_safe_text(text,text.len()) == text
+    assert b5a_safe_text(text,text.len()-1) == B5A_SAFE_OMITTED
+    for secret in ["1: APP_DB_PASSWORD = example", "notes {\"access_token\" \n : \"example\"}",
+        "sk-abcdefghijklmnop12345", "Bearer\texample", "API_KEY:\u{a0}example", "alice\u{200b} Bob", "\x1b[31mhidden",
+        "example\rpassword=x", "https://example.invalid", "ghp_examplereload", "<<<<< FILE: example >>>>>"] {
+        assert b5a_safe_text(secret) == B5A_SAFE_OMITTED
+    }
+}
+
+test "continuity omits sensitive tool fields without splitting or fabricating a call result" {
+    let round = B5ARound { content: "", pairs: [
+        B5APair { id: "call_1", name: "read_file", arguments: r#"{ "path": "notes.txt", "start_line": 2 }"#,
+            result: "2: read evidence R1825" },
+        B5APair { id: "call_2", name: "read_file", arguments: r#"{"path":".env"}"#,
+            result: "1: secret even without a detectable label" },
+        B5APair { id: "call_3", name: "write_file", arguments: r#"{"path":"done.txt","content":"DB_\u0050ASSWORD=value"}"#,
+            result: "Wrote 17 bytes." },
+    ] }
+    let .Some(safe) = b5a_safe_round(round,true) else { assert false; return }
+    assert safe.pairs.len() == 3
+    assert safe.pairs[0].id == "call_1" && safe.pairs[0].result == "2: read evidence R1825"
+    assert safe.pairs[0].arguments == r#"{ "path": "notes.txt", "start_line": 2 }"#
+    assert safe.pairs[1].id == "call_2" && safe.pairs[1].result == B5A_SAFE_RESULT_OMITTED
+    assert !safe.pairs[1].arguments.contains(".env")
+    assert safe.pairs[2].id == "call_3" && safe.pairs[2].result == "Wrote 17 bytes."
+    assert safe.pairs[2].arguments.contains("done.txt") && !safe.pairs[2].arguments.contains("value")
+    let context = B5AContext { turns: [B5ATurn { user: "Read notes", assistant: "Done", rounds: [safe] }] }
+    assert b5a_safe_context(context)
+}
+
+test "continuity validates stored payloads rather than accepting excess or excluded state" {
+    let .Some(pair) = b5a_safe_pair("r","read_file",r#"{"path":"notes.txt"}"#,
+        std.text.repeat("z",B5A_SAFE_READ+1),true) else { assert false; return }
+    assert pair.result == B5A_SAFE_RESULT_OMITTED
+    assert b5a_safe_pair("!","read_file",r#"{"path":"notes.txt"}"#,"1: data",true).is_none()
+    assert b5a_safe_pair("r","shell","{}","shell result").is_none()
+    let duplicate = B5ARound { pairs: [pair.clone(),pair.clone()] }
+    assert b5a_safe_round(duplicate,true).is_none()
+    assert !b5a_safe_context(B5AContext { summary: std.text.repeat("z",B5A_SAFE_SUMMARY+1) })
+    let bad = B5ARound { pairs: [B5APair { id: "r", name: "read_file", arguments: r#"{"path":"private.ini"}"#,
+        result: "1: not saved" }] }
+    assert !b5a_safe_context(B5AContext { turns: [B5ATurn { user: "Read notes", assistant: "Done", rounds: [bad] }] })
+}

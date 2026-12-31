@@ -1,0 +1,85 @@
+namespace harness
+
+// Bound sanitized fields staged per exchange, independently of transport
+// and companion-store encoded byte limits. Never split a tool call batch.
+priv const B5A_CAPTURE_BYTES: u64 = 32768
+
+// These success shapes originate in lt_read.c. Accepting
+// arbitrary text would admit denial/error receipts from the same dispatch.
+// The caller must separately establish foreground native provenance.
+priv fn b5a_capture_completed(name: str, receipt: str) -> bool {
+    if name == "read_file" {
+        if receipt == "No content in requested range." { return true }
+        let sep = receipt.find(": ") ?? 0
+        if sep == 0 || sep > 20 { return false }
+        return (std.num.parse_u64(receipt[..sep]) ?? 0) > 0
+    }
+    name == "write_file" && b5a_safe_write_result(receipt)
+}
+
+priv fn b5a_capture_bytes(round: B5ARound) -> u64 {
+    let bytes = round.content.len()
+    for pair in round.pairs {
+        bytes += pair.id.len() + pair.name.len() + pair.arguments.len() + pair.result.len()
+    }
+    bytes
+}
+
+priv fn b5a_capture_has_id(rounds: [B5ARound], id: str) -> bool {
+    for round in rounds {
+        for pair in round.pairs { if pair.id == id { return true } }
+    }
+    false
+}
+
+priv fn b5a_capture_batch(mut state: B5AState, calls: [CodeCall], results: [str], content: str) {
+    if state.pending.len() >= B5A_SAFE_ROUNDS || calls.is_empty() || calls.len() > B5A_SAFE_PAIRS ||
+        calls.len() != results.len() { return }
+    let bytes: u64 = 0
+    for saved in state.pending { bytes += b5a_capture_bytes(saved) }
+    let preamble = b5a_safe_text(content)
+    bytes += preamble.len()
+    if bytes > B5A_CAPTURE_BYTES { return }
+    let pairs: Vec<B5APair> = []
+    for i in 0..calls.len() {
+        let call = calls[i]
+        let receipt = results[i]
+        if !b5a_capture_completed(call.name, receipt) { return }
+        let .Some(pair) = b5a_safe_pair(call.id, call.name, call.arguments, receipt, call.name == "read_file") else { return }
+        // A reused ID must not make later wire reconstruction ambiguous.
+        for prior in pairs { if prior.id == pair.id { return } }
+        if b5a_capture_has_id(state.pending.view_of(), pair.id) { return }
+        for turn in state.working.turns {
+            if b5a_capture_has_id(turn.rounds.view_of(), pair.id) { return }
+        }
+        bytes += pair.id.len() + pair.name.len() + pair.arguments.len() + pair.result.len()
+        if bytes > B5A_CAPTURE_BYTES { return }
+        pairs.push(move pair)
+    }
+    state.pending.push(B5ARound { content: move preamble, pairs: move pairs })
+}
+
+test "continuity stages completed native pairs together without sensitive write payloads" {
+    let state = B5AState {}
+    let calls: Vec<CodeCall> = [CodeCall { id: "c-read", name: "read_file", arguments: r#"{"path":"notes.txt"}"# },
+        CodeCall { id: "c-write", name: "write_file", arguments: r#"{"path":"done.txt","content":"api_key=ephemeral-write-body"}"# }]
+    b5a_capture_batch(mut state, calls.view_of(), ["1: native evidence", "Wrote 28 bytes."], "Useful preamble")
+    assert state.pending.len() == 1 && state.pending[0].pairs.len() == 2
+    assert state.pending[0].pairs[0].id == "c-read" && state.pending[0].pairs[0].result == "1: native evidence"
+    assert state.pending[0].pairs[1].id == "c-write" && !state.pending[0].pairs[1].arguments.contains("ephemeral-write-body")
+    b5a_capture_batch(mut state, calls.view_of(), ["1: native evidence", "Wrote 28 bytes."], "Duplicate IDs")
+    assert state.pending.len() == 1
+}
+
+test "continuity drops an incomplete or denied native batch without orphan results" {
+    let state = B5AState {}
+    let calls: Vec<CodeCall> = [CodeCall { id: "c-read", name: "read_file", arguments: r#"{"path":"notes.txt"}"# },
+        CodeCall { id: "c-write", name: "write_file", arguments: r#"{"path":"done.txt","content":"sample"}"# }]
+    b5a_capture_batch(mut state, calls.view_of(), ["1: native evidence"], "")
+    b5a_capture_batch(mut state, calls.view_of(), ["1: native evidence", "Tool call denied by user"], "")
+    assert state.pending.is_empty()
+    assert !b5a_capture_completed("read_file", "Tool error: read interrupted")
+    assert !b5a_capture_completed("shell", "exit_code: 0")
+    assert !b5a_capture_completed("write_file", "Wrote invalid bytes.")
+    assert b5a_capture_completed("write_file", "Wrote 0 bytes.")
+}

@@ -23,14 +23,19 @@ needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser,
     if resume.is_some() && (!opts.agent.is_empty() || opts.skills.is_some()) {
         return cli_error("chat --resume cannot be combined with a new agent or --skills selection")
     }
-    // Load and project only an explicitly requested session, before any
-    // provider or tool setup. Fresh startup never reads the session store.
+    // Read the explicitly selected store before touching a provider. Legacy
+    // resume still projects visible dialogue only and loads no agent config.
     let session_id = ""
     let history: Vec<ChatMsg> = []
     let edit = ChatEdit {}
+    let restored: Option<B5ARecord> = .None
     if resume is .Some(selector) {
         let saved = match session_resume(session_db, selector) {
             .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        restored = match b5a_restore_record(session_db, saved) {
+            .Ok(value) => move value,
             .Err(message) => return cli_error(message),
         }
         let turns = saved.turns.view_of()
@@ -38,7 +43,27 @@ needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser,
         history = chat_resume_history(turns)
         edit = chat_recall_seed(turns)
     }
-    let effective = cfg.clone()
+    let base_cfg = cfg.clone()
+    let agent_selector = opts.agent.clone()
+    let provider_selector = opts.provider.clone()
+    let model_selector = opts.model.clone()
+    let b5a = B5AState { blocked: resume.is_some() || opts.system_set || opts.skills.is_some() }
+    if restored is .Some(record) {
+        if b5a_restore_overrides(record, opts) is .Err(message) { return cli_error(message) }
+        // Only a validated continuation may request the installed-profile
+        // projection that legacy resume deliberately skips in cli_main.
+        base_cfg = match load_config(path, true) {
+            .Ok(value) => config_command(value, "chat"),
+            .Err(message) => return cli_error(message),
+        }
+        if !base_cfg.sessions_enabled { return cli_error("session storage is disabled; cannot resume") }
+        agent_selector = record.owner.clone()
+        provider_selector = record.provider.clone()
+        model_selector = record.model.clone()
+        b5a = B5AState { enabled: true, restored: true, owner: record.owner.clone(), root: record.root.clone(),
+            nonce: record.nonce.clone(), turns: record.turns, working: record.context.clone() }
+    }
+    let effective = base_cfg.clone()
     let builtin_key = ""
     let agent_label = ""
     let session_agent = ""
@@ -60,10 +85,18 @@ needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser,
     let local_names = opts.local_names.clone()
     let code_enabled = opts.code_enabled
     let profile_code_allowed = true
-    if !opts.agent.is_empty() {
-        let profile = match agent_find_chat(cfg, opts.agent) {
+    if !agent_selector.is_empty() {
+        let profile = match agent_find_chat(base_cfg, agent_selector) {
             .Ok(value) => value,
-            .Err(message) => return cli_error(message),
+            .Err(message) => {
+                if restored.is_some() { return cli_error("continuity owner is not an available installed profile") }
+                return cli_error(message)
+            },
+        }
+        if restored is .Some(record) {
+            if !b5a_restore_profile(record, profile) {
+                return cli_error("continuity owner or installed profile root differs")
+            }
         }
         agent_label = profile.key.clone()
         if profile.source == "builtin" {
@@ -75,19 +108,25 @@ needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser,
         chat_root = profile.chat_root.clone()
         chat_developer = profile.chat_developer.clone()
         chat_inactive = std.text.join(profile.chat_inactive, ", ")
-        let named = resume.is_none() && profile.source == "user" && !chat_root.is_empty()
+        let named = profile.source == "user" && !chat_root.is_empty()
         if named {
             session_agent = profile.key.clone()
+            if !b5a.blocked && !b5a.restored {
+                b5a.owner = profile.key.clone()
+                b5a.root = chat_root.clone()
+            }
             // A profile discovery selector is inert at launch, even when
             // --tools or --skills independently selects a narrower surface.
             if local_contains("all,*,+", agent_skills.trim()) { agent_skills = "" }
             deny_skill_search = agent_has(profile.disabled.view_of(), "search_skills") ||
                 agent_has(profile.pref_disabled.view_of(), "search_skills")
-        }
+        } else { b5a.blocked = true }
         if named && !opts.tools_explicit {
             if opts.mcp.is_empty() && opts.mcp_sources.is_empty() && opts.initial.is_empty() {
                 installed = .Some(profile.clone())
             }
+        }
+        if named && resume.is_none() && !opts.tools_explicit {
             candidate_tools = t52_profile_tools(profile)
             if !candidate_tools.is_empty() {
                 candidate_memory = t52_memory_names(profile)
@@ -113,36 +152,40 @@ needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser,
         code_enabled = code
         profile_code_allowed = agent_code_allowed(profile)
         // A CLI provider selector overrides the whole profile provider/model pair.
-        if !opts.provider.is_empty() {
+        if !opts.provider.is_empty() && restored.is_none() {
             profile.provider = ""
             profile.model = ""
         }
-        effective = match agent_defaults(cfg, profile, "chat") {
+        effective = match agent_defaults(base_cfg, profile, "chat") {
             .Ok(value) => value,
             .Err(message) => return cli_error(message),
         }
-        if builtin_route_check(profile, effective, opts.provider, opts.model) is .Err(message) {
+        if builtin_route_check(profile, effective, provider_selector, model_selector) is .Err(message) {
             return cli_error(message)
         }
     }
-    let skills = if resume.is_some() { SkillRun {} } else {
+    let skills = if resume.is_some() && restored.is_none() { SkillRun {} } else {
         match skill_setup(effective, opts.skills, agent_skills, true) {
             .Ok(value) => value,
             .Err(message) => return cli_error(message),
         }
     }
     if deny_skill_search { skills.discover = false }
-    let name = pv_name(effective, opts.provider)
+    let name = pv_name(effective, provider_selector)
     let selected_model = if name == "chatgpt" || name == "ollama" {
-        resolve_model(effective, opts.provider, opts.model)
+        resolve_model(effective, provider_selector, model_selector)
     } else {
-        let (_, inline) = split_ask_provider_model(if opts.provider.is_empty() { effective.provider } else { opts.provider })
-        pv_model(effective, name, inline, opts.model)
+        let (_, inline) = split_ask_provider_model(if provider_selector.is_empty() { effective.provider } else { provider_selector })
+        pv_model(effective, name, inline, model_selector)
     }
     let model = match selected_model {
         .Ok(value) => value,
         .Err(message) => return cli_error(message),
     }
+    if b5a.restored && (name != provider_selector || model != model_selector) {
+        return cli_error("continuity model no longer resolves to the saved route")
+    }
+    if !b5a_route_supported(name, model) { b5a.blocked = true }
     let system = if !chat_root.is_empty() {
         let resolved: Result<str,str> = if opts.system_set {
             // Preserve the literal CLI override without reading unused memory.
@@ -236,6 +279,7 @@ needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser,
     }
     let max_turns = opts.max_turns ?? effective.chat_max_turns
     let s = ChatState {
+        b5a: move b5a,
         builtin_key: move builtin_key,
         agent_label: move agent_label,
         builtin_models: move builtin_models,
@@ -312,6 +356,11 @@ needs { ConfigYaml, ProfileNative, ImageNative, McpNative, CodeNative, MdParser,
     }
     if s.guard.warning { s.notice = "warning: Guardian unavailable; using prompt mode (check policy and provider)" }
     if mcp_start(mut s,opts,path) is .Err(err) { return cli_error(err) }
+    if s.b5a.restored {
+        let notice = "Operational continuity restored; retained context is sent with new requests, not executed. No tool approvals were restored."
+        std.sys.Stdio.eprintln("term-llm: $notice")
+        if s.notice.is_empty() { s.notice = move notice }
+    }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return cli_error("cannot watch terminal signals"),
     }

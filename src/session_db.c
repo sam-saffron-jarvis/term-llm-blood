@@ -389,3 +389,18 @@ done:
     out[0] = '+';
     return reply.used;
 }
+
+/* Continuity reads precisely the broker's verified private/offline projection.
+ * No migration, attaching another DB, or new schema objects on disk. */
+sqlite3 *b5a_projection(const char *path, const struct stat *identity, bool *go) {
+    sqlite3 *db = NULL;
+    bool named = false;
+    if (!open_db(path, false, &db) || !same_file(path, identity) || !sql(db, "BEGIN"))
+        goto failed;
+    *go = d22_table(db, "schema_version") == 1;
+    if (*go ? d22_projection(db) != 0 : !verify_store(db, &named)) goto failed;
+    return db;
+failed:
+    close_db(db);
+    return NULL;
+}

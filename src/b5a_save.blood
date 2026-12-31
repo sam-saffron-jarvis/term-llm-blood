@@ -1,0 +1,86 @@
+namespace harness
+
+priv const B5A_DISK_ERROR: str = "continuity unavailable"
+priv const B5A_DISK_WARNING: str = "warning: Continuity save not confirmed. Check effects; restart or /continuity off."
+
+priv fn b5a_native(op: str, path: str, packet: str) -> Result<str,str> needs { SessionNative } {
+    let buffer = std.bytes.Bytes.zeroed(131073)
+    let n = SessionNative.continuity(std.bytes.of_str(op), std.bytes.of_str(path), std.bytes.of_str(packet),
+        mut buffer.slice_mut(0, buffer.len()))
+    if n <= 1 || n > buffer.len() { return .Err(B5A_DISK_ERROR) }
+    let reply = buffer.to_str_range(1,n) catch { _ => return .Err(B5A_DISK_ERROR) }
+    if buffer.view_of()[0] == 43u8 { return .Ok(move reply) }
+    if reply == "continuity stale" || reply == "continuity not found" { return .Err(move reply) }
+    .Err(B5A_DISK_ERROR)
+}
+
+priv fn b5a_load(path: str, id: str) -> Result<Option<B5ARecord>,str> needs { SessionNative } {
+    if !session_store_id(id) { return .Err(B5A_DISK_ERROR) }
+    let wire = match b5a_native("load", path, "{\"id\":${std.json.encode(id)}}") {
+        .Ok(value) => value.clone(),
+        .Err(message) if message == "continuity not found" => return .Ok(.None),
+        .Err(message) => return .Err(message.clone()),
+    }
+    let record = std.json.decode<B5ARecord>(wire) catch { _ => return .Err(B5A_DISK_ERROR) }
+    if record.id != id || record.nonce.len() != 32 { return .Err(B5A_DISK_ERROR) }
+    .Ok(.Some(move record))
+}
+
+priv fn b5a_drop(mut s: ChatState) -> Result<bool,str> needs { SessionNative, std.sys.Env } {
+    let path = session_path(s.session_db)?
+    let id = std.json.encode(s.session_id)
+    let owner = std.json.encode(s.b5a.owner)
+    let root = std.json.encode(s.b5a.root)
+    let nonce = std.json.encode(s.b5a.nonce)
+    let _ = b5a_native("drop",path,"{\"id\":$id,\"owner\":$owner,\"root\":$root,\"nonce\":$nonce}")?
+    s.b5a.fault = false
+    s.b5a.nonce = ""
+    .Ok(true)
+}
+
+priv fn b5a_commit(mut s: ChatState, move context: B5AContext) -> Result<bool,str> needs { SessionNative, std.sys.Env } {
+    if !s.b5a.enabled || s.b5a.fault || s.session_id.is_empty() || !b5a_safe_context(context) {
+        return .Err(B5A_DISK_ERROR)
+    }
+    let path = session_path(s.session_db)?
+    let packet = std.json.encode(B5ARecord { id: s.session_id.clone(), owner: s.b5a.owner.clone(),
+        root: s.b5a.root.clone(), provider: s.provider.clone(), model: s.model.clone(), nonce: s.b5a.nonce.clone(),
+        turns: s.b5a.turns, context: move context })
+    let result = b5a_native("put",path,packet)?
+    let saved = std.json.decode<B5ARecord>(result) catch { _ => return .Err(B5A_DISK_ERROR) }
+    if saved.id != s.session_id || saved.nonce.len() != 32 { return .Err(B5A_DISK_ERROR) }
+    s.b5a.nonce = saved.nonce.clone()
+    s.b5a.working = saved.context.clone()
+    .Ok(true)
+}
+
+// Stale editors cannot silently overwrite a newer compacted working set, or
+// send its predecessor to the provider. Publication checks the nonce again.
+priv fn b5a_current(s: ChatState) -> bool needs { SessionNative, std.sys.Env } {
+    if s.b5a.fault { return false }
+    if s.b5a.nonce.is_empty() { return s.session_id.is_empty() }
+    let .Ok(path) = session_path(s.session_db) else { return false }
+    let .Ok(.Some(saved)) = b5a_load(path,s.session_id) else { return false }
+    saved.nonce == s.b5a.nonce && saved.turns == s.b5a.turns && saved.owner == s.b5a.owner && saved.root == s.b5a.root
+}
+
+priv fn b5a_save_exchange(mut s: ChatState, line: str, exclude: bool) -> Result<bool,str>
+needs { SessionNative, std.sys.Env } {
+    if !b5a_current(s) { return .Err(B5A_DISK_ERROR) }
+    let last = s.history.len() - 1
+    let user = b5a_safe_text(line)
+    let assistant = if exclude { B5A_SAFE_OMITTED } else { b5a_safe_text(s.history[last].text) }
+    let next = s.b5a.working.clone()
+    if !exclude {
+        next.turns.push(B5ATurn { user: user.clone(), assistant: assistant.clone(), rounds: s.b5a.pending.clone() })
+    }
+    let path = session_path(s.session_db)?
+    let saved = session_save(path,s.session_id,"chat",s.provider,s.model,user,assistant,
+        s.session_tools.view_of(),s.session_provider_changed,0,0,false,s.session_agent)?
+    s.session_id = saved.id.clone()
+    s.session_provider_changed = false
+    s.history[last-1].saved_user = user.clone()
+    s.b5a.turns += 1
+    let fitted = b5a_fit(next,s.context_limit)?
+    b5a_commit(mut s,move fitted)
+}

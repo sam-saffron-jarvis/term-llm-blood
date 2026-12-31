@@ -96,6 +96,11 @@ priv fn chat_submit(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliCo
                     activation: str = "", initial_turn: bool = false,
                     event: Option<B3Event> = .None) -> Result<bool,str>
 needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
+    if s.b5a.enabled && !b5a_current(s) {
+        s.notice = "warning: Continuity stale or unavailable; request not sent. Restart or /continuity off."
+        return .Ok(true)
+    }
+    let exclude = !s.attached.is_empty() || !activation.is_empty()
     s.session_tools.clear()
     s.b3_replay = ""
     let waking = event.is_some()
@@ -174,10 +179,16 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.tool_rows.clear()
     s.skipped_tools = 0
     s.history.push(move answer)
-    if save {
+    if save && s.b5a.enabled {
+        if b5a_save_exchange(mut s,line,exclude).is_err() {
+            s.b5a.fault = true
+            s.notice = B5A_DISK_WARNING
+        }
+    } else if save {
         // Keep storage errors separate from inference and the in-memory history.
         if chat_save_exchange(mut s, line).is_err() { s.notice = "warning: session save failed" }
     }
+    s.b5a.pending.clear()
     .Ok(true)
 }
 
@@ -279,7 +290,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-e>" { s.details = !s.details; s.notice = if s.details { "Details on" } else { "Details off" }; continue }
         if key == "<ctrl-l>" { s.previous = ""; continue }
         if key == "<tab>" {
-            let commands = palette_commands("", s.b4a_profile.is_some())
+            let commands = palette_commands("", s.b4a_profile.is_some(), b5a_ui_shown(s))
             if chat_complete(mut s.edit,commands.view_of()) {
                 s.notice = ""
             } else {
@@ -328,6 +339,17 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         let command = std.text.lower(text[..at])
         let pasted = draft_pasted
         draft_pasted = false
+        if command == "/continuity" || command == "/compact" {
+            // Consent and compaction guidance are local controls, not prompts or recall entries.
+            chat_edit_discard(mut s.edit)
+            if !b5a_ui_command(watcher, mut s, command, text[at..].trim(), pasted, fresh)? { return .Ok(true) }
+            continue
+        }
+        if s.b5a.enabled && (command == "/model" || command == "/system") && !text[at..].trim().is_empty() {
+            chat_edit_discard(mut s.edit)
+            s.notice = "Use /continuity off before changing the model or system prompt."
+            continue
+        }
         if command == "/profile" {
             // A local consent request is not provider text or prompt recall.
             chat_edit_discard(mut s.edit)
@@ -386,6 +408,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             if s.provider != prior_provider || s.model != prior_model {
                 b4a_off(mut s)
                 s.b4a_profile = .None
+                s.b5a.blocked = true
             }
             notice_at = 0
             continue
