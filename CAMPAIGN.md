@@ -13,7 +13,7 @@ Work proceeds in order. A stage is complete only when the executable demonstrate
 | B5 · continuity | Compact, restart and resume a tool-using session without duplicating actions or losing context | [Compaction](B5a.md) and [interruption recovery and branching](B5b.md) verified for opted-in native chat |
 | B6 · web | Existing frontend talks to Blood with tool decisions, uploads, reattachment and child activity | [Approvals](B6a.md), [uploads](B6b.md) and [live child activity](B6c.md) verified in the existing frontend |
 | B7 · automation | Execute agent jobs, background work and notifications with accurate lifecycle and delivery outcomes | [Background agent jobs](B7a.md) and [original-chat completion notices](B7b.md) verified; no external delivery |
-| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database migrations](B8b.md) and [provider progress](B8r.md) verified within documented scope; SDK still required |
+| B8 · independence | Exercise the supported workflows from an extracted package with neither Go nor Go helpers available | [Database migrations](B8b.md) and [provider progress](B8s.md) verified within documented scope; SDK still required |
 
 ## Acceptance
 
@@ -253,3 +253,9 @@ Final verification: 1,417 native tests, 1,088 executable scripts, Go controls an
 Five cold listing cases passed on Go and standalone Blood against zero on B8q. Invalid optional metadata no longer blocks discovery. The direct SDK refresh path retains B8q behavior.
 
 Final verification: 1,420 native tests, 1,091 executable scripts, Go controls and independent review passed.
+
+## B8s · Route pinned OpenCode models through named delegated profiles
+
+Four named inference journeys now match Go without the SDK. A separate loopback sweep exercised 231 selectors across 57 IDs. The supported pins preserve literal precedence, model restrictions and approved tool follow-ups.
+
+Final verification: 1,422 native tests, 1,095 executable scripts, Go controls and independent review passed.

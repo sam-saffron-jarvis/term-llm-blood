@@ -1,12 +1,12 @@
 namespace harness
 
-// Pinned encoders still have first refusal. The same 21 pinned families
-// stay off the delegated catalog, even if an effort variant is advertised.
+// Dynamic admission excludes all 21 reserved families. Named launches
+// check exact pinned spellings separately; canonical pins keep first refusal.
 priv fn b8g_candidate(selected: str) -> bool {
     b8f_candidate(selected) && !b8f_reserved_family(selected)
 }
 
-priv fn b8g_scoped_ids(selected: str, doc: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
+priv fn b8g_scoped_ids(selected: str, doc: str, preset_base: str = "") -> Result<Vec<str>,str> fails { std.json.Bad } {
     let docs = std.json.Cursor.new(doc)
     let .Some(root) = docs.next_doc()? else { return .Err(B8D_CATALOG_INVALID) }
     if !docs.at_end() || root.kind()? != .Object { return .Err(B8D_CATALOG_INVALID) }
@@ -30,6 +30,9 @@ priv fn b8g_scoped_ids(selected: str, doc: str) -> Result<Vec<str>,str> fails { 
         // An effort may itself contain a hyphen. Keep all possible scoped
         // bases, not just the part before the final separator.
         let base = std.text.lower(trimmed)
+        // A named pin can try only the base from its exact preset spelling.
+        // Public effort metadata cannot turn a pinned literal into an alias.
+        if !preset_base.is_empty() && base != preset_base { continue }
         if !base.is_empty() && folded.len() > base.len() + 1 && folded.starts_with(base) &&
             folded.byte(base.len()) == '-' && seen.insert(id.clone()) {
             bases.push(move id)
@@ -47,12 +50,12 @@ priv fn b8g_scoped_ids(selected: str, doc: str) -> Result<Vec<str>,str> fails { 
     .Ok(bases)
 }
 
-priv fn b8g_available(selected: str, doc: str) -> Result<Vec<str>,str> {
-    if !b8g_candidate(selected) { return .Err("unsupported OpenCode Go delegated model selection") }
+priv fn b8g_available(selected: str, doc: str, named: bool = false) -> Result<Vec<str>,str> {
+    if !b8s_candidate(selected,named) { return .Err("unsupported OpenCode Go delegated model selection") }
     if doc.len() > 4194304 { return .Err("OpenCode Go live model catalog is too large") }
     let (syntax_error, _) = b22_json_error(doc)
     if !syntax_error.is_empty() { return .Err(B8D_CATALOG_INVALID) }
-    b8g_scoped_ids(selected,doc) catch { _ => .Err(B8D_CATALOG_INVALID) }
+    b8g_scoped_ids(selected,doc,b8s_preset_base(selected,named)) catch { _ => .Err(B8D_CATALOG_INVALID) }
 }
 
 priv fn b8g_route(model: str, effort: str, metadata: B8gMetadata) -> (OcTarget,u64) {
@@ -63,25 +66,28 @@ priv fn b8g_route(model: str, effort: str, metadata: B8gMetadata) -> (OcTarget,u
 // `ids` comes only from the selected launch's bounded availability document.
 // Neither a public-only entry nor a guess based on a familiar suffix can make
 // an unscoped ID eligible. The caller separately authorizes the final wire ID.
-priv fn b8g_resolve(selected: str, ids: [str], doc: str) -> Result<(OcTarget,u64),str> {
-    if !b8g_candidate(selected) || ids.len() == 0 { return .Err(B8F_MODEL_MISSING) }
+priv fn b8g_resolve(selected: str, ids: [str], doc: str, named: bool = false) -> Result<(OcTarget,u64),str> {
+    if !b8s_candidate(selected,named) || ids.len() == 0 { return .Err(B8F_MODEL_MISSING) }
     let folded = std.text.ascii_lower_str(selected)
     for id in ids {
         if b8f_ascii_fold(b22_go_trim(id)) == folded {
-            return b8f_catalog_resolve(selected,id,doc)
+            return b8f_catalog_resolve(selected,id,doc,named)
         }
     }
+    let preset_base = b8s_preset_base(selected,named)
     let models = b8g_catalog_many(ids,doc)?
     for i in 0..ids.len() {
         let model = b22_go_trim(ids[i])
         let base = std.text.lower(model)
+        if !preset_base.is_empty() && base != preset_base { continue }
         if base.is_empty() || folded.len() <= base.len() + 1 || !folded.starts_with(base) || folded.byte(base.len()) != '-' { continue }
         let suffix = folded[base.len() + 1..].clone()
         for effort in models[i].efforts.view_of() {
             if suffix != effort { continue }
             // The scoped base must also be safe for use on Gemini's path.
             // Do not try another protocol or candidate if the winner is unsafe.
-            if !b8g_candidate(model) { return .Err("unsupported OpenCode Go delegated wire model") }
+            let safe = if preset_base.is_empty() { b8g_candidate(model) } else { std.text.ascii_lower_str(model) == preset_base }
+            if !safe { return .Err("unsupported OpenCode Go delegated wire model") }
             return .Ok(b8g_route(model,suffix,models[i]))
         }
     }

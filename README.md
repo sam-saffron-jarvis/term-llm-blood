@@ -80,6 +80,7 @@ These workflows run with the Blood CLI alone in isolated tests. The links descri
 - **[Run delegated Bedrock OpenAI Responses natively](B8p.md)** — Keep full Bedrock model IDs and reasoning settings through approved tool calls.
 - **[Stream delegated Bedrock Anthropic Messages natively](B8q.md)** — Decode AWS EventStream and SSE on the selected Bedrock proxy route.
 - **[List live models for named delegated OpenCode Go profiles](B8r.md)** — Fetch the selected profile’s model list without a warm inference cache.
+- **[Route pinned OpenCode models through named delegated profiles](B8s.md)** — Use the selected profile for Chat, Responses, Messages and Gemini inference.
 
 ## Where to look
 

@@ -951,6 +951,13 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
         if (pv.oc.protocol != OC_GEMINI) {
             json_t *doc = json_loadb((const char *)body, len, JSON_REJECT_DUPLICATES, NULL);
             int same = !strcmp(field(doc, "model"), pv.oc.path_model);
+            if (same && pv.oc.scoped_stage && pv.oc.protocol == OC_MESSAGES) {
+                // Recompute per POST, including replay. This beta belongs to
+                // the Blood Messages body, not the public catalog or mount.
+                json_t *thinking = json_object_get(doc, "thinking");
+                pv.oc.adaptive = !strcmp(field(thinking, "type"), "adaptive") &&
+                                 json_is_object(json_object_get(thinking, "block_binding"));
+            }
             json_decref(doc);
             if (!same) return 0;
         }
