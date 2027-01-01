@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include <errno.h>
 #include <jansson.h>
 #include <locale.h>

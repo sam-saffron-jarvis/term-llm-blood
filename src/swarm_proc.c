@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "swarm_native.h"
 #include "workspace_read.h"
 #include "build_copy.h"
@@ -17,7 +18,9 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#ifndef __APPLE__
 #include <sys/sysmacros.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -532,13 +535,36 @@ size_t sw_proc_patch_build(unsigned index, uint8_t *out, size_t cap) {
     return n;
 }
 
+#ifdef __APPLE__
+/* A write seal leaves a read-only descriptor. */
+#define JOB_ACCESS O_RDONLY
+#define MEMFD_TARGET(name) name
+#else
+#define JOB_ACCESS O_RDWR
+#define MEMFD_TARGET(name) "/memfd:" name " (deleted)"
+#endif
+
 static bool descriptor_target(int fd, const char *name, bool exact) {
+#ifdef __APPLE__
+    // Pipes have no name; the caller also checks the descriptor's type.
+    return exact ? term_mac_memfd_named(fd, name) : true;
+#else
     char path[32], target[96];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(path, target, sizeof target - 1);
     if (n < 0 || n == (ssize_t)sizeof target - 1) return false;
     target[n] = '\0';
     return exact ? !strcmp(target, name) : !strncmp(target, name, strlen(name));
+#endif
+}
+
+static bool null_device(const struct stat *st) {
+#ifdef __APPLE__
+    struct stat null;
+    return stat("/dev/null", &null) == 0 && null.st_rdev == st->st_rdev;
+#else
+    return major(st->st_rdev) == 1 && minor(st->st_rdev) == 3;
+#endif
 }
 
 static bool descriptor_shape(int fd, struct stat *st, int access) {
@@ -561,26 +587,29 @@ bool sw_proc_child_check(bool *board_enabled) {
     pid_t pid = getpid(), parent = getppid();
     char expected[32];
     snprintf(expected, sizeof expected, "%ld", (long)parent);
-    int deathsig = 0;
-    if (parent <= 0 || strcmp(expected, owner) || getsid(0) != pid || getpgrp() != pid ||
-        prctl(PR_GET_PDEATHSIG, &deathsig) < 0 || deathsig != SIGKILL)
+    if (parent <= 0 || strcmp(expected, owner) || getsid(0) != pid || getpgrp() != pid)
         return false;
+#ifndef __APPLE__ /* the parent-death watchdog cannot be queried */
+    int deathsig = 0;
+    if (prctl(PR_GET_PDEATHSIG, &deathsig) < 0 || deathsig != SIGKILL)
+        return false;
+#endif
 
     struct stat st;
-    if (!descriptor_shape(STDIN_FILENO, &st, O_RDWR) || !S_ISREG(st.st_mode) ||
+    if (!descriptor_shape(STDIN_FILENO, &st, JOB_ACCESS) || !S_ISREG(st.st_mode) ||
         st.st_size <= 0 || st.st_size > JOB_MAX || lseek(STDIN_FILENO, 0, SEEK_CUR) != 0 ||
-        !descriptor_target(STDIN_FILENO, "/memfd:" SW_JOB_NAME " (deleted)", true) ||
+        !descriptor_target(STDIN_FILENO, MEMFD_TARGET(SW_JOB_NAME), true) ||
         !has_seals(STDIN_FILENO, INPUT_SEALS, 0) ||
         !descriptor_shape(STDOUT_FILENO, &st, O_WRONLY) || !S_ISFIFO(st.st_mode) ||
         !descriptor_target(STDOUT_FILENO, "pipe:[", false) ||
         !descriptor_shape(STDERR_FILENO, &st, O_WRONLY) || !S_ISCHR(st.st_mode) ||
-        major(st.st_rdev) != 1 || minor(st.st_rdev) != 3)
+        !null_device(&st))
         return false;
 
     bool enabled = *board == '1';
     if (enabled) {
         if (!descriptor_shape(BOARD_FD, &st, O_RDWR) || !S_ISREG(st.st_mode) ||
-            st.st_size <= 0 || !descriptor_target(BOARD_FD, "/memfd:term-swarm-board (deleted)", true) ||
+            st.st_size <= 0 || !descriptor_target(BOARD_FD, MEMFD_TARGET("term-swarm-board"), true) ||
             !has_seals(BOARD_FD, SIZE_SEALS, F_SEAL_WRITE))
             return false;
     }

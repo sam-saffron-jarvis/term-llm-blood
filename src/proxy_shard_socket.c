@@ -1,3 +1,4 @@
+#include "macos/compat.h"
 #include "proxy_shard.h"
 
 #include <errno.h>

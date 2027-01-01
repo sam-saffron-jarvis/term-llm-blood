@@ -239,7 +239,7 @@ static bool open_store(const char *path, sqlite3 **db, int *fuel) {
     if (rc!=SQLITE_OK || !same || sqlite3_db_readonly(*db,"main")!=1) return false;
     sqlite3_limit(*db,SQLITE_LIMIT_LENGTH,1024*1024);
     sqlite3_progress_handler(*db,1000,stop_scan,fuel);
-    return sqlite3_db_config(*db,SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION,0,NULL)==SQLITE_OK &&
+    return db_extensions_off(*db) &&
            sqlite3_db_config(*db,SQLITE_DBCONFIG_TRUSTED_SCHEMA,0,NULL)==SQLITE_OK &&
            !db_exec(*db,"PRAGMA query_only=ON;PRAGMA temp_store=MEMORY;BEGIN") &&
            !db_current(*db,"sessions") && !db_register_timestamp(*db) &&

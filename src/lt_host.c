@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 #include "workspace_read.h"
 #include "profile_tool_dispatch.h"

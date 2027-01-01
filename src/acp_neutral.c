@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -93,6 +94,19 @@ static int wait_git(pid_t pid) {
     return ready && got == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+#ifdef __APPLE__
+/* /usr/bin/git is an xcrun shim: it writes a lookup cache larger than the file
+ * limit below. Use the developer directory it would have selected. */
+static const char *git_binary(void) {
+    static const char selected[] = "/var/db/xcode_select_link/usr/bin/git";
+    return !access(selected, X_OK) ? selected : "/Library/Developer/CommandLineTools/usr/bin/git";
+}
+#else
+static const char *git_binary(void) {
+    return "/usr/bin/git";
+}
+#endif
+
 static int run_git(int dir, int quiet, int output, char *const argv[]) {
     char *const env[] = {
         "PATH=/usr/bin:/bin",
@@ -168,8 +182,9 @@ int acp_neutral(const char *root) {
     output = above_stdio(memfd_create("agy-neutral", MFD_CLOEXEC));
     if (quiet < 0 || output < 0)
         goto done;
-    char *const init[] = {"/usr/bin/git", "init", "-q", "--template=", NULL};
-    char *const top[] = {"/usr/bin/git", "rev-parse", "--show-toplevel", NULL};
+    char *git = (char *)git_binary();
+    char *const init[] = {git, "init", "-q", "--template=", NULL};
+    char *const top[] = {git, "rev-parse", "--show-toplevel", NULL};
     struct stat opened, current;
     ok = run_git(dir, quiet, quiet, init) && only_git(dir) && run_git(dir, quiet, output, top) &&
          git_top_matches(output, path) && only_git(dir) && fstat(dir, &opened) == 0 &&

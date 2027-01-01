@@ -1,5 +1,6 @@
 // Provider runtime shared by ask, chat, edit, exec and Info. One command-scoped
 // snapshot. No bearer, endpoint, error body or config JSON crosses the FFI.
+#include "macos/compat.h"
 #include "pv.h"
 #include "guardian.h"
 #include "lt.h"

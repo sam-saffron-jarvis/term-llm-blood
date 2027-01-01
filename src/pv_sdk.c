@@ -1,3 +1,4 @@
+#include "macos/compat.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -49,7 +50,11 @@ static int sdk_raise(int fd) {
 
 static int sdk_executable(void) {
     char path[PATH_MAX];
+#ifdef __APPLE__
+    ssize_t n = snprintf(path, sizeof path, "%s", term_mac_executable());
+#else
     ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+#endif
     if (n <= 0 || (size_t)n >= sizeof path - 1 || path[0] != '/') return -1;
     path[n] = '\0';
     static const char deleted[] = " (deleted)";
@@ -61,7 +66,7 @@ static int sdk_executable(void) {
 
     /* Pin the regular sibling; don't follow a leaf symlink or run a script.
      * Linux execveat on this CLOEXEC fd intentionally cannot open a shebang. */
-    int fd = sdk_raise(open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW));
+    int fd = sdk_raise(open(path, O_PATH | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
     struct stat st;
     if (fd >= 0 && (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode))) {
         close(fd);

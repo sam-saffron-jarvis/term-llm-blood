@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +27,17 @@ static const char *media_format(const unsigned char *p,size_t n){
     if(n>=4 && !memcmp(p,"fLaC",4)) return "flac";
     if(n>=4 && (!memcmp(p,"ID3",3) || (p[0]==0xff && (p[1]&0xe0)==0xe0 && (p[1]&0x06)))) return "mp3";
     return NULL;
+}
+
+static bool limit_memory(const struct rlimit *limit){
+#ifdef __APPLE__
+    // Darwin refuses an address-space limit below what is already mapped.
+    // The CPU, time, output and allocation limits still apply.
+    (void)limit;
+    return true;
+#else
+    return setrlimit(RLIMIT_AS,limit)==0;
+#endif
 }
 
 static int private_fd(const char *name){
@@ -68,7 +80,7 @@ static unsigned char *decoder(int in,char *const argv[],unsigned int seconds,siz
            dup2(quiet,STDERR_FILENO)<0 ||
            close_range(3,UINT_MAX,0)<0 || setrlimit(RLIMIT_FSIZE,&file_limit)<0 ||
            setrlimit(RLIMIT_CPU,&cpu_limit)<0 || setrlimit(RLIMIT_CORE,&core_limit)<0 ||
-           setrlimit(RLIMIT_AS,&memory_limit)<0) _exit(126);
+           !limit_memory(&memory_limit)) _exit(126);
         execve(argv[0],argv,env);
         _exit(127);
     }

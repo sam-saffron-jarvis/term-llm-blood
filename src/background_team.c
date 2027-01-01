@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "macos/compat.h"
 #include "background_team.h"
 #include "background_event.h"
 #include "background_steer.h"

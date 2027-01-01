@@ -1,6 +1,7 @@
 /* Share the checkpoint path/projection, legacy stamp, and record validation. The old
  * named entry point stays available when linked alongside continuity_store.c. */
 #define term_continuity_checkpoint __attribute__((visibility("hidden"))) journal_legacy_entry
+#include "macos/compat.h"
 #include "continuity_store.c"
 #undef term_continuity_checkpoint
 

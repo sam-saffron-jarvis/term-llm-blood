@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "pv.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -13,6 +14,16 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#define SYSTEM_CA_FILE "/etc/ssl/cert.pem"
+#define ACP_TEMP_ROOT "/private/tmp" /* /tmp is a symlink; the peer compares its cwd. */
+#define NEUTRAL_TO_ROOT "../../../.."
+#else
+#define SYSTEM_CA_FILE "/etc/ssl/certs/ca-certificates.crt"
+#define ACP_TEMP_ROOT "/tmp"
+#define NEUTRAL_TO_ROOT "../../.."
+#endif
 
 extern int acp_profile(const char *, const char *, const char *);
 extern int acp_neutral(const char *);
@@ -128,7 +139,7 @@ static int private_binding(json_t *doc, const char *home, const char *ca) {
                 return 0;
     }
     const char *cert = val(doc, "certificate_pem");
-    FILE *system = fopen("/etc/ssl/certs/ca-certificates.crt", "re");
+    FILE *system = fopen(SYSTEM_CA_FILE, "re");
     if (!system)
         return 0;
     char *bundle = malloc(2097152 + strlen(cert) + 3);
@@ -194,7 +205,7 @@ int acp_launch(json_t *doc, const char *root, const char *token, int tools, uint
     int count = 0, ok = 0;
     if (ac.pid || !executable(binary, sizeof binary) || clock_ms() >= deadline)
         return 0;
-    char tmp[] = "/tmp/tb-agy-XXXXXX";
+    char tmp[] = ACP_TEMP_ROOT "/tb-agy-XXXXXX";
     if (!mkdtemp(tmp))
         return 0;
     strcpy(ac.root, tmp);
@@ -276,7 +287,7 @@ int acp_launch(json_t *doc, const char *root, const char *token, int tools, uint
         if (!state || !*state)
             state = NULL;
         if ((state && *state != '/') ||
-            snprintf(app, sizeof app, "../../..%s%s/term-llm/agy-safe/home/.gemini/antigravity-cli",
+            snprintf(app, sizeof app, NEUTRAL_TO_ROOT "%s%s/term-llm/agy-safe/home/.gemini/antigravity-cli",
                      state ? state : personal, state ? "" : "/.local/state") >= (int)sizeof app)
             goto end;
     }

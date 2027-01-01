@@ -39,6 +39,12 @@ void cm_reply_publish(struct cm_reply *rw, uint32_t id, const char *wire, size_t
 
 // Child only. Evaluate after installing descriptor, syscall and environment
 // isolation. Broker inputs are immutable; pure cells have no reply mapping.
+#ifdef __linux__
+#define CM_ISOLATION_AVAILABLE 1
+#else
+#define CM_ISOLATION_AVAILABLE 0
+#endif
+#define CM_ISOLATION_ERROR "Code Mode needs the Linux seccomp sandbox and is unavailable on this platform"
 int cm_isolate(int outfd); // install no_new_privs, rlimits + seccomp. 0 OK
 char *cm_eval(const char *code, const char *snapshot, unsigned timeout_ms,
               const char *roster_json, const struct cm_reply *reply,

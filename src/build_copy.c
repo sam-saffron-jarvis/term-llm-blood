@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "build_copy.h"
 #include "lt.h"
 
@@ -17,11 +18,21 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#include <sys/param.h>
+#else
 #include <sys/vfs.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
-#define BUILD_TEMP "/tmp/b2-build-XXXXXX"
+#ifdef __APPLE__
+#define BUILD_TEMP_ROOT "/private/tmp" /* /tmp is a symlink */
+#else
+#define BUILD_TEMP_ROOT "/tmp"
+#endif
+#define BUILD_TEMP BUILD_TEMP_ROOT "/b2-build-XXXXXX"
 #define BUILD_RESOLVE (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)
 
 struct build_copy {
@@ -47,6 +58,13 @@ static int open_beneath(int dir, const char *name, int flags, bool mounts) {
     return (int)syscall(SYS_openat2, dir, name, &how, sizeof how);
 }
 
+#ifdef __APPLE__
+static bool local_filesystem(int fd) {
+    struct statfs fs;
+    return fstatfs(fd, &fs) == 0 && (fs.f_flags & MNT_LOCAL) &&
+           (!strcmp(fs.f_fstypename, "apfs") || !strcmp(fs.f_fstypename, "hfs"));
+}
+#else
 static bool local_filesystem(int fd) {
     struct statfs fs;
     if (fstatfs(fd, &fs) < 0) return false;
@@ -58,6 +76,7 @@ static bool local_filesystem(int fd) {
         return false;
     }
 }
+#endif
 
 static int fail(char *error, size_t cap, const char *reason) {
     if (error && cap) snprintf(error, cap, "%s", reason);
@@ -92,6 +111,26 @@ static bool unchanged(const struct stat *a, const struct stat *b) {
            same_time(a->st_ctim, b->st_ctim) && same_time(a->st_mtim, b->st_mtim);
 }
 
+#ifdef __APPLE__
+/* No descriptor view is needed: pinned inodes are reopened directly. The
+ * root directory only stands in for the one Linux keeps open. */
+static int proc_fd_directory(void) { return open("/", O_PATH | O_DIRECTORY | O_CLOEXEC); }
+
+static ssize_t pinned_path(int proc, int fd, char *path, size_t cap) {
+    char name[PATH_MAX];
+    (void)proc;
+    if (fcntl(fd, F_GETPATH, name) < 0) return -1;
+    size_t n = strlen(name);
+    if (n > cap) n = cap;
+    memcpy(path, name, n);
+    return (ssize_t)n;
+}
+
+static int reopen_pinned(int proc, int fd) {
+    (void)proc;
+    return term_mac_reopen(fd, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+}
+#else
 /* Open the trusted proc fd view once. Only numeric names of already pinned
  * descriptors are reopened for contents; never open an unvetted source leaf. */
 static int proc_fd_directory(void) {
@@ -112,6 +151,19 @@ static int proc_fd_directory(void) {
     close(proc);
     return fd;
 }
+
+static ssize_t pinned_path(int proc, int fd, char *path, size_t cap) {
+    char name[32];
+    snprintf(name, sizeof name, "%d", fd);
+    return readlinkat(proc, name, path, cap);
+}
+
+static int reopen_pinned(int proc, int fd) {
+    char name[32];
+    snprintf(name, sizeof name, "%d", fd);
+    return openat(proc, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+}
+#endif
 
 static bool exclude_name(const char *name) {
     static const char *const names[] = {
@@ -158,9 +210,7 @@ static bool copy_regular(struct transfer *t, int inode, const struct stat *befor
         t->error = "build source exceeds the snapshot byte limit";
         return false;
     }
-    char fd_name[32];
-    snprintf(fd_name, sizeof fd_name, "%d", inode);
-    int in = openat(t->proc, fd_name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int in = reopen_pinned(t->proc, inode);
     int out = -1;
     struct stat after;
     bool ok = in >= 0 && fstat(in, &after) == 0 && unchanged(before, &after);
@@ -303,7 +353,7 @@ void build_copy_free(build_copy *copy) {
     if (copy->baseline >= 0) close(copy->baseline);
     if (copy->parent >= 0) {
         struct stat opened, named;
-        const char *name = copy->root + sizeof "/tmp/" - 1;
+        const char *name = copy->root + sizeof BUILD_TEMP_ROOT "/" - 1;
         remove_tree(copy->parent, "workspace", 0);
         remove_tree(copy->parent, "baseline", 0);
         if (fstat(copy->parent, &opened) == 0 &&
@@ -344,9 +394,8 @@ int build_copy_create_at(int source_fd, const char *approved, build_copy **out, 
     *out = NULL;
     int proc = proc_fd_directory();
     if (proc < 0) return fail(error, cap, "build snapshot requires a trusted proc fd view");
-    char source_path[PATH_MAX], source_name[32];
-    snprintf(source_name, sizeof source_name, "%d", source_fd);
-    ssize_t n = readlinkat(proc, source_name, source_path, sizeof source_path - 1);
+    char source_path[PATH_MAX];
+    ssize_t n = pinned_path(proc, source_fd, source_path, sizeof source_path - 1);
     if (n <= 0 || (size_t)n >= sizeof source_path - 1 || !local_filesystem(source_fd)) {
         close(proc);
         return fail(error, cap, "build source must be on a supported local filesystem");
@@ -361,7 +410,7 @@ int build_copy_create_at(int source_fd, const char *approved, build_copy **out, 
     int base_write = -1, work_write = -1;
     if (!copy) goto done;
     copy->parent = copy->baseline = copy->workspace = -1;
-    copy->tmp = open("/tmp", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    copy->tmp = open(BUILD_TEMP_ROOT, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st, source_st;
     if (copy->tmp < 0 || fstat(copy->tmp, &st) < 0 || st.st_uid != 0 ||
         ((st.st_mode & 0022) && !(st.st_mode & S_ISVTX)) || !local_filesystem(copy->tmp) ||
@@ -372,7 +421,7 @@ int build_copy_create_at(int source_fd, const char *approved, build_copy **out, 
     }
     memcpy(copy->root, BUILD_TEMP, sizeof copy->root);
     if (!mkdtemp(copy->root)) goto done;
-    const char *name = copy->root + sizeof "/tmp/" - 1;
+    const char *name = copy->root + sizeof BUILD_TEMP_ROOT "/" - 1;
     copy->parent = open_beneath(copy->tmp, name, O_PATH | O_DIRECTORY, false);
     if (copy->parent < 0) { (void)unlinkat(copy->tmp, name, AT_REMOVEDIR); goto done; }
     if (fstat(copy->parent, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 07777) != 0700 ||

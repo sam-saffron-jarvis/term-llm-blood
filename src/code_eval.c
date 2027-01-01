@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "macos/compat.h"
 #include "code_bridge_rpc.h"
 #include "vendor/quickjs/quickjs.h"
 #include "code_prelude.h"

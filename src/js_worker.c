@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "named_job_events.h"
 #include "named_job_result.h"
 #include "named_job_worker.h"

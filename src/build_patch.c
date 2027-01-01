@@ -1,3 +1,4 @@
+#include "macos/compat.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -137,9 +138,13 @@ static bool load(const Tree *tree, const Entry *entry, Bytes *data, struct build
     if (fstat(inode, &st) < 0 || !unchanged(&entry->st, &st)) {
         close(inode); return io_fail(out);
     }
+#ifdef __APPLE__
+    int fd = term_mac_reopen(inode, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
     char name[64];
     snprintf(name, sizeof name, "/proc/self/fd/%d", inode);
     int fd = open(name, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#endif
     close(inode);
     if (fd < 0) return io_fail(out);
     size_t n = (size_t)entry->st.st_size;

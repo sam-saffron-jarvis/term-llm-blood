@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "mcp.h"
 #include <stdio.h>
 #include <stdlib.h>

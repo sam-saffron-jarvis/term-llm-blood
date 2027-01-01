@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "code.h"
 #include "code_bridge_rpc.h"
 #include <errno.h>
@@ -280,7 +281,7 @@ static int start(struct cell *c,const char *code,uint32_t offered,uint64_t calle
     struct cm_reply *rw=NULL;
     const struct cm_reply *ro=NULL;
     int rc=-1;
-    if (!snapshot) goto done;
+    if (!snapshot || !CM_ISOLATION_AVAILABLE) goto done;
     if (bridged) {
         roster_wire=json_dumps(bridge_roster,JSON_COMPACT);
         if (!roster_wire || (json_array_size(bridge_roster) && cm_reply_open(&rw,&ro))) goto done;
@@ -395,7 +396,7 @@ static json_t *dispatch(const char *name,json_t *args,uint32_t authority,uint64_
         }
         if (spawn && start(c,json_string_value(json_object_get(args,"code")),authority,caller_end,state,NULL)) {
             if (interrupted()) return interrupt_cells();
-            return failure("","Cannot start cell");
+            return failure("",CM_ISOLATION_AVAILABLE ? "Cannot start cell" : CM_ISOLATION_ERROR);
         }
         if (wait_ms) wait_selected(c,authority,end,caller_end);
         else if (!spawn) harvest(c,0,0,caller_end);
@@ -672,7 +673,7 @@ static json_t *code_bridge_dispatch(const char *name,json_t *args,const uint8_t 
         if (!parsed) return failure("","Invalid Code Mode bridge roster");
         int rc=start(c,json_string_value(json_object_get(args,"code")),0,caller_end,bridge_state,parsed);
         json_decref(parsed);
-        if (rc) return failure("","Cannot start code cell");
+        if (rc) return failure("",CM_ISOLATION_AVAILABLE ? "Cannot start code cell" : CM_ISOLATION_ERROR);
     }
     c->observation=(struct observation){
         .deadline=earlier(started+wait_ms,caller_end),

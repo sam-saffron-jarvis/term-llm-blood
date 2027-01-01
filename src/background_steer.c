@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "background_steer.h"
 #include "swarm_native.h"
 
@@ -113,12 +114,16 @@ bool background_steer_child_attach(void) {
     const int fd = BACKGROUND_STEER_FD;
     struct stat st;
     int flags = fcntl(fd, F_GETFL), seals = fcntl(fd, F_GET_SEALS);
+#ifdef __APPLE__
+    bool named = term_mac_memfd_named(fd, STEER_NAME);
+#else
     char target[80];
     static const char expected[] = "/memfd:" STEER_NAME " (deleted)";
     ssize_t n = readlink("/proc/self/fd/6", target, sizeof target);
+    bool named = n == (ssize_t)(sizeof expected - 1) && !memcmp(target, expected, sizeof expected - 1);
+#endif
     if (flags < 0 || (flags & (O_ACCMODE | O_PATH | O_NONBLOCK)) != O_RDWR ||
-        seals != STEER_SEALS || n != (ssize_t)(sizeof expected - 1) ||
-        memcmp(target, expected, sizeof expected - 1) ||
+        seals != STEER_SEALS || !named ||
         fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)sizeof(background_steer) ||
         fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return false;
     background_steer *mail = mmap(NULL, sizeof(*mail), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

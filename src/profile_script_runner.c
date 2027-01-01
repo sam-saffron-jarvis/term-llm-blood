@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "profile_script_runner.h"
 #include "code.h"
 
@@ -181,7 +182,7 @@ static bool write_all(int fd, const void *bytes, size_t n) {
 static bool copy_source(int dir, const char *leaf, size_t module_len, uid_t uid,
                         int dest, EVP_MD_CTX *hash, size_t *total, struct stat *main_stat) {
     if (stopped()) return false;
-    int inode = openat(dir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC), fd = -1;
+    int inode = openat(dir, leaf, O_PATH | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC), fd = -1;
     struct stat before, after;
     bool ok = false;
     if (inode < 0) return false;
@@ -189,9 +190,14 @@ static bool copy_source(int dir, const char *leaf, size_t module_len, uid_t uid,
         (uintmax_t)before.st_size > INSTALLED_PROFILE_FILE_CAP) goto done;
     const size_t n = (size_t)before.st_size;
     if (n + module_len + 9 > INSTALLED_PROFILE_SOURCES_CAP - *total) goto done;
-    char proc[64], header[NAME_MAX + 10], buf[8192];
+    char header[NAME_MAX + 10], buf[8192];
+#ifdef __APPLE__
+    fd = term_mac_reopen(inode, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+#else
+    char proc[64];
     snprintf(proc, sizeof proc, "/proc/self/fd/%d", inode);
     fd = open(proc, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+#endif
     if (fd < 0) goto done;
     int bytes = snprintf(header, sizeof header, "%.*s\n%08zx", (int)module_len, leaf, n);
     if (bytes != (int)(module_len + 9) || !write_all(dest, header, (size_t)bytes) ||

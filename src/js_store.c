@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "db_store.h"
 #include "queued_job_enqueue.h"
 #include <event2/http.h>
@@ -55,6 +56,9 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
     n = snprintf(path, sizeof path, "%s/%s", dir, leaf);
     if (n < 1 || n >= (int)sizeof path)
         return NULL;
+#ifdef __APPLE__
+    int lease = -1;
+#endif
     sqlite3 *db = NULL;
     int fd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (fd < 0)
@@ -65,7 +69,11 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
     // The listener can exit just before its scheduler finishes reaping a
     // worker and commits the interrupted receipt. Allow a bounded handover,
     // never a second owner or a separate lock inode after a path replacement.
+#ifdef __APPLE__
+    for (int i = 0; (lease = term_mac_store_lock(path)) < 0; ++i) {
+#else
     for (int i = 0; flock(fd, LOCK_EX | LOCK_NB); ++i) {
+#endif
         if (errno != EWOULDBLOCK || i >= 50)
             goto fail;
         usleep(10000);
@@ -88,6 +96,10 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
     return db;
 fail:
     sqlite3_close(db);
+#ifdef __APPLE__
+    if (lease >= 0)
+        close(lease);
+#endif
     close(fd);
     return NULL;
 }

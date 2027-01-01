@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "web_upload_store.h"
 #include <errno.h>
 #include <openssl/evp.h>

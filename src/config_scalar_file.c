@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "config_scalar.h"
 
 #include <errno.h>

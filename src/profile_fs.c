@@ -1,3 +1,4 @@
+#include "macos/compat.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -305,7 +306,11 @@ static size_t profile_local_facts(uint8_t *out, size_t cap) {
         "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
     };
     static const char zone_dir[] = "/usr/share/zoneinfo";
+#ifdef __APPLE__
+    static const char zone_prefix[] = "/var/db/timezone/zoneinfo/";
+#else
     static const char zone_prefix[] = "/usr/share/zoneinfo/";
+#endif
     const char *tz = getenv("TZ");
     const char *tzdir = getenv("TZDIR");
     const char *name = tz && *tz == ':' ? tz + 1 : tz;

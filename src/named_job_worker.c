@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "named_job_worker.h"
 #include <errno.h>
 #include <fcntl.h>

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "proxy_writer.h"
 #include <unistd.h>
 // One process, one ledger, at most one outstanding operation per active relay.

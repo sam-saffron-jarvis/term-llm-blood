@@ -2,7 +2,21 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "js.h"
+#include <limits.h>
 #include <sys/stat.h>
+
+static int inside_zoneinfo(const char *resolved, const char *root) {
+#ifdef __APPLE__
+    /* The system tree is itself a link to a versioned directory. */
+    char tree[PATH_MAX];
+    if (!realpath(root, tree))
+        return 0;
+    size_t len = strlen(tree);
+    return strncmp(resolved, tree, len) == 0 && resolved[len] == '/';
+#else
+    return strncmp(resolved, root, strlen(root)) == 0;
+#endif
+}
 
 int js_zone(const char *zone) {
     static const char root[] = "/usr/share/zoneinfo/";
@@ -40,7 +54,7 @@ int js_zone(const char *zone) {
         return 0;
     struct stat st;
     FILE *file = NULL;
-    if (strncmp(resolved, root, sizeof(root) - 1) == 0 && stat(resolved, &st) == 0 &&
+    if (inside_zoneinfo(resolved, root) && stat(resolved, &st) == 0 &&
         S_ISREG(st.st_mode))
         file = fopen(resolved, "rb");
     free(resolved);

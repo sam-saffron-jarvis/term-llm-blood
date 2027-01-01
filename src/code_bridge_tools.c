@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "macos/compat.h"
 #include "code_bridge_tools.h"
 #include "code.h"
 #include <stdlib.h>

@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 #include "code.h"
 #include <limits.h>
@@ -143,9 +144,15 @@ LT_TOOL(grep) {
     // Match both directory entries and children (including when the search
     // root is a subdirectory such as .config).
 #define GREP_PROTECTED "{.git,.ssh,.gnupg,.aws,.config/term-llm,.local/share/term-llm,.local/state/term-llm}"
-    argv[n++] = "--glob=!**/" GREP_PROTECTED;
-    argv[n++] = "--glob=!**/" GREP_PROTECTED "/**";
+#ifdef __APPLE__
+#define GREP_EXCLUDE "--iglob" // the default filesystem ignores case
+#else
+#define GREP_EXCLUDE "--glob"
+#endif
+    argv[n++] = GREP_EXCLUDE "=!**/" GREP_PROTECTED;
+    argv[n++] = GREP_EXCLUDE "=!**/" GREP_PROTECTED "/**";
 #undef GREP_PROTECTED
+#undef GREP_EXCLUDE
     if (multiline) {
         argv[n++] = "--multiline";
         argv[n++] = "--multiline-dotall";

@@ -1,4 +1,5 @@
 #pragma once
+#include <limits.h>
 #include <jansson.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -110,4 +111,5 @@ void lt_child_progress(char event);
 const char *lt_img_root(void); // borrowed, valid for the opened native transport
 extern const char *lt_base, *lt_proxy; // parent snapshot of transport base and optional proxy root
 
+void lt_exec_fd_path(int fd,char path[PATH_MAX]); // empty if the inode has no usable name
 int lt_exec_profile(int fd,char *const argv[],int seconds,size_t limit,char **out,char **errors,int *status,const char **err);

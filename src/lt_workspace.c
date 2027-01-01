@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 
 #include <ctype.h>
@@ -12,7 +13,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#include <sys/param.h>
+#else
 #include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 #define WORKSPACE_LIMIT 32
@@ -35,25 +41,62 @@ static bool within(const char *path, const char *root)
     return !strncmp(path, root, n) && (!path[n] || path[n] == '/');
 }
 
+#ifdef __APPLE__
+// The default filesystem ignores case, so policy names must as well.
+#define name_compare strncasecmp
+#else
+#define name_compare strncmp
+#endif
+
+static bool protected_tree(const char *path, const char *root)
+{
+    size_t n = strlen(root);
+    return !name_compare(path, root, n) && (!path[n] || path[n] == '/');
+}
+
 static bool component(const char *path, const char *name)
 {
     size_t n = strlen(name);
     for (const char *p = path; (p = strchr(p, '/')); ++p) {
-        if (!strncmp(p + 1, name, n) && (!p[n + 1] || p[n + 1] == '/'))
+        if (!name_compare(p + 1, name, n) && (!p[n + 1] || p[n + 1] == '/'))
             return true;
     }
     return false;
 }
 
+#ifdef __APPLE__
+// Case folding also equates some non-ASCII text with ASCII names: ".\u00dfh"
+// opens ".ssh". No supported name needs such text in, or directly under, a
+// hidden component, so treat all of it as protected.
+static bool folded_alias(const char *path)
+{
+    bool hidden = false, parent_hidden = false;
+    for (const char *p = path; *p; ++p) {
+        if (*p == '/') {
+            parent_hidden = hidden;
+            hidden = p[1] == '.';
+        } else if ((unsigned char)*p >= 0x80 && (hidden || parent_hidden)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 static bool protected(const char *path, bool writing)
 {
+#ifdef __APPLE__
+    static const char *const trees[] = {"/dev", "/etc", "/private/etc", "/System", "/Library/Keychains"};
+    if (folded_alias(path)) return true;
+#else
     static const char *const trees[] = {"/proc", "/sys", "/dev", "/run", "/etc"};
+#endif
     for (size_t i = 0; i < sizeof(trees) / sizeof(*trees); ++i)
-        if (within(path, trees[i])) return true;
+        if (protected_tree(path, trees[i])) return true;
     const char *p = path;
     while ((p = strchr(p, '/'))) {
-        if (within(p, "/.config/term-llm") || within(p, "/.local/share/term-llm") ||
-            within(p, "/.local/state/term-llm")) return true;
+        if (protected_tree(p, "/.config/term-llm") || protected_tree(p, "/.local/share/term-llm") ||
+            protected_tree(p, "/.local/state/term-llm")) return true;
         ++p;
     }
     return (writing && component(path, ".git")) || component(path, ".ssh") ||
@@ -94,6 +137,13 @@ static bool normalize(const char *path, const char *base, char out[PATH_MAX])
     return true;
 }
 
+#ifdef __APPLE__
+static bool safe_filesystem(int fd)
+{
+    struct statfs fs;
+    return fstatfs(fd, &fs) == 0 && strcmp(fs.f_fstypename, "devfs") && strcmp(fs.f_fstypename, "fdesc");
+}
+#else
 static bool safe_filesystem(int fd)
 {
     struct statfs fs;
@@ -112,6 +162,7 @@ static bool safe_filesystem(int fd)
         return true;
     }
 }
+#endif
 
 // Walk anchored directory descriptors, rejecting symlinks before traversing
 // them. Also verify that a grant still names the directory that was approved.
@@ -124,7 +175,7 @@ static bool walk(char *path, const Workspace *scope, bool missing_ok,
     for (char *p = path + 1; *p;) {
         char *slash = strchr(p, '/');
         if (slash) *slash = '\0';
-        int next = openat(fd, p, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        int next = openat(fd, p, O_PATH | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
         int open_error = errno;
         bool root = scope && !strcmp(path, scope->path);
         if (slash) *slash = '/';
@@ -209,6 +260,15 @@ static int child_open_at(int dir, const char *path, int flags, bool no_mount)
     return (int)syscall(SYS_openat2, dir, path, &how, sizeof(how));
 }
 
+#ifdef __APPLE__
+bool lt_child_same_directory(int a, int b)
+{
+    // macOS has no bind mounts, so device and inode identify a location.
+    struct stat first, second;
+    return fstat(a, &first) == 0 && fstat(b, &second) == 0 && S_ISDIR(first.st_mode) &&
+           S_ISDIR(second.st_mode) && first.st_dev == second.st_dev && first.st_ino == second.st_ino;
+}
+#else
 bool lt_child_same_directory(int a, int b)
 {
     const unsigned mask = STATX_TYPE | STATX_INO | STATX_MNT_ID;
@@ -220,6 +280,7 @@ bool lt_child_same_directory(int a, int b)
            first.stx_mnt_id == second.stx_mnt_id && first.stx_ino == second.stx_ino &&
            first.stx_dev_major == second.stx_dev_major && first.stx_dev_minor == second.stx_dev_minor;
 }
+#endif
 
 // The named location must still identify the pinned directory, not a new
 // directory or a bind mount of the same inode. Mounts above it are allowed.
@@ -275,6 +336,12 @@ int lt_child_pin(const char *cwd, char **absolute, const char **err)
 
 // Reopen only the verified O_PATH inode for data. Use the kernel's procfs
 // magic link, not the requested filename, so a replacement cannot redirect it.
+#ifdef __APPLE__
+static int child_reopen_file(int inode)
+{
+    return term_mac_reopen(inode, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+}
+#else
 static int child_reopen_file(int inode)
 {
     int proc = open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -299,6 +366,7 @@ static int child_reopen_file(int inode)
     close(dir);
     return fd;
 }
+#endif
 
 static bool child_single_regular(int fd, struct stat *st)
 {

@@ -1,3 +1,4 @@
+#include "macos/compat.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -12,7 +13,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/acl.h>
+#else
 #include <sys/xattr.h>
+#endif
 #include <unistd.h>
 
 // Walk the validated absolute path without following any component, even if
@@ -262,14 +267,53 @@ done:
     return result;
 }
 
-// Linux stores POSIX access ACLs in this xattr. Use only descriptors that
-// have already passed the regular-file checks; never resolve a new path here.
-static const char lt_edit_access_acl[] = "system.posix_acl_access";
-
 typedef struct {
     char *bytes;
     size_t len;
 } LtEditAcl;
+
+#ifdef __APPLE__
+// macOS keeps an extended ACL alongside the mode. Compare its external form.
+static bool lt_edit_acl_read(int fd, LtEditAcl *acl) {
+    *acl = (LtEditAcl){0};
+    errno = 0;
+    acl_t value = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
+    if (!value) return errno == ENOENT; // Only confirmed absence is a plain mode.
+    ssize_t n = acl_size(value);
+    char *bytes = n > 0 ? malloc((size_t)n) : NULL;
+    bool ok = bytes && acl_copy_ext_native(bytes, value, n) == n;
+    acl_free(value);
+    if (!ok) {
+        free(bytes);
+        return false;
+    }
+    *acl = (LtEditAcl){.bytes = bytes, .len = (size_t)n};
+    return true;
+}
+
+static bool lt_edit_acl_set(int fd, const LtEditAcl *acl) {
+    acl_t value = acl_copy_int_native(acl->bytes);
+    bool ok = value && acl_set_fd_np(fd, value, ACL_TYPE_EXTENDED) == 0;
+    if (value) acl_free(value);
+    return ok;
+}
+
+// A new file can inherit entries from its directory.
+static bool lt_edit_acl_clear(int fd) {
+    LtEditAcl current;
+    if (!lt_edit_acl_read(fd, &current)) return false;
+    bool plain = current.len == 0;
+    free(current.bytes);
+    if (plain) return true;
+    acl_t empty = acl_init(0);
+    bool ok = empty && acl_set_fd_np(fd, empty, ACL_TYPE_EXTENDED) == 0;
+    if (empty) acl_free(empty);
+    return ok;
+}
+#else
+// Linux stores POSIX access ACLs in this xattr. Use only descriptors that
+// have already passed the regular-file checks; never resolve a new path here.
+static const char lt_edit_access_acl[] = "system.posix_acl_access";
 
 static bool lt_edit_acl_read(int fd, LtEditAcl *acl) {
     *acl = (LtEditAcl){0};
@@ -285,6 +329,15 @@ static bool lt_edit_acl_read(int fd, LtEditAcl *acl) {
     *acl = (LtEditAcl){.bytes = bytes, .len = (size_t)n};
     return true;
 }
+
+static bool lt_edit_acl_set(int fd, const LtEditAcl *acl) {
+    return fsetxattr(fd, lt_edit_access_acl, acl->bytes, acl->len, 0) == 0;
+}
+
+static bool lt_edit_acl_clear(int fd) {
+    return fremovexattr(fd, lt_edit_access_acl) == 0 || errno == ENODATA;
+}
+#endif
 
 static bool lt_edit_acl_matches(int fd, const LtEditAcl *expected) {
     LtEditAcl current;
@@ -460,12 +513,15 @@ static bool lt_snapshot_copy_access(const LtEditSnapshot *snap, int fd, struct s
     if ((uid != (uid_t)-1 || gid != (gid_t)-1) && fchown(fd, uid, gid) < 0) return false;
 
     if (snap->acl.len != 0) {
+#ifdef __APPLE__
+        if (fchmod(fd, original->st_mode & 0777) < 0) return false;
+#endif
         // Setting the ACL also sets the corresponding mode bits on Linux.
-        if (fsetxattr(fd, lt_edit_access_acl, snap->acl.bytes, snap->acl.len, 0) < 0) return false;
+        if (!lt_edit_acl_set(fd, &snap->acl)) return false;
     } else {
         // A new temp can inherit a default ACL from its directory. Remove it
         // before chmod, which would otherwise enable its masked entries.
-        if (fremovexattr(fd, lt_edit_access_acl) < 0 && errno != ENODATA) return false;
+        if (!lt_edit_acl_clear(fd)) return false;
         if (fchmod(fd, original->st_mode & 0777) < 0) return false;
     }
     return fstat(fd, temp) == 0 && temp->st_uid == original->st_uid &&

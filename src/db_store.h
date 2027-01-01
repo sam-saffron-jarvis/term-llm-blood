@@ -40,3 +40,9 @@ int db_copy(const char *, const char *, const char *);
 int db_job_schema(sqlite3 *);
 int db_shape(sqlite3 *, const char *);
 int db_current_routes(sqlite3 *,json_t *);
+/* Disable extension loading, or confirm that SQLite was built without it. */
+static inline int db_extensions_off(sqlite3 *db) {
+    int enabled = 1;
+    return sqlite3_compileoption_used("OMIT_LOAD_EXTENSION") ||
+           (sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, &enabled) == SQLITE_OK && !enabled);
+}

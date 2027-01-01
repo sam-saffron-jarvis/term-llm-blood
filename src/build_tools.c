@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "build_tools.h"
 #include "workspace_read.h"
 #include "build_test_runner.h"

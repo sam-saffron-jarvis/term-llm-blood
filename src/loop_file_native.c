@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -10,7 +11,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef __APPLE__
 #include <sys/statfs.h>
+#endif
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -44,6 +47,12 @@ static bool loop_single_regular(int fd, struct stat *st)
     return fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1;
 }
 
+#ifdef __APPLE__
+static int loop_reopen_pin(int pin)
+{
+    return term_mac_reopen(pin, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+}
+#else
 static int loop_reopen_pin(int pin)
 {
     int proc = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
@@ -72,6 +81,7 @@ static int loop_reopen_pin(int pin)
     close(dir);
     return fd;
 }
+#endif
 
 // The caller owns a nonnegative fd. Only ENOENT during the confined lookup
 // means missing (-1); unsafe paths and all other failures return -2.

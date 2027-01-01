@@ -135,16 +135,29 @@ uint64_t term_proxy_tune_socket(int32_t fd, uint64_t op) {
     }
     if (op == 11) {
         // A caller may have left while waiting for its durable admission or TLS.
+#ifdef __APPLE__
+        return term_mac_peer_closed(fd) == 0;
+#else
         struct pollfd client = {fd, POLLRDHUP, 0};
         int n;
         do { n = poll(&client, 1, 0); } while (n < 0 && errno == EINTR);
         return n == 0;
+#endif
     }
     if (op == 8) {
         // Wait for a reply or the downstream disconnect, whichever arrives first.
         // During shutdown, our own SHUT_RD must not abort outstanding streams.
         if (proxy_tls_buffered())
             return 1;
+#ifdef __APPLE__
+        for (;;) {
+            int alone = stopping;
+            int rc = term_mac_wait_input(fd, alone ? -1 : native_host.fd[client_slot], native_host.p->timeout_ms);
+            if (!rc && !alone && stopping)
+                continue;
+            return rc;
+        }
+#else
         struct pollfd ready[2] = {{fd, POLLIN, 0}, {native_host.fd[client_slot], POLLRDHUP, 0}};
         for (;;) {
             int count = stopping ? 1 : 2;
@@ -162,6 +175,7 @@ uint64_t term_proxy_tune_socket(int32_t fd, uint64_t op) {
             }
             return 1;
         }
+#endif
     }
     if (op == 7) {
         struct pollfd idle = {fd, POLLIN, 0};
@@ -175,8 +189,17 @@ uint64_t term_proxy_tune_socket(int32_t fd, uint64_t op) {
         return ok;
     }
     if (op == 4) {
+#ifdef __APPLE__
+        // shutdown() leaves a listener accepting here. Replace it, keeping the number owned.
+        int idle = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        int replaced = idle >= 0 && dup3(idle, fd, O_CLOEXEC) == fd;
+        if (idle >= 0)
+            close(idle);
+        return replaced;
+#else
         shutdown(fd, SHUT_RDWR);
         return 1;
+#endif
     }
     if (op == 2 || op == 3) {
         pthread_mutex_lock(&native_host.clients);

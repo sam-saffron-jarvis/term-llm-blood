@@ -1,10 +1,18 @@
+#include "macos/compat.h"
 #include "proxy_writer.h"
 
 #include <errno.h>
 #include <stdint.h>
-#include <sys/eventfd.h>
 #include <unistd.h>
+#ifndef __APPLE__
+#include <sys/eventfd.h>
+#endif
 
+#ifdef __APPLE__
+int proxy_writer_event(void) { return term_mac_event(); }
+void proxy_writer_notify(int fd) { term_mac_event_notify(fd); }
+void proxy_writer_consume(int fd) { term_mac_event_consume(fd); }
+#else
 int proxy_writer_event(void) { return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); }
 
 void proxy_writer_notify(int fd) {
@@ -26,3 +34,4 @@ void proxy_writer_consume(int fd) {
     }
     errno = saved_errno;
 }
+#endif

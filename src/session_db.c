@@ -62,11 +62,10 @@ static bool open_db(const char *path, bool write, sqlite3 **db) {
     }
     if (sqlite3_open_v2(name, db, flags, NULL) != SQLITE_OK) return false;
     sqlite3_limit(*db, SQLITE_LIMIT_LENGTH, SESSION_MAX_ROW);
-    int extensions = 1, trusted = 1, foreign_keys = 0;
+    int trusted = 1, foreign_keys = 0;
     return sqlite3_db_readonly(*db, "main") == (write ? 0 : 1) &&
            sqlite3_busy_timeout(*db, 1000) == SQLITE_OK &&
-           sqlite3_db_config(*db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, &extensions) == SQLITE_OK &&
-           !extensions &&
+           db_extensions_off(*db) &&
            sqlite3_db_config(*db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, &trusted) == SQLITE_OK &&
            !trusted &&
            sqlite3_db_config(*db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &foreign_keys) == SQLITE_OK &&

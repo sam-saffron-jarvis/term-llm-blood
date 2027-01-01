@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "swarm_native.h"
 
 #include <errno.h>

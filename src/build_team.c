@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "build_team.h"
 #include "build_patch.h"
 #include "build_test_runner.h"
@@ -45,12 +46,17 @@ bool build_team_child_init(int job_fd, size_t job_size, int evidence_fd, const c
         "read_file", "glob", "grep", "edit_file", "write_file", "shell", "board_read", "board_post"
     };
     struct stat st;
-    char target[96];
     int flags = fcntl(evidence_fd, F_GETFL);
+#ifdef __APPLE__
+    bool named = term_mac_memfd_named(evidence_fd, EVIDENCE_NAME);
+#else
+    char target[96];
+    static const char expected[] = "/memfd:" EVIDENCE_NAME " (deleted)";
     ssize_t n = readlink("/proc/self/fd/5", target, sizeof target);
+    bool named = n == (ssize_t)(sizeof expected - 1) && !memcmp(target, expected, sizeof expected - 1);
+#endif
     if (child_evidence >= 0 || evidence_fd != BUILD_TEAM_EVIDENCE_FD || !build_team_test_valid(test) ||
-        flags < 0 || (flags & O_ACCMODE) != O_RDWR || n != (ssize_t)(sizeof("/memfd:" EVIDENCE_NAME " (deleted)") - 1) ||
-        memcmp(target, "/memfd:" EVIDENCE_NAME " (deleted)", (size_t)n) ||
+        flags < 0 || (flags & O_ACCMODE) != O_RDWR || !named ||
         fstat(evidence_fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size != 0 ||
         fcntl(evidence_fd, F_GET_SEALS) != 0 || fcntl(evidence_fd, F_SETFD, FD_CLOEXEC) < 0)
         return false;

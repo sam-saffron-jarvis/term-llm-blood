@@ -70,6 +70,14 @@ static int chat_memory_runner_python(void) {
  * startup code. Supply only checked source modules directly beside the fixed
  * script. They are read through the pinned scripts directory, not a CWD or
  * pathname that can be replaced. The main file's fd is already checked. */
+#ifdef __APPLE__
+/* One nonblocking open serves both the checks and the read. */
+#define CHAT_MEMORY_OPEN_FLAGS "os.O_RDONLY|os.O_NONBLOCK"
+#define CHAT_MEMORY_REOPEN "os.dup(fd)"
+#else
+#define CHAT_MEMORY_OPEN_FLAGS "os.O_PATH"
+#define CHAT_MEMORY_REOPEN "'/proc/self/fd/'+str(fd)"
+#endif
 static const char chat_memory_runner_boot[] =
     "import importlib.util, os, stat, sys\n"
     "def _start():\n"
@@ -85,12 +93,12 @@ static const char chat_memory_runner_boot[] =
     "        def exec_module(self, module):\n"
     "            name = module.__name__+'.py'\n"
     "            src = os.path.join(os.path.dirname(path), name)\n"
-    "            fd = os.open(name, os.O_PATH|os.O_NOFOLLOW|os.O_CLOEXEC, dir_fd=4)\n"
+    "            fd = os.open(name, " CHAT_MEMORY_OPEN_FLAGS "|os.O_NOFOLLOW|os.O_CLOEXEC, dir_fd=4)\n"
     "            try:\n"
     "                st = os.fstat(fd)\n"
     "                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1 or st.st_mode & 0o6022:\n"
     "                    raise ImportError('Unsafe memory helper')\n"
-    "                with open('/proc/self/fd/'+str(fd), 'rb') as stream:\n"
+    "                with open(" CHAT_MEMORY_REOPEN ", 'rb') as stream:\n"
     "                    code = compile(stream.read(), src, 'exec', dont_inherit=True)\n"
     "            finally: os.close(fd)\n"
     "            module.__file__ = src\n"
@@ -173,11 +181,15 @@ static char *chat_memory_runner_call(const char *root, const char *key, const ch
     if (directory < 0 ||
         (bundle = openat(directory, key, CHAT_MEMORY_DIR_FLAGS)) < 0 || !chat_memory_runner_dir(bundle, uid, true) ||
         (scripts = openat(bundle, "scripts", CHAT_MEMORY_DIR_FLAGS)) < 0 || !chat_memory_runner_dir(scripts, uid, true) ||
-        (inode = openat(scripts, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
+        (inode = openat(scripts, leaf, O_PATH | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)) < 0 ||
         !chat_memory_runner_regular(inode, uid, true)) goto done;
+#ifdef __APPLE__
+    script = term_mac_reopen(inode, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+#else
     char proc[64];
     snprintf(proc, sizeof proc, "/proc/self/fd/%d", inode);
     script = open(proc, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+#endif
     if (script < 0 || !chat_memory_runner_regular(script, uid, true)) goto done;
     chat_memory_runner_close(&directory);
     chat_memory_runner_close(&bundle);

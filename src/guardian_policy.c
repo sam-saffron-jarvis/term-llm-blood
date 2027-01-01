@@ -1,3 +1,4 @@
+#include "macos/compat.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -21,7 +22,7 @@ static const char no_memory[] = "Cannot allocate Guardian policy";
 static int policy_pin(const char *path) {
     // Resolve each component without following symlinks. Pin the leaf before
     // checking its type so a FIFO or device is never opened for reading.
-    const int flags = O_PATH | O_CLOEXEC | O_NOFOLLOW;
+    const int flags = O_PATH | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW;
     int fd = open(*path == '/' ? "/" : ".", flags | O_DIRECTORY);
     while (fd >= 0) {
         while (*path == '/') ++path;
@@ -124,9 +125,13 @@ char *guardian_policy(const char *path, const char **err) {
         error = too_large;
         goto done;
     }
+#ifdef __APPLE__
+    fd = term_mac_reopen(pin, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
     char proc[64];
     snprintf(proc, sizeof proc, "/proc/self/fd/%d", pin);
     fd = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#endif
     if (fd < 0 || !policy_regular(fd, &opened) || opened.st_dev != pinned.st_dev ||
         opened.st_ino != pinned.st_ino) goto done;
 

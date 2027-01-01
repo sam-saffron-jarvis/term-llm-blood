@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 
 #include <errno.h>
@@ -43,7 +44,7 @@ static int installed_file(const char *name, const char *subdir, const char *leaf
         char *next = strtok_r(NULL, "/", &save);
         int child = -1;
         if (!strcmp(part, ".") || !strcmp(part, "..")) errno = EINVAL;
-        else child = openat(fd, part, O_PATH | O_CLOEXEC | O_NOFOLLOW |
+        else child = openat(fd, part, O_PATH | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW |
                                       (next ? O_DIRECTORY : 0));
         int saved_errno = errno;
         close(fd);
@@ -60,8 +61,14 @@ static bool trusted_regular(int fd, struct stat *st) {
            !(st->st_mode & (S_IWGRP | S_IWOTH | S_ISUID | S_ISGID));
 }
 
-static void fd_path(char path[64], int fd) {
-    snprintf(path, 64, "/proc/%ld/fd/%d", (long)getpid(), fd);
+static int reopen_file(int pinned) {
+#ifdef __APPLE__
+    return term_mac_reopen(pinned, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#else
+    char path[PATH_MAX];
+    lt_exec_fd_path(pinned, path);
+    return open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#endif
 }
 
 static bool text_control(const unsigned char *p) {
@@ -87,10 +94,8 @@ char *lt_profile(const char *name, const char **err) {
         return NULL;
     }
     struct stat st;
-    char path[64];
-    fd_path(path, pinned);
     int fd = trusted_regular(pinned, &st) && st.st_size <= PROFILE_LIMIT
-        ? open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+        ? reopen_file(pinned) : -1;
     close(pinned);
     if (fd < 0) { *err = "installed agent profile unreadable or too large"; return NULL; }
     char *text = malloc(PROFILE_LIMIT + 2);
@@ -217,8 +222,8 @@ LT_TOOL(run_agent_script) {
         return NULL;
     }
     // Execute the checked inode, not a path that could have been replaced.
-    char path[64];
-    fd_path(path, fd);
+    char path[PATH_MAX];
+    lt_exec_fd_path(fd, path);
     argv[0] = path;
     char *out = NULL, *errors = NULL, *result = NULL;
     int status = 0;

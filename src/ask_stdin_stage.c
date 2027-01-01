@@ -1,3 +1,4 @@
+#include "macos/compat.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -143,6 +144,13 @@ uint64_t term_ask_stdin_stage(const uint8_t *bytes, size_t size, uint8_t *out, s
     const char *temp = getenv("TMPDIR");
     if (!temp || !*temp) temp = "/tmp";
     if (*temp != '/') return 0;
+#ifdef __APPLE__
+    // The default TMPDIR is below /var, which is a symlink.
+    char physical[PATH_MAX];
+    if (strlcpy(physical, temp, sizeof(physical)) >= sizeof(physical) ||
+        !term_mac_root_alias(physical, sizeof(physical))) return 0;
+    temp = physical;
+#endif
 
     char path[PATH_MAX];
     size_t len = strnlen(temp, sizeof(path));
@@ -179,12 +187,15 @@ uint64_t term_ask_stdin_stage(const uint8_t *bytes, size_t size, uint8_t *out, s
     int fd = openat(stage.dir_fd, stage_file,
                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) goto rollback;
-    stage.have_file = fstat(fd, &stage.file) == 0 ||
-                      fstatat(fd, "", &stage.file, AT_EMPTY_PATH) == 0;
+    stage.have_file = fstat(fd, &stage.file) == 0
+#ifndef __APPLE__
+                      || fstatat(fd, "", &stage.file, AT_EMPTY_PATH) == 0
+#endif
+                      ;
     bool ok = stage.have_file && S_ISREG(stage.file.st_mode) && stage.file.st_uid == owner &&
               (stage.file.st_mode & 07777) == 0600 && stage.file.st_nlink == 1;
     if (ok) {
-        stage.file_pin = openat(stage.dir_fd, stage_file, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        stage.file_pin = openat(stage.dir_fd, stage_file, O_PATH | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
         ok = stage.file_pin >= 0 && fstat(stage.file_pin, &opened) == 0 &&
              same_entry(&opened, &stage.file) && write_all(fd, bytes, size);
     }

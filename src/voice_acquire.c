@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "macos/compat.h"
 #include "voice.h"
 #include <string.h>
 #include <time.h>

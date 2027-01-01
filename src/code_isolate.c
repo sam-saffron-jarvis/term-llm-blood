@@ -1,7 +1,10 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "code.h"
 
 #include <errno.h>
+
+#ifdef __linux__
 #include <seccomp.h>
 #include <linux/futex.h>
 #include <sys/mman.h>
@@ -85,3 +88,12 @@ done:
     seccomp_release(filter);
     return result;
 }
+#else
+/* There is no equivalent sandbox on this platform: never run the cell. */
+int cm_isolate(int outfd)
+{
+    (void)outfd;
+    errno = ENOTSUP;
+    return -1;
+}
+#endif

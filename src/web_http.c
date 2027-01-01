@@ -1,5 +1,6 @@
 // Local HTTP transport. libevent owns sockets and message framing. All API
 // routing, response payloads and provider decisions belong to Blood.
+#include "macos/compat.h"
 #include <event2/event.h>
 #include <event2/http.h>
 #include <event2/keyvalq_struct.h>

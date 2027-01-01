@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "db_store.h"
 #include "session_migrate.h"
 #include "proxy_migrate.h"

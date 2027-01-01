@@ -2,6 +2,7 @@
 // in-memory storage when sessions.enabled is false. A client ID is consumed
 // before dispatch, even when the upstream connection ends ambiguously.
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "db_store.h"
 #include "web_upload_store.h"
 #include <sqlite3.h>
@@ -59,8 +60,15 @@ static int store_open(int persist, const char *workspace) {
         snprintf(path, sizeof path, "%s/web.sqlite3", dir);
         lockfd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
         if (lockfd < 0 || fstat(lockfd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() ||
-            (s.st_mode & 077) || s.st_nlink != 1 || flock(lockfd, LOCK_EX | LOCK_NB))
+            (s.st_mode & 077) || s.st_nlink != 1)
             return 0;
+#ifdef __APPLE__
+        if (term_mac_store_lock(path) < 0) // held until exit, like lockfd
+            return 0;
+#else
+        if (flock(lockfd, LOCK_EX | LOCK_NB))
+            return 0;
+#endif
     }
     if (sqlite3_open_v2(path, &db,
                         SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |

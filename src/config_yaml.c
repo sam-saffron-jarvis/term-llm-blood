@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -636,14 +637,18 @@ static bool child_config_guard_ready;
 // Pin and vet the config before reopening it for metadata parsing. In
 // particular a replacement device or FIFO must not be opened for data.
 static bool cfg_proxy_guard(const char *path, struct cfg_read_guard *guard) {
-    int pin = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    int pin = open(path, O_PATH | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (pin < 0) return false;
     int fd = -1;
     struct stat st;
     if (!fstat(pin, &st) && S_ISREG(st.st_mode)) {
+#ifdef __APPLE__
+        fd = term_mac_reopen(pin, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#else
         char proc[64];
         snprintf(proc, sizeof proc, "/proc/self/fd/%d", pin);
         fd = open(proc, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#endif
     }
     close(pin);
     if (fd < 0) return false;

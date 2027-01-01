@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 #include "workspace_read.h"
 #include "background_event.h"
@@ -14,7 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef __APPLE__
 #include <sys/eventfd.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -252,10 +255,22 @@ static void service(struct agent *a, struct timespec t) {
     pthread_cond_broadcast(&changed);
 }
 
+static int wait_changed(const struct timespec *end) {
+#ifdef __APPLE__
+    return pthread_cond_clockwait(&changed, &lock, CLOCK_MONOTONIC, end);
+#else
+    return pthread_cond_timedwait(&changed, &lock, end);
+#endif
+}
+
 static void wake_worker(void) {
+#ifdef __APPLE__
+    term_mac_event_notify(wake_fd);
+#else
     const uint64_t one = 1;
     ssize_t n;
     do { n = write(wake_fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+#endif
 }
 
 static void *pump(void *unused) {
@@ -267,7 +282,11 @@ static void *pump(void *unused) {
         bool active = false;
         struct timespec t = now();
         uint64_t pending;
+#ifdef __APPLE__
+        term_mac_event_consume(wake_fd);
+#else
         (void)read(wake_fd, &pending, sizeof(pending));
+#endif
         fds[0] = (struct pollfd){ .fd = wake_fd, .events = POLLIN };
         for (size_t i = 0; i < count; ++i) {
             struct agent *a = &agents[i];
@@ -293,11 +312,19 @@ static bool start_worker(void) {
     if (worker_live) return true;
     pthread_condattr_t attr;
     if (pthread_condattr_init(&attr) != 0) return false;
+#ifdef __APPLE__
+    int rc = 0; // wait_changed() names the clock instead
+#else
     int rc = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
     if (!rc) rc = pthread_cond_init(&changed, &attr);
     pthread_condattr_destroy(&attr);
     if (rc) return false;
+#ifdef __APPLE__
+    wake_fd = term_mac_event();
+#else
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#endif
     if (wake_fd < 0 || pthread_create(&worker, NULL, pump, NULL) != 0) {
         if (wake_fd >= 0) close(wake_fd);
         wake_fd = -1;
@@ -508,7 +535,7 @@ static void wait_until(struct agent **targets, size_t n, int wait, bool any, boo
             if (a->state == RUNNING) ++active;
             else if ((any && !a->collected) || (fail_fast && a->state != COMPLETED)) return;
         }
-        if (!active || pthread_cond_timedwait(&changed, &lock, &end) != 0) return;
+        if (!active || wait_changed(&end) != 0) return;
     }
 }
 

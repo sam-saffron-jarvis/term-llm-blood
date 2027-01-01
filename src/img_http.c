@@ -1,5 +1,6 @@
 // One foreground command per process. Only the native TLS layer sees the
 // delegated token. No token in argv, environment, response buffers or errors.
+#include "macos/compat.h"
 #include <curl/curl.h>
 #include <stdint.h>
 extern int pv_active(void);

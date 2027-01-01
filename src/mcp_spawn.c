@@ -95,6 +95,12 @@ static int mp_spawn_nonblock(int fd)
     return flags < 0 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
+#ifdef __APPLE__
+#define MP_SPAWN_CLOSE POSIX_SPAWN_CLOEXEC_DEFAULT
+#else
+#define MP_SPAWN_CLOSE 0
+#endif
+
 int mp_stdio_start(Mp *s, const char **err)
 {
     if (s->pid > 0) {
@@ -140,7 +146,9 @@ int mp_stdio_start(Mp *s, const char **err)
     if (posix_spawn_file_actions_adddup2(&files, in[0], STDIN_FILENO) ||
         posix_spawn_file_actions_adddup2(&files, out[1], STDOUT_FILENO) ||
         posix_spawn_file_actions_addopen(&files, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ||
+#ifndef __APPLE__ /* POSIX_SPAWN_CLOEXEC_DEFAULT below closes the rest */
         posix_spawn_file_actions_addclosefrom_np(&files, 3) ||
+#endif
         posix_spawnattr_init(&attr))
         goto done_files;
 
@@ -156,7 +164,7 @@ int mp_stdio_start(Mp *s, const char **err)
         !posix_spawnattr_setsigmask(&attr, &empty) &&
         !posix_spawnattr_setsigdefault(&attr, &defaults) &&
         !posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK |
-                                        POSIX_SPAWN_SETSIGDEF) &&
+                                        POSIX_SPAWN_SETSIGDEF | MP_SPAWN_CLOSE) &&
         !posix_spawnp(&pid, command, &files, &attr, argv, env)) {
         s->pid = pid;
         s->wr = in[1];

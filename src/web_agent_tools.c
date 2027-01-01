@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "workspace_read.h"
 #include "lt.h"
 

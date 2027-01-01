@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,10 +10,16 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#define TEMP_ROOT "/private/tmp" // /tmp is a symlink
+#else
+#define TEMP_ROOT "/tmp"
+#endif
+
 #define ACP_CLEANUP_DEPTH 128
 
 static const char *root_name(const char *root) {
-    static const char prefix[] = "/tmp/tb-agy-";
+    static const char prefix[] = TEMP_ROOT "/tb-agy-";
     if (!root || strncmp(root, prefix, sizeof(prefix) - 1))
         return NULL;
     const char *p = root + sizeof(prefix) - 1;
@@ -20,7 +27,7 @@ static const char *root_name(const char *root) {
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')))
             return NULL;
     }
-    return *p == '\0' ? root + sizeof("/tmp/") - 1 : NULL;
+    return *p == '\0' ? root + sizeof(TEMP_ROOT "/") - 1 : NULL;
 }
 
 static int open_directory(int parent, const char *name) {
@@ -95,7 +102,7 @@ int acp_cleanup(const char *root) {
     const char *name = root_name(root);
     if (!name)
         return 0;
-    int tmp = open("/tmp", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int tmp = open(TEMP_ROOT, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (tmp < 0)
         return 0;
 

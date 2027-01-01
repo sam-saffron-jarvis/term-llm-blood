@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "proxy_writer.h"
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>

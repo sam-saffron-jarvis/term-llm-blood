@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "macos/compat.h"
 #include "lt.h"
 #include "code.h"
 
@@ -174,6 +175,19 @@ static int lt_exec_read(int *fd, char *dst, size_t *used, size_t limit)
     return 0;
 }
 
+void lt_exec_fd_path(int fd, char path[PATH_MAX])
+{
+#ifdef __APPLE__
+    // Darwin cannot execute a descriptor. The name is resolved from the pinned
+    // inode, in a directory only this user or root can change.
+    struct stat pinned, named;
+    if (fd < 0 || fcntl(fd, F_GETPATH, path) < 0 || fstat(fd, &pinned) < 0 || lstat(path, &named) < 0 ||
+        pinned.st_dev != named.st_dev || pinned.st_ino != named.st_ino) path[0] = '\0';
+#else
+    snprintf(path, PATH_MAX, "/proc/%ld/fd/%d", (long)getpid(), fd);
+#endif
+}
+
 static int exec_checked(int profile_fd,char *const argv[], const char *cwd, json_t *env, const char *input,
             int seconds, size_t limit, char **out, char **errors, int *status, const char **err)
 {
@@ -186,9 +200,9 @@ static int exec_checked(int profile_fd,char *const argv[], const char *cwd, json
     size_t input_len = input ? strnlen(input, LT_EXEC_BYTES + 1u) : 0;
     // Only the installed-profile handler may supply a checked, pinned inode.
     // The parent holds it open until the captured subprocess is reaped.
-    char path[64];
-    snprintf(path,sizeof path,"/proc/%ld/fd/%d",(long)getpid(),profile_fd);
-    bool approved = profile_fd >= 0 ? argv && argv[0] && !strcmp(argv[0],path) : lt_exec_allowed(argv);
+    char path[PATH_MAX];
+    lt_exec_fd_path(profile_fd,path);
+    bool approved = profile_fd >= 0 ? *path && argv && argv[0] && !strcmp(argv[0],path) : lt_exec_allowed(argv);
     if (!approved || (cwd && cwd[0] != '/') || seconds <= 0 || seconds > 3600 ||
         limit > LT_EXEC_BYTES || input_len > LT_EXEC_BYTES) {
         *err = "invalid subprocess request";
