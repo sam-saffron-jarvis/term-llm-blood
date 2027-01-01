@@ -50,13 +50,42 @@ The SDK is not required to build the CLI. See [Providers and transports](docs/pr
 for the routes that still use it. The Go executable used for behavioral
 comparison is v0.9.170 (`e031c6b7`), **not** the source pin above.
 
-The embedded profiles and browser UI come from the source pin. Normal builds
-use the checked-in assets. To refresh them, run
-`python3 scripts/generate/builtin_agents.py "$GO_CHECKOUT"` (requires PyYAML) or `python3 scripts/generate/web_assets.py "$GO_CHECKOUT"`
-(after building the upstream frontend), then review the output and notices.
-`python3 scripts/generate/codemode_prelude.py` updates the embedded wrapper from `src/internal/codemode/prelude.js`.
-`python3 scripts/generate/emoji_catalog.py "$GO_CHECKOUT"` indexes the pinned Unicode
-and gemoji catalog for native chat; it does not download anything.
+The embedded profiles come from the source pin. The browser UI source
+(`frontend/`), static shell (`src/internal/serveui/static/`), and shared emoji
+catalog (`src/internal/emoji/catalog.json`) are mirrored directly in this
+repository so Vite builds and frontend tests run standalone here. Normal builds
+use the checked-in `src/internal/serveui/assets.inc`.
+
+To build the web UI locally and refresh `src/internal/serveui/assets.inc` and
+[frontend dependency notices](licenses/WEB-NOTICES.md):
+
+```sh
+make frontend                               # install deps if needed, run Vite, embed assets & notices
+make frontend-check                         # verify checked-in assets & notices match local frontend/
+npm --prefix frontend run typecheck         # TypeScript check
+npm --prefix frontend run lint              # oxlint + stylelint
+npm --prefix frontend run format:check      # Prettier check
+npm --prefix frontend run test              # Vitest unit tests
+```
+
+To pull the latest web UI sources from an upstream Go `term-llm` checkout
+(default `../term-llm`, or set `GO_CHECKOUT`), mirror them into this repository,
+and rebuild locally with Vite:
+
+```sh
+make update-web                             # mirror from GO_CHECKOUT, run local Vite, update assets & notices
+make update-web ARGS="--check"              # verify mirror and embedded assets match GO_CHECKOUT
+make update-web ARGS="--no-build"           # mirror files only, skip npm ci / Vite
+make && make test ARGS="tests/serve"        # rebuild ./term-llm and run web/serve tests
+```
+
+To refresh the other generated artifacts, run
+`python3 scripts/generate/builtin_agents.py "$GO_CHECKOUT"` (requires PyYAML),
+`python3 scripts/generate/codemode_prelude.py` (from
+`src/internal/codemode/prelude.js`), or
+`python3 scripts/generate/emoji_catalog.py` (indexes local
+`src/internal/emoji/catalog.json`, or an optional `$GO_CHECKOUT`, for native
+chat; it does not download anything).
 
 ## Make and verify changes
 

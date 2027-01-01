@@ -141,8 +141,7 @@ static const char *edit_json_string(json_t *obj, const char *key, size_t limit,
     return *len <= limit && !memchr(bytes, '\0', *len) ? bytes : NULL;
 }
 
-static uint64_t edit_transform(const char *bytes, size_t len, bool diff,
-                               uint8_t *out, size_t cap) {
+static uint64_t edit_replace(const char *bytes, size_t len, uint8_t *out, size_t cap) {
     if (!len || len > EDIT_JSON_LIMIT || memchr(bytes, '\0', len))
         return edit_error(out, cap, "invalid or oversized edit JSON");
     json_t *obj = json_loadb(bytes, len, JSON_REJECT_DUPLICATES, NULL);
@@ -150,20 +149,13 @@ static uint64_t edit_transform(const char *bytes, size_t len, bool diff,
     size_t count = 0;
     char *result = NULL;
     if (json_is_object(obj) && json_object_size(obj) == 3) {
-        size_t before_n, operand_n, change_n;
+        size_t before_n, search_n, replacement_n;
         const char *before = edit_json_string(obj, "before", EDIT_LIMIT, &before_n);
-        const char *operand = edit_json_string(obj, diff ? "label" : "search",
-                                              diff ? PATH_MAX - 1 : EDIT_LIMIT, &operand_n);
-        const char *change = edit_json_string(obj, diff ? "patch" : "replacement",
-                                             EDIT_LIMIT, &change_n);
-        if (before && operand && operand_n && change) {
-            if (diff && change_n && edit_path_syntax(operand, operand_n)) {
-                err = NULL;
-                result = tool_diff_preview(operand, before, before_n, change, change_n, &count, &err);
-            } else if (!diff) {
-                err = NULL;
-                result = tool_edit_exact(before, before_n, operand, operand_n, change, change_n, &count, &err);
-            }
+        const char *search = edit_json_string(obj, "search", EDIT_LIMIT, &search_n);
+        const char *replacement = edit_json_string(obj, "replacement", EDIT_LIMIT, &replacement_n);
+        if (before && search && search_n && replacement) {
+            err = NULL;
+            result = tool_edit_exact(before, before_n, search, search_n, replacement, replacement_n, &count, &err);
         }
     }
     json_decref(obj);
@@ -255,8 +247,7 @@ uint64_t term_edit(const uint8_t *operation, size_t olen, const uint8_t *payload
 
     if (!strcmp(op, "snapshot")) return edit_read(bytes, plen, true, out, cap);
     if (!strcmp(op, "context")) return edit_read(bytes, plen, false, out, cap);
-    if (!strcmp(op, "replace")) return edit_transform(bytes, plen, false, out, cap);
-    if (!strcmp(op, "udiff")) return edit_transform(bytes, plen, true, out, cap);
+    if (!strcmp(op, "replace")) return edit_replace(bytes, plen, out, cap);
     if (!strcmp(op, "stage")) return edit_stage(bytes, plen, out, cap);
     if (batch || commit) return edit_commit(bytes, plen, batch, out, cap);
     if (reset) {

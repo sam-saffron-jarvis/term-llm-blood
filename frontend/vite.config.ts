@@ -1,0 +1,165 @@
+import { defineConfig } from 'vitest/config';
+import type { Plugin } from 'vite';
+import preact from '@preact/preset-vite';
+import { resolve } from 'node:path';
+
+function deterministicStyles(): Plugin {
+  return {
+    name: 'term-llm-deterministic-styles',
+    enforce: 'pre',
+    transform(code, id) {
+      if (!id.includes('/katex/dist/katex.min.css')) return null;
+      return {
+        code: code.replace(
+          /src:url\(([^)]+\.woff2)\) format\("woff2"\),url\([^)]+\.woff\) format\("woff"\),url\([^)]+\.ttf\) format\("truetype"\)/g,
+          'src:url($1) format("woff2")',
+        ),
+        map: null,
+      };
+    },
+  };
+}
+
+export default defineConfig({
+  base: './',
+  plugins: [deterministicStyles(), preact()],
+  publicDir: false,
+  resolve: {
+    // The shell supplies wterm's Ghostty core; leave out the built-in one.
+    alias: { '@wterm/core': resolve(import.meta.dirname, 'src/platform/wterm-core.ts') },
+  },
+  build: {
+    modulePreload: {
+      // The DB chunk has no CSS and imports only code already loaded by its
+      // caller. Do not copy the chat entry's preload list into the JS host.
+      resolveDependencies: (file, deps) => (file.startsWith('chunks/extension-db-') ? [] : deps),
+    },
+    chunkSizeWarningLimit: 550,
+    outDir: resolve(import.meta.dirname, '../src/internal/serveui/static/dist'),
+    emptyOutDir: true,
+    manifest: 'asset-manifest.json',
+    sourcemap: false,
+    assetsInlineLimit: 0,
+    minify: 'oxc',
+    rollupOptions: {
+      input: resolve(import.meta.dirname, 'src/main.tsx'),
+      output: {
+        entryFileNames: 'app-[hash].js',
+        chunkFileNames(chunk) {
+          // Grammars are otherwise named after their file: c, r, dist, …
+          const grammar = /highlight\.js\/.*\/languages\/(\w+)|highlightjs-(\w+)/.exec(
+            chunk.facadeModuleId || '',
+          );
+          return `chunks/${grammar ? `highlight-${grammar[1] || grammar[2]}` : '[name]'}-[hash].js`;
+        },
+        // Name CSS before Vite creates preload maps and Rollup hashes the graph.
+        // No post-hash rewriting: every import and preload retains one identity.
+        assetFileNames(asset) {
+          const name = asset.names[0] ?? '';
+          if (name === 'main.css') return 'app-[hash][extname]';
+          if (name === 'katex.css' || name === 'highlight.css')
+            return 'chunks/[name]-[hash][extname]';
+          return 'assets/[name]-[hash][extname]';
+        },
+        codeSplitting: {
+          groups: [
+            {
+              name: 'extension-context-policies',
+              test: /\/src\/stores\/extension-context-policies\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              // Active-chat activity phases: only the JS host imports it.
+              name: 'extension-activity',
+              test: /\/src\/stores\/extension-activity\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: 'extension-tools',
+              test: /\/src\/api\/extension-(?:memory|jobs|titles|post)\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              // Only the JS extension host needs the runtime API; the stock picker
+              // consumes the registration via a type-only dependency.
+              name: 'extension-runtime-api',
+              test: /\/src\/stores\/extension-runtime-api\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              name: 'extension-projects',
+              test: /\/src\/(?:stores\/extension-projects|api\/extension-agents)\.ts$/,
+              // Neither the registry host nor its file transport belongs in
+              // the stock shell, but their shared dependencies already do.
+              includeDependenciesRecursively: false,
+            },
+            {
+              // Bounded prompt navigation for UI extensions: only the JS host
+              // imports it, keeping stock and CSS-only pages unaffected.
+              name: 'extension-transcript',
+              test: /\/src\/api\/extension-transcript\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              // Cost following: only the JS host imports it.
+              name: 'extension-session-cost',
+              test: /\/src\/api\/extension-session-cost\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              // Skill files, drafts and AI generation: only the JS host
+              // imports them, with the file codec agents share.
+              name: 'extension-skills',
+              test: /\/src\/api\/extension-(?:skills|ai|files)\.ts$/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              debugName: 'shared-libraries',
+              name(id, context) {
+                if (
+                  id.includes('/katex/') ||
+                  id.endsWith('/src/styles/features/katex-overrides.css')
+                )
+                  return 'katex';
+                // Core and common grammars; one only imported on demand keeps
+                // its own chunk (see src/domain/rich-highlight.ts).
+                if (id.includes('/highlight.js/'))
+                  return context.getModuleInfo(id)?.importers.length ? 'highlight' : null;
+                // Keep shared transcript/response code independently cacheable without
+                // anchoring it to a feature (which would make that feature eager).
+                if (
+                  id.endsWith('/src/domain/transcript.ts') ||
+                  id.endsWith('/src/domain/response.ts') ||
+                  id.endsWith('/src/stores/store-utils.ts')
+                )
+                  return 'conversation-domain';
+                if (
+                  id.includes('vite/preload-helper') ||
+                  id.includes('/node_modules/preact/') ||
+                  id.includes('/node_modules/@preact/signals/') ||
+                  id.includes('/node_modules/marked/') ||
+                  id.includes('/node_modules/dompurify/')
+                )
+                  return 'vendor';
+                return null;
+              },
+            },
+          ],
+        },
+      },
+    },
+  },
+  test: {
+    environment: 'jsdom',
+    setupFiles: ['./src/test/setup.ts'],
+    include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+    outputFile: undefined,
+    // jsdom integration tests take ~1 s alone and several times that when the
+    // whole suite saturates the CPU. The timeout exists to catch hangs, not to
+    // measure speed, so leave headroom for loaded machines and CI.
+    testTimeout: 20_000,
+    // Assertions expect en-US number/date formatting; run workers in that
+    // locale whatever the host's (Node reads it from the environment at start).
+    env: { LC_ALL: 'en_US.UTF-8' },
+  },
+});

@@ -1,0 +1,224 @@
+namespace udiff
+
+priv const PATCH_LIMIT: u64 = 1024 * 1024
+priv const FILE_LIMIT: u64 = 4 * 1024 * 1024
+priv const PATH_LIMIT: u64 = 4096
+priv const NO_NEWLINE: str = "\\ No newline at end of file"
+
+priv struct BadPatch {}
+
+// Line counts before each side's hunk, and the lines the hunk covers there.
+@derive(Copy)
+priv struct Range {
+    before: u64 = 0
+    count: u64 = 0
+}
+
+@derive(Copy)
+priv struct HunkHeader {
+    numbered: bool = false
+    from: Range = Range {}
+    to: Range = Range {}
+}
+
+// `old` starts with an extra LF, so a search for it only matches whole lines.
+priv struct Hunk {
+    header: HunkHeader
+    old: std.bytes.Bytes
+    new: std.bytes.Bytes
+    old_lines: u64
+    new_lines: u64
+}
+
+// The line at `at` without its LF; `at` moves past the LF.
+priv fn take_line(text: [u8], mut at: u64) -> [u8] from { text } {
+    let start = at
+    let end = std.bytes.find_byte(text, start, text.len, '\n')
+    at = if end < text.len { end + 1 } else { end }
+    text[start..end]
+}
+
+priv fn starts(text: [u8], prefix: str) -> bool { std.bytes.starts_with(text, prefix) }
+
+priv fn same(a: [u8], b: [u8]) -> bool { std.bytes.eq(a, b) }
+
+priv fn without_cr(line: [u8]) -> [u8] from { line } {
+    if line.len > 0 && line[line.len - 1] == '\r' { line[0..line.len - 1] } else { line }
+}
+
+priv fn ends_line(text: [u8]) -> bool { text.len == 0 || text[text.len - 1] == '\n' }
+
+// Empty when the marker is missing. `exact` keeps a tab as part of the name.
+priv fn header_path(line: [u8], marker: str, exact: bool) -> [u8] from { line } {
+    if !starts(line, marker) { return line[0..0] }
+    let whole = without_cr(line)
+    let path = whole[marker.len()..whole.len]
+    if exact { path } else { path[0..std.bytes.find_byte(path, 0, path.len, '\t')] }
+}
+
+priv fn literal_name(path: [u8]) -> bool {
+    if path.len == 0 || path.len > PATH_LIMIT || same(path, "/dev/null") { return false }
+    for i in 0..path.len {
+        if path[i] < 32 || path[i] == 127 { return false }
+    }
+    true
+}
+
+priv fn safe_name(path: [u8]) -> bool {
+    if !literal_name(path) || path[0] == '"' { return false }
+    let at: u64 = 0
+    while at < path.len {
+        let end = std.bytes.find_byte(path, at, path.len, '/')
+        if same(path[at..end], "..") { return false }
+        at = end + 1
+    }
+    true
+}
+
+// `a/NAME` and `b/NAME`, as git writes them.
+priv fn git_names(a: [u8], b: [u8]) -> bool {
+    starts(a, "a/") && starts(b, "b/") && same(a[2..a.len], b[2..b.len])
+}
+
+priv fn hex_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && std.text.is_ascii_hexdigit(text[at]) { at += 1 }
+    at
+}
+
+// index OLD..NEW [MODE]
+priv fn git_index(line: [u8]) -> bool {
+    let text = without_cr(line)
+    let old = hex_end(text, 6)
+    if old == 6 || old > 6 + 64 || !starts(text[old..text.len], "..") { return false }
+    let new = hex_end(text, old + 2)
+    if new == old + 2 || new > old + 2 + 64 { return false }
+    let mode = text[new..text.len]
+    mode.len == 0 || same(mode, " 100644") || same(mode, " 100755")
+}
+
+// Checks the headers against the one label the user selected.
+priv fn label_header(patch: [u8], label: [u8], mut at: u64) -> bool {
+    let a = header_path(take_line(patch, mut at), "--- ", true)
+    let b = header_path(take_line(patch, mut at), "+++ ", true)
+    if !literal_name(label) { return false }
+    if git_names(a, b) { return label[0] != '/' && same(label, a[2..a.len]) }
+    same(label, a) && same(label, b)
+}
+
+// Derives the path to edit from the headers, which may include git's own.
+priv fn path_header(patch: [u8], mut at: u64) -> [u8] from { patch } fails { BadPatch } {
+    let line = take_line(patch, mut at)
+    let git = patch[0..0]
+    let has_git = starts(line, "diff --git ")
+    if has_git {
+        let whole = without_cr(line)
+        git = whole[11..whole.len]
+        line = take_line(patch, mut at)
+        if starts(line, "index ") {
+            if !git_index(line) { fail BadPatch {} }
+            line = take_line(patch, mut at)
+        }
+    }
+    let a = header_path(line, "--- ", false)
+    let b = header_path(take_line(patch, mut at), "+++ ", false)
+    if !safe_name(a) || !safe_name(b) { fail BadPatch {} }
+    let named = git_names(a, b)
+    if has_git && (!named || git.len != a.len + b.len + 1 || !same(git[0..a.len], a) ||
+        git[a.len] != ' ' || !same(git[a.len + 1..git.len], b)) { fail BadPatch {} }
+    if !named {
+        if !same(a, b) { fail BadPatch {} }
+        return a
+    }
+    let path = a[2..a.len]
+    if !safe_name(path) || path[0] == '/' { fail BadPatch {} }
+    path
+}
+
+priv fn number(text: [u8], mut at: u64) -> u64 fails { BadPatch } {
+    let start = at
+    let value: u64 = 0
+    while at < text.len && text[at] >= '0' && text[at] <= '9' {
+        value = value * 10 + (text[at] - '0').to_u64()
+        if value > FILE_LIMIT { fail BadPatch {} }
+        at += 1
+    }
+    if at == start { fail BadPatch {} }
+    value
+}
+
+priv fn range(text: [u8], mut at: u64) -> Range fails { BadPatch } {
+    let start = number(text, mut at)?
+    let count: u64 = 1
+    if at < text.len && text[at] == ',' {
+        at += 1
+        count = number(text, mut at)?
+    }
+    if start == 0 && count != 0 { fail BadPatch {} }
+    // An empty range names the line before it.
+    Range { before: if count == 0 { start } else { start - 1 }, count }
+}
+
+// `@@ -1,2 +1,3 @@ note`, `@@ name @@` or `@@`.
+priv fn hunk_header(line: [u8]) -> HunkHeader fails { BadPatch } {
+    let text = without_cr(line)
+    if same(text, "@@") { return HunkHeader {} }
+    if !starts(text, "@@ ") { fail BadPatch {} }
+    if !starts(text, "@@ -") {
+        if text.len <= 6 || !std.bytes.ends_with(text, " @@") { fail BadPatch {} }
+        return HunkHeader {}
+    }
+    let at: u64 = 4
+    let from = range(text, mut at)?
+    if !starts(text[at..text.len], " +") { fail BadPatch {} }
+    at += 2
+    let to = range(text, mut at)?
+    let rest = text[at..text.len]
+    if !starts(rest, " @@") || (rest.len > 3 && rest[3] != ' ') { fail BadPatch {} }
+    HunkHeader { numbered: true, from, to }
+}
+
+priv fn add_line(mut side: std.bytes.Bytes, body: [u8], lf: bool) fails { BadPatch } {
+    // Nothing can follow a line that had no newline.
+    if !ends_line(side.view_of()) { fail BadPatch {} }
+    side.push_bytes(body)
+    if lf { side.push_byte('\n') }
+}
+
+priv fn take_hunk(patch: [u8], mut at: u64) -> Hunk fails { BadPatch } {
+    let header = hunk_header(take_line(patch, mut at))?
+    let old = std.bytes.Bytes.new()
+    old.push_byte('\n')
+    let new = std.bytes.Bytes.new()
+    let old_lines: u64 = 0
+    let new_lines: u64 = 0
+    let changed = false
+    while at < patch.len && !starts(patch[at..patch.len], "@@") {
+        let line = take_line(patch, mut at)
+        if line.len == 0 { fail BadPatch {} }
+        let kind = line[0]
+        if kind != ' ' && kind != '-' && kind != '+' { fail BadPatch {} }
+        if !header.numbered {
+            // A second file, or Go's elision marker, which is not supported.
+            if starts(line, "--- ") && starts(patch[at..patch.len], "+++ ") { fail BadPatch {} }
+            if same(without_cr(line), "-...") { fail BadPatch {} }
+        }
+        let next = at
+        let lf = !same(without_cr(take_line(patch, mut next)), NO_NEWLINE)
+        if !lf { at = next }
+        let body = line[1..line.len]
+        // An empty unterminated line is not a line.
+        if !lf && body.len == 0 { fail BadPatch {} }
+        if kind != '+' {
+            add_line(mut old, body, lf)?
+            old_lines += 1
+        }
+        if kind != '-' {
+            add_line(mut new, body, lf)?
+            new_lines += 1
+        }
+        if kind != ' ' { changed = true }
+    }
+    if !changed { fail BadPatch {} }
+    Hunk { header, old: move old, new: move new, old_lines, new_lines }
+}

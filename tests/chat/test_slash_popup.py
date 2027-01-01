@@ -8,6 +8,18 @@ DOWN = b"\x1b[B"
 UP = b"\x1b[A"
 
 with Chat(turns=[["path reply"], ["ordinary slash reply"]], cols=104) as chat:
+    # Typing "/" renders the Go-style rounded-border slash menu with active
+    # marker and range indicator above the composer.
+    chat.send("/")
+    chat.expect("╭")
+    chat.expect("❯ /stop")
+    chat.expect("1–10 of ")
+    chat.expect("╰")
+    chat.send(ESC)
+    chat.read(.1)
+    chat.send(ESC)
+    chat.read(.1)
+
     # Go Escape hides completion before clearing the composer; after it
     # closes, Enter resolves this ambiguous spelling rather than picking one.
     chat.send("/re")

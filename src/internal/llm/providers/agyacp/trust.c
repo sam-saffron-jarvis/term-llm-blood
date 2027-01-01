@@ -112,22 +112,24 @@ static int ca_usage(X509 *cert) {
     return ok;
 }
 
-static int host_bit(const ASN1_IA5STRING *dns, int excluded) {
-    static const char *const dotted[] = {
-        ".oauth2.googleapis.com",
-        ".www.googleapis.com",
-        ".daily-cloudcode-pa.googleapis.com",
-    };
-    for (int i = 0; i < 3; ++i) {
-        const char *host = dotted[i] + !excluded;
-        size_t n = strlen(host);
-        if ((size_t)ASN1_STRING_get_length(dns) == n && !memcmp(ASN1_STRING_get0_data(dns), host, n))
-            return 1 << i;
+// An exclusion names the host's subdomains, with a leading dot.
+static int host_bit(const ASN1_IA5STRING *dns, int excluded, const char *const *hosts, int count) {
+    const char *name = (const char *)ASN1_STRING_get0_data(dns);
+    size_t len = (size_t)ASN1_STRING_get_length(dns);
+    if (excluded) {
+        if (!len || *name != '.')
+            return 0;
+        ++name;
+        --len;
     }
+    for (int i = 0; i < count; ++i)
+        if (strlen(hosts[i]) == len && !memcmp(name, hosts[i], len))
+            return 1 << i;
     return 0;
 }
 
-static int subtree_set(const STACK_OF(GENERAL_SUBTREE) * subtrees, int excluded) {
+static int subtree_set(const STACK_OF(GENERAL_SUBTREE) * subtrees, int excluded, const char *const *hosts,
+                       int count) {
     static const unsigned char zero[16] = {0};
     static const unsigned char mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255};
     int seen = 0;
@@ -137,36 +139,37 @@ static int subtree_set(const STACK_OF(GENERAL_SUBTREE) * subtrees, int excluded)
             return 0;
         int bit = 0;
         if (s->base->type == GEN_DNS) {
-            bit = host_bit(s->base->d.dNSName, excluded);
+            bit = host_bit(s->base->d.dNSName, excluded, hosts, count);
         } else if (excluded && s->base->type == GEN_IPADD) {
             const ASN1_OCTET_STRING *ip = s->base->d.iPAddress;
             size_t n = (size_t)ASN1_STRING_get_length(ip);
             const unsigned char *bytes = ASN1_STRING_get0_data(ip);
             // A /0 mask excludes the entire family, regardless of address bits.
             if (n == 8 && !memcmp(bytes + 4, zero, 4))
-                bit = 8;
+                bit = 1 << count;
             if (n == 32 && memcmp(bytes, mapped_prefix, sizeof mapped_prefix) &&
                 !memcmp(bytes + 16, zero, 16))
-                bit = 16;
+                bit = 2 << count;
         }
         if (!bit || (seen & bit))
             return 0;
         seen |= bit;
     }
-    return seen == (excluded ? 31 : 7);
+    return seen == (1 << (excluded ? count + 2 : count)) - 1;
 }
 
-static int ca_scope(X509 *cert) {
+static int ca_scope(X509 *cert, const char *const *hosts, int count) {
     CaExtension *ext = extension(cert, NID_name_constraints);
     if (!ext || !X509_EXTENSION_get_critical(ext))
         return 0;
     NAME_CONSTRAINTS *nc = read_extension(ext, ASN1_ITEM_rptr(NAME_CONSTRAINTS));
-    int ok = nc && subtree_set(nc->permittedSubtrees, 0) && subtree_set(nc->excludedSubtrees, 1);
+    int ok = nc && subtree_set(nc->permittedSubtrees, 0, hosts, count) &&
+             subtree_set(nc->excludedSubtrees, 1, hosts, count);
     NAME_CONSTRAINTS_free(nc);
     return ok;
 }
 
-static int ca_valid(X509 *cert) {
+static int ca_valid(X509 *cert, const char *const *hosts, int count) {
     if (X509_get_version(cert) != 2)
         return 0;
     for (int i = 0; i < X509_get_ext_count(cert); ++i) {
@@ -178,7 +181,7 @@ static int ca_valid(X509 *cert) {
     int not_before = ASN1_TIME_cmp_time_t(X509_get0_notBefore(cert), now);
     if (now == (time_t)-1 || (not_before != -1 && not_before != 0) ||
         ASN1_TIME_cmp_time_t(X509_get0_notAfter(cert), horizon) != 1 || !ca_usage(cert) ||
-        !ca_scope(cert))
+        !ca_scope(cert, hosts, count))
         return 0;
 
     EVP_PKEY *key = X509_get0_pubkey(cert); // borrowed public key only
@@ -188,13 +191,13 @@ static int ca_valid(X509 *cert) {
            digest != NID_sha1 && digest != NID_md5_sha1 && X509_verify(cert, key) == 1;
 }
 
-// Validate one public agy proxy CA; never install a trust anchor or log errors.
-int acp_trust(const char *pem) {
+// Validate one public native-proxy CA for exactly these hosts; never install a trust anchor or log errors.
+int acp_trust(const char *pem, const char *const *hosts, int count) {
     if (!pem)
         return 0;
     int marked = ERR_set_mark();
     X509 *cert = read_ca(pem);
-    int ok = cert && ca_valid(cert);
+    int ok = cert && ca_valid(cert, hosts, count);
     X509_free(cert);
     if (marked)
         ERR_pop_to_mark();

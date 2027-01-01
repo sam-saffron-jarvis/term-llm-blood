@@ -42,6 +42,208 @@ pub fn picker_rows(items: [PickerItem], selected: u64, cols: u64, rows: u64, col
     rendered
 }
 
+pub fn visible_width(text: str) -> u64 {
+    std.text.str_width(ui.paint_plain(text))
+}
+
+// Match Go's ui.VisibleRange(total, cursor, visible) so scrolled menus track
+// the active row identically.
+pub fn visible_range(total: u64, selected: u64, visible: u64) -> (u64, u64) {
+    if total == 0 { return (0, 0) }
+    let limit = std.num.max(1, visible)
+    let cursor = std.num.min(selected, total - 1)
+    if total <= limit { return (0, total) }
+    let start = if cursor + 1 > limit { cursor + 1 - limit } else { 0 }
+    let end = std.num.min(total, start + limit)
+    let adjusted = if end > limit { end - limit } else { 0 }
+    (adjusted, end)
+}
+
+// Slice visual columns [start_col, end_col) while preserving active SGR styles
+// and avoiding split graphemes or leaked color attributes.
+pub fn ansi_slice(row: str, start_col: u64, end_col: u64) -> str {
+    if start_col >= end_col || row.is_empty() { return "" }
+    let out = ""
+    let active_sgr = ""
+    let styled = false
+    let emitted = false
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < row.len() {
+        if i + 1 < row.len() && row.byte(i) == 0x1B && row.byte(i + 1) == '[' {
+            let end = i + 2
+            while end < row.len() && ((row.byte(end) >= '0' && row.byte(end) <= ':') || row.byte(end) == ';') {
+                end += 1
+            }
+            if end < row.len() && row.byte(end) == 'm' {
+                let seq = row[i..end + 1].clone()
+                let is_reset = seq == "\u{1b}[m" || seq == "\u{1b}[0m"
+                if is_reset { active_sgr = "" } else { active_sgr = seq.clone() }
+                if emitted && col < end_col {
+                    out.push(seq)
+                    styled = !is_reset
+                }
+                i = end + 1
+                continue
+            }
+        }
+        let cluster = std.text.cluster_at(row, i)
+        let w = cluster.width
+        let next_col = col + w
+        if w == 0 {
+            if emitted && col <= end_col { out.push(row[i..cluster.end]) }
+        } else if col >= start_col && next_col <= end_col {
+            if !emitted && !active_sgr.is_empty() {
+                out.push(active_sgr)
+                styled = true
+            }
+            emitted = true
+            out.push(row[i..cluster.end])
+        } else if col < start_col && next_col > start_col {
+            let pad = std.num.min(next_col, end_col) - start_col
+            out.push(std.text.repeat(" ", pad))
+            emitted = true
+        } else if col >= start_col && col < end_col && next_col > end_col {
+            break
+        }
+        col = next_col
+        i = cluster.end
+        if col >= end_col { break }
+    }
+    if styled { out.push("\u{1b}[m") }
+    out
+}
+
+pub fn ansi_fit(row: str, max_cols: u64) -> str {
+    if max_cols == 0 || row.is_empty() { return "" }
+    if visible_width(row) <= max_cols { return row.clone() }
+    ansi_slice(row, 0, max_cols)
+}
+
+// Render a rounded-border box matching Go's lipgloss.RoundedBorder() panels.
+// Falls back to unboxed rows when the terminal is too small for borders.
+pub fn box_panel(content: [str], cols: u64, max_rows: u64, pad_x: u64, pad_y: u64, min_inner: u64, max_width: u64, border_role: str, color: bool) -> Vec<str> {
+    if cols == 0 || max_rows == 0 || content.is_empty() { return [] }
+    let frame_h = 2 + pad_x * 2
+    let bounded_w = std.num.min(cols, max_width)
+    if bounded_w < frame_h + 2 || max_rows < 3 {
+        let fallback: Vec<str> = []
+        for i in 0..std.num.min(content.len(), max_rows) {
+            fallback.push(ansi_fit(content[i], cols))
+        }
+        return fallback
+    }
+    let avail_inner = bounded_w - frame_h
+    let inner = std.num.min(min_inner, avail_inner)
+    for line in content {
+        let w = visible_width(line)
+        if w > inner { inner = std.num.min(w, avail_inner) }
+    }
+    let use_pad_y = if content.len() + 2 + pad_y * 2 <= max_rows { pad_y } else { 0 }
+    let body_cap = max_rows - 2 - use_pad_y * 2
+    let shown = std.num.min(content.len(), body_cap)
+    let rule = std.text.repeat("─", inner + pad_x * 2)
+    let side = ui.style(border_role, "│", color)
+    let hpad = std.text.repeat(" ", pad_x)
+    let blank = "$side${std.text.repeat(" ", inner + pad_x * 2)}$side"
+    let out: Vec<str> = [ui.style(border_role, "╭$rule╮", color)]
+    for _ in 0..use_pad_y { out.push(blank.clone()) }
+    for i in 0..shown {
+        let fitted = ansi_fit(content[i], inner)
+        let w = visible_width(fitted)
+        let trail = if inner > w { std.text.repeat(" ", inner - w) } else { "" }
+        out.push("$side$hpad$fitted$trail$hpad$side")
+    }
+    for _ in 0..use_pad_y { out.push(blank.clone()) }
+    out.push(ui.style(border_role, "╰$rule╯", color))
+    out
+}
+
+// Composite a panel onto base screen lines at (x, y), matching Go's placePanel.
+pub fn overlay_box(mut base: Vec<str>, panel: [str], x: u64, y: u64, cols: u64) {
+    if panel.is_empty() || cols == 0 || x >= cols { return }
+    for i in 0..panel.len() {
+        let row_idx = y + i
+        if row_idx >= base.len() { break }
+        let p_line = panel[i]
+        let p_w = visible_width(p_line)
+        if p_w == 0 { continue }
+        let fit_w = std.num.min(p_w, cols - x)
+        let overlay = ansi_fit(p_line, fit_w)
+        let left = if x == 0 { "" } else { ansi_slice(base[row_idx], 0, x) }
+        let left_w = visible_width(left)
+        if left_w < x { left.push(std.text.repeat(" ", x - left_w)) }
+        let right_start = x + fit_w
+        let right = if right_start < cols { ansi_slice(base[row_idx], right_start, cols) } else { "" }
+        base[row_idx] = "$left$overlay$right"
+    }
+}
+
+// Overlay a panel onto a rendered frame string (splitting/rejoining rows).
+pub fn overlay_frame(base_frame: str, panel: [str], x: u64, y: u64, cols: u64, rows: u64) -> str {
+    let lines = base_frame.split("\n")
+    while lines.len() < rows { lines.push("") }
+    if lines.len() > rows { lines.truncate(rows) }
+    overlay_box(mut lines, panel, x, y, cols)
+    screen_frame(lines.view_of(), cols)
+}
+
+pub fn dialog_bottom_y(s: app.chat.State, cols: u64, rows: u64) -> u64 {
+    if rows <= 1 { return 0 }
+    let rules = screen_rules(rows)
+    let limit = composer_limit(rows)
+    let composer = if limit > 0 { chat_composer(s.edit, cols, limit, s.color) } else { [] }
+    let composer_rows = std.num.min(composer.len(), limit)
+    let footer_h = 1 + composer_rows + rules
+    if rows > footer_h { rows - footer_h } else { 0 }
+}
+
+// Stack a dialog box directly above the composer/footer, matching Go's stackPanel.
+pub fn overlay_stacked(base_frame: str, panel: [str], s: app.chat.State, cols: u64, rows: u64) -> str {
+    let bottom_y = dialog_bottom_y(s, cols, rows)
+    let y = if bottom_y > panel.len() { bottom_y - panel.len() } else { 0 }
+    overlay_frame(base_frame, panel, 0, y, cols, rows)
+}
+
+// Center a modal dialog box on the screen, matching Go's DialogContent placement.
+pub fn overlay_centered(base_frame: str, panel: [str], cols: u64, rows: u64) -> str {
+    let panel_w: u64 = 0
+    for line in panel {
+        let w = visible_width(line)
+        if w > panel_w { panel_w = w }
+    }
+    let x = if cols > panel_w { (cols - panel_w) / 2 } else { 0 }
+    let y = if rows > panel.len() { (rows - panel.len()) / 2 } else { 0 }
+    overlay_frame(base_frame, panel, x, y, cols, rows)
+}
+
+pub fn content_modal_visible(rows: u64) -> u64 {
+    let max_modal_h = if rows >= 28 { rows - 2 } else { rows }
+    let chrome: u64 = if rows >= 28 { 8 } else { 4 }
+    if max_modal_h > chrome { std.num.min(28, max_modal_h - chrome) } else { 1 }
+}
+
+// Render a scrollable rounded-border content modal matching Go's viewContentDialog.
+pub fn content_modal_panel(title: str, footer: str, body: [str], mut s: app.chat.State, cols: u64, rows: u64) -> Vec<str> {
+    let modal_w = std.num.min(100, std.num.max(20, if cols > 4 { cols - 4 } else { cols }))
+    let inner_w = if modal_w > 6 { modal_w - 6 } else { 1 }
+    let roomy = rows >= 28
+    let max_modal_h = if roomy { rows - 2 } else { rows }
+    let pad_y: u64 = if roomy { 1 } else { 0 }
+    let visible = content_modal_visible(rows)
+    s.limit = body.len() - std.num.min(visible, body.len())
+    s.top = std.num.min(s.top, s.limit)
+    let end = std.num.min(body.len(), s.top + visible)
+    let content: Vec<str> = [ui.style("strong", title, s.color)]
+    if roomy { content.push("") }
+    for i in s.top..end { content.push(ansi_fit(body[i], inner_w)) }
+    for _ in (end - s.top)..visible { content.push("") }
+    if roomy { content.push("") }
+    let status_footer = if s.limit > 0 { "$footer · ${s.top + 1}/${s.limit + 1}" } else { footer.clone() }
+    content.push(ui.style("muted", status_footer, s.color))
+    box_panel(content.view_of(), cols, max_modal_h, 2, pad_y, inner_w, modal_w, "border", s.color)
+}
+
 test "dialog picker clamps navigation and shows the selected row in a bounded viewport" {
     let items = [PickerItem { label: "one" }, PickerItem { label: "two" }, PickerItem { label: "three" }]
     assert picker_move(0, 3, "<ctrl-p>") == 0
@@ -50,4 +252,30 @@ test "dialog picker clamps navigation and shows the selected row in a bounded vi
     assert picker_move(2, 3, "<down>") == 2
     let visible = picker_rows(items, 2, 30, 2, false)
     assert visible.len() == 2 && visible[1].starts_with("› three")
+}
+
+test "visible range matches Go window clamping" {
+    let (s0, e0) = visible_range(20, 0, 10)
+    assert s0 == 0 && e0 == 10
+    let (s1, e1) = visible_range(20, 12, 10)
+    assert s1 == 3 && e1 == 13
+    let (s2, e2) = visible_range(5, 4, 10)
+    assert s2 == 0 && e2 == 5
+}
+
+test "box panel wraps content in rounded borders and composites onto base rows" {
+    let boxed = box_panel(["hello", "world!"], 40, 10, 1, 0, 0, 40, "border", false)
+    assert boxed.len() == 4
+    assert boxed[0] == "╭────────╮"
+    assert boxed[1] == "│ hello  │"
+    assert boxed[2] == "│ world! │"
+    assert boxed[3] == "╰────────╯"
+    let base: Vec<str> = ["aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd"]
+    overlay_box(mut base, boxed.view_of(), 0, 0, 10)
+    assert base[0] == "╭────────╮"
+    assert base[1] == "│ hello  │"
+    let base2: Vec<str> = ["0123456789abcdef"]
+    let styled = ui.style("strong", "HI", true)
+    overlay_box(mut base2, [styled], 2, 0, 16)
+    assert ui.paint_plain(base2[0]) == "01HI456789abcdef"
 }

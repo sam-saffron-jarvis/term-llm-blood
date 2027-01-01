@@ -24,7 +24,7 @@ json_t *delegated_body(const ProviderSpec *spec,json_t *entry,json_t *body,const
 const char *delegated_scoped_kind(json_t *root,const char *name); // static scoped codec, not route authorization
 int zen_named_scoped(json_t *root,const char *name); // exact named delegate; discovery must still authorize this ID
 int bedrock_responses_scoped_config(json_t *root,const char *name,const char *selector);
-int provider_agy_delegated(json_t *root); // canonical agy-bin proxy intent after provider_uses_sdk validation
+int provider_cli_delegated(json_t *root,const char *name); // proxy intent of a native CLI provider after provider_uses_sdk validation
 int provider_valid_name(const char *s); int provider_valid_model(const char *s);
 int provider_allowed(json_t *entry,const char *model); // 1 allowed else 0
 char *provider_oc_escape_model(const char *model); // validated Gemini segment; release with curl_free

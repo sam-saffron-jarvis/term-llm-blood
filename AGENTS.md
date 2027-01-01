@@ -26,6 +26,7 @@ goals conflict the earlier one wins.
 | --- | --- |
 | `src/cmd/` | `main`, dispatch and help. `main` is in `root.blood` |
 | `src/internal/<package>/` | Everything else, with Blood, C and headers together |
+| `frontend/` | Mirrored Preact/TypeScript web UI, Vite configs and tests |
 | `src/macos/` | Linux API shims for macOS |
 | `src/vendor/` | Third-party C. Do not edit |
 | `src/package.blood` | Package manifest: FFI symbols and C sources |
@@ -70,6 +71,8 @@ make test ARGS="tests/proxy"        # CLI tests for one area
 make test ARGS="-k bedrock"         # CLI tests by file name
 make layout                         # file placement, includes and doc paths
 make verify                         # layout, then everything in make test
+make frontend                       # build local frontend/ via Vite and embed assets
+make update-web                     # mirror web UI from ../term-llm and build here
 ```
 
 - Run the tests for the area you touched, plus `make layout`, before finishing.

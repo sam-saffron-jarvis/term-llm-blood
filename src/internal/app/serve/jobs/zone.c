@@ -1,9 +1,11 @@
-#ifndef _XOPEN_SOURCE
-#define _XOPEN_SOURCE 700
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* tm_gmtoff */
 #endif
 #include "internal/app/serve/jobs/jobs.h"
 #include <limits.h>
 #include <sys/stat.h>
+
+int64_t term_cron_next(const uint8_t *expr, size_t len, int64_t after); /* cron.blood */
 
 static int inside_zoneinfo(const char *resolved, const char *root) {
 #ifdef __APPLE__
@@ -67,4 +69,46 @@ int js_zone(const char *zone) {
                 memcmp(magic, "TZif", sizeof(magic)) == 0;
     fclose(file);
     return valid;
+}
+
+/* Seconds east of UTC in the zone js_cron selected. */
+int64_t term_cron_zone_offset(int64_t at) {
+    time_t t = (time_t)at;
+    struct tm local;
+    return localtime_r(&t, &local) ? (int64_t)local.tm_gmtoff : 0;
+}
+
+/* Blood has no named time zones, so select one in libc around the search. */
+int js_cron(const char *expr, const char *zone, time_t after, time_t *result) {
+    if (!expr || !result)
+        return -1;
+    if (!zone)
+        zone = "";
+    if (!js_zone(zone))
+        return -1;
+    char tz[4096] = "UTC0";
+    if (*zone && strcmp(zone, "UTC")) {
+        /* Use the same zoneinfo tree as js_zone, independent of TZDIR. */
+        int n = snprintf(tz, sizeof(tz), "/usr/share/zoneinfo/%s", zone);
+        if (n < 0 || (size_t)n >= sizeof(tz))
+            return -1;
+    }
+
+    const char *old = getenv("TZ");
+    char *saved = old ? strdup(old) : NULL;
+    if (old && !saved)
+        return -1;
+    if (setenv("TZ", tz, 1)) {
+        free(saved);
+        return -1;
+    }
+    tzset();
+    int64_t next = term_cron_next((const uint8_t *)expr, strlen(expr), after);
+    int restored = saved ? setenv("TZ", saved, 1) : unsetenv("TZ");
+    free(saved);
+    tzset();
+    if (restored || next < 0)
+        return -1;
+    *result = (time_t)next;
+    return 0;
 }

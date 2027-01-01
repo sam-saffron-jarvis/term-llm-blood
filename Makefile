@@ -1,9 +1,11 @@
 BLOOD ?= blood
+GO_CHECKOUT ?= ../term-llm
+FRONTEND_STAMP := frontend/node_modules/.term-llm-install-stamp
 # Recipes change directory, so make a relative compiler path absolute.
 override BLOOD := $(if $(findstring /,$(BLOOD)),$(abspath $(BLOOD)),$(BLOOD))
 export BLOOD
 
-.PHONY: build fetch test layout verify
+.PHONY: build fetch test layout verify frontend frontend-deps frontend-check update-web
 
 # Always run scripts/build.sh; Blood's own cache handles incremental builds.
 build: fetch
@@ -24,3 +26,25 @@ layout:
 
 verify: build
 	./scripts/verify.sh
+
+# Build the mirrored frontend locally with Vite and refresh embedded web assets
+# and dependency notices. Works standalone without an external Go checkout.
+frontend: frontend-deps
+	npm --prefix frontend run build
+
+frontend-deps: $(FRONTEND_STAMP)
+
+$(FRONTEND_STAMP): frontend/package.json frontend/package-lock.json
+	npm --prefix frontend ci
+	@touch $@
+
+# Verify checked-in assets.inc and WEB-NOTICES.md match local frontend sources.
+frontend-check: frontend-deps
+	python3 -B scripts/generate/web_assets.py --check
+
+# Mirror latest frontend/, src/internal/serveui/static/ and emoji fixtures from
+# the upstream Go checkout, then build locally with Vite and refresh assets.
+# Override the source path with GO_CHECKOUT=/path/to/term-llm; pass flags such
+# as ARGS="--check" or ARGS="--no-build" via ARGS.
+update-web:
+	python3 -B scripts/generate/sync_web.py "$(GO_CHECKOUT)" $(ARGS)

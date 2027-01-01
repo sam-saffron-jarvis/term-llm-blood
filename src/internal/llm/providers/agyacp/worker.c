@@ -180,15 +180,15 @@ static int private_binding(json_t *doc, const char *home, const char *ca) {
     free(bytes);
     return valid;
 }
-static int executable(char *path, size_t cap) {
+int cli_executable(const char *name, char *path, size_t cap) {
     const char *s = getenv("PATH");
     if (!s)
         return 0;
     for (; *s;) {
         const char *end = strchrnul(s, ':');
         size_t n = end - s;
-        if (n && n < cap - 5 && *s == '/') {
-            snprintf(path, cap, "%.*s/agy", (int)n, s);
+        if (n && n + strlen(name) + 2 <= cap && *s == '/') {
+            snprintf(path, cap, "%.*s/%s", (int)n, s, name);
             struct stat st;
             if (!stat(path, &st) && S_ISREG(st.st_mode) && !access(path, X_OK))
                 return 1;
@@ -203,7 +203,7 @@ int acp_launch(json_t *doc, const char *root, const char *token, int tools, uint
     char url[128] = "", binary[PATH_MAX], profile[128], home[128], ca[128], app[PATH_MAX];
     char *env[48] = {0}, *connect = NULL;
     int count = 0, ok = 0;
-    if (ac.pid || !executable(binary, sizeof binary) || clock_ms() >= deadline)
+    if (ac.pid || !cli_executable("agy", binary, sizeof binary) || clock_ms() >= deadline)
         return 0;
     char tmp[] = ACP_TEMP_ROOT "/tb-agy-XXXXXX";
     if (!mkdtemp(tmp))

@@ -1,0 +1,408 @@
+namespace providers.clibin
+
+// Claude Code runs its own tool loop, so one child serves a whole user turn.
+// When it calls a tool, the round ends with that call while the child waits on
+// its open request. The next round delivers the result to the same child.
+priv const STARTED: u64 = 1
+priv const FINISHED: u64 = 2
+priv const DISCOVERY: u64 = 10
+priv const METADATA: u64 = 11
+
+priv const QUIET_MS: u64 = 75 // after the last expected call of a message
+priv const STRAGGLER_MS: u64 = 2000 // when some expected calls never arrive
+priv const EXIT_MS: u64 = 5000
+
+priv struct Held { id: str, slot: u64, rpc: str, name: str, arguments: str }
+
+pub struct Turn {
+    phase: u64 = 0,
+    delegated: bool = false,
+    model: str = "",
+    tools: str = "[]",
+    sid: str = "",
+    lines: u64 = 0,
+    digest: str = "",
+    users: Vec<str> = [],
+    calls: Vec<Held> = [],
+    // Calls that the current message announced and this round has not seen.
+    expected: u64 = 0,
+    stopped: bool = true,
+    serial: u64 = 0,
+    active: bool = false,
+    measured: bool = false,
+    new_thought: bool = false,
+    fallback: str = "",
+    usage: Usage = Usage {},
+}
+
+priv fn read_text(kind: u64) -> Result<str,str> needs { image.Native } {
+    let bytes = std.bytes.Bytes.zeroed(16384)
+    let n = image.Native.claude_read(kind, mut bytes.slice_mut(0, bytes.len()))
+    if n > bytes.len() && n <= 8388608 {
+        bytes.resize(n, 0)
+        n = image.Native.claude_read(kind, mut bytes.slice_mut(0, bytes.len()))
+    }
+    if n > bytes.len() { return .Err("claude-bin: Claude Code sent an oversized message") }
+    let text = bytes.to_str_range(0, n) catch { _ => return .Err("claude-bin: Claude Code sent invalid text") }
+    .Ok(text)
+}
+
+priv fn send(channel: u64, text: str) -> bool needs { image.Native } {
+    image.Native.claude_send(channel, std.bytes.of_str(text)) == 1
+}
+
+priv fn start_error() -> str needs { image.Native } {
+    let bytes = std.bytes.Bytes.zeroed(512)
+    let n = image.Native.claude_error(mut bytes.slice_mut(0, bytes.len()))
+    let text = bytes.to_str_range(0, std.num.min(n, bytes.len())) catch { _ => "" }
+    if text.is_empty() { "claude-bin: cannot start Claude Code" } else { "claude-bin: $text" }
+}
+
+pub fn begin(mut stream: app.ask.Stream, body: str, ms: u64, followup: bool) -> Result<bool,str> needs { image.Native } {
+    let selected = providers.opencodego.request_model(body)?
+    let all = rows(body)?
+    let tools = request_tools(body)?
+    let lines = durable(all)
+    stream.claude = Turn { model: selected.clone(), tools: tools.clone(), lines: lines.len(), digest: digest(lines), users: user_lines(all) }
+    if followup && image.Native.claude_control(4) == 1 && deliver(mut stream, all, ms)? { return .Ok(true) }
+
+    let (model, effort) = model_effort(selected, request_field(body, "reasoning_effort"))?
+    let sid = resumable(read_text(8)?, all)
+    // The note describes a finished session only. A failed turn replays.
+    let _ = send(8, "")
+    let plan = launch_plan(model, effort, system_text(all), sid, tools != "[]", prompt(all, sid)?)
+    let mode = image.Native.claude_start(std.bytes.of_str(selected), std.bytes.of_str(plan), ms)
+    if mode == 0 { return .Err(start_error()) }
+    stream.claude.delegated = mode != 1
+    stream.claude.phase = match mode { 1 => STARTED, 2 => DISCOVERY, _ => METADATA }
+    .Ok(true)
+}
+
+// The session that just answered can go on if this conversation still contains
+// the same user messages and its answer, followed only by new user messages.
+priv fn resumable(note: str, all: [Row]) -> str {
+    if note.is_empty() { return "" }
+    resumable_decode(note, all) catch { _ => "" }
+}
+
+priv fn resumable_decode(note: str, all: [Row]) -> str fails { std.json.Bad } {
+    let saved = std.json.Cursor.new(note)
+    let count = saved.field("users")?.as_u64()?
+    let users = user_lines(all)
+    let start = final_start(all)
+    if start == 0 || all[start - 1].role != "assistant" || count > users.len() ||
+        users.len() - count != user_lines(all[start..]).len() || users.len() == count { return "" }
+    if digest(users[0..count]) != saved.field("digest")?.as_str()? ||
+        digest([row_text(all[start - 1]).trim().clone()]) != saved.field("answer")?.as_str()? { return "" }
+    saved.field("sid")?.as_str()?.clone()
+}
+
+priv fn session_note(turn: Turn, answer: str) -> str {
+    if turn.sid.is_empty() { return "" }
+    let users = turn.users.len()
+    let text = digest([answer.trim().clone()])
+    "{\"sid\":${std.json.encode(turn.sid)},\"users\":$users,\"digest\":\"${digest(turn.users)}\",\"answer\":\"$text\"}"
+}
+
+// What the next round needs to match its tool results to the waiting child.
+priv fn waiting_note(turn: Turn) -> str {
+    let calls = ""
+    for call in turn.calls {
+        if !calls.is_empty() { calls.push(",") }
+        calls.push("{\"id\":${std.json.encode(call.id)},\"slot\":${call.slot},\"rpc\":${std.json.encode(call.rpc)}}")
+    }
+    "{\"sid\":${std.json.encode(turn.sid)},\"delegated\":${turn.delegated},\"measured\":${turn.measured},\"lines\":${turn.lines},\"digest\":\"${turn.digest}\",\"expected\":${turn.expected},\"serial\":${turn.serial},\"calls\":[$calls]}"
+}
+
+priv struct Reply { slot: u64, body: str }
+
+// Answers for every waiting call, or none if this request does not continue
+// exactly the conversation that the child is part of.
+priv fn replies(mut turn: Turn, note: str, all: [Row]) -> Result<Vec<Reply>,str> {
+    replies_decode(mut turn, note, all) catch { _ => .Ok([]) }
+}
+
+priv fn replies_decode(mut turn: Turn, note: str, all: [Row]) -> Result<Vec<Reply>,str> fails { std.json.Bad } {
+    let saved = std.json.Cursor.new(note)
+    let count = saved.field("lines")?.as_u64()?
+    let lines = durable(all)
+    if count > lines.len() || digest(lines[0..count]) != saved.field("digest")?.as_str()? { return .Ok([]) }
+    let first: u64 = 0
+    for i in 0..all.len() { if all[i].role == "assistant" && !all[i].calls.is_empty() { first = i } }
+    // The call row must be the first thing added since.
+    if durable(all[0..first]).len() != count { return .Ok([]) }
+    let waiting: Map<str,(u64,str)> = Map.new()
+    let total: u64 = 0
+    let calls = saved.field("calls")?
+    while (calls.next_elem()?) is .Some(call) {
+        waiting.insert(call.field("id")?.as_str()?.clone(), (call.field("slot")?.as_u64()?, call.field("rpc")?.as_str()?.clone()))
+        total += 1
+    }
+    let out: Vec<Reply> = []
+    let extra: Vec<Part> = []
+    let results: Vec<(u64,str,Vec<Part>)> = []
+    for row in all[first + 1..] {
+        match row.role {
+            "tool" => {
+                let .Some((slot, rpc)) = waiting.remove(row.call_id) else { return .Ok([]) }
+                results.push((slot, rpc, row.parts.clone()))
+            },
+            // Steering, tool images and turn hints follow the results.
+            "user" | "developer" => for part in row.parts { extra.push(part.clone()) },
+            _ => return .Ok([]),
+        }
+    }
+    if results.len() != total || total == 0 { return .Ok([]) }
+    for i in 0..results.len() {
+        let (slot, rpc, parts) = results[i]
+        let content = ""
+        for part in parts { tool_part(mut content, part)? }
+        if i == results.len() - 1 { for part in extra { tool_part(mut content, part)? } }
+        out.push(Reply { slot, body: "{\"jsonrpc\":\"2.0\",\"id\":$rpc,\"result\":{\"content\":[$content],\"isError\":false}}" })
+    }
+    turn.sid = saved.field("sid")?.as_str()?.clone()
+    turn.delegated = saved.field("delegated")?.as_bool()?
+    turn.measured = saved.field("measured")?.as_bool()?
+    turn.expected = saved.field("expected")?.as_u64()?
+    turn.serial = saved.field("serial")?.as_u64()?
+    .Ok(move out)
+}
+
+priv fn tool_part(mut content: str, part: Part) -> Result<bool,str> {
+    if !content.is_empty() { content.push(",") }
+    if !part.image { content.push(text_block(part.text)); return .Ok(true) }
+    let .Some((media, data)) = image_data(part.text) else { return .Err("claude-bin: unsupported tool image") }
+    content.push("{\"type\":\"image\",\"data\":${std.json.encode(data)},\"mimeType\":${std.json.encode(media)}}")
+    .Ok(true)
+}
+
+priv fn deliver(mut stream: app.ask.Stream, all: [Row], ms: u64) -> Result<bool,str> needs { image.Native } {
+    let note = read_text(4)?
+    let answers = replies(mut stream.claude, note, all)?
+    if answers.is_empty() || image.Native.claude_resume(ms) != 1 { return .Ok(false) }
+    for answer in answers {
+        if !send(16 + answer.slot, answer.body) { return .Err("claude-bin: cannot return a tool result to Claude Code") }
+    }
+    stream.claude.phase = STARTED
+    .Ok(true)
+}
+
+priv fn call_id(meta: Option<str>, calls: [Held], nonce: str, serial: u64) -> str {
+    if meta is .Some(id) && !id.is_empty() && id.len() <= 64 {
+        let valid = true
+        for i in 0..id.len() {
+            let c = id.byte(i)
+            if !llm.factory.selector_alnum(c) && c != '-' && c != '_' { valid = false }
+        }
+        for call in calls { if call.id == id { valid = false } }
+        if valid { return id.clone() }
+    }
+    "call_${nonce}_$serial"
+}
+
+priv struct Proposal { name: str, arguments: str, id: Option<str> }
+
+priv fn proposal(params: str) -> Option<Proposal> {
+    proposal_decode(params) catch { _ => .None }
+}
+
+priv fn proposal_decode(params: str) -> Option<Proposal> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(params)
+    let arguments = "{}"
+    if (root.opt_field("arguments")?) is .Some(value) && value.kind()? != .Null {
+        if value.kind()? != .Object { return .None }
+        arguments = std.text.from_utf8_slice(value.raw()?)?
+    }
+    let id: Option<str> = .None
+    if (root.opt_field("_meta")?) is .Some(meta) && meta.kind()? == .Object {
+        if (meta.opt_str("claudecode/toolUseId")?) is .Some(value) { id = .Some(value.clone()) }
+    }
+    .Some(Proposal { name: root.field("name")?.as_str()?.clone(), arguments, id })
+}
+
+priv fn refusal(rpc: str, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$rpc,\"result\":{\"content\":[${text_block(message)}],\"isError\":true}}"
+}
+
+// Holding a call only proposes it. The caller's normal approval and execution
+// loop decides what happens, and its result is the only answer Claude gets.
+priv fn bridge(mut stream: app.ask.Stream, raw: str) -> Result<bool,str> needs { image.Native } {
+    let .Ok((method, rpc, _)) = providers.agyacp.rpc(raw) else {
+        let _ = send(6, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}"#)
+        return .Ok(false)
+    }
+    if method == "server/discover" && !rpc.is_empty() {
+        // Claude Code then uses the initialize handshake, as with Go.
+        let _ = send(6, "{\"jsonrpc\":\"2.0\",\"id\":$rpc,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+        return .Ok(false)
+    }
+    let .Ok((answer, params)) = providers.agyacp.acp_mcp(raw, stream.claude.tools) else {
+        let _ = send(6, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid request"}}"#)
+        return .Ok(false)
+    }
+    if params.is_empty() {
+        let _ = send(6, answer)
+        return .Ok(false)
+    }
+    stream.claude.active = true
+    let .Some(call) = proposal(params) else {
+        let _ = send(6, refusal(rpc, "Error: invalid tool call"))
+        return .Ok(false)
+    }
+    if stream.claude.phase != STARTED || !providers.agyacp.registered(stream.claude.tools, call.name) {
+        let _ = send(6, refusal(rpc, "Error: this tool is not available now. Answer with what you already have."))
+        if stream.claude.expected > 0 { stream.claude.expected -= 1 }
+        return .Ok(false)
+    }
+    let slot = image.Native.claude_send(7, std.bytes.of_str(""))
+    if slot == 0 {
+        let _ = send(6, refusal(rpc, "Error: too many tool calls at once"))
+        return .Ok(false)
+    }
+    stream.claude.serial += 1
+    let id = call_id(call.id, stream.claude.calls, read_text(3)?, stream.claude.serial)
+    stream.claude.calls.push(Held { id, slot: slot - 1, rpc, name: call.name, arguments: call.arguments })
+    .Ok(false)
+}
+
+// A message's calls arrive as separate requests. Wait for all it announced.
+priv fn batch_ready(turn: Turn, idle: u64) -> bool {
+    if turn.calls.is_empty() { return false }
+    (turn.stopped && turn.calls.len() >= turn.expected && idle >= QUIET_MS) || idle >= STRAGGLER_MS
+}
+
+priv fn propose(mut stream: app.ask.Stream) -> Result<bool,str> needs { image.Native } {
+    for i in 0..stream.claude.calls.len() {
+        let call = stream.claude.calls[i]
+        stream.turn.tool_calls.push(llm.engine.ToolDelta { index: .Some(i.to_i64()), id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+    }
+    stream.claude.expected -= std.num.min(stream.claude.expected, stream.claude.calls.len())
+    if !send(4, waiting_note(stream.claude)) || image.Native.claude_control(1) != 1 {
+        return .Err("claude-bin: cannot wait for tool results")
+    }
+    stream.turn.finish_reason = "tool_calls"
+    stream.stopped = true
+    stream.done = true
+    .Ok(true)
+}
+
+priv fn finish(mut stream: app.ask.Stream) -> Result<bool,str> needs { image.Native } {
+    let _ = send(8, session_note(stream.claude, stream.turn.content))
+    stream.turn.finish_reason = "stop"
+    stream.stopped = true
+    stream.done = true
+    .Ok(true)
+}
+
+pub fn poll(mut stream: app.ask.Stream, status: u64) -> Result<bool,str> needs { image.Native } {
+    let phase = stream.claude.phase
+    if phase == DISCOVERY || phase == METADATA {
+        if status == 3 || status == 4 { return .Ok(false) }
+        return connect(mut stream, status)
+    }
+    if phase == FINISHED {
+        // Let Claude Code save the session before the child is stopped.
+        if status == 5 { let _ = read_text(5)?; return .Ok(false) }
+        if status == 6 { return bridge(mut stream, read_text(6)?) }
+        if status == 9 || status == 0 || status == 1 || image.Native.claude_control(3) >= EXIT_MS { return finish(mut stream) }
+        return .Ok(false)
+    }
+    match status {
+        3 | 4 => {},
+        5 => {
+            let ended = event(mut stream, read_text(5)?)?
+            if stream.turn.content.len() + stream.turn.reasoning.len() > 8388608 { return .Err("claude-bin: response exceeds 8 MiB") }
+            if ended {
+                stream.claude.phase = FINISHED
+                let _ = image.Native.claude_control(5)
+                return .Ok(false)
+            }
+        },
+        6 => { let _ = bridge(mut stream, read_text(6)?)? },
+        1 => return .Err("claude-bin: the request timed out; not retried"),
+        8 => return .Err("claude-bin: Claude Code did not start a response within 2 minutes; not retried"),
+        9 => return .Err(failure(read_text(2)?, stream.claude.delegated)),
+        _ => return .Err("claude-bin: lost contact with Claude Code; not retried"),
+    }
+    if stream.claude.active { let _ = image.Native.claude_control(2) }
+    if batch_ready(stream.claude, image.Native.claude_control(3)) { return propose(mut stream) }
+    .Ok(false)
+}
+
+priv fn connect(mut stream: app.ask.Stream, status: u64) -> Result<bool,str> needs { image.Native } {
+    if stream.claude.phase == DISCOVERY {
+        let doc = proxyclient.document(status, 1048576)?
+        let mount = proxyclient.delegated_route(doc, "claude-bin", stream.claude.model)?
+        let _ = proxyclient.delegated_compatible(doc, "claude-bin")?
+        if image.Native.claude_bind(std.bytes.of_str(mount)) == 0 { return .Err(start_error()) }
+        stream.claude.phase = METADATA
+        return .Ok(false)
+    }
+    match status {
+        200 => {},
+        401 | 403 => return .Err("claude-bin: the proxy rejected this token; no direct fallback"),
+        409 => return .Err("claude-bin: the proxy has no connected Claude subscription; ask its operator to sign in"),
+        _ => return .Err("claude-bin: the Claude proxy is unavailable; no direct fallback"),
+    }
+    if image.Native.claude_ready() != 1 { return .Err(start_error()) }
+    stream.claude.phase = STARTED
+    .Ok(false)
+}
+
+priv fn waiting_turn() -> Turn {
+    let before = test_rows(r#"{"messages":[{"role":"user","content":"go"}]}"#)
+    let lines = durable(before)
+    Turn { sid: "s1", lines: lines.len(), digest: digest(lines), calls: [
+        Held { id: "a", slot: 0, rpc: "7", name: "shell", arguments: "{}" },
+        Held { id: "b", slot: 1, rpc: "\"x\"", name: "shell", arguments: "{}" }] }
+}
+
+test "claude-bin returns results only to the calls that wait for them" {
+    let note = waiting_note(waiting_turn())
+    let calls = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"shell","arguments":"{}"}},{"id":"b","type":"function","function":{"name":"shell","arguments":"{}"}}]}"#
+    let results = r#"{"role":"tool","tool_call_id":"b","content":"two"},{"role":"tool","tool_call_id":"a","content":"one"}"#
+    let turn = Turn {}
+    let good = test_rows("{\"messages\":[{\"role\":\"user\",\"content\":\"<developer>\\nnow\\n</developer>\\n\\ngo\"},$calls,$results,{\"role\":\"user\",\"content\":\"hurry\"}]}")
+    let .Ok(out) = replies(mut turn, note, good) else { assert false; return }
+    assert out.len() == 2 && turn.sid == "s1"
+    assert out[0].slot == 1 && out[0].body == r#"{"jsonrpc":"2.0","id":"x","result":{"content":[{"type":"text","text":"two"}],"isError":false}}"#
+    assert out[1].slot == 0 && out[1].body.contains(r#"[{"type":"text","text":"one"},{"type":"text","text":"hurry"}]"#)
+    for body in ["{\"messages\":[{\"role\":\"user\",\"content\":\"other\"},$calls,$results]}",
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},$calls,{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"one\"}]}",
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},$calls,$results,{\"role\":\"assistant\",\"content\":\"x\"}]}",
+                 "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"user\",\"content\":\"more\"},$calls,$results]}"] {
+        let .Ok(none) = replies(mut turn, note, test_rows(body)) else { assert false; return }
+        assert none.is_empty()
+    }
+}
+
+test "claude-bin resumes only the conversation that it just answered" {
+    let turn = Turn { sid: "s1", users: user_lines(test_rows(r#"{"messages":[{"role":"user","content":"one"}]}"#)) }
+    let note = session_note(turn, "first ")
+    let next = r#"{"messages":[{"role":"system","content":"x"},{"role":"user","content":"one"},{"role":"assistant","content":"first"},{"role":"user","content":"two"}]}"#
+    assert resumable(note, test_rows(next)) == "s1"
+    for changed in [next.replace("one", "edited"), next.replace("first", "other"), next.replace(",{\"role\":\"user\",\"content\":\"two\"}", ""),
+                    next.replace(r#"{"role":"user","content":"one"},"#, "")] {
+        assert resumable(note, test_rows(changed)) == ""
+    }
+    assert resumable("", test_rows(next)) == "" && session_note(Turn {}, "x") == ""
+}
+
+test "claude-bin waits for every announced call" {
+    let turn = waiting_turn()
+    turn.expected = 2
+    assert batch_ready(turn, 80) && !batch_ready(turn, 10)
+    turn.expected = 3
+    assert !batch_ready(turn, 80) && batch_ready(turn, 2000)
+    turn.expected = 2
+    turn.stopped = false
+    assert !batch_ready(turn, 80)
+    assert !batch_ready(Turn {}, 9999)
+}
+
+test "claude-bin call identifiers stay unique" {
+    let calls = [Held { id: "toolu_1", slot: 0, rpc: "1", name: "shell", arguments: "{}" }]
+    assert call_id(.Some("toolu_2"), calls, "ab", 2) == "toolu_2"
+    assert call_id(.Some("toolu_1"), calls, "ab", 2) == "call_ab_2"
+    assert call_id(.Some("bad id"), calls, "ab", 3) == "call_ab_3" && call_id(.None, calls, "ab", 4) == "call_ab_4"
+}

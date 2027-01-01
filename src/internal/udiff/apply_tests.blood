@@ -1,0 +1,93 @@
+namespace udiff
+
+priv fn tool(source: str, patch: str) -> str {
+    match apply_to_file(source, patch) {
+        .Ok(out) => out.to_str() catch { _ => "not UTF-8" },
+        .Err(message) => message,
+    }
+}
+
+priv fn head(body: str) -> str { "--- f\n+++ f\n$body" }
+
+test "udiff applies numbered hunks in order" {
+    let source = "a\nb\nc\nd\ne\n"
+    assert tool(source, head("@@ -2 +2,2 @@\n-b\n+B\n+B2\n@@ -5 +6 @@ note\n-e\n+E\n")) == "a\nB\nB2\nc\nd\nE\n"
+    assert tool(source, head("@@ -0,0 +1 @@\n+first\n")) == "first\na\nb\nc\nd\ne\n"
+    assert tool(source, head("@@ -5,0 +6 @@\n+last")) == "a\nb\nc\nd\ne\nlast\n"
+    assert tool("", head("@@ -0,0 +1 @@\n+new\n")) == "new\n"
+    // The headers may use CRLF; file lines keep theirs.
+    assert tool("a\r\nb\r\n", "--- f\r\n+++ f\r\n@@ -2 +2 @@\r\n-b\r\n+c\r\n") == "a\r\nc\r\n"
+}
+
+test "udiff finds unnumbered hunks by unique whole lines" {
+    assert tool("xa\na\nb\n", head("@@\n-a\n+A\n")) == "xa\nA\nb\n"
+    assert tool("a\nb\na\n", head("@@ fn b @@\n-b\n a\n+c\n")) == "a\na\nc\n"
+    for source in ["a\nb\na\n", "a\na\n", "xa\n", "b\na"] {
+        assert tool(source, head("@@\n-a\n+A\n")) == BAD_HUNK
+    }
+}
+
+test "udiff tracks a missing final newline" {
+    let marker = NO_NEWLINE
+    assert tool("a\nb", head("@@ -2 +2 @@\n-b\n$marker\n+c\n$marker\n")) == "a\nc"
+    assert tool("a\nb", head("@@ -2 +2 @@\n-b\n$marker\n+b\n")) == "a\nb\n"
+    assert tool("a\nb\n", head("@@ -2 +2 @@\n-b\n+b\n$marker\n")) == "a\nb"
+    assert tool("a\nb", head("@@\n-b\n$marker\n+c\n$marker")) == "a\nc"
+    for patch in [
+        "@@ -2 +2 @@\n-b\n+c\n",                     // the file's line has no newline
+        "@@ -1 +1 @@\n-a\n+c\n$marker\n",            // text follows the new last line
+        "@@ -2 +2,2 @@\n-b\n$marker\n+c\n$marker\n+d\n",
+        "@@ -2 +2 @@\n-b\n$marker\n+\n$marker\n",
+    ] {
+        assert tool("a\nb", head(patch)) == BAD_HUNK
+    }
+}
+
+test "udiff refuses hunks that do not fit exactly" {
+    for patch in [
+        "", "@@ -1 +1 @@\n", "@@ -1 +1 @@\n a\n", "@@ -1,2 +1 @@\n-a\n+A\n", "@@ -1 +1,2 @@\n-a\n+A\n",
+        "@@ -2 +2 @@\n-a\n+A\n", "@@ -1 +2 @@\n-a\n+A\n", "@@ -0 +1 @@\n-a\n+A\n", "@@ -9 +9 @@\n-a\n+A\n",
+        "@@ -2 +2 @@\n-b\n+B\n@@ -1 +1 @@\n-a\n+A\n", "@@ -1 +1 @@\n-a\n+A\n\n", "@@ -1 +1 @@\njunk\n",
+        "@@ -1 +1 @@x\n-a\n+A\n", "@@ -1 +1\n-a\n+A\n", "@@ -99999999999999999999 +1 @@\n-a\n+A\n",
+        "@@ -x @@\n-a\n+A\n", "@@x\n-a\n+A\n", "@@  @@\n-a\n+A\n", "junk\n@@ -1 +1 @@\n-a\n+A\n",
+        "@@\n-...\n+A\n", "@@\n-a\n+A\n--- g\n+++ g\n@@\n-b\n+B\n",
+    ] {
+        assert tool("a\nb\n", head(patch)) == BAD_HUNK
+    }
+    assert tool("a\n", head("@@ -1 +0,0 @@\n-a\n")) == EMPTIED
+    assert tool("a\0\n", head("@@ -1 +1 @@\n-a\n+b\n")) == BAD_SOURCE
+}
+
+test "udiff takes one safe path from the headers" {
+    for (headers, want) in [
+        ("--- f\n+++ f\n", "f"), ("--- a/d/f\n+++ b/d/f\n", "d/f"), ("--- /t/f\n+++ /t/f\n", "/t/f"),
+        ("--- f\t2026-01-01\n+++ f\tnow\n", "f"), ("--- a/f\n+++ a/f\n", "a/f"), ("--- ..f\n+++ ..f\n", "..f"),
+        ("diff --git a/f b/f\nindex 0a..Bf 100644\n--- a/f\n+++ b/f\n", "f"),
+        ("diff --git a/x y b/x y\n--- a/x y\n+++ b/x y\n", "x y"),
+    ] {
+        assert patch_path("${headers}@@\n") is .Ok(path) && same(path, want)
+    }
+    for headers in [
+        "", "--- f\n", "+++ f\n--- f\n", "--- f\n+++ g\n", "--- f\n+++ b/f\n", "--- a/f\n+++ b/g\n",
+        "--- /dev/null\n+++ f\n", "--- f\n+++ /dev/null\n", "--- ../f\n+++ ../f\n", "--- a/../f\n+++ b/../f\n",
+        "--- d/..\n+++ d/..\n", "--- \"f\"\n+++ \"f\"\n", "--- a//f\n+++ b//f\n", "--- a/\n+++ b/\n", "--- \n+++ \n",
+        "--- f\u{1}\n+++ f\u{1}\n", "diff --git a/f b/g\n--- a/f\n+++ b/f\n", "diff --git f f\n--- f\n+++ f\n",
+        "diff --git a/f b/f\nindex 0..1 120000\n--- a/f\n+++ b/f\n", "diff --git a/f b/f\nindex ..1\n--- a/f\n+++ b/f\n",
+        "diff --git a/f b/f\nnew file mode 100644\n--- a/f\n+++ b/f\n",
+    ] {
+        assert patch_path("${headers}@@\n") == .Err(BAD_PATH)
+    }
+    assert patch_path("") == .Err(BAD_TEXT)
+    assert patch_path("--- f\n+++ f\n\0") == .Err(BAD_TEXT)
+}
+
+test "udiff for a label needs that name and line numbers" {
+    let body = "@@ -1 +1 @@\n-a\n+b\n"
+    assert apply_to_label("f", "a\n", head(body)) == .Ok("b\n")
+    assert apply_to_label("d/f", "a\n", "--- a/d/f\n+++ b/d/f\n$body") == .Ok("b\n")
+    // A tab is part of the name here, not the start of a timestamp.
+    assert apply_to_label("f\tx", "a\n", "--- f\tx\n+++ f\tx\n$body") == .Err(BAD_LABEL)
+    assert apply_to_label("f", "a\n", "--- f\tx\n+++ f\tx\n$body") == .Err(BAD_LABEL)
+    assert apply_to_label("g", "a\n", head(body)) == .Err(BAD_LABEL)
+    assert apply_to_label("f", "a\n", head("@@\n-a\n+b\n")) == .Err(BAD_HUNK)
+}

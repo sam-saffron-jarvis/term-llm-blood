@@ -15,7 +15,10 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { REPORT_FD = 3, FIRST_TEMP_FD = 4, START_MS = 2000, TERM_MS = 50, REAP_MS = 250 };
+enum { REPORT_FD = 4, FIRST_TEMP_FD = 5, START_MS = 2000, TERM_MS = 50, REAP_MS = 250 };
+
+/* Also the number named in CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR. */
+enum { CLI_EXTRA_FD = 3 };
 
 static int64_t monotonic_ms(void) {
     struct timespec ts;
@@ -84,10 +87,11 @@ void acp_reap(pid_t pid) {
 }
 
 static _Noreturn void exec_acp(pid_t owner, const char *cwd, char *const argv[], char *const envp[],
-                               int in, int out, int quiet, int report) {
+                               int in, int out, int err, int extra, int report) {
     if (prctl(PR_SET_PDEATHSIG, (unsigned long)SIGKILL, 0L, 0L, 0L) < 0 || getppid() != owner ||
         setpgid(0, 0) < 0 || prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) < 0 || chdir(cwd) < 0 ||
-        dup2(in, STDIN_FILENO) < 0 || dup2(out, STDOUT_FILENO) < 0 || dup2(quiet, STDERR_FILENO) < 0 ||
+        dup2(in, STDIN_FILENO) < 0 || dup2(out, STDOUT_FILENO) < 0 || dup2(err, STDERR_FILENO) < 0 ||
+        (extra >= 0 ? dup2(extra, CLI_EXTRA_FD) < 0 : close(CLI_EXTRA_FD) < 0 && errno != EBADF) ||
         dup3(report, REPORT_FD, O_CLOEXEC) < 0)
         goto fail;
     report = REPORT_FD;
@@ -130,27 +134,28 @@ static bool started(int fd) {
     return false;
 }
 
-/* On success the caller owns both pipe ends and the sole right to reap pid. */
-int acp_spawn(const char *binary, const char *cwd, const char *profile, const char *app,
-              char *const envp[], pid_t *pid, int *input, int *output) {
-    if (!pid || !input || !output || input == output)
-        return 0;
+/* On success the caller owns the pipe ends and the sole right to reap pid.
+ * Without errors, stderr is discarded. The child reads extra, if any, as
+ * CLI_EXTRA_FD; no other descriptor is inherited. */
+int cli_spawn(const char *cwd, char *const argv[], char *const envp[], int extra, pid_t *pid, int *input,
+              int *output, int *errors) {
     *pid = 0;
     *input = *output = -1;
+    if (errors)
+        *errors = -1;
     struct sigaction child_action;
-    if (!binary || binary[0] != '/' || !cwd || !*cwd || !profile || !*profile || !app || !*app ||
-        !envp || sigaction(SIGCHLD, NULL, &child_action) < 0 || child_action.sa_handler != SIG_DFL ||
-        (child_action.sa_flags & SA_NOCLDWAIT))
+    if (!argv[0] || argv[0][0] != '/' || sigaction(SIGCHLD, NULL, &child_action) < 0 ||
+        child_action.sa_handler != SIG_DFL || (child_action.sa_flags & SA_NOCLDWAIT))
         return 0;
 
-    char *const argv[] = {(char *)binary,   "acp",          "--agent",
-                          "term-llm",       "--gemini-dir", (char *)profile,
-                          "--app-data-dir", (char *)app,    NULL};
-    int in[2] = {-1, -1}, out[2] = {-1, -1}, ready[2] = {-1, -1};
-    int quiet = -1;
+    int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1}, ready[2] = {-1, -1};
     if (!open_pipe(in) || !open_pipe(out) || !open_pipe(ready) ||
-        (quiet = raise_fd(open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW))) < 0 ||
         fcntl(in[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(out[0], F_SETFL, O_NONBLOCK) < 0)
+        goto done;
+    if (errors) {
+        if (!open_pipe(err) || fcntl(err[0], F_SETFL, O_NONBLOCK) < 0)
+            goto done;
+    } else if ((err[1] = raise_fd(open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW))) < 0)
         goto done;
 
     sigset_t all, previous;
@@ -159,7 +164,7 @@ int acp_spawn(const char *binary, const char *cwd, const char *profile, const ch
     pid_t owner = getpid();
     pid_t child = fork();
     if (!child)
-        exec_acp(owner, cwd, argv, envp, in[0], out[1], quiet, ready[1]);
+        exec_acp(owner, cwd, argv, envp, in[0], out[1], err[1], extra, ready[1]);
     (void)pthread_sigmask(SIG_SETMASK, &previous, NULL);
     if (child < 0)
         goto done;
@@ -174,11 +179,28 @@ int acp_spawn(const char *binary, const char *cwd, const char *profile, const ch
     *input = in[1];
     *output = out[0];
     in[1] = out[0] = -1;
+    if (errors) {
+        *errors = err[0];
+        err[0] = -1;
+    }
 done:
     close_pipe(in);
     close_pipe(out);
+    close_pipe(err);
     close_pipe(ready);
-    if (quiet >= 0)
-        close(quiet);
     return *pid != 0;
+}
+
+int acp_spawn(const char *binary, const char *cwd, const char *profile, const char *app,
+              char *const envp[], pid_t *pid, int *input, int *output) {
+    if (!pid || !input || !output || input == output)
+        return 0;
+    *pid = 0;
+    *input = *output = -1;
+    if (!binary || !cwd || !*cwd || !profile || !*profile || !app || !*app || !envp)
+        return 0;
+    char *const argv[] = {(char *)binary,   "acp",          "--agent",
+                          "term-llm",       "--gemini-dir", (char *)profile,
+                          "--app-data-dir", (char *)app,    NULL};
+    return cli_spawn(cwd, argv, envp, -1, pid, input, output, NULL);
 }

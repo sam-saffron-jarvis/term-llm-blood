@@ -1,0 +1,119 @@
+import type { AppConfig } from '../app/config';
+
+/** Names the Cmd/Ctrl+Enter submit shortcut the way this system writes it. */
+export function submitShortcutLabel(): string {
+  return /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘ Enter' : 'Ctrl+Enter';
+}
+
+export function installVisualViewportSizing(): () => void {
+  const viewport = window.visualViewport;
+  const update = () => {
+    const height = viewport?.height || window.innerHeight;
+    const offset = viewport?.offsetTop || 0;
+    document.documentElement.style.setProperty('--app-height', `${Math.round(height)}px`);
+    document.documentElement.style.setProperty('--app-offset-top', `${Math.round(offset)}px`);
+  };
+  update();
+  viewport?.addEventListener('resize', update);
+  viewport?.addEventListener('scroll', update);
+  window.addEventListener('resize', update);
+  return () => {
+    viewport?.removeEventListener('resize', update);
+    viewport?.removeEventListener('scroll', update);
+    window.removeEventListener('resize', update);
+    document.documentElement.style.removeProperty('--app-height');
+    document.documentElement.style.removeProperty('--app-offset-top');
+  };
+}
+
+export function positionPopover(
+  trigger: HTMLElement,
+  panel: HTMLDialogElement,
+  alignEnd = false,
+): void {
+  if (!panel.open) panel.showModal();
+  const viewport = window.visualViewport;
+  const viewportLeft = viewport?.offsetLeft || 0;
+  const viewportTop = viewport?.offsetTop || 0;
+  const viewportWidth = viewport?.width || innerWidth;
+  const viewportHeight = viewport?.height || innerHeight;
+  const margin = 8;
+  const panelRect = panel.getBoundingClientRect();
+
+  panel.style.bottom = 'auto';
+  if (viewportWidth <= 540) {
+    panel.style.left = `${viewportLeft + margin}px`;
+    panel.style.right = `${Math.max(margin, innerWidth - viewportLeft - viewportWidth + margin)}px`;
+    panel.style.top = `${Math.max(viewportTop + margin, viewportTop + viewportHeight - panelRect.height - margin)}px`;
+    return;
+  }
+
+  const triggerRect = trigger.getBoundingClientRect();
+  const left = alignEnd ? triggerRect.right - panelRect.width : triggerRect.left;
+  panel.style.right = 'auto';
+  panel.style.left = `${Math.max(viewportLeft + margin, Math.min(left, viewportLeft + viewportWidth - panelRect.width - margin))}px`;
+  const below = triggerRect.bottom + 4;
+  panel.style.top = `${
+    below + panelRect.height <= viewportTop + viewportHeight - margin
+      ? below
+      : Math.max(viewportTop + margin, triggerRect.top - panelRect.height - 4)
+  }px`;
+}
+
+export function observePopoverPosition(
+  trigger: HTMLElement,
+  panel: HTMLDialogElement,
+  alignEnd = false,
+): () => void {
+  const update = () => positionPopover(trigger, panel, alignEnd);
+  const frame = requestAnimationFrame(update);
+  const viewport = window.visualViewport;
+  viewport?.addEventListener('resize', update);
+  viewport?.addEventListener('scroll', update);
+  window.addEventListener('resize', update);
+  const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
+  resizeObserver?.observe(panel);
+  return () => {
+    cancelAnimationFrame(frame);
+    viewport?.removeEventListener('resize', update);
+    viewport?.removeEventListener('scroll', update);
+    window.removeEventListener('resize', update);
+    resizeObserver?.disconnect();
+  };
+}
+
+export function syncTokenCookie(
+  prefix: string,
+  token: string,
+  documentTarget: Document = document,
+): void {
+  const path = prefix.replace(/\/$/, '') || '/';
+  const secure = documentTarget.location.protocol === 'https:' ? '; Secure' : '';
+  const write = (value: string, cookiePath: string, maxAge: number) => {
+    documentTarget.cookie = `term_llm_token=${value}; path=${cookiePath}; SameSite=Strict; max-age=${maxAge}${secure}`;
+  };
+  write('', `${path}/images`, 0);
+  write(token ? encodeURIComponent(token) : '', path, token ? 31_536_000 : 0);
+}
+
+export async function hardRefreshAssets(
+  config: AppConfig,
+  registration?: ServiceWorkerRegistration | null,
+): Promise<void> {
+  try {
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(
+        keys.filter((key) => key.startsWith('term-llm-shell-')).map((key) => caches.delete(key)),
+      );
+    }
+    const activeRegistration =
+      registration ||
+      ('serviceWorker' in navigator
+        ? await navigator.serviceWorker.getRegistration(`${config.prefix}/`)
+        : null);
+    await activeRegistration?.update().catch(() => undefined);
+  } finally {
+    location.reload();
+  }
+}

@@ -7,9 +7,13 @@ import sys
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit(f'usage: {sys.argv[0]} PINNED_GO_CHECKOUT')
-    source = Path(sys.argv[1]) / 'internal' / 'emoji' / 'catalog.json'
+    repo = Path(__file__).resolve().parents[2]
+    if len(sys.argv) == 1:
+        source = repo / 'src' / 'internal' / 'emoji' / 'catalog.json'
+    elif len(sys.argv) == 2:
+        source = Path(sys.argv[1]) / 'internal' / 'emoji' / 'catalog.json'
+    else:
+        sys.exit(f'usage: {sys.argv[0]} [GO_CHECKOUT]')
     rows = json.loads(source.read_text(encoding='utf-8'))
     lines = []
     for row in rows:

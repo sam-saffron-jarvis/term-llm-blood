@@ -325,15 +325,15 @@ static int proxy_route(json_t *root, json_t *providers, const char *name) {
     return !(has(direct, name) || (grok_bin && has(direct, "grok")));
 }
 
-/* An SDK request alone does not imply delegation: agy always uses ACP.
+/* An SDK request alone does not imply delegation: agy and claude run locally.
  * Match Go's explicit [] (none), allowlist, and proxy.direct exceptions.
  * The SDK must independently resolve the same route, never silently switch. */
-int provider_agy_delegated(json_t *root) {
+int provider_cli_delegated(json_t *root, const char *name) {
     json_t *proxy = json_object_get(root, "proxy");
     const char *url = field(proxy, "url");
     if (!url || !*url) return 0;
     json_t *providers = json_object_get(proxy, "providers");
-    return providers ? has(providers, "agy-bin") : !has(json_object_get(proxy, "direct"), "agy-bin");
+    return providers ? has(providers, name) : !has(json_object_get(proxy, "direct"), name);
 }
 
 // Called only after provider_uses_sdk validated this snapshot. A named selection
@@ -399,6 +399,21 @@ static int command_reference(json_t *value, unsigned depth) {
 
 static const ProviderSpec *named_direct_candidate(json_t *root, const char *name);
 
+/* Extra variables for a native CLI child: plain values and $VAR references. */
+static int env_policy(json_t *env) {
+    if (!env) return 1;
+    if (!json_is_object(env) || json_object_size(env) > 64) return 0;
+    const char *key;
+    json_t *v;
+    json_object_foreach(env, key, v) {
+        if (!*key || (*key >= '0' && *key <= '9')) return 0;
+        for (const char *p = key; *p; ++p)
+            if (!alnum_ascii((unsigned char)*p) && *p != '_') return 0;
+        if (!text(v) || ref_kind(text(v), 0) < 0) return 0;
+    }
+    return 1;
+}
+
 int provider_uses_sdk(json_t *root, const char *name) {
     if (!json_is_object(root) || !provider_valid_name(name)) return -1;
     json_t *providers = json_object_get(root, "providers");
@@ -453,9 +468,13 @@ int provider_uses_sdk(json_t *root, const char *name) {
         sdk = 1;
     }
     json_t *hooks = json_object_get(entry, "enable_hooks");
-    if (hooks && !json_is_false(hooks)) return -1;
     json_t *env = json_object_get(entry, "env");
-    if (env && (!json_is_object(env) || json_object_size(env))) return -1;
+    if (!strcmp(spec->name, "claude-bin")) {
+        json_t *summaries = json_object_get(entry, "thinking_summaries");
+        if ((hooks && !json_is_boolean(hooks)) || (summaries && !json_is_boolean(summaries)) || !env_policy(env))
+            return -1;
+    } else if ((hooks && !json_is_false(hooks)) || (env && (!json_is_object(env) || json_object_size(env))))
+        return -1;
     if (sdk && command_reference(root, 0)) return -1;
     return sdk;
 }

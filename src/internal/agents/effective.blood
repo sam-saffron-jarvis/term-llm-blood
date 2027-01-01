@@ -4,7 +4,7 @@ priv fn fast_model_alias(model: str) -> bool { std.text.lower(model.trim()) == "
 
 pub fn validate_defaults(p: agents.profile.AgentProfile) -> Result<bool,str> {
     let (provider, inline) = app.ask.split_ask_provider_model(p.provider)
-    if !p.provider.is_empty() && (!llm.factory.selector_valid_name(provider) || (provider.ends_with("-bin") && provider != "agy-bin")) {
+    if !p.provider.is_empty() && (!llm.factory.selector_valid_name(provider) || (provider.ends_with("-bin") && !llm.factory.native_cli(provider))) {
         return .Err("agent requests an unsupported provider")
     }
     if p.provider.contains(":") && inline.trim().is_empty() { return .Err("agent provider has an empty model selector") }
@@ -12,7 +12,7 @@ pub fn validate_defaults(p: agents.profile.AgentProfile) -> Result<bool,str> {
     // and command precedence have been applied.
     if fast_model_alias(p.model) { return .Ok(true) }
     let (prefix, requested) = app.ask.split_ask_provider_model(p.model)
-    if p.model.contains(":") && prefix.ends_with("-bin") && prefix != "agy-bin" {
+    if p.model.contains(":") && prefix.ends_with("-bin") && !llm.factory.native_cli(prefix) {
         return .Err("agent requests an unsupported provider")
     }
     let chatgpt_model = if !p.model.contains(":") { p.model.clone() }
@@ -23,7 +23,7 @@ pub fn validate_defaults(p: agents.profile.AgentProfile) -> Result<bool,str> {
         let model = if !chatgpt_model.is_empty() { chatgpt_model } else { inline }
         let _ = providers.chatgpt.select(cfg, "chatgpt", model)?
     }
-    if provider == "agy-bin" && (p.provider.contains(":") || !p.model.is_empty()) {
+    if llm.factory.native_cli(provider) && (p.provider.contains(":") || !p.model.is_empty()) {
         let model = if !p.model.is_empty() { p.model } else { inline }
         if !llm.factory.selector_valid_model(model) { return .Err("invalid provider model identifier") }
     }
@@ -43,7 +43,7 @@ pub fn provider_type(provider_json: str, name: str) -> str fails { std.json.Bad 
 priv fn provider_is_gated_bin(provider_json: str, name: str) -> bool {
     if name.is_empty() || provider_json == "{}" { return false }
     let kind = provider_type(provider_json, name) catch { _ => "" }
-    kind.ends_with("-bin") && (name != "agy-bin" || kind != "agy-bin")
+    kind.ends_with("-bin") && (!llm.factory.native_cli(name) || kind != name)
 }
 
 pub fn defaults(cfg: cmd.CliConfig, p: agents.profile.AgentProfile, command: str) -> Result<cmd.CliConfig,str> {
@@ -58,7 +58,7 @@ pub fn defaults(cfg: cmd.CliConfig, p: agents.profile.AgentProfile, command: str
     if !p.provider.is_empty() { out.provider = p.provider.clone() }
     if fast_model_alias(p.model) {
         let (target, selected) = llm.factory.fast_target(out, "")?
-        if !llm.factory.selector_valid_name(target) || (target.ends_with("-bin") && target != "agy-bin") ||
+        if !llm.factory.selector_valid_name(target) || (target.ends_with("-bin") && !llm.factory.native_cli(target)) ||
             provider_is_gated_bin(cfg.provider_json, target) {
             return .Err("agent requests an unsupported provider")
         }
@@ -174,7 +174,7 @@ test "built-in chat tools are bounded by both the role and preferences" {
     }
 }
 
-test "canonical agy-bin is admitted for agent defaults while other companions stay gated" {
+test "native agy-bin and claude-bin are admitted for agent defaults while other companions stay gated" {
     let pv = "{\"agy-bin\":{\"type\":\"agy-bin\",\"enabled\":true,\"model\":\"gemini-3.6-flash-high\",\"allowed_models\":[\"gemini-4-neon-high\"]},\"my-agy\":{\"type\":\"agy-bin\",\"enabled\":true,\"model\":\"gemini-4-neon-high\",\"allowed_models\":[]},\"claude-bin\":{\"type\":\"claude-bin\",\"enabled\":true,\"model\":\"sonnet\",\"allowed_models\":[]}}"
     let cfg = cmd.CliConfig { provider: "ollama", model: "local", provider_json: pv }
     let dev = agents.profile.AgentProfile {
@@ -189,11 +189,12 @@ test "canonical agy-bin is admitted for agent defaults while other companions st
     assert agents.builtin.route_check(dev, effective, "agy-bin:gemini-4-neon-low", "").is_err()
     assert config.resolve_model(effective, "agy-bin:gemini-4-neon", "").is_err()
     assert defaults(cfg, agents.profile.AgentProfile { source: "builtin", provider: "my-agy", model: "gemini-4-neon-high" }, "chat").is_err()
-    for gated in ["claude-bin", "grok-bin", "cursor-bin", "vibe-bin", "custom-bin"] {
+    for gated in ["grok-bin", "cursor-bin", "vibe-bin", "custom-bin"] {
         assert validate_defaults(agents.profile.AgentProfile { provider: gated.clone() }).is_err()
     }
     let qualified = agents.profile.AgentProfile { source: "builtin", model: "agy-bin:gemini-4-neon-high" }
     assert config.resolve_model(defaults(cfg, qualified, "chat").value()?, "", "").value()? == "gemini-4-neon-high"
     assert defaults(cfg, agents.profile.AgentProfile { source: "builtin", model: "my-agy:gemini-4-neon-high" }, "chat").is_err()
-    assert validate_defaults(agents.profile.AgentProfile { model: "claude-bin:sonnet" }).is_err()
+    assert validate_defaults(agents.profile.AgentProfile { model: "claude-bin:sonnet" }) == .Ok(true)
+    assert validate_defaults(agents.profile.AgentProfile { model: "grok-bin:grok" }).is_err()
 }

@@ -1,0 +1,189 @@
+namespace app.serve.jobs
+
+// The five-field cron rules of Go's jobs scheduler. pkg/schedule is not used
+// here: it follows crontab(5), which fires when either the day of the month or
+// the weekday matches and also accepts names, presets and ranges with steps.
+
+// Called inside js_cron, which has already selected the job's time zone.
+extern service CronNative {
+    fn zone_offset(at: i64) -> i64 = "term_cron_zone_offset"
+}
+
+@derive(Copy)
+priv struct CronSpec {
+    minutes: u64
+    hours: u64
+    days: u64
+    months: u64
+    weekdays: u64
+}
+
+@derive(Copy)
+priv struct BadCron {}
+
+// Go strconv.Atoi: an optional sign, then decimal digits only.
+priv fn cron_number(text: str) -> i64 fails { BadCron } {
+    let signed = text.starts_with("+") || text.starts_with("-")
+    let digits = if signed { text[1..text.len()].clone() } else { text.clone() }
+    if digits.is_empty() { fail BadCron {} }
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { fail BadCron {} }
+    }
+    let value = std.num.parse_i64(digits) catch { _ => fail BadCron {} }
+    if text.starts_with("-") { 0 - value } else { value }
+}
+
+priv fn cron_field(text: str, min: i64, max: i64) -> u64 fails { BadCron } {
+    let mask: u64 = 0
+    for item in text.split(",") {
+        let first = min
+        let last = max
+        let step: i64 = 1
+        if item.starts_with("*/") {
+            step = cron_number(item[2..item.len()])?
+            if step <= 0 { fail BadCron {} }
+        } else if text != "*" {
+            let dash = item.find("-") catch { _ => item.len() }
+            first = cron_number(item[0..dash])?
+            last = if dash < item.len() { cron_number(item[dash + 1..item.len()])? } else { first }
+        }
+        if first < min || last > max || first > last { fail BadCron {} }
+        let value = first
+        while value <= last {
+            mask = mask | (1 << value.to_u64())
+            // Compare before adding, so a huge step cannot overflow.
+            if step > last - value { break }
+            value += step
+        }
+    }
+    mask
+}
+
+priv fn cron_fields(expr: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let field = ""
+    for c in expr.chars() {
+        if !app.ask.flag_is_space(c) {
+            field.push_char(c)
+        } else if !field.is_empty() {
+            fields.push(std.mem.take(mut field))
+        }
+    }
+    if !field.is_empty() { fields.push(field) }
+    fields
+}
+
+priv fn cron_parse(expr: str) -> CronSpec fails { BadCron } {
+    let fields = cron_fields(expr)
+    if fields.len() != 5 { fail BadCron {} }
+    CronSpec {
+        minutes: cron_field(fields[0], 0, 59)?,
+        hours: cron_field(fields[1], 0, 23)?,
+        days: cron_field(fields[2], 1, 31)?,
+        months: cron_field(fields[3], 1, 12)?,
+        weekdays: cron_field(fields[4], 0, 6)?,
+    }
+}
+
+priv fn cron_has(mask: u64, value: i64) -> bool { (mask >> value.to_u64()) & 1 == 1 }
+
+// `at` is a Unix time and `offset` the seconds east of UTC at that time.
+priv fn cron_matches(spec: CronSpec, at: i64, offset: i64) -> bool {
+    let local = at + offset
+    if !cron_has(spec.minutes, local / 60 % 60) || !cron_has(spec.hours, local / 3600 % 24) { return false }
+    // 1 January 1970 was a Thursday.
+    if !cron_has(spec.weekdays, (local / 86400 + 4) % 7) { return false }
+    let date = std.time.at_offset(std.time.Timestamp { ns: at * 1_000_000_000 }, offset).date
+    cron_has(spec.days, date.day.to_i64()) && cron_has(spec.months, date.month.to_i64())
+}
+
+// The first match strictly after `after`, looking one year ahead like Go. It
+// walks absolute minutes, so times in a DST gap are skipped and times in a
+// fold occur twice.
+priv fn cron_next(expr: str, after: i64, offset_at: i64 -> i64) -> Option<i64> {
+    // Two days from 1970 keep local times positive; the end keeps them in i64 nanoseconds.
+    if after < 172_800 || after > 9_000_000_000 { return .None }
+    let spec = cron_parse(expr) catch { _ => return .None }
+    let at = after - after % 60 + 60
+    let offset: i64 = 0
+    let until = at
+    for _ in 0..=366 * 24 * 60 {
+        if at >= until {
+            // A macOS lookup takes over 50us, so asking every minute would outlast
+            // the scheduler's reply deadline. No zone changes twice in a day, and
+            // changes fall on a quarter hour.
+            offset = offset_at(at)
+            until = at + if offset_at(at + 86_400) == offset { 86_400 } else { 900 - at % 900 }
+        }
+        if cron_matches(spec, at, offset) { return .Some(at) }
+        at += 60
+    }
+    .None
+}
+
+// The next Unix time for js_cron, or -1 when the expression is invalid or has
+// no match within a year.
+@export("term_cron_next")
+pub fn cron_next_native(expr: [u8], after: i64) -> i64 {
+    let text = std.text.from_utf8_slice(expr) catch { _ => return -1 }
+    provide { CronNative } {
+        cron_next(text, after) { at => CronNative.zone_offset(at) } ?? -1
+    }
+}
+
+priv fn cron_utc(expr: str, after: str) -> str {
+    let start = std.time.parse_rfc3339(after) catch { _ => return "bad test time" }
+    match cron_next(expr, start.ns / 1_000_000_000, { _ => 0 }) {
+        .Some(at) => std.time.format_rfc3339(std.time.Timestamp { ns: at * 1_000_000_000 }),
+        .None => "none",
+    }
+}
+
+test "cron finds the next UTC time" {
+    let after = "2026-01-05T10:07:30Z"
+    assert cron_utc("*/15 * * * *", after) == "2026-01-05T10:15:00Z"
+    assert cron_utc("0 9 * * 1-5", after) == "2026-01-06T09:00:00Z"
+    assert cron_utc("30 12 1,15 * *", after) == "2026-01-15T12:30:00Z"
+    assert cron_utc("7 10 * * *", "2026-01-05T10:07:00Z") == "2026-01-06T10:07:00Z"
+    assert cron_utc("0 0 1 1 *", "2026-12-31T23:59:59Z") == "2027-01-01T00:00:00Z"
+    assert cron_utc("0 0 * * 0", after) == "2026-01-11T00:00:00Z"
+}
+
+test "cron needs both the day and the weekday to match" {
+    assert cron_utc("0 0 13 * 5", "2026-01-05T10:07:30Z") == "2026-02-13T00:00:00Z"
+}
+
+test "cron looks no further than one year" {
+    assert cron_utc("0 0 29 2 *", "2026-01-05T00:00:00Z") == "none"
+    assert cron_utc("0 0 29 2 *", "2027-03-01T00:00:00Z") == "2028-02-29T00:00:00Z"
+    assert cron_utc("0 0 30 2 *", "2026-01-05T00:00:00Z") == "none"
+}
+
+test "cron reads numbers and spaces like Go" {
+    let after = "2026-01-05T10:07:30Z"
+    assert cron_utc("\t+5  0-+3\u{a0}* \u{3000}* *\n", after) == "2026-01-06T00:05:00Z"
+    assert cron_utc("0--0 * * * *", after) == "2026-01-05T11:00:00Z"
+    assert cron_utc("*/9223372036854775807 * * * *", after) == "2026-01-05T11:00:00Z"
+    for expr in [
+        "", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * 32 * *",
+        "* * * 13 * ", "* * * * 7", "*/0 * * * *", "*/-5 * * * *", "*/ * * * *", "5-1 * * * *",
+        "-5 * * * *", "5- * * * *", "1-2-3 * * * *", "0-30/10 * * * *", "1,,2 * * * *", ",1 * * * *",
+        "1, * * * *", "*,1 * * * *", "1,* * * * *", "** * * * *", "+ * * * *", "a * * * *",
+        "* * * jan *", "@daily", "99999999999999999999 * * * *", "*/99999999999999999999 * * * *",
+    ] {
+        assert cron_utc(expr, after) == "none"
+    }
+}
+
+test "cron skips DST gaps and repeats folds" {
+    // UTC+10 becomes UTC+11 at 1_000_000_800, when 12:00 local turns into 13:00.
+    let change: i64 = 1_000_000_800
+    let gap = cron_next("30 12 * * *", change - 60) { at => if at < change { 36_000 } else { 39_600 } }
+    assert gap == .Some(change + 84_600)
+    // UTC+11 becomes UTC+10 at 1_000_004_400, so 13:30 local happens twice.
+    let back: i64 = 1_000_004_400
+    let first = cron_next("30 13 * * *", back - 3600) { at => if at < back { 39_600 } else { 36_000 } }
+    assert first == .Some(back - 1800)
+    let second = cron_next("30 13 * * *", back - 1800) { at => if at < back { 39_600 } else { 36_000 } }
+    assert second == .Some(back + 1800)
+}

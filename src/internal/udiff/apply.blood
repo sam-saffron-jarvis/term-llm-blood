@@ -1,0 +1,150 @@
+namespace udiff
+
+// Applies a unified diff to one existing file. Unlike Go's package this never
+// matches fuzzily, elides text, or skips a hunk that does not fit: a patch
+// applies completely or not at all.
+
+// Total source bytes the searches for unnumbered hunks may cover.
+priv const SEARCH_LIMIT: u64 = 64 * 1024 * 1024
+
+priv const BAD_TEXT: str = "Expected a nonempty text diff of at most 1 MiB"
+priv const BAD_LABEL: str = "Expected one unified diff with headers matching the selected file label; no creation, deletion, or rename"
+priv const BAD_PATH: str = "Expected one existing file with matching unified diff paths; no creation, deletion, or rename"
+priv const BAD_SOURCE: str = "Unified diff requires a text file"
+priv const BAD_HUNK: str = "Invalid unified diff or hunks did not exactly match an unchanged, ordered location"
+priv const EMPTIED: str = "Unified diff may not empty an existing file"
+
+priv fn has_nul(text: [u8]) -> bool { std.bytes.find_byte(text, 0, text.len, 0) < text.len }
+
+priv fn text_ok(patch: [u8]) -> bool { patch.len > 0 && patch.len <= PATCH_LIMIT && !has_nul(patch) }
+
+// Where `old`, which starts with an extra LF, occurs once as whole lines.
+priv fn unique_match(source: [u8], from: u64, old: [u8]) -> u64 fails { BadPatch } {
+    let text = old[1..old.len]
+    if text.len == 0 || text.len > source.len - from { fail BadPatch {} }
+    if !ends_line(text) {
+        let at = source.len - text.len
+        if (at != from && source[at - 1] != '\n') || !same(source[at..source.len], text) { fail BadPatch {} }
+        return at
+    }
+    let first = starts_at(source, from, text)
+    let match_at = std.bytes.find(source, from, source.len, old)
+    if match_at == source.len {
+        if !first { fail BadPatch {} }
+        return from
+    }
+    if first || std.bytes.find(source, match_at + 1, source.len, old) < source.len { fail BadPatch {} }
+    match_at + 1
+}
+
+priv fn starts_at(source: [u8], at: u64, text: [u8]) -> bool {
+    text.len <= source.len - at && same(source[at..at + text.len], text)
+}
+
+priv fn apply_hunks(source: [u8], patch: [u8], from: u64, numbered_only: bool) -> std.bytes.Bytes fails { BadPatch } {
+    if from == patch.len { fail BadPatch {} }
+    let out = std.bytes.Bytes.with_capacity(source.len)
+    let at = from
+    let done: u64 = 0 // source bytes already copied or replaced
+    let old_lines: u64 = 0
+    let new_lines: u64 = 0
+    let budget = SEARCH_LIMIT
+    while at < patch.len {
+        let hunk = take_hunk(patch, mut at)?
+        let header = hunk.header
+        let old = hunk.old.view_range(1, hunk.old.len())
+        if numbered_only && !header.numbered { fail BadPatch {} }
+        if done > 0 && source[done - 1] != '\n' { fail BadPatch {} }
+        let start = done
+        let skipped: u64 = 0
+        if header.numbered {
+            if header.from.before < old_lines || hunk.old_lines != header.from.count ||
+                hunk.new_lines != header.to.count { fail BadPatch {} }
+            while old_lines + skipped < header.from.before && start < source.len {
+                let lf = std.bytes.find_byte(source, start, source.len, '\n')
+                if lf == source.len { fail BadPatch {} }
+                start = lf + 1
+                skipped += 1
+            }
+            if old_lines + skipped != header.from.before || new_lines + skipped != header.to.before ||
+                !starts_at(source, start, old) ||
+                (!ends_line(old) && old.len != source.len - start) { fail BadPatch {} }
+        } else {
+            // At most two searches of the remaining source per named hunk.
+            let cost = (source.len - done) * 2
+            if cost > budget { fail BadPatch {} }
+            budget -= cost
+            start = unique_match(source, done, hunk.old.view_of())?
+            skipped = std.bytes.count_byte(source[done..start], '\n')
+        }
+        if !ends_line(out.view_of()) && (start != done || hunk.new.len() > 0) { fail BadPatch {} }
+        out.push_bytes(source[done..start])
+        out.push_bytes(hunk.new.view_of())
+        if out.len() > FILE_LIMIT { fail BadPatch {} }
+        done = start + old.len
+        old_lines += skipped + hunk.old_lines
+        new_lines += skipped + hunk.new_lines
+    }
+    if done != source.len && !ends_line(out.view_of()) { fail BadPatch {} }
+    out.push_bytes(source[done..source.len])
+    if out.len() > FILE_LIMIT { fail BadPatch {} }
+    out
+}
+
+priv fn apply_checked(source: [u8], patch: [u8], from: u64, numbered_only: bool) -> Result<std.bytes.Bytes,str> {
+    if source.len > FILE_LIMIT || has_nul(source) { return .Err(BAD_SOURCE) }
+    let out = apply_hunks(source, patch, from, numbered_only) catch { BadPatch {} => return .Err(BAD_HUNK) }
+    if source.len > 0 && out.is_empty() { return .Err(EMPTIED) }
+    .Ok(move out)
+}
+
+/// Applies a model's raw patch in memory. The headers must name `label`, which
+/// is only compared, never opened, and every hunk must have line numbers.
+pub fn apply_to_label(label: str, source: str, patch: str) -> Result<str,str> {
+    let bytes: [u8] = patch
+    if !text_ok(bytes) { return .Err(BAD_TEXT) }
+    let at: u64 = 0
+    if !label_header(bytes, label, mut at) { return .Err(BAD_LABEL) }
+    let out = apply_checked(source, bytes, at, true)?
+    .Ok(out.to_str() catch { std.Malformed { .. } => return .Err(BAD_HUNK) })
+}
+
+priv fn patch_path(patch: [u8]) -> Result<Vec<u8>,str> {
+    if !text_ok(patch) { return .Err(BAD_TEXT) }
+    let at: u64 = 0
+    let path = path_header(patch, mut at) catch { BadPatch {} => return .Err(BAD_PATH) }
+    .Ok(path.to_vec())
+}
+
+priv fn apply_to_file(source: [u8], patch: [u8]) -> Result<std.bytes.Bytes,str> {
+    if !text_ok(patch) { return .Err(BAD_TEXT) }
+    let at: u64 = 0
+    let _ = path_header(patch, mut at) catch { BadPatch {} => return .Err(BAD_PATH) }
+    apply_checked(source, patch, at, false)
+}
+
+// The length written to `out`, negative when it holds an error message.
+priv fn reply(text: [u8], failed: bool, mut out: [u8]) -> i64 {
+    if text.len > out.len { return 0 }
+    for i in 0..text.len { out[i] = text[i] }
+    if failed { 0 - text.len.to_i64() } else { text.len.to_i64() }
+}
+
+// The path that the unified_diff tool must resolve and load.
+@export("term_udiff_path")
+pub fn native_path(patch: [u8], mut out: [u8]) -> i64 {
+    match patch_path(patch) {
+        .Ok(path) => reply(path, false, mut out),
+        .Err(message) => reply(message, true, mut out),
+    }
+}
+
+// The new contents of that file. An empty file stays empty only without hunks,
+// so zero is never a valid length.
+@export("term_udiff_apply")
+pub fn native_apply(patch: [u8], source: [u8], mut out: [u8]) -> i64 {
+    match apply_to_file(source, patch) {
+        .Ok(text) => reply(text.view_of(), false, mut out),
+        .Err(message) => reply(message, true, mut out),
+    }
+}

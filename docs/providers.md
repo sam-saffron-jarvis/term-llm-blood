@@ -103,6 +103,7 @@ routes.
 | Grok, Copilot | Direct subscription routes use the SDK. | Canonical or explicitly typed named profiles. Grok uses Responses; plain IDs skip the inference catalog lookup, while supported effort variants use it. Copilot selects Chat Completions or Responses from the scoped catalog and applies advertised efforts. | Native scoped. |
 | Bedrock | Direct AWS access uses the SDK. | Eligible Bedrock OpenAI Responses and Anthropic Messages; Messages accepts SSE and AWS binary EventStream. The proxy handles AWS authentication. | Local metadata, not a live Bedrock inventory. |
 | Antigravity (`agy-bin`) | Native ACP with the official `agy` executable. | Native ACP with an existing Go Antigravity proxy. | Local metadata only, as for other CLI companions. |
+| Claude Code (`claude-bin`) | Native, with the official `claude` executable. | Native, with a Go proxy that shares a Claude subscription. | Local metadata only, as for other CLI companions. |
 
 ChatGPT requests follow Go: system text is sent as `developer` input items, and every turn asks for reasoning summaries and encrypted reasoning with `store: false`. Unlike Go, this port does not replay the encrypted reasoning items, either on tool follow-up rounds or in later turns, so the model does not carry its earlier reasoning forward.
 
@@ -171,7 +172,7 @@ To refresh the checked-in pin rules deliberately, use `python3 scripts/generate/
 
 The optional `term-llm-provider-sdk` is a **matching regular executable beside the actual Blood binary**, not a `PATH` lookup or a replacement Go CLI. The main executable selects the route and retains the conversation, tool execution, and approval decisions. For SDK inference or listing, it starts one adapter process per request and passes the selected provider and original configuration snapshot over private stdin, not in the arguments. The adapter calls pinned Go provider libraries and returns provider events or model IDs. Use a trusted install directory and trusted config; see [build instructions](../CONTRIBUTING.md#build). No Go compiler is needed at runtime.
 
-An otherwise supported configuration can select the SDK **before native provider I/O**. Common examples are direct Grok or Copilot subscription inference, direct Bedrock, unported model variants or protocols, and route-specific advanced options such as `srv://`, reference-backed credentials, model mappings, `fast`, service tiers, WebSockets, or Responses server-state continuation. Support for these options depends on the route; installing the sibling neither validates an invalid configuration nor grants access. Scoped Claude Code and Grok CLI use experimental, explicit `-p` SDK routes without tools or direct-login fallback. Cursor and Vibe are catalog-only here.
+An otherwise supported configuration can select the SDK **before native provider I/O**. Common examples are direct Grok or Copilot subscription inference, direct Bedrock, unported model variants or protocols, and route-specific advanced options such as `srv://`, reference-backed credentials, model mappings, `fast`, service tiers, WebSockets, or Responses server-state continuation. Support for these options depends on the route; installing the sibling neither validates an invalid configuration nor grants access. The scoped Grok CLI uses an experimental, explicit `-p` SDK route without tools or direct-login fallback. Cursor and Vibe are catalog-only here.
 
 **Inference and listing can differ.** For example, these file references are not interchangeable with literal tokens:
 
@@ -189,6 +190,34 @@ Direct `openai_compatible` inference with a file-backed custom header also requi
 Once native discovery, lookup, or inference starts, a failure, denial, or cancellation does not launch the SDK, retry, switch mount or protocol, or fall back to a direct account. An approved tool follow-up is a new request, not a retry. The one exception is a ChatGPT POST refused by its HTTP status, [described above](#long-answers-and-refused-requests-on-chatgpt). Some routes rediscover the binding for each tool round, while others retain it for one turn. Failed or incomplete tool proposals do not grant permission to execute anything.
 
 Startup text routes also serve eligible `exec --print-only` suggestions, `edit --dry-run` previews and ordinary Web Responses (`POST /ui/v1/responses`). Applying an edit still requires approval. A Web request cannot rebind the server's startup selection or grant tools. Outbound Chat Completions is separate from the server's inbound `/ui/v1/chat/completions` and installed web-agent routes. Foreground transport support does not expand Guardian review, nested workers, swarm, or attached steering; see [Agents and approvals](agents.md).
+
+## Use Claude Code in ask or chat
+
+Install the official `claude` on a trusted `PATH`, sign in with it once, and select `claude-bin:MODEL`, for example `term-llm chat -p claude-bin:opus-high`. The model is a Claude Code alias or a full model ID, and `-low`, `-medium`, `-high`, `-xhigh` or `-max` sets the effort. Agent defaults can select `claude-bin` for `ask` and `chat`; `edit` requires explicit `-p`, and `exec` is not supported.
+
+Claude Code runs with its own tools, hooks, memory and settings files switched off. It reaches the tools you enabled through a private loopback MCP server, and each call goes through term-llm's normal approval before anything runs. One `claude` process serves a whole user turn: it waits while you approve a call and then receives the result. A later message in the same chat continues Claude Code's saved session.
+
+These `providers.claude-bin` settings apply:
+
+| Setting | Effect |
+| --- | --- |
+| `thinking_summaries: false` | Do not request thinking summaries. Older versions of Claude Code need this. |
+| `enable_hooks: true` | Let Claude Code run its own hooks. Hooks are outside term-llm's approvals. |
+| `env: {NAME: value}` | Extra variables for the child. `$NAME` and `${NAME}` are expanded. The isolation and proxy variables cannot be overridden. |
+| `proxy: {url, token}` | A proxy route for this provider only. |
+
+With a global or provider proxy, Claude Code connects only through that proxy, with a separate configuration directory under the cache directory. If the route is missing, refused or invalid, the request fails; it never uses your personal Claude login.
+
+Differences from Go:
+
+- Opening a saved chat in a new process replays the conversation as text instead of resuming Claude Code's session.
+- If Claude Code rejects `--thinking-display`, the request fails and names the setting above. Go retries without the flag.
+- A replayed conversation that is too long fails. Go shortens old tool results and tries again.
+- Images in replayed older messages become a placeholder. Images in the new message are sent.
+- A proxy without a shared login returns an error. Go starts an operator sign-in.
+- Inherited `NO_PROXY` entries are replaced, not merged, when a proxy is used.
+- `TERM_LLM_CLI_WIRE_TRACE` is refused.
+- Claude Code is not a Guardian reviewer or a nested worker route.
 
 ## Use Antigravity in ask or chat
 

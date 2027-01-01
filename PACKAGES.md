@@ -40,7 +40,8 @@ directory and its row get out of step.
 | `internal/doctor` | Same | The `doctor` command |
 | `internal/edit` | Same | The `edit` command and edit application |
 | `internal/embedding` | Same | The `embed` command and embedding requests |
-| `internal/emoji` | Same | Local Unicode emoji catalog search |
+| `internal/emoji` | Same | Local Unicode emoji catalog and search |
+| `internal/emoji/testdata` | Same | Shared emoji search ranking parity fixture |
 | `internal/guardian` | Same | Automatic review of tool and shell actions |
 | `internal/image` | Same | The `image` command and image providers |
 | `internal/jobs` | Same | The `jobs` client command |
@@ -52,6 +53,7 @@ directory and its row get out of step.
 | `internal/llm/providers/agyacp` | Same | Antigravity over ACP |
 | `internal/llm/providers/anthropic` | Same | Anthropic Messages |
 | `internal/llm/providers/bedrock` | Same | AWS Bedrock |
+| `internal/llm/providers/clibin` | Same | Claude Code as a provider |
 | `internal/llm/providers/gemini` | Same | Google Gemini |
 | `internal/llm/providers/opencompat` | Same | OpenAI-compatible chat |
 | `internal/llm/providers/responses` | Same | Shared OpenAI Responses transport |
@@ -72,6 +74,7 @@ directory and its row get out of step.
 | `internal/render/markdown/highlight` | `internal/render/markdown` | Syntax highlighting, one file per language |
 | `internal/search` | Same | External web search providers and shared web transport |
 | `internal/serveui` | Same | Embedded web UI assets (generated) |
+| `internal/serveui/static` | Same | Static web UI shell, icons, manifest and service worker |
 | `internal/shellcmd` | Same | Shell command words and allow-pattern matching |
 | `internal/session` | Same | Session history and the `sessions` command |
 | `internal/session/continuity` | `internal/session` | Chat journal, compaction, branches and crash recovery |
@@ -95,6 +98,7 @@ directory and its row get out of step.
 | `internal/tui/chat` | Same | Chat screen, composer and key handling |
 | `internal/tui/chat/footer` | `internal/tui/chat` | Chat footer |
 | `internal/tui/inspector` | Same | Conversation inspector |
+| `internal/udiff` | Same | Unified diff parsing and application |
 | `internal/ui` | Same | Shared terminal input, selection and drawing |
 | `internal/ui/info` | `internal/ui` | Scrolling information viewer |
 | `internal/ui/tooldisplay` | `internal/ui` | Tool call and approval summaries |

@@ -33,7 +33,7 @@ int acp_guard(json_t *root, const char *model, int delegated) {
                                             NULL};
     const char *trace = getenv("TERM_LLM_CLI_WIRE_TRACE");
     if ((trace && !blank(trace)) || !json_is_object(root) || !provider_valid_model(model) ||
-        (delegated != 0 && delegated != 1) || delegated != provider_agy_delegated(root))
+        (delegated != 0 && delegated != 1) || delegated != provider_cli_delegated(root, "agy-bin"))
         return 0;
     for (size_t i = 0; efforts[i]; ++i)
         if (!strcasecmp(model, efforts[i]))

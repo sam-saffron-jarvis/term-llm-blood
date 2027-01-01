@@ -216,27 +216,56 @@ priv fn completion_items(s: app.chat.State) -> Vec<SlashCommand> {
 }
 
 pub fn completion_rows(s: app.chat.State, cols: u64, max_rows: u64) -> Vec<str> {
-    if max_rows == 0 || !s.completion.visible { return [] }
+    if max_rows == 0 || cols == 0 || !s.completion.visible { return [] }
     let cmds = completion_items(s)
     if cmds.is_empty() && !s.completion.palette { return [] }
-    let out: Vec<str> = []
+    let border_overhead: u64 = if cols >= 8 && max_rows >= 3 { 2 } else { 0 }
+    let inner_budget = max_rows - border_overhead
+    let content: Vec<str> = []
     if s.completion.palette {
-        out.push(ui.style("strong", "Commands › ${app.chat.command_label(completion_input(s))}", s.color))
-        if out.len() == max_rows { return out }
+        let cursor = if s.completion.separate { "█" } else { "" }
+        content.push(ui.style("strong", "Commands › ${app.chat.command_label(completion_input(s))}$cursor", s.color))
+        if content.len() == inner_budget {
+            return box_panel(content.view_of(), cols, max_rows, 1, 0, 0, cols, "border", s.color)
+        }
     }
     if cmds.is_empty() {
-        out.push(ui.style("muted", "No matching commands", s.color))
-        return out
+        content.push(ui.style("muted", "No matching commands", s.color))
+        return box_panel(content.view_of(), cols, max_rows, 1, 0, 0, cols, "border", s.color)
     }
-    let rows = std.num.min(10, max_rows - out.len())
-    let items: Vec<PickerItem> = []
-    for cmd in cmds {
+    let avail_rows = inner_budget - content.len()
+    let has_overflow = cmds.len() > 10 || cmds.len() > avail_rows
+    let count_row: u64 = if has_overflow && avail_rows >= 2 { 1 } else { 0 }
+    let max_items = std.num.min(10, avail_rows - count_row)
+    let (start, end) = visible_range(cmds.len(), s.completion.selected, max_items)
+    let cursor = std.num.min(s.completion.selected, cmds.len() - 1)
+    let max_name: u64 = 0
+    for i in start..end {
+        let cmd = cmds[i]
         let label = if cmd.argument_hint.is_empty() { "/${cmd.name}" } else { "/${cmd.name} ${cmd.argument_hint}" }
-        items.push(PickerItem { label, detail: cmd.description.clone() })
+        max_name = std.num.max(max_name, std.text.str_width(app.chat.command_label(label)))
     }
-    let rendered = picker_rows(items.view_of(), s.completion.selected, cols, rows, s.color)
-    out.append_move(move rendered)
-    out
+    for i in start..end {
+        let cmd = cmds[i]
+        let raw_label = if cmd.argument_hint.is_empty() { "/${cmd.name}" } else { "/${cmd.name} ${cmd.argument_hint}" }
+        let label = app.chat.command_label(raw_label)
+        let detail = app.chat.command_label(cmd.description)
+        let row = if i == cursor {
+            ui.style("strong", "❯ $label", s.color)
+        } else {
+            "  ${ui.style("secondary", label, s.color)}"
+        }
+        if !detail.is_empty() {
+            let pad = 2 + max_name - std.text.str_width(label)
+            row.push(std.text.repeat(" ", pad))
+            row.push(ui.style("muted", detail, s.color))
+        }
+        content.push(move row)
+    }
+    if count_row > 0 && (end - start) < cmds.len() {
+        content.push(ui.style("muted", "  ${start + 1}–$end of ${cmds.len()}", s.color))
+    }
+    box_panel(content.view_of(), cols, max_rows, 1, 0, 0, cols, "border", s.color)
 }
 
 test "slash completions rank canonical matches ahead of aliases and filter subcommands" {
@@ -250,4 +279,22 @@ test "slash completions rank canonical matches ahead of aliases and filter subco
     assert live[0].name == "unsent"
     assert complete_commands("/worktree ", true).is_empty()
     assert complete_commands("/tmp/foo").is_empty()
+}
+
+test "slash completion popup renders rounded border, active marker, theme colors, and range count" {
+    let s = app.chat.State {
+        model: "fixture",
+        color: true,
+        edit: app.chat.Edit { text: "/", pos: 1 },
+        completion: Completion { visible: true, selected: 0 },
+    }
+    let rows = completion_rows(s, 90, 16)
+    assert rows.len() == 13
+    assert ui.paint_plain(rows[0]).starts_with("╭") && ui.paint_plain(rows[0]).ends_with("╮")
+    assert rows[0].contains("\u{1b}[38;2;131;165;152m")
+    assert ui.paint_plain(rows[1]).contains("❯ /stop")
+    assert rows[1].contains("\u{1b}[38;2;184;187;38;1m")
+    assert rows[2].contains("\u{1b}[38;2;131;165;152m")
+    assert ui.paint_plain(rows[11]).contains("1–10 of ")
+    assert ui.paint_plain(rows[12]).starts_with("╰") && ui.paint_plain(rows[12]).ends_with("╯")
 }

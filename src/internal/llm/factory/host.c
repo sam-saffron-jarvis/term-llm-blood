@@ -33,7 +33,7 @@ static struct ProviderState {
     json_t *root, *entry, *snapshot;
     const ProviderSpec *spec;
     char name[256], path[4096];
-    int sdk, running, agy_delegated, acy_tools, acy_live, rebind;
+    int sdk, running, cli_delegated, acy_tools, acy_live, claude_live, rebind;
     struct {
         char root[2048], mount[514], token[8192], session[64];
         int prepared, delegated, active, listing, phase, adaptive, live, live_confirmed;
@@ -122,6 +122,9 @@ static void close_http(void) {
 int provider_active(void){return pv.running;}
 extern void acp_stop(void);
 extern uint64_t acp_step(int);
+extern void claude_stop(void);
+extern int claude_is_parked(void);
+extern uint64_t claude_step(int);
 static void opencode_clear_signatures(void);
 static void scoped_http_clear_turn(void) {
     explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
@@ -141,7 +144,9 @@ static void opencode_scoped_forget_scope(void) {
 }
 void provider_cancel(void) {
     if(pv.acy_live){acp_stop();pv.acy_live=0;}
-    if((pv.agy_delegated || pv.copilot.stage) && pv.bytes)explicit_bzero(pv.bytes,pv.length);
+    // A child waiting for tool results outlives the transfer that parked it.
+    if(pv.claude_live){if(!claude_is_parked())claude_stop();pv.claude_live=0;}
+    if((pv.cli_delegated || pv.copilot.stage) && pv.bytes)explicit_bzero(pv.bytes,pv.length);
     if(pv.running && pv.sdk)provider_sdk_stop();
     json_decref(pv.grok_items);pv.grok_items=NULL;
     if(!pv.grok_replay.phase && !pv.copilot_replay.phase)responses_replay_clear();
@@ -164,7 +169,9 @@ void provider_cancel(void) {
     close_http();free(pv.bytes);pv.bytes=NULL;pv.capacity=pv.length=0;
     pv.sdk_bytes=NULL;pv.sdk_length=0;pv.running=0;
 }
-void provider_close(void){provider_cancel();responses_replay_clear();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
+static bool reviewing;
+// A review closes only its own provider, not the parked foreground child.
+void provider_close(void){if(!reviewing)claude_stop();provider_cancel();responses_replay_clear();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
 
 // Web owns one immutable launch configuration, not a shared inference
 // session. Drop the previous selection, tokens, signatures and transfer
@@ -226,6 +233,7 @@ static const char *prepare_selection(struct ProviderState *next,const uint8_t *p
     next->spec=provider_spec(type);next->entry=entry;
     if(!next->spec || (!entry && !strcmp(name,"openai_compatible")))return "unsupported provider";
     if(!strcmp(name,"agy-bin") && strcmp(type,name))return "agy-bin requires the canonical provider type";
+    if(!strcmp(name,"claude-bin") && strcmp(type,name))return "claude-bin requires the canonical provider type";
     if(json_is_false(json_object_get(entry,"enabled")))return "provider is disabled";
     const char *mode=field(next->root,"provider_discovery");
     if(*mode && strcmp(mode,"env") && strcmp(mode,"auto") && strcmp(mode,"config"))return "invalid provider_discovery";
@@ -233,26 +241,25 @@ static const char *prepare_selection(struct ProviderState *next,const uint8_t *p
     if(strstr(next->spec->name,"-bin")){
         if(strcmp(name,next->spec->name) || (strcmp(name,"claude-bin") && strcmp(name,"grok-bin") && strcmp(name,"agy-bin")))
             return "unsupported provider: this companion requires engine-managed tool isolation";
-        if(strcmp(name,"agy-bin") && !json_object_get(entry,"proxy") && !json_object_get(next->root,"proxy"))
+        if(!strcmp(name,"grok-bin") && !json_object_get(entry,"proxy") && !json_object_get(next->root,"proxy"))
             return "companion requires a scoped proxy; no local login fallback";
-        if(!strcmp(name,"agy-bin") && json_object_size(json_object_get(entry,"headers")))
+        if(strcmp(name,"grok-bin") && json_object_size(json_object_get(entry,"headers")))
             return "unsupported provider configuration or policy";
     }
     next->sdk=provider_uses_sdk(next->root,name);
     if(next->sdk<0)return "unsupported provider configuration or policy";
     if(!strcmp(next->spec->wire,"sdk"))next->sdk=1;
-    if(!strcmp(next->spec->name,"agy-bin")){
-        int delegated=provider_agy_delegated(next->root);
+    if(!strcmp(name,"agy-bin") || !strcmp(name,"claude-bin")){
+        int delegated=provider_cli_delegated(next->root,name);
         if(delegated<0)return "unsupported provider configuration or policy";
-        next->agy_delegated=delegated?1:0;
+        next->cli_delegated=delegated?1:0;
     }
     return NULL;
 }
 static void install_selection(const struct ProviderState *next) {
     memcpy(pv.name,next->name,sizeof pv.name);memcpy(pv.path,next->path,sizeof pv.path);
-    pv.spec=next->spec;pv.entry=next->entry;pv.sdk=next->sdk;pv.agy_delegated=next->agy_delegated;
+    pv.spec=next->spec;pv.entry=next->entry;pv.sdk=next->sdk;pv.cli_delegated=next->cli_delegated;
 }
-static bool reviewing;
 
 // Keep the registry SDK-backed: neither a Guardian override nor a live
 // switch may acquire a new direct route. Only an already validated launch
@@ -377,9 +384,11 @@ static const char *validate_rebind(const struct ProviderState *next,const char *
         }
         return NULL;
     }
-    if(!strcmp(next->name,"agy-bin") && next->agy_delegated &&
+    if(!strcmp(next->name,"agy-bin") && next->cli_delegated &&
        strlen(model)<sizeof next->delegated.model && acp_guard(next->root,model,1))
         return delegated_config(next)?NULL:invalid;
+    // claude-bin checks its route when it starts, direct or delegated.
+    if(!strcmp(next->name,"claude-bin"))return NULL;
     return delegated_can_rebind(next,model)?NULL:unsupported;
 }
 
@@ -387,7 +396,7 @@ uint64_t term_provider_open(const uint8_t *path,size_t n,const uint8_t *provider
     char name[256],id[512];
     if(!out || cap<3 || mode>1 || !len || len>=sizeof name || memchr(provider,0,len) ||
        !ml || ml>=sizeof id || memchr(model,0,ml))return 0;
-    if(mode && (reviewing || pv.running || pv.oc.active || pv.delegated.phase || pv.acy_live))
+    if(mode && (reviewing || pv.running || pv.oc.active || pv.delegated.phase || pv.acy_live || pv.claude_live))
         return reply(out,cap,0,"provider route is busy");
     memcpy(name,provider,len);name[len]=0;memcpy(id,model,ml);id[ml]=0;
     // ChatGPT startup releases the foreground objects, but retains this same
@@ -525,7 +534,7 @@ static int http_start(const char *url,const char *body,uint64_t ms){
 static int sdk_start(json_t *body,const char *model,int listing,uint64_t ms){
     json_t *packet=json_pack("{s:s,s:s,s:s,s:O,s:b,s:O}","Kind",pv.spec->name,"Name",pv.name,"Model",model,"Snapshot",pv.snapshot,"List",listing,"Body",body?body:json_null());
     if(packet && !strcmp(pv.spec->name,"agy-bin") && !strcmp(pv.name,"agy-bin") &&
-        json_object_set_new(packet,"AgyDelegated",json_boolean(pv.agy_delegated))){
+        json_object_set_new(packet,"AgyDelegated",json_boolean(pv.cli_delegated))){
         json_decref(packet);packet=NULL;
     }
     char *wire=packet?json_dumps(packet,JSON_COMPACT):NULL;json_decref(packet);
@@ -567,6 +576,7 @@ uint64_t term_provider_begin(const uint8_t *body,size_t len,uint64_t ms,uint8_t 
 uint64_t provider_step(uint64_t keyboard){
     if(!pv.running)return 0;
     if(pv.acy_live)return acp_step((int)keyboard);
+    if(pv.claude_live)return claude_step((int)keyboard);
     if(pv.sdk)return provider_sdk_step((int)keyboard,&pv.sdk_bytes,&pv.sdk_length);
     int active=0,count=0;if(!pv.multi || curl_multi_perform(pv.multi,&active)!=CURLM_OK)return 0;
     if(active){struct curl_waitfd in={STDIN_FILENO,CURL_WAIT_POLLIN,0};
@@ -587,7 +597,7 @@ uint64_t provider_step(uint64_t keyboard){
 }
 uint64_t provider_read(uint64_t status,uint8_t *out,size_t cap){
     if(status==0 && pv.sdk && !strcmp(pv.name,"agy-bin"))
-        return reply(out,cap,0,pv.agy_delegated ?
+        return reply(out,cap,0,pv.cli_delegated ?
             "agy-bin proxy request failed; check the agy installation and delegated account; no local fallback, not retried" :
             "agy-bin direct request failed; check the agy installation and local login (term-llm agy-login); not retried");
     if(status!=200 && status!=3 && status!=4){
@@ -998,3 +1008,4 @@ static int grok_principal(const uint8_t *mount, size_t n);
 #include "internal/llm/providers/responsesproviders/grok/binding.inc"
 #include "internal/llm/providers/responsesproviders/grok/catalog_transport.inc"
 #include "internal/llm/providers/agyacp/transport.inc"
+#include "internal/llm/providers/clibin/transport.inc"

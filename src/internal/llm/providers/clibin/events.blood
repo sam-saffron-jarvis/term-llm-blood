@@ -1,0 +1,195 @@
+namespace providers.clibin
+
+priv struct Usage { input: u64 = 0, output: u64 = 0, cached: u64 = 0, written: u64 = 0 }
+
+priv fn usage_of(value: std.json.Cursor, before: Usage) -> Usage fails { std.json.Bad } {
+    // As in Claude Code, a later positive counter replaces an earlier one.
+    let out = before.clone()
+    let input = value.u64_or("input_tokens", 0)?
+    let output = value.u64_or("output_tokens", 0)?
+    let cached = value.u64_or("cache_read_input_tokens", 0)?
+    let written = value.u64_or("cache_creation_input_tokens", 0)?
+    if input > 0 { out.input = input }
+    if output > 0 { out.output = output }
+    if cached > 0 { out.cached = cached }
+    if written > 0 { out.written = written }
+    out
+}
+
+// The stream's input count includes cached tokens.
+priv fn add_usage(mut stream: app.ask.Stream, usage: Usage) {
+    stream.input_tokens += usage.input + usage.cached + usage.written
+    stream.output_tokens += usage.output
+    stream.cached_input_tokens += usage.cached
+    stream.cache_write_tokens += usage.written
+    stream.usage_measured = true
+    stream.claude.measured = true
+}
+
+// Apply one output line. .Ok(true) is the final result of the whole turn.
+// Unknown lines are ignored, as in Go, because newer versions add more.
+priv fn event(mut stream: app.ask.Stream, line: str) -> Result<bool,str> {
+    event_decode(mut stream, line) catch { _ => .Ok(false) }
+}
+
+priv fn event_decode(mut stream: app.ask.Stream, line: str) -> Result<bool,str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    if root.kind()? != .Object { return .Ok(false) }
+    match root.str_or("type", "")? {
+        "system" => {
+            let subtype = root.str_or("subtype", "")?
+            if subtype == "init" { stream.claude.sid = root.str_or("session_id", "")? }
+            if subtype == "api_retry" {
+                let wait = root.f64_or("retry_delay_ms", 0.0)? / 1000.0
+                stream.retry = .Some(app.ask.Retry { attempt: root.u64_or("attempt", 1)?, wait: "$wait" })
+            }
+        },
+        "stream_event" => { stream.claude.active = true; stream_event(mut stream, root.field("event")?)? },
+        "assistant" => {
+            stream.claude.active = true
+            let content = root.field("message")?.field("content")?
+            let text = ""
+            while (content.next_elem()?) is .Some(block) {
+                if block.str_or("type", "")? == "text" { text.push(block.str_or("text", "")?) }
+            }
+            if !text.is_empty() { stream.claude.fallback = text }
+        },
+        "result" => { stream.claude.active = true; return result(mut stream, root)? },
+        _ => {},
+    }
+    .Ok(false)
+}
+
+priv fn stream_event(mut stream: app.ask.Stream, event: std.json.Cursor) fails { std.json.Bad } {
+    match event.str_or("type", "")? {
+        "message_start" => {
+            stream.claude.stopped = false
+            stream.claude.usage = Usage {}
+            if (event.field("message")?.opt_field("usage")?) is .Some(usage) && usage.kind()? == .Object {
+                stream.claude.usage = usage_of(usage, Usage {})?
+            }
+            // A refused call leaves two messages in one round.
+            if !stream.turn.content.is_empty() && !stream.turn.content.ends_with("\n") { stream.turn.content.push("\n\n") }
+        },
+        "content_block_start" => {
+            let kind = event.field("content_block")?.str_or("type", "")?
+            if kind == "tool_use" { stream.claude.expected += 1 }
+            if kind == "thinking" { stream.claude.new_thought = !stream.turn.reasoning.is_empty() }
+        },
+        "content_block_delta" => {
+            let delta = event.field("delta")?
+            match delta.str_or("type", "")? {
+                "text_delta" => stream.turn.content.push(delta.str_or("text", "")?),
+                "thinking_delta" => {
+                    let text = delta.str_or("thinking", "")?
+                    if text.is_empty() { return }
+                    if stream.claude.new_thought && !stream.turn.reasoning.ends_with("\n\n") && !text.starts_with("\n") {
+                        stream.turn.reasoning.push("\n\n")
+                    }
+                    stream.claude.new_thought = false
+                    stream.turn.reasoning.push(text)
+                },
+                _ => {},
+            }
+        },
+        "message_delta" => {
+            if (event.opt_field("usage")?) is .Some(usage) && usage.kind()? == .Object {
+                stream.claude.usage = usage_of(usage, stream.claude.usage)?
+            }
+        },
+        "message_stop" => {
+            stream.claude.stopped = true
+            let usage = std.mem.replace<Usage>(mut stream.claude.usage, Usage {})
+            if usage.input + usage.output + usage.cached + usage.written > 0 { add_usage(mut stream, usage) }
+        },
+        _ => {},
+    }
+}
+
+priv fn result(mut stream: app.ask.Stream, root: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    let subtype = root.str_or("subtype", "")?
+    let text = root.str_or("result", "")?
+    let failed = root.bool_or("is_error", false)? || (!subtype.is_empty() && subtype != "success")
+    if failed && subtype != "error_max_turns" {
+        if text.is_empty() && (root.opt_field("errors")?) is .Some(errors) && errors.kind()? == .Array {
+            let items = errors.clone()
+            while (items.next_elem()?) is .Some(item) {
+                if text.is_empty() && item.kind()? == .Str { text = item.as_str()?.clone() }
+            }
+        }
+        return .Err(failure(if text.is_empty() { subtype } else { text }, stream.claude.delegated))
+    }
+    if stream.turn.content.trim().is_empty() {
+        stream.turn.content = if !stream.claude.fallback.trim().is_empty() { stream.claude.fallback.clone() } else { text.clone() }
+    }
+    // The result counts every round again, so it only replaces missing counts.
+    if !stream.claude.measured && (root.opt_field("usage")?) is .Some(usage) && usage.kind()? == .Object {
+        add_usage(mut stream, usage_of(usage, Usage {})?)
+    }
+    if stream.turn.content.trim().is_empty() { return .Err("claude-bin: Claude Code returned no answer") }
+    .Ok(true)
+}
+
+// A short cause with the action that fixes it, where there is one.
+priv fn failure(detail: str, delegated: bool) -> str {
+    let lower = std.text.lower(detail)
+    if lower.contains("not logged in") || lower.contains("/login") || lower.contains("authentication_error") ||
+        lower.contains("oauth token") || lower.contains("failed to authenticate") || lower.contains("invalid api key") {
+        if delegated { return "claude-bin: the proxy's shared Claude login was refused; ask its operator to sign in again" }
+        return "claude-bin: Claude Code is not logged in; run `claude`, sign in, then try again"
+    }
+    if lower.contains("'--thinking-display") {
+        return "claude-bin: this Claude Code is too old for thinking summaries; update it or set providers.claude-bin.thinking_summaries to false"
+    }
+    if lower.contains("no conversation found") {
+        return "claude-bin: Claude Code no longer has this session; send the message again to replay the conversation"
+    }
+    let line = ""
+    for raw in detail.split("\n") {
+        let next = app.ask.ask_clean(raw).trim().clone()
+        if line.is_empty() && !next.is_empty() { line = next }
+    }
+    if line.is_empty() { return "claude-bin: Claude Code stopped without an answer" }
+    if line.len() > 600 { line = "${line[0..line.floor_char_boundary(600)]}..." }
+    "claude API error: $line"
+}
+
+priv fn feed(mut stream: app.ask.Stream, lines: [str]) -> Result<bool,str> {
+    let done = false
+    for line in lines { done = event(mut stream, line)? }
+    .Ok(done)
+}
+
+test "claude-bin streams text, thinking and each message's usage" {
+    let stream = app.ask.Stream {}
+    assert feed(mut stream, [
+        r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+        "not json", r#"{"type":"future"}"#,
+        r#"{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1,"cache_read_input_tokens":10,"cache_creation_input_tokens":4}}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hm"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hel"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":9}}}"#,
+        r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"hello","usage":{"input_tokens":99,"output_tokens":99}}"#,
+    ]) == .Ok(true)
+    assert stream.claude.sid == "s1" && stream.turn.content == "hello" && stream.turn.reasoning == "hm"
+    assert stream.input_tokens == 17 && stream.output_tokens == 9
+    assert stream.cached_input_tokens == 10 && stream.cache_write_tokens == 4
+}
+
+test "claude-bin falls back to the result and reports failures" {
+    let stream = app.ask.Stream {}
+    assert feed(mut stream, [r#"{"type":"result","subtype":"success","result":"only","usage":{"input_tokens":5,"output_tokens":2}}"#]) == .Ok(true)
+    assert stream.turn.content == "only" && stream.input_tokens == 5
+    let bad = app.ask.Stream {}
+    let .Err(login) = feed(mut bad, [r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#]) else { assert false; return }
+    assert login.contains("run `claude`")
+    let .Err(other) = feed(mut bad, [r#"{"type":"result","subtype":"error_during_execution","errors":["overloaded"]}"#]) else { assert false; return }
+    assert other == "claude API error: overloaded"
+    assert feed(mut bad, [r#"{"type":"result","subtype":"success","result":" "}"#]).is_err()
+    assert failure("Failed to authenticate: this login reached its time limit", false).contains("sign in")
+    assert failure("authentication_error", true).contains("operator")
+}

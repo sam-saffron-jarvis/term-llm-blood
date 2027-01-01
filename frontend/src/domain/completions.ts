@@ -1,0 +1,291 @@
+import { thinkingCompletions, type ThinkingDisplay } from './thinking';
+import type { ServeMentionSearchResponse } from '../api/generated/types';
+
+export interface SkillCommand {
+  name?: unknown;
+  description?: unknown;
+  argument_hint?: unknown;
+  execution?: unknown;
+  source?: unknown;
+  collides_with_builtin?: unknown;
+}
+
+export interface Completion {
+  thinking?: boolean;
+  current?: boolean;
+  unavailable?: boolean;
+  value: string;
+  label: string;
+  description: string;
+  kind: 'slash' | 'agent' | 'mention' | 'model' | 'emoji';
+  streamingSafe?: boolean;
+  /** Keeps the token open after insertion (no trailing space) for a next step. */
+  continues?: boolean;
+  /** Short label shown at the end of the row, such as "latest". */
+  badge?: string;
+  replacement?: { start: number; end: number };
+  segments?: Array<{ text: string; matched?: boolean }>;
+}
+
+export type MentionSearchResponse = ServeMentionSearchResponse;
+
+function slash(command: string, description: string, streamingSafe = false) {
+  return { command, description, streamingSafe };
+}
+
+export const SLASH_COMMANDS = [
+  slash('/agents', 'Browse available agents', true),
+  slash('/approvals', 'Change tool approval mode', true),
+  slash('/archive', 'Archive or restore this conversation', true),
+  slash('/cache', "Show keepalive stats or set Claude's cache lifetime", true),
+  slash('/commit', 'Review, stage, and create a Git commit'),
+  slash('/compact', 'Compact conversation context'),
+  slash('/effort', 'Choose reasoning effort'),
+  slash('/fork', 'Create a parallel continuation from the last safe point', true),
+  slash('/goal', 'Set or manage a session goal'),
+  slash('/inspect', 'Inspect messages and tools', true),
+  slash('/mcp', 'Manage MCP servers'),
+  slash('/model', 'Choose a model'),
+  slash('/new', 'Start a new chat'),
+  slash('/paths', 'Open conversation paths', true),
+  slash('/persistent', 'Astra 6.3: reason for one prompt, up to 24h within local limits'),
+  slash('/pin', 'Pin or unpin this conversation', true),
+  slash('/redo', 'Restore the last undone turn'),
+  slash('/rename', 'Rename this conversation', true),
+  slash('/shell', 'Open an interactive terminal for this conversation', true),
+  slash('/side', 'Ask a side question without interrupting the main run', true),
+  slash('/skills', 'Browse available skills'),
+  slash('/stats', 'Show session and subagent usage statistics', true),
+  slash('/swarm', '10 workers on your current model by default'),
+  slash('/thinking', 'Toggle reasoning display', true),
+  slash('/thread', 'Start a related conversation with optional context', true),
+  slash('/tree', 'Open conversation paths', true),
+  slash('/undo', 'Remove the latest turn and restore its prompt'),
+  slash('/worktree', 'Choose a worktree'),
+];
+
+const BUILTIN_NAMES = new Set(SLASH_COMMANDS.map((entry) => entry.command));
+
+export function skillExecutionLabel(skill: SkillCommand): string {
+  return skill.execution === 'isolated' ? 'Isolated' : 'Main conversation';
+}
+
+export function skillExecutionDescription(skill: SkillCommand): string {
+  return skill.execution === 'isolated'
+    ? 'Runs in a separate child conversation and may run while the main response is active.'
+    : 'Runs in this conversation and cannot start while the main response is active.';
+}
+
+export function skillPresentation(skill: SkillCommand): string {
+  const description = String(skill.description || '').trim();
+  const source = String(skill.source || 'unknown').trim();
+  return `${description}${description ? ' · ' : ''}Source: ${source} · ${skillExecutionLabel(skill)} — ${skillExecutionDescription(skill)}`;
+}
+
+export function skillCompletions(skills: SkillCommand[]): Completion[] {
+  const seen = new Set<string>();
+  return skills.flatMap((skill): Completion[] => {
+    const bare = String(skill.name || '').trim();
+    const value = `/${bare}`;
+    if (
+      !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(bare) ||
+      skill.collides_with_builtin ||
+      BUILTIN_NAMES.has(value) ||
+      seen.has(value)
+    )
+      return [];
+    seen.add(value);
+    const hint = String(skill.argument_hint || '').trim();
+    const isolated = skill.execution === 'isolated';
+    return [
+      {
+        value,
+        label: hint ? `${value} ${hint}` : value,
+        description: skillPresentation(skill),
+        kind: 'slash',
+        streamingSafe: isolated,
+      },
+    ];
+  });
+}
+
+const CACHE_ARGUMENTS = {
+  auto: '5 minutes, then 1 hour after the first longer pause',
+  '5m': 'Always 5 minutes',
+  '1h': 'Always 1 hour; cache writes cost more',
+  stats: 'Show keepalive requests and estimated costs',
+};
+
+function cacheCompletions(value: string): Completion[] | null {
+  const match = value.match(/^\/cache\s+(\S*)$/i);
+  if (!match) return null;
+  const prefix = match[1].toLowerCase();
+  return Object.entries(CACHE_ARGUMENTS)
+    .filter(([mode]) => mode.startsWith(prefix))
+    .map(([mode, description]) => ({
+      value: mode,
+      label: `/cache ${mode}`,
+      description,
+      kind: 'slash',
+      streamingSafe: true,
+      replacement: { start: value.length - match[1].length, end: value.length },
+    }));
+}
+
+export function composerCompletions(
+  value: string,
+  agents: readonly string[],
+  skills: SkillCommand[] = [],
+  streaming = false,
+  shellEnabled = false,
+  approvalsEnabled = true,
+  thinkingDisplay: ThinkingDisplay = 'collapsed',
+  rawAllowed = false,
+): Completion[] {
+  const thoughts = thinkingCompletions(value, thinkingDisplay, rawAllowed);
+  if (thoughts) return thoughts;
+  const cacheModes = cacheCompletions(value);
+  if (cacheModes) return cacheModes;
+  const slash = value.match(/^\/[\w-]*$/);
+  if (slash) {
+    const entries: Completion[] = [
+      ...SLASH_COMMANDS.map((entry) => ({
+        value: entry.command,
+        label: entry.command,
+        description: entry.description,
+        kind: 'slash' as const,
+        streamingSafe: entry.streamingSafe,
+      })),
+      ...skillCompletions(skills),
+    ];
+    return entries
+      .filter(
+        (entry) =>
+          entry.value.startsWith(slash[0]) &&
+          (!streaming || entry.streamingSafe) &&
+          (entry.value !== '/shell' || shellEnabled) &&
+          (entry.value !== '/approvals' || approvalsEnabled),
+      )
+      .sort((left, right) => left.value.localeCompare(right.value));
+  }
+  const inline = activeInlineSlashAtCursor(value, value.length);
+  if (inline)
+    return skillCompletions(skills)
+      .filter((entry) => entry.value.startsWith(`/${inline.query}`))
+      .map((entry) => ({ ...entry, replacement: { start: inline.start, end: inline.end } }))
+      .sort((left, right) => left.value.localeCompare(right.value));
+  const mention = activeMentionAtCursor(value, value.length);
+  if (mention)
+    return agents
+      .filter((agent) => agent.toLowerCase().startsWith(mention.query.toLowerCase()))
+      .map((agent) => ({
+        value: `@${agent}`,
+        label: `@${agent}`,
+        description: 'Agent',
+        kind: 'agent',
+        replacement: { start: mention.start, end: mention.end },
+      }));
+  return [];
+}
+
+export function activeMentionAtCursor(
+  value: string,
+  cursor: number,
+): { start: number; end: number; query: string } | null {
+  const bounded = Math.max(0, Math.min(value.length, cursor));
+  const before = value.slice(0, bounded);
+  const lineStart = before.lastIndexOf('\n') + 1;
+  const line = before.slice(lineStart);
+  const match = line.match(/(?:^|[\s。 、？！])(@(?:"(?:\\.|[^"\\])*\\?|[^\s"]*))$/u);
+  if (!match) return null;
+  const token = match[1];
+  // The match is anchored to the caret, so the token start is the first @ of
+  // the run, matching internal/mentions.ActiveTokenAt rather than the last one.
+  return {
+    start: lineStart + line.length - token.length,
+    end: bounded,
+    query: token.slice(1).replace(/^"/, ''),
+  };
+}
+
+// A slash token after other prompt text only completes skill names as text.
+// Built-in commands act on the session, so they stay at the start of the
+// prompt, and sending never treats an inline skill name as an invocation.
+export function activeInlineSlashAtCursor(
+  value: string,
+  cursor: number,
+): { start: number; end: number; query: string } | null {
+  const bounded = Math.max(0, Math.min(value.length, cursor));
+  const before = value.slice(0, bounded);
+  const match = before.match(/[\s。 、？！](\/([a-z0-9-]*))$/u);
+  const start = bounded - (match?.[1].length ?? 0);
+  if (!match || !before.slice(0, start).trim()) return null;
+  return { start, end: bounded, query: match[2] };
+}
+
+export function mentionCompletions(
+  payload: MentionSearchResponse | null,
+  live?: { start: number; end: number } | null,
+): Completion[] {
+  if (!payload?.active || !payload.token) return [];
+  // Stale results stay visible while the next search runs, so the live caret
+  // range wins. A payload for another @ token is never shown.
+  if (live && payload.token.start_utf16 !== live.start) return [];
+  const replacement = live
+    ? { start: live.start, end: live.end }
+    : { start: payload.token.start_utf16, end: payload.token.end_utf16 };
+  return (payload.items || []).flatMap((item): Completion[] => {
+    const path = String(item.path || '');
+    const value = String(item.insert_text || '');
+    if (!path || !value) return [];
+    return [
+      {
+        value,
+        label: path,
+        description: item.kind === 'directory' ? 'directory' : 'file',
+        kind: 'mention',
+        replacement,
+        segments: item.segments || [],
+      },
+    ];
+  });
+}
+
+export function modelMentionCompletions(payload: MentionSearchResponse | null): Completion[] {
+  const token = payload?.model_token;
+  if (!token) return [];
+  const replacement = { start: token.start_utf16, end: token.end_utf16 };
+  return (payload.model_items || []).map((item) => ({
+    value: item.insert_text,
+    label: item.label,
+    description: item.description,
+    badge: item.badge,
+    kind: 'model',
+    continues: item.continues,
+    replacement,
+  }));
+}
+
+export function applyCompletion(value: string, completion: string | Completion): string {
+  const inserted = typeof completion === 'string' ? completion : completion.value;
+  if (typeof completion !== 'string' && completion.replacement) {
+    const { start, end } = completion.replacement;
+    return (
+      value.slice(0, start) + replacementText(value, completion, start, end) + value.slice(end)
+    );
+  }
+  return value.replace(/(?:\/[\w-]*|@[\w-]*)$/, `${inserted} `);
+}
+
+function replacementText(value: string, item: Completion, start: number, end: number): string {
+  if (item.kind === 'emoji') return item.value;
+  const prefix = item.thinking && !/\s$/.test(value.slice(0, start)) ? ' ' : '';
+  const separator = item.continues || /^\s/u.test(value.slice(end)) ? '' : ' ';
+  return prefix + item.value + separator;
+}
+
+export function completedCursor(value: string, completion: Completion): number {
+  if (!completion.replacement) return applyCompletion(value, completion).length;
+  const { start, end } = completion.replacement;
+  return start + replacementText(value, completion, start, end).length;
+}

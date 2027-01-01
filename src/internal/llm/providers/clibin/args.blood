@@ -1,0 +1,92 @@
+namespace providers.clibin
+
+priv fn effort_valid(level: str) -> bool {
+    level == "low" || level == "medium" || level == "high" || level == "xhigh" || level == "max"
+}
+
+// Go's model mapping: a full or unknown ID passes through, a family name
+// anywhere else selects Claude Code's own alias.
+priv fn claude_model(name: str) -> str {
+    let lower = std.text.lower(name)
+    if lower.starts_with("claude-") { return lower }
+    for family in ["opus", "fable", "haiku", "sonnet"] { if lower.contains(family) { return family.clone() } }
+    name.clone()
+}
+
+/// Split "opus-high" into the Claude Code model and its effort level.
+priv fn model_effort(selected: str, requested: str) -> Result<(str,str),str> {
+    let base = selected.clone()
+    let effort = ""
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        if selected == level { return .Err("claude-bin: name a model before the effort level, such as opus-$level") }
+        if selected.ends_with("-$level") {
+            base = selected[0..selected.len() - level.len() - 1].clone()
+            effort = level.clone()
+        }
+    }
+    if !requested.is_empty() {
+        if !effort_valid(requested) { return .Err("claude-bin: unsupported reasoning effort; use low, medium, high, xhigh or max") }
+        effort = requested.clone()
+    }
+    .Ok((claude_model(base), effort))
+}
+
+// The native side adds the parts that need the provider's settings, the user
+// ID or a private file: permissions, hooks, thinking and the bridge address.
+priv fn launch_plan(model: str, effort: str, system: str, sid: str, tools: bool, input: str) -> str {
+    let args: Vec<str> = ["--print", "--output-format", "stream-json", "--input-format", "stream-json",
+        "--include-partial-messages", "--verbose", "--strict-mcp-config", "--disable-slash-commands",
+        "--setting-sources", "", "--tools", "", "--max-turns"]
+    // The engine owns the turn limit when there are tools.
+    args.push(if tools { "10000" } else { "1" })
+    args.push("--model")
+    args.push(model.clone())
+    if !sid.is_empty() { args.push("--resume"); args.push(sid.clone()) }
+    if !system.is_empty() { args.push("--system-prompt"); args.push(system.clone()) }
+    let list = ""
+    for arg in args {
+        if !list.is_empty() { list.push(",") }
+        list.push(std.json.encode(arg))
+    }
+    "{\"args\":[$list],\"effort\":${std.json.encode(effort)},\"tools\":$tools,\"prompt\":${std.json.encode(input)}}"
+}
+
+priv fn request_field(body: str, key: str) -> str {
+    std.json.Cursor.new(body).str_or(key, "") catch { _ => "" }
+}
+
+// tool_choice "none" must leave no way to call a tool.
+priv fn request_tools(body: str) -> Result<str,str> {
+    if request_field(body, "tool_choice") == "none" { return .Ok("[]") }
+    let .Ok(tools) = providers.agyacp.mcp_tools(body,
+        r#""annotations":{"readOnlyHint":true},"_meta":{"anthropic/maxResultSizeChars":500000,"anthropic/alwaysLoad":true}"#) else {
+        return .Err("invalid claude-bin tool definitions")
+    }
+    .Ok(tools)
+}
+
+test "claude-bin selects models and efforts like Go" {
+    assert model_effort("opus-max", "") == .Ok(("opus", "max"))
+    assert model_effort("opus-xhigh", "low") == .Ok(("opus", "low"))
+    assert model_effort("claude-opus-4-1", "") == .Ok(("claude-opus-4-1", ""))
+    assert model_effort("my-sonnet", "") == .Ok(("sonnet", ""))
+    assert model_effort("future", "") == .Ok(("future", ""))
+    assert model_effort("high", "").is_err() && model_effort("opus", "none").is_err()
+}
+
+test "claude-bin launches without built-in tools or user settings" {
+    let plan = std.json.Cursor.new(launch_plan("opus", "high", "rules", "s1", true, "{}"))
+    let args = plan.field("args")?
+    let all: Vec<str> = []
+    while (args.next_elem()?) is .Some(arg) { all.push(arg.as_str()?.clone()) }
+    for (flag, value) in [("--tools", ""), ("--setting-sources", ""), ("--resume", "s1"), ("--system-prompt", "rules"), ("--model", "opus")] {
+        let found = false
+        for i in 1..all.len() { if all[i - 1] == flag && all[i] == value { found = true } }
+        assert found
+    }
+    assert all.contains("--strict-mcp-config") && plan.field("tools")?.as_bool()?
+    let tool = r#""tools":[{"type":"function","function":{"name":"shell","parameters":{"type":"object"}}}]"#
+    let .Ok(listed) = request_tools("{$tool}") else { assert false; return }
+    assert listed.contains("anthropic/alwaysLoad")
+    assert request_tools("{\"tool_choice\":\"none\",$tool}") == .Ok("[]")
+}

@@ -10,14 +10,14 @@ with tempfile.TemporaryDirectory() as td:
     conf.write_text('providers:\n  ollama: {allowed_models: [permitted]}\n  chatgpt: {enabled: false}\n')
     reject(['ask','-p','ollama:denied','x'],'allowed_models');reject(['ask','-p','chatgpt:gpt-fixture','x'],'disabled')
     conf.write_text('default_provider: claude-bin\n')
-    reject(['ask','x'],'explicit -p')
+    reject(['ask','x'],'not installed')
+    reject(['ask','-p','grok-bin','x'],'scoped proxy')
     for name in ('grok-bin','claude-bin'):
-        reject(['ask','-p',name,'x'],'scoped proxy')
         reject(['exec','-p',name,'--print-only','x'],'exec needs tool support')
     for name in ('vibe-bin','cursor-bin'):
         reject(['ask','-p',name,'x'],'engine-managed')
-    conf.write_text('proxy: {providers: [claude-bin], url: "http://127.0.0.1:1", token: fixture-not-a-real-token}\n')
-    reject(['ask','-p','claude-bin','--tools','read_file','x'],'--tools none')
+    conf.write_text('proxy: {providers: [grok-bin], url: "http://127.0.0.1:1", token: fixture-not-a-real-token}\n')
+    reject(['ask','-p','grok-bin','--tools','read_file','x'],'--tools none')
     reject(['models','--stale','--refresh'],'choose')
 print('OK: disabled/allowed_models, explicit companion and no-tool gates')
 from chatgpt_driver import GPT

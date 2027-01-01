@@ -45,7 +45,11 @@ def last_user(body):
 def opens_inspector(s, trigger):
     start = len(s.text)
     s.send(trigger)
-    wait_output(s, start, 'Inspector')
+    wait_output(s, start, 'Conversation Inspector')
+    wait_output(s, start, 'Model Information')
+    wait_output(s, start, '╭─ System')
+    wait_output(s, start, '╭─ User')
+    wait_output(s, start, '╭─ Assistant')
     wait_output(s, start, MODEL)
     wait_output(s, start, QUESTION)
     wait_output(s, start, REPLY)

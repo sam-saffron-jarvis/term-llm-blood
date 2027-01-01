@@ -215,6 +215,27 @@ static bool http_write(int fd, const char *data, size_t length, int64_t deadline
     return true;
 }
 
+/* A tool call may wait for an approval. Commit its event stream now, as Go
+ * does, so the client does not time out waiting for response headers. */
+int acp_hold(int fd) {
+    static const char start[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                "Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                                ": tool execution started\n\n";
+    int64_t now = http_now();
+    return now >= 0 && http_write(fd, start, sizeof start - 1, now + HTTP_IO_MS);
+}
+
+/* The single result of a held call. JSON has no raw newline to escape. */
+int acp_event(int fd, const char *json) {
+    static const char head[] = "event: message\ndata: ";
+    int64_t now = http_now();
+    if (now < 0 || strchr(json, '\n'))
+        return 0;
+    int64_t deadline = now + HTTP_IO_MS;
+    return http_write(fd, head, sizeof head - 1, deadline) && http_write(fd, json, strlen(json), deadline) &&
+           http_write(fd, "\n\n", 2, deadline);
+}
+
 int acp_reply(int fd, const char *json) {
     size_t length = json ? strnlen(json, GPT_LIMIT + 1) : 0;
     if (length > GPT_LIMIT)

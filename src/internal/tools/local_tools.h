@@ -72,12 +72,10 @@ int tool_child_open_read(int rootfd,const char *root,const char *path,const char
 void tool_config_child_protect_init(void);
 bool tool_config_read_protected(const char *absolute,int inode);
 
-// Pure previews: byte lengths bound reads from borrowed buffers; label is a
-// borrowed NUL-terminated string, never a path to open. Return malloc'd text
-// to free, with *out_n excluding any terminator (0 is valid empty output), or
-// NULL on failure with *err set to a borrowed static safe message. No writes.
+// Pure preview: byte lengths bound reads from borrowed buffers. Returns malloc'd
+// text to free, with *out_n excluding any terminator (0 is valid empty output),
+// or NULL on failure with *err set to a borrowed static safe message. No writes.
 char *tool_edit_exact(const char *src,size_t n,const char *old,size_t old_n,const char *replacement,size_t replacement_n,size_t *out_n,const char **err);
-char *tool_diff_preview(const char *label,const char *src,size_t n,const char *patch,size_t patch_n,size_t *out_n,const char **err);
 
 // Snapshot: path is borrowed and must name an existing write-scoped regular
 // single-link file. Open reads at most limit original bytes and returns an

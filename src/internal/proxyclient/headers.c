@@ -7,6 +7,7 @@ static const struct {
     const char *auth;
 } profiles[] = {
     {"agy-bin", "Authorization: Bearer "},
+    {"claude-bin", "Authorization: Bearer "},
     {"zen", "Authorization: Bearer "},
     {"chatgpt", "Authorization: Bearer "},
     {"copilot", "Authorization: Bearer "},

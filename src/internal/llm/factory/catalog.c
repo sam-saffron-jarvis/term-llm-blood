@@ -133,6 +133,7 @@ static json_t *provider_info(const char *name, json_t *entry) {
         int gated = !strcmp(type,"cursor-bin") || !strcmp(type,"vibe-bin") || strcmp(name,type);
         const char *mode = gated ? "catalog only" :
                            !strcmp(type,"agy-bin") ? "direct or proxy, ask/chat with Blood tools" :
+                           !strcmp(type,"claude-bin") ? "direct or proxy, ask/chat with Blood tools" :
                            "proxy only, explicit -p, no tools";
         if(json_object_set_new(info,"inference",json_string(mode)) ||
            json_object_set_new(info,"supports_list_models",json_false()))goto fail;

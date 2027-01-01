@@ -22,7 +22,7 @@ def main():
         f.wait(draft_at_cursor)
         for key, title in (("\x0f", "Inspector"), ("\x08", "Help")):
             f.send(key)
-            f.wait(lambda v: v.lines[0] == title and not v.visible)
+            f.wait(lambda v: title in v.lines[0] and not v.visible)
             # A printable key belongs to the modal, not the composer.
             f.send("Z\x1b")
             f.wait(draft_at_cursor)

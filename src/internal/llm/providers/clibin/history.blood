@@ -1,0 +1,295 @@
+namespace providers.clibin
+
+priv const HISTORY_INVALID: str = "invalid claude-bin chat history"
+// Go's cliBinResumeReplayInstruction, unchanged.
+priv const REPLAY_INSTRUCTION: str = "The block above is the earlier part of this same conversation, included only so you have the full context. You have already written those assistant replies and already performed any actions shown there — do not repeat them and do not re-answer earlier user messages. Continue the conversation naturally, responding only to the user's most recent message below."
+// Used when the transcript ends with tool results, so there is no new message.
+priv const CONTINUE_INSTRUCTION: str = "The block above is this conversation so far. You have already performed the actions shown there, so do not repeat them. Continue from the last tool result."
+priv const TOOL_PREFIX: str = "mcp__term-llm__"
+
+priv struct Part { image: bool = false, text: str = "" }
+
+priv struct RowCall { id: str, name: str, arguments: str }
+
+priv struct Row {
+    role: str,
+    parts: Vec<Part> = [],
+    calls: Vec<RowCall> = [],
+    call_id: str = "",
+}
+
+priv fn rows(body: str) -> Result<Vec<Row>,str> {
+    rows_decode(body) catch { _ => .Err(HISTORY_INVALID) }
+}
+
+priv fn rows_decode(body: str) -> Result<Vec<Row>,str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    if root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? { return .Err(HISTORY_INVALID) }
+    let messages = root.field("messages")?
+    if messages.kind()? != .Array { return .Err(HISTORY_INVALID) }
+    let out: Vec<Row> = []
+    while (messages.next_elem()?) is .Some(message) {
+        let role = message.field("role")?.as_str()?
+        if role != "system" && role != "developer" && role != "user" && role != "assistant" && role != "tool" {
+            return .Err(HISTORY_INVALID)
+        }
+        let row = Row { role: role.clone() }
+        if (message.opt_field("content")?) is .Some(content) && content.kind()? != .Null {
+            if !row_content(content, mut row)? { return .Err(HISTORY_INVALID) }
+        }
+        if role == "assistant" && (message.opt_field("tool_calls")?) is .Some(items) && items.kind()? != .Null {
+            let calls = items.clone()
+            while (calls.next_elem()?) is .Some(call) {
+                let function = call.field("function")?
+                row.calls.push(RowCall {
+                    id: call.field("id")?.as_str()?.clone(),
+                    name: function.field("name")?.as_str()?.clone(),
+                    arguments: function.field("arguments")?.as_str()?.clone(),
+                })
+            }
+        }
+        if role == "tool" { row.call_id = message.field("tool_call_id")?.as_str()?.clone() }
+        out.push(move row)
+    }
+    if out.is_empty() { return .Err(HISTORY_INVALID) }
+    .Ok(move out)
+}
+
+priv fn row_content(content: std.json.Cursor, mut row: Row) -> bool fails { std.json.Bad } {
+    if content.kind()? == .Str {
+        let text = content.as_str()?
+        if !text.is_empty() { row.parts.push(Part { text: text.clone() }) }
+        return !text.contains("\0")
+    }
+    if content.kind()? != .Array { return false }
+    let parts = content.clone()
+    while (parts.next_elem()?) is .Some(part) {
+        match part.field("type")?.as_str()? {
+            "text" => {
+                let text = part.field("text")?.as_str()?
+                if text.contains("\0") { return false }
+                if !text.is_empty() { row.parts.push(Part { text: text.clone() }) }
+            },
+            "image_url" => row.parts.push(Part { image: true, text: part.field("image_url")?.field("url")?.as_str()?.clone() }),
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn row_text(row: Row) -> str {
+    let separator = match row.role { "system" => "\n\n", "tool" => "", _ => "\n" }
+    let out = ""
+    for part in row.parts {
+        if !out.is_empty() { out.push(separator) }
+        out.push(if part.image { "[image omitted from replayed history]" } else { part.text })
+    }
+    out
+}
+
+priv fn system_text(all: [Row]) -> str {
+    let out = ""
+    for row in all {
+        if row.role != "system" { continue }
+        let text = row_text(row)
+        if text.is_empty() { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(text)
+    }
+    out.trim().clone()
+}
+
+// Developer context is rebuilt for every request and may be folded into a user
+// message. It is never part of what identifies a conversation.
+priv fn without_developer(text: str) -> str {
+    let rest = text.clone()
+    while rest.starts_with("<developer>\n") {
+        let end = rest.find("\n</developer>") catch { _ => break }
+        rest = rest[end + 13..].trim().clone()
+    }
+    rest
+}
+
+// One line for each row that later requests must repeat, in order.
+priv fn durable(all: [Row]) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in all {
+        if row.role == "system" || row.role == "developer" { continue }
+        let line = ""
+        for part in row.parts {
+            let text = if part.image || row.role != "user" { part.text.clone() } else { without_developer(part.text) }
+            if text.is_empty() { continue }
+            line.push(if part.image { "i" } else { "t" })
+            line.push(std.json.encode(text))
+        }
+        for call in row.calls {
+            line.push("c")
+            line.push(std.json.encode(call.id))
+        }
+        if line.is_empty() { continue }
+        out.push("${row.role}:${row.call_id}:$line")
+    }
+    move out
+}
+
+priv fn digest(lines: [str]) -> str {
+    let text = ""
+    for line in lines { text.push(line); text.push("\n") }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn user_lines(all: [Row]) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in durable(all) { if line.starts_with("user:") { out.push(line.clone()) } }
+    move out
+}
+
+// The turn Claude still has to answer starts after the last reply or result.
+priv fn final_start(all: [Row]) -> u64 {
+    let start: u64 = 0
+    for i in 0..all.len() { if all[i].role == "assistant" || all[i].role == "tool" { start = i + 1 } }
+    start
+}
+
+priv fn bridge_name(name: str) -> str {
+    if name.is_empty() || name.starts_with(TOOL_PREFIX) { name.clone() } else { "$TOOL_PREFIX$name" }
+}
+
+// Go's renderConversationParts.
+priv fn transcript(all: [Row]) -> str {
+    let lines: Vec<str> = []
+    let pending = ""
+    let names: Map<str,str> = Map.new()
+    for row in all {
+        let text = row_text(row)
+        match row.role {
+            "developer" => if !text.is_empty() {
+                if !pending.is_empty() { pending.push("\n\n") }
+                pending.push(text)
+            },
+            "user" => {
+                let value = if pending.is_empty() { text.clone() } else { "<developer>\n$pending\n</developer>\n$text" }
+                pending = ""
+                if !value.is_empty() { lines.push("User: $value") }
+            },
+            "assistant" => {
+                for call in row.calls {
+                    names.insert(call.id.clone(), call.name.clone())
+                    lines.push("Assistant called tool: ${bridge_name(call.name)}")
+                }
+                if !text.is_empty() { lines.push("Assistant: $text") }
+            },
+            "tool" => {
+                let name = bridge_name(names.lookup_str(row.call_id) ?? "")
+                lines.push("Tool result ($name): $text")
+            },
+            _ => {},
+        }
+    }
+    let out = ""
+    for line in lines {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(line)
+    }
+    out.trim().clone()
+}
+
+priv fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${std.json.encode(text)}}" }
+
+// A data URL's media type and base64 body.
+priv fn image_data(url: str) -> Option<(str,str)> {
+    if !url.starts_with("data:image/") { return .None }
+    let mark = url.find(";base64,") catch { _ => return .None }
+    let media = url[5..mark]
+    if media != "image/png" && media != "image/jpeg" && media != "image/gif" && media != "image/webp" { return .None }
+    .Some((media.clone(), url[mark + 8..].clone()))
+}
+
+priv fn image_block(url: str) -> Result<str,str> {
+    let .Some((media, data)) = image_data(url) else { return .Err("claude-bin: unsupported image attachment") }
+    .Ok("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${std.json.encode(media)},\"data\":${std.json.encode(data)}}}")
+}
+
+// The one input line for a launch: new messages only when resuming, otherwise
+// everything, with the answered part flattened as in Go.
+priv fn prompt(all: [Row], sid: str) -> Result<str,str> {
+    let start = final_start(all)
+    let blocks: Vec<str> = []
+    let fresh: Vec<str> = []
+    let pending = ""
+    for row in all[start..] {
+        if row.role == "developer" {
+            if !pending.is_empty() { pending.push("\n\n") }
+            pending.push(row_text(row))
+        }
+        if row.role != "user" { continue }
+        if !pending.is_empty() { fresh.push(text_block("<developer>\n$pending\n</developer>\n\n")); pending = "" }
+        for part in row.parts {
+            if part.image { fresh.push(image_block(part.text)?) }
+            // A leading slash would name one of Claude Code's own commands.
+            else { fresh.push(text_block(if part.text.starts_with("/") { " ${part.text}" } else { part.text })) }
+        }
+    }
+    let unanswered = !fresh.is_empty()
+    if !pending.is_empty() { fresh.push(text_block("<developer>\n$pending\n</developer>")) }
+    if sid.is_empty() && start > 0 {
+        let past = transcript(all[0..start])
+        let note = if unanswered { REPLAY_INSTRUCTION } else { CONTINUE_INSTRUCTION }
+        blocks.push(text_block("<conversation_history>\n$past\n</conversation_history>\n\n$note\n\n"))
+    }
+    blocks.append_move(move fresh)
+    if blocks.is_empty() { return .Err("claude-bin: the request has no message to answer") }
+    let content = ""
+    for block in blocks {
+        if !content.is_empty() { content.push(",") }
+        content.push(block)
+    }
+    .Ok("{\"type\":\"user\",\"session_id\":${std.json.encode(sid)},\"message\":{\"role\":\"user\",\"content\":[$content]}}")
+}
+
+priv fn test_rows(body: str) -> Vec<Row> {
+    match rows(body) { .Ok(all) => move all, .Err(_) => [] }
+}
+
+priv fn test_prompt(all: [Row], sid: str) -> str {
+    match prompt(all, sid) { .Ok(line) => line.clone(), .Err(message) => message.clone() }
+}
+
+test "claude-bin sends a first message as is and flattens an answered conversation" {
+    let first = test_rows(r#"{"messages":[{"role":"system","content":"rules"},{"role":"developer","content":"ctx"},{"role":"user","content":"/help me"}]}"#)
+    assert system_text(first) == "rules"
+    let line = std.json.Cursor.new(test_prompt(first, ""))
+    assert line.field("type")?.as_str()? == "user"
+    let content = line.field("message")?.field("content")?
+    assert content.index(0)?.field("text")?.as_str()? == "<developer>\nctx\n</developer>\n\n"
+    assert content.index(1)?.field("text")?.as_str()? == " /help me"
+
+    let body = r#"{"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"look","tool_calls":[{"id":"a","type":"function","function":{"name":"shell","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"out"},{"role":"assistant","content":"done"},{"role":"user","content":[{"type":"text","text":"two"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}"#
+    let all = test_rows(body)
+    let replay = std.json.Cursor.new(test_prompt(all, "")).field("message")?.field("content")?
+    assert replay.index(0)?.field("text")?.as_str()? == "<conversation_history>\nUser: one\n\nAssistant called tool: mcp__term-llm__shell\n\nAssistant: look\n\nTool result (mcp__term-llm__shell): out\n\nAssistant: done\n</conversation_history>\n\n$REPLAY_INSTRUCTION\n\n"
+    assert replay.index(1)?.field("text")?.as_str()? == "two"
+    assert replay.index(2)?.field("source")?.field("media_type")?.as_str()? == "image/png"
+    let resumed = std.json.Cursor.new(test_prompt(all, "s1"))
+    assert resumed.field("session_id")?.as_str()? == "s1"
+    assert resumed.field("message")?.field("content")?.index(0)?.field("text")?.as_str()? == "two"
+    // With only tool results left, ask Claude to go on rather than to answer.
+    assert test_prompt(all[0..3], "").contains("Continue from the last tool result.")
+}
+
+test "claude-bin conversation identity ignores request-only context" {
+    let plain = test_rows(r#"{"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"a"}]}"#)
+    let folded = test_rows(r#"{"messages":[{"role":"system","content":"s"},{"role":"developer","content":"d"},{"role":"user","content":"<developer>\nnow\n</developer>\n\none"},{"role":"assistant","content":"a"},{"role":"user","content":"<developer>\nhint\n</developer>"}]}"#)
+    assert digest(durable(plain)) == digest(durable(folded))
+    let edited = test_rows(r#"{"messages":[{"role":"user","content":"two"},{"role":"assistant","content":"a"}]}"#)
+    assert digest(durable(plain)) != digest(durable(edited))
+}
+
+test "claude-bin refuses history it cannot represent" {
+    for body in ["[]", r#"{"messages":[]}"#, r#"{"messages":[{"role":"other","content":"x"}]}"#,
+                 r#"{"messages":[{"role":"user","content":[{"type":"audio"}]}]}"#] {
+        assert rows(body).is_err()
+    }
+    let remote = test_rows(r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]}"#)
+    assert prompt(remote, "").is_err()
+}

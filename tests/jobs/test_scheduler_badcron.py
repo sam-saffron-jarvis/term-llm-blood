@@ -10,6 +10,8 @@ def check_schedule_validation(s):
         ('out-of-bounds-range', 'cron', {'expression': '0-60 * * * *', 'timezone': 'UTC'}),
         ('reversed-range', 'cron', {'expression': '20-10 * * * *', 'timezone': 'UTC'}),
         ('bad-timezone', 'cron', {'expression': '0 0 * * *', 'timezone': 'Etc/Not_A_Zone'}),
+        # Searches a whole year of a named zone, within the scheduler's reply deadline.
+        ('no-such-day', 'cron', {'expression': '0 0 30 2 *', 'timezone': 'Australia/Sydney'}),
         ('impossible-date', 'once', {'run_at': '2099-02-30T00:00:00Z'}),
     )
     for name, kind, config in cases:

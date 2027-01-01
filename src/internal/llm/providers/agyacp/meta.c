@@ -2,7 +2,7 @@
 #include <arpa/inet.h>
 #include <strings.h>
 
-int acp_trust(const char *pem);
+int acp_trust(const char *pem, const char *const *hosts, int count);
 
 static const char *text(json_t *v, size_t max) {
     const char *s = json_string_value(v);
@@ -10,10 +10,7 @@ static const char *text(json_t *v, size_t max) {
     return s && n && n <= max && !memchr(s, '\0', n) ? s : NULL;
 }
 
-static int exact_hosts(json_t *list) {
-    static const char *const hosts[] = {"oauth2.googleapis.com", "www.googleapis.com",
-                                        "daily-cloudcode-pa.googleapis.com"};
-    size_t count = sizeof hosts / sizeof hosts[0];
+static int exact_hosts(json_t *list, const char *const *hosts, size_t count) {
     if (json_array_size(list) != count)
         return 0;
     unsigned seen = 0;
@@ -78,7 +75,7 @@ static int valid_origin(const char *url) {
 
 /* The caller supplies the authorized origin and decodes with JSON_REJECT_DUPLICATES.
  * Ignore unrelated fields: this validator does not handle identity or credentials. */
-int acp_meta(json_t *doc, const char *origin) {
+int native_proxy_meta(json_t *doc, const char *origin, const char *const *hosts, int count) {
     if (!origin || !json_is_object(doc))
         return 0;
     json_t *version = json_object_get(doc, "protocol_version");
@@ -89,8 +86,14 @@ int acp_meta(json_t *doc, const char *origin) {
     const char *url = text(json_object_get(doc, "proxy_url"), 8192);
     const char *pem = text(json_object_get(doc, "certificate_pem"), 32 * 1024);
     if (!mode || strcmp(mode, "vault") || !provider_valid_name(route) ||
-        !exact_hosts(json_object_get(doc, "hosts")) || !url || strcmp(url, origin) ||
+        !exact_hosts(json_object_get(doc, "hosts"), hosts, (size_t)count) || !url || strcmp(url, origin) ||
         !valid_origin(url) || !pem)
         return 0;
-    return acp_trust(pem) == 1;
+    return acp_trust(pem, hosts, count) == 1;
+}
+
+int acp_meta(json_t *doc, const char *origin) {
+    static const char *const hosts[] = {"oauth2.googleapis.com", "www.googleapis.com",
+                                        "daily-cloudcode-pa.googleapis.com"};
+    return native_proxy_meta(doc, origin, hosts, 3);
 }

@@ -1,0 +1,531 @@
+import type { ComponentType } from 'preact';
+import { lazyComponent } from './lazyComponent';
+import { useRef, useState } from 'preact/hooks';
+import { useStore } from '../app/context';
+import { errorMessage } from '../domain/text';
+import { submitShortcutLabel } from '../platform/browser';
+import type { ApprovalPrompt, AskUserPrompt } from '../domain/types';
+import { Overlay } from './Overlay';
+
+// Modals opened from explicit user actions load on demand. Agent interactions
+// (approval, ask-user) stay eager: they must appear the moment the server asks,
+// without a chunk round trip.
+//
+// A failed import resolves to a dismissible error dialog titled like the real
+// one; `onClose` must repeat any cleanup the real dialog does on dismissal.
+function lazyModal(
+  title: string,
+  load: () => Promise<ComponentType>,
+  onClose?: (store: ReturnType<typeof useStore>) => void,
+) {
+  return lazyComponent(() =>
+    load().catch((error: unknown) => {
+      console.error(`Failed to load the ${title} dialog`, error);
+      const ModalLoadError = () => {
+        const store = useStore();
+        return (
+          <Overlay title={title} onClose={onClose && (() => onClose(store))}>
+            <p role="alert">Could not load this dialog. Reload the page to retry.</p>
+          </Overlay>
+        );
+      };
+      return ModalLoadError;
+    }),
+  );
+}
+
+const LazyInspectModal = lazyModal('Inspect', () =>
+  import('./InspectModal').then(({ InspectModal }) => InspectModal),
+);
+
+const LazySettings = lazyModal('Settings', () =>
+  import('./SettingsModal').then(({ Settings }) => Settings),
+);
+// Rename's own close clears renameTarget; a stale target would keep the status
+// reconciler from applying server titles to that session.
+const LazyRename = lazyModal(
+  'Rename session',
+  () => import('./RenameModal').then(({ Rename }) => Rename),
+  (store) => {
+    store.renameTarget.value = null;
+    store.modal.value = '';
+  },
+);
+const LazyGoalModal = lazyModal('Session goal', () =>
+  import('./GoalModal').then(({ GoalModal }) => GoalModal),
+);
+const LazyWidgets = lazyModal('Widgets', () =>
+  import('./WidgetsModal').then(({ Widgets }) => Widgets),
+);
+const LazyBranchContext = lazyModal('Start a conversation path', () =>
+  import('./BranchModals').then(({ BranchContext }) => BranchContext),
+);
+const LazyBranchTree = lazyModal('Conversation paths', () =>
+  import('./BranchModals').then(({ BranchTree }) => BranchTree),
+);
+const LazyAgents = lazyModal('Agents', () =>
+  import('./AgentsModal').then(({ AgentsModal }) => AgentsModal),
+);
+const LazySkills = lazyModal('Skills', () => import('./SkillsModal').then(({ Skills }) => Skills));
+const LazyProjectPicker = lazyModal('Add project', () =>
+  import('./ProjectPicker').then(({ ProjectPicker }) => ProjectPicker),
+);
+const LazyProjectAssignment = lazyModal('Assign project', () =>
+  import('./ProjectAssignment').then(({ ProjectAssignment }) => ProjectAssignment),
+);
+const LazyWorktrees = lazyModal('Worktrees', () =>
+  import('./Worktrees').then(({ Worktrees }) => Worktrees),
+);
+// Dismissing the load error must also release the side-question session.
+const LazySideQuestion = lazyModal(
+  'Side question',
+  () => import('./SideQuestionModal').then(({ SideQuestion }) => SideQuestion),
+  (store) => store.closeSideQuestion(),
+);
+const LazyFilePreviewModal = lazyModal(
+  'File preview',
+  () => import('./FilePreviewModal').then(({ FilePreviewModal }) => FilePreviewModal),
+  (store) => store.closeFilePreview(),
+);
+
+/** Resolves once every on-demand modal above can render synchronously. */
+export function preloadDeferredModals(): Promise<unknown> {
+  return Promise.all(
+    [
+      LazyInspectModal,
+      LazySettings,
+      LazyRename,
+      LazyGoalModal,
+      LazyWidgets,
+      LazyBranchContext,
+      LazyBranchTree,
+      LazySkills,
+      LazyAgents,
+      LazyProjectPicker,
+      LazyProjectAssignment,
+      LazyWorktrees,
+      LazySideQuestion,
+      LazyFilePreviewModal,
+    ].map((component) => component.preload()),
+  );
+}
+
+const LazyCommitModal = lazyComponent(() =>
+  import('./CommitModal').then(({ CommitModal }) => CommitModal).catch(() => CommitModalLoadError),
+);
+
+const LazyStatsModal = lazyComponent(() =>
+  import('./StatsModal').then(({ StatsModal }) => StatsModal),
+);
+
+const LazyMCP = lazyComponent(() => import('./mcp/MCPModal').then(({ MCP }) => MCP));
+const LazyShareModal = lazyComponent(() =>
+  import('./ShareModal').then(({ ShareModal }) => ShareModal),
+);
+const LazyApprovalsModal = lazyComponent(() =>
+  import('./ApprovalsModal').then(({ ApprovalsModal }) => ApprovalsModal),
+);
+
+function CommitModalLoadError() {
+  const store = useStore();
+  return (
+    <Overlay title="Git commit" className="commit-modal" onClose={() => store.commitStore.close()}>
+      <p role="alert">Could not load commit controls. Reload the page to retry.</p>
+    </Overlay>
+  );
+}
+
+function AskUser({ interactionPrompt }: { interactionPrompt?: AskUserPrompt }) {
+  const store = useStore();
+  const prompt = interactionPrompt || store.askUser.value;
+  const [answers, setAnswers] = useState<Record<number, string[]>>({});
+  const [custom, setCustom] = useState<Record<number, string>>({});
+  const [tab, setTab] = useState(0);
+  const [error, setError] = useState('');
+  const [sending, setSending] = useState(false);
+  if (!prompt) return null;
+  const question = prompt.questions[tab];
+  const validate = (item: (typeof prompt.questions)[number], index: number) => {
+    const selected = answers[index] || [];
+    const own = custom[index]?.trim();
+    if (item.multi_select && !selected.length)
+      throw new Error(`${item.header || `Question ${index + 1}`}: choose at least one option.`);
+    if (!item.multi_select && !selected.length && !own)
+      throw new Error(`${item.header || `Question ${index + 1}`}: choose or enter an answer.`);
+    return {
+      question_index: index,
+      header: item.header,
+      selected: own || selected.join(', '),
+      selected_list: item.multi_select ? selected : undefined,
+      is_custom: Boolean(own),
+      is_multi_select: Boolean(item.multi_select),
+    };
+  };
+  const submit = async (cancelled = false) => {
+    setError('');
+    setSending(true);
+    try {
+      await store.answerAskUser(cancelled ? [] : prompt.questions.map(validate), cancelled, prompt);
+    } catch (value) {
+      setError(errorMessage(value));
+    } finally {
+      setSending(false);
+    }
+  };
+  const dismiss = () => {
+    if (tab > 0) setTab(tab - 1);
+    else store.dismissInteraction('ask-user', prompt);
+  };
+  const next = () => {
+    try {
+      validate(question, tab);
+      setError('');
+      setTab(tab + 1);
+    } catch (value) {
+      setError(errorMessage(value));
+    }
+  };
+  const last = tab === prompt.questions.length - 1;
+  const proceed = () => (last ? void submit() : next());
+  return (
+    <Overlay
+      title={
+        prompt.questions.length > 1
+          ? `Question ${tab + 1} of ${prompt.questions.length}`
+          : 'Answer question'
+      }
+      close={false}
+      onEscape={() => {
+        if (!sending) dismiss();
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.isComposing) return;
+        event.preventDefault();
+        if (!sending && !event.repeat) proceed();
+      }}
+    >
+      <p>
+        {prompt.origin?.childSessionId
+          ? `A delegated subagent${prompt.origin.childAgent ? ` (${prompt.origin.childAgent})` : ''} needs your input to continue.`
+          : 'The agent needs your input to continue.'}
+      </p>
+      {prompt.questions.length > 1 && (
+        <div class="ask-user-steps">
+          {prompt.questions.map((_item, index) => (
+            <button
+              class={`ask-user-step ${index === tab ? 'active' : index < tab ? 'completed' : ''}`}
+              disabled={sending}
+              onClick={() => setTab(index)}
+            >
+              {index + 1}
+            </button>
+          ))}
+        </div>
+      )}
+      <fieldset class="ask-user-question" disabled={sending} aria-busy={sending}>
+        <legend class="ask-user-question-text">
+          {question.header && <strong>{question.header}: </strong>}
+          {question.question}
+        </legend>
+        {question.options?.map((option) => (
+          <label class="modal-choice ask-user-option" key={option.label}>
+            <input
+              {...(question.multi_select
+                ? { type: 'checkbox' as const }
+                : { type: 'radio' as const })}
+              name={`question-${tab}`}
+              value={option.label}
+              checked={(answers[tab] || []).includes(option.label)}
+              onChange={(event) => {
+                const current = answers[tab] || [];
+                setAnswers({
+                  ...answers,
+                  [tab]: question.multi_select
+                    ? event.currentTarget.checked
+                      ? [...current, option.label]
+                      : current.filter((value) => value !== option.label)
+                    : [option.label],
+                });
+                setCustom({ ...custom, [tab]: '' });
+              }}
+            />
+            <span>
+              <strong>{option.label}</strong>
+              {option.description && <small>{option.description}</small>}
+            </span>
+          </label>
+        ))}
+        {!question.multi_select && (
+          <label class="ask-user-custom">
+            <span>Other</span>
+            <textarea
+              placeholder="Type your answer…"
+              value={custom[tab] || ''}
+              onInput={(event) => {
+                setCustom({ ...custom, [tab]: event.currentTarget.value });
+                setAnswers({ ...answers, [tab]: [] });
+              }}
+            />
+          </label>
+        )}
+      </fieldset>
+      {error && <div class="modal-error">{error}</div>}
+      <p class="ask-user-shortcut">
+        {submitShortcutLabel()} {last ? 'to continue' : 'for next question'}
+      </p>
+      <div class="modal-actions">
+        <button class="btn" disabled={sending} onClick={dismiss}>
+          {tab > 0 ? 'Back' : 'Dismiss'}
+        </button>
+        {tab === 0 && (
+          <button class="btn danger" disabled={sending} onClick={() => void submit(true)}>
+            {sending ? 'Cancelling…' : 'Cancel agent request'}
+          </button>
+        )}
+        <button class="btn primary" disabled={sending} onClick={proceed}>
+          {last ? (sending ? 'Sending…' : 'Continue') : 'Next'}
+        </button>
+      </div>
+    </Overlay>
+  );
+}
+
+function Approval({ interactionPrompt }: { interactionPrompt?: ApprovalPrompt }) {
+  const store = useStore();
+  const prompt = interactionPrompt || store.approval.value;
+  const options = prompt?.options || [];
+  const deny = options.find((option) => option.choice === 'deny')?.index;
+  const allowed = options.filter((option) => option.choice !== 'deny');
+  const pending = useRef(false);
+  const [choice, setChoice] = useState(
+    options.find((option) => option.choice !== 'deny')?.index ?? 0,
+  );
+  const [resume, setResume] = useState(false);
+  const [error, setError] = useState('');
+  const [sending, setSending] = useState(false);
+  if (!prompt) return null;
+  const decide = async (selected: number) => {
+    if (pending.current) return;
+    pending.current = true;
+    setSending(true);
+    setError('');
+    try {
+      await store.decideApproval(selected, resume, prompt, false);
+    } catch (value) {
+      setError(errorMessage(value));
+    } finally {
+      pending.current = false;
+      setSending(false);
+    }
+  };
+  return (
+    <Overlay
+      title={prompt.title || 'Access request'}
+      className="approval-modal"
+      dismissDisabled={sending}
+      close={false}
+    >
+      <form
+        class="approval-form"
+        aria-busy={sending}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (allowed.some((option) => option.index === choice)) void decide(choice);
+        }}
+        onKeyDown={(event) => {
+          if (event.isComposing || event.repeat || event.altKey || event.metaKey || event.ctrlKey)
+            return;
+          const target = event.target as HTMLElement;
+          if (target instanceof HTMLInputElement && target.type === 'checkbox') return;
+          const position = allowed.findIndex((option) => option.index === choice);
+          let next = /^[1-9]$/.test(event.key) ? Number(event.key) - 1 : -1;
+          if (target instanceof HTMLInputElement && target.type === 'radio') {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowRight')
+              next = (position + 1) % allowed.length;
+            if (event.key === 'ArrowUp' || event.key === 'ArrowLeft')
+              next = (position - 1 + allowed.length) % allowed.length;
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              if (!sending) void decide(choice);
+              return;
+            }
+          }
+          if (next < 0 || next >= allowed.length) return;
+          event.preventDefault();
+          if (sending) return;
+          setChoice(allowed[next].index);
+          event.currentTarget
+            .querySelectorAll<HTMLInputElement>('input[type="radio"]')
+            [next]?.focus();
+        }}
+      >
+        <div class="approval-content">
+          {prompt.intro && <div class="approval-intro">{prompt.intro}</div>}
+          {prompt.scope === 'shared_shell' && (
+            <div class="approval-intro">Shared interactive shell — target may be remote</div>
+          )}
+          {(prompt.path || prompt.body) && (
+            <section class="approval-request" aria-label="Request details" tabIndex={0}>
+              {prompt.path && <code class="approval-path">{prompt.path}</code>}
+              {prompt.body && <pre class="approval-body">{prompt.body}</pre>}
+            </section>
+          )}
+          <fieldset class="approval-options" disabled={sending}>
+            <legend>Approval scope</legend>
+            {allowed.map((option, index) => (
+              <label class="modal-choice approval-option" key={option.index}>
+                <input
+                  type="radio"
+                  name="approval"
+                  autoFocus={choice === option.index}
+                  checked={choice === option.index}
+                  onChange={() => setChoice(option.index)}
+                />
+                <span>
+                  <strong>{option.label || option.title || option.choice}</strong>
+                  {option.description && <small>{option.description}</small>}
+                  {prompt.scope === 'shared_shell' && option.choice !== 'once' && (
+                    <small>
+                      Remember only for this session’s shared shell; do not save as a project
+                      approval.
+                    </small>
+                  )}
+                </span>
+                {index < 9 && <kbd aria-hidden="true">{index + 1}</kbd>}
+              </label>
+            ))}
+          </fieldset>
+          {prompt.resumeAutoAvailable && (
+            <label>
+              <input
+                type="checkbox"
+                checked={resume}
+                disabled={sending}
+                onChange={(event) => setResume(event.currentTarget.checked)}
+              />{' '}
+              Resume Guardian auto-approval
+            </label>
+          )}
+          {prompt.note && <div class="approval-note">{prompt.note}</div>}
+          {error && (
+            <div class="modal-error" role="alert">
+              {error}
+            </div>
+          )}
+        </div>
+        <div class="approval-footer">
+          {allowed.length > 0 && (
+            <div class="approval-shortcuts">
+              {allowed.length === 1 ? '1' : `1–${Math.min(allowed.length, 9)}`} select · ↑ ↓
+              navigate · Enter confirm
+            </div>
+          )}
+          <div class="modal-actions">
+            <button
+              type="button"
+              class="btn"
+              disabled={sending || deny === undefined}
+              onClick={() => deny !== undefined && void decide(deny)}
+            >
+              {sending ? 'Submitting…' : 'Deny'}
+            </button>
+            <button
+              type="submit"
+              class="btn primary"
+              disabled={sending || !allowed.some((option) => option.index === choice)}
+            >
+              {sending ? 'Submitting…' : 'Approve'}
+            </button>
+          </div>
+        </div>
+      </form>
+    </Overlay>
+  );
+}
+
+export function Modals() {
+  const store = useStore();
+  const activeSessionId = store.activeSessionId.value;
+  const interaction = store.interactionOrder.value
+    .map((key) => store.interactions.value[key])
+    .find(
+      (entry) =>
+        entry?.sessionId === activeSessionId &&
+        ['waiting', 'submitting', 'failed'].includes(entry.state),
+    );
+  const activeApproval =
+    store.approval.value?.sessionId === activeSessionId ? store.approval.value : null;
+  const activeAskUser =
+    store.askUser.value?.sessionId === activeSessionId ? store.askUser.value : null;
+  const modal = interaction
+    ? interaction.kind === 'approval'
+      ? 'approval'
+      : 'ask-user'
+    : activeApproval
+      ? 'approval'
+      : activeAskUser
+        ? 'ask-user'
+        : store.modal.value;
+  switch (modal) {
+    case 'inspect':
+    case 'inspect-cache':
+      return <LazyInspectModal />;
+    case 'stats':
+      return <LazyStatsModal />;
+    case 'settings':
+      return <LazySettings />;
+    case 'rename':
+      return <LazyRename />;
+    case 'project':
+      return store.projectTarget.value ? <LazyProjectAssignment /> : <LazyProjectPicker />;
+    case 'ask-user':
+      return (
+        <AskUser
+          interactionPrompt={
+            interaction?.kind === 'ask-user'
+              ? (interaction.prompt as AskUserPrompt)
+              : activeAskUser || undefined
+          }
+        />
+      );
+    case 'approval':
+      return (
+        <Approval
+          key={`${activeApproval?.sessionId}:${activeApproval?.id}:${interaction?.requestId}`}
+          interactionPrompt={
+            interaction?.kind === 'approval'
+              ? (interaction.prompt as ApprovalPrompt)
+              : activeApproval || undefined
+          }
+        />
+      );
+    case 'approvals':
+      return store.config.approvals === false ? null : <LazyApprovalsModal />;
+    case 'mcp':
+      return <LazyMCP />;
+    case 'goal':
+      return <LazyGoalModal />;
+    case 'widgets':
+      return <LazyWidgets />;
+    case 'skills':
+      return <LazySkills />;
+    case 'agents':
+      return <LazyAgents />;
+    case 'commit':
+      return <LazyCommitModal />;
+    case 'share':
+      return <LazyShareModal />;
+    case 'side':
+      return <LazySideQuestion />;
+    case 'branch':
+      return <LazyBranchTree />;
+    case 'branch-context':
+      return <LazyBranchContext />;
+    case 'worktrees':
+      return <LazyWorktrees />;
+    case 'file-preview':
+      return <LazyFilePreviewModal />;
+    default:
+      return null;
+  }
+}

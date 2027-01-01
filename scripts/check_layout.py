@@ -18,7 +18,13 @@ NOT_AREAS = {'support', 'parity', 'oracle', 'testdata'}
 EXAMPLES = {'tests/check.py', 'scripts/memory_recall.py', 'scripts/memory_inspect.py'}
 # Port-milestone codes such as a09, b8q, n03 and j52 say nothing about behavior.
 MILESTONE = re.compile(r'(?:^|_)(?:[abn]\d{1,2}[a-z]?|[jst]52)(?:_|$)')
+# Gitignored build artifacts under src/ whose presence varies with local builds.
+IGNORED_SRC_DIRS = (SRC / 'internal/serveui/static/dist',)
 problems = []
+
+
+def is_ignored_src(path):
+    return any(path == d or d in path.parents for d in IGNORED_SRC_DIRS)
 
 
 def report(path, text):
@@ -27,7 +33,7 @@ def report(path, text):
 
 def files(top, *suffixes):
     return sorted(p for p in top.rglob('*') if p.is_file() and p.suffix in suffixes
-                  and '__pycache__' not in p.parts)
+                  and '__pycache__' not in p.parts and not is_ignored_src(p))
 
 
 def namespace_of(path):
@@ -80,7 +86,8 @@ def check_package_map():
     page = ROOT / 'PACKAGES.md'
     listed = re.findall(r'^\| `((?:cmd|internal)[^`]*)` \|', page.read_text(), re.M)
     actual = {p.parent.relative_to(SRC).as_posix() for top in ('cmd', 'internal')
-              for p in (SRC / top).rglob('*') if p.is_file() and not p.name.startswith('.')}
+              for p in (SRC / top).rglob('*')
+              if p.is_file() and not p.name.startswith('.') and not is_ignored_src(p)}
     for name in sorted(actual - set(listed)):
         report(page, f'add a row for {name}')
     for name in sorted(set(listed) - actual):
