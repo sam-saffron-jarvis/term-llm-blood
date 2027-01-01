@@ -70,11 +70,11 @@ Nonempty `allowed_models` lists are exact and case-sensitive. Authorize both the
 
 ### How OpenCode Go resolves models
 
-- Canonical pinned selectors use the reviewed rules in `src/oc_rules.blood`. A compatible endpoint must speak the pinned protocol. New versions and unsupported effort variants in reserved model families are not automatically pinned.
+- Canonical pinned selectors use the reviewed rules in `src/internal/llm/providers/responsesproviders/opencodego/rules.blood`. A compatible endpoint must speak the pinned protocol. New versions and unsupported effort variants in reserved model families are not automatically pinned.
 - On eligible direct custom bases, the catalog-resolved adapter reads the bound `/models` as availability only. A literal match wins over effort-suffix parsing. With a valid catalog response, an unlisted eligible ID can still proceed under local policy. The `muse-spark-` and `gemini-` prefixes choose Responses and Gemini respectively; ordinary IDs use Chat Completions. Named direct profiles use this resolver rather than the canonical pin table.
 - Catalog-resolved delegation reads scoped `<mount>/models` for availability and separate OpenCode public metadata for protocol, effort and limits. The public request carries no bearer, user prompt, or tool results; the metadata cannot authorize a model or redirect inference. A literal scoped ID wins; an effort variant requires an available base and advertised effort. A failed lookup is terminal, not permission to guess a protocol. Live listing on a named delegate also reads scoped availability. Optional public metadata adds effort and deprecation hints, and the list may display eligible configured choices. Neither hints nor configured choices establish availability or prime inference.
 
-To refresh the checked-in pin rules deliberately, use `python3 update-oc-rules.py /path/to/api.json` with a reviewed local catalog, then inspect and test the change. This is not part of a normal build or model lookup.
+To refresh the checked-in pin rules deliberately, use `python3 scripts/generate/opencode_rules.py /path/to/api.json` with a reviewed local catalog, then inspect and test the change. This is not part of a normal build or model lookup.
 
 ## What runs at the SDK boundary
 

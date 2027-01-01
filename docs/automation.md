@@ -170,7 +170,7 @@ curl -fsS http://127.0.0.1:9090/v1/chat/completions \
 
 This route uses the YAML startup configuration and does not fall back when the route is unsupported. It has no tools, attachments, credential forwarding, proxies, or remote inference. It allows 64 messages, 128 KiB decoded message text, and a 256 KiB reply, with a ten-second upstream deadline. Plain `serve web` also exposes these endpoints under its mount, but its displayed catalog describes Web Responses and can differ from the headless startup selection.
 
-For experimental **voice-only WebRTC**, use bearer-authenticated plain `serve web` (not combined with `jobs`) and open `/ui/live` or `/live` under your custom mount. Use a supported text provider and a private `live` section with `enabled: true`, `provider: openai`, and `openai` settings such as `model: gpt-realtime`, `voice: marin`, and a server-side literal `api_key`. The optional base URL must use HTTPS or explicit loopback HTTP for testing. Enter the **Web token**, not the provider key, in the browser. Starting a call can send microphone audio and incur provider charges. Captions stay on the page; there is no recording store, history binding, tools, reconnect, or WebSocket control. Closing the peer and dropping the local slot are not provider shutdown acknowledgement. The supported JSON and multipart signaling paths have been exercised with synthetic peers, not cloud services. See `tests/demo_a24_voice.py` for the loopback browser demo (Python Playwright, Chromium, espeak-ng, and ffmpeg). The embedded voice page is built by `python3 pack-live.py` after editing its sources; ordinary builds use the checked-in asset.
+For experimental **voice-only WebRTC**, use bearer-authenticated plain `serve web` (not combined with `jobs`) and open `/ui/live` or `/live` under your custom mount. Use a supported text provider and a private `live` section with `enabled: true`, `provider: openai`, and `openai` settings such as `model: gpt-realtime`, `voice: marin`, and a server-side literal `api_key`. The optional base URL must use HTTPS or explicit loopback HTTP for testing. Enter the **Web token**, not the provider key, in the browser. Starting a call can send microphone audio and incur provider charges. Captions stay on the page; there is no recording store, history binding, tools, reconnect, or WebSocket control. Closing the peer and dropping the local slot are not provider shutdown acknowledgement. The supported JSON and multipart signaling paths have been exercised with synthetic peers, not cloud services. See `tests/parity/voice_demo.py` for the loopback browser demo (Python Playwright, Chromium, espeak-ng, and ffmpeg). The embedded voice page is built by `python3 scripts/generate/voice_page.py` after editing its sources; ordinary builds use the checked-in asset.
 
 ## Run a static credential proxy
 
@@ -213,10 +213,10 @@ From the project root, run executable tests with the **absolute** candidate path
 
 ```sh
 BIN="$PWD/term-llm"
-python3 -B tests/test_a49_journey.py "$BIN"
-python3 -B tests/test_a50_journey.py "$BIN"
-python3 -B tests/test_b7a_journey.py "$BIN"
-python3 -B tests/test_a31_native.py "$BIN"
+python3 -B tests/serve/test_completions_journey.py "$BIN"
+python3 -B tests/serve/test_replay_journey.py "$BIN"
+python3 -B tests/jobs/test_named_agent_journey.py "$BIN"
+python3 -B tests/proxy/test_default_native.py "$BIN"
 ```
 
-The browser tests for read approvals, attachments, foreground delegation, and detached notices additionally need Python Playwright and system Chromium. They use the embedded frontend and disposable profiles and stores. From the project root, pass the same absolute executable to `tests/test_b6a_browser.py`, `tests/test_b6b_browser.py`, `tests/test_b6c_browser.py`, or `tests/test_b7b_browser.py`. Do not point these tests at a live home, profile, or model.
+The browser tests for read approvals, attachments, foreground delegation, and detached notices additionally need Python Playwright and system Chromium. They use the embedded frontend and disposable profiles and stores. From the project root, pass the same absolute executable to `tests/serve/test_web_agent_browser.py`, `tests/serve/test_web_uploads_browser.py`, `tests/serve/test_web_delegation_browser.py`, or `tests/jobs/test_queue_agent_browser.py`. Do not point these tests at a live home, profile, or model.

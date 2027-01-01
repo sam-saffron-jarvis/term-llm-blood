@@ -1,0 +1,48 @@
+#pragma once
+#include "internal/app/serve/jobs/jobs.h"
+int db_exec(sqlite3 *, const char *);
+int db_table(sqlite3 *, const char *);
+int db_fresh(sqlite3 *, const char *);
+int db_current(sqlite3 *, const char *);
+int db_num(sqlite3 *, const char *);
+int db_integrity(sqlite3 *);
+int db_register_timestamp(sqlite3 *);
+int db_job_version(sqlite3 *);
+int db_legacy_jobs(sqlite3 *);
+int db_private_jobs(sqlite3 *);
+int db_job_indexes(sqlite3 *);
+int db_job_marker(sqlite3 *);
+int db_put_job(sqlite3 *, json_t *, time_t);
+int db_put_run(sqlite3 *, json_t *);
+int db_jobs_view(sqlite3 *);
+int db_runs_view(sqlite3 *);
+int db_events_view(sqlite3 *);
+int db_scheduler(sqlite3 *);
+int db_pair(sqlite3 *, const char *, int, const char *, const char *, const char *, const char *,
+             const char *);
+int db_web_save(sqlite3 *, json_t *);
+int db_web_old(sqlite3 *);
+json_t *db_web_read(sqlite3 *, const char *);
+json_t *db_web_list(sqlite3 *);
+int db_session_rows(sqlite3 *);
+int db_session_rows_selected(sqlite3 *, sqlite3_int64 number);
+int db_projection(sqlite3 *);
+/* Requires validated Go schema and registered db_timestamp. Zero may mean no pairs. */
+int db_projection_selected(sqlite3 *, sqlite3_int64 number);
+int db_flush(sqlite3 *, const char *);
+int db_web_open(sqlite3 *);
+int db_proxy_old(sqlite3 *, int64_t);
+int db_grant_insert(sqlite3 *, const char *, json_t *);
+json_t *db_caller_lookup(sqlite3 *, const char *);
+json_t *db_callers(sqlite3 *);
+int db_proxy(sqlite3 *, json_t *, const char *, int64_t *);
+int db_copy(const char *, const char *, const char *);
+int db_job_schema(sqlite3 *);
+int db_shape(sqlite3 *, const char *);
+int db_current_routes(sqlite3 *,json_t *);
+/* Disable extension loading, or confirm that SQLite was built without it. */
+static inline int db_extensions_off(sqlite3 *db) {
+    int enabled = 1;
+    return sqlite3_compileoption_used("OMIT_LOAD_EXTENSION") ||
+           (sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, &enabled) == SQLITE_OK && !enabled);
+}

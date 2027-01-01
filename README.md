@@ -19,10 +19,12 @@ guide uses `term-llm`, substitute the absolute path to this binary. See
 | Resume a chat, recover an interrupted turn, or migrate a database copy | [Session history](docs/storage.md), [interruption recovery](docs/agents.md#resume-a-working-conversation-safely) |
 | Build, test, or contribute a change | [Contributing](CONTRIBUTING.md) |
 
-The Blood CLI and its C host bindings are in `src/`; start at
-[`src/entry.blood`](src/entry.blood). `provider-sdk/` contains the optional Go
-adapter. `tests/` contains executable-level checks, and `compat22/` contains
-historical database fixtures and a test oracle, not a runtime dependency.
+The source tree follows the Go original: `src/cmd/` is the command line and
+`src/internal/` holds the packages, starting from
+[`src/cmd/root.blood`](src/cmd/root.blood). [PACKAGES.md](PACKAGES.md) maps every
+directory to its Go counterpart. `tests/` contains executable-level checks,
+`scripts/` the build and generators, and `provider-sdk/` the optional Go adapter.
+Coding agents should read [AGENTS.md](AGENTS.md).
 
 MIT. See [LICENSE](LICENSE), [third-party notices](licenses/), and the licenses
 accompanying vendored source.

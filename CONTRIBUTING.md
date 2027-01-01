@@ -11,7 +11,7 @@ for SQLite features. Keep the lockfile intact.
 ```sh
 export BLOOD=/absolute/path/to/blood
 (cd src && "$BLOOD" pkg fetch && "$BLOOD" pkg fetch --frozen)
-./build.sh
+./scripts/build.sh
 ./term-llm --help
 ```
 
@@ -35,9 +35,9 @@ and the test-only migration oracle build against that revision. With a local
 checkout of it and Go modules already cached:
 
 ```sh
-./build-provider-sdk.sh "$GO_CHECKOUT"
+./scripts/build-provider-sdk.sh "$GO_CHECKOUT"
 # Optional test oracle; keep it out of the runtime directory.
-python3 compat22/build.py "$GO_CHECKOUT" /absolute/path/to/private-test-bin/term-llm-db-migrate
+python3 tests/oracle/build.py "$GO_CHECKOUT" /absolute/path/to/private-test-bin/term-llm-db-migrate
 ```
 
 The SDK is not required to build the CLI. See [Providers and transports](docs/providers.md)
@@ -46,9 +46,9 @@ comparison is v0.9.170 (`e031c6b7`), **not** the source pin above.
 
 The embedded profiles and browser UI come from the source pin. Normal builds
 use the checked-in assets. To refresh them, run
-`python3 embed-agents.py "$GO_CHECKOUT"` (requires PyYAML) or `python3 embed-web.py "$GO_CHECKOUT"`
+`python3 scripts/generate/builtin_agents.py "$GO_CHECKOUT"` (requires PyYAML) or `python3 scripts/generate/web_assets.py "$GO_CHECKOUT"`
 (after building the upstream frontend), then review the output and notices.
-`python3 embed-prelude.py` updates the embedded wrapper from `src/code_prelude.js`.
+`python3 scripts/generate/codemode_prelude.py` updates the embedded wrapper from `src/internal/codemode/prelude.js`.
 
 ## Make and verify changes
 
@@ -62,23 +62,21 @@ use the checked-in assets. To refresh them, run
 - Prefer a focused black-box check with disposable `HOME`, XDG directories,
   config, and state; use synthetic loopback peers, never live accounts or
   services. Browser fixtures need a short private temporary path. Each new
-  `tests/test_*.py` takes the absolute CLI path as its first argument, cleans up
+  `tests/<area>/test_*.py` takes the absolute CLI path as its first argument, cleans up
   after itself, and finishes in under 90 seconds.
 
 ```sh
-python3 -B tests/test_help.py "$PWD/term-llm"
-python3 -B tests/test_config.py "$PWD/term-llm"
-./verify.sh
+python3 -B scripts/test.py tests/config       # one area, file, or -k TEXT
+python3 -B scripts/check_layout.py            # file placement and paths
+./scripts/verify.sh                           # both, for everything
 # Add Go comparisons with a separately built reference binary:
-GO_TERM_LLM=/absolute/path/to/go-term-llm ./verify.sh
+GO_TERM_LLM=/absolute/path/to/go-term-llm ./scripts/verify.sh
 ```
 
 Use Python 3.11+ for executable tests. The full `verify.sh` run requires the
 provider sibling for SDK regressions and additional local prerequisites such
 as a PTY and browser. Python is not needed for basic inference, but some
-[agent tools](docs/agents.md) require it. `check-baseline.sh` is an optional
-historical comparison requiring a separately retained baseline bundle; it is
-not part of the standalone build.
+[agent tools](docs/agents.md) require it.
 
 ## Prove a path works without the SDK
 
