@@ -10,6 +10,8 @@ extern int b8h_grok_headers(const json_t *, struct curl_slist **);
 extern int b8h_grok_config(json_t *, json_t *, const char *);
 extern int b8i_copilot_config(json_t *, json_t *, const char *);
 static int b8i_headers(const json_t *);
+static int b8t_openai_launch(const uint8_t *, size_t);
+static uint64_t b8t_openai_submit(const uint8_t *, size_t, const uint8_t *, size_t);
 static int d33_http_request(int phase, const char *url, const char *wire, const json_t *request) {
     if (!b8o_delegated_provider()) return 0;
     const int grok_stream = phase == D33_STREAM && b8o_selected_is("grok");
@@ -91,6 +93,8 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     if (ml && !strcmp(pv.name,"chatgpt")) return 3;
     const int copilot = ml && b8o_selected_is("copilot");
     const int grok = ml && b8o_selected_is("grok");
+    const int openai_alias = ml && b8o_selected_is("openai");
+    if (openai_alias && !b8t_openai_launch(model,ml)) return 3;
     if (ml && ((!copilot && !strcmp(pv.spec->name,"copilot")) ||
               (!grok && !strcmp(pv.spec->name,"grok")))) return 3;
     if (copilot && (reviewing || pv.rebind ||
@@ -108,11 +112,14 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     }
     if (ml && (!strcmp(pv.name,"vllm") || !strcmp(pv.spec->name,"openai_compatible")) && *field(pv.entry,"reasoning_effort")) return 3;
     if (ml && !strcmp(pv.name,"venice") && memchr(model,':',ml)) return 3;
-    if (copilot && pv.copilot.attempted) return 0;
+    if ((copilot || openai_alias) && pv.copilot.attempted) return 0;
     int mode = pv_d33_mode(pv.root,pv.name);
     if (!mode) return 3;
     if (mode!=1 || ml>=sizeof pv.delegated.model || (ml && memchr(model,0,ml))) return 0;
-    return d33_discover(model,ml,ms,copilot);
+    // Once the named Responses path passes preflight it never returns an
+    // unhandled result from discovery, even on a local transport failure.
+    uint64_t state=d33_discover(model,ml,ms,copilot || openai_alias);
+    return openai_alias && state!=2 ? 0 : state;
 }
 uint64_t term_d33_name(uint8_t *out,size_t cap) {
     size_t n=strlen(pv.name);
@@ -144,6 +151,13 @@ uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,siz
     if (tl >= sizeof settings || (tl && (strcmp(pv.name,"gemini") || !len || memchr(thinking,0,tl)))) return 0;
     if (tl) memcpy(settings,thinking,tl);
     settings[tl]=0;
+    if (b8o_selected_is("openai")) {
+        if (len) {
+            if (tl || sl!=sizeof("/responses")-1 || memcmp(suffix,"/responses",sl)) return 0;
+            return b8t_openai_submit(mount,n,body,len);
+        }
+        if (sl!=sizeof("/models")-1 || memcmp(suffix,"/models",sl)) return 0;
+    }
     if (pv.copilot.stage || pv.delegated.phase!=D33_READY || !b8o_delegated_provider() || pv.running || !n || n>512 || mount[0]!='/' ||
         mount[n-1]=='/' || memchr(mount,0,n) || !sl || sl>4096 || suffix[0]!='/' ||
         memchr(suffix,0,sl) || len>GPT_LIMIT || (!!len != !!*pv.delegated.model)) return 0;

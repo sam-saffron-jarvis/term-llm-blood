@@ -10,6 +10,7 @@ enum {
 };
 
 static const char generic_type[] = "openai_compatible";
+extern int pv_d33_mode(json_t *, const char *);
 
 static const char *index_string(json_t *value, size_t max)
 {
@@ -134,8 +135,8 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
         if (model && named_direct && json_array_size(json_object_get(block, "allowed_models")))
             model = "";
     }
-    // OpenCode Go requires a model. Its built-in YAML default belongs only
-    // to the canonical key; a named profile may still select one explicitly.
+    // Scoped aliases require a model from their exact YAML block or an
+    // explicit selector. The canonical registry default belongs to its key.
     if (!model && (named_scoped || (named_direct && !strcmp(spec->name, "opencode-go")))) model = "";
     if (!model) model = spec->model ? spec->model : "";
 
@@ -151,7 +152,9 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
     json_decref(models);
     json_decref(allowed);
     if (!entry) return -1;
-    if (named_direct && json_object_set_new(entry, "b8k_direct_family", json_string(named_direct->name))) {
+    if ((named_direct && json_object_set_new(entry, "b8k_direct_family", json_string(named_direct->name))) ||
+        (named_scoped && !strcmp(spec->name, "openai") &&
+         json_object_set_new(entry, "b8t_scoped_openai", json_true()))) {
         json_decref(entry);
         return -1;
     }
@@ -187,6 +190,8 @@ json_t *pv_index(json_t *root)
         if (!spec) continue;
         const PvSpec *direct = b8k_named_spec(root, name);
         bool scoped = b8l_named_spec(root, name) == spec;
+        if (!strcmp(spec->name, "openai") && b8o_scoped_kind(root, name) &&
+            pv_d33_mode(root, name) == 1 && pv_uses_sdk(root, name) == 1) scoped = true;
         if (index_add(index, name, block, spec, direct, scoped)) goto fail;
         ++custom;
     }

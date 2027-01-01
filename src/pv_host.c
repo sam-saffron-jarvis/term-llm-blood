@@ -59,8 +59,8 @@ static struct ProviderState {
         char grok_model[257], grok_effort[16];
         uint64_t grok_limit;
     } delegated, grok_replay, copilot_replay;
-    // Shared scoped binding for Copilot and Bedrock. A Bedrock
-    // turn skips the Copilot catalog and never installs Copilot headers.
+    // Shared scoped binding for Copilot, Bedrock and named OpenAI. Only
+    // Copilot uses its catalog and protocol-specific request headers.
     struct {
         char launch[257], mount[513], id[257], effort[128], session[33];
         char invoke[832]; // Blood-encoded Bedrock Messages operation, pinned per turn
@@ -93,6 +93,7 @@ uint64_t term_b8o_profile(void) {
     if (!strcmp(kind, "grok")) return 2;
     if (!strcmp(kind, "copilot")) return 3;
     if (!strcmp(kind, "bedrock")) return 4;
+    if (!strcmp(kind, "openai")) return 5;
     return 0;
 }
 
@@ -403,7 +404,9 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     const int oc_launch = foreground && !strcmp(next.spec->name,"opencode-go");
     const int scoped_oc = oc_launch && b8l_named_spec(next.root,name)==next.spec;
     const int named_oc = scoped_oc || (oc_launch && b8k_named_spec(next.root,name)==next.spec);
-    if(named_oc && (pv.oc.active || pv.delegated.phase || pv.acy_live))error="provider route is busy";
+    const int named_openai = foreground && next.sdk && !strcmp(next.spec->name,"openai") &&
+        b8o_scoped_kind(next.root,name) && pv_d33_mode(next.root,name)==1;
+    if((named_oc || named_openai) && (pv.oc.active || pv.delegated.phase || pv.acy_live))error="provider route is busy";
     if(!error && mode){
         // Retire only foreground-owned state; the YAML objects and the
         // independent image/Guardian bindings survive the commit.
@@ -429,7 +432,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
         explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
         if(!mode && scoped_kind && ml<sizeof pv.copilot.launch &&
             ((!strcmp(scoped_kind,"copilot") && (foreground || !strcmp(name,"copilot"))) ||
-             (!strcmp(scoped_kind,"bedrock") && foreground)))
+             (!strcmp(scoped_kind,"bedrock") && foreground) || named_openai))
             memcpy(pv.copilot.launch,id,ml+1);
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
         if(!mode && (named_oc || (!strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go"))) &&
@@ -439,7 +442,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     json_decref(restored);
     // Signal the actual bound wire, not merely the requested provider name.
     // Web normalizes Zen aliases only for this direct wire.
-    return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":scoped_oc?"S":named_oc?"O":"ok"));
+    return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":scoped_oc?"S":named_oc?"O":named_openai?"R":"ok"));
 }
 #define B8D_CATALOG_LIMIT (4u * 1024u * 1024u)
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };

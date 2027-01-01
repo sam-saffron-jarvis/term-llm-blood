@@ -44,11 +44,11 @@ uint64_t term_b8i_copilot_catalog(const uint8_t *mount, size_t n) {
     return 0;
 }
 
-static uint64_t b8i_scoped_submit(const uint8_t *id, size_t n, uint64_t responses,
-                                  const uint8_t *body, size_t len, const uint8_t *effort,
-                                  size_t el, uint64_t output_limit) {
+static uint64_t b8i_scoped_request(const uint8_t *id, size_t n, uint64_t responses,
+                                   json_t *request, const uint8_t *effort,
+                                   size_t el, uint64_t output_limit) {
     if (pv.copilot.stage!=B8I_READY || pv.delegated.phase!=D33_READY || !b8o_delegated_provider() || pv.running ||
-        !n || n>=sizeof pv.copilot.id || memchr(id,0,n) || responses>1 || !len || len>GPT_LIMIT ||
+        !n || n>=sizeof pv.copilot.id || memchr(id,0,n) || responses>1 || !request ||
         el>=sizeof pv.copilot.effort || (el && memchr(effort,0,el)) || output_limit>INT64_MAX) return 0;
     char model[sizeof pv.copilot.id], url[2700];
     memcpy(model,id,n);model[n]=0;
@@ -62,18 +62,21 @@ static uint64_t b8i_scoped_submit(const uint8_t *id, size_t n, uint64_t response
         el!=strlen(pv.copilot.effort) || (el && memcmp(effort,pv.copilot.effort,el)) ||
         output_limit!=pv.copilot.output_limit)) return 0;
 
-    json_t *request=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
     char *wire=NULL;
     int ok=0;
     if (strcmp(field(request,"model"),model) || !json_is_true(json_object_get(request,"stream")) ||
         !json_is_array(json_object_get(request,responses ? "input" : "messages"))) goto done;
     if (responses) {
-        // Keep normal persistent session identifiers and private response
-        // items entirely out of the Blood/shared history envelope.
-        const char *session=b8i_session();
-        if (bedrock && !json_is_false(json_object_get(request,"store"))) goto done;
-        if (!session || json_object_get(request,"previous_response_id") || b8h_attach_items(request) ||
-            json_object_set_new(request,"prompt_cache_key",json_string(session))) goto done;
+        // Keep private response items out of Blood and shared history.
+        // Copilot/Bedrock retain their existing synthetic cache key; named
+        // OpenAI uses the stateless envelope from the Responses codec.
+        const int openai_alias=b8o_selected_is("openai");
+        if ((bedrock || openai_alias) && !json_is_false(json_object_get(request,"store"))) goto done;
+        if (json_object_get(request,"previous_response_id") || b8h_attach_items(request)) goto done;
+        if (!openai_alias) {
+            const char *session=b8i_session();
+            if (!session || json_object_set_new(request,"prompt_cache_key",json_string(session))) goto done;
+        }
     }
     wire=json_dumps(request,JSON_COMPACT);
     if (!wire || strlen(wire)>GPT_LIMIT) goto done;
@@ -85,9 +88,18 @@ static uint64_t b8i_scoped_submit(const uint8_t *id, size_t n, uint64_t response
     pv.copilot.stage=B8I_POST;
     ok=d33_http_request(D33_STREAM,url,wire,request);
 done:
-    json_decref(request);
     free(wire);
     if (!ok) pv_cancel();
+    return ok;
+}
+
+static uint64_t b8i_scoped_submit(const uint8_t *id, size_t n, uint64_t responses,
+                                  const uint8_t *body, size_t len, const uint8_t *effort,
+                                  size_t el, uint64_t output_limit) {
+    if (!len || len>GPT_LIMIT) return 0;
+    json_t *request=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
+    uint64_t ok=b8i_scoped_request(id,n,responses,request,effort,el,output_limit);
+    json_decref(request);
     return ok;
 }
 
@@ -101,7 +113,8 @@ uint64_t term_b8i_copilot_submit(const uint8_t *id, size_t n, uint64_t responses
 // 1: no admitted scoped turn to continue. 0: cannot continue safely. A
 // longer result exposes only route metadata, never mount, bearer or session.
 uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap) {
-    if (followup>1 || (!b8o_selected_is("copilot") && !b8o_selected_is("bedrock")) || pv.running || pv.delegated.phase || pv.oc.active || !ms || ms>86400000) return 0;
+    const int openai_alias=b8o_selected_is("openai");
+    if (followup>1 || (!b8o_selected_is("copilot") && !b8o_selected_is("bedrock") && !openai_alias) || pv.running || pv.delegated.phase || pv.oc.active || !ms || ms>86400000) return 0;
     if (!followup) {
         if (pv.copilot.attempted) b8h_drop_items();
         b8i_forget_turn();
@@ -111,6 +124,7 @@ uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap
     if (!pv.copilot.attempted) return 1;
     uint64_t now=oc_ms();
     if (!pv.copilot_replay.phase || !now || reviewing || pv.rebind || !pv.sdk ||
+        (openai_alias && now>=pv.copilot_replay.deadline) ||
         strcmp(pv.name,pv.copilot_replay.provider) || strcmp(pv.copilot.launch,pv.copilot_replay.model) ||
         !pv_allowed(pv.entry,pv.copilot.launch) || !pv_allowed(pv.entry,pv.copilot.id)) return 0;
     json_t *choice=json_pack("{s:s,s:s,s:b,s:s,s:I}","selected",pv.copilot.launch,"id",pv.copilot.id,
@@ -120,9 +134,11 @@ uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap
     if (n<2 || n>cap) return 0;
     pv.delegated=pv.copilot_replay;
     explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
-    pv.delegated.deadline=now+ms;
+    if (!openai_alias || now+ms<pv.delegated.deadline) pv.delegated.deadline=now+ms;
     pv.delegated.phase=D33_READY;
     pv.copilot.stage=B8I_READY;
     pv.sdk=0;
     return n;
 }
+
+#include "b8t_openai_transport.inc"

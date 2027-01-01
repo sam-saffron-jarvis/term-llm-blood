@@ -684,22 +684,77 @@ const PvSpec *b8k_named_spec(json_t *root, const char *name) {
     return spec && pv_uses_sdk(root, name) == 1 ? spec : NULL;
 }
 
+// Keep OpenAI opt-in narrower than the legacy scoped codecs. In particular,
+// a proxy integration ID is not a new inference alias, even where it has no
+// entry in the inference registry (proxyprofile.All and ReservedAlias in Go).
+static int b8t_openai_alias(const char *name) {
+    static const char *const reserved[] = {
+        "chatgpt-backend", "chatgpt-openai", "gemini-live", "openai-compatible",
+        "cursor-bin-agent", "cursor-bin-repo", "elevenlabs", "flux", "jina",
+        "jina-reader", "voyage", "openai-embeddings", "typesafe", "openai-decisions",
+        "cloudflare", "cloudflare-clef", "mistral", "exa", "exa-mcp", "brave",
+        "tavily", "perplexity", "parallel", "youcom", "keenable", "sofya", NULL
+    };
+    size_t n = strlen(name);
+    if (strpbrk(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") || scalar_type_ambiguous(name) ||
+        (n >= 4 && !strcmp(name + n - 4, "-bin"))) return 0;
+    for (size_t i = 0; reserved[i]; ++i)
+        if (!strcmp(name, reserved[i])) return 0;
+    return 1;
+}
+
 /* Only the exact configured name contributes type provenance. Discovery can
- * confirm it, but must not promote an untyped alias to a subscription codec. */
+ * confirm it, but must not promote an untyped alias to a scoped codec. */
 const char *b8o_scoped_kind(json_t *root, const char *name) {
     // Go reserves debug for an internal provider and rejects gemini-cli.
     if (!identifier(name, 64, "-_") || opencode_part(name) ||
         !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
     json_t *entry = pv_entry(root, name);
     const PvSpec *spec = entry_spec(entry, name);
-    if (!spec || (strcmp(spec->name, "grok") && strcmp(spec->name, "copilot") &&
-                  strcmp(spec->name, "bedrock"))) return NULL;
-    if (!strcmp(name, spec->name)) return spec->name;
     const char *explicit_type = field(entry, "type");
+    if (!spec) return NULL;
+    if (!strcmp(spec->name, "openai")) {
+        // Don't change canonical OpenAI startup, catalog or live rebind.
+        return !pv_spec(name) && explicit_type && !strcmp(explicit_type, "openai") &&
+               b8t_openai_alias(name) ? spec->name : NULL;
+    }
+    if (strcmp(spec->name, "grok") && strcmp(spec->name, "copilot") &&
+        strcmp(spec->name, "bedrock")) return NULL;
+    if (!strcmp(name, spec->name)) return spec->name;
     return !pv_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) ? spec->name : NULL;
 }
 
 static int b8n_scoped_proxy_config(json_t *root);
+
+// Only features implemented by the existing native Responses HTTP path.
+// No selector means catalog: it needs no launch model. For inference the
+// caller also checks foreground state, the exact alias and the launch model.
+int b8t_openai_config(json_t *root, json_t *entry, const char *model) {
+    static const char *const keys[] = {
+        "type", "enabled", "model", "allowed_models", "models", "fast_model",
+        "base_url", "api_key", "credentials", "headers", "use_websocket",
+        "use_previous_response_id", "request_encrypted_reasoning", NULL
+    };
+    if (!keys_are(entry, keys) || header_policy(entry) || !scalar_models(entry) ||
+        ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0) ||
+        !b8n_scoped_proxy_config(root)) return 0;
+    const char *fast = field(entry, "fast_model");
+    const char *configured = field(entry, "model");
+    if (!fast || (*fast && !pv_valid_model(fast)) || !configured ||
+        (*configured && (!pv_valid_model(configured) || scalar_type_ambiguous(configured)))) return 0;
+    json_t *websocket = json_object_get(entry, "use_websocket");
+    json_t *previous = json_object_get(entry, "use_previous_response_id");
+    json_t *encrypted = json_object_get(entry, "request_encrypted_reasoning");
+    if ((websocket && !json_is_false(websocket)) || (previous && !json_is_false(previous)) ||
+        (encrypted && !json_is_boolean(encrypted))) return 0;
+    json_t *item;
+    size_t i;
+    json_array_foreach(json_object_get(entry, "allowed_models"), i, item) {
+        const char *id = text(item);
+        if (!id || scalar_type_ambiguous(id)) return 0;
+    }
+    return !model || (strcmp(model, "fast") && pv_allowed(entry, model));
+}
 
 /* Classify only the already-validated choose() snapshot. proxy_route() also
  * returns SDK for unrelated selectors that Go must resolve; that does not
@@ -736,9 +791,11 @@ static int scoped_mode(json_t *root, const char *name) {
         (scoped_kind && has(direct, scoped_kind))) return 0;
     if ((list && scalar_type_ambiguous(name)) ||
         !strncasecmp(skip_space(url), "srv://", 6)) return 0;
-    // Named catalogs use the same caller-token and tag admission as named
-    // inference. Do not tighten the older canonical catalog behavior.
-    if (scoped_kind && strcmp(name, scoped_kind) && !b8n_scoped_proxy_config(root)) return 0;
+    // Named catalogs use the same configuration admission as named inference.
+    // Do not tighten the older canonical catalog behavior.
+    if (scoped_kind && !strcmp(scoped_kind, "openai")) {
+        if (!img_valid_root(url) || !b8t_openai_config(root, entry, NULL)) return 0;
+    } else if (scoped_kind && strcmp(name, scoped_kind) && !b8n_scoped_proxy_config(root)) return 0;
 
     int ref = ref_kind(token, 1);
     if (ref < 0 || !token_ok(token, 0)) return -1;

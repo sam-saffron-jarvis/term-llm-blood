@@ -1,0 +1,54 @@
+namespace harness
+
+// One explicit named OpenAI profile has no companion mount. Refuse ambiguous
+// route fields even when two decoders would disagree only about key casing.
+// The shared d33 selector checks family, prefix safety/overlap and model rules;
+// d34 checks the configured type. WebSocket capability does not request it.
+priv fn b8t_openai_discovery(doc: str, name: str) -> bool fails { std.json.Bad, D33PolicyInvalid } {
+    let providers = d33_policy_required(std.json.Cursor.new(doc),"providers")?
+    while (providers.next_elem()?) is .Some(provider) {
+        if d33_policy_required(provider,"id")?.as_str()? != name { continue }
+        let routes = d33_policy_required(provider,"routes")?
+        let .Some(route) = routes.next_elem()? else { return false }
+        if routes.next_elem()?.is_some() || d33_policy_required(route,"profile")?.as_str()? != "openai" { return false }
+        let _ = d33_policy_required(route,"name")?
+        let _ = d33_policy_required(route,"local_prefix")?
+        let _ = d33_policy_field(route,"websocket")?
+        let .Some(config) = d33_policy_field(provider,"config")? else { return true }
+        // Don't silently discard discovered request settings or mappings.
+        // The local launch model (configured or explicit) beats a default hint.
+        while (config.next_field()?) is .Some(field) {
+            match field.key_str()? {
+                "type" | "allowed_models" => {},
+                "model" => {
+                    if field.value.kind()? == .Null { continue }
+                    let id = field.value.as_str()?
+                    if !id.is_empty() && !pv_selector_valid_model(id) { return false }
+                },
+                "use_websocket" | "use_previous_response_id" => if field.value.as_bool()? { return false },
+                _ => return false,
+            }
+        }
+        return true
+    }
+    false
+}
+
+test "named OpenAI discovery rejects ambiguous or unsupported remote settings before any operation" {
+    let doc = r#"{"providers":[{"id":"lab","family":"inference","config":{"model":"hint","use_websocket":false},"routes":[{"name":"r","profile":"openai","local_prefix":"/selected/","websocket":true}]}]}"#
+    for model in ["","selected"] {
+        assert d33_route(doc,"lab",model,"openai") == .Ok("/selected")
+        assert d33_route(doc.replace("false","true"),"lab",model,"openai").is_err()
+        assert d33_route(doc.replace("use_websocket","model_map"),"lab",model,"openai").is_err()
+        assert d33_route(doc.replace(r#""name":"r""#,r#""name":"r","LOCAL_PREFIX":"/other/""#),"lab",model,"openai").is_err()
+    }
+}
+
+test "same-key chat model changes cannot reuse a named OpenAI launch" {
+    provide { ConfigYaml, ImageNative, std.sys.SystemEnv } {
+        let cfg = CliConfig { pv_json: r#"{"lab":{"enabled":true,"allowed_models":[]}}"# }
+        let s = ChatState { provider: "lab", model: "old", base: "${B8T_OPENAI_SCOPED}lab" }
+        assert chat_model_apply(mut s,cfg,"not-opened","lab:other").error()?.contains("launch-only")
+        assert s.model == "old" && s.provider == "lab"
+    }
+}

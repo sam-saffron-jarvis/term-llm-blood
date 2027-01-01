@@ -204,6 +204,14 @@ static int set_generation(json_t *request, json_t *body) {
     return json_integer_value(cap) > 0 ? json_object_set(request, "max_output_tokens", cap) : 0;
 }
 
+// A delegated named launch can check the same exact wire ID before any HTTP.
+// Never consult the canonical OpenAI config for another profile's selector.
+size_t b8t_openai_wire_len(const char *model, json_t *entry) {
+    size_t len = strlen(model);
+    split_effort(model, entry, &len);
+    return len;
+}
+
 json_t *pv_responses_request(json_t *body, json_t *entry) {
     const char *model = string_value(json_object_get(body, "model"));
     if (!model || !*model || !pv_valid_model(model) || !valid_json(body, 0)) return NULL;
