@@ -1,9 +1,9 @@
-namespace harness
+namespace app.transcribe
 
-priv const TRANSCRIBE_BAD_JSON: str = "invalid transcription JSON response"
-priv const TRANSCRIBE_FORMAT: str = "json"
+priv const BAD_JSON: str = "invalid transcription JSON response"
+priv const FORMAT: str = "json"
 
-priv fn transcribe_has_boundary(payload: [u8], boundary: str) -> bool {
+priv fn has_boundary(payload: [u8], boundary: str) -> bool {
     if payload.len < boundary.len() { return false }
     let end = payload.len - boundary.len() + 1
     let at: u64 = 0
@@ -26,15 +26,15 @@ priv fn transcribe_boundary(basename: str, audio: [u8], model: str, language: st
     for i in 0..leaders.len() {
         let boundary = "${leaders[i..i + 1]}-blood-transcribe-boundary"
         if !basename.contains(boundary) && !model.contains(boundary) &&
-            !language.contains(boundary) && !TRANSCRIBE_FORMAT.contains(boundary) &&
-            !transcribe_has_boundary(audio, boundary) {
+            !language.contains(boundary) && !FORMAT.contains(boundary) &&
+            !has_boundary(audio, boundary) {
             return .Ok(boundary)
         }
     }
     .Err("cannot frame transcription multipart request")
 }
 
-priv fn transcribe_field(mut out: std.bytes.Bytes, boundary: str, name: str, value: str) {
+priv fn field(mut out: std.bytes.Bytes, boundary: str, name: str, value: str) {
     out.push_str("\r\n--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n")
     out.push_str(value)
 }
@@ -49,16 +49,16 @@ priv fn transcribe_body(boundary: str, basename: str, audio: [u8], model: str, l
     }
     out.push_str("\"\r\nContent-Type: application/octet-stream\r\n\r\n")
     out.push_bytes(audio)
-    transcribe_field(mut out, boundary, "model", model)
-    transcribe_field(mut out, boundary, "response_format", TRANSCRIBE_FORMAT)
-    if !language.is_empty() { transcribe_field(mut out, boundary, "language", language) }
+    field(mut out, boundary, "model", model)
+    field(mut out, boundary, "response_format", FORMAT)
+    if !language.is_empty() { field(mut out, boundary, "language", language) }
     out.push_str("\r\n--$boundary--\r\n")
     out
 }
 
 // The syntax scan permits JSON's \u escapes. Validate surrogate pairing in
 // the transcript token before decoding so there is no lossy replacement.
-priv fn transcribe_surrogate(raw: [u8], at: u64) -> u8 {
+priv fn surrogate(raw: [u8], at: u64) -> u8 {
     if at + 6 > raw.len || raw[at] != '\\' || raw[at + 1] != 'u' { return 0 }
     if raw[at + 2] != 'D' && raw[at + 2] != 'd' { return 0 }
     let second = raw[at + 3]
@@ -67,15 +67,15 @@ priv fn transcribe_surrogate(raw: [u8], at: u64) -> u8 {
     0
 }
 
-priv fn transcribe_paired_surrogates(raw: [u8]) -> bool {
+priv fn paired_surrogates(raw: [u8]) -> bool {
     let at: u64 = 0
     while at < raw.len {
         at = std.bytes.find_byte(raw, at, raw.len, '\\')
         if at == raw.len { break }
-        let kind = transcribe_surrogate(raw, at)
+        let kind = surrogate(raw, at)
         if kind == 2 { return false }
         if kind == 1 {
-            if transcribe_surrogate(raw, at + 6) != 2 { return false }
+            if surrogate(raw, at + 6) != 2 { return false }
             at += 12
         } else {
             // Do not mistake an escaped literal backslash for a new escape.
@@ -85,24 +85,24 @@ priv fn transcribe_paired_surrogates(raw: [u8]) -> bool {
     true
 }
 
-priv fn transcribe_decode(body: str) -> Result<str,str> fails { std.json.Bad } {
+priv fn decode(body: str) -> Result<str,str> fails { std.json.Bad } {
     // Validate even fields that the cursor would otherwise skip as metadata.
-    let (syntax_error, _) = tool_args_json_error(body)
-    if !syntax_error.is_empty() { return .Err(TRANSCRIBE_BAD_JSON) }
+    let (syntax_error, _) = llm.engine.tool_args_json_error(body)
+    if !syntax_error.is_empty() { return .Err(BAD_JSON) }
     let docs = std.json.Cursor.new(body)
-    let .Some(response) = docs.next_doc()? else { return .Err(TRANSCRIBE_BAD_JSON) }
-    if !docs.at_end() || response.kind()? != .Object { return .Err(TRANSCRIBE_BAD_JSON) }
+    let .Some(response) = docs.next_doc()? else { return .Err(BAD_JSON) }
+    if !docs.at_end() || response.kind()? != .Object { return .Err(BAD_JSON) }
     let found = false
     let text = ""
     while (response.next_field()?) is .Some(field) {
         if field.key_str()? != "text" { continue }
-        if found || field.value.kind()? != .Str || !transcribe_paired_surrogates(field.value.raw()?) {
-            return .Err(TRANSCRIBE_BAD_JSON)
+        if found || field.value.kind()? != .Str || !paired_surrogates(field.value.raw()?) {
+            return .Err(BAD_JSON)
         }
         text = field.value.as_str()?.clone()
         found = true
     }
-    if !found { return .Err(TRANSCRIBE_BAD_JSON) }
+    if !found { return .Err(BAD_JSON) }
     for c in text.chars() {
         if (c < 32 && c != 9 && c != 10 && c != 13) || (c >= 127 && c <= 159) {
             return .Err("unsafe control character in transcription response")
@@ -111,18 +111,18 @@ priv fn transcribe_decode(body: str) -> Result<str,str> fails { std.json.Bad } {
     .Ok(text)
 }
 
-pub fn transcribe_request(route: TranscribeRoute, basename: str, audio: [u8], language: str) -> Result<str,str>
+pub fn request(route: Route, basename: str, audio: [u8], language: str) -> Result<str,str>
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let boundary = transcribe_boundary(basename, audio, route.model, language)?
     let body = transcribe_body(boundary, basename, audio, route.model, language)
-    let response = http_post_multipart_at(route.endpoint, body.view_of(), boundary, route.bearer) catch {
-        HttpHttpError.Timeout => return .Err("transcription request timed out"),
-        HttpHttpError.RequestTooLarge => return .Err("transcription request body too large"),
-        HttpHttpError.ResponseTooLarge => return .Err("transcription response body too large"),
-        HttpHttpError.BadResponse => return .Err("malformed transcription HTTP response"),
-        HttpHttpError.InvalidUrl => return .Err("invalid transcription HTTP request"),
+    let response = providerhttp.post_multipart_at(route.endpoint, body.view_of(), boundary, route.bearer) catch {
+        providerhttp.HttpError.Timeout => return .Err("transcription request timed out"),
+        providerhttp.HttpError.RequestTooLarge => return .Err("transcription request body too large"),
+        providerhttp.HttpError.ResponseTooLarge => return .Err("transcription response body too large"),
+        providerhttp.HttpError.BadResponse => return .Err("malformed transcription HTTP response"),
+        providerhttp.HttpError.InvalidUrl => return .Err("invalid transcription HTTP request"),
         std.sys.IoError { .. } => return .Err("transcription HTTP transport failed"),
     }
     if response.status != 200 { return .Err("transcription request failed (HTTP ${response.status})") }
-    transcribe_decode(response.content) catch { _ => .Err(TRANSCRIBE_BAD_JSON) }
+    decode(response.content) catch { _ => .Err(BAD_JSON) }
 }

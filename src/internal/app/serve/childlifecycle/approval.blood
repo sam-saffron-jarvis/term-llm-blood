@@ -1,25 +1,25 @@
-namespace harness
+namespace app.serve.childlifecycle
 
 // Preserve response-less legacy reader decisions, but bind each delegation
 // decision (including receipt replay) to the exact owning parent response.
-priv fn web_child_approval_owner(bound: bool, supplied: str, owner: str) -> bool {
+pub fn approval_owner(bound: bool, supplied: str, owner: str) -> bool {
     (!supplied.is_empty() && supplied == owner) || (!bound && supplied.is_empty())
 }
 
-priv fn web_child_approval_cutoff(start: u64, timeout: u64, local: u64) -> u64 {
+pub fn approval_cutoff(start: u64, timeout: u64, local: u64) -> u64 {
     if timeout == 0 { return local }
     let parent = start + timeout
     if local == 0 { return parent }
     std.num.min(parent,local)
 }
 
-priv fn web_child_approval_expired(cutoff: u64, now: u64) -> bool {
+pub fn approval_expired(cutoff: u64, now: u64) -> bool {
     cutoff != 0 && now >= cutoff
 }
 
-priv fn web_child_approval_payload(response: str, id: str, plan: WebAgentToolPlan) -> str {
+pub fn approval_payload(response: str, id: str, plan: app.serve.webagents.ToolPlan) -> str {
     if plan.name == "queue_agent" || plan.name == "queue_agent_read" {
-        return queue_agent_approval_payload(response,id,plan)
+        return tools.jobtools.queue_agent_approval_payload(response,id,plan)
     }
     let rid = std.json.encode(response)
     let approval = std.json.encode(id)
@@ -35,8 +35,8 @@ priv fn web_child_approval_payload(response: str, id: str, plan: WebAgentToolPla
             "This child operation may send file contents to the configured provider."
         } else { "This operation may send file contents to the configured provider." })
     let body = std.json.encode(if spawn { plan.detail.clone() } else if !plan.child.is_empty() {
-            "Child: ${plan.child} (${plan.model})\n${web_agent_tool_target(plan)}"
-        } else { web_agent_tool_target(plan) })
+            "Child: ${plan.child} (${plan.model})\n${app.serve.webagents.tool_target(plan)}"
+        } else { app.serve.webagents.tool_target(plan) })
     let payload = "{\"approval_id\":$approval,\"response_id\":$rid,\"body\":$body,\"path\":$path,\"title\":$title,\"intro\":$intro,\"is_write\":false,"
     if !plan.child.is_empty() {
         payload.push("\"operation\":${std.json.encode(plan.name)},\"agent\":${std.json.encode(plan.child)},\"model\":${std.json.encode(plan.model)},")
@@ -47,35 +47,35 @@ priv fn web_child_approval_payload(response: str, id: str, plan: WebAgentToolPla
 
 // Cancellation and deadlines only retire the one interaction suspended by
 // this waiter. A browser cannot supply or alter a plan or extend its lifetime.
-priv fn web_child_approval_retire(mut out: AskOutput, id: str, outcome: str) needs { ImageNative, std.sys.Clock } {
-    let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None) else { return }
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+pub fn approval_retire(mut out: app.ask.Output, id: str, outcome: str) needs { image.Native, std.sys.Clock } {
+    let .Some(runs) = std.mem.replace<Option<app.serve.sessions.Runs>>(mut out.web_runs,.None) else { return }
+    let active = std.mem.replace<Option<app.serve.sessions.Run>>(mut runs.active,.None)
     if (move active) is .Some(run) {
         let mine = if run.pending is .Some(prompt) { prompt.id == id } else { false }
-        if mine { web_agent_resolve(mut run,outcome) }
+        if mine { app.serve.webagents.resolve(mut run,outcome) }
         runs.active = .Some(move run)
     }
     out.web_runs = .Some(move runs)
 }
 
 test "B6c approval decisions bind the response and earliest monotonic deadline" {
-    assert web_child_approval_owner(true,"run-a","run-a")
-    assert !web_child_approval_owner(true,"","run-a")
-    assert !web_child_approval_owner(true,"run-b","run-a")
-    assert web_child_approval_owner(false,"","run-a")
-    assert !web_child_approval_owner(false,"run-b","run-a")
-    assert web_child_approval_cutoff(100,70,155) == 155
-    assert web_child_approval_cutoff(100,70,190) == 170
-    assert web_child_approval_cutoff(100,70,0) == 170
-    assert web_child_approval_cutoff(100,0,155) == 155
-    assert !web_child_approval_expired(155,154)
-    assert web_child_approval_expired(155,155)
-    assert !web_child_approval_expired(0,155)
+    assert approval_owner(true,"run-a","run-a")
+    assert !approval_owner(true,"","run-a")
+    assert !approval_owner(true,"run-b","run-a")
+    assert approval_owner(false,"","run-a")
+    assert !approval_owner(false,"run-b","run-a")
+    assert approval_cutoff(100,70,155) == 155
+    assert approval_cutoff(100,70,190) == 170
+    assert approval_cutoff(100,70,0) == 170
+    assert approval_cutoff(100,0,155) == 155
+    assert !approval_expired(155,154)
+    assert approval_expired(155,155)
+    assert !approval_expired(0,155)
 }
 
 test "B6c uses the native approval dialog for distinct launch and child read consent" {
-    let spawn = WebAgentToolPlan { name:"spawn_agent", arguments:"{}", workspace:"/scope", child:"fixture-child", model:"ollama:child", detail:"Exact worker assignment" }
-    let launch = std.json.Cursor.new(web_child_approval_payload("response","launch",spawn))
+    let spawn = app.serve.webagents.ToolPlan { name:"spawn_agent", arguments:"{}", workspace:"/scope", child:"fixture-child", model:"ollama:child", detail:"Exact worker assignment" }
+    let launch = std.json.Cursor.new(approval_payload("response","launch",spawn))
     assert launch.field("approval_id")?.as_str()? == "launch"
     assert launch.field("response_id")?.as_str()? == "response"
     assert launch.field("operation")?.as_str()? == "spawn_agent"
@@ -84,8 +84,8 @@ test "B6c uses the native approval dialog for distinct launch and child read con
     assert !launch.field("resume_auto_available")?.as_bool()?
     assert launch.field("options")?.index(0)?.field("choice")?.as_str()? == "once"
     assert launch.field("options")?.index(1)?.field("choice")?.as_str()? == "deny"
-    let plan = WebAgentToolPlan { name:"read_file", arguments:r#"{"path":"withheld.txt"}"#, workspace:"/scope", child:"fixture-child", model:"ollama:child" }
-    let read = std.json.Cursor.new(web_child_approval_payload("response","read",plan))
+    let plan = app.serve.webagents.ToolPlan { name:"read_file", arguments:r#"{"path":"withheld.txt"}"#, workspace:"/scope", child:"fixture-child", model:"ollama:child" }
+    let read = std.json.Cursor.new(approval_payload("response","read",plan))
     assert read.field("approval_id")?.as_str()? == "read"
     assert read.field("operation")?.as_str()? == "read_file"
     assert read.field("agent")?.as_str()? == "fixture-child"

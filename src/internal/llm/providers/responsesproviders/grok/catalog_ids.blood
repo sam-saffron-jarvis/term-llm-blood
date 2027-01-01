@@ -1,15 +1,15 @@
-namespace harness
+namespace providers.grok
 
-priv const GROK_CATALOG_BYTES: u64 = 1024 * 1024
-priv const GROK_CATALOG_ROWS: u64 = 128
+priv const CATALOG_BYTES: u64 = 1024 * 1024
+priv const CATALOG_ROWS: u64 = 128
 
-priv fn grok_catalog_string(row: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+priv fn catalog_string(row: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     let .Some(value) = row.opt_field(key)? else { return "" }
     if value.kind()? == .Null { return "" }
     value.as_str()?
 }
 
-priv fn grok_catalog_display(value: str, max: u64) -> bool {
+priv fn catalog_display(value: str, max: u64) -> bool {
     if value.is_empty() || value.len() > max { return false }
     for c in value.chars() {
         if c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x61c || c == 0x200e || c == 0x200f ||
@@ -20,9 +20,9 @@ priv fn grok_catalog_display(value: str, max: u64) -> bool {
 
 // These fields are never emitted, but the Go Grok catalog rejects unsafe
 // capability metadata before returning the corresponding model.
-priv fn grok_catalog_metadata(row: std.json.Cursor) -> bool fails { std.json.Bad } {
-    let name = grok_catalog_string(row, "name")?
-    if !name.is_empty() && !grok_catalog_display(name, 256) { return false }
+priv fn catalog_metadata(row: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let name = catalog_string(row, "name")?
+    if !name.is_empty() && !catalog_display(name, 256) { return false }
     for key in ["context_window", "max_completion_tokens"] {
         if (row.opt_field(key)?) is .Some(count) {
             if count.kind()? != .Null && count.as_i64()? < 0 { return false }
@@ -37,44 +37,44 @@ priv fn grok_catalog_metadata(row: std.json.Cursor) -> bool fails { std.json.Bad
     let count: u64 = 0
     while (efforts.next_elem()?) is .Some(effort) {
         count += 1
-        if count > 16 || effort.kind()? != .Object || !grok_catalog_display(grok_catalog_string(effort, "value")?, 32) {
+        if count > 16 || effort.kind()? != .Object || !catalog_display(catalog_string(effort, "value")?, 32) {
             return false
         }
     }
     true
 }
 
-priv fn grok_catalog_decode_ids(catalog: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
+priv fn catalog_decode_ids(catalog: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
     let docs = std.json.Cursor.new(catalog)
-    let .Some(root) = docs.next_doc()? else { return .Err(DELEGATED_BAD_CATALOG) }
-    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
-        return .Err(DELEGATED_BAD_CATALOG)
+    let .Some(root) = docs.next_doc()? else { return .Err(proxyclient.BAD_CATALOG) }
+    if !docs.at_end() || root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? {
+        return .Err(proxyclient.BAD_CATALOG)
     }
     let ids: Vec<str> = []
     let seen: Set<str> = Set.new()
     for key in ["data", "models"] {
         let .Some(rows) = root.opt_field(key)? else { continue }
         if rows.kind()? == .Null { continue }
-        if rows.kind()? != .Array { return .Err(DELEGATED_BAD_CATALOG) }
+        if rows.kind()? != .Array { return .Err(proxyclient.BAD_CATALOG) }
         let count: u64 = 0
         while (rows.next_elem()?) is .Some(row) {
             count += 1
-            if count > GROK_CATALOG_ROWS {
+            if count > CATALOG_ROWS {
                 return .Err("delegated Grok model catalog has too many rows")
             }
             if row.kind()? == .Null { continue }
-            if row.kind()? != .Object { return .Err(DELEGATED_BAD_CATALOG) }
-            let model = grok_catalog_string(row, "model")?
-            let fallback = grok_catalog_string(row, "id")?
-            let backend = std.text.ascii_lower_str(grok_catalog_string(row, "api_backend")?).replace("ſ", "s")
+            if row.kind()? != .Object { return .Err(proxyclient.BAD_CATALOG) }
+            let model = catalog_string(row, "model")?
+            let fallback = catalog_string(row, "id")?
+            let backend = std.text.ascii_lower_str(catalog_string(row, "api_backend")?).replace("ſ", "s")
             if backend != "responses" { continue }
             let raw = if model.is_empty() { fallback } else { model }
-            let id = delegated_clean_id(raw, false)
+            let id = proxyclient.clean_id(raw, false)
             // Grok's wire IDs are not trimmed. Never substitute an alias or
             // a cleaned spelling for an ID the catalog did not publish.
-            if id.is_empty() || id != raw { return .Err(DELEGATED_BAD_CATALOG) }
+            if id.is_empty() || id != raw { return .Err(proxyclient.BAD_CATALOG) }
             if !seen.insert(id.clone()) { continue }
-            if !grok_catalog_metadata(row)? { return .Err(DELEGATED_BAD_CATALOG) }
+            if !catalog_metadata(row)? { return .Err(proxyclient.BAD_CATALOG) }
             ids.push(id)
         }
         // Fall back on an empty array, not on an array filtered to zero IDs.
@@ -84,15 +84,15 @@ priv fn grok_catalog_decode_ids(catalog: str) -> Result<Vec<str>,str> fails { st
     .Ok(ids)
 }
 
-priv fn grok_catalog_ids(catalog: str) -> Result<Vec<str>,str> {
-    if catalog.len() > GROK_CATALOG_BYTES { return .Err("delegated Grok model catalog is too large") }
-    let (syntax_error, _) = tool_args_json_error(catalog)
-    if !syntax_error.is_empty() { return .Err(DELEGATED_BAD_CATALOG) }
-    grok_catalog_decode_ids(catalog) catch { _ => .Err(DELEGATED_BAD_CATALOG) }
+pub fn catalog_ids(catalog: str) -> Result<Vec<str>,str> {
+    if catalog.len() > CATALOG_BYTES { return .Err("delegated Grok model catalog is too large") }
+    let (syntax_error, _) = llm.engine.tool_args_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(proxyclient.BAD_CATALOG) }
+    catalog_decode_ids(catalog) catch { _ => .Err(proxyclient.BAD_CATALOG) }
 }
 
 test "A34 Grok catalog projects only Responses IDs in first-seen wire order" {
-    let ids = grok_catalog_ids(r#"{"data":[null,
+    let ids = catalog_ids(r#"{"data":[null,
         {"model":"unknown"},
         {"model":"grok-z","api_backend":"chat_completions"},
         {"model":"grok-z","id":"not-an-alias","api_backend":"ReSpOnSeS"},
@@ -100,9 +100,9 @@ test "A34 Grok catalog projects only Responses IDs in first-seen wire order" {
         {"id":"grok-z","api_backend":"responses"}],
         "models":[{"id":"not-a-fallback","api_backend":"responses"}]}"#).value()?
     assert ids.len() == 2 && ids[0] == "grok-z" && ids[1] == "fixture/grok:tag"
-    let alternate = grok_catalog_ids(r#"{"data":[],"models":[{"model":"","id":"alt","api_backend":"responses"}]}"#).value()?
+    let alternate = catalog_ids(r#"{"data":[],"models":[{"model":"","id":"alt","api_backend":"responses"}]}"#).value()?
     assert alternate.len() == 1 && alternate[0] == "alt"
-    assert grok_catalog_ids(r#"{"data":[null],"models":[{"id":"alt","api_backend":"responses"}]}"#).is_err()
+    assert catalog_ids(r#"{"data":[null],"models":[{"id":"alt","api_backend":"responses"}]}"#).is_err()
 }
 
 test "A34 Grok catalog fails closed on invalid shape, IDs, or metadata" {
@@ -113,13 +113,13 @@ test "A34 Grok catalog fails closed on invalid shape, IDs, or metadata" {
                 r#"{"data":[{"model":"ok","api_backend":"responses","name":"bad\u202e"}]}"#,
                 r#"{"data":[{"model":"ok","api_backend":"responses","reasoning_efforts":[{"value":"high\n"}]}]}"#,
                 r#"{"data":[{"model":"ok","api_backend":"responses","extra":{"x":1,"\u0078":2}}]}"#] {
-        assert grok_catalog_ids(bad).error()? == DELEGATED_BAD_CATALOG
+        assert catalog_ids(bad).error()? == proxyclient.BAD_CATALOG
     }
     let row = r#"{"model":"ok","api_backend":"responses"}"#
     let records = row.clone()
-    for _ in 1..GROK_CATALOG_ROWS { records.push(",$row") }
-    assert grok_catalog_ids("{\"data\":[$records]}").value()?.len() == 1
+    for _ in 1..CATALOG_ROWS { records.push(",$row") }
+    assert catalog_ids("{\"data\":[$records]}").value()?.len() == 1
     records.push(",$row")
-    assert grok_catalog_ids("{\"data\":[$records]}").is_err()
-    assert grok_catalog_ids(std.text.repeat(" ", GROK_CATALOG_BYTES + 1)).is_err()
+    assert catalog_ids("{\"data\":[$records]}").is_err()
+    assert catalog_ids(std.text.repeat(" ", CATALOG_BYTES + 1)).is_err()
 }

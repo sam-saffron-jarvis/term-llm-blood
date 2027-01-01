@@ -1,40 +1,40 @@
-namespace harness
+namespace app.serve.webagents
 
 // Web agents reuse the native Chat Completions history, schema merger,
 // fragment assembler and streaming receive path. No tools are executed until
 // the completed wire turn validates and its exact request receives consent.
-priv fn web_agent_request(history: ChatHistory, model: str, defs: str, users: [str] = []) -> Result<str,str> {
-    let messages = web_attachment_round_messages(history,users) catch {
+pub fn request(history: app.chat.History, model: str, defs: str, users: [str] = []) -> Result<str,str> {
+    let messages = app.serve.uploads.attachment_round_messages(history,users) catch {
         _ => return .Err("cannot encode web agent history"),
     }
-    let body = encode_openai_chat_request(OpenAiChatRequest {
+    let body = providers.opencompat.encode_openai_chat_request(providers.opencompat.ChatRequest {
         model: model.clone(), messages, tools: [], max_output_tokens: 0,
         stream: true, include_usage: .None,
     }) catch { _ => return .Err("cannot encode web agent request") }
-    mcp_body(body,defs)
+    mcp.mcp_body(body,defs)
 }
 
-priv fn web_agent_tool_target(plan: WebAgentToolPlan) -> str {
+pub fn tool_target(plan: ToolPlan) -> str {
     "${plan.name} ${plan.arguments}\nWorkspace: ${plan.workspace}"
 }
 
-priv fn web_agent_round_check(watcher: std.sys.SignalWatcher, mut out: AskOutput) -> Result<bool,str>
-needs { ImageNative, std.sys.Clock, std.sys.Signals } {
-    if !ws_tick(mut out) { return .Err("web run interrupted") }
-    if ask_interruption(watcher,out) is .Some(message) { return .Err(message.clone()) }
+pub fn round_check(watcher: std.sys.SignalWatcher, mut out: app.ask.Output) -> Result<bool,str>
+needs { image.Native, std.sys.Clock, std.sys.Signals } {
+    if !app.serve.sessions.tick(mut out) { return .Err("web run interrupted") }
+    if app.ask.interruption(watcher,out) is .Some(message) { return .Err(message.clone()) }
     .Ok(true)
 }
 
-priv fn web_agent_transfer(profile: WebAgentProfile, chat: WebChat, input: WebInput, mut out: AskOutput) -> Result<WebAgentTurnResult,str>
-needs { ImageNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+pub fn transfer(profile: Profile, chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, mut out: app.ask.Output) -> Result<TurnResult,str>
+needs { image.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     // Never hand a tool context to a delegated transport or non-loopback
     // origin. The startup resolver has already checked the effective route.
     let base = profile.cfg.base_url.clone()
-    let endpoint = http_parse_chat_url(base) catch { _ => return .Err("unsupported web agent provider") }
+    let endpoint = providerhttp.parse_chat_url(base) catch { _ => return .Err("unsupported web agent provider") }
     if profile.provider != "ollama" || endpoint.ip.octets()[0] != 127 { return .Err("unsupported web agent provider") }
-    let defs = web_spawn_definitions(profile)?
-    let prepared = web_attachment_round_prepare(chat,profile.system,input)?
-    let rounds: Vec<WebAgentHistoryRound> = []
+    let defs = app.serve.childlifecycle.spawn_definitions(profile)?
+    let prepared = app.serve.uploads.attachment_round_prepare(chat,profile.system,input)?
+    let rounds: Vec<HistoryRound> = []
     let ids: Set<str> = Set.new()
     let spawn_attempted = false
     let limit = if profile.max_turns > 0 && profile.max_turns < 8 { profile.max_turns.to_u64() } else { 8 }
@@ -42,18 +42,18 @@ needs { ImageNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.St
     defer { try std.sys.Signals.close(move watcher) }
     out.web_agent = true
     loop {
-        let wire = web_agent_request(prepared.history,chat.model,defs,prepared.users.view_of())?
+        let wire = request(prepared.history,chat.model,defs,prepared.users.view_of())?
         if wire.len() > 1048576 { return .Err("web agent history too large") }
-        let _ = web_agent_round_check(watcher,mut out)?
-        let reply = ask_receive(watcher,mut out,base,wire,rounds.len())?
+        let _ = round_check(watcher,mut out)?
+        let reply = app.ask.receive(watcher,mut out,base,wire,rounds.len())?
         if !reply.refusal.is_empty() { return .Err("web agent reply refused") }
         if reply.finish_reason == "stop" && reply.tool_calls.is_empty() && !reply.content.trim().is_empty() {
-            // ask_receive has already emitted each complete text delta live.
-            return .Ok(WebAgentTurnResult { answer: reply.content.clone(), rounds: move rounds })
+            // app.ask.receive has already emitted each complete text delta live.
+            return .Ok(TurnResult { answer: reply.content.clone(), rounds: move rounds })
         }
         if reply.finish_reason != "tool_calls" || reply.tool_calls.is_empty() { return .Err("incomplete web agent response") }
         if rounds.len() >= limit { return .Err("web agent tool round limit reached") }
-        let calls = code_calls(AskStream { turn: reply.clone() })?
+        let calls = codemode.code_calls(app.ask.Stream { turn: reply.clone() })?
         let has_spawn = false
         let has_jobs = false
         for call in calls {
@@ -61,15 +61,15 @@ needs { ImageNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.St
             if call.name == "spawn_agent" { has_spawn = true }
             if call.name == "queue_agent" || call.name == "wait_for_jobs" { has_jobs = true }
         }
-        let pairs: Vec<WebAgentHistoryPair> = []
+        let pairs: Vec<HistoryPair> = []
         if has_jobs && profile.queue && profile.wait {
             if calls.len() != 1 { return .Err("a detached job tool must be the only call in its tool round") }
             if calls[0].name == "queue_agent" {
                 let attempt = !spawn_attempted
                 spawn_attempted = true
-                pairs.push(queue_agent_round(watcher,mut out,profile,chat,calls[0],attempt)?)
+                pairs.push(tools.jobtools.queue_agent_round(watcher,mut out,profile,chat,calls[0],attempt)?)
             } else {
-                pairs.push(wait_for_jobs_execute(watcher,mut out,chat,calls[0])?)
+                pairs.push(tools.jobtools.wait_for_jobs_execute(watcher,mut out,chat,calls[0])?)
             }
         } else if has_spawn && profile.spawn {
             // Treat delegation as a single, synchronous operation. In
@@ -78,11 +78,11 @@ needs { ImageNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.St
             if calls.len() != 1 { return .Err("spawn_agent must be the only call in its tool round") }
             let attempt = !spawn_attempted
             spawn_attempted = true
-            pairs.push(web_child_round_spawn(watcher,mut out,profile,calls[0],attempt)?)
+            pairs.push(app.serve.childlifecycle.round_spawn(watcher,mut out,profile,calls[0],attempt)?)
         } else {
-            let plans: Vec<WebAgentToolPlan> = []
+            let plans: Vec<ToolPlan> = []
             for call in calls {
-                let plan = web_agent_tools_plan(profile.tools,call)?
+                let plan = tools_plan(profile.tools,call)?
                 // Validate the activity payload before any call in the batch runs.
                 if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
                 plans.push(move plan)
@@ -90,15 +90,15 @@ needs { ImageNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.St
             for i in 0..calls.len() {
                 let call = calls[i]
                 let plan = plans[i]
-                let _ = web_agent_round_check(watcher,mut out)?
-                if !web_agent_tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
-                let approved = web_agent_await_approval(watcher,mut out,plan)?
+                let _ = round_check(watcher,mut out)?
+                if !tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
+                let approved = await_approval(watcher,mut out,plan)?
                 // A disconnected subscriber does not affect this check. An
                 // explicit response cancellation (or deadline) does.
-                let _ = web_agent_round_check(watcher,mut out)?
-                let result = web_agent_tools_execute(plan,approved)
-                if !web_agent_tool_end(mut out,call.id,!result.error) { return .Err("cannot publish web agent tool result") }
-                pairs.push(WebAgentHistoryPair {
+                let _ = round_check(watcher,mut out)?
+                let result = tools_execute(plan,approved)
+                if !tool_end(mut out,call.id,!result.error) { return .Err("cannot publish web agent tool result") }
+                pairs.push(HistoryPair {
                     id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
                     result: result.text.clone(), failed: result.error,
                 })
@@ -106,39 +106,39 @@ needs { ImageNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.St
         }
         // Pair each real tool result (or explicit denial) with the original
         // call ID in the next native provider POST, never in a fake answer.
-        let round = WebAgentHistoryRound { content: reply.content.clone(), pairs: move pairs }
-        web_agent_history_round(mut prepared.history,round)
+        let round = HistoryRound { content: reply.content.clone(), pairs: move pairs }
+        history_round(mut prepared.history,round)
         rounds.push(move round)
-        if !web_agent_next_segment(mut out) { return .Err("cannot advance web agent response") }
+        if !next_segment(mut out) { return .Err("cannot advance web agent response") }
     }
 }
 
 test "B6a WebAgent streaming mode assembles real tool calls without enabling legacy functions" {
-    let stream = AskStream {}
+    let stream = app.ask.Stream {}
     let opening = r#"{"choices":[{"delta":{"content":"Checking.","tool_calls":[{"index":0,"id":"native-a","type":"function","function":{"name":"read_file","arguments":"{"}}]}}]}"#
-    assert ask_event_mode(mut stream,opening,.WebAgent) == .Ok(true)
+    assert app.ask.event_mode(mut stream,opening,.WebAgent) == .Ok(true)
     let closing = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}]}"#
-    assert ask_event_mode(mut stream,closing,.WebAgent) == .Ok(false)
-    assert ask_event_mode(mut stream,"[DONE]",.WebAgent) == .Ok(false)
-    let calls = code_calls(stream).value()?
+    assert app.ask.event_mode(mut stream,closing,.WebAgent) == .Ok(false)
+    assert app.ask.event_mode(mut stream,"[DONE]",.WebAgent) == .Ok(false)
+    let calls = codemode.code_calls(stream).value()?
     assert calls.len() == 1 && calls[0].id == "native-a" && calls[0].name == "read_file"
     assert calls[0].arguments == r#"{"path":"note.txt"}"#
-    let bad = AskStream {}
-    assert ask_event_mode(mut bad,opening,.WebText).is_err()
-    assert ask_event_mode(mut bad,r#"{"choices":[{"delta":{"function_call":{"name":"legacy"}}}]}"#,.WebAgent).is_err()
+    let bad = app.ask.Stream {}
+    assert app.ask.event_mode(mut bad,opening,.WebText).is_err()
+    assert app.ask.event_mode(mut bad,r#"{"choices":[{"delta":{"function_call":{"name":"legacy"}}}]}"#,.WebAgent).is_err()
 }
 
 
 test "B6a provider wire keeps installed instructions and a matched native result" {
-    let history = ChatHistory { entries: [] }
+    let history = app.chat.History.empty()
     history.push_text("system","Synthetic installed instructions")
     history.push_text("user","Read a scoped note")
-    let round = WebAgentHistoryRound { pairs: [ WebAgentHistoryPair {
+    let round = HistoryRound { pairs: [ HistoryPair {
         id: "native-a", name: "read_file", arguments: r#"{"path":"note.txt"}"#, result: "real scoped result",
     } ] }
-    web_agent_history_round(mut history,round)
+    history_round(mut history,round)
     let definition = r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]"#
-    let wire = web_agent_request(history,"local-fixture",definition).value()?
+    let wire = request(history,"local-fixture",definition).value()?
     let root = std.json.Cursor.new(wire)
     assert root.field("model")?.as_str()? == "local-fixture" && root.field("stream")?.as_bool()?
     assert root.field("tools")?.index(0)?.field("function")?.field("name")?.as_str()? == "read_file"

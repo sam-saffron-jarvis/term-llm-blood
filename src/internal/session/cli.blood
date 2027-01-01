@@ -1,6 +1,6 @@
-namespace harness
+namespace session
 
-priv struct SessionCliArgs {
+priv struct CliArgs {
     command: str = "list",
     help: bool = false,
     limit: i64 = 20,
@@ -12,29 +12,29 @@ priv struct SessionCliArgs {
     include_audio: bool = false,
 }
 
-priv fn session_cli_help(command: str) -> str {
+priv fn cli_help(command: str) -> str {
     let usage = match command {
         "list" => "Usage: term-llm sessions list [--limit N] [--provider NAME] [--mode ask|chat|exec]\n",
         "show" => "Usage: term-llm sessions show [--json[=BOOL]] <number|#number|id|prefix>\n",
         "search" => "Usage: term-llm sessions search <query...>\n",
         "export" => "Usage: term-llm sessions export <number|#number|id|prefix> [path]\n\nWrites a new private Markdown file (default: session-<number>.md), or HTML for .html/.htm.\n  --include-system[=BOOL]\n  --include-reasoning[=BOOL]\n  --include-raw-reasoning[=BOOL]\n  --include-audio[=BOOL]\n  These flags are accepted for compatibility; the local store saves none of these fields.\n  --                  Treat remaining arguments as operands\n",
-        _ => return cli_help("sessions"),
+        _ => return cmd.cli_help("sessions"),
     }
     let source = if command == "search" { "an isolated session database" } else { "an isolated session database or private Go v87 snapshot" }
     "$usage\n  --session-db PATH    Opt in to $source\n  --no-session        Disable session storage even if a path is provided\n  -h, --help          Show help without opening configuration or storage\n\nWith opt-in, completed ask/chat turns save visible dialogue and attempted tool names.\nDo not include secrets in visible dialogue.\n"
 }
 
-priv fn session_cli_bool_flag(key: str, value: str) -> Result<bool, str> {
+priv fn cli_bool_flag(key: str, value: str) -> Result<bool, str> {
     if session_bool(value) is .Some(enabled) { .Ok(enabled) } else { .Err("invalid boolean for $key") }
 }
 
-priv fn session_cli_export_flag(key: str) -> bool {
+priv fn cli_export_flag(key: str) -> bool {
     key == "--include-system" || key == "--include-reasoning" ||
         key == "--include-raw-reasoning" || key == "--include-audio"
 }
 
-priv fn session_cli_parse(args: [str]) -> Result<SessionCliArgs, str> {
-    let out = SessionCliArgs {}
+priv fn cli_parse(args: [str]) -> Result<CliArgs, str> {
+    let out = CliArgs {}
     let i: u64 = 0
     if !args.is_empty() {
         let first = args[0]
@@ -76,9 +76,9 @@ priv fn session_cli_parse(args: [str]) -> Result<SessionCliArgs, str> {
         let key = arg[..eq]
         let attached = eq < arg.len()
         let json_flag = out.command == "show" && key == "--json"
-        if json_flag || (out.command == "export" && session_cli_export_flag(key)) {
+        if json_flag || (out.command == "export" && cli_export_flag(key)) {
             let enabled = if attached {
-                match session_cli_bool_flag(key, arg[eq + 1..arg.len()]) {
+                match cli_bool_flag(key, arg[eq + 1..arg.len()]) {
                     .Ok(value) => value,
                     .Err(message) => return .Err(message),
                 }
@@ -100,7 +100,7 @@ priv fn session_cli_parse(args: [str]) -> Result<SessionCliArgs, str> {
             next
         }
         if key == "--limit" {
-            out.limit = ask_flag_parse_int(value) ?? 0
+            out.limit = app.ask.flag_parse_int(value) ?? 0
             if out.limit < 1 || out.limit > 100 { return .Err("--limit must be between 1 and 100") }
         } else if key == "--provider" {
             if value.len() > 256 { return .Err("--provider exceeds 256 bytes") }
@@ -111,7 +111,7 @@ priv fn session_cli_parse(args: [str]) -> Result<SessionCliArgs, str> {
         }
     }
     if out.command == "search" {
-        out.operand = ask_flag_trim_space(out.operand)
+        out.operand = app.ask.flag_trim_space(out.operand)
         if out.operand.is_empty() || out.operand.len() > 512 { return .Err("sessions search requires a nonblank query of at most 512 bytes") }
     } else if out.command == "show" {
         if std.text.trim(out.operand).is_empty() || out.operand.len() > 512 { return .Err("sessions show requires one nonblank selector of at most 512 bytes") }
@@ -121,20 +121,20 @@ priv fn session_cli_parse(args: [str]) -> Result<SessionCliArgs, str> {
     .Ok(move out)
 }
 
-priv fn session_cli_rows(rows: [SessionHit], search: bool) -> str {
+priv fn cli_rows(rows: [Hit], search: bool) -> str {
     if rows.is_empty() { return if search { "No results found.\n" } else { "No sessions found.\n" } }
     let out = ""
     for row in rows {
         let meta = row.session
-        let id = code_trace_clip(meta.id, 64)
-        let mode = code_trace_clip(meta.mode, 16)
-        let provider = code_trace_clip(meta.provider, 256)
-        let snippet = code_trace_clip(row.snippet, if search { 1024 } else { 160 })
+        let id = codemode.trace_clip(meta.id, 64)
+        let mode = codemode.trace_clip(meta.mode, 16)
+        let provider = codemode.trace_clip(meta.provider, 256)
+        let snippet = codemode.trace_clip(row.snippet, if search { 1024 } else { 160 })
         out.push("#${meta.number} $id $mode/$provider")
         if search {
             out.push(" $snippet\n")
         } else {
-            let name = code_trace_clip(meta.name, 256)
+            let name = codemode.trace_clip(meta.name, 256)
             let title = if !name.is_empty() { name } else if std.text.trim(snippet).is_empty() { "(untitled)" } else { snippet }
             out.push(" turns=${meta.user_turns} $title\n")
         }
@@ -142,49 +142,49 @@ priv fn session_cli_rows(rows: [SessionHit], search: bool) -> str {
     out
 }
 
-priv fn session_cli_show_header(meta: SessionMeta, json: bool) -> str {
-    let id = code_trace_clip(meta.id, 64)
-    let mode_text = code_trace_clip(meta.mode, 16)
-    let provider_text = code_trace_clip(meta.provider, 256)
-    let model_text = code_trace_clip(meta.model, 256)
-    let name = code_trace_clip(meta.name, 256)
-    let tokens = session_cli_tokens(meta, json)
+priv fn cli_show_header(meta: Meta, json: bool) -> str {
+    let id = codemode.trace_clip(meta.id, 64)
+    let mode_text = codemode.trace_clip(meta.mode, 16)
+    let provider_text = codemode.trace_clip(meta.provider, 256)
+    let model_text = codemode.trace_clip(meta.model, 256)
+    let name = codemode.trace_clip(meta.name, 256)
+    let tokens = cli_tokens(meta, json)
     if !json {
         let name_line = if name.is_empty() { "" } else { "Name: $name\n" }
         return "Session: $id\n${name_line}Provider: $provider_text\nModel: $model_text\nMode: $mode_text\n$tokens"
     }
-    let id_json = ask_json_string(id)
-    let mode = ask_json_string(mode_text)
-    let provider = ask_json_string(provider_text)
-    let model = ask_json_string(model_text)
-    let created_at = ask_json_string(code_trace_clip(meta.created_at, 64))
-    let updated_at = ask_json_string(code_trace_clip(meta.updated_at, 64))
-    let name_field = if name.is_empty() { "" } else { ",\"name\":${ask_json_string(name)}" }
+    let id_json = app.ask.json_string(id)
+    let mode = app.ask.json_string(mode_text)
+    let provider = app.ask.json_string(provider_text)
+    let model = app.ask.json_string(model_text)
+    let created_at = app.ask.json_string(codemode.trace_clip(meta.created_at, 64))
+    let updated_at = app.ask.json_string(codemode.trace_clip(meta.updated_at, 64))
+    let name_field = if name.is_empty() { "" } else { ",\"name\":${app.ask.json_string(name)}" }
     "{\"session\":{\"number\":${meta.number},\"id\":$id_json,\"mode\":$mode,\"provider\":$provider,\"model\":$model,\"created_at\":$created_at,\"updated_at\":$updated_at,\"user_turns\":${meta.user_turns},\"status\":\"complete\"${name_field}${tokens}},\"messages\":["
 }
 
-priv fn session_cli_message(json: bool, role: str, index: i64, seq: i64, text: str) -> str {
+priv fn cli_message(json: bool, role: str, index: i64, seq: i64, text: str) -> str {
     if !json {
         let indented = text.replace("\n", "\n  ")
         return "$role: $indented\n"
     }
     let comma = if seq == 0 { "" } else { "," }
-    let content = ask_json_string(text)
+    let content = app.ask.json_string(text)
     "${comma}{\"role\":\"$role\",\"sequence\":$seq,\"turn_index\":$index,\"text_content\":$content,\"parts\":[]}"
 }
 
-priv fn session_cli_show(detail: SessionDetail, json: bool) -> Result<str, str> {
-    let out = session_cli_show_header(detail.session, json)
+priv fn cli_show(detail: Detail, json: bool) -> Result<str, str> {
+    let out = cli_show_header(detail.session, json)
     let seq: i64 = 0
     let cap: u64 = 8388608
     for turn in detail.turns {
-        out.push(session_cli_message(json, "user", turn.seq, seq, session_safe_text(turn.user_text, 16384)))
+        out.push(cli_message(json, "user", turn.seq, seq, safe_text(turn.user_text, 16384)))
         seq += 1
         for tool in turn.tools {
-            out.push(session_cli_message(json, "tool", turn.seq, seq, code_trace_clip(tool, 64)))
+            out.push(cli_message(json, "tool", turn.seq, seq, codemode.trace_clip(tool, 64)))
             seq += 1
         }
-        out.push(session_cli_message(json, "assistant", turn.seq, seq, session_safe_text(turn.assistant_text, 16384)))
+        out.push(cli_message(json, "assistant", turn.seq, seq, safe_text(turn.assistant_text, 16384)))
         seq += 1
         // Nothing has reached stdout if the rendered transcript is too large.
         if out.len() > cap - 3 { return .Err("session storage unavailable") }
@@ -193,7 +193,7 @@ priv fn session_cli_show(detail: SessionDetail, json: bool) -> Result<str, str> 
     .Ok(move out)
 }
 
-priv fn session_cli_tokens(meta: SessionMeta, json: bool) -> str {
+priv fn cli_tokens(meta: Meta, json: bool) -> str {
     let input = meta.input_tokens ?? -1
     let output = meta.output_tokens ?? -1
     if !json {
@@ -209,58 +209,58 @@ priv fn session_cli_tokens(meta: SessionMeta, json: bool) -> str {
     "$input_field$output_field"
 }
 
-priv fn session_cli_visible_header(meta: SessionMeta, status: str, json: bool) -> str {
-    if !json { return "${session_cli_show_header(meta, false)}Status: $status\n" }
-    let tokens = session_cli_tokens(meta, true)
-    let id = ask_json_string(meta.id)
-    let mode = ask_json_string(meta.mode)
-    let provider = ask_json_string(code_trace_clip(meta.provider, 256))
-    let model = ask_json_string(code_trace_clip(meta.model, 256))
-    let created_at = ask_json_string(meta.created_at)
-    let updated_at = ask_json_string(meta.updated_at)
-    let name = code_trace_clip(meta.name, 256)
-    let name_field = if name.is_empty() { "" } else { ",\"name\":${ask_json_string(name)}" }
+priv fn cli_visible_header(meta: Meta, status: str, json: bool) -> str {
+    if !json { return "${cli_show_header(meta, false)}Status: $status\n" }
+    let tokens = cli_tokens(meta, true)
+    let id = app.ask.json_string(meta.id)
+    let mode = app.ask.json_string(meta.mode)
+    let provider = app.ask.json_string(codemode.trace_clip(meta.provider, 256))
+    let model = app.ask.json_string(codemode.trace_clip(meta.model, 256))
+    let created_at = app.ask.json_string(meta.created_at)
+    let updated_at = app.ask.json_string(meta.updated_at)
+    let name = codemode.trace_clip(meta.name, 256)
+    let name_field = if name.is_empty() { "" } else { ",\"name\":${app.ask.json_string(name)}" }
     "{\"session\":{\"number\":${meta.number},\"id\":$id,\"mode\":$mode,\"provider\":$provider,\"model\":$model,\"created_at\":$created_at,\"updated_at\":$updated_at,\"user_turns\":${meta.user_turns},\"status\":\"$status\"${name_field}${tokens}},\"messages\":["
 }
 
-priv fn session_cli_visible_message(mut out: str, msg: SessionVisibleMessage, json: bool, first: bool) {
+priv fn cli_visible_message(mut out: str, msg: VisibleMessage, json: bool, first: bool) {
     if !json {
         if msg.text_content.is_empty() {
             out.push("${msg.role}:\n")
         } else {
-            out.push(session_cli_message(false, msg.role, msg.turn_index, msg.sequence, msg.text_content))
+            out.push(cli_message(false, msg.role, msg.turn_index, msg.sequence, msg.text_content))
         }
         for summary in msg.tool_summaries.view_of() { out.push("  $summary\n") }
         return
     }
     if !first { out.push(",") }
-    let content = ask_json_string(msg.text_content)
+    let content = app.ask.json_string(msg.text_content)
     out.push("{\"role\":\"${msg.role}\",\"sequence\":${msg.sequence},\"turn_index\":${msg.turn_index},\"text_content\":$content,\"parts\":[]")
     if !msg.tool_summaries.is_empty() {
         out.push(",\"tool_summaries\":[")
         for i in 0..msg.tool_summaries.len() {
             if i != 0 { out.push(",") }
-            out.push(ask_json_string(msg.tool_summaries[i]))
+            out.push(app.ask.json_string(msg.tool_summaries[i]))
         }
         out.push("]")
     }
     out.push("}")
 }
 
-priv fn session_cli_show_visible(detail: SessionVisibleDetail, json: bool) -> Result<str, str> {
+priv fn cli_show_visible(detail: VisibleDetail, json: bool) -> Result<str, str> {
     let status = match detail.status {
         "complete" => "complete",
         "error" => "error",
         "interrupted" => "interrupted",
         _ => "active",
     }
-    let out = session_cli_visible_header(detail.session, status, json)
+    let out = cli_visible_header(detail.session, status, json)
     let cap: u64 = 8388608
     let suffix = if json { "]}\n" } else { "" }
     let first = true
     // The inspection decoder has already verified ascending stored sequence.
     for msg in detail.messages.view_of() {
-        session_cli_visible_message(mut out, msg, json, first)
+        cli_visible_message(mut out, msg, json, first)
         first = false
         if out.len() > cap - suffix.len() { return .Err("session storage unavailable") }
     }
@@ -268,85 +268,85 @@ priv fn session_cli_show_visible(detail: SessionVisibleDetail, json: bool) -> Re
     .Ok(move out)
 }
 
-priv fn session_cli_store_error(message: str) -> u8 needs { std.sys.Stdio } {
+priv fn cli_store_error(message: str) -> u8 needs { std.sys.Stdio } {
     match message {
-        "session not found" => cli_error("session not found"),
-        "ambiguous session selector" => cli_error("ambiguous session selector"),
-        _ => cli_error("session storage unavailable"),
+        "session not found" => cmd.cli_error("session not found"),
+        "ambiguous session selector" => cmd.cli_error("ambiguous session selector"),
+        _ => cmd.cli_error("session storage unavailable"),
     }
 }
 
-priv fn session_cli_export(detail: SessionDetail, cmd: SessionCliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let output = cmd.export_path ?? "session-${detail.session.number}.md"
+priv fn cli_export(detail: Detail, parsed: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let output = parsed.export_path ?? "session-${detail.session.number}.md"
     let count = detail.turns.len() * 2
-    if cmd.include_audio && !session_export_is_html(output) {
+    if parsed.include_audio && !session.export.export_is_html(output) {
         std.sys.Stdio.eprintln("WARNING: --include-audio is ignored for non-HTML output; use an .html or .htm filename to embed recordings.")
     }
-    match session_export(detail, output) {
-        .Ok(_) => print_cli("Exported $count messages to ${code_trace_clip(output, 4096)}\n"),
-        .Err(message) => cli_error(message),
+    match session.export.export(detail, output) {
+        .Ok(_) => cmd.print_cli("Exported $count messages to ${codemode.trace_clip(output, 4096)}\n"),
+        .Err(message) => cmd.cli_error(message),
     }
 }
 
-priv fn session_cli_export_visible(detail: SessionVisibleDetail, cmd: SessionCliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let output = cmd.export_path ?? "session-${detail.session.number}.md"
-    let count = session_visible_export_count(detail)
-    if cmd.include_audio && !session_export_is_html(output) {
+priv fn cli_export_visible(detail: VisibleDetail, parsed: CliArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let output = parsed.export_path ?? "session-${detail.session.number}.md"
+    let count = session.export.visible_export_count(detail)
+    if parsed.include_audio && !session.export.export_is_html(output) {
         std.sys.Stdio.eprintln("WARNING: --include-audio is ignored for non-HTML output; use an .html or .htm filename to embed recordings.")
     }
-    match session_export_visible(detail, output) {
-        .Ok(_) => print_cli("Exported $count messages to ${code_trace_clip(output, 4096)}\n"),
-        .Err(message) => cli_error(message),
+    match session.export.export_visible(detail, output) {
+        .Ok(_) => cmd.print_cli("Exported $count messages to ${codemode.trace_clip(output, 4096)}\n"),
+        .Err(message) => cmd.cli_error(message),
     }
 }
 
-priv fn run_sessions(args: [str], options: SessionOptions, config_path_arg: str) -> u8
-needs { SessionNative, ConfigYaml, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let cmd = match session_cli_parse(args) {
+pub fn run_sessions(args: [str], options: Options, config_path_arg: str) -> u8
+needs { Native, config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed = match cli_parse(args) {
         .Ok(value) => value,
-        .Err(message) => return cli_error(message),
+        .Err(message) => return cmd.cli_error(message),
     }
-    if cmd.help { return print_cli(session_cli_help(cmd.command)) }
-    if options.disabled { return cli_error("session storage is disabled") }
-    if ask_input_is_blank(options.db) { return cli_error("session storage is disabled; opt in with --session-db PATH") }
+    if parsed.help { return cmd.print_cli(cli_help(parsed.command)) }
+    if options.disabled { return cmd.cli_error("session storage is disabled") }
+    if app.ask.input_is_blank(options.db) { return cmd.cli_error("session storage is disabled; opt in with --session-db PATH") }
 
-    let config_file = config_path(config_path_arg)
+    let config_file = config.config_path(config_path_arg)
     if !config_file.is_empty() {
-        let cfg = match config_load_file(config_file, !config_path_arg.is_empty()) {
+        let cfg = match config.load_file(config_file, !config_path_arg.is_empty()) {
             .Ok(value) => value,
-            .Err(_) => return cli_error("cannot load session configuration"),
+            .Err(_) => return cmd.cli_error("cannot load session configuration"),
         }
-        if !cfg.sessions_enabled { return cli_error("session storage is disabled") }
+        if !cfg.sessions_enabled { return cmd.cli_error("session storage is disabled") }
     }
     let db = match session_path(options.db) {
         .Ok(value) => value,
-        .Err(_) => return cli_error("session storage unavailable"),
+        .Err(_) => return cmd.cli_error("session storage unavailable"),
     }
 
-    if cmd.command == "show" || cmd.command == "export" {
-        let inspection = match session_inspect_show(db, cmd.operand) {
+    if parsed.command == "show" || parsed.command == "export" {
+        let inspection = match inspect_show(db, parsed.operand) {
             .Ok(value) => value,
-            .Err(message) => return session_cli_store_error(message),
+            .Err(message) => return cli_store_error(message),
         }
         let rendered = match inspection {
             .Legacy { detail } => {
-                if cmd.command == "export" { return session_cli_export(detail, cmd) }
-                session_cli_show(detail, cmd.json)
+                if parsed.command == "export" { return cli_export(detail, parsed) }
+                cli_show(detail, parsed.json)
             }
             .Visible { detail } => {
-                if cmd.command == "export" { return session_cli_export_visible(detail, cmd) }
-                session_cli_show_visible(detail, cmd.json)
+                if parsed.command == "export" { return cli_export_visible(detail, parsed) }
+                cli_show_visible(detail, parsed.json)
             }
         }
         return match rendered {
-            .Ok(text) => print_cli(text),
-            .Err(message) => session_cli_store_error(message),
+            .Ok(text) => cmd.print_cli(text),
+            .Err(message) => cli_store_error(message),
         }
     }
-    let search = cmd.command == "search"
-    let result = if search { session_search(db, cmd.operand) } else { session_inspect_list(db, cmd.limit, cmd.provider, cmd.mode) }
+    let search = parsed.command == "search"
+    let result = if search { session_search(db, parsed.operand) } else { inspect_list(db, parsed.limit, parsed.provider, parsed.mode) }
     match result {
-        .Ok(rows) => print_cli(session_cli_rows(rows.view_of(), search)),
-        .Err(message) => session_cli_store_error(message),
+        .Ok(rows) => cmd.print_cli(cli_rows(rows.view_of(), search)),
+        .Err(message) => cli_store_error(message),
     }
 }

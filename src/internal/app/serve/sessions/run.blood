@@ -1,104 +1,104 @@
-namespace harness
+namespace app.serve.sessions
 
-priv const WS_AUX_CAP: u64 = 8192
-priv const WS_TIMEOUT_NS: u64 = 120000000000
-priv const WS_DONE: str = "data: [DONE]\n\n"
+priv const AUX_CAP: u64 = 8192
+priv const TIMEOUT_NS: u64 = 120000000000
+priv const DONE: str = "data: [DONE]\n\n"
 
-priv fn ws_error(status: u64, message: str) needs { ImageNative } {
+pub fn error(status: u64, message: str) needs { image.Native } {
     let encoded = std.json.encode(message)
-    web_send(status,"{\"error\":{\"message\":$encoded}}")
+    app.serve.send(status,"{\"error\":{\"message\":$encoded}}")
 }
 
-priv fn ws_running(runs: WsRuns) -> bool {
+priv fn running(runs: Runs) -> bool {
     let .Some(run) = runs.active else { return false }
     !run.cancelled_requested
 }
 
 // Pump only bounded, authorized auxiliary requests. Delivery failures never
 // make the provider loop stop; only run state can request that it unwind.
-priv fn ws_tick(mut out: AskOutput) -> bool needs { ImageNative, std.sys.Clock } {
-    let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
+pub fn tick(mut out: app.ask.Output) -> bool needs { image.Native, std.sys.Clock } {
+    let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
     let .Some(runs) = move ledger else { return false }
-    let running = ws_pump(mut runs)
+    let running = pump(mut runs)
     out.web_runs = .Some(move runs)
     running
 }
 
-priv fn ws_pump(mut runs: WsRuns) -> bool needs { ImageNative, std.sys.Clock } {
-    ws_prune(mut runs,std.sys.Clock.now())
-    if ws_running(runs) {
-        let buf = std.bytes.Bytes.zeroed(WS_AUX_CAP)
+pub fn pump(mut runs: Runs) -> bool needs { image.Native, std.sys.Clock } {
+    prune(mut runs,std.sys.Clock.now())
+    if running(runs) {
+        let buf = std.bytes.Bytes.zeroed(AUX_CAP)
         for _ in 0..8 {
-            let n = ImageNative.web_run_ctl(2,mut buf.slice_mut(0,buf.len()))
+            let n = image.Native.web_run_ctl(2,mut buf.slice_mut(0,buf.len()))
             if n == 0 { break }
             let raw = buf.to_str_range(0,n) catch { _ => continue }
-            let req = std.json.decode<WebRequest>(raw) catch { _ => continue }
-            ws_recover(req,req.handle,mut runs)
-            if !ws_running(runs) { break }
+            let req = std.json.decode<app.serve.Request>(raw) catch { _ => continue }
+            recover(req,req.handle,mut runs)
+            if !running(runs) { break }
         }
     }
-    ws_running(runs)
+    running(runs)
 }
 
-priv fn ws_delta(mut out: AskOutput, text: str) -> bool needs { ImageNative } {
-    let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
+pub fn ws_delta(mut out: app.ask.Output, text: str) -> bool needs { image.Native } {
+    let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
     let .Some(runs) = move ledger else { return false }
-    let ok = ws_record_delta(mut runs,text)
+    let ok = record_delta(mut runs,text)
     out.web_runs = .Some(move runs)
     ok
 }
 
-priv fn ws_record_delta(mut runs: WsRuns, text: str) -> bool needs { ImageNative } {
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+priv fn record_delta(mut runs: Runs, text: str) -> bool needs { image.Native } {
+    let active = std.mem.replace<Option<Run>>(mut runs.active,.None)
     let .Some(run) = move active else { return false }
     let written = run.text.len()
     let ok = !run.cancelled_requested && text.len() <= 262144 && text.len() >= written
     if ok && text.len() > written {
-        let frame = if run.agent.is_empty() { web_delta(run.slot.response,ws_seq(run),text[written..]) } else { web_agent_segment_delta(run,text[written..]) }
+        let frame = if run.agent.is_empty() { web_delta(run.slot.response,web_seq(run),text[written..]) } else { app.serve.webagents.segment_delta(run,text[written..]) }
         run.text = text.clone()
-        ws_publish(mut run,frame)
+        publish(mut run,frame)
     }
     runs.active = .Some(move run)
     ok
 }
 
-priv fn ws_text_message(json: str) -> bool {
+pub fn text_message(json: str) -> bool {
     try {
         let choices = std.json.Cursor.new(json).field("choices")?
         let .Some(choice) = choices.next_elem()? else { return false }
         if choices.next_elem()?.is_some() { return false }
-        wa_text_delta(choice.field("message")?,true)?
+        app.serve.completions.text_delta(choice.field("message")?,true)?
     } catch { _ => false }
 }
 
-priv fn ws_transfer(cfg: CliConfig, path: str, chat: WebChat, body: str, mut out: AskOutput) -> Result<str,str>
-needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    if !ws_tick(mut out) { return .Err("web run interrupted") }
+priv fn web_transfer(cfg: cmd.CliConfig, path: str, chat: Chat, body: str, mut out: app.ask.Output) -> Result<str,str>
+needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    if !tick(mut out) { return .Err("web run interrupted") }
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
     // The Web listener pins the launch configuration. Keep only that
-    // snapshot across pv_open turns, never the previous inference session.
+    // snapshot across llm.factory.open turns, never the previous inference session.
     defer {
-        if chat.provider == "ollama" || chat.provider == "chatgpt" { let _ = ImageNative.close() }
-        else { let _ = ImageNative.pv_finish_turn() }
+        if chat.provider == "ollama" || chat.provider == "chatgpt" { let _ = image.Native.close() }
+        else { let _ = image.Native.pv_finish_turn() }
     }
     let base = if chat.provider == "ollama" { cfg.base_url.clone() } else if chat.provider == "chatgpt" {
-        let _ = gpt_open(path)?
-        let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
-        let wait = ImgWait { start: out.start, spin: false, keyboard: false, color: false, tint: "", web_runs: move ledger }
-        let discovered = gpt_discover_wait(watcher,mut wait)
-        out.web_runs = std.mem.replace<Option<WsRuns>>(mut wait.web_runs,.None)
+        let _ = providers.chatgpt.open(path)?
+        let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
+        let wait = image.Wait { start: out.start, spin: false, keyboard: false, color: false, tint: "", web_runs: move ledger }
+        let discovered = providers.chatgpt.discover_wait(watcher,mut wait)
+        out.web_runs = std.mem.replace<Option<Runs>>(mut wait.web_runs,.None)
         discovered?
     } else {
-        pv_open(path,chat.provider,chat.model,true)?
+        llm.factory.open(path,chat.provider,chat.model,true)?
     }
-    if !ws_tick(mut out) { return .Err("web run interrupted") }
-    // A Web inline selector retains its original identity. pv_open checked
+    if !tick(mut out) { return .Err("web run interrupted") }
+    // A Web inline selector retains its original identity. llm.factory.open checked
     // that selection; begin() also checks the normalized wire ID.
-    let wire = if base == ZEN_DIRECT_ROUTE && chat.model != zen_normalize_model(chat.model) {
-        zen_chat_body(body)?
+    let wire = if base == llm.factory.ZEN_DIRECT_ROUTE && chat.model != providers.zen.normalize_model(chat.model) {
+        providers.zen.chat_body(body)?
     } else { body }
-    let reply = ask_receive(watcher,mut out,base,wire,0)?
+    let reply = app.ask.receive(watcher,mut out,base,wire,0)?
     if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || reply.content.is_empty() {
         return .Err("incomplete response")
     }
@@ -106,12 +106,12 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
     .Ok(reply.content.clone())
 }
 
-priv fn ws_commit(mut chat: WebChat, input: WebInput, slot: WebSlot, result: WebAgentTurnResult, mut out: AskOutput) -> bool
-needs { ImageNative, std.sys.Clock } {
+priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output) -> bool
+needs { image.Native, std.sys.Clock } {
     if chat.id.is_empty() { chat.id = slot.id.clone(); chat.number = slot.number; chat.created = slot.at }
     chat.updated = slot.at
-    let rounds = web_agent_history_retain(result.rounds.view_of())
-    chat.turns.push(WebTurn { user: input.text.clone(), answer: result.answer.clone(), rounds: move rounds,
+    let rounds = app.serve.webagents.history_retain(result.rounds.view_of())
+    chat.turns.push(Turn { user: input.text.clone(), answer: result.answer.clone(), rounds: move rounds,
         attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index, client: slot.client.clone(), response: slot.response.clone(), at: slot.at })
     // Only references and display metadata cross the durable store boundary.
     // The next load hydrates them for this session from process-local RAM.
@@ -119,60 +119,60 @@ needs { ImageNative, std.sys.Clock } {
         for j in 0..chat.turns[i].attachments.len() { chat.turns[i].attachments[j].data = "" }
     }
     let history = std.json.encode(chat)
-    let summary = std.json.encode(ws_meta(chat))
+    let summary = std.json.encode(meta(chat))
     let payload = if history.len() <= 4000000 { "{\"chat\":$history,\"summary\":$summary}" } else { "" }
     // No event-loop pump from here through the store and terminal publication.
-    if !ws_tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout || payload.is_empty() { return false }
-    ws_storage(4,payload,32) == "{}"
+    if !tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout || payload.is_empty() { return false }
+    storage(4,payload,32) == "{}"
 }
 
-priv fn ws_settle(mut runs: WsRuns, committed: bool, now: u64) needs { ImageNative, std.sys.Clock } {
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+priv fn settle(mut runs: Runs, committed: bool, now: u64) needs { image.Native, std.sys.Clock } {
+    let active = std.mem.replace<Option<Run>>(mut runs.active,.None)
     let .Some(run) = move active else { return }
-    if run.pending.is_some() { web_agent_resolve(mut run,"cancelled") }
+    if run.pending.is_some() { app.serve.webagents.resolve(mut run,"cancelled") }
     if !run.tools.is_empty() {
         let last = run.tools.len() - 1
         if run.tools[last].status == "running" {
             let id = run.tools[last].id.clone()
-            let _ = web_agent_record_end(mut run,id,false)
+            let _ = app.serve.webagents.record_end(mut run,id,false)
         }
     }
-    let seq = ws_seq(run)
+    let seq = web_seq(run)
     let frame = if run.cancelled_requested {
         run.status = "cancelled"
         let id = std.json.encode(run.slot.response)
         web_frame("response.cancelled",seq,"{\"response_id\":$id,\"response\":{\"id\":$id,\"object\":\"response\",\"status\":\"cancelled\"}}")
     } else if committed {
         run.status = "completed"
-        web_finished(run.slot.response,run.model,seq,run.text)
+        finished(run.slot.response,run.model,seq,run.text)
     } else {
         run.status = "failed"
-        web_failed(run.slot.response,seq)
+        failed(run.slot.response,seq)
     }
-    let end = if frame.ends_with(WS_DONE) { frame.len() - WS_DONE.len() } else { frame.len() }
-    ws_publish(mut run,frame[..end].clone())
-    ws_finish_listeners(mut run)
+    let end = if frame.ends_with(DONE) { frame.len() - DONE.len() } else { frame.len() }
+    publish(mut run,frame[..end].clone())
+    finish_listeners(mut run)
     runs.active = .Some(move run)
-    ws_terminal(mut runs,now)
+    terminal(mut runs,now)
 }
 
-priv fn ws_post(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<WebAgentProfile>, mut runs: WsRuns)
-needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    ws_prune(mut runs,std.sys.Clock.now())
-    if runs.active.is_some() { ws_error(409,"Response already running"); return }
+pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, mut runs: Runs)
+needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    prune(mut runs,std.sys.Clock.now())
+    if runs.active.is_some() { error(409,"Response already running"); return }
     let input = match web_input(req.body) {
         .Ok(value) => move value,
-        .Err(reason) => { ws_error(400,if profile.is_some() { reason } else { "Expected one user text message and stream:true" }); return },
+        .Err(reason) => { error(400,if profile.is_some() { reason } else { "Expected one user text message and stream:true" }); return },
     }
-    if !input.upload_ids.is_empty() && profile.is_none() { ws_error(400,"Uploads require an installed web agent"); return }
-    if !web_agent_profile_request(profile,input.agent) { ws_error(400,"Agent is fixed at startup"); return }
+    if !input.upload_ids.is_empty() && profile.is_none() { error(400,"Uploads require an installed web agent"); return }
+    if !app.serve.webagents.profile_request(profile,input.agent) { error(400,"Agent is fixed at startup"); return }
     if (!input.provider.is_empty() && input.provider != name) || (!input.model.is_empty() && input.model != model) {
-        ws_error(400,"Provider and model are fixed at startup"); return
+        error(400,"Provider and model are fixed at startup"); return
     }
     let chat = if req.sid.is_empty() {
-        WebChat { id: "", number: 0, provider: name.clone(), model: model.clone(), title: web_title(input.text), created: 0, updated: 0, turns: [] }
+        Chat { id: "", number: 0, provider: name.clone(), model: model.clone(), title: web_title(input.text), created: 0, updated: 0, turns: [] }
     } else {
-        let .Some(prior) = ws_load(req.sid) else { ws_error(404,"Session not found"); return }
+        let .Some(prior) = load(req.sid) else { error(404,"Session not found"); return }
         move prior
     }
     let workspace = if profile is .Some(p) { p.tools.workspace.clone() } else { "" }
@@ -183,90 +183,90 @@ needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env
             chat.workspace = workspace.clone()
         }
     }
-    if !web_agent_profile_binding(profile,chat.agent,chat.root) || workspace != chat.workspace {
-        ws_error(409,"Session belongs to another agent or workspace"); return
+    if !app.serve.webagents.profile_binding(profile,chat.agent,chat.root) || workspace != chat.workspace {
+        error(409,"Session belongs to another agent or workspace"); return
     }
-    if chat.model != model || chat.provider != name || (!input.previous.is_empty() && input.previous != ws_meta(chat).last) {
-        ws_error(409,"Stale session or changed provider; reload or start a new chat"); return
+    if chat.model != model || chat.provider != name || (!input.previous.is_empty() && input.previous != meta(chat).last) {
+        error(409,"Stale session or changed provider; reload or start a new chat"); return
     }
-    if !web_attachment_history_available(chat) {
-        ws_error(410,"Historical attachments are no longer available; start a new chat and upload again"); return
+    if !app.serve.uploads.attachment_history_available(chat) {
+        error(410,"Historical attachments are no longer available; start a new chat and upload again"); return
     }
     let body = if profile.is_some() { "" } else {
-        let .Ok(value) = web_provider_request(chat,input.text) else { ws_error(400,"Invalid message history"); return }
+        let .Ok(value) = provider_request(chat,input.text) else { error(400,"Invalid message history"); return }
         move value
     }
-    if body.len() > 1048576 || chat.turns.len() >= 256 { ws_error(413,"Conversation limit reached; start a new chat"); return }
+    if body.len() > 1048576 || chat.turns.len() >= 256 { error(413,"Conversation limit reached; start a new chat"); return }
     // The composer keeps its completed uploads after a rejected send. Check
     // the actual encoded request before consuming either IDs or client key.
     if profile is .Some(p) {
-        if web_attachment_input_preview(mut input) is .Err(status) {
-            ws_error(status,"Upload unavailable, expired or already submitted; upload again"); return
+        if app.serve.uploads.attachment_input_preview(mut input) is .Err(status) {
+            error(status,"Upload unavailable, expired or already submitted; upload again"); return
         }
-        if web_attachment_round_preflight(chat,p,input) is .Err(reason) {
+        if app.serve.uploads.attachment_round_preflight(chat,p,input) is .Err(reason) {
             let hint = if input.upload_ids.is_empty() { "Shorten the prompt or start a new chat" } else {
                 "Reduce the batch and retry with the remaining attachments, or start a new chat"
             }
-            ws_error(413,"$reason. $hint (1 MiB provider request limit)."); return
+            error(413,"$reason. $hint (1 MiB provider request limit)."); return
         }
     }
     let ctl = std.bytes.Bytes.zeroed(1)
-    let handle = ImageNative.web_run_ctl(1,mut ctl.slice_mut(0,1))
+    let handle = image.Native.web_run_ctl(1,mut ctl.slice_mut(0,1))
     if handle == 0 { return }
-    defer { let _ = ImageNative.web_run_ctl(3,mut ctl.slice_mut(0,1)) }
+    defer { let _ = image.Native.web_run_ctl(3,mut ctl.slice_mut(0,1)) }
 
     let client = std.json.encode(if input.client.is_empty() { req.request_key } else { input.client })
     let sid = std.json.encode(chat.id)
     let number = chat.number
-    let raw = ws_storage(3,"{\"id\":$sid,\"number\":$number,\"client\":$client}",4096)
-    if raw == "{}" { ws_recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}"); return }
-    let slot = std.json.decode<WebSlot>(raw) catch { _ => {
-        ws_recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
+    let raw = storage(3,"{\"id\":$sid,\"number\":$number,\"client\":$client}",4096)
+    if raw == "{}" { recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}"); return }
+    let slot = std.json.decode<Slot>(raw) catch { _ => {
+        recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
         return
     } }
     // Recheck and consume once, after preflight. As with the client ID, an
     // admitted upload remains consumed on cancellation or provider failure.
-    if !web_attachment_input_claim(slot.id,input) {
-        ws_recover_reply(handle,410,"",r#"{"error":{"message":"Upload expired before admission; upload again"}}"#)
+    if !app.serve.uploads.attachment_input_claim(slot.id,input) {
+        recover_reply(handle,410,"",r#"{"error":{"message":"Upload expired before admission; upload again"}}"#)
         return
     }
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
-    if ImageNative.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
-    let run = ws_begin(slot,name,model,input.previous)
+    if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
+    let run = begin(slot,name,model,input.previous)
     run.agent = chat.agent.clone()
     run.root = chat.root.clone()
     run.workspace = chat.workspace.clone()
     run.fresh_session = chat.id.is_empty()
-    run.listeners.push(WsListener { handle, after: 0 })
-    ws_publish(mut run,web_created(slot.response,model))
+    run.listeners.push(Listener { handle, after: 0 })
+    publish(mut run,web_created(slot.response,model))
     runs.active = .Some(move run)
-    let ledger = std.mem.replace<WsRuns>(mut runs,WsRuns {})
-    let out = AskOutput { flags: AskFlags {}, start: std.sys.Clock.now(), timeout: WS_TIMEOUT_NS, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
-    let transfer: Result<WebAgentTurnResult,str> = if profile is .Some(p) {
+    let ledger = std.mem.replace<Runs>(mut runs,Runs {})
+    let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: TIMEOUT_NS, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
+    let transfer: Result<app.serve.webagents.TurnResult,str> = if profile is .Some(p) {
         // The reserved session, not a provider-supplied ID, owns even a job
-        // queued during the first turn before ws_commit has saved the chat.
+        // queued during the first turn before commit has saved the chat.
         if p.queue && chat.id.is_empty() {
             chat.id = slot.id.clone()
             chat.number = slot.number
             chat.created = slot.at
         }
-        web_agent_transfer(p,chat,input,mut out)
+        app.serve.webagents.transfer(p,chat,input,mut out)
     } else {
-        match ws_transfer(cfg,path,chat,body,mut out) {
-            .Ok(answer) => .Ok(WebAgentTurnResult { answer: move answer }),
+        match web_transfer(cfg,path,chat,body,mut out) {
+            .Ok(answer) => .Ok(app.serve.webagents.TurnResult { answer: move answer }),
             .Err(e) => .Err(move e),
         }
     }
     let committed = match move transfer {
-        .Ok(result) => ws_commit(mut chat,input,slot,result,mut out),
-        .Err(_) => { let _ = ws_tick(mut out); false },
+        .Ok(result) => commit(mut chat,input,slot,result,mut out),
+        .Err(_) => { let _ = tick(mut out); false },
     }
-    let ledger = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None)
+    let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
     match move ledger {
         .Some(restored) => {
             runs = move restored
-            ws_settle(mut runs,committed,std.sys.Clock.now())
+            settle(mut runs,committed,std.sys.Clock.now())
         },
         .None => {},
     }

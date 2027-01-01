@@ -1,6 +1,6 @@
-namespace harness
+namespace swarm
 
-pub struct SwarmReady {
+pub struct Ready {
     pub id: str,
     pub agent: str,
     pub model: str,
@@ -9,7 +9,7 @@ pub struct SwarmReady {
     pub max_turns: u64,
 }
 
-priv fn swarm_legacy_name(name: str) -> bool {
+priv fn legacy_name(name: str) -> bool {
     if name.is_empty() || name.len() > 64 || name.contains("..") { return false }
     for i in 0..name.len() {
         let c = name.byte(i)
@@ -22,19 +22,19 @@ priv fn swarm_legacy_name(name: str) -> bool {
 // The local child host's legacy_agent operation is intentionally child-only.
 // Reuse the bounded profile reader in the parent without granting child mode.
 // Like the legacy child lookup, only HOME's installed system.md is eligible.
-priv fn swarm_legacy_system(name: str) -> Result<Option<str>,str> needs { ProfileNative, std.sys.Env } {
-    if !swarm_legacy_name(name) { return .Ok(.None) }
+priv fn legacy_system(name: str) -> Result<Option<str>,str> needs { agents.profile.Native, std.sys.Env } {
+    if !legacy_name(name) { return .Ok(.None) }
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
     if home.starts_with("/") && home.len() > 1 {
-        if !agent_registry_safe_path(home) { return .Err("unsafe legacy agent directory") }
+        if !agents.registry_safe_path(home) { return .Err("unsafe legacy agent directory") }
         for part in home.split("/") {
             if part == "." { return .Err("unsafe legacy agent directory") }
         }
         let root = "$home/.config/term-llm/agents"
-        if bundle_read(root, name, "system.md")? is .Some(raw) {
+        if agents.profile.bundle_read(root, name, "system.md")? is .Some(raw) {
             // HOME can differ from the active XDG registry. Do not reinterpret
             // a typed bundle outside that registry as a legacy profile.
-            if (bundle_read(root, name, "agent.yaml")?).is_some() { return .Ok(.None) }
+            if (agents.profile.bundle_read(root, name, "agent.yaml")?).is_some() { return .Ok(.None) }
             let system = raw.replace("\r\n", "\n")
             for c in system.chars() {
                 if (c < 0x20 && c != '\t' && c != '\n') || (c >= 0x7f && c <= 0x9f) {
@@ -42,7 +42,7 @@ priv fn swarm_legacy_system(name: str) -> Result<Option<str>,str> needs { Profil
                 }
             }
             if system.is_empty() { return .Err("installed agent profile must be plain UTF-8 text") }
-            if agent_template_directive(system) {
+            if agents.template_directive(system) {
                 return .Err("agent prompt template or include directives are unsupported; use literal instructions")
             }
             return .Ok(.Some(move system))
@@ -51,33 +51,33 @@ priv fn swarm_legacy_system(name: str) -> Result<Option<str>,str> needs { Profil
     .Ok(.None)
 }
 
-priv fn swarm_preferred_profile(cfg: CliConfig, profile: AgentProfile) -> Result<AgentProfile,str> {
-    let effective = agent_preferences(profile, cfg.profiles.settings_json)?
+priv fn preferred_profile(cfg: cmd.CliConfig, profile: agents.profile.AgentProfile) -> Result<agents.profile.AgentProfile,str> {
+    let effective = agents.preferences(profile, cfg.profiles.settings_json)?
     if !effective.skills.is_empty() { return .Err("agent skill preload is unsupported in swarm") }
     .Ok(move effective)
 }
 
-priv fn swarm_resolve_profile(cfg: CliConfig, name: str) -> Result<AgentProfile,str> needs { ProfileNative, std.sys.Env } {
+priv fn resolve_profile(cfg: cmd.CliConfig, name: str) -> Result<agents.profile.AgentProfile,str> needs { agents.profile.Native, std.sys.Env } {
     // Keep exact registry priority and errors, but defer builtin lookup until
     // after the swarm-only legacy lookup. Apply preferences only to the winner.
-    if !agent_registry_name(name) { return .Err("invalid agent lookup name") }
-    let enabled = builtin_enabled(cfg)?
-    let roots = agent_registry_roots(cfg)?
+    if !agents.registry_name(name) { return .Err("invalid agent lookup name") }
+    let enabled = agents.builtin_enabled(cfg)?
+    let roots = agents.registry_roots(cfg)?
     for root in roots {
-        if (agent_registry_read(root.path, name, name, root.source)?) is .Some(profile) {
-            return swarm_preferred_profile(cfg, profile)
+        if (agents.registry_read(root.path, name, name, root.source)?) is .Some(profile) {
+            return preferred_profile(cfg, profile)
         }
     }
-    if (swarm_legacy_system(name)?) is .Some(system) {
-        return swarm_preferred_profile(cfg, AgentProfile { key: name.clone(), name: name.clone(), system: move system })
+    if (legacy_system(name)?) is .Some(system) {
+        return preferred_profile(cfg, agents.profile.AgentProfile { key: name.clone(), name: name.clone(), system: move system })
     }
     if !enabled { return .Err("installed agent profile unavailable; builtin agents disabled") }
-    if builtin_raw(name) is .Some(profile) {
-        return swarm_preferred_profile(cfg, builtin_render(profile))
+    if agents.builtin.builtin_raw(name) is .Some(profile) {
+        return preferred_profile(cfg, agents.builtin.builtin_render(profile))
     }
     // Preserve the older generic swarm identity, which is not a Go builtin.
     if name == "default" {
-        return swarm_preferred_profile(cfg, AgentProfile {
+        return preferred_profile(cfg, agents.profile.AgentProfile {
             key: "default", name: "default", system: "You are a helpful assistant.",
         })
     }
@@ -87,7 +87,7 @@ priv fn swarm_resolve_profile(cfg: CliConfig, name: str) -> Result<AgentProfile,
 // Go resolves provider ceilings using configured aliases, catalog metadata and
 // effort variants. Until that policy is ported, reject any active ceiling
 // rather than approximating it or silently admitting a disallowed worker.
-priv fn swarm_unrestricted_provider(settings: str) -> bool fails { std.json.Bad, std.Malformed } {
+priv fn unrestricted_provider(settings: str) -> bool fails { std.json.Bad, std.Malformed } {
     let .Some(providers) = std.json.Cursor.new(settings).get_field("providers")? else { return true }
     if providers.kind()? == .Null { return true }
     let .Some(chatgpt) = providers.get_field("chatgpt")? else { return true }
@@ -97,98 +97,98 @@ priv fn swarm_unrestricted_provider(settings: str) -> bool fails { std.json.Bad,
     kind == .Null || (kind == .Array && models.next_elem()?.is_none())
 }
 
-priv fn swarm_explicit_model(cfg: CliConfig, selector: str) -> Result<str,str> {
+priv fn explicit_model(cfg: cmd.CliConfig, selector: str) -> Result<str,str> {
     if !selector.starts_with("chatgpt:") { return .Err("swarm model override must be chatgpt:MODEL") }
-    gpt_select(cfg, selector, "")
+    providers.chatgpt.select(cfg, selector, "")
 }
 
-priv fn swarm_resolve_model(cfg: CliConfig, selector: str, profile: AgentProfile) -> Result<str,str> {
+priv fn resolve_model(cfg: cmd.CliConfig, selector: str, profile: agents.profile.AgentProfile) -> Result<str,str> {
     // Planning has already resolved manifest model > CLI selector. Any winning
     // explicit selection replaces both profile fields, not just the model.
     let model = if !selector.is_empty() {
-        swarm_explicit_model(cfg, selector)?
+        explicit_model(cfg, selector)?
     } else {
-        gpt_select(cfg, profile.provider, profile.model)?
+        providers.chatgpt.select(cfg, profile.provider, profile.model)?
     }
-    let _ = builtin_model_check(profile, "chatgpt", model)?
+    let _ = agents.builtin.model_check(profile, "chatgpt", model)?
     .Ok(move model)
 }
 
-priv fn swarm_resolve_turns(explicit: i64, profile: i64) -> u64 {
-    effective_max_turns(if explicit > 0 { explicit } else { profile })
+priv fn resolve_turns(explicit: i64, profile: i64) -> u64 {
+    llm.engine.effective_max_turns(if explicit > 0 { explicit } else { profile })
 }
 
-pub fn swarm_resolve(cfg: CliConfig, plan: SwarmPlan, max_turns: i64) -> Result<Vec<SwarmReady>,str>
-needs { ProfileNative, std.sys.Env } {
+pub fn resolve(cfg: cmd.CliConfig, plan: Plan, max_turns: i64) -> Result<Vec<Ready>,str>
+needs { agents.profile.Native, std.sys.Env } {
     if max_turns < 0 { return .Err("swarm max-turns cannot be negative") }
-    let unrestricted = swarm_unrestricted_provider(cfg.profiles.settings_json) catch {
+    let unrestricted = unrestricted_provider(cfg.profiles.settings_json) catch {
         _ => false,
     }
     if !unrestricted { return .Err("nonempty or invalid providers.chatgpt.allowed_models is unsupported in swarm") }
-    let members: Vec<SwarmReady> = []
-    let profiles: Map<str,AgentProfile> = Map.new()
+    let members: Vec<Ready> = []
+    let profiles: Map<str,agents.profile.AgentProfile> = Map.new()
     for member in plan.members {
         let id = member.id.clone()
         if !profiles.contains_str(member.agent) {
-            let profile = match swarm_resolve_profile(cfg, member.agent) {
+            let profile = match resolve_profile(cfg, member.agent) {
                 .Ok(value) => value,
                 .Err(message) => return .Err("preflight $id: $message"),
             }
             profiles.insert(member.agent.clone(), move profile)
         }
         let .Some(profile) = profiles.lookup(member.agent) else { return .Err("cannot resolve swarm profile") }
-        let model = match swarm_resolve_model(cfg, member.selector, profile) {
+        let model = match resolve_model(cfg, member.selector, profile) {
             .Ok(value) => value,
             .Err(message) => return .Err("preflight $id: $message"),
         }
-        members.push(SwarmReady {
+        members.push(Ready {
             id: move id, agent: member.agent.clone(), model: move model,
             system: profile.system.clone(), prompt: member.prompt.clone(),
-            max_turns: swarm_resolve_turns(max_turns, profile.max_turns),
+            max_turns: resolve_turns(max_turns, profile.max_turns),
         })
     }
     .Ok(members)
 }
 
 test "swarm model selection uses only the winning selector and preserves effort" {
-    let cfg = CliConfig {
+    let cfg = cmd.CliConfig {
         provider: "chatgpt:gpt-global-medium", gpt_model: "gpt-slot-low",
         ask_provider: "ollama", ask_model: "ignored-ask",
         exec_provider: "ollama", exec_model: "ignored-exec",
     }
-    let local = AgentProfile { provider: "ollama", model: "not-chatgpt" }
-    assert swarm_resolve_model(cfg, "chatgpt:gpt-flag-xhigh", local).value()? == "gpt-flag-xhigh"
-    assert swarm_resolve_model(cfg, "ollama:model", AgentProfile {}).is_err()
-    assert swarm_resolve_model(cfg, "chatgpt", AgentProfile {}).is_err()
-    assert swarm_resolve_model(cfg, "chatgpt:", AgentProfile {}).is_err()
-    assert swarm_resolve_model(cfg, "", local).is_err()
-    assert swarm_resolve_model(cfg, "", AgentProfile {}).value()? == "gpt-global-medium"
-    let profile = AgentProfile { provider: "chatgpt:gpt-inline-low", model: "gpt-profile-high" }
-    assert swarm_resolve_model(cfg, "", profile).value()? == "gpt-profile-high"
-    assert swarm_resolve_model(cfg, "", AgentProfile { provider: "chatgpt" }).value()? == "gpt-slot-low"
-    assert swarm_resolve_model(CliConfig { provider: "ollama" }, "", AgentProfile { model: "gpt-model" }).is_err()
+    let local = agents.profile.AgentProfile { provider: "ollama", model: "not-chatgpt" }
+    assert resolve_model(cfg, "chatgpt:gpt-flag-xhigh", local).value()? == "gpt-flag-xhigh"
+    assert resolve_model(cfg, "ollama:model", agents.profile.AgentProfile {}).is_err()
+    assert resolve_model(cfg, "chatgpt", agents.profile.AgentProfile {}).is_err()
+    assert resolve_model(cfg, "chatgpt:", agents.profile.AgentProfile {}).is_err()
+    assert resolve_model(cfg, "", local).is_err()
+    assert resolve_model(cfg, "", agents.profile.AgentProfile {}).value()? == "gpt-global-medium"
+    let profile = agents.profile.AgentProfile { provider: "chatgpt:gpt-inline-low", model: "gpt-profile-high" }
+    assert resolve_model(cfg, "", profile).value()? == "gpt-profile-high"
+    assert resolve_model(cfg, "", agents.profile.AgentProfile { provider: "chatgpt" }).value()? == "gpt-slot-low"
+    assert resolve_model(cmd.CliConfig { provider: "ollama" }, "", agents.profile.AgentProfile { model: "gpt-model" }).is_err()
 }
 
 test "swarm checks the built-in model ceiling against the winning route" {
-    let cfg = CliConfig { provider: "chatgpt:gpt-fixture-medium" }
-    let profile = AgentProfile {
+    let cfg = cmd.CliConfig { provider: "chatgpt:gpt-fixture-medium" }
+    let profile = agents.profile.AgentProfile {
         source: "builtin", provider: "fixture-backend", model: "fixture-model",
         allowed_models: ["chatgpt:gpt-fixture-high"],
     }
-    let assignments: Vec<SwarmAssignment> = [
-        SwarmAssignment { agent: "developer", prompt: "fixture" },
-        SwarmAssignment { agent: "developer", model: "chatgpt:gpt-fixture-high", prompt: "fixture" },
+    let assignments: Vec<Assignment> = [
+        Assignment { agent: "developer", prompt: "fixture" },
+        Assignment { agent: "developer", model: "chatgpt:gpt-fixture-high", prompt: "fixture" },
     ]
-    let members = swarm_expand(assignments.view_of(), "chatgpt:gpt-fixture-low").value()?
-    assert swarm_resolve_model(cfg, "", profile).is_err()
-    assert swarm_resolve_model(cfg, members[0].selector, profile).error()?.contains("allowed_models")
-    assert swarm_resolve_model(cfg, members[1].selector, profile).value()? == "gpt-fixture-high"
-    assert swarm_resolve_model(CliConfig { gpt_type: "fixture-backend" }, members[1].selector, profile).is_err()
+    let members = expand(assignments.view_of(), "chatgpt:gpt-fixture-low").value()?
+    assert resolve_model(cfg, "", profile).is_err()
+    assert resolve_model(cfg, members[0].selector, profile).error()?.contains("allowed_models")
+    assert resolve_model(cfg, members[1].selector, profile).value()? == "gpt-fixture-high"
+    assert resolve_model(cmd.CliConfig { gpt_type: "fixture-backend" }, members[1].selector, profile).is_err()
 }
 
 test "swarm uses explicit positive turns before profile turns then the engine default" {
-    assert swarm_resolve_turns(3, 15) == 3
-    assert swarm_resolve_turns(0, 15) == 15
-    assert swarm_resolve_turns(0, 0) == 50
-    assert swarm_resolve_turns(0, -1) == 50
+    assert resolve_turns(3, 15) == 3
+    assert resolve_turns(0, 15) == 15
+    assert resolve_turns(0, 0) == 50
+    assert resolve_turns(0, -1) == 50
 }

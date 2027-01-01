@@ -1,4 +1,4 @@
-namespace harness
+namespace tools.jobtools
 
 priv const WAIT_FOR_JOBS_INVALID: str = "wait_for_jobs requires up to 8 distinct run_ids or job_ids and an optional positive integer poll_interval_seconds"
 priv const WAIT_FOR_JOBS_BUDGET: u64 = 5000000000
@@ -17,7 +17,7 @@ priv fn wait_for_jobs_ids(value: std.json.Cursor) -> Result<Vec<str>,str> fails 
     let seen: Set<str> = Set.new()
     while (cursor.next_elem()?) is .Some(item) {
         let id = item.as_str()?.trim()
-        if ids.len() >= 8 || id.len() > 128 || !web_spawn_visible(id,false) || !seen.insert(id.clone()) {
+        if ids.len() >= 8 || id.len() > 128 || !app.serve.childlifecycle.spawn_visible(id,false) || !seen.insert(id.clone()) {
             return .Err(WAIT_FOR_JOBS_INVALID)
         }
         ids.push(id.clone())
@@ -26,10 +26,10 @@ priv fn wait_for_jobs_ids(value: std.json.Cursor) -> Result<Vec<str>,str> fails 
     .Ok(move ids)
 }
 
-priv fn wait_for_jobs_decode(raw: str) -> Result<WaitForJobsArgs,str> fails { std.json.Bad, std.Malformed, OpenAiChatEncodeError } {
-    if openai_chat_check_fragment(raw)? != .Object { return .Err(WAIT_FOR_JOBS_INVALID) }
+priv fn wait_for_jobs_decode(raw: str) -> Result<WaitForJobsArgs,str> fails { std.json.Bad, std.Malformed, providers.opencompat.ChatEncodeError } {
+    if providers.opencompat.chat_check_fragment(raw)? != .Object { return .Err(WAIT_FOR_JOBS_INVALID) }
     let fields = std.json.Cursor.new(raw)
-    if !oc_assistant_unique(fields)? { return .Err(WAIT_FOR_JOBS_INVALID) }
+    if !providers.opencodego.assistant_unique(fields)? { return .Err(WAIT_FOR_JOBS_INVALID) }
     let args = WaitForJobsArgs {}
     while (fields.next_field()?) is .Some(field) {
         match field.key_str()? {
@@ -80,12 +80,12 @@ priv fn wait_for_jobs_reply(raw: str) -> WaitForJobsReply fails { std.json.Bad, 
     move reply
 }
 
-priv fn wait_for_jobs_error(code: str, message: str) -> WebAgentToolResult {
-    WebAgentToolResult { error: true, text: "{\"error\":{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}" }
+priv fn wait_for_jobs_error(code: str, message: str) -> app.serve.webagents.ToolResult {
+    app.serve.webagents.ToolResult { error: true, text: "{\"error\":{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}" }
 }
 
-priv fn wait_for_jobs_collect(watcher: std.sys.SignalWatcher, mut out: AskOutput, chat: WebChat, args: WaitForJobsArgs) -> Result<WebAgentToolResult,str>
-needs { ImageNative, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
+priv fn wait_for_jobs_collect(watcher: std.sys.SignalWatcher, mut out: app.ask.Output, chat: app.serve.sessions.Chat, args: WaitForJobsArgs) -> Result<app.serve.webagents.ToolResult,str>
+needs { image.Native, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
     // The owner never comes from provider arguments or notice text. The
     // private C scheduler verifies this tuple before reading its run store.
     let request = "{\"action\":\"wait-snapshot\",\"owner_session\":${std.json.encode(chat.id)},\"owner_agent\":${std.json.encode(chat.agent)},\"run_ids\":${std.json.encode(args.run_ids)},\"job_ids\":${std.json.encode(args.job_ids)}}"
@@ -94,7 +94,7 @@ needs { ImageNative, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
     let poll = std.sys.Poll.open() catch { _ => return .Err("cannot wait for job results") }
     defer { try std.sys.Poll.close(mut poll) }
     loop {
-        let _ = web_agent_round_check(watcher,mut out)?
+        let _ = app.serve.webagents.round_check(watcher,mut out)?
         let .Ok(raw) = queued_job_rpc(request,WAIT_FOR_JOBS_WIRE) else {
             return .Ok(wait_for_jobs_error("unavailable","Job results are unavailable"))
         }
@@ -112,11 +112,11 @@ needs { ImageNative, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
         // or timed_out. A normal terminal failed/cancelled run is actual data.
         let now = std.sys.Clock.now()
         if !reply.pending || now >= cutoff {
-            return .Ok(WebAgentToolResult { text: reply.result.clone(), error: reply.missing })
+            return .Ok(app.serve.webagents.ToolResult { text: reply.result.clone(), error: reply.missing })
         }
         let next = std.num.min(now + interval,cutoff)
         loop {
-            let _ = web_agent_round_check(watcher,mut out)?
+            let _ = app.serve.webagents.round_check(watcher,mut out)?
             let at = std.sys.Clock.now()
             if at >= next { break }
             let events: Vec<std.sys.PollEvent> = []
@@ -127,20 +127,20 @@ needs { ImageNative, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
     }
 }
 
-priv fn wait_for_jobs_execute(watcher: std.sys.SignalWatcher, mut out: AskOutput, chat: WebChat, call: CodeCall) -> Result<WebAgentHistoryPair,str>
-needs { ImageNative, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
+pub fn wait_for_jobs_execute(watcher: std.sys.SignalWatcher, mut out: app.ask.Output, chat: app.serve.sessions.Chat, call: codemode.Call) -> Result<app.serve.webagents.HistoryPair,str>
+needs { image.Native, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
     if call.name != "wait_for_jobs" { return .Err("invalid job readback tool") }
     let parsed = wait_for_jobs_parse(call.arguments)
     let shown = if parsed.is_ok() { call.arguments.clone() } else { "{}" }
-    let _ = web_agent_round_check(watcher,mut out)?
-    if !web_agent_tool_start(mut out,call.id,call.name,shown) { return .Err("cannot publish job readback activity") }
+    let _ = app.serve.webagents.round_check(watcher,mut out)?
+    if !app.serve.webagents.tool_start(mut out,call.id,call.name,shown) { return .Err("cannot publish job readback activity") }
     let result = match move parsed {
         .Ok(args) => wait_for_jobs_collect(watcher,mut out,chat,args)?,
         .Err(e) => wait_for_jobs_error("invalid_params",e),
     }
-    let _ = web_agent_round_check(watcher,mut out)?
-    if !web_agent_tool_end(mut out,call.id,!result.error) { return .Err("cannot publish job readback result") }
-    .Ok(WebAgentHistoryPair {
+    let _ = app.serve.webagents.round_check(watcher,mut out)?
+    if !app.serve.webagents.tool_end(mut out,call.id,!result.error) { return .Err("cannot publish job readback result") }
+    .Ok(app.serve.webagents.HistoryPair {
         id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
         result: result.text.clone(), failed: result.error,
     })

@@ -1,4 +1,6 @@
 #!/bin/sh
+# build.sh        build ./term-llm
+# build.sh test   type-check everything and run the native Blood tests
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd -P)
@@ -11,6 +13,8 @@ mkdir -p "$cache/tmp"
 export TMPDIR="$cache/tmp" BLOOD_DAEMON=0
 cd src
 run() { "$sdk" --db "$cache/db" --frozen "$@"; }
-run check
-run test --engine native
-run build --opt "${OPT:-2}" -o "$root/term-llm"
+case "${1:-build}" in
+    build) run build --opt "${OPT:-2}" -o "$root/term-llm" ;;
+    test) run check; run test --engine native ;;
+    *) echo "usage: scripts/build.sh [build|test]" >&2; exit 2 ;;
+esac

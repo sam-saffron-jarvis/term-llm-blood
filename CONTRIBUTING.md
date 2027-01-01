@@ -17,8 +17,8 @@ export BLOOD=/absolute/path/to/blood
 
 On a fresh machine, the first fetch provisions the locked packages and records
 local provenance; `--frozen` alone needs those receipts already present. With
-the verified packages provisioned, the build runs `check`, runs the native
-Blood tests, and produces an optimized `term-llm` using frozen resolution.
+the verified packages provisioned, the build produces an optimized `term-llm`
+using frozen resolution. It does not run tests; `make test` does.
 Use `ASK_BUILD_CACHE` to select a private build cache. The build replaces the
 binary in this checkout, not the CLI installed on your `PATH`.
 
@@ -68,7 +68,7 @@ use the checked-in assets. To refresh them, run
 ```sh
 python3 -B scripts/test.py tests/config       # one area, file, or -k TEXT
 python3 -B scripts/check_layout.py            # file placement and paths
-./scripts/verify.sh                           # both, for everything
+./scripts/verify.sh                           # layout, native tests and every CLI test
 # Add Go comparisons with a separately built reference binary:
 GO_TERM_LLM=/absolute/path/to/go-term-llm ./scripts/verify.sh
 ```

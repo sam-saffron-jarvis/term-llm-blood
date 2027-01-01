@@ -1,6 +1,6 @@
-namespace harness
+namespace app.serve.webagents
 
-priv struct WebAgentToolActivity {
+pub struct ToolActivity {
     id: str,
     name: str,
     args: str,
@@ -10,19 +10,19 @@ priv struct WebAgentToolActivity {
     ended: u64 = 0,
     elapsed: u64 = 0,
     status: str = "running",
-    progress: Option<WebChildProgress> = .None,
+    progress: Option<app.serve.childlifecycle.Progress> = .None,
     result: str = "",
 }
 
-priv fn web_agent_start_frame(tool: WebAgentToolActivity, seq: u64) -> str {
+priv fn start_frame(tool: ToolActivity, seq: u64) -> str {
     let started = tool.started
     let id = std.json.encode(tool.id)
     let name = std.json.encode(tool.name)
     let args = std.json.encode(tool.args)
-    web_frame("response.tool_exec.start", seq, "{\"call_id\":$id,\"tool_name\":$name,\"tool_arguments\":$args,\"started_at\":$started}")
+    app.serve.sessions.web_frame("response.tool_exec.start", seq, "{\"call_id\":$id,\"tool_name\":$name,\"tool_arguments\":$args,\"started_at\":$started}")
 }
 
-priv fn web_agent_end_frame(tool: WebAgentToolActivity, seq: u64) -> str {
+priv fn end_frame(tool: ToolActivity, seq: u64) -> str {
     let id = std.json.encode(tool.id)
     let name = std.json.encode(tool.name)
     let started = tool.started
@@ -32,25 +32,25 @@ priv fn web_agent_end_frame(tool: WebAgentToolActivity, seq: u64) -> str {
     // Ordinary read results stay in provider history. Delegation projects only the
     // sanitized spawn result; a detached job adds only a receipt, never raw job output.
     let extra = if tool.result.is_empty() { "" } else { ",\"output\":${std.json.encode(tool.result)}" }
-    web_frame("response.tool_exec.end", seq, "{\"call_id\":$id,\"tool_name\":$name,\"success\":$success,\"started_at\":$started,\"ended_at\":$ended,\"duration_ms\":$elapsed$extra}")
+    app.serve.sessions.web_frame("response.tool_exec.end", seq, "{\"call_id\":$id,\"tool_name\":$name,\"success\":$success,\"started_at\":$started,\"ended_at\":$ended,\"duration_ms\":$elapsed$extra}")
 }
 
-priv fn web_agent_record_start(mut run: WsRun, id: str, name: str, args: str) -> bool needs { ImageNative, std.sys.Clock } {
+priv fn record_start(mut run: app.serve.sessions.Run, id: str, name: str, args: str) -> bool needs { image.Native, std.sys.Clock } {
     if run.cancelled_requested || id.is_empty() || id.len() > 256 || name.is_empty() || name.len() > 64 || args.len() > 8192 || run.tools.len() >= 128 { return false }
     for tool in run.tools.view_of() { if tool.id == id { return false } }
-    let tool = WebAgentToolActivity { id: id.clone(), name: name.clone(), args: args.clone(), segment: run.segments.len(), started: std.sys.Clock.wall().ns.to_u64() / 1000000, monotonic_start: std.sys.Clock.now() }
-    let frame = web_agent_start_frame(tool, ws_seq(run))
+    let tool = ToolActivity { id: id.clone(), name: name.clone(), args: args.clone(), segment: run.segments.len(), started: std.sys.Clock.wall().ns.to_u64() / 1000000, monotonic_start: std.sys.Clock.now() }
+    let frame = start_frame(tool, app.serve.sessions.web_seq(run))
     run.tools.push(move tool)
-    ws_publish(mut run, frame)
+    app.serve.sessions.publish(mut run, frame)
     true
 }
 
-priv fn web_agent_tool_start(mut out: AskOutput, id: str, name: str, args: str) -> bool needs { ImageNative, std.sys.Clock } {
-    let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs, .None) else { return false }
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active, .None)
+pub fn tool_start(mut out: app.ask.Output, id: str, name: str, args: str) -> bool needs { image.Native, std.sys.Clock } {
+    let .Some(runs) = std.mem.replace<Option<app.serve.sessions.Runs>>(mut out.web_runs, .None) else { return false }
+    let active = std.mem.replace<Option<app.serve.sessions.Run>>(mut runs.active, .None)
     let ok = match move active {
         .Some(run) => {
-            let started = web_agent_record_start(mut run, id, name, args)
+            let started = record_start(mut run, id, name, args)
             runs.active = .Some(move run)
             started
         },
@@ -60,7 +60,7 @@ priv fn web_agent_tool_start(mut out: AskOutput, id: str, name: str, args: str) 
     ok
 }
 
-priv fn web_agent_record_end(mut run: WsRun, id: str, success: bool, result: str = "") -> bool needs { ImageNative, std.sys.Clock } {
+pub fn record_end(mut run: app.serve.sessions.Run, id: str, success: bool, result: str = "") -> bool needs { image.Native, std.sys.Clock } {
     for i in 0..run.tools.len() {
         if run.tools[i].id != id || run.tools[i].status != "running" { continue }
         let started = run.tools[i].started
@@ -73,24 +73,24 @@ priv fn web_agent_record_end(mut run: WsRun, id: str, success: bool, result: str
             run.tools[i].result = result.clone()
         }
         if run.tools[i].progress is .Some(progress) {
-            let terminal = web_child_progress_terminal(progress,ok,run.cancelled_requested,run.tools[i].ended)
-            let progress_frame = web_child_progress_frame(id,ws_seq(run),terminal)
+            let terminal = app.serve.childlifecycle.progress_terminal(progress,ok,run.cancelled_requested,run.tools[i].ended)
+            let progress_frame = app.serve.childlifecycle.progress_frame(id,app.serve.sessions.web_seq(run),terminal)
             run.tools[i].progress = .Some(move terminal)
-            ws_publish(mut run,progress_frame)
+            app.serve.sessions.publish(mut run,progress_frame)
         }
-        let frame = web_agent_end_frame(run.tools[i], ws_seq(run))
-        ws_publish(mut run, frame)
+        let frame = end_frame(run.tools[i], app.serve.sessions.web_seq(run))
+        app.serve.sessions.publish(mut run, frame)
         return true
     }
     false
 }
 
-priv fn web_agent_tool_end(mut out: AskOutput, id: str, success: bool, result: str = "") -> bool needs { ImageNative, std.sys.Clock } {
-    let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs, .None) else { return false }
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active, .None)
+pub fn tool_end(mut out: app.ask.Output, id: str, success: bool, result: str = "") -> bool needs { image.Native, std.sys.Clock } {
+    let .Some(runs) = std.mem.replace<Option<app.serve.sessions.Runs>>(mut out.web_runs, .None) else { return false }
+    let active = std.mem.replace<Option<app.serve.sessions.Run>>(mut runs.active, .None)
     let ok = match move active {
         .Some(run) => {
-            let ended = web_agent_record_end(mut run, id, success, result)
+            let ended = record_end(mut run, id, success, result)
             runs.active = .Some(move run)
             ended
         },
@@ -100,10 +100,10 @@ priv fn web_agent_tool_end(mut out: AskOutput, id: str, success: bool, result: s
     ok
 }
 
-// ask_receive reports cumulative text for one provider transfer, not one turn.
-priv fn web_agent_next_segment(mut out: AskOutput) -> bool {
-    let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs, .None) else { return false }
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active, .None)
+// app.ask.receive reports cumulative text for one provider transfer, not one turn.
+priv fn next_segment(mut out: app.ask.Output) -> bool {
+    let .Some(runs) = std.mem.replace<Option<app.serve.sessions.Runs>>(mut out.web_runs, .None) else { return false }
+    let active = std.mem.replace<Option<app.serve.sessions.Run>>(mut runs.active, .None)
     let ok = match move active {
         .Some(run) => {
             let size = run.text.len()
@@ -122,15 +122,15 @@ priv fn web_agent_next_segment(mut out: AskOutput) -> bool {
     ok
 }
 
-priv fn web_agent_segment_delta(run: WsRun, delta: str) -> str {
+pub fn segment_delta(run: app.serve.sessions.Run, delta: str) -> str {
     let rid = std.json.encode(run.slot.response)
     let ordinal = run.segments.len()
     let item = std.json.encode("msg_${run.slot.response}_$ordinal")
     let text = std.json.encode(delta)
-    web_frame("response.output_text.delta", ws_seq(run), "{\"response_id\":$rid,\"item_id\":$item,\"output_index\":$ordinal,\"assistant_segment_ordinal\":$ordinal,\"content_index\":0,\"delta\":$text}")
+    app.serve.sessions.web_frame("response.output_text.delta", app.serve.sessions.web_seq(run), "{\"response_id\":$rid,\"item_id\":$item,\"output_index\":$ordinal,\"assistant_segment_ordinal\":$ordinal,\"content_index\":0,\"delta\":$text}")
 }
 
-priv fn web_agent_tool_checkpoint(tool: WebAgentToolActivity, active: bool) -> str {
+priv fn tool_checkpoint(tool: ToolActivity, active: bool) -> str {
     let id = std.json.encode(tool.id)
     let name = std.json.encode(tool.name)
     let args = std.json.encode(tool.args)
@@ -148,7 +148,7 @@ priv fn web_agent_tool_checkpoint(tool: WebAgentToolActivity, active: bool) -> s
         }
     }
     if tool.progress is .Some(progress) {
-        row.push(",\"subagent_progress\":${web_child_progress_json(progress)}")
+        row.push(",\"subagent_progress\":${app.serve.childlifecycle.progress_json(progress)}")
     }
     if !tool.result.is_empty() {
         row.push(",\"result\":${std.json.encode(tool.result)}")
@@ -157,7 +157,7 @@ priv fn web_agent_tool_checkpoint(tool: WebAgentToolActivity, active: bool) -> s
     row
 }
 
-priv fn web_agent_checkpoint_messages(run: WsRun) -> str {
+pub fn checkpoint_messages(run: app.serve.sessions.Run) -> str {
     let response = std.json.encode(run.slot.response)
     let active = run.status == "in_progress"
     let at = run.slot.at
@@ -186,7 +186,7 @@ priv fn web_agent_checkpoint_messages(run: WsRun) -> str {
                 if more { group.push(",") }
                 more = true
                 if run.tools[i].status == "running" { running = true }
-                group.push(web_agent_tool_checkpoint(run.tools[i], active))
+                group.push(tool_checkpoint(run.tools[i], active))
                 i += 1
             }
             let closed = if !active || ordinal < last { "true" } else { "false" }
@@ -199,16 +199,16 @@ priv fn web_agent_checkpoint_messages(run: WsRun) -> str {
 }
 
 test "B6a sends frontend tool lifecycle and can restore it independently of replay eviction" {
-    let run = ws_test_run("agent-response")
-    let tool = WebAgentToolActivity { id: "call-fixture", name: "read_file", args: "{\n\"path\":\"some.txt\"}", segment: 0, started: 10, monotonic_start: 1 }
+    let run = app.serve.sessions.test_run("agent-response")
+    let tool = ToolActivity { id: "call-fixture", name: "read_file", args: "{\n\"path\":\"some.txt\"}", segment: 0, started: 10, monotonic_start: 1 }
     run.text = "checking"
-    let started = web_agent_start_frame(tool, ws_seq(run))
+    let started = start_frame(tool, app.serve.sessions.web_seq(run))
     assert started.contains("event: response.tool_exec.start\n") && started.contains("\"call_id\":\"call-fixture\"")
-    ws_append(mut run, started)
+    app.serve.sessions.append(mut run, started)
     run.tools.push(move tool)
-    for _ in 0..WS_REPLAY_COUNT { ws_append(mut run, "evict") }
+    for _ in 0..app.serve.sessions.REPLAY_COUNT { app.serve.sessions.append(mut run, "evict") }
     assert run.floor == 1
-    let checkpoint = std.json.Cursor.new(web_agent_checkpoint_messages(run))
+    let checkpoint = std.json.Cursor.new(checkpoint_messages(run))
     let running = checkpoint.index(1)?.field("tools")?.index(0)?
     assert running.field("id")?.as_str()? == "call-fixture"
     assert running.field("arguments")?.as_str()? == "{\n\"path\":\"some.txt\"}"
@@ -216,14 +216,14 @@ test "B6a sends frontend tool lifecycle and can restore it independently of repl
     run.tools[0].status = "error"
     run.tools[0].ended = 17
     run.tools[0].elapsed = 7
-    let ended = web_agent_end_frame(run.tools[0], ws_seq(run))
+    let ended = end_frame(run.tools[0], app.serve.sessions.web_seq(run))
     assert ended.contains("event: response.tool_exec.end\n") && ended.contains("\"success\":false")
     let archived = std.mem.replace<str>(mut run.text, "final")
     run.segments.push(move archived)
-    let settled = std.json.Cursor.new(web_agent_checkpoint_messages(run))
+    let settled = std.json.Cursor.new(checkpoint_messages(run))
     assert settled.index(0)?.field("content")?.as_str()? == "checking"
     assert settled.index(1)?.field("tools")?.index(0)?.field("status")?.as_str()? == "error"
     assert settled.index(2)?.field("assistant_segment_ordinal")?.as_u64()? == 1
     assert settled.index(2)?.field("content")?.as_str()? == "final"
-    assert web_agent_segment_delta(run, "final").contains("\"assistant_segment_ordinal\":1")
+    assert segment_delta(run, "final").contains("\"assistant_segment_ordinal\":1")
 }

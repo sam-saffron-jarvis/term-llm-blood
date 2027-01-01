@@ -1,4 +1,4 @@
-namespace harness
+namespace llm.mockprovider
 
 @derive(std.Json)
 priv struct ReplayCallTrace {
@@ -23,12 +23,12 @@ priv struct ReplayErrorTrace {
     message: str,
 }
 
-priv struct ReplayOutput {
+pub struct ReplayOutput {
     text: str,
     is_error: bool = false,
 }
 
-priv fn replay_tool_error(text: str) -> ReplayOutput {
+pub fn replay_tool_error(text: str) -> ReplayOutput {
     ReplayOutput { text: text.clone(), is_error: true }
 }
 
@@ -55,7 +55,7 @@ priv fn replay_read(path: str, start_line: i64, end_line: i64) -> ReplayOutput n
     }
     let data = bytes.view_of()
     if replay_binary_prefix(data) { return replay_read_error("BINARY_FILE", "$path appears to be a binary file") }
-    match format_read_file(data, start_line, end_line) {
+    match tools.format_read_file(data, start_line, end_line) {
         .Ok(text) => ReplayOutput { text },
         .Err(message) => replay_tool_error(message),
     }
@@ -79,21 +79,21 @@ priv fn replay_binary_prefix(data: [u8]) -> bool {
 }
 
 priv fn replay_read_error(kind: str, detail: str) -> ReplayOutput {
-    replay_tool_error(format_tool_error(kind, detail))
+    replay_tool_error(tools.format_tool_error(kind, detail))
 }
 
 priv fn replay_execute(name: str, arguments: str) -> ReplayOutput needs { std.sys.Fs } {
-    if name != "read_file" { return replay_tool_error(unknown_tool_error(name)) }
-    let args = validate_read_file_arguments(arguments)
+    if name != "read_file" { return replay_tool_error(llm.engine.unknown_tool_error(name)) }
+    let args = tools.validate_read_file_arguments(arguments)
     if args.error is .Some(error) {
         return replay_tool_error("${args.warning}$error")
     }
     let result = replay_read(args.path, args.start_line, args.end_line)
     let content = "${args.warning}${result.text}"
-    ReplayOutput { text: apply_tool_output_text_limits(content, 20000, 0), is_error: result.is_error }
+    ReplayOutput { text: tools.apply_tool_output_text_limits(content, 20000, 0), is_error: result.is_error }
 }
 
-priv fn replay_fatal(message: str) -> u8 needs { std.sys.Stdio } {
+pub fn replay_fatal(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(std.json.encode(ReplayErrorTrace { message: message.clone() }))
     1
 }
@@ -110,15 +110,15 @@ priv struct ReplayAssistantMessage {
 
 priv fn replay_request(history: Vec<str>) -> str {
     let messages = std.text.join(history, ",")
-    let spec = read_file_tool_definition_json()
+    let spec = tools.read_file_tool_definition_json()
     "{\"messages\":[$messages],\"tools\":[$spec]}"
 }
 
 priv fn replay_run(mut provider: ReplayProvider, prompt: str, max_turns: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let limit = effective_max_turns(max_turns)
+    let limit = llm.engine.effective_max_turns(max_turns)
     let history: Vec<str> = []
     let invalid_turns: u64 = 0
-    for message in assemble_ask_text_messages("", prompt) {
+    for message in app.ask.assemble_ask_text_messages("", prompt) {
         history.push(std.json.encode(message))
     }
     for turn in 0..limit {
@@ -126,35 +126,35 @@ priv fn replay_run(mut provider: ReplayProvider, prompt: str, max_turns: i64) ->
             .Ok(response) => response,
             .Err(error) => return replay_fatal(replay_error_text(error)),
         }
-        let termination = ChatTermination.new()
+        let termination = llm.engine.ChatTermination.new()
         termination.observe_finish(response.finish_reason)
         let visible = termination.observe_content(response.content, response.refusal)
-        let text = if response.reasoning.is_empty() || chat_has_visible_text(visible) { visible } else { "" }
+        let text = if response.reasoning.is_empty() || llm.engine.chat_has_visible_text(visible) { visible } else { "" }
         let has_calls = !response.tool_calls.is_empty()
-        if termination.output_limit_error("OpenAI-compatible", 0, has_calls, chat_has_visible_text(text)) is .Some(message) {
+        if termination.output_limit_error("OpenAI-compatible", 0, has_calls, llm.engine.chat_has_visible_text(text)) is .Some(message) {
             return replay_fatal(message)
         }
-        if select_final_assistant_text(.Some(text.clone()), response.tool_calls.len()) is .Some(final_text) {
+        if llm.engine.select_final_assistant_text(.Some(text.clone()), response.tool_calls.len()) is .Some(final_text) {
             std.sys.Stdio.write_out("$final_text\n") catch { std.sys.IoError { .. } => return replay_fatal("cannot write final response") }
             return 0
         }
-        let call_state = ToolDeltaState.new()
+        let call_state = llm.engine.ToolDeltaState.new()
         call_state.add(response.tool_calls.view_of())
         call_state.validate() catch {
-            ToolDeltaError.MissingID { index } => return replay_fatal("OpenAI-compatible stream missing tool call id for tool call $index"),
-            ToolDeltaError.MissingName { index } => return replay_fatal("OpenAI-compatible stream missing tool name for tool call $index"),
+            llm.engine.ToolDeltaError.MissingID { index } => return replay_fatal("OpenAI-compatible stream missing tool call id for tool call $index"),
+            llm.engine.ToolDeltaError.MissingName { index } => return replay_fatal("OpenAI-compatible stream missing tool name for tool call $index"),
         }
         let seen: Set<str> = Set.new()
         let calls: Vec<ReplayToolCall> = []
-        let invalid: Vec<Option<InvalidToolArguments>> = []
+        let invalid: Vec<Option<llm.engine.InvalidToolArguments>> = []
         let trace_arguments: Vec<str> = []
         for call in call_state.replay_calls() {
-            let id = tool_args_go_trim(call.id)
+            let id = llm.engine.tool_args_go_trim(call.id)
             if seen.insert(id) {
-                let normalized = sanitize_tool_arguments(call.arguments)
+                let normalized = llm.engine.sanitize_tool_arguments(call.arguments)
                 calls.push(ReplayToolCall {
                     id: call.id.clone(), kind: "function",
-                    function: ReplayFunction { name: call.name.clone(), arguments: tool_args_go_trim(normalized.arguments) },
+                    function: ReplayFunction { name: call.name.clone(), arguments: llm.engine.tool_args_go_trim(normalized.arguments) },
                 })
                 trace_arguments.push(normalized.arguments)
                 invalid.push(normalized.invalid)
@@ -179,21 +179,21 @@ priv fn replay_run(mut provider: ReplayProvider, prompt: str, max_turns: i64) ->
                 bad_calls += 1
                 bad_name = name.clone()
                 bad_parse = info.parse_error.clone()
-                replay_tool_error(format_invalid_tool_arguments_error(name, info, termination.reason()))
+                replay_tool_error(llm.engine.format_invalid_tool_arguments_error(name, info, termination.reason()))
             } else {
                 replay_execute(name, call.function.arguments)
             }
             let trace = ReplayResultTrace { id: call.id.clone(), name: name.clone(), content: result.text, is_error: result.is_error }
             std.sys.Stdio.eprintln(std.json.encode(trace))
-            history.push(openai_tool_result_message_json(call.id, trace.content))
+            history.push(providers.opencompat.tool_result_message_json(call.id, trace.content))
         }
-        invalid_turns = invalid_tool_argument_turns(invalid_turns, assistant.tool_calls.len(), bad_calls)
-        if invalid_turns >= MAX_INVALID_ARGUMENT_TURNS {
-            return replay_fatal(invalid_tool_argument_loop_error(invalid_turns, bad_name, bad_parse))
+        invalid_turns = llm.engine.invalid_tool_argument_turns(invalid_turns, assistant.tool_calls.len(), bad_calls)
+        if invalid_turns >= llm.engine.MAX_INVALID_ARGUMENT_TURNS {
+            return replay_fatal(llm.engine.invalid_tool_argument_loop_error(invalid_turns, bad_name, bad_parse))
         }
-        if replay_turn_exit(turn, limit, has_calls) is .TurnLimit {
-            return replay_fatal(max_turns_exceeded_error(limit))
+        if llm.engine.replay_turn_exit(turn, limit, has_calls) is .TurnLimit {
+            return replay_fatal(llm.engine.max_turns_exceeded_error(limit))
         }
     }
-    replay_fatal(max_turns_exceeded_error(limit))
+    replay_fatal(llm.engine.max_turns_exceeded_error(limit))
 }

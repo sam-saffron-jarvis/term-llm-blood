@@ -1,76 +1,76 @@
-namespace harness
+namespace app.serve.sessions
 
-priv fn ws_storage(op: u64, payload: str, cap: u64) -> str needs { ImageNative } {
+pub fn storage(op: u64, payload: str, cap: u64) -> str needs { image.Native } {
     let out = std.bytes.Bytes.zeroed(cap)
-    let n = ImageNative.web_store(op,std.bytes.of_str(payload),mut out.slice_mut(0,cap))
+    let n = image.Native.web_store(op,std.bytes.of_str(payload),mut out.slice_mut(0,cap))
     if n == 0 { return "" }
     if op == 0 { return "ok" }
     out.to_str_range(0,n) catch { _ => "" }
 }
 
-priv fn ws_open_store(persist: bool, profile: Option<WebAgentProfile>) -> bool needs { ImageNative } {
+pub fn open_store(persist: bool, profile: Option<app.serve.webagents.Profile>) -> bool needs { image.Native } {
     if profile is .Some(pinned) {
         let agent = std.json.encode(pinned.key)
         let root = std.json.encode(pinned.root)
         let workspace = std.json.encode(pinned.tools.workspace)
-        return ws_storage(0,"{\"persist\":$persist,\"agent\":$agent,\"root\":$root,\"workspace\":$workspace}",1) == "ok"
+        return storage(0,"{\"persist\":$persist,\"agent\":$agent,\"root\":$root,\"workspace\":$workspace}",1) == "ok"
     }
-    ws_storage(0,if persist { "disk" } else { "" },1) == "ok"
+    storage(0,if persist { "disk" } else { "" },1) == "ok"
 }
 
-priv fn ws_load(id: str) -> Option<WebChat> needs { ImageNative } {
+priv fn load(id: str) -> Option<Chat> needs { image.Native } {
     if id.is_empty() { return .None }
     let key = std.json.encode(id)
-    let doc = ws_storage(2,"{\"id\":$key}",4194304)
-    let chat = std.json.decode<WebChat>(doc) catch { _ => return .None }
+    let doc = storage(2,"{\"id\":$key}",4194304)
+    let chat = std.json.decode<Chat>(doc) catch { _ => return .None }
     .Some(move chat)
 }
 
-priv fn ws_meta(c: WebChat) -> WebSummary {
+priv fn meta(c: Chat) -> Summary {
     let count = c.turns.len()
     let last = if count == 0 { "" } else { c.turns[count - 1].response.clone() }
-    WebSummary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone() }
+    Summary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone() }
 }
 
-priv fn ws_bootstrap_chat(selector: str, active: Option<WsRun>, allow_number: bool = false) -> Option<WebChat> needs { ImageNative } {
+priv fn bootstrap_chat(selector: str, active: Option<Run>, allow_number: bool = false) -> Option<Chat> needs { image.Native } {
     if active is .Some(run) {
         let number = run.slot.number
         if run.fresh_session && (run.slot.id == selector || (allow_number && selector == "$number")) {
             // The first turn is not durable yet. Project canonical metadata only;
             // the response checkpoint, not session history, holds the partial text.
-            return .Some(WebChat { id: run.slot.id.clone(), number, provider: run.provider.clone(), model: run.model.clone(), title: "", created: run.slot.at, updated: run.slot.at, turns: [], agent: run.agent.clone(), root: run.root.clone(), workspace: run.workspace.clone() })
+            return .Some(Chat { id: run.slot.id.clone(), number, provider: run.provider.clone(), model: run.model.clone(), title: "", created: run.slot.at, updated: run.slot.at, turns: [], agent: run.agent.clone(), root: run.root.clone(), workspace: run.workspace.clone() })
         }
     }
-    ws_load(selector)
+    load(selector)
 }
 
-priv fn ws_query(req: WebRequest, active: Option<WsRun> = .None) -> str needs { ImageNative } {
+pub fn query(req: app.serve.Request, active: Option<Run> = .None) -> str needs { image.Native } {
     if req.path == "/v1/sessions" && !req.sid.is_empty() {
-        let .Some(chat) = ws_bootstrap_chat(req.sid,active,true) else { return "" }
+        let .Some(chat) = bootstrap_chat(req.sid,active,true) else { return "" }
         if !req.selected_owner.is_empty() && req.selected_owner != chat.id { return "" }
-        let notices = queued_job_history_notices(chat)
-        return web_selected(ws_meta(chat),chat,notices.view_of())
+        let notices = tools.jobtools.queued_job_history_notices(chat)
+        return selected(meta(chat),chat,notices.view_of())
     }
     if req.path == "/v1/sidebar" || req.path == "/v1/sessions" || req.path == "/v1/sessions/status" {
-        let raw = ws_storage(1,"",524288)
-        let rows = std.json.decode<Vec<WebSummary>>(raw) catch { _ => return "" }
-        if rows.is_empty() { return web_empty(req.path) }
-        if req.path == "/v1/sidebar" { return web_sidebar(rows.view_of()) }
-        if req.path == "/v1/sessions/status" { return web_status(rows.view_of()) }
-        return web_sessions(rows.view_of())
+        let raw = storage(1,"",524288)
+        let rows = std.json.decode<Vec<Summary>>(raw) catch { _ => return "" }
+        if rows.is_empty() { return app.serve.empty(req.path) }
+        if req.path == "/v1/sidebar" { return sidebar(rows.view_of()) }
+        if req.path == "/v1/sessions/status" { return status(rows.view_of()) }
+        return sessions(rows.view_of())
     }
     if req.path.starts_with("/v1/sessions/") {
         let sub = req.path[13..]
         let cut = sub.find("/") ?? sub.len()
-        let .Some(chat) = ws_bootstrap_chat(sub[0..cut],active) else { return "" }
-        if sub[cut..] == "/skills" { return web_inventory("/v1/skills") }
+        let .Some(chat) = bootstrap_chat(sub[0..cut],active) else { return "" }
+        if sub[cut..] == "/skills" { return app.serve.web_inventory("/v1/skills") }
         if sub[cut..] == "/tree" { return "{\"nodes\":[],\"edges\":[]}" }
         let suffix = sub[cut..]
-        let summary = ws_meta(chat)
-        if suffix == "/runtime/approvals" && !chat.agent.is_empty() { return web_agent_approval_policy(true) }
+        let summary = meta(chat)
+        if suffix == "/runtime/approvals" && !chat.agent.is_empty() { return app.serve.webagents.approval_policy(true) }
         if suffix == "/state" { return web_state(summary) }
         if suffix == "" { return web_summary(summary) }
-        return web_aux(suffix,summary)
+        return aux(suffix,summary)
     }
     ""
 }

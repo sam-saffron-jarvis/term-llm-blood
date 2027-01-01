@@ -1,8 +1,8 @@
-namespace harness
+namespace codemode
 
 // Only the interactive parent owns these bindings. In particular, no handle
 // or epoch supplied by the guest is ever used to select a worker operation.
-priv struct BridgeJob {
+pub struct BridgeJob {
     cell: str = "",
     seq: u64 = 0,
     handle: str = "",
@@ -19,7 +19,7 @@ priv struct BridgeCallback {
     resumed: bool,
 }
 
-priv fn code_bridge_callback(wire: str) -> BridgeCallback fails { std.json.Bad, std.Malformed } {
+priv fn bridge_callback(wire: str) -> BridgeCallback fails { std.json.Bad, std.Malformed } {
     let doc = std.json.Cursor.new(wire)
     BridgeCallback {
         cell: doc.field("cell_id")?.as_str()?, seq: doc.field("request_id")?.as_u64()?,
@@ -29,18 +29,18 @@ priv fn code_bridge_callback(wire: str) -> BridgeCallback fails { std.json.Bad, 
     }
 }
 
-priv fn code_bridge_stop(mut s: ChatState) needs { SwarmNative } {
-    if !s.code_bridge_job.handle.is_empty() { code_bridge_swarm_cancel(s.code_bridge_job.handle) }
+priv fn bridge_stop(mut s: app.chat.State) needs { swarm.Native } {
+    if !s.code_bridge_job.handle.is_empty() { bridge_swarm_cancel(s.code_bridge_job.handle) }
     s.code_bridge_job = BridgeJob {}
-    background_team_reset()
+    tools.agentrun.background_team_reset()
 }
 
-priv fn code_bridge_expire_job(mut s: ChatState) needs { SwarmNative, std.sys.Clock } {
-    if !s.code_bridge_job.handle.is_empty() && std.sys.Clock.now() / 1000000 >= s.code_bridge_job.wall_ms { code_bridge_stop(mut s) }
+pub fn bridge_expire_job(mut s: app.chat.State) needs { swarm.Native, std.sys.Clock } {
+    if !s.code_bridge_job.handle.is_empty() && std.sys.Clock.now() / 1000000 >= s.code_bridge_job.wall_ms { bridge_stop(mut s) }
 }
 
-priv fn code_bridge_catalog(s: ChatState) -> Result<str,str> {
-    let roster = code_bridge_dispatch_catalog(s)?
+priv fn bridge_catalog(s: app.chat.State) -> Result<str,str> {
+    let roster = bridge_dispatch_catalog(s)?
     if !roster.starts_with("[") || !roster.ends_with("]") { return .Err("Invalid bridge catalogue") }
     if s.code_bridge_team_cap < 2 { return .Ok(move roster) }
     // Deliberately hidden from tools/describeTools: a distinct, typed API.
@@ -53,18 +53,18 @@ priv fn code_bridge_catalog(s: ChatState) -> Result<str,str> {
 // None means only that a pending team needs another positive observation.
 // The parent never starts the same (epoch,cell,seq) twice, even if the child
 // has not yet read its reply, the provider times out or the next wait fails.
-priv fn code_bridge_service(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, req: BridgeCallback, turn_ms: u64) -> Result<Option<str>,str>
-needs { SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+priv fn bridge_service(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, req: BridgeCallback, turn_ms: u64) -> Result<Option<str>,str>
+needs { swarm.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     let wall = std.num.min(req.wall_ms, turn_ms)
     let deadline = std.num.min(wall, req.deadline_ms)
     while s.paste.active || s.paste.opener != 0 {
         if std.sys.Clock.now() / 1000000 >= deadline { return .Err("interrupted") }
-        let _ = background_wait_pause(watcher, mut s)?
+        let _ = tools.agentrun.background_wait_pause(watcher, mut s)?
     }
-    if !code_bridge_active(s) || std.sys.Clock.now() / 1000000 >= wall { return .Err("Bridge grant expired") }
+    if !bridge_active(s) || std.sys.Clock.now() / 1000000 >= wall { return .Err("Bridge grant expired") }
     if req.name != "swarm.run" {
         if req.resumed { return .Err("Unexpected host request replay") }
-        let result = code_bridge_dispatch(watcher, mut s, cfg, req.name, req.args, wall)?
+        let result = bridge_dispatch(watcher, mut s, cfg, req.name, req.args, wall)?
         return .Ok(.Some(move result))
     }
     if req.resumed {
@@ -73,32 +73,32 @@ needs { SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Cl
         }
     } else {
         if !s.code_bridge_job.handle.is_empty() { return .Err("A bridge team is already pending") }
-        let handle = code_bridge_swarm_start(watcher, mut s, cfg, req.args, deadline)?
+        let handle = bridge_swarm_start(watcher, mut s, cfg, req.args, deadline)?
         s.code_bridge_job = BridgeJob { cell: req.cell.clone(), seq: req.seq, handle: move handle, wall_ms: req.wall_ms }
     }
     loop {
-        background_team_tick()
-        if code_bridge_swarm_poll(s.code_bridge_job.handle)? is .Some(result) {
+        tools.agentrun.background_team_tick()
+        if bridge_swarm_poll(s.code_bridge_job.handle)? is .Some(result) {
             s.code_bridge_job = BridgeJob {}
             return .Ok(.Some(move result))
         }
         let now = std.sys.Clock.now() / 1000000
         if now >= deadline { return .Ok(.None) }
-        let _ = background_wait_pause(watcher, mut s, std.num.min(50, deadline - now) * 1000000)?
+        let _ = tools.agentrun.background_wait_pause(watcher, mut s, std.num.min(50, deadline - now) * 1000000)?
     }
 }
 
-priv fn code_bridge_run_call(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, c: CodeCall, budget_ms: u64) -> Result<str,str>
-needs { CodeNative, SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
-    let _ = code_chat_signal(watcher)?
-    if !code_bridge_active(s) { return .Err("Code Mode host bridge unavailable") }
+priv fn bridge_run_call(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, c: Call, budget_ms: u64) -> Result<str,str>
+needs { Native, swarm.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let _ = chat_signal(watcher)?
+    if !bridge_active(s) { return .Err("Code Mode host bridge unavailable") }
     let epoch = s.code_bridge_epoch
     let now = std.sys.Clock.now() / 1000000
     let turn_ms = now + budget_ms
-    code_bridge_expire_job(mut s)
-    let roster = code_bridge_catalog(s)?
+    bridge_expire_job(mut s)
+    let roster = bridge_catalog(s)?
     let buffer = std.bytes.Bytes.zeroed(256 * 1024)
-    let n = CodeNative.code_bridge_run(std.bytes.of_str(c.name), std.bytes.of_str(c.arguments), std.bytes.of_str(roster),
+    let n = Native.code_bridge_run(std.bytes.of_str(c.name), std.bytes.of_str(c.arguments), std.bytes.of_str(roster),
         epoch, budget_ms, mut buffer.slice_mut(0, buffer.len()))
     let invalid = "Invalid Code Mode bridge response; do not repeat effects"
     loop {
@@ -108,27 +108,27 @@ needs { CodeNative, SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env
         let doc = std.json.Cursor.new(wire)
         let status = doc.str_or("status", "") catch { _ => return .Err(invalid) }
         if status != "callback" {
-            if !(code_receipt_valid(wire) catch { _ => false }) { return .Err(invalid) }
+            if !(receipt_valid(wire) catch { _ => false }) { return .Err(invalid) }
             let cell = doc.str_or("cell_id", "") catch { _ => "" }
             if !cell.is_empty() && cell == s.code_bridge_job.cell && status != "running" && status != "yielded" {
-                code_bridge_stop(mut s)
+                bridge_stop(mut s)
             }
-            let _ = code_chat_signal(watcher)?
+            let _ = chat_signal(watcher)?
             return .Ok(move wire)
         }
-        let req = code_bridge_callback(wire) catch { _ => return .Err(invalid) }
-        let _ = code_chat_signal(watcher)?
-        let reply = match code_bridge_service(watcher, mut s, cfg, req, turn_ms) {
+        let req = bridge_callback(wire) catch { _ => return .Err(invalid) }
+        let _ = chat_signal(watcher)?
+        let reply = match bridge_service(watcher, mut s, cfg, req, turn_ms) {
             .Ok(.Some(result)) => move result,
             .Ok(.None) => {
-                n = CodeNative.code_bridge_yield(std.bytes.of_str(req.cell), epoch, req.seq, mut buffer.slice_mut(0, buffer.len()))
+                n = Native.code_bridge_yield(std.bytes.of_str(req.cell), epoch, req.seq, mut buffer.slice_mut(0, buffer.len()))
                 continue
             },
             .Err(error) => {
                 let pending_team = s.code_bridge_job.cell == req.cell && s.code_bridge_job.seq == req.seq
-                if pending_team { code_bridge_stop(mut s) }
+                if pending_team { bridge_stop(mut s) }
                 if error == "exit" || error == "interrupted" {
-                    let _ = CodeNative.code_bridge_resolve(std.bytes.of_str(req.cell), epoch, req.seq, std.bytes.of_str(""), mut buffer.slice_mut(0, buffer.len()))
+                    let _ = Native.code_bridge_resolve(std.bytes.of_str(req.cell), epoch, req.seq, std.bytes.of_str(""), mut buffer.slice_mut(0, buffer.len()))
                     // Abandonment consumes the terminal receipt. Keep its
                     // warning in the failed turn, not only the transient footer;
                     // the normal interrupted path suppresses provider replay.
@@ -140,6 +140,6 @@ needs { CodeNative, SwarmNative, McpNative, MdParser, ProfileNative, std.sys.Env
                 if error.contains("denied") { r#"{"error":"denied"}"# } else { r#"{"error":"tool_unavailable"}"# }
             },
         }
-        n = CodeNative.code_bridge_resolve(std.bytes.of_str(req.cell), epoch, req.seq, std.bytes.of_str(reply), mut buffer.slice_mut(0, buffer.len()))
+        n = Native.code_bridge_resolve(std.bytes.of_str(req.cell), epoch, req.seq, std.bytes.of_str(reply), mut buffer.slice_mut(0, buffer.len()))
     }
 }

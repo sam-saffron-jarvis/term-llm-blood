@@ -1,7 +1,7 @@
-namespace harness
+namespace swarm
 
 @derive(std.Json)
-priv struct ForegroundMemberReceipt {
+pub struct ForegroundMemberReceipt {
     id: str,
     agent: str,
     model: str,
@@ -16,7 +16,7 @@ priv struct ForegroundTeamReceipt {
     members: Vec<ForegroundMemberReceipt>,
 }
 
-priv fn foreground_member_receipt(member: SwarmReady, status: str, output: str, error: str) -> ForegroundMemberReceipt {
+pub fn foreground_member_receipt(member: Ready, status: str, output: str, error: str) -> ForegroundMemberReceipt {
     ForegroundMemberReceipt {
         id: member.id.clone(), agent: member.agent.clone(), model: member.model.clone(),
         provider: "chatgpt", status: status.clone(), output: output.clone(), error: error.clone(),
@@ -38,16 +38,16 @@ fails { std.sys.IoError } {
         // The composer is in raw mode: Ctrl-C is a key, not a signal.
         // Use the busy/modal reader so escape sequences and pastes do not
         // cross over to the composer as ordinary queued keystrokes.
-        let .Ok(key) = chat_key() else { return .Err("exit") }
+        let .Ok(key) = tui.chat.chat_key() else { return .Err("exit") }
         if key == "<eof>" { return .Err("exit") }
         if key == "<ctrl-c>" || key == "<esc>" { return .Err("interrupted") }
     }
     .Ok(())
 }
 
-priv fn foreground_swarm_execute(watcher: std.sys.SignalWatcher, members: [SwarmReady], packets: [str], workspace_fd: i64,
+priv fn foreground_swarm_execute(watcher: std.sys.SignalWatcher, members: [Ready], packets: [str], workspace_fd: i64,
                        build: bool = false, test_command: str = "") -> Result<str,str>
-needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock }
+needs { Native, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock }
 fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { try std.sys.Poll.close(mut poll) }
@@ -59,35 +59,35 @@ fails { std.sys.IoError } {
     // Propagate both poll I/O failures and the returned cancellation Result.
     let _ = (foreground_swarm_check(watcher, mut poll, mut events, 0)?)?
     if build {
-        let _ = swarm_native("begin_build", test_command, workspace_fd.to_u64())?
+        let _ = native("begin_build", test_command, workspace_fd.to_u64())?
     } else if workspace_fd >= 0 {
-        let _ = swarm_native("begin_workspace", "board", workspace_fd.to_u64())?
+        let _ = native("begin_workspace", "board", workspace_fd.to_u64())?
     } else {
-        let _ = swarm_native("begin", "board")?
+        let _ = native("begin", "board")?
     }
     // stop kills/reaps workers and releases the board and native workspace
     // pin on every exit path. This tool never writes standalone receipts.
-    defer { let _ = swarm_native("stop") }
-    if !build || members.len() > 1 { let _ = swarm_board_seed(members)? }
+    defer { let _ = native("stop") }
+    if !build || members.len() > 1 { let _ = board_seed(members)? }
 
     let receipts: Vec<ForegroundMemberReceipt> = []
-    let evidence: Vec<BuildTeamEvidence> = []
+    let evidence: Vec<tools.agentrun.builder.TeamEvidence> = []
     let test_approved = !test_command.is_empty()
     for member in members {
         receipts.push(foreground_member_receipt(member, "not_started", "", ""))
-        if build { evidence.push(build_missing_team_evidence(false, test_approved)) }
+        if build { evidence.push(tools.agentrun.builder.missing_team_evidence(false, test_approved)) }
     }
     let active = 0u64
     let failure = ""
     // The worker deadline starts after transport initialization. Bound that
     // startup too, with a small grace window before the parent reaps.
-    let deadline = std.sys.Clock.now() + SWARM_TRANSFER_NS + 5_000_000_000
+    let deadline = std.sys.Clock.now() + TRANSFER_NS + 5_000_000_000
     // Admit the whole approved roster before waiting for any worker, so
     // members may rendezvous on the board regardless of roster order.
     for slot in 0..packets.len() {
         let _ = (foreground_swarm_check(watcher, mut poll, mut events, 0)?)?
-        if build { evidence[slot] = build_missing_team_evidence(true, test_approved) }
-        if swarm_native("spawn", packets[slot], slot).is_err() {
+        if build { evidence[slot] = tools.agentrun.builder.missing_team_evidence(true, test_approved) }
+        if native("spawn", packets[slot], slot).is_err() {
             // The attempt may have taken effect before an invalid reply.
             // Do not retry or report this member as definitively not started.
             receipts[slot] = foreground_member_receipt(members[slot], "aborted", "", "swarm launch failed")
@@ -105,10 +105,10 @@ fails { std.sys.IoError } {
         }
         for slot in 0..members.len() {
             if receipts[slot].status != "running" { continue }
-            let outcome: Result<SwarmOutcome,str> = match swarm_native("poll", "", slot) {
+            let outcome: Result<Outcome,str> = match native("poll", "", slot) {
                 .Ok(packet) => {
                     if packet.is_empty() { continue }
-                    swarm_run_outcome(packet)
+                    run_outcome(packet)
                 },
                 .Err("member process failed") => .Err("member process failed"),
                 .Err(_) => {
@@ -125,9 +125,9 @@ fails { std.sys.IoError } {
                     } else {
                         // A terminal poll proves the worker exited. Only then
                         // can native safely verify the final clone and release it.
-                        match build_swarm_evidence(slot, test_approved) {
+                        match tools.agentrun.builder.swarm_evidence(slot, test_approved) {
                             .Ok(result) => {
-                                let receipt = build_team_settle(members[slot], value, result)
+                                let receipt = tools.agentrun.builder.team_settle(members[slot], value, result)
                                 evidence[slot] = move result
                                 move receipt
                             },
@@ -143,7 +143,7 @@ fails { std.sys.IoError } {
     }
     let _ = (foreground_swarm_check(watcher, mut poll, mut events, 0)?)?
     if !failure.is_empty() {
-        let _ = swarm_native("reap")?
+        let _ = native("reap")?
         for slot in 0..members.len() {
             let status = receipts[slot].status.clone()
             if status == "running" || status == "not_started" {
@@ -151,15 +151,15 @@ fails { std.sys.IoError } {
             }
         }
     }
-    if build { return build_team_receipt(receipts.view_of(), evidence.view_of()) }
+    if build { return tools.agentrun.builder.team_receipt(receipts.view_of(), evidence.view_of()) }
     .Ok(std.json.encode(ForegroundTeamReceipt { members: move receipts }))
 }
 
 /// Execute one already approved roster using the open parent proxy. Each
 /// invocation creates a new board, native worker pool, and ordered receipt.
-pub fn foreground_swarm_run(watcher: std.sys.SignalWatcher, members: [SwarmReady], path: str, base: str,
+pub fn foreground_swarm_run(watcher: std.sys.SignalWatcher, members: [Ready], path: str, base: str,
                   workspace_fd: i64, reader_sets: [str]) -> Result<str,str>
-needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+needs { Native, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
     if members.len() < 2 || members.len() > 8 { return .Err("invalid approved swarm roster") }
     let scoped = workspace_fd >= 0
     if (scoped && reader_sets.len() != members.len()) || (!scoped && (workspace_fd != -1 || !reader_sets.is_empty())) {
@@ -179,8 +179,8 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock
                 tools.push(reader.clone())
             }
         }
-        let packet = swarm_run_job(members[slot], tools.view_of(), path, base, slot)
-        if swarm_job_decode_scoped(packet, scoped).is_err() { return .Err("invalid approved swarm worker job") }
+        let packet = run_job(members[slot], tools.view_of(), path, base, slot)
+        if job_decode_scoped(packet, scoped).is_err() { return .Err("invalid approved swarm worker job") }
         packets.push(move packet)
     }
     foreground_swarm_execute(watcher, members, packets.view_of(), workspace_fd) catch {
@@ -191,9 +191,9 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock
 /// Execute one or two explicitly approved builders. Unlike the reader entry
 /// point, the supplied per-member tool sets may include approved mutators.
 /// A single builder still uses the native supervisor but gets no board tools.
-pub fn foreground_build_run(watcher: std.sys.SignalWatcher, members: [SwarmReady], path: str, base: str,
+pub fn foreground_build_run(watcher: std.sys.SignalWatcher, members: [Ready], path: str, base: str,
                         workspace_fd: i64, tool_sets: [str], test_command: str) -> Result<str,str>
-needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+needs { Native, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
     if members.len() < 1 || members.len() > 2 || tool_sets.len() != members.len() || workspace_fd < 0 {
         return .Err("invalid approved builder roster")
     }
@@ -207,18 +207,18 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock
         if selected.is_empty() || selected.ends_with(",") {
             return .Err("invalid approved builder tools")
         }
-        let tools: Vec<str> = []
+        let tool_names: Vec<str> = []
         if members.len() == 2 {
-            tools.push("board_read")
-            tools.push("board_post")
+            tool_names.push("board_read")
+            tool_names.push("board_post")
         }
         for name in selected.split(",") {
             if name != "read_file" && name != "glob" && name != "grep" && name != "edit_file" &&
                name != "write_file" && name != "shell" { return .Err("invalid approved builder tools") }
-            tools.push(name.clone())
+            tool_names.push(name.clone())
         }
-        let packet = swarm_run_job(member, tools.view_of(), path, base, slot)
-        if build_swarm_job_decode(packet, !test_command.is_empty()).is_err() {
+        let packet = run_job(member, tool_names.view_of(), path, base, slot)
+        if tools.agentrun.builder.swarm_job_decode(packet, !test_command.is_empty()).is_err() {
             return .Err("invalid approved builder job")
         }
         packets.push(move packet)
@@ -229,7 +229,7 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio, std.sys.Poll, std.sys.Clock
 }
 
 test "S52 receipts preserve worker text as data in roster order" {
-    let member = SwarmReady {
+    let member = Ready {
         id: "w01", agent: "developer", model: "gpt-6.2-sol-medium", system: "private system",
         prompt: "private prompt", max_turns: 4,
     }

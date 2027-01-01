@@ -1,12 +1,12 @@
-namespace harness
+namespace providers.agyacp
 
-priv const ACP_RPC_FAILURE: str = "agy-bin: ACP request failed"
-priv const ACP_RATE_LIMIT: str = "agy-bin: Antigravity reported a quota/rate limit"
+priv const RPC_FAILURE: str = "agy-bin: ACP request failed"
+priv const RATE_LIMIT: str = "agy-bin: Antigravity reported a quota/rate limit"
 
-priv fn acp_error_fields(raw: str) -> Option<(i64,str)> fails { std.json.Bad } {
+priv fn error_fields(raw: str) -> Option<(i64,str)> fails { std.json.Bad } {
     let docs = std.json.Cursor.new(raw)
     let .Some(root) = docs.next_doc()? else { return .None }
-    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? { return .None }
+    if !docs.at_end() || root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? { return .None }
     let code = root.field("code")?
     if code.kind()? != .Number { return .None }
     // Do not coerce decimals or exponents to the same RPC integer code.
@@ -17,16 +17,16 @@ priv fn acp_error_fields(raw: str) -> Option<(i64,str)> fails { std.json.Bad } {
 }
 
 // Match Go EqualFold against the ASCII protocol phrases and supported model ID.
-priv fn acp_error_fold(text: str) -> str {
+priv fn error_fold(text: str) -> str {
     std.text.ascii_lower_str(text).replace("ſ", "s").replace("K", "k")
 }
 
 // A normal answer can discuss these issues. Match only an entire short notice;
 // the caller must also ensure no tool was called in this turn.
 priv fn acp_notice(text: str) -> Option<str> {
-    let notice = ask_flag_trim_space(text)
+    let notice = app.ask.flag_trim_space(text)
     if notice.len() > 512 || notice.contains("\n") || notice.contains("\r") { return .None }
-    let folded = acp_error_fold(notice)
+    let folded = error_fold(notice)
     let start: u64 = if folded.starts_with("error: ") { 7 } else { 0 }
     let end = if folded.ends_with(".") { folded.len() - 1 } else { folded.len() }
     if start > end { return .None }
@@ -36,7 +36,7 @@ priv fn acp_notice(text: str) -> Option<str> {
         "you have reached the quota limit for this model" |
         "you have reached your quota limit for this model" |
         "resource_exhausted: capacity unavailable" |
-        "you have exhausted your capacity on this model" => .Some(ACP_RATE_LIMIT),
+        "you have exhausted your capacity on this model" => .Some(RATE_LIMIT),
         "this service has been disabled for violation of the terms of service" |
         "this service has been disabled in this account for violation of the terms of service" =>
             .Some("agy-bin: Antigravity access disabled for violation of the terms of service"),
@@ -46,48 +46,48 @@ priv fn acp_notice(text: str) -> Option<str> {
 
 // Never expose ACP message/data or forward them to the user, even directly.
 priv fn acp_error(error: str, delegated: bool) -> str {
-    let fields = acp_error_fields(error) catch { _ => return ACP_RPC_FAILURE }
-    let .Some((code, message)) = fields else { return ACP_RPC_FAILURE }
+    let fields = error_fields(error) catch { _ => return RPC_FAILURE }
+    let .Some((code, message)) = fields else { return RPC_FAILURE }
     if code == -32000 && std.text.lower(message).contains("authentication required") {
         if delegated {
             return "agy-bin: authentication required; ask the proxy operator to enroll or renew the shared login"
         }
         return "agy-bin safe mode: authentication required; run `term-llm agy-login`"
     }
-    if code == 429 { return ACP_RATE_LIMIT }
-    acp_notice(message) ?? ACP_RPC_FAILURE
+    if code == 429 { return RATE_LIMIT }
+    acp_notice(message) ?? RPC_FAILURE
 }
 
 // The caller may use this only for a failed bare-model selection before prompt.
-priv fn acp_unknown_model(error: str, base: str) -> bool {
+priv fn unknown_model(error: str, base: str) -> bool {
     if base.is_empty() { return false }
-    let fields = acp_error_fields(error) catch { _ => return false }
+    let fields = error_fields(error) catch { _ => return false }
     let .Some((code, message)) = fields else { return false }
-    code == -32602 && acp_error_fold(ask_flag_trim_space(message)) == acp_error_fold("Unknown model ID: $base")
+    code == -32602 && error_fold(app.ask.flag_trim_space(message)) == error_fold("Unknown model ID: $base")
 }
 
 test "ACP errors report static authentication, quota and generic diagnostics" {
     let auth = "{\"code\":-32000,\"message\":\"AUTHENTICATION REQUIRED: private fixture\",\"data\":{\"detail\":\"private fixture\"}}"
     assert acp_error(auth, false) == "agy-bin safe mode: authentication required; run `term-llm agy-login`"
     assert acp_error(auth, true) == "agy-bin: authentication required; ask the proxy operator to enroll or renew the shared login"
-    assert acp_error("{\"code\":-32001,\"message\":\"Authentication required\"}", false) == ACP_RPC_FAILURE
-    assert acp_error("{\"code\":429,\"message\":\"private fixture\"}", true) == ACP_RATE_LIMIT
-    assert acp_error("{\"code\":-32000,\"message\":\"Error: Quota exceeded.\"}", false) == ACP_RATE_LIMIT
-    assert acp_error("{\"code\":-32000,\"message\":\"private fixture: quota exceeded\"}", true) == ACP_RPC_FAILURE
+    assert acp_error("{\"code\":-32001,\"message\":\"Authentication required\"}", false) == RPC_FAILURE
+    assert acp_error("{\"code\":429,\"message\":\"private fixture\"}", true) == RATE_LIMIT
+    assert acp_error("{\"code\":-32000,\"message\":\"Error: Quota exceeded.\"}", false) == RATE_LIMIT
+    assert acp_error("{\"code\":-32000,\"message\":\"private fixture: quota exceeded\"}", true) == RPC_FAILURE
 }
 
 test "ACP retries only exact integer bare-model refusals" {
     let model = "gemini-4-neon"
     let exact = "{\"code\":-32602,\"message\":\"Unknown model ID: gemini-4-neon\"}"
-    assert acp_unknown_model(exact, model)
-    assert acp_unknown_model("{\"code\":-32602,\"message\":\"\\u00a0UNKNOWN MODEL ID: GEMINI-4-NEON\\t\"}", model)
-    assert !acp_unknown_model(exact, "gemini-4-neon-high")
-    assert !acp_unknown_model(exact, "")
+    assert unknown_model(exact, model)
+    assert unknown_model("{\"code\":-32602,\"message\":\"\\u00a0UNKNOWN MODEL ID: GEMINI-4-NEON\\t\"}", model)
+    assert !unknown_model(exact, "gemini-4-neon-high")
+    assert !unknown_model(exact, "")
     for raw in ["{\"code\":-32000,\"message\":\"Unknown model ID: gemini-4-neon\"}",
         "{\"code\":-32602,\"message\":\"Unknown model ID: gemini-4-neon-high\"}",
         "{\"code\":-32602,\"message\":\"Unknown model ID: gemini-4-neon.\"}",
         "{\"code\":-32602,\"message\":\"invalid session\"}"] {
-        assert !acp_unknown_model(raw, model)
+        assert !unknown_model(raw, model)
     }
 }
 
@@ -98,14 +98,14 @@ test "ACP error parsing fails closed on malformed or ambiguous data" {
         "{\"code\":-32602,\"message\":null}", "{\"code\":-32602,$msg}{}",
         "{\"code\":-32602,\"co\\u0064e\":-32602,$msg}",
         "{\"code\":-32602,$msg,\"data\":[{\"one\":1,\"one\":2}]}"] {
-        assert !acp_unknown_model(raw, "gemini-4-neon")
-        assert acp_error(raw, false) == ACP_RPC_FAILURE
+        assert !unknown_model(raw, "gemini-4-neon")
+        assert acp_error(raw, false) == RPC_FAILURE
     }
 }
 
 test "ACP notice matching does not mistake answer prose for errors" {
-    assert acp_notice("  ERROR: You have reached your quota limit for this model.\t") == .Some(ACP_RATE_LIMIT)
-    assert acp_notice("RESOURCE_EXHAUSTED: capacity unavailable") == .Some(ACP_RATE_LIMIT)
+    assert acp_notice("  ERROR: You have reached your quota limit for this model.\t") == .Some(RATE_LIMIT)
+    assert acp_notice("RESOURCE_EXHAUSTED: capacity unavailable") == .Some(RATE_LIMIT)
     assert acp_notice("This service has been disabled in this account for violation of the Terms of Service.") ==
         .Some("agy-bin: Antigravity access disabled for violation of the terms of service")
     for text in ["The quota limit can be configured.", "Quote: Quota exceeded", "Quota exceeded\nMore text",

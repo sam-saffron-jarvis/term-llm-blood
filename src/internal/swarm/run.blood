@@ -1,8 +1,8 @@
-namespace harness
+namespace swarm
 
-priv enum SwarmRunSlot { Queued, Running, Emitted }
+priv enum RunSlot { Queued, Running, Emitted }
 
-priv fn swarm_run_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str>
+priv fn run_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str>
 needs { std.sys.Signals } {
     let signal = std.sys.Signals.try_recv(watcher) catch {
         std.sys.IoError { .. } => return .Err("swarm: cannot check for interruption"),
@@ -11,34 +11,34 @@ needs { std.sys.Signals } {
     .Ok(true)
 }
 
-priv fn swarm_run_job(member: SwarmReady, tools: [str], path: str, base: str, slot: u64) -> str {
+pub fn run_job(member: Ready, tools: [str], path: str, base: str, slot: u64) -> str {
     let names: Vec<str> = []
     for name in tools { names.push(name.clone()) }
-    std.json.encode(SwarmJob {
+    std.json.encode(Job {
         config_path: path.clone(), base: base.clone(), model: member.model.clone(),
         system: member.system.clone(), prompt: member.prompt.clone(), id: member.id.clone(),
         member: slot + 1, max_turns: member.max_turns, tools: names,
     })
 }
 
-priv fn swarm_run_outcome(packet: str) -> Result<SwarmOutcome,str> {
+priv fn run_outcome(packet: str) -> Result<Outcome,str> {
     let invalid = "invalid worker outcome"
-    let outcome = std.json.decode<SwarmOutcome>(packet) catch { _ => return .Err(invalid) }
+    let outcome = std.json.decode<Outcome>(packet) catch { _ => return .Err(invalid) }
     // The private worker uses this same encoder. Require exactly its packet
     // (apart from framing whitespace), not a prefix, duplicate keys, or extras.
     if std.json.encode(outcome) != packet.trim() { return .Err(invalid) }
     if outcome.error.is_empty() {
-        if ask_input_is_blank(outcome.output) || outcome.output.contains("\0") { return .Err(invalid) }
+        if app.ask.input_is_blank(outcome.output) || outcome.output.contains("\0") { return .Err(invalid) }
         if outcome.output.len() > 8 * 1024 { return .Err("worker output exceeds 8 KiB") }
-    } else if !outcome.output.is_empty() || ask_input_is_blank(outcome.error) {
+    } else if !outcome.output.is_empty() || app.ask.input_is_blank(outcome.error) {
         return .Err(invalid)
     }
     .Ok(outcome)
 }
 
-priv fn swarm_schedule(watcher: std.sys.SignalWatcher, members: [SwarmReady], tools: [str], path: str, base: str,
-                       limit: u64, json: bool, mut slots: Vec<SwarmRunSlot>) -> Result<u64,str>
-needs { SwarmNative, std.sys.Signals, std.sys.Stdio } {
+priv fn swarm_schedule(watcher: std.sys.SignalWatcher, members: [Ready], tools: [str], path: str, base: str,
+                       limit: u64, json: bool, mut slots: Vec<RunSlot>) -> Result<u64,str>
+needs { Native, std.sys.Signals, std.sys.Stdio } {
     let next = 0u64
     let active = 0u64
     let emitted = 0u64
@@ -47,30 +47,30 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio } {
     let progress = false
     while emitted < members.len() {
         while active < limit && next < members.len() {
-            let _ = swarm_run_signal(watcher)?
+            let _ = run_signal(watcher)?
             let slot = next
             next += 1
-            let packet = swarm_run_job(members[slot], tools, path, base, slot)
-            let _ = swarm_run_signal(watcher)?
-            let _ = swarm_native("spawn", packet, slot)?
+            let packet = run_job(members[slot], tools, path, base, slot)
+            let _ = run_signal(watcher)?
+            let _ = native("spawn", packet, slot)?
             slots[slot] = .Running
             active += 1
         }
-        let _ = swarm_run_signal(watcher)?
+        let _ = run_signal(watcher)?
         if emitted == members.len() { break }
         if cursor >= next {
             cursor = 0
-            if !progress { let _ = swarm_native("pause", "", 25)? }
+            if !progress { let _ = native("pause", "", 25)? }
             progress = false
             continue
         }
         let slot = cursor
         cursor += 1
         if !(slots[slot] is .Running) { continue }
-        let outcome: Result<SwarmOutcome,str> = match swarm_native("poll", "", slot) {
+        let outcome: Result<Outcome,str> = match native("poll", "", slot) {
             .Ok(packet) => {
                 if packet.is_empty() { continue }
-                swarm_run_outcome(packet)
+                run_outcome(packet)
             },
             .Err("swarm launcher failed") => return .Err("swarm launcher failed"),
             .Err(message) => .Err(message),
@@ -79,11 +79,11 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio } {
         // before refilling it, so a broken stdout cannot launch another child.
         match outcome {
             .Ok(value) => {
-                let _ = swarm_emit(members[slot], value.output, value.error, json)?
+                let _ = emit(members[slot], value.output, value.error, json)?
                 if !value.error.is_empty() { failed += 1 }
             },
             .Err(message) => {
-                let _ = swarm_emit(members[slot], "", message, json)?
+                let _ = emit(members[slot], "", message, json)?
                 failed += 1
             },
         }
@@ -92,46 +92,46 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio } {
         emitted += 1
         progress = true
     }
-    let _ = swarm_run_signal(watcher)?
+    let _ = run_signal(watcher)?
     .Ok(failed)
 }
 
-pub fn swarm_run(watcher: std.sys.SignalWatcher, members: [SwarmReady], tools: [str], path: str, base: str,
+pub fn run(watcher: std.sys.SignalWatcher, members: [Ready], tools: [str], path: str, base: str,
                  concurrency: i64, json: bool) -> u8
-needs { SwarmNative, std.sys.Signals, std.sys.Stdio } {
-    if swarm_run_signal(watcher) is .Err(message) {
+needs { Native, std.sys.Signals, std.sys.Stdio } {
+    if run_signal(watcher) is .Err(message) {
         if message == "interrupted" { return 130 }
-        return cli_error(message)
+        return cmd.cli_error(message)
     }
     let total = members.len()
-    if swarm_native("begin", if tools.is_empty() { "" } else { "board" }) is .Err(message) {
-        return cli_error(message)
+    if native("begin", if tools.is_empty() { "" } else { "board" }) is .Err(message) {
+        return cmd.cli_error(message)
     }
     if !tools.is_empty() {
-        if swarm_board_seed(members) is .Err(message) {
-            let _ = swarm_native("stop")
-            return cli_error(message)
+        if board_seed(members) is .Err(message) {
+            let _ = native("stop")
+            return cmd.cli_error(message)
         }
     }
     // No rows are owed while discovery and board setup are still in progress.
-    if swarm_run_signal(watcher) is .Err(message) {
-        let _ = swarm_native("stop")
+    if run_signal(watcher) is .Err(message) {
+        let _ = native("stop")
         if message == "interrupted" { return 130 }
-        return cli_error(message)
+        return cmd.cli_error(message)
     }
     let limit = if concurrency == 0 { total } else { std.num.min(total, concurrency.to_u64()) }
-    let slots: Vec<SwarmRunSlot> = []
+    let slots: Vec<RunSlot> = []
     for _ in 0..total { slots.push(.Queued) }
     let result = swarm_schedule(watcher, members, tools, path, base, limit, json, mut slots)
     // Reap before the final receipts, but keep the SIGPIPE guard through them.
-    let _ = swarm_native("reap")
-    defer { let _ = swarm_native("stop") }
+    let _ = native("reap")
+    defer { let _ = native("stop") }
     match result {
         .Err("interrupted") => {
             for slot in 0..total {
                 if slots[slot] is .Emitted { continue }
                 let message = if slots[slot] is .Running { "interrupted" } else { "not started: interrupted" }
-                if swarm_emit(members[slot], "", message, json) is .Err(error) { return cli_error(error) }
+                if emit(members[slot], "", message, json) is .Err(error) { return cmd.cli_error(error) }
             }
             130
         },
@@ -139,12 +139,12 @@ needs { SwarmNative, std.sys.Signals, std.sys.Stdio } {
             let failed = 0u64
             for slot in 0..total {
                 if slots[slot] is .Emitted { continue }
-                if swarm_emit(members[slot], "", "swarm launcher failed", json) is .Err(error) { return cli_error(error) }
+                if emit(members[slot], "", "swarm launcher failed", json) is .Err(error) { return cmd.cli_error(error) }
                 failed += 1
             }
-            cli_error("swarm: launcher failed; $failed outstanding of $total members failed")
+            cmd.cli_error("swarm: launcher failed; $failed outstanding of $total members failed")
         },
-        .Err(message) => cli_error(message),
+        .Err(message) => cmd.cli_error(message),
         .Ok(failed) => {
             if failed != 0 {
                 std.sys.Stdio.eprintln("swarm: $failed of $total members failed")

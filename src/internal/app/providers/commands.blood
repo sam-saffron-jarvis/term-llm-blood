@@ -1,7 +1,7 @@
-namespace harness
+namespace app.providers
 
 @derive(std.Json)
-priv struct PvListRequest {
+priv struct ListRequest {
     command: str,
     name: str = "",
     builtin: bool = false,
@@ -11,12 +11,12 @@ priv struct PvListRequest {
     refresh: bool = false,
 }
 
-priv fn pv_list_args(args: [str]) -> Result<PvListRequest,str> {
+priv fn list_args(args: [str]) -> Result<ListRequest,str> {
     if args.is_empty() { return .Err("expected providers or models") }
     let command = args[0]
     let providers = command == "providers"
     if !providers && command != "models" { return .Err("expected providers or models") }
-    let request = PvListRequest { command: command.clone() }
+    let request = ListRequest { command: command.clone() }
     let i: u64 = 1
     let operands_only = false
     while i < args.len() {
@@ -54,79 +54,79 @@ priv fn pv_list_args(args: [str]) -> Result<PvListRequest,str> {
     .Ok(move request)
 }
 
-priv fn pv_commands(args: [str], cfg: CliConfig, path: str) -> u8
-needs { ConfigYaml, ImageNative, std.sys.Env, std.sys.Stdio } {
-    let request = match pv_list_args(args) {
+pub fn commands(args: [str], cfg: cmd.CliConfig, path: str) -> u8
+needs { config.Yaml, image.Native, std.sys.Env, std.sys.Stdio } {
+    let request = match list_args(args) {
         .Ok(value) => value,
-        .Err(message) => return cli_error(message),
+        .Err(message) => return cmd.cli_error(message),
     }
-    if request.command == "models" { request.name = pv_name(cfg, request.name) }
-    let file = config_path(path)
-    let family = if request.command == "models" { named_direct_family(cfg, request.name) } else { "" }
+    if request.command == "models" { request.name = llm.factory.provider_name(cfg, request.name) }
+    let file = config.config_path(path)
+    let family = if request.command == "models" { llm.factory.named_direct_family(cfg, request.name) } else { "" }
     let named_live = !request.stale && !family.is_empty()
-    if named_live && request.refresh { return cli_error("--refresh is only supported for ChatGPT model listings") }
+    if named_live && request.refresh { return cmd.cli_error("--refresh is only supported for ChatGPT model listings") }
     if request.command == "models" && request.name == "opencode-go" && !request.stale {
-        match oc_models(file, cfg.pv_json, request.json) {
+        match providers.opencodego.models(file, cfg.pv_json, request.json) {
             .Ok(handled) => if handled { return 0 },
-            .Err(message) => return cli_error(message),
+            .Err(message) => return cmd.cli_error(message),
         }
     }
     if request.command == "models" && !request.stale && !named_live {
         // This private index hint selects a listing adapter, not an inference
         // route. Native startup checks the original named YAML binding again.
-        let kind = agent_provider_type(cfg.pv_json, request.name) catch { std.json.Bad { .. } => return cli_error("invalid provider configuration") }
-        if request.refresh && kind == "zen" && zen_named_scoped(cfg,request.name) {
-            return cli_error("--refresh is only supported for ChatGPT model listings")
+        let kind = agents.provider_type(cfg.pv_json, request.name) catch { std.json.Bad { .. } => return cmd.cli_error("invalid provider configuration") }
+        if request.refresh && kind == "zen" && providers.zen.named_scoped(cfg,request.name) {
+            return cmd.cli_error("--refresh is only supported for ChatGPT model listings")
         }
         if request.refresh && kind == "openai" && request.name != "openai" {
-            let entry = std.json.Cursor.new(cfg.pv_json).field(request.name) catch { std.json.Bad { .. } => return cli_error("invalid provider configuration") }
-            let scoped = entry.opt_field("b8t_scoped_openai") catch { std.json.Bad { .. } => return cli_error("invalid provider configuration") }
+            let entry = std.json.Cursor.new(cfg.pv_json).field(request.name) catch { std.json.Bad { .. } => return cmd.cli_error("invalid provider configuration") }
+            let scoped = entry.opt_field("b8t_scoped_openai") catch { std.json.Bad { .. } => return cmd.cli_error("invalid provider configuration") }
             if scoped.is_some() {
-                return cli_error("--refresh is only supported for ChatGPT model listings")
+                return cmd.cli_error("--refresh is only supported for ChatGPT model listings")
             }
         }
         if request.name != "opencode-go" && kind == "opencode-go" {
-            match oc_scoped_list_models(file, request.name, cfg.pv_json, request.json, request.refresh) {
+            match providers.opencodego.scoped_list_models(file, request.name, cfg.pv_json, request.json, request.refresh) {
                 .Ok(handled) => if handled { return 0 },
-                .Err(message) => return cli_error(message),
+                .Err(message) => return cmd.cli_error(message),
             }
         }
-        match delegated_models(file, request.name, cfg.pv_json, request.json) {
+        match proxyclient.models(file, request.name, cfg.pv_json, request.json) {
             .Ok(handled) => if handled { return 0 },
-            .Err(message) => return cli_error(message),
+            .Err(message) => return cmd.cli_error(message),
         }
     }
     let wire = std.json.encode(request)
     let zen_live = request.command == "models" && !request.stale && (request.name == "zen" || family == "zen")
     let oc_live = named_live && family == "opencode-go"
-    let out = std.bytes.Bytes.zeroed(if zen_live { DELEGATED_CATALOG_BYTES + 1 } else if oc_live { 4194305 } else { 4 * 1024 * 1024 })
-    let n = ImageNative.pv_list(std.bytes.of_str(file), std.bytes.of_str(wire), mut out.slice_mut(0, out.len()))
+    let out = std.bytes.Bytes.zeroed(if zen_live { proxyclient.CATALOG_BYTES + 1 } else if oc_live { 4194305 } else { 4 * 1024 * 1024 })
+    let n = image.Native.pv_list(std.bytes.of_str(file), std.bytes.of_str(wire), mut out.slice_mut(0, out.len()))
     let invalid = "invalid native provider catalog response"
-    if n == 0 || n > out.len() { return cli_error(invalid) }
+    if n == 0 || n > out.len() { return cmd.cli_error(invalid) }
     let packet = out.view_range(0, n)
     let status = packet[0]
     // Z/O deliver successful, bounded raw direct catalogs. A malformed
     // response never falls through to the SDK or to stale discovery.
-    if status != 43u8 && status != 45u8 && !(zen_live && status == 90u8) && !(oc_live && status == 79u8) { return cli_error(invalid) }
+    if status != 43u8 && status != 45u8 && !(zen_live && status == 90u8) && !(oc_live && status == 79u8) { return cmd.cli_error(invalid) }
     let payload = packet[1..n]
-    let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return cli_error(invalid) }
+    let text = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => return cmd.cli_error(invalid) }
     for byte in payload {
-        if byte == 0u8 { return cli_error(invalid) }
+        if byte == 0u8 { return cmd.cli_error(invalid) }
     }
     if status == 90u8 || status == 79u8 {
-        let rendered = if status == 90u8 { zen_direct_catalog_output(text, cfg.pv_json, request.json, request.name) }
-            else { oc_direct_catalog_output(text, cfg.pv_json, request.name, request.json) }
+        let rendered = if status == 90u8 { providers.zen.direct_catalog_output(text, cfg.pv_json, request.json, request.name) }
+            else { providers.opencodego.direct_catalog_output(text, cfg.pv_json, request.name, request.json) }
         let output = match rendered {
             .Ok(value) => value,
-            .Err(message) => return cli_error(message),
+            .Err(message) => return cmd.cli_error(message),
         }
-        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(output)) catch { std.sys.IoError { .. } => return cli_error("cannot write stdout") }
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(output)) catch { std.sys.IoError { .. } => return cmd.cli_error("cannot write stdout") }
         return 0
     }
     if status == 45u8 {
-        if text.is_empty() { return cli_error(invalid) }
-        return cli_error(text)
+        if text.is_empty() { return cmd.cli_error(invalid) }
+        return cmd.cli_error(text)
     }
-    std.sys.Stdio.write_out_no_sigpipe(payload) catch { std.sys.IoError { .. } => return cli_error("cannot write stdout") }
+    std.sys.Stdio.write_out_no_sigpipe(payload) catch { std.sys.IoError { .. } => return cmd.cli_error("cannot write stdout") }
     0
 }

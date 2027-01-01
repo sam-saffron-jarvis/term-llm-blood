@@ -1,18 +1,18 @@
-namespace harness
+namespace app.serve.webagents
 
 // The suspended transfer owns the validated plan. Only its random interaction
 // ID can release it; no browser-supplied tool name, arguments or grants.
-priv struct WebAgentApproval {
+pub struct Approval {
     id: str, payload: str, cutoff: u64 = 0, bound_response: bool = false,
 }
-priv struct WebAgentDecision { id: str, outcome: str, at: u64, bound_response: bool = false, }
-priv struct WebAgentChoice { id: str = "", response: str = "", outcome: str = "", }
+pub struct Decision { id: str, outcome: str, at: u64, bound_response: bool = false, }
+priv struct Choice { id: str = "", response: str = "", outcome: str = "", }
 
-priv fn web_agent_choice(raw: str) -> Option<WebAgentChoice> fails { std.json.Bad, std.Malformed, OpenAiChatEncodeError } {
-    if openai_chat_check_fragment(raw)? != .Object { return .None }
+priv fn agent_choice(raw: str) -> Option<Choice> fails { std.json.Bad, std.Malformed, providers.opencompat.ChatEncodeError } {
+    if providers.opencompat.chat_check_fragment(raw)? != .Object { return .None }
     let fields = std.json.Cursor.new(raw)
-    if !oc_assistant_unique(fields)? { return .None }
-    let request = WebAgentChoice {}
+    if !providers.opencodego.assistant_unique(fields)? { return .None }
+    let request = Choice {}
     let cancelled = false
     while (fields.next_field()?) is .Some(field) {
         let value = field.value
@@ -39,19 +39,19 @@ priv fn web_agent_choice(raw: str) -> Option<WebAgentChoice> fails { std.json.Ba
     .Some(move request)
 }
 
-priv fn web_agent_receipt(item: WebAgentDecision) -> str {
+priv fn receipt(item: Decision) -> str {
     let id = std.json.encode(item.id)
     let result = std.json.encode(item.outcome)
     let at = item.at
     "{\"kind\":\"approval\",\"request_id\":$id,\"approval_id\":$id,\"outcome\":$result,\"resolved_at\":$at}"
 }
 
-priv fn web_agent_interactions(run: WsRun, snapshot: bool) -> str {
+pub fn interactions(run: app.serve.sessions.Run, snapshot: bool) -> str {
     if run.agent.is_empty() { return "" }
     let wire = ",\"resolved_interactions\":["
     for i in 0..run.decisions.len() {
         if i > 0 { wire.push(",") }
-        wire.push(web_agent_receipt(run.decisions[i]))
+        wire.push(receipt(run.decisions[i]))
     }
     wire.push("]")
     if run.pending is .Some(prompt) {
@@ -62,53 +62,53 @@ priv fn web_agent_interactions(run: WsRun, snapshot: bool) -> str {
     wire
 }
 
-priv fn web_agent_resolve(mut run: WsRun, outcome: str) needs { ImageNative, std.sys.Clock } {
-    let .Some(prompt) = std.mem.replace<Option<WebAgentApproval>>(mut run.pending,.None) else { return }
-    let item = WebAgentDecision { id: prompt.id.clone(), outcome: outcome.clone(),
+pub fn resolve(mut run: app.serve.sessions.Run, outcome: str) needs { image.Native, std.sys.Clock } {
+    let .Some(prompt) = std.mem.replace<Option<Approval>>(mut run.pending,.None) else { return }
+    let item = Decision { id: prompt.id.clone(), outcome: outcome.clone(),
         at: std.sys.Clock.wall().ns.to_u64() / 1000000, bound_response: prompt.bound_response }
-    let frame = web_frame("response.approval.resolved",ws_seq(run),web_agent_receipt(item))
+    let frame = app.serve.sessions.web_frame("response.approval.resolved",app.serve.sessions.web_seq(run),receipt(item))
     run.decisions.push(move item)
-    ws_publish(mut run,frame)
+    app.serve.sessions.publish(mut run,frame)
 }
 
-priv fn web_agent_decided(handle: u64, item: WebAgentDecision, status: str) needs { ImageNative } {
+priv fn decided(handle: u64, item: Decision, status: str) needs { image.Native } {
     let result = std.json.encode(item.outcome)
     let at = item.at
-    ws_recover_reply(handle,200,"","{\"status\":\"$status\",\"outcome\":$result,\"resolved_at\":$at}")
+    app.serve.sessions.recover_reply(handle,200,"","{\"status\":\"$status\",\"outcome\":$result,\"resolved_at\":$at}")
 }
 
-priv fn web_agent_already(handle: u64, sid: str, choice: WebAgentChoice, run: WsRun) -> bool needs { ImageNative } {
+priv fn already(handle: u64, sid: str, choice: Choice, run: app.serve.sessions.Run) -> bool needs { image.Native } {
     if run.slot.id != sid { return false }
     for item in run.decisions {
-        if item.id == choice.id && web_child_approval_owner(item.bound_response,choice.response,run.slot.response) {
-            web_agent_decided(handle,item,"already_resolved")
+        if item.id == choice.id && app.serve.childlifecycle.approval_owner(item.bound_response,choice.response,run.slot.response) {
+            decided(handle,item,"already_resolved")
             return true
         }
     }
     false
 }
 
-priv fn web_agent_decide(req: WebRequest, handle: u64, sid: str, mut runs: WsRuns) needs { ImageNative, std.sys.Clock } {
-    if req.method != "POST" { ws_recover_method(handle,"POST"); return }
-    if !req.sid.is_empty() && req.sid != sid { ws_recover_missing(handle); return }
-    let parsed = web_agent_choice(req.body) catch { _ => .None }
+pub fn decide(req: app.serve.Request, handle: u64, sid: str, mut runs: app.serve.sessions.Runs) needs { image.Native, std.sys.Clock } {
+    if req.method != "POST" { app.serve.sessions.recover_method(handle,"POST"); return }
+    if !req.sid.is_empty() && req.sid != sid { app.serve.sessions.recover_missing(handle); return }
+    let parsed = agent_choice(req.body) catch { _ => .None }
     let .Some(choice) = move parsed else {
-        ws_recover_reply(handle,400,"",r#"{"error":{"message":"Invalid approval decision"}}"#)
+        app.serve.sessions.recover_reply(handle,400,"",r#"{"error":{"message":"Invalid approval decision"}}"#)
         return
     }
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+    let active = std.mem.replace<Option<app.serve.sessions.Run>>(mut runs.active,.None)
     if (move active) is .Some(run) {
-        let done = web_agent_already(handle,sid,choice,run)
+        let done = already(handle,sid,choice,run)
         if run.pending is .Some(prompt) {
             let matches = prompt.id == choice.id && run.slot.id == sid &&
-                web_child_approval_owner(prompt.bound_response,choice.response,run.slot.response)
+                app.serve.childlifecycle.approval_owner(prompt.bound_response,choice.response,run.slot.response)
             if !done && matches && !run.cancelled_requested && run.status == "in_progress" {
-                if web_child_approval_expired(prompt.cutoff,std.sys.Clock.now()) {
-                    web_agent_resolve(mut run,"expired")
-                    ws_recover_reply(handle,409,"",r#"{"error":{"message":"Approval deadline elapsed"}}"#)
+                if app.serve.childlifecycle.approval_expired(prompt.cutoff,std.sys.Clock.now()) {
+                    resolve(mut run,"expired")
+                    app.serve.sessions.recover_reply(handle,409,"",r#"{"error":{"message":"Approval deadline elapsed"}}"#)
                 } else {
-                    web_agent_resolve(mut run,choice.outcome)
-                    web_agent_decided(handle,run.decisions[run.decisions.len()-1],"ok")
+                    resolve(mut run,choice.outcome)
+                    decided(handle,run.decisions[run.decisions.len()-1],"ok")
                 }
                 done = true
             }
@@ -116,22 +116,22 @@ priv fn web_agent_decide(req: WebRequest, handle: u64, sid: str, mut runs: WsRun
         runs.active = .Some(move run)
         if done { return }
     }
-    for run in runs.recent { if web_agent_already(handle,sid,choice,run) { return } }
-    ws_recover_reply(handle,409,"",r#"{"error":{"message":"No matching pending approval"}}"#)
+    for run in runs.recent { if already(handle,sid,choice,run) { return } }
+    app.serve.sessions.recover_reply(handle,409,"",r#"{"error":{"message":"No matching pending approval"}}"#)
 }
 
 test "web approval accepts only one explicit operation decision" {
-    let .Some(allow) = web_agent_choice(r#"{"approval_id":"a","response_id":"r","choice":0,"resume_auto":false}"#)? else { assert false; return }
+    let .Some(allow) = agent_choice(r#"{"approval_id":"a","response_id":"r","choice":0,"resume_auto":false}"#)? else { assert false; return }
     assert allow.id == "a" && allow.response == "r" && allow.outcome == "accepted"
-    let .Some(deny) = web_agent_choice(r#"{"approval_id":"a","choice":1}"#)? else { assert false; return }
+    let .Some(deny) = agent_choice(r#"{"approval_id":"a","choice":1}"#)? else { assert false; return }
     assert deny.outcome == "denied"
-    let .Some(dismiss) = web_agent_choice(r#"{"approval_id":"a","cancelled":true}"#)? else { assert false; return }
+    let .Some(dismiss) = agent_choice(r#"{"approval_id":"a","cancelled":true}"#)? else { assert false; return }
     assert dismiss.outcome == "cancelled-by-user"
     for raw in [r#"{"approval_id":"a"}"#, r#"{"choice":0}"#,
                 r#"{"approval_id":"a","choice":0,"cancelled":true}"#,
                 r#"{"approval_id":"a","choice":0,"resume_auto":true}"#,
                 r#"{"approval_id":"a","choice":0,"path":"other"}"#,
                 r#"{"approval_id":"a","choice":1,"choice":0}"#] {
-        assert web_agent_choice(raw)?.is_none()
+        assert agent_choice(raw)?.is_none()
     }
 }

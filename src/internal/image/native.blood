@@ -1,8 +1,8 @@
-namespace harness
+namespace image
 
 // Files, libyaml, libcurl/TLS, PNG/GIF codecs and desktop clipboard only.
 // Generation, routing and terminal protocols live in Blood.
-extern service ImageNative {
+extern service Native {
     fn memory_command(settings: [u8]) -> u64 = "term_memory_command";
     fn db_admin(settings: [u8]) -> u64 = "term_db_admin";
     fn proxy(settings: [u8]) -> u64 = "term_proxy";
@@ -70,24 +70,24 @@ extern service ImageNative {
     fn clip(data: [u8], gif: u64) -> u64 = "term_img_clip";
 }
 
-priv struct ImgWait {
+pub struct Wait {
     start: u64,
     spin: bool,
     keyboard: bool,
     color: bool,
     tint: str,
     next: u64 = 0,
-    web_runs: Option<WsRuns> = .None,
+    web_runs: Option<app.serve.sessions.Runs> = .None,
 }
 
-priv fn img_request(prefix: str, body: str, action: u64, ms: u64, mut wait: ImgWait, watcher: std.sys.SignalWatcher) -> Result<str,str>
-needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
-    let status = ImageNative.http(std.bytes.of_str(prefix), std.bytes.of_str(body), action, ms)
+pub fn request(prefix: str, body: str, action: u64, ms: u64, mut wait: Wait, watcher: std.sys.SignalWatcher) -> Result<str,str>
+needs { Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+    let status = Native.http(std.bytes.of_str(prefix), std.bytes.of_str(body), action, ms)
     while status == 3 {
         if wait.web_runs.is_some() {
-            let ledger = std.mem.replace<Option<WsRuns>>(mut wait.web_runs,.None)
+            let ledger = std.mem.replace<Option<app.serve.sessions.Runs>>(mut wait.web_runs,.None)
             let .Some(runs) = move ledger else { return .Err("web run unavailable") }
-            let running = ws_pump(mut runs)
+            let running = app.serve.sessions.pump(mut runs)
             wait.web_runs = .Some(move runs)
             if !running { return .Err("web run interrupted") }
         }
@@ -95,13 +95,13 @@ needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty,
         if signal.is_some() { return .Err("interrupted") }
         let now = std.sys.Clock.now()
         if wait.spin && now >= wait.next {
-            let frame = ui_progress(now - wait.start, wait.color, "Generating image", wait.keyboard, ui_size().cols.to_u64(), wait.tint)
-            if ui_write("\r\x1b[2K$frame") is .Err(msg) { return .Err(msg) }
-            wait.next = now + UI_SPIN_NS
+            let frame = ui.progress(now - wait.start, wait.color, "Generating image", wait.keyboard, ui.ui_size().cols.to_u64(), wait.tint)
+            if ui.write("\r\x1b[2K$frame") is .Err(msg) { return .Err(msg) }
+            wait.next = now + ui.SPIN_NS
         }
-        status = ImageNative.step(if wait.keyboard { 1 } else { 0 })
+        status = Native.step(if wait.keyboard { 1 } else { 0 })
         if status == 4 {
-            let key = match ui_key() { .Ok(v) => v, .Err(_) => return .Err("interrupted") }
+            let key = match ui.ui_key() { .Ok(v) => v, .Err(_) => return .Err("interrupted") }
             if key == "<esc>" || key == "<ctrl-c>" || key == "<eof>" { return .Err("interrupted") }
             status = 3
         }
@@ -109,37 +109,37 @@ needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty,
     if status == 1 { return .Err(if action == 0 { "proxy discovery timeout" } else { "image request timed out; generation may still finish remotely. No retry sent." }) }
     if status == 2 { return .Err("image proxy response exceeds the byte limit or could not be buffered") }
     if status == 0 { return .Err(if action == 0 { "cannot reach image proxy; check its URL, network and TLS" } else { "image transfer failed; the provider may have received it. No retry sent." }) }
-    if status != 200 { return .Err(img_http_error(status, action == 0)) }
+    if status != 200 { return .Err(http_error(status, action == 0)) }
     let buffer = std.bytes.Bytes.zeroed(16384)
-    let n = ImageNative.read(mut buffer.slice_mut(0, buffer.len()))
+    let n = Native.read(mut buffer.slice_mut(0, buffer.len()))
     if n == 0 || n > 36*1024*1024 { return .Err("invalid image proxy response length") }
     if n > buffer.len() {
         // Only copy a buffered reply. Never send a second generation.
         buffer.resize(n, 0)
-        if ImageNative.read(mut buffer.slice_mut(0, n)) != n { return .Err("cannot read image reply") }
+        if Native.read(mut buffer.slice_mut(0, n)) != n { return .Err("cannot read image reply") }
     } else { buffer.resize(n, 0) }
     let text = buffer.into_str() catch { std.Malformed { .. } => return .Err("image proxy response was not UTF-8") }
     .Ok(move text)
 }
 
-priv fn img_transfer(payload: str, edit: bool, budget: u64, mut wait: ImgWait, watcher: std.sys.SignalWatcher) -> Result<std.bytes.Bytes,str>
-needs { ImageNative, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
-    let doc = match img_request("", "", 0, std.num.min(10000, budget), mut wait, watcher) {
+priv fn transfer(payload: str, edit: bool, budget: u64, mut wait: Wait, watcher: std.sys.SignalWatcher) -> Result<std.bytes.Bytes,str>
+needs { Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+    let doc = match request("", "", 0, std.num.min(10000, budget), mut wait, watcher) {
         .Ok(text) => text,
         .Err(msg) => return .Err(msg),
     }
-    let prefix = match img_route(doc) { .Ok(v) => v, .Err(msg) => return .Err(msg) }
+    let prefix = match route(doc) { .Ok(v) => v, .Err(msg) => return .Err(msg) }
     let elapsed = (std.sys.Clock.now() - wait.start)/1000000
     if elapsed >= budget { return .Err("image timeout before generation") }
-    let body = match img_request(prefix, payload, if edit { 2 } else { 1 }, budget-elapsed, mut wait, watcher) {
+    let body = match request(prefix, payload, if edit { 2 } else { 1 }, budget-elapsed, mut wait, watcher) {
         .Ok(text) => text,
         .Err(msg) => return .Err(msg),
     }
-    img_response(body)
+    response(body)
 }
 
-priv fn img_generate(payload: str, edit: bool, budget: u64, interactive: bool, spin: bool, tint: str) -> Result<std.bytes.Bytes,str>
-needs { ImageNative, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+priv fn generate(payload: str, edit: bool, budget: u64, interactive: bool, spin: bool, tint: str) -> Result<std.bytes.Bytes,str>
+needs { Native, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return .Err("cannot watch image signals"),
     }
@@ -151,13 +151,13 @@ needs { ImageNative, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio,
     if keyboard {
         let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => return .Err("cannot enter terminal mode") }
         mode = .Some(saved)
-        if spin { let _ = ui_write("\x1b[?25l\x1b[?2004h") }
+        if spin { let _ = ui.write("\x1b[?25l\x1b[?2004h") }
     }
-    let wait = ImgWait { start: std.sys.Clock.now(), spin, keyboard, color: ui_color(), tint: tint.clone() }
-    let result = img_transfer(payload, edit, budget, mut wait, watcher)
-    if spin { let _ = ui_write("\r\x1b[2K") }
+    let wait = Wait { start: std.sys.Clock.now(), spin, keyboard, color: ui.ui_color(), tint: tint.clone() }
+    let result = transfer(payload, edit, budget, mut wait, watcher)
+    if spin { let _ = ui.write("\r\x1b[2K") }
     if mode is .Some(saved) {
-        if spin { let _ = ui_write("\x1b[?2004l\x1b[?25h") }
+        if spin { let _ = ui.write("\x1b[?2004l\x1b[?25h") }
         std.sys.Tty.restore(stdin, saved) catch { std.sys.IoError { .. } => return .Err("cannot restore terminal mode") }
     }
     result

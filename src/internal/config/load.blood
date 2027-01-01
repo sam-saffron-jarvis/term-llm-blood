@@ -1,8 +1,8 @@
-namespace harness
+namespace config
 
-priv const CONFIG_LOAD_LIMIT: u64 = 1048576
+priv const LOAD_LIMIT: u64 = 1048576
 
-priv fn config_path(explicit_path: str) -> str needs { ConfigYaml, std.sys.Env } {
+pub fn config_path(explicit_path: str) -> str needs { Yaml, std.sys.Env } {
     if !explicit_path.is_empty() { return explicit_path.clone() }
     let base = if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
         "$xdg/term-llm"
@@ -10,24 +10,24 @@ priv fn config_path(explicit_path: str) -> str needs { ConfigYaml, std.sys.Env }
         "$home/.config/term-llm"
     } else { return "" }
     let yaml = "$base/config.yaml"
-    let exists = ConfigYaml.candidate(std.bytes.of_str(yaml))
+    let exists = Yaml.candidate(std.bytes.of_str(yaml))
     if exists == 1 { yaml } else { "$base/config.yml" }
 }
 
 // Open only the delegated image projection. An invalid or absent proxy must
 // never cause a fallback to a direct provider or a second configuration file.
-priv fn load_image_config(explicit_path: str) -> Result<CliConfig,str> needs { ConfigYaml, ImageNative, std.sys.Env } {
+pub fn load_image_config(explicit_path: str) -> Result<cmd.CliConfig,str> needs { Yaml, image.Native, std.sys.Env } {
     let file = config_path(explicit_path)
-    let buf = std.bytes.Bytes.zeroed(CONFIG_LOAD_LIMIT*2+128)
-    let n = ImageNative.open(std.bytes.of_str(file), mut buf.slice_mut(0, buf.len()))
+    let buf = std.bytes.Bytes.zeroed(LOAD_LIMIT*2+128)
+    let n = image.Native.open(std.bytes.of_str(file), mut buf.slice_mut(0, buf.len()))
     if n == 0 || n > buf.len() { return .Err("image needs a trusted term-llm config with proxy.url, proxy.token and chatgpt in proxy.providers") }
-    let result = config_record(buf, n)
-    if result.is_err() { let _ = ImageNative.close() }
+    let result = record(buf, n)
+    if result.is_err() { let _ = image.Native.close() }
     result
 }
 
-priv fn config_read_file(path: str, required: bool) -> Result<Option<str>, str> needs { std.sys.Fs } {
-    let bytes = std.sys.Fs.read_regular_bounded(path, CONFIG_LOAD_LIMIT) catch {
+pub fn read_file(path: str, required: bool) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, LOAD_LIMIT) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound {
                 if !required { return .Ok(.None) }
@@ -42,20 +42,20 @@ priv fn config_read_file(path: str, required: bool) -> Result<Option<str>, str> 
     .Ok(.Some(move text))
 }
 
-priv fn config_load_file(path: str, required: bool) -> Result<CliConfig, str> needs { ConfigYaml, std.sys.Fs } {
-    match config_read_file(path, required) {
+pub fn load_file(path: str, required: bool) -> Result<cmd.CliConfig, str> needs { Yaml, std.sys.Fs } {
+    match read_file(path, required) {
         .Ok(.Some(text)) => parse_config(text),
-        .Ok(.None) => .Ok(CliConfig {}),
+        .Ok(.None) => .Ok(cmd.CliConfig {}),
         .Err(message) => .Err(message),
     }
 }
 
 // Validate the legacy configuration first, then project only profile settings
 // from the same snapshot. The stricter projection does not run for old callers.
-priv fn config_load_profile_file(path: str, required: bool, swarm: bool = false) -> Result<CliConfig, str> needs { ConfigYaml, ProfileNative, std.sys.Fs } {
-    let text = match config_read_file(path, required) {
+priv fn load_profile_file(path: str, required: bool, swarm: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, agents.profile.Native, std.sys.Fs } {
+    let text = match read_file(path, required) {
         .Ok(.Some(value)) => value,
-        .Ok(.None) => return .Ok(CliConfig {}),
+        .Ok(.None) => return .Ok(cmd.CliConfig {}),
         .Err(message) => return .Err(message),
     }
     let cfg = match parse_config(text) {
@@ -63,15 +63,15 @@ priv fn config_load_profile_file(path: str, required: bool, swarm: bool = false)
         .Err(message) => return .Err(message),
     }
     let mode = if swarm { "swarm-config" } else { "config" }
-    let settings = match bundle_yaml(mode, text) {
+    let settings = match agents.profile.bundle_yaml(mode, text) {
         .Ok(value) => value,
         .Err(_) => return .Err("invalid agents or skills configuration: use a bounded YAML mapping without aliases, tags or duplicate keys"),
     }
-    cfg.profiles = ProfileConfig { settings_json: settings }
+    cfg.profiles = agents.profile.Config { settings_json: settings }
     .Ok(move cfg)
 }
 
-priv fn config_load_base_url(raw: str) -> Result<str, str> {
+pub fn load_base_url(raw: str) -> Result<str, str> {
     let end = raw.len()
     while end > 0 && raw.byte(end - 1) == '/' {
         end -= 1
@@ -85,15 +85,15 @@ priv fn config_load_base_url(raw: str) -> Result<str, str> {
     }
     // Validate the effective address for config show as well as inference.
     // This is syntax-only: it opens no socket and does not echo the URL.
-    http_parse_chat_url(normalized) catch {
-        HttpHttpError.InvalidUrl => return .Err("invalid Ollama base URL: expected local http://IPv4:port"),
+    providerhttp.parse_chat_url(normalized) catch {
+        providerhttp.HttpError.InvalidUrl => return .Err("invalid Ollama base URL: expected local http://IPv4:port"),
         _ => return .Err("invalid Ollama base URL"),
     }
     .Ok(normalized)
 }
 
-priv fn config_load_effective(cfg: CliConfig, model: str, base: str) -> Result<CliConfig, str> {
-    let effective_base = match config_load_base_url(if base.is_empty() { cfg.base_url.clone() } else { base.clone() }) {
+pub fn load_effective(cfg: cmd.CliConfig, model: str, base: str) -> Result<cmd.CliConfig, str> {
+    let effective_base = match load_base_url(if base.is_empty() { cfg.base_url.clone() } else { base.clone() }) {
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
@@ -110,19 +110,19 @@ priv fn config_load_effective(cfg: CliConfig, model: str, base: str) -> Result<C
     .Ok(move result)
 }
 
-priv fn config_command(cfg: CliConfig, command: str) -> CliConfig {
+pub fn config_command(cfg: cmd.CliConfig, command: str) -> cmd.CliConfig {
     let result = cfg.clone()
     let provider = if command == "chat" { cfg.chat_provider } else if command == "ask" { cfg.ask_provider } else { cfg.exec_provider }
     let model = if command == "chat" { cfg.chat_model } else if command == "ask" { cfg.ask_model } else { cfg.exec_model }
     if !provider.is_empty() { result.provider = provider.clone() }
-    if !model.is_empty() { config_provider_model(mut result, model) }
+    if !model.is_empty() { provider_model(mut result, model) }
     result
 }
 
 // A command or profile override changes only the selected provider's slot.
 // A subsequent provider-only selection must see that provider's own model.
-priv fn config_provider_model(mut cfg: CliConfig, model: str) {
-    let (name, _) = split_ask_provider_model(cfg.provider)
+pub fn provider_model(mut cfg: cmd.CliConfig, model: str) {
+    let (name, _) = app.ask.split_ask_provider_model(cfg.provider)
     cfg.provider = name.clone()
     if name == "chatgpt" { cfg.gpt_model = model.clone() }
     if name == "ollama" { cfg.model = model.clone() }
@@ -132,23 +132,23 @@ priv fn config_provider_model(mut cfg: CliConfig, model: str) {
     }
 }
 
-priv fn config_loaded(input: CliConfig, catalog_only: bool = false) -> Result<CliConfig, str> needs { ConfigYaml, std.sys.Env } {
-    let cfg = if input.pv_json == "{}" { pv_attach(input, "")? } else { input.clone() }
+pub fn config_loaded(input: cmd.CliConfig, catalog_only: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, std.sys.Env } {
+    let cfg = if input.pv_json == "{}" { provider_attach(input, "")? } else { input.clone() }
     if catalog_only { return .Ok(cfg) }
     let model = std.sys.Env.var_non_empty("BLOOD_MODEL") ?? ""
     let base = std.sys.Env.var_non_empty("BLOOD_BASE_URL") ?? ""
-    config_load_effective(cfg, model, base)
+    load_effective(cfg, model, base)
 }
 
 // The ordinary settings and the redacted embed fragment must come from one
 // read. An unavailable stricter projection must not change legacy show output.
-priv fn load_config_show(explicit_path: str) -> Result<(CliConfig, str), str> needs { ConfigYaml, ProfileNative, std.sys.Env, std.sys.Fs } {
+pub fn load_config_show(explicit_path: str) -> Result<(cmd.CliConfig, str), str> needs { Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
     let path = config_path(explicit_path)
-    let input: Option<str> = if path.is_empty() { .None } else { config_read_file(path, !explicit_path.is_empty())? }
+    let input: Option<str> = if path.is_empty() { .None } else { read_file(path, !explicit_path.is_empty())? }
     if input is .Some(text) {
         let cfg = config_loaded(parse_config(text)?)?
-        let embed = match bundle_yaml("embed-config", text) {
-            .Ok(doc) => match embed_config_show(doc) {
+        let embed = match agents.profile.bundle_yaml("embed-config", text) {
+            .Ok(doc) => match embedding.config_show(doc) {
                 .Ok(fragment) => fragment,
                 .Err(_) => "",
             },
@@ -156,20 +156,20 @@ priv fn load_config_show(explicit_path: str) -> Result<(CliConfig, str), str> ne
         }
         return .Ok((move cfg, move embed))
     }
-    .Ok((config_loaded(CliConfig {})?, ""))
+    .Ok((config_loaded(cmd.CliConfig {})?, ""))
 }
 
 /// Load an explicit config or discover it under XDG_CONFIG_HOME/HOME.
 /// The caller passes any TERM_LLM_CONFIG override as explicit_path. Specify
 /// with_profiles only for commands that consume agent or skill settings.
 /// Swarm also projects its provider's policy from the same file snapshot.
-pub fn load_config(explicit_path: str, with_profiles: bool = false, catalog_only: bool = false, swarm: bool = false) -> Result<CliConfig, str> needs { ConfigYaml, ProfileNative, std.sys.Env, std.sys.Fs } {
+pub fn load_config(explicit_path: str, with_profiles: bool = false, catalog_only: bool = false, swarm: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
     let required = !explicit_path.is_empty()
     let path = config_path(explicit_path)
     let cfg = if path.is_empty() {
-        CliConfig {}
+        cmd.CliConfig {}
     } else {
-        let loaded = if with_profiles || swarm { config_load_profile_file(path, required, swarm) } else { config_load_file(path, required) }
+        let loaded = if with_profiles || swarm { load_profile_file(path, required, swarm) } else { load_file(path, required) }
         match loaded {
             .Ok(value) => value,
             .Err(message) => return .Err(message),
@@ -180,23 +180,23 @@ pub fn load_config(explicit_path: str, with_profiles: bool = false, catalog_only
 
 /// Choose the CLI model, then the selected provider's inline model, then the
 /// configured Ollama model. Only the winning provider selector is checked.
-pub fn resolve_model(cfg: CliConfig, provider: str, model: str) -> Result<str, str> {
-    if gpt_selected(cfg,provider) {
-        let chosen = gpt_select(cfg,provider,model)?
+pub fn resolve_model(cfg: cmd.CliConfig, provider: str, model: str) -> Result<str, str> {
+    if providers.chatgpt.gpt_selected(cfg,provider) {
+        let chosen = providers.chatgpt.select(cfg,provider,model)?
         if cfg.pv_json == "{}" { return .Ok(chosen) }
-        return pv_model(cfg,"chatgpt","",chosen)
+        return llm.factory.provider_model(cfg,"chatgpt","",chosen)
     }
     let selected = if provider.is_empty() { cfg.provider.clone() } else { provider.clone() }
     let colon = selected.find(":") ?? selected.len()
     if selected[0..colon] != "ollama" {
-        let (name, inline) = split_ask_provider_model(selected)
+        let (name, inline) = app.ask.split_ask_provider_model(selected)
         if cfg.pv_json.is_empty() { return .Err("invalid provider config; check YAML for aliases and duplicate settings") }
-        if !pv_known(cfg,name) {
+        if !llm.factory.known(cfg,name) {
             if cfg.pv_json == "{}" { return .Err("unsupported provider: only ollama is supported") }
             return .Err("unsupported provider: see term-llm providers")
         }
         if colon < selected.len() && inline.is_empty() { return .Err("empty model selector") }
-        return pv_model(cfg,name,inline,model)
+        return llm.factory.provider_model(cfg,name,inline,model)
     }
     let value = if !model.is_empty() {
         model.clone()
@@ -208,59 +208,59 @@ pub fn resolve_model(cfg: CliConfig, provider: str, model: str) -> Result<str, s
     if std.text.trim(value).is_empty() {
         return .Err("Ollama model is required")
     }
-    if cfg.pv_json != "{}" { return pv_model(cfg,"ollama","",value) }
+    if cfg.pv_json != "{}" { return llm.factory.provider_model(cfg,"ollama","",value) }
     .Ok(value)
 }
 
 test "config loader normalizes only local endpoints without probing" {
-    assert config_load_base_url("http://127.0.0.1:1///").value()? == "http://127.0.0.1:1/v1"
-    assert config_load_base_url("http://10.0.0.1:5000/proxy/v1/").value()? == "http://10.0.0.1:5000/proxy/v1"
-    assert config_load_base_url("http://10.0.0.1:5000/proxy").value()? == "http://10.0.0.1:5000/proxy/v1"
+    assert load_base_url("http://127.0.0.1:1///").value()? == "http://127.0.0.1:1/v1"
+    assert load_base_url("http://10.0.0.1:5000/proxy/v1/").value()? == "http://10.0.0.1:5000/proxy/v1"
+    assert load_base_url("http://10.0.0.1:5000/proxy").value()? == "http://10.0.0.1:5000/proxy/v1"
     for raw in ["http://8.8.8.8:1", "http://abc@127.0.0.1:1", "http://127.0.0.1:1/v1?secret=abc"] {
-        assert config_load_base_url(raw).error()? == "invalid Ollama base URL: expected local http://IPv4:port"
+        assert load_base_url(raw).error()? == "invalid Ollama base URL: expected local http://IPv4:port"
     }
 }
 
 test "config loader resolves Ollama model precedence and colon tags" {
-    let cfg = CliConfig { provider: "ollama:default:tag", model: "configured:tag" }
+    let cfg = cmd.CliConfig { provider: "ollama:default:tag", model: "configured:tag" }
     assert resolve_model(cfg, "", "").value()? == "default:tag"
     assert resolve_model(cfg, "ollama", "").value()? == "configured:tag"
     assert resolve_model(cfg, "ollama:flag:tag", "").value()? == "flag:tag"
     assert resolve_model(cfg, "ollama:flag:tag", "cli:tag").value()? == "cli:tag"
     assert resolve_model(cfg, "unsupported:private-value", "cli:tag").error()? == "unsupported provider: only ollama is supported"
     assert resolve_model(cfg, "ollama:", "").is_err()
-    let wrong = CliConfig { provider: "unsupported", model: "configured:tag" }
+    let wrong = cmd.CliConfig { provider: "unsupported", model: "configured:tag" }
     assert resolve_model(wrong, "ollama", "").value()? == "configured:tag"
 }
 
 test "edit model overrides stay with their selected provider" {
-    let cfg = CliConfig {
+    let cfg = cmd.CliConfig {
         provider: "ollama:inherited:tag", model: "ollama-base", gpt_model: "gpt-base",
         edit_provider: "chatgpt", edit_model: "gpt-edit",
     }
     for flag in ["", "chatgpt"] {
-        let (provider, model) = edit_reply_selector(cfg, flag).value()?
+        let (provider, model) = edit.reply_selector(cfg, flag).value()?
         assert resolve_model(cfg, provider, model).value()? == "gpt-edit"
     }
-    let (explicit_provider, explicit_model) = edit_reply_selector(cfg, "chatgpt:gpt-flag").value()?
+    let (explicit_provider, explicit_model) = edit.reply_selector(cfg, "chatgpt:gpt-flag").value()?
     assert resolve_model(cfg, explicit_provider, explicit_model).value()? == "gpt-flag"
-    let (local_provider, local_model) = edit_reply_selector(cfg, "ollama").value()?
+    let (local_provider, local_model) = edit.reply_selector(cfg, "ollama").value()?
     assert resolve_model(cfg, local_provider, local_model).value()? == "ollama-base"
     for command in ["ask", "chat", "exec"] {
         let other = config_command(cfg, command)
         assert resolve_model(other, "", "").value()? == "inherited:tag"
         assert resolve_model(other, "chatgpt", "").value()? == "gpt-base"
     }
-    let local = CliConfig { provider: "ollama:inherited:tag", edit_model: "edit:tag", gpt_model: "gpt-base" }
+    let local = cmd.CliConfig { provider: "ollama:inherited:tag", edit_model: "edit:tag", gpt_model: "gpt-base" }
     for (flag, expected) in [("", "edit:tag"), ("ollama:flag:tag", "flag:tag"), ("chatgpt", "gpt-base")] {
-        let (provider, model) = edit_reply_selector(local, flag).value()?
+        let (provider, model) = edit.reply_selector(local, flag).value()?
         assert resolve_model(local, provider, model).value()? == expected
     }
 }
 
 test "config loader applies environment overrides after file settings" {
-    let cfg = CliConfig { provider: "ollama:file-tag", model: "file-model", suggestions: 7, instructions: "keep" }
-    let .Ok(effective) = config_load_effective(cfg, "env:tag", "http://127.0.0.1:1") else {
+    let cfg = cmd.CliConfig { provider: "ollama:file-tag", model: "file-model", suggestions: 7, instructions: "keep" }
+    let .Ok(effective) = load_effective(cfg, "env:tag", "http://127.0.0.1:1") else {
         assert false
         return
     }
@@ -273,7 +273,7 @@ test "config loader applies environment overrides after file settings" {
 }
 
 test "config loader distinguishes missing discovery and bounded explicit files" {
-    provide { ConfigYaml, ProfileNative, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Yaml, agents.profile.Native, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.with_prefix("config-load")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
         let missing = dir.join("missing")?
@@ -286,7 +286,7 @@ test "config loader distinguishes missing discovery and bounded explicit files" 
         std.sys.Fs.make_dir_all("$xdg/term-llm")?
         std.sys.write_text(valid, "providers:\n  ollama:\n    model: file:tag\n    base_url: http://127.0.0.1:1/\nexec:\n  suggestions: 6\n")?
         std.sys.Fs.write(bad, [255u8])?
-        std.sys.write_text(large, std.text.repeat("a", CONFIG_LOAD_LIMIT + 1))?
+        std.sys.write_text(large, std.text.repeat("a", LOAD_LIMIT + 1))?
         let env = std.sys.EnvMap.from([("HOME", home.clone()), ("XDG_CONFIG_HOME", xdg.clone()), ("BLOOD_MODEL", "env:tag")])?
         provide { std.sys.Env.Fixed(move env) } {
             assert load_config("").is_ok()
@@ -314,13 +314,13 @@ test "config loader distinguishes missing discovery and bounded explicit files" 
 }
 
 test "profile config projects only wave settings without changing command config or output" {
-    provide { ConfigYaml, ProfileNative, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Yaml, agents.profile.Native, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.with_prefix("profile-config")?
         defer { std.r#test.TempDir.close_quiet(move dir) }
         let file = dir.join("config.yaml")?
         std.sys.write_text(file, "ask: {model: fixture-model}\nagents: {search_paths: [/fixture-agents]}\nskills: {include_project_skills: true}\nunrelated: fixture-ignored\n")?
-        let legacy = config_load_file(file, true).value()?
-        let projected = config_load_profile_file(file, true).value()?
+        let legacy = load_file(file, true).value()?
+        let projected = load_profile_file(file, true).value()?
         assert legacy.profiles.settings_json == "{}"
         assert projected.profiles.settings_json.contains("/fixture-agents")
         assert projected.profiles.settings_json.contains("include_project_skills")
@@ -328,10 +328,10 @@ test "profile config projects only wave settings without changing command config
         let ask = config_command(projected, "ask")
         assert ask.model == "fixture-model"
         assert ask.profiles.settings_json == projected.profiles.settings_json
-        assert config_output_document(["show"], projected).value()?.to_str()? == config_output_document(["show"], legacy).value()?.to_str()?
+        assert output_document(["show"], projected).value()?.to_str()? == output_document(["show"], legacy).value()?.to_str()?
 
         std.sys.write_text(file, "skills: {enabled: true, enabled: false}\n")?
-        assert config_load_file(file, true).is_ok()
-        assert config_load_profile_file(file, true).is_err()
+        assert load_file(file, true).is_ok()
+        assert load_profile_file(file, true).is_err()
     }
 }

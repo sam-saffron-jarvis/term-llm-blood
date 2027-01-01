@@ -1,6 +1,6 @@
-namespace harness
+namespace swarm
 
-priv fn swarm_start_failure(message: str) -> u8 needs { std.sys.Stdio } {
+priv fn start_failure(message: str) -> u8 needs { std.sys.Stdio } {
     // Startup diagnostics are stage errors, never config values or remote data.
     // Keep them bounded and on one printable line even if derived from argv.
     let safe = ""
@@ -13,7 +13,7 @@ priv fn swarm_start_failure(message: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn swarm_start_check(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
+priv fn start_check(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
     let pending = std.sys.Signals.try_recv(watcher) catch {
         std.sys.IoError { .. } => return .Err("cannot check for swarm interruption"),
     }
@@ -21,11 +21,11 @@ priv fn swarm_start_check(watcher: std.sys.SignalWatcher) -> Result<bool,str> ne
     .Ok(true)
 }
 
-priv fn swarm_start(watcher: std.sys.SignalWatcher, args: [str], path: str) -> Result<u8,str>
-needs { ConfigYaml, ProfileNative, McpNative, ImageNative, SwarmNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.os.Libc } {
-    let _ = swarm_start_check(watcher)?
+priv fn start(watcher: std.sys.SignalWatcher, args: [str], path: str) -> Result<u8,str>
+needs { config.Yaml, agents.profile.Native, mcp.Native, image.Native, Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    let _ = start_check(watcher)?
     // Reject nested launch contexts before reading a manifest or contacting a proxy.
-    if !(local_native("child_mode", "{}") is .Ok("parent")) {
+    if !(tools.local_native("child_mode", "{}") is .Ok("parent")) {
         return .Err("swarm requires a top-level invocation")
     }
     let opts = swarm_args(args)?
@@ -33,48 +33,48 @@ needs { ConfigYaml, ProfileNative, McpNative, ImageNative, SwarmNative, std.sys.
     let concurrency = opts.concurrency
     let json = opts.json
     let plan = swarm_plan(opts)?
-    let _ = swarm_start_check(watcher)?
+    let _ = start_check(watcher)?
 
     // Resolve the default filename once: preflight, discovery, and every child
     // must use the same file, not independently choose between .yaml and .yml.
-    let file = config_path(path)
+    let file = config.config_path(path)
     if file.is_empty() { return .Err("swarm requires a term-llm config") }
-    let cfg = load_config(file, true, false, true)?
-    let members = swarm_resolve(cfg, plan, max_turns)?
+    let cfg = config.load_config(file, true, false, true)?
+    let members = resolve(cfg, plan, max_turns)?
     // Account for JSON escaping and reserve space for the as-yet-undiscovered
     // mount. Valid mount characters don't require JSON escaping.
     for slot in 0..members.len() {
-        let _ = swarm_start_check(watcher)?
-        let packet = swarm_run_job(members[slot], plan.tools.view_of(), file, "", slot)
-        if packet.len() > SWARM_JOB_LIMIT - SWARM_BASE_LIMIT { return .Err("worker job exceeds 1 MiB") }
+        let _ = start_check(watcher)?
+        let packet = run_job(members[slot], plan.tools.view_of(), file, "", slot)
+        if packet.len() > JOB_LIMIT - BASE_LIMIT { return .Err("worker job exceeds 1 MiB") }
     }
-    let _ = swarm_start_check(watcher)?
+    let _ = start_check(watcher)?
 
-    let base = match gpt_base_with_watcher(file, watcher) {
+    let base = match providers.chatgpt.base_with_watcher(file, watcher) {
         .Ok(value) => value,
         .Err("interrupted") => return .Err("interrupted"),
         .Err(_) => return .Err("ChatGPT proxy discovery failed; check the delegated proxy configuration and route"),
     }
-    let _ = swarm_start_check(watcher)?
+    let _ = start_check(watcher)?
     // Keep the parent transport open: native begin pins its actual proxy root.
-    .Ok(swarm_run(watcher, members.view_of(), plan.tools.view_of(), file, base, concurrency, json))
+    .Ok(run(watcher, members.view_of(), plan.tools.view_of(), file, base, concurrency, json))
 }
 
 pub fn run_swarm(args: [str], path: str) -> u8
-needs { ConfigYaml, ProfileNative, McpNative, ImageNative, SwarmNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { config.Yaml, agents.profile.Native, mcp.Native, image.Native, Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
-        std.sys.IoError { .. } => return swarm_start_failure("cannot watch swarm signals"),
+        std.sys.IoError { .. } => return start_failure("cannot watch swarm signals"),
     }
     defer { try std.sys.Signals.close(move watcher) }
-    defer { let _ = ImageNative.close() }
-    match swarm_start(watcher, args, path) {
+    defer { let _ = image.Native.close() }
+    match start(watcher, args, path) {
         .Ok(status) => status,
         .Err("interrupted") => 130,
         .Err(message) => {
             // An ordinary startup error may race a signal which discovery did
             // not consume. No member is admitted on any startup error path.
-            if swarm_start_check(watcher) is .Err("interrupted") { return 130 }
-            swarm_start_failure(message)
+            if start_check(watcher) is .Err("interrupted") { return 130 }
+            start_failure(message)
         },
     }
 }

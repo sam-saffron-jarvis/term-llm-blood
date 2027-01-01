@@ -1,6 +1,6 @@
-namespace harness
+namespace proxyclient
 
-priv fn delegated_get_status(status: u64) -> Result<bool,str> {
+priv fn get_status(status: u64) -> Result<bool,str> {
     if status == 200 { return .Ok(true) }
     if status == 1 { return .Err("delegated provider request timed out") }
     if status == 0 { return .Err("delegated provider transport failed") }
@@ -8,26 +8,26 @@ priv fn delegated_get_status(status: u64) -> Result<bool,str> {
 }
 
 // Only read successful, bounded GET replies. Error bodies never enter Blood.
-priv fn delegated_document(status: u64, limit: u64) -> Result<str,str> needs { ImageNative } {
-    let _ = delegated_get_status(status)?
+pub fn document(status: u64, limit: u64) -> Result<str,str> needs { image.Native } {
+    let _ = get_status(status)?
     let out = std.bytes.Bytes.zeroed(limit)
-    let n = ImageNative.delegated_read(mut out.slice_mut(0,out.len()))
+    let n = image.Native.delegated_read(mut out.slice_mut(0,out.len()))
     if n == 0 || n > limit { return .Err("invalid or oversized delegated provider response") }
     let doc = out.to_str_range(0,n) catch { std.Malformed { .. } => return .Err("invalid delegated provider response encoding") }
     .Ok(doc)
 }
 
-priv fn delegated_provider_name() -> Result<str,str> needs { ImageNative } {
+pub fn provider_name() -> Result<str,str> needs { image.Native } {
     let out = std.bytes.Bytes.zeroed(128)
-    let n = ImageNative.delegated_name(mut out.slice_mut(0,out.len()))
+    let n = image.Native.delegated_name(mut out.slice_mut(0,out.len()))
     if n == 0 || n > out.len() { return .Err("invalid delegated provider name") }
     let name = out.to_str_range(0,n) catch { std.Malformed { .. } => return .Err("invalid delegated provider name") }
-    if !pv_selector_valid_name(name) { return .Err("invalid delegated provider name") }
+    if !llm.factory.selector_valid_name(name) { return .Err("invalid delegated provider name") }
     .Ok(name)
 }
 
-priv fn delegated_request_model(body: str) -> Result<str,str> {
-    match oc_request_model(body) {
+pub fn request_model(body: str) -> Result<str,str> {
+    match providers.opencodego.request_model(body) {
         .Ok(model) => .Ok(move model),
         .Err(_) => .Err("invalid provider request model"),
     }
@@ -35,49 +35,49 @@ priv fn delegated_request_model(body: str) -> Result<str,str> {
 
 // C identifies the already-selected provider (including a Guardian override).
 // Only a pre-dispatch 'unhandled' result can proceed to the legacy transport.
-priv fn delegated_begin(mut stream: AskStream, body: str, ms: u64) -> Result<bool,str> needs { ImageNative } {
-    let model = delegated_request_model(body)?
-    let state = ImageNative.delegated_start(std.bytes.of_str(""),std.bytes.of_str(""),std.bytes.of_str(model),ms)
+pub fn begin(mut stream: app.ask.Stream, body: str, ms: u64) -> Result<bool,str> needs { image.Native } {
+    let model = request_model(body)?
+    let state = image.Native.delegated_start(std.bytes.of_str(""),std.bytes.of_str(""),std.bytes.of_str(model),ms)
     if state == 3 { return .Ok(false) }
     if state != 2 { return .Err("cannot open delegated provider route; check provider policy and proxy configuration") }
-    stream.delegated_name = delegated_provider_name()?
+    stream.delegated_name = provider_name()?
     stream.delegated_profile = delegated_codec()?
     stream.delegated_pending = body.clone()
     .Ok(true)
 }
 
-priv fn delegated_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs { ImageNative } {
+pub fn poll(mut stream: app.ask.Stream, status: u64) -> Result<bool,str> needs { image.Native } {
     if status == 3 || status == 4 { return .Ok(false) }
-    if !stream.grok_catalog_mount.is_empty() { return grok_catalog_poll(mut stream,status) }
-    if stream.copilot_catalog_pending { return copilot_catalog_poll(mut stream,status) }
-    let doc = delegated_document(status,1048576)?
-    if stream.delegated_profile == "bedrock" { return bedrock_responses_poll(mut stream,doc) }
-    if stream.delegated_profile == "zen" { return zen_scoped_poll(mut stream,doc) }
-    let model = delegated_request_model(stream.delegated_pending)?
+    if !stream.grok_catalog_mount.is_empty() { return providers.grok.catalog_poll(mut stream,status) }
+    if stream.copilot_catalog_pending { return providers.copilot.catalog_poll(mut stream,status) }
+    let doc = document(status,1048576)?
+    if stream.delegated_profile == "bedrock" { return providers.bedrock.responses_poll(mut stream,doc) }
+    if stream.delegated_profile == "zen" { return providers.zen.scoped_poll(mut stream,doc) }
+    let model = request_model(stream.delegated_pending)?
     let mount = delegated_route(doc,stream.delegated_name,model,stream.delegated_profile)?
     let _ = delegated_compatible(doc,stream.delegated_name,stream.delegated_profile)?
-    if stream.delegated_profile == "openai" { return openai_scoped_poll(mut stream,doc,mount,model) }
-    if stream.delegated_profile == "copilot" { return copilot_catalog_begin(mut stream,doc,mount,model) }
+    if stream.delegated_profile == "openai" { return providers.openai.scoped_poll(mut stream,doc,mount,model) }
+    if stream.delegated_profile == "copilot" { return providers.copilot.catalog_begin(mut stream,doc,mount,model) }
     if stream.delegated_profile == "grok" {
-        let _ = grok_role(stream,model)?
-        if grok_has_suffix(model) {
-            let _ = grok_discovery_pending(doc,model,stream.delegated_name)?
-            return grok_catalog_begin(mut stream,doc,mount)
+        let _ = providers.grok.grok_role(stream,model)?
+        if providers.grok.has_suffix(model) {
+            let _ = providers.grok.discovery_pending(doc,model,stream.delegated_name)?
+            return providers.grok.catalog_begin(mut stream,doc,mount)
         }
-        let _ = grok_discovery(doc,model,stream.delegated_name)?
-        stream.delegated_pending = grok_wire(stream.delegated_pending)?
+        let _ = providers.grok.discovery(doc,model,stream.delegated_name)?
+        stream.delegated_pending = providers.grok.grok_wire(stream.delegated_pending)?
     }
     let target = model.clone()
     let thinking = ""
     if stream.delegated_name == "gemini" {
-        let (base, settings) = gemini_delegated_thinking(model)?
+        let (base, settings) = providers.gemini.delegated_thinking(model)?
         target = move base
         thinking = move settings
     }
-    if stream.delegated_name == "zen" { stream.delegated_pending = zen_chat_body(stream.delegated_pending)? }
+    if stream.delegated_name == "zen" { stream.delegated_pending = providers.zen.chat_body(stream.delegated_pending)? }
     let codec = if stream.delegated_profile.is_empty() { stream.delegated_name.clone() } else { stream.delegated_profile.clone() }
     let suffix = delegated_suffix(codec,target,false)?
-    if ImageNative.delegated_submit(std.bytes.of_str(mount),std.bytes.of_str(suffix),std.bytes.of_str(stream.delegated_pending),std.bytes.of_str(thinking)) != 1 {
+    if image.Native.delegated_submit(std.bytes.of_str(mount),std.bytes.of_str(suffix),std.bytes.of_str(stream.delegated_pending),std.bytes.of_str(thinking)) != 1 {
         return .Err("cannot start delegated provider request; check request capabilities and deadline")
     }
     stream.delegated_pending = ""
@@ -87,13 +87,13 @@ priv fn delegated_poll(mut stream: AskStream, status: u64) -> Result<bool,str> n
 }
 
 test "delegated provider GET errors distinguish timeout, transport and HTTP status" {
-    assert delegated_get_status(200) == .Ok(true)
-    assert delegated_get_status(1) == .Err("delegated provider request timed out")
-    assert delegated_get_status(0) == .Err("delegated provider transport failed")
-    assert delegated_get_status(403) == .Err("delegated provider request failed (HTTP 403)")
+    assert get_status(200) == .Ok(true)
+    assert get_status(1) == .Err("delegated provider request timed out")
+    assert get_status(0) == .Err("delegated provider transport failed")
+    assert get_status(403) == .Err("delegated provider request failed (HTTP 403)")
 }
 
 test "delegated provider model comes only from the original envelope" {
-    assert delegated_request_model("{\"nested\":{\"model\":\"wrong\"},\"mo\\u0064el\":\"vendor/model-v1\"}") == .Ok("vendor/model-v1")
-    assert delegated_request_model("{\"model\":\"one\",\"model\":\"two\"}") == .Err("invalid provider request model")
+    assert request_model("{\"nested\":{\"model\":\"wrong\"},\"mo\\u0064el\":\"vendor/model-v1\"}") == .Ok("vendor/model-v1")
+    assert request_model("{\"model\":\"one\",\"model\":\"two\"}") == .Err("invalid provider request model")
 }

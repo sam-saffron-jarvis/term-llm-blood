@@ -1,15 +1,15 @@
-namespace harness
+namespace tui.chat
 
 // Saved dialogue modes own their input and viewport, not the chat editor.
-priv fn chat_in_saved_panel(s: ChatState) -> bool {
+priv fn in_saved_panel(s: app.chat.State) -> bool {
     s.panel == "saved-list" || s.panel == "saved-preview" || s.panel == "saved-tree"
 }
 
 // One screen owner. A resize invalidates all row addresses; normal paints use
 // the same changed-row renderer as the selector's Info view.
-priv fn chat_draw(mut s: ChatState) -> Result<bool,str>
-needs { MdParser, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
-    let size = ui_size()
+pub fn draw(mut s: app.chat.State) -> Result<bool,str>
+needs { render.markdown.Parser, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let size = ui.ui_size()
     let cols = std.num.max(1, size.cols.to_u64())
     let rows = size.rows.to_u64()
     if s.cols != cols || s.rows != rows {
@@ -18,25 +18,25 @@ needs { MdParser, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
         s.rows = rows
     }
     s.caret = ""
-    let frame = if chat_in_saved_panel(s) {
-        chat_saved_screen(mut s, cols, rows)
+    let frame = if in_saved_panel(s) {
+        saved_screen(mut s, cols, rows)
     } else if s.panel.is_empty() {
-        chat_screen(mut s, cols, rows, std.sys.Clock.now())
+        screen(mut s, cols, rows, std.sys.Clock.now())
     } else {
-        chat_panel_screen(mut s, cols, rows)
+        panel_screen(mut s, cols, rows)
     }
     // CUP cancels autowrap on the last column. A left/right key may move
     // the hardware caret without changing a single rendered glyph.
     if frame == s.previous && s.caret == s.prior_caret { return .Ok(false) }
-    let _ = info_draw(frame, s.previous)?
+    let _ = ui.info.draw(frame, s.previous)?
     let cursor = if s.caret.is_empty() { "\x1b[?25l" } else { "${s.caret}\x1b[?25h" }
-    let _ = ui_write(cursor)?
+    let _ = ui.write(cursor)?
     s.prior_caret = s.caret.clone()
     s.previous = frame
     .Ok(true)
 }
 
-priv fn chat_copy(mut s: ChatState) needs { std.sys.Stdio } {
+priv fn chat_copy(mut s: app.chat.State) needs { std.sys.Stdio } {
     let i = s.history.len()
     while i > 0 {
         i -= 1
@@ -46,16 +46,16 @@ priv fn chat_copy(mut s: ChatState) needs { std.sys.Stdio } {
         let osc = "\x1b]52;c;"
         std.enc.push_base64(mut osc, data, data.len(), .Standard)
         osc.push("\x07")
-        s.notice = if ui_write(osc).is_ok() { "Sent to terminal clipboard (OSC 52)" } else { "Clipboard failed" }
+        s.notice = if ui.write(osc).is_ok() { "Sent to terminal clipboard (OSC 52)" } else { "Clipboard failed" }
         return
     }
     s.notice = "No assistant reply to copy"
 }
 
-priv fn chat_extra(mut s: ChatState, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn extra(mut s: app.chat.State, line: str) needs { std.sys.Fs, std.sys.Stdio } {
     if line == "/copy" { chat_copy(mut s); return }
     if line.starts_with("/file ") {
-        match chat_attach(line[6..].trim()) {
+        match attach(line[6..].trim()) {
             .Ok(prefix) => {
                 if prefix.len() + s.attached.len() > 524288 { s.notice = "Attachments exceed 512 KiB"; return }
                 s.attached.push(prefix)
@@ -66,7 +66,7 @@ priv fn chat_extra(mut s: ChatState, line: str) needs { std.sys.Fs, std.sys.Stdi
         return
     }
     if line.starts_with("/export ") {
-        s.notice = match chat_export(s.history, line[8..].trim()) {
+        s.notice = match app.chat.export(s.history, line[8..].trim()) {
             .Ok(_) => "Exported conversation",
             .Err(msg) => msg.clone(),
         }
@@ -75,27 +75,27 @@ priv fn chat_extra(mut s: ChatState, line: str) needs { std.sys.Fs, std.sys.Stdi
     s.notice = "Unknown command • /help"
 }
 
-priv fn chat_save_exchange(mut s: ChatState, line: str) -> Result<bool,str>
-needs { SessionNative, std.sys.Env } {
-    let path = session_path(s.session_db)?
+priv fn save_exchange(mut s: app.chat.State, line: str) -> Result<bool,str>
+needs { session.Native, std.sys.Env } {
+    let path = session.session_path(s.session_db)?
     let last = s.history.len() - 1
     // A resume alone does not replace the saved provider. Only an explicit
     // cross-provider switch updates it, atomically with a completed exchange.
-    let saved = session_save(path, s.session_id, "chat", s.provider, s.history[last].model,
+    let saved = session.save(path, s.session_id, "chat", s.provider, s.history[last].model,
         line, s.history[last].text, s.session_tools.view_of(), s.session_provider_changed,
         0, 0, false, s.session_agent)?
     s.session_id = saved.id.clone()
     s.session_provider_changed = false
-    s.history[last - 1].saved_user = session_safe_text(line, SESSION_STORE_VISIBLE_LIMIT)
+    s.history[last - 1].saved_user = session.safe_text(line, session.STORE_VISIBLE_LIMIT)
     .Ok(true)
 }
 
 // Failed replies stay visible but never enter the next request. Completed worker
 // tool pairs can still be replayed as evidence, never executed again locally.
-priv fn chat_submit(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, line: str,
+priv fn submit(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, line: str,
                     activation: str = "", initial_turn: bool = false,
-                    event: Option<BackgroundEvent> = .None) -> Result<bool,str>
-needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+                    event: Option<tools.agentrun.BackgroundEvent> = .None) -> Result<bool,str>
+needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     // A failed revocation must not turn into an unfenced transcript append
     // that strands the current owner's companion.
     if !s.continuity_state.enabled && !s.continuity_state.nonce.is_empty() {
@@ -105,12 +105,12 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     // Sending after an undo forks before inference, without inheriting a
     // capability grant or modifying the cursor of the saved original.
     if s.continuity_state.cursor >= 0 {
-        if continuity_branch_diverge(mut s) is .Err(message) {
+        if session.continuity.branch_diverge(mut s) is .Err(message) {
             s.notice = message.clone()
             return .Ok(true)
         }
     }
-    if s.continuity_state.enabled && journal_prepare_turn(mut s).is_err() {
+    if s.continuity_state.enabled && session.continuity.journal_prepare_turn(mut s).is_err() {
         s.notice = "warning: Continuity stale or unavailable; request not sent. Restart or /continuity off."
         return .Ok(true)
     }
@@ -119,16 +119,16 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.background_replay = ""
     let waking = event.is_some()
     let prompt = if waking { "" } else { "${s.attached}$line" }
-    let request = chat_request(s, prompt, event)
+    let request = app.chat.chat_request(s, prompt, event)
     // Keep the terminal record even if a too-large receipt prevents a wake.
-    if event is .Some(completion) { background_idle_record(mut s, completion) }
+    if event is .Some(completion) { tools.agentrun.background_idle_record(mut s, completion) }
     let body = match request {
         .Ok(v) => v,
         .Err(msg) => { s.notice = msg.clone(); return .Ok(true) },
     }
     if !waking {
         s.attached = ""
-        s.history.push(ChatMsg { role: "user", author: s.user.clone(), authored:line.clone(), text: prompt })
+        s.history.push(app.chat.Msg { role: "user", author: s.user.clone(), authored:line.clone(), text: prompt })
     }
     s.partial = ""
     s.stream_tokens = 0
@@ -140,13 +140,13 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.code_trace = ""
     s.tool_rows.clear()
     s.skipped_tools = 0
-    let _ = chat_draw(mut s)?
+    let _ = draw(mut s)?
     let base = s.base.clone()
     let previous_events = s.continuity_state.events.clone()
-    let result = code_turn(watcher, mut s, cfg, base, body, activation)
+    let result = codemode.turn(watcher, mut s, cfg, base, body, activation)
     s.busy = false
     let elapsed = std.sys.Clock.now() - s.start
-    let answer = ChatMsg { role: "assistant", trace: s.code_trace.clone(), source: s.background_replay.clone(),
+    let answer = app.chat.Msg { role: "assistant", trace: s.code_trace.clone(), source: s.background_replay.clone(),
         text: "", model: s.model.clone(), elapsed }
     s.background_replay = ""
     match result {
@@ -170,13 +170,13 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
                 // Idle submissions already enter recall. A startup prompt has
                 // no editor submission, so remember only its authored text.
                 if initial_turn && s.edit.text.is_empty() {
-                    let limit = chat_edit_prefix(line, CHAT_EDIT_BYTES)
-                    let key = chat_key_paste_text(std.bytes.of_str(line[..limit]))
+                    let limit = edit_prefix(line, EDIT_BYTES)
+                    let key = key_paste_text(std.bytes.of_str(line[..limit]))
                     let _ = chat_edit(mut s.edit, key)
-                    chat_remember(mut s.edit)
+                    remember(mut s.edit)
                 }
                 "Cancelled"
-            } else { ask_status_single_line(msg) }
+            } else { app.ask.status_single_line(msg) }
             answer.text = if s.partial.is_empty() { reason.clone() } else { "${s.partial}\n\n$reason" }
             s.notice = reason
         },
@@ -186,7 +186,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
         let last = s.history.len()-1
         s.history[last].failed = true
     }
-    let save = !waking && !answer.failed && !s.session_db.is_empty() && !ask_input_is_blank(ask_clean(answer.text))
+    let save = !waking && !answer.failed && !s.session_db.is_empty() && !app.ask.input_is_blank(app.ask.ask_clean(answer.text))
     // Transfer the display ledger once. A later provider error never changes
     // the outcome of a tool that has already finished.
     answer.tool_rows = s.tool_rows.clone()
@@ -195,28 +195,28 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.skipped_tools = 0
     s.history.push(move answer)
     if save && s.continuity_state.enabled {
-        if continuity_save_exchange(mut s,line,exclude,previous_events).is_err() {
+        if session.continuity.save_exchange(mut s,line,exclude,previous_events).is_err() {
             s.continuity_state.fault = true
-            s.notice = CONTINUITY_DISK_WARNING
+            s.notice = session.continuity.DISK_WARNING
         }
     } else if save {
         // Keep storage errors separate from inference and the in-memory history.
-        if chat_save_exchange(mut s, line).is_err() { s.notice = "warning: session save failed" }
+        if save_exchange(mut s, line).is_err() { s.notice = "warning: session save failed" }
     }
     s.continuity_state.pending.clear()
     s.continuity_state.paired_actions.clear()
     .Ok(true)
 }
 
-priv fn chat_loop(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, path: str, initial: str) -> Result<bool,str>
-needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Net,std.sys.Tty,std.sys.Signals, std.os.Libc } {
+pub fn chat_loop(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, path: str, initial: str) -> Result<bool,str>
+needs { config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Net,std.sys.Tty,std.sys.Signals, std.os.Libc } {
     defer {
-        installed_profile_off(mut s)
+        agents.profile.off(mut s)
         // No editor ticks remain to reap cancelled bridged teams on exit.
-        if s.code_bridge_serial != 0 { let _ = swarm_native("b3_team_drain") }
+        if s.code_bridge_serial != 0 { let _ = swarm.native("b3_team_drain") }
     }
     let fresh = initial.trim().is_empty()
-    if !fresh && !chat_submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
+    if !fresh && !submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
     let draft_pasted = false
     let notice_at: u64 = 0
     loop {
@@ -230,37 +230,37 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             let duration: u64 = if s.quit_at != 0 { 2000000000 } else { 3000000000 }
             if now - notice_at >= duration { s.notice = ""; s.quit_at = 0; notice_at = 0 }
         } else { notice_at = 0 }
-        let _ = chat_draw(mut s)?
+        let _ = draw(mut s)?
         // A SIGWINCH between paint and wait must not make a stale frame
         // the new baseline. Compare against the dimensions actually painted.
-        let painted = ui_size()
+        let painted = ui.ui_size()
         if painted.rows.to_u64() != s.rows || painted.cols.to_u64() != s.cols { continue }
         // While jobs are live, let the existing blocking terminal wait return
         // on its bounded tick. Prefer queued input, especially Enter/quit and
         // split bracketed pastes, over starting a new provider transfer.
         // Cancellation suppresses notices immediately; keep reaping the team
         // even after a saved session switch has dropped its launch grant.
-        code_bridge_expire_job(mut s)
-        let retiring = (s.swarm_cap > 0 || s.code_bridge_serial != 0) && background_team_busy()
-        let pending = s.background_enabled && background_event_pending()
-        let ready = ui_await_input(watcher, painted, notice_at != 0 || pending || retiring) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
+        codemode.bridge_expire_job(mut s)
+        let retiring = (s.swarm_cap > 0 || s.code_bridge_serial != 0) && tools.agentrun.background_team_busy()
+        let pending = s.background_enabled && tools.agentrun.background_event_pending()
+        let ready = ui.await_input(watcher, painted, notice_at != 0 || pending || retiring) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
         if ready.is_none() { return .Ok(true) }
         if ready is .Some(false) {
-            if pending || retiring { background_tick() }
+            if pending || retiring { tools.agentrun.background_tick() }
             if pending {
-                if background_idle_safe(s) {
-                    match background_event_next() {
+                if tools.agentrun.background_idle_safe(s) {
+                    match tools.agentrun.background_event_next() {
                         .Ok(.Some(event)) => {
                             notice_at = 0
-                            continuity_worker_completion(mut s, event)
+                            session.continuity.worker_completion(mut s, event)
                             if s.continuity_state.enabled && s.continuity_state.fault {
-                                background_idle_record(mut s, event)
-                                s.notice = CONTINUITY_DISK_WARNING
+                                tools.agentrun.background_idle_record(mut s, event)
+                                s.notice = session.continuity.DISK_WARNING
                                 continue
                             }
                             if event.mode == "continue" {
-                                if !chat_submit(watcher, mut s, cfg, "", "", false, .Some(move event))? { return .Ok(true) }
-                            } else { background_idle_record(mut s, event) }
+                                if !submit(watcher, mut s, cfg, "", "", false, .Some(move event))? { return .Ok(true) }
+                            } else { tools.agentrun.background_idle_record(mut s, event) }
                         },
                         .Ok(.None) => {},
                         .Err(_) => { s.notice = "warning: background completion could not be read" },
@@ -271,12 +271,12 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         }
         // A pending opener or frame belongs to the composer until resolved.
         // Pending batches return to the draw/wait loop for resize and signals.
-        let key = if s.panel.is_empty() || s.paste.opener != 0 || s.paste.active { chat_editor_key(mut s.paste)? } else { chat_key()? }
+        let key = if s.panel.is_empty() || s.paste.opener != 0 || s.paste.active { editor_key(mut s.paste)? } else { chat_key()? }
         if key == "<eof>" { return .Ok(true) }
         if key == "<ignore>" { continue }
         if key == "<paste-too-large>" || (s.panel.is_empty() && key.starts_with("<paste>")) {
             if s.panel.is_empty() {
-                s.notice = chat_apply_paste(mut s.edit, key)
+                s.notice = app.chat.apply_paste(mut s.edit, key)
                 if key.starts_with("<paste>") && s.notice.is_empty() { draft_pasted = true }
                 s.quit_at = 0
                 notice_at = 0
@@ -284,39 +284,39 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             continue
         }
         notice_at = 0
-        if chat_in_saved_panel(s) {
+        if in_saved_panel(s) {
             let was_advanced = s.background_enabled
             let prior_id = s.session_id.clone()
-            chat_saved_key(mut s, key)
-            if was_advanced && !s.background_enabled { background_reset() }
-            profile_saved_consent_switch(mut s, prior_id)
+            saved_key(mut s, key)
+            if was_advanced && !s.background_enabled { tools.agentrun.background_reset() }
+            agents.profile.saved_consent_switch(mut s, prior_id)
             continue
         }
-        if !s.panel.is_empty() { chat_panel_key(mut s,key); continue }
+        if !s.panel.is_empty() { panel_key(mut s,key); continue }
         if key == "<shift-tab>" {
             if !s.guard.base.is_empty() {
-                s.guard = GuardianState {}
+                s.guard = guardian.State {}
                 s.notice = ""
-            } else if guardian_eligible(s.local_names) {
-                match guardian_prepare("chat","auto",s.local_names,false,s.guard_path,watcher) {
+            } else if guardian.eligible(s.local_names) {
+                match guardian.prepare("chat","auto",s.local_names,false,s.guard_path,watcher) {
                     .Ok(next) => { s.guard=move next; s.notice=if s.guard.warning { "Guardian unavailable; using prompt mode" } else { "" } },
                     .Err(_) => s.notice="Guardian unavailable; using prompt mode",
                 }
             }
             continue
         }
-        if key == "<ctrl-t>" { chat_panel_open(mut s,"mcp"); continue }
-        if key == "<ctrl-o>" { chat_panel_open(mut s,"inspect"); continue }
-        if key == "<ctrl-p>" { chat_panel_open(mut s,"palette"); continue }
-        if key == "<ctrl-h>" { chat_panel_open(mut s,"help"); continue }
+        if key == "<ctrl-t>" { panel_open(mut s,"mcp"); continue }
+        if key == "<ctrl-o>" { panel_open(mut s,"inspect"); continue }
+        if key == "<ctrl-p>" { panel_open(mut s,"palette"); continue }
+        if key == "<ctrl-h>" { panel_open(mut s,"help"); continue }
         if key == "<ctrl-e>" { s.details = !s.details; s.notice = if s.details { "Details on" } else { "Details off" }; continue }
         if key == "<ctrl-l>" { s.previous = ""; continue }
         if key == "<tab>" {
-            let commands = palette_commands("", s.installed_agent_profile.is_some(), continuity_ui_shown(s))
-            if chat_complete(mut s.edit,commands.view_of()) {
+            let commands = tui.inspector.palette_commands("", s.installed_agent_profile.is_some(), session.continuity.ui_shown(s))
+            if tui.inspector.chat_complete(mut s.edit,commands.view_of()) {
                 s.notice = ""
             } else {
-                let hint = chat_completion_hint(s.edit,commands.view_of())
+                let hint = tui.inspector.chat_completion_hint(s.edit,commands.view_of())
                 if !hint.is_empty() { s.notice = move hint }
             }
             continue
@@ -324,7 +324,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-up>" || key == "<ctrl-down>" {
             let width = s.cols
             let height = s.rows
-            chat_jump(mut s,width,height,key == "<ctrl-up>")
+            tui.inspector.chat_jump(mut s,width,height,key == "<ctrl-up>")
             continue
         }
         let step = if key == "<wheel-up>" || key == "<wheel-down>" { 3 } else { std.num.max(s.rows, 6) - 5 }
@@ -342,64 +342,64 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-d>" && s.edit.text.is_empty() { return .Ok(true) }
         if key == "<ctrl-y>" { chat_copy(mut s); continue }
         if key == "<ctrl-k>" || key == "<ctrl-n>" {
-            installed_profile_off(mut s)
+            agents.profile.off(mut s)
             fresh = true
             draft_pasted = false
-            background_idle_clear(mut s)
-            code_reset(); let _ = local_native("clear","{}")
-            let _ = chat_command(mut s, if key == "<ctrl-n>" { "/new" } else { "/clear" })
+            tools.agentrun.background_idle_clear(mut s)
+            codemode.reset(); let _ = tools.local_native("clear","{}")
+            let _ = app.chat.chat_command(mut s, if key == "<ctrl-n>" { "/new" } else { "/clear" })
             s.attached = ""
-            s.edit = ChatEdit {}
+            s.edit = app.chat.Edit {}
             continue
         }
-        if key == "<esc>" { chat_edit_discard(mut s.edit); draft_pasted = false; s.scroll = 0; continue }
-        if key != "<enter>" { let _ = chat_main_edit(mut s.edit,key,s.cols,s.rows); continue }
+        if key == "<esc>" { edit_discard(mut s.edit); draft_pasted = false; s.scroll = 0; continue }
+        if key != "<enter>" { let _ = main_edit(mut s.edit,key,s.cols,s.rows); continue }
         if s.edit.text.trim().is_empty() { continue }
         let line = s.edit.text.clone()
-        let text = ask_flag_trim_space(line)
-        let at = chat_command_word(text)
+        let text = app.ask.flag_trim_space(line)
+        let at = app.chat.command_word(text)
         let command = std.text.lower(text[..at])
         let pasted = draft_pasted
         draft_pasted = false
-        if continuity_branch_command(mut s, command, text[at..].trim())? { continue }
+        if session.continuity.branch_command(mut s, command, text[at..].trim())? { continue }
         if command == "/continuity" || command == "/compact" {
             // Consent and compaction guidance are local controls, not prompts or recall entries.
-            chat_edit_discard(mut s.edit)
-            if !continuity_ui_command(watcher, mut s, command, text[at..].trim(), pasted, fresh)? { return .Ok(true) }
+            edit_discard(mut s.edit)
+            if !session.continuity.ui_command(watcher, mut s, command, text[at..].trim(), pasted, fresh)? { return .Ok(true) }
             continue
         }
         if s.continuity_state.enabled && (command == "/model" || command == "/system") && !text[at..].trim().is_empty() {
-            chat_edit_discard(mut s.edit)
+            edit_discard(mut s.edit)
             s.notice = "Use /continuity off before changing the model or system prompt."
             continue
         }
         if command == "/profile" {
             // A local consent request is not provider text or prompt recall.
-            chat_edit_discard(mut s.edit)
+            edit_discard(mut s.edit)
             let args = text[at..].trim()
             if std.text.lower(args) == "code" {
-                if !code_bridge_profile_command(watcher, mut s, cfg, path, pasted, fresh)? { return .Ok(true) }
-            } else if !installed_profile_command(watcher, mut s, cfg, path, args, pasted, fresh)? { return .Ok(true) }
+                if !codemode.bridge_profile_command(watcher, mut s, cfg, path, pasted, fresh)? { return .Ok(true) }
+            } else if !agents.profile.command(watcher, mut s, cfg, path, args, pasted, fresh)? { return .Ok(true) }
             continue
         }
         if command == "/save" {
             // Metadata-only commands must not replace any recalled prompts.
-            chat_name_saved(mut s, text[at..])
-            chat_edit_discard(mut s.edit)
+            app.chat.name_saved(mut s, text[at..])
+            edit_discard(mut s.edit)
             continue
         }
-        chat_remember(mut s.edit)
+        remember(mut s.edit)
         let was_advanced = s.background_enabled
         let prior_id = s.session_id.clone()
-        if chat_saved_command(mut s, line) {
-            if was_advanced && !s.background_enabled { background_reset() }
-            profile_saved_consent_switch(mut s, prior_id)
+        if saved_command(mut s, line) {
+            if was_advanced && !s.background_enabled { tools.agentrun.background_reset() }
+            agents.profile.saved_consent_switch(mut s, prior_id)
             continue
         }
         s.scroll = 0
         if line == "/file clear" { s.attached = ""; s.notice = "Attachments cleared"; continue }
         if line.trim() == "/code" || line.trim().starts_with("/code ") {
-            match code_command(watcher,mut s,line.trim()) {
+            match codemode.command(watcher,mut s,line.trim()) {
                 .Ok(_) => {},
                 .Err(msg) => {
                     if msg == "exit" { return .Ok(true) }
@@ -409,18 +409,18 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             continue
         }
         if command == "/clear" || command == "/new" {
-            installed_profile_off(mut s)
+            agents.profile.off(mut s)
             fresh = true
-            background_idle_clear(mut s)
-            code_reset(); let _ = local_native("clear","{}")
+            tools.agentrun.background_idle_clear(mut s)
+            codemode.reset(); let _ = tools.local_native("clear","{}")
         }
-        if chat_panel_command(mut s,line) { continue }
-        let action = chat_command(mut s, line)
+        if panel_command(mut s,line) { continue }
+        let action = app.chat.chat_command(mut s, line)
         if action == "quit" { return .Ok(true) }
         if action == "model" {
             let prior_model = s.model.clone()
             let prior_provider = s.provider.clone()
-            s.notice = match chat_model_apply(mut s, cfg, path, chat_model_argument(line)) {
+            s.notice = match app.chat.model_apply(mut s, cfg, path, app.chat.model_argument(line)) {
                 .Ok(true) => {
                     s.session_provider_changed = true
                     "Switched model to ${s.provider}:${s.model}"
@@ -429,7 +429,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
                 .Err(message) => message.clone(),
             }
             if s.provider != prior_provider || s.model != prior_model {
-                installed_profile_off(mut s)
+                agents.profile.off(mut s)
                 s.installed_agent_profile = .None
                 s.continuity_state.blocked = true
             }
@@ -437,21 +437,21 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             continue
         }
         if action == "unknown" {
-            let (token, _) = chat_skill_token(line)
+            let (token, _) = app.chat.skill_token(line)
             if std.text.lower(token) == "/skills" {
-                match chat_skill_command(mut s, line) {
+                match app.chat.skill_command(mut s, line) {
                     .Ok(.Some((authored, activation))) => {
                         fresh = false
-                        if !chat_submit(watcher, mut s, cfg, authored, activation)? { return .Ok(true) }
+                        if !submit(watcher, mut s, cfg, authored, activation)? { return .Ok(true) }
                     },
                     .Ok(.None) => {},
                     .Err(e) => s.notice = e.clone(),
                 }
-            } else { chat_extra(mut s, line) }
+            } else { extra(mut s, line) }
             continue
         }
         if action != "send" { continue }
         fresh = false
-        if !chat_submit(watcher, mut s, cfg, line)? { return .Ok(true) }
+        if !submit(watcher, mut s, cfg, line)? { return .Ok(true) }
     }
 }

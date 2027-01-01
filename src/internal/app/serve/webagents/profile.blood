@@ -1,8 +1,8 @@
-namespace harness
+namespace app.serve.webagents
 
 // Captured at startup, never constructed from a browser request or restored
 // from a web transcript. The root is an internal continuity binding, not UI.
-priv struct WebAgentProfile {
+pub struct Profile {
     key: str,
     root: str,
     system: str,
@@ -10,60 +10,60 @@ priv struct WebAgentProfile {
     provider: str,
     model: str,
     max_turns: i64,
-    cfg: CliConfig,
-    tools: WebAgentTools = WebAgentTools {},
+    cfg: cmd.CliConfig,
+    tools: Tools = Tools {},
     spawn: bool = false,
     queue: bool = false,
     wait: bool = false,
-    policy: WebChildProfilePolicy = WebChildProfilePolicy {},
+    policy: app.serve.childlifecycle.ProfilePolicy = app.serve.childlifecycle.ProfilePolicy {},
 }
 
 // Reuse the installed CLI registry projection from the already parsed YAML
 // snapshot. Neither legacy BLOOD_* overrides nor approval config participate
 // in this opt-in launch; only its explicit prompt policy can permit effects.
-priv fn web_agent_profile_config(source: CliConfig, snapshot: Option<str>) -> Result<CliConfig,str>
-needs { ConfigYaml, ProfileNative } {
-    let cfg = if source.pv_json == "{}" { pv_attach(source, "")? } else { source.clone() }
+pub fn profile_config(source: cmd.CliConfig, snapshot: Option<str>) -> Result<cmd.CliConfig,str>
+needs { config.Yaml, agents.profile.Native } {
+    let cfg = if source.pv_json == "{}" { config.provider_attach(source, "")? } else { source.clone() }
     if snapshot is .Some(text) {
-        let settings = match bundle_yaml("config", text) {
+        let settings = match agents.profile.bundle_yaml("config", text) {
             .Ok(value) => move value,
             .Err(_) => return .Err("invalid agents or skills configuration: use a bounded YAML mapping without aliases, tags or duplicate keys"),
         }
-        cfg.profiles = ProfileConfig { settings_json: settings }
+        cfg.profiles = agents.profile.Config { settings_json: settings }
     }
     .Ok(move cfg)
 }
 
-priv fn web_agent_profile_resolve(source: CliConfig, selector: str, provider_selector: str) -> Result<WebAgentProfile,str>
-needs { ProfileNative, std.sys.Env } {
+pub fn profile_resolve(source: cmd.CliConfig, selector: str, provider_selector: str) -> Result<Profile,str>
+needs { agents.profile.Native, std.sys.Env } {
     // Reject directory selectors before the CLI lookup can interpret them.
-    if !agent_registry_name(selector) { return .Err("serve web requires a named installed user profile") }
-    let cfg = config_command(source,"chat")
+    if !agents.registry_name(selector) { return .Err("serve web requires a named installed user profile") }
+    let cfg = config.config_command(source,"chat")
     // Keep the config sanity checks of the normal registry; never use its
     // lower-priority roots to resolve web capability origins.
-    let _ = builtin_enabled(cfg)?
-    let _ = agent_registry_roots(cfg)?
-    let (profile,policy) = web_child_profile_installed(cfg,agent_registry_user_root(),selector)?
-    let active = web_agent_profile_project(cfg,profile,provider_selector)?
-    let _ = web_child_profile_model_policy(policy,active.provider,active.model)?
-    active.spawn = web_child_profile_enabled(profile,policy)
-    active.queue = queue_agent_profile_enabled(profile,policy)
+    let _ = agents.builtin_enabled(cfg)?
+    let _ = agents.registry_roots(cfg)?
+    let (profile,policy) = app.serve.childlifecycle.profile_installed(cfg,agents.registry_user_root(),selector)?
+    let active = profile_project(cfg,profile,provider_selector)?
+    let _ = app.serve.childlifecycle.profile_model_policy(policy,active.provider,active.model)?
+    active.spawn = app.serve.childlifecycle.profile_enabled(profile,policy)
+    active.queue = tools.jobtools.queue_agent_profile_enabled(profile,policy)
     active.wait = active.queue
     active.policy = move policy
     .Ok(move active)
 }
 
-priv fn web_agent_profile_project(cfg: CliConfig, source: AgentProfile, provider_selector: str) -> Result<WebAgentProfile,str>
-needs { ProfileNative, std.sys.Env } {
+priv fn profile_project(cfg: cmd.CliConfig, source: agents.profile.AgentProfile, provider_selector: str) -> Result<Profile,str>
+needs { agents.profile.Native, std.sys.Env } {
 let profile = source.clone()
-    let _ = installed_profile_eligible(profile)?
+    let _ = agents.profile.eligible(profile)?
     // A manifest must select a local surface first, then both its policy and
     // user preferences bound the projection. No config-defined capability is
     // consulted by dispatch except through this three-tool intersection.
-    let names = installed_profile_local_names(profile)
+    let names = agents.profile.local_names(profile)
     let read_names = ""
     for name in names.split(",") {
-        if !local_contains("read_file,glob,grep",name) { continue }
+        if !tools.local_contains("read_file,glob,grep",name) { continue }
         if !read_names.is_empty() { read_names.push(",") }
         read_names.push(name)
     }
@@ -75,69 +75,69 @@ let profile = source.clone()
         profile.provider = ""
         profile.model = ""
     }
-    let effective = agent_defaults(cfg,profile,"chat")?
-    let provider = pv_name(effective,provider_selector)
-    let kind = agent_provider_type(effective.pv_json,provider) catch { _ => "" }
+    let effective = agents.defaults(cfg,profile,"chat")?
+    let provider = llm.factory.provider_name(effective,provider_selector)
+    let kind = agents.provider_type(effective.pv_json,provider) catch { _ => "" }
     if provider != "ollama" || (kind != "ollama" && kind != "openai_compatible") {
         return .Err("serve web agent requires an Ollama Chat Completions route")
     }
-    let model = resolve_model(effective,provider_selector,"")?
-    if !pv_selector_valid_model(model) { return .Err("invalid provider model identifier") }
-    effective.base_url = config_load_base_url(effective.base_url)?
-    let endpoint = http_parse_chat_url(effective.base_url) catch { _ => return .Err("invalid Ollama base URL") }
+    let model = config.resolve_model(effective,provider_selector,"")?
+    if !llm.factory.selector_valid_model(model) { return .Err("invalid provider model identifier") }
+    effective.base_url = config.load_base_url(effective.base_url)?
+    let endpoint = providerhttp.parse_chat_url(effective.base_url) catch { _ => return .Err("invalid Ollama base URL") }
     if endpoint.ip.octets()[0] != 127 { return .Err("serve web agent requires a loopback Ollama endpoint") }
-    let system = if ask_input_is_blank(profile.system) {
-        chat_agent_context(effective.chat_instructions,profile.chat_developer)?
+    let system = if app.ask.input_is_blank(profile.system) {
+        app.chat.agent_context(effective.chat_instructions,profile.chat_developer)?
     } else {
-        chat_agent_prompt(profile.system,profile.chat_developer,profile.chat_root,profile.key,"$provider:$model")?
+        app.chat.agent_prompt(profile.system,profile.chat_developer,profile.chat_root,profile.key,"$provider:$model")?
     }
-    .Ok(WebAgentProfile { key: profile.key.clone(), root: profile.chat_root.clone(), system, names: read_names,
+    .Ok(Profile { key: profile.key.clone(), root: profile.chat_root.clone(), system, names: read_names,
         provider, model, max_turns: effective.chat_max_turns, cfg: move effective })
 }
 
 // The unmodified Web frontend omits the selector for a pinned launch. An
 // explicit browser selector is only an assertion, not a lookup or a grant.
-priv fn web_agent_profile_request(profile: Option<WebAgentProfile>, requested: str) -> bool {
+pub fn profile_request(profile: Option<Profile>, requested: str) -> bool {
     if requested.is_empty() { return true }
     let .Some(active) = profile else { return false }
     requested == active.key
 }
 
-priv fn web_agent_profile_binding(profile: Option<WebAgentProfile>, key: str, root: str) -> bool {
+pub fn profile_binding(profile: Option<Profile>, key: str, root: str) -> bool {
     if profile is .Some(active) { return key == active.key && root == active.root }
     key.is_empty() && root.is_empty()
 }
 
 test "B6a only projects explicitly selected native workspace readers" {
-    provide { ConfigYaml, ProfileNative, std.sys.SystemEnv } {
+    provide { config.Yaml, agents.profile.Native, std.sys.SystemEnv } {
         let text = "default_provider: ollama\nproviders:\n  ollama:\n    type: openai_compatible\n    model: hosted\n    allowed_models: [hosted, pinned]\nchat:\n  instructions: fixture fallback\n  max_turns: 2\nagents:\n  preferences:\n    fixture:\n      tools_enabled: [read_file, shell]\n"
-        let cfg = config_command(web_agent_profile_config(parse_config(text).value()?, .Some(text)).value()?, "chat")
-        let p = agent_decode_chat("fixture", r#"{"tools":{"enabled":["read_file","glob","grep","shell"]},"model":"pinned"}"#, "Fixture {{provider_model}}.").value()?
+        let cfg = config.config_command(profile_config(config.parse_config(text).value()?, .Some(text)).value()?, "chat")
+        let p = agents.decode_chat("fixture", r#"{"tools":{"enabled":["read_file","glob","grep","shell"]},"model":"pinned"}"#, "Fixture {{provider_model}}.").value()?
         p.chat_root = "/synthetic/agents"
-        let p = agent_preferences(p,cfg.profiles.settings_json).value()?
-        let active = web_agent_profile_project(cfg,p,"").value()?
+        let p = agents.preferences(p,cfg.profiles.settings_json).value()?
+        let active = profile_project(cfg,p,"").value()?
         assert active.names == "read_file" && active.model == "pinned" && active.max_turns == 2
         assert active.system == "Fixture ollama:pinned."
-        assert web_agent_profile_request(.Some(active.clone()), "") && web_agent_profile_request(.Some(active.clone()), "fixture")
-        assert !web_agent_profile_request(.Some(active.clone()), "other") && !web_agent_profile_request(.None, "fixture")
-        assert web_agent_profile_binding(.Some(active.clone()),"fixture","/synthetic/agents")
-        assert !web_agent_profile_binding(.Some(active.clone()),"fixture","/other/agents")
-        assert !web_agent_profile_binding(.None,"fixture","/synthetic/agents") && web_agent_profile_binding(.None,"","")
-        assert web_agent_profile_project(cfg,p,"ollama").value()?.model == "hosted"
-        assert web_agent_profile_project(cfg,p,"ollama:denied").is_err()
-        assert web_agent_profile_project(cfg,p,"chatgpt").is_err()
-        let denied = agent_preferences(p, r#"{"agents":{"preferences":{"fixture":{"tools_enabled":null,"tools_disabled":["read_file"]}}}}"#).value()?.clone()
-        assert web_agent_profile_project(cfg,denied,"").value()?.names == "glob,grep"
+        assert profile_request(.Some(active.clone()), "") && profile_request(.Some(active.clone()), "fixture")
+        assert !profile_request(.Some(active.clone()), "other") && !profile_request(.None, "fixture")
+        assert profile_binding(.Some(active.clone()),"fixture","/synthetic/agents")
+        assert !profile_binding(.Some(active.clone()),"fixture","/other/agents")
+        assert !profile_binding(.None,"fixture","/synthetic/agents") && profile_binding(.None,"","")
+        assert profile_project(cfg,p,"ollama").value()?.model == "hosted"
+        assert profile_project(cfg,p,"ollama:denied").is_err()
+        assert profile_project(cfg,p,"chatgpt").is_err()
+        let denied = agents.preferences(p, r#"{"agents":{"preferences":{"fixture":{"tools_enabled":null,"tools_disabled":["read_file"]}}}}"#).value()?.clone()
+        assert profile_project(cfg,denied,"").value()?.names == "glob,grep"
         cfg.base_url = "http://10.0.0.1:1234/v1"
-        assert web_agent_profile_project(cfg,p,"").is_err()
+        assert profile_project(cfg,p,"").is_err()
         cfg.base_url = "http://127.0.0.1:1234/v1"
         p.enabled = []
-        assert web_agent_profile_project(cfg,p,"").is_err()
+        assert profile_project(cfg,p,"").is_err()
         p.disabled = ["shell"]
         p.system = ""
-        assert web_agent_profile_project(cfg,p,"").value()?.system == "fixture fallback"
+        assert profile_project(cfg,p,"").value()?.system == "fixture fallback"
         p.source = "search-path"
-        assert web_agent_profile_project(cfg,p,"").is_err()
-        assert web_agent_profile_resolve(cfg,"./fixture","").is_err()
+        assert profile_project(cfg,p,"").is_err()
+        assert profile_resolve(cfg,"./fixture","").is_err()
     }
 }

@@ -1,6 +1,6 @@
-namespace harness
+namespace app.ask
 
-priv fn ask_question_cli(cli: [str], has_stdin: bool, default_question: str) -> Result<AskCliInput, str> {
+priv fn question_cli(cli: [str], has_stdin: bool, default_question: str) -> Result<CliInput, str> {
     let parsed = parse_ask_cli(cli, has_stdin || !default_question.is_empty())?
     if !has_stdin && parsed.prompt.is_empty() {
         parsed.prompt = default_question.clone()
@@ -9,14 +9,14 @@ priv fn ask_question_cli(cli: [str], has_stdin: bool, default_question: str) -> 
 }
 
 /// Resolve the unframed question for session history without attachment or pipe contents.
-pub fn ask_authored_question(cli: [str], has_stdin: bool, default_question: str = "") -> Result<str, str> {
-    let parsed = ask_question_cli(cli, has_stdin, default_question)?
+pub fn authored_question(cli: [str], has_stdin: bool, default_question: str = "") -> Result<str, str> {
+    let parsed = question_cli(cli, has_stdin, default_question)?
     .Ok(parsed.prompt)
 }
 
 /// Resolve ask arguments and frame already-loaded context once in the user message.
 /// A staged pipe supplies only a notice; an image pipe supplies no inline text.
-pub fn ask_prompt(cli: [str], stdin: Option<str>, files: [AskInlineFile], instructions: str,
+pub fn prompt(cli: [str], stdin: Option<str>, files: [InlineFile], instructions: str,
     agent_system: str = "", default_question: str = "", stdin_notice: str = "", image_stdin: bool = false) -> Result<ResolvedAskInput, str> {
     let staged = !stdin_notice.is_empty()
     if staged && stdin.is_some() {
@@ -24,7 +24,7 @@ pub fn ask_prompt(cli: [str], stdin: Option<str>, files: [AskInlineFile], instru
     }
     // File flags don't replace a required question. A present pipe, including
     // a PNG or an empty text pipe with files, can omit it and never triggers the default.
-    let parsed = ask_question_cli(cli, stdin.is_some() || staged || image_stdin, default_question)?
+    let parsed = question_cli(cli, stdin.is_some() || staged || image_stdin, default_question)?
     let system_prompt = resolve_literal_ask_system_prompt(parsed.system_message, agent_system, "", instructions)
     let user_prompt = if staged {
         let context = format_ask_user_prompt("", files, "")
@@ -42,7 +42,7 @@ pub fn ask_prompt(cli: [str], stdin: Option<str>, files: [AskInlineFile], instru
         model: parsed.model.clone(),
         system_prompt,
         user_prompt,
-        max_turns: effective_max_turns(parsed.max_turns),
+        max_turns: llm.engine.effective_max_turns(parsed.max_turns),
         max_turns_set: parsed.max_turns_set,
         max_output_tokens: parsed.max_output_tokens,
         messages,
@@ -50,9 +50,9 @@ pub fn ask_prompt(cli: [str], stdin: Option<str>, files: [AskInlineFile], instru
 }
 
 test "ask prompt frames files in order then stdin and preserves the authored question" {
-    let files = [AskInlineFile { path: "a.txt:2-3", content: "one\n" },
-        AskInlineFile { path: "b.txt", content: "二" }]
-    let request = ask_prompt(["-p", "local:model", "--max-turns", "3", "--max-output-tokens=17",
+    let files = [InlineFile { path: "a.txt:2-3", content: "one\n" },
+        InlineFile { path: "b.txt", content: "二" }]
+    let request = prompt(["-p", "local:model", "--max-turns", "3", "--max-output-tokens=17",
         "--system-message=", "--", " question ", "--literal"], .Some("pipe\n\n"), files, "default", "agent", "fallback")
     let .Ok(value) = request else { assert false; return }
     let expected = "<<<<< FILE: a.txt:2-3 >>>>>\none\n<<<<< END FILE >>>>>\n<<<<< FILE: b.txt >>>>>\n二\n<<<<< END FILE >>>>>\n<<<<< STDIN >>>>>\npipe\n\n<<<<< END STDIN >>>>>\n\n question  --literal"
@@ -66,12 +66,12 @@ test "ask prompt frames files in order then stdin and preserves the authored que
 }
 
 test "ask prompt preserves Go question validation with files or an empty pipe" {
-    let files = [AskInlineFile { path: "empty.txt", content: "" }]
-    let .Err(missing) = ask_prompt([], .None, files, "") else { assert false; return }
+    let files = [InlineFile { path: "empty.txt", content: "" }]
+    let .Err(missing) = prompt([], .None, files, "") else { assert false; return }
     assert missing == "question required (or use @agent with a default prompt)"
-    let .Err(empty) = ask_prompt([], .Some(""), [], "") else { assert false; return }
+    let .Err(empty) = prompt([], .Some(""), [], "") else { assert false; return }
     assert empty == "question required (stdin was empty)"
-    let .Ok(value) = ask_prompt([], .Some(""), files, "system") else { assert false; return }
+    let .Ok(value) = prompt([], .Some(""), files, "system") else { assert false; return }
     assert value.user_prompt == "<<<<< FILE: empty.txt >>>>>\n\n<<<<< END FILE >>>>>\n\n"
     assert value.messages.len() == 2
     assert value.messages[0].role == "system" && value.messages[0].content == "system"
@@ -79,37 +79,37 @@ test "ask prompt preserves Go question validation with files or an empty pipe" {
 }
 
 test "ask prompt keeps standalone stdin framing" {
-    let .Ok(value) = ask_prompt([], .Some("pipe"), [], "configured", "agent", "fallback") else { assert false; return }
+    let .Ok(value) = prompt([], .Some("pipe"), [], "configured", "agent", "fallback") else { assert false; return }
     assert value.user_prompt == "<<<<< STDIN >>>>>\npipe\n<<<<< END STDIN >>>>>\n\n"
     assert value.system_prompt == "agent"
     assert value.messages.len() == 2 && value.messages[1].content == value.user_prompt
-    let .Err(empty) = ask_prompt([], .Some(""), [], "", "agent", "fallback") else { assert false; return }
+    let .Err(empty) = prompt([], .Some(""), [], "", "agent", "fallback") else { assert false; return }
     assert empty == "question required (stdin was empty)"
 }
 
 test "ask prompt shares literal default question resolution with session history" {
     let fallback = "  --literal {name}\nquestion  "
-    let .Ok(authored) = ask_authored_question([], false, fallback) else { assert false; return }
+    let .Ok(authored) = authored_question([], false, fallback) else { assert false; return }
     assert authored == fallback
-    let .Ok(unframed) = ask_prompt(["--system-message="], .None, [], "configured", "agent", fallback) else { assert false; return }
+    let .Ok(unframed) = prompt(["--system-message="], .None, [], "configured", "agent", fallback) else { assert false; return }
     assert unframed.user_prompt == authored && unframed.system_prompt == ""
-    let files = [AskInlineFile { path: "a.txt", content: "text" }]
-    let .Ok(framed) = ask_prompt([], .None, files, "configured", "agent", fallback) else { assert false; return }
+    let files = [InlineFile { path: "a.txt", content: "text" }]
+    let .Ok(framed) = prompt([], .None, files, "configured", "agent", fallback) else { assert false; return }
     assert framed.system_prompt == "agent"
     assert framed.user_prompt == "<<<<< FILE: a.txt >>>>>\ntext\n<<<<< END FILE >>>>>\n\n${fallback}"
-    let .Ok(explicit) = ask_prompt(["  "], .None, [], "configured", " \t", fallback) else { assert false; return }
+    let .Ok(explicit) = prompt(["  "], .None, [], "configured", " \t", fallback) else { assert false; return }
     assert explicit.user_prompt == "  " && explicit.system_prompt == "configured"
-    let .Ok(piped) = ask_authored_question([], true, fallback) else { assert false; return }
+    let .Ok(piped) = authored_question([], true, fallback) else { assert false; return }
     assert piped.is_empty()
 }
 
 test "ask prompt places staged stdin between inline files and the authored question" {
-    let files = [AskInlineFile { path: "a.txt", content: "inline" }]
+    let files = [InlineFile { path: "a.txt", content: "inline" }]
     let notice = "[staged stdin notice]\n\n"
     let cli = ["--", " question ", "--literal"]
-    let .Ok(authored) = ask_authored_question(cli, true, "fallback") else { assert false; return }
+    let .Ok(authored) = authored_question(cli, true, "fallback") else { assert false; return }
     assert authored == " question  --literal"
-    let .Ok(value) = ask_prompt(cli, .None, files, "configured", "agent", "fallback", notice) else { assert false; return }
+    let .Ok(value) = prompt(cli, .None, files, "configured", "agent", "fallback", notice) else { assert false; return }
     let expected = "<<<<< FILE: a.txt >>>>>\ninline\n<<<<< END FILE >>>>>\n\n${notice}${authored}"
     assert value.user_prompt == expected
     assert value.messages.len() == 2
@@ -119,16 +119,16 @@ test "ask prompt places staged stdin between inline files and the authored quest
 
 test "ask prompt treats a staged notice as pipe presence but rejects an inline payload" {
     let notice = "[staged stdin notice]\n\n"
-    let .Ok(value) = ask_prompt([], .None, [], "", "", "fallback", notice) else { assert false; return }
+    let .Ok(value) = prompt([], .None, [], "", "", "fallback", notice) else { assert false; return }
     assert value.user_prompt == notice
     assert value.messages.len() == 1
     assert value.messages[0].role == "user" && value.messages[0].content == notice
-    let .Err(conflict) = ask_prompt(["question"], .Some(""), [], "", "", "", notice) else { assert false; return }
+    let .Err(conflict) = prompt(["question"], .Some(""), [], "", "", "", notice) else { assert false; return }
     assert conflict == "cannot combine inline stdin with a staged stdin notice"
 }
 
 test "ask prompt accepts image-only stdin without adding text or a default question" {
-    let .Ok(value) = ask_prompt([], .None, [], "configured", "agent", "fallback", "", true) else { assert false; return }
+    let .Ok(value) = prompt([], .None, [], "configured", "agent", "fallback", "", true) else { assert false; return }
     assert value.user_prompt == "" && value.system_prompt == "agent"
     assert value.messages.len() == 1
     assert value.messages[0].role == "system" && value.messages[0].content == "agent"
@@ -136,11 +136,11 @@ test "ask prompt accepts image-only stdin without adding text or a default quest
 
 test "ask prompt preserves the explicit question and text file framing with image stdin" {
     let cli = ["--system-message=", "--", " question ", "--literal"]
-    let .Ok(value) = ask_prompt(cli, .None, [], "configured", "agent", "fallback", "", true) else { assert false; return }
+    let .Ok(value) = prompt(cli, .None, [], "configured", "agent", "fallback", "", true) else { assert false; return }
     assert value.system_prompt == "" && value.user_prompt == " question  --literal"
     assert value.messages.len() == 1
     assert value.messages[0].role == "user" && value.messages[0].content == value.user_prompt
-    let files = [AskInlineFile { path: "a.txt", content: "inline" }]
-    let .Ok(mixed) = ask_prompt(cli, .None, files, "configured", "agent", "fallback", "", true) else { assert false; return }
+    let files = [InlineFile { path: "a.txt", content: "inline" }]
+    let .Ok(mixed) = prompt(cli, .None, files, "configured", "agent", "fallback", "", true) else { assert false; return }
     assert mixed.user_prompt == "<<<<< FILE: a.txt >>>>>\ninline\n<<<<< END FILE >>>>>\n\n question  --literal"
 }

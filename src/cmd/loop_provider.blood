@@ -1,4 +1,4 @@
-namespace harness
+namespace cmd
 
 pub struct LoopRoute {
     pub base: str,
@@ -26,7 +26,7 @@ priv fn loop_origin(base: str) -> Result<str,str> {
     if end <= prefix.len() || base[prefix.len()..end].contains("/") { return .Err(LOOP_ORIGIN_ERROR) }
     // Shared parser verifies canonical IPv4 and an explicit port in 1..65535.
     // Its general chat route also allows private LAN, which loop does not.
-    let endpoint = http_parse_chat_url(base) catch { _ => return .Err(LOOP_ORIGIN_ERROR) }
+    let endpoint = providerhttp.parse_chat_url(base) catch { _ => return .Err(LOOP_ORIGIN_ERROR) }
     let octets = endpoint.ip.octets()
     if octets[0] != 127 { return .Err(LOOP_ORIGIN_ERROR) }
     .Ok(base.clone())
@@ -75,26 +75,26 @@ priv fn loop_model(cfg: CliConfig, provider: str) -> Result<str,str> {
     let colon = selector.find(":") ?? selector.len()
     if selector[..colon] != "ollama" { return .Err("loop supports only the ollama provider") }
     // Check actual registered type/wire, not just the selector's spelling.
-    let registered = ask_png_ollama_type(cfg.pv_json) catch { _ => false }
+    let registered = app.ask.png_ollama_type(cfg.pv_json) catch { _ => false }
     if !registered { return .Err(LOOP_CONFIG_ERROR) }
-    let .Ok(model) = resolve_model(cfg, provider, "") else { return .Err("loop Ollama model is unavailable or not permitted") }
+    let .Ok(model) = config.resolve_model(cfg, provider, "") else { return .Err("loop Ollama model is unavailable or not permitted") }
     .Ok(model)
 }
 
 pub fn loop_route(opts: LoopOptions, path: str) -> Result<LoopRoute,str>
-needs { ConfigYaml, ProfileNative, std.sys.Env, std.sys.Fs } {
-    let file = config_path(path)
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let file = config.config_path(path)
     if file.is_empty() { return .Err(LOOP_CONFIG_ERROR) }
-    let .Ok(input) = config_read_file(file, true) else { return .Err("cannot read loop configuration") }
+    let .Ok(input) = config.read_file(file, true) else { return .Err("cannot read loop configuration") }
     let .Some(snapshot) = input else { return .Err(LOOP_CONFIG_ERROR) }
-    let .Ok(projection) = bundle_yaml("loop-config", snapshot) else { return .Err(LOOP_CONFIG_ERROR) }
+    let .Ok(projection) = agents.profile.bundle_yaml("loop-config", snapshot) else { return .Err(LOOP_CONFIG_ERROR) }
     let base = loop_projected_origin(projection)?
-    // parse_config attaches the registry using this same snapshot. Do not
-    // consult config_loaded or the delegated/credentialed provider opener.
-    let .Ok(cfg) = parse_config(snapshot) else { return .Err(LOOP_CONFIG_ERROR) }
+    // config.parse_config attaches the registry using this same snapshot. Do not
+    // consult config.config_loaded or the delegated/credentialed provider opener.
+    let .Ok(cfg) = config.parse_config(snapshot) else { return .Err(LOOP_CONFIG_ERROR) }
     cfg.base_url = base
-    let .Ok(effective) = config_load_effective(cfg, "", "") else { return .Err(LOOP_ORIGIN_ERROR) }
-    let ask = config_command(effective, "ask")
+    let .Ok(effective) = config.load_effective(cfg, "", "") else { return .Err(LOOP_ORIGIN_ERROR) }
+    let ask = config.config_command(effective, "ask")
     let model = loop_model(ask, opts.provider)?
     .Ok(LoopRoute {
         base: ask.base_url.clone(), model: model,
@@ -105,19 +105,19 @@ needs { ConfigYaml, ProfileNative, std.sys.Env, std.sys.Fs } {
 
 priv fn loop_request(route: LoopRoute, prompt: str) -> Result<str,str> {
     if prompt.is_empty() { return .Err("loop requires a nonempty rendered prompt") }
-    if route.model.len() + route.system.len() + prompt.len() > HTTP_BODY_LIMIT {
+    if route.model.len() + route.system.len() + prompt.len() > providerhttp.BODY_LIMIT {
         return .Err("loop request body too large")
     }
-    let builder = openai_request_new_with_system(route.system, prompt)
-    let body = builder.encode_request(OpenAiRequestOptions {
+    let builder = providers.opencompat.request_new_with_system(route.system, prompt)
+    let body = builder.encode_request(providers.opencompat.RequestOptions {
         model: route.model.clone(), stream: true, include_read_file_tool: false,
         max_output_tokens: route.max_output_tokens,
     }) catch { _ => return .Err("cannot encode loop request") }
-    if body.len() > HTTP_BODY_LIMIT { return .Err("loop request body too large") }
+    if body.len() > providerhttp.BODY_LIMIT { return .Err("loop request body too large") }
     .Ok(body)
 }
 
-priv fn loop_receive_result(result: Result<ReplayTurn,str>) -> LoopTurn {
+priv fn loop_receive_result(result: Result<llm.mockprovider.ReplayTurn,str>) -> LoopTurn {
     match result {
         .Ok(reply) => {
             if !reply.refusal.is_empty() || reply.finish_reason == "content_filter" {
@@ -126,9 +126,9 @@ priv fn loop_receive_result(result: Result<ReplayTurn,str>) -> LoopTurn {
             if !reply.tool_calls.is_empty() || reply.finish_reason == "tool_calls" || reply.finish_reason == "function_call" {
                 return .Fatal { message: "loop provider returned an unexpected tool call" }
             }
-            if reply.content.len() > EDIT_REPLY_LIMIT { return .Fatal { message: LOOP_OUTPUT_ERROR } }
+            if reply.content.len() > edit.REPLY_LIMIT { return .Fatal { message: LOOP_OUTPUT_ERROR } }
             if reply.finish_reason != "stop" { return .Failed }
-            .Answer { text: ask_clean(reply.content) }
+            .Answer { text: app.ask.ask_clean(reply.content) }
         },
         .Err(message) => {
             // On the direct quiet route, only local cancellation can emit this
@@ -136,7 +136,7 @@ priv fn loop_receive_result(result: Result<ReplayTurn,str>) -> LoopTurn {
             // text; do not match substrings or return the original error.
             if message == "interrupted" { return .Interrupted }
             if message == "edit provider reply exceeds 256 KiB" || message == "ask response too large" ||
-                message == http_error_text(HttpHttpError.ResponseTooLarge) {
+                message == providerhttp.error_text(providerhttp.HttpError.ResponseTooLarge) {
                 return .Fatal { message: LOOP_OUTPUT_ERROR }
             }
             .Failed
@@ -153,18 +153,18 @@ priv fn loop_receive_signal(watcher: std.sys.SignalWatcher) -> Option<LoopTurn> 
 }
 
 pub fn loop_turn(watcher: std.sys.SignalWatcher, route: LoopRoute, prompt: str) -> LoopTurn
-needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if loop_receive_signal(watcher) is .Some(result) { return result }
     let body = match loop_request(route, prompt) {
         .Ok(value) => value,
         .Err(message) => return .Fatal { message: message },
     }
     if loop_receive_signal(watcher) is .Some(result) { return result }
-    let out = AskOutput {
-        flags: AskFlags {}, start: std.sys.Clock.now(), timeout: 0, rich: false,
+    let out = app.ask.Output {
+        flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: 0, rich: false,
         color: false, interactive: false, spinner: false, quiet_reply: true,
     }
-    let result = ask_receive(watcher, mut out, route.base, body, 1)
+    let result = app.ask.receive(watcher, mut out, route.base, body, 1)
     // The receiver may itself have consumed the signal. Preserve that result,
     // and also reject a reply if cancellation arrived as the socket closed.
     let classified = loop_receive_result(result)
@@ -204,7 +204,7 @@ test "loop route resolves Ollama model precedence without falling back across pr
     let index = r#"{"ollama":{"enabled":true,"type":"ollama","wire":"ollama","allowed_models":["global:tag","ask","cli"]}}"#
     let cfg = CliConfig { pv_json: index, provider: "ollama:global:tag", ask_provider: "ollama", ask_model: "ask" }
     assert loop_model(cfg, "") == .Ok("global:tag")
-    let ask = config_command(cfg, "ask")
+    let ask = config.config_command(cfg, "ask")
     assert loop_model(ask, "") == .Ok("ask")
     assert loop_model(ask, "ollama:cli") == .Ok("cli")
     for provider in ["ollama:", "ollama:denied", "chatgpt", "local", "Ollama"] {
@@ -233,7 +233,7 @@ test "loop requests contain only a literal system and one fresh user message, wi
 }
 
 test "loop reply commits only clean stop and keeps cancellation and fatal results distinct" {
-    let reply = ReplayTurn { content: "complete", refusal: "", reasoning: "hidden", tool_calls: [], finish_reason: "stop" }
+    let reply = llm.mockprovider.ReplayTurn { content: "complete", refusal: "", reasoning: "hidden", tool_calls: [], finish_reason: "stop" }
     let .Answer { text } = loop_receive_result(.Ok(reply.clone())) else { assert false; return }
     assert text == "complete"
     for reason in ["", "length", "unknown"] {
@@ -249,7 +249,7 @@ test "loop reply commits only clean stop and keeps cancellation and fatal result
     let .Fatal { message } = loop_receive_result(.Ok(reply.clone())) else { assert false; return }
     assert message == "loop provider refused the request"
     reply.refusal = ""
-    reply.tool_calls.push(ToolDelta { name: "read_file" })
+    reply.tool_calls.push(llm.engine.ToolDelta { name: "read_file" })
     assert loop_receive_result(.Ok(reply.clone())) is .Fatal { .. }
     assert loop_receive_result(.Err("interrupted")) is .Interrupted
     assert loop_receive_result(.Err("OpenAI-compatible API error: interrupted")) is .Failed

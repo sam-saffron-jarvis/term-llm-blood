@@ -1,9 +1,9 @@
-namespace harness
+namespace edit
 
-priv const EDIT_REPLY_LIMIT: u64 = 256 * 1024
+pub const REPLY_LIMIT: u64 = 256 * 1024
 
-// Syntax only: shared pv_name/pv_model perform provider resolution and policy.
-priv fn edit_provider_name_valid(name: str) -> bool {
+// Syntax only: shared pv_name/llm.factory.provider_model perform provider resolution and policy.
+priv fn provider_name_valid(name: str) -> bool {
     if name.is_empty() || name.len() > 128 { return false }
     for i in 0..name.len() {
         let c = name.byte(i)
@@ -13,24 +13,24 @@ priv fn edit_provider_name_valid(name: str) -> bool {
     true
 }
 
-priv fn edit_provider_syntax_valid(spec: str) -> bool {
-    let (name, inline) = split_ask_provider_model(spec)
-    if !edit_provider_name_valid(name) { return false }
+priv fn provider_syntax_valid(spec: str) -> bool {
+    let (name, inline) = app.ask.split_ask_provider_model(spec)
+    if !provider_name_valid(name) { return false }
     let at = spec.find(":") ?? spec.len()
     !(at < spec.len() && inline.is_empty())
 }
 
 // Apply the command override to its own provider only. A bare CLI provider
 // leaves that provider's model alone; an inline CLI model always wins.
-priv fn edit_reply_selector(cfg: CliConfig, flag: str) -> Result<(str,str),str> {
+pub fn reply_selector(cfg: cmd.CliConfig, flag: str) -> Result<(str,str),str> {
     let command_provider = if cfg.edit_provider.is_empty() { cfg.provider.clone() } else { cfg.edit_provider.clone() }
     if flag.is_empty() {
-        if !edit_provider_syntax_valid(command_provider) { return .Err("invalid edit provider selector") }
+        if !provider_syntax_valid(command_provider) { return .Err("invalid edit provider selector") }
         return .Ok((command_provider, cfg.edit_model.clone()))
     }
-    let (name, model) = split_ask_provider_model(flag)
-    if !edit_provider_syntax_valid(flag) { return .Err("invalid edit provider selector") }
-    let (command_name, _) = split_ask_provider_model(command_provider)
+    let (name, model) = app.ask.split_ask_provider_model(flag)
+    if !provider_syntax_valid(flag) { return .Err("invalid edit provider selector") }
+    let (command_name, _) = app.ask.split_ask_provider_model(command_provider)
     if name == command_name && model.is_empty() {
         return .Ok((command_provider, cfg.edit_model.clone()))
     }
@@ -38,41 +38,41 @@ priv fn edit_reply_selector(cfg: CliConfig, flag: str) -> Result<(str,str),str> 
 }
 
 // Keep the legacy ollama and chatgpt flows exactly; every other provider is
-// resolved and validated against the shared native index before pv_open.
-priv fn edit_reply_target(cfg: CliConfig, flag: str) -> Result<(str,str),str> {
-    let (provider, override) = edit_reply_selector(cfg, flag)?
-    let name = pv_name(cfg, provider)
+// resolved and validated against the shared native index before llm.factory.open.
+priv fn reply_target(cfg: cmd.CliConfig, flag: str) -> Result<(str,str),str> {
+    let (provider, override) = reply_selector(cfg, flag)?
+    let name = llm.factory.provider_name(cfg, provider)
     if name.is_empty() { return .Err("invalid edit provider selector") }
     if name == "ollama" || name == "chatgpt" {
-        let model = resolve_model(cfg, provider, override)?
+        let model = config.resolve_model(cfg, provider, override)?
         return .Ok((name, model))
     }
-    if !edit_provider_syntax_valid(provider) { return .Err("invalid edit provider selector") }
-    let (_, inline) = split_ask_provider_model(provider)
-    let model = pv_model(cfg, name.clone(), inline, override)?
+    if !provider_syntax_valid(provider) { return .Err("invalid edit provider selector") }
+    let (_, inline) = app.ask.split_ask_provider_model(provider)
+    let model = llm.factory.provider_model(cfg, name.clone(), inline, override)?
     .Ok((name, model))
 }
 
-priv fn edit_reply_request(model: str, system: str, user: str, cap: u64) -> Result<str,str> {
+priv fn reply_request(model: str, system: str, user: str, cap: u64) -> Result<str,str> {
     if model.len() + system.len() + user.len() > cap { return .Err("edit request body too large") }
-    let builder = openai_request_new_with_system(system, user)
-    let body = builder.encode_request(OpenAiRequestOptions {
+    let builder = providers.opencompat.request_new_with_system(system, user)
+    let body = builder.encode_request(providers.opencompat.RequestOptions {
         model: model.clone(), stream: true, include_read_file_tool: false,
     }) catch { _ => return .Err("cannot encode edit request") }
     if body.len() > cap { return .Err("edit request body too large") }
     .Ok(body)
 }
 
-priv fn edit_reply_text(reply: ReplayTurn) -> Result<str,str> {
+priv fn reply_text(reply: llm.mockprovider.ReplayTurn) -> Result<str,str> {
     if !reply.refusal.is_empty() { return .Err("edit provider refused the request") }
     if !reply.tool_calls.is_empty() { return .Err("edit provider returned an unexpected tool call") }
     if reply.finish_reason == "length" { return .Err("edit provider reply was truncated") }
     if reply.finish_reason != "stop" { return .Err("edit provider did not finish the reply cleanly") }
-    if reply.content.len() > EDIT_REPLY_LIMIT { return .Err("edit provider reply exceeds 256 KiB") }
+    if reply.content.len() > REPLY_LIMIT { return .Err("edit provider reply exceeds 256 KiB") }
     .Ok(reply.content.clone())
 }
 
-priv fn edit_reply_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
+priv fn reply_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
     let pending = std.sys.Signals.try_recv(watcher) catch {
         std.sys.IoError { .. } => return .Err("cannot check edit signals"),
     }
@@ -80,20 +80,20 @@ priv fn edit_reply_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str> ne
     .Ok(true)
 }
 
-pub fn edit_reply(watcher: std.sys.SignalWatcher, cfg: CliConfig, path: str, opts: EditOptions,
+pub fn edit_reply(watcher: std.sys.SignalWatcher, cfg: cmd.CliConfig, path: str, opts: Options,
                   system: str, user: str, interactive: bool) -> Result<str,str>
-needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty,
+needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty,
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    let _ = edit_reply_signal(watcher)?
-    let (provider, model) = edit_reply_target(cfg, opts.provider)?
+    let _ = reply_signal(watcher)?
+    let (provider, model) = reply_target(cfg, opts.provider)?
     let delegated = provider == "chatgpt"
     // Match the existing Responses and local Chat Completions wire limits.
-    let cap: u64 = if delegated { 8 * 1024 * 1024 } else { HTTP_BODY_LIMIT }
-    let body = edit_reply_request(model, system, user, cap)?
-    let _ = edit_reply_signal(watcher)?
+    let cap: u64 = if delegated { 8 * 1024 * 1024 } else { providerhttp.BODY_LIMIT }
+    let body = reply_request(model, system, user, cap)?
+    let _ = reply_signal(watcher)?
     let base = if delegated {
-        let result = gpt_base_with_watcher(path, watcher)
-        let _ = edit_reply_signal(watcher)?
+        let result = providers.chatgpt.base_with_watcher(path, watcher)
+        let _ = reply_signal(watcher)?
         match result {
             .Ok(route) => route,
             .Err(msg) => if msg == "interrupted" { return .Err("interrupted") }
@@ -102,22 +102,22 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
     } else if provider == "ollama" {
         cfg.base_url.clone()
     } else {
-        match pv_open(path, provider, model.clone(), !opts.provider.is_empty()) {
+        match llm.factory.open(path, provider, model.clone(), !opts.provider.is_empty()) {
             .Ok(route) => route,
             .Err(msg) => return .Err(msg),
         }
     }
-    let _ = edit_reply_signal(watcher)?
+    let _ = reply_signal(watcher)?
     // Reuse ask's raw-mode cancellation during a real terminal transfer;
     // it consumes keys but never grants approval. Quiet mode emits no UI.
-    let out = AskOutput {
-        flags: AskFlags {}, start: std.sys.Clock.now(), timeout: 0,
+    let out = app.ask.Output {
+        flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: 0,
         rich: false, color: false, interactive: interactive, spinner: false, quiet_reply: true,
     }
-    let result = ask_receive(watcher, mut out, base, body, 0)
-    let _ = edit_reply_signal(watcher)?
+    let result = app.ask.receive(watcher, mut out, base, body, 0)
+    let _ = reply_signal(watcher)?
     match result {
-        .Ok(reply) => edit_reply_text(reply),
+        .Ok(reply) => reply_text(reply),
         .Err(msg) => {
             if msg == "interrupted" { return .Err("interrupted") }
             // Shared receive diagnostics may include arbitrary remote text.
@@ -127,56 +127,56 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
 }
 
 test "edit provider model stays with its selected provider" {
-    let cfg = CliConfig { provider: "ollama", model: "local", edit_provider: "chatgpt", edit_model: "edit-model" }
-    assert edit_reply_selector(cfg, "") == .Ok(("chatgpt", "edit-model"))
-    assert edit_reply_selector(cfg, "chatgpt") == .Ok(("chatgpt", "edit-model"))
-    assert edit_reply_selector(cfg, "chatgpt:explicit") == .Ok(("chatgpt", "explicit"))
-    assert edit_reply_selector(cfg, "ollama") == .Ok(("ollama", ""))
-    assert edit_reply_selector(cfg, "ollama:name:tag") == .Ok(("ollama", "name:tag"))
-    assert edit_reply_selector(cfg, ":bad").is_err()
+    let cfg = cmd.CliConfig { provider: "ollama", model: "local", edit_provider: "chatgpt", edit_model: "edit-model" }
+    assert reply_selector(cfg, "") == .Ok(("chatgpt", "edit-model"))
+    assert reply_selector(cfg, "chatgpt") == .Ok(("chatgpt", "edit-model"))
+    assert reply_selector(cfg, "chatgpt:explicit") == .Ok(("chatgpt", "explicit"))
+    assert reply_selector(cfg, "ollama") == .Ok(("ollama", ""))
+    assert reply_selector(cfg, "ollama:name:tag") == .Ok(("ollama", "name:tag"))
+    assert reply_selector(cfg, ":bad").is_err()
 }
 
 test "edit provider uses tool-free streaming with an encoded wire cap" {
-    let body = edit_reply_request("model", "system", "user", 1024).value()?
+    let body = reply_request("model", "system", "user", 1024).value()?
     let root = std.json.Cursor.new(body)
     assert root.field("stream")?.as_bool()?
     assert root.get_field("tools")?.is_none()
     assert root.get_field("tool_choice")?.is_none()
     assert root.field("messages")?.index(1)?.field("content")?.as_str()? == "user"
-    assert edit_reply_request("model", "system", "user", body.len() - 1).is_err()
+    assert reply_request("model", "system", "user", body.len() - 1).is_err()
 }
 
 test "edit provider preserves legacy routes and rejects empty selectors" {
-    let cfg = CliConfig {
+    let cfg = cmd.CliConfig {
         provider: "ollama:inherited:tag", model: "local", edit_provider: "chatgpt",
         edit_model: "edit-model", gpt_model: "gpt-base",
     }
-    assert edit_reply_target(cfg, "") == .Ok(("chatgpt", "edit-model"))
-    assert edit_reply_target(cfg, "chatgpt:gpt-flag") == .Ok(("chatgpt", "gpt-flag"))
-    assert edit_reply_target(cfg, "ollama") == .Ok(("ollama", "local"))
-    assert edit_reply_target(cfg, "ollama:flag:tag") == .Ok(("ollama", "flag:tag"))
+    assert reply_target(cfg, "") == .Ok(("chatgpt", "edit-model"))
+    assert reply_target(cfg, "chatgpt:gpt-flag") == .Ok(("chatgpt", "gpt-flag"))
+    assert reply_target(cfg, "ollama") == .Ok(("ollama", "local"))
+    assert reply_target(cfg, "ollama:flag:tag") == .Ok(("ollama", "flag:tag"))
     for flag in [":bad", ":", "   ", "lab:", "two words", "bad/name", "-leading", "café"] {
-        assert edit_reply_selector(cfg, flag.clone()).is_err()
+        assert reply_selector(cfg, flag.clone()).is_err()
     }
-    assert edit_reply_selector(CliConfig { provider: "" }, "").is_err()
-    assert edit_reply_selector(CliConfig { provider: "ollama:" }, "").is_err()
+    assert reply_selector(cmd.CliConfig { provider: "" }, "").is_err()
+    assert reply_selector(cmd.CliConfig { provider: "ollama:" }, "").is_err()
 }
 
 test "edit provider routes new providers through the shared native index" {
     let index = "{\"lab\":{\"enabled\":true,\"model\":\"base\",\"allowed_models\":[]},\"other\":{\"enabled\":true,\"model\":\"pinned\",\"allowed_models\":[\"pinned\"]},\"off\":{\"enabled\":false,\"model\":\"off-model\",\"allowed_models\":[]}}"
-    let cfg = CliConfig { provider: "lab:inline", edit_model: "configured", pv_json: index.clone() }
-    assert edit_reply_target(cfg, "") == .Ok(("lab", "configured"))
-    let plain = CliConfig { provider: "lab:inline", pv_json: index.clone() }
-    assert edit_reply_target(plain, "") == .Ok(("lab", "inline"))
-    assert edit_reply_target(plain, "lab") == .Ok(("lab", "inline"))
-    assert edit_reply_target(plain, "lab:flag:tag") == .Ok(("lab", "flag:tag"))
-    assert edit_reply_target(plain, "other") == .Ok(("other", "pinned"))
-    assert edit_reply_target(plain, "other:other-base").error()? == "model is not in provider allowed_models"
-    assert edit_reply_target(plain, "off").error()? == "provider is disabled"
-    assert edit_reply_target(plain, "missing").error()? == "unsupported provider"
-    let configured = CliConfig { provider: "ollama", edit_provider: "lab", edit_model: "edit-model", pv_json: index.clone() }
-    assert edit_reply_target(configured, "") == .Ok(("lab", "edit-model"))
-    assert edit_reply_target(configured, "other:only-not-allowed").is_err()
-    let trailing = CliConfig { provider: "lab:", pv_json: index.clone() }
-    assert edit_reply_target(trailing, "").is_err()
+    let cfg = cmd.CliConfig { provider: "lab:inline", edit_model: "configured", pv_json: index.clone() }
+    assert reply_target(cfg, "") == .Ok(("lab", "configured"))
+    let plain = cmd.CliConfig { provider: "lab:inline", pv_json: index.clone() }
+    assert reply_target(plain, "") == .Ok(("lab", "inline"))
+    assert reply_target(plain, "lab") == .Ok(("lab", "inline"))
+    assert reply_target(plain, "lab:flag:tag") == .Ok(("lab", "flag:tag"))
+    assert reply_target(plain, "other") == .Ok(("other", "pinned"))
+    assert reply_target(plain, "other:other-base").error()? == "model is not in provider allowed_models"
+    assert reply_target(plain, "off").error()? == "provider is disabled"
+    assert reply_target(plain, "missing").error()? == "unsupported provider"
+    let configured = cmd.CliConfig { provider: "ollama", edit_provider: "lab", edit_model: "edit-model", pv_json: index.clone() }
+    assert reply_target(configured, "") == .Ok(("lab", "edit-model"))
+    assert reply_target(configured, "other:only-not-allowed").is_err()
+    let trailing = cmd.CliConfig { provider: "lab:", pv_json: index.clone() }
+    assert reply_target(trailing, "").is_err()
 }

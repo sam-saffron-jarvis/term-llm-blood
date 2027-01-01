@@ -53,11 +53,12 @@ Generated files are `internal/agents/builtin/data.blood`, `internal/serveui/asse
 ## Build and test
 
 ```sh
-make build                          # check, native tests, then ./term-llm
+make                                # build ./term-llm, nothing else
+make test                           # native Blood tests, then every CLI test
+make test ARGS="tests/proxy"        # CLI tests for one area
+make test ARGS="-k bedrock"         # CLI tests by file name
 make layout                         # file placement, includes and doc paths
-make test ARGS="tests/proxy"        # one area
-make test ARGS="-k bedrock"         # by file name
-make verify                         # layout and every CLI test
+make verify                         # layout, then everything in make test
 ```
 
 - Run the tests for the area you touched, plus `make layout`, before finishing.

@@ -1,8 +1,8 @@
-namespace harness
+namespace app.serve.childlifecycle
 
 // Absolute counters for the one synchronous worker tied to a real spawn call.
 // This is an activity projection, not a child session or background-job ID.
-priv struct WebChildProgress {
+pub struct Progress {
     seq: u64,
     state: str,
     phase: str = "",
@@ -12,7 +12,7 @@ priv struct WebChildProgress {
     last_activity_at: u64 = 0,
 }
 
-priv fn web_child_progress_json(progress: WebChildProgress) -> str {
+pub fn progress_json(progress: Progress) -> str {
     let seq = progress.seq
     let state = std.json.encode(progress.state)
     let started = progress.calls_started
@@ -25,15 +25,15 @@ priv fn web_child_progress_json(progress: WebChildProgress) -> str {
     body
 }
 
-priv fn web_child_progress_frame(id: str, seq: u64, progress: WebChildProgress) -> str {
+pub fn progress_frame(id: str, seq: u64, progress: Progress) -> str {
     let call = std.json.encode(id)
-    let payload = web_child_progress_json(progress)
+    let payload = progress_json(progress)
     // Replay uses sequence_number; seq is independent and monotonic per call.
-    web_frame("response.tool_exec.progress",seq,"{\"call_id\":$call,\"tool_name\":\"spawn_agent\",${payload[1..]}")
+    app.serve.sessions.web_frame("response.tool_exec.progress",seq,"{\"call_id\":$call,\"tool_name\":\"spawn_agent\",${payload[1..]}")
 }
 
-priv fn web_child_record_progress(mut run: WsRun, id: str, state: str, phase: str, calls_started: u64, current_tool: str) -> bool
-needs { ImageNative, std.sys.Clock } {
+priv fn record_progress(mut run: app.serve.sessions.Run, id: str, state: str, phase: str, calls_started: u64, current_tool: str) -> bool
+needs { image.Native, std.sys.Clock } {
     if run.cancelled_requested || run.status != "in_progress" { return false }
     if state != "starting" && state != "running" && state != "waiting" { return false }
     if phase.len() > 24 || current_tool.len() > 64 || (calls_started == 0 && !current_tool.is_empty()) { return false }
@@ -43,26 +43,26 @@ needs { ImageNative, std.sys.Clock } {
             if calls_started < previous.calls_started { return false }
             previous.seq + 1
         } else { 1 }
-        let progress = WebChildProgress {
+        let progress = Progress {
             seq, state: state.clone(), phase: phase.clone(), calls_started,
             calls_active: if current_tool.is_empty() { 0 } else { 1 }, current_tool: current_tool.clone(),
             last_activity_at: std.sys.Clock.wall().ns.to_u64() / 1000000,
         }
-        let frame = web_child_progress_frame(id,ws_seq(run),progress)
+        let frame = progress_frame(id,app.serve.sessions.web_seq(run),progress)
         run.tools[i].progress = .Some(move progress)
-        ws_publish(mut run,frame)
+        app.serve.sessions.publish(mut run,frame)
         return true
     }
     false
 }
 
-priv fn web_child_progress(mut out: AskOutput, id: str, state: str, phase: str = "", calls_started: u64 = 0, current_tool: str = "") -> bool
-needs { ImageNative, std.sys.Clock } {
-    let .Some(runs) = std.mem.replace<Option<WsRuns>>(mut out.web_runs,.None) else { return false }
-    let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
+priv fn progress(mut out: app.ask.Output, id: str, state: str, phase: str = "", calls_started: u64 = 0, current_tool: str = "") -> bool
+needs { image.Native, std.sys.Clock } {
+    let .Some(runs) = std.mem.replace<Option<app.serve.sessions.Runs>>(mut out.web_runs,.None) else { return false }
+    let active = std.mem.replace<Option<app.serve.sessions.Run>>(mut runs.active,.None)
     let ok = match move active {
         .Some(run) => {
-            let recorded = web_child_record_progress(mut run,id,state,phase,calls_started,current_tool)
+            let recorded = record_progress(mut run,id,state,phase,calls_started,current_tool)
             runs.active = .Some(move run)
             recorded
         },
@@ -72,7 +72,7 @@ needs { ImageNative, std.sys.Clock } {
     ok
 }
 
-priv fn web_child_progress_snapshot(out: AskOutput, id: str) -> Option<WebChildProgress> {
+priv fn progress_snapshot(out: app.ask.Output, id: str) -> Option<Progress> {
     let .Some(runs) = out.web_runs else { return .None }
     let .Some(run) = runs.active else { return .None }
     for tool in run.tools.view_of() {
@@ -81,28 +81,28 @@ priv fn web_child_progress_snapshot(out: AskOutput, id: str) -> Option<WebChildP
     .None
 }
 
-priv fn web_child_progress_terminal(progress: WebChildProgress, success: bool, cancelled: bool, at: u64) -> WebChildProgress {
+pub fn progress_terminal(progress: Progress, success: bool, cancelled: bool, at: u64) -> Progress {
     let state = if cancelled { "cancelled" } else if success { "completed" } else { "failed" }
-    WebChildProgress {seq: progress.seq + 1, state, calls_started: progress.calls_started, last_activity_at: at}
+    Progress {seq: progress.seq + 1, state, calls_started: progress.calls_started, last_activity_at: at}
 }
 
 test "B6c checkpoint preserves actual waiting child work after replay eviction" {
-    let run = ws_test_run("worker-response")
+    let run = app.serve.sessions.test_run("worker-response")
     run.agent = "fixture-parent"
-    run.pending = .Some(WebAgentApproval {id: "read-once", payload: r#"{"approval_id":"read-once","response_id":"worker-response"}"#})
-    let tool = WebAgentToolActivity {
+    run.pending = .Some(app.serve.webagents.Approval {id: "read-once", payload: r#"{"approval_id":"read-once","response_id":"worker-response"}"#})
+    let tool = app.serve.webagents.ToolActivity {
         id: "spawn-1", name: "spawn_agent", args: "{}", segment: 0, started: 100, monotonic_start: 1,
-        progress: .Some(WebChildProgress {seq: 3, state: "waiting", phase: "waiting", calls_started: 1,
+        progress: .Some(Progress {seq: 3, state: "waiting", phase: "waiting", calls_started: 1,
             calls_active: 1, current_tool: "read_file", last_activity_at: 110}),
     }
     let .Some(progress) = tool.progress else { assert false; return }
-    ws_append(mut run,web_child_progress_frame(tool.id,ws_seq(run),progress))
+    app.serve.sessions.append(mut run,progress_frame(tool.id,app.serve.sessions.web_seq(run),progress))
     assert run.frames[0].wire.contains("event: response.tool_exec.progress\n")
     assert run.frames[0].wire.contains("\"sequence_number\":1,\"call_id\":\"spawn-1\",\"tool_name\":\"spawn_agent\",\"seq\":3")
     run.tools.push(move tool)
-    for _ in 0..WS_REPLAY_COUNT { ws_append(mut run,"evict") }
+    for _ in 0..app.serve.sessions.REPLAY_COUNT { app.serve.sessions.append(mut run,"evict") }
     assert run.floor == 1
-    let snapshot = std.json.Cursor.new(ws_snapshot(run))
+    let snapshot = std.json.Cursor.new(app.serve.sessions.snapshot(run))
     assert snapshot.field("id")?.as_str()? == "worker-response"
     let recovery = snapshot.field("recovery")?
     assert recovery.field("events")?.index(0)?.field("payload")?.field("approval_id")?.as_str()? == "read-once"
@@ -113,7 +113,7 @@ test "B6c checkpoint preserves actual waiting child work after replay eviction" 
     assert child.field("calls_started")?.as_u64()? == 1 && child.field("calls_active")?.as_u64()? == 1
     assert child.field("current_tool")?.as_str()? == "read_file"
     let .Some(active) = run.tools[0].progress else { assert false; return }
-    let terminal = web_child_progress_terminal(active,false,true,123)
+    let terminal = progress_terminal(active,false,true,123)
     assert terminal.seq == 4 && terminal.state == "cancelled" && terminal.calls_started == 1
     assert terminal.calls_active == 0 && terminal.current_tool.is_empty() && terminal.phase.is_empty()
 }

@@ -1,13 +1,13 @@
-namespace harness
+namespace ui.tooldisplay
 
-priv const TOOL_SUMMARY_INPUT_LIMIT: u64 = 65536
-priv const TOOL_SUMMARY_FIELD_LIMIT: u64 = 4096
-priv const TOOL_SUMMARY_WIDTH: u64 = 180
+priv const SUMMARY_INPUT_LIMIT: u64 = 65536
+priv const SUMMARY_FIELD_LIMIT: u64 = 4096
+priv const SUMMARY_WIDTH: u64 = 180
 
 // Reject obvious credential-bearing strings rather than showing a prefix of
 // one. This is a backstop, not a license to summarize arbitrary fields.
-priv fn tool_summary_sensitive(text: str) -> bool {
-    if session_sensitive_text(text) { return true }
+priv fn summary_sensitive(text: str) -> bool {
+    if session.sensitive_text(text) { return true }
     let lower = std.text.lower(text)
     for marker in [
         "bearer ", "-----begin ", "sk-", "github_pat_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_",
@@ -39,7 +39,7 @@ priv fn tool_summary_sensitive(text: str) -> bool {
     false
 }
 
-priv fn tool_summary_flatten(text: str) -> str {
+priv fn summary_flatten(text: str) -> str {
     let out = ""
     let pending = false
     for c in text.chars() {
@@ -55,17 +55,17 @@ priv fn tool_summary_flatten(text: str) -> str {
     out
 }
 
-priv fn tool_safe_summary(raw: str) -> str {
-    if raw.len() > TOOL_SUMMARY_INPUT_LIMIT { return "" }
-    let clean = session_strip_controls(raw.replace("\r", "\n"))
-    let flat = tool_summary_flatten(clean)
-    if tool_summary_sensitive(flat) || session_sensitive_text(clean) { return "" }
-    if flat.len() <= TOOL_SUMMARY_WIDTH { return flat }
-    let end = flat.floor_char_boundary(TOOL_SUMMARY_WIDTH - 3)
+priv fn safe_summary(raw: str) -> str {
+    if raw.len() > SUMMARY_INPUT_LIMIT { return "" }
+    let clean = session.strip_controls(raw.replace("\r", "\n"))
+    let flat = summary_flatten(clean)
+    if summary_sensitive(flat) || session.sensitive_text(clean) { return "" }
+    if flat.len() <= SUMMARY_WIDTH { return flat }
+    let end = flat.floor_char_boundary(SUMMARY_WIDTH - 3)
     "${flat[..end]}…"
 }
 
-priv fn tool_summary_field(raw: str, key: str) -> str fails { std.json.Bad } {
+pub fn summary_field(raw: str, key: str) -> str fails { std.json.Bad } {
     let docs = std.json.Cursor.new(raw)
     let .Some(doc) = docs.next_doc()? else { return "" }
     if !docs.at_end() || doc.kind()? != .Object { return "" }
@@ -78,11 +78,11 @@ priv fn tool_summary_field(raw: str, key: str) -> str fails { std.json.Bad } {
         match field.value.kind()? {
             .Str => {
                 let text = field.value.as_str()?
-                if text.len() > TOOL_SUMMARY_FIELD_LIMIT { return "" }
-                value = session_strip_controls(text.replace("\r", "\n"))
+                if text.len() > SUMMARY_FIELD_LIMIT { return "" }
+                value = session.strip_controls(text.replace("\r", "\n"))
                 // Never transform a shell command or identifier into a different valid one.
                 if key != "path" && key != "pattern" && value != text { return "" }
-                if tool_summary_sensitive(tool_summary_flatten(value)) || session_sensitive_text(value) { return "" }
+                if summary_sensitive(summary_flatten(value)) || session.sensitive_text(value) { return "" }
             },
             .Number => {
                 let number = std.text.from_utf8_slice(field.value.raw()?) ?? ""
@@ -101,39 +101,39 @@ priv fn tool_summary_field(raw: str, key: str) -> str fails { std.json.Bad } {
 
 // Callers select known safe keys, not arbitrary argument dumps. Preserve field
 // structure (e.g. shell newlines) for tool-specific formatting, then use
-// tool_safe_summary on the composed label before it can reach the terminal.
-priv fn tool_field(raw: str, key: str) -> str {
-    if raw.len() > TOOL_SUMMARY_INPUT_LIMIT || key.is_empty() || key.len() > 64 { return "" }
-    if tool_summary_sensitive("$key=") { return "" }
-    let (error, _) = tool_args_json_error(raw)
+// safe_summary on the composed label before it can reach the terminal.
+pub fn field(raw: str, key: str) -> str {
+    if raw.len() > SUMMARY_INPUT_LIMIT || key.is_empty() || key.len() > 64 { return "" }
+    if summary_sensitive("$key=") { return "" }
+    let (error, _) = llm.engine.tool_args_json_error(raw)
     if !error.is_empty() { return "" }
-    tool_summary_field(raw, key) catch { std.json.Bad { .. } => "" }
+    summary_field(raw, key) catch { std.json.Bad { .. } => "" }
 }
 
 test "inline tool summaries extract only bounded unique string and integer fields" {
     let args = " {\"path\":\"fare\\u002erb\",\"start_line\":-3,\"end_line\":9,\"nested\":{\"name\":\"private\"}} "
-    assert tool_field(args, "path") == "fare.rb"
-    assert tool_field(args, "start_line") == "-3"
-    assert tool_field(args, "end_line") == "9"
-    assert tool_field(args, "name") == ""
-    assert tool_field(args, "nested") == ""
-    assert tool_field("{\"password\":\"sample\"}", "password") == ""
-    assert tool_field("{\"path\":\"https://user:sample@example.test/fare.rb\"}", "path") == ""
-    assert tool_field("{\"label\":\"prefix\\rBearer\\tvalue\"}", "label") == ""
-    assert tool_field("{\"path\":\"${std.text.repeat("x", 4097)}\"}", "path") == ""
+    assert field(args, "path") == "fare.rb"
+    assert field(args, "start_line") == "-3"
+    assert field(args, "end_line") == "9"
+    assert field(args, "name") == ""
+    assert field(args, "nested") == ""
+    assert field("{\"password\":\"sample\"}", "password") == ""
+    assert field("{\"path\":\"https://user:sample@example.test/fare.rb\"}", "path") == ""
+    assert field("{\"label\":\"prefix\\rBearer\\tvalue\"}", "label") == ""
+    assert field("{\"path\":\"${std.text.repeat("x", 4097)}\"}", "path") == ""
     for raw in [
         "garbage", "[\"sample\"]", "{\"path\":\"sample\"} {}", "{\"path\":\"sample\",}",
         "{\"path\":\"first\",\"path\":\"second\"}", "{\"path\":1.0}", "{\"path\":1e1}",
         "{\"path\":true}", "{\"path\":null}",
-    ] { assert tool_field(raw, "path") == "" }
+    ] { assert field(raw, "path") == "" }
 }
 
 test "inline tool summaries strip escape payloads and bidi and collapse whitespace" {
     let raw = " \x1b[31mfa\u{202e}re\x1b]52;c;hidden\x07.rb\t\r\n\u{2028}\u{3000} line\u{2067}\u{7f}\u{85} "
-    assert tool_safe_summary(raw) == "fare.rb line"
-    assert tool_field("{\"path\":\"fa\\u001b[31mre\\u202e.rb\"}", "path") == "fare.rb"
+    assert safe_summary(raw) == "fare.rb line"
+    assert field("{\"path\":\"fa\\u001b[31mre\\u202e.rb\"}", "path") == "fare.rb"
     let snow = std.text.repeat("雪", 61)
-    let summary = tool_safe_summary(snow)
+    let summary = safe_summary(snow)
     assert summary == "${std.text.repeat("雪", 59)}…" && summary.len() == 180
 }
 
@@ -143,6 +143,6 @@ test "inline tool summaries omit recognizable secrets even beyond the visible pr
         "Bearer\tvalue", "curl --password example", "API_\u{202e}KEY = sample",
         "auth=https://user:pass@example.test/", "-----BEGIN PRIVATE KEY-----", "./.env.local",
         "x github_pat_sample", "header Cookie: sample",
-    ] { assert tool_safe_summary("$prefix $raw") == "" }
-    assert tool_safe_summary("grep for password in src/fare.rb") == "grep for password in src/fare.rb"
+    ] { assert safe_summary("$prefix $raw") == "" }
+    assert safe_summary("grep for password in src/fare.rb") == "grep for password in src/fare.rb"
 }

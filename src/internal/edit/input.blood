@@ -1,16 +1,16 @@
-namespace harness
+namespace edit
 
-pub struct EditTarget {
+pub struct Target {
     pub label: str,
     pub first: u64 = 0,
     pub last: u64 = 0,
 }
 
-priv const EDIT_CONTEXT_LIMIT: u64 = 128 * 1024
-priv const EDIT_CONTEXT_TOO_LARGE: str = "edit context and stdin exceed the combined 128 KiB limit"
+priv const CONTEXT_LIMIT: u64 = 128 * 1024
+priv const CONTEXT_TOO_LARGE: str = "edit context and stdin exceed the combined 128 KiB limit"
 
 // Match only the trailing Go range shape. Other colon suffixes are literal.
-priv fn edit_range_suffix(spec: str) -> Option<(u64, u64)> {
+priv fn range_suffix(spec: str) -> Option<(u64, u64)> {
     let colon = spec.rfind(":") catch { std.NotFound { .. } => return .None }
     let suffix = spec[colon + 1..]
     let dash = std.text.find_byte_in(suffix, 0, suffix.len(), 45)
@@ -21,7 +21,7 @@ priv fn edit_range_suffix(spec: str) -> Option<(u64, u64)> {
     .Some((colon, colon + 1 + dash))
 }
 
-priv fn edit_label_ok(label: str) -> bool {
+priv fn label_ok(label: str) -> bool {
     if label.is_empty() || label.ends_with("/") || label.ends_with("/.") { return false }
     for i in 0..label.len() {
         let b = label.byte(i)
@@ -35,7 +35,7 @@ priv fn edit_label_ok(label: str) -> bool {
     true
 }
 
-priv fn edit_line_bound(text: str) -> Result<u64, str> {
+priv fn line_bound(text: str) -> Result<u64, str> {
     if text.is_empty() { return .Ok(0) }
     let n = std.num.parse_u64(text) catch {
         std.Malformed { .. } => return .Err("invalid edit line bound"),
@@ -45,22 +45,22 @@ priv fn edit_line_bound(text: str) -> Result<u64, str> {
     .Ok(n)
 }
 
-pub fn edit_target(spec: str) -> Result<EditTarget, str> {
-    if edit_range_suffix(spec) is .Some((colon, dash)) {
+pub fn edit_target(spec: str) -> Result<Target, str> {
+    if range_suffix(spec) is .Some((colon, dash)) {
         let label = spec[0..colon]
-        if !edit_label_ok(label) { return .Err("edit target must be a literal file path without glob or control characters") }
-        let first = edit_line_bound(spec[colon + 1..dash])?
-        let last = edit_line_bound(spec[dash + 1..])?
+        if !label_ok(label) { return .Err("edit target must be a literal file path without glob or control characters") }
+        let first = line_bound(spec[colon + 1..dash])?
+        let last = line_bound(spec[dash + 1..])?
         if first == 0 && last == 0 { return .Err("edit range requires at least one line bound") }
         if last != 0 && first > last { return .Err("edit range starts after its end") }
-        return .Ok(EditTarget { label: label.clone(), first, last })
+        return .Ok(Target { label: label.clone(), first, last })
     }
-    if !edit_label_ok(spec) { return .Err("edit target must be a literal file path without glob or control characters") }
-    .Ok(EditTarget { label: spec.clone() })
+    if !label_ok(spec) { return .Err("edit target must be a literal file path without glob or control characters") }
+    .Ok(Target { label: spec.clone() })
 }
 
 /// Half-open UTF-8 byte bounds, including the selected lines' LF bytes.
-pub fn edit_bounds(before: str, target: EditTarget) -> Result<(u64, u64), str> {
+pub fn bounds(before: str, target: Target) -> Result<(u64, u64), str> {
     let size = before.len()
     if target.first == 0 && target.last == 0 { return .Ok((0, size)) }
     let first = std.num.max(target.first, 1)
@@ -85,7 +85,7 @@ pub fn edit_bounds(before: str, target: EditTarget) -> Result<(u64, u64), str> {
     .Err("edit range ends beyond the end of the file")
 }
 
-priv fn edit_context_clipboard(path: str) -> bool {
+priv fn context_clipboard(path: str) -> bool {
     let word = "clipboard"
     if path.len() != word.len() { return false }
     for i in 0..word.len() {
@@ -94,9 +94,9 @@ priv fn edit_context_clipboard(path: str) -> bool {
     true
 }
 
-priv fn edit_context_append(mut out: str, head: str, text: str, tail: str) -> bool {
+priv fn context_append(mut out: str, head: str, text: str, tail: str) -> bool {
     let lf = if text.ends_with("\n") { "" } else { "\n" }
-    if out.len() + head.len() + text.len() + lf.len() + tail.len() > EDIT_CONTEXT_LIMIT { return false }
+    if out.len() + head.len() + text.len() + lf.len() + tail.len() > CONTEXT_LIMIT { return false }
     out.push(head)
     out.push(text)
     out.push(lf)
@@ -104,7 +104,7 @@ priv fn edit_context_append(mut out: str, head: str, text: str, tail: str) -> bo
     true
 }
 
-priv fn edit_read_stdin(watcher: std.sys.SignalWatcher, limit: u64, is_pipe: bool) -> Result<str, str>
+priv fn read_stdin(watcher: std.sys.SignalWatcher, limit: u64, is_pipe: bool) -> Result<str, str>
 needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { try std.sys.Poll.close(mut poll) }
@@ -115,35 +115,35 @@ needs { std.sys.Stdio, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError }
     let events: Vec<std.sys.PollEvent> = []
     // One extra byte distinguishes exact EOF from over-budget input.
     while bytes.len() <= limit {
-        let _ = edit_check_signal(watcher)?
+        let _ = check_signal(watcher)?
         events.clear()
         if is_pipe && std.sys.Poll.wait(mut poll, mut events, .Some(50000000))? == 0 { continue }
-        let _ = edit_check_signal(watcher)?
+        let _ = check_signal(watcher)?
         if std.sys.Stdio.read_in_max(mut bytes, limit + 1 - bytes.len())? == 0 { break }
     }
-    if bytes.len() > limit { return .Err(EDIT_CONTEXT_TOO_LARGE) }
+    if bytes.len() > limit { return .Err(CONTEXT_TOO_LARGE) }
     let text = bytes.into_str() catch { std.Malformed { .. } => return .Err("edit stdin is not valid UTF-8") }
     if text.contains("\0") { return .Err("edit stdin contains NUL bytes") }
     .Ok(text)
 }
 
-priv fn edit_context_stdin(watcher: std.sys.SignalWatcher, limit: u64) -> Result<str, str>
+priv fn context_stdin(watcher: std.sys.SignalWatcher, limit: u64) -> Result<str, str>
 needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Signals } {
-    if !ask_input_has_stdin() { return .Ok("") }
+    if !app.ask.input_has_stdin() { return .Ok("") }
     let .Some(stat) = std.sys.Stdio.stdin_stat() else { return .Err("cannot inspect edit stdin") }
     let kind = stat.mode & 0xF000
-    edit_read_stdin(watcher, limit, kind != 0x8000) catch {
+    read_stdin(watcher, limit, kind != 0x8000) catch {
         std.sys.IoError { .. } => .Err("failed to read edit stdin"),
     }
 }
 
 /// Frame only explicit context files and nonempty piped stdin, charging all
 /// framing and contents to the same budget. The native read enforces scope.
-pub fn edit_context(watcher: std.sys.SignalWatcher, opts: EditOptions) -> Result<str, str>
-needs { EditNative, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Signals } {
+pub fn edit_context(watcher: std.sys.SignalWatcher, opts: Options) -> Result<str, str>
+needs { Native, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Signals } {
     if opts.context.len() > 4 { return .Err("edit accepts at most four context files") }
     for path in opts.context.view_of() {
-        if !edit_label_ok(path) || edit_range_suffix(path).is_some() || edit_context_clipboard(path) {
+        if !label_ok(path) || range_suffix(path).is_some() || context_clipboard(path) {
             return .Err("edit context requires literal file paths without ranges, globs, or clipboard")
         }
     }
@@ -151,15 +151,15 @@ needs { EditNative, std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.sys.Signals } {
     for path in opts.context.view_of() {
         let head = "[CONTEXT: $path]\n"
         let tail = "[/CONTEXT]\n\n"
-        if out.len() + head.len() + tail.len() >= EDIT_CONTEXT_LIMIT { return .Err(EDIT_CONTEXT_TOO_LARGE) }
-        let _ = edit_check_signal(watcher)?
-        let text = edit_native("context", path)?
+        if out.len() + head.len() + tail.len() >= CONTEXT_LIMIT { return .Err(CONTEXT_TOO_LARGE) }
+        let _ = check_signal(watcher)?
+        let text = native("context", path)?
         if text.contains("\0") { return .Err("edit context contains NUL bytes") }
-        if !edit_context_append(mut out, head, text, tail) { return .Err(EDIT_CONTEXT_TOO_LARGE) }
+        if !context_append(mut out, head, text, tail) { return .Err(CONTEXT_TOO_LARGE) }
     }
-    let stdin = edit_context_stdin(watcher, EDIT_CONTEXT_LIMIT - out.len())?
-    if !stdin.is_empty() && !edit_context_append(mut out, "Piped input (read-only context):\n\n[STDIN]\n", stdin, "[/STDIN]\n\n") {
-        return .Err(EDIT_CONTEXT_TOO_LARGE)
+    let stdin = context_stdin(watcher, CONTEXT_LIMIT - out.len())?
+    if !stdin.is_empty() && !context_append(mut out, "Piped input (read-only context):\n\n[STDIN]\n", stdin, "[/STDIN]\n\n") {
+        return .Err(CONTEXT_TOO_LARGE)
     }
     .Ok(out)
 }

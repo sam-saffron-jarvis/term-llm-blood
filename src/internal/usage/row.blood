@@ -1,6 +1,6 @@
-namespace harness
+namespace usage
 
-pub struct UsageCount {
+pub struct Count {
     pub input: i64 = 0
     pub output: i64 = 0
     pub cache_write: i64 = 0
@@ -8,14 +8,14 @@ pub struct UsageCount {
     pub cost: f64 = 0.0
 }
 
-pub struct UsageRow {
-    pub stamp: UsageStamp
+pub struct Row {
+    pub stamp: Stamp
     pub model: str
     pub external: bool
-    pub count: UsageCount
+    pub count: Count
 }
 
-priv fn usage_row_counter(value: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
+priv fn row_counter(value: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
     if value.kind()? != .Number { return .None }
     // Go's integer fields do not accept fractional or exponent notation.
     for byte in value.raw()? {
@@ -26,16 +26,16 @@ priv fn usage_row_counter(value: std.json.Cursor) -> Option<i64> fails { std.jso
     .Some(tokens)
 }
 
-priv fn usage_decode_fields(line: str) -> Option<UsageRow> fails { std.json.Bad } {
+priv fn decode_fields(line: str) -> Option<Row> fails { std.json.Bad } {
     let docs = std.json.Cursor.new(line)
     let .Some(fields) = docs.next_doc()? else { return .None }
     if !docs.at_end() || fields.kind()? != .Object { return .None }
 
-    let stamp: Option<UsageStamp> = .None
+    let stamp: Option<Stamp> = .None
     let model = ""
     let provider = ""
     let external = false
-    let count = UsageCount {}
+    let count = Count {}
     while (fields.next_field()?) is .Some(field) {
         let value = field.value
         // In Go a JSON null leaves an existing scalar unchanged.
@@ -43,7 +43,7 @@ priv fn usage_decode_fields(line: str) -> Option<UsageRow> fails { std.json.Bad 
         let key = field.key_str()?
         match key {
             "timestamp" => {
-                let .Some(parsed) = usage_timestamp(value.as_str()?) else { return .None }
+                let .Some(parsed) = timestamp(value.as_str()?) else { return .None }
                 stamp = .Some(parsed)
             },
             "model" => model = value.as_str()?.clone(),
@@ -56,7 +56,7 @@ priv fn usage_decode_fields(line: str) -> Option<UsageRow> fails { std.json.Bad 
                 count.cost = cost
             },
             "input_tokens" | "output_tokens" | "cache_write_tokens" | "cache_read_tokens" => {
-                let .Some(tokens) = usage_row_counter(value)? else { return .None }
+                let .Some(tokens) = row_counter(value)? else { return .None }
                 match key {
                     "input_tokens" => count.input = tokens,
                     "output_tokens" => count.output = tokens,
@@ -69,22 +69,22 @@ priv fn usage_decode_fields(line: str) -> Option<UsageRow> fails { std.json.Bad 
     }
     let .Some(parsed) = stamp else { return .None }
     if count.input == 0 && count.output == 0 && count.cache_write == 0 && count.cache_read == 0 { return .None }
-    .Some(UsageRow { stamp: parsed, model: if model.is_empty() { provider } else { model }, external: external, count: count })
+    .Some(Row { stamp: parsed, model: if model.is_empty() { provider } else { model }, external: external, count: count })
 }
 
 /// Decode only reportable accounting fields; never propagate errors or log content.
-pub fn usage_decode(line: str) -> Option<UsageRow> {
-    usage_decode_fields(line) catch { _ => .None }
+pub fn decode(line: str) -> Option<Row> {
+    decode_fields(line) catch { _ => .None }
 }
 
 test "usage rows retain primary accounting and fall back to the provider" {
-    let .Some(row) = usage_decode("{\"timestamp\":\"2026-12-28T00:15:00+02:00\",\"model\":null,\"provider\":\"Fixture\",\"input_tokens\":150,\"output_tokens\":50,\"cache_write_tokens\":10,\"cache_write_1h_tokens\":7,\"cache_read_tokens\":null,\"cost_usd\":0.125,\"tracked_externally_by\":\"fixture-tracker\",\"session_id\":\"ignored\",\"extra\":{\"private\":[\"ignored\"]}}") else { assert false; return }
+    let .Some(row) = decode("{\"timestamp\":\"2026-12-28T00:15:00+02:00\",\"model\":null,\"provider\":\"Fixture\",\"input_tokens\":150,\"output_tokens\":50,\"cache_write_tokens\":10,\"cache_write_1h_tokens\":7,\"cache_read_tokens\":null,\"cost_usd\":0.125,\"tracked_externally_by\":\"fixture-tracker\",\"session_id\":\"ignored\",\"extra\":{\"private\":[\"ignored\"]}}") else { assert false; return }
     assert row.stamp.day == "2026-12-28"
     assert row.model == "Fixture" && row.external
     assert row.count.input == 150 && row.count.output == 50
     assert row.count.cache_write == 10 && row.count.cache_read == 0 && row.count.cost == 0.125
 
-    let .Some(cache_only) = usage_decode("{\"timestamp\":\"2026-12-28T00:15:00Z\",\"model\":\"fixture/model\",\"provider\":\"Fixture\",\"cache_read_tokens\":4,\"cost_usd\":-0.25,\"tracked_externally_by\":null}") else { assert false; return }
+    let .Some(cache_only) = decode("{\"timestamp\":\"2026-12-28T00:15:00Z\",\"model\":\"fixture/model\",\"provider\":\"Fixture\",\"cache_read_tokens\":4,\"cost_usd\":-0.25,\"tracked_externally_by\":null}") else { assert false; return }
     assert cache_only.model == "fixture/model" && !cache_only.external
     assert cache_only.count.input == 0 && cache_only.count.cache_read == 4 && cache_only.count.cost == -0.25
 }
@@ -97,10 +97,10 @@ test "usage rows omit malformed, wrong-type, and non-primary records" {
                  "\"input_tokens\":1,\"cost_usd\":1e999}", "\"input_tokens\":1,\"cost_usd\":\"0.125\"}",
                  "\"input_tokens\":1,\"tracked_externally_by\":false}", "\"input_tokens\":1,\"provider\":[]}",
                  "\"input_tokens\":null,\"cache_write_1h_tokens\":7,\"cost_usd\":0.125}"] {
-        assert usage_decode("$prefix$tail").is_none()
+        assert decode("$prefix$tail").is_none()
     }
-    assert usage_decode(" ").is_none()
-    assert usage_decode("{\"input_tokens\":1}").is_none()
-    assert usage_decode("{\"timestamp\":123,\"input_tokens\":1}").is_none()
-    assert usage_decode("{\"timestamp\":\"2026-02-30T00:15:00Z\",\"input_tokens\":1}").is_none()
+    assert decode(" ").is_none()
+    assert decode("{\"input_tokens\":1}").is_none()
+    assert decode("{\"timestamp\":123,\"input_tokens\":1}").is_none()
+    assert decode("{\"timestamp\":\"2026-02-30T00:15:00Z\",\"input_tokens\":1}").is_none()
 }

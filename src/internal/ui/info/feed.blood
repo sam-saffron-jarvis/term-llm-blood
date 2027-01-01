@@ -1,8 +1,8 @@
-namespace harness
+namespace ui.info
 
 /// Consume complete frames in a cumulative, dechunked HTTP response body.
 /// Keep the cursor at the start of a partial frame until more bytes arrive.
-pub fn info_feed(mut state: InfoStream, body: [u8], mut consumed: u64, eof: bool) -> Result<bool,str> {
+pub fn feed(mut state: Stream, body: [u8], mut consumed: u64, eof: bool) -> Result<bool,str> {
     if consumed > body.len() {
         return .Err("command help response body shrank")
     }
@@ -13,7 +13,7 @@ pub fn info_feed(mut state: InfoStream, body: [u8], mut consumed: u64, eof: bool
             start = 3
         }
         let first = start
-        while first < body.len() && info_feed_space(body[first]) {
+        while first < body.len() && feed_space(body[first]) {
             first += 1
         }
         if first == body.len() && !eof { return .Ok(false) }
@@ -22,7 +22,7 @@ pub fn info_feed(mut state: InfoStream, body: [u8], mut consumed: u64, eof: bool
             let json = std.text.from_utf8_slice(body[first..body.len()]) catch {
                 std.Malformed { .. } => return .Err("invalid UTF-8 in command help reply"),
             }
-            match ui_info_text(json) {
+            match ui.info_text(json) {
                 .Ok(text) => {
                     state.text = text
                     state.done = true
@@ -49,9 +49,9 @@ pub fn info_feed(mut state: InfoStream, body: [u8], mut consumed: u64, eof: bool
             at += 1
             continue
         }
-        let next = info_feed_after_newline(body, at)
+        let next = feed_after_newline(body, at)
         if at == line {
-            match info_feed_frame(mut state, body[frame..line]) {
+            match feed_frame(mut state, body[frame..line]) {
                 .Ok(visible) => changed = changed || visible,
                 .Err(message) => return .Err(message),
             }
@@ -64,22 +64,22 @@ pub fn info_feed(mut state: InfoStream, body: [u8], mut consumed: u64, eof: bool
     if eof && (consumed != body.len() || (!state.done && !state.stopped)) {
         return .Err("incomplete command help stream")
     }
-    if (eof || state.done) && !chat_has_visible_text(state.text) {
+    if (eof || state.done) && !llm.engine.chat_has_visible_text(state.text) {
         return .Err("no command help text returned")
     }
     if eof { state.done = true }
     .Ok(changed)
 }
 
-priv fn info_feed_space(c: u8) -> bool {
+pub fn feed_space(c: u8) -> bool {
     c == 32 || c == 9 || c == 10 || c == 13
 }
 
-priv fn info_feed_after_newline(body: [u8], at: u64) -> u64 {
+pub fn feed_after_newline(body: [u8], at: u64) -> u64 {
     if body[at] == 13 && at + 1 < body.len() && body[at + 1] == 10 { at + 2 } else { at + 1 }
 }
 
-priv fn info_feed_frame(mut state: InfoStream, frame: [u8]) -> Result<bool,str> {
+priv fn feed_frame(mut state: Stream, frame: [u8]) -> Result<bool,str> {
     let data = ""
     let has_data = false
     let start: u64 = 0
@@ -101,11 +101,11 @@ priv fn info_feed_frame(mut state: InfoStream, frame: [u8]) -> Result<bool,str> 
             }
         }
         if end == frame.len() { break }
-        start = info_feed_after_newline(frame, end)
+        start = feed_after_newline(frame, end)
     }
     if !has_data { return .Ok(false) }
     if state.done { return .Err("unexpected data after command help completion") }
-    info_event(mut state, data)
+    event(mut state, data)
 }
 
 test "info feed dispatches multiline SSE only once after a split CRLF delimiter" {
@@ -113,25 +113,25 @@ test "info feed dispatches multiline SSE only once after a split CRLF delimiter"
     let body = prefix.clone()
     body.push("\ndata:{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
     let bytes = std.bytes.of_str(body)
-    let state = InfoStream {}
+    let state = Stream {}
     let consumed: u64 = 0
-    let .Ok(false) = info_feed(mut state, bytes.view_of()[0..prefix.len() - 1], mut consumed, false) else {
+    let .Ok(false) = feed(mut state, bytes.view_of()[0..prefix.len() - 1], mut consumed, false) else {
         assert false
         return
     }
     assert consumed == 0 && state.text == ""
-    let .Ok(true) = info_feed(mut state, bytes.view_of()[0..prefix.len()], mut consumed, false) else {
+    let .Ok(true) = feed(mut state, bytes.view_of()[0..prefix.len()], mut consumed, false) else {
         assert false
         return
     }
     assert consumed == prefix.len() && state.text == "雪"
-    let .Ok(false) = info_feed(mut state, bytes.view_of(), mut consumed, false) else {
+    let .Ok(false) = feed(mut state, bytes.view_of(), mut consumed, false) else {
         assert false
         return
     }
     assert consumed == bytes.len()
     assert state.text == "雪" && state.stopped && state.done
-    let .Ok(false) = info_feed(mut state, bytes.view_of(), mut consumed, true) else {
+    let .Ok(false) = feed(mut state, bytes.view_of(), mut consumed, true) else {
         assert false
         return
     }
@@ -141,18 +141,18 @@ test "info feed dispatches multiline SSE only once after a split CRLF delimiter"
 test "info feed retains JSON until EOF and uses the nonstream decoder" {
     let body = std.bytes.of_str(" \n\n{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"help\"}}]}")
     let consumed: u64 = 0
-    let state = InfoStream {}
-    let .Ok(false) = info_feed(mut state, body.view_of()[0..3], mut consumed, false) else {
+    let state = Stream {}
+    let .Ok(false) = feed(mut state, body.view_of()[0..3], mut consumed, false) else {
         assert false
         return
     }
     assert consumed == 0
-    let .Ok(false) = info_feed(mut state, body.view_of(), mut consumed, false) else {
+    let .Ok(false) = feed(mut state, body.view_of(), mut consumed, false) else {
         assert false
         return
     }
     assert consumed == 0 && !state.done
-    let .Ok(true) = info_feed(mut state, body.view_of(), mut consumed, true) else {
+    let .Ok(true) = feed(mut state, body.view_of(), mut consumed, true) else {
         assert false
         return
     }
@@ -165,13 +165,13 @@ test "info feed distinguishes stop at EOF from truncation and non-help bodies" {
     let full = "${delta}${stop}"
     let partials = [delta.clone(), "${full}data: [DONE]\n", "garbage\n\n", "data: [DONE]\n\n", "", "{broken}"]
     for raw in partials {
-        let state = InfoStream {}
+        let state = Stream {}
         let consumed: u64 = 0
-        assert info_feed(mut state, std.bytes.of_str(raw).view_of(), mut consumed, true).is_err()
+        assert feed(mut state, std.bytes.of_str(raw).view_of(), mut consumed, true).is_err()
     }
-    let state = InfoStream {}
+    let state = Stream {}
     let consumed: u64 = 0
-    let .Ok(true) = info_feed(mut state, std.bytes.of_str(full).view_of(), mut consumed, true) else {
+    let .Ok(true) = feed(mut state, std.bytes.of_str(full).view_of(), mut consumed, true) else {
         assert false
         return
     }

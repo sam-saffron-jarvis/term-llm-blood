@@ -1,15 +1,15 @@
-namespace harness
+namespace session.continuity
 
 // The native worker dispatcher owns the actual receipt. Project only lifecycle
 // metadata: assignments, worker output, and mailbox text do not cross this
 // boundary, even if they happen to look like lifecycle fields.
-priv fn continuity_worker_from_receipt(call: CodeCall, receipt: str, team_count: u64) -> Option<JournalEvent>
+priv fn worker_from_receipt(call: codemode.Call, receipt: str, team_count: u64) -> Option<JournalEvent>
 fails { std.json.Bad, std.Malformed } {
     let row = std.json.Cursor.new(receipt)
     let handle = row.field("handle")?.as_str()?
     let generation = row.field("generation")?.as_u64()?
     let current = row.field("status")?.as_str()?
-    if !background_event_handle(handle) || generation == 0 { return .None }
+    if !tools.agentrun.background_event_handle(handle) || generation == 0 { return .None }
     let team = handle.starts_with("team-")
     if team && generation != 1 { return .None }
     let detail = "generation $generation"
@@ -18,8 +18,8 @@ fails { std.json.Bad, std.Malformed } {
         if team || generation != 1 || current != "running" { return .None }
         label = "started"
     } else if call.name == "swarm_run" {
-        if !team || team_count < 2 || team_count > FOREGROUND_ROSTER_MAX ||
-           (current != "queued" && current != "running" && !background_event_terminal(current)) {
+        if !team || team_count < 2 || team_count > swarm.FOREGROUND_ROSTER_MAX ||
+           (current != "queued" && current != "running" && !tools.agentrun.background_event_terminal(current)) {
             return .None
         }
         detail.push("; members w01")
@@ -48,7 +48,7 @@ fails { std.json.Bad, std.Malformed } {
                 detail.push("; previous generation $prior")
                 label = "started"
             }
-        } else if (call.name == "wait_agent" || call.name == "cancel_agent") && generation == prior && background_event_terminal(current) {
+        } else if (call.name == "wait_agent" || call.name == "cancel_agent") && generation == prior && tools.agentrun.background_event_terminal(current) {
             detail.push("; $current")
             label = "ended"
         } else { return .None }
@@ -56,43 +56,43 @@ fails { std.json.Bad, std.Malformed } {
     .Some(JournalEvent { kind: "worker", name: move handle, status: move label, detail: move detail })
 }
 
-priv fn continuity_worker_write(mut s: ChatState, event: JournalEvent) needs { SessionNative, std.sys.Env } {
+priv fn worker_write(mut s: app.chat.State, event: JournalEvent) needs { session.Native, std.sys.Env } {
     if !s.continuity_state.enabled || s.continuity_state.blocked || s.continuity_state.fault { return }
     if journal_event(mut s, event).is_err() {
         // A secondary persistence failure must not disguise a successful
         // native action as a failure or induce a retry. Do block further
         // effect dispatch under this continuity state.
         s.continuity_state.fault = true
-        s.notice = CONTINUITY_DISK_WARNING
+        s.notice = DISK_WARNING
     }
 }
 
-priv fn continuity_worker_fast_team(receipt: str) -> Option<JournalEvent> fails { std.json.Bad, std.Malformed } {
+priv fn worker_fast_team(receipt: str) -> Option<JournalEvent> fails { std.json.Bad, std.Malformed } {
     let row = std.json.Cursor.new(receipt)
     let status = row.field("status")?.as_str()?
     let handle = row.field("handle")?.as_str()?
-    if !background_event_terminal(status) || !background_team_handle(handle) || row.field("generation")?.as_u64()? != 1 {
+    if !tools.agentrun.background_event_terminal(status) || !tools.agentrun.background_team_handle(handle) || row.field("generation")?.as_u64()? != 1 {
         return .None
     }
     .Some(JournalEvent { kind: "worker", name: move handle, status: "ended", detail: "generation 1; $status" })
 }
 
-priv fn continuity_worker_observe(mut s: ChatState, call: CodeCall, receipt: str, team_count: u64 = 0)
-needs { SessionNative, std.sys.Env } {
+pub fn worker_observe(mut s: app.chat.State, call: codemode.Call, receipt: str, team_count: u64 = 0)
+needs { session.Native, std.sys.Env } {
     if !s.continuity_state.enabled || s.continuity_state.blocked || s.continuity_state.fault { return }
-    let projected = continuity_worker_from_receipt(call, receipt, team_count) catch { _ => .None }
-    if projected is .Some(event) { continuity_worker_write(mut s, event) }
+    let projected = worker_from_receipt(call, receipt, team_count) catch { _ => .None }
+    if projected is .Some(event) { worker_write(mut s, event) }
     // Very fast teams can finish before the launch receipt is rendered. Keep
     // both the acknowledged relationship and its observed terminal state.
     if call.name == "swarm_run" {
-        let terminal = continuity_worker_fast_team(receipt) catch { _ => .None }
-        if terminal is .Some(event) { continuity_worker_write(mut s, event) }
+        let terminal = worker_fast_team(receipt) catch { _ => .None }
+        if terminal is .Some(event) { worker_write(mut s, event) }
     }
 }
 
-priv fn continuity_worker_completion(mut s: ChatState, event: BackgroundEvent) needs { SessionNative, std.sys.Env } {
+pub fn worker_completion(mut s: app.chat.State, event: tools.agentrun.BackgroundEvent) needs { session.Native, std.sys.Env } {
     if !s.continuity_state.enabled || s.continuity_state.blocked || s.continuity_state.fault ||
-       !background_event_handle(event.handle) || event.generation == 0 || !background_event_terminal(event.status) { return }
+       !tools.agentrun.background_event_handle(event.handle) || event.generation == 0 || !tools.agentrun.background_event_terminal(event.status) { return }
     // An idle observation is not a new user exchange. Attach it to the
     // latest checkpoint, never before the (possibly interrupted) launch or
     // steering turn it belongs to: that would leak it across an undo/fork.
@@ -107,6 +107,6 @@ priv fn continuity_worker_completion(mut s: ChatState, event: BackgroundEvent) n
             seq = std.num.max(seq, prior.seq)
         }
     }
-    continuity_worker_write(mut s, JournalEvent { seq: seq, kind: "worker", name: event.handle.clone(),
+    worker_write(mut s, JournalEvent { seq: seq, kind: "worker", name: event.handle.clone(),
         status: "ended", detail: move detail })
 }

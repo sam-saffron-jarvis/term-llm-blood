@@ -1,17 +1,17 @@
-namespace harness
+namespace providers.copilot
 
-// Called after delegated_route and delegated_compatible. A selected mount may not import
+// Called after proxyclient.delegated_route and proxyclient.delegated_compatible. A selected mount may not import
 // alternate routes, model aliases or unimplemented server-side settings.
-priv fn copilot_discovery_config(doc: str, model: str, name: str = "copilot") -> bool fails { std.json.Bad, DiscoveryPolicyInvalid } {
+priv fn discovery_config(doc: str, model: str, name: str = "copilot") -> bool fails { std.json.Bad, proxyclient.DiscoveryPolicyInvalid } {
     let root = std.json.Cursor.new(doc)
-    let providers = delegated_policy_required(root,"providers")?
+    let providers = proxyclient.policy_required(root,"providers")?
     while (providers.next_elem()?) is .Some(provider) {
-        if delegated_policy_required(provider,"id")?.as_str()? != name { continue }
-        let routes = delegated_policy_required(provider,"routes")?
+        if proxyclient.policy_required(provider,"id")?.as_str()? != name { continue }
+        let routes = proxyclient.policy_required(provider,"routes")?
         while (routes.next_elem()?) is .Some(route) {
-            if delegated_policy_required(route,"profile")?.as_str()? != "copilot" { return false }
+            if proxyclient.policy_required(route,"profile")?.as_str()? != "copilot" { return false }
         }
-        let .Some(config) = delegated_policy_field(provider,"config")? else { return true }
+        let .Some(config) = proxyclient.policy_field(provider,"config")? else { return true }
         if config.kind()? == .Null { return true }
         while (config.next_field()?) is .Some(field) {
             match field.key_str()? {
@@ -29,83 +29,83 @@ priv fn copilot_discovery_config(doc: str, model: str, name: str = "copilot") ->
     false
 }
 
-priv fn copilot_catalog_begin(mut stream: AskStream, doc: str, mount: str, model: str) -> Result<bool,str> needs { ImageNative } {
+pub fn catalog_begin(mut stream: app.ask.Stream, doc: str, mount: str, model: str) -> Result<bool,str> needs { image.Native } {
     let invalid = "unsupported Copilot proxy discovery configuration"
-    let supported = copilot_discovery_config(doc,model,stream.delegated_name) catch { _ => return .Err(invalid) }
+    let supported = discovery_config(doc,model,stream.delegated_name) catch { _ => return .Err(invalid) }
     if !supported { return .Err(invalid) }
-    stream.copilot_policy = delegated_model_policy(doc,stream.delegated_name)?
-    if ImageNative.copilot_catalog(std.bytes.of_str(mount)) != 1 {
+    stream.copilot_policy = proxyclient.model_policy(doc,stream.delegated_name)?
+    if image.Native.copilot_catalog(std.bytes.of_str(mount)) != 1 {
         return .Err("cannot start scoped Copilot catalog request")
     }
     stream.copilot_catalog_pending = true
     .Ok(false)
 }
 
-priv fn copilot_request_effort(body: str) -> str fails { std.json.Bad } {
+priv fn request_effort(body: str) -> str fails { std.json.Bad } {
     let root = std.json.Cursor.new(body)
     let .Some(effort) = root.opt_field("reasoning_effort")? else { return "" }
     effort.as_str()?
 }
 
-priv fn copilot_catalog_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs { ImageNative } {
-    let catalog = delegated_document(status,DELEGATED_CATALOG_BYTES)?
+pub fn catalog_poll(mut stream: app.ask.Stream, status: u64) -> Result<bool,str> needs { image.Native } {
+    let catalog = proxyclient.document(status,proxyclient.CATALOG_BYTES)?
     let body = std.mem.replace<str>(mut stream.delegated_pending, "")
-    let model = delegated_request_model(body)?
-    let effort = copilot_request_effort(body) catch { _ => return .Err("invalid Copilot request effort") }
+    let model = proxyclient.request_model(body)?
+    let effort = request_effort(body) catch { _ => return .Err("invalid Copilot request effort") }
     let target = copilot_model(catalog,model,effort)?
-    if !delegated_model_admitted(stream.copilot_policy.view_of(),target.id) {
+    if !proxyclient.model_admitted(stream.copilot_policy.view_of(),target.id) {
         return .Err("Copilot wire model is not allowed by proxy discovery allowed_models")
     }
     stream.copilot_input_limit = .Some(target.input_limit)
     stream.copilot_policy = []
     stream.copilot_catalog_pending = false
-    let _ = copilot_send(stream,body,target)?
+    let _ = send(stream,body,target)?
     .Ok(false)
 }
 
 // Apply the built-in role to the wire ID as well as the original selection.
 // The native binding independently checks both IDs against the provider.
-priv fn copilot_send(stream: AskStream, body: str, target: CopilotModel) -> Result<bool,str> needs { ImageNative } {
+priv fn send(stream: app.ask.Stream, body: str, target: Model) -> Result<bool,str> needs { image.Native } {
     if !stream.builtin_models.is_empty() {
-        let role = AgentProfile { source: "builtin", allowed_models: stream.builtin_models.clone() }
-        let _ = builtin_model_check(role,stream.delegated_name,target.id)?
+        let role = agents.profile.AgentProfile { source: "builtin", allowed_models: stream.builtin_models.clone() }
+        let _ = agents.builtin.model_check(role,stream.delegated_name,target.id)?
     }
     let wire = copilot_wire(body,target.id,target.responses,target.effort,target.output_limit,stream.is_engine_turn)?
-    if ImageNative.copilot_submit(std.bytes.of_str(target.id),if target.responses { 1 } else { 0 },
+    if image.Native.copilot_submit(std.bytes.of_str(target.id),if target.responses { 1 } else { 0 },
             std.bytes.of_str(wire),std.bytes.of_str(target.effort),target.output_limit) != 1 {
         return .Err("cannot bind delegated Copilot request; check allowed_models and request capabilities")
     }
     .Ok(true)
 }
 
-priv fn copilot_replay_target(doc: str, selected: str) -> Result<CopilotModel,str> fails { std.json.Bad } {
+pub fn replay_target(doc: str, selected: str) -> Result<Model,str> fails { std.json.Bad } {
     let root = std.json.Cursor.new(doc)
     if root.field("selected")?.as_str()? != selected { return .Err("Copilot continuation model changed") }
-    .Ok(CopilotModel { id: root.field("id")?.as_str()?, responses: root.field("responses")?.as_bool()?,
+    .Ok(Model { id: root.field("id")?.as_str()?, responses: root.field("responses")?.as_bool()?,
         effort: root.field("effort")?.as_str()?, input_limit: 0, output_limit: root.field("output_limit")?.as_u64()? })
 }
 
 // Never rediscover during a tool continuation. Only the native, completed
 // in-turn binding may return these fields; none are read from tool output.
-priv fn copilot_round(mut stream: AskStream, body: str, ms: u64, followup: bool) -> Result<bool,str> needs { ImageNative } {
+pub fn round(mut stream: app.ask.Stream, body: str, ms: u64, followup: bool) -> Result<bool,str> needs { image.Native } {
     let out = std.bytes.Bytes.zeroed(1024)
-    let n = ImageNative.scoped_http_round(if followup { 1 } else { 0 },ms,mut out.slice_mut(0,out.len()))
+    let n = image.Native.scoped_http_round(if followup { 1 } else { 0 },ms,mut out.slice_mut(0,out.len()))
     if n == 1 { return .Ok(false) }
     let invalid = "invalid delegated Copilot continuation"
     if !followup || n == 0 || n > out.len() { return .Err(invalid) }
     let doc = out.to_str_range(0,n) catch { std.Malformed { .. } => return .Err(invalid) }
-    let model = delegated_request_model(body)?
-    let replay = copilot_replay_target(doc,model) catch { _ => return .Err(invalid) }
+    let model = proxyclient.request_model(body)?
+    let replay = replay_target(doc,model) catch { _ => return .Err(invalid) }
     let target = replay?
-    stream.delegated_name = delegated_provider_name()?
-    copilot_send(stream,body,target)
+    stream.delegated_name = proxyclient.provider_name()?
+    send(stream,body,target)
 }
 
 test "Copilot discovery never imports model aliases or another inference mount" {
     let doc = r#"{"providers":[{"id":"copilot","family":"inference","routes":[{"name":"primary","profile":"copilot","local_prefix":"/c/"}],"config":{"type":"copilot","model":"selected","allowed_models":["selected"]}}]}"#
-    assert delegated_route(doc,"copilot","selected") == .Ok("/c")
-    assert copilot_discovery_config(doc,"selected")?
-    assert !copilot_discovery_config(doc,"other")?
-    assert !copilot_discovery_config(doc.replace("allowed_models","models"),"selected")?
-    assert !copilot_discovery_config(doc.replace("\"profile\":\"copilot\"","\"profile\":\"openai\""),"selected")?
+    assert proxyclient.delegated_route(doc,"copilot","selected") == .Ok("/c")
+    assert discovery_config(doc,"selected")?
+    assert !discovery_config(doc,"other")?
+    assert !discovery_config(doc.replace("allowed_models","models"),"selected")?
+    assert !discovery_config(doc.replace("\"profile\":\"copilot\"","\"profile\":\"openai\""),"selected")?
 }

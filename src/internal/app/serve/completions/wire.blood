@@ -1,23 +1,23 @@
-namespace harness
+namespace app.serve.completions
 
-priv struct WaMeta {
+pub struct Meta {
     id: str,
     created: i64,
     model: str,
 }
 
-priv const WA_UPSTREAM_ERROR: str = "upstream completion failed"
+pub const UPSTREAM_ERROR: str = "upstream completion failed"
 
-priv fn wa_error(kind: str, message: str) -> str {
+pub fn completion_error(kind: str, message: str) -> str {
     "{\"error\":{\"type\":${std.json.encode(kind)},\"message\":${std.json.encode(message)}}}"
 }
 
-priv fn wa_fields(meta: WaMeta, object_name: str) -> str {
+priv fn completion_fields(meta: Meta, object_name: str) -> str {
     "\"id\":${std.json.encode(meta.id)},\"object\":${std.json.encode(object_name)},\"created\":${meta.created},\"model\":${std.json.encode(meta.model)}"
 }
 
-priv fn wa_final(meta: WaMeta, text: str, input: u64, output: u64, measured: bool) -> str {
-    let fields = wa_fields(meta, "chat.completion")
+priv fn final(meta: Meta, text: str, input: u64, output: u64, measured: bool) -> str {
+    let fields = completion_fields(meta, "chat.completion")
     let body = "{$fields,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(text)}},\"finish_reason\":\"stop\"}]"
     if measured {
         let total = input + std.num.min(output, std.u64.MAX - input)
@@ -27,8 +27,8 @@ priv fn wa_final(meta: WaMeta, text: str, input: u64, output: u64, measured: boo
     body
 }
 
-priv fn wa_chunk(meta: WaMeta, text: str, first: bool, finished: bool) -> str {
-    let fields = wa_fields(meta, "chat.completion.chunk")
+priv fn chunk(meta: Meta, text: str, first: bool, finished: bool) -> str {
+    let fields = completion_fields(meta, "chat.completion.chunk")
     if finished {
         return "data: {$fields,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
     }
@@ -36,15 +36,15 @@ priv fn wa_chunk(meta: WaMeta, text: str, first: bool, finished: bool) -> str {
     "data: {$fields,\"choices\":[{\"index\":0,\"delta\":{${role}\"content\":${std.json.encode(text)}},\"finish_reason\":null}]}\n\n"
 }
 
-priv fn wa_sse_error() -> str {
-    let error = wa_error("server_error", WA_UPSTREAM_ERROR)
+priv fn sse_error() -> str {
+    let error = completion_error("server_error", UPSTREAM_ERROR)
     "data: $error\n\n"
 }
 
 test "A49 final completion escapes JSON and distinguishes unknown and zero usage" {
-    let meta = WaMeta { id: "id\"\r", created: 123, model: "模\t\\" }
+    let meta = Meta { id: "id\"\r", created: 123, model: "模\t\\" }
     let text = "line\n雪\u{1}\\\""
-    let body = wa_final(meta, text, 0, 0, false)
+    let body = final(meta, text, 0, 0, false)
     let docs = std.json.Cursor.new(body)
     let .Some(root) = docs.next_doc()? else { assert false; return }
     assert docs.at_end()
@@ -58,12 +58,12 @@ test "A49 final completion escapes JSON and distinguishes unknown and zero usage
     assert choice.field("message")?.field("role")?.as_str()? == "assistant"
     assert choice.field("message")?.field("content")?.as_str()? == text
     assert choice.field("finish_reason")?.as_str()? == "stop"
-    let zero_body = wa_final(meta, text, 0, 0, true)
+    let zero_body = final(meta, text, 0, 0, true)
     let zero = std.json.Cursor.new(zero_body).field("usage")?
     assert zero.field("prompt_tokens")?.as_u64()? == 0
     assert zero.field("completion_tokens")?.as_u64()? == 0
     assert zero.field("total_tokens")?.as_u64()? == 0
-    let measured_body = wa_final(meta, text, 3, 5, true)
+    let measured_body = final(meta, text, 3, 5, true)
     let measured = std.json.Cursor.new(measured_body).field("usage")?
     assert measured.field("prompt_tokens")?.as_u64()? == 3
     assert measured.field("completion_tokens")?.as_u64()? == 5
@@ -71,11 +71,11 @@ test "A49 final completion escapes JSON and distinguishes unknown and zero usage
 }
 
 test "A49 SSE escapes deltas and separates success and failure terminals" {
-    let meta = WaMeta { id: "id\"\r", created: 123, model: "模\t\\" }
+    let meta = Meta { id: "id\"\r", created: 123, model: "模\t\\" }
     let text = "line\r\n雪\u{1}\\\""
-    let first = wa_chunk(meta, text, true, false)
-    let next = wa_chunk(meta, "界", false, false)
-    let stop = wa_chunk(meta, "ignored", true, true)
+    let first = chunk(meta, text, true, false)
+    let next = chunk(meta, "界", false, false)
+    let stop = chunk(meta, "ignored", true, true)
     for frame in [first.clone(), next.clone(), stop.clone()] {
         let end = frame.find("\n") ?? frame.len()
         assert frame.starts_with("data: ") && frame[end..].starts_with("\n\n")
@@ -101,13 +101,13 @@ test "A49 SSE escapes deltas and separates success and failure terminals" {
     assert final_choice.field("finish_reason")?.as_str()? == "stop"
     assert stop[stop_end..] == "\n\ndata: [DONE]\n\n"
     let message = "invalid\r\n雪\""
-    let body = wa_error("invalid_request_error", message)
+    let body = completion_error("invalid_request_error", message)
     assert std.json.Cursor.new(body).field("error")?.field("message")?.as_str()? == message
-    let err = wa_sse_error()
+    let err = sse_error()
     let err_end = err.find("\n") ?? err.len()
     assert err.starts_with("data: ") && err[err_end..] == "\n\n"
     let error = std.json.Cursor.new(err[6..err_end]).field("error")?
     assert error.field("type")?.as_str()? == "server_error"
-    assert error.field("message")?.as_str()? == WA_UPSTREAM_ERROR
+    assert error.field("message")?.as_str()? == UPSTREAM_ERROR
     assert !err.contains("[DONE]") && !err.contains("finish_reason")
 }

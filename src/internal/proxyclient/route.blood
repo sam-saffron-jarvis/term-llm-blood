@@ -1,19 +1,19 @@
-namespace harness
+namespace proxyclient
 
 /// Bind the exact active provider to a discovery mount, never a default or URL.
-priv fn delegated_route(doc: str, name: str, model: str, profile: str = "") -> Result<str,str> {
-    let expected = if profile.is_empty() { delegated_route_profile(name) } else { profile.clone() }
+pub fn delegated_route(doc: str, name: str, model: str, profile: str = "") -> Result<str,str> {
+    let expected = if profile.is_empty() { route_profile(name) } else { profile.clone() }
     let mount = delegated_mount(doc,name,expected)?
     if expected == "openai" && name != expected {
-        let valid = openai_scoped_discovery(doc,name) catch { _ => return .Err("malformed named OpenAI proxy binding") }
+        let valid = providers.openai.scoped_discovery(doc,name) catch { _ => return .Err("malformed named OpenAI proxy binding") }
         if !valid { return .Err("unsupported named OpenAI proxy configuration") }
     }
     if expected == "zen" && name != expected {
-        let valid = zen_scoped_discovery(doc,name) catch { _ => return .Err("malformed named Zen proxy binding") }
+        let valid = providers.zen.scoped_discovery(doc,name) catch { _ => return .Err("malformed named Zen proxy binding") }
         if !valid { return .Err("unsupported named Zen proxy configuration") }
     }
     if !model.is_empty() {
-        match delegated_allowed(doc, name, model) {
+        match allowed(doc, name, model) {
             .Ok(true) => {},
             .Ok(false) => return .Err("model is not allowed by proxy discovery allowed_models"),
             .Err(message) => return .Err(message.clone()),
@@ -22,7 +22,7 @@ priv fn delegated_route(doc: str, name: str, model: str, profile: str = "") -> R
     .Ok(mount)
 }
 
-priv fn delegated_route_profile(name: str) -> str {
+priv fn route_profile(name: str) -> str {
     match name {
         "openrouter" | "xai" | "venice" | "nearai" | "sambanova" | "obscurify" |
         "openai" | "anthropic" | "gemini" | "vllm" | "zen" | "chatgpt" | "copilot" | "grok" | "agy-bin" => name.clone(),
@@ -33,83 +33,83 @@ priv fn delegated_route_profile(name: str) -> str {
 
 // The local transport supplies the expected protocol profile. Only the
 // selected provider ID can supply its discovery row, not a route alias.
-priv fn delegated_mount(doc: str, name: str, profile: str) -> Result<str,str> {
+pub fn delegated_mount(doc: str, name: str, profile: str) -> Result<str,str> {
     if doc.len() > 1048576 { return .Err("proxy discovery response is too large") }
-    let mount = delegated_route_decode(doc,name,profile) catch {
+    let mount = route_decode(doc,name,profile) catch {
         std.json.Bad { .. } => return .Err("malformed proxy discovery response"),
-        ImgRouteInvalid { message } => return .Err(message),
+        image.RouteInvalid { message } => return .Err(message),
     }
     .Ok(mount)
 }
 
-priv fn delegated_route_decode(doc: str, name: str, profile: str) -> str fails { std.json.Bad, ImgRouteInvalid } {
+priv fn route_decode(doc: str, name: str, profile: str) -> str fails { std.json.Bad, image.RouteInvalid } {
     let docs = std.json.Cursor.new(doc)
     let .Some(root) = docs.next_doc()? else {
-        fail ImgRouteInvalid { message: "empty proxy discovery response" }
+        fail image.RouteInvalid { message: "empty proxy discovery response" }
     }
-    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
-        fail ImgRouteInvalid { message: "expected one proxy discovery object" }
+    if !docs.at_end() || root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? {
+        fail image.RouteInvalid { message: "expected one proxy discovery object" }
     }
-    let providers = img_route_field(root, "providers")?
-    if providers.kind()? != .Array {
-        fail ImgRouteInvalid { message: "expected a proxy discovery providers array" }
+    let provider_list = image.route_field(root, "providers")?
+    if provider_list.kind()? != .Array {
+        fail image.RouteInvalid { message: "expected a proxy discovery providers array" }
     }
 
     let selected = ""
     let ids: Map<str,bool> = Map.new()
     let route_owners: Map<str,str> = Map.new()
     let prefixes: Vec<str> = []
-    while (providers.next_elem()?) is .Some(provider) {
-        let id = img_route_field(provider, "id")?.as_str()?
-        if id.len() > 64 || !pv_selector_valid_name(id) || ids.contains_str(id) {
-            fail ImgRouteInvalid { message: "invalid or duplicate proxy discovery provider" }
+    while (provider_list.next_elem()?) is .Some(provider) {
+        let id = image.route_field(provider, "id")?.as_str()?
+        if id.len() > 64 || !llm.factory.selector_valid_name(id) || ids.contains_str(id) {
+            fail image.RouteInvalid { message: "invalid or duplicate proxy discovery provider" }
         }
         if (route_owners.lookup_str(id)) is .Some(owner) && owner != id {
-            fail ImgRouteInvalid { message: "proxy discovery route name collides with a provider ID" }
+            fail image.RouteInvalid { message: "proxy discovery route name collides with a provider ID" }
         }
         ids.insert(id.clone(), true)
         let target = id == name
-        if target && img_route_field(provider, "family")?.as_str()? != "inference" {
-            fail ImgRouteInvalid { message: "selected proxy discovery provider is not inference" }
+        if target && image.route_field(provider, "family")?.as_str()? != "inference" {
+            fail image.RouteInvalid { message: "selected proxy discovery provider is not inference" }
         }
-        let routes = img_route_field(provider, "routes")?
+        let routes = image.route_field(provider, "routes")?
         if routes.kind()? != .Array {
-            if target { fail ImgRouteInvalid { message: "expected a proxy discovery routes array" } }
+            if target { fail image.RouteInvalid { message: "expected a proxy discovery routes array" } }
             continue
         }
         let named_subscription = target && id != profile && (profile == "grok" || profile == "copilot")
         while (routes.next_elem()?) is .Some(route) {
             // A named inference provider has no separate canonical companion.
             // Do not select one protocol from a mixed or ambiguous exact row.
-            if named_subscription && img_route_field(route,"profile")?.as_str()? != profile {
-                fail ImgRouteInvalid { message: "unsupported route on named proxy inference provider" }
+            if named_subscription && image.route_field(route,"profile")?.as_str()? != profile {
+                fail image.RouteInvalid { message: "unsupported route on named proxy inference provider" }
             }
             if !target && route.kind()? != .Object { continue }
-            let route_name = img_route_field(route, "name")?
+            let route_name = image.route_field(route, "name")?
             if route_name.kind()? == .Str {
                 let key = route_name.as_str()?
-                if key.len() > 64 || !pv_selector_valid_name(key) || route_owners.contains_str(key) {
-                    fail ImgRouteInvalid { message: "invalid or duplicate proxy discovery route name" }
+                if key.len() > 64 || !llm.factory.selector_valid_name(key) || route_owners.contains_str(key) {
+                    fail image.RouteInvalid { message: "invalid or duplicate proxy discovery route name" }
                 }
                 if key != id && ids.contains_str(key) {
-                    fail ImgRouteInvalid { message: "proxy discovery route name collides with a provider ID" }
+                    fail image.RouteInvalid { message: "proxy discovery route name collides with a provider ID" }
                 }
                 route_owners.insert(key, id.clone())
             } else if target {
-                fail ImgRouteInvalid { message: "missing or invalid proxy discovery route name" }
+                fail image.RouteInvalid { message: "missing or invalid proxy discovery route name" }
             }
-            let local = img_route_field(route, "local_prefix")?
+            let local = image.route_field(route, "local_prefix")?
             if !target && local.kind()? != .Str { continue }
             let prefix = local.as_str()?
-            if target && img_route_field(route, "profile")?.as_str()? == profile {
+            if target && image.route_field(route, "profile")?.as_str()? == profile {
                 if !selected.is_empty() {
-                    fail ImgRouteInvalid { message: "multiple compatible proxy discovery routes" }
+                    fail image.RouteInvalid { message: "multiple compatible proxy discovery routes" }
                 }
                 let websocket = route.opt_field("websocket")?
                 // The flag advertises capability, not a requirement to upgrade.
                 if websocket is .Some(flag) { let _ = flag.as_bool()? }
-                if !img_route_safe(prefix) {
-                    fail ImgRouteInvalid { message: "unsafe proxy discovery route prefix" }
+                if !image.route_safe(prefix) {
+                    fail image.RouteInvalid { message: "unsafe proxy discovery route prefix" }
                 }
                 selected = prefix.clone()
             }
@@ -117,7 +117,7 @@ priv fn delegated_route_decode(doc: str, name: str, profile: str) -> str fails {
         }
     }
     if selected.is_empty() {
-        fail ImgRouteInvalid { message: "proxy discovery has no compatible inference route" }
+        fail image.RouteInvalid { message: "proxy discovery has no compatible inference route" }
     }
 
     let matches: u64 = 0
@@ -127,11 +127,11 @@ priv fn delegated_route_decode(doc: str, name: str, profile: str) -> str fails {
         } else if prefix.starts_with(selected) ||
                   (prefix.starts_with("/") && selected.starts_with(prefix) &&
                    (prefix.ends_with("/") || selected.byte(prefix.len()) == '/')) {
-            fail ImgRouteInvalid { message: "overlapping proxy discovery route prefixes" }
+            fail image.RouteInvalid { message: "overlapping proxy discovery route prefixes" }
         }
     }
     if matches != 1 {
-        fail ImgRouteInvalid { message: "duplicate proxy discovery route prefix" }
+        fail image.RouteInvalid { message: "duplicate proxy discovery route prefix" }
     }
     selected[0..selected.len() - 1].clone()
 }

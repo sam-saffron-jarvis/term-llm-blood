@@ -1,20 +1,20 @@
-namespace harness
+namespace providers.opencodego.messages
 
-priv const OCM_WIRE_INVALID: str = "invalid OpenCode Go Messages request"
+priv const WIRE_INVALID: str = "invalid OpenCode Go Messages request"
 
-priv fn ocm_wire(body: str, target: OcTarget) -> Result<str,str> {
-    let (syntax_error, _) = tool_args_json_error(body)
-    if !syntax_error.is_empty() { return .Err(OCM_WIRE_INVALID) }
-    ocm_wire_rewrite(body, target) catch { _ => .Err(OCM_WIRE_INVALID) }
+pub fn messages_wire(body: str, target: providers.opencodego.Target) -> Result<str,str> {
+    let (syntax_error, _) = llm.engine.tool_args_json_error(body)
+    if !syntax_error.is_empty() { return .Err(WIRE_INVALID) }
+    wire_rewrite(body, target) catch { _ => .Err(WIRE_INVALID) }
 }
 
-priv fn ocm_wire_rewrite(body: str, target: OcTarget) -> Result<str,str> fails { std.json.Bad, std.Malformed, OpenAiChatEncodeError } {
+priv fn wire_rewrite(body: str, target: providers.opencodego.Target) -> Result<str,str> fails { std.json.Bad, std.Malformed, providers.opencompat.ChatEncodeError } {
     let fields = std.json.Cursor.new(body)
-    if openai_chat_check_fragment(body)? != .Object || !oc_assistant_unique(fields)? { return .Err(OCM_WIRE_INVALID) }
+    if providers.opencompat.chat_check_fragment(body)? != .Object || !providers.opencodego.assistant_unique(fields)? { return .Err(WIRE_INVALID) }
 
     let messages = std.text.from_utf8_slice(fields.field("messages")?.raw()?)?
-    let input = ocr_input_decode(messages,true)?
-    let history = ocm_history(input?)?
+    let input = providers.opencodego.responses.input_decode(messages,true)?
+    let history = messages_history(input?)?
     let conversation = std.json.Cursor.new(history)
 
     let requested = ""
@@ -26,13 +26,13 @@ priv fn ocm_wire_rewrite(body: str, target: OcTarget) -> Result<str,str> fails {
         let value = field.value
         match field.key_str()? {
             "max_tokens" => requested = std.text.from_utf8_slice(value.raw()?)?,
-            "tools" => tools = ocm_tools(std.text.from_utf8_slice(value.raw()?)?)?,
+            "tools" => tools = messages_tools(std.text.from_utf8_slice(value.raw()?)?)?,
             "tool_choice" => choice_raw = std.text.from_utf8_slice(value.raw()?)?,
             "parallel_tool_calls" => parallel = value.as_bool()?,
             "reasoning_effort" => {
                 if value.kind()? != .Null {
                     let raw_effort = value.as_str()?
-                    let explicit = std.text.lower(if target.delegated { tool_args_go_trim(raw_effort) } else { raw_effort.trim() })
+                    let explicit = std.text.lower(if target.delegated { llm.engine.tool_args_go_trim(raw_effort) } else { raw_effort.trim() })
                     if !explicit.is_empty() { effort = explicit }
                 }
             },
@@ -40,32 +40,32 @@ priv fn ocm_wire_rewrite(body: str, target: OcTarget) -> Result<str,str> fails {
         }
     }
 
-    let maximum = ocm_max(target.clone(), requested)?
-    let choice = ocm_choice(choice_raw, parallel)?
+    let maximum = max(target.clone(), requested)?
+    let choice = messages_choice(choice_raw, parallel)?
     let out = "{\"model\":"
     out.push(std.json.encode(target.model))
-    openai_chat_push_member(mut out, "max_tokens", maximum)
-    openai_chat_push_member(mut out, "stream", "true")
+    providers.opencompat.chat_push_member(mut out, "max_tokens", maximum)
+    providers.opencompat.chat_push_member(mut out, "stream", "true")
     // Copy only the members owned by each translator; input fields cannot
     // shadow the generated envelope or introduce duplicate output keys.
-    openai_chat_push_member(mut out, "messages", std.text.from_utf8_slice(conversation.field("messages")?.raw()?)?)
+    providers.opencompat.chat_push_member(mut out, "messages", std.text.from_utf8_slice(conversation.field("messages")?.raw()?)?)
     if (conversation.get_field("system")?) is .Some(system) {
-        openai_chat_push_member(mut out, "system", std.text.from_utf8_slice(system.raw()?)?)
+        providers.opencompat.chat_push_member(mut out, "system", std.text.from_utf8_slice(system.raw()?)?)
     }
 
-    let options = ocm_thinking(target, effort, maximum)?
+    let options = messages_thinking(target, effort, maximum)?
     let config = std.json.Cursor.new(options)
     let thinking = config.get_field("thinking")?
     let tool_array = std.json.Cursor.new(tools)
     if !tools.is_empty() && tool_array.next_elem()?.is_some() {
-        openai_chat_push_member(mut out, "tools", tools)
-        if thinking.is_none() { openai_chat_push_member(mut out, "tool_choice", choice) }
+        providers.opencompat.chat_push_member(mut out, "tools", tools)
+        if thinking.is_none() { providers.opencompat.chat_push_member(mut out, "tool_choice", choice) }
     }
     if thinking is .Some(value) {
-        openai_chat_push_member(mut out, "thinking", std.text.from_utf8_slice(value.raw()?)?)
+        providers.opencompat.chat_push_member(mut out, "thinking", std.text.from_utf8_slice(value.raw()?)?)
     }
     if (config.get_field("output_config")?) is .Some(value) {
-        openai_chat_push_member(mut out, "output_config", std.text.from_utf8_slice(value.raw()?)?)
+        providers.opencompat.chat_push_member(mut out, "output_config", std.text.from_utf8_slice(value.raw()?)?)
     }
     out.push("}")
     .Ok(out)
@@ -73,10 +73,10 @@ priv fn ocm_wire_rewrite(body: str, target: OcTarget) -> Result<str,str> fails {
 
 test "OpenCode Go Messages wire emits only translated envelope members" {
     let body = r#"{"model":"ignored","messages":[{"role":"system","content":"guide"},{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"parallel_tool_calls":true,"reasoning_effort":"low","max_tokens":50000,"stream":false,"thinking":null,"extra":0}"#
-    let target = OcTarget { model: "qwen4-max", effort: "high", limit: 40000 }
-    let wire = ocm_wire(body, target).value()?
+    let target = providers.opencodego.Target { model: "qwen4-max", effort: "high", limit: 40000 }
+    let wire = messages_wire(body, target).value()?
     let out = std.json.Cursor.new(wire)
-    assert openai_chat_check_fragment(wire)? == .Object && oc_assistant_unique(out)?
+    assert providers.opencompat.chat_check_fragment(wire)? == .Object && providers.opencodego.assistant_unique(out)?
     assert out.field("model")?.as_str()? == "qwen4-max" && out.field("stream")?.as_bool()?
     assert std.text.from_utf8_slice(out.field("max_tokens")?.raw()?)? == "40000"
     assert out.field("system")?.index(0)?.field("text")?.as_str()? == "guide"
@@ -86,24 +86,24 @@ test "OpenCode Go Messages wire emits only translated envelope members" {
     assert !out.field("tool_choice")?.field("disable_parallel_tool_use")?.as_bool()?
     assert out.get_field("thinking")?.is_none() && out.get_field("extra")?.is_none()
 
-    let haiku = OcTarget { model: "claude-haiku-5-5", limit: 128000 }
-    let adaptive = ocm_wire(body, haiku).value()?
+    let haiku = providers.opencodego.Target { model: "claude-haiku-5-5", limit: 128000 }
+    let adaptive = messages_wire(body, haiku).value()?
     let adapted = std.json.Cursor.new(adaptive)
     assert adapted.field("thinking")?.field("type")?.as_str()? == "adaptive"
     assert adapted.get_field("tool_choice")?.is_none() && adapted.get_field("tools")?.is_some()
 }
 
 test "OpenCode Go Messages wire omits empty tools and rejects invalid envelopes" {
-    let target = OcTarget { model: "qwen4-max", effort: "high", limit: 64000 }
+    let target = providers.opencodego.Target { model: "qwen4-max", effort: "high", limit: 64000 }
     let history = "\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]"
-    let wire = ocm_wire("{$history,\"tools\":[],\"tool_choice\":\"required\",\"reasoning_effort\":\" \"}", target).value()?
+    let wire = messages_wire("{$history,\"tools\":[],\"tool_choice\":\"required\",\"reasoning_effort\":\" \"}", target).value()?
     let out = std.json.Cursor.new(wire)
     assert out.get_field("tools")?.is_none() && out.get_field("tool_choice")?.is_none()
     assert out.field("output_config")?.field("effort")?.as_str()? == "high"
-    assert ocm_wire("{}", target).is_err()
+    assert messages_wire("{}", target).is_err()
     for invalid in ["\"extension\":{\"x\":1,\"\\u0078\":2}", "\"extension\":{\"n\":01}",
                     "\"tools\":null", "\"tool_choice\":null", "\"max_tokens\":0", "\"parallel_tool_calls\":0"] {
-        assert ocm_wire("{$history,$invalid}", target).is_err()
+        assert messages_wire("{$history,$invalid}", target).is_err()
     }
-    assert ocm_wire("{$history} {}", target).is_err()
+    assert messages_wire("{$history} {}", target).is_err()
 }

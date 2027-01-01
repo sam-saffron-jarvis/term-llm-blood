@@ -1,16 +1,16 @@
-namespace harness
+namespace app.serve.jobs.runner
 
-extern service NamedJobToolsNative {
+extern service ToolsNative {
     fn scope(op: u64, payload: [u8], mut out: [u8]) -> u64 = "term_named_job_tools";
 }
 
-priv struct NamedJobTools { active: bool = false }
-priv struct NamedJobToolPlan { name: str, arguments: str }
+priv struct Tools { active: bool = false }
+priv struct ToolPlan { name: str, arguments: str }
 
-priv fn named_job_tools_native(op: u64, payload: str) -> Result<str,str> needs { NamedJobToolsNative } {
+priv fn tools_native(op: u64, payload: str) -> Result<str,str> needs { ToolsNative } {
     let cap: u64 = if op == 3 { 48 * 1024 + 1 } else { 16 * 1024 + 1 }
     let out = std.bytes.Bytes.zeroed(cap)
-    let n = NamedJobToolsNative.scope(op,std.bytes.of_str(payload),mut out.slice_mut(0,cap))
+    let n = ToolsNative.scope(op,std.bytes.of_str(payload),mut out.slice_mut(0,cap))
     if n == 0 || n > cap { return .Err("invalid or oversized job read request or result") }
     let text = out.to_str_range(1,n) catch { std.Malformed { .. } => return .Err("invalid job read result") }
     let status = out.view_of()[0]
@@ -22,66 +22,66 @@ priv fn named_job_tools_native(op: u64, payload: str) -> Result<str,str> needs {
 // Only call after the current job's explicit read_dir:[cwd] and tools:read_file
 // have passed definition and effective installed-profile checks. The native
 // scope is verified against the worker's actual cwd, not model arguments.
-priv fn named_job_tools_open(cwd: str, config: str) -> Result<NamedJobTools,str> needs { NamedJobToolsNative } {
-    let _ = named_job_tools_native(0,"{\"cwd\":${std.json.encode(cwd)},\"config\":${std.json.encode(config)}}")?
-    .Ok(NamedJobTools { active: true })
+priv fn tools_open(cwd: str, config: str) -> Result<Tools,str> needs { ToolsNative } {
+    let _ = tools_native(0,"{\"cwd\":${std.json.encode(cwd)},\"config\":${std.json.encode(config)}}")?
+    .Ok(Tools { active: true })
 }
 
-priv fn named_job_tools_close(scope: NamedJobTools) needs { NamedJobToolsNative } {
-    if scope.active { let _ = named_job_tools_native(1,"") }
+priv fn tools_close(scope: Tools) needs { ToolsNative } {
+    if scope.active { let _ = tools_native(1,"") }
 }
 
-priv fn named_job_tools_definitions(scope: NamedJobTools) -> Result<str,str> needs { McpNative } {
+priv fn tools_definitions(scope: Tools) -> Result<str,str> needs { mcp.Native } {
     if !scope.active { return .Err("job read scope is not open") }
-    let definition = workspace_reader_definition("read_file")?
+    let definition = tools.workspace.reader_definition("read_file")?
     .Ok("[$definition]")
 }
 
 // Planning canonicalizes the arguments without opening a target. No model
 // supplied name other than read_file has either validation or execution.
-priv fn named_job_tools_plan(scope: NamedJobTools, call: CodeCall) -> Result<NamedJobToolPlan,str> needs { NamedJobToolsNative } {
+priv fn tools_plan(scope: Tools, call: codemode.Call) -> Result<ToolPlan,str> needs { ToolsNative } {
     if !scope.active || call.name != "read_file" { return .Err("tool is not enabled for this job") }
-    let args = named_job_tools_native(2,call.arguments)?
-    .Ok(NamedJobToolPlan { name: "read_file", arguments: move args })
+    let args = tools_native(2,call.arguments)?
+    .Ok(ToolPlan { name: "read_file", arguments: move args })
 }
 
-priv fn named_job_tools_error(reason: str) -> WebAgentToolResult {
-    WebAgentToolResult { text: "Tool error: $reason", error: true }
+priv fn tools_error(reason: str) -> app.serve.webagents.ToolResult {
+    app.serve.webagents.ToolResult { text: "Tool error: $reason", error: true }
 }
 
-priv fn named_job_tools_execute(scope: NamedJobTools, plan: NamedJobToolPlan, deadline_ns: u64) -> WebAgentToolResult
-needs { NamedJobToolsNative, McpNative, std.sys.Clock } {
-    if !scope.active || plan.name != "read_file" { return named_job_tools_error("tool is not enabled for this job") }
+priv fn tools_execute(scope: Tools, plan: ToolPlan, deadline_ns: u64) -> app.serve.webagents.ToolResult
+needs { ToolsNative, mcp.Native, std.sys.Clock } {
+    if !scope.active || plan.name != "read_file" { return tools_error("tool is not enabled for this job") }
     let now = std.sys.Clock.now() / 1000000
     let deadline = std.num.min(now + 3000,deadline_ns / 1000000)
-    if deadline <= now || McpNative.code_bridge_tool_scope(1,deadline) != 0 {
-        return named_job_tools_error("job read deadline unavailable or exceeded")
+    if deadline <= now || mcp.Native.code_bridge_tool_scope(1,deadline) != 0 {
+        return tools_error("job read deadline unavailable or exceeded")
     }
-    defer { let _ = McpNative.code_bridge_tool_scope(0,0) }
-    if McpNative.code_bridge_tool_scope(2,0) != 0 { return named_job_tools_error("job read interrupted") }
-    match named_job_tools_native(3,plan.arguments) {
-        .Ok(value) => WebAgentToolResult { text: move value, error: false },
-        .Err(reason) => named_job_tools_error(reason),
+    defer { let _ = mcp.Native.code_bridge_tool_scope(0,0) }
+    if mcp.Native.code_bridge_tool_scope(2,0) != 0 { return tools_error("job read interrupted") }
+    match tools_native(3,plan.arguments) {
+        .Ok(value) => app.serve.webagents.ToolResult { text: move value, error: false },
+        .Err(reason) => tools_error(reason),
     }
 }
 
 test "B7a job readers do not use an absent or unrelated capability" {
-    provide { NamedJobToolsNative, McpNative, std.sys.Clock.Fixed } {
-        let closed = NamedJobTools {}
-        let active = NamedJobTools { active: true }
-        assert named_job_tools_definitions(closed).is_err()
-        let defs = named_job_tools_definitions(active).value()?
+    provide { ToolsNative, mcp.Native, std.sys.Clock.Fixed } {
+        let closed = Tools {}
+        let active = Tools { active: true }
+        assert tools_definitions(closed).is_err()
+        let defs = tools_definitions(active).value()?
         let list = std.json.Cursor.new(defs)
         assert list.index(0)?.field("function")?.field("name")?.as_str()? == "read_file"
         assert list.next_elem()?.is_some() && list.next_elem()?.is_none()
         for name in ["shell","glob","grep","write_file","manage_workspace","spawn_agent"] {
-            let call = CodeCall { id: "synthetic", name: name.clone(), arguments: r#"{"path":"sample.txt"}"# }
-            assert named_job_tools_plan(active,call).is_err()
-            let outcome = named_job_tools_execute(active,NamedJobToolPlan { name: name.clone(), arguments: call.arguments.clone() },1)
+            let call = codemode.Call { id: "synthetic", name: name.clone(), arguments: r#"{"path":"sample.txt"}"# }
+            assert tools_plan(active,call).is_err()
+            let outcome = tools_execute(active,ToolPlan { name: name.clone(), arguments: call.arguments.clone() },1)
             assert outcome.error && outcome.text.contains("not enabled")
         }
-        let read = CodeCall { id: "synthetic", name: "read_file", arguments: r#"{"path":"sample.txt"}"# }
-        assert named_job_tools_plan(closed,read).is_err()
-        assert named_job_tools_plan(active,read).is_err()
+        let read = codemode.Call { id: "synthetic", name: "read_file", arguments: r#"{"path":"sample.txt"}"# }
+        assert tools_plan(closed,read).is_err()
+        assert tools_plan(active,read).is_err()
     }
 }

@@ -1,48 +1,48 @@
-namespace harness
+namespace usage
 
-pub struct UsageModel {
+pub struct Model {
     pub model: str,
-    pub count: UsageCount,
+    pub count: Count,
 }
 
-pub struct UsageDay {
+pub struct Day {
     pub date: str,
-    pub count: UsageCount,
+    pub count: Count,
     pub models_used: Vec<str>,
-    pub breakdown: Vec<UsageModel>,
+    pub breakdown: Vec<Model>,
 }
 
-pub struct UsageReport {
-    pub daily: Vec<UsageDay>,
-    pub totals: UsageCount,
+pub struct Report {
+    pub daily: Vec<Day>,
+    pub totals: Count,
     pub models_used: Vec<str>,
     pub missing_cost: bool,
 }
 
-priv const USAGE_MAX_TOKENS: i64 = 9223372036854775807
+priv const MAX_TOKENS: i64 = 9223372036854775807
 
-priv fn usage_add_tokens(a: i64, b: i64) -> Result<i64,str> {
-    if a < 0 || b < 0 || b > USAGE_MAX_TOKENS - a {
+priv fn add_tokens(a: i64, b: i64) -> Result<i64,str> {
+    if a < 0 || b < 0 || b > MAX_TOKENS - a {
         return .Err("usage token totals exceed the supported range")
     }
     .Ok(a + b)
 }
 
-priv fn usage_accrue(a: UsageCount, b: UsageCount) -> Result<UsageCount,str> {
-    let input = usage_add_tokens(a.input, b.input)?
-    let output = usage_add_tokens(a.output, b.output)?
-    let cache_write = usage_add_tokens(a.cache_write, b.cache_write)?
-    let cache_read = usage_add_tokens(a.cache_read, b.cache_read)?
+priv fn accrue(a: Count, b: Count) -> Result<Count,str> {
+    let input = add_tokens(a.input, b.input)?
+    let output = add_tokens(a.output, b.output)?
+    let cache_write = add_tokens(a.cache_write, b.cache_write)?
+    let cache_read = add_tokens(a.cache_read, b.cache_read)?
     // The renderer and model ordering also use composite token counts.
-    let primary = usage_add_tokens(input, output)?
-    let prompt = usage_add_tokens(primary, cache_write)?
-    let _ = usage_add_tokens(prompt, cache_read)?
+    let primary = add_tokens(input, output)?
+    let prompt = add_tokens(primary, cache_write)?
+    let _ = add_tokens(prompt, cache_read)?
     let cost = a.cost + (if b.cost > 0.0 { b.cost } else { 0.0 })
     if !std.f64.is_finite(cost) { return .Err("usage cost totals exceed the supported range") }
-    .Ok(UsageCount { input, output, cache_write, cache_read, cost })
+    .Ok(Count { input, output, cache_write, cache_read, cost })
 }
 
-priv struct UsageOrder {
+priv struct Order {
     date: str,
     seconds: i64,
     nanos: i64,
@@ -50,15 +50,15 @@ priv struct UsageOrder {
     index: u64,
 }
 
-pub fn usage_report(rows: Vec<UsageRow>, range: UsageRange, include_external: bool) -> Result<UsageReport,str> {
-    let ordered: Vec<UsageOrder> = []
+pub fn usage_report(rows: Vec<Row>, range: Range, include_external: bool) -> Result<Report,str> {
+    let ordered: Vec<Order> = []
     for index in 0..rows.len() {
         let row = rows[index]
         let stamp = row.stamp
         if (!include_external && row.external) ||
-            usage_instant_before(stamp.instant, range.since) ||
-            usage_instant_before(range.until, stamp.instant) { continue }
-        ordered.push(UsageOrder { date: stamp.day.clone(), seconds: stamp.instant.seconds,
+            instant_before(stamp.instant, range.since) ||
+            instant_before(range.until, stamp.instant) { continue }
+        ordered.push(Order { date: stamp.day.clone(), seconds: stamp.instant.seconds,
             nanos: stamp.instant.nanos, model: row.model.clone(), index })
     }
     // Group by the recorded date, then use actual instants for encounter order.
@@ -69,15 +69,15 @@ pub fn usage_report(rows: Vec<UsageRow>, range: UsageRange, include_external: bo
         .then(std.text.cmp(a.model, b.model))
         .then(std.Ord.cmp(a.index, b.index)) }
 
-    let daily: Vec<UsageDay> = []
-    let totals = UsageCount {}
+    let daily: Vec<Day> = []
+    let totals = Count {}
     let models_used: Vec<str> = []
     let seen_total: Set<str> = Set.new()
     let missing_cost = false
     let at: u64 = 0
     while at < ordered.len() {
         let date = ordered[at].date.clone()
-        let day = UsageDay { date: date.clone(), count: UsageCount {}, models_used: [], breakdown: [] }
+        let day = Day { date: date.clone(), count: Count {}, models_used: [], breakdown: [] }
         let seen: Set<str> = Set.new()
         let slots: Map<str,u64> = Map.new()
         while at < ordered.len() && ordered[at].date == date {
@@ -85,7 +85,7 @@ pub fn usage_report(rows: Vec<UsageRow>, range: UsageRange, include_external: bo
             at += 1
 
             // Do not deduplicate; each retained row contributes its recorded usage.
-            day.count = usage_accrue(day.count, row.count)?
+            day.count = accrue(day.count, row.count)?
             if row.count.cost <= 0.0 { missing_cost = true }
             if !row.model.is_empty() {
                 if seen.insert(row.model.clone()) { day.models_used.push(row.model.clone()) }
@@ -94,19 +94,19 @@ pub fn usage_report(rows: Vec<UsageRow>, range: UsageRange, include_external: bo
 
             let model = if row.model.is_empty() { "unknown" } else { row.model.clone() }
             if slots.lookup(model) is .Some(index) {
-                let count = usage_accrue(day.breakdown[index].count, row.count)?
+                let count = accrue(day.breakdown[index].count, row.count)?
                 day.breakdown[index].count = count
             } else {
                 slots.insert(model.clone(), day.breakdown.len())
-                let count = usage_accrue(UsageCount {}, row.count)?
-                day.breakdown.push(UsageModel { model, count })
+                let count = accrue(Count {}, row.count)?
+                day.breakdown.push(Model { model, count })
             }
         }
         day.breakdown.sort_by { a, b => std.Ord.cmp(b.count.input + b.count.output, a.count.input + a.count.output)
             .then(std.text.cmp(a.model, b.model)) }
-        totals = usage_accrue(totals, day.count)?
+        totals = accrue(totals, day.count)?
         daily.push(move day)
     }
     models_used.sort_by { a, b => std.text.cmp(a, b) }
-    .Ok(UsageReport { daily, totals, models_used, missing_cost })
+    .Ok(Report { daily, totals, models_used, missing_cost })
 }

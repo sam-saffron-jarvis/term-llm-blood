@@ -13,12 +13,14 @@ build: fetch
 fetch:
 	@cd src && { "$(BLOOD)" pkg fetch --frozen >/dev/null 2>&1 || "$(BLOOD)" pkg fetch; }
 
-# make test ARGS="tests/proxy"; see scripts/test.py --help.
-test:
+# Native Blood tests, then the CLI tests. ARGS narrows the run to matching CLI
+# tests: make test ARGS="tests/proxy". See scripts/test.py --help.
+test: build
+	$(if $(strip $(ARGS)),,./scripts/build.sh test)
 	python3 -B scripts/test.py $(ARGS)
 
 layout:
 	python3 -B scripts/check_layout.py
 
-verify:
+verify: build
 	./scripts/verify.sh

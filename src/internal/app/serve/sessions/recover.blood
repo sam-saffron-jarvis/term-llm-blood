@@ -1,6 +1,6 @@
-namespace harness
+namespace app.serve.sessions
 
-priv fn ws_state_sid(path: str, suffix: str = "/state") -> str {
+priv fn state_sid(path: str, suffix: str = "/state") -> str {
     if !path.starts_with("/v1/sessions/") { return "" }
     let rest = path[13..]
     let cut = rest.find("/") ?? return ""
@@ -8,12 +8,12 @@ priv fn ws_state_sid(path: str, suffix: str = "/state") -> str {
     rest[0..cut].clone()
 }
 
-priv fn ws_recovery_route(path: str) -> bool {
+pub fn recovery_route(path: str) -> bool {
     // Include unknown response suffixes so they always produce the same 404.
-    path.starts_with("/v1/responses/") || !ws_state_sid(path).is_empty() || !ws_state_sid(path,"/approval").is_empty()
+    path.starts_with("/v1/responses/") || !state_sid(path).is_empty() || !state_sid(path,"/approval").is_empty()
 }
 
-priv fn ws_after(query: str) -> Option<u64> {
+priv fn web_after(query: str) -> Option<u64> {
     let found = false
     let after: u64 = 0
     for pair in query.split("&") {
@@ -21,8 +21,8 @@ priv fn ws_after(query: str) -> Option<u64> {
         if pair.contains(";") { return .None }
         let cut = pair.find("=") ?? pair.len()
         let raw = if cut == pair.len() { "" } else { pair[cut + 1..].clone() }
-        let .Ok(key) = mcp_manage_url_unescape(pair[0..cut].clone(), false) else { return .None }
-        let .Ok(value) = mcp_manage_url_unescape(raw, false) else { return .None }
+        let .Ok(key) = mcp.manage_url_unescape(pair[0..cut].clone(), false) else { return .None }
+        let .Ok(value) = mcp.manage_url_unescape(raw, false) else { return .None }
         if key != "after" { continue }
         if found || value.is_empty() { return .None }
         found = true
@@ -37,7 +37,7 @@ priv fn ws_after(query: str) -> Option<u64> {
     .Some(after)
 }
 
-priv fn ws_empty_cancel(body: str) -> bool {
+priv fn empty_cancel(body: str) -> bool {
     let braces: u64 = 0
     for i in 0..body.len() {
         match body.byte(i) {
@@ -50,29 +50,29 @@ priv fn ws_empty_cancel(body: str) -> bool {
     braces != 1
 }
 
-priv fn ws_recover_reply(handle: u64, status: u64, allow: str, body: str) needs { ImageNative } {
-    let _ = ImageNative.web_run_reply(handle, status, std.bytes.of_str(allow), std.bytes.of_str(body))
+pub fn recover_reply(handle: u64, status: u64, allow: str, body: str) needs { image.Native } {
+    let _ = image.Native.web_run_reply(handle, status, std.bytes.of_str(allow), std.bytes.of_str(body))
 }
 
-priv fn ws_recover_missing(handle: u64) needs { ImageNative } {
-    ws_recover_reply(handle, 404, "", r#"{"error":{"type":"invalid_request_error","message":"Not found"}}"#)
+pub fn recover_missing(handle: u64) needs { image.Native } {
+    recover_reply(handle, 404, "", r#"{"error":{"type":"invalid_request_error","message":"Not found"}}"#)
 }
 
-priv fn ws_recover_method(handle: u64, allow: str) needs { ImageNative } {
-    ws_recover_reply(handle, 405, allow, r#"{"error":{"type":"invalid_request_error","message":"Method not allowed"}}"#)
+pub fn recover_method(handle: u64, allow: str) needs { image.Native } {
+    recover_reply(handle, 405, allow, r#"{"error":{"type":"invalid_request_error","message":"Method not allowed"}}"#)
 }
 
-priv fn ws_recover_overload(handle: u64) needs { ImageNative } {
-    ws_recover_reply(handle, 503, "", r#"{"error":{"type":"server_error","message":"Response stream unavailable"}}"#)
+priv fn recover_overload(handle: u64) needs { image.Native } {
+    recover_reply(handle, 503, "", r#"{"error":{"type":"server_error","message":"Response stream unavailable"}}"#)
 }
 
-priv fn ws_snapshot(run: WsRun) -> str {
+pub fn snapshot(run: Run) -> str {
     let rid = std.json.encode(run.slot.response)
     let started = run.slot.at
     let created = started / 1000
     let latest = run.latest
     let floor = run.floor
-    let messages = if !run.tools.is_empty() { web_agent_checkpoint_messages(run) } else if run.text.is_empty() { "[]" } else {
+    let messages = if !run.tools.is_empty() { app.serve.webagents.checkpoint_messages(run) } else if run.text.is_empty() { "[]" } else {
         let item = std.json.encode("msg_${run.slot.response}")
         let content = std.json.encode(run.text)
         let status = std.json.encode(run.status)
@@ -80,90 +80,90 @@ priv fn ws_snapshot(run: WsRun) -> str {
     }
     let body = "{\"id\":$rid,\"object\":\"response\",\"session_id\":${std.json.encode(run.slot.id)},\"provider\":${std.json.encode(run.provider)},\"model\":${std.json.encode(run.model)}"
     body.push(",\"created\":$created,\"started_at\":$started,\"previous_response_id\":${std.json.encode(run.previous)},\"client_message_id\":${std.json.encode(run.slot.client)}")
-    body.push(",\"status\":${std.json.encode(run.status)},\"last_sequence_number\":$latest,\"run_epoch\":1,\"recovery\":{\"sequence_number\":$latest,\"min_replay_after\":$floor,\"messages\":$messages${web_agent_interactions(run,true)}}}")
+    body.push(",\"status\":${std.json.encode(run.status)},\"last_sequence_number\":$latest,\"run_epoch\":1,\"recovery\":{\"sequence_number\":$latest,\"min_replay_after\":$floor,\"messages\":$messages${app.serve.webagents.interactions(run,true)}}}")
     body
 }
 
-priv fn ws_sse(handle: u64, op: u64, text: str) -> bool needs { ImageNative } {
-    ImageNative.web_run_sse(handle, op, std.bytes.of_str(text)) == 1
+priv fn sse(handle: u64, op: u64, text: str) -> bool needs { image.Native } {
+    image.Native.web_run_sse(handle, op, std.bytes.of_str(text)) == 1
 }
 
-priv fn ws_close_stream(handle: u64) needs { ImageNative } {
-    let _ = ws_sse(handle, 2, "")
+priv fn close_stream(handle: u64) needs { image.Native } {
+    let _ = sse(handle, 2, "")
 }
 
-priv fn ws_done_stream(handle: u64) needs { ImageNative } {
-    let _ = ws_sse(handle, 1, "data: [DONE]\n\n")
-    ws_close_stream(handle)
+priv fn done_stream(handle: u64) needs { image.Native } {
+    let _ = sse(handle, 1, "data: [DONE]\n\n")
+    close_stream(handle)
 }
 
-priv fn ws_reap_listeners(mut run: WsRun) needs { ImageNative } {
+priv fn reap_listeners(mut run: Run) needs { image.Native } {
     let i: u64 = 0
     while i < run.listeners.len() {
         // An empty write probes the ticket without emitting an SSE chunk.
-        if ws_sse(run.listeners[i].handle, 1, "") { i += 1 } else {
+        if sse(run.listeners[i].handle, 1, "") { i += 1 } else {
             let _ = run.listeners.swap_remove(i) catch { _ => break }
         }
     }
 }
 
-priv fn ws_publish(mut run: WsRun, frame: str) needs { ImageNative } {
-    ws_append(mut run, frame)
+pub fn publish(mut run: Run, frame: str) needs { image.Native } {
+    append(mut run, frame)
     let i: u64 = 0
     while i < run.listeners.len() {
         let handle = run.listeners[i].handle
-        if run.latest <= run.listeners[i].after || ws_sse(handle, 1, frame) {
+        if run.latest <= run.listeners[i].after || sse(handle, 1, frame) {
             i += 1
         } else {
-            ws_close_stream(handle)
+            close_stream(handle)
             let _ = run.listeners.swap_remove(i) catch { _ => break }
         }
     }
 }
 
-priv fn ws_finish_listeners(mut run: WsRun) needs { ImageNative } {
-    for listener in run.listeners { ws_done_stream(listener.handle) }
+priv fn finish_listeners(mut run: Run) needs { image.Native } {
+    for listener in run.listeners { done_stream(listener.handle) }
     run.listeners = Vec.new()
 }
 
-priv fn ws_recover_events(handle: u64, query: str, mut run: WsRun) needs { ImageNative } {
-    let .Some(after) = ws_after(query) else {
-        ws_recover_reply(handle, 400, "", r#"{"error":{"type":"invalid_request_error","message":"Invalid replay cursor"}}"#)
+priv fn recover_events(handle: u64, query: str, mut run: Run) needs { image.Native } {
+    let .Some(after) = web_after(query) else {
+        recover_reply(handle, 400, "", r#"{"error":{"type":"invalid_request_error","message":"Invalid replay cursor"}}"#)
         return
     }
     if after < run.floor {
         let floor = run.floor
-        ws_recover_reply(handle, 409, "", "{\"error\":{\"type\":\"conflict_error\",\"message\":\"Replay unavailable; fetch response state\"},\"snapshot_required\":true,\"min_replay_after\":$floor}")
+        recover_reply(handle, 409, "", "{\"error\":{\"type\":\"conflict_error\",\"message\":\"Replay unavailable; fetch response state\"},\"snapshot_required\":true,\"min_replay_after\":$floor}")
         return
     }
     let active = run.status == "in_progress"
     if active {
-        ws_reap_listeners(mut run)
-        if run.listeners.len() >= 4 { ws_recover_overload(handle); return }
+        reap_listeners(mut run)
+        if run.listeners.len() >= 4 { recover_overload(handle); return }
     }
     let through = after
     for frame in run.frames { if frame.seq > through { through = frame.seq } }
     let number = run.slot.number
     let headers = "{\"id\":${std.json.encode(run.slot.id)},\"response\":${std.json.encode(run.slot.response)},\"number\":$number,\"replay_through\":$through,\"status\":${std.json.encode(run.status)}}"
-    if !ws_sse(handle, 0, headers) { ws_recover_overload(handle); return }
+    if !sse(handle, 0, headers) { recover_overload(handle); return }
     // The native writes never pump the event loop. Replay and attach are
     // atomic with respect to the upstream owner's next publication.
     for frame in run.frames {
-        if frame.seq > after && !ws_sse(handle, 1, frame.wire) {
-            ws_close_stream(handle)
+        if frame.seq > after && !sse(handle, 1, frame.wire) {
+            close_stream(handle)
             return
         }
     }
     if active {
-        run.listeners.push(WsListener { handle, after })
+        run.listeners.push(Listener { handle, after })
     } else {
-        ws_done_stream(handle)
+        done_stream(handle)
     }
 }
 
-priv fn ws_recover_cancel(handle: u64, body: str, mut run: WsRun) needs { ImageNative } {
-    if !ws_empty_cancel(body) {
-        ws_recover_reply(handle, 400, "", r#"{"error":{"type":"invalid_request_error","message":"Expected an empty cancellation body"}}"#)
+priv fn recover_cancel(handle: u64, body: str, mut run: Run) needs { image.Native } {
+    if !empty_cancel(body) {
+        recover_reply(handle, 400, "", r#"{"error":{"type":"invalid_request_error","message":"Expected an empty cancellation body"}}"#)
         return
     }
     let terminal = run.status != "in_progress"
@@ -171,103 +171,103 @@ priv fn ws_recover_cancel(handle: u64, body: str, mut run: WsRun) needs { ImageN
     let status = if terminal { std.json.encode(run.status) } else { "\"cancelling\"" }
     let replayed = if terminal { "true" } else { "false" }
     let id = std.json.encode(run.slot.response)
-    ws_recover_reply(handle, 200, "", "{\"id\":$id,\"object\":\"response.cancel\",\"status\":$status,\"replayed\":$replayed}")
+    recover_reply(handle, 200, "", "{\"id\":$id,\"object\":\"response.cancel\",\"status\":$status,\"replayed\":$replayed}")
 }
 
-priv fn ws_recover_run(req: WebRequest, handle: u64, suffix: str, mut run: WsRun) needs { ImageNative } {
-    if !req.sid.is_empty() && req.sid != run.slot.id { ws_recover_missing(handle); return }
+priv fn recover_run(req: app.serve.Request, handle: u64, suffix: str, mut run: Run) needs { image.Native } {
+    if !req.sid.is_empty() && req.sid != run.slot.id { recover_missing(handle); return }
     let allow = if suffix == "/cancel" { "POST" } else { "GET" }
-    if req.method != allow { ws_recover_method(handle, allow); return }
+    if req.method != allow { recover_method(handle, allow); return }
     match suffix {
-        "/cancel" => ws_recover_cancel(handle, req.body, mut run),
-        "/events" => ws_recover_events(handle, req.query, mut run),
-        _ => ws_recover_reply(handle, 200, "", ws_snapshot(run)),
+        "/cancel" => recover_cancel(handle, req.body, mut run),
+        "/events" => recover_events(handle, req.query, mut run),
+        _ => recover_reply(handle, 200, "", snapshot(run)),
     }
 }
 
-priv fn ws_recover(req: WebRequest, handle: u64, mut runs: WsRuns) needs { ImageNative, std.sys.Clock } {
+pub fn recover(req: app.serve.Request, handle: u64, mut runs: Runs) needs { image.Native, std.sys.Clock } {
     if handle == 0 { return }
-    ws_prune(mut runs, std.sys.Clock.now())
+    prune(mut runs, std.sys.Clock.now())
     // During inference, the transport also queues the client's exact startup
     // GETs. Use the same read handlers and provider identity as idle dispatch.
     if req.method == "GET" {
         if runs.active is .Some(run) {
-            if !run.agent.is_empty() && !ws_recovery_route(req.path) {
-                if req.path == "/v1/capabilities" { ws_recover_reply(handle,200,"",web_upload_capabilities()); return }
+            if !run.agent.is_empty() && !recovery_route(req.path) {
+                if req.path == "/v1/capabilities" { recover_reply(handle,200,"",app.serve.uploads.capabilities()); return }
                 let data = if req.path == "/v1/health" { r#"{"status":"ok"}"# } else if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" {
-                    ws_query(req,runs.active)
-                } else { web_agent_read(req.path,run.provider,run.model,run.agent,true) }
-                if data.is_empty() { ws_recover_missing(handle) } else { ws_recover_reply(handle,200,"",data) }
+                    query(req,runs.active)
+                } else { app.serve.agent_read(req.path,run.provider,run.model,run.agent,true) }
+                if data.is_empty() { recover_missing(handle) } else { recover_reply(handle,200,"",data) }
                 return
             }
         }
         if req.path == "/v1/capabilities" || req.path == "/v1/providers" {
             if runs.active is .Some(run) {
-                ws_recover_reply(handle, 200, "", web_agent_read(req.path,run.provider,run.model,run.agent,!run.agent.is_empty()))
-            } else { ws_recover_missing(handle) }
+                recover_reply(handle, 200, "", app.serve.agent_read(req.path,run.provider,run.model,run.agent,!run.agent.is_empty()))
+            } else { recover_missing(handle) }
             return
         }
         if req.path == "/v1/sessions" {
-            let body = ws_query(req,runs.active)
-            if body.is_empty() { ws_recover_missing(handle) } else { ws_recover_reply(handle, 200, "", body) }
+            let body = query(req,runs.active)
+            if body.is_empty() { recover_missing(handle) } else { recover_reply(handle, 200, "", body) }
             return
         }
     }
-    let decision = ws_state_sid(req.path,"/approval")
-    if !decision.is_empty() { web_agent_decide(req,handle,decision,mut runs); return }
-    let sid = ws_state_sid(req.path)
+    let decision = state_sid(req.path,"/approval")
+    if !decision.is_empty() { app.serve.webagents.decide(req,handle,decision,mut runs); return }
+    let sid = state_sid(req.path)
     if !sid.is_empty() {
-        if !req.sid.is_empty() && req.sid != sid { ws_recover_missing(handle); return }
-        if req.method != "GET" { ws_recover_method(handle, "GET"); return }
-        let body = ws_state_for(sid, runs.active)
-        if body.is_empty() { ws_recover_missing(handle) } else { ws_recover_reply(handle, 200, "", body) }
+        if !req.sid.is_empty() && req.sid != sid { recover_missing(handle); return }
+        if req.method != "GET" { recover_method(handle, "GET"); return }
+        let body = state_for(sid, runs.active)
+        if body.is_empty() { recover_missing(handle) } else { recover_reply(handle, 200, "", body) }
         return
     }
-    if !req.path.starts_with("/v1/responses/") { ws_recover_missing(handle); return }
+    if !req.path.starts_with("/v1/responses/") { recover_missing(handle); return }
     let path = req.path[14..]
     let cut = path.find("/") ?? path.len()
     let suffix = path[cut..]
     if cut == 0 || (suffix != "" && suffix != "/events" && suffix != "/cancel") {
-        ws_recover_missing(handle)
+        recover_missing(handle)
         return
     }
     let rid = path[0..cut]
     if runs.active is .Some(active) {
         if active.slot.response == rid {
-            let .Some(run) = std.mem.replace<Option<WsRun>>(mut runs.active, .None) else { ws_recover_missing(handle); return }
-            ws_recover_run(req, handle, suffix, mut run)
+            let .Some(run) = std.mem.replace<Option<Run>>(mut runs.active, .None) else { recover_missing(handle); return }
+            recover_run(req, handle, suffix, mut run)
             runs.active = .Some(move run)
             return
         }
     }
     for i in 0..runs.recent.len() {
         if runs.recent[i].slot.response == rid {
-            ws_recover_run(req, handle, suffix, mut runs.recent[i])
+            recover_run(req, handle, suffix, mut runs.recent[i])
             return
         }
     }
-    ws_recover_missing(handle)
+    recover_missing(handle)
 }
 
 test "web recovery parses exact replay cursors and rejects ambiguity" {
-    assert ws_after("") == .Some(0)
-    assert ws_after("after=0") == .Some(0)
-    assert ws_after("x=ok&%61fter=%31&y=done") == .Some(1)
-    assert ws_after("after=9223372036854775807") == .Some(9223372036854775807)
+    assert web_after("") == .Some(0)
+    assert web_after("after=0") == .Some(0)
+    assert web_after("x=ok&%61fter=%31&y=done") == .Some(1)
+    assert web_after("after=9223372036854775807") == .Some(9223372036854775807)
     for query in ["after", "after=", "after=+1", "after=-0", "after=1.0", "after=%201", "after=%GG", "after=1&%61fter=2", "after=9223372036854775808", "after=18446744073709551616"] {
-        assert ws_after(query).is_none()
+        assert web_after(query).is_none()
     }
 }
 
 test "web recovery recognizes only the state shape and empty cancellation" {
-    assert ws_recovery_route("/v1/responses/resp_1/events")
-    assert !ws_recovery_route("/v1/responses")
-    assert ws_state_sid("/v1/sessions/s1/state") == "s1"
-    assert !ws_recovery_route("/v1/sessions//state")
-    assert !ws_recovery_route("/v1/sessions/s1/state/nested")
-    assert ws_empty_cancel("")
-    assert ws_empty_cancel("\r{\t }\n")
+    assert recovery_route("/v1/responses/resp_1/events")
+    assert !recovery_route("/v1/responses")
+    assert state_sid("/v1/sessions/s1/state") == "s1"
+    assert !recovery_route("/v1/sessions//state")
+    assert !recovery_route("/v1/sessions/s1/state/nested")
+    assert empty_cancel("")
+    assert empty_cancel("\r{\t }\n")
     for body in ["{", "}", "{} {}", "[]", "null", "{\"steering\":[]}", "{ }"] {
-        assert !ws_empty_cancel(body)
+        assert !empty_cancel(body)
     }
 }

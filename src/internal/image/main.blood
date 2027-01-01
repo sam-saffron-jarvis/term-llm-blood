@@ -1,28 +1,28 @@
-namespace harness
+namespace image
 
-priv fn img_env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
 
-priv fn img_terminal() -> ImgTerm needs { std.sys.Env, std.sys.Stdio } {
-    ImgTerm { term: img_env("TERM"), program: img_env("TERM_PROGRAM"), lc_terminal: img_env("LC_TERMINAL"),
-        kitty_id: img_env("KITTY_WINDOW_ID"), tmux: img_env("TMUX"), forced: img_env("TERM_LLM_IMAGE_PROTOCOL"),
-        ci: ui_env_on("CI"), interactive: std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) }
+priv fn terminal() -> Term needs { std.sys.Env, std.sys.Stdio } {
+    Term { term: env("TERM"), program: env("TERM_PROGRAM"), lc_terminal: env("LC_TERMINAL"),
+        kitty_id: env("KITTY_WINDOW_ID"), tmux: env("TMUX"), forced: env("TERM_LLM_IMAGE_PROTOCOL"),
+        ci: ui.env_on("CI"), interactive: std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) }
 }
 
-priv fn img_preview(data: [u8], dimensions: u64, gif: bool, protocol: str, debug: bool)
-needs { ImageNative, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+priv fn preview(data: [u8], dimensions: u64, gif: bool, protocol: str, debug: bool)
+needs { Native, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     if protocol == "none" { return }
-    let size = ui_size()
-    let (cols, rows) = img_fit(dimensions >> 32, dimensions & 4294967295, size.cols.to_u64(), size.rows.to_u64())
+    let size = ui.ui_size()
+    let (cols, rows) = termimage.fit(dimensions >> 32, dimensions & 4294967295, size.cols.to_u64(), size.rows.to_u64())
     let frame = ""
-    if protocol == "iterm" { frame = img_iterm(data, cols, rows) }
-    else if !gif && protocol == "kitty" { frame = img_kitty(data, cols, rows) }
+    if protocol == "iterm" { frame = termimage.iterm(data, cols, rows) }
+    else if !gif && protocol == "kitty" { frame = termimage.kitty(data, cols, rows) }
     else if !gif && (protocol == "ansi" || protocol == "sixel") {
         let factor: u64 = if protocol == "ansi" { 1 } else { 8 }
         let w = cols * factor
         let h = rows * 2 * factor
         let rgb = std.bytes.Bytes.zeroed(w*h*3)
-        if ImageNative.pixels(data, w, h, mut rgb.slice_mut(0, rgb.len())) != 0 {
-            frame = if protocol == "ansi" { img_ansi(rgb.view_of(), w, h) } else { img_sixel(rgb.view_of(), w, h) }
+        if Native.pixels(data, w, h, mut rgb.slice_mut(0, rgb.len())) != 0 {
+            frame = if protocol == "ansi" { termimage.ansi(rgb.view_of(), w, h) } else { termimage.image_sixel(rgb.view_of(), w, h) }
         }
     }
     if frame.is_empty() {
@@ -34,26 +34,26 @@ needs { ImageNative, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     }
 }
 
-priv fn img_output_path(a: ImgArgs, dir: str, prompt: str) -> str needs { std.sys.Env, std.sys.Clock } {
+priv fn output_path(a: Args, dir: str, prompt: str) -> str needs { std.sys.Env, std.sys.Clock } {
     if !a.output.is_empty() { return a.output.clone() }
     let base = if dir.is_empty() { "~/Pictures/term-llm" } else { dir.clone() }
     if base.starts_with("~/") {
-        let home = img_env("HOME")
+        let home = env("HOME")
         if !home.starts_with("/") { return "" }
         base = "$home${base[1..]}"
     }
     let now = std.sys.Clock.wall()
     let dt = std.time.local(now) catch { std.sys.IoError { .. } => std.time.at_offset(now, 0) }
     let stamp = std.time.format_civil(dt, "%Y%m%d-%H%M%S")
-    "$base/${img_name(prompt, stamp, a.gif)}"
+    "$base/${image_name(prompt, stamp, a.gif)}"
 }
 
-priv fn img_store(path: str, data: [u8], automatic: bool, check: bool) -> Result<str,str> needs { ImageNative } {
+priv fn store(path: str, data: [u8], automatic: bool, check: bool) -> Result<str,str> needs { Native } {
     if path == "-" { return .Ok("-") }
-    if path.is_empty() || path != ask_clean(path) || path.contains("\n") || path.contains("\t") { return .Err("invalid image output path") }
+    if path.is_empty() || path != app.ask.ask_clean(path) || path.contains("\n") || path.contains("\t") { return .Err("invalid image output path") }
     let dest = path.clone()
     for i in 2..1002 {
-        let status = ImageNative.save(std.bytes.of_str(dest), data, if automatic { 1 } else { 0 }, if check { 1 } else { 0 })
+        let status = Native.save(std.bytes.of_str(dest), data, if automatic { 1 } else { 0 }, if check { 1 } else { 0 })
         if status == 0 { return .Ok(move dest) }
         if status != 2 || !automatic || path.len() < 5 { return .Err(if check { "image output path is not writable or is unsafe" } else { "failed to save generated image" }) }
         let ext = path.len()-4
@@ -62,53 +62,53 @@ priv fn img_store(path: str, data: [u8], automatic: bool, check: bool) -> Result
     .Err("too many image filename collisions")
 }
 
-priv fn img_run(args: [str], config: str) -> u8
-needs { ConfigYaml, ImageNative, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc } {
-    let a = match img_args(args) { .Ok(v) => v, .Err(msg) => return cli_error(msg) }
-    if a.help { return print_cli(img_help()) }
-    let invalid = img_validate(a)
-    if !invalid.is_empty() { return cli_error(invalid) }
-    let budget = match img_budget(a.timeout) { .Ok(ms) => ms, .Err(msg) => return cli_error(msg) }
-    if img_model(a.provider, "") is .Err(msg) { return cli_error(msg) }
-    let prompt = match img_prompt(a) { .Ok(v) => v, .Err(msg) => return cli_error(msg) }
-    let input = match img_input(a.input) { .Ok(v) => v, .Err(msg) => return cli_error(msg) }
+pub fn run(args: [str], raw_config: str) -> u8
+needs { config.Yaml, Native, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.os.Libc } {
+    let a = match image_args(args) { .Ok(v) => v, .Err(msg) => return cmd.cli_error(msg) }
+    if a.help { return cmd.print_cli(help()) }
+    let invalid = validate(a)
+    if !invalid.is_empty() { return cmd.cli_error(invalid) }
+    let budget = match image_budget(a.timeout) { .Ok(ms) => ms, .Err(msg) => return cmd.cli_error(msg) }
+    if image_model(a.provider, "") is .Err(msg) { return cmd.cli_error(msg) }
+    let prompt = match image_prompt(a) { .Ok(v) => v, .Err(msg) => return cmd.cli_error(msg) }
+    let input = match image_input(a.input) { .Ok(v) => v, .Err(msg) => return cmd.cli_error(msg) }
     let edit = !a.input.is_empty()
-    let mime = if edit { img_mime(input.view_of()) } else { "" }
-    if edit && mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" { return cli_error("expected a PNG, JPEG or WebP input image") }
+    let mime = if edit { image_mime(input.view_of()) } else { "" }
+    if edit && mime != "image/png" && mime != "image/jpeg" && mime != "image/webp" { return cmd.cli_error("expected a PNG, JPEG or WebP input image") }
     let empty = std.bytes.Bytes.new()
-    if mime == "image/png" && ImageNative.pixels(input.view_of(), 0, 0, mut empty.slice_mut(0, 0)) == 0 { return cli_error("invalid or oversized PNG input") }
-    let cfg = match load_image_config(config) { .Ok(v) => v, .Err(msg) => return cli_error(msg) }
-    defer { let _ = ImageNative.close() }
+    if mime == "image/png" && Native.pixels(input.view_of(), 0, 0, mut empty.slice_mut(0, 0)) == 0 { return cmd.cli_error("invalid or oversized PNG input") }
+    let cfg = match config.load_image_config(raw_config) { .Ok(v) => v, .Err(msg) => return cmd.cli_error(msg) }
+    defer { let _ = Native.close() }
     let provider = if a.provider_set || cfg.image_provider.is_empty() { a.provider.clone() } else { cfg.image_provider.clone() }
-    let model = match img_model(provider, cfg.image_model) { .Ok(v) => v, .Err(msg) => return cli_error(msg) }
-    let path = img_output_path(a, cfg.image_dir, prompt)
-    if img_store(path, empty.view_of(), a.output.is_empty(), true) is .Err(msg) { return cli_error(msg) }
-    let size = img_size(a.size, a.aspect)
-    let payload = img_payload(a, model, prompt, size, mime, input.view_of())
-    let t = img_terminal()
+    let model = match image_model(provider, cfg.image_model) { .Ok(v) => v, .Err(msg) => return cmd.cli_error(msg) }
+    let path = output_path(a, cfg.image_dir, prompt)
+    if store(path, empty.view_of(), a.output.is_empty(), true) is .Err(msg) { return cmd.cli_error(msg) }
+    let size = image_size(a.size, a.aspect)
+    let payload = image_payload(a, model, prompt, size, mime, input.view_of())
+    let t = terminal()
     let interactive = t.interactive && !t.ci && t.term != "dumb" && path != "-"
-    let spin = ui_spin_enabled(interactive, a.no_spinner)
+    let spin = ui.spin_enabled(interactive, a.no_spinner)
     if a.debug { std.sys.Stdio.eprintln("ChatGPT image · $model · $size · delegated proxy") }
-    let result = match img_generate(payload, edit, budget, interactive, spin, cfg.spinner_color) {
+    let result = match generate(payload, edit, budget, interactive, spin, cfg.spinner_color) {
         .Ok(v) => v,
         .Err(msg) => {
             if msg == "interrupted" { return 130 }
-            return cli_error(msg)
+            return cmd.cli_error(msg)
         },
     }
     let data = result.view_of()
-    let dimensions = if a.gif { ImageNative.gif(data, std.num.parse_u64(a.frames) ?? 0) }
-        else { ImageNative.pixels(data, 0, 0, mut empty.slice_mut(0, 0)) }
-    if dimensions == 0 { return cli_error("ChatGPT returned an invalid, oversized or unexpected image format") }
+    let dimensions = if a.gif { Native.gif(data, std.num.parse_u64(a.frames) ?? 0) }
+        else { Native.pixels(data, 0, 0, mut empty.slice_mut(0, 0)) }
+    if dimensions == 0 { return cmd.cli_error("ChatGPT returned an invalid, oversized or unexpected image format") }
     if path == "-" {
-        std.sys.Stdio.write_out_no_sigpipe(data) catch { std.sys.IoError { .. } => return cli_error("cannot write image to stdout") }
+        std.sys.Stdio.write_out_no_sigpipe(data) catch { std.sys.IoError { .. } => return cmd.cli_error("cannot write image to stdout") }
         return 0
     }
-    let saved = match img_store(path, data, a.output.is_empty(), false) { .Ok(v) => v, .Err(msg) => return cli_error(msg) }
+    let saved = match store(path, data, a.output.is_empty(), false) { .Ok(v) => v, .Err(msg) => return cmd.cli_error(msg) }
     std.sys.Stdio.eprintln("Saved to: $saved")
     if interactive {
-        if !a.no_display { img_preview(data, dimensions, a.gif, img_protocol(t), a.debug) }
-        if !a.no_clipboard && ImageNative.clip(data, if a.gif { 1 } else { 0 }) != 0 && a.debug { std.sys.Stdio.eprintln("Clipboard unavailable; image saved") }
+        if !a.no_display { preview(data, dimensions, a.gif, termimage.protocol(t), a.debug) }
+        if !a.no_clipboard && Native.clip(data, if a.gif { 1 } else { 0 }) != 0 && a.debug { std.sys.Stdio.eprintln("Clipboard unavailable; image saved") }
     }
     0
 }

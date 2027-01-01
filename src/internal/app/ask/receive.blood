@@ -1,7 +1,7 @@
-namespace harness
+namespace app.ask
 
-priv struct AskOutput {
-    flags: AskFlags,
+pub struct Output {
+    flags: Flags,
     start: u64,
     timeout: u64,
     turns: u64 = 0,
@@ -11,10 +11,10 @@ priv struct AskOutput {
     // Collect the provider reply without publishing it (used by edit review).
     quiet_reply: bool = false,
     // Only set for direct Ollama asks carrying PNGs. Per-transfer cursor lives
-    // in AskStream; it never includes a possible attachment-echo suffix.
+    // in Stream; it never includes a possible attachment-echo suffix.
     png_reply_guard: bool = false,
     // Only the stateless Chat Completions adapter sets this mode.
-    wa_meta: Option<WaMeta> = .None,
+    wa_meta: Option<app.serve.completions.Meta> = .None,
     wa_stream: bool = false,
     web_rid: str = "",
     // Only the opt-in local agent runner enables native tool deltas.
@@ -22,7 +22,7 @@ priv struct AskOutput {
     // A synchronous worker shares cancellation and replay pumping only.
     // Its private deltas must never be appended to the parent response.
     web_child: bool = false,
-    web_runs: Option<WsRuns> = .None,
+    web_runs: Option<app.serve.sessions.Runs> = .None,
     spinner: bool,
     spinning: bool = false,
     activity: u64 = 0,
@@ -39,7 +39,7 @@ priv struct AskOutput {
     last_draw: u64 = 0,
 }
 
-priv fn ask_emit(text: str) -> bool needs { std.sys.Stdio } {
+pub fn emit(text: str) -> bool needs { std.sys.Stdio } {
     if text.is_empty() { return true }
     std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text)) catch {
         std.sys.IoError { .. } => return false,
@@ -47,27 +47,27 @@ priv fn ask_emit(text: str) -> bool needs { std.sys.Stdio } {
     true
 }
 
-priv fn ask_fail(out: AskOutput, message: str) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+pub fn ask_fail(out: Output, message: str) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
     let clean = ask_clean(message)
     if out.flags.json {
-        if !ask_emit(ask_json_error(out.seq, ask_stamp(), clean)) { return 1 }
+        if !emit(json_error(out.seq, stamp(), clean)) { return 1 }
         let elapsed = (std.sys.Clock.now() - out.start) / 1000000
-        let _ = ask_emit(ask_json_end(out.seq + 1, ask_stamp(), out.input, out.output, elapsed, out.turns, out.calls))
+        let _ = emit(json_end(out.seq + 1, stamp(), out.input, out.output, elapsed, out.turns, out.calls))
         return 1
     }
-    if out.written > 0 { let _ = ask_emit("\n") }
+    if out.written > 0 { let _ = emit("\n") }
     if clean == "interrupted" { return 130 }
-    replay_fatal(clean)
+    llm.mockprovider.replay_fatal(clean)
 }
 
 // Keep the temporary row in the same physical coordinate system as Markdown.
 // On a tick, repaint just that row. On removal the next frame owns the cursor.
-priv fn ask_spin(mut out: AskOutput, now: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
-    if out.quiet_reply || !out.spinner || now - out.activity < 1000000000 || now - out.last_tick < UI_SPIN_NS { return true }
-    let cols = ui_size().cols.to_u64()
-    let frame = ui_progress(now - out.start, out.color, "Thinking", true, cols, out.flags.spinner_color)
+pub fn spin(mut out: Output, now: u64) -> bool needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    if out.quiet_reply || !out.spinner || now - out.activity < 1000000000 || now - out.last_tick < ui.SPIN_NS { return true }
+    let cols = ui.ui_size().cols.to_u64()
+    let frame = ui.progress(now - out.start, out.color, "Thinking", true, cols, out.flags.spinner_color)
     let prefix = if !out.spinning && !out.previous.is_empty() { "\r\n" } else { "\r\x1b[2K" }
-    if !ask_emit("$prefix$frame") { return false }
+    if !emit("$prefix$frame") { return false }
     if out.spinning { let _ = out.previous.pop() ?? "" }
     out.previous.push(frame)
     out.spinning = true
@@ -75,77 +75,77 @@ priv fn ask_spin(mut out: AskOutput, now: u64) -> bool needs { std.sys.Stdio, st
     true
 }
 
-priv fn ask_clear_spin(mut out: AskOutput) -> bool needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+priv fn clear_spin(mut out: Output) -> bool needs { std.sys.Stdio, std.sys.Tty, std.os.Libc } {
     if !out.spinning { return true }
-    let size = ui_size()
+    let size = ui.ui_size()
     let rows = out.previous.len()
-    let clean = ask_paint(out.previous[0..rows-1], out.previous, size.cols.to_u64(), size.rows.to_u64())
+    let clean = paint(out.previous[0..rows-1], out.previous, size.cols.to_u64(), size.rows.to_u64())
     let _ = out.previous.pop() ?? ""
     out.spinning = false
-    ask_emit(clean)
+    emit(clean)
 }
 
 // Only the program's renderer may emit terminal control bytes. Pipes preserve
 // the original Markdown; JSONL is a separate, non-ANSI protocol.
-priv fn ask_update(mut out: AskOutput, text: str, final: bool) -> bool
-needs { MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os.Libc } {
+pub fn update(mut out: Output, text: str, final: bool) -> bool
+needs { render.markdown.Parser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os.Libc } {
     if out.flags.json {
         if text.len() > out.written {
-            if !ask_emit(ask_json_delta(out.seq, ask_stamp(), text[out.written..])) { return false }
+            if !emit(json_delta(out.seq, stamp(), text[out.written..])) { return false }
             out.seq += 1
         }
     } else if out.rich {
         let now = std.sys.Clock.now()
         if !final && out.last_draw > 0 && now - out.last_draw < 40000000 { return true }
-        let size = ui_size()
+        let size = ui.ui_size()
         let width = size.cols.to_u64()
         if text.len() == out.written && width == out.last_width { return true }
         if text.len() != out.written { out.activity = now }
-        let lines = ask_markdown(ask_clean(text), width, out.color)
-        let redraw = ask_paint(lines, out.previous, width, size.rows.to_u64())
-        if !ask_emit(redraw) { return false }
+        let lines = markdown(ask_clean(text), width, out.color)
+        let redraw = paint(lines, out.previous, width, size.rows.to_u64())
+        if !emit(redraw) { return false }
         out.spinning = false
         out.previous = move lines
         out.last_width = width
         out.last_draw = now
     } else if text.len() > out.written {
         let bytes = ask_clean(text[out.written..])
-        if !ask_emit(bytes) { return false }
+        if !emit(bytes) { return false }
     }
     out.written = text.len()
     true
 }
 
-priv fn ask_end(mut out: AskOutput, text: str, turns: u64) -> u8
-needs { MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os.Libc } {
-    if !ask_update(mut out, text, true) { return 1 }
+pub fn end(mut out: Output, text: str, turns: u64) -> u8
+needs { render.markdown.Parser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os.Libc } {
+    if !update(mut out, text, true) { return 1 }
     if out.flags.json {
         let elapsed = (std.sys.Clock.now() - out.start) / 1000000
-        if !ask_emit(ask_json_end(out.seq, ask_stamp(), out.input, out.output, elapsed, turns, out.calls)) { return 1 }
+        if !emit(json_end(out.seq, stamp(), out.input, out.output, elapsed, turns, out.calls)) { return 1 }
     } else {
-        if !ask_emit("\n") { return 1 }
+        if !emit("\n") { return 1 }
         if out.flags.stats && !out.quiet_reply {
-            let elapsed = inspect_summary_duration(std.sys.Clock.now() - out.start)
+            let elapsed = tui.inspector.summary_duration(std.sys.Clock.now() - out.start)
             let usage = if out.usage_measured { "${out.input} in → ${out.output} out" } else { "usage unknown" }
             let calls = if turns == 1 { "call" } else { "calls" }
             let tools = if out.calls == 0 { "" } else if out.calls == 1 { " · 1 tool call" } else { " · ${out.calls} tool calls" }
-            let _ = ui_write("elapsed $elapsed · $usage · $turns $calls$tools\n")
+            let _ = ui.write("elapsed $elapsed · $usage · $turns $calls$tools\n")
         }
     }
     0
 }
 
-priv const ASK_PNG_REPLY_ECHO: str = "provider echoed PNG data in assistant text"
+pub const PNG_REPLY_ECHO: str = "provider echoed PNG data in assistant text"
 
 // Each validated PNG starts with the same base64 signature + IHDR marker.
 // Reject on that marker rather than buffering the entire encoded image. Hold
 // only an unfinished marker (including its data URL prefix, if present) so
 // ordinary text can still stream and a split echo is never published in parts.
-priv fn ask_png_reply_boundary(text: str, safe: u64) -> Result<u64,str> {
+priv fn png_reply_boundary(text: str, safe: u64) -> Result<u64,str> {
     let pending = text[safe..]
-    if pending.contains(PNG_BASE64_HEADER) { return .Err(ASK_PNG_REPLY_ECHO) }
+    if pending.contains(llm.mockprovider.PNG_BASE64_HEADER) { return .Err(PNG_REPLY_ECHO) }
     let boundary = text.len()
-    for marker in ["data:image/png;base64,$PNG_BASE64_HEADER", PNG_BASE64_HEADER] {
+    for marker in ["data:image/png;base64,${llm.mockprovider.PNG_BASE64_HEADER}", llm.mockprovider.PNG_BASE64_HEADER] {
         let size = std.num.min(pending.len(), marker.len() - 1)
         while size > 0 {
             if pending.ends_with(marker[..size]) {
@@ -158,7 +158,7 @@ priv fn ask_png_reply_boundary(text: str, safe: u64) -> Result<u64,str> {
     .Ok(boundary)
 }
 
-priv fn ask_stream_boundary(out: AskOutput, stream: AskStream) -> u64 {
+priv fn stream_boundary(out: Output, stream: Stream) -> u64 {
     if out.png_reply_guard { return stream.png_reply_safe }
     stream.turn.content.len()
 }
@@ -166,26 +166,26 @@ priv fn ask_stream_boundary(out: AskOutput, stream: AskStream) -> u64 {
 test "PNG reply boundary withholds split markers and releases ordinary lookalikes" {
     let text = "雪: data:image/png;base64,iVBO"
     let safe = "雪: ".len()
-    assert ask_png_reply_boundary(text, 0) == .Ok(safe)
-    assert ask_png_reply_boundary("${text}R", safe) == .Ok(safe)
-    assert ask_png_reply_boundary("${text} different", safe) == .Ok("${text} different".len())
-    assert ask_png_reply_boundary("雪: data:image/png;base64,$PNG_BASE64_HEADER", safe) == .Err(ASK_PNG_REPLY_ECHO)
-    assert ask_png_reply_boundary("reply iVBOR", 0) == .Ok(6)
-    assert ask_png_reply_boundary("reply $PNG_BASE64_HEADER", 6) == .Err(ASK_PNG_REPLY_ECHO)
+    assert png_reply_boundary(text, 0) == .Ok(safe)
+    assert png_reply_boundary("${text}R", safe) == .Ok(safe)
+    assert png_reply_boundary("${text} different", safe) == .Ok("${text} different".len())
+    assert png_reply_boundary("雪: data:image/png;base64,${llm.mockprovider.PNG_BASE64_HEADER}", safe) == .Err(PNG_REPLY_ECHO)
+    assert png_reply_boundary("reply iVBOR", 0) == .Ok(6)
+    assert png_reply_boundary("reply ${llm.mockprovider.PNG_BASE64_HEADER}", 6) == .Err(PNG_REPLY_ECHO)
 }
 
-priv fn ask_parse_bytes(mut out: AskOutput, mut stream: AskStream, rx: [u8], eof: bool,
+pub fn parse_bytes(mut out: Output, mut stream: Stream, rx: [u8], eof: bool,
                         mut cursor: u64, turn: u64) -> Result<bool,str>
-needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os.Libc } {
+needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os.Libc } {
     if rx.len() > 2097152 { return .Err("ask response too large") }
-    let wire = match info_wire(rx, eof) {
+    let wire = match ui.info.info_wire(rx, eof) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
     }
     if wire.status == 0 { return .Ok(false) }
     let bytes = wire.body.view_of()
     let first: u64 = 0
-    while first < bytes.len() && info_feed_space(bytes[first]) { first += 1 }
+    while first < bytes.len() && ui.info.feed_space(bytes[first]) { first += 1 }
     if first == bytes.len() && !wire.complete { return .Ok(false) }
     if wire.status != 200 || (first < bytes.len() && bytes[first] == 123) {
         if out.quiet_reply && wire.status == 200 { return .Err("expected a streamed edit response") }
@@ -193,48 +193,48 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os
         let json = std.text.from_utf8_slice(bytes) catch {
             std.Malformed { .. } => return .Err("invalid response encoding"),
         }
-        if wire.status != 200 { return .Err(openai_status_error("OpenAI-compatible", wire.status.to_i64(), json)) }
-        if !out.web_rid.is_empty() && !ws_text_message(json) { return .Err("unsupported web reply") }
-        stream.turn = live_provider_decode_turn(json, turn) catch {
-            LiveProviderWireError.InvalidResponse { .. } => return .Err("invalid live response at turn $turn: expected an assistant choice"),
-            LiveProviderWireError.ProviderError { message } => return .Err(message.clone()),
+        if wire.status != 200 { return .Err(providers.opencompat.status_error("OpenAI-compatible", wire.status.to_i64(), json)) }
+        if !out.web_rid.is_empty() && !app.serve.sessions.text_message(json) { return .Err("unsupported web reply") }
+        stream.turn = llm.mockprovider.live_provider_decode_turn(json, turn) catch {
+            llm.mockprovider.LiveProviderWireError.InvalidResponse { .. } => return .Err("invalid live response at turn $turn: expected an assistant choice"),
+            llm.mockprovider.LiveProviderWireError.ProviderError { message } => return .Err(message.clone()),
         }
         if !out.web_rid.is_empty() && !stream.turn.refusal.is_empty() { return .Err("unsupported web reply") }
         if out.png_reply_guard {
-            let termination = ChatTermination.new()
+            let termination = llm.engine.ChatTermination.new()
             let visible = termination.observe_content(stream.turn.content, stream.turn.refusal)
-            if visible.contains(PNG_BASE64_HEADER) { return .Err(ASK_PNG_REPLY_ECHO) }
+            if visible.contains(llm.mockprovider.PNG_BASE64_HEADER) { return .Err(PNG_REPLY_ECHO) }
         }
-        if ask_usage_json(mut stream, json) is .Err(message) { return .Err(message.clone()) }
+        if usage_json(mut stream, json) is .Err(message) { return .Err(message.clone()) }
         stream.done = true
         return .Ok(true)
     }
     let wa = out.wa_meta.is_some()
     let web = !out.web_rid.is_empty()
-    let mode: AskEventMode = if wa { .ApiText } else if web && out.web_agent { .WebAgent } else if web { .WebText } else { .General }
+    let mode: EventMode = if wa { .ApiText } else if web && out.web_agent { .WebAgent } else if web { .WebText } else { .General }
     // Publish complete deltas preceding a truncated final frame.
-    let frames = match ask_frames_mode(bytes, mut cursor, wire.complete && !wa, wa || web) {
+    let frames = match frames_mode(bytes, mut cursor, wire.complete && !wa, wa || web) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
     }
     for event in frames {
-        if ask_event_mode(mut stream, event, mode) is .Err(message) { return .Err(message.clone()) }
+        if event_mode(mut stream, event, mode) is .Err(message) { return .Err(message.clone()) }
         if wa {
-            if stream.turn.content.len() > WA_REPLY_LIMIT { return .Err(WA_UPSTREAM_ERROR) }
-            if out.wa_stream && !wa_delta(mut out,stream.turn.content) { return .Err(WA_UPSTREAM_ERROR) }
+            if stream.turn.content.len() > app.serve.completions.REPLY_LIMIT { return .Err(app.serve.completions.UPSTREAM_ERROR) }
+            if out.wa_stream && !app.serve.completions.delta(mut out,stream.turn.content) { return .Err(app.serve.completions.UPSTREAM_ERROR) }
         }
         if out.png_reply_guard {
-            stream.png_reply_safe = match ask_png_reply_boundary(stream.turn.content, stream.png_reply_safe) {
+            stream.png_reply_safe = match png_reply_boundary(stream.turn.content, stream.png_reply_safe) {
                 .Ok(end) => end,
                 .Err(message) => return .Err(message.clone()),
             }
         }
-        if out.quiet_reply && stream.turn.content.len() > EDIT_REPLY_LIMIT { return .Err("edit provider reply exceeds 256 KiB") }
-        if !out.web_child && !out.web_rid.is_empty() && !ws_delta(mut out,stream.turn.content) { return .Err("web stream failed") }
+        if out.quiet_reply && stream.turn.content.len() > edit.REPLY_LIMIT { return .Err("edit provider reply exceeds 256 KiB") }
+        if !out.web_child && !out.web_rid.is_empty() && !app.serve.sessions.ws_delta(mut out,stream.turn.content) { return .Err("web stream failed") }
         // Plain output is committed only after the final turn succeeds.
         if !out.quiet_reply && (out.rich || out.flags.json) && stream.turn.tool_calls.is_empty() {
-            let end = ask_stream_boundary(out, stream)
-            if !ask_update(mut out, stream.turn.content[..end], false) { return .Err("cannot write answer") }
+            let end = stream_boundary(out, stream)
+            if !update(mut out, stream.turn.content[..end], false) { return .Err("cannot write answer") }
         }
     }
     if wire.complete && (!stream.done || (wa && cursor != bytes.len())) { return .Err("incomplete ask stream") }
@@ -246,12 +246,12 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os
     .Ok(stream.done)
 }
 
-priv fn ask_transfer(watcher: std.sys.SignalWatcher, mut out: AskOutput, base: str, body: str, turn: u64) -> Result<AskStream,str>
-needs { ImageNative, MdParser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc }
-fails { std.sys.IoError, HttpHttpError } {
-    if pv_stream(base) { return gpt_ask(watcher,mut out,base,body) }
-    let endpoint = http_parse_chat_url(base)?
-    let request = http_json_request(endpoint, body)?
+priv fn transfer(watcher: std.sys.SignalWatcher, mut out: Output, base: str, body: str, turn: u64) -> Result<Stream,str>
+needs { image.Native, render.markdown.Parser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc }
+fails { std.sys.IoError, providerhttp.HttpError } {
+    if llm.factory.stream(base) { return providers.chatgpt.ask(watcher,mut out,base,body) }
+    let endpoint = providerhttp.parse_chat_url(base)?
+    let request = providerhttp.json_request(endpoint, body)?
     let poll = std.sys.Poll.open()?
     defer { try std.sys.Poll.close(mut poll) }
     if std.sys.Signals.poll_fd(watcher) is .Some(signal_fd) {
@@ -269,7 +269,7 @@ fails { std.sys.IoError, HttpHttpError } {
     let rx = std.bytes.Bytes.with_capacity(8192)
     let sent: u64 = 0
     let cursor: u64 = 0
-    let stream = AskStream {}
+    let stream = Stream {}
     let started = std.sys.Clock.now()
     out.activity = started
     loop {
@@ -277,13 +277,13 @@ fails { std.sys.IoError, HttpHttpError } {
         if now - started >= 120000000000 || (out.timeout != 0 && now - out.start >= out.timeout) { return .Err("ask timeout: deadline exceeded") }
         // Service the HTTP listener on each bounded poll, even before upstream
         // headers or text arrive and for completions that return JSON.
-        if out.wa_meta.is_some() && !wa_emit(4, "") { return .Err("local completion disconnected") }
-        if !out.web_rid.is_empty() && !ws_tick(mut out) { return .Err("web run interrupted") }
+        if out.wa_meta.is_some() && !app.serve.completions.emit(4, "") { return .Err("local completion disconnected") }
+        if !out.web_rid.is_empty() && !app.serve.sessions.tick(mut out) { return .Err("web run interrupted") }
         if !out.quiet_reply && out.rich && !stream.turn.content.is_empty() && stream.turn.tool_calls.is_empty() {
-            let end = ask_stream_boundary(out, stream)
-            if !ask_update(mut out, stream.turn.content[..end], false) { return .Err("cannot write answer") }
+            let end = stream_boundary(out, stream)
+            if !update(mut out, stream.turn.content[..end], false) { return .Err("cannot write answer") }
         }
-        if !ask_spin(mut out, now) { return .Err("cannot write progress") }
+        if !spin(mut out, now) { return .Err("cannot write progress") }
         events.clear()
         std.sys.Poll.wait(mut poll, mut events, .Some(50000000))?
         if std.sys.Signals.try_recv(watcher)?.is_some() { return .Err("interrupted") }
@@ -292,7 +292,7 @@ fails { std.sys.IoError, HttpHttpError } {
             if event.token.raw == 2 {
                 if event.error || event.hangup { return .Err("interrupted") }
                 if event.readable {
-                    let key = match ui_key() { .Ok(value) => value, .Err(_) => return .Err("interrupted") }
+                    let key = match ui.ui_key() { .Ok(value) => value, .Err(_) => return .Err("interrupted") }
                     if key == "<esc>" || key == "<ctrl-c>" || key == "<eof>" { return .Err("interrupted") }
                 }
             } else if event.token.raw == 1 { ready = true }
@@ -316,7 +316,7 @@ fails { std.sys.IoError, HttpHttpError } {
                 fail std.sys.IoError { kind: kind, path: path.clone() }
             },
         }
-        match ask_parse_bytes(mut out, mut stream, rx.view_of(), n == 0, mut cursor, turn) {
+        match parse_bytes(mut out, mut stream, rx.view_of(), n == 0, mut cursor, turn) {
             .Ok(true) => return .Ok(move stream),
             .Ok(false) => { if n == 0 { return .Err("incomplete ask response") } },
             .Err(message) => return .Err(message.clone()),
@@ -324,27 +324,27 @@ fails { std.sys.IoError, HttpHttpError } {
     }
 }
 
-priv fn ask_receive(watcher: std.sys.SignalWatcher, mut out: AskOutput, base: str, body: str, turn: u64) -> Result<ReplayTurn,str>
-needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+pub fn receive(watcher: std.sys.SignalWatcher, mut out: Output, base: str, body: str, turn: u64) -> Result<llm.mockprovider.ReplayTurn,str>
+needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     let stdin = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move stdin) }
     let mode: Option<std.sys.TtyMode> = .None
     if out.interactive {
         let state = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => return .Err("cannot enter terminal mode") }
         mode = .Some(state)
-        if !out.quiet_reply { let _ = ask_emit("\x1b[?25l\x1b[?2004h") }
+        if !out.quiet_reply { let _ = emit("\x1b[?25l\x1b[?2004h") }
     }
-    let result: Result<AskStream,str> = ask_transfer(watcher, mut out, base, body, turn) catch {
+    let result: Result<Stream,str> = transfer(watcher, mut out, base, body, turn) catch {
         std.sys.IoError { .. } => .Err("live provider request failed: I/O error"),
-        HttpHttpError.Timeout => .Err("ask timeout"),
-        HttpHttpError.InvalidUrl => .Err(http_error_text(HttpHttpError.InvalidUrl)),
-        HttpHttpError.RequestTooLarge => .Err(http_error_text(HttpHttpError.RequestTooLarge)),
-        HttpHttpError.ResponseTooLarge => .Err(http_error_text(HttpHttpError.ResponseTooLarge)),
-        HttpHttpError.BadResponse => .Err(http_error_text(HttpHttpError.BadResponse)),
+        providerhttp.HttpError.Timeout => .Err("ask timeout"),
+        providerhttp.HttpError.InvalidUrl => .Err(providerhttp.error_text(providerhttp.HttpError.InvalidUrl)),
+        providerhttp.HttpError.RequestTooLarge => .Err(providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)),
+        providerhttp.HttpError.ResponseTooLarge => .Err(providerhttp.error_text(providerhttp.HttpError.ResponseTooLarge)),
+        providerhttp.HttpError.BadResponse => .Err(providerhttp.error_text(providerhttp.HttpError.BadResponse)),
     }
-    let cleared = ask_clear_spin(mut out)
+    let cleared = clear_spin(mut out)
     if mode is .Some(saved) {
-        if !out.quiet_reply { let _ = ask_emit("\x1b[?2004l\x1b[?25h") }
+        if !out.quiet_reply { let _ = emit("\x1b[?2004l\x1b[?25h") }
         std.sys.Tty.restore(stdin, saved) catch { std.sys.IoError { .. } => return .Err("cannot restore terminal mode") }
     }
     if !cleared { return .Err("cannot clear progress") }
@@ -361,8 +361,8 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.
             if measured {
                 out.usage_measured = true
                 if out.flags.json && !out.quiet_reply {
-                    let usage = ask_json_usage(out.seq, ask_stamp(), stream.input_tokens, stream.output_tokens)
-                    if !ask_emit(usage) { return .Err("cannot write usage") }
+                    let usage = json_usage(out.seq, stamp(), stream.input_tokens, stream.output_tokens)
+                    if !emit(usage) { return .Err("cannot write usage") }
                     out.seq += 1
                 }
             }
@@ -371,7 +371,7 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.
     }
 }
 
-priv fn ask_interruption(watcher: std.sys.SignalWatcher, out: AskOutput) -> Option<str>
+pub fn interruption(watcher: std.sys.SignalWatcher, out: Output) -> Option<str>
 needs { std.sys.Clock, std.sys.Signals } {
     if out.timeout != 0 && std.sys.Clock.now() - out.start >= out.timeout { return .Some("ask timeout: deadline exceeded") }
     let signal = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Some("cannot read ask signals") }

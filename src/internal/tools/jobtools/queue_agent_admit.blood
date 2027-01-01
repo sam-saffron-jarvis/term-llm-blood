@@ -1,10 +1,10 @@
-namespace harness
+namespace tools.jobtools
 
 // Private RPC, separate from the HTTP jobs dispatcher. Receive the whole
 // bounded frame even on a caller-specific overflow to keep the channel in sync.
-priv fn queued_job_rpc(request: str, limit: u64) -> Result<str,str> needs { ImageNative } {
+priv fn queued_job_rpc(request: str, limit: u64) -> Result<str,str> needs { image.Native } {
     let buf = std.bytes.Bytes.zeroed(4194304)
-    let status = ImageNative.js(3,std.bytes.of_str(request),mut buf.slice_mut(0,buf.len()))
+    let status = image.Native.js(3,std.bytes.of_str(request),mut buf.slice_mut(0,buf.len()))
     let code = status / 10000000
     let n = status % 10000000
     if code < 200 || code >= 300 || n == 0 { return .Err("private job store unavailable or request rejected") }
@@ -15,7 +15,7 @@ priv fn queued_job_rpc(request: str, limit: u64) -> Result<str,str> needs { Imag
 
 // Consent is the most recent bound decision after two sequential, accepted
 // prompts on this very response. Never use the provider's call ID as a key.
-priv fn queue_agent_consent(out: AskOutput, chat: WebChat) -> Result<str,str> {
+priv fn queue_agent_consent(out: app.ask.Output, chat: app.serve.sessions.Chat) -> Result<str,str> {
     let missing = "missing background launch or workspace consent"
     let .Some(runs) = out.web_runs else { return .Err(missing) }
     let .Some(run) = runs.active else { return .Err(missing) }
@@ -29,42 +29,42 @@ priv fn queue_agent_consent(out: AskOutput, chat: WebChat) -> Result<str,str> {
     .Ok(run.decisions[n - 1].id.clone())
 }
 
-priv fn queue_agent_admit(chat: WebChat, plan: QueueAgentPlan, consent_id: str) -> WebAgentToolResult needs { ImageNative } {
+priv fn queue_agent_admit(chat: app.serve.sessions.Chat, plan: QueueAgentPlan, consent_id: str) -> app.serve.webagents.ToolResult needs { image.Native } {
     let body = "{\"action\":\"enqueue\",\"owner_session\":${std.json.encode(chat.id)},\"owner_agent\":${std.json.encode(chat.agent)},"
     body.push("\"consent_id\":${std.json.encode(consent_id)},\"runner_config\":${queue_agent_runner(plan)},")
     body.push("\"timeout_seconds\":${plan.timeout},\"notify_when_done\":${std.json.encode(plan.notify_when_done)}}")
     match queued_job_rpc(body,4096) {
-        .Ok(receipt) => WebAgentToolResult { text: move receipt, error: false },
+        .Ok(receipt) => app.serve.webagents.ToolResult { text: move receipt, error: false },
         // A broken reply channel need not mean that COMMIT failed. Never
         // reissue a launch on that basis, or represent it as a completed job.
-        .Err(_) => WebAgentToolResult { text: "Background admission not confirmed. Do not retry automatically.", error: true },
+        .Err(_) => app.serve.webagents.ToolResult { text: "Background admission not confirmed. Do not retry automatically.", error: true },
     }
 }
 
-priv fn queue_agent_round(watcher: std.sys.SignalWatcher, mut out: AskOutput, profile: WebAgentProfile, chat: WebChat, call: CodeCall, first: bool) -> Result<WebAgentHistoryPair,str>
-needs { ImageNative, ProfileNative, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
-    let _ = web_agent_round_check(watcher,mut out)?
+pub fn queue_agent_round(watcher: std.sys.SignalWatcher, mut out: app.ask.Output, profile: app.serve.webagents.Profile, chat: app.serve.sessions.Chat, call: codemode.Call, first: bool) -> Result<app.serve.webagents.HistoryPair,str>
+needs { image.Native, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Poll } {
+    let _ = app.serve.webagents.round_check(watcher,mut out)?
     let planned: Result<QueueAgentPlan,str> = if first && call.arguments.len() <= 8192 { queue_agent_plan(profile,call) }
         else { .Err("Invalid or repeated background delegation.") }
     let result = match move planned {
         .Err(_) => {
-            if !web_agent_tool_start(mut out,call.id,call.name,"{}") { return .Err("cannot publish job rejection") }
-            WebAgentToolResult { text: "Requested background delegation is invalid or unavailable.", error: true }
+            if !app.serve.webagents.tool_start(mut out,call.id,call.name,"{}") { return .Err("cannot publish job rejection") }
+            app.serve.webagents.ToolResult { text: "Requested background delegation is invalid or unavailable.", error: true }
         },
         .Ok(plan) => {
-            if !web_agent_tool_start(mut out,call.id,call.name,plan.launch.arguments) { return .Err("cannot publish job activity") }
-            let launch = web_agent_await_approval(watcher,mut out,plan.launch)?
+            if !app.serve.webagents.tool_start(mut out,call.id,call.name,plan.launch.arguments) { return .Err("cannot publish job activity") }
+            let launch = app.serve.webagents.await_approval(watcher,mut out,plan.launch)?
             if !launch {
-                WebAgentToolResult { text: "Background launch denied by user.", error: true }
-            } else if !web_agent_await_approval(watcher,mut out,plan.read)? {
-                WebAgentToolResult { text: "Background workspace read denied by user. Job not queued.", error: true }
+                app.serve.webagents.ToolResult { text: "Background launch denied by user.", error: true }
+            } else if !app.serve.webagents.await_approval(watcher,mut out,plan.read)? {
+                app.serve.webagents.ToolResult { text: "Background workspace read denied by user. Job not queued.", error: true }
             } else {
-                let _ = web_agent_round_check(watcher,mut out)?
+                let _ = app.serve.webagents.round_check(watcher,mut out)?
                 let consent = queue_agent_consent(out,chat)?
                 queue_agent_admit(chat,plan,consent)
             }
         },
     }
-    if !web_agent_tool_end(mut out,call.id,!result.error,result.text) { return .Err("cannot publish job receipt") }
-    .Ok(web_child_tools_pair(call,result))
+    if !app.serve.webagents.tool_end(mut out,call.id,!result.error,result.text) { return .Err("cannot publish job receipt") }
+    .Ok(app.serve.childlifecycle.tools_pair(call,result))
 }

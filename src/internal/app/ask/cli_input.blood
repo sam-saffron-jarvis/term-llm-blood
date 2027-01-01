@@ -1,8 +1,8 @@
-namespace harness
+namespace app.ask
 
 /// Parsed Go-style `ask` CLI inputs. `system_message` is `.Some("")` when
 /// `--system-message=` was explicitly supplied.
-pub struct AskCliInput {
+pub struct CliInput {
     pub prompt: str,
     pub provider: str,
     pub model: str,
@@ -22,13 +22,13 @@ pub struct ResolvedAskInput {
     pub max_turns: u64,
     pub max_turns_set: bool,
     pub max_output_tokens: i64,
-    pub messages: Vec<AskTextMessage>,
+    pub messages: Vec<TextMessage>,
 }
 
 /// internal/config/schema.go: DefaultAskStdinMaxBytes = 20 MiB.
-pub const ASK_DEFAULT_STDIN_MAX_BYTES: u64 = 20_971_520
+pub const DEFAULT_STDIN_MAX_BYTES: u64 = 20_971_520
 
-priv struct AskSystemFlagScan {
+priv struct SystemFlagScan {
     args: Vec<str>,
     system_message: Option<str>,
 }
@@ -37,7 +37,7 @@ priv struct AskSystemFlagScan {
 // character device (for example /dev/null) has no piped stdin. Pipes and
 // redirected regular files, even empty ones, count as present. stat.mode is
 // the host st_mode word; S_IFCHR (0x2000) is os.ModeCharDevice on Unix.
-pub fn ask_input_has_stdin() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+pub fn input_has_stdin() -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if std.sys.Stdio.is_tty(0) {
         return false
     }
@@ -48,7 +48,7 @@ pub fn ask_input_has_stdin() -> bool needs { std.sys.Fs, std.sys.Stdio } {
     !is_char_device || stat.len > 0
 }
 
-priv fn ask_input_stdin_too_large(max_bytes: u64) -> str {
+priv fn input_stdin_too_large(max_bytes: u64) -> str {
     "stdin exceeds ask.stdin_max_bytes limit of $max_bytes bytes"
 }
 
@@ -56,21 +56,21 @@ priv fn ask_input_stdin_too_large(max_bytes: u64) -> str {
 /// or zero-size character device, `.Some("")` for an empty pipe/redirect.
 /// Go's ask input holds arbitrary bytes; Blood strings are UTF-8, so invalid
 /// UTF-8 is rejected instead of passed through.
-pub fn ask_input_read_stdin(max_bytes: u64) -> Result<Option<str>, str> needs { std.sys.Stdio, std.sys.Fs } {
-    if !ask_input_has_stdin() {
+pub fn input_read_stdin(max_bytes: u64) -> Result<Option<str>, str> needs { std.sys.Stdio, std.sys.Fs } {
+    if !input_has_stdin() {
         return .Ok(.None)
     }
     let cap = if max_bytes == std.u64.MAX { std.u64.MAX } else { max_bytes + 1 }
     let bytes = std.sys.Stdio.read_all_bytes(cap) catch {
         std.sys.IoError { kind, .. } => {
             if kind is .Invalid {
-                return .Err(ask_input_stdin_too_large(max_bytes))
+                return .Err(input_stdin_too_large(max_bytes))
             }
             return .Err("failed to read stdin")
         }
     }
     if bytes.len() > max_bytes {
-        return .Err(ask_input_stdin_too_large(max_bytes))
+        return .Err(input_stdin_too_large(max_bytes))
     }
     let text = bytes.to_str() catch { std.Malformed { .. } => return .Err("stdin is not valid UTF-8") }
     .Ok(.Some(text))
@@ -80,7 +80,7 @@ pub fn ask_input_read_stdin(max_bytes: u64) -> Result<Option<str>, str> needs { 
 // parse_ask_args covers the remaining ask flags. Extract only the
 // system-message flag, consuming values of other string flags so a value that
 // happens to spell --system-message is left for parse_ask_args, matching pflag.
-priv fn ask_scan_system_flag(args: [str]) -> Result<AskSystemFlagScan, str> {
+priv fn scan_system_flag(args: [str]) -> Result<SystemFlagScan, str> {
     let out: Vec<str> = []
     let system: Option<str> = .None
     let positional_only = false
@@ -143,11 +143,11 @@ priv fn ask_scan_system_flag(args: [str]) -> Result<AskSystemFlagScan, str> {
             i += 1
         }
     }
-    .Ok(AskSystemFlagScan { args: out, system_message: system })
+    .Ok(SystemFlagScan { args: out, system_message: system })
 }
 
 // Go strings.TrimSpace follows Unicode White_Space; used only for blankness.
-priv fn ask_input_is_blank(text: str) -> bool {
+pub fn input_is_blank(text: str) -> bool {
     for c in text.chars() {
         if !((c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760 ||
             (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288) {
@@ -160,8 +160,8 @@ priv fn ask_input_is_blank(text: str) -> bool {
 /// Parse ask argv (after the `ask` subcommand) including --system-message/-m.
 /// Prompt, provider/model, max turns and max output tokens are delegated to
 /// parse_ask_args; Go has no standalone --model flag on ask.
-pub fn parse_ask_cli(args: [str], has_stdin: bool) -> Result<AskCliInput, str> {
-    let scan = match ask_scan_system_flag(args) {
+pub fn parse_ask_cli(args: [str], has_stdin: bool) -> Result<CliInput, str> {
+    let scan = match scan_system_flag(args) {
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
@@ -169,7 +169,7 @@ pub fn parse_ask_cli(args: [str], has_stdin: bool) -> Result<AskCliInput, str> {
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
-    .Ok(AskCliInput {
+    .Ok(CliInput {
         prompt: parsed.prompt.clone(),
         provider: parsed.provider.clone(),
         model: parsed.model.clone(),
@@ -190,7 +190,7 @@ pub fn parse_ask_cli(args: [str], has_stdin: bool) -> Result<AskCliInput, str> {
 /// for plain ask without an agent.
 pub fn resolve_ask_input(cli_args: [str], stdin_text: Option<str>, agent_prompt: str,
     project_instructions: str, config_instructions: str, default_question: str) -> Result<ResolvedAskInput, str> {
-    let has_default = !ask_input_is_blank(default_question)
+    let has_default = !input_is_blank(default_question)
     let parsed = match parse_ask_cli(cli_args, stdin_text.is_some() || has_default) {
         .Ok(value) => value,
         .Err(message) => return .Err(message),
@@ -203,7 +203,7 @@ pub fn resolve_ask_input(cli_args: [str], stdin_text: Option<str>, agent_prompt:
     let user_prompt = prepare_inline_stdin_prompt(parsed.prompt.clone(), stdin_text, default_question) catch {
         EmptyStdin { .. } => return .Err(EmptyStdin {}.message()),
     }
-    let max_turns = effective_max_turns(parsed.max_turns)
+    let max_turns = llm.engine.effective_max_turns(parsed.max_turns)
     let messages = assemble_ask_text_messages(system_prompt, user_prompt)
     .Ok(ResolvedAskInput {
         provider: parsed.provider.clone(),

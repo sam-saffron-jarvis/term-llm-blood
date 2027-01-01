@@ -1,11 +1,11 @@
-namespace harness
+namespace proxyclient
 
-priv const DELEGATED_CATALOG_BYTES: u64 = 8 * 1024 * 1024
+pub const CATALOG_BYTES: u64 = 8 * 1024 * 1024
 // The legacy handoff leaves one byte of its 4 MiB buffer for a result marker.
-priv const DELEGATED_ID_BYTES: u64 = 4 * 1024 * 1024 - 1
-priv const DELEGATED_BAD_CATALOG: str = "invalid delegated model catalog"
+pub const ID_BYTES: u64 = 4 * 1024 * 1024 - 1
+pub const BAD_CATALOG: str = "invalid delegated model catalog"
 
-priv fn delegated_clean_id(id: str, gemini: bool) -> str {
+pub fn clean_id(id: str, gemini: bool) -> str {
     if id.is_empty() || id.len() > 1024 { return "" }
     for i in 0..id.len() {
         let byte = id.byte(i)
@@ -18,21 +18,21 @@ priv fn delegated_clean_id(id: str, gemini: bool) -> str {
     while first < end && id.byte(end - 1) == ' ' { end -= 1 }
     if gemini && id[first..end].starts_with("models/") { first += 7 }
     let clean = id[first..end]
-    if !pv_selector_valid_model(clean) { return "" }
+    if !llm.factory.selector_valid_model(clean) { return "" }
     clean.clone()
 }
 
-priv fn delegated_decode_ids(catalog: str, gemini: bool) -> Result<Vec<str>,str> fails { std.json.Bad } {
+priv fn decode_ids(catalog: str, gemini: bool) -> Result<Vec<str>,str> fails { std.json.Bad } {
     let docs = std.json.Cursor.new(catalog)
-    let .Some(root) = docs.next_doc()? else { return .Err(DELEGATED_BAD_CATALOG) }
-    if !docs.at_end() || !oc_assistant_unique(root)? { return .Err(DELEGATED_BAD_CATALOG) }
+    let .Some(root) = docs.next_doc()? else { return .Err(BAD_CATALOG) }
+    if !docs.at_end() || !providers.opencodego.assistant_unique(root)? { return .Err(BAD_CATALOG) }
     let flat = root.kind()? == .Array
     let list_key = if gemini { "models" } else { "data" }
     let id_key = if gemini { "name" } else { "id" }
     let rows = if flat { root.clone() } else if root.kind()? == .Object {
         root.field(list_key)?.clone()
-    } else { return .Err(DELEGATED_BAD_CATALOG) }
-    if rows.kind()? != .Array { return .Err(DELEGATED_BAD_CATALOG) }
+    } else { return .Err(BAD_CATALOG) }
+    if rows.kind()? != .Array { return .Err(BAD_CATALOG) }
 
     let ids: Vec<str> = []
     let seen: Set<str> = Set.new()
@@ -44,20 +44,20 @@ priv fn delegated_decode_ids(catalog: str, gemini: bool) -> Result<Vec<str>,str>
             field.clone()
         }
         if value.kind()? != .Str { continue }
-        let id = delegated_clean_id(value.as_str()?, gemini && !flat)
+        let id = clean_id(value.as_str()?, gemini && !flat)
         if id.is_empty() || !seen.insert(id.clone()) { continue }
         bytes += id.len() + 1
-        if bytes > DELEGATED_ID_BYTES { return .Err("delegated model catalog has too many ID bytes") }
+        if bytes > ID_BYTES { return .Err("delegated model catalog has too many ID bytes") }
         ids.push(id)
     }
     .Ok(ids)
 }
 
-priv fn delegated_ids(catalog: str, name: str) -> Result<Vec<str>,str> {
-    if catalog.len() > DELEGATED_CATALOG_BYTES { return .Err("delegated model catalog is too large") }
-    let (syntax_error, _) = tool_args_json_error(catalog)
-    if !syntax_error.is_empty() { return .Err(DELEGATED_BAD_CATALOG) }
-    delegated_decode_ids(catalog, name == "gemini") catch { _ => .Err(DELEGATED_BAD_CATALOG) }
+pub fn delegated_ids(catalog: str, name: str) -> Result<Vec<str>,str> {
+    if catalog.len() > CATALOG_BYTES { return .Err("delegated model catalog is too large") }
+    let (syntax_error, _) = llm.engine.tool_args_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(BAD_CATALOG) }
+    decode_ids(catalog, name == "gemini") catch { _ => .Err(BAD_CATALOG) }
 }
 
 test "delegated chat catalogs trim and deduplicate first-seen valid IDs" {
@@ -68,9 +68,9 @@ test "delegated chat catalogs trim and deduplicate first-seen valid IDs" {
         assert ids[0] == "z/model:tag" && ids[1] == "a" && ids[2] == "A"
     }
     let longest = std.text.repeat("a", 256)
-    assert delegated_clean_id(longest, false) == longest
-    assert delegated_clean_id("${longest}x", false).is_empty()
-    assert delegated_clean_id("a\u{0}b", false).is_empty()
+    assert clean_id(longest, false) == longest
+    assert clean_id("${longest}x", false).is_empty()
+    assert clean_id("a\u{0}b", false).is_empty()
 }
 
 test "delegated Gemini catalogs strip one resource prefix only for object rows" {
@@ -79,7 +79,7 @@ test "delegated Gemini catalogs strip one resource prefix only for object rows" 
     let flat = delegated_ids("[\" models/gemini-b \", \"models/gemini-b\",{\"name\":\"ignored\"},1]", "gemini").value()?
     assert flat.len() == 1 && flat[0] == "models/gemini-b"
     let padding = std.text.repeat(" ", 1024)
-    assert delegated_clean_id("${padding}a", false).is_empty()
+    assert clean_id("${padding}a", false).is_empty()
 }
 
 test "delegated catalogs reject malformed structure, duplicate JSON keys, and oversized input" {
@@ -89,6 +89,6 @@ test "delegated catalogs reject malformed structure, duplicate JSON keys, and ov
     }
     assert delegated_ids("{\"data\":[]}", "gemini").is_err()
     assert delegated_ids("{\"models\":[]}", "gemini").value()?.is_empty()
-    let oversize = std.text.repeat(" ", DELEGATED_CATALOG_BYTES + 1)
+    let oversize = std.text.repeat(" ", CATALOG_BYTES + 1)
     assert delegated_ids(oversize, "openai").error()? == "delegated model catalog is too large"
 }

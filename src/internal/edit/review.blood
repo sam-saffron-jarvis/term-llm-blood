@@ -1,13 +1,13 @@
-namespace harness
+namespace edit
 
-pub enum EditDecision { Apply, Decline, Cancel }
+pub enum Decision { Apply, Decline, Cancel }
 
 pub fn edit_interactive() -> bool needs { std.sys.Env, std.sys.Stdio } {
     std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) &&
-        !ui_env_on("CI") && std.text.ascii_lower_str(std.sys.Env.var("TERM") ?? "") != "dumb"
+        !ui.env_on("CI") && std.text.ascii_lower_str(std.sys.Env.var("TERM") ?? "") != "dumb"
 }
 
-priv fn edit_review_size() -> Result<std.sys.Winsize,str> needs { std.sys.Tty, std.os.Libc } {
+priv fn review_size() -> Result<std.sys.Winsize,str> needs { std.sys.Tty, std.os.Libc } {
     // Unlike advisory UI sizing, an unknown viewport cannot authorize a write.
     let stderr = std.os.from_raw(2i32)
     defer { let _ = std.os.into_raw(move stderr) }
@@ -18,12 +18,12 @@ priv fn edit_review_size() -> Result<std.sys.Winsize,str> needs { std.sys.Tty, s
     .Ok(size)
 }
 
-priv fn edit_review_same_size(size: std.sys.Winsize) -> Result<bool,str> needs { std.sys.Tty, std.os.Libc } {
-    let now = edit_review_size()?
+priv fn review_same_size(size: std.sys.Winsize) -> Result<bool,str> needs { std.sys.Tty, std.os.Libc } {
+    let now = review_size()?
     .Ok(now.cols == size.cols && now.rows == size.rows)
 }
 
-priv fn edit_review_interrupted(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
+priv fn review_interrupted(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
     let signal = std.sys.Signals.try_recv(watcher) catch {
         std.sys.IoError { .. } => return .Err("cannot check edit review signals"),
     }
@@ -32,7 +32,7 @@ priv fn edit_review_interrupted(watcher: std.sys.SignalWatcher) -> Result<bool,s
 
 // Discard pre-prompt typeahead without interpreting it as approval. An escape
 // may begin a paste/sequence that straddles the prompt, so it declines instead.
-priv fn edit_review_pending(reject_printable: bool) -> Result<Option<EditDecision>,str>
+priv fn review_pending(reject_printable: bool) -> Result<Option<Decision>,str>
 needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
     let poll = std.sys.Poll.open()?
     defer { try std.sys.Poll.close(mut poll) }
@@ -64,19 +64,19 @@ needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
     .Ok(.Some(.Decline))
 }
 
-priv fn edit_review_clear(reject_printable: bool) -> Result<Option<EditDecision>,str> needs { std.sys.Poll, std.sys.Stdio } {
-    edit_review_pending(reject_printable) catch {
+priv fn review_clear(reject_printable: bool) -> Result<Option<Decision>,str> needs { std.sys.Poll, std.sys.Stdio } {
+    review_pending(reject_printable) catch {
         std.sys.IoError { .. } => .Err("cannot check pending edit review input"),
     }
 }
 
-priv fn edit_review_view(watcher: std.sys.SignalWatcher, diff: str) -> Result<EditDecision,str>
+priv fn review_view(watcher: std.sys.SignalWatcher, diff: str) -> Result<Decision,str>
 needs { std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     loop {
-        if edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
-        let size = edit_review_size()?
+        if review_interrupted(watcher)? { return .Ok(.Cancel) }
+        let size = review_size()?
         let cols = std.num.max(2, size.cols.to_u64()) - 1
-        let frame = approval_frame("Proposed edit", "Diff:", diff, "Apply? y/n (Esc declines)", cols, size.rows.to_u64(), false)
+        let frame = mcp.approval_frame("Proposed edit", "Diff:", diff, "Apply? y/n (Esc declines)", cols, size.rows.to_u64(), false)
         if frame.is_empty() { return .Err("cannot show the complete edit in this terminal; use --dry-run or a narrower edit") }
 
         // Show the complete proposal before offering the decision. Input queued
@@ -84,35 +84,35 @@ needs { std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Signals
         let footer = frame.rfind("\n") ?? 0
         if footer == 0 { return .Err("cannot draw edit review") }
         let body = frame[..footer]
-        let _ = info_draw(body, "")?
-        let pending = edit_review_clear(false)?
-        if edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
+        let _ = ui.info.draw(body, "")?
+        let pending = review_clear(false)?
+        if review_interrupted(watcher)? { return .Ok(.Cancel) }
         if pending is .Some(decision) { return .Ok(decision) }
-        if !edit_review_same_size(size)? { continue }
-        let _ = info_draw(frame, body)?
+        if !review_same_size(size)? { continue }
+        let _ = ui.info.draw(frame, body)?
 
-        let ready = ui_await_input(watcher, size) catch {
+        let ready = ui.await_input(watcher, size) catch {
             std.sys.IoError { .. } => return .Err("cannot wait for edit review input"),
         }
         if ready.is_none() { return .Ok(.Cancel) }
         if ready is .Some(false) { continue }
-        // ui_await_input can observe a key before noticing a simultaneous
+        // ui.await_input can observe a key before noticing a simultaneous
         // resize. Do not authorize against the old viewport.
-        if !edit_review_same_size(size)? { continue }
-        let key = ui_key()?
-        if key == "<ctrl-c>" || edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
+        if !review_same_size(size)? { continue }
+        let key = ui.ui_key()?
+        if key == "<ctrl-c>" || review_interrupted(watcher)? { return .Ok(.Cancel) }
         if key != "y" && key != "Y" { return .Ok(.Decline) }
-        if !edit_review_same_size(size)? { continue }
+        if !review_same_size(size)? { continue }
         // If Ctrl+C, EOF or a conflicting key arrived with y, do not apply.
-        let trailing = edit_review_clear(true)?
-        if edit_review_interrupted(watcher)? { return .Ok(.Cancel) }
+        let trailing = review_clear(true)?
+        if review_interrupted(watcher)? { return .Ok(.Cancel) }
         if trailing is .Some(decision) { return .Ok(decision) }
-        if !edit_review_same_size(size)? { continue }
+        if !review_same_size(size)? { continue }
         return .Ok(.Apply)
     }
 }
 
-pub fn edit_review(watcher: std.sys.SignalWatcher, diff: str) -> Result<EditDecision,str>
+pub fn review(watcher: std.sys.SignalWatcher, diff: str) -> Result<Decision,str>
 needs { std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if !edit_interactive() { return .Err("interactive edit review requires a terminal; use --dry-run") }
     let input = std.os.from_raw(0i32)
@@ -120,13 +120,13 @@ needs { std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Poll, std.sys.Clock, st
     let mode = std.sys.Tty.raw_mode(input) catch {
         std.sys.IoError { .. } => return .Err("cannot enter terminal edit review mode"),
     }
-    let result: Result<EditDecision,str> = match ui_write("\x1b[?1049h\x1b[?25l\x1b[?2004h") {
-        .Ok(_) => edit_review_view(watcher, diff),
+    let result: Result<Decision,str> = match ui.write("\x1b[?1049h\x1b[?25l\x1b[?2004h") {
+        .Ok(_) => review_view(watcher, diff),
         .Err(message) => .Err(message),
     }
     // Attempt both restorations even on failed setup, input, or drawing;
     // never release an approval unless both restorations succeeded.
-    let cleanup = ui_write("\x1b[?2004l\x1b[?1049l\x1b[?25h")
+    let cleanup = ui.write("\x1b[?2004l\x1b[?1049l\x1b[?25h")
     std.sys.Tty.restore(input, mode) catch {
         std.sys.IoError { .. } => return .Err("cannot restore terminal after edit review"),
     }

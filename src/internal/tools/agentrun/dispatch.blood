@@ -1,35 +1,35 @@
-namespace harness
+namespace tools.agentrun
 
 // Session-scoped producers must be disarmed before discarding their ledger.
-priv fn background_reset() needs { SwarmNative, McpNative } {
+pub fn background_reset() needs { swarm.Native, mcp.Native } {
     background_team_reset()
-    let _ = local_native("b3_reset", "{}")
+    let _ = tools.local_native("b3_reset", "{}")
     background_event_reset()
 }
 
-priv fn background_tick() needs { SwarmNative } {
+pub fn background_tick() needs { swarm.Native } {
     background_team_tick()
 }
 
-priv fn background_delegate_call(c: CodeCall) -> bool {
-    local_contains("spawn_agent,swarm_run,continue_agent,wait_agent,cancel_agent", c.name) && background_requested(c.arguments)
+pub fn background_delegate_call(c: codemode.Call) -> bool {
+    tools.local_contains("spawn_agent,swarm_run,continue_agent,wait_agent,cancel_agent", c.name) && background_requested(c.arguments)
 }
 
 // Retain only the approved advanced lifecycle pairs. Never copy another
 // tool's payload (e.g. memory, file contents or builder results) into history.
-priv fn background_remember_call(mut s: ChatState, call: CodeCall, result: str) -> Result<(),str> {
+pub fn background_remember_call(mut s: app.chat.State, call: codemode.Call, result: str) -> Result<(),str> {
     if !background_delegate_call(call) || background_trace(call.name, result).is_none() { return .Ok(()) }
     let prefix = "{\"messages\":["
-    let wire = code_replay("$prefix]}", [call.clone()], [result.clone()], "")?
+    let wire = codemode.code_replay("$prefix]}", [call.clone()], [result.clone()], "")?
     if !s.background_replay.is_empty() { s.background_replay.push(",") }
     s.background_replay.push(wire[prefix.len()..wire.len() - 2])
     .Ok(())
 }
 
-priv fn background_team_ready(cfg: CliConfig, s: ChatState, call: CodeCall) -> Result<WorkspaceRoster,str>
-needs { SwarmNative, ProfileNative, std.sys.Env } {
+priv fn background_team_ready(cfg: cmd.CliConfig, s: app.chat.State, call: codemode.Call) -> Result<tools.workspace.Roster,str>
+needs { swarm.Native, agents.profile.Native, std.sys.Env } {
     let request = background_launch_parse(call.name, call.arguments, s.swarm_cap, !s.worker_readers.is_empty())?
-    let members: Vec<SwarmReady> = []
+    let members: Vec<swarm.Ready> = []
     let readers: Vec<str> = []
     let routes: Vec<BackgroundRoute> = []
     for row in request.rows {
@@ -37,38 +37,38 @@ needs { SwarmNative, ProfileNative, std.sys.Env } {
         let route = background_route_resolve(cfg, row.model)?
         let profile = background_route_worker(cfg, row.agent, route)?
         if !request.cwd.is_empty() {
-            let names = workspace_profile_readers(profile, s.worker_readers)
+            let names = tools.workspace.profile_readers(profile, s.worker_readers)
             if names.is_empty() { return .Err("no effective workspace read tools for w0$n") }
             readers.push(move names)
         }
-        members.push(SwarmReady {
+        members.push(swarm.Ready {
             id: "w0$n", agent: row.agent.clone(), model: route.selector.clone(),
             system: profile.system.clone(), prompt: row.prompt.clone(),
-            max_turns: std.num.min(FOREGROUND_ROSTER_TURNS, effective_max_turns(profile.max_turns)),
+            max_turns: std.num.min(swarm.FOREGROUND_ROSTER_TURNS, llm.engine.effective_max_turns(profile.max_turns)),
         })
         routes.push(move route)
     }
-    .Ok(WorkspaceRoster { members: move members, readers: move readers, background_routes: move routes,
+    .Ok(tools.workspace.Roster { members: move members, readers: move readers, background_routes: move routes,
                    cwd: request.cwd.clone(), wake: request.wake })
 }
 
-priv fn background_solo_note(cfg: CliConfig, s: ChatState, call: CodeCall, req: str) -> Result<str,str>
-needs { SwarmNative, McpNative, ProfileNative, std.sys.Env } {
+priv fn background_solo_note(cfg: cmd.CliConfig, s: app.chat.State, call: codemode.Call, req: str) -> Result<str,str>
+needs { swarm.Native, mcp.Native, agents.profile.Native, std.sys.Env } {
     if call.name == "spawn_agent" {
         let _ = background_launch_parse(call.name, call.arguments, s.spawn_cap, !s.worker_readers.is_empty())?
     }
     // Continuations take their identity, route and maximum scope from the
     // current generation under the manager lock, not from the new prompt.
-    let agent = local_native("b3_name", req)?
-    let pin = local_native("b3_model", req)?
+    let agent = tools.local_native("b3_name", req)?
+    let pin = tools.local_native("b3_model", req)?
     let route = background_route_resolve(cfg, pin)?
     let profile = background_route_worker(cfg, agent, route)?
-    let grant = local_native("b3_scope", req)?
-    let note = if grant.is_empty() { local_native("b3_note", req)? } else {
-        let readers = workspace_profile_readers(profile, grant)
+    let grant = tools.local_native("b3_scope", req)?
+    let note = if grant.is_empty() { tools.local_native("b3_note", req)? } else {
+        let readers = tools.workspace.profile_readers(profile, grant)
         if readers.is_empty() { return .Err("worker has no approved workspace tools") }
         let csv = std.json.encode(readers)
-        local_native("b3_note", "${req[..req.len() - 1]},\"workspace_readers\":$csv}")?
+        tools.local_native("b3_note", "${req[..req.len() - 1]},\"workspace_readers\":$csv}")?
     }
     .Ok("$note\nExecution deadline: 120s per generation.")
 }
@@ -79,16 +79,16 @@ priv fn background_wait_budget(raw: str) -> u64 fails { std.json.Bad } {
     value.as_u64()?
 }
 
-priv fn background_solo_wait(watcher: std.sys.SignalWatcher, mut s: ChatState, call: CodeCall, req: str) -> Result<str,str>
-needs { McpNative, MdParser, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.os.Libc } {
+priv fn background_solo_wait(watcher: std.sys.SignalWatcher, mut s: app.chat.State, call: codemode.Call, req: str) -> Result<str,str>
+needs { mcp.Native, render.markdown.Parser, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.os.Libc } {
     let wait = background_wait_budget(call.arguments) catch { _ => return .Err("invalid background wait") }
     if wait > 30 { return .Err("background wait must be between 0 and 30 seconds") }
-    let timeout = if s.timeout == 0 { CHAT_TRANSFER_DEFAULT_NS } else { s.timeout }
+    let timeout = if s.timeout == 0 { app.chat.TRANSFER_DEFAULT_NS } else { s.timeout }
     let deadline = std.num.min(std.sys.Clock.now() + wait * 1000000000, s.start + timeout)
     loop {
         // Native collect does not wait. It claims delivery only on terminal
         // success; a timeout or Ctrl-C leaves the work and its notice intact.
-        let status = local_native("b3_collect", req)?
+        let status = tools.local_native("b3_collect", req)?
         let now = std.sys.Clock.now()
         if now >= deadline || (background_team_terminal(status) catch { _ => .Err("invalid worker status") })? {
             return .Ok(move status)
@@ -111,64 +111,64 @@ priv fn background_steering_scope(status: str, control: BackgroundTeamControl) -
     "${control.handle}, generation 1, w0$n$pin\nQueue one instruction at the next safe point. No new generation, tools or deadline."
 }
 
-priv fn background_dispatch(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, call: CodeCall) -> Result<str,str>
-needs { SwarmNative, McpNative, MdParser, ProfileNative, SessionNative, std.sys.Env, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.os.Libc } {
+pub fn background_dispatch(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, call: codemode.Call) -> Result<str,str>
+needs { swarm.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, session.Native, std.sys.Env, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.os.Libc } {
     if !s.background_enabled || s.spawn_cap == 0 || s.swarm_cap < 2 || s.provider != "chatgpt" || s.model != s.launch_model {
         return .Err("advanced delegation is unavailable")
     }
-    let _ = code_chat_signal(watcher)?
+    let _ = codemode.chat_signal(watcher)?
     background_tick()
     if call.name == "swarm_run" {
-        if background_team_busy() || local_native("agent_idle", "{}")? != "idle" { return .Err("workers are still active") }
+        if background_team_busy() || tools.local_native("agent_idle", "{}")? != "idle" { return .Err("workers are still active") }
         let roster = background_team_ready(cfg, s, call)?
-        let fd = if roster.cwd.is_empty() { -1i64 } else { workspace_read_open(roster.cwd)? }
-        defer { if fd >= 0 { workspace_read_close(fd) } }
-        if fd >= 0 { roster.cwd = workspace_read_native("root", fd, "", "")? }
+        let fd = if roster.cwd.is_empty() { -1i64 } else { tools.workspace.read_open(roster.cwd)? }
+        defer { if fd >= 0 { tools.workspace.read_close(fd) } }
+        if fd >= 0 { roster.cwd = tools.workspace.read_native("root", fd, "", "")? }
         let scope = background_team_scope(roster)
         if !background_consent(watcher, mut s, call, scope)? { return .Ok("Tool call denied by user") }
-        let _ = code_chat_signal(watcher)?
+        let _ = codemode.chat_signal(watcher)?
         let count = roster.members.len()
         let receipt = background_team_launch(roster, s.guard_path, s.base, fd, s.swarm_cap)?
-        continuity_worker_observe(mut s, call, receipt, count)
+        session.continuity.worker_observe(mut s, call, receipt, count)
         return .Ok(move receipt)
     }
-    let handle = code_trace_field(std.json.Cursor.new(call.arguments), "handle") catch { _ => "" }
+    let handle = codemode.trace_field(std.json.Cursor.new(call.arguments), "handle") catch { _ => "" }
     if handle.starts_with("team-") {
         if call.name == "continue_agent" {
             let control = (background_team_control_parse(call) catch { _ => .Err(BACKGROUND_BAD_TEAM_CONTROL) })?
             if control.prompt.len() > 8192 { return .Err("steering instruction exceeds 8 KiB") }
-            let status = swarm_native("b3_team_status", handle)?
+            let status = swarm.native("b3_team_status", handle)?
             let scope = background_steering_scope(status, control) catch { _ => "" }
             if scope.is_empty() { return .Err("background member is not running") }
             if !background_consent(watcher, mut s, call, scope)? { return .Ok("Tool call denied by user") }
         }
         let receipt = background_team_control(watcher, mut s, call)?
-        continuity_worker_observe(mut s, call, receipt)
+        session.continuity.worker_observe(mut s, call, receipt)
         return .Ok(move receipt)
     }
-    let req = local_request(call.name, call.arguments)
+    let req = tools.local_request(call.name, call.arguments)
     if call.name == "wait_agent" || call.name == "cancel_agent" {
         let receipt = if call.name == "wait_agent" { background_solo_wait(watcher, mut s, call, req)? }
-                      else { local_native("b3_call", req)? }
-        continuity_worker_observe(mut s, call, receipt)
+                      else { tools.local_native("b3_call", req)? }
+        session.continuity.worker_observe(mut s, call, receipt)
         return .Ok(move receipt)
     }
     if background_team_busy() { return .Err("a team is still active") }
     let scope = background_solo_note(cfg, s, call, req)?
-    defer { let _ = local_native("agent_forget", "{}") }
+    defer { let _ = tools.local_native("agent_forget", "{}") }
     if !background_consent(watcher, mut s, call, scope)? { return .Ok("Tool call denied by user") }
-    let _ = code_chat_signal(watcher)?
-    let receipt = local_native("b3_confirmed", req)?
-    continuity_worker_observe(mut s, call, receipt)
+    let _ = codemode.chat_signal(watcher)?
+    let receipt = tools.local_native("b3_confirmed", req)?
+    session.continuity.worker_observe(mut s, call, receipt)
     .Ok(move receipt)
 }
 
 test "B3 replay retains only actual delegation pairs in mixed tool batches" {
-    let s = ChatState { model: "fixture" }
-    let calls: Vec<CodeCall> = [
-        CodeCall { name: "spawn_agent", id: "launched", arguments: r#"{"background":true}"# },
-        CodeCall { name: "memory_recall", id: "private", arguments: "{}" },
-        CodeCall { name: "wait_agent", id: "invalid", arguments: r#"{"handle":"agent-7"}"# },
+    let s = app.chat.State { model: "fixture" }
+    let calls: Vec<codemode.Call> = [
+        codemode.Call { name: "spawn_agent", id: "launched", arguments: r#"{"background":true}"# },
+        codemode.Call { name: "memory_recall", id: "private", arguments: "{}" },
+        codemode.Call { name: "wait_agent", id: "invalid", arguments: r#"{"handle":"agent-7"}"# },
     ]
     let receipt = r#"{"handle":"agent-7","generation":1,"status":"running"}"#
     assert background_remember_call(mut s, calls[0], receipt).is_ok()

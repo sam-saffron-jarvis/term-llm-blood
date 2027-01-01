@@ -1,41 +1,41 @@
-namespace harness
+namespace app.chat
 
-priv fn chat_model_select(cfg: CliConfig, selector: str) -> Result<(str,str),str> {
-    let selector = ask_flag_trim_space(selector)
+priv fn model_select(cfg: cmd.CliConfig, selector: str) -> Result<(str,str),str> {
+    let selector = app.ask.flag_trim_space(selector)
     let invalid = "Usage: /model provider:model"
     if selector.len() > 385 { return .Err(invalid) }
     let at = selector.find(":") ?? return .Err(invalid)
     let provider = selector[0..at].clone()
     let explicit = selector[at + 1..selector.len()].clone()
-    if !pv_selector_valid_name(provider) || !pv_selector_valid_model(explicit) || explicit.contains("://") {
+    if !llm.factory.selector_valid_name(provider) || !llm.factory.selector_valid_model(explicit) || explicit.contains("://") {
         return .Err(invalid)
     }
     // Do not interpret a missing catalog as permission to use launch defaults.
-    if !pv_known(cfg, provider) { return .Err("unsupported provider") }
-    let model = resolve_model(cfg, provider, explicit)?
+    if !llm.factory.known(cfg, provider) { return .Err("unsupported provider") }
+    let model = config.resolve_model(cfg, provider, explicit)?
     .Ok((move provider, move model))
 }
 
 // True signals a committed cross-provider switch; false is a same-key update.
-priv fn chat_model_apply(mut s: ChatState, cfg: CliConfig, path: str, selector: str) -> Result<bool,str>
-needs { ConfigYaml, ImageNative, std.sys.Env } {
+pub fn model_apply(mut s: State, cfg: cmd.CliConfig, path: str, selector: str) -> Result<bool,str>
+needs { config.Yaml, image.Native, std.sys.Env } {
     if s.busy { return .Err("Cannot switch models while streaming") }
     if s.spawn_cap > 0 || s.swarm_cap > 0 {
         return .Err("Cannot switch models while native chat delegation is enabled")
     }
-    let (provider, model) = chat_model_select(cfg, selector)?
+    let (provider, model) = model_select(cfg, selector)?
     // Profile loading rejects policies it cannot represent. Apply the captured
     // effective list to the resolved pair, including any provider normalization.
     if !s.builtin_models.is_empty() {
-        let role = AgentProfile { source: "builtin", allowed_models: s.builtin_models.clone() }
-        let _ = builtin_model_check(role, provider, model)?
+        let role = agents.profile.AgentProfile { source: "builtin", allowed_models: s.builtin_models.clone() }
+        let _ = agents.builtin.model_check(role, provider, model)?
     }
     let cross = provider != s.provider
-    // Same-key changes bypass pv_open's native switch validator. A named
+    // Same-key changes bypass llm.factory.open's native switch validator. A named
     // launch-only binding is not permission to use another model.
-    if !cross && model != s.model && (s.base.starts_with(ZEN_NAMED_DIRECT_ROUTE) ||
-        s.base.starts_with(OC_DIRECT_ROUTE) || s.base.starts_with(OC_NAMED_SCOPED_ROUTE) ||
-        s.base.starts_with(OPENAI_SCOPED_ROUTE) || s.base.starts_with(ZEN_SCOPED_ROUTE)) {
+    if !cross && model != s.model && (s.base.starts_with(llm.factory.ZEN_NAMED_DIRECT_ROUTE) ||
+        s.base.starts_with(llm.factory.OPENCODE_DIRECT_ROUTE) || s.base.starts_with(llm.factory.OPENCODE_NAMED_SCOPED_ROUTE) ||
+        s.base.starts_with(llm.factory.OPENAI_SCOPED_ROUTE) || s.base.starts_with(llm.factory.ZEN_SCOPED_ROUTE)) {
         return .Err("Cannot switch models on a launch-only provider route")
     }
     if cross {
@@ -49,11 +49,11 @@ needs { ConfigYaml, ImageNative, std.sys.Env } {
         }
         // These local tools can start a child on the launch-pinned route.
         for name in ["spawn_agent", "queue_agent", "continue_agent"] {
-            if local_contains(s.local_names, name) { return .Err("Cannot switch providers with local agent tools enabled") }
+            if tools.local_contains(s.local_names, name) { return .Err("Cannot switch providers with local agent tools enabled") }
         }
     }
-    let limit = footer_config_limit(cfg.pv_json, provider, model) catch { std.json.Bad { .. } => 0 }
-    let base = if cross { pv_open(path, provider, model, true, false, true)? } else { s.base.clone() }
+    let limit = tui.chat.footer.config_limit(cfg.pv_json, provider, model) catch { std.json.Bad { .. } => 0 }
+    let base = if cross { llm.factory.open(path, provider, model, true, false, true)? } else { s.base.clone() }
     // Native rebind leaves the old route intact on error. Nothing that can
     // reject the switch remains after binding succeeds.
     s.provider = move provider
@@ -63,7 +63,7 @@ needs { ConfigYaml, ImageNative, std.sys.Env } {
     .Ok(cross)
 }
 
-priv const CHAT_MODEL_TEST_INDEX: str = r#"{
+priv const MODEL_TEST_INDEX: str = r#"{
   "ollama":{"enabled":true,"allowed_models":["old:1","repo/model:2:more","without-budget"],"input_budgets":{"repo/model:2:more":8192}},
   "other":{"enabled":true,"allowed_models":[]},
   "chatgpt":{"enabled":true,"allowed_models":[]},
@@ -72,61 +72,61 @@ priv const CHAT_MODEL_TEST_INDEX: str = r#"{
 }"#
 
 test "chat model selectors split on the first colon and never use implicit defaults" {
-    let cfg = CliConfig { pv_json: CHAT_MODEL_TEST_INDEX, provider: "off:unrelated", model: "unrelated",
+    let cfg = cmd.CliConfig { pv_json: MODEL_TEST_INDEX, provider: "off:unrelated", model: "unrelated",
         pv_override_name: "other", pv_override_model: "ignored" }
-    assert chat_model_select(cfg, "  ollama:repo/model:2:more  ") == .Ok(("ollama", "repo/model:2:more"))
-    assert chat_model_select(cfg, "other:repo/model:2:more") == .Ok(("other", "repo/model:2:more"))
-    assert chat_model_select(cfg, "zen:bigpickle") == .Ok(("zen", "big-pickle"))
-    assert chat_model_select(cfg, "zen:other").error()?.contains("allowed_models")
-    assert chat_model_select(cfg, "off:ok").error()? == "provider is disabled"
+    assert model_select(cfg, "  ollama:repo/model:2:more  ") == .Ok(("ollama", "repo/model:2:more"))
+    assert model_select(cfg, "other:repo/model:2:more") == .Ok(("other", "repo/model:2:more"))
+    assert model_select(cfg, "zen:bigpickle") == .Ok(("zen", "big-pickle"))
+    assert model_select(cfg, "zen:other").error()?.contains("allowed_models")
+    assert model_select(cfg, "off:ok").error()? == "provider is disabled"
     for bad in ["other", ":tag", "other:", "other: two", "other:two words", "other:http://example.invalid", "other:x\u{0}y"] {
-        assert chat_model_select(cfg, bad).error()? == "Usage: /model provider:model"
+        assert model_select(cfg, bad).error()? == "Usage: /model provider:model"
     }
-    assert chat_model_select(cfg, "Other:tag").error()? == "unsupported provider"
-    assert chat_model_select(CliConfig {}, "ollama:tag").is_err()
+    assert model_select(cfg, "Other:tag").error()? == "unsupported provider"
+    assert model_select(cmd.CliConfig {}, "ollama:tag").is_err()
     let name = std.text.repeat("a", 129)
     let model = std.text.repeat("b", 257)
-    assert chat_model_select(cfg, "$name:tag").error()? == "Usage: /model provider:model"
-    assert chat_model_select(cfg, "other:$model").error()? == "Usage: /model provider:model"
+    assert model_select(cfg, "$name:tag").error()? == "Usage: /model provider:model"
+    assert model_select(cfg, "other:$model").error()? == "Usage: /model provider:model"
 }
 
 test "chat same-key switch preserves opened base and checks the full resolved agent policy" {
-    provide { ConfigYaml, ImageNative, std.sys.SystemEnv } {
-        let cfg = CliConfig { pv_json: CHAT_MODEL_TEST_INDEX }
-        let s = ChatState { provider: "zen", model: "old", base: "native:/zen", context_limit: 100,
+    provide { config.Yaml, image.Native, std.sys.SystemEnv } {
+        let cfg = cmd.CliConfig { pv_json: MODEL_TEST_INDEX }
+        let s = State { provider: "zen", model: "old", base: "native:/zen", context_limit: 100,
             local_names: "spawn_agent", agent_label: "test", builtin_models: ["ollama:*", "zen:big-pickle"],
-            history: [ChatMsg { role: "user", text: "keep this" }], notice: "unchanged" }
+            history: [Msg { role: "user", text: "keep this" }], notice: "unchanged" }
         // No FFI open should happen on this path, regardless of config path.
-        assert chat_model_apply(mut s, cfg, "not-opened", "zen:bigpickle") == .Ok(false)
+        assert model_apply(mut s, cfg, "not-opened", "zen:bigpickle") == .Ok(false)
         assert s.provider == "zen" && s.model == "big-pickle" && s.base == "native:/zen" && s.context_limit == 4096
         assert s.agent_label == "test" && s.local_names == "spawn_agent" && s.notice == "unchanged"
         assert s.history.len() == 1 && s.history[0].text == "keep this"
-        let local = ChatState { model: "old:1", base: "http://127.0.0.1:10080/v1", context_limit: 100 }
-        assert chat_model_apply(mut local, cfg, "not-opened", "ollama:repo/model:2:more") == .Ok(false)
+        let local = State { model: "old:1", base: "http://127.0.0.1:10080/v1", context_limit: 100 }
+        assert model_apply(mut local, cfg, "not-opened", "ollama:repo/model:2:more") == .Ok(false)
         assert local.model == "repo/model:2:more" && local.context_limit == 8192
-        assert chat_model_apply(mut local, cfg, "not-opened", "ollama:without-budget") == .Ok(false)
+        assert model_apply(mut local, cfg, "not-opened", "ollama:without-budget") == .Ok(false)
         assert local.base == "http://127.0.0.1:10080/v1" && local.context_limit == 0
-        let chatgpt = ChatState { provider: "chatgpt", model: "gpt-old", base: "chatgpt:/fixture" }
-        assert chat_model_apply(mut chatgpt, cfg, "not-opened", "chatgpt:gpt-new") == .Ok(false)
+        let chatgpt = State { provider: "chatgpt", model: "gpt-old", base: "chatgpt:/fixture" }
+        assert model_apply(mut chatgpt, cfg, "not-opened", "chatgpt:gpt-new") == .Ok(false)
         assert chatgpt.model == "gpt-new" && chatgpt.base == "chatgpt:/fixture"
     }
 }
 
 test "rejected chat model switches leave the open route intact" {
-    provide { ConfigYaml, ImageNative, std.sys.SystemEnv } {
-        let cfg = CliConfig { pv_json: CHAT_MODEL_TEST_INDEX }
-        let s = ChatState { model: "old:1", base: "retained", context_limit: 100,
+    provide { config.Yaml, image.Native, std.sys.SystemEnv } {
+        let cfg = cmd.CliConfig { pv_json: MODEL_TEST_INDEX }
+        let s = State { model: "old:1", base: "retained", context_limit: 100,
             builtin_models: ["ollama:old:1", "other:ok:tag", "chatgpt:*"], notice: "unchanged" }
-        assert chat_model_apply(mut s, cfg, "not-opened", "not-qualified").is_err()
-        assert chat_model_apply(mut s, cfg, "not-opened", "ollama:denied").error()?.contains("provider allowed_models")
-        assert chat_model_apply(mut s, cfg, "not-opened", "other:ok:tag:extra").error()?.contains("agent model")
-        assert chat_model_apply(mut s, cfg, "not-opened", "chatgpt:gpt-safe").error()? == "Cannot switch into ChatGPT in this session"
+        assert model_apply(mut s, cfg, "not-opened", "not-qualified").is_err()
+        assert model_apply(mut s, cfg, "not-opened", "ollama:denied").error()?.contains("provider allowed_models")
+        assert model_apply(mut s, cfg, "not-opened", "other:ok:tag:extra").error()?.contains("agent model")
+        assert model_apply(mut s, cfg, "not-opened", "chatgpt:gpt-safe").error()? == "Cannot switch into ChatGPT in this session"
         for local_names in ["spawn_agent,glob", "glob,queue_agent", "continue_agent"] {
             s.local_names = local_names.clone()
-            assert chat_model_apply(mut s, cfg, "not-opened", "other:ok:tag").error()? == "Cannot switch providers with local agent tools enabled"
+            assert model_apply(mut s, cfg, "not-opened", "other:ok:tag").error()? == "Cannot switch providers with local agent tools enabled"
         }
         s.busy = true
-        assert chat_model_apply(mut s, cfg, "not-opened", "ollama:old:1").error()? == "Cannot switch models while streaming"
+        assert model_apply(mut s, cfg, "not-opened", "ollama:old:1").error()? == "Cannot switch models while streaming"
         assert s.provider == "ollama" && s.model == "old:1" && s.base == "retained" && s.context_limit == 100
         assert s.notice == "unchanged"
     }
@@ -134,9 +134,9 @@ test "rejected chat model switches leave the open route intact" {
 
 
 test "scoped native chat delegation pins the launch route" {
-    provide { ConfigYaml, ImageNative, std.sys.SystemEnv } {
-        let s = ChatState { model: "gpt-fixture", provider: "chatgpt", spawn_cap: 2, swarm_cap: 4 }
-        assert chat_model_apply(mut s, CliConfig {}, "not-opened", "chatgpt:another").error()? ==
+    provide { config.Yaml, image.Native, std.sys.SystemEnv } {
+        let s = State { model: "gpt-fixture", provider: "chatgpt", spawn_cap: 2, swarm_cap: 4 }
+        assert model_apply(mut s, cmd.CliConfig {}, "not-opened", "chatgpt:another").error()? ==
             "Cannot switch models while native chat delegation is enabled"
         assert s.provider == "chatgpt" && s.model == "gpt-fixture"
     }

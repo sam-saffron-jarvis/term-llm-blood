@@ -1,24 +1,24 @@
-namespace harness
+namespace codemode
 
 // The native supervisor probes pending process signals without consuming
 // them, so chat can take its normal exit path when control returns.
-priv fn code_chat_signal(watcher: std.sys.SignalWatcher) -> Result<(),str>
+pub fn chat_signal(watcher: std.sys.SignalWatcher) -> Result<(),str>
 needs { std.sys.Signals } {
     let pending = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("exit") }
     if pending.is_some() { return .Err("exit") }
     .Ok(())
 }
 
-priv fn code_chat_call(watcher: std.sys.SignalWatcher, name: str, args: str, read_mask: u64, budget_ms: u64 = 2250) -> Result<str,str>
-needs { CodeNative, std.sys.Signals } {
-    let _ = code_chat_signal(watcher)?
-    let receipt = code_native(name,args,read_mask,budget_ms)
-    let _ = code_chat_signal(watcher)?
+priv fn chat_call(watcher: std.sys.SignalWatcher, name: str, args: str, read_mask: u64, budget_ms: u64 = 2250) -> Result<str,str>
+needs { Native, std.sys.Signals } {
+    let _ = chat_signal(watcher)?
+    let receipt = native(name,args,read_mask,budget_ms)
+    let _ = chat_signal(watcher)?
     .Ok(move receipt)
 }
 
-priv fn code_chat_turn_budget(s: ChatState) -> Result<u64,str> needs { std.sys.Clock } {
-    let timeout = if s.timeout == 0 { CHAT_TRANSFER_DEFAULT_NS } else { s.timeout }
+priv fn chat_turn_budget(s: app.chat.State) -> Result<u64,str> needs { std.sys.Clock } {
+    let timeout = if s.timeout == 0 { app.chat.TRANSFER_DEFAULT_NS } else { s.timeout }
     let elapsed = std.sys.Clock.now() - s.start
     if elapsed >= timeout || timeout - elapsed < 1000000 { return .Err("chat timeout: deadline exceeded") }
     .Ok(std.num.min(if s.code_bridge_epoch != 0 { 180000 } else { 2250 }, (timeout - elapsed) / 1000000))
@@ -26,13 +26,13 @@ priv fn code_chat_turn_budget(s: ChatState) -> Result<u64,str> needs { std.sys.C
 
 // Resolve named worker policy before any approval or child request. The
 // native host separately limits the scoped child's route, tools and lifecycle.
-priv fn foreground_agent_interactive(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, call: CodeCall) -> Result<str,str>
-needs { ImageNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
-    let agent = match local_native("agent_name", local_request(call.name, call.arguments)) {
+priv fn foreground_agent_interactive(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, call: Call) -> Result<str,str>
+needs { image.Native, render.markdown.Parser, mcp.Native, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let agent = match tools.local_native("agent_name", tools.local_request(call.name, call.arguments)) {
         .Ok(value) => value,
         .Err(error) => return .Ok("Tool error: $error"),
     }
-    let profile = match delegation_worker_profile(cfg, agent, s.launch_model) {
+    let profile = match tools.agentrun.delegation_worker_profile(cfg, agent, s.launch_model) {
         .Ok(value) => value,
         .Err(error) => return .Ok("Tool error: $error"),
     }
@@ -40,33 +40,33 @@ needs { ImageNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
     // not a new grant. A scoped call must never silently become tool-less.
     let readers = ""
     if !s.worker_readers.is_empty() {
-        let scope = match local_native("agent_scope", local_request(call.name, call.arguments)) {
+        let scope = match tools.local_native("agent_scope", tools.local_request(call.name, call.arguments)) {
             .Ok(value) => value,
             .Err(error) => return .Ok("Tool error: $error"),
         }
         if !scope.is_empty() {
-            readers = workspace_profile_readers(profile, scope)
+            readers = tools.workspace.profile_readers(profile, scope)
             if readers.is_empty() { return .Ok("Tool error: worker has no approved workspace tools") }
         }
     }
-    let _ = code_chat_signal(watcher)?
-    local_interactive(watcher, mut s, call, readers)
+    let _ = chat_signal(watcher)?
+    tools.local_interactive(watcher, mut s, call, readers)
 }
 
 // Explicit single builds use the same foreground supervisor as teams, with
 // one job and no board tools. No builder ever enters the resumable pool.
-priv fn foreground_swarm_interactive(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, call: CodeCall) -> Result<str,str>
-needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+priv fn foreground_swarm_interactive(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, call: Call) -> Result<str,str>
+needs { swarm.Native, render.markdown.Parser, mcp.Native, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     // Calls dispatch serially. No single launch can start while this team is
     // supervised, and the native check rejects surviving individual workers.
-    match local_native("agent_idle", "{}") {
+    match tools.local_native("agent_idle", "{}") {
         .Ok(state) => { if state != "idle" { return .Ok("Tool error: individual workers are still active") } },
         .Err(error) => return .Ok("Tool error: $error"),
     }
     let request = if call.name == "spawn_agent" {
-        build_spawn_ready(cfg, s.launch_model, call.arguments, s.worker_build)
+        tools.agentrun.builder.spawn_ready(cfg, s.launch_model, call.arguments, s.worker_build)
     } else {
-        build_roster_ready(cfg, s.launch_model, call.arguments, s.swarm_cap, s.worker_readers, s.worker_build)
+        tools.workspace.build_roster_ready(cfg, s.launch_model, call.arguments, s.swarm_cap, s.worker_readers, s.worker_build)
     }
     let roster = match request {
         .Ok(value) => value,
@@ -78,25 +78,25 @@ needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
     // Keep the same concrete directory pinned across the approval modal,
     // launch, supervision and teardown, including denial and cancellation.
     let workspace = if roster.cwd.is_empty() { -1i64 } else {
-        match workspace_read_open(roster.cwd) {
+        match tools.workspace.read_open(roster.cwd) {
             .Ok(fd) => fd,
             .Err(error) => return .Ok("Tool error: $error"),
         }
     }
-    defer { if workspace >= 0 { workspace_read_close(workspace) } }
+    defer { if workspace >= 0 { tools.workspace.read_close(workspace) } }
     let approved = if roster.build {
-        let .Ok(source) = workspace_read_native("root", workspace, "", "") else {
+        let .Ok(source) = tools.workspace.read_native("root", workspace, "", "") else {
             return .Ok("Tool error: approved build source unavailable")
         }
-        build_consent(watcher, mut s, call.name, call.arguments, source, roster.build_tools.view_of(), roster.test_command)?
-    } else if workspace < 0 { foreground_swarm_consent(watcher, mut s, call.arguments)? }
-        else { workspace_swarm_consent(watcher, mut s, call.arguments, roster.cwd, roster.readers.view_of())? }
+        swarm.build_consent(watcher, mut s, call.name, call.arguments, source, roster.build_tools.view_of(), roster.test_command)?
+    } else if workspace < 0 { swarm.foreground_swarm_consent(watcher, mut s, call.arguments)? }
+        else { swarm.workspace_swarm_consent(watcher, mut s, call.arguments, roster.cwd, roster.readers.view_of())? }
     if !approved { return .Ok("Tool call denied by user") }
-    let _ = code_chat_signal(watcher)?
+    let _ = chat_signal(watcher)?
     let outcome = if roster.build {
-        foreground_build_run(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.build_tools.view_of(), roster.test_command)
+        swarm.foreground_build_run(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.build_tools.view_of(), roster.test_command)
     } else {
-        foreground_swarm_run(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.readers.view_of())
+        swarm.foreground_swarm_run(watcher, roster.members.view_of(), s.guard_path, s.base, workspace, roster.readers.view_of())
     }
     match outcome {
         .Ok(value) => .Ok(value),
@@ -108,8 +108,8 @@ needs { SwarmNative, MdParser, McpNative, ProfileNative, std.sys.Env, std.sys.Cl
 }
 
 // Tool exposure is opt-in. Reuse chat transport for every continuation.
-priv fn code_turn(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, base: str, initial: str, activation: str = "") -> Result<AskStream,str>
-needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNative, SwarmNative, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+pub fn turn(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, base: str, initial: str, activation: str = "") -> Result<app.ask.Stream,str>
+needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile.Native, session.Native, swarm.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     s.background_replay = ""
     s.continuity_state.pending.clear()
     s.continuity_state.paired_actions.clear()
@@ -119,14 +119,14 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
         // observations have a separate durable lifecycle.
         if !finished { s.continuity_state.pending.clear(); s.continuity_state.paired_actions.clear() }
     }
-    let search_defs = skill_search_defs(s.skill_run)
+    let search_defs = skills.search_defs(s.skill_run)
     let search_enabled = !search_defs.is_empty()
-    // With no advertised tools, keep chat_submit's existing failed-turn path.
+    // With no advertised tools, keep tui.chat.submit's existing failed-turn path.
     if !search_enabled && !s.code_enabled && s.mcp.is_empty() && s.local_names.is_empty() && s.installed_profile_defs.is_empty() {
-        let wire = chat_skill_wire(initial, activation)?
-        return chat_transfer(watcher,mut s,base,wire)
+        let wire = app.chat.skill_wire(initial, activation)?
+        return app.chat.transfer(watcher,mut s,base,wire)
     }
-    let body = if s.code_enabled { code_tools(initial, code_bridge_active(s), s.code_bridge_team_cap >= 2)? } else { initial.clone() }
+    let body = if s.code_enabled { code_tools(initial, bridge_active(s), s.code_bridge_team_cap >= 2)? } else { initial.clone() }
     if !s.local_names.is_empty() {
         // /model can change the winning model between turns, not the provider
         // or its opened transport. Pass the same selector as this turn uses.
@@ -136,34 +136,34 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
         let provider = if crossed { s.launch_provider } else { s.provider }
         let model = if crossed { s.launch_model } else { s.model }
         let route = std.json.encode("$provider:$model")
-        let _ = local_native("turn","{\"provider\":$route}")?
+        let _ = tools.local_native("turn","{\"provider\":$route}")?
         // Keep the trusted reader catalog intact across saved-session switches.
-        let defs = build_spawn_schema(s.local_defs, s.worker_build)?
+        let defs = tools.agentrun.builder.spawn_schema(s.local_defs, s.worker_build)?
         let merged = if s.background_enabled {
-            mcp_body(body, background_tools_schema(defs)?)?
-        } else { mcp_body(body, defs)? }
+            mcp.mcp_body(body, tools.agentrun.background_tools_schema(defs)?)?
+        } else { mcp.mcp_body(body, defs)? }
         body = move merged
     }
     if s.swarm_cap >= 2 {
-        let defs = if s.background_enabled { background_swarm_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build) }
-                   else { build_roster_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build) }
-        let merged = mcp_body(body, defs)?
+        let defs = if s.background_enabled { swarm.background_swarm_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build) }
+                   else { swarm.build_roster_schema(s.swarm_cap, !s.worker_readers.is_empty(), s.worker_build) }
+        let merged = mcp.mcp_body(body, defs)?
         body = move merged
     }
-    if !s.mcp.is_empty() { let merged = mcp_body(body,s.mcp)?; body = move merged }
+    if !s.mcp.is_empty() { let merged = mcp.mcp_body(body,s.mcp)?; body = move merged }
     if s.installed_profile_enabled && !s.installed_profile_defs.is_empty() {
-        let merged = mcp_body(body, s.installed_profile_defs)?
+        let merged = mcp.mcp_body(body, s.installed_profile_defs)?
         body = move merged
     }
-    if search_enabled { let merged = mcp_body(body,search_defs)?; body = move merged }
+    if search_enabled { let merged = mcp.mcp_body(body,search_defs)?; body = move merged }
     let input: u64 = 0
     let output: u64 = 0
     let round: u64 = 0
     loop {
-        if s.continuity_state.enabled && !continuity_current(s) { return .Err(journal_record_fault(mut s)) }
-        let base_wire = if !s.local_names.is_empty() && round > 0 { local_native("wire",body)? } else { body.clone() }
-        let wire = chat_skill_wire(base_wire, activation)?
-        let stream = chat_transfer(watcher,mut s,base,wire,round > 0)?
+        if s.continuity_state.enabled && !session.continuity.current(s) { return .Err(session.continuity.journal_record_fault(mut s)) }
+        let base_wire = if !s.local_names.is_empty() && round > 0 { tools.local_native("wire",body)? } else { body.clone() }
+        let wire = app.chat.skill_wire(base_wire, activation)?
+        let stream = app.chat.transfer(watcher,mut s,base,wire,round > 0)?
         input += std.num.min(stream.input_tokens, 18446744073709551615 - input)
         output += std.num.min(stream.output_tokens, 18446744073709551615 - output)
         if stream.turn.tool_calls.is_empty() {
@@ -188,10 +188,10 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
                 if s.swarm_cap < 2 { return .Err("Tool is not enabled") }
                 continue
             }
-            if s.installed_profile_enabled && local_contains(s.installed_profile_names, c.name) { continue }
-            if s.code_enabled && local_script(c.name) { continue }
-            if local_contains(s.local_names,c.name) { continue }
-            if s.mcp.is_empty() || !mcp_known(c.name) { return .Err("Tool is not enabled") }
+            if s.installed_profile_enabled && tools.local_contains(s.installed_profile_names, c.name) { continue }
+            if s.code_enabled && tools.local_script(c.name) { continue }
+            if tools.local_contains(s.local_names,c.name) { continue }
+            if s.mcp.is_empty() || !mcp.known(c.name) { return .Err("Tool is not enabled") }
         }
         // Wait for the full, validated batch. Argument deltas are not calls.
         // Render any preamble once, before the first row of its round.
@@ -202,45 +202,45 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
             // A response or a cooperative wait may end mid-paste. Never let
             // the suffix reach an approval reader as individual keystrokes.
             while s.paste.active || s.paste.opener != 0 {
-                let _ = code_chat_turn_budget(s)?
-                let _ = background_wait_pause(watcher, mut s)?
+                let _ = chat_turn_budget(s)?
+                let _ = tools.agentrun.background_wait_pause(watcher, mut s)?
             }
             let intro = if first { stream.turn.content.clone() } else { "" }
             first = false
             let team = c.name == "swarm_run"
-            let sensitive = (s.installed_profile_enabled && local_contains(s.installed_profile_private, c.name)) ||
-                (s.code_bridge_epoch != 0 && local_script(c.name))
-            tool_rows_start(mut s, c.name, if team || sensitive { "" } else { c.arguments.clone() }, intro)
-            let _ = chat_draw(mut s)?
+            let sensitive = (s.installed_profile_enabled && tools.local_contains(s.installed_profile_private, c.name)) ||
+                (s.code_bridge_epoch != 0 && tools.local_script(c.name))
+            tui.chat.tool_rows_start(mut s, c.name, if team || sensitive { "" } else { c.arguments.clone() }, intro)
+            let _ = tui.chat.draw(mut s)?
             if c.name == "search_skills" {
                 capture = false
-                let receipt = match skill_search(s.skill_run,c.arguments) {
+                let receipt = match skills.search(s.skill_run,c.arguments) {
                     .Ok(v) => v,
                     .Err(e) => "Tool error: $e",
                 }
-                tool_rows_end(mut s, receipt)
+                tui.chat.tool_rows_end(mut s, receipt)
                 results.push(move receipt)
                 continue
             }
-            let skill = s.installed_profile_enabled && local_contains(s.installed_profile_names, c.name)
-            let builtin = local_contains(s.local_names,c.name)
-            let script = s.code_enabled && local_script(c.name)
+            let skill = s.installed_profile_enabled && tools.local_contains(s.installed_profile_names, c.name)
+            let builtin = tools.local_contains(s.local_names,c.name)
+            let script = s.code_enabled && tools.local_script(c.name)
             let single = s.spawn_cap > 0 && (c.name == "spawn_agent" || c.name == "continue_agent")
-            let build = single && c.name == "spawn_agent" && build_spawn_requested(c.arguments)
-            let advanced = s.background_enabled && background_delegate_call(c)
+            let build = single && c.name == "spawn_agent" && tools.agentrun.builder.spawn_requested(c.arguments)
+            let advanced = s.background_enabled && tools.agentrun.background_delegate_call(c)
             // Only the foreground native binding can establish provenance.
             // Neither a custom tool nor a wrapped/child result is a local read,
             // even if the provider calls it by the same name.
             if !builtin || skill || script || team || single || advanced ||
-                local_contains(s.installed_profile_names, c.name) { capture = false }
+                tools.local_contains(s.installed_profile_names, c.name) { capture = false }
             // Commit before entering the dispatch wrapper (including any
             // approval modal). This does not assert consent was granted, but
             // covers even a process kill immediately after a native effect.
             let file_native = builtin && !skill && !advanced && (c.name == "edit_file" || c.name == "write_file")
-            let action = if file_native { journal_action_begin(mut s,c.name,c.arguments)? }
-                else { journal_action_begin(mut s,c.name)? }
+            let action = if file_native { session.continuity.journal_action_begin(mut s,c.name,c.arguments)? }
+                else { session.continuity.journal_action_begin(mut s,c.name)? }
             let receipt = if skill {
-                match profile_skill_dispatch(watcher, mut s, cfg, c) {
+                match agents.profile.skill_dispatch(watcher, mut s, cfg, c) {
                     .Ok(value) => value,
                     .Err(error) => {
                         if error == "exit" || error == "interrupted" { return .Err(error) }
@@ -248,35 +248,35 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
                     },
                 }
             } else if advanced {
-                match background_dispatch(watcher, mut s, cfg, c) {
+                match tools.agentrun.background_dispatch(watcher, mut s, cfg, c) {
                     .Ok(value) => value,
                     .Err(error) => {
                         if error == "exit" || error == "interrupted" { return .Err(error) }
                         "Tool error: $error"
                     },
                 }
-            } else if (s.swarm_cap > 0 || s.code_bridge_serial != 0) && (team || single) && background_team_busy() {
+            } else if (s.swarm_cap > 0 || s.code_bridge_serial != 0) && (team || single) && tools.agentrun.background_team_busy() {
                 "Tool error: a background team is still active"
             } else if team || build { foreground_swarm_interactive(watcher,mut s,cfg,c)? }
             else if single { foreground_agent_interactive(watcher,mut s,cfg,c)? }
-            else if builtin { local_interactive(watcher,mut s,c)? } else if script {
-                let budget_ms = code_chat_turn_budget(s)?
-                if s.code_bridge_epoch != 0 { code_bridge_run_call(watcher, mut s, cfg, c, budget_ms)? }
-                else { code_chat_call(watcher,c.name,c.arguments,s.code_read,budget_ms)? }
-            } else { mcp_interactive(watcher,mut s,c)? }
+            else if builtin { tools.local_interactive(watcher,mut s,c)? } else if script {
+                let budget_ms = chat_turn_budget(s)?
+                if s.code_bridge_epoch != 0 { bridge_run_call(watcher, mut s, cfg, c, budget_ms)? }
+                else { chat_call(watcher,c.name,c.arguments,s.code_read,budget_ms)? }
+            } else { mcp.interactive(watcher,mut s,c)? }
             if action >= 0 {
                 if capture { actions.push(action.to_u64()) }
                 let script_native = script && !skill && !advanced && !builtin
-                let status = journal_action_outcome(c.name,receipt,file_native,script_native)
-                if journal_action_end(mut s,action,status) is .Err(message) {
-                    tool_rows_end(mut s, receipt)
+                let status = session.continuity.journal_action_outcome(c.name,receipt,file_native,script_native)
+                if session.continuity.journal_action_end(mut s,action,status) is .Err(message) {
+                    tui.chat.tool_rows_end(mut s, receipt)
                     return .Err(message.clone())
                 }
             }
             // Remember each admitted pair immediately, even if a later tool
             // in this batch is interrupted before the next transfer.
-            if advanced { let _ = background_remember_call(mut s, c, receipt)? }
-            tool_rows_end(mut s, receipt)
+            if advanced { let _ = tools.agentrun.background_remember_call(mut s, c, receipt)? }
+            tui.chat.tool_rows_end(mut s, receipt)
             if !s.guard_event.is_empty() {
                 if !s.tool_rows.is_empty() {
                     let index = s.tool_rows.len()-1
@@ -287,23 +287,23 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
             }
             if !s.session_db.is_empty() {
                 if builtin || script || team || skill {
-                    session_note_tool(mut s.session_tools,c.name)
+                    session.note_tool(mut s.session_tools,c.name)
                 } else {
-                    session_note_tool(mut s.session_tools,"mcp")
+                    session.note_tool(mut s.session_tools,"mcp")
                 }
             }
             // Keep native build evidence inspectable even when a model omits
             // or misstates it. Only the live detail view gets this local trace.
-            if build || (team && build_spawn_requested(c.arguments)) {
+            if build || (team && tools.agentrun.builder.spawn_requested(c.arguments)) {
                 if !s.code_trace.is_empty() { s.code_trace.push("\n") }
-                s.code_trace.push(build_trace(c.name, receipt))
+                s.code_trace.push(tools.agentrun.builder.trace(c.name, receipt))
             } else if s.code_trace.len() < 32768 {
                 if !s.code_trace.is_empty() { s.code_trace.push("\n") }
                 if sensitive {
                     // Exact arguments belong in the grant, not the Inspector.
-                    s.code_trace.push("${c.name} | Status: ${tool_outcome(c.name, receipt)}")
+                    s.code_trace.push("${c.name} | Status: ${ui.tooldisplay.outcome(c.name, receipt)}")
                 } else if team {
-                    let summary = background_trace(c.name, receipt) ?? "swarm_run | Status: ${tool_outcome(c.name, receipt)}"
+                    let summary = tools.agentrun.background_trace(c.name, receipt) ?? "swarm_run | Status: ${ui.tooldisplay.outcome(c.name, receipt)}"
                     s.code_trace.push(summary)
                 }
                 else { s.code_trace.push(code_trace(c.name,c.arguments,receipt)) }
@@ -312,7 +312,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
         }
         if capture {
             let prior = s.continuity_state.pending.len()
-            journal_capture_native(mut s.continuity_state, calls.view_of(), results.view_of(), stream.turn.content)
+            session.continuity.journal_capture_native(mut s.continuity_state, calls.view_of(), results.view_of(), stream.turn.content)
             // Capture accepts or rejects the entire batch. Only its exact
             // dispatches can be superseded by the resulting historical pairs.
             if s.continuity_state.pending.len() > prior {
@@ -321,7 +321,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
         }
         // Restore the transcript after a modal, even while the next request connects.
         s.activity = std.sys.Clock.now()
-        let _ = chat_draw(mut s)?
+        let _ = tui.chat.draw(mut s)?
         // Only a DeepSeek tool continuation on the original native route
         // needs this field. Do not carry it into later turns or other models.
         let continuation = if stream.oc_native { stream.turn.reasoning.clone() } else { "" }
@@ -330,18 +330,18 @@ needs { ImageNative, McpNative, CodeNative, MdParser, ProfileNative, SessionNati
     }
 }
 
-priv fn code_command(watcher: std.sys.SignalWatcher, mut s: ChatState,line: str) -> Result<(),str>
-needs { CodeNative, SwarmNative, McpNative, SessionNative, std.sys.Env, std.sys.Signals } {
-    let _ = code_chat_signal(watcher)?
+pub fn command(watcher: std.sys.SignalWatcher, mut s: app.chat.State,line: str) -> Result<(),str>
+needs { Native, swarm.Native, mcp.Native, session.Native, std.sys.Env, std.sys.Signals } {
+    let _ = chat_signal(watcher)?
     let code = line[5..].trim()
     if code == "on" && !s.profile_code_allowed {
         s.notice = "Code Mode cannot be enabled by /code on with this agent profile"
         return .Ok(())
     }
     if code == "on" || code == "off" {
-        if code == "off" { code_bridge_revoke(mut s) }
+        if code == "off" { bridge_revoke(mut s) }
         s.code_enabled = code == "on"
-        if !s.code_enabled { code_reset() }
+        if !s.code_enabled { reset() }
         s.notice = if s.code_enabled { "Code Mode on · isolated JavaScript" } else { "Code Mode off · cells and state cleared" }
         return .Ok(())
     }
@@ -350,17 +350,17 @@ needs { CodeNative, SwarmNative, McpNative, SessionNative, std.sys.Env, std.sys.
         return .Ok(())
     }
     let read_mask = if s.code_enabled { s.code_read } else { 0u64 }
-    let action = match journal_action_begin(mut s,"spawn_script") {
+    let action = match session.continuity.journal_action_begin(mut s,"spawn_script") {
         .Ok(index) => index,
         .Err(message) => { s.notice = message.clone(); return .Ok(()) },
     }
-    let receipt = code_chat_call(watcher,"spawn_script",code_local_args(code),read_mask)?
+    let receipt = chat_call(watcher,"spawn_script",local_args(code),read_mask)?
     if action >= 0 {
-        let status = journal_action_outcome("spawn_script",receipt,false,true)
-        if journal_action_end(mut s,action,status) is .Err(message) { s.notice = message.clone() }
+        let status = session.continuity.journal_action_outcome("spawn_script",receipt,false,true)
+        if session.continuity.journal_action_end(mut s,action,status) is .Err(message) { s.notice = message.clone() }
     }
-    let output = code_local_result(receipt)
-    s.history.push(ChatMsg {role: "code", text: output, source: code.clone()})
+    let output = local_result(receipt)
+    s.history.push(app.chat.Msg {role: "code", text: output, source: code.clone()})
     s.scroll = 0
     .Ok(())
 }

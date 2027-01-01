@@ -1,8 +1,8 @@
-namespace harness
+namespace config
 
 // One libyaml event reader for both projections. Text receives only selected
 // public fields. The image session keeps bearer credentials in native memory.
-extern service ConfigYaml {
+extern service Yaml {
     fn pv_index(data: [u8], mut out: [u8]) -> u64 = "term_pv_index";
     fn parse(data: [u8], mut out: [u8]) -> u64 = "term_config_parse";
     fn candidate(path: [u8]) -> u64 = "term_config_candidate";
@@ -11,26 +11,26 @@ extern service ConfigYaml {
     fn edit(path: [u8], key: [u8], encoded: [u8], mut out: [u8]) -> u64 = "term_config_scalar_edit";
 }
 
-pub fn parse_config(text: str) -> Result<CliConfig, str> needs { ConfigYaml } {
+pub fn parse_config(text: str) -> Result<cmd.CliConfig, str> needs { Yaml } {
     let buf = std.bytes.Bytes.zeroed(text.len()*2+128)
-    let n = ConfigYaml.parse(std.bytes.of_str(text), mut buf.slice_mut(0, buf.len()))
-    let cfg = config_record(buf, n)?
-    pv_attach(cfg, text)
+    let n = Yaml.parse(std.bytes.of_str(text), mut buf.slice_mut(0, buf.len()))
+    let cfg = record(buf, n)?
+    provider_attach(cfg, text)
 }
 
 // The public projection contains model metadata only. Keep legacy parsing
 // independent of provider-specific YAML that the original route never used.
-priv fn pv_attach(cfg: CliConfig, text: str) -> Result<CliConfig,str> needs { ConfigYaml } {
+pub fn provider_attach(cfg: cmd.CliConfig, text: str) -> Result<cmd.CliConfig,str> needs { Yaml } {
     let out = cfg.clone()
     let buf = std.bytes.Bytes.zeroed(1048576)
-    let n = ConfigYaml.pv_index(std.bytes.of_str(text), mut buf.slice_mut(0,buf.len()))
+    let n = Yaml.pv_index(std.bytes.of_str(text), mut buf.slice_mut(0,buf.len()))
     if n > 0 && n <= buf.len() {
         out.pv_json = buf.to_str_range(0,n) catch { std.Malformed { .. } => return .Err("invalid provider catalog") }
     } else { out.pv_json = "" }
     .Ok(move out)
 }
 
-priv fn config_stdin_bytes(raw: str, key: str) -> Result<i64,str> {
+priv fn stdin_bytes(raw: str, key: str) -> Result<i64,str> {
     let start: u64 = if raw.starts_with("+") || raw.starts_with("-") { 1 } else { 0 }
     if start == raw.len() { return .Err("invalid $key: expected an integer byte count") }
     for at in start..raw.len() {
@@ -44,13 +44,13 @@ priv fn config_stdin_bytes(raw: str, key: str) -> Result<i64,str> {
     .Ok(value)
 }
 
-priv fn config_record(buf: std.bytes.Bytes, n: u64) -> Result<CliConfig,str> {
+priv fn record(buf: std.bytes.Bytes, n: u64) -> Result<cmd.CliConfig,str> {
     if n == 0 || n > buf.len() { return .Err("invalid YAML configuration or duplicate setting") }
     let wire = buf.to_str_range(0, n-1) catch { std.Malformed { .. } => return .Err("invalid UTF-8 in config") }
     let fields = wire.split("\0")
     // Legacy packets omit stdin limits, and native image packets also omit edit.
     if fields.len() != 23 && fields.len() != 27 && fields.len() != 29 { return .Err("invalid configuration record") }
-    let cfg = CliConfig {}
+    let cfg = cmd.CliConfig {}
     if !fields[0].is_empty() { cfg.provider = fields[0].clone() }
     if !fields[1].is_empty() { cfg.model = fields[1].clone() }
     if !fields[2].is_empty() { cfg.base_url = fields[2].clone() }
@@ -93,17 +93,17 @@ priv fn config_record(buf: std.bytes.Bytes, n: u64) -> Result<CliConfig,str> {
     }
     if fields.len() == 29 {
         if !fields[27].is_empty() {
-            cfg.ask_stdin_inline_max_bytes = config_stdin_bytes(fields[27], "ask.stdin_inline_max_bytes")?
+            cfg.ask_stdin_inline_max_bytes = stdin_bytes(fields[27], "ask.stdin_inline_max_bytes")?
         }
         if !fields[28].is_empty() {
-            cfg.ask_stdin_max_bytes = config_stdin_bytes(fields[28], "ask.stdin_max_bytes")?
+            cfg.ask_stdin_max_bytes = stdin_bytes(fields[28], "ask.stdin_max_bytes")?
         }
     }
     .Ok(move cfg)
 }
 
 test "config record keeps stdin defaults for legacy image and edit packets" {
-    let image = config_record(std.bytes.Bytes.zeroed(23), 23).value()?
+    let image = record(std.bytes.Bytes.zeroed(23), 23).value()?
     assert image.edit_provider.is_empty()
     assert image.edit_model.is_empty()
     assert image.edit_instructions.is_empty()
@@ -113,16 +113,16 @@ test "config record keeps stdin defaults for legacy image and edit packets" {
 
     let packet = std.bytes.Bytes.zeroed(28)
     packet.set(23, 'x')
-    let edit = config_record(packet, 28).value()?
+    let edit = record(packet, 28).value()?
     assert edit.edit_provider == "x"
     assert edit.ask_stdin_inline_max_bytes == 10_240
     assert edit.ask_stdin_max_bytes == 20_971_520
-    assert config_record(std.bytes.Bytes.zeroed(26), 26).is_err()
-    assert config_record(std.bytes.Bytes.zeroed(28), 28).is_err()
+    assert record(std.bytes.Bytes.zeroed(26), 26).is_err()
+    assert record(std.bytes.Bytes.zeroed(28), 28).is_err()
 }
 
 test "yaml projects independent signed ask stdin settings with Go defaults" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         let defaults = parse_config("").value()?
         assert defaults.ask_stdin_inline_max_bytes == 10_240
         assert defaults.ask_stdin_max_bytes == 20_971_520
@@ -143,7 +143,7 @@ test "yaml projects independent signed ask stdin settings with Go defaults" {
 }
 
 test "yaml rejects malformed present ask stdin limits without echoing values" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         for key in ["stdin_inline_max_bytes", "stdin_max_bytes"] {
             for value in ["", "''", "null", "~", "[]", "{}", "1.5", "4KiB", "9223372036854775808", "synthetic_secret"] {
                 let text = "ask:\n  $key: $value\n"
@@ -156,7 +156,7 @@ test "yaml rejects malformed present ask stdin limits without echoing values" {
 }
 
 test "yaml decodes edit's appended text fields" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         let cfg = parse_config("edit: {provider: chatgpt, model: gpt-edit, instructions: 'Keep spaces', diff_format: udiff}").value()?
         assert cfg.edit_provider == "chatgpt"
         assert cfg.edit_model == "gpt-edit"
@@ -166,13 +166,13 @@ test "yaml decodes edit's appended text fields" {
 }
 
 test "yaml projects only the session veto without changing public config output" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         let base = parse_config("").value()?
         assert base.sessions_enabled
         for value in ["false", "FALSE", "False", "f", "F", "0"] {
             let cfg = parse_config("sessions: {enabled: '$value', path: ignored}").value()?
             assert !cfg.sessions_enabled
-            assert config_output_document(["show"], cfg).value()?.to_str()? == config_output_document(["show"], base).value()?.to_str()?
+            assert output_document(["show"], cfg).value()?.to_str()? == output_document(["show"], base).value()?.to_str()?
         }
         for value in ["true", "TRUE", "True", "t", "T", "1"] {
             assert parse_config("sessions: {enabled: '$value'}").value()?.sessions_enabled
@@ -182,7 +182,7 @@ test "yaml projects only the session veto without changing public config output"
 }
 
 test "yaml parses Go-shaped config with CRLF, comments and quoted scalars" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         let text = "# config\r\ndefault_provider: other:tag\r\nproviders: # local\r\n  ollama:\r\n    model: repo:tag # comment\r\n    base_url: http://127.0.0.1:11434/v1#fragment\r\nexec:\r\n  suggestions: 20\r\n  instructions: 'Don''t remove # or : here' # comment\r\nask:\r\n  \"Instructions\": \"line\\nquoted \\\"text\\\" # \\u2603\"\r\n"
         let .Ok(cfg) = parse_config(text) else { assert false; return }
         assert cfg.provider == "other:tag"
@@ -195,7 +195,7 @@ test "yaml parses Go-shaped config with CRLF, comments and quoted scalars" {
 }
 
 test "yaml skips unrelated subtrees without matching recognized names" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         let text = "other: |\n  default_provider: surprise\nproviders:\n  other:\n    model: ignored\n    ollama:\n      model: ignored\n  ollama:\n    nested:\n      model: ignored\n    model: left:right\nexec:\n  extra:\n    suggestions: 19\n  instructions: \"\"\nask: {} # no overrides\n"
         let .Ok(cfg) = parse_config(text) else { assert false; return }
         assert cfg.provider == "ollama"
@@ -207,7 +207,7 @@ test "yaml skips unrelated subtrees without matching recognized names" {
 }
 
 test "yaml keeps ChatGPT text and image models separate" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         let text = "providers:\n  ChatGPT:\n    model: gpt-6.2-sol-medium\n    TYPE: chatgpt\n  ollama:\n    model: local:tag\nimage:\n  chatgpt:\n    model: image-model\nproxy: ignored-in-public-projection\n"
         let .Ok(cfg) = parse_config(text) else { assert false; return }
         assert cfg.gpt_model == "gpt-6.2-sol-medium"
@@ -218,7 +218,7 @@ test "yaml keeps ChatGPT text and image models separate" {
 }
 
 test "yaml rejects malformed recognized config without echoing values" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         for text in [
             "default_provider: synthetic_secret\nDefault_Provider: ollama",
             "exec:\n  suggestions: 1\n  'suggestions': 2",
@@ -254,7 +254,7 @@ test "yaml rejects malformed recognized config without echoing values" {
 }
 
 test "empty yaml preserves defaults" {
-    provide { ConfigYaml } {
+    provide { Yaml } {
         for text in ["", "# comment\r\n \t\r\n", "{} # empty configuration"] {
             let .Ok(cfg) = parse_config(text) else { assert false; return }
             assert cfg.provider == "ollama"

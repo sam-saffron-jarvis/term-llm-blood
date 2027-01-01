@@ -1,9 +1,9 @@
-namespace harness
+namespace app.serve.completions
 
-priv const WA_REPLY_LIMIT: u64 = 256 * 1024
-priv const WA_TIMEOUT_NS: u64 = 10000000000
+pub const REPLY_LIMIT: u64 = 256 * 1024
+priv const TIMEOUT_NS: u64 = 10000000000
 
-priv fn wa_text_delta(value: std.json.Cursor, allow_parts: bool = false) -> bool fails { std.json.Bad } {
+pub fn text_delta(value: std.json.Cursor, allow_parts: bool = false) -> bool fails { std.json.Bad } {
     let delta = value.clone()
     if delta.kind()? != .Object { return false }
     let seen: Set<str> = Set.new()
@@ -12,28 +12,28 @@ priv fn wa_text_delta(value: std.json.Cursor, allow_parts: bool = false) -> bool
         if !seen.insert(key.clone()) { return false }
         let kind = field.value.kind()?
         if key == "function_call" && kind != .Null { return false }
-        // Web allows the same parts the shared ask_content decoder filters.
+        // Web allows the same parts the shared app.ask.ask_content decoder filters.
         // The stateless API still accepts only a string or null here.
         if key == "content" && kind != .Null && !(allow_parts && kind == .Array) { let _ = field.value.as_str()? }
     }
     true
 }
 
-priv fn wa_emit(op: u64, text: str) -> bool needs { ImageNative } {
-    ImageNative.web_stream(op, std.bytes.of_str(text)) == 1
+pub fn emit(op: u64, text: str) -> bool needs { image.Native } {
+    image.Native.web_stream(op, std.bytes.of_str(text)) == 1
 }
 
-priv fn wa_delta(mut out: AskOutput, text: str) -> bool needs { ImageNative } {
-    if text.len() > WA_REPLY_LIMIT || text.len() < out.written { return false }
+pub fn delta(mut out: app.ask.Output, text: str) -> bool needs { image.Native } {
+    if text.len() > REPLY_LIMIT || text.len() < out.written { return false }
     let .Some(meta) = out.wa_meta else { return true }
     if out.seq == 2 { return false }
     if text.len() == out.written { return true }
     let first = out.written == 0
     if out.seq == 0 {
-        if !wa_emit(3, "") { out.seq = 2; return false }
+        if !emit(3, "") { out.seq = 2; return false }
         out.seq = 1
     }
-    if !wa_emit(1, wa_chunk(meta, text[out.written..], first, false)) {
+    if !emit(1, chunk(meta, text[out.written..], first, false)) {
         out.seq = 2
         return false
     }
@@ -41,58 +41,58 @@ priv fn wa_delta(mut out: AskOutput, text: str) -> bool needs { ImageNative } {
     true
 }
 
-priv fn wa_failed(out: AskOutput) needs { ImageNative } {
+priv fn failed(out: app.ask.Output) needs { image.Native } {
     // For this adapter seq tracks SSE state: unopened, open, or write failed.
-    if out.seq == 0 { web_send(502, wa_error("server_error", WA_UPSTREAM_ERROR)) }
-    else if out.seq == 1 { let _ = wa_emit(2, wa_sse_error()) }
+    if out.seq == 0 { app.serve.send(502, completion_error("server_error", UPSTREAM_ERROR)) }
+    else if out.seq == 1 { let _ = emit(2, sse_error()) }
 }
 
-priv fn wa_transfer(mut out: AskOutput, base: str, body: str) -> Result<ReplayTurn,str>
-needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err(WA_UPSTREAM_ERROR) }
+priv fn transfer(mut out: app.ask.Output, base: str, body: str) -> Result<llm.mockprovider.ReplayTurn,str>
+needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err(UPSTREAM_ERROR) }
     defer { try std.sys.Signals.close(move watcher) }
-    let .Ok(reply) = ask_receive(watcher, mut out, base, body, 0) else { return .Err(WA_UPSTREAM_ERROR) }
-    if std.sys.Clock.now() - out.start >= WA_TIMEOUT_NS || reply.finish_reason != "stop" ||
+    let .Ok(reply) = app.ask.receive(watcher, mut out, base, body, 0) else { return .Err(UPSTREAM_ERROR) }
+    if std.sys.Clock.now() - out.start >= TIMEOUT_NS || reply.finish_reason != "stop" ||
         !reply.refusal.is_empty() || !reply.tool_calls.is_empty() || reply.content.is_empty() ||
-        reply.content.len() > WA_REPLY_LIMIT {
-        return .Err(WA_UPSTREAM_ERROR)
+        reply.content.len() > REPLY_LIMIT {
+        return .Err(UPSTREAM_ERROR)
     }
     .Ok(move reply)
 }
 
-priv fn wa_post(req: WebRequest, base: str, model: str, serial: u64)
-needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    let input = match wa_input(req.body) {
+pub fn post(req: app.serve.Request, base: str, model: str, serial: u64)
+needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let input = match completion_input(req.body) {
         .Ok(value) => move value,
-        .Err(message) => { web_send(400, wa_error("invalid_request_error", message)); return },
+        .Err(message) => { app.serve.send(400, completion_error("invalid_request_error", message)); return },
     }
     let selected = input.model.trim()
     if !selected.is_empty() && selected != model {
-        web_send(400, wa_error("invalid_request_error", "Model is fixed at server startup"))
+        app.serve.send(400, completion_error("invalid_request_error", "Model is fixed at server startup"))
         return
     }
     if base.is_empty() {
-        web_send(503, wa_error("server_error", "Chat completion provider is unavailable"))
+        app.serve.send(503, completion_error("server_error", "Chat completion provider is unavailable"))
         return
     }
     let stream = input.stream
-    let builder = openai_request_new_messages(input.messages)
-    let body = builder.encode_request(OpenAiRequestOptions {
+    let builder = providers.opencompat.request_new_messages(input.messages)
+    let body = builder.encode_request(providers.opencompat.RequestOptions {
         model: model.clone(), stream: true, include_usage: .Some(true), include_read_file_tool: false,
-    }) catch { _ => { web_send(400, wa_error("invalid_request_error", "Cannot encode messages")); return } }
+    }) catch { _ => { app.serve.send(400, completion_error("invalid_request_error", "Cannot encode messages")); return } }
     let start = std.sys.Clock.now()
-    let meta = WaMeta { id: "chatcmpl-$start-$serial", created: std.sys.Clock.wall().ns / 1000000000, model: model.clone() }
-    let out = AskOutput {
-        flags: AskFlags {}, start: start, timeout: WA_TIMEOUT_NS, quiet_reply: true,
+    let meta = Meta { id: "chatcmpl-$start-$serial", created: std.sys.Clock.wall().ns / 1000000000, model: model.clone() }
+    let out = app.ask.Output {
+        flags: app.ask.Flags {}, start: start, timeout: TIMEOUT_NS, quiet_reply: true,
         rich: false, color: false, interactive: false, spinner: false,
-        wa_meta: .Some(WaMeta { id: meta.id.clone(), created: meta.created, model: meta.model.clone() }),
+        wa_meta: .Some(Meta { id: meta.id.clone(), created: meta.created, model: meta.model.clone() }),
         wa_stream: stream,
     }
-    let .Ok(reply) = wa_transfer(mut out, base, body) else { wa_failed(out); return }
+    let .Ok(reply) = transfer(mut out, base, body) else { failed(out); return }
     if !stream {
-        web_send(200, wa_final(meta, reply.content, out.input, out.output, out.usage_measured))
+        app.serve.send(200, final(meta, reply.content, out.input, out.output, out.usage_measured))
         return
     }
-    if !wa_delta(mut out, reply.content) { wa_failed(out); return }
-    let _ = wa_emit(2, wa_chunk(meta, "", false, true))
+    if !delta(mut out, reply.content) { failed(out); return }
+    let _ = emit(2, chunk(meta, "", false, true))
 }

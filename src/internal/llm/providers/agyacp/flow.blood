@@ -1,8 +1,8 @@
-namespace harness
+namespace providers.agyacp
 
 // One private companion per complete model round. Phases 1..5 are the
 // expected JSON-RPC response ID; 10 and 11 are scoped proxy GETs.
-priv struct AcpTurn {
+pub struct Turn {
     phase: u64 = 0,
     delegated: bool = false,
     model: str = "",
@@ -16,89 +16,89 @@ priv struct AcpTurn {
     name: str = "",
 }
 
-priv fn acp_write(channel: u64, message: str) -> Result<bool,str> needs { ImageNative } {
-    if ImageNative.acp_send(channel,std.bytes.of_str(message)) != 1 { return .Err("agy-bin: cannot send ACP or MCP response") }
+priv fn write(channel: u64, message: str) -> Result<bool,str> needs { image.Native } {
+    if image.Native.acp_send(channel,std.bytes.of_str(message)) != 1 { return .Err("agy-bin: cannot send ACP or MCP response") }
     .Ok(true)
 }
 
-priv fn acp_read_text(kind: u64) -> Result<str,str> needs { ImageNative } {
+priv fn read_text(kind: u64) -> Result<str,str> needs { image.Native } {
     let bytes = std.bytes.Bytes.zeroed(16384)
-    let n = ImageNative.acp_read(kind,mut bytes.slice_mut(0,bytes.len()))
+    let n = image.Native.acp_read(kind,mut bytes.slice_mut(0,bytes.len()))
     if n > bytes.len() && n <= 8388608 {
         bytes.resize(n,0)
-        n = ImageNative.acp_read(kind,mut bytes.slice_mut(0,bytes.len()))
+        n = image.Native.acp_read(kind,mut bytes.slice_mut(0,bytes.len()))
     }
     if n == 0 || n > bytes.len() { return .Err("agy-bin: empty or oversized frame") }
     let s = bytes.to_str_range(0,n) catch { _ => return .Err("agy-bin: invalid encoding") }
     .Ok(s)
 }
 
-priv fn acp_begin(mut stream: AskStream, body: str, ms: u64) -> Result<bool,str> needs { ImageNative } {
-    let model = oc_request_model(body)?
+pub fn begin(mut stream: app.ask.Stream, body: str, ms: u64) -> Result<bool,str> needs { image.Native } {
+    let model = providers.opencodego.request_model(body)?
     let tools = acp_tools(body)?
-    let (system,blocks) = acp_history(body)?
-    let mode = ImageNative.acp_start(std.bytes.of_str(model), if tools == "[]" { 0 } else { 1 }, ms)
+    let (system,blocks) = history(body)?
+    let mode = image.Native.acp_start(std.bytes.of_str(model), if tools == "[]" { 0 } else { 1 }, ms)
     if mode != 1 && mode != 2 { return .Err("agy-bin: cannot start safe mode; check agy installation and provider policy; not retried") }
-    stream.acp = AcpTurn { phase: if mode == 1 { 1 } else { 10 }, delegated: mode == 2,
+    stream.acp = Turn { phase: if mode == 1 { 1 } else { 10 }, delegated: mode == 2,
         model: model, tools: tools, system: system, blocks: blocks }
-    if mode == 1 { let _ = acp_write(5,acp_initialize())? }
+    if mode == 1 { let _ = write(5,initialize())? }
     .Ok(true)
 }
 
-priv fn acp_response(mut stream: AskStream, method: str, id: str, result: str) -> Result<bool,str> needs { ImageNative } {
+priv fn response(mut stream: app.ask.Stream, method: str, id: str, result: str) -> Result<bool,str> needs { image.Native } {
     let phase = stream.acp.phase
     if id != "$phase" { return .Err("agy-bin: unexpected ACP response ID") }
     if method == "error" {
-        if phase == 3 && !stream.acp.effort.is_empty() && acp_unknown_model(result,stream.acp.selected) {
+        if phase == 3 && !stream.acp.effort.is_empty() && unknown_model(result,stream.acp.selected) {
             // The only tolerated selection correction is an explicit rejection
             // of a bare model before any prompt, never a repeated prompt.
             stream.acp.effort = ""
-            let _ = acp_write(5,acp_set_option(3,stream.acp.sid,"model",stream.acp.model))?
+            let _ = write(5,set_option(3,stream.acp.sid,"model",stream.acp.model))?
             return .Ok(false)
         }
         return .Err(acp_error(result,stream.acp.delegated))
     }
     if phase == 1 {
-        let _ = acp_caps(result)?
-        let cwd = acp_read_text(1)?
-        let workspace = acp_read_text(2)?
+        let _ = caps(result)?
+        let cwd = read_text(1)?
+        let workspace = read_text(2)?
         stream.acp.system.push("\n\n<workspace>\nThe user's real workspace is $workspace. Antigravity's Active Workspaces entry is an isolated term-llm-owned launch directory, not the user's project. Use term-llm's approved tools to work in the real workspace.\n</workspace>\n")
-        let _ = acp_write(5,acp_new_session(cwd,stream.acp.system))?
+        let _ = write(5,new_session(cwd,stream.acp.system))?
         stream.acp.phase = 2
     } else if phase == 2 {
-        let (sid,selected,effort) = acp_options(result,stream.acp.model)?
-        let _ = acp_write(5,acp_set_option(3,sid,"model",selected))?
+        let (sid,selected,effort) = options(result,stream.acp.model)?
+        let _ = write(5,set_option(3,sid,"model",selected))?
         stream.acp.sid = move sid
         stream.acp.selected = move selected
         stream.acp.effort = move effort
         stream.acp.phase = 3
     } else if phase == 3 || phase == 4 {
         if !result.trim().starts_with("{") { return .Err("agy-bin: invalid model selection response") }
-        if !(acp_confirm_option(result,stream.acp.selected,stream.acp.effort,phase) catch { _ => false }) {
+        if !(confirm_option(result,stream.acp.selected,stream.acp.effort,phase) catch { _ => false }) {
             return .Err("agy-bin: ACP did not confirm requested model or effort")
         }
         if phase == 3 && !stream.acp.effort.is_empty() {
-            let _ = acp_write(5,acp_set_option(4,stream.acp.sid,"thought_level",stream.acp.effort))?
+            let _ = write(5,set_option(4,stream.acp.sid,"thought_level",stream.acp.effort))?
             stream.acp.phase = 4
         } else {
-            let _ = acp_write(5,acp_prompt(stream.acp.sid,stream.acp.blocks))?
+            let _ = write(5,acp_prompt(stream.acp.sid,stream.acp.blocks))?
             stream.acp.phase = 5
         }
     } else if phase == 5 {
         if !stream.acp.permission.is_empty() { return .Err("agy-bin: missing tool handoff") }
-        let _ = acp_finish(mut stream,result)?; return .Ok(stream.done)
+        let _ = finish(mut stream,result)?; return .Ok(stream.done)
     } else { return .Err("agy-bin: invalid ACP state") }
     .Ok(false)
 }
 
-priv fn acp_bridge(mut stream: AskStream, raw: str) -> Result<bool,str> needs { ImageNative } {
+priv fn bridge(mut stream: app.ask.Stream, raw: str) -> Result<bool,str> needs { image.Native } {
     let (response,proposal) = acp_mcp(raw,stream.acp.tools)?
     if proposal.is_empty() {
-        let _ = acp_write(6,response)?
+        let _ = write(6,response)?
         return .Ok(false)
     }
     if stream.acp.phase != 5 { return .Err("agy-bin: inactive tool bridge") }
-    let nonce = acp_read_text(3)?
+    let nonce = read_text(3)?
     let sid = stream.acp.sid.clone()
     let name = stream.acp.name.clone()
     if stream.acp.permission.is_empty() || acp_proposal(mut stream,proposal,sid,name,"call_$nonce").is_err() {
@@ -106,38 +106,38 @@ priv fn acp_bridge(mut stream: AskStream, raw: str) -> Result<bool,str> needs { 
         // pending permission; the next call would need a fresh exchange.
         stream.acp.permission = ""
         stream.acp.name = ""
-        let (_,rpc_id,_) = acp_rpc(raw)?
-        let _ = acp_write(6,"{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"error\":{\"code\":-32001,\"message\":\"Inactive or unapproved tool call\"}}")?
+        let (_,rpc_id,_) = rpc(raw)?
+        let _ = write(6,"{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"error\":{\"code\":-32001,\"message\":\"Inactive or unapproved tool call\"}}")?
         return .Ok(false)
     }
     // No success reply to tools/call: terminate and release the entire worker
     // before returning a proposal to Blood's normal approval/execution loop.
-    let _ = ImageNative.acp_send(5,std.bytes.of_str(acp_cancel(sid)))
-    let _ = ImageNative.gpt_stop()
+    let _ = image.Native.acp_send(5,std.bytes.of_str(acp_cancel(sid)))
+    let _ = image.Native.gpt_stop()
     .Ok(stream.done)
 }
 
-priv fn acp_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs { ImageNative } {
+pub fn poll(mut stream: app.ask.Stream, status: u64) -> Result<bool,str> needs { image.Native } {
     if status == 3 || status == 4 { return .Ok(false) }
     if status == 1 { return .Err("agy-bin: ACP request timed out; not retried") }
     if stream.acp.phase == 10 {
-        let doc = delegated_document(status,1048576)?
-        let mount = acp_route(doc,stream.acp.model)?
-        if ImageNative.acp_bind(std.bytes.of_str(mount)) != 1 { return .Err("agy-bin: scoped proxy binding failed; no direct fallback") }
+        let doc = proxyclient.document(status,1048576)?
+        let mount = route(doc,stream.acp.model)?
+        if image.Native.acp_bind(std.bytes.of_str(mount)) != 1 { return .Err("agy-bin: scoped proxy binding failed; no direct fallback") }
         stream.acp.phase = 11
         return .Ok(false)
     }
     if stream.acp.phase == 11 {
-        if status != 200 || ImageNative.acp_ready() != 1 { return .Err("agy-bin: scoped proxy worker unavailable; no direct fallback") }
-        let _ = acp_write(5,acp_initialize())?
+        if status != 200 || image.Native.acp_ready() != 1 { return .Err("agy-bin: scoped proxy worker unavailable; no direct fallback") }
+        let _ = write(5,initialize())?
         stream.acp.phase = 1
         return .Ok(false)
     }
     if status == 7 { return .Err("agy-bin: rejected MCP request framing") }
-    if status == 6 { return acp_bridge(mut stream,acp_read_text(6)?) }
+    if status == 6 { return bridge(mut stream,read_text(6)?) }
     if status != 5 { return .Err("agy-bin: incomplete ACP transport; not retried") }
-    let (method,id,params) = acp_rpc(acp_read_text(5)?)?
-    if method == "error" || method == "result" { return acp_response(mut stream,method,id,params) }
+    let (method,id,params) = rpc(read_text(5)?)?
+    if method == "error" || method == "result" { return response(mut stream,method,id,params) }
     if method == "session/request_permission" && stream.acp.phase == 5 && !id.is_empty() {
         let (reply,permission,name) = acp_permission(params,id,stream.acp.sid,stream.acp.tools)?
         if !permission.is_empty() {
@@ -145,11 +145,11 @@ priv fn acp_poll(mut stream: AskStream, status: u64) -> Result<bool,str> needs {
             stream.acp.permission = move permission
             stream.acp.name = move name
         }
-        let _ = acp_write(5,reply)?
+        let _ = write(5,reply)?
     } else if !id.is_empty() {
-        let _ = acp_write(5,"{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")?
+        let _ = write(5,"{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")?
     } else if method == "session/update" && stream.acp.phase == 5 {
-        let (text,thought) = acp_update(params,stream.acp.sid,stream.acp.tools)?
+        let (text,thought) = update(params,stream.acp.sid,stream.acp.tools)?
         if stream.turn.content.len()+text.len()+stream.turn.reasoning.len()+thought.len() > 8388608 { return .Err("agy-bin: response exceeds 8 MiB") }
         stream.turn.content.push(text)
         stream.turn.reasoning.push(thought)

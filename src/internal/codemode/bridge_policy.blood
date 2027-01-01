@@ -1,28 +1,28 @@
-namespace harness
+namespace codemode
 
-priv const CODE_BRIDGE_SYSTEM_SUFFIX: str = "\n\n## Code Mode host bridge\nUse only the capabilities exposed by this chat. Inspect tools with Object.keys(tools) and describeTools(), and await authorized calls through tools[name](args). Sensitive calls require separate terminal approval. Use swarm.run only if it is present. Cancelled cells do not undo real effects."
+priv const BRIDGE_SYSTEM_SUFFIX: str = "\n\n## Code Mode host bridge\nUse only the capabilities exposed by this chat. Inspect tools with Object.keys(tools) and describeTools(), and await authorized calls through tools[name](args). Sensitive calls require separate terminal approval. Use swarm.run only if it is present. Cancelled cells do not undo real effects."
 
 // /profile code is a consent mechanism, not a way around an explicit CLI or
 // profile ceiling. The CLI's --tools ceiling is applied when building the
 // installed-profile snapshot, and the agent ceiling is checked here as well.
-priv fn code_bridge_profile_allowed(profile: AgentProfile) -> bool {
+priv fn bridge_profile_allowed(profile: agents.profile.AgentProfile) -> bool {
     // In this grant only, Go's spawn_script marker includes both lifecycle
     // controls. Require the head at each allowlist, but never fill a denial.
-    // The legacy /code and --tools paths still use agent_code_allowed.
+    // The legacy /code and --tools paths still use agents.code_allowed.
     if (profile.enabled.is_empty() && profile.disabled.is_empty()) ||
-        installed_profile_eligible(profile).is_err() || !agent_allows(profile, "spawn_script") { return false }
+        agents.profile.eligible(profile).is_err() || !agents.allows(profile, "spawn_script") { return false }
     for control in ["wait_script", "cancel_script"] {
-        if agent_has(profile.disabled.view_of(), control) || agent_has(profile.pref_disabled.view_of(), control) {
+        if agents.has(profile.disabled.view_of(), control) || agents.has(profile.pref_disabled.view_of(), control) {
             return false
         }
     }
     true
 }
 
-priv fn code_bridge_profile_team_cap(profile: AgentProfile, single: u64) -> u64 {
-    let ceiling = profile_delegate_limits(profile).single
+priv fn bridge_profile_team_cap(profile: agents.profile.AgentProfile, single: u64) -> u64 {
+    let ceiling = agents.profile.delegate_limits(profile).single
     if single < 2 || ceiling < 2 { return 0 }
-    if agent_has(profile.disabled.view_of(), "swarm_run") || agent_has(profile.pref_disabled.view_of(), "swarm_run") {
+    if agents.has(profile.disabled.view_of(), "swarm_run") || agents.has(profile.pref_disabled.view_of(), "swarm_run") {
         return 0
     }
     let configured = profile.chat_spawn_swarm_parallel
@@ -33,76 +33,76 @@ priv fn code_bridge_profile_team_cap(profile: AgentProfile, single: u64) -> u64 
 
 // Keep authorization tied to the current launch snapshot. A saved history
 // never creates this grant; the nonzero epoch is minted only after consent.
-priv fn code_bridge_active(s: ChatState) -> bool {
+pub fn bridge_active(s: app.chat.State) -> bool {
     if s.code_bridge_epoch == 0 || !s.code_enabled || !s.installed_profile_enabled ||
        s.provider != s.launch_provider || s.model != s.launch_model { return false }
     let .Some(profile) = s.installed_agent_profile else { return false }
-    code_bridge_profile_allowed(profile)
+    bridge_profile_allowed(profile)
 }
 
-priv fn code_bridge_revoke(mut s: ChatState) needs { CodeNative, McpNative, SwarmNative } {
+pub fn bridge_revoke(mut s: app.chat.State) needs { Native, mcp.Native, swarm.Native } {
     if s.code_bridge_epoch == 0 { return }
     // Revoke first; teardown only stops producers and clears their state, and
     // neither re-dispatches a pending request nor rolls back real effects.
     s.code_bridge_epoch = 0
     s.code_bridge_team_cap = 0
-    code_bridge_stop(mut s)
-    let _ = CodeNative.code_bridge_reset()
+    bridge_stop(mut s)
+    let _ = Native.code_bridge_reset()
     s.code_enabled = s.bridge_prior_code
     s.bridge_prior_code = false
     if !s.code_bridge_system.is_empty() && s.system == s.code_bridge_system {
-        s.system = s.system[..s.system.len() - CODE_BRIDGE_SYSTEM_SUFFIX.len()].clone()
+        s.system = s.system[..s.system.len() - BRIDGE_SYSTEM_SUFFIX.len()].clone()
     }
     s.code_bridge_system = ""
 }
 
 test "B4b keeps profile ceilings and caps teams separately from legacy swarm" {
-    let profile = AgentProfile {
+    let profile = agents.profile.AgentProfile {
         source: "user", chat_root: "/synthetic", key: "fixture",
         enabled: ["spawn_script", "wait_script", "cancel_script", "spawn_agent"],
         chat_spawn_parallel: 12,
     }
-    assert code_bridge_profile_allowed(profile)
-    assert code_bridge_profile_team_cap(profile, 12) == 8
-    assert code_bridge_profile_team_cap(profile, 1) == 0
+    assert bridge_profile_allowed(profile)
+    assert bridge_profile_team_cap(profile, 12) == 8
+    assert bridge_profile_team_cap(profile, 1) == 0
     profile.chat_spawn_swarm_parallel = 2
-    assert code_bridge_profile_team_cap(profile, 12) == 2
+    assert bridge_profile_team_cap(profile, 12) == 2
     profile.chat_spawn_swarm_parallel = 1
-    assert code_bridge_profile_team_cap(profile, 12) == 0
+    assert bridge_profile_team_cap(profile, 12) == 0
     profile.chat_spawn_swarm_parallel = 0
     profile.pref_disabled = ["swarm_run"]
-    assert code_bridge_profile_allowed(profile) && code_bridge_profile_team_cap(profile, 12) == 0
+    assert bridge_profile_allowed(profile) && bridge_profile_team_cap(profile, 12) == 0
     profile.pref_disabled = ["wait_script"]
-    assert !code_bridge_profile_allowed(profile)
+    assert !bridge_profile_allowed(profile)
     profile.enabled = ["wait_script", "cancel_script", "spawn_agent"]
     profile.pref_disabled = []
-    assert !code_bridge_profile_allowed(profile)
+    assert !bridge_profile_allowed(profile)
     profile.enabled = []
-    assert !code_bridge_profile_allowed(profile)
+    assert !bridge_profile_allowed(profile)
 }
 
 
 test "B4b alone groups the Go cell family without overriding explicit vetoes" {
-    let profile = AgentProfile {
+    let profile = agents.profile.AgentProfile {
         source: "user", chat_root: "/synthetic", key: "fixture",
         enabled: ["read_file", "spawn_agent", "spawn_script"],
         pref_enabled: ["read_file", "spawn_agent", "spawn_script"],
     }
-    assert !agent_code_allowed(profile) && code_bridge_profile_allowed(profile)
-    assert code_bridge_profile_team_cap(profile, 3) == 3
+    assert !agents.code_allowed(profile) && bridge_profile_allowed(profile)
+    assert bridge_profile_team_cap(profile, 3) == 3
     profile.pref_enabled = ["read_file", "wait_script", "cancel_script"]
-    assert !code_bridge_profile_allowed(profile)
+    assert !bridge_profile_allowed(profile)
     profile.pref_enabled = []
     for name in ["spawn_script", "wait_script", "cancel_script"] {
         profile.pref_disabled = [name.clone()]
-        assert !code_bridge_profile_allowed(profile)
+        assert !bridge_profile_allowed(profile)
     }
     profile.pref_disabled = []
     profile.enabled = []
     for name in ["spawn_script", "wait_script", "cancel_script"] {
         profile.disabled = [name.clone()]
-        assert !code_bridge_profile_allowed(profile)
+        assert !bridge_profile_allowed(profile)
     }
     profile.disabled = ["shell"]
-    assert code_bridge_profile_allowed(profile)
+    assert bridge_profile_allowed(profile)
 }

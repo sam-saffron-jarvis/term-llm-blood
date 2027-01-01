@@ -1,4 +1,4 @@
-namespace harness
+namespace session.continuity
 
 // Keep this wire limit in sync with JOURNAL_EVENTS_MAX in continuity_journal.c.
 priv const JOURNAL_EVENT_BYTES: u64 = 16 * 1024
@@ -19,28 +19,28 @@ priv fn journal_events(raw: str) -> Result<Vec<JournalEvent>,str> {
     // Legacy checkpoints have no events field. Nonempty malformed data
     // must not be mistaken for an empty journal.
     if raw.is_empty() { return .Ok([]) }
-    if raw.len() > JOURNAL_EVENT_BYTES { return .Err(CONTINUITY_DISK_ERROR) }
-    let events = std.json.decode<Vec<JournalEvent>>(raw) catch { _ => return .Err(CONTINUITY_DISK_ERROR) }
+    if raw.len() > JOURNAL_EVENT_BYTES { return .Err(DISK_ERROR) }
+    let events = std.json.decode<Vec<JournalEvent>>(raw) catch { _ => return .Err(DISK_ERROR) }
     .Ok(move events)
 }
 
-priv fn journal_record_fault(mut s: ChatState) -> str {
+pub fn journal_record_fault(mut s: app.chat.State) -> str {
     s.continuity_state.fault = true
     JOURNAL_ACTION_WARNING
 }
 
-priv fn journal_record_commit(mut s: ChatState, move events: Vec<JournalEvent>) -> Result<bool,str>
-needs { SessionNative, std.sys.Env } {
+priv fn journal_record_commit(mut s: app.chat.State, move events: Vec<JournalEvent>) -> Result<bool,str>
+needs { session.Native, std.sys.Env } {
     let encoded = std.json.encode(events)
     // Do not silently evict unobserved actions or worker relationships.
     // An overfull journal must fail closed just like a failed write.
-    if encoded.len() > JOURNAL_EVENT_BYTES || continuity_recovery_events(encoded,s.continuity_state.turns).is_err() {
+    if encoded.len() > JOURNAL_EVENT_BYTES || recovery_events(encoded,s.continuity_state.turns).is_err() {
         return .Err(journal_record_fault(mut s))
     }
     let prior = s.continuity_state.events.clone()
     s.continuity_state.events = move encoded
     let working = s.continuity_state.working.clone()
-    if continuity_commit(mut s, move working).is_err() {
+    if commit(mut s, move working).is_err() {
         // May have renamed but failed to sync. Never roll back the on-disk
         // generation or let an ambiguous write authorize another effect.
         s.continuity_state.events = move prior
@@ -51,8 +51,8 @@ needs { SessionNative, std.sys.Env } {
 
 // The worker hooks append only screened lifecycle metadata. A zero seq
 // denotes the in-flight turn; idle observations may supply an earlier seq.
-priv fn journal_event(mut s: ChatState, event: JournalEvent) -> Result<bool,str>
-needs { SessionNative, std.sys.Env } {
+priv fn journal_event(mut s: app.chat.State, event: JournalEvent) -> Result<bool,str>
+needs { session.Native, std.sys.Env } {
     if !s.continuity_state.enabled { return .Ok(false) }
     if s.continuity_state.blocked || s.continuity_state.fault || s.continuity_state.cursor >= 0 || s.session_id.is_empty() {
         return .Err(journal_record_fault(mut s))
@@ -66,30 +66,30 @@ needs { SessionNative, std.sys.Env } {
 
 // Dispatch is serial. The index is private, transient, and still identifies
 // the same record if a worker hook appends worker observations before we return.
-priv fn journal_action_begin(mut s: ChatState, name: str, file_args: str = "") -> Result<i64,str>
-needs { SessionNative, std.sys.Env } {
+pub fn journal_action_begin(mut s: app.chat.State, name: str, file_args: str = "") -> Result<i64,str>
+needs { session.Native, std.sys.Env } {
     if !s.continuity_state.enabled { return .Ok(-1) }
     if s.continuity_state.cursor >= 0 { return .Err("Restore the active tip or fork before running an action.") }
     if s.continuity_state.blocked || journal_prepare_turn(mut s).is_err() { return .Err(journal_record_fault(mut s)) }
     let .Ok(events) = journal_events(s.continuity_state.events) else { return .Err(journal_record_fault(mut s)) }
     let index = events.len().to_i64()
-    let label = if code_call_id_valid(name) && continuity_safe_text(name,128) == name { name.clone() } else { "tool" }
+    let label = if codemode.call_id_valid(name) && safe_text(name,128) == name { name.clone() } else { "tool" }
     // Only the direct native edit/write binding supplies file_args. Keep a
     // screened target label, never the patch, body, or full argument object.
     let path = if file_args.is_empty() { "" } else {
-        code_trace_field(std.json.Cursor.new(file_args), "path") catch { _ => "" }
+        codemode.trace_field(std.json.Cursor.new(file_args), "path") catch { _ => "" }
     }
     events.push(JournalEvent { seq: s.continuity_state.turns + 1, kind: "action", name: move label,
-        status: "outcome_unknown", detail: if continuity_safe_path(path) { path.clone() } else { "" } })
+        status: "outcome_unknown", detail: if safe_path(path) { path.clone() } else { "" } })
     let _ = journal_record_commit(mut s, move events)?
     .Ok(index)
 }
 
-priv fn journal_action_outcome(name: str, receipt: str, file_native: bool, script_native: bool) -> str {
+pub fn journal_action_outcome(name: str, receipt: str, file_native: bool, script_native: bool) -> str {
     if script_native {
         // Only trust the typed native envelope. The disabled/invalid adapter
         // placeholder is also a failed envelope, but cannot establish what ran.
-        let valid = code_receipt_valid(receipt) catch { _ => false }
+        let valid = codemode.receipt_valid(receipt) catch { _ => false }
         if !valid { return "outcome_unknown" }
         let doc = std.json.Cursor.new(receipt)
         let status = doc.str_or("status", "") catch { _ => "" }
@@ -100,24 +100,24 @@ priv fn journal_action_outcome(name: str, receipt: str, file_native: bool, scrip
         }
         return "outcome_unknown"
     }
-    let outcome = tool_outcome(name,receipt)
+    let outcome = ui.tooldisplay.outcome(name,receipt)
     if outcome == "denied" { return "failed" }
     // A native edit/write may have changed the filesystem even when the
     // adapter couldn't return a recognizable success receipt.
     if file_native {
-        return if continuity_capture_completed(name,receipt) { "completed" } else { "outcome_unknown" }
+        return if capture_completed(name,receipt) { "completed" } else { "outcome_unknown" }
     }
     // Failed transport, cancelled calls, and unsettled work do not establish
     // what effects occurred. "Completed" describes a returned dispatch only.
     if outcome == "ok" { "completed" } else { "outcome_unknown" }
 }
 
-priv fn journal_action_end(mut s: ChatState, index: i64, status: str) -> Result<bool,str>
-needs { SessionNative, std.sys.Env } {
+pub fn journal_action_end(mut s: app.chat.State, index: i64, status: str) -> Result<bool,str>
+needs { session.Native, std.sys.Env } {
     if index < 0 { return .Ok(false) }
     // A worker-observation failure inside dispatch must halt this turn even
     // when the enclosing tool returned a good result.
-    if !continuity_current(s) { return .Err(journal_record_fault(mut s)) }
+    if !current(s) { return .Err(journal_record_fault(mut s)) }
     if status == "outcome_unknown" { return .Ok(true) }
     let .Ok(events) = journal_events(s.continuity_state.events) else { return .Err(journal_record_fault(mut s)) }
     let i = index.to_u64()

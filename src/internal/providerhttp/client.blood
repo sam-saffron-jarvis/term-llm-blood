@@ -1,4 +1,4 @@
-namespace harness
+namespace providerhttp
 
 // Local HTTP/1.1 client for ask and fixture mode. Reference behavior:
 // internal/llm/providers/opencompat/openai_compat.go applyHeaders/requestAt/
@@ -6,9 +6,9 @@ namespace harness
 // non-200 surfaced to callers). Only explicit loopback or private IPv4 endpoints are accepted; no
 // DNS, proxy, TLS, or public hosts. Response framing supports Content-Length,
 // chunked transfer coding, and close-delimited bodies; gzip/content-encoding
-// is refused. Request bodies are produced by OpenAiRequestBuilder.
+// is refused. Request bodies are produced by providers.opencompat.RequestBuilder.
 
-pub enum HttpHttpError {
+pub enum HttpError {
     InvalidUrl,
     RequestTooLarge,
     ResponseTooLarge,
@@ -16,24 +16,24 @@ pub enum HttpHttpError {
     Timeout,
 }
 
-pub struct HttpHttpResponse {
+pub struct HttpResponse {
     pub status: u64,
     pub content: str,
 }
 
-pub struct HttpEndpoint {
+pub struct Endpoint {
     pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
     pub port: u16,
     pub path: str,
 }
 
-priv const HTTP_BODY_LIMIT: u64 = 1048576
-priv const HTTP_RESPONSE_HEADER_LIMIT: u64 = 16384
-priv const HTTP_TIMEOUT_NS: u64 = 3000000000
-priv const HTTP_MULTIPART_LIMIT: u64 = 8404992 // 8 MiB audio plus 16 KiB framing
-priv const HTTP_MULTIPART_TIMEOUT_NS: u64 = 10000000000
+pub const BODY_LIMIT: u64 = 1048576
+pub const RESPONSE_HEADER_LIMIT: u64 = 16384
+priv const TIMEOUT_NS: u64 = 3000000000
+priv const MULTIPART_LIMIT: u64 = 8404992 // 8 MiB audio plus 16 KiB framing
+priv const MULTIPART_TIMEOUT_NS: u64 = 10000000000
 
-pub fn http_error_text(error: HttpHttpError) -> str {
+pub fn error_text(error: HttpError) -> str {
     match error {
         .InvalidUrl => "expected local http://IPv4:port/v1",
         .RequestTooLarge => "request body too large",
@@ -46,25 +46,25 @@ pub fn http_error_text(error: HttpHttpError) -> str {
 /// Parse a local base URL such as http://127.0.0.1:9000/v1 into the chat
 /// completions endpoint. A bare host gets `/v1/chat/completions`; a path
 /// gets `/chat/completions` appended unless it already ends with that suffix.
-pub fn http_parse_chat_url(base: str) -> HttpEndpoint fails { HttpHttpError } {
-    http_parse_url(base, "")?
+pub fn parse_chat_url(base: str) -> Endpoint fails { HttpError } {
+    parse_url(base, "")?
 }
 
 /// Parse an explicitly configured numeric loopback HTTP base and append
 /// `/embeddings` literally, without supplying or rewriting a base path.
-pub fn http_parse_embed_url(base: str) -> HttpEndpoint fails { HttpHttpError } {
-    http_parse_url(base, "/embeddings")?
+pub fn parse_embed_url(base: str) -> Endpoint fails { HttpError } {
+    parse_url(base, "/embeddings")?
 }
 
 /// Append the selected transcription operation to a literal loopback base.
-pub fn http_parse_transcribe_url(base: str, local: bool) -> HttpEndpoint fails { HttpHttpError } {
+pub fn parse_transcribe_url(base: str, local: bool) -> Endpoint fails { HttpError } {
     // No environment expressions, including in otherwise literal path segments.
     if base.contains("$") { fail .InvalidUrl }
     let operation = if local { "/inference" } else { "/audio/transcriptions" }
-    http_parse_url(base, operation)?
+    parse_url(base, operation)?
 }
 
-priv fn http_parse_url(base: str, operation: str) -> HttpEndpoint fails { HttpHttpError } {
+priv fn parse_url(base: str, operation: str) -> Endpoint fails { HttpError } {
     let prefix = "http://"
     if !base.starts_with(prefix) { fail .InvalidUrl }
     let authority = base[prefix.len()..]
@@ -111,8 +111,8 @@ priv fn http_parse_url(base: str, operation: str) -> HttpEndpoint fails { HttpHt
     let stripped = raw_path[0..path_end]
     if !operation.is_empty() {
         let text = stripped.clone()
-        http_check_literal_path(text)?
-        return HttpEndpoint { ip: ip, port: port.to_u16(), path: "${text}${operation}" }
+        check_literal_path(text)?
+        return Endpoint { ip: ip, port: port.to_u16(), path: "${text}${operation}" }
     }
     let path = "/v1/chat/completions".clone()
     if !stripped.is_empty() {
@@ -123,10 +123,10 @@ priv fn http_parse_url(base: str, operation: str) -> HttpEndpoint fails { HttpHt
             path = "$text/chat/completions"
         }
     }
-    HttpEndpoint { ip: ip, port: port.to_u16(), path: path }
+    Endpoint { ip: ip, port: port.to_u16(), path: path }
 }
 
-priv fn http_check_literal_path(path: str) fails { HttpHttpError } {
+priv fn check_literal_path(path: str) fails { HttpError } {
     // Literal RFC 3986 path characters only. Encoded bytes are unsupported:
     // a downstream decode must not change which path was validated.
     let punctuation = "/-._~!&'()*+,;=:@"
@@ -150,8 +150,8 @@ priv fn http_check_literal_path(path: str) fails { HttpHttpError } {
 }
 
 /// Encode the exact HTTP/1.1 POST bytes for one JSON body.
-pub fn http_json_request(endpoint: HttpEndpoint, body: str, bearer: str = "") -> std.bytes.Bytes fails { HttpHttpError } {
-    if body.len() > HTTP_BODY_LIMIT {
+pub fn json_request(endpoint: Endpoint, body: str, bearer: str = "") -> std.bytes.Bytes fails { HttpError } {
+    if body.len() > BODY_LIMIT {
         fail .RequestTooLarge
     }
     if !bearer.is_empty() {
@@ -162,12 +162,12 @@ pub fn http_json_request(endpoint: HttpEndpoint, body: str, bearer: str = "") ->
             }
         }
     }
-    let out = http_request_head(endpoint, body.len(), "application/json", bearer)
+    let out = request_head(endpoint, body.len(), "application/json", bearer)
     out.push_str(body)
     out
 }
 
-priv fn http_request_head(endpoint: HttpEndpoint, len: u64, content_type: str, bearer: str) -> std.bytes.Bytes {
+priv fn request_head(endpoint: Endpoint, len: u64, content_type: str, bearer: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(len + 256)
     out.push_str("POST ")
     out.push_str(endpoint.path)
@@ -187,7 +187,7 @@ priv fn http_request_head(endpoint: HttpEndpoint, len: u64, content_type: str, b
     out
 }
 
-priv fn http_check_multipart_boundary(boundary: str) fails { HttpHttpError } {
+priv fn check_multipart_boundary(boundary: str) fails { HttpError } {
     if boundary.is_empty() || boundary.len() > 70 { fail .InvalidUrl }
     for i in 0..boundary.len() {
         let c = boundary.byte(i)
@@ -198,50 +198,50 @@ priv fn http_check_multipart_boundary(boundary: str) fails { HttpHttpError } {
 }
 
 /// POST a binary multipart body with a single absolute transcription deadline.
-pub fn http_post_multipart_at(endpoint: HttpEndpoint, body: [u8], boundary: str, bearer: str = "") -> HttpHttpResponse
+pub fn post_multipart_at(endpoint: Endpoint, body: [u8], boundary: str, bearer: str = "") -> HttpResponse
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-fails { HttpHttpError, std.sys.IoError } {
-    if body.len() > HTTP_MULTIPART_LIMIT { fail .RequestTooLarge }
+fails { HttpError, std.sys.IoError } {
+    if body.len() > MULTIPART_LIMIT { fail .RequestTooLarge }
     let octets = endpoint.ip.octets()
     if octets[0] != 127 || endpoint.port == 0 || !endpoint.path.starts_with("/") ||
         (!endpoint.path.ends_with("/inference") && !endpoint.path.ends_with("/audio/transcriptions")) {
         fail .InvalidUrl
     }
-    if endpoint.path.len() + bearer.len() > HTTP_RESPONSE_HEADER_LIMIT { fail .RequestTooLarge }
-    http_check_literal_path(endpoint.path)?
-    http_check_multipart_boundary(boundary)?
+    if endpoint.path.len() + bearer.len() > RESPONSE_HEADER_LIMIT { fail .RequestTooLarge }
+    check_literal_path(endpoint.path)?
+    check_multipart_boundary(boundary)?
     for i in 0..bearer.len() {
         let c = bearer.byte(i)
         if c < 33 || c > 126 { fail .InvalidUrl }
     }
     let content_type = "multipart/form-data; boundary=$boundary"
-    let request = http_request_head(endpoint, body.len(), content_type, bearer)
-    if request.len() > HTTP_RESPONSE_HEADER_LIMIT { fail .RequestTooLarge }
+    let request = request_head(endpoint, body.len(), content_type, bearer)
+    if request.len() > RESPONSE_HEADER_LIMIT { fail .RequestTooLarge }
     request.push_bytes(body)
-    http_exchange(endpoint, move request, HTTP_MULTIPART_TIMEOUT_NS, true)?
+    exchange(endpoint, move request, MULTIPART_TIMEOUT_NS, true)?
 }
 
 /// POST a JSON body to a local OpenAI-compatible endpoint and return the
 /// status plus UTF-8 body for every framed HTTP status (including non-200).
-pub fn http_post_json(base: str, body: str, bearer: str = "", timeout_ns: u64 = HTTP_TIMEOUT_NS) -> HttpHttpResponse
+pub fn post_json(base: str, body: str, bearer: str = "", timeout_ns: u64 = TIMEOUT_NS) -> HttpResponse
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-fails { HttpHttpError, std.sys.IoError } {
-    let endpoint = http_parse_chat_url(base)?
-    http_post_json_at(endpoint, body, bearer, timeout_ns)?
+fails { HttpError, std.sys.IoError } {
+    let endpoint = parse_chat_url(base)?
+    post_json_at(endpoint, body, bearer, timeout_ns)?
 }
 
 /// POST using an endpoint obtained from the appropriate local URL parser.
-pub fn http_post_json_at(endpoint: HttpEndpoint, body: str, bearer: str = "", timeout_ns: u64 = HTTP_TIMEOUT_NS) -> HttpHttpResponse
+pub fn post_json_at(endpoint: Endpoint, body: str, bearer: str = "", timeout_ns: u64 = TIMEOUT_NS) -> HttpResponse
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-fails { HttpHttpError, std.sys.IoError } {
-    let request = http_json_request(endpoint, body, bearer)?
-    let wait_ns = if timeout_ns == 0 { HTTP_TIMEOUT_NS } else { timeout_ns }
-    http_exchange(endpoint, move request, wait_ns, false)?
+fails { HttpError, std.sys.IoError } {
+    let request = json_request(endpoint, body, bearer)?
+    let wait_ns = if timeout_ns == 0 { TIMEOUT_NS } else { timeout_ns }
+    exchange(endpoint, move request, wait_ns, false)?
 }
 
-priv fn http_exchange(endpoint: HttpEndpoint, move request: std.bytes.Bytes, wait_ns: u64, multipart: bool) -> HttpHttpResponse
+priv fn exchange(endpoint: Endpoint, move request: std.bytes.Bytes, wait_ns: u64, multipart: bool) -> HttpResponse
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-fails { HttpHttpError, std.sys.IoError } {
+fails { HttpError, std.sys.IoError } {
     let deadline = std.sys.Clock.now() + wait_ns
     let address = std.sys.SocketAddr.v4(endpoint.ip, endpoint.port)
     let (fd, connecting) = if multipart {
@@ -262,12 +262,12 @@ fails { HttpHttpError, std.sys.IoError } {
 
     let events: Vec<std.sys.PollEvent> = []
     if connecting {
-        http_wait(mut poll, mut events, deadline, multipart)?
+        wait(mut poll, mut events, deadline, multipart)?
         std.sys.Net.connect_finish(fd)?
     }
     let sent: u64 = 0
     while sent < request.len() {
-        http_wait(mut poll, mut events, deadline, multipart)?
+        wait(mut poll, mut events, deadline, multipart)?
         sent += std.sys.Net.send_from(fd, request, sent) catch {
             std.sys.IoError { kind, path } => {
                 if multipart && (kind is .WouldBlock) { 0 } else { fail std.sys.IoError { kind: kind, path: path.clone() } }
@@ -277,9 +277,9 @@ fails { HttpHttpError, std.sys.IoError } {
     std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
 
     let rx = std.bytes.Bytes.with_capacity(4096)
-    let read = HttpRead { complete_trailers: multipart }
+    let read = Read { complete_trailers: multipart }
     loop {
-        http_wait(mut poll, mut events, deadline, multipart)?
+        wait(mut poll, mut events, deadline, multipart)?
         let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
             std.sys.IoError { kind, path } => {
                 if multipart && (kind is .WouldBlock) { continue }
@@ -295,26 +295,26 @@ fails { HttpHttpError, std.sys.IoError } {
 
 // Framing is independent of the polling policy. Both clients append each read
 // to rx and pass the cumulative bytes here until the same parser completes.
-priv struct HttpRead {
+priv struct Read {
     status: u64 = 0,
     body_start: u64 = 0,
-    framing: HttpFraming = HttpFraming.UntilClose,
+    framing: Framing = Framing.UntilClose,
     complete_trailers: bool = false,
 }
 
-priv fn http_response(mut read: HttpRead, rx: [u8], eof: bool) -> Option<HttpHttpResponse>
-fails { HttpHttpError } {
-    if rx.len() > HTTP_RESPONSE_HEADER_LIMIT + HTTP_BODY_LIMIT + 64 {
+priv fn http_response(mut read: Read, rx: [u8], eof: bool) -> Option<HttpResponse>
+fails { HttpError } {
+    if rx.len() > RESPONSE_HEADER_LIMIT + BODY_LIMIT + 64 {
         fail .ResponseTooLarge
     }
     if read.body_start == 0 {
-        let end = http_header_end(rx)
+        let end = header_end(rx)
         if end == 0 {
-            if eof || rx.len() >= HTTP_RESPONSE_HEADER_LIMIT { fail .BadResponse }
+            if eof || rx.len() >= RESPONSE_HEADER_LIMIT { fail .BadResponse }
             return .None
         }
-        if end > HTTP_RESPONSE_HEADER_LIMIT { fail .BadResponse }
-        let head = http_parse_head(rx[0..end - 4])?
+        if end > RESPONSE_HEADER_LIMIT { fail .BadResponse }
+        let head = parse_head(rx[0..end - 4])?
         read.status = head.status
         read.framing = head.framing
         read.body_start = end
@@ -328,7 +328,7 @@ fails { HttpHttpError } {
             }
             std.text.from_utf8_slice(raw[0..len]) catch { std.Malformed { .. } => fail .BadResponse }
         },
-        .Chunked => match (if read.complete_trailers { http_decode_chunked_mode(raw, true) } else { http_decode_chunked(raw) }) {
+        .Chunked => match (if read.complete_trailers { decode_chunked_mode(raw, true) } else { decode_chunked(raw) }) {
             .Complete { body } => body.to_str() catch { std.Malformed { .. } => fail .BadResponse },
             .Incomplete => {
                 if eof { fail .BadResponse }
@@ -338,12 +338,12 @@ fails { HttpHttpError } {
             .TooLarge => fail .ResponseTooLarge,
         },
         .UntilClose => {
-            if raw.len() > HTTP_BODY_LIMIT { fail .ResponseTooLarge }
+            if raw.len() > BODY_LIMIT { fail .ResponseTooLarge }
             if !eof { return .None }
             std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => fail .BadResponse }
         },
     }
-    .Some(HttpHttpResponse { status: read.status, content: content })
+    .Some(HttpResponse { status: read.status, content: content })
 }
 
 // Interactive transport. The caller owns the terminal mode and first/final
@@ -363,25 +363,25 @@ priv struct UiPostWriteError {
     text: str,
 }
 
-pub fn ui_post(watcher: std.sys.SignalWatcher, base: str, body: str, start: u64, color: bool, show: bool = true, tint: str = "") -> Result<Option<HttpHttpResponse>, str>
+pub fn ui_post(watcher: std.sys.SignalWatcher, base: str, body: str, start: u64, color: bool, show: bool = true, tint: str = "") -> Result<Option<HttpResponse>, str>
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let response = ui_post_inner(watcher, base, body, start, color, show, tint) catch {
-        HttpHttpError.InvalidUrl => return .Err(http_error_text(HttpHttpError.InvalidUrl)),
-        HttpHttpError.RequestTooLarge => return .Err(http_error_text(HttpHttpError.RequestTooLarge)),
-        HttpHttpError.ResponseTooLarge => return .Err(http_error_text(HttpHttpError.ResponseTooLarge)),
-        HttpHttpError.BadResponse => return .Err(http_error_text(HttpHttpError.BadResponse)),
-        HttpHttpError.Timeout => return .Err(http_error_text(HttpHttpError.Timeout)),
+        HttpError.InvalidUrl => return .Err(error_text(HttpError.InvalidUrl)),
+        HttpError.RequestTooLarge => return .Err(error_text(HttpError.RequestTooLarge)),
+        HttpError.ResponseTooLarge => return .Err(error_text(HttpError.ResponseTooLarge)),
+        HttpError.BadResponse => return .Err(error_text(HttpError.BadResponse)),
+        HttpError.Timeout => return .Err(error_text(HttpError.Timeout)),
         UiPostWriteError { text } => return .Err(text.clone()),
         std.sys.IoError { .. } => return .Err("provider request failed: I/O error"),
     }
     .Ok(response)
 }
 
-priv fn ui_post_inner(watcher: std.sys.SignalWatcher, base: str, body: str, start: u64, color: bool, show: bool, tint: str) -> Option<HttpHttpResponse>
+priv fn ui_post_inner(watcher: std.sys.SignalWatcher, base: str, body: str, start: u64, color: bool, show: bool, tint: str) -> Option<HttpResponse>
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc }
-fails { HttpHttpError, UiPostWriteError, std.sys.IoError } {
-    let endpoint = http_parse_chat_url(base)?
-    let request = http_json_request(endpoint, body)?
+fails { HttpError, UiPostWriteError, std.sys.IoError } {
+    let endpoint = parse_chat_url(base)?
+    let request = json_request(endpoint, body)?
     let poll = std.sys.Poll.open()?
     defer { try std.sys.Poll.close(mut poll) }
     let has_signal_fd = false
@@ -401,7 +401,7 @@ fails { HttpHttpError, UiPostWriteError, std.sys.IoError } {
 
     let spinner = UiPostPoll {
         start: start,
-        next_tick: start + UI_SPIN_NS,
+        next_tick: start + ui.SPIN_NS,
         color: color,
         show: show,
         tint: tint.clone(),
@@ -424,7 +424,7 @@ fails { HttpHttpError, UiPostWriteError, std.sys.IoError } {
     std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
 
     let rx = std.bytes.Bytes.with_capacity(4096)
-    let read = HttpRead {}
+    let read = Read {}
     loop {
         if !ui_post_wait(watcher, mut poll, mut events, mut spinner)? { return .None }
         let n = std.sys.Net.recv_upto(fd, mut rx, 4096) catch {
@@ -441,18 +441,18 @@ fails { HttpHttpError, UiPostWriteError, std.sys.IoError } {
 // True means the socket can be serviced; false means the user cancelled.
 priv fn ui_post_wait(watcher: std.sys.SignalWatcher, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut spinner: UiPostPoll) -> bool
 needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc }
-fails { HttpHttpError, UiPostWriteError, std.sys.IoError } {
+fails { HttpError, UiPostWriteError, std.sys.IoError } {
     let deadline = spinner.start + UI_POST_TIMEOUT_NS
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline { fail .Timeout }
         if spinner.show && now >= spinner.next_tick {
-            let cols = ui_size().cols.to_u64()
-            let frame = ui_progress(now - spinner.start, spinner.color, "Thinking", true, cols, spinner.tint)
-            if ui_write("\r\x1b[2K$frame") is .Err(text) {
+            let cols = ui.ui_size().cols.to_u64()
+            let frame = ui.progress(now - spinner.start, spinner.color, "Thinking", true, cols, spinner.tint)
+            if ui.write("\r\x1b[2K$frame") is .Err(text) {
                 fail UiPostWriteError { text: text.clone() }
             }
-            spinner.next_tick = now + UI_SPIN_NS
+            spinner.next_tick = now + ui.SPIN_NS
         }
         events.clear()
         let until = if spinner.show {
@@ -460,7 +460,7 @@ fails { HttpHttpError, UiPostWriteError, std.sys.IoError } {
         } else if spinner.has_signal_fd {
             deadline
         } else {
-            std.num.min(deadline, now + UI_SPIN_NS)
+            std.num.min(deadline, now + ui.SPIN_NS)
         }
         std.sys.Poll.wait(mut poll, mut events, .Some(until - now))?
         if std.sys.Signals.try_recv(watcher)?.is_some() { return false }
@@ -488,9 +488,9 @@ fails { HttpHttpError, UiPostWriteError, std.sys.IoError } {
     }
 }
 
-priv fn http_wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline: u64, strict: bool = false)
+priv fn wait(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline: u64, strict: bool = false)
 needs { std.sys.Poll, std.sys.Clock }
-fails { HttpHttpError, std.sys.IoError } {
+fails { HttpError, std.sys.IoError } {
     while true {
         let now = std.sys.Clock.now()
         if now >= deadline {
@@ -505,26 +505,26 @@ fails { HttpHttpError, std.sys.IoError } {
 }
 
 @derive(Copy, std.Eq)
-priv enum HttpFraming {
+pub enum Framing {
     ContentLength { len: u64 }
     Chunked
     UntilClose
 }
 
 @derive(Copy)
-priv struct HttpHead {
+priv struct Head {
     status: u64,
-    framing: HttpFraming,
+    framing: Framing,
 }
 
-priv enum HttpChunkDecode {
+priv enum ChunkDecode {
     Incomplete
     Complete { body: std.bytes.Bytes }
     Malformed
     TooLarge
 }
 
-priv fn http_header_end(bytes: [u8]) -> u64 {
+pub fn header_end(bytes: [u8]) -> u64 {
     let i: u64 = 3
     while i < bytes.len() {
         if bytes[i - 3] == 13 && bytes[i - 2] == 10 && bytes[i - 1] == 13 && bytes[i] == 10 {
@@ -535,7 +535,7 @@ priv fn http_header_end(bytes: [u8]) -> u64 {
     0
 }
 
-priv fn http_header_name(line: str, colon: u64, name: str) -> bool {
+pub fn header_name(line: str, colon: u64, name: str) -> bool {
     if colon != name.len() {
         return false
     }
@@ -547,7 +547,7 @@ priv fn http_header_name(line: str, colon: u64, name: str) -> bool {
     true
 }
 
-priv fn http_ascii_lower_equal(text: str, lower: str) -> bool {
+priv fn ascii_lower_equal(text: str, lower: str) -> bool {
     if text.len() != lower.len() {
         return false
     }
@@ -559,7 +559,7 @@ priv fn http_ascii_lower_equal(text: str, lower: str) -> bool {
     true
 }
 
-priv fn http_decimal(text: str) -> u64 fails { HttpHttpError } {
+priv fn decimal(text: str) -> u64 fails { HttpError } {
     if text.is_empty() {
         fail .BadResponse
     }
@@ -575,7 +575,7 @@ priv fn http_decimal(text: str) -> u64 fails { HttpHttpError } {
     }
 }
 
-priv fn http_parse_head(bytes: [u8]) -> HttpHead fails { HttpHttpError } {
+pub fn parse_head(bytes: [u8]) -> Head fails { HttpError } {
     let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .BadResponse }
     let lines = text.split("\r\n")
     if lines.len() == 0 {
@@ -588,7 +588,7 @@ priv fn http_parse_head(bytes: [u8]) -> HttpHead fails { HttpHttpError } {
     if fields[1].len() != 3 {
         fail .BadResponse
     }
-    let status = http_decimal(fields[1])?
+    let status = decimal(fields[1])?
     if status < 100 {
         fail .BadResponse
     }
@@ -600,40 +600,40 @@ priv fn http_parse_head(bytes: [u8]) -> HttpHead fails { HttpHttpError } {
             continue
         }
         let colon = line.find(":") catch { std.NotFound { .. } => fail .BadResponse }
-        if http_header_name(line, colon, "content-encoding") {
+        if header_name(line, colon, "content-encoding") {
             if !line[colon + 1..line.len()].trim().is_empty() {
                 fail .BadResponse
             }
-        } else if http_header_name(line, colon, "transfer-encoding") {
+        } else if header_name(line, colon, "transfer-encoding") {
             let value = line[colon + 1..line.len()].trim().clone()
-            if http_ascii_lower_equal(value, "chunked") {
+            if ascii_lower_equal(value, "chunked") {
                 chunked = true
             } else if !value.is_empty() {
                 fail .BadResponse
             }
-        } else if http_header_name(line, colon, "content-length") {
+        } else if header_name(line, colon, "content-length") {
             if content_length.is_some() {
                 fail .BadResponse
             }
-            content_length = .Some(http_decimal(line[colon + 1..line.len()].trim())?)
+            content_length = .Some(decimal(line[colon + 1..line.len()].trim())?)
         }
     }
     if chunked && content_length.is_some() {
         fail .BadResponse
     }
     if chunked {
-        return HttpHead { status: status, framing: .Chunked }
+        return Head { status: status, framing: .Chunked }
     }
     if content_length is .Some(length) {
-        if length > HTTP_BODY_LIMIT {
+        if length > BODY_LIMIT {
             fail .ResponseTooLarge
         }
-        return HttpHead { status: status, framing: .ContentLength { len: length } }
+        return Head { status: status, framing: .ContentLength { len: length } }
     }
-    HttpHead { status: status, framing: .UntilClose }
+    Head { status: status, framing: .UntilClose }
 }
 
-priv fn http_find_crlf(raw: [u8], from: u64) -> i64 {
+priv fn find_crlf(raw: [u8], from: u64) -> i64 {
     if raw.len() < 2 || from + 1 >= raw.len() {
         return -1
     }
@@ -649,16 +649,16 @@ priv fn http_find_crlf(raw: [u8], from: u64) -> i64 {
 
 // For multipart responses, wait for the empty line ending the trailer section
 // rather than accepting a connection truncated immediately after the zero chunk.
-priv fn http_finish_chunks(raw: [u8], from: u64, move body: std.bytes.Bytes) -> HttpChunkDecode {
+priv fn finish_chunks(raw: [u8], from: u64, move body: std.bytes.Bytes) -> ChunkDecode {
     let pos = from
     loop {
-        let line_end = http_find_crlf(raw, pos)
+        let line_end = find_crlf(raw, pos)
         if line_end < 0 {
-            if raw.len() - from >= HTTP_RESPONSE_HEADER_LIMIT { return .Malformed }
+            if raw.len() - from >= RESPONSE_HEADER_LIMIT { return .Malformed }
             return .Incomplete
         }
         let end = line_end.to_u64()
-        if end + 2 - from > HTTP_RESPONSE_HEADER_LIMIT { return .Malformed }
+        if end + 2 - from > RESPONSE_HEADER_LIMIT { return .Malformed }
         if end == pos { return .Complete { body: body } }
         let colon = false
         for i in pos..end {
@@ -672,15 +672,15 @@ priv fn http_finish_chunks(raw: [u8], from: u64, move body: std.bytes.Bytes) -> 
 }
 
 // Decode one complete-or-prefix chunked body from the start of raw.
-priv fn http_decode_chunked(raw: [u8]) -> HttpChunkDecode {
-    http_decode_chunked_mode(raw, false)
+pub fn decode_chunked(raw: [u8]) -> ChunkDecode {
+    decode_chunked_mode(raw, false)
 }
 
-priv fn http_decode_chunked_mode(raw: [u8], complete_trailers: bool) -> HttpChunkDecode {
+priv fn decode_chunked_mode(raw: [u8], complete_trailers: bool) -> ChunkDecode {
     let out = std.bytes.Bytes.with_capacity(if raw.len() < 4096 { raw.len() } else { 4096 })
     let pos: u64 = 0
     loop {
-        let line_end = http_find_crlf(raw, pos)
+        let line_end = find_crlf(raw, pos)
         if line_end < 0 {
             if raw.len() - pos > 64 {
                 return .Malformed
@@ -720,10 +720,10 @@ priv fn http_decode_chunked_mode(raw: [u8], complete_trailers: bool) -> HttpChun
         }
         pos = end + 2
         if size == 0 {
-            if complete_trailers { return http_finish_chunks(raw, pos, move out) }
+            if complete_trailers { return finish_chunks(raw, pos, move out) }
             return .Complete { body: out }
         }
-        if out.len() + size > HTTP_BODY_LIMIT {
+        if out.len() + size > BODY_LIMIT {
             return .TooLarge
         }
         if pos + size + 2 > raw.len() {

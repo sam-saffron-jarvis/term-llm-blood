@@ -1,14 +1,14 @@
-namespace harness
+namespace providers.agyacp
 
 // The caller owns the RPC envelope, exit checks and ACP teardown. A prompt
 // result can complete a text turn, but never authorize or complete a tool call.
-priv fn acp_finish(mut stream: AskStream, result: str) -> Result<bool,str> {
-    let (syntax_error, _) = tool_args_json_error(result)
+priv fn finish(mut stream: app.ask.Stream, result: str) -> Result<bool,str> {
+    let (syntax_error, _) = llm.engine.tool_args_json_error(result)
     if !syntax_error.is_empty() { return .Err("invalid agy ACP prompt response") }
-    acp_finish_decode(mut stream, result) catch { _ => .Err("invalid agy ACP prompt response") }
+    finish_decode(mut stream, result) catch { _ => .Err("invalid agy ACP prompt response") }
 }
 
-priv fn acp_finish_count(usage: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+priv fn finish_count(usage: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
     let .Some(value) = usage.get_field(key)? else { return .Some(0) }
     for b in value.raw()? {
         if b < 48u8 || b > 57u8 { return .None }
@@ -16,11 +16,11 @@ priv fn acp_finish_count(usage: std.json.Cursor, key: str) -> Option<u64> fails 
     .Some(value.as_u64()?)
 }
 
-priv fn acp_finish_decode(mut stream: AskStream, result: str) -> Result<bool,str> fails { std.json.Bad } {
+priv fn finish_decode(mut stream: app.ask.Stream, result: str) -> Result<bool,str> fails { std.json.Bad } {
     let invalid = "invalid agy ACP prompt response"
     let docs = std.json.Cursor.new(result)
     let .Some(root) = docs.next_doc()? else { return .Err(invalid) }
-    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? ||
+    if !docs.at_end() || root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? ||
        root.get_field("error")?.is_some() { return .Err(invalid) }
     if stream.stopped || stream.done || !stream.turn.finish_reason.is_empty() ||
        !stream.turn.tool_calls.is_empty() { return .Err(invalid) }
@@ -37,16 +37,16 @@ priv fn acp_finish_decode(mut stream: AskStream, result: str) -> Result<bool,str
     let output = stream.output_tokens
     if (root.get_field("usage")?) is .Some(usage) {
         if usage.kind()? != .Object { return .Err(invalid) }
-        let .Some(reported_input) = acp_finish_count(usage, "inputTokens")? else { return .Err(invalid) }
-        let .Some(reported_output) = acp_finish_count(usage, "outputTokens")? else { return .Err(invalid) }
-        let .Some(cached_read) = acp_finish_count(usage, "cachedReadTokens")? else { return .Err(invalid) }
-        let .Some(cached_write) = acp_finish_count(usage, "cachedWriteTokens")? else { return .Err(invalid) }
-        let .Some(thought) = acp_finish_count(usage, "thoughtTokens")? else { return .Err(invalid) }
-        let .Some(total) = acp_finish_count(usage, "totalTokens")? else { return .Err(invalid) }
+        let .Some(reported_input) = finish_count(usage, "inputTokens")? else { return .Err(invalid) }
+        let .Some(reported_output) = finish_count(usage, "outputTokens")? else { return .Err(invalid) }
+        let .Some(cached_read) = finish_count(usage, "cachedReadTokens")? else { return .Err(invalid) }
+        let .Some(cached_write) = finish_count(usage, "cachedWriteTokens")? else { return .Err(invalid) }
+        let .Some(thought) = finish_count(usage, "thoughtTokens")? else { return .Err(invalid) }
+        let .Some(total) = finish_count(usage, "totalTokens")? else { return .Err(invalid) }
         input = reported_input
         output = reported_output
         // Match the former SDK's prompt total and signed 64-bit accounting.
-        // Thought and provider total are validated but not stored in AskStream.
+        // Thought and provider total are validated but not stored in app.ask.Stream.
         let max: u64 = 9223372036854775807
         if input > max || cached_read > max - input { return .Err(invalid) }
         input += cached_read
@@ -55,7 +55,7 @@ priv fn acp_finish_decode(mut stream: AskStream, result: str) -> Result<bool,str
         if output > max - input || thought > max || total > max { return .Err(invalid) }
     }
     if acp_notice(stream.turn.content) is .Some(message) { return .Err(message.clone()) }
-    if !stream.turn.refusal.is_empty() || !chat_has_visible_text(ask_clean(stream.turn.content)) {
+    if !stream.turn.refusal.is_empty() || !llm.engine.chat_has_visible_text(app.ask.ask_clean(stream.turn.content)) {
         return .Err("agy ACP prompt returned no usable answer")
     }
 
@@ -68,19 +68,19 @@ priv fn acp_finish_decode(mut stream: AskStream, result: str) -> Result<bool,str
 }
 
 test "agy ACP prompt finish applies usage and leaves text unchanged" {
-    let stream = AskStream {}
+    let stream = app.ask.Stream {}
     stream.turn.content = "reply"
     stream.turn.reasoning = "thought"
     let result = r#"{"stopReason":"end_turn","usage":{"inputTokens":7,"outputTokens":2,"cachedReadTokens":3,"cachedWriteTokens":1,"thoughtTokens":1,"totalTokens":14}}"#
-    assert acp_finish(mut stream, result) == .Ok(false)
+    assert finish(mut stream, result) == .Ok(false)
     assert stream.stopped && stream.done && stream.turn.finish_reason == "stop"
     assert stream.input_tokens == 11 && stream.output_tokens == 2
     assert stream.turn.content == "reply" && stream.turn.reasoning == "thought"
-    assert acp_finish(mut stream, result).is_err()
+    assert finish(mut stream, result).is_err()
 }
 
 test "agy ACP prompt finish rejects ambiguous, incomplete or false success atomically" {
-    let stream = AskStream { input_tokens: 7, output_tokens: 3 }
+    let stream = app.ask.Stream { input_tokens: 7, output_tokens: 3 }
     stream.turn.content = "partial reply"
     for result in ["", "{}", "[]", r#"{"stopReason":"end_turn"} {}"#,
                    r#"{"stopReason":"end_turn","stop\u0052eason":"cancelled"}"#,
@@ -97,16 +97,16 @@ test "agy ACP prompt finish rejects ambiguous, incomplete or false success atomi
                    r#"{"stopReason":"max_tokens"}"#, r#"{"stopReason":"max_turn_requests"}"#,
                    r#"{"stopReason":"cancelled"}"#, r#"{"stopReason":"refusal"}"#,
                    r#"{"stopReason":"tool_calls"}"#, r#"{"stopReason":"synthetic-unknown"}"#] {
-        assert acp_finish(mut stream, result).is_err()
+        assert finish(mut stream, result).is_err()
         assert !stream.done && !stream.stopped && stream.turn.finish_reason.is_empty()
         assert stream.input_tokens == 7 && stream.output_tokens == 3
     }
     let end = r#"{"stopReason":"end_turn"}"#
     for nonanswer in ["", " \t\n", "\x1b[0m", "Quota exceeded"] {
         stream.turn.content = nonanswer.clone()
-        assert acp_finish(mut stream, end).is_err()
+        assert finish(mut stream, end).is_err()
     }
     stream.turn.content = "The phrase ‘Quota exceeded’ is an example."
-    assert acp_finish(mut stream, end) == .Ok(false)
+    assert finish(mut stream, end) == .Ok(false)
     assert stream.input_tokens == 7 && stream.output_tokens == 3
 }
