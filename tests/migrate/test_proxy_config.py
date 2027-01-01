@@ -212,7 +212,7 @@ FAILURES = ('group-collision', 'hint-conflict', 'wildcard-rule', 'invalid-allow'
 
 
 def main(binary):
-    with TemporaryDirectory(prefix='b8b-config-', dir='/tmp') as tmp:
+    with TemporaryDirectory(prefix='config-') as tmp:
         cli = IsolatedCLI(binary, Path(tmp))
         for name, version, reject in [(f'v{v}', v, None) for v in (8, 9, 11)] + [
             (case, 8, case) for case in FAILURES

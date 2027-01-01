@@ -159,6 +159,13 @@ test "PNG tool argument check decodes values and keys and fails closed" {
 /// and result committed during this run in Go's committed order.
 ///
 /// Defaults after `bearer` preserve legacy `--live` fixture callers.
+// Private child stdout is consumed by the owning runtime, never forwarded.
+priv fn child_checkpoint(builder: providers.opencompat.RequestBuilder, valid: bool = true) -> bool needs { std.sys.Stdio } {
+    let wire = if valid { builder.child_checkpoint() } else { "" }
+    let messages = if wire.is_empty() { "null" } else { wire.clone() }
+    app.ask.emit("{\"type\":\"child.history\",\"messages\":$messages}\n")
+}
+
 pub fn live_provider_run(
     watcher: std.sys.SignalWatcher,
     base_url: str,
@@ -176,39 +183,110 @@ pub fn live_provider_run(
     current_session: session.AskSession = session.AskSession {},
     images: [app.ask.Png] = [],
     workspace_worker: bool = false,
+    allow_code_host: bool = false,
+    child_cfg: cmd.CliConfig = cmd.CliConfig {},
+    child_ctx: Option<app.serve.childlifecycle.LifecycleContext> = .None,
+    managed_history: Option<str> = .None,
+    time_grounding: bool = false,
+    plan_guidance: bool = false,
 ) -> u8
-needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
-    let steering = streaming && base_url.starts_with("chatgpt:") && tools.agentrun.background_steer_active()
+needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
+    let steering = streaming && tools.agentrun.background_steer_active()
     defer { if steering { tools.agentrun.background_steer_finish() } }
     let has_images = !images.is_empty()
     let save_session = streaming && !current_session.db.is_empty()
     let session_tools: Vec<str> = []
+    let recall_run = if save_session {
+        tools.sessionrecall.bind(current_session.db,current_session.id,flags.recall_search,flags.recall_read)
+    } else { session.recall.Run {} }
     // Derive dispatch authority from the same immutable schema we advertise.
-    let skill_defs = skills.search_defs(flags.skill_run)
-    let skill_search_enabled = !skill_defs.is_empty()
+    let board_defs = app.serve.childlifecycle.board_defs(flags.board)
+    let board_cursor: u64 = 0
+    let skill_defs = skills.tool_defs(flags.skill_run)
+    let skill_tools_enabled = !skill_defs.is_empty()
     let terminal = streaming && std.sys.Stdio.is_tty(1)
     let rich = terminal && std.sys.Stdio.is_tty(0) && !ui.env_on("CI") && !flags.text && !flags.porcelain && !flags.json && (std.sys.Env.var("TERM") ?? "") != "dumb"
     let out = app.ask.Output {
         flags: flags.clone(), start: std.sys.Clock.now(), timeout: timeout,
         rich: rich, color: rich && ui.ui_color(),
+        deferred_usage: flags.json,
+        plain_cli: streaming && flags.cli_interrupt_ok && !rich && !flags.json && !steering,
         // Native solo may finish a reply only to continue with queued steering.
         // Do not leak that intermediate reply onto its final-result stdout.
         quiet_reply: steering,
         interactive: rich, spinner: ui.spin_enabled(rich, flags.no_spinner),
         png_reply_guard: has_images,
     }
+    let lifecycle_ctx = child_ctx.clone()
+    if lifecycle_ctx is .Some(context) && managed_history.is_some() {
+        let next = context.clone()
+        next.automatic_wake = true
+        lifecycle_ctx = .Some(move next)
+    }
+    let code_host = codemode.AskBridge.new()
+    let code_notices = codemode.LiveNotices {}
+    let swarm_ctx = if lifecycle_ctx is .Some(ctx) {
+        codemode.SwarmContext {
+            request: ctx.request.clone(), settings: ctx.settings.clone(), store_path: ctx.store_path.clone(),
+            admitted: !ctx.restricted && !ctx.request.no_delegation &&
+                tools.local_contains(flags.local_names, "spawn_agent") && tools.local_contains(flags.local_names, "wait_agent"),
+        }
+    } else { codemode.SwarmContext {} }
+    let swarm_limit = codemode.swarm_limit(swarm_ctx)
+    let code_roster = if allow_code_host && streaming && flags.code_enabled {
+        match codemode.ask_bridge_catalog(flags, lifecycle_ctx.is_some()) {
+            .Ok(roster) => codemode.swarm_roster(roster, swarm_limit),
+            .Err(error) => return app.ask.ask_fail(out, error),
+        }
+    } else { "" }
+    let code_epoch = if code_roster.is_empty() { 0u64 } else { codemode.Native.code_bridge_reset() }
+    defer {
+        codemode.ask_bridge_stop(mut code_host, swarm_ctx, lifecycle_ctx)
+        if code_epoch != 0 { let _ = codemode.Native.code_bridge_reset() }
+    }
+    if codemode.skill_module_policy(code_epoch, code_roster, flags.skill_run, flags.guard.yolo) is .Err(error) {
+        return app.ask.ask_fail(out, error)
+    }
+    let preload_notes = match codemode.skill_module_preload(code_epoch, flags.skill_run) {
+        .Ok(notes) => move notes,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("warning: skills preloading failed: $error")
+            ""
+        },
+    }
+    let system_prompt = "$system_prompt$preload_notes"
+    let resuming = !current_session.id.is_empty()
     if flags.json {
-        if !app.ask.emit(app.ask.json_start(0, app.ask.stamp(), model, allow_read, flags.local_names, flags.code_enabled, skill_search_enabled)) { return 1 }
+        let provider = if current_session.provider == "ollama" { "Ollama ($model)" } else { current_session.provider.clone() }
+        let meta = app.ask.JSONSession {
+            agent: flags.agent.clone(), mcp: flags.mcp_names.clone(), provider,
+            id: current_session.id.clone(), resuming,
+            search: flags.native_search || tools.local_contains(flags.local_names, "web_search"),
+            yolo: flags.guard.yolo,
+        }
+        if !app.ask.emit(app.ask.json_start(0, app.ask.stamp(), model, allow_read, flags.local_names, flags.code_enabled, skill_tools_enabled, meta)) { return 1 }
         out.seq = 1
     }
-    let limit = llm.engine.effective_max_turns(max_turns)
-    let resuming = !current_session.id.is_empty()
-    let builder = if resuming {
+    let run = llm.engine.RunLoop.new(max_turns)
+    let limit = run.max_turns()
+    let builder = if managed_history is .Some(history) && !history.is_empty() {
+        match providers.opencompat.request_resume_child(system_prompt,history,prompt) {
+            .Ok(value) => move value,
+            .Err(message) => return app.ask.ask_fail(out,message),
+        }
+    } else if resuming {
         session.resume_builder(system_prompt, prompt, current_session.turns.view_of())
     } else {
         let fresh = providers.opencompat.request_new_with_system(system_prompt, prompt)
         if has_images { fresh.set_ask_images(images) }
         move fresh
+    }
+    if time_grounding && !resuming && builder.conversation_start.is_empty() &&
+        (managed_history ?? "").is_empty() {
+        builder.conversation_start = agents.profile.conversation_start()
+    }
+    let developer = llm.engine.DeveloperContext {
+        start: if resuming { current_session.conversation_start.clone() } else { builder.conversation_start.clone() },
     }
     // The delegated Responses adapter caps its input at GPT_LIMIT (gpt.h),
     // while the OpenAI-compatible transport accepts at most providerhttp.BODY_LIMIT.
@@ -224,7 +302,7 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
     let live_timeout_ns: u64 = 120_000_000_000
     let invalid_turns: u64 = 0
     let pending_ack = false
-    for turn in 0..limit {
+    while (run.begin()) is .Some(turn) {
         // Only consume at a request boundary, once the previous tool batch
         // has been completely dispatched and paired with its results.
         if steering && turn > 0 && !pending_ack {
@@ -246,16 +324,20 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
             providers.opencompat.RequestError.InvalidMessagesJSON => return app.ask.ask_fail(out, "cannot encode live request at turn $turn"),
         }
         if flags.code_enabled {
-            let merged = match codemode.code_tools(body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
+            let merged = match codemode.code_tools(body, code_epoch != 0, swarm_limit > 0) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
             body = move merged
         }
         if !flags.local_defs.is_empty() {
-            let merged = match mcp.mcp_body(body,flags.local_defs) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
-            body = move merged
-            if turn > 0 {
-                let wire = match tools.local_native("wire",body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
-                body = move wire
+            let defs = match codemode.swarm_spawn_hint(flags.local_defs, code_epoch != 0 && swarm_limit > 0) {
+                .Ok(v) => v,
+                .Err(e) => return app.ask.ask_fail(out, e),
             }
+            let merged = match mcp.mcp_body(body,defs) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
+            body = move merged
+        }
+        if (flags.code_enabled || !flags.local_defs.is_empty()) && turn > 0 {
+            let wire = match tools.local_native("wire",body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
+            body = move wire
         }
         if !flags.mcp.is_empty() {
             let merged = match mcp.mcp_body(body, flags.mcp) {
@@ -264,13 +346,50 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
             }
             body = move merged
         }
-        if skill_search_enabled {
+        let recall_defs = tools.sessionrecall.offer(mut recall_run)
+        if !recall_defs.is_empty() {
+            let merged = match mcp.mcp_body(body,recall_defs) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
+            body = move merged
+            if session.recall.offered(recall_run,tools.sessionrecall.SEARCH) && session.recall.offered(recall_run,tools.sessionrecall.READ) {
+                body = match tools.sessionrecall.with_cue(body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
+            }
+        }
+        if skill_tools_enabled {
             let merged = match mcp.mcp_body(body, skill_defs) {
                 .Ok(v) => v,
                 .Err(msg) => return app.ask.ask_fail(out, msg),
             }
             body = move merged
         }
+        let body = match codemode.project_live_notice(body, code_epoch, mut code_notices, !base_url.starts_with("chatgpt:")) {
+            .Ok(wire) => move wire,
+            .Err(error) => return app.ask.ask_fail(out, error),
+        }
+        let wire = match providers.chatgpt.parallel_body(base_url, body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out, e) }
+        let wire = match skills.with_request_context(wire, flags.skill_run, !base_url.starts_with("chatgpt:")) {
+            .Ok(v) => v,
+            .Err(e) => return app.ask.ask_fail(out, e),
+        }
+        if developer.plan_prompt == 0 && plan_guidance && llm.engine.request_offers(wire, "update_plan") {
+            developer.plan_prompt = llm.engine.request_prompts(wire)
+        }
+        let wire = match llm.engine.developer_context(wire, developer, llm.engine.fold_developer(base_url, child_cfg.provider_json)) {
+            .Ok(v) => v,
+            .Err(e) => return app.ask.ask_fail(out, e),
+        }
+        let wire = match llm.engine.final_turn_body(wire, turn, limit, !base_url.starts_with("chatgpt:")) {
+            .Ok(v) => v,
+            .Err(e) => return app.ask.ask_fail(out, e),
+        }
+        body = match tools.order_request(wire) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out, e) }
+        // The Go runner appends host specs after selecting configured tools.
+        if !board_defs.is_empty() {
+            body = match mcp.mcp_body(body, board_defs) {
+                .Ok(v) => move v,
+                .Err(error) => return app.ask.ask_fail(out, error),
+            }
+        }
+        body = llm.engine.web_wire(body,flags.native_search)
         // Measure the final encoded body, including escaping and current tools.
         if (resuming || has_images) && body.len() > request_cap {
             return app.ask.ask_fail(out, providerhttp.error_text(providerhttp.HttpError.RequestTooLarge))
@@ -281,9 +400,11 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
                 if tools.agentrun.background_steer_ack() is .Err(error) { return app.ask.ask_fail(out, error) }
                 pending_ack = false
             }
-            out.turns = turn + 1
             match app.ask.receive(watcher, mut out, base_url, body, turn) {
-                .Ok(value) => value,
+                .Ok(value) => {
+                    out.turns = turn + 1
+                    move value
+                },
                 .Err(message) => {
                     // Private advanced solo receipt: transport loss is not a
                     // completed answer, and must not reissue the failed POST.
@@ -309,7 +430,7 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
             }
         }
         // The private scoped child protocol reserves exit 77 for refusal
-        // (lt_agents.c). Never publish a successful answer or dispatch calls.
+        // (tool_agents.c). Never publish a successful answer or dispatch calls.
         if (workspace_worker || steering) && !live_turn.refusal.is_empty() { return 77 }
         let termination = llm.engine.ChatTermination.new()
         termination.observe_finish(live_turn.finish_reason)
@@ -324,7 +445,7 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
         }
         if llm.engine.select_final_assistant_text(.Some(text.clone()), live_turn.tool_calls.len()) is .Some(final_text) {
             if steering {
-                if turn + 1 < limit && live_turn.finish_reason == "stop" && live_turn.refusal.is_empty() {
+                if run.can_advance() && live_turn.finish_reason == "stop" && live_turn.refusal.is_empty() {
                     let prompt = match tools.agentrun.background_steer_take(true) {
                         .Ok(value) => value,
                         .Err(error) => return app.ask.ask_fail(out, error),
@@ -333,58 +454,92 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
                         builder.push_assistant(live_turn.content, [], live_turn.reasoning)
                         builder.push_text("user", prompt)
                         pending_ack = true
+                        let _ = run.complete(true)
                         continue
                     }
                 } else { tools.agentrun.background_steer_finish() }
             }
+            let child_deadline = if out.timeout == 0 { 0 } else { out.start + out.timeout }
+            if managed_history.is_some() {
+                builder.push_assistant(final_text, [], live_turn.reasoning)
+                if !child_checkpoint(builder) { return 1 }
+                let notice = match codemode.ask_child_boundary(watcher,mut code_host,lifecycle_ctx,true,run.can_advance(),child_deadline) {
+                    .Ok(text) => move text,
+                    .Err(error) => return app.ask.ask_fail(out,error),
+                }
+                if !notice.is_empty() {
+                    if lifecycle_ctx is .Some(context) {
+                        let next = context.clone()
+                        next.recovery = true
+                        lifecycle_ctx = .Some(move next)
+                    }
+                    builder.push_text("user",notice)
+                    let _ = run.complete(true)
+                    continue
+                }
+            }
+            let _ = run.complete(false)
             if streaming {
                 let status = app.ask.end(mut out, final_text, turn + 1)
                 if status == 0 && save_session && !app.ask.input_is_blank(app.ask.ask_clean(final_text)) {
                     live_provider_save_session(current_session, model, final_text, session_tools.view_of(),
-                                     out.input, out.output, out.usage_measured)
+                                     out.input, out.output, out.usage_measured,
+                                     if resuming { "" } else { developer.start.clone() })
+                }
+                if status == 0 && managed_history.is_none() {
+                    if codemode.ask_child_boundary(watcher,mut code_host,lifecycle_ctx,false,false,child_deadline) is .Err(error) {
+                        return app.ask.ask_fail(out,error)
+                    }
                 }
                 return status
             }
             std.sys.Stdio.write_out("$final_text\n") catch { std.sys.IoError { .. } => return app.ask.ask_fail(out, "cannot write final response") }
             return 0
         }
-        if !allow_read && flags.mcp.is_empty() && flags.local_names.is_empty() && !flags.code_enabled && !skill_search_enabled {
+        if !allow_read && flags.mcp.is_empty() && flags.local_names.is_empty() && !flags.code_enabled && !skill_tools_enabled && recall_defs.is_empty() {
             return app.ask.ask_fail(out, "tools are disabled: provider requested tool execution (enable with --tools read_file)")
         }
-        if streaming && out.written > 0 && !flags.json && !app.ask.emit("\n") { return 1 }
-        out.written = 0
-        out.previous.clear()
-        out.last_draw = 0
         let call_state = llm.engine.ToolDeltaState.new()
         call_state.add(live_turn.tool_calls.view_of())
         call_state.validate() catch {
             llm.engine.ToolDeltaError.MissingID { index } => return app.ask.ask_fail(out, "OpenAI-compatible stream missing tool call id for tool call $index"),
             llm.engine.ToolDeltaError.MissingName { index } => return app.ask.ask_fail(out, "OpenAI-compatible stream missing tool name for tool call $index"),
         }
-        let seen: Set<str> = Set.new()
-        let calls: Vec<ReplayToolCall> = []
-        let invalid: Vec<Option<llm.engine.InvalidToolArguments>> = []
-        let trace_arguments: Vec<str> = []
-        for call in call_state.replay_calls() {
-            if has_images {
+        let assembled = call_state.replay_calls()
+        if has_images {
+            for call in assembled {
+                // Check the full provider response, even duplicates discarded below.
                 if call.name.contains(PNG_BASE64_HEADER) || call.id.contains(PNG_BASE64_HEADER) {
                     return app.ask.ask_fail(out, LIVE_PNG_TOOL_ECHO)
                 }
                 let error = live_png_tool_arguments(call.arguments) catch { _ => LIVE_PNG_TOOL_UNCHECKED }
                 if !error.is_empty() { return app.ask.ask_fail(out, error) }
             }
-            let id = llm.engine.tool_args_go_trim(call.id)
-            if seen.insert(id) {
-                let normalized = llm.engine.sanitize_tool_arguments(call.arguments)
-                calls.push(ReplayToolCall {
-                    id: call.id.clone(), kind: "function",
-                    function: ReplayFunction { name: call.name.clone(), arguments: llm.engine.tool_args_go_trim(normalized.arguments) },
-                })
-                trace_arguments.push(normalized.arguments)
-                invalid.push(normalized.invalid)
-            }
+        }
+        let calls: Vec<ReplayToolCall> = []
+        let invalid: Vec<Option<llm.engine.InvalidToolArguments>> = []
+        let trace_arguments: Vec<str> = []
+        for call in llm.engine.prepare_tool_batch(assembled.view_of()) {
+            calls.push(ReplayToolCall {
+                id: call.id.clone(), kind: "function",
+                function: ReplayFunction { name: call.name.clone(), arguments: llm.engine.tool_args_go_trim(call.arguments) },
+            })
+            trace_arguments.push(call.arguments.clone())
+            invalid.push(call.invalid.clone())
         }
         let assistant = ReplayAssistantMessage { content: text, tool_calls: calls, reasoning_content: live_turn.reasoning }
+        if !out.quiet_reply {
+            if out.plain_cli {
+                let segment = out.plain.text(assistant.content)
+                if !app.ask.emit(segment) { return 1 }
+            } else if rich || flags.json {
+                if !app.ask.update(mut out, assistant.content, true) { return 1 }
+                if out.written > 0 && !flags.json && !app.ask.emit("\n") { return 1 }
+            }
+        }
+        out.written = 0
+        out.previous.clear()
+        out.last_draw = 0
         // Commit the assistant turn to the request history before executing
         // its calls, exactly like Go's run loop / turn_completion.go.
         let history_calls: Vec<app.chat.HistoryCall> = []
@@ -395,6 +550,7 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
                 arguments: call.function.arguments.clone(),
             })
         }
+        if managed_history.is_some() && !child_checkpoint(builder,false) { return 1 }
         builder.push_assistant(assistant.content.clone(), move history_calls, assistant.reasoning_content.clone())
         if trace {
             for i in 0..assistant.tool_calls.len() {
@@ -404,6 +560,15 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
                 }))
             }
         }
+        if flags.json {
+            for call in assistant.tool_calls {
+                if !app.ask.emit(app.ask.json_call(out.seq, app.ask.stamp(), call.id, call.function.name, call.function.arguments)) { return 1 }
+                out.seq += 1
+            }
+            if !app.ask.emit_pending_usage(mut out) { return 1 }
+        }
+        let tool_start = std.sys.Clock.now()
+        let rows = ""
         let bad_calls: u64 = 0
         let bad_name = ""
         let bad_parse = ""
@@ -411,39 +576,75 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
             let call = assistant.tool_calls[i]
             if app.ask.interruption(watcher, out) is .Some(error) { return app.ask.ask_fail(out, error) }
             let name = call.function.name
-            if flags.json {
-                if !app.ask.emit(app.ask.json_call(out.seq, app.ask.stamp(), call.id, name, call.function.arguments)) { return 1 }
-                out.seq += 1
-            }
             out.calls += 1
+            let file_diff = ""
+            let nested_rows = ""
             let result = if invalid[i] is .Some(info) {
                 bad_calls += 1
                 bad_name = name.clone()
                 bad_parse = info.parse_error.clone()
                 replay_tool_error(llm.engine.format_invalid_tool_arguments_error(name, info, termination.reason()))
             } else {
-                if name == "search_skills" {
-                    if !skill_search_enabled {
-                        replay_tool_error(llm.engine.unknown_tool_error(name))
-                    } else {
-                        if save_session { session.note_tool(mut session_tools, name) }
-                        match skills.search(flags.skill_run, call.function.arguments) {
-                            .Ok(text) => ReplayOutput { text: text },
-                            .Err(error) => replay_tool_error(error),
-                        }
+                if app.serve.childlifecycle.swarm_tool(flags.board, name) {
+                    let deadline = if out.timeout == 0 { 0u64 } else { out.start + out.timeout }
+                    let reply = app.serve.childlifecycle.board_dispatch(watcher, flags.board, name,
+                        call.function.arguments, mut board_cursor, deadline)
+                    if app.ask.interruption(watcher, out) is .Some(error) { return app.ask.ask_fail(out,error) }
+                    match reply {
+                        .Ok(text) => ReplayOutput { text: move text },
+                        .Err(error) => {
+                            if error == "interrupted" { return app.ask.ask_fail(out,error) }
+                            replay_tool_error(error)
+                        },
+                    }
+                } else if tools.sessionrecall.named(name) {
+                    let limit = if flags.tool_output_chars > 0 { flags.tool_output_chars.to_u64() } else { 0 }
+                    let reply = session.recall.dispatch(mut recall_run,name,call.function.arguments,limit)
+                    if app.ask.interruption(watcher, out) is .Some(error) { return app.ask.ask_fail(out,error) }
+                    match reply {
+                        .Ok(text) => ReplayOutput { text: move text },
+                        .Err(error) => replay_tool_error(error),
+                    }
+                } else if skills.is_runtime_tool(name) {
+                    match codemode.skill_module_dispatch(flags.skill_run, name, call.function.arguments, code_epoch) {
+                        .Ok(text) => {
+                            if save_session { session.note_tool(mut session_tools, name) }
+                            ReplayOutput { text: text }
+                        },
+                        .Err(error) => replay_tool_error(error),
+                    }
+                } else if lifecycle_ctx.is_some() && app.serve.childlifecycle.lifecycle_tool(name) && tools.local_contains(flags.local_names,name) {
+                    if save_session { session.note_tool(mut session_tools, name) }
+                    let now = std.sys.Clock.now()
+                    let millis = if out.timeout == 0 { 0u64 } else if now - out.start >= out.timeout {
+                        return app.ask.ask_fail(out, "ask timeout: deadline exceeded")
+                    } else { std.num.max(1,(out.timeout - (now - out.start)) / 1000000) }
+                    let result = codemode.ask_child_call(watcher, mut code_host, child_cfg, lifecycle_ctx, name, call.function.arguments, call.id, millis)
+                    if app.ask.interruption(watcher, out) is .Some(error) { return app.ask.ask_fail(out,error) }
+                    match result {
+                        .Ok(result) => move result,
+                        .Err(error) => return app.ask.ask_fail(out,error),
                     }
                 } else if !flags.mcp.is_empty() && mcp.known(name) {
                     if save_session { session.note_tool(mut session_tools, "mcp") }
                     mcp.ask(watcher,name,call.function.arguments)
                 } else if tools.local_contains(flags.local_names,name) {
                     if save_session { session.note_tool(mut session_tools, name) }
-                    match tools.local_ask(watcher,name,call.function.arguments,out) {
-                        .Ok(v) => v,
+                    match tools.local_ask(watcher,name,call.function.arguments,out,call.id) {
+                        .Ok(v) => {
+                            if !v.is_error && (name == "edit_file" || name == "write_file") {
+                                if tools.local_native("take_file_diff", "{}") is .Ok(diff) { file_diff = move diff }
+                            }
+                            if v.is_error { v } else {
+                                let failed = name == "shell" && ui.tooldisplay.outcome(name, v.text) == "failed"
+                                ReplayOutput { text: tools.apply_tool_output_text_limits(v.text, flags.tool_output_chars, 0), is_error: failed }
+                            }
+                        },
                         .Err(e) => return app.ask.ask_fail(out,e),
                     }
                 } else if flags.code_enabled && tools.local_script(name) {
                     if app.ask.interruption(watcher, out) is .Some(error) { return app.ask.ask_fail(out, error) }
-                    let budget_ms: u64 = 2250
+                    let budget_ms: u64 = if code_epoch == 0 { 2250 } else { 180000 }
                     if out.timeout != 0 {
                         let elapsed = std.sys.Clock.now() - out.start
                         // Do not round up or enter native code with an exhausted budget.
@@ -454,19 +655,27 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
                     }
                     if save_session { session.note_tool(mut session_tools, name) }
                     let read_mask: u64 = if streaming { flags.code_read } else { 0 }
-                    let receipt = codemode.native(name, call.function.arguments, read_mask, budget_ms)
+                    let receipt = if code_epoch != 0 {
+                        match codemode.ask_bridge_call(watcher, mut out, name, call.function.arguments, code_roster, code_epoch, budget_ms, call.id, mut nested_rows, mut code_host, child_cfg, lifecycle_ctx, swarm_ctx) {
+                            .Ok(value) => move value,
+                            .Err(error) => return app.ask.ask_fail(out, error),
+                        }
+                    } else { codemode.native(name, call.function.arguments, read_mask, budget_ms) }
                     if app.ask.interruption(watcher, out) is .Some(error) { return app.ask.ask_fail(out, error) }
-                    ReplayOutput { text: receipt }
+                    ReplayOutput { text: codemode.render_receipt(receipt, call.id), is_error: codemode.receipt_is_error(receipt, name) }
                 } else if allow_read && name == "read_file" {
                     if save_session { session.note_tool(mut session_tools, "read_file") }
-                    replay_execute(name, call.function.arguments)
-                } else if allow_read || skill_search_enabled {
-                    replay_tool_error(llm.engine.unknown_tool_error(name))
-                } else { replay_tool_error("Tool is not enabled") }
+                    replay_execute(name, call.function.arguments, flags.tool_output_chars)
+                } else { replay_tool_error(llm.engine.unknown_tool_error(name)) }
             }
-            if rich && !trace {
+            if out.plain_cli && !flags.porcelain {
+                let row = app.ask.status(name, call.function.arguments, true, result.is_error)
+                rows.push("$row\n")
+                rows.push(nested_rows)
+            } else if rich && !trace {
                 let status = app.ask.status(name, call.function.arguments, out.color, result.is_error)
                 if !status.is_empty() { std.sys.Stdio.eprintln(status) }
+                for row in nested_rows.lines() { std.sys.Stdio.eprintln(row) }
             }
             if trace {
                 let result_trace = ReplayResultTrace { id: call.id.clone(), name: name.clone(), content: result.text.clone(), is_error: result.is_error }
@@ -476,21 +685,26 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
                 if !app.ask.emit(app.ask.json_result(out.seq, app.ask.stamp(), call.id, name, app.ask.json_tool_info(name, call.function.arguments), result.is_error)) { return 1 }
                 out.seq += 1
             }
+            if !app.ask.emit_file_diff(mut out,file_diff) { return 1 }
             builder.push_tool_result(call.id.clone(), result.text.clone(), out.bedrock_messages_active && result.is_error)
         }
+        if managed_history.is_some() && !child_checkpoint(builder) { return 1 }
+        out.stats.tool_ns += std.sys.Clock.now() - tool_start
+        let batch = out.plain.tools(rows)
+        if !app.ask.emit(batch) { return 1 }
         invalid_turns = llm.engine.invalid_tool_argument_turns(invalid_turns, assistant.tool_calls.len(), bad_calls)
         if invalid_turns >= llm.engine.MAX_INVALID_ARGUMENT_TURNS {
             return app.ask.ask_fail(out, llm.engine.invalid_tool_argument_loop_error(invalid_turns, bad_name, bad_parse))
         }
-        if llm.engine.replay_turn_exit(turn, limit, has_calls) is .TurnLimit {
-            return app.ask.ask_fail(out, llm.engine.max_turns_exceeded_error(limit))
+        if run.complete(has_calls) is .TurnLimit {
+            return app.ask.turn_limit(mut out, limit)
         }
     }
     app.ask.ask_fail(out, llm.engine.max_turns_exceeded_error(limit))
 }
 
 priv fn live_provider_save_session(current_session: session.AskSession, model: str, answer: str, tools: [str],
-                         input_tokens: u64, output_tokens: u64, usage_measured: bool)
+                         input_tokens: u64, output_tokens: u64, usage_measured: bool, start: str)
 needs { session.Native, std.sys.Env, std.sys.Stdio } {
     let path = match session.session_path(current_session.db) {
         .Ok(value) => value,
@@ -500,7 +714,7 @@ needs { session.Native, std.sys.Env, std.sys.Stdio } {
         },
     }
     if !session.save(path, current_session.id, "ask", current_session.provider, model, current_session.user, answer, tools,
-                     false, input_tokens, output_tokens, usage_measured).is_ok() {
+                     false, input_tokens, output_tokens, usage_measured, "", start).is_ok() {
         std.sys.Stdio.eprintln("warning: session could not be saved")
     }
 }
@@ -520,7 +734,7 @@ priv fn live_provider_env_base_url() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn live_provider_fixture_main(path: str, base: str) -> u8
-needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
+needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
     let json = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return replay_fatal("cannot read fixture: $path"),
         std.Malformed { .. } => return replay_fatal("fixture is not UTF-8: $path"),

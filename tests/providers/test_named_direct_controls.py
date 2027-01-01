@@ -16,12 +16,12 @@ from test_copilot_controls import serving
 
 NAME = 'researchlab'
 OTHER = 'other-lab'
-TOKEN = 'synthetic-b8k-selected-key'
-ENV_KEY = 'synthetic-b8k-family-env-key'
-CANON_KEY = 'synthetic-b8k-canonical-key'
-OTHER_KEY = 'synthetic-b8k-other-key'
+TOKEN = 'synthetic-selected-key'
+ENV_KEY = 'synthetic-family-env-key'
+CANON_KEY = 'synthetic-canonical-key'
+OTHER_KEY = 'synthetic-other-key'
 PROXY_KEY = 'sk-tlp-' + 'a3b5c7d9' * 8
-PRIVATE_ERROR = 'synthetic-b8k-private-peer-error'
+PRIVATE_ERROR = 'synthetic-private-peer-error'
 PROMPT = 'Check the selected synthetic provider.'
 REPLY = 'The selected peer completed the turn.'
 GET = ('GET', '/v1/models')
@@ -90,7 +90,7 @@ def invoke(f, sink, args, turns=()):
 
 
 def ask_args(model, tools, approval='prompt', role=None):
-    return ['ask', '--text', '--no-spinner', '--no-session', '--no-search',
+    return ['ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
             '--skills', 'none', '--approval', approval, '--tools', tools,
             '-p', f'{NAME}:{model}', *([f'@{role}'] if role else []), PROMPT]
 
@@ -279,7 +279,7 @@ def effort_and_approval(f, sink):
     target = f.root / 'guarded-note.txt'
     target.write_bytes(b'Keep this disposable file unchanged.\n')
     before = target.read_bytes(), target.stat().st_mtime_ns, target.stat().st_ino
-    ident = 'call_b8k_boundary_write'
+    ident = 'call_boundary_write'
     proposal = call('write_file', {'path': target.name, 'content': 'Unapproved write.\n'}, ident=ident)
     (disabled,) = ask(f, sink, 'an unsolicited tool call cannot edit', model, [GET, POST],
                       turns=[proposal], error='tools are disabled')

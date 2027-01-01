@@ -1,9 +1,9 @@
 /* Blood owns the discovery decision and operation path. curl, credentials,
  * existing wire codecs, and the cancellation deadline stay in this process.
  * No local provider key or endpoint is consulted for an authorized mount. */
-extern int pv_delegated_mode(json_t *, const char *);
+extern int provider_delegated_mode(json_t *, const char *);
 extern int delegated_headers(const char *, const char *, int, struct curl_slist **);
-extern json_t *delegated_body(const PvSpec *, json_t *, json_t *, const char *);
+extern json_t *delegated_body(const ProviderSpec *, json_t *, json_t *, const char *);
 extern int delegated_tag_token(char *, size_t, const char *);
 extern int delegated_client_headers(const char *, struct curl_slist **);
 extern int grok_headers(const json_t *, struct curl_slist **);
@@ -17,7 +17,7 @@ static int delegated_http_request(int phase, const char *url, const char *wire, 
     if (!delegated_provider_active()) return 0;
     const int grok_stream = phase == DELEGATED_STREAM && delegated_codec_is("grok");
     const int discovery = phase == DELEGATED_DISCOVERY;
-    uint64_t now = oc_ms();
+    uint64_t now = opencode_ms();
     if (!now || now >= pv.delegated.deadline) return 0;
     uint64_t ms = pv.delegated.deadline - now;
     pv.delegated.phase = phase;
@@ -52,14 +52,14 @@ static uint64_t delegated_discover(const uint8_t *model,size_t ml,uint64_t ms,in
     strcpy(pv.delegated.provider,pv.name);
     if (ml) {
         memcpy(pv.delegated.model,model,ml);
-        if (!pv_allowed(pv.entry,pv.delegated.model)) goto fail;
+        if (!provider_allowed(pv.entry,pv.delegated.model)) goto fail;
     }
     memcpy(pv.delegated.root,root,len+1);
     if (len && root[len-1]=='/') pv.delegated.root[len-1]=0;
     strcpy(pv.delegated.token,token);
     if (!cfg_provider_token(pv.path,root,pv.delegated.token,sizeof pv.delegated.token)) goto fail;
     if (!delegated_tag_token(pv.delegated.token, sizeof pv.delegated.token, field(proxy,"tag"))) goto fail;
-    uint64_t now=oc_ms();
+    uint64_t now=opencode_ms();
     if (!now) goto fail;
     pv.delegated.deadline=now+ms;
     char url[2200];
@@ -70,7 +70,7 @@ static uint64_t delegated_discover(const uint8_t *model,size_t ml,uint64_t ms,in
     }
     if (delegated_http(DELEGATED_DISCOVERY,url,NULL)) return 2;
 fail:
-    pv_cancel();return 0;
+    provider_cancel();return 0;
 }
 
 // 3 is allowed only before doing I/O, never after a failed native attempt.
@@ -82,11 +82,11 @@ uint64_t term_delegated_start(const uint8_t *path,size_t n,const uint8_t *name,s
         if (nl>=sizeof id || ml || memchr(name,0,nl)) return 0;
         memcpy(id,name,nl);id[nl]=0;
         if (!pv.root) return 3;
-        if (!pv_spec(id) && !pv_entry(pv.root,id)) return 3; // Preserve the registry unknown-provider diagnostic.
-        int selection=pv_delegated_mode(pv.root,id);
+        if (!provider_spec(id) && !provider_entry(pv.root,id)) return 3; // Preserve the registry unknown-provider diagnostic.
+        int selection=provider_delegated_mode(pv.root,id);
         if (!selection) return 3;
         if (selection<0) return 0;
-        if (json_is_false(json_object_get(pv_entry(pv.root,id),"enabled"))) return 5;
+        if (json_is_false(json_object_get(provider_entry(pv.root,id),"enabled"))) return 5;
         if (choose(path,n,id)) return 0;
     } else if (!ml || !pv.spec || !pv.sdk) return 3;
     if (!pv.sdk) return 3;
@@ -115,7 +115,7 @@ uint64_t term_delegated_start(const uint8_t *path,size_t n,const uint8_t *name,s
     if (ml && (!strcmp(pv.name,"vllm") || !strcmp(pv.spec->name,"openai_compatible")) && *field(pv.entry,"reasoning_effort")) return 3;
     if (ml && !strcmp(pv.name,"venice") && memchr(model,':',ml)) return 3;
     if ((copilot || openai_alias) && pv.copilot.attempted) return 0;
-    int mode = pv_delegated_mode(pv.root,pv.name);
+    int mode = provider_delegated_mode(pv.root,pv.name);
     if (!mode) return 3;
     if (mode!=1 || ml>=sizeof pv.delegated.model || (ml && memchr(model,0,ml))) return 0;
     // Once the named Responses path passes preflight it never returns an
@@ -183,7 +183,7 @@ uint64_t term_delegated_submit(const uint8_t *mount,size_t n,const uint8_t *suff
     const char *selected=pv.delegated.model;
     if (grok) {
         if (pv.delegated.grok_stage == GROK_CATALOG_BOUND) selected=pv.delegated.grok_model;
-        if (!pv_allowed(pv.entry,selected)) { json_decref(message); return 0; }
+        if (!provider_allowed(pv.entry,selected)) { json_decref(message); return 0; }
     }
     if (!strcmp(pv.name,"zen") && (!strcasecmp(selected,"bigpickle") || !strcasecmp(selected,"big_pickle"))) selected="big-pickle";
     json_t *data=message && !strcmp(field(message,"model"),selected)

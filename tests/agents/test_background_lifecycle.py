@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise B3 background solo and board teams through a real chat PTY."""
+"""Exercise background solo and board teams through a real chat PTY."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ import re
 import secrets
 import threading
 
-from background_fixture import (B3Fixture, MODEL, READERS, WORKSPACE, approve_route, calls,
+from background_fixture import (BackgroundFixture, MODEL, READERS, WORKSPACE, approve_route, calls,
                         has_result, last_user, opt_in, replay, tool_names, wire_route)
 
 BOARD = {'board_read', 'board_post'}
@@ -120,7 +120,7 @@ def solo(binary):
         assert receipt['output'] == worker_answer and not receipt['error'], receipt
         return finished
 
-    with B3Fixture(binary, reply) as fixture:
+    with BackgroundFixture(binary, reply) as fixture:
         (fixture.cwd / WORKSPACE).mkdir()
         with fixture.launch(cols=176, rows=42) as tty:
             try:
@@ -236,7 +236,7 @@ def team(binary):
         wake_seen.set()
         return woke
 
-    with B3Fixture(binary, reply) as fixture:
+    with BackgroundFixture(binary, reply) as fixture:
         (fixture.cwd / WORKSPACE).mkdir()
         with fixture.launch(cols=176, rows=42) as tty:
             try:

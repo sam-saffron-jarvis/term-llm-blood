@@ -4,8 +4,8 @@
 Run: python3 -B tests/opencode/test_chat_wire_options.py /absolute/path/to/term-llm
 
 The ask command exposes --max-output-tokens, --tools and -m. It has no
-temperature, top_p or tool_choice flag or config key, so those fields must
-stay absent while max_tokens, tools and messages are serialized exactly.
+temperature or top_p flag or config key, so those fields must stay absent.
+A request with tools uses automatic tool choice.
 All requests stay on the synthetic loopback /v1/chat/completions fixture.
 """
 
@@ -16,12 +16,12 @@ from opencode_fixture import OC, answer
 
 
 MODEL = "glm-5.3"
-PROMPT = "A13 options fixture prompt."
-SYSTEM = "A13 options system marker."
-REPLY_LIMIT = "A13 options limited reply"
-REPLY_CAPPED = "A13 options capped reply"
-REPLY_PLAIN = "A13 options plain reply"
-DIRECT_KEY = "fixture-a13-options-key-0123456789"
+PROMPT = "Options fixture prompt."
+SYSTEM = "Options system marker."
+REPLY_LIMIT = "Options limited reply"
+REPLY_CAPPED = "Options capped reply"
+REPLY_PLAIN = "Options plain reply"
+DIRECT_KEY = "fixture-options-key-0123456789"
 GLM_53_LIMIT = 131072
 CHAT_PATH = "/v1/chat/completions"
 
@@ -67,7 +67,7 @@ def check_wire(post, *, model, effort, max_tokens):
     else:
         assert body.get("max_tokens") == max_tokens, body
     # These ask options are unavailable from the CLI and config.
-    for key in ("temperature", "top_p", "tool_choice"):
+    for key in ("temperature", "top_p"):
         assert key not in body, (key, body)
     return body
 
@@ -86,8 +86,11 @@ def check(binary):
         post, = f.posts
         body = check_wire(post, model=MODEL, effort=None, max_tokens=2048)
         tools = body.get("tools")
-        assert isinstance(tools, list) and len(tools) == 1, tools
-        (tool,) = tools
+        assert body.get("tool_choice") == "auto", body
+        assert [(t["type"], t["function"]["name"]) for t in tools] == [
+            ("function", "manage_workspace"), ("function", "read_file"),
+        ], tools
+        tool = tools[1]
         assert tool.get("type") == "function", tool
         function = tool.get("function")
         assert function.get("name") == "read_file", function

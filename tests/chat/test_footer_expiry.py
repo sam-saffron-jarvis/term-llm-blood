@@ -4,8 +4,9 @@ from footer_fixture import Footer
 
 with Footer() as f:
     original = f.wait(lambda v: v.status == 'qwen3.5:9b')
-    f.send('/model\r')
-    f.wait(lambda v: v.status == 'Current model: ollama:qwen3.5:9b')
+    # Pinned Go cmdModel opens a picker; cmdPro(status) is a transient notice.
+    f.send('/pro status\r')
+    f.wait(lambda v: v.status == 'Pro mode: off (OpenAI API GPT-5.6 only)')
     start = time.monotonic()
     back = f.wait(lambda v: v.status == original.status, timeout=5)
     assert 2.5 < time.monotonic() - start < 4.5

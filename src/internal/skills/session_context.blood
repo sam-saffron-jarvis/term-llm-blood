@@ -1,0 +1,140 @@
+namespace skills
+
+priv const CONTEXT_MAX: u64 = 128 * 1024
+priv const DEVELOPER_OPEN: str = "<developer>\n"
+priv const DEVELOPER_CLOSE: str = "\n</developer>\n\n"
+
+priv fn context_trim_suffix(word: str) -> str {
+    let end = word.len()
+    while end > 0 {
+        let byte = word.byte(end - 1)
+        if byte != '.' && byte != ',' && byte != '!' && byte != '?' && byte != ';' && byte != ':' &&
+            byte != ')' && byte != ']' && byte != '}' { break }
+        end -= 1
+    }
+    word[..end].clone()
+}
+
+// The pinned Go engine recognizes bare inline /name words, not a leading
+// slash command or a substring of a filesystem path.
+priv fn inline_references(request: str) -> Vec<str> {
+    let content = llm.engine.tool_args_go_trim(request)
+    if content.starts_with("/") { return [] }
+    let names: Vec<str> = []
+    for word in search_terms(content) {
+        if !word.starts_with("/") { continue }
+        let name = context_trim_suffix(word[1..])
+        if name_valid(name) && !registry_contains(names.view_of(), name) { names.push(move name) }
+    }
+    names.sort()
+    names
+}
+
+priv fn context_user_text(content: str) -> str {
+    if content.starts_with(DEVELOPER_OPEN) {
+        let end = content.find(DEVELOPER_CLOSE) ?? content.len()
+        if end < content.len() { return content[end + DEVELOPER_CLOSE.len()..].clone() }
+    }
+    content.clone()
+}
+
+priv fn context_preloads(run: agents.profile.SkillRun, request: str, mut loaded: Vec<str>, mut remaining: u64) -> str {
+    let out = ""
+    for name in inline_references(context_user_text(request)) {
+        if registry_contains(loaded.view_of(), name) { continue }
+        let doc = match find(run.catalog.view_of(), name) { .Ok(value) => move value, .Err(_) => continue }
+        let block = match render_model_activation(doc, "") { .Ok(value) => move value, .Err(_) => continue }
+        if run.preload.contains(block) { loaded.push(name.clone()); continue }
+        if block.len() + 2 > remaining { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(block)
+        remaining -= block.len() + 2
+        loaded.push(name.clone())
+    }
+    out
+}
+
+priv fn context_render_user(text: str, instructions: str) -> str {
+    // Preserve an already-projected developer context and append the skill
+    // before the same authored user message, not as a new conversation turn.
+    if text.starts_with(DEVELOPER_OPEN) {
+        let end = text.find(DEVELOPER_CLOSE) ?? text.len()
+        if end < text.len() { return "${text[..end]}\n\n$instructions${text[end..]}" }
+    }
+    "$DEVELOPER_OPEN$instructions$DEVELOPER_CLOSE$text"
+}
+
+priv fn context_messages(messages: std.json.Cursor, run: agents.profile.SkillRun, fold: bool) -> str fails { std.json.Bad, std.Malformed } {
+    let rows = messages.clone()
+    let loaded: Vec<str> = []
+    let budget = CONTEXT_MAX
+    let out = "["
+    while (rows.next_elem()?) is .Some(row) {
+        if out.len() > 1 { out.push(",") }
+        let role = row.str_or("role", "")?
+        let content = row.opt_field("content")?
+        if content is .Some(text) && text.kind()? == .Str {
+            let text = text.as_str()?
+            if role == "tool" && text.starts_with("# Skill: ") {
+                let end = text.find("\n") ?? text.len()
+                let name = text[9..end]
+                if name_valid(name) && !registry_contains(loaded.view_of(), name) { loaded.push(name.clone()) }
+            } else if role == "user" {
+                let instructions = context_preloads(run, text, mut loaded, mut budget)
+                if !instructions.is_empty() {
+                    if fold {
+                        let encoded = std.json.encode(context_render_user(text, instructions))
+                        out.push("{\"role\":\"user\",\"content\":$encoded}")
+                        continue
+                    }
+                    let encoded = std.json.encode(instructions)
+                    out.push("{\"role\":\"developer\",\"content\":$encoded},")
+                }
+            }
+        }
+        out.push(std.text.from_utf8_slice(row.raw()?)?)
+    }
+    out.push("]")
+    out
+}
+
+priv fn context_overlay(body: str, run: agents.profile.SkillRun, fold: bool) -> str fails { std.json.Bad, std.Malformed } {
+    let fields = std.json.Cursor.new(body)
+    let out = "{"
+    while (fields.next_field()?) is .Some(field) {
+        if out.len() > 1 { out.push(",") }
+        let key = field.key_str()?
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key == "messages" { out.push(context_messages(field.value, run, fold)?) }
+        else { out.push(std.text.from_utf8_slice(field.value.raw()?)?) }
+    }
+    out.push("}")
+    out
+}
+
+/// Apply after building the transport body, never commit the overlay to history.
+pub fn with_request_context(body: str, run: agents.profile.SkillRun, fold: bool = true) -> Result<str,str> {
+    if !runtime_available(run) || !body.contains("/") { return .Ok(body.clone()) }
+    let wire = context_overlay(body, run, fold) catch { _ => return .Err("cannot prepare inline skill instructions") }
+    if wire.len() > providerhttp.BODY_LIMIT { return .Err(providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)) }
+    .Ok(wire)
+}
+
+test "inline references match Go word boundaries and bypass model invocation gates" {
+    for request in ["/guide initial args", "  /guide args", "Use x/guide", "Use /guide/path", r"Use $guide"] {
+        assert inline_references(request).is_empty()
+    }
+    let names = inline_references("Use /zoo, or /guide. Then /guide again!")
+    assert names.len() == 2 && names[0] == "guide" && names[1] == "zoo"
+    let run = agents.profile.SkillRun { enabled: true, catalog: [
+        agents.profile.SkillDoc { name: "guide", model_invocable: false, user_invocable: false, body: r"Literal $ARGUMENTS[0]" },
+    ] }
+    let wire = with_request_context(r#"{"messages":[{"role":"user","content":"Use /guide twice /guide."},{"role":"assistant","content":"ok"},{"role":"user","content":"Use /guide again."}]}"#, run).value()?
+    let rows = std.json.Cursor.new(wire).field("messages")?
+    let marker = r"Literal $ARGUMENTS[0]"
+    let first = rows.index(0)?.str_or("content", "")?
+    assert first.starts_with("<developer>\n# Skill: guide") && first.contains(marker)
+    assert first.ends_with("</developer>\n\nUse /guide twice /guide.")
+    assert rows.index(2)?.str_or("content", "")? == "Use /guide again."
+}

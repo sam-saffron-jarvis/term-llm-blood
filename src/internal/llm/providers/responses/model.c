@@ -23,6 +23,9 @@ static bool model_supports_effort(const char *name, size_t len, const char *effo
                   !strcmp(effort, "high");
     // Go's legacy ChatGPT selection records these efforts for this model.
     if (model_base_is(name, len, "gpt-6.2-sol")) return common;
+    // Codex's reviewer model. Go splits this from the proxy's live catalog,
+    // which is not read here, so its efforts are listed.
+    if (model_base_is(name, len, "codex-auto-review")) return common || !strcmp(effort, "xhigh");
     if (!common && strcmp(effort, "xhigh") && strcmp(effort, "max")) return false;
 
     // Match Go's delegated static ChatGPT catalog where it specifies efforts.

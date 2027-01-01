@@ -128,20 +128,22 @@ class FailedResumeTurn(unittest.TestCase):
                 f"XDG_{kind.upper()}_HOME": str(fixture.root / f".{kind}")
                 for kind in ("data", "cache", "state")
             })
-            db = fixture.root / f"{name}.db"
+            # On macOS TMPDIR can be reached through the /var symlink; the
+            # session store deliberately rejects symlinked path components.
+            db = fixture.root.resolve() / f"{name}.db"
             fixture.turns = [REPLY, failure_turn(fixture, name), NEXT_REPLY]
 
             # 1. A real saved turn seeded through the CLI.
             seeded = fixture.run("ask", "--session-db", db, QUESTION)
             self.assertEqual(seeded.returncode, 0, (name, seeded.stderr))
             self.assertEqual(seeded.stderr, b"", (name, seeded.stderr))
-            self.assertEqual(seeded.stdout, (REPLY + "\n").encode(), (name, seeded.stdout))
+            self.assertEqual(seeded.stdout, (REPLY + "\n\n").encode(), (name, seeded.stdout))
             self.assertEqual(len(fixture.requests), 1, (name, fixture.requests))
             self.assertTrue(db.is_file(), (name, "seed did not create the DB"))
             self.assert_no_sidecars(db, (name, "seed"))
             self.assertEqual(
                 message_items(fixture.requests[0]),
-                [("user", QUESTION)],
+                [("developer", "You are a helpful assistant."), ("user", QUESTION)],
                 (name, "seed wire request", fixture.requests[0]),
             )
 
@@ -177,6 +179,8 @@ class FailedResumeTurn(unittest.TestCase):
             headers = len(fixture.headers)
             if name == "http-500":
                 fixture.status = 500
+                # Go resends a 500 unless the server asks it to wait too long.
+                fixture.error_headers = {"Retry-After": "3600"}
                 fixture.raw = json.dumps({
                     "error": {"message": f"{CANARY} {fixture.token}",
                               "code": "server_error"},
@@ -237,6 +241,7 @@ class FailedResumeTurn(unittest.TestCase):
             self.assertEqual(
                 message_items(fixture.requests[-1]),
                 [
+                    ("developer", "You are a helpful assistant."),
                     ("user", QUESTION),
                     ("assistant", REPLY),
                     ("user", FAILED_PROMPT),
@@ -284,7 +289,7 @@ class FailedResumeTurn(unittest.TestCase):
             self.assertEqual(restarted.stderr, b"", (name, restarted.stderr))
             self.assertEqual(
                 restarted.stdout,
-                (NEXT_REPLY + "\n").encode(),
+                (NEXT_REPLY + "\n\n").encode(),
                 (name, restarted.stdout),
             )
             self.assertEqual(
@@ -312,6 +317,7 @@ class FailedResumeTurn(unittest.TestCase):
             self.assertEqual(
                 message_items(fixture.requests[-1]),
                 [
+                    ("developer", "You are a helpful assistant."),
                     ("user", QUESTION),
                     ("assistant", REPLY),
                     ("user", NEXT_PROMPT),

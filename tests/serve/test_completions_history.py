@@ -1,4 +1,4 @@
-"""Blood A49: stateless non-stream Chat Completions preserve text history."""
+"""Blood: stateless non-stream Chat Completions preserve text history."""
 
 import json
 from pathlib import Path

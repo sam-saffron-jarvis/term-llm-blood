@@ -9,12 +9,13 @@ import tempfile
 import time
 
 from chat_session_fixture import OfflineChat
+from cell_fixture import cell_receipt
 
 
 PROMPT = "Run one small isolated JavaScript probe."
 ANSWER = "The isolated probe finished with no live tools."
-SOURCE_MARKER = "A10_SRC_ONLY_7e3a"
-OUTPUT_MARKER = "A10_OUT_ONLY_9c2b"
+SOURCE_MARKER = "SRC_ONLY_7e3a"
+OUTPUT_MARKER = "OUT_ONLY_9c2b"
 PROBE = "undefined/undefined/undefined/undefined"
 OUTPUT = f"{OUTPUT_MARKER} names=0 probe={PROBE}"
 # The output marker is assembled at runtime so its full text is absent from the
@@ -22,14 +23,14 @@ OUTPUT = f"{OUTPUT_MARKER} names=0 probe={PROBE}"
 CODE = (
     f'const marker = "{SOURCE_MARKER}"; '
     'const names = Object.keys(tools); '
-    'const probe = typeof tools.read_file + "/" + typeof tools.grep + "/" + '
-    'typeof tools.glob + "/" + typeof read_file; '
+    'const probe = typeof globalThis.read_file + "/" + typeof globalThis.grep + "/" + '
+    'typeof globalThis.glob + "/" + typeof globalThis.fetch; '
     f'if (marker.length === 0 || names.length !== 0 || probe !== "{PROBE}") '
     '{ throw new Error("LIVE_TOOLS_IN_CELL"); } '
-    'return "A10_OUT_" + "ONLY_9c2b names=" + names.length + " probe=" + probe;'
+    'return "OUT_" + "ONLY_9c2b names=" + names.length + " probe=" + probe;'
 )
 HINT = "(CTRL+e to expand)"
-ROW = re.compile(r"^● spawn_script(?: \([^()]*\))?(?:\s+\(CTRL\+e to expand\))?$")
+ROW = re.compile(r"^● ▸ spawn_script · [a-z0-9]+ · completed(?: · [0-9ms]+)?(?:\s+\(CTRL\+e to expand\))?$")
 
 
 def squash(text):
@@ -38,10 +39,10 @@ def squash(text):
 
 def row_line(screen):
     rows = [line.strip() for line in screen.splitlines()
-            if line.strip().startswith("● spawn_script")]
+            if line.strip().startswith("● ▸ spawn_script")]
     assert len(rows) == 1, screen
     assert ROW.fullmatch(rows[0]), screen
-    assert "○ spawn_script" not in screen, screen
+    assert "◌ ▸ spawn_script" not in screen, screen
     return rows[0]
 
 
@@ -64,12 +65,12 @@ def assert_hidden(screen, *markers):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a10-code-") as temp:
+    with tempfile.TemporaryDirectory(prefix="code-") as temp:
         with OfflineChat(binary, Path(temp).resolve(), rows=30, cols=120) as fixture:
             fixture.tool("spawn_script", {"code": CODE})
             fixture.reply(ANSWER)
 
-            with fixture.launch("--tools", "spawn_script") as tty:
+            with fixture.launch("--tools", "spawn_script", "--no-search") as tty:
                 tty.expect_idle()
                 tty.send((PROMPT + "\r").encode())
                 tty.expect_idle()
@@ -78,7 +79,7 @@ def check(binary):
                 first, second = fixture.requests
                 advertised = [tool["function"]["name"] for tool in first.get("tools", [])
                               if tool.get("type") == "function"]
-                assert advertised == ["spawn_script", "wait_script", "cancel_script"], first
+                assert {"cancel_script", "spawn_script", "wait_script"} <= set(advertised), advertised
                 assert [(m["role"], m.get("content")) for m in first["messages"]
                         if m["role"] != "system"] == [("user", PROMPT)], first
                 assert SOURCE_MARKER not in json.dumps(first), first
@@ -93,8 +94,8 @@ def check(binary):
                 assert call["id"] == result["tool_call_id"] == "call-0", (call, result)
                 assert call["function"]["name"] == "spawn_script", call
                 assert json.loads(call["function"]["arguments"]) == {"code": CODE}, call
-                receipt = json.loads(result["content"])
-                assert receipt["status"] == "completed" and receipt["error"] == "", receipt
+                receipt = cell_receipt(result["content"])
+                assert receipt["status"] == "completed" and not receipt.get("error"), receipt
                 assert receipt["cell_id"], receipt
                 assert receipt["output"].strip() == OUTPUT, receipt
                 assert "LIVE_TOOLS_IN_CELL" not in result["content"], result

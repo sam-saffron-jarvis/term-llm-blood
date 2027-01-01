@@ -30,6 +30,12 @@ def files(top, *suffixes):
                   and '__pycache__' not in p.parts)
 
 
+def namespace_of(path):
+    name = path.parent.relative_to(SRC).as_posix().removeprefix('internal/')
+    name = name.replace('llm/providers/', 'providers/').replace('providers/responsesproviders/', 'providers/')
+    return name.replace('/', '.')
+
+
 def check_source():
     for path in sorted(SRC.iterdir()):
         if path.name.startswith('.'):
@@ -44,6 +50,11 @@ def check_source():
     for path in own:
         if MILESTONE.search(path.stem):
             report(path, 'name the file after what it does, not a milestone')
+
+        if path.suffix == '.blood':
+            declared = re.findall(r'^namespace\s+(\S+)', path.read_text(), re.M)
+            if declared != [namespace_of(path)]:
+                report(path, f'must declare only `namespace {namespace_of(path)}`')
 
     included = set()
     for path in own:

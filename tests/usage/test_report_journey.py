@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A44/g30: report isolated local usage with either CLI."""
+"""Report isolated local usage with either CLI."""
 
 import json
 import os
@@ -40,7 +40,7 @@ def seed_usage(directory):
 
 
 def journey(exe):
-    with tempfile.TemporaryDirectory(prefix="a44-usage-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="usage-") as tmp:
         root = Path(tmp).resolve()
         cwd = root / "workspace"
         cwd.mkdir(mode=0o700)

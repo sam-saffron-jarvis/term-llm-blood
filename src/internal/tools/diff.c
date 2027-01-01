@@ -288,7 +288,7 @@ static char *diff_result(Span patch, Span source, size_t patch_n, bool exact, si
     return result;
 }
 
-char *lt_diff_preview(const char *label, const char *src, size_t n, const char *diff,
+char *tool_diff_preview(const char *label, const char *src, size_t n, const char *diff,
                       size_t patch_n, size_t *out_n, const char **err) {
     *out_n = 0;
     if (!diff_text(diff, patch_n, err)) return NULL;
@@ -298,7 +298,7 @@ char *lt_diff_preview(const char *label, const char *src, size_t n, const char *
     return diff_result(patch, (Span){src, n}, patch_n, true, out_n, err);
 }
 
-LT_TOOL(unified_diff) {
+TOOL_HANDLER(unified_diff) {
     json_t *value = json_object_get(args, "diff");
     const char *diff = json_string_value(value);
     size_t n = json_string_length(value);
@@ -312,15 +312,15 @@ LT_TOOL(unified_diff) {
     size_t bytes = 0, out_n = 0;
     *err = "Out of memory";
     if (!raw) goto done;
-    path = lt_path(raw, true, false, err);
-    if (!path || !(input = lt_load(path, FILE_LIMIT, &bytes, err))) goto done;
+    path = tool_path(raw, true, false, err);
+    if (!path || !(input = tool_load(path, FILE_LIMIT, &bytes, err))) goto done;
     out = diff_result(patch, (Span){input, bytes}, n, false, &out_n, err);
     if (!out) goto done;
 
     bool changed = bytes != out_n || memcmp(input, out, bytes);
     *err = "Out of memory";
     ready = strdup(changed ? "Applied unified diff." : "No changes to apply.");
-    if (!ready || (changed && lt_save(path, out, out_n, err))) goto done;
+    if (!ready || (changed && tool_save(path, out, out_n, err))) goto done;
     result = ready;
     ready = NULL;
     *err = NULL;

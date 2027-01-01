@@ -17,7 +17,7 @@ def assert_cost_row(lines, label, cost, output):
 
 
 def exercise(binary):
-    with TemporaryDirectory(prefix="a44-human-") as directory:
+    with TemporaryDirectory(prefix="human-") as directory:
         root = Path(directory)
         env = {
             "PATH": "/usr/bin:/bin",

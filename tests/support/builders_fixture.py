@@ -1,11 +1,11 @@
-"""Disposable PTY and independent unified patch verifier for B2 chat tests."""
+"""Disposable PTY and independent unified patch verifier for builder chat tests."""
 
 from contextlib import contextmanager
 import json
 from pathlib import Path, PurePosixPath
 import re
 
-from readers_fixture import (B1Fixture, READERS, WORKSPACE, calls, has_result, last_user,
+from readers_fixture import (ReadersFixture, READERS, WORKSPACE, calls, has_result, last_user,
                         opt_in, pinned, replay)
 
 
@@ -13,8 +13,8 @@ WRITERS = {'edit_file', 'write_file'}
 TEST_PREFIX = 'python3 '
 
 
-class B2Fixture(B1Fixture):
-    """Use the B1 isolated home and fake provider for build worker scenarios."""
+class BuildersFixture(ReadersFixture):
+    """Use the workspace reader isolated home and fake provider for build worker scenarios."""
 
     @contextmanager
     def launch(self, *flags, **options):
@@ -32,7 +32,7 @@ class B2Fixture(B1Fixture):
                 target = str(fd.readlink())
             except FileNotFoundError:
                 continue
-            match = re.fullmatch(r'(/tmp/b2-build-[A-Za-z0-9]{6})/workspace', target)
+            match = re.fullmatch(r'(/tmp/term-build-[A-Za-z0-9]{6})/workspace', target)
             if match:
                 roots.add(Path(match[1]))
         assert len(roots) == expected, ('unexpected number of private build roots', len(roots), expected)

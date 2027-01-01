@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 
 
 MODEL = 'gemini-4-neon-high'
-STRIPPED = ('A35_UNRELATED_CANARY', 'SSH_CLIENT', 'GIT_DIR', 'GIT_WORK_TREE')
+STRIPPED = ('UNRELATED_CANARY', 'SSH_CLIENT', 'GIT_DIR', 'GIT_WORK_TREE')
 
 
 def private(path, kind, mode):
@@ -97,7 +97,7 @@ def fake_agy():
 
 
 def check(source, fail):
-    with TemporaryDirectory(prefix='blood-a35-isolation-') as temp:
+    with TemporaryDirectory(prefix='blood-isolation-') as temp:
         base = Path(temp)
         env = dict(TERM='dumb', LC_ALL='C.UTF-8', NO_COLOR='1', TERM_LLM_SKIP_UPDATE_CHECK='1')
         for key, directory in (
@@ -113,7 +113,7 @@ def check(source, fail):
         caller.mkdir(mode=0o700)
         marker = caller / 'AGENTS.md'
         marker.write_text('Synthetic caller customization\n')
-        env.update(A35_UNRELATED_CANARY='synthetic-only', SSH_CLIENT='synthetic-only',
+        env.update(UNRELATED_CANARY='synthetic-only', SSH_CLIENT='synthetic-only',
                    GIT_DIR=str(caller / 'redirected-git'), GIT_WORK_TREE=str(caller), PWD=str(caller))
         config = base / 'fixture.yaml'
         config.write_text(f'default_provider: agy-bin\nproviders:\n  agy-bin: {{model: {MODEL}}}\n')

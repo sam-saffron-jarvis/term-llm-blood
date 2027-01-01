@@ -10,12 +10,13 @@ a positive wait_script that services the same queued read and commits once.
 import json
 
 from chat_driver import Chat
+from cell_fixture import CellTurns, cell_receipt
 
 
-FIXTURE = "n07-pending-read.txt"
-MARKER = "N07-PENDING-READ-MARKER"
-CANCELLED_KEY = "n07_cancelled_stage"
-COMMITTED_KEY = "n07_committed_stage"
+FIXTURE = "pending-read.txt"
+MARKER = "PENDING-READ-MARKER"
+CANCELLED_KEY = "cancelled_stage"
+COMMITTED_KEY = "committed_stage"
 FINAL = "Pending read cancellation checked"
 
 
@@ -33,18 +34,18 @@ def tool_receipt(requests, index, call_id):
     assert message.get("role") == "tool", (index, messages)
     assert message.get("tool_call_id") == call_id, (index, messages)
     assert isinstance(message.get("content"), str), (index, message)
-    return json.loads(message["content"])
+    return cell_receipt(message["content"])
 
 
 def check():
-    turns = [
+    turns = CellTurns([
         # Start a read cell without giving the host any positive wait time.
         {"calls": [("spawn-cancel", "spawn_script", {
             "code": read_then_stage(CANCELLED_KEY),
             "max_wait": 0,
         })]},
         # Cancel immediately, before any wait can service the queued read.
-        {"calls": [("cancel-pending", "cancel_script", {"cell_id": "s1"})]},
+        {"calls": [("cancel-pending", "cancel_script", {"cell_from": "spawn-cancel"})]},
         # A pure cell proves the cancelled cell staged nothing committed.
         {"calls": [("check-cancelled", "spawn_script", {
             "code": f"return JSON.stringify(load('{CANCELLED_KEY}') ?? null)",
@@ -56,7 +57,7 @@ def check():
             "max_wait": 0,
         })]},
         {"calls": [("wait-commit", "wait_script", {
-            "cell_id": "s3",
+            "cell_from": "spawn-commit",
             "max_wait": 5,
         })]},
         {"calls": [("check-committed", "spawn_script", {
@@ -67,28 +68,29 @@ def check():
             "max_wait": 5,
         })]},
         [FINAL],
-    ]
+    ])
 
     with Chat(args=("--tools", "spawn_script,read_file"), turns=turns,
               start=.02, gap=0) as s:
         (s.root / FIXTURE).write_text(MARKER + "\n", encoding="utf-8")
+        turns.run = s
         s.send("Check pending read cancellation\r")
         s.expect(FINAL, timeout=10)
         assert len(s.requests) == 7, (len(s.requests), s.requests)
 
         started = tool_receipt(s.requests, 1, "spawn-cancel")
         assert started.get("status") == "running", started
-        assert started.get("cell_id") == "s1", started
+        assert started["cell_id"], started
         assert started.get("output", "") == "", started
         assert not started.get("error"), started
 
         cancelled = tool_receipt(s.requests, 2, "cancel-pending")
         assert cancelled.get("status") == "cancelled", cancelled
-        assert cancelled.get("cell_id") == "s1", cancelled
+        assert cancelled["cell_id"] == started["cell_id"], cancelled
 
         absent = tool_receipt(s.requests, 3, "check-cancelled")
         assert absent.get("status") == "completed", absent
-        assert absent.get("cell_id") == "s2", absent
+        assert absent["cell_id"], absent
         assert not absent.get("error"), absent
         assert json.loads(absent.get("output", "null")) is None, absent
 
@@ -97,19 +99,19 @@ def check():
 
         queued = tool_receipt(s.requests, 4, "spawn-commit")
         assert queued.get("status") == "running", queued
-        assert queued.get("cell_id") == "s3", queued
+        assert queued["cell_id"], queued
         assert queued.get("output", "") == "", queued
         assert not queued.get("error"), queued
 
         waited = tool_receipt(s.requests, 5, "wait-commit")
         assert waited.get("status") == "completed", waited
-        assert waited.get("cell_id") == "s3", waited
+        assert waited["cell_id"] == queued["cell_id"], waited
         assert waited.get("output", "").strip() == "read-ok", waited
         assert not waited.get("error"), waited
 
         present = tool_receipt(s.requests, 6, "check-committed")
         assert present.get("status") == "completed", present
-        assert present.get("cell_id") == "s4", present
+        assert present["cell_id"], present
         assert not present.get("error"), present
         values = json.loads(present.get("output", "null"))
         assert isinstance(values, list) and len(values) == 2, values

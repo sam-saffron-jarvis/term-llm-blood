@@ -202,7 +202,7 @@ proxy:
             final = answer(self.answer)
         self.replies.extend((tool, final))
         with watch_effect(self.note, opens=True) as touched:
-            result = self.run('ask', '--text', '--no-spinner', '--no-session', '--no-search',
+            result = self.run('ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
                               '--approval', 'prompt', '--tools', 'read_file', self.prompt)
             effects = touched()
         assert result.returncode == 0 and result.stdout.strip() == self.answer, (
@@ -215,7 +215,7 @@ proxy:
         key = 'input' if is_responses else 'messages'
         for body in (initial, follow):
             tools = [spec if is_responses else spec['function'] for spec in body['tools']]
-            assert [spec['name'] for spec in tools] == ['read_file']
+            assert [spec['name'] for spec in tools] == ['manage_workspace', 'read_file']
             assert [text_content(row) for row in body[key] if row.get('role') == 'user'] == [self.prompt]
         assert self.witness not in json.dumps(initial, ensure_ascii=False)
         assert self.unrequested not in json.dumps(follow)
@@ -265,4 +265,4 @@ if __name__ == '__main__':
     if not __debug__ or len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute() or not Path(sys.argv[1]).is_file():
         raise SystemExit(f'usage (assertions enabled): {sys.argv[0]} /absolute/path/to/term-llm')
     check(Path(sys.argv[1]))
-    print('PASS B8j: standalone model listing, pinned and YAML-option read_file journeys, print-only exec (loopback)')
+    print('PASS: standalone model listing, pinned and YAML-option read_file journeys, print-only exec (loopback)')

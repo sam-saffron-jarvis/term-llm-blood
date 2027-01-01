@@ -28,7 +28,7 @@ DISCOVERY = '/_proxy/client/v2/providers'
 PUBLIC = '/catalog/api.json'
 MOUNTS = {WEB: '/fixture/review/v1', CHAT: '/fixture/commands/v1', FAMILY: '/fixture/decoy/v1'}
 ENDPOINT = {WEB: MOUNTS[WEB] + '/responses', CHAT: MOUNTS[CHAT] + '/chat/completions'}
-TOKEN = 'synthetic-b8s-shared-caller'
+TOKEN = 'synthetic-shared-caller'
 LOCAL = {WEB: [WEB_BASE, WEB_MODEL], CHAT: [CHAT_MODEL], FAMILY: [WEB_BASE, WEB_MODEL, CHAT_MODEL]}
 PRIVATE_HEADERS = {'authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'x-goog-api-key',
                    'x-fixture-direct', 'x-opencode-client', 'x-opencode-session', 'session_id'}
@@ -56,9 +56,9 @@ class Shared(Fixture):
     model: {model}
     allowed_models: {json.dumps(LOCAL[key])}
     base_url: {self.provider_url}/direct-trap/{key}
-    api_key: synthetic-b8s-inactive-{key}
+    api_key: synthetic-inactive-{key}
     headers:
-      X-Fixture-Direct: synthetic-b8s-inactive-{key}
+      X-Fixture-Direct: synthetic-inactive-{key}
 ''' for key, model in ((WEB, WEB_BASE), (CHAT, CHAT_MODEL), (FAMILY, WEB_BASE)))
         self.config.write_text(f'''default_provider: {WEB}
 provider_discovery: config
@@ -129,7 +129,7 @@ skills:
         self.pending.append((ENDPOINT[key], wire(rows, responses=key == WEB)))
 
     def safe(self, value):
-        assert not any(secret in value for secret in (TOKEN, self.token, 'synthetic-b8s-inactive-'))
+        assert not any(secret in value for secret in (TOKEN, self.token, 'synthetic-inactive-'))
 
     def take(self, key, *, fresh=True, pending=0):
         calls = [(method, path) for method, path, _, _ in self.trace]
@@ -224,7 +224,7 @@ def chat_journey(fx):
     draft, reviewed = 'status: draft', 'status: reviewed'
     target.write_text(draft + '\n', encoding='utf-8')
     pin = f'{CHAT}:{CHAT_MODEL}'
-    argv = [str(fx.binary), 'chat', '-p', pin, '--no-session', '--tools', 'edit_file', '--approval', 'prompt']
+    argv = [str(fx.binary), 'chat', '-p', pin, '--no-session', '--no-search', '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 34, 160)) as tty:
         tty.expect_idle(timeout=5)
@@ -247,17 +247,17 @@ def chat_journey(fx):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == draft + '\n'
             history.append(('user', prompt))
             body = fx.take(CHAT, pending=1)
-            assert tool_names(body) == {'edit_file'} and conversation(body['messages']) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body['messages']) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             body = fx.take(CHAT, fresh=False)
-            assert tool_names(body) == {'edit_file'} and conversation(body['messages']) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body['messages']) == history
             output = receipt(body['messages'], ident, 'edit_file', action)
             if decision == b'y':
-                assert output.startswith('Edited file:') and target.read_text(encoding='utf-8') == reviewed + '\n'
+                assert output.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == reviewed + '\n'
             else:
-                assert 'denied by user' in output.lower() and target.read_text(encoding='utf-8') == draft + '\n'
+                assert 'access denied' in output.lower() and target.read_text(encoding='utf-8') == draft + '\n'
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)

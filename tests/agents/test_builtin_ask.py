@@ -4,6 +4,7 @@
 import time
 
 from ask_driver import Ask
+from developer_context_fixture import authored_user
 
 
 # Distinctive literal fragments from the pinned Go internal/agents/builtin
@@ -36,7 +37,7 @@ def check():
     for name, fragment in GO_SYSTEM_FRAGMENTS.items():
         question = f"Reply with a short greeting. Synthetic ask case: {name}."
         reply = "Loopback greeting received."
-        with Ask(args=("-p", "ollama:fixture", "--tools", "none", f"@{name}"),
+        with Ask(args=("-p", "ollama:fixture", "--tools", "none", "--no-search", f"@{name}"),
                  question=question, turns=[[reply]], start=0, gap=0) as run:
             remaining = deadline - time.monotonic()
             assert remaining > 0, (name, "ask suite exceeded its time budget")
@@ -49,7 +50,11 @@ def check():
             systems = [m["content"] for m in messages if m["role"] == "system"]
             assert any(fragment in content for content in systems), (name, fragment, systems)
             users = [m["content"] for m in messages if m["role"] == "user"]
-            assert users == [question], (name, users)
+            user, = users
+            # These three pinned profiles do not opt in to time grounding.
+            if name not in {"extension-reviewer", "file-organizer", "video-editor"}:
+                user = authored_user(user)
+            assert user == question, (name, users)
             assert reply in run.text, (name, run.text)
 
 

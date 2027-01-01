@@ -28,8 +28,8 @@ def capture(page, name, directory):
     if not directory:
         return
     stage = Path(__file__).resolve().parents[2]
-    path = (Path(directory) / f'b6c-{name}.png').resolve()
-    assert path.is_relative_to(stage), 'B6C_SCREENSHOT_DIR must be inside stage'
+    path = (Path(directory) / f'delegation-{name}.png').resolve()
+    assert path.is_relative_to(stage), 'WEB_DELEGATION_SCREENSHOT_DIR must be inside stage'
     path.parent.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=path, timeout=WAIT)
 
@@ -245,7 +245,7 @@ def stop_or_deny(page, server, fx):
 
 
 def run(executable, scenario):
-    screenshots = os.environ.get('B6C_SCREENSHOT_DIR')
+    screenshots = os.environ.get('WEB_DELEGATION_SCREENSHOT_DIR')
     # Inherits the short private /tmp root and disposable home/repo/provider
     # from tests/support/web_agent_fixture.py, including the isolated Chromium profile root.
     success = scenario == 'success'

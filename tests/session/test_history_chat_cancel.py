@@ -160,7 +160,7 @@ def read_sessions(binary, root, db, label):
 
 
 def run_case(binary, label, key, before):
-    with tempfile.TemporaryDirectory(prefix="n01-chat-cancel-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="chat-cancel-") as tmp:
         db = Path(tmp) / "sessions.db"
         sidecars = [Path(f"{db}{suffix}") for suffix in ("-journal", "-wal", "-shm")]
         with Chat(args=("--session-db", str(db)),

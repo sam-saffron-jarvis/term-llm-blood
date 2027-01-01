@@ -185,7 +185,7 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(__doc__)
-    with tempfile.TemporaryDirectory(prefix="a10-mcp-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mcp-") as tmp:
         check(Path(sys.argv[1]).resolve(strict=True), Path(tmp).resolve())
     print("OK: MCP approval stays exact, completed row shows only the full tool "
           "name, and Ctrl+E reveals raw args/result without replay")

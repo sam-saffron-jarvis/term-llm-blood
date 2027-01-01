@@ -16,9 +16,9 @@ import time
 MODEL = 'deepseek-v4-flash'
 OTHER = 'fixture/other'
 PROMPT = 'Check synthetic Zen routing.'
-DIRECT_KEY = 'synthetic-b8c-controls-key'
-PROXY_TOKEN = 'synthetic-b8c-controls-token'
-PRIVATE_ERROR = 'synthetic-b8c-controls-private-body'
+DIRECT_KEY = 'synthetic-controls-key'
+PROXY_TOKEN = 'synthetic-controls-token'
+PRIVATE_ERROR = 'synthetic-controls-private-body'
 DISCOVERY = '/_proxy/client/v2/providers'
 DIRECT = '/fixture/direct/zen'
 DELEGATED = '/fixture/delegated/zen'
@@ -32,7 +32,7 @@ MODELS = ('models', '-p', 'zen', '--json')
 def stream(model, text):
     chunks = [({'role': 'assistant', 'content': text}, None), ({}, 'stop')]
     return ''.join('data: ' + json.dumps({
-        'id': 'synthetic-b8c-controls', 'object': 'chat.completion.chunk', 'model': model,
+        'id': 'synthetic-controls', 'object': 'chat.completion.chunk', 'model': model,
         'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}],
     }) + '\n\n' for delta, finish in chunks).encode() + b'data: [DONE]\n\n'
 
@@ -165,7 +165,7 @@ sessions:
 
 @contextmanager
 def fixture(source):
-    with tempfile.TemporaryDirectory(prefix='b8c-controls-', dir='/tmp') as temp, \
+    with tempfile.TemporaryDirectory(prefix='controls-') as temp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         server.requests = []
         server.failures = {}
@@ -229,8 +229,8 @@ def check_preflight(f):
 
     # Supported by the sibling, but not the direct native adapter. No request
     # is permitted when a CLI-only copy cannot find its sibling.
-    f.env['B8C_KEY'] = DIRECT_KEY
-    for config in (original.replace(DIRECT_KEY, '${B8C_KEY}'),
+    f.env['ZEN_DIRECT_KEY'] = DIRECT_KEY
+    for config in (original.replace(DIRECT_KEY, '${ZEN_DIRECT_KEY}'),
                    original.replace('    model:', '    models: [{id: fixture, alias: custom}]\n    model:')):
         f.config.write_text(config, encoding='utf-8')
         f.server.requests.clear()

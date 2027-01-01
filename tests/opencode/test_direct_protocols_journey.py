@@ -21,7 +21,7 @@ from test_custom_edit import BEFORE, EXPECTED_DIFF, PROPOSAL, REQUEST, TARGET
 from web_chat_fixture import payload
 
 
-WEB_TOKEN = "synthetic-b8e-web-token"
+WEB_TOKEN = "synthetic-web-token"
 
 
 @contextmanager
@@ -124,17 +124,18 @@ def check_ask(route):
     secret_line = f"Synthetic local line {uuid4().hex} café 雪"
     original = f"not requested\n{secret_line}\nalso not requested\n"
     path.write_text(original, encoding="utf-8")
-    ident = "b8e-read"
+    ident = "read"
     prompt, final = "Read line two of the fixture.", "The fixture read completed. 雪"
     f.turns = [route.call("read_file", args, ident), route.answer(final)]
-    result = f.run("ask", "--text", "--no-spinner", "--tools", "read_file", "-p", route.selector, prompt)
-    assert (result.returncode, result.stdout) == (0, final + "\n"), result
+    result = f.run("ask", "--porcelain", "--no-spinner", "--tools", "read_file", "-p", route.selector, prompt)
+    assert (result.returncode, result.stdout) == (0, final + "\n\n"), result
     assert secret_line not in result.stdout + result.stderr and f.token not in result.stderr
     first, follow = route.take(2)
     assert route.text(first) == route.text(follow) == [("user", prompt)]
     for body in (first, follow):
-        tool, = route.tools(body)
-        assert tool["name"] == "read_file"
+        assert [tool["name"] for tool in route.tools(body)] == [
+            "manage_workspace", "read_file",
+        ], body
     assert secret_line not in json.dumps(first, ensure_ascii=False)
     if route.responses:
         call, output = follow["input"][-2:]

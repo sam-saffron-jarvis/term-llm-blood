@@ -216,7 +216,7 @@ def ask(gpt, db, prompt, reply, *options):
     assert result.returncode == 0 and result.stderr == b"", (
         prompt, result.returncode, result.stderr
     )
-    assert result.stdout == (reply + "\n").encode(), (prompt, result.stdout)
+    assert result.stdout == (reply + "\n\n").encode(), (prompt, result.stdout)
     assert len(gpt.requests) == before + 1, (prompt, len(gpt.requests))
 
 

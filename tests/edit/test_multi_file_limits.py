@@ -12,7 +12,7 @@ from multi_file_edit_fixture import Fixture
 
 
 KIB = 1024
-BODY_MARKER = b"PRIVATE-A41-LIMIT-SNAPSHOT"
+BODY_MARKER = b"PRIVATE-LIMIT-SNAPSHOT"
 REQUEST = "Replace the synthetic marker with a short note."
 REPLY = "[ABOUT]\nNo changes needed.\n[/ABOUT]\n"
 

@@ -26,7 +26,7 @@ ROWS, COLS = 32, 120
 CURSOR = re.compile(rb"\x1b\[\d+;\d+H\x1b\[\?25h")
 ROW_PAINT = re.compile(rb"\x1b\[(\d+);1H\x1b\[2K")
 CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
-KEYS = {"north": "a40-synthetic-key-north", "south": "a40-synthetic-key-south"}
+KEYS = {"north": "synthetic-key-north", "south": "synthetic-key-south"}
 
 
 def sse_answer(answer):
@@ -59,8 +59,8 @@ class Peer(http.server.HTTPServer):
             f"    api_key: {KEYS[self.name]}\n"
             f"    no_stream_options: {str(omit_usage).lower()}\n"
             "    headers:\n"
-            f"      X-A40-Route: {self.name}-route\n"
-            f"      X-A40-Only-{self.name}: {self.name}-option\n"
+            f"      X-Route: {self.name}-route\n"
+            f"      X-Only-{self.name}: {self.name}-option\n"
         )
 
 
@@ -188,9 +188,9 @@ def check_post(peer, post, model, messages, omit_usage):
     path, headers, raw = post
     assert path == peer.base_path + "/chat/completions", f"{name}: wrong request prefix"
     assert headers.get_all("Authorization") == [f"Bearer {KEYS[name]}"], f"{name}: wrong auth"
-    assert headers.get_all("X-A40-Route") == [f"{name}-route"], f"{name}: wrong route header"
-    assert headers.get_all(f"X-A40-Only-{name}") == [f"{name}-option"], f"{name}: missing own header"
-    assert headers.get_all(f"X-A40-Only-{other}") is None, f"{name}: foreign header present"
+    assert headers.get_all("X-Route") == [f"{name}-route"], f"{name}: wrong route header"
+    assert headers.get_all(f"X-Only-{name}") == [f"{name}-option"], f"{name}: missing own header"
+    assert headers.get_all(f"X-Only-{other}") is None, f"{name}: foreign header present"
     foreign = (KEYS[other], f"{other}-route", f"{other}-option")
     assert all(mark not in value for mark in foreign for value in headers.values()), f"{name}: foreign header value present"
     assert all(mark.encode() not in raw for mark in (*KEYS.values(), *foreign)), f"{name}: route material leaked in body"
@@ -216,7 +216,7 @@ def run(binary):
     prompts = ("First synthetic prompt", "Second synthetic prompt", "Third synthetic prompt")
     answers = ("North initial answer", "South switched answer", "North returned answer")
     models = ("probe:initial", "probe:second", "probe:return")
-    with (tempfile.TemporaryDirectory(prefix="a40-options-") as tmp,
+    with (tempfile.TemporaryDirectory(prefix="options-") as tmp,
           Peer("north", [answers[0], answers[2]]) as north,
           Peer("south", [answers[1]]) as south):
         root = Path(tmp)

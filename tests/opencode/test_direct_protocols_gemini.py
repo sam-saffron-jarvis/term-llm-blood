@@ -39,7 +39,7 @@ providers:
 
 
 def ask(f, tools='none'):
-    return f.run('ask', '--text', '--no-spinner', '--no-search', '--no-session',
+    return f.run('ask', '--porcelain', '--no-spinner', '--no-search', '--no-session',
                  '--skills', 'none', '--tools', tools, '-p', f'opencode-go:{MODEL}', PROMPT)
 
 

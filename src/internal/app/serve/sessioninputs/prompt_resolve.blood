@@ -1,0 +1,76 @@
+namespace app.serve.sessioninputs
+
+/// Resolve only the selected source. Project instructions are appended after
+/// expanding the agent template, so discovered text is not evaluated again.
+/// `expanded_agent` is reserved for installed chat's confined memory renderer.
+pub fn resolve_prompt(explicit: Option<str>, agent: str, config_prompt: str,
+    load_project: bool, ctx: agents.TemplateContext, expanded_agent: Option<str> = .None, agent_selected: bool = false) -> str
+needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let selected_agent = explicit.is_none() && (agent_selected || !llm.engine.system_prompt_is_blank(agent))
+    let source = explicit ?? (if selected_agent { agent.clone() } else { config_prompt.clone() })
+    let prepared = ctx.clone()
+    if (load_project && explicit.is_none()) || (expanded_agent.is_none() && agents.template_mentions(source, "agents")) {
+        prepared.project_instructions = agents.discover_project_instructions(ctx.cwd, ctx.provider, ctx.model)
+    }
+    let project = if load_project && explicit.is_none() { prepared.project_instructions.clone() } else { "" }
+    if !selected_agent && explicit.is_none() && !project.is_empty() { return project }
+    let prompt = if selected_agent && expanded_agent.is_some() { expanded_agent.clone() ?? "" }
+        else { agents.expand_template(source, prepared) }
+    if explicit.is_some() || !selected_agent { return prompt }
+    llm.engine.resolve_system_prompt(.None, prompt, project, "", true)
+}
+
+/// Select the native renderer only where the Go template needs facilities not
+/// yet available. Inline authored includes are resolved within the bundle,
+/// never from the process environment or from a path outside that bundle.
+pub fn resolve_profile_prompt(explicit: Option<str>, profile: Option<agents.profile.AgentProfile>, config_prompt: str,
+    ctx: agents.TemplateContext, expanded_agent: Option<str> = .None) -> Result<str,str>
+needs { agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if explicit.is_some() { return .Ok(resolve_prompt(explicit, "", config_prompt, false, ctx)) }
+    let .Some(agent) = profile else { return .Ok(resolve_prompt(.None, "", config_prompt, false, ctx)) }
+    let load_project = agents.should_load_project_instructions(agent)
+    if expanded_agent.is_some() {
+        return .Ok(resolve_prompt(.None, agent.system, config_prompt, load_project, ctx, expanded_agent))
+    }
+    if agent.source == "builtin" {
+        if agents.builtin_template(agent) is .Some(raw) && !agents.template_mentions(raw, "home") &&
+            !agents.template_mentions(raw, "user") {
+            return .Ok(resolve_prompt(.None, raw, config_prompt, load_project, ctx))
+        }
+        return .Ok(resolve_prompt(.None, agent.system, config_prompt, load_project, ctx, .Some(agent.system.clone())))
+    }
+    let selected = !llm.engine.system_prompt_is_blank(agent.system)
+    let source = if selected { agents.expand_bundle_includes(agent, agent.system)? } else { "" }
+    .Ok(resolve_prompt(.None, source, config_prompt, load_project, ctx, .None, selected))
+}
+
+/// Apply only to actual spawn_agent children, not to directly invoked skills.
+pub fn spawned_agent_prompt(system: str) -> str {
+    "${system}\n\nPut any questions for the user in your final result for the parent to handle.".trim()
+}
+
+priv fn project_suppresses_skill_prompt(cwd: str) -> bool needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process } {
+    let dir = if cwd.is_empty() { std.sys.cwd() ?? "" } else { cwd.clone() }
+    if dir.is_empty() { return false }
+    let repo = agents.instruction_git_root(dir)
+    let root = if repo.is_empty() { dir.clone() } else { repo.clone() }
+    for name in ["AGENTS.md", "AGENTS.override.md"] {
+        let path = std.path.join(root, name)
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) catch { _ => continue }
+        if skills.prompt_suppressed(std.text.from_utf8_lossy(bytes.view_of())) { return true }
+    }
+    false
+}
+
+pub fn finalize_skill_prompt(system: str, run: agents.profile.SkillRun, cwd: str = "") -> str
+needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process } {
+    let suppress = run.enabled && run.discover && !run.catalog.is_empty() &&
+        !system.contains("<available_skills>") && project_suppresses_skill_prompt(cwd)
+    skills.prompt_additions(system, run, suppress)
+}
+
+test "spawned agent system prompt appends delegation guidance to the existing project prompt" {
+    assert spawned_agent_prompt("\n Agent\n\n---\n\nProject\n") ==
+        "Agent\n\n---\n\nProject\n\n\nPut any questions for the user in your final result for the parent to handle."
+    assert spawned_agent_prompt("") == "Put any questions for the user in your final result for the parent to handle."
+}

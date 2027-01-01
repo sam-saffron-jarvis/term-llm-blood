@@ -6,6 +6,60 @@ priv fn tool_row_tint(text: str, sgr: str, color: bool) -> str {
     "\x1b[${sgr}m${text}\x1b[0m"
 }
 
+priv fn script_row_line(row: app.chat.ToolRow, cols: u64, color: bool, hint: bool) -> str {
+    let (dot, tint) = if row.script.live { ("◌", "38;5;245") }
+        else if row.status == "cancelled" { ("■", "38;5;245") }
+        else if row.status == "failed" || row.status == "denied" { ("●", "38;2;239;68;68") }
+        else if row.status == "running" { ("●", "38;2;255;165;0") }
+        else { ("●", "38;2;79;185;101") }
+    let marker = tool_row_tint(dot, tint, color)
+    if cols <= 2 { return marker }
+    let prefix = "$marker ▸"
+    if cols == 3 { return prefix }
+    let meta = if row.script.cell.is_empty() { "" } else { " · ${row.script.cell}" }
+    if !row.script.observation.is_empty() { meta.push(" · ${row.script.observation}") }
+    if row.script.observation.is_empty() && row.status == "denied" { meta.push(" · denied") }
+    let fixed = "${row.name}$meta"
+    let width = std.text.str_width(fixed)
+    let room = cols - 4
+    let label = ""
+    if !row.script.label.is_empty() && room > width + 3 {
+        let available = room - width - 3
+        label = ui.info.screen_fit(row.script.label, available)
+        if label != row.script.label { label = "${ui.info.screen_fit(row.script.label, available - 1)}…" }
+    }
+    let visible = if label.is_empty() { fixed.clone() }
+        else if row.name == "spawn_script" { "$label  $fixed" }
+        else { "${row.name} ($label)$meta" }
+    let header = if label.is_empty() { ui.info.screen_fit(visible, room) }
+        else if row.name == "spawn_script" { "${tool_row_tint(label, "1", color)}  $fixed" }
+        else { "${row.name} (${tool_row_tint(label, "1", color)})$meta" }
+    let expand = " (CTRL+e to expand)"
+    let extra = if hint && std.text.str_width(visible) + expand.len() <= room {
+        tool_row_tint(expand, "38;5;245", color)
+    } else { "" }
+    "$prefix $header$extra"
+}
+
+priv fn plan_row_lines(row: app.chat.ToolRow, cols: u64, color: bool) -> Vec<str> {
+    let gutter = ui.style("highlighted", "▌", color)
+    if cols <= 2 { return [move gutter] }
+    let lines: Vec<str> = []
+    let left = "$gutter "
+    let first = true
+    for raw in row.info.split("\n") {
+        let line = if first && row.status == "running" {
+            if raw == "Plan cleared" { "Clearing plan…" } else { "Updating plan…${raw[12..]}" }
+        } else { raw.clone() }
+        let tail = if first { left.clone() } else { "$left  " }
+        first = false
+        if line.is_empty() { lines.push(left.clone()); continue }
+        let wrapped = ui.info.lines([ui.info.Span { text: move line }], cols, left, tail, color)
+        lines.append_move(move wrapped)
+    }
+    lines
+}
+
 priv fn tool_row_lines(items: [app.chat.ToolRow], skipped: u64, cols: u64, color: bool, hint: bool) -> Vec<str> {
     let lines: Vec<str> = []
     if cols == 0 { return lines }
@@ -15,11 +69,34 @@ priv fn tool_row_lines(items: [app.chat.ToolRow], skipped: u64, cols: u64, color
     }
 
     let first = true
+    let previous_plan = false
     for row in items {
+        if previous_plan { lines.push(""); previous_plan = false }
         let intro = ui.info.screen_fit(codemode.trace_clip(row.intro, 1024).trim(), cols)
         if !intro.is_empty() { lines.push(intro) }
 
-        let (dot, tint, suffix) = match row.status {
+        if row.status == "steering" {
+            let prompt = ui.style("highlighted", "❯", color)
+            let user = ui.info.lines([ui.info.Span { text: row.info.clone() }], cols, "$prompt ", "  ", color)
+            lines.append_move(move user)
+            continue
+        }
+        if row.name == "update_plan" && !row.info.is_empty() && (row.status == "running" || row.status == "ok") {
+            let checklist = plan_row_lines(row, cols, color)
+            lines.append_move(move checklist)
+            previous_plan = true
+            continue
+        }
+        if codemode.is_control(row.name) {
+            lines.push(script_row_line(row, cols, color, first && hint))
+            first = false
+            continue
+        }
+        let (dot, tint, suffix) = if row.name == "spawn_agent" && (row.status == "running" || active_spawn_status(row.child_status)) {
+            ("●", "38;2;255;165;0", "")
+        } else if row.name == "spawn_agent" && row.child_status != "completed" && known_spawn_status(row.child_status) {
+            ("●", "38;2;239;68;68", "")
+        } else { match row.status {
             "ok" => ("●", "38;2;79;185;101", ""),
             "failed" => ("●", "38;2;239;68;68", " · failed"),
             "denied" => ("●", "38;2;239;68;68", " · denied"),
@@ -29,10 +106,18 @@ priv fn tool_row_lines(items: [app.chat.ToolRow], skipped: u64, cols: u64, color
             "pending" => ("○", "38;5;245", " · pending"),
             _ => ("○", "38;5;245", ""),
         }
+        }
         let dot_width = std.text.str_width(dot)
         if cols < dot_width { continue }
         let marker = tool_row_tint(dot, tint, color)
-        let name = codemode.trace_clip(row.name, 1024).trim().clone()
+        let labelled_spawn = row.name == "spawn_agent" && !row.child_label.is_empty()
+        let name = if row.name == "swarm.run" && !row.parent_call.is_empty() { "spawn_agent" }
+            else if labelled_spawn { row.child_label.clone() }
+            else { codemode.trace_clip(row.name, 1024).trim().clone() }
+        if !row.parent_call.is_empty() {
+            if row.status != "running" { name.push(" ") }
+            name.push("[cell: ${row.parent_call}]")
+        }
         let status = suffix.clone()
         let shown_name = ""
         if cols > dot_width + 1 && !name.is_empty() {
@@ -48,11 +133,16 @@ priv fn tool_row_lines(items: [app.chat.ToolRow], skipped: u64, cols: u64, color
             status = ""
         }
 
-        let identity = if shown_name.is_empty() { "" } else { " $shown_name" }
-        let used = dot_width + std.text.str_width(identity) + std.text.str_width(status)
+        let identity = if shown_name.is_empty() { "" }
+            else if labelled_spawn { " ${ui.style("bold", shown_name, color)}" }
+            else { " $shown_name" }
+        let used = dot_width + (if shown_name.is_empty() { 0 } else { 1 + std.text.str_width(shown_name) }) + std.text.str_width(status)
         let params = ""
-        if shown_name == name && !shown_name.is_empty() && cols - used > 3 {
-            let detail = codemode.trace_clip(row.info, 180).trim().clone()
+        if labelled_spawn && shown_name == name && cols - used > 2 {
+            let template = if row.info.is_empty() { "agent" } else { row.info.clone() }
+            params = "  ${ui.info.screen_fit("@$template", cols - used - 2)}"
+        } else if shown_name == name && !shown_name.is_empty() && cols - used > 3 {
+            let detail = if row.name == "update_plan" { "" } else { codemode.trace_clip(row.info, 180).trim().clone() }
             let room = cols - used - 3 // space and parentheses
             let clipped = ui.info.screen_fit(detail, room)
             if clipped == detail && !clipped.is_empty() {
@@ -62,7 +152,7 @@ priv fn tool_row_lines(items: [app.chat.ToolRow], skipped: u64, cols: u64, color
                 if !prefix.is_empty() { params = " (${prefix}…)" }
             }
         }
-        if row.status == "running" && !params.is_empty() { params = params.trim_start().clone() }
+        if row.status == "running" && !labelled_spawn && !params.is_empty() { params = params.trim_start().clone() }
         let expand = " (CTRL+e to expand)"
         let extra = if first && hint && std.text.str_width(params) + std.text.str_width(expand) <= cols - used {
             tool_row_tint(expand, "38;5;245", color)
@@ -71,9 +161,14 @@ priv fn tool_row_lines(items: [app.chat.ToolRow], skipped: u64, cols: u64, color
         lines.push(ui.info.screen_fit("$marker$identity$pretty_params$status$extra", cols))
         if !row.guardian.is_empty() {
             let note = codemode.trace_clip(row.guardian,180)
+            if note.starts_with("guardian:") { note = "G${note[1..]}" }
             let shade = if note.starts_with("Guardian: approved") { "38;2;79;185;101" }
                 else if note.starts_with("Guardian: denied") { "38;2;255;177;0" } else { "38;2;239;68;68" }
             lines.push(tool_row_tint(ui.info.screen_fit("  $note",cols),shade,color))
+        }
+        if !row.file_diff.is_empty() {
+            let diff = ui.file_diff(row.file_diff,cols,color)
+            for line in diff.lines() { lines.push(ui.info.screen_fit(line,cols)) }
         }
         first = false
     }
@@ -110,4 +205,48 @@ test "chat tool rows sanitize input and fit whole terminal graphemes" {
     assert ui.paint_plain(rows[1]) == "● read (界e\u{0301}…)"
     assert std.text.str_width(ui.paint_plain(rows[1])) == 13
     assert rows[1].starts_with("\x1b[38;2;79;185;101m●\x1b[0m")
+}
+
+
+test "chat script rows show a label and reserve cell observation at narrow widths" {
+    let s = app.chat.State { model: "fixture" }
+    tool_rows_start(mut s, "spawn_script", r#"{"label":"Check volume transfer progress","code":"private source"}"#, "")
+    assert tool_row_lines(s.tool_rows, 0, 100, false, false)[0] == "● ▸ Check volume transfer progress  spawn_script"
+    tool_rows_end(mut s, r#"{"cell_id":"s3k9x","status":"yielded","elapsed_ms":1200,"output":"private output"}"#)
+    tool_rows_start(mut s, "wait_script", r#"{"cell_id":"s3k9x"}"#, "")
+    tool_rows_end(mut s, r#"{"cell_id":"s3k9x","status":"completed","elapsed_ms":279800}"#)
+    let rows = tool_row_lines(s.tool_rows, 0, 100, false, false)
+    assert rows[0] == "◌ ▸ Check volume transfer progress  spawn_script · s3k9x · running at 1s"
+    assert rows[1] == "● ▸ wait_script (Check volume transfer progress) · s3k9x · completed · 4m40s"
+    let narrow = tool_row_lines(s.tool_rows, 0, 55, false, false)
+    assert narrow[1].ends_with(" · s3k9x · completed · 4m40s")
+    assert std.text.str_width(narrow[1]) <= 55
+}
+
+
+test "chat plan rows use a dedicated checklist for active and completed calls" {
+    let s = app.chat.State { model: "fixture" }
+    let args = r#"{"explanation":"moving to tests","plan":[{"step":"Inspect patterns","status":"completed"},{"step":"Add tests","status":"in_progress"},{"step":"Run suite","status":"pending"}]}"#
+    tool_rows_start(mut s, "update_plan", args, "")
+    let active = tool_row_lines(s.tool_rows, 0, 100, false, false)
+    assert active[0] == "▌ Updating plan… — moving to tests"
+    tool_rows_end(mut s, "Plan updated")
+    let done = tool_row_lines(s.tool_rows, 0, 100, false, false)
+    assert done == ["▌ Plan updated — moving to tests", "▌ ", "▌ ✓ Inspect patterns", "▌ → Add tests", "▌ ○ Run suite"]
+    for line in tool_row_lines(s.tool_rows, 0, 24, false, false) {
+        assert line.starts_with("▌ ") && std.text.str_width(line) <= 24
+    }
+    tool_rows_start(mut s, "update_plan", r#"{"plan":[]}"#, "")
+    tool_rows_end(mut s, "Tool error: failed")
+    let failed = tool_row_lines(s.tool_rows, 0, 100, false, false)
+    assert failed[5] == "" && failed[6] == "● update_plan · failed"
+}
+
+test "chat shows swarm callbacks as a nested spawn rather than another top-level tool" {
+    let s = app.chat.State { model: "fixture" }
+    tool_rows_start(mut s, "spawn_script", r#"{"label":"Coordinate"}"#, "")
+    tool_rows_nested_start(mut s, "swarm.run", r#"{"agents":[{"prompt":"private"}]}"#, "c1")
+    assert tool_row_lines(s.tool_rows, 0, 100, false, false)[1] == "○ spawn_agent[cell: c1]"
+    tool_rows_nested_end(mut s, "finished")
+    assert tool_row_lines(s.tool_rows, 0, 100, false, false)[1] == "● spawn_agent [cell: c1]"
 }

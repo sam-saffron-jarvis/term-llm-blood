@@ -78,7 +78,7 @@ def check(binary):
             requests.append((self.command, self.path, b''))
             self.reject()
 
-    with tempfile.TemporaryDirectory(prefix='blood-a34-thinkask-') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='blood-thinkask-') as tmp, \
             HTTPServer(('127.0.0.1', 0), Fixture) as server:
         root = Path(tmp)
         bindir = root / 'bin'

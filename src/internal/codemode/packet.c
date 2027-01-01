@@ -95,12 +95,19 @@ static bool name_is(const char *name, size_t len, const char *literal) {
 }
 
 bool cm_rpc_name(const char *name, size_t len) {
-    if (len > CM_RPC_MAX_NAME || !identifier(name, len)) return false;
+    // Provider-safe MCP names can contain uppercase letters, digits, underscores
+    // and hyphens. The native roster and parent dispatcher still check exact
+    // membership before executing a callback.
+    if (!name || len == 0 || len > CM_RPC_MAX_NAME) return false;
+    for (size_t i = 0; i < len; i++) {
+        char ch = name[i];
+        if ((ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') &&
+            (ch < '0' || ch > '9') && ch != '_' && ch != '-') return false;
+    }
     static const char *const reserved[] = {
-        "constructor", "prototype", "then",
+        "__proto__", "constructor", "prototype", "then",
         "code_mode", "spawn_script", "wait_script", "cancel_script",
-        "swarm_run", "spawn_agent", "wait_agent", "cancel_agent",
-        "continue_agent", "queue_agent", "list_agents", "wait_for_jobs",
+        "swarm_run",
         "board_read", "board_post",
     };
     for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++) {
@@ -115,7 +122,8 @@ bool cm_rpc_request_name(const char *name, size_t len) {
 
 static json_t *request_packet(const char *wire, size_t len, uint32_t expected, bool bridged) {
     if (!wire || len < 2 || len > CM_MAX_REQUEST || wire[0] != 'Q' ||
-        expected == 0 || !bounded_packet(wire + 1, len - 1, CM_MAX_REQUEST_DEPTH))
+        expected == 0 || expected > (bridged ? CM_MAX_BRIDGE_CALLS : CM_MAX_CALLS) ||
+        !bounded_packet(wire + 1, len - 1, CM_MAX_REQUEST_DEPTH))
         return NULL;
 
     // Jansson also rejects decoded NUL and trailing data with these flags.
@@ -143,25 +151,111 @@ json_t *cm_bridge_request(const char *wire, size_t len, uint32_t expected) {
     return request_packet(wire, len, expected, true);
 }
 
-json_t *cm_rpc_reply(const char *wire, size_t len, bool typed) {
-    if (!wire || !len || len > CM_MAX_REPLY || !bounded_packet(wire, len, CM_PACKET_DEPTH))
+static bool optional_string(json_t *object, const char *name) {
+    json_t *field = json_object_get(object, name);
+    return !field || json_is_string(field);
+}
+
+static bool optional_object(json_t *object, const char *name) {
+    json_t *field = json_object_get(object, name);
+    return !field || json_is_object(field);
+}
+
+static bool mcp_fields(json_t *object, const char *const *allowed, size_t length) {
+    if (!json_is_object(object)) return false;
+    const char *key;
+    json_t *value;
+    json_object_foreach(object, key, value) {
+        (void)value;
+        bool found = false;
+        for (size_t i = 0; i < length; i++) if (!strcmp(key, allowed[i])) found = true;
+        if (!found) return false;
+    }
+    return true;
+}
+
+static bool content_ok(json_t *content, bool host, bool *has_image) {
+    if (!json_is_array(content)) return false;
+    size_t i;
+    json_t *block;
+    json_array_foreach(content, i, block) {
+        const char *type = json_string_value(json_object_get(block, "type"));
+        if (!type || !optional_object(block, "_meta") || !optional_object(block, "annotations")) return false;
+        if (!strcmp(type, "text")) {
+            const char *const keys[] = {"type", "text", "_meta", "annotations"};
+            if (!mcp_fields(block, keys, sizeof keys / sizeof *keys) ||
+                !json_is_string(json_object_get(block, "text"))) return false;
+        } else if (!strcmp(type, "image")) {
+            const char *const raw[] = {"type", "data", "mimeType", "_meta", "annotations"};
+            const char *const projected[] = {"type", "handle", "mimeType", "_meta", "annotations"};
+            if (!mcp_fields(block, host ? raw : projected, sizeof raw / sizeof *raw) ||
+                !json_is_string(json_object_get(block, host ? "data" : "handle")) ||
+                !json_is_string(json_object_get(block, "mimeType"))) return false;
+            *has_image = true;
+        } else if (!strcmp(type, "resource_link")) {
+            const char *const keys[] = {"type", "uri", "name", "title", "description", "mimeType", "size", "_meta", "annotations"};
+            json_t *size = json_object_get(block, "size");
+            if (!mcp_fields(block, keys, sizeof keys / sizeof *keys) ||
+                !json_is_string(json_object_get(block, "uri")) || !json_is_string(json_object_get(block, "name")) ||
+                !optional_string(block, "title") || !optional_string(block, "description") ||
+                !optional_string(block, "mimeType") || (size && !json_is_integer(size))) return false;
+        } else if (!strcmp(type, "resource")) {
+            const char *const keys[] = {"type", "resource", "_meta", "annotations"};
+            const char *const resource_keys[] = {"uri", "mimeType", "text", "_meta"};
+            json_t *resource = json_object_get(block, "resource");
+            if (!mcp_fields(block, keys, sizeof keys / sizeof *keys) ||
+                !mcp_fields(resource, resource_keys, sizeof resource_keys / sizeof *resource_keys) ||
+                !json_is_string(json_object_get(resource, "uri")) || !json_is_string(json_object_get(resource, "text")) ||
+                !optional_string(resource, "mimeType") || !optional_object(resource, "_meta")) return false;
+        } else {
+            // Unknown discriminators fail closed.
+            return false;
+        }
+    }
+    return true;
+}
+
+static json_t *rpc_reply(const char *wire, size_t len, bool typed, bool host) {
+    const size_t limit = host && !typed ? CM_MAX_HOST_REPLY : CM_MAX_REPLY;
+    if (!wire || !len || len > limit || !bounded_packet(wire, len, CM_PACKET_DEPTH))
         return NULL;
     json_t *packet = json_loadb(wire, len, JSON_REJECT_DUPLICATES, NULL);
     if (json_is_object(packet)) {
         size_t fields = json_object_size(packet);
+        json_t *content = json_object_get(packet, "content");
+        if (!typed && json_is_array(content) && !json_object_get(packet, "text")) {
+            json_t *structured = json_object_get(packet, "structuredContent");
+            json_t *failed = json_object_get(packet, "isError");
+            if (fields != 1u + (structured != NULL) + (failed != NULL) ||
+                (failed && !json_is_boolean(failed))) goto invalid;
+            bool has_image = false;
+            if (!content_ok(content, host, &has_image) || (!has_image && len > CM_MAX_REPLY)) goto invalid;
+            return packet;
+        }
         if (fields == 1) {
             size_t error_len = json_string_length(json_object_get(packet, "error"));
             if ((error_len > 0 && error_len <= 4089) ||
                 (typed && json_is_object(json_object_get(packet, "value"))))
                 return packet;
-        } else if (!typed && fields == 3) {
+        } else if (!typed && (fields == 3 || (!host && fields == 4 && content))) {
+            bool has_image = false;
             json_t *text = json_object_get(packet, "text");
             if (json_is_string(text) && json_string_length(text) <= CM_MAX_REPLY_TEXT &&
                 json_is_boolean(json_object_get(packet, "isError")) &&
-                json_is_boolean(json_object_get(packet, "timedOut")))
+                json_is_boolean(json_object_get(packet, "timedOut")) &&
+                (!content || (content_ok(content, false, &has_image) && has_image)))
                 return packet;
         }
     }
+invalid:
     json_decref(packet);
     return NULL;
+}
+
+json_t *cm_rpc_reply(const char *wire, size_t len, bool typed) {
+    return rpc_reply(wire, len, typed, false);
+}
+
+json_t *cm_rpc_host_reply(const char *wire, size_t len, bool typed) {
+    return rpc_reply(wire, len, typed, true);
 }

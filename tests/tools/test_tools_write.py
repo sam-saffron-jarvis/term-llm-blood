@@ -8,8 +8,10 @@ denial leaves an existing file untouched while returning a tool error.
 """
 
 import json
+import stat
 import time
 
+from ask_driver import Ask, tool
 from chat_driver import Chat
 
 
@@ -102,8 +104,8 @@ def check_approval():
         assert_write_schema(initial)
         assert_write_schema(followup)
         result = assert_tool_round(followup, CALL_ID, RELATIVE_PATH, CONTENT)
-        assert isinstance(result, str) and result.strip(), result
-        assert "denied" not in result.lower(), result
+        assert result == f"Created new file: {target.resolve()} (4 lines).", result
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
         assert target.is_file(), target
         assert target.read_bytes() == CONTENT.encode("utf-8"), target.read_bytes()
         s.expect_idle(timeout=6)
@@ -151,8 +153,25 @@ def check_denial():
         assert s.quit() == 0, s.text[-900:]
 
 
+def check_overwrite():
+    target = "script.sh"
+    turns = [[tool(id="overwrite", name="write_file", arguments=json.dumps({
+        "path": target, "content": "new\r\nlast",
+    }))], [APPROVED]]
+    with Ask(args=("--tools", "write_file", "--yolo"),
+             files={target: "1\r\n2\r\n3\r\n"}, turns=turns) as s:
+        path = s.root / target
+        path.chmod(0o751)
+        assert s.finish(timeout=8) == 0, (s.stdout, s.stderr)
+        result = s.requests[-1]["messages"][-1]["content"]
+        assert result == f"Updated {path.resolve()}: 3 lines -> 2 lines.", result
+        assert path.read_bytes() == b"new\r\nlast"
+        assert stat.S_IMODE(path.stat().st_mode) == 0o751
+
+
 if __name__ == "__main__":
     check_approval()
     check_denial()
+    check_overwrite()
     print("OK: chat write_file approval shows args, writes exact content after y, "
           "and denial preserves the file")

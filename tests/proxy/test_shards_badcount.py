@@ -29,7 +29,7 @@ def main(binary):
             blocker.listen()
             reject_bad_counts(p)
 
-        p.env["TERM_PROXY_SHARDS"] = "1"  # Explicit reference mode; native default tested in A31.
+        p.env["TERM_PROXY_SHARDS"] = "1"  # Explicit reference mode; native default tested in test_default_volume.py.
         p.env['TERM_PROXY_BENCH'] = '1'
         p.start()  # The fixture makes a successful /healthz request.
         p.state()  # Also exercise an admin request.

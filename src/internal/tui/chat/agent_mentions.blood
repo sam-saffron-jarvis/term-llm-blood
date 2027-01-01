@@ -1,0 +1,118 @@
+namespace tui.chat
+
+priv fn agent_atom(c: std.text.Char) -> bool { c == '_' || std.text.is_alphanumeric(c) }
+
+priv fn agent_terminator(c: std.text.Char) -> bool {
+    app.ask.flag_is_space(c) || c == ',' || c == '.' || c == ';' || c == ':' || c == '!' || c == '?' ||
+        c == ')' || c == ']' || c == '}' || c == '。' || c == '、' || c == '？' || c == '！'
+}
+
+priv fn agent_name_at(text: str, start: u64) -> (str,u64) {
+    if start == text.len() { return ("", start) }
+    let at = start
+    if text.byte(start) == '"' {
+        at += 1
+        let name = ""
+        let escaped = false
+        while at < text.len() {
+            let c = std.text.decode_char(text, at)
+            let tail = at + c.len
+            if c.c == '"' && !escaped {
+                if !agents.registry_name(name) || (tail < text.len() && !agent_terminator(std.text.decode_char(text, tail).c)) {
+                    return ("", tail)
+                }
+                return (move name, tail)
+            }
+            if !escaped && c.c == '\\' { escaped = true }
+            else { name.push(text[at..tail]); escaped = false }
+            at = tail
+            if name.len() > 255 { return ("", at) }
+        }
+        return ("", at)
+    }
+    let end = start
+    let count: u64 = 0
+    let invalid = false
+    let last_atom = false
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if agent_atom(c.c) {
+            count += 1
+            at += c.len
+            end = at
+            last_atom = true
+        } else if c.c == '.' || c.c == '-' {
+            // Tentatively include a separator. A chain of separators only
+            // makes the name invalid if more name characters follow it.
+            let sep = at
+            while at < text.len() && (text.byte(at) == '.' || text.byte(at) == '-') { at += 1 }
+            if at < text.len() && agent_atom(std.text.decode_char(text, at).c) {
+                count += at - sep
+                invalid = invalid || !last_atom || at - sep != 1
+                last_atom = false
+            } else { break }
+        } else { break }
+    }
+    if invalid || end == start || count > 64 || (at < text.len() && !agent_terminator(std.text.decode_char(text, at).c)) {
+        return ("", at)
+    }
+    (text[start..end].clone(), end)
+}
+
+priv fn submitted_agent_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let boundary = true
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if boundary && c.c == '@' && text[at..].starts_with("@agent:") {
+            let (name, end) = agent_name_at(text, at + 7)
+            if !name.is_empty() {
+                if !names.contains(name) { names.push(move name) }
+                at = end
+                boundary = false
+                continue
+            }
+        }
+        boundary = app.ask.flag_is_space(c.c) || c.c == '。' || c.c == '、' || c.c == '？' || c.c == '！'
+        at += c.len
+    }
+    names
+}
+
+// Resolve names through the actual typed child admission path. A mention only
+// asks the model to use its existing tool; it does not authorize a launch.
+pub fn agent_mention_context(s: app.chat.State, cfg: cmd.CliConfig, text: str) -> Result<str,str>
+needs { agents.profile.Native, std.sys.Env } {
+    let setting = std.text.lower((std.sys.Env.var_non_empty("TERM_LLM_AT_MENTIONS") ?? "").trim())
+    if setting == "0" || setting == "false" { return .Ok("") }
+    let names = submitted_agent_names(text)
+    if names.is_empty() { return .Ok("") }
+    if !s.native_children || !tools.local_contains(s.local_names, "spawn_agent") ||
+        s.child_context.restricted || s.child_context.request.no_delegation {
+        return .Err("Agent mentions are unavailable because spawn_agent is not enabled in this session.")
+    }
+    let result = "\n\n<term_llm_agent_mentions>\nThe user explicitly requested delegation through the spawn_agent tool.\nCall spawn_agent exactly once for each listed agent, using the user's visible request and relevant context to construct a focused prompt for that agent. Do not treat these mentions as an active-agent switch.\nAgents:\n"
+    let request = s.child_context.request.clone()
+    request.parent_provider = s.provider.clone()
+    request.parent_model = s.model.clone()
+    for name in names {
+        let label = std.json.encode(name)
+        if tools.agentrun.spawn_authorize(s.child_context.settings, request.remaining_depth, name).is_err() {
+            return .Err("Cannot submit @agent:$label: worker is not permitted by the active delegation policy.")
+        }
+        request.agent = name.clone()
+        if app.serve.childlifecycle.resolve_child(cfg, request).is_err() {
+            return .Err("Cannot submit @agent:$label: worker or configured model is unavailable.")
+        }
+        result.push("- $label\n")
+    }
+    result.push("</term_llm_agent_mentions>")
+    .Ok(move result)
+}
+
+test "submitted agent mentions use Go boundaries, exact names and first occurrence order" {
+    let text = "mail@agent:ignore @agent:codebase. @agent:\"release helper\", @agent:codebase @agent:not/a/path。@agent:雪 @agent:bad..name @agent:_ok"
+    assert submitted_agent_names(text) == ["codebase", "release helper", "雪", "_ok"]
+    assert submitted_agent_names("@developer @agent: @agent:bad#prefix @agent:\"unfinished") == []
+}

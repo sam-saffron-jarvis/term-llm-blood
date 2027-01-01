@@ -1,0 +1,447 @@
+namespace worktree
+
+@derive(std.Json)
+pub struct Checkout {
+    name: str = "",
+    dir: str = "",
+    repo_root: str = "",
+    base: str = "",
+    @std.Json(omit_empty)
+    branch: str = "",
+    created_at: str = "",
+    @std.Json(omit_empty)
+    last_bound_at: str = "",
+    @std.Json(omit_empty)
+    head: str = "",
+    dirty: u64 = 0,
+}
+
+pub struct CreateOptions {
+    name: str = "",
+    base: str = "HEAD",
+    branch: str = "",
+    move_changes: bool = true,
+}
+
+pub const DIRTY: str = "worktree has uncommitted changes"
+priv const DIFF_LIMIT: u64 = 2097152
+priv const GIT_TIMEOUT: u64 = 300000000000
+
+// Always pass Git operands as argv. Never build a shell command out of a ref/path.
+priv fn run(program: str, dir: str, args: [str], limit: u64, timeout: u64, env: [(str,str)] = []) -> Result<std.sys.BytesOutput,str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let executable = std.sys.which(program, .BinaryOnly) ?? return .Err("Could not find $program")
+    if !executable.starts_with("/") { return .Err("Could not resolve $program to an absolute executable") }
+    let cmd = std.sys.command(executable)
+    if program == "git" {
+        cmd.args = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+        for arg in args { cmd.args.push(arg.clone()) }
+    } else { cmd.args = args.to_vec() }
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = timeout
+    if program == "git" || !env.is_empty() {
+        let entries: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if program == "git" && (key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_COMMON_DIR" ||
+                key == "GIT_INDEX_FILE" || key == "GIT_OBJECT_DIRECTORY" || key == "GIT_ALTERNATE_OBJECT_DIRECTORIES" ||
+                key == "GIT_PREFIX" || key == "GIT_OPTIONAL_LOCKS" || key == "GIT_TERMINAL_PROMPT") { continue }
+            if !(env.any { pair => pair.0 == key }) { entries.push("$key=$value") }
+        }
+        if program == "git" { entries.push("GIT_OPTIONAL_LOCKS=0"); entries.push("GIT_TERMINAL_PROMPT=0") }
+        for (key, value) in env { entries.push("$key=$value") }
+        cmd.env = .Some(move entries)
+    }
+    let out = std.sys.run_bytes(cmd, limit) catch { std.sys.IoError { .. } => return .Err("Could not run $program") }
+    .Ok(move out)
+}
+
+priv fn output_ok(out: std.sys.BytesOutput) -> bool {
+    !out.truncated && !out.timed_out && out.spawn.is_none() && out.status == .Code(0)
+}
+
+priv fn diagnostic(out: std.sys.BytesOutput) -> str {
+    if out.timed_out { return "command timed out" }
+    if out.truncated { return "output limit exceeded" }
+    let stderr = std.text.from_utf8_lossy(out.stderr.view_of()).trim()
+    if !stderr.is_empty() { return stderr }
+    std.text.from_utf8_lossy(out.stdout.view_of()).trim()
+}
+
+priv fn git(dir: str, args: [str], env: [(str,str)] = [], timeout: u64 = GIT_TIMEOUT) -> Result<str,str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let out = run("git", dir, args, 4194304, timeout, env)?
+    if !output_ok(out) { return .Err(diagnostic(out)) }
+    .Ok(std.text.from_utf8_lossy(out.stdout.view_of()))
+}
+
+pub fn absolute(path: str) -> str needs { std.sys.FsSys } {
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.join(std.sys.cwd() ?? ".", path)
+}
+
+priv fn physical(dir: str) -> str needs { std.sys.FsSys, std.sys.Fs } {
+    let path = absolute(dir)
+    std.sys.Fs.resolve(path) ?? path
+}
+
+pub fn same_path(a: str, b: str) -> bool needs { std.sys.FsSys, std.sys.Fs } {
+    !a.is_empty() && !b.is_empty() && (absolute(a) == absolute(b) || physical(a) == physical(b))
+}
+
+pub fn main_root(dir: str) -> Result<str,str> needs { std.sys.Process, std.sys.Env, std.sys.FsSys, std.sys.Fs } {
+    if dir.trim().is_empty() { return .Err("empty repo dir") }
+    let common = match git(dir, ["rev-parse", "--git-common-dir"]) {
+        .Ok(path) => path.trim(),
+        .Err(msg) => return .Err("worktree: resolve git common dir: $msg"),
+    }
+    if common.is_empty() { return .Err("worktree: empty git common dir") }
+    let path = if common.starts_with("/") { common.clone() } else { std.path.join(absolute(dir), common) }
+    .Ok(std.path.parent(physical(path)) ?? path)
+}
+
+priv fn slug(name: str) -> str {
+    let value = std.text.lower(name.trim())
+    let out = ""
+    let dash = false
+    for ch in value.chars() {
+        if std.text.is_alphanumeric(ch) {
+            if dash { out.push("-"); dash = false }
+            std.text.push_char(mut out, ch)
+        } else if ch == '-' || ch == '_' || ch == '.' || std.text.is_whitespace(ch) {
+            dash = !out.is_empty()
+        }
+    }
+    out
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn data_root() -> Result<str,str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(xdg) { return .Ok(std.path.join(xdg, "term-llm")) }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return .Ok(std.path.join(home, ".local/share/term-llm")) }
+    .Err("failed to get home directory")
+}
+
+priv fn canonical_ancestor(dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let parent = absolute(dir)
+    let tail: Vec<str> = []
+    while !(std.sys.Fs.exists(parent) ?? false) {
+        tail.push(basename(parent))
+        let next = std.path.parent(parent) ?? parent.clone()
+        if next == parent { return absolute(dir) }
+        parent = move next
+    }
+    let path = physical(parent)
+    while !tail.is_empty() { path = std.path.join(path, tail.pop() ?? "") }
+    path
+}
+
+priv fn bucket(root: str) -> Result<str,str> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let data = canonical_ancestor(data_root()?)
+    let name = slug(basename(root))
+    if name.is_empty() { name = "repo" }
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(root)))
+    .Ok(std.path.join(data, "worktrees/$name-${hash[..8]}"))
+}
+
+priv fn metadata_path(dir: str, name: str) -> str { std.path.join(dir, ".meta/${slug(name)}.json") }
+
+priv fn read_metadata(dir: str, name: str) -> Option<Checkout> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(metadata_path(dir, name)) catch { _ => return .None }
+    let item = std.json.decode<Checkout>(raw) catch { std.json.Bad { .. } => return .None }
+    .Some(move item)
+}
+
+priv fn write_metadata(path: str, wt: Checkout) -> Result<bool,str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.join(path,".meta")) catch { std.sys.IoError { .. } => return .Err("worktree: create metadata dir") }
+    std.sys.write_text(metadata_path(path, wt.name), std.json.encode(wt)) catch { std.sys.IoError { .. } => return .Err("worktree: write metadata") }
+    .Ok(true)
+}
+
+priv fn now() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn rev(dir: str, ref: str) -> Result<str,str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    .Ok(git(dir, ["rev-parse", "--verify", "--end-of-options", "$ref^{commit}"])?.trim())
+}
+
+priv fn branch_name(dir: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    (git(dir, ["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or("")).trim()
+}
+
+priv fn status(dir: str) -> Result<str,str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    git(dir, ["status", "--porcelain"])
+}
+
+pub fn get(dir: str, include_dirty: bool = true) -> Result<Checkout,str> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let abs_dir = absolute(dir)
+    let root = match main_root(abs_dir) {
+        .Ok(path) => path.clone(),
+        .Err(msg) => return .Err("worktree: ${std.json.encode(dir)} is not a git repository: $msg"),
+    }
+    let name = slug(basename(abs_dir))
+    let wt = Checkout { name: name.clone(), dir: abs_dir.clone(), repo_root: root.clone() }
+    if bucket(root) is .Ok(path) && read_metadata(path, name) is .Some(meta) && same_path(meta.dir, abs_dir) {
+        wt.name = meta.name.clone()
+        wt.base = meta.base.clone()
+        wt.created_at = meta.created_at.clone()
+        wt.last_bound_at = meta.last_bound_at.clone()
+    }
+    wt.head = rev(abs_dir, "HEAD").unwrap_or("")
+    wt.branch = branch_name(abs_dir)
+    if wt.base.is_empty() {
+        let root_head = rev(root, "HEAD").unwrap_or("HEAD")
+        wt.base = (git(abs_dir, ["merge-base", "HEAD", root_head]).unwrap_or("")).trim()
+    }
+    if include_dirty {
+        let dirty = status(abs_dir)?
+        for line in dirty.lines() { if !line.is_empty() { wt.dirty += 1 } }
+    }
+    .Ok(move wt)
+}
+
+pub fn touch(wt: Checkout) -> Result<bool,str> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let item = wt.clone()
+    item.last_bound_at = now()
+    write_metadata(bucket(wt.repo_root)?, item)
+}
+
+pub fn list(dir: str, include_dirty: bool = true) -> Result<Vec<Checkout>,str> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let root = main_root(dir)?
+    let path = bucket(root)?
+    let out = git(root, ["worktree", "list", "--porcelain", "-z"])?
+    let entries: Vec<Checkout> = []
+    let checkout = ""
+    let prunable = false
+    for field in out.split("\0") {
+        if field.starts_with("worktree ") { checkout = field[9..].clone(); prunable = false }
+        if field == "prunable" || field.starts_with("prunable ") { prunable = true }
+        if field.is_empty() && !checkout.is_empty() {
+            if !prunable && checkout.starts_with("$path/") {
+                if get(checkout, include_dirty) is .Ok(item) { entries.push(item.clone()) }
+            }
+            checkout = ""
+        }
+    }
+    entries.sort_by { a,b =>
+        if a.last_bound_at > b.last_bound_at { .Less }
+        else if a.last_bound_at < b.last_bound_at { .Greater }
+        else if a.created_at > b.created_at { .Less }
+        else if a.created_at < b.created_at { .Greater }
+        else { .Equal }
+    }
+    .Ok(move entries)
+}
+
+pub fn resolve(start: str, input: str) -> Result<str,str> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let target = input.trim()
+    if target.is_empty() { return .Err("worktree target is required") }
+    if target.starts_with("/") { return .Ok(target) }
+    for item in list(start)? { if item.name == target { return .Ok(item.dir.clone()) } }
+    if target.contains("/") || target.starts_with(".") { return .Ok(target) }
+    .Err("unknown managed worktree ${std.json.encode(target)}")
+}
+
+priv struct Migration {
+    oid: str = "",
+    reference: str = "",
+}
+
+priv fn restore(root: str, migration: Migration) -> Result<bool,str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if migration.oid.is_empty() { return .Ok(true) }
+    match git(root, ["stash", "apply", "--index", migration.oid.clone()]) {
+        .Ok(_) => {
+            if !migration.reference.is_empty() { let _ = git(root, ["update-ref", "-d", migration.reference.clone(), migration.oid.clone()]) }
+            .Ok(true)
+        },
+        .Err(e) => .Err("worktree: restore changes to root failed: $e\nRecover with git stash apply --index ${migration.oid}"),
+    }
+}
+
+priv fn migrate(root: str) -> Result<Migration,str> needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs } {
+    if status(root)?.trim().is_empty() { return .Ok(Migration {}) }
+    let tag = std.time.wall_ns()
+    let label = "term-llm worktree migration $tag"
+    // Do not time out the stash at the point where Git may already have
+    // cleaned root. Capture its recovery object before any later rollback.
+    if git(root, ["stash", "push", "--include-untracked", "--message", label.clone()], [], 0) is .Err(e) {
+        return .Err("worktree: stash root changes: $e\nCheck git stash list for '$label' before retrying.")
+    }
+    let stashes = git(root, ["stash", "list", "--format=%H %gd %s"])?
+    for row in stashes.lines() {
+        if !row.ends_with(": $label") { continue }
+        let cols = row.split(" ")
+        if cols.len() < 2 || cols[0].len() < 12 { continue }
+        let oid = cols[0].clone()
+        let selector = cols[1].clone()
+        let reference = "refs/term-llm/worktree-migrations/${oid[..12]}-$tag"
+        let saved = Migration { oid: oid.clone(), reference: reference.clone() }
+        if git(root, ["update-ref", reference.clone(), oid.clone()]) is .Err(e) {
+            let _ = restore(root, Migration { oid: oid.clone() })?
+            return .Err("worktree: preserve migration stash $oid: $e")
+        }
+        if (rev(root, selector).unwrap_or("")) != oid {
+            let _ = restore(root, saved)?
+            return .Err("worktree: stash stack changed while capturing root changes; migration aborted safely")
+        }
+        match git(root, ["stash", "drop", selector]) {
+            .Ok(dropped) => {
+                if !dropped.trim().ends_with("($oid)") {
+                    // A concurrent Git client may have shifted the stash selector after our check.
+                    let raw = dropped.trim()
+                    let offset = raw.find(" (") ?? raw.len()
+                    if raw.ends_with(")") && offset + 2 < raw.len() - 1 {
+                        let unrelated = raw[offset + 2..raw.len() - 1].clone()
+                        if git(root, ["stash", "store", "--message", "restored after concurrent term-llm worktree migration", unrelated.clone()]).is_err() {
+                            return .Err("worktree: recover the unrelated stash immediately with git stash store $unrelated; your worktree changes are retained in $reference")
+                        }
+                    }
+                    let _ = restore(root, saved)?
+                    return .Err("worktree: stash stack changed concurrently; migration aborted safely")
+                }
+            },
+            .Err(e) => { let _ = restore(root, saved)?; return .Err("worktree: detach migration from stash stack: $e") },
+        }
+        match status(root) {
+            .Ok(remaining) => {
+                if !remaining.trim().is_empty() {
+                    let _ = restore(root, saved)?
+                    return .Err("worktree: root contains changes Git cannot move automatically (for example, dirty submodules):\n${remaining.trim()}")
+                }
+            },
+            .Err(e) => { let _ = restore(root, saved)?; return .Err("worktree: verify clean root: $e") },
+        }
+        return .Ok(move saved)
+    }
+    .Err("worktree: find migration stash after Git cleaned the root (recover it from git stash list)")
+}
+
+pub fn create(start: str, opts: CreateOptions) -> Result<Checkout,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let root = main_root(start)?
+    let path = bucket(root)?
+    std.sys.Fs.make_dir_all(std.path.join(path, ".meta")) catch { std.sys.IoError { .. } => return .Err("worktree: create metadata dir") }
+    let ref = opts.base.trim()
+    let ref = if ref.is_empty() { "HEAD" } else { ref.clone() }
+    let base = match rev(root, ref) {
+        .Ok(sha) => sha.clone(),
+        .Err(e) => return .Err("worktree: resolve base ${std.json.encode(ref)}: $e"),
+    }
+    let name = slug(opts.name)
+    if name.is_empty() {
+        let adjectives = ["bright", "calm", "clever", "quiet", "swift", "tidy"]
+        let nouns = ["branch", "patch", "tree", "delta", "leaf", "forge"]
+        let seed = std.time.wall_ns().to_u64()
+        name = "${adjectives[seed % 6]}-${nouns[(seed / 6) % 6]}"
+    }
+    let dir = std.path.join(path, name)
+    if std.sys.Fs.exists(dir) ?? false {
+        if !opts.name.is_empty() { return .Err("worktree already exists") }
+        let stem = name.clone()
+        for n in 2..1000 {
+            name = "$stem-$n"
+            dir = std.path.join(path, name)
+            if !(std.sys.Fs.exists(dir) ?? false) { break }
+        }
+        if std.sys.Fs.exists(dir) ?? false { return .Err("worktree already exists") }
+    }
+    let branch = opts.branch.trim()
+    let migration = if opts.move_changes { migrate(root)? } else { Migration {} }
+    let args: Vec<str> = if branch.is_empty() { ["worktree", "add", "--detach", dir.clone(), base.clone()] }
+        else { ["worktree", "add", "-b", branch.clone(), dir.clone(), base.clone()] }
+    if git(root, args) is .Err(e) {
+        let _ = restore(root, migration)?
+        return .Err("worktree: git worktree add: $e")
+    }
+    let wt = Checkout { name: name.clone(), repo_root: root.clone(), dir: dir.clone(), base: base.clone(), branch: branch.clone(), created_at: now() }
+    match complete_create(path, wt, migration) {
+        .Ok(item) => .Ok(item.clone()),
+        .Err(e) => {
+            // Restore the source first; a failed rollback must retain both copies.
+            let _ = restore(root, migration)?
+            if git(root, ["worktree", "remove", "--force", "--", dir.clone()]) is .Err(rm) {
+                return .Err("$e\nworktree: remove failed worktree $dir (retained for recovery): $rm")
+            }
+            let _ = git(root, ["worktree", "prune"])
+            let _ = std.sys.Fs.remove(metadata_path(path, name)) catch { _ => () }
+            .Err(e.clone())
+        },
+    }
+}
+
+priv fn complete_create(bucket_path: str, wt: Checkout, migration: Migration) -> Result<Checkout,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    if !migration.reference.is_empty() {
+        if git(wt.dir, ["stash", "apply", "--index", migration.reference.clone()]) is .Err(e) {
+            return .Err("worktree: apply current changes: $e")
+        }
+    }
+    let _ = write_metadata(bucket_path, wt)?
+    if std.sys.Env.var_non_empty("TERM_LLM_WORKTREE_SETUP") is .Some(raw) {
+        let script = raw.trim()
+        if !script.is_empty() {
+            let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+            let out = run(shell, wt.dir, ["-c", script], 1048576, 600000000000)?
+            if !output_ok(out) { return .Err("worktree: setup script failed: ${diagnostic(out)}") }
+        }
+    }
+    let created = get(wt.dir)?
+    if !migration.reference.is_empty() { let _ = git(wt.repo_root, ["update-ref", "-d", migration.reference.clone(), migration.oid.clone()]) }
+    .Ok(move created)
+}
+
+pub fn remove(wt: Checkout, force: bool) -> Result<bool,str> needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let fresh = get(wt.dir)?
+    if fresh.dirty > 0 && !force { return .Err(DIRTY) }
+    let args: Vec<str> = if force { ["worktree", "remove", "--force", "--", fresh.dir.clone()] }
+        else { ["worktree", "remove", "--", fresh.dir.clone()] }
+    if git(fresh.repo_root, args) is .Err(e) { return .Err("worktree: remove: $e") }
+    let _ = git(fresh.repo_root, ["worktree", "prune"])
+    if bucket(fresh.repo_root) is .Ok(path) { let _ = std.sys.Fs.remove(metadata_path(path, fresh.name)) catch { _ => () } }
+    .Ok(true)
+}
+
+pub fn diff(wt: Checkout) -> Result<str,str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let base = if wt.base.is_empty() { "HEAD" } else { wt.base.clone() }
+    let tracked = run("git", wt.dir, ["diff", "--no-ext-diff", "--binary", base, "--"], DIFF_LIMIT, GIT_TIMEOUT)?
+    let text = std.text.from_utf8_lossy(tracked.stdout.view_of())
+    if tracked.truncated { return .Ok("$text\n[Diff truncated: output exceeded 2 MiB]\n") }
+    if !output_ok(tracked) { return .Err("worktree: diff tracked files: ${diagnostic(tracked)}") }
+    match untracked_diff(wt.dir, DIFF_LIMIT - tracked.stdout.len()) {
+        .Ok(extra) => text.push(extra),
+        .Err(_) => text.push("\n[Diff truncated: some untracked files could not be included]\n"),
+    }
+    .Ok(move text)
+}
+
+priv fn untracked_diff(dir: str, limit: u64) -> Result<str,str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let paths = git(dir, ["ls-files", "--others", "--exclude-standard", "-z"])?
+    if paths.is_empty() { return .Ok("") }
+    let temp = std.r#test.TempDir.with_prefix("term-llm-diff-index-") catch { _ => return .Err("create temporary index") }
+    let index = "${temp.path()}/index"
+    defer { std.r#test.TempDir.close(move temp) catch { _ => () } }
+    let env = [("GIT_INDEX_FILE", index), ("GIT_LITERAL_PATHSPECS", "1")]
+    let _ = git(dir, ["read-tree", "--empty"], env)?
+    let args: Vec<str> = ["add", "-N", "--"]
+    let count: u64 = 0
+    let more = false
+    for path in paths.split("\0") {
+        if path.is_empty() { continue }
+        if count == 100 { more = true; break }
+        args.push(path.clone())
+        count += 1
+    }
+    let _ = git(dir, args, env)?
+    if limit == 0 { return .Ok("\n[Diff truncated: output exceeded 2 MiB]\n") }
+    let out = run("git", dir, ["diff", "--no-ext-diff", "--binary", "--"], limit, GIT_TIMEOUT, env)?
+    let text = std.text.from_utf8_lossy(out.stdout.view_of())
+    if out.truncated { text.push("\n[Diff truncated: output exceeded 2 MiB]\n") }
+    else if !output_ok(out) { return .Err(diagnostic(out)) }
+    if more { text.push("\n[Diff truncated: more than 100 untracked files]\n") }
+    .Ok(move text)
+}

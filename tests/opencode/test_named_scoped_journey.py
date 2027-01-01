@@ -19,7 +19,7 @@ from opencode_fixture import answer, call, resp
 
 FAMILY = 'opencode-go'
 DISCOVERY = '/_proxy/client/v2/providers'
-ARGS = {'path': 'observation-b8l.txt', 'start_line': 2, 'end_line': 2}
+ARGS = {'path': 'observation-scoped.txt', 'start_line': 2, 'end_line': 2}
 
 
 @dataclass(frozen=True)
@@ -174,7 +174,7 @@ class Journey(Fixture):
         # provider:selector. Both use exactly the same config and private home.
         selector = [] if route is self.chat else ['-p', f'{route.key}:{route.selector}']
         result = subprocess.run(
-            [str(self.binary), 'ask', '--text', '--no-session', '--no-search', '--skills', 'none',
+            [str(self.binary), 'ask', '--porcelain', '--no-session', '--no-search', '--skills', 'none',
              '--approval', 'prompt', '--tools', tools, *selector, prompt],
             env=dict(self.env, OPENCODE_CATALOG_BASE_URL=mirror), cwd=self.workspace,
             stdin=subprocess.DEVNULL, text=True, encoding='utf-8', capture_output=True, timeout=12,
@@ -216,7 +216,7 @@ def main(source):
         first, follow = [body for _, body in fx.bodies]
         for body in (first, follow):
             assert user_text(body, 'messages') == read_prompt
-            assert 'input' not in body and tool_names(body) == {'read_file'}
+            assert 'input' not in body and tool_names(body) == {'read_file', 'manage_workspace'}
         assert fx.witness not in json.dumps(first, ensure_ascii=False), 'file sent before tool use'
         assert follow['messages'][:-2] == first['messages'], 'lost original messages on tool follow-up'
         assert receipt(follow['messages'], fx.call_id, 'read_file', ARGS).rstrip('\n') == f'2: {fx.witness}'

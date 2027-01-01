@@ -20,6 +20,22 @@ needs { render.markdown.Parser, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.o
     s.caret = ""
     let frame = if in_saved_panel(s) {
         saved_screen(mut s, cols, rows)
+    } else if s.panel == "mcp-picker" {
+        mcp_picker_screen(mut s, cols, rows)
+    } else if s.panel == "model-picker" {
+        model_picker_screen(mut s, cols, rows)
+    } else if s.panel == "information" {
+        information_screen(mut s, cols, rows)
+    } else if s.panel == "file-approval" {
+        file_approval_screen(mut s, cols, rows)
+    } else if s.panel == "worktree" {
+        worktree_screen(mut s, cols, rows)
+    } else if s.panel == "share" {
+        share_screen(mut s, cols, rows)
+    } else if s.panel == "commit" {
+        commit_screen(mut s, cols, rows)
+    } else if s.panel == "handover" {
+        handover_screen(mut s, cols, rows)
     } else if s.panel.is_empty() {
         screen(mut s, cols, rows, std.sys.Clock.now())
     } else {
@@ -36,45 +52,6 @@ needs { render.markdown.Parser, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.o
     .Ok(true)
 }
 
-priv fn chat_copy(mut s: app.chat.State) needs { std.sys.Stdio } {
-    let i = s.history.len()
-    while i > 0 {
-        i -= 1
-        if s.history[i].role != "assistant" || s.history[i].failed { continue }
-        let data = std.bytes.of_str(s.history[i].text)
-        if data.len() > 65536 { s.notice = "Reply too large for terminal clipboard. Use /export PATH."; return }
-        let osc = "\x1b]52;c;"
-        std.enc.push_base64(mut osc, data, data.len(), .Standard)
-        osc.push("\x07")
-        s.notice = if ui.write(osc).is_ok() { "Sent to terminal clipboard (OSC 52)" } else { "Clipboard failed" }
-        return
-    }
-    s.notice = "No assistant reply to copy"
-}
-
-priv fn extra(mut s: app.chat.State, line: str) needs { std.sys.Fs, std.sys.Stdio } {
-    if line == "/copy" { chat_copy(mut s); return }
-    if line.starts_with("/file ") {
-        match attach(line[6..].trim()) {
-            .Ok(prefix) => {
-                if prefix.len() + s.attached.len() > 524288 { s.notice = "Attachments exceed 512 KiB"; return }
-                s.attached.push(prefix)
-                s.notice = "Attached for next turn • /file clear removes attachments"
-            },
-            .Err(msg) => s.notice = msg.clone(),
-        }
-        return
-    }
-    if line.starts_with("/export ") {
-        s.notice = match app.chat.export(s.history, line[8..].trim()) {
-            .Ok(_) => "Exported conversation",
-            .Err(msg) => msg.clone(),
-        }
-        return
-    }
-    s.notice = "Unknown command • /help"
-}
-
 priv fn save_exchange(mut s: app.chat.State, line: str) -> Result<bool,str>
 needs { session.Native, std.sys.Env } {
     let path = session.session_path(s.session_db)?
@@ -83,8 +60,9 @@ needs { session.Native, std.sys.Env } {
     // cross-provider switch updates it, atomically with a completed exchange.
     let saved = session.save(path, s.session_id, "chat", s.provider, s.history[last].model,
         line, s.history[last].text, s.session_tools.view_of(), s.session_provider_changed,
-        0, 0, false, s.session_agent)?
+        0, 0, false, s.session_agent, s.developer_context.start)?
     s.session_id = saved.id.clone()
+    if !s.runtime_cwd.is_empty() { let _ = session.set_worktree_directory(path, s.session_id, s.runtime_cwd, s.runtime_worktree)? }
     s.session_provider_changed = false
     s.history[last - 1].saved_user = session.safe_text(line, session.STORE_VISIBLE_LIMIT)
     .Ok(true)
@@ -94,11 +72,36 @@ needs { session.Native, std.sys.Env } {
 // tool pairs can still be replayed as evidence, never executed again locally.
 priv fn submit(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, line: str,
                     activation: str = "", initial_turn: bool = false,
-                    event: Option<tools.agentrun.BackgroundEvent> = .None) -> Result<bool,str>
-needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+                    event: Option<tools.agentrun.BackgroundEvent> = .None,
+                    lifecycle: Option<app.serve.childlifecycle.LifecycleNotice> = .None,
+                    draft_pos: u64 = std.u64.MAX) -> Result<bool,str>
+needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    let waking = event.is_some() || lifecycle.is_some()
+    let accepted = false
+    let fenced = false
+    defer {
+        if !waking && !accepted && !line.trim().is_empty() {
+            if !fenced && s.edit.text.is_empty() && line.len() <= EDIT_BYTES {
+                edit_replace(mut s.edit, 0, 0, line)
+                s.edit.pos = line.floor_char_boundary(std.num.min(line.len(), draft_pos))
+                s.edit.pasted = true
+            } else if s.edit.text != line {
+                app.chat.add_unsent(mut s, [line.clone()])
+                if !fenced { let _ = save_parked_steering(mut s) }
+                s.notice.push(" Guidance kept in /unsent.")
+            }
+        }
+    }
+    let mention_context = if waking { "" } else {
+        match agent_mention_context(s, cfg, line) {
+            .Ok(context) => move context,
+            .Err(message) => { s.notice = message.clone(); return .Ok(true) },
+        }
+    }
     // A failed revocation must not turn into an unfenced transcript append
     // that strands the current owner's companion.
     if !s.continuity_state.enabled && !s.continuity_state.nonce.is_empty() {
+        fenced = true
         s.notice = "warning: Continuity removal unconfirmed; request not sent. Retry /continuity off or /new."
         return .Ok(true)
     }
@@ -106,31 +109,67 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
     // capability grant or modifying the cursor of the saved original.
     if s.continuity_state.cursor >= 0 {
         if session.continuity.branch_diverge(mut s) is .Err(message) {
+            fenced = true
             s.notice = message.clone()
             return .Ok(true)
         }
     }
     if s.continuity_state.enabled && session.continuity.journal_prepare_turn(mut s).is_err() {
+        fenced = true
         s.notice = "warning: Continuity stale or unavailable; request not sent. Restart or /continuity off."
         return .Ok(true)
     }
     let exclude = !s.attached.is_empty() || !activation.is_empty()
     s.session_tools.clear()
     s.background_replay = ""
-    let waking = event.is_some()
-    let prompt = if waking { "" } else { "${s.attached}$line" }
-    let request = app.chat.chat_request(s, prompt, event)
+    let swarm_instruction = ""
+    if !waking && app.chat.swarm_command(line) {
+        match app.chat.swarm_command_instruction(s, codemode.chat_swarm_limit(s)) {
+            .Ok(value) => swarm_instruction = move value,
+            .Err(error) => { s.notice = error.clone(); return .Ok(true) },
+        }
+    }
+    if s.native_children {
+        if s.session_id.is_empty() && !s.child_context.store_path.is_empty() {
+            match session.continuity_reserve(s.child_context.store_path,s.provider,s.model,s.session_agent,true) {
+                .Ok(ref) => s.session_id = ref.id.clone(),
+                .Err(error) => { s.notice = "Cannot reserve child lifecycle session: $error"; return .Ok(true) },
+            }
+        }
+        if s.session_id.is_empty() && s.child_scope_id.is_empty() {
+            let bits = std.sys.Random.bytes(16) catch { _ => return .Err("cannot allocate child session identity") }
+            s.child_scope_id = std.enc.hex_str(bits.view_of())
+        }
+        let parent_session = if s.session_id.is_empty() { s.child_scope_id.clone() } else { s.session_id.clone() }
+        if !s.child_context.request.parent_session.is_empty() && s.child_context.request.parent_session != parent_session {
+            codemode.chat_lifecycle_stop(mut s, true)
+        }
+        s.child_context.request.parent_session = move parent_session
+        s.child_context.request.parent_provider = s.provider.clone()
+        s.child_context.request.parent_model = s.model.clone()
+        s.child_context.request.approval_mode = app.serve.childlifecycle.approval_mode(s.guard)
+        s.child_context.request.approval_user = if waking { "" } else { line.clone() }
+    }
+    let prompt = if lifecycle is .Some(notice) { notice.text.clone() } else if waking { "" } else { attachment_prompt(line, s.attached) }
+    if !waking && !prompt.is_empty() && s.time_grounding && s.history.is_empty() && s.developer_context.start.is_empty() {
+        s.developer_context.start = agents.profile.conversation_start()
+    }
+    let request = app.chat.chat_request(s, "$prompt$mention_context", event)
     // Keep the terminal record even if a too-large receipt prevents a wake.
     if event is .Some(completion) { tools.agentrun.background_idle_record(mut s, completion) }
     let body = match request {
         .Ok(v) => v,
         .Err(msg) => { s.notice = msg.clone(); return .Ok(true) },
     }
+    accepted = true
     if !waking {
-        s.attached = ""
+        clear_attachments(mut s)
         s.history.push(app.chat.Msg { role: "user", author: s.user.clone(), authored:line.clone(), text: prompt })
+    } else if lifecycle.is_some() {
+        s.history.push(app.chat.Msg { role: "lifecycle", text: prompt })
     }
     s.partial = ""
+    reasoning_turn_begin(mut s)
     s.stream_tokens = 0
     s.busy = true
     s.start = std.sys.Clock.now()
@@ -143,7 +182,7 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
     let _ = draw(mut s)?
     let base = s.base.clone()
     let previous_events = s.continuity_state.events.clone()
-    let result = codemode.turn(watcher, mut s, cfg, base, body, activation)
+    let result = codemode.turn(watcher, mut s, cfg, base, body, activation, swarm_instruction, lifecycle)
     s.busy = false
     let elapsed = std.sys.Clock.now() - s.start
     let answer = app.chat.Msg { role: "assistant", trace: s.code_trace.clone(), source: s.background_replay.clone(),
@@ -152,9 +191,10 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
     match result {
         .Ok(stream) => {
             answer.text = if !stream.turn.content.is_empty() { stream.turn.content.clone() } else { stream.turn.refusal.clone() }
-            answer.reasoning = stream.turn.reasoning.clone()
+            collect_turn_information(mut s, mut answer, stream)
             answer.input = stream.input_tokens
             answer.output = stream.output_tokens
+            answer.context_tokens = stream.context_tokens
             if !stream.turn.tool_calls.is_empty() || answer.text.trim().is_empty() {
                 answer.failed = true
                 answer.text = if !stream.turn.tool_calls.is_empty() { "Tools are disabled" } else { "Provider returned no visible answer" }
@@ -162,9 +202,12 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
         },
         .Err(msg) => {
             if msg == "exit" { return .Ok(false) }
+            if msg == "cancelled" { return .Err(msg.clone()) }
             tool_rows_abort(mut s, msg == "interrupted")
             answer.failed = true
             let reason = if msg == "interrupted" {
+                let explicit_stop = s.busy_stop
+                if explicit_stop { finish_chat_stop(mut s) } else { codemode.stop_chat_code(mut s) }
                 s.quit_at = 0
                 s.session_tools.clear()
                 // Idle submissions already enter recall. A startup prompt has
@@ -175,7 +218,7 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
                     let _ = chat_edit(mut s.edit, key)
                     remember(mut s.edit)
                 }
-                "Cancelled"
+                if explicit_stop { s.notice.clone() } else { "Cancelled" }
             } else { app.ask.status_single_line(msg) }
             answer.text = if s.partial.is_empty() { reason.clone() } else { "${s.partial}\n\n$reason" }
             s.notice = reason
@@ -185,6 +228,12 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
     if answer.failed {
         let last = s.history.len()-1
         s.history[last].failed = true
+        if s.session_db.is_empty() { app.chat.unqueue(mut s) }
+        else if !s.queued.is_empty() {
+            app.chat.park_queue(mut s)
+            let _ = save_parked_steering(mut s)
+            s.notice.push(" Use /unsent to recover queued guidance.")
+        }
     }
     let save = !waking && !answer.failed && !s.session_db.is_empty() && !app.ask.input_is_blank(app.ask.ask_clean(answer.text))
     // Transfer the display ledger once. A later provider error never changes
@@ -209,17 +258,24 @@ needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, sessi
 }
 
 pub fn chat_loop(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, path: str, initial: str) -> Result<bool,str>
-needs { config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Net,std.sys.Tty,std.sys.Signals, std.os.Libc } {
+needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Tty,std.sys.Signals, std.sys.Process, std.sys.FsSys, mcp.CatalogNative, std.os.Libc } {
     defer {
         agents.profile.off(mut s)
         // No editor ticks remain to reap cancelled bridged teams on exit.
-        if s.code_bridge_serial != 0 { let _ = swarm.native("b3_team_drain") }
+        if s.code_bridge_serial != 0 { let _ = swarm.native("background_team_drain") }
     }
     let fresh = initial.trim().is_empty()
     if !fresh && !submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
-    let draft_pasted = false
+    let live_cfg = cfg.clone()
     let notice_at: u64 = 0
+    let next_lifecycle_probe: u64 = 0
     loop {
+        if s.reloaded_config is .Some(next) {
+            live_cfg = next.clone()
+            s.reloaded_config = .None
+        }
+        flush_model_switch(mut s, live_cfg, path)
+        flush_approval_key(watcher, mut s)
         // Only transient messages time out. Never dismiss a decision or
         // a storage warning, and never let an old timer clear a new notice.
         let transient = !s.notice.is_empty() && s.panel.is_empty() && s.approval.is_empty() &&
@@ -230,22 +286,47 @@ needs { config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.
             let duration: u64 = if s.quit_at != 0 { 2000000000 } else { 3000000000 }
             if now - notice_at >= duration { s.notice = ""; s.quit_at = 0; notice_at = 0 }
         } else { notice_at = 0 }
+        let deferred: Option<str> = if s.panel.is_empty() { s.live_commands.try_remove(0) } else { .None }
+        let next_queued = deferred.is_none() && s.panel.is_empty() && app.chat.dequeue(mut s)
+        let auto_line = next_queued || deferred.is_some()
         let _ = draw(mut s)?
         // A SIGWINCH between paint and wait must not make a stale frame
         // the new baseline. Compare against the dimensions actually painted.
         let painted = ui.ui_size()
-        if painted.rows.to_u64() != s.rows || painted.cols.to_u64() != s.cols { continue }
+        if !auto_line && (painted.rows.to_u64() != s.rows || painted.cols.to_u64() != s.cols) { continue }
         // While jobs are live, let the existing blocking terminal wait return
         // on its bounded tick. Prefer queued input, especially Enter/quit and
         // split bracketed pastes, over starting a new provider transfer.
         // Cancellation suppresses notices immediately; keep reaping the team
         // even after a saved session switch has dropped its launch grant.
         codemode.bridge_expire_job(mut s)
+        codemode.chat_expire_swarms(mut s)
+        if s.panel.is_empty() { let _ = app.serve.childlifecycle.chat_terminal_approval(watcher,mut s)? }
+        let active_children = codemode.chat_children_active(s)
         let retiring = (s.swarm_cap > 0 || s.code_bridge_serial != 0) && tools.agentrun.background_team_busy()
         let pending = s.background_enabled && tools.agentrun.background_event_pending()
-        let ready = ui.await_input(watcher, painted, notice_at != 0 || pending || retiring) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
-        if ready.is_none() { return .Ok(true) }
+        let ready: Option<bool> = if auto_line { .Some(true) } else {
+            ui.await_input(watcher, painted, notice_at != 0 || pending || retiring || active_children) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
+        }
+        // await_input returns None only after consuming a process signal.
+        if ready.is_none() { return .Err("cancelled") }
         if ready is .Some(false) {
+            let before_probe = std.sys.Clock.now()
+            if active_children && before_probe >= next_lifecycle_probe && tools.agentrun.background_idle_safe(s) {
+                next_lifecycle_probe = before_probe + 750000000
+                match codemode.chat_lifecycle_notice(watcher,mut s) {
+                    .Ok(notice) => {
+                        if !notice.text.is_empty() {
+                            if !submit(watcher,mut s,live_cfg,"","",false,.None,.Some(move notice))? { return .Ok(true) }
+                            continue
+                        }
+                    },
+                    .Err(error) => {
+                        if error == "interrupted" { return .Err("cancelled") }
+                        s.notice = "warning: child lifecycle state unavailable"
+                    },
+                }
+            }
             if pending || retiring { tools.agentrun.background_tick() }
             if pending {
                 if tools.agentrun.background_idle_safe(s) {
@@ -259,7 +340,7 @@ needs { config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.
                                 continue
                             }
                             if event.mode == "continue" {
-                                if !submit(watcher, mut s, cfg, "", "", false, .Some(move event))? { return .Ok(true) }
+                                if !submit(watcher, mut s, live_cfg, "", "", false, .Some(move event))? { return .Ok(true) }
                             } else { tools.agentrun.background_idle_record(mut s, event) }
                         },
                         .Ok(.None) => {},
@@ -271,187 +352,191 @@ needs { config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.
         }
         // A pending opener or frame belongs to the composer until resolved.
         // Pending batches return to the draw/wait loop for resize and signals.
-        let key = if s.panel.is_empty() || s.paste.opener != 0 || s.paste.active { editor_key(mut s.paste)? } else { chat_key()? }
-        if key == "<eof>" { return .Ok(true) }
+        let physical = if auto_line { "<enter>" } else { editor_key(mut s.paste)? }
+        if physical == "<eof>" { return .Ok(true) }
+        if physical == "<ignore>" { continue }
+        if physical != "<ctrl-c>" { reset_exit_key(mut s) }
+        let key = if physical == "<ctrl-v>" && s.panel.is_empty() { clipboard_paste_key() } else { move physical }
         if key == "<ignore>" { continue }
-        if key == "<paste-too-large>" || (s.panel.is_empty() && key.starts_with("<paste>")) {
-            if s.panel.is_empty() {
-                s.notice = app.chat.apply_paste(mut s.edit, key)
-                if key.starts_with("<paste>") && s.notice.is_empty() { draft_pasted = true }
-                s.quit_at = 0
-                notice_at = 0
+        let key_ctx = CommandContext { watcher, cfg: live_cfg.clone(), path: path.clone(), fresh,
+            pasted: key.starts_with("<paste>"), active_children }
+        notice_at = 0
+        // Commit's review owns input before the global shortcuts, as in Go.
+        if s.panel != "commit" {
+            if keyboard_copy(mut s, key) { continue }
+            if key == "<shift-tab>" { approval_key(watcher, mut s); continue }
+            if key == "<ctrl-c>" && !embedded_panel(s) && s.panel != "handover" && s.panel != "worktree" {
+                if s.panel == "file-approval" { let _ = file_approval_key(mut s, key) }
+                if codemode.has_chat_cells(s) || active_children {
+                    codemode.stop_chat_code(mut s)
+                    reset_exit_key(mut s)
+                    s.notice = "Stop requested."
+                } else {
+                    completion_hide(mut s)
+                    if arm_exit(mut s, std.sys.Clock.now()) { return .Ok(true) }
+                }
+                continue
+            }
+            if key == "<ctrl-h>" && !embedded_panel(s) && s.panel != "handover" &&
+               s.panel != "worktree" && s.panel != "file-approval" {
+                completion_hide(mut s)
+                panel_open(mut s, "help")
+                continue
+            }
+        }
+        let modal: Option<Result<CommandResult,str>> = match s.panel {
+            "mcp-picker" => .Some(mcp_picker_key(mut s, key_ctx, key)),
+            "model-picker" => .Some(model_picker_key(mut s, key_ctx, key)),
+            "information" => .Some(information_key(mut s, key_ctx, key)),
+            "handover" => .Some(handover_key(mut s, key_ctx, key)),
+            "worktree" => .Some(worktree_key(mut s, key_ctx, key)),
+            "share" => .Some(share_key(mut s, key_ctx, key)),
+            "commit" => .Some(commit_key(mut s, key_ctx, key)),
+            "file-approval" => {
+                if !file_approval_key(mut s, key) { return .Ok(true) }
+                continue
+            },
+            _ => .None,
+        }
+        if modal is .Some(result) {
+            match command_result(mut s, result) {
+                .Exit => return .Ok(true),
+                .Fresh => fresh = true,
+                .Send(prompt) => {
+                    fresh = false
+                    if !submit(watcher, mut s, live_cfg, prompt)? { return .Ok(true) }
+                },
+                .Activated(authored, activation) => {
+                    fresh = false
+                    if !submit(watcher, mut s, live_cfg, authored, activation)? { return .Ok(true) }
+                },
+                .Handled => {},
             }
             continue
         }
-        notice_at = 0
+        if key == "<paste-too-large>" || (s.panel.is_empty() && key.starts_with("<paste>")) {
+            if s.panel.is_empty() {
+                s.notice = app.chat.apply_paste(mut s.edit, key)
+                completion_hide(mut s)
+                if s.notice.is_empty() && key.starts_with("<paste>") { s.selection = Selection {} }
+            }
+            continue
+        }
         if in_saved_panel(s) {
             let was_advanced = s.background_enabled
             let prior_id = s.session_id.clone()
             saved_key(mut s, key)
+            if prior_id != s.session_id { codemode.chat_lifecycle_stop(mut s, true) }
             if was_advanced && !s.background_enabled { tools.agentrun.background_reset() }
             agents.profile.saved_consent_switch(mut s, prior_id)
             continue
         }
         if !s.panel.is_empty() { panel_key(mut s,key); continue }
-        if key == "<shift-tab>" {
-            if !s.guard.base.is_empty() {
-                s.guard = guardian.State {}
-                s.notice = ""
-            } else if guardian.eligible(s.local_names) {
-                match guardian.prepare("chat","auto",s.local_names,false,s.guard_path,watcher) {
-                    .Ok(next) => { s.guard=move next; s.notice=if s.guard.warning { "Guardian unavailable; using prompt mode" } else { "" } },
-                    .Err(_) => s.notice="Guardian unavailable; using prompt mode",
-                }
-            }
-            continue
-        }
-        if key == "<ctrl-t>" { panel_open(mut s,"mcp"); continue }
         if key == "<ctrl-o>" { panel_open(mut s,"inspect"); continue }
-        if key == "<ctrl-p>" { panel_open(mut s,"palette"); continue }
-        if key == "<ctrl-h>" { panel_open(mut s,"help"); continue }
         if key == "<ctrl-e>" { s.details = !s.details; s.notice = if s.details { "Details on" } else { "Details off" }; continue }
-        if key == "<ctrl-l>" { s.previous = ""; continue }
-        if key == "<tab>" {
-            let commands = tui.inspector.palette_commands("", s.installed_agent_profile.is_some(), session.continuity.ui_shown(s))
-            if tui.inspector.chat_complete(mut s.edit,commands.view_of()) {
-                s.notice = ""
-            } else {
-                let hint = tui.inspector.chat_completion_hint(s.edit,commands.view_of())
-                if !hint.is_empty() { s.notice = move hint }
-            }
+        if !auto_line && inline_key(mut s, key) { continue }
+        let completed = if auto_line { CompletionKey.Ignored } else { completion_key(mut s, key) }
+        if completed is .Consumed { s.notice = ""; continue }
+        if idle_controls(mut s, key_ctx, key) { continue }
+        if key == "<ctrl-p>" { completion_palette(mut s); continue }
+        if key == "<tab>" { continue }
+        if key == "<up>" || key == "<down>" {
+            let pos = s.edit.pos
+            let back = s.edit.back
+            let _ = main_edit(mut s.edit, key, s.cols, s.rows)
+            if s.edit.pos == pos && s.edit.back == back { let _ = chat_scroll_key(mut s, key) }
             continue
         }
-        if key == "<ctrl-up>" || key == "<ctrl-down>" {
-            let width = s.cols
-            let height = s.rows
-            tui.inspector.chat_jump(mut s,width,height,key == "<ctrl-up>")
+        if chat_scroll_key(mut s, key) { continue }
+        if key == "<esc>" && (codemode.has_chat_cells(s) || active_children) {
+            codemode.stop_chat_code(mut s)
+            s.notice = "Cancelled"
             continue
         }
-        let step = if key == "<wheel-up>" || key == "<wheel-down>" { 3 } else { std.num.max(s.rows, 6) - 5 }
-        if key == "<page-up>" || key == "<wheel-up>" { s.scroll = std.num.min(s.max_scroll, s.scroll + step); continue }
-        if key == "<page-down>" || key == "<wheel-down>" { s.scroll = std.num.max(s.scroll,step) - step; continue }
-        if key == "<ctrl-c>" {
-            let now = std.sys.Clock.now()
-            if s.quit_at != 0 && now - s.quit_at <= 2000000000 { return .Ok(true) }
-            s.quit_at = now
-            s.notice = "Press Ctrl+C again to quit"
-            continue
-        }
-        s.quit_at = 0
         s.notice = ""
-        if key == "<ctrl-d>" && s.edit.text.is_empty() { return .Ok(true) }
-        if key == "<ctrl-y>" { chat_copy(mut s); continue }
         if key == "<ctrl-k>" || key == "<ctrl-n>" {
-            agents.profile.off(mut s)
-            fresh = true
-            draft_pasted = false
-            tools.agentrun.background_idle_clear(mut s)
-            codemode.reset(); let _ = tools.local_native("clear","{}")
-            let _ = app.chat.chat_command(mut s, if key == "<ctrl-n>" { "/new" } else { "/clear" })
-            s.attached = ""
-            s.edit = app.chat.Edit {}
+            let line = if key == "<ctrl-n>" { "/new" } else { "/clear" }
+            if resolve_slash(line) is .Resolved(call) {
+                let ctx = CommandContext { watcher, cfg: live_cfg.clone(), path: path.clone(), fresh, pasted: false, active_children }
+                if handle_session(mut s, ctx, call)? is .Fresh { fresh = true }
+            }
             continue
         }
-        if key == "<esc>" { edit_discard(mut s.edit); draft_pasted = false; s.scroll = 0; continue }
-        if key != "<enter>" { let _ = main_edit(mut s.edit,key,s.cols,s.rows); continue }
-        if s.edit.text.trim().is_empty() { continue }
-        let line = s.edit.text.clone()
+        if key == "<esc>" {
+            completion_hide(mut s)
+            if s.selection.active { s.selection = Selection {} }
+            else { edit_discard(mut s.edit) }
+            continue
+        }
+        if key != "<enter>" {
+            let prior = s.edit.text.clone()
+            let _ = main_edit(mut s.edit,key,s.cols,s.rows)
+            if prior != s.edit.text { s.selection = Selection {}; completion_refresh(mut s) }
+            continue
+        }
+        let line = if deferred is .Some(value) { value.clone() }
+            else if completed is .Execute(value, _) { value.clone() }
+            else { s.edit.text.clone() }
         let text = app.ask.flag_trim_space(line)
-        let at = app.chat.command_word(text)
-        let command = std.text.lower(text[..at])
-        let pasted = draft_pasted
-        draft_pasted = false
-        if session.continuity.branch_command(mut s, command, text[at..].trim())? { continue }
-        if command == "/continuity" || command == "/compact" {
-            // Consent and compaction guidance are local controls, not prompts or recall entries.
-            edit_discard(mut s.edit)
-            if !session.continuity.ui_command(watcher, mut s, command, text[at..].trim(), pasted, fresh)? { return .Ok(true) }
+        if text.is_empty() { continue }
+        if !auto_line && keep_bang_draft(mut s, line) { continue }
+        if !auto_line && text.ends_with("\\") && !(completed is .Execute(_, _)) {
+            let draft = "${text[..text.len()-1]}\n"
+            edit_replace(mut s.edit, 0, s.edit.text.len(), draft)
+            completion_refresh(mut s)
             continue
         }
-        if s.continuity_state.enabled && (command == "/model" || command == "/system") && !text[at..].trim().is_empty() {
-            edit_discard(mut s.edit)
-            s.notice = "Use /continuity off before changing the model or system prompt."
-            continue
-        }
-        if command == "/profile" {
-            // A local consent request is not provider text or prompt recall.
-            edit_discard(mut s.edit)
-            let args = text[at..].trim()
-            if std.text.lower(args) == "code" {
-                if !codemode.bridge_profile_command(watcher, mut s, cfg, path, pasted, fresh)? { return .Ok(true) }
-            } else if !agents.profile.command(watcher, mut s, cfg, path, args, pasted, fresh)? { return .Ok(true) }
-            continue
-        }
-        if command == "/save" {
-            // Metadata-only commands must not replace any recalled prompts.
-            app.chat.name_saved(mut s, text[at..])
-            edit_discard(mut s.edit)
-            continue
-        }
-        remember(mut s.edit)
-        let was_advanced = s.background_enabled
-        let prior_id = s.session_id.clone()
-        if saved_command(mut s, line) {
-            if was_advanced && !s.background_enabled { tools.agentrun.background_reset() }
-            agents.profile.saved_consent_switch(mut s, prior_id)
-            continue
-        }
-        s.scroll = 0
-        if line == "/file clear" { s.attached = ""; s.notice = "Attachments cleared"; continue }
-        if line.trim() == "/code" || line.trim().starts_with("/code ") {
-            match codemode.command(watcher,mut s,line.trim()) {
-                .Ok(_) => {},
-                .Err(msg) => {
-                    if msg == "exit" { return .Ok(true) }
-                    return .Err(msg.clone())
-                },
-            }
-            continue
-        }
-        if command == "/clear" || command == "/new" {
-            agents.profile.off(mut s)
-            fresh = true
-            tools.agentrun.background_idle_clear(mut s)
-            codemode.reset(); let _ = tools.local_native("clear","{}")
-        }
-        if panel_command(mut s,line) { continue }
-        let action = app.chat.chat_command(mut s, line)
-        if action == "quit" { return .Ok(true) }
-        if action == "model" {
-            let prior_model = s.model.clone()
-            let prior_provider = s.provider.clone()
-            s.notice = match app.chat.model_apply(mut s, cfg, path, app.chat.model_argument(line)) {
-                .Ok(true) => {
-                    s.session_provider_changed = true
-                    "Switched model to ${s.provider}:${s.model}"
-                },
-                .Ok(false) => "Model: ${s.provider}:${s.model}",
-                .Err(message) => message.clone(),
-            }
-            if s.provider != prior_provider || s.model != prior_model {
-                agents.profile.off(mut s)
-                s.installed_agent_profile = .None
-                s.continuity_state.blocked = true
-            }
-            notice_at = 0
-            continue
-        }
-        if action == "unknown" {
-            let (token, _) = app.chat.skill_token(line)
-            if std.text.lower(token) == "/skills" {
-                match app.chat.skill_command(mut s, line) {
-                    .Ok(.Some((authored, activation))) => {
-                        fresh = false
-                        if !submit(watcher, mut s, cfg, authored, activation)? { return .Ok(true) }
-                    },
-                    .Ok(.None) => {},
-                    .Err(e) => s.notice = e.clone(),
+        let separate = deferred.is_some() || completed is .Execute(_, true)
+        let draft_pos = if s.edit.text == line { s.edit.pos } else { line.len() }
+        let ctx = CommandContext { watcher, cfg: live_cfg.clone(), path: path.clone(), fresh, pasted: s.edit.pasted || auto_line, active_children }
+        completion_hide(mut s)
+        let outcome = match if next_queued { SlashResolution.Prompt } else { resolve_chat_slash(s, line) } {
+            .Prompt => {
+                if separate {
+                    s.notice = unknown_slash(std.text.lower(text[1..app.chat.command_word(text)]))
+                    CommandResult.Handled
+                } else { remember(mut s.edit); CommandResult.Send(line) }
+            },
+            .Rejected(message) => {
+                if !separate { edit_discard(mut s.edit) }
+                command_notice(mut s, message)
+                CommandResult.Handled
+            },
+            .Resolved(call) => {
+                let owns_editor = call.name == "new" || call.name == "clear" || call.name == "resume" || call.name == "tree" || call.name == "undo" || call.name == "redo" || call.name == "worktree"
+                if !separate {
+                    if owns_editor { edit_replace(mut s.edit, 0, s.edit.text.len(), call.input) }
+                    else { edit_discard(mut s.edit) }
+                    let result = dispatch_command(mut s, ctx, call)
+                    // A shell handoff failure can leave chat's terminal mode
+                    // unavailable. Exit via the outer terminal cleanup instead
+                    // of treating it like an ordinary command diagnostic.
+                    if call.name == "shell" && result is .Err(message) { return .Err(message.clone()) }
+                    command_result(mut s, result)
+                } else if deferred.is_none() && !palette_draft_safe(call.name) {
+                    s.notice = "Draft kept · type /${call.name} when ready"
+                    CommandResult.Handled
+                } else {
+                    let draft = s.edit.clone()
+                    let result = dispatch_command(mut s, ctx, call)
+                    s.edit = move draft
+                    if call.name == "shell" && result is .Err(message) { return .Err(message.clone()) }
+                    command_result(mut s, result)
                 }
-            } else { extra(mut s, line) }
-            continue
+            },
         }
-        if action != "send" { continue }
-        fresh = false
-        if !submit(watcher, mut s, cfg, line)? { return .Ok(true) }
+        match outcome {
+            .Handled => {},
+            .Exit => return .Ok(true),
+            .Fresh => fresh = true,
+            .Send(prompt) => {
+                fresh = false
+                if !submit(watcher, mut s, live_cfg, prompt, "", false, .None, .None, draft_pos)? { return .Ok(true) }
+            },
+            .Activated(authored, activation) => {
+                fresh = false
+                if !submit(watcher, mut s, live_cfg, authored, activation)? { return .Ok(true) }
+            },
+        }
     }
 }

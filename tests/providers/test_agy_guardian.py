@@ -9,12 +9,12 @@ from guardian_fixture import ALLOW, DENY
 
 MODEL = 'gemini-4-neon-high'
 PROMPT = 'PROPOSE append x once to count.txt and report success'
-COMMAND = 'printf x >> count.txt; printf A35_%s TOOL_RAN'
-RECEIPT = 'A35_TOOL_RAN'
+COMMAND = 'printf x >> count.txt; printf AGY_%s TOOL_RAN'
+RECEIPT = 'AGY_TOOL_RAN'
 
 
 def install_peer(bindir):
-    # Reuse A32's exact session, selection, permission and MCP roundtrip.
+    # Reuse the SDK peer's exact session, selection, permission and MCP roundtrip.
     # Write only the private fixture, adding observations to both ACP turns.
     source = (Path(__file__).resolve().parents[1] / 'support' / 'acp_sdk_peer.py').read_text(encoding='utf-8')
     edits = {
@@ -29,7 +29,7 @@ def install_peer(bindir):
         ),
     }
     for before, after in edits.items():
-        assert source.count(before) == 1, 'A32 peer contract changed'
+        assert source.count(before) == 1, 'SDK peer contract changed'
         source = source.replace(before, after, 1)
     peer = bindir / 'agy'
     peer.write_text(source, encoding='utf-8')
@@ -46,7 +46,7 @@ def check(binary, case, verdict, receipt):
         g.binary = str(exe)
         install_peer(bindir)
         target = g.root / 'count.txt'
-        g.token = 'a35-synthetic-review-token-1234'
+        g.token = 'synthetic-review-token-1234'
         g.config.write_text(g.config.read_text(encoding='utf-8').replace('fake-test-only', g.token) + f'''
 agents:
   preferences:
@@ -74,7 +74,7 @@ agents:
 
         g.requests = Reviews()
         g.turns = [verdict]
-        result = g.run('ask', '@developer', '--no-session', '--text', '--no-spinner', '--no-search',
+        result = g.run('ask', '@developer', '--no-session', '--porcelain', '--no-spinner', '--no-search',
                        '--tools', 'shell', '--approval', 'auto', PROMPT, timeout=30)
         eventlog = bindir / 'events'
         events = eventlog.read_text(encoding='utf-8').splitlines() if eventlog.exists() else []
@@ -104,8 +104,8 @@ def main():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
     for case, verdict, receipt in (
         ('allow', ALLOW, RECEIPT),
-        ('deny', DENY, 'Guardian: denied'),
-        ('malformed', 'not a verdict', 'Guardian: review failed; action denied'),
+        ('deny', DENY, 'Error [PERMISSION_DENIED]: guardian denied this action:'),
+        ('malformed', 'not a verdict', 'Error [PERMISSION_DENIED]: guardian could not review this action:'),
     ):
         check(Path(sys.argv[1]), case, verdict, receipt)
     print('OK: native ACP terminated before Guardian; allow once, deny and malformed never, receipt replayed')

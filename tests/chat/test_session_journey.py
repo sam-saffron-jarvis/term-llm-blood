@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+from time import monotonic
 
 from chat_session_fixture import OfflineChat
 
@@ -18,13 +19,13 @@ LEFT = b"\x1b[D"
 ESC = b"\x1b"
 TOOL = "read_file"
 SOURCE = "orchard-probe.txt"
-RECEIPT = "N08 orchard read receipt"
+RECEIPT = "Orchard read receipt"
 CANCEL_SOURCE = "harbor-probe.txt"
-CANCEL_RECEIPT = "N08 harbor read receipt"
+CANCEL_RECEIPT = "Harbor read receipt"
 INITIAL_PROMPT = "Read file\nShow café notes"
 INITIAL_REPLY = "Orchard reply recorded"
 CANCEL_PROMPT = INITIAL_PROMPT + " for the harbor"
-PARTIAL = "N08 interrupted reply fragment"
+PARTIAL = "Interrupted reply fragment"
 FRESH = "Start a fresh explanation"
 FRESH_REPLY = "Fresh explanation recorded"
 NAME = "Orchard-Journey"
@@ -40,7 +41,7 @@ def check_dialogue(request, *dialogue):
 
 def check_read(request, followup, filename, receipt):
     names = [entry["function"]["name"] for entry in request.get("tools", [])]
-    assert names == [TOOL], names
+    assert sorted(names) == ["manage_workspace", TOOL], names
     messages = followup["messages"]
     assert messages[:-2] == request["messages"], messages
     assistant, result = messages[-2:]
@@ -64,6 +65,17 @@ def saved(db):
             if version == 2 else []
     return sessions, [(number, seq, user, answer, json.loads(tools))
                       for number, seq, user, answer, tools in turns], names
+
+
+def wait_request(fixture, tty, index):
+    # The completion popup redraws while typing. Drain the PTY while waiting
+    # for HTTP so the writer cannot block before it reaches the provider.
+    deadline = monotonic() + 8
+    while len(fixture.requests) <= index and monotonic() < deadline:
+        tty.read(.05)
+    if len(fixture.requests) <= index:
+        raise AssertionError((f"inference {index} did not arrive", tty.screen()))
+    return fixture.wait_request(index)
 
 
 def no_next_request(fixture, index):
@@ -93,7 +105,7 @@ def journey(binary, root):
         fixture.tool(TOOL, {"path": SOURCE})
         fixture.reply(INITIAL_REPLY)
 
-        with fixture.launch("--tools", TOOL) as tty:
+        with fixture.launch("--no-search", "--tools", TOOL) as tty:
             tty.expect_idle()
             assert not fixture.db.exists(), "clean chat created a session before any turn"
             tty.send(b"/save\r")
@@ -126,12 +138,15 @@ def journey(binary, root):
             tty.send(b"/save " + ("é" * 128 + "X").encode() + b"\r")
             tty.expect("Invalid session name.")
             assert saved(fixture.db) == (sessions, first_turns, [(number, auto)])
-            tty.send(b"/S\t")
-            tty.expect("Matches: /stats, /system, /save, /skills")
+            # Go handlers_completion.go displays matches while typing. Esc
+            # hides the popup without deleting the draft; Tab fills a choice
+            # without executing it.
+            tty.send(b"/S")
+            tty.expect("Save session with a name")
             assert saved(fixture.db) == (sessions, first_turns, [(number, auto)])
             tty.send(ESC)
-            tty.expect("Type a message")
-            tty.send(b"/Sa\t")
+            tty.expect("/S")
+            tty.send(b"\x7f\x7f/Sa\t")
             tty.expect("/save")
             assert "Saved session as" not in tty.screen(), tty.screen()
             tty.send(b" Orchard Journey\r")
@@ -144,7 +159,7 @@ def journey(binary, root):
         fixture.stall(PARTIAL)
         fixture.reply(FRESH_REPLY)
 
-        with fixture.launch("--tools", TOOL) as tty:
+        with fixture.launch("--no-search", "--tools", TOOL) as tty:
             tty.expect_idle()
             tty.send(b"/resume\r")
             tty.expect("Saved sessions")
@@ -169,10 +184,11 @@ def journey(binary, root):
             tty.send(UP)
             tty.expect("Show café notes")
             tty.send(b" for the harbor\r")
-            stalled = fixture.wait_request(2)
+            stalled = wait_request(fixture, tty, 2)
             check_dialogue(stalled, ("user", INITIAL_PROMPT), ("assistant", INITIAL_REPLY),
                            ("user", CANCEL_PROMPT))
-            check_read(stalled, fixture.wait_request(3), CANCEL_SOURCE, CANCEL_RECEIPT)
+            interrupted = fixture.wait_request(3)
+            check_read(stalled, interrupted, CANCEL_SOURCE, CANCEL_RECEIPT)
             tty.expect(PARTIAL)
             tty.send(FRESH.encode())
             tty.expect(FRESH)
@@ -182,15 +198,17 @@ def journey(binary, root):
             inspect_read(tty, CANCEL_SOURCE, CANCEL_RECEIPT)
             tty.expect(FRESH)
             tty.send(b"\r")
-            final = fixture.wait_request(4)
-            check_dialogue(final, ("user", INITIAL_PROMPT), ("assistant", INITIAL_REPLY),
-                           ("user", FRESH))
+            final = wait_request(fixture, tty, 4)
+            # The tool round completed before cancellation. Keep its paired
+            # call/result in context without re-executing it or committing a
+            # successful user-visible turn for the interrupted response.
+            assert final["messages"] == interrupted["messages"] + [
+                {"role": "user", "content": FRESH},
+            ], final
             for request in (stalled, final):
                 wire = json.dumps(request)
                 assert all(mark not in wire for mark in (SOURCE, RECEIPT, NAME, PARTIAL)), wire
-            final_wire = json.dumps(final)
-            assert all(mark not in final_wire for mark in (CANCEL_SOURCE, CANCEL_RECEIPT,
-                                                          "for the harbor", "draftX")), final_wire
+            assert "draftX" not in json.dumps(final), final
             tty.expect(FRESH_REPLY)
             tty.expect_idle()
             assert saved(fixture.db) == (
@@ -223,6 +241,6 @@ def journey(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: test_session_journey.py ./term-llm")
-    with tempfile.TemporaryDirectory(prefix="blood-n08-journey-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-journey-") as tmp:
         journey(Path(sys.argv[1]).resolve(strict=True), Path(tmp).resolve())
     print("OK: multiline edit, inspected reads, named resume, recall, cancel, recovery and safe export")

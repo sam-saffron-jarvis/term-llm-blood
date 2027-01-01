@@ -1,0 +1,139 @@
+namespace tui.chat
+
+// Shell handoff and the outer chat lifetime must toggle exactly the same
+// rendering and input modes. Enable xterm's modifyOtherKeys and push Kitty
+// disambiguation inside the alternate screen so the old flags can be restored.
+pub const CHAT_TERMINAL_ENTER: str = "\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[>4;2m\x1b[>1u\x1b]12;#c0c0c0\x1b\\\x1b[1 q\x1b[H"
+pub const CHAT_TERMINAL_LEAVE: str = "\x1b]112\x1b\\\x1b[0 q\x1b[0m\x1b[<1u\x1b[>4m\x1b[?1006l\x1b[?1002l\x1b[?2004l\x1b[?1049l\x1b[?25h"
+
+// The native shell handoff does not yet have Go's captured-result turn.
+// Keep a deliberately typed shell line local instead of sending it to a model.
+pub fn keep_bang_draft(mut s: app.chat.State, line: str) -> bool {
+    if s.edit.pasted || !line.starts_with("!") { return false }
+    s.notice = "Use /shell to run this command. The ! draft was kept locally."
+    true
+}
+
+priv struct ShellOptions { no_rc: bool = false, command: str = "" }
+
+priv fn shell_options(raw: str) -> Result<ShellOptions, str> {
+    let rest = raw.trim()
+    if rest.is_empty() { return .Ok(ShellOptions {}) }
+    let fields = slash_fields(rest)
+    let flag = fields[0]
+    if flag == "--no-rc" { return .Ok(ShellOptions { no_rc: true, command: rest[flag.len()..].trim().clone() }) }
+    if flag.starts_with("-") {
+        return .Err("unknown /shell option ${std.json.encode(flag)}; usage: /shell [--no-rc] [command ...]")
+    }
+    .Ok(ShellOptions { command: rest.clone() })
+}
+
+priv fn shell_argv(path: str, opts: ShellOptions) -> Result<Vec<str>, str> {
+    let argv: Vec<str> = [path.clone()]
+    if opts.no_rc {
+        let shell = std.text.ascii_lower_str(std.path.file_name(path) ?? path)
+        match shell {
+            "zsh" | "csh" | "tcsh" => argv.push("-f"),
+            "bash" => { argv.push("--noprofile"); argv.push("--norc") },
+            "fish" => argv.push("--no-config"),
+            "nu" | "nushell" => argv.push("--no-config-file"),
+            "sh" | "dash" | "ash" | "ksh" | "mksh" | "pdksh" => {},
+            _ => return .Err("/shell --no-rc is not supported for shell ${std.json.encode(path)}"),
+        }
+    }
+    if !opts.command.is_empty() { argv.push("-c"); argv.push(opts.command.clone()) }
+    .Ok(move argv)
+}
+
+priv fn shell_environment(dir: str, worktree: str, no_rc: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key == "PWD" || key == "TERM_LLM_BASE_DIR" || key == "TERM_LLM_WORKTREE_DIR" { continue }
+        if no_rc && (key == "ENV" || key == "BASH_ENV" || key == "ZDOTDIR") { continue }
+        out.push("$key=$value")
+    }
+    out.push("PWD=$dir")
+    out.push("TERM_LLM_BASE_DIR=$dir")
+    if !worktree.is_empty() { out.push("TERM_LLM_WORKTREE_DIR=$worktree") }
+    out
+}
+
+priv fn shell_run(watcher: std.sys.SignalWatcher, cmd: std.sys.Command) -> Result<str, str>
+needs { std.sys.Signals, std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }) catch { _ => return .Ok("Shell failed: cannot start shell") }
+    loop {
+        // The terminal sends SIGINT to its foreground group, including the
+        // shell. Don't turn that into a chat exit when the shell returns.
+        let signal = std.sys.Signals.try_recv(watcher) catch {
+            _ => { std.sys.IoChild.abort(move child); return .Err("cannot watch shell signals") },
+        }
+        if signal is .Some(sig) && !(sig is .Int) {
+            std.sys.IoChild.abort(move child)
+            return .Err("cancelled")
+        }
+        let result = child.wait_within(50000000) catch {
+            _ => { std.sys.IoChild.abort(move child); return .Ok("Shell failed: could not wait for shell") },
+        }
+        if result.is_some() {
+            let status = std.sys.IoChild.wait(move child) catch { _ => return .Ok("Shell failed: could not reap shell") }
+            return .Ok(match status {
+                .Code { code: 0 } => "Shell exited.",
+                .Code { code } => "Shell exited with status $code.",
+                .Signal { number } => "Shell exited with signal $number.",
+                .Unknown => "Shell exited.",
+            })
+        }
+    }
+    // `loop` exits only by consuming its owned child above.
+}
+
+priv fn shell_handoff(mut s: app.chat.State, watcher: std.sys.SignalWatcher, cmd: std.sys.Command) -> Result<str, str>
+needs { std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.sys.Process, std.os.Libc, mcp.Native } {
+    let .Some(mode) = s.shell_tty else { return .Ok("Shell failed: terminal mode is unavailable") }
+    let input = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move input) }
+    let cleanup = ui.write(CHAT_TERMINAL_LEAVE)
+    // If handed-off state can't be trusted, never run the requested command.
+    if cleanup.is_err() { return .Err("cannot release chat terminal for shell") }
+    std.sys.Tty.restore(input, mode) catch { _ => return .Err("cannot restore cooked terminal input for shell") }
+    s.selection = Selection {}
+    let result = shell_run(watcher, cmd)
+    if mcp.Native.reclaim_terminal() == 0 { return .Err("cannot reclaim chat terminal from shell") }
+    if result.is_err() { return result }
+    let _ = std.sys.Tty.raw_mode(input) catch { _ => return .Err("cannot restore raw terminal input after shell") }
+    // Force a repaint: the child may have used either screen.
+    s.previous = ""
+    s.prior_caret = ""
+    let _ = ui.write(CHAT_TERMINAL_ENTER)?
+    result
+}
+
+priv fn handle_shell(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Process, std.os.Libc, mcp.Native } {
+    if s.busy { s.notice = "Cannot open a shell while a response is streaming."; return .Ok(.Handled) }
+    if ctx.pasted { s.notice = "Type /shell directly; pasted or queued text cannot run a shell."; return .Ok(.Handled) }
+    let opts = match shell_options(call.raw_args) { .Ok(value) => value.clone(), .Err(message) => { s.notice = message.clone(); return .Ok(.Handled) } }
+    let env_path = std.sys.Env.var("SHELL") ?? ""
+    let path = if env_path.trim().is_empty() { "sh" } else { env_path.trim().clone() }
+    let argv = match shell_argv(path, opts) { .Ok(value) => value.clone(), .Err(message) => { s.notice = message.clone(); return .Ok(.Handled) } }
+    let dir = effective_directory(s)
+    let stat = std.sys.Fs.stat(dir) catch { _ => { s.notice = "Shell working directory is not accessible."; return .Ok(.Handled) } }
+    if !(stat.kind is .Dir) { s.notice = "Shell working path is not a directory."; return .Ok(.Handled) }
+    let args: Vec<str> = []
+    for i in 1..argv.len() { args.push(argv[i].clone()) }
+    let cmd = std.sys.Command { program: argv[0].clone(), args: move args, cwd: dir.clone(),
+        env: .Some(shell_environment(dir, s.runtime_worktree, opts.no_rc)), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    s.notice = shell_handoff(mut s, ctx.watcher, cmd)?
+    .Ok(.Handled)
+}
+
+test "chat shell accepts only the leading no-rc switch and preserves raw shell syntax" {
+    let opts = shell_options("--no-rc echo 'a   b' | cat").ok().get()?
+    assert opts.no_rc && opts.command == "echo 'a   b' | cat"
+    let argv = shell_argv("/bin/bash", opts).ok().get()?
+    assert argv == ["/bin/bash", "--noprofile", "--norc", "-c", "echo 'a   b' | cat"]
+    assert shell_options("--bad printf foo").is_err()
+    assert shell_argv("custom-shell", opts).is_err()
+}

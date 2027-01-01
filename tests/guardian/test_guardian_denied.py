@@ -25,8 +25,11 @@ def test_default_auto_denied():
         assert call["function"]["name"] == tool, call
         receipt, = [m for m in messages if m["role"] == "tool"]
         assert receipt["tool_call_id"] == call["id"], receipt
-        denial = receipt["content"].lower()
-        assert "denied" in denial and "interactive approval required" not in denial, receipt
+        assert receipt['content'] == (
+            'Error [PERMISSION_DENIED]: guardian denied this action: Not authorized. '
+            'Do not retry this action or achieve the same outcome through a workaround. '
+            'Choose a materially safer alternative, or ask the user to authorize this exact action explicitly.'
+        ), receipt
 
 
 if __name__ == "__main__":

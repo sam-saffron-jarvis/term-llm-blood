@@ -9,10 +9,10 @@ from opencode_fixture import OC, answer, call
 from test_model_switch_guardian import Chat, VERDICT, START
 
 
-MODEL = 'b8d-foreground-high'
-BASE = 'b8d-foreground'
-OTHER = 'b8d-reviewer'
-ALTERNATE = 'b8d-unpinned'
+MODEL = 'foreground-high'
+BASE = 'foreground'
+OTHER = 'reviewer'
+ALTERNATE = 'unpinned'
 AUTH = 'synthetic-reviewer'
 
 
@@ -94,7 +94,8 @@ def guardian(f, switch_checks=denied_switches):
         assert review['model'] == OTHER and START in json.dumps(review['messages'])
         assert not review.get('tools') and START not in json.dumps(follow_up['messages'])
         receipt, = [m for m in follow_up['messages'] if m['role'] == 'tool']
-        assert receipt['tool_call_id'] == 'fixture-call' and 'Guardian: denied' in receipt['content']
+        assert receipt['tool_call_id'] == 'fixture-call' and receipt['content'].startswith(
+            'Error [PERMISSION_DENIED]: guardian denied this action: ')
         switch_checks(chat, f)
         chat.send('Stay on the other route.')
         chat.expect('Still on other.', idle_model=OTHER)
@@ -113,4 +114,4 @@ if __name__ == '__main__':
         with OC(sys.argv[1]) as fixture:
             configure(fixture)
             check(fixture)
-    print('PASS: B8d agent wire-model ceiling, PTY Guardian denial, live rebind boundaries')
+    print('PASS: agent wire-model ceiling, PTY Guardian denial, live rebind boundaries')

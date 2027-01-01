@@ -15,16 +15,16 @@ from opencode_fixture import OC, answer, rcall, resp
 from test_model_switch_guardian import Chat, START, VERDICT
 
 
-MODEL = 'fixture-b8f-confirmation-44'
-UNLISTED = 'fixture-b8f-other-44'
+MODEL = 'fixture-confirmation-44'
+UNLISTED = 'fixture-other-44'
 PROMPT = 'Check the synthetic delegated confirmation.'
 REPLY = 'The synthetic delegated confirmation completed.'
-DIRECT_KEY = 'synthetic-b8f-direct-key-unused'
-HEADER_VALUE = 'synthetic-b8f-scoped-header'
-PRIVATE_ERROR = 'synthetic-b8f-private-peer-diagnostic'
-REVIEWER_MODEL = 'fixture-b8f-reviewer'
-REVIEWER_KEY = 'synthetic-b8f-reviewer-key'
-CALL_ID = 'call_b8f_confirm'
+DIRECT_KEY = 'synthetic-direct-key-unused'
+HEADER_VALUE = 'synthetic-scoped-header'
+PRIVATE_ERROR = 'synthetic-private-peer-diagnostic'
+REVIEWER_MODEL = 'fixture-reviewer'
+REVIEWER_KEY = 'synthetic-reviewer-key'
+CALL_ID = 'call_confirm'
 SDK_ERROR = 'could not launch the provider SDK adapter'
 DISCOVER = ('GET', '/_proxy/client/v2/providers')
 SCOPED = ('GET', '/fixture/oc/models')
@@ -182,7 +182,7 @@ def trace(f, public, private, *, metadata=False):
 def ask(f, public, label, private, *, metadata=False, turns=(), consumed=0,
         error=None, tools='none', agent=False):
     backup = prepare(f, public, turns)
-    args = [f.binary, 'ask', '--text', '--no-spinner', '--no-session', '--no-search',
+    args = [f.binary, 'ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
             '--approval', 'prompt', '--skills', 'none', '--tools', tools,
             '-p', 'opencode-go:' + MODEL, *(['@developer'] if agent else []), PROMPT]
     result = subprocess.run(args, cwd=f.root, env=f.env, text=True, stdin=subprocess.DEVNULL,
@@ -284,7 +284,7 @@ def interrupt_metadata(f, public):
         assert arrived.wait(timeout=3), 'metadata lookup did not begin'
         proc.send_signal(signal.SIGINT)
         out, err = proc.communicate(timeout=3)
-        assert proc.returncode != 0 and not out and SDK_ERROR not in err and f.token not in err
+        assert proc.returncode == 0 and not out and not err, (proc.returncode, out, err)
         trace(f, public, (DISCOVER, SCOPED), metadata=True)
         assert f.turns == [backup]
     finally:
@@ -330,7 +330,8 @@ def approvals(f, public):
     assert review['model'] == REVIEWER_MODEL and not review.get('tools')
     assert START in json.dumps(review['messages']) and START not in json.dumps(follow['input'])
     receipt, = [i for i in follow['input'] if i.get('type') == 'function_call_output']
-    assert receipt['call_id'] == CALL_ID and 'Guardian: denied' in receipt['output']
+    assert receipt['call_id'] == CALL_ID
+    assert receipt['output'].startswith('Error [PERMISSION_DENIED]: guardian denied this action:'), receipt
 
 
 def check(binary):

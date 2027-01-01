@@ -7,7 +7,7 @@ from opencode_fixture import OC, resp
 
 
 def check(binary, custom_header):
-    key = "synthetic-a14-opencode-direct-key"
+    key = "synthetic-opencode-direct-key"
     reply = "Synthetic direct Responses reply."
     with OC(binary) as f:
         config = (
@@ -50,6 +50,6 @@ def check(binary, custom_header):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    for header in (None, "synthetic-a14-direct-header"):
+    for header in (None, "synthetic-direct-header"):
         check(sys.argv[1], header)
     print("OK: direct OpenCode Go Responses uses env auth and session attribution without a proxy")

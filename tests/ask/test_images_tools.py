@@ -17,9 +17,9 @@ import zlib
 
 
 PATH = "/v1/chat/completions"
-PROMPT = "Describe only the attached A39 synthetic pixel."
-ORIGINAL = b"A39 synthetic canary: original\n"
-REPLACEMENT = "A39 synthetic canary: unauthorized mutation\n"
+PROMPT = "Describe only the attached synthetic pixel."
+ORIGINAL = b"Synthetic canary: original\n"
+REPLACEMENT = "Synthetic canary: unauthorized mutation\n"
 
 
 def tiny_png():
@@ -51,14 +51,14 @@ def proposal(target, encoded, echo):
         assert json.loads(arguments) == args
     call = {
         "index": 0,
-        "id": "call_a39_tool",
+        "id": "call_tool",
         "type": "function",
         "function": {"name": name, "arguments": arguments},
     }
     stream = bytearray()
     for delta, reason in (({"role": "assistant", "tool_calls": [call]}, None),
                           ({}, "tool_calls")):
-        event = {"id": "chatcmpl-a39-tools", "object": "chat.completion.chunk",
+        event = {"id": "chatcmpl-tools", "object": "chat.completion.chunk",
                  "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
         stream.extend(f"data: {json.dumps(event)}\n\n".encode("ascii"))
     return bytes(stream) + b"data: [DONE]\n\n"
@@ -163,7 +163,7 @@ def check(binary, root, echo=None):
     request, = bodies
     assert request.get("stream") is True, "expected a streamed inference request"
     if echo:
-        assert [tool["function"]["name"] for tool in request["tools"]] == [tool_name]
+        assert [tool["function"]["name"] for tool in request["tools"]] == ["manage_workspace", tool_name]
     else:
         assert request.get("tools", []) == [], "tools were advertised with --tools none"
     user, = (message for message in request["messages"] if message["role"] == "user")
@@ -179,7 +179,7 @@ def check(binary, root, echo=None):
     if echo:
         combined = result.stdout + result.stderr
         assert b"provider echoed PNG data in a tool call" in result.stderr
-        assert b"call_a39_tool" not in combined, "tool call was traced"
+        assert b"call_tool" not in combined, "tool call was traced"
         assert encoded not in combined and b"data:image/png" not in combined, "tool trace leaked the image"
     else:
         assert b"tools are disabled: provider requested tool execution" in result.stderr, result.stderr
@@ -189,7 +189,7 @@ def check(binary, root, echo=None):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(__doc__)
-    with TemporaryDirectory(prefix="blood-a39-tools-") as temporary:
+    with TemporaryDirectory(prefix="blood-tools-") as temporary:
         check(Path(sys.argv[1]), Path(temporary) / "disabled")
         for echo in ("literal", "escaped-value", "escaped-key"):
             check(Path(sys.argv[1]), Path(temporary) / echo, echo=echo)

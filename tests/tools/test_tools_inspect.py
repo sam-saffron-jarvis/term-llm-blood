@@ -37,7 +37,7 @@ def tool_map(request):
 
 def check_schema(request):
     functions = tool_map(request)
-    assert set(functions) == {NAME}, functions
+    assert set(functions) == {NAME, "manage_workspace"}, functions
     schema = functions[NAME]["parameters"]
     assert schema.get("type") == "object", schema
     assert schema.get("required") == ["path"], schema
@@ -74,7 +74,7 @@ def check():
         {"calls": [(CALL_ID, NAME, {"path": "tone.wav"})]},
         [FINAL],
     ]
-    with Chat(args=("--tools", NAME), turns=turns, start=.08, gap=.06) as s:
+    with Chat(args=("--no-search", "--tools", NAME), turns=turns, start=.08, gap=.06) as s:
         # A 0.5 s, 8 kHz mono 16-bit PCM WAV: 44-byte header plus 8000 samples.
         tone = s.root / "tone.wav"
         with wave.open(str(tone), "wb") as w:
@@ -106,7 +106,7 @@ def check():
         assert result.get("tool_call_id") == CALL_ID, result
 
         expected = (
-            f"Sampled inspection of local media (wav, {size} bytes).\n"
+            f'Sampled inspection of "tone.wav" (audio/wav, {size} bytes).\n'
             "Duration: 500 ms\n"
             "Video: none\n"
             "Audio: pcm_s16le, 8000 Hz, 1 channel(s)"

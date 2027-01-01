@@ -13,19 +13,36 @@ pub fn chat_request(s: State, prompt: str, event: Option<tools.agentrun.Backgrou
     let size = s.model.len() + s.system.len() + prompt.len()
     if size > providerhttp.BODY_LIMIT { return .Err(too_large) }
     let builder = providers.opencompat.request_new_with_system(s.system, "")
+    // Thread notes are explicitly selected, filtered historical data, not
+    // system instructions. Keep them turn-local to this exact provider route.
+    if s.history.len() > 0 {
+        let note = s.history[0]
+        if note.role == "path-note" && note.author == s.provider && note.model == s.model {
+            size += note.text.len() + 28
+            if size > providerhttp.BODY_LIMIT { return .Err(too_large) }
+            builder.push_text("user", note.text)
+        }
+    }
     let i: u64 = 1
     while i < s.history.len() {
         let user = s.history[i - 1]
         let assistant = s.history[i]
-        i += 1
-        if user.role != "user" || assistant.role != "assistant" || user.failed || assistant.failed ||
-            user.text.is_empty() || assistant.text.is_empty() {
+        if (user.role != "user" && user.role != "lifecycle") || assistant.role != "assistant" {
+            // A display-only row or an unanswered prompt must not shift
+            // the boundaries of every completed exchange after it.
+            i += 1
             continue
         }
-        size += user.text.len() + assistant.text.len() + 61 // Two JSON object envelopes.
+        i += 2
+        let answered = !user.failed && !assistant.failed && !assistant.text.is_empty()
+        let replay = replay_matches_route(user.replay, s)
+        if user.text.is_empty() || (!answered && !replay) { continue }
+        size += user.text.len() + 28
+        if answered { size += assistant.text.len() + 33 }
         if size > providerhttp.BODY_LIMIT { return .Err(too_large) }
         builder.push_text("user", user.text)
-        builder.push_text("assistant", assistant.text)
+        if replay { let _ = replay_rounds(mut builder, user.replay, mut size)? }
+        if answered { builder.push_text("assistant", assistant.text) }
     }
     builder.push_text("user", prompt)
     let body = builder.encode_request(providers.opencompat.RequestOptions {

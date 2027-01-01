@@ -1,4 +1,4 @@
-"""Private, gated loopback provider and real Blood listener for A50 tests."""
+"""Private, gated loopback provider and real Blood listener for replay tests."""
 
 import http.client
 import json
@@ -20,7 +20,7 @@ _UPSTREAM_PATH = "/v1/chat/completions"
 
 def _frame(delta, finish=None):
     event = {
-        "id": "chatcmpl-a50-fixture",
+        "id": "chatcmpl-fixture",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": "tiny",
@@ -122,7 +122,7 @@ class Scenario:
 
     def __enter__(self):
         try:
-            self._temp = tempfile.TemporaryDirectory(prefix="blood-a50-")
+            self._temp = tempfile.TemporaryDirectory(prefix="blood-")
             self.root = Path(self._temp.name)
             # Deliberately do not inherit tokens, proxies, or app settings.
             self._env = {"PATH": "/usr/bin:/bin", "TERM_LLM_SKIP_UPDATE_CHECK": "1"}
@@ -145,7 +145,7 @@ class Scenario:
                 "    type: openai_compatible\n"
                 "    model: tiny\n"
                 f"    base_url: http://{_HOST}:{self._upstream.server_port}/v1\n"
-                "    api_key: a50-fixture-only\n"
+                "    api_key: fixture-only\n"
                 "sessions:\n"
                 f"  enabled: {str(self.persist).lower()}\n"
                 "serve:\n"

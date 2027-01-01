@@ -12,7 +12,7 @@ from chat_session_fixture import OfflineChat
 TOOL = "shell"
 PROMPT = "Try the guarded command."
 DONE = "Fixture finished the refusal check."
-PAYLOAD = "a10-denied-payload-sentinel"
+PAYLOAD = "denied-payload-sentinel"
 MARKER_NAME = "shell-denied-marker.txt"
 TIMEOUT = 8
 
@@ -57,9 +57,11 @@ def check_exchange(first, second, args):
     assert call["function"]["name"] == TOOL, call
     assert json.loads(call["function"]["arguments"]) == args, call
     assert result["tool_call_id"] == call["id"], result
+    # Go shell.go returns the first 47 bytes plus an ellipsis for denied
+    # commands longer than 50 bytes. The collapsed screen must still show no payload.
     receipt = result["content"]
-    assert "denied" in receipt.lower(), receipt
-    assert PAYLOAD not in receipt and args["command"] not in receipt, receipt
+    assert receipt == f'Error [PERMISSION_DENIED]: command not allowed: {args["command"][:47]}...', receipt
+    assert args["command"] not in receipt, receipt
 
 
 def check(binary, root):
@@ -93,6 +95,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(__doc__)
-    with tempfile.TemporaryDirectory(prefix="a10-denied-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="denied-") as tmp:
         check(sys.argv[1], Path(tmp).resolve())
     print("OK: denied shell stays collapsed without side effects or payload replay")

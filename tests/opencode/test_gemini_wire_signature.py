@@ -10,8 +10,8 @@ from opencode_fixture import OC, gem, gevent
 
 def check(binary, mode):
     reads = [
-        ("call_z", "z.txt", "First fixture line", "a16-private-thought-z"),
-        ("call_a", "a.txt", "Second fixture line", "a16-private-thought-a!"),
+        ("call_z", "z.txt", "First fixture line", "private-thought-z"),
+        ("call_a", "a.txt", "Second fixture line", "private-thought-a!"),
     ]
     calls, responses = [], []
     answer = "Finished both signed reads."

@@ -9,13 +9,14 @@
 #define META "s.number,s.id,s.mode,s.provider,s.model,s.created_at,s.updated_at," \
              "(SELECT count(*) FROM blood_turns WHERE session_number=s.number)"
 #define HAS_TURNS "EXISTS(SELECT 1 FROM blood_turns WHERE session_number=s.number)"
-#define CAN_RESUME "(" HAS_TURNS " OR (s.mode='chat' AND blood_continuity_present(s.id)))"
+#define HAS_CHAT "(" HAS_TURNS " OR (s.mode='chat' AND (blood_goal_present(s.id) OR blood_unsent_present(s.id))))"
+#define CAN_RESUME "(" HAS_CHAT " OR (s.mode='chat' AND blood_continuity_present(s.id)))"
 #define FIND_TEXT(column) "instr(CAST(lower(" column ") AS BLOB),CAST(lower(?1) AS BLOB))"
 
 static const char list_sql[] =
     "SELECT " META ",(SELECT user_text FROM blood_turns "
     "WHERE session_number=s.number AND seq=1) FROM blood_sessions s "
-    "WHERE (?1='' OR s.provider=?1) AND (?2='' OR s.mode=?2) AND " HAS_TURNS " "
+    "WHERE (?1='' OR s.provider=?1) AND (?2='' OR s.mode=?2) AND " HAS_CHAT " "
     "ORDER BY s.updated_at DESC,s.number DESC LIMIT ?3";
 
 /* Select the last matching pair per session, then sort sessions by recency.
@@ -710,15 +711,15 @@ static json_t *read_show(sqlite3 *db, json_t *in, size_t budget, const char **er
     } else {
         if (number && find_meta(db, recovery ?
                 "SELECT " META " FROM blood_sessions s WHERE s.number=?1 AND " CAN_RESUME :
-                "SELECT " META " FROM blood_sessions s WHERE s.number=?1 AND " HAS_TURNS,
+                "SELECT " META " FROM blood_sessions s WHERE s.number=?1 AND " HAS_CHAT,
                 selector, number, &meta, err)) goto done;
         if (!meta && find_meta(db, recovery ?
                 "SELECT " META " FROM blood_sessions s WHERE s.id=?1 AND " CAN_RESUME :
-                "SELECT " META " FROM blood_sessions s WHERE s.id=?1 AND " HAS_TURNS,
+                "SELECT " META " FROM blood_sessions s WHERE s.id=?1 AND " HAS_CHAT,
                 selector, 0, &meta, err)) goto done;
         if (!meta && find_meta(db, recovery ?
                 "SELECT " META " FROM blood_sessions s WHERE substr(s.id,1,length(?1))=?1 AND " CAN_RESUME " LIMIT 2" :
-                "SELECT " META " FROM blood_sessions s WHERE substr(s.id,1,length(?1))=?1 AND " HAS_TURNS " LIMIT 2",
+                "SELECT " META " FROM blood_sessions s WHERE substr(s.id,1,length(?1))=?1 AND " HAS_CHAT " LIMIT 2",
                 selector, 0, &meta, err)) goto done;
     }
     if (!meta) {

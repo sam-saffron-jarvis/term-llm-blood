@@ -254,7 +254,7 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit("usage: python3 -B tests/chat/test_paste_limits_quarantine.py /absolute/candidate")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a37-quarantine-") as root:
+    with tempfile.TemporaryDirectory(prefix="quarantine-") as root:
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.posts = []
             server.requests = []

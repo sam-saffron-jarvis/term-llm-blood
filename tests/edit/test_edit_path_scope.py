@@ -119,7 +119,7 @@ def escape_sibling(fixture):
     if not root.is_absolute():
         root = root.absolute()
     with tempfile.TemporaryDirectory(
-        prefix="n03-edit-escape-", dir=root.parent
+        prefix="edit-escape-", dir=root.parent
     ) as tmp:
         escape = Path(tmp)
         escape.chmod(0o700)
@@ -399,7 +399,7 @@ def check_protected_git_path(exe):
         git_dir = make_dir(root / ".git")
         hooks = make_dir(git_dir / "hooks")
         config_marker = "PROTECTED-GIT-CONFIG-MARKER-a1"
-        hook_marker = "PROTECTED-GIT-HOOK-MARKER-b2"
+        hook_marker = "PROTECTED-GIT-HOOK-MARKER"
         git_config = write_fixture(git_dir / "config", config_marker)
         git_hook = write_fixture(hooks / "pre-commit", hook_marker)
         paths = snap_paths(git_config, git_hook)

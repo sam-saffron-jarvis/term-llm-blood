@@ -11,6 +11,13 @@ pub struct SavedPanel {
     limit: u64 = 0,
     message: str = "",
     list_top: u64 = 0,
+    sort: u64 = 0,
+    filter: u64 = 0,
+    full_text: bool = true,
+    paths: Vec<session.BranchPath> = [],
+    show_paths: bool = false,
+    show_answer: bool = false,
+    show_tools: bool = false,
 }
 
 priv const SAVED_QUERY_BYTES: u64 = 512
@@ -25,90 +32,122 @@ priv fn saved_selected_id(panel: SavedPanel) -> str {
     panel.rows[panel.selected].session.id.clone()
 }
 
-priv fn saved_hits(raw_db: str, query: str) -> Result<Vec<session.Hit>,str>
+priv fn saved_hits(raw_db: str, query: str, full_text: bool = true) -> Result<Vec<session.Hit>,str>
 needs { session.Native, std.sys.Env } {
     if app.ask.input_is_blank(raw_db) { return .Err("session storage is disabled; cannot resume") }
     let path = session.session_path(raw_db)?
-    if query.is_empty() { return session.list(path, 100, "", "") }
-    session.session_search(path, query)
+    if !query.is_empty() && full_text { return session.session_search(path, query) }
+    let hits = session.list(path, 100, "", "")?
+    if query.is_empty() { return .Ok(hits) }
+    let query = std.text.lower(query)
+    let filtered: Vec<session.Hit> = []
+    for hit in hits {
+        if std.text.lower(hit.session.name).contains(query) { filtered.push(hit.clone()) }
+    }
+    .Ok(filtered)
+}
+
+priv fn saved_results(mut panel: SavedPanel, rows: Vec<session.Hit>, active: str, preferred: str) {
+    let items: Vec<session.Hit> = []
+    for row in rows {
+        let current = row.session.id == active
+        if panel.filter == 0 || (panel.filter == 1 && current) || (panel.filter == 2 && !current) {
+            items.push(row.clone())
+        }
+    }
+    if panel.sort == 1 { items.sort_by { a, b => std.text.cmp(a.session.updated_at, b.session.updated_at).then(std.Ord.cmp(a.session.number, b.session.number)) } }
+    if panel.sort == 2 { items.sort_by { a, b => std.Ord.cmp(b.session.id == active, a.session.id == active).then(std.Ord.cmp(b.session.number, a.session.number)) } }
+    if panel.sort == 3 { items.sort_by { a, b => std.text.cmp(a.session.model, b.session.model).then(std.Ord.cmp(b.session.number, a.session.number)) } }
+    panel.selected = 0
+    for i in 0..items.len() {
+        if items[i].session.id == preferred { panel.selected = i; break }
+    }
+    panel.rows = move items
+    panel.top = 0
+    panel.limit = 0
+    panel.message = ""
 }
 
 // Do not replace the displayed rows or committed query when a read fails.
 priv fn saved_refresh(mut s: app.chat.State, query: str, preferred: str)
 needs { session.Native, std.sys.Env } {
-    match saved_hits(s.session_db, query) {
+    match saved_hits(s.session_db, query, s.saved.full_text) {
         .Err(message) => s.saved.message = message.clone(),
         .Ok(rows) => {
-            s.saved.selected = 0
-            if !preferred.is_empty() {
-                for i in 0..rows.len() {
-                    if rows[i].session.id == preferred { s.saved.selected = i; break }
-                }
-            }
-            s.saved.rows = move rows
+            let id = s.session_id.clone()
+            saved_results(mut s.saved, rows, id, preferred)
             s.saved.query = query.clone()
-            s.saved.top = 0
-            s.saved.limit = 0
-            s.saved.message = ""
         },
     }
 }
 
 priv fn saved_restore(mut s: app.chat.State, detail: session.Detail) -> Result<bool,str>
-needs { session.Native, std.sys.Env, mcp.Native, codemode.Native } {
+needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
     let id = detail.session.id.clone()
     if id == s.session_id {
         if !s.panel.is_empty() { saved_close(mut s) }
         return .Ok(true)
     }
-    if !session.store_id(id) || detail.turns.is_empty() { return .Err("no completed turns to resume") }
+    if !s.edit.text.is_empty() || !s.attached.is_empty() {
+        return .Err("Draft and attachments kept; clear or send them before switching sessions.")
+    }
+    let warning = session_change_warning(s)
+    if !warning.is_empty() { return .Err(warning.clone()) }
+    if !session.store_id(id) { return .Err("invalid session identity") }
     if (session.continuity.restore_record(s.session_db, detail)?) is .Some(_) {
         return .Err("Operational continuity requires restarting chat with --resume")
     }
     let history = app.chat.resume_history(detail.turns.view_of())
     let edit = recall_seed(detail.turns.view_of())
     let number = detail.session.number
-    app.chat.restore_saved(mut s, id, move history, move edit)
+    app.chat.restore_saved(mut s, id, move history, move edit, detail.conversation_start)
     s.guard=guardian.State {}
     s.notice = "Resumed session #$number"
     .Ok(true)
 }
 
-priv fn saved_command(mut s: app.chat.State, line: str) -> bool
-needs { session.Native, std.sys.Env, mcp.Native, codemode.Native } {
-    let text = app.ask.flag_trim_space(line)
-    if !text.starts_with("/") { return false }
-    let end = 0u64
-    while end < text.len() {
-        let scalar = std.text.decode_char(text, end)
-        if std.text.is_whitespace(scalar.c) { break }
-        end += scalar.len
-    }
-    let command = std.text.lower(text[0..end])
-    let arg = app.ask.flag_trim_space(text[end..])
-    if command == "/resume" || command == "/r" {
-        if arg.is_empty() {
-            panel_open(mut s, "saved-list")
-            s.saved = SavedPanel {}
-            let preferred = s.session_id.clone()
-            saved_refresh(mut s, "", preferred)
-        } else {
-            match session.session_resume(s.session_db, arg) {
-                .Err(message) => s.notice = message.clone(),
-                .Ok(detail) => {
-                    if saved_restore(mut s, detail) is .Err(message) { s.notice = message.clone() }
-                },
-            }
+// The dispatcher uses the first Go Fields argument, not the entire tail.
+priv fn saved_resume_command(mut s: app.chat.State, selector: str)
+needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
+    if app.ask.input_is_blank(s.session_db) { s.notice = "Session storage is disabled."; return }
+    if selector.is_empty() {
+        match saved_hits(s.session_db, "") {
+            .Err(message) => s.notice = "Failed to list sessions: $message",
+            .Ok(rows) => {
+                if rows.is_empty() { s.notice = "No saved sessions found."; return }
+                panel_open(mut s, "saved-list")
+                s.saved = SavedPanel { rows: rows.clone() }
+                for i in 0..rows.len() {
+                    if rows[i].session.id == s.session_id { s.saved.selected = i; break }
+                }
+            },
         }
-        return true
+    } else {
+        match session.session_resume(s.session_db, selector) {
+            .Err(message) => s.notice = message.clone(),
+            .Ok(detail) => {
+                if saved_restore(mut s, detail) is .Err(message) { s.notice = message.clone() }
+            },
+        }
     }
-    if command != "/tree" { return false }
-    if !arg.is_empty() { s.notice = "Usage: /tree"; return true }
+}
+
+priv fn saved_tree_command(mut s: app.chat.State, arg: str)
+needs { session.Native, std.sys.Env } {
+    if !arg.is_empty() { s.notice = "Usage: /tree"; return }
+    if !s.attached.is_empty() {
+        s.notice = "Create the branch before attaching files or images."
+        return
+    }
+    if s.session_id.is_empty() {
+        s.notice = "No stored conversation to branch."
+        return
+    }
     panel_open(mut s, "saved-tree")
     s.saved = SavedPanel {}
-    if s.session_id.is_empty() {
-        s.saved.message = "No active saved session · use /resume or complete a saved turn"
-        return true
+    match session.branch_paths(s.session_db, s.session_id) {
+        .Ok(paths) => s.saved.paths = paths.clone(),
+        .Err(message) => s.saved.message = "Load conversation paths: $message",
     }
     match session.continuity.branch_active_detail(s) {
         .Err(message) => s.saved.message = message.clone(),
@@ -125,9 +164,16 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native } {
             }
             s.saved.selected = std.num.max(1, detail.turns.len()) - 1
             s.saved.detail = .Some(move detail)
+            if s.saved.paths.len() > 1 {
+                s.saved.list_top = s.saved.selected
+                s.saved.show_paths = true
+                s.saved.selected = 0
+                for i in 0..s.saved.paths.len() {
+                    if s.saved.paths[i].id == s.session_id { s.saved.selected = i; break }
+                }
+            }
         },
     }
-    true
 }
 
 priv fn saved_edit_query(mut edit: app.chat.Edit, key: str) {
@@ -165,7 +211,7 @@ needs { session.Native, std.sys.Env } {
 }
 
 priv fn saved_list_action(mut s: app.chat.State, preview: bool)
-needs { session.Native, std.sys.Env, mcp.Native, codemode.Native } {
+needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
     let id = saved_selected_id(s.saved)
     if id.is_empty() { return }
     if !preview && id == s.session_id { saved_close(mut s); return }
@@ -191,6 +237,15 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
     if s.saved.searching { saved_search_key(mut s, key); return }
     let preview = s.panel == "saved-preview"
     let tree = s.panel == "saved-tree"
+    let paths = tree && s.saved.show_paths
+    if tree && key == "p" && !s.saved.paths.is_empty() {
+        s.saved.show_paths = !paths
+        let previous = s.saved.selected
+        s.saved.selected = s.saved.list_top
+        s.saved.list_top = previous
+        s.saved.top = 0
+        return
+    }
     if key == "q" || key == "<esc>" || key == "<ctrl-c>" {
         if preview {
             // The result set was not refreshed, so selected still names the
@@ -203,20 +258,43 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
         } else { saved_close(mut s) }
         return
     }
-    if key == "<enter>" {
+    if tree && !paths {
+        if key == "<right>" { s.saved.show_answer = true; return }
+        if key == "<left>" { s.saved.show_answer = false; s.saved.show_tools = false; return }
+        if key == "<ctrl-t>" { s.saved.show_tools = !s.saved.show_tools; return }
+    }
+    if key == "<enter>" || (tree && key == "<tab>") {
+        if paths {
+            if s.saved.selected >= s.saved.paths.len() { return }
+            let id = s.saved.paths[s.saved.selected].id.clone()
+            match session.session_resume(s.session_db, id) {
+                .Ok(detail) => { if saved_restore(mut s, detail) is .Err(message) { s.saved.message = message.clone() } },
+                .Err(message) => s.saved.message = message.clone(),
+            }
+            return
+        }
         if !preview && !tree { saved_list_action(mut s, false); return }
         // Restore/branch may clear the modal; own the snapshot across that mutation.
         if s.saved.detail.clone() is .Some(detail) {
             if preview {
                 if saved_restore(mut s, detail) is .Err(message) { s.saved.message = message.clone() }
             } else if s.saved.selected < detail.turns.len() {
+                let warning = session_change_warning(s)
+                if !warning.is_empty() { s.saved.message = warning.clone(); return }
+                if !s.edit.text.is_empty() || !s.attached.is_empty() {
+                    s.saved.message = "Draft and attachments kept; clear or send them before branching."
+                    return
+                }
                 let through = detail.turns[s.saved.selected].seq
-                let result: Result<bool,str> = if s.continuity_state.enabled && s.continuity_state.cursor >= 0 {
-                    match session.continuity.branch_active_detail(s) {
-                        .Ok(full) => app.chat.branch_saved(mut s, full, through),
-                        .Err(message) => .Err(message.clone()),
-                    }
-                } else { app.chat.branch_saved(mut s, detail, through) }
+                let result: Result<bool,str> = match session.continuity.branch_active_detail(s) {
+                    .Err(message) => .Err(message.clone()),
+                    .Ok(full) => {
+                        if full.turns.len() < through.to_u64() || std.json.encode(full.turns.slice(0, through.to_u64())) !=
+                            std.json.encode(detail.turns.slice(0, through.to_u64())) {
+                            .Err("Conversation changed; reopen /tree and try again.")
+                        } else { app.chat.branch_saved(mut s, full, through) }
+                    },
+                }
                 match result {
                     .Ok(_) => s.notice = "Branched through turn $through",
                     .Err(message) => s.saved.message = message.clone(),
@@ -225,7 +303,20 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
         }
         return
     }
-    if !preview && !tree {
+    if !preview && !tree && !paths {
+        if key == "d" {
+            s.saved.message = "Saved sessions are kept; deletion is not available in chat."
+            return
+        }
+        if key == "s" || key == "f" || key == "<ctrl-f>" {
+            let preferred = saved_selected_id(s.saved)
+            let query = s.saved.query.clone()
+            if key == "s" { s.saved.sort = (s.saved.sort + 1) % 4 }
+            if key == "f" { s.saved.filter = (s.saved.filter + 1) % 4 }
+            if key == "<ctrl-f>" { s.saved.full_text = !s.saved.full_text }
+            saved_refresh(mut s, query, preferred)
+            return
+        }
         if key == "i" { saved_list_action(mut s, true); return }
         if key == "/" || key == "<tab>" {
             s.saved.edit = app.chat.Edit { text: s.saved.query.clone(), pos: s.saved.query.len() }
@@ -235,12 +326,21 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
     }
     let height = std.num.max(3, s.rows) - 2
     match key {
-        "<up>" | "<down>" | "j" | "k" | "<page-up>" | "<page-down>" | "g" | "G" | "<home>" | "<end>" => {
-            if preview { s.saved.top = ui.info.scroll(key, s.saved.top, s.saved.limit, height); return }
-            let count = if tree {
+        "<up>" | "<down>" | "<ctrl-p>" | "<ctrl-n>" | "j" | "k" | "<page-up>" | "<page-down>" | "<ctrl-u>" | "<ctrl-d>" | "g" | "G" | "<home>" | "<end>" => {
+            let nav = match key {
+                "<page-up>" if tree && !paths => "<up>",
+                "<page-down>" if tree && !paths => "<down>",
+                "<ctrl-p>" => "<up>",
+                "<ctrl-n>" => "<down>",
+                "<ctrl-u>" => "<page-up>",
+                "<ctrl-d>" => "<page-down>",
+                _ => key.clone(),
+            }
+            if preview { s.saved.top = ui.info.scroll(nav, s.saved.top, s.saved.limit, height); return }
+            let count = if paths { s.saved.paths.len() } else if tree {
                 if s.saved.detail is .Some(detail) { detail.turns.len() } else { 0 }
             } else { s.saved.rows.len() }
-            s.saved.selected = ui.info.scroll(key, s.saved.selected, std.num.max(1, count) - 1, height)
+            s.saved.selected = ui.info.scroll(nav, s.saved.selected, std.num.max(1, count) - 1, height)
         },
         _ => {},
     }

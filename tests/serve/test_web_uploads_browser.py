@@ -26,7 +26,7 @@ def screenshot(page, name, directory):
         return
     dest = Path(directory).resolve()
     stage = Path(__file__).resolve().parents[2]
-    assert dest.is_relative_to(stage), 'B6B_SCREENSHOT_DIR must be inside stage'
+    assert dest.is_relative_to(stage), 'WEB_UPLOADS_SCREENSHOT_DIR must be inside stage'
     dest.mkdir(parents=True, exist_ok=True)
     path = (dest / f'{name}.png').resolve()
     assert path.is_relative_to(stage), 'screenshot file must be inside stage'
@@ -219,7 +219,7 @@ def run_browser(page, server, fx, screenshots):
         assert fx.posts == 1 and not read_events()
         assert len(observed_posts(requests, '/uploads')) == 2
         assert len(observed_posts(requests, '/v1/responses')) == 1
-        screenshot(page, 'b6b-attachments-reloaded', screenshots)
+        screenshot(page, 'attachments-reloaded', screenshots)
 
         send(page, READ_PROMPT)
         modal = approval(page, fx.read_path)
@@ -247,7 +247,7 @@ def run_browser(page, server, fx, screenshots):
         fx.assert_attachments(fx.requests[3], latest=False)
         assert page.url == original_url
         assert sorted(p.name for p in fx.workspace.iterdir()) == original_entries
-        screenshot(page, 'b6b-continued', screenshots)
+        screenshot(page, 'continued', screenshots)
 
     assert len(observed_posts(requests, '/uploads')) == 2, 'reload/continuation re-uploaded files'
     assert len(observed_posts(requests, '/approval')) == 1
@@ -284,7 +284,7 @@ def browser_check(executable, run, **fixture_options):
 
 
 def main(executable):
-    screenshots = os.environ.get('B6B_SCREENSHOT_DIR')
+    screenshots = os.environ.get('WEB_UPLOADS_SCREENSHOT_DIR')
     browser_check(executable, lambda page, server, fx: run_browser(page, server, fx, screenshots))
     print('OK: Chromium selected and sent real UTF-8 and PNG files, rendered attachments after reload, '
           'and continued the same named-agent session with exactly one explicit read effect')

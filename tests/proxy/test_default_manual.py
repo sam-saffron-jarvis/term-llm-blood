@@ -9,7 +9,7 @@ if __name__ == "__main__":
     with Proxy(sys.argv[1]) as proxy:
         callers = "/_proxy/api/callers"
         revision = proxy.state()["revision"]
-        name = "a31-manual"
+        name = "manual"
         status, issued = proxy.api("POST", callers, {
             "name": name, "revision": revision, "grants": ["local"],
         })

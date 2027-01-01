@@ -25,6 +25,7 @@ struct profile_yaml {
     bool embed_config;
     bool transcribe_config;
     bool loop_config;
+    bool share_config;
     bool route_override_present;
     const uint8_t *transcribe_name;
     size_t transcribe_name_len;
@@ -214,12 +215,13 @@ static bool profile_skip(struct profile_yaml *p, size_t depth) {
 }
 
 enum profile_scope {
-    PROFILE_FULL, PROFILE_CONFIG, PROFILE_PROVIDERS, PROFILE_CHATGPT,
+    PROFILE_FULL, PROFILE_CONFIG, PROFILE_PROVIDERS, PROFILE_CHATGPT, PROFILE_GUARDIAN, PROFILE_TOOLS,
     PROFILE_EMBED_ROOT, PROFILE_EMBED_SECTION, PROFILE_EMBED_PROVIDERS,
     PROFILE_EMBED_ENTRY, PROFILE_EMBED_HEADERS, PROFILE_EMBED_STRING,
     PROFILE_EMBED_CHAT_PROVIDERS, PROFILE_EMBED_CHAT_ENTRY, PROFILE_EMBED_DISCARD,
     PROFILE_TRANSCRIBE_ROOT, PROFILE_TRANSCRIBE_SECTION, PROFILE_TRANSCRIBE_PROVIDERS,
-    PROFILE_TRANSCRIBE_ENTRY, PROFILE_TRANSCRIBE_HEADERS, PROFILE_TRANSCRIBE_STRING
+    PROFILE_TRANSCRIBE_ENTRY, PROFILE_TRANSCRIBE_HEADERS, PROFILE_TRANSCRIBE_STRING,
+    PROFILE_SHARE_ROOT, PROFILE_SHARE_SECTION, PROFILE_SHARE_REASONING, PROFILE_SHARE_CHAT
 };
 
 static bool profile_transcribe_selected(const struct profile_yaml *p, const char *key) {
@@ -234,6 +236,14 @@ static bool profile_select(struct profile_yaml *p, enum profile_scope scope,
     case PROFILE_FULL: return true;
     case PROFILE_CONFIG:
         if (!strcmp(key, "agents") || !strcmp(key, "skills")) return true;
+        if (!p->swarm_config && !strcmp(key, "guardian")) {
+            *child = PROFILE_GUARDIAN; // only what shell pre-approval reads
+            return true;
+        }
+        if (!p->swarm_config && !strcmp(key, "tools")) {
+            *child = PROFILE_TOOLS;
+            return true;
+        }
         if (!p->swarm_config || strcmp(key, "providers")) return false;
         *child = PROFILE_PROVIDERS;
         return true;
@@ -242,6 +252,20 @@ static bool profile_select(struct profile_yaml *p, enum profile_scope scope,
         *child = PROFILE_CHATGPT;
         return true;
     case PROFILE_CHATGPT: return !strcmp(key, "allowed_models");
+    case PROFILE_GUARDIAN: return !strcmp(key, "classify_all_shell");
+    case PROFILE_TOOLS: return !strcmp(key, "max_tool_output_chars");
+    case PROFILE_SHARE_ROOT:
+        if (!strcmp(key, "share")) *child = PROFILE_SHARE_SECTION;
+        else if (!strcmp(key, "reasoning")) *child = PROFILE_SHARE_REASONING;
+        else if (!strcmp(key, "chat")) *child = PROFILE_SHARE_CHAT;
+        return *child != PROFILE_FULL;
+    case PROFILE_SHARE_SECTION:
+        return !strcmp(key, "provider") || !strcmp(key, "command") || !strcmp(key, "timeout");
+    case PROFILE_SHARE_CHAT:
+        *child = PROFILE_SHARE_REASONING;
+        return !strcmp(key, "reasoning");
+    case PROFILE_SHARE_REASONING:
+        return !strcmp(key, "raw") || !strcmp(key, "source");
     case PROFILE_TRANSCRIBE_ROOT:
         *child = PROFILE_EMBED_DISCARD;
         if (!strcmp(key, "proxy")) p->proxy_present = true;
@@ -429,8 +453,8 @@ static json_t *profile_map(struct profile_yaml *p, size_t depth, enum profile_sc
             (!p->config && depth == 0 && p->event.type == YAML_SCALAR_EVENT &&
              (!strcmp(field, "name") || !strcmp(field, "description") || !strcmp(field, "provider") ||
               !strcmp(field, "model") || !strcmp(field, "default_prompt") || !strcmp(field, "gist_id") ||
-              !strcmp(field, "skills") || !strcmp(field, "license") || !strcmp(field, "compatibility") ||
-              !strcmp(field, "argument-hint")));
+              !strcmp(field, "skills") || !strcmp(field, "agents_md") || !strcmp(field, "license") ||
+              !strcmp(field, "compatibility") || !strcmp(field, "argument-hint")));
         size_t previous_identity_depth = p->identity_depth;
         if (p->config && !p->transcribe_config && depth == 1 && !strcmp(field, "preferences")) {
             p->identity_depth = depth + 1;
@@ -502,8 +526,9 @@ static json_t *profile_document(struct profile_yaml *p) {
 
     json_t *map = NULL;
     if (p->event.type == YAML_MAPPING_START_EVENT) {
-        enum profile_scope scope = p->transcribe_config ? PROFILE_TRANSCRIBE_ROOT :
-            (p->embed_config ? PROFILE_EMBED_ROOT : (p->config ? PROFILE_CONFIG : PROFILE_FULL));
+        enum profile_scope scope = p->share_config ? PROFILE_SHARE_ROOT :
+            (p->transcribe_config ? PROFILE_TRANSCRIBE_ROOT :
+             (p->embed_config ? PROFILE_EMBED_ROOT : (p->config ? PROFILE_CONFIG : PROFILE_FULL)));
         map = profile_node(p, 0, scope);
     } else if (p->config && p->event.type == YAML_SCALAR_EVENT && profile_implicit(&p->event) &&
              p->event.data.scalar.style == YAML_PLAIN_SCALAR_STYLE && !p->event.data.scalar.length) {
@@ -551,7 +576,8 @@ size_t term_profile_yaml(const uint8_t *mode, size_t mode_len, const uint8_t *in
         p.transcribe_name = mode + prefix_len;
         p.transcribe_name_len = mode_len - prefix_len;
     }
-    p.config = p.swarm_config || p.embed_config || p.transcribe_config || profile_mode(mode, mode_len, "config");
+    p.share_config = profile_mode(mode, mode_len, "share-config");
+    p.config = p.swarm_config || p.embed_config || p.transcribe_config || p.share_config || profile_mode(mode, mode_len, "config");
     if (!p.config && !profile_mode(mode, mode_len, "agent") && !profile_mode(mode, mode_len, "skill")) {
         return profile_yaml_error(out, out_cap, "unsupported profile YAML mode");
     }

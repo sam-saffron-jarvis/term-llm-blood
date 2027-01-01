@@ -21,7 +21,7 @@ CONTROL_PROMPT = "Read fare.rb once."
 CONTROL_ANSWER = "The real read control completed."
 SOURCE = "fare.rb"
 TOOL = "read_file"
-RECEIPT = "A10_NONE_CONTROL_RECEIPT_27"
+RECEIPT = "NONE_CONTROL_RECEIPT_27"
 ROW = f"● {TOOL} ({SOURCE})"
 HINT = "(CTRL+e to expand)"
 
@@ -57,7 +57,7 @@ def assert_no_rows(screen):
 def check_disabled(binary, root):
     with OfflineChat(binary, root, rows=32, cols=160) as chat:
         chat.reply(FAKE_ANSWER)
-        with chat.launch("--tools", "none") as tty:
+        with chat.launch("--no-search", "--tools", "none") as tty:
             tty.expect_idle()
             tty.send((PLAIN_PROMPT + "\r").encode())
             initial = chat.wait_request(0)
@@ -80,12 +80,12 @@ def check_enabled(binary, root):
         chat.tool(TOOL, {"path": SOURCE})
         chat.reply(CONTROL_ANSWER)
 
-        with chat.launch("--tools", TOOL) as tty:
+        with chat.launch("--no-search", "--tools", TOOL) as tty:
             tty.expect_idle()
             tty.send((PLAIN_PROMPT + "\r").encode())
             plain = chat.wait_request(0)
             assert dialogue(plain) == [("user", PLAIN_PROMPT)], plain
-            assert tool_names(plain) == [TOOL], plain
+            assert sorted(tool_names(plain)) == ["manage_workspace", TOOL], plain
             assert not has_calls(plain), plain
             tty.expect(FAKE_ANSWER)
             tty.expect_idle()
@@ -100,7 +100,7 @@ def check_enabled(binary, root):
                 ("assistant", FAKE_ANSWER),
                 ("user", CONTROL_PROMPT),
             ], request
-            assert tool_names(request) == [TOOL], request
+            assert sorted(tool_names(request)) == ["manage_workspace", TOOL], request
             assert not has_calls(request), request
 
             followup = chat.wait_request(2)
@@ -158,6 +158,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(__doc__)
-    with TemporaryDirectory(prefix="blood-a10-none-") as temporary:
+    with TemporaryDirectory(prefix="blood-none-") as temporary:
         check(sys.argv[1], Path(temporary).resolve())
     print("OK: plain prose fabricates no tool rows, while a real read renders one")

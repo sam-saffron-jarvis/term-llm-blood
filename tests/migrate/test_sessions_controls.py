@@ -122,7 +122,7 @@ class Offline:
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix='b8a-ctl-', dir='/tmp') as tmp:
+    with tempfile.TemporaryDirectory(prefix='ctl-') as tmp:
         lab = Offline(binary, Path(tmp))
         dbdir = lab.root / 'copies'
         dbdir.mkdir(mode=0o700)

@@ -1,0 +1,81 @@
+namespace codemode
+
+// Append the response boundary before FIFO guidance. Only user-facing text
+// enters the display ledger; a rush adds a separate provider cue.
+priv fn steer_boundary(mut s: app.chat.State, body: str, assistant: Option<str> = .None,
+        rush: bool = false, fold: bool = true, contexts: [str] = []) -> Result<Option<str>,str> {
+    if s.background_enabled || s.continuity_state.enabled || s.queued.is_empty() { return .Ok(.None) }
+    let entries: Vec<str> = []
+    for line in s.queued {
+        entries.push(line.trim().clone())
+    }
+    if entries.is_empty() { return .Ok(.None) }
+    let (at, has_messages) = (replay_position(body) catch { std.json.Bad { .. } => .Err("invalid chat request messages for steering") })?
+    let too_large = providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)
+    let added = if has_messages { "," } else { "" }
+    if assistant is .Some(reply) {
+        if !reply.is_empty() {
+            if body.len() + reply.len() > providerhttp.BODY_LIMIT { return .Err(too_large) }
+            added.push("{\"role\":\"assistant\",\"content\":${app.ask.json_string(reply)}},")
+        }
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if i > 0 { added.push(",") }
+        if i == 0 && rush && !fold {
+            added.push("{\"role\":\"developer\",\"content\":${app.ask.json_string(app.chat.STEERING_INTERRUPTED)}},")
+        }
+        let ctx = contexts.get(i) ?? ""
+        let prompt = "$entry$ctx"
+        let content = if i == 0 && rush && fold { app.chat.interrupted_steering(prompt) } else { move prompt }
+        if body.len() + added.len() + content.len() > providerhttp.BODY_LIMIT { return .Err(too_large) }
+        added.push("{\"role\":\"user\",\"content\":${app.ask.json_string(content)}}")
+    }
+    if body.len() + added.len() > providerhttp.BODY_LIMIT { return .Err(too_large) }
+    let next = "${body[..at]}$added${body[at..]}"
+    // Commit only after constructing a complete, bounded request. Buttons
+    // cannot race this transition since one owner polls chat input.
+    for _ in 0..entries.len() { let _ = s.queued.try_remove(0) }
+    s.queue_selected = 0
+    s.partial = ""
+    s.stream_tokens = 0
+    tui.chat.tool_rows_steering(mut s, entries, assistant ?? "")
+    app.chat.remember_steering(mut s, move entries, assistant, rush, fold)
+    .Ok(.Some(move next))
+}
+
+priv fn steer_turn(mut s: app.chat.State, cfg: cmd.CliConfig, body: str,
+        assistant: Option<str> = .None, rush: bool = false) -> Result<Option<str>,str>
+needs { agents.profile.Native, session.Native, std.sys.Env } {
+    if s.background_enabled || s.continuity_state.enabled || s.queued.is_empty() { return .Ok(.None) }
+    let contexts: Vec<str> = []
+    for entry in s.queued {
+        match tui.chat.agent_mention_context(s, cfg, entry) {
+            .Ok(context) => contexts.push(move context),
+            .Err(message) => {
+                if !rush {
+                    app.chat.park_queue(mut s)
+                    let _ = tui.chat.save_parked_steering(mut s)
+                    s.notice = "$message Use /unsent to recover queued guidance."
+                }
+                return .Ok(.None)
+            },
+        }
+    }
+    let fold = llm.engine.fold_developer(s.base, cfg.provider_json)
+    steer_boundary(mut s, body, assistant, rush, fold, contexts.view_of())
+}
+
+test "text steering appends previous reply and FIFO messages, including literal slash input" {
+    let s = app.chat.State { model: "fixture", history: [app.chat.Msg { role: "user", text: "first" }],
+        queued: ["  follow-up  ", "second", "/quit"] }
+    let body = r#"{"model":"fixture","messages":[{"role":"user","content":"first"}]}"#
+    let result = steer_boundary(mut s, body, .Some("draft answer"))
+    let .Ok(.Some(next)) = result else { assert false; return }
+    let doc = std.json.Cursor.new(next)
+    let raw = (doc.field("messages")?).raw()?
+    let messages = std.json.decode<Vec<app.chat.HistoryWireMessage>>(std.text.from_utf8_slice(raw)?)?
+    assert messages.len() == 5 && messages[1].role == "assistant" && messages[1].content == "draft answer"
+    assert messages[2].role == "user" && messages[2].content == "follow-up" && messages[3].content == "second"
+    assert messages[4].role == "user" && messages[4].content == "/quit" && s.queued.is_empty()
+}

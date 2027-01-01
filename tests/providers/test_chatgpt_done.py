@@ -48,7 +48,7 @@ def completed_only_fallback():
         ]]
         result = g.run('ask', 'Answer only in the completed response.')
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == (COMPLETED + '\n').encode(), (
+        assert result.stdout == (COMPLETED + '\n\n').encode(), (
             'completed response.output message content fallback',
             result.stdout, result.stderr)
         assert len(g.requests) == 1, g.requests
@@ -71,7 +71,7 @@ def normal_delta_no_duplicate():
         ]]
         result = g.run('ask', 'Answer with a normal streamed delta.')
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == (DELTA + '\n').encode(), (
+        assert result.stdout == (DELTA + '\n\n').encode(), (
             'completed snapshot duplicated the streamed delta',
             result.stdout, result.stderr)
         assert len(g.requests) == 1, g.requests

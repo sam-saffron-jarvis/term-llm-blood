@@ -30,8 +30,8 @@ BEFORE = (
     b"tail line"
 )
 
-ABOUT_MARKER = b"ABOUT-HIDDEN-n03-7c1f"
-ABOUT_SUMMARY = b"HIDDEN-SUMMARY-n03-4e2a"
+ABOUT_MARKER = b"ABOUT-HIDDEN-7c1f"
+ABOUT_SUMMARY = b"HIDDEN-SUMMARY-4e2a"
 
 REPLY = (
     "[FILE: target.txt]\n"
@@ -62,7 +62,7 @@ REPLY = (
     ">>>>>>> REPLACE\n"
     "[/FILE]\n"
     "[ABOUT]\n"
-    "ABOUT-HIDDEN-n03-7c1f HIDDEN-SUMMARY-n03-4e2a\n"
+    "ABOUT-HIDDEN-7c1f HIDDEN-SUMMARY-4e2a\n"
     "[/ABOUT]\n"
 )
 

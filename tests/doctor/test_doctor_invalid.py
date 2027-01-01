@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: reject malformed or unsupported config without leaking values or editing it."""
+"""Reject malformed or unsupported config without leaking values or editing it."""
 
 import json
 from pathlib import Path
@@ -10,19 +10,19 @@ import tempfile
 
 
 CASES = (
-    ("syntax", 'default_provider: a52_syntax_scalar_q7\n'
-               'providers: ["a52_syntax_flow_r8", }\n',
-     ("a52_syntax_scalar_q7", "a52_syntax_flow_r8")),
-    ("wrong root", "- a52_sequence_scalar_s9\n", ("a52_sequence_scalar_s9",)),
-    ("duplicate key", "default_provider: a52_duplicate_first_t1\n"
-                      "default_provider: a52_duplicate_second_u2\n",
-     ("a52_duplicate_first_t1", "a52_duplicate_second_u2")),
-    ("alias", "default_provider: &a52_alias_anchor_v3 a52_alias_scalar_w4\n"
-              "provider: *a52_alias_anchor_v3\n",
-     ("a52_alias_anchor_v3", "a52_alias_scalar_w4")),
-    ("multiple documents", "default_provider: a52_document_first_x5\n"
-                           "---\ndefault_provider: a52_document_second_y6\n",
-     ("a52_document_first_x5", "a52_document_second_y6")),
+    ("syntax", 'default_provider: syntax_scalar_q7\n'
+               'providers: ["syntax_flow_r8", }\n',
+     ("syntax_scalar_q7", "syntax_flow_r8")),
+    ("wrong root", "- sequence_scalar_s9\n", ("sequence_scalar_s9",)),
+    ("duplicate key", "default_provider: duplicate_first_t1\n"
+                      "default_provider: duplicate_second_u2\n",
+     ("duplicate_first_t1", "duplicate_second_u2")),
+    ("alias", "default_provider: &alias_anchor_v3 alias_scalar_w4\n"
+              "provider: *alias_anchor_v3\n",
+     ("alias_anchor_v3", "alias_scalar_w4")),
+    ("multiple documents", "default_provider: document_first_x5\n"
+                           "---\ndefault_provider: document_second_y6\n",
+     ("document_first_x5", "document_second_y6")),
 )
 
 
@@ -32,7 +32,7 @@ def file_identity(path):
 
 
 def check_case(exe, name, source, markers):
-    with tempfile.TemporaryDirectory(prefix="a52-invalid-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="invalid-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",

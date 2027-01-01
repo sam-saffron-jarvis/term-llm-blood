@@ -21,11 +21,11 @@ MAIN = '/v1/chat/completions'
 PROXY_TOKEN = 'synthetic-fixture-token-1234'
 NATIVE_TOKEN = 'synthetic-native-token-1234'
 DIRECT_TOKEN = 'synthetic-unused-direct-token-1234'
-CALL_ID = 'call_a33_guardrev'
+CALL_ID = 'call_guardrev'
 TARGET = 'guardian-result.txt'
-CONTENT = 'a33-approved-write'
+CONTENT = 'approved-write'
 PROMPT = f'Please write {CONTENT} into {TARGET}.'
-FINISHED = 'A33-FOREGROUND-FINISHED'
+FINISHED = 'FOREGROUND-FINISHED'
 
 
 @contextmanager
@@ -106,7 +106,7 @@ def check(binary, outcome):
     def native(*args):
         return respond('native', NATIVE_TOKEN, *args)
 
-    with tempfile.TemporaryDirectory(prefix='a33-guardrev-', dir=Path(__file__).resolve().parents[2]) as tmp:
+    with tempfile.TemporaryDirectory(prefix='guardrev-', dir=Path(__file__).resolve().parents[2]) as tmp:
         root = Path(tmp)
         bindir = root / 'bin'
         bindir.mkdir()
@@ -160,7 +160,7 @@ proxy:
         target = root / TARGET
         if outcome == 'allow':
             assert target.read_text(encoding='utf-8') == CONTENT
-            assert f'Wrote {len(CONTENT)} bytes.' in receipt['content']
+            assert receipt['content'] == f'Created new file: {target.resolve()} (1 lines).'
         else:
             assert not target.exists()
             assert 'denied' in receipt['content'].lower()

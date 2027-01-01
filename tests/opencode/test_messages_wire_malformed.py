@@ -8,7 +8,7 @@ from opencode_fixture import OC, msg
 
 
 MODEL = "opencode-go:qwen4-max-low"
-MARKER = "fixture-private-a15-anthropic-error"
+MARKER = "fixture-private-anthropic-error"
 TEXT = "Hello from Messages."
 
 

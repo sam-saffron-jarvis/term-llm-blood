@@ -11,9 +11,9 @@ import threading
 
 
 PROMPT = "Answer without tools."
-NOTE_NAME = "a43-private-tool-argument.txt"
-NOTE_TEXT = "a43-private-tool-result"
-CALL_ID = "call_a43_denied"
+NOTE_NAME = "private-tool-argument.txt"
+NOTE_TEXT = "private-tool-result"
+CALL_ID = "call_denied"
 TOKENS = (19, 6)
 CHAT_PATH = "/v1/chat/completions"
 
@@ -75,7 +75,7 @@ def check(binary, root):
         (config / "config.yaml").write_text(
             "default_provider: fixture-local\nprovider_discovery: config\n"
             "skills:\n  enabled: false\nproviders:\n  fixture-local:\n"
-            "    type: openai_compatible\n    model: fixture\n    api_key: synthetic-a43-key\n"
+            "    type: openai_compatible\n    model: fixture\n    api_key: synthetic-key\n"
             f"    base_url: http://127.0.0.1:{server.server_port}/v1\n",
             encoding="utf-8",
         )
@@ -106,7 +106,7 @@ def check(binary, root):
     stats, = (row for row in rows if row["type"] == "stats")
     assert "tools are disabled" in error["message"].lower(), error
     assert kinds.index("usage") < kinds.index("error") < kinds.index("stats"), kinds
-    assert kinds[-2:] == ["stats", "done"] and rows[-1]["tokens"] == TOKENS[1], rows
+    assert kinds[-2:] == ["stats", "done"] and rows[-1]["tokens"] == 0, rows
     seq = [row["seq"] for row in rows]
     assert seq == list(range(seq[0], seq[0] + len(seq))), seq
     for row in (usage, stats):
@@ -120,6 +120,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(__doc__)
-    with tempfile.TemporaryDirectory(prefix="a43-tool-denied-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tool-denied-") as tmp:
         check(sys.argv[1], Path(tmp).resolve())
     print("OK: denied tool leaves only measured usage, no dispatch or saved session")

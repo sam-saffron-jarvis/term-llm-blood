@@ -1,0 +1,45 @@
+namespace tools
+
+// Use the same invocation for native validation, approval and execution.
+// A failed parse is left untouched so the native validator reports it.
+pub fn shell_arguments(arguments: str, home: str = "") -> str {
+    fold_shell_arguments(arguments, home) catch { _ => arguments.clone() }
+}
+
+priv fn fold_shell_arguments(arguments: str, home: str) -> str fails { std.json.Bad, std.Malformed, providers.opencompat.ChatEncodeError } {
+    if providers.opencompat.chat_check_fragment(arguments)? != .Object { return arguments.clone() }
+    let fields = std.json.Cursor.new(arguments)
+    let command = ""
+    let work_dir = ""
+    let keys: Vec<str> = []
+    let kept = ""
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if keys.contains(key) { return arguments.clone() }
+        if key == "command" { command = field.value.as_str()? }
+        else if key == "working_dir" { work_dir = field.value.as_str()? }
+        else {
+            kept.push(",")
+            kept.push(std.json.encode(key))
+            kept.push(":")
+            kept.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        }
+        keys.push(move key)
+    }
+    // Do not normalize away a native validation failure.
+    if command.len() > 64 * 1024 || work_dir.len() > 4096 || command.contains("\x00") || work_dir.contains("\x00") {
+        return arguments.clone()
+    }
+    let .Some((rest, dir)) = shellcmd.leading_cd(command, work_dir, home) else { return arguments.clone() }
+    "{\"command\":${std.json.encode(rest)},\"working_dir\":${std.json.encode(dir)}$kept}"
+}
+
+test "shell cd normalization preserves non-path arguments and rejects ambiguous JSON" {
+    let args = r#"{"command":"cd 'two words' && printf hi","working_dir":"root","env":{"VAR":"1"},"timeout_seconds":10}"#
+    let expected = r#"{"command":"printf hi","working_dir":"root/two words","env":{"VAR":"1"},"timeout_seconds":10}"#
+    assert (fold_shell_arguments(args, "") ?? "") == expected
+    for invalid in [r#"{"command":"cd safe && pwd","command":"other"}"#,
+        r#"{"command":"cd safe && pwd","working_dir":42}"#, r#"{"command":"cd safe && pwd"}null"#] {
+        assert (fold_shell_arguments(invalid, "") ?? invalid) == invalid
+    }
+}

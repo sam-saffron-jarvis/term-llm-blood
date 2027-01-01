@@ -118,6 +118,6 @@ sessions:
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="blood-a34-gptlist-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-gptlist-") as tmp:
         check(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
     print("OK: native delegated ChatGPT catalog retains hidden IDs and honors both allowlists")

@@ -26,7 +26,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-import sessions_matrix as b8a
+import sessions_matrix as session_matrix
 
 from sessions_matrix import Mismatch, file_digest, ident, offline, read_only, require, schema, typed_rows
 
@@ -202,9 +202,9 @@ def logical_rows(db, table, generated, occupied, rewritten, revisions):
 
 def compare(actual, oracle, source, kind, start):
     if kind == 'sessions':
-        # Reuse B8a's checked session markers, precise row/DDL comparison,
+        # Reuse the session matrix's checked session markers, precise row/DDL comparison,
         # and FTS postings and MATCH checks (not physical FTS segments).
-        b8a.compare(actual, oracle)
+        session_matrix.compare(actual, oracle)
         return
     for name, db in (('native', actual), ('oracle', oracle)):
         check_final(db, kind, name)
@@ -239,7 +239,7 @@ def check_start(db, kind, expected):
 def attempt(binary, work, source, oracle, kind, expected):
     before, after = work / 'source.sqlite', work / 'upgraded.sqlite'
     originals = [file_snapshot(path) for path in (source, oracle)]
-    b8a.private_copy(source, before)
+    session_matrix.private_copy(source, before)
     staged = file_snapshot(before)
     home, tmp = work / 'home', work / 'tmp'
     home.mkdir(mode=0o700)
@@ -259,7 +259,7 @@ def attempt(binary, work, source, oracle, kind, expected):
         with read_only(before) as db:
             start = check_start(db, kind, expected)
         result = cli('migrate', before, after)
-        require(not list(work.glob('.db22-*')), 'migration leaked a private staging directory')
+        require(not list(work.glob('.dbcp-*')), 'migration leaked a private staging directory')
         if result.returncode:
             require(not os.path.lexists(after) and offline(after), 'refusal published a destination or sidecar')
             raise Mismatch(f'migration refused (status {result.returncode})')
@@ -273,7 +273,7 @@ def attempt(binary, work, source, oracle, kind, expected):
         require(result.returncode == 0 and result.stdout.strip() == expected_message, 'db check failed')
         require(cli('migrate', before, after).returncode != 0, 'existing destination accepted')
         require(file_snapshot(after) == committed, 'db check or refusal changed the destination')
-        require(not list(work.glob('.db22-*')), 'existing-destination refusal leaked staging')
+        require(not list(work.glob('.dbcp-*')), 'existing-destination refusal leaked staging')
         with read_only(after) as actual, read_only(oracle) as go, read_only(before) as vintage:
             compare(actual, go, vintage, kind, start)
     finally:
@@ -284,7 +284,7 @@ def attempt(binary, work, source, oracle, kind, expected):
 def run(executable, corpus, go_upgraded, cases):
     started = time.monotonic()
     failures = {}
-    with tempfile.TemporaryDirectory(prefix='b8b-matrix-', dir='/tmp') as root:
+    with tempfile.TemporaryDirectory(prefix='matrix-') as root:
         bindir = Path(root) / 'bin'
         bindir.mkdir(mode=0o700)
         binary = bindir / 'term-llm'
@@ -304,7 +304,7 @@ def run(executable, corpus, go_upgraded, cases):
     for message, names in failures.items():
         print(f'FAIL {len(names)} start(s) [{", ".join(names)}]: {message}')
     passed = len(cases) - sum(map(len, failures.values()))
-    print(f'B8b native-only Go parity: {passed}/{len(cases)} passed ({time.monotonic() - started:.1f}s)')
+    print(f'Native-only Go parity: {passed}/{len(cases)} passed ({time.monotonic() - started:.1f}s)')
     return int(bool(failures))
 
 

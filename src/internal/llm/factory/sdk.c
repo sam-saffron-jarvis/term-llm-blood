@@ -169,7 +169,7 @@ static void sdk_terminate(void) {
     (void)sdk_reap();
 }
 
-void pv_sdk_stop(void) {
+void provider_sdk_stop(void) {
     sdk_terminate();
     if (sdk.data) explicit_bzero(sdk.data, sdk.length);
     free(sdk.data);
@@ -178,8 +178,8 @@ void pv_sdk_stop(void) {
     sdk.status = SDK_FAIL;
 }
 
-/* Launch returns 0/-1; the poll status codes belong to pv_sdk_step. */
-int pv_sdk_begin(const char *packet, uint64_t ms) {
+/* Launch returns 0/-1; the poll status codes belong to provider_sdk_step. */
+int provider_sdk_begin(const char *packet, uint64_t ms) {
     struct sigaction child;
     if (sdk.data || !sdk_reap() || !packet || !ms || getuid() != geteuid() ||
         getgid() != getegid() || sigaction(SIGCHLD, NULL, &child) < 0 ||
@@ -270,7 +270,7 @@ static bool sdk_read_output(void) {
     return true;
 }
 
-unsigned pv_sdk_step(int keyboard, const char **data, size_t *length) {
+unsigned provider_sdk_step(int keyboard, const char **data, size_t *length) {
     bool key = false;
     if (sdk.status == SDK_PENDING) {
         sdk_check_exit();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A14 opencode-go Responses negatives stay off the native wire.
+"""Opencode-go Responses negatives stay off the native wire.
 
 Unsupported or mistyped suffixes, unknown Gemini variants, and invalid Qwen efforts stay SDK-only;
 this fixture ships no SDK sibling, so each ask fails with no HTTP. A supported
@@ -16,7 +16,7 @@ from opencode_fixture import OC, resp
 
 DISCOVERY = "/_proxy/client/v2/providers"
 RESPONSES = "/fixture/oc/responses"
-PROMPT = "a14 negative control prompt"
+PROMPT = "negative control prompt"
 CONTROL, CONTROL_MODEL, CONTROL_REPLY = "gpt-6-luna-low", "gpt-6-luna", "hello"
 
 SDK_ONLY = (
@@ -76,4 +76,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     main(Path(sys.argv[1]))
-    print("OK: A14 negative selectors stay SDK-only with no HTTP")
+    print("OK: negative selectors stay SDK-only with no HTTP")

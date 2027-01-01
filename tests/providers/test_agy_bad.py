@@ -21,7 +21,7 @@ CASES = {
 
 
 def check(source, mode, steps):
-    with tempfile.TemporaryDirectory(prefix='a35-bad-') as temp:
+    with tempfile.TemporaryDirectory(prefix='bad-') as temp:
         root = Path(temp)
         env = dict(TERM='dumb', NO_COLOR='1', LC_ALL='C.UTF-8',
                    TERM_LLM_SKIP_UPDATE_CHECK='1')
@@ -64,7 +64,7 @@ def check(source, mode, steps):
     assert not result.stdout.strip(), (mode, 'published output from failed ACP turn')
     assert result.stderr.strip(), (mode, 'missing error diagnostic')
     assert not any(value in result.stderr for value in
-                   (b'FINISHED', b'A35_PRIVATE_FAILURE_CANARY')), (
+                   (b'FINISHED', b'PRIVATE_FAILURE_CANARY')), (
         mode, 'diagnostic exposed peer-supplied text')
 
 

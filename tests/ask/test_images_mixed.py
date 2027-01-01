@@ -1,4 +1,4 @@
-"""A39: mixed text and PNG attachments on the native Blood Ollama route."""
+"""Mixed text and PNG attachments on the native Blood Ollama route."""
 
 import base64
 import os
@@ -9,9 +9,9 @@ import zlib
 from ask_images_fixture import SENTINEL, fixture
 
 
-QUESTION = 'A39: compare the evidence — exactly as supplied.'
-SYSTEM = 'A39 mixed-input system fixture.'
-PIPE = 'A39 inline pipe: café\n\n'
+QUESTION = 'Compare the evidence — exactly as supplied.'
+SYSTEM = 'Mixed-input system fixture.'
+PIPE = 'Inline pipe: café\n\n'
 INLINE_LIMIT = 16
 
 

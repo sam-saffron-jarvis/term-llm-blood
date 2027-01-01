@@ -8,7 +8,7 @@ from opencode_fixture import OC, answer, call
 
 
 MODEL = "kimi-k3.1-pro-fast"
-REASONING = "A13PrivateReasoningMarker"
+REASONING = "PrivateReasoningMarker"
 FILE_LINE = "Wharf 103 is open."
 FINAL = "The ferry is ready."
 

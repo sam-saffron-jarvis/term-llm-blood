@@ -48,11 +48,11 @@ def restrict_browser(context, origin):
 
 
 def screenshot(page, name):
-    directory = os.environ.get('B6A_SCREENSHOT_DIR')
+    directory = os.environ.get('WEB_AGENT_SCREENSHOT_DIR')
     if directory:
         dest = Path(directory).resolve()
         stage = Path(__file__).resolve().parents[2]
-        assert dest.is_relative_to(stage), 'B6A_SCREENSHOT_DIR must be inside stage'
+        assert dest.is_relative_to(stage), 'WEB_AGENT_SCREENSHOT_DIR must be inside stage'
         dest.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=dest / (name + '.png'), timeout=WAIT)
 
@@ -171,7 +171,7 @@ def run_browser(page, server, fx):
         assert page.url == chat_url
         assert len(fx.requests) == 1 and not read_events()
         assert not observed_posts(requests, '/approval')
-        screenshot(page, 'b6a-pending-reloaded')
+        screenshot(page, 'pending-reloaded')
 
         decide(page, reloaded_modal, session_id, 'Approve', 0, pending_ids)
         assistant_text(page, fx.read_answer)
@@ -180,7 +180,7 @@ def run_browser(page, server, fx):
         assert fx.read_value not in json.dumps(fx.requests[0])
         assert fx.read_value in receipt(fx.requests[1]['messages'], READ_ID, 'read_file',
                                         {'path': read_path.name})
-        screenshot(page, 'b6a-approved')
+        screenshot(page, 'approved')
 
         # Completion also fetches the selected session. Observe a *new* request
         # issued by the reloaded page, not the old document's in-flight response.
@@ -215,7 +215,7 @@ def run_browser(page, server, fx):
         assert not deny_events() and not read_events()
         assert sorted(p.name for p in fx.workspace.iterdir()) == original_entries
         assert page.url == chat_url
-        screenshot(page, 'b6a-denied')
+        screenshot(page, 'denied')
 
     assert len(observed_posts(requests, '/v1/responses')) == 3
     assert len(observed_posts(requests, '/approval')) == 2
@@ -237,13 +237,13 @@ def run_baseline(page, server, fx):
 
 def browser_check(executable, *, baseline=False):
     options = dict(profile=False, auth=False, base='/ui') if baseline else {}
-    screenshot_dir = os.environ.get('B6A_SCREENSHOT_DIR')
+    screenshot_dir = os.environ.get('WEB_AGENT_SCREENSHOT_DIR')
     with Fixture() as fx, fx.serve(executable, **options) as server:
         # The Playwright Node driver, not Chromium, creates the temporary
         # browser profile. Give both the disposable home and temp directory.
         env = dict(fx.env)
         if screenshot_dir:
-            env['B6A_SCREENSHOT_DIR'] = screenshot_dir
+            env['WEB_AGENT_SCREENSHOT_DIR'] = screenshot_dir
         with patch.dict(os.environ, env, clear=True), sync_playwright() as playwright:
             chromium_check(playwright, server, fx, baseline)
 

@@ -1,4 +1,4 @@
-"""Private loopback fixture for Blood-only A49 tests; importing starts nothing."""
+"""Private loopback fixture for Blood-only Chat Completions tests; importing starts nothing."""
 
 import http.client
 import json
@@ -72,7 +72,7 @@ class Scenario:
 
     def __enter__(self):
         try:
-            self._temp = tempfile.TemporaryDirectory(prefix="blood-a49-")
+            self._temp = tempfile.TemporaryDirectory(prefix="blood-")
             self.root = Path(self._temp.name)
             env = {"PATH": "/usr/bin:/bin", "TERM_LLM_SKIP_UPDATE_CHECK": "1"}
             for var, leaf in {

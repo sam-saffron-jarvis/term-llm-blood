@@ -60,7 +60,7 @@ def check(source):
 
         do_GET = do_POST = do_CONNECT = respond
 
-    with tempfile.TemporaryDirectory(prefix='a34-limits-') as temp, \
+    with tempfile.TemporaryDirectory(prefix='limits-') as temp, \
             HTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(temp)
         env = dict(TERM='dumb', NO_COLOR='1', TERM_LLM_SKIP_UPDATE_CHECK='1')

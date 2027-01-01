@@ -1,6 +1,6 @@
 #include "internal/app/proxy/proxy.h"
 
-int px_prefix(const char *s) {
+int proxy_prefix(const char *s) {
     if (!s || s[0] != '/')
         return 0;
 
@@ -14,7 +14,7 @@ int px_prefix(const char *s) {
 
     memcpy(mount, s + 1, len - 2);
     mount[len - 2] = '\0';
-    int valid = px_name(mount);
+    int valid = proxy_name(mount);
     free(mount);
     return valid;
 }

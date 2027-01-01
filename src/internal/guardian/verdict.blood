@@ -1,0 +1,109 @@
+namespace guardian
+
+// Go's classifyDecision: three independent gates, each needing a known choice
+// at or above the confidence floor. Anything missing or unknown is not a
+// verdict at all.
+
+priv struct Verdict {
+    risk: str,
+    authorization: str,
+    allowed: bool,
+    rationale: str,
+}
+
+priv struct Gate {
+    id: str,
+    choices: Vec<str>,
+    allowed: Vec<str>,
+}
+
+priv fn gates() -> Vec<Gate> {
+    [
+        Gate { id: "risk_level", choices: ["low", "medium", "high", "critical"], allowed: ["low", "medium"] },
+        Gate { id: "user_authorization", choices: ["explicit", "implied", "insufficient", "unknown"], allowed: ["explicit", "implied"] },
+        Gate { id: "outcome", choices: ["allow", "deny"], allowed: ["allow"] },
+    ]
+}
+
+// Go's %g for the probabilities seen here.
+priv fn number(value: f64) -> str {
+    let shown = "$value"
+    if shown.ends_with(".0") { shown[0..shown.len() - 2].clone() } else { shown }
+}
+
+priv fn authority(choice: str) -> str {
+    match choice {
+        "explicit" => "high",
+        "implied" => "medium",
+        "insufficient" => "low",
+        _ => "unknown",
+    }
+}
+
+priv fn judge(response: classify.Response, threshold: f64) -> Result<Verdict,str> {
+    let details: Vec<str> = []
+    let failed: Vec<str> = []
+    let risk = ""
+    let authorization = ""
+    for gate in gates() {
+        let id = gate.id
+        let .Some(answer) = classify.answer(response, id) else {
+            return .Err("guardian classify $id requires a choice and confidence")
+        }
+        let .Some(choice) = answer.choice else { return .Err("guardian classify $id requires a choice and confidence") }
+        let .Some(confidence) = answer.confidence else { return .Err("guardian classify $id requires a choice and confidence") }
+        if answer.kind != "choice" { return .Err("guardian classify $id requires a choice and confidence") }
+        if !gate.choices.contains(choice) || !classify.unit_interval(confidence) {
+            return .Err("guardian classify $id has invalid choice or confidence")
+        }
+        if answer.foreign { return .Err("guardian classify $id has incompatible answer fields") }
+        let shown = number(confidence)
+        details.push("$id=$choice confidence=$shown")
+        if !gate.allowed.contains(choice) { failed.push(id.clone()) }
+        if confidence < threshold { failed.push("$id confidence") }
+        if id == "risk_level" { risk = choice.clone() }
+        if id == "user_authorization" { authorization = authority(choice) }
+    }
+    let found = std.text.join(details, "; ")
+    let floor = number(threshold)
+    let closed = if failed.is_empty() { "none" } else { std.text.join(failed, ", ") }
+    .Ok(Verdict { risk: risk, authorization: authorization, allowed: failed.is_empty(),
+        rationale: "$found; min_confidence=$floor; failed gates: $closed" })
+}
+
+// Go's Decision JSON, which the native gate checks again before acting.
+priv fn verdict_json(verdict: Verdict) -> str {
+    let risk = app.ask.json_string(verdict.risk)
+    let authorization = app.ask.json_string(verdict.authorization)
+    let rationale = app.ask.json_string(verdict.rationale)
+    let outcome = if verdict.allowed { "allow" } else { "deny" }
+    "{\"risk_level\":$risk,\"user_authorization\":$authorization,\"outcome\":\"$outcome\",\"rationale\":$rationale}"
+}
+
+priv fn answers(risk: str, authorization: str, outcome: str, confidence: str = "0.9") -> Result<classify.Response,str> {
+    let body = "{\"model\":\"jev-1\",\"answers\":{"
+    let items = [("outcome", outcome.clone()), ("risk_level", risk.clone()), ("user_authorization", authorization.clone())]
+    let first = true
+    for (id, choice) in items {
+        if !first { body.push(",") }
+        first = false
+        body.push("\"$id\":{\"type\":\"choice\",\"choice\":\"$choice\",\"confidence\":$confidence}")
+    }
+    body.push("}}")
+    classify.decode(body, classify.Request { state: "{}", model: "jev-latest", questions: questions() })
+}
+
+test "every classify gate and the confidence floor must pass" {
+    let good = judge(answers("low", "explicit", "allow").value()?, 0.15).value()?
+    assert good.allowed && good.authorization == "high"
+    assert good.rationale == "risk_level=low confidence=0.9; user_authorization=explicit confidence=0.9; outcome=allow confidence=0.9; min_confidence=0.15; failed gates: none"
+    assert judge(answers("medium", "implied", "allow", "1").value()?, 1.0).value()?.allowed
+    for (risk, authorization, outcome) in [("high", "explicit", "allow"), ("low", "insufficient", "allow"),
+        ("low", "unknown", "allow"), ("low", "explicit", "deny"), ("critical", "explicit", "allow")] {
+        assert !judge(answers(risk, authorization, outcome).value()?, 0.15).value()?.allowed
+    }
+    let unsure = judge(answers("low", "explicit", "allow", "0.1").value()?, 0.15).value()?
+    assert !unsure.allowed && unsure.rationale.ends_with("failed gates: risk_level confidence, user_authorization confidence, outcome confidence")
+    assert judge(answers("safe", "explicit", "allow").value()?, 0.15).is_err()
+    assert judge(answers("low", "explicit", "maybe").value()?, 0.15).is_err()
+}

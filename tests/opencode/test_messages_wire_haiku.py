@@ -30,7 +30,7 @@ def check(binary):
                 assert body["output_config"] == {"effort": "high"}, body
             else:
                 assert "output_config" not in body, body
-            assert [tool["name"] for tool in body["tools"]] == ["read_file"], body
+            assert [tool["name"] for tool in body["tools"]] == ["manage_workspace", "read_file"], body
             assert "tool_choice" not in body, body
 
 

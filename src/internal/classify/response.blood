@@ -1,0 +1,132 @@
+namespace classify
+
+// Go's Response.Validate, and stricter about shape: duplicate keys anywhere in
+// the reply are rejected instead of letting the last one win.
+
+pub struct Answer {
+    pub id: str,
+    pub kind: str = "",
+    pub choice: Option<str> = .None,
+    pub confidence: Option<f64> = .None,
+    /// A score or noul value, which a choice answer must not carry.
+    pub foreign: bool = false,
+}
+
+pub struct Response {
+    pub model: str,
+    pub answers: Vec<Answer>,
+    /// The answers object as received, for the escalation record.
+    pub answers_json: str = "",
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+}
+
+pub fn answer(response: Response, id: str) -> Option<Answer> {
+    for item in response.answers {
+        if item.id == id {
+            return .Some(Answer { id: item.id.clone(), kind: item.kind.clone(),
+                choice: match item.choice { .Some(value) => .Some(value.clone()), .None => .None },
+                confidence: match item.confidence { .Some(value) => .Some(value), .None => .None },
+                foreign: item.foreign })
+        }
+    }
+    .None
+}
+
+pub fn decode(body: str, request: Request) -> Result<Response,str> {
+    if body.len() > 1048576 { return .Err("classify: response is too large") }
+    let (syntax_error, _) = llm.engine.tool_args_json_error(body)
+    if !syntax_error.is_empty() { return .Err("typesafe: decode classify response: invalid JSON") }
+    let response = response_decode(body) catch {
+        std.json.Bad { .. } => return .Err("typesafe: decode classify response: unexpected JSON shape"),
+        std.Malformed { .. } => return .Err("typesafe: decode classify response: invalid encoding"),
+    }
+    let checked = response?
+    if checked.model.trim().is_empty() { return .Err("classify: response missing model") }
+    if checked.answers.is_empty() { return .Err("classify: response missing answers") }
+    for question in request.questions {
+        let .Some(found) = answer(checked, question.id) else {
+            return .Err("classify: response missing answer for question \"${question.id}\"")
+        }
+        if found.kind != "choice" { return .Err("classify: answer \"${question.id}\" type does not match question type \"choice\"") }
+        if found.choice.is_none() { return .Err("classify: answer \"${question.id}\" missing choice") }
+        if found.confidence is .Some(value) && !unit_interval(value) {
+            return .Err("classify: answer \"${question.id}\" confidence must be between 0 and 1")
+        }
+    }
+    .Ok(move checked)
+}
+
+pub fn unit_interval(value: f64) -> bool { value >= 0.0 && value <= 1.0 }
+
+priv fn present(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match object.opt_field(key)? {
+        .Some(value) => {
+            if value.kind()? == .Null { .None } else { .Some(value) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn response_decode(body: str) -> Result<Response,str> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(body)
+    if root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? {
+        return .Err("typesafe: decode classify response: expected one object without duplicate keys")
+    }
+    let out = Response { model: "", answers: [] }
+    if (present(root, "model")?) is .Some(model) { out.model = model.as_str()? }
+    if (present(root, "usage")?) is .Some(usage) {
+        if (present(usage, "input_tokens")?) is .Some(value) { out.input_tokens = value.as_u64()? }
+        if (present(usage, "output_tokens")?) is .Some(value) { out.output_tokens = value.as_u64()? }
+    }
+    let .Some(answers) = present(root, "answers")? else { return .Ok(move out) }
+    if answers.kind()? != .Object { return .Err("typesafe: decode classify response: answers must be an object") }
+    out.answers_json = std.text.from_utf8_slice(answers.raw()?)?
+    let fields = answers.clone()
+    while (fields.next_field()?) is .Some(field) {
+        let value = field.value
+        if value.kind()? != .Object { return .Err("typesafe: decode classify response: answer must be an object") }
+        let item = Answer { id: field.key_str()?.clone() }
+        if (present(value, "type")?) is .Some(kind) { item.kind = kind.as_str()? }
+        if (present(value, "choice")?) is .Some(choice) { item.choice = .Some(choice.as_str()?) }
+        if (present(value, "confidence")?) is .Some(confidence) { item.confidence = .Some(confidence.as_f64()?) }
+        item.foreign = present(value, "score")?.is_some() || present(value, "noul")?.is_some()
+        if (present(value, "probabilities")?) is .Some(probabilities) {
+            let entries = probabilities.clone()
+            while (entries.next_field()?) is .Some(entry) {
+                if !unit_interval(entry.value.as_f64()?) {
+                    return .Err("classify: answer probability must be between 0 and 1")
+                }
+            }
+        }
+        out.answers.push(move item)
+    }
+    .Ok(move out)
+}
+
+priv fn response_fixture() -> Request {
+    Request { state: "{}", model: "jev-latest", questions: [Question { id: "outcome", instructions: "x", criteria: [Choice { id: "allow", meaning: "y" }] }] }
+}
+
+test "responses must answer every question with a well formed choice" {
+    let valid = r#"{"model":"jev-1","answers":{"outcome":{"type":"choice","choice":"allow","confidence":0.5,"probabilities":{"allow":1}}},"usage":{"input_tokens":3,"output_tokens":4}}"#
+    let found = decode(valid, response_fixture()).value()?
+    assert found.model == "jev-1" && found.input_tokens == 3 && found.output_tokens == 4
+    let .Some(chosen) = answer(found, "outcome") else { assert false; return }
+    assert chosen.choice == .Some("allow")
+    for bad in [
+        "", "not json", "[]", "{}", "$valid$valid",
+        valid.replace("\"model\":\"jev-1\",", ""),
+        valid.replace("\"outcome\"", "\"other\""),
+        valid.replace("\"type\":\"choice\"", "\"type\":\"score\""),
+        valid.replace("\"choice\":\"allow\"", "\"choice\":null"),
+        valid.replace("\"choice\":\"allow\"", "\"choice\":7"),
+        valid.replace("\"choice\":\"allow\"", "\"choice\":\"deny\",\"choice\":\"allow\""),
+        valid.replace("0.5", "1.5"),
+        valid.replace("0.5", "\"high\""),
+        valid.replace("{\"allow\":1}", "{\"allow\":null}"),
+        valid.replace("{\"allow\":1}", "{\"allow\":2}"),
+    ] {
+        assert decode(bad, response_fixture()).is_err()
+    }
+}

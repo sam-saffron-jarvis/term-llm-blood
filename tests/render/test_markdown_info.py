@@ -30,20 +30,22 @@ with Info(items=SUGGESTIONS, cols=80, rows=24, parts=[TABLE]) as s:
     s.send('i')
     expect_grid(s)
 
-    # Match fresh output after the resize, not content from the wide frame.
-    narrow_start = s.offset
-    s.resize(20, 24)
-    for part in ('Name: Alpha', 'Description:', 'Review the', 'archived snapshot',
-                 'Owner: Platform', '─' * 19,
-                 'Name: Beta', 'Description:', 'Retry after', 'cleanup',
-                 'Owner: Client', FOOTER):
-        s.expect(part)
-    narrow_frame = s.text[narrow_start:s.offset]
-    assert not any(border in narrow_frame for border in '┌│└'), narrow_frame
-    assert '| Name |' not in narrow_frame, narrow_frame
+    # Resize immediately on the footer: a resize during the end of paint must
+    # still be noticed by the idle input wait. Repeat without sending any keys.
+    for _ in range(5):
+        narrow_start = s.offset
+        s.resize(20, 24)
+        for part in ('Name: Alpha', 'Description:', 'Review the', 'archived snapshot',
+                     'Owner: Platform', '─' * 19,
+                     'Name: Beta', 'Description:', 'Retry after', 'cleanup',
+                     'Owner: Client', FOOTER):
+            s.expect(part)
+        narrow_frame = s.text[narrow_start:s.offset]
+        assert not any(border in narrow_frame for border in '┌│└'), narrow_frame
+        assert '| Name |' not in narrow_frame, narrow_frame
 
-    s.resize(80, 24)
-    expect_grid(s)
+        s.resize(80, 24)
+        expect_grid(s)
 
     # Enter dismisses Info; it must not approve the highlighted suggestion.
     s.send(b'\r')

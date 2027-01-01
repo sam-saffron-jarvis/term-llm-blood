@@ -1,4 +1,4 @@
-"""A39 g38: send literal-file and piped PNGs through the same Ollama journey."""
+"""Send literal-file and piped PNGs through the same Ollama journey."""
 
 import base64
 import binascii
@@ -19,8 +19,8 @@ NATIVE = "/api/chat"
 COMPAT = "/v1/chat/completions"
 PNG_URL = "data:image/png;base64,"
 MODEL = "fixture"
-PROMPT = 'A39 screenshot: What color is the "upper-left" pixel?'
-REPLY = "A39_PNG_RECEIVED"
+PROMPT = 'Screenshot: What color is the "upper-left" pixel?'
+REPLY = "PNG_RECEIVED"
 
 
 def tiny_png():
@@ -46,7 +46,7 @@ def inference_reply(endpoint):
                 "done": True, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1}
         return "application/x-ndjson", (json_bytes(first) + b"\n", json_bytes(last) + b"\n")
 
-    header = {"id": "a39-fixture", "model": MODEL, "object": "chat.completion.chunk"}
+    header = {"id": "fixture", "model": MODEL, "object": "chat.completion.chunk"}
     first = dict(header, choices=[{"index": 0, "finish_reason": None,
                                    "delta": {"role": "assistant", "content": REPLY}}])
     last = dict(header, choices=[{"index": 0, "finish_reason": "stop", "delta": {}}])
@@ -154,7 +154,7 @@ def run_case(executable, source):
     assert source in ("file", "stdin"), "choose file or stdin"
     assert os.path.isabs(executable), f"{source}: executable must be an absolute path"
     png = tiny_png()
-    with tempfile.TemporaryDirectory(prefix="term-llm-a39-", dir="/tmp") as temp, \
+    with tempfile.TemporaryDirectory(prefix="term-llm-") as temp, \
             HTTPServer(("127.0.0.1", 0), OllamaFixture) as server:
         root = Path(temp).resolve()
         env = {key: str(root / leaf) for key, leaf in {

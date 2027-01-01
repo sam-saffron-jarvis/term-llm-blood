@@ -1,4 +1,4 @@
-"""Synthetic attachment oracle on B6a's real streaming loopback provider.
+"""Synthetic attachment oracle on the web agent fixture's real streaming loopback provider.
 
 The selected files live outside the configured workspace. The model reply is
 released only after the provider has checked the combined multimodal turn;
@@ -13,7 +13,7 @@ import zlib
 
 from web_agent_fixture import (
     CONTINUE_PROMPT, READ_FILE, READ_ID, READ_PROMPT, SYSTEM,
-    Fixture as B6AFixture, last_user, receipt, text_content, tool_call, tool_names,
+    Fixture as WebAgentFixture, last_user, receipt, text_content, tool_call, tool_names,
 )
 
 ATTACH_PROMPT = 'Review these two attached samples and report the calibration marker.'
@@ -60,8 +60,8 @@ def _png_pixels(data):
     return b''.join(rows[i + 1:i + stride] for i in range(0, len(rows), stride))
 
 
-class Fixture(B6AFixture):
-    """Default scenario: attach, optionally approve one B6a read, and continue.
+class Fixture(WebAgentFixture):
+    """Default scenario: attach, optionally approve one web agent read, and continue.
 
     The inherited ``reply=`` override, ``serve()``, and request capture are
     also usable for control cases and comparisons against older executables.

@@ -71,7 +71,7 @@ class WhisperHandler(BaseHTTPRequestHandler):
 
 
 def run_case(executable, *, framing):
-    with TemporaryDirectory(prefix="term-llm-a47-framing-") as temp:
+    with TemporaryDirectory(prefix="term-llm-framing-") as temp:
         root = Path(temp)
         env = {"TERM": "dumb", "NO_COLOR": "1", "TERM_LLM_SKIP_UPDATE_CHECK": "1"}
         for key in (

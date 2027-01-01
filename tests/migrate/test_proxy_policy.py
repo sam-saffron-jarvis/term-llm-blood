@@ -52,7 +52,7 @@ def prepare(src, document):
 
 
 def main(binary):
-    with TemporaryDirectory(prefix='b8b-plan-', dir='/tmp') as tmp:
+    with TemporaryDirectory(prefix='plan-') as tmp:
         cli = IsolatedCLI(binary, Path(tmp))
         for name, accepted, document in plans():
             src, dst = cli.cwd / f'{name}.sqlite', cli.cwd / f'{name}.out'

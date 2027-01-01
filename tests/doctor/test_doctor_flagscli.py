@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: scoped doctor flags, sanitized usage failures, and read-only CLI behavior."""
+"""Scoped doctor flags, sanitized usage failures, and read-only CLI behavior."""
 
 import json
 from pathlib import Path
@@ -8,8 +8,8 @@ import sys
 import tempfile
 
 
-VALUE = "a52-flags-private-scalar"
-INPUT = "a52-flags-private-operand"
+VALUE = "flags-private-scalar"
+INPUT = "flags-private-operand"
 REPORT = {
     "findings": [],
     "ran": ["config"],
@@ -18,7 +18,7 @@ REPORT = {
 
 
 def check(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-flags-", dir="/tmp") as scratch:
+    with tempfile.TemporaryDirectory(prefix="flags-") as scratch:
         root = Path(scratch)
         env = {
             "PATH": "/usr/bin:/bin",

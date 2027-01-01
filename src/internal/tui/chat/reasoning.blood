@@ -1,0 +1,148 @@
+namespace tui.chat
+
+pub fn information_init(cfg: cmd.CliConfig) -> Information needs { std.sys.Env } {
+    let policy = cfg.chat_reasoning
+    let debug = std.text.lower((std.sys.Env.var_non_empty("TERM_LLM_SHOW_RAW_REASONING") ?? "").trim())
+    let raw = debug == "1" || debug == "true" || debug == "yes" || debug == "y" || debug == "on"
+    Information {
+        reasoning_mode: if raw { "raw" } else { policy.display.clone() },
+        reasoning_raw: raw || policy.raw,
+        reasoning_source: if raw { "all" } else { policy.source.clone() },
+        reasoning_history: policy.history.clone(),
+        reasoning_status: policy.status.clone(),
+        reasoning_persist_summaries: policy.persist_summaries,
+        reasoning_extract_titles: policy.extract_titles,
+        cache_lifetime: cfg.prompt_cache.clone(),
+        cache_default: cfg.prompt_cache.clone(),
+    }
+}
+
+pub fn reasoning_live(mut s: app.chat.State, stream: app.ask.Stream) {
+    let raw = stream.turn.reasoning
+    let limit = if stream.reasoning_summary { 32768u64 } else { 65536u64 }
+    let end = raw.floor_char_boundary(std.num.min(raw.len(), limit))
+    s.information.live_reasoning = raw[..end].clone()
+    s.information.live_reasoning_summary = stream.reasoning_summary
+}
+
+priv fn reasoning_mode(info: Information) -> str {
+    match info.reasoning_mode {
+        "off" | "status" | "collapsed" | "expanded" => info.reasoning_mode.clone(),
+        "raw" if info.reasoning_raw => "raw",
+        _ => "collapsed",
+    }
+}
+
+priv fn command_thinking(mut s: app.chat.State, call: SlashCall) -> Result<CommandResult,str> {
+    let mode = if call.args.is_empty() {
+        match reasoning_mode(s.information) {
+            "expanded" => "off",
+            "off" => "collapsed",
+            _ => "expanded",
+        }
+    } else { std.text.lower(call.args[0].trim()) }
+    if mode == "auto" { mode = "collapsed" }
+    if mode != "off" && mode != "status" && mode != "collapsed" && mode != "expanded" && mode != "raw" {
+        return .Err("Usage: /thinking [off|status|collapsed|expanded|raw]")
+    }
+    if mode == "raw" && !s.information.reasoning_raw {
+        return .Err("Raw reasoning is disabled. Set reasoning.raw=true or TERM_LLM_SHOW_RAW_REASONING=1 to allow it.")
+    }
+    s.information.reasoning_mode = mode.clone()
+    s.information.reasoning_expanded = Map.new<u64,bool>()
+    s.information.live_reasoning_expanded = .None
+    s.cached_cols = 0
+    let label = if mode == "raw" { "raw visible" } else { mode.clone() }
+    s.notice = "Reasoning display: $label"
+    .Ok(.Handled)
+}
+
+priv fn reasoning_visible(info: Information, summary: bool) -> bool {
+    if !summary && info.reasoning_source == "summary_only" { return false }
+    let mode = reasoning_mode(info)
+    mode != "off" && mode != "status" && info.reasoning_history != "none" && info.reasoning_history != "transcript_only"
+}
+
+priv fn reasoning_default_expanded(info: Information) -> bool {
+    let mode = reasoning_mode(info)
+    info.reasoning_history == "expanded" || mode == "expanded" || mode == "raw"
+}
+
+priv fn reasoning_title_body(text: str, summary: bool) -> (str, str) {
+    let trimmed = text.trim()
+    if summary && trimmed.starts_with("**") {
+        let end = trimmed.find_from("**", 2) ?? 0
+        if end > 2 {
+            let title = trimmed[2..end].trim()
+            let tail = trimmed[end + 2..]
+            if !title.is_empty() && !title.contains("\n") && !title.ends_with(":") && (tail.is_empty() || tail.starts_with("\n")) {
+                return (app.ask.status_single_line(title), tail.trim().clone())
+            }
+        }
+    }
+    ("", trimmed.clone())
+}
+
+priv fn reasoning_block(info: Information, text: str, summary: bool, expanded: Option<bool>, cols: u64, color: bool) -> Vec<str>
+needs { render.markdown.Parser } {
+    if text.trim().is_empty() || !reasoning_visible(info, summary) { return [] }
+    let open = expanded ?? reasoning_default_expanded(info)
+    let (title, body) = reasoning_title_body(app.ask.ask_clean(text), summary && info.reasoning_extract_titles)
+    if title.is_empty() && body.is_empty() { return [] }
+    let label = if !title.is_empty() { title.clone() }
+        else if !summary && reasoning_mode(info) == "raw" { "Raw thinking" }
+        else { "Thought" }
+    let marker = if open { "▾" } else { "▸" }
+    let rows: Vec<str> = [ui.info.screen_fit(ui.info.style("muted", "$marker $label", color), cols)]
+    if open {
+        let lines = history_markdown(body, cols, color, true)
+        rows.append_move(move lines)
+    }
+    rows
+}
+
+pub fn reasoning_status(s: app.chat.State) -> str {
+    let info = s.information
+    if !s.busy || !s.partial.is_empty() || reasoning_mode(info) == "off" || info.reasoning_status == "none" ||
+        (!info.live_reasoning_summary && info.reasoning_source == "summary_only") { return "" }
+    let (title, _) = reasoning_title_body(info.live_reasoning, info.live_reasoning_summary && info.reasoning_extract_titles)
+    if !title.is_empty() { return title }
+    if info.reasoning_status == "summary" && info.live_reasoning_summary {
+        return ui.info.screen_fit(app.ask.status_single_line(info.live_reasoning), 80)
+    }
+    ""
+}
+
+priv fn handle_thinking(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str> {
+    command_thinking(mut s, call)
+}
+
+pub fn reasoning_turn_begin(mut s: app.chat.State) {
+    s.information.live_reasoning = ""
+    s.information.live_reasoning_summary = false
+    s.information.live_reasoning_expanded = .None
+}
+
+pub fn collect_turn_information(mut s: app.chat.State, mut answer: app.chat.Msg, stream: app.ask.Stream) {
+    reasoning_live(mut s, stream)
+    if reasoning_visible(s.information, stream.reasoning_summary) && (!stream.reasoning_summary || s.information.reasoning_persist_summaries) {
+        answer.reasoning = s.information.live_reasoning.clone()
+        answer.reasoning_summary = stream.reasoning_summary
+        if s.information.live_reasoning_expanded is .Some(open) {
+            s.information.reasoning_expanded.insert(s.history.len(), open)
+        }
+    }
+    answer.cached_input = stream.cached_input_tokens
+    answer.cache_write = stream.cache_write_tokens
+}
+
+pub fn information_reset(mut s: app.chat.State) {
+    s.information.reasoning_expanded = Map.new<u64,bool>()
+    s.information.reasoning_rows = Map.new<u64,u64>()
+    s.information.viewport_rows = 0
+    reasoning_turn_begin(mut s)
+    s.information.system_length = .None
+    s.information.cache_lifetime = s.information.cache_default.clone()
+    s.information.cache_long_pause = false
+    s.information.cache_last_request = 0
+}

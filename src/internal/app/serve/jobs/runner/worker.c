@@ -47,7 +47,7 @@ int named_job_worker_input(json_t *config) {
         return -1;
     int fd = -1;
     if (json_dumpb(config, bytes, len, JSON_COMPACT) != len ||
-        (fd = relocate(memfd_create("b7a-job-input", MFD_CLOEXEC | MFD_ALLOW_SEALING))) < 0)
+        (fd = relocate(memfd_create("named-job-input", MFD_CLOEXEC | MFD_ALLOW_SEALING))) < 0)
         goto done;
     for (size_t off = 0; off < len;) {
         ssize_t n = write(fd, bytes + off, len - off);

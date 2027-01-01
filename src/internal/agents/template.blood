@@ -1,0 +1,251 @@
+namespace agents
+
+pub struct TemplateContext {
+    pub cwd: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub platform: str = "",
+    pub files: Vec<str> = [],
+    pub project_instructions: str = "",
+    pub resource_dir: str = "",
+    pub handover_dir: str = "",
+    pub handover_path: str = "",
+    pub host_facts: str = "",
+    pub host_notes: str = "",
+    pub file_tracking: bool = false,
+}
+
+priv const TRACKING_INSTRUCTIONS: str = "## Filesystem tracking\n\n- `affected_paths` only bounds pre/post inspection. It is not a write permission and never attributes detected effects.\n- Before running a command that deliberately edits task files, add `output_claims` with `kind: transform`.\n- Use `kind: generate` only for deliberate task deliverables (including a new deliverable or lockfile), not merely because a command creates files.\n- Use `kind: materialize` for clone, checkout, install, download, extraction, and initial copy operations. Materialized content is presented separately and has no authored line totals.\n- Split materialization and later adaptation into separate shell calls when an adaptation diff matters.\n- Unclaimed transitions are observations, not agent changes. Git state, ignore state, path specificity, and prior session paths cannot create attribution."
+
+priv struct TemplateSlot {
+    start: u64,
+    end: u64,
+    expr: str,
+}
+
+priv fn template_slots(text: str) -> Vec<TemplateSlot> {
+    let slots: Vec<TemplateSlot> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let start = text.find_from("{{", at) ?? text.len()
+        if start == text.len() { break }
+        let body = start + 2
+        let close = body
+        while close < text.len() && text.byte(close) != '{' && text.byte(close) != '}' { close += 1 }
+        at = if close == body { start + 1 } else { close }
+        if close + 1 >= text.len() || text.byte(close) != '}' || text.byte(close + 1) != '}' { continue }
+        at = close + 2
+        slots.push(TemplateSlot { start: start, end: at, expr: text[body..close].trim() })
+    }
+    move slots
+}
+
+pub fn template_mentions(text: str, name: str) -> bool {
+    for slot in template_slots(text) {
+        if slot.expr == name { return true }
+    }
+    false
+}
+
+priv fn substitute_template(text: str, slots: Vec<TemplateSlot>, values: Map<str,str>) -> str {
+    let out = ""
+    let copied: u64 = 0
+    for slot in slots {
+        if values.get_view(slot.expr) is .Some(value) {
+            out.push(text[copied..slot.start])
+            out.push(value)
+            copied = slot.end
+        }
+    }
+    out.push(text[copied..])
+    // Go unescapes only after processing ordinary placeholders, including
+    // escaped examples contained in substituted values. Never rescan them.
+    let expanded = ""
+    copied = 0
+    for slot in template_slots(out) {
+        if !slot.expr.starts_with("!") { continue }
+        let literal = slot.expr[1..].trim()
+        if literal.is_empty() { continue }
+        expanded.push(out[copied..slot.start])
+        expanded.push("{{")
+        expanded.push(literal)
+        expanded.push("}}")
+        copied = slot.end
+    }
+    expanded.push(out[copied..])
+    move expanded
+}
+
+// Environment directives are deliberately not evaluated: bundle text is not
+// authorization to send process credentials to a provider. File directives
+// are resolved separately through the bundle's confined reader.
+pub fn expand_template(text: str, ctx: TemplateContext) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process } {
+    let slots = template_slots(text)
+    if slots.is_empty() { return text.clone() }
+    let values = Map.new<str,str>()
+    let cwd = if ctx.cwd.is_empty() { std.sys.cwd() ?? "" } else { std.path.normalize(ctx.cwd) }
+    let provider = ctx.provider.trim()
+    let model = ctx.model.trim()
+    let platform = ctx.platform.trim()
+    let llm = if provider.is_empty() { model.clone() } else if model.is_empty() { provider.clone() } else { "$provider:$model" }
+    let git: Option<Vec<str>> = .None
+    let times: Option<(str,str,str)> = .None
+    for slot in slots {
+        let name = slot.expr
+        if values.contains(name) { continue }
+        let value = match name {
+            "cwd" => cwd.clone(),
+            "cwd_name" => std.path.file_name(cwd) ?? cwd.clone(),
+            "home" => std.sys.Env.var("HOME") ?? "",
+            "user" => std.sys.Env.var("USER") ?? "",
+            "platform" if !platform.is_empty() => platform.clone(),
+            "provider" if !provider.is_empty() => provider.clone(),
+            "model" if !model.is_empty() => model.clone(),
+            "provider_model" if !llm.is_empty() => llm.clone(),
+            "git_branch" | "git_repo" => {
+                if git.is_none() {
+                    let raw = instruction_git_output(cwd, ["rev-parse", "--abbrev-ref", "HEAD", "--show-toplevel"])
+                    git = .Some(raw.trim().split("\n"))
+                }
+                if git is .Some(lines) && lines.len() >= 2 {
+                    if name == "git_branch" { lines[0].trim() }
+                    else { std.path.file_name(lines[lines.len() - 1].trim()) ?? "" }
+                } else { "" }
+            },
+            "git_diff_stat" => {
+                let unstaged = instruction_git_output(cwd, ["diff", "--stat", "--stat-width=80", "--no-color", "--no-ext-diff", "--no-textconv"])
+                let staged = instruction_git_output(cwd, ["diff", "--cached", "--stat", "--stat-width=80", "--no-color", "--no-ext-diff", "--no-textconv"])
+                let diff = ""
+                if !staged.is_empty() { diff.push("Staged changes:\n$staged") }
+                if !unstaged.is_empty() {
+                    if !diff.is_empty() { diff.push("\nUnstaged changes:\n") }
+                    diff.push(unstaged)
+                }
+                diff.trim()
+            },
+            "files" => {
+                let names: Vec<str> = []
+                for file in ctx.files { names.push(std.path.file_name(file) ?? file.clone()) }
+                std.text.join(names, ", ")
+            },
+            "file_count" => "${ctx.files.len()}",
+            "os" => if std.os.macos() { "darwin" } else { "linux" },
+            "host_facts" => ctx.host_facts.clone(),
+            "host_notes" => ctx.host_notes.clone(),
+            "agents" => ctx.project_instructions.clone(),
+            "resource_dir" => ctx.resource_dir.clone(),
+            "handover_dir" => ctx.handover_dir.clone(),
+            "handover_path" => ctx.handover_path.clone(),
+            "file_tracking_instructions" => if ctx.file_tracking { TRACKING_INSTRUCTIONS } else { "" },
+            "date" | "datetime" | "datetime_rfc3339" | "time" | "year" | "timezone_offset" | "utc_date" | "utc_datetime" => {
+                if times.is_none() { times = .Some(template_times()) }
+                let .Some((local, utc, offset)) = times else { continue }
+                match name {
+                    "date" => local[..10].clone(),
+                    "datetime" => "${local[..10]} ${local[11..19]}",
+                    "datetime_rfc3339" => "${local[..19]}${if offset == "+00:00" { "Z" } else { offset }}",
+                    "time" => local[11..16].clone(),
+                    "year" => local[..4].clone(),
+                    "timezone_offset" => offset.clone(),
+                    "utc_date" => utc[..10].clone(),
+                    _ => "${utc[..19]}Z",
+                }
+            },
+            _ => continue,
+        }
+        values.insert(name.clone(), move value)
+    }
+    substitute_template(text, slots, values)
+}
+
+priv fn template_times() -> (str,str,str) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let magnitude = if offset < 0 { -offset } else { offset }
+    let hours = magnitude / 3600
+    let minutes = (magnitude / 60) % 60
+    let sign = if offset < 0 { "-" } else { "+" }
+    let h = if hours < 10 { "0$hours" } else { "$hours" }
+    let m = if minutes < 10 { "0$minutes" } else { "$minutes" }
+    (std.time.format_rfc3339(std.time.add(now, std.time.seconds(offset)) ?? now), std.time.format_rfc3339(now), "$sign$h:$m")
+}
+
+// Legacy callers still use the old fallback for facilities that are not
+// available. Supported built-ins return the authored text for runtime render.
+pub fn builtin_template(profile: agents.profile.AgentProfile) -> Option<str> {
+    if profile.source != "builtin" { return .None }
+    let .Some(raw) = agents.builtin.builtin_raw(profile.key) else { return .None }
+    for slot in template_slots(raw.system) {
+        match slot.expr {
+            "resource_dir" | "handover_dir" | "handover_path" | "host_facts" | "host_notes" => return .None,
+            _ => {},
+        }
+        let colon = slot.expr.find(":") ?? slot.expr.len()
+        if colon < slot.expr.len() && slot.expr[..colon].trim() == "file" { return .None }
+    }
+    .Some(raw.system.clone())
+}
+
+priv fn unsafe_bundle_template(text: str) -> bool {
+    for slot in template_slots(text) {
+        let colon = slot.expr.find(":") ?? slot.expr.len()
+        if colon < slot.expr.len() && slot.expr[..colon].trim() == "env" { return true }
+    }
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[[[") && trimmed.ends_with("]]]") { return true }
+    }
+    false
+}
+
+priv const BUNDLE_INCLUDE_DEPTH: u64 = 10
+priv const BUNDLE_INCLUDE_BUDGET: u64 = 1048576
+
+pub fn expand_bundle_includes(profile: agents.profile.AgentProfile, text: str) -> Result<str,str>
+    needs { agents.profile.Native } {
+    if profile.bundle_root.is_empty() || !text.contains("{{") { return .Ok(text.clone()) }
+    let stack: Vec<str> = []
+    let budget = BUNDLE_INCLUDE_BUDGET
+    bundle_includes(profile, text, "", mut stack, mut budget)
+}
+
+priv fn bundle_includes(profile: agents.profile.AgentProfile, text: str, dir: str,
+    mut stack: Vec<str>, mut budget: u64) -> Result<str,str> needs { agents.profile.Native } {
+    if stack.len() > BUNDLE_INCLUDE_DEPTH { return .Err("agent include depth exceeds maximum depth 10") }
+    let out = ""
+    let copied: u64 = 0
+    for slot in template_slots(text) {
+        let colon = slot.expr.find(":") ?? slot.expr.len()
+        if colon == slot.expr.len() || slot.expr[..colon].trim() != "file" { continue }
+        let raw = slot.expr[colon + 1..].trim()
+        // Keep unsafe/missing directives literal. In particular, a bundle
+        // prompt cannot name a credential or unrelated file outside its root.
+        if raw.is_empty() || raw.starts_with("/") || !registry_safe_path(raw) { continue }
+        let path = std.path.normalize(std.path.join(dir, raw))
+        if stack.contains(path) { return .Err("agent include cycle detected: ${std.text.join(stack, " -> ")} -> $path") }
+        let .Ok(.Some(body)) = agents.profile.bundle_include(profile.bundle_root, profile.bundle_name, path) else { continue }
+        if unsafe_bundle_template(body) { return .Err("unsupported directive in agent include") }
+        if body.len() > budget { return .Err("agent includes exceed the maximum expanded size") }
+        budget -= body.len()
+        stack.push(path.clone())
+        let expanded = bundle_includes(profile, body, std.path.parent(path) ?? "", mut stack, mut budget)?
+        let _ = stack.pop() ?? ""
+        out.push(text[copied..slot.start])
+        out.push(expanded)
+        copied = slot.end
+    }
+    out.push(text[copied..])
+    .Ok(move out)
+}
+
+test "agent template preserves unknown tokens and unescapes after substitution" {
+    let text = "{{ provider_model }}/{{git_repo}} {{ ! git_repo }} {{unknown}} {{!env:NAME}} {{agents}}"
+    let values = Map.new<str,str>()
+    values.insert("provider_model", "ollama:fixture")
+    values.insert("git_repo", "repo")
+    values.insert("agents", "{{!git_repo}} {{git_repo}}")
+    assert substitute_template(text, template_slots(text), values) == "ollama:fixture/repo {{git_repo}} {{unknown}} {{env:NAME}} {{git_repo}} {{git_repo}}"
+    assert template_mentions("{{ git_repo }}", "git_repo")
+    assert !template_mentions("{{!git_repo}}", "git_repo")
+}

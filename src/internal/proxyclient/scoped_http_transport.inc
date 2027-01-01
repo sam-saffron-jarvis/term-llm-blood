@@ -40,7 +40,7 @@ uint64_t term_copilot_catalog(const uint8_t *mount, size_t n) {
     if (!scoped_http_url(url,sizeof url,pv.copilot.mount,"/models")) return 0;
     pv.copilot.stage=SCOPED_HTTP_CATALOG;
     if (delegated_http(DELEGATED_CATALOG,url,NULL)) return 1;
-    pv_cancel();
+    provider_cancel();
     return 0;
 }
 
@@ -54,7 +54,7 @@ static uint64_t scoped_http_request(const uint8_t *id, size_t n, uint64_t respon
     memcpy(model,id,n);model[n]=0;
     const int bedrock = delegated_codec_is("bedrock");
     const char *suffix = bedrock ? "/openai/v1/responses" : responses ? "/responses" : "/chat/completions";
-    if (!pv_allowed(pv.entry,model) || !pv_allowed(pv.entry,pv.delegated.model) ||
+    if (!provider_allowed(pv.entry,model) || !provider_allowed(pv.entry,pv.delegated.model) ||
         !scoped_http_url(url,sizeof url,pv.copilot.mount,suffix)) return 0;
     // A continuation may not change the admitted model, family or settings.
     if (*pv.copilot.id && strcmp(model,pv.copilot.id)) return 0;
@@ -89,7 +89,7 @@ static uint64_t scoped_http_request(const uint8_t *id, size_t n, uint64_t respon
     ok=delegated_http_request(DELEGATED_STREAM,url,wire,request);
 done:
     free(wire);
-    if (!ok) pv_cancel();
+    if (!ok) provider_cancel();
     return ok;
 }
 
@@ -122,11 +122,11 @@ uint64_t term_scoped_http_round(uint64_t followup, uint64_t ms, uint8_t *out, si
         return 1;
     }
     if (!pv.copilot.attempted) return 1;
-    uint64_t now=oc_ms();
+    uint64_t now=opencode_ms();
     if (!pv.copilot_replay.phase || !now || reviewing || pv.rebind || !pv.sdk ||
         (launch_deadline && now>=pv.copilot_replay.deadline) ||
         strcmp(pv.name,pv.copilot_replay.provider) || strcmp(pv.copilot.launch,pv.copilot_replay.model) ||
-        !pv_allowed(pv.entry,pv.copilot.launch) || !pv_allowed(pv.entry,pv.copilot.id)) return 0;
+        !provider_allowed(pv.entry,pv.copilot.launch) || !provider_allowed(pv.entry,pv.copilot.id)) return 0;
     json_t *choice=json_pack("{s:s,s:s,s:b,s:s,s:I}","selected",pv.copilot.launch,"id",pv.copilot.id,
         "responses",pv.copilot.responses,"effort",pv.copilot.effort,"output_limit",(json_int_t)pv.copilot.output_limit);
     size_t n=choice ? json_dumpb(choice,(char *)out,cap,JSON_COMPACT) : 0;

@@ -14,21 +14,22 @@ reads its own synthetic fixture file with a distinct marker.
 import json
 
 from chat_driver import Chat
+from cell_fixture import CellTurns, cell_receipt
 
 
-ALPHA_FILE = "n07-interleave-alpha.txt"
-BETA_FILE = "n07-interleave-beta.txt"
-ALPHA_MARKER = "N07_INTERLEAVE_ALPHA_FIXTURE_7F2C"
-BETA_MARKER = "N07_INTERLEAVE_BETA_FIXTURE_3D9A"
-ALPHA_STATE = "N07_INTERLEAVE_ALPHA_STATE_8E1B"
-BETA_STATE = "N07_INTERLEAVE_BETA_STATE_5C4D"
-ALPHA_PENDING = "N07_INTERLEAVE_ALPHA_PENDING_1A2B"
-BETA_PENDING = "N07_INTERLEAVE_BETA_PENDING_4C5D"
+ALPHA_FILE = "interleave-alpha.txt"
+BETA_FILE = "interleave-beta.txt"
+ALPHA_MARKER = "INTERLEAVE_ALPHA_FIXTURE_7F2C"
+BETA_MARKER = "INTERLEAVE_BETA_FIXTURE_3D9A"
+ALPHA_STATE = "INTERLEAVE_ALPHA_STATE_8E1B"
+BETA_STATE = "INTERLEAVE_BETA_STATE_5C4D"
+ALPHA_PENDING = "INTERLEAVE_ALPHA_PENDING_1A2B"
+BETA_PENDING = "INTERLEAVE_BETA_PENDING_4C5D"
 
-ALPHA_STATE_KEY = "n07_interleave_alpha_state"
-BETA_STATE_KEY = "n07_interleave_beta_state"
-ALPHA_PENDING_KEY = "n07_interleave_alpha_pending"
-BETA_PENDING_KEY = "n07_interleave_beta_pending"
+ALPHA_STATE_KEY = "interleave_alpha_state"
+BETA_STATE_KEY = "interleave_beta_state"
+ALPHA_PENDING_KEY = "interleave_alpha_pending"
+BETA_PENDING_KEY = "interleave_beta_pending"
 ALPHA_OK_KEY = ALPHA_STATE_KEY + "_ok"
 
 COLLECT_PROMPT = "Interleave two passive read cells and collect both"
@@ -78,7 +79,7 @@ def tool_receipt(requests, index, call_id):
     assert message.get("role") == "tool", (index, messages)
     assert message.get("tool_call_id") == call_id, (index, messages)
     assert isinstance(message.get("content"), str), (index, message)
-    return json.loads(message["content"])
+    return cell_receipt(message["content"])
 
 
 def state_values(receipt):
@@ -114,7 +115,7 @@ def write_fixtures(root):
 
 
 def check_collect():
-    turns = [
+    turns = CellTurns([
         {"calls": [("spawn-alpha", "spawn_script", {
             "code": ALPHA_CODE,
             "max_wait": 0,
@@ -124,7 +125,7 @@ def check_collect():
             "max_wait": 0,
         })]},
         {"calls": [("wait-beta", "wait_script", {
-            "cell_id": "s2",
+            "cell_from": "spawn-beta",
             "max_wait": 5,
         })]},
         {"calls": [("probe-before-alpha", "spawn_script", {
@@ -132,7 +133,7 @@ def check_collect():
             "max_wait": 5,
         })]},
         {"calls": [("wait-alpha", "wait_script", {
-            "cell_id": "s1",
+            "cell_from": "spawn-alpha",
             "max_wait": 5,
         })]},
         {"calls": [("probe-after-alpha", "spawn_script", {
@@ -140,9 +141,10 @@ def check_collect():
             "max_wait": 5,
         })]},
         [COLLECT_FINAL],
-    ]
+    ])
     with Chat(args=TOOL_ARGS, turns=turns, start=.02, gap=0) as s:
         write_fixtures(s.root)
+        turns.run = s
         s.send(COLLECT_PROMPT + "\r")
         s.expect(COLLECT_FINAL, timeout=10)
         assert len(s.requests) == 7, (len(s.requests), s.requests)
@@ -151,24 +153,24 @@ def check_collect():
         # serviced reply yet.
         alpha_start = tool_receipt(s.requests, 1, "spawn-alpha")
         assert alpha_start["status"] == "running", alpha_start
-        assert alpha_start["cell_id"] == "s1", alpha_start
+        assert alpha_start["cell_id"], alpha_start
         assert alpha_start["output"] == "", alpha_start
-        assert alpha_start["error"] == "", alpha_start
+        assert not alpha_start.get("error"), alpha_start
 
         beta_start = tool_receipt(s.requests, 2, "spawn-beta")
         assert beta_start["status"] == "running", beta_start
-        assert beta_start["cell_id"] == "s2", beta_start
+        assert beta_start["cell_id"], beta_start
         assert beta_start["output"] == "", beta_start
-        assert beta_start["error"] == "", beta_start
+        assert not beta_start.get("error"), beta_start
         assert alpha_start["cell_id"] != beta_start["cell_id"]
 
         # Waiting for the second cell services only its queued read: the reply
         # carries the beta fixture and no alpha fixture or state marker.
         beta_wait = tool_receipt(s.requests, 3, "wait-beta")
         assert beta_wait["status"] == "completed", beta_wait
-        assert beta_wait["cell_id"] == "s2", beta_wait
+        assert beta_wait["cell_id"] == beta_start["cell_id"], beta_wait
         assert beta_wait["output"].strip() == "1: " + BETA_MARKER, beta_wait
-        assert beta_wait["error"] == "", beta_wait
+        assert not beta_wait.get("error"), beta_wait
         assert ALPHA_MARKER not in beta_wait["output"], beta_wait
         for leaked in (ALPHA_STATE, BETA_STATE, ALPHA_PENDING, BETA_PENDING):
             assert leaked not in json.dumps(beta_wait), (leaked, beta_wait)
@@ -182,8 +184,8 @@ def check_collect():
         # because its queued read was not serviced while waiting for beta.
         before = tool_receipt(s.requests, 4, "probe-before-alpha")
         assert before["status"] == "completed", before
-        assert before["cell_id"] == "s3", before
-        assert before["error"] == "", before
+        assert before["cell_id"], before
+        assert not before.get("error"), before
         assert state_values(before) == [
             None, BETA_STATE, None, BETA_PENDING, None,
         ], before
@@ -193,17 +195,17 @@ def check_collect():
         # its own staged state without copying the second cell's result.
         alpha_wait = tool_receipt(s.requests, 5, "wait-alpha")
         assert alpha_wait["status"] == "completed", alpha_wait
-        assert alpha_wait["cell_id"] == "s1", alpha_wait
+        assert alpha_wait["cell_id"] == alpha_start["cell_id"], alpha_wait
         assert alpha_wait["output"].strip() == "1: " + ALPHA_MARKER, alpha_wait
-        assert alpha_wait["error"] == "", alpha_wait
+        assert not alpha_wait.get("error"), alpha_wait
         assert BETA_MARKER not in alpha_wait["output"], alpha_wait
         for leaked in (ALPHA_STATE, BETA_STATE, ALPHA_PENDING, BETA_PENDING):
             assert leaked not in json.dumps(alpha_wait), (leaked, alpha_wait)
 
         after = tool_receipt(s.requests, 6, "probe-after-alpha")
         assert after["status"] == "completed", after
-        assert after["cell_id"] == "s4", after
-        assert after["error"] == "", after
+        assert after["cell_id"], after
+        assert not after.get("error"), after
         assert state_values(after) == [
             ALPHA_STATE, BETA_STATE, ALPHA_PENDING, BETA_PENDING, True,
         ], after
@@ -217,7 +219,7 @@ def check_collect():
 
 
 def check_cancel():
-    turns = [
+    turns = CellTurns([
         {"calls": [("spawn-alpha", "spawn_script", {
             "code": ALPHA_CODE,
             "max_wait": 0,
@@ -227,39 +229,40 @@ def check_cancel():
             "max_wait": 0,
         })]},
         {"calls": [("wait-beta", "wait_script", {
-            "cell_id": "s2",
+            "cell_from": "spawn-beta",
             "max_wait": 5,
         })]},
-        {"calls": [("cancel-alpha", "cancel_script", {"cell_id": "s1"})]},
+        {"calls": [("cancel-alpha", "cancel_script", {"cell_from": "spawn-alpha"})]},
         {"calls": [("probe-state", "spawn_script", {
             "code": PROBE_CODE,
             "max_wait": 5,
         })]},
         [CANCEL_FINAL],
-    ]
+    ])
     with Chat(args=TOOL_ARGS, turns=turns, start=.02, gap=0) as s:
         write_fixtures(s.root)
+        turns.run = s
         s.send(CANCEL_PROMPT + "\r")
         s.expect(CANCEL_FINAL, timeout=10)
         assert len(s.requests) == 6, (len(s.requests), s.requests)
 
         alpha_start = tool_receipt(s.requests, 1, "spawn-alpha")
         assert alpha_start["status"] == "running", alpha_start
-        assert alpha_start["cell_id"] == "s1", alpha_start
+        assert alpha_start["cell_id"], alpha_start
         assert alpha_start["output"] == "", alpha_start
-        assert alpha_start["error"] == "", alpha_start
+        assert not alpha_start.get("error"), alpha_start
 
         beta_start = tool_receipt(s.requests, 2, "spawn-beta")
         assert beta_start["status"] == "running", beta_start
-        assert beta_start["cell_id"] == "s2", beta_start
+        assert beta_start["cell_id"], beta_start
         assert beta_start["output"] == "", beta_start
-        assert beta_start["error"] == "", beta_start
+        assert not beta_start.get("error"), beta_start
 
         beta_wait = tool_receipt(s.requests, 3, "wait-beta")
         assert beta_wait["status"] == "completed", beta_wait
-        assert beta_wait["cell_id"] == "s2", beta_wait
+        assert beta_wait["cell_id"] == beta_start["cell_id"], beta_wait
         assert beta_wait["output"].strip() == "1: " + BETA_MARKER, beta_wait
-        assert beta_wait["error"] == "", beta_wait
+        assert not beta_wait.get("error"), beta_wait
         assert ALPHA_MARKER not in beta_wait["output"], beta_wait
         assert_absent(s.requests[:4], (ALPHA_MARKER, ALPHA_STATE, ALPHA_PENDING))
 
@@ -267,7 +270,7 @@ def check_cancel():
         # and returns only the cancellation status, never a sibling result.
         cancelled = tool_receipt(s.requests, 4, "cancel-alpha")
         assert cancelled["status"] == "cancelled", cancelled
-        assert cancelled["cell_id"] == "s1", cancelled
+        assert cancelled["cell_id"] == alpha_start["cell_id"], cancelled
         assert cancelled["output"] == "", cancelled
         assert not cancelled.get("error"), cancelled
         for leaked in (ALPHA_MARKER, BETA_MARKER, ALPHA_STATE, BETA_STATE,
@@ -276,8 +279,8 @@ def check_cancel():
 
         probe = tool_receipt(s.requests, 5, "probe-state")
         assert probe["status"] == "completed", probe
-        assert probe["cell_id"] == "s3", probe
-        assert probe["error"] == "", probe
+        assert probe["cell_id"], probe
+        assert not probe.get("error"), probe
         assert state_values(probe) == [
             None, BETA_STATE, None, BETA_PENDING, None,
         ], probe

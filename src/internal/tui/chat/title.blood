@@ -1,0 +1,140 @@
+namespace tui.chat
+
+@derive(std.Json)
+priv struct TitleCandidate {
+    short_title: Option<str> = .None,
+    long_title: Option<str> = .None,
+    confidence: f64 = 0.0,
+}
+
+priv fn title_normalize(raw: str) -> str {
+    let words = slash_fields(raw)
+    let text = std.text.join(words, " ")
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && (text.byte(start) == '\'' || text.byte(start) == '"') { start += 1 }
+    while end > start && "\"'.,;:!?".contains(text[text.floor_char_boundary(end - 1)..end]) { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn title_acceptable(text: str, lower: u64, upper: u64) -> bool {
+    let n = slash_fields(text).len()
+    if n < lower || n > upper { return false }
+    let name = std.text.lower(text)
+    for generic in ["general discussion", "brainstorming ideas", "technical help", "follow-up question",
+        "help with", "discussion about", "question about", "fix web issue", "making it better", "fixing this issue"] {
+        if name == generic || name.starts_with("$generic ") { return false }
+    }
+    true
+}
+
+priv fn title_candidate(raw: str) -> Result<str,str> {
+    let begin = raw.find("{") ?? return .Err("invalid title JSON")
+    let end = raw.rfind("}") ?? return .Err("invalid title JSON")
+    if end <= begin { return .Err("invalid title JSON") }
+    let parsed = std.json.decode<TitleCandidate>(raw[begin..end + 1]) catch { _ => return .Err("invalid title JSON") }
+    let short = title_normalize(parsed.short_title ?? "")
+    let long = title_normalize(parsed.long_title ?? "")
+    if (parsed.confidence > 0.0 && parsed.confidence < 0.45) ||
+        !title_acceptable(short, 2, 8) || !title_acceptable(long, 5, 18) {
+        return .Err("generated titles rejected")
+    }
+    .Ok(move short)
+}
+
+priv fn title_excerpt(turns: [session.Turn]) -> str {
+    let text = ""
+    let user_left = 650u64
+    let assistant_left = 300u64
+    for i in 0..turns.len() {
+        // Like Go, prefer the opening task and include recent turns. Unlike
+        // Go, never send local drafts, failed turns, attachments, or tool data.
+        if i >= 4 && turns.len() - i > 3 { continue }
+        let turn = turns[i]
+        for (role, raw) in [("User", turn.user_text.clone()), ("Assistant", turn.assistant_text.clone())] {
+            let safe = session.safe_text(raw, 4096)
+            if safe == "[redacted]" || safe == "[input not saved]" { continue }
+            let words = slash_fields(safe)
+            let budget = if role == "User" { user_left } else { assistant_left }
+            let take = std.num.min(budget, std.num.min(words.len(), 120))
+            if take == 0 { continue }
+            if role == "User" { user_left -= take } else { assistant_left -= take }
+            text.push("$role:")
+            for j in 0..take { text.push(" ${words[j]}") }
+            text.push("\n")
+        }
+    }
+    text
+}
+
+priv fn session_autotitle(mut s: app.chat.State, ctx: CommandContext) -> Result<(),str>
+needs { session.Native, std.sys.Env, image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    if s.session_db.is_empty() { s.notice = "Session storage is disabled."; return .Ok(()) }
+    if s.history.is_empty() || s.session_id.is_empty() {
+        s.notice = "No conversation messages to title yet."
+        return .Ok(())
+    }
+    if s.busy {
+        s.notice = "Wait for the active response before regenerating the session title."
+        return .Ok(())
+    }
+    // The open provider transport belongs to this chat. Do not rebind it for
+    // an auxiliary request or send history to a second provider implicitly.
+    let .Ok((provider, selected)) = llm.factory.fast_target(ctx.cfg, s.provider) else {
+        s.notice = "Fast title generation is unavailable."
+        return .Ok(())
+    }
+    if provider != s.provider || s.base.is_empty() || s.base.contains("/scoped/") ||
+        s.base.starts_with(llm.factory.ZEN_NAMED_DIRECT_ROUTE) || s.base.starts_with(llm.factory.OPENCODE_DIRECT_ROUTE) ||
+        s.provider.ends_with("-bin") {
+        s.notice = "Fast title generation needs an available model on the current provider."
+        return .Ok(())
+    }
+    let .Ok(model) = config.resolve_model(ctx.cfg, provider, selected) else {
+        s.notice = "Fast title generation is unavailable."
+        return .Ok(())
+    }
+    if !s.builtin_models.is_empty() && agents.builtin.model_check(agents.profile.AgentProfile {
+        source: "builtin", allowed_models: s.builtin_models.clone(),
+    }, provider, model).is_err() {
+        s.notice = "Fast title model is not allowed for this agent."
+        return .Ok(())
+    }
+    let detail = match session.session_resume(s.session_db, s.session_id) {
+        .Ok(value) => move value,
+        .Err(message) => { s.notice = "Title generation failed: $message"; return .Ok(()) },
+    }
+    let count = if s.continuity_state.cursor < 0 { detail.turns.len() }
+        else { std.num.min(s.continuity_state.cursor.to_u64(), detail.turns.len()) }
+    let excerpt = title_excerpt(detail.turns.view_of()[..count])
+    if excerpt.is_empty() { s.notice = "No conversation messages to title yet."; return .Ok(()) }
+    let prompt = "Produce two session titles from this conversation slice.\n\nRules:\n- short_title: 2 to 8 words\n- long_title: 5 to 18 words\n- be specific, concrete, and friendly\n- prefer the main task, decision, or topic\n- do not use filler like Help with, Discussion about, or Question about\n- do not mention session, chat, or conversation\n- if the content is too trivial or unclear, return null for both titles and 0 confidence\n- return JSON only\n\nJSON schema:\n{\"short_title\":\"string|null\",\"long_title\":\"string|null\",\"confidence\":0.0}\n\nConversation slice:\n$excerpt"
+    let builder = providers.opencompat.request_new_with_system("You generate concise, specific titles and reply exactly as requested.", prompt)
+    let wire = builder.encode_request(providers.opencompat.RequestOptions {
+        model: model.clone(), include_read_file_tool: false,
+    }) catch { _ => { s.notice = "Cannot encode title request."; return .Ok(()) } }
+    s.notice = "Generating session title…"
+    let _ = draw(mut s)?
+    let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: 30000000000,
+        rich: false, color: false, interactive: false, quiet_reply: true, spinner: false }
+    let result = app.ask.receive(ctx.watcher, mut out, s.base, wire, 0)
+    if result is .Err("interrupted") { return .Err("cancelled") }
+    s.notice = match result {
+        .Ok(turn) if turn.tool_calls.is_empty() && turn.refusal.is_empty() => {
+            match title_candidate(turn.content) {
+                .Ok(title) => { app.chat.set_saved_title(mut s, title, true); s.notice.clone() },
+                .Err(message) => "Title generation failed: $message",
+            }
+        },
+        .Ok(_) => "Title generation did not return a title.",
+        .Err(message) => "Title generation failed: ${app.chat.command_label(message)}",
+    }
+    .Ok(())
+}
+
+test "session title candidate validates both generated titles before replacement" {
+    assert title_candidate("```json\n{\"short_title\":\"Orchard Notes.\",\"long_title\":\"Plan the upcoming apple orchard work\",\"confidence\":0.85}\n```") == .Ok("Orchard Notes")
+    assert title_candidate("{\"short_title\":\"Help with orchards\",\"long_title\":\"Plan the upcoming apple orchard work\"}").is_err()
+    assert title_candidate("{\"short_title\":\"Orchard Notes\",\"long_title\":null}").is_err()
+    assert title_candidate("{\"short_title\":\"Orchard Notes\",\"long_title\":\"Plan the upcoming apple orchard work\",\"confidence\":0.2}").is_err()
+}

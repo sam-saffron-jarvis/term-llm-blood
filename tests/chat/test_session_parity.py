@@ -103,7 +103,7 @@ if __name__ == '__main__':
     go = os.environ.get('GO_TERM_LLM')
     if not go:
         raise SystemExit('GO_TERM_LLM is required for real Go/Blood chat parity')
-    with tempfile.TemporaryDirectory(prefix='chat-n08-parity-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='chat-parity-') as tmp:
         root = Path(tmp)
         for binary, variant in ((sys.argv[1], 'blood'), (go, 'go')):
             captures = exercise(binary, root / variant, variant)

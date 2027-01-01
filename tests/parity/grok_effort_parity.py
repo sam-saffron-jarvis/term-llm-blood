@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline scoped Grok differential: grok_effort_parity.py ABS_BINARY go|b8l|b8m.
+"""Offline scoped Grok differential: grok_effort_parity.py ABS_BINARY go|previous|current.
 
 Use the same synthetic requests and streaming peers for each CLI. Every run
 copies only that executable and isolates HOME/XDG. Go is a comparator, not a
@@ -47,7 +47,7 @@ def basic(binary, mode):
         allowed = [MODEL, selector]
         with scoped_proxy(allowed) as (url, mount, trace):
             result = ask(binary, url, selector, allowed)
-            if mode == 'b8l':
+            if mode == 'previous':
                 check_sdk(result, trace)
                 continue
             assert result.returncode == 0 and result.stdout.strip() == ANSWER, (result, trace)
@@ -57,7 +57,7 @@ def basic(binary, mode):
             assert trace[1][2].get('authorization') == 'Bearer ' + TOKEN and trace[1][3] is None
             check_reasoning(trace[-1][3], effort)
             assert 'max_output_tokens' not in trace[-1][3]
-            # Reuse B8h's exact header/body/SSE checks for the common fields.
+            # Reuse the Grok parity script's exact header/body/SSE checks for the common fields.
             method, path, headers, body = trace[-1]
             common = {key: val for key, val in body.items() if key != 'reasoning'}
             success(result, [trace[0], (method, path, headers, common)], url, mount)
@@ -220,7 +220,7 @@ def catalog_journey(binary, mode, selector, *, tool=False, advertise_literal=Fal
             else:
                 run = fx.ask()
                 shown = run.stdout + run.stderr
-                if mode == 'b8l':
+                if mode == 'previous':
                     check_sdk(run, fx.trace)
                 else:
                     assert run.returncode == 0 and run.stdout.strip() == ''.join(fx.parts), (run, fx.trace, fx._errors)
@@ -229,7 +229,7 @@ def catalog_journey(binary, mode, selector, *, tool=False, advertise_literal=Fal
         assert not blocked, blocked
         assert not any(value in shown for value in (fx.token, fx.witness, fx.inactive_line, 'opaque_' + fx.call_id))
         assert note.read_text(encoding='utf-8') == original
-        if mode == 'b8l':
+        if mode == 'previous':
             assert not hits and not fx.bodies
         else:
             assert bool(hits) == tool and all(mask == 0x20 for mask in hits), hits
@@ -267,7 +267,7 @@ def configured_selection(binary, mode):
             run = fx.ask()
             assert not blocked
             fx.assert_clean()
-            if mode == 'b8l':
+            if mode == 'previous':
                 check_sdk(run, fx.trace)
                 continue
             assert run.returncode == 0 and run.stdout.strip() == ''.join(fx.parts), run
@@ -300,7 +300,7 @@ def denial_controls(binary, mode):
         run = fx.ask()
         assert run.returncode != 0 and not run.stdout, (run, fx.trace, fx._errors)
         assert not blocked, blocked
-        if mode == 'b8l':
+        if mode == 'previous':
             check_sdk(run, fx.trace)
         else:
             expected = [('GET', DISCOVERY), ('GET', fx.mount + 'models')]
@@ -359,11 +359,11 @@ def drive(binary, mode):
     catalog_journey(binary, mode, HIGH, advertise_literal=True)
     configured_selection(binary, mode)
     denial_controls(binary, mode)
-    if mode == 'b8m':
+    if mode == 'current':
         candidate_gaps(binary)
     print(f'OK {mode}: plain Grok retains discovery + Responses (no catalog)')
-    if mode == 'b8l':
-        print('OK b8l: low/high and literal selectors require the SDK before any HTTP')
+    if mode == 'previous':
+        print('OK previous: low/high and literal selectors require the SDK before any HTTP')
     else:
         print(f'OK {mode}: configured high uses 78000 catalog cap; plain override skips catalog and caps at 64000')
         print(f'OK {mode}: low/high use scoped catalog then resolved model, exact reasoning and 8192 cap; '
@@ -372,14 +372,14 @@ def drive(binary, mode):
               'the statically known Grok 4.6 effort still pre-splits')
     if mode == 'go':
         print('OK go: disallowed selector stops; selector-only allowlist reaches peer, which rejects base (403)')
-    elif mode == 'b8m':
-        print('OK b8m: disallowed selector/base stop before inference; unsupported options stay on SDK path')
+    elif mode == 'current':
+        print('OK current: disallowed selector/base stop before inference; unsupported options stay on SDK path')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8l', 'b8m'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')

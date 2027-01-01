@@ -19,18 +19,18 @@ MODEL = "fixture-local"
 LIMIT = (1 << 63) - 1
 PRIOR = (LIMIT - 10, LIMIT - 4)
 TOOL_ROUND = (3, 1)
-SEED_QUESTION = "A43 first question"
-SEED_ANSWER = "A43 first answer"
-QUESTION = "A43 resume and read the fixture note once"
-ANSWER = "A43 resumed answer"
-NOTE = "A43 synthetic fixture note"
-CALL_ID = "call_a43_overflow"
+SEED_QUESTION = "First question"
+SEED_ANSWER = "First answer"
+QUESTION = "Resume and read the fixture note once"
+ANSWER = "Resumed answer"
+NOTE = "Synthetic fixture note"
+CALL_ID = "call_overflow"
 WARNING = "warning: session could not be saved"
 
 
 def sse(delta, reason, counts):
     def frame(choices, **extra):
-        event = {"id": "a43-overflow", "object": "chat.completion.chunk",
+        event = {"id": "overflow", "object": "chat.completion.chunk",
                  "model": MODEL, "choices": choices, **extra}
         return f"data: {json.dumps(event)}\n\n"
 
@@ -58,7 +58,7 @@ def snapshot(path):
     return sessions, messages, receipts
 
 
-def answer_events(proc, text, counts, calls, tools):
+def answer_events(proc, text, counts, calls, tools, last_tokens):
     assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
     events = [json.loads(line) for line in proc.stdout.splitlines()]
     assert "".join(e["text"] for e in events if e["type"] == "text.delta") == text, events
@@ -66,7 +66,7 @@ def answer_events(proc, text, counts, calls, tools):
     assert (stats["type"], done["type"]) == ("stats", "done"), events
     assert (stats["input_tokens"], stats["output_tokens"]) == counts, stats
     assert (stats["llm_calls"], stats["tool_calls"]) == (calls, tools), stats
-    assert done["tokens"] == counts[1], done
+    assert done["tokens"] == last_tokens, done
 
 
 def check(binary, root, final_round, overflow):
@@ -136,7 +136,7 @@ def check(binary, root, final_round, overflow):
             ask = ("ask", "--session-db", str(db), "--json", "--no-search",
                    "--timeout", "5s", "-p", f"ollama:{MODEL}")
             seed = run(*ask, "--tools", "none", SEED_QUESTION)
-            answer_events(seed, SEED_ANSWER, PRIOR, calls=1, tools=0)
+            answer_events(seed, SEED_ANSWER, PRIOR, calls=1, tools=0, last_tokens=PRIOR[1])
             assert WARNING not in seed.stderr, seed.stderr
             before = snapshot(db)
             sessions, messages, receipts = before
@@ -151,7 +151,7 @@ def check(binary, root, final_round, overflow):
             thread.join()
 
     delta = tuple(a + b for a, b in zip(TOOL_ROUND, final_round))
-    answer_events(resumed, ANSWER, delta, calls=2, tools=1)
+    answer_events(resumed, ANSWER, delta, calls=2, tools=1, last_tokens=final_round[1])
     assert len(requests) == 3, requests
     assert [(m["role"], m["content"]) for m in requests[1]["messages"]
             if m["role"] in ("user", "assistant")] == [
@@ -178,7 +178,7 @@ def check(binary, root, final_round, overflow):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(__doc__)
-    with TemporaryDirectory(prefix="blood-a43-overflow-") as directory:
+    with TemporaryDirectory(prefix="blood-overflow-") as directory:
         binary, root = Path(sys.argv[1]), Path(directory)
         check(binary, root / "fits", (7, 3), overflow=False)
         check(binary, root / "input", (8, 3), overflow=True)

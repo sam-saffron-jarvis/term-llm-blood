@@ -22,7 +22,7 @@ def assert_dialogue(request, expected):
 def ask(gpt, db, question, answer, *options):
     result = gpt.run("ask", "--session-db", db, *options, question)
     assert result.returncode == 0 and result.stderr == b"", result.stderr
-    assert result.stdout == (answer + "\n").encode(), result.stdout
+    assert result.stdout == (answer + "\n\n").encode(), result.stdout
 
 
 def main():
@@ -52,7 +52,10 @@ def main():
         with chat_for(gpt, db, "--resume=#2", "-m", launch) as chat:
             chat.expect(newer_a)
             gets_before = gpt.gets
-            chat.send("/r\r")
+            # Pinned Go composer/commands.go ranks name prefixes before the
+            # single-letter alias. A trailing blank leaves the popup and lets
+            # ExecuteCommand resolve the exact /r alias.
+            chat.send("/r \r")
             chat.expect("> #2")
             chat.send("j")
             chat.expect("> #1")
@@ -68,9 +71,16 @@ def main():
 
             (chat.root / "pending.txt").write_text("Old attachment must not return", encoding="utf-8")
             chat.send("/file pending.txt\r")
-            chat.expect("Attached for next turn")
+            chat.expect("Directory Access")  # Pinned Go files.go::attachFile requests access.
+            chat.send("\r")
+            chat.expect("Attached pending.txt")
             chat.send("/system Transient system must not return\r")
-            chat.expect("System prompt updated.")
+            chat.expect("System prompt set for this session:")  # Go commands_session.go::cmdSystem.
+            chat.send("/resume #1\r")
+            chat.expect("Draft and attachments kept")
+            assert len(gpt.requests) == 2 and db.read_bytes() == wire_before
+            chat.send("/file clear\r")
+            chat.expect("Cleared 1 attached file(s)")
             chat.send("/resume\r")
             chat.expect("> #2")
             chat.send("/not present\r")

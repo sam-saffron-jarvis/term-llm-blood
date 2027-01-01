@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B8f executable comparison: python3 -B tests/parity/scoped_parity.py ABS_BINARY go|b8e|b8f.
+"""Scoped protocol executable comparison: python3 -B tests/parity/scoped_parity.py ABS_BINARY go|previous|current.
 
 All modes use the same scoped Go configuration and synthetic streamed turns.
 Only the executable is copied into its private bin directory; no SDK can be
@@ -26,9 +26,9 @@ from recovery_fixture import watch_effect
 
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/fixture/oc'  # Mount advertised by OC's real v2 HTTP reply.
-PROMPT = 'B8f synthetic scoped protocol comparison.'
-REPLY = 'B8f scoped protocol proof complete.'
-MARKER = 'synthetic-b8f-configured-header'
+PROMPT = 'Synthetic scoped protocol comparison.'
+REPLY = 'Scoped protocol proof complete.'
+MARKER = 'synthetic-configured-header'
 SDK_ERROR = {'event': 'error', 'message': 'could not launch the provider SDK adapter'}
 CASES = (
     ('chat', 'future-fixture-44', '/chat/completions', answer),
@@ -95,7 +95,7 @@ providers:
     model: {model}
     base_url: "{f.url}/blocked-direct"
     allowed_models: [{model}]
-    headers: {{X-B8f-Fixture: {MARKER}}}
+    headers: {{X-Fixture: {MARKER}}}
 proxy:
   url: "{f.url}"
   token: "{f.token}"
@@ -128,7 +128,7 @@ def check_public(requests, token):
         low = name.lower()
         assert not (low.startswith(('x-opencode-', 'x-term-llm-')) or low in {
             'authorization', 'proxy-authorization', 'x-api-key', 'x-goog-api-key',
-            'api-key', 'cookie', 'session_id', 'session-id', 'x-session-id', 'x-b8f-fixture',
+            'api-key', 'cookie', 'session_id', 'session-id', 'x-session-id', 'x-fixture',
         }), f'attribution or secret header on public mirror: {low}'
     assert 'term-llm' not in headers.get('User-Agent', '').lower(), 'client attribution to public mirror'
     for sentinel in (token, MARKER, PROMPT):
@@ -195,10 +195,10 @@ def drive(binary, mode, protocol, model, suffix, encode):
         script = encode(REPLY)
         f.turns = [script]
         result = invoke(f, 'opencode-go', model)
-        if mode == 'b8e':
+        if mode == 'previous':
             assert_sdk(f, result, public_requests, protocol)
             assert f.turns == [script]
-            print(f'OK b8e {protocol} {model}: SDK required; zero I/O')
+            print(f'OK previous {protocol} {model}: SDK required; zero I/O')
         else:
             assert result.returncode == 0 and result.stdout.strip() == REPLY, (protocol, result)
             assert not f.turns, 'no successful scripted stream'
@@ -208,7 +208,7 @@ def drive(binary, mode, protocol, model, suffix, encode):
                   f'POST {MOUNT + suffix}; answer verified')
 
 
-def b8f_gaps(binary):
+def scoped_gaps(binary):
     # Version-specific, not evergreen: future native support may legitimately
     # grow. The unchanged fallback is observable here because the SDK is absent.
     for label in ('effort suffix', 'tagged proxy', 'configured models', 'aliased provider key'):
@@ -226,7 +226,7 @@ def b8f_gaps(binary):
                     {'type': 'effort', 'values': ['high']},
                 ])
             elif label == 'tagged proxy':
-                config += '  tag: synthetic-b8f-tag\n'
+                config += '  tag: synthetic-tag\n'
             elif label == 'configured models':
                 config = config.replace('    allowed_models:', f'    models: [{model}]\n    allowed_models:')
             else:
@@ -238,7 +238,7 @@ def b8f_gaps(binary):
             f.turns = [resp(REPLY)]
             assert_sdk(f, invoke(f, name, model), public_requests, label)
             assert len(f.turns) == 1
-        print(f'OK b8f gap ({label}): SDK required; zero I/O')
+        print(f'OK current gap ({label}): SDK required; zero I/O')
 
     # This version does not acquire file-based proxy credentials on the new
     # native route. Verify the fallback decision before even opening the file.
@@ -254,10 +254,10 @@ def b8f_gaps(binary):
         with watch_effect(token, opens=True) as opened:
             assert_sdk(f, invoke(f, 'opencode-go', model), public_requests, 'file token')
             assert not opened()
-        print('OK b8f gap (file token): SDK required; no token read or network I/O')
+        print('OK current gap (file token): SDK required; no token read or network I/O')
 
 
-def b8f_family_boundary(binary):
+def family_boundary(binary):
     # Only a candidate-mode gap: if a family gains new reviewed IDs or an
     # explicit variant resolver, future versions can extend support. Here the
     # model is both exactly allowed AND listed; neither grants typo recovery.
@@ -282,10 +282,10 @@ def b8f_family_boundary(binary):
         assert result.returncode == 0 and result.stdout.strip() == REPLY and not f.turns, result
         check_public(public_requests, f.token)
         check_scoped(f, 'responses', model, '/responses')
-    print(f'OK b8f gap: {len(reserved)} reserved stems, no HTTP for variants; distinct stem streamed')
+    print(f'OK current gap: {len(reserved)} reserved stems, no HTTP for variants; distinct stem streamed')
 
 
-def b8f_switches(binary):
+def scoped_switches(binary):
     # Approval to start with this model is not native rebind authority. Both
     # selections are listed locally and remotely, so only that boundary differs.
     metadata = {}
@@ -331,13 +331,13 @@ proxy:''')
         assert f.posts[1]['headers']['authorization'] == 'Bearer synthetic-secondary'
         assert f.token not in json.dumps(f.posts[1])
         check_public(public_requests, f.token)
-    print('OK b8f gap: same-key and cross-provider rebind restrictions; retained secondary binding')
+    print('OK current gap: same-key and cross-provider rebind restrictions; retained secondary binding')
 
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b8e', 'b8f'))
+    cli.add_argument('mode', choices=('go', 'previous', 'current'))
     opts = cli.parse_args()
     if not __debug__:
         cli.error('enable Python assertions')
@@ -345,7 +345,7 @@ if __name__ == '__main__':
         cli.error('binary must be an absolute path to an existing executable')
     for case in CASES:
         drive(opts.binary.resolve(), opts.mode, *case)
-    if opts.mode == 'b8f':
-        b8f_gaps(opts.binary.resolve())
-        b8f_family_boundary(opts.binary.resolve())
-        b8f_switches(opts.binary.resolve())
+    if opts.mode == 'current':
+        scoped_gaps(opts.binary.resolve())
+        family_boundary(opts.binary.resolve())
+        scoped_switches(opts.binary.resolve())

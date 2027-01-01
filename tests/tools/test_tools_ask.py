@@ -42,7 +42,8 @@ def check_schemas(request):
         if entry.get("type") == "function"
     ]
     names = [entry.get("name") for entry in tools]
-    assert len(names) == 3 and set(names) == {"read_file", "glob", "grep"}, names
+    # Pinned Go includes its permission-gated workspace tool with local reads.
+    assert len(names) == 4 and set(names) == {"read_file", "glob", "grep", "manage_workspace"}, names
     by_name = {entry["name"]: entry for entry in tools}
     assert by_name["read_file"]["parameters"].get("required") == ["path"], by_name
     assert by_name["glob"]["parameters"].get("required") == ["pattern"], by_name
@@ -64,7 +65,7 @@ def check():
         [FINAL],
     ]
     with Ask(
-        args=("--tools", "read_file,glob,grep"),
+        args=("--porcelain", "--tools", "read_file,glob,grep"),
         question="Use the file tools and report what you find.",
         files=files,
         turns=turns,
@@ -79,7 +80,8 @@ def check():
         assert b"Allow " not in combined and b"y/n" not in combined, combined
         assert b"approval" not in combined.lower(), combined
         assert s.stderr == b"", s.stderr
-        assert s.stdout == f"{FINAL}\n".encode(), s.stdout
+        # --porcelain suppresses Go's completed tool rows but keeps the final spacer.
+        assert s.stdout == f"{FINAL}\n\n".encode(), s.stdout
 
         first, second, third = s.requests
         for request in (first, second, third):
@@ -88,7 +90,7 @@ def check():
 
         # Turn two: the actual numbered read_file content is in the history
         # alongside the original user prompt and assistant tool call.
-        assert [m["role"] for m in second["messages"]] == ["user", "assistant", "tool"], second["messages"]
+        assert [m["role"] for m in second["messages"]] == ["system", "user", "assistant", "tool"], second["messages"]
         read_calls = assistant_calls(second)
         assert read_calls.get("r1") == ("function", "read_file", {"path": "sample.txt"}), read_calls
         read_result = tool_messages(second).get("r1")

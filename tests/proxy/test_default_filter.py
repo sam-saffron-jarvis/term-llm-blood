@@ -15,7 +15,7 @@ def history(proxy, query=""):
 
 
 with Proxy(sys.argv[1]) as p:
-    caller = p.issue(name="a31-filter")
+    caller = p.issue(name="filter")
     token = caller["token"]
     assert p.api("GET", "/local/models", token=token)[0] == 200
     body = {"model": "tiny", "messages": [{"role": "user", "content": "filter-body-marker"}]}
@@ -32,7 +32,7 @@ with Proxy(sys.argv[1]) as p:
     assert {row["method"] for row in rows} == {"GET", "POST"}
     for row in rows:
         assert row["caller_id"] == caller["caller"]["id"]
-        assert row["caller_name"] == "a31-filter"
+        assert row["caller_name"] == "filter"
         assert row["route"] == "local" and row["local_prefix"] == "/local/"
         assert row["provider_id"] == "openai" and row["status"] == 200
         assert row["id"] and row["seq"] > 0

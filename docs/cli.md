@@ -83,9 +83,10 @@ printf 'passed: 84\nfailed: 16\n' | ./term-llm --config demo.yaml ask --porcelai
 
 - Repeat `-f` for literal UTF-8 files, up to 512 KiB total before slicing.
   Ranges are one-based inclusive (`:2-4`, `:2-`, `:-4`). Attaching a file does
-  not grant a tool. Enabling `--tools read_file` can expose **other** workspace
-  files too. Results go to the model; `--trace` also prints them on stderr.
-  See [Agents and tools](agents.md) before granting access.
+  not grant a tool. Enabling `--tools read_file`, or naming an
+  [agent that enables tools](agents.md#agent-tools-in-ask), can expose **other**
+  workspace files too. Results go to the model; `--trace` also prints them on
+  stderr. See [Agents and tools](agents.md) before granting access.
 - Piped UTF-8 text up to `ask.stdin_inline_max_bytes` (default 10 KiB) is sent
   inline. Above it, the provider sees a path notice, not the contents. The
   private temporary file under `TMPDIR` or `/tmp` doesn't grant read access;
@@ -98,8 +99,12 @@ printf 'passed: 84\nfailed: 16\n' | ./term-llm --config demo.yaml ask --porcelai
   per axis and 16,777,216 pixels each; the JSON request must fit in 1 MiB.
 - Interactive `ask` and command Info render streaming Markdown and highlight
   code using a vendored cmark parser and native layout. The renderer doesn't
-  fetch links or execute code. Use `--text`, `--porcelain` or pipes for plain
-  output, `NO_COLOR=1` for no colour and `--no-spinner` to hide progress.
+  fetch links or execute code. `--text`, `--porcelain` and redirected output
+  preserve raw Markdown. Plain output includes completed tool rows on stdout
+  with fixed green/red status dots, even on pipes with `NO_COLOR`. Use
+  `--porcelain` to omit the rows without losing intermediate assistant text.
+  Successful nonempty plain output ends with a blank spacer line. Some
+  Responses previews can still repeat their streamed prefix at completion.
   Check exit status even after seeing output: partial bytes can't be recalled.
 - `--json` emits newline-delimited events, including reported usage per call
   and final `stats` and `done`. `--stats` gives a non-JSON summary on stderr.
@@ -110,20 +115,189 @@ printf 'passed: 84\nfailed: 16\n' | ./term-llm --config demo.yaml ask --porcelai
 ## Chat in a terminal
 
 Start `./term-llm --config demo.yaml chat --no-session` in a real terminal.
-Enter sends; Ctrl+J or Alt+Enter inserts a newline. Bracketed paste leaves text
-in the draft. Paste and draft are each limited to 128 KiB. Up/Down navigate
-rows and then recall. Tab completes slash commands. Ctrl+P opens the palette;
-Ctrl+H shows help. `/model` displays the current selection; see the
-[provider guide](providers.md) before switching.
+Enter sends; Ctrl+J, Alt+Enter, or Shift+Enter inserts a newline. Bracketed
+paste leaves text in the draft; paste and draft are limited to 128 KiB each.
+Type `/` for completions or Ctrl+P for the command palette. Tab fills the
+selection; Enter runs it. Ctrl+/ or Ctrl+H opens the full, scrollable command
+and keyboard reference. Exact names and aliases take precedence over unique
+command prefixes. Unrecognized slash text, including absolute paths, is a
+regular prompt. Opening the palette preserves an existing draft; commands
+that would replace it must be typed separately.
 
-Ctrl+O opens the inspector, Ctrl+E toggles tool details. In `/transcript`, use
-`/` to search, `n`/`N` to move, `r` for raw text and `q` to leave. During a
-reply Esc or Ctrl+C cancels locally and keeps your next draft. The remote
-request may still finish. Check effects before trying again.
+`/model` or Ctrl+L opens model selection; Ctrl+R cycles reasoning effort,
+Ctrl+S toggles web search, and Ctrl+T opens MCP. See the [provider guide](providers.md)
+for route restrictions. Ctrl+O opens inspection; Ctrl+E toggles details. In
+`/transcript`, use `/` to search, `n`/`N` to find matches, `r` for raw Markdown,
+and `q` to leave. PageUp/PageDown scroll and Ctrl+Up/Ctrl+Down jump between prompts.
 
-`/export PATH` writes a new Markdown transcript, not a tool trace. `/new` or
-`/clear` resets the conversation and cells; `/quit` exits. For persistence use
-`--session-db PATH` instead of `--no-session`. See [sessions and recovery](storage.md).
+Typing `:shortcode` opens local emoji options. Typing `@model:` or `@m:`
+offers locally known model references as plain text; choosing one does not
+switch models. Native chat also offers permitted built-in `@agent:` names
+where the typed delegation tool is enabled. Go's project-file and installed
+agent mention index is not available. A popup selection never sends a turn.
+
+A positive `--max-turns` overrides the configured turn budget. The last
+attempt asks the model to finish without tools; already-admitted calls in
+its response are still recorded. Use `--session-db PATH` instead of
+`--no-session` for [saved history and branches](storage.md#chat-session-controls).
+
+### Keyboard and approval differences
+
+The Blood chat accepts legacy, xterm `modifyOtherKeys`, and Kitty key sequences,
+including the Ctrl+/ and Ctrl+H help aliases. It restores the terminal's Kitty
+keyboard flags and resets xterm `modifyOtherKeys` on exit and during `/shell` handoff.
+
+During a reply, Help, Inspector, slash completion, copy, detail expansion, prompt
+jumps, paging, and reasoning-effort selection remain local to the chat. Ctrl+L and
+Ctrl+S are idle-only. Ctrl+K, Ctrl+N, and Ctrl+T retain their textarea meanings during
+a reply. Ctrl+C copies a selected transcript before stopping work; otherwise it stops
+a live reply or requires two presses to exit an idle chat. Esc dismisses the active
+popup or selection before clearing an idle draft; while streaming it stops the reply
+or rushes eligible queued guidance.
+
+- **Approval:** Shift+Tab never grants yolo. It enables configured Guardian review or
+  returns to prompt mode, and a live change waits for the active turn to settle. It
+  never approves an already-presented request.
+- **Sessions:** Ctrl+K and Ctrl+N refuse to replace a nonempty draft or discard queued
+  guidance/unsaved work; submit an explicit session command after reviewing the draft
+  instead.
+- **Clipboard:** Idle Ctrl+V reads text from the local clipboard where available; the
+  contents are treated as untrusted paste. While a reply streams, use your terminal's
+  bracketed text paste. Live copy uses capped OSC 52 without starting another process;
+  idle copy can also use native clipboard utilities. Clipboard image attachments and
+  the image-selection strip are not implemented in native chat. A bracketed paste
+  replaces a keyboard text selection rather than retaining the old selection over new
+  text.
+- The opt-in Go `TERM_LLM_CHAOS_MONKEY` shortcut is not implemented. It depends on
+  Go's synthetic stream replay path, not ordinary chat cancellation.
+
+### Stop, steering and unsent guidance
+
+Enter during a reply accepts ordinary text as pending guidance. Up/Down select queued
+items when the composer is empty, and Backspace/Delete explicitly remove the selected
+item. When the current provider request can continue, guidance is incorporated in
+acceptance order at the next response or tool boundary. Esc may rush accepted guidance
+into a replacement provider request, preserving separately typed text; Ctrl+C and
+exact `/stop` or `/cancel` stop instead. `/unsent` opens a local scrollable list;
+`/unsent N` moves one entry to the composer, without sending it. A restored, recalled
+or pasted line is not live consent for a capability change. With `--session-db`,
+settled Stop guidance is recoverable after restart, including when no reply completed.
+Without a store, it stays in the running chat process. Unsaved guidance accepted
+during a live reply is still memory-only until it is parked; this is not crash
+recovery for an active reply.
+
+Blood's direct provider runner can rush only between provider polls, not while a
+managed worker, Continuity turn or tool callback owns the session. In those cases Stop
+keeps unconsumed guidance instead of starting another turn. Most commands that cannot
+safely run live keep their text in the editor rather than reinterpreting it as
+steering. Stored text guidance is recoverable through the same broker for legacy Blood
+stores and the pinned Go schema. Go rows with unsupported rich attachments are listed
+and retained instead of being partially restored. Explicitly stopped partial replies
+remain visible in the current terminal but, unlike Go, incomplete exchanges are not
+written to the normal session transcript or resent to the provider. Any recoverable
+queued guidance is separate from that history.
+
+Explicit `@agent:name` and `@agent:"name with spaces"` on the main chat and steering
+paths require the typed, enabled `spawn_agent` capability and a permitted, resolvable
+worker. The cue goes only on the current provider request; it does not grant
+permission, change the active agent, launch a worker, or appear in the editor or
+transcript. `TERM_LLM_AT_MENTIONS=0` or `false` disables the syntax. Blood's separate
+legacy/scoped delegation hosts do not recognize these mentions yet. Streaming
+validation is finalized at the request boundary: a rejected queued mention is
+recoverable through `/unsent`. The built-in mention picker does not discover installed
+agents or project files.
+
+### Attachments, clipboard and shell
+
+`/file [path|clear]` (`/f`) stages UTF-8 text locally, supports `~` and file globs,
+and embeds staged text after the next authored prompt. With no argument it lists the
+current files. The Blood port keeps its optional `:START-END` syntax when the exact
+path doesn't exist, its 512 KiB aggregate limit, and its authored-only persisted
+session text; it does not support the pinned Go chat's asynchronous audio/video
+attachment preparation. The ordinary text read is synchronous, bounded, and rejects
+non-regular files.
+
+`/dirs [add|remove <path>]` uses Go's `term-llm/approved_dirs.json` under
+`XDG_DATA_HOME` (default `~/.local/share`). The grants are canonical directory scopes
+for chat attachments only, not model tools, delegated workspaces, or shell execution.
+A root grant is refused even through a symlink. The port shows the resolved attachment
+path and full proposed grant before accepting Enter or Tab, clears pre-buffered
+terminal input before approval, and refuses pasted or queued changes. A clipped
+preview cannot grant access. It fails closed on unreadable approval metadata; unlike
+Go, updates are locked and atomic.
+
+`/copy [N]` copies source Markdown; `N=1` is the latest completed reply. Unqualified
+`/copy` or Ctrl+Y can copy live reply text. In the transcript, drag over rendered text
+and copy it with Ctrl+C or Ctrl+Y. Idle copy uses the native clipboard with OSC 52
+fallback (OSC 52 first over interactive SSH), capped at 100 KiB for OSC 52. While a
+response is streaming, clipboard writes use bounded OSC 52 so a native clipboard
+process cannot block the turn.
+
+`/shell [--no-rc] [command ...]` (`/sh`) opens the local shell in the current session
+directory, or executes the command exactly as authored. Chat relinquishes the terminal
+while the shell is active and restores its input modes and display afterward. Blood
+refuses pasted or queued shell invocations; it never sends `/shell` output to the
+model. Go can also run a direct `!` command and send its result to the model. Blood
+keeps a typed `!` draft local and directs you to `/shell` instead.
+
+### Sharing, commits and reload
+
+`/share [new] [raw] [noimages] [notools] [public|unlisted|private]` shares only a
+saved session. The native port accepts Go's `share.provider: command` and
+`share.command` argv settings (resolved from the launch config), with the same helper
+request, private `index.html`/`session.md` bundle, visibility and update/new choices.
+Confirm the selection yourself; Escape or Cancel publishes nothing. A short terminal
+must be enlarged before it can confirm a share. Unlisted links are not private, and
+replacing one does not remove the old link. On updates, prior exclusions are kept.
+Native bundles contain redacted saved dialogue and attempted tool names, never
+image/audio bytes or raw tool payloads. `notools` omits even the names. Raw reasoning
+is not saved in the native transcript; `/share raw` checks the Go configuration gates
+and refuses when there is no exportable raw reasoning. The built-in GitHub provider is
+not implemented in the port; sharing requires an explicit command helper. Only
+configure a helper you trust with the selected transcript.
+
+`/commit [intent]` reviews the session checkout, offers staged-only, everything or
+literal whole-file selection, and opens a separate editable message. Ctrl+S commits,
+Ctrl+F goes back to file scopes, Ctrl+R regenerates the local draft, and Escape
+cancels. Unlike Go, the native command asks before staging even when the index is
+empty, and uses manual scope selection and a local draft instead of sending Git diffs
+to a planning or message agent. It bypasses Git hooks/signing and stops when a merge,
+rebase or similar operation is in progress. Cancelling does not create a commit;
+staging previously confirmed remains. A changed HEAD or staged patch must be reviewed
+again before committing.
+
+`/reload` refreshes the public model catalogue and display configuration of an idle
+chat. The existing session, history, draft, queue, opened provider route, launch
+prompt and grants stay in place. Invalid configuration leaves them untouched. Go can
+also re-exec a new binary; the native command does not attempt a process handoff.
+Restart from the shell to apply launch-only settings or run a new binary. Pasted or
+queued invocations are not treated as consent for these actions.
+
+### Worktrees
+
+`/worktree` (`/wt`) supports `new`, `browse`, `switch`, `root`, `pwd`, `diff`,
+`promote`, and `rm` (`remove`). Creation moves staged, unstaged and untracked changes
+from root unless `--clean` is given. Dirty removal requires `--force` or a separate
+force confirmation in the browser. Promotion stages a snapshot in the root checkout
+without committing or pushing; `--branch` keeps the original worktree and places its
+dirty changes on a new branch in root. If you decline assisted recovery after a
+conflicting promotion, the root checkout is reset and the source remains intact.
+
+- Worktree bindings drive `/shell`, local file-tool paths, and OSC 7, without changing
+  the process working directory or expanding existing protected-path policy. Blood
+  does not rebuild the active agent's prompt and skill/MCP roster on a bind. On cold
+  resume it only restores saved checkouts of the repository selected at launch.
+  Sessions using Blood's older explicit SQLite layout are treated as in-use until
+  their worktree binding is cleared; that layout lacks Go's active/archived status.
+- Blood requires fresh physical input for browser confirmations and assisted recovery.
+  Pasted or queued commands cannot mutate worktrees. Changing a worktree is also
+  refused while delegated work is active or while continuity has the workspace pinned.
+- Blood runs bounded Git operations locally and does not automatically initialize or
+  fetch submodules, invoke Git hooks or filesystem monitor commands, or honor
+  inherited Git directory/index overrides. An explicitly configured
+  `TERM_LLM_WORKTREE_SETUP` is supported. These operations run in the foreground
+  rather than as asynchronous Bubble Tea tasks. Name completion uses a local catalog
+  refreshed at launch and on binding/browser changes.
 
 ## Preview a shell command
 
@@ -158,9 +332,26 @@ first path segment can appear in the name. Static status doesn't check OAuth.
 servers: stdio starts the process before tool approval. In `ask` or `chat`,
 `--strict-mcp-config --mcp-config PATH --mcp NAME` confines selection to the
 supplied catalog. The provider sees tool schemas and results. Review requested
-arguments; Esc denies a prompt. Ctrl+T shows active tools in chat. Explicit
-`mcp run SERVER TOOL key=value` calls the tool **without confirmation**. No
-registry installation, OAuth setup or MCP bridge into JavaScript cells.
+arguments; Esc denies a prompt. Explicit `mcp run SERVER TOOL key=value`
+calls the tool **without confirmation**.
+
+In `chat`, `/mcp` or Ctrl+T opens a filterable server picker; Enter toggles its
+highlighted server and Escape closes it without discarding the chat draft. `/mcp list`
+shows bundled presets, `/mcp start|stop|restart NAME` changes the live selection, and
+`/mcp status tools` lists tool names. Tool calls still need individual approval.
+Starting a configured server is a trust decision: stdio servers run with your
+account's permissions. Unlike Go, `/mcp add NAME` shows the exact command/endpoint and
+requires fresh confirmation before registering and enabling a preset. Pasted and
+deferred commands cannot change MCP state.
+
+Overlay definitions remain tied to their launch; strict mode ignores the global
+catalog and disallows `/mcp add`. Unlike Go, supplying an overlay alone does not start
+its processes: select a server with `--mcp`, the picker, or `/mcp start`. Live
+selection is not restored from the saved transcript as a launch grant. Blood's
+connection handshake is synchronous and cancellable, and status shows the connected
+catalog rather than Go's discovery diagnostics. `/mcp login` and `/mcp logout` explain
+that the Blood transport has no browser OAuth or token store; they do not open a
+browser or alter credentials.
 
 ## Repeat a request or report usage
 
@@ -222,8 +413,8 @@ timestamps; no device recording. Limit: 1 MiB response within 10 seconds.
 
 ## Generate or edit an image
 
-Use a [trusted delegated proxy](providers.md) with `chatgpt` explicitly in
-`proxy.providers`. Set `image.provider: chatgpt` and, if needed, the nested
+Use a [trusted delegated proxy](providers.md) that selects `chatgpt`: either list
+it in `proxy.providers` or omit that list to select every provider. Set `image.provider: chatgpt` and, if needed, the nested
 `image.chatgpt.model` independently of the text model. For an HTTPS proxy,
 a `proxy.token` reference such as `file:///absolute/path/to/token` requires
 the standard user-owned config and a private user-owned regular token file;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local compatible-provider failure fixture for the Blood a11 port.
+"""Local compatible-provider failure fixture for the Blood port.
 
 Run with:
   python3 -B tests/providers/test_custom_failures.py /absolute/path/to/term-llm
@@ -23,9 +23,9 @@ import threading
 
 PROVIDER = "fixturecompat"
 MODEL = "fixturemodel"
-TOKEN = "fake-a11-key-not-real-91c7"
+TOKEN = "fake-key-not-real-91c7"
 PROMPT = "hello"
-CONTROL_REPLY = "A11 synthetic control reply."
+CONTROL_REPLY = "Synthetic control reply."
 CHAT_PATH = "/v1/chat/completions"
 TIMEOUT = 15
 
@@ -33,7 +33,7 @@ TIMEOUT = 15
 def success_response():
     chunks = [
         {
-            "id": "chatcmpl-a11-fake",
+            "id": "chatcmpl-fake",
             "object": "chat.completion.chunk",
             "model": MODEL,
             "choices": [{
@@ -43,7 +43,7 @@ def success_response():
             }],
         },
         {
-            "id": "chatcmpl-a11-fake",
+            "id": "chatcmpl-fake",
             "object": "chat.completion.chunk",
             "model": MODEL,
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
@@ -203,7 +203,7 @@ def build_cases(trap):
         "status": 500,
         "headers": {"Content-Type": "application/json"},
         "body": json_bytes({
-            "id": "chatcmpl-a11-fake-500",
+            "id": "chatcmpl-fake-500",
             "object": "chat.completion",
             "model": MODEL,
             "choices": [{
@@ -392,7 +392,7 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1])
     if not binary.is_file():
         sys.exit(f"binary not found: {binary}")
-    with tempfile.TemporaryDirectory(prefix="blood-a11-failures-") as temp:
+    with tempfile.TemporaryDirectory(prefix="blood-failures-") as temp:
         check(binary, Path(temp).resolve())
     print(
         "OK: compatible endpoint 401/429/500/malformed/redirect fail without "

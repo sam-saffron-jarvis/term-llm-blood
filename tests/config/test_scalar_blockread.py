@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A51: read decoded block scalars without allowing block-scalar replacement."""
+"""Read decoded block scalars without allowing block-scalar replacement."""
 
 from pathlib import Path
 import subprocess
@@ -10,7 +10,7 @@ import unittest
 
 class BlockRead(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="a51-blockread-")
+        tmp = tempfile.TemporaryDirectory(prefix="blockread-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.env = {

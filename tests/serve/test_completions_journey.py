@@ -19,8 +19,8 @@ MOUNT = "/audit"
 CHAT = "/v1/chat/completions"
 MODELS = "/v1/models"
 LIMIT = 64 * 1024
-JSON_PROMPT = 'A49 JSON "request"'
-SSE_PROMPT = "A49 SSE\nrequest"
+JSON_PROMPT = 'JSON "request"'
+SSE_PROMPT = "SSE\nrequest"
 REPLIES = {
     JSON_PROMPT: ("JSON fixture ", 'reply with "quotes"'),
     SSE_PROMPT: ("SSE fixture ", "reply on\ntwo lines"),
@@ -193,7 +193,7 @@ def exercise(child, port, upstream):
 
 
 def journey(executable):
-    with tempfile.TemporaryDirectory(prefix="a49-journey-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="journey-") as tmp:
         root = Path(tmp).resolve()
         dirs = {"HOME": "home", "XDG_CONFIG_HOME": "config", "XDG_CACHE_HOME": "cache",
                 "XDG_DATA_HOME": "data", "XDG_RUNTIME_DIR": "runtime", "XDG_STATE_HOME": "state",

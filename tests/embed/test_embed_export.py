@@ -54,7 +54,7 @@ def check(binary):
             self.end_headers()
             self.wfile.write(payload)
 
-    with tempfile.TemporaryDirectory(prefix="a46-export-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="export-") as tmp, \
             HTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(tmp)
         config = root / "config" / "term-llm" / "config.yaml"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A50: exercise the embedded client's mounted HTTP contract, not its rendering."""
+"""Exercise the embedded client's mounted HTTP contract, not its rendering."""
 
 from contextlib import closing
 import json
@@ -13,8 +13,8 @@ from completions_fixture import Scenario
 
 
 BASE = "/team/rejoin"
-TOKEN = "a50-synthetic-client-token"
-CLIENT = "a50-client-message"
+TOKEN = "synthetic-client-token"
+CLIENT = "client-message"
 FIRST = "visible before reload"
 TAIL = " and recovered after reload"
 BEARER = {"Authorization": f"Bearer {TOKEN}"}
@@ -124,7 +124,7 @@ def assert_snapshot(view, sid, rid, started_at, status, text):
 
 def chunk(delta, finish=None):
     event = {
-        "id": "fixture-a50-client", "object": "chat.completion.chunk", "created": 1,
+        "id": "fixture-replay-client", "object": "chat.completion.chunk", "created": 1,
         "model": "tiny", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     }
     return ("data: " + json.dumps(event) + "\n\n").encode()

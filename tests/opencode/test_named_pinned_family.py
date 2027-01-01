@@ -21,7 +21,7 @@ from test_grok_journey import FixtureHandler
 PROVIDER = 'opencode-go'
 DISCOVERY = '/_proxy/client/v2/providers'
 TOOL = 'read_file'
-FILE = 'observation-b8s.txt'
+FILE = 'observation-family.txt'
 ARGS = {'path': FILE, 'start_line': 2, 'end_line': 2}
 REQUESTED = 9473
 BINDING_BETA = 'thinking-binding-controls-2026-08-01'
@@ -83,7 +83,7 @@ class FamilyFixture(Fixture):
         self.session = []
         self.trace, self.bodies = [], []
         self.direct = 'unused-direct-' + nonce
-        self.call_id = 'call_b8s_' + nonce
+        self.call_id = 'call_' + nonce
         self.witness, self.outside = 'Synthetic observation 雪 ' + nonce, 'Unrequested ' + nonce
         self.prompt = ('Read only line two of ' + FILE + '.' if replay else 'Return the reply marker.')
         self.reply = 'Scoped fixture completed: ' + nonce
@@ -213,7 +213,7 @@ skills:
                                'models': {model.id: model.metadata for model in self.models}}}
         with public_origin(metadata) as (mirror, public):
             result = subprocess.run(
-                [self.binary, 'ask', '--text', '--no-session', '--no-search',
+                [self.binary, 'ask', '--porcelain', '--no-session', '--no-search',
                  '--skills', 'none', '--tools', TOOL, '--approval', 'prompt',
                  *limit, '-p', f'{self.key}:{self.selector}', self.prompt],
                 cwd=self.workspace, env=dict(self.env, OPENCODE_CATALOG_BASE_URL=mirror),
@@ -252,15 +252,16 @@ skills:
                 assert body.get('output_config') == ({'effort': self.effort} if self.effort else None)
 
         tools = body.get('tools') or []
-        tool, = tools
         if family == 'chat':
-            assert tool['type'] == 'function'
-            tool = tool['function']
+            assert all(tool['type'] == 'function' for tool in tools)
+            tools = [tool['function'] for tool in tools]
         elif family == 'gemini':
-            assert set(tool) == {'functionDeclarations'}
-            tool, = tool['functionDeclarations']
+            assert all(set(group) == {'functionDeclarations'} and len(group['functionDeclarations']) == 1
+                       for group in tools)
+            tools = [group['functionDeclarations'][0] for group in tools]
             assert body['toolConfig'] == {'functionCallingConfig': {'mode': 'AUTO'}}
-        assert tool['name'] == TOOL
+        assert sorted(tool['name'] for tool in tools) == ['manage_workspace', TOOL]
+        tool, = (info for info in tools if info['name'] == TOOL)
         schema = tool['input_schema' if family == 'messages' else 'parameters']
         assert schema['type'].lower() == 'object' and schema['properties']['path']['type'].lower() == 'string'
 

@@ -1,6 +1,6 @@
 #include "internal/app/proxy/proxy.h"
 
-int px_has(json_t *grants, const char *route) {
+int proxy_has(json_t *grants, const char *route) {
     if (!json_is_array(grants) || !route)
         return 0;
 

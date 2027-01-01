@@ -206,7 +206,7 @@ def exercise(terminal, captured):
 
 def main(binary):
     captured = queue.Queue()
-    with tempfile.TemporaryDirectory(prefix="a37-draft-limit-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="draft-limit-") as tmp:
         root = Path(tmp)
         with http.server.HTTPServer(("127.0.0.1", 0), handler_for(captured)) as server:
             config = root / "config" / "term-llm"

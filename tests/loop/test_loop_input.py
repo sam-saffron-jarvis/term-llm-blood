@@ -17,12 +17,12 @@ import threading
 CAP = 512 * 1024
 MARKER = "READY:COMPLETE"
 DONE = f"--done-file=done.txt:{MARKER}"
-ANSWER = "a48 input fixture reply"
+ANSWER = "input fixture reply"
 COMPLETIONS = "/v1/chat/completions"
 
 
 def event_stream():
-    chunk = {"id": "a48-input", "object": "chat.completion.chunk", "model": "fixture"}
+    chunk = {"id": "input", "object": "chat.completion.chunk", "model": "fixture"}
     events = [
         dict(chunk, choices=[{"index": 0, "delta": {"role": "assistant", "content": ANSWER},
                               "finish_reason": None}]),
@@ -152,6 +152,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a48-input-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="input-") as tmp:
         check(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
     print("OK: loop enforces predicate and prompt input boundaries and expands files once")

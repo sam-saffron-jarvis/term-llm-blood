@@ -19,12 +19,12 @@ from test_model_switch_guardian import Chat
 
 
 MODEL = 'gpt-4.1'
-OTHER = 'b8i-controls-other'
-BARE = 'b8i-controls-effort'
+OTHER = 'controls-other'
+BARE = 'controls-effort'
 SELECTOR = BARE + '-high'
-TOKEN = 'synthetic-b8i-controls-bearer'
-DIRECT_KEY = 'synthetic-b8i-controls-direct-trap'
-PRIVATE = 'synthetic-b8i-controls-private-error'
+TOKEN = 'synthetic-controls-bearer'
+DIRECT_KEY = 'synthetic-controls-direct-trap'
+PRIVATE = 'synthetic-controls-private-error'
 PROMPT = 'Check the scoped Copilot fixture.'
 REPLY = 'Scoped Copilot fixture replied.'
 MOUNT = '/fixture/controls/nested-copilot/'
@@ -190,7 +190,7 @@ proxy:
     def ask(self, label, trace, *, model=MODEL, wire=None, error=None, tools='none', role=None,
             extra_traces=(), **setup):
         self.setup(model=model, role=role, **setup)
-        cmd = [self.exe, 'ask', '--text', '--no-spinner', '--no-session', '--no-search',
+        cmd = [self.exe, 'ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
                '--approval', 'prompt', '--tools', tools, '--skills', 'none', '-p', f'copilot:{model}']
         if role is not None:
             cmd.append('@developer')
@@ -275,7 +275,7 @@ def approval(fx):
             fx.ask('unfinished or refused tool batch', BOUND, tools='read_file', replies=(sse(events),), error='')
             assert not drain(), 'tool opened a file despite an incomplete or refused batch'
     arguments = {'path': target.name, 'content': 'Synthetic unapproved change.\n'}
-    ident = 'call_b8i_headless_write'
+    ident = 'call_headless_write'
     proposal = sse(call('write_file', arguments, ident=ident))
     disabled, = fx.ask('unsolicited tool with tools disabled', BOUND, replies=(proposal,),
                        error='tools are disabled')
@@ -283,7 +283,8 @@ def approval(fx):
     first, continued = fx.ask('headless write still needs approval', (*BOUND, CHAT),
                               tools='write_file', replies=(proposal, sse(answer(REPLY))),
                               extra_traces=((*BOUND, CATALOG, CHAT), (*BOUND, *BOUND)))
-    tool, = first['tools']
+    assert sorted(t['function']['name'] for t in first['tools']) == ['manage_workspace', 'write_file']
+    tool, = [t for t in first['tools'] if t['function']['name'] == 'write_file']
     assert tool['type'] == 'function' and tool['function']['name'] == 'write_file', tool
     assert continued['messages'][:-2] == first['messages']
     assistant, receipt = continued['messages'][-2:]
@@ -327,7 +328,7 @@ def blocked_switch(fx):
 
 
 def main(binary):
-    with tempfile.TemporaryDirectory(prefix='b8i-ctl-', dir='/tmp') as temp, \
+    with tempfile.TemporaryDirectory(prefix='ctl-') as temp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Peer) as server:
         fx = Controls(binary, Path(temp), server)
         with serving(server):

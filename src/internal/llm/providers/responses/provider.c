@@ -127,9 +127,17 @@ static int set_reasoning(json_t *request, json_t *body, const char *leaf, const 
     if (!known && !effort) return 0;
     // Request summaries for reasoning-capable models, not arbitrary API IDs
     // (e.g. GPT-4.1 rejects reasoning parameters).
-    return json_object_set_new(request, "reasoning", effort
-        ? json_pack("{s:s,s:s}", "summary", "auto", "effort", effort)
-        : json_pack("{s:s}", "summary", "auto"));
+    json_t *mode = json_object_get(body, "reasoning_mode");
+    if (mode && (!is_string(mode, "pro") || !gpt56(leaf, strlen(leaf)))) return -1;
+    json_t *reasoning = mode ? json_pack("{s:O}", "mode", mode)
+        : (effort ? json_pack("{s:s,s:s}", "summary", "auto", "effort", effort)
+                  : json_pack("{s:s}", "summary", "auto"));
+    if (!reasoning) return -1;
+    if (mode && effort && json_object_set_new(reasoning, "effort", json_string(effort))) {
+        json_decref(reasoning);
+        return -1;
+    }
+    return json_object_set_new(request, "reasoning", reasoning);
 }
 
 static int set_service_tier(json_t *request, json_t *body, json_t *entry) {
@@ -212,14 +220,14 @@ size_t openai_scoped_wire_len(const char *model, json_t *entry) {
     return len;
 }
 
-json_t *pv_responses_request(json_t *body, json_t *entry) {
+json_t *provider_responses_request(json_t *body, json_t *entry) {
     const char *model = string_value(json_object_get(body, "model"));
-    if (!model || !*model || !pv_valid_model(model) || !valid_json(body, 0)) return NULL;
+    if (!model || !*model || !provider_valid_model(model) || !valid_json(body, 0)) return NULL;
     size_t len = strlen(model);
     const char *effort = split_effort(model, entry, &len);
     if (!effort) {
         const char *configured = string_value(json_object_get(entry, "model"));
-        if (configured && pv_valid_model(configured)) {
+        if (configured && provider_valid_model(configured)) {
             size_t configured_len = strlen(configured);
             effort = split_effort(configured, entry, &configured_len);
         }
@@ -251,6 +259,8 @@ json_t *pv_responses_request(json_t *body, json_t *entry) {
         // schemas. Local tools may have optional parameters.
         if (!json_object_get(item, "strict") && json_object_set_new(item, "strict", json_false())) goto fail;
     }
+    if (json_is_true(json_object_get(body, "term_native_search")) &&
+        json_array_insert_new(tools, 0, json_pack("{s:s}", "type", "web_search_preview"))) goto fail;
     json_t *parallel = json_object_get(body, "parallel_tool_calls");
     if (parallel && !json_is_boolean(parallel)) goto fail;
     if (json_array_size(tools) && (json_object_set(request, "tools", tools) ||

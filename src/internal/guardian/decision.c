@@ -77,9 +77,17 @@ int guardian_decision(const char *content, json_t **decision) {
     if (n > MAX_DECISION_BYTES)
         return -1;
 
+    // Match Go's first-open/last-close extraction. Ambiguous duplicate keys
+    // and multiple JSON objects remain invalid at the native action gate.
+    const char *first = strchr(content, '{');
+    const char *last = strrchr(content, '}');
+    if (first && last && first <= last) {
+        content = first;
+        n = (size_t)(last - first) + 1;
+    }
     json_t *input = json_loadb(content, n, JSON_REJECT_DUPLICATES, NULL);
     int result = -1;
-    if (!json_is_object(input) || json_object_size(input) != 4)
+    if (!json_is_object(input))
         goto done;
 
     const char *const risks[] = {"low", "medium", "high", "critical", NULL};
@@ -88,11 +96,16 @@ int guardian_decision(const char *content, json_t **decision) {
     const char *risk = enum_field(json_object_get(input, "risk_level"), risks);
     const char *auth = enum_field(json_object_get(input, "user_authorization"), auths);
     const char *outcome = enum_field(json_object_get(input, "outcome"), outcomes);
-    size_t rationale_length;
-    const char *rationale = trim_field(json_object_get(input, "rationale"), &rationale_length,
-                                       MAX_RATIONALE_BYTES, true);
-    if (!risk || !auth || !outcome || !rationale)
-        goto done;
+    json_t *reason = json_object_get(input, "rationale");
+    const char *rationale = json_string_value(reason);
+    size_t rationale_length = json_string_length(reason);
+    if (!risk || !auth || !outcome || rationale_length > MAX_RATIONALE_BYTES ||
+        (reason && !json_is_null(reason) && !rationale)) goto done;
+    if (rationale) rationale = guardian_trim_space(rationale, &rationale_length);
+    if (!rationale_length) {
+        rationale = "no rationale provided";
+        rationale_length = strlen(rationale);
+    }
 
     bool allow = strcmp(outcome, "allow") == 0 &&
                  (strcmp(risk, "low") == 0 || strcmp(risk, "medium") == 0) &&

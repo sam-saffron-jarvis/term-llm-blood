@@ -1,0 +1,78 @@
+namespace tui.chat
+
+pub fn effective_directory(s: app.chat.State) -> str needs { std.sys.FsSys } {
+    if !s.runtime_cwd.is_empty() { return s.runtime_cwd.clone() }
+    std.sys.cwd() ?? ""
+}
+
+priv fn terminal_directory(dir: str) needs { std.sys.Env, std.sys.Stdio } {
+    if !dir.starts_with("/") { return }
+    let host = std.sys.Env.hostname() ?? ""
+    if host.is_empty() { return }
+    let uri = ""
+    std.url.encode_component(mut uri, host)
+    let components = dir.split("/")
+    for i in 1..components.len() {
+        uri.push("/")
+        std.url.encode_component(mut uri, components[i])
+    }
+    let _ = ui.write("\x1b]7;file://$uri\x1b\\")
+}
+
+priv fn active_worktree_directory(s: app.chat.State) -> str needs { std.sys.Process, std.sys.FsSys, std.sys.Env, std.sys.Fs } {
+    let dir = effective_directory(s)
+    if worktree.same_path(dir, s.runtime_worktree) { return dir }
+    if worktree.main_root(dir) is .Ok(root) && !worktree.same_path(root, dir) { return dir }
+    ""
+}
+
+// A runtime bind never changes the process cwd, nor confers a grant on a
+// delegated child. Filesystem tools still enforce their normal path policy.
+priv fn bind_runtime_directory(mut s: app.chat.State, dir: str, linked: bool) -> Result<bool,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Stdio, std.sys.FsSys, std.sys.Process } {
+    if !dir.starts_with("/") { return .Err("session directory is required") }
+    let worktree_dir = if linked { dir.clone() } else { "" }
+    if s.runtime_cwd == dir && s.runtime_worktree == worktree_dir { return .Ok(true) }
+    let prev = effective_directory(s)
+    let db = if !s.session_id.is_empty() && !s.session_db.is_empty() { session.session_path(s.session_db)? } else { "" }
+    let _ = tools.local_native("chat_workspace_bind", "{\"path\":${std.json.encode(dir)}}")?
+    if !db.is_empty() {
+        if session.set_worktree_directory(db, s.session_id, dir, worktree_dir) is .Err(msg) {
+            let _ = tools.local_native("chat_workspace_bind", "{\"path\":${std.json.encode(prev)}}")
+            return .Err("persist session directory: $msg")
+        }
+    }
+    s.runtime_cwd = dir.clone()
+    s.runtime_worktree = worktree_dir.clone()
+    s.child_context.request.cwd = dir.clone()
+    s.cached_lines.clear()
+    s.cached_count = 0
+    terminal_directory(dir)
+    .Ok(true)
+}
+
+pub fn initialize_worktree_directory(mut s: app.chat.State)
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Stdio, std.sys.FsSys, std.sys.Process, std.sys.Fs } {
+    let launch = effective_directory(s)
+    if !s.session_id.is_empty() && !s.session_db.is_empty() && session.session_path(s.session_db) is .Ok(db) {
+        if session.worktree_directory(db, s.session_id) is .Ok(saved) && saved.cwd.starts_with("/") && !worktree.same_path(launch, saved.cwd) {
+            // A DB row is not authority to open an unrelated workspace. Only
+            // restore a surviving checkout of the repository chosen at launch.
+            let root = worktree.main_root(launch).ok() ?? ""
+            let peer = worktree.main_root(saved.cwd).ok() ?? ""
+            if !root.is_empty() && worktree.same_path(root, peer) && (saved.worktree_dir.is_empty() || worktree.same_path(saved.cwd, saved.worktree_dir)) {
+                if bind_runtime_directory(mut s, saved.cwd, !saved.worktree_dir.is_empty()).is_err() {
+                    s.notice = "warning: saved checkout could not be rebound; using the launch directory"
+                }
+            } else { s.notice = "warning: saved checkout is unavailable from this repository; using the launch directory" }
+        }
+    }
+    // The selector's pure renderer may read this cache, but does not run Git.
+    refresh_worktree_catalog(mut s)
+    terminal_directory(effective_directory(s))
+}
+
+priv fn refresh_worktree_catalog(mut s: app.chat.State)
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    s.worktrees.catalog = worktree.list(effective_directory(s), false).ok() ?? []
+}

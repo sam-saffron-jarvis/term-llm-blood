@@ -85,7 +85,7 @@ json_t *gpt_input(json_t *messages, const char **err) {
     if (json_object_size(pending)) goto done;
     // Keep system updates in their original position as developer items,
     // matching the Go ChatGPT provider instead of repeating them at top level.
-    result = json_pack("{s:s,s:O}", "instructions", "", "input", input);
+    result = json_pack("{s:O}", "input", input);
 done:
     json_decref(pending);
     json_decref(input);

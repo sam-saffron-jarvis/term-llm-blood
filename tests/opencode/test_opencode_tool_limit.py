@@ -17,16 +17,16 @@ CHAT_PATH = "/fixture/oc/chat/completions"
 DISCOVERY_PATH = "/_proxy/client/v2/providers"
 MODEL = "opencode-go:deepseek-v4.1-flash-max"
 NOTE_NAME = "limit-note.txt"
-NOTE = "A12 tool limit synthetic note"
-CALL_ID = "call_a12_limit"
+NOTE = "Tool limit synthetic note"
+CALL_ID = "call_limit"
 PROMPT = "Read the note once."
-CONTROL = "A12 max-turns two control complete"
-UNAUTHORIZED = "A12 unauthorized second response"
+CONTROL = "Max-turns two control complete"
+UNAUTHORIZED = "Unauthorized second response"
 
 
-def check_read_only_tools(post):
+def check_file_tools(post):
     tools = post["body"].get("tools")
-    assert [tool["function"]["name"] for tool in tools] == ["read_file"], tools
+    assert [tool["function"]["name"] for tool in tools] == ["manage_workspace", "read_file"], tools
 
 
 def check(binary):
@@ -42,7 +42,7 @@ def check(binary):
         start = len(f.requests)
         result = f.run(
             "ask",
-            "--text",
+            "--porcelain",
             "--no-spinner",
             "--tools",
             "read_file",
@@ -65,7 +65,7 @@ def check(binary):
             ("GET", DISCOVERY_PATH),
             ("POST", CHAT_PATH),
         ], requests
-        check_read_only_tools(requests[1])
+        check_file_tools(requests[1])
 
         # Control --max-turns 2: the same request allows one follow-up and the
         # scripted answer completes, replaying only the safe local read.
@@ -76,7 +76,7 @@ def check(binary):
         start = len(f.requests)
         result = f.run(
             "ask",
-            "--text",
+            "--porcelain",
             "--no-spinner",
             "--tools",
             "read_file",
@@ -99,15 +99,21 @@ def check(binary):
             ("POST", CHAT_PATH),
         ], requests
         first, second = requests[1], requests[2]
-        check_read_only_tools(first)
-        check_read_only_tools(second)
+        check_file_tools(first)
+        check_file_tools(second)
         messages = second["body"].get("messages")
         assert [m.get("role") for m in messages] == [
+            "system",
             "user",
             "assistant",
             "tool",
+            "user",
         ], messages
-        tool_result = messages[-1]
+        assert messages[-1]["content"] == (
+            "<developer>\nIMPORTANT: Do not call any tools. Use the information already retrieved "
+            "and answer directly.\n</developer>"
+        ), messages[-1]
+        tool_result = messages[-2]
         assert tool_result.get("tool_call_id") == CALL_ID, tool_result
         assert NOTE in tool_result.get("content", ""), tool_result
 

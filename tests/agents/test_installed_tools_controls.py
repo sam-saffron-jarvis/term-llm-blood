@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Negative B4a authority checks in real PTYs using only loopback inference."""
+"""Negative installed-tool authority checks in real PTYs using only loopback inference."""
 
 from contextlib import contextmanager
 import json
@@ -40,7 +40,7 @@ def custom(name, **overrides):
 
 @contextmanager
 def fixture(binary, *, bad_call=False):
-    with tempfile.TemporaryDirectory(prefix='b4a-controls-', dir=Path(__file__).resolve().parents[2]) as tmp:
+    with tempfile.TemporaryDirectory(prefix='controls-', dir=Path(__file__).resolve().parents[2]) as tmp:
         with OfflineChat(binary, Path(tmp), rows=42, cols=180) as peer:
             env = peer.env
             for key in ('XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR'):
@@ -67,7 +67,7 @@ def fixture(binary, *, bad_call=False):
                 f'tools:\n  enabled: [read_file, shell]\n  custom: {json.dumps(declarations)}\n')
             put(bundle / 'system.md', 'Use only the synthetic control fixtures.\n')
             script = scripts / 'receipt.py'
-            peer.marker = peer.home / 'b4a-control-receipt'
+            peer.marker = peer.home / 'control-receipt'
             put(script, f'''\
 #!/usr/bin/python3
 import json
@@ -136,10 +136,10 @@ def turn(peer, tty, text=PROMPT, *, enabled=False, expected=None):
 def check_startup_and_decline(binary):
     with fixture(binary) as (peer, _):
         for args, attempt, expected in (
-            ((), True, set()),
+            (('--no-search',), True, set()),
             (('@' + PROFILE,), False, set()),
             (('@' + PROFILE, '--tools=none'), True, set()),
-            (('@' + PROFILE, '--tools=read_file'), True, {'read_file'}),
+            (('@' + PROFILE, '--tools=read_file'), True, {'read_file', 'manage_workspace'}),
         ):
             with peer.launch(*args) as tty:
                 tty.expect_idle(timeout=WAIT)
@@ -219,7 +219,7 @@ def check_policy_and_approval(binary):
 
 
 def check_invalid_profile_and_script(binary):
-    # A valid Go call mode outside B4a's supported subset cannot obtain a grant.
+    # A valid Go call mode outside the supported subset cannot obtain a grant.
     with fixture(binary, bad_call=True) as (peer, bundle):
         with peer.launch('@' + PROFILE) as tty:
             tty.expect_idle(timeout=WAIT)
@@ -310,4 +310,4 @@ if __name__ == '__main__':
     for check in (check_startup_and_decline, check_policy_and_approval,
                   check_invalid_profile_and_script, check_switch_cleanup):
         check(binary)
-        print(f'OK: B4a {check.__name__}', flush=True)
+        print(f'OK: installed tools {check.__name__}', flush=True)

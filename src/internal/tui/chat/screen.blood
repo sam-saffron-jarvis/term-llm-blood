@@ -35,20 +35,9 @@ pub fn composer_limit(rows: u64) -> u64 {
 }
 
 pub fn screen(mut s: app.chat.State, cols: u64, rows: u64, now: u64) -> str needs { render.markdown.Parser } {
+    s.information.viewport_rows = 0
     if cols == 0 || rows == 0 { return "" }
     let lines: Vec<str> = []
-    if s.help {
-        // The modal leaves the underlying transcript's scroll unchanged.
-        if rows > 1 { lines.push(chat_title(s, cols)) }
-        let footer = if rows > 2 { 1 } else { 0 }
-        let help = app.chat.help_lines(cols, s.color, s.installed_agent_profile.is_some())
-        for i in 0..std.num.min(help.len(), rows - lines.len() - footer) {
-            lines.push(help[i].clone())
-        }
-        if footer > 0 { lines.push(ui.style("muted", "Esc to close help", s.color)) }
-        return screen_frame(lines.view_of(), cols)
-    }
-
     // Keep a draft and its cursor usable even in a one-row terminal, except
     // when active feedback (for example, the quit confirmation) needs the row.
     if rows == 1 {
@@ -66,15 +55,27 @@ pub fn screen(mut s: app.chat.State, cols: u64, rows: u64, now: u64) -> str need
     let composer = if limit > 0 { chat_composer(s.edit, cols, limit, s.color) } else { [] }
     s.caret = tui.chat.footer.cursor(composer.view_of(), cols, rows)
     let composer_rows = std.num.min(composer.len(), limit)
-    let viewport = room - composer_rows
+    let queue_budget = (room - composer_rows) / 2
+    let selected = if s.edit.text.trim().is_empty() { s.queue_selected } else { 0 }
+    let queue_hints: u64 = if s.queued.is_empty() || queue_budget < 2 { 0 }
+        else if selected > 0 && queue_budget >= 3 { 2 } else { 1 }
+    let queue_rows = std.num.min(std.num.min(s.queued.len(), 3), queue_budget - queue_hints)
+    let space = room - composer_rows - queue_rows - queue_hints
+    let inline = inline_rows(mut s, cols, space)
+    let popup = if inline.is_empty() { completion_rows(s, cols, space) } else { move inline }
+    let viewport = space - popup.len()
 
     if viewport > 0 {
         // History is append-only until /clear or /new. Composer edits and
         // scroll changes must not parse every completed Markdown reply again.
         if s.busy || s.cached_cols != cols || s.cached_count != s.history.len() ||
             s.thinking != s.cached_thought || s.details != s.cached_details {
-            let lines = history_lines(s, cols)
+            let (lines, targets, _) = history_layout(s, cols)
+            if !selection_same_rows(s.selection, s.cached_lines.view_of(), lines.view_of()) {
+                s.selection = Selection {}
+            }
             s.cached_lines = move lines
+            s.information.reasoning_rows = move targets
             s.cached_cols = if s.busy { 0 } else { cols }
             s.cached_count = s.history.len()
             s.cached_thought = s.thinking
@@ -85,12 +86,31 @@ pub fn screen(mut s: app.chat.State, cols: u64, rows: u64, now: u64) -> str need
         s.max_scroll = history.len() - std.num.min(history.len(), viewport)
         s.scroll = std.num.min(s.scroll, s.max_scroll)
         let start = s.max_scroll - s.scroll
+        s.information.viewport_start = start
+        s.information.viewport_rows = viewport
         for i in 0..viewport {
             let at = start + i
-            lines.push(if at < history.len() { history[at].clone() } else if at == 0 { ui.style("muted", "No messages yet. Type your question and press Enter.", s.color) } else { "" })
+            lines.push(if at < history.len() { selection_highlight(s.selection, history[at], at) } else if at == 0 { ui.style("muted", "No messages yet. Type your question and press Enter.", s.color) } else { "" })
         }
     } // No viewport: keep the scroll position for when the terminal grows.
 
+    let queue_end = if queue_rows > 0 && selected > 0 && selected <= s.queued.len() - queue_rows {
+        selected + queue_rows - 1
+    } else { s.queued.len() }
+    for i in queue_end - queue_rows..queue_end {
+        let active = i + 1 == selected
+        let prefix = if active { "  ▸ " } else { "  ⏳ " }
+        let suffix = if active { " (will incorporate)  [selected]" } else { " (will incorporate)" }
+        let raw = app.ask.status_single_line(s.queued[i])
+        let fixed = std.text.str_width(prefix) + std.text.str_width(suffix)
+        let width = if cols > fixed { cols - fixed } else { cols }
+        let fitted = ui.info.screen_fit(raw, width)
+        let line = if fitted == raw || width <= 1 { fitted.clone() } else { "${ui.info.screen_fit(raw, width-1)}…" }
+        lines.push(ui.style(if active { "highlighted" } else { "muted" }, "$prefix$line$suffix", s.color))
+    }
+    if queue_hints == 2 { lines.push(ui.style("muted", "  Delete to remove · ↓ to return", s.color)) }
+    if queue_hints > 0 { lines.push(ui.style("muted", "  ↑ to select", s.color)) }
+    lines.append_move(move popup)
     let rule = if rules > 0 { ui.style("muted", std.text.repeat("─", cols), s.color) } else { "" }
     if rules > 0 { lines.push(rule.clone()) }
     for i in 0..composer_rows { lines.push(tui.chat.footer.footer_clean(composer[i])) }
@@ -121,6 +141,15 @@ test "chat composer cap tracks the short screen and remains bounded" {
     assert composer_limit(3) == 1 && composer_limit(4) == 2
     assert composer_limit(5) == 3 && composer_limit(6) == 2
     assert composer_limit(24) == 8 && composer_limit(600) == 99
+}
+
+test "queued lines show above the composer without growing the screen" {
+    provide { render.markdown.Parser } {
+        let s = app.chat.State { model: "fixture", color: false, busy: true, queued: ["first", "/quit"] }
+        let frame = ui.paint_plain(screen(mut s, 80, 12, 0)).split("\n")
+        assert frame.len() == 12
+        assert frame.contains("  ⏳ first (will incorporate)") && frame.contains("  ⏳ /quit (will incorporate)")
+    }
 }
 
 test "one-row chat keeps the draft cursor and scroll position across resize" {

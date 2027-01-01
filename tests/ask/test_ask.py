@@ -427,7 +427,7 @@ class TestHelpAndCLIValidation(AskTestBase):
                 base_url=srv.base_url,
             )
             self.assertEqual(p1.returncode, 0, f"stderr={p1.stderr!r}")
-            self.assertEqual(p1.stdout.decode("utf-8"), "ok\n")
+            self.assertEqual(p1.stdout.decode("utf-8"), "ok\n\n")
             self.assertEqual(p1.stderr, b"")
             self.assertEqual(len(srv.requests), 1)
             body1 = srv.requests[0].json_body
@@ -440,7 +440,7 @@ class TestHelpAndCLIValidation(AskTestBase):
                 base_url=srv.base_url,
             )
             self.assertEqual(p2.returncode, 0, f"stderr={p2.stderr!r}")
-            self.assertEqual(p2.stdout.decode("utf-8"), "ok\n")
+            self.assertEqual(p2.stdout.decode("utf-8"), "ok\n\n")
             self.assertEqual(p2.stderr, b"")
             body2 = srv.requests[1].json_body
             self.assertEqual(body2["messages"][0], {"role": "system", "content": "--trace"})
@@ -479,7 +479,7 @@ class TestPromptStdinSystemModelAndLimits(AskTestBase):
                 base_url=srv.base_url,
             )
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
-            self.assertEqual(proc.stdout.decode("utf-8"), reply + "\n")
+            self.assertEqual(proc.stdout.decode("utf-8"), reply + "\n\n")
             self.assertEqual(proc.stderr, b"")
             self.assertEqual(len(srv.requests), 1)
             req = srv.requests[0]
@@ -490,7 +490,8 @@ class TestPromptStdinSystemModelAndLimits(AskTestBase):
             self.assertIs(body.get("stream"), True, "must request SSE even with a JSON fallback reply")
             self.assertEqual(
                 body["messages"],
-                [{"role": "user", "content": 'Explain "茶" & \'café\' — naïve 🚀'}],
+                [{"role": "system", "content": "You are a helpful assistant."},
+                 {"role": "user", "content": 'Explain "茶" & \'café\' — naïve 🚀'}],
             )
 
     def test_stdin_framing_and_invalid_utf8_rejection(self) -> None:
@@ -502,10 +503,11 @@ class TestPromptStdinSystemModelAndLimits(AskTestBase):
                 stdin_bytes="line 1\nline 茶".encode("utf-8"),
             )
             self.assertEqual(p1.returncode, 0, f"stderr={p1.stderr!r}")
-            self.assertEqual(p1.stdout.decode("utf-8"), "framed\n")
+            self.assertEqual(p1.stdout.decode("utf-8"), "framed\n\n")
             self.assertEqual(
                 srv.requests[0].json_body["messages"],
                 [
+                    {"role": "system", "content": "You are a helpful assistant."},
                     {
                         "role": "user",
                         "content": "<<<<< STDIN >>>>>\nline 1\nline 茶\n<<<<< END STDIN >>>>>\n\nsummarize this",
@@ -523,6 +525,7 @@ class TestPromptStdinSystemModelAndLimits(AskTestBase):
             self.assertEqual(
                 srv.requests[1].json_body["messages"],
                 [
+                    {"role": "system", "content": "You are a helpful assistant."},
                     {
                         "role": "user",
                         "content": "<<<<< STDIN >>>>>\nhello\n<<<<< END STDIN >>>>>\n\ntranslate",
@@ -540,6 +543,7 @@ class TestPromptStdinSystemModelAndLimits(AskTestBase):
             self.assertEqual(
                 srv.requests[2].json_body["messages"],
                 [
+                    {"role": "system", "content": "You are a helpful assistant."},
                     {
                         "role": "user",
                         "content": "<<<<< STDIN >>>>>\nonly stdin\n<<<<< END STDIN >>>>>\n\n",
@@ -659,7 +663,7 @@ class TestReadFileToolLoopAndChangedControl(AskTestBase):
 
             with mock_openai_server(handler) as srv:
                 proc = self.run_bin(
-                    ["ask", "--tools", "read_file", "--max-turns", "2", "Read notes.txt and report it"],
+                    ["ask", "--porcelain", "--tools", "read_file", "--max-turns", "3", "Read notes.txt and report it"],
                     base_url=srv.base_url,
                 )
                 self.assertEqual(srv.errors, [], f"server handler errors: {srv.errors!r}")
@@ -682,15 +686,15 @@ class TestReadFileToolLoopAndChangedControl(AskTestBase):
 
         # Turn 2 chat history must commit assistant tool_calls and matching numbered tool result
         msgs1 = reqs1[1].json_body["messages"]
-        self.assertEqual([m["role"] for m in msgs1], ["user", "assistant", "tool"])
-        self.assertEqual(msgs1[1]["tool_calls"][0]["id"], call_id)
-        self.assertEqual(msgs1[1]["tool_calls"][0]["function"]["name"], "read_file")
-        self.assertEqual(msgs1[2]["tool_call_id"], call_id)
+        self.assertEqual([m["role"] for m in msgs1], ["system", "user", "assistant", "tool"])
+        self.assertEqual(msgs1[2]["tool_calls"][0]["id"], call_id)
+        self.assertEqual(msgs1[2]["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertEqual(msgs1[3]["tool_call_id"], call_id)
         expected_v1 = format_numbered_lines(content_v1)
-        self.assertEqual(msgs1[2]["content"], expected_v1)
+        self.assertEqual(msgs1[3]["content"], expected_v1)
         self.assertEqual(
             proc1.stdout.decode("utf-8"),
-            "DERIVED: 1: token-alpha-111 | 2: second-line-茶 | 3:\n",
+            "DERIVED: 1: token-alpha-111 | 2: second-line-茶 | 3:\n\n",
         )
 
         # Control B: mutate ONLY notes.txt, keep command/prompt/server identical
@@ -702,13 +706,13 @@ class TestReadFileToolLoopAndChangedControl(AskTestBase):
 
         msgs2 = reqs2[1].json_body["messages"]
         expected_v2 = format_numbered_lines(content_v2)
-        self.assertEqual(msgs2[2]["tool_call_id"], call_id)
-        self.assertEqual(msgs2[2]["content"], expected_v2)
-        self.assertNotIn("token-alpha-111", msgs2[2]["content"])
+        self.assertEqual(msgs2[3]["tool_call_id"], call_id)
+        self.assertEqual(msgs2[3]["content"], expected_v2)
+        self.assertNotIn("token-alpha-111", msgs2[3]["content"])
         self.assertNotEqual(proc1.stdout, proc2.stdout, "changing only the file must change turn two output")
         self.assertEqual(
             proc2.stdout.decode("utf-8"),
-            "DERIVED: 1: token-omega-999 | 2: updated-line-龍 | 3:\n",
+            "DERIVED: 1: token-omega-999 | 2: updated-line-龍 | 3:\n\n",
         )
 
     def test_read_file_line_range_and_cwd_confinement(self) -> None:
@@ -733,9 +737,9 @@ class TestReadFileToolLoopAndChangedControl(AskTestBase):
                 return (200, assistant_text_response(tool_text.replace("\n", ";")))
 
             with mock_openai_server(range_handler) as srv:
-                proc = self.run_bin(["ask", "--tools", "read_file", "read lines 2-3"], base_url=srv.base_url)
+                proc = self.run_bin(["ask", "--porcelain", "--tools", "read_file", "read lines 2-3"], base_url=srv.base_url)
                 self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
-                self.assertEqual(proc.stdout.decode("utf-8"), "2: L2;3: L3\n")
+                self.assertEqual(proc.stdout.decode("utf-8"), "2: L2;3: L3\n\n")
 
             # 2. Path outside cwd is denied without leaking contents
             rel_escape = os.path.relpath(outside, self.workdir)
@@ -750,7 +754,7 @@ class TestReadFileToolLoopAndChangedControl(AskTestBase):
                 return (200, assistant_text_response(f"SAW:{tool_text}"))
 
             with mock_openai_server(escape_handler) as srv:
-                proc = self.run_bin(["ask", "--tools", "read_file", "try escape"], base_url=srv.base_url)
+                proc = self.run_bin(["ask", "--porcelain", "--tools", "read_file", "try escape"], base_url=srv.base_url)
                 self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
                 self.assertNotIn(b"OUTSIDE_SECRET_DO_NOT_READ", proc.stdout)
                 self.assertNotIn(b"OUTSIDE_SECRET_DO_NOT_READ", proc.stderr)
@@ -771,16 +775,16 @@ class TestStdoutStderrAndTrace(AskTestBase):
 
         # Without --trace: stderr empty, sensitive content not emitted on stderr
         with mock_openai_server(handler) as srv:
-            p_no_trace = self.run_bin(["ask", "--tools", "read_file", "read it"], base_url=srv.base_url)
+            p_no_trace = self.run_bin(["ask", "--porcelain", "--tools", "read_file", "read it"], base_url=srv.base_url)
             self.assertEqual(p_no_trace.returncode, 0, f"stderr={p_no_trace.stderr!r}")
-            self.assertEqual(p_no_trace.stdout.decode("utf-8"), "clean-final-answer\n")
+            self.assertEqual(p_no_trace.stdout.decode("utf-8"), "clean-final-answer\n\n")
             self.assertEqual(p_no_trace.stderr, b"")
 
         # With --trace: stdout still answer-only; stderr has ordered JSONL call then result
         with mock_openai_server(handler) as srv:
-            p_trace = self.run_bin(["ask", "--tools", "read_file", "--trace", "read it"], base_url=srv.base_url)
+            p_trace = self.run_bin(["ask", "--porcelain", "--tools", "read_file", "--trace", "read it"], base_url=srv.base_url)
             self.assertEqual(p_trace.returncode, 0, f"stderr={p_trace.stderr!r}")
-            self.assertEqual(p_trace.stdout.decode("utf-8"), "clean-final-answer\n")
+            self.assertEqual(p_trace.stdout.decode("utf-8"), "clean-final-answer\n\n")
             raw_lines = [line for line in p_trace.stderr.decode("utf-8").splitlines() if line.strip()]
             self.assertEqual(len(raw_lines), 2, f"expected 2 JSONL trace events, got {raw_lines!r}")
             events = [json.loads(line) for line in raw_lines]
@@ -799,7 +803,7 @@ class TestMaxTurnsBudget(AskTestBase):
         with mock_openai_server(lambda idx, req: (200, assistant_text_response("direct"))) as srv:
             proc = self.run_bin(["ask", "--max-turns", "1", "quick question"], base_url=srv.base_url)
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
-            self.assertEqual(proc.stdout.decode("utf-8"), "direct\n")
+            self.assertEqual(proc.stdout.decode("utf-8"), "direct\n\n")
             self.assertEqual(proc.stderr, b"")
             self.assertEqual(len(srv.requests), 1)
 
@@ -813,11 +817,11 @@ class TestMaxTurnsBudget(AskTestBase):
 
         with mock_openai_server(handler) as srv:
             proc = self.run_bin(
-                ["ask", "--tools", "read_file", "--max-turns", "2", "check two.txt"],
+                ["ask", "--porcelain", "--tools", "read_file", "--max-turns", "2", "check two.txt"],
                 base_url=srv.base_url,
             )
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
-            self.assertEqual(proc.stdout.decode("utf-8"), "finished-turn-2\n")
+            self.assertEqual(proc.stdout.decode("utf-8"), "finished-turn-2\n\n")
             self.assertEqual(len(srv.requests), 2)
 
     def test_one_turn_budget_emits_tool_result_then_fails_without_second_http(self) -> None:
@@ -831,7 +835,7 @@ class TestMaxTurnsBudget(AskTestBase):
         # With --trace: verifies tool_call and tool_result are emitted before failing, and only 1 HTTP call made.
         with mock_openai_server(handler) as srv:
             proc = self.run_bin(
-                ["ask", "--tools", "read_file", "--max-turns", "1", "--trace", "read one.txt"],
+                ["ask", "--porcelain", "--tools", "read_file", "--max-turns", "1", "--trace", "read one.txt"],
                 base_url=srv.base_url,
             )
             stderr_text = self.assert_clean_failure(proc)
@@ -855,7 +859,7 @@ class TestMaxTurnsBudget(AskTestBase):
         # Without --trace: still fails after 1 HTTP call and does NOT leak file content to stderr.
         with mock_openai_server(handler) as srv:
             proc_quiet = self.run_bin(
-                ["ask", "--tools", "read_file", "--max-turns", "1", "read one.txt"],
+                ["ask", "--porcelain", "--tools", "read_file", "--max-turns", "1", "read one.txt"],
                 base_url=srv.base_url,
             )
             stderr_quiet = self.assert_clean_failure(proc_quiet)
@@ -902,7 +906,7 @@ class TestDisabledToolsAndSafety(AskTestBase):
 
         with mock_openai_server(handler) as srv:
             proc = self.run_bin(
-                ["ask", "--tools", "read_file", "--max-turns", "2", "run something"],
+                ["ask", "--porcelain", "--tools", "read_file", "--max-turns", "3", "run something"],
                 base_url=srv.base_url,
             )
             self.assertFalse(marker.exists(), "shell tool must never be executed")
@@ -975,7 +979,7 @@ class TestHTTPErrorsAndTransport(AskTestBase):
             proc = self.run_bin(["ask", "hello"], base_url=srv.base_url)
             self.assertEqual(srv.errors, [])
             self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r}")
-            self.assertEqual(proc.stdout.decode("utf-8"), "chunked-茶-ok\n")
+            self.assertEqual(proc.stdout.decode("utf-8"), "chunked-茶-ok\n\n")
             self.assertEqual(proc.stderr, b"")
 
 

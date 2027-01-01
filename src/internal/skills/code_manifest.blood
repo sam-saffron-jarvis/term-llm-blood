@@ -1,0 +1,88 @@
+namespace skills
+
+priv fn code_paths(values: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if values.kind()? == .Null { return out }
+    let rows = values.clone()
+    while (rows.next_elem()?) is .Some(row) { out.push(row.as_str()?) }
+    out
+}
+
+priv fn code_path(path: str, types: bool) -> Result<str,str> {
+    let quoted = std.json.encode(path)
+    if path.is_empty() { return .Err("path must not be empty") }
+    if path.contains("\\") { return .Err("backslashes are not allowed: $quoted") }
+    if path.starts_with("/") { return .Err("absolute path not allowed: $quoted") }
+    if path.contains(":") || path.contains("\0") { return .Err("invalid path: $quoted") }
+    if path.split("/").contains("..") { return .Err("path traversal not allowed: $quoted") }
+    let clean = std.path.normalize(path)
+    if clean.starts_with("..") || clean == "." { return .Err("path traversal not allowed: $quoted") }
+    let low = std.text.lower(path)
+    if types {
+        if !low.ends_with(".d.ts") { return .Err("types file must have .d.ts extension: $quoted") }
+    } else if !low.ends_with(".mjs") && !low.ends_with(".js") {
+        return .Err("unsupported file extension (allowed: .mjs, .js): $quoted")
+    }
+    .Ok(clean)
+}
+
+priv fn code_tool_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { continue }
+        if i == 0 || (c != '.' && c != ':' && c != '-') { return false }
+    }
+    true
+}
+
+priv fn code_manifest(value: std.json.Cursor) -> Result<Option<agents.profile.SkillCode>,str> fails { std.json.Bad } {
+    if value.kind()? == .Null { return .Ok(.None) }
+    let entry = value.str_or("module", "")?
+    if entry.is_empty() { return .Err("code-mode: module is required") }
+    let clean_entry = match code_path(entry, false) {
+        .Ok(path) => move path,
+        .Err(error) => return .Err("code-mode: module: $error"),
+    }
+    let paths = if (value.opt_field("files")?) is .Some(files) { code_paths(files)? } else { [] }
+    if paths.is_empty() { return .Err("code-mode: files must not be empty") }
+    if paths.len() > 32 { return .Err("code-mode: files: at most 32 source files allowed, got ${paths.len()}") }
+    let files: Vec<str> = []
+    let seen: Vec<str> = []
+    for path in paths {
+        let clean = match code_path(path, false) {
+            .Ok(clean) => move clean,
+            .Err(error) => return .Err("code-mode: files ${std.json.encode(path)}: $error"),
+        }
+        let key = std.text.lower(clean)
+        if seen.contains(key) { return .Err("code-mode: files: duplicate or case-alias entry ${std.json.encode(path)}") }
+        seen.push(move key)
+        files.push(move clean)
+    }
+    if !paths.contains(entry) { return .Err("code-mode: module ${std.json.encode(entry)} must be listed in files") }
+    let types = value.str_or("types", "")?
+    let types = if types.is_empty() { "" } else {
+        match code_path(types, true) {
+            .Ok(clean) => move clean,
+            .Err(error) => return .Err("code-mode: types: $error"),
+        }
+    }
+    let dependencies = if (value.opt_field("requires")?) is .Some(requirements) && requirements.kind()? != .Null {
+        if (requirements.opt_field("tools")?) is .Some(names) { code_paths(names)? } else { [] }
+    } else { [] }
+    for name in dependencies {
+        if !code_tool_name(name) { return .Err("code-mode: requires.tools: invalid tool name ${std.json.encode(name)}") }
+    }
+    .Ok(.Some(agents.profile.SkillCode { entry: move clean_entry, files: move files, types: move types, dependencies: move dependencies }))
+}
+
+test "skill code manifests are bounded and reject escaping or aliased paths" {
+    let good = r#"{"module":"./js/index.mjs","files":["./js/index.mjs","js/dep.JS"],"types":"js/api.d.ts","requires":{"tools":["read_file"]}}"#
+    let .Some(code) = code_manifest(std.json.Cursor.new(good))?.value()? else { assert false; return }
+    assert code.entry == "js/index.mjs" && code.files.len() == 2 && code.dependencies.contains("read_file")
+    for bad in [r#"{"module":"test.mjs","files":["test.mjs","js/../dep.js"]}"#,
+        r#"{"module":"test.mjs","files":["test.mjs","./TEST.MJS"]}"#,
+        r#"{"module":"test.mjs","files":["test.mjs"],"types":"secret.txt"}"#] {
+        assert code_manifest(std.json.Cursor.new(bad))?.is_err()
+    }
+}

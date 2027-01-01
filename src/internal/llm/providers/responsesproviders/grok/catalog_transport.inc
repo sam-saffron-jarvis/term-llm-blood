@@ -3,7 +3,7 @@
 uint64_t term_grok_catalog(const uint8_t *mount, size_t n) {
     if (pv.running || pv.sdk || reviewing || pv.rebind || !delegated_codec_is("grok") || !delegated_provider_active() ||
         pv.delegated.phase != DELEGATED_READY || pv.delegated.grok_stage || !*pv.delegated.model ||
-        strcmp(pv.delegated.model,pv.grok_launch) || !pv_allowed(pv.entry,pv.delegated.model) ||
+        strcmp(pv.delegated.model,pv.grok_launch) || !provider_allowed(pv.entry,pv.delegated.model) ||
         n < 2 || n >= sizeof pv.grok_mount || mount[0] != '/' || mount[n-1] == '/' || memchr(mount,0,n)) return 0;
     char url[sizeof pv.delegated.root + sizeof pv.grok_mount + sizeof "/models"];
     int end = snprintf(url,sizeof url,"%s%.*s",pv.delegated.root,(int)n,(const char *)mount);
@@ -23,7 +23,7 @@ uint64_t term_grok_bind(const uint8_t *mount, size_t n, const uint8_t *model, si
         el >= sizeof pv.delegated.grok_effort || (el && memchr(effort,0,el)) || output_limit > INT64_MAX) return 0;
     char id[sizeof pv.delegated.grok_model];
     memcpy(id,model,ml); id[ml] = 0;
-    if (!pv_valid_model(id) || !pv_allowed(pv.entry,id)) return 0;
+    if (!provider_valid_model(id) || !provider_allowed(pv.entry,id)) return 0;
     memcpy(pv.delegated.grok_model,id,ml+1);
     if (el) memcpy(pv.delegated.grok_effort,effort,el);
     pv.delegated.grok_effort[el] = 0;

@@ -4,6 +4,7 @@
 import json
 
 from chat_driver import Chat
+from cell_fixture import cell_receipt
 
 
 CALL_ID = 'c1'
@@ -55,12 +56,12 @@ with Chat(
     assert call['type'] == 'function' and call['function']['name'] == 'spawn_script', call
     assert json.loads(call['function']['arguments']) == {'code': CODE}, call
 
-    receipt = json.loads(result['content'])
-    assert {'status', 'cell_id', 'output', 'error'} <= set(receipt), receipt
+    receipt = cell_receipt(result['content'])
+    assert {'status', 'cell_id', 'output', 'state_committed'} <= set(receipt), receipt
     assert receipt['status'] == 'completed', receipt
     assert receipt['cell_id'], receipt
     assert receipt['output'] == '4', receipt
-    assert receipt['error'] == '', receipt
+    assert not receipt.get("error"), receipt
 
     assert s.quit() == 0, s.text
 

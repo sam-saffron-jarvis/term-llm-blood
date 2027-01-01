@@ -9,8 +9,8 @@ import sys
 import tempfile
 
 
-OLD_VALUE = b"a51-old-file-marker"
-NEW_VALUE = "a51-new-file-marker"
+OLD_VALUE = b"old-file-marker"
+NEW_VALUE = "new-file-marker"
 CONFIG = b"ask:\n  model: " + OLD_VALUE + b"\n"
 
 
@@ -35,7 +35,7 @@ def snapshot(directory):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a51-files-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="files-") as directory:
         root = Path(directory)
         env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TERM_LLM_SKIP_UPDATE_CHECK": "1", "TERM_LLM_OFFLINE": "1"}
         for variable in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "TMPDIR"):
@@ -75,22 +75,22 @@ def check(binary):
         assert set(fixtures.iterdir()) == {control}, "temporary file survived successful set"
         assert not list(Path(env["TMPDIR"]).iterdir()), "temporary file escaped config directory"
 
-        target = regular("a51-target-sentinel.yaml")
-        linked = fixtures / "a51-symlink-sentinel.yaml"
+        target = regular("target-sentinel.yaml")
+        linked = fixtures / "symlink-sentinel.yaml"
         linked.symlink_to(target.name)
-        missing = fixtures / "a51-missing-referent-sentinel.yaml"
-        dangling = fixtures / "a51-dangling-sentinel.yaml"
+        missing = fixtures / "missing-referent-sentinel.yaml"
+        dangling = fixtures / "dangling-sentinel.yaml"
         dangling.symlink_to(missing.name)
-        hard_source = regular("a51-hard-source-sentinel.yaml")
-        hard = fixtures / "a51-hardlink-sentinel.yaml"
+        hard_source = regular("hard-source-sentinel.yaml")
+        hard = fixtures / "hardlink-sentinel.yaml"
         os.link(hard_source, hard)
-        nonregular = fixtures / "a51-directory-sentinel.yaml"
+        nonregular = fixtures / "directory-sentinel.yaml"
         nonregular.mkdir(mode=0o700)
         (nonregular / "child").write_bytes(CONFIG)
-        fifo = fixtures / "a51-fifo-sentinel.yaml"
+        fifo = fixtures / "fifo-sentinel.yaml"
         os.mkfifo(fifo, 0o600)
-        group_write = regular("a51-group-write-sentinel.yaml", 0o620)
-        world_write = regular("a51-world-write-sentinel.yaml", 0o602)
+        group_write = regular("group-write-sentinel.yaml", 0o620)
+        world_write = regular("world-write-sentinel.yaml", 0o602)
 
         before = snapshot(fixtures)
         for path in (linked, dangling, hard, nonregular, fifo, group_write, world_write):

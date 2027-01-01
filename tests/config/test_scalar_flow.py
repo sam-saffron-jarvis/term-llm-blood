@@ -98,6 +98,6 @@ def check_flow(binary, scratch):
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
-    with tempfile.TemporaryDirectory(prefix="term-llm-a51-flow-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="term-llm-flow-") as temp:
         check_flow(binary, Path(temp))
-    print("A51 flow mapping checks passed")
+    print("Flow mapping checks passed")

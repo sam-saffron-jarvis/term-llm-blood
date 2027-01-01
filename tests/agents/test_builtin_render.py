@@ -2,6 +2,7 @@
 """Exercise trusted prompt rendering through the isolated loopback ask fixture."""
 
 from ask_driver import Ask
+from developer_context_fixture import authored_user
 
 
 BOUNDARY = "## Blood runtime boundary"
@@ -16,10 +17,12 @@ def request(agent, question="Fixture task", files=None):
         assert session.finish(timeout=4) == 0, (session.stdout, session.stderr)
         assert len(session.requests) == 1, session.requests
         req = session.requests[0]
-        assert not req.get("tools"), req.get("tools")
+        # Built-in roles bring their tools; the bare local override declares none.
+        local = any(path.endswith("agent.yaml") for path in (files or {}))
+        assert bool(req.get("tools")) != local, req.get("tools")
         system, user = req["messages"]
         assert (system["role"], user["role"]) == ("system", "user"), req["messages"]
-        for canary in (ENV_CANARY, PROJECT_CANARY, str(session.root)):
+        for canary in (ENV_CANARY, str(session.root)):
             assert canary not in system["content"], system["content"]
         return system["content"], user["content"]
 
@@ -27,12 +30,12 @@ def request(agent, question="Fixture task", files=None):
 def check():
     system, _ = request("developer")
     assert "You are a developer agent" in system and "## Your Mission" in system, system
-    assert "current project" in system and "{{git_repo}}" not in system, system
-    assert BOUNDARY in system and "tools offered for this request" in system, system
+    assert "{{git_repo}}" not in system and BOUNDARY not in system, system
+    assert system.endswith("\n\n---\n\n" + PROJECT_CANARY), system
 
     system, user = request("reviewer", question=None)
-    assert "{{git_diff_stat}}" not in system and "No diff summary supplied." in system, system
-    assert user == "Review the current uncommitted changes", user
+    assert "{{git_diff_stat}}" not in system and "No diff summary supplied." not in system, system
+    assert authored_user(user) == "Review the current uncommitted changes", user
 
     system, _ = request("agent-builder")
     for literal in ("{{date}}", "{{git_repo}}", "{{env:NAME}}", "{{agents}}", "{{agent_dir}}"):
@@ -42,7 +45,7 @@ def check():
 
     system, _ = request("planner")
     assert "{{handover_path}}" not in system and "no handover path available" in system, system
-    assert BOUNDARY in system and "/handover" in system.split(BOUNDARY, 1)[1], system
+    assert BOUNDARY in system and "script and document-file handover" in system.split(BOUNDARY, 1)[1], system
 
     local_prompt = "Local override with literal {{custom_example}}."
     system, _ = request("developer", files={

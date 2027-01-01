@@ -1,0 +1,49 @@
+namespace codemode
+
+// Admit only exact, connected MCP bindings from the provider's foreground
+// catalogue. Local names always keep their original binding identity.
+pub fn mcp_bridge_names(defs: str, local_names: str) -> Result<str,str> needs { mcp.Native } {
+    if defs.is_empty() { return .Ok("") }
+    mcp_bridge_names_checked(defs,local_names) catch { _ => .Err("Invalid MCP tool catalog") }
+}
+
+priv fn mcp_bridge_names_checked(defs: str, local_names: str) -> Result<str,str>
+needs { mcp.Native } fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let list = std.json.Cursor.new(defs)
+    if list.kind()? != .Array { return .Err("Invalid MCP tool catalog") }
+    while (list.next_elem()?) is .Some(entry) {
+        let name = entry.field("function")?.field("name")?.as_str()?
+        if !tools.local_contains(local_names,name) && mcp.script_known(name) {
+            names.push(move name)
+        }
+    }
+    .Ok(std.text.join(names,","))
+}
+
+// Output schemas are not OpenAI function declaration fields. Recover them
+// from the exact MCP route without leaking other server catalogue metadata.
+pub fn mcp_bridge_output_schema(name: str) -> Result<str,str> needs { mcp.Native } {
+    let key = std.json.encode(name)
+    mcp.native("script_meta","{\"name\":$key}")
+}
+
+priv fn mcp_bridge_error(message: str) -> str {
+    let error = std.json.encode(trace_clip(message,2048))
+    "{\"error\":$error}"
+}
+
+pub fn mcp_bridge_ask(watcher: std.sys.SignalWatcher, name: str, args: str) -> str
+needs { mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let result = mcp.ask(watcher,name,args,false,true)
+    if result.is_error { mcp_bridge_error(result.text) } else { result.text.clone() }
+}
+
+pub fn mcp_bridge_chat(watcher: std.sys.SignalWatcher, mut s: app.chat.State, name: str, args: str) -> Result<str,str>
+needs { mcp.Native, render.markdown.Parser, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let result = mcp.interactive(watcher,mut s,Call { id: "", name: name.clone(), arguments: args.clone() },false,"",true)
+    if result is .Ok(wire) { return .Ok(wire.clone()) }
+    let .Err(error) = result else { return .Err("MCP bridge failed") }
+    if error == "exit" || error == "interrupted" { return .Err(error.clone()) }
+    .Ok(mcp_bridge_error(error))
+}

@@ -27,11 +27,11 @@ from test_web_agent_controls import events, finish, request, text_of
 
 PROVIDER = 'grok'
 MODEL = 'grok-4.6'
-TOKEN = 'synthetic-b8h-shared-proxy-token'
+TOKEN = 'synthetic-shared-proxy-token'
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/custom/grok'
 ENDPOINT = MOUNT + '/responses'
-REVIEWER = 'b8h-reviewer'
+REVIEWER = 'reviewer'
 REVIEW = '/review/v1/chat/completions'
 REVIEW_AUTH = 'synthetic-review-key'
 
@@ -315,7 +315,7 @@ proxy:
     denied, repeated = 'Kept the file unchanged.', 'Policy checked again.'
     fx.replies.extend([tool_events('write_file', {'path': target.name, 'content': 'not approved'}, 'call_denied'),
                        answer(json.dumps(VERDICT)), resp(denied), resp(repeated)])
-    args = [str(fx.binary), 'chat', '--no-session', '--skills', 'none', '--tools', 'write_file',
+    args = [str(fx.binary), 'chat', '--no-session', '--no-search', '--skills', 'none', '--tools', 'write_file',
             '--approval', 'auto', '-p', 'grok:' + MODEL]
     with Chat(args, fx.env, fx.workspace) as tty:
         tty.expect('Type a message', idle_model=MODEL, timeout=5)
@@ -333,7 +333,9 @@ proxy:
     assert START not in json.dumps(followup) and 'prompt_cache_key' not in review
     assert initial['prompt_cache_key'] == followup['prompt_cache_key'] != fresh['prompt_cache_key']
     receipt, = [item for item in followup['input'] if item['type'] == 'function_call_output']
-    assert receipt['call_id'] == 'call_denied' and 'Guardian: denied' in receipt['output']
+    assert receipt['call_id'] == 'call_denied'
+    denial = 'Error [PERMISSION_DENIED]: guardian denied this action: ' + VERDICT['rationale']
+    assert receipt['output'].startswith(denial), receipt
     fx.trace.clear()
 
 

@@ -22,7 +22,7 @@ from test_scoped_shared import Handler, tool_events, wire
 
 
 TOKEN = 'sk-tlp-' + '3241abcdef987650' * 4
-DECOY = 'synthetic-b8n-nearby-direct-key'
+DECOY = 'synthetic-nearby-direct-key'
 NEARBY = 'nearby'
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/scoped/shared'
@@ -247,7 +247,7 @@ def chat_journey(fx):
     target = fx.workspace / 'chat-note.txt'
     old, new = 'status: draft', 'status: updated'
     target.write_text(old + '\n', encoding='utf-8')
-    argv = [str(fx.binary), 'chat', '-p', fx.pin, '--no-session',
+    argv = [str(fx.binary), 'chat', '-p', fx.pin, '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 32, 140)) as tty:
@@ -262,17 +262,17 @@ def chat_journey(fx):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == old + '\n'
             body = fx.take(cold=not history, pending=1)
             history.append(('user', prompt))
-            assert tool_names(body) == {'edit_file'} and conversation(body['messages']) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body['messages']) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             follow = fx.take(fresh=False)
-            assert tool_names(follow) == {'edit_file'} and conversation(follow['messages']) == history
+            assert tool_names(follow) == {'edit_file', 'manage_workspace'} and conversation(follow['messages']) == history
             output = receipt(follow['messages'], ident, 'edit_file', arguments)
             if decision == b'y':
-                assert output.startswith('Edited file:') and target.read_text(encoding='utf-8') == new + '\n'
+                assert output.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == new + '\n'
             else:
-                assert 'denied by user' in output.lower() and target.read_text(encoding='utf-8') == old + '\n'
+                assert 'access denied' in output.lower() and target.read_text(encoding='utf-8') == old + '\n'
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)

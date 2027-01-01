@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A44 usage flag parsing and offline-only provider selection."""
+"""Usage flag parsing and offline-only provider selection."""
 
 import json
 from pathlib import Path
@@ -133,6 +133,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
-    with TemporaryDirectory(prefix="a44-flags-") as tmp:
+    with TemporaryDirectory(prefix="flags-") as tmp:
         check(Path(sys.argv[1]), Path(tmp))
-    print("OK: A44 usage flags, help, and offline-only provider selection")
+    print("OK: usage flags, help, and offline-only provider selection")

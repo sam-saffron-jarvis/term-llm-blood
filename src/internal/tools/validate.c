@@ -2,7 +2,7 @@
 #include "internal/tools/local_tools.h"
 #include <string.h>
 
-#define LT_MAX_JSON_DEPTH 64
+#define TOOL_MAX_JSON_DEPTH 64
 
 static bool has_nul(const json_t *value) {
     return json_is_string(value) &&
@@ -11,7 +11,7 @@ static bool has_nul(const json_t *value) {
 
 /* Scan even unconstrained values, and bound both operands of json_equal. */
 static const char *check_tree(json_t *value, unsigned depth) {
-    if (depth >= LT_MAX_JSON_DEPTH) return "JSON nesting is too deep";
+    if (depth >= TOOL_MAX_JSON_DEPTH) return "JSON nesting is too deep";
     if (has_nul(value)) return "JSON strings cannot contain NUL";
     json_t *child;
     const char *error;
@@ -159,7 +159,7 @@ static const char *validate_value(json_t *schema, json_t *value) {
     return NULL;
 }
 
-int lt_validate(json_t *schema, json_t *args, const char **err) {
+int tool_validate(json_t *schema, json_t *args, const char **err) {
     const char *error = !json_is_object(args) ? "Arguments must be a JSON object" :
                         !json_is_object(schema) ? "Invalid tool schema" :
                         check_tree(args, 0);
@@ -170,7 +170,7 @@ int lt_validate(json_t *schema, json_t *args, const char **err) {
 }
 
 /* Tool names are protocol identifiers, not free-form argument strings. */
-int lt_validate_name(json_t *name, const char **err) {
+int tool_validate_name(json_t *name, const char **err) {
     const char *text = json_string_value(name);
     size_t len = json_string_length(name);
     const char *error = !len ? "Invalid tool name" : NULL;

@@ -18,7 +18,7 @@ from test_grok_journey import FixtureHandler, egress_sink
 
 
 DISCOVERY = '/_proxy/client/v2/providers'
-ARGS = {'path': 'observation-b8n.txt', 'start_line': 2, 'end_line': 2}
+ARGS = {'path': 'observation-tagged.txt', 'start_line': 2, 'end_line': 2}
 CAP = 1234
 
 
@@ -146,7 +146,7 @@ skills:
             tools = [spec['function'] for spec in body['tools'] if spec['type'] == 'function']
             if index:
                 result = receipt(body[channel], self.call_id, 'read_file', ARGS)
-        assert [tool['name'] for tool in tools] == ['read_file']
+        assert sorted(tool['name'] for tool in tools) == ['manage_workspace', 'read_file']
         assert [text_content(row) for row in body[channel] if row.get('role') == 'user'] == [self.prompt]
         if index:
             assert body[channel][:-2] == self.bodies[0][channel], 'continuation did not retain original request'
@@ -211,7 +211,7 @@ skills:
 
     def ask(self):
         return subprocess.run([
-            str(self.binary), 'ask', '--text', '--no-search', '--no-session', '--approval', 'prompt',
+            str(self.binary), 'ask', '--porcelain', '--no-search', '--no-session', '--approval', 'prompt',
             '--tools', 'read_file', '--max-output-tokens', '4096',
             '-p', f'{self.route.provider}:{self.route.selector}', self.prompt,
         ], cwd=self.workspace, env=self.env, stdin=subprocess.DEVNULL,
@@ -257,4 +257,4 @@ if __name__ == '__main__':
             fx.check()
             fx.check_listing()
             assert not blocked, ('unexpected egress or public catalog access', blocked)
-    print('PASS B8n: standalone tagged Grok Responses effort and Copilot Chat/Responses with real reads (loopback only)')
+    print('PASS: standalone tagged Grok Responses effort and Copilot Chat/Responses with real reads (loopback only)')

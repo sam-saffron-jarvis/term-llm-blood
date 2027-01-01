@@ -8,7 +8,7 @@ import sys
 from threading import Event
 import time
 
-from background_fixture import B3Fixture, approve_route, calls, has_result, last_user, opt_in, wire_route
+from background_fixture import BackgroundFixture, approve_route, calls, has_result, last_user, opt_in, wire_route
 from test_background_lifecycle import (WRITER_PIN, READER_PIN, check_users, gate, paired, send,
                                settle, target, wait_call)
 from test_background_routes import options, route_schema
@@ -86,7 +86,7 @@ def exercise(binary, reset):
         assert not any(m['output'] for m in row['members']), row
         return 'Cancellation confirmed.'
 
-    with B3Fixture(binary, reply) as fx:
+    with BackgroundFixture(binary, reply) as fx:
         if saved:
             # Seed a different conversation without resetting the advanced
             # launch under test. Switch directly while both workers are live.

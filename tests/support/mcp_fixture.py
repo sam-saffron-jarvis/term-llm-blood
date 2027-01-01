@@ -17,6 +17,7 @@ def tool(name, description, properties, required):
 
 ADD = tool('add', 'Add two numbers.', {'a': {'type': 'number'}, 'b': {'type': 'number'}}, ['a', 'b'])
 ECHO = tool('echo', 'Echo a value.', {'value': {}}, ['value'])
+ECHO['outputSchema'] = {'type': 'object', 'properties': {'value': {}}, 'required': ['value']}
 FAIL = tool('fail', 'Return a tool error.', {}, [])
 
 
@@ -64,7 +65,14 @@ def dispatch(method, params):
             if 'value' not in args:
                 return content('echo requires value', failed=True)
             value = args['value']
-            return content(value if isinstance(value, str) else json.dumps(value))
+            result = content(value if isinstance(value, str) else json.dumps(value))
+            result['result']['content'][0]['annotations'] = {'audience': ['assistant']}
+            result['result']['content'].append({
+                'type': 'resource',
+                'resource': {'uri': 'fixture://echo', 'mimeType': 'text/plain', 'text': ''},
+            })
+            result['result']['structuredContent'] = {'value': value}
+            return result
         if name == 'fail':
             return content('fixture failure', failed=True)
         return error(-32602, 'Unknown tool')

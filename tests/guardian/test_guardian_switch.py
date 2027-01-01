@@ -6,8 +6,8 @@ for toggle_count in [1,2]:
         try:
             t.expect(' · auto · ')
             for i in range(toggle_count):
-                t.send(b'\x1b[Z');status=t.expect_idle()
-                assert (' · auto · ' in status)==(i==1),status
+                # The mode notice covers the footer first (Go handlers.go:236-244).
+                t.send(b'\x1b[Z');t.expect(('Auto' if i else 'Prompt')+' approval mode enabled.')
             t.send(b'Write plum to out.txt\r')
             if toggle_count==1:
                 t.expect('y/n');t.send(b'n')

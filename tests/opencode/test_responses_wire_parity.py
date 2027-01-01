@@ -56,7 +56,7 @@ def main():
         # Go's direct base disables public metadata; this model routes to Responses even without it.
         f.catalog = {"data": []}
         loopback_env = f.env.copy()
-        f.env.update(direct_env(f.root / "a14-parity", f.url, f.config))
+        f.env.update(direct_env(f.root / "parity", f.url, f.config))
         args = ("-p", f"opencode-go:{MODEL}", PROMPT)
         actual = capture(f, lambda: f.run("ask", "--text", "--no-spinner", *args))
         assert actual == GO_WIRE, (actual, GO_WIRE)
@@ -68,7 +68,7 @@ def main():
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
             ))
             assert actual == go_wire, (actual, go_wire)
-    print("A14 direct Go wire parity: OK" + (" (CLI capture)" if go else " (static contract)"))
+    print("Direct Go wire parity: OK" + (" (CLI capture)" if go else " (static contract)"))
 
 
 if __name__ == "__main__":

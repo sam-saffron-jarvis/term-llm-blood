@@ -1,6 +1,6 @@
 # Renderer checks
 
-The product never links Go. This directory contains test-only adapters. `compare.py` first builds a temporary shared library with the same vendored cmark source and uses the reference HTML output on the official spec examples. The raw HTML option is confined to this test; never render this output in a browser. Then it makes a private copy of the Blood package, swaps its entry point for a batch driver and compares actual `ask_markdown` output with the Go renderer at 80 columns. The text comparison removes SGR, trailing ASCII spaces and outer empty lines. It does not assert ANSI equivalence. The test does not write to the installed executable.
+The product never links Go. This directory contains test-only adapters. `compare.py` first builds a temporary shared library with the same vendored cmark source and uses the reference HTML output on the official spec examples. The raw HTML option is confined to this test; never render this output in a browser. Then it makes a private copy of the Blood package, swaps its entry point for a batch driver and compares actual `app.ask.markdown` output with the Go renderer at 80 columns. The text comparison removes SGR, trailing ASCII spaces and outer empty lines. It does not assert ANSI equivalence. The test does not write to the installed executable.
 
 Use a local copy of https://spec.commonmark.org/0.31.2/spec.json (John MacFarlane, CommonMark 0.31.2, CC BY-SA 4.0). In a disposable checkout of term-llm at 721c9686 containing this CLI, from blood-port/cli:
 

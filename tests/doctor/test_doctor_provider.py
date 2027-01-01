@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: offline doctor accepts custom provider maps and reports only key typos."""
+"""Offline doctor accepts custom provider maps and reports only key typos."""
 
 import json
 from pathlib import Path
@@ -15,14 +15,14 @@ default_provider: ollama
 providers:
   {PROVIDER}:
     type: openai_compatible
-    model: 'a52-model-value'
-    fast_model: 'a52-fast-model-value'
+    model: 'model-value'
+    fast_model: 'fast-model-value'
     env:
-      A52_CUSTOM_ENV: 'a52-env-value'
+      CUSTOM_ENV: 'env-value'
     headers:
-      'X-A52-Trace-Token': 'a52-header-value'
+      'X-Trace-Token': 'header-value'
     model_map:
-      'fixture.alias-v2': 'a52-map-value'
+      'fixture.alias-v2': 'map-value'
 """
 TYPO = CONTROL.replace("    fast_model:", "    fast_modell:")
 TYPO_LINE = next(i for i, line in enumerate(TYPO.splitlines(), 1)
@@ -30,12 +30,12 @@ TYPO_LINE = next(i for i, line in enumerate(TYPO.splitlines(), 1)
 TITLE = f'unknown config key "providers.{PROVIDER}.fast_modell"'
 DETAIL = (f"line {TYPO_LINE}: term-llm ignores this key entirely\n"
           f'did you mean "providers.{PROVIDER}.fast_model"?')
-SCALARS = ("ollama", "openai_compatible", "a52-model-value", "a52-fast-model-value",
-           "a52-env-value", "a52-header-value", "a52-map-value")
+SCALARS = ("ollama", "openai_compatible", "model-value", "fast-model-value",
+           "env-value", "header-value", "map-value")
 
 
 def check_provider(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-provider-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="provider-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",

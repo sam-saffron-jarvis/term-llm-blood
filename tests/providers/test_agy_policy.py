@@ -10,7 +10,7 @@ import tempfile
 
 
 MODEL = 'gemini-4-neon-high'
-CANARY = 'synthetic-a35-policy-value'
+CANARY = 'synthetic-policy-value'
 PEER = Path(__file__).resolve().parents[1] / 'support' / 'acp_peer.py'
 HANDSHAKE = ['initialize', 'session/new', 'session/set_config_option', 'session/prompt']
 TEARDOWN = {'session/cancel', 'session/close'}
@@ -98,7 +98,7 @@ if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
     source = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a35-policy-') as temp, socket.socket() as sink:
+    with tempfile.TemporaryDirectory(prefix='policy-') as temp, socket.socket() as sink:
         # Hold the loopback port without listening: even an attempted request
         # cannot connect to an existing service.
         sink.bind(('127.0.0.1', 0))

@@ -19,7 +19,7 @@ def row(model, *, day=DAY, **fields):
 
 
 def run_usage(binary, rows, *flags, since="20261228", as_json=True):
-    with tempfile.TemporaryDirectory(prefix="a44-numeric-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="numeric-") as tmp:
         root = Path(tmp)
         env = {"LANG": "C", "TZ": "UTC"}
         for var in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
@@ -64,7 +64,7 @@ def assert_missing_cost_warning(result, *models):
     warning = result.stderr.lower()
     assert "warn" in warning and ("cost" in warning or "pric" in warning), result.stderr
     assert not any(model in warning for model in models), result.stderr
-    assert "fixture.jsonl" not in warning and "a44-numeric-" not in warning, result.stderr
+    assert "fixture.jsonl" not in warning and "numeric-" not in warning, result.stderr
 
 
 def check_recorded_cost(binary):

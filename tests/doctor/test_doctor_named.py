@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor recognizes named embed/classify schemas and keeps values private."""
+"""Doctor recognizes named embed/classify schemas and keeps values private."""
 
 import json
 from pathlib import Path
@@ -11,46 +11,46 @@ import tempfile
 CLEAN = """\
 default_provider: ollama
 embed:
-  provider: a52-embeddings
+  provider: embeddings
   providers:
-    a52-embeddings:
+    embeddings:
       type: openai_compatible
-      base_url: http://127.0.0.1:1/a52-value-embed-url
-      api_key: a52-value-embed-key
-      model: a52-value-embed-model
+      base_url: http://127.0.0.1:1/value-embed-url
+      api_key: value-embed-key
+      model: value-embed-model
       headers:
-        X-A52-Embed.Trace: a52-value-embed-header
+        X-Embed.Trace: value-embed-header
 classify:
-  default_provider: a52-classifier
+  default_provider: classifier
   providers:
-    a52-classifier:
+    classifier:
       type: typesafe
-      base_url: http://127.0.0.1:1/a52-value-classify-url
-      api_key: a52-value-classify-key
-      model: a52-value-classify-model
+      base_url: http://127.0.0.1:1/value-classify-url
+      api_key: value-classify-key
+      model: value-classify-model
       timeout_seconds: 2
       images: inline
       headers:
-        X-A52-Classify.Trace: a52-value-classify-header
+        X-Classify.Trace: value-classify-header
 image:
   openai:
     headers:
-      X-A52-Image.Trace: a52-value-image-header
+      X-Image.Trace: value-image-header
 """
 WITH_UNKNOWNS = CLEAN.replace(
-    "      model: a52-value-embed-model\n",
-    "      model: a52-value-embed-model\n"
-    "      timeout_seconds: a52-value-unsupported-embed\n",
+    "      model: value-embed-model\n",
+    "      model: value-embed-model\n"
+    "      timeout_seconds: value-unsupported-embed\n",
 ).replace(
     "      images: inline\n",
     "      images: inline\n"
-    "      a52_unknown_options:\n"
-    "        a52_ignored_child: a52-value-unsupported-classify\n",
+    "      unknown_options:\n"
+    "        ignored_child: value-unsupported-classify\n",
 )
 
 
 def check(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-named-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="named-") as tmp:
         root = Path(tmp).resolve()
         env = {
             "PATH": "/usr/bin:/bin",
@@ -73,7 +73,7 @@ def check(exe):
                 cwd=root, env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, encoding="utf-8", timeout=5,
             )
-            assert all("a52-value-" not in output for output in (result.stdout, result.stderr)), (
+            assert all("value-" not in output for output in (result.stdout, result.stderr)), (
                 "doctor exposed a synthetic scalar value"
             )
             assert result.returncode == 0, f"doctor exited {result.returncode}"
@@ -91,8 +91,8 @@ def check(exe):
         config.write_text(WITH_UNKNOWNS, encoding="utf-8")
         expected = []
         for path, source_key in (
-            ("embed.providers.a52-embeddings.timeout_seconds", "timeout_seconds: a52-value-"),
-            ("classify.providers.a52-classifier.a52_unknown_options", "a52_unknown_options:"),
+            ("embed.providers.embeddings.timeout_seconds", "timeout_seconds: value-"),
+            ("classify.providers.classifier.unknown_options", "unknown_options:"),
         ):
             line = next(i for i, text in enumerate(WITH_UNKNOWNS.splitlines(), 1)
                         if text.lstrip().startswith(source_key))
@@ -112,7 +112,7 @@ def check(exe):
         assert all(title in text and detail in text for title, detail in expected), (
             "human report omitted an unknown key or its source line"
         )
-        assert "a52_ignored_child" not in text, "human report included an ignored descendant"
+        assert "ignored_child" not in text, "human report included an ignored descendant"
 
 
 if __name__ == "__main__":

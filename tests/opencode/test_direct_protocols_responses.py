@@ -12,17 +12,17 @@ from opencode_fixture import OC, finished, resp
 
 BASE = "MuSe-SpArK-Synthetic-44"
 SELECTOR = BASE + "-Max"
-PROMPT = "Read line two of b8e-note.txt."
-ARGS = {"path": "b8e-note.txt", "start_line": 2, "end_line": 2}
-CALL_ID = "call_b8e_read"
-GATEWAY = "synthetic-b8e-responses-header"
+PROMPT = "Read line two of note.txt."
+ARGS = {"path": "note.txt", "start_line": 2, "end_line": 2}
+CALL_ID = "call_protocol_read"
+GATEWAY = "synthetic-responses-header"
 TEXT_PARTS = ("Responses delivered ", "the synthetic café note", " 雪.")
 
 
 def read_events():
     argument_string = json.dumps(ARGS, separators=(",", ":"))
     split = argument_string.index("note") + 2
-    item = {"type": "function_call", "id": "fc_b8e_read", "call_id": CALL_ID,
+    item = {"type": "function_call", "id": "fc_protocol_read", "call_id": CALL_ID,
             "name": "read_file", "arguments": "", "status": "completed"}
     # Neither the item snapshots nor either argument fragment alone suffices.
     return [
@@ -112,7 +112,10 @@ providers:
                 assert [m for m in body["input"] if m.get("role") == "user"] == [expected]
                 offered = body.get("tools") or []
                 if tools == "read_file":
-                    tool, = offered
+                    assert [(t["type"], t["name"]) for t in offered] == [
+                        ("function", "manage_workspace"), ("function", "read_file"),
+                    ], offered
+                    tool = offered[1]
                     assert tool["name"] == "read_file" and tool["type"] == "function"
                     assert tool["parameters"]["properties"]["path"]["type"] == "string"
                 else:

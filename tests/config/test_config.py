@@ -73,7 +73,8 @@ exec:
         seen = len(server.requests)
         result = self.cli(*root_flags, "ask", *ask_flags, PROMPT, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, REPLY + "\n")
+        # Go plain-text ask commits the reply and a final spacer on Done.
+        self.assertEqual(result.stdout, REPLY + "\n\n")
         self.assertEqual(result.stderr, "")
         self.assertEqual(server.errors, [])
         self.assertEqual(len(server.requests), seen + 1)

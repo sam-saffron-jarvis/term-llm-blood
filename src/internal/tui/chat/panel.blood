@@ -2,6 +2,7 @@ namespace tui.chat
 
 // Panels own a separate viewport and query. The draft is never a search buffer.
 pub fn panel_open(mut s: app.chat.State, mode: str) {
+    if s.panel == "unsent" { s.unsent_view = "" }
     s.panel = mode.clone()
     s.top = if mode == "transcript" { 1000000000 } else { 0 }
     s.limit = 0
@@ -21,8 +22,6 @@ priv fn panel_command(mut s: app.chat.State, line: str) -> bool {
         "/mcp" => "mcp",
         "/inspect" => "inspect",
         "/transcript" | "/view" => "transcript",
-        "/help" => "help",
-        "/commands" => "palette",
         _ => return false,
     }
     panel_open(mut s, mode)
@@ -33,7 +32,10 @@ priv fn panel_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str needs {
     let height = std.num.max(2, rows) - 2
     let body: Vec<str> = []
     let title = ""
-    if s.panel == "inspect" {
+    if s.panel == "unsent" {
+        title = "Unsent guidance"
+        body = history_literal(s.unsent_view, cols, s.color, "muted")
+    } else if s.panel == "inspect" {
         title = "Inspector"
         body = tui.inspector.inspect_summary(s, cols)
         let sys = tui.inspector.inspect_system(s, cols)
@@ -45,27 +47,19 @@ priv fn panel_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str needs {
         if s.mcp_info.is_empty() { body.push("No servers selected · chat --mcp SERVER") }
         else { body = history_literal(s.mcp_info,cols,s.color,"code") }
     } else if s.panel == "skills" {
-        title = "Skills"
+        title = if s.skill_panel_title.is_empty() { "Skills" } else { s.skill_panel_title.clone() }
         body = history_literal(s.skill_panel, cols, s.color, "code")
     } else if s.panel == "transcript" {
         title = if s.raw_text { "Transcript · raw" } else { "Transcript" }
         body = tui.inspector.transcript_rows(s, cols)
-    } else if s.panel == "palette" {
-        title = "Commands › "
-        title.push(s.query)
-        let cmds = tui.inspector.palette_commands(s.query, s.installed_agent_profile.is_some(), session.continuity.ui_shown(s))
-        s.selected = std.num.min(s.selected, std.num.max(1,cmds.len()) - 1)
-        body = tui.inspector.palette_rows(cmds.view_of(), s.selected, cols, s.color)
-        s.top = std.num.min(s.selected, s.top)
-        if s.selected+1 > s.top+height { s.top = s.selected+1-height }
     } else {
         title = "Help"
-        body = app.chat.help_lines(cols,s.color,s.installed_agent_profile.is_some(),session.continuity.ui_shown(s))
+        body = command_help_lines(s, cols)
     }
-    if body.is_empty() { body.push(if s.panel == "palette" { "No matching commands" } else { "No messages yet" }) }
+    if body.is_empty() { body.push("No messages yet") }
     s.limit = body.len() - std.num.min(height,body.len())
     s.top = std.num.min(s.top, s.limit)
-    if !s.query.is_empty() && s.panel != "palette" && !s.searching {
+    if !s.query.is_empty() && !s.searching {
         if s.find_step != 0 {
             let start = if s.find_step == 2 { body.len() } else { s.selected }
             if tui.inspector.panel_find(body.view_of(), s.query, start, s.find_step < 0) is .Some(pos) {
@@ -82,7 +76,27 @@ priv fn panel_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str needs {
     tui.inspector.panel_frame(title,tui.inspector.panel_footer(s,cols),body.view_of(),s.top,cols,rows,s.color)
 }
 
-priv fn panel_key(mut s: app.chat.State, key: str) {
+pub fn unsent_panel_key(mut s: app.chat.State, key: str) {
+    if key == "<esc>" || key == "<ctrl-c>" || key == "q" {
+        panel_open(mut s, "")
+    } else {
+        let _ = tui.inspector.panel_move(mut s, key, std.num.max(s.rows, 3) - 2)
+    }
+}
+
+pub fn panel_key(mut s: app.chat.State, key: str) {
+    if s.panel == "unsent" { unsent_panel_key(mut s, key); return }
+    // Inspector is an embedded view: navigation and q/Esc stay there, but
+    // Ctrl+C, Ctrl+O and Ctrl+P are not shortcuts to close it. Content dialogs
+    // likewise ignore composer commands rather than opening a second view.
+    if s.panel == "help" || s.panel == "skills" || s.panel == "mcp" {
+        if key == "<esc>" || key == "q" { panel_open(mut s, "") }
+        else {
+            let _ = tui.inspector.panel_move(mut s, key, std.num.max(s.rows, 3) - 2)
+        }
+        return
+    }
+    if s.panel == "inspect" && (key == "<ctrl-c>" || key == "<ctrl-o>" || key == "<ctrl-p>" || key == "<ctrl-h>") { return }
     s.notice = ""
     if s.searching {
         if key == "<esc>" || key == "<ctrl-c>" { s.searching = false; s.query = ""; return }
@@ -92,25 +106,6 @@ priv fn panel_key(mut s: app.chat.State, key: str) {
     }
     if key == "<esc>" || key == "<ctrl-c>" || key == "<ctrl-o>" || key == "<ctrl-p>" {
         panel_open(mut s, "")
-        return
-    }
-    if s.panel == "palette" {
-        let commands = tui.inspector.palette_commands(s.query, s.installed_agent_profile.is_some(), session.continuity.ui_shown(s))
-        if key == "<up>" { s.selected = std.num.max(1,s.selected)-1; return }
-        if key == "<down>" { s.selected += 1; return }
-        if key == "<enter>" && s.selected < commands.len() {
-            let cmd = commands[s.selected].clone()
-            panel_open(mut s, "")
-            if panel_command(mut s,cmd) { return }
-            // Never discard a draft or execute a destructive menu selection.
-            if cmd == "/stats" || cmd == "/thinking" { let _ = app.chat.chat_command(mut s,cmd); return }
-            if !s.edit.text.is_empty() { s.notice = "Draft kept · type $cmd when ready"; return }
-            s.edit.text = cmd.clone()
-            if cmd == "/file" || cmd == "/export" || cmd == "/model" { s.edit.text.push(" ") }
-            s.edit.pos = s.edit.text.len()
-            return
-        }
-        if tui.inspector.panel_query(mut s,key) { s.selected = 0; s.top = 0 }
         return
     }
     let height = std.num.max(s.rows,3) - 2
@@ -125,18 +120,4 @@ priv fn panel_key(mut s: app.chat.State, key: str) {
         "N" => s.find_step = -1,
         _ => {},
     }
-}
-
-test "model palette prefills an empty composer without submitting and preserves drafts" {
-    let s = app.chat.State { model: "fixture", panel: "palette", query: "model" }
-    panel_key(mut s, "<enter>")
-    assert s.panel.is_empty() && s.edit.text == "/model " && s.edit.pos == s.edit.text.len()
-    assert s.model == "fixture" && s.notice.is_empty() && s.history.is_empty()
-
-    s.edit = app.chat.Edit { text: "draft", pos: 2 }
-    panel_open(mut s, "palette")
-    s.query = "model"
-    panel_key(mut s, "<enter>")
-    assert s.panel.is_empty() && s.edit.text == "draft" && s.edit.pos == 2
-    assert s.notice.contains("Draft kept")
 }

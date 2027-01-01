@@ -106,7 +106,8 @@ providers:
         assert prompt == self.prompt, 'wrong prompt or duplicate user message'
         tools = body.get('tools') or []
         if self.tool:
-            [tool] = tools
+            assert sorted(t['name'] for t in tools) == ['manage_workspace', 'read_file']
+            [tool] = [t for t in tools if t['name'] == 'read_file']
             assert tool.get('name') == 'read_file' and tool.get('type') == 'function'
             assert tool['parameters']['properties']['path']['type'] == 'string'
         else:
@@ -180,7 +181,7 @@ providers:
 
     def ask(self):
         selected = ['-p', f'{self.selected}:{self.model}', '--tools', 'read_file'] if self.tool else []
-        return subprocess.run([self.binary, 'ask', '--text', '--no-session', '--no-search', '--skills', 'none',
+        return subprocess.run([self.binary, 'ask', '--porcelain', '--no-session', '--no-search', '--skills', 'none',
                                '--approval', 'prompt', *selected, self.prompt], cwd=self.workspace, env=self.env,
                               stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', timeout=10)
 

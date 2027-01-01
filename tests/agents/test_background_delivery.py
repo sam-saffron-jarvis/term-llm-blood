@@ -8,7 +8,7 @@ import sys
 from threading import Event
 import time
 
-from background_fixture import B3Fixture, approve_route, calls, has_result, last_user, opt_in, replay
+from background_fixture import BackgroundFixture, approve_route, calls, has_result, last_user, opt_in, replay
 from test_background_lifecycle import (SOLO_PIN, check_users, completion_label, gate, paired, send,
                                settle, target, wait_call)
 from test_swarm_cancel import process_identity, track_children
@@ -67,7 +67,7 @@ def slow_paste(binary, *, modal=False):
         gate(answer, 'wake response')
         return calls(another) if modal else WOKE
 
-    with B3Fixture(binary, reply) as fx:
+    with BackgroundFixture(binary, reply) as fx:
         with fx.launch(rows=42, cols=170) as tty:
             try:
                 launch(tty, fx)
@@ -143,7 +143,7 @@ def pending_generation(binary):
         assert result.startswith('Tool error:') and 'wait_agent' in result, result
         return LAUNCHED
 
-    with B3Fixture(binary, reply) as fx:
+    with BackgroundFixture(binary, reply) as fx:
         with fx.launch(rows=42, cols=170) as tty:
             tracked = {}
             try:
@@ -212,7 +212,7 @@ def escaped_team(binary, *, maximum=False):
         woke.set()
         return WOKE
 
-    with B3Fixture(binary, reply) as fx:
+    with BackgroundFixture(binary, reply) as fx:
         with fx.launch(rows=56, cols=190) as tty:
             try:
                 launch(tty, fx, team)

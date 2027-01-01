@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A45/g23: register, inspect and remove a local MCP server without launching it."""
+"""Register, inspect and remove a local MCP server without launching it."""
 
 import json
 import os
@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-NAME = "a45-stdio-fixture"
+NAME = "stdio-fixture"
 
 
 def contains_server(output):
@@ -18,7 +18,7 @@ def contains_server(output):
 
 
 def journey(exe):
-    with tempfile.TemporaryDirectory(prefix="a45-mcp-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mcp-") as tmp:
         root = Path(tmp).resolve()
         cwd = root / "workspace"
         cwd.mkdir(mode=0o700)

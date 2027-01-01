@@ -20,7 +20,7 @@ with Ask(
     turns=[['Latency ', 'improved.']],
 ) as s:
     assert s.finish() == 0, s.stderr
-    assert s.stdout == b'Latency improved.\n', s.stdout
+    assert s.stdout == b'Latency improved.\n\n', s.stdout
     assert len(s.requests) == 1, s.requests
     request = s.requests[0]
     assert request.get('stream') is True, request

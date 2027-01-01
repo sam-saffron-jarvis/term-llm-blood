@@ -5,14 +5,14 @@
 #include <strings.h>
 
 // Resolve once at launch, before either discovery or credential handling.
-static int oc_public_prepare(void) {
+static int opencode_public_prepare(void) {
     const char *root = getenv("OPENCODE_CATALOG_BASE_URL");
     if (!root) root = "";
     size_t skip;
-    while ((skip = pv_go_space((const unsigned char *)root))) root += skip;
+    while ((skip = provider_go_space((const unsigned char *)root))) root += skip;
     const char *end = root;
     for (const char *p = root; *p;) {
-        skip = pv_go_space((const unsigned char *)p);
+        skip = provider_go_space((const unsigned char *)p);
         if (skip) p += skip;
         else end = ++p;
     }
@@ -72,7 +72,7 @@ static int oc_public_prepare(void) {
     return ok;
 }
 
-static int oc_public_start(uint64_t remaining_ms) {
+static int opencode_public_start(uint64_t remaining_ms) {
     if (!remaining_ms || !*pv.oc.public_endpoint) return 0;
     // Go's model catalog refresh is bounded by 10 seconds.
     return !http_start_impl(pv.oc.public_endpoint, NULL, remaining_ms > 10000 ? 10000 : remaining_ms, 1);

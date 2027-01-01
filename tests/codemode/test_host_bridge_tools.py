@@ -7,7 +7,7 @@ import secrets
 import sys
 
 from background_fixture import approve_route
-from host_bridge_fixture import (B4BFixture, CODE_TOOLS, DECLARED_VALUE, DESCRIPTION, MODEL, SCHEMA,
+from host_bridge_fixture import (HostBridgeFixture, CODE_TOOLS, DECLARED_VALUE, DESCRIPTION, MODEL, SCHEMA,
                          SCRIPT, TOOL, calls, enable_code, last_user, receipt, require_binary,
                          send, spawn, tool_names, wire_route)
 
@@ -87,7 +87,7 @@ def check(binary):
             return calls(launch)
         assert index == 1 and observed == ['function_call', 'function_call_output'], observed
         cell = receipt(body, launch)
-        assert cell['status'] == 'completed' and cell['cell_id'] and not cell['error'], cell
+        assert cell['status'] == 'completed' and cell['cell_id'] and not cell.get('error'), cell
         payload = json.loads(cell['output'])
         assert payload['names'] == expected_names and payload['globProof'] == glob, payload
         assert payload['descriptors'] == [
@@ -103,7 +103,7 @@ def check(binary):
         assert 'denied' in payload['denied']['text'].lower(), payload
         return DONE
 
-    with B4BFixture(binary, peer, enabled=LOCAL) as fx:
+    with HostBridgeFixture(binary, peer, enabled=LOCAL) as fx:
         note = fx.cwd / NOTE
         note.write_bytes(before)
         (fx.cwd / f'note-{glob}.txt').write_text('A synthetic glob match.\n', encoding='utf-8')

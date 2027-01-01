@@ -1,0 +1,153 @@
+namespace skills
+
+priv const ACTIVATE_DEF: str = r#"{"type":"function","function":{"name":"activate_skill","description":"Activate a skill to load its specialized instructions and capabilities.\nSkills provide domain-specific knowledge and guidelines for completing tasks.\n\nUsage:\n- Use the skill name from the <available_skills> list\n- Optionally provide a prompt for task-specific context\n- The skill's full instructions will be loaded and returned\n- Use bundled resources (references/, scripts/, assets/) as needed","parameters":{"type":"object","properties":{"name":{"type":"string","description":"The skill name to activate (from available_skills list)"},"prompt":{"type":"string","description":"Optional task-specific context to include with the skill"}},"required":["name"],"additionalProperties":false}}}"#
+
+pub fn runtime_available(run: agents.profile.SkillRun) -> bool {
+    if !run.enabled { return false }
+    for doc in run.catalog {
+        if !doc.name.is_empty() && doc.unsupported.is_empty() { return true }
+    }
+    false
+}
+
+pub fn tool_defs(run: agents.profile.SkillRun, activation_here: bool = true) -> str {
+    if !runtime_available(run) { return "" }
+    if !activation_here { return search_defs(run) }
+    "[$ACTIVATE_DEF,$SEARCH_DEFS]"
+}
+
+pub fn is_runtime_tool(name: str) -> bool {
+    name == "activate_skill" || name == "search_skills"
+}
+
+priv fn tool_error(kind: str, text: str) -> str {
+    let message = std.json.encode(text)
+    "{\"output\":$message,\"error\":{\"type\":${std.json.encode(kind)},\"message\":$message}}"
+}
+
+priv fn skill_arg_type(kind: std.json.Kind) -> str {
+    match kind {
+        .Null => "null", .Bool => "bool", .Number => "number", .Str => "string",
+        .Array => "array", .Object => "object",
+    }
+}
+
+priv fn activation_args(raw: str) -> Result<(str,str),str> fails { std.json.Bad } {
+    let invalid = "invalid skill arguments"
+    let (syntax_error, _) = llm.engine.tool_args_json_error(raw)
+    if !syntax_error.is_empty() { return .Err("failed to parse arguments: $syntax_error") }
+    let cursor = std.json.Cursor.new(raw)
+    let kind = cursor.kind()?
+    if kind == .Null { return .Ok(("", "")) }
+    if kind != .Object {
+        return .Err("failed to parse arguments: json: cannot unmarshal ${skill_arg_type(kind)} into Go value of type tools.ActivateSkillArgs")
+    }
+    let fields = cursor.clone()
+    let name = ""
+    let prompt = ""
+    let seen_name = false
+    let seen_prompt = false
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let kind = field.value.kind()?
+        if (key == "name" || key == "prompt") && kind != .Null && kind != .Str {
+            return .Err("failed to parse arguments: json: cannot unmarshal ${skill_arg_type(kind)} into Go struct field ActivateSkillArgs.$key of type string")
+        }
+        let value = if kind == .Null { "" } else { field.value.as_str()? }
+        if key == "name" && !seen_name { name = value; seen_name = true }
+        else if key == "prompt" && !seen_prompt { prompt = value; seen_prompt = true }
+        else { return .Err(invalid) }
+    }
+    if prompt.len() > 1024 || prompt.contains("\0") { return .Err(invalid) }
+    .Ok((llm.engine.tool_args_go_trim(name), move prompt))
+}
+
+pub fn render_model_activation(doc: agents.profile.SkillDoc, prompt: str) -> Result<str,str> {
+    if !doc.unsupported.is_empty() { return .Err(doc.unsupported.clone()) }
+    let source = if doc.source_path.is_empty() { doc.source.clone() } else { doc.source_path.clone() }
+    let out = "# Skill: ${doc.name}\n\n**Source:** $source\n**Description:** ${doc.description}\n\n"
+    if !prompt.is_empty() { out.push("**Task context:** $prompt\n\n") }
+    out.push("---\n\n")
+    out.push(doc.body)
+    if !doc.resources.is_empty() {
+        out.push("\n\n---\n\n")
+        out.push(doc.resources)
+    }
+    .Ok(out)
+}
+
+pub fn model_activation(run: agents.profile.SkillRun, raw: str) -> Result<(agents.profile.SkillDoc,str),str> {
+    if raw.len() > 4096 { return .Err(tool_error("INVALID_PARAMS", "invalid skill arguments")) }
+    let (name, prompt) = match (activation_args(raw) catch { _ => .Err("invalid skill arguments") }) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(tool_error("INVALID_PARAMS", error)),
+    }
+    if name.is_empty() { return .Err(tool_error("INVALID_PARAMS", "skill name is required")) }
+    let key = std.json.encode(name)
+    for doc in run.catalog {
+        if doc.name != name { continue }
+        if !doc.unsupported.is_empty() {
+            return .Err(tool_error("INVALID_PARAMS", "activate skill $key: ${doc.unsupported}"))
+        }
+        if !run.discover || !doc.model_invocable {
+            let reason = if !run.discover { "model-driven skill activation is disabled" } else { "disable-model-invocation is true" }
+            return .Err(tool_error("PERMISSION_DENIED", "activate skill $key: model activation is not permitted: $reason"))
+        }
+        return .Ok((doc.clone(), move prompt))
+    }
+    .Err(tool_error("FILE_NOT_FOUND", "activate skill $key: skill not found: $name"))
+}
+
+pub fn code_activation_note(doc: agents.profile.SkillDoc, admitted: bool) -> str {
+    let .Some(code) = doc.code else { return "" }
+    let name = doc.name
+    if !admitted {
+        return "\n\nThis skill also ships a code mode module (skill:$name), which is not available here because spawn_script is not enabled. Follow the instructions above without it."
+    }
+    let dependencies = std.text.join(code.dependencies, " ")
+    "\n\nCode mode module admitted: import('skill:$name'). Dependencies (not grants): [$dependencies]. All code shares the cell's admitted authority. Express it with spawn_script when available: load()/store() state is committed automatically after successful cells, and wait_script/cancel_script manage the cell lifecycle. The legacy code_mode compatibility path instead requires passing each successful call's returned state explicitly. Screenshots must be explicitly emitted with image(...)."
+}
+
+priv fn model_activate(run: agents.profile.SkillRun, raw: str) -> str {
+    match model_activation(run, raw) {
+        .Err(error) => error.clone(),
+        .Ok((doc, prompt)) => match render_model_activation(doc, prompt) {
+            .Ok(text) => "$text${code_activation_note(doc, false)}",
+            .Err(error) => tool_error("INVALID_PARAMS", error),
+        },
+    }
+}
+
+pub fn dispatch(run: agents.profile.SkillRun, name: str, args: str) -> Result<str,str> {
+    if !runtime_available(run) { return .Err(llm.engine.unknown_tool_error(name)) }
+    if name == "activate_skill" { return .Ok(model_activate(run, args)) }
+    if name == "search_skills" {
+        return .Ok(match search(run, args) {
+            .Ok(text) => text,
+            .Err(error) => tool_error("INVALID_PARAMS", error),
+        })
+    }
+    .Err(llm.engine.unknown_tool_error(name))
+}
+
+test "skill tools stay registered when named preloads disable model discovery" {
+    let run = agents.profile.SkillRun { enabled: true, catalog: [agents.profile.SkillDoc { name: "demo", body: "protected body" }] }
+    assert tool_defs(run).starts_with(r#"[{"type":"function","function":{"name":"activate_skill""#)
+    assert dispatch(run, "search_skills", r#"{"query":"demo"}"#).value()? == "No skills found matching: demo"
+    let denial = dispatch(run, "activate_skill", r#"{"name":"demo"}"#).value()?
+    assert denial.contains("PERMISSION_DENIED") && !denial.contains("protected body")
+}
+
+test "skill model activation includes task context without interpolating arguments" {
+    let run = agents.profile.SkillRun { enabled: true, discover: true, catalog: [
+        agents.profile.SkillDoc { name: "demo", source: "user", description: "Demo", body: r"A $ARGUMENTS[0] B $ARGUMENTS", user_invocable: false },
+        agents.profile.SkillDoc { name: "hidden", model_invocable: false, body: "protected body" },
+    ] }
+    let text = dispatch(run, "activate_skill", r#"{"name":" demo ","prompt":"task"}"#).value()?
+    let body = r"A $ARGUMENTS[0] B $ARGUMENTS"
+    assert text == "# Skill: demo\n\n**Source:** user\n**Description:** Demo\n\n**Task context:** task\n\n---\n\n$body"
+    let denial = dispatch(run, "activate_skill", r#"{"name":"hidden"}"#).value()?
+    assert denial.contains("PERMISSION_DENIED") && !denial.contains("protected body")
+    assert dispatch(run, "activate_skill", r#"{"name":"missing"}"#).value()?.contains("FILE_NOT_FOUND")
+    assert dispatch(run, "activate_skill", "{}").value()?.contains("skill name is required")
+}

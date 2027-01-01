@@ -1,10 +1,10 @@
-"""Synthetic installed T52 profile and scripts, shared by the two PTY tests."""
+"""Synthetic installed tool profile and scripts, shared by the two PTY tests."""
 
 import json
 from pathlib import Path
 
 
-AGENT = 't52-observatory'
+AGENT = 'tools-observatory'
 LOCAL_TOOLS = ('read_file', 'glob', 'grep', 'edit_file', 'write_file', 'shell')
 MEMORY_TOOLS = ('memory_recall', 'memory_inspect')
 STARTUP_PROMPT = 'y/N (Enter or Esc declines)'
@@ -14,9 +14,9 @@ INSPECT_ARGS = {'path': 'fragments/exhibits/observatory/beacon.md'}
 RECALL_RECEIPT = 'memory-recall.receipt'
 INSPECT_RECEIPT = 'memory-inspect.receipt'
 RECALL_RESULT = {'ok': True, 'matches': [{'path': INSPECT_ARGS['path'],
-                                          'snippet': 'T52 amethyst beacon'}]}
-INSPECT_RESULT = {'ok': True, 'path': INSPECT_ARGS['path'], 'text': 'T52 Moon Room catalogue'}
-SYSTEM = 'You are the synthetic T52 observatory guide.'
+                                          'snippet': 'Amethyst beacon'}]}
+INSPECT_RESULT = {'ok': True, 'path': INSPECT_ARGS['path'], 'text': 'Moon Room catalogue'}
+SYSTEM = 'You are the synthetic observatory guide.'
 PLATFORM = 'Use the observatory visitor chat voice.'
 
 
@@ -57,7 +57,7 @@ def install(fixture, root, *, enabled=None, disabled=(), old=False):
         path.mkdir(mode=0o700)
         env[key] = str(path)
     env.update(TERM_LLM_OFFLINE='1', TZ='UTC', XDG_CONFIG_DIRS=env['XDG_CONFIG_HOME'],
-               XDG_DATA_DIRS=env['XDG_DATA_HOME'], T52_AMBIENT='must not reach memory scripts')
+               XDG_DATA_DIRS=env['XDG_DATA_HOME'], AMBIENT_SECRET='must not reach memory scripts')
     peer = env.pop('OLLAMA_HOST')
     for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
         env[key] = env[key.lower()] = peer
@@ -79,7 +79,7 @@ def install(fixture, root, *, enabled=None, disabled=(), old=False):
         enabled = None if disabled else (*LOCAL_TOOLS, *extra)
     manifest = f'''\
 name: {AGENT}
-description: Synthetic T52 observatory profile
+description: Synthetic observatory profile
 platform_messages: {{chat_developer_message: {json.dumps(PLATFORM)}}}
 max_turns: 200
 session_history: true
@@ -97,8 +97,8 @@ project_instructions: 'false'
     put(bundle / 'system.md', SYSTEM + '\n')
     scripts = bundle / 'scripts'
     scripts.mkdir(mode=0o700)
-    put(scripts / 't52_synthetic_payload.py', f'RECALL = {RECALL_RESULT!r}\nINSPECT = {INSPECT_RESULT!r}\n')
-    put(fixture.cwd / 't52_synthetic_payload.py', 'raise RuntimeError("unexpected workspace import")\n')
+    put(scripts / 'synthetic_payload.py', f'RECALL = {RECALL_RESULT!r}\nINSPECT = {INSPECT_RESULT!r}\n')
+    put(fixture.cwd / 'synthetic_payload.py', 'raise RuntimeError("unexpected workspace import")\n')
     for name, symbol, receipt in (
         ('memory_recall', 'RECALL', RECALL_RECEIPT),
         ('memory_inspect', 'INSPECT', INSPECT_RECEIPT),
@@ -108,11 +108,11 @@ import json
 import os
 from pathlib import Path
 import sys
-from t52_synthetic_payload import {symbol}
+from synthetic_payload import {symbol}
 
 assert os.environ['MEMORY_AGENT'] == {AGENT!r}
 assert os.environ['HOME'] == {str(fixture.home)!r}
-assert 'T52_AMBIENT' not in os.environ and 'HTTP_PROXY' not in os.environ
+assert 'AMBIENT_SECRET' not in os.environ and 'HTTP_PROXY' not in os.environ
 with (Path.home() / {receipt!r}).open('x', encoding='utf-8') as log:
     json.dump(json.load(sys.stdin), log)
 print(json.dumps({symbol}))

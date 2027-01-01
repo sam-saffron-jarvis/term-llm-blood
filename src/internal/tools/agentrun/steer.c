@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define STEER_NAME "term-b3-steer"
+#define STEER_NAME "term-steer"
 #define STEER_MAGIC UINT64_C(0x544c4c4d42335331)
 enum { STEER_SEALS = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK };
 /* The low two bits encode the phase, the remaining bits the last enqueued

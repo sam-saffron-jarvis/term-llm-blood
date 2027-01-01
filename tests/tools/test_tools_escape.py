@@ -39,7 +39,8 @@ def function_tools(request):
 
 def check_schema(request):
     tools = function_tools(request)
-    assert set(tools) == {"read_file", "edit_file"}, sorted(tools)
+    # Go adds manage_workspace whenever a path-capable tool is selected.
+    assert set(tools) == {"read_file", "edit_file", "manage_workspace"}, sorted(tools)
     read = tools["read_file"]["parameters"]
     assert read.get("type") == "object", read
     assert set(read.get("properties") or {}) == {"path", "start_line", "end_line"}, read
@@ -105,7 +106,7 @@ def check():
             path.write_text(original + "\n", encoding="utf-8")
 
         turns = []
-        with Chat(args=("--approval", "prompt", "--tools", "read_file,edit_file"), turns=turns,
+        with Chat(args=("--approval", "prompt", "--tools", "read_file,edit_file", "--no-search"), turns=turns,
                   start=.08, gap=.06, cols=110, rows=32) as s:
             root = Path(s.root).resolve()
             # Directory symlink escape for read; file symlink escape for edit.

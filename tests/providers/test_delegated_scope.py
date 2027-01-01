@@ -17,16 +17,16 @@ import threading
 
 NAME = "openrouter"
 MODEL = "fixture/scope-chat"
-PROMPT = "hello from the isolated A33 scope test"
+PROMPT = "hello from the isolated scope test"
 DISCOVERY = "/_proxy/client/v2/providers"
 MOUNT = "/fixture/openrouter/"
 ORIGIN_CHAT = "/synthetic-api/v1/chat/completions"
 PROXY_CHAT = MOUNT + "chat/completions"
 TOKEN = "synthetic-fixture-token-1234"
-ORIGIN_KEY = "synthetic-a33-origin-key"
+ORIGIN_KEY = "synthetic-origin-key"
 ORIGIN_HEADER = "x-fixture-origin"
-ORIGIN_VALUE = "synthetic-a33-origin-header"
-AMBIENT_KEY = "synthetic-a33-unused-env-key"
+ORIGIN_VALUE = "synthetic-origin-header"
+AMBIENT_KEY = "synthetic-unused-env-key"
 DISCOVERY_DOC = {
     "revision": 1,
     "providers": [{
@@ -42,7 +42,7 @@ def answer(text):
     chunks = []
     for delta, finish in (({"role": "assistant", "content": text}, None), ({}, "stop")):
         chunks.append({
-            "id": "chatcmpl-a33-scope", "object": "chat.completion.chunk", "model": MODEL,
+            "id": "chatcmpl-scope", "object": "chat.completion.chunk", "model": MODEL,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         })
     return ("".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
@@ -161,7 +161,7 @@ def check(binary, temp, mode):
 def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a33-scope-") as directory:
+    with tempfile.TemporaryDirectory(prefix="scope-") as directory:
         temp = Path(directory)
         binary = temp / "term-llm"
         shutil.copy2(sys.argv[1], binary)

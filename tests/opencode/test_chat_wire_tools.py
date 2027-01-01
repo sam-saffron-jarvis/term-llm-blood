@@ -20,11 +20,11 @@ def check(binary):
         del tool_turn[0]["choices"][0]["delta"]["reasoning_content"]
         f.turns = [tool_turn, answer(final)]
         r = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:glm-5.4-high", "Read line 1 of notes.txt.",
         )
         assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
-        assert r.stdout == final + "\n", r.stdout
+        assert r.stdout == final + "\n\n", r.stdout
 
         assert len(f.posts) == 2, f.requests
         first, followup = f.posts

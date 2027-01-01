@@ -14,7 +14,7 @@ from threading import Event, Thread
 AUDIO_LIMIT = 8 * 1024 * 1024
 REPLY_LIMIT = 1024 * 1024
 PCM = b"\x00\x80\xff\x7f"
-TRANSCRIPT = b"a47-fixture-limit-marker"
+TRANSCRIPT = b"fixture-limit-marker"
 JSON_REPLY = b'{"text":"' + TRANSCRIPT + b'"}'
 # The prefix at the limit is valid JSON: clipping must not accidentally succeed.
 AT_LIMIT = JSON_REPLY.ljust(REPLY_LIMIT, b" ")
@@ -88,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def run_case(binary, name, payload, *, advertised=False, wav=WAV):
-    with TemporaryDirectory(prefix="term-llm-a47-limits-") as temp:
+    with TemporaryDirectory(prefix="term-llm-limits-") as temp:
         root = Path(temp)
         env = {
             "LANG": "C.UTF-8", "TERM": "dumb", "NO_COLOR": "1",

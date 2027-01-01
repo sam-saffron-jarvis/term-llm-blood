@@ -1,0 +1,43 @@
+namespace tui.chat
+
+// Add the handover policy before the final trigger, retaining the existing
+// provider transcript and tool-call/result boundaries unchanged.
+priv fn handover_insert(body: str, directive: str, fold: bool) -> str
+fails { std.json.Bad, std.Malformed } {
+    let fields = std.json.Cursor.new(body)
+    let out = "{\"max_tokens\":12000"
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key == "max_tokens" || key == "max_completion_tokens" { continue }
+        out.push(",")
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key != "messages" {
+            out.push(std.text.from_utf8_slice(field.value.raw()?)?)
+            continue
+        }
+        out.push("[")
+        let items = field.value.clone()
+        let previous = ""
+        while (items.next_elem()?) is .Some(item) {
+            if !previous.is_empty() { out.push(previous); out.push(",") }
+            previous = std.text.from_utf8_slice(item.raw()?)?
+        }
+        if fold {
+            let text = "<developer>\n$directive\n</developer>\n\n$HANDOVER_TRIGGER"
+            out.push("{\"role\":\"user\",\"content\":${std.json.encode(text)}}")
+        } else {
+            out.push("{\"role\":\"developer\",\"content\":${std.json.encode(directive)}}")
+            if !previous.is_empty() { out.push(","); out.push(previous) }
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn handover_wire(body: str, directive: str, fold: bool) -> Result<str,str> {
+    let request = handover_insert(body, directive, fold) catch { _ => return .Err("Cannot encode handover request.") }
+    if request.len() > providerhttp.BODY_LIMIT { return .Err(providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)) }
+    .Ok(request)
+}

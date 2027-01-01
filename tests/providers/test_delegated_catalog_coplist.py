@@ -81,7 +81,7 @@ def check(binary):
 
         do_GET = do_POST = do_HEAD = do_CONNECT = respond
 
-    with tempfile.TemporaryDirectory(prefix="blood-a34-coplist-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="blood-coplist-") as temp, \
             HTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(temp)
         for directory in ("bin", "home", "config", "cache", "data", "state", "tmp"):

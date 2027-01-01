@@ -1,0 +1,196 @@
+namespace tui.chat
+
+@derive(Copy)
+priv enum InlineKind { Emoji, Model, Agent }
+
+priv struct InlineToken {
+    kind: InlineKind,
+    start: u64,
+    end: u64,
+    query: str,
+    owns: bool = false,
+}
+
+priv struct InlineItem {
+    label: str,
+    detail: str = "",
+    insert: str,
+    continues: bool = false,
+}
+
+pub struct InlineCompletion {
+    start: u64 = 0,
+    end: u64 = 0,
+    query: str = "",
+    kind: InlineKind = .Emoji,
+    owns: bool = false,
+    dismissed: bool = false,
+    rendered: bool = false,
+    selected: u64 = 0,
+    items: Vec<InlineItem> = [],
+}
+
+priv fn inline_atom(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+}
+
+priv fn mention_atom(ch: u8) -> bool { inline_atom(ch) || ch == ':' || ch == '.' || ch == '#' }
+priv fn emoji_atom(ch: u8) -> bool { inline_atom(ch) || ch == '+' }
+
+priv fn inline_word_boundary(text: str, start: u64) -> bool {
+    if start == 0 { return true }
+    let prev = text.floor_char_boundary(start - 1)
+    app.ask.flag_is_space(std.text.decode_char(text, prev).c)
+}
+
+// Go composer/emoji.go and mentions/model.go use the left-of-caret query but
+// replace the whole token. Quoted/file mentions are not interpreted as models.
+priv fn inline_token(s: app.chat.State) -> Option<InlineToken> {
+    let text = s.edit.text
+    let pos = s.edit.pos
+    if s.edit.pasted || s.edit.anchor.is_some() || s.completion.palette || text.starts_with("/") || text.starts_with("!") || pos > text.len() { return .None }
+    let at = pos
+    while at > 0 && mention_atom(text.byte(at - 1)) { at -= 1 }
+    if at > 0 && text.byte(at - 1) == '@' && inline_word_boundary(text, at - 1) {
+        let raw = text[at..pos].clone()
+        let query = std.text.ascii_lower_str(raw)
+        let tail = pos
+        while tail < text.len() && mention_atom(text.byte(tail)) { tail += 1 }
+        if query.starts_with("agent:") && s.native_children && tools.local_contains(s.local_names, "spawn_agent") &&
+            !s.child_context.restricted && !s.child_context.request.no_delegation {
+            return .Some(InlineToken { kind: .Agent, start: at - 1, end: tail, query: query[6..].clone() })
+        }
+        let prefix = if query.starts_with("model:") { 6u64 } else if query.starts_with("m:") { 2u64 } else { 0u64 }
+        let provider = query[..query.find(":") ?? query.len()]
+        if prefix > 0 || (provider.len() >= 2 && model_mention_provider(s, provider, query.contains(":"))) {
+            return .Some(InlineToken { kind: .Model, start: at - 1, end: tail, query: raw[prefix..].clone(), owns: prefix > 0 || query.contains("#") })
+        }
+        return .None
+    }
+    at = pos
+    while at > 0 && emoji_atom(text.byte(at - 1)) { at -= 1 }
+    if pos - at < 2 || at == 0 || text.byte(at - 1) != ':' { return .None }
+    let start = at - 1
+    if !inline_word_boundary(text, start) && !emoji.ends_with_glyph(text[..start]) { return .None }
+    let end = pos
+    while end < text.len() && emoji_atom(text.byte(end)) { end += 1 }
+    if end < text.len() && text.byte(end) == ':' { end += 1 }
+    .Some(InlineToken { kind: .Emoji, start, end, query: std.text.ascii_lower_str(text[at..pos].clone()) })
+}
+
+priv fn model_mention_provider(s: app.chat.State, id: str, exact: bool) -> bool {
+    let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+    let active = std.text.ascii_lower_str(s.provider)
+    if active == id || (!exact && active.starts_with(id)) { return true }
+    let root = std.json.Cursor.new(cfg.provider_json)
+    loop {
+        let .Some(field) = root.next_field() ?? .None else { return false }
+        let key = field.key_str() ?? ""
+        if key == id || (!exact && key.starts_with(id)) { return true }
+    }
+    false
+}
+
+priv fn inline_items(s: app.chat.State, token: InlineToken) -> Vec<InlineItem> {
+    let rows: Vec<InlineItem> = []
+    match token.kind {
+        .Emoji => for entry in emoji.search(token.query, 8) {
+            rows.push(InlineItem { label: "${entry.glyph}  :${entry.shortcode}:", detail: entry.name.clone(), insert: entry.glyph.clone() })
+        },
+        .Agent => for name in agents.builtin.names() {
+            if name.starts_with(token.query) && tools.agentrun.spawn_authorize(s.child_context.settings, s.child_context.request.remaining_depth, name).is_ok() {
+                rows.push(InlineItem { label: "@agent:$name", insert: "@agent:$name " })
+            }
+        },
+        .Model => {
+            let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+            let hash = token.query.find("#") ?? token.query.len()
+            if hash < token.query.len() {
+                let id = token.query[..hash]
+                let query = token.query[hash + 1..]
+                let colon = id.find(":") ?? id.len()
+                if colon < id.len() {
+                    let meta = model_effort(cfg, id[..colon].clone(), id[colon + 1..].clone())
+                    for effort in meta.supported {
+                        if effort.starts_with(query) {
+                            rows.push(InlineItem { label: effort.clone(), insert: "$id-$effort " })
+                        }
+                    }
+                    if "default".starts_with(query) { rows.push(InlineItem { label: "default", insert: "$id " }) }
+                }
+            } else {
+                let options = model_argument_options(s, token.query)
+                let limit: u64 = if token.owns { 12 } else { 6 }
+                for i in 0..std.num.min(limit, options.len()) {
+                    let id = options[i]
+                    let colon = id.find(":") ?? id.len()
+                    if colon == id.len() { continue }
+                    let meta = model_effort(cfg, id[..colon].clone(), id[colon + 1..].clone())
+                    let continues = meta.effort.is_empty() && !meta.supported.is_empty()
+                    let detail = if continues { "effort: ${std.text.join(meta.supported, ", ")}" } else { "" }
+                    let insert = if continues { "@model:$id#" } else { "$id " }
+                    rows.push(InlineItem { label: id.clone(), detail, insert, continues })
+                }
+            }
+        },
+    }
+    rows
+}
+
+priv fn inline_kind_id(kind: InlineKind) -> u64 { match kind { .Emoji => 0, .Model => 1, .Agent => 2 } }
+
+// Recompute only when the token changes, not on each streaming paint.
+priv fn inline_refresh(mut s: app.chat.State) {
+    let .Some(token) = inline_token(s) else { s.inline_completion = InlineCompletion {}; return }
+    let same_start = s.inline_completion.start == token.start && inline_kind_id(s.inline_completion.kind) == inline_kind_id(token.kind)
+    if same_start && (s.inline_completion.dismissed || (s.inline_completion.query == token.query && s.inline_completion.end == token.end)) { return }
+    let items = inline_items(s, token)
+    s.inline_completion = InlineCompletion { start: token.start, end: token.end, query: token.query.clone(), kind: token.kind, owns: token.owns, items }
+}
+
+priv fn inline_rows(mut s: app.chat.State, cols: u64, max_rows: u64) -> Vec<str> {
+    inline_refresh(mut s)
+    s.inline_completion.rendered = false
+    if cols < 10 || max_rows < 2 || s.inline_completion.dismissed { return [] }
+    let state = s.inline_completion
+    if state.items.is_empty() && !state.owns { return [] }
+    let rows: Vec<str> = []
+    let items: Vec<PickerItem> = []
+    for item in state.items { items.push(PickerItem { label: item.label.clone(), detail: item.detail.clone() }) }
+    if items.is_empty() { rows.push(ui.style("muted", "No matching model references", s.color)) }
+    else { rows = picker_rows(items.view_of(), state.selected, cols, std.num.min(8, max_rows - 1), s.color) }
+    rows.push(ui.style("muted", "↑/↓ select · Enter/Tab insert · Esc dismiss", s.color))
+    s.inline_completion.rendered = true
+    rows
+}
+
+pub fn inline_key(mut s: app.chat.State, key: str) -> bool {
+    if !s.inline_completion.rendered { return false }
+    inline_refresh(mut s)
+    if !s.inline_completion.rendered || s.inline_completion.dismissed { return false }
+    let count = s.inline_completion.items.len()
+    match key {
+        "<up>" | "<ctrl-p>" => { if count > 0 { s.inline_completion.selected = (s.inline_completion.selected + count - 1) % count } },
+        "<down>" | "<ctrl-n>" => { if count > 0 { s.inline_completion.selected = (s.inline_completion.selected + 1) % count } },
+        "<esc>" => s.inline_completion.dismissed = true,
+        "<tab>" | "<enter>" => {
+            if count == 0 { s.inline_completion.dismissed = true; return true }
+            let state = s.inline_completion
+            let item = state.items[state.selected]
+            let insert = item.insert.clone()
+            if insert.ends_with(" ") && (state.end == s.edit.text.len() ||
+                app.ask.flag_is_space(std.text.decode_char(s.edit.text, state.end).c)) {
+                insert = insert[..insert.len() - 1].clone()
+            }
+            if s.edit.text.len() - (state.end - state.start) + insert.len() > EDIT_BYTES {
+                s.notice = "Selection exceeds draft limit; draft unchanged."
+                return true
+            }
+            edit_replace(mut s.edit, state.start, state.end, insert)
+            s.inline_completion.dismissed = !item.continues
+            s.inline_completion.rendered = false
+        },
+        _ => return false,
+    }
+    true
+}

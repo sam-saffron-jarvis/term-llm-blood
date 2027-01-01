@@ -82,7 +82,7 @@ proxy:
         fx.turns = [tool('read_file', args, ident, **sig), final(reply)]
         prompt = 'Read line 2 in sample.txt. Synthetic request ' + uuid4().hex
         with watch_effect(note, opens=True) as touched:
-            result = fx.run('ask', '--text', '--no-spinner', '--no-session', '--no-search',
+            result = fx.run('ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
                             '--tools', 'read_file', '-p', f'{PROVIDER}:{selected}', prompt)
             trace = [(r['method'], r['path']) for r in fx.requests]
             assert result.returncode == 0 and result.stdout.strip() == reply, (family, result, trace)
@@ -108,7 +108,7 @@ proxy:
 
 
 class SharedJourney(SharedFixture):
-    """Extend the short private B6a setup with advertised effort on two models."""
+    """Extend the short private web agent setup with advertised effort on two models."""
 
     def configure(self, binary):
         super().configure(binary)

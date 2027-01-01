@@ -60,10 +60,10 @@ uint64_t term_grok_round(uint64_t followup, uint64_t ms, uint8_t *mount, size_t 
     }
     if (!pv.grok_replay.phase) return pv.grok_mount[0] ? 0 : 1;
     const char *model = pv.grok_replay.grok_stage == GROK_CATALOG_BOUND ? pv.grok_replay.grok_model : pv.grok_replay.model;
-    uint64_t now = oc_ms();
+    uint64_t now = opencode_ms();
     if (!now || reviewing || pv.rebind || !pv.sdk || strcmp(pv.name,pv.grok_replay.provider) ||
         !pv.grok_mount[0] || strcmp(pv.grok_launch, pv.grok_replay.model) ||
-        !pv_allowed(pv.entry, pv.grok_launch) || !pv_allowed(pv.entry, model)) return 0;
+        !provider_allowed(pv.entry, pv.grok_launch) || !provider_allowed(pv.entry, model)) return 0;
     json_t *choice = json_pack("{s:s,s:s,s:s,s:s,s:I}","mount",pv.grok_mount,"selected",pv.grok_replay.model,
         "model",model,"effort",pv.grok_replay.grok_effort,"limit",(json_int_t)pv.grok_replay.grok_limit);
     size_t n = choice ? json_dumpb(choice,(char *)mount,cap,JSON_COMPACT) : 0;

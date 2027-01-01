@@ -1,0 +1,313 @@
+namespace app.serve.childlifecycle
+
+// Host inputs, not model-controlled JSON. Timeout is the caller's wait budget
+// in seconds; it does not kill a detached child.
+pub struct ChildRequest {
+    pub agent: str = "",
+    pub prompt: str = "",
+    pub model: str = "",
+    pub parent_provider: str = "",
+    pub parent_model: str = "",
+    pub parent_session: str = "",
+    pub child_session: str = "",
+    pub cwd: str = "",
+    pub call_id: str = "",
+    pub depth: u64 = 0,
+    pub max_turns: u64 = 0,
+    pub timeout: u64 = 0,
+    pub remaining_depth: Option<u64> = .None,
+    pub inherited_model_rules: Vec<Vec<str>> = [],
+    pub config_path: str = "",
+    pub system_suffix: str = "",
+    pub no_delegation: bool = false,
+    pub approval_mode: str = "prompt",
+    pub approval_user: str = "",
+    pub approved_yolo: bool = false,
+    pub board_fd: i32 = -1,
+    pub approval_budget_ms: u64 = 0,
+    pub board_member: u64 = 0,
+    pub board_tools: Vec<str> = [],
+    pub instructions: str = "",
+    pub resume: bool = false,
+    pub history: str = "",
+}
+
+pub struct ChildResult {
+    pub output: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub child_session: str = "",
+    pub status: str = "",
+    pub turns: u64 = 0,
+    pub error: str = "",
+    pub started: bool = false,
+    pub steering_ack: u64 = 0,
+    pub history: str = "",
+}
+
+pub struct ChildSelection {
+    pub profile: agents.profile.AgentProfile,
+    pub provider: str,
+    pub model: str,
+    pub max_turns: i64,
+}
+
+priv fn child_model_rule(rules: Vec<str>, provider: str, model: str) -> Result<bool,str> {
+    // Apply to every definition, not only built-ins. Keep each ancestor's
+    // rules separate; concatenating the lists would widen admission.
+    agents.builtin.model_check(agents.profile.AgentProfile { source: "builtin", allowed_models: rules.clone() }, provider, model)
+}
+
+// The parent route is a fallback only when the child has no route of its own
+// and the caller did not override the model (Go runtime.SelectRunModel).
+pub fn select_child(cfg: cmd.CliConfig, profile: agents.profile.AgentProfile, request: ChildRequest) -> Result<ChildSelection,str> {
+    let override = request.model.trim()
+    let model = if override.is_empty() { profile.model.trim() } else { override }
+    let provider = profile.provider.trim()
+    if std.text.lower(model) == "fast" {
+        // The configured alias is relative to the child's effective provider,
+        // not to the provider of a parent that did not inherit its route.
+        if !override.is_empty() && profile.model.contains(":") {
+            let (key, _) = app.ask.split_ask_provider_model(profile.model)
+            if llm.factory.known(cfg, key) { provider = move key }
+        }
+        let (target, fast) = match llm.factory.fast_target(cfg, provider) {
+            .Ok(route) => route,
+            .Err(e) => {
+                if !override.is_empty() { return .Err("apply model override ${std.json.encode(override)}: $e") }
+                return .Err(e)
+            },
+        }
+        provider = move target
+        model = move fast
+    } else if model.is_empty() && provider.is_empty() && !request.parent_provider.is_empty() {
+        provider = request.parent_provider.clone()
+        model = request.parent_model.clone()
+    } else if model.contains(":") {
+        let (key, inline) = app.ask.split_ask_provider_model(model)
+        if llm.factory.known(cfg, key) {
+            if inline.is_empty() { return .Err("empty model selector") }
+            provider = move key
+            model = move inline
+        }
+    }
+    let selected = config.resolve_model(cfg, provider, model)?
+    let key = llm.factory.provider_name(cfg, provider)
+    for rules in request.inherited_model_rules { let _ = child_model_rule(rules, key, selected)? }
+    let _ = child_model_rule(profile.allowed_models, key, selected)?
+    let limit = if request.max_turns > 0 {
+        std.num.min(request.max_turns, std.i64.MAX.to_u64()).to_i64()
+    } else if profile.max_turns > 0 { profile.max_turns } else { 500 }
+    .Ok(ChildSelection { profile: profile.clone(), provider: move key, model: move selected, max_turns: limit })
+}
+
+pub fn resolve_child(cfg: cmd.CliConfig, request: ChildRequest) -> Result<ChildSelection,str>
+needs { agents.profile.Native, std.sys.Env } {
+    let key = request.agent.trim()
+    if key.is_empty() { key = "developer" }
+    let profile = agents.find_ask(cfg, key, false)?
+    select_child(cfg, profile, request)
+}
+
+priv const CHILD_TEST_PROVIDERS: str = r#"{"ollama":{"enabled":true,"allowed_models":[]},"other":{"enabled":true,"model":"remote-default","allowed_models":["remote-default","remote-override"]},"off":{"enabled":false,"model":"remote-default","allowed_models":[]}}"#
+
+// Go runtime.SelectRunModel and agent/model_test.go: child/provider defaults
+// are independent of the parent's CLI route; colon tags survive splitting.
+test "child model uses its own provider or inherits the parent only without defaults" {
+    let cfg = cmd.CliConfig { provider: "ollama", model: "configured", provider_json: CHILD_TEST_PROVIDERS }
+    let request = ChildRequest { parent_provider: "ollama", parent_model: "parent:tag" }
+    let profile = agents.profile.AgentProfile {}
+    let inherited = select_child(cfg, profile, request).value()?
+    assert inherited.provider == "ollama" && inherited.model == "parent:tag" && inherited.max_turns == 500
+    profile.provider = "other"
+    profile.max_turns = 18
+    let remote = select_child(cfg, profile, request).value()?
+    assert remote.provider == "other" && remote.model == "remote-default" && remote.max_turns == 18
+    profile.provider = ""
+    request.model = "other:remote-override"
+    request.max_turns = 25
+    let pinned = select_child(cfg, profile, request).value()?
+    assert pinned.provider == "other" && pinned.model == "remote-override" && pinned.max_turns == 25
+    request.model = "tagged-model:7b"
+    let tagged = select_child(cfg, profile, request).value()?
+    assert tagged.provider == "ollama" && tagged.model == "tagged-model:7b"
+}
+
+test "child model admission checks provider child and every ancestor independently" {
+    let cfg = cmd.CliConfig { provider: "ollama", model: "configured", provider_json: CHILD_TEST_PROVIDERS }
+    let profile = agents.profile.AgentProfile { source: "user", provider: "other", allowed_models: ["other:remote-default"] }
+    let request = ChildRequest { inherited_model_rules: [["other:*"], ["other:remote-default"]] }
+    assert select_child(cfg, profile, request).is_ok()
+    request.inherited_model_rules[1] = ["ollama:configured"]
+    assert select_child(cfg, profile, request).is_err()
+    request.inherited_model_rules = []
+    request.model = "other:remote-override"
+    assert select_child(cfg, profile, request).is_err()
+    profile.allowed_models = ["other:*"]
+    request.model = "other:unconfigured"
+    assert select_child(cfg, profile, request).is_err()
+    request.model = "off:remote-default"
+    assert select_child(cfg, profile, request).error()? == "provider is disabled"
+}
+
+// The alias does not bypass either the selected provider or parent model policy.
+test "child model fast target rechecks provider and inherited model rules" {
+    let cfg = cmd.CliConfig { provider: "primary", provider_json: r#"{
+        "primary":{"enabled":true,"allowed_models":[],"fast_provider":"small","fast_model":"quick"},
+        "small":{"enabled":true,"allowed_models":["quick"]}
+    }"# }
+    let profile = agents.profile.AgentProfile { allowed_models: ["small:quick"] }
+    let req = ChildRequest { model: "FAST", inherited_model_rules: [["small:quick"]] }
+    let selected = select_child(cfg, profile, req).value()?
+    assert selected.provider == "small" && selected.model == "quick"
+    req.inherited_model_rules[0] = ["primary:quick"]
+    assert select_child(cfg, profile, req).is_err()
+    req.inherited_model_rules = []
+    cfg.provider_json = cfg.provider_json.replace(r#""allowed_models":["quick"]"#, r#""allowed_models":["slow"]"#)
+    assert select_child(cfg, profile, req).error()? == "model is not in provider allowed_models"
+}
+
+// The native handle names a process owned by this runtime, not a PID supplied
+// by the model. Poll does not consume it; collect retires a terminal handle.
+pub struct ChildHandle {
+    priv id: str,
+    priv provider: str,
+    priv model: str,
+    priv session: str,
+}
+
+@derive(std.Json)
+pub struct PrivateChild {
+    // Replaced by the native supervisor before sealing the manifest.
+    approval_channel: bool = false,
+    pub agent: str = "",
+    pub route: str = "",
+    pub max_turns: i64 = 0,
+    pub history: str = "",
+    pub approval_mode: str = "prompt",
+    pub approval_user: str = "",
+    pub depth: u64 = 0,
+    pub remaining_depth: Option<u64> = .None,
+    pub inherited_model_rules: Vec<Vec<str>> = [],
+    pub system_suffix: str = "",
+    pub no_delegation: bool = false,
+    pub board_member: u64 = 0,
+    pub board_tools: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ProcessLaunch {
+    prompt: str,
+    config_path: str,
+    cwd: str,
+    board_fd: i32,
+    approval_budget_ms: u64,
+    child: PrivateChild,
+}
+
+priv fn process(op: str, payload: str, cap: u64 = 4096) -> Result<str,str> needs { mcp.Native } {
+    let out = std.bytes.Bytes.zeroed(cap)
+    let n = mcp.Native.child_runtime(std.bytes.of_str(op), std.bytes.of_str(payload), mut out.slice_mut(0,cap))
+    if n == 0 || n > cap { return .Err("child runtime outcome_unknown; operation not retried") }
+    let text = out.to_str_range(1,n) catch { _ => return .Err("child runtime returned invalid UTF-8; operation not retried") }
+    if out.view_of()[0] == 43u8 { .Ok(move text) } else { .Err(move text) }
+}
+
+pub fn prepare_child(cfg: cmd.CliConfig, request: ChildRequest) -> Result<ChildSelection,str>
+needs { agents.profile.Native, std.sys.Env } {
+    resolve_child(cfg, request)
+}
+
+pub fn launch_child(cfg: cmd.CliConfig, request: ChildRequest, selection: ChildSelection) -> Result<ChildHandle,str>
+needs { mcp.Native } {
+    start_child(request, selection)
+}
+
+priv fn start_child(request: ChildRequest, selection: ChildSelection) -> Result<ChildHandle,str>
+needs { mcp.Native } {
+    // Do not silently start over without the saved history.
+    if request.resume && request.history.is_empty() { return .Err("saved child history is unavailable; do not restart automatically") }
+    if app.ask.input_is_blank(request.prompt) || request.prompt.contains("\0") { return .Err("invalid child prompt") }
+    let route = "${selection.provider}:${selection.model}"
+    let child = PrivateChild {
+        agent: if request.agent.trim().is_empty() { "developer" } else { request.agent.trim().clone() },
+        route: move route, max_turns: selection.max_turns, history: request.history.clone(),
+        approval_mode: if request.approved_yolo || request.approval_mode == "yolo" { "yolo" }
+            else { request.approval_mode.clone() },
+        approval_user: request.approval_user.clone(),
+        depth: request.depth, remaining_depth: request.remaining_depth,
+        inherited_model_rules: request.inherited_model_rules.clone(),
+        system_suffix: request.system_suffix.clone(), no_delegation: request.no_delegation,
+        board_member: request.board_member, board_tools: request.board_tools.clone(),
+    }
+    let prompt = if request.resume {
+        let instructions = request.instructions.trim()
+        if instructions.is_empty() { "Continue the assigned task." } else { instructions.clone() }
+    } else { request.prompt.clone() }
+    let wire = std.json.encode(ProcessLaunch { prompt: move prompt, config_path: request.config_path.clone(),
+        cwd: request.cwd.clone(), board_fd: request.board_fd, approval_budget_ms: request.approval_budget_ms, child: move child })
+    let id = process("start",wire)?
+    .Ok(ChildHandle { id: move id, provider: selection.provider.clone(), model: selection.model.clone(), session: request.child_session.clone() })
+}
+
+@derive(std.Json)
+priv struct ProcessStatus {
+    status: str,
+    started: bool,
+    output: str,
+    error: str,
+    turns: u64,
+    steering_ack: u64 = 0,
+    history: str = "",
+}
+
+priv fn child_status(op: str, handle: ChildHandle) -> Result<Option<ChildResult>,str> needs { mcp.Native } {
+    let wire = process(op,handle.id,4*1024*1024)?
+    if wire.is_empty() { return .Ok(.None) }
+    let s = std.json.decode<ProcessStatus>(wire) catch { _ => return .Err("child status malformed; operation not retried") }
+    .Ok(.Some(ChildResult { status: s.status.clone(), started: s.started, turns: s.turns, output: s.output.clone(),
+        error: s.error.clone(), steering_ack: s.steering_ack, history: s.history.clone(), child_session: handle.session.clone(), provider: handle.provider.clone(), model: handle.model.clone() }))
+}
+
+pub fn poll_child(mut handle: ChildHandle) -> Result<Option<ChildResult>,str> needs { mcp.Native } {
+    child_status("poll",handle)
+}
+
+priv fn observe_child(handle: ChildHandle) -> Result<Option<ChildResult>,str> needs { mcp.Native } {
+    child_status("observe",handle)
+}
+
+pub fn collect_child(mut handle: ChildHandle) -> Result<Option<ChildResult>,str> needs { mcp.Native } {
+    child_status("collect",handle)
+}
+
+pub fn steer_child(handle: ChildHandle, prompt: str) -> Result<str,str> needs { mcp.Native } {
+    let text = std.json.encode(prompt)
+    process("steer", "{\"id\":${std.json.encode(handle.id)},\"prompt\":$text}")
+}
+
+pub fn cancel_child(mut handle: ChildHandle) needs { mcp.Native } {
+    let _ = process("cancel",handle.id)
+}
+
+pub fn close_children() needs { mcp.Native } {
+    let _ = process("close","")
+}
+
+pub fn private_child() -> Result<Option<PrivateChild>,str> needs { mcp.Native } {
+    let wire = process("manifest","",2*1024*1024)?
+    if wire.is_empty() { return .Ok(.None) }
+    let child = std.json.decode<PrivateChild>(wire) catch { _ => return .Err("invalid private child manifest") }
+    .Ok(.Some(move child))
+}
+
+pub fn private_ready() -> Result<str,str> needs { mcp.Native } { process("ready","") }
+
+/// Native child slots are shared by direct launches and all swarm invocations.
+pub fn active_children() -> Result<u64,str> needs { mcp.Native } {
+    let text = process("active", "")?
+    let count = std.num.parse_u64(text) catch { _ => return .Err("invalid child slot count") }
+    .Ok(count)
+}
+
+pub fn working_directory() -> Result<str,str> needs { mcp.Native } { process("cwd", "", 65536) }

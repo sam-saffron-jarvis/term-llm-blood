@@ -82,7 +82,7 @@ class SwarmHelpTests(unittest.TestCase):
 
     def test_help_ignores_unusable_temp_config_in_all_forms(self):
         with SwarmFixture(BINARY, _unexpected_reply) as fx:
-            with tempfile.TemporaryDirectory(prefix='n06-help-') as temp:
+            with tempfile.TemporaryDirectory(prefix='help-') as temp:
                 temp = Path(temp)
                 broken = temp / 'broken.yaml'
                 broken.write_text(

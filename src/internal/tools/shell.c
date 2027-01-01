@@ -1,5 +1,8 @@
 #define _GNU_SOURCE
 #include "internal/tools/local_tools.h"
+#include "internal/codemode/code.h"
+
+#include <pthread.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +43,7 @@ static bool shell_metadata(const char *key, json_t *value) {
             if (!json_is_object(entry) || json_object_size(entry) != 2 ||
                 !shell_string(json_object_get(entry, "path"), 1, 4096) ||
                 !shell_string(json_object_get(entry, "kind"), 1, 11)) return false;
-            const char *kind = lt_str(entry, "kind");
+            const char *kind = tool_str(entry, "kind");
             if (strcmp(kind, "transform") && strcmp(kind, "generate") &&
                 strcmp(kind, "materialize")) return false;
         }
@@ -48,7 +51,112 @@ static bool shell_metadata(const char *key, json_t *value) {
     return true;
 }
 
-LT_TOOL(shell) {
+static char *shell_format(const ToolShellCapture *capture, const char **err) {
+    char *out = capture->out, *errors = capture->errors, *result = NULL;
+    size_t nout = strlen(out), nerr = strlen(errors);
+    const char *interrupted = capture->timed_out ? "[Command timed out]\n\n" :
+                              capture->canceled ? "[Command canceled]\n\n" : "";
+    char status[48] = "";
+    if (!*interrupted) snprintf(status, sizeof status, "\nexit_code: %d", capture->status);
+    const char *truncated = capture->truncated[0] || capture->truncated[1] ?
+                            "\n\n[Output truncated due to size limit]" : "";
+    if (asprintf(&result, "%s%s%s%s%s%s%s%s%s%s", interrupted,
+                 nout ? "stdout:\n" : "", out, nout && out[nout - 1] != '\n' ? "\n" : "",
+                 nout && nerr ? "\n" : "", nerr ? "stderr:\n" : "", errors,
+                 nerr && errors[nerr - 1] != '\n' ? "\n" : "", status, truncated) < 0) {
+        result = NULL;
+        *err = "could not format shell output";
+    }
+    free(out);
+    free(errors);
+    return result;
+
+}
+
+// Only the validated command, cwd and environment cross into this worker.
+// All registry lookups, path checks, Guardian and human prompts have already
+// run on the foreground thread. No UI or approval state is shared.
+struct cm_shell_job {
+    pthread_t thread;
+    _Atomic bool done;
+    _Atomic bool stop;
+    uint64_t deadline;
+    char *command;
+    char *cwd;
+    json_t *env;
+    int seconds;
+    char *wire;
+};
+
+static void *shell_worker(void *opaque) {
+    struct cm_shell_job *job = opaque;
+    cm_local_begin(job->deadline);
+    cm_local_bind_cancel(&job->stop);
+    ToolShellCapture capture;
+    const char *error = NULL;
+    int rc = tool_exec_capture_supervised_shell(job->command,job->cwd,job->env,job->seconds,
+                                               50 * 1024,&capture,&error);
+    char *text = rc ? NULL : shell_format(&capture,&error);
+    bool stopped = cm_local_stop();
+    cm_local_end();
+    job->wire = cm_tool_reply(text ? text : error ? error : "Shell capture failed",!text,stopped);
+    free(text);
+    atomic_store_explicit(&job->done,true,memory_order_release);
+    return NULL;
+}
+
+static void shell_free(struct cm_shell_job *job) {
+    free(job->command);
+    free(job->cwd);
+    json_decref(job->env);
+    free(job->wire);
+    free(job);
+}
+
+bool cm_shell_ready(const struct cm_shell_job *job) {
+    return atomic_load_explicit(&job->done,memory_order_acquire);
+}
+
+const char *cm_shell_reply(const struct cm_shell_job *job) {
+    return cm_shell_ready(job) && job->wire ? job->wire : "{\"error\":\"outcome_unknown\"}";
+}
+
+void cm_shell_cancel(struct cm_shell_job *job) {
+    if (job) atomic_store_explicit(&job->stop,true,memory_order_release);
+}
+
+void cm_shell_close(struct cm_shell_job *job) {
+    if (!job) return;
+    pthread_join(job->thread,NULL);
+    shell_free(job);
+}
+
+static char *shell_start(struct cm_shell_job **slot, const char *command,
+                         char *cwd, json_t *env, int seconds, const char **err) {
+    struct cm_shell_job *job = calloc(1,sizeof *job);
+    char *accepted = strdup("");
+    if (!job) { free(cwd); goto fail; }
+    job->cwd = cwd;
+    job->command = strdup(command);
+    job->env = json_deep_copy(env);
+    job->seconds = seconds;
+    job->deadline = cm_local_deadline_ms();
+    atomic_init(&job->done,false);
+    atomic_init(&job->stop,false);
+    if (*slot || !accepted || !job->command || (env && !job->env) || cm_local_stop() ||
+        pthread_create(&job->thread,NULL,shell_worker,job) != 0) {
+        shell_free(job);
+        goto fail;
+    }
+    *slot = job;
+    return accepted;
+fail:
+    free(accepted);
+    *err = "Cannot start Code Mode shell capture";
+    return NULL;
+}
+
+TOOL_HANDLER(shell) {
     if (!json_is_object(args) || !shell_string(json_object_get(args, "command"), 1, 64 * 1024)) {
         *err = "shell requires a nonempty command of at most 64 KiB";
         return NULL;
@@ -75,6 +183,7 @@ LT_TOOL(shell) {
             }
             dir = json_string_value(value);
         } else if (!strcmp(key, "env")) {
+            if (json_is_null(value)) continue; // Go's nil map has no overrides.
             if (!shell_env(value)) {
                 *err = "invalid shell env";
                 return NULL;
@@ -87,8 +196,8 @@ LT_TOOL(shell) {
     }
 
     char *cwd = NULL;
-    if (dir && *dir) {
-        cwd = lt_path(dir, false, false, err);
+    if ((dir && *dir) || tool_workspace_chat_bound()) {
+        cwd = tool_shell_directory(dir && *dir ? dir : ".", err);
         if (!cwd) return NULL;
         struct stat st;
         if (stat(cwd, &st) || !S_ISDIR(st.st_mode)) {
@@ -99,24 +208,15 @@ LT_TOOL(shell) {
     }
 
     // The host has already confirmed the exact arguments. This is not a sandbox.
-    char *argv[] = {"/bin/sh", "-c", (char *)lt_str(args, "command"), NULL};
-    char *out = NULL, *errors = NULL, *result = NULL;
-    int status = 0;
-    int rc = lt_exec(argv, cwd, env, NULL, seconds, 64 * 1024, &out, &errors, &status, err);
+    struct cm_shell_job **slot = cm_bridge_shell_slot();
+    if (slot) return shell_start(slot,tool_str(args,"command"),cwd,env,seconds,err);
+    ToolShellCapture capture;
+    int rc = tool_exec_capture_shell(tool_str(args, "command"), cwd, env, seconds,
+                                     50 * 1024, &capture, err);
     free(cwd);
-    if (!rc) {
-        size_t nout = out ? strlen(out) : 0, nerr = errors ? strlen(errors) : 0;
-        if (asprintf(&result, "%s%s%s%s%s%s%s\nexit_code: %d",
-                nout ? "stdout:\n" : "", nout ? out : "", nout && out[nout - 1] != '\n' ? "\n" : "",
-                nout && nerr ? "\n" : "", nerr ? "stderr:\n" : "", nerr ? errors : "",
-                nerr && errors[nerr - 1] != '\n' ? "\n" : "", status) < 0) {
-            result = NULL;
-            *err = "could not format shell output";
-        }
-    }
-    free(out);
-    free(errors);
-    return result;
+    if (rc) return NULL;
+
+    return shell_format(&capture, err);
 
 invalid:
     *err = "invalid shell arguments";

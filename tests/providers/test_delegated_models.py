@@ -51,7 +51,7 @@ def check(binary):
         do_GET = do_HEAD = do_POST = do_OPTIONS = do_CONNECT = respond
         do_PUT = do_DELETE = do_PATCH = do_TRACE = respond
 
-    with tempfile.TemporaryDirectory(prefix="blood-a33-models-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="blood-models-") as temp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(temp)
         for name in ("bin", "home", "config", "data", "state", "cache", "tmp"):

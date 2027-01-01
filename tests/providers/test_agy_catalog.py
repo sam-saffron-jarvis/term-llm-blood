@@ -118,6 +118,6 @@ sessions:
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="blood-a35-catalog-") as temp:
+    with tempfile.TemporaryDirectory(prefix="blood-catalog-") as temp:
         check(Path(sys.argv[1]).resolve(strict=True), Path(temp))
     print("OK: offline agy-bin catalogs and exact developer PTY preset, no agy or proxy traffic")

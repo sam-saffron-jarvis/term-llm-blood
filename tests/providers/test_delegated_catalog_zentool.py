@@ -14,13 +14,13 @@ from pathlib import Path
 DISCOVERY = "/_proxy/client/v2/providers"
 MOUNT = "/fixture/zen/"
 CHAT = MOUNT + "chat/completions"
-TOKEN = "synthetic-a34-zentool-token"
-DIRECT_KEY = "synthetic-a34-unexpected-direct-key"
-MODEL = "fixture/a34-zentool"
-PROMPT = "Read only line two of a34-zen-note.txt."
+TOKEN = "synthetic-zentool-token"
+DIRECT_KEY = "synthetic-unexpected-direct-key"
+MODEL = "fixture/zentool"
+PROMPT = "Read only line two of zen-note.txt."
 ANSWER = "The Zen fixture note was read."
-CALL_ID = "call-a34-zen-read"
-ARGS = {"path": "a34-zen-note.txt", "start_line": 2, "end_line": 2}
+CALL_ID = "call-zen-read"
+ARGS = {"path": "zen-note.txt", "start_line": 2, "end_line": 2}
 ARGUMENTS = json.dumps(ARGS, separators=(",", ":"))
 LINE = 'Zen 34: "replay" & café'
 
@@ -29,7 +29,7 @@ def stream(deltas, stop):
     chunks = []
     for delta, finish in [(d, None) for d in deltas] + [({}, stop)]:
         event = {
-            "id": "chatcmpl-a34-zentool", "object": "chat.completion.chunk",
+            "id": "chatcmpl-zentool", "object": "chat.completion.chunk",
             "created": 1767000000, "model": MODEL,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         }
@@ -129,7 +129,7 @@ proxy:
         thread.start()
         try:
             result = subprocess.run([
-                exe, "--config", config, "--no-session", "ask", "--text", "--no-spinner",
+                exe, "--config", config, "--no-session", "ask", "--porcelain", "--no-spinner",
                 "--no-search", "-p", f"zen:{MODEL}", "--tools", "read_file", PROMPT,
             ], cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         finally:
@@ -139,13 +139,15 @@ proxy:
     output = result.stdout + result.stderr
     assert all(secret.encode() not in output for secret in (TOKEN, DIRECT_KEY)), "credential in CLI output"
     assert result.returncode == 0, (result.returncode, result.stderr[:400], requests)
-    assert result.stdout == (ANSWER + "\n").encode(), "wrong final streamed answer"
+    assert result.stdout == (ANSWER + "\n\n").encode(), "wrong final streamed answer"
     get, post = ("GET", DISCOVERY), ("POST", CHAT)
     assert requests in ([get, post, post], [get, post, get, post]), requests
     first, replay = posts
     for body in posts:
         assert body["model"] == MODEL and body["stream"] is True
-        assert [(t["type"], t["function"]["name"]) for t in body["tools"]] == [("function", "read_file")]
+        assert sorted((t["type"], t["function"]["name"]) for t in body["tools"]) == [
+            ("function", "manage_workspace"), ("function", "read_file"),
+        ]
     initial = first["messages"]
     assert [m for m in initial if m["role"] == "user"] == [{"role": "user", "content": PROMPT}]
     assert not any(m["role"] in ("assistant", "tool") for m in initial)
@@ -161,6 +163,6 @@ proxy:
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a34-zentool-") as directory:
+    with tempfile.TemporaryDirectory(prefix="zentool-") as directory:
         check(Path(sys.argv[1]).resolve(strict=True), Path(directory))
     print("OK: delegated Zen replays one read_file call and its exact result without an SDK helper")

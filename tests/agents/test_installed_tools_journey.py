@@ -8,7 +8,7 @@ import secrets
 import sys
 
 from background_fixture import approve_route, calls, has_result, last_user, replay, wire_route
-from installed_tools_fixture import (B4AFixture, DECLARED_ENV, DECLARED_VALUE, DESCRIPTION, INHERITED_ENV,
+from installed_tools_fixture import (InstalledToolsFixture, DECLARED_ENV, DECLARED_VALUE, DESCRIPTION, INHERITED_ENV,
                          MODEL, SCHEMA, SCRIPT, SYSTEM, TOOL, enable_profile, send)
 from teams_fixture import tool_names
 
@@ -76,7 +76,7 @@ def ordinary(binary):
         assert 'denied by user' in paired_output(body, denied).lower()
         return COMPLETE
 
-    with B4AFixture(binary, peer) as fx:
+    with InstalledToolsFixture(binary, peer) as fx:
         content = f'heading\n{file_nonce}\n'.encode()
         (fx.cwd / 'ordinary.txt').write_bytes(content)
         (fx.root / 'ordinary.txt').write_text(write_nonce + '\n', encoding='utf-8')
@@ -127,7 +127,7 @@ def delegation(binary):
         assert receipt['agent_id'] and receipt['run_id'] and receipt['run_generation'] == 1, receipt
         return DELEGATED
 
-    with B4AFixture(binary, peer, delegate=True) as fx:
+    with InstalledToolsFixture(binary, peer, delegate=True) as fx:
         original = (fx.bundle / 'agent.yaml').read_bytes()
         assert b'memory' not in original and b'spawn_script' not in original
         with fx.launch() as tty:

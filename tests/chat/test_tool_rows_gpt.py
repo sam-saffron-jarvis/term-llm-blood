@@ -14,7 +14,7 @@ from test_tools_gpt import CALL_ID, result_items, tool_turn
 ROUTE = "chatgpt:gpt-6.2-sol-medium"
 PROMPT = "Check the synthetic fare calculation."
 ANSWER = "The synthetic fare calculation looks correct."
-RECEIPT_MARKER = "A10-PRIVATE-FARE-RECEIPT-531"
+RECEIPT_MARKER = "PRIVATE-FARE-RECEIPT-531"
 
 
 def check():

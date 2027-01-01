@@ -24,21 +24,21 @@ extern void gpt_start_provider(const char *);
 enum { DELEGATED_DISCOVERY=1, DELEGATED_READY, DELEGATED_CATALOG, DELEGATED_STREAM };
 enum GrokCatalogStage { GROK_CATALOG_IDLE, GROK_CATALOG_FETCH, GROK_CATALOG_RESOLVE, GROK_CATALOG_BOUND };
 enum ScopedHttpStage { SCOPED_HTTP_IDLE, SCOPED_HTTP_DISCOVERY, SCOPED_HTTP_CATALOG, SCOPED_HTTP_READY, SCOPED_HTTP_POST };
-enum OcProtocol { OC_CHAT, OC_RESPONSES, OC_MESSAGES, OC_GEMINI };
-enum OcScopedStage {
-    OC_SCOPED_IDLE, OC_SCOPED_DISCOVERY, OC_SCOPED_MOUNT, OC_SCOPED_AVAILABILITY, OC_SCOPED_PUBLIC_READY,
-    OC_SCOPED_PUBLIC, OC_SCOPED_SELECT, OC_SCOPED_READY, OC_SCOPED_POST
+enum OpenCodeProtocol { OPENCODE_CHAT, OPENCODE_RESPONSES, OPENCODE_MESSAGES, OPENCODE_GEMINI };
+enum OpenCodeScopedStage {
+    OPENCODE_SCOPED_IDLE, OPENCODE_SCOPED_DISCOVERY, OPENCODE_SCOPED_MOUNT, OPENCODE_SCOPED_AVAILABILITY, OPENCODE_SCOPED_PUBLIC_READY,
+    OPENCODE_SCOPED_PUBLIC, OPENCODE_SCOPED_SELECT, OPENCODE_SCOPED_READY, OPENCODE_SCOPED_POST
 };
 static struct ProviderState {
     json_t *root, *entry, *snapshot;
-    const PvSpec *spec;
+    const ProviderSpec *spec;
     char name[256], path[4096];
     int sdk, running, agy_delegated, acy_tools, acy_live, rebind;
     struct {
         char root[2048], mount[514], token[8192], session[64];
         int prepared, delegated, active, listing, phase, adaptive, live, live_confirmed;
-        enum OcProtocol protocol;
-        enum OcScopedStage scoped_stage;
+        enum OpenCodeProtocol protocol;
+        enum OpenCodeScopedStage scoped_stage;
         int scoped_get_complete, scoped_replay;
         uint64_t scoped_limit, scoped_high, scoped_max;
         char public_endpoint[8192];
@@ -119,10 +119,10 @@ static void close_http(void) {
     if (pv.multi) curl_multi_cleanup(pv.multi);
     free_headers(pv.headers);pv.headers=NULL;pv.easy=NULL;pv.multi=NULL;
 }
-int pv_active(void){return pv.running;}
+int provider_active(void){return pv.running;}
 extern void acp_stop(void);
 extern uint64_t acp_step(int);
-static void oc_clear_signatures(void);
+static void opencode_clear_signatures(void);
 static void scoped_http_clear_turn(void) {
     explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
     explicit_bzero(pv.copilot.session,sizeof pv.copilot.session);
@@ -131,18 +131,18 @@ static void scoped_http_clear_turn(void) {
     pv.copilot.responses=0;
     pv.copilot.output_limit=0;
 }
-static void oc_scoped_forget_scope(void) {
-    oc_clear_signatures();
+static void opencode_scoped_forget_scope(void) {
+    opencode_clear_signatures();
     explicit_bzero(pv.oc.token, sizeof pv.oc.token);
     pv.oc.root[0]=pv.oc.mount[0]=pv.oc.session[0]=pv.oc.live_wire[0]=0;
     pv.oc.prepared=pv.oc.delegated=pv.oc.scoped_replay=0;
     pv.oc.scoped_limit=pv.oc.scoped_high=pv.oc.scoped_max=0;
     pv.oc.public_endpoint[0]=0;
 }
-void pv_cancel(void) {
+void provider_cancel(void) {
     if(pv.acy_live){acp_stop();pv.acy_live=0;}
     if((pv.agy_delegated || pv.copilot.stage) && pv.bytes)explicit_bzero(pv.bytes,pv.length);
-    if(pv.running && pv.sdk)pv_sdk_stop();
+    if(pv.running && pv.sdk)provider_sdk_stop();
     json_decref(pv.grok_items);pv.grok_items=NULL;
     if(!pv.grok_replay.phase && !pv.copilot_replay.phase)responses_replay_clear();
     if(pv.copilot.attempted && !pv.copilot_replay.phase)scoped_http_clear_turn();
@@ -151,8 +151,8 @@ void pv_cancel(void) {
     if(pv.oc.active){
         if(pv.oc.scoped_stage){
             if(pv.oc.live_confirmed)pv.oc.scoped_replay=1;
-            else oc_scoped_forget_scope();
-            pv.oc.scoped_stage=OC_SCOPED_IDLE;
+            else opencode_scoped_forget_scope();
+            pv.oc.scoped_stage=OPENCODE_SCOPED_IDLE;
             pv.oc.scoped_get_complete=0;
         }
         if(pv.oc.live){
@@ -164,15 +164,15 @@ void pv_cancel(void) {
     close_http();free(pv.bytes);pv.bytes=NULL;pv.capacity=pv.length=0;
     pv.sdk_bytes=NULL;pv.sdk_length=0;pv.running=0;
 }
-void pv_close(void){pv_cancel();responses_replay_clear();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
+void provider_close(void){provider_cancel();responses_replay_clear();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
 
 // Web owns one immutable launch configuration, not a shared inference
 // session. Drop the previous selection, tokens, signatures and transfer
 // state even on failure. The next turn must pass prepare_selection again.
-uint64_t term_pv_finish_turn(void) {
+uint64_t term_provider_finish_turn(void) {
     json_t *root = pv.root, *snapshot = pv.snapshot;
     pv.root = pv.snapshot = NULL;
-    pv_close();
+    provider_close();
     pv.root = root;
     pv.snapshot = snapshot;
     return 0;
@@ -180,13 +180,13 @@ uint64_t term_pv_finish_turn(void) {
 
 // Public metadata is used for pure model resolution in Blood. Hold the same
 // snapshot for native requests rather than re-reading YAML per tool round.
-uint64_t term_pv_index(const uint8_t *data,size_t len,uint8_t *out,size_t cap) {
-    pv_close();pv.root=pv_yaml(data,len);
+uint64_t term_provider_index(const uint8_t *data,size_t len,uint8_t *out,size_t cap) {
+    provider_close();pv.root=provider_yaml(data,len);
     if(!json_is_object(pv.root))return 0;
     pv.snapshot=json_stringn(len?(const char*)data:"",len);if(!pv.snapshot)return 0;
     guardian_snapshot(pv.root);
     json_decref(review_snapshot);review_snapshot=json_incref(pv.snapshot);
-    json_t *index=pv_index(pv.root);if(!index)return 0;
+    json_t *index=provider_index(pv.root);if(!index)return 0;
     // Expand a ChatGPT base rule only for selectors our actual wire encoder
     // translates back to that exact base. Never strip arbitrary suffixes.
     json_t *chatgpt = json_object_get(index, "chatgpt");
@@ -194,7 +194,7 @@ uint64_t term_pv_index(const uint8_t *data,size_t len,uint8_t *out,size_t cap) {
     json_t *models = json_object_get(configured, "models");
     // A chat delegation cannot rely on flattened model metadata: an object
     // may configure aliases or change which efforts a base rule admits.
-    if (chatgpt && json_object_set_new(chatgpt, "s52_literal_catalog",
+    if (chatgpt && json_object_set_new(chatgpt, "literal_catalog",
             json_boolean(!models || (json_is_array(models) && !json_array_size(models))))) {
         json_decref(index);
         return 0;
@@ -216,14 +216,14 @@ uint64_t term_pv_index(const uint8_t *data,size_t len,uint8_t *out,size_t cap) {
     return n<=cap?n:0;
 }
 static const char *prepare_selection(struct ProviderState *next,const uint8_t *path,size_t n,const char *name) {
-    if(pv.running || !next->root || !name || !pv_valid_name(name) || strlen(name)>=sizeof next->name ||
+    if(pv.running || !next->root || !name || !provider_valid_name(name) || strlen(name)>=sizeof next->name ||
         n>=sizeof next->path || (n && memchr(path,0,n)))return "invalid provider selection";
     if(n)memcpy(next->path,path,n);
     next->path[n]=0;strcpy(next->name,name);
-    json_t *entry=pv_entry(next->root,name);
+    json_t *entry=provider_entry(next->root,name);
     const char *type=field(entry,"type");
-    if(!*type)type=entry && !pv_spec(name)?"openai_compatible":name;
-    next->spec=pv_spec(type);next->entry=entry;
+    if(!*type)type=entry && !provider_spec(name)?"openai_compatible":name;
+    next->spec=provider_spec(type);next->entry=entry;
     if(!next->spec || (!entry && !strcmp(name,"openai_compatible")))return "unsupported provider";
     if(!strcmp(name,"agy-bin") && strcmp(type,name))return "agy-bin requires the canonical provider type";
     if(json_is_false(json_object_get(entry,"enabled")))return "provider is disabled";
@@ -238,11 +238,11 @@ static const char *prepare_selection(struct ProviderState *next,const uint8_t *p
         if(!strcmp(name,"agy-bin") && json_object_size(json_object_get(entry,"headers")))
             return "unsupported provider configuration or policy";
     }
-    next->sdk=pv_uses_sdk(next->root,name);
+    next->sdk=provider_uses_sdk(next->root,name);
     if(next->sdk<0)return "unsupported provider configuration or policy";
     if(!strcmp(next->spec->wire,"sdk"))next->sdk=1;
     if(!strcmp(next->spec->name,"agy-bin")){
-        int delegated=pv_agy_delegated(next->root);
+        int delegated=provider_agy_delegated(next->root);
         if(delegated<0)return "unsupported provider configuration or policy";
         next->agy_delegated=delegated?1:0;
     }
@@ -257,7 +257,7 @@ static bool reviewing;
 // Keep the registry SDK-backed: neither a Guardian override nor a live
 // switch may acquire a new direct route. Only an already validated launch
 // or live model listing may bind Zen to the existing Chat Completions wire.
-static PvSpec zen_chat;
+static ProviderSpec zen_chat;
 static int bind_direct_zen(void) {
     if (reviewing || !pv.spec || strcmp(pv.spec->name, "zen")) return 0;
     if (!strcmp(pv.name, "zen") ? !zen_canonical_direct(pv.root, pv.name) :
@@ -278,10 +278,10 @@ static const char *choose(const uint8_t *path,size_t n,const char *name) {
 // route, per-provider state and original config snapshot intact across it.
 static struct ProviderState primary;
 
-static PvSpec ollama_review;
+static ProviderSpec ollama_review;
 void guardian_pop(void) {
     if (!reviewing) return;
-    pv_close();
+    provider_close();
     pv = primary;
     explicit_bzero(&primary,sizeof primary);
     reviewing = false;
@@ -294,7 +294,7 @@ const char *guardian_push(json_t *root,const char *name,const char *model,const 
     pv.root = json_incref(root);
     pv.snapshot = json_incref(review_snapshot);
     const char *failure = choose((const uint8_t *)path,strlen(path),name);
-    if (!failure && (!pv_allowed(pv.entry,model) || strstr(pv.spec->name,"-bin") ||
+    if (!failure && (!provider_allowed(pv.entry,model) || strstr(pv.spec->name,"-bin") ||
         !strcmp(pv.spec->wire,"chatgpt") || (pv.sdk && !pv.snapshot))) failure="unsupported Guardian provider";
     if (!failure && !pv.sdk && !strcmp(pv.spec->wire,"ollama")) {
         // Ollama exposes Chat Completions under /v1, as in the main client.
@@ -305,7 +305,7 @@ const char *guardian_push(json_t *root,const char *name,const char *model,const 
         const char *url=field(pv.entry,"base_url");
         if (*url && !strstr(url,"/v1")) {
             json_t *copy=json_deep_copy(root);
-            json_t *entry=pv_entry(copy,name);
+            json_t *entry=provider_entry(copy,name);
             size_t n=strlen(url);while(n && url[n-1]=='/')n--;
             if(!entry || n>2030 || json_object_set_new(entry,"base_url",json_sprintf("%.*s/v1",(int)n,url))) {
                 json_decref(copy);failure="invalid Guardian route";
@@ -316,17 +316,17 @@ const char *guardian_push(json_t *root,const char *name,const char *model,const 
     return failure;
 }
 
-extern int pv_oc_mode(json_t *,json_t *);
-extern int pv_delegated_mode(json_t *,const char *);
+extern int provider_oc_mode(json_t *,json_t *);
+extern int provider_delegated_mode(json_t *,const char *);
 extern int img_valid_root(const char *);
 extern int acp_guard(json_t *,const char *,int);
 
-static int preflight_direct(const struct ProviderState *next,const PvSpec *spec,const char *model) {
-    char *url=pv_endpoint(spec,next->entry,model,0);
+static int preflight_direct(const struct ProviderState *next,const ProviderSpec *spec,const char *model) {
+    char *url=provider_endpoint(spec,next->entry,model,0);
     if(!url)return 0;
     explicit_bzero(url,strlen(url));free(url);
     struct curl_slist *headers=NULL;
-    int ok=!pv_headers(spec,next->entry,next->name,&headers);
+    int ok=!provider_headers(spec,next->entry,next->name,&headers);
     free_headers(headers);
     return ok;
 }
@@ -342,7 +342,7 @@ static int delegated_config(const struct ProviderState *next) {
 
 static int delegated_can_rebind(const struct ProviderState *next,const char *model) {
     const char *name=next->name;
-    if(pv_delegated_mode(next->root,name)!=1 || strlen(model)>=sizeof next->delegated.model ||
+    if(provider_delegated_mode(next->root,name)!=1 || strlen(model)>=sizeof next->delegated.model ||
        !strcmp(name,"chatgpt") || !strcmp(name,"copilot") || !strcmp(name,"grok") ||
        delegated_scoped_kind(next->root,name))return 0;
     // Match the inference (not catalog) pre-dispatch gates in term_delegated_start.
@@ -357,20 +357,20 @@ static int delegated_can_rebind(const struct ProviderState *next,const char *mod
 }
 
 static const char *validate_rebind(const struct ProviderState *next,const char *model) {
-    const PvSpec *spec=next->spec;
+    const ProviderSpec *spec=next->spec;
     const char *unsupported="provider has no supported native switch route";
     const char *invalid="cannot prepare provider route; check endpoint, credentials and headers";
     if(!strcmp(spec->wire,"chatgpt") || !strcmp(next->name,"chatgpt"))return unsupported;
     if(!next->sdk)return preflight_direct(next,spec,model)?NULL:invalid;
     if(!strcmp(next->name,"opencode-go") && !strcmp(spec->name,"opencode-go")) {
         if(strlen(model)>=sizeof next->oc.selection)return unsupported;
-        int mode=pv_oc_mode(next->root,next->entry);
+        int mode=provider_oc_mode(next->root,next->entry);
         if(mode==1)return delegated_config(next)?NULL:invalid;
         if(mode!=0)return unsupported;
         // The protocol resolver lives in Blood. Validate all supported direct
         // HTTP variants against the same entry without launching an OC session.
         static const char *const wires[]={"chat","responses","anthropic","gemini",NULL};
-        PvSpec wire=*spec;
+        ProviderSpec wire=*spec;
         for(size_t i=0;wires[i];i++){
             wire.wire=wires[i];
             if(!preflight_direct(next,&wire,model))return invalid;
@@ -383,7 +383,7 @@ static const char *validate_rebind(const struct ProviderState *next,const char *
     return delegated_can_rebind(next,model)?NULL:unsupported;
 }
 
-uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_t len,const uint8_t *model,size_t ml,uint64_t mode,uint8_t *out,size_t cap) {
+uint64_t term_provider_open(const uint8_t *path,size_t n,const uint8_t *provider,size_t len,const uint8_t *model,size_t ml,uint64_t mode,uint8_t *out,size_t cap) {
     char name[256],id[512];
     if(!out || cap<3 || mode>1 || !len || len>=sizeof name || memchr(provider,0,len) ||
        !ml || ml>=sizeof id || memchr(model,0,ml))return 0;
@@ -395,20 +395,20 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     json_t *snapshot=pv.snapshot?pv.snapshot:mode?review_snapshot:NULL;
     json_t *restored=NULL;
     if(mode && !pv.root && snapshot)
-        restored=pv_yaml((const uint8_t *)json_string_value(snapshot),json_string_length(snapshot));
+        restored=provider_yaml((const uint8_t *)json_string_value(snapshot),json_string_length(snapshot));
     struct ProviderState next={.root=pv.root?pv.root:restored,.snapshot=snapshot};
     const char *error=prepare_selection(&next,path,n,name);
-    if(!error && (!pv_valid_model(id) || !pv_allowed(next.entry,id)))error="model not permitted by provider policy";
+    if(!error && (!provider_valid_model(id) || !provider_allowed(next.entry,id)))error="model not permitted by provider policy";
     if(!error && mode)error=validate_rebind(&next,id);
-    const int foreground = !error && !mode && !reviewing && !lt_child_mode() &&
+    const int foreground = !error && !mode && !reviewing && !tool_child_mode() &&
         !sw_proc_workspace_root() && !background_steer_attached();
     // Preserve the selected block and its SDK fallback. Only mark a named
     // foreground launch; the canonical pinned encoders never see aliases.
-    const int oc_launch = foreground && !strcmp(next.spec->name,"opencode-go");
-    const int scoped_oc = oc_launch && oc_named_scoped_spec(next.root,name)==next.spec;
-    const int named_oc = scoped_oc || (oc_launch && named_direct_spec(next.root,name)==next.spec);
+    const int opencode_launch = foreground && !strcmp(next.spec->name,"opencode-go");
+    const int scoped_oc = opencode_launch && opencode_named_scoped_spec(next.root,name)==next.spec;
+    const int named_oc = scoped_oc || (opencode_launch && named_direct_spec(next.root,name)==next.spec);
     const int named_openai = foreground && next.sdk && !strcmp(next.spec->name,"openai") &&
-        delegated_scoped_kind(next.root,name) && pv_delegated_mode(next.root,name)==1;
+        delegated_scoped_kind(next.root,name) && provider_delegated_mode(next.root,name)==1;
     const int named_zen = foreground && next.sdk && ml<sizeof pv.copilot.launch &&
         strcmp(id,"fast") && zen_named_scoped(next.root,name);
     if((named_oc || named_openai || named_zen) && (pv.oc.active || pv.delegated.phase || pv.acy_live))error="provider route is busy";
@@ -417,7 +417,7 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
         // independent image/Guardian bindings survive the commit.
         json_incref(next.root);json_incref(next.snapshot);
         if(pv.bytes)explicit_bzero(pv.bytes,pv.length);
-        pv_close();
+        provider_close();
         pv.root=next.root;pv.snapshot=next.snapshot;pv.rebind=1;
     }
     if(!error){
@@ -425,9 +425,9 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
         if(named_oc){
             // A new alias launch must not inherit another key's transport,
             // catalog resolution, credentials or opaque tool history.
-            oc_clear_signatures();
+            opencode_clear_signatures();
             explicit_bzero(&pv.oc,sizeof pv.oc);
-        }else if(pv.oc.scoped_replay)oc_scoped_forget_scope();
+        }else if(pv.oc.scoped_replay)opencode_scoped_forget_scope();
         const char *scoped_kind=delegated_scoped_kind(pv.root,name);
         pv.grok_launch[0]=0;
         if(foreground && scoped_kind && !strcmp(scoped_kind,"grok") &&
@@ -449,8 +449,8 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     // Web normalizes Zen aliases only for this direct wire.
     return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":scoped_oc?"S":named_oc?"O":named_openai?"R":named_zen?"Y":"ok"));
 }
-#define OC_LIVE_CATALOG_LIMIT (4u * 1024u * 1024u)
-enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
+#define OPENCODE_LIVE_CATALOG_LIMIT (4u * 1024u * 1024u)
+enum { OPENCODE_DISCOVERY_PHASE = 1, OPENCODE_CATALOG_PHASE, OPENCODE_STREAM_PHASE };
 static int bedrock_messages_active(void) {
     return pv.copilot.stage==SCOPED_HTTP_POST && *pv.copilot.invoke;
 }
@@ -459,10 +459,10 @@ static int bedrock_messages_success(long status) {
 }
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
     size_t limit = (pv.oc.live || (pv.oc.active && pv.oc.listing && strcmp(pv.name,"opencode-go"))) &&
-        pv.oc.phase == OC_CATALOG_PHASE ? OC_LIVE_CATALOG_LIMIT : GPT_LIMIT;
-    if (pv.oc.scoped_stage == OC_SCOPED_DISCOVERY || pv.copilot.stage == SCOPED_HTTP_DISCOVERY) limit = 1024u * 1024u;
+        pv.oc.phase == OPENCODE_CATALOG_PHASE ? OPENCODE_LIVE_CATALOG_LIMIT : GPT_LIMIT;
+    if (pv.oc.scoped_stage == OPENCODE_SCOPED_DISCOVERY || pv.copilot.stage == SCOPED_HTTP_DISCOVERY) limit = 1024u * 1024u;
     if (pv.delegated.grok_stage == GROK_CATALOG_FETCH) limit = 1024u * 1024u;
-    if (pv.oc.scoped_stage == OC_SCOPED_PUBLIC) limit = GPT_LIMIT;
+    if (pv.oc.scoped_stage == OPENCODE_SCOPED_PUBLIC) limit = GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
     (void)ctx;
     // Select the decoder once, before any body bytes have been consumed.
@@ -489,9 +489,9 @@ static int http_start_impl(const char *url,const char *body,uint64_t ms,int publ
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
     const char *accept = !body || bedrock_messages_active() ? "Accept: application/json" :
         pv.copilot.stage == SCOPED_HTTP_POST || (delegated_provider_active() && delegated_codec_is("grok")) ||
-        (pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI)) ?
+        (pv.oc.live && (pv.oc.protocol == OPENCODE_RESPONSES || pv.oc.protocol == OPENCODE_GEMINI)) ?
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
-    if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
+    if((!public_metadata && !pv.oc.active && !pv.delegated.phase && provider_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
         add_header(accept) || (bedrock_messages_active() && add_header("Anthropic-Version: 2023-06-01")) ||
         (body && !(pv.copilot.stage == SCOPED_HTTP_POST && delegated_codec_is("copilot")) &&
          add_header("Content-Type: application/json")))return -1;
@@ -530,43 +530,44 @@ static int sdk_start(json_t *body,const char *model,int listing,uint64_t ms){
     }
     char *wire=packet?json_dumps(packet,JSON_COMPACT):NULL;json_decref(packet);
     if(!wire)return -1;
-    int rc=pv_sdk_begin(wire,ms);explicit_bzero(wire,strlen(wire));free(wire);return rc;
+    int rc=provider_sdk_begin(wire,ms);explicit_bzero(wire,strlen(wire));free(wire);return rc;
 }
 static const char *begin(json_t *body,uint64_t ms){
     const char *model=field(body,"model");
-    if(!pv.spec || pv.running || !json_is_object(body) || !pv_valid_model(model))return "invalid provider request";
+    if(!pv.spec || pv.running || !json_is_object(body) || !provider_valid_model(model))return "invalid provider request";
     if(strstr(pv.spec->name,"-bin") && (strcmp(pv.spec->name,"agy-bin") || strcmp(pv.name,"agy-bin")) &&
         json_array_size(json_object_get(body,"tools")))
         return "CLI companions require --tools none; no approval bridge is available";
-    if(!pv_allowed(pv.entry,model))return "model not permitted by allowed_models";
+    if(!provider_allowed(pv.entry,model))return "model not permitted by allowed_models";
     if(pv.rebind && pv.sdk)return "provider has no supported native inference route for this request";
     const char *wire=pv.sdk || (pv.rebind && !strcmp(pv.spec->wire,"ollama"))?"chat":pv.spec->wire;
     gpt_start_provider(wire);pv.running=1;
     if(pv.sdk){if(sdk_start(body,model,0,ms))return "could not launch the provider SDK adapter";return NULL;}
-    char *url=pv_endpoint(pv.spec,pv.entry,model,0);
+    char *url=provider_endpoint(pv.spec,pv.entry,model,0);
     if(!url)return "invalid or missing provider endpoint";
     json_t *data=NULL;
     if(pv.spec==&zen_chat)data=delegated_body(pv.spec,pv.entry,body,"");
-    else if(!strcmp(wire,"chat"))data=pv_chat_request(body,pv.entry,pv.spec->name);
-    else if(!strcmp(wire,"anthropic"))data=pv_anthropic_request(body,pv.entry);
-    else if(!strcmp(wire,"gemini"))data=pv_gemini_request(body,pv.entry);
-    else if(!strcmp(wire,"responses"))data=pv_responses_request(body,pv.entry);
+    else if(!strcmp(wire,"chat") && (!reviewing || guardian_compat_body(body)==0))
+        data=provider_chat_request(body,pv.entry,pv.spec->name);
+    else if(!strcmp(wire,"anthropic"))data=provider_anthropic_request(body,pv.entry);
+    else if(!strcmp(wire,"gemini"))data=provider_gemini_request(body,pv.entry);
+    else if(!strcmp(wire,"responses"))data=provider_responses_request(body,pv.entry);
     char *encoded=data?json_dumps(data,JSON_COMPACT):NULL;json_decref(data);
     int rc=encoded?http_start(url,encoded,ms):-1;free(url);free(encoded);
     if(rc)return "could not prepare provider request; check credentials, headers and request capabilities";
     return NULL;
 }
-uint64_t term_pv_begin(const uint8_t *body,size_t len,uint64_t ms,uint8_t *out,size_t cap){
+uint64_t term_provider_begin(const uint8_t *body,size_t len,uint64_t ms,uint8_t *out,size_t cap){
     if(!len || len>GPT_LIMIT)return 0;
     json_t *input=json_loadb((const char*)body,len,JSON_REJECT_DUPLICATES,NULL);
     const char *error=begin(input,ms);json_decref(input);
-    if(error)pv_cancel();
+    if(error)provider_cancel();
     return reply(out,cap,!error,error?error:"ok");
 }
-uint64_t pv_step(uint64_t keyboard){
+uint64_t provider_step(uint64_t keyboard){
     if(!pv.running)return 0;
     if(pv.acy_live)return acp_step((int)keyboard);
-    if(pv.sdk)return pv_sdk_step((int)keyboard,&pv.sdk_bytes,&pv.sdk_length);
+    if(pv.sdk)return provider_sdk_step((int)keyboard,&pv.sdk_bytes,&pv.sdk_length);
     int active=0,count=0;if(!pv.multi || curl_multi_perform(pv.multi,&active)!=CURLM_OK)return 0;
     if(active){struct curl_waitfd in={STDIN_FILENO,CURL_WAIT_POLLIN,0};
         if(curl_multi_poll(pv.multi,keyboard?&in:NULL,keyboard?1:0,50,&count)!=CURLM_OK)return 0;
@@ -575,8 +576,8 @@ uint64_t pv_step(uint64_t keyboard){
     if(!msg || msg->msg!=CURLMSG_DONE)return 0;
     if(msg->data.result==CURLE_OPERATION_TIMEDOUT)return 1;
     if(msg->data.result!=CURLE_OK || curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK || status<100)return 0;
-    if(status==200 && (pv.oc.scoped_stage==OC_SCOPED_DISCOVERY ||
-       pv.oc.scoped_stage==OC_SCOPED_AVAILABILITY || pv.oc.scoped_stage==OC_SCOPED_PUBLIC))
+    if(status==200 && (pv.oc.scoped_stage==OPENCODE_SCOPED_DISCOVERY ||
+       pv.oc.scoped_stage==OPENCODE_SCOPED_AVAILABILITY || pv.oc.scoped_stage==OPENCODE_SCOPED_PUBLIC))
         pv.oc.scoped_get_complete=1;
     if(status==200 && (pv.copilot.stage==SCOPED_HTTP_DISCOVERY || pv.copilot.stage==SCOPED_HTTP_CATALOG))
         pv.copilot.get_complete=1;
@@ -584,7 +585,7 @@ uint64_t pv_step(uint64_t keyboard){
         pv.delegated.grok_get_complete=1;
     return bedrock_messages_success(status) ? 200 : (uint64_t)status;
 }
-uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
+uint64_t provider_read(uint64_t status,uint8_t *out,size_t cap){
     if(status==0 && pv.sdk && !strcmp(pv.name,"agy-bin"))
         return reply(out,cap,0,pv.agy_delegated ?
             "agy-bin proxy request failed; check the agy installation and delegated account; no local fallback, not retried" :
@@ -606,7 +607,7 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
         pv.grok_replay=pv.delegated;
     if(pv.copilot.stage==SCOPED_HTTP_POST && delegated_provider_active() && status==200 && cap && result<=cap && tool_batch_complete())
         pv.copilot_replay=pv.delegated;
-    if(pv.oc.live && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
+    if(pv.oc.live && pv.oc.phase==OPENCODE_STREAM_PHASE && status==200 && cap && result<=cap)
         pv.oc.live_confirmed=1;
     return result;
 }
@@ -616,10 +617,10 @@ static uint64_t fetch_models(void){
     pv.running=1;
     if(pv.sdk){if(sdk_start(NULL,"",1,30000))return 0;}
     else {
-        char *url=pv_endpoint(pv.spec,pv.entry,"",1);
+        char *url=provider_endpoint(pv.spec,pv.entry,"",1);
         int rc=http_start(url,NULL,20000);free(url);if(rc)return 0;
     }
-    uint64_t status;do {status=pv_step(0);}while(status==3);
+    uint64_t status;do {status=provider_step(0);}while(status==3);
     return status;
 }
 static json_t *discover(json_t *info,int stale){
@@ -634,39 +635,39 @@ static json_t *discover(json_t *info,int stale){
     if(fetch_models()!=200)return NULL;
     const char *p=pv.sdk?pv.sdk_bytes:pv.bytes;
     json_t *doc=json_loadb(p?p:"",pv.sdk?pv.sdk_length:pv.length,JSON_REJECT_DUPLICATES,NULL);
-    json_t *ids=pv_models_decode(pv.spec->name,doc);json_decref(doc);return ids;
+    json_t *ids=provider_models_decode(pv.spec->name,doc);json_decref(doc);return ids;
 }
-static int oc_direct_list(void);
+static int opencode_direct_list(void);
 
-uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t rlen,uint8_t *out,size_t cap){
+uint64_t term_provider_list(const uint8_t *path,size_t n,const uint8_t *request,size_t rlen,uint8_t *out,size_t cap){
     json_t *args=json_loadb((const char*)request,rlen,JSON_REJECT_DUPLICATES,NULL);
-    json_t *index=pv.root?pv_index(pv.root):NULL;
+    json_t *index=pv.root?provider_index(pv.root):NULL;
     const char *name=field(args,"name"),*error="invalid or unsupported provider configuration";
     char *text=NULL;
     size_t result=0;
     if(!index || !args)goto done;
     int as_json=json_is_true(json_object_get(args,"json"));
-    if(*name && (!pv_valid_name(name)||!json_object_get(index,name))){error="unknown provider";goto done;}
+    if(*name && (!provider_valid_name(name)||!json_object_get(index,name))){error="unknown provider";goto done;}
     if(!strcmp(field(args,"command"),"providers")){
-        text=pv_catalog(index,name,json_is_true(json_object_get(args,"builtin")),json_is_true(json_object_get(args,"configured")),as_json);
+        text=provider_catalog(index,name,json_is_true(json_object_get(args,"builtin")),json_is_true(json_object_get(args,"configured")),as_json);
     }else if(!strcmp(field(args,"command"),"models")){
         int stale=json_is_true(json_object_get(args,"stale")) || strstr(field(json_object_get(index,name),"type"),"-bin");
         if(stale){
-            pv.entry=pv_entry(pv.root,name);
-            pv.spec=pv_spec(field(json_object_get(index,name),"type"));
+            pv.entry=provider_entry(pv.root,name);
+            pv.spec=provider_spec(field(json_object_get(index,name),"type"));
             if(!pv.spec)goto done;
         }else {error=choose(path,n,name);if(error)goto done;}
         error="model discovery failed; check provider configuration or use --stale";
         json_t *info=json_object_get(index,name);
         if(!json_is_true(json_object_get(info,"enabled")))goto done;
-        const PvSpec *named = !stale ? named_direct_spec(pv.root, name) : NULL;
+        const ProviderSpec *named = !stale ? named_direct_spec(pv.root, name) : NULL;
         const int named_oc = named && !strcmp(named->name,"opencode-go");
         if(named_oc || (!stale && bind_direct_zen())){
             // Only bounded successful raw catalogs cross into Blood. Never
             // retry a transport or catalog error through the SDK.
             uint64_t status=0;
             if(!named_oc)status=fetch_models();
-            else if(oc_direct_list()){do {status=pv_step(0);}while(status==3);}
+            else if(opencode_direct_list()){do {status=provider_step(0);}while(status==3);}
             if(status==200 && pv.length && pv.length<cap){
                 out[0]=named_oc?'O':'Z';
                 memcpy(out+1,pv.bytes,pv.length);
@@ -676,17 +677,17 @@ uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t
                 snprintf(msg,sizeof msg,"model discovery failed (HTTP %u); not retried",(unsigned)status);
                 result=reply(out,cap,0,msg);
             }
-            pv_cancel();
+            provider_cancel();
             goto done;
         }
-        if(named){pv_cancel();goto done;}
+        if(named){provider_cancel();goto done;}
         json_t *ids=discover(info,stale);
         if(ids){
             json_t *filtered=json_array(),*id;size_t i;
-            json_array_foreach(ids,i,id)if(json_is_string(id)&&pv_allowed(pv.entry,json_string_value(id)))json_array_append(filtered,id);
-            text=pv_model_output(name,filtered,as_json);json_decref(filtered);json_decref(ids);
+            json_array_foreach(ids,i,id)if(json_is_string(id)&&provider_allowed(pv.entry,json_string_value(id)))json_array_append(filtered,id);
+            text=provider_model_output(name,filtered,as_json);json_decref(filtered);json_decref(ids);
         }
-        pv_cancel();
+        provider_cancel();
     }
 done:;
     if(!result)result=reply(out,cap,text!=NULL,text?text:error);
@@ -696,16 +697,16 @@ done:;
 // Private transport for Blood's OpenCode adapter. Same curl multi, deadlines,
 // SSE queue and cancellation as other native transports. Only Blood interprets
 // the discovery document, chooses models and constructs provider JSON.
-extern int pv_oc_mode(json_t *, json_t *);
+extern int provider_oc_mode(json_t *, json_t *);
 extern int cfg_provider_token(const char *, const char *, char *, size_t);
 extern int delegated_tag_token(char *, size_t, const char *);
 extern int img_valid_root(const char *);
-static uint64_t oc_ms(void) {
+static uint64_t opencode_ms(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
     return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
-static int oc_prepare_transport(int delegated, int scoped) {
+static int opencode_prepare_transport(int delegated, int scoped) {
     if (pv.oc.prepared) return 1;
     pv.oc.delegated = delegated;
     if (delegated) {
@@ -731,20 +732,20 @@ static int oc_prepare_transport(int delegated, int scoped) {
     pv.oc.prepared = 1;
     return 1;
 }
-static int oc_prepare(int mode) { return oc_prepare_transport(mode == 1, 0); }
+static int opencode_prepare(int mode) { return opencode_prepare_transport(mode == 1, 0); }
 // Opaque provider metadata belongs only to the active local tool chain. It
 // never becomes assistant text, a tool argument, a session field or a trace.
-static void oc_clear_signatures(void) {
+static void opencode_clear_signatures(void) {
     json_decref(pv.oc.signatures);
     pv.oc.signatures = NULL;
     pv.oc.signature_bytes = pv.oc.call_serial = 0;
 }
-static int oc_is_google(void) { return pv.oc.active && pv.oc.protocol == OC_GEMINI; }
-size_t pv_oc_call_index(size_t fallback) {
-    return oc_is_google() ? pv.oc.call_serial++ : fallback;
+static int opencode_is_google(void) { return pv.oc.active && pv.oc.protocol == OPENCODE_GEMINI; }
+size_t provider_oc_call_index(size_t fallback) {
+    return opencode_is_google() ? pv.oc.call_serial++ : fallback;
 }
-int pv_oc_signature(const char *id, json_t *fn, json_t *signature) {
-    if (!oc_is_google() || !json_string_length(signature)) return 0;
+int provider_oc_signature(const char *id, json_t *fn, json_t *signature) {
+    if (!opencode_is_google() || !json_string_length(signature)) return 0;
     size_t size = json_string_length(signature) + json_string_length(json_object_get(fn,"arguments"));
     if (size > GPT_LIMIT - pv.oc.signature_bytes) return -1;
     if (!pv.oc.signatures) pv.oc.signatures = json_object();
@@ -754,7 +755,7 @@ int pv_oc_signature(const char *id, json_t *fn, json_t *signature) {
     pv.oc.signature_bytes += size;
     return 0;
 }
-static int oc_bind_signatures(char **wire) {
+static int opencode_bind_signatures(char **wire) {
     json_t *root = json_loads(*wire, JSON_REJECT_DUPLICATES, NULL);
     if (!root) return -1;
     json_t *turns = json_object_get(root,"contents"), *turn, *part;
@@ -780,7 +781,7 @@ static int oc_bind_signatures(char **wire) {
             attached++;
         }
     }
-    if (!continuation) oc_clear_signatures();
+    if (!continuation) opencode_clear_signatures();
     if (attached) {
         if (attached != 2*json_object_size(pv.oc.signatures)) goto done;
         char *updated = json_dumps(root,JSON_COMPACT);
@@ -793,25 +794,25 @@ done:
     return rc;
 }
 
-static int oc_transfer(int discovery, const char *body) {
-    uint64_t now = oc_ms();
+static int opencode_transfer(int discovery, const char *body) {
+    uint64_t now = opencode_ms();
     if (!now || now >= pv.oc.deadline) return 0;
     uint64_t ms = pv.oc.deadline - now;
-    const int oc_scoped = pv.oc.scoped_stage != OC_SCOPED_IDLE;
+    const int opencode_scoped = pv.oc.scoped_stage != OPENCODE_SCOPED_IDLE;
     char url[3500], session[96], *direct = NULL;
-    const int gemini = body && pv.oc.protocol == OC_GEMINI;
-    const int messages = body && pv.oc.protocol == OC_MESSAGES;
-    const int responses = body && pv.oc.protocol == OC_RESPONSES;
+    const int gemini = body && pv.oc.protocol == OPENCODE_GEMINI;
+    const int messages = body && pv.oc.protocol == OPENCODE_MESSAGES;
+    const int responses = body && pv.oc.protocol == OPENCODE_RESPONSES;
     const char *wire = gemini ? "gemini" : messages ? "anthropic" : responses ? "responses" : "chat";
     if (pv.oc.delegated) {
         const char *path = discovery ? "/_proxy/client/v2/providers" : !body ? "/models" :
                            messages ? "/messages/v1/messages" : responses ? "/responses" : "/chat/completions";
         char google_path[830];
         if (gemini) {
-            char *escaped = oc_scoped ? pv_oc_escape_model(pv.oc.path_model) : NULL;
-            if (oc_scoped && !escaped) return 0;
+            char *escaped = opencode_scoped ? provider_oc_escape_model(pv.oc.path_model) : NULL;
+            if (opencode_scoped && !escaped) return 0;
             int size = snprintf(google_path, sizeof google_path, "/gemini/models/%s:streamGenerateContent?alt=sse",
-                                oc_scoped ? escaped : pv.oc.path_model);
+                                opencode_scoped ? escaped : pv.oc.path_model);
             curl_free(escaped);
             if (size < 0 || (size_t)size >= sizeof google_path) return 0;
             path = google_path;
@@ -827,15 +828,15 @@ static int oc_transfer(int discovery, const char *body) {
         }
         explicit_bzero(auth, sizeof auth);
         if (rc) return 0;
-        if (oc_scoped && discovery) {
+        if (opencode_scoped && discovery) {
             if (add_header("X-Term-LLM-Proxy-Capabilities: classification, classification-default, "
                            "classification-names, embedding-names, embedding-default, stall-guard, mcp")) return 0;
-        } else if (add_header(oc_scoped ? "X-Term-LLM-Proxy-App: term-llm" : "X-Term-LLM-Proxy-App: term-llm-blood")) return 0;
+        } else if (add_header(opencode_scoped ? "X-Term-LLM-Proxy-App: term-llm" : "X-Term-LLM-Proxy-App: term-llm-blood")) return 0;
     } else {
-        PvSpec chat = *pv.spec;
+        ProviderSpec chat = *pv.spec;
         chat.wire = wire;
-        if (discovery || pv_headers(&chat, pv.entry, pv.name, &pv.headers)) return 0;
-        direct = pv_endpoint(&chat, pv.entry, pv.oc.path_model,
+        if (discovery || provider_headers(&chat, pv.entry, pv.name, &pv.headers)) return 0;
+        direct = provider_endpoint(&chat, pv.entry, pv.oc.path_model,
                              pv.oc.listing || (pv.oc.live && !body));
         if (!direct) return 0;
     }
@@ -857,30 +858,30 @@ static int oc_transfer(int discovery, const char *body) {
     free(direct);
     if (failed) return 0;
     pv.running = 1;
-    pv.oc.phase = discovery ? OC_DISCOVERY_PHASE : body ? OC_STREAM_PHASE : OC_CATALOG_PHASE;
+    pv.oc.phase = discovery ? OPENCODE_DISCOVERY_PHASE : body ? OPENCODE_STREAM_PHASE : OPENCODE_CATALOG_PHASE;
     if (body) gpt_start_provider(responses ? "opencode-responses" : messages ? "opencode-messages" : wire);
     return 1;
 }
 #include "internal/llm/providers/responsesproviders/opencodego/direct_transport.inc"
 
 // 1 ready; 2 poll discovery first; 3 different provider type or SDK-only config.
-uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, size_t len,
+uint64_t term_opencode_start(const uint8_t *path, size_t n, const uint8_t *selected, size_t len,
                        uint64_t ms, uint64_t protocol, const uint8_t *model, size_t ml) {
-    if (protocol > OC_GEMINI || (protocol && !len)) return 0;
+    if (protocol > OPENCODE_GEMINI || (protocol && !len)) return 0;
     if (pv.running || pv.oc.active || !ms || ms > 86400000) return 0;
     if (!len && choose(path, n, "opencode-go")) return 0;
     if (!pv.spec || strcmp(pv.name, "opencode-go")) return 0;
     if (strcmp(pv.spec->name, "opencode-go")) return 3;
-    if (pv.oc.scoped_replay) oc_scoped_forget_scope();
+    if (pv.oc.scoped_replay) opencode_scoped_forget_scope();
     pv.oc.live_wire[0] = 0;
     if (len) {
         char id[257];
         if (len >= sizeof id || memchr(selected, 0, len)) return 0;
         memcpy(id, selected, len);
         id[len] = 0;
-        if (!pv_allowed(pv.entry, id)) return 0;
-        if (protocol != OC_GEMINI || strcmp(pv.oc.selection, id)) oc_clear_signatures();
-        if (protocol == OC_GEMINI) {
+        if (!provider_allowed(pv.entry, id)) return 0;
+        if (protocol != OPENCODE_GEMINI || strcmp(pv.oc.selection, id)) opencode_clear_signatures();
+        if (protocol == OPENCODE_GEMINI) {
             if (!ml || ml >= sizeof pv.oc.path_model || ml > len || memcmp(id, model, ml) ||
                 (ml < len && id[ml] != '-')) return 0;
             for (size_t i=0; i<ml; i++) {
@@ -890,34 +891,34 @@ uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, s
             memcpy(pv.oc.path_model,model,ml); pv.oc.path_model[ml]=0;
             strcpy(pv.oc.selection,id);
         }
-        pv.oc.adaptive = protocol == OC_MESSAGES && !strncmp(id, "claude-haiku-5-5", sizeof("claude-haiku-5-5") - 1);
+        pv.oc.adaptive = protocol == OPENCODE_MESSAGES && !strncmp(id, "claude-haiku-5-5", sizeof("claude-haiku-5-5") - 1);
     }
-    int mode = pv_oc_mode(pv.root, pv.entry);
+    int mode = provider_oc_mode(pv.root, pv.entry);
     if (mode == 2) return 3;
-    if (!oc_prepare(mode)) return 0;
-    pv.oc.deadline = oc_ms() + ms;
+    if (!opencode_prepare(mode)) return 0;
+    pv.oc.deadline = opencode_ms() + ms;
     pv.oc.active = 1;
     pv.oc.listing = !len;
-    pv.oc.protocol = (enum OcProtocol)protocol;
+    pv.oc.protocol = (enum OpenCodeProtocol)protocol;
     pv.sdk = 0;
     if (!pv.oc.delegated || *pv.oc.mount) return 1;
-    return oc_transfer(1, NULL) ? 2 : 0;
+    return opencode_transfer(1, NULL) ? 2 : 0;
 }
 // Deliver bounded successful GET responses only. Never return HTTP errors.
-uint64_t term_oc_read(uint8_t *out, size_t cap) {
+uint64_t term_opencode_read(uint8_t *out, size_t cap) {
     long code = 0;
-    enum OcScopedStage next = OC_SCOPED_IDLE;
+    enum OpenCodeScopedStage next = OPENCODE_SCOPED_IDLE;
     if (pv.oc.scoped_stage) {
         if (!pv.oc.scoped_get_complete) return 0;
         switch (pv.oc.scoped_stage) {
-        case OC_SCOPED_DISCOVERY: next = OC_SCOPED_MOUNT; break;
-        case OC_SCOPED_AVAILABILITY: next = OC_SCOPED_PUBLIC_READY; break;
-        case OC_SCOPED_PUBLIC: next = OC_SCOPED_SELECT; break;
+        case OPENCODE_SCOPED_DISCOVERY: next = OPENCODE_SCOPED_MOUNT; break;
+        case OPENCODE_SCOPED_AVAILABILITY: next = OPENCODE_SCOPED_PUBLIC_READY; break;
+        case OPENCODE_SCOPED_PUBLIC: next = OPENCODE_SCOPED_SELECT; break;
         default: return 0;
         }
     }
     if (!pv.oc.active || !pv.running ||
-        (pv.oc.phase != OC_DISCOVERY_PHASE && pv.oc.phase != OC_CATALOG_PHASE) || !pv.easy ||
+        (pv.oc.phase != OPENCODE_DISCOVERY_PHASE && pv.oc.phase != OPENCODE_CATALOG_PHASE) || !pv.easy ||
         curl_easy_getinfo(pv.easy, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK || code != 200 ||
         !pv.length || pv.length > cap)
         return 0;
@@ -937,10 +938,10 @@ uint64_t term_oc_read(uint8_t *out, size_t cap) {
 #include "internal/llm/providers/responsesproviders/opencodego/scoped_list_transport.inc"
 #include "internal/llm/providers/responsesproviders/opencodego/scoped_transport.inc"
 
-uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, size_t len) {
+uint64_t term_opencode_submit(const uint8_t *mount, size_t n, const uint8_t *body, size_t len) {
     if (!pv.oc.active || pv.oc.phase || pv.running || (pv.oc.listing != (len == 0)) || len > GPT_LIMIT)
         return 0;
-    if (pv.oc.scoped_stage && (pv.oc.scoped_stage != OC_SCOPED_READY || n || !len)) return 0;
+    if (pv.oc.scoped_stage && (pv.oc.scoped_stage != OPENCODE_SCOPED_READY || n || !len)) return 0;
     if (n) {
         if (!pv.oc.delegated || *pv.oc.mount || n >= sizeof pv.oc.mount || mount[0] != '/' ||
             memchr(mount, 0, n))
@@ -955,11 +956,11 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
     if (pv.oc.live) {
         // Gemini carries the model in the URL, not in its JSON body. For
         // the other wires the body must agree with the exact bound ID.
-        if (!*pv.oc.path_model || !pv_allowed(pv.entry, pv.oc.path_model)) return 0;
-        if (pv.oc.protocol != OC_GEMINI) {
+        if (!*pv.oc.path_model || !provider_allowed(pv.entry, pv.oc.path_model)) return 0;
+        if (pv.oc.protocol != OPENCODE_GEMINI) {
             json_t *doc = json_loadb((const char *)body, len, JSON_REJECT_DUPLICATES, NULL);
             int same = !strcmp(field(doc, "model"), pv.oc.path_model);
-            if (same && pv.oc.scoped_stage && pv.oc.protocol == OC_MESSAGES) {
+            if (same && pv.oc.scoped_stage && pv.oc.protocol == OPENCODE_MESSAGES) {
                 // Recompute per POST, including replay. This beta belongs to
                 // the Blood Messages body, not the public catalog or mount.
                 json_t *thinking = json_object_get(doc, "thinking");
@@ -976,15 +977,15 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
         wire = strndup((const char *)body, len);
         if (!wire) return 0;
     }
-    if (wire && pv.oc.protocol == OC_GEMINI && oc_bind_signatures(&wire)) {
+    if (wire && pv.oc.protocol == OPENCODE_GEMINI && opencode_bind_signatures(&wire)) {
         free(wire);
         return 0;
     }
-    if (pv.oc.scoped_stage) pv.oc.scoped_stage = OC_SCOPED_POST;
-    int ok = oc_transfer(0, wire);
+    if (pv.oc.scoped_stage) pv.oc.scoped_stage = OPENCODE_SCOPED_POST;
+    int ok = opencode_transfer(0, wire);
     free(wire);
     if (ok && pv.oc.live) strcpy(pv.oc.live_wire, pv.oc.path_model);
-    if (!ok && pv.oc.scoped_stage) pv_cancel();
+    if (!ok && pv.oc.scoped_stage) provider_cancel();
     return ok;
 }
 

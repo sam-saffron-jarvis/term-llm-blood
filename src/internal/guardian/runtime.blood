@@ -1,15 +1,26 @@
 namespace guardian
 
-// A transport is available only after policy, target, model permission and
-// local selection have all been checked. No CLI input can name this route.
+// A reviewer is available only after policy, target, model permission and
+// local selection have all been checked. No CLI input can name its route.
 pub struct State {
+    /// The LLM reviewer: the whole backend, or the classify fallback.
     base: str = "",
     timeout: u64 = 0,
     warning: bool = false,
+    /// Explicit --approval yolo or --yolo: local mutations run unreviewed.
+    yolo: bool = false,
+    classifier: Option<Classifier> = .None,
+}
+
+pub fn reviewing(s: State) -> bool { !s.base.is_empty() || s.classifier.is_some() }
+
+priv fn unavailable(interactive: bool, reason: str) -> Result<State,str> {
+    if interactive { return .Ok(State { warning:true }) }
+    .Err("auto approval unavailable: $reason")
 }
 
 pub fn setup(surface: str, cli: str, names: str, resume: bool, file: str) -> Result<State,str>
-needs { mcp.Native, image.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+needs { classify.transport.Native,mcp.Native, image.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return .Err("cannot watch Guardian signals"),
     }
@@ -18,15 +29,28 @@ needs { mcp.Native, image.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock,
 }
 
 pub fn prepare(surface: str, cli: str, names: str, resume: bool, file: str, watcher: std.sys.SignalWatcher) -> Result<State,str>
-needs { mcp.Native, image.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+needs { classify.transport.Native,mcp.Native, image.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let needed = eligible(names)
     let interactive = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
     let key = std.json.encode(cli)
     let raw = tools.local_native("guard_setup", "{\"surface\":\"$surface\",\"cli\":$key,\"resume\":$resume,\"needed\":$needed,\"interactive\":$interactive}")?
     if raw == "prompt" { return .Ok(State {}) }
     if raw == "warn" { return .Ok(State { warning:true }) }
+    if raw == "yolo" { return .Ok(State { yolo:true }) }
     let parts = raw.split("\n")
-    if parts.len() != 2 { return .Err("invalid Guardian route") }
+    if parts.len() != 3 { return .Err("invalid Guardian route") }
+    let ms = app.ask.flag_parse_int(parts[1]) ?? 0
+    if ms <= 0 || ms > 86400000 { return .Err("invalid Guardian timeout") }
+    let out = State { timeout: ms.to_u64()*1000000 }
+    if !parts[2].is_empty() {
+        match classifier(parts[2],file,watcher) {
+            .Ok(found) => out.classifier = .Some(move found),
+            .Err(message) => {
+                if review_interrupted(message) { return .Err("interrupted") }
+                return unavailable(interactive,message)
+            },
+        }
+    }
     let route = parts[0].clone()
     if route == "discover" {
         let buf = std.bytes.Bytes.zeroed(2 * 1048576 + 128)
@@ -39,104 +63,12 @@ needs { mcp.Native, image.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock,
                 },
             }
         }
-        if !route.starts_with("chatgpt:/") {
-            if interactive { return .Ok(State {warning:true}) }
-            return .Err("auto approval unavailable: check Guardian proxy")
-        }
+        if !route.starts_with("chatgpt:/") { return unavailable(interactive,"check Guardian proxy") }
     }
-    if !llm.factory.stream(route) { return .Err("invalid Guardian route") }
-    let ms = app.ask.flag_parse_int(parts[1]) ?? 0
-    if ms <= 0 || ms > 86400000 { return .Err("invalid Guardian timeout") }
-    .Ok(State {base:move route,timeout:ms.to_u64()*1000000})
-}
-
-priv fn review(watcher: std.sys.SignalWatcher,mut s: app.chat.State,req: str,chat: bool) -> Result<str,str>
-needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
-    let evidence = guardian_history(s)
-    let budget = s.guard.timeout
-    let start = std.sys.Clock.now()
-    if s.timeout > 0 {
-        if start-s.start >= s.timeout { return .Err("timeout") }
-        budget = std.num.min(budget,s.timeout-(start-s.start))
+    if !route.is_empty() {
+        if !llm.factory.stream(route) { return .Err("invalid Guardian route") }
+        out.base = move route
     }
-    // Cleanup in the order transfer -> provider -> pending action. Nothing
-    // survives cancellation, failed setup, truncated streams or denial.
-    defer { let _ = tools.local_native("guard_abort","{}") }
-    let body = tools.local_native("guard_start","{\"call\":$req,\"messages\":$evidence}")?
-    let stream = app.ask.Stream {}
-    {
-        defer { let _ = image.Native.gpt_stop() }
-        let _ = providers.chatgpt.begin(mut stream,s.guard.base,body,budget)?
-        loop {
-            let _ = codemode.chat_signal(watcher)?
-            if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
-            let status = image.Native.step(if chat { 1 } else { 0 })
-            if status == 1 { return .Err("timeout") }
-            if status == 4 && chat {
-                let key = tui.chat.chat_key()?
-                if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
-                if key == "<eof>" { return .Err("exit") }
-                app.chat.transfer_input(mut s,key)
-                let _ = tui.chat.draw(mut s)?
-            }
-            if providers.chatgpt.pump(mut stream,status)? { break }
-        }
-    }
-    let _ = codemode.chat_signal(watcher)?
-    if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
-    if !stream.done || !stream.stopped || !stream.turn.tool_calls.is_empty() || !stream.turn.refusal.is_empty() ||
-       stream.turn.finish_reason != "stop" || stream.turn.content.len() > 32768 { return .Err("invalid review") }
-    let answer = std.json.encode(stream.turn.content)
-    // Only this operation can consume the pending action. The native side
-    // checks the decision and revalidates the original scope before dispatch.
-    match tools.local_native("guard_take","{\"answer\":$answer}") {
-        .Ok(value) => { s.guard_event = summary(stream.turn.content,true); .Ok(move value) },
-        .Err(e) => {
-            if e == "Guardian denied action" { s.guard_event = summary(stream.turn.content,false) }
-            if e.starts_with("Local result") { return .Err("Allowed tool failed: result unavailable; do not retry") }
-            .Err(e.clone())
-        },
-    }
-}
-
-priv fn guardian_issue(reason: str) -> str {
-    if reason == "timeout" { return "Guardian: timeout; action denied" }
-    if reason == "Guardian denied action" { return "Guardian: denied" }
-    if reason.starts_with("Allowed tool failed:") { return reason.clone() }
-    "Guardian: review failed; action denied"
-}
-
-pub fn chat(watcher: std.sys.SignalWatcher,mut s: app.chat.State,call: codemode.Call,req: str) -> Result<str,str>
-needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
-    s.guard_event = ""
-    s.notice = activity(call.name)
-    let _ = tui.chat.draw(mut s)?
-    let result = review(watcher,mut s,req,true)
-    s.notice = ""
-    match result {
-        .Ok(text) => .Ok(move text),
-        .Err(reason) => {
-            if reason == "exit" || reason == "interrupted" { return .Err(reason.clone()) }
-            if s.guard_event.is_empty() { s.guard_event = guardian_issue(reason) }
-            if reason.starts_with("Allowed tool failed:") { return .Ok("Tool error: $reason") }
-            let message = guardian_issue(reason)
-            .Ok("Tool call denied: $message. Do not retry this action or achieve the same outcome through a workaround.")
-        },
-    }
-}
-
-pub fn ask(watcher: std.sys.SignalWatcher, out: app.ask.Output, req: str) -> Result<llm.mockprovider.ReplayOutput,str>
-needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
-    let s = app.chat.State { model:"", guard:out.flags.guard.clone(), timeout:out.timeout, start:out.start,
-        history:[app.chat.Msg {role:"user",text:"",authored:out.flags.guard_user.clone()}] }
-    match review(watcher,mut s,req,false) {
-        .Ok(text) => { std.sys.Stdio.eprintln(s.guard_event); .Ok(llm.mockprovider.ReplayOutput {text:move text}) },
-        .Err(reason) => {
-            if reason == "exit" || reason == "interrupted" { return .Err("interrupted") }
-            let issue = guardian_issue(reason)
-            std.sys.Stdio.eprintln(if s.guard_event.is_empty() { issue } else { s.guard_event })
-            if issue.starts_with("Allowed tool failed:") { return .Ok(llm.mockprovider.replay_tool_error(issue)) }
-            .Ok(llm.mockprovider.replay_tool_error("$issue. Do not retry this action or achieve the same outcome through a workaround."))
-        },
-    }
+    if !reviewing(out) { return .Err("invalid Guardian route") }
+    .Ok(move out)
 }

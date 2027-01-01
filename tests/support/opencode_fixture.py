@@ -1,4 +1,4 @@
-"""Isolated loopback OpenCode Go fixture for the A12 CLI regressions."""
+"""Isolated loopback OpenCode Go fixture for the CLI regressions."""
 
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,7 +18,7 @@ _MODELS = "/models"
 
 def _chunk(delta, finish_reason=None):
     return {
-        "id": "chatcmpl-a12-fixture",
+        "id": "chatcmpl-fixture",
         "object": "chat.completion.chunk",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
     }
@@ -110,7 +110,7 @@ def gcall(name, args, ident='call_1', signature=''):
 class OC:
     def __init__(self, binary):
         self._source = Path(binary).absolute()
-        self.token = "synthetic-a12-opencode-proxy-token"
+        self.token = "synthetic-opencode-proxy-token"
         self.discovery_status = 200
         self.catalog_status = 200
         self.discovery = {
@@ -220,7 +220,7 @@ class OC:
                     self._send(200, "text/event-stream", (data if gemini else data + "data: [DONE]\n\n").encode("utf-8"))
 
         with ExitStack() as stack:
-            temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="a12-oc-"))).absolute()
+            temp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="oc-"))).absolute()
             self.root = temp / "work"
             self.root.mkdir()
             bin_dir = temp / "bin"

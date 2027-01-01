@@ -14,8 +14,8 @@ ANSWER = "The fare is defined in Ruby."
 FOLLOWUP = "What did you inspect?"
 FOLLOWUP_ANSWER = "I inspected the fare implementation."
 FILE = "fare.rb"
-MATCH = "def fare # A10_MATCH_CANARY"
-OTHER = "end # A10_READ_ONLY_CANARY"
+MATCH = "def fare # MATCH_CANARY"
+OTHER = "end # READ_ONLY_CANARY"
 READ_ARGS = {"path": FILE}
 GREP_ARGS = {"pattern": "fare", "path": FILE, "context_lines": 0}
 HINT = "(CTRL+e to expand)"
@@ -25,7 +25,8 @@ GREP_ROW = "● grep (/fare/ in fare.rb)"
 
 def check_screen(tty, *, followup=False):
     screen = tty.screen()
-    assert screen.splitlines()[-1] == "fixture:latest · tools:read_file,grep", screen
+    footer = screen.splitlines()[-1]
+    assert footer == "fixture:latest · tools:read_file,grep", screen
     markers = [PROMPT, "read_file", "grep", ANSWER, FOLLOWUP, FOLLOWUP_ANSWER]
     actual = [line.strip() for line in screen.splitlines()[:-1]
               if any(marker in line for marker in markers)]
@@ -34,7 +35,7 @@ def check_screen(tty, *, followup=False):
         expected.extend([f"❯ {FOLLOWUP}", FOLLOWUP_ANSWER])
     assert actual == expected, screen
     assert screen.count(HINT) == 1, screen
-    for hidden in ("A10_MATCH_CANARY", "A10_READ_ONLY_CANARY", "○ read_file", "○ grep",
+    for hidden in ("MATCH_CANARY", "READ_ONLY_CANARY", "○ read_file", "○ grep",
                    '"pattern"', '"path"'):
         assert hidden not in screen, (hidden, screen)
 
@@ -55,7 +56,7 @@ def check_tool_round(before, after, *, index, name, args):
 
 
 def check(binary):
-    with TemporaryDirectory(prefix="a10-pair-") as temp:
+    with TemporaryDirectory(prefix="pair-") as temp:
         with OfflineChat(binary, Path(temp).resolve(), rows=30, cols=120) as chat:
             fare = chat.cwd / FILE
             contents = f"{MATCH}\n{OTHER}"
@@ -65,7 +66,7 @@ def check(binary):
             chat.reply(ANSWER)
             chat.reply(FOLLOWUP_ANSWER)
 
-            with chat.launch("--tools", "read_file,grep") as tty:
+            with chat.launch("--no-search", "--tools", "read_file,grep") as tty:
                 tty.expect_idle()
                 tty.send(f"{PROMPT}\r".encode())
                 tty.expect_idle()
@@ -80,13 +81,14 @@ def check(binary):
                 read = check_tool_round(first, second, index=0, name="read_file", args=READ_ARGS)
                 assert read == f"1: {MATCH}\n2: {OTHER}", read
                 grep = check_tool_round(second, third, index=1, name="grep", args=GREP_ARGS)
-                assert FILE in grep and grep.count(MATCH) == 1 and OTHER not in grep, grep
+                # Go treats zero as auto/default context, not as a request to suppress it.
+                assert FILE in grep and grep.count(MATCH) == 1 and OTHER in grep, grep
 
                 tty.send(f"{FOLLOWUP}\r".encode())
                 tty.expect_idle()
                 check_screen(tty, followup=True)
                 assert len(chat.requests) == 4, chat.requests
-                assert chat.requests[-1]["messages"] == first["messages"] + [
+                assert chat.requests[-1]["messages"] == third["messages"] + [
                     {"role": "assistant", "content": ANSWER},
                     {"role": "user", "content": FOLLOWUP},
                 ], chat.requests[-1]
@@ -102,4 +104,4 @@ if __name__ == "__main__":
     if not args.binary.is_absolute():
         parser.error("binary must be an absolute path")
     check(args.binary)
-    print("OK: two tool rounds stay inline once each without leaking into chat or later requests")
+    print("OK: two tool rounds stay inline once each and replay only on the wire")

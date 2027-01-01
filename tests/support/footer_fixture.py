@@ -16,7 +16,7 @@ class Cells(Screen):
 
 
 class Footer:
-    def __init__(self, cols=80, rows=16, args=(), model="qwen3.5:9b", color=True):
+    def __init__(self, cols=80, rows=16, args=(), model="qwen3.5:9b", color=True, *, search=False):
         self.requests = []
         self.first = threading.Event()
         self.last = threading.Event()
@@ -25,6 +25,7 @@ class Footer:
         self.cols = cols
         self.model = model
         self.color = color
+        self.search = search
 
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -76,8 +77,11 @@ class Footer:
         if not self.color:
             env["NO_COLOR"] = "1"
         exe = str(Path(sys.argv[1]).resolve())
+        # Isolate footer mechanics from Go's default web-search badge. Search
+        # tests can opt in explicitly or pass None to exercise the CLI default.
+        search = {False: ['--no-search'], True: ['--search'], None: []}[self.search]
         self.t = Terminal(
-            exe, [exe, "chat", "--approval", "prompt", *self.args], env, home, self.rows, self.cols
+            exe, [exe, "chat", "--approval", "prompt", *search, *self.args], env, home, self.rows, self.cols
         )
         self.t.frame = Cells(self.rows, self.cols)
         threading.Thread(

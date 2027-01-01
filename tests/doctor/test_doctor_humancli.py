@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: check the human doctor report using isolated offline configuration."""
+"""Check the human doctor report using isolated offline configuration."""
 
 from pathlib import Path
 import subprocess
@@ -13,7 +13,7 @@ def expect(condition, message, result):
 
 
 def test_human_report(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-humancli-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="humancli-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",
@@ -41,7 +41,7 @@ def test_human_report(exe):
             expect(config.read_text(encoding="utf-8") == source, "doctor edited config", result)
             return result
 
-        warning_value = "A52_SYNTHETIC_WARNING_VALUE"
+        warning_value = "SYNTHETIC_WARNING_VALUE"
         noisy = run(
             "default_provider: ollama\n# Keep this line for the source location.\n"
             f"sessions:\n  enabld: {warning_value}\n",
@@ -68,7 +68,7 @@ def test_human_report(exe):
         expect(clean.stdout == "✓ Configuration\n\nNothing to report. no findings\n",
                "unexpected clean report", clean)
 
-        bad_value = "A52_SYNTHETIC_MALFORMED_VALUE"
+        bad_value = "SYNTHETIC_MALFORMED_VALUE"
         malformed = run(
             f"default_provider: ollama\nexample: @{bad_value}\n",
             "--only", "config", "--skip-deferred", hidden=bad_value,

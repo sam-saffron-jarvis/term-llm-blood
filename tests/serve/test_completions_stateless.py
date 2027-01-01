@@ -9,7 +9,7 @@ from completions_fixture import Scenario
 
 BASE = "/audit"
 COMPLETIONS = BASE + "/v1/chat/completions"
-TOKEN = "synthetic-a49-stateless-token"
+TOKEN = "synthetic-stateless-token"
 AUTH = {"Authorization": "Bearer " + TOKEN}
 SESSION_HEADERS = {
     "x-session-id", "x-session-number", "x-response-id", "x-term-llm-session-id",

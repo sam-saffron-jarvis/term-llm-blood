@@ -188,7 +188,7 @@ class CancelChat:
                     except Exception:
                         pass
 
-        self._tmp = tempfile.TemporaryDirectory(prefix='n05-child-cancel-')
+        self._tmp = tempfile.TemporaryDirectory(prefix='child-cancel-')
         self.root = Path(self._tmp.name)
         self.server = Server(('127.0.0.1', 0), Handler)
         config = self.root / '.config' / 'term-llm'
@@ -479,7 +479,8 @@ def check(fixture):
 
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with CancelChat(binary, args=('--tools', 'spawn_agent')) as session:
+    # Keep independent default web search out of this lifecycle-only fixture.
+    with CancelChat(binary, args=('--no-search', '--tools', 'spawn_agent')) as session:
         session.send(USER_PROMPT + '\r')
         session.expect('Allow spawn_agent?', timeout=6)
         session.expect('Arguments:', timeout=2)

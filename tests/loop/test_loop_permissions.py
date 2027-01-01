@@ -10,13 +10,13 @@ import sys
 import tempfile
 
 
-MARKER = b"A48_COMPLETE"
-DONE_PRIVATE = b"a48-synthetic-private-done-data"
-DESCRIPTOR_PRIVATE = b"a48-synthetic-private-descriptor-data"
+MARKER = b"LOOP_COMPLETE"
+DONE_PRIVATE = b"synthetic-private-done-data"
+DESCRIPTOR_PRIVATE = b"synthetic-private-descriptor-data"
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a48-permissions-") as directory, socket.socket() as listener:
+    with tempfile.TemporaryDirectory(prefix="permissions-") as directory, socket.socket() as listener:
         root = Path(directory)
         work = root / "work"
         work.mkdir()
@@ -111,17 +111,17 @@ def check(binary):
         # --done is intentionally empty in both spellings. Never give even a
         # broken parser a runnable shell predicate.
         switches = (
-            ("--done", ""), ("--done=",), ("--agent", "a48-missing-agent"),
-            ("-a", "a48-missing-agent"), ("--tools", "read_file"),
-            ("--mcp", "a48-missing-server"), ("--mcp-config", "missing-mcp.yaml"),
+            ("--done", ""), ("--done=",), ("--agent", "missing-agent"),
+            ("-a", "missing-agent"), ("--tools", "read_file"),
+            ("--mcp", "missing-server"), ("--mcp-config", "missing-mcp.yaml"),
             ("--search",), ("--native-search",), ("--read-dir", "."),
-            ("--write-dir", "."), ("--shell-allow", "a48-missing-command"),
+            ("--write-dir", "."), ("--shell-allow", "missing-command"),
             ("--approval", "prompt"), ("--auto",), ("--yolo",),
             ("--session-db", "isolated-session.db"),
         )
         for flags in switches:
             rejected(flags[0], "done.txt", "fixture prompt", *flags)
-        rejected("@agent", "done.txt", "@a48-missing-agent", "fixture prompt")
+        rejected("@agent", "done.txt", "@missing-agent", "fixture prompt")
         assert not (work / "isolated-session.db").exists()
 
         file_error = b"cannot safely read loop file"

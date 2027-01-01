@@ -166,7 +166,7 @@ proxy:
                        f'      allowed_models: {json.dumps([route.provider + ":" + x for x in role])}\n')
         self.config.write_text(config, encoding='utf-8')
         result = subprocess.run(
-            [self.cli, 'ask', '--text', '--no-session', '--no-search', '--skills', 'none',
+            [self.cli, 'ask', '--porcelain', '--no-session', '--no-search', '--skills', 'none',
              '--approval', 'prompt', '--tools', tools, '-p', f'{route.provider}:{route.selector}',
              *(['@developer'] if role is not None else []), PROMPT],
             cwd=self.workspace, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
@@ -271,9 +271,9 @@ def approval(fx):
         first, follow = fx.ask(route, 'tagged continuation must carry the denial, not a write',
                                ops='discovery models inference inference', tools='write_file',
                                replies=[proposal, stream(route.reply(REPLY))])
-        offered, = first['tools']
+        offered = first['tools']
         if route.responses:
-            assert offered['name'] == 'write_file'
+            assert sorted(tool['name'] for tool in offered) == ['manage_workspace', 'write_file']
             invocation, = [item for item in follow['input'] if item.get('type') == 'function_call']
             assert invocation['call_id'] == ident and invocation['name'] == 'write_file'
             assert json.loads(invocation['arguments']) == args
@@ -281,7 +281,7 @@ def approval(fx):
             assert output['call_id'] == ident
             denial = output['output']
         else:
-            assert offered['function']['name'] == 'write_file'
+            assert sorted(tool['function']['name'] for tool in offered) == ['manage_workspace', 'write_file']
             denial = receipt(follow['messages'], ident, 'write_file', args)
         assert 'interactive approval required' in denial.lower() and state() == original
 

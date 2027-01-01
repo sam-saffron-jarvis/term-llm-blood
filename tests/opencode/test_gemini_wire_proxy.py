@@ -11,7 +11,7 @@ def check(binary):
         f.config.write_text(config.replace(
             "\nproxy:\n", "\n    headers:\n      X-Fixture-Direct: direct-only\nproxy:\n",
         ), encoding="utf-8")
-        f.env["OPENCODE_API_KEY"] = "synthetic-a16-direct-key"
+        f.env["OPENCODE_API_KEY"] = "synthetic-direct-key"
         f.turns = [gem("Synthetic Gemini reply.")]
         result = f.run(
             "ask", "--text", "--no-spinner", "-p", "opencode-go:gemini-4-argon-low", "hello",

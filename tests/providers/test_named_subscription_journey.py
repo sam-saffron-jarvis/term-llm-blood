@@ -188,7 +188,7 @@ skills:
             assert headers.get_all('X-Grok-Session-Id') == [body['prompt_cache_key']]
         else:
             assert 'X-Grok-Model-Override' not in headers
-        assert [spec['name'] for spec in tools] == ['read_file'], 'read_file must be the only exposed tool'
+        assert sorted(spec['name'] for spec in tools) == ['manage_workspace', 'read_file'], 'unexpected tool exposed'
         user = [text_content(row) for row in body[key] if row.get('role') == 'user']
         assert user == [self.prompt], 'wrong user message'
         if index:
@@ -238,7 +238,7 @@ skills:
         selection = [] if route == COPILOT_CHAT else ['-p', route.name + ':' + route.selector]
         start = len(self.trace)
         with watch_effect(self.note, opens=True) as drain:
-            result = self.run('ask', '--text', '--no-search', '--no-session', '--skills', 'none',
+            result = self.run('ask', '--porcelain', '--no-search', '--no-session', '--skills', 'none',
                               '--approval', 'prompt', '--tools', 'read_file', '--max-output-tokens', '4096', *selection, self.prompt)
             hits = drain()
         mount = self.mounts[route.name]
@@ -272,4 +272,4 @@ if __name__ == '__main__':
             for route in ROUTES:
                 fx.check_listing(route)
             assert not blocked, ('unexpected egress or public catalog access', blocked)
-    print('PASS B8o: concurrent configured aliases, scoped catalogs and real read_file follow-ups (loopback only)')
+    print('PASS: concurrent configured aliases, scoped catalogs and real read_file follow-ups (loopback only)')

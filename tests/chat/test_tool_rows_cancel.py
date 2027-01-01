@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep completed inline activity on cancel, without replaying the failed turn."""
+"""Keep completed inline activity and tool context on cancel, not a failed reply."""
 
 from contextlib import closing
 import json
@@ -13,9 +13,9 @@ from chat_session_fixture import OfflineChat
 
 SOURCE = 'fare.rb'
 TOOL = 'read_file'
-RECEIPT = 'A10_SYNTHETIC_READ_BODY'
+RECEIPT = 'SYNTHETIC_READ_BODY'
 PROMPT = 'Check the sample fare calculation'
-PARTIAL = 'A10 slow round partial'
+PARTIAL = 'Slow round partial'
 DRAFT = 'Start a separate calculation'
 ANSWER = 'The separate calculation is ready.'
 ROW = f'● {TOOL} ({SOURCE})'
@@ -43,6 +43,7 @@ def run(binary, root):
         with fixture.launch('--tools', TOOL) as tty:
             tty.expect_idle()
             tty.send((PROMPT + '\r').encode())
+            tty.expect(PARTIAL)
             initial = fixture.wait_request(0)
             slow = fixture.wait_request(1)
             assert dialogue(initial) == [{'role': 'user', 'content': PROMPT}], initial
@@ -54,9 +55,7 @@ def run(binary, root):
             assert json.loads(call['function']['arguments']) == {'path': SOURCE}, call
             assert result['tool_call_id'] == call['id'] and RECEIPT in result['content'], result
 
-            # The slow provider has started streaming, so Ctrl-C interrupts
-            # inference rather than the already-finished local read.
-            tty.expect(PARTIAL)
+            # Ctrl-C interrupts inference rather than the already-finished local read.
             check_collapsed(tty.screen())
             tty.send(DRAFT.encode())
             tty.expect(DRAFT)
@@ -68,19 +67,20 @@ def run(binary, root):
             assert cancelled.index(PROMPT) < cancelled.index(ROW) < cancelled.index('Cancelled'), cancelled
 
             tty.send(b'\r')
-            next_request = fixture.wait_request(2)
-            assert dialogue(next_request) == [{'role': 'user', 'content': DRAFT}], next_request
-            wire = json.dumps(next_request)
-            assert not any(mark in wire for mark in (SOURCE, RECEIPT, PARTIAL, PROMPT, call['id'])), wire
             tty.expect(ANSWER)
+            next_request = fixture.wait_request(2)
+            assert dialogue(next_request) == dialogue(slow) + [
+                {'role': 'user', 'content': DRAFT},
+            ], next_request
+            assert PARTIAL not in json.dumps(next_request), next_request
             tty.expect_idle()
             finished = tty.screen()
             check_collapsed(finished)
             assert finished.index(ROW) < finished.index(DRAFT) < finished.index(ANSWER), finished
             assert 'esc to cancel' not in finished, finished
 
-            # The failed turn stays in the live display only. The successful
-            # next turn is saved normally, with no carried-over tool names.
+            # The failed turn remains unsaved. The successful next turn is
+            # saved normally, with no carried-over tool names.
             with closing(sqlite3.connect(fixture.db.as_uri() + '?mode=ro', uri=True)) as db:
                 turns = db.execute('SELECT user_text, assistant_text, tools_json FROM blood_turns').fetchall()
             assert len(turns) == 1, turns
@@ -93,6 +93,6 @@ def run(binary, root):
 
 if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='blood-a10-cancel-') as root:
+    with tempfile.TemporaryDirectory(prefix='blood-cancel-') as root:
         run(binary, Path(root))
-    print('OK: completed tool row survives cancellation once without leaking into the next turn')
+    print('OK: completed tool activity survives cancellation in both the UI and next request')

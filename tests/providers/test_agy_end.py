@@ -10,11 +10,11 @@ import tempfile
 
 METHODS = ('initialize', 'session/new', 'session/set_config_option', 'session/prompt')
 TEARDOWN = {'session/cancel', 'session/close'}
-CANARY = b'A35_PRIVATE_FAILURE_CANARY'
+CANARY = b'PRIVATE_FAILURE_CANARY'
 
 
 def check(source, mode, steps):
-    with tempfile.TemporaryDirectory(prefix='a35-end-') as temp:
+    with tempfile.TemporaryDirectory(prefix='end-') as temp:
         root = Path(temp)
         env = dict(TERM='dumb', NO_COLOR='1', LC_ALL='C.UTF-8',
                    TERM_LLM_SKIP_UPDATE_CHECK='1')

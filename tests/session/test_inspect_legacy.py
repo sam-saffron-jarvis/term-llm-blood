@@ -219,7 +219,7 @@ def assert_unchanged(db, contents):
 
 
 def main(binary):
-    with tempfile.TemporaryDirectory(prefix="blood-a42-legacy-") as work:
+    with tempfile.TemporaryDirectory(prefix="blood-legacy-") as work:
         root = Path(work).resolve()
         cli = isolated_cli(binary, root)
         for version in (1, 2):

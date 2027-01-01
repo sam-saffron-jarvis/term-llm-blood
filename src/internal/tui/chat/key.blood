@@ -86,35 +86,140 @@ needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
     .Ok("<ignore>")
 }
 
+// Modifier bits after subtracting the protocol's one-based offset.
+priv fn key_named(name: str, mod: u64) -> str {
+    if name == "enter" && (mod == 1 || mod == 2) { return "<newline>" }
+    if name == "backspace" && mod == 1 { return "<backspace>" }
+    let modifier = match mod {
+        0 => "",
+        1 => "shift-",
+        2 => "alt-",
+        3 => "alt-shift-",
+        4 => "ctrl-",
+        5 => "ctrl-shift-",
+        _ => return "<ignore>",
+    }
+    "<$modifier$name>"
+}
+
+priv fn key_code(code: u64, mod: u64) -> str {
+    let name = match code {
+        8 | 127 | 57347 => "backspace",
+        9 | 57346 => "tab",
+        13 | 57345 | 57414 => "enter",
+        27 | 57344 => "esc",
+        57349 => "delete",
+        57350 => "left",
+        57351 => "right",
+        57352 => "up",
+        57353 => "down",
+        57354 => "page-up",
+        57355 => "page-down",
+        57356 => "home",
+        57357 => "end",
+        _ => "",
+    }
+    if !name.is_empty() { return key_named(name, mod) }
+    if (mod == 4 && (code == 106 || code == 74 || code == 10)) || (mod == 0 && code == 10) { return "<newline>" }
+    if mod == 4 && (code == 109 || code == 77) { return "<ctrl-m>" }
+    if code < 32 || (code >= 127 && code <= 159) || code > 0x10ffff ||
+        (code >= 0xd800 && code <= 0xdfff) || (code >= 57344 && code <= 63743) ||
+        key_hidden(code.to_u32()) { return "<ignore>" }
+    let scalar = std.text.from_scalar(code.to_u32())
+    if mod == 0 { return scalar }
+    if mod == 1 { return std.text.upper(scalar) }
+    if code >= 128 { return "<ignore>" }
+    key_named(std.text.lower(scalar), mod)
+}
+
+priv fn key_help_code(code: u64) -> bool {
+    code == 104 || code == 72 || code == 47 || code == 63 || code == 95
+}
+
+// Decode Kitty's optional alternate/base keys, modifiers and event types.
+// Releases must not repeat a command or a confirmation.
+priv fn key_extended(fields: [str]) -> str {
+    let codes = fields[0].split(":")
+    let code = std.num.parse_u64(codes[0]) ?? 0
+    let modifiers = (if fields.len() > 1 { fields[1].clone() } else { "1" }).split(":")
+    let flags = std.num.parse_u64(modifiers[0]) ?? 0
+    if flags == 0 { return "<ignore>" }
+    if modifiers.len() > 1 && modifiers[1] != "1" && modifiers[1] != "2" { return "<ignore>" }
+    // Caps/Num Lock do not alter non-printing shortcuts.
+    let mod = (flags - 1) & 63
+    if (mod & 4) != 0 {
+        for part in codes {
+            if key_help_code(std.num.parse_u64(part) ?? 0) { return "<ctrl-h>" }
+        }
+        if fields.len() > 2 && fields[2] == "63" { return "<ctrl-h>" }
+    }
+    if mod == 1 && codes.len() > 1 {
+        let shifted = std.num.parse_u64(codes[1]) ?? 0
+        if shifted != 0 { return key_code(shifted, 0) }
+    }
+    key_code(code, mod)
+}
+
 priv fn key_sequence(prefix: u8, text: str) -> str {
-    if prefix == '[' && text.ends_with("M") {
-        if text.starts_with("<64;") { return "<wheel-up>" }
-        if text.starts_with("<65;") { return "<wheel-down>" }
+    if prefix == '[' && (text.ends_with("M") || text.ends_with("m")) && text.starts_with("<") {
+        if text.starts_with("<64;") && text.ends_with("M") { return "<wheel-up>" }
+        if text.starts_with("<65;") && text.ends_with("M") { return "<wheel-down>" }
+        return "<mouse>${text[1..]}"
     }
     if prefix == '[' && text == PASTE_CSI { return "<paste-start>" }
-    match text {
-        "A" => "<up>",
-        "B" => "<down>",
-        "C" => "<right>",
-        "D" => "<left>",
-        "H" | "1~" | "7~" => "<home>",
-        "F" | "4~" | "8~" => "<end>",
-        "1;5A" if prefix == '[' => "<ctrl-up>",
-        "1;5B" if prefix == '[' => "<ctrl-down>",
-        "1;5H" | "1;5~" | "7;5~" | "7^" if prefix == '[' => "<ctrl-home>",
-        "1;5F" | "4;5~" | "8;5~" | "8^" if prefix == '[' => "<ctrl-end>",
-        // rxvt uses lowercase SS3 for Ctrl and lowercase CSI for Shift.
-        "a" if prefix == 'O' => "<ctrl-up>",
-        "b" if prefix == 'O' => "<ctrl-down>",
-        "5~" => "<page-up>",
-        "6~" => "<page-down>",
-        "3~" => "<delete>",
-        "M" if prefix == 'O' => "<enter>",
-        "Z" | "9;2u" if prefix == '[' => "<shift-tab>",
-        "13u" if prefix == '[' => "<enter>",
-        "13;2u" | "13;3u" | "27;2;13~" | "27;3;13~" if prefix == '[' => "<newline>",
-        _ => "<ignore>",
+    let last = text.len() - 1
+    let head = text[..last].clone()
+    let fields = head.split(";")
+    let end = text.byte(last)
+    if prefix == '[' && end == 'u' { return key_extended(fields.view_of()) }
+    if prefix == '[' && end == '~' && fields.len() == 3 && fields[0] == "27" {
+        let mod = std.num.parse_u64(fields[1]) ?? 0
+        if mod == 0 { return "<ignore>" }
+        let code = std.num.parse_u64(fields[2]) ?? 0
+        if ((mod - 1) & 4) != 0 && key_help_code(code) { return "<ctrl-h>" }
+        return key_code(code, mod - 1)
     }
+    if fields.len() > 2 { return "<ignore>" }
+    let mod: u64 = 0
+    if fields.len() == 2 {
+        let parts = fields[1].split(":")
+        let flags = std.num.parse_u64(parts[0]) ?? 0
+        if flags == 0 || (parts.len() > 1 && parts[1] != "1" && parts[1] != "2") { return "<ignore>" }
+        mod = (flags - 1) & 63
+    }
+    if end == '~' || end == '^' || end == '$' || end == '@' {
+        if prefix != '[' { return "<ignore>" }
+        let name = match fields[0] {
+            "1" | "7" => "home",
+            "3" => "delete",
+            "4" | "8" => "end",
+            "5" => "page-up",
+            "6" => "page-down",
+            _ => return "<ignore>",
+        }
+        if end == '^' { mod = 4 }
+        else if end == '$' { mod = 1 }
+        else if end == '@' { mod = 5 }
+        return key_named(name, mod)
+    }
+    if fields[0] != "" && fields[0] != "1" { return "<ignore>" }
+    let name = match end {
+        'A' => "up",
+        'B' => "down",
+        'C' => "right",
+        'D' => "left",
+        'H' => "home",
+        'F' => "end",
+        'M' if prefix == 'O' => "enter",
+        'Z' if prefix == '[' => { mod = 1; "tab" },
+        // rxvt encodes Ctrl + cursor with lowercase SS3.
+        'a' if prefix == 'O' => { mod = 4; "up" },
+        'b' if prefix == 'O' => { mod = 4; "down" },
+        'c' if prefix == 'O' => { mod = 4; "right" },
+        'd' if prefix == 'O' => { mod = 4; "left" },
+        _ => return "<ignore>",
+    }
+    key_named(name, mod)
 }
 
 priv fn key_escape(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>,
@@ -136,7 +241,14 @@ needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
         }
         if prefix == 27 { continue }
         if prefix == 13 || prefix == 10 { return "<newline>" }
-        if prefix != '[' && prefix != 'O' { return "<esc>" }
+        if prefix != '[' && prefix != 'O' {
+            // Legacy Meta/Alt sends an ESC prefix followed by the key byte.
+            return match prefix {
+                'B' => "<alt-shift-b>",
+                'F' => "<alt-shift-f>",
+                _ => key_code(prefix.to_u64(), 2),
+            }
+        }
 
         while seq.len() < 32 {
             let b = match ui.key_wait(mut poll, mut events, mut bytes, ui.KEY_WAIT_NS)? {
@@ -201,6 +313,7 @@ priv fn key_ascii(first: u8) -> str {
         4 => "<ctrl-d>",
         5 => "<ctrl-e>",
         6 => "<ctrl-f>",
+        7 => "<ctrl-g>",
         8 => "<ctrl-h>",
         9 => "<tab>",
         // Raw Enter is CR; Ctrl+J supplies LF without submitting.
@@ -212,11 +325,15 @@ priv fn key_ascii(first: u8) -> str {
         15 => "<ctrl-o>",
         16 => "<ctrl-p>",
         18 => "<ctrl-r>",
+        19 => "<ctrl-s>",
         20 => "<ctrl-t>",
         21 => "<ctrl-u>",
+        22 => "<ctrl-v>",
         23 => "<ctrl-w>",
+        24 => "<ctrl-x>",
         25 => "<ctrl-y>",
         26 => "<ctrl-z>",
+        31 => "<ctrl-h>",
         127 => "<backspace>",
         _ => if first >= 32 && first < 127 { std.text.from_scalar(first.to_u32()) } else { "<ignore>" },
     }
@@ -321,6 +438,32 @@ test "chat key recognizes Ctrl Home and End without changing regular Home and En
     assert key_sequence('[', "8;5~") == "<ctrl-end>"
     assert key_sequence('[', "7^") == "<ctrl-home>"
     assert key_sequence('[', "8^") == "<ctrl-end>"
+}
+
+test "chat key normalizes Kitty and xterm shortcuts without firing on release" {
+    assert key_ascii(24) == "<ctrl-x>"
+    assert key_sequence('[', "120;5u") == "<ctrl-x>"
+    assert key_sequence('[', "120;5:3u") == "<ignore>"
+    assert key_ascii(31) == "<ctrl-h>"
+    assert key_ascii(19) == "<ctrl-s>"
+    assert key_sequence('[', "47;5u") == "<ctrl-h>"
+    assert key_sequence('[', "63;6u") == "<ctrl-h>"
+    assert key_sequence('[', "104;5u") == "<ctrl-h>"
+    assert key_sequence('[', "1047::47;6u") == "<ctrl-h>"
+    assert key_sequence('[', "47;5:3u") == "<ignore>"
+    assert key_sequence('[', "1;5:3A") == "<ignore>"
+    assert key_sequence('[', "115;5:2u") == "<ctrl-s>"
+    assert key_sequence('[', "27;5;115~") == "<ctrl-s>"
+    assert key_sequence('[', "27;2;13~") == "<newline>"
+    assert key_sequence('[', "57345;3u") == "<newline>"
+    assert key_sequence('[', "106;5u") == "<newline>"
+    assert key_sequence('[', "9;2:1u") == "<shift-tab>"
+    assert key_sequence('[', "57352;5u") == "<ctrl-up>"
+    assert key_sequence('[', "1;5C") == "<ctrl-right>"
+    assert key_sequence('[', "1;6D") == "<ctrl-shift-left>"
+    assert key_sequence('[', "3;3~") == "<alt-delete>"
+    assert key_sequence('[', "127;3u") == "<alt-backspace>"
+    assert key_sequence('[', "27;6;99~") == "<ctrl-shift-c>"
 }
 
 test "chat key recognizes only the exact CSI paste opener" {

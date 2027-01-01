@@ -1,6 +1,6 @@
 """Exact decimal comparisons for populated v9 config and v11 label rewrites.
 
-Only an explicit --go-helper runs the pinned B7a oracle, on its own disposable
+Only an explicit --go-helper runs the pinned Go migration oracle, on its own disposable
 copy. The standalone test compares against independently specified output.
 """
 

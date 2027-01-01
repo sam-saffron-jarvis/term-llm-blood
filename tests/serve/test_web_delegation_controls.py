@@ -189,7 +189,7 @@ def test_scenario(binary, scenario, *, pending_timeout=False):
 
 
 def test_no_spawn(binary):
-    """B6a-style installed owner may read, but a forced spawn gains no authority."""
+    """style installed owner may read, but a forced spawn gains no authority."""
     with Fixture(prior=True) as fx, fx.serve(binary) as server:
         with watch_effect(fx.read_path, opens=True) as read_hits, \
                 watch_effect(fx.child_path, opens=True) as denied_hits:
@@ -209,7 +209,7 @@ def test_no_spawn(binary):
 
 
 def deadline(*_):
-    raise TimeoutError('B6c lifecycle controls exceeded their wall-time budget')
+    raise TimeoutError('delegation lifecycle controls exceeded their wall-time budget')
 
 
 if __name__ == '__main__':
@@ -222,4 +222,4 @@ if __name__ == '__main__':
         test_scenario(sys.argv[1], case)
     test_scenario(sys.argv[1], 'timeout', pending_timeout=True)
     signal.alarm(0)
-    print('B6c controls: success, deny spawn, deny read, active cancel, provider error, unavailable, active and pending timeout, no spawn')
+    print('Delegation controls: success, deny spawn, deny read, active cancel, provider error, unavailable, active and pending timeout, no spawn')

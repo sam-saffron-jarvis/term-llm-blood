@@ -11,7 +11,7 @@ LIMIT = 1024 * 1024
 KEY = "ask.model"
 OLD = b'model: "x"'
 NEW = b'model: "xy"'
-CANARY = b"A51_SYNTHETIC_UNRELATED_VALUE"
+CANARY = b"SYNTHETIC_UNRELATED_VALUE"
 
 
 def fixture(size):
@@ -23,12 +23,12 @@ def fixture(size):
 
 
 def check(binary):
-    with TemporaryDirectory(prefix="a51-bounds-", dir="/tmp") as temp:
+    with TemporaryDirectory(prefix="bounds-") as temp:
         root = Path(temp)
         home, xdg, tmp = (root / name for name in ("home", "xdg", "tmp"))
         for directory in (home, xdg, tmp):
             directory.mkdir(mode=0o700)
-        config = root / "a51-synthetic-config.yaml"
+        config = root / "synthetic-config.yaml"
         env = {
             "HOME": str(home), "XDG_CONFIG_HOME": str(xdg), "TMPDIR": str(tmp),
             "PATH": "/usr/bin:/bin", "TERM_LLM_SKIP_UPDATE_CHECK": "1",

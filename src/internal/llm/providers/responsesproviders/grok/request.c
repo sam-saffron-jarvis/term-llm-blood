@@ -58,7 +58,7 @@ static int value_header(struct curl_slist **out, const char *name, const char *v
 
 int grok_headers(const json_t *request, struct curl_slist **out) {
     const char *model = string(json_object_get(request, "model"));
-    if (!model || !pv_valid_model(model) || !out) return -1;
+    if (!model || !provider_valid_model(model) || !out) return -1;
     unsigned char id[16];
     if (RAND_bytes(id, sizeof id) != 1) return -1;
     id[6] = (id[6] & 0x0f) | 0x40;

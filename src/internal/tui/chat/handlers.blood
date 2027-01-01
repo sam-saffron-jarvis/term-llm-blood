@@ -1,0 +1,144 @@
+namespace tui.chat
+
+// Embedded inspectors and session lists receive Ctrl+C themselves. Other
+// panels are chat dialogs, where the first Ctrl+C dismisses and arms exit.
+priv fn embedded_panel(s: app.chat.State) -> bool {
+    s.panel == "inspect" || s.panel == "transcript" || s.panel == "saved-list" || s.panel == "saved-preview"
+}
+
+priv const EXIT_WARNING: str = "Press Ctrl-C again to exit."
+
+pub fn reset_exit_key(mut s: app.chat.State) {
+    s.quit_at = 0
+    if s.notice == EXIT_WARNING { s.notice = "" }
+}
+
+priv fn arm_exit(mut s: app.chat.State, now: u64) -> bool {
+    if s.quit_at != 0 && now - s.quit_at < 2000000000 { return true }
+    if !s.panel.is_empty() { panel_open(mut s, "") }
+    s.quit_at = now
+    s.notice = EXIT_WARNING.clone()
+    false
+}
+
+priv fn approval_key(watcher: std.sys.SignalWatcher, mut s: app.chat.State)
+needs { classify.transport.Native, mcp.Native, image.Native, codemode.Native, swarm.Native, session.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+    // A retained cell's tool catalogue cannot inherit a new approval mode.
+    if codemode.has_chat_cells(s) { codemode.stop_chat_code(mut s) }
+    if s.guard.yolo || guardian.reviewing(s.guard) {
+        s.guard = guardian.State {}
+        s.notice = "Prompt approval mode enabled. Tool approvals will prompt."
+        return
+    }
+    // Unlike Go, a shortcut does not grant yolo when no reviewer is available.
+    if guardian.eligible(s.local_names) {
+        if guardian.prepare("chat", "auto", s.local_names, false, s.guard_path, watcher) is .Ok(next) {
+            if guardian.reviewing(next) && !next.yolo {
+                s.guard = next.clone()
+                s.notice = "Auto approval mode enabled. Tool requests will be reviewed by Guardian."
+                return
+            }
+        }
+    }
+    s.notice = "Guardian unavailable; using prompt mode"
+}
+
+priv fn idle_controls(mut s: app.chat.State, ctx: CommandContext, key: str) -> bool
+needs { config.Yaml, image.Native, mcp.Native, std.sys.Env } {
+    match key {
+        "<ctrl-l>" => model_picker(mut s, ctx.cfg),
+        "<ctrl-r>" => cycle_effort(mut s, ctx),
+        "<ctrl-s>" => toggle_search(mut s, ctx.path),
+        "<ctrl-t>" => {
+            if mcp_picker(mut s, ctx) is .Err(message) { s.notice = app.chat.command_label(message) }
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn busy_approval_key(mut s: app.chat.State) {
+    // Preparing a Guardian can itself borrow the active transport. Do not
+    // replace an in-flight decision's authority or auto-approve from a key.
+    s.approval_mode_pending = !s.approval_mode_pending
+    s.notice = if s.approval_mode_pending { "Approval mode will change after this turn" }
+        else { "Approval mode change cancelled" }
+}
+
+priv fn flush_approval_key(watcher: std.sys.SignalWatcher, mut s: app.chat.State)
+needs { classify.transport.Native, mcp.Native, image.Native, codemode.Native, swarm.Native, session.Native, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+    if !s.approval_mode_pending { return }
+    s.approval_mode_pending = false
+    approval_key(watcher, mut s)
+}
+
+pub fn keyboard_copy(mut s: app.chat.State, key: str) -> bool
+needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if selection_key(mut s, key) { reset_exit_key(mut s); return true }
+    if !s.panel.is_empty() { return false }
+    if key == "<ctrl-y>" { copy_latest(mut s); return true }
+    if key != "<ctrl-shift-c>" { return false }
+    let selected = edit_selection(s.edit)
+    if selected.start != selected.end {
+        let text = s.edit.text[selected.start..selected.end].clone()
+        copy_text(mut s, text, "selection")
+    }
+    true
+}
+
+pub fn busy_keyboard_copy(mut s: app.chat.State, key: str) -> bool needs { std.sys.Stdio } {
+    if selection_take(mut s, key) is .Some(text) { copy_live_text(mut s, text, "selection"); return true }
+    if selection_mouse(mut s, key) { return true }
+    if !s.panel.is_empty() { return false }
+    if key == "<ctrl-y>" { copy_while_streaming(mut s, []); return true }
+    if key != "<ctrl-shift-c>" { return false }
+    let selected = edit_selection(s.edit)
+    if selected.start != selected.end {
+        let text = s.edit.text[selected.start..selected.end].clone()
+        copy_live_text(mut s, text, "selection")
+    }
+    true
+}
+
+priv fn clipboard_text(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, 500000000)
+    let out = std.sys.run_bytes(cmd, EDIT_BYTES) catch { _ => return "" }
+    if out.truncated || out.timed_out || out.spawn.is_some() || out.status != .Code(0) { return "" }
+    key_paste_text(out.stdout.view_of())
+}
+
+// Read clipboard text only for a physical Ctrl+V. Its contents follow the
+// same paste size/sanitization/consent rules as a bracketed paste frame.
+pub fn clipboard_paste_key() -> str needs { std.sys.Process, std.sys.Env } {
+    let event = ""
+    if std.os.target() is .MacOs {
+        event = clipboard_text("pbpaste", [])
+    } else if std.os.target() is .Linux {
+        if !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() { event = clipboard_text("wl-paste", ["--no-newline"]) }
+        if event.is_empty() && !(std.sys.Env.var("DISPLAY") ?? "").is_empty() {
+            event = clipboard_text("xclip", ["-selection", "clipboard", "-o"])
+        }
+    }
+    if event.is_empty() { "<ignore>" } else { move event }
+}
+
+pub fn chat_scroll_key(mut s: app.chat.State, key: str) -> bool needs { render.markdown.Parser } {
+    if key == "<ctrl-up>" || key == "<ctrl-down>" {
+        let width = s.cols
+        let height = s.rows
+        tui.inspector.chat_jump(mut s, width, height, key == "<ctrl-up>")
+        return true
+    }
+    let step = match key {
+        "<wheel-up>" | "<wheel-down>" => 3,
+        "<page-up>" | "<page-down>" => std.num.max(s.rows, 6) - 5,
+        "<up>" | "<down>" if s.busy || s.edit.text.is_empty() => if s.busy && s.scroll > 0 { 5 } else { 1 },
+        _ => return false,
+    }
+    if key == "<page-up>" || key == "<wheel-up>" || key == "<up>" {
+        s.scroll = std.num.min(s.max_scroll, s.scroll + step)
+    } else { s.scroll -= std.num.min(s.scroll, step) }
+    true
+}

@@ -54,7 +54,7 @@ class Controls(Fixture):
         return self.probe_text
 
     def probe(self, server, tool, args, *, sid='', success=False):
-        self.probe_id = 'b7b-control-' + secrets.token_hex(8)
+        self.probe_id = 'control-' + secrets.token_hex(8)
         self.probe_prompt = 'Inspect one tool operation: ' + self.probe_id
         self.probe_tool, self.probe_args, self.probe_output = tool, args, None
         sid, text, result = plain_turn(server, self, self.probe_prompt, sid=sid)
@@ -66,7 +66,7 @@ class Controls(Fixture):
 
 @contextmanager
 def turn(server, fx, text, *, sid=''):
-    client = 'b7b-controls-' + secrets.token_hex(10)
+    client = 'controls-' + secrets.token_hex(10)
     payload = {'stream': True, 'include_server_tools': True, 'no_project': True,
                'agent': fx.agent, 'client_message_id': client, 'input': [
                    {'type': 'message', 'role': 'user', 'content': text, 'client_message_id': client}]}
@@ -265,7 +265,7 @@ def check_opt_out(binary):
 
 def chromium_history(server, fx, original, original_text, other, other_text):
     # Only ordinary browser navigation and bearer login against the real UI.
-    # Keep both Chromium and the Playwright driver in the B6a private /tmp home.
+    # Keep both Chromium and the Playwright driver in the web agent fixture's private /tmp home.
     with patch.dict(os.environ, fx.env, clear=True), sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path='/usr/bin/chromium', headless=True, env=fx.env,
             args=['--no-sandbox', '--disable-background-networking', '--no-proxy-server',
@@ -335,7 +335,7 @@ def check_failed_and_isolated(binary):
 
 
 def alarm(_signal, _frame):
-    raise TimeoutError('B7b controls exceeded the disposable test deadline')
+    raise TimeoutError('queue agent controls exceeded the disposable test deadline')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,106 @@
+namespace tools
+
+// Locally selectable tool names, including explicit opt-ins that Go does not
+// include in its standard `--tools all` expansion.
+pub fn local_tool_name(name: str) -> bool {
+    local_contains(LOCAL_ALL, name) || name == "inspect_media" || name == "update_plan"
+}
+
+priv struct WireToolDefinition {
+    name: str,
+    raw: str,
+    index: u64,
+    priority: u64,
+}
+
+priv fn ordered_definitions(source: std.json.Cursor, preferred: str) -> str fails { std.json.Bad, std.Malformed } {
+    let ranks: Map<str,u64> = Map.new()
+    let rank: u64 = 0
+    for name in preferred.split(",") {
+        if name.is_empty() || ranks.contains(name) { continue }
+        ranks.insert(name.clone(),rank)
+        rank += 1
+    }
+    let definitions: Vec<WireToolDefinition> = []
+    let cursor = source.clone()
+    while (cursor.next_elem()?) is .Some(definition) {
+        let name = definition.field("function")?.field("name")?.as_str()?
+        // encoding/json uses HTML-safe literal escaping even for RawMessage
+        // schemas. Replace only literal characters; leave existing escapes and
+        // numeric spelling untouched.
+        let raw = std.text.from_utf8_slice(definition.raw()?)?
+            .replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e")
+            .replace(" ", r"\u2028").replace(" ", r"\u2029")
+        let index = definitions.len()
+        let priority = ranks.get(name) ?? rank
+        definitions.push(WireToolDefinition { name, raw, index, priority })
+    }
+    // Preserve the adapter's relative order on an equal name. Admission and
+    // collision checks belong to the registrars, not request encoding.
+    definitions.sort_by { a, b => std.Ord.cmp(a.priority, b.priority).then(std.text.cmp(a.name, b.name)).then(std.Ord.cmp(a.index, b.index)) }
+    let out = "["
+    for definition in definitions {
+        if out.len() > 1 { out.push(",") }
+        out.push(definition.raw)
+    }
+    out.push("]")
+    out
+}
+
+priv fn order_request_tools(body: str, preferred: str) -> Result<str,str> fails { std.json.Bad, std.Malformed } {
+    let fields = std.json.Cursor.new(body)
+    let out = "{"
+    let found = false
+    while (fields.next_field()?) is .Some(field) {
+        if out.len() > 1 { out.push(",") }
+        let key = field.key_str()?
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key == "tools" {
+            if found || field.value.kind()? != .Array { return .Err("invalid tool registry in request") }
+            found = true
+            out.push(ordered_definitions(field.value, preferred)?)
+        } else {
+            out.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        }
+    }
+    if !found { return .Ok(body.clone()) }
+    out.push("}")
+    .Ok(move out)
+}
+
+// Go ask uses engine.ToolRegistry.AllSpecs name order. Chat first preserves
+// the explicitly selected local tools and then appends AllSpecs extras.
+// Do not rebuild function definitions: adapters may have added scoped schemas.
+pub fn order_request(body: str, preferred: str = "") -> Result<str,str> {
+    order_request_tools(body, preferred) catch { _ => .Err("invalid tool registry in request") }
+}
+
+// Go ParseToolsFlag keeps explicit names and expands all to the descriptor
+// order, before registration appends companion and automatically added specs.
+pub fn selection_order(value: str) -> str {
+    let raw = value.trim()
+    if raw == "none" { return "" }
+    if raw == "all" || raw == "*" {
+        return "read_file,write_file,edit_file,unified_diff,shell,grep,glob,view_image,show_media,image_generate,ask_user,spawn_agent,wait_agent,continue_agent,cancel_agent,list_agents,queue_agent,wait_for_jobs,run_agent_script,initiate_handover"
+    }
+    let selected: Vec<str> = []
+    for name in raw.split(",") {
+        let trimmed = name.trim()
+        if !trimmed.is_empty() { selected.push(if trimmed == "show_image" { "show_media" } else { trimmed }) }
+    }
+    std.text.join(selected, ",")
+}
+
+test "tool registry orders combined request definitions by name" {
+    let a = r#"{"type":"function","function":{"name":"ask_user","parameters":{"type":"object"}}}"#
+    let z = r#"{"type":"function","function":{"name":"write_file","parameters":{"x":1e+02}}}"#
+    let messages = r#"[{"role":"user","content":"tools: 雪"}]"#
+    assert order_request("{\"messages\":$messages,\"tools\":[$z,$a]}") == .Ok("{\"messages\":$messages,\"tools\":[$a,$z]}")
+    assert order_request("{ \"messages\" : $messages }") == .Ok("{ \"messages\" : $messages }")
+    assert order_request("{\"tools\":[$a,$z]}", "write_file") == .Ok("{\"tools\":[$z,$a]}")
+    assert order_request(r#"{"tools":null}"#).is_err()
+    let raw = r#"{"tools":[{"type":"function","function":{"name":"edit_file","description":"match <<<elided>>> & text"}}]}"#
+    let escaped = r#"{"tools":[{"type":"function","function":{"name":"edit_file","description":"match \u003c\u003c\u003celided\u003e\u003e\u003e \u0026 text"}}]}"#
+    assert order_request(raw) == .Ok(escaped)
+}

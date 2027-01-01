@@ -50,7 +50,7 @@ def check(binary):
             return 404, {'error': 'unexpected fixture endpoint'}
         return 200, packets, {'Content-Type': 'text/event-stream'}
 
-    with tempfile.TemporaryDirectory(prefix='blood-a09-disabled-') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='blood-disabled-') as tmp, \
             mock_openai_server(respond) as server:
         root = Path(tmp).resolve()
         home = root / 'home'

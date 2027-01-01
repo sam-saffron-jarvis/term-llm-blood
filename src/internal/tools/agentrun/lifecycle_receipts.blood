@@ -1,0 +1,205 @@
+namespace tools.agentrun
+
+// Transient runner data does not replace the durable identity, generation or
+// delivery state. In particular, started alone is not saved assistant history.
+pub struct ChildView {
+    pub local: bool = false,
+    pub duration_ms: i64 = 0,
+    pub saved_history: bool = false,
+    pub history_unavailable: bool = false,
+    pub automatic_wake: bool = false,
+    pub watch_available: bool = false,
+    pub lifecycle_restricted: bool = false,
+    pub recovery: bool = false,
+    pub sessionless: bool = false,
+    pub notify_ignored: bool = false,
+    pub current_tool: str = "",
+    pub provider_activity: str = "",
+    pub interventions: Vec<str> = [],
+    pub intervention_disposition: str = "",
+    pub cancelled_by_user: bool = false,
+}
+
+pub fn child_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted" || status == "turn_limit"
+}
+
+pub fn child_resumable(run: session.AgentRun, view: ChildView) -> bool {
+    if view.lifecycle_restricted || view.history_unavailable { return false }
+    match run.status {
+        "completed" | "turn_limit" => true,
+        "cancelled" | "interrupted" => !view.recovery,
+        "failed" => !view.recovery && run.started && view.saved_history,
+        _ => false,
+    }
+}
+
+priv fn child_wake_policy(run: session.AgentRun) -> str {
+    if run.notify_origin.is_empty() { return "none" }
+    if run.notify_when_done { "eager" } else { "lifecycle" }
+}
+
+priv fn child_running_next(run: session.AgentRun, view: ChildView) -> str {
+    match run.status {
+        "awaiting_approval" => return "Resolve the pending approval in the host UI before waiting.",
+        "running_elsewhere" => return "Another host owns this run; revisit in a later turn rather than polling or duplicating it.",
+        "queued" | "running" => {
+            if !view.local { return "This run cannot be waited on here; revisit later rather than polling or duplicating it." }
+        },
+        _ => return "",
+    }
+    if view.automatic_wake && !view.lifecycle_restricted && !run.parent_session_id.is_empty() && !run.wake_suppressed &&
+       run.stop_reason != "parent_stopped" && run.collected_at.is_empty() && run.notified_at.is_empty() {
+        if run.notify_when_done && (run.notify_origin == "tui" || run.notify_origin == "web") {
+            return "Continue non-overlapping work or yield; the host wakes you when this child finishes."
+        }
+        if view.watch_available { return "The host wakes you when all children finish. For an earlier or subset wake, use wait_agent mode watch, then yield." }
+        return "The host wakes you when all children finish; continue non-overlapping work or yield."
+    }
+    "If you need this result now, block with wait_agent({\"agent_ids\":[${std.json.encode(run.agent_id)}],\"max_wait\":$CHILD_WAIT_SECONDS}); don't poll."
+}
+
+priv fn child_receipt_next(run: session.AgentRun, view: ChildView) -> str {
+    if view.sessionless { return "" }
+    if view.history_unavailable && child_terminal(run.status) { return "Child history is unavailable for continuation on this host." }
+    let resumable = child_resumable(run, ChildView { saved_history: view.saved_history })
+    if resumable && view.lifecycle_restricted { return "This lifecycle turn may collect results, but cannot start or continue child work." }
+    if resumable && view.recovery && (run.status == "failed" || run.status == "cancelled" || run.status == "interrupted") {
+        return "Obtain explicit human confirmation in a subsequent turn before restarting this work."
+    }
+    if run.status == "completed" { return "result is final; use continue_agent only if you have follow-up work" }
+    if resumable { return "continue_agent({\"agent_id\":${std.json.encode(run.agent_id)},\"instructions\":\"continue\"})" }
+    child_running_next(run, view)
+}
+
+priv fn child_quote(value: str) -> str {
+    std.json.encode(value).replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026").replace("\u{2028}", r"\u2028").replace("\u{2029}", r"\u2029")
+}
+
+priv fn child_field(mut fields: Vec<str>, key: str, value: str) {
+    fields.push("\"$key\":$value")
+}
+
+priv fn child_string(mut fields: Vec<str>, key: str, value: str, optional: bool = true) {
+    if !optional || !value.is_empty() { child_field(mut fields, key, child_quote(value)) }
+}
+
+priv fn child_number(mut fields: Vec<str>, key: str, value: u64, optional: bool = true) {
+    if !optional || value != 0 { child_field(mut fields, key, "$value") }
+}
+
+priv fn child_boolean(mut fields: Vec<str>, key: str, value: bool) {
+    child_field(mut fields, key, if value { "true" } else { "false" })
+}
+
+priv fn child_time(run: session.AgentRun) -> str {
+    if run.last_activity.is_empty() { "0001-01-01T00:00:00Z" } else { run.last_activity.clone() }
+}
+
+priv fn child_metadata(mut fields: Vec<str>, run: session.AgentRun, view: ChildView, list: bool = false) {
+    child_string(mut fields, "handle", run.handle)
+    child_string(mut fields, "label", run.label)
+    child_number(mut fields, "run_generation", run.run_generation)
+    child_string(mut fields, "configured_model", run.model)
+    child_string(mut fields, "cwd", run.base_dir)
+    child_number(mut fields, "turns_granted", run.turns_granted, !list)
+    child_string(mut fields, "wake_policy", child_wake_policy(run))
+    if list { child_string(mut fields, "provider_activity", view.provider_activity) }
+}
+
+priv fn child_receipt_fields(run: session.AgentRun, view: ChildView, status_only: bool, next_override: str = "") -> Vec<str> {
+    let fields: Vec<str> = []
+    child_string(mut fields, "agent_name", run.agent_name, false)
+    if !status_only {
+        child_string(mut fields, "output", run.output)
+        child_string(mut fields, "error", run.error)
+        if run.status == "failed" { child_string(mut fields, "type", "EXECUTION_FAILED") }
+        if view.local && view.duration_ms != 0 { child_field(mut fields, "duration_ms", "${view.duration_ms}") }
+    }
+    child_string(mut fields, "session_id", run.agent_id)
+    child_string(mut fields, "agent_id", run.agent_id)
+    child_metadata(mut fields, run, view)
+    child_string(mut fields, "status", run.status)
+    child_boolean(mut fields, "resumable", !view.sessionless && child_resumable(run, view))
+    if status_only { child_boolean(mut fields, "status_only", true) }
+    else {
+        child_string(mut fields, "next", if next_override.is_empty() { child_receipt_next(run, view) } else { next_override })
+        if view.notify_ignored && !view.sessionless && !child_terminal(run.status) { child_string(mut fields, "notice", "notify_when_done was ignored on this host") }
+    }
+    child_number(mut fields, "turns_used", run.turns_used)
+    child_string(mut fields, "last_activity", child_time(run))
+    child_string(mut fields, "current_tool", view.current_tool)
+    child_string(mut fields, "provider_activity", view.provider_activity)
+    if !status_only {
+        if !view.interventions.is_empty() {
+            let items: Vec<str> = []
+            for item in view.interventions { items.push(child_quote(item)) }
+            child_field(mut fields, "interventions", "[${std.text.join(items, ",")}]")
+        }
+        child_string(mut fields, "intervention_disposition", view.intervention_disposition)
+        if view.cancelled_by_user { child_boolean(mut fields, "cancelled_by_user", true) }
+    }
+    move fields
+}
+
+pub fn child_receipt(run: session.AgentRun, view: ChildView = ChildView {}) -> str {
+    let fields = child_receipt_fields(run, view, false)
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn child_sorted_row(mut fields: Vec<str>) -> str {
+    fields.sort()
+    "{${std.text.join(fields, ",")}}"
+}
+
+pub fn child_status_row(run: session.AgentRun, view: ChildView = ChildView {}) -> str {
+    let fields = child_receipt_fields(run, view, true)
+    child_sorted_row(mut fields)
+}
+
+priv fn child_prompt_summary(prompt: str) -> str {
+    let text = prompt.trim()
+    let end = text.find("\n") ?? text.len()
+    if end <= 100 { return text[..end].clone() }
+    let boundary = text.floor_char_boundary(97)
+    let suffix = if boundary == 97 { "..." } else { "�..." }
+    "${text[..boundary]}$suffix"
+}
+
+pub struct ChildSnapshot {
+    pub run: session.AgentRun,
+    pub view: ChildView = ChildView {},
+    pub settled: bool = true,
+}
+
+pub fn child_list(parent: str, entries: [ChildSnapshot], status: str = "") -> str {
+    let rows: Vec<str> = []
+    for entry in entries {
+        let run = entry.run
+        let view = entry.view
+        if run.parent_session_id != parent || (!status.is_empty() && status != "all" && run.status != status) { continue }
+        let fields: Vec<str> = []
+        child_string(mut fields, "agent_id", run.agent_id, false)
+        child_string(mut fields, "agent_name", run.agent_name, false)
+        child_string(mut fields, "prompt_summary", child_prompt_summary(run.prompt), false)
+        child_string(mut fields, "status", run.status, false)
+        child_string(mut fields, "stop_reason", run.stop_reason, false)
+        child_boolean(mut fields, "resumable", child_resumable(run, view))
+        child_number(mut fields, "turns_used", run.turns_used, false)
+        child_string(mut fields, "last_activity", child_time(run))
+        child_boolean(mut fields, "collected", !run.collected_at.is_empty())
+        child_string(mut fields, "current_tool", view.current_tool, false)
+        child_metadata(mut fields, run, view, true)
+        rows.push(child_sorted_row(mut fields))
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+test "child lifecycle receipts match Go struct and sorted map projections" {
+    let run = session.AgentRun { agent_id: "child", parent_session_id: "p", agent_name: "developer", handle: "abcd2",
+        status: "completed", stop_reason: "completed", output: "<done&>", prompt: "  assignment\nignored", turns_granted: 10 }
+    assert child_receipt(run) == r#"{"agent_name":"developer","output":"\u003cdone\u0026\u003e","session_id":"child","agent_id":"child","handle":"abcd2","run_generation":1,"turns_granted":10,"wake_policy":"none","status":"completed","resumable":true,"next":"result is final; use continue_agent only if you have follow-up work","last_activity":"0001-01-01T00:00:00Z"}"#
+    assert child_status_row(run) == r#"{"agent_id":"child","agent_name":"developer","handle":"abcd2","last_activity":"0001-01-01T00:00:00Z","resumable":true,"run_generation":1,"session_id":"child","status":"completed","status_only":true,"turns_granted":10,"wake_policy":"none"}"#
+    assert child_list("p", [ChildSnapshot { run: run.clone() }]) == r#"[{"agent_id":"child","agent_name":"developer","collected":false,"current_tool":"","handle":"abcd2","last_activity":"0001-01-01T00:00:00Z","prompt_summary":"assignment","resumable":true,"run_generation":1,"status":"completed","stop_reason":"completed","turns_granted":10,"turns_used":0,"wake_policy":"none"}]"#
+    assert child_list("foreign", [ChildSnapshot { run: move run }]) == "[]"
+}

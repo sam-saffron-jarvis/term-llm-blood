@@ -92,7 +92,7 @@ def check(binary):
 
         do_GET = do_POST = do_CONNECT = do_HEAD = handle_request
 
-    with tempfile.TemporaryDirectory(prefix='blood-a34-zendeny-') as temp, \
+    with tempfile.TemporaryDirectory(prefix='blood-zendeny-') as temp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(temp)
         env = dict(TERM='dumb', NO_COLOR='1', LC_ALL='C.UTF-8', TERM_LLM_SKIP_UPDATE_CHECK='1')

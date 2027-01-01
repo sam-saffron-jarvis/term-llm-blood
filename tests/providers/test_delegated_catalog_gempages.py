@@ -89,7 +89,7 @@ def check(source):
 
         do_GET = do_POST = do_CONNECT = respond
 
-    with tempfile.TemporaryDirectory(prefix="a34-gempages-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="gempages-") as tmp, \
             HTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(tmp)
         bindir = root / "bin"

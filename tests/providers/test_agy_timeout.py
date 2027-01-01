@@ -92,7 +92,7 @@ def live(pid, start):
 
 
 def check(source):
-    with tempfile.TemporaryDirectory(prefix='a35-timeout-') as temp:
+    with tempfile.TemporaryDirectory(prefix='timeout-') as temp:
         root = Path(temp)
         env = dict(TERM='dumb', NO_COLOR='1', LC_ALL='C.UTF-8',
                    TERM_LLM_SKIP_UPDATE_CHECK='1')

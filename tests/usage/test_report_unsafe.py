@@ -116,6 +116,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
-    with TemporaryDirectory(prefix="a44-unsafe-") as directory:
+    with TemporaryDirectory(prefix="unsafe-") as directory:
         check(Path(sys.argv[1]).resolve(strict=True), Path(directory).resolve())
     print("OK: offline usage ignores unsafe leaves and rejects unsafe roots")

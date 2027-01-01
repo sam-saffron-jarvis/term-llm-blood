@@ -13,6 +13,7 @@ import struct
 import time
 import zlib
 
+from ask_driver import Ask, tool
 from chat_driver import Chat
 
 
@@ -100,8 +101,8 @@ def check():
         assert result.get("tool_call_id") == CALL_ID, result
         content = result.get("content")
         text = content if isinstance(content, str) else json.dumps(content)
-        assert "image/png" in text, result
-        assert "3x2" in text, result
+        assert text == (f"Image loaded: {FILE_NAME}\nFormat: image/png\n"
+                        f"Size: {len(png)} bytes\nDetail: auto"), result
 
         # The follow-up must carry the actual PNG bytes as a base64 data URL,
         # not just the textual metadata in the tool result message.
@@ -119,6 +120,62 @@ def check():
         assert s.quit() == 0, s.text[-900:]
 
 
+def check_batches(ask):
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+
+    first, second = make_png(), make_png(2, 3)
+    with TemporaryDirectory(prefix="outside-media-") as outside:
+        secret = Path(outside) / "secret.png"
+        secret.write_bytes(make_png(6, 4))
+        batch = [
+            ("img1", "view_image", {"file_path": "one.png", "detail": "high"}),
+            ("denied", "view_image", {"file_path": str(secret)}),
+            ("img2", "view_image", {"file_path": "two.png"}),
+            ("notes1", "read_file", {"path": "notes.txt"}),
+        ]
+        next_batch = [("notes2", "read_file", {"path": "notes.txt"})]
+        args = ("--tools", "view_image,read_file")
+        files = {"one.png": first, "two.png": second, "notes.txt": b"notes\n"}
+
+        def put_files(run):
+            for name, content in files.items():
+                (run.root / name).write_bytes(content)
+        if ask:
+            turns = [[tool(id, name, json.dumps(fields), i) for i, (id, name, fields) in enumerate(calls)]
+                     for calls in (batch, next_batch)] + [[FINAL]]
+            with Ask(args=args, turns=turns, question=PROMPT, start=.08, gap=.01) as run:
+                put_files(run)
+                assert run.finish() == 0, (run.stdout, run.stderr)
+                requests = run.requests
+        else:
+            turns = [{"calls": calls} for calls in (batch, next_batch)] + [[FINAL]]
+            with Chat(args=args, turns=turns, start=.02, gap=.01) as run:
+                put_files(run)
+                run.send(PROMPT + "\r")
+                run.expect(FINAL, timeout=8)
+                requests = run.requests
+                assert run.quit() == 0, run.text[-900:]
+        assert len(requests) == 3, requests
+        prefix = len(requests[0]["messages"])
+        middle = requests[1]["messages"][prefix:]
+        assert [msg["role"] for msg in middle] == ["assistant", "tool", "tool", "tool", "tool", "user"], middle
+        assert [msg["tool_call_id"] for msg in middle[1:5]] == [call[0] for call in batch], middle
+        assert not middle[2]["content"].startswith("Image loaded:"), middle[2]
+        parts = middle[-1]["content"]
+        assert [part["type"] for part in parts] == ["image_url", "image_url"], parts
+        images = [part["image_url"] for part in parts]
+        assert [image["detail"] for image in images] == ["high", "auto"], images
+        assert [base64.b64decode(image["url"].split(",", 1)[1], validate=True)
+                for image in images] == [first, second], images
+        ending = requests[2]["messages"][prefix:]
+        assert ending[:-2] == middle, ending
+        assert [msg["role"] for msg in ending[-2:]] == ["assistant", "tool"], ending
+        assert ending[-1]["tool_call_id"] == "notes2", ending
+
+
 if __name__ == "__main__":
     check()
+    check_batches(ask=True)
+    check_batches(ask=False)
     print("OK: chat view_image sends PNG base64 attachment in followup")

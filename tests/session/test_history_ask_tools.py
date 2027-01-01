@@ -102,6 +102,7 @@ class AskToolPersistenceTest(unittest.TestCase):
             ATTACHMENT_NAME: f"{ATTACH_CANARY}\nattached context line\n",
         }
         args = (
+            "--porcelain",
             "--session-db",
             DB_NAME,
             "--tools",
@@ -124,9 +125,9 @@ class AskToolPersistenceTest(unittest.TestCase):
             code = run.finish(timeout=10)
             combined = run.stdout + run.stderr
             self.assertEqual(code, 0, (code, run.stdout, run.stderr))
-            # Completion output stays exactly the final visible response: no
-            # session ID announcement, preamble, or approval prompt.
-            self.assertEqual(run.stdout, f"{FINAL}\n".encode(), run.stdout)
+            # Go porcelain suppresses status rows, not prior assistant prose.
+            # Neither string should introduce session or approval diagnostics.
+            self.assertEqual(run.stdout, f"{PREAMBLE_CANARY}{FINAL}\n\n".encode(), run.stdout)
             self.assertEqual(run.stderr, b"", run.stderr)
             self.assertNotIn(b"Allow ", combined)
             self.assertNotIn(b"approval", combined.lower())

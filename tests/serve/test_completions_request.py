@@ -1,4 +1,4 @@
-"""Blood-only request admission tests for the A49 Chat Completions route."""
+"""Blood-only request admission tests for the Chat Completions route."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ from completions_fixture import Scenario
 
 ENDPOINT = '/audit/v1/chat/completions'
 JSON_HEADERS = {'Content-Type': 'application/json'}
-PROMPT = 'a49 request admission control'
+PROMPT = 'request admission control'
 MESSAGES = [{'role': 'user', 'content': PROMPT}]
 VALID = json.dumps({'messages': MESSAGES}).encode('utf-8')
 

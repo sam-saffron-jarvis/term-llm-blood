@@ -75,7 +75,7 @@ json_t *lv_settings(json_t *live) {
     size_t n = sizeof(family) - 1;
     int realtime = !strncmp(model, family, n) &&
                    (!model[n] || (model[n] == '-' && ascii_alnum((unsigned char)model[n + 1])));
-    if ((!realtime && strcmp(model, "gpt-live-1")) || !px_url(base, 1))
+    if ((!realtime && strcmp(model, "gpt-live-1")) || !proxy_valid_url(base, 1))
         return NULL;
 
     return json_pack("{s:s,s:s,s:s,s:s,s:s,s:b}", "model", model, "voice", voice, "instructions",

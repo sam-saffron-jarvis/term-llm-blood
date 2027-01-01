@@ -267,7 +267,7 @@ class SaveShapeTests(unittest.TestCase):
             proc.returncode, 0,
             f"{label}: ask exited {proc.returncode}; stderr={safe_preview(proc.stderr)}",
         )
-        expected = (reply + "\n").encode("utf-8")
+        expected = (reply + "\n\n").encode("utf-8")
         self.assertEqual(
             len(proc.stdout), len(expected),
             f"{label}: refused save changed normal output length",
@@ -493,7 +493,7 @@ class SaveShapeTests(unittest.TestCase):
                 appended.returncode, 0,
                 f"append ask exited {appended.returncode}; stderr={safe_preview(appended.stderr)}",
             )
-            expected_append = (V2_APPEND_REPLY + "\n").encode("utf-8")
+            expected_append = (V2_APPEND_REPLY + "\n\n").encode("utf-8")
             self.assertEqual(len(appended.stdout), len(expected_append), "append stdout length")
             self.assertTrue(appended.stdout == expected_append, "append stdout changed")
             self.assertEqual(
@@ -577,7 +577,7 @@ class SaveShapeTests(unittest.TestCase):
                 f"new-session ask exited {created.returncode}; "
                 f"stderr={safe_preview(created.stderr)}",
             )
-            expected_new = (V2_NEW_REPLY + "\n").encode("utf-8")
+            expected_new = (V2_NEW_REPLY + "\n\n").encode("utf-8")
             self.assertEqual(len(created.stdout), len(expected_new), "new-session stdout length")
             self.assertTrue(created.stdout == expected_new, "new-session stdout changed")
             self.assertEqual(

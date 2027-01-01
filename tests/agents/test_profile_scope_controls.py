@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""J52 scope and fail-closed controls against an isolated native executable."""
+"""Profile scope and fail-closed controls against an isolated native executable."""
 from contextlib import contextmanager
 import json
 import os
@@ -12,8 +12,8 @@ import time
 from chat_session_fixture import OfflineChat, Terminal
 
 
-NAME = 'j52-scope-probe'
-MARKER = 'J52-PRIVATE-FIXTURE'
+NAME = 'scope-probe'
+MARKER = 'PRIVATE-FIXTURE'
 SYSTEM = 'Only use this synthetic test prompt.\n'
 PLATFORM = 'platform_messages:\n  chat_developer_message: Test chat context.\n'
 SCOPE_ONLY = 'name: Scope test fixture\n' + PLATFORM
@@ -23,7 +23,7 @@ DONE = 'Control turn finished.'
 
 @contextmanager
 def fixture(binary):
-    with tempfile.TemporaryDirectory(prefix='j52-controls-', dir='/tmp') as directory:
+    with tempfile.TemporaryDirectory(prefix='controls-') as directory:
         with OfflineChat(binary, Path(directory), rows=32, cols=180) as peer:
             peer.env['TERM_LLM_OFFLINE'] = '1'
             peer.env['TERM_LLM_SKIP_UPDATE_CHECK'] = '1'
@@ -109,12 +109,18 @@ def tools(request):
 
 def check_scope(binary):
     with fixture(binary) as peer:
-        # Same installed bundle trusted for interactive chat must not be
-        # admitted by ask, agents show/list, explicit chat paths, or child lookup.
+        # ask reads every Go agent key; the chat message is not for ask. Explicit
+        # and search-path chat loading stay strict.
         user = install(peer)
         strict = ('unsupported requirement',)
-        refused_cli(peer, 'ask', '@' + NAME, PROMPT, expected=strict)
-        refused_cli(peer, 'agents', 'show', NAME, expected=strict)
+        peer.reply(DONE)
+        asked = subprocess.run([str(peer.binary), 'ask', '@' + NAME, PROMPT], cwd=peer.cwd, env=peer.env,
+                               stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
+        assert asked.returncode == 0 and DONE in asked.stdout, asked
+        assert not tools(peer.requests[-1]) and 'Test chat context.' not in json.dumps(peer.requests[-1]), asked
+        shown = subprocess.run([str(peer.binary), 'agents', 'show', NAME], cwd=peer.cwd, env=peer.env,
+                               stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
+        assert shown.returncode == 0 and 'Scope test fixture' in shown.stdout, shown
         refused_chat(peer, 'explicit installed path', '--agent', str(user), expected=strict)
         alternate = peer.home.parent / 'alternate'
         config(peer, f'\nagents:\n  use_builtin: false\n  search_paths: [{json.dumps(str(alternate))}]\n')
@@ -125,15 +131,15 @@ def check_scope(binary):
                      expected=('agent not found',))
         listing = subprocess.run([str(peer.binary), 'agents', '--user'], cwd=peer.cwd, env=peer.env,
                                  stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5)
-        assert listing.returncode == 0 and NAME not in listing.stdout, listing
+        assert listing.returncode == 0 and NAME in listing.stdout, listing
 
         install(peer, 'unsafe-shadow', metadata='name: Safe lower priority fallback\n', root=alternate)
         shadow = settings(peer) / 'agents' / 'unsafe-shadow'
         shadow.symlink_to(alternate / shadow.name, target_is_directory=True)
         refused_chat(peer, 'unsafe registry shadow does not fall back', '@unsafe-shadow', expected=('unsafe',))
-        assert not peer.requests, peer.requests
+        assert len(peer.requests) == 1, peer.requests
 
-        # Parent tool opt-in does not make a J52 bundle usable by the child
+        # Parent tool opt-in does not make a profile bundle usable by the child
         # resolver. A real child inference would appear before the follow-up.
         peer.tool('spawn_agent', {'agent_name': NAME, 'prompt': 'Child-only marker.',
                                   'cwd': '.', 'wait': 5})
@@ -146,7 +152,7 @@ def check_scope(binary):
             tty.expect(DONE)
             tty.send(b'/quit\r')
             tty.finish()
-        first, second = peer.requests
+        first, second = peer.requests[1:]  # after the ask above
         assert 'spawn_agent' in tools(first), first
         assert second['messages'][-1]['role'] == 'tool', second
         assert 'child startup validation failed' in second['messages'][-1]['content'], second
@@ -168,7 +174,7 @@ def check_settings(binary):
                                         '      description: Fixture script\n      call: json\n'
                                         '      script: ../outside.sh\n      input: {type: object}\n'),
             'tools-typo': f'tools: {{enabled: [{MARKER}]}}\n',
-            'default-prompt-env': 'default_prompt: "{{env:J52_TEST_VALUE}}"\n',
+            'default-prompt-env': 'default_prompt: "{{env:SCOPE_TEST_VALUE}}"\n',
             'wrong-platform-type': 'platform_messages: {chat_developer_message: [not, a, string]}\n',
         }
         for label, metadata in cases.items():
@@ -185,10 +191,10 @@ def check_settings(binary):
 def check_context(binary):
     with fixture(binary) as peer:
         target = put(peer.home.parent / 'outside.md', MARKER)
-        peer.env['J52_TEST_VALUE'] = MARKER
+        peer.env['SCOPE_TEST_VALUE'] = MARKER
         rejected = ('context', 'template', 'directive', 'unsupported', 'unsafe', 'memory file is missing')
         for label, directive in {
-            'env': '{{env:J52_TEST_VALUE}}',
+            'env': '{{env:SCOPE_TEST_VALUE}}',
             'relative-traversal': '{{file:memory/../outside.md}}',
             'absolute-file': '{{file:' + str(target) + '}}',
             'unlisted-file': '{{file:memory/arbitrary.md}}',
@@ -222,6 +228,7 @@ def check_authority(binary):
         manifest = SCOPE_ONLY + '''\
 shell: {auto_run: true, allow: ['*']}
 spawn: {max_parallel: 6, max_swarm_parallel: 50}
+search: true
 '''
         bundle = install(peer, metadata=manifest + '''\
 tools:
@@ -256,7 +263,9 @@ tools:
             initial = peer.wait_request(index)
             # Manifest restricts broad CLI selection; preferences then remove
             # write_file. Inactive Go spawn limits suppress the child family.
-            assert tools(initial) == {'read_file', 'shell'}, initial
+            # Go automatically offers manage_workspace with a path-capable
+            # tool (registry.go); it cannot expand access without approval.
+            assert tools(initial) == {'read_file', 'shell', 'manage_workspace'}, initial
             with peer.cv:
                 assert not peer.cv.wait_for(lambda: len(peer.requests) > index + 1, timeout=.2)
             assert not marker.exists(), 'profile metadata executed the shell before approval'
@@ -268,7 +277,9 @@ tools:
         assert len(peer.requests) == index + 2, peer.requests
         receipt = peer.requests[index + 1]['messages'][-1]
         assert receipt['role'] == 'tool' and receipt['tool_call_id'] == f'call-{index}', receipt
-        assert 'denied' in receipt['content'].lower() and MARKER not in receipt['content'], receipt
+        # Go shell.go returns the submitted command as the refusal preview;
+        # only the denied action could have created the file checked above.
+        assert receipt['content'] == f"Error [PERMISSION_DENIED]: command not allowed: {action['command']}", receipt
 
         # An allowlist made solely of recognized but inactive tools stays a
         # restrictive ceiling; filtering it to empty must not mean no ceiling.
@@ -290,4 +301,4 @@ if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve(strict=True)
     for check in (check_scope, check_settings, check_context, check_authority):
         check(binary)
-        print(f'OK: J52 {check.__name__}', flush=True)
+        print(f'OK: profile scope {check.__name__}', flush=True)

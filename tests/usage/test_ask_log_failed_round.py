@@ -12,9 +12,9 @@ import tempfile
 from threading import Thread
 
 
-QUESTION = "Synthetic A43 failed-round question."
-ANSWER = "Synthetic A43 streamed reply."
-RAW_MARKER = "A43-RAW-MALFORMED-FRAME"
+QUESTION = "Synthetic failed-round question."
+ANSWER = "Synthetic streamed reply."
+RAW_MARKER = "RAW-MALFORMED-FRAME"
 COUNTS = (120, 30)
 
 
@@ -23,7 +23,7 @@ def sse(event):
 
 
 def provisional_stream():
-    chunk = {"id": "fixture-a43", "object": "chat.completion.chunk", "model": "fixture"}
+    chunk = {"id": "fixture-usage", "object": "chat.completion.chunk", "model": "fixture"}
     return b"".join((
         sse(dict(chunk, choices=[{"index": 0, "delta": {"role": "assistant", "content": ANSWER},
                                   "finish_reason": None}])),
@@ -130,7 +130,7 @@ def check_run(binary, root, label, tail, error, short_http=False):
     assert seqs == list(range(seqs[0], seqs[0] + len(seqs))), (label, seqs)
     assert "".join(e["text"] for e in events if e["type"] == "text.delta") == ANSWER, label
     stats = events[-2]
-    assert stats["llm_calls"] == 1 and stats["tool_calls"] == 0, (label, stats)
+    assert stats["llm_calls"] == int(error is None) and stats["tool_calls"] == 0, (label, stats)
     usages = [e for e in events if e["type"] == "usage"]
     errors = [e for e in events if e["type"] == "error"]
 
@@ -158,7 +158,7 @@ def main():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
     binary = Path(sys.argv[1]).resolve(strict=True)
     malformed = b'data: {"choices":["' + RAW_MARKER.encode("ascii") + b'"\n\n'
-    with tempfile.TemporaryDirectory(prefix="a43-failed-round-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="failed-round-") as tmp:
         root = Path(tmp).resolve()
         check_run(binary, root / "control", "control", b"data: [DONE]\n\n", None)
         check_run(binary, root / "malformed", "malformed", malformed, "malformed ask stream event")

@@ -50,7 +50,7 @@ def redact(value):
 
 def sse_reply():
     base = {
-        "id": "chatcmpl-a11-sdk",
+        "id": "chatcmpl-sdk",
         "object": "chat.completion.chunk",
         "created": 1767000000,
         "model": MODEL,
@@ -469,7 +469,7 @@ def check(binary):
     sdk = binary.resolve().parent / SDK_SIBLING
     assert sdk.is_file(), f"missing staged sibling provider SDK executable: {sdk}"
 
-    with tempfile.TemporaryDirectory(prefix="blood-a11-sdk-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-sdk-") as tmp:
         root = Path(tmp).resolve()
         with running_fixture() as fixture:
             port = fixture.httpd.server_address[1]

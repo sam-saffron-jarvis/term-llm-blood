@@ -118,5 +118,5 @@ def exercise(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a42-readonly-") as work:
+    with tempfile.TemporaryDirectory(prefix="readonly-") as work:
         exercise(Path(sys.argv[1]), Path(work).resolve())

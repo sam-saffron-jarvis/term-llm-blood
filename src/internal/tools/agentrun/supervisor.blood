@@ -70,11 +70,11 @@ pub fn background_team_handle(handle: str) -> bool {
 pub fn background_team_launch(roster: tools.workspace.Roster, path: str, base: str, workspace: i64, cap: u64) -> Result<str,str>
 needs { swarm.Native } {
     let payload = background_team_packets(roster, path, base, workspace, cap)?
-    let handle = swarm.native("b3_team_start", payload, if workspace < 0 { 0 } else { workspace.to_u64() + 1 })?
+    let handle = swarm.native("background_team_start", payload, if workspace < 0 { 0 } else { workspace.to_u64() + 1 })?
     if !background_team_handle(handle) { return .Err("background team launch acknowledgement invalid; do not retry") }
     // Once start has returned a valid handle, never turn a secondary read
     // error into a launch error; the caller must retain the live handle.
-    match swarm.native("b3_team_status", handle) {
+    match swarm.native("background_team_status", handle) {
         .Ok(receipt) if !receipt.is_empty() => .Ok(receipt),
         _ => {
             let id = std.json.encode(handle)
@@ -84,16 +84,16 @@ needs { swarm.Native } {
 }
 
 pub fn background_team_tick() -> () needs { swarm.Native } {
-    let _ = swarm.native("b3_team_tick")
+    let _ = swarm.native("background_team_tick")
 }
 
 pub fn background_team_reset() -> () needs { swarm.Native } {
-    let _ = swarm.native("b3_team_reset")
+    let _ = swarm.native("background_team_reset")
 }
 
 pub fn background_team_busy() -> bool needs { swarm.Native } {
     // Unknown lifecycle state isn't permission to start competing workers.
-    !(swarm.native("b3_team_busy") is .Ok("0"))
+    !(swarm.native("background_team_busy") is .Ok("0"))
 }
 
 priv const BACKGROUND_BAD_TEAM_CONTROL: str = "invalid background team control arguments"
@@ -183,16 +183,22 @@ fails { std.sys.IoError } {
     }
     let _ = codemode.chat_signal(watcher)?
     let events: Vec<std.sys.PollEvent> = []
-    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))?
-    let _ = codemode.chat_signal(watcher)?
-    for event in events {
-        if event.token.raw != 1 { continue }
-        if event.error || event.hangup { return .Err("exit") }
-        if !event.readable { continue }
-        let .Ok(key) = tui.chat.editor_key(mut s.paste) else { return .Err("exit") }
-        if key == "<eof>" { return .Err("exit") }
-        if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
-        app.chat.transfer_input(mut s, key)
+    // Do not drip a queued command into a cell one key per timer tick.
+    // Bound one drain so a paste cannot starve the callback supervisor.
+    for i in 0..64 {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(if i == 0 { wait_ns } else { 0 }))?
+        let _ = codemode.chat_signal(watcher)?
+        let read = false
+        for event in events {
+            if event.token.raw != 1 { continue }
+            if event.error || event.hangup { return .Err("exit") }
+            if !event.readable { continue }
+            let .Ok(key) = tui.chat.editor_key(mut s.paste) else { return .Err("exit") }
+            let _ = app.chat.busy_input(mut s, key)?
+            read = true
+        }
+        if !read { break }
     }
     let _ = tui.chat.draw(mut s)?
     .Ok(())
@@ -219,20 +225,20 @@ needs { swarm.Native, render.markdown.Parser, std.sys.Signals, std.sys.Poll, std
     let control = (background_team_control_parse(call) catch { _ => .Err(BACKGROUND_BAD_TEAM_CONTROL) })?
     let _ = codemode.chat_signal(watcher)?
     match call.name {
-        "cancel_agent" => swarm.native("b3_team_cancel", control.handle),
+        "cancel_agent" => swarm.native("background_team_cancel", control.handle),
         "continue_agent" => {
             let handle = control.handle
             let prompt = control.prompt
-            swarm.native("b3_team_steer", "$handle\n$prompt", control.member)
+            swarm.native("background_team_steer", "$handle\n$prompt", control.member)
         },
         "wait_agent" => {
             let timeout = if s.timeout == 0 { app.chat.TRANSFER_DEFAULT_NS } else { s.timeout }
             let deadline = std.num.min(std.sys.Clock.now() + control.wait * 1000000000, s.start + timeout)
             loop {
                 background_team_tick()
-                let status = swarm.native("b3_team_status", control.handle)?
+                let status = swarm.native("background_team_status", control.handle)?
                 if (background_team_terminal(status) catch { _ => .Err("invalid background team status") })? {
-                    return swarm.native("b3_team_receipt", control.handle)
+                    return swarm.native("background_team_receipt", control.handle)
                 }
                 let now = std.sys.Clock.now()
                 if now >= deadline { return .Ok(move status) }
@@ -243,7 +249,7 @@ needs { swarm.Native, render.markdown.Parser, std.sys.Signals, std.sys.Poll, std
     }
 }
 
-test "B3 team controls reject ambiguous handles and payloads before dispatch" {
+test "team controls reject ambiguous handles and payloads before dispatch" {
     let args = r#"{"handle":"team-4","generation":1,"member":"w02","prompt":"new scope\nnot a new grant"}"#
     let control = (background_team_control_parse(codemode.Call { id: "", name: "continue_agent", arguments: args.clone() })?).value()?
     assert control.handle == "team-4" && control.member == 1
@@ -261,7 +267,7 @@ test "B3 team controls reject ambiguous handles and payloads before dispatch" {
 }
 
 
-test "B3 sealed team jobs preserve each approved route and reject builders" {
+test "sealed team jobs preserve each approved route and reject builders" {
     let roster = tools.workspace.Roster {
         members: [
             swarm.Ready { id: "w01", agent: "developer", model: "gpt-6.2-sol-low", system: "one", prompt: "first", max_turns: 2 },

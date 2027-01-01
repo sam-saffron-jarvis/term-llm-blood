@@ -16,7 +16,7 @@ static json_t *discovery_routes(json_t *routes, json_t *grants, const char *id) 
     json_array_foreach(routes, i, route) {
         const char *name = js_text(route, "name");
         if (!json_is_true(json_object_get(route, "enabled")) ||
-            strcmp(js_text(route, "provider"), id) || !px_has(grants, name))
+            strcmp(js_text(route, "provider"), id) || !proxy_has(grants, name))
             continue;
 
         json_t *info = json_pack("{s:s,s:s,s:s,s:b}", "name", name, "local_prefix",
@@ -30,7 +30,7 @@ static json_t *discovery_routes(json_t *routes, json_t *grants, const char *id) 
     return out;
 }
 
-json_t *px_discovery(json_t *cfg, json_t *grants, int64_t rev) {
+json_t *proxy_discovery(json_t *cfg, json_t *grants, int64_t rev) {
     json_t *providers = json_object_get(cfg, "providers");
     json_t *routes = json_object_get(cfg, "routes");
     size_t count = json_object_size(providers);

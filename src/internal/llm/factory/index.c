@@ -10,7 +10,7 @@ enum {
 };
 
 static const char generic_type[] = "openai_compatible";
-extern int pv_delegated_mode(json_t *, const char *);
+extern int provider_delegated_mode(json_t *, const char *);
 
 static const char *index_string(json_t *value, size_t max)
 {
@@ -23,7 +23,7 @@ static const char *index_string(json_t *value, size_t max)
 static const char *index_model(json_t *value)
 {
     const char *s = index_string(value, INDEX_MODEL_MAX);
-    if (!s || !*s || !pv_valid_model(s) || strstr(s, "://") || !strncmp(s, "//", 2))
+    if (!s || !*s || !provider_valid_model(s) || strstr(s, "://") || !strncmp(s, "//", 2))
         return NULL;
     // Public model identifiers are single tokens, not URLs, globs or text.
     for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
@@ -64,16 +64,16 @@ static json_t *index_models(json_t *value, bool policy, bool *enabled)
 }
 
 // Named custom endpoints default to openai_compatible, like InferProviderType.
-static const PvSpec *index_spec(json_t *block, const PvSpec *builtin)
+static const ProviderSpec *index_spec(json_t *block, const ProviderSpec *builtin)
 {
     json_t *value = json_object_get(block, "type");
     if (!value || json_is_null(value)) return builtin;
     const char *type = index_string(value, INDEX_NAME_MAX);
     if (!type) return NULL;
-    return *type ? pv_spec(type) : builtin;
+    return *type ? provider_spec(type) : builtin;
 }
 
-static bool index_configured(const PvSpec *spec, bool declared)
+static bool index_configured(const ProviderSpec *spec, bool declared)
 {
     if (declared || !strcmp(spec->wire, "chatgpt")) return true;
     // Presence is metadata only; don't inspect the value or probe availability.
@@ -122,8 +122,79 @@ static void index_budgets(json_t *entry, json_t *block)
     else json_decref(limits);
 }
 
-static int index_add(json_t *index, const char *name, json_t *block, const PvSpec *spec,
-                     const PvSpec *named_direct, bool named_scoped)
+// Project only bounded selectors, never endpoints or credential values.
+static int index_fast_target(json_t *entry, json_t *block, const ProviderSpec *spec)
+{
+    const char *keys[] = {"fast_provider", "fast_model"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); ++i) {
+        json_t *value = json_object_get(block, keys[i]);
+        const char *text = index_string(value, INDEX_MODEL_MAX);
+        if (!text || !*text) continue;
+        size_t skip, end = 0;
+        while ((skip = provider_go_space((const unsigned char *)text)) != 0) text += skip;
+        for (size_t j = 0; text[j];) {
+            skip = provider_go_space((const unsigned char *)text + j);
+            if (skip) j += skip;
+            else end = ++j;
+        }
+        if (!end) continue;
+        char clean[INDEX_MODEL_MAX + 1];
+        memcpy(clean, text, end);
+        clean[end] = '\0';
+        if (i == 0 ? !provider_valid_name(clean) : !provider_valid_model(clean)) continue;
+        if (json_object_set_new(entry, keys[i], json_string(clean))) return -1;
+    }
+    const char *url = json_string_value(json_object_get(block, "url"));
+    const char *base = json_string_value(json_object_get(block, "base_url"));
+    bool stock = !url || !*url;
+    if (stock && base && *base) {
+        size_t n = strlen(base);
+        while (n && base[n-1] == '/') --n;
+        const char *ollama = "http://127.0.0.1:11434";
+        stock = !strcmp(spec->name, "ollama") && n == strlen(ollama) && !memcmp(base, ollama, n);
+    }
+    return json_object_set_new(entry, "stock_fast", json_boolean(stock));
+}
+
+// Expose only bounded identifiers from the configured catalog to the picker.
+static void index_model_controls(json_t *entry, json_t *block)
+{
+    const char *tier = index_string(json_object_get(block, "service_tier"), 64);
+    if (tier && *tier) {
+        bool token = true;
+        for (const unsigned char *p = (const unsigned char *)tier; *p; ++p)
+            if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                  (*p >= '0' && *p <= '9') || *p == '_' || *p == '-')) token = false;
+        if (token) json_object_set_new(entry, "service_tier", json_string(tier));
+    }
+    json_t *models = json_object_get(block, "models"), *efforts = json_object(), *aliases = json_array();
+    if (!efforts || !aliases) { json_decref(efforts); json_decref(aliases); return; }
+    for (size_t i = 0; i < json_array_size(models) && i < INDEX_MODELS_MAX; ++i) {
+        json_t *row = json_array_get(models, i);
+        const char *alias = index_model(json_object_get(row, "alias"));
+        const char *id = index_model(json_object_get(row, "id"));
+        if (alias) json_array_append_new(aliases, json_string(alias));
+        json_t *source = json_object_get(row, "reasoning_efforts"), *levels = json_array();
+        if (!levels) continue;
+        for (size_t j = 0; j < json_array_size(source) && j < 16; ++j) {
+            const char *level = index_model(json_array_get(source, j));
+            if (level && strlen(level) <= 24) json_array_append_new(levels, json_string(level));
+        }
+        const char *fallback = index_model(json_object_get(row, "default_reasoning_effort"));
+        if (json_array_size(levels)) {
+            json_t *value = json_pack("{s:O,s:s,s:s}", "levels", levels, "default", fallback ? fallback : "", "id", id ? id : "");
+            if (value && id) json_object_set(efforts, id, value);
+            if (value && alias) json_object_set(efforts, alias, value);
+            json_decref(value);
+        }
+        json_decref(levels);
+    }
+    if (json_object_size(efforts)) json_object_set_new(entry, "model_efforts", efforts); else json_decref(efforts);
+    if (json_array_size(aliases)) json_object_set_new(entry, "model_aliases", aliases); else json_decref(aliases);
+}
+
+static int index_add(json_t *index, const char *name, json_t *block, const ProviderSpec *spec,
+                     const ProviderSpec *named_direct, bool named_scoped)
 {
     json_t *flag = json_object_get(block, "enabled");
     bool enabled = !flag || json_is_null(flag) || json_is_true(flag);
@@ -152,30 +223,32 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
     json_decref(models);
     json_decref(allowed);
     if (!entry) return -1;
-    if ((named_direct && json_object_set_new(entry, "b8k_direct_family", json_string(named_direct->name))) ||
+    if ((named_direct && json_object_set_new(entry, "direct_family", json_string(named_direct->name))) ||
         (named_scoped && !strcmp(spec->name, "openai") &&
-         json_object_set_new(entry, "b8t_scoped_openai", json_true())) ||
+         json_object_set_new(entry, "scoped_openai", json_true())) ||
         (named_scoped && !strcmp(spec->name, "zen") &&
-         json_object_set_new(entry, "b8u_scoped_zen", json_true()))) {
+         json_object_set_new(entry, "scoped_zen", json_true()))) {
         json_decref(entry);
         return -1;
     }
+    if (index_fast_target(entry, block, spec)) { json_decref(entry); return -1; }
+    if (block) index_model_controls(entry, block);
     if (block && strcmp(spec->wire, "chatgpt")) index_budgets(entry, block);
     return json_object_set_new(index, name, entry);
 }
 
-json_t *pv_index(json_t *root)
+json_t *provider_index(json_t *root)
 {
     json_t *index = json_object();
     if (!index) return NULL;
     json_t *providers = json_object_get(root, "providers");
 
     // Always visit the builtins regardless of where custom blocks appear.
-    for (const PvSpec *builtin = pv_specs; builtin->name; ++builtin) {
+    for (const ProviderSpec *builtin = provider_specs; builtin->name; ++builtin) {
         if (!strcmp(builtin->name, generic_type)) continue;
         json_t *block = json_object_get(providers, builtin->name);
         if (block && !json_is_null(block) && !json_is_object(block)) continue;
-        const PvSpec *spec = index_spec(block, builtin);
+        const ProviderSpec *spec = index_spec(block, builtin);
         if (spec && index_add(index, builtin->name, block, spec, NULL, false)) goto fail;
     }
 
@@ -185,16 +258,16 @@ json_t *pv_index(json_t *root)
         const char *name = json_object_iter_key(it);
         size_t len = json_object_iter_key_len(it);
         if (!len || len > INDEX_NAME_MAX || memchr(name, '\0', len) ||
-            !pv_valid_name(name) || !strcmp(name, generic_type) || pv_spec(name)) continue;
+            !provider_valid_name(name) || !strcmp(name, generic_type) || provider_spec(name)) continue;
         json_t *block = json_object_iter_value(it);
         if (!json_is_object(block)) continue;
-        const PvSpec *spec = index_spec(block, pv_spec(generic_type));
+        const ProviderSpec *spec = index_spec(block, provider_spec(generic_type));
         if (!spec) continue;
-        const PvSpec *direct = named_direct_spec(root, name);
-        bool scoped = oc_named_scoped_spec(root, name) == spec ||
+        const ProviderSpec *direct = named_direct_spec(root, name);
+        bool scoped = opencode_named_scoped_spec(root, name) == spec ||
                       (!strcmp(spec->name, "zen") && zen_named_scoped(root, name));
         if (!strcmp(spec->name, "openai") && delegated_scoped_kind(root, name) &&
-            pv_delegated_mode(root, name) == 1 && pv_uses_sdk(root, name) == 1) scoped = true;
+            provider_delegated_mode(root, name) == 1 && provider_uses_sdk(root, name) == 1) scoped = true;
         if (index_add(index, name, block, spec, direct, scoped)) goto fail;
         ++custom;
     }

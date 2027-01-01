@@ -22,7 +22,7 @@ def model_for(name):
 
 
 def key_for(name):
-    return f"fixture-a11-{name}-key"
+    return f"fixture-{name}-key"
 
 
 def reply_for(name):
@@ -180,7 +180,7 @@ def clean_env(root):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a11-matrix-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="matrix-") as tmp, \
             loopback_server() as fixture:
         root = Path(tmp).resolve()
         base_url, requests, errors = fixture

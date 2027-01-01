@@ -34,9 +34,9 @@ static bool is(const uint8_t *data, size_t len, const char *text) {
 uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
                     size_t len, uint64_t slot, uint8_t *out, size_t cap) {
     if (!out || !cap) return 0;
-    const char *background_prefix = "b3_team_";
+    const char *background_prefix = "background_team_";
     if (op_len >= strlen(background_prefix) && !memcmp(op, background_prefix, strlen(background_prefix))) {
-        if (parent_active || child_checked || lt_child_mode() != 0)
+        if (parent_active || child_checked || tool_child_mode() != 0)
             return sw_error("background team requires an idle native parent launcher", out, cap);
         return background_team_dispatch(op, op_len, payload, len, slot, out, cap);
     }
@@ -54,12 +54,12 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
                 return sw_error("invalid approved builder scope", out, cap);
             if (len) memcpy(test, payload, len);
             test[len] = '\0';
-            n = sw_proc_begin_build(lt_img_root(), (int)slot, test, out, cap);
+            n = sw_proc_begin_build(tool_img_root(), (int)slot, test, out, cap);
         } else {
             if ((scoped_begin && (!is(payload, len, "board") || slot > INT_MAX)) ||
                 (len && !is(payload, len, "board")))
                 return sw_error("invalid swarm board selection", out, cap);
-            n = sw_proc_begin(lt_img_root(), scoped_begin ? (int)slot : -1, out, cap);
+            n = sw_proc_begin(tool_img_root(), scoped_begin ? (int)slot : -1, out, cap);
         }
         if (!n || out[0] != '+') return n;
         if (build_begin || len) {
@@ -84,16 +84,16 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
         return sw_packet(true, "4", 1, out, cap);
     if (is(op, op_len, "workspace_protect") && !slot && child_checked) {
         const char *workspace = sw_proc_workspace_root();
-        if (!workspace || lt_config || !len || len >= PATH_MAX || memchr(payload, 0, len) ||
-            !lt_child_root_valid(4, workspace))
+        if (!workspace || tool_config || !len || len >= PATH_MAX || memchr(payload, 0, len) ||
+            !tool_child_root_valid(4, workspace))
             return sw_error("cannot protect scoped worker configuration", out, cap);
         char path[PATH_MAX];
         memcpy(path, payload, len);
         path[len] = '\0';
-        lt_config = realpath(path, NULL);
-        if (!lt_config) return sw_error("cannot protect scoped worker configuration", out, cap);
+        tool_config = realpath(path, NULL);
+        if (!tool_config) return sw_error("cannot protect scoped worker configuration", out, cap);
         // Snapshot the sealed job's actual config/token before opening transport.
-        lt_config_child_protect_init();
+        tool_config_child_protect_init();
         return sw_packet(true, NULL, 0, out, cap);
     }
     if (child_checked && !slot) {
@@ -104,12 +104,12 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
             return build_team_child_dispatch(build_op, payload, len, 4, sw_proc_workspace_root(), out, cap);
     }
     if (is(op, op_len, "root_match") && !len && !slot && child_checked) {
-        if (!sw_proc_root_match(lt_img_root())) return sw_error("delegated proxy root changed", out, cap);
+        if (!sw_proc_root_match(tool_img_root())) return sw_error("delegated proxy root changed", out, cap);
         if (*build_team_child_mode()) {
             // The broker may resolve a relative --config during transport
             // startup. Discard its original cwd before enabling any tool.
             const char *workspace = sw_proc_workspace_root();
-            if (!workspace || !lt_config || !lt_child_root_valid(4, workspace) || fchdir(4) < 0)
+            if (!workspace || !tool_config || !tool_child_root_valid(4, workspace) || fchdir(4) < 0)
                 return sw_error("builder scope unavailable", out, cap);
             builder_ready = true;
         }

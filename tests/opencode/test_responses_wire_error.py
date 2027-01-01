@@ -14,7 +14,7 @@ FINAL = "Finished reading."
 
 def check(binary, fail):
     args = {"path": "notes.txt", "start_line": 1, "end_line": 1}
-    call_id = "call_a14_read"
+    call_id = "call_read"
     file_line = "actual content from the Responses fixture"
     with OC(binary) as f:
         (f.root / args["path"]).write_text(file_line + "\n", encoding="utf-8")
@@ -26,7 +26,7 @@ def check(binary, fail):
         f.turns = [rcall("read_file", args, ident=call_id), followup]
 
         result = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", SELECTOR, "Read line 1 of notes.txt.",
         )
         requests = [(r["method"], r["path"]) for r in f.requests]
@@ -50,7 +50,7 @@ def check(binary, fail):
             assert "HTTP 429" in result.stderr, result.stderr
         else:
             assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-            assert result.stdout == FINAL + "\n", result.stdout
+            assert result.stdout == FINAL + "\n\n", result.stdout
 
 
 if __name__ == "__main__":

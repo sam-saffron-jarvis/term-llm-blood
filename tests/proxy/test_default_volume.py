@@ -1,4 +1,4 @@
-"""A31 native HTTP keep-alive and large request-history export."""
+"""Native HTTP keep-alive and large request-history export."""
 import http.client
 import json
 import sys

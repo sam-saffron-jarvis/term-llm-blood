@@ -1,0 +1,53 @@
+namespace guardian
+
+// Go's Escalation record for one classify to LLM handoff, used to tune the
+// classifier later. The native side adds the version and time and decides
+// where, or whether, it is written.
+
+priv struct Second {
+    verdict: str = "",
+    error: str = "",
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    duration_ms: u64 = 0,
+}
+
+priv fn usage_json(input: u64, output: u64) -> str {
+    "{\"input_tokens\":$input,\"output_tokens\":$output,\"cached_input_tokens\":0,\"cache_write_tokens\":0}"
+}
+
+priv fn member(mut out: str, name: str, encoded: str) {
+    if !out.is_empty() { out.push(",") }
+    out.push("\"$name\":$encoded")
+}
+
+priv fn record_fields(using: Classifier, trace: Trace, second: Second) -> str {
+    let out = ""
+    if !trace.request.is_empty() { member(mut out, "classify_request", trace.request) }
+    member(mut out, "classify_request_sent", "${trace.sent}")
+    member(mut out, "min_confidence", number(using.min_confidence))
+    member(mut out, "classify_stage", app.ask.json_string(trace.stage))
+    if !trace.answers.is_empty() { member(mut out, "classify_answers", trace.answers.replace("\n", " ")) }
+    if trace.verdict is .Some(verdict) { member(mut out, "classify_decision", verdict_json(verdict)) }
+    if !trace.error.is_empty() { member(mut out, "classify_error", app.ask.json_string(trace.error)) }
+    member(mut out, "classify_model", app.ask.json_string(trace.model))
+    member(mut out, "classify_usage", usage_json(trace.input_tokens, trace.output_tokens))
+    member(mut out, "classify_duration_ms", "${trace.duration_ms}")
+    member(mut out, "fallback_provider", app.ask.json_string(using.fallback_provider))
+    member(mut out, "fallback_model", app.ask.json_string(using.fallback_model))
+    if !second.verdict.is_empty() { member(mut out, "fallback_decision", second.verdict) }
+    if !second.error.is_empty() { member(mut out, "fallback_error", app.ask.json_string(second.error)) }
+    member(mut out, "fallback_usage", usage_json(second.input_tokens, second.output_tokens))
+    member(mut out, "fallback_duration_ms", "${second.duration_ms}")
+    out
+}
+
+// Returns a warning to show, if writing failed for the first time. Logging
+// never changes the review result.
+priv fn escalate(using: Classifier, trace: Trace, second: Second) -> str needs { mcp.Native } {
+    let record = std.json.encode(record_fields(using, trace, second))
+    match tools.local_native("guard_log", "{\"record\":$record}") {
+        .Ok(reply) => { if reply == "ok" { "" } else { reply.clone() } },
+        .Err(_) => "",
+    }
+}

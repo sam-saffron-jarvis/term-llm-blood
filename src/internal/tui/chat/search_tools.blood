@@ -1,0 +1,118 @@
+namespace tui.chat
+
+pub fn search_active(s: app.chat.State) -> bool {
+    !s.web_muted && (s.native_search || tools.local_contains(s.local_names, "web_search") || tools.local_contains(s.local_names, "read_url"))
+}
+
+pub fn toggle_search(mut s: app.chat.State, path: str) needs { mcp.Native } {
+    if search_active(s) {
+        if tools.local_contains(s.local_names, "web_search") || tools.local_contains(s.local_names, "read_url") {
+            let names = ""
+            for name in s.local_names.split(",") {
+                if !web_tool(name) { names = llm.engine.web_names(names, name) }
+            }
+            match filter_search_specs(s.local_defs, false) {
+                .Ok(defs) => {
+                    if tools.local_native("web_disable", "{}") is .Err(message) {
+                        s.notice = app.chat.command_label(message)
+                        return
+                    }
+                    s.local_defs = defs.clone()
+                    s.local_names = move names
+                },
+                .Err(message) => { s.notice = app.chat.command_label(message); return },
+            }
+        }
+        s.web_muted = true
+        s.notice = "Web search disabled."
+        return
+    }
+    // A chat-local shortcut must not expand the approved profile, delegation,
+    // or continuity tool envelope or override an explicit --no-search.
+    if s.web_options.no_search || s.installed_agent_profile.is_some() || s.installed_profile_enabled ||
+        s.spawn_cap > 0 || s.swarm_cap > 0 || s.continuity_state.enabled {
+        s.notice = "Web search is disabled by this chat's tool policy."
+        return
+    }
+    let caps = llm.engine.web_capabilities(s.base, s.model_index, s.provider, s.model)
+    let defaults = match llm.engine.web_defaults(path, s.provider) {
+        .Ok(value) => value,
+        .Err(message) => { s.notice = app.chat.command_label(message); return },
+    }
+    let offered = llm.engine.web_tools(s.web_options, true, caps, defaults, s.web_disabled.view_of())
+    let added = ""
+    for name in offered.names.split(",") {
+        if name.is_empty() || tools.local_contains(s.local_names, name) { continue }
+        added = llm.engine.web_names(added, name)
+    }
+    if !added.is_empty() {
+        let result = tools.local_native("web_enable", "{\"names\":${std.json.encode(added)}}")
+        match result {
+            .Ok(defs) => {
+                let combined = merge_web_specs(s.local_defs, defs) catch { _ => "" }
+                if combined.is_empty() { s.notice = "Could not update the web tool catalog."; return }
+                s.local_defs = move combined
+                s.local_names = llm.engine.web_names(s.local_names, added)
+            },
+            .Err(message) => {
+                if !offered.native { s.notice = app.chat.command_label(message); return }
+            },
+        }
+    }
+    if !offered.native && offered.names.is_empty() { s.notice = "Web search is disabled by this chat's tool policy."; return }
+    s.native_search = offered.native
+    s.web_muted = false
+    s.notice = "Web search enabled."
+}
+
+priv fn merge_web_specs(existing: str, added: str) -> str fails { std.json.Bad } {
+    let out = "["
+    for body in [existing.clone(), added.clone()] {
+        if body.is_empty() { continue }
+        let rows = std.json.Cursor.new(body)
+        while (rows.next_elem()?) is .Some(row) {
+            if out.len() > 1 { out.push(",") }
+            let raw = providers.opencompat.raw_json(row) catch { _ => return "" }
+            out.push(raw)
+        }
+    }
+    out.push("]")
+    out
+}
+
+pub fn web_tool(name: str) -> bool { name == "web_search" || name == "read_url" }
+
+pub fn filter_search_specs(defs: str, enabled: bool) -> Result<str,str> {
+    if enabled || defs.is_empty() { return .Ok(defs.clone()) }
+    filter_search_defs(defs) catch { _ => .Err("cannot filter web tools") }
+}
+
+priv fn filter_search_defs(defs: str) -> Result<str,str> fails { std.json.Bad, providers.opencompat.RequestError } {
+    let out = "["
+    let rows = std.json.Cursor.new(defs)
+    while (rows.next_elem()?) is .Some(row) {
+        let name = row.field("function")?.field("name")?.as_str()?
+        if web_tool(name) { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(providers.opencompat.raw_json(row)?)
+    }
+    out.push("]")
+    .Ok(move out)
+}
+
+priv fn handle_search(mut s: app.chat.State, ctx: CommandContext, _call: SlashCall) -> Result<CommandResult,str> needs { mcp.Native } {
+    // Queued or pasted text did not personally authorize new network tools.
+    if ctx.pasted && !search_active(s) {
+        s.notice = "Type /search or press Ctrl+S to enable web search."
+        return .Ok(.Handled)
+    }
+    toggle_search(mut s, ctx.path)
+    .Ok(.Handled)
+}
+
+test "muted chat web tools are removed without changing ordinary tool schemas" {
+    let defs = r#"[{"type":"function","function":{"name":"read_url"}},{"type":"function","function":{"name":"read_file","description":"web_search"}},{"type":"function","function":{"name":"web_search"}}]"#
+    assert filter_search_specs(defs, true) == .Ok(defs.clone())
+    let filtered = filter_search_specs(defs, false).value()?
+    assert filtered == r#"[{"type":"function","function":{"name":"read_file","description":"web_search"}}]"#
+}

@@ -1,0 +1,154 @@
+namespace tui.chat
+
+// These are explicit attachment grants only. They never modify the model's
+// tools, agent scopes, or shell approval policy.
+priv struct ApprovedDirs {
+    directories: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ApprovedDirsWire {
+    approved_at: Option<str> = .None,
+    // Go marshals its nil slice as null after removing the final grant.
+    directories: Option<Vec<str>> = .None,
+}
+
+priv fn approval_file() -> Result<str, str> needs { std.sys.Env } {
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !data.is_empty() { return .Ok(std.path.join(data, "term-llm/approved_dirs.json")) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return .Err("cannot resolve the home directory") }
+    .Ok(std.path.join(home, ".local/share/term-llm/approved_dirs.json"))
+}
+
+priv fn approval_load(path: str) -> Result<ApprovedDirs, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 262144) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok(ApprovedDirs {}) }
+            return .Err("cannot read approved directories")
+        },
+    }
+    let text = raw.into_str() catch { _ => return .Err("invalid approved directories file") }
+    let list = std.json.decode<ApprovedDirsWire>(text) catch { _ => return .Err("invalid approved directories file") }
+    .Ok(ApprovedDirs { directories: list.directories ?? [] })
+}
+
+priv fn approved_dirs() -> Result<ApprovedDirs, str> needs { std.sys.Env, std.sys.Fs } {
+    approval_load(approval_file()?)
+}
+
+priv fn approved_path(list: ApprovedDirs, path: str) -> bool {
+    for dir in list.directories {
+        if dir.is_empty() || !std.path.is_abs(dir) || std.path.is_root(dir) { continue }
+        if path == dir || path.starts_with("$dir/") { return true }
+    }
+    false
+}
+
+priv fn approval_update(dir: str, add: bool) -> Result<bool, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() || !std.path.is_abs(dir) { return .Err("cannot resolve directory") }
+    if add && std.path.is_root(dir) { return .Err("cannot approve root directory") }
+    let path = approval_file()?
+    let parent = std.path.parent(path) catch { _ => return .Err("cannot resolve approval file directory") }
+    std.sys.Fs.make_dir_all(parent) catch { _ => return .Err("cannot create approval file directory") }
+    let lock = std.sys.Fs.try_lock_path(path) catch { _ => return .Err("cannot lock approved directories") }
+    let .Some(guard) = move lock else { return .Err("approved directories are busy; try again") }
+    defer { std.sys.Fs.Lock.release(move guard) }
+    let list = approval_load(path)?
+    let updated: Vec<str> = []
+    let found = false
+    let changed = false
+    for old in list.directories {
+        let absolute = if std.path.is_abs(old) { std.path.normalize(old) } else { "" }
+        let canonical = if absolute.is_empty() { "" } else { std.path.resolve(absolute) ?? absolute }
+        if old == dir || canonical == dir {
+            if !found && add { updated.push(dir.clone()) }
+            changed = changed || !add || found || old != dir
+            found = true
+        } else { updated.push(old.clone()) }
+    }
+    if !found {
+        if !add { return .Err("directory not in approved list: $dir") }
+        updated.push(dir.clone())
+        changed = true
+    }
+    if !changed { return .Ok(false) }
+    let when = app.ask.stamp()
+    let json = std.json.encode(ApprovedDirsWire { approved_at: .Some(when), directories: .Some(move updated) })
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(json)) catch { _ => return .Err("cannot save approved directories") }
+    .Ok(true)
+}
+
+priv fn reviewable_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 8192 { return false }
+    for c in path.chars() {
+        if key_hidden(c) || c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+// Go expands ~ and accepts paths with spaces without requiring shell quoting.
+priv fn attachment_path(raw: str, cwd: str) -> Result<str, str> needs { std.sys.Env } {
+    if !reviewable_path(raw) { return .Err("invalid path or control character in path") }
+    let value = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return .Err("cannot expand ~ without a home directory") }
+        if raw == "~" { home } else { std.path.join(home, raw[2..].clone()) }
+    } else { raw.clone() }
+    if std.path.is_abs(value) { return .Ok(std.path.normalize(value)) }
+    if !std.path.is_abs(cwd) { return .Err("cannot resolve the chat working directory") }
+    .Ok(std.path.normalize(std.path.join(cwd, value)))
+}
+
+priv fn dirs_command(mut s: app.chat.State, args: [str], pasted: bool, cwd: str) -> Result<str, str>
+needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if args.is_empty() {
+        let list = approved_dirs()?
+        if list.directories.is_empty() {
+            return .Ok("No approved directories. Use /dirs add <path> or attach a file to be prompted for approval.")
+        }
+        let text = "Approved Directories"
+        for dir in list.directories { text.push("\n- ${app.ask.status_single_line(dir)}") }
+        text.push("\n\n/dirs add <path> · /dirs remove <path>")
+        files_report(mut s, text)
+        return .Ok("")
+    }
+    let sub = std.text.ascii_lower_str(args[0])
+    let add = sub == "add"
+    if !add && sub != "remove" && sub != "rm" && sub != "delete" {
+        return .Err("Unknown subcommand: $sub. Usage: /dirs [add|remove <path>]")
+    }
+    if args.len() == 1 { return .Err(if add { "Usage: /dirs add <path>" } else { "Usage: /dirs remove <path>" }) }
+    if pasted { return .Err("Type /dirs directly to change attachment approvals; pasted or queued text cannot grant consent.") }
+    let raw = std.text.join(args[1..].to_vec(), " ")
+    let abs = attachment_path(raw, cwd)?
+    let canonical = std.path.resolve(abs) ?? abs
+    if !reviewable_path(canonical) { return .Err("resolved path contains an unsafe character") }
+    let _ = approval_update(canonical, add)?
+    .Ok(if add { "Approved directory: $raw" } else { "Removed approved directory: $raw" })
+}
+
+priv fn handle_dirs(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult, str>
+needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
+    let cwd = effective_directory(s)
+    s.notice = match dirs_command(mut s, call.args.view_of(), ctx.pasted, cwd) {
+        .Ok(text) => text.clone(),
+        .Err(text) => app.ask.status_single_line(text),
+    }
+    .Ok(.Handled)
+}
+
+test "chat recognizes Go's nil directory list and enforces directory boundaries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("chat-dirs")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("approved_dirs.json")?
+        std.sys.write_text(path, "{\"approved_at\":\"2026-08-22T12:34:56Z\",\"directories\":null}")?
+        let empty = approval_load(path).ok().get()?
+        assert empty.directories.is_empty()
+        let set = ApprovedDirs { directories: ["/work/root", "/"] }
+        assert approved_path(set, "/work/root/file") && approved_path(set, "/work/root")
+        assert !approved_path(set, "/work/root-next/file") && !approved_path(set, "/other")
+    }
+}

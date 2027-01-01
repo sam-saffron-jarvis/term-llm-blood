@@ -6,7 +6,7 @@ from web_chat_fixture import Chat
 def main():
     with Chat(sys.argv[1]) as c:
         prompt = 'A new chat replay test'
-        client = 'a18-new-chat-replay'
+        client = 'new-chat-replay'
 
         status, _, body = c.send(prompt, sid='', client=client)
         assert status == 200, (status, body)

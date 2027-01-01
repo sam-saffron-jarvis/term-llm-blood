@@ -120,7 +120,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def journey(executable):
-    with tempfile.TemporaryDirectory(prefix="a47-journey-") as temp:
+    with tempfile.TemporaryDirectory(prefix="journey-") as temp:
         root = Path(temp)
         dirs = {
             "HOME": root / "home",

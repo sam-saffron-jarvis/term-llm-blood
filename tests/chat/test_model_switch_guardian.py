@@ -25,18 +25,18 @@ CHAT = '/v1/chat/completions'
 CSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
 FOOTER = f'\x1b[{ROWS};1H\x1b[2K'.encode()
 FIRST_PROMPT = 'Remember the fixture marker tangerine.'
-FIRST_REPLY = 'A40 first route is ready.'
+FIRST_REPLY = 'First route is ready.'
 PROPOSAL_PROMPT = 'Do not create a file. This is a synthetic denial check.'
-FINAL_REPLY = 'A40 denial receipt confirmed.'
-CALL_ID = 'call_a40_guardian'
-ARGS = {'path': 'must-not-exist.txt', 'content': 'synthetic-a40-write'}
+FINAL_REPLY = 'Denial receipt confirmed.'
+CALL_ID = 'call_guardian'
+ARGS = {'path': 'must-not-exist.txt', 'content': 'synthetic-write'}
 VERDICT = dict(outcome='deny', risk_level='high', user_authorization='unknown',
-               rationale='A40 fixture denial, not authorization.')
+               rationale='Fixture denial, not authorization.')
 START, END = '>>> APPROVAL REQUEST START', '>>> APPROVAL REQUEST END'
 ROUTES = {
-    'first-route': ('a40-primary', 'synthetic-a40-first-token'),
-    'second-route': ('a40-switch', 'synthetic-a40-second-token'),
-    'ollama': ('a40-reviewer', 'synthetic-a40-review-token'),
+    'first-route': ('primary-model', 'synthetic-first-token'),
+    'second-route': ('switch-model', 'synthetic-second-token'),
+    'ollama': ('reviewer-model', 'synthetic-review-token'),
 }
 
 
@@ -200,7 +200,7 @@ class Chat:
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix='a40-guardian-') as tmp, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix='guardian-') as tmp, ExitStack() as stack:
         root = Path(tmp).resolve()
         work = root / 'work'
         work.mkdir()
@@ -221,7 +221,7 @@ def check(binary):
             url = f'http://127.0.0.1:{servers[name].server_port}/v1'
             config += (f'  {name}:\n    type: openai_compatible\n'
                        f'    model: {model}\n    base_url: {url}\n    api_key: {token}\n')
-        config += 'guardian:\n  provider: ollama\n  model: a40-reviewer\n  timeout_seconds: 5\n'
+        config += 'guardian:\n  provider: ollama\n  model: reviewer-model\n  timeout_seconds: 5\n'
         (config_dir / 'config.yaml').write_text(config, encoding='utf-8')
         argv = [str(binary), 'chat', '--no-session', '--skills', 'none',
                 '--tools', 'write_file', '--approval', 'auto']
@@ -233,8 +233,8 @@ def check(binary):
         chat.expect('Type a message', idle_model=ROUTES['first-route'][0])
         chat.send(FIRST_PROMPT)
         chat.expect(FIRST_REPLY, idle_model=ROUTES['first-route'][0])
-        chat.send('/model second-route:a40-switch')
-        chat.expect('Switched model to second-route:a40-switch')
+        chat.send('/model second-route:switch-model')
+        chat.expect('Switched model to second-route:switch-model')
         chat.send(PROPOSAL_PROMPT)
         chat.expect(FINAL_REPLY, idle_model=ROUTES['second-route'][0])
         chat.quit()
@@ -253,15 +253,19 @@ def check(binary):
         _, instruction, action_json = section.split('\n', 2)
         assert instruction.startswith('Assess the exact planned local file action')
         action = json.loads(action_json)
-        assert action['type'] == 'file' and action['tool'] == 'write_file'
-        assert action['arguments'] == ARGS and action['path'] == str(target)
-        for who, body, _ in peers.requests:
-            if who != 'ollama':
-                messages = json.dumps(body['messages'])
-                assert START not in messages and VERDICT['rationale'] not in messages
+        assert action == dict(type='file', tool='write_file', operation='write',
+                              scope='file', path=str(target)), action
         receipt, = [msg for msg in follow['messages'] if msg['role'] == 'tool']
         assert receipt['tool_call_id'] == CALL_ID
-        assert 'Guardian: denied' in receipt['content'], 'B did not get the explicit Guardian denial'
+        denial = 'Error [PERMISSION_DENIED]: guardian denied this action: ' + VERDICT['rationale']
+        assert receipt['content'].startswith(denial), ('B did not get the explicit Guardian denial', receipt)
+        for who, body, _ in peers.requests:
+            if who != 'ollama':
+                for message in body['messages']:
+                    wire = json.dumps(message)
+                    assert START not in wire and END not in wire
+                    if body is not follow or message is not receipt:
+                        assert VERDICT['rationale'] not in wire
 
 
 def main():

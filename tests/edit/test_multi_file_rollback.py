@@ -27,8 +27,8 @@ from multi_file_edit_fixture import Fixture
 
 
 NAMES = ("a.txt", "b.txt", "c.txt")
-BEFORE = (b"alpha-before-a41\n", b"beta-before-a41\n", b"gamma-before-a41\n")
-AFTER = (b"ALPHA-AFTER-A41\n", b"BETA-AFTER-A41\n", b"GAMMA-AFTER-A41\n")
+BEFORE = (b"alpha-before\n", b"beta-before\n", b"gamma-before\n")
+AFTER = (b"ALPHA-AFTER\n", b"BETA-AFTER\n", b"GAMMA-AFTER\n")
 
 
 def proposal(count):

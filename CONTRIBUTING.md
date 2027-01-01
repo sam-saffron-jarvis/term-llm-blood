@@ -55,6 +55,8 @@ use the checked-in assets. To refresh them, run
 `python3 scripts/generate/builtin_agents.py "$GO_CHECKOUT"` (requires PyYAML) or `python3 scripts/generate/web_assets.py "$GO_CHECKOUT"`
 (after building the upstream frontend), then review the output and notices.
 `python3 scripts/generate/codemode_prelude.py` updates the embedded wrapper from `src/internal/codemode/prelude.js`.
+`python3 scripts/generate/emoji_catalog.py "$GO_CHECKOUT"` indexes the pinned Unicode
+and gemoji catalog for native chat; it does not download anything.
 
 ## Make and verify changes
 

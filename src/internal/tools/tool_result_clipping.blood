@@ -41,6 +41,69 @@ pub fn truncate_tool_result_text(content: str, max_chars: u64) -> str {
     result
 }
 
+// Apply one limit across text parts, not one limit per part. Keep non-text
+// parts at their original positions and replace the stale plain-text fallback.
+priv fn truncate_tool_output(mut output: ToolOutput, max_chars: u64) {
+    let flattened = ""
+    for part in output.content_parts {
+        if part.kind == "text" { flattened.push(part.text) }
+    }
+    if flattened.is_empty() {
+        output.content = truncate_tool_result_text(output.content, max_chars)
+        return
+    }
+    let count = std.text.char_count(flattened)
+    if count <= max_chars {
+        output.content = move flattened
+        return
+    }
+    let head = max_chars / 2
+    let tail_start = count - (max_chars - head)
+    let lines: u64 = 1
+    let scalar: u64 = 0
+    for ch in flattened.chars() {
+        if scalar >= tail_start { break }
+        if scalar >= head && ch == '\n' { lines += 1 }
+        scalar += 1
+    }
+    let marker = tool_clip_truncation_marker(count - max_chars, lines)
+    let offset: u64 = 0
+    let marked = false
+    let clipped = ""
+    for part in mut output.content_parts {
+        if part.kind != "text" { continue }
+        let size = std.text.char_count(part.text)
+        let end = offset + size
+        let kept = ""
+        let prefix_end = if offset < head { std.num.min(size, head - offset) } else { 0 }
+        let suffix_start = if tail_start > offset { tail_start - offset } else { 0 }
+        let tail_byte = part.text.len()
+        let index: u64 = 0
+        for (byte, _) in part.text.char_indices() {
+            if index == suffix_start { tail_byte = byte }
+            if index == prefix_end { kept.push(part.text[..byte]) }
+            index += 1
+        }
+        if prefix_end == size && size > 0 { kept.push(part.text) }
+        if !marked && end >= head {
+            kept.push(marker)
+            marked = true
+        }
+        if end > tail_start { kept.push(part.text[tail_byte..]) }
+        clipped.push(kept)
+        part.text = move kept
+        offset = end
+    }
+    output.content = move clipped
+}
+
+/// Apply the engine's global limit first and its compaction limit second. A
+/// nonpositive limit disables that pass. Use only for non-JSON tool output.
+pub fn apply_tool_output_limits(mut output: ToolOutput, global_chars: i64, compaction_chars: i64) {
+    if global_chars > 0 { truncate_tool_output(mut output, global_chars.to_u64()) }
+    if compaction_chars > 0 { truncate_tool_output(mut output, compaction_chars.to_u64()) }
+}
+
 /// Apply the engine's global limit and then its compaction limit to text.
 /// A nonpositive limit disables that pass.
 pub fn apply_tool_output_text_limits(content: str, global_chars: i64, compaction_chars: i64) -> str {
@@ -49,8 +112,34 @@ pub fn apply_tool_output_text_limits(content: str, global_chars: i64, compaction
     } else {
         content.clone()
     }
-    if compaction_chars > 0 {
-        return truncate_tool_result_text(result, compaction_chars.to_u64())
-    }
     result
+}
+
+test "tool output clipping applies one rune limit and keeps media ordering" {
+    let output = ToolOutput { content: "stale and unbounded", is_error: true, timed_out: false, content_parts: [
+        ToolContentPart { kind: "text", text: "甲乙丙丁\n戊" },
+        ToolContentPart { kind: "image_data", text: "opaque" },
+        ToolContentPart { kind: "text", text: "uvwxyz" },
+    ] }
+    apply_tool_output_limits(mut output, 8, 0)
+    assert output.content == "甲乙丙丁\n[...4 chars truncated - 2 lines...]\nwxyz"
+    assert output.content_parts[0].text == "甲乙丙丁\n[...4 chars truncated - 2 lines...]\n"
+    assert output.content_parts[1].kind == "image_data" && output.content_parts[1].text == "opaque"
+    assert output.content_parts[2].text == "wxyz" && output.is_error
+}
+
+test "tool output clipping uses structured text over fallback and clips image-only fallback" {
+    let output = ToolOutput { content: "stale", is_error: false, timed_out: false, content_parts: [
+        ToolContentPart { kind: "text", text: "abc" },
+        ToolContentPart { kind: "image_data", text: "" },
+        ToolContentPart { kind: "text", text: "def" },
+    ] }
+    apply_tool_output_limits(mut output, 8, 0)
+    assert output.content == "abcdef"
+    apply_tool_output_limits(mut output, 0, 4)
+    assert output.content == "ab\n[...2 chars truncated - 1 lines...]\nef"
+    let image = ToolOutput { content: "12345", is_error: false, timed_out: false, content_parts: [ToolContentPart { kind: "image_data", text: "" }] }
+    apply_tool_output_limits(mut image, 0, 3)
+    assert image.content == "1\n[...2 chars truncated - 1 lines...]\n45"
+    assert image.content_parts.len() == 1 && image.content_parts[0].kind == "image_data"
 }

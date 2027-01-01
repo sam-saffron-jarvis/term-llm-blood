@@ -110,7 +110,7 @@ proxy:
 
 
 def main(source):
-    with tempfile.TemporaryDirectory(prefix="a34-pageerror-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pageerror-") as tmp:
         root = Path(tmp)
         exe = root / "bin" / "term-llm"
         exe.parent.mkdir()

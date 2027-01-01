@@ -1,0 +1,110 @@
+namespace app.serve.childlifecycle
+
+// Only an authenticated managed child with the inherited socket can ask.
+pub fn child_approval_available() -> bool needs { mcp.Native } {
+    process("approval_available", "").is_ok()
+}
+
+pub fn child_approval_request(watcher: std.sys.SignalWatcher, call: str) -> bool
+needs { mcp.Native, std.sys.Clock, std.sys.Signals } {
+    if process("approval_send", call).is_err() { return false }
+    let until = std.sys.Clock.now() + 60000000000
+    while std.sys.Clock.now() < until {
+        if (std.sys.Signals.try_recv(watcher) catch { _ => break }).is_some() { break }
+        let status = process("approval_read", "").ok() ?? "denied"
+        if status == "allowed" { return true }
+        if status != "pending" { return false }
+        std.time.sleep(std.time.millis(20))
+    }
+    // Any subsequent byte was for the expired request, not a later call.
+    let _ = process("approval_abort", "")
+    false
+}
+
+pub fn child_approval_take(call: str) -> bool needs { mcp.Native } {
+    process("approval_take",call).is_ok()
+}
+
+// Process one modal at a time. The parent owns its own terminal; the child
+// receives only a one-shot decision over its dedicated descriptor. The
+// allowance starts neither a tool in the parent nor a new child process.
+pub fn terminal_approval(watcher: std.sys.SignalWatcher, deadline_ns: u64 = 0, chat: bool = false) -> Result<bool,str>
+needs { mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) { return .Ok(false) }
+    let wire = process("approval_next", "", 32 * 1024)?
+    if wire.is_empty() { return .Ok(false) }
+    let pending = std.json.Cursor.new(wire)
+    let id = pending.str_or("id", "") catch { _ => "" }
+    if id.is_empty() { return .Err("Invalid private approval ID") }
+    let allow = false
+    defer { let _ = process("approval_reply", "{\"id\":${std.json.encode(id)},\"allow\":$allow}") }
+    let call = pending.field("call") catch { _ => return .Ok(true) }
+    let name = call.str_or("name", "") catch { _ => "" }
+    let raw = approval_raw(call,"arguments")
+    let shown_agent = approval_raw(pending,"agent")
+    let shown_cwd = approval_raw(pending,"cwd")
+    if shown_agent.is_empty() || shown_cwd.is_empty() { return .Ok(true) }
+    let note = "Child $shown_agent (worker $id)\nWorking directory: $shown_cwd\nThis authorizes only the displayed call."
+    let local_deadline = std.sys.Clock.now() + 60000000000
+    let until = if deadline_ns == 0 { local_deadline } else { std.num.min(local_deadline,deadline_ns) }
+    let result = terminal_decision(watcher,id,name,raw,note,until,chat)?
+    allow = result
+    .Ok(true)
+}
+
+pub fn chat_terminal_approval(watcher: std.sys.SignalWatcher, mut s: app.chat.State, deadline_ns: u64 = 0) -> Result<bool,str>
+needs { mcp.Native, render.markdown.Parser, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    if !s.native_children || s.paste.active || s.paste.opener != 0 { return .Ok(false) }
+    let shown = terminal_approval(watcher,deadline_ns,true)?
+    if shown {
+        s.previous = ""
+        let _ = tui.chat.draw(mut s)?
+    }
+    .Ok(shown)
+}
+
+priv fn approval_raw(doc: std.json.Cursor, key: str) -> str {
+    try { std.text.from_utf8_slice(doc.field(key)?.raw()?)? } catch { _ => "" }
+}
+
+priv fn terminal_decision(watcher: std.sys.SignalWatcher, id: str, name: str, args: str,
+    note: str, until: u64, chat: bool) -> Result<bool,str>
+needs { mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let input = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move input) }
+    let mode = std.sys.Tty.raw_mode(input) catch { _ => return .Ok(false) }
+    // Restore before authorizing; failure to restore is not consent.
+    let result = terminal_read(watcher,id,name,args,note,until,chat)
+    std.sys.Tty.restore(input,mode) catch { _ => return .Ok(false) }
+    result
+}
+
+priv fn terminal_read(watcher: std.sys.SignalWatcher, id: str, name: str, args: str,
+    note: str, until: u64, chat: bool) -> Result<bool,str>
+needs { mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    while std.sys.Clock.now() < until && process("approval_live",id).is_ok() {
+        let size = ui.ui_size()
+        let cols = std.num.max(2,size.cols.to_u64()) - 1
+        let base = mcp.confirm(name,args,cols,size.rows.to_u64(),false,note)
+        let frame = if name == "edit_file" { ui.tooldisplay.approval_edit_frame(base,args,cols,size.rows.to_u64()) } else { base }
+        if frame.is_empty() || mcp.Native.prompt() == 0 { return .Ok(false) }
+        if chat { let _ = ui.info.draw(frame,"")? }
+        else { let _ = ui.write("\r\n${frame.replace("\n","\r\n")}\r\n")? }
+        while std.sys.Clock.now() < until && process("approval_live",id).is_ok() {
+            let ready = ui.await_input(watcher,size,true) catch { _ => return .Ok(false) }
+            if ready.is_none() { return .Err("interrupted") }
+            let current = ui.ui_size()
+            if current.cols != size.cols || current.rows != size.rows { break }
+            if ready != .Some(true) { continue }
+            let key = tui.chat.chat_key()?
+            if key == "<eof>" { return .Err("exit") }
+            if key == "<ctrl-c>" { return .Err("interrupted") }
+            if key != "y" && key != "Y" { return .Ok(false) }
+            let after = ui.ui_size()
+            if after.cols != size.cols || after.rows != size.rows { break }
+            if (std.sys.Signals.try_recv(watcher) catch { _ => return .Ok(false) }).is_some() { return .Err("interrupted") }
+            return .Ok(std.sys.Clock.now() < until && process("approval_live",id).is_ok())
+        }
+    }
+    .Ok(false)
+}

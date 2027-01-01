@@ -1,0 +1,65 @@
+namespace llm.engine
+
+/// Provider attempt accounting shared by live adapters. Tool execution stays
+/// with the adapter: complete a tool turn only after recording all its results.
+pub struct RunLoop {
+    priv limit: u64,
+    priv next: u64 = 0,
+    priv active: bool = false,
+    priv done: bool = false,
+}
+
+pub fn RunLoop.new(requested: i64) -> RunLoop {
+    RunLoop { limit: effective_max_turns(requested) }
+}
+
+pub fn RunLoop.max_turns(run: RunLoop) -> u64 { run.limit }
+
+pub fn RunLoop.begin(mut run: RunLoop) -> Option<u64> {
+    if run.active || run.done || run.next >= run.limit { return .None }
+    run.active = true
+    .Some(run.next)
+}
+
+pub fn RunLoop.can_advance(run: RunLoop) -> bool {
+    run.active && run.next + 1 < run.limit
+}
+
+/// A retry does not spend a turn. Only call this for an attempt whose
+/// output and side effects have not been committed.
+pub fn RunLoop.retry(mut run: RunLoop) {
+    run.active = false
+}
+
+/// `continues` covers a committed tool batch or a consumed steering message.
+pub fn RunLoop.complete(mut run: RunLoop, continues: bool) -> ReplayTurnExit {
+    assert run.active
+    let outcome = replay_turn_exit(run.next, run.limit, continues)
+    run.active = false
+    run.next += 1
+    run.done = outcome != .Advance
+    outcome
+}
+
+test "run loop spends every allowed turn on committed tool work" {
+    // Go engine_orchestration_test.go: TestEngineOrchestration_MaxTurns.
+    let run = RunLoop.new(3)
+    for index in 0..3 {
+        assert run.begin() == .Some(index)
+        assert run.complete(true) == if index < 2 { .Advance } else { .TurnLimit }
+    }
+    assert run.begin().is_none()
+}
+
+test "run loop accepts a text reply on the last turn and retries an uncommitted attempt" {
+    let run = RunLoop.new(2)
+    assert run.begin() == .Some(0)
+    assert run.can_advance()
+    assert run.complete(true) == .Advance
+    assert run.begin() == .Some(1)
+    assert !run.can_advance()
+    run.retry()
+    assert run.begin() == .Some(1)
+    assert run.complete(false) == .Done
+    assert run.begin().is_none()
+}

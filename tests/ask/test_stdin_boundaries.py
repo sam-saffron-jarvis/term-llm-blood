@@ -66,7 +66,7 @@ def check(binary):
             except (OSError, ValueError):
                 self.close_connection = True
 
-    with tempfile.TemporaryDirectory(prefix="a38-boundaries-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="boundaries-") as temp:
         root = Path(temp)
         dirs = {key: root / name for key, name in (
             ("HOME", "home"), ("XDG_CONFIG_HOME", "config"),

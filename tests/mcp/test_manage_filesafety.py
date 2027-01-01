@@ -15,7 +15,7 @@ import unittest
 
 
 BINARY = None
-CANARY = b"A45_SYNTHETIC_PRIVATE_CATALOG_VALUE"
+CANARY = b"SYNTHETIC_PRIVATE_CATALOG_VALUE"
 SEED = b'{"servers":{"saved":{"command":"' + CANARY + b'"}}}\n'
 
 

@@ -21,10 +21,10 @@ def check(binary):
         turn += [event for event in first if event["type"] in ("message_delta", "message_stop")]
         final = "Finished both reads."
         f.turns = [turn, msg(final)]
-        result = f.run("ask", "--text", "--no-spinner", "--tools", "read_file",
+        result = f.run("ask", "--porcelain", "--no-spinner", "--tools", "read_file",
                        "-p", "opencode-go:qwen4-max-low", "Read z.txt and a.txt.")
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         assert [post["path"] for post in f.posts] == ["/fixture/oc/messages/v1/messages"] * 2, f.requests
 
         initial, replay = [post["body"]["messages"] for post in f.posts]

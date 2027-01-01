@@ -11,9 +11,9 @@ from threading import Thread
 
 
 POST_PATH = "/v1/embeddings"
-REDIRECT_PATH = "/redirect-a46-private-location"
-TOKEN = "a46-fixture-token"
-RESPONSE_MARKER = "a46-private-response-marker"
+REDIRECT_PATH = "/redirect-private-location"
+TOKEN = "fixture-token"
+RESPONSE_MARKER = "private-response-marker"
 INPUTS = ["alpha", "beta"]
 FIRST = {"index": 1, "embedding": [0, 1]}
 SECOND = {"index": 0, "embedding": [1, 0]}
@@ -64,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def run_case(binary, name, status, payload, *, valid=False, write_export=True):
-    with TemporaryDirectory(prefix="term-llm-a46-response-") as temp:
+    with TemporaryDirectory(prefix="term-llm-response-") as temp:
         root = Path(temp)
         env = {
             "PATH": "/usr/bin:/bin",

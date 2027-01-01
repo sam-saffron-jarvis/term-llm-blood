@@ -2,8 +2,8 @@
 #include <arpa/inet.h>
 #include <strings.h>
 
-#define PV_URL_MAX 8192
-#define PV_MODEL_MAX 1024
+#define PROVIDER_URL_MAX 8192
+#define PROVIDER_MODEL_MAX 1024
 
 static int unreserved(unsigned char c)
 {
@@ -74,7 +74,7 @@ static int loopback(const char *authority, const char *end)
 
 static const char *validated_path(const char *url)
 {
-    if (!url || strlen(url) > PV_URL_MAX) return NULL;
+    if (!url || strlen(url) > PROVIDER_URL_MAX) return NULL;
     int plain = !strncasecmp(url, "http://", 7);
     if (!plain && strncasecmp(url, "https://", 8)) return NULL;
     for (const unsigned char *p = (const unsigned char *)url; *p; p++)
@@ -106,7 +106,7 @@ static int read_override(json_t *entry, const char *key, const char **out)
 
 static char *escape_model(const char *model)
 {
-    if (!model || !*model || strlen(model) > PV_MODEL_MAX) return NULL;
+    if (!model || !*model || strlen(model) > PROVIDER_MODEL_MAX) return NULL;
     // A slash in the model is encoded as data. Still reject traversal if an
     // intermediary decodes it before routing, and disallow double escapes.
     const char *part = model;
@@ -124,7 +124,7 @@ static char *escape_model(const char *model)
     return curl_easy_escape(NULL, model, (int)strlen(model));
 }
 
-char *pv_oc_escape_model(const char *model)
+char *provider_oc_escape_model(const char *model)
 {
     char *encoded = escape_model(model);
     if (!encoded) return NULL;
@@ -139,7 +139,7 @@ char *pv_oc_escape_model(const char *model)
     return encoded;
 }
 
-char *pv_endpoint(const PvSpec *spec, json_t *entry, const char *model, int listing)
+char *provider_endpoint(const ProviderSpec *spec, json_t *entry, const char *model, int listing)
 {
     if (!spec || !spec->wire) return NULL;
     const char *wire = spec->wire;
@@ -193,7 +193,7 @@ char *pv_endpoint(const PvSpec *spec, json_t *entry, const char *model, int list
         suffix = !strcmp(spec->name, "opencode-go") &&
                  (root_len < 3 || strncmp(url + root_len - 3, "/v1", 3)) ? "/v1/messages" : "/messages";
     } else if (gemini) {
-        encoded = !strcmp(spec->name, "opencode-go") ? pv_oc_escape_model(model) : escape_model(model);
+        encoded = !strcmp(spec->name, "opencode-go") ? provider_oc_escape_model(model) : escape_model(model);
         if (!encoded) return NULL;
         prefix = "/models/";
         escaped = encoded;
@@ -204,7 +204,7 @@ char *pv_endpoint(const PvSpec *spec, json_t *entry, const char *model, int list
 
     size_t a = strlen(prefix), b = strlen(escaped), c = strlen(suffix);
     size_t n = root_len + a + b + c;
-    char *result = n <= PV_URL_MAX ? malloc(n + 1) : NULL;
+    char *result = n <= PROVIDER_URL_MAX ? malloc(n + 1) : NULL;
     if (result) {
         memcpy(result, url, root_len);
         memcpy(result + root_len, prefix, a);

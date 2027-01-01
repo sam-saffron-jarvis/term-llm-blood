@@ -1,0 +1,187 @@
+namespace codemode
+
+pub struct ChatSwarm {
+    priv wall_ms: u64,
+    priv run: SwarmRun,
+}
+
+priv fn chat_swarm_context(s: app.chat.State) -> SwarmContext {
+    SwarmContext {
+        request: s.child_context.request.clone(), settings: s.child_context.settings.clone(),
+        store_path: s.child_context.store_path.clone(),
+        admitted: s.native_children && tools.local_contains(s.local_names, "spawn_agent") &&
+            tools.local_contains(s.local_names, "wait_agent"),
+    }
+}
+
+pub fn chat_swarm_limit(s: app.chat.State) -> u64 {
+    if !s.code_enabled { return 0 }
+    swarm_limit(chat_swarm_context(s))
+}
+
+pub fn chat_lifecycle_stop(mut s: app.chat.State, releasing: bool = false)
+needs { mcp.Native, session.Native, swarm.Native } {
+    if !s.native_children { return }
+    let ctx = chat_swarm_context(s)
+    app.serve.childlifecycle.lifecycle_stop(mut s.child_runtime, s.child_context, !releasing)
+    while s.code_swarms.pop_first() is .Some((_, pending)) { swarm_stop(mut pending.run, ctx) }
+    s.code_swarm_collection.clear()
+    s.code_child_users.clear()
+    if releasing {
+        app.serve.childlifecycle.close_children()
+        s.child_runtime = app.serve.childlifecycle.Lifecycle.new()
+        s.child_scope_id = ""
+        s.child_context.request.parent_session = ""
+    }
+}
+
+pub fn chat_children_active(s: app.chat.State) -> bool {
+    s.native_children && (app.serve.childlifecycle.lifecycle_outstanding(s.child_runtime) || s.code_swarms.len() > 0 ||
+        (s.child_context.automatic_wake && !s.session_id.is_empty()))
+}
+
+pub fn chat_lifecycle_notice(watcher: std.sys.SignalWatcher, mut s: app.chat.State) -> Result<app.serve.childlifecycle.LifecycleNotice,str>
+needs { mcp.Native, session.Native, std.sys.Signals, std.sys.Clock } {
+    if s.child_context.request.parent_session.is_empty() { s.child_context.request.parent_session = s.session_id.clone() }
+    app.serve.childlifecycle.lifecycle_notice(watcher,mut s.child_runtime,s.child_context)
+}
+
+pub fn chat_expire_swarms(mut s: app.chat.State) needs { mcp.Native, session.Native, swarm.Native, std.sys.Clock } {
+    app.serve.childlifecycle.lifecycle_bridge_forget(mut s.child_runtime,"")
+    chat_expire_swarm_jobs(mut s,"")
+}
+
+priv fn chat_expire_swarm_jobs(mut s: app.chat.State, cell: str) needs { mcp.Native, session.Native, swarm.Native, std.sys.Clock } {
+    if s.code_swarms.len() == 0 { return }
+    let now = std.sys.Clock.now() / 1000000
+    let ctx = chat_swarm_context(s)
+    let pending = std.mem.take(mut s.code_swarms)
+    let prefix = "$cell:"
+    while pending.pop_first() is .Some((key,job)) {
+        if now >= job.wall_ms || (!cell.is_empty() && key.starts_with(prefix)) { swarm_stop(mut job.run, ctx) }
+        else { s.code_swarms.insert(move key, move job) }
+    }
+}
+
+priv fn chat_lifecycle_call(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig,
+    name: str, args: str, id: str, wait_ms: u64 = 600000) -> Result<str,str>
+needs { mcp.Native, agents.profile.Native, session.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Clock,
+    std.sys.Signals, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let context = s.child_context.clone()
+    context.request.call_id = id.clone()
+    let now = std.sys.Clock.now()
+    let turn_ms = if s.timeout == 0 { wait_ms } else {
+        let elapsed = now - s.start
+        if elapsed >= s.timeout { return .Err("chat timeout: deadline exceeded") }
+        std.num.min(wait_ms, (s.timeout - elapsed) / 1000000)
+    }
+    if turn_ms == 0 { return .Err("child deadline exceeded") }
+    if name == "wait_agent" {
+        let wait = app.serve.childlifecycle.lifecycle_prepare_wait(mut s.child_runtime, context, args)?
+        let until = now + std.num.min(turn_ms, wait.seconds * 1000) * 1000000
+        loop {
+            let _ = chat_signal(watcher)?
+            let _ = app.serve.childlifecycle.chat_terminal_approval(watcher,mut s,until)?
+            let before = std.sys.Clock.now()
+            let final = before >= until
+            if app.serve.childlifecycle.lifecycle_observe_wait(mut s.child_runtime, context, wait, final)? is .Some(done) {
+                return .Ok(move done)
+            }
+            if final { return .Err("child wait did not settle") }
+            let _ = tools.agentrun.background_wait_pause(watcher, mut s, std.num.min(25000000, until - before))?
+        }
+    }
+    let receipt = app.serve.childlifecycle.lifecycle_call(watcher, mut s.child_runtime, cfg, context,name,args,std.num.min(turn_ms,25))?
+    let agent_id = app.serve.childlifecycle.lifecycle_launched(s.child_runtime)
+    if agent_id.is_empty() { return .Ok(move receipt) }
+    let doc = std.json.Cursor.new(receipt)
+    let status = doc.str_or("status", "") catch { _ => "" }
+    if status != "running" && status != "queued" && status != "awaiting_approval" { return .Ok(move receipt) }
+    // The launch is already admitted. Observe its generation without replay,
+    // leaving the TUI input loop responsive between observations.
+    let requested = if name == "spawn_agent" {
+        match tools.agentrun.spawn_admit(cfg, context.settings, context.request.remaining_depth, context.request.cwd, args) {
+            .Ok(options) => options.wait,
+            .Err(_) => 0u64,
+        }
+    } else {
+        let options = tools.agentrun.child_control_args(args)?
+        tools.agentrun.child_continue_budget(options,tools.agentrun.spawn_limits(context.settings).timeout)?
+    }
+    let until = now + std.num.min(turn_ms, requested * 1000) * 1000000
+    loop {
+        let before = std.sys.Clock.now()
+        if before >= until { return .Ok(move receipt) }
+        let _ = app.serve.childlifecycle.chat_terminal_approval(watcher,mut s,until)?
+        let _ = tools.agentrun.background_wait_pause(watcher, mut s, std.num.min(25000000, until - before))?
+        if app.serve.childlifecycle.lifecycle_observe_spawn(mut s.child_runtime, context, agent_id)? is .Some(done) {
+            return .Ok(move done)
+        }
+    }
+    .Ok(move receipt)
+}
+
+priv fn chat_swarm_call(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig,
+    req: BridgeCallback, observation_ms: u64) -> Result<Option<str>,str>
+needs { Native, swarm.Native, mcp.Native, agents.profile.Native, session.Native, render.markdown.Parser,
+    std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let ctx = chat_swarm_context(s)
+    let key = bridge_key(req)
+    let job = if req.resumed {
+        let .Some(previous) = s.code_swarms.remove(key) else { return .Ok(.Some(swarm_error_wire("missing pending swarm"))) }
+        move previous
+    } else {
+        if s.code_swarms.contains(key) || s.code_swarms.len() >= 8 {
+            return .Ok(.Some(swarm_error_wire("pending swarm limit")))
+        }
+        let next = ChatSwarm { wall_ms: req.wall_ms, run: SwarmRun {} }
+        if swarm_start(mut next.run, cfg, ctx, req.args, req.wall_ms) is .Err(error) {
+            return .Ok(.Some(swarm_error_wire(error)))
+        }
+        move next
+    }
+    if chat_signal(watcher) is .Err(error) {
+        swarm_stop(mut job.run, ctx)
+        return .Err(error.clone())
+    }
+    let now = std.sys.Clock.now() / 1000000
+    if now >= job.wall_ms {
+        swarm_stop(mut job.run, ctx)
+        return .Ok(.Some(swarm_error_wire("swarm deadline exceeded")))
+    }
+    if req.resumed && app.serve.childlifecycle.chat_terminal_approval(watcher,mut s,job.wall_ms * 1000000) is .Err(error) {
+        swarm_stop(mut job.run, ctx)
+        return .Err(error.clone())
+    }
+    match swarm_poll(mut job.run, cfg, ctx, std.num.min(observation_ms, now + 20)) {
+        .Ok(.Some(result)) => {
+            let ids = swarm_stage(mut job.run)
+            let accumulated = s.code_swarm_collection.remove(req.cell) ?? []
+            for id in ids { accumulated.push(id.clone()) }
+            s.code_swarm_collection.insert(req.cell.clone(), move accumulated)
+            .Ok(.Some(move result))
+        },
+        .Ok(.None) => {
+            s.code_swarms.insert(move key, move job)
+            .Ok(.None)
+        },
+        .Err(error) => {
+            swarm_stop(mut job.run, ctx)
+            .Ok(.Some(swarm_error_wire(error)))
+        },
+    }
+}
+
+priv fn chat_swarm_observe(mut s: app.chat.State, wire: str) needs { mcp.Native, session.Native, swarm.Native, std.sys.Clock } {
+    let doc = std.json.Cursor.new(wire)
+    let cell = doc.str_or("cell_id", "") catch { _ => "" }
+    if cell.is_empty() { return }
+    let status = doc.str_or("status", "") catch { _ => "" }
+    if status == "running" || status == "yielded" || status == "cancelling" || status == "awaiting_approval" { return }
+    let ctx = chat_swarm_context(s)
+    chat_expire_swarm_jobs(mut s,cell)
+    app.serve.childlifecycle.lifecycle_bridge_forget(mut s.child_runtime,cell)
+    if s.code_swarm_collection.remove(cell) is .Some(ids) && status == "completed" && (doc.bool_or("state_committed", false) catch { _ => false }) {
+        swarm_commit(ctx, ids.view_of())
+    }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned B4a source identity and bounded execution in isolated local PTYs."""
+"""Pinned script source identity and bounded execution in isolated local PTYs."""
 
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ from test_installed_tools_controls import (
 )
 
 
-PRIVATE = 'B4A synthetic diagnostic must not reach the model'
+PRIVATE = 'Synthetic runner diagnostic must not reach the model'
 
 
 def check_changed(binary):
@@ -60,7 +60,7 @@ from runner_fixture_helper import CANARY
 assert CANARY == 'pinned sibling'
 assert os.environ['TERM_LLM_TOOL_NAME'] == {TOOL!r}
 assert os.environ['TERM_LLM_AGENT_DIR'] == {str(bundle)!r}
-assert 'B4A_PARENT_ONLY' not in os.environ and 'HTTP_PROXY' not in os.environ
+assert 'PARENT_ONLY' not in os.environ and 'HTTP_PROXY' not in os.environ
 args = json.load(sys.stdin)
 with Path({str(peer.marker)!r}).open('a', encoding='utf-8') as log:
     print(args['text'], file=log)
@@ -75,7 +75,7 @@ if args['text'] == 'timeout':
     time.sleep(10)
 print(json.dumps({{'receipt': args['text'], 'source': CANARY}}))
 ''')
-        peer.env['B4A_PARENT_ONLY'] = PRIVATE
+        peer.env['PARENT_ONLY'] = PRIVATE
         modes = ('timeout', 'oversized', 'nonzero', 'recovered')
         for mode in modes:
             peer.tool(TOOL, {'text': mode})
@@ -116,4 +116,4 @@ if __name__ == '__main__':
     executable = Path(sys.argv[1]).resolve(strict=True)
     check_changed(executable)
     check_receipts(executable)
-    print('OK: B4a pins approval-time source and bounds trusted script execution')
+    print('OK: installed tools pin approval-time source and bounds trusted script execution')

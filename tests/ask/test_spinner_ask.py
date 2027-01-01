@@ -18,7 +18,7 @@ with Ask(tty=True, start=.05, gap=1.48, turns=[['First ', 'second']]) as s:
 with Ask(tty=True, start=6) as s:
     s.expect('Thinking')
     s.send(b'\x1b')
-    assert s.finish(timeout=2) == 130 and len(s.requests) == 1
+    assert s.finish(timeout=2) == 0 and len(s.requests) == 1
     assert s.stdout.rfind(b'\x1b[?25h') > s.stdout.rfind(b'Thinking')
 
 for args, env, tty in [(['--no-spinner'],{},True), ([],{'TERM_LLM_NO_SPINNER':'yes'},True),
@@ -26,5 +26,5 @@ for args, env, tty in [(['--no-spinner'],{},True), ([],{'TERM_LLM_NO_SPINNER':'y
     with Ask(args=args, tty=tty, env=env, start=1.16, gap=.01, turns=[['Ready']]) as s:
         assert s.finish() == 0 and 'Ready' in s.text, s.text
         assert 'Thinking' not in s.text and b'Thinking' not in s.stderr
-        if not tty: assert s.stdout == b'Ready\n' and not s.stderr
+        if not tty: assert s.stdout == b'Ready\n\n' and not s.stderr
 print('OK: delayed ask, midstream stall, colour, cancellation and suppression')

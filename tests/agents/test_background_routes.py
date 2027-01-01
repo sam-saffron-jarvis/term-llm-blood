@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert B3 consent and per-assignment ChatGPT pins on the actual wire."""
+"""Assert background consent and per-assignment ChatGPT pins on the actual wire."""
 
 import json
 from pathlib import Path
@@ -8,7 +8,7 @@ import sys
 import threading
 
 from readers_fixture import Evidence
-from background_fixture import (B3Fixture, MODEL, READERS, RESPONSES_PATH, WORKSPACE,
+from background_fixture import (BackgroundFixture, MODEL, READERS, RESPONSES_PATH, WORKSPACE,
                         approve_route, calls, has_result, last_user, opt_in, replay,
                         tool_names, wire_route)
 
@@ -22,7 +22,7 @@ PINS = (SOL, ASTRA)
 BOARD = {'board_read', 'board_post'}
 ROSTER = dict(cwd=WORKSPACE, background=True, agents=[
     dict(agent='developer', prompt=prompt, model=pin) for prompt, pin in zip(PROMPTS, PINS)])
-LAUNCH = ('b3-route-team', 'swarm_run', ROSTER)
+LAUNCH = ('route-team', 'swarm_run', ROSTER)
 MODAL = 'Allow swarm_run?'
 
 
@@ -88,7 +88,7 @@ def approved_routes(binary):
         return DONE
 
     preferences = {'developer': {'allowed_models': list(PINS)}}
-    with B3Fixture(binary, reply, preferences=preferences) as fx:
+    with BackgroundFixture(binary, reply, preferences=preferences) as fx:
         for proof in proofs:
             proof.install(fx.cwd)
         with fx.launch('--approval=auto', rows=42, cols=180) as tty:
@@ -119,7 +119,7 @@ def rejected_routes(binary, attempts, *, decision=b'a', deny_modal=False, **fixt
             return DONE
         return calls(attempts[index])
 
-    with B3Fixture(binary, reply, **fixture_options) as fx:
+    with BackgroundFixture(binary, reply, **fixture_options) as fx:
         (fx.cwd / WORKSPACE).mkdir()
         with fx.launch('--approval=auto', rows=42, cols=180) as tty:
             send_question(tty, fx, decision=decision)

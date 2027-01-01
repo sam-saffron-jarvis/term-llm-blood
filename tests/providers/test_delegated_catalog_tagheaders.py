@@ -105,7 +105,7 @@ def check(source, provider, model, auth_header, operation):
 
         do_GET = do_POST = serve
 
-    with TemporaryDirectory(prefix="a34-tagheaders-") as directory, \
+    with TemporaryDirectory(prefix="tagheaders-") as directory, \
             HTTPServer(("127.0.0.1", 0), Peer) as peer:
         root = Path(directory)
         bin_dir = root / "bin"

@@ -18,7 +18,7 @@ priv fn tool_list(value: std.json.Cursor, ceiling: bool, chat: bool, chat_pref: 
     while (cursor.next_elem()?) is .Some(item) {
         let raw = item.as_str()?
         let name = if raw == "show_image" { "show_media" } else { raw }
-        if !tools.local_contains(tools.LOCAL_ALL, name) && name != "inspect_media" && !tools.local_script(name) &&
+        if !tools.local_tool_name(name) && !tools.local_script(name) &&
             !((chat || chat_pref) && (app.chat.agent_policy_unavailable_tool(name) || agents.profile.skill_tool_name(name) ||
                 app.chat.capability_restriction(name) || name == "swarm_run" || has(declared, name))) {
             return .Err("agent tool restriction names an unsupported tool")
@@ -127,12 +127,18 @@ priv fn agent_tools(mut p: agents.profile.AgentProfile, value: std.json.Cursor, 
     .Ok(true)
 }
 
-priv fn decode_fields(key: str, source: str, metadata: str, system: str, chat: bool = false) -> Result<agents.profile.AgentProfile,str> fails { std.json.Bad } {
+priv fn search_setting(value: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    if value.kind()? == .Null { return .None }
+    .Some(value.as_bool()?)
+}
+
+priv fn decode_fields(key: str, source: str, metadata: str, system: str, chat: bool = false, ask: bool = false) -> Result<agents.profile.AgentProfile,str> fails { std.json.Bad } {
     let p = agents.profile.AgentProfile { key: key.clone(), name: key.clone(), source: source.clone(), system: system.clone() }
     let fields = std.json.Cursor.new(metadata)
     while (fields.next_field()?) is .Some(field) {
         let f = field.key_str()?
         let v = field.value
+        if ask && (ask_field(mut p, f, v)?)? { continue }
         match f {
             "name" => { let name = string(v)?; if !name.trim().is_empty() { p.name = name } },
             "description" => p.description = string(v)?,
@@ -142,12 +148,7 @@ priv fn decode_fields(key: str, source: str, metadata: str, system: str, chat: b
             "max_turns" => p.max_turns = int(v)?,
             "skills" => p.skills = string(v)?,
             "tools" => { let _ = (agent_tools(mut p, v, chat)?)? },
-            "agents_md" => {
-                if v.kind()? != .Null && !(v.kind()? == .Bool && !v.as_bool()?) &&
-                    !(v.kind()? == .Str && tools.local_contains("auto,false", v.as_str()?)) {
-                    return .Err("agent agents_md must be auto or false; project instructions are not loaded")
-                }
-            },
+            "agents_md" => p.agents_md = (instruction_mode(v)?)?,
             "gist_id" => { let _ = string(v)? },
             "allowed_models" => { if v.kind()? != .Null { return .Err("agent model allowlists are unsupported") } },
             "shell" | "spawn" | "memory" => {
@@ -155,7 +156,8 @@ priv fn decode_fields(key: str, source: str, metadata: str, system: str, chat: b
                     let _ = (app.chat.agent_inactive_policy(mut p, f, v)?)?
                 } else if !nested_inert(f, v)? { return .Err("unsupported requirement in agent settings") }
             },
-            "search" | "session_history" => {
+            "search" => p.run.search = search_setting(v)?,
+            "session_history" => {
                 if chat {
                     let _ = (app.chat.agent_inactive_policy(mut p, f, v)?)?
                 } else if !inert(v)? { return .Err("unsupported requirement in agent settings") }
@@ -174,14 +176,28 @@ priv fn decode_fields(key: str, source: str, metadata: str, system: str, chat: b
             "read" | "output_tool" => {
                 if !nested_inert(f, v)? { return .Err("unsupported requirement in agent settings") }
             },
-            "workspace" | "time_grounding" | "output" | "on_complete" |
-            "include" | "mcp" | "enable_handover" | "handover_mode" | "handover_script" => {
+            "time_grounding" => p.time_grounding = search_setting(v)? ?? false,
+            "handover_mode" => {
+                if chat { p.handover_mode = string(v)?.trim().clone() }
+                else if !inert(v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            "handover_script" => {
+                if chat { p.handover_script_declared = !string(v)?.trim().is_empty() }
+                else if !inert(v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            "enable_handover" => {
+                if chat { let _ = search_setting(v)? }
+                else if !inert(v)? { return .Err("unsupported requirement in agent settings") }
+            },
+            "workspace" | "output" | "on_complete" | "include" | "mcp" => {
                 if !inert(v)? { return .Err("unsupported requirement in agent settings") }
             },
             _ => return .Err("unknown agent.yaml field"),
         }
     }
-    if (!chat && template_directive(system)) || template_directive(p.default_prompt) {
+    let blocked = if ask { unsafe_bundle_template(system) }
+        else { (!chat && template_directive(system)) || template_directive(p.default_prompt) }
+    if blocked {
         return .Err("agent prompt template or include directives are unsupported; use literal instructions")
     }
     validate_defaults(p)?
@@ -190,6 +206,11 @@ priv fn decode_fields(key: str, source: str, metadata: str, system: str, chat: b
 
 pub fn decode(key: str, source: str, metadata_json: str, system: str) -> Result<agents.profile.AgentProfile,str> {
     decode_fields(key, source, metadata_json, system) catch { _ => .Err("invalid agent.yaml field type") }
+}
+
+// `ask` takes every key in Go's agent schema: see ask_fields.blood.
+pub fn decode_ask(key: str, source: str, metadata_json: str, system: str) -> Result<agents.profile.AgentProfile,str> {
+    decode_fields(key, source, metadata_json, system, false, true) catch { _ => .Err("invalid agent.yaml field type") }
 }
 
 // Only the registry's trusted, named interactive chat path may use this
@@ -261,7 +282,8 @@ priv fn apply_preferences(profile: agents.profile.AgentProfile, settings: str) -
                 // the scoped host cannot enforce.
                 if named_chat && v.kind()? != .Null { p.chat_spawn_pref_override = true }
             },
-            "shell_auto_run" | "search" => {
+            "search" => { if search_setting(v)? is .Some(enabled) { p.run.search = .Some(enabled) } },
+            "shell_auto_run" => {
                 if !inert(v)? { return .Err("unsupported requirement in selected agent preferences") }
             },
             _ => return .Err("unknown field in selected agent preferences"),

@@ -9,7 +9,7 @@ def test_chatdeny():
         # No manual answer: the model must continue after Guardian's decision.
         history = g.chat()
         assert "FINISHED" in history, history
-        assert "Guardian" in history, history
+        assert "Guardian: denied: Not authorized." in history, history
         assert "Allow write_file?" not in history and "y/n" not in history, history
         assert not (g.root / WRITE[1]["path"]).exists(), "denied write created a file"
         assert len(g.reviews) == 1, g.reviews

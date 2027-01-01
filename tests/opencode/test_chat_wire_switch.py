@@ -37,7 +37,7 @@ def check(binary):
             assert len(f.posts) == 1, f.posts
 
             tty.send((f"/model {switched}\r").encode())
-            tty.expect(f"Model: {switched}", timeout=TIMEOUT)
+            tty.expect(f"Switched model to {switched}", timeout=TIMEOUT)
             assert len(f.posts) == 1, f.posts
 
             tty.send((SECOND_PROMPT + "\r").encode())

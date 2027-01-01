@@ -50,7 +50,7 @@ def model_summary(model, counts, cost):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a44-grouping-") as temp:
+    with tempfile.TemporaryDirectory(prefix="grouping-") as temp:
         root = Path(temp).resolve()
         env = {"TZ": "UTC", "LC_ALL": "C"}
         for key, name in (

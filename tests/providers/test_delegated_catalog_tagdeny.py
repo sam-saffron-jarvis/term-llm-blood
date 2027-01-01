@@ -123,6 +123,6 @@ sessions:
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with TemporaryDirectory(prefix="blood-a34-tagdeny-") as tmp:
+    with TemporaryDirectory(prefix="blood-tagdeny-") as tmp:
         check(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
     print(f"OK: {len(CASES) * len(COMMANDS)} unsafe tag/token combinations denied before traffic")

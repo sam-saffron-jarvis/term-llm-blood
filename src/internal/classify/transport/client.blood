@@ -1,0 +1,116 @@
+namespace classify.transport
+
+// Blood names what to call; http.c owns credentials and curl.
+pub extern service Native {
+    fn start(path: [u8], provider: [u8], mount: [u8], body: [u8], timeout_ms: u64) -> u64 = "term_classify_start"
+    fn step(keyboard: u64) -> u64 = "term_classify_step"
+    fn retry_after() -> u64 = "term_classify_retry_after"
+    fn read(mut out: [u8]) -> u64 = "term_classify_read"
+    fn stop() -> u64 = "term_classify_stop"
+    fn ready(path: [u8], provider: [u8], proxied: u64) -> u64 = "term_classify_ready"
+}
+
+priv const MAX_RETRIES: u64 = 2
+priv const BACKOFF_NS: u64 = 200000000
+priv const BACKOFF_MAX_NS: u64 = 2000000000
+
+/// One POST (or discovery GET when `body` is empty) with Go's bounded retries.
+/// `mount` is a discovered proxy route; empty selects the direct provider.
+pub struct Exchange {
+    path: str,
+    pub provider: str = "",
+    mount: str = "",
+    body: str = "",
+    /// Absolute deadline covering every attempt.
+    deadline: u64,
+    attempt: u64 = 0,
+    /// Nonzero while waiting out a retry delay.
+    resume_at: u64 = 0,
+}
+
+pub enum Progress {
+    Pending
+    /// The terminal has input for the caller to consume.
+    Input
+    Done { body: str }
+    Failed { message: str }
+}
+
+pub fn credentials(path: str, provider: str, proxied: bool) -> bool needs { Native } {
+    Native.ready(std.bytes.of_str(path), std.bytes.of_str(provider), if proxied { 1 } else { 0 }) == 1
+}
+
+pub fn exchange(path: str, provider: str, mount: str, body: str, timeout_ns: u64) -> Result<Exchange,str>
+needs { Native, std.sys.Clock } {
+    let call = Exchange { path: path.clone(), provider: provider.clone(), mount: mount.clone(),
+        body: body.clone(), deadline: std.sys.Clock.now() + timeout_ns }
+    if !send(call) { return .Err("classification request could not start; check proxy or provider credentials") }
+    .Ok(move call)
+}
+
+priv fn send(call: Exchange) -> bool needs { Native, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= call.deadline { return false }
+    let ms = std.num.max(1, (call.deadline - now) / 1000000)
+    Native.start(std.bytes.of_str(call.path), std.bytes.of_str(call.provider),
+        std.bytes.of_str(call.mount), std.bytes.of_str(call.body), ms) == 3
+}
+
+/// Advance by at most about 50 ms. The caller polls signals between calls.
+pub fn poll(mut call: Exchange, keyboard: bool) -> Progress
+needs { Native, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= call.deadline { return .Failed { message: "classification request timed out" } }
+    if call.resume_at != 0 {
+        if now < call.resume_at {
+            std.time.sleep(std.time.millis(20))
+            return .Pending
+        }
+        call.resume_at = 0
+        if !send(call) { return .Failed { message: "classification retry could not start" } }
+        return .Pending
+    }
+    let status = Native.step(if keyboard { 1 } else { 0 })
+    if status == 3 { return .Pending }
+    if status == 4 { return .Input }
+    if status == 200 { return read_body() }
+    if retryable(status) && call.attempt < MAX_RETRIES {
+        let delay = Native.retry_after()
+        let wait_ns = if delay == 0 { BACKOFF_NS << call.attempt } else if delay <= 2000 { delay * 1000000 } else { 0 }
+        call.attempt += 1
+        if wait_ns != 0 && wait_ns <= BACKOFF_MAX_NS && now + wait_ns < call.deadline {
+            call.resume_at = now + wait_ns
+            let _ = Native.stop()
+            return .Pending
+        }
+    }
+    .Failed { message: failure(status) }
+}
+
+priv fn read_body() -> Progress needs { Native } {
+    let out = std.bytes.Bytes.zeroed(1048576)
+    let n = Native.read(mut out.slice_mut(0, out.len()))
+    if n == 0 || n > out.len() { return .Failed { message: "empty or invalid classification response" } }
+    let body = out.to_str_range(0, n) catch { std.Malformed { .. } => return .Failed { message: "invalid classification response encoding" } }
+    .Done { body: move body }
+}
+
+priv fn retryable(status: u64) -> bool {
+    status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)
+}
+
+// Never include a response body: it may echo the request state.
+priv fn failure(status: u64) -> str {
+    match status {
+        0 => "classification transport failed",
+        1 => "classification request timed out",
+        2 => "classification response body too large",
+        _ => "classification request failed (HTTP $status)",
+    }
+}
+
+test "only Go's transient statuses are retried" {
+    for status in [408u64, 425, 429, 500, 503, 599] { assert retryable(status) }
+    for status in [0u64, 1, 2, 200, 201, 302, 400, 401, 403, 404, 600] { assert !retryable(status) }
+    assert failure(401) == "classification request failed (HTTP 401)"
+}

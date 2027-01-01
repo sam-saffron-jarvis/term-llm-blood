@@ -18,9 +18,9 @@ uint64_t term_acp_start(const uint8_t *model, size_t ml, uint64_t tools, uint64_
         return 0;
     char id[257] = {0};
     memcpy(id, model, ml);
-    if (!pv_allowed(pv.entry, id) || !acp_guard(pv.root, id, pv.agy_delegated))
+    if (!provider_allowed(pv.entry, id) || !acp_guard(pv.root, id, pv.agy_delegated))
         return 0;
-    uint64_t now = oc_ms();
+    uint64_t now = opencode_ms();
     if (!now)
         return 0;
     pv.acy_tools = tools != 0;

@@ -11,7 +11,7 @@ import tempfile
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="term-llm-a45-status-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="term-llm-status-") as tmp:
         root = Path(tmp)
         home = root / "home"
         xdg = root / "xdg"

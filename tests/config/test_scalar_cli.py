@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""A51: config CLI help, operand counts and read-only failures."""
+"""Config CLI help, operand counts and read-only failures."""
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 
-MARKER = "a51-cli-opaque-fixture-marker"
-DOCUMENT = b"""# a51-cli-opaque-fixture-marker
+MARKER = "cli-opaque-fixture-marker"
+DOCUMENT = b"""# cli-opaque-fixture-marker
 exec: {suggestions: [3], provider: openai}
 chat: {max_turns: null, model: {name: local}}
 ask: {model: }
@@ -16,7 +16,7 @@ sessions: {enabled: true}
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a51-cli-", dir="/tmp") as scratch:
+    with tempfile.TemporaryDirectory(prefix="cli-") as scratch:
         root = Path(scratch)
         home, xdg, tmp = (root / name for name in ("home", "xdg", "tmp"))
         for directory in home, xdg, tmp:

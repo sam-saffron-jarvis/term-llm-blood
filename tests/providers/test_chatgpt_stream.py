@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Run with python3 -B tests/providers/test_chatgpt_stream.py ./term-llm."""
 
-import os
 from selectors import DefaultSelector, EVENT_READ
 import subprocess
-from time import monotonic
 
 from chatgpt_driver import GPT
 
@@ -40,37 +38,24 @@ with GPT() as g:
         },
     ]]
 
-    # The server cannot send completion until at least GAP seconds after
-    # the first event, so a deadline set before launch excludes buffered output.
-    deadline = monotonic() + GAP
+    # Pinned Go's StreamPlainText buffers deltas until Done, then publishes
+    # the text once with the final spacer. No speculative text reaches pipes.
     with subprocess.Popen(
         [g.binary, 'ask', 'Stream a short reply.'],
         cwd=g.root, env=g.env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as p:
-        early = bytearray()
         try:
             with DefaultSelector() as selector:
                 selector.register(p.stdout, EVENT_READ)
-                while len(early) < len(EXPECTED):
-                    remaining = deadline - monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        break
-                    chunk = os.read(p.stdout.fileno(), 4096)
-                    if not chunk:
-                        break
-                    early.extend(chunk)
-            assert early.startswith(EXPECTED) and monotonic() < deadline, (
-                'ask did not stream its delta to stdout before response.completed', bytes(early)
-            )
-            rest, stderr = p.communicate(timeout=12)
+                assert not selector.select(GAP / 2), 'stdout advanced before completion'
+            stdout, stderr = p.communicate(timeout=12)
         finally:
             if p.poll() is None:
                 p.kill()
 
         assert p.returncode == 0, (p.returncode, stderr)
-        stdout = bytes(early) + rest
-        assert stdout == EXPECTED + b'\n', ('expected one copy on stdout', stdout)
+        assert stdout == EXPECTED + b'\n\n', ('expected one copy on stdout', stdout)
         assert len(g.requests) == 1 and g.requests[0].get('stream') is True, g.requests
 
-print('OK: ChatGPT ask streams to stdout before completion and prints final text only once')
+print('OK: ChatGPT ask commits streamed text to pipes once, at completion')

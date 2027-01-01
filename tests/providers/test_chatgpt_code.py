@@ -6,6 +6,7 @@ import os
 import pty
 import subprocess
 
+from cell_fixture import cell_receipt
 from chat_driver import Chat, _visible
 from chatgpt_driver import GPT
 from test_tty import Terminal
@@ -106,9 +107,9 @@ def check():
         assert json.loads(call['arguments']) == {'code': CODE}, call
         assert result['type'] == 'function_call_output', result
         assert call['call_id'] == result['call_id'] == CALL_ID, items
-        receipt = json.loads(result['output'])
+        receipt = cell_receipt(result['output'])
         assert receipt['status'] == 'completed' and receipt['cell_id'], receipt
-        assert receipt['output'] == '1409' and receipt['error'] == '', receipt
+        assert receipt['output'] == '1409' and not receipt.get('error'), receipt
 
     print('OK: ChatGPT tool replay carries the computed spawn_script receipt and renders the second response')
 

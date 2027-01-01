@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Offline HTTP differential: web_agent_parity.py ABS_BINARY go|b5b|b6a.
+"""Offline HTTP differential: web_agent_parity.py ABS_BINARY go|previous|current.
 
 Same named profile, repository-relative read, and loopback provider fixture.
-Go grants the proposed workspace for this session only; B6a allows the read
-once. B5b serves the mounted UI but rejects this same named-agent request.
+Go grants the proposed workspace for this session only; the current build allows the read
+once. The previous build serves the mounted UI but rejects this same named-agent request.
 The Chromium acceptance/denial journey is a separate executable test.
 """
 
@@ -170,27 +170,27 @@ def previous(fx, server):
     data, key = request_body(fx.agent, READ_PROMPT)
     with http(server, fx, 'POST', '/v1/responses', body=data, request_id=key) as response:
         raw = response.read(4096)
-    # B5b returns a generic invalid-input error for this named-agent request.
+    # The previous build returns a generic invalid-input error for this named-agent request.
     assert response.status == 400 and 'Expected one user text message' in raw.decode(), (response.status, raw)
     assert not fx.requests, 'rejected named-agent request reached the provider'
     data, key = request_body('', PLAIN_PROMPT)
     with http(server, fx, 'POST', '/v1/responses', body=data, request_id=key) as response:
         assert completion(frame_stream(response)) == PLAIN_REPLY
-    assert len(fx.requests) == 1, 'plain B5b turn must use exactly one provider POST'
+    assert len(fx.requests) == 1, 'the plain turn on the previous build must use exactly one provider POST'
     fx.assert_clean()
-    print('b5b: rejected named-agent request before provider POST; plain bearer turn succeeded')
+    print('previous: rejected named-agent request before provider POST; plain bearer turn succeeded')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b5b', 'b6a'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error('provide an absolute executable path')
     with Fixture() as fx:
-        with fx.serve(args.binary, go=args.mode == 'go', profile=args.mode != 'b5b') as server:
-            if args.mode == 'b5b':
+        with fx.serve(args.binary, go=args.mode == 'go', profile=args.mode != 'previous') as server:
+            if args.mode == 'previous':
                 previous(fx, server)
             else:
                 positive(fx, server, args.mode)

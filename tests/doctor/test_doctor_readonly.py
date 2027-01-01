@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor diagnoses a typo without changing files or resolving values."""
+"""Doctor diagnoses a typo without changing files or resolving values."""
 
 import json
 import os
@@ -23,7 +23,7 @@ def snapshot(root):
 
 
 def readonly(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-readonly-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="readonly-") as tmp:
         root = Path(tmp).resolve()
         home = root / "home"
         config_home = root / "xdg"
@@ -40,16 +40,16 @@ def readonly(exe):
 
         # Use no usable network authorities, secret references, or shell
         # commands. The only local reference names our synthetic plain file.
-        local = root / "a52-file-marker.txt"
-        local.write_text("a52-file-content-marker\n", encoding="utf-8")
+        local = root / "file-marker.txt"
+        local.write_text("file-content-marker\n", encoding="utf-8")
         old_time = 1_600_000_000_000_000_000
         os.utime(local, ns=(old_time, old_time))
         local_atime = local.stat().st_atime_ns
         markers = (
-            "op://%ZZ/a52-op-marker",
-            "srv:///a52-srv-marker",
+            "op://%ZZ/op-marker",
+            "srv:///srv-marker",
             local.as_uri(),
-            "$(a52-unterminated-marker",
+            "$(unterminated-marker",
         )
         source = f"""\
 # Keep this comment and every scalar byte intact.
@@ -58,9 +58,9 @@ providers:
   ollama:
     base_url: '{markers[1]}'
     headers:
-      X-A52-Op: '{markers[0]}'
-      X-A52-File: '{markers[2]}'
-      X-A52-Shell: '{markers[3]}'
+      X-Op: '{markers[0]}'
+      X-File: '{markers[2]}'
+      X-Shell: '{markers[3]}'
 exec:
   suggestons: 4 # A typo that Go can repair, but Blood must not.
 """.encode("utf-8")
@@ -85,7 +85,7 @@ exec:
             assert local.stat().st_atime_ns == local_atime, (args, "read deferred file")
             assert result.returncode == 0, (args, result.returncode, result.stdout, result.stderr)
             assert not result.stderr, (args, result.stderr)
-            for marker in (*markers, local.name, "a52-file-content-marker", "a52-unterminated-marker"):
+            for marker in (*markers, local.name, "file-content-marker", "unterminated-marker"):
                 assert marker not in result.stdout, (args, "exposed a deferred value", marker)
             if "--json" in args:
                 report = json.loads(result.stdout)

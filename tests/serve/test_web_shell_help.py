@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A17 serve help discovers web options without echoing bearer credentials."""
+"""Serve help discovers web options without echoing bearer credentials."""
 
 from pathlib import Path
 import re
@@ -12,7 +12,7 @@ WEB_FLAGS = (
     "--host", "--port", "--base-path", "--title", "--provider",
     "--no-search", "--token", "--auth", "--no-auth",
 )
-TOKEN = "a17-synthetic-help-token-7c94e2"
+TOKEN = "synthetic-help-token-7c94e2"
 
 
 def help_text(binary, args):
@@ -41,4 +41,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     main(sys.argv[1])
-    print("OK: A17 serve help discovers web flags and does not echo bearer tokens")
+    print("OK: serve help discovers web flags and does not echo bearer tokens")

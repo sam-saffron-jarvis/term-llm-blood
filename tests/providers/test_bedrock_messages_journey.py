@@ -183,7 +183,8 @@ def journey(source):
         assert usage == [(17, 3), (21, 5)], usage
         stats = rows[-2]
         assert (stats['input_tokens'], stats['output_tokens']) == (38, 8), stats
-        assert (stats['llm_calls'], stats['tool_calls'], rows[-1]['tokens']) == (2, 1, 8), stats
+        # The done event reports the final inference; stats covers the entire run.
+        assert (stats['llm_calls'], stats['tool_calls'], rows[-1]['tokens']) == (2, 1, 5), stats
         assert all(value not in result.stdout + result.stderr for value in (fx.token, fx.outside))
         assert hits and all(mask == 0x20 for mask in hits), 'expected only an authorized file open'
         assert fx.note.read_text(encoding='utf-8') == fx.contents

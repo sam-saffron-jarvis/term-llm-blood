@@ -11,8 +11,8 @@ import tempfile
 
 
 MODEL = 'gemini-4-neon-high'
-QUESTION = 'A35 split selection probe'
-ANSWER = 'A35-SPLIT-EXACT'
+QUESTION = 'Split selection probe'
+ANSWER = 'SPLIT-EXACT'
 PEER = f'#!/usr/bin/python3 -I\nQUESTION = {QUESTION!r}\nANSWER = {ANSWER!r}\n' + '''
 import json
 from pathlib import Path
@@ -97,7 +97,7 @@ for line in sys.stdin:
 
 
 def check(source, scenario):
-    with tempfile.TemporaryDirectory(prefix='blood-a35-effort-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='blood-effort-') as tmp:
         root = Path(tmp)
         dirs = {name: root / name for name in ('bin', 'home', 'config', 'data', 'cache', 'state', 'tmp')}
         for directory in dirs.values():

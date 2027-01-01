@@ -13,7 +13,7 @@ from threading import Lock, Thread
 
 
 PROMPT = 'Wait for the synthetic completion condition.'
-PARTIAL = 'A48 uncommitted assistant delta'
+PARTIAL = 'Uncommitted assistant delta'
 ROUTE = '/v1/chat/completions'
 WAIT_REQUEST = 8
 WAIT_EXIT = 3
@@ -98,7 +98,7 @@ def run(binary):
             else:
                 disconnected.put(True)
 
-    with tempfile.TemporaryDirectory(prefix='a48-cancel-', dir='/tmp') as root:
+    with tempfile.TemporaryDirectory(prefix='cancel-') as root:
         root = Path(root)
         env = {}
         for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',

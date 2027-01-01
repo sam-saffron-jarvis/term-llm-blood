@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Offline B8n executable differential: tagged_parity.py ABS_BINARY go|b8m|b8n.
+"""Offline tagged-route executable differential: tagged_parity.py ABS_BINARY go|previous|current.
 
 Run identical scoped read journeys with and without a caller tag. Go needs
 explicit one-session workspace consent; that is the only operator difference.
-The B8m baseline and candidate-specific gaps are versioned, not evergreen
+The previous baseline and candidate-specific gaps are versioned, not evergreen
 constraints. No SDK sibling is copied and no request can be forwarded off-box.
 """
 
@@ -64,7 +64,7 @@ class Journey(Fixture):
         self.lookup = self.provider == 'copilot' or bool(self.effort)
         self.trace, self.bodies = [], []
         self.call_id = 'call_' + run_id
-        self.parts = ('B8n paired read: ', run_id)
+        self.parts = ('Current paired read: ', run_id)
         self.witness = 'private requested line ' + uuid4().hex
         self.unrequested = 'private omitted line ' + uuid4().hex
         self.original = self.unrequested + '\n' + self.witness + '\n'
@@ -290,7 +290,7 @@ def drive(binary, mode, case, *, tagged, gap=''):
         assert not blocked, 'unexpected public catalog or external fallback'
         assert not any(value in shown for value in (fx.token, fx.witness, fx.unrequested, 'opaque_' + fx.call_id))
         assert fx.note.read_text(encoding='utf-8') == fx.original
-        if (mode == 'b8m' and tagged) or gap:
+        if (mode == 'previous' and tagged) or gap:
             assert run.returncode == 1 and not run.stdout, (mode, gap, run.returncode)
             try:
                 error = json.loads(run.stderr)
@@ -335,13 +335,13 @@ def live_rebind(binary, case):
             tty.quit()
         fx.only_cli()
         assert not blocked and not fx.trace, 'live rebind attempted HTTP'
-        print(f'OK b8n: cross-provider and same-key rebinds for {fx.name}:{fx.model} remain gated before HTTP')
+        print(f'OK current: cross-provider and same-key rebinds for {fx.name}:{fx.model} remain gated before HTTP')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8m', 'b8n'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -350,7 +350,7 @@ def main():
     for case in CASES:
         for tagged in (False, True):
             drive(args.binary, args.mode, case, tagged=tagged)
-    if args.mode == 'b8n':
+    if args.mode == 'current':
         # Release-specific SDK boundaries; follow-on waves may add these paths.
         for case in CASES[:2]:
             for gap in ('fast', 'mapped models', 'exact URL', 'direct exception', 'no selections',

@@ -2,10 +2,10 @@
 """Two spawn_script rounds persist scratch state across cells:
 python3 -B tests/codemode/test_code_multi.py ./term-llm."""
 
-import json
 import time
 
 from chat_driver import Chat
+from cell_fixture import cell_receipt
 
 
 PROMPT = "store a scratch marker, then read it back"
@@ -27,9 +27,9 @@ def tool_receipt(request, call_id, output):
     assert calls[0]["function"]["name"] == "spawn_script", calls
     assert messages[-1]["role"] == "tool", messages[-3:]
     assert messages[-1]["tool_call_id"] == call_id, messages[-1]
-    data = json.loads(messages[-1]["content"])
+    data = cell_receipt(messages[-1]["content"])
     assert data["status"] == "completed", data
-    assert data["error"] == "", data
+    assert not data.get("error"), data
     assert data["output"] == output, data
     assert isinstance(data["cell_id"], str) and data["cell_id"], data
     return data

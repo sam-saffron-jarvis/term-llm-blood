@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blood A47 transcribe argv contract; invoke with one absolute CLI path."""
+"""Blood transcribe argv contract; invoke with one absolute CLI path."""
 
 from contextlib import contextmanager
 from email import policy
@@ -138,15 +138,15 @@ def check(binary, root, server):
         encoding="utf-8",
     )
     rejected("unsupported global flag", "--porcelain", "transcribe", file)
-    session_path = root / "a47-session-path-canary"
+    session_path = root / "session-path-canary"
     denied = rejected("unsupported global session path", f"--session-db={session_path}", "transcribe", file)
     assert b"unsupported global flag for transcribe" in denied.stderr
-    assert b"a47-session-path-canary" not in denied.stderr and not session_path.exists()
+    assert b"session-path-canary" not in denied.stderr and not session_path.exists()
     rejected("invalid inherited boolean", "--no-session=perhaps", "transcribe", file)
     for label, args in (
         ("no operand", ()),
         ("extra operand", (file, file)),
-        ("unknown flag", (file, "--unknown-a47")),
+        ("unknown flag", (file, "--unknown")),
         ("invalid porcelain", (file, "--porcelain=perhaps")),
         ("invalid help", (file, "--help=perhaps")),
         ("missing detached value", (file, "--language")),
@@ -187,6 +187,6 @@ def check(binary, root, server):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a47-args-") as work, loopback() as server:
+    with tempfile.TemporaryDirectory(prefix="args-") as work, loopback() as server:
         check(Path(sys.argv[1]).resolve(strict=True), Path(work), server)
     print("OK: transcribe help, errors, interspersed flags, and literal operands")

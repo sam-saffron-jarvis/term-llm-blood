@@ -12,9 +12,9 @@ from threading import Thread
 from session_inspect_fixture import DIALOGUE, IDS, TOOL_NAMES, seed
 
 
-REPLY = "A42 synthetic provider reached"
+REPLY = "Synthetic provider reached"
 MODEL = "fixture"
-PROVIDER = "a42-local"
+PROVIDER = "local"
 
 
 def check(binary):
@@ -36,11 +36,11 @@ def check(binary):
             if not 0 < size <= 16 * 1024 or len(self.rfile.read(size)) != size:
                 self.send_error(400)
                 return
-            data = {"id": "a42", "model": MODEL, "choices": [
+            data = {"id": "inspect", "model": MODEL, "choices": [
                 {"index": 0, "delta": {"role": "assistant", "content": REPLY},
                  "finish_reason": None},
             ]}
-            stop = {"id": "a42", "choices": [
+            stop = {"id": "inspect", "choices": [
                 {"index": 0, "delta": {}, "finish_reason": "stop"},
             ]}
             body = f"data: {json.dumps(data)}\n\ndata: {json.dumps(stop)}\n\ndata: [DONE]\n\n".encode()
@@ -50,7 +50,7 @@ def check(binary):
             self.end_headers()
             self.wfile.write(body)
 
-    with tempfile.TemporaryDirectory(prefix="blood-a42-no-replay-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="blood-no-replay-") as tmp, \
             HTTPServer(("127.0.0.1", 0), Peer) as peer:
         root = Path(tmp).resolve()
         origin = f"http://127.0.0.1:{peer.server_port}"
@@ -76,7 +76,7 @@ providers:
     type: openai_compatible
     base_url: {origin}/v1
     model: {MODEL}
-    api_key: synthetic-a42-key
+    api_key: synthetic-key
 """, encoding="utf-8")
         env["TERM_LLM_CONFIG"] = str(config)
         db = seed(root)

@@ -34,7 +34,7 @@ def check(binary):
         "id": NAME, "family": "inference",
         "routes": [{"name": NAME, "profile": NAME, "local_prefix": MOUNT, "websocket": False}],
     }]}
-    base = {"id": "chatcmpl-a34", "object": "chat.completion.chunk", "model": MODEL}
+    base = {"id": "chatcmpl", "object": "chat.completion.chunk", "model": MODEL}
     events = [
         dict(base, choices=[{"index": 0, "delta": {"role": "assistant", "content": ANSWER}}]),
         dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
@@ -76,7 +76,7 @@ def check(binary):
         def do_POST(self):
             self.respond(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
 
-    with tempfile.TemporaryDirectory(prefix="blood-a34-tagchat-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="blood-tagchat-") as temp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(temp)
         env = {"TERM": "dumb", "LC_ALL": "C.UTF-8", "NO_COLOR": "1",

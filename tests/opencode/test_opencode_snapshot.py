@@ -31,7 +31,7 @@ def check(binary):
 
         f.turns = Turns([first_turn, answer(final)])
         r = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:deepseek-v4.1-flash-max", prompt,
         )
         assert r.returncode == 0, (r.stdout, r.stderr)
@@ -51,7 +51,7 @@ def check(binary):
         assert tuple(second["headers"][key] for key in attribution) == first_headers
 
         for post in (first, second):
-            assert [t["function"]["name"] for t in post["body"]["tools"]] == ["read_file"]
+            assert [t["function"]["name"] for t in post["body"]["tools"]] == ["manage_workspace", "read_file"]
             assert [m["content"] for m in post["body"]["messages"] if m["role"] == "user"] == [prompt]
 
         assistant, result = second["body"]["messages"][-2:]

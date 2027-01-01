@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor recognizes preferences for arbitrary agent names."""
+"""Doctor recognizes preferences for arbitrary agent names."""
 
 import json
 from pathlib import Path
@@ -8,16 +8,16 @@ import sys
 import tempfile
 
 
-AGENT = "a52-probe-agent-27"
+AGENT = "probe-agent-27"
 CORRECT = "spawn_max_swarm_parallel"
 TYPO = "spawn_max_swarm_paralel"
 FIXTURE = f"""\
 default_provider: ollama
 agents:
   preferences:
-    a52-other-agent:
+    other-agent:
       provider: ollama
-      model: a52-fixture-model
+      model: fixture-model
       tools_enabled: [read_file]
       tools_disabled: [shell]
       mcp: []
@@ -27,7 +27,7 @@ agents:
       spawn_max_depth: 1
       spawn_timeout: 30
       spawn_allowed_agents: []
-      allowed_models: [ollama:a52-fixture-model]
+      allowed_models: [ollama:fixture-model]
       max_turns: 5
       search: false
     {AGENT}:
@@ -37,7 +37,7 @@ agents:
 
 
 def check(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-agentprefs-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="agentprefs-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",
@@ -61,7 +61,7 @@ def check(exe):
                 capture_output=True, encoding="utf-8", timeout=5,
             )
             assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-            assert "a52-fixture-model" not in result.stdout + result.stderr, "scalar value leaked"
+            assert "fixture-model" not in result.stdout + result.stderr, "scalar value leaked"
             assert config.read_bytes() == source.encode("utf-8"), "doctor edited the config"
             report = json.loads(result.stdout)
             assert report["ran"] == ["config"], report

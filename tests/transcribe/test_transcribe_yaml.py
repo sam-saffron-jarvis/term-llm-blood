@@ -11,7 +11,7 @@ import threading
 import wave
 
 
-MARKER = 'a47-yaml-dummy-scalar'
+MARKER = 'cfg-yaml-dummy-scalar'
 REPLY = b'{"text":"fixture transcript"}'
 
 
@@ -211,6 +211,6 @@ if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/blood-term-llm')
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a47-yaml-') as temp:
+    with tempfile.TemporaryDirectory(prefix='yaml-') as temp:
         main(binary, Path(temp))
     print('OK: transcribe YAML projection rejects unsafe input before connecting')

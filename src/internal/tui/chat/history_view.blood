@@ -65,7 +65,7 @@ priv fn history_literal(text: str, cols: u64, color: bool, role: str) -> Vec<str
 }
 
 pub fn history_message(msg: app.chat.Msg, cols: u64, color: bool, thinking: bool) -> Vec<str> needs { render.markdown.Parser } {
-    if msg.role == "completion" { return history_literal(msg.text, cols, color, "muted") }
+    if msg.role == "completion" || msg.role == "system-notice" { return history_literal(msg.text, cols, color, "muted") }
     if msg.role == "code" {
         let role = if msg.failed || msg.text.starts_with("Error") { "error" } else { "code" }
         let output = history_literal(msg.text, cols, color, role)
@@ -125,8 +125,8 @@ priv fn history_activity(items: [app.chat.ToolRow], skipped: u64, cols: u64, col
 }
 
 pub fn history_block(msg: app.chat.Msg, cols: u64, color: bool, thinking: bool, details: bool,
-        hint: bool) -> Vec<str> needs { render.markdown.Parser } {
-    let body = history_message(msg, cols, color, thinking || details)
+        hint: bool, allow_legacy_reasoning: bool = true) -> Vec<str> needs { render.markdown.Parser } {
+    let body = history_message(msg, cols, color, allow_legacy_reasoning && (thinking || details))
     if msg.role == "completion" && details && !msg.trace.is_empty() {
         let trace = history_literal(msg.trace, cols, color, "muted")
         body.append_move(move trace)
@@ -153,25 +153,50 @@ pub fn history_pending(s: app.chat.State, cols: u64, hint: bool) -> Vec<str> nee
     rows
 }
 
-/// Physical transcript rows, without a final separator. The pending prompt
-/// already lives in history; only the pending response is rendered separately.
-pub fn history_lines(s: app.chat.State, cols: u64) -> Vec<str> needs { render.markdown.Parser } {
+/// Transcript and physical row hit targets. Register only host-generated
+/// headers: an answer that starts with a matching glyph cannot spoof a click.
+pub fn history_layout(s: app.chat.State, cols: u64) -> (Vec<str>, Map<u64,u64>, Vec<u64>) needs { render.markdown.Parser } {
     let rows: Vec<str> = []
+    let targets = Map.new<u64,u64>()
+    let anchors: Vec<u64> = []
     let width = std.num.max(1, cols)
     let hint = !s.details
-    for msg in s.history {
-        let block = history_block(msg, width, s.color, s.thinking, s.details, hint)
+    let legacy = s.information.reasoning_mode.is_empty()
+    for i in 0..s.history.len() {
+        let msg = s.history[i]
+        let thought = if legacy || msg.role != "assistant" || msg.failed { [] }
+            else { reasoning_block(s.information, msg.reasoning, msg.reasoning_summary, s.information.reasoning_expanded.lookup(i), width, s.color) }
+        let block = history_block(msg, width, s.color, s.thinking, s.details, hint, legacy)
         if msg.role == "assistant" && !msg.tool_rows.is_empty() { hint = false }
-        if !block.is_empty() {
-            if !rows.is_empty() { rows.push("") }
-            rows.append_move(move block)
-        }
-    }
-    let pending = history_pending(s, width, hint)
-    if !pending.is_empty() {
+        if thought.is_empty() && block.is_empty() { continue }
         if !rows.is_empty() { rows.push("") }
+        if msg.role == "user" { anchors.push(rows.len()) }
+        if !thought.is_empty() {
+            targets.insert(rows.len(), i)
+            rows.append_move(move thought)
+            if !block.is_empty() { rows.push("") }
+        }
+        rows.append_move(move block)
+    }
+    let thought = if s.busy && !legacy {
+        reasoning_block(s.information, s.information.live_reasoning, s.information.live_reasoning_summary,
+            s.information.live_reasoning_expanded, width, s.color)
+    } else { [] }
+    let pending = history_pending(s, width, hint)
+    if !thought.is_empty() || !pending.is_empty() {
+        if !rows.is_empty() { rows.push("") }
+        if !thought.is_empty() {
+            targets.insert(rows.len(), s.history.len())
+            rows.append_move(move thought)
+            if !pending.is_empty() { rows.push("") }
+        }
         rows.append_move(move pending)
     }
+    (move rows, move targets, move anchors)
+}
+
+pub fn history_lines(s: app.chat.State, cols: u64) -> Vec<str> needs { render.markdown.Parser } {
+    let (rows, _, _) = history_layout(s, cols)
     rows
 }
 

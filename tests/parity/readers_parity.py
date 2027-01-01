@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Offline executable-level B1 differential: readers_parity.py ABS_BINARY [b1|b0|go].
+"""Offline executable-level workspace reader differential: readers_parity.py ABS_BINARY [current|previous|go].
 
 All modes send the same installed parent profile, PTY prompt, and spawn_agent
 call to the binary under test. The synthetic peer never supplies the fixture
 literal until it has observed that literal in the child's native read result.
-The Go comparator demonstrates relative cwd resolution, not B1's tighter
+The Go comparator demonstrates relative cwd resolution, not the current build's tighter
 read-only authority or per-launch consent.
 """
 
@@ -21,7 +21,7 @@ import time
 
 from swarm_fixture import MODEL
 from chat_session_fixture import Screen
-from teams_fixture import S52Fixture, result, tool_names
+from teams_fixture import TeamsFixture, result, tool_names
 from test_model_switch_journey import ESCAPE, Terminal
 from profile_tools_fixture import AGENT, STARTUP_PROMPT, SYSTEM
 
@@ -32,8 +32,8 @@ QUESTION = 'Delegate to developer in repo and report the exact contents of beaco
 TASK = 'Use read_file on beacon.txt in your current workspace; return its value.'
 SPAWN = {'agent_name': 'developer', 'cwd': 'repo', 'prompt': TASK, 'wait': 10}
 READ = {'path': 'beacon.txt'}
-SPAWN_ID = 'b1_parity_spawn'
-READ_ID = 'b1_parity_read'
+SPAWN_ID = 'parity_spawn'
+READ_ID = 'parity_read'
 REPORTED = 'Delegated value: '
 REJECTED = 'Baseline rejected workspace delegation.'
 
@@ -82,18 +82,18 @@ class Scenario:
         offered = ({entry['name'] for entry in body.get('tools', []) if entry['type'] == 'function'}
                    if self.mode == 'go' else tool_names(body))
         if child:
-            assert self.mode != 'b0', 'B0 unexpectedly started a worker'
+            assert self.mode != 'previous', 'the previous build unexpectedly started a worker'
             assert 'read_file' in offered, 'worker was not offered read_file'
             assert 'You are a developer agent focused on implementing code changes' in wire, (
                 'built-in developer system prompt missing')
-            if self.mode == 'b1':
-                assert offered == READERS, ('B1 worker tool roster', sorted(offered))
+            if self.mode == 'current':
+                assert offered == READERS, ('workspace reader tool roster', sorted(offered))
         else:
             assert {*READERS, 'spawn_agent'} <= offered, 'parent lacks intended capabilities'
             assert SYSTEM in wire, 'installed parent profile was not loaded'
             schema, = (entry['parameters'] for entry in body['tools']
                        if entry.get('name') == 'spawn_agent')
-            assert ('cwd' in schema['properties']) == (self.mode != 'b0'), 'cwd schema mismatch'
+            assert ('cwd' in schema['properties']) == (self.mode != 'previous'), 'cwd schema mismatch'
 
         call_id = READ_ID if child else SPAWN_ID
         has_result = any(item.get('type') == 'function_call_output' and item.get('call_id') == call_id
@@ -111,16 +111,16 @@ class Scenario:
             return self.observed
 
         self.stages.append('receipt')
-        if self.mode == 'b0':
+        if self.mode == 'previous':
             assert self.literal not in wire and self.observed is None
-            assert output == 'Tool error: Unknown tool argument', ('unexpected B0 failure', output)
+            assert output == 'Tool error: Unknown tool argument', ('unexpected previous failure', output)
             return REJECTED
 
         assert self.observed is not None, 'parent received a receipt without a child read'
         receipt = json.loads(output)
         assert receipt['status'] == 'completed' and receipt['output'].strip() == self.observed, (
             'parent did not receive the actual worker output')
-        if self.mode == 'b1':
+        if self.mode == 'current':
             assert (receipt['read_ok'], receipt['read_error']) == (1, 0)
         return REPORTED + self.observed
 
@@ -185,7 +185,7 @@ lifecycle: {enabled: false}
 auto_compact: false
 '''
     prefs = {'developer': dict(provider='chatgpt', model=MODEL)}
-    with S52Fixture(binary, scenario.reply, config_extra=extra,
+    with TeamsFixture(binary, scenario.reply, config_extra=extra,
                     preferences=prefs) as fixture:
         configure(fixture)
         workspace = fixture.cwd / SPAWN['cwd']
@@ -210,7 +210,7 @@ auto_compact: false
             assert fixture.posts == 0, 'inference on startup consent alone'
             offset = len(tty.raw)
             tty.send(QUESTION + '\r')
-            if mode == 'b1':
+            if mode == 'current':
                 wait_for(tty, 'y/n (Esc denies)', offset=offset)
                 # The modal uses absolute cursor positioning, not newlines.
                 # Decode the actual frame before comparing its exact arguments.
@@ -227,11 +227,11 @@ auto_compact: false
                 assert json.loads(''.join(lines)) == SPAWN, 'approval changed submitted arguments'
                 assert fixture.posts == 1, 'worker inference before launch consent'
                 tty.send('y')
-            final = REJECTED if mode == 'b0' else REPORTED + scenario.literal
+            final = REJECTED if mode == 'previous' else REPORTED + scenario.literal
             rendered = wait_for(tty, final, offset=offset, timeout=25)
-            if mode == 'b0':
+            if mode == 'previous':
                 assert 'Allow spawn_agent?' not in rendered, 'invalid cwd unexpectedly reached consent'
-            expect = ['parent', 'receipt'] if mode == 'b0' else ['parent', 'child', 'read', 'receipt']
+            expect = ['parent', 'receipt'] if mode == 'previous' else ['parent', 'child', 'read', 'receipt']
             assert scenario.stages == expect and fixture.posts == len(expect), 'unexpected journey sequence'
             tty.quit()
             assert fixture.posts == len(expect), 'unexpected inference during quit'
@@ -242,7 +242,7 @@ auto_compact: false
             raise AssertionError((mode, str(exc), scenario.stages, fixture._errors, paths, history)) from exc
         finally:
             tty.close()
-    outcome = ('rejected before consent; no worker POST' if mode == 'b0'
+    outcome = ('rejected before consent; no worker POST' if mode == 'previous'
                else 'fresh native read, completed child receipt, rendered parent reply')
     print(f'OK {mode}: {outcome} ({len(expect)} Responses POSTs)')
 
@@ -250,7 +250,7 @@ auto_compact: false
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b0', 'b1'), nargs='?', default='b1')
+    cli.add_argument('mode', choices=('go', 'previous', 'current'), nargs='?', default='current')
     args = cli.parse_args()
     if not __debug__:
         cli.error('run with assertions enabled')

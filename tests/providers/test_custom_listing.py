@@ -36,8 +36,8 @@ BUILTINS = [
     "vllm",
     "bedrock",
 ]
-SECRET = "A11-FAKE-LISTING-KEY-9f2c"
-DISABLED_SECRET = "A11-FAKE-DISABLED-KEY-7b1d"
+SECRET = "FAKE-LISTING-KEY-9f2c"
+DISABLED_SECRET = "FAKE-DISABLED-KEY-7b1d"
 LISTED_MODELS = ["listed-alpha", "listed-beta"]
 
 
@@ -131,7 +131,7 @@ def check(binary):
     )
     thread.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="blood-a11-listing-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="blood-listing-") as tmp:
             root = Path(tmp).resolve()
             home = root / "home"
             home.mkdir()

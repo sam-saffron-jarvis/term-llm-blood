@@ -1,0 +1,134 @@
+namespace session
+
+// On-disk shape shared with Go's agent-run store. Handles and owner identity
+// are assigned by the host, never by the tool arguments.
+@derive(std.Json)
+pub struct AgentRun {
+    agent_id: str,
+    parent_session_id: str,
+    parent_response_id: str = "",
+    agent_name: str,
+    label: str = "",
+    handle: str = "",
+    prompt: str = "",
+    model: str = "",
+    base_dir: str = "",
+    run_generation: u64 = 1,
+    notify_when_done: bool = false,
+    notify_origin: str = "",
+    wake_suppressed: bool = false,
+    started: bool = false,
+    status: str,
+    stop_reason: str = "",
+    turns_used: u64 = 0,
+    turns_granted: u64 = 500,
+    output: str = "",
+    error: str = "",
+    owner_instance_id: str = "",
+    last_activity: str = "",
+    notified_at: str = "",
+    collected_at: str = "",
+}
+
+pub fn put_agent_run(path: str, run: AgentRun, history: Option<str> = .None, begin: bool = false, label_commit: bool = false) -> Result<str,str> needs { Native } {
+    let packet = std.json.encode(run)
+    let wire = packet[..packet.len()-1].clone()
+    if history is .Some(text) { wire.push(",\"child_history\":${std.json.encode(text)}") }
+    if begin { wire.push(",\"begin_generation\":true") }
+    if label_commit { wire.push(",\"label_commit\":true") }
+    wire.push("}")
+    let reply = native("agent_put", path, wire)?
+    let handle = std.json.decode<str>(reply) catch { _ => return .Err(STORE_UNAVAILABLE) }
+    .Ok(move handle)
+}
+
+pub fn agent_run_history(path: str, run: AgentRun) -> Result<str,str> needs { Native } {
+    let wire = native("agent_history", path, std.json.encode(AgentRunRef { parent_session_id: run.parent_session_id.clone(),
+        agent_id: run.agent_id.clone(), run_generation: run.run_generation }))?
+    let history = std.json.decode<str>(wire) catch { _ => return .Err(STORE_UNAVAILABLE) }
+    .Ok(move history)
+}
+
+pub fn list_agent_runs(path: str, parent: str) -> Result<Vec<AgentRun>,str> needs { Native } {
+    let wire = native("agent_list", path, std.json.encode(AgentRunRef { parent_session_id: parent.clone() }))?
+    let rows = std.json.decode<Vec<AgentRun>>(wire) catch { _ => return .Err(STORE_UNAVAILABLE) }
+    for row in rows {
+        if row.parent_session_id != parent { return .Err(STORE_UNAVAILABLE) }
+    }
+    .Ok(move rows)
+}
+
+@derive(std.Json)
+priv struct AgentRunRef {
+    parent_session_id: str,
+    agent_id: str = "",
+    run_generation: u64 = 0,
+}
+
+priv fn mark_agent_run(op: str, path: str, parent: str, id: str, generation: u64) -> Result<bool,str> needs { Native } {
+    let wire = native(op, path, std.json.encode(AgentRunRef { parent_session_id: parent.clone(), agent_id: id.clone(), run_generation: generation }))?
+    let marked = std.json.decode<bool>(wire) catch { _ => return .Err(STORE_UNAVAILABLE) }
+    .Ok(marked)
+}
+
+pub fn collect_agent_run(path: str, parent: str, id: str, generation: u64) -> Result<bool,str> needs { Native } {
+    mark_agent_run("agent_collect", path, parent, id, generation)
+}
+
+pub fn notify_agent_run(path: str, parent: str, id: str, generation: u64) -> Result<bool,str> needs { Native } {
+    mark_agent_run("agent_notify", path, parent, id, generation)
+}
+
+pub fn suppress_agent_wakes(path: str, parent: str) -> Result<bool,str> needs { Native } {
+    mark_agent_run("agent_suppress", path, parent, "", 0)
+}
+
+@derive(std.Json)
+pub struct AgentWatchTarget {
+    pub agent_id: str,
+    pub run_generation: u64,
+}
+
+@derive(std.Json)
+pub struct AgentWatch {
+    pub watch_id: str,
+    pub parent_session_id: str,
+    pub mode: str,
+    pub fail_fast: bool = false,
+    pub note: str = "",
+    pub targets: Vec<AgentWatchTarget>,
+}
+
+pub fn put_agent_watch(path: str, watch: AgentWatch) -> Result<(),str> needs { Native } {
+    let _ = native("agent_watch_put",path,std.json.encode(watch))?
+    .Ok(())
+}
+
+pub fn list_agent_watches(path: str, parent: str) -> Result<Vec<AgentWatch>,str> needs { Native } {
+    let wire = native("agent_watch_list",path,std.json.encode(AgentRunRef { parent_session_id: parent.clone() }))?
+    let rows = std.json.decode<Vec<AgentWatch>>(wire) catch { _ => return .Err(STORE_UNAVAILABLE) }
+    for row in rows { if row.parent_session_id != parent { return .Err(STORE_UNAVAILABLE) } }
+    .Ok(move rows)
+}
+
+@derive(std.Json)
+priv struct AgentWatchRef { parent_session_id: str, watch_id: str }
+
+pub fn retire_agent_watch(path: str, watch: AgentWatch) -> Result<(),str> needs { Native } {
+    let _ = native("agent_watch_retire",path,std.json.encode(AgentWatchRef { parent_session_id: watch.parent_session_id.clone(), watch_id: watch.watch_id.clone() }))?
+    .Ok(())
+}
+
+@derive(std.Json)
+priv struct AgentWakeClaim { parent_session_id: str, events: Vec<AgentWatchTarget>, watches: Vec<str> }
+
+// Settle the whole offered set under the same write transaction, before
+// allowing a host recovery turn's model-proposed calls to be dispatched.
+pub fn claim_agent_wake(path: str, parent: str, events: [AgentRun], watches: [str]) -> Result<(),str> needs { Native } {
+    let claim = AgentWakeClaim { parent_session_id: parent.clone(), events: [], watches: watches.to_vec() }
+    for event in events {
+        claim.events.push(AgentWatchTarget { agent_id: event.agent_id.clone(), run_generation: event.run_generation })
+    }
+    let _ = native("agent_wake_claim",path,std.json.encode(claim))?
+    .Ok(())
+}

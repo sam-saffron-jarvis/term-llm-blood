@@ -24,7 +24,7 @@ static int hostname(const char *host, size_t len) {
     return label != 0 && host[len - 1] != '-';
 }
 
-int px_url(const char *s, int insecure) {
+int proxy_valid_url(const char *s, int insecure) {
     if (!s)
         return 0;
 
@@ -57,7 +57,7 @@ int px_url(const char *s, int insecure) {
         if (!port)
             return 0;
     }
-    if (*rest && (*rest != '/' || !px_path(rest)))
+    if (*rest && (*rest != '/' || !proxy_path(rest)))
         return 0;
 
     CURLU *url = curl_url();

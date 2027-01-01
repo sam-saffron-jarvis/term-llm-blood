@@ -1,6 +1,6 @@
 #include "internal/app/proxy/proxy.h"
 
-int px_keys(json_t *obj, const char *space_delimited_allowed) {
+int proxy_keys(json_t *obj, const char *space_delimited_allowed) {
     if (!json_is_object(obj) || !space_delimited_allowed)
         return 0;
 

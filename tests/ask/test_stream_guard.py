@@ -10,7 +10,7 @@ CANARY = 'stream-read-fixture-茶'
 FILES = {'latency.csv': f'not selected\n{CANARY}\nalso not selected\n'}
 READ_ARGS = {'path': 'latency.csv', 'start_line': 2, 'end_line': 2}
 ANSWER = 'Finished the follow-up turn.'
-ENABLE_READ = ['--tools', 'read_file']
+ENABLE_READ = ['--porcelain', '--tools', 'read_file']
 
 
 def read_turns():
@@ -25,6 +25,12 @@ def advertised_tools(request):
 def follow_up(s, call_id, name):
     assert len(s.requests) == 2, s.requests
     messages = s.requests[1]['messages']
+    assert advertised_tools(s.requests[1]) == advertised_tools(s.requests[0]), s.requests[1]
+    assert messages[-1] == {
+        'role': 'user',
+        'content': '<developer>\nIMPORTANT: Do not call any tools. Use the information already retrieved and answer directly.\n</developer>',
+    }, messages
+    messages = messages[:-1]
     assert [msg['role'] for msg in messages[-3:]] == ['user', 'assistant', 'tool'], messages
     calls = messages[-2]['tool_calls']
     assert len(calls) == 1, calls
@@ -46,11 +52,11 @@ def main():
     # The same request may read the selected line after explicit opt-in.
     with Ask(args=[*ENABLE_READ, '--max-turns', '2'], turns=read_turns(), files=FILES) as s:
         assert s.finish() == 0, s.stderr
-        assert advertised_tools(s.requests[0]) == ['read_file']
+        assert advertised_tools(s.requests[0]) == ['manage_workspace', 'read_file']
         arguments, result = follow_up(s, 'read-1', 'read_file')
         assert json.loads(arguments) == READ_ARGS, arguments
         assert result == f'2: {CANARY}', result
-        assert s.stdout == f'{ANSWER}\n'.encode() and not s.stderr, (s.stdout, s.stderr)
+        assert s.stdout == f'{ANSWER}\n\n'.encode() and not s.stderr, (s.stdout, s.stderr)
 
     # Lowering only the budget blocks the second request, not direct answers.
     with Ask(args=[*ENABLE_READ, '--max-turns', '1'], turns=read_turns(), files=FILES) as s:
@@ -60,17 +66,17 @@ def main():
         assert not s.stdout and CANARY.encode() not in s.stderr, (s.stdout, s.stderr)
     with Ask(args=[*ENABLE_READ, '--max-turns', '1'], turns=[[ANSWER]]) as s:
         assert s.finish() == 0, s.stderr
-        assert len(s.requests) == 1 and s.stdout == f'{ANSWER}\n'.encode(), (s.requests, s.stdout)
+        assert len(s.requests) == 1 and s.stdout == f'{ANSWER}\n\n'.encode(), (s.requests, s.stdout)
 
     # Use an inert shell request with no command; it must be rejected as an
     # unregistered tool, not accepted and then rejected for bad arguments.
     turns = [[tool('shell-1', name='shell', arguments='{}')], [ANSWER]]
     with Ask(args=[*ENABLE_READ, '--max-turns', '2'], turns=turns) as s:
         assert s.finish() == 0, s.stderr
-        assert advertised_tools(s.requests[0]) == ['read_file']
+        assert advertised_tools(s.requests[0]) == ['manage_workspace', 'read_file']
         _, result = follow_up(s, 'shell-1', 'shell')
         assert 'tool not registered: shell' in result.lower(), result
-        assert s.stdout == f'{ANSWER}\n'.encode() and not s.stderr, (s.stdout, s.stderr)
+        assert s.stdout == f'{ANSWER}\n\n'.encode() and not s.stderr, (s.stdout, s.stderr)
 
     # Reject the whole selection when one tool is unknown.
     with Ask(args=['--tools', 'read_file,unknown'], turns=[[ANSWER]]) as s:

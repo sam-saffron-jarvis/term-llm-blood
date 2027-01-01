@@ -1,13 +1,13 @@
-"""Shared isolated loopback Responses peer and real PTY assertions for B3."""
+"""Shared isolated loopback Responses peer and real PTY assertions for background teams."""
 
 import json
 
-from readers_fixture import B1Fixture, READERS, WORKSPACE, calls, has_result, last_user, replay
+from readers_fixture import ReadersFixture, READERS, WORKSPACE, calls, has_result, last_user, replay
 from swarm_fixture import RESPONSES_PATH
 from teams_fixture import MODEL, STARTUP_PROMPT, result, tool_names
 
 
-class B3Fixture(B1Fixture):
+class BackgroundFixture(ReadersFixture):
     """Script reply(body, zero_based_index) concurrently in a fresh fixture home.
 
     Requests are snapshots of the JSON actually sent to the loopback peer.
@@ -27,7 +27,7 @@ class B3Fixture(B1Fixture):
 
 
 def opt_in(tty, fixture, *, decision=b'a'):
-    """Opt into B3 (or choose y for legacy delegation in a B2/B3 comparison)."""
+    """Opt into background work (or choose y for legacy delegation when comparing with the previous build)."""
     tty.expect('Enter or Esc declines')
     screen = tty.screen()
     for name in (*READERS, 'spawn_agent', 'continue_agent', 'swarm_run'):

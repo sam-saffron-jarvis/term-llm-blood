@@ -13,5 +13,5 @@ int grok_config(json_t *root, json_t *entry, const char *model) {
     // The launch selector replaces the default for this binding, just as Go
     // applies its provider/model overrides before constructing the provider.
     // Any suffix on that selector is resolved only after scoped discovery.
-    return configured && fast && (!*fast || pv_valid_model(fast));
+    return configured && fast && (!*fast || provider_valid_model(fast));
 }

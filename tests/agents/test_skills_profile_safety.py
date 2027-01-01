@@ -95,9 +95,9 @@ def check_skill_policy():
         own = g.run('ask', '@operator', 'Question')
         assert own.returncode == 0 and 'USER-COPY-BODY' in json.dumps(g.requests[-1]), own
         assert 'PROJECT-ONLY-BODY' not in json.dumps(g.requests[-1])
-        g.config.write_text(config + '\nagents:\n  preferences:\n    operator:\n      allowed_models: []\n')
+        g.config.write_text(config + '\nagents:\n  preferences:\n    operator:\n      allowed_models: ["ollama:other"]\n')
         refused(g, 'ask', '@operator', '--skills=none', '--provider=chatgpt', 'Question',
-                diagnostic=b'unsupported policy')
+                diagnostic=b'allowed_models')
 
 
 if __name__ == '__main__':

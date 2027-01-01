@@ -14,24 +14,25 @@ import json
 import time
 
 from chat_driver import Chat
+from cell_fixture import cell_receipt
 
 
-CALL_ID = "n07-denied-bridge"
+CALL_ID = "denied-bridge"
 PROMPT = "Probe the selected code tool bridge."
-FINAL = "Denied bridge probe complete"
+FINAL = "DeniedProbeComplete"
 ALLOWED_FILE = "allowed-bridge.txt"
 OTHER_FILE = "other-bridge.txt"
 WRITE_TARGET = "bridge-denied-write.txt"
 ALLOWED_CONTENT = "AUTH_" + "READ_" + "MARKER_07"
 DENIED_GREP_CONTENT = "FORBIDDEN_" + "GREP_" + "CONTENT_07"
 DENIED_WRITE_CONTENT = "FORBIDDEN_" + "WRITE_" + "CONTENT_07"
-SUCCESS_OUTPUT = "N07_DENIED_OK roster=read_file read=" + ALLOWED_CONTENT
+SUCCESS_OUTPUT = "DENIED_OK roster=read_file read=" + ALLOWED_CONTENT
 
 # All marker strings used by denied probes are assembled at runtime so the
 # echoed cell source and JSON tool arguments never contain the full canary.
 CODE = """
 function fail(tag, detail) {
-  throw new Error("N07_DENIED_" + tag + (detail ? ":" + detail : ""));
+  throw new Error("DENIED_" + tag + (detail ? ":" + detail : ""));
 }
 function errDetail(error) {
   var code = "";
@@ -53,7 +54,7 @@ async function expectDenied(run, tag, forbidden) {
     detail = errDetail(error);
   }
   if (detail === null) fail(tag + "_ALLOWED");
-  if (detail.indexOf("unknown_tool") < 0)
+  if (detail.indexOf("unknown_tool") < 0 && detail.indexOf("permission_denied") < 0)
     fail(tag + "_NOT_UNKNOWN", detail.slice(0, 160));
   for (var i = 0; i < forbidden.length; i++) {
     if (forbidden[i] && detail.indexOf(forbidden[i]) >= 0)
@@ -72,11 +73,11 @@ if (typeof tools.read_file !== "function") fail("READ_FILE_NOT_FUNCTION");
 if (("grep" in tools) || ("glob" in tools) || ("write_file" in tools) ||
     ("shell" in tools)) fail("PHANTOM_ENTRY");
 
-var listed = await describeTools();
+var listed = await describeTools(roster);
 if (!Array.isArray(listed) || listed.length !== 1) fail("LIST_COUNT");
 var meta = listed[0];
 var metaKeys = Object.keys(meta).sort().join(",");
-if (metaKeys !== "description,inputSchema,name") fail("LIST_KEYS", metaKeys);
+if (metaKeys !== "description,inputSchema,name,outputSchema,returns,schema_hash") fail("LIST_KEYS", metaKeys);
 if (meta.name !== "read_file") fail("LIST_NAME", String(meta.name));
 if (typeof meta.description !== "string" || !meta.description)
   fail("LIST_DESCRIPTION");
@@ -124,7 +125,7 @@ if (read.timedOut !== false) fail("READ_TIMEOUT", String(read.timedOut));
 if (typeof read.text !== "string") fail("READ_TEXT");
 if (read.text.indexOf(authorized) < 0) fail("READ_CONTENT");
 
-return "N07_DENIED_OK roster=" + roster.join(",") + " read=" + authorized;
+return "DENIED_OK roster=" + roster.join(",") + " read=" + authorized;
 """
 
 
@@ -155,7 +156,7 @@ def check():
         [FINAL],
     ]
     with Chat(
-        args=("--tools", "spawn_script,read_file,write_file"),
+        args=("--tools", "spawn_script,read_file", "--no-search", "--yolo"),
         turns=turns,
         gap=0,
     ) as session:
@@ -169,9 +170,9 @@ def check():
         session.send(PROMPT + "\r")
         initial = wait_requests(session, 1)
         offered = function_tools(initial)
-        for expected in ("spawn_script", "read_file", "write_file"):
+        for expected in ("spawn_script", "read_file"):
             assert expected in offered, (expected, sorted(offered))
-        assert "grep" not in offered and "glob" not in offered, sorted(offered)
+        assert not {"grep", "glob", "write_file"} & offered.keys(), sorted(offered)
 
         followup = wait_requests(session, 2)
         assert followup["messages"][:-2] == initial["messages"], followup
@@ -187,9 +188,9 @@ def check():
         assert result["role"] == "tool", result
         assert result["tool_call_id"] == CALL_ID, result
 
-        receipt = json.loads(result["content"])
+        receipt = cell_receipt(result["content"])
         assert receipt["status"] == "completed", receipt
-        assert receipt["error"] == "", receipt
+        assert not receipt.get("error"), receipt
         assert receipt["cell_id"], receipt
         assert receipt["output"] == SUCCESS_OUTPUT, receipt
 

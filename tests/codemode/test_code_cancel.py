@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Cancel a running spawn_script cell: python3 -B tests/codemode/test_code_cancel.py ./term-llm."""
 
-import json
 
 from chat_driver import Chat
+from cell_fixture import CellTurns, cell_receipt
 
 
 FINAL = "Cancellation observed"
@@ -16,16 +16,16 @@ def tool_receipt(requests, index, call_id):
     assert message.get("role") == "tool", (index, messages)
     assert message.get("tool_call_id") == call_id, (index, messages)
     assert isinstance(message.get("content"), str), (index, message)
-    return json.loads(message["content"])
+    return cell_receipt(message["content"])
 
 
 def main():
-    turns = [
+    turns = CellTurns([
         {"calls": [("c1", "spawn_script", {
             "code": f"store('{STAGED_KEY}', 'staged'); await sleep(900); return 'late'",
             "max_wait": 0,
         })]},
-        {"calls": [("c2", "cancel_script", {"cell_id": "s1"})]},
+        {"calls": [("c2", "cancel_script", {"cell_from": "c1"})]},
         {"calls": [("c3", "spawn_script", {
             "code": "store('control', 'ok'); await sleep(950); return 'waited'",
         })]},
@@ -33,8 +33,9 @@ def main():
             "code": f"return JSON.stringify([load('control') ?? null, load('{STAGED_KEY}') ?? null])",
         })]},
         [FINAL],
-    ]
+    ])
     with Chat(args=("--tools", "spawn_script"), turns=turns, start=.02, gap=.01) as s:
+        turns.run = s
         s.send("Run the cancellation check\r")
         s.expect(FINAL, timeout=10)
         assert len(s.requests) == 5, (len(s.requests), s.requests)
@@ -44,11 +45,11 @@ def main():
 
         started = tool_receipt(s.requests, 1, "c1")
         assert started.get("status") == "running", started
-        assert started.get("cell_id") == "s1", started
+        assert started["cell_id"], started
 
         cancelled = tool_receipt(s.requests, 2, "c2")
         assert cancelled.get("status") == "cancelled", cancelled
-        assert cancelled.get("cell_id") == "s1", cancelled
+        assert cancelled["cell_id"] == started["cell_id"], cancelled
 
         # A completed cell commits its write and outlives the original sleep(900).
         barrier = tool_receipt(s.requests, 3, "c3")

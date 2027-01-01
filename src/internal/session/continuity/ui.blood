@@ -55,27 +55,36 @@ priv fn ui_status(s: app.chat.State) -> str {
     "Continuity off."
 }
 
+pub fn compact_command(mut s: app.chat.State, args: str) needs { session.Native, std.sys.Env } {
+    if !s.continuity_state.enabled { s.notice = "Continuity is off; /compact requires continuity."; return }
+    if s.continuity_state.fault { s.notice = DISK_WARNING; return }
+    if s.continuity_state.nonce.is_empty() { s.notice = "Not enough conversation history to compress."; return }
+    if s.continuity_state.cursor >= 0 { s.notice = "Use /fork or /redo before compacting an undone transcript."; return }
+    let mode = std.text.lower(args)
+    // A free-form argument still has Blood's documented guidance meaning.
+    let next = if mode == "hard" { compact_hard(s.continuity_state.working, s.context_limit) }
+        else { compact(s.continuity_state.working, if mode == "soft" { "" } else { args }, s.context_limit) }
+    let next = match next {
+        .Ok(context) => move context,
+        .Err(message) => { s.notice = message.clone(); return },
+    }
+    s.notice = match commit(mut s, move next) {
+        .Ok(true) => if mode == "hard" { "Compacted working context (hard); local transcript unchanged." }
+            else { "Compacted working context; local transcript unchanged." },
+        _ => {
+            // A directory sync can fail after rename. Only allow a retry
+            // in this editor if the previous generation is still current.
+            if !current(s) { s.continuity_state.fault = true }
+            "warning: Could not confirm saving compaction; disk and chat may differ. Restart."
+        },
+    }
+}
+
 pub fn ui_command(watcher: std.sys.SignalWatcher, mut s: app.chat.State, command: str,
     args: str, pasted: bool, fresh: bool) -> Result<bool,str>
 needs { session.Native, mcp.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if command == "/compact" {
-        if !s.continuity_state.enabled { s.notice = "Continuity is off; /compact requires continuity."; return .Ok(true) }
-        if s.continuity_state.fault { s.notice = DISK_WARNING; return .Ok(true) }
-        if s.continuity_state.nonce.is_empty() { s.notice = "Complete a saved exchange before /compact."; return .Ok(true) }
-        if s.continuity_state.cursor >= 0 { s.notice = "Use /fork or /redo before compacting an undone transcript."; return .Ok(true) }
-        let next = match compact(s.continuity_state.working, args, s.context_limit) {
-            .Ok(context) => move context,
-            .Err(message) => { s.notice = message.clone(); return .Ok(true) },
-        }
-        s.notice = match commit(mut s, move next) {
-            .Ok(true) => "Compacted working context; local transcript unchanged.",
-            _ => {
-                // A directory sync can fail after rename. Only allow a retry
-                // in this editor if the previous generation is still current.
-                if !current(s) { s.continuity_state.fault = true }
-                "warning: Could not confirm saving compaction; disk and chat may differ. Restart."
-            },
-        }
+        compact_command(mut s, args)
         return .Ok(true)
     }
     match std.text.lower(args) {
@@ -99,6 +108,7 @@ needs { session.Native, mcp.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std
             }
             if clipped && s.continuity_state.nonce.is_empty() {
                 s.session_id = ""
+                app.chat.reset_side(mut s)
                 s.notice = "Continuity off; original transcript kept. New replies will start a separate session."
             }
         },

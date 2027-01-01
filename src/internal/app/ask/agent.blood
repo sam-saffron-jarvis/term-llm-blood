@@ -1,0 +1,103 @@
+namespace app.ask
+
+// What `ask` does with the agent it runs under.
+
+// Go: an explicit --tools replaces the agent's tool lists. Everything else the
+// agent declares applies either way.
+pub fn apply_agent(p: agents.profile.AgentProfile, mut flags: Flags) {
+    if !flags.tools_set {
+        let choice = agents.ask_tools_for(p)
+        flags.local_names = choice.names.clone()
+        flags.code_enabled = choice.code
+        flags.recall_search = tools.sessionrecall.requested(p, tools.sessionrecall.SEARCH)
+        flags.recall_read = tools.sessionrecall.requested(p, tools.sessionrecall.READ)
+        // Code cells may read with the read tools the agent itself lists.
+        flags.code_read = if !choice.code { 0 }
+            else if choice.names.is_empty() { tools.code_read_mask("spawn_script") }
+            else { tools.code_read_mask("${choice.names},spawn_script") }
+    } else if flags.allow_read && (!p.run.read_dirs.is_empty() || p.run.workspace_none) {
+        // The standalone read_file path knows only the current directory.
+        flags.allow_read = false
+        flags.local_names = "read_file"
+    }
+    flags.shell = tools.ShellAllow { patterns: p.run.shell_allow.clone(), scripts: p.run.shell_scripts.clone() }
+    if !p.allowed_models.is_empty() { flags.builtin_models = p.allowed_models.clone() }
+}
+
+// Lines for the user about declared settings that ask does not provide.
+pub fn agent_warnings(p: agents.profile.AgentProfile, flags: Flags) -> Vec<str> {
+    let missing: Vec<str> = []
+    for item in p.run.unsupported { missing.push(item.clone()) }
+    if p.source != "builtin" && !p.run.spawn_models.is_empty() { missing.push("spawn.agent_models") }
+    if !flags.tools_set {
+        for name in agents.ask_tools_for(p).missing { missing.push("tool $name") }
+    }
+    let lines: Vec<str> = []
+    for line in p.run.warnings { lines.push("warning: $line") }
+    if !missing.is_empty() {
+        let list = std.text.join(missing, ", ")
+        lines.push("warning: agent ${p.name}: ask does not support $list; continuing without")
+    }
+    lines
+}
+
+// allowed_models applies to every agent's route, not only a built-in's.
+pub fn model_gate(p: agents.profile.AgentProfile) -> agents.profile.AgentProfile {
+    let gate = p.clone()
+    if !gate.allowed_models.is_empty() { gate.source = "builtin" }
+    gate
+}
+
+// Go continues in prompt mode when the Guardian is unavailable. Do that for
+// tools an agent brought, so naming an agent never makes a plain ask fail; an
+// explicit --approval or --tools keeps the stricter error.
+pub fn guardian_fallback(approval_cli: str, error: str) -> bool {
+    approval_cli.is_empty() && error.starts_with("auto approval unavailable")
+}
+
+// Applies read.dirs, workspace and spawn settings to the opened tool host. An
+// error means the limits are not in place, so the ask must not continue.
+pub fn limit_host(p: agents.profile.AgentProfile) -> Result<Vec<str>,str> needs { mcp.Native, std.sys.Env } {
+    let warnings: Vec<str> = []
+    if !p.run.spawn_agents.is_empty() || p.run.spawn_parallel > 0 {
+        let names = std.json.encode(p.run.spawn_agents)
+        let _ = tools.local_native("agent_spawn", "{\"agents\":$names,\"parallel\":${p.run.spawn_parallel}}")?
+    }
+    let failed = tools.workspace_apply_reads(p.run.read_dirs, p.run.workspace_none)?
+    if failed != "[]" { warnings.push("warning: agent read.dirs not available: $failed") }
+    .Ok(move warnings)
+}
+
+// The agent's MCP servers when --mcp is absent. Unknown and restricted names are
+// dropped with a warning, as Go does for an implicit selection.
+pub fn agent_mcp(p: agents.profile.AgentProfile, flags: Flags, path: str) -> Result<(str,str),str> needs { mcp.Native } {
+    let wanted = std.text.join(p.run.mcp.clone(), ",")
+    let sources = std.json.encode(flags.mcp_sources)
+    let strict = if flags.mcp_strict { "true" } else { "false" }
+    let request = "{\"servers\":${std.json.encode(wanted)},\"sources\":$sources,\"strict\":$strict,\"yaml\":${std.json.encode(path)}}"
+    let keep = mcp.native("select", request)?
+    let dropped: Vec<str> = []
+    for name in p.run.mcp { if !tools.local_contains(keep, name) { dropped.push(name.clone()) } }
+    let warning = if dropped.is_empty() { "" }
+        else { "warning: MCP servers not configured or not permitted: ${std.text.join(dropped, ", ")}" }
+    .Ok((move keep, move warning))
+}
+
+test "agent tools apply only without --tools and other settings always" {
+    let p = agents.profile.AgentProfile { name: "a", enabled: ["read_file", "shell", "live_settings"],
+        allowed_models: ["ollama:*"], run: agents.profile.RunSettings { shell_allow: ["pwd"], workspace_none: true } }
+    let flags = Flags {}
+    apply_agent(p, mut flags)
+    assert flags.local_names == "read_file,shell" && flags.shell.patterns[0] == "pwd" && flags.builtin_models.len() == 1
+    assert agent_warnings(p, flags)[0].contains("tool live_settings")
+    let explicit = Flags { tools_set: true, allow_read: true }
+    apply_agent(p, mut explicit)
+    assert explicit.local_names == "read_file" && !explicit.allow_read && agent_warnings(p, explicit).is_empty()
+    let none = Flags { tools_set: true }
+    apply_agent(p, mut none)
+    assert none.local_names.is_empty() && !none.code_enabled
+    assert guardian_fallback("", "auto approval unavailable: check Guardian proxy")
+    assert !guardian_fallback("auto", "auto approval unavailable: check Guardian proxy")
+    assert !guardian_fallback("", "invalid approval.default_mode: expected prompt or auto") && !guardian_fallback("", "interrupted")
+    assert model_gate(p).source == "builtin" && model_gate(agents.profile.AgentProfile { source: "user" }).source == "user"
+}

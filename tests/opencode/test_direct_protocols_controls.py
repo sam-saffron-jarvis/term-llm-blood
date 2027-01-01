@@ -21,7 +21,7 @@ PROMPT = 'Check the synthetic policy and cancellation fixture.'
 REPLY = 'Completed the synthetic policy check.'
 PRIVATE_ERROR = 'synthetic-private-upstream-message'
 SDK_ERROR = 'could not launch the provider SDK adapter'
-CALL_ID = 'call_b8e_policy'
+CALL_ID = 'call_policy'
 
 
 @dataclass(frozen=True)
@@ -99,7 +99,7 @@ def reset(f, *turns):
 
 
 def argv(f, route, tools='none', agent=False):
-    return [str(f.binary), 'ask', '--text', '--no-spinner', '--no-session', '--no-search',
+    return [str(f.binary), 'ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
             '--skills', 'none', '--approval', 'prompt', '--tools', tools,
             '-p', f'{PROVIDER}:{route.selector}', *(['@developer'] if agent else []), PROMPT]
 
@@ -219,8 +219,8 @@ def approvals(f, route):
 def guardian(f, route):
     configure(f, route, (route.selector,))
     catalog(f, route.selector)
-    reviewer_model = 'synthetic-b8e-reviewer-model'
-    reviewer_key = 'synthetic-b8e-reviewer-key'
+    reviewer_model = 'synthetic-reviewer-model'
+    reviewer_key = 'synthetic-reviewer-key'
     with f.config.open('a', encoding='utf-8') as out:
         out.write(f'''  reviewer:
     type: openai_compatible
@@ -248,7 +248,7 @@ guardian:
     _, review, follow_up = (post['body'] for post in f.posts)
     assert review['model'] == reviewer_model and not review.get('tools')
     assert START in json.dumps(review['messages']) and START not in json.dumps(follow_up)
-    assert 'Guardian: denied' in route.receipt(follow_up)
+    assert route.receipt(follow_up).startswith('Error [PERMISSION_DENIED]: guardian denied this action: ')
 
 
 def cancellation(f, route):
@@ -272,7 +272,7 @@ def cancellation(f, route):
             assert arrived.wait(4), (route.base, 'model POST did not reach the fixture')
             proc.send_signal(signal.SIGINT)
             out, err = proc.communicate(timeout=3)
-            assert proc.returncode != 0 and not out, (route.base, 'interrupted ask completed')
+            assert proc.returncode == 0 and not out, (route.base, 'interrupted ask completed')
             assert f.token not in err and SDK_ERROR not in err
             trace(f, route, expected)
         finally:
@@ -294,7 +294,7 @@ def main():
             f.env.update(PATH=str(f.binary.parent), OPENCODE_CATALOG_BASE_URL=f.url)
             for check in (policy, failures, approvals, guardian, cancellation):
                 check(f, route)
-    print('PASS: B8e direct Responses and Gemini policy, failures, approval, Guardian and cancellation')
+    print('PASS: direct Responses and Gemini policy, failures, approval, Guardian and cancellation')
 
 
 if __name__ == '__main__':

@@ -1,4 +1,4 @@
-(async function (code, snapshot, roster, nativeCall, bridged) {
+(async function (code, snapshot, roster, nativeCall, bridged, compileBody, nativeEmit, nativeImage) {
   "use strict";
 
   // Keep these in sync with code.h. QuickJS has no TextEncoder or OS modules.
@@ -6,14 +6,15 @@
   const MAX_REQUEST = 8192, MAX_REQUEST_DEPTH = 32;
   // Keep this internal name and roster limit in sync with code_bridge_rpc.h.
   const SWARM_CALL = "swarm.run", MAX_ROSTER = 64;
-  const AsyncFunction = (async function () {}).constructor;
   const { create, freeze, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor, defineProperty } = Object;
   const arrayPrototype = Array.prototype;
   const plainPrototype = Object.prototype;
   const own = Function.prototype.call.bind(plainPrototype.hasOwnProperty);
   const charAt = Function.prototype.call.bind(String.prototype.charCodeAt);
   const includes = Function.prototype.call.bind(String.prototype.includes);
-  const { ownKeys, apply } = Reflect;
+  const startsWith = Function.prototype.call.bind(String.prototype.startsWith);
+  const slice = Function.prototype.call.bind(String.prototype.slice);
+  const { ownKeys } = Reflect;
   const { stringify, parse } = JSON;
   const isArray = Array.isArray;
   const { isFinite, isInteger } = Number;
@@ -22,15 +23,23 @@
   const setAdd = Function.prototype.call.bind(Set.prototype.add);
   const setDelete = Function.prototype.call.bind(Set.prototype.delete);
   const promiseResolve = Promise.resolve.bind(Promise);
+  const promiseReject = Promise.reject.bind(Promise);
   const then = Function.prototype.call.bind(Promise.prototype.then);
+  /* generated swarm help */
   const nativeSleep = globalThis.__cm_sleep;
   // Only the bounded, injected wrapper should be callable by the guest.
   Reflect.deleteProperty(globalThis, "__cm_sleep");
 
   const tools = create(null);
   const descriptions = create(null);
-  const writes = create(null);
-  let output = "", outputBytes = 0, hasOutput = false;
+  const written = create(null);
+  setPrototypeOf(snapshot, null);
+  let output = "", outputBytes = 0, emitted = 0, requests = 0, fatal = "";
+
+  function request() {
+    if (!fatal && ++requests > 64) fatal = "call_limit";
+    if (fatal) throw new SafeError(fatal);
+  }
 
   function utf8(value, limit, kind) {
     if (limit < 0) throw new SafeError(kind + " exceeds its UTF-8 byte limit");
@@ -63,7 +72,7 @@
   // Detach JSON data from the guest, without calling toJSON or inheriting it
   // from a guest-modified prototype. Account for JSON escapes while copying.
   // RPC data also disallows accessors and reserves a level for the envelope.
-  function copyJSON(value, limit, kind, maxDepth) {
+  function copyJSON(value, limit, kind, maxDepth, forGuest = false) {
     const seen = new SafeSet();
     const strict = maxDepth !== undefined;
     function spend(bytes) {
@@ -82,7 +91,7 @@
         return item;
       }
       if (typeof item !== "object" || setHas(seen, item))
-        throw new SafeError(kind + " must be JSON data (no cycles or unsupported values)");
+        throw new SafeError("invalid_json: unsupported or cyclic value");
       if (strict && depth >= maxDepth) throw new SafeError(kind + " is too deeply nested");
       setAdd(seen, item);
       spend(2);
@@ -99,19 +108,22 @@
           if (strict) {
             result[i] = visit(dataProperty(item, i, kind), depth + 1);
           } else {
-            if (!own(item, i)) throw new SafeError(kind + " contains a sparse array");
+            if (!own(item, i)) throw new SafeError("invalid_json: unsupported or cyclic value");
             result[i] = visit(item[i], depth + 1);
           }
         }
+        // Restore ordinary array methods only for the in-cell working value.
+        // Copies used for serialization stay detached from guest prototypes.
+        if (forGuest) setPrototypeOf(result, arrayPrototype);
       } else {
         const proto = getPrototypeOf(item);
         if (proto !== plainPrototype && proto !== null)
-          throw new SafeError(kind + " must be a plain JSON object");
+          throw new SafeError("invalid_json: not a JSON object");
         result = create(null);
         const keys = ownKeys(item);
         for (let i = 0; i < keys.length; i++) {
           const key = keys[i];
-          if (typeof key !== "string") throw new SafeError(kind + " contains a symbol key");
+          if (typeof key !== "string") throw new SafeError("invalid_json: symbol key");
           visit(key, depth + 1);
           spend(i ? 2 : 1);
           result[key] = visit(strict ? dataProperty(item, key, kind) : item[key], depth + 1);
@@ -128,32 +140,66 @@
   }
 
   function append(line) {
-    const sep = hasOutput ? "\n" : "";
+    if (!fatal && ++emitted > (bridged ? 1024 : 128)) fatal = "output_limit";
+    if (fatal) throw new SafeError(fatal);
+    if (!line) return;
+    const sep = outputBytes && charAt(output, output.length - 1) !== 10 && charAt(line, 0) !== 10 ? "\n" : "";
     outputBytes += sep.length + utf8(line, MAX_OUT - outputBytes - sep.length, "output");
-    output += sep + line;
-    hasOutput = true;
+    const part = sep + line;
+    if (bridged) nativeEmit(part);
+    output += part;
   }
 
   function text(value) {
     append(display(value));
   }
 
+  function image(value) {
+    if (!fatal && ++emitted > 1024) fatal = "output_limit";
+    if (fatal) throw new SafeError(fatal);
+    // Send JSON data only. The host, not the guest, validates the block and
+    // resolves its handle; its failure is outside guest try/catch.
+    let wire = "0";
+    try { wire = stringify(copyJSON(value, 22370648, "image", 32)); } catch (_) {}
+    nativeImage(wire);
+  }
+
   function load(key) {
     key = toString(key);
     utf8(key, MAX_STATE, "state key");
-    if (own(writes, key) && writes[key] === null) return undefined;
-    const state = own(writes, key) ? writes : snapshot;
-    if (own(state, key)) return parse(stringify(copyJSON(state[key], MAX_STATE, "state value")));
+    return snapshot[key];
   }
 
   function store(key, value) {
     key = toString(key);
     utf8(key, MAX_STATE, "state key");
-    writes[key] = value === undefined ? null : copyJSON(value, MAX_STATE, "state value");
+    if (value === undefined) delete snapshot[key];
+    else snapshot[key] = copyJSON(value, MAX_STATE, "state value", undefined, true);
+    written[key] = true;
   }
 
-  function toolError(code) {
-    const error = new SafeError(code);
+  function stateWrites() {
+    const writes = create(null);
+    const keys = ownKeys(written);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      // A singleton array carries a JSON value (including null); bare null deletes.
+      if (!own(snapshot, key)) {
+        writes[key] = null;
+        continue;
+      }
+      const value = copyJSON(snapshot[key], MAX_STATE, "state value", 62);
+      if (bridged && (includes(key, "cell-image:") || includes(stringify(value), "cell-image:"))) {
+        fatal = "state_image_handle";
+        throw new SafeError(fatal);
+      }
+      writes[key] = [value];
+    }
+    return copyJSON(writes, MAX_STATE, "state writes");
+  }
+
+  function toolError(code, message = code) {
+    const error = new SafeError(message);
     const desc = create(null);
     desc.value = code;
     defineProperty(error, "code", desc);
@@ -176,9 +222,10 @@
     if (toolBusy) throw toolError("invalid_arguments");
     toolBusy = true;
     try {
-      // The private callable blocks until it has copied a reply. Holding
-      // the guard through validation also blocks reentry from proxy traps.
-      return nativeCall(name, toolArguments(args, MAX_REQUEST - overhead));
+      // Block reentry from argument proxy traps, not independent requests.
+      const encoded = toolArguments(args, MAX_REQUEST - overhead);
+      request();
+      return nativeCall(name, encoded);
     } finally {
       toolBusy = false;
     }
@@ -195,7 +242,7 @@
     for (let i = 0; i < roster.length; i++) {
       const entry = roster[i];
       if (!entry || typeof entry !== "object") throw new SafeError("invalid tool roster");
-      const { name, description, inputSchema } = entry;
+      const { name, description, inputSchema, outputSchema, returns, schema_hash } = entry;
       // Names in bridged rosters are checked by cm_rpc_request_name in C.
       if (typeof name !== "string" || (!bridged &&
           name !== "read_file" && name !== "grep" && name !== "glob") ||
@@ -205,15 +252,33 @@
       // Account for the complete frame (including the tag and a full uint32 id).
       const overhead = ('Q{"id":4294967295,"name":"' + name + '","arguments":}').length;
       if (name === SWARM_CALL) {
-        if (hasSwarm) throw new SafeError("invalid tool roster");
+        const limit = entry.swarmLimit;
+        if (hasSwarm || (limit !== undefined && (!isInteger(limit) || limit <= 0)))
+          throw new SafeError("invalid tool roster");
         hasSwarm = true;
         const swarm = create(null);
-        swarm.run = async (args) => hostCall(name, args, overhead).value;
+        if (limit !== undefined)
+          swarm.help = swarmHelpFactory(swarmHelpOverview.replace("{{host_limit}}", toString(limit)));
+        swarm.run = async (args) => {
+          try {
+            return (await hostCall(name, args, overhead)).value;
+          } catch (error) {
+            // The broker audits the stable prefix as not_dispatched. Expose the
+            // reason separately from the machine-readable code in the guest.
+            const prefix = "invalid_swarm: ";
+            const message = getOwnPropertyDescriptor(error, "message");
+            if (message && typeof message.value === "string" && startsWith(message.value, prefix))
+              throw toolError("invalid_swarm", slice(message.value, prefix.length));
+            throw error;
+          }
+        };
         const descriptor = create(null);
         descriptor.value = freeze(swarm);
         defineProperty(globalThis, "swarm", descriptor);
       } else {
-        descriptions[name] = stringify({ name, description, inputSchema });
+        descriptions[name] = typeof schema_hash === "string"
+          ? stringify({ description, inputSchema, name, outputSchema, returns, schema_hash })
+          : stringify({ name, description, inputSchema });
         tools[name] = async (args) => hostCall(name, args, overhead);
       }
     }
@@ -224,40 +289,63 @@
     if (!bridged && ownKeys(tools).length === 0) return tools;
     // Match Go's denial on invocation without adding denied registry entries.
     const prototypeNames = new SafeSet(ownKeys(plainPrototype));
-    const deny = () => { throw toolError("unknown_tool"); };
     return new Proxy(tools, {
       get(target, name) {
         if (own(target, name)) return target[name];
-        if (typeof name === "string" && name !== "then" && !setHas(prototypeNames, name))
-          return deny;
+        if (typeof name === "string" && name !== "then" && !setHas(prototypeNames, name)) {
+          return () => {
+            throw toolError("unknown_tool", "unknown_tool: " + name +
+              "; use Object.keys(tools) to list available tools and describeTools to inspect their arguments");
+          };
+        }
       },
     });
   }
 
   async function describeTools(names) {
-    if (names === undefined) names = ownKeys(descriptions);
-    if (!isArray(names)) throw toolError("invalid_arguments");
+    request();
+    if (names === undefined) {
+      if (bridged) throw new SafeError("invalid_json: unsupported or cyclic value");
+      names = ownKeys(descriptions);
+    } else if (names === null) return [];
+    if (!isArray(names)) throw toolError("host_error", "invalid_arguments");
     const length = dataProperty(names, "length", "tool names");
-    if (!isInteger(length) || length < 0 || length > MAX_STATE)
-      throw toolError("invalid_arguments");
+    if (!isInteger(length) || length < 0) throw toolError("host_error", "invalid_arguments");
+    if (length > 64) throw toolError("description_limit", "too many names");
     const result = setPrototypeOf([], null);
-    let remaining = MAX_STATE - 2;
+    let remaining = (bridged ? 256 * 1024 : MAX_STATE) - 2;
     for (let i = 0; i < length; i++) {
-      const name = dataProperty(names, i, "tool names");
-      if (typeof name !== "string" || !own(descriptions, name)) throw toolError("unknown_tool");
+      const item = dataProperty(names, i, "tool names");
+      const name = item === null && bridged ? "" : item;
+      if (typeof name !== "string") throw toolError("host_error", "invalid_arguments");
+      if (!own(descriptions, name)) {
+        if (!bridged) throw toolError("unknown_tool");
+        throw toolError("permission_denied", "tool outside admitted capability ceiling: " + name);
+      }
       const encoded = descriptions[name];
       if (i) remaining--;
-      remaining -= utf8(encoded, remaining, "tool descriptions");
+      try {
+        remaining -= utf8(encoded, remaining, "tool descriptions");
+      } catch (error) {
+        if (!bridged) throw error;
+        throw toolError("description_limit", "schemas too large; request fewer");
+      }
       result[i] = parse(encoded);
     }
     return setPrototypeOf(result, arrayPrototype);
   }
 
-  async function sleep(ms) {
-    if (!isInteger(ms) || ms < 0 || ms > 1000)
-      throw new SafeError("sleep milliseconds must be an integer between 0 and 1000");
-    if (typeof nativeSleep !== "function") throw new SafeError("sleep is unavailable");
-    nativeSleep(ms);
+  function sleep(ms) {
+    try {
+      if (toolBusy) throw toolError("invalid_arguments");
+      request();
+      if (ms === null) ms = 0;
+      if (!isFinite(ms) || ms < 0 || ms > 1000)
+        throw toolError("host_error", "invalid_sleep: max 1000ms");
+      return nativeSleep(ms);
+    } catch (error) {
+      return promiseReject(error);
+    }
   }
 
   function settleInOrder(promises) {
@@ -314,21 +402,38 @@
   try {
     utf8(code, MAX_CODE, "code");
     installTools();
-    const body = AsyncFunction("text", "load", "store", "tools", "describeTools", "sleep",
-      "settleInOrder", "console", '"use strict";\n' + code);
-    const value = await apply(body, undefined,
-      [text, load, store, exposedTools(), describeTools, sleep, settleInOrder, console]);
+    Object.assign(globalThis, { text, load, store, tools: exposedTools(), describeTools, sleep,
+                                settleInOrder, console });
+    if (bridged) defineProperty(globalThis, "image", {value: image, configurable: true, writable: true});
+    const body = compileBody(code);
+    const run = function (body) { return body(); };
+    const value = await (bridged ? run(body) : body());
+    if (fatal) return packet(false, output, create(null), fatal);
     if (value !== undefined) text(value);
-    copyJSON(writes, MAX_STATE, "state writes");
-    return packet(true, output, writes, "");
+    if (nativeSleep() > 0 || (typeof nativeCall === "function" && nativeCall() > 0))
+      return packet(false, output, create(null), "unawaited_calls: external effects may still be running");
+    toolBusy = true;
+    return packet(true, output, stateWrites(), "");
   } catch (error) {
-    let message = "Error: exception could not be displayed";
+    // Converting a user-thrown value can invoke guest code. Never allow that
+    // code to dispatch another external effect while recording the failure.
+    toolBusy = true;
+    let reason = "<unprintable exception>";
     try {
-      const reason = toString(error);
-      const diagnostic = includes(reason, "Error:") ? reason : "Error: " + reason;
-      utf8(diagnostic, 4096, "error message");
-      message = diagnostic;
+      const rendered = toString(error);
+      utf8(rendered, 4096, "error message");
+      reason = rendered;
     } catch (_) {}
+    if (!fatal && error !== null && (typeof error === "object" || typeof error === "function")) {
+      try {
+        const stack = error.stack;
+        if (typeof stack === "string" && stack !== "") {
+          utf8(stack, 4096 - utf8(reason, 4096, "error message") - 1, "error stack");
+          reason += "\n" + stack;
+        }
+      } catch (_) {}
+    }
+    const message = fatal || "script_error: " + reason;
     try {
       return packet(false, output, create(null), message);
     } catch (_) {

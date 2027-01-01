@@ -14,8 +14,8 @@ import threading
 PROVIDERS = ('xai', 'nearai', 'sambanova', 'obscurify')
 DISCOVERY = '/_proxy/client/v2/providers'
 TOKEN = 'synthetic-fixture-token-1234'
-DIRECT_KEY = 'a33-xai-synthetic-direct-key'
-DIRECT_HEADER = 'a33-xai-synthetic-direct-header'
+DIRECT_KEY = 'xai-synthetic-direct-key'
+DIRECT_HEADER = 'xai-synthetic-direct-header'
 SYSTEM = 'Use the exact fixture wording.'
 PROMPT = 'Can you relay “hello” through this fixture?'
 REPLY = ('Native ', 'proxy reply.')
@@ -70,7 +70,7 @@ def check(binary, work, name):
                 return
             deltas = [{'role': 'assistant', 'content': REPLY[0]}, {'content': REPLY[1]}, {}]
             events = [
-                {'id': 'chatcmpl-a33-fixture', 'object': 'chat.completion.chunk', 'model': model,
+                {'id': 'chatcmpl-fixture', 'object': 'chat.completion.chunk', 'model': model,
                  'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
                 for delta, finish in zip(deltas, (None, None, 'stop'))
             ]
@@ -142,7 +142,7 @@ def check(binary, work, name):
 def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /abs/path/to/term-llm')
-    with tempfile.TemporaryDirectory(prefix='term-llm-a33-xai-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='term-llm-xai-') as tmp:
         root = Path(tmp).resolve()
         bin_dir = root / 'bin'
         bin_dir.mkdir()

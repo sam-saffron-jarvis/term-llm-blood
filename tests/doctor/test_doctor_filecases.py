@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor rejects unsafe config file inputs without reading or modifying them."""
+"""Doctor rejects unsafe config file inputs without reading or modifying them."""
 
 import json
 import os
@@ -10,7 +10,7 @@ import tempfile
 
 
 LIMIT = 1024 * 1024
-SCALAR = b"a52-synthetic-private-scalar"
+SCALAR = b"synthetic-private-scalar"
 CONFIG = b"default_provider: ollama\neditor: " + SCALAR + b"\n"
 
 
@@ -21,7 +21,7 @@ def file_state(path):
 
 
 def run_cases(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-filecases-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="filecases-") as tmp:
         root = Path(tmp).resolve()
         env = {
             "PATH": "/usr/bin:/bin",

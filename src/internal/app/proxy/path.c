@@ -1,6 +1,6 @@
 #include "internal/app/proxy/proxy.h"
 
-int px_path(const char *s) {
+int proxy_path(const char *s) {
     if (!s || s[0] != '/')
         return 0;
 

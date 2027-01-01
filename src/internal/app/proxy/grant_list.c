@@ -5,7 +5,7 @@ static int grant_name_valid(json_t *name) {
 
     const char *s = json_string_value(name);
     size_t len = json_string_length(name);
-    return s && len > 0 && len <= 80 && strlen(s) == len && px_name(s);
+    return s && len > 0 && len <= 80 && strlen(s) == len && proxy_name(s);
 }
 
 json_t *proxy_explicit_grants(json_t *cfg, json_t *names) {

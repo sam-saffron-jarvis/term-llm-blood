@@ -21,12 +21,12 @@ def check(binary):
 
         # Empty piped stdin cannot approve a write interactively.
         result = subprocess.run(
-            [str(f.binary), "ask", "--approval", "prompt", "--text", "--no-spinner", "--no-session",
+            [str(f.binary), "ask", "--approval", "prompt", "--porcelain", "--no-spinner", "--no-session",
              "--tools", tool, "-p", f"opencode-go:{model}-low", "Replace the guarded note."],
             cwd=f.root, env=f.env, input="", text=True, capture_output=True, timeout=20,
         )
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout.strip() == final, result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         assert target.read_bytes() == original, "denied write changed the file"
         after = target.stat()
         assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)

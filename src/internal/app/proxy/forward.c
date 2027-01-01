@@ -228,7 +228,7 @@ static void respond(struct relay *x, int ok, long status) {
             // Truncated upstream must not become an apparently complete chunked response.
             evhttp_connection_free(conn);
         } else
-            px_error(x->r, status >= 400 && status < 600 ? (int)status : 502);
+            proxy_error(x->r, status >= 400 && status < 600 ? (int)status : 502);
     }
     if (x->deadline)
         event_free(x->deadline);
@@ -363,12 +363,12 @@ static int header(struct relay *x, const char *s) {
     x->headers = list;
     return 1;
 }
-void px_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *suffix,
+void proxy_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *suffix,
                 const char *method, const char *hash) {
     struct evbuffer *input = evhttp_request_get_input_buffer(r);
     size_t n = evbuffer_get_length(input);
     if (n > (size_t)p->max_body)
-        return px_error(r, 413);
+        return proxy_error(r, 413);
     char *body = n ? (char *)evbuffer_pullup(input, -1) : NULL, *override = NULL;
     int post = !strcmp(method, "POST") || !strcmp(method, "PATCH") || !strcmp(method, "PUT");
     if (post) {
@@ -376,21 +376,21 @@ void px_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *s
         int valid = json_is_object(j);
         json_decref(j);
         if (!valid)
-            return px_error(r, 400);
+            return proxy_error(r, 400);
         const char *profile = js_text(route, "profile"), *model = js_text(route, "model");
         if (*model && !strcmp(method, "POST") &&
             ((!strcmp(profile, "openai-decisions") && !strcmp(suffix, "/decisions")) ||
              (!strcmp(profile, "typesafe") && !strcmp(suffix, "/v1/systemone")))) {
             int e = proxy_model_override(model, body, n, &override);
             if (e)
-                return px_error(r, e);
+                return proxy_error(r, e);
             if (override) {
                 body = override;
                 n = strlen(override);
             }
         }
     } else if (n)
-        return px_error(r, 400);
+        return proxy_error(r, 400);
     const char *key = js_text(
         p->keys,
         js_text(json_object_get(json_object_get(route, "set_headers"), "Authorization"), "secret"));
@@ -398,13 +398,13 @@ void px_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *s
     if (!*key ||
         snprintf(url, sizeof url, "%s%s", js_text(route, "upstream"), suffix) >= (int)sizeof url) {
         free(override);
-        return px_error(r, 500);
+        return proxy_error(r, 500);
     }
     snprintf(auth, sizeof auth, "Authorization: Bearer %s", key);
     struct relay *x = calloc(1, sizeof *x);
     if (!x) {
         free(override);
-        return px_error(r, 500);
+        return proxy_error(r, 500);
     }
     x->p = p;
     x->r = r;
@@ -416,7 +416,7 @@ void px_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *s
         free(override);
         json_decref(x->meta);
         free(x);
-        return px_error(r, err);
+        return proxy_error(r, err);
     }
     x->easy = curl_easy_init();
     x->deadline = evtimer_new(p->base, expired, x);

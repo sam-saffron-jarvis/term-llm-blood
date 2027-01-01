@@ -12,21 +12,60 @@ pub struct BridgeJob {
 priv struct BridgeCallback {
     cell: str,
     seq: u64,
+    call_id: str,
     name: str,
     args: str,
     deadline_ms: u64,
     wall_ms: u64,
     resumed: bool,
+    host_reply: str,
 }
 
 priv fn bridge_callback(wire: str) -> BridgeCallback fails { std.json.Bad, std.Malformed } {
     let doc = std.json.Cursor.new(wire)
     BridgeCallback {
         cell: doc.field("cell_id")?.as_str()?, seq: doc.field("request_id")?.as_u64()?,
-        name: doc.field("name")?.as_str()?, args: std.text.from_utf8_slice(doc.field("arguments")?.raw()?)?,
+        call_id: doc.str_or("call_id", "")?, name: doc.field("name")?.as_str()?, args: std.text.from_utf8_slice(doc.field("arguments")?.raw()?)?,
         deadline_ms: doc.field("deadline_ms")?.as_u64()?, wall_ms: doc.field("wall_ms")?.as_u64()?,
         resumed: doc.bool_or("resumed", false)?,
+        host_reply: doc.str_or("host_reply", "")?,
     }
+}
+
+priv fn bridge_key(req: BridgeCallback) -> str { "${req.cell}:${req.seq}" }
+
+priv fn bridge_child_reply(result: Result<Option<str>,str>) -> Result<Option<str>,str> needs { mcp.Native } {
+    match result {
+        .Ok(.Some(receipt)) => .Ok(.Some(bridge_dispatch_reply(receipt,false))),
+        .Ok(.None) => .Ok(.None),
+        .Err(error) => if error == "interrupted" || error == "exit" { .Err(error.clone()) }
+            else { .Ok(.Some(bridge_dispatch_reply(error,true))) },
+    }
+}
+
+priv enum BridgeFrame {
+    Receipt(str),
+    Callback(BridgeCallback),
+}
+
+priv fn bridge_frame(buffer: std.bytes.Bytes, n: u64) -> Result<BridgeFrame,str> {
+    // The native operation may already have started effects. Never replay it
+    // to resize a short buffer or to repair an invalid receipt.
+    let invalid = "Invalid Code Mode bridge response; do not repeat effects"
+    if n == 0 || n > buffer.len() { return .Err(invalid) }
+    let wire = buffer.to_str_range(0, n) catch { _ => return .Err(invalid) }
+    let doc = std.json.Cursor.new(wire)
+    let status = doc.str_or("status", "") catch { _ => return .Err(invalid) }
+    if status == "callback" {
+        let req = bridge_callback(wire) catch { _ => return .Err(invalid) }
+        return .Ok(.Callback(move req))
+    }
+    if !(receipt_valid(wire) catch { _ => false }) { return .Err(invalid) }
+    .Ok(.Receipt(move wire))
+}
+
+priv fn bridge_resolve(req: BridgeCallback, epoch: u64, reply: str, mut buffer: std.bytes.Bytes) -> u64 needs { Native } {
+    Native.code_bridge_resolve(std.bytes.of_str(req.cell), epoch, req.seq, std.bytes.of_str(reply), mut buffer.slice_mut(0, buffer.len()))
 }
 
 priv fn bridge_stop(mut s: app.chat.State) needs { swarm.Native } {
@@ -39,7 +78,75 @@ pub fn bridge_expire_job(mut s: app.chat.State) needs { swarm.Native, std.sys.Cl
     if !s.code_bridge_job.handle.is_empty() && std.sys.Clock.now() / 1000000 >= s.code_bridge_job.wall_ms { bridge_stop(mut s) }
 }
 
-priv fn bridge_catalog(s: app.chat.State) -> Result<str,str> {
+// Ordinary and separately consented installed-profile chat share the native
+// broker, but each binding owns a distinct epoch.
+priv fn model_bridge_epoch(s: app.chat.State) -> u64 {
+    if s.code_bridge_epoch != 0 { s.code_bridge_epoch } else { s.model_code_epoch }
+}
+
+priv fn bind_chat_code(mut s: app.chat.State) -> Result<u64,str> {
+    if s.code_bridge_epoch == 0 && s.model_code_epoch == 0 {
+        if s.code_bridge_serial == std.u64.MAX { return .Err("Code Mode host bridge cannot allocate a binding") }
+        s.code_bridge_serial += 1
+        s.model_code_epoch = s.code_bridge_serial
+    }
+    .Ok(model_bridge_epoch(s))
+}
+
+pub fn reset_chat_code(mut s: app.chat.State) needs { Native } {
+    if s.model_code_epoch != 0 { let _ = Native.code_bridge_reset() }
+    s.model_code_epoch = 0
+    s.code_notices = LiveNotices {}
+    reset()
+}
+
+pub fn has_chat_cells(s: app.chat.State) -> bool needs { Native } {
+    live_notice(model_bridge_epoch(s)).contains("live=true")
+}
+
+pub fn stop_chat_code(mut s: app.chat.State) needs { Native, swarm.Native, mcp.Native, session.Native } {
+    if s.code_bridge_epoch != 0 { bridge_stop(mut s) }
+    chat_lifecycle_stop(mut s)
+    stop_cells()
+}
+
+priv fn chat_bridge_names(s: app.chat.State) -> str {
+    let names: Vec<str> = []
+    for name in bridge_native_names(s.local_names).split(",") {
+        if !name.is_empty() && (!app.serve.childlifecycle.lifecycle_tool(name) || s.native_children) &&
+            !tools.local_contains("queue_agent,wait_for_jobs,run_agent_script", name) {
+            names.push(name.clone())
+        }
+    }
+    std.text.join(names, ",")
+}
+
+priv fn chat_bridge_dispatch(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, req: BridgeCallback, deadline: u64) -> Result<str,str>
+needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, agents.profile.Native, session.Native, std.sys.Env, std.sys.Fs,
+    std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let mcp_names = mcp_bridge_names(s.mcp,s.local_names)?
+    let native = tools.local_contains(chat_bridge_names(s), req.name)
+    if !native && !tools.local_contains(mcp_names, req.name) { return .Ok(r#"{"error":"permission_denied"}"#) }
+    if mcp.Native.code_bridge_tool_scope(4,deadline) != 0 { return .Err("Code Mode tool scope unavailable") }
+    defer { let _ = mcp.Native.code_bridge_tool_scope(0,0) }
+    let _ = chat_signal(watcher)?
+    if mcp.Native.code_bridge_tool_scope(2,0) != 0 { return .Ok(bridge_dispatch_status("Code Mode tool scope expired")) }
+    if !native { return mcp_bridge_chat(watcher, mut s, req.name, req.args) }
+    let result = tools.local_interactive(watcher, mut s, Call { id: if req.name == "view_image" { req.call_id.clone() } else { "" }, name: req.name.clone(), arguments: req.args.clone() }, "", true)?
+    let outcome = ui.tooldisplay.outcome(req.name, result)
+    if outcome != "ok" && mcp.Native.code_bridge_tool_scope(2,0) == 1 {
+        return .Ok(bridge_dispatch_status(result))
+    }
+    .Ok(bridge_dispatch_reply(result, outcome != "ok"))
+}
+
+priv fn bridge_catalog(s: app.chat.State) -> Result<str,str> needs { mcp.Native } {
+    if s.code_bridge_epoch == 0 {
+        let remote = mcp_bridge_names(s.mcp,s.local_names)?
+        let names = agents.profile.join([chat_bridge_names(s), remote.clone()])
+        let roster = (bridge_dispatch_describe([s.local_defs.clone(),s.mcp.clone()], names, .Some(remote)) catch { _ => .Err("Invalid Code Mode tool catalog") })?
+        return .Ok(swarm_roster(roster, chat_swarm_limit(s)))
+    }
     let roster = bridge_dispatch_catalog(s)?
     if !roster.starts_with("[") || !roster.ends_with("]") { return .Err("Invalid bridge catalogue") }
     if s.code_bridge_team_cap < 2 { return .Ok(move roster) }
@@ -54,14 +161,32 @@ priv fn bridge_catalog(s: app.chat.State) -> Result<str,str> {
 // The parent never starts the same (epoch,cell,seq) twice, even if the child
 // has not yet read its reply, the provider times out or the next wait fails.
 priv fn bridge_service(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, req: BridgeCallback, turn_ms: u64) -> Result<Option<str>,str>
-needs { swarm.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+needs { Native, swarm.Native, mcp.Native, classify.transport.Native, image.Native, render.markdown.Parser, agents.profile.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     let wall = std.num.min(req.wall_ms, turn_ms)
     let deadline = std.num.min(wall, req.deadline_ms)
     while s.paste.active || s.paste.opener != 0 {
         if std.sys.Clock.now() / 1000000 >= deadline { return .Err("interrupted") }
         let _ = tools.agentrun.background_wait_pause(watcher, mut s)?
     }
-    if !bridge_active(s) || std.sys.Clock.now() / 1000000 >= wall { return .Err("Bridge grant expired") }
+    if std.sys.Clock.now() / 1000000 >= wall { return .Err("Bridge grant expired") }
+    if s.code_bridge_epoch == 0 {
+        if req.name == "swarm.run" { return chat_swarm_call(watcher, mut s, cfg, req, deadline) }
+        if !req.host_reply.is_empty() { return .Ok(.Some(req.host_reply.clone())) }
+        if s.native_children && tools.local_contains(chat_bridge_names(s),req.name) && app.serve.childlifecycle.lifecycle_tool(req.name) {
+            if mcp.Native.code_bridge_tool_scope(1,wall) != 0 { return .Err("Code Mode tool scope unavailable") }
+            defer { let _ = mcp.Native.code_bridge_tool_scope(0,0) }
+            let ctx = s.child_context.clone()
+            ctx.request.call_id = bridge_key(req)
+            if req.resumed { let _ = app.serve.childlifecycle.chat_terminal_approval(watcher,mut s,wall * 1000000)? }
+            return bridge_child_reply(app.serve.childlifecycle.lifecycle_bridge_call(watcher,mut s.child_runtime,cfg,
+                ctx,req.name,req.args,bridge_key(req),req.resumed,wall))
+        }
+        if req.resumed { return .Err("Unexpected host request replay") }
+        let reply = chat_bridge_dispatch(watcher, mut s, cfg, req, wall)?
+        if mcp.Native.code_bridge_tool_scope(3,0) == 1 { return .Ok(.None) }
+        return .Ok(.Some(move reply))
+    }
+    if !bridge_active(s) { return .Err("Bridge grant expired") }
     if req.name != "swarm.run" {
         if req.resumed { return .Err("Unexpected host request replay") }
         let result = bridge_dispatch(watcher, mut s, cfg, req.name, req.args, wall)?
@@ -89,46 +214,105 @@ needs { swarm.Native, mcp.Native, render.markdown.Parser, agents.profile.Native,
 }
 
 priv fn bridge_run_call(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, c: Call, budget_ms: u64) -> Result<str,str>
-needs { Native, swarm.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+needs { Native, swarm.Native, mcp.Native, classify.transport.Native, image.Native, render.markdown.Parser, agents.profile.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     let _ = chat_signal(watcher)?
-    if !bridge_active(s) { return .Err("Code Mode host bridge unavailable") }
-    let epoch = s.code_bridge_epoch
+    if s.code_bridge_epoch != 0 && !bridge_active(s) { return .Err("Code Mode host bridge unavailable") }
+    let epoch = bind_chat_code(mut s)?
     let now = std.sys.Clock.now() / 1000000
     let turn_ms = now + budget_ms
     bridge_expire_job(mut s)
     let roster = bridge_catalog(s)?
+    bridge_slice(true)
+    defer { bridge_slice(false) }
     let buffer = std.bytes.Bytes.zeroed(256 * 1024)
     let n = Native.code_bridge_run(std.bytes.of_str(c.name), std.bytes.of_str(c.arguments), std.bytes.of_str(roster),
-        epoch, budget_ms, mut buffer.slice_mut(0, buffer.len()))
-    let invalid = "Invalid Code Mode bridge response; do not repeat effects"
+        std.bytes.of_str(c.id), epoch, budget_ms, mut buffer.slice_mut(0, buffer.len()))
     loop {
-        // Never retry a short-buffer result, including on the initial spawn.
-        if n == 0 || n > buffer.len() { return .Err(invalid) }
-        let wire = buffer.to_str_range(0, n) catch { _ => return .Err(invalid) }
-        let doc = std.json.Cursor.new(wire)
-        let status = doc.str_or("status", "") catch { _ => return .Err(invalid) }
-        if status != "callback" {
-            if !(receipt_valid(wire) catch { _ => false }) { return .Err(invalid) }
-            let cell = doc.str_or("cell_id", "") catch { _ => "" }
-            if !cell.is_empty() && cell == s.code_bridge_job.cell && status != "running" && status != "yielded" {
-                bridge_stop(mut s)
+        // observing is an internal scheduler slice, not a user/model receipt.
+        if n > 0 && n <= buffer.len() {
+            let wire = buffer.to_str_range(0,n) catch { _ => "" }
+            let frame = std.json.Cursor.new(wire)
+            if (frame.str_or("status", "") catch { _ => "" }) == "observing" {
+                let cell = frame.str_or("cell_id", "") catch { _ => "" }
+                if cell.is_empty() { return .Err("Invalid Code Mode observation") }
+                let _ = tools.agentrun.background_wait_pause(watcher, mut s, 0)?
+                n = bridge_resume(cell, epoch, mut buffer)
+                continue
             }
-            let _ = chat_signal(watcher)?
-            return .Ok(move wire)
         }
-        let req = bridge_callback(wire) catch { _ => return .Err(invalid) }
-        let _ = chat_signal(watcher)?
-        let reply = match bridge_service(watcher, mut s, cfg, req, turn_ms) {
+        let frame = bridge_frame(buffer, n)?
+        let req = match move frame {
+            .Callback(value) => move value,
+            .Receipt(wire) => {
+                chat_swarm_observe(mut s, wire)
+                let doc = std.json.Cursor.new(wire)
+                let status = doc.str_or("status", "") catch { _ => "" }
+                let cell = doc.str_or("cell_id", "") catch { _ => "" }
+                if status == "running" || status == "yielded" || status == "awaiting_approval" {
+                    if c.name == "spawn_script" && !cell.is_empty() && s.code_child_users.len() < 8 {
+                        s.code_child_users.insert(cell.clone(),s.child_context.request.approval_user.clone())
+                    }
+                } else {
+                    let _ = s.code_child_users.remove(cell)
+                    tui.chat.tool_rows_nested_abort(mut s,cell,status == "cancelled")
+                }
+                if !cell.is_empty() && cell == s.code_bridge_job.cell && status != "running" && status != "yielded" {
+                    bridge_stop(mut s)
+                }
+                let _ = chat_signal(watcher)?
+                return .Ok(wire.clone())
+            },
+        }
+        let service: Result<Option<str>,str> = match chat_signal(watcher) {
+            .Ok(_) => {
+                tui.chat.tool_rows_nested_start(mut s, req.name, req.args, c.id, req.cell, req.call_id)
+                let authored = s.child_context.request.approval_user.clone()
+                if c.name != "spawn_script" {
+                    s.child_context.request.approval_user = s.code_child_users.get_cloned(req.cell) ?? ""
+                }
+                let result: Result<Option<str>,str> = match tui.chat.draw(mut s) {
+                    .Ok(_) => match bridge_service(watcher, mut s, cfg, req, turn_ms) {
+                        // A stream of ready callbacks can keep the broker from
+                        // ever yielding an observing slice. Still service Esc
+                        // before yielding a pending callback back to the broker.
+                        .Ok(.None) => match tools.agentrun.background_wait_pause(watcher, mut s, 0) {
+                            .Ok(_) => .Ok(.None),
+                            .Err(error) => .Err(move error),
+                        },
+                        result => move result,
+                    },
+                    .Err(error) => .Err(error.clone()),
+                }
+                s.child_context.request.approval_user = move authored
+                let summary = match result {
+                    .Ok(.Some(wire)) => {
+                        let doc = std.json.Cursor.new(wire)
+                        let text = doc.str_or("text", "") catch { _ => "" }
+                        let failed = (doc.bool_or("isError", false) catch { _ => false }) ||
+                            (doc.opt_field("error") catch { _ => .None }).is_some()
+                        if failed { "Tool error: $text" } else { text }
+                    },
+                    .Ok(.None) => "",
+                    .Err(error) => "Tool error: $error",
+                }
+                if result is .Err(_) || result is .Ok(.Some(_)) {
+                    tui.chat.tool_rows_nested_end(mut s, summary, req.call_id)
+                }
+                result
+            },
+            .Err(error) => .Err(move error),
+        }
+        let reply = match service {
             .Ok(.Some(result)) => move result,
             .Ok(.None) => {
                 n = Native.code_bridge_yield(std.bytes.of_str(req.cell), epoch, req.seq, mut buffer.slice_mut(0, buffer.len()))
                 continue
             },
             .Err(error) => {
-                let pending_team = s.code_bridge_job.cell == req.cell && s.code_bridge_job.seq == req.seq
-                if pending_team { bridge_stop(mut s) }
+                let pending_team = req.name == "swarm.run"
+                if pending_team && s.code_bridge_epoch != 0 { bridge_stop(mut s) }
                 if error == "exit" || error == "interrupted" {
-                    let _ = Native.code_bridge_resolve(std.bytes.of_str(req.cell), epoch, req.seq, std.bytes.of_str(""), mut buffer.slice_mut(0, buffer.len()))
+                    let _ = bridge_resolve(req, epoch, "", mut buffer)
                     // Abandonment consumes the terminal receipt. Keep its
                     // warning in the failed turn, not only the transient footer;
                     // the normal interrupted path suppresses provider replay.
@@ -140,6 +324,6 @@ needs { Native, swarm.Native, mcp.Native, render.markdown.Parser, agents.profile
                 if error.contains("denied") { r#"{"error":"denied"}"# } else { r#"{"error":"tool_unavailable"}"# }
             },
         }
-        n = Native.code_bridge_resolve(std.bytes.of_str(req.cell), epoch, req.seq, std.bytes.of_str(reply), mut buffer.slice_mut(0, buffer.len()))
+        n = bridge_resolve(req, epoch, reply, mut buffer)
     }
 }

@@ -16,7 +16,7 @@ from chat_session_fixture import OfflineChat
 
 
 TOOL = "write_file"
-TARGET = "session-effect-a10.txt"
+TARGET = "session-effect.txt"
 CONTENT = "Synthetic effect content written once.\n"
 PROMPT = "Write the synthetic effect file once, then answer."
 ANSWER = "The synthetic effect was written once."
@@ -155,7 +155,7 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"Usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a10-session-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="session-") as tmp:
         check(binary, Path(tmp).resolve())
 
 

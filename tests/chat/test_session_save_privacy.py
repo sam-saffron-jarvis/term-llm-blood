@@ -37,6 +37,7 @@ def label_privacy(binary, root):
         with fixture.launch() as tty:
             tty.expect_idle()
             tty.send((AUTHORED_SECRET + "\r").encode())
+            tty.expect("First privacy fixture reply")  # drain the PTY while the turn runs
             assert fixture.wait_request(0)["messages"][-1]["content"] == AUTHORED_SECRET
             tty.expect_idle()
             sessions, turns, names = saved(fixture.db)
@@ -52,10 +53,15 @@ def label_privacy(binary, root):
             assert named_number == number and re.fullmatch(r"session-[0-9]+", timestamp_name)
 
             tty.send(f"/file {FILE}\r".encode())
-            tty.expect("Attached for next turn")
+            # Go files.go asks for a first-use directory grant and embeds text
+            # after the authored prompt, not before it.
+            tty.expect("Directory Access")
+            tty.send(b"\r")
+            tty.expect(f"Attached {FILE}")
             tty.send((AUTHORED_SAFE + "\r").encode())
+            tty.expect("Second privacy fixture reply")
             prompt = fixture.wait_request(1)["messages"][-1]["content"]
-            assert FILE in prompt and BODY in prompt and prompt.endswith(AUTHORED_SAFE)
+            assert FILE in prompt and BODY in prompt and prompt.startswith(AUTHORED_SAFE + "\n\n")
             tty.expect_idle()
             tty.send(b"/save\r")
             tty.expect(f"Saved session as '{LABEL}'.")
@@ -88,6 +94,6 @@ def label_privacy(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit("usage: python3 -B tests/chat/test_session_save_privacy.py ./term-llm")
-    with tempfile.TemporaryDirectory(prefix="blood-n08-save-privacy-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-save-privacy-") as tmp:
         label_privacy(Path(sys.argv[1]).resolve(strict=True), Path(tmp).resolve())
     print("OK: /save skips redacted input and attachments, rejects credential labels, and resumes safely")

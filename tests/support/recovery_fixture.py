@@ -1,4 +1,4 @@
-"""Disposable native chat PTYs and real-process crash helpers for B5b."""
+"""Disposable native chat PTYs and real-process crash helpers for recovery tests."""
 
 from contextlib import contextmanager
 import ctypes
@@ -10,12 +10,12 @@ import struct
 import time
 
 from readers_fixture import Transcript
-from continuity_fixture import (B5AFixture, PROFILE, calls, enable_profile, last_user, replay,
+from continuity_fixture import (ContinuityFixture, PROFILE, calls, enable_profile, last_user, replay,
                          require_binary, send, tool_names, wire_route)
 from chat_session_fixture import Terminal
 
 
-class B5BFixture(B5AFixture):
+class RecoveryFixture(ContinuityFixture):
     """Use the inherited isolated home, profile, and synthetic Responses peer."""
 
     @contextmanager

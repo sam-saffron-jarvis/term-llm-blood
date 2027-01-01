@@ -23,6 +23,8 @@ static int set_tool_choice(json_t *request, json_t *choice, const char **err) {
         "type", "function", "name", name));
 }
 
+// As in Go, every ChatGPT turn asks for reasoning summaries. The effort is left
+// out when neither the request nor the model selects one.
 static int set_reasoning(json_t *request, json_t *model, json_t *explicit_effort, const char **err) {
     json_t *effort = json_object_get(json_object_get(model, "reasoning"), "effort");
     if (explicit_effort && !string_is(explicit_effort, "")) {
@@ -35,8 +37,17 @@ static int set_reasoning(json_t *request, json_t *model, json_t *explicit_effort
         }
         effort = explicit_effort;
     }
-    if (!effort) return 0;
-    return json_object_set_new(request, "reasoning", json_pack("{s:O}", "effort", effort));
+    return json_object_set_new(request, "reasoning", effort
+        ? json_pack("{s:O,s:s}", "effort", effort, "summary", "auto")
+        : json_pack("{s:s}", "summary", "auto"));
+}
+
+static int set_speed(json_t *request, json_t *body) {
+    json_t *tier = json_object_get(body, "service_tier");
+    if (!tier || string_is(tier, "")) return 0;
+    if (string_is(tier, "priority") || string_is(tier, "ultrafast"))
+        return json_object_set(request, "service_tier", tier);
+    return -1;
 }
 
 json_t *gpt_request(json_t *body, const char **err) {
@@ -56,22 +67,26 @@ json_t *gpt_request(json_t *body, const char **err) {
     input = gpt_input(messages, err);
     if (!input) goto done;
     json_t *definitions = json_object_get(body, "tools");
-    if (definitions) {
+    bool search = json_is_true(json_object_get(body, "term_native_search"));
+    if (definitions || search) {
         tools = gpt_tools(definitions, err);
-        if (!tools) goto done;
+        if (!tools || (search && json_array_insert_new(tools, 0, json_pack("{s:s}", "type", "web_search")))) goto done;
     }
 
     // Build an allowlisted envelope, not a copy of the Chat Completions body.
     // The ChatGPT backend does not use sampling, token caps, or cache controls here.
-    request = json_pack("{s:O,s:O,s:O,s:b,s:b}",
+    // System text travels as developer input items: top-level instructions are
+    // billed uncached, so Go never sends them to this backend.
+    request = json_pack("{s:O,s:O,s:[s],s:b,s:b}",
         "model", json_object_get(model, "model"),
-        "instructions", json_object_get(input, "instructions"),
         "input", json_object_get(input, "input"),
+        "include", "reasoning.encrypted_content",
         "stream", 1, "store", 0);
     if (!request ||
         (json_array_size(tools) && json_object_set(request, "tools", tools)) ||
         set_tool_choice(request, json_object_get(body, "tool_choice"), err) ||
         set_reasoning(request, model, json_object_get(body, "reasoning_effort"), err) ||
+        set_speed(request, body) ||
         (json_is_true(json_object_get(body, "parallel_tool_calls")) &&
             json_object_set_new(request, "parallel_tool_calls", json_true()))) {
         json_decref(request);

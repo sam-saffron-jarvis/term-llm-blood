@@ -133,7 +133,7 @@ def check(case):
         for key in ('http_proxy', 'https_proxy', 'all_proxy'):
             g.env[key] = g.env[key.upper()] = origin
         g.env.update(NO_PROXY='127.0.0.1', no_proxy='127.0.0.1')
-        g.token = 'a35-synthetic-review-token-1234'
+        g.token = 'synthetic-review-token-1234'
         config = g.config.read_text(encoding='utf-8').replace('fake-test-only', g.token)
         g.config.write_text(config + '''
 agents:

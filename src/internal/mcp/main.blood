@@ -43,14 +43,18 @@ pub fn run_mcp(args: [str], path: str) -> u8 needs { Native,CatalogNative,std.sy
 }
 
 pub fn start(mut s: app.chat.State, opts: app.chat.Opts, path: str, cancel_fd: i32 = -1) -> Result<bool,str> needs { Native } {
-    if opts.mcp.is_empty() { return .Ok(false) }
-    let sources = std.json.encode(opts.mcp_sources)
-    let names = std.json.encode(opts.mcp)
-    let yaml = std.json.encode(path)
-    let strict = if opts.mcp_strict { "true" } else { "false" }
     let timeout = if opts.timeout == 0 { 30000 } else { std.num.max(1,opts.timeout/1000000) }
-    let request = "{\"servers\":$names,\"sources\":$sources,\"strict\":$strict,\"yaml\":$yaml,\"timeout\":$timeout}"
-    s.mcp = native("open",request,cancel_fd)?
+    s.mcp_setup = Runtime { sources: opts.mcp_sources.clone(), strict: opts.mcp_strict, yaml: path.clone(), timeout }
+    if opts.mcp.is_empty() { return .Ok(false) }
+    let names = std.json.encode(opts.mcp)
+    let request = runtime_request(s.mcp_setup, "\"servers\":$names")
+    let _ = native("open",request,cancel_fd)?
+    sync_runtime(mut s)
+}
+
+priv fn sync_runtime(mut s: app.chat.State) -> Result<bool,str> needs { Native } {
+    let definitions = native("definitions","{}")?
+    s.mcp = if definitions == "[]" { "" } else { move definitions }
     s.mcp_info = native("info","{}")?
     // Connected server lines start in column zero; tool rows are indented.
     s.footer_mcp = ""
@@ -68,6 +72,42 @@ pub fn start(mut s: app.chat.State, opts: app.chat.Opts, path: str, cancel_fd: i
 pub fn known(name: str) -> bool needs { Native } {
     let key = std.json.encode(name)
     native("check","{\"name\":$key}").is_ok()
+}
+
+// A successful script check must match a connected, policy-allowed exact
+// binding. Use a short reply buffer for this yes/no catalogue query.
+pub fn script_known(name: str) -> bool needs { Native } {
+    let key = std.json.encode(name)
+    let request = "{\"name\":$key}"
+    let reply = std.bytes.Bytes.zeroed(4)
+    let n = Native.run(std.bytes.of_str("script_check"), std.bytes.of_str(request), mut reply.slice_mut(0,4), -1)
+    n == 4 && reply.view_of()[0] == 43u8
+}
+
+priv fn script_scope_active() -> bool needs { Native } {
+    Native.code_bridge_tool_scope(2,0) == 0
+}
+
+priv fn script_invoke(watcher: std.sys.SignalWatcher, request: str) -> Result<str,str>
+needs { Native, std.sys.Signals } {
+    if !script_scope_active() { return .Err("cancelled: MCP script scope expired") }
+    let .Some(signal_fd) = std.sys.Signals.poll_fd(watcher) else {
+        return .Err("Cannot watch MCP tool signals")
+    }
+    native("script_call",request,signal_fd.raw_fd())
+}
+
+// For a script, use bounded input ticks without repainting or flushing a
+// previously drawn approval. A resize must still redraw the full arguments.
+priv fn approval_input(watcher: std.sys.SignalWatcher, size: std.sys.Winsize, script: bool) -> Option<bool>
+needs { Native, std.sys.Poll, std.sys.Signals, std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
+    let ready = ui.await_input(watcher,size,script)?
+    while script && ready == .Some(false) && script_scope_active() {
+        let current = ui.ui_size()
+        if current.cols != size.cols || current.rows != size.rows { break }
+        ready = ui.await_input(watcher,size,true)?
+    }
+    ready
 }
 
 priv fn approval_note(name: str,args: str,local: bool,readers: str = "") -> Result<str,str> needs { Native } {
@@ -89,10 +129,19 @@ priv fn forget_approval(name: str, local: bool) needs { Native } {
     }
 }
 
+priv fn tool_approval_frame(name: str, args: str, preview: str, size: std.sys.Winsize, color: bool, local: bool, note: str) -> str {
+    let cols = std.num.max(2,size.cols.to_u64()) - 1
+    let rows = size.rows.to_u64()
+    let frame = confirm(name,preview,cols,rows,color,note)
+    if local && name == "edit_file" { ui.tooldisplay.approval_edit_frame(frame,args,cols,rows) } else { frame }
+}
+
 // Display the exact arguments, not a model-written summary. A resize must
 // redraw the complete prompt before any answer can authorize execution.
-pub fn interactive(watcher: std.sys.SignalWatcher, mut s: app.chat.State, call: codemode.Call,local: bool = false,readers: str = "") -> Result<str,str>
+pub fn interactive(watcher: std.sys.SignalWatcher, mut s: app.chat.State, call: codemode.Call,local: bool = false,readers: str = "", script: bool = false, scoped: bool = false) -> Result<str,str>
 needs { render.markdown.Parser, Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
+    if (script && local) || ((script || scoped) && !script_scope_active()) { return .Err("cancelled: Code Mode tool scope expired") }
+    if script && !script_known(call.name) { return .Err("permission_denied: MCP tool not in the live catalogue or access denied") }
     let preview = native("preview",call.arguments)?
     let kind = if local { "Tool" } else { "MCP" }
     defer { forget_approval(call.name, local) }
@@ -102,22 +151,28 @@ needs { render.markdown.Parser, Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,
     }
     loop {
         let size = ui.ui_size()
-        let cols = std.num.max(2,size.cols.to_u64())-1
-        let exact = confirm(call.name,preview,cols,size.rows.to_u64(),s.color,note)
-        let frame = if local && call.name == "edit_file" {
-            ui.tooldisplay.approval_edit_frame(exact,call.arguments,cols,size.rows.to_u64())
-        } else { exact }
-        if frame.is_empty() { return .Ok("$kind call denied: cannot display all arguments safely") }
-        if Native.prompt() == 0 { return .Ok("$kind call denied: terminal unavailable") }
+        let frame = tool_approval_frame(call.name,call.arguments,preview,size,s.color,local,note)
+        if frame.is_empty() {
+            if script { return .Err("permission_denied: MCP arguments do not fit") }
+            return .Ok("$kind call denied: cannot display all arguments safely")
+        }
+        if Native.prompt() == 0 {
+            if script { return .Err("permission_denied: MCP approval terminal unavailable") }
+            return .Ok("$kind call denied: terminal unavailable")
+        }
         let _ = ui.info.draw(frame,"")?
         s.previous = ""
-        let ready = ui.await_input(watcher,size) catch { std.sys.IoError { .. } => return .Err("Approval input failed") }
+        let ready = approval_input(watcher,size,script || scoped) catch { std.sys.IoError { .. } => return .Err("Approval input failed") }
+        if (script || scoped) && !script_scope_active() { return .Err("cancelled: Code Mode tool scope expired") }
         if ready.is_none() { return .Err("exit") }
         if ready is .Some(false) { continue }
         let key = tui.chat.chat_key()?
         if key == "<eof>" { return .Err("exit") }
         if key == "<ctrl-c>" { return .Err("interrupted") }
-        if key != "y" && key != "Y" { return .Ok("$kind call denied by user") }
+        if key != "y" && key != "Y" {
+            if script { return .Err("permission_denied: MCP call denied by user") }
+            return .Ok(if local { tools.approval_denied(call.name, call.arguments) } else { "MCP call denied by user" })
+        }
         let current = ui.ui_size()
         if current.cols != size.cols || current.rows != size.rows { continue }
         let name = std.json.encode(call.name)
@@ -126,6 +181,8 @@ needs { render.markdown.Parser, Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,
         // Dismiss the prompt before blocking in a potentially slow tool.
         let _ = tui.chat.draw(mut s)?
         if !readers.is_empty() { let _ = codemode.chat_signal(watcher)? }
+        if (script || scoped) && !script_scope_active() { return .Err("cancelled: Code Mode tool scope expired") }
+        if script { return script_invoke(watcher,req) }
         let result = if local { tools.local_native("confirmed",req) } else { native("call",req) }
         return match result {
             .Ok(output) => .Ok(output),
@@ -134,9 +191,28 @@ needs { render.markdown.Parser, Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,
     }
 }
 
-pub fn ask(watcher: std.sys.SignalWatcher,name: str,args: str,local: bool = false) -> llm.mockprovider.ReplayOutput
+pub fn ask(watcher: std.sys.SignalWatcher,name: str,args: str,local: bool = false, script: bool = false, id: str = "") -> llm.mockprovider.ReplayOutput
 needs { Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
+    if script && (local || !script_scope_active()) {
+        return llm.mockprovider.replay_tool_error("cancelled: MCP script scope expired")
+    }
+    if script && !script_known(name) {
+        return llm.mockprovider.replay_tool_error("permission_denied: MCP tool not in the live catalogue or access denied")
+    }
     let kind = if local { "Tool" } else { "MCP" }
+    if app.serve.childlifecycle.child_approval_available() {
+        let request = tools.local_request(name,args,if local { id.clone() } else { "" })
+        if !app.serve.childlifecycle.child_approval_request(watcher,request) ||
+            (!local && !app.serve.childlifecycle.child_approval_take(request)) {
+            return llm.mockprovider.replay_tool_error("$kind call denied by parent")
+        }
+        let result = if local { tools.local_native("child_confirmed",request) }
+            else if script { script_invoke(watcher,request) } else { native("call",request) }
+        return match result {
+            .Ok(text) => llm.mockprovider.ReplayOutput { text },
+            .Err(err) => llm.mockprovider.replay_tool_error(err),
+        }
+    }
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2) {
         return llm.mockprovider.replay_tool_error("$kind call denied: interactive approval required")
     }
@@ -149,24 +225,45 @@ needs { Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.
         .Ok(v) => v,
         .Err(err) => return llm.mockprovider.replay_tool_error(err),
     }
-    let size = ui.ui_size()
-    let frame = confirm(name,preview,std.num.max(2,size.cols.to_u64())-1,size.rows.to_u64(),false,note)
-    if frame.is_empty() { return llm.mockprovider.replay_tool_error("$kind call denied: arguments do not fit") }
     let input = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move input) }
     let mode = std.sys.Tty.raw_mode(input) catch { std.sys.IoError { .. } => return llm.mockprovider.replay_tool_error("$kind call denied: terminal unavailable") }
-    if Native.prompt() == 0 {
-        try std.sys.Tty.restore(input,mode)
-        return llm.mockprovider.replay_tool_error("$kind call denied: terminal unavailable")
+    let denied = ""
+    loop {
+        let size = ui.ui_size()
+        let frame = tool_approval_frame(name,args,preview,size,false,local,note)
+        if frame.is_empty() {
+            denied = "$kind call denied: arguments do not fit"
+            break
+        }
+        if Native.prompt() == 0 {
+            denied = "$kind call denied: terminal unavailable"
+            break
+        }
+        std.sys.Stdio.eprintln(frame.replace("\n","\r\n"))
+        let ready = approval_input(watcher,size,script) catch { std.sys.IoError { .. } => .None }
+        if script && !script_scope_active() {
+            denied = "cancelled: MCP script scope expired"
+            break
+        }
+        if ready is .Some(false) { continue }
+        if ready is .Some(true) {
+            let key = tui.chat.chat_key()
+            if key == .Ok("y") || (local && key == .Ok("Y")) {
+                let current = ui.ui_size()
+                if current.cols != size.cols || current.rows != size.rows { continue }
+                break
+            }
+        }
+        denied = if local { tools.approval_denied(name,args) } else { "MCP call denied by user" }
+        break
     }
-    std.sys.Stdio.eprintln(frame.replace("\n","\r\n"))
-    let ready = ui.await_input(watcher,size) catch { std.sys.IoError { .. } => .None }
-    let allowed = if ready is .Some(true) { tui.chat.chat_key() == .Ok("y") } else { false }
-    let current = ui.ui_size()
     std.sys.Tty.restore(input,mode) catch { std.sys.IoError { .. } => return llm.mockprovider.replay_tool_error("$kind call denied: terminal restore failed") }
-    if !allowed || current.cols != size.cols || current.rows != size.rows { return llm.mockprovider.replay_tool_error("$kind call denied by user") }
+    if !denied.is_empty() { return llm.mockprovider.replay_tool_error(denied) }
     let key = std.json.encode(name)
-    let result = if local { tools.local_native("confirmed",tools.local_request(name,args)) } else { native("call","{\"name\":$key,\"arguments\":$preview}") }
+    let request = "{\"name\":$key,\"arguments\":$preview}"
+    let result = if local { tools.local_native("confirmed",tools.local_request(name,args,id)) }
+        else if script { script_invoke(watcher,request) } else { native("call",request) }
     match result {
         .Ok(text) => llm.mockprovider.ReplayOutput { text },
         .Err(err) => llm.mockprovider.replay_tool_error(err),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor follows the existing config path precedence."""
+"""Doctor follows the existing config path precedence."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 
 
 def paths(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-paths-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="paths-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",

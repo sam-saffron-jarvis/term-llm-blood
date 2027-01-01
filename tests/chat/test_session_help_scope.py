@@ -46,67 +46,41 @@ SUPPORTED_CHAT_LONG_FLAGS = frozenset({
     "system-message",
     "timeout",
     "tools",
+    "yolo",
 })
 SUPPORTED_CHAT_SHORT_FLAGS = frozenset({"a", "h", "m", "p", "q", "r"})
 
-# Reachable interactive slash commands and their aliases. `/title`, `/autotitle`
-# and the other Go-only commands are deliberately absent.
-SUPPORTED_SLASH_COMMANDS = frozenset({
-    "clear",
-    "code",
-    "commands",
-    "copy",
-    "exit",
-    "export",
-    "file",
-    "help",
-    "inspect",
-    "mcp",
-    "model",
-    "new",
-    "quit",
-    "r",
-    "resume",
-    "save",
-    "skills",
-    "stats",
-    "system",
-    "thinking",
-    "transcript",
-    "tree",
-    "user",
-    "view",
-})
+# The pinned Go TUI renders its help from AllCommands (commands_goal.go).
+# Blood's CLI help and the interactive UI should use the same catalog, not a
+# second command list in this test. Capability-filtered rows may be absent.
+COMMAND_ROW_RE = re.compile(r"^  /([a-z][a-z0-9-]*)\b(.*?) — ", re.MULTILINE)
+
+
+def registry_names(text):
+    names = set()
+    for name, suffix in COMMAND_ROW_RE.findall(text):
+        names.add(name)
+        aliases = re.search(r" \(([a-z?]+(?:, [a-z?]+)*)\)$", suffix)
+        if aliases:
+            names.update(aliases[1].split(", "))
+    return names
+
 
 # The only configuration key chat help needs to mention is the existing
 # sessions.enabled veto. In particular there is no YAML storage option for a
 # chat name: naming is a `/save` command on an existing saved conversation.
 ALLOWED_YAML_KEYS = frozenset({"sessions.enabled"})
+# Dotted code-mode API names are not YAML keys.
+CODE_MODE_API_NAMES = frozenset({"swarm.help", "swarm.run"})
 
 UNSUPPORTED_GO_HELP_TOKENS = (
     # Go-only flags.
-    "--yolo",
     "--worktree",
     "--json",
     "--debug",
     "--auto-pick",
     "--shell",
     "--no-search",
-    # Go-only slash commands.
-    "/title",
-    "/autotitle",
-    "/handover",
-    "/compact",
-    "/reload",
-    "/shell",
-    "/effort",
-    "/fast",
-    "/search",
-    # Go-only composer/control bindings and shell prefix.
-    "ctrl+r",
-    "ctrl+s",
-    "ctrl+/",
-    "! command",
 )
 
 LONG_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])--([a-z][a-z0-9-]*)")
@@ -122,7 +96,7 @@ YAML_DOTTED_KEY_RE = re.compile(
 
 class HelpScopeTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="n08-help-scope-")
+        temp = tempfile.TemporaryDirectory(prefix="help-scope-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.home = self.root / "home"
@@ -214,6 +188,7 @@ class HelpScopeTests(unittest.TestCase):
             "/code",
             "/skills",
             "/mcp",
+            "/swarm",
         ):
             with self.subTest(command=command):
                 self.assertIn(command, text)
@@ -221,28 +196,31 @@ class HelpScopeTests(unittest.TestCase):
 
         # Compare every option/command mentioned by help with the implemented
         # parser/dispatch vocabulary instead of comparing Go help prose.
-        advertised_long = set(LONG_FLAG_RE.findall(text))
+        cli_text = text.split("\nSlash commands:\n", 1)[0]
+        advertised_long = set(LONG_FLAG_RE.findall(cli_text))
         self.assertLessEqual(
             advertised_long,
             SUPPORTED_CHAT_LONG_FLAGS,
             f"chat --help advertises unknown flags: "
             f"{sorted(advertised_long - SUPPORTED_CHAT_LONG_FLAGS)}",
         )
-        advertised_short = set(SHORT_FLAG_RE.findall(text))
+        advertised_short = set(SHORT_FLAG_RE.findall(cli_text))
         self.assertLessEqual(
             advertised_short,
             SUPPORTED_CHAT_SHORT_FLAGS,
             f"chat --help advertises unknown short flags: "
             f"{sorted(advertised_short - SUPPORTED_CHAT_SHORT_FLAGS)}",
         )
+        registered = registry_names(text)
+        self.assertGreaterEqual(registered, {"stop", "clear", "share", "worktree", "mcp", "reload", "handover"})
         advertised_commands = set(SLASH_COMMAND_RE.findall(text))
         self.assertLessEqual(
             advertised_commands,
-            SUPPORTED_SLASH_COMMANDS,
+            registered,
             f"chat --help advertises unknown slash commands: "
-            f"{sorted(advertised_commands - SUPPORTED_SLASH_COMMANDS)}",
+            f"{sorted(advertised_commands - registered)}",
         )
-        advertised_yaml = set(YAML_DOTTED_KEY_RE.findall(text))
+        advertised_yaml = set(YAML_DOTTED_KEY_RE.findall(text)) - CODE_MODE_API_NAMES
         self.assertLessEqual(
             advertised_yaml,
             ALLOWED_YAML_KEYS,
@@ -264,7 +242,6 @@ class HelpScopeTests(unittest.TestCase):
             "sessions.auto",
             "session_name",
             "auto_title",
-            "autotitle",
             "save_name",
         ):
             with self.subTest(forbidden=forbidden):
@@ -305,109 +282,50 @@ class HelpScopeTests(unittest.TestCase):
                 {"role": "user", "content": "inspect this turn"},
             )
 
-            # Ctrl+P opens the real palette. With a tall PTY every entry is
-            # visible, including the newly reachable local commands.
-            mark = len(chat.text)
+            # Go uses a bounded completion popup (composer/commands.go).
+            # Query later rows instead of assuming every command is visible.
+            registered = registry_names(self.run_cli("chat", "--help").stdout.decode())
             chat.send(b"\x10")
             chat.expect("Commands")
-            chat.read(0.1)
-            palette = chat.text[mark:]
-            palette_at = palette.rfind("Commands")
-            self.assertGreaterEqual(palette_at, 0, palette)
-            palette_view = palette[palette_at:]
-            for command in (
-                "/save",
-                "/resume",
-                "/tree",
-                "/inspect",
-                "/help",
-                "/code",
-                "/skills",
-                "/mcp",
-            ):
-                with self.subTest(palette_command=command):
-                    self.assertIn(command, palette_view)
-            palette_commands = set(SLASH_COMMAND_RE.findall(palette_view))
-            self.assertLessEqual(
-                palette_commands,
-                SUPPORTED_SLASH_COMMANDS,
-                f"palette advertises unknown commands: "
-                f"{sorted(palette_commands - SUPPORTED_SLASH_COMMANDS)}",
-            )
-            for unsupported in UNSUPPORTED_GO_HELP_TOKENS:
-                if not unsupported.startswith("/"):
-                    continue
-                with self.subTest(palette_unsupported=unsupported):
-                    self.assertNotIn(unsupported, palette_view.lower())
-
-            # Palette filtering is visible and leaves only the matching row.
-            # Replay row diffs: the selected /save row may not be repainted
-            # when only the title of an already filtered palette changes.
+            chat.expect("Stop work in this conversation")
             chat.send("save")
-            chat.expect("Commands \u203a save")
+            chat.expect("Commands › /save")
             chat.read(0.1)
             from chat_session_fixture import Screen
             screen = Screen(32, 100)
             screen.feed(chat.raw.decode('utf-8', errors='replace'))
             filtered = screen.text()
-            self.assertIn("Commands \u203a save", filtered)
+            self.assertIn("Commands › /save", filtered)
             self.assertIn("/save", filtered)
+            self.assertIn("Save session with a name", filtered)
             self.assertNotIn("/resume", filtered)
+            self.assertLessEqual(set(SLASH_COMMAND_RE.findall(filtered)), registered)
 
-            # Esc closes the palette.
+            # Esc closes completion, then the second Esc clears its slash draft.
             chat.send(b"\x1b")
-            chat.read(0.2)
+            chat.read(0.15)
+            chat.send(b"\x1b")
+            chat.read(0.15)
 
-            # Ctrl+H opens interactive help showing the same command/recovery
-            # scope as the CLI help.
+            # Go showHelpModal lists all available commands before the keys.
             mark = len(chat.text)
             chat.send(b"\x08")
             chat.expect("Slash commands")
-            chat.read(0.1)
-            help_view = chat.text[mark:]
-            help_at = help_view.rfind("Slash commands")
-            self.assertGreaterEqual(help_at, 0, help_view)
-            help_view = help_view[help_at:]
-            for token in (
-                "/save",
-                "/resume",
-                "/tree",
-                "/inspect",
-                "/transcript",
-                "/export",
-                "/copy",
-                "/code",
-                "/skills",
-                "/mcp",
-                "Ctrl+J",
-                "Shift+Enter",
-                "Tab",
-                "recall",
-                "Esc",
-            ):
+            for _ in range(3):
+                chat.send("\x1b[6~")
+                chat.read(0.12)
+            flat_help = " ".join(chat.text[mark:].split())
+            for token in ("/save", "/resume", "/tree", "/inspect", "/transcript", "/export",
+                          "/copy", "/code", "/skills", "/mcp", "/swarm", "Ctrl+J", "Shift+Enter",
+                          "Tab", "recall", "Esc"):
                 with self.subTest(help_token=token):
-                    self.assertIn(token, help_view)
-            self.assertRegex(help_view, r"(?i)/save\s+\[NAME\]")
-            flat_help = " ".join(help_view.split())
+                    self.assertIn(token, flat_help)
+            self.assertRegex(flat_help, r"(?i)/save\s+\[NAME\]")
             self.assertRegex(flat_help, r"(?i)Ctrl\+J[^.]*newline")
-            self.assertRegex(
-                flat_help, r"(?i)Tab[^.]*(?:complete|completion|hint)"
-            )
-            self.assertRegex(
-                flat_help, r"(?i)(?:Up/Down|arrows?)[^.]*recall"
-            )
+            self.assertRegex(flat_help, r"(?i)Tab[^.]*(?:complete|completion|hint)")
+            self.assertRegex(flat_help, r"(?i)(?:Up\s*/\s*Down|arrows?)[^.]*recall")
             self.assertRegex(flat_help, r"(?i)Esc[^.]*cancel")
-
-            help_commands = set(SLASH_COMMAND_RE.findall(help_view))
-            self.assertLessEqual(
-                help_commands,
-                SUPPORTED_SLASH_COMMANDS,
-                f"interactive help advertises unknown commands: "
-                f"{sorted(help_commands - SUPPORTED_SLASH_COMMANDS)}",
-            )
-            for unsupported in UNSUPPORTED_GO_HELP_TOKENS:
-                with self.subTest(interactive_unsupported=unsupported):
-                    self.assertNotIn(unsupported, flat_help.lower())
+            self.assertLessEqual(set(SLASH_COMMAND_RE.findall(flat_help)), registered)
 
             # Esc closes help.
             chat.send(b"\x1b")

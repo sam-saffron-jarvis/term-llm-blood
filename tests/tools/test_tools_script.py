@@ -12,6 +12,7 @@ schemas still exposed on every request.
 import json
 import time
 
+from cell_fixture import cell_receipt
 from chat_driver import Chat
 
 
@@ -121,10 +122,10 @@ def check():
         assert SCRIPT_ID != READ_ID
 
         # Stable spawn_script receipt: completed cell JSON with its own id.
-        receipt = json.loads(script_result["content"])
+        receipt = cell_receipt(script_result["content"])
         assert isinstance(receipt, dict), receipt
         assert receipt.get("status") == "completed", receipt
-        assert receipt.get("error") == "", receipt
+        assert not receipt.get("error"), receipt
         assert receipt.get("output") == "script-wave6", receipt
         assert isinstance(receipt.get("cell_id"), str) and receipt["cell_id"], receipt
 

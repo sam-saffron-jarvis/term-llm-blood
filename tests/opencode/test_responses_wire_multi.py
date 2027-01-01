@@ -8,7 +8,7 @@ from opencode_fixture import OC, finished, rcall, resp
 
 
 READS = [
-    (f"call_a14_{i}", {"path": f"file-{i}.txt", "start_line": 1, "end_line": 1},
+    (f"call_{i}", {"path": f"file-{i}.txt", "start_line": 1, "end_line": 1},
      f"Fixture line {i}")
     for i in range(1, 7)
 ]
@@ -35,11 +35,11 @@ def check(binary):
             (f.root / args["path"]).write_text(line + "\n", encoding="utf-8")
         f.turns = [turn(round_) for round_ in ROUNDS] + [resp(FINAL)]
         result = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:gpt-6-luna-low", PROMPT,
         )
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == FINAL + "\n", result.stdout
+        assert result.stdout == FINAL + "\n\n", result.stdout
         assert [post["path"] for post in f.posts] == ["/fixture/oc/responses"] * 4, f.requests
 
         base = f.posts[0]["body"]["input"]

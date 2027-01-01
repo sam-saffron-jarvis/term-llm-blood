@@ -94,7 +94,7 @@ int db_copy(const char *kind, const char *src, const char *dest) {
         (a.st_mode & 077) || a.st_size < 100 || !lstat(dest, &b) || errno != ENOENT || lstat(base, &b) ||
         !S_ISDIR(b.st_mode) || b.st_uid != geteuid() || (b.st_mode & 077))
         goto done;
-    strcat(base, "/.db22-XXXXXX");
+    strcat(base, "/.dbcp-XXXXXX");
     if (!mkdtemp(base))
         goto done;
     snprintf(tmp, sizeof tmp, "%s/copy.db", base);

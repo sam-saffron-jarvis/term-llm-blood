@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Offline named direct-provider differential: named_direct_parity.py ABS_BINARY go|b8j|b8k.
+"""Offline named direct-provider differential: named_direct_parity.py ABS_BINARY go|previous|current.
 
 Exercises a real copied CLI with the same Go YAML, live models response and
 streamed text in every mode. This checks specific loopback paths, not any live
-service or pricing parity. Historical failures are assertions only in b8j mode;
+service or pricing parity. Historical failures are assertions only in previous mode;
 temporary native gaps are assertions only in candidate mode.
 """
 
@@ -28,14 +28,14 @@ CASES = (('zen', 'deepseek-v4-flash'), ('opencode-go', 'future-fixture-44'))
 PROMPT = 'Check the selected direct provider profile.'
 PARTS = ('Named direct ', 'profile loopback verified.')
 ANSWER = ''.join(PARTS)
-TOKEN = 'synthetic-b8k-direct-parity'
+TOKEN = 'synthetic-direct-parity'
 SDK_ERROR = 'could not launch the provider SDK adapter'
 
 
 def stream(model):
     deltas = [{'role': 'assistant', 'content': PARTS[0]}, {'content': PARTS[1]}, {}]
     for delta, finish in zip(deltas, (None, None, 'stop')):
-        chunk = {'id': 'chatcmpl-b8k', 'object': 'chat.completion.chunk', 'model': model,
+        chunk = {'id': 'chatcmpl', 'object': 'chat.completion.chunk', 'model': model,
                  'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
         yield f'data: {json.dumps(chunk)}\n\n'.encode()
     yield b'data: [DONE]\n\n'
@@ -114,7 +114,7 @@ def drive(binary, mode, family, model, profile, label, *, selector=None, effort=
     models = ('big-pickle', 'demo-free', model)
     expected_ids = {model} if family == 'zen' else set(models)
     requests, mismatches = [], []
-    with tempfile.TemporaryDirectory(prefix='b8kp-', dir='/tmp') as directory, \
+    with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
             origin(mount, model, models, requests, mismatches, effort) as url, \
             egress_sink() as (sink, blocked):
         cli, env, config, work = clone(Path(directory), binary, sink)
@@ -143,7 +143,7 @@ providers:
             out = result.stdout + result.stderr
             assert TOKEN not in out, 'fixture credential leaked to output'
             diagnostic = (mode, family, label, args[0], result.returncode, requests, out[:500])
-            if mode == 'b8j':
+            if mode == 'previous':
                 error = SDK_ERROR if args[0] == 'ask' else 'model discovery failed'
                 assert result.returncode == 1 and not requests and error in out, diagnostic
                 assert ANSWER not in out, diagnostic
@@ -167,7 +167,7 @@ providers:
 def sdk_boundaries(binary):
     # Temporary standalone limitations belong here, not in evergreen tests.
     for family, model in CASES:
-        with tempfile.TemporaryDirectory(prefix='b8kg-', dir='/tmp') as directory, \
+        with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
                 egress_sink() as (sink, traffic):
             cli, env, config, work = clone(Path(directory), binary, sink)
             env['OPTIONAL_HEADER'] = 'synthetic-optional-header'
@@ -201,12 +201,12 @@ providers:
                     assert not traffic, (label, args[0], traffic)
                     assert result.returncode == 1 and expected in result.stderr, (label, args[0], result)
                     assert TOKEN not in result.stdout + result.stderr
-                print(f'OK b8k {family} {label}: ask + models pre-HTTP SDK boundary')
+                print(f'OK current {family} {label}: ask + models pre-HTTP SDK boundary')
             configure('researchlab')
             result = subprocess.run([cli, 'models', '--refresh', '-p', 'researchlab'], cwd=work,
                                     env=env, timeout=6, capture_output=True, text=True)
             assert result.returncode == 1 and '--refresh' in result.stderr and not traffic, result
-            print(f'OK b8k {family}: unsupported refresh before HTTP')
+            print(f'OK current {family}: unsupported refresh before HTTP')
 
 
 def launch_only(binary):
@@ -233,13 +233,13 @@ def launch_only(binary):
                 fx.take()
                 tty.send(b'/quit\r')
                 tty.finish(timeout=4)
-        print(f'OK b8k {family}: same-key and cross-key refusals retain launch binding')
+        print(f'OK current {family}: same-key and cross-key refusals retain launch binding')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8j', 'b8k'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -256,7 +256,7 @@ def main():
     ):
         drive(args.binary, args.mode, family, wire, 'model-lab', selector,
               selector=selector, effort=effort)
-    if args.mode == 'b8k':
+    if args.mode == 'current':
         sdk_boundaries(args.binary)
         launch_only(args.binary)
 

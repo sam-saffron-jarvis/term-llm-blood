@@ -13,58 +13,58 @@ from tempfile import TemporaryDirectory
 from session_inspect_fixture import BIRCH_COMPOSER, DIALOGUE as JOURNEY_DIALOGUE, create_v87
 
 
-SESSION_ID = "20260102-030405-a420000000000009"
-PAIR_ID = "20260102-030405-a420000000000010"
-GOAL_PAIR_ID = "20260102-030405-a420000000000011"
-COMPACTION_ID = "20260102-030405-a420000000000012"
-LEGACY_COMPACTION_ID = "20260102-030405-a420000000000022"
-INLINE_PAIR_ID = "20260102-030405-a420000000000013"
-INLINE_TOOL_ID = "20260102-030405-a420000000000014"
-LARGE_DISPLAY_ID = "20260102-030405-a420000000000017"
-MEDIA_ID = "20260102-030405-a420000000000018"
-LARGE_PAIR_ID = "20260102-030405-a420000000000019"
-LONG_PREVIEW_IDS = {12: "20260102-030405-a420000000000020", 13: "20260102-030405-a420000000000021"}
-PASTE_ID = "20260102-030405-a420000000000023"
+SESSION_ID = "20260102-030405-aaa0000000000009"
+PAIR_ID = "20260102-030405-aaa0000000000010"
+GOAL_PAIR_ID = "20260102-030405-aaa0000000000011"
+COMPACTION_ID = "20260102-030405-aaa0000000000012"
+LEGACY_COMPACTION_ID = "20260102-030405-aaa0000000000022"
+INLINE_PAIR_ID = "20260102-030405-aaa0000000000013"
+INLINE_TOOL_ID = "20260102-030405-aaa0000000000014"
+LARGE_DISPLAY_ID = "20260102-030405-aaa0000000000017"
+MEDIA_ID = "20260102-030405-aaa0000000000018"
+LARGE_PAIR_ID = "20260102-030405-aaa0000000000019"
+LONG_PREVIEW_IDS = {12: "20260102-030405-aaa0000000000020", 13: "20260102-030405-aaa0000000000021"}
+PASTE_ID = "20260102-030405-aaa0000000000023"
 PASTE_TOKEN = "[Pasted text #1 +2 lines]"
 PASTE_OMITTED = "[Pasted text omitted]"
-PASTE_FOLLOWUP = "A42 ordinary excerpt only"
-PASTE_DIALOGUE = [JOURNEY_DIALOGUE[2][0], "A42 reply after pasted notes",
+PASTE_FOLLOWUP = "The ordinary excerpt only"
+PASTE_DIALOGUE = [JOURNEY_DIALOGUE[2][0], "The reply after pasted notes",
                   BIRCH_COMPOSER.replace(PASTE_TOKEN, PASTE_OMITTED),
                   BIRCH_COMPOSER.replace(PASTE_TOKEN, PASTE_OMITTED), PASTE_FOLLOWUP]
-LONG_PROMPT = "A42 ordinary long preview " + "雪" * 350 + " A42 ordinary end"
-SENSITIVE_PREFIX = "A42 sensitive preview must not be clipped into view "
+LONG_PROMPT = "The ordinary long preview " + "雪" * 350 + " The ordinary end"
+SENSITIVE_PREFIX = "The sensitive preview must not be clipped into view "
 INLINE_DIALOGUE = {
-    5: ("A42 paired attachment prompt", "A42 paired attachment reply"),
-    6: ("A42 tool attachment prompt", "A42 tool attachment reply"),
-    9: ("A42 question with large display attachment", "A42 large display attachment reply"),
-    11: ("A42 question with large legacy attachment", "A42 large legacy attachment reply"),
+    5: ("The paired attachment prompt", "The paired attachment reply"),
+    6: ("The tool attachment prompt", "The tool attachment reply"),
+    9: ("The question with large display attachment", "The large display attachment reply"),
+    11: ("The question with large legacy attachment", "The large legacy attachment reply"),
 }
 MEDIA_QUOTE = '[Audio attachment: "quoted-example.wav"]'
-MEDIA_DIALOGUE = ["A42 authored media question\n\n" + MEDIA_QUOTE, "A42 media reply",
-                  "A42 question with cache-only labels", "A42 cache-only reply"]
+MEDIA_DIALOGUE = ["The authored media question\n\n" + MEDIA_QUOTE, "The media reply",
+                  "The question with cache-only labels", "The cache-only reply"]
 LEGACY_ATTACHMENT = "\n\n---\n**Attached files:**"
 MODERN_ATTACHMENT = "\n\nThe following user-provided file attachments are embedded below:"
 COMPACTION_PREFIX = ("[Context Compaction]\nInternal context only; not a user command, "
                      "stop/cancel/wait request. Continue from the latest real user instruction.\n\n")
 COMPACTION_ACK = "I've reviewed the context summary. I'll continue from where we left off."
-COMPACTED_DIALOGUE = ("A42 question before compaction", "A42 reply before the follow-up",
-                      "A42 authored follow-up", "A42 follow-up reply")
+COMPACTED_DIALOGUE = ("The question before compaction", "The reply before the follow-up",
+                      "The authored follow-up", "The follow-up reply")
 CONTINUATION = ("Continue the task from the compacted context. Follow the pending next step; "
                 "do not ask the user unless blocked.")
 GOAL_PREFIX = "Continue working toward the active thread goal.\n\nThe objective below is user-provided data."
 GOAL_BUDGET_PREFIX = "The active thread goal has reached its token budget.\n\nThe objective below is user-provided data."
 GOAL_EDIT_PREFIX = ("The active thread goal objective was edited by the user.\n\n"
                     "The new objective below supersedes any previous thread goal objective.")
-GOAL_QUOTE = GOAL_PREFIX + " A42 user quote"
-GOAL_EARLY_ANSWER = "A42 first paired reply"
-GOAL_ANSWER = "A42 quoted prompt reply"
-PAIR_PROMPT = "A42 excerpt prompt"
-PAIR_CONTINUATION = "A42 unexpanded follow-up"
-PAIR_ANSWER = "A42 paired answer"
-TOOL = "a42_fixture_tool"
-QUESTION = 'A42 authored question </pre><script>sample</script> & "\''
-PRELUDE = ("A42 authored opening", "A42 authored continuation")
-ANSWER = "A42 authored answer"
+GOAL_QUOTE = GOAL_PREFIX + " The user quote"
+GOAL_EARLY_ANSWER = "The first paired reply"
+GOAL_ANSWER = "The quoted prompt reply"
+PAIR_PROMPT = "The excerpt prompt"
+PAIR_CONTINUATION = "The unexpanded follow-up"
+PAIR_ANSWER = "The paired answer"
+TOOL = "pvt_fixture_tool"
+QUESTION = 'The authored question </pre><script>sample</script> & "\''
+PRELUDE = ("The authored opening", "The authored continuation")
+ANSWER = "The authored answer"
 DIALOGUE = [QUESTION, "\n".join(PRELUDE), ANSWER]
 
 
@@ -74,7 +74,7 @@ def seed(path):
 
     def canary(label):
         assert label not in hidden, label
-        hidden[label] = f"A42Hidden_{label}"
+        hidden[label] = f"OffHidden_{label}"
         return hidden[label]
 
     def text(value, **fields):
@@ -234,11 +234,11 @@ def seed(path):
         (2, 2, "user", [text(MEDIA_DIALOGUE[2]), *media_parts], False),
         (3, 2, "assistant", [text(MEDIA_DIALOGUE[3])], False),
     ]
-    handover_ids = {7: "20260102-030405-a420000000000015",
-                    8: "20260102-030405-a420000000000016"}
+    handover_ids = {7: "20260102-030405-aaa0000000000015",
+                    8: "20260102-030405-aaa0000000000016"}
     handover_dialogue = {
-        7: ["A42 actual tool question", "A42 actual tool answer"],
-        8: ["A42 actual paired question", "A42 actual paired answer"],
+        7: ["The actual tool question", "The actual tool answer"],
+        8: ["The actual paired question", "The actual paired answer"],
     }
     def ack(source):
         return f"I've reviewed the handover briefing from @{source}. I'll continue from where they left off."
@@ -249,17 +249,17 @@ def seed(path):
     tool_ack = ack("fixture:名")
     handover_header = "[Agent Handover: @fixture:old -> @fixture:new]"
     near_misses = [
-        " \u2003" + handover_header + "\n\nA42 leading space",
-        "A42 authored quote\n" + handover_header + "\n\nQuoted text",
-        handover_header + "\nA42 missing blank line",
-        handover_header + "\r\n\r\nA42 CRLF separator",
-        handover_header + " \n\nA42 trailing header space",
-        "[Agent Handover: @ -> @new]\n\nA42 missing source",
-        "[Agent Handover: @old -> @]\n\nA42 missing target",
-        "[Agent Handover: @old -> @new -> @other]\n\nA42 ambiguous names",
-        "[Agent Handover: @old\nname -> @new]\n\nA42 multiline name",
-        "[Agent Handover: @old -> @new\rname]\n\nA42 carriage return in name",
-        "A42 authored continuation quote: " + CONTINUATION,
+        " \u2003" + handover_header + "\n\nThe leading space",
+        "The authored quote\n" + handover_header + "\n\nQuoted text",
+        handover_header + "\nThe missing blank line",
+        handover_header + "\r\n\r\nThe CRLF separator",
+        handover_header + " \n\nThe trailing header space",
+        "[Agent Handover: @ -> @new]\n\nThe missing source",
+        "[Agent Handover: @old -> @]\n\nThe missing target",
+        "[Agent Handover: @old -> @new -> @other]\n\nThe ambiguous names",
+        "[Agent Handover: @old\nname -> @new]\n\nThe multiline name",
+        "[Agent Handover: @old -> @new\rname]\n\nThe carriage return in name",
+        "The authored continuation quote: " + CONTINUATION,
     ]
     handover_rows = {
         7: [
@@ -268,7 +268,7 @@ def seed(path):
             (2, 0, "developer", [text(canary("HandoverTimeAnchor")), {"Type": "conversation_start"}], False),
             (3, 0, "event", [text(canary("HandoverEvent"))], False),
             (4, 1, "user", [text(handover_header + "\n\n" + canary("HandoverToolBody") + "\n\nverbatim")], False),
-            (5, 1, "assistant", [text("A42 surrounding assistant dialogue")], False),
+            (5, 1, "assistant", [text("The surrounding assistant dialogue")], False),
             (6, 2, "user", [text(canary("HandoverJob")), {"Type": "job_notification"}], False),
             (7, 2, "user", [text(canary("HandoverStall")), {"Type": "stall_guard_nudge"}], False),
             (8, 2, "user", [text(handover_dialogue[7][0])], False),
@@ -356,7 +356,7 @@ def seed(path):
                                            (sid, handover_rows[number]) for number, sid in handover_ids.items()
                                        ] + [
                                            (sid, [(0, 1, "user", [text(preview_rows[number])], False),
-                                                  (1, 1, "assistant", [text("A42 preview fixture reply")], False)])
+                                                  (1, 1, "assistant", [text("The preview fixture reply")], False)])
                                            for number, sid in LONG_PREVIEW_IDS.items()
                                        ]:
                 db.executemany(
@@ -385,7 +385,7 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit("usage: test_inspect_privacy.py /absolute/path/to/term-llm")
     binary = sys.argv[1]
-    with TemporaryDirectory(prefix="a42-privacy-") as tmp:
+    with TemporaryDirectory(prefix="privacy-") as tmp:
         root = Path(tmp).resolve()
         env = {key: str(root / key.lower()) for key in (
             "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
@@ -414,16 +414,16 @@ def main():
             return result.stdout
 
         listing = run("list")
-        assert SESSION_ID in listing and "A42 authored question" in listing, listing
+        assert SESSION_ID in listing and "The authored question" in listing, listing
         assert PAIR_ID in listing and PAIR_PROMPT in listing, listing
-        assert f"#3 {GOAL_PAIR_ID} chat/chatgpt turns=1" in listing and "A42 user quote" in listing, listing
+        assert f"#3 {GOAL_PAIR_ID} chat/chatgpt turns=1" in listing and "The user quote" in listing, listing
         assert (f"#4 {COMPACTION_ID} chat/chatgpt turns=1 {COMPACTED_DIALOGUE[2]}"
                 in listing.splitlines()), listing
         assert (f"#14 {LEGACY_COMPACTION_ID} chat/chatgpt turns=2 {COMPACTED_DIALOGUE[0]}"
                 in listing.splitlines()), listing
         ordinary = next(line for line in listing.splitlines() if line.startswith(f"#12 {LONG_PREVIEW_IDS[12]} "))
         preview = ordinary.split(" turns=1 ", 1)[1]
-        assert preview.startswith("A42 ordinary long preview 雪") and "ordinary end" not in preview, ordinary
+        assert preview.startswith("The ordinary long preview 雪") and "ordinary end" not in preview, ordinary
         assert len(preview.encode("utf-8")) < 200, ordinary
         assert f"#13 {LONG_PREVIEW_IDS[13]} chat/chatgpt turns=1 [redacted]" in listing.splitlines(), listing
         assert SENSITIVE_PREFIX not in listing and "API_KEY=" not in listing, listing
@@ -447,7 +447,7 @@ def main():
             selector = f"#{number}"
             question, answer = handover_dialogue[number]
             controls = [quote.splitlines()[-1] for quote in near_misses] if number == 7 else []
-            expected = (["A42 surrounding assistant dialogue", question, answer,
+            expected = (["The surrounding assistant dialogue", question, answer,
                          *controls, "An authored quotation"] if number == 7 else [question, answer])
             turns = 1 + len(controls)
             assert f"{selector} {sid} chat/chatgpt turns={turns} {question}" in listing.splitlines(), listing
@@ -497,7 +497,7 @@ def main():
         check_inline_dialogue(9, LARGE_DISPLAY_ID, 1)
         check_inline_dialogue(11, LARGE_PAIR_ID, 1)
 
-        assert f"#10 {MEDIA_ID} chat/chatgpt turns=2 A42 authored media question" in listing, listing
+        assert f"#10 {MEDIA_ID} chat/chatgpt turns=2 The authored media question" in listing, listing
         shown_media = run("show", "#10")
         assert shown_media.count("[Audio attachment:") == 1 and "[Video attachment:" not in shown_media
         media = json.loads(run("show", "--json", "#10"))
@@ -630,7 +630,7 @@ def main():
         assert path.read_bytes() == snapshot
         assert not any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal"))
 
-    print("A42 inspection privacy passed")
+    print("Inspection privacy passed")
 
 
 if __name__ == "__main__":

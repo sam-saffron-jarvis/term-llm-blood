@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A12 OpenCode Go happy proxy discovery with unrelated routes and scoped auth.
+"""OpenCode Go happy proxy discovery with unrelated routes and scoped auth.
 
 Run with:
   python3 -B tests/opencode/test_opencode_proxy.py /absolute/path/to/term-llm
@@ -15,9 +15,9 @@ from opencode_fixture import OC, answer
 DISCOVERY_PATH = "/_proxy/client/v2/providers"
 ROUTE_PREFIX = "/fixture/oc/"
 CHAT_PATH = ROUTE_PREFIX + "chat/completions"
-DIRECT_KEY = "a12-synthetic-direct-key-must-not-be-forwarded"
+DIRECT_KEY = "synthetic-direct-key-must-not-be-forwarded"
 CUSTOM_HEADER = "x-fixture-direct"
-CUSTOM_VALUE = "a12-synthetic-direct-header-must-not-be-forwarded"
+CUSTOM_VALUE = "synthetic-direct-header-must-not-be-forwarded"
 PROMPT = "hello through the isolated opencode-go proxy"
 REPLY = "synthetic proxy reply"
 

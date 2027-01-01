@@ -14,13 +14,13 @@ import threading
 FLAG = "--inline-max-bytes"
 QUESTION = "How is this input represented?"
 ANSWER = b"override fixture answer"
-MARKER = b"a38-override-synthetic-stdin:"
+MARKER = b"override-synthetic-stdin:"
 NOTICE = '[User uploaded file: "stdin.txt"'
 COMPLETIONS = "/v1/chat/completions"
 
 
 def event_stream():
-    chunk = {"id": "a38-override", "object": "chat.completion.chunk", "model": "fixture"}
+    chunk = {"id": "override", "object": "chat.completion.chunk", "model": "fixture"}
     events = [
         dict(chunk, choices=[{"index": 0, "delta": {"role": "assistant", "content": ANSWER.decode()},
                               "finish_reason": None}]),
@@ -92,7 +92,7 @@ def check(binary, root):
                 "  fixture-local:\n"
                 "    type: openai_compatible\n"
                 "    model: fixture\n"
-                "    api_key: fixture-a38-override-key\n"
+                "    api_key: fixture-override-key\n"
                 f"    base_url: http://127.0.0.1:{server.server_port}/v1\n"
                 "ask:\n"
                 f"  stdin_inline_max_bytes: {inline_limit}\n"
@@ -182,6 +182,6 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("usage: python3 -B tests/ask/test_stdin_override.py /path/to/term-llm")
     executable = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="term-llm-a38-override-", dir="/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="term-llm-override-") as directory:
         check(executable, Path(directory))
     print("OK: ask inline override controls staging without bypassing the hard cap")

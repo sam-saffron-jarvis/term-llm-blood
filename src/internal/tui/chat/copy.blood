@@ -1,0 +1,119 @@
+namespace tui.chat
+
+priv const COPY_USAGE: str = "Usage: /copy [N] where N is 1 (latest), 2, 3, …"
+priv const COPY_LIMIT: u64 = 102400
+
+priv fn copy_ordinal(args: [str]) -> u64 {
+    if args.is_empty() { return 1 }
+    if args.len() != 1 || args[0].is_empty() { return 0 }
+    for c in args[0].chars() { if c < '0' || c > '9' { return 0 } }
+    let n = std.num.parse_u64(args[0]) ?? 0
+    if n > 9223372036854775807 { 0 } else { n }
+}
+
+priv fn copy_count(value: u64) -> str {
+    let chars = "$value"
+    let out = ""
+    for i in 0..chars.len() {
+        if i > 0 && (chars.len() - i) % 3 == 0 { out.push(",") }
+        out.push(chars[i..i + 1])
+    }
+    out.push(if value == 1 { " char" } else { " chars" })
+    out
+}
+
+priv fn copy_osc52(data: [u8]) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if data.len() > COPY_LIMIT || !std.sys.Stdio.is_tty(1) { return false }
+    let seq = "\x1b]52;c;"
+    std.enc.push_base64(mut seq, data, data.len(), .Standard)
+    seq.push("\x1b\\")
+    let wrap = if !(std.sys.Env.var("TMUX") ?? "").is_empty() {
+        "\x1bPtmux;${seq.replace("\x1b", "\x1b\x1b")}\x1b\\"
+    } else if !(std.sys.Env.var("STY") ?? "").is_empty() {
+        "\x1bP$seq\x1b\\"
+    } else { move seq }
+    ui.write(wrap).is_ok()
+}
+
+priv fn copy_program(program: str, args: Vec<str>, data: [u8]) -> bool needs { std.sys.Process } {
+    // No shell interpolation and no inherited terminal I/O. A stalled local
+    // clipboard utility cannot hold the editor or a provider turn indefinitely.
+    let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 500000000 }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true,
+    }) catch { _ => return false }
+    child.write_all(data) catch { _ => { std.sys.IoChild.abort(move child); return false } }
+    child.close_stdin()
+    let status = std.sys.IoChild.wait(move child) catch { _ => return false }
+    status is .Code { code: 0 }
+}
+
+priv fn copy_native(data: [u8]) -> bool needs { std.sys.Env, std.sys.Process } {
+    if std.os.target() is .MacOs { return copy_program("pbcopy", [], data) }
+    if !(std.os.target() is .Linux) { return false }
+    if !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() && copy_program("wl-copy", [], data) { return true }
+    if !(std.sys.Env.var("DISPLAY") ?? "").is_empty() { return copy_program("xclip", ["-selection", "clipboard"], data) }
+    false
+}
+
+pub fn copy_text(mut s: app.chat.State, text: str, target: str) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if text.is_empty() { s.notice = "Nothing to copy yet"; return }
+    let data = std.bytes.of_str(text)
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    let result = "Copy failed"
+    let term = std.text.ascii_lower_str((std.sys.Env.var("TERM") ?? "").trim())
+    let ssh = !term.is_empty() && term != "dumb" && (!(std.sys.Env.var("SSH_CONNECTION") ?? "").is_empty() ||
+        !(std.sys.Env.var("SSH_CLIENT") ?? "").is_empty() || !(std.sys.Env.var("SSH_TTY") ?? "").is_empty())
+    let status = "Copied $target · ${copy_count(count)}"
+    if ssh && copy_osc52(data) { result = "$status · OSC 52" }
+    else if copy_native(data) { result = status }
+    else if !ssh && copy_osc52(data) { result = "$status · OSC 52" }
+    else if data.len() > COPY_LIMIT { result = "Copy failed: content is too large for terminal clipboard transfer (maximum 100 KiB)" }
+    else { result = "Copy failed: no clipboard available" }
+    s.notice = move result
+}
+
+pub fn copy_response(mut s: app.chat.State, args: [str]) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let n = copy_ordinal(args)
+    if n == 0 { s.notice = COPY_USAGE; return }
+    let explicit = !args.is_empty()
+    if !explicit && s.busy && !s.partial.trim().is_empty() {
+        let text = s.partial.clone()
+        copy_text(mut s, text, "latest response")
+        return
+    }
+    // Native chat projects persisted parts and coalesces each visible response
+    // into an assistant row. Failed attempts and purely local rows don't count.
+    let count: u64 = 0
+    let i = s.history.len()
+    while i > 0 {
+        i -= 1
+        let row = s.history[i]
+        if row.role != "assistant" || row.failed || row.text.trim().is_empty() { continue }
+        count += 1
+        if count == n {
+            let text = row.text.clone()
+            copy_text(mut s, text, if explicit { "response $n" } else { "latest response" })
+            return
+        }
+    }
+    s.notice = if !explicit { "Nothing to copy yet" }
+        else if count == 1 { "Only 1 assistant response is loaded" }
+        else { "Only $count assistant responses are loaded" }
+}
+
+pub fn copy_latest(mut s: app.chat.State) needs { std.sys.Stdio, std.sys.Env, std.sys.Process } { copy_response(mut s, []) }
+
+priv fn handle_copy(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult, str>
+needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    copy_response(mut s, call.args.view_of())
+    .Ok(.Handled)
+}
+
+test "chat copy ordinal accepts only positive decimal numbers" {
+    assert copy_ordinal([]) == 1 && copy_ordinal(["002"]) == 2
+    assert copy_ordinal(["+2"]) == 0 && copy_ordinal(["0"]) == 0 && copy_ordinal(["1", "2"]) == 0
+    assert copy_ordinal(["9223372036854775808"]) == 0
+    assert copy_count(1) == "1 char" && copy_count(1234567) == "1,234,567 chars"
+}

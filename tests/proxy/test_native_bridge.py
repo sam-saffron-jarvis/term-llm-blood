@@ -1,4 +1,4 @@
-"""A29 → native → A29 preserves the caller's scope and paired audit WAL."""
+"""Sharded → native → sharded preserves the caller's scope and paired audit WAL."""
 
 import json
 import sqlite3
@@ -50,7 +50,7 @@ def main(binary):
         assert [(x['id'], [(r['name'], r['local_prefix']) for r in x['routes']])
                 for x in discovery['providers']] == [('openai', [('local', '/local/')])]
         before = []
-        for count, mode in enumerate(('a29', 'native', 'a29-return'), 1):
+        for count, mode in enumerate(('sharded', 'native', 'sharded-return'), 1):
             if count > 1:
                 if mode == 'native':
                     del p.env["TERM_PROXY_SHARDS"]

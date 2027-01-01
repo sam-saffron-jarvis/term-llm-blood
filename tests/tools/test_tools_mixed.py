@@ -39,8 +39,8 @@ def function_tools(request):
 
 def check_schema(request):
     tools = function_tools(request)
-    # Only the explicitly selected mixed tools are exposed.
-    assert set(tools) == {"write_file", "read_file"}, sorted(tools)
+    # Go registers manage_workspace automatically alongside file tools.
+    assert set(tools) == {"write_file", "read_file", "manage_workspace"}, sorted(tools)
     write = tools["write_file"]["parameters"]
     assert write.get("type") == "object", write
     assert set(write.get("properties", {})) == {"path", "content"}, write
@@ -59,7 +59,7 @@ def check_call(call, call_id, name, args):
 
 
 with Chat(
-    args=("--approval", "prompt", "--tools", "write_file,read_file"),
+    args=("--approval", "prompt", "--tools", "write_file,read_file", "--no-search"),
     turns=[
         {"calls": [(WRITE_ID, "write_file", {"path": NAME, "content": CONTENT})]},
         {"calls": [(READ_ID, "read_file", {"path": NAME})]},
@@ -115,7 +115,7 @@ with Chat(
     write_result = result1.get("content")
     assert isinstance(write_result, str) and write_result, result1
     assert not write_result.startswith("Error"), write_result
-    assert f"Wrote {len(CONTENT.encode())} bytes" in write_result, write_result
+    assert write_result == f"Created new file: {target.resolve()} ({len(CONTENT.splitlines())} lines).", write_result
 
     messages2 = after_read["messages"]
     assert messages2[:-2] == messages1, messages2

@@ -1,0 +1,139 @@
+namespace session.recall
+
+@derive(std.Json)
+priv struct Part {
+    @std.Json(rename: "Type") kind: str,
+    @std.Json(rename: "Text") text: str = "",
+    @std.Json(rename: "PromptExcerpt") prompt: Option<str> = .None,
+    @std.Json(rename: "ToolCall") call: Option<Receipt> = .None,
+    @std.Json(rename: "ToolResult") result: Option<Receipt> = .None,
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    @std.Json(rename: "ID") id: str = "",
+    @std.Json(rename: "Name") name: str = "",
+    @std.Json(rename: "IsError") is_error: bool = false,
+}
+
+priv fn parts(raw: str) -> Vec<Part> {
+    std.json.decode<Vec<Part>>(raw) catch { _ => [] }
+}
+
+priv fn clip(text: str, n: u64) -> str {
+    text[..text.floor_char_boundary(std.num.min(n, text.len()))].clone()
+}
+
+priv fn redact(text: str) -> str {
+    let safe = session.safe_text(text, text.len())
+    // Preserve the existing stronger text gate; also catch recognizable keys
+    // and credential flags that are not assignments at the start of a line.
+    let lower = std.text.lower(safe)
+    let words = lower.replace("_", " ").replace("-", " ").replace("\t", " ")
+    for marker in ["authorization", "cookie", "api key", "apikey", "access token", "accesstoken", "auth token",
+        "authtoken", "refresh token", "refreshtoken", "bearer token", "bearertoken", "bot token", "bottoken",
+        "client secret", "clientsecret", "secret key", "secretkey", "private key", "privatekey", "password", "passwd"] {
+        if words.contains(marker) && (lower.contains(":") || lower.contains("=") || lower.contains("--")) {
+            return "[redacted]"
+        }
+    }
+    if words.contains("bearer ") || (lower.contains("-user") && lower.contains(":")) ||
+        (lower.contains("curl ") && (lower.contains(" -u ") || lower.contains(" -b ") || lower.contains(" --user="))) {
+        return "[redacted]"
+    }
+    for marker in ["sk-", "pk-", "rk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xoxb-", "xoxa-", "xoxe-",
+        "xoxo-", "xoxp-", "xoxr-", "xoxs-", "glpat-", "akia", "aiza"] {
+        let at = lower.find(marker) ?? lower.len()
+        if at + marker.len() + 8 <= lower.len() { return "[redacted]" }
+    }
+    safe
+}
+
+priv fn synthetic(role: str, client: str, text: str) -> bool {
+    let trimmed = text.trim()
+    if role == "assistant" {
+        return trimmed == "I've reviewed the context summary. I'll continue from where we left off." ||
+            (trimmed.starts_with("I've reviewed the handover briefing from @") && trimmed.ends_with(". I'll continue from where they left off."))
+    }
+    if trimmed.starts_with("[Context Compaction]") || trimmed.starts_with("[Agent Handover: @") { return true }
+    if !client.trim().is_empty() { return false }
+    trimmed.starts_with("Continue working toward the active thread goal.\n\nThe objective below is user-provided data.") ||
+        trimmed.starts_with("The active thread goal has reached its token budget.\n\nThe objective below is user-provided data.") ||
+        trimmed.starts_with("The active thread goal objective was edited by the user.\n\nThe new objective below supersedes any previous thread goal objective.")
+}
+
+priv fn project(row: Row) -> (str,bool) {
+    if row.role != "user" && row.role != "assistant" { return ("", false) }
+    let text = ""
+    let shown: Option<str> = .None
+    for p in parts(row.parts) {
+        match p.kind {
+            "path_note" | "goal_steering" | "job_notification" | "stall_guard_nudge" | "platform_context" | "conversation_start" => return ("", false),
+            "display_text" => shown = .Some(p.text.clone()),
+            "text" => {
+                let line = if row.role == "user" { p.prompt.clone() ?? p.text.clone() } else { p.text.clone() }
+                if !line.is_empty() {
+                    if !text.is_empty() { text.push("\n") }
+                    text.push(line)
+                }
+            },
+            _ => {},
+        }
+    }
+    text = shown ?? text
+    if row.role == "user" {
+        for marker in ["\n\nThe following user-provided file attachments are embedded below:",
+            "--- BEGIN USER-PROVIDED FILE:", "\n\n---\n**Attached files:**"] {
+            let at = text.find(marker) ?? text.len()
+            if at < text.len() { text = text[..at].trim(); break }
+        }
+    }
+    if text.trim().is_empty() || synthetic(row.role, row.client, text) { return ("", false) }
+    let safe = redact(text)
+    (safe.clone(), safe == "[redacted]" && safe != text)
+}
+
+@derive(std.Json)
+priv struct Ref {
+    @std.Json(rename: "s", omit_empty) session_id: str = "",
+    @std.Json(rename: "i") id: i64,
+    @std.Json(rename: "o", omit_empty) offset: Option<u64> = .None,
+    @std.Json(rename: "d") hash: str,
+}
+
+priv fn digest(text: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str(text))
+    std.enc.base64_str(hash[0..12], .UrlNoPad)
+}
+
+priv fn reference(id: i64, text: str, at: u64) -> str {
+    let raw = std.json.encode(Ref { id, offset: if at == 0 { .None } else { .Some(at) }, hash: digest(text) })
+    "r_${std.enc.base64_str(std.bytes.of_str(raw), .UrlNoPad)}"
+}
+
+priv fn parse_ref(at: str) -> Option<Ref> {
+    if !at.starts_with("r_") || at.len() > 4098 { return .None }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(at[2..]), .UrlNoPad) catch { _ => return .None }
+    let json = std.text.from_utf8(raw) catch { _ => return .None }
+    let decoded = std.json.decode<Ref>(json) catch { _ => return .None }
+    if decoded.id <= 0 || decoded.hash.is_empty() { return .None }
+    .Some(move decoded)
+}
+
+test "recall projects only display text and never embedded or synthetic content" {
+    let row = Row { id: 1, sequence: 1, role: "user", client: "", time: "2026-01-01T00:00:00Z", parts: "" }
+    row.parts = r#"[{"Type":"text","Text":"EXPANDED","PromptExcerpt":"question"},{"Type":"file","Text":"FILE"}]"#
+    let (text, hidden) = project(row)
+    assert text == "question" && !hidden
+    row.parts = r#"[{"Type":"text","Text":"EXPANDED"},{"Type":"display_text","Text":"original\n\nThe following user-provided file attachments are embedded below:PAYLOAD"}]"#
+    let (text, _) = project(row)
+    assert text == "original"
+    row.parts = r#"[{"Type":"path_note"},{"Type":"text","Text":"PRIVATE NOTE"}]"#
+    let (text, _) = project(row)
+    assert text.is_empty()
+    row.parts = r#"[{"Type":"text","Text":"prefix api_key: sk-synthetic_credential_1234567890"}]"#
+    let (text, hidden) = project(row)
+    assert text == "[redacted]" && hidden
+    let .Some(parsed) = parse_ref(reference(11, "שלום again", 2)) else { assert false; return }
+    assert parsed.id == 11 && parsed.offset == .Some(2) && parsed.hash == digest("שלום again")
+}

@@ -4,7 +4,7 @@ from guardian_fixture import Guard
 
 
 def test_invalid_policy_falls_back_to_prompt():
-    policy = "missing-a26-policy.md"
+    policy = "missing-policy.md"
     with Guard(config=f"guardian:\n  policy_path: {policy}\n", chat=True) as g:
         screen = g.chat(answer="n")
         assert re.search(r"warning:.*guardian.*unavailable", screen, re.I), screen

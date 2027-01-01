@@ -14,8 +14,8 @@ from pathlib import Path
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/fixture/custom-zen/'
 CHAT = MOUNT + 'chat/completions'
-TOKEN = 'synthetic-a34-zen-proxy-token'
-DIRECT_KEY = 'synthetic-a34-zen-direct-key'
+TOKEN = 'synthetic-zen-proxy-token'
+DIRECT_KEY = 'synthetic-zen-direct-key'
 PROMPT = 'Synthetic Zen streaming prompt.'
 PARTS = ('Delegated Zen ', 'streamed reply.')
 CASES = (('bigpickle', 'big-pickle'), ('deepseek-v4-flash', 'deepseek-v4-flash'))
@@ -84,7 +84,7 @@ def check(source):
             requests.append((self.command, self.path, self.headers, b''))
             self.reply(403, 'application/json', b'{}')
 
-    with tempfile.TemporaryDirectory(prefix='a34-zenchat-') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='zenchat-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(tmp)
         binary = root / 'term-llm'
@@ -126,7 +126,7 @@ proxy:
                     cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
                 )
                 assert result.returncode == 0, f'{selector}: ask exited {result.returncode}'
-                assert result.stdout == (''.join(PARTS) + '\n').encode(), f'{selector}: wrong reply'
+                assert result.stdout == (''.join(PARTS) + '\n\n').encode(), f'{selector}: wrong reply'
                 assert [(m, p) for m, p, _, _ in requests] == [('GET', DISCOVERY), ('POST', CHAT)], (
                     f'{selector}: unexpected request sequence'
                 )

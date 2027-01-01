@@ -47,7 +47,7 @@ def check(source, label, profile, local_allow, remote_allow):
 
         do_GET = do_POST = do_CONNECT = handle_request
 
-    with tempfile.TemporaryDirectory(prefix='a35-routefail-') as temp, \
+    with tempfile.TemporaryDirectory(prefix='routefail-') as temp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(temp)
         binary = shutil.copy2(source, root / 'term-llm')

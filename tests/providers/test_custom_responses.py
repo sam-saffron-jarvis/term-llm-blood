@@ -22,10 +22,10 @@ from pathlib import Path
 PROVIDER = "localresponses"
 MODEL = "fixture-responses"
 ROUTE = f"{PROVIDER}:{MODEL}"
-FAKE_KEY = "fake-a11-responses-key-3f7c9a"
+FAKE_KEY = "fake-responses-key-3f7c9a"
 FAKE_KEY_BYTES = FAKE_KEY.encode("utf-8")
-PROMPT = "Reply with the synthetic a11 responses fixture."
-ANSWER_PARTS = ("a11 ", "responses ", "fixture ok")
+PROMPT = "Reply with the synthetic responses fixture."
+ANSWER_PARTS = ("custom ", "responses ", "fixture ok")
 ANSWER = "".join(ANSWER_PARTS)
 USAGE = {
     "input_tokens": 19,
@@ -41,7 +41,7 @@ REQUEST_TIMEOUT = 15
 def text_delta(text: str) -> dict:
     return {
         "type": "response.output_text.delta",
-        "item_id": "msg_a11",
+        "item_id": "msg",
         "output_index": 0,
         "content_index": 0,
         "delta": text,
@@ -54,11 +54,11 @@ def completed_event() -> dict:
     return {
         "type": "response.completed",
         "response": {
-            "id": "resp_a11_fixture",
+            "id": "resp_fixture",
             "object": "response",
             "status": "completed",
             "output": [{
-                "id": "msg_a11",
+                "id": "msg",
                 "type": "message",
                 "role": "assistant",
                 "status": "completed",
@@ -176,7 +176,7 @@ class ResponsesServer:
 
 
 def write_config(root: Path, port: int) -> Path:
-    config = root / "a11-responses.yaml"
+    config = root / "responses.yaml"
     config.write_text(
         f"""default_provider: {PROVIDER}
 providers:
@@ -269,7 +269,7 @@ def test_text_stream(binary: Path, root: Path, config: Path, env: dict, server):
     result = run_ask(binary, root, config, env, "--text", "--no-spinner")
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     assert result.stderr == b"", result.stderr
-    assert result.stdout == (ANSWER + "\n").encode("utf-8"), result.stdout
+    assert result.stdout == (ANSWER + "\n\n").encode("utf-8"), result.stdout
     assert result.stdout.count(ANSWER.encode("utf-8")) == 1, result.stdout
     assert b"response.completed" not in result.stdout, result.stdout
     assert_no_key_leak(result)
@@ -338,7 +338,7 @@ def main():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     binary = Path(sys.argv[1]).resolve(strict=True)
 
-    with tempfile.TemporaryDirectory(prefix="blood-a11-responses-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-responses-") as tmp:
         root = Path(tmp)
         server = ResponsesServer()
         try:

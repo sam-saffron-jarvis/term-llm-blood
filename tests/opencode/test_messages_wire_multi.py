@@ -30,11 +30,11 @@ def check(binary):
             ])
         f.turns.append(msg(final))
         result = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:qwen4-max-low", prompt,
         )
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         assert [post["path"] for post in f.posts] == ["/fixture/oc/messages/v1/messages"] * 3, f.requests
 
         session = f.posts[0]["headers"].get("x-opencode-session", "")

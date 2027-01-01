@@ -90,7 +90,7 @@ class LocalConfigTest(unittest.TestCase):
         return server
 
     def test_local_route_and_model_precedence(self):
-        temp = tempfile.TemporaryDirectory(prefix="blood-a47-local-config-")
+        temp = tempfile.TemporaryDirectory(prefix="blood-local-config-")
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         env = {"TERM_LLM_SKIP_UPDATE_CHECK": "1", "LC_ALL": "C.UTF-8"}

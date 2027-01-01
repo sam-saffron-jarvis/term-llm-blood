@@ -1,0 +1,87 @@
+namespace tools
+
+// An agent's shell.allow patterns and shell.scripts commands. A match runs a
+// shell call without asking; everything else still needs approval.
+pub struct ShellAllow {
+    pub patterns: Vec<str> = [],
+    pub scripts: Vec<str> = [],
+}
+
+// The command of shell arguments that may be pre-approved. A model-chosen
+// environment needs approval of the exact call, as in Go.
+priv fn plain_command(arguments: str) -> Option<str> fails { std.json.Bad } {
+    let args = std.json.Cursor.new(arguments)
+    if args.kind()? != .Object { return .None }
+    if args.opt_field("env")? is .Some(env) {
+        if env.kind()? != .Null {
+            if env.kind()? != .Object { return .None }
+            let cursor = env.clone()
+            if cursor.next_field()?.is_some() { return .None }
+        }
+    }
+    let .Some(command) = args.opt_field("command")? else { return .None }
+    if command.kind()? != .Str { return .None }
+    .Some(command.as_str()?)
+}
+
+// `auto` is the requested approval mode. There Go suspends patterns that can run
+// arbitrary code, and all patterns under guardian.classify_all_shell, so the
+// Guardian reviews those commands.
+pub fn shell_preapproved(allow: ShellAllow, arguments: str, auto: bool, classify_all: bool) -> bool {
+    let parsed = plain_command(arguments) catch { _ => .None }
+    let .Some(command) = parsed else { return false }
+    let exact = shellcmd.trim_shell_space(command)
+    if exact.is_empty() { return false }
+    for script in allow.scripts { if shellcmd.trim_shell_space(script) == exact { return true } }
+    if auto && classify_all { return false }
+    let patterns: Vec<str> = []
+    for pattern in allow.patterns {
+        if !auto || !shellcmd.arbitrary_execution(pattern) { patterns.push(pattern.clone()) }
+    }
+    shellcmd.allowed(patterns.view_of(), command)
+}
+
+// Reads guardian.classify_all_shell from the projected configuration. Any
+// setting other than an explicit off counts as on.
+pub fn classify_all_shell(settings_json: str) -> bool {
+    classify_setting(settings_json) catch { _ => true }
+}
+
+priv fn classify_setting(settings_json: str) -> bool fails { std.json.Bad } {
+    let .Some(guardian) = std.json.Cursor.new(settings_json).opt_field("guardian")? else { return false }
+    if guardian.kind()? == .Null { return false }
+    let .Some(value) = guardian.opt_field("classify_all_shell")? else { return false }
+    match value.kind()? {
+        .Null => false,
+        .Bool => value.as_bool()?,
+        .Str => value.as_str()? != "false",
+        _ => true,
+    }
+}
+
+test "agent allow lists preapprove only exact scripts and matching commands" {
+    let allow = ShellAllow { patterns: ["git status", "ls *", "python *"], scripts: ["make check > log"] }
+    for command in ["git status", "ls -la", "make check > log", "python run.py", "ls && git status"] {
+        assert shell_preapproved(allow, "{\"command\":${std.json.encode(command)}}", false, false)
+    }
+    for command in ["git push", "ls; rm x", "make check", "git status > f"] {
+        assert !shell_preapproved(allow, "{\"command\":${std.json.encode(command)}}", false, false)
+    }
+    assert shell_preapproved(allow, r#"{"command":"ls","env":{}}"#, false, false)
+    for arguments in [r#"{"command":"ls","env":{"PATH":"/tmp"}}"#, r#"{"command":"make check > log","env":{"A":"1"}}"#,
+        r#"{"command":1}"#, r#"[]"#, "{", r#"{"command":"ls","env":[]}"#] {
+        assert !shell_preapproved(allow, arguments, false, false)
+    }
+}
+
+test "auto mode keeps broad and classified commands for review" {
+    let allow = ShellAllow { patterns: ["ls *", "python *"], scripts: ["pwd"] }
+    assert shell_preapproved(allow, r#"{"command":"ls"}"#, true, false)
+    assert !shell_preapproved(allow, r#"{"command":"python x.py"}"#, true, false)
+    assert !shell_preapproved(allow, r#"{"command":"ls"}"#, true, true)
+    assert shell_preapproved(allow, r#"{"command":"pwd"}"#, true, true)
+    assert shell_preapproved(allow, r#"{"command":"ls"}"#, false, true)
+    assert !classify_all_shell("{}") && !classify_all_shell(r#"{"guardian":null}"#)
+    assert !classify_all_shell(r#"{"guardian":{"classify_all_shell":false}}"#)
+    assert classify_all_shell(r#"{"guardian":{"classify_all_shell":true}}"#) && classify_all_shell("{")
+}

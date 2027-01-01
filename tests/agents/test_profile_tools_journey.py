@@ -18,9 +18,9 @@ ANSWER = 'The updated exhibit catalogue is ready.'
 FOLLOWUP = 'Which catalogue did you update?'
 FOLLOWUP_ANSWER = 'I updated the workspace exhibit catalogue.'
 FILE = 'exhibit.txt'
-OLD, NEW, OTHER = 'T52 original exhibit', 'T52 revised exhibit', 'T52 read-only appendix'
-OUTPUT, OUTPUT_TEXT = 'catalogue.txt', 'T52 revised catalogue\n'
-SHELL_FILE, SHELL_TEXT = 'shell-receipt.txt', 'T52 approved shell'
+OLD, NEW, OTHER = 'Original exhibit', 'Revised exhibit', 'Read-only appendix'
+OUTPUT, OUTPUT_TEXT = 'catalogue.txt', 'Revised catalogue\n'
+SHELL_FILE, SHELL_TEXT = 'shell-receipt.txt', 'Approved shell'
 STEPS = (
     ('memory_recall', RECALL_ARGS, 'recent beacon'),
     ('memory_inspect', INSPECT_ARGS, INSPECT_ARGS['path']),
@@ -29,7 +29,7 @@ STEPS = (
     ('grep', {'pattern': 'original exhibit', 'path': FILE, 'context_lines': 0}, None),
     ('edit_file', {'path': FILE, 'old_text': OLD, 'new_text': NEW}, NEW),
     ('write_file', {'path': OUTPUT, 'content': OUTPUT_TEXT}, OUTPUT),
-    ('shell', {'command': "printf 'T52 approved shell' > shell-receipt.txt; printf 'T52 approved shell'"},
+    ('shell', {'command': "printf 'Approved shell' > shell-receipt.txt; printf 'Approved shell'"},
      'shell-receipt.txt'),
 )
 
@@ -124,7 +124,7 @@ def journey(binary, root):
             assert SYSTEM in system and PLATFORM in system, system
             assert 'Session tools enabled:' in system and 'Inactive profile features:' in system, system
             wire = json.dumps(initial)
-            for private in ('MEMORY_AGENT', 'scripts/memory_', 'T52_AMBIENT', str(bundle)):
+            for private in ('MEMORY_AGENT', 'scripts/memory_', 'AMBIENT_SECRET', str(bundle)):
                 assert private not in wire, private
 
             results = {}
@@ -148,8 +148,8 @@ def journey(binary, root):
             assert FILE in results['glob'], results
             grep = results['grep']
             assert FILE in grep and grep.count(OLD) == 1 and OTHER not in grep, grep
-            assert results['edit_file'].startswith('Edited file: replaced '), results
-            assert results['write_file'] == f'Wrote {len(OUTPUT_TEXT.encode())} bytes.', results
+            assert results['edit_file'].startswith(f'Edited {(fixture.cwd / FILE).resolve()}: replaced '), results
+            assert results['write_file'] == f'Created new file: {(fixture.cwd / OUTPUT).resolve()} (1 lines).', results
             assert results['shell'] == f'stdout:\n{SHELL_TEXT}\n\nexit_code: 0', results
             verify_note(NEW)
             assert (fixture.cwd / OUTPUT).read_text(encoding='utf-8') == OUTPUT_TEXT
@@ -191,6 +191,6 @@ if __name__ == '__main__':
     if not args.binary.is_absolute():
         cli.error('binary must be an absolute path')
     for check in (journey, legacy):
-        with TemporaryDirectory(prefix='t52-journey-', dir='/tmp') as temporary:
+        with TemporaryDirectory(prefix='journey-') as temporary:
             check(args.binary, Path(temporary))
     print('OK: approved memory and workspace tools continued through real chat; legacy profile granted none')

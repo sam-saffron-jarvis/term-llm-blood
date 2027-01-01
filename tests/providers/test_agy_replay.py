@@ -8,8 +8,8 @@ import sys
 import tempfile
 
 
-SYSTEM = 'A35 fixture directive: reply in a complete sentence.'
-USER = 'A35 fixture question: which color comes next?'
+SYSTEM = 'Fixture directive: reply in a complete sentence.'
+USER = 'Fixture question: which color comes next?'
 MODEL = 'gemini-4-neon-high'
 
 PEER = r'''
@@ -23,7 +23,7 @@ if sys.argv[1:] == ['--version']:
 assert sys.argv[1] == 'acp'
 root = Path(__file__).resolve().parent
 profile = Path(sys.argv[sys.argv.index('--gemini-dir') + 1])
-sid = 'a35-fixture-session'
+sid = 'fixture-session'
 
 
 def send(**message):
@@ -81,7 +81,7 @@ for line in sys.stdin:
 
 
 def check(source):
-    with tempfile.TemporaryDirectory(prefix='blood-a35-replay-') as name:
+    with tempfile.TemporaryDirectory(prefix='blood-replay-') as name:
         root = Path(name).resolve()
         env = dict(TERM='dumb', NO_COLOR='1', LC_ALL='C.UTF-8',
                    TERM_LLM_SKIP_UPDATE_CHECK='1')

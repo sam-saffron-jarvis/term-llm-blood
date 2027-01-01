@@ -31,12 +31,12 @@ PASTE_START = b"\x1b[200~"
 PASTE_END = b"\x1b[201~"
 
 RAW_EVENT_MARKERS = (
-    "N08_OSC_TITLE",
-    "N08_DCS_IGNORE",
-    "N08_APC_IGNORE",
-    b"\x1b]0;N08_OSC_TITLE",
+    "OSC_TITLE",
+    "DCS_IGNORE",
+    "APC_IGNORE",
+    b"\x1b]0;OSC_TITLE",
     b"\x1bPN08_DCS_IGNORE",
-    b"\x1b_N08_APC_IGNORE",
+    b"\x1b_APC_IGNORE",
 )
 
 
@@ -52,10 +52,10 @@ def control_sequence_fixture(canary: Path) -> tuple[str, str]:
         "paste-start "
         "\x1b[31mRED_MARK\x1b[0m "
         "\u009b2JCSI_C1 "
-        "\x1b]0;N08_OSC_TITLE\x07"
+        "\x1b]0;OSC_TITLE\x07"
         "after-osc "
         "\x1bPN08_DCS_IGNORE\x1b\\"
-        "\x1b_N08_APC_IGNORE\x1b\\"
+        "\x1b_APC_IGNORE\x1b\\"
         "\x03ETX_MARK\x7fDEL_MARK "
         "\u202eBIDI_IGNORE\u200e\u2066\ufeff"
         "unicode-\u96ea "
@@ -158,11 +158,11 @@ def assert_exact_prompt(request: dict, expected: str, label: str) -> None:
 def test_multiline_key_requests() -> None:
     alt_prompt = "alt-first\nalt-second"
     csi_prompt = "csi-first\ncsi-second"
-    turns = [["N08_ALT_REPLY"], ["N08_CSI_REPLY"], ["N08_PASTE_REPLY"]]
-    with Chat(turns=turns, cols=80, rows=24) as s:
+    turns = [["ALT_REPLY"], ["CSI_REPLY"], ["PASTE_REPLY"]]
+    with Chat(args=("--no-search",), turns=turns, cols=80, rows=24) as s:
         assert_alive(s)
         assert len(s.requests) == 0, s.requests
-        canary = s.root / "n08_unauthorized_command"
+        canary = s.root / "unauthorized_command"
         raw_paste, paste_prompt = control_sequence_fixture(canary)
 
         # Alt+Enter: legacy xterm sends ESC CR.  ESC and CR stay contiguous so
@@ -172,7 +172,7 @@ def test_multiline_key_requests() -> None:
         assert_no_send(s, 0, "Alt+Enter")
         s.send(ENTER)
         wait_requests(s, 1)
-        s.expect("N08_ALT_REPLY")
+        s.expect("ALT_REPLY")
         assert_exact_prompt(s.requests[0], alt_prompt, "Alt+Enter")
 
         # A supported CSI modified Enter (Shift+Enter, Kitty 13;2u) inserts a
@@ -182,7 +182,7 @@ def test_multiline_key_requests() -> None:
         assert_no_send(s, 1, "CSI modified Enter")
         s.send(ENTER)
         wait_requests(s, 2)
-        s.expect("N08_CSI_REPLY")
+        s.expect("CSI_REPLY")
         assert_exact_prompt(s.requests[1], csi_prompt, "CSI modified Enter")
         # The earlier request stays separate and unchanged.
         assert_exact_prompt(s.requests[0], alt_prompt, "Alt+Enter unchanged")
@@ -200,7 +200,7 @@ def test_multiline_key_requests() -> None:
             )
         s.send(ENTER)
         wait_requests(s, 3)
-        s.expect("N08_PASTE_REPLY")
+        s.expect("PASTE_REPLY")
         assert_alive(s)
         assert not canary.exists(), "pasted shell text created the canary on submit"
         assert_exact_prompt(s.requests[2], paste_prompt, "bracketed multiline paste")

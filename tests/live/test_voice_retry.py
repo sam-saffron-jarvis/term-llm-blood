@@ -9,7 +9,7 @@ from voice_fixture import SDP, Voice
 
 SESSIONS = '/v1/live/sessions'
 # Include this synthetic marker in both upstream failure bodies in the fixture.
-UPSTREAM_MARKER = 'a24-private-upstream-body'
+UPSTREAM_MARKER = 'private-upstream-body'
 
 
 def main(binary):

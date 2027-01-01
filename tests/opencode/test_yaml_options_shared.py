@@ -23,8 +23,8 @@ from test_scoped_shared import Handler, tool_events, wire
 
 
 PROVIDER = 'opencode-go'
-MODEL = 'continuity-b8j-worker'
-OTHER = 'continuity-b8j-alternate'
+MODEL = 'continuity-worker'
+OTHER = 'continuity-alternate'
 PIN = f'{PROVIDER}:{MODEL}'
 TAG = 'lab-8j.repeated'
 MOUNT = '/fixture/continuity'
@@ -183,7 +183,7 @@ def chat_journey(fx):
         tty.expect_idle(timeout=5)
         for index, (prompt, reply, original, replacement, decision) in enumerate(plan):
             fx.catalog(RESPONSES)
-            tool_id = f'call_b8j_edit_{index}'
+            tool_id = f'call_edit_{index}'
             tool_args = dict(path=target.name, old_text=original.strip(), new_text=replacement.strip())
             fx.pending.extend(((RESPONSES, tool_events('edit_file', tool_args, tool_id)), (RESPONSES, resp(reply))))
             tty.send((prompt + '\r').encode())
@@ -211,9 +211,9 @@ def chat_journey(fx):
             assert receipt['type'] == 'function_call_output'
             output = receipt['output']
             if decision == b'y':
-                assert output.startswith('Edited file:') and target.read_text(encoding='utf-8') == replacement
+                assert output.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == replacement
             else:
-                assert 'denied by user' in output.lower() and target.read_text(encoding='utf-8') == original
+                assert 'access denied' in output.lower() and target.read_text(encoding='utf-8') == original
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)
@@ -268,7 +268,7 @@ def web_journey(fx):
             assert not body.get('tools') and 'tool_choice' not in body
             history.append(('assistant', reply))
 
-        fx.pending.append((CHAT, call('read_file', {'path': fx.read_path.name}, 'call_b8j_web_read')))
+        fx.pending.append((CHAT, call('read_file', {'path': fx.read_path.name}, 'call_web_read')))
         data, key = request_body('', 'Do not open the fixture file.', previous=previous)
         with http(server, fx, 'POST', '/v1/responses', body=data, sid=sid, request_id=key) as response:
             refused = finish(events(response), 'response.failed')

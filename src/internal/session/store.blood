@@ -34,6 +34,7 @@ pub struct Turn {
 pub struct Detail {
     session: Meta,
     turns: Vec<Turn>,
+    conversation_start: str = "",
 }
 
 /// The visible inspection view is deliberately not a replayable transcript.
@@ -68,6 +69,7 @@ pub struct AskSession {
     user: str = "",
     id: str = "",
     turns: Vec<Turn> = [],
+    conversation_start: str = "",
 }
 
 @derive(std.Json)
@@ -84,6 +86,8 @@ priv struct SavePacket {
     input_tokens: i64,
     output_tokens: i64,
     usage_measured: bool,
+    @std.Json(omit_empty)
+    conversation_start: str,
 }
 
 priv const STORE_UNAVAILABLE: str = "session storage unavailable"
@@ -173,7 +177,7 @@ priv fn store_ref(wire: str) -> Result<Ref,str> {
 
 pub fn save_packet(path: str, id: str, mode: str, provider: str, model: str, user: str, answer: str,
                     tools: [str], update_provider: bool = false, input_tokens: u64 = 0,
-                    output_tokens: u64 = 0, usage_measured: bool = false, agent: str = "") -> Result<SavePacket,str> {
+                    output_tokens: u64 = 0, usage_measured: bool = false, agent: str = "", conversation_start: str = "") -> Result<SavePacket,str> {
     if path.is_empty() || (!id.is_empty() && !store_id(id)) || (mode != "ask" && mode != "chat") ||
         input_tokens > 9223372036854775807 || output_tokens > 9223372036854775807 {
         return .Err(STORE_UNAVAILABLE)
@@ -193,6 +197,7 @@ pub fn save_packet(path: str, id: str, mode: str, provider: str, model: str, use
         update_provider: update_provider && !id.is_empty(),
         input_tokens: input_tokens.to_i64(), output_tokens: output_tokens.to_i64(),
         usage_measured: usage_measured || input_tokens > 0 || output_tokens > 0,
+        conversation_start: conversation_start.clone(),
     })
 }
 
@@ -200,9 +205,9 @@ pub fn save_packet(path: str, id: str, mode: str, provider: str, model: str, use
 /// config, receipts or provider payloads are accepted by this boundary.
 pub fn save(path: str, id: str, mode: str, provider: str, model: str, user: str, answer: str,
                     tools: [str], update_provider: bool = false, input_tokens: u64 = 0,
-                    output_tokens: u64 = 0, usage_measured: bool = false, agent: str = "") -> Result<Ref,str> needs { Native } {
+                    output_tokens: u64 = 0, usage_measured: bool = false, agent: str = "", conversation_start: str = "") -> Result<Ref,str> needs { Native } {
     let packet = save_packet(path,id,mode,provider,model,user,answer,tools,update_provider,
-        input_tokens,output_tokens,usage_measured,agent)?
+        input_tokens,output_tokens,usage_measured,agent,conversation_start)?
     publish_packet(path,packet)
 }
 
@@ -219,18 +224,19 @@ pub fn publish_packet(path: str, packet: SavePacket, expected: i64 = -1, nonce: 
 
 // Reserve the canonical row, not a fabricated user/assistant pair. Only a
 // successfully bound companion makes this zero-turn row eligible for chat.
-pub fn continuity_reserve(path: str, provider: str, model: str, agent: str) -> Result<Ref,str> needs { Native } {
+pub fn continuity_reserve(path: str, provider: str, model: str, agent: str, child_lifecycle: bool = false) -> Result<Ref,str> needs { Native } {
     let p = std.json.encode(store_label(provider))
     let m = std.json.encode(store_label(model))
     let a = std.json.encode(agent)
-    let wire = native("continuity_reserve",path,"{\"provider\":$p,\"model\":$m,\"agent\":$a}")?
+    let extra = if child_lifecycle { ",\"child_lifecycle\":true" } else { "" }
+    let wire = native("continuity_reserve",path,"{\"provider\":$p,\"model\":$m,\"agent\":$a$extra}")?
     store_ref(wire)
 }
 
 /// Copy a completed prefix by full ID. The native writer resolves the anchor
 /// and copies stored rows atomically; no transcript data is sent in the packet.
 pub fn branch(path: str, source_id: str, through: i64, agent: str = "", operational: bool = false) -> Result<Ref,str> needs { Native } {
-    if path.is_empty() || !store_id(source_id) || through < (if operational { 0 } else { 1 }) { return .Err(STORE_UNAVAILABLE) }
+    if path.is_empty() || !store_id(source_id) || through < 0 { return .Err(STORE_UNAVAILABLE) }
     let key = std.json.encode(source_id)
     let wire = if operational {
         let a = std.json.encode(agent)

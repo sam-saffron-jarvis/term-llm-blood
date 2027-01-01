@@ -1,0 +1,95 @@
+namespace app.serve.childlifecycle
+
+// Bound by the private worker bootstrap after validating the inherited board
+// descriptor. Neither the provider request nor a board tool argument can
+// replace the descriptor, roster subset, or assigned author.
+pub struct BoardScope {
+    priv fd: i32,
+    priv member: u64,
+    priv names: Vec<str>,
+    priv js: Option<swarm.JSBinding> = .None,
+}
+
+pub fn bind_board(fd: i32, member: u64, names: [str]) -> Result<Option<BoardScope>,str> {
+    if names.len() == 0 { return .Ok(.None) }
+    if fd < 0 || member == 0 || member > 128 { return .Err("invalid child board scope") }
+    let selected: Vec<str> = []
+    for name in names {
+        if (name != "board_read" && name != "board_post") || selected.contains(name) { return .Err("invalid child board tools") }
+        selected.push(name.clone())
+    }
+    .Ok(.Some(BoardScope { fd, member, names: move selected }))
+}
+
+pub fn bind_swarm_tools(fd: i32, member: u64, names: [str]) -> Result<Option<BoardScope>,str> needs { swarm.Native } {
+    let custom = false
+    for name in names { if !board_tool(name) { custom = true; break } }
+    if !custom { return bind_board(fd, member, names) }
+    if fd < 0 || member == 0 || member > 128 { return .Err("invalid child swarm scope") }
+    let js = swarm.read_js_tools(fd)?
+    let selected: Vec<str> = []
+    for name in names {
+        if selected.contains(name) { return .Err("invalid child swarm tools") }
+        if !board_tool(name) {
+            let found = false
+            for def in js.definitions { if def.name == name { found = true; break } }
+            if !found { return .Err("invalid child swarm tools") }
+        }
+        selected.push(name.clone())
+    }
+    .Ok(.Some(BoardScope { fd, member, names: move selected, js: .Some(move js) }))
+}
+
+pub fn board_defs(board: Option<BoardScope>) -> str {
+    let .Some(scope) = board else { return "" }
+    let .Some(js) = scope.js else { return swarm.board_defs(scope.names.view_of()) }
+    let defs = "["
+    for name in scope.names {
+        if defs.len() > 1 { defs.push(",") }
+        if board_tool(name) {
+            let single = swarm.board_defs([name.clone()])
+            defs.push(single[1..single.len()-1])
+        } else {
+            for def in js.definitions {
+                if def.name == name {
+                    defs.push("{\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(def.description)},\"parameters\":${def.parameters}}}")
+                    break
+                }
+            }
+        }
+    }
+    defs.push("]")
+    defs
+}
+
+pub fn board_tool(name: str) -> bool { name == "board_read" || name == "board_post" }
+
+pub fn swarm_tool(board: Option<BoardScope>, name: str) -> bool {
+    // Preserve the existing denial for unadvertised board tools; custom
+    // names are routed only by an exact trusted binding.
+    if board_tool(name) { return true }
+    if board is .Some(scope) { return scope.names.contains(name) }
+    false
+}
+
+pub fn board_dispatch(watcher: std.sys.SignalWatcher, board: Option<BoardScope>, name: str, args: str,
+    mut cursor: u64, deadline: u64) -> Result<str,str> needs { swarm.Native, codemode.Native, std.sys.Clock, std.sys.Signals } {
+    let .Some(scope) = board else { return .Err("unadvertised swarm board tool") }
+    if board_tool(name) { return swarm.board_call_fd_until(watcher, scope.fd, scope.member, scope.names.view_of(), name, args, mut cursor, deadline) }
+    if scope.names.contains(name) && scope.js is .Some(js) {
+        for def in js.definitions {
+            if def.name == name { return swarm.call_js_tool(watcher, scope.fd, scope.member, js.source, def, args, deadline) }
+        }
+    }
+    .Err("unadvertised swarm tool")
+}
+
+test "board scope rejects a system author, nonexistent descriptor and undeclared tool names" {
+    assert bind_board(-1, 1, ["board_read"]).is_err()
+    assert bind_board(7, 0, ["board_post"]).is_err()
+    assert bind_board(7, 129, ["board_post"]).is_err()
+    assert bind_board(7, 1, ["shell"]).is_err()
+    assert bind_board(7, 1, ["board_read", "board_read"]).is_err()
+    let board = bind_board(7, 1, ["board_read"]).value()?
+    assert board_defs(board).contains("board_read") && !board_defs(board).contains("board_post")
+}

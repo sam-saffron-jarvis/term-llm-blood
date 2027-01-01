@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run with python3 -B tests/codemode/test_code_parallel.py ./term-llm."""
 
-import json
 
 from chat_driver import Chat
+from cell_fixture import cell_receipt
 
 
 with Chat(args=('--tools', 'spawn_script'), gap=0, turns=[
@@ -33,11 +33,11 @@ with Chat(args=('--tools', 'spawn_script'), gap=0, turns=[
     assert [m.get('role') for m in replies] == ['tool', 'tool'], replies
     assert [m.get('tool_call_id') for m in replies] == ['call_alpha', 'call_beta'], replies
 
-    first = json.loads(replies[0]['content'])
-    second = json.loads(replies[1]['content'])
+    first = cell_receipt(replies[0]['content'])
+    second = cell_receipt(replies[1]['content'])
     for receipt in (first, second):
         assert receipt['status'] == 'completed', receipt
-        assert receipt['error'] == '', receipt
+        assert not receipt.get("error"), receipt
         assert receipt['cell_id'], receipt
     assert first['cell_id'] != second['cell_id'], (first, second)
     # Each result stays paired with the call that requested it.

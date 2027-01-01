@@ -1,0 +1,142 @@
+namespace session
+
+// Go TestAgentRunContinuationResetsCollectionAndWakeGeneration and
+// TestAgentCollectGenerationCannotConsumeContinuation, on reopened handles.
+test "agent run store preserves results and isolates delivery generations" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("agent-store")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let path = temp.join("sessions-test.db")?
+        let run = AgentRun { agent_id: "child", parent_session_id: "parent", agent_name: "developer",
+            status: "completed", output: "durable result", started: true, notify_when_done: true }
+        assert put_agent_run(path, run).is_ok()
+        let loaded = list_agent_runs(path, "parent").value()?
+        assert loaded.len() == 1 && loaded[0].output == "durable result"
+        assert list_agent_runs(path, "other").value()?.is_empty()
+        assert !collect_agent_run(path, "other", "child", 1).value()?
+        assert notify_agent_run(path, "parent", "child", 1).value()?
+        assert collect_agent_run(path, "parent", "child", 1).value()?
+        assert !notify_agent_run(path, "parent", "child", 1).value()?
+        run.run_generation = 2
+        run.status = "queued"
+        run.output = ""
+        assert put_agent_run(path, run).is_ok()
+        assert !collect_agent_run(path, "parent", "child", 1).value()?
+        assert !notify_agent_run(path, "parent", "child", 1).value()?
+        let reloaded = list_agent_runs(path, "parent").value()?
+        assert reloaded[0].run_generation == 2 && reloaded[0].collected_at.is_empty() && reloaded[0].notified_at.is_empty()
+        run.status = "completed"
+        run.output = "generation two"
+        assert put_agent_run(path, run).is_ok()
+        run.status = "running"
+        run.output = ""
+        assert put_agent_run(path, run).is_ok()
+        run.run_generation = 1
+        run.status = "completed"
+        run.output = "late generation one"
+        assert put_agent_run(path, run).is_ok()
+        let latest = list_agent_runs(path, "parent").value()?
+        assert latest[0].status == "completed" && latest[0].output == "generation two"
+    }
+}
+
+// Go TestAgentOwnerTerminationRequiresProcessProof. Simulate a previously
+// running process by modifying only the isolated fixture DB's owner identity.
+test "agent run crash recovery requires proof of owner termination" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("agent-recovery")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let path = temp.join("sessions-test.db")?
+        for id in ["dead", "foreign", "live"] {
+            assert put_agent_run(path, AgentRun { agent_id: id.clone(), parent_session_id: "parent", agent_name: "developer",
+                status: "running", started: true }).is_ok()
+        }
+        let fixture = """
+import socket, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    host = socket.gethostname()
+    db.executemany('UPDATE session_agent_runs SET owner_instance_id=? WHERE child_session_id=?',
+                   [(host + ':1073741824:1', 'dead'), (host + '-remote:1073741824:1', 'foreign')])
+"""
+        let command = std.sys.command("python3")
+        std.sys.arg(mut command, "-c")
+        std.sys.arg(mut command, fixture)
+        std.sys.arg(mut command, path)
+        std.sys.timeout(mut command, 5000000000)
+        let status = std.sys.run_bytes(command, 1024)?
+        assert status.status == (std.sys.Exit.Code { code: 0 })
+        let runs = list_agent_runs(path, "parent").value()?
+        assert runs.len() == 3
+        for run in runs {
+            if run.agent_id == "dead" {
+                assert run.status == "interrupted" && run.stop_reason == "host_restarted" && run.started
+            } else {
+                assert run.status == "running" && run.stop_reason.is_empty()
+            }
+        }
+        assert !collect_agent_run(path, "parent", "live", 1).value()?
+        assert !notify_agent_run(path, "parent", "foreign", 1).value()?
+        assert collect_agent_run(path, "parent", "dead", 1).value()?
+        assert !notify_agent_run(path, "parent", "dead", 1).value()?
+    }
+}
+
+// Go TestAgentHandleReservationLifecycle: compact handles remain bound to
+// their original parent and child even after continuation and collection.
+test "agent run handle stays scoped and stable across generations" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("agent-handle")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let path = temp.join("sessions-test.db")?
+        let parent = continuity_reserve(path, "ollama", "fixture", "developer").value()?
+        let other = continuity_reserve(path, "ollama", "fixture", "developer").value()?
+        let run = AgentRun { agent_id: "child", parent_session_id: parent.id.clone(), agent_name: "developer", status: "queued" }
+        let handle = put_agent_run(path, run).value()?
+        assert handle.len() == 5 && handle.starts_with("a")
+        for i in 1..5 {
+            assert "0123456789abcdefghjkmnpqrstvwxyz".contains(handle[i..i+1])
+        }
+        run.status = "completed"
+        assert put_agent_run(path, run).value()? == handle
+        assert collect_agent_run(path, parent.id, "child", 1).value()?
+        run.run_generation = 2
+        run.status = "queued"
+        run.handle = "azzzz"
+        assert put_agent_run(path, run).value()? == handle
+        run.parent_session_id = other.id.clone()
+        run.run_generation = 3
+        assert put_agent_run(path, run).value()?.is_empty()
+        assert list_agent_runs(path, other.id).value()?.is_empty()
+        let rows = list_agent_runs(path, parent.id).value()?
+        assert rows.len() == 1 && rows[0].run_generation == 2 && rows[0].handle == handle
+    }
+}
+
+// Port the generation check in Go TestAgentWatchAcknowledgementSkipsSupersededGeneration.
+test "agent wake atomically claims exact durable watch and result generations once" {
+    provide { std.sys.Host, Native } {
+        let temp = std.r#test.TempDir.with_prefix("agent-wake")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let path = temp.join("sessions-test.db")?
+        let parent_ref = continuity_reserve(path, "ollama", "fixture", "developer")
+        assert parent_ref.is_ok()
+        let parent = parent_ref.value()?
+        let run = AgentRun { agent_id: "child", parent_session_id: parent.id.clone(), agent_name: "developer", status: "completed" }
+        assert !put_agent_run(path,run).value()?.is_empty()
+        let target = AgentWatchTarget { agent_id: "child", run_generation: 1 }
+        let watch = AgentWatch { watch_id: "watch", parent_session_id: parent.id.clone(), mode: "any", note: "metadata", targets: [target] }
+        assert put_agent_watch(path,watch).is_ok()
+        let listed = list_agent_watches(path,parent.id)
+        assert listed.is_ok()
+        let pending = listed.value()?
+        assert pending.len() == 1 && pending[0].targets[0].run_generation == 1 && pending[0].note == "metadata"
+        let wrong = run.clone()
+        wrong.run_generation = 2
+        assert claim_agent_wake(path,parent.id,[wrong],["watch"]).is_err()
+        assert list_agent_watches(path,parent.id).value()?.len() == 1
+        assert claim_agent_wake(path,parent.id,[run.clone()],["watch"]).is_ok()
+        assert claim_agent_wake(path,parent.id,[run.clone()],["watch"]).is_err()
+        assert list_agent_watches(path,parent.id).value()?.is_empty()
+        assert !list_agent_runs(path,parent.id).value()?[0].notified_at.is_empty()
+    }
+}

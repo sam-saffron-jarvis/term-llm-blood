@@ -55,7 +55,7 @@ def check(binary):
 
         do_GET = do_HEAD = do_POST = do_OPTIONS = do_CONNECT = respond
 
-    with tempfile.TemporaryDirectory(prefix="blood-a34-zenlist-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="blood-zenlist-") as temp, \
             HTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(temp)
         for name in ("bin", "home", "config", "data", "state", "cache", "tmp"):

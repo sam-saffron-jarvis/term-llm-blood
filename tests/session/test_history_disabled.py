@@ -24,7 +24,7 @@ TIMEOUT = 10
 PROMPT = "Summarize the private synthetic disabled-session check."
 REPLY = "Synthetic disabled-mode reply."
 SENTINEL = (
-    b"blood-n01-disabled-sentinel: private synthetic bytes that no disabled "
+    b"blood-disabled-sentinel: private synthetic bytes that no disabled "
     b"read or write may touch\n"
 )
 SIDECARS = ("-journal", "-wal", "-shm")
@@ -32,7 +32,7 @@ SIDECARS = ("-journal", "-wal", "-shm")
 
 class DisabledSessionTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="blood-n01-disabled-")
+        tmp = tempfile.TemporaryDirectory(prefix="blood-disabled-")
         self.root = Path(tmp.name)
         # addCleanup is LIFO: tmp.cleanup() runs first, then assert_removed.
         self.addCleanup(self.assert_removed, self.root)
@@ -140,7 +140,7 @@ class DisabledSessionTests(unittest.TestCase):
         before = len(server.requests)
         proc = self.cli(*args, env=env)
         self.assertEqual(proc.returncode, 0, (args, proc.stdout, proc.stderr))
-        self.assertEqual(proc.stdout, REPLY.encode("utf-8") + b"\n")
+        self.assertEqual(proc.stdout, REPLY.encode("utf-8") + b"\n\n")
         self.assertEqual(proc.stderr, b"")
         self.assertEqual(server.errors, [])
         self.assertEqual(len(server.requests), before + 1, args)

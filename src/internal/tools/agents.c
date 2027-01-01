@@ -23,7 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { SLOT_LIMIT = LT_AGENT_SLOT_LIMIT, OUTPUT_LIMIT = 8192, PROMPT_LIMIT = 32768, WAIT_LIMIT = 30 };
+enum { SLOT_LIMIT = TOOL_AGENT_SLOT_LIMIT, OUTPUT_LIMIT = 8192, PROMPT_LIMIT = 32768, WAIT_LIMIT = 30 };
 enum state { RUNNING, COMPLETED, FAILED, CANCELLED, INTERRUPTED, EMPTY };
 
 struct agent {
@@ -111,7 +111,7 @@ static void forget_preview(void) {
     preview_generation = 0;
 }
 
-void lt_agent_forget(void) {
+void tool_agent_forget(void) {
     pthread_mutex_lock(&lock);
     forget_preview();
     background_forget_preview();
@@ -360,7 +360,7 @@ static const char *label_arg(json_t *args) {
 }
 
 static char *directory(const char *path, const char **err) {
-    char *cwd = lt_path(*path ? path : ".", false, false, err);
+    char *cwd = tool_path(*path ? path : ".", false, false, err);
     struct stat st;
     if (cwd && (stat(cwd, &st) || !S_ISDIR(st.st_mode))) {
         free(cwd);
@@ -371,7 +371,7 @@ static char *directory(const char *path, const char **err) {
 }
 
 static int pin_scope(const char *path, bool readable, char **cwd, const char **err) {
-    if (readable) return lt_child_pin(path, cwd, err);
+    if (readable) return tool_child_pin(path, cwd, err);
     *cwd = directory(path, err);
     if (!*cwd) return -1;
     int fd = open(*cwd, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -385,7 +385,7 @@ static int pin_scope(const char *path, bool readable, char **cwd, const char **e
 
 static int verify_scope(const struct agent *a, const char **err) {
     if (a->workspace) {
-        if (lt_child_root_valid(a->anchor, a->cwd)) {
+        if (tool_child_root_valid(a->anchor, a->cwd)) {
             int fd = fcntl(a->anchor, F_DUPFD_CLOEXEC, 0);
             if (fd >= 0) return fd;
         }
@@ -396,7 +396,7 @@ static int verify_scope(const struct agent *a, const char **err) {
     int fd = pin_scope(a->cwd, a->readable, &cwd, err);
     if (fd < 0) return -1;
     struct stat old, current;
-    bool same = !strcmp(cwd, a->cwd) && (a->readable ? lt_child_same_directory(fd, a->anchor) :
+    bool same = !strcmp(cwd, a->cwd) && (a->readable ? tool_child_same_directory(fd, a->anchor) :
         fstat(fd, &current) == 0 && fstat(a->anchor, &old) == 0 &&
         current.st_dev == old.st_dev && current.st_ino == old.st_ino);
     free(cwd);
@@ -431,15 +431,44 @@ static size_t live_count(void) {
     return active;
 }
 
-bool lt_agents_idle(void) {
+bool tool_agents_idle(void) {
     pthread_mutex_lock(&lock);
     bool idle = live_count() == 0;
     pthread_mutex_unlock(&lock);
     return idle;
 }
 
+static json_t *allowed_agents; // set only while the host is opened
+static unsigned parallel_limit;
+
+bool tool_agents_limit(json_t *names, unsigned parallel) {
+    json_decref(allowed_agents);
+    allowed_agents = names && json_array_size(names) ? json_deep_copy(names) : NULL;
+    parallel_limit = parallel;
+    return !names || !json_array_size(names) || allowed_agents;
+}
+
+static bool agent_allowed(const char *name, const char **err) {
+    static char message[192];
+    size_t i;
+    json_t *entry;
+    if (!allowed_agents) return true;
+    json_array_foreach(allowed_agents, i, entry) {
+        const char *allowed = json_string_value(entry);
+        if (allowed && !strcmp(allowed, name)) return true;
+    }
+    snprintf(message, sizeof message, "agent '%.128s' is not in the allowed list", name);
+    *err = message;
+    return false;
+}
+
+bool tool_agent_permitted(json_t *args, const char **err) {
+    const char *name = json_string_value(json_object_get(args, "agent_name"));
+    return !allowed_agents || agent_allowed(name ? name : "", err);
+}
+
 static bool cap_available(unsigned cap, const char **err) {
-    if (!cap || live_count() < cap) return true;
+    if ((!cap || live_count() < cap) && (!parallel_limit || live_count() < parallel_limit)) return true;
     *err = "local agent parallel limit reached";
     return false;
 }
@@ -456,8 +485,8 @@ static bool launch(struct agent *a, const char *prompt, int timeout, int rootfd,
     bool readable = false;
     // The ordinary child validates its profile, transport and tools before
     // acknowledging startup. Until then the previous receipt is untouched.
-    pid_t pid = a->system ? lt_child(prompt, a->system, a->cwd, &fd, err) :
-                           lt_child_agent(prompt, a->name, a->cwd, rootfd, spawn_cap != 0, workspace, &fd, &progressfd, &readable, err);
+    pid_t pid = a->system ? tool_child(prompt, a->system, a->cwd, &fd, err) :
+                           tool_child_agent(prompt, a->name, a->cwd, rootfd, spawn_cap != 0, workspace, &fd, &progressfd, &readable, err);
     if (pid <= 0) return false;
     a->readable = readable;
     a->workspace = workspace;
@@ -590,20 +619,20 @@ static bool parse_spawn(json_t *args, bool job, bool child_read, unsigned spawn_
     s->workspace = spawn_cap && workspace && cwd;
     if (spawn_cap) {
         if (job || child_read || json_object_get(args, "model") || (cwd && (!s->workspace || !json_is_string(cwd))) ||
-            json_object_get(args, "notify_when_done") || (json_object_get(args, "timeout") && s->timeout > LT_CHAT_AGENT_DEADLINE)) {
+            json_object_get(args, "notify_when_done") || (json_object_get(args, "timeout") && s->timeout > TOOL_CHAT_AGENT_DEADLINE)) {
             *err = "unsupported delegated agent spawn arguments";
             return false;
         }
-        if (!json_object_get(args, "timeout") || !s->timeout) s->timeout = LT_CHAT_AGENT_DEADLINE;
-        default_wait = s->timeout < LT_CHAT_AGENT_WAIT_LIMIT ? s->timeout : LT_CHAT_AGENT_WAIT_LIMIT;
+        if (!json_object_get(args, "timeout") || !s->timeout) s->timeout = TOOL_CHAT_AGENT_DEADLINE;
+        default_wait = s->timeout < TOOL_CHAT_AGENT_WAIT_LIMIT ? s->timeout : TOOL_CHAT_AGENT_WAIT_LIMIT;
     }
     s->wait = job ? 0 : seconds(json_object_get(args, "wait"), default_wait, 0);
     if (!s->name || !*s->name || !s->prompt || !*s->prompt || !s->cwd || !s->model ||
-        !s->label || s->timeout < 0 || s->wait < 0 || (spawn_cap && s->wait > LT_CHAT_AGENT_WAIT_LIMIT)) {
+        !s->label || s->timeout < 0 || s->wait < 0 || (spawn_cap && s->wait > TOOL_CHAT_AGENT_WAIT_LIMIT)) {
         *err = "invalid agent spawn arguments";
         return false;
     }
-    if (*s->model && (!lt_provider || strcmp(s->model, lt_provider))) {
+    if (*s->model && (!tool_provider || strcmp(s->model, tool_provider))) {
         *err = "local agents only support the parent provider and model";
         return false;
     }
@@ -627,6 +656,7 @@ static json_t *spawn(json_t *args, bool job, bool child_read, unsigned spawn_cap
                      unsigned workspace, const char **err) {
     struct spawn_args s;
     if (!parse_spawn(args, job, child_read, spawn_cap, workspace, &s, err)) return NULL;
+    if (!tool_agent_permitted(args, err)) return NULL;
     struct agent *a = free_slot(err);
     if (!a) return NULL;
     *a = (struct agent){ .fd = -1, .progressfd = -1, .anchor = -1, .readable = s.readable };
@@ -634,7 +664,7 @@ static json_t *spawn(json_t *args, bool job, bool child_read, unsigned spawn_cap
     a->prompt = strdup(s.prompt);
     if (!a->name || !a->prompt) { *err = "cannot allocate local agent"; goto fail; }
     if (job) {
-        a->system = lt_profile(s.name, err);
+        a->system = tool_profile(s.name, err);
         if (!a->system) goto fail;
         a->cwd = directory(s.cwd, err);
         if (!a->cwd) goto fail;
@@ -647,9 +677,9 @@ static json_t *spawn(json_t *args, bool job, bool child_read, unsigned spawn_cap
                                   pin_scope(s.cwd, s.readable, &a->cwd, err);
         if (a->anchor < 0) goto fail;
         if ((s.readable || spawn_cap) && (preview_fd < 0 || !json_equal(args, preview_args) ||
-                           !lt_child_same_directory(a->anchor, preview_fd) ||
+                           !tool_child_same_directory(a->anchor, preview_fd) ||
                            (s.workspace && (!preview_cwd || strcmp(a->cwd, preview_cwd) ||
-                                             !lt_child_root_valid(preview_fd, preview_cwd))))) {
+                                             !tool_child_root_valid(preview_fd, preview_cwd))))) {
             *err = "child read scope changed since the approval preview";
             goto fail;
         }
@@ -687,9 +717,9 @@ struct resume_args {
 static bool parse_resume(json_t *args, unsigned spawn_cap, struct resume_args *s, const char **err) {
     s->next = text(json_object_get(args, "instructions"), true, PROMPT_LIMIT);
     s->label = label_arg(args);
-    s->wait = seconds(json_object_get(args, "wait"), spawn_cap ? LT_CHAT_AGENT_WAIT_LIMIT : 300, 0);
+    s->wait = seconds(json_object_get(args, "wait"), spawn_cap ? TOOL_CHAT_AGENT_WAIT_LIMIT : 300, 0);
     if (!s->next || !s->label || s->wait < 0 || json_is_true(json_object_get(args, "force")) ||
-        (spawn_cap && (json_object_get(args, "force") || s->wait > LT_CHAT_AGENT_WAIT_LIMIT))) {
+        (spawn_cap && (json_object_get(args, "force") || s->wait > TOOL_CHAT_AGENT_WAIT_LIMIT))) {
         *err = "invalid or unsupported continuation arguments";
         return false;
     }
@@ -703,7 +733,7 @@ static json_t *resume(json_t *args, struct agent *a, bool child_read, unsigned s
     if (!can_resume(a, child_read, err) || !parse_resume(args, spawn_cap, &s, err)) return NULL;
     if (a->workspace && (!preview_readers || (preview_readers & ~(workspace & a->workspace)) ||
                          a->generation != preview_generation || preview_fd < 0 || !preview_cwd ||
-                         strcmp(a->cwd, preview_cwd) || !lt_child_same_directory(a->anchor, preview_fd))) {
+                         strcmp(a->cwd, preview_cwd) || !tool_child_same_directory(a->anchor, preview_fd))) {
         *err = "local agent workspace changed since the approval preview";
         return NULL;
     }
@@ -718,7 +748,7 @@ static json_t *resume(json_t *args, struct agent *a, bool child_read, unsigned s
         free(saved);
         *err = "cannot allocate continuation prompt"; return NULL;
     }
-    bool launched = launch(a, prompt, spawn_cap ? LT_CHAT_AGENT_DEADLINE : 3600,
+    bool launched = launch(a, prompt, spawn_cap ? TOOL_CHAT_AGENT_DEADLINE : 3600,
                            a->readable ? fd : -1, spawn_cap, a->workspace ? preview_readers : 0, err);
     close(fd);
     free(prompt);
@@ -793,7 +823,7 @@ static json_t *list(json_t *args, const char **err) {
     return rows;
 }
 
-char *lt_agent_name(const char *name, json_t *args, unsigned spawn_cap, unsigned workspace, const char **err) {
+char *tool_agent_name(const char *name, json_t *args, unsigned spawn_cap, unsigned workspace, const char **err) {
     char *result = NULL;
     pthread_mutex_lock(&lock);
     if (!cap_available(spawn_cap, err)) goto done;
@@ -815,7 +845,7 @@ char *lt_agent_name(const char *name, json_t *args, unsigned spawn_cap, unsigned
 
 // Read the parent/retained ceiling for trusted profile resolution. The exact
 // effective set is checked again and pinned when creating the approval note.
-char *lt_agent_scope(const char *name, json_t *args, unsigned spawn_cap, unsigned workspace, const char **err) {
+char *tool_agent_scope(const char *name, json_t *args, unsigned spawn_cap, unsigned workspace, const char **err) {
     char *result = NULL;
     pthread_mutex_lock(&lock);
     if (!cap_available(spawn_cap, err)) goto done;
@@ -832,7 +862,7 @@ char *lt_agent_scope(const char *name, json_t *args, unsigned spawn_cap, unsigne
         if (!parse_spawn(args, false, false, spawn_cap, workspace, &s, err)) goto done;
         if (s.workspace) available = workspace;
     }
-    result = strdup(lt_workspace_csv(available));
+    result = strdup(tool_workspace_csv(available));
  done:
     pthread_mutex_unlock(&lock);
     return result;
@@ -847,14 +877,14 @@ static char *workspace_note(const char *cwd, unsigned readers, const char **err)
         // JSON escapes C0 and Unicode; reject DEL if present as a literal.
         if (!strchr(path, '\177') && asprintf(&note,
             "Read-only workspace %s. Tools: %s. The child uses the pinned parent model and may send workspace contents to the selected provider. No extra roots.",
-            path, lt_workspace_csv(readers)) < 0) note = NULL;
+            path, tool_workspace_csv(readers)) < 0) note = NULL;
         free(path);
     }
     if (!note) *err = "cannot display a safe child workspace approval";
     return note;
 }
 
-char *lt_agent_note(const char *name, json_t *args, bool child_read, unsigned spawn_cap,
+char *tool_agent_note(const char *name, json_t *args, bool child_read, unsigned spawn_cap,
                     unsigned workspace, unsigned readers, const char **err) {
     bool continued = !strcmp(name, "continue_agent"), readable = false;
     int fd = -1, generation = 0;
@@ -925,7 +955,7 @@ char *lt_agent_note(const char *name, json_t *args, bool child_read, unsigned sp
     return strdup(legacy_note);
 }
 
-char *lt_agents(const char *name, json_t *args, bool child_read, unsigned spawn_cap, unsigned workspace, const char **err) {
+char *tool_agents(const char *name, json_t *args, bool child_read, unsigned spawn_cap, unsigned workspace, const char **err) {
     if (!name || !json_is_object(args)) { *err = "invalid agent tool arguments"; return NULL; }
     *err = "cannot encode agent result";
     pthread_mutex_lock(&lock);
@@ -961,7 +991,8 @@ char *lt_agents(const char *name, json_t *args, bool child_read, unsigned spawn_
     return out;
 }
 
-void lt_agents_close(void) {
+void tool_agents_close(void) {
+    tool_agents_limit(NULL, 0);
     pthread_mutex_lock(&lock);
     forget_preview();
     background_forget_preview();
@@ -1089,7 +1120,7 @@ static bool background_launch(struct agent *a, const char *prompt, unsigned cap,
     a->state = RUNNING;
     struct timespec t = now();
     a->startup_deadline = add_ms(t, 5000);
-    a->deadline = add_ms(t, LT_CHAT_AGENT_DEADLINE * 1000);
+    a->deadline = add_ms(t, TOOL_CHAT_AGENT_DEADLINE * 1000);
     a->ready = a->cancel_requested = a->stopping = a->timed_out = a->truncated = a->refused = false;
     a->len = 0;
     a->read_ok = a->read_error = 0;
@@ -1111,7 +1142,7 @@ static char *background_note(const char *cwd, const char *model, unsigned reader
             "%s. Route: %s. Cwd: %s. Tools: %s.%s\nCompletion: %s.",
             steering ? "Queue one instruction for the running generation's next safe point" :
                        "Start a background worker with the exact pinned ChatGPT model and effort",
-            model, path, readers ? lt_workspace_csv(readers) : "none",
+            model, path, readers ? tool_workspace_csv(readers) : "none",
             readers ? " The worker may send approved workspace data to ChatGPT; no extra roots." : " No workspace access.",
             notice == BACKGROUND_EVENT_CONTINUE ? "notify and automatically continue the parent when idle" : "notify only") < 0) note = NULL;
     free(path);
@@ -1124,7 +1155,7 @@ static char *background_prepare(const char *op, json_t *args, struct agent *a, c
                         enum background_event_mode notice, const char **err) {
     if (!strcmp(op, "name")) return strdup(name);
     if (!strcmp(op, "model")) return strdup(model);
-    if (!strcmp(op, "scope")) return strdup(lt_workspace_csv(available));
+    if (!strcmp(op, "scope")) return strdup(tool_workspace_csv(available));
     bool steering = a && a->state == RUNNING;
     if (steering && (a->cancel_requested || background_steer_state(a->steer, NULL, NULL))) {
         *err = "background agent is not accepting steering";
@@ -1179,8 +1210,8 @@ static json_t *background_start(const char *name, const char *prompt, const char
     a->anchor = workspace ? workspace_pin(cwd, &a->cwd, err) : pin_scope("", false, &a->cwd, err);
     if (a->anchor < 0) goto fail;
     if (!a->name || !a->selector) { *err = "cannot allocate background agent"; goto fail; }
-    if (!background_preview.cwd || strcmp(a->cwd, background_preview.cwd) || !lt_child_same_directory(a->anchor, background_preview.fd) ||
-        (workspace && !lt_child_root_valid(background_preview.fd, background_preview.cwd))) {
+    if (!background_preview.cwd || strcmp(a->cwd, background_preview.cwd) || !tool_child_same_directory(a->anchor, background_preview.fd) ||
+        (workspace && !tool_child_root_valid(background_preview.fd, background_preview.cwd))) {
         *err = "background agent cwd changed since approval preview";
         goto fail;
     }
@@ -1215,7 +1246,7 @@ static json_t *background_continue(struct agent *a, const char *prompt, unsigned
     }
     int fd = verify_scope(a, err);
     if (fd < 0) return NULL;
-    bool same = background_preview.cwd && !strcmp(a->cwd, background_preview.cwd) && lt_child_same_directory(fd, background_preview.fd);
+    bool same = background_preview.cwd && !strcmp(a->cwd, background_preview.cwd) && tool_child_same_directory(fd, background_preview.fd);
     close(fd);
     if (!same) { *err = "background agent cwd changed since continuation approval"; return NULL; }
     // A stopped generation does not have a live conversation to resume. Safe
@@ -1239,10 +1270,10 @@ static json_t *background_continue(struct agent *a, const char *prompt, unsigned
 char *background_agent_tool(const char *op, const char *name, json_t *args, unsigned cap, unsigned workspace,
                     unsigned readers, const char **err) {
     *err = "invalid background agent arguments";
-    if (!op || !name || !json_is_object(args) || !cap || cap > SLOT_LIMIT || lt_child_mode() != 0 ||
+    if (!op || !name || !json_is_object(args) || !cap || cap > SLOT_LIMIT || tool_child_mode() != 0 ||
         !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO) ||
-        !lt_provider || strncmp(lt_provider, "chatgpt:", 8) || !lt_base || strncmp(lt_base, "chatgpt:/", 9) ||
-        !lt_proxy || !*lt_proxy || !lt_workspace_csv(workspace) || !lt_workspace_csv(readers)) return NULL;
+        !tool_provider || strncmp(tool_provider, "chatgpt:", 8) || !tool_base || strncmp(tool_base, "chatgpt:/", 9) ||
+        !tool_proxy || !*tool_proxy || !tool_workspace_csv(workspace) || !tool_workspace_csv(readers)) return NULL;
     bool spawn = !strcmp(name, "spawn_agent"), resume = !strcmp(name, "continue_agent");
     bool wait = !strcmp(name, "wait_agent"), cancel = !strcmp(name, "cancel_agent");
     bool note = !strcmp(op, "note"), approved = !strcmp(op, "confirmed");
@@ -1261,7 +1292,7 @@ char *background_agent_tool(const char *op, const char *name, json_t *args, unsi
         json_t *budget = json_object_get(args, "wait");
         int ticks = seconds(budget, 0, 0);
         if ((wait && (!BACKGROUND_KEYS(args, "handle", "generation", "wait") || (budget && json_is_null(budget)) ||
-                      ticks < 0 || ticks > LT_CHAT_AGENT_WAIT_LIMIT)) ||
+                      ticks < 0 || ticks > TOOL_CHAT_AGENT_WAIT_LIMIT)) ||
             (cancel && !BACKGROUND_KEYS(args, "handle", "generation"))) goto done;
         if (cancel && a->state == RUNNING && a->pid > 0) {
             a->cancel_requested = true;
@@ -1270,7 +1301,7 @@ char *background_agent_tool(const char *op, const char *name, json_t *args, unsi
             wake_worker();
         }
         if (wait && !claim && a->state == RUNNING) wait_until(&a, 1, ticks, false, false);
-        if (a->retired || a->state == EMPTY || (uint64_t)a->generation != (uint64_t)lt_int(args, "generation", 0)) {
+        if (a->retired || a->state == EMPTY || (uint64_t)a->generation != (uint64_t)tool_int(args, "generation", 0)) {
             *err = "background agent changed while waiting";
             goto done;
         }

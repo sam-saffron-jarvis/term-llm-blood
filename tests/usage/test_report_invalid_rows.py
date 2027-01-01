@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A44: bad local usage rows must not affect or leak into offline reports.
+"""Bad local usage rows must not affect or leak into offline reports.
 
 Run with python3 -B tests/usage/test_report_invalid_rows.py /absolute/path/to/blood-term-llm.
 """
@@ -92,5 +92,5 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(__doc__)
-    with tempfile.TemporaryDirectory(prefix="a44-invalid-rows-") as directory:
+    with tempfile.TemporaryDirectory(prefix="invalid-rows-") as directory:
         check(Path(sys.argv[1]), Path(directory))

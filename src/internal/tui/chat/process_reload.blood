@@ -1,0 +1,53 @@
+namespace tui.chat
+
+// Go's explicit reload hands a settled engine and composer snapshot to a
+// replacement process. Until the native engine has that handoff, reload only
+// settings that are safe to swap without closing the current session or route.
+fn handle_reload(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { codemode.Native, config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    if !call.args.is_empty() { s.notice = "Usage: /reload"; return .Ok(.Handled) }
+    if ctx.pasted { s.notice = "Type /reload directly; the session and draft were kept."; return .Ok(.Handled) }
+    if s.busy || ctx.active_children || codemode.has_chat_cells(s) {
+        s.notice = "Cannot reload while chat work is active. Cancel first (Esc)."
+        return .Ok(.Handled)
+    }
+    let loaded = match config.load_config(ctx.path, false, true) {
+        .Ok(value) => value,
+        .Err(message) => {
+            s.notice = "Reload failed; session unchanged: ${app.ask.status_single_line(message)}"
+            return .Ok(.Handled)
+        },
+    }
+    reload_apply(mut s, ctx.cfg, loaded)
+    s.notice = "Reloaded configuration; session and draft kept. Launch settings are unchanged."
+    .Ok(.Handled)
+}
+
+priv fn reload_apply(mut s: app.chat.State, current: cmd.CliConfig, loaded: cmd.CliConfig) {
+    let next = current.clone()
+    next.provider_json = loaded.provider_json.clone()
+    next.spinner_color = loaded.spinner_color.clone()
+    // Do not reopen credentials, change routing, apply a new system prompt
+    // or acquire capabilities implicitly. No history/composer/queue writes.
+    s.context_limit = tui.chat.footer.config_limit(next.provider_json, s.provider, s.model) catch { _ => s.context_limit }
+    s.tint = next.spinner_color.clone()
+    s.model_index = next.provider_json.clone()
+    s.previous = ""
+    s.reloaded_config = .Some(move next)
+}
+
+test "reload leaves the session route transcript composer and held queue intact" {
+    let s = app.chat.State { model: "old", provider: "pinned", base: "retained", session_id: "id", attached: "attachment",
+        system: "launch prompt", edit: app.chat.Edit { text: "unfinished draft", pos: 5 }, queued: ["message"], held: "queued draft",
+        history: [app.chat.Msg { role: "user", text: "retained turn" }] }
+    let current = cmd.CliConfig { provider: "pinned", model: "old", chat_instructions: "launch config" }
+    let index = r#"{"pinned":{"enabled":true,"input_budgets":{"old":12345}}}"#
+    reload_apply(mut s, current, cmd.CliConfig { provider: "changed", model: "different", chat_instructions: "unapproved",
+        spinner_color: "cyan", provider_json: index.clone() })
+    assert s.edit.text == "unfinished draft" && s.edit.pos == 5 && s.queued[0] == "message" && s.held == "queued draft"
+    assert s.history[0].text == "retained turn" && s.session_id == "id" && s.attached == "attachment"
+    assert s.provider == "pinned" && s.model == "old" && s.base == "retained" && s.system == "launch prompt"
+    assert s.tint == "cyan" && s.model_index == index && s.context_limit == 12345
+    let .Some(next) = s.reloaded_config else { assert false; return }
+    assert next.provider == "pinned" && next.model == "old" && next.chat_instructions == "launch config"
+}

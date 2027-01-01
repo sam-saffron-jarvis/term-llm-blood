@@ -9,10 +9,14 @@
 uint64_t term_code_bridge_tool_scope(uint64_t op, uint64_t deadline_ms) {
     switch (op) {
     case 0:
+        cm_bridge_shell_allow(false);
         cm_local_end();
         return 0;
-    case 1:
+    case 3:
+        return cm_bridge_shell_pending() ? 1 : 0;
+    case 1: case 4:
         if (!deadline_ms || cm_local_deadline_ms()) return 2;
+        cm_bridge_shell_allow(op == 4);
         cm_local_begin(deadline_ms);
         return 0;
     case 2: {

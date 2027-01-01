@@ -9,7 +9,7 @@ import stat
 import sys
 import time
 
-from continuity_fixture import (B5AFixture, MODEL, PROFILE, SYSTEM, calls, enable_continuity, enable_profile,
+from continuity_fixture import (ContinuityFixture, MODEL, PROFILE, SYSTEM, calls, enable_continuity, enable_profile,
                          last_user, replay, require_binary, send, tool_names)
 from chat_session_fixture import Terminal
 
@@ -47,7 +47,7 @@ def refused(fx, sid, diagnostic, *args):
 def private_store(binary):
     # No agent: first save must still use the private v1 table layout. A
     # process interruption after a checkpoint must not require an exit hook.
-    with B5AFixture(binary, lambda body, i: f'Private answer {i}.') as fx:
+    with ContinuityFixture(binary, lambda body, i: f'Private answer {i}.') as fx:
         with fx.launch(agent=None) as tty:
             tty.expect_idle()
             send(tty, '/continuity on')
@@ -118,7 +118,7 @@ def private_store(binary):
 
 
 def ownership(binary):
-    with B5AFixture(binary, lambda body, i: f'Owner response {i}.') as fx:
+    with ContinuityFixture(binary, lambda body, i: f'Owner response {i}.') as fx:
         with fx.launch() as tty:
             enable_continuity(tty, fx)
             step(tty, 'Retain this ownership check.', 'Owner response 0.')
@@ -204,7 +204,7 @@ def privacy(binary):
             assert 'denied' in replay(body, write).lower()
         return f'Filtered reply {i}.'
 
-    with B5AFixture(binary, peer, enabled=('read_file', 'write_file')) as fx:
+    with ContinuityFixture(binary, peer, enabled=('read_file', 'write_file')) as fx:
         (fx.cwd / 'field.txt').write_text('white willow')
         (fx.cwd / 'report.txt').write_text('API_KEY=' + markers[0])
         (fx.cwd / 'lengthy.txt').write_text(markers[1] + '\n' + 'Oak tree in the field.\n' * 240)
@@ -213,7 +213,11 @@ def privacy(binary):
             enable_profile(tty, fx)
             enable_continuity(tty, fx)
             step(tty, 'Read the three reports.', 'Filtered reply 1.')
-            step(tty, '/file extra.txt', 'Attached for next turn')
+            # Pinned Go files.go: first attachment needs a directory grant.
+            send(tty, '/file extra.txt')
+            tty.expect('Directory Access')
+            tty.send(b'\r')
+            tty.expect('Attached extra.txt')
             step(tty, 'Review the attachment.', 'Attachment check')
             step(tty, 'password=' + markers[3], 'Filtered reply 3.')
             send(tty, '/quit')
@@ -242,6 +246,11 @@ def privacy(binary):
             file.unlink()
             step(tty, 'Do not send stale state.', 'request not sent')
             assert fx.posts == 6
+            # Pinned Go streaming.go keeps a refused draft. If it is still
+            # in the editor rather than /unsent, leaving requires clearing it.
+            if 'Do not send stale state.' in tty.screen():
+                tty.send(b'\x1b')
+                tty.expect('Type a message')
             send(tty, '/quit')
 
 

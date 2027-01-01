@@ -34,7 +34,7 @@ def padded_row(record, size):
 
 
 def check(binary):
-    with TemporaryDirectory(prefix="a44-framing-") as temp:
+    with TemporaryDirectory(prefix="framing-") as temp:
         root = Path(temp)
         env = {"TZ": "UTC", "LC_ALL": "C"}
         for name in (

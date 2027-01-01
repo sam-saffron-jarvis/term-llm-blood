@@ -1,0 +1,226 @@
+namespace classify
+
+// Which classifier a feature talks to: Go's ClassifyConfig.ResolveProvider
+// over the proxy bindings of config/proxy_classify.go. Credentials are not
+// part of this; the transport resolves them natively. Once a name is bound to
+// the proxy, a missing grant is an error and never a local vendor key.
+
+priv const DEFAULT_PROVIDER: str = "typesafe"
+priv const DEFAULT_MODEL: str = "jev-latest"
+priv const DEFAULT_TIMEOUT_SECONDS: u64 = 10
+
+@derive(std.Json)
+pub struct Local {
+    pub name: str,
+    pub kind: str = "",
+    pub model: str = "",
+    pub timeout_seconds: u64 = 0,
+    pub images: str = "",
+}
+
+/// The non-secret configuration that selection depends on.
+@derive(std.Json)
+pub struct Settings {
+    /// A feature override such as guardian.classify.provider.
+    pub selected: str = "",
+    /// classify.default_provider, or None when the key is absent.
+    pub default_provider: Option<str> = .None,
+    pub providers: Vec<Local> = [],
+    pub proxy: bool = false,
+    /// proxy.providers; None proxies everything granted.
+    pub requested: Option<Vec<str>> = .None,
+    pub direct: Vec<str> = [],
+}
+
+pub struct Target {
+    pub name: str,
+    pub model: str,
+    /// The proxy mount, or empty for the direct provider.
+    pub mount: str = "",
+    pub timeout_ns: u64,
+}
+
+priv struct Binding {
+    selector: str,
+    provider: str,
+    backend: str,
+    route: str = "",
+    mount: str = "",
+}
+
+pub fn needs_discovery(settings: Settings) -> bool {
+    if !settings.proxy { return false }
+    match settings.requested {
+        .Some(names) => !names.is_empty(),
+        .None => true,
+    }
+}
+
+priv fn backend(profile: str) -> str {
+    match profile {
+        "typesafe" => "typesafe",
+        "openai-decisions" => "openai",
+        "cloudflare-clef" => "cloudflare",
+        _ => "",
+    }
+}
+
+priv fn builtin(name: str) -> bool {
+    name == "typesafe" || name == "openai" || name == "cloudflare"
+}
+
+// Go's proxyprofile.ReservedAlias: a classifier must not shadow another
+// integration's selector.
+priv fn reserved(provider: str, profile: str) -> bool {
+    if provider == profile { return false }
+    match provider {
+        "typesafe" | "openai" | "cloudflare" | "openai-decisions" | "cloudflare-clef" | "anthropic" |
+        "chatgpt" | "chatgpt-backend" | "chatgpt-openai" | "grok" | "grok-bin" | "copilot" | "gemini" |
+        "gemini-live" | "openrouter" | "xai" | "venice" | "nearai" | "sambanova" | "obscurify" | "zen" |
+        "opencode-go" | "bedrock" | "ollama" | "vllm" | "openai-compatible" | "openai_compatible" |
+        "claude-bin" | "agy-bin" | "gemini-cli" | "jina" | "voyage" | "mistral" | "exa" | "brave" |
+        "tavily" | "perplexity" | "parallel" | "youcom" | "keenable" | "sofya" => true,
+        _ => false,
+    }
+}
+
+priv fn bindings(settings: Settings, found: proxyclient.ServiceCatalog) -> Result<Vec<Binding>,str> {
+    let names: Vec<str> = []
+    match settings.requested {
+        .Some(requested) => {
+            for name in requested { names.push(name.clone()) }
+        },
+        .None => {
+            for route in found.routes {
+                if !names.contains(route.provider) && !settings.direct.contains(route.provider) {
+                    names.push(route.provider.clone())
+                }
+            }
+        },
+    }
+    let out: Vec<Binding> = []
+    for id in names {
+        let count: u64 = 0
+        let profile = id.clone()
+        let route_name = ""
+        let mount = ""
+        for route in found.routes {
+            if route.provider != id { continue }
+            if !backend(route.profile).is_empty() {
+                if route.websocket { return .Err("proxy provider returned an invalid classification route") }
+                if reserved(id, route.profile) { continue }
+            }
+            count += 1
+            profile = route.profile.clone()
+            route_name = route.route.clone()
+            mount = route.mount.clone()
+        }
+        if count > 1 { return .Err("proxy provider returned an invalid classification route") }
+        if count == 0 { profile = id.clone() }
+        let kind = backend(profile)
+        if kind.is_empty() { continue }
+        let selector = if id != profile { id.clone() } else { kind.clone() }
+        out.push(Binding { selector: selector, provider: id.clone(), backend: kind, route: route_name, mount: mount })
+    }
+    .Ok(move out)
+}
+
+// Go's resolveProxySlots for the classify slot.
+priv fn default_selector(settings: Settings, found: proxyclient.ServiceCatalog, bound: Vec<Binding>) -> str {
+    if settings.default_provider is .Some(configured) { return configured.clone() }
+    for item in bound {
+        if item.provider == found.default_provider && item.route == found.default_route && !item.mount.is_empty() {
+            return item.selector.clone()
+        }
+    }
+    DEFAULT_PROVIDER.clone()
+}
+
+/// `discovery` is the proxy document when needs_discovery, else ignored.
+pub fn resolve(settings: Settings, discovery: str) -> Result<Target,str> {
+    let found = if needs_discovery(settings) {
+        proxyclient.services(discovery, "classification", "classify")?
+    } else { proxyclient.ServiceCatalog {} }
+    let bound = if needs_discovery(settings) { bindings(settings, found)? } else { Vec.new<Binding>() }
+    let name = settings.selected.trim().clone()
+    if name.is_empty() { name = default_selector(settings, found, bound).trim().clone() }
+    if name.is_empty() { name = DEFAULT_PROVIDER.clone() }
+
+    let local = Local { name: name.clone() }
+    let configured = false
+    for item in settings.providers {
+        if item.name == name {
+            configured = true
+            local = Local { name: name.clone(), kind: item.kind.trim().clone(), model: item.model.trim().clone(),
+                timeout_seconds: item.timeout_seconds, images: item.images.trim().clone() }
+        }
+    }
+    let proxied = ""
+    let mount = ""
+    let managed = ""
+    for item in bound {
+        if item.selector == name {
+            proxied = item.provider.clone()
+            managed = item.backend.clone()
+            mount = item.mount.clone()
+        }
+    }
+    if !configured && proxied.is_empty() && !builtin(name) { return .Err("classify provider \"$name\" is not configured") }
+    let kind = local.kind.clone()
+    if !proxied.is_empty() {
+        if !kind.is_empty() && kind != managed {
+            return .Err("proxy classification provider \"$proxied\" requires classify.providers.$name.type to be \"$managed\"")
+        }
+        kind = managed
+    } else if kind.is_empty() && builtin(name) {
+        kind = name.clone()
+    }
+    if !builtin(kind) {
+        return .Err("classify provider \"$name\" has unsupported type \"$kind\"; set classify.providers.$name.type to one of cloudflare, openai, typesafe")
+    }
+    if kind != "typesafe" {
+        return .Err("classify provider \"$name\" has type \"$kind\", which this build cannot call; only typesafe is ported")
+    }
+    if !local.images.is_empty() && local.images != "assets" && local.images != "inline" {
+        return .Err("classify.providers.$name.images must be \"assets\" (TypeSafe) or \"inline\" (images array)")
+    }
+    if !proxied.is_empty() && mount.is_empty() {
+        return .Err("proxy classification provider \"$proxied\" is not enabled and granted to this client")
+    }
+    let seconds = if local.timeout_seconds == 0 { DEFAULT_TIMEOUT_SECONDS } else { local.timeout_seconds }
+    if seconds > 86400 { return .Err("classify provider timeout_seconds is too large") }
+    let model = if local.model.is_empty() { DEFAULT_MODEL.clone() } else { local.model.clone() }
+    .Ok(Target { name: name, model: model, mount: mount, timeout_ns: seconds * 1000000000 })
+}
+
+priv fn route_fixture(id: str, profile: str, defaults: str = "") -> str {
+    let chosen = if defaults.is_empty() { "{}" } else { "{\"classify\":{\"provider\":\"$defaults\",\"route\":\"r-$defaults\"}}" }
+    "{\"providers\":[{\"id\":\"$id\",\"family\":\"classification\",\"routes\":[{\"name\":\"r-$id\",\"profile\":\"$profile\",\"local_prefix\":\"/m/$id/\"}]}],\"defaults\":$chosen}"
+}
+
+test "proxy classifiers bind by Go's selectors and defaults" {
+    let proxy = Settings { proxy: true }
+    let canonical = resolve(proxy, route_fixture("typesafe", "typesafe")).value()?
+    assert canonical.name == "typesafe" && canonical.mount == "/m/typesafe" && canonical.model == "jev-latest"
+    // A named classifier is reached through defaults.classify or its own name.
+    let named = resolve(proxy, route_fixture("judge", "typesafe", "judge")).value()?
+    assert named.name == "judge" && named.mount == "/m/judge"
+    let pinned = resolve(Settings { proxy: true, selected: "judge" }, route_fixture("judge", "typesafe")).value()?
+    assert pinned.mount == "/m/judge"
+    // Without a default, the built-in name stays direct.
+    assert resolve(proxy, route_fixture("judge", "typesafe")).value()?.mount.is_empty()
+    let explicit = resolve(Settings { proxy: true, default_provider: .Some("typesafe") }, route_fixture("judge", "typesafe", "judge")).value()?
+    assert explicit.mount.is_empty()
+    assert resolve(proxy, route_fixture("judge", "openai-decisions", "judge")).is_err()
+}
+
+test "a missing or ungranted classification route never becomes a local key" {
+    let empty = "{\"providers\":[]}"
+    assert resolve(Settings { proxy: true, requested: .Some(["typesafe"]) }, empty).is_err()
+    assert resolve(Settings { proxy: true, requested: .Some(["typesafe"]), providers: [Local { name: "typesafe" }] }, empty).is_err()
+    assert resolve(Settings { selected: "judge" }, "").is_err()
+    assert resolve(Settings { proxy: true }, "not json").is_err()
+    // Proxy settings that select nothing leave the configured direct provider.
+    assert resolve(Settings { proxy: true, requested: .Some([]) }, "").value()?.mount.is_empty()
+    assert resolve(Settings { proxy: true, direct: ["typesafe"] }, route_fixture("typesafe", "typesafe")).value()?.mount.is_empty()
+}

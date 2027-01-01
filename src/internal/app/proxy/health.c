@@ -7,7 +7,7 @@ static size_t discard_body(char *data, size_t size, size_t count, void *context)
     return size * count;
 }
 
-int px_health(int port) {
+int proxy_health(int port) {
     if (port < 1 || port > 65535)
         return 0;
 

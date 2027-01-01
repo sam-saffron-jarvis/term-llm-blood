@@ -27,8 +27,8 @@ def check(binary):
         fx.config = registry / 'term-llm' / 'config.yaml'
         manifest = fx.config.parent / 'agents' / fx.agent / 'agent.yaml'
         fx.env.update(XDG_CONFIG_HOME=str(registry), TERM_LLM_CONFIG=str(fx.config),
-                      B7A_UNRELATED='not-for-worker')
-        result = subprocess.run([binary, '__b7a-job'], cwd=fx.server_cwd, env=fx.env,
+                      UNRELATED_SECRET='not-for-worker')
+        result = subprocess.run([binary, '__named-job'], cwd=fx.server_cwd, env=fx.env,
                                 capture_output=True, input=b'{}', timeout=3)
         assert result.returncode != 0 and not result.stdout and not fx.requests
         fx.start()
@@ -70,7 +70,7 @@ def check(binary):
         actor = Path('/proc') / child(child(fx.p.pid))
         keys = {line.split(b'=', 1)[0] for line in (actor / 'environ').read_bytes().split(b'\0') if line}
         assert keys == {b'PATH', b'LANG', b'HOME', b'TERM_LLM_CONFIG', b'XDG_CONFIG_HOME'}
-        assert (actor / 'cmdline').read_bytes().split(b'\0') == [b'term-llm', b'__b7a-job', b'']
+        assert (actor / 'cmdline').read_bytes().split(b'\0') == [b'term-llm', b'__named-job', b'']
         assert (actor / 'cwd').resolve() == fx.workspace
         fx.release()
         final = fx.wait(rid)

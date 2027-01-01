@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A51 typed scalar round trips and non-disclosing rejection checks."""
+"""Typed scalar round trips and non-disclosing rejection checks."""
 
 from pathlib import Path
 import subprocess
@@ -92,10 +92,10 @@ def invalid_sets(fixture):
         ("exec.suggestions", ("0", "21", "01", "+1", "1.0", "1e1", "987654321987654321")),
         ("ask.max_turns", ("-1", "2147483648", "00", "+0", "1.0", "987654321987654321")),
         ("chat.max_turns", ("-1", "2147483648", "0002", "2e1")),
-        ("sessions.enabled", ("True", "FALSE", "yes", "0", "a51-invalid-bool")),
-        ("default_provider", ("", "a" * 257, "-a51-leading-dash", "a51 with space")),
-        ("chat.model", ("a51://endpoint", "${A51_INTERPOLATION}", "a51\\backslash",
-                        "a51\twith-tab", "a51\nwith-newline", "a51-étude")),
+        ("sessions.enabled", ("True", "FALSE", "yes", "0", "invalid-bool")),
+        ("default_provider", ("", "a" * 257, "-cfg-leading-dash", "cfg with space")),
+        ("chat.model", ("cfg://endpoint", "${INTERPOLATION}", "cfg\\backslash",
+                        "cfg\twith-tab", "cfg\nwith-newline", "cfg-étude")),
     ):
         for value in rejected:
             # Check recognizable values directly; very short inputs (0, 1, etc.)
@@ -106,12 +106,12 @@ def invalid_sets(fixture):
 
 def invalid_gets(fixture):
     for key, body, marker in (
-        ("default_provider", b'default_provider: "a51 invalid provider"\n', "a51 invalid provider"),
+        ("default_provider", b'default_provider: "cfg invalid provider"\n', "cfg invalid provider"),
         ("default_provider", b'default_provider: null\n', None),
         ("exec.suggestions", b'exec: {suggestions: 21}\n', None),
         ("ask.max_turns", b'ask: {max_turns: 999999999999}\n', "999999999999"),
         ("chat.max_turns", b'chat: {max_turns: 000000008}\n', "000000008"),
-        ("sessions.enabled", b'sessions: {enabled: a51-invalid-bool}\n', "a51-invalid-bool"),
+        ("sessions.enabled", b'sessions: {enabled: invalid-bool}\n', "invalid-bool"),
     ):
         fixture.config.write_bytes(body)
         fixture.refused("get", key, hidden=(marker,) if marker else ())
@@ -120,12 +120,12 @@ def invalid_gets(fixture):
 def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit("usage: python3 -B tests/config/test_scalar_typed.py /absolute/path/to/term-llm")
-    with TemporaryDirectory(prefix="a51-typed-", dir="/tmp") as tmp:
+    with TemporaryDirectory(prefix="typed-") as tmp:
         fixture = Fixture(Path(sys.argv[1]), Path(tmp))
         round_trips(fixture)
         invalid_sets(fixture)
         invalid_gets(fixture)
-    print("A51 typed scalar configuration checks passed")
+    print("Typed scalar configuration checks passed")
 
 
 if __name__ == "__main__":

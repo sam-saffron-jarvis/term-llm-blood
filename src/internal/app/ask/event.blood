@@ -6,18 +6,24 @@ priv fn usage_count(counts: std.json.Cursor, key: str) -> Option<u64> fails { st
     .Some(value.as_u64()?)
 }
 
-// Usage is cumulative within a call. Decode both fields before committing
-// either; each present counter replaces only its own prior value.
-priv fn usage_snapshot(usage: Option<std.json.Cursor>) -> (Option<u64>,Option<u64>) fails { std.json.Bad } {
-    let .Some(counts) = usage else { return (.None, .None) }
-    if counts.kind()? == .Null { return (.None, .None) }
-    (usage_count(counts, "prompt_tokens")?, usage_count(counts, "completion_tokens")?)
+// Decode all counters before committing a snapshot. A sparse event replaces
+// only the counters that it actually reports.
+priv fn usage_snapshot(usage: Option<std.json.Cursor>) -> (Option<u64>,Option<u64>,Option<u64>,Option<u64>) fails { std.json.Bad } {
+    let .Some(counts) = usage else { return (.None, .None, .None, .None) }
+    if counts.kind()? == .Null { return (.None, .None, .None, .None) }
+    let details = counts.opt_field("prompt_tokens_details")?
+    let (cached, written): (Option<u64>,Option<u64>) = if details is .Some(value) && value.kind()? != .Null {
+        (usage_count(value, "cached_tokens")?, usage_count(value, "cache_write_tokens")?)
+    } else { (.None, .None) }
+    (usage_count(counts, "prompt_tokens")?, usage_count(counts, "completion_tokens")?, cached, written)
 }
 
-priv fn usage_apply(mut stream: Stream, input: Option<u64>, output: Option<u64>) -> bool {
-    let measured = input.is_some() || output.is_some()
+priv fn usage_apply(mut stream: Stream, input: Option<u64>, output: Option<u64>, cached: Option<u64>, written: Option<u64>) -> bool {
+    let measured = input.is_some() || output.is_some() || cached.is_some() || written.is_some()
     if input is .Some(value) { stream.input_tokens = value }
     if output is .Some(value) { stream.output_tokens = value }
+    if cached is .Some(value) { stream.cached_input_tokens = value }
+    if written is .Some(value) { stream.cache_write_tokens = value }
     if measured { stream.usage_measured = true }
     measured
 }
@@ -34,8 +40,8 @@ priv fn usage_json_decode(mut stream: Stream, data: str) -> Result<bool,str> fai
     let docs = std.json.Cursor.new(data)
     let .Some(root) = docs.next_doc()? else { return .Err("malformed ask response usage") }
     if !docs.at_end() || root.kind()? != .Object { return .Err("malformed ask response usage") }
-    let (input, output) = usage_snapshot(root.opt_field("usage")?)?
-    .Ok(usage_apply(mut stream, input, output))
+    let (input, output, cached, written) = usage_snapshot(root.opt_field("usage")?)?
+    .Ok(usage_apply(mut stream, input, output, cached, written))
 }
 
 /// Consume one SSE data payload. Reasoning is kept only for assistant replay;
@@ -73,11 +79,12 @@ priv fn event_decode(mut stream: Stream, data: str, mode: EventMode) -> Result<b
 
     let usage = root.opt_field("usage")?
     let has_usage = usage.is_some()
-    let (input, output) = usage_snapshot(usage)?
+    let (input, output, cached, written) = usage_snapshot(usage)?
 
     let content = ""
     let refusal = ""
     let reasoning = ""
+    let reasoning_summary = false
     let reason = ""
     let calls: Vec<llm.engine.ToolDelta> = []
     if (root.opt_field("choices")?) is .Some(field) {
@@ -103,6 +110,11 @@ priv fn event_decode(mut stream: Stream, data: str, mode: EventMode) -> Result<b
                 if agent && !refusal.is_empty() { return .Err(app.serve.completions.UPSTREAM_ERROR) }
                 reasoning = delta.str_or("reasoning", "")?
                 if reasoning.is_empty() { reasoning = delta.str_or("reasoning_content", "")? }
+                if !reasoning.is_empty() {
+                    // A malformed display hint must not break ask or change replay.
+                    let kind = delta.str_or("reasoning_kind", "") ?? ""
+                    reasoning_summary = kind == "summary"
+                }
                 let parsed_calls = ask_calls(delta, mut calls)
                 if text_only && (parsed_calls.is_err() || !calls.is_empty() ||
                     ((mode is .ApiText) && !refusal.is_empty())) {
@@ -124,13 +136,16 @@ priv fn event_decode(mut stream: Stream, data: str, mode: EventMode) -> Result<b
             return .Err("conflicting ask stream finish reasons")
         }
     }
-    let _ = usage_apply(mut stream, input, output)
+    let _ = usage_apply(mut stream, input, output, cached, written)
     stream.turn.content.push(content)
     // Keep event order even if content continues after a refusal. Gateways
     // sometimes mirror the refusal into content in the same delta.
     if refusal != content { stream.turn.content.push(refusal) }
     stream.turn.refusal.push(refusal)
-    stream.turn.reasoning.push(reasoning)
+    if !reasoning.is_empty() {
+        stream.reasoning_summary = reasoning_summary && (stream.turn.reasoning.is_empty() || stream.reasoning_summary)
+        stream.turn.reasoning.push(reasoning)
+    }
     if !calls.is_empty() { stream.turn.tool_calls.append_move(move calls) }
     if !reason.is_empty() {
         stream.turn.finish_reason = reason
@@ -194,7 +209,7 @@ test "ask_event applies usage snapshots without adding repeats or erasing omitte
     assert stream.input_tokens == 45 && stream.output_tokens == 0
 }
 
-test "ask_usage_json distinguishes measured zero and rejects malformed snapshots atomically" {
+test "usage_json distinguishes measured zero and rejects malformed snapshots atomically" {
     let stream = Stream {}
     assert usage_json(mut stream, r#"{"choices":[]}"#) == .Ok(false)
     assert usage_json(mut stream, r#"{"usage":{"completion_tokens":null}}"#) == .Ok(false)

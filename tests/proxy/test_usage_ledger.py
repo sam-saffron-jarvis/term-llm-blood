@@ -8,7 +8,7 @@ import sys
 from proxy_fixture import Proxy
 
 
-PROMPT = "a24-ledger-synthetic-prompt-must-not-be-stored"
+PROMPT = "ledger-synthetic-prompt-must-not-be-stored"
 
 
 def check(binary):

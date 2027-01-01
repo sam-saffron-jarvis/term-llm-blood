@@ -97,7 +97,7 @@ def check(binary):
                 wire = "".join(f"data: {json.dumps({'choices': [packet]})}\n\n" for packet in packets)
                 self.reply("text/event-stream", (wire + "data: [DONE]\n\n").encode())
 
-    with tempfile.TemporaryDirectory(prefix="term-llm-a48-max-") as temp:
+    with tempfile.TemporaryDirectory(prefix="term-llm-max-") as temp:
         root = Path(temp)
         env = {
             "PATH": str(root / "empty-bin"),
@@ -185,4 +185,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
     check(sys.argv[1])
-    print("A48 max boundary: OK")
+    print("Max boundary: OK")

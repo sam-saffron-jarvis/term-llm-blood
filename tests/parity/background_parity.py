@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Offline B3 differential: background_parity.py ABS_BINARY [b3|b2|go].
+"""Offline background team differential: background_parity.py ABS_BINARY [current|previous|go].
 
 Every mode sends the same PTY questions, profile, and Responses swarm_run
 arguments. Startup consent keys differ because the applications' offers do.
-Go and B2 are controls for this exact call, not tests of all Go delegation.
+Go and the previous build are controls for this exact call, not tests of all Go delegation.
 """
 
 import argparse
@@ -14,7 +14,7 @@ import threading
 
 from readers_fixture import Evidence
 from readers_parity import configure, launch, tool, visible, wait_for, ROWS, COLS, text
-from background_fixture import B3Fixture, MODEL, READERS, RESPONSES_PATH, WORKSPACE, wire_route
+from background_fixture import BackgroundFixture, MODEL, READERS, RESPONSES_PATH, WORKSPACE, wire_route
 from chat_session_fixture import Screen
 from teams_fixture import STARTUP_PROMPT, result, tool_names
 from profile_tools_fixture import SYSTEM
@@ -27,13 +27,13 @@ STARTED = 'Team launch was processed.'
 ANSWER = 'This is the independent parent answer.'
 WOKE = 'Both verified route beacons arrived in the team completion.'
 BOARD = {'board_read', 'board_post'}
-CALL_ID = 'b3_parity_team'
+CALL_ID = 'parity_team'
 ARGS = dict(background=True, wake=True, cwd=WORKSPACE, agents=[
     dict(agent='developer', prompt=prompt, model=pin) for prompt, pin in zip(PROMPTS, PINS)
 ])
 REJECTIONS = {
     'go': 'Error: tool not registered: swarm_run',
-    'b2': 'Tool error: swarm_run requires exactly an agents array of {agent, prompt} objects',
+    'previous': 'Tool error: swarm_run requires exactly an agents array of {agent, prompt} objects',
 }
 
 
@@ -60,7 +60,7 @@ class Journey:
         self.notice = None
 
     def worker(self, body, prompt, users):
-        assert self.mode == 'b3', 'baseline unexpectedly started a worker'
+        assert self.mode == 'current', 'baseline unexpectedly started a worker'
         assert users == [prompt], users
         index = PROMPTS.index(prompt)
         proof = self.proofs[index]
@@ -99,7 +99,7 @@ class Journey:
             fields = declared['swarm_run']['parameters']['properties']
             assert {'agents', 'build', 'cwd'} <= fields.keys(), fields
             members = fields['agents']['items']['properties']
-            advanced = self.mode == 'b3'
+            advanced = self.mode == 'current'
             assert ('background' in fields) == ('wake' in fields) == ('model' in members) == advanced
         if prompt == START and not any(item.get('type') == 'function_call_output'
                                        and item.get('call_id') == CALL_ID for item in body['input']):
@@ -111,7 +111,7 @@ class Journey:
             return ANSWER
 
         output = one_tool_pair(body, 'swarm_run', CALL_ID, ARGS)
-        if self.mode == 'b3':
+        if self.mode == 'current':
             receipt = json.loads(output)
             handle, generation = receipt['handle'], receipt['generation']
             assert re.fullmatch(r'team-[1-9]\d*', handle), receipt
@@ -124,7 +124,7 @@ class Journey:
         if prompt == START:
             return STARTED
 
-        assert self.mode == 'b3' and not self.woke, 'unexpected or duplicate automatic continuation'
+        assert self.mode == 'current' and not self.woke, 'unexpected or duplicate automatic continuation'
         notes = [i for i, item in enumerate(body['input'])
                  if item.get('role') == 'developer' and self.notice in text(item['content'])]
         note_index, = notes
@@ -141,7 +141,7 @@ def drive(binary, mode):
     scenario = Journey(mode)
     extra = 'sessions: {enabled: false}\nlifecycle: {enabled: false}\nauto_compact: false\n'
     prefs = {'developer': dict(provider='chatgpt', model=MODEL, allowed_models=list(PINS))}
-    with B3Fixture(binary, scenario.reply, config_extra=extra, preferences=prefs) as fixture:
+    with BackgroundFixture(binary, scenario.reply, config_extra=extra, preferences=prefs) as fixture:
         configure(fixture)
         for proof in scenario.proofs:
             proof.install(fixture.cwd)
@@ -152,9 +152,9 @@ def drive(binary, mode):
             if mode == 'go':
                 assert 'Allow this session' in shown and str(fixture.cwd) in shown
             else:
-                assert 'swarm_run' in shown and ('a Advanced' in shown) == (mode == 'b3')
+                assert 'swarm_run' in shown and ('a Advanced' in shown) == (mode == 'current')
             offset = len(tty.raw)
-            tty.send({'go': '2', 'b2': 'y', 'b3': 'a'}[mode])
+            tty.send({'go': '2', 'previous': 'y', 'current': 'a'}[mode])
             if mode == 'go':
                 tty.drain_repaint()
             else:
@@ -162,7 +162,7 @@ def drive(binary, mode):
             assert fixture.posts == 0, 'inference on startup consent alone'
             offset = len(tty.raw)
             tty.send(START + '\r')
-            if mode == 'b3':
+            if mode == 'current':
                 wait_for(tty, 'y/n (Esc denies)', offset=offset)
                 modal = screen_text(tty).rsplit('Allow swarm_run?', 1)[1].split('y/n (Esc denies)', 1)[0]
                 arguments, separator, scope = modal.partition('Scope:')
@@ -176,21 +176,21 @@ def drive(binary, mode):
                 assert fixture.posts == 1, 'worker POST before launch consent'
                 tty.send('y')
             shown = wait_for(tty, STARTED, offset=offset)
-            if mode == 'b3':
+            if mode == 'current':
                 assert fixture.wait_for_active(2, timeout=5), 'workers did not overlap behind reply gate'
             else:
                 assert 'Allow swarm_run?' not in shown, 'unsupported launch reached consent'
             offset = len(tty.raw)
             tty.send(NEXT + '\r')
             wait_for(tty, ANSWER, offset=offset)
-            if mode == 'b3':
+            if mode == 'current':
                 assert fixture.posts == 5 and fixture.active == 2, 'workers not held through parent answer'
                 offset = len(tty.raw)
                 scenario.release.set()
                 wait_for(tty, WOKE, offset=offset, timeout=12)
                 assert scenario.woke and screen_text(tty).count(scenario.notice) == 1
                 tty.pump(.4)  # Give the idle editor another delivery cycle.
-            count = 8 if mode == 'b3' else 3
+            count = 8 if mode == 'current' else 3
             assert fixture.posts == len(fixture.requests) == count, fixture.posts
             tty.quit()
             assert fixture.posts == count, 'extra request after completion or on quit'
@@ -203,8 +203,8 @@ def drive(binary, mode):
             scenario.release.set()
             tty.close()
 
-    if mode == 'b3':
-        print(f'OK b3: approved team generation 1; {PINS[0]}, {PINS[1]} on wire; two live '
+    if mode == 'current':
+        print(f'OK current: approved team generation 1; {PINS[0]}, {PINS[1]} on wire; two live '
               f'workers during second parent answer; both native reads delivered in one idle wake ({count} POSTs)')
     else:
         advertised = 'no swarm_run schema' if mode == 'go' else 'foreground swarm_run schema only'
@@ -216,7 +216,7 @@ def drive(binary, mode):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b2', 'b3'), nargs='?', default='b3')
+    cli.add_argument('mode', choices=('go', 'previous', 'current'), nargs='?', default='current')
     args = cli.parse_args()
     if not __debug__:
         cli.error('run with assertions enabled')

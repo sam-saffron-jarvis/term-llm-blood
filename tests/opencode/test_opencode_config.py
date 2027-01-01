@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A12 opencode-go config precedence and discovery tests.
+"""Opencode-go config precedence and discovery tests.
 
 Run: python3 -B tests/opencode/test_opencode_config.py /absolute/path/to/term-llm
 
@@ -18,9 +18,9 @@ from opencode_fixture import OC, answer
 
 
 PROMPT = "hello"
-REPLY_DEFAULT = "A12-CONFIG-ASK-DEFAULT"
-REPLY_INLINE = "A12-CONFIG-INLINE-MAX"
-REPLY_PROVIDER = "A12-CONFIG-PROVIDER-MODEL"
+REPLY_DEFAULT = "CONFIG-ASK-DEFAULT"
+REPLY_INLINE = "CONFIG-INLINE-MAX"
+REPLY_PROVIDER = "CONFIG-PROVIDER-MODEL"
 
 POST_PATH = "/fixture/oc/chat/completions"
 

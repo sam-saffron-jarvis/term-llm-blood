@@ -1,0 +1,175 @@
+namespace ui
+
+priv struct FileDiff {
+    file: str,
+    before: str,
+    after: str,
+    line: u64,
+    operation: str,
+}
+
+priv fn decode_file_diff(payload: str) -> FileDiff fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(payload)
+    let .Some(doc) = docs.next_doc()? else {
+        return FileDiff { file: "", before: "", after: "", line: 0, operation: "" }
+    }
+    FileDiff {
+        file: doc.field("file")?.as_str()?,
+        before: doc.field("old")?.as_str()?,
+        after: doc.field("new")?.as_str()?,
+        line: doc.field("line")?.as_u64()?,
+        operation: doc.field("operation")?.as_str()?,
+    }
+}
+
+priv fn diff_escape(text: str, start_col: u64, expand_tabs: bool) -> str {
+    let out = ""
+    let col = start_col
+    let hex = "0123456789abcdef"
+    for c in text.chars() {
+        if c == 9 && expand_tabs {
+            let spaces = 4 - col % 4
+            for _ in 0..spaces { out.push(" ") }
+            col += spaces
+        } else if c < 32 || (c >= 127 && c <= 159) {
+            let byte = c.to_u64()
+            out.push("\\x")
+            out.push(hex[byte / 16..byte / 16 + 1])
+            out.push(hex[byte % 16..byte % 16 + 1])
+            col += 4
+        } else {
+            out.push_char(c)
+            col += 1
+        }
+    }
+    out
+}
+
+// Keep LF on each line so an EOF-newline change remains visible.
+priv fn file_diff_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = text.find_from("\n",from) ?? text.len()
+        let next = if end < text.len() { end + 1 } else { end }
+        lines.push(text[from..next].clone())
+        from = next
+    }
+    lines
+}
+
+priv struct DiffRow {
+    kind: str,
+    number: u64,
+    text: str,
+}
+
+priv fn diff_rows(before: [str], after: [str], line: u64) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let n = before.len()
+    let m = after.len()
+    let left: u64 = 0
+    let right: u64 = 0
+    while left < n && left < m && before[left] == after[left] { left += 1 }
+    while right < n-left && right < m-left && before[n-right-1] == after[m-right-1] { right += 1 }
+    let a = n - left - right
+    let b = m - left - right
+    let cols = b + 1
+    // Avoid quadratic memory for large sets of very short changed lines.
+    let lcs: Vec<u64> = if a != 0 && b != 0 && (a + 1) * cols <= 262144 { Vec.filled((a+1)*cols,0) } else { [] }
+    if !lcs.is_empty() {
+        for i in 0..a {
+            for j in 0..b {
+                let x = a - i - 1
+                let y = b - j - 1
+                let at = x * cols + y
+                let value = if before[left+x] == after[left+y] { lcs[at+cols+1] + 1 }
+                    else { std.num.max(lcs[at+cols], lcs[at+1]) }
+                lcs[at] = value
+            }
+        }
+    }
+    for i in 0..left { rows.push(DiffRow { kind: " ", number: line+i, text: before[i].clone() }) }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a || j < b {
+        if !lcs.is_empty() && i < a && j < b && before[left+i] == after[left+j] {
+            rows.push(DiffRow { kind: " ", number: line+left+j, text: after[left+j].clone() })
+            i += 1
+            j += 1
+        } else if i < a && (j == b || lcs.is_empty() || lcs[(i+1)*cols+j] >= lcs[i*cols+j+1]) {
+            rows.push(DiffRow { kind: "-", number: line+left+i, text: before[left+i].clone() })
+            i += 1
+        } else {
+            rows.push(DiffRow { kind: "+", number: line+left+j, text: after[left+j].clone() })
+            j += 1
+        }
+    }
+    for i in 0..right { rows.push(DiffRow { kind: " ", number: line+m-right+i, text: after[m-right+i].clone() }) }
+    rows
+}
+
+priv fn visible_diff_row(rows: [DiffRow], i: u64) -> bool {
+    let start = if i >= 3 { i-3 } else { 0 }
+    for j in start..std.num.min(i+4,rows.len()) { if rows[j].kind != " " { return true } }
+    false
+}
+
+priv fn diff_spaces(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+priv fn render_file_diff(data: FileDiff, width: u64, color: bool) -> str {
+    if data.file.is_empty() || data.before == data.after || data.before.len() >= 20480 ||
+        data.after.len() >= 20480 || data.line == 0 || data.line > 8388609 { return "" }
+    let before = file_diff_lines(data.before)
+    let after = file_diff_lines(data.after)
+    let rows = diff_rows(before.view_of(),after.view_of(),data.line)
+    let label = if data.operation == "create" { "Create:" } else { "Edit:" }
+    let rendered = "${style("bold",label,color)} ${diff_escape(data.file,0,false)}\n"
+    let number_width = std.num.max(3, std.text.show(data.line + std.num.max(before.len(),after.len()) - 1).len())
+    let available = if width > number_width + 2 { std.num.clamp(width-number_width-2,40,90) } else { 90 }
+    let shown: u64 = 0
+    let omitted: u64 = 0
+    let gap = false
+    for i in 0..rows.len() {
+        if !visible_diff_row(rows.view_of(),i) {
+            gap = shown > 0
+            continue
+        }
+        if shown >= 50 { omitted += 1; continue }
+        if gap { rendered.push("${diff_spaces(number_width)}  ...\n"); gap = false }
+        let row = rows[i]
+        let number = std.text.show(row.number)
+        let line = if row.text.ends_with("\n") { row.text[..row.text.len()-1] } else { row.text }
+        let text = diff_escape(line,number_width+2,true)
+        let fg = if row.kind == "-" { "160;80;80" } else if row.kind == "+" { "80;160;80" } else { "100;100;100" }
+        let bg = if !color || row.kind == " " { "" } else if row.kind == "-" { "\x1b[48;2;60;30;30m" } else { "\x1b[48;2;30;60;30m" }
+        let prefix = "${diff_spaces(number_width-number.len())}$number${row.kind} "
+        if color {
+            let pad = std.num.min(available,std.text.char_count(text))
+            rendered.push("$bg\x1b[38;2;${fg}m$prefix\x1b[0m$bg$text${diff_spaces(available-pad)}\x1b[0m\n")
+        } else { rendered.push("$prefix$text\n") }
+        shown += 1
+    }
+    if omitted != 0 { rendered.push("[... $omitted more lines ...]\n") }
+    rendered
+}
+
+// The native host provides this payload only after publication. Never format
+// raw model arguments as though they were the file's actual diff.
+pub fn file_diff(payload: str, width: u64, color: bool) -> str {
+    if payload.is_empty() || payload.len() > 256*1024 { return "" }
+    let data = decode_file_diff(payload) catch { _ => return "" }
+    render_file_diff(data,width,color)
+}
+
+test "native file diff labels creation and escapes terminal control bytes" {
+    let create = r#"{"file":"a\u001bb","old":"","new":"first\nsecond\r\n","line":1,"operation":"create"}"#
+    assert file_diff(create,80,false) == "Create: a\\x1bb\n  1+ first\n  2+ second\\x0d\n"
+    let edit = r#"{"file":"note","old":"same\nold\n","new":"same\nnew\n","line":9,"operation":""}"#
+    assert file_diff(edit,80,false) == "Edit: note\n  9  same\n 10- old\n 10+ new\n"
+    assert file_diff("{}",80,false).is_empty()
+}

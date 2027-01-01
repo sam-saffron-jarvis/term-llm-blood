@@ -35,9 +35,11 @@ def encode(p):
 
 class Ask:
     def __init__(self,args=(),turns=None,gap=.10,start=.08,framing='chunked',split=0,tty=False,
-                 cols=80,rows=24,env=None,files=None,stdin=None,question='Summarize latency.',config_suffix=''):
+                 cols=80,rows=24,env=None,files=None,stdin=None,question='Summarize latency.',config_suffix='',cwd='.'):
         self.tmp=tempfile.TemporaryDirectory(prefix='ask-stream-')
-        self.root=Path(self.tmp.name)
+        self.root=Path(self.tmp.name).resolve()
+        workdir=(self.root/cwd).resolve()
+        assert workdir.is_relative_to(self.root)
         self.requests=[]
         self.stdout=self.stderr=b''
         self.offset=0
@@ -88,6 +90,7 @@ class Ask:
             assert path.is_relative_to(self.root)
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(content if isinstance(content,bytes) else content.encode())
+        workdir.mkdir(parents=True,exist_ok=True)
         child=dict(PATH='/usr/bin:/bin',TERM='xterm-256color',COLORTERM='truecolor',HOME=str(self.root),
                    XDG_CONFIG_HOME=str(config.parent),LC_ALL='C.UTF-8',SHELL='/bin/sh',TERM_LLM_SKIP_UPDATE_CHECK='1')
         child.update(env or {});child={k:v for k,v in child.items() if v is not None}
@@ -97,11 +100,11 @@ class Ask:
             self.pid,self.fd=pty.fork()
             if self.pid==0:
                 try:
-                    os.chdir(self.root);self.resize(cols,rows,0);os.execve(binary,argv,child)
+                    os.chdir(workdir);self.resize(cols,rows,0);os.execve(binary,argv,child)
                 finally: os._exit(127)
             self.fds[self.fd]='stdout'
         else:
-            self.proc=subprocess.Popen(argv,cwd=self.root,env=child,start_new_session=True,
+            self.proc=subprocess.Popen(argv,cwd=workdir,env=child,start_new_session=True,
                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             self.pid=self.proc.pid
             self.fd=self.proc.stdout.fileno();self.fds={self.fd:'stdout',self.proc.stderr.fileno():'stderr'}

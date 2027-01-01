@@ -16,11 +16,11 @@ static int valid_thinking(json_t *config) {
                      !strcmp(level, "XHIGH"));
 }
 
-/* Inputs are borrowed; the result is owned, as with pv_gemini_request. */
+/* Inputs are borrowed; the result is owned, as with provider_gemini_request. */
 json_t *gemini_delegated_body(json_t *body, json_t *entry, const char *thinking) {
-    if (!thinking || !*thinking) return pv_gemini_request(body, entry);
+    if (!thinking || !*thinking) return provider_gemini_request(body, entry);
     json_t *config = json_loads(thinking, JSON_REJECT_DUPLICATES, NULL);
-    json_t *out = valid_thinking(config) ? pv_gemini_request(body, entry) : NULL;
+    json_t *out = valid_thinking(config) ? provider_gemini_request(body, entry) : NULL;
     if (out) {
         json_t *generation = json_object_get(out, "generationConfig");
         if (!generation) {

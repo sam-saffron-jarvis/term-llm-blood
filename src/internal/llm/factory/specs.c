@@ -3,7 +3,7 @@
 /* Built-ins in Go providerspec display order. Roots are API prefixes, not
  * operation URLs. env is the registry's enabling variable (a host for Ollama).
  * Optional keys for compatible providers are resolved from the entry name. */
-const PvSpec pv_specs[] = {
+const ProviderSpec provider_specs[] = {
     {"anthropic",   "claude-sonnet-4-6",    "ANTHROPIC_API_KEY", "https://api.anthropic.com/v1",                  "anthropic", "api_key", 1},
     {"openai",      "gpt-6.1-sol",          "OPENAI_API_KEY",    "https://api.openai.com/v1",                     "responses", "api_key", 1},
     {"chatgpt",     "gpt-6.1-sol-medium",   NULL,                "https://chatgpt.com/backend-api/codex",         "chatgpt",   "oauth",   1},
@@ -30,13 +30,13 @@ const PvSpec pv_specs[] = {
 };
 
 /* A supported type, but not a built-in provider name. */
-static const PvSpec compatible = {
+static const ProviderSpec compatible = {
     "openai_compatible", NULL, NULL, NULL, "chat", "none", 1,
 };
 
-const PvSpec *pv_spec(const char *type) {
+const ProviderSpec *provider_spec(const char *type) {
     if (!type) return NULL;
-    for (const PvSpec *spec = pv_specs; spec->name; ++spec) {
+    for (const ProviderSpec *spec = provider_specs; spec->name; ++spec) {
         if (strcmp(spec->name, type) == 0) return spec;
     }
     return strcmp(compatible.name, type) == 0 ? &compatible : NULL;

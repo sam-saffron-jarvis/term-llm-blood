@@ -27,7 +27,7 @@ USAGE_TOTAL = USAGE_IN + USAGE_OUT
 def fragment_sse():
     def chunk(delta, finish_reason=None):
         return {
-            "id": "chatcmpl-a12-fragment",
+            "id": "chatcmpl-fragment",
             "object": "chat.completion.chunk",
             "created": 1,
             "model": "deepseek-v4.1-flash",

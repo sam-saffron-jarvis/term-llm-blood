@@ -7,12 +7,90 @@ pub const TRANSFER_DEFAULT_NS: u64 = 120000000000
 pub fn apply_paste(mut e: Edit, key: str) -> str {
     if key == "<paste-too-large>" { return "Paste exceeds 128 KiB; draft unchanged" }
     if !tui.chat.edit_insert_paste(mut e, key[7..]) { return "Paste exceeds draft limit; draft unchanged" }
+    if key.len() > 7 { e.pasted = true }
     ""
+}
+
+// Match Go's immediate interrupt heuristic: only explicit slash aliases
+// stop a busy turn. Ordinary prose, including "stop", remains steering.
+pub fn busy_input(mut s: State, physical: str) -> Result<(),str>
+needs { std.sys.Stdio, render.markdown.Parser } {
+    if s.side_helper { return tui.chat.side_busy_input(mut s, physical) }
+    if physical == "<eof>" { return .Err("exit") }
+    if s.paste.active || physical == "<ignore>" { return .Ok(()) }
+    tui.chat.reset_exit_key(mut s)
+    if physical == "<shift-tab>" { tui.chat.busy_approval_key(mut s); return .Ok(()) }
+    if tui.chat.busy_keyboard_copy(mut s, physical) { return .Ok(()) }
+    if s.panel == "inspect" { tui.chat.panel_key(mut s, physical); return .Ok(()) }
+    if physical == "<ctrl-c>" {
+        s.busy_stop = !s.queued.is_empty() || !s.live_commands.is_empty()
+        return .Err("interrupted")
+    }
+    if physical == "<ctrl-h>" {
+        tui.chat.completion_hide(mut s)
+        tui.chat.panel_open(mut s, "help")
+        return .Ok(())
+    }
+    if s.panel == "information" { tui.chat.information_input(mut s, physical); return .Ok(()) }
+    if !s.panel.is_empty() { tui.chat.panel_key(mut s, physical); return .Ok(()) }
+    let key = physical.clone()
+    if s.notice == "Queued message removed." { s.notice = "" }
+    if queue_key(mut s, key) { return .Ok(()) }
+    // Explicit cancellation wins over selecting a matching completion.
+    if key == "<enter>" && stop_command(s.edit.text) {
+        tui.chat.completion_hide(mut s)
+        tui.chat.edit_discard(mut s.edit)
+        s.busy_stop = true
+        return .Err("interrupted")
+    }
+    if tui.chat.inline_key(mut s, key) { return .Ok(()) }
+    match tui.chat.completion_key(mut s, key) {
+        .Consumed => return .Ok(()),
+        .Execute(line, separate) => {
+            let draft: Option<Edit> = if separate { .Some(s.edit.clone()) } else { .None }
+            let _ = tui.chat.busy_slash(mut s, line, true)
+            if draft is .Some(previous) { s.edit = previous.clone() }
+            return .Ok(())
+        },
+        .Ignored => {},
+    }
+    if key == "<ctrl-p>" { tui.chat.completion_palette(mut s); return .Ok(()) }
+    if key == "<esc>" {
+        if s.busy_can_rush && !s.queued.is_empty() { return .Err("steer now") }
+        s.busy_stop = !s.queued.is_empty() || !s.live_commands.is_empty()
+        return .Err("interrupted")
+    }
+    if key == "<ctrl-o>" { tui.chat.panel_open(mut s, "inspect"); return .Ok(()) }
+    if key == "<up>" || key == "<down>" {
+        let pos = s.edit.pos
+        let back = s.edit.back
+        let before = s.edit.text.clone()
+        let _ = tui.chat.main_edit(mut s.edit, key, s.cols, s.rows)
+        if pos == s.edit.pos && back == s.edit.back { let _ = tui.chat.chat_scroll_key(mut s, key) }
+        if before != s.edit.text { tui.chat.completion_refresh(mut s) }
+        return .Ok(())
+    }
+    if tui.chat.chat_scroll_key(mut s, key) { return .Ok(()) }
+    if key == "<ctrl-r>" && tui.chat.busy_model_command(mut s, key) { return .Ok(()) }
+    if key == "<enter>" {
+        let text = s.edit.text.clone()
+        if tui.chat.keep_bang_draft(mut s, text) { return .Ok(()) }
+        let line = text.trim()
+        if !line.ends_with("\\") && tui.chat.busy_slash(mut s, line.clone()) { return .Ok(()) }
+    }
+    let before = s.edit.text.clone()
+    transfer_input(mut s, key)
+    if key.starts_with("<paste>") { tui.chat.completion_hide(mut s) }
+    else if before != s.edit.text { tui.chat.completion_refresh(mut s) }
+    if before != s.edit.text { s.selection = tui.chat.Selection {} }
+    .Ok(())
 }
 
 // Keep busy input local: scroll the transcript, toggle details, or edit
 // the next draft without submitting it or dispatching modal shortcuts.
-pub fn transfer_input(mut s: State, key: str) {
+priv fn transfer_input(mut s: State, key: str) {
+    if s.notice == "Queued message removed." { s.notice = "" }
+    if queue_key(mut s, key) { return }
     if key == "<paste-too-large>" || key.starts_with("<paste>") {
         let warning = apply_paste(mut s.edit, key)
         if !warning.is_empty() { s.notice = move warning }
@@ -26,13 +104,19 @@ pub fn transfer_input(mut s: State, key: str) {
             s.details = !s.details
             // Do not mask progress, cancellation hints, or the next idle footer.
         },
-        "<enter>" => {},
-        _ => { let _ = tui.chat.chat_edit(mut s.edit, key) },
+        "<enter>" => {
+            let line = s.edit.text.trim()
+            if line.ends_with("\\") {
+                let draft = "${line[..line.len()-1]}\n"
+                tui.chat.edit_replace(mut s.edit, 0, s.edit.text.len(), draft)
+            } else { enqueue(mut s) }
+        },
+        _ => { let _ = tui.chat.main_edit(mut s.edit, key, s.cols, s.rows) },
     }
 }
 
 pub fn transfer(watcher: std.sys.SignalWatcher, mut s: State, base: str, body: str, followup: bool = false) -> Result<app.ask.Stream,str>
-needs { image.Native, render.markdown.Parser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { image.Native, mcp.Native, session.Native, render.markdown.Parser, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     transfer_inner(watcher, mut s, base, body, followup) catch {
         std.sys.IoError { .. } => .Err("live provider request failed: I/O error"),
         providerhttp.HttpError.Timeout => .Err("chat timeout: deadline exceeded"),
@@ -44,11 +128,17 @@ needs { image.Native, render.markdown.Parser, std.sys.Net, std.sys.Poll, std.sys
 }
 
 priv fn transfer_inner(watcher: std.sys.SignalWatcher, mut s: State, base: str, body: str, followup: bool) -> Result<app.ask.Stream,str>
-needs { image.Native, render.markdown.Parser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc }
+needs { image.Native, mcp.Native, session.Native, render.markdown.Parser, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc }
 fails { std.sys.IoError, providerhttp.HttpError } {
-    if llm.factory.stream(base) { return providers.chatgpt.chat(watcher,mut s,base,body,followup) }
+    let body = tui.chat.cache_wire(mut s, body, std.sys.Clock.now())
+    let wire = match providers.chatgpt.parallel_body(base, body) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if llm.factory.stream(base) {
+        let wire = llm.engine.web_wire(wire,s.native_search && !s.web_muted && s.launch_provider == s.provider)
+        return providers.chatgpt.chat(watcher,mut s,base,wire,followup)
+    }
+    let wire = tui.chat.compat_effort_wire(s, wire)?
     let endpoint = providerhttp.parse_chat_url(base)?
-    let request = providerhttp.json_request(endpoint, body)?
+    let request = providerhttp.json_request(endpoint, wire)?
     let poll = std.sys.Poll.open()?
     defer { try std.sys.Poll.close(mut poll) }
     if std.sys.Signals.poll_fd(watcher) is .Some(signal_fd) {
@@ -75,9 +165,10 @@ fails { std.sys.IoError, providerhttp.HttpError } {
     s.activity = std.sys.Clock.now()
     let last_draw: u64 = 0
     loop {
-        if std.sys.Signals.try_recv(watcher)?.is_some() { return .Err("exit") }
+        if std.sys.Signals.try_recv(watcher)?.is_some() { return .Err("cancelled") }
         let now = std.sys.Clock.now()
         if now - s.start >= timeout { return .Err("chat timeout: deadline exceeded") }
+        let _ = app.serve.childlifecycle.chat_terminal_approval(watcher, mut s, s.start + timeout)?
         // The same tick services spinner animation and window size changes
         // even when neither the provider nor stdin is readable.
         if last_draw == 0 || now - last_draw >= TRANSFER_TICK_NS {
@@ -89,7 +180,7 @@ fails { std.sys.IoError, providerhttp.HttpError } {
         let wait = if stream.done { 0 } else { std.num.min(TRANSFER_TICK_NS, timeout - (before_wait - s.start)) }
         events.clear()
         std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
-        if std.sys.Signals.try_recv(watcher)?.is_some() { return .Err("exit") }
+        if std.sys.Signals.try_recv(watcher)?.is_some() { return .Err("cancelled") }
         let ready = false
         let read_key = false
         for event in events {
@@ -97,15 +188,13 @@ fails { std.sys.IoError, providerhttp.HttpError } {
                 if event.error || event.hangup { return .Err("exit") }
                 if event.readable {
                     read_key = true
-                    let key = match tui.chat.chat_key() { .Ok(value) => value, .Err(_) => return .Err("exit") }
-                    if key == "<eof>" { return .Err("exit") }
-                    if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
-                    transfer_input(mut s, key)
+                    let key = match tui.chat.editor_key(mut s.paste) { .Ok(value) => value, .Err(_) => return .Err("exit") }
+                    let _ = busy_provider_input(mut s, key)?
                 }
             } else if event.token.raw == token.raw { ready = true }
         }
         // Drain input already queued at completion without waiting for new
-        // keystrokes; a queued Enter still belongs to the busy screen.
+        // keystrokes; the idle loop handles any line entered here.
         if stream.done {
             if read_key { continue }
             return .Ok(move stream)
@@ -132,6 +221,7 @@ fails { std.sys.IoError, providerhttp.HttpError } {
             },
         }
         let result = app.ask.parse_bytes(mut out, mut stream, rx.view_of(), n == 0, mut cursor, 1)
+        tui.chat.reasoning_live(mut s, stream)
         s.stream_tokens = stream.output_tokens
         if stream.turn.content.len() != s.partial.len() {
             s.partial = stream.turn.content.clone()
@@ -156,7 +246,6 @@ test "chat streaming accepts bounded paging and wheel scrolling without altering
     assert s.scroll == 18
     transfer_input(mut s, "<page-down>")
     assert s.scroll == 0
-    transfer_input(mut s, "<enter>")
     assert s.edit.text == "next draft"
     assert s.edit.pos == "next draft".len()
 }

@@ -1,0 +1,148 @@
+namespace tui.chat
+
+priv const HANDOVER_BUDGET: u64 = 12000
+priv const HANDOVER_TRIGGER: str = "Create the handover briefing now."
+priv const HANDOVER_POLICY: str = r#"You are handing over this conversation to a different agent ({{ source }} -> {{ target }}). Create a structured handover briefing that the new agent can use to continue the work.
+
+Your handover document must include:
+1. **Objective** — what the user is trying to accomplish
+2. **Work Completed** — what was explored, discussed, and decided (chronologically)
+3. **Current State** — exact files involved, errors found, test results, what's in progress
+4. **Pending Tasks** — what still needs to be done, in priority order
+5. **Key Context** — file paths, function names, config values, constraints, user preferences
+
+Be specific and concrete — include exact file paths, function names, error messages, and code snippets when relevant. The new agent has no other context beyond this document.
+
+Aim for roughly 800–1200 words. Prioritize exact current state, pending work, file paths, function names, errors, test results, and constraints. Remove narrative detail before removing facts needed to continue."#
+
+priv fn handover_source(s: app.chat.State) -> str {
+    if s.agent_label.is_empty() { "default" } else { s.agent_label.clone() }
+}
+
+priv fn handover_brief(mut s: app.chat.State, ctx: CommandContext, target: str) -> Result<str,str>
+needs { image.Native, mcp.Native, render.markdown.Parser, session.Native, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    let settled = false
+    for row in s.history {
+        if row.role == "assistant" && !row.failed { settled = true; break }
+    }
+    if !settled { return .Ok("(No prior conversation to hand over.)") }
+    let directive = HANDOVER_POLICY.replace("{{ source }}",handover_source(s)).replace("{{ target }}",target)
+    let fold = llm.engine.fold_developer(s.base,ctx.cfg.provider_json)
+    let body = llm.engine.developer_context(app.chat.chat_request(s,HANDOVER_TRIGGER)?,s.developer_context,fold)?
+    let body = handover_wire(body,directive,fold)?
+    let native_search = s.native_search
+    let retained_partial = s.partial.clone()
+    let old_start = s.start
+    let old_activity = s.activity
+    let old_tokens = s.stream_tokens
+    s.native_search = false
+    s.busy = true
+    s.partial = ""
+    s.start = std.sys.Clock.now()
+    s.activity = s.start
+    s.notice = "Handover"
+    s.stream_tokens = 0
+    defer {
+        s.native_search = native_search
+        s.busy = false
+        s.partial = move retained_partial
+        s.start = old_start
+        s.activity = old_activity
+        s.stream_tokens = old_tokens
+    }
+    let base = s.base.clone()
+    let answer = app.chat.transfer(ctx.watcher,mut s,base,body)?
+    if !answer.turn.tool_calls.is_empty() || answer.turn.content.trim().is_empty() {
+        return .Err("handover produced no briefing")
+    }
+    // Its displayed document and the persisted recipient context have the
+    // same bounded, cleaned content. A briefing is data, not a local command.
+    .Ok(session.safe_text(answer.turn.content,HANDOVER_BUDGET))
+}
+
+priv fn handover_profile(cfg: cmd.CliConfig, name: str) -> Result<agents.profile.AgentProfile,str>
+needs { agents.profile.Native, std.sys.Env } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || app.chat.command_label(name) != name {
+        return .Err("Agent not found.")
+    }
+    agents.find_chat(cfg,name)
+}
+
+priv fn handle_handover(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, agents.profile.Native, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    if s.busy || ctx.active_children || codemode.has_chat_cells(s) {
+        s.notice = "Cannot handover while work is active. Wait for it to finish."
+        return .Ok(.Handled)
+    }
+    if ctx.pasted {
+        s.notice = "Type /handover directly to review and confirm a handover."
+        return .Ok(.Handled)
+    }
+    if call.args.is_empty() {
+        s.notice = "Usage: /handover @agent [provider:model]"
+        return .Ok(.Handled)
+    }
+    if s.session_db.is_empty() {
+        s.notice = "Handover requires session storage. Enable sessions to use /handover."
+        return .Ok(.Handled)
+    }
+    let token = call.args[0]
+    let name = if token.starts_with("@") { token[1..].clone() } else { token.clone() }
+    let provider = if call.args.len() > 1 { call.args[1].clone() } else { "" }
+    if !provider.is_empty() && !provider.contains(":") {
+        let cleaned = app.chat.command_label(provider)
+        s.notice = "Invalid provider format: $cleaned (expected provider:model)"
+        return .Ok(.Handled)
+    }
+    let profile = match handover_profile(ctx.cfg,name) {
+        .Ok(value) => move value,
+        .Err(error) => { s.notice = "Failed to load agent @${app.chat.command_label(name)}: ${app.chat.command_label(error)}"; return .Ok(.Handled) },
+    }
+    let source = if s.agent_label.is_empty() { agents.profile.AgentProfile {} }
+        else { match handover_profile(ctx.cfg,s.agent_label) { .Ok(p) => move p, .Err(_) => agents.profile.AgentProfile {} } }
+    if profile.handover_script_declared || source.handover_mode == "script" {
+        s.notice = "This handover requires an agent script. Native chat does not run handover scripts."
+        return .Ok(.Handled)
+    }
+    let (route_provider,route_model) = match handover_route(s,ctx.cfg,profile,provider) {
+        .Ok(value) => move value,
+        .Err(error) => { s.notice = "Handover rejected: $error"; return .Ok(.Handled) },
+    }
+    let route = "$route_provider:$route_model"
+    if goal_pause_local(mut s,"paused for handover") is .Err(error) {
+        s.notice = "Cannot pause the goal for handover: $error"
+        return .Ok(.Handled)
+    }
+    let document = if source.handover_mode == "light" {
+        handover_last_reply(s)
+    } else {
+        match handover_brief(mut s,ctx,profile.name) {
+            .Ok(value) => value.clone(),
+            .Err("exit") => return .Ok(.Exit),
+            .Err("cancelled") => return .Err("cancelled"),
+            .Err("interrupted") => { s.notice = "Handover cancelled."; return .Ok(.Handled) },
+            .Err(error) => { s.notice = "Handover failed: ${app.chat.command_label(error)}"; return .Ok(.Handled) },
+        }
+    }
+    // Only a fresh keystroke after the preview may consent. A partial paste
+    // still belongs to its original input owner; do not reinterpret its suffix.
+    if s.paste.active || s.paste.opener != 0 || mcp.Native.prompt() == 0 {
+        s.notice = "Cannot read a fresh handover confirmation. Retry /handover."
+        return .Ok(.Handled)
+    }
+    s.handover = app.chat.Handover { target: name, provider: move route, document: move document }
+    panel_open(mut s,"handover")
+    .Ok(.Handled)
+}
+
+priv fn handover_last_reply(s: app.chat.State) -> str {
+    let i = s.history.len()
+    while i > 0 {
+        i -= 1
+        let reply = s.history[i]
+        if reply.role == "assistant" && !reply.failed && !reply.text.trim().is_empty() {
+            return session.safe_text(reply.text,HANDOVER_BUDGET)
+        }
+    }
+    "(No assistant response to hand over.)"
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline B8j executable differential: yaml_options_parity.py ABS_BINARY go|b8i|b8j.
+"""Offline YAML options executable differential: yaml_options_parity.py ABS_BINARY go|previous|current.
 
 Each case uses a fresh standalone executable copy and disposable loopback
 origins. This verifies specific native transports, not a live service.
@@ -108,7 +108,7 @@ def drive(binary, mode, case, option, *, requires_sdk=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8i', 'b8j'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -117,15 +117,15 @@ def main():
     for case in WIRES:
         for option in NATIVE_CASES:
             drive(args.binary, args.mode, case, option,
-                  requires_sdk=args.mode == 'b8i' and option != 'ordinary')
+                  requires_sdk=args.mode == 'previous' and option != 'ordinary')
         # HTTP is not a safe native file-token authority. Go allows it on
         # loopback; candidate policy deliberately retains the SDK sibling.
         drive(args.binary, args.mode, case, 'file+http', requires_sdk=args.mode != 'go')
     # The remaining codecs use different authentication headers. The same
     # scoped attribution must cover those inference requests too.
     for case in (CASES[2], CASES[3]):  # Gemini and Messages
-        drive(args.binary, args.mode, case, 'tag+models', requires_sdk=args.mode == 'b8i')
-    if args.mode == 'b8j':
+        drive(args.binary, args.mode, case, 'tag+models', requires_sdk=args.mode == 'previous')
+    if args.mode == 'current':
         for option in ('alias', 'mapped-models'):
             drive(args.binary, args.mode, WIRES[1], option, requires_sdk=True)
 

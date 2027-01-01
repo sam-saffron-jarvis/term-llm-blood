@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor validates duplicates only within recognized HTTP header maps."""
+"""Doctor validates duplicates only within recognized HTTP header maps."""
 
 import json
 from pathlib import Path
@@ -9,13 +9,13 @@ import tempfile
 
 
 BASE = "default_provider: ollama\n"
-HEADER = "X-A52-Synthetic-Fixture"
-FIRST = "a52-synthetic-header-value-one"
-SECOND = "a52-synthetic-header-value-two"
+HEADER = "X-Synthetic-Fixture"
+FIRST = "synthetic-header-value-one"
+SECOND = "synthetic-header-value-two"
 
 
 def check_headers(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-headerscli-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="headerscli-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",
@@ -84,7 +84,7 @@ providers:
         check("case-distinct environment keys", f"""\
 providers:
   ollama:
-    env: {{A52_SYNTHETIC_ENV: {FIRST}, a52_synthetic_env: {SECOND}}}
+    env: {{SYNTHETIC_ENV: {FIRST}, synthetic_env: {SECOND}}}
 """)
         check("unrecognized header map", f"""\
 fixture_unknown:

@@ -1,0 +1,210 @@
+namespace agents
+
+// agent.yaml as `ask` reads it: every key Go's agent schema accepts. A key is
+// applied, or reported as unsupported, or inert in Go too. None grants more
+// than it does in Go.
+
+// Go's built-in tool names that Blood does not offer.
+priv const ABSENT_TOOLS: str = "activate_skill,live_settings,search_skills,session_read,session_search,ui_activate_extensions,ui_extensions,ui_get_source,hub_delegate,hub_discover"
+
+priv fn note(mut p: agents.profile.AgentProfile, what: str) {
+    if !has(p.run.unsupported.view_of(), what) { p.run.unsupported.push(what.clone()) }
+}
+
+priv fn texts(value: std.json.Cursor, what: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    if value.kind()? == .Null { return .Ok(move out) }
+    let invalid = "agent $what must be a list of strings"
+    if value.kind()? != .Array { return .Err(move invalid) }
+    let cursor = value.clone()
+    while (cursor.next_elem()?) is .Some(item) {
+        if item.kind()? != .Str { return .Err(move invalid) }
+        out.push(item.as_str()?)
+    }
+    .Ok(move out)
+}
+
+// Whether a value asks for anything: absent, empty, false and zero do not.
+priv fn declared(value: std.json.Cursor) -> bool fails { std.json.Bad } { !inert(value)? }
+
+pub fn ask_tool_list(value: std.json.Cursor) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    for raw in (texts(value, "tool list")?)? {
+        let name = if raw == "show_image" { "show_media" } else { raw.clone() }
+        if !tools.local_tool_name(name) && !tools.local_script(name) &&
+            !tools.local_contains(ABSENT_TOOLS, name) {
+            return .Err("agent tool restriction names an unsupported tool")
+        }
+        names.push(move name)
+    }
+    .Ok(move names)
+}
+
+priv fn object(value: std.json.Cursor, what: str) -> Result<bool,str> fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => .Ok(false),
+        .Object => .Ok(true),
+        _ => .Err("agent $what must be a mapping"),
+    }
+}
+
+priv fn ask_tools(mut p: agents.profile.AgentProfile, value: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    if !(object(value, "tools")?)? { return .Ok(true) }
+    let cursor = value.clone()
+    while (cursor.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "enabled" => p.enabled = (ask_tool_list(field.value)?)?,
+            "disabled" => p.disabled = (ask_tool_list(field.value)?)?,
+            "custom" => { if declared(field.value)? { note(mut p, "custom tools") } },
+            _ => note(mut p, "unknown tools key"),
+        }
+    }
+    if !p.enabled.is_empty() && !p.disabled.is_empty() { return .Err("agent tools.enabled and tools.disabled cannot both be nonempty") }
+    .Ok(true)
+}
+
+priv fn ask_shell(mut p: agents.profile.AgentProfile, value: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    if !(object(value, "shell")?)? { return .Ok(true) }
+    let cursor = value.clone()
+    while (cursor.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "allow" => {
+                p.run.shell_allow = (texts(field.value, "shell.allow")?)?
+                for pattern in p.run.shell_allow {
+                    if !shellcmd.valid_pattern(pattern) { return .Err("agent shell.allow has an invalid pattern") }
+                }
+            },
+            // Go records auto_run; it does not change what needs approval.
+            "auto_run" => {},
+            "scripts" => {
+                if !(object(field.value, "shell.scripts")?)? { continue }
+                let scripts = field.value.clone()
+                while (scripts.next_field()?) is .Some(script) {
+                    let command = string(script.value)?
+                    if !command.is_empty() { p.run.shell_scripts.push(move command) }
+                }
+            },
+            _ => note(mut p, "unknown shell key"),
+        }
+    }
+    .Ok(true)
+}
+
+priv fn ask_spawn(mut p: agents.profile.AgentProfile, value: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    if !(object(value, "spawn")?)? { return .Ok(true) }
+    let cursor = value.clone()
+    while (cursor.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "allowed_agents" => p.run.spawn_agents = (texts(field.value, "spawn.allowed_agents")?)?,
+            "max_parallel" => p.run.spawn_parallel = int(field.value)?,
+            "max_swarm_parallel" => p.run.spawn_swarm_parallel = int(field.value)?,
+            "max_depth" => p.run.spawn_depth = int(field.value)?,
+            "timeout" => p.run.spawn_timeout = int(field.value)?,
+            "agent_models" => {
+                if (object(field.value, "spawn.agent_models")?)? {
+                    let models = field.value.clone()
+                    while (models.next_field()?) is .Some(model) {
+                        p.run.spawn_models.insert(model.key_str()?, string(model.value)?)
+                    }
+                }
+            },
+            _ => note(mut p, "unknown spawn key"),
+        }
+    }
+    .Ok(true)
+}
+
+priv fn ask_mcp(mut p: agents.profile.AgentProfile, value: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    if value.kind()? == .Null { return .Ok(true) }
+    if value.kind()? != .Array { return .Err("agent mcp must be a list of servers") }
+    let cursor = value.clone()
+    while (cursor.next_elem()?) is .Some(item) {
+        if item.kind()? != .Object { return .Err("agent mcp must be a list of servers") }
+        if item.opt_field("name")? is .Some(name) {
+            let server = string(name)?
+            if server.contains(",") { return .Err("agent mcp server names cannot contain commas") }
+            if !server.is_empty() && !has(p.run.mcp.view_of(), server) { p.run.mcp.push(move server) }
+        }
+    }
+    .Ok(true)
+}
+
+// Returns whether `ask` handled the key; the shared decoder takes the rest.
+pub fn ask_field(mut p: agents.profile.AgentProfile, key: str, value: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    match key {
+        "tools" => { let _ = (ask_tools(mut p, value)?)? },
+        "shell" => { let _ = (ask_shell(mut p, value)?)? },
+        "spawn" => { let _ = (ask_spawn(mut p, value)?)? },
+        "mcp" => { let _ = (ask_mcp(mut p, value)?)? },
+        "read" => {
+            if (object(value, "read")?)? && value.opt_field("dirs")? is .Some(dirs) {
+                p.run.read_dirs = (texts(dirs, "read.dirs")?)?
+            }
+        },
+        "include" => p.run.include = (texts(value, "include")?)?,
+        "allowed_models" => p.allowed_models = (model_list(value)?)?,
+        "workspace" => {
+            match string(value)? {
+                "" | "auto" => {},
+                "none" => p.run.workspace_none = true,
+                _ => return .Err("invalid workspace policy (valid: auto, none)"),
+            }
+        },
+        "agents_md" => return .Ok(false),
+        "memory" => {
+            if (object(value, "memory")?)? {
+                let cursor = value.clone()
+                while (cursor.next_field()?) is .Some(field) {
+                    if declared(field.value)? { note(mut p, "memory insights") }
+                }
+            }
+        },
+        "search" => return .Ok(false),
+        "time_grounding" => p.time_grounding = if value.kind()? == .Null { false } else { value.as_bool()? },
+        "session_history" | "output" | "output_tool" | "on_complete" | "enable_handover" => {
+            if declared(value)? { note(mut p, key) }
+        },
+        "handover_mode" | "handover_script" => { if declared(value)? { note(mut p, "handover settings") } },
+        // Per-platform developer messages; `ask` is none of those platforms.
+        "platform_messages" => { let _ = (object(value, "platform_messages")?)? },
+        "project_instructions" => {},
+        "name" | "description" | "provider" | "model" | "default_prompt" | "max_turns" | "skills" | "gist_id" => return .Ok(false),
+        // Go ignores keys it does not know.
+        _ => note(mut p, "unknown key $key"),
+    }
+    .Ok(true)
+}
+
+test "ask reads every Go agent key and reports what it cannot provide" {
+    let fields = r#"{"name":"full","tools":{"enabled":["read_file","show_image","session_search"],"custom":[{"name":"x"}]},
+        "shell":{"allow":["git status"],"auto_run":true,"scripts":{"a":"git log -1"}},"read":{"dirs":["/d"]},
+        "spawn":{"max_parallel":2,"allowed_agents":["codebase"],"agent_models":{"codebase":"fast"},"max_depth":1,"timeout":9,"max_swarm_parallel":4},
+        "mcp":[{"name":"one","command":"ignored"}],"include":["extra.md"],"workspace":"none","search":true,
+        "output_tool":{"name":"o","param":"p"},"on_complete":"x","session_history":true,"agents_md":"true",
+        "enable_handover":true,"handover_mode":"file","memory":{"insights_expansion":true},"allowed_models":["ollama:*"],
+        "platform_messages":{"web_developer_message":"w"},"gist_id":"g","skills":"none","max_turns":3,"mystery":1}"#
+    let p = decode_ask("full", "user", fields, "system").value()?
+    assert p.enabled.len() == 3 && p.enabled[1] == "show_media" && p.max_turns == 3
+    assert p.run.shell_allow.len() == 1 && p.run.shell_scripts[0] == "git log -1" && p.run.read_dirs[0] == "/d"
+    assert p.run.spawn_parallel == 2 && p.run.spawn_agents[0] == "codebase" && p.run.mcp.len() == 1
+    assert p.run.include[0] == "extra.md" && p.run.workspace_none && p.allowed_models.len() == 1 && p.agents_md == "true"
+    assert p.run.spawn_depth == 1 && p.run.spawn_timeout == 9 && p.run.spawn_swarm_parallel == 4
+    assert p.run.spawn_models.get("codebase")? == "fast"
+    assert p.run.search == .Some(true)
+    for what in ["custom tools", "output_tool", "on_complete", "session_history",
+        "enable_handover", "handover settings", "memory insights", "unknown key mystery"] {
+        assert has(p.run.unsupported.view_of(), what)
+    }
+    // The strict decoder used elsewhere still refuses what it cannot enforce.
+    assert decode("full", "user", fields, "system").is_err()
+}
+
+test "ask refuses malformed settings and tools Go does not know" {
+    for fields in [r#"{"tools":{"enabled":["nonsense"]}}"#, r#"{"tools":{"enabled":["shell"],"disabled":["grep"]}}"#,
+        r#"{"shell":{"allow":["git ["]}}"#, r#"{"shell":{"allow":"git"}}"#, r#"{"read":{"dirs":[1]}}"#,
+        r#"{"workspace":"all"}"#, r#"{"mcp":["x"]}"#, r#"{"spawn":[1]}"#, r#"{"allowed_models":["x"]}"#] {
+        assert decode_ask("x", "user", fields, "").is_err()
+    }
+    let empty = decode_ask("x", "user", r#"{"tools":{"enabled":[]},"shell":null,"mcp":[]}"#, "").value()?
+    assert empty.enabled.is_empty() && empty.run.unsupported.is_empty()
+}

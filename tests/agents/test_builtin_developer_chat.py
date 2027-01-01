@@ -4,11 +4,12 @@
 import json
 
 from chat_driver import Chat
+from developer_context_fixture import authored_user, offers_plan
 
 
 MODEL = "qwen3.5:9b"
 PREFERRED_MODEL = "gemini-4-neon-high"
-FALLBACK_SYSTEM = "A09-FALLBACK-INSTRUCTIONS"
+FALLBACK_SYSTEM = "FALLBACK-INSTRUCTIONS"
 CONFIG = f"""\
 chat:
   instructions: {FALLBACK_SYSTEM}
@@ -26,10 +27,19 @@ FIRST = "Check line 2 of the workspace note."
 SECOND = "What did you check?"
 FIRST_REPLY = "Checked the requested line."
 SECOND_REPLY = "I checked line two."
-CALL_ID = "a09-note"
-SELECTED = "a09-selected-note"
-UNSELECTED = "a09-private-note"
-NATIVE_TOOLS = {"read_file", "write_file", "edit_file", "glob", "grep", "shell", "ask_user"}
+CALL_ID = "note"
+SELECTED = "selected-note"
+UNSELECTED = "private-note"
+# Pinned Go internal/agents/builtin/developer/agent.yaml enables code mode,
+# agent spawning and search; the runtimes attach the corresponding lifecycle
+# and workspace tools when those capabilities are active.
+DEVELOPER_TOOLS = {
+    "read_file", "write_file", "edit_file", "glob", "grep", "shell", "ask_user",
+    "view_image", "inspect_media", "show_media", "image_generate", "update_plan",
+    "spawn_script", "wait_script", "cancel_script", "spawn_agent", "wait_agent",
+    "cancel_agent", "continue_agent", "list_agents", "manage_workspace",
+    "read_url", "web_search", "session_read", "session_search",
+}
 
 
 def dialogue(request):
@@ -72,9 +82,7 @@ def check_developer_chat():
             for tool in request["tools"]:
                 assert tool["type"] == "function", tool
                 functions.add(tool["function"]["name"])
-            # The embedded role supplies native tools, not script/agent, web,
-            # skill discovery or other capabilities from the Go manifest.
-            assert {"read_file", "edit_file"} <= functions <= NATIVE_TOOLS, functions
+            assert {"read_file", "edit_file", "spawn_script", "spawn_agent"} <= functions <= DEVELOPER_TOOLS, functions
             prompts = [m["content"] for m in request["messages"] if m["role"] == "system"]
             assert len(prompts) == 1, prompts
             assert SYSTEM_INTRO in prompts[0] and SYSTEM_MISSION in prompts[0], prompts
@@ -84,7 +92,9 @@ def check_developer_chat():
                 assert private not in wire, (private, wire)
         assert systems[0] == systems[1] == systems[2], systems
 
-        assert dialogue(initial) == dialogue(continuation) == [("user", FIRST)]
+        head, = dialogue(initial)
+        assert head[0] == "user" and authored_user(head[1], plan=offers_plan(initial)) == FIRST
+        assert dialogue(continuation) == [head]
         assert continuation["messages"][:-2] == initial["messages"]
         assistant, result = continuation["messages"][-2:]
         assert assistant["role"] == "assistant", assistant
@@ -94,7 +104,7 @@ def check_developer_chat():
         assert json.loads(call["function"]["arguments"]) == arguments, call
         assert result["role"] == "tool" and result["content"] == f"2: {SELECTED}", result
         assert SELECTED not in json.dumps(initial), initial
-        assert dialogue(followup) == [("user", FIRST), ("assistant", FIRST_REPLY), ("user", SECOND)]
+        assert dialogue(followup) == [head, ("assistant", FIRST_REPLY), ("user", SECOND)]
 
         for private in (SYSTEM_INTRO, SYSTEM_MISSION, FALLBACK_SYSTEM, PREFERRED_MODEL, UNSELECTED):
             assert private not in chat.text, (private, chat.text[-900:])

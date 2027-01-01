@@ -11,7 +11,7 @@ import threading
 import wave
 
 
-CANARY = 'a47-private-endpoint-marker'
+CANARY = 'private-endpoint-marker'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -53,7 +53,7 @@ def rejected_cases(origin, authority):
         ('encoded dot segment', f'{origin}/fixture/%2e%2E/{CANARY}'),
         ('dot segment', f'{origin}/fixture/./{CANARY}'),
         ('parent segment', f'{origin}/fixture/../{CANARY}'),
-        ('environment placeholder', f'{origin}/fixture/$A47_ENDPOINT/{CANARY}'),
+        ('environment placeholder', f'{origin}/fixture/$FIXTURE_ENDPOINT/{CANARY}'),
     ):
         yield label, root, None
     yield 'invalid url must win over base_url', origin + '/fixture', f'https://{authority}/{CANARY}'
@@ -127,6 +127,6 @@ if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
     executable = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a47-endpoint-') as temp:
+    with tempfile.TemporaryDirectory(prefix='endpoint-') as temp:
         main(executable, Path(temp))
     print('OK: unsafe local transcription roots rejected without connecting or disclosure')

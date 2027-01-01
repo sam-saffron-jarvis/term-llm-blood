@@ -87,7 +87,7 @@ def check(source):
 
         do_GET = do_POST = respond
 
-    with TemporaryDirectory(prefix="a34-tagfile-") as tmp, HTTPServer(("127.0.0.1", 0), Peer) as peer:
+    with TemporaryDirectory(prefix="tagfile-") as tmp, HTTPServer(("127.0.0.1", 0), Peer) as peer:
         root = Path(tmp).resolve()
         exe, home, empty_path = root / "term-llm", root / "home", root / "bin"
         shutil.copy2(source, exe)

@@ -79,7 +79,7 @@ char *cm_tool_reply(const char *text, bool is_error, bool timed_out) {
     if (json_object_set_new(reply, "text", value) == 0 &&
         json_object_set_new(reply, "isError", json_boolean(is_error)) == 0 &&
         json_object_set_new(reply, "timedOut", json_boolean(timed_out)) == 0)
-        wire = json_dumps(reply, JSON_COMPACT);
+        wire = json_dumps(reply, JSON_COMPACT | JSON_SORT_KEYS);
     json_decref(reply);
 
     if (wire && strlen(wire) > CM_MAX_REPLY) {

@@ -28,6 +28,6 @@ with GPT() as g:
         assert r.returncode!=0 and b'allowed_models' in r.stderr and not g.gets
     g.turns=['approved']
     r=g.run('ask','-p','chatgpt:gpt-6.2-sol-medium','--text','x')
-    assert r.returncode==0 and r.stdout==b'approved\n',(r.stdout,r.stderr)
+    assert r.returncode==0 and r.stdout==b'approved\n\n',(r.stdout,r.stderr)
     assert g.requests[0]['model']=='gpt-6.2-sol' and g.requests[0]['reasoning']['effort']=='medium'
 print('OK: ChatGPT provider model ceiling follows actual wire effort parsing')

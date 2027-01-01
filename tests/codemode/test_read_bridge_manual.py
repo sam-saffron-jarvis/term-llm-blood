@@ -16,7 +16,7 @@ import json
 from chat_driver import Chat
 
 
-CANARY = "N07_MANUAL_CANARY_26"
+CANARY = "MANUAL_CANARY_26"
 FILE_NAME = "manual-canary.txt"
 PROMPT = "manual prompt traffic"
 REPLY = "Manual model reply."

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: exercise doctor output with unsafe keys and JSON-escaped keys."""
+"""Exercise doctor output with unsafe keys and JSON-escaped keys."""
 
 import json
 from pathlib import Path
@@ -8,14 +8,14 @@ import sys
 import tempfile
 
 
-UNSAFE_KEY_MARKER = "a52-hidden-key"
-VALUE_MARKER = "a52-hidden-scalar"
+UNSAFE_KEY_MARKER = "hidden-key"
+VALUE_MARKER = "hidden-scalar"
 ESCAPED_CONTROLS = (r"\n", r"\t", r"\u0085", r"\u009b", r"\u202e", r"\u2066",
                     r"\u2028", r"\u2029")
 
 
 def check_controls(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-control-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="control-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",
@@ -60,7 +60,7 @@ def check_controls(exe):
                 else:
                     assert output.strip(), (escape, "no human diagnostic")
 
-        key = 'a52-unknown-key-with-"double-quotes"-and-\\backslash'
+        key = 'unknown-key-with-"double-quotes"-and-\\backslash'
         quoted_key = json.dumps(key)
         result = run(quoted_key, "--json")  # JSON string syntax is valid YAML here.
         assert result.returncode == 0, result.returncode

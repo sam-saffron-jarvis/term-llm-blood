@@ -11,7 +11,7 @@ import tempfile
 def check(binary):
     binary = Path(binary)
     assert binary.is_absolute(), "pass the absolute path to term-llm"
-    with tempfile.TemporaryDirectory(prefix="a51-interop-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="interop-") as tmp:
         root = Path(tmp)
         home, xdg, scratch = (root / name for name in ("home", "xdg", "tmp"))
         for directory in (home, xdg, scratch):

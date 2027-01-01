@@ -12,9 +12,9 @@ import threading
 
 
 NAME = "openrouter"
-MODEL = "fixture-a33-model"
+MODEL = "fixture-model"
 TOKEN = "synthetic-fixture-token-1234"
-DETAIL = "fixture-private-a33-upstream-detail"
+DETAIL = "fixture-private-upstream-detail"
 ANSWER = "Synthetic delegated answer."
 DISCOVERY = "/_proxy/client/v2/providers"
 MOUNT = f"/fixture/{NAME}/"
@@ -23,7 +23,7 @@ CHAT = MOUNT + "chat/completions"
 
 def chunk(delta, finish=None):
     data = {
-        "id": "chatcmpl-a33", "object": "chat.completion.chunk", "model": MODEL,
+        "id": "chatcmpl", "object": "chat.completion.chunk", "model": MODEL,
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
     }
     return b"data: " + json.dumps(data).encode() + b"\n\n"
@@ -92,7 +92,7 @@ def check(binary, case):
         # Catch any attempted external HTTPS fallback without forwarding it.
         do_CONNECT = do_GET
 
-    with tempfile.TemporaryDirectory(prefix="a33-status-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="status-") as tmp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(tmp)
         env = {"TERM": "dumb", "NO_COLOR": "1", "LC_ALL": "C.UTF-8",
@@ -138,7 +138,7 @@ proxy:
     assert TOKEN not in output and DETAIL not in output, (case, "leaked fixture detail")
     assert requests == [("GET", DISCOVERY, True), ("POST", CHAT, True)], (case, requests)
     if case == "success":
-        assert result.returncode == 0 and result.stdout == ANSWER + "\n", (case, result.returncode)
+        assert result.returncode == 0 and result.stdout == ANSWER + "\n\n", (case, result.returncode)
         assert not result.stderr, (case, "unexpected diagnostic")
     else:
         assert result.returncode > 0 and not result.stdout, (case, result.returncode)

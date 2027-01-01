@@ -127,7 +127,7 @@ def check_config_and_context(exe):
         cp = fx.run(*ARGS, '-pchatgpt', '--dry-run')
         assert (cp.returncode, cp.stdout, cp.stderr) == (0, PATCH.encode(), b''), cp
         request, system, user = wire(fx)
-        assert request['model'] == 'gpt-6.2-sol' and request['reasoning'] == {'effort': 'medium'}
+        assert request['model'] == 'gpt-6.2-sol' and request['reasoning'] == {'effort': 'medium', 'summary': 'auto'}
         assert '--- notes.txt\n+++ notes.txt' in system and '<<<<<<< SEARCH' not in system
         assert user['guidance'] == 'Config guidance'
         assert target.read_bytes() == BEFORE

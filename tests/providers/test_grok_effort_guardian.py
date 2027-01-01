@@ -62,11 +62,12 @@ def check(fx):
         assert START not in json.dumps(body)
     assert initial['prompt_cache_key'] and initial['prompt_cache_key'] == resumed['prompt_cache_key']
     (_, _, _, review), = fx.reviews
-    assert review['model'] == HIGH and START in json.dumps(review['messages'])
+    assert review['model'] == MODEL and review['reasoning_effort'] == 'high'
+    assert START in json.dumps(review['messages'])
     assert not review.get('tools') and 'prompt_cache_key' not in review
     fx.no_secrets(json.dumps(review))
     receipt, = [row for row in resumed['input'] if row.get('type') == 'function_call_output']
-    assert receipt['call_id'] == 'call_guarded' and 'Guardian: denied' in receipt['output']
+    assert receipt['call_id'] == 'call_guarded' and 'Error [PERMISSION_DENIED]: guardian denied this action:' in receipt['output']
 
 
 if __name__ == '__main__':

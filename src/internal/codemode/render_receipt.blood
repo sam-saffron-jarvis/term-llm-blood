@@ -1,0 +1,57 @@
+namespace codemode
+
+// Keep the content the script emitted separate from the public receipt. The
+// allowlist prevents private broker fields from becoming provider-visible.
+pub fn render_receipt(wire: str, tool_call_id: str) -> str {
+    let fallback = r#"{"status":"failed","error":"result_encoding","state_committed":false}"#
+    render_observation(wire, tool_call_id) catch { _ => "\n$fallback" }
+}
+
+priv fn render_observation(wire: str, tool_call_id: str) -> str fails { std.json.Bad, std.Malformed } {
+    let doc = std.json.Cursor.new(wire)
+    let output = doc.field("output")?.as_str()?
+    let cell = doc.field("cell_id")?.as_str()?
+    let status = doc.field("status")?.as_str()?
+    let out = std.bytes.Bytes.new()
+    out.push_str(output)
+    out.push_str("\n{")
+    for key in ["live_cell_ids", "state_overwritten_keys", "cell_id", "label", "tool_call_id", "status", "error",
+                "error_truncated", "error_code", "state_committed", "state_bytes", "max_output_tokens",
+                "output_truncated", "output_limited", "has_more_output", "output_omitted_bytes", "output_omitted_images",
+                "max_wait", "elapsed_ms", "calls", "unsettled_calls", "active_cell_id"] {
+        let value = match key {
+            "cell_id" => std.json.encode(cell),
+            "status" => std.json.encode(status),
+            "tool_call_id" => if tool_call_id.is_empty() { "" } else { std.json.encode(tool_call_id) },
+            "state_committed" => if doc.bool_or(key, false)? { "true" } else { "false" },
+            "max_wait" => std.text.show(doc.u64_or(key, 0)?),
+            _ => {
+                let .Some(field) = doc.opt_field(key)? else { continue }
+                let raw = std.text.from_utf8_slice(field.raw()?)?
+                if raw == "false" || raw == "0" || raw == "\"\"" || raw == "[]" || raw == "null" { continue }
+                raw
+            },
+        }
+        if value.is_empty() { continue }
+        if out.len() > output.len() + 2 { out.push_byte(44) }
+        out.push_str(std.json.encode(key))
+        out.push_byte(58)
+        out.push_str(value)
+    }
+    out.push_byte(125)
+    out.to_str()?
+}
+
+pub fn receipt_is_error(wire: str, control_name: str) -> bool {
+    let status = std.json.Cursor.new(wire).str_or("status", "failed") catch { _ => "failed" }
+    status == "failed" || status == "unknown" || status == "busy" || (status == "cancelled" && control_name != "cancel_script")
+}
+
+test "Code Mode renders text ahead of a projected receipt" {
+    let wire = r#"{"output":"é\n","status":"completed","cell_id":"s0abc","error":"","state_committed":true,"max_wait":60,"max_output_tokens":1,"has_more_output":true,"internal":"never expose"}"#
+    let envelope = r#"{"cell_id":"s0abc","tool_call_id":"call_1","status":"completed","state_committed":true,"max_output_tokens":1,"has_more_output":true,"max_wait":60}"#
+    assert render_receipt(wire, "call_1") == "é\n\n$envelope"
+    let cancelled = r#"{"status":"cancelled"}"#
+    assert receipt_is_error(cancelled, "wait_script")
+    assert !receipt_is_error(cancelled, "cancel_script")
+}

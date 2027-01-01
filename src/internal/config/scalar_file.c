@@ -246,7 +246,7 @@ fail:
 
 static int create_temp(int dir, char name[42]) {
     static const char hex[] = "0123456789abcdef";
-    memcpy(name, ".a51-tmp-", 9);
+    memcpy(name, ".cfg-tmp-", 9);
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
         unsigned char random[16];
         ssize_t n;

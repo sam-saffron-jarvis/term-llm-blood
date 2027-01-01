@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Check the same synthetic prerelease v74 session migration in each mode.
 
-Usage: python3 -B tests/parity/sessions_parity.py ABS_BINARY go|b7b|b8a
+Usage: python3 -B tests/parity/sessions_parity.py ABS_BINARY go|previous|current
 Go mode uses only the pinned offline migration executable, not ABS_BINARY.
-Set B8A_GO_MIGRATOR to its absolute path outside the source tree; otherwise
-use ABS_BINARY.resolve().parent / 'accepted/B7a/term-llm-db-migrate'.
+Set SESSIONS_GO_MIGRATOR to its absolute path outside the source tree; otherwise
+use ABS_BINARY.resolve().parent / 'accepted/previous/term-llm-db-migrate'.
 Neither Blood mode reads this override or installs any helper.
 """
 
@@ -169,7 +169,7 @@ def executable(path):
 
 
 def drive(binary, mode, oracle):
-    with tempfile.TemporaryDirectory(prefix='b8a-parity-', dir='/tmp') as tmp:
+    with tempfile.TemporaryDirectory(prefix='parity-') as tmp:
         root = Path(tmp)
         home, work, bindir = (root / name for name in ('home', 'work', 'bin'))
         for directory in (home, work, bindir):
@@ -197,15 +197,15 @@ def drive(binary, mode, oracle):
             assert list(bindir.iterdir()) == [cli], 'the Blood command must run without either Go executable'
             proc = run(cli, 'db', 'migrate', 'sessions', source, result)
         assert source.read_bytes() == before and quiet(source), 'input was modified'
-        if mode == 'b7b':
+        if mode == 'previous':
             assert proc.returncode > 0 and 'migration refused' in proc.stderr, (proc.stdout, proc.stderr)
             assert set(work.iterdir()) == {source} and quiet(result), 'refusal left destination or scratch'
-            print('OK b7b: helper-free v74 refused; no change to source and no destination')
+            print('OK previous: helper-free v74 refused; no change to source and no destination')
             return
         assert proc.returncode == 0, (proc.stdout, proc.stderr)
         assert stat.S_IMODE(result.stat().st_mode) == 0o600 and quiet(result)
         assert set(work.iterdir()) == {source, result}, 'migration left unexpected scratch files'
-        if mode == 'b8a':
+        if mode == 'current':
             checked = run(cli, 'db', 'check', 'sessions', result)
             assert checked.returncode == 0 and 'v87 OK' in checked.stdout, (checked.stdout, checked.stderr)
         assert_result(result)
@@ -215,7 +215,7 @@ def drive(binary, mode, oracle):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b7b', 'b8a'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -223,8 +223,8 @@ if __name__ == '__main__':
         parser.error('binary must be an absolute path to an existing executable')
     oracle = None
     if args.mode == 'go':
-        default = args.binary.resolve().parent / 'accepted/B7a/term-llm-db-migrate'
-        oracle = Path(os.environ.get('B8A_GO_MIGRATOR', default))
+        default = args.binary.resolve().parent / 'accepted/previous/term-llm-db-migrate'
+        oracle = Path(os.environ.get('SESSIONS_GO_MIGRATOR', default))
         if not executable(oracle):
-            parser.error('B8A_GO_MIGRATOR must identify the pinned absolute offline migration executable')
+            parser.error('SESSIONS_GO_MIGRATOR must identify the pinned absolute offline migration executable')
     drive(args.binary.resolve(), args.mode, oracle)

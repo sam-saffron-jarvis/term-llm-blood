@@ -72,7 +72,7 @@ def ask(f, public, label, expected, *, selected=SELECTED, public_get=False, turn
     backup = resp(REPLY)
     f.turns[:] = [*turns, backup]
     result = subprocess.run(
-        [str(f.binary), 'ask', '--text', '--no-session', '--no-search', '--no-spinner',
+        [str(f.binary), 'ask', '--porcelain', '--no-session', '--no-search', '--no-spinner',
          '--approval', 'prompt', '--skills', 'none', '--tools', tools,
          '-p', f'opencode-go:{selected}', *(['@developer'] if role else []), PROMPT],
         cwd=f.root, env=f.env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=6,

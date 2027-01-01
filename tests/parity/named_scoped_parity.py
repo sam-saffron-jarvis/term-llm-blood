@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline delegated profile differential: named_scoped_parity.py ABS_BINARY go|b8k|b8l.
+"""Offline delegated profile differential: named_scoped_parity.py ABS_BINARY go|previous|current.
 
 Every run isolates HOME/XDG and physically copies only the executable. Pinned
 Go is a positive comparator, not a runtime dependency. Loopback fixtures test
@@ -30,7 +30,7 @@ from test_grok_journey import FixtureHandler, egress_sink
 
 FAMILY = 'opencode-go'
 DISCOVERY = '/_proxy/client/v2/providers'
-TOKEN = 'synthetic-b8l-delegated-token'
+TOKEN = 'synthetic-delegated-token'
 PROMPT = 'Check the selected delegated OpenCode Go model.'
 PARTS = ('Named delegated ', 'profile loopback verified.')
 REPLY = ''.join(PARTS)
@@ -175,7 +175,7 @@ def scoped_peer(items, selected, seen, errors):
 @contextmanager
 def fixture(binary, items, selected, gap=''):
     seen, errors = [], []
-    with tempfile.TemporaryDirectory(prefix='b8lp-', dir='/tmp') as directory, \
+    with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
             scoped_peer(items, selected, seen, errors) as url, \
             public_origin(metadata(items)) as (mirror, public), \
             egress_sink() as (sink, blocked):
@@ -190,7 +190,7 @@ def fixture(binary, items, selected, gap=''):
         text = f'default_provider: {items[0].key}\nprovider_discovery: config\nproviders:\n'
         for item in items:
             # [] disables delegation. With an explicit custom base this
-            # legitimately takes the B8k direct path (covered separately).
+            # legitimately takes the previous build's direct path (covered separately).
             base = '' if gap == 'empty selection without a custom base' else (
                 f'    base_url: "{url}/direct-trap/{item.key}"\n')
             text += f'''  {item.key}:
@@ -243,7 +243,7 @@ def drive(binary, mode, items, selected, gap=''):
             cwd=work, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=8,
         )
         assert TOKEN not in result.stdout + result.stderr, 'fixture token leaked to output'
-        if mode == 'b8k' or gap:
+        if mode == 'previous' or gap:
             assert result.returncode == 1 and not result.stdout, result
             assert json.loads(result.stderr) == SDK_ERROR, result.stderr
             assert not seen and not public, (seen, public)
@@ -264,7 +264,7 @@ def catalog_boundary(binary, items):
                                 capture_output=True, timeout=6)
         assert result.returncode == 1 and not result.stdout and 'model discovery failed' in result.stderr, result
         assert not seen and not public, (seen, public)
-    print('OK b8l delegated live listing: no new native route')
+    print('OK current delegated live listing: no new native route')
 
 
 def launch_only(binary, items):
@@ -290,13 +290,13 @@ def launch_only(binary, items):
             tty.send(b'/quit\r')
             tty.finish(timeout=4)
         check_success(selected, seen, public)
-    print('OK b8l rebind: refused same-key model and cross-key profile changes; retained launch binding streamed')
+    print('OK current rebind: refused same-key model and cross-key profile changes; retained launch binding streamed')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, metavar='ABS_BINARY')
-    parser.add_argument('mode', choices=('go', 'b8k', 'b8l'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -305,7 +305,7 @@ def main():
     items = profiles()
     for selected in items:
         drive(args.binary, args.mode, items, selected)
-    if args.mode == 'b8l':
+    if args.mode == 'current':
         # Release-specific gaps only; evergreen tests cover durable identity,
         # permission and transport invariants without freezing these limits.
         for gap in ('structured model mapping', 'HTTP file-token reference',

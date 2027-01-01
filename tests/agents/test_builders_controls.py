@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""B2 boundary and negative PTY journeys against a disposable installed profile and loopback proxy."""
+"""Builder boundary and negative PTY journeys against a disposable installed profile and loopback proxy."""
 import json
 from pathlib import Path
 import sys
 import threading
 
-from builders_fixture import (B2Fixture, approve_build, calls, has_result, last_user, opt_in,
+from builders_fixture import (BuildersFixture, approve_build, calls, has_result, last_user, opt_in,
                         pinned, replay, replay_patch, scratch_empty, workspace_bytes)
 from teams_fixture import PROFILE_TOOLS, result, tool_names
 
@@ -44,7 +44,7 @@ def preflight(binary, attempts, **options):
         name, args = attempts[index]
         return calls((f'p{index}', name, args))
 
-    with B2Fixture(binary, reply, **options) as fx:
+    with BuildersFixture(binary, reply, **options) as fx:
         (fx.cwd / 'repo').mkdir()
         with fx.launch('--approval=auto', rows=40, cols=160) as tty:
             start(tty, fx)
@@ -64,7 +64,7 @@ def resume_saved(binary):
                   if tool['name'] in ('spawn_agent', 'swarm_run')}
         assert set(schema) == {'spawn_agent', 'swarm_run'}
         for name, properties in schema.items():
-            assert 'cwd' in properties, 'lost B1 read-only scope'
+            assert 'cwd' in properties, 'lost the workspace reader scope'
             assert ('build' in properties) == (index == 0), (name, index, list(properties))
             assert ('test_command' in properties) == (index == 0)
         wire = json.dumps(body)
@@ -78,7 +78,7 @@ def resume_saved(binary):
             assert replay(body, attempts[index-2]).startswith('Tool error:')
         return calls(attempts[index-1]) if index <= len(attempts) else DONE
 
-    with B2Fixture(binary, reply) as fx:
+    with BuildersFixture(binary, reply) as fx:
         (fx.cwd / 'repo').mkdir()
         with fx.launch(rows=40, cols=160) as tty:
             opt_in(tty, fx)
@@ -104,7 +104,7 @@ def approvals(binary):
             return DONE
         return calls((f'p{index}', 'spawn_agent' if not index else 'swarm_run', TEST if not index else PAIR))
 
-    with B2Fixture(binary, reply) as fx:
+    with BuildersFixture(binary, reply) as fx:
         (fx.cwd / 'repo').mkdir()
         with fx.launch('--approval=auto', rows=40, cols=160) as tty:
             start(tty, fx)
@@ -125,7 +125,7 @@ nr = lib.seccomp_syscall_resolve_name(b'landlock_create_ruleset')
 assert ctx and nr >= 0
 assert lib.seccomp_rule_add(ctx, 0x50000 | errno.ENOSYS, nr, 0) == 0
 assert lib.seccomp_load(ctx) == 0
-binary = os.environ.pop('B2_TARGET')
+binary = os.environ.pop('WRAPPER_TARGET')
 os.execve(binary, [binary, *sys.argv[1:]], os.environ)
 """
 
@@ -155,7 +155,7 @@ def worker_case(binary, args, request, script='', *, check_tools=None, no_landlo
         # Deliberately misleading: the native patch and test status must win.
         return 'All changes verified and tests passed.'
 
-    with B2Fixture(binary, reply, **options) as fx:
+    with BuildersFixture(binary, reply, **options) as fx:
         root = fx.cwd / 'repo'
         root.mkdir()
         (root / 'value.txt').write_text(value)
@@ -164,12 +164,12 @@ def worker_case(binary, args, request, script='', *, check_tools=None, no_landlo
         (root / '.hidden').write_text('hidden synthetic fixture')
         (fx.cwd / 'outside.txt').write_text('synthetic outer file')
         (root / 'link').symlink_to(fx.cwd / 'outside.txt')
-        fx.env['B2_SYNTHETIC'] = 'parent-only-value'
+        fx.env['WRAPPER_SYNTHETIC'] = 'parent-only-value'
         if no_landlock:
-            wrapper = fx.root / 'b2_without_landlock.py'
+            wrapper = fx.root / 'without_landlock.py'
             wrapper.write_text(NO_LANDLOCK)
             wrapper.chmod(0o700)
-            fx.env['B2_TARGET'], fx.binary = fx.binary, str(wrapper)
+            fx.env['WRAPPER_TARGET'], fx.binary = fx.binary, str(wrapper)
         original = workspace_bytes(root)
         with fx.launch('--approval=auto', rows=40, cols=160) as tty:
             start(tty, fx)
@@ -280,7 +280,7 @@ def full_snapshot(binary):
         assert json.loads(replay(body, create))['status'] == 'ok'
         return 'Edited the small file and added an empty one.'
 
-    with B2Fixture(binary, reply) as fx:
+    with BuildersFixture(binary, reply) as fx:
         repo = fx.cwd / 'repo'
         repo.mkdir()
         for name, data in original.items():
@@ -304,7 +304,7 @@ def invalid_snapshot(binary, issue):
         assert expected[issue] in failure, failure
         return DONE
 
-    with B2Fixture(binary, reply) as fx:
+    with BuildersFixture(binary, reply) as fx:
         repo = fx.cwd / 'repo'
         repo.mkdir()
         marker = repo / 'marker.txt'
@@ -347,7 +347,7 @@ def interrupted(binary):
         assert release.wait(10)
         return 'Late response.'
 
-    with B2Fixture(binary, reply) as fx:
+    with BuildersFixture(binary, reply) as fx:
         (fx.cwd / 'repo').mkdir()
         with fx.launch(rows=40, cols=160) as tty:
             start(tty, fx)

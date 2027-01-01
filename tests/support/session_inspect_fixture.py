@@ -1,4 +1,4 @@
-"""Offline SQLite fixtures for the A42 session inspection tests."""
+"""Offline SQLite fixtures for the session inspection tests."""
 
 from contextlib import closing
 import json
@@ -10,9 +10,9 @@ import sqlite3
 # Public expectations keyed by the durable session number. All IDs share a
 # prefix to also exercise exact-ID resolution versus ambiguous prefixes.
 IDS = {
-    1: "20260102-030405-a420000000000001",
-    2: "20260102-030405-a420000000000002",
-    3: "20260102-030405-a420000000000003",
+    1: "20260102-030405-aaa0000000000001",
+    2: "20260102-030405-aaa0000000000002",
+    3: "20260102-030405-aaa0000000000003",
 }
 NAMES = {1: "Plain Aster", 2: "Tool Birch", 3: "Pending Cedar"}
 # Go's TUI keeps the expanded paste in both Part.Text and the display cache;
@@ -97,8 +97,8 @@ def _call(number, call_id, argument):
 
 
 def seed(root: Path) -> Path:
-    """Create and close root/a42-sessions.db; return its absolute path."""
-    path = Path(root).absolute() / "a42-sessions.db"
+    """Create and close root/sessions.db; return its absolute path."""
+    path = Path(root).absolute() / "sessions.db"
     create_v87(path)
     birch_id, birch_arg, birch_result, birch_text, cedar_id, cedar_arg = HIDDEN_MARKERS
     # Store in reverse sequence order so insertion IDs cannot be used as the

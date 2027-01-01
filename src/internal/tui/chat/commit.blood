@@ -1,0 +1,336 @@
+namespace tui.chat
+
+priv const COMMIT_LIMIT: u64 = 4194304
+
+// Git's read-only probes do not refresh the on-disk index, invoke a pager,
+// run fsmonitor, or honor an inherited override for a different checkout.
+priv fn commit_git(dir: str, args: [str], alternate_index: str = "") -> Result<str,str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let program = std.sys.which("git", .BinaryOnly) ?? return .Err("Git was not found")
+    if !program.starts_with("/") { return .Err("Git must resolve to an absolute executable") }
+    let cmd = std.sys.command(program)
+    cmd.args = ["--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 20000000000
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_INDEX_FILE" || key == "GIT_COMMON_DIR" ||
+            key == "GIT_OBJECT_DIRECTORY" || key == "GIT_ALTERNATE_OBJECT_DIRECTORIES" || key == "GIT_PREFIX" ||
+            key == "GIT_OPTIONAL_LOCKS" || key == "GIT_TERMINAL_PROMPT" { continue }
+        env.push("$key=$value")
+    }
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    if !alternate_index.is_empty() { env.push("GIT_INDEX_FILE=$alternate_index") }
+    cmd.env = .Some(move env)
+    let out = std.sys.run_bytes(cmd, COMMIT_LIMIT) catch { _ => return .Err("Could not run Git") }
+    if out.timed_out { return .Err("Git timed out; inspect the repository before retrying") }
+    if out.truncated { return .Err("Git output exceeded the 4 MiB review limit") }
+    if out.status != .Code(0) || out.spawn.is_some() {
+        let message = app.ask.status_single_line(std.text.from_utf8_lossy(out.stderr.view_of()))
+        if message.trim().is_empty() { return .Err("Git command failed") }
+        return .Err(message)
+    }
+    let text = std.text.from_utf8_slice(out.stdout.view_of()) catch { _ => return .Err("Git returned a path or patch that is not valid UTF-8") }
+    .Ok(text)
+}
+
+priv fn commit_status_kind(entry: str) -> str {
+    if entry.starts_with("?? ") { return "untracked" }
+    if entry.len() < 4 || entry.byte(2) != ' ' { return "unsupported" }
+    if entry.byte(0) == 'U' || entry.byte(1) == 'U' || entry.starts_with("DD ") || entry.starts_with("AA ") { return "conflict" }
+    if entry.byte(0) == ' ' { return "unstaged" }
+    if entry.byte(1) == ' ' { return "staged" }
+    "mixed"
+}
+
+priv fn commit_inspect(dir: str, intent: str) -> Result<app.chat.CommitReview,str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let root = commit_git(dir, ["rev-parse", "--show-toplevel"])?.trim_end()
+    if !root.starts_with("/") { return .Err("The session is not in a Git checkout") }
+    let git_dir = commit_git(root, ["rev-parse", "--absolute-git-dir"])?.trim_end()
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"] {
+        if std.sys.Fs.exists(std.path.join(git_dir, marker)) ?? true {
+            return .Err("Complete or abort the Git operation in progress before using /commit.")
+        }
+    }
+    let status = commit_git(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none"])?
+    let head = commit_git(root, ["rev-parse", "--verify", "HEAD"]).ok() ?? ""
+    let ref = commit_git(root, ["symbolic-ref", "-q", "HEAD"]).ok() ?? ""
+    let staged = commit_git(root, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary", "--"])?
+    let unstaged = commit_git(root, ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--"])?
+    let review = app.chat.CommitReview { root: root.clone(), intent: intent.clone(), status: status.clone(), head: "$head\0$ref",
+        staged: move staged, unstaged: move unstaged }
+    for entry in status.split("\0") {
+        if entry.is_empty() { continue }
+        let kind = commit_status_kind(entry)
+        if kind == "conflict" { return .Err("Resolve Git conflicts before committing.") }
+        if kind == "unsupported" || review.paths.len() >= 256 {
+            return .Err("Git repository has unsupported status entries or too many changed files")
+        }
+        let path = entry[3..].clone()
+        // Validate byte boundaries before passing a literal path back to Git.
+        if path.is_empty() || path.starts_with("/") || path == ".." || path.starts_with("../") { return .Err("Invalid Git status path") }
+        review.paths.push(path)
+        review.included.push(kind == "staged" || kind == "mixed")
+    }
+    .Ok(review)
+}
+
+priv fn commit_fingerprint_equal(a: app.chat.CommitReview, b: app.chat.CommitReview, all: bool) -> bool {
+    a.root == b.root && a.head == b.head && a.staged == b.staged &&
+        (!all || (a.status == b.status && a.unstaged == b.unstaged))
+}
+
+priv fn commit_message(mut review: app.chat.CommitReview) {
+    review.phase = "message"
+    review.warning = ""
+    review.confirm_regenerate = false
+    // Keep Git contents local. Use a simple editable starting point rather
+    // than sending the patch to a provider with different launch-time policy.
+    let count: u64 = 0
+    for included in review.included.view_of() { if included { count += 1 } }
+    let title = if count == 1 { "Update 1 file" } else { "Update $count files" }
+    review.editor = app.chat.Edit { text: title.clone(), pos: title.len() }
+}
+
+fn handle_commit(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { codemode.Native, mcp.Native, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    if ctx.pasted { s.notice = "Type /commit directly to review a commit."; return .Ok(.Handled) }
+    if s.busy || ctx.active_children || codemode.has_chat_cells(s) {
+        s.notice = "Cannot start /commit while the checkout is busy."
+        return .Ok(.Handled)
+    }
+    let dir = effective_directory(s)
+    let review = match commit_inspect(dir, call.raw_args) {
+        .Ok(value) => value,
+        .Err(message) => { s.notice = app.ask.status_single_line(message); return .Ok(.Handled) },
+    }
+    if review.paths.is_empty() { s.notice = "No changes to commit."; return .Ok(.Handled) }
+    if !review.staged.is_empty() && !review.included.contains(false) && review.unstaged.is_empty() && review.intent.is_empty() {
+        commit_message(mut review)
+    } else if !review.staged.is_empty() && (review.included.contains(false) || !review.unstaged.is_empty()) {
+        review.phase = "scope"
+    } else if !review.intent.is_empty() {
+        review.phase = "files"
+    } else {
+        // Go stages all from an empty index immediately. Retain an explicit
+        // decision so escaping this screen leaves both HEAD and index intact.
+        review.phase = "scope"
+    }
+    if s.paste.active || s.paste.opener != 0 || mcp.Native.prompt() == 0 {
+        s.notice = "Cannot read a fresh commit review action."
+        return .Ok(.Handled)
+    }
+    panel_open(mut s, "commit")
+    s.commit_review = move review
+    .Ok(.Handled)
+}
+
+priv fn commit_stage(mut review: app.chat.CommitReview, all: bool) -> Result<bool,str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let current = commit_inspect(review.root, review.intent)?
+    if !commit_fingerprint_equal(review, current, true) { return .Err("Files or Git index changed; refresh before staging.") }
+    if all {
+        let _ = commit_git(review.root, ["add", "-A"])?
+    } else {
+        let args: Vec<str> = ["add", "-A", "--"]
+        for i in 0..review.paths.len() {
+            if review.included[i] { args.push(review.paths[i].clone()) }
+        }
+        if args.len() == 3 { return .Err("Choose at least one changed file") }
+        let temp = std.r#test.TempDir.with_prefix("term-llm-commit-index") catch { _ => return .Err("Could not prepare a private temporary index") }
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let index = "${temp.path()}/index"
+        let head = review.head[..(review.head.find("\0") ?? review.head.len())].trim()
+        let head_spec = if head.is_empty() { "--empty" } else { head.clone() }
+        let _ = commit_git(review.root, ["read-tree", head_spec], index)?
+        let _ = commit_git(review.root, args.view_of(), index)?
+        let tree = commit_git(review.root, ["write-tree"], index)?.trim()
+        let latest = commit_inspect(review.root, review.intent)?
+        if !commit_fingerprint_equal(review, latest, true) { return .Err("Index changed during selection; refresh before staging.") }
+        let _ = commit_git(review.root, ["read-tree", tree])?
+    }
+    let next = commit_inspect(review.root, review.intent)?
+    if next.staged.is_empty() { return .Err("No staged changes to commit") }
+    next.confirmed_stage = true
+    review = move next
+    commit_message(mut review)
+    .Ok(true)
+}
+
+priv fn commit_write(review: app.chat.CommitReview) -> Result<str,str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let message = review.editor.text.trim_end()
+    let subject_end = message.find("\n") ?? message.len()
+    if message[..subject_end].trim().is_empty() { return .Err("A non-empty subject is required.") }
+    let current = commit_inspect(review.root, review.intent)?
+    if current.staged.is_empty() || !commit_fingerprint_equal(review, current, false) {
+        return .Err("The reviewed HEAD, operation or staged content changed. Press R to refresh.")
+    }
+    let temp = std.r#test.TempDir.with_prefix("term-llm-commit-message") catch { _ => return .Err("Could not prepare a private message file") }
+    defer { std.r#test.TempDir.close_quiet(move temp) }
+    let path = "${temp.path()}/message"
+    let _ = app.chat.export_new(path, "$message\n")?
+    let result = commit_git(review.root, ["commit", "--no-gpg-sign", "--cleanup=verbatim", "-F", path])
+    let split = review.head.find("\0") ?? review.head.len()
+    let old = review.head[..split].trim()
+    let new = commit_git(review.root, ["rev-parse", "--verify", "HEAD"]).ok() ?? ""
+    if new.trim() == old { let _ = result?; return .Err("Git did not create a commit; inspect before retrying.") }
+    if result.is_err() || new.is_empty() { return .Err("The commit outcome is uncertain; inspect Git before retrying.") }
+    let hash = new.trim()
+    let short = hash[..std.num.min(hash.len(), 12)]
+    .Ok("Committed $short ${message[..subject_end]}")
+}
+
+priv fn commit_action_visible(review: app.chat.CommitReview, cols: u64, rows: u64) -> bool {
+    let room = std.num.max(2, rows) - 2
+    let intent: u64 = if review.intent.is_empty() { 0 } else { 1 }
+    if review.phase == "scope" {
+        let staging_options: u64 = if review.staged.is_empty() { 3 } else { 4 }
+        return cols >= 37 && room >= intent + staging_options
+    }
+    if review.phase == "files" { return cols >= 38 && room >= intent + 1 }
+    if review.phase == "message" {
+        return cols >= 24 && room >= intent + std.num.max(1, room / 2) + 1
+    }
+    true
+}
+
+priv fn commit_fresh(mut review: app.chat.CommitReview) -> bool needs { mcp.Native } {
+    if mcp.Native.prompt() != 0 { return true }
+    review.warning = "Cannot read a fresh commit review action."
+    false
+}
+
+fn commit_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str {
+    let review = s.commit_review
+    let title = if review.phase == "message" { "Commit message" } else { "Review commit scope" }
+    let lines: Vec<str> = []
+    if !review.intent.is_empty() { lines.push("Intent: ${app.chat.command_label(review.intent)}") }
+    let room = std.num.max(3, rows) - 2
+    let footer = match review.phase {
+        "scope" => {
+            lines.push("Choose what to stage for this commit:")
+            if !review.staged.is_empty() { lines.push("S · Staged only") }
+            lines.push("E · Everything")
+            lines.push("F · Review files")
+            "Esc cancel"
+        },
+        "files" => {
+            let items: Vec<PickerItem> = []
+            for i in 0..review.paths.len() {
+                let checkbox = if review.included[i] { "[x]" } else { "[ ]" }
+                items.push(PickerItem { label: "$checkbox ${review.paths[i]}" })
+            }
+            let visible = picker_rows(items.view_of(), review.selected, cols, std.num.max(1, room / 2), s.color)
+            lines.append_move(move visible)
+            "Enter stage selection · A everything · Space toggle · R refresh · Esc cancel"
+        },
+        "message" => {
+            let edited = chat_composer(review.editor, cols, std.num.max(1, room / 2), s.color)
+            lines.append_move(move edited)
+            let listed: Vec<str> = []
+            for i in 0..review.paths.len() {
+                if review.included[i] { listed.push(app.chat.command_label(review.paths[i])) }
+            }
+            if !listed.is_empty() { lines.push("Staged: ${std.text.join(listed, ", ")}") }
+            "Ctrl+S commit · Ctrl+R regenerate · Ctrl+F files · Esc cancel"
+        },
+        _ => "R refresh · Esc cancel",
+    }
+    if !review.warning.is_empty() {
+        let warnings = history_literal(review.warning, cols, s.color, "error")
+        lines.append_move(move warnings)
+    }
+    let hint = if commit_action_visible(review, cols, rows) { footer.clone() } else { "Enlarge terminal to review · Esc cancel" }
+    tui.inspector.panel_frame(title, hint, lines.view_of(), 0, cols, rows, s.color)
+}
+
+priv fn commit_refresh(mut review: app.chat.CommitReview) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    match commit_inspect(review.root, review.intent) {
+        .Ok(value) => {
+            let next = value
+            next.phase = "files"
+            next.editor = move review.editor
+            next.confirmed_stage = review.confirmed_stage
+            review = move next
+        },
+        .Err(message) => { review.warning = message },
+    }
+}
+
+fn commit_key(mut s: app.chat.State, _ctx: CommandContext, key: str) -> Result<CommandResult,str>
+needs { mcp.Native, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Tty, std.os.Libc } {
+    if key == "<esc>" || key == "<ctrl-c>" {
+        let staged = s.commit_review.confirmed_stage
+        s.commit_review = app.chat.CommitReview {}
+        panel_open(mut s, "")
+        if staged { s.notice = "Commit cancelled. Confirmed staging changes remain in the index." }
+        return .Ok(.Handled)
+    }
+    let review = std.mem.replace(mut s.commit_review, app.chat.CommitReview {})
+    let action = std.text.lower(key)
+    let mutates = (review.phase == "scope" && action == "e") ||
+        (review.phase == "files" && (action == "a" || key == "<enter>")) ||
+        (review.phase == "message" && key == "<ctrl-s>")
+    if mutates {
+        let size = ui.ui_size()
+        let cols = std.num.min(s.cols, size.cols.to_u64())
+        let rows = std.num.min(s.rows, size.rows.to_u64())
+        if !commit_action_visible(review, cols, rows) || !commit_fresh(mut review) {
+            s.commit_review = move review
+            s.previous = ""
+            return .Ok(.Handled)
+        }
+    }
+    if key.starts_with("<paste>") || key == "<paste-too-large>" {
+        if review.phase == "message" { review.warning = app.chat.apply_paste(mut review.editor, key) }
+    } else if review.phase == "scope" {
+        if action == "s" && !review.staged.is_empty() && commit_fresh(mut review) { commit_message(mut review) }
+        else if action == "e" {
+            if commit_stage(mut review, true) is .Err(e) { review.phase = "error"; review.warning = e }
+            else if !commit_fresh(mut review) { review.phase = "error" }
+        } else if action == "f" && commit_fresh(mut review) { review.phase = "files" }
+    } else if review.phase == "files" {
+        if key == " " && !review.paths.is_empty() { review.included[review.selected] = !review.included[review.selected] }
+        else if key == "<enter>" || action == "a" {
+            let label = if action == "a" { "A" } else { "Enter" }
+            let confirmation = "Press $label again to replace the preserved commit message."
+            if !review.editor.text.is_empty() && review.warning != confirmation {
+                review.warning = confirmation
+            } else if commit_stage(mut review, action == "a") is .Err(e) { review.phase = "error"; review.warning = e }
+            else if !commit_fresh(mut review) { review.phase = "error" }
+        } else if action == "r" { commit_refresh(mut review) }
+        else { review.selected = picker_move(review.selected, review.paths.len(), if key == "j" { "<down>" } else if key == "k" { "<up>" } else { key.clone() }) }
+    } else if review.phase == "error" {
+        if action == "r" { commit_refresh(mut review) }
+    } else if key == "<ctrl-s>" {
+        match commit_write(review) {
+            .Ok(message) => {
+                panel_open(mut s, "")
+                s.notice = app.ask.status_single_line(message)
+                return .Ok(.Handled)
+            },
+            .Err(message) => {
+                if message.contains("changed") || message.contains("uncertain") { review.phase = "error" }
+                review.warning = message
+            },
+        }
+    } else if key == "<ctrl-r>" {
+        if !review.editor.text.is_empty() && !review.confirm_regenerate {
+            review.warning = "Press Ctrl+R again to replace your edited message."
+            review.confirm_regenerate = true
+        } else { commit_message(mut review) }
+    } else if key == "<ctrl-f>" && commit_fresh(mut review) {
+        review.phase = "files"
+        review.warning = ""
+    } else {
+        let edit_key = if key == "<enter>" { "<newline>" } else { key.clone() }
+        let _ = main_edit(mut review.editor, edit_key, s.cols, s.rows)
+        review.confirm_regenerate = false
+    }
+    s.commit_review = move review
+    .Ok(.Handled)
+}

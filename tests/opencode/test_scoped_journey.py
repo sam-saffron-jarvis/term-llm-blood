@@ -105,7 +105,7 @@ proxy:
         ident = 'read_' + family
         opts = {'signature': 'Zml4dHVyZQ=='} if family == 'gemini' else {}
         f.turns = [tool('read_file', args, ident, **opts), finish('read completed')]
-        result = f.run('ask', '--text', '--no-spinner', '--no-session', '--no-search',
+        result = f.run('ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
                        '--tools', 'read_file', '-p', 'opencode-go:' + model, prompt)
         assert result.returncode == 0 and result.stdout.strip() == 'read completed', (family, result)
         assert not f.turns and line not in result.stdout + result.stderr

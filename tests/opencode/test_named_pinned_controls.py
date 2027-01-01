@@ -157,7 +157,9 @@ skills:
             tools='none', wire_model=MODEL, effort='high', **settings):
         self.configure(selected, **settings)
         result = subprocess.run(
-            [self.binary, '--config', self.config, 'ask', '--text', '--no-spinner', '--no-session',
+            # Go's --text includes tool status rows; this fixture checks the
+            # response itself and asserts the tool outcome on the wire below.
+            [self.binary, '--config', self.config, 'ask', '--porcelain', '--no-spinner', '--no-session',
              '--no-search', '--skills', 'none', '--approval', 'prompt', '--tools', tools,
              '-p', f'{NAME}:{selected}', *(['@developer'] if settings.get('role') is not None else []), PROMPT],
             cwd=self.workspace, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6,
@@ -233,7 +235,7 @@ def approvals(fx):
     assert not disabled.get('tools')
     first, follow = fx.ask('prompt approval cannot become an implicit grant', (*BOUND, POST), succeeds=True,
                            tools='write_file', turns=(write, stream(resp(REPLY))))
-    assert [tool['name'] for tool in first['tools']] == ['write_file'], first
+    assert sorted(tool['name'] for tool in first['tools']) == ['manage_workspace', 'write_file'], first
     receipt, = [item for item in follow['input'] if item.get('type') == 'function_call_output']
     assert receipt['call_id'] == ident and 'interactive approval required' in receipt['output'].lower(), receipt
     assert (target.read_bytes(), target.stat().st_mtime_ns, target.stat().st_ino) == before

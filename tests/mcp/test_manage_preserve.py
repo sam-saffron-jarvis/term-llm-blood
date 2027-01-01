@@ -11,12 +11,12 @@ import unittest
 
 
 BINARY: Path | None = None
-FIXTURE_TOKEN = "synthetic-a45-preservation-token"
+FIXTURE_TOKEN = "synthetic-preservation-token"
 
 
 class McpPreservationTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="term-llm-a45-preserve-")
+        tmp = tempfile.TemporaryDirectory(prefix="term-llm-preserve-")
         self.addCleanup(tmp.cleanup)
         self.cwd = Path(tmp.name)
         self.home = self.cwd / "home"

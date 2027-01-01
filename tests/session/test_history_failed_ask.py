@@ -185,7 +185,7 @@ class FailedAskSessions(unittest.TestCase):
                 0,
                 (ask.stdout, ask.stderr),
             )
-            self.assertEqual(ask.stdout, f"{SAVED_ANSWER}\n".encode(), ask.stdout)
+            self.assertEqual(ask.stdout, f"{SAVED_ANSWER}\n\n".encode(), ask.stdout)
             self.assertEqual(ask.stderr, b"", ask.stderr)
             self.assertEqual(len(ask.requests), 1, ask.requests)
         self.assertTrue(db.is_file(), "completed opt-in ask did not create its DB")
@@ -199,7 +199,7 @@ class FailedAskSessions(unittest.TestCase):
         return seeded
 
     def test_failed_ask_creates_no_file_on_fresh_path(self):
-        with tempfile.TemporaryDirectory(prefix="n01-failed-fresh-") as work:
+        with tempfile.TemporaryDirectory(prefix="failed-fresh-") as work:
             root = Path(work)
             for case in CASES:
                 with self.subTest(case=case.name):
@@ -214,7 +214,7 @@ class FailedAskSessions(unittest.TestCase):
                     )
 
     def test_failed_ask_preserves_previous_committed_pair(self):
-        with tempfile.TemporaryDirectory(prefix="n01-failed-existing-") as work:
+        with tempfile.TemporaryDirectory(prefix="failed-existing-") as work:
             db = Path(work) / "sessions.db"
             seeded = self.seed(db)
             before_bytes = db.read_bytes()

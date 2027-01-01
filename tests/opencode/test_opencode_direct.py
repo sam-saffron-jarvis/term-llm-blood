@@ -21,8 +21,8 @@ ASK = (
     "opencode-go:deepseek-v4.1-flash-max", "hello",
 )
 WIRE_MODEL = "deepseek-v4.1-flash"
-DIRECT_KEY = "fixture-a12-direct-key-0123456789"
-ENV_KEY = "fixture-a12-env-key-0123456789"
+DIRECT_KEY = "fixture-direct-key-0123456789"
+ENV_KEY = "fixture-env-key-0123456789"
 
 
 def write_direct_config(f, *, api_key=None):
@@ -95,7 +95,7 @@ def main():
 
     with OC(binary) as f:
         write_direct_config(f, api_key=DIRECT_KEY)
-        marker = "fixture-a12-direct-error-body"
+        marker = "fixture-direct-error-body"
         body = json.dumps(
             {"error": {"message": f"{marker} {DIRECT_KEY} {f.token}"}},
         )

@@ -14,19 +14,19 @@ import threading
 
 BASE = '/fixture/nested/zen'
 CHAT = BASE + '/chat/completions'
-KEY = 'synthetic-b8c-zen-roundtrip-key'
+KEY = 'synthetic-zen-roundtrip-key'
 MODEL = 'deepseek-v4-flash'
-PROMPT = 'Reply with the B8c fixture marker.'
+PROMPT = 'Reply with the fixture marker.'
 PLAIN_REPLY = 'Direct Zen fixture reply.'
-READ_PROMPT = 'Read only line two of b8c-note.txt.'
-CALL_ID = 'b8c-zen-read'
-ARGS = {'path': 'b8c-note.txt', 'start_line': 2, 'end_line': 2}
+READ_PROMPT = 'Read only line two of note.txt.'
+CALL_ID = 'zen-read'
+ARGS = {'path': 'note.txt', 'start_line': 2, 'end_line': 2}
 ARGUMENTS = json.dumps(ARGS, separators=(',', ':'))
 
 
 def stream(model, deltas, finish):
     for delta, reason in [(delta, None) for delta in deltas] + [({}, finish)]:
-        event = {'id': 'chatcmpl-b8c-fixture', 'object': 'chat.completion.chunk',
+        event = {'id': 'chatcmpl-fixture', 'object': 'chat.completion.chunk',
                  'model': model, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
         yield f'data: {json.dumps(event)}\n\n'.encode()
     yield b'data: [DONE]\n\n'
@@ -111,7 +111,7 @@ def check(source):
                 return
             self.reply(200, turn, 'text/event-stream')
 
-    with tempfile.TemporaryDirectory(prefix='b8c-zen-', dir='/tmp') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='zen-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(tmp)
         origin = f'http://127.0.0.1:{server.server_port}'
@@ -147,7 +147,7 @@ providers:
             posts.clear()
             turns[:] = scripts
             result = subprocess.run(
-                [binary, 'ask', '--text', '--no-spinner', '--no-search', '--no-session',
+                [binary, 'ask', '--porcelain', '--no-spinner', '--no-search', '--no-session',
                  '--approval', 'prompt', '--tools', tools, '-p', f'zen:{selector}', prompt],
                 cwd=workspace, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                 encoding='utf-8', timeout=12,
@@ -155,7 +155,7 @@ providers:
             assert KEY not in result.stdout + result.stderr, 'key in CLI output'
             if final is not None:
                 assert result.returncode == 0, (selector, result.returncode, result.stderr, traffic)
-                assert result.stdout == final + '\n', result.stdout
+                assert result.stdout == final + '\n\n', result.stdout
             else:
                 assert result.returncode != 0, 'unsolicited tool call succeeded'
                 assert 'tools are disabled' in (result.stdout + result.stderr).lower()
@@ -166,8 +166,10 @@ providers:
                 assert body['model'] == model and body['stream'] is True and 'input' not in body
                 offered = body.get('tools') or []
                 if tools == 'read_file':
-                    (tool,) = offered
-                    assert tool['type'] == 'function' and tool['function']['name'] == 'read_file'
+                    assert all(tool['type'] == 'function' for tool in offered)
+                    by_name = {tool['function']['name']: tool for tool in offered}
+                    assert len(offered) == 2 and set(by_name) == {'manage_workspace', 'read_file'}
+                    tool = by_name['read_file']
                     schema = tool['function']['parameters']
                     assert schema['type'] == 'object' and schema['properties']['path']['type'] == 'string'
                 else:

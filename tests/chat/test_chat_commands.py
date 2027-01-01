@@ -19,6 +19,7 @@ answers = [
     "Fresh reply",
     "Switched reply",
     "Repeat reply",
+    "Unknown slash reply",
     "Alive reply",
 ]
 
@@ -30,20 +31,23 @@ with Chat(turns=[[answer] for answer in answers], gap=0) as s:
     assert initial_model, s.requests[0]
     s.read(.1)
 
-    # /help lists only the supported subset; Esc closes it without sending.
+    # Pinned Go commands_goal.go::showHelpModal lists the full, paged command
+    # catalog before the keyboard section. Closing it never sends a turn.
     s.send("/help\r")
-    s.expect("/system")
+    s.expect("Slash commands")
+    s.expect("/stop")
+    for _ in range(2):
+        s.send("\x1b[6~")
+        s.read(.12)
     help_text = s.text
-    for command in ("/help", "/system", "/model", "/new", "/quit", "/resume"):
-        assert command in help_text, (command, help_text)
-    for unsupported in ("/handover", "/worktree"):
-        assert unsupported not in help_text, (unsupported, help_text)
+    for command in ("/help", "/system", "/model", "/new", "/quit", "/worktree", "/handover"):
+        assert command in help_text, (command, help_text[-1600:])
     s.send(b"\x1b")
     s.read(.15)
     assert len(s.requests) == 1, s.requests
 
     s.send("/resume #1\r")
-    s.expect("session storage is disabled; cannot resume")
+    s.expect("Session storage is disabled.")
     assert len(s.requests) == 1, s.requests
 
     s.send("after help\r")
@@ -100,32 +104,24 @@ with Chat(turns=[[answer] for answer in answers], gap=0) as s:
     assert len(s.requests) == 6, s.requests
     assert s.requests[5]["model"] == new_model, s.requests[5]
 
-    # Unknown slash commands stay local and are never sent to the model.
+    # Pinned Go handlers_composer.go::handleIdleSend only intercepts known
+    # command names, aliases and prefixes. Unknown slash-leading text is sent.
     s.send("/frobnicate\r")
-    s.read(.3)
-    assert len(s.requests) == 6, s.requests
-    assert all(
-        "/frobnicate" not in content
-        for request in s.requests
-        for content in contents(request)
-    ), s.requests
+    s.expect(answers[6])
+    assert len(s.requests) == 7, s.requests
+    assert s.requests[6]["messages"][-1] == message("user", "/frobnicate")
     s.read(.1)
 
     s.send("alive\r")
-    s.expect(answers[6])
-    assert len(s.requests) == 7, s.requests
-    assert s.requests[6]["model"] == new_model, s.requests[6]
-    assert s.requests[6]["messages"][-1] == message("user", "alive")
-    assert all(
-        "/frobnicate" not in content
-        for request in s.requests
-        for content in contents(request)
-    ), s.requests
+    s.expect(answers[7])
+    assert len(s.requests) == 8, s.requests
+    assert s.requests[7]["model"] == new_model, s.requests[7]
+    assert s.requests[7]["messages"][-1] == message("user", "alive")
     s.read(.1)
 
     # Slash quit exits cleanly without sending another request.
     s.send("/quit\r")
     assert s.finish(timeout=5) == 0, s.text
-    assert len(s.requests) == 7, s.requests
+    assert len(s.requests) == 8, s.requests
 
 print("OK: chat help, system, new, model switch, unknown commands, and quit")

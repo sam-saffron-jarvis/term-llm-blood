@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Real executable differential: web_uploads_parity.py ABS_BINARY go|b6a|b6b.
+"""Real executable differential: web_uploads_parity.py ABS_BINARY go|previous|current.
 
 Drive the native browser wire operations at /chat, not Chromium itself (see
-B6b's browser test). The fixtures, named profile, bytes, and operations are the
-same. Go and B6b must deliver both attachments to the local provider and retain
-that turn on continuation. B6a must fail before any provider POST, while still
+the web uploads browser test). The fixtures, named profile, bytes, and operations are the
+same. Go and the current build must deliver both attachments to the local provider and retain
+that turn on continuation. The previous build must fail before any provider POST, while still
 supporting a plain message to the same named agent.
 """
 
@@ -52,7 +52,7 @@ def send_attachments(server, fx, ids):
 def exercise(server, fx, mode):
     with http(server, fx, 'GET', '/v1/capabilities') as response:
         caps = json_ok(response)['attachments']
-    if mode == 'b6a':
+    if mode == 'previous':
         assert caps['max_count'] == 0 and not caps.get('upload_refs'), caps
     else:
         assert caps['max_count'] >= 2 and caps['upload_refs']['version'] == 1, caps
@@ -61,7 +61,7 @@ def exercise(server, fx, mode):
     assert [path.read_bytes() for path, _ in files] == [fx.text_bytes, fx.image_bytes]
     uploads = [upload(server, fx, path, media_type) for path, media_type in files]
     assert not fx.requests, 'selecting files contacted the provider before Send'
-    if mode == 'b6a':
+    if mode == 'previous':
         assert [status for status, _ in uploads] == [404, 404], uploads
         # Uploads issued no IDs, so use well-shaped placeholders to probe the
         # identical Responses input shape independently of the missing route.
@@ -74,7 +74,7 @@ def exercise(server, fx, mode):
         with http(server, fx, 'POST', '/v1/responses', body=body, request_id=key) as response:
             assert completion(frame_stream(response)) == PLAIN_ANSWER
         assert len(fx.requests) == 1, 'plain named-agent control must generate exactly one POST'
-        print('b6a: raw upload 404 twice; input_upload turn 400 with 0 attachment provider POSTs; '
+        print('previous: raw upload 404 twice; input_upload turn 400 with 0 attachment provider POSTs; '
               'plain named-agent control completed with 1 provider POST')
         return
 
@@ -130,11 +130,11 @@ def named_plain_control(body, index):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b6a', 'b6b'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error('provide an absolute executable path')
-    reply = named_plain_control if args.mode == 'b6a' else None
+    reply = named_plain_control if args.mode == 'previous' else None
     with Fixture(approval=False, reply=reply) as fx:
         with fx.serve(args.binary, go=args.mode == 'go') as server:
             exercise(server, fx, args.mode)

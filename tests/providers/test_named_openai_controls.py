@@ -199,7 +199,7 @@ providers:
     def ask(self, label, *, expected=('discovery responses',), tools='none', role=None,
             fail=False, detail=None, selector=MODEL, wire_model=MODEL, **settings):
         self.configure(role=role, model=wire_model, **settings)
-        stdout, posts = self.run_cli(label, ['ask', '--text', '--no-session', '--no-spinner', '--no-search',
+        stdout, posts = self.run_cli(label, ['ask', '--porcelain', '--no-session', '--no-spinner', '--no-search',
             '--skills', 'none', '--approval', 'prompt', '--tools', tools, '-p', ALIAS + ':' + selector,
             *(['@developer'] if role is not None else []), PROMPT], expected, fail=fail, detail=detail,
             wire_model=wire_model)
@@ -258,7 +258,7 @@ def scope_and_selection(fx):
     # A type is not a proxy grant. With no list the proxy handles the named
     # entry, but an explicit empty list, another name, or a direct exception
     # must preserve the named local endpoint and its separate credential.
-    args = ['ask', '--text', '--no-session', '--no-search', '--tools', 'none',
+    args = ['ask', '--porcelain', '--no-session', '--no-search', '--tools', 'none',
             '-p', ALIAS + ':' + MODEL, PROMPT]
     for scope in ('', 'providers: []', 'providers: [openai]', 'direct: [' + ALIAS + ']'):
         fx.configure(tagged=True)
@@ -319,13 +319,29 @@ def approval(fx):
     assert not disabled.get('tools') and state() == start
     first, follow = fx.ask('an enabled tool still requires approval', tagged=True, tools='write_file',
                            rounds=(proposal,), expected=('discovery responses responses',))
-    assert [tool['name'] for tool in first['tools']] == ['write_file']
+    assert sorted(tool['name'] for tool in first['tools']) == ['manage_workspace', 'write_file']
     call, = [item for item in follow['input'] if item.get('type') == 'function_call']
     receipt, = [item for item in follow['input'] if item.get('type') == 'function_call_output']
     assert call['call_id'] == receipt['call_id'] == ident and call['name'] == 'write_file'
     assert json.loads(call['arguments']) == args
     assert 'interactive approval required' in receipt['output'].lower(), receipt
     assert state() == start
+
+    # Another proposal during a continuation must not restart discovery or
+    # change which scoped provider receives either denial.
+    next_ident = 'call_' + token_hex(8)
+    next_target = fx.workspace / 'must-not-create.txt'
+    next_args = {'path': next_target.name, 'content': 'An unapproved second proposal.\n'}
+    next_proposal = stream(rcall('write_file', next_args, next_ident))
+    _, after_first, after_second = fx.ask('successive denials stay on one scoped mount', tagged=True,
+                                         tools='write_file', rounds=(proposal, next_proposal),
+                                         expected=('discovery responses responses responses',))
+    for body, denied_id in ((after_first, ident), (after_second, next_ident)):
+        denied, = [item for item in body['input'] if item.get('type') == 'function_call_output'
+                   and item.get('call_id') == denied_id]
+        assert 'interactive approval required' in denied['output'].lower(), denied
+    assert state() == start and not os.path.lexists(next_target)
+
     fx.ask('a throttled tool continuation cannot rediscover or replay', tagged=True, tools='write_file',
            rounds=(proposal,), fault=('responses', 429), expected=('discovery responses responses',), fail=True)
     assert state() == start

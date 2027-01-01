@@ -195,11 +195,11 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_sc
                 env[4] = registry;
             }
             if (scope) {
-                snprintf(endpoint, sizeof endpoint, "TERM_LLM_B7B_ENDPOINT=%s", scope->endpoint);
+                snprintf(endpoint, sizeof endpoint, "TERM_LLM_JOB_ENDPOINT=%s", scope->endpoint);
                 env[env[4] ? 5 : 4] = endpoint;
             }
             argv[0] = "term-llm";
-            argv[1] = "__b7a-job";
+            argv[1] = "__named-job";
             input = named_job_worker_input(opts);
             if (input < 0 || named_job_worker_pipe(events))
                 goto done;

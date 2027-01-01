@@ -85,7 +85,7 @@ pub fn registry_roots(cfg: cmd.CliConfig) -> Result<Vec<RegistryRoot>, str> need
 
 // A genuinely absent manifest is the sole condition that permits exact lookup
 // to move on to a lower-priority root. Keep I/O, YAML and field errors distinct.
-pub fn registry_read(root: str, bundle: str, key: str, source: str, chat: bool = false) -> Result<Option<agents.profile.AgentProfile>, str> needs { agents.profile.Native } {
+pub fn registry_read(root: str, bundle: str, key: str, source: str, chat: bool = false, ask: bool = false) -> Result<Option<agents.profile.AgentProfile>, str> needs { agents.profile.Native } {
     let .Some(manifest) = agents.profile.bundle_read(root, bundle, "agent.yaml")? else { return .Ok(.None) }
     let metadata = agents.profile.bundle_yaml("agent", manifest)?
     let system = agents.profile.bundle_read(root, bundle, "system.md")? ?? ""
@@ -94,18 +94,42 @@ pub fn registry_read(root: str, bundle: str, key: str, source: str, chat: bool =
         profile.chat_root = root.clone()
         return .Ok(.Some(move profile))
     }
-    let profile = decode(key, source, metadata, system)?
+    if !ask {
+        let profile = decode(key, source, metadata, system)?
+        return .Ok(.Some(move profile))
+    }
+    let profile = decode_ask(key, source, metadata, system)?
+    profile.bundle_root = root.clone()
+    profile.bundle_name = bundle.clone()
+    let _ = add_includes(mut profile, root, bundle)?
     .Ok(.Some(move profile))
 }
 
-priv fn registry_explicit(selector: str) -> Result<agents.profile.AgentProfile, str> needs { agents.profile.Native } {
+// Appends each included file to the system prompt, warning and continuing on
+// the failures Go only warns about.
+priv fn add_includes(mut p: agents.profile.AgentProfile, root: str, bundle: str) -> Result<bool,str> needs { agents.profile.Native } {
+    for file in p.run.include {
+        match agents.profile.bundle_include(root, bundle, file) {
+            .Ok(.Some(text)) => {
+                if unsafe_bundle_template(text) { return .Err("unsupported directive in agent include") }
+                p.system.push("\n\n---\n\n")
+                p.system.push(text)
+            },
+            .Ok(.None) => p.run.warnings.push("agent include file not found: $file"),
+            .Err(reason) => p.run.warnings.push("include path '$file' skipped: $reason"),
+        }
+    }
+    .Ok(true)
+}
+
+priv fn registry_explicit(selector: str, ask: bool = false) -> Result<agents.profile.AgentProfile, str> needs { agents.profile.Native } {
     if !registry_safe_path(selector) { return .Err("unsafe explicit agent directory") }
     let end = selector.len()
     while end > 0 && selector.byte(end - 1) == '/' { end -= 1 }
     let path = selector[..end].clone()
-    let start = (path.rfind("/") ?? 0) + 1
-    if start >= end || !registry_name(path[start..]) { return .Err("invalid explicit agent directory name") }
-    let .Some(profile) = registry_read(path, "", path[start..], "local")? else {
+    let key = std.path.file_name(path) ?? ""
+    if !registry_name(key) { return .Err("invalid explicit agent directory name") }
+    let .Some(profile) = registry_read(path, "", key, "local", false, ask)? else {
         return .Err("explicit agent directory is missing agent.yaml")
     }
     // Explicit paths must not inherit registry preferences from their basename.
@@ -114,19 +138,22 @@ priv fn registry_explicit(selector: str) -> Result<agents.profile.AgentProfile, 
 
 // Resolve only an exact registry key. Absence allows the caller to choose a
 // fallback; unsafe or invalid definitions and preferences remain errors.
-priv fn find_named_inner(cfg: cmd.CliConfig, selector: str, chat: bool) -> Result<Option<agents.profile.AgentProfile>, str> needs { agents.profile.Native, std.sys.Env } {
+priv fn find_named_inner(cfg: cmd.CliConfig, selector: str, chat: bool, ask: bool = false) -> Result<Option<agents.profile.AgentProfile>, str> needs { agents.profile.Native, std.sys.Env } {
     if !registry_name(selector) { return .Err("invalid agent lookup name") }
     let enabled = builtin_enabled(cfg)?
     let roots = registry_roots(cfg)?
     for root in roots {
-        if (registry_read(root.path, selector, selector, root.source, chat)?) is .Some(profile) {
-            let effective = preferences(profile, cfg.profiles.settings_json)?
+        if (registry_read(root.path, selector, selector, root.source, chat, ask)?) is .Some(profile) {
+            let effective = if ask { ask_preferences(profile, cfg.profiles.settings_json)? }
+                else { preferences(profile, cfg.profiles.settings_json)? }
             return .Ok(.Some(move effective))
         }
     }
     if enabled {
         if agents.builtin.builtin_raw(selector) is .Some(profile) {
-            let effective = preferences(agents.builtin.builtin_render(profile), cfg.profiles.settings_json)?
+            let role = agents.builtin.builtin_render(profile)
+            let effective = if ask { ask_preferences(role, cfg.profiles.settings_json)? }
+                else { preferences(role, cfg.profiles.settings_json)? }
             return .Ok(.Some(move effective))
         }
     }
@@ -140,20 +167,37 @@ pub fn find_named(cfg: cmd.CliConfig, selector: str) -> Result<Option<agents.pro
 // Only interactive chat selects this entry point. Explicit and search-path
 // bundles, built-ins and all other consumers still take their original paths.
 pub fn find_chat(cfg: cmd.CliConfig, selector: str) -> Result<agents.profile.AgentProfile, str> needs { agents.profile.Native, std.sys.Env } {
-    if selector.starts_with("/") || selector.starts_with("./") {
+    if selector.contains("/") {
         return registry_explicit(selector)
     }
     let .Some(profile) = find_named_inner(cfg, selector, true)? else {
         return .Err("agent not found; use 'term-llm agents' to list available agents")
     }
+    // The installed terminal-chat host does not grant web tools from profile
+    // settings. An unrelated --tools selection must not bypass that boundary.
+    if profile.source == "user" && !profile.chat_root.is_empty() && profile.run.search == .Some(true) {
+        app.chat.agent_mark_inactive(mut profile, "web search")
+        profile.run.search = .None
+    }
     .Ok(move profile)
 }
 
 pub fn find(cfg: cmd.CliConfig, selector: str, paths: bool = true) -> Result<agents.profile.AgentProfile, str> needs { agents.profile.Native, std.sys.Env } {
-    if paths && (selector.starts_with("/") || selector.starts_with("./")) {
+    if paths && selector.contains("/") {
         return registry_explicit(selector)
     }
     let .Some(profile) = find_named(cfg, selector)? else {
+        return .Err("agent not found; use 'term-llm agents' to list available agents")
+    }
+    .Ok(move profile)
+}
+
+// The profile `ask` runs: every Go agent key, and Go's preference merge.
+pub fn find_ask(cfg: cmd.CliConfig, selector: str, paths: bool = true) -> Result<agents.profile.AgentProfile, str> needs { agents.profile.Native, std.sys.Env } {
+    if paths && selector.contains("/") {
+        return registry_explicit(selector, true)
+    }
+    let .Some(profile) = find_named_inner(cfg, selector, false, true)? else {
         return .Err("agent not found; use 'term-llm agents' to list available agents")
     }
     .Ok(move profile)
@@ -177,7 +221,7 @@ pub fn list(cfg: cmd.CliConfig, user_only: bool, builtin_only: bool = false) -> 
             if !registry_name(entry) || seen.contains_str(entry) { continue }
             // A catalog lists valid definitions; exact lookup still reports
             // errors for an earlier unsafe/malformed definition with this key.
-            if registry_read(root.path, entry, entry, root.source) is .Ok(.Some(profile)) {
+            if registry_read(root.path, entry, entry, root.source, false, true) is .Ok(.Some(profile)) {
                 seen.insert(entry.clone(), true)
                 if builtin_only { continue }
                 let listed = profile

@@ -15,7 +15,7 @@ static void hex(unsigned char data[32], char out[65]) {
     for (int i = 0; i < 32; i++)
         sprintf(out + 2 * i, "%02x", data[i]);
 }
-int px_digest(const char *s, char out[65]) {
+int proxy_digest(const char *s, char out[65]) {
     unsigned char buf[32];
     if (!SHA256((const unsigned char *)s, strlen(s), buf))
         return 0;
@@ -80,9 +80,9 @@ static int storage(Proxy *p, const char *dir, const char *hash) {
         return 0;
     return !db_proxy(p->db, p->cfg, hash, &p->rev);
 }
-int px_init(Proxy *p, json_t *opts) {
+int proxy_init(Proxy *p, json_t *opts) {
     char *admin = load(js_text(opts, "admin"), 1);
-    if (!admin || strlen(admin) < 32 || !px_digest(admin, p->admin))
+    if (!admin || strlen(admin) < 32 || !proxy_digest(admin, p->admin))
         return 0;
     char *yaml = load(js_text(opts, "config"), 0);
     uint8_t out[262144];
@@ -94,7 +94,7 @@ int px_init(Proxy *p, json_t *opts) {
     if (n < 2 || out[0] != '+')
         return 0;
     p->cfg = json_loadb((char *)out + 1, n - 1, JSON_REJECT_DUPLICATES, NULL);
-    if (!p->cfg || !px_config(p->cfg))
+    if (!p->cfg || !proxy_config(p->cfg))
         return 0;
     // The old opt-in doubles as a strict local-only operator mode.
     if (getenv("TERM_PROXY_NATIVE")) {
@@ -123,15 +123,15 @@ int px_init(Proxy *p, json_t *opts) {
     free(admin);
     char hash[65];
     char *canon = json_dumps(p->cfg, JSON_COMPACT | JSON_SORT_KEYS);
-    if (!canon || !px_digest(canon, hash))
+    if (!canon || !proxy_digest(canon, hash))
         return 0;
     free(canon);
     return storage(p, js_text(opts, "state"), hash);
 }
-json_t *px_issue(Proxy *p, json_t *body, int *code) {
+json_t *proxy_issue(Proxy *p, json_t *body, int *code) {
     *code = 400;
     const char *name = js_text(body, "name");
-    if (!px_keys(body, "name revision providers grants") || !*name || strlen(name) > 80 ||
+    if (!proxy_keys(body, "name revision providers grants") || !*name || strlen(name) > 80 ||
         strlen(name) != json_string_length(json_object_get(body, "name")) ||
         !json_is_integer(json_object_get(body, "revision")))
         return NULL;
@@ -143,7 +143,7 @@ json_t *px_issue(Proxy *p, json_t *body, int *code) {
            *providers = json_object_get(body, "providers");
     if (!!routes == !!providers)
         return NULL;
-    json_t *g = routes ? proxy_explicit_grants(p->cfg, routes) : px_grants(p->cfg, providers);
+    json_t *g = routes ? proxy_explicit_grants(p->cfg, routes) : proxy_grants(p->cfg, providers);
     if (!g)
         return NULL;
     *code = 500;
@@ -158,7 +158,7 @@ json_t *px_issue(Proxy *p, json_t *body, int *code) {
     if (!raw || RAND_bytes(data, sizeof data) != 1 || js_id("c_", id))
         goto done;
     hex(data, token + 7);
-    if (!px_digest(token, digest) || !strcmp(p->admin, digest))
+    if (!proxy_digest(token, digest) || !strcmp(p->admin, digest))
         goto done;
     if (db_exec(p->db, "BEGIN IMMEDIATE"))
         goto done;
@@ -187,7 +187,7 @@ done:
     json_decref(g);
     return response;
 }
-int px_revoke(Proxy *p, const char *id) {
+int proxy_revoke(Proxy *p, const char *id) {
     sqlite3_stmt *s = NULL;
     if (!*id)
         return 400;

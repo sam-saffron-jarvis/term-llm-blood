@@ -8,7 +8,7 @@ from ask_images_fixture import PROMPT, fixture, png
 
 
 URL_PREFIX = "data:image/png;base64,"
-PREFACE = "A39 safe preface: 雪. "
+PREFACE = "Safe preface: 雪. "
 LOOKALIKE = "data:image/png;base64,iVBO"
 DIAGNOSTIC = "provider echoed PNG data in assistant text"
 
@@ -60,7 +60,7 @@ def run(binary, kind, json_mode):
     if kind == "ordinary":
         expected = PREFACE + LOOKALIKE + " (not an image). iVBO"
         assert result.returncode == 0
-        assert visible == (expected if json_mode else expected + "\n")
+        assert visible == (expected if json_mode else expected + "\n\n")
         if json_mode:
             assert deltas[0] == PREFACE, "safe ordinary text did not stream before the pending suffix"
         return

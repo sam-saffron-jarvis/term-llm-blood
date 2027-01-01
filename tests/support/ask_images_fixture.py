@@ -1,4 +1,4 @@
-"""Local, synthetic boundary-test fixtures for the native A39 ask CLI."""
+"""Local, synthetic boundary-test fixtures for the native ask CLI."""
 
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,8 +13,8 @@ import zlib
 
 
 PNG_LIMIT = 512 * 1024
-PROMPT = "Identify the colors in this synthetic A39 screenshot."
-SENTINEL = "A39_FIXTURE_OK"
+PROMPT = "Identify the colors in this synthetic screenshot."
+SENTINEL = "FIXTURE_OK"
 MODEL = "fixture"
 COMPATIBLE = "fixture-openai"
 _BODY_LIMIT = 1024 * 1024
@@ -134,15 +134,15 @@ def fixture(binary, *, provider="ollama", stdin_max_bytes=None, inline_stdin_max
                 body, mime = compatible_reply(request)
                 self.reply(200, body, mime)
                 return
-            content = _json({"id": "a39", "model": MODEL, "choices": [
+            content = _json({"id": "images", "model": MODEL, "choices": [
                 {"index": 0, "delta": {"role": "assistant", "content": SENTINEL},
                  "finish_reason": None}]})
-            stop = _json({"id": "a39", "model": MODEL, "choices": [
+            stop = _json({"id": "images", "model": MODEL, "choices": [
                 {"index": 0, "delta": {}, "finish_reason": "stop"}]})
             self.reply(200, b"data: " + content + b"\n\ndata: " + stop + b"\n\ndata: [DONE]\n\n",
                        "text/event-stream")
 
-    with tempfile.TemporaryDirectory(prefix="blood-a39-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="blood-") as tmp, \
             HTTPServer(("127.0.0.1", 0), Peer) as server:
         root = Path(tmp)
         url = f"http://127.0.0.1:{server.server_port}"
@@ -172,7 +172,7 @@ providers:
     type: openai_compatible
     model: {MODEL}
     base_url: {url}/v1
-    api_key: synthetic-a39-key
+    api_key: synthetic-key
 tools:
   enabled: []
 """

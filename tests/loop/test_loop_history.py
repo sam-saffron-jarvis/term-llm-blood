@@ -108,7 +108,7 @@ def assert_history(inferences):
 
 
 def exercise(binary):
-    with TemporaryDirectory(prefix="a48-history-") as directory, \
+    with TemporaryDirectory(prefix="history-") as directory, \
             ThreadingHTTPServer(("127.0.0.1", 0), OllamaFixture) as server:
         root = Path(directory)
         host = f"http://127.0.0.1:{server.server_port}"

@@ -1,0 +1,97 @@
+namespace swarm
+
+priv fn source_tool_list(list: std.json.Cursor) -> Result<(Vec<str>,str),str> fails { std.json.Bad, std.Malformed } {
+    if list.kind()? == .Null { return .Ok((["board_read", "board_post"], "[]")) }
+    let items = list.clone()
+
+    let names: Vec<str> = []
+    let defs = "["
+    while (items.next_elem()?) is .Some(tool) {
+        let name = tool.field("name")?.as_str()?
+        let quoted = std.json.encode(name)
+        if name.is_empty() || name.len() > 64 {
+            return .Err("invalid swarm tool name $quoted: use 1–64 letters, digits, underscores, or hyphens")
+        }
+        for byte in std.bytes.of_str(name) {
+            if !(byte >= 'a' && byte <= 'z') && !(byte >= 'A' && byte <= 'Z') && !(byte >= '0' && byte <= '9') && byte != '_' && byte != '-' {
+                return .Err("invalid swarm tool name $quoted: use 1–64 letters, digits, underscores, or hyphens")
+            }
+        }
+        if names.contains(name) { return .Err("duplicate swarm tool $quoted") }
+        if (tool.opt_field("parameters")?) is .Some(schema) {
+            let description = tool.field("description")?.as_str()?
+            if llm.engine.tool_args_go_trim(description).is_empty() { return .Err("swarm tool $quoted requires a description") }
+            if schema.str_or("type", "")? != "object" { return .Err("swarm tool $quoted parameters must be a JSON Schema with root type object") }
+            if defs.len() > 1 { defs.push(",") }
+            defs.push(std.text.from_utf8_slice(tool.raw()?)?)
+        } else if name != "board_read" && name != "board_post" { return .Err("unknown swarm tool $quoted") }
+        names.push(move name)
+    }
+    defs.push("]")
+    .Ok((move names, move defs))
+}
+
+priv fn source_manifest_plan(plan: CodePlan, doc: str) -> Result<CodePlan,str> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(doc)
+    let rows = root.field("agents")?
+    let cursor = rows.clone()
+    if cursor.next_elem()?.is_none() { return .Err("swarm must contain at least one assignment") }
+    let raw = std.text.from_utf8_slice(rows.raw()?)?
+    let (assignments, _) = manifest_decode("{\"agents\":$raw}")?
+    let next = plan.clone()
+    next.members = expand(assignments.view_of(), plan.model)?
+    let (names, defs) = match source_tool_list(root.field("tools")?)? {
+        .Ok(value) => move value,
+        .Err(message) => return .Err("swarm manifest tools: $message"),
+    }
+    next.tools = move names
+    next.custom_tools = move defs
+    .Ok(move next)
+}
+
+/// Expand a validated inline module without granting it any of the enclosing
+/// cell's capabilities. Keep only data schemas; execute always reopens source.
+pub fn complete_source(plan: CodePlan) -> Result<CodePlan,str> needs { codemode.Native } {
+    let .Some(source) = plan.source else { return .Ok(plan.clone()) }
+    let doc = codemode.manifest_document(source)?
+    source_manifest_plan(plan, doc) catch { _ => .Err("decode inline swarm manifest: invalid field or field type") }
+}
+
+test "swarm isolated inline module evaluates computed assignments and board tools" {
+    provide { codemode.Native } {
+        let opts = code_plan(r#"{"source":"const n = await Promise.resolve(2); export default { agents: [{agent:'developer', prompt: `work ${n}`, count:n}], tools:['board_read'] };", "model":"ollama:example"}"#).value()?
+        let plan = complete_source(opts).value()?
+        assert plan.members.len() == 2 && plan.members[0].prompt == "work 2"
+        assert plan.members[1].selector == "ollama:example" && plan.tools == ["board_read"]
+    }
+}
+
+test "swarm isolated inline module has no tools state or accessible imports" {
+    provide { codemode.Native } {
+        let good = r#"export default {agents:[{agent:'developer',prompt:'work'}],tools:[]}"#
+        let source = "if (typeof tools !== 'undefined' || typeof store !== 'undefined') throw Error('leak'); $good"
+        let doc = codemode.manifest_document(source).value()?
+        assert doc.contains("\"tools\":[]")
+        for bad in [
+            "import x from 'file:///etc/passwd'; $good",
+            "import x from './swarm-manifest.js'; $good",
+            "await import('node:fs'); $good",
+            "while(true){} $good",
+            "export const other = 42;",
+            "export default {agents:[{agent:'developer',prompt:'work',model(){}}]}",
+            "export default {agents:[{agent:'developer',prompt:'work'}],tools:[{name:'my_tool',execute(){}}]}",
+        ] { assert codemode.manifest_document(bad).is_err() }
+    }
+}
+
+test "swarm isolated inline module has no host globals and enforces its own heap cap" {
+    provide { codemode.Native } {
+        let good = "export default {agents:[{agent:'developer',prompt:'isolated'}]}"
+        let globals = "if (typeof process !== 'undefined' || typeof fetch !== 'undefined' || typeof require !== 'undefined' || typeof Deno !== 'undefined' || typeof os !== 'undefined') throw Error('host global leaked'); $good"
+        assert codemode.manifest_document(globals).is_ok()
+        // This would complete on an unbounded JS heap; the worker must reject
+        // it, and a later isolated manifest must still evaluate successfully.
+        assert codemode.manifest_document("new ArrayBuffer(64 * 1024 * 1024); $good").is_err()
+        assert codemode.manifest_document(good).is_ok()
+    }
+}

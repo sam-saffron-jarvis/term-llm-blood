@@ -164,8 +164,8 @@ static bool record_test(json_t *result) {
 
 size_t build_team_child_dispatch(const char *op, const uint8_t *payload, size_t len,
                               int root_fd, const char *root, uint8_t *out, size_t cap) {
-    if (child_evidence < 0 || !len || len > TOOL_REQUEST_LIMIT || !lt_config ||
-        !lt_child_root_valid(root_fd, root)) return sw_error("builder scope unavailable", out, cap);
+    if (child_evidence < 0 || !len || len > TOOL_REQUEST_LIMIT || !tool_config ||
+        !tool_child_root_valid(root_fd, root)) return sw_error("builder scope unavailable", out, cap);
     json_t *request = json_loadb((const char *)payload, len, JSON_REJECT_DUPLICATES, NULL);
     size_t result = 0;
     const char *name = json_text(json_object_get(request, "name"));

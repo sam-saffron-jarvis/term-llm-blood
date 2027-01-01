@@ -13,7 +13,7 @@ TURN = ["initialize", "session/new", "session/set_config_option", "session/promp
 
 
 def check(source, mode):
-    with TemporaryDirectory(prefix=f"blood-a35-{mode}-") as temp:
+    with TemporaryDirectory(prefix=f"blood-{mode}-") as temp:
         root = Path(temp)
         bin_dir = root / "bin"
         home = root / "home"

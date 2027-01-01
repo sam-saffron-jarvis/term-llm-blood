@@ -25,10 +25,10 @@ TIMEOUT = 15
 CHAT_PATH = '/v1/chat/completions'
 FIRST = 'north:north-v1'
 SECOND = 'south:south-v2'
-PRIVATE_URL = 'fixture-private-endpoint-a40'
-PRIVATE_KEY = 'fixture-private-key-a40'
-PRIVATE_HEADER = 'fixture-private-header-a40'
-PRIVATE_BODY = 'fixture-private-response-a40'
+PRIVATE_URL = 'fixture-private-endpoint'
+PRIVATE_KEY = 'fixture-private-key'
+PRIVATE_HEADER = 'fixture-private-header'
+PRIVATE_BODY = 'fixture-private-response'
 SGR = re.compile(rb'\x1b\[[0-9;]*m')
 FOOTER = re.compile(rb'\x1b\[' + str(ROWS).encode() + rb';1H\x1b\[2K([^\x1b]*)(?=\x1b)')
 
@@ -172,7 +172,7 @@ def start_server(cleanup, server):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix='blood-a40-rollback-') as directory, ExitStack() as cleanup:
+    with tempfile.TemporaryDirectory(prefix='blood-rollback-') as directory, ExitStack() as cleanup:
         root = Path(directory)
         north = launch_server(cleanup, ('North baseline.', 'North after unknown.', 'North after disabled.',
                                         'North after malformed.', 'North after denied model.', 'North after bad URL.'))
@@ -233,7 +233,11 @@ def check(binary):
             assert selector not in footer, 'rejection echoed the raw selector'
             assert not footer.startswith('Switched model'), footer
             counts()
-            tty.expect(tty.send('/model'), '^Current model: ' + re.escape(route) + '$')
+            # Go commands_model.go cmdModel opens a picker for bare /model;
+            # verify the unchanged identity inside it, then dismiss before sending.
+            tty.expect(tty.send('/model'), 'Enter switch', 'Current model: ' + route)
+            os.write(tty.fd, b'\x1b')
+            tty.expect(len(tty.raw), '^' + re.escape(route.split(':', 1)[1]) + r'\b')
             turn(server, route, prompt)
 
         tty.expect(0, r'^north-v1\b')

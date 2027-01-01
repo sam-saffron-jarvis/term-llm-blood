@@ -11,6 +11,7 @@ explicit agent flags preserve a later standalone @mention in that prompt.
 """
 
 from ask_driver import Ask
+from developer_context_fixture import authored_user, offers_plan
 
 MODEL_SPEC = "ollama:qwen3.5:9b"
 MODEL = "qwen3.5:9b"
@@ -67,14 +68,16 @@ def check_request(label, request, expected_user):
     messages = request.get("messages")
     assert isinstance(messages, list), (label, request)
     users = [message.get("content") for message in messages if message.get("role") == "user"]
-    assert users == [expected_user], (label, users, request)
+    user, = users
+    assert authored_user(user, plan=offers_plan(request)) == expected_user, (label, users, request)
     systems = [message.get("content") for message in messages if message.get("role") == "system"]
     assert systems and all(isinstance(system, str) for system in systems), (label, messages, request)
     system = "\n".join(systems)
     assert "You are a developer agent" in system, (label, system[:500])
     assert "{{git_repo}}" not in system, (label, system[:500])
     assert request.get("model") == MODEL, (label, request.get("model"))
-    assert not request.get("tools"), (label, request.get("tools"))
+    names = {entry["function"]["name"] for entry in request.get("tools") or []}
+    assert {"read_file", "shell", "spawn_agent"} <= names and "queue_agent" not in names, (label, names)
 
 
 def check():

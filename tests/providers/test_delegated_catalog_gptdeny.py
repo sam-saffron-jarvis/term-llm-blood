@@ -128,7 +128,7 @@ proxy:
 
 def main(source):
     discovered = ("GET", "discovery", True)
-    with tempfile.TemporaryDirectory(prefix="blood-a34-gptdeny-") as temp:
+    with tempfile.TemporaryDirectory(prefix="blood-gptdeny-") as temp:
         root = Path(temp)
         binary = root / "bin" / "term-llm"
         binary.parent.mkdir(mode=0o700)

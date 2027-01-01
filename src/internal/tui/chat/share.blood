@@ -1,0 +1,281 @@
+namespace tui.chat
+
+priv const SHARE_USAGE: str = "Usage: /share [new] [raw] [noimages] [notools] [public|unlisted|private]"
+
+@derive(std.Json)
+priv struct ShareState {
+    provider: str = "",
+    id: str = "",
+    gist_id: str = "",
+    scope: str = "session",
+    url: str = "",
+    source_url: str = "",
+    visibility: str = "",
+    exclude_tools: bool = false,
+    exclude_images: bool = false,
+    included_audio: bool = false,
+    shared_at: str = "",
+    updated_at: str = "",
+}
+
+@derive(std.Json)
+priv struct ShareWire {
+    share: str,
+}
+
+@derive(std.Json)
+priv struct ShareReasoning {
+    raw: Option<bool> = .None,
+    source: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct ShareChatConfig {
+    reasoning: ShareReasoning = ShareReasoning {},
+}
+
+@derive(std.Json)
+priv struct ShareConfig {
+    share: share.Settings = share.Settings {},
+    reasoning: ShareReasoning = ShareReasoning {},
+    chat: ShareChatConfig = ShareChatConfig {},
+}
+
+priv struct ShareOptions {
+    force_new: bool = false,
+    raw: bool = false,
+    no_images: bool = false,
+    no_tools: bool = false,
+    visibility: str = "",
+}
+
+@derive(std.Json)
+priv struct SharePending {
+    argv: Vec<str>,
+    ns: u64,
+    caps: share.Capabilities,
+    visibility: str,
+    session_id: str,
+    expected: str,
+    prior: ShareState,
+    can_update: bool,
+    no_tools: bool,
+    no_images: bool,
+}
+
+priv fn share_options(args: [str]) -> Result<ShareOptions,str> {
+    let opts = ShareOptions {}
+    for arg in args {
+        let lower = std.text.lower(arg)
+        match lower {
+            "new" if !opts.force_new => { opts.force_new = true },
+            "raw" if !opts.raw => { opts.raw = true },
+            "noimages" if !opts.no_images => { opts.no_images = true },
+            "notools" if !opts.no_tools => { opts.no_tools = true },
+            _ => {
+                if !opts.visibility.is_empty() || !share.visibility(lower) { return .Err(SHARE_USAGE) }
+                opts.visibility = move lower
+            },
+        }
+    }
+    .Ok(opts)
+}
+
+
+priv fn share_saved(path: str, id: str) -> Result<str,str> needs { session.Native, std.sys.Env } {
+    let value = std.json.encode(id)
+    let store_path = session.session_path(path)?
+    let wire = session.native("share_get", store_path, "{\"id\":$value}")?
+    let record = std.json.decode<ShareWire>(wire) catch { _ => return .Err("Invalid saved share record") }
+    .Ok(record.share)
+}
+
+priv fn share_prepare(s: app.chat.State, launch_cfg: cmd.CliConfig, opts: ShareOptions) -> Result<SharePending,str>
+needs { session.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let cfg = std.json.decode<ShareConfig>(launch_cfg.share_json) catch { _ => return .Err("Invalid share configuration; check share settings and restart chat.") }
+    if opts.raw {
+        if !(cfg.chat.reasoning.raw ?? (cfg.reasoning.raw ?? false)) {
+            return .Err("Raw reasoning sharing is disabled; enable reasoning.raw before using /share raw.")
+        }
+        let source = cfg.chat.reasoning.source ?? (cfg.reasoning.source ?? "")
+        if std.text.lower(source.trim()) != "all" {
+            return .Err("Raw reasoning sharing is blocked by reasoning.source; set it to all before using /share raw.")
+        }
+        // The durable Blood viewer deliberately cannot distinguish an exportable
+        // raw block from private provider replay. Never infer raw from it.
+        return .Err("Raw reasoning was requested, but no exportable raw reasoning is stored for this chat.")
+    }
+    let argv = share.resolve(cfg.share)?
+    let ns = share.timeout(cfg.share.timeout)?
+    let expected = share_saved(s.session_db, s.session_id)?
+    let prior = if expected.is_empty() { ShareState {} } else {
+        std.json.decode<ShareState>(expected) catch { _ => return .Err("Invalid saved share record") }
+    }
+    let caps = share.capabilities(argv.view_of())?
+    let visibility = if opts.visibility.is_empty() { caps.default_visibility.clone() } else { opts.visibility.clone() }
+    if !caps.visibilities.contains(visibility) { return .Err("$visibility visibility is not supported by ${caps.provider.name}.") }
+    let can_update = !opts.force_new && share.valid_id(prior.id) && prior.provider == caps.provider.id &&
+        (prior.scope.is_empty() || prior.scope == "session") && caps.operations.contains("update")
+    .Ok(SharePending { argv: move argv, ns, caps: move caps, visibility: move visibility, session_id: s.session_id.clone(),
+        expected: move expected, prior: move prior, can_update, no_tools: opts.no_tools, no_images: opts.no_images })
+}
+
+fn handle_share(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let opts = match share_options(call.args.view_of()) {
+        .Ok(value) => value,
+        .Err(message) => { s.notice = message; return .Ok(.Handled) },
+    }
+    if ctx.pasted { s.notice = "Type /share directly to request publishing."; return .Ok(.Handled) }
+    if s.session_db.is_empty() || s.session_id.is_empty() { s.notice = "No saved session to share."; return .Ok(.Handled) }
+    if s.busy { s.notice = "Cannot share while streaming."; return .Ok(.Handled) }
+    match share_prepare(s, ctx.cfg, opts) {
+        .Ok(pending) => {
+            if s.paste.active || s.paste.opener != 0 || mcp.Native.prompt() == 0 {
+                s.notice = "Cannot read a fresh sharing confirmation."
+                return .Ok(.Handled)
+            }
+            panel_open(mut s, "share")
+            s.share_pending = std.json.encode(pending)
+        },
+        .Err(message) => { s.notice = app.ask.status_single_line(message) },
+    }
+    .Ok(.Handled)
+}
+
+priv fn share_pending(s: app.chat.State) -> Option<SharePending> {
+    if s.share_pending.is_empty() { return .None }
+    let req = std.json.decode<SharePending>(s.share_pending) catch { _ => return .None }
+    .Some(req)
+}
+
+priv fn share_choices(req: SharePending) -> Vec<PickerItem> {
+    if req.can_update {
+        [PickerItem { label: "Update existing share" }, PickerItem { label: "Create new share" }, PickerItem { label: "Cancel" }]
+    } else { [PickerItem { label: "Create share" }, PickerItem { label: "Cancel" }] }
+}
+
+priv fn share_critical(req: SharePending, cols: u64, color: bool) -> Vec<str> {
+    let text = "Provider: ${req.caps.provider.name}. Visibility: ${req.visibility}."
+    if req.visibility == "unlisted" { text.push("\nUnlisted links are not private; anyone with the link may be able to view the transcript.") }
+    if !req.prior.id.is_empty() || !req.prior.gist_id.is_empty() {
+        text.push("\nCreating a new link replaces the saved share state; the previous link may remain active.")
+    }
+    text.push("\nOnly the saved transcript is included; images and audio are omitted.")
+    history_literal(text, cols, color, "muted")
+}
+
+fn share_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str {
+    let .Some(req) = share_pending(s) else {
+        let body = history_literal(s.notice, cols, s.color, "prose")
+        return tui.inspector.panel_frame("Session shared", "Esc close", body.view_of(), s.top, cols, rows, s.color)
+    }
+    let items = share_choices(req)
+    let room = std.num.max(2, rows) - 2
+    let body = share_critical(req, cols, s.color)
+    let footer = "↑/↓ select · Enter confirm · Esc cancel"
+    if body.len() + items.len() > room {
+        footer = "Enlarge terminal to review · Esc cancel"
+    } else {
+        let choices = picker_rows(items.view_of(), s.selected, cols, room - body.len(), s.color)
+        body.append_move(move choices)
+        let guidance = std.text.join(req.caps.notes, "\n")
+        if !req.caps.provider.help.is_empty() { guidance.push("\nHelp: ${req.caps.provider.help}") }
+        let detail = history_literal(guidance, cols, s.color, "muted")
+        body.append_move(move detail)
+    }
+    tui.inspector.panel_frame("Share session", footer, body.view_of(), 0, cols, rows, s.color)
+}
+
+priv fn share_publish(s: app.chat.State, req: SharePending, update: bool) -> Result<(share.Receipt, bool),str>
+needs { session.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    if s.session_id != req.session_id || share_saved(s.session_db, s.session_id)? != req.expected {
+        return .Err("Saved share changed; reopen /share to review it again.")
+    }
+    let store_path = session.session_path(s.session_db)?
+    let detail = session.inspect_show(store_path, s.session_id)?
+    let meta = match detail { .Visible { detail: v } => v.session, .Legacy { detail: v } => v.session }
+    let title = if meta.name.is_empty() { "#${meta.number}" } else { session.store_label(meta.name) }
+    let dir = std.r#test.TempDir.with_prefix("term-llm-share") catch { _ => return .Err("Could not prepare private share bundle") }
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let html = dir.join("index.html") catch { _ => return .Err("Could not prepare share bundle") }
+    let cwd = std.path.parent(html) catch { _ => return .Err("Could not prepare share bundle") }
+    let no_tools = req.no_tools || (update && req.prior.exclude_tools)
+    let _ = session.export.share_bundle(detail, cwd, no_tools)?
+    let request = share.Request { request_id: share.request_id()?, id: if update { req.prior.id.clone() } else { "" },
+        title: title.clone(), description: "term-llm session: $title", visibility: req.visibility.clone(),
+        files: [share.File {}, share.File { name: "session.md", media_type: "text/markdown; charset=utf-8", role: "transcript" }] }
+    let receipt = share.publish(req.argv.view_of(), req.caps, request, cwd, req.ns)?
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let record = ShareState { provider: req.caps.provider.id.clone(), id: receipt.id.clone(), url: receipt.url.clone(),
+        source_url: receipt.source_url.clone(), visibility: receipt.visibility.clone(), exclude_tools: no_tools,
+        exclude_images: req.no_images || (update && req.prior.exclude_images),
+        shared_at: if update && !req.prior.shared_at.is_empty() { req.prior.shared_at.clone() } else { now.clone() },
+        updated_at: now }
+    let wire = "{\"id\":${std.json.encode(s.session_id)},\"expected\":${std.json.encode(req.expected)},\"share\":${std.json.encode(std.json.encode(record))}}"
+    let persisted = session.native("share_set", store_path, wire).is_ok()
+    .Ok((receipt, persisted))
+}
+
+fn share_key(mut s: app.chat.State, _ctx: CommandContext, key: str) -> Result<CommandResult,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.os.Libc } {
+    if key == "<esc>" || key == "<ctrl-c>" || key == "q" {
+        s.share_pending = ""
+        panel_open(mut s, "")
+        return .Ok(.Handled)
+    }
+    let .Some(req) = share_pending(s) else {
+        let _ = tui.inspector.panel_move(mut s, key, std.num.max(3, s.rows) - 2)
+        return .Ok(.Handled)
+    }
+    let count: u64 = if req.can_update { 3 } else { 2 }
+    let choice = s.selected
+    if key != "<enter>" && key != "<tab>" {
+        s.selected = picker_move(choice, count, if key == "j" { "<down>" } else if key == "k" { "<up>" } else { key.clone() })
+        return .Ok(.Handled)
+    }
+    // Recheck the actual dimensions, not merely the last painted frame.
+    let size = ui.ui_size()
+    let cols = std.num.min(s.cols, size.cols.to_u64())
+    let rows = std.num.min(s.rows, size.rows.to_u64())
+    if cols == 0 || share_critical(req, cols, false).len() + count > std.num.max(2, rows) - 2 {
+        s.previous = ""
+        return .Ok(.Handled)
+    }
+    s.share_pending = ""
+    if choice >= count - 1 { panel_open(mut s, ""); return .Ok(.Handled) }
+    if mcp.Native.prompt() == 0 {
+        panel_open(mut s, "")
+        s.notice = "Cannot read a fresh sharing confirmation."
+        return .Ok(.Handled)
+    }
+    let update = req.can_update && choice == 0
+    match share_publish(s, req, update) {
+        .Err(message) => {
+            panel_open(mut s, "")
+            s.notice = app.ask.status_single_line(message)
+        },
+        .Ok((receipt, persisted)) => {
+            let action = if update { "Updated existing share" } else { "Created new share" }
+            s.notice = "$action\n\nLink:\n${receipt.url}\n\nVisibility: ${receipt.visibility}\nProvider: ${req.caps.provider.name}"
+            if !receipt.source_url.is_empty() { s.notice.push("\nSource: ${receipt.source_url}") }
+            if !persisted { s.notice.push("\nShare was published but its metadata could not be saved. Keep the link above.") }
+            if update && receipt.visibility != req.visibility { s.notice.push("\nVisibility unchanged by the provider.") }
+            if update && req.prior.included_audio { s.notice.push("\nAudio recordings were removed from the existing share.") }
+            let bytes = std.bytes.of_str(receipt.url)
+            let osc = "\x1b]52;c;"
+            std.enc.push_base64(mut osc, bytes, bytes.len(), .Standard)
+            osc.push("\x07")
+            if ui.write(osc).is_ok() { s.notice.push("\nURL sent to clipboard via OSC 52.") }
+        },
+    }
+    .Ok(.Handled)
+}
+
+test "share accepts case-insensitive options and rejects duplicates and invalid visibility" {
+    let opts = share_options(["New", "RAW", "NOIMAGES", "notools", "PRIVATE"]).value()?
+    assert opts.force_new && opts.raw && opts.no_images && opts.no_tools && opts.visibility == "private"
+    assert share_options(["private", "public"]).is_err()
+    assert share_options(["raw", "RAW"]).is_err()
+    assert share_options(["--public"]).is_err()
+}

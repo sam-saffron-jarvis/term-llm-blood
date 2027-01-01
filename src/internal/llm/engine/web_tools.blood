@@ -1,0 +1,85 @@
+namespace llm.engine
+
+pub struct WebOptions {
+    pub search: bool = false,
+    pub no_search: bool = false,
+    pub native: bool = false,
+    pub external: bool = false,
+    pub no_fetch: bool = false,
+}
+
+pub struct WebTools {
+    pub names: str = "",
+    pub native: bool = false,
+}
+
+pub fn web_flag(flag: str) -> bool {
+    flag == "search" || flag == "no-search" || flag == "native-search" ||
+        flag == "no-native-search" || flag == "no-web-fetch"
+}
+
+pub fn WebOptions.set(mut opts: WebOptions, flag: str, enabled: bool) {
+    match flag {
+        "search" => opts.search = enabled,
+        "no-search" => opts.no_search = enabled,
+        "native-search" => opts.native = enabled,
+        "no-native-search" => opts.external = enabled,
+        "no-web-fetch" => opts.no_fetch = enabled,
+        _ => {},
+    }
+}
+
+pub fn web_tools(opts: WebOptions, enabled: bool, caps: (bool, bool), defaults: str,
+                 disabled: [str] = []) -> WebTools {
+    if opts.no_search || (!enabled && !opts.search) { return WebTools {} }
+    let (native_search, native_fetch) = caps
+    let external = opts.external || (!opts.native && defaults.starts_with("external"))
+    let web_search = (!native_search || external) && !agents.has(disabled,"web_search")
+    let web_fetch = (!native_fetch || external) && !opts.no_fetch && !defaults.ends_with("no-fetch") && !agents.has(disabled,"read_url")
+    let names = if web_search && web_fetch { "web_search,read_url" }
+        else if web_search { "web_search" } else if web_fetch { "read_url" } else { "" }
+    WebTools { names, native: native_search && !external }
+}
+
+pub fn web_defaults(path: str, provider: str) -> Result<str,str> needs { mcp.Native } {
+    let file = std.json.encode(path)
+    let name = std.json.encode(provider)
+    tools.local_native("web_options", "{\"config\":$file,\"provider\":$name}")
+}
+
+// Only advertise native search on transports with an encoder for that route.
+// Unsupported routes keep the external tools, so requested search is not lost.
+pub fn web_capabilities(base: str, policy: str, provider: str, _model: str) -> (bool, bool) {
+    if base.starts_with("chatgpt:/") { return (true,false) }
+    if !base.starts_with("native:/") { return (false,false) }
+    let wire = try { std.json.Cursor.new(policy).field(provider)?.field("wire")?.as_str()? } catch { _ => "" }
+    if wire == "responses" || wire == "gemini" { return (true,false) }
+    if wire == "anthropic" { return (true,true) }
+    (false,false)
+}
+
+pub fn web_names(names: str, web: str) -> str {
+    if names.is_empty() { return web.clone() }
+    if web.is_empty() { return names.clone() }
+    "$names,$web"
+}
+
+// This private option is consumed by the allowlisted native wire encoders.
+// Never set it on OpenAI-compatible HTTP or on a route without native search.
+pub fn web_wire(body: str, enabled: bool) -> str {
+    if !enabled || !body.starts_with("{") { return body.clone() }
+    "{\"term_native_search\":true,${body[1..]}"
+}
+
+test "external web search respects native ownership and explicit flags" {
+    let defaults = WebOptions {}
+    assert web_tools(defaults,false,(false,false),"default").names == ""
+    assert web_tools(defaults,true,(false,false),"default").names == "web_search,read_url"
+    assert web_tools(defaults,true,(true,false),"default").names == "read_url"
+    assert web_tools(defaults,true,(true,true),"default").native
+    assert web_tools(defaults,true,(true,true),"external").names == "web_search,read_url"
+    assert web_tools(WebOptions { native:true },true,(true,true),"external").names == ""
+    assert web_tools(WebOptions { native:true, external:true, no_fetch:true },true,(true,true),"default").names == "web_search"
+    assert web_tools(WebOptions { no_search:true, search:true },true,(false,false),"default").names == ""
+    assert web_tools(defaults,true,(false,false),"no-fetch",["web_search"]).names == ""
+}

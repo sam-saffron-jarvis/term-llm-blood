@@ -15,7 +15,7 @@ class Shell(HTMLParser):
         self.in_script = False
 
     def handle_starttag(self, tag, attrs):
-        assert ('id', 'a17-title-injected') not in attrs
+        assert ('id', 'title-injected') not in attrs
         if tag == 'title':
             self.in_title = True
         if tag == 'script':
@@ -41,7 +41,7 @@ class Shell(HTMLParser):
 
 
 if __name__ == '__main__':
-    title = 'İstanbul 雪 ☕ "quoted" \'single\' \\ &amp; </title><script id="a17-title-injected"></script>'
+    title = 'İstanbul 雪 ☕ "quoted" \'single\' \\ &amp; </title><script id="title-injected"></script>'
     with Web(sys.argv[1], '--base-path', '/chat', '--title', title) as w:
         status, _, body = w.get('/chat/')
         assert status == 200, status

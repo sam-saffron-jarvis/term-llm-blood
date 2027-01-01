@@ -6,8 +6,8 @@ static const char *route_text(json_t *route, const char *key) {
     return json_is_string(value) && json_string_length(value) == strlen(text) ? text : "";
 }
 
-int px_route(json_t *r, json_t *cfg) {
-    if (!px_keys(r,
+int proxy_match_route(json_t *r, json_t *cfg) {
+    if (!proxy_keys(r,
                  "name provider profile local_prefix upstream "
                  "allow_insecure_http enabled caller_auth set_headers allow usage model billing"))
         return 0;
@@ -35,15 +35,15 @@ int px_route(json_t *r, json_t *cfg) {
             if (!isalnum((unsigned char)*m) && !strchr("._:/@-", *m))
                 return 0;
     }
-    if (!px_name(route_text(r, "name")) || !px_name(provider) ||
+    if (!proxy_name(route_text(r, "name")) || !proxy_name(provider) ||
         !json_object_get(json_object_get(cfg, "providers"), provider) ||
-        (!classified && !proxy_bearer_profile(profile)) || !px_prefix(route_text(r, "local_prefix")) ||
-        !px_url(route_text(r, "upstream"), json_is_true(insecure)))
+        (!classified && !proxy_bearer_profile(profile)) || !proxy_prefix(route_text(r, "local_prefix")) ||
+        !proxy_valid_url(route_text(r, "upstream"), json_is_true(insecure)))
         return 0;
 
     if (!json_is_object(json_object_get(r, "caller_auth")) ||
         !json_is_object(json_object_get(r, "set_headers")) ||
-        !px_headers(r, json_object_get(cfg, "secrets")))
+        !proxy_headers(r, json_object_get(cfg, "secrets")))
         return 0;
 
     json_t *allow = json_object_get(r, "allow");
@@ -53,7 +53,7 @@ int px_route(json_t *r, json_t *cfg) {
     for (size_t i = 0; i < count; i++) {
         json_t *entry = json_array_get(allow, i);
         const char *rule = json_string_value(entry);
-        if (!rule || json_string_length(entry) != strlen(rule) || !px_rule(rule))
+        if (!rule || json_string_length(entry) != strlen(rule) || !proxy_rule(rule))
             return 0;
     }
     return 1;

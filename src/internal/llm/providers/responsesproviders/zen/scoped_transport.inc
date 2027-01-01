@@ -8,7 +8,7 @@ uint64_t term_zen_scoped_start(const uint8_t *selected,size_t sl,const uint8_t *
         !n || n>=sizeof pv.copilot.zen_wire || memchr(id,0,n)) return 0;
     char wire[sizeof pv.copilot.zen_wire];
     memcpy(wire,id,n);wire[n]=0;
-    if (!pv_allowed(pv.entry,pv.copilot.launch) || !pv_allowed(pv.entry,wire)) return 0;
+    if (!provider_allowed(pv.entry,pv.copilot.launch) || !provider_allowed(pv.entry,wire)) return 0;
     memcpy(pv.copilot.zen_wire,wire,n+1);
     return delegated_discover(selected,sl,ms,1)==2 ? 2 : 0;
 }

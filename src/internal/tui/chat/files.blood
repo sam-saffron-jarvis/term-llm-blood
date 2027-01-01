@@ -1,0 +1,347 @@
+namespace tui.chat
+
+priv const ATTACHMENT_LIMIT: u64 = 524288
+priv const ATTACHMENT_COUNT: u64 = 256
+priv const ATTACHMENT_INTRO: str = "The following user-provided file attachments are embedded below:"
+
+pub struct FileAttachment {
+    path: str,
+    name: str,
+    size: u64,
+    start: u64 = 0,
+    end: u64 = 0,
+}
+
+pub struct FileState {
+    staged: Vec<FileAttachment> = [],
+    pending: Option<FileAttachment> = .None,
+    choices: Vec<str> = [],
+}
+
+pub fn clear_attachments(mut s: app.chat.State) {
+    s.attached = ""
+    s.files = FileState {}
+}
+
+pub fn attachment_prompt(text: str, files: str) -> str {
+    if files.is_empty() { return text.clone() }
+    "$text\n\n$ATTACHMENT_INTRO\n\n$files"
+}
+
+priv fn files_report(mut s: app.chat.State, text: str) {
+    s.history.push(app.chat.Msg { role: "system-notice", text: app.ask.ask_clean(text) })
+    s.scroll = 0
+}
+
+priv fn file_size(size: u64) -> str {
+    if size < 1024 { return "${size}B" }
+    let unit: u64 = if size >= 1048576 { 1048576 } else { 1024 }
+    let n = (size * 10 + unit / 2) / unit
+    "${n / 10}.${n % 10}${if unit == 1024 { "KB" } else { "MB" }}"
+}
+
+priv fn file_embed(name: str, text: str) -> str {
+    let max_run: u64 = 2
+    let run: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '`' { run += 1; max_run = std.num.max(run, max_run) }
+        else { run = 0 }
+    }
+    let fence = std.text.repeat("`", max_run + 1)
+    let ext = std.text.ascii_lower_str(std.path.extension(name) ?? "")
+    let lang = match ext {
+        "md" | "markdown" => "markdown",
+        "jsonl" => "json",
+        "yml" => "yaml",
+        "htm" => "html",
+        "csv" | "tsv" | "json" | "yaml" | "xml" | "html" | "go" | "js" | "jsx" | "ts" | "tsx" | "py" |
+        "rb" | "rs" | "java" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" | "sh" | "bash" | "zsh" |
+        "fish" | "sql" | "css" | "scss" | "toml" | "ini" | "conf" => ext.clone(),
+        _ => "text",
+    }
+    "--- BEGIN USER-PROVIDED FILE: $name (text/plain) ---\n$fence$lang\n$text\n$fence\n--- END USER-PROVIDED FILE: $name ---\n\n"
+}
+
+priv fn has_file_glob(path: str) -> bool { path.contains("*") || path.contains("?") || path.contains("[") }
+
+// filepath.Glob's * has no recursive meaning. Match one component at a time
+// and bound fanout; the attachment path check below still applies to every hit.
+priv fn file_glob(pattern: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if !has_file_glob(pattern) { return .Ok([pattern.clone()]) }
+    let paths: Vec<str> = ["/"]
+    for component in pattern.split("/") {
+        if component.is_empty() { continue }
+        let next: Vec<str> = []
+        if !has_file_glob(component) && !component.contains("\\") {
+            for dir in paths { next.push(std.path.join(dir, component)) }
+        } else {
+            let part = component.replace("**", "*").replace("{", "\\{").replace("}", "\\}")
+            if !shellcmd.valid_glob(part) { return .Err("invalid glob pattern") }
+            for dir in paths {
+                let entries = std.sys.Fs.list(dir) catch { _ => continue }
+                for entry in entries {
+                    if !shellcmd.match_word(part, entry.name) { continue }
+                    if next.len() == ATTACHMENT_COUNT { return .Err("too many files match pattern") }
+                    next.push(std.path.join(dir, entry.name))
+                }
+            }
+        }
+        paths = move next
+    }
+    let files: Vec<str> = []
+    for path in paths {
+        let info = std.sys.Fs.stat(path) catch { _ => continue }
+        if !(info.kind is .Dir) { files.push(path.clone()) }
+    }
+    if files.is_empty() && (std.sys.Fs.exists(pattern) ?? false) { files.push(pattern.clone()) }
+    files.sort()
+    .Ok(move files)
+}
+
+// Open resolved paths one component at a time, never through a now-retargeted
+// symlink. The descriptor read can't follow a newly planted leaf symlink either.
+priv fn file_open(parent: std.os.DirFd, parts: [str], at: u64) -> std.os.Fd
+needs { std.os.Libc } fails { std.os.Errno } {
+    if at + 1 == parts.len() {
+        let flags = std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+        return parent.open_at_bytes(std.bytes.of_str(parts[at]), flags, 0)?
+    }
+    let next = parent.open_dir_at_nofollow(parts[at])?
+    defer { std.os.DirFd.close_quiet(move next) }
+    file_open(next, parts, at + 1)?
+}
+
+priv fn file_load(path: str, remaining: u64) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    let info = std.sys.Fs.lstat(path) catch { _ => return .Err("cannot inspect attachment path") }
+    if !(info.kind is .File) { return .Err("cannot attach a non-regular file") }
+    let parts = path[1..].clone().split("/")
+    if parts.is_empty() || parts.len() > 256 { return .Err("invalid attachment path") }
+    let root = std.os.DirFd.open_dir_nofollow("/") catch { _ => return .Err("cannot open attachment path") }
+    defer { std.os.DirFd.close_quiet(move root) }
+    let fd = file_open(root, parts.view_of(), 0) catch { _ => return .Err("cannot safely open attachment") }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, remaining) catch {
+        _ => return .Err("attachment must be a readable regular file within the 512 KiB total limit"),
+    }
+    let text = data.into_str() catch { _ => return .Err("attachment is not UTF-8 text; chat media attachments are unavailable") }
+    if text.contains("\0") { return .Err("attachment is binary; chat media attachments are unavailable") }
+    .Ok(move text)
+}
+
+priv fn file_identity_equal(a: FileAttachment, b: FileAttachment) -> bool {
+    a.path == b.path && a.start == b.start && a.end == b.end
+}
+
+priv fn file_stage(mut s: app.chat.State, candidates: [FileAttachment], grants: ApprovedDirs) -> str
+needs { std.sys.Fs, std.os.Libc } {
+    if s.attached.is_empty() { s.files.staged.clear() }
+    let names: Vec<str> = []
+    let total: u64 = 0
+    let failure = ""
+    for f in candidates {
+        if !approved_path(grants, f.path) { return "File access denied." }
+        let duplicate = false
+        for old in s.files.staged { if file_identity_equal(old, f) { duplicate = true; break } }
+        if duplicate { continue }
+        if s.files.staged.len() == ATTACHMENT_COUNT { failure = "too many attachments"; break }
+        let raw = match file_load(f.path, ATTACHMENT_LIMIT - s.attached.len()) {
+            .Ok(text) => text.clone(),
+            .Err(text) => { failure = text.clone(); continue },
+        }
+        let text = if f.start > 0 { app.ask.slice(raw, app.ask.Range { path: f.path.clone(), start: f.start, end: f.end }).ok() ?? "" } else { raw.clone() }
+        let piece = file_embed(f.name, text)
+        if piece.len() + s.attached.len() > ATTACHMENT_LIMIT { failure = "attachments exceed 512 KiB"; continue }
+        s.attached.push(piece)
+        s.files.staged.push(FileAttachment { path: f.path.clone(), name: f.name.clone(), size: raw.len(), start: f.start, end: f.end })
+        total += raw.len()
+        names.push(f.name.clone())
+    }
+    if names.is_empty() { return if failure.is_empty() { "Files already attached." } else { "Failed to attach file: $failure" } }
+    if names.len() == 1 { return "Attached ${names[0]} (${file_size(total)})." }
+    files_report(mut s, "Attached ${names.len()} files (${file_size(total)}):\n- ${std.text.join(names, "\n- ")}")
+    ""
+}
+
+priv fn file_choose(mut s: app.chat.State, file: FileAttachment) -> str needs { mcp.Native } {
+    let path = file.path.clone()
+    let parent = std.path.parent(path) ?? "/"
+    let choices: Vec<str> = []
+    for _ in 0..4 {
+        if std.path.is_root(parent) { break }
+        choices.push(parent.clone())
+        parent = std.path.parent(parent) ?? "/"
+    }
+    if choices.is_empty() { return "Cannot approve root directory." }
+    // A Tab or Enter already queued before the directory is shown is not a
+    // separate approval. Match the existing terminal capability preflight.
+    if mcp.Native.prompt() == 0 { return "File access denied: cannot clear pending approval input." }
+    s.files.pending = .Some(file.clone())
+    s.files.choices = move choices
+    s.selected = 0
+    s.panel = "file-approval"
+    ""
+}
+
+priv fn file_command(mut s: app.chat.State, args: [str], pasted: bool, cwd: str) -> Result<str, str>
+needs { std.sys.Env, std.sys.Fs, std.os.Libc, mcp.Native } {
+    if s.attached.is_empty() { s.files.staged.clear() }
+    if args.is_empty() {
+        if s.files.staged.is_empty() { return .Ok("No files attached. Usage: /file <path> or /file clear") }
+        let report = "Attached Files\n"
+        let total: u64 = 0
+        for file in s.files.staged {
+            report.push("\n- ${file.name} (${file_size(file.size)})")
+            total += file.size
+        }
+        report.push("\n\nTotal: ${s.files.staged.len()} file(s), ${file_size(total)}\n\nUse /file clear to remove all attachments.")
+        files_report(mut s, report)
+        return .Ok("")
+    }
+    if pasted { return .Err("Type /file directly to change attachments; pasted or queued text cannot grant consent.") }
+    if args[0] == "clear" {
+        let count = s.files.staged.len()
+        clear_attachments(mut s)
+        return .Ok(if count == 0 { "No files were attached." } else { "Cleared $count attached file(s)." })
+    }
+    let raw = std.text.join(args.to_vec(), " ")
+    // Prefer an existing literal name (as in Go). Keep Blood's line-range
+    // syntax as a fallback when there is no exact file with that suffix.
+    let literal = attachment_path(raw, cwd)?
+    let parsed: Result<app.ask.Range, str> = if std.sys.Fs.exists(literal) ?? false {
+        .Ok(app.ask.Range { path: raw.clone() })
+    } else { app.ask.ask_range(raw) }
+    let .Ok(spec) = parsed else { return .Err("invalid attachment path or line range") }
+    let abs = if spec.path == raw { literal } else { attachment_path(spec.path, cwd)? }
+    let paths = file_glob(abs)?
+    if paths.is_empty() { return .Err("No files match pattern: $raw") }
+    let grants = approved_dirs()?
+    let candidates: Vec<FileAttachment> = []
+    for path in paths {
+        let canonical = std.path.resolve(path) catch { _ => return .Err("Failed to attach file: cannot resolve path") }
+        if !reviewable_path(canonical) { return .Err("resolved path contains an unsafe character") }
+        let base = std.path.file_name(path.replace("\\", "/")) ?? "upload"
+        let label = app.ask.status_single_line(base).trim().clone()
+        let start = if spec.path != raw { spec.start } else { 0 }
+        let name = if label.is_empty() { "upload" } else { label }
+        let f = FileAttachment { path: move canonical, name: move name, size: 0, start: start, end: spec.end }
+        if !approved_path(grants, f.path) { return .Ok(file_choose(mut s, f)) }
+        candidates.push(move f)
+    }
+    .Ok(file_stage(mut s, candidates.view_of(), grants))
+}
+
+priv fn handle_file(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult, str>
+needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc, mcp.Native } {
+    let cwd = effective_directory(s)
+    s.notice = match file_command(mut s, call.args.view_of(), ctx.pasted, cwd) {
+        .Ok(text) => text.clone(),
+        .Err(text) => app.ask.status_single_line(text),
+    }
+    .Ok(.Handled)
+}
+
+priv struct FileApprovalView { lines: Vec<str>, confirmable: bool }
+
+priv fn approval_preview(s: app.chat.State, cols: u64, rows: u64) -> FileApprovalView {
+    let lines: Vec<str> = [ui.style("bold", "Directory Access", s.color)]
+    let selected = s.selected
+    let count = s.files.choices.len()
+    let .Some(file) = s.files.pending else { return FileApprovalView { lines: move lines, confirmable: false } }
+    if cols < 24 || rows < 5 {
+        if rows > 1 { lines.push("Enlarge terminal to review") }
+        return FileApprovalView { lines: move lines, confirmable: false }
+    }
+    lines.push("Allow access to read files from:")
+    lines.append_move(ui.info.lines([ui.info.Span { text: std.json.encode(file.path) }], cols, "", "", s.color))
+    let items: Vec<PickerItem> = []
+    let all_fit = true
+    for dir in s.files.choices {
+        let label = "Allow: $dir"
+        all_fit = all_fit && std.text.str_width(label) + 2 <= cols
+        items.push(PickerItem { label: move label })
+    }
+    items.push(PickerItem { label: "Deny" })
+    if all_fit && lines.len() + items.len() + 1 <= rows {
+        lines.append_move(picker_rows(items.view_of(), selected, cols, items.len(), s.color))
+    } else if selected < count {
+        lines.push("Selected: Allow (${selected + 1}/$count)")
+        lines.append_move(ui.info.lines([ui.info.Span { text: std.json.encode(s.files.choices[selected]) }], cols, "", "", s.color))
+    } else { lines.push("Selected: Deny") }
+    if lines.len() >= rows {
+        return FileApprovalView { lines: [ui.style("bold", "Directory Access", s.color), "Enlarge terminal to review access · Esc denies"], confirmable: false }
+    }
+    lines.push("↑/↓ choose · Enter select · Esc deny")
+    FileApprovalView { lines: move lines, confirmable: true }
+}
+
+priv fn file_approval_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str {
+    let view = approval_preview(s, cols, rows)
+    screen_frame(view.lines.view_of(), cols)
+}
+
+priv fn file_approval_finish(mut s: app.chat.State, choice: u64) -> Result<str, str>
+needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if choice >= s.files.choices.len() { return .Ok("File access denied.") }
+    let .Some(file) = s.files.pending else { return .Ok("File access denied.") }
+    let dir = s.files.choices[choice].clone()
+    let now = std.path.resolve(dir) ?? ""
+    let path_now = std.path.resolve(file.path) ?? ""
+    if now != dir || path_now != file.path { return .Err("attachment location changed; run /file again") }
+    let _ = approval_update(dir, true)?
+    let list = approved_dirs()?
+    let pending = [file.clone()]
+    .Ok(file_stage(mut s, pending, list))
+}
+
+priv fn file_approval_key(mut s: app.chat.State, key: str) -> bool
+needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Tty, mcp.Native } {
+    let confirm = key == "<enter>" || key == "<tab>"
+    if confirm || key == "<esc>" || key == "q" || key == "<ctrl-c>" || key == "<eof>" {
+        // Denying requires no visible details; granting does. Use the live
+        // terminal size too so a resize between the last draw and Enter can't
+        // turn a clipped confirmation into approval.
+        if confirm && s.selected < s.files.choices.len() {
+            let size = ui.ui_size()
+            let cols = std.num.min(s.cols, size.cols.to_u64())
+            let rows = std.num.min(s.rows, size.rows.to_u64())
+            if !approval_preview(s, cols, rows).confirmable { return true }
+        }
+        let cleared = if key == "<eof>" { 0 } else { mcp.Native.prompt() }
+        s.notice = if !confirm || cleared == 0 { "File access denied." }
+            else { match file_approval_finish(mut s, s.selected) {
+                .Ok(text) => text.clone(),
+                .Err(text) => "Failed to approve directory: ${app.ask.status_single_line(text)}",
+            } }
+        s.panel = ""
+        s.files.pending = .None
+        s.files.choices.clear()
+        return key != "<eof>"
+    }
+    s.selected = picker_move(s.selected, s.files.choices.len() + 1, key)
+    true
+}
+
+test "chat embeds file attachments after the authored prompt with a safe fence" {
+    let block = file_embed("note.txt", "a ``` b")
+    assert block.contains("\n````text\na ``` b\n````\n")
+    assert attachment_prompt("describe", block).starts_with("describe\n\nThe following user-provided file attachments")
+    assert file_size(42) == "42B" && file_size(1536) == "1.5KB"
+}
+
+test "chat loads only bounded canonical regular text files after approval" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("chat-files")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let root = std.path.resolve(dir.path())?
+        let note = std.path.join(root, "note.txt")
+        let alias = std.path.join(root, "alias.txt")
+        std.sys.write_text(note, "αβ\n")?
+        std.sys.Fs.symlink(note, alias)?
+        assert file_load(note, 5) is .Ok("αβ\n")
+        assert file_load(note, 4).is_err()
+        assert file_load(alias, 5).is_err()
+        assert file_load(root, 5).is_err()
+        std.sys.Fs.write(note, [0xffu8])?
+        assert file_load(note, 5).is_err()
+    }
+}

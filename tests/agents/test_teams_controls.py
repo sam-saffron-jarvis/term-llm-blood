@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise native S52 authority, denial, and lifecycle over a synthetic PTY and loopback peer."""
+"""Exercise native team authority, denial, and lifecycle over a synthetic PTY and loopback peer."""
 
 from contextlib import contextmanager
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import threading
 
-from teams_fixture import AGENT, PROFILE_TOOLS, STARTUP_PROMPT, S52Fixture, result, tool, tool_names
+from teams_fixture import AGENT, PROFILE_TOOLS, STARTUP_PROMPT, TeamsFixture, result, tool, tool_names
 
 
 PROMPT = b'Check the synthetic delegation controls.\r'
@@ -71,7 +71,7 @@ def check_opt_in(binary):
         # Session decline is not inferred from the manifest, and a paste of y is not consent.
         ({}, (), b'\r', set()),
         ({}, (), b'\x1b[200~y\x1b[201~', set()),
-        ({}, ('--tools=read_file',), None, {'read_file'}),
+        ({}, ('--tools=read_file',), None, {'read_file', 'manage_workspace'}),
         ({'max_swarm_parallel': 0}, (), b'y', MEMORY | {'read_file'}),
         ({'enabled': tuple(n for n in PROFILE_TOOLS if n != 'spawn_script')},
          (), b'y', MEMORY | {'read_file'}),
@@ -81,7 +81,7 @@ def check_opt_in(binary):
          (), b'y', {'read_file', 'memory_recall'}),
     )
     for kwargs, flags, answer, expected in cases:
-        with S52Fixture(binary, lambda _body, _i: DONE, **kwargs) as fx:
+        with TeamsFixture(binary, lambda _body, _i: DONE, **kwargs) as fx:
             with capture(fx, *flags) as (tty, frames):
                 start(fx, tty, answer)
                 finish(tty)
@@ -108,7 +108,7 @@ def check_denied(binary):
         assert i == 3 and json.loads(result(body, 'denied-list')) == [], body
         return DONE
 
-    with S52Fixture(binary, reply) as fx:
+    with TeamsFixture(binary, reply) as fx:
         # Even the outer approval mode cannot suppress per-delegation approval.
         with fx.launch('--approval=auto', cols=180) as tty:
             start(fx, tty)
@@ -139,7 +139,7 @@ def check_invalid(binary):
         name, args = invalid[i]
         return tool(name, f'invalid-{i}', args)
 
-    with S52Fixture(binary, reply, max_swarm_parallel=2) as fx:
+    with TeamsFixture(binary, reply, max_swarm_parallel=2) as fx:
         with capture(fx) as (tty, frames):
             start(fx, tty)
             finish(tty)
@@ -159,7 +159,7 @@ def check_duplicate(binary):
         assert i == 1 and 'duplicate-team' not in json.dumps(body), body
         return DONE
 
-    with S52Fixture(binary, reply) as fx:
+    with TeamsFixture(binary, reply) as fx:
         with capture(fx) as (tty, frames):
             start(fx, tty)
             # The Responses parser rejects duplicate JSON keys before dispatch.
@@ -187,7 +187,7 @@ def check_child_model_ceiling(binary):
 
     # The current route is allowed by the provider but not by this worker's constraints.
     prefs = {'developer': {'allowed_models': ['ollama:*']}}
-    with S52Fixture(binary, reply, preferences=prefs) as fx:
+    with TeamsFixture(binary, reply, preferences=prefs) as fx:
         with capture(fx) as (tty, frames):
             start(fx, tty)
             finish(tty)
@@ -197,11 +197,11 @@ def check_child_model_ceiling(binary):
 
 
 def check_cap_and_cancel(binary):
-    prompt_a = 'S52 child quick one'
-    prompt_b = 'S52 child parked two'
-    next_a = 'S52 continue quick one'
-    completed_a = 'S52 initial child output.'
-    continued_a = 'S52 continuing child output.'
+    prompt_a = 'Child quick one'
+    prompt_b = 'Child parked two'
+    next_a = 'Continue quick one'
+    completed_a = 'Initial child output.'
+    continued_a = 'Continuing child output.'
     parking, release = threading.Event(), threading.Event()
     spawn_a = {**SINGLE, 'prompt': prompt_a, 'wait': 2}
     spawn_b = {**SINGLE, 'prompt': prompt_b}
@@ -224,7 +224,7 @@ def check_cap_and_cancel(binary):
                 child_requests.append('park')
                 parking.set()
                 assert release.wait(14), 'parked worker was never released'
-                return 'S52 cancelled child peer close.'
+                return 'Cancelled child peer close.'
             assert prompt_a in wire, body
             child_requests.append('initial')
             return completed_a
@@ -268,7 +268,7 @@ def check_cap_and_cancel(binary):
         assert child['agent_id'] == continuation['agent_id'] and child['run_generation'] == 2, child
         return DONE
 
-    with S52Fixture(binary, reply, max_parallel=1) as fx:
+    with TeamsFixture(binary, reply, max_parallel=1) as fx:
         try:
             with fx.launch(cols=180) as tty:
                 start(fx, tty)
@@ -298,4 +298,4 @@ if __name__ == '__main__':
     check_duplicate(binary)
     check_child_model_ceiling(binary)
     check_cap_and_cancel(binary)
-    print('OK: S52 delegation is opt-in and separately approved; malformed, disallowed and over-cap work never launches')
+    print('OK: delegation is opt-in and separately approved; malformed, disallowed and over-cap work never launches')

@@ -1,7 +1,7 @@
 #include "internal/app/proxy/proxy.h"
 
-int px_config(json_t *cfg) {
-    if (!px_keys(cfg, "providers secrets routes defaults"))
+int proxy_config(json_t *cfg) {
+    if (!proxy_keys(cfg, "providers secrets routes defaults"))
         return 0;
 
     json_t *providers = json_object_get(cfg, "providers");
@@ -18,7 +18,7 @@ int px_config(json_t *cfg) {
     json_t *entry;
     if (defaults)
         json_object_foreach(defaults, name, entry) {
-            if (!px_name(name) || !json_is_string(entry) || !px_name(json_string_value(entry)))
+            if (!proxy_name(name) || !json_is_string(entry) || !proxy_name(json_string_value(entry)))
                 return 0;
             size_t i;
             for (i = 0; i < count; i++)
@@ -28,7 +28,7 @@ int px_config(json_t *cfg) {
                 return 0;
         }
     json_object_foreach(providers, name, entry) {
-        if (!px_name(name) || !px_keys(entry, "label family") ||
+        if (!proxy_name(name) || !proxy_keys(entry, "label family") ||
             !json_is_string(json_object_get(entry, "label")))
             return 0;
         json_t *family = json_object_get(entry, "family");
@@ -40,7 +40,7 @@ int px_config(json_t *cfg) {
     }
 
     json_object_foreach(secrets, name, entry) {
-        if (!px_name(name) || !px_keys(entry, "file"))
+        if (!proxy_name(name) || !proxy_keys(entry, "file"))
             return 0;
         const char *file = js_text(entry, "file");
         if (file[0] != '/' || strlen(file) != json_string_length(json_object_get(entry, "file")))
@@ -49,7 +49,7 @@ int px_config(json_t *cfg) {
 
     for (size_t i = 0; i < count; ++i) {
         json_t *route = json_array_get(routes, i);
-        if (!px_route(route, cfg))
+        if (!proxy_match_route(route, cfg))
             return 0;
         const char *route_name = js_text(route, "name");
         const char *prefix = js_text(route, "local_prefix");

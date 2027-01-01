@@ -123,7 +123,7 @@ def running_server(respond):
 
 
 def check_status(binary, status):
-    marker = f"a12-private-redirect-body-{status}"
+    marker = f"private-redirect-body-{status}"
     with OC(binary) as f:
         def trap_respond(_index):
             content_type, payload = sse_reply("redirect followed")

@@ -1,11 +1,11 @@
-"""Isolated real PTY and authenticated Responses loopback peer for B5a."""
+"""Isolated real PTY and authenticated Responses loopback peer for continuity tests."""
 
 import json
 from pathlib import Path
 
 from readers_fixture import calls, last_user, replay
 from background_fixture import wire_route
-from installed_tools_fixture import B4AFixture, send
+from installed_tools_fixture import InstalledToolsFixture, send
 from host_bridge_fixture import require_binary
 from swarm_fixture import MODEL as DEFAULT_MODEL
 from teams_fixture import tool_names
@@ -20,7 +20,7 @@ DEVELOPER = 'Synthetic survey ordering: report the observation before its interp
 CONFIRM = 'y/N (Enter or Esc declines)'
 
 
-class B5AFixture(B4AFixture):
+class ContinuityFixture(InstalledToolsFixture):
     """A fresh home/stores inside stage, with only synthetic loopback transport.
 
     reply(body, index) receives parsed Responses POSTs; return text, an SSE
@@ -46,7 +46,7 @@ class B5AFixture(B4AFixture):
         bundle.mkdir(mode=0o700, exist_ok=True)
         put(bundle / 'agent.yaml', f'''\
 name: {name}
-description: Synthetic B5a installed profile
+description: Synthetic continuity installed profile
 provider: chatgpt
 model: {model}
 max_turns: 32

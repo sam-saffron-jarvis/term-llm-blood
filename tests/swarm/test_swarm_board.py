@@ -41,7 +41,7 @@ def run_case(binary, extra, writer_can_post):
             reader_first.set()
             assert writer_first.wait(4), 'writer never reached its first POST'
             return tool('board_read', 'call_read', {
-                'after': 1, 'wait_ms': 4000 if writer_can_post else 350,
+                'after': 1, 'wait_ms': 4000,
             })
         assert len(results) == 1, results
         call, outcome = items[-2:]
@@ -53,8 +53,17 @@ def run_case(binary, extra, writer_can_post):
             assert output == {'id': 2}, output
             return 'writer completed'
         assert call['name'] == 'board_read' and call['call_id'] == 'call_read'
+        # Go executeMember announces an exit before emitting each result.
+        # The reader can race a successful writer's exit, but a failed writer
+        # must still wake a waiting reader without publishing the tool call.
         posts = [{'id': 2, 'from': 'w01', 'message': NONCE}] if writer_can_post else []
-        assert output == {'posts': posts, 'more': False}, output
+        status = 'succeeded' if writer_can_post else 'failed'
+        exit_post = dict(id=len(posts) + 2, **{'from': 'system'},
+                         message=f'Swarm member w01 exited ({status}).')
+        pages = [posts + [exit_post]]
+        if writer_can_post:
+            pages.append(posts)
+        assert output['posts'] in pages and output['more'] is False, output
         return 'reader completed'
 
     with SwarmFixture(binary, reply) as fx:
@@ -81,8 +90,43 @@ def run_case(binary, extra, writer_can_post):
         assert (fx.gets, fx.posts) == (1, 4 if writer_can_post else 3)
 
 
+
+def run_read_only(binary):
+    def reply(body, index):
+        wire = json.dumps(body)
+        member = 'w01' if index == 0 else 'w02'
+        identity = json.dumps(f'Swarm member ID: {member} (agent "default"); 2 members total.')
+        assert identity[1:-1] in wire, body
+        assert 'Use board_read for the roster and updates.' in wire, body
+        assert 'board_post' not in wire, body
+        assert [item['name'] for item in body['tools']] == ['board_read']
+        if index == 0:
+            return 'writer completed without posting'
+        if index == 1:
+            return tool('board_read', 'call_roster', {})
+        result = body['input'][-1]
+        assert result['call_id'] == 'call_roster', result
+        assert json.loads(result['output']) == {'posts': [
+            dict(id=1, **{'from': 'system'}, message='Swarm roster: w01="default", w02="default"'),
+            dict(id=2, **{'from': 'system'}, message='Swarm member w01 exited (succeeded).'),
+        ], 'more': False}, result
+        return 'reader completed'
+
+    with SwarmFixture(binary, reply) as fx:
+        roster = fx.cwd / 'read.js'
+        roster.write_text('export default ' + json.dumps({'agents': [
+            {'agent': 'default', 'prompt': 'no post'},
+            {'agent': 'default', 'prompt': 'read after the first member exits'},
+        ]}) + ';\n', encoding='utf-8')
+        proc = fx.run('swarm', '--json', '--concurrency=1', '--max-turns=2',
+                      '--swarm-tools=board_read', roster.name)
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        assert (fx.gets, fx.posts) == (1, 3)
+
+
 if __name__ == '__main__':
     exe = sys.argv[1]
     run_case(exe, ('--max-turns=2',), True)
     run_case(exe, ('--max-turns=0',), False)
+    run_read_only(exe)
     print('OK: two independent workers shared a board message; a capped turn made no post or continuation')

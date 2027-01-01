@@ -1,13 +1,13 @@
 #include "internal/app/proxy/relay.h"
 
-const char *px_match(json_t *route, const char *method, const char *uri) {
+const char *proxy_match(json_t *route, const char *method, const char *uri) {
     if (!json_is_true(json_object_get(route, "enabled")) || !method || !uri)
         return NULL;
 
     const char *mount = js_text(route, "local_prefix");
     size_t mount_len = strlen(mount);
     if (!mount_len || mount[mount_len - 1] != '/' || strncmp(uri, mount, mount_len) != 0 ||
-        !px_path(uri))
+        !proxy_path(uri))
         return NULL;
 
     const char *suffix = uri + mount_len - 1;

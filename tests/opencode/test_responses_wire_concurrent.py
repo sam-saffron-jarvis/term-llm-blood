@@ -23,11 +23,11 @@ def check(binary):
         f.turns = [[finished(output)], resp(final)]
 
         r = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:gpt-6-luna-low", "Read line 1 of left.txt and right.txt.",
         )
         assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
-        assert r.stdout == final + "\n", r.stdout
+        assert r.stdout == final + "\n\n", r.stdout
         assert [post["path"] for post in f.posts] == ["/fixture/oc/responses"] * 2, f.requests
 
         items = f.posts[1]["body"]["input"]

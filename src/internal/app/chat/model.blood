@@ -16,10 +16,7 @@ priv fn model_select(cfg: cmd.CliConfig, selector: str) -> Result<(str,str),str>
     .Ok((move provider, move model))
 }
 
-// True signals a committed cross-provider switch; false is a same-key update.
-pub fn model_apply(mut s: State, cfg: cmd.CliConfig, path: str, selector: str) -> Result<bool,str>
-needs { config.Yaml, image.Native, std.sys.Env } {
-    if s.busy { return .Err("Cannot switch models while streaming") }
+pub fn model_admit(s: State, cfg: cmd.CliConfig, selector: str) -> Result<(str,str),str> {
     if s.spawn_cap > 0 || s.swarm_cap > 0 {
         return .Err("Cannot switch models while native chat delegation is enabled")
     }
@@ -42,17 +39,25 @@ needs { config.Yaml, image.Native, std.sys.Env } {
         // Opening ChatGPT would reset shared proxy/image state. Existing
         // ChatGPT bindings are safe to keep when only the model changes.
         if provider == "chatgpt" { return .Err("Cannot switch into ChatGPT in this session") }
-        // Native rebind uses the YAML endpoint and its proxy policy, not the
-        // canonical Ollama launch-only override. Never silently ignore it.
-        if provider == "ollama" && (std.sys.Env.var_non_empty("BLOOD_BASE_URL") ?? "") != "" {
-            return .Err("Cannot switch into Ollama with a launch-only endpoint override")
-        }
         // These local tools can start a child on the launch-pinned route.
         for name in ["spawn_agent", "queue_agent", "continue_agent"] {
             if tools.local_contains(s.local_names, name) { return .Err("Cannot switch providers with local agent tools enabled") }
         }
     }
-    let limit = tui.chat.footer.config_limit(cfg.pv_json, provider, model) catch { std.json.Bad { .. } => 0 }
+    .Ok((move provider, move model))
+}
+
+// True signals a committed cross-provider switch; false is a same-key update.
+pub fn model_apply(mut s: State, cfg: cmd.CliConfig, path: str, selector: str) -> Result<bool,str>
+needs { config.Yaml, image.Native, std.sys.Env } {
+    if s.busy { return .Err("Cannot switch models while streaming") }
+    let (provider, model) = model_admit(s, cfg, selector)?
+    let cross = provider != s.provider
+    // A native rebind uses the YAML endpoint, not a launch-only override.
+    if cross && provider == "ollama" && (std.sys.Env.var_non_empty("BLOOD_BASE_URL") ?? "") != "" {
+        return .Err("Cannot switch into Ollama with a launch-only endpoint override")
+    }
+    let limit = tui.chat.footer.config_limit(cfg.provider_json, provider, model) catch { std.json.Bad { .. } => 0 }
     let base = if cross { llm.factory.open(path, provider, model, true, false, true)? } else { s.base.clone() }
     // Native rebind leaves the old route intact on error. Nothing that can
     // reject the switch remains after binding succeeds.
@@ -61,6 +66,49 @@ needs { config.Yaml, image.Native, std.sys.Env } {
     s.base = move base
     s.context_limit = limit
     .Ok(cross)
+}
+
+// Rebuild the top-level object so an explicit standard tier never becomes
+// a duplicate JSON member, and no nested model/tool data is rewritten.
+pub fn model_control_body(body: str, model: str, tier: Option<str>, pro: bool, effort: str = "") -> Result<str,str> {
+    if model.is_empty() && tier.is_none() && !pro && effort.is_empty() { return .Ok(body.clone()) }
+    model_controls(body, model, tier, pro, effort) catch { _ => .Err("cannot encode chat model controls") }
+}
+
+priv fn model_controls(body: str, model: str, tier: Option<str>, pro: bool, effort: str) -> Result<str,str>
+fails { std.json.Bad, providers.opencompat.RequestError } {
+    let out = "{"
+    let entries = std.json.Cursor.new(body)
+    while (entries.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if (key == "model" && !model.is_empty()) || (key == "service_tier" && tier.is_some()) ||
+            (key == "reasoning_mode" && pro) || (key == "reasoning_effort" && !effort.is_empty()) { continue }
+        model_control_member(mut out, key, providers.opencompat.raw_json(field.value)?)
+    }
+    if !model.is_empty() { model_control_member(mut out, "model", std.json.encode(model)) }
+    if tier is .Some(speed) { model_control_member(mut out, "service_tier", std.json.encode(speed)) }
+    if pro { model_control_member(mut out, "reasoning_mode", "\"pro\"") }
+    if !effort.is_empty() { model_control_member(mut out, "reasoning_effort", std.json.encode(effort)) }
+    out.push("}")
+    .Ok(move out)
+}
+
+priv fn model_control_member(mut out: str, key: str, raw: str) {
+    if out.len() > 1 { out.push(",") }
+    out.push(std.json.encode(key))
+    out.push(":")
+    out.push(raw)
+}
+
+test "chat model controls replace top-level values without changing nested data" {
+    let initial = r#"{"model":"fixture","service_tier":"priority","messages":[{"model":"preserved"}]}"#
+    assert model_control_body(initial, "", .None, false) == .Ok(initial.clone())
+    let result = model_control_body(initial, "target-high", .Some(""), true).value()?
+    let doc = std.json.Cursor.new(result)
+    assert doc.field("model")?.as_str()? == "target-high"
+    assert doc.field("service_tier")?.as_str()? == ""
+    assert doc.field("reasoning_mode")?.as_str()? == "pro"
+    assert doc.field("messages")?.index(0)?.field("model")?.as_str()? == "preserved"
 }
 
 priv const MODEL_TEST_INDEX: str = r#"{
@@ -72,8 +120,8 @@ priv const MODEL_TEST_INDEX: str = r#"{
 }"#
 
 test "chat model selectors split on the first colon and never use implicit defaults" {
-    let cfg = cmd.CliConfig { pv_json: MODEL_TEST_INDEX, provider: "off:unrelated", model: "unrelated",
-        pv_override_name: "other", pv_override_model: "ignored" }
+    let cfg = cmd.CliConfig { provider_json: MODEL_TEST_INDEX, provider: "off:unrelated", model: "unrelated",
+        provider_override_name: "other", provider_override_model: "ignored" }
     assert model_select(cfg, "  ollama:repo/model:2:more  ") == .Ok(("ollama", "repo/model:2:more"))
     assert model_select(cfg, "other:repo/model:2:more") == .Ok(("other", "repo/model:2:more"))
     assert model_select(cfg, "zen:bigpickle") == .Ok(("zen", "big-pickle"))
@@ -92,7 +140,7 @@ test "chat model selectors split on the first colon and never use implicit defau
 
 test "chat same-key switch preserves opened base and checks the full resolved agent policy" {
     provide { config.Yaml, image.Native, std.sys.SystemEnv } {
-        let cfg = cmd.CliConfig { pv_json: MODEL_TEST_INDEX }
+        let cfg = cmd.CliConfig { provider_json: MODEL_TEST_INDEX }
         let s = State { provider: "zen", model: "old", base: "native:/zen", context_limit: 100,
             local_names: "spawn_agent", agent_label: "test", builtin_models: ["ollama:*", "zen:big-pickle"],
             history: [Msg { role: "user", text: "keep this" }], notice: "unchanged" }
@@ -114,7 +162,7 @@ test "chat same-key switch preserves opened base and checks the full resolved ag
 
 test "rejected chat model switches leave the open route intact" {
     provide { config.Yaml, image.Native, std.sys.SystemEnv } {
-        let cfg = cmd.CliConfig { pv_json: MODEL_TEST_INDEX }
+        let cfg = cmd.CliConfig { provider_json: MODEL_TEST_INDEX }
         let s = State { model: "old:1", base: "retained", context_limit: 100,
             builtin_models: ["ollama:old:1", "other:ok:tag", "chatgpt:*"], notice: "unchanged" }
         assert model_apply(mut s, cfg, "not-opened", "not-qualified").is_err()

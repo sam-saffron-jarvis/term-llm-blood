@@ -1,0 +1,160 @@
+namespace tui.chat
+
+priv const UNSENT_USAGE: str = "Use /unsent to list queued guidance, then /unsent <number> to restore one draft."
+
+// A batch is acknowledged only after SQLite commits all its entries. On
+// failure the entire batch remains available in this process, not runnable.
+pub fn save_parked_steering(mut s: app.chat.State) -> Result<(),str> needs { session.Native, std.sys.Env } {
+    if s.session_db.is_empty() { return .Ok(()) }
+    if s.unsent.get_view(s.session_id).is_none() { return .Ok(()) }
+    let path = session.session_path(s.session_db)?
+    if s.session_id.is_empty() {
+        let saved = session.continuity_reserve(path, s.provider, s.model, s.session_agent, s.native_children)?
+        let rows = s.unsent.remove("") ?? []
+        let id = saved.id.clone()
+        s.unsent.insert(move id, move rows)
+        s.session_id = saved.id.clone()
+    }
+    let pending = s.unsent.remove(s.session_id) ?? []
+    let written: u64 = 0
+    for at in 0..pending.len() {
+        // Flush fixed-size chunks even if older in-process drafts accumulated
+        // during a transient database error. Never retry an acknowledged row.
+        if (at + 1) % app.chat.QUEUE_LINES != 0 && at + 1 != pending.len() { continue }
+        if session.unsent_put(path, s.session_id, pending.slice(written, at + 1)).is_err() {
+            let id = s.session_id.clone()
+            let rest = pending.slice(written, pending.len())
+            s.unsent.insert(move id, move rest)
+            return .Err("could not save unsent guidance")
+        }
+        written = at + 1
+    }
+    .Ok(())
+}
+
+priv fn unsent_summary(mut s: app.chat.State, texts: [str]) {
+    if texts.is_empty() { s.notice = "No unsent guidance."; return }
+    let list = "Use /unsent <number> to restore a message to an empty composer without sending it.\n"
+    for i in 0..texts.len() { list.push("\n${i + 1}. ${app.ask.status_single_line(texts[i])}") }
+    panel_open(mut s, "unsent")
+    s.unsent_view = move list
+}
+
+priv fn unsent_index(args: [str]) -> u64 {
+    if args.len() != 1 { return 0 }
+    let raw = args[0]
+    let number = if raw.starts_with("+") { raw[1..] } else { raw }
+    std.num.parse_u64(number) ?? 0
+}
+
+priv fn can_restore(mut s: app.chat.State, text: str) -> bool {
+    if !s.edit.text.trim().is_empty() || !s.held.is_empty() || !s.attached.is_empty() {
+        s.notice = "Keep your current draft elsewhere or clear it before restoring unsent guidance."
+        return false
+    }
+    if text.len() > EDIT_BYTES - std.num.min(s.edit.text.len(), EDIT_BYTES) {
+        s.notice = "Guidance exceeds draft limit; it remains unsent."
+        return false
+    }
+    true
+}
+
+priv fn restore_text(mut s: app.chat.State, text: str) {
+    let _ = edit_insert_paste(mut s.edit, text)
+    // A restore is an edit, not live consent to a slash command or tool grant.
+    s.edit.pasted = true
+    s.notice = "Restored as a draft; press Enter to send it."
+}
+
+// Tool waits run this pure variant; a durable row is never claimed without
+// a storage acknowledgement. Ordinary provider and idle paths use the broker.
+pub fn unsent_steering(mut s: app.chat.State, input: str, args: [str]) {
+    if s.edit.text.trim() == input.trim() { edit_discard(mut s.edit) }
+    if !s.session_db.is_empty() && !s.session_id.is_empty() {
+        s.notice = "Wait for the current work to finish before recovering stored guidance."
+        return
+    }
+    unsent_rows(mut s, input, args, [])
+}
+
+priv fn unsent_rows(mut s: app.chat.State, input: str, args: [str], durable: [session.UnsentSteering]) {
+    // This helper is also used by the pure tool-wait variant, for which
+    // durable rows are empty. Local rows remain in their original order.
+    if s.edit.text.trim() == input.trim() { edit_discard(mut s.edit) }
+    let rows = s.unsent.remove(s.session_id) ?? []
+    let index = unsent_index(args)
+    if args.is_empty() {
+        let texts: Vec<str> = []
+        for row in durable { texts.push(row.text.clone()) }
+        for text in rows { texts.push(text.clone()) }
+        unsent_summary(mut s, texts.view_of())
+    } else if index <= durable.len() || index == 0 || index - durable.len() > rows.len() {
+        s.notice = UNSENT_USAGE
+    } else if can_restore(mut s, rows[index - durable.len() - 1]) {
+        let text = rows.try_remove(index - durable.len() - 1) ?? ""
+        restore_text(mut s, text)
+    }
+    if !rows.is_empty() {
+        let id = s.session_id.clone()
+        s.unsent.insert(move id, move rows)
+    }
+}
+
+pub fn unsent_with_store(mut s: app.chat.State, input: str, args: [str]) needs { session.Native, std.sys.Env } {
+    if s.session_db.is_empty() || s.session_id.is_empty() { unsent_rows(mut s, input, args, []); return }
+    if s.edit.text.trim() == input.trim() { edit_discard(mut s.edit) }
+    let path = match session.session_path(s.session_db) {
+        .Ok(value) => move value,
+        .Err(_) => { s.notice = "Could not list stored guidance."; return },
+    }
+    let rows = match session.unsent_list(path, s.session_id) {
+        .Ok(value) => move value,
+        .Err(_) => {
+            // Do not reinterpret a stale durable number as an in-process one.
+            s.notice = "Could not list stored guidance. Retry /unsent when the session store is available."
+            return
+        },
+    }
+    let index = unsent_index(args)
+    if index > 0 && index <= rows.len() {
+        let row = rows[index - 1]
+        if !row.restorable { s.notice = "Guidance has attachments that this composer cannot restore; it remains unsent."; return }
+        if !can_restore(mut s, row.text) { return }
+        if session.unsent_delete(path, s.session_id, row.id).is_err() {
+            s.notice = "Could not restore guidance. Run /unsent again before selecting it."
+            return
+        }
+        restore_text(mut s, row.text)
+    } else { unsent_rows(mut s, input, args, rows.view_of()) }
+}
+
+priv fn handle_unsent(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { session.Native, std.sys.Env } {
+    unsent_with_store(mut s, call.input, call.args.view_of())
+    .Ok(.Handled)
+}
+
+test "stop keeps separate unsent entries recoverable without replacing a draft" {
+    let s = app.chat.State { model: "fixture", session_id: "one", queued: ["first", "second"],
+        edit: app.chat.Edit { text: "separate draft", pos: 2 } }
+    app.chat.park_queue(mut s)
+    assert s.queued.is_empty() && s.edit.pos == 2
+    unsent_steering(mut s, "/unsent 2", ["2"])
+    assert s.edit.text == "separate draft"
+    let one = s.session_id.clone()
+    s.session_id = "two"
+    unsent_steering(mut s, "/unsent", [])
+    assert s.notice == "No unsent guidance."
+    s.session_id = move one
+    edit_discard(mut s.edit)
+    unsent_steering(mut s, "/unsent 2", ["2"])
+    assert s.edit.text == "second" && s.edit.pasted
+    edit_discard(mut s.edit)
+    unsent_steering(mut s, "/unsent 2", ["2"])
+    assert s.edit.text.is_empty()
+    unsent_steering(mut s, "/unsent 1", ["1"])
+    assert s.edit.text == "first"
+    edit_discard(mut s.edit)
+    unsent_steering(mut s, "/unsent", [])
+    assert s.notice == "No unsent guidance."
+}

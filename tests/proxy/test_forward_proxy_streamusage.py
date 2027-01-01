@@ -10,9 +10,9 @@ from proxy_fixture import Proxy
 
 
 SSE = (
-    b'data: {"id":"synthetic-a27","object":"chat.completion.chunk","model":"tiny",'
+    b'data: {"id":"synthetic","object":"chat.completion.chunk","model":"tiny",'
     b'"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}],"usage":null}\n\n'
-    b'data: {"id":"synthetic-a27","object":"chat.completion.chunk","model":"tiny",'
+    b'data: {"id":"synthetic","object":"chat.completion.chunk","model":"tiny",'
     b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
     b'"usage":{"prompt_tokens":17,"completion_tokens":5,"total_tokens":22}}\n\n'
     b'data: [DONE]\n\n'

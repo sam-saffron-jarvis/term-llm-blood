@@ -11,8 +11,8 @@ import tempfile
 
 
 HOST = "127.0.0.1"
-QUERY_MARKER = "a45-fixture-query-not-for-display"
-FRAGMENT_MARKER = "a45-fixture-fragment-not-for-display"
+QUERY_MARKER = "fixture-query-not-for-display"
+FRAGMENT_MARKER = "fixture-fragment-not-for-display"
 
 
 def assert_no_connection(listener, operation):
@@ -25,7 +25,7 @@ def assert_no_connection(listener, operation):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a45-url-") as tmp, socket.socket() as listener:
+    with tempfile.TemporaryDirectory(prefix="url-") as tmp, socket.socket() as listener:
         root = Path(tmp).resolve()
         env = {"PATH": os.defpath, "LC_ALL": "C"}
         for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):

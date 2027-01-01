@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A16 Gemini selector near-misses stay on the absent SDK path without HTTP."""
+"""Gemini selector near-misses stay on the absent SDK path without HTTP."""
 
 from pathlib import Path
 import sys
@@ -45,4 +45,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     main(sys.argv[1])
-    print("OK: A16 Gemini near-misses send no HTTP; valid selector succeeds")
+    print("OK: Gemini near-misses send no HTTP; valid selector succeeds")

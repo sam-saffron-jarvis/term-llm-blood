@@ -1,0 +1,81 @@
+namespace app.serve.childlifecycle
+
+pub struct SwarmPreparedMember {
+    pub request: ChildRequest,
+    pub selection: ChildSelection,
+}
+
+priv fn swarm_reserved_tool(profile: agents.profile.AgentProfile, name: str) -> bool {
+    if tools.local_tool_name(name) || agents.has(profile.profile_custom_names.view_of(), name) { return true }
+    for custom in profile.installed_custom_tools {
+        if custom.name == name { return true }
+    }
+    name == "web_search" || name == "read_url" || name == "suggest_commands" || name == "tool_search" ||
+        name == "spawn_script" || name == "wait_script" || name == "cancel_script"
+}
+
+priv fn prepare_swarm_member(cfg: cmd.CliConfig, parent: ChildRequest, settings: agents.profile.RunSettings,
+    member: swarm.Member, tool_names: [str], max_turns: u64) -> Result<SwarmPreparedMember,str>
+needs { agents.profile.Native, std.sys.Env } {
+    let _ = match tools.agentrun.spawn_authorize(settings, parent.remaining_depth, member.agent) {
+        .Ok(remaining) => remaining,
+        .Err(error) => return .Err(error.message.clone()),
+    }
+    let model = match tools.agentrun.spawn_explicit_model(cfg, member.selector) {
+        .Ok(selector) => move selector,
+        .Err(error) => return .Err(error.message.clone()),
+    }
+    let request = parent.clone()
+    request.agent = member.agent.clone()
+    request.prompt = member.prompt.clone()
+    request.model = if model.is_empty() { (settings.spawn_models.get(member.agent) ?? "").trim() } else { move model }
+    request.depth = parent.depth + 1
+    request.remaining_depth = .Some(0)
+    request.max_turns = 0
+    let selection = resolve_child(cfg, request)?
+    for name in tool_names {
+        if swarm_reserved_tool(selection.profile, name) {
+            return .Err("swarm tool ${std.json.encode(name)} conflicts with a reserved or configured tool name")
+        }
+    }
+    // A requested swarm limit is only a ceiling on the normal member grant.
+    if max_turns > 0 && max_turns < selection.max_turns.to_u64() {
+        selection.max_turns = max_turns.to_i64()
+    }
+    request.max_turns = selection.max_turns.to_u64()
+    .Ok(SwarmPreparedMember { request: move request, selection: move selection })
+}
+
+// Preflight is intentionally effects-free with respect to child processes:
+// every row must pass inherited depth, agent, model and name checks first.
+pub fn prepare_swarm(cfg: cmd.CliConfig, parent: ChildRequest, settings: agents.profile.RunSettings,
+    members: [swarm.Member], tool_names: [str], label: str, max_turns: u64) -> Result<Vec<SwarmPreparedMember>,str>
+needs { agents.profile.Native, std.sys.Env } {
+    let _ = tools.agentrun.child_label(label)?
+    let prepared: Vec<SwarmPreparedMember> = []
+    for member in members {
+        match prepare_swarm_member(cfg, parent, settings, member, tool_names, max_turns) {
+            .Ok(row) => prepared.push(move row),
+            .Err(message) => return .Err("swarm preflight ${member.id} (${member.agent}): $message"),
+        }
+    }
+    .Ok(move prepared)
+}
+
+pub fn swarm_ceiling(request: ChildRequest, settings: agents.profile.RunSettings, admitted: bool) -> u64 {
+    let limits = tools.agentrun.spawn_limits(settings)
+    if !admitted || std.num.min(limits.depth, request.remaining_depth ?? limits.depth) == 0 { return 0 }
+    std.num.min(128, limits.swarm_parallel)
+}
+
+test "swarm preflight admits only native bindings and nonzero inherited depth" {
+    let request = ChildRequest {}
+    let settings = agents.profile.RunSettings { spawn_parallel: 3, spawn_swarm_parallel: 50 }
+    assert swarm_ceiling(request, settings, false) == 0
+    assert swarm_ceiling(request, settings, true) == 50
+    request.remaining_depth = .Some(0)
+    assert swarm_ceiling(request, settings, true) == 0
+    settings.spawn_swarm_parallel = 200
+    request.remaining_depth = .Some(1)
+    assert swarm_ceiling(request, settings, true) == 128
+}

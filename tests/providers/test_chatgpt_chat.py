@@ -49,7 +49,7 @@ def check():
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
             child = subprocess.Popen(
-                [g.binary, "chat", "--provider", "chatgpt", "--no-spinner"],
+                [g.binary, "chat", "--provider", "chatgpt", "--no-search", "--no-spinner"],
                 cwd=g.root, env={**g.env, "TERM": "xterm-256color"},
                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
             )

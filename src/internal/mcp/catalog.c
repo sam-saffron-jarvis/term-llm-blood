@@ -100,6 +100,14 @@ json_t *mp_catalog(const char *server, json_t *tools, const char **err) {
             json_dump_callback(schema, count_bytes, &bytes, JSON_COMPACT) != 0)
             goto fail;
 
+        json_t *output = json_object_get(tool, "outputSchema");
+        nodes = bytes = MP_SCHEMA_MAX;
+        error = "Invalid or oversized MCP output schema";
+        if (output && !json_is_null(output) &&
+            (!json_is_object(output) || !schema_depth_ok(output, MP_SCHEMA_DEPTH_MAX, &nodes) ||
+             json_dump_callback(output, count_bytes, &bytes, JSON_COMPACT) != 0))
+            goto fail;
+
         json_t *description = json_object_get(tool, "description");
         error = "Invalid or oversized MCP tool description";
         if (description && (!json_is_string(description) ||

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A47: exercise an explicit named transcription route and fail-closed variants."""
+"""Exercise an explicit named transcription route and fail-closed variants."""
 
 from email import policy
 from email.parser import BytesParser
@@ -13,8 +13,8 @@ from threading import Thread
 import wave
 
 
-TOKEN = "a47-custom-fixture-token"
-LOCAL_TOKEN = "a47-unselected-fixture-token"
+TOKEN = "custom-fixture-token"
+LOCAL_TOKEN = "unselected-fixture-token"
 ENDPOINT = "/fixture/v1/audio/transcriptions"
 TRANSCRIPT = "Café synthétique.\nDeuxième ligne."
 
@@ -139,7 +139,7 @@ def exercise(exe, root, server, requests):
 
 def main(exe):
     requests = []
-    with tempfile.TemporaryDirectory(prefix="a47-custom-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="custom-") as tmp:
         with HTTPServer(("127.0.0.1", 0), fixture_handler(requests)) as server:
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
             thread.start()

@@ -36,6 +36,11 @@ class GPT:
         self.requests = []
         self.headers = []
         self.status = 200
+        self.error_headers = {}  # Added to every non-200 POST reply.
+        self.get_status = 200
+        self.catalog = None
+        self.catalog_gets = 0
+        self.get_headers = []
         self.discovery = {'revision': 1, 'providers': [{
             'id': 'chatgpt', 'family': 'inference', 'routes': [{
                 'name': 'chatgpt', 'profile': 'chatgpt',
@@ -56,6 +61,8 @@ class GPT:
             def reply(handler, status, chunks, content_type='application/json', gap=0):
                 try:
                     handler.send_response(status)
+                    for key, value in (self.error_headers if status != 200 else {}).items():
+                        handler.send_header(key, value)
                     handler.send_header('Content-Type', content_type)
                     handler.send_header('Content-Length', str(sum(map(len, chunks))))
                     handler.end_headers()
@@ -82,10 +89,18 @@ class GPT:
                 return True
 
             def do_GET(handler):
+                models_path = PREFIX.rstrip('/') + '/models?client_version=0.177.1'
+                if self.catalog is not None and handler.path == models_path:
+                    if handler.valid(models_path):
+                        with self._lock:
+                            self.catalog_gets += 1
+                        handler.reply(200, [json.dumps(self.catalog).encode()])
+                    return
                 with self._lock:
                     self.gets += 1
+                    self.get_headers.append({k.lower(): v for k, v in handler.headers.items()})
                 if handler.valid(DISCOVERY_PATH):
-                    handler.reply(200, [json.dumps(self.discovery).encode()])
+                    handler.reply(self.get_status, [json.dumps(self.discovery).encode()])
 
             def do_POST(handler):
                 with self._lock:
@@ -104,6 +119,14 @@ class GPT:
                 # on overflow, or a retry could silently pass a negative test.
                 if index >= len(self.turns):
                     handler.reject(500, 'unexpected POST beyond scripted turns (possible retry)')
+                    return
+                # A callable turn writes its own response, for replies that
+                # need a status, headers or pauses of their own.
+                if callable(self.turns[index]):
+                    try:
+                        self.turns[index](handler, self._stop)
+                    except (ConnectionError, TimeoutError):
+                        pass
                     return
                 if self.raw is not None:
                     kind = ('application/json' if self.status != 200 or

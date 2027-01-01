@@ -78,7 +78,7 @@ def check(binary):
             requests.append((self.command, self.path))
             self.send_error(403)
 
-    with tempfile.TemporaryDirectory(prefix='a33-discoverypolicy-') as temp, \
+    with tempfile.TemporaryDirectory(prefix='discoverypolicy-') as temp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(temp)
         exe = shutil.copy2(binary, root / 'term-llm')

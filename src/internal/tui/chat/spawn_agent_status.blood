@@ -1,0 +1,115 @@
+namespace tui.chat
+
+// Only the lifecycle fields needed by the presentation ledger. No prompt,
+// output, or child tool data is ever retained here.
+@derive(std.Json)
+priv struct AgentRowReceipt {
+    agent_id: str = "",
+    session_id: str = "",
+    status: str = "",
+}
+
+priv fn active_spawn_status(status: str) -> bool {
+    status == "queued" || status == "running" || status == "running_elsewhere" || status == "awaiting_approval"
+}
+
+priv fn known_spawn_status(status: str) -> bool {
+    active_spawn_status(status) || status == "completed" || status == "failed" || status == "cancelled" ||
+        status == "interrupted" || status == "turn_limit"
+}
+
+priv fn agent_row_receipts(name: str, raw: str) -> Vec<AgentRowReceipt> {
+    if raw.len() > providerhttp.BODY_LIMIT { return [] }
+    if name == "list_agents" || name == "wait_agent" {
+        let rows = std.json.decode<Vec<AgentRowReceipt>>(raw) catch { std.json.Bad { .. } => return [] }
+        let keep: Vec<AgentRowReceipt> = []
+        for row in rows {
+            if !row.agent_id.is_empty() && row.agent_id.len() <= 1024 && known_spawn_status(row.status) {
+                keep.push(row.clone())
+            }
+        }
+        return keep
+    }
+    if name != "spawn_agent" && name != "cancel_agent" && name != "continue_agent" { return [] }
+    let row = std.json.decode<AgentRowReceipt>(raw) catch { std.json.Bad { .. } => return [] }
+    if row.agent_id.is_empty() { row.agent_id = row.session_id.clone() }
+    if row.agent_id.is_empty() || row.agent_id.len() > 1024 || !known_spawn_status(row.status) { return [] }
+    [move row]
+}
+
+priv fn spawn_row_label(args: str) -> str {
+    let cursor = std.json.Cursor.new(args)
+    let label = cursor.str_or("label", "") ?? ""
+    let .Ok(clean) = tools.agentrun.child_label(label) else { return "" }
+    app.ask.status_single_line(clean)
+}
+
+priv fn settle_spawn_row(mut rows: Vec<app.chat.ToolRow>, update: AgentRowReceipt) -> bool {
+    for row in mut rows {
+        if row.name == "spawn_agent" && row.status == "ok" && row.child_id == update.agent_id && active_spawn_status(row.child_status) {
+            row.child_status = update.status.clone()
+            return true
+        }
+    }
+    false
+}
+
+priv fn observe_spawn_rows(mut s: app.chat.State, mut row: app.chat.ToolRow, receipt: str) {
+    let updates = agent_row_receipts(row.name, receipt)
+    if updates.is_empty() { return }
+    // Tool dispatch succeeded even if the returned child failed later.
+    if row.name == "spawn_agent" {
+        row.child_id = updates[0].agent_id.clone()
+        row.child_status = updates[0].status.clone()
+        row.status = "ok"
+        return
+    }
+    for update in updates {
+        if settle_spawn_row(mut s.tool_rows, update) { continue }
+        for msg in mut s.history {
+            if settle_spawn_row(mut msg.tool_rows, update) {
+                s.cached_cols = 0
+                break
+            }
+        }
+    }
+}
+
+test "spawn agent row receipts only use recognized lifecycle data" {
+    let active = r#"{"agent_id":"child","status":"running_elsewhere","output":"private child output"}"#
+    let terminal = r#"{"agent_id":"child","status":"turn_limit"}"#
+    let unknown = r#"{"agent_id":"other","status":"made_up"}"#
+    let fallback = r#"{"session_id":"child","status":"failed"}"#
+    let rows = agent_row_receipts("list_agents", "[$active,$unknown,$terminal,$fallback]")
+    assert rows.len() == 2 && rows[0].agent_id == "child"
+    assert active_spawn_status(rows[0].status) && !active_spawn_status(rows[1].status)
+    assert agent_row_receipts("spawn_agent", fallback)[0].agent_id == "child"
+    assert agent_row_receipts("spawn_agent", unknown).is_empty()
+    assert agent_row_receipts("spawn_agent", "$active$active").is_empty()
+    assert agent_row_receipts("shell", active).is_empty()
+}
+
+
+test "returned spawn rows settle by exact child ID and never reopen" {
+    let s = app.chat.State { model: "fixture" }
+    tool_rows_start(mut s, "spawn_agent", r#"{"agent_name":"codebase","label":"Review   tests","prompt":"secret task"}"#, "")
+    tool_rows_end(mut s, r#"{"agent_id":"child","status":"running","output":"private answer"}"#)
+    assert s.tool_rows[0].status == "ok" && s.tool_rows[0].child_status == "running"
+    let active = tool_row_lines(s.tool_rows, 0, 80, true, false)[0].clone()
+    assert ui.paint_plain(active) == "● Review tests  @codebase"
+    assert active.starts_with("\x1b[38;2;255;165;0m●")
+    tool_rows_start(mut s, "list_agents", "{}", "")
+    tool_rows_end(mut s, r#"[{"agent_id":"other","status":"completed"}]"#)
+    assert s.tool_rows[0].child_status == "running"
+    // Match the earlier turn even after the current tool ledger was cleared.
+    s.history.push(app.chat.Msg { role: "assistant", text: "", tool_rows: s.tool_rows.clone() })
+    s.tool_rows.clear()
+    tool_rows_start(mut s, "cancel_agent", "{}", "")
+    tool_rows_end(mut s, r#"{"agent_id":"child","status":"cancelled"}"#)
+    tool_rows_start(mut s, "list_agents", "{}", "")
+    tool_rows_end(mut s, r#"[{"agent_id":"child","status":"running"}]"#)
+    assert s.history[0].tool_rows[0].child_status == "cancelled"
+    let finished = tool_row_lines(s.history[0].tool_rows, 0, 80, true, false)[0].clone()
+    assert finished.starts_with("\x1b[38;2;239;68;68m●")
+    assert !finished.contains("child") && !finished.contains("private answer") && !finished.contains("secret task")
+}

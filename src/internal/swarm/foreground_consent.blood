@@ -115,38 +115,47 @@ needs { render.markdown.Parser, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys
         let size = ui.ui_size()
         let frame = if scope.is_empty() { foreground_swarm_frame(preview, size, s.color) }
             else { mcp.confirm(tool, preview, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), s.color, scope) }
-        if frame.is_empty() || mcp.Native.prompt() == 0 { return .Ok(false) }
-        let _ = ui.info.draw(frame, "")?
-        s.previous = ""
-        let ready = ui.await_input(watcher, size) catch {
-            std.sys.IoError { .. } => return .Err("Approval input failed"),
-        }
-        if ready.is_none() { return .Err("exit") }
-        if ready is .Some(false) { continue }
-        let key = tui.chat.chat_key()?
-        if key == "<eof>" { return .Err("exit") }
-        if key == "<ctrl-c>" { return .Err("interrupted") }
-        if key != "y" && key != "Y" { return .Ok(false) }
-        let current = ui.ui_size()
-        if current.cols != size.cols || current.rows != size.rows { continue }
-        let pending = std.sys.Signals.try_recv(watcher) catch {
-            std.sys.IoError { .. } => return .Err("exit"),
-        }
-        if pending.is_some() { return .Err("exit") }
-        let _ = tui.chat.draw(mut s)?
-        if late_check {
-            let now = ui.ui_size()
-            if now.cols != size.cols || now.rows != size.rows { return .Ok(false) }
-            let late = std.sys.Signals.try_recv(watcher) catch {
-                std.sys.IoError { .. } => return .Err("exit"),
-            }
-            if late.is_some() { return .Err("exit") }
-        }
-        return .Ok(true)
+        if foreground_decision_frame(watcher, mut s, frame, size, late_check)? is .Some(allowed) { return .Ok(allowed) }
     }
 }
 
-test "S52 disclosure includes the whole opted-in tool set and exact caps" {
+// Accept only a fresh typed decision on a completely rendered disclosure.
+// None tells the caller to render the full approval again at the new size.
+pub fn foreground_decision_frame(watcher: std.sys.SignalWatcher, mut s: app.chat.State, frame: str, size: std.sys.Winsize, late_check: bool) -> Result<Option<bool>,str>
+needs { render.markdown.Parser, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    if frame.is_empty() || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) || mcp.Native.prompt() == 0 {
+        return .Ok(.Some(false))
+    }
+    let _ = ui.info.draw(frame, "")?
+    s.previous = ""
+    let ready = ui.await_input(watcher, size) catch {
+        std.sys.IoError { .. } => return .Err("Approval input failed"),
+    }
+    if ready.is_none() { return .Err("exit") }
+    if ready is .Some(false) { return .Ok(.None) }
+    let key = tui.chat.chat_key()?
+    if key == "<eof>" { return .Err("exit") }
+    if key == "<ctrl-c>" { return .Err("interrupted") }
+    if key != "y" && key != "Y" { return .Ok(.Some(false)) }
+    let current = ui.ui_size()
+    if current.cols != size.cols || current.rows != size.rows { return .Ok(.None) }
+    let pending = std.sys.Signals.try_recv(watcher) catch {
+        std.sys.IoError { .. } => return .Err("exit"),
+    }
+    if pending.is_some() { return .Err("exit") }
+    let _ = tui.chat.draw(mut s)?
+    if late_check {
+        let now = ui.ui_size()
+        if now.cols != size.cols || now.rows != size.rows { return .Ok(.Some(false)) }
+        let late = std.sys.Signals.try_recv(watcher) catch {
+            std.sys.IoError { .. } => return .Err("exit"),
+        }
+        if late.is_some() { return .Err("exit") }
+    }
+    .Ok(.Some(true))
+}
+
+test "disclosure includes the whole opted-in tool set and exact caps" {
     let family = tools.agentrun.delegation_spawn_names()
     let names = "read_file,glob,grep,edit_file,write_file,shell,memory_recall,memory_inspect,$family"
     let size = std.sys.Winsize { cols: 80, rows: 24, x_pixels: 0, y_pixels: 0 }
@@ -166,7 +175,7 @@ test "S52 disclosure includes the whole opted-in tool set and exact caps" {
     assert app.chat.capability_consent_frame(names, std.sys.Winsize { cols: 80, rows: 4, x_pixels: 0, y_pixels: 0 }, 6, 8).is_empty()
 }
 
-test "S52 approval shows exact assignments with a separate trusted scope" {
+test "approval shows exact assignments with a separate trusted scope" {
     let size = std.sys.Winsize { cols: 100, rows: 24, x_pixels: 0, y_pixels: 0 }
     let args = "{\"agents\":[{\"agent\":\"developer\",\"prompt\":\"a  b\"}]}"
     let frame = foreground_swarm_frame(args, size, false)
@@ -177,7 +186,7 @@ test "S52 approval shows exact assignments with a separate trusted scope" {
     assert foreground_swarm_frame(args, std.sys.Winsize { cols: 100, rows: 4, x_pixels: 0, y_pixels: 0 }, false).is_empty()
 }
 
-test "B1 scoped team approval maps each reader set to its assignment" {
+test "scoped team approval maps each reader set to its assignment" {
     let scope = workspace_swarm_scope("\"repo\"", ["read_file,glob", "grep"])
     assert scope.contains("Read-only workspace (relative to this project): \"repo\"")
     assert scope.contains("Every worker has board_read and board_post.")
@@ -188,7 +197,7 @@ test "B1 scoped team approval maps each reader set to its assignment" {
     assert workspace_swarm_scope("\"repo\"", ["read_file", "grep,grep"]).is_empty()
 }
 
-test "B2 launch approval names each effective grant and the exact test" {
+test "launch approval names each effective grant and the exact test" {
     let scope = build_scope("swarm_run", "\"repo\"", ["read_file,edit_file,shell", "grep,write_file,shell"], "\"python3 tests/check.py\"")
     assert scope.contains("Isolated build")
     assert scope.contains("Source subdirectory: \"repo\" (one private copy per worker).")

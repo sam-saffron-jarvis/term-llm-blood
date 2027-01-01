@@ -1,0 +1,224 @@
+namespace tools.agentrun
+
+pub const CHILD_WAIT_SECONDS: u64 = 240
+
+pub struct ChildWaitArgs {
+    pub agent_ids: Vec<str>,
+    pub mode: str,
+    pub return_when: str,
+    pub max_wait: Option<i64>,
+    pub fail_fast: bool,
+    pub note: str,
+}
+
+pub struct ChildControlArgs {
+    pub agent_id: str,
+    pub instructions: str,
+    pub force: bool,
+    pub wait: Option<i64>,
+    pub status: str,
+    pub label: Option<str>,
+}
+
+pub struct ChildRef {
+    pub parent: str,
+    pub id: str,
+    pub handle: str,
+}
+
+priv fn lifecycle_root(raw: str) -> std.json.Cursor fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(raw)
+    let .Some(_) = docs.next_doc()? else { fail std.json.Bad { at: docs.offset(), expected: "one JSON value", found: .End } }
+    if !docs.at_end() { fail std.json.Bad { at: docs.offset(), expected: "one JSON value", found: .Other } }
+    std.json.Cursor.new(raw)
+}
+
+priv fn lifecycle_json_type(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    match value.kind()? {
+        .Object => "object",
+        .Array => "array",
+        .Str => "string",
+        .Number => "number",
+        .Null => "null",
+        _ => "bool",
+    }
+}
+
+priv fn lifecycle_type_error(value: std.json.Cursor, owner: str, key: str, want: str) -> str fails { std.json.Bad } {
+    let kind = lifecycle_json_type(value)?
+    let detail = if kind == "number" && want == "int" { " ${std.text.from_utf8_slice(value.raw()?) ?? ""}" } else { "" }
+    "invalid arguments: json: cannot unmarshal $kind$detail into Go struct field $owner.$key of type $want"
+}
+
+priv fn lifecycle_decode_wait(raw: str) -> Result<ChildWaitArgs,str> fails { std.json.Bad } {
+    let root = lifecycle_root(raw)?
+    let args = ChildWaitArgs { agent_ids: [], mode: "", return_when: "", max_wait: .None, fail_fast: false, note: "" }
+    if root.kind()? == .Null { return .Ok(move args) }
+    if root.kind()? != .Object {
+        let kind = lifecycle_json_type(root)?
+        return .Err("invalid arguments: json: cannot unmarshal $kind into Go value of type agentwait.WaitArgs")
+    }
+    let unknown = ""
+    while (root.next_field()?) is .Some(field) {
+        let original = field.key_str()?
+        let key = std.text.ascii_lower_str(original)
+        let value = field.value
+        match key {
+            "agent_ids" => {
+                if value.kind()? == .Null { args.agent_ids.clear() }
+                else {
+                    if value.kind()? != .Array { return .Err(lifecycle_type_error(value, "WaitArgs", "agent_ids", "[]string")?) }
+                    args.agent_ids.clear()
+                    while (value.next_elem()?) is .Some(item) {
+                        let id = if item.kind()? == .Null { "" } else {
+                            item.as_str() catch { _ => return .Err(lifecycle_type_error(item, "WaitArgs", "agent_ids", "string")?) }
+                        }
+                        args.agent_ids.push(move id)
+                    }
+                }
+            },
+            "mode" | "return_when" | "note" => {
+                if value.kind()? == .Null { continue }
+                let text = value.as_str() catch { _ => return .Err(lifecycle_type_error(value, "WaitArgs", key, "string")?) }
+                if key == "mode" { args.mode = move text }
+                else if key == "return_when" { args.return_when = move text }
+                else { args.note = move text }
+            },
+            "max_wait" => {
+                args.max_wait = if value.kind()? == .Null { .None } else {
+                    .Some(value.as_i64() catch { _ => return .Err(lifecycle_type_error(value, "WaitArgs", key, "int")?) })
+                }
+            },
+            "fail_fast" => {
+                if value.kind()? == .Null { continue }
+                args.fail_fast = value.as_bool() catch { _ => return .Err(lifecycle_type_error(value, "WaitArgs", key, "bool")?) }
+            },
+            _ => {
+                if unknown.is_empty() { unknown = "invalid arguments: json: unknown field ${std.json.encode(original)}" }
+            },
+        }
+    }
+    if !unknown.is_empty() { return .Err(move unknown) }
+    .Ok(move args)
+}
+
+/// Decode before resolving references. Validate the wait policy after resolution,
+/// as Go does, so invalid multi-target requests cannot consume any child.
+pub fn child_wait_args(raw: str) -> Result<ChildWaitArgs,str> {
+    lifecycle_decode_wait(raw) catch { _ => .Err("invalid arguments: invalid JSON") }
+}
+
+pub fn child_wait_budget(mut args: ChildWaitArgs) -> Result<u64,str> {
+    if args.agent_ids.is_empty() { return .Err("agent_ids is required") }
+    if args.mode.is_empty() { args.mode = "collect" }
+    if args.mode != "collect" && args.mode != "peek" && args.mode != "watch" { return .Err("mode must be collect, peek, or watch") }
+    if args.return_when.is_empty() { args.return_when = "all" }
+    if args.return_when != "all" && args.return_when != "any" { return .Err("return_when must be all or any") }
+    let wait = args.max_wait ?? (if args.mode == "collect" { CHILD_WAIT_SECONDS.to_i64() } else { 0 })
+    if wait < 0 || wait > 3600 { return .Err("max_wait must be between 0 and 3600") }
+    if args.mode != "collect" && wait != 0 { return .Err("positive max_wait requires mode collect") }
+    if args.mode == "peek" && args.return_when != "all" { return .Err("return_when any is not supported in mode peek") }
+    if args.fail_fast && (args.mode == "peek" || args.return_when != "all") {
+        return .Err("fail_fast requires mode collect or watch with return_when all")
+    }
+    if !args.note.is_empty() && args.mode != "watch" { return .Err("note requires mode watch") }
+    .Ok(wait.to_u64())
+}
+
+priv fn lifecycle_decode_control(raw: str) -> Result<ChildControlArgs,str> fails { std.json.Bad } {
+    let root = lifecycle_root(raw)?
+    let args = ChildControlArgs { agent_id: "", instructions: "", force: false, wait: .None, status: "", label: .None }
+    if root.kind()? == .Null { return .Ok(move args) }
+    if root.kind()? != .Object {
+        let kind = lifecycle_json_type(root)?
+        return .Err("invalid arguments: json: cannot unmarshal $kind into Go value of type agentwait.ControlArgs")
+    }
+    while (root.next_field()?) is .Some(field) {
+        let key = std.text.ascii_lower_str(field.key_str()?)
+        let value = field.value
+        match key {
+            "agent_id" | "instructions" | "status" | "label" => {
+                if value.kind()? == .Null {
+                    if key == "label" { args.label = .None }
+                    continue
+                }
+                let text = value.as_str() catch { _ => return .Err(lifecycle_type_error(value, "ControlArgs", key, "string")?) }
+                if key == "agent_id" { args.agent_id = move text }
+                else if key == "instructions" { args.instructions = move text }
+                else if key == "status" { args.status = move text }
+                else { args.label = .Some(move text) }
+            },
+            "force" => {
+                if value.kind()? == .Null { continue }
+                args.force = value.as_bool() catch { _ => return .Err(lifecycle_type_error(value, "ControlArgs", key, "bool")?) }
+            },
+            "wait" => {
+                args.wait = if value.kind()? == .Null { .None } else {
+                    .Some(value.as_i64() catch { _ => return .Err(lifecycle_type_error(value, "ControlArgs", key, "int")?) })
+                }
+            },
+            _ => (),
+        }
+    }
+    .Ok(move args)
+}
+
+pub fn child_control_args(raw: str) -> Result<ChildControlArgs,str> {
+    lifecycle_decode_control(raw) catch { _ => .Err("invalid arguments: unexpected end of JSON input") }
+}
+
+pub fn child_continue_budget(args: ChildControlArgs, fallback: u64 = CHILD_WAIT_SECONDS) -> Result<u64,str> {
+    let wait = args.wait ?? fallback.to_i64()
+    if wait < 0 || wait > 3600 { return .Err("wait must be between 0 and 3600") }
+    .Ok(wait.to_u64())
+}
+
+/// Both identifiers live in the parent namespace; labels are never addresses.
+/// Resolve the complete group before callers attach, collect, watch or cancel.
+pub fn child_resolve_refs(parent: str, refs: [str], children: [ChildRef]) -> Result<Vec<str>,str> {
+    let ids: Vec<str> = []
+    for ref in refs {
+        let id = ""
+        for child in children {
+            if child.parent != parent || ref.is_empty() || (child.id != ref && child.handle != ref) { continue }
+            if !id.is_empty() && id != child.id {
+                return .Err("$ref: ambiguous child reference; use the canonical agent_id from list_agents")
+            }
+            id = child.id.clone()
+        }
+        if id.is_empty() { return .Err("$ref: agent not found for this parent session; use an exact ID or handle from list_agents") }
+        for i in 0..ids.len() {
+            if ids[i] == id {
+                return .Err("${std.json.encode(refs[i])} and ${std.json.encode(ref)} identify the same child; list each child once")
+            }
+        }
+        ids.push(move id)
+    }
+    .Ok(move ids)
+}
+
+// The wait and handle validation cases mirror Go's agent_lifecycle and agent_handles tests.
+test "child lifecycle arguments preserve zero null defaults and status only modes" {
+    let args = child_wait_args(r#"{"agent_ids":["a1bcd"],"max_wait":null}"#).value()?
+    assert child_wait_budget(mut args).value()? == 240
+    assert args.mode == "collect" && args.return_when == "all"
+    let peek = child_wait_args(r#"{"agent_ids":["a1bcd"],"mode":"peek"}"#).value()?
+    assert child_wait_budget(mut peek).value()? == 0
+    let now = child_wait_args(r#"{"agent_ids":["a1bcd"],"max_wait":0}"#).value()?
+    assert child_wait_budget(mut now).value()? == 0
+    let bad = child_wait_args(r#"{"agent_ids":["a1bcd"],"mode":"peek","return_when":"any"}"#).value()?
+    assert child_wait_budget(mut bad).is_err()
+    assert child_wait_args(r#"{"agent_ids":["a1bcd"],"wait":0}"#).is_err()
+    let keep = child_control_args(r#"{"label":null,"wait":null,"force":null}"#).value()?
+    assert keep.label.is_none() && child_continue_budget(keep).value()? == 240
+    let clear = child_control_args(r#"{"label":"","wait":0,"force":true}"#).value()?
+    assert clear.label == .Some("") && child_continue_budget(clear).value()? == 0
+}
+
+test "child lifecycle references reject mixed aliases and foreign parents" {
+    let children = [ChildRef { parent: "p", id: "child-1", handle: "a1bcd" }]
+    assert child_resolve_refs("p", ["a1bcd"], children).value()? == ["child-1"]
+    assert child_resolve_refs("p", ["a1bcd", "child-1"], children).is_err()
+    assert child_resolve_refs("foreign", ["a1bcd"], children).is_err()
+    assert child_resolve_refs("p", [" a1bcd"], children).is_err()
+}

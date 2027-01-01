@@ -13,7 +13,7 @@ BINARY = None
 
 class ConfigPathTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="term-llm-a51-path-")
+        temp = tempfile.TemporaryDirectory(prefix="term-llm-path-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         home = self.root / "home"

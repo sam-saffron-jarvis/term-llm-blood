@@ -2,7 +2,7 @@
 """Named installed profile, real chat PTY, synthetic loopback inference.
 
 Run with python3 -B tests/agents/test_profile_scope_journey.py /absolute/path/to/term-llm.
-Pass --expect-a52-rejection to prove the same journey reproduces the old error.
+Pass --expect-settings-rejection to prove the same journey reproduces the old error.
 """
 
 import argparse
@@ -15,12 +15,12 @@ from chat_driver import _visible
 from chat_session_fixture import OfflineChat, Screen, Terminal
 
 
-AGENT = "j52-observatory"
+AGENT = "scope-observatory"
 MODEL = "fixture:latest"
 SYSTEM_INTRO = "You are the synthetic Observatory guide."
-CHAT_PLATFORM = "J52 Chat platform: speak directly to the observatory visitor."
-NONCHAT = ("J52 Telegram platform", "J52 Web platform", "J52 Jobs platform")
-FALLBACK = "J52 generic chat fallback"
+CHAT_PLATFORM = "Chat platform: speak directly to the observatory visitor."
+NONCHAT = ("Telegram platform", "Web platform", "Jobs platform")
+FALLBACK = "Generic chat fallback"
 INACTIVE = "Agent features inactive in native chat:"
 INACTIVE_LABELS = ("shell auto-run", "spawn settings", "custom tools", "memory insights",
                    "web search", "session recall")
@@ -62,9 +62,9 @@ def manifest():
     tools = ("read_file", "write_file", "edit_file", "glob", "grep", "shell", "ask_user",
              "view_image", "inspect_media", "show_media", "image_generate", "spawn_agent",
              "spawn_script", "session_search", "session_read")
-    custom = [dict(name=f"j52_{key}", description="Fixture custom action; never run",
+    custom = [dict(name=f"scope_{key}", description="Fixture custom action; never run",
                    script=f"scripts/{key}.sh", call="json", timeout_seconds=15,
-                   env={"J52_FIXTURE_MODE": "synthetic"}, input={"type": "object", "properties": {
+                   env={"SCOPE_FIXTURE_MODE": "synthetic"}, input={"type": "object", "properties": {
                        "query": {"type": "string"}}, "required": ["query"],
                        "additionalProperties": False}) for key in ("schedule", "log", "beacons")]
     platform = {key + "_developer_message": value for key, value in
@@ -150,13 +150,13 @@ def assert_requests(requests, home, start, end):
                 break
         else:
             raise AssertionError("incorrect launch facts in provider context")
-        for unwired in (*NONCHAT, FALLBACK, "{{file:", "j52_schedule", "J52_FIXTURE_MODE"):
+        for unwired in (*NONCHAT, FALLBACK, "{{file:", "scope_schedule", "SCOPE_FIXTURE_MODE"):
             assert unwired not in system, ("unexpected content in system context", unwired)
     assert systems[0] == systems[1], "launch grounding changed between turns"
 
 
-def journey(binary, expect_a52_rejection):
-    with tempfile.TemporaryDirectory(prefix="j52-journey-", dir="/tmp") as temp:
+def journey(binary, expect_settings_rejection):
+    with tempfile.TemporaryDirectory(prefix="journey-") as temp:
         root = Path(temp)
         with OfflineChat(binary, root) as fixture:
             install(fixture, root)
@@ -167,7 +167,7 @@ def journey(binary, expect_a52_rejection):
                            fixture.env, fixture.cwd, ROWS, COLS)
             tty.frame = transcript = Transcript()
             try:
-                if expect_a52_rejection:
+                if expect_settings_rejection:
                     try:
                         tty.finish()
                     except AssertionError:
@@ -203,12 +203,12 @@ def journey(binary, expect_a52_rejection):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("binary", type=Path)
-    cli.add_argument("--expect-a52-rejection", action="store_true")
+    cli.add_argument("--expect-settings-rejection", action="store_true")
     args = cli.parse_args()
     if not args.binary.is_absolute():
         cli.error("binary must be an absolute path")
-    journey(args.binary, args.expect_a52_rejection)
-    if args.expect_a52_rejection:
-        print("OK: A52 rejected the same installed-profile chat before inference")
+    journey(args.binary, args.expect_settings_rejection)
+    if args.expect_settings_rejection:
+        print("OK: strict settings rejected the same installed-profile chat before inference")
     else:
         print("OK: named-profile chat completed two real PTY turns with rendered memory and platform context")

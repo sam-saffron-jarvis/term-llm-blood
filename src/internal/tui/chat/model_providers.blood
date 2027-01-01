@@ -1,0 +1,194 @@
+namespace tui.chat
+
+priv fn provider_row(cfg: cmd.CliConfig, provider: str) -> std.json.Cursor fails { std.json.Bad } {
+    std.json.Cursor.new(cfg.provider_json).field(provider)?
+}
+
+priv fn provider_field(cfg: cmd.CliConfig, provider: str, key: str) -> str {
+    try { provider_row(cfg, provider)?.field(key)?.as_str()? } catch { _ => "" }
+}
+
+priv fn model_candidates(cfg: cmd.CliConfig, current: str) -> Vec<str> {
+    try { decode_models(cfg, current)? } catch { _ => [current.clone()] }
+}
+
+priv fn decode_models(cfg: cmd.CliConfig, current: str) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(cfg.provider_json)
+    let names: Vec<str> = []
+    while (root.next_field()?) is .Some(field) {
+        let name = field.key_str()?
+        if llm.factory.selector_valid_name(name) { names.push(move name) }
+    }
+    names.sort()
+    let entries: Vec<str> = [current.clone()]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(current.clone())
+    for name in names {
+        let entry = provider_row(cfg, name)?
+        if !entry.field("enabled")?.as_bool()? || !entry.field("configured")?.as_bool()? { continue }
+        let prefix = "$name:"
+        // The ChatGPT OAuth mount is launch-bound; listing it as a switch
+        // target would offer an account that has no opened route here.
+        if provider_field(cfg, name, "wire") == "chatgpt" && !current.starts_with(prefix) { continue }
+        let allowed = entry.field("allowed_models")?
+        let scan = allowed
+        if (scan.next_elem()?).is_some() {
+            append_models(mut entries, mut seen, name, allowed)?
+            continue
+        }
+        let rows = entry.field("models")?
+        while (rows.next_elem()?) is .Some(row) {
+            let candidate = row.as_str()?
+            append_model_variants(mut entries, mut seen, cfg, name, candidate)
+        }
+        if entry.opt_field("model_aliases")? is .Some(aliases) {
+            let scan = aliases
+            while (scan.next_elem()?) is .Some(row) {
+                let candidate = row.as_str()?
+                append_model_variants(mut entries, mut seen, cfg, name, candidate)
+            }
+        }
+        let default_model = entry.field("model")?.as_str()?
+        append_model_variants(mut entries, mut seen, cfg, name, default_model)
+    }
+    entries
+}
+
+priv fn append_model_variants(mut out: Vec<str>, mut seen: Set<str>, cfg: cmd.CliConfig, name: str, model: str) {
+    append_model(mut out, mut seen, name, model)
+    let metadata = model_effort(cfg, name, model)
+    if !metadata.effort.is_empty() { return }
+    for effort in metadata.supported { append_model(mut out, mut seen, name, "${metadata.base}-$effort") }
+}
+
+priv fn append_models(mut out: Vec<str>, mut seen: Set<str>, name: str, cursor: std.json.Cursor) fails { std.json.Bad } {
+    let items = cursor
+    while (items.next_elem()?) is .Some(item) { append_model(mut out, mut seen, name, item.as_str()?) }
+}
+
+priv fn append_model(mut out: Vec<str>, mut seen: Set<str>, name: str, model: str) {
+    if !llm.factory.selector_valid_model(model) { return }
+    let selector = "$name:$model"
+    if seen.insert(selector.clone()) { out.push(move selector) }
+}
+
+priv fn model_matches(entries: [str], query: str) -> Vec<str> {
+    let text = std.text.lower(query.trim())
+    let direct: Vec<str> = []
+    for entry in entries {
+        let id = std.text.lower(entry)
+        if id.starts_with(text) || (!text.contains(":") && id[(id.find(":") ?? 0)..].contains(text)) {
+            direct.push(entry.clone())
+        }
+    }
+    if !direct.is_empty() || text.is_empty() { return direct }
+    let nearby: Vec<str> = []
+    for entry in entries {
+        let id = std.text.lower(entry)
+        let offset: u64 = 0
+        for i in 0..id.len() {
+            if id.byte(i) == text.byte(offset) { offset += 1 }
+            if offset == text.len() { nearby.push(entry.clone()); break }
+        }
+    }
+    nearby
+}
+
+priv fn all_model_choices(s: app.chat.State, cfg: cmd.CliConfig) -> Vec<str> {
+    let choices = model_candidates(cfg, "${s.provider}:${s.model}")
+    if s.base.starts_with("chatgpt:/") {
+        for id in s.chatgpt_catalog.models {
+            if config.resolve_model(cfg, s.provider, id).is_err() { continue }
+            let selector = "${s.provider}:$id"
+            if !choices.contains(selector) { choices.push(move selector) }
+        }
+    }
+    choices
+}
+
+priv fn resolve_model_arg(s: app.chat.State, cfg: cmd.CliConfig, arg: str) -> str {
+    if arg.contains(":") { return arg.clone() }
+    let models = all_model_choices(s, cfg)
+    let matches = model_matches(models.view_of(), arg)
+    if !matches.is_empty() { return matches[0].clone() }
+    "${s.provider}:$arg"
+}
+
+// Reuse the already-discovered, authenticated ChatGPT mount. No route probe
+// at startup, no fallback account, and no concurrent transfer on this handle.
+priv fn refresh_chatgpt_catalog(mut s: app.chat.State) -> bool needs { image.Native } {
+    if s.busy || !s.base.starts_with("chatgpt:/") { return false }
+    if s.chatgpt_catalog.attempts > 0 { return !s.chatgpt_catalog.models.is_empty() }
+    s.chatgpt_catalog.attempts = 1
+    let prefix = s.base[8..]
+    if image.Native.http(std.bytes.of_str(prefix), [], 4, 1500) != 3 { return false }
+    let status: u64 = 3
+    while status == 3 { status = image.Native.step(0) }
+    if status != 200 { return false }
+    let buffer = std.bytes.Bytes.zeroed(16384)
+    let count = image.Native.read(mut buffer.slice_mut(0, buffer.len()))
+    if count == 0 || count > proxyclient.CATALOG_BYTES { return false }
+    if count > buffer.len() {
+        buffer.resize(count, 0)
+        if image.Native.read(mut buffer.slice_mut(0, count)) != count { return false }
+    }
+    let doc = buffer.to_str_range(0, count) catch { _ => return false }
+    let .Ok(found) = providers.chatgpt.picker_catalog(doc) else { return false }
+    s.chatgpt_catalog = move found
+    true
+}
+
+pub fn model_picker(mut s: app.chat.State, _cfg: cmd.CliConfig) needs { image.Native } {
+    let _ = refresh_chatgpt_catalog(mut s)
+    panel_open(mut s, "model-picker")
+}
+
+priv fn model_picker_choices(s: app.chat.State) -> Vec<str> {
+    let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+    let entries = all_model_choices(s, cfg)
+    model_matches(entries.view_of(), s.query)
+}
+
+priv fn model_picker_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str {
+    let matches = model_picker_choices(s)
+    let items: Vec<PickerItem> = []
+    let active = "${s.provider}:${s.model}"
+    for id in matches {
+        items.push(PickerItem { label: id.clone(), detail: if id == active { "current" } else { "" } })
+    }
+    let body: Vec<str> = ["Current model: ${app.chat.command_label(active)}", "Filter: ${app.chat.command_label(s.query)}"]
+    if items.is_empty() { body.push("No matching models") }
+    else {
+        let menu = picker_rows(items.view_of(), s.selected, cols, std.num.max(4, rows) - 4, s.color)
+        body.append_move(move menu)
+    }
+    tui.inspector.panel_frame("Select Model", "↑/↓ select · Enter switch · Esc dismiss", body.view_of(), 0, cols, rows, s.color)
+}
+
+priv fn model_picker_key(mut s: app.chat.State, ctx: CommandContext, key: str) -> Result<CommandResult,str>
+needs { config.Yaml, image.Native, std.sys.Env } {
+    match key {
+        "<esc>" | "<ctrl-c>" | "<ctrl+l>" | "<ctrl-l>" => panel_open(mut s, ""),
+        "<down>" | "<up>" | "<ctrl-n>" | "<ctrl-p>" => {
+            let count = model_picker_choices(s).len()
+            s.selected = picker_move(s.selected, count, key)
+        },
+        "<enter>" | "<tab>" => {
+            let choices = model_picker_choices(s)
+            if s.selected < choices.len() {
+                let chosen = choices[s.selected].clone()
+                panel_open(mut s, "")
+                apply_model_change(mut s, ctx.cfg, ctx.path, chosen, "")
+            }
+        },
+        _ => { if tui.inspector.panel_query(mut s, key) { s.selected = 0 } },
+    }
+    .Ok(.Handled)
+}
+
+// Both slash completion and the picker use the same bounded, credential-free list.
+pub fn model_argument_options(s: app.chat.State, arg: str) -> Vec<str> {
+    let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+    let entries = all_model_choices(s, cfg)
+    model_matches(entries.view_of(), arg)
+}

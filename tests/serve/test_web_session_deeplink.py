@@ -56,7 +56,7 @@ def main(binary):
                 mime = headers.get('content-type', '').split(';', 1)[0].strip().lower()
                 assert status == 200 and mime in mime_types and body, (link, status, headers)
 
-        path = '/ui/v1/a18-unknown-route'
+        path = '/ui/v1/unknown-route'
         status, _, body = c.w.get(path)
         assert status == 404, (path, status, body[:200])
 

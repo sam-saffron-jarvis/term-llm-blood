@@ -8,7 +8,7 @@ import tempfile
 
 def check(binary):
     binary = Path(binary).resolve()
-    with tempfile.TemporaryDirectory(prefix="a51-preserve-", dir="/tmp") as scratch:
+    with tempfile.TemporaryDirectory(prefix="preserve-") as scratch:
         root = Path(scratch)
         home, xdg, tmp = (root / name for name in ("home", "xdg", "tmp"))
         for directory in (home, xdg, tmp):
@@ -91,4 +91,4 @@ def check(binary):
 
 if __name__ == "__main__":
     check(sys.argv[1])
-    print("OK: A51 scalar edits preserve surrounding block and flow YAML bytes")
+    print("OK: scalar edits preserve surrounding block and flow YAML bytes")

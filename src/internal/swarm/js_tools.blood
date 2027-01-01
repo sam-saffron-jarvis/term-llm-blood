@@ -1,0 +1,82 @@
+namespace swarm
+
+priv fn js_native(op: str, fd: i32, payload: str = "", cap: u64 = 256) -> Result<str,str> needs { Native } {
+    let out = std.bytes.Bytes.zeroed(cap)
+    let n = Native.board(std.bytes.of_str(op), fd, std.bytes.of_str(payload), 0, mut out.slice_mut(0, cap))
+    if n == 0 || n > cap { return .Err("invalid swarm JavaScript transport response") }
+    packet_bounded(out.view_range(0, n), cap)
+}
+
+pub fn publish_js_tools(fd: i32, source: str, defs: str) -> Result<str,str> needs { Native } {
+    js_native("I", fd, "{\"source\":${std.json.encode(source)},\"definitions\":$defs}")
+}
+
+pub struct JSBinding {
+    pub source: str,
+    pub definitions: Vec<JSTool>,
+}
+
+pub struct JSTool {
+    pub name: str,
+    pub description: str,
+    pub parameters: str,
+}
+
+priv fn decode_js_binding(raw: str) -> JSBinding fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(raw)
+    let items = root.field("definitions")?
+    let definitions: Vec<JSTool> = []
+    while (items.next_elem()?) is .Some(item) {
+        definitions.push(JSTool { name: item.field("name")?.as_str()?, description: item.field("description")?.as_str()?,
+            parameters: std.text.from_utf8_slice(item.field("parameters")?.raw()?)? })
+    }
+    JSBinding { source: root.field("source")?.as_str()?, definitions: move definitions }
+}
+
+pub fn read_js_tools(fd: i32) -> Result<JSBinding,str> needs { Native } {
+    let data = js_native("i", fd, "", NATIVE_PACKET_CAP)?
+    if data.is_empty() { return .Ok(JSBinding { source: "", definitions: [] }) }
+    let binding = decode_js_binding(data) catch { _ => return .Err("invalid private swarm JavaScript bindings") }
+    .Ok(move binding)
+}
+
+priv fn js_check(watcher: std.sys.SignalWatcher, deadline: u64) -> Result<u64,str> needs { std.sys.Clock, std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("cannot read swarm signals") }
+    if signal.is_some() { return .Err("interrupted") }
+    let now = std.sys.Clock.now()
+    if deadline != 0 && now >= deadline { return .Err("swarm member deadline exceeded") }
+    .Ok(if deadline == 0 { 5000 } else { std.num.min(5000u64, std.num.max(1u64, (deadline - now) / 1000000)) })
+}
+
+priv fn js_reply(doc: str) -> (str,str) fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(doc)
+    (std.text.from_utf8_slice(root.field("state")?.raw()?)?, std.text.from_utf8_slice(root.field("value")?.raw()?)?)
+}
+
+pub fn call_js_tool(watcher: std.sys.SignalWatcher, fd: i32, member: u64, source: str, tool: JSTool, args: str, deadline: u64) -> Result<str,str>
+needs { Native, codemode.Native, std.sys.Clock, std.sys.Signals } {
+    while true {
+        let _ = js_check(watcher, deadline)?
+        if js_native("L", fd)? == "ready" { break }
+        std.time.sleep(std.time.millis(10))
+    }
+    defer { let _ = js_native("U", fd) }
+    let previous = js_native("S", fd, "", 65537)?
+    let state = if previous.is_empty() { "{}" } else { previous }
+    let id = if member < 10 { "w0$member" } else { "w$member" }
+    let input = if args.trim().is_empty() { "{}" } else { args.clone() }
+    let request = "{\"name\":${std.json.encode(tool.name)},\"id\":${std.json.encode(id)},\"state\":$state,\"schema\":${tool.parameters},\"args\":$input}"
+    let budget = js_check(watcher, deadline)?
+    let doc = match codemode.isolated_swarm_document(source, request, budget) {
+        .Ok(value) => move value,
+        .Err(message) => {
+            let _ = js_check(watcher, deadline)?
+            if message.starts_with("arguments: ") { return .Err("swarm tool ${std.json.encode(tool.name)} $message") }
+            return .Err("execute swarm JavaScript tool: run swarm JavaScript (failed): $message")
+        },
+    }
+    let (next, value) = js_reply(doc) catch { _ => return .Err("invalid isolated swarm JavaScript result") }
+    let _ = js_check(watcher, deadline)?
+    let _ = js_native("W", fd, next)?
+    .Ok(move value)
+}

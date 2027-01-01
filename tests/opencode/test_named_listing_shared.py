@@ -125,7 +125,7 @@ def chat_journey(fx, selected):
     draft, reviewed = 'status: draft', 'status: reviewed'
     target.write_text(draft + '\n', encoding='utf-8')
     pin = f'{CHAT}:{selected}'
-    args = [str(fx.binary), 'chat', '-p', pin, '--no-session', '--tools', 'edit_file', '--approval', 'prompt']
+    args = [str(fx.binary), 'chat', '-p', pin, '--no-session', '--no-search', '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), args, fx.env, fx.workspace, 34, 160)) as tty:
         tty.expect_idle(timeout=5)
@@ -156,17 +156,17 @@ def chat_journey(fx, selected):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == draft + '\n'
             history.append(('user', prompt))
             body = fx.take(CHAT, pending=1)
-            assert tool_names(body) == {'edit_file'} and conversation(body['messages']) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body['messages']) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             body = fx.take(CHAT, fresh=False)
-            assert tool_names(body) == {'edit_file'} and conversation(body['messages']) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body['messages']) == history
             output = receipt(body['messages'], ident, 'edit_file', action)
             if decision == b'y':
-                assert output.startswith('Edited file:') and target.read_text(encoding='utf-8') == reviewed + '\n'
+                assert output.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == reviewed + '\n'
             else:
-                assert 'denied by user' in output.lower() and target.read_text(encoding='utf-8') == draft + '\n'
+                assert 'access denied' in output.lower() and target.read_text(encoding='utf-8') == draft + '\n'
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)
@@ -174,7 +174,7 @@ def chat_journey(fx, selected):
 
 
 def check(binary):
-    # B8l's peer inherits B6a's short private /tmp root, fresh home and
+    # The scoped peer inherits the web agent fixture's short private /tmp root, fresh home and
     # non-forwarding loopback proxy. Only the supplied executable is copied.
     with Shared(binary) as fx:
         ids = scoped_list(fx, WEB, {WEB_BASE})

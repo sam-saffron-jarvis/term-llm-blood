@@ -20,7 +20,7 @@ INPUT, OUTPUT = 23, 9
 
 def check(binary, measured):
     reply = {
-        "id": "chatcmpl-a43-json-fixture",
+        "id": "chatcmpl-json-fixture",
         "object": "chat.completion",
         "created": 1,
         "model": MODEL,
@@ -56,7 +56,7 @@ def check(binary, measured):
             self.end_headers()
             self.wfile.write(payload)
 
-    with tempfile.TemporaryDirectory(prefix="a43-json-response-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="json-response-") as tmp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(tmp)
         host = f"http://127.0.0.1:{server.server_port}"
@@ -110,7 +110,9 @@ def check(binary, measured):
         usage_at = kinds.index("usage")
         assert usage_at < len(rows) - 2, rows
         usage = rows[usage_at]
-        assert set(usage) == {"type", "seq", "ts", "input_tokens", "output_tokens"}, usage
+        assert set(usage) == {"type", "seq", "ts", "input_tokens", "output_tokens",
+                              "cached_input_tokens", "cache_write_tokens"}, usage
+        assert usage["cached_input_tokens"] == usage["cache_write_tokens"] == 0, usage
         check_counts(usage, expected)
 
 

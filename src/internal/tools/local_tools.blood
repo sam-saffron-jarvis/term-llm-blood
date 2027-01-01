@@ -21,7 +21,7 @@ pub fn local_selection(value: str) -> Result<(str,bool),str> {
         let key = part.trim()
         let name = if key == "show_image" { "show_media" } else { key.clone() }
         if name == "spawn_script" && !code { code = true; continue }
-        if (name != "inspect_media" && !local_contains(LOCAL_ALL,name)) || local_contains(names,name) {
+        if !local_tool_name(name) || local_contains(names,name) {
             return .Err("--tools: unknown or repeated tool name")
         }
         if !names.is_empty() { names.push(",") }
@@ -74,7 +74,7 @@ pub fn local_child_opt_in(value: str) -> bool {
 
 pub fn local_native(op: str,payload: str) -> Result<str,str> needs { mcp.Native } {
     let limit: u64 = if op == "check" || op == "turn" || op == "clear" ||
-        op == "child_mode" || op == "agent_scope" || op == "agent_note" || op == "agent_forget" || op == "agent_name" || op == "agent_idle" || op == "b4a_forget" { 4096 } else { 4*1024*1024 }
+        op == "child_mode" || op == "agent_scope" || op == "agent_note" || op == "agent_forget" || op == "agent_name" || op == "agent_idle" || op == "profile_forget" { 4096 } else { 4*1024*1024 }
     let buffer = std.bytes.Bytes.zeroed(limit)
     let n = mcp.Native.local(std.bytes.of_str(op),std.bytes.of_str(payload),mut buffer.slice_mut(0,limit))
     if n == 0 || n > limit { return .Err("Local result too large; operation not retried") }
@@ -115,8 +115,11 @@ pub fn local_open(names: str, provider: str, model: str,path: str,base: str,chil
     local_native("open","{\"names\":$selection,\"provider\":$p,\"config\":$config,\"base\":$transport,\"child_read\":$read$extra}")
 }
 
-pub fn local_request(name: str,args: str) -> str {
+pub fn local_request(name: str,args: str,id: str = "") -> str {
     let key = std.json.encode(name)
+    if !id.is_empty() && (name == "view_image" || name == "inspect_media") {
+        return "{\"name\":$key,\"arguments\":$args,\"call_id\":${std.json.encode(id)}}"
+    }
     "{\"name\":$key,\"arguments\":$args}"
 }
 
@@ -131,9 +134,38 @@ pub fn local_child_approval(name: str,args: str,readers: str = "") -> Result<str
     local_native("agent_note",local_request(name,args))
 }
 
-pub fn local_interactive(watcher: std.sys.SignalWatcher,mut s: app.chat.State,call: codemode.Call,readers: str = "") -> Result<str,str>
-needs { image.Native,render.markdown.Parser, mcp.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
-    let request = local_request(call.name,call.arguments)
+// The native shell runs synchronously while draining a child process group.
+// Give it the terminal signal descriptor without granting it any new tools.
+priv fn watch_shell(watcher: std.sys.SignalWatcher, name: str) -> Result<bool,str>
+needs { mcp.Native, std.sys.Signals } {
+    if name != "shell" { return .Ok(false) }
+    let .Some(fd) = std.sys.Signals.poll_fd(watcher) else { return .Ok(false) }
+    let _ = local_native("terminal_watch", "{\"fd\":${fd.raw_fd()}}")?
+    .Ok(true)
+}
+
+pub fn local_interactive(watcher: std.sys.SignalWatcher,mut s: app.chat.State,call: codemode.Call,readers: str = "",scoped: bool = false) -> Result<str,str>
+needs { classify.transport.Native, image.Native,render.markdown.Parser, mcp.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
+    let watching = watch_shell(watcher, call.name)?
+    defer { if watching { let _ = local_native("terminal_watch", r#"{"fd":-1}"#) } }
+    let result = local_interactive_call(watcher, mut s, call, readers, scoped)
+    if watching {
+        let _ = codemode.chat_signal(watcher)?
+    }
+    result
+}
+
+priv fn local_interactive_call(watcher: std.sys.SignalWatcher,mut s: app.chat.State,call: codemode.Call,readers: str,scoped: bool) -> Result<str,str>
+needs { classify.transport.Native, image.Native,render.markdown.Parser, mcp.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
+    if call.name == "update_plan" && local_contains(s.local_names, call.name) {
+        return match update_plan_output(call.arguments) {
+            .Ok(text) => .Ok(move text),
+            .Err(error) => .Ok("Error: $error"),
+        }
+    }
+    let call = call.clone()
+    if call.name == "shell" { call.arguments = shell_arguments(call.arguments) }
+    let request = local_request(call.name,call.arguments,call.id)
     let mode = match local_native("check",request) {
         .Ok(v) => v,
         .Err(e) => return .Ok("Tool error: $e"),
@@ -143,15 +175,21 @@ needs { image.Native,render.markdown.Parser, mcp.Native,std.sys.Clock,std.sys.Po
         if mode != "confirm" { return .Ok("Tool call denied: native child approval unavailable") }
         return mcp.interactive(watcher,mut s,call,true,readers)
     }
-    if mode == "confirm" && !s.guard.base.is_empty() && guardian.eligible(call.name) {
-        return guardian.chat(watcher,mut s,call,request)
+    let decision = approval_dispatch(mode, call.name, call.arguments, s.guard, s.shell, s.shell_classify_all)
+    match decision {
+        .Unreviewed => return match guardian.unreviewed(request) {
+            .Ok(v) => .Ok(move v),
+            .Err(e) => .Ok("Tool error: $e"),
+        },
+        .Review => return guardian.chat(watcher,mut s,call,request),
+        .Prompt => return mcp.interactive(watcher,mut s,call,true,"",false,scoped),
+        .ShellGrant | .Call => {},
     }
-    if mode == "confirm" { return mcp.interactive(watcher,mut s,call,true) }
     if call.name == "ask_user" || call.name == "show_media" {
         let _ = ui.write("\x1b[2J\x1b[H")?
         s.previous = ""
     }
-    match local_native("call",request) {
+    match local_native(if decision is .ShellGrant { "preapproved" } else { "call" },request) {
         .Ok(v) => {
             if call.name == "show_media" {
                 let _ = ui.write("\r\n[Enter or Esc to return to chat]")?
@@ -171,18 +209,46 @@ needs { image.Native,render.markdown.Parser, mcp.Native,std.sys.Clock,std.sys.Po
     }
 }
 
-pub fn local_ask(watcher: std.sys.SignalWatcher,name: str,args: str,out: app.ask.Output) -> Result<llm.mockprovider.ReplayOutput,str>
-needs { image.Native,render.markdown.Parser,mcp.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
-    let req = local_request(name,args)
+pub fn local_ask(watcher: std.sys.SignalWatcher,name: str,args: str,out: app.ask.Output,id: str = "") -> Result<llm.mockprovider.ReplayOutput,str>
+needs { classify.transport.Native, image.Native,render.markdown.Parser,mcp.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
+    let watching = watch_shell(watcher, name)?
+    defer { if watching { let _ = local_native("terminal_watch", r#"{"fd":-1}"#) } }
+    let result = local_ask_call(watcher, name, args, out, id)
+    if watching && app.ask.interruption(watcher, out) is .Some(error) { return .Err(error) }
+    result
+}
+
+priv fn local_ask_call(watcher: std.sys.SignalWatcher,name: str,args: str,out: app.ask.Output,id: str) -> Result<llm.mockprovider.ReplayOutput,str>
+needs { classify.transport.Native, image.Native,render.markdown.Parser,mcp.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Signals,std.sys.Tty, std.os.Libc } {
+    if name == "update_plan" && local_contains(out.flags.local_names, name) {
+        return .Ok(match update_plan_output(args) {
+            .Ok(text) => llm.mockprovider.ReplayOutput { text },
+            .Err(error) => llm.mockprovider.replay_tool_error("Error: $error"),
+        })
+    }
+    let args = if name == "shell" { shell_arguments(args) } else { args.clone() }
+    let req = local_request(name,args,id)
     let mode = match local_native("check",req) {
         .Ok(v) => v,
         .Err(e) => return .Ok(llm.mockprovider.replay_tool_error(e)),
     }
-    if mode == "confirm" && !out.flags.guard.base.is_empty() && guardian.eligible(name) {
-        return guardian.ask(watcher,out,req)
+    let decision = approval_dispatch(mode, name, args, out.flags.guard, out.flags.shell, out.flags.shell_classify_all)
+    match decision {
+        .Unreviewed => return match guardian.unreviewed(req) {
+            .Ok(v) => .Ok(llm.mockprovider.ReplayOutput {text:v}),
+            .Err(e) => .Ok(llm.mockprovider.replay_tool_error(e)),
+        },
+        .Review => return guardian.ask(watcher,out,req,id),
+        .Prompt => {
+            if name == "shell" && (!std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(2)) &&
+                !app.serve.childlifecycle.child_approval_available() {
+                return .Ok(llm.mockprovider.replay_tool_error("Error [PERMISSION_DENIED]: interactive approval unavailable"))
+            }
+            return .Ok(mcp.ask(watcher,name,args,true,false,id))
+        },
+        .ShellGrant | .Call => {},
     }
-    if mode == "confirm" { return .Ok(mcp.ask(watcher,name,args,true)) }
-    match local_native("call",req) {
+    match local_native(if decision is .ShellGrant { "preapproved" } else { "call" },req) {
         .Ok(v) => .Ok(llm.mockprovider.ReplayOutput {text:v}),
         .Err(e) => .Ok(llm.mockprovider.replay_tool_error(e)),
     }

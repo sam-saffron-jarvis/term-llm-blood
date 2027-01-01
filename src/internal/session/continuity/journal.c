@@ -83,7 +83,7 @@ static json_t *journal_read(int dir, const char *name, bool *missing) {
 
 static bool journal_publish(int dir, const char *name, bool missing, json_t *doc, const char *nonce) {
     char tmp[64];
-    snprintf(tmp, sizeof(tmp), ".b5b-%s.tmp", nonce);
+    snprintf(tmp, sizeof(tmp), ".undo-%s.tmp", nonce);
     char *data = json_dumps(doc, JSON_COMPACT);
     bool ok = false;
     if (bounded(data, JOURNAL_FILE_MAX)) {

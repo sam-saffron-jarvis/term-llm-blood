@@ -23,7 +23,7 @@ CUSTOM_SELECTOR = CUSTOM + '-high'
 DISCOVERY = '/_proxy/client/v2/providers'
 PROMPT = 'Reply to the scoped Grok policy fixture.'
 ANSWER = 'Scoped Grok policy fixture received.'
-PRIVATE = 'synthetic-b8m-private-provider-detail'
+PRIVATE = 'synthetic-private-provider-detail'
 BASE_CAP = 1699
 LITERAL_CAP = 2345
 REQUESTED_CAP = 4000
@@ -106,7 +106,7 @@ class Controls(Fixture):
             rows=None, catalog=None, replies=(), error=None, tools='none',
             model=BASE, effort='high', cap=BASE_CAP):
         # A fresh mount per case, so independent cases never alias a catalog cache.
-        self.mount = f'/fixture/b8m/{secrets.token_hex(6)}/'
+        self.mount = f'/fixture/grok-effort/{secrets.token_hex(6)}/'
         self.trace = []
         self.discovery = document({'revision': 1, 'providers': [{
             'id': 'grok', 'family': 'inference',
@@ -137,7 +137,7 @@ proxy:
                        f'      allowed_models: {json.dumps(["grok:" + item for item in role])}\n')
         self.config.write_text(config, encoding='utf-8')
         result = subprocess.run(
-            [self.cli, 'ask', '--text', '--no-session',
+            [self.cli, 'ask', '--porcelain', '--no-session',
              '--no-search', '--skills', 'none', '--approval', 'prompt', '--tools', tools,
              '--max-output-tokens', str(REQUESTED_CAP), '-p', 'grok:' + selector,
              *(['@developer'] if role is not None else []), PROMPT],
@@ -225,14 +225,14 @@ def approval_control(fx):
         return target.read_bytes(), info.st_ino, info.st_mtime_ns, info.st_mode
 
     start = state()
-    ident = 'call_b8m_approval'
+    ident = 'call_approval'
     proposal = stream(rcall('write_file', {'path': target.name, 'content': 'Unapproved change.\n'}, ident))
     first, = fx.ask('unsolicited write cannot be dispatched when tools are disabled', 'discovery models responses',
                     replies=[proposal], error='tools are disabled')
     assert not first.get('tools') and state() == start
     first, follow = fx.ask('a configured write tool is still gated by prompt approval',
                           'discovery models responses responses', tools='write_file', replies=[proposal, SUCCESS])
-    assert [tool['name'] for tool in first['tools']] == ['write_file']
+    assert sorted(tool['name'] for tool in first['tools']) == ['manage_workspace', 'write_file']
     receipt, = [item for item in follow['input'] if item.get('type') == 'function_call_output']
     assert receipt['call_id'] == ident and 'interactive approval required' in receipt['output'].lower(), receipt
     assert state() == start

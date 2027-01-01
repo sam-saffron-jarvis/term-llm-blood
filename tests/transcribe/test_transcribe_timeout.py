@@ -14,8 +14,8 @@ from time import monotonic
 import wave
 
 
-RESPONSE_MARKER = b"a47-private-response-marker"
-AUDIO_MARKER = b"a47-private-audio-marker"
+RESPONSE_MARKER = b"private-response-marker"
+AUDIO_MARKER = b"private-audio-marker"
 PARTIAL_REPLY = b'{"text":"' + RESPONSE_MARKER + b'"}'
 WATCHDOG = 30
 
@@ -69,7 +69,7 @@ class StalledReply(BaseHTTPRequestHandler):
 
 
 def main(binary):
-    with TemporaryDirectory(prefix="term-llm-a47-timeout-") as temp:
+    with TemporaryDirectory(prefix="term-llm-timeout-") as temp:
         root = Path(temp)
         env = {
             "TERM": "dumb",

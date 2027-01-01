@@ -4,6 +4,9 @@ This is a port of the Go [term-llm](https://github.com/term-llm/term-llm) to
 Blood. The goal is a tidy, maintainable port that stays true to the original:
 same commands, same configuration, same behavior, and the same package layout.
 
+Read [PHILOSOPHY.md](PHILOSOPHY.md) first. It ranks what matters, and when two
+goals conflict the earlier one wins.
+
 ## Porting rules
 
 - **Go decides behavior.** Read the Go code before you port or fix something.
@@ -35,9 +38,17 @@ same commands, same configuration, same behavior, and the same package layout.
 - No source files directly in `src/` or `src/internal/`, and no tests directly
   in `tests/`.
 - Name files after what they do. Do not use milestone or ticket codes (`b8q`).
-- Every Blood file shares `namespace harness`. Directories do not create a
-  scope, so a top-level name must be unique across the tree. Prefix it with its
-  subject, as in `loop_flag_takes_value`.
+- Each directory is one namespace, named after its path: drop `internal/`,
+  shorten `llm/providers/` to `providers/`, drop `responsesproviders/`, and turn
+  `/` into `.`. So `src/internal/session/continuity` is `session.continuity` and
+  `.../responsesproviders/zen` is `providers.zen`.
+- Blood has no imports. Inside a namespace use bare names; outside it use the
+  full path, as in `config.load(...)`. Only `pub` items are visible outside.
+- Do not repeat the namespace in a name: `mcp.call`, not `mcp.mcp_call`.
+- A local variable hides a namespace with the same first word. Use `cfg` or
+  `tool_names`, not `config` or `tools`, where you also call that namespace.
+- C has no namespaces, so prefix exported C names with the subject: `tool_`,
+  `provider_`, `proxy_`, `opencode_`.
 - C includes are relative to `src/`: `#include "internal/app/proxy/proxy.h"`.
 - A new `.c` file goes in `c_sources` in `src/package.blood`, and a new foreign
   function in `symbols`.

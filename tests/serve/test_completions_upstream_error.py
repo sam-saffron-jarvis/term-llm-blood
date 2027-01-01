@@ -10,8 +10,8 @@ from completions_fixture import Scenario
 
 COMPLETIONS = "/audit/v1/chat/completions"
 HEALTH = "/audit/healthz"
-PROMPT = "a49-synthetic-private-prompt"
-DIAGNOSTIC = "Bearer a49-fake-upstream-token at /a49-fixture/private/config.yaml"
+PROMPT = "synthetic-private-prompt"
+DIAGNOSTIC = "Bearer fake-upstream-token at /fixture/private/config.yaml"
 PARTIAL = "Visible text before upstream truncation."
 
 
@@ -61,7 +61,7 @@ def check_error(envelope, scenario):
     assert isinstance(error.get("message"), str) and error["message"].strip(), "missing error message"
     # Check the decoded envelope too: JSON escaping must not hide a leak.
     decoded = repr(error)
-    for private in (PROMPT, "a49-fake-upstream-token", "/a49-fixture/private/",
+    for private in (PROMPT, "fake-upstream-token", "/fixture/private/",
                     "127.0.0.1:", str(scenario.root)):
         assert private not in decoded, "private data in error envelope"
 
@@ -89,7 +89,7 @@ def check_after_text(executable):
         assert status == 200, ("expected SSE to start before truncation", status)
         assert media_type(headers) == "text/event-stream", "expected SSE after text"
         assert b"[DONE]" not in body, "truncated upstream falsely signaled success"
-        assert b"a49-fake-upstream-token" not in body, "upstream diagnostic leaked in SSE"
+        assert b"fake-upstream-token" not in body, "upstream diagnostic leaked in SSE"
         frames = body.replace(b"\r\n", b"\n").split(b"\n\n")
         assert len(frames) >= 3 and frames[-1] == b"", "missing or incomplete terminal frame"
         events = []

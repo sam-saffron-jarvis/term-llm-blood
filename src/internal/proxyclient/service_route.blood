@@ -1,0 +1,139 @@
+namespace proxyclient
+
+// Routes of one non-inference discovery family (classification, and later
+// search or media). delegated_route stays inference-only: a feature asks for
+// its family here and can never be handed a model route, or the reverse.
+// The checks follow Go's config/proxy_discovery.go validateDiscoveryPayload.
+
+pub struct ServiceRoute {
+    pub provider: str,
+    pub route: str,
+    pub profile: str,
+    /// Local mount without the trailing slash, never a URL.
+    pub mount: str,
+    pub websocket: bool,
+}
+
+pub struct ServiceCatalog {
+    pub routes: Vec<ServiceRoute> = [],
+    /// `defaults.<slot>` when it names a route of this family, else empty.
+    pub default_provider: str = "",
+    pub default_route: str = "",
+}
+
+pub fn services(doc: str, family: str, slot: str) -> Result<ServiceCatalog,str> {
+    if doc.len() > 1048576 { return .Err("proxy discovery response is too large") }
+    service_decode(doc, family, slot) catch {
+        std.json.Bad { .. } => .Err("malformed proxy discovery response"),
+        image.RouteInvalid { message } => .Err(message),
+    }
+}
+
+priv fn service_name(value: str) -> bool {
+    !value.is_empty() && value.len() <= 64 && llm.factory.selector_valid_name(value)
+}
+
+priv fn service_decode(doc: str, family: str, slot: str) -> Result<ServiceCatalog,str> fails { std.json.Bad, image.RouteInvalid } {
+    let docs = std.json.Cursor.new(doc)
+    let .Some(root) = docs.next_doc()? else { return .Err("empty proxy discovery response") }
+    if !docs.at_end() || root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? {
+        return .Err("expected one proxy discovery object")
+    }
+    let provider_list = image.route_field(root, "providers")?
+    if provider_list.kind()? != .Array { return .Err("expected a proxy discovery providers array") }
+
+    let out = ServiceCatalog {}
+    let ids: Set<str> = Set.new()
+    let owners: Map<str,str> = Map.new()
+    let prefixes: Vec<str> = []
+    while (provider_list.next_elem()?) is .Some(provider) {
+        let kind = image.route_field(provider, "family")?.as_str()?
+        // Legacy relay entries contribute no routes to the Go v2 catalog.
+        if kind == "relay" { continue }
+        let id = image.route_field(provider, "id")?.as_str()?
+        if !service_name(id) || !ids.insert(id.clone()) {
+            return .Err("invalid or duplicate proxy discovery provider")
+        }
+        let routes = image.route_field(provider, "routes")?
+        if routes.kind()? != .Array { return .Err("expected a proxy discovery routes array") }
+        while (routes.next_elem()?) is .Some(route) {
+            let name = image.route_field(route, "name")?.as_str()?
+            if !service_name(name) || owners.contains_str(name) {
+                return .Err("invalid or duplicate proxy discovery route name")
+            }
+            owners.insert(name.clone(), id.clone())
+            let prefix = image.route_field(route, "local_prefix")?.as_str()?
+            if !image.route_safe(prefix) { return .Err("unsafe proxy discovery route prefix") }
+            for other in prefixes {
+                if other.starts_with(prefix) || prefix.starts_with(other) {
+                    return .Err("overlapping proxy discovery route prefixes")
+                }
+            }
+            prefixes.push(prefix.clone())
+            if kind != family { continue }
+            let profile = image.route_field(route, "profile")?.as_str()?
+            let upgrade = match route.opt_field("websocket")? {
+                .Some(flag) => flag.as_bool()?,
+                .None => false,
+            }
+            out.routes.push(ServiceRoute { provider: id.clone(), route: name.clone(), profile: profile.clone(),
+                mount: prefix[0..prefix.len() - 1].clone(), websocket: upgrade })
+        }
+    }
+    let defaults = match root.opt_field("defaults")? {
+        .Some(value) => value,
+        .None => return .Ok(move out),
+    }
+    if defaults.kind()? == .Null { return .Ok(move out) }
+    if defaults.kind()? != .Object { return .Err("invalid proxy discovery defaults") }
+    let chosen = match defaults.opt_field(slot)? {
+        .Some(value) => value,
+        .None => return .Ok(move out),
+    }
+    let provider = image.route_field(chosen, "provider")?.as_str()?
+    let name = image.route_field(chosen, "route")?.as_str()?
+    if (owners.lookup_str(name)) is .Some(owner) && owner == provider {
+        for route in out.routes {
+            if route.route == name {
+                out.default_provider = provider.clone()
+                out.default_route = name.clone()
+            }
+        }
+        return .Ok(move out)
+    }
+    .Err("proxy discovery default does not name a listed route of its provider")
+}
+
+priv fn service_fixture(defaults: str = "{\"classify\":{\"provider\":\"judge\",\"route\":\"judge-route\"}}") -> str {
+    let chatgpt = r#"{"id":"chatgpt","family":"inference","routes":[{"name":"chatgpt","profile":"chatgpt","local_prefix":"/chatgpt/"}]}"#
+    let judge = r#"{"id":"judge","family":"classification","routes":[{"name":"judge-route","profile":"typesafe","local_prefix":"/judge/"}]}"#
+    let old = r#"{"id":"old","family":"relay","routes":[]}"#
+    "{\"revision\":1,\"providers\":[$chatgpt,$judge,$old],\"defaults\":$defaults}"
+}
+
+test "service routes keep to the requested discovery family" {
+    let found = services(service_fixture(), "classification", "classify").value()?
+    assert found.routes.len() == 1 && found.routes[0].provider == "judge" && found.routes[0].mount == "/judge"
+    assert found.default_provider == "judge" && found.default_route == "judge-route"
+    assert services(service_fixture(), "search", "search").value()?.routes.is_empty()
+    let inference = services(service_fixture("{}"), "inference", "classify").value()?
+    assert inference.routes.len() == 1 && inference.default_provider.is_empty()
+    assert delegated_route(service_fixture(), "judge", "").is_err()
+}
+
+test "service discovery rejects unsafe, duplicate and foreign routes" {
+    let valid = service_fixture()
+    for doc in [
+        "", "[]", "{}", "$valid$valid",
+        valid.replace("/judge/", "/judge/../x/"),
+        valid.replace("/judge/", "/chatgpt/judge/"),
+        valid.replace("\"judge-route\",\"profile\"", "\"chatgpt\",\"profile\""),
+        valid.replace("\"id\":\"judge\"", "\"id\":\"chatgpt\""),
+        valid.replace("\"route\":\"judge-route\"", "\"route\":\"chatgpt\""),
+        valid.replace("\"route\":\"judge-route\"", "\"route\":\"missing\""),
+        valid.replace("\"family\":\"classification\",", ""),
+        valid.replace("\"family\":\"classification\"", "\"family\":\"classification\",\"family\":\"search\""),
+    ] {
+        assert services(doc, "classification", "classify").is_err()
+    }
+}

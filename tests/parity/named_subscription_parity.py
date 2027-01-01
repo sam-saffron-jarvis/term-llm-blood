@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline B8o differential: named_subscription_parity.py ABS_BINARY go|b8n|b8o.
+"""Offline subscription-route differential: named_subscription_parity.py ABS_BINARY go|previous|current.
 
 By default run both PROBE_SCOPE=alias and PROBE_SCOPE=taggedalias, each
 covering Grok Responses, Copilot Chat Completions, and Copilot Responses.
@@ -38,7 +38,7 @@ class AliasedJourney(Journey):
         self.name = name
         self.mounts = {alias: (self.mount if alias == name else f'/scoped/{uuid4().hex}/nested/')
                        for alias, *_ in PROFILES}
-        self.parts = ('B8o scoped read: ', uuid4().hex)
+        self.parts = ('Current scoped read: ', uuid4().hex)
 
     def _setup(self, root):
         super()._setup(root)
@@ -85,7 +85,7 @@ def drive(binary, mode, selection, scope, gap=''):
         assert not blocked, 'unexpected public catalog, direct connection or external fallback'
         assert not any(value in shown for value in (fx.token, fx.witness, fx.unrequested))
         assert fx.note.read_text(encoding='utf-8') == fx.original
-        if mode == 'b8n' or gap:
+        if mode == 'previous' or gap:
             assert run.returncode == 1 and not run.stdout, 'expected SDK-only refusal'
             try:
                 error = json.loads(run.stderr)
@@ -94,7 +94,7 @@ def drive(binary, mode, selection, scope, gap=''):
             assert error == SDK_ERROR, 'unexpected SDK adapter error'
             assert not fx.trace and not fx.bodies and not hits, 'SDK-only refusal attempted work'
             result = 'SDK required before HTTP or file read'
-            if mode == 'b8o' and gap in {'canonical selection only', 'direct exception',
+            if mode == 'current' and gap in {'canonical selection only', 'direct exception',
                                          'direct canonical profile', 'file reference',
                                          'ambiguous YAML tag', 'no selections'}:
                 listing = subprocess.run([fx.cli, 'models', '-p', fx.name, '--json'],
@@ -143,13 +143,13 @@ def live_rebind(binary, selection, scope):
             tty.quit()
         fx.only_cli()
         assert not blocked and not fx.trace, 'live rebind attempted HTTP'
-        print(f'OK b8o {scope}: {target}: cross-provider and same-key rebinds are gated before HTTP')
+        print(f'OK current {scope}: {target}: cross-provider and same-key rebinds are gated before HTTP')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8n', 'b8o'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -161,7 +161,7 @@ def main():
     for selected_scope in (SCOPES if scope is None else (scope,)):
         for selection in PROFILES:
             drive(args.binary, args.mode, selection, selected_scope)
-        if args.mode == 'b8o':
+        if args.mode == 'current':
             # Version-specific SDK boundaries, not evergreen limitations.
             for selection in PROFILES[:2]:
                 gaps = ['fast', 'mapped models', 'exact URL', 'file reference',

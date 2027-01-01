@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "macos/compat.h"
 #include "internal/tools/local_tools.h"
+#include "internal/tools/media.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +20,10 @@
 
 #define IMAGE_LIMIT (5 * 1024 * 1024)
 #define DIMENSION_LIMIT 8000
+
+// The bounded native decoder already verifies the complete PNG for previews.
+uint64_t term_img_pixels(const uint8_t *data, size_t n, uint64_t width,
+                         uint64_t height, uint8_t *out, size_t cap);
 
 static const struct {
     const char *mime, *demuxer;
@@ -64,7 +69,7 @@ static bool wait_for_image(pid_t pid) {
 }
 
 // Only fixed image demuxers and pipe URLs are allowed. The binary input already
-// passed scoped lt_load; FFmpeg never opens the model-supplied path.
+// passed scoped tool_load; FFmpeg never opens the model-supplied path.
 static char *decode_image(int input, int format, char *filter, size_t *len) {
     const size_t limit = filter ? IMAGE_LIMIT : 4096;
     struct rlimit file_limit = {limit, limit};
@@ -126,8 +131,8 @@ done:
     return data;
 }
 
-LT_TOOL(view_image) {
-    const char *path = lt_str(args, "file_path");
+TOOL_HANDLER(view_image) {
+    const char *path = tool_str(args, "file_path");
     if (!path || !*path || strlen(path) != json_string_length(json_object_get(args, "file_path"))) {
         *err = "file_path must be a nonempty path";
         return NULL;
@@ -151,7 +156,7 @@ LT_TOOL(view_image) {
     }
 
     size_t len, probe_len;
-    char *data = lt_load(path, IMAGE_LIMIT, &len, err);
+    char *data = tool_load(path, IMAGE_LIMIT, &len, err);
     if (!data) return NULL;
     char *result = NULL;
     int input = -1;
@@ -160,17 +165,25 @@ LT_TOOL(view_image) {
         *err = "unsupported image format (expected PNG, JPEG, GIF, or WebP)";
         goto done;
     }
-    input = memfd_create("view-input", MFD_CLOEXEC);
-    if (input < 0 || !write_image(input, data, len)) {
-        *err = "could not stage image for decoding";
-        goto done;
+    int w = 0, h = 0;
+    bool valid;
+    if (format == 0 && !r && scale == 1) {
+        uint64_t dimensions = term_img_pixels((const uint8_t *)data, len, 0, 0, NULL, 0);
+        w = (int)(dimensions >> 32);
+        h = (int)(uint32_t)dimensions;
+        valid = w > 0 && h > 0 && w <= DIMENSION_LIMIT && h <= DIMENSION_LIMIT;
+    } else {
+        input = memfd_create("view-input", MFD_CLOEXEC);
+        if (input < 0 || !write_image(input, data, len)) {
+            *err = "could not stage image for decoding";
+            goto done;
+        }
+        char *probe = decode_image(input, format, NULL, &probe_len);
+        const char *dimensions = probe ? strstr(probe, "#dimensions 0: ") : NULL;
+        valid = dimensions && sscanf(dimensions, "#dimensions 0: %dx%d", &w, &h) == 2 &&
+                w > 0 && h > 0 && w <= DIMENSION_LIMIT && h <= DIMENSION_LIMIT;
+        free(probe);
     }
-    char *probe = decode_image(input, format, NULL, &probe_len);
-    const char *dimensions = probe ? strstr(probe, "#dimensions 0: ") : NULL;
-    int w, h;
-    bool valid = dimensions && sscanf(dimensions, "#dimensions 0: %dx%d", &w, &h) == 2 &&
-                 w > 0 && h > 0 && w <= DIMENSION_LIMIT && h <= DIMENSION_LIMIT;
-    free(probe);
     if (!valid) {
         *err = "image could not be decoded or exceeds 8000 pixels on one side (requires /usr/bin/ffmpeg)";
         goto done;
@@ -198,11 +211,17 @@ LT_TOOL(view_image) {
         w = sw;
         h = sh;
     }
-    if (asprintf(&result, "Image loaded\nFormat: %s\nSize: %zu bytes (%dx%d)\nDetail: %s",
-                 formats[format].mime, len, w, h, details[d]) < 0) {
+    char transform[92] = "";
+    if (r) snprintf(transform, sizeof(transform), "; region %s", regions[r]);
+    if (scale != 1) {
+        size_t n = strlen(transform);
+        snprintf(transform + n, sizeof(transform) - n, "%s; scaled %.2gx", r ? "" : "; ", scale);
+    }
+    if (asprintf(&result, "Image loaded: %s\nFormat: %s\nSize: %zu bytes%s\nDetail: %s",
+                 path, formats[format].mime, len, transform, details[d]) < 0) {
         result = NULL;
         *err = "could not allocate image result";
-    } else if (lt_attach(formats[format].mime, (const unsigned char *)data, len, err) != 0) {
+    } else if (tool_attach_detail(formats[format].mime, (const unsigned char *)data, len, details[d], (uint64_t)w * h, err) != 0) {
         free(result);
         result = NULL;
     }

@@ -78,6 +78,10 @@ static int flush_usage(sqlite3 *db) {
 }
 
 int db_flush(sqlite3 *db, const char *agent) {
+    return db_flush_with_start(db, agent, NULL, NULL, false);
+}
+
+int db_flush_with_start(sqlite3 *db, const char *agent, json_t *in, json_t *reply, bool branch) {
     // The broker sets agent only on a single new installed chat. Bind at
     // creation; appends and renames must never change a prior row's owner.
     static const char insert[] =
@@ -93,6 +97,8 @@ int db_flush(sqlite3 *db, const char *agent) {
              sqlite3_step(create) == SQLITE_DONE && (!agent || sqlite3_changes(db) == 1);
     if (sqlite3_finalize(create) != SQLITE_OK || !ok)
         return -1;
+    if (in && !session_start_write(db, in, reply, branch))
+        return -1;
     if (db_exec(db,
                      "CREATE TEMP TABLE db_appended_turns AS SELECT t.*,s.id,s.updated_at FROM blood_turns t "
                      "JOIN blood_sessions s ON s.number=t.session_number LEFT JOIN db_session_snapshot b ON "
@@ -104,8 +110,9 @@ int db_flush(sqlite3 *db, const char *agent) {
     int rc;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT id,(seq-1)*2+EXISTS(SELECT 1 FROM main.messages m WHERE m.session_id=db_appended_turns.id "
-            "AND sequence=0 AND role='system'),user_text,assistant_text,updated_at FROM db_appended_turns "
+            "SELECT id,(seq-1)*2+(SELECT count(*) FROM main.messages m WHERE m.session_id=db_appended_turns.id "
+            "AND m.sequence>=0 AND ((m.sequence=0 AND m.role='system') OR " SESSION_START_ROW("m") ")),"
+            "user_text,assistant_text,updated_at FROM db_appended_turns "
             "ORDER BY session_number,seq",
             -1, &s, NULL))
         return -1;
@@ -132,4 +139,96 @@ int db_flush(sqlite3 *db, const char *agent) {
             "updated_at,transcript_rev=transcript_rev+2*a.n,user_turns=coalesce(user_turns,0)+a.n,llm_"
             "turns=coalesce(llm_turns,0)+a.n FROM blood_sessions s JOIN (SELECT id,count(*) n FROM "
             "db_appended_turns GROUP BY id) a ON a.id=s.id WHERE actual.id=s.id;");
+}
+
+/* A host supplies the exact current ID. Rows and admission come from the same
+ * read transaction; neither an anchor nor the provider can choose another ID. */
+static bool recall_bind_id(sqlite3_stmt *st, const char *id) {
+    return sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC) == SQLITE_OK;
+}
+
+static int recall_fuel(void *ctx) {
+    int *fuel = ctx;
+    return --*fuel <= 0;
+}
+
+#define RECALL_COLUMNS "m.id,m.sequence,m.role,CASE WHEN length(CAST(m.parts AS BLOB)) <= 120000 " \
+    "THEN m.parts END,db_timestamp(m.created_at),COALESCE(m.client_message_id,'') "
+#define RECALL_MESSAGES "FROM main.messages m INDEXED BY idx_messages_session_sequence " \
+    "WHERE m.session_id=?1 AND COALESCE(m.compaction_tail,0)=0 AND " \
+    "((?4=1 AND m.role IN ('assistant','user','tool')) OR (?4=0 AND m.role IN ('assistant','user'))) "
+
+json_t *session_recall(sqlite3 *db, json_t *in, bool probe) {
+    const char *id = json_string_value(json_object_get(in, "id"));
+    if (!id || !*id || strlen(id) > 255 || strlen(id) != json_string_length(json_object_get(in, "id")))
+        return NULL;
+    if (db_register_timestamp(db)) return NULL;
+    sqlite3_stmt *st = NULL;
+    json_t *rows = NULL, *result = NULL;
+    int fuel = 4000;
+    sqlite3_progress_handler(db, 1000, recall_fuel, &fuel);
+    if (sqlite3_prepare_v2(db,
+            "SELECT s.compaction_seq FROM main.sessions s WHERE s.id=?1 AND s.origin<>'telegram' "
+            "AND s.compaction_seq>=0 AND (s.compaction_seq>0 OR s.compaction_count>0) "
+            "AND EXISTS (SELECT 1 FROM main.messages WHERE session_id=s.id AND sequence>=s.compaction_seq)",
+            -1, &st, NULL) != SQLITE_OK || !recall_bind_id(st, id) || sqlite3_step(st) != SQLITE_ROW)
+        goto done;
+    sqlite3_int64 boundary = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st); st = NULL;
+    if (probe) {
+        result = json_pack("{s:I}", "boundary", (json_int_t)boundary);
+        goto done;
+    }
+    const char *edge = json_string_value(json_object_get(in,"edge"));
+    if (!edge) goto done;
+    const char *statement = NULL;
+    if (!strcmp(edge,"start")) statement = "SELECT " RECALL_COLUMNS RECALL_MESSAGES " ORDER BY m.sequence LIMIT 257";
+    if (!strcmp(edge,"latest")) statement = "SELECT " RECALL_COLUMNS RECALL_MESSAGES " ORDER BY m.sequence DESC LIMIT 257";
+    if (!strcmp(edge,"boundary")) statement = "SELECT " RECALL_COLUMNS RECALL_MESSAGES "AND m.sequence < ?2 ORDER BY m.sequence DESC LIMIT 257";
+    if (!strcmp(edge,"before")) statement = "SELECT " RECALL_COLUMNS RECALL_MESSAGES "AND m.sequence <= ?2 ORDER BY m.sequence DESC LIMIT 257";
+    if (!strcmp(edge,"after")) statement = "SELECT " RECALL_COLUMNS RECALL_MESSAGES "AND m.sequence >= ?2 ORDER BY m.sequence LIMIT 257";
+    if (!strcmp(edge,"anchor")) statement = "SELECT " RECALL_COLUMNS RECALL_MESSAGES "AND m.sequence BETWEEN "
+        "max(0,(SELECT sequence FROM main.messages WHERE id=?3 AND session_id=?1)-127) AND "
+        "min(9223372036854775552,(SELECT sequence FROM main.messages WHERE id=?3 AND session_id=?1))+127 "
+        "ORDER BY m.sequence LIMIT 257";
+    if (!statement || sqlite3_prepare_v2(db,statement,-1,&st,NULL)!=SQLITE_OK || !recall_bind_id(st,id)) goto done;
+    sqlite3_int64 position = !strcmp(edge,"boundary") ? boundary : json_integer_value(json_object_get(in,"position"));
+    if (sqlite3_bind_int64(st,2,position)!=SQLITE_OK ||
+        sqlite3_bind_int64(st,3,json_integer_value(json_object_get(in,"anchor")))!=SQLITE_OK ||
+        sqlite3_bind_int(st,4,json_is_true(json_object_get(in,"tools")))!=SQLITE_OK) goto done;
+    rows = json_array();
+    if (!rows) goto done;
+    bool partial = false;
+    unsigned bytes = 0;
+    int rc;
+    while ((rc=sqlite3_step(st))==SQLITE_ROW) {
+        int n = sqlite3_column_bytes(st,3);
+        if (!n || bytes+(unsigned)n > 2u*1024u*1024u || json_array_size(rows)>=256) {
+            partial = true;
+            break;
+        }
+        bytes += (unsigned)n;
+        json_t *row = json_pack("{s:I,s:I,s:s,s:s#,s:s,s:s}",
+            "id",(json_int_t)sqlite3_column_int64(st,0),"sequence",(json_int_t)sqlite3_column_int64(st,1),
+            "role",sqlite3_column_text(st,2),"parts",sqlite3_column_text(st,3),(size_t)n,
+            "time",sqlite3_column_text(st,4),"client",sqlite3_column_text(st,5));
+        if (!row || json_array_append_new(rows,row)) goto done;
+    }
+    if (rc==SQLITE_DONE || partial || rc==SQLITE_INTERRUPT) {
+        static const char hex[] = "0123456789abcdef";
+        unsigned char entropy[16];
+        char seed[33] = {0};
+        sqlite3_randomness(sizeof(entropy), entropy);
+        for (size_t i=0; i<sizeof(entropy); ++i) {
+            seed[i*2] = hex[entropy[i] >> 4];
+            seed[i*2+1] = hex[entropy[i] & 15];
+        }
+        result = json_pack("{s:I,s:O,s:b,s:s}","boundary",(json_int_t)boundary,"rows",rows,
+                           "partial",partial || rc==SQLITE_INTERRUPT,"seed",seed);
+    }
+done:
+    sqlite3_finalize(st);
+    sqlite3_progress_handler(db,0,NULL,NULL);
+    json_decref(rows);
+    return result;
 }

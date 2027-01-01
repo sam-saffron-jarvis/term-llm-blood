@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from chatgpt_driver import GPT
+from developer_context_fixture import START, offers_plan
 
 
 PROMPT = "Summarize the synthetic latency report."
@@ -55,14 +56,22 @@ def test_allowed():
         assert body["reasoning"]["effort"] == "medium", body
         # Native Responses adapter sends the system text as a developer input.
         developer = [item["content"] for item in body["input"] if item.get("role") == "developer"]
-        assert len(developer) == 1 and not body["instructions"]
-        instructions = developer[0]
+        assert "instructions" not in body
+        instructions, anchor, *plan = developer
+        assert START.fullmatch(anchor), anchor
+        assert len(plan) == int(offers_plan(body)), developer
+        if plan:
+            assert plan[0].startswith("<update_plan_guidance>\nUse update_plan "), plan
+            assert plan[0].endswith("\n</update_plan_guidance>"), plan
         assert ROLE in instructions and MISSION in instructions, instructions
         assert "{{git_repo}}" not in instructions, instructions
         assert FALLBACK not in instructions and PROMPT not in instructions, instructions
         user = [item["content"] for item in body["input"] if item.get("role") == "user"]
         assert user == [PROMPT], user
-        assert body.get("tools", []) == [], "ask must not implicitly grant built-in tools"
+        # Pinned Go responses/responses_history.go includes native web_search
+        # descriptors, which have a type but no function name.
+        names = {entry["name"] for entry in body.get("tools", []) if entry["type"] == "function"}
+        assert {"read_file", "shell", "spawn_agent"} <= names and "queue_agent" not in names, names
 
 
 def test_denied():

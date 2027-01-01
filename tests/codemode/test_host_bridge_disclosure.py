@@ -5,7 +5,7 @@ import secrets
 import sys
 
 from background_fixture import approve_route
-from host_bridge_fixture import B4BFixture, PROFILE, calls, enable_code, receipt, require_binary, send, spawn
+from host_bridge_fixture import HostBridgeFixture, PROFILE, calls, enable_code, receipt, require_binary, send, spawn
 from test_installed_tools_sessions import DECOYS, OWN, seed
 from test_installed_tools_skills import skill, write
 
@@ -48,7 +48,7 @@ def check(binary):
         assert json.loads(result['output']) == {'id': OWN, 'prior': OWN, 'note': nonce}
         return 'Disclosures confirmed.'
 
-    with B4BFixture(binary, peer, enabled=('session_search', 'session_read', 'write_file')) as fx:
+    with HostBridgeFixture(binary, peer, enabled=('session_search', 'session_read', 'write_file')) as fx:
         seed(fx)
         fx.config.write_text(fx.config.read_text().replace('skills:\n  enabled: false', 'skills:\n  enabled: true'))
         with (fx.bundle / 'agent.yaml').open('a') as config:

@@ -31,11 +31,11 @@ def check(binary):
         f.turns = [parallel, answer(final)]
 
         r = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", f"opencode-go:{model}-max", "Read line 1 of left.txt and right.txt.",
         )
         assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
-        assert r.stdout == final + "\n", r.stdout
+        assert r.stdout == final + "\n\n", r.stdout
 
         assert len(f.posts) == 2, f.requests
         first, followup = f.posts

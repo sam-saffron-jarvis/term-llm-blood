@@ -1,0 +1,88 @@
+namespace tui.chat
+
+priv fn handover_commit(mut s: app.chat.State, ctx: CommandContext) -> Result<str,str>
+needs { config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, session.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !s.attached.is_empty() { return .Err("Clear or send the draft attachment before switching agents.") }
+    let pending = s.handover
+    let target = handover_profile(ctx.cfg,pending.target)?
+    if target.handover_script_declared { return .Err("The target now requires an agent script; no session was switched.") }
+    let (provider, model) = handover_route(s,ctx.cfg,target,pending.provider)?
+    if provider != s.provider {
+        return .Err("The new provider needs a separate chat launch; no session was switched.")
+    }
+    let prompt_ctx = agents.TemplateContext { platform: "chat", provider: provider.clone(), model: model.clone() }
+    let system = app.serve.sessioninputs.resolve_profile_prompt(.None,.Some(target.clone()),ctx.cfg.chat_instructions,prompt_ctx)?
+    let instructions = pending.instructions.text.trim()
+    let document = if instructions.is_empty() { pending.document.clone() }
+        else { "## Additional Instructions\n\n$instructions\n\n${pending.document}" }
+    let source = handover_source(s)
+    let briefing = "[Agent Handover: @$source -> @${target.name}]\n\n$document"
+    let ack = "I've reviewed the handover briefing from @$source. I'll continue from where they left off."
+    if briefing.len() > session.STORE_VISIBLE_LIMIT { return .Err("Briefing and instructions exceed the saved-session limit.") }
+    let start = if target.time_grounding {
+        if s.developer_context.start.is_empty() { agents.profile.conversation_start() } else { s.developer_context.start.clone() }
+    } else { "" }
+    let path = session.session_path(s.session_db)?
+    let saved = session.save(path,"","chat",provider,model,briefing,ack,[],false,0,0,false,target.key,start)?
+    // Only now may the new session receive requests. Source capabilities are
+    // never inherited by a target profile selected from an interactive menu.
+    app.chat.park_queue(mut s)
+    codemode.chat_lifecycle_stop(mut s,true)
+    agents.profile.off(mut s)
+    if s.background_enabled { tools.agentrun.background_reset() }
+    mcp.close()
+    let _ = mcp.Native.local_close()
+    let version: Vec<app.chat.Msg> = [
+        app.chat.Msg { role: "user", text: session.safe_text(briefing,session.STORE_VISIBLE_LIMIT) },
+        app.chat.Msg { role: "assistant", text: ack },
+    ]
+    let draft = s.edit.clone()
+    app.chat.restore_saved(mut s,saved.id,move version,move draft,start)
+    s.system = system.clone()
+    s.session_system = move system
+    s.model = move model
+    s.launch_model = s.model.clone()
+    s.context_limit = tui.chat.footer.config_limit(ctx.cfg.provider_json,provider,s.model) catch { _ => 0 }
+    s.session_agent = target.key.clone()
+    s.agent_label = target.key.clone()
+    s.builtin_key = if target.source == "builtin" { target.key.clone() } else { "" }
+    s.builtin_models = target.allowed_models.clone()
+    s.time_grounding = target.time_grounding
+    s.native_search = false
+    s.native_children = false
+    s.spawn_cap = 0
+    s.swarm_cap = 0
+    s.local_names = ""
+    s.local_defs = ""
+    s.tool_order = ""
+    s.mcp = ""
+    s.mcp_info = ""
+    s.footer_mcp = ""
+    s.shell = tools.ShellAllow {}
+    s.guard = guardian.State {}
+    s.code_enabled = false
+    s.profile_code_allowed = false
+    s.installed_agent_profile = .None
+    s.skill_run = agents.profile.SkillRun {}
+    s.handover = app.chat.Handover {}
+    s.goal_local = session.Goal {}
+    let followup = target.default_prompt.trim()
+    .Ok(if followup.is_empty() { "Execute the pending tasks from the handover." } else { followup.clone() })
+}
+
+priv fn handover_route(s: app.chat.State, cfg: cmd.CliConfig, target: agents.profile.AgentProfile, selector: str) -> Result<(str,str),str> {
+    let route = selector.clone()
+    if route.is_empty() {
+        let defaults = agents.defaults(cfg,target,"chat")?
+        let provider = if target.provider.is_empty() && !target.model.contains(":") && target.model != "fast" { s.provider.clone() }
+            else { llm.factory.provider_name(defaults,"") }
+        let model = if target.model.is_empty() { s.model.clone() } else { config.resolve_model(defaults,"","")? }
+        route = "$provider:$model"
+    }
+    let (provider, model) = app.chat.model_admit(s,cfg,route)?
+    // Target profile ceilings apply without relaxing the launch's route limits.
+    let policy = target.clone()
+    policy.source = "builtin"
+    let _ = agents.builtin.model_check(policy,provider,model)?
+    .Ok((move provider,move model))
+}

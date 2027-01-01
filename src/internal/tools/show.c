@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -14,6 +15,23 @@ uint64_t term_img_pixels(const uint8_t *data, size_t n, uint64_t width,
 
 static uint32_t show_be32(const unsigned char *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static bool show_passive_text(const unsigned char *s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char b = s[i];
+        if ((b < 0x20 && b != '\t' && b != '\r' && b != '\n' && b != '\f') || b == 0x7f ||
+            (b == 0xc2 && i + 1 < n && s[i + 1] >= 0x80 && s[i + 1] <= 0x9f)) return false;
+    }
+    return true;
+}
+
+// A recognized media signature must not fall back to a raw text preview.
+static bool show_binary_signature(const char *p, size_t n) {
+    return (n >= 2 && !memcmp(p, "BM", 2)) || (n >= 3 && !memcmp(p, "ID3", 3)) ||
+           (n >= 4 && (!memcmp(p, "RIFF", 4) || !memcmp(p, "OggS", 4) || !memcmp(p, "fLaC", 4))) ||
+           (n >= 6 && (!memcmp(p, "GIF87a", 6) || !memcmp(p, "GIF89a", 6))) ||
+           (n >= 8 && !memcmp(p + 4, "ftyp", 4));
 }
 
 // Input was already validated as UTF-8. Never pass terminal controls (including
@@ -75,22 +93,25 @@ static void show_pixels(const uint8_t *pixels, unsigned width, unsigned height, 
     }
 }
 
-LT_TOOL(show_media) {
+TOOL_HANDLER(show_media) {
     json_t *path_arg = json_object_get(args, "path"), *caption_arg = json_object_get(args, "caption");
     const char *path = json_string_value(path_arg), *caption = json_string_value(caption_arg);
     size_t caption_len = json_string_length(caption_arg);
-    if (!path || !*path || strlen(path) != json_string_length(path_arg)) {
-        *err = "show_media requires a non-empty file path";
+    if (!path || strlen(path) != json_string_length(path_arg) || !path[strspn(path, " \t\r\n\v\f")]) {
+        *err = "Error [INVALID_PARAMS]: path is required";
         return NULL;
     }
     if (caption_arg && (!caption || caption_len > 1024 || strlen(caption) != caption_len)) {
         *err = "show_media caption must be a string of at most 1024 bytes";
         return NULL;
     }
-    char *resolved = lt_path(path, false, false, err);
+    char *resolved = tool_path(path, false, false, err);
     if (!resolved) return NULL;
     size_t n = 0;
-    char *data = lt_load(resolved, SHOW_IMAGE_BYTES, &n, err);
+    char *data = tool_load(resolved, SHOW_IMAGE_BYTES, &n, err);
+    const char *ext = strrchr(resolved, '.');
+    bool html = ext && (!strcasecmp(ext, ".html") || !strcasecmp(ext, ".htm"));
+    bool document = html || (ext && (!strcasecmp(ext, ".md") || !strcasecmp(ext, ".markdown")));
     free(resolved);
     if (!data) return NULL;
 
@@ -101,7 +122,7 @@ LT_TOOL(show_media) {
         if (ws.ws_col > 1 && ws.ws_col <= cols) cols = ws.ws_col - 1;
         if (ws.ws_row > 2 && ws.ws_row - 2u < rows) rows = ws.ws_row - 2u;
     }
-    bool png = n >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8);
+    bool png = !document && n >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8);
     uint8_t pixels[SHOW_COLS * SHOW_ROWS * 2 * 3];
     unsigned width = 0, height = 0;
     if (png) {
@@ -130,16 +151,14 @@ LT_TOOL(show_media) {
             goto fail;
         }
     } else {
-        if (n > SHOW_TEXT_BYTES || memchr(data, 0, n)) {
-            *err = "show_media supports bounded PNG and UTF-8 text previews only";
-            goto fail;
-        }
-        json_t *utf8 = json_stringn(data, n);
-        if (!utf8) {
-            *err = "show_media supports bounded PNG and UTF-8 text previews only";
-            goto fail;
-        }
+        json_t *utf8 = n <= SHOW_TEXT_BYTES ? json_stringn(data, n) : NULL;
+        bool valid = utf8 && (!html || n) && (document || !show_binary_signature(data, n)) &&
+                     show_passive_text((const unsigned char *)data, n);
         json_decref(utf8);
+        if (!valid) {
+            *err = "Error [UNSUPPORTED_FORMAT]: unsupported media format (supported: PNG, JPEG, GIF, WebP, BMP, MP4, WebM, MP3, WAV, Ogg Opus/Vorbis, FLAC, M4A, audio-only WebM, UTF-8 text)";
+            goto fail;
+        }
     }
 
     if (tty) {

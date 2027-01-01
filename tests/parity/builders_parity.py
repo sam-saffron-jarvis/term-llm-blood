@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Loopback, executable-level build comparison: builders_parity.py ABS_BINARY [b2|go|b1].
+"""Loopback, executable-level build comparison: builders_parity.py ABS_BINARY [current|go|previous].
 
 The parent question, developer assignment, read, exact edit, and test command
 are shared. Go uses its legacy cwd launch on a disposable copy, with workspace
 session consent and a separate exact one-time shell approval. It edits that
-copy directly and does not furnish a verified patch or OS-isolated test. B2
+copy directly and does not furnish a verified patch or OS-isolated test. The current build
 requires a per-launch build grant, edits a private copy, and returns native test
-and patch evidence without touching the disposable source. Accepted B1 must
-reject the B2 call without starting the worker. No external provider is used.
+and patch evidence without touching the disposable source. The previous build must
+reject the current build's call without starting the worker. No external provider is used.
 """
 
 import argparse
@@ -19,7 +19,7 @@ import tempfile
 from readers_parity import COLS, ROWS, configure, launch, text, tool, visible, wait_for
 from swarm_fixture import MODEL
 from chat_session_fixture import Screen
-from teams_fixture import S52Fixture, result, tool_names
+from teams_fixture import TeamsFixture, result, tool_names
 from profile_tools_fixture import STARTUP_PROMPT, SYSTEM, put
 
 
@@ -33,11 +33,11 @@ SPAWN = {'agent_name': 'developer', 'cwd': CWD, 'prompt': TASK, 'wait': 10}
 BUILD = dict(SPAWN, build=True, test_command=COMMAND)
 READ = {'path': FILE}
 TEST = {'command': COMMAND}
-SPAWN_ID, READ_ID, EDIT_ID, TEST_ID = ('b2_parity_' + step for step in ('spawn', 'read', 'edit', 'test'))
+SPAWN_ID, READ_ID, EDIT_ID, TEST_ID = ('parity_' + step for step in ('spawn', 'read', 'edit', 'test'))
 READERS = {'read_file', 'glob', 'grep'}
 BUILDERS = READERS | {'edit_file', 'write_file', 'shell'}
 DONE = 'Developer edit and test verified: '
-REJECTED = 'B1 rejected the build request.'
+REJECTED = 'The previous build rejected the request.'
 
 
 def has_result(body, call_id):
@@ -94,16 +94,16 @@ class Scenario:
         offered = ({entry['name'] for entry in body.get('tools', []) if entry['type'] == 'function'}
                    if go else tool_names(body))
         if TASK in prompt:
-            assert self.mode != 'b1', 'B1 started a build worker'
+            assert self.mode != 'previous', 'the previous build started a build worker'
             assert {'read_file', 'edit_file', 'shell'} <= offered, ('missing worker tools', offered)
             assert 'You are a developer agent focused on implementing code changes' in wire
             if not go:
-                assert offered == BUILDERS, ('unexpected B2 worker ceiling', offered)
+                assert offered == BUILDERS, ('unexpected current worker ceiling', offered)
             return self.child(body, wire)
         assert prompt == QUESTION and SYSTEM in wire and 'spawn_agent' in offered
         schema, = (entry['parameters'] for entry in body['tools'] if entry.get('name') == 'spawn_agent')
         properties = schema['properties']
-        assert 'cwd' in properties and ({'build', 'test_command'} <= properties.keys()) == (self.mode == 'b2')
+        assert 'cwd' in properties and ({'build', 'test_command'} <= properties.keys()) == (self.mode == 'current')
         args = SPAWN if go else BUILD
         if not has_result(body, SPAWN_ID):
             assert self.broken not in wire and self.proof not in wire
@@ -112,9 +112,9 @@ class Scenario:
 
         response = output(body, SPAWN_ID, 'spawn_agent', args)
         self.stages.append('receipt')
-        if self.mode == 'b1':
+        if self.mode == 'previous':
             assert self.broken not in wire and self.proof not in wire
-            assert response == 'Tool error: Unknown tool argument', ('wrong B1 rejection', response)
+            assert response == 'Tool error: Unknown tool argument', ('wrong previous rejection', response)
             self.check_source()
             return REJECTED
         receipt = json.loads(response)
@@ -173,7 +173,7 @@ def approve_build(tty, fixture, scenario, offset):
     assert str(scenario.workspace) in scope and COMMAND in scope, modal
     assert 'one private copy per worker' in scope and 'nothing is applied' in scope, modal
     assert all(name in scope for name in BUILDERS), modal
-    assert fixture.posts == 1, 'worker inference before B2 launch consent'
+    assert fixture.posts == 1, 'worker inference before current launch consent'
     scenario.check_source()
     tty.send('y')
 
@@ -191,9 +191,9 @@ def journey(binary, mode):
     scenario = Scenario(mode)
     prefs = {'developer': dict(provider='chatgpt', model=MODEL)}
     extra = 'sessions: {enabled: false}\nlifecycle: {enabled: false}\nauto_compact: false\n'
-    with S52Fixture(binary, scenario.reply, config_extra=extra, preferences=prefs) as fixture:
+    with TeamsFixture(binary, scenario.reply, config_extra=extra, preferences=prefs) as fixture:
         configure(fixture)
-        # S52's fixture is broader than this test needs: require the real Go
+        # The teams fixture is broader than this test needs: require the real Go
         # command prompt, with no wildcard or persisted shell approvals.
         manifest = fixture.bundle / 'agent.yaml'
         put(manifest, manifest.read_text(encoding='utf-8').replace(
@@ -219,13 +219,13 @@ def journey(binary, mode):
             tty.send(QUESTION + '\r')
             if go:
                 approve_go_shell(tty, fixture, scenario, offset)
-            elif mode == 'b2':
+            elif mode == 'current':
                 approve_build(tty, fixture, scenario, offset)
-            final = REJECTED if mode == 'b1' else DONE + scenario.proof
+            final = REJECTED if mode == 'previous' else DONE + scenario.proof
             rendered = wait_for(tty, final, offset=offset, timeout=20)
-            if mode == 'b1':
-                assert 'Allow spawn_agent?' not in rendered, 'B1 reached build consent'
-            expected = ['parent', 'receipt'] if mode == 'b1' else [
+            if mode == 'previous':
+                assert 'Allow spawn_agent?' not in rendered, 'the previous build reached build consent'
+            expected = ['parent', 'receipt'] if mode == 'previous' else [
                 'parent', 'child', 'read-result', 'edit-result', 'test-result', 'receipt']
             assert scenario.stages == expected and fixture.posts == len(expected), scenario.stages
             scenario.check_source(edited=go)
@@ -238,8 +238,8 @@ def journey(binary, mode):
             tty.close()
     outcome = {
         'go': 'edited disposable source; exact command approved once and passed',
-        'b2': 'private edit and approved test passed; verified patch returned, source unchanged',
-        'b1': 'unknown build arguments rejected before consent or worker inference',
+        'current': 'private edit and approved test passed; verified patch returned, source unchanged',
+        'previous': 'unknown build arguments rejected before consent or worker inference',
     }[mode]
     print(f'OK {mode}: {outcome} ({len(expected)} Responses POSTs)')
 
@@ -247,7 +247,7 @@ def journey(binary, mode):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('b2', 'go', 'b1'), nargs='?', default='b2')
+    cli.add_argument('mode', choices=('current', 'go', 'previous'), nargs='?', default='current')
     args = cli.parse_args()
     if not __debug__:
         cli.error('run with assertions enabled')

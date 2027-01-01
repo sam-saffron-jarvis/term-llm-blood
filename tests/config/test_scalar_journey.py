@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A51: change exec suggestions through the public CLI, then reopen the config."""
+"""Change exec suggestions through the public CLI, then reopen the config."""
 
 import json
 from pathlib import Path
@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 
-PROVIDER = "a51-custom"
+PROVIDER = "custom"
 MODEL = "fixture-chat-model"
 KEY = "exec.suggestions"
 FIXTURE = f"""\
@@ -29,7 +29,7 @@ sessions:
 
 
 def journey(exe):
-    with tempfile.TemporaryDirectory(prefix="a51-config-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="config-") as tmp:
         root = Path(tmp).resolve()
         env = {
             "PATH": "/usr/bin:/bin",

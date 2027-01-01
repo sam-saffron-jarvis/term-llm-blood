@@ -59,7 +59,7 @@ static bool write_media(int fd,const char *buf,size_t len){
     return fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)==0;
 }
 
-// Unlike lt_exec's text capture, the private output descriptor preserves JPEG
+// Unlike tool_exec's text capture, the private output descriptor preserves JPEG
 // bytes unchanged. No caller-provided path or inherited app fd reaches FFmpeg.
 static unsigned char *decoder(int in,char *const argv[],unsigned int seconds,size_t limit,size_t *len,const char **err){
     *err="media decoder failed or exceeded its resource limits";
@@ -183,53 +183,80 @@ static size_t jpeg_length(const unsigned char *p,size_t n,long w,long h){
     return 0;
 }
 
-LT_TOOL(inspect_media){
+TOOL_HANDLER(inspect_media){
     static const char codec_chars[]="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
-    const char *path=lt_str(args,"path"), *mode=lt_str(args,"mode");
+    const char *path=tool_str(args,"path"), *mode=tool_str(args,"mode");
     json_t *audio_arg=json_object_get(args,"include_audio");
-    *err="invalid inspect_media arguments";
-    if(!json_is_object(args) || !path || !*path || strlen(path)!=json_string_length(json_object_get(args,"path")) ||
-       strstr(path,"://") || !strncmp(path,"//",2) || !strncmp(path,"\\\\",2) ||
-       (json_object_get(args,"mode") && (!mode || strlen(mode)!=json_string_length(json_object_get(args,"mode")))) ||
-       (mode && strcmp(mode,"metadata") && strcmp(mode,"read")) ||
-       (audio_arg && !json_is_boolean(audio_arg))) return NULL;
-    const char *colon=strchr(path,':'), *slash=strchr(path,'/');
+    *err="Error [INVALID_PARAMS]: path must name a local file, not a URL or network share";
+    if(!path || strlen(path)!=json_string_length(json_object_get(args,"path"))) return NULL;
+    const char *local=path+strspn(path," \t\n\r\v\f");
+    if(!*local || strstr(local,"://") || !strncmp(local,"//",2) || (local[0]=='\\' && local[1]=='\\')) return NULL;
+    const char *colon=strchr(local,':'), *slash=strchr(local,'/');
     if(colon && (!slash || colon<slash)) return NULL;
-    bool read_mode=mode && !strcmp(mode,"read");
-    const char *keys[]={"start_ms","end_ms","fps","max_width","max_height"};
-    for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
-        json_t *v=json_object_get(args,keys[i]);
-        if(v && (!read_mode || !json_is_integer(v))) return NULL;
-    }
-    if(json_is_true(audio_arg)){
-        *err="inspect_media audio samples are not supported by this CLI; use metadata or JPEG sampling";
+    if((json_object_get(args,"mode") && (!mode || strlen(mode)!=json_string_length(json_object_get(args,"mode")))) ||
+       (mode && strcmp(mode,"metadata") && strcmp(mode,"read"))){
+        *err="Error [INVALID_PARAMS]: mode must be metadata or read";
         return NULL;
     }
-    long start=lt_int(args,"start_ms",-1),end=lt_int(args,"end_ms",-1),fps=lt_int(args,"fps",1);
-    long width=lt_int(args,"max_width",480),height=lt_int(args,"max_height",480),frames=0;
+    bool read_mode=mode && !strcmp(mode,"read");
+    bool include_audio=json_is_true(audio_arg);
+    const char *keys[]={"start_ms","end_ms","fps","max_width","max_height"};
+    *err="Error [INVALID_PARAMS]: invalid inspect_media arguments";
+    if(audio_arg && !json_is_boolean(audio_arg)) return NULL;
+    for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++){
+        json_t *value=json_object_get(args,keys[i]);
+        if(value && !json_is_integer(value)) return NULL;
+    }
+    if(!read_mode){
+        *err="Error [INVALID_PARAMS]: sampling arguments require mode=read";
+        if(include_audio) return NULL;
+        for(size_t i=0;i<sizeof(keys)/sizeof(*keys);i++) if(json_object_get(args,keys[i])) return NULL;
+    }
+    long start=tool_int(args,"start_ms",-1),end=tool_int(args,"end_ms",-1),fps=tool_int(args,"fps",1);
+    long width=tool_int(args,"max_width",480),height=tool_int(args,"max_height",480),frames=0;
     if(read_mode){
-        if(start<0 || end<=start || end>MAX_TIME_MS || end-start>12000 || fps<1 || fps>12 ||
-           width<1 || width>640 || height<1 || height>640) return NULL;
-        frames=((end-start)*fps+999)/1000;
-        if(frames>12){ *err="inspect_media allows at most 12 frames per read"; return NULL; }
+        if(!json_object_get(args,"start_ms") || !json_object_get(args,"end_ms")){
+            *err="Error [INVALID_PARAMS]: mode=read requires start_ms and end_ms";
+            return NULL;
+        }
+        if(fps==0 && !include_audio){
+            *err="Error [INVALID_PARAMS]: invalid sample range: request frames, audio, or both";
+            return NULL;
+        }
+        if(start<0 || end<=start || end>MAX_TIME_MS || end-start>12000){
+            *err="Error [INVALID_PARAMS]: invalid sample range: require 0 <= start_ms < end_ms <= 86400000, with an interval up to 12000 ms";
+            return NULL;
+        }
+        if(fps<0 || fps>12 || (frames=((end-start)*fps+999)/1000)>12){
+            *err="Error [INVALID_PARAMS]: invalid sample range: fps must be 0–12 and the interval must request at most 12 frames";
+            return NULL;
+        }
+        if(width<1 || width>640 || height<1 || height>640){
+            *err="Error [INVALID_PARAMS]: invalid sample range: max_width and max_height must be 1–640";
+            return NULL;
+        }
+        if(include_audio){
+            *err="inspect_media audio samples are not supported by this CLI; use metadata or JPEG sampling";
+            return NULL;
+        }
     }
 
-    char *approved=lt_path(path,false,false,err);
+    char *approved=tool_path(path,false,false,err);
     if(!approved) return NULL;
     size_t size;
-    char *bytes=lt_load(approved,SOURCE_LIMIT,&size,err);
-    free(approved);
-    if(!bytes) return NULL;
+    char *bytes=tool_load(approved,SOURCE_LIMIT,&size,err);
+    if(!bytes){ free(approved); return NULL; }
     const char *format=media_format((unsigned char *)bytes,size);
     if(!format){
         free(bytes);
-        *err="unsupported media format; use self-contained MP4, WebM, MP3, WAV, Ogg, FLAC or M4A";
+        free(approved);
+        *err="Error [UNSUPPORTED_FORMAT]: unsupported media (use self-contained MP4, WebM, MP3, WAV, Ogg, FLAC or M4A)";
         return NULL;
     }
     int input=private_fd("inspect-source");
     bool ready=input>=0 && write_media(input,bytes,size);
     free(bytes);
-    char *result=NULL;
+    char *result=NULL, *name=NULL;
     json_t *probe=NULL;
     unsigned char *jpeg=NULL;
     if(!ready){ *err="could not create private media input"; goto done; }
@@ -250,25 +277,25 @@ LT_TOOL(inspect_media){
     json_array_foreach(streams,i,stream){
         const char *kind=safe_token(stream,"codec_type",codec_chars);
         if(!kind) continue;
-        if(!video && !strcmp(kind,"video") && !lt_int(json_object_get(stream,"disposition"),"attached_pic",0)) video=stream;
+        if(!video && !strcmp(kind,"video") && !tool_int(json_object_get(stream,"disposition"),"attached_pic",0)) video=stream;
         if(!audio && !strcmp(kind,"audio")) audio=stream;
     }
     if(!video && !audio){ *err="media contains no video or audio stream"; goto done; }
 
-    long duration=duration_ms(probe),w=lt_int(video,"width",0),h=lt_int(video,"height",0);
+    long duration=duration_ms(probe),w=tool_int(video,"width",0),h=tool_int(video,"height",0);
     const char *vcodec=safe_token(video,"codec_name",codec_chars), *acodec=safe_token(audio,"codec_name",codec_chars);
     const char *rate=safe_token(audio,"sample_rate","0123456789");
-    char duration_text[48]="unknown", video_text[128]="none", audio_text[128]="none", sampling[192]="";
+    char duration_text[48]="unknown or outside supported range", video_text[128]="none", audio_text[128]="none", sampling[192]="";
     if(duration) snprintf(duration_text,sizeof(duration_text),"%ld ms",duration);
-    if(video) snprintf(video_text,sizeof(video_text),"%s, %ldx%ld coded pixels",vcodec?vcodec:"unknown codec",w,h);
+    if(video) snprintf(video_text,sizeof(video_text),"%s, %ld×%ld coded pixels",vcodec?vcodec:"unknown codec",w,h);
     if(audio) snprintf(audio_text,sizeof(audio_text),"%s, %s Hz, %ld channel(s)",acodec?acodec:"unknown codec",
-                       rate?rate:"unknown",lt_int(audio,"channels",0));
+                       rate?rate:"unknown",tool_int(audio,"channels",0));
     size_t offsets[13]={0};
     int samples=0;
     if(read_mode){
-        if(duration && end>duration){ *err="end_ms exceeds the source duration"; goto done; }
+        if(duration && end>duration){ *err="Error [INVALID_PARAMS]: invalid sample range: end_ms exceeds the source duration"; goto done; }
         if(video){
-            long index=lt_int(video,"index",-1);
+            long index=tool_int(video,"index",-1);
             if(index<0 || index>=12 || w<1 || h<1 || w>8192 || h>8192 || w*h>16777216){
                 *err="unsupported video stream dimensions or index"; goto done;
             }
@@ -300,17 +327,27 @@ LT_TOOL(inspect_media){
         snprintf(sampling,sizeof(sampling),"\nRequested interval: [%ld, %ld) ms. %d JPEG frame(s) sampled at %ld fps in order.%s",
                  start,end,samples,fps,video ? (samples ? "" : " No video frame decoded in the requested interval.") : " No video stream.");
     }
-    if(asprintf(&result,"Sampled inspection of local media (%s, %zu bytes).\nDuration: %s\nVideo: %s\nAudio: %s%s",
-                format,size,duration_text,video_text,audio_text,sampling)<0){
+    const char *mime = !strcmp(format,"mov") ? (video ? "video/mp4" : "audio/mp4") :
+                       !strcmp(format,"matroska") ? (video ? "video/webm" : "audio/webm") :
+                       !strcmp(format,"wav") ? "audio/wav" : !strcmp(format,"ogg") ? "audio/ogg" :
+                       !strcmp(format,"flac") ? "audio/flac" : "audio/mpeg";
+    const char *base = strrchr(approved,'/');
+    json_t *basename = json_string(base ? base+1 : approved);
+    name = json_dumps(basename,JSON_ENCODE_ANY | JSON_COMPACT);
+    json_decref(basename);
+    if(!name || asprintf(&result,"Sampled inspection of %s (%s, %zu bytes).\nDuration: %s\nVideo: %s\nAudio: %s%s",
+                name,mime,size,duration_text,video_text,audio_text,sampling)<0){
         result=NULL; *err="could not format media inspection result"; goto done;
     }
     for(int frame=0;frame<samples;frame++){
-        if(lt_attach("image/jpeg",jpeg+offsets[frame],offsets[frame+1]-offsets[frame],err)){
+        if(tool_attach("image/jpeg",jpeg+offsets[frame],offsets[frame+1]-offsets[frame],err)){
             free(result); result=NULL; goto done;
         }
     }
     *err=NULL;
 done:
+    free(approved);
+    free(name);
     free(jpeg);
     json_decref(probe);
     if(input>=0) close(input);

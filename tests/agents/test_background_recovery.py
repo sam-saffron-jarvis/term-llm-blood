@@ -13,7 +13,7 @@ import signal
 import sys
 from threading import Event
 
-from background_fixture import (B3Fixture, approve_route, calls, has_result, last_user,
+from background_fixture import (BackgroundFixture, approve_route, calls, has_result, last_user,
                         opt_in, replay, wire_route)
 
 
@@ -21,7 +21,7 @@ ROUTE = 'chatgpt:gpt-6.2-sol-medium'
 PARKED = 'Background worker acknowledged.'
 WORKSPACE = 'repo'
 PATH = 'evidence.txt'
-EVIDENCE = 'Native file receipt B3-48a1'
+EVIDENCE = 'Native file receipt ID-48a1'
 
 
 def users(body):
@@ -99,13 +99,13 @@ def steering(binary):
     question = 'Start a worker, but keep chat usable.'
     task = 'Inspect synthetic evidence for the steering scenario.'
     guide = 'Queue the new direction for the running worker.'
-    direction = 'Steering marker B3-c79f: preserve the completed read.'
+    direction = 'Steering marker ID-c79f: preserve the completed read.'
     queued = 'Steering reached the queue.'
     stop = 'Cancel the parked worker and collect its status.'
     stopped = 'Cancellation has settled.'
     verify = 'Check that cancelled work did not wake the parent.'
     done = 'Chat remains usable after cancellation.'
-    late = 'Late worker output must never be delivered B3-945b.'
+    late = 'Late worker output must never be delivered ID-945b.'
     spawn = launch(task)
     read = read_call('steer-child-read')
     initial, first_reply, next_round, late_reply, late_attempt = (Event() for _ in range(5))
@@ -169,7 +169,7 @@ def steering(binary):
         assert users(body) == [question, guide, stop, verify], ('phantom user turn', body['input'])
         return done
 
-    with B3Fixture(binary, reply) as fixture:
+    with BackgroundFixture(binary, reply) as fixture:
         try:
             with fixture.launch(rows=40, cols=160) as tty:
                 setup(fixture, tty, question, spawn)
@@ -202,13 +202,13 @@ def recovery(binary):
     task = 'Read once, then await the transport-loss simulation.'
     draft = 'Recover the interrupted worker without repeating its work.'
     resume = 'Start the explicit recovery generation, not the old read.'
-    stale_prompt = 'This stale instruction must never reach a worker B3-d8e0.'
+    stale_prompt = 'This stale instruction must never reach a worker ID-d8e0.'
     followup = 'Interrupt notice received once.'
     renewed = 'A fresh recovery generation is running.'
     verify = 'Verify that the fresh generation can finish normally.'
     done = 'Recovered chat and worker are ready.'
-    worker_done = 'Recovery worker completed B3-e621.'
-    partial = 'Uncommitted worker fragment B3-744d.'
+    worker_done = 'Recovery worker completed ID-e621.'
+    partial = 'Uncommitted worker fragment ID-744d.'
     spawn = launch(task, wake=True)
     read = read_call('interrupt-child-read')
     read_paired, lose_link, recovered, release_recovered = (Event() for _ in range(4))
@@ -309,7 +309,7 @@ def recovery(binary):
         assert completed['output'].strip() == worker_done, completed
         return done
 
-    with B3Fixture(binary, reply) as fixture:
+    with BackgroundFixture(binary, reply) as fixture:
         try:
             with fixture.launch(rows=40, cols=160) as tty:
                 setup(fixture, tty, question, spawn)
@@ -338,7 +338,7 @@ def recovery(binary):
 
 
 def deadline(_signum, _frame):
-    raise TimeoutError('B3 steering/recovery acceptance exceeded its 70-second deadline')
+    raise TimeoutError('background steering/recovery acceptance exceeded its 70-second deadline')
 
 
 def main():
@@ -352,7 +352,7 @@ def main():
         recovery(binary)
     finally:
         signal.alarm(0)
-    print('B3 PTY steering, cancellation, and interrupted recovery passed')
+    print('Background PTY steering, cancellation, and interrupted recovery passed')
 
 
 if __name__ == '__main__':

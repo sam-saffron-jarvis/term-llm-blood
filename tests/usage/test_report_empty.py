@@ -16,7 +16,7 @@ ROW = {
 
 
 def check_case(executable, case):
-    with tempfile.TemporaryDirectory(prefix="a44-usage-empty-") as temp:
+    with tempfile.TemporaryDirectory(prefix="usage-empty-") as temp:
         root = Path(temp)
         home, cwd, data = (root / name for name in ("home", "cwd", "data"))
         config = root / "config" / "term-llm" / "config.yaml"

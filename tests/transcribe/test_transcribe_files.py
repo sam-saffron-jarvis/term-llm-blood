@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blood A47 file boundaries: python3 -B tests/transcribe/test_transcribe_files.py /path/to/term-llm."""
+"""Blood file boundaries: python3 -B tests/transcribe/test_transcribe_files.py /path/to/term-llm."""
 
 import os
 import subprocess
@@ -117,7 +117,7 @@ def check(binary, root, endpoint):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a47-files-") as work:
+    with tempfile.TemporaryDirectory(prefix="files-") as work:
         with loopback() as server:
             check(sys.argv[1], Path(work).absolute(), f"http://127.0.0.1:{server.server_port}")
         assert (server.connections, server.posts) == (1, ["/inference"]), (

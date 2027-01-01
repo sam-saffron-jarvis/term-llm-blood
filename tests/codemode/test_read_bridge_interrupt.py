@@ -5,6 +5,7 @@ import ctypes
 import os
 import select
 import signal
+import sys
 
 from chat_driver import Chat
 
@@ -26,7 +27,7 @@ def check():
     libc = ctypes.CDLL(None, use_errno=True)
     in_open = 0x20
     with Chat(args=('--tools', 'spawn_script,read_file'), gap=0, start=.02,
-              turns=[{'calls': [('n07-interrupt', 'spawn_script', {'code': CODE})]}]) as s:
+              turns=[{'calls': [('interrupt', 'spawn_script', {'code': CODE})]}]) as s:
         paths = [s.root / name for name in ('first.txt', 'late.txt')]
         first_marker, late_marker = 'FIRST-FIXTURE-7319', 'LATE-FIXTURE-8371'
         paths[0].write_text(first_marker, encoding='utf-8')
@@ -41,7 +42,9 @@ def check():
             # a single IN_OPEN notification (regular file, no name payload)
             assert len(os.read(fd, 4096)) == 16
             os.kill(s.pid, signal.SIGINT)
-            assert s.finish(timeout=1.4) == 0, s.text[-900:]
+            # Pinned Go internal/app/chat/once.go returns exitcode.Cancel()
+            # for a context-cancelled Bubble Tea kill; exitcode.Cancelled is 130.
+            assert s.finish(timeout=1.4) == 130, s.text[-900:]
             assert not select.select([fd], [], [], 0)[0], 'late fixture was opened'
             assert len(s.requests) == 1, s.requests
             assert b'\x1b[?1049l' in s.raw, 'alternate screen not restored'
@@ -51,5 +54,8 @@ def check():
 
 
 if __name__ == '__main__':
+    if sys.platform != 'linux':
+        print('SKIP: this test requires Linux inotify')
+        sys.exit(0)
     check()
     print('OK: SIGINT during live bridge suppresses later reads and model replay, and restores the terminal')

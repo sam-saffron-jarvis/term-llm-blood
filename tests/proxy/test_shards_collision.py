@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A29 rejects a second proxy on an occupied loopback port."""
+"""The proxy rejects a second proxy on an occupied loopback port."""
 
 import subprocess
 import sys

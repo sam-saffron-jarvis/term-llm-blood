@@ -14,10 +14,10 @@ def check(binary):
     with OC(binary) as f:
         (f.root / args["path"]).write_text(line + "\nnot requested\n", encoding="utf-8")
         f.turns = [[gevent([{"functionCall": {"name": name, "args": args}}])], gem(final)]
-        result = f.run("ask", "--text", "--no-spinner", "--tools", name,
+        result = f.run("ask", "--porcelain", "--no-spinner", "--tools", name,
                        "-p", "opencode-go:gemini-4-argon-low", "Read line 1 of notes.txt.")
         assert result.returncode == 0, (result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         assert len(f.posts) == 2, f.requests
 
         replay = [(turn["role"], part) for turn in f.posts[1]["body"]["contents"]

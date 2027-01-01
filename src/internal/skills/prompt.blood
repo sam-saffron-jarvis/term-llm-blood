@@ -1,0 +1,90 @@
+namespace skills
+
+priv const AVAILABLE_USAGE: str = """
+<available_skills>
+
+<usage>
+When users ask you to perform tasks, check if any of the available skills below can help complete the task more effectively. Skills provide specialized capabilities and domain knowledge.
+
+How to invoke:
+- Use the activate_skill tool with the skill name
+- The skill content will load with detailed instructions
+- Base directory provided in output for resolving bundled resources (references/, scripts/, assets/)
+
+Usage notes:
+- Only use skills listed below or found via search_skills
+- Avoid redundant activation of loaded skills; explicit reloads are allowed
+</usage>
+"""
+
+priv fn prompt_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn prompt_skill(mut out: str, doc: agents.profile.SkillDoc) {
+    let name = prompt_escape(doc.name)
+    let desc = prompt_escape(doc.description)
+    out.push("<skill>\n<name>$name</name>\n<description>$desc</description>\n<source>${doc.source}</source>\n</skill>\n\n")
+}
+
+priv fn prompt_cost(doc: agents.profile.SkillDoc) -> i64 {
+    (((doc.name.len() + doc.description.len() + doc.source.len()) * 2) / 7).to_i64() + 20
+}
+
+priv fn prompt_catalog(run: agents.profile.SkillRun) -> str {
+    if !run.enabled || !run.discover { return "" }
+    let rows = ""
+    let shown: i64 = 0
+    let total: i64 = 0
+    let cost: i64 = 0
+    for doc in run.catalog {
+        if !search_eligible(doc) { continue }
+        total += 1
+        if !registry_contains(run.always_enabled.view_of(), doc.name) { continue }
+        prompt_skill(mut rows, doc)
+        shown += 1
+        cost += prompt_cost(doc)
+    }
+    for doc in run.catalog {
+        if shown >= run.max_visible { break }
+        if !search_eligible(doc) || registry_contains(run.always_enabled.view_of(), doc.name) { continue }
+        let next = cost + prompt_cost(doc)
+        if next > run.metadata_budget { break }
+        prompt_skill(mut rows, doc)
+        shown += 1
+        cost = next
+    }
+    let out = if shown == 0 { "" } else { "$AVAILABLE_USAGE\n\n$rows</available_skills>" }
+    if shown < total {
+        out.push("\n\n<skills_search_hint>$shown of $total skills are shown above. Use the search_skills tool to find additional skills by keyword.</skills_search_hint>")
+    }
+    out
+}
+
+pub fn prompt_suppressed(project_text: str) -> bool {
+    project_text.contains("<skills_system") || project_text.contains("<available_skills>") ||
+        project_text.contains("activate_skill") || project_text.contains("<skill>")
+}
+
+pub fn prompt_additions(system: str, run: agents.profile.SkillRun, suppress: bool = false) -> str {
+    let preload = if run.preload.is_empty() || system.contains(run.preload) { "" } else { run.preload.clone() }
+    let catalog = if suppress || system.contains("<available_skills>") { "" } else { prompt_catalog(run) }
+    let additions = if preload.is_empty() { catalog.clone() } else if catalog.is_empty() { preload.clone() } else { "$preload\n\n$catalog" }
+    if additions.is_empty() { return system.clone() }
+    if system.trim().is_empty() { return additions }
+    "$system\n\n$additions"
+}
+
+test "skill metadata pins selected rows without leaking hidden skills or loading bodies" {
+    let run = agents.profile.SkillRun { enabled: true, discover: true, max_visible: 1, always_enabled: ["zebra", "hidden"], catalog: [
+        agents.profile.SkillDoc { name: "alpha", description: "First", source: "user" },
+        agents.profile.SkillDoc { name: "hidden", description: "Never show", model_invocable: false },
+        agents.profile.SkillDoc { name: "zebra", description: "a & b < c > d", source: "user", body: "private body" },
+    ], preload: "Explicit preload" }
+    let system = prompt_additions("System", run)
+    assert system.starts_with("System\n\nExplicit preload\n\n<available_skills>\n\n<usage>")
+    assert system.contains("</usage>\n\n<skill>\n<name>zebra</name>\n<description>a &amp; b &lt; c &gt; d</description>\n<source>user</source>\n</skill>\n\n</available_skills>")
+    assert system.contains("1 of 2 skills are shown above") && !system.contains("private body") && !system.contains("hidden")
+    assert prompt_additions("System", run, true) == "System\n\nExplicit preload"
+    assert prompt_additions(system, run) == system
+}

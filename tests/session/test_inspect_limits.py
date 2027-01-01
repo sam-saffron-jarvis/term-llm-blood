@@ -141,7 +141,7 @@ def assert_full_page(run):
     assert rows[0].endswith("turns=1 [redacted]"), rows[0]
     assert rows[1].endswith("turns=1 (untitled)"), rows[1]
     assert b"Never show this preview prefix" not in listing.stdout
-    assert b"a42-synthetic-late-key" not in listing.stdout
+    assert b"synthetic-late-key" not in listing.stdout
     # The 12 KiB secret-bearing preview also redacts when the smaller request
     # gives it enough wire space; the ordinary long prompt still has a preview.
     narrow = run("list", "--limit", "3")
@@ -150,7 +150,7 @@ def assert_full_page(run):
     assert rows[1].endswith("turns=1 [redacted]"), rows[1]
     assert "turns=1 Ordinary prompt 098" in rows[2], rows[2]
     assert b"Never show this preview prefix" not in narrow.stdout
-    assert b"a42-synthetic-late-key" not in narrow.stdout
+    assert b"synthetic-late-key" not in narrow.stdout
 
 
 def seed_full_page(path):
@@ -164,7 +164,7 @@ def seed_full_page(path):
             )
             if n in (99, 100):
                 text = ("Never show this preview prefix " + "word " * (1600 if n == 100 else 2400)
-                        + "\nAPI_KEY=a42-synthetic-late-key")
+                        + "\nAPI_KEY=synthetic-late-key")
             else:
                 text = f"Ordinary prompt {n:03d} " + "word " * 2400
             add_messages(db, n, [("user", text_parts(text), text)])
@@ -228,7 +228,7 @@ def main():
     if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
         raise SystemExit(f"Usage: python3 -B {sys.argv[0]} /path/to/term-llm")
     exe = str(Path(sys.argv[1]).resolve(strict=True))
-    with tempfile.TemporaryDirectory(prefix="a42-limits-") as temp:
+    with tempfile.TemporaryDirectory(prefix="limits-") as temp:
         exercise(exe, Path(temp).resolve())
     print("OK: Go v87 inspection bounds fail without partial output or creating exports")
 

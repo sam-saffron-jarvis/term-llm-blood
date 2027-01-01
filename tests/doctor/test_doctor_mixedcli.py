@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor separates literal MCP validation from dotted key warnings."""
+"""Doctor separates literal MCP validation from dotted key warnings."""
 
 import json
 from pathlib import Path
@@ -32,7 +32,7 @@ CASES = (
 
 
 def check(exe, source, expected_status, expected_findings):
-    with tempfile.TemporaryDirectory(prefix="a52-mixedcli-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mixedcli-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",

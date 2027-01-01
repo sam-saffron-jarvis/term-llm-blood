@@ -1,0 +1,309 @@
+namespace tools.agentrun
+
+pub struct SpawnLimits {
+    pub parallel: u64,
+    pub swarm_parallel: u64,
+    pub depth: u64,
+    pub timeout: u64,
+}
+
+pub fn spawn_limits(settings: agents.profile.RunSettings) -> SpawnLimits {
+    let parallel = if settings.spawn_parallel > 0 { settings.spawn_parallel.to_u64() } else { 3 }
+    SpawnLimits {
+        parallel,
+        swarm_parallel: if settings.spawn_swarm_parallel > 0 { settings.spawn_swarm_parallel.to_u64() } else { parallel },
+        depth: if settings.spawn_depth > 0 { settings.spawn_depth.to_u64() } else { 2 },
+        timeout: if settings.spawn_timeout > 0 { settings.spawn_timeout.to_u64() } else { 300 },
+    }
+}
+
+pub struct SpawnFailure {
+    pub kind: str,
+    pub message: str,
+}
+
+pub fn spawn_error(failure: SpawnFailure) -> str {
+    let message = std.json.encode(failure.message)
+    let kind = std.json.encode(failure.kind)
+    "{\"agent_name\":\"\",\"error\":$message,\"type\":$kind,\"resumable\":false}"
+}
+
+priv fn spawn_invalid(message: str) -> SpawnFailure {
+    SpawnFailure { kind: "INVALID_PARAMS", message: message.clone() }
+}
+
+pub struct SpawnAdmission {
+    pub agent: str = "",
+    pub prompt: str = "",
+    pub label: str = "",
+    pub requested_model: str = "",
+    pub configured_model: str = "",
+    pub model: str = "",
+    pub cwd: str = "",
+    pub wait: u64 = 0,
+    pub remaining_depth: u64 = 0,
+    pub notify_when_done: bool = false,
+}
+
+priv struct SpawnArgs {
+    pub agent: str = "",
+    pub prompt: str = "",
+    pub label: str = "",
+    pub model: str = "",
+    pub cwd: str = "",
+    pub timeout: i64 = 0,
+    pub wait: Option<i64> = .None,
+    pub notify_when_done: bool = false,
+}
+
+priv fn spawn_json_kind(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    match value.kind()? {
+        .Object => "object",
+        .Array => "array",
+        .Str => "string",
+        .Number => "number",
+        .Null => "null",
+        _ => "bool",
+    }
+}
+
+priv fn spawn_type_error(value: std.json.Cursor, key: str, want: str) -> SpawnFailure fails { std.json.Bad } {
+    let kind = spawn_json_kind(value)?
+    let detail = if kind == "number" && want == "int" { " ${std.text.from_utf8_slice(value.raw()?) ?? ""}" } else { "" }
+    spawn_invalid("failed to parse arguments: json: cannot unmarshal $kind$detail into Go struct field SpawnAgentArgs.$key of type $want")
+}
+
+priv fn spawn_decode(raw: str) -> Result<SpawnArgs,SpawnFailure> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(raw)
+    let .Some(root) = docs.next_doc()? else { return .Err(spawn_invalid("failed to parse arguments: unexpected end of JSON input")) }
+    if !docs.at_end() { return .Err(spawn_invalid("failed to parse arguments: invalid JSON")) }
+    let args = SpawnArgs {}
+    if root.kind()? == .Null { return .Ok(move args) }
+    if root.kind()? != .Object {
+        let kind = spawn_json_kind(root)?
+        return .Err(spawn_invalid("failed to parse arguments: json: cannot unmarshal $kind into Go value of type agentdto.SpawnAgentArgs"))
+    }
+    while (root.next_field()?) is .Some(field) {
+        let key = std.text.ascii_lower_str(field.key_str()?)
+        let v = field.value
+        if v.kind()? == .Null {
+            if key == "wait" { args.wait = .None }
+            continue
+        }
+        match key {
+            "agent_name" | "prompt" | "label" | "model" | "cwd" => {
+                let text = v.as_str() catch { _ => return .Err(spawn_type_error(v, key, "string")?) }
+                match key {
+                    "agent_name" => args.agent = move text,
+                    "prompt" => args.prompt = move text,
+                    "label" => args.label = move text,
+                    "model" => args.model = move text,
+                    _ => args.cwd = move text,
+                }
+            },
+            "timeout" | "wait" => {
+                let seconds = v.as_i64() catch { _ => return .Err(spawn_type_error(v, key, "int")?) }
+                if key == "timeout" { args.timeout = seconds }
+                else { args.wait = .Some(seconds) }
+            },
+            "notify_when_done" => {
+                args.notify_when_done = v.as_bool() catch { _ => return .Err(spawn_type_error(v, key, "bool")?) }
+            },
+            // Go's json.Unmarshal ignores unknown fields.
+            _ => (),
+        }
+    }
+    .Ok(move args)
+}
+
+// Go's unicode.IsSpace; unlike byte-based trim this also catches NBSP etc.
+priv fn spawn_space(c: u32) -> bool {
+    (c >= 0x09 && c <= 0x0d) || c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+priv fn spawn_label(raw: str) -> Result<str,SpawnFailure> {
+    let out = ""
+    let count: u64 = 0
+    let space = false
+    let blank = true
+    let at: u64 = 0
+    for ch in raw.chars() {
+        let c: u32 = ch
+        let width = if c < 0x80 { 1u64 } else if c < 0x800 { 2u64 } else if c < 0x10000 { 3u64 } else { 4u64 }
+        let start = at
+        at += width
+        if !spawn_space(c) { blank = false }
+        if spawn_space(c) || c < 0x20 || (c >= 0x7f && c <= 0x9f) { space = count > 0; continue }
+        if c == '@' || count >= 76 || (space && count >= 75) {
+            return .Err(spawn_invalid("label must be a single-line description of at most 76 characters without @mentions"))
+        }
+        if space { out.push(" "); count += 1; space = false }
+        out.push(raw[start..at])
+        count += 1
+    }
+    if count == 0 && !blank {
+        return .Err(spawn_invalid("label must be a single-line description of at most 76 characters without @mentions"))
+    }
+    .Ok(move out)
+}
+
+pub fn spawn_cwd(parent_cwd: str, cwd: str) -> Result<str,str> needs { std.sys.Fs } {
+    if cwd.is_empty() { return .Ok(parent_cwd.clone()) }
+    let flavor = std.path.host_flavor()
+    let absolute = std.path.is_abs_in(flavor, cwd)
+    if !absolute && parent_cwd.is_empty() { return .Err("relative cwd requires a bound parent working directory") }
+    let path = if absolute { cwd.clone() } else { std.path.join_in(flavor, parent_cwd, cwd) }
+    let resolved = std.path.normalize_in(flavor, path)
+    if cwd.contains("\0") { return .Err("cwd must be an existing directory") }
+    let info = std.sys.Fs.stat(resolved) catch { _ => return .Err("cwd must be an existing directory") }
+    if info.kind != .Dir { return .Err("cwd must be an existing directory") }
+    .Ok(move resolved)
+}
+
+pub fn spawn_authorize(settings: agents.profile.RunSettings, parent_remaining: Option<u64>, agent: str) -> Result<u64,SpawnFailure> {
+    let limit = spawn_limits(settings).depth
+    let effective = std.num.min(limit, parent_remaining ?? limit)
+    if effective == 0 {
+        return .Err(SpawnFailure { kind: "PERMISSION_DENIED", message: "spawn depth budget exhausted (this agent may spawn 0 more levels)" })
+    }
+    if !settings.spawn_agents.is_empty() && !agents.has(settings.spawn_agents.view_of(), agent) {
+        return .Err(SpawnFailure { kind: "PERMISSION_DENIED", message: "agent '$agent' is not in the allowed list" })
+    }
+    .Ok(effective - 1)
+}
+
+pub fn spawn_admit(cfg: cmd.CliConfig, settings: agents.profile.RunSettings, parent_remaining: Option<u64>, parent_cwd: str, raw: str) -> Result<SpawnAdmission,SpawnFailure> needs { std.sys.Fs } {
+    let args = (spawn_decode(raw) catch { _ => .Err(spawn_invalid("failed to parse arguments: unexpected end of JSON input")) })?
+    if args.agent.is_empty() { return .Err(spawn_invalid("agent_name is required")) }
+    if args.prompt.is_empty() { return .Err(spawn_invalid("prompt is required")) }
+    let label = spawn_label(args.label)?
+    let remaining_depth = spawn_authorize(settings, parent_remaining, args.agent)?
+    let requested_model = spawn_explicit_model(cfg, args.model)?
+    let timeout = if args.timeout > 0 { args.timeout } else { spawn_limits(settings).timeout.to_i64() }
+    let wait = args.wait ?? timeout
+    if wait < 0 { return .Err(spawn_invalid("wait must be nonnegative")) }
+    let cwd = match spawn_cwd(parent_cwd, args.cwd) {
+        .Ok(path) => path,
+        .Err(message) => return .Err(spawn_invalid(message)),
+    }
+    let configured_model = (settings.spawn_models.get(args.agent) ?? "").trim().clone()
+    let model = if requested_model.is_empty() { configured_model.clone() } else { requested_model.clone() }
+    .Ok(SpawnAdmission {
+        agent: args.agent.clone(), prompt: args.prompt.clone(), label: move label,
+        requested_model: move requested_model, configured_model: move configured_model, model: move model,
+        cwd: move cwd, wait: std.num.min(wait, 3600).to_u64(), remaining_depth,
+        notify_when_done: args.notify_when_done,
+    })
+}
+
+priv fn spawn_provider_enabled(entry: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if entry.kind()? != .Object || !entry.field("enabled")?.as_bool()? { return false }
+    let .Some(configured) = entry.opt_field("configured")? else { return true }
+    configured.as_bool()?
+}
+
+priv fn spawn_catalog_error(cfg: cmd.CliConfig, model: str, provider: str, known: bool) -> SpawnFailure fails { std.json.Bad } {
+    let provider_quote = std.json.encode(provider)
+    let reason = if known { "provider $provider_quote is not enabled on this host" } else { "unknown provider $provider_quote" }
+    let prefix = "model ${std.json.encode(model)}: $reason"
+    let docs = std.json.Cursor.new(cfg.provider_json)
+    let names: Vec<str> = []
+    while (docs.next_field()?) is .Some(field) {
+        if spawn_provider_enabled(field.value)? { names.push(field.key_str()?) }
+    }
+    if names.is_empty() { return spawn_invalid("$prefix; omit model to use the agent's default") }
+    names.sort()
+    let preferred = llm.factory.provider_name(cfg, "")
+    let sample: Vec<str> = []
+    if names.contains(preferred) { sample.push(preferred.clone()) }
+    for name in names {
+        if sample.len() >= 3 { break }
+        if name != preferred || sample.is_empty() { sample.push(name.clone()) }
+    }
+    let list = std.text.join(sample, ", ")
+    let remaining = names.len() - sample.len()
+    if remaining > 0 { list.push(" (and $remaining more; run `term-llm providers --configured` for the full list)") }
+    let example = std.json.encode("${sample[0]}:<model>")
+    spawn_invalid("$prefix; use one of $list (for example $example), or omit model to use the agent's default")
+}
+
+priv fn spawn_provider_model(cfg: cmd.CliConfig, selector: str, provider: str, model: str) -> Result<str,SpawnFailure> fails { std.json.Bad } {
+    let entry = std.json.Cursor.new(cfg.provider_json).opt_field(provider)?
+    if entry.is_none() && provider == "debug" { return .Ok(selector.clone()) }
+    let .Some(info) = entry else { return .Err(spawn_catalog_error(cfg, selector, provider, false)?) }
+    if !spawn_provider_enabled(info)? { return .Err(spawn_catalog_error(cfg, selector, provider, true)?) }
+    if llm.factory.provider_model(cfg, provider, "", model) is .Err(error) {
+        if error == "model is not in provider allowed_models" {
+            let allowed = info.field("allowed_models")?
+            let names: Vec<str> = []
+            while (allowed.next_elem()?) is .Some(item) { names.push(item.as_str()?) }
+            let quoted = std.json.encode(selector)
+            return .Err(spawn_invalid("model $quoted: model $quoted is not allowed by providers.$provider.allowed_models (allowed: ${std.text.join(names, ", ")}); omit model to use the agent's default"))
+        }
+        return .Err(spawn_invalid(error))
+    }
+    // Preserve the original selector so downstream provider admission still
+    // checks any route-specific resolution before using the final wire model.
+    .Ok(selector.clone())
+}
+
+pub fn spawn_explicit_model(cfg: cmd.CliConfig, selector: str) -> Result<str,SpawnFailure> {
+    if selector.is_empty() { return .Ok("") }
+    let at = selector.find(":") ?? selector.len()
+    let valid = at > 0 && at + 1 < selector.len()
+    for ch in selector.chars() {
+        if spawn_space(ch) || ch == 0 { valid = false; break }
+    }
+    if !valid {
+        return .Err(spawn_invalid("model must use provider:model format; omit it to use the configured/default model"))
+    }
+    spawn_provider_model(cfg, selector, selector[..at], selector[at + 1..]) catch {
+        _ => .Err(spawn_invalid("invalid provider configuration"))
+    }
+}
+
+// Go spawn_agent_test.go: inherited zero is not an omitted depth budget;
+// both an exact whitelist denial and exhaustion happen before model lookup.
+test "spawn policy enforces exact allowed agents and the inherited depth budget" {
+    let settings = agents.profile.RunSettings { spawn_agents: ["codebase"], spawn_depth: 3 }
+    assert spawn_authorize(settings, .None, "codebase").value()? == 2
+    assert spawn_authorize(settings, .Some(1), "codebase").value()? == 0
+    let depth = spawn_authorize(settings, .Some(0), "codebase").error()?
+    assert depth.kind == "PERMISSION_DENIED" && depth.message.starts_with("spawn depth budget exhausted")
+    let denied = spawn_authorize(settings, .None, "Codebase").error()?
+    assert spawn_error(denied) == r#"{"agent_name":"","error":"agent 'Codebase' is not in the allowed list","type":"PERMISSION_DENIED","resumable":false}"#
+    let limits = spawn_limits(agents.profile.RunSettings { spawn_parallel: 2, spawn_depth: -1 })
+    assert limits.parallel == 2 && limits.swarm_parallel == 2 && limits.depth == 2 && limits.timeout == 300
+}
+
+test "spawn policy honors wait zero, legacy timeout, and explicit model precedence" {
+    provide { std.sys.Host } {
+        let settings = agents.profile.RunSettings { spawn_timeout: 600 }
+        settings.spawn_models.insert("codebase", " fast ")
+        let cfg = cmd.CliConfig { provider: "test", provider_json: r#"{"test":{"enabled":true,"allowed_models":["x:tag"]}}"# }
+        let base = r#"{"agent_name":"codebase","prompt":"task""#
+        let configured = spawn_admit(cfg, settings, .None, "/fixture", "$base}").value()?
+        assert configured.wait == 600 && configured.model == "fast" && configured.cwd == "/fixture"
+        let explicit = spawn_admit(cfg, settings, .None, "/fixture", "$base,\"model\":\"test:x:tag\",\"wait\":0,\"timeout\":22}").value()?
+        assert explicit.wait == 0 && explicit.model == "test:x:tag" && explicit.configured_model == "fast"
+        assert spawn_admit(cfg, settings, .None, "", "$base,\"timeout\":9,\"wait\":null}").value()?.wait == 9
+        assert spawn_admit(cfg, settings, .None, "", "$base,\"wait\":5000}").value()?.wait == 3600
+        assert spawn_admit(cfg, settings, .None, "", "$base,\"wait\":-1}").error()?.message == "wait must be nonnegative"
+        assert spawn_admit(cfg, settings, .None, "", "$base,\"wait\":\"bad\"}").error()?.message.contains("SpawnAgentArgs.wait of type int")
+        assert spawn_admit(cfg, settings, .None, "", "$base,\"cwd\":\"child\"}").error()?.message == "relative cwd requires a bound parent working directory"
+        assert spawn_admit(cfg, settings, .None, "", "$base,\"cwd\":\"/dev/null\"}").error()?.message == "cwd must be an existing directory"
+        assert spawn_admit(cfg, settings, .None, "/dev", "$base,\"cwd\":\"./\"}").value()?.cwd == "/dev"
+    }
+}
+
+test "spawn policy distinguishes invalid model format unknown provider and provider allowlist" {
+    let cfg = cmd.CliConfig { provider: "test", provider_json: r#"{"test":{"enabled":true,"allowed_models":["x:tag"]},"off":{"enabled":false,"allowed_models":[]}}"# }
+    for model in ["fast", "test:", ":tag", "test:x y", "test:x\u{a0}y"] {
+        assert spawn_explicit_model(cfg, model).error()?.message.starts_with("model must use provider:model format")
+    }
+    assert spawn_explicit_model(cfg, "unknown:x").error()?.message.contains(r#"unknown provider "unknown"; use one of test"#)
+    assert spawn_explicit_model(cfg, "off:x").error()?.message.contains(r#"provider "off" is not enabled on this host"#)
+    assert spawn_explicit_model(cfg, "test:blocked").error()?.message.contains("providers.test.allowed_models (allowed: x:tag)")
+    assert spawn_explicit_model(cfg, "test:x:tag").value()? == "test:x:tag"
+}

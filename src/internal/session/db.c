@@ -17,7 +17,23 @@
 #define SESSION_STRINGIFY(x) SESSION_STRINGIFY_(x)
 
 enum session_op_kind { SESSION_READ, SESSION_INSPECT, SESSION_SAVE, SESSION_BRANCH, SESSION_RENAME,
-                       SESSION_RESERVE, SESSION_APPEND, SESSION_CONTINUITY_BRANCH };
+                       SESSION_RESERVE, SESSION_APPEND, SESSION_CONTINUITY_BRANCH,
+                       SESSION_AGENT_READ, SESSION_AGENT_WRITE, SESSION_RECALL,
+                       SESSION_GOAL_READ, SESSION_GOAL_WRITE, SESSION_SHARE_READ, SESSION_SHARE_WRITE,
+                       SESSION_BRANCH_PATHS, SESSION_WORKTREE_READ, SESSION_WORKTREE_WRITE,
+                       SESSION_UNSENT_READ, SESSION_UNSENT_WRITE };
+
+#define SHARE_CAP 8192u
+#define SHARE_TABLE "CREATE TABLE blood_session_shares(" \
+    "number INTEGER PRIMARY KEY REFERENCES blood_sessions(number) ON DELETE CASCADE,share TEXT NOT NULL) WITHOUT ROWID"
+
+#define BRANCH_TABLE "CREATE TABLE blood_session_branches(" \
+    "child_session_id TEXT PRIMARY KEY REFERENCES blood_sessions(id)," \
+    "parent_session_id TEXT NOT NULL REFERENCES blood_sessions(id),fork_after_sequence INTEGER NOT NULL) WITHOUT ROWID"
+
+#define WORKTREE_TABLE "CREATE TABLE blood_session_worktrees(" \
+    "number INTEGER PRIMARY KEY REFERENCES blood_sessions(number) ON DELETE CASCADE," \
+    "cwd TEXT NOT NULL,worktree_dir TEXT NOT NULL) WITHOUT ROWID"
 
 struct session_op {
     const char *name;
@@ -32,12 +48,35 @@ static const struct session_op operations[] = {
     {"continuity_branch", 4u * 1024u, SESSION_CONTINUITY_BRANCH},
     {"continuity_show", 8u * 1024u * 1024u, SESSION_READ},
     {"branch", 4u * 1024u, SESSION_BRANCH},
+    {"branch_paths", 128u * 1024u, SESSION_BRANCH_PATHS},
+    {"worktree_get", 64u * 1024u, SESSION_WORKTREE_READ},
+    {"worktree_in_use", 8u * 1024u * 1024u, SESSION_WORKTREE_READ},
+    {"worktree_set", 4u * 1024u, SESSION_WORKTREE_WRITE},
+    {"share_get", 16u * 1024u, SESSION_SHARE_READ},
+    {"share_set", 4u * 1024u, SESSION_SHARE_WRITE},
+    {"unsent_list", 8u * 1024u * 1024u, SESSION_UNSENT_READ},
+    {"unsent_put", 4u * 1024u, SESSION_UNSENT_WRITE},
+    {"unsent_delete", 4u * 1024u, SESSION_UNSENT_WRITE},
+    {"goal_get", 128u * 1024u, SESSION_GOAL_READ},
+    {"goal_set", 4u * 1024u, SESSION_GOAL_WRITE},
     {"rename", 4u * 1024u, SESSION_RENAME},
     {"list", 1024u * 1024u, SESSION_READ},
     {"show", 8u * 1024u * 1024u, SESSION_READ},
+    {"recall_probe", 4096u, SESSION_RECALL},
+    {"recall_rows", 8u * 1024u * 1024u, SESSION_RECALL},
     {"inspect_list", 1024u * 1024u, SESSION_INSPECT},
     {"inspect_show", 8u * 1024u * 1024u, SESSION_INSPECT},
     {"search", 256u * 1024u, SESSION_READ},
+    {"agent_put", 4u * 1024u, SESSION_AGENT_WRITE},
+    {"agent_list", 8u * 1024u * 1024u, SESSION_AGENT_READ},
+    {"agent_history", 8u * 1024u * 1024u, SESSION_AGENT_READ},
+    {"agent_collect", 4u * 1024u, SESSION_AGENT_WRITE},
+    {"agent_notify", 4u * 1024u, SESSION_AGENT_WRITE},
+    {"agent_suppress", 4u * 1024u, SESSION_AGENT_WRITE},
+    {"agent_watch_list", 8u * 1024u * 1024u, SESSION_AGENT_READ},
+    {"agent_watch_put", 4u * 1024u, SESSION_AGENT_WRITE},
+    {"agent_watch_retire", 4u * 1024u, SESSION_AGENT_WRITE},
+    {"agent_wake_claim", 4u * 1024u, SESSION_AGENT_WRITE},
 };
 
 static bool sql(sqlite3 *db, const char *statement) {
@@ -137,11 +176,18 @@ static bool canonical_schema(sqlite3 *db, bool named) {
         {"table", "blood_turns", "blood_turns", SESSION_TABLE_TURNS},
         {"index", "sqlite_autoindex_blood_sessions_1", "blood_sessions", NULL},
         {"index", "sqlite_autoindex_blood_turns_1", "blood_turns", NULL},
+        {"table", "blood_session_shares", "blood_session_shares", SHARE_TABLE},
+        {"table", "blood_session_goals", "blood_session_goals", SESSION_TABLE_GOALS},
+        {"table", "blood_session_branches", "blood_session_branches", BRANCH_TABLE},
+        {"table", "blood_session_worktrees", "blood_session_worktrees", WORKTREE_TABLE},
+        {"table", "blood_session_unsent", "blood_session_unsent", SESSION_TABLE_UNSENT},
         {"table", "blood_session_names", "blood_session_names", SESSION_TABLE_NAMES},
     };
     enum { capacity = sizeof(objects) / sizeof(objects[0]) };
-    /* Only v2 has (and must have) the last object. */
+    /* Supplemental tables are optional in both legacy layouts. */
     const unsigned count = named ? capacity : capacity - 1;
+    const unsigned optional = ((1u << (capacity - 1)) - 1u) & ~15u;
+    const unsigned required = ((1u << count) - 1u) & ~optional;
     sqlite3_stmt *st = NULL;
     bool ok = false;
     unsigned seen = 0;
@@ -167,7 +213,7 @@ static bool canonical_schema(sqlite3 *db, bool named) {
         roots[i] = root;
         seen |= 1u << i;
     }
-    ok = rc == SQLITE_DONE && seen == ((1u << count) - 1u);
+    ok = rc == SQLITE_DONE && (seen & ~optional) == required;
 done:
     return sqlite3_finalize(st) == SQLITE_OK && ok;
 }
@@ -207,8 +253,8 @@ static const struct session_op *find_op(const uint8_t *name, size_t n) {
 }
 
 /* Fixed request objects, with at most one nested array (save's tools). */
-static bool bounded_request(const uint8_t *bytes, size_t n) {
-    if (!bytes || !n || n > SESSION_MAX_PACKET) return false;
+static bool bounded_request(const uint8_t *bytes, size_t n, size_t cap, unsigned max_depth) {
+    if (!bytes || !n || n > cap) return false;
     unsigned depth = 0;
     bool quoted = false, escaped = false;
     for (size_t i = 0; i < n; i++) {
@@ -221,7 +267,7 @@ static bool bounded_request(const uint8_t *bytes, size_t n) {
         } else if (ch == '"') {
             quoted = true;
         } else if (ch == '{' || ch == '[') {
-            if (++depth > 2) return false;
+            if (++depth > max_depth) return false;
         } else if (ch == '}' || ch == ']') {
             if (!depth) return false;
             depth--;
@@ -312,17 +358,241 @@ static bool branch_owner_matches(sqlite3 *db, json_t *in) {
     return sqlite3_finalize(stmt) == SQLITE_OK && ok;
 }
 
+static bool branch_table_exists(sqlite3 *db) {
+    return sqlite3_table_column_metadata(db, "main", "blood_session_branches", "child_session_id",
+                                         NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+/* Store the edge in the same transaction as the copied turns and child row. */
+static bool branch_record(sqlite3 *db, json_t *in, json_t *reply, bool go) {
+    const char *child = json_string_value(json_object_get(reply, "id"));
+    const char *parent = json_string_value(json_object_get(in, "source_id"));
+    sqlite3_int64 through = json_integer_value(json_object_get(in, "through"));
+    if (!child || !parent || through < 0 ||
+        (!go && !branch_table_exists(db) && !sql(db, BRANCH_TABLE))) return false;
+    const char *statement = !go ?
+        "INSERT INTO main.blood_session_branches VALUES(?1,?2,?3)" : through == 0 ?
+        "INSERT INTO main.session_branches(child_session_id,parent_session_id,fork_after_sequence) VALUES(?1,?2,-1)" :
+        "INSERT INTO main.session_branches(child_session_id,parent_session_id,fork_after_message_id,fork_after_sequence) "
+        "SELECT ?1,?2,m.id,m.sequence FROM main.messages m WHERE m.session_id=?2 AND m.role='assistant' "
+        "ORDER BY m.sequence LIMIT 1 OFFSET ?3-1";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, statement, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, child, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, parent, -1, SQLITE_STATIC) == SQLITE_OK &&
+        ((go && through == 0) || sqlite3_bind_int64(stmt, 3, through) == SQLITE_OK) &&
+        sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1;
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
+}
+
+#define BRANCH_WALK(table) \
+    "WITH RECURSIVE paths(id) AS (VALUES(?1) UNION " \
+    "SELECT b.parent_session_id FROM paths p JOIN main." table " b ON b.child_session_id=p.id UNION " \
+    "SELECT b.child_session_id FROM paths p JOIN main." table " b ON b.parent_session_id=p.id LIMIT 101) "
+#define BRANCH_LABEL(sql) "substr(coalesce(" sql ",'Untitled'),1,150)"
+#define LEGACY_BRANCH_ROWS(sql) \
+    "SELECT s.id,s.number," BRANCH_LABEL(sql) ",coalesce(e.parent_session_id,'')," \
+    "coalesce(e.fork_after_sequence,0) FROM paths p JOIN main.blood_sessions s ON s.id=p.id " \
+    "LEFT JOIN main.blood_session_branches e ON e.child_session_id=s.id "
+
+static json_t *branch_paths(sqlite3 *db, json_t *in, bool go, bool named) {
+    const char *id = json_string_value(json_object_get(in, "id"));
+    if (!id || strlen(id) != 32 || json_object_size(in) != 1) return NULL;
+    const char *statement;
+    if (go) {
+        statement = BRANCH_WALK("session_branches")
+            "SELECT s.id,s.number," BRANCH_LABEL("nullif(s.name,''),nullif(s.generated_short_title,''),nullif(s.summary,'')")
+            ",coalesce(e.parent_session_id,''),coalesce(e.fork_after_sequence+1,0) "
+            "FROM paths p JOIN main.sessions s ON s.id=p.id "
+            "LEFT JOIN main.session_branches e ON e.child_session_id=s.id "
+            "WHERE s.mode='chat' ORDER BY s.number";
+    } else if (!branch_table_exists(db)) {
+        return json_array();
+    } else if (named) {
+        statement = BRANCH_WALK("blood_session_branches") LEGACY_BRANCH_ROWS("nullif(n.name,'')")
+            "LEFT JOIN main.blood_session_names n ON n.number=s.number WHERE s.mode='chat' ORDER BY s.number";
+    } else {
+        statement = BRANCH_WALK("blood_session_branches") LEGACY_BRANCH_ROWS("NULL")
+            "WHERE s.mode='chat' ORDER BY s.number";
+    }
+    sqlite3_stmt *stmt = NULL;
+    json_t *rows = json_array();
+    bool ok = rows && sqlite3_prepare_v2(db, statement, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_ERROR;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *node = (const char *)sqlite3_column_text(stmt, 0);
+        const char *title = (const char *)sqlite3_column_text(stmt, 2);
+        const char *parent = (const char *)sqlite3_column_text(stmt, 3);
+        json_t *value = node && title && parent && json_array_size(rows) < 100 ?
+            json_pack("{s:s,s:I,s:s,s:s,s:b}", "id", node, "number", (json_int_t)sqlite3_column_int64(stmt, 1),
+                "title", title, "parent", parent, "empty_anchor", sqlite3_column_int64(stmt, 4) == 0) : NULL;
+        ok = value && json_array_append_new(rows, value) == 0;
+    }
+    ok = sqlite3_finalize(stmt) == SQLITE_OK && ok && rc == SQLITE_DONE;
+    if (!ok) { json_decref(rows); return NULL; }
+    return rows;
+}
+
+static const char *share_string(json_t *record, const char *key, size_t cap) {
+    json_t *value = json_object_get(record, key);
+    const char *text = json_string_value(value);
+    return text && json_string_length(value) <= cap && strlen(text) == json_string_length(value) ? text : NULL;
+}
+
+static bool share_table_exists(sqlite3 *db) {
+    return sqlite3_table_column_metadata(db, "main", "blood_session_shares", "share",
+                                         NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static json_t *session_share_read(sqlite3 *db, json_t *in, bool go) {
+    const char *id = share_string(in, "id", 128);
+    if (!id || !*id) return NULL;
+    const char *sql = go ? "SELECT share FROM main.sessions WHERE id=?1 AND mode='chat'" :
+        (share_table_exists(db) ? "SELECT x.share FROM main.blood_sessions s "
+         "LEFT JOIN main.blood_session_shares x USING(number) WHERE s.id=?1 AND s.mode='chat'" :
+         "SELECT NULL FROM main.blood_sessions WHERE id=?1 AND mode='chat'");
+    sqlite3_stmt *stmt = NULL;
+    json_t *result = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *value = (const char *)sqlite3_column_text(stmt, 0);
+        size_t len = (size_t)sqlite3_column_bytes(stmt, 0);
+        if (len <= SHARE_CAP && (!value || !memchr(value, '\0', len)))
+            result = json_pack("{s:s}", "share", value ? value : "");
+    }
+    if (sqlite3_finalize(stmt) == SQLITE_OK) return result;
+    json_decref(result);
+    return NULL;
+}
+
+static json_t *session_share_write(sqlite3 *db, json_t *in, bool go) {
+    if (sqlite3_get_autocommit(db) || json_object_size(in) != 3) return NULL;
+    const char *id = share_string(in, "id", 128);
+    const char *expected = share_string(in, "expected", SHARE_CAP);
+    const char *share = share_string(in, "share", SHARE_CAP);
+    if (!id || !*id || !expected || !share || !*share) return NULL;
+    json_t *record = json_loads(share, JSON_REJECT_DUPLICATES, NULL);
+    bool valid = json_string_length(json_object_get(record, "provider")) > 0 &&
+                 json_string_length(json_object_get(record, "id")) > 0;
+    json_decref(record);
+    if (!valid) return NULL;
+    json_t *current = session_share_read(db, in, go);
+    const char *wire = json_string_value(json_object_get(current, "share"));
+    bool unchanged = wire && strcmp(wire, expected) == 0;
+    json_decref(current);
+    if (!unchanged || (!go && !share_table_exists(db) && !sql(db, SHARE_TABLE))) return NULL;
+    const char *statement = go ? "UPDATE main.sessions SET share=?2 WHERE id=?1 AND mode='chat'" :
+        "INSERT INTO main.blood_session_shares(number,share) SELECT number,?2 FROM main.blood_sessions "
+        "WHERE id=?1 AND mode='chat' ON CONFLICT(number) DO UPDATE SET share=excluded.share";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, statement, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 2, share, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1;
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok ? json_object() : NULL;
+}
+
+static bool worktree_table_exists(sqlite3 *db) {
+    return sqlite3_table_column_metadata(db, "main", "blood_session_worktrees", "cwd",
+                                         NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static const char *worktree_column(sqlite3_stmt *st, int col) {
+    const char *value = (const char *)sqlite3_column_text(st, col);
+    if (!value) return "";
+    int bytes = sqlite3_column_bytes(st, col);
+    return bytes <= (int)SESSION_MAX_PATH && !memchr(value, 0, (size_t)bytes) ? value : NULL;
+}
+
+static json_t *session_worktree_read(sqlite3 *db, json_t *in, bool go, bool named, bool usage) {
+    const char *id = share_string(in, "id", 128);
+    if (!id || json_object_size(in) != 1) return NULL;
+    bool has = go || worktree_table_exists(db);
+    if (!has) return usage ? json_array() : json_object();
+    const char *statement = go ? (usage ?
+        "SELECT id,number,COALESCE(name,''),worktree_dir FROM main.sessions "
+        "WHERE id<>?1 AND status='active' AND archived=0 AND length(worktree_dir)>0 ORDER BY updated_at DESC LIMIT 10000" :
+        "SELECT cwd,worktree_dir FROM main.sessions WHERE id=?1 AND mode='chat'") : (usage ? (named ?
+        "SELECT s.id,s.number,COALESCE(n.name,''),w.worktree_dir FROM main.blood_session_worktrees w "
+        "JOIN main.blood_sessions s USING(number) LEFT JOIN main.blood_session_names n USING(number) "
+        "WHERE s.id<>?1 AND length(w.worktree_dir)>0 ORDER BY s.updated_at DESC LIMIT 10000" :
+        "SELECT s.id,s.number,'',w.worktree_dir FROM main.blood_session_worktrees w JOIN main.blood_sessions s USING(number) "
+        "WHERE s.id<>?1 AND length(w.worktree_dir)>0 ORDER BY s.updated_at DESC LIMIT 10000") :
+        "SELECT w.cwd,w.worktree_dir FROM main.blood_sessions s LEFT JOIN main.blood_session_worktrees w USING(number) "
+        "WHERE s.id=?1 AND s.mode='chat'");
+    sqlite3_stmt *st = NULL;
+    json_t *result = NULL;
+    bool ok = false;
+    if (sqlite3_prepare_v2(db, statement, -1, &st, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC) != SQLITE_OK) goto done;
+    if (usage) {
+        result = json_array();
+        if (!result) goto done;
+        int rc;
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            const char *sid = worktree_column(st, 0), *name = worktree_column(st, 2), *dir = worktree_column(st, 3);
+            if (!sid || !name || !dir) goto done;
+            json_t *row = json_pack("{s:s,s:I,s:s,s:s}", "id", sid, "number",
+                (json_int_t)sqlite3_column_int64(st, 1), "name", name, "worktree_dir", dir);
+            if (!row || json_array_append_new(result, row)) goto done;
+        }
+        ok = rc == SQLITE_DONE;
+    } else {
+        int rc = sqlite3_step(st);
+        if (rc == SQLITE_ROW) {
+            const char *cwd = worktree_column(st, 0), *dir = worktree_column(st, 1);
+            if (cwd && dir) result = json_pack("{s:s,s:s}", "cwd", cwd, "worktree_dir", dir);
+            ok = sqlite3_step(st) == SQLITE_DONE;
+        } else if (rc == SQLITE_DONE) { result = json_object(); ok = true; }
+    }
+done:
+    if (sqlite3_finalize(st) == SQLITE_OK && ok) return result;
+    json_decref(result);
+    return NULL;
+}
+
+static json_t *session_worktree_write(sqlite3 *db, json_t *in, bool go) {
+    if (sqlite3_get_autocommit(db) || json_object_size(in) != 3) return NULL;
+    const char *id = share_string(in, "id", 128);
+    const char *cwd = share_string(in, "cwd", SESSION_MAX_PATH);
+    const char *dir = share_string(in, "worktree_dir", SESSION_MAX_PATH);
+    if (!id || !*id || !cwd || *cwd != '/' || !dir || (*dir && strcmp(cwd, dir))) return NULL;
+    if (!go && !worktree_table_exists(db) && !sql(db, WORKTREE_TABLE)) return NULL;
+    const char *statement = go ? "UPDATE main.sessions SET cwd=?2,worktree_dir=NULLIF(?3,'') WHERE id=?1 AND mode='chat'" :
+        "INSERT INTO main.blood_session_worktrees(number,cwd,worktree_dir) "
+        "SELECT number,?2,?3 FROM main.blood_sessions WHERE id=?1 AND mode='chat' "
+        "ON CONFLICT(number) DO UPDATE SET cwd=excluded.cwd,worktree_dir=excluded.worktree_dir";
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(db, statement, -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(st, 2, cwd, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_bind_text(st, 3, dir, -1, SQLITE_STATIC) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE &&
+        sqlite3_changes(db) == 1;
+    return sqlite3_finalize(st) == SQLITE_OK && ok ? json_object() : NULL;
+}
+
 uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
                          size_t path_n, const uint8_t *payload, size_t payload_n,
                          uint8_t *out, size_t cap) {
     if (!out || !cap) return 0;
     const struct session_op *operation = find_op(op, op_n);
-    if (!operation || !path || !path_n || path_n > SESSION_MAX_PATH ||
-        memchr(path, '\0', path_n) || !bounded_request(payload, payload_n))
+    if (!operation || !path || !path_n || path_n > SESSION_MAX_PATH) return error_reply(out, cap, NULL);
+    size_t packet_cap = operation->kind == SESSION_UNSENT_WRITE ? 8u * 1024u * 1024u :
+        !strcmp(operation->name, "agent_put") ? 4u * 1024u * 1024u : SESSION_MAX_PACKET;
+    if (memchr(path, '\0', path_n) || !bounded_request(payload, payload_n, packet_cap,
+            (!strcmp(operation->name, "agent_watch_put") || !strcmp(operation->name, "agent_wake_claim")) ? 3u : 2u))
         return error_reply(out, cap, NULL);
 
     const bool inspect = operation->kind == SESSION_INSPECT;
-    const bool write = !inspect && operation->kind != SESSION_READ;
+    const bool agent_op = operation->kind == SESSION_AGENT_READ || operation->kind == SESSION_AGENT_WRITE;
+    const bool recall = operation->kind == SESSION_RECALL;
+    const bool goal_op = operation->kind == SESSION_GOAL_READ || operation->kind == SESSION_GOAL_WRITE;
+    const bool share_op = operation->kind == SESSION_SHARE_READ || operation->kind == SESSION_SHARE_WRITE;
+    const bool tree_op = operation->kind == SESSION_BRANCH_PATHS;
+    const bool unsent_op = operation->kind == SESSION_UNSENT_READ || operation->kind == SESSION_UNSENT_WRITE;
+    const bool worktree_op = operation->kind == SESSION_WORKTREE_READ || operation->kind == SESSION_WORKTREE_WRITE;
+    const bool write = !tree_op && operation->kind != SESSION_UNSENT_READ && operation->kind != SESSION_WORKTREE_READ && operation->kind != SESSION_SHARE_READ && operation->kind != SESSION_GOAL_READ && !recall && !inspect && operation->kind != SESSION_READ && operation->kind != SESSION_AGENT_READ;
     const bool recovery_show = !strcmp(operation->name, "continuity_show");
     const char *legacy_op = operation->name + (inspect ? sizeof("inspect_") - 1 : 0);
     struct reply_buffer reply = {out, cap < operation->reply_cap ? cap : operation->reply_cap, 1};
@@ -334,12 +604,15 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
     bool created = false, ok = false, go_store=false;
     const char *err = NULL;
     if (!json_is_object(in)) goto done;
-    bool create = false;
+    bool create = false, child_lifecycle = false, time_grounded = false;
     const char *agent = NULL;
-    if (operation->kind == SESSION_RESERVE || operation->kind == SESSION_CONTINUITY_BRANCH) {
+    if (operation->kind == SESSION_AGENT_WRITE) {
+        create = !strcmp(operation->name, "agent_put");
+    } else if (operation->kind == SESSION_RESERVE || operation->kind == SESSION_CONTINUITY_BRANCH) {
         json_t *owner = json_object_get(in, "agent");
-        if (json_object_size(in) != 3 || !valid_agent(owner)) goto done;
         create = operation->kind == SESSION_RESERVE;
+        child_lifecycle = create && json_is_true(json_object_get(in, "child_lifecycle"));
+        if (json_object_size(in) != (child_lifecycle ? 4u : 3u) || !valid_agent(owner)) goto done;
         if (json_string_length(owner)) agent = json_string_value(owner);
     } else if (operation->kind == SESSION_BRANCH && json_object_size(in) != 2) {
         goto done;
@@ -349,7 +622,11 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         json_t *input_tokens = json_object_get(in, "input_tokens");
         json_t *output_tokens = json_object_get(in, "output_tokens");
         json_t *owner = json_object_get(in, "agent");
-        if (json_object_size(in) != (append ? 14 : 12) || !json_is_string(id) || !json_is_string(owner) ||
+        json_t *start = json_object_get(in, "conversation_start");
+        time_grounded = start != NULL;
+        if (json_object_size(in) != (size_t)((append ? 14 : 12) + time_grounded) ||
+            (start && (!json_is_string(start) || !json_string_length(start) || json_string_length(start) > 256)) ||
+            !json_is_string(id) || !json_is_string(owner) ||
             (append ? (!json_string_length(id) || json_string_length(owner) ||
                        !json_is_integer(json_object_get(in, "expected_turns")))
                     : json_object_get(in, "expected_turns") != NULL) ||
@@ -383,19 +660,19 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         struct stat identity;
         bool named = false;
         if (!private_identity(absolute, &identity)) goto done;
-        // A fresh installed chat needs a canonical store: the private v1/v2
-        // schema has no owner field. Never convert or claim legacy rows here.
-        if (created && agent) go_store = true;
+        // Managed child and installed chat state need the canonical Go schema.
+        // Never convert or claim a legacy store implicitly.
+        if (created && (agent || agent_op || child_lifecycle || time_grounded)) go_store = true;
         if (!created) {
             if (!open_db(absolute, false, &db) || !same_file(absolute, &identity) ||
                 !sql(db, "BEGIN"))
                 goto done;
             go_store = db_table(db,"schema_version")==1;
             if(go_store){
-                if (db_current(db, "sessions") || (!write && !inspect && db_projection(db)))
+                if (db_current(db, "sessions") || (!unsent_op && !worktree_op && !tree_op && !recall && !agent_op && !goal_op && !share_op && !write && !inspect && db_projection(db)))
                     goto done;
                 named=true;
-            }else if(!verify_store(db,&named))goto done;
+            }else if(recall || agent_op || !verify_store(db,&named))goto done;
             if (write) {
                 if (!sql(db, "COMMIT")) goto done;
                 close_db(db);
@@ -407,9 +684,21 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             if (!same_file(absolute, &identity) || !open_db(absolute, true, &db) ||
                 !same_file(absolute, &identity) || !sql(db, "BEGIN IMMEDIATE") ||
                 (created && (go_store ? db_fresh(db, "sessions") != 0 : !init_store(db))) ||
-                (go_store ? db_projection(db)!=0 : !verify_store(db, &named)))
+                (go_store ? ((agent_op || goal_op || share_op || worktree_op || unsent_op) ? db_current(db, "sessions") != 0 : db_projection(db) != 0)
+                          : !verify_store(db, &named)))
                 goto done;
-            if (operation->kind == SESSION_RENAME) {
+            if (unsent_op) {
+                sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1024u * 1024u);
+                result = session_unsent(db, operation->name, in, go_store, reply.cap - 1);
+            } else if (agent_op) {
+                result = session_agent_runs(db, operation->name, in, reply.cap - 1);
+            } else if (operation->kind == SESSION_WORKTREE_WRITE) {
+                result = session_worktree_write(db, in, go_store);
+            } else if (operation->kind == SESSION_SHARE_WRITE) {
+                result = session_share_write(db, in, go_store);
+            } else if (operation->kind == SESSION_GOAL_WRITE) {
+                result = session_goal_write(db, in, go_store);
+            } else if (operation->kind == SESSION_RENAME) {
                 /* Upgrade and rename are one transaction, including reply validation. */
                 if (!named && !enable_names(db)) goto done;
                 result = session_rename_write(db, in, &err);
@@ -426,19 +715,47 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
                 }
                 result = session_write(db, in, &err);
             }
+        } else if (unsent_op) {
+            sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1024u * 1024u);
+            result = session_unsent(db, operation->name, in, go_store, reply.cap - 1);
+        } else if (worktree_op) {
+            result = session_worktree_read(db, in, go_store, named, !strcmp(operation->name, "worktree_in_use"));
+        } else if (tree_op) {
+            result = branch_paths(db, in, go_store, named);
+        } else if (operation->kind == SESSION_SHARE_READ) {
+            if (json_object_size(in) == 1) result = session_share_read(db, in, go_store);
+        } else if (operation->kind == SESSION_GOAL_READ) {
+            const char *id = json_string_value(json_object_get(in, "id"));
+            if (id && json_object_size(in) == 1) result = session_goal_read(db, id, go_store);
+        } else if (recall) {
+            result = session_recall(db, in, !strcmp(operation->name, "recall_probe"));
+        } else if (agent_op) {
+            result = session_agent_runs(db, operation->name, in, reply.cap - 1);
         } else if (go_store && inspect) {
             result = session_inspect_go(db, operation->name, in, reply.cap - 1, &err);
         } else {
+            if (sqlite3_create_function_v2(db, "blood_goal_present", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                    go_store ? db : NULL, session_goal_present, NULL, NULL, NULL) != SQLITE_OK) goto done;
+            if (sqlite3_create_function_v2(db, "blood_unsent_present", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+                    go_store ? db : NULL, session_unsent_present, NULL, NULL, NULL) != SQLITE_OK) goto done;
             if (recovery_show && sqlite3_create_function_v2(db, "blood_continuity_present", 1,
                     SQLITE_UTF8 | SQLITE_DIRECTONLY, absolute, continuity_present, NULL, NULL, NULL) != SQLITE_OK)
                 goto done;
             result = session_read(db, legacy_op, in, reply.cap - 1, &err, named);
+            if (result && go_store && (recovery_show || !strcmp(legacy_op, "show"))) {
+                const char *id = json_string_value(json_object_get(json_object_get(result, "session"), "id"));
+                json_t *start = id ? session_start_read(db, id) : NULL;
+                if (start && json_object_set_new(result, "conversation_start", start)) goto done;
+            }
         }
     }
 
-    if (!result || (write && go_store && db_flush(db, agent)) || (write && !bounded_file(db))) goto done;
+    bool branch = operation->kind == SESSION_BRANCH || operation->kind == SESSION_CONTINUITY_BRANCH;
+    if (!result || (write && go_store && !agent_op && !goal_op && !share_op && !worktree_op && !unsent_op &&
+                    db_flush_with_start(db, agent, (branch || time_grounded) ? in : NULL, result, branch)) ||
+        (branch && !branch_record(db, in, result, go_store)) || (write && !bounded_file(db))) goto done;
     /* Check encoding and size before committing a write; never retry it. */
-    if (json_dump_callback(result, append_reply, &reply, JSON_COMPACT) != 0) {
+    if (json_dump_callback(result, append_reply, &reply, JSON_COMPACT | (agent_op ? JSON_ENCODE_ANY : 0)) != 0) {
         err = SESSION_ERR_TOO_LARGE;
         goto done;
     }

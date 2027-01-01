@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define BACKGROUND_STEER_ENV "TERM_LLM_B3_STEER"
+#define BACKGROUND_STEER_ENV "TERM_LLM_BACKGROUND_STEER"
 enum { BACKGROUND_STEER_FD = 6, BACKGROUND_STEER_LIMIT = 8192 };
 typedef struct background_steer background_steer;
 

@@ -10,7 +10,7 @@ import sys
 import threading
 
 from continuity_fixture import MODEL, SYSTEM
-from recovery_fixture import (B5BFixture, calls, confirm_continuity, enable_profile, hard_kill,
+from recovery_fixture import (RecoveryFixture, calls, confirm_continuity, enable_profile, hard_kill,
                          last_user, replay, require_binary, send, tool_names, watch_effect,
                          wire_route)
 
@@ -57,7 +57,7 @@ def check_recovery(body, *, prior, spec, never_finished, status="completed"):
     assert spec[2]['path'] in action_lines[0], action_lines
     assert '(no saved final exchange)' in action_lines[0], action_lines
     serialized = json.dumps(body['input'])
-    for excluded in (spec[2]['old_text'], spec[2]['new_text'], never_finished, 'Edited file: replaced'):
+    for excluded in (spec[2]['old_text'], spec[2]['new_text'], never_finished, ': replaced 1 lines with 1 lines.'):
         assert excluded not in serialized, excluded
     visible = [(item['role'], item.get('content')) for item in body['input']
                if item.get('role') in ('user', 'assistant')]
@@ -92,7 +92,7 @@ def journey(binary, *, prior):
             return calls(original)
         if index == first + 1:
             assert prompt == INTERRUPTED
-            assert replay(body, original) == 'Edited file: replaced 1 lines with 1 lines.'
+            assert replay(body, original) == f'Edited {(fx.cwd / name).resolve()}: replaced 1 lines with 1 lines.'
             # The edit has returned to the program; no assistant answer (not
             # even HTTP response headers) is sent until the PTY is reaped.
             parked.set()
@@ -109,7 +109,7 @@ def journey(binary, *, prior):
         assert 'denied' in replay(body, next_edit).lower()
         return LATER_REPLY
 
-    with B5BFixture(binary, peer, enabled=(TOOL,)) as fx:
+    with RecoveryFixture(binary, peer, enabled=(TOOL,)) as fx:
         target = fx.cwd / name
         target.write_text(initial_contents, encoding='utf-8')
         good_messages, prior_sid = [], None
@@ -216,7 +216,7 @@ def lost_receipt(binary):
         assert 'action edit_file: outcome_unknown' in note and 'edit_file: completed' not in note
         return RECOVERED_REPLY
 
-    with B5BFixture(binary, peer, enabled=(TOOL,)) as fx:
+    with RecoveryFixture(binary, peer, enabled=(TOOL,)) as fx:
         target = fx.cwd / spec[2]['path']
         target.write_text('Before\n')
         with watch_effect(target) as effects:

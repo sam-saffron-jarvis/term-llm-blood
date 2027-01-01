@@ -6,9 +6,9 @@ from http.server import BaseHTTPRequestHandler
 from proxy_fixture import Proxy
 
 
-PROMPT = 'a24-synthetic-request-text'
-REPLY = 'a24-synthetic-response-text'
-PRIVATE = 'a24-synthetic-usage-text'
+PROMPT = 'synthetic-request-text'
+REPLY = 'synthetic-response-text'
+PRIVATE = 'synthetic-usage-text'
 
 
 class Completion(BaseHTTPRequestHandler):
@@ -21,7 +21,7 @@ class Completion(BaseHTTPRequestHandler):
             return
         self.rfile.read(int(self.headers['Content-Length']))
         body = json.dumps({
-            'id': 'chatcmpl-a24', 'object': 'chat.completion',
+            'id': 'chatcmpl', 'object': 'chat.completion',
             'created': 1, 'model': 'gpt-4o-mini',
             'choices': [{'index': 0, 'finish_reason': 'stop',
                          'message': {'role': 'assistant', 'content': REPLY}}],

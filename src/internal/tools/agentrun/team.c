@@ -306,8 +306,8 @@ static bool member_metadata(struct member *member, json_t *row, size_t index) {
     const char *id = bounded_string(job, "id", sizeof member->id - 1);
     json_t *worker = json_object_get(job, "member");
     json_t *route = selector ? gpt_model(selector, NULL) : NULL;
-    const char *effective_model = lt_str(route, "model");
-    const char *effective_effort = lt_str(json_object_get(route, "reasoning"), "effort");
+    const char *effective_model = tool_str(route, "model");
+    const char *effective_effort = tool_str(json_object_get(route, "reasoning"), "effort");
     bool exact = json_object_size(job) == 9 && id && !strcmp(id, member->id) &&
                  json_is_integer(worker) && json_integer_value(worker) == (json_int_t)(index + 1) &&
                  effective_model && effective_effort && !strcmp(effective_model, model) && !strcmp(effective_effort, effort);
@@ -383,7 +383,7 @@ static size_t start(const uint8_t *payload, size_t len, uint64_t slot, uint8_t *
     pending.number = serial + 1;
     snprintf(pending.handle, sizeof pending.handle, "team-%" PRIu64, pending.number);
     if (strlen(pending.handle) >= cap) goto fail;
-    pending.proc = sw_proc_team_create(lt_img_root(), slot ? (int)(slot - 1) : -1, count);
+    pending.proc = sw_proc_team_create(tool_img_root(), slot ? (int)(slot - 1) : -1, count);
     pending.board = sw_board_create();
     error = "background team launcher unavailable";
     if (!pending.proc || pending.board < 0 || !seed_board(&pending)) goto fail;
@@ -401,7 +401,7 @@ static size_t start(const uint8_t *payload, size_t len, uint64_t slot, uint8_t *
     team->status = RUNNING;
     team->deadline = now_ms() + MEMBER_DEADLINE_MS;
     for (size_t i = 0; i < count; ++i) {
-        const char *job = lt_str(json_array_get(jobs, i), "job");
+        const char *job = tool_str(json_array_get(jobs, i), "job");
         bool started = sw_proc_team_spawn(team->proc, i, (const uint8_t *)job, strlen(job), team->board, fds[i]);
         close(fds[i]);
         fds[i] = -1;
@@ -430,17 +430,17 @@ static bool op_is(const uint8_t *op, size_t n, const char *name) {
 
 size_t background_team_dispatch(const uint8_t *op, size_t op_len, const uint8_t *payload,
                         size_t len, uint64_t slot, uint8_t *out, size_t cap) {
-    if (op_is(op, op_len, "b3_team_start")) return start(payload, len, slot, out, cap);
-    if (op_is(op, op_len, "b3_team_tick") && !len && !slot) {
+    if (op_is(op, op_len, "background_team_start")) return start(payload, len, slot, out, cap);
+    if (op_is(op, op_len, "background_team_tick") && !len && !slot) {
         tick();
         return sw_packet(true, NULL, 0, out, cap);
     }
-    if (op_is(op, op_len, "b3_team_busy") && !len && !slot)
+    if (op_is(op, op_len, "background_team_busy") && !len && !slot)
         return sw_packet(true, background_team_busy() ? "1" : "0", 1, out, cap);
     // Only called on chat exit, after reset has disarmed all deliveries.
     // Drain TERM, then escalate through the same nonblocking tick as cancel.
     // The workers also carry PDEATHSIG in case the parent itself is lost.
-    if (op_is(op, op_len, "b3_team_drain") && !len && !slot) {
+    if (op_is(op, op_len, "background_team_drain") && !len && !slot) {
         const struct timespec pause = {.tv_nsec = 10000000};
         for (unsigned attempt = 0; attempt < 75; ++attempt) {
             tick();
@@ -451,7 +451,7 @@ size_t background_team_dispatch(const uint8_t *op, size_t op_len, const uint8_t 
         }
         return sw_error("team cleanup deadline exceeded", out, cap);
     }
-    if (op_is(op, op_len, "b3_team_reset") && !len && !slot) {
+    if (op_is(op, op_len, "background_team_reset") && !len && !slot) {
         uint64_t now = now_ms();
         for (size_t i = 0; i < TEAM_LIMIT; ++i) {
             struct team *team = &teams[i];
@@ -464,7 +464,7 @@ size_t background_team_dispatch(const uint8_t *op, size_t op_len, const uint8_t 
         tick();
         return sw_packet(true, NULL, 0, out, cap);
     }
-    bool steer = op_is(op, op_len, "b3_team_steer");
+    bool steer = op_is(op, op_len, "background_team_steer");
     if (!payload || !len || (!steer && slot)) return sw_error("invalid background team operation", out, cap);
     const uint8_t *split = steer ? memchr(payload, '\n', len) : NULL;
     if (steer && !split) return sw_error("invalid background team steering request", out, cap);
@@ -472,12 +472,12 @@ size_t background_team_dispatch(const uint8_t *op, size_t op_len, const uint8_t 
     tick();
     struct team *team = find_team(payload, head);
     if (!team) return sw_error("unknown background team handle", out, cap);
-    if (op_is(op, op_len, "b3_team_status")) return reply_team(team, false, 0, 0, out, cap);
-    if (op_is(op, op_len, "b3_team_receipt")) {
+    if (op_is(op, op_len, "background_team_status")) return reply_team(team, false, 0, 0, out, cap);
+    if (op_is(op, op_len, "background_team_receipt")) {
         if (team->proc) return sw_error("background team has not finished", out, cap);
         return reply_team(team, true, 0, 0, out, cap);
     }
-    if (op_is(op, op_len, "b3_team_cancel")) {
+    if (op_is(op, op_len, "background_team_cancel")) {
         if (!team->proc) return sw_error("background team is not running", out, cap);
         stop_team(team, CANCELLED, "background team cancelled", now_ms());
         background_event_suppress(team->handle, GENERATION);

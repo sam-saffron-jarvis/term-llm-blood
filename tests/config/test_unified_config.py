@@ -166,7 +166,8 @@ class UnifiedConfigTests(unittest.TestCase):
         before = len(ollama.requests)
         result = self.cli(*root_flags, "ask", ASK_PROMPT, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, ASK_REPLY + "\n")
+        # Go plain-text ask commits the reply and a final spacer on Done.
+        self.assertEqual(result.stdout, ASK_REPLY + "\n\n")
         self.assertEqual(result.stderr, "")
         self.assertEqual(ollama.errors, [])
         self.assertEqual(len(ollama.requests), before + 1)

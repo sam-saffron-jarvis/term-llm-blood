@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A50: reconnect to one gated answer with the same fixture on both CLIs."""
+"""Reconnect to one gated answer with the same fixture on both CLIs."""
 from contextlib import closing
 import json
 from pathlib import Path

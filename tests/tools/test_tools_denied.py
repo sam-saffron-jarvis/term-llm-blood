@@ -116,8 +116,8 @@ def check():
 
         # Turn two replays the assistant calls and both error results with ids.
         messages = second.get("messages") or []
-        assert [m.get("role") for m in messages] == ["user", "assistant", "tool", "tool"], messages
-        assistant, write_result, shell_result = messages[1:]
+        assert [m.get("role") for m in messages] == ["system", "user", "assistant", "tool", "tool"], messages
+        assistant, write_result, shell_result = messages[2:]
         calls = assistant.get("tool_calls") or []
         by_name = {call.get("function", {}).get("name"): call for call in calls}
         assert set(by_name) == {"write_file", "shell"}, calls

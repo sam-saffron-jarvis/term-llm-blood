@@ -7,7 +7,7 @@ from opencode_fixture import OC, call
 
 TOOL = "suggest_commands"
 PROMPT = 'Create the "print only" fixture marker'
-MARKER = "a12-exec-marker.txt"
+MARKER = "exec-marker.txt"
 COMMAND = f"touch {MARKER}"
 
 

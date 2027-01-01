@@ -56,23 +56,23 @@ const char *named_job_tools_check_launch(const char *cwd, const char *cfg, const
 }
 
 static bool open_scope(json_t *req) {
-    const char *cwd = lt_str(req, "cwd"), *cfg = lt_str(req, "config");
-    if (opened || lt_config || !json_is_object(req) || json_object_size(req) != 2 ||
+    const char *cwd = tool_str(req, "cwd"), *cfg = tool_str(req, "config");
+    if (opened || tool_config || !json_is_object(req) || json_object_size(req) != 2 ||
         !cwd || strlen(cwd) != json_string_length(json_object_get(req, "cwd")) ||
         !cfg || strlen(cfg) != json_string_length(json_object_get(req, "config")) ||
         !getcwd(root, sizeof root) || strcmp(cwd, root) || !outside_private(root, cfg, config_path))
         return false;
     int fd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return false;
-    if (lt_child_root_valid(fd, root)) {
-        lt_config = config_path;
-        lt_config_child_protect_init();
-        if (!lt_config_read_protected(root, fd)) {
+    if (tool_child_root_valid(fd, root)) {
+        tool_config = config_path;
+        tool_config_child_protect_init();
+        if (!tool_config_read_protected(root, fd)) {
             rootfd = fd;
             opened = true;
             return true;
         }
-        lt_config = NULL;
+        tool_config = NULL;
     }
     close(fd);
     return false;
@@ -101,7 +101,7 @@ uint64_t term_named_job_tools(uint64_t op, const uint8_t *raw, size_t len, uint8
         if (len || rootfd < 0) return 0;
         close(rootfd);
         rootfd = -1;
-        lt_config = NULL;
+        tool_config = NULL;
         return reply("", true, out, cap);
     }
     json_t *args = len ? json_loadb((const char *)raw, len, JSON_REJECT_DUPLICATES, NULL) : NULL;

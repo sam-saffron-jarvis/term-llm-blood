@@ -11,11 +11,11 @@ import tempfile
 import wave
 
 
-CANARY = 'a47-synthetic-route-marker'
-TOKEN_VAR = 'A47_SYNTHETIC_DEFERRED_TOKEN'
+CANARY = 'synthetic-route-marker'
+TOKEN_VAR = 'SYNTHETIC_DEFERRED_TOKEN'
 DEFERRED_TOKEN = '${' + TOKEN_VAR + '}'
 LITERAL_TOKEN = CANARY + '-literal'
-HEADER = 'X-A47-Synthetic-Fixture'
+HEADER = 'X-Synthetic-Fixture'
 
 
 def loopback_origin(listener):
@@ -122,6 +122,6 @@ if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a47-route-policy-') as temp:
+    with tempfile.TemporaryDirectory(prefix='route-policy-') as temp:
         main(binary, Path(temp))
     print('OK: forbidden transcription route settings are rejected without dialing')

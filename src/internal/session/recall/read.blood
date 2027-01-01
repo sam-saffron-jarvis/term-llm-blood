@@ -1,0 +1,284 @@
+namespace session.recall
+
+@derive(std.Json)
+priv struct Item {
+    @std.Json(omit_empty) ref: str = "",
+    @std.Json(omit_empty) role: str = "",
+    time: str,
+    @std.Json(omit_empty) text: str = "",
+    @std.Json(omit_empty) chars: Option<u64> = .None,
+    @std.Json(omit_empty) preview: str = "",
+    @std.Json(omit_empty) tool: str = "",
+    @std.Json(omit_empty) status: str = "",
+    @std.Json(omit_empty) clipped: Option<bool> = .None,
+    @std.Json(omit_empty) redacted: Option<bool> = .None,
+    @std.Json(omit_empty) before_compaction: Option<bool> = .None,
+    @std.Json(omit_empty) cut_before: Option<bool> = .None,
+    @std.Json(omit_empty) cut_after: Option<bool> = .None,
+}
+
+priv struct Entry {
+    id: i64,
+    sequence: i64,
+    part: u64 = 0,
+    hash: str,
+    item: Item,
+}
+
+@derive(std.Json)
+priv struct ReadPage {
+    scope: str = "current",
+    view: str,
+    items: Vec<Item> = [],
+    @std.Json(omit_empty) older: str = "",
+    @std.Json(omit_empty) newer: str = "",
+    @std.Json(omit_empty) partial: Option<bool> = .None,
+    @std.Json(omit_empty) hint: str = "",
+}
+
+priv fn receipt_view(rows: [Row], at: u64, call: Receipt, partial: bool) -> str {
+    let stop = std.num.min(rows.len(), at + 129)
+    if call.id.is_empty() { return "unknown" }
+    for i in at+1..stop {
+        let row = rows[i]
+        if row.role == "tool" {
+            for p in parts(row.parts) {
+                if p.kind != "tool_result" { continue }
+                if p.result is .Some(res) {
+                    if res.id == call.id && res.name != "session_read" && res.name != "session_search" {
+                        return if res.is_error { "reported_error" } else { "completed" }
+                    }
+                }
+            }
+        } else {
+            for p in parts(row.parts) {
+                if p.kind == "text" && synthetic(row.role,row.client,p.text) { continue }
+                return "unknown"
+            }
+        }
+    }
+    if partial || stop < rows.len() { "" } else { "unknown" }
+}
+
+priv fn read_entries(rows: [Row], boundary: i64, view: str, partial: bool) -> (Vec<Entry>,bool) {
+    let out: Vec<Entry> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let before = yes(row.sequence < boundary)
+        if view == "tools" {
+            if row.role != "assistant" { continue }
+            let list = parts(row.parts)
+            for j in 0..list.len() {
+                let p = list[j]
+                if p.kind != "tool_call" { continue }
+                let .Some(call) = p.call else { continue }
+                if call.name.is_empty() || call.name == "session_read" || call.name == "session_search" { continue }
+                let status = receipt_view(rows,i,call,partial)
+                if status.is_empty() { return ([],true) }
+                let tool = clip(redact(call.name),128)
+                out.push(Entry { id: row.id, sequence: row.sequence, part: j, hash: digest("$tool\0${call.id}"),
+                    item: Item { tool: move tool, status: move status, time: row.time.clone(), before_compaction: before } })
+            }
+            continue
+        }
+        if view == "prompts" && row.role != "user" { continue }
+        let (text, redacted) = project(row)
+        if text.is_empty() { continue }
+        let item = Item { ref: reference(row.id,text,0), time: row.time.clone(), redacted: yes(redacted), before_compaction: before }
+        if view == "prompts" {
+            let count: u64 = 0
+            for _ in text.chars() { count += 1 }
+            item.chars = .Some(count)
+            item.preview = clip(text,140)
+            item.clipped = yes(item.preview.len() < text.len())
+        } else {
+            item.role = row.role.clone()
+            item.text = text.clone()
+        }
+        out.push(Entry { id: row.id, sequence: row.sequence, hash: digest(text), item: move item })
+    }
+    (move out,partial)
+}
+
+priv fn extent(e: Entry) -> u64 { if e.item.text.is_empty() { 1 } else { e.item.text.len() } }
+
+priv fn chunk(e: Entry, start: u64, end: u64) -> Item {
+    let item = e.item.clone()
+    if item.text.is_empty() { return item }
+    if start > 0 { item.ref = reference(e.id,item.text,start) }
+    item.cut_before = yes(start > 0)
+    item.cut_after = yes(end < item.text.len())
+    item.text = item.text[start..end].clone()
+    item
+}
+
+priv fn append_fit(mut page: ReadPage, e: Entry, start: u64, end: u64, older: bool, budget: u64) -> bool {
+    let item = chunk(e,start,end)
+    if std.json.encode(page).len() + std.json.encode(item).len() + 1 > budget { return false }
+    if older {
+        let list: Vec<Item> = [move item]
+        for previous in page.items { list.push(previous.clone()) }
+        page.items = move list
+    } else { page.items.push(move item) }
+    true
+}
+
+priv fn page_cursor(mut run: Run, seed: str, e: Entry, req: Request, offset: u64, older: bool) -> str {
+    let token = random_cursor(seed,if older { "older" } else { "newer" })
+    remember(mut run,token,PagePosition { request: req.clone(), id: e.id, sequence: e.sequence, part: e.part,
+        hash: e.hash.clone(), offset, older })
+    token
+}
+
+priv fn read_page(mut run: Run, input: Request, from: Option<PagePosition>, budget: u64) -> str needs { session.Native } {
+    let req = if from is .Some(pos) { pos.request.clone() } else { input.clone() }
+    if req.view.is_empty() { req.view = "conversation" }
+    let prompts = req.view == "prompts"
+    let tool_view = req.view == "tools"
+    let max: u64 = if prompts { 50 } else { 20 }
+    if req.limit > max || (!prompts && !tool_view && req.view != "conversation") { return problem("invalid_args","Choose a supported view and limit.") }
+    if req.limit == 0 { req.limit = if prompts { 40 } else { 7 } }
+    let at = req.at.clone()
+    let explicit_ref = from.is_none() && !at.is_empty() && at != "latest" && at != "start" && at != "last_compaction"
+    let loc: Option<Ref> = .None
+    if explicit_ref {
+        if req.view != "conversation" { return problem("invalid_args","Open a ref in conversation view.") }
+        let .Some(r) = parse_ref(at) else { return problem("stale_ref","Repeat the lookup for this ref.") }
+        if !req.session_id.is_empty() && req.session_id != r.session_id { return problem("invalid_args","The session ID must match the ref.") }
+        req.session_id = r.session_id.clone()
+        loc = .Some(move r)
+    }
+    if !req.session_id.is_empty() { return problem("unavailable","This chat or view is not available here.") }
+    let anchor = if from is .Some(pos) { pos.id } else if loc is .Some(r) { r.id } else { 0 }
+    let edge = if anchor != 0 { "anchor" } else if at == "start" { "start" } else if at == "last_compaction" { "boundary" } else { "latest" }
+    let .Ok(snapshot) = source(run.access,edge,0,anchor,tool_view) else { return problem("unavailable","Cannot read this conversation.") }
+    let reverse = edge == "latest" || edge == "boundary"
+    let rows: Vec<Row> = []
+    for i in 0..snapshot.rows.len() {
+        let j = if reverse { snapshot.rows.len() - 1 - i } else { i }
+        rows.push(snapshot.rows[j].clone())
+    }
+    let boundary_position = rows.len()
+    if edge == "boundary" {
+        if source(run.access,"after",snapshot.boundary,0,tool_view) is .Ok(next) {
+            if next.boundary == snapshot.boundary {
+                for row in next.rows { rows.push(row.clone()) }
+            }
+        }
+    }
+    let (entries,partial) = read_entries(rows.view_of(),snapshot.boundary,req.view,snapshot.partial)
+    let page = ReadPage { view: req.view.clone(), partial: yes(partial),
+        hint: if partial { "Read incomplete. Try an anchor or a narrower view." } else { "" } }
+    let focus: u64 = 0
+    let backward = reverse
+    let offset: u64 = 0
+    if anchor != 0 {
+        let found = false
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if e.id != anchor { continue }
+            if from is .Some(pos) {
+                if e.sequence != pos.sequence || e.part != pos.part || e.hash != pos.hash { continue }
+                backward = pos.older
+                offset = pos.offset
+            } else if loc is .Some(r) {
+                offset = r.offset ?? 0
+                if e.hash != r.hash || offset >= extent(e) { continue }
+            }
+            if offset > extent(e) || (!e.item.text.is_empty() && !e.item.text.is_char_boundary(offset)) { continue }
+            found = true
+            focus = i
+            break
+        }
+        if !found { return problem(if explicit_ref { "stale_ref" } else { "stale_cursor" },"Repeat the original lookup.") }
+    } else if backward {
+        focus = entries.len()
+        if edge == "boundary" {
+            if boundary_position == 0 { focus = 0 }
+            else {
+                while focus > 0 && entries[focus-1].sequence >= snapshot.boundary { focus -= 1 }
+            }
+        }
+        if focus == 0 {
+            if !entries.is_empty() { page.newer = page_cursor(mut run,snapshot.seed,entries[0],req,0,false) }
+            return std.json.encode(page)
+        }
+        focus -= 1
+        offset = extent(entries[focus])
+    }
+    if entries.is_empty() { return std.json.encode(page) }
+    if !explicit_ref && backward && offset == 0 {
+        if focus == 0 { return std.json.encode(page) }
+        focus -= 1
+        offset = extent(entries[focus])
+    } else if !explicit_ref && !backward && offset == extent(entries[focus]) {
+        focus += 1
+        offset = 0
+        if focus == entries.len() { return std.json.encode(page) }
+    }
+    let first = entries[focus]
+    let extent_first = extent(first)
+    let lo = if !explicit_ref && !backward { offset } else { 0 }
+    let hi = if !explicit_ref && backward { offset } else { extent_first }
+    let fit_budget = if budget > 84 { budget - 84 } else { return BUDGET }
+    if !append_fit(mut page,first,lo,hi,false,fit_budget) {
+        if first.item.text.is_empty() { return BUDGET }
+        let text = first.item.text
+        let width = std.num.min(hi-lo,fit_budget)
+        let fitted = false
+        while width > 0 {
+            let start = if explicit_ref { std.num.min(if offset > width/2 { offset - width/2 } else { 0 }, extent_first-width) }
+                else if backward { hi - width } else { lo }
+            let end = std.num.min(hi,start+width)
+            let left = text.floor_char_boundary(start)
+            let right = text.floor_char_boundary(end)
+            if left < right && append_fit(mut page,first,left,right,false,fit_budget) {
+                lo = left
+                hi = right
+                fitted = true
+                break
+            }
+            width /= 2
+        }
+        if !fitted { return BUDGET }
+    }
+    let earliest = focus
+    let latest = focus
+    let older = (backward || explicit_ref) && lo == 0
+    let newer = (!backward || explicit_ref) && hi == extent_first
+    while page.items.len() < req.limit && (older || newer) {
+        if older {
+            if earliest > 0 && append_fit(mut page,entries[earliest-1],0,extent(entries[earliest-1]),true,fit_budget) {
+                earliest -= 1
+            } else { older = false }
+        }
+        if newer && page.items.len() < req.limit {
+            if latest + 1 < entries.len() && append_fit(mut page,entries[latest+1],0,extent(entries[latest+1]),false,fit_budget) {
+                latest += 1
+            } else { newer = false }
+        }
+    }
+    let start = if earliest == focus { lo } else { 0 }
+    let end = if latest == focus { hi } else { extent(entries[latest]) }
+    if start > 0 || earliest > 0 || (reverse && partial) { page.older = page_cursor(mut run,snapshot.seed,entries[earliest],req,start,true) }
+    if end < extent(entries[latest]) || latest + 1 < entries.len() || (!reverse && partial) {
+        page.newer = page_cursor(mut run,snapshot.seed,entries[latest],req,end,false)
+    }
+    std.json.encode(page)
+}
+
+test "recall tools view reads status only and excludes recall calls" {
+    let rows: Vec<Row> = [
+        Row { id: 1, sequence: 0, role: "assistant", time: "2026-01-01T00:00:00Z", client: "",
+            parts: r#"[{"Type":"tool_call","ToolCall":{"Name":"read_file","ID":"private-id","Arguments":{"name":"private-arg"}}},{"Type":"tool_call","ToolCall":{"Name":"session_read","ID":"private-recall"}}]"# },
+        Row { id: 2, sequence: 1, role: "tool", time: "2026-01-01T00:00:00Z", client: "",
+            parts: r#"[{"Type":"tool_result","ToolResult":{"ID":"private-id","IsError":true,"Content":"private-content"}}]"# },
+    ]
+    let (entries,partial) = read_entries(rows.view_of(),2,"tools",false)
+    assert !partial && entries.len() == 1
+    let wire = std.json.encode(entries[0].item)
+    assert wire.contains(r#""tool":"read_file""#) && wire.contains(r#""status":"reported_error""#)
+    assert !wire.contains("private-") && !wire.contains("session_read")
+    let (truncated, unknown) = read_entries(rows[0..1],2,"tools",true)
+    assert truncated.is_empty() && unknown
+}

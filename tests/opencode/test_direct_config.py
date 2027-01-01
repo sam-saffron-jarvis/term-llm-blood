@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B8d: direct configuration ownership, catalog bounds and cancellation."""
+"""Direct configuration ownership, catalog bounds and cancellation."""
 
 from pathlib import Path
 import signal
@@ -65,7 +65,7 @@ def cancel(f):
         assert arrived.wait(3), 'GET never arrived'
         proc.send_signal(signal.SIGINT)
         out, err = proc.communicate(timeout=3)
-        assert proc.returncode != 0 and not out and f.token.encode() not in err
+        assert proc.returncode == 0 and not out and f.token.encode() not in err
         assert [(r['method'], r['path']) for r in f.requests] == [GET]
     finally:
         release.set()
@@ -84,4 +84,4 @@ if __name__ == '__main__':
             assert list(fixture.binary.parent.iterdir()) == [fixture.binary]
             fixture.env.update(PATH=str(fixture.binary.parent), OPENCODE_CATALOG_BASE_URL=fixture.url)
             case(fixture)
-    print('PASS: B8d binding, credentials, catalog bounds and interrupt before POST')
+    print('PASS: binding, credentials, catalog bounds and interrupt before POST')

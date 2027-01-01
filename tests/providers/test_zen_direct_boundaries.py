@@ -21,7 +21,7 @@ sse = pty_fixture['sse']
 
 MODEL = 'deepseek-v4-flash'
 OTHER = 'fixture-reviewer'
-CALL_ID = 'call_b8c_guard'
+CALL_ID = 'call_guard'
 ARGS = {'path': 'denied.txt', 'content': 'not authorized'}
 PROMPT = 'Exercise the fixture denial. Do not write files.'
 
@@ -64,7 +64,7 @@ def check(source):
             self.end_headers()
             self.wfile.write(packet)
 
-    with tempfile.TemporaryDirectory(prefix='b8c-guard-', dir='/tmp') as tmp, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix='guard-') as tmp, ExitStack() as stack:
         root = Path(tmp)
         env = dict(TERM='xterm-256color', LC_ALL='C.UTF-8', TERM_LLM_SKIP_UPDATE_CHECK='1')
         for key in ('HOME', 'TMPDIR', 'PATH', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
@@ -117,7 +117,7 @@ guardian:
         assert not review.get('tools') and START in json.dumps(review['messages'])
         assert START not in json.dumps(follow_up['messages'])
         receipt, = [msg for msg in follow_up['messages'] if msg['role'] == 'tool']
-        assert receipt['tool_call_id'] == CALL_ID and 'Guardian: denied' in receipt['content']
+        assert receipt['tool_call_id'] == CALL_ID and 'Error [PERMISSION_DENIED]: guardian denied this action:' in receipt['content']
         chat.send(f'/model other:{OTHER}')
         chat.expect(f'Switched model to other:{OTHER}')
         chat.send(f'/model zen:{MODEL}')

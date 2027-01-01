@@ -113,7 +113,7 @@ def provider_case(binary, work, name, suffix, price, catalog):
 
 
 def main(source):
-    with tempfile.TemporaryDirectory(prefix="a33-gmodels-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="gmodels-") as tmp:
         root = Path(tmp)
         binary = root / "bin" / "term-llm"
         binary.parent.mkdir()

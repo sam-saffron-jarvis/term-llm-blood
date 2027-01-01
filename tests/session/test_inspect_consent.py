@@ -103,7 +103,7 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"Usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a42-consent-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="consent-") as tmp:
         check(binary, Path(tmp).resolve())
     print("OK: inspection requires explicit consent and failed reads create no files")
 

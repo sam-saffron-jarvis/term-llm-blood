@@ -3,8 +3,9 @@
 python3 -B tests/tools/test_tools_workspace.py ./term-llm.
 
 An approved manage_workspace grant for read on a temporary second folder lets
-read_file read that folder without another prompt; after an approved revoke,
-read_file must lose access to the same file.
+read_file read that folder without another prompt; after a revoke,
+read_file must lose access to the same file. Go's ManageWorkspaceTool.Execute
+calls RevokeWorkspace directly, with no approval to drop authority.
 """
 
 from pathlib import Path
@@ -65,6 +66,8 @@ def check():
             {"calls": [("c2", "read_file", read)]},
             {"calls": [("c3", "manage_workspace", revoke)]},
             {"calls": [("c4", "read_file", read)]},
+            {"calls": [("c5", "manage_workspace", {"action": "revoke", "grant_id": "primary"})]},
+            {"calls": [("c6", "manage_workspace", {"action": "list"})]},
             [FINAL],
         ]
         with Chat(args=("--tools", "all"), turns=turns, start=.08, gap=.06,
@@ -93,25 +96,17 @@ def check():
             assert len(s.requests) == 1, len(s.requests)
             s.send("y")
 
-            # The granted folder is readable without another prompt.
-            s.expect("Allow manage_workspace?", timeout=8)
-            start = s._offset
-            s.expect("y/n", timeout=8)
-            wait_requests(s, 3)
-            shown = prompt_args(s.text[start:])
-            assert '"action":"revoke"' in shown, s.text[-1200:]
-            assert f'"path":"{root}"' in shown, s.text[-1200:]
-            assert "Allow read_file?" not in s.text, s.text[-1200:]
+            # The newly authorized read and revocation require no further prompt.
+            after_grant = len(s.text)
+            s.expect(FINAL, timeout=10)
+            wait_requests(s, 7)
+            assert "Allow manage_workspace?" not in s.text[after_grant:], s.text[-1200:]
 
             grant_result = tool_result(s.requests[1], "c1")
             assert "granted" in grant_result.lower(), grant_result
             read_result = tool_result(s.requests[2], "c2")
             assert SECRET in read_result, read_result
             assert "second line" in read_result, read_result
-
-            s.send("y")
-            s.expect(FINAL, timeout=10)
-            wait_requests(s, 5)
 
             revoke_result = tool_result(s.requests[3], "c3")
             assert "revok" in revoke_result.lower(), revoke_result
@@ -125,6 +120,10 @@ def check():
                 "allowed", "access", "workspace", "grant",
             )), denied
             assert "Allow read_file?" not in s.text, s.text[-1200:]
+            primary_error = tool_result(s.requests[5], "c5")
+            assert "PERMISSION_DENIED: the primary workspace cannot be revoked" in primary_error, primary_error
+            final_listing = tool_result(s.requests[6], "c6")
+            assert "id=primary" in final_listing and "kind=additional" not in final_listing, final_listing
 
             s.expect_idle(timeout=6)
             assert s.quit() == 0, s.text[-900:]

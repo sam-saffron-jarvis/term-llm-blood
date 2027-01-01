@@ -24,11 +24,11 @@ from chat_session_fixture import Terminal
 PROVIDER = "lab"
 MODEL = "fixture"
 PROMPT = "Read the first line of the fixture note and answer."
-ANSWER = "A11-CHAT-ANSWER: the fixture note was read successfully."
-NOTE_NAME = "a11-chat-note.txt"
-FILE_MARKER = "A11-CHAT-FILE-MARKER-731"
-HIDDEN_LINE = "A11-CHAT-HIDDEN-SECOND-LINE"
-CALL_ID = "a11-chat-read"
+ANSWER = "CHAT-ANSWER: the fixture note was read successfully."
+NOTE_NAME = "chat-note.txt"
+FILE_MARKER = "CHAT-FILE-MARKER-731"
+HIDDEN_LINE = "CHAT-HIDDEN-SECOND-LINE"
+CALL_ID = "chat-read"
 TIMEOUT = 12
 
 
@@ -138,9 +138,13 @@ def check_followup(initial, followup, arguments):
         ]
         assert any("You are a developer agent" in system for system in systems), systems
 
-    assert [m for m in initial["messages"] if m.get("role") == "user"] == [
-        {"role": "user", "content": PROMPT}
-    ], initial["messages"]
+    user, = [m for m in initial["messages"] if m.get("role") == "user"]
+    context, sep, prompt = user["content"].partition("\n</developer>\n\n")
+    assert sep and prompt == PROMPT, user
+    assert context.startswith("<developer>\nConversation started at "), context
+    assert "This timestamp is fixed and does not update during the conversation." in context, context
+    assert context.endswith("\n</update_plan_guidance>"), context
+    assert context.count("<developer>") == 1, context
     assert not [m for m in initial["messages"] if m.get("role") == "tool"], initial
 
     # The follow-up must extend the first request with exactly one assistant
@@ -227,6 +231,6 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a11-chat-") as temp:
+    with tempfile.TemporaryDirectory(prefix="chat-") as temp:
         check(binary, Path(temp).resolve())
     print("OK: PTY chat runs a custom lab:fixture file tool once and shows its answer")

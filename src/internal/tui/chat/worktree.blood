@@ -1,0 +1,311 @@
+namespace tui.chat
+
+priv const WORKTREE_USAGE: str = "Usage: /worktree [new|browse|switch|root|pwd|diff|promote|rm]"
+
+priv fn worktree_content(mut s: app.chat.State, title: str, content: str) {
+    panel_open(mut s, "worktree")
+    s.worktrees = WorktreePanel { mode: "content", title: title.clone(), text: app.ask.ask_clean(content), catalog: s.worktrees.catalog.clone() }
+}
+
+priv fn worktree_notice(mut s: app.chat.State, text: str) {
+    s.notice = app.ask.status_single_line(text)
+}
+
+priv fn new_options(args: [str]) -> Result<worktree.CreateOptions,str> {
+    let opts = worktree.CreateOptions {}
+    let at: u64 = 0
+    while at < args.len() {
+        let arg = args[at].clone()
+        at += 1
+        if arg == "--clean" { opts.move_changes = false; continue }
+        if arg == "--base" || arg == "--branch" || arg == "-b" {
+            if at == args.len() || args[at].starts_with("-") { return .Err("$arg requires a value") }
+            if arg == "--base" { opts.base = args[at].clone() } else { opts.branch = args[at].clone() }
+            at += 1
+            continue
+        }
+        if arg.starts_with("-") { return .Err("unknown option $arg") }
+        if !opts.name.is_empty() { return .Err("unexpected argument $arg") }
+        opts.name = move arg
+    }
+    .Ok(move opts)
+}
+
+priv fn bind_checkout(mut s: app.chat.State, wt: worktree.Checkout) -> Result<bool,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let _ = bind_runtime_directory(mut s, wt.dir, true)?
+    let _ = worktree.touch(wt)
+    refresh_worktree_catalog(mut s)
+    .Ok(true)
+}
+
+priv fn worktree_users(s: app.chat.State, dir: str) -> Result<Vec<session.WorktreeUser>,str>
+needs { session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    if s.session_db.is_empty() { return .Ok([]) }
+    let db = session.session_path(s.session_db)?
+    let list = session.worktree_users(db, s.session_id)?
+    let users: Vec<session.WorktreeUser> = []
+    for entry in list {
+        if worktree.same_path(entry.worktree_dir, dir) { users.push(entry.clone()) }
+    }
+    .Ok(move users)
+}
+
+priv fn finish_remove(mut s: app.chat.State, wt: worktree.Checkout, force: bool) -> Result<bool,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    let bound = worktree.same_path(active_worktree_directory(s), wt.dir)
+    let _ = worktree.remove(wt, force)?
+    if bound {
+        if bind_runtime_directory(mut s, wt.repo_root, false) is .Err(e) {
+            return .Err("Worktree was removed, but rebinding the session to ${wt.repo_root} failed: $e")
+        }
+    }
+    refresh_worktree_catalog(mut s)
+    .Ok(true)
+}
+
+priv fn short_worktree_sha(hash: str) -> str { hash[..hash.floor_char_boundary(std.num.min(12, hash.len()))].clone() }
+
+priv fn worktree_root_status(mut text: str, status: str) {
+    let list = status.trim().lines()
+    if list.is_empty() { return }
+    text.push("\nRoot status:\n")
+    for i in 0..std.num.min(list.len(), 30) { text.push("${list[i]}\n") }
+}
+
+priv fn append_worktree_changes(mut text: str, res: worktree.Promotion) {
+    if res.changed.is_empty() { return }
+    text.push("\nChanged files:\n")
+    for i in 0..std.num.min(20, res.changed.len()) { text.push("- ${res.changed[i]}\n") }
+    if res.changed.len() > 20 { text.push("- … and ${res.changed.len() - 20} more\n") }
+}
+
+priv fn merge_content(res: worktree.Promotion, removed: bool) -> str {
+    let wt = res.source.clone()
+    let text = "Promoted worktree ${wt.name} → root checkout\n\nSource: ${wt.name} (${wt.dir})\nDestination: ${wt.repo_root}\n"
+    if !res.snapshot.is_empty() { text.push("Recovery snapshot: ${short_worktree_sha(res.snapshot)}\n") }
+    text.push(if res.applied { "Result: changes are staged and uncommitted on the root checkout.\n" }
+        else { "Result: no worktree changes needed to be applied.\n" })
+    text.push(if removed { "Cleanup: removed the source worktree.\nCurrent session: rebound to the root checkout; `/shell` now opens root.\n" }
+        else { "Cleanup: kept the source worktree because removal was declined.\nCurrent session: still bound to the source worktree. `/shell` still opens the worktree until you run `/worktree root`.\n" })
+    append_worktree_changes(mut text, res)
+    text.push(if removed { "\nNext:\n  /shell\n  git status\n" } else { "\nNext:\n  /worktree root\n  /shell\n  git status\n" })
+    if res.applied { text.push("  git commit -m \"...\"\n") }
+    if !removed { text.push("  /worktree rm ${wt.name} --force   # when you are done\n") }
+    text
+}
+
+priv fn branch_content(res: worktree.Promotion) -> str {
+    let wt = res.source.clone()
+    if res.dirty_root {
+        let text = "Promote not attempted: the root checkout has uncommitted changes.\n\nSource: ${wt.name} (${wt.dir})\nDestination root: ${wt.repo_root}\nRequested branch: ${res.branch}\n"
+        worktree_root_status(mut text, res.root_status)
+        text.push("\nNext:\n  /worktree root\n  /shell\n  git status\n  commit, stash, or discard root changes\n  /worktree promote --branch\n")
+        return text
+    }
+    let text = "Promoted ${wt.name} → branch ${res.branch}\n\nChecked out ${res.branch} in root: ${wt.repo_root}\n"
+    text.push(if res.applied { "Your dirty worktree changes are staged/uncommitted there.\n" }
+        else { "No dirty worktree changes needed to be applied; the branch points at the worktree HEAD.\n" })
+    text.push("You are no longer bound to the worktree; `/shell` now opens the root checkout.\nOriginal worktree still exists at: ${wt.dir}\nBranch base/worktree HEAD: ${short_worktree_sha(wt.head)}\n")
+    text.push("Note: the new branch starts at the worktree HEAD, so it may be behind the previous root branch until you rebase/merge as needed.\n")
+    if !res.prior_branch.is_empty() {
+        text.push("Previous root branch: ${res.prior_branch} (${short_worktree_sha(res.prior_head)})\nEscape hatch: git checkout ${res.prior_branch}\n")
+    } else if !res.prior_head.is_empty() {
+        text.push("Previous root ref: ${short_worktree_sha(res.prior_head)}\nEscape hatch: git checkout ${res.prior_head}\n")
+    }
+    append_worktree_changes(mut text, res)
+    worktree_root_status(mut text, res.root_status)
+    text.push("\nNext:\n  /shell\n  git status\n")
+    if res.applied { text.push("  git commit -m \"...\"\n") }
+    text.push("  git push -u origin ${res.branch}\n")
+    text
+}
+
+priv fn worktree_promote(mut s: app.chat.State, args: [str]) -> Result<bool,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    if !args.is_empty() && (args.len() != 1 || args[0] != "--branch") { return .Err("Usage: /worktree promote [--branch]") }
+    let dir = active_worktree_directory(s)
+    if dir.is_empty() { edit_discard(mut s.edit); s.notice = "No worktree is bound."; return .Ok(true) }
+    let wt = worktree.get(dir)?
+    edit_discard(mut s.edit)
+    if !args.is_empty() {
+        let res = worktree.promote_branch(wt)?
+        if !res.dirty_root { let _ = bind_runtime_directory(mut s, wt.repo_root, false)? }
+        worktree_content(mut s, "Worktree Promote", branch_content(res))
+        return .Ok(true)
+    }
+    // Check storage before touching root and refresh usage after applying the
+    // snapshot, just before deciding whether cleanup needs confirmation.
+    let _ = worktree_users(s, wt.dir)?
+    let res = worktree.merge(wt)?
+    let users = if res.dirty_root || res.conflict { [] } else {
+        match worktree_users(s, wt.dir) {
+            .Ok(fresh) => fresh.clone(),
+            .Err(e) => {
+                worktree_content(mut s, "Worktree Promote", "The promotion succeeded, but the source worktree was kept because its session usage could not be checked.\n\nRoot: ${wt.repo_root}\nSource: ${wt.dir}\nCleanup error: $e")
+                return .Ok(true)
+            },
+        }
+    }
+    if res.dirty_root || res.conflict || !users.is_empty() {
+        if mcp.Native.prompt() == 0 {
+            if res.dirty_root || res.conflict { return .Err("Cannot open a fresh worktree recovery confirmation.") }
+            worktree_content(mut s, "Worktree Promote", merge_content(res, false))
+            return .Ok(true)
+        }
+        panel_open(mut s, "worktree")
+        s.worktrees = WorktreePanel { mode: "recovery", promotion: res.clone(), owner_count: users.len(), catalog: s.worktrees.catalog.clone() }
+    } else {
+        match finish_remove(mut s, wt, true) {
+            .Ok(_) => worktree_content(mut s, "Worktree Promote", merge_content(res, true)),
+            .Err(e) => worktree_content(mut s, "Worktree Promote", "The promotion succeeded, but the source worktree could not be removed.\n\nRoot: ${wt.repo_root}\nSource: ${wt.name} (${wt.dir})\nRecovery snapshot: ${short_worktree_sha(res.snapshot)}\nThe promoted changes are staged and uncommitted on root.\nCleanup error: $e\n\nRetry cleanup with:\n  /worktree rm ${wt.name} --force\n"),
+        }
+    }
+    .Ok(true)
+}
+
+pub fn handle_worktree(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if call.args.is_empty() {
+        edit_discard(mut s.edit)
+        worktree_content(mut s, "Worktree Commands", WORKTREE_USAGE)
+        return .Ok(.Handled)
+    }
+    let sub = std.text.lower(call.args[0])
+    let args = call.args.view_of()[1..call.args.len()]
+    let mutates = sub == "new" || sub == "switch" || sub == "root" || sub == "promote" || sub == "rm" || sub == "remove"
+    if mutates && s.continuity_state.enabled { return .Err("Use /continuity off before changing worktrees.") }
+    if ctx.pasted && mutates {
+        return .Err("Type the worktree command directly to confirm it; pasted or queued text cannot change worktrees.")
+    }
+    if ctx.active_children && mutates {
+        return .Err("Cannot change worktrees while delegated work is running.")
+    }
+    let start = effective_directory(s)
+    match sub {
+        "pwd" => { edit_discard(mut s.edit); command_notice(mut s, app.ask.status_single_line(start)) },
+        "browse" => { let _ = open_worktree_browser(mut s, start)?; edit_discard(mut s.edit) },
+        "new" => {
+            if s.busy { return .Err("Cannot create/switch worktrees while a response is streaming.") }
+            let opts = match new_options(args) {
+                .Ok(value) => value.clone(),
+                .Err(e) => return .Err("$e. Usage: /worktree new [name] [--clean] [--base REF] [-b branch]"),
+            }
+            let root = worktree.main_root(start)?
+            edit_discard(mut s.edit)
+            let wt = worktree.create(root, opts)?
+            let _ = bind_checkout(mut s, wt)?
+            worktree_notice(mut s, "Created and switched to worktree ${wt.name}")
+        },
+        "switch" => {
+            if s.busy { return .Err("Cannot switch worktrees while a response is streaming.") }
+            if args.is_empty() { return .Err("Usage: /worktree switch <name-or-dir>") }
+            let target = worktree.resolve(start, args[0])?
+            let wt = worktree.get(target)?
+            let _ = bind_checkout(mut s, wt)?
+            edit_discard(mut s.edit)
+            worktree_notice(mut s, "Switched worktree to $target")
+        },
+        "root" => {
+            if s.busy { return .Err("Cannot switch worktrees while a response is streaming.") }
+            let root = worktree.main_root(start)?
+            let _ = bind_runtime_directory(mut s, root, false)?
+            edit_discard(mut s.edit)
+            worktree_notice(mut s, "Back on root checkout: $root")
+        },
+        "diff" => {
+            let target = if args.is_empty() { active_worktree_directory(s) } else { worktree.resolve(start, args[0])? }
+            edit_discard(mut s.edit)
+            if target.is_empty() { s.notice = "No worktree is bound."; return .Ok(.Handled) }
+            let result = worktree.diff(worktree.get(target)?)?
+            if result.trim().is_empty() { s.notice = "Worktree is clean." }
+            else { worktree_content(mut s, "Worktree Diff", result) }
+        },
+        "promote" => {
+            if s.busy { return .Err("Cannot promote worktrees while a response is streaming.") }
+            let _ = worktree_promote(mut s, args)?
+        },
+        "rm" | "remove" => {
+            if s.busy { return .Err("Cannot remove worktrees while a response is streaming.") }
+            let force = false
+            let dir = ""
+            for arg in args {
+                if arg == "--force" || arg == "-f" { force = true }
+                else if dir.is_empty() { dir = arg.clone() }
+            }
+            if dir.is_empty() { dir = active_worktree_directory(s) }
+            if dir.is_empty() { return .Err("Usage: /worktree rm [name-or-dir] [--force]") }
+            let wt = worktree.get(worktree.resolve(start, dir)?)?
+            if !force {
+                let users = worktree_users(s, wt.dir)?
+                if !users.is_empty() { return .Err("Worktree is used by ${users.len()} other session(s); use --force to remove it.") }
+            }
+            edit_discard(mut s.edit)
+            match finish_remove(mut s, wt, force) {
+                .Ok(_) => s.notice = "Removed worktree.",
+                .Err(e) => if e == worktree.DIRTY { s.notice = "Worktree has changes; use /worktree rm --force to remove it." }
+                    else { return .Err(e.clone()) },
+            }
+        },
+        _ => return .Err("Unknown /worktree subcommand: $sub"),
+    }
+    .Ok(.Handled)
+}
+
+/// Go completes worktree flags and names below exact worktree subcommands.
+/// Use the last observed checkout catalog; drawing never runs Git.
+pub fn worktree_completions(s: app.chat.State, input: str) -> Option<Vec<SlashCommand>> {
+    if !input.starts_with("/") { return .None }
+    let parts = slash_fields(input[1..])
+    if parts.len() < 2 { return .None }
+    let command = std.text.lower(parts[0])
+    if command != "worktree" && command != "wt" { return .None }
+    let sub = std.text.lower(parts[1])
+    let space = input.ends_with(" ")
+    if parts.len() == 2 && !space { return .None }
+    let count = if space { parts.len() } else { parts.len() - 1 }
+    let partial = if space { "" } else { std.text.lower(parts[count]) }
+    let stem = std.text.join(parts.view_of()[..count].to_vec(), " ")
+    let out: Vec<SlashCommand> = []
+    let options: Vec<(str,str)> = []
+    if sub == "new" {
+        options = [("--clean", "Create clean and leave current changes in root"), ("--base", "Base ref for the new worktree"),
+            ("--branch", "Create and check out a branch"), ("-b", "Create and check out a branch")]
+    } else if sub == "promote" {
+        if parts.len() > 2 && (parts[2] == "--branch" || !parts[2].starts_with("-")) { return .Some([]) }
+        let current = if s.runtime_worktree.is_empty() { "No current worktree; switch or browse first" } else { "Current: ${app.ask.status_single_line(s.runtime_worktree)}" }
+        out.push(SlashCommand { name: "$command $sub", description: move current, usage: "/worktree promote [--branch]" })
+        options = [("--branch", "Promote on a new branch named after the current worktree")]
+    } else if sub == "switch" || sub == "diff" || sub == "rm" || sub == "remove" {
+        if !partial.starts_with("-") {
+            for item in s.worktrees.catalog {
+                if !partial.is_empty() && !std.text.lower(item.name).contains(partial) && !std.text.lower(item.dir).contains(partial) { continue }
+                let detail = app.ask.status_single_line("${worktree_ref(item)} · dirty:${item.dirty} · ${item.dir}")
+                out.push(SlashCommand { name: "$stem ${item.name}", description: move detail, usage: WORKTREE_USAGE })
+            }
+        } else if sub == "rm" || sub == "remove" {
+            options = [("--force", "Remove even if dirty/in use"), ("-f", "Remove even if dirty/in use")]
+        }
+    } else { return .None }
+    for (flag, help) in options {
+        if !parts.view_of()[2..].to_vec().contains(flag) && flag.starts_with(partial) {
+            out.push(SlashCommand { name: "$stem $flag", description: help.clone(), usage: WORKTREE_USAGE })
+        }
+    }
+    .Some(move out)
+}
+
+test "worktree completions preserve aliases, names, and typed option arguments" {
+    let s = app.chat.State { model: "fixture", worktrees: WorktreePanel {
+        catalog: [worktree.Checkout { name: "branch-copy", dir: "/repo/worktrees/branch-copy", branch: "example" }],
+    } }
+    let target = worktree_completions(s, "/wt switch copy") ?? []
+    assert target.len() == 1
+    assert target[0].name == "wt switch branch-copy"
+    let opts = worktree_completions(s, "/worktree new demo --cl") ?? []
+    assert opts.len() == 1
+    assert opts[0].name == "worktree new demo --clean"
+    let used = worktree_completions(s, "/wt rm branch-copy --force ") ?? []
+    for opt in used { assert !opt.name.ends_with("--force") }
+    assert worktree_completions(s, "/wt switch").is_none()
+}

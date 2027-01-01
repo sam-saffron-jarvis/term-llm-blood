@@ -1,12 +1,56 @@
 namespace codemode
 
-// Argument shapes mirror internal/codemode/tool/exec.go. Descriptions only
-// advertise capabilities of the isolated Blood runtime.
-priv const WAIT_PROPERTIES: str = r#""max_wait":{"type":"integer","minimum":0,"maximum":600,"description":"Wait budget in seconds; default 60; 0 polls."},"max_output_tokens":{"type":"integer","minimum":1,"maximum":100000,"description":"Visible text budget per observation; default 10000."}"#
-priv const CELL_PROPERTY: str = r#""cell_id":{"type":"string","description":"Cell ID from a spawn_script receipt."}"#
+pub fn is_control(name: str) -> bool {
+    name == "spawn_script" || name == "wait_script" || name == "cancel_script"
+}
 
-priv fn tool_definitions(bridged: bool, swarm_available: bool) -> Vec<providers.opencompat.ToolSpec> {
-    let spawn = r#"{"type":"object","properties":{"code":{"type":"string","description":"Async JavaScript function body, without code fences."},"label":{"type":"string","maxLength":76,"description":"Optional user-visible label; a single line, no @."},"#
+// Model-facing specs mirror internal/codemode/tool/exec.go in the pinned Go version.
+priv const WAIT_PROPERTIES: str = r#""max_wait":{"type":"integer","minimum":0,"maximum":600,"description":"Wait budget in seconds; default 60; 0 polls without waiting"},"max_output_tokens":{"type":"integer","minimum":1,"maximum":100000,"description":"Visible text budget for this observation; default 10000"}"#
+priv const CELL_PROPERTY: str = r#""cell_id":{"type":"string","description":"cell_id from a spawn_script receipt, for example s3k9x"}"#
+
+priv const SCRIPT_DESC: str = "Async QuickJS (function body, no fences). Prefer direct tools for single calls. No Node/filesystem/network except tools. Skills: await import('skill:name').\nTools: await tools[exactName](args); Object.keys(tools) lists admitted names only; describeTools([name]) gives schemas. Normal approvals apply. Client tools expire with their foreground binding.\nResults: native {text,isError,timedOut,content?}; MCP {content,structuredContent?,isError?}. Check flags; failures throw. Await calls.\nsettleInOrder(promises): async {index,status,value|reason}; break does not cancel calls—await remaining work.\nOutput: text(value), image(handleOrBlock), or return. max_output_tokens per observation (default 10000); wait_script drains the rest. Overflow retains text tail; omissions reported.\nState: load(key)/store(key,value) use a process-local session snapshot. Success merges written/deleted keys only (last committer wins). Failure/cancel discards writes.\nLifecycle: 8 live cells/session. Only recall cells expire at turn end. Disconnect/wait expiry never cancels. Stop cancels all; cancel_script stops one. wait_script observes running/yielded; max_wait:0 polls. 8 terminal receipts; drained expire first, otherwise oldest.\nLimits: 64 bridge requests/cell; 2s active JS excluding waits; await sleep(ms), ms<=1000. No external-effect rollback/replay; reconcile outcome_unknown.\nExample (read_file admitted): const r = await tools.read_file({path:'README.md'}); if (r.isError || r.timedOut) throw Error(r.text); text(r.text);"
+priv const WAIT_DESC: str = "Wait for a code cell created by spawn_script and return output not yet observed by a previous spawn_script/wait_script/cancel_script response.\nA wait_script timeout (max_wait in seconds, default 60, maximum 600; 0 polls without waiting) is not cancellation: status \"yielded\" means the cell is still running and may be waited on again. Use cancel_script to stop it.\nmax_output_tokens caps only this observation's visible text (default 10000); withheld text stays queued for another wait_script. Opaque media URLs are not split across results. If output_limited and has_more_output are true but no text fits, retry with a larger max_output_tokens.\ncell_id is the ID from the spawn_script receipt. Up to eight recent terminal receipts/session retain their status/output; older handles expire; an unknown or expired cell_id returns status \"unknown\"."
+priv const CANCEL_DESC: str = "Explicitly cancel_script a code cell created by spawn_script. Request or wait_script cancellation does not do this.\nReturns the terminal status and any output not yet observed, capped like an observation (default 10000 estimated tokens). In-flight external calls that have not settled are reported outcome_unknown and are never replayed; their actual-effect leases stay quarantined until they finish. Staged state is discarded. Cancelling an already completed, failed or cancelled cell returns its existing terminal status."
+priv const SWARM_HINT: str = "\nSwarm orchestration: When the user requests a swarm or many parallel agents, prefer swarm.run() over individual spawn_agent calls. Run `return swarm.help()` first unless its output is already provided. Supports rosters of up to 128 workers (see help for host concurrency), per-worker prompts, model overrides, concurrency limits, and shared coordination tools."
+priv const SWARM_SPAWN_HINT: str = "\nFor swarms or large batches of agents, prefer swarm.run() via spawn_script."
+
+// Decorate only the outbound native definitions. The cached catalog and the
+// descriptions available inside cells must not retain a turn-specific hint.
+priv fn swarm_spawn_hint_decode(defs: str) -> str fails { std.json.Bad, std.Malformed, providers.opencompat.ChatEncodeError } {
+    let rows = std.json.Cursor.new(defs)
+    let out = "["
+    while (rows.next_elem()?) is .Some(row) {
+        if out.len() > 1 { out.push(",") }
+        let definition = row.field("function")?
+        if definition.field("name")?.as_str()? != "spawn_agent" {
+            out.push(std.text.from_utf8_slice(row.raw()?)?)
+            continue
+        }
+        let description = definition.field("description")?.as_str()?
+        out.push(providers.opencompat.encode_openai_chat_tool(providers.opencompat.ToolSpec {
+            name: "spawn_agent",
+            description: "$description$SWARM_SPAWN_HINT",
+            schema: std.text.from_utf8_slice(definition.field("parameters")?.raw()?)?,
+        })?)
+    }
+    out.push("]")
+    out
+}
+
+pub fn swarm_spawn_hint(defs: str, available: bool) -> Result<str,str> {
+    if !available || defs.is_empty() { return .Ok(defs.clone()) }
+    .Ok(swarm_spawn_hint_decode(defs) catch { _ => return .Err("cannot add native swarm tool hint") })
+}
+
+test "swarm hint decorates only the eligible outbound spawn_agent definition" {
+    let definitions = r#"[{"type":"function","function":{"name":"spawn_agent","description":"Spawn","parameters":{"type":"object"}}},{"type":"function","function":{"name":"read_file","description":"Read"}}]"#
+    assert swarm_spawn_hint(definitions, false).value()? == definitions
+    let expected = definitions.replace(r#""Spawn""#, r#""Spawn\nFor swarms or large batches of agents, prefer swarm.run() via spawn_script.""#)
+    assert swarm_spawn_hint(definitions, true).value()? == expected
+}
+
+pub fn tool_definitions(bridged: bool, swarm_available: bool) -> Vec<providers.opencompat.ToolSpec> {
+    let spawn = r#"{"type":"object","properties":{"code":{"type":"string","description":"Async function body; use dynamic import('skill:activated-name')"},"label":{"type":"string","maxLength":76,"description":"Optional user-visible description of the work. One line, at most 76 characters, no @. Invalid labels are ignored."},"#
     spawn.push(WAIT_PROPERTIES)
     spawn.push(r#"},"required":["code"],"additionalProperties":false}"#)
     let wait = r#"{"type":"object","properties":{"#
@@ -17,14 +61,14 @@ priv fn tool_definitions(bridged: bool, swarm_available: bool) -> Vec<providers.
     let cancel = r#"{"type":"object","properties":{"#
     cancel.push(CELL_PROPERTY)
     cancel.push(r#"},"required":["cell_id"],"additionalProperties":false}"#)
-    let spawn_description = "Run a local QuickJS cell (async function body, no fences). Use text(value) or return a value for output. load(key) reads chat state; store(key,value) stages a JSON state write (null deletes), committed only on success. Use await sleep(ms) for a delay of 0–1000 ms. Up to eight live cells; each has a 2-second deadline. The cell itself has no filesystem, network, shell, Node, or imports. Only when read tools are explicitly admitted: Object.keys(tools) lists the admitted names, describeTools([name]) returns {name,description,inputSchema} in the requested order (omit the argument for all admitted tools), and await tools.NAME(args) returns native {text,isError,timedOut}; check isError and timedOut, because calls reject on a denied name, malformed arguments, or a bridge failure."
-    if bridged {
-        spawn_description = "Run a local QuickJS cell (async function body, no fences). Use text(value) or return a value. load(key) reads chat state; store(key,value) stages JSON writes (null deletes), committed only on success. Use await sleep(ms) for 0–1000 ms. Up to eight live cells; up to 2 seconds of evaluation excluding host waits, and a 180-second absolute ceiling. No direct filesystem, network, shell, Node, imports, or nested cells. Object.keys(tools) lists only admitted names. await describeTools([name]) returns {name,description,inputSchema} in order (omit the argument for all admitted tools). await tools[name](args) returns {text,isError,timedOut}; check both flags and handle rejections. Every bridge call uses native chat policy and any required separate approval. Up to 16 calls per cell; 8 KiB request frames, 16 KiB replies, 64 KiB total reply bytes. A zero-wait poll does not dispatch host requests; use a positive wait to admit them."
-        if swarm_available {
-            spawn_description.push(" Use await swarm.run({agents:[{agent,prompt,model?,count?},...],model?}) to request a native team of 2–8 workers, subject to the profile's lower cap. Each request requires approval. The typed result has a members array; swarm.run is not a tool registry entry. No other options are supported.")
-        }
-    }
+    let spawn_description = SCRIPT_DESC.clone()
+    if bridged && swarm_available { spawn_description.push(SWARM_HINT) }
     [
+        providers.opencompat.ToolSpec {
+            name: "cancel_script",
+            description: CANCEL_DESC,
+            schema: cancel,
+        },
         providers.opencompat.ToolSpec {
             name: "spawn_script",
             description: spawn_description,
@@ -32,13 +76,8 @@ priv fn tool_definitions(bridged: bool, swarm_available: bool) -> Vec<providers.
         },
         providers.opencompat.ToolSpec {
             name: "wait_script",
-            description: "Observe output or status for a cell created by spawn_script. A wait timeout does not cancel the cell; wait again if it is still running.",
+            description: WAIT_DESC,
             schema: wait,
-        },
-        providers.opencompat.ToolSpec {
-            name: "cancel_script",
-            description: "Stop a cell created by spawn_script and discard uncommitted writes. Returns the existing terminal status if the cell has already finished.",
-            schema: cancel,
         },
     ]
 }
@@ -128,14 +167,14 @@ test "code tools inject the three Go-compatible function schemas without changin
     for i in 0..3 {
         let entry = decoded.tools[i]
         assert entry.r#type == "function"
-        let expected_name = if i == 0 { "spawn_script" } else if i == 1 { "wait_script" } else { "cancel_script" }
+        let expected_name = if i == 0 { "cancel_script" } else if i == 1 { "spawn_script" } else { "wait_script" }
         assert entry.function.name == expected_name
         let schema = entry.function.parameters
         let props = schema.properties
         assert schema.r#type == "object" && !schema.additionalProperties
         assert schema.required.len() == 1
-        assert schema.required[0] == (if i == 0 { "code" } else { "cell_id" })
-        if i == 0 {
+        assert schema.required[0] == (if i == 1 { "code" } else { "cell_id" })
+        if i == 1 {
             let .Some(code) = props.code else { assert false; return }
             let .Some(label) = props.label else { assert false; return }
             assert code.r#type == "string" && label.r#type == "string"
@@ -144,7 +183,7 @@ test "code tools inject the three Go-compatible function schemas without changin
             let .Some(cell) = props.cell_id else { assert false; return }
             assert cell.r#type == "string" && props.code.is_none() && props.label.is_none()
         }
-        if i < 2 {
+        if i > 0 {
             let .Some(wait) = props.max_wait else { assert false; return }
             let .Some(tokens) = props.max_output_tokens else { assert false; return }
             assert wait.r#type == "integer" && wait.minimum == .Some(0) && wait.maximum == .Some(600)

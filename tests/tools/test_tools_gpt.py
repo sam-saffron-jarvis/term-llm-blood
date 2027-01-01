@@ -75,7 +75,8 @@ def check_schemas(request):
         assert isinstance(tool.get("parameters"), dict), tool
         assert name not in by_name, tools
         by_name[name] = tool["parameters"]
-    assert sorted(by_name) == ["glob", "read_file"], sorted(by_name)
+    # Go adds manage_workspace whenever a path-capable tool is selected.
+    assert sorted(by_name) == ["glob", "manage_workspace", "read_file"], sorted(by_name)
 
     read = by_name["read_file"]
     assert read.get("type") == "object", read

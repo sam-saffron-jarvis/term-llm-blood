@@ -66,7 +66,7 @@ static int feed_record(Gpt *s) {
         s->event_data[n] = '\0';
         const unsigned char *p = (const unsigned char *)data;
         size_t width;
-        while ((width = pv_go_space(p))) p += width;
+        while ((width = provider_go_space(p))) p += width;
         if (!*p) return 0;
     }
     while (n && json_space(*data)) { ++data; --n; }

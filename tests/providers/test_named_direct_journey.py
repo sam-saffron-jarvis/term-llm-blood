@@ -44,7 +44,7 @@ def read_with_effort(f, sink, family, model):
     args = {'path': path.name, 'start_line': 2, 'end_line': 2}
     ident = 'read_' + uuid4().hex
     with watch_effect(path, opens=True) as opened:
-        result = invoke(f, sink, ['ask', '--text', '--no-session', '--no-search', '--tools', 'read_file',
+        result = invoke(f, sink, ['ask', '--porcelain', '--no-session', '--no-search', '--tools', 'read_file',
                                   '--approval', 'prompt', PROMPT], [call('read_file', args, ident), answer(REPLY)])
         assert result.returncode == 0 and result.stdout.strip() == REPLY, result
         assert opened(), 'expected the authorized local read'
@@ -52,7 +52,7 @@ def read_with_effort(f, sink, family, model):
     first, follow = [p['body'] for p in f.posts]
     for body in (first, follow):
         assert body['model'] == model and body.get('reasoning_effort') == 'high'
-        assert tool_names(body) == {'read_file'} and outside not in json.dumps(body)
+        assert tool_names(body) == {'manage_workspace', 'read_file'} and outside not in json.dumps(body)
     assert selected not in json.dumps(first) and selected not in result.stdout + result.stderr
     assert follow['messages'][:-2] == first['messages']
     assert receipt(follow['messages'], ident, 'read_file', args) == f'2: {selected}'
@@ -69,7 +69,7 @@ def protocol_defaults(f, sink):
     ):
         configure(f, sink, 'opencode-go', model)
         f.catalog = {'data': [{'id': model, 'protocol': 'chat'}]}
-        result = invoke(f, sink, ['ask', '--text', '--no-session', '--no-search', '--tools', 'none',
+        result = invoke(f, sink, ['ask', '--porcelain', '--no-session', '--no-search', '--tools', 'none',
                                   '-p', NAME, PROMPT], [reply])
         assert result.returncode == 0 and result.stdout.strip() == REPLY, result
         assert not sink.requests and [r['path'] for r in f.requests] == ['/v1/models', path]
@@ -90,7 +90,7 @@ def missing_named_model(f, sink, model):
     configure(f, sink, 'opencode-go', model, allowed=[])
     config = f.config.read_text(encoding='utf-8').replace(f'    model: {model}\n', '', 1)
     f.config.write_text(config, encoding='utf-8')
-    result = invoke(f, sink, ['ask', '--no-session', '--no-search', '--text', PROMPT])
+    result = invoke(f, sink, ['ask', '--no-session', '--no-search', '--porcelain', PROMPT])
     assert result.returncode != 0 and 'model is required' in result.stderr, result
     assert not f.requests and not sink.requests, 'missing profile model inherited another default'
     f.catalog = {'data': [{'id': model}]}

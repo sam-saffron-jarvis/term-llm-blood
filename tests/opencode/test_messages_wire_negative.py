@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A15 Messages near-misses fall back to the absent SDK without sending HTTP."""
+"""Messages near-misses fall back to the absent SDK without sending HTTP."""
 
 from pathlib import Path
 import sys
@@ -40,4 +40,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     main(sys.argv[1])
-    print("OK: A15 Messages near-misses send no HTTP; valid selector succeeds")
+    print("OK: Messages near-misses send no HTTP; valid selector succeeds")

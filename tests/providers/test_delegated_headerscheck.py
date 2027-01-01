@@ -69,7 +69,7 @@ def check(binary):
 
         do_GET = do_POST = serve
 
-    with TemporaryDirectory(prefix="a33-headerscheck-") as tmp, HTTPServer(("127.0.0.1", 0), Peer) as peer:
+    with TemporaryDirectory(prefix="headerscheck-") as tmp, HTTPServer(("127.0.0.1", 0), Peer) as peer:
         root = Path(tmp)
         home = root / "home"
         home.mkdir()

@@ -13,7 +13,9 @@ def main():
             ("local-20241022:9b", "local-20241022:9b"),
         ):
             f.send(f"/model ollama:{model}\r")
-            f.wait(lambda v: v.status.strip() == f"Model: ollama:{model}")
+            # Go commands_skills.go switchModelWithOptions reports a switch,
+            # not the old Blood-only "Model:" status line.
+            f.wait(lambda v: v.status.strip().startswith(f"Switched model to ollama:{model}"))
 
             # Typing dismisses the notice without submitting a model request.
             f.send("x")

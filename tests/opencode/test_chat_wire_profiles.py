@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A13 opencode-go profile model overrides on the native wire.
+"""Opencode-go profile model overrides on the native wire.
 
 Run: python3 -B tests/opencode/test_chat_wire_profiles.py /absolute/path/to/term-llm
 
@@ -22,7 +22,7 @@ from opencode_fixture import OC, answer
 
 PROMPT = "profile wire check"
 CHAT_PATH = "/fixture/oc/chat/completions"
-SYSTEM = "A13 profile system fixture."
+SYSTEM = "Profile system fixture."
 
 
 def profile_manifest(name: str, model: str) -> str:
@@ -46,7 +46,7 @@ def write_profile(f, name: str, model: str) -> None:
 
 def check_case(f, label: str, name: str, extra: tuple[str, ...],
                wire_model: str, effort: str) -> None:
-    reply = f"A13-PROFILE-OK {label}"
+    reply = f"PROFILE-OK {label}"
     f.turns.append(answer(reply))
     before = len(f.posts)
     result = f.run(

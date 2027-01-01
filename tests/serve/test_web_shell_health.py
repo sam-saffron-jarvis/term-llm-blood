@@ -16,7 +16,7 @@ def main():
         assert_json_content_type(headers)
         assert json.loads(body)['status'] == 'ok', body
 
-        status, headers, body = web.get('/ui/v1/a17-unknown-endpoint')
+        status, headers, body = web.get('/ui/v1/unknown-endpoint')
         assert status == 404, (status, body)
         assert_json_content_type(headers)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline B8g differential: scoped_effort_parity.py ABS_BINARY go|b8f|b8g.
+"""Offline scoped effort differential: scoped_effort_parity.py ABS_BINARY go|previous|current.
 
 The same scoped Go configuration, anonymous public metadata and streamed reply
 are used in every mode. Each launch copies just the CLI; no SDK is installed
@@ -15,14 +15,14 @@ import sys
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
-from scoped_parity import b8f_switches, check_public, public_origin
+from scoped_parity import scoped_switches, check_public, public_origin
 from opencode_fixture import OC, answer, gem, msg, resp
 
 
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/fixture/oc'
-PROMPT = 'Check the B8g synthetic delegated selector.'
-REPLY = 'B8g delegated selector proof complete.'
+PROMPT = 'Check the synthetic delegated selector.'
+REPLY = 'Delegated selector proof complete.'
 SDK_ERROR = {'event': 'error', 'message': 'could not launch the provider SDK adapter'}
 SCOPED_MISS = {'event': 'error', 'message': 'OpenCode Go model is not available on the delegated mount'}
 RESERVED = ('beam cat claude crouton deepseek gemini glm gpt grok hungerg hy iceman kimi longcat '
@@ -50,7 +50,7 @@ class Case:
     requested: int = 0
     output: int = 0
     extra_available: tuple = ()
-    b8f_outcome: str = 'sdk'
+    previous_outcome: str = 'sdk'
 
 
 CASES = (
@@ -64,7 +64,7 @@ CASES = (
     # A budget row preceding an effort row does not get precedence in Go.
     Case('normalized-declared', 'responses', 'Quarry-63/Lab:rev', 'qUARRY-63/lAB:rev-ThOROUGH',
          BUDGET + ({'type': 'effort', 'values': [' ', ' ThOROUGH ', 'thorough']},),
-         effort='thorough', limit=2400, requested=3000, output=2400, b8f_outcome='scoped-miss'),
+         effort='thorough', limit=2400, requested=3000, output=2400, previous_outcome='scoped-miss'),
     # Go caps the budget to output minus one, and high honors a minimum only
     # up to this cap. Test both thinking output fields against real HTTP.
     Case('max-output-cap', 'gemini', 'quarry-budget-77', 'quarry-budget-77-Max', BUDGET,
@@ -92,7 +92,7 @@ CASES = (
     # the same effort and would take a different protocol.
     Case('literal-wins', 'responses', 'quarry-literal-81-high', 'quarry-literal-81-high', EFFORT,
          extra_available=('quarry-literal-81',)),
-    Case('plain-control', 'chat', 'future-fixture-44', 'future-fixture-44', EFFORT, b8f_outcome='native'),
+    Case('plain-control', 'chat', 'future-fixture-44', 'future-fixture-44', EFFORT, previous_outcome='native'),
 )
 
 
@@ -219,22 +219,22 @@ def run_case(binary, mode, case):
         script = PROTOCOLS[case.protocol][2](REPLY)
         f.turns = [script]
         result = invoke(f, case)
-        if mode == 'b8f' and case.b8f_outcome != 'native':
-            if case.b8f_outcome == 'scoped-miss':
+        if mode == 'previous' and case.previous_outcome != 'native':
+            if case.previous_outcome == 'scoped-miss':
                 assert result.returncode == 1 and not result.stdout, result
                 assert json.loads(result.stderr) == SCOPED_MISS, result.stderr
                 assert [(r['method'], r['path']) for r in f.requests] == [
                     ('GET', DISCOVERY), ('GET', MOUNT + '/models')]
                 assert not requests and f.turns == [script], 'scoped miss fell through to public or inference'
-                print(f'OK b8f {case.label}: scoped miss before public metadata or inference')
+                print(f'OK previous {case.label}: scoped miss before public metadata or inference')
             else:
                 check_sdk(f, result, requests, script)
-                print(f'OK b8f {case.label}: SDK required before HTTP')
+                print(f'OK previous {case.label}: SDK required before HTTP')
             return
         assert result.returncode == 0 and result.stdout.strip() == REPLY and not f.turns, (case.label, result)
         path, wire = check_scoped(f, case, requests)
         detail = ' '.join(f'{key}={json.dumps(value, separators=(",", ":"))}' for key, value in wire.items())
-        change = 'existing control' if case.b8f_outcome == 'native' else 'B8g differential'
+        change = 'existing control' if case.previous_outcome == 'native' else 'current build differential'
         print(f'OK {mode} {case.label} ({change}): POST {path}; model={case.model}; {detail or "no effort"}; reply verified')
 
 
@@ -249,7 +249,7 @@ def candidate_gaps(binary):
             cfg = f.config.read_text(encoding='utf-8')
             provider = 'opencode-go'
             if gap == 'tagged proxy':
-                cfg += '  tag: synthetic-b8g-tag\n'
+                cfg += '  tag: synthetic-tag\n'
             elif gap == 'configured models':
                 cfg = cfg.replace('    allowed_models:', f'    models: [{case.model}]\n    allowed_models:')
             elif gap == 'aliased provider key':
@@ -266,12 +266,12 @@ def candidate_gaps(binary):
             script = resp(REPLY)
             f.turns = [script]
             check_sdk(f, invoke(f, case, provider), requests, script)
-        print(f'OK b8g gap ({gap}): SDK required before HTTP')
+        print(f'OK current gap ({gap}): SDK required before HTTP')
 
 
 def candidate_unadvertised(binary, suffix, options):
     # Go may choose generic Chat for a known suffix missing from an effort
-    # declaration. B8g does not recast a Responses model after scoped lookup.
+    # declaration. The current build does not recast a Responses model after scoped lookup.
     case = Case('unadvertised', 'responses', 'catalog-responses-44', 'catalog-responses-44-' + suffix, options)
     public = {}
     with OC(binary) as f, public_origin(public) as (mirror, requests):
@@ -286,7 +286,7 @@ def candidate_unadvertised(binary, suffix, options):
             ('GET', DISCOVERY), ('GET', MOUNT + '/models')]
         check_public(requests, f.token)
         assert f.turns == [script] and not f.posts
-    print(f'OK b8g boundary: no route change for unadvertised {suffix}')
+    print(f'OK current boundary: no route change for unadvertised {suffix}')
 
 
 def candidate_reserved(binary):
@@ -308,24 +308,24 @@ def candidate_reserved(binary):
                         check_sdk(f, invoke(f, case), requests, script)
                     except AssertionError as error:
                         raise AssertionError(selected, *error.args) from error
-    print(f'OK b8g gap: {len(RESERVED)} reserved families; ordinary and effort IDs stay off native HTTP')
+    print(f'OK current gap: {len(RESERVED)} reserved families; ordinary and effort IDs stay off native HTTP')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8f', 'b8g'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     opts = parser.parse_args()
     if not opts.binary.is_absolute() or not opts.binary.is_file():
         parser.error('binary must be an existing absolute executable path')
     for case in CASES:
         run_case(opts.binary, opts.mode, case)
-    if opts.mode == 'b8g':
+    if opts.mode == 'current':
         candidate_gaps(opts.binary)
         candidate_unadvertised(opts.binary, 'max', EFFORT)
         candidate_unadvertised(opts.binary, 'high', ({'type': 'effort', 'values': ['medium']},))
         candidate_reserved(opts.binary)
-        b8f_switches(opts.binary)
+        scoped_switches(opts.binary)
 
 
 if __name__ == '__main__':

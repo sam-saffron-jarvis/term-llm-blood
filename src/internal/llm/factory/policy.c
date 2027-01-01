@@ -2,8 +2,8 @@
 #include <arpa/inet.h>
 #include <strings.h>
 
-#define PV_POLICY_TEXT_MAX 8192
-#define PV_POLICY_LIST_MAX 4096
+#define PROVIDER_POLICY_TEXT_MAX 8192
+#define PROVIDER_POLICY_LIST_MAX 4096
 
 static int alnum_ascii(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -18,13 +18,13 @@ static int identifier(const char *s, size_t max, const char *extra) {
     return 1;
 }
 
-int pv_valid_name(const char *s) { return identifier(s, 128, "-_"); }
-int pv_valid_model(const char *s) { return identifier(s, 256, "-_./:"); }
+int provider_valid_name(const char *s) { return identifier(s, 128, "-_"); }
+int provider_valid_model(const char *s) { return identifier(s, 256, "-_./:"); }
 
 static const char *text(json_t *v) {
     const char *s = json_string_value(v);
     size_t n = json_string_length(v);
-    return s && n <= PV_POLICY_TEXT_MAX && !memchr(s, 0, n) ? s : NULL;
+    return s && n <= PROVIDER_POLICY_TEXT_MAX && !memchr(s, 0, n) ? s : NULL;
 }
 
 static const char *field(json_t *obj, const char *key) {
@@ -42,20 +42,20 @@ static int enabled(json_t *entry) {
 static int model_allowed(json_t *entry, const char *model) {
     json_t *list = json_object_get(entry, "allowed_models");
     if (!list) return 1;
-    if (!json_is_array(list) || json_array_size(list) > PV_POLICY_LIST_MAX) return 0;
+    if (!json_is_array(list) || json_array_size(list) > PROVIDER_POLICY_LIST_MAX) return 0;
     int match = !model || json_array_size(list) == 0;
     size_t i;
     json_t *v;
     json_array_foreach(list, i, v) {
         const char *id = text(v);
-        if (!pv_valid_model(id)) return 0;
+        if (!provider_valid_model(id)) return 0;
         if (model && !strcmp(id, model)) match = 1;
     }
     return match;
 }
 
-int pv_allowed(json_t *entry, const char *model) {
-    return pv_valid_model(model) && enabled(entry) && model_allowed(entry, model);
+int provider_allowed(json_t *entry, const char *model) {
+    return provider_valid_model(model) && enabled(entry) && model_allowed(entry, model);
 }
 
 static int space_ascii(unsigned char c) {
@@ -68,7 +68,7 @@ static const char *skip_space(const char *s) {
 }
 
 // Width of the first UTF-8 whitespace rune recognized by Go strings.TrimSpace.
-size_t pv_go_space(const unsigned char *s) {
+size_t provider_go_space(const unsigned char *s) {
     if (space_ascii(*s)) return 1;
     if (s[0] == 0xc2 && (s[1] == 0x85 || s[1] == 0xa0)) return 2;
     if (s[0] == 0xe1 && s[1] == 0x9a && s[2] == 0x80) return 3;
@@ -86,7 +86,7 @@ const char *zen_direct_config_model(const char *model) {
     if (!model || strnlen(model, 257) > 256) return NULL;
     const unsigned char *s = (const unsigned char *)model;
     size_t n;
-    while ((n = pv_go_space(s))) s += n;
+    while ((n = provider_go_space(s))) s += n;
     for (const char *c = "bigpickle"; *c; ++c) {
         if (*c == 'p' && (*s == ' ' || *s == '_')) ++s;
         if (*c == 'i' && s[0] == 0xc4 && s[1] == 0xb0) { s += 2; continue; }
@@ -94,14 +94,14 @@ const char *zen_direct_config_model(const char *model) {
         if (*s != (unsigned char)*c && *s != (unsigned char)(*c - 'a' + 'A')) return NULL;
         ++s;
     }
-    while ((n = pv_go_space(s))) s += n;
+    while ((n = provider_go_space(s))) s += n;
     return *s ? NULL : "big-pickle";
 }
 
 /* Structural validation only: Go owns discovery, credential resolution and
  * proxy registration. curl's URL API parses without connecting or doing DNS. */
 static int proxy_url(const char *raw, int scoped) {
-    char url[PV_POLICY_TEXT_MAX + 1];
+    char url[PROVIDER_POLICY_TEXT_MAX + 1];
     raw = skip_space(raw);
     size_t len = strlen(raw);
     while (len && space_ascii((unsigned char)raw[len - 1])) --len;
@@ -228,7 +228,7 @@ static int opencode_part(const char *name) {
 }
 
 static int scalar_type_ambiguous(const char *s) {
-    /* pv_yaml preserves scalar spelling, but Go requires actual strings in
+    /* provider_yaml preserves scalar spelling, but Go requires actual strings in
      * proxy.providers. Let Go distinguish quoted names from YAML primitives. */
     static const char *const words[] = {"true", "false", "null", "yes", "no", "on", "off", "y", "n", NULL};
     if (*s >= '0' && *s <= '9') return 1;
@@ -240,7 +240,7 @@ static int scalar_type_ambiguous(const char *s) {
 /* Return 1 if Go must validate an unfamiliar selector or scalar type. */
 static int selections(json_t *list, json_t *providers, int direct) {
     if (!list) return 0;
-    if (!json_is_array(list) || json_array_size(list) > PV_POLICY_LIST_MAX) return -1;
+    if (!json_is_array(list) || json_array_size(list) > PROVIDER_POLICY_LIST_MAX) return -1;
     json_t *seen = json_object();
     if (!seen) return -1;
     int state = 0;
@@ -250,14 +250,14 @@ static int selections(json_t *list, json_t *providers, int direct) {
         const char *s = text(v);
         if (!s) { state = -1; break; }
         int mcp = !strncmp(s, "mcp:", 4);
-        if (!(mcp ? identifier(s + 4, 64, "-_") : pv_valid_name(s)) ||
+        if (!(mcp ? identifier(s + 4, 64, "-_") : provider_valid_name(s)) ||
             (opencode_part(s) && (!direct || !has(list, "opencode-go"))) ||
             json_object_get(seen, s) || json_object_set_new(seen, s, json_true())) {
             state = -1;
             break;
         }
         if (scalar_type_ambiguous(s) ||
-            (!mcp && !pv_spec(s) && !json_object_get(providers, s))) state = 1;
+            (!mcp && !provider_spec(s) && !json_object_get(providers, s))) state = 1;
     }
     json_decref(seen);
     return state;
@@ -276,16 +276,16 @@ static int keys_are(json_t *object, const char *const *known) {
     return 1;
 }
 
-static const PvSpec *entry_spec(json_t *entry, const char *name) {
+static const ProviderSpec *entry_spec(json_t *entry, const char *name) {
     if (entry && !json_is_object(entry)) return NULL;
     const char *type = field(entry, "type");
     if (!type) return NULL;
-    if (*type) return pv_spec(type);
+    if (*type) return provider_spec(type);
     if (strcmp(name, "openai_compatible")) {
-        const PvSpec *builtin = pv_spec(name);
+        const ProviderSpec *builtin = provider_spec(name);
         if (builtin) return builtin;
     }
-    return entry ? pv_spec("openai_compatible") : NULL;
+    return entry ? provider_spec("openai_compatible") : NULL;
 }
 
 static int proxy_route(json_t *root, json_t *providers, const char *name) {
@@ -309,7 +309,7 @@ static int proxy_route(json_t *root, json_t *providers, const char *name) {
     json_object_foreach(providers, key, entry) {
         json_t *own = json_object_get(entry, "proxy");
         if (!own) continue;
-        const PvSpec *spec = entry_spec(entry, key);
+        const ProviderSpec *spec = entry_spec(entry, key);
         if (!spec || strcmp(spec->name, "claude-bin") || !keys_are(own, scoped_keys) ||
             (!list && *url) || has(list, key)) return -1;
         const char *own_url = field(own, "url");
@@ -328,7 +328,7 @@ static int proxy_route(json_t *root, json_t *providers, const char *name) {
 /* An SDK request alone does not imply delegation: agy always uses ACP.
  * Match Go's explicit [] (none), allowlist, and proxy.direct exceptions.
  * The SDK must independently resolve the same route, never silently switch. */
-int pv_agy_delegated(json_t *root) {
+int provider_agy_delegated(json_t *root) {
     json_t *proxy = json_object_get(root, "proxy");
     const char *url = field(proxy, "url");
     if (!url || !*url) return 0;
@@ -336,9 +336,9 @@ int pv_agy_delegated(json_t *root) {
     return providers ? has(providers, "agy-bin") : !has(json_object_get(proxy, "direct"), "agy-bin");
 }
 
-// Called only after pv_uses_sdk validated this snapshot. A named selection
+// Called only after provider_uses_sdk validated this snapshot. A named selection
 // must not borrow a different provider's scope through the SDK catch-all.
-static int oc_delegated(json_t *root) {
+static int opencode_delegated(json_t *root) {
     json_t *proxy=json_object_get(root,"proxy");
     const char *url=field(proxy,"url");
     if(!url || !*url)return 0;
@@ -366,8 +366,8 @@ static int header_policy(json_t *entry) {
 
 // Keep the SDK path for non-native credential resolvers and proxy
 // features. This choice is made before opening any file or network request.
-int pv_oc_mode(json_t *root, json_t *entry) {
-    if (oc_delegated(root)) {
+int provider_oc_mode(json_t *root, json_t *entry) {
+    if (opencode_delegated(root)) {
         json_t *proxy = json_object_get(root, "proxy");
         const char *url = field(proxy, "url"), *key = field(proxy, "token");
         if (*field(proxy, "tag") || !strncmp(url, "srv://", 6) ||
@@ -397,14 +397,14 @@ static int command_reference(json_t *value, unsigned depth) {
     return 0;
 }
 
-static const PvSpec *named_direct_candidate(json_t *root, const char *name);
+static const ProviderSpec *named_direct_candidate(json_t *root, const char *name);
 
-int pv_uses_sdk(json_t *root, const char *name) {
-    if (!json_is_object(root) || !pv_valid_name(name)) return -1;
+int provider_uses_sdk(json_t *root, const char *name) {
+    if (!json_is_object(root) || !provider_valid_name(name)) return -1;
     json_t *providers = json_object_get(root, "providers");
     if (providers && !json_is_object(providers)) return -1;
     json_t *entry = json_object_get(providers, name);
-    const PvSpec *spec = entry_spec(entry, name);
+    const ProviderSpec *spec = entry_spec(entry, name);
     if (!spec || !enabled(entry) || !model_allowed(entry, NULL)) return -1;
     const char *mode = field(root, "provider_discovery");
     if (!mode || (*mode && strcmp(mode, "auto") && strcmp(mode, "env") && strcmp(mode, "config")) ||
@@ -434,7 +434,7 @@ int pv_uses_sdk(json_t *root, const char *name) {
     }
     const char *model = field(entry, "model");
     if (!model) return -1;
-    if (*model && !pv_valid_model(model) &&
+    if (*model && !provider_valid_model(model) &&
         (!zen_direct_config_model(model) || strcmp(spec->name, "zen") ||
          (!zen_canonical_direct(root, name) && !named_direct_candidate(root, name)))) return -1;
     static const char *const expandable[] = {"api_key", "base_url", "url", "app_url", "app_title", NULL};
@@ -465,7 +465,7 @@ static int custom_opencode_root(const char *base) {
     const char *authority = !strncmp(base, "https://", 8) ? base + 8 :
                             !strncmp(base, "http://", 7) ? base + 7 : NULL;
     if (!authority) return 0;
-    // Exclude the stock gateway and its subdomains. pv_endpoint also
+    // Exclude the stock gateway and its subdomains. provider_endpoint also
     // validates the full URL, including its authority and path.
     size_t host_len = strcspn(authority, ":/");
     while (host_len && authority[host_len - 1] == '.') --host_len;
@@ -494,16 +494,16 @@ static int scalar_models(json_t *entry) {
     // Scalar models are autocomplete metadata, never grants or aliases.
     // Structured model configuration (which can change inference) stays with Go.
     json_t *models = json_object_get(entry, "models"), *item;
-    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
+    if (models && (!json_is_array(models) || json_array_size(models) > PROVIDER_POLICY_LIST_MAX)) return 0;
     size_t i;
     json_array_foreach(models, i, item)
-        if (!pv_valid_model(text(item))) return 0;
+        if (!provider_valid_model(text(item))) return 0;
     return 1;
 }
 
 /* Only a verified, explicit custom API root can suppress Go's public
- * metadata. Classify after pv_uses_sdk validation; this is not a grant. */
-static int oc_direct_config(json_t *root, json_t *entry, int named) {
+ * metadata. Classify after provider_uses_sdk validation; this is not a grant. */
+static int opencode_direct_config(json_t *root, json_t *entry, int named) {
     static const char *const keys[] = {
         "type", "enabled", "api_key", "credentials", "base_url", "headers",
         "model", "fast_model", "models", "allowed_models", NULL
@@ -512,12 +512,12 @@ static int oc_direct_config(json_t *root, json_t *entry, int named) {
         "anthropic-version", "x-goog-user-project", "x-goog-api-client",
         "openai-beta", "origin", "session-id", "session_id", NULL
     };
-    if (!keys_are(entry, keys) || pv_oc_mode(root, entry) != 0) return 0;
+    if (!keys_are(entry, keys) || provider_oc_mode(root, entry) != 0) return 0;
     if (json_object_get(entry, "models") && (!named || !scalar_models(entry))) return 0;
     // As with direct Zen, leave ambiguous YAML scalars to the Go loader.
     const char *key = field(entry, "api_key"), *fast = field(entry, "fast_model");
     if (!key || scalar_type_ambiguous(skip_space(key)) || !strcmp(skip_space(key), "~") ||
-        !fast || (*fast && !pv_valid_model(fast))) return 0;
+        !fast || (*fast && !provider_valid_model(fast))) return 0;
     const char *name;
     json_t *value;
     // Use native header validation as well; these additional names are reserved
@@ -529,8 +529,8 @@ static int oc_direct_config(json_t *root, json_t *entry, int named) {
     return 1;
 }
 
-int oc_live_direct(json_t *root, json_t *entry) {
-    return unscoped_custom_root(root, entry) && oc_direct_config(root, entry, 0);
+int opencode_live_direct(json_t *root, json_t *entry) {
+    return unscoped_custom_root(root, entry) && opencode_direct_config(root, entry, 0);
 }
 
 /* Go decodes URL escapes and cleans file paths; the existing native resolver
@@ -553,7 +553,7 @@ static int proxy_literal_file_ref(const char *s) {
 /* Shared startup-scoped configuration subset. Go replaces local base,
  * key and headers with the discovered binding (bindProxyProvider). Neither
  * the canonical nor a named path reads those fields for proxy transport. */
-static int oc_scoped_config(json_t *root, json_t *entry) {
+static int opencode_scoped_config(json_t *root, json_t *entry) {
     static const char *const keys[] = {
         "type", "enabled", "api_key", "credentials", "base_url", "headers",
         "model", "fast_model", "models", "allowed_models", NULL
@@ -569,24 +569,24 @@ static int oc_scoped_config(json_t *root, json_t *entry) {
     int ref = ref_kind(token, 1);
     if (ref && (ref < 0 || strncmp(url, "https://", 8) || !proxy_literal_file_ref(token))) return 0;
     const char *fast = field(entry, "fast_model");
-    if (!fast || (*fast && !pv_valid_model(fast))) return 0;
+    if (!fast || (*fast && !provider_valid_model(fast))) return 0;
     return scalar_models(entry);
 }
 
 /* Keep the canonical launch gate separate from named identity. The legacy
  * classifier still governs pins, listing and rebinding. */
-int oc_scoped_eligible(json_t *root, json_t *entry) {
-    return oc_delegated(root) && oc_scoped_config(root, entry);
+int opencode_scoped_eligible(json_t *root, json_t *entry) {
+    return opencode_delegated(root) && opencode_scoped_config(root, entry);
 }
 
-const PvSpec *oc_named_scoped_spec(json_t *root, const char *name) {
-    if (!pv_valid_name(name) || pv_spec(name) || opencode_part(name)) return NULL;
+const ProviderSpec *opencode_named_scoped_spec(json_t *root, const char *name) {
+    if (!provider_valid_name(name) || provider_spec(name) || opencode_part(name)) return NULL;
     size_t len = strlen(name);
     // Go validates discovery IDs independently of YAML key syntax. Its loader
     // folds YAML map keys but discovery and proxy selectors remain exact.
     if (len > 64 || strpbrk(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") ||
         (len >= 4 && !strcmp(name + len - 4, "-bin"))) return NULL;
-    json_t *entry = pv_entry(root, name);
+    json_t *entry = provider_entry(root, name);
     const char *type = field(entry, "type");
     if (!entry || !type || strcmp(type, "opencode-go")) return NULL;
 
@@ -599,14 +599,14 @@ const PvSpec *oc_named_scoped_spec(json_t *root, const char *name) {
     // for a custom name, even when the types match.
     if (!url || !*url || (list && !has(list, name)) ||
         has(direct, name) || has(direct, "opencode-go")) return NULL;
-    if (pv_uses_sdk(root, name) != 1 || !oc_scoped_config(root, entry)) return NULL;
-    return pv_spec(type);
+    if (provider_uses_sdk(root, name) != 1 || !opencode_scoped_config(root, entry)) return NULL;
+    return provider_spec(type);
 }
 
-const PvSpec *oc_scoped_list_spec(json_t *root, const char *name) {
+const ProviderSpec *opencode_scoped_list_spec(json_t *root, const char *name) {
     // Do not opt the special debug selector or Go's retired selector in.
     if (!name || !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
-    const PvSpec *spec = oc_named_scoped_spec(root, name);
+    const ProviderSpec *spec = opencode_named_scoped_spec(root, name);
     if (!spec) return NULL;
     // Keep Go-valid roots that the native transfer cannot represent (for
     // example, paths with repeated trailing slashes) on the SDK before
@@ -623,8 +623,8 @@ static int zen_direct_config(json_t *root, const char *name) {
         "type", "enabled", "base_url", "api_key", "credentials", "headers",
         "model", "fast_model", "models", "allowed_models", NULL
     };
-    json_t *entry = pv_entry(root, name);
-    const PvSpec *spec = entry_spec(entry, name);
+    json_t *entry = provider_entry(root, name);
+    const ProviderSpec *spec = entry_spec(entry, name);
     if (!spec || strcmp(spec->name, "zen") || (entry && !keys_are(entry, direct_keys))) return 0;
 
     json_t *proxy = json_object_get(root, "proxy");
@@ -643,10 +643,10 @@ static int zen_direct_config(json_t *root, const char *name) {
     // scalars; leave ambiguous credential spellings to the Go loader.
     if (scalar_type_ambiguous(skip_space(key)) || !strcmp(skip_space(key), "~")) return 0;
     // Missing explicit credentials use the Zen registry's ZEN_API_KEY in
-    // pv_headers, just as Go does. Scopes and credential resolution don't
+    // provider_headers, just as Go does. Scopes and credential resolution don't
     // change if preparing or running the native transport fails.
     const char *fast = field(entry, "fast_model");
-    if (!fast || (*fast && !pv_valid_model(fast))) return 0;
+    if (!fast || (*fast && !provider_valid_model(fast))) return 0;
     return scalar_models(entry);
 }
 
@@ -658,30 +658,30 @@ int zen_canonical_direct(json_t *root, const char *name) {
 // Even a proxy allowlist that omits this name can register another binding
 // with the same API root. Delegate those configurations to the SDK instead
 // of assuming the custom base proves an independent direct connection.
-static const PvSpec *named_direct_candidate(json_t *root, const char *name) {
-    if (!pv_valid_name(name) || pv_spec(name) || opencode_part(name)) return NULL;
+static const ProviderSpec *named_direct_candidate(json_t *root, const char *name) {
+    if (!provider_valid_name(name) || provider_spec(name) || opencode_part(name)) return NULL;
     size_t len = strlen(name);
     if (len >= 4 && !strcmp(name + len - 4, "-bin")) return NULL;
-    json_t *entry = pv_entry(root, name);
+    json_t *entry = provider_entry(root, name);
     const char *type = field(entry, "type");
     if (!entry || !type || (strcmp(type, "zen") && strcmp(type, "opencode-go"))) return NULL;
     if (!unscoped_custom_root(root, entry)) return NULL;
     if (!strcmp(type, "zen")) {
         if (!zen_direct_config(root, name)) return NULL;
-    } else if (!oc_direct_config(root, entry, 1)) return NULL;
+    } else if (!opencode_direct_config(root, entry, 1)) return NULL;
 
-    const PvSpec *spec = pv_spec(type);
-    PvSpec chat = *spec;
+    const ProviderSpec *spec = provider_spec(type);
+    ProviderSpec chat = *spec;
     chat.wire = "chat";
-    char *endpoint = pv_endpoint(&chat, entry, "", 1);
+    char *endpoint = provider_endpoint(&chat, entry, "", 1);
     if (!endpoint) return NULL;
     free(endpoint);
     return spec;
 }
 
-const PvSpec *named_direct_spec(json_t *root, const char *name) {
-    const PvSpec *spec = named_direct_candidate(root, name);
-    return spec && pv_uses_sdk(root, name) == 1 ? spec : NULL;
+const ProviderSpec *named_direct_spec(json_t *root, const char *name) {
+    const ProviderSpec *spec = named_direct_candidate(root, name);
+    return spec && provider_uses_sdk(root, name) == 1 ? spec : NULL;
 }
 
 // Keep new named opt-ins narrower than the legacy scoped codecs. In particular,
@@ -709,19 +709,19 @@ const char *delegated_scoped_kind(json_t *root, const char *name) {
     // Go reserves debug for an internal provider and rejects gemini-cli.
     if (!identifier(name, 64, "-_") || opencode_part(name) ||
         !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
-    json_t *entry = pv_entry(root, name);
-    const PvSpec *spec = entry_spec(entry, name);
+    json_t *entry = provider_entry(root, name);
+    const ProviderSpec *spec = entry_spec(entry, name);
     const char *explicit_type = field(entry, "type");
     if (!spec) return NULL;
     if (!strcmp(spec->name, "openai") || !strcmp(spec->name, "zen")) {
         // Keep canonical startup, catalog and live rebind unchanged.
-        return !pv_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) &&
+        return !provider_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) &&
                scoped_custom_alias(name) ? spec->name : NULL;
     }
     if (strcmp(spec->name, "grok") && strcmp(spec->name, "copilot") &&
         strcmp(spec->name, "bedrock")) return NULL;
     if (!strcmp(name, spec->name)) return spec->name;
-    return !pv_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) ? spec->name : NULL;
+    return !provider_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) ? spec->name : NULL;
 }
 
 static int scoped_proxy_config_valid(json_t *root);
@@ -740,8 +740,8 @@ int openai_scoped_config(json_t *root, json_t *entry, const char *model) {
         !scoped_proxy_config_valid(root)) return 0;
     const char *fast = field(entry, "fast_model");
     const char *configured = field(entry, "model");
-    if (!fast || (*fast && !pv_valid_model(fast)) || !configured ||
-        (*configured && (!pv_valid_model(configured) || scalar_type_ambiguous(configured)))) return 0;
+    if (!fast || (*fast && !provider_valid_model(fast)) || !configured ||
+        (*configured && (!provider_valid_model(configured) || scalar_type_ambiguous(configured)))) return 0;
     json_t *websocket = json_object_get(entry, "use_websocket");
     json_t *previous = json_object_get(entry, "use_previous_response_id");
     json_t *encrypted = json_object_get(entry, "request_encrypted_reasoning");
@@ -753,7 +753,7 @@ int openai_scoped_config(json_t *root, json_t *entry, const char *model) {
         const char *id = text(item);
         if (!id || scalar_type_ambiguous(id)) return 0;
     }
-    return !model || (strcmp(model, "fast") && pv_allowed(entry, model));
+    return !model || (strcmp(model, "fast") && provider_allowed(entry, model));
 }
 
 // Go replaces the selected block's direct base, credentials and headers.
@@ -769,8 +769,8 @@ static int zen_scoped_config(json_t *root, json_t *entry) {
         !scoped_proxy_config_valid(root)) return 0;
     const char *fast = field(entry, "fast_model");
     const char *model = field(entry, "model");
-    if (!fast || (*fast && !pv_valid_model(fast)) || !model ||
-        (*model && (scalar_type_ambiguous(model) || !pv_valid_model(model)))) return 0;
+    if (!fast || (*fast && !provider_valid_model(fast)) || !model ||
+        (*model && (scalar_type_ambiguous(model) || !provider_valid_model(model)))) return 0;
     json_t *item;
     size_t i;
     json_array_foreach(json_object_get(entry, "allowed_models"), i, item) {
@@ -788,11 +788,11 @@ static int scoped_mode(json_t *root, const char *name) {
         "openrouter", "xai", "venice", "nearai", "sambanova", "obscurify",
         "openai", "anthropic", "gemini", "vllm", "zen", "chatgpt", "grok", "copilot", NULL
     };
-    if (!json_is_object(root) || !pv_valid_name(name)) return -1;
-    json_t *entry = pv_entry(root, name);
-    const PvSpec *spec = entry_spec(entry, name);
+    if (!json_is_object(root) || !provider_valid_name(name)) return -1;
+    json_t *entry = provider_entry(root, name);
+    const ProviderSpec *spec = entry_spec(entry, name);
     if (!spec) return -1;
-    int named = entry && !pv_spec(name) && !strcmp(spec->name, "openai_compatible");
+    int named = entry && !provider_spec(name) && !strcmp(spec->name, "openai_compatible");
     const char *scoped_kind = delegated_scoped_kind(root, name);
     if (!named && !scoped_kind) {
         if (strcmp(spec->name, name)) return 0;
@@ -837,7 +837,7 @@ static int scoped_mode(json_t *root, const char *name) {
 }
 
 // Scoped inference uses the literal caller token path it already supported.
-// pv_yaml drops scalar styles; defer ambiguous tag spellings to Go rather
+// provider_yaml drops scalar styles; defer ambiguous tag spellings to Go rather
 // than risk attributing a request to a different label (e.g. true -> "1").
 static int scoped_proxy_config_valid(json_t *root) {
     json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
@@ -850,7 +850,7 @@ static int scoped_proxy_config_valid(json_t *root) {
 
 // Keep Bedrock out of generic inference, listing and live rebind. Its only
 // native entry point is the preflighted foreground Bedrock adapter.
-int pv_delegated_mode(json_t *root, const char *name) {
+int provider_delegated_mode(json_t *root, const char *name) {
     const char *kind = delegated_scoped_kind(root, name);
     return kind && !strcmp(kind, "bedrock") ? 0 : scoped_mode(root, name);
 }
@@ -858,7 +858,7 @@ int pv_delegated_mode(json_t *root, const char *name) {
 int zen_named_scoped(json_t *root, const char *name) {
     const char *kind = delegated_scoped_kind(root, name);
     return kind && !strcmp(kind, "zen") && scoped_mode(root, name) == 1 &&
-           pv_uses_sdk(root, name) == 1;
+           provider_uses_sdk(root, name) == 1;
 }
 
 int bedrock_responses_scoped_config(json_t *root, const char *name, const char *selector) {
@@ -866,12 +866,12 @@ int bedrock_responses_scoped_config(json_t *root, const char *name, const char *
         "type", "enabled", "model", "allowed_models", "models", "fast_model",
         "model_map", "region", "base_url", "api_key", "credentials", "headers", NULL
     };
-    json_t *entry = pv_entry(root, name);
+    json_t *entry = provider_entry(root, name);
     if (!keys_are(entry, keys) || header_policy(entry) || !scalar_models(entry) ||
         !*selector || !strcmp(selector, "fast") || scalar_type_ambiguous(name) ||
         ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0)) return 0;
     const char *fast = field(entry, "fast_model"), *region = field(entry, "region");
-    return fast && (!*fast || pv_valid_model(fast)) && region && (!*region || identifier(region,64,"-")) &&
+    return fast && (!*fast || provider_valid_model(fast)) && region && (!*region || identifier(region,64,"-")) &&
            scoped_proxy_config_valid(root) && scoped_mode(root, name) == 1;
 }
 
@@ -889,10 +889,10 @@ int copilot_config(json_t *root, json_t *entry, const char *model) {
         ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0)) return 0;
     if (!scoped_proxy_config_valid(root)) return 0;
     const char *fast = field(entry, "fast_model");
-    if (!fast || (*fast && !pv_valid_model(fast))) return 0;
+    if (!fast || (*fast && !provider_valid_model(fast))) return 0;
     json_t *models = json_object_get(entry, "models"), *item;
-    if (models && (!json_is_array(models) || json_array_size(models) > PV_POLICY_LIST_MAX)) return 0;
+    if (models && (!json_is_array(models) || json_array_size(models) > PROVIDER_POLICY_LIST_MAX)) return 0;
     size_t i;
-    json_array_foreach(models, i, item) if (!pv_valid_model(text(item))) return 0;
+    json_array_foreach(models, i, item) if (!provider_valid_model(text(item))) return 0;
     return 1;
 }

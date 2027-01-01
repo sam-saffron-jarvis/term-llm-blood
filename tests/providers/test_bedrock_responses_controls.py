@@ -25,7 +25,7 @@ OTHER = 'global.openai.unselected-fixture'
 PROMPT = 'Reply to the synthetic Bedrock boundary check.'
 ANSWER = 'The scoped Bedrock peer completed the turn.'
 DECOY = 'The unselected Bedrock route was reached.'
-PRIVATE = 'synthetic-b8p-private-provider-detail'
+PRIVATE = 'synthetic-private-provider-detail'
 SUCCESS = stream(resp(ANSWER))
 
 
@@ -245,7 +245,7 @@ def approval(fx):
     ]
     first, follow = fx.ask('a headless write proposal still requires interactive approval', tools='write_file',
                            replies=[stream(events)], posts=2)
-    assert [tool['name'] for tool in first['tools']] == ['write_file']
+    assert sorted(tool['name'] for tool in first['tools']) == ['manage_workspace', 'write_file']
     call, = [item for item in follow['input'] if item.get('type') == 'function_call']
     outcome, = [item for item in follow['input'] if item.get('type') == 'function_call_output']
     assert call['name'] == 'write_file' and call['call_id'] == outcome['call_id'] == ident

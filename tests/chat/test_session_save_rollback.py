@@ -168,7 +168,7 @@ def assert_unchanged_rows(after, before, label):
 
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="n08-save-rollback-") as temp:
+    with tempfile.TemporaryDirectory(prefix="save-rollback-") as temp:
         root = Path(temp)
         db = root / "rollback.db"
 
@@ -224,9 +224,15 @@ def main():
                        for _, name, _, _ in failed["schema"]), failed["schema"]
             assert_no_sidecars(db)
 
-            # The failed command did not close chat or discard its transcript.
+            # Pinned Go stats.go::cmdStats opens a modal. Its active-message
+            # count still proves that the failed write left the transcript intact.
             chat.send("/stats\r")
-            chat.expect("2 messages", timeout=8)
+            chat.expect("Chat Stats", timeout=8)
+            chat.expect("Current Context / Window Pressure", timeout=8)
+            chat.send("\x1b[6~")
+            chat.expect("Active messages:    2", timeout=8)
+            chat.send("q")
+            chat.expect("Type a message", timeout=8)
             assert len(chat.requests) == 1, chat.requests
             assert chat.quit() == 0, chat.text[-900:]
 

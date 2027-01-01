@@ -1,0 +1,198 @@
+namespace llm.engine
+
+/// Request projection only. The start belongs to the conversation; plan
+/// guidance belongs before the user prompt at which the tool was first offered.
+pub struct DeveloperContext {
+    start: str = "",
+    plan_prompt: u64 = 0,
+}
+
+/// Keep a distinct role on Responses and protocol-negotiated routes. Their
+/// concrete codec, not the account name, decides whether it needs folding.
+pub fn fold_developer(base: str, provider_index: str = "{}") -> bool {
+    if base.starts_with("chatgpt:") || base.starts_with(llm.factory.OPENAI_SCOPED_ROUTE) { return false }
+    if !base.starts_with("native:/") { return true }
+    let route = base[8..]
+    let slash = route.find("/") ?? route.len()
+    let name = route[..slash].clone()
+    let family = provider_family(provider_index, name) catch { std.json.Bad { .. } => name.clone() }
+    match family {
+        "openai" | "grok" | "copilot" | "opencode-go" | "bedrock" |
+        "claude-bin" | "grok-bin" | "agy-bin" | "cursor-bin" | "vibe-bin" => false,
+        _ => true,
+    }
+}
+
+priv fn provider_family(index: str, name: str) -> str fails { std.json.Bad } {
+    let .Some(entry) = std.json.Cursor.new(index).get_field(name)? else { return name.clone() }
+    entry.str_or("type", name)?
+}
+
+/// The shared request passes roles through for transports that select Chat
+/// Completions only after discovery. Fold at their selected wire boundary.
+pub fn fold_developer_rows(raw: str) -> Result<str,str> {
+    fold_rows(raw) catch { _ => .Err("invalid developer messages") }
+}
+
+priv fn fold_rows(raw: str) -> Result<str,str> fails { std.json.Bad, providers.opencompat.RequestError } {
+    let rows = std.json.Cursor.new(raw)
+    if rows.kind()? != .Array { return .Err("invalid developer messages") }
+    let pending = ""
+    let out = "["
+    while (rows.next_elem()?) is .Some(row) {
+        if !providers.opencodego.assistant_unique(row)? { return .Err("invalid developer messages") }
+        let role = row.str_or("role", "")?
+        if role == "developer" {
+            let text = row.field("content")?.as_str()?
+            if text != "" {
+                if pending != "" { pending.push("\n\n") }
+                pending.push(text)
+            }
+            continue
+        }
+        if out.len() > 1 { out.push(",") }
+        if role == "user" && pending != "" {
+            out.push(prefix_developer(row, pending)?)
+            pending = ""
+        } else { out.push(providers.opencompat.raw_json(row)?) }
+    }
+    if pending != "" {
+        if out.len() > 1 { out.push(",") }
+        let text = std.json.encode("<developer>\n$pending\n</developer>")
+        out.push("{\"role\":\"user\",\"content\":$text}")
+    }
+    out.push("]")
+    .Ok(move out)
+}
+
+pub fn developer_context(body: str, ctx: DeveloperContext, fold: bool) -> Result<str,str> {
+    if ctx.start.is_empty() && ctx.plan_prompt == 0 { return .Ok(body.clone()) }
+    project_developer(body, ctx, fold) catch { _ => .Err("cannot project developer context") }
+}
+
+priv fn project_developer(body: str, ctx: DeveloperContext, fold: bool) -> Result<str,str>
+fails { std.json.Bad, providers.opencompat.RequestError } {
+    let rows = std.json.Cursor.new(body).field("messages")?
+    let raw = providers.opencompat.raw_json(rows)?
+    let at = body.find(raw) ?? body.len()
+    if at == body.len() { return .Err("cannot find request messages") }
+    let out = "${body[..at]}["
+    let first = true
+    let prompt: u64 = 0
+    while (rows.next_elem()?) is .Some(row) {
+        if !first { out.push(",") }
+        first = false
+        if row.str_or("role", "")? == "user" {
+            prompt += 1
+            let start = if prompt == 1 { ctx.start.clone() } else { "" }
+            let guide = if prompt == ctx.plan_prompt { tools.UPDATE_PLAN_GUIDANCE.trim() } else { "" }
+            if fold && (start != "" || guide != "") {
+                let text = if start == "" { guide.clone() } else if guide == "" { start.clone() } else { "$start\n\n$guide" }
+                out.push(prefix_developer(row, text)?)
+                continue
+            }
+            if start != "" { out.push(developer_message(start)); out.push(",") }
+            if guide != "" { out.push(developer_message(guide)); out.push(",") }
+        }
+        out.push(providers.opencompat.raw_json(row)?)
+    }
+    out.push("]${body[at+raw.len()..]}")
+    if out.len() > providerhttp.BODY_LIMIT { return .Err(providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)) }
+    .Ok(move out)
+}
+
+priv fn developer_message(text: str) -> str {
+    "{\"role\":\"developer\",\"content\":${std.json.encode(text)}}"
+}
+
+priv fn prefix_developer(row: std.json.Cursor, text: str) -> str fails { std.json.Bad, providers.opencompat.RequestError } {
+    let prefix = "<developer>\n$text\n</developer>\n\n"
+    let out = "{"
+    let fields = row.clone()
+    while (fields.next_field()?) is .Some(field) {
+        if out.len() > 1 { out.push(",") }
+        let key = field.key_str()?
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key != "content" {
+            out.push(providers.opencompat.raw_json(field.value)?)
+        } else if field.value.kind()? == .Array {
+            let parts = field.value.clone()
+            let encoded = "["
+            let added = false
+            while (parts.next_elem()?) is .Some(part) {
+                if encoded.len() > 1 { encoded.push(",") }
+                if !added && part.str_or("type", "")? == "text" {
+                    let text = part.str_or("text", "")?
+                    encoded.push("{\"type\":\"text\",\"text\":${std.json.encode("$prefix$text")}}")
+                    added = true
+                } else { encoded.push(providers.opencompat.raw_json(part)?) }
+            }
+            if !added {
+                let separator = if encoded.len() > 1 { "," } else { "" }
+                out.push("[{\"type\":\"text\",\"text\":${std.json.encode(prefix)}}$separator${encoded[1..]}]")
+            } else { out.push("$encoded]") }
+        } else {
+            let user = field.value.as_str()?
+            out.push(std.json.encode("$prefix$user"))
+        }
+    }
+    out.push("}")
+    move out
+}
+
+test "developer context is anchored and projected per provider" {
+    let body = r#"{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}"#
+    let ctx = DeveloperContext { start: "anchor", plan_prompt: 2 }
+    let wire = developer_context(body, ctx, true).value()?
+    let rows = std.json.Cursor.new(wire).field("messages")?
+    assert rows.index(1)?.field("content")?.as_str()? == "<developer>\nanchor\n</developer>\n\nfirst"
+    assert rows.index(3)?.field("content")?.as_str()?.starts_with("<developer>\n<update_plan_guidance>")
+    let wire = developer_context(body, ctx, false).value()?
+    let rows = std.json.Cursor.new(wire).field("messages")?
+    assert rows.index(1)?.field("role")?.as_str()? == "developer"
+    assert rows.index(1)?.field("content")?.as_str()? == "anchor"
+    assert rows.index(4)?.field("role")?.as_str()? == "developer"
+    assert rows.index(5)?.field("content")?.as_str()? == "next"
+    assert developer_context(body, DeveloperContext {}, true).value()? == body
+}
+
+pub fn request_offers(body: str, name: str) -> bool {
+    request_has_tool(body, name) catch { std.json.Bad { .. } => false }
+}
+
+priv fn request_has_tool(body: str, name: str) -> bool fails { std.json.Bad } {
+    let .Some(list) = std.json.Cursor.new(body).get_field("tools")? else { return false }
+    while (list.next_elem()?) is .Some(tool) {
+        if tool.get_field("function")? is .Some(spec) {
+            if spec.str_or("name", "")? == name { return true }
+        }
+    }
+    false
+}
+
+pub fn request_prompts(body: str) -> u64 {
+    count_prompts(body) catch { std.json.Bad { .. } => 0 }
+}
+
+priv fn count_prompts(body: str) -> u64 fails { std.json.Bad } {
+    let list = std.json.Cursor.new(body).field("messages")?
+    let n: u64 = 0
+    while (list.next_elem()?) is .Some(row) {
+        if row.str_or("role", "")? == "user" { n += 1 }
+    }
+    n
+}
+
+test "developer context follows the selected wire family and folds once" {
+    let index = r#"{"named-responses":{"type":"openai"},"openai":{"type":"openai_compatible"}}"#
+    assert !fold_developer("native:/named-responses", index)
+    assert fold_developer("native:/openai", index)
+    assert !fold_developer("native:/opencode-go/scoped/team", index)
+    assert !fold_developer("native:/copilot", index)
+    let raw = r#"[{"role":"developer","content":"first"},{"role":"developer","content":"second"},{"role":"user","content":[{"type":"text","text":"ask"}]}]"#
+    let merged = fold_developer_rows(raw).value()?
+    let row = std.json.Cursor.new(merged).index(0)?
+    assert row.field("content")?.index(0)?.field("text")?.as_str()? == "<developer>\nfirst\n\nsecond\n</developer>\n\nask"
+    assert fold_developer_rows(r#"[{"role":"developer","role":"user","content":"invalid"}]"#).is_err()
+}

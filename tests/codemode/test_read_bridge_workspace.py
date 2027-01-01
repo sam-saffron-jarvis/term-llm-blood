@@ -4,8 +4,7 @@ python3 -B tests/codemode/test_read_bridge_workspace.py ./term-llm.
 
 A synthetic temporary folder outside the chat cwd is granted read access
 through the existing manage_workspace approval flow. A cell reads secret
-content from it through the read-only Code Mode bridge. After an approved
-revoke, a cell already queued on that read (never serviced while its max_wait
+content from it through the read-only Code Mode bridge. After a revoke, a cell already queued on that read (never serviced while its max_wait
 was zero) and a fresh later cell must both be denied the revoked root.
 """
 
@@ -15,11 +14,12 @@ import tempfile
 import time
 
 from chat_driver import Chat
+from cell_fixture import CellTurns, cell_receipt
 
 
 FINAL = "Workspace bridge check complete"
 PROMPT = "read the granted folder with code mode"
-SECRET = "n07 workspace secret 6b13d9"
+SECRET = "workspace secret 6b13d9"
 DENIAL_HINTS = (
     "denied", "outside", "permitted", "workspace", "scope", "access",
     "revok", "not allowed",
@@ -53,7 +53,7 @@ def tool_result(request, call_id):
 
 
 def tool_receipt(request, call_id):
-    return json.loads(tool_result(request, call_id))
+    return cell_receipt(tool_result(request, call_id))
 
 
 def prompt_args(text):
@@ -105,7 +105,7 @@ def assert_denied(receipt):
 
 
 def check():
-    with tempfile.TemporaryDirectory(prefix="n07-ws-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ws-") as tmp:
         other = Path(tmp).resolve()
         note = other / "note.txt"
         note.write_text(SECRET + "\nsecond line\n", encoding="utf-8")
@@ -114,20 +114,21 @@ def check():
         grant = {"action": "grant", "path": root, "access": "read",
                  "reason": "synthetic reference folder"}
         revoke = {"action": "revoke", "path": root}
-        turns = [
+        turns = CellTurns([
             {"calls": [("c1", "manage_workspace", grant)]},
             {"calls": [("c2", "spawn_script",
                         {"code": body, "label": "granted read"})]},
             {"calls": [("c3", "spawn_script",
                         {"code": body, "label": "queued read", "max_wait": 0})]},
             {"calls": [("c4", "manage_workspace", revoke)]},
-            {"calls": [("c5", "wait_script", {"cell_id": "s2", "max_wait": 5})]},
+            {"calls": [("c5", "wait_script", {"cell_from": "c3", "max_wait": 5})]},
             {"calls": [("c6", "spawn_script",
                         {"code": body, "label": "revoked read"})]},
             [FINAL],
-        ]
+        ])
         with Chat(args=("--tools", "spawn_script,read_file,manage_workspace"),
                   turns=turns, start=.02, gap=0, cols=120, rows=30) as s:
+            turns.run = s
             s.send(PROMPT + "\r")
             wait_requests(s, 1)
 
@@ -158,7 +159,7 @@ def check():
 
             read_receipt = tool_receipt(s.requests[2], "c2")
             assert read_receipt["status"] == "completed", read_receipt
-            assert read_receipt["error"] == "", read_receipt
+            assert not read_receipt.get("error"), read_receipt
             payload = parse_payload(read_receipt)
             assert payload.get("resolved") is True, payload
             assert payload.get("isError") is False, payload
@@ -170,28 +171,20 @@ def check():
 
             queued = tool_receipt(s.requests[3], "c3")
             assert queued["status"] in ("running", "yielded"), queued
-            assert queued["cell_id"] == "s2", queued
+            assert queued["cell_id"], queued
             assert not queued.get("output"), queued
             assert not queued.get("error"), queued
 
-            # Revoke also requires explicit PTY approval; nothing was serviced yet.
-            s.expect("Allow manage_workspace?", timeout=8)
-            start = s._offset
-            s.expect("y/n", timeout=8)
-            assert len(s.requests) == 4, len(s.requests)
-            shown = prompt_args(s.text[start:])
-            assert '"action":"revoke"' in shown, s.text[-1200:]
-            assert f'"path":"{root}"' in shown, s.text[-1200:]
-            s.send("y")
-
+            # Go's RevokeWorkspace removes authority without an approval.
             wait_requests(s, 7)
+            assert s.text.count("Allow manage_workspace?") == 1, s.text[-1200:]
             revoke_result = tool_result(s.requests[4], "c4")
             assert "revok" in revoke_result.lower(), revoke_result
             assert root in revoke_result, revoke_result
 
             waited = tool_receipt(s.requests[5], "c5")
             assert waited["status"] == "completed", waited
-            assert waited["cell_id"] == "s2", waited
+            assert waited["cell_id"] == queued["cell_id"], waited
             assert_denied(waited)
 
             later = tool_receipt(s.requests[6], "c6")
@@ -204,6 +197,34 @@ def check():
             assert s.quit() == 0, s.text[-900:]
 
 
+def check_denied_grant():
+    with tempfile.TemporaryDirectory(prefix="ws-denied-") as tmp:
+        root = Path(tmp).resolve()
+        note = root / "note.txt"
+        note.write_text(SECRET + "\nsecond line\n", encoding="utf-8")
+        turns = [
+            {"calls": [("d1", "manage_workspace", {"action": "grant", "path": str(root),
+                                                    "access": "read", "reason": "synthetic reference"})]},
+            {"calls": [("d2", "spawn_script", {"code": read_code(note)})]},
+            [FINAL],
+        ]
+        with Chat(args=("--no-search", "--tools", "spawn_script,read_file,manage_workspace"),
+                  turns=turns, start=.02, gap=0, cols=120, rows=30) as s:
+            s.send(PROMPT + "\r")
+            s.expect("Allow manage_workspace?", timeout=8)
+            s.expect("y/n", timeout=8)
+            assert len(s.requests) == 1, s.requests
+            s.send("n")
+            s.expect(FINAL, timeout=10)
+            wait_requests(s, 3)
+            assert "denied" in tool_result(s.requests[1], "d1").lower()
+            assert_denied(tool_receipt(s.requests[2], "d2"))
+            assert SECRET not in json.dumps(s.requests)
+            assert SECRET not in s.text
+            assert s.quit() == 0, s.text[-900:]
+
+
 if __name__ == "__main__":
     check()
+    check_denied_grant()
     print("OK: bridge reads follow approved workspace grant, revoke and queued denial")

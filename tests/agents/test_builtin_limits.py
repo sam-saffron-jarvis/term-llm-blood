@@ -23,7 +23,7 @@ def check(binary):
     def unexpected_request(_index, _request):
         return 500, {'error': 'preflight must not contact the provider'}, None
 
-    with tempfile.TemporaryDirectory(prefix='blood-a09-limits-') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='blood-limits-') as tmp, \
             mock_openai_server(unexpected_request) as server:
         root = Path(tmp).resolve()
         home = root / 'home'

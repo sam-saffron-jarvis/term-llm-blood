@@ -88,7 +88,7 @@ int acp_meta(json_t *doc, const char *origin) {
     const char *route = text(json_object_get(doc, "route"), 64);
     const char *url = text(json_object_get(doc, "proxy_url"), 8192);
     const char *pem = text(json_object_get(doc, "certificate_pem"), 32 * 1024);
-    if (!mode || strcmp(mode, "vault") || !pv_valid_name(route) ||
+    if (!mode || strcmp(mode, "vault") || !provider_valid_name(route) ||
         !exact_hosts(json_object_get(doc, "hosts")) || !url || strcmp(url, origin) ||
         !valid_origin(url) || !pem)
         return 0;

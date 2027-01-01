@@ -2,8 +2,8 @@
 """Run with python3 -B tests/tools/test_tools_edit.py ./term-llm.
 
 Integrated chat regression for the Blood edit_file tool: a unique old_text
-replaces exactly once and reports success, while an ambiguous old_text fails
-without modifying the file. Approval must show the exact call arguments.
+replaces exactly once and reports success, while repeated old_text replaces only
+the first occurrence, as in Go’s edit.FindMatch. Approval must show the exact call arguments.
 """
 
 import json
@@ -20,7 +20,7 @@ UNIQUE_ARGS = {
     "old_text": "beta line",
     "new_text": "BETA 42",
 }
-AMBIGUOUS_ARGS = {
+REPEATED_ARGS = {
     "path": "note.txt",
     "old_text": "alpha line",
     "new_text": "X",
@@ -81,7 +81,7 @@ def check_call_result(messages, args, expected_id):
 def check():
     turns = [
         {"calls": [("c1", "edit_file", UNIQUE_ARGS)]},
-        {"calls": [("c2", "edit_file", AMBIGUOUS_ARGS)]},
+        {"calls": [("c2", "edit_file", REPEATED_ARGS)]},
         [FINAL],
     ]
     with Chat(args=("--approval", "prompt", "--tools", "edit_file"), turns=turns,
@@ -103,17 +103,17 @@ def check():
         s.expect("Allow edit_file?")
         s.expect("y/n")
         wait_requests(s, 2)
-        # Both prompts are now in scrollback; the second shows the ambiguous args.
-        assert json.dumps(AMBIGUOUS_ARGS["old_text"]) in s.text, s.text[-900:]
-        assert json.dumps(AMBIGUOUS_ARGS["new_text"]) in s.text, s.text[-900:]
+        # Both prompts are now in scrollback; the second shows the repeated args.
+        assert json.dumps(REPEATED_ARGS["old_text"]) in s.text, s.text[-900:]
+        assert json.dumps(REPEATED_ARGS["new_text"]) in s.text, s.text[-900:]
         after_unique = note.read_bytes()
         assert after_unique == AFTER_UNIQUE.encode("utf-8"), after_unique
 
-        # Approve the ambiguous edit; it must fail and leave bytes untouched.
+        # Approve the repeated edit; Go uses strings.Index and edits only the first occurrence.
         s.send("y")
         s.expect(FINAL, timeout=8)
         wait_requests(s, 3)
-        assert note.read_bytes() == after_unique, note.read_bytes()
+        assert note.read_bytes() == b"X\nBETA 42\nalpha line\n", note.read_bytes()
 
         initial, first, second = s.requests
         edit_schema(first)
@@ -121,15 +121,10 @@ def check():
         assert first["messages"][:-2] == initial["messages"], first["messages"]
         assert second["messages"][:-2] == first["messages"], second["messages"]
         success = check_call_result(first["messages"], UNIQUE_ARGS, "c1")
-        assert success.startswith("Edited file: replaced "), success
-        assert "replaced 1 lines with 1 lines" in success, success
-        failure = check_call_result(second["messages"], AMBIGUOUS_ARGS, "c2")
-        lower = failure.lower()
-        assert not failure.startswith("Edited "), failure
-        assert "replaced" not in lower, failure
-        assert lower.startswith("error") or any(
-            token in lower for token in ("unique", "ambiguous", "multiple", "more than one")
-        ), failure
+        expected = f"Edited {note.resolve()}: replaced 1 lines with 1 lines."
+        assert success == expected, success
+        repeated = check_call_result(second["messages"], REPEATED_ARGS, "c2")
+        assert repeated == expected, repeated
         assert [m for m in second["messages"] if m.get("role") == "user"] == [
             {"role": "user", "content": PROMPT}
         ], second["messages"]
@@ -139,4 +134,4 @@ def check():
 
 if __name__ == "__main__":
     check()
-    print("OK: chat edit_file approves exact args, applies unique edit once, and keeps file unchanged on ambiguous error")
+    print("OK: chat edit_file approves exact args, applies unique edit once, and edits only the first occurrence of repeated text")

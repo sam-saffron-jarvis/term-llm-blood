@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live HTTP fail-closed controls, plus optional historical B5b native PTY control."""
+"""Live HTTP fail-closed controls, plus optional native PTY control for the previous build."""
 
 from contextlib import contextmanager
 import http.client
@@ -25,7 +25,7 @@ IN_MOVED_TO = 0x80
 def request(server, method, path, *, token='', sid='', payload=None):
     base = urlsplit(server.url)
     conn = http.client.HTTPConnection(base.hostname, base.port, timeout=TIMEOUT)
-    headers = {'X-Term-LLM-UI-Version': 'fixture-b6a-controls'}
+    headers = {'X-Term-LLM-UI-Version': 'fixture-web-agent-controls'}
     if token:
         headers['Authorization'] = 'Bearer ' + token
     if sid:
@@ -254,8 +254,8 @@ def pending_action(fx, server, prompt_text, action):
     fx.assert_clean()
 
 
-def native_b5b(binary):
-    from continuity_fixture import B5AFixture, calls, enable_profile, replay, send, tool_names
+def native_previous(binary):
+    from continuity_fixture import ContinuityFixture, calls, enable_profile, replay, send, tool_names
 
     marker = secrets.token_hex(16)
     denied_value = secrets.token_hex(16)
@@ -275,7 +275,7 @@ def native_b5b(binary):
         assert index == 3 and marker in output, output
         return 'Native report: ' + marker
 
-    with B5AFixture(binary, peer, enabled=('read_file', 'write_file')) as fx:
+    with ContinuityFixture(binary, peer, enabled=('read_file', 'write_file')) as fx:
         target = fx.cwd / 'control.txt'
         target.write_text(marker + '\n')
         with watch_effect(target, opens=True) as effects, fx.launch() as tty:
@@ -293,16 +293,16 @@ def native_b5b(binary):
             assert 'Allow read_file?' not in tty.screen() and effects() == [IN_OPEN]
             send(tty, '/quit')
         assert fx.posts == 4 and target.read_text() == marker + '\n'
-    print('OK: prior B5b native write denied; workspace read proceeds after profile opt-in without a per-call prompt')
+    print('OK: previous build native write denied; workspace read proceeds after profile opt-in without a per-call prompt')
 
 
 def main(argv):
     binary = Path(argv[1])
     assert binary.is_absolute() and binary.is_file(), 'provide an absolute executable path as argv[1]'
-    if argv[2:] == ['--b5b']:
-        native_b5b(str(binary))
+    if argv[2:] == ['--previous-build']:
+        native_previous(str(binary))
         return
-    assert not argv[2:], 'usage: test_web_agent_controls.py ABSOLUTE_BINARY [--b5b]'
+    assert not argv[2:], 'usage: test_web_agent_controls.py ABSOLUTE_BINARY [--previous-build]'
     from web_agent_fixture import DENY_PROMPT, READ_PROMPT
 
     plain_and_no_auth(str(binary))

@@ -13,7 +13,7 @@ enum {
 };
 
 typedef struct {
-    LtEditSnapshot *snapshot;
+    ToolEditSnapshot *snapshot;
     char *pending;
     size_t pending_len;
 } EditSlot;
@@ -25,15 +25,15 @@ static size_t slot_count;
 static void edit_reset(void) {
     while (slot_count) {
         EditSlot *slot = &slots[--slot_count];
-        lt_snapshot_close(slot->snapshot);
+        tool_snapshot_close(slot->snapshot);
         free(slot->pending);
         *slot = (EditSlot){0};
     }
 }
 
-static bool edit_snapshot_alias(const LtEditSnapshot *opened) {
+static bool edit_snapshot_alias(const ToolEditSnapshot *opened) {
     for (size_t i = 0; i < slot_count; ++i) {
-        if (lt_snapshot_same(slots[i].snapshot, opened)) return true;
+        if (tool_snapshot_same(slots[i].snapshot, opened)) return true;
     }
     return false;
 }
@@ -99,9 +99,9 @@ static uint64_t edit_read(const char *bytes, size_t len, bool snapshot,
     char *original = NULL;
     size_t count = 0;
     size_t limit = snapshot ? EDIT_LIMIT : CONTEXT_LIMIT;
-    LtEditSnapshot *opened = NULL;
+    ToolEditSnapshot *opened = NULL;
     if (snapshot) {
-        opened = lt_snapshot_open(path, limit, &original, &count, &err);
+        opened = tool_snapshot_open(path, limit, &original, &count, &err);
         if (!opened) {
             free(original);
             return edit_error(out, cap, err);
@@ -109,7 +109,7 @@ static uint64_t edit_read(const char *bytes, size_t len, bool snapshot,
     } else {
         // Keep the same checked read and link restrictions as the target,
         // but validate under read scope and retain no writable snapshot.
-        original = lt_edit_context_load(path, limit, &count, &err);
+        original = tool_edit_context_load(path, limit, &count, &err);
         if (!original) return edit_error(out, cap, err);
     }
 
@@ -128,7 +128,7 @@ static uint64_t edit_read(const char *bytes, size_t len, bool snapshot,
         }
     }
     free(original);
-    if (opened) lt_snapshot_close(opened);
+    if (opened) tool_snapshot_close(opened);
     return result;
 }
 
@@ -159,10 +159,10 @@ static uint64_t edit_transform(const char *bytes, size_t len, bool diff,
         if (before && operand && operand_n && change) {
             if (diff && change_n && edit_path_syntax(operand, operand_n)) {
                 err = NULL;
-                result = lt_diff_preview(operand, before, before_n, change, change_n, &count, &err);
+                result = tool_diff_preview(operand, before, before_n, change, change_n, &count, &err);
             } else if (!diff) {
                 err = NULL;
-                result = lt_edit_exact(before, before_n, operand, operand_n, change, change_n, &count, &err);
+                result = tool_edit_exact(before, before_n, operand, operand_n, change, change_n, &count, &err);
             }
         }
     }
@@ -203,7 +203,7 @@ static uint64_t edit_stage(const char *bytes, size_t len, uint8_t *out, size_t c
 }
 
 static int edit_save_batch(const char **err) {
-    LtEditSnapshot *snapshots[EDIT_SLOTS];
+    ToolEditSnapshot *snapshots[EDIT_SLOTS];
     const char *pending[EDIT_SLOTS];
     size_t lengths[EDIT_SLOTS];
     for (size_t i = 0; i < slot_count; ++i) {
@@ -211,7 +211,7 @@ static int edit_save_batch(const char **err) {
         pending[i] = slots[i].pending;
         lengths[i] = slots[i].pending_len;
     }
-    return lt_snapshot_save_batch(snapshots, pending, lengths, slot_count, err);
+    return tool_snapshot_save_batch(snapshots, pending, lengths, slot_count, err);
 }
 
 static uint64_t edit_commit(const char *bytes, size_t len, bool batch,
@@ -229,7 +229,7 @@ static uint64_t edit_commit(const char *bytes, size_t len, bool batch,
     else if (len > EDIT_LIMIT || !edit_text(bytes, len))
         err = "approved edit must be bounded UTF-8 text without NUL";
     else
-        saved = lt_snapshot_save(slots[0].snapshot, bytes, len, &err);
+        saved = tool_snapshot_save(slots[0].snapshot, bytes, len, &err);
     edit_reset();
     return saved == 0 ? edit_result(out, cap, '+', "", 0) : edit_error(out, cap, err);
 }

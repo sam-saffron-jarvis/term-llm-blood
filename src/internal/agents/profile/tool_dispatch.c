@@ -97,7 +97,7 @@ bool profile_host_open(json_t *grant, const json_t *builtin_catalog, int mode, c
         json_t *schema = json_object_get(tool, "schema"), *env = json_object_get(tool, "env");
         json_t *timeout = json_object_get(tool, "timeout_seconds");
         if (!json_is_object(tool) || json_object_size(tool) != 6 ||
-            !name || strlen(name) > 64 || lt_validate_name(json_object_get(tool, "name"), NULL) ||
+            !name || strlen(name) > 64 || tool_validate_name(json_object_get(tool, "name"), NULL) ||
             reserved(name, builtin_catalog) || !desc || !*desc || strlen(desc) > 4096 || !script || !*script ||
             !json_is_integer(timeout) || json_integer_value(timeout) < 1 ||
             json_integer_value(timeout) > PROFILE_RUNNER_TIMEOUT_MAX || !json_is_object(schema) ||
@@ -170,7 +170,7 @@ static char *session_scope_note(void) {
 char *profile_host_call(const char *op, const char *name, const json_t *args,
                     int mode, bool reviewed, const char **err) {
     const char *deny = "Installed profile tool denied: exact terminal approval required";
-    bool check = !strcmp(op, "check"), note = !strcmp(op, "b4a_note"), take = !strcmp(op, "confirmed");
+    bool check = !strcmp(op, "check"), note = !strcmp(op, "profile_note"), take = !strcmp(op, "confirmed");
     if (!take) profile_host_forget();
     if (!scope || !terminal(mode) || reviewed || !json_object_get(selected, name) || (!check && !note && !take)) {
         profile_host_forget();

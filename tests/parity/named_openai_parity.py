@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline executable comparison: named_openai_parity.py ABS_BINARY go|b8s|b8t.
+"""Offline executable comparison: named_openai_parity.py ABS_BINARY go|previous|current.
 
 All modes use the same Go YAML, exact selectors, workspace read and scripted
 Responses events. Only the CLI is copied. The model, mount and paired tool
@@ -33,11 +33,11 @@ DISCOVERY = '/_proxy/client/v2/providers'
 FAMILY = 'openai'
 MODEL = 'gpt-5.4'
 OTHER_MODEL = 'gpt-5.2'
-TOKEN = 'synthetic-b8t-untagged-token'
+TOKEN = 'synthetic-untagged-token'
 TAG = 'offline-lab'
 TAGGABLE = 'sk-tlp-' + '0123456789abcdef' * 4
-DIRECT_KEY = 'synthetic-b8t-direct-key'
-DIRECT_HEADER = 'synthetic-b8t-direct-header'
+DIRECT_KEY = 'synthetic-direct-key'
+DIRECT_HEADER = 'synthetic-direct-header'
 NOTE = 'parity-note.txt'
 ARGS = {'path': NOTE, 'start_line': 1, 'end_line': 1}
 PROMPT = f'Read only line 1 of {NOTE} with read_file.'
@@ -61,7 +61,7 @@ class Journey:
         self.gap = gap
         self.witness = 'private file witness 雪 ' + uuid4().hex
         self.hidden = 'out-of-range line café ' + uuid4().hex
-        self.answer = 'Verified B8t read: ' + nonce
+        self.answer = 'Verified current-build read: ' + nonce
         self.calls, self.issues, self.posts = [], [], []
 
     def configure(self, config, url):
@@ -197,7 +197,7 @@ def go_read(argv, env, work, journey, effects):
 
 def drive(binary, mode, profile, *, tagged=False, wrong_model=False, gap=None):
     fx = Journey(profile, tagged=tagged, gap=gap)
-    with tempfile.TemporaryDirectory(prefix='b8tp-', dir='/tmp') as directory, \
+    with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
             egress_sink() as (sink, blocked), fx.peer(mode) as origin:
         cli, env, config, work = clone(Path(directory), binary, sink)
         fx.configure(config, origin)
@@ -221,7 +221,7 @@ def drive(binary, mode, profile, *, tagged=False, wrong_model=False, gap=None):
         assert note.read_text(encoding='utf-8') == original
         diagnostic = (mode, profile, tagged, wrong_model, gap, result.returncode, fx.calls, output[-750:])
         discovery = [('GET', DISCOVERY)]
-        if gap or (mode == 'b8s' and profile != 'canonical'):
+        if gap or (mode == 'previous' and profile != 'canonical'):
             assert result.returncode == 1 and not result.stdout and not fx.calls and not hits, diagnostic
             assert json.loads(result.stderr) == SDK_ERROR, diagnostic
             evidence = 'SDK required before HTTP or local read'
@@ -247,7 +247,7 @@ def drive(binary, mode, profile, *, tagged=False, wrong_model=False, gap=None):
 
 def list_catalog(binary, mode, *, refresh=False):
     fx = Journey('alternate', tagged=True)
-    with tempfile.TemporaryDirectory(prefix='b8tp-', dir='/tmp') as directory, \
+    with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
             egress_sink() as (sink, blocked), fx.peer(mode) as origin:
         cli, env, config, work = clone(Path(directory), binary, sink)
         fx.configure(config, origin)
@@ -265,10 +265,10 @@ def list_catalog(binary, mode, *, refresh=False):
             assert result.returncode == 1 and not result.stdout and not fx.calls, diagnostic
             assert '--refresh is only supported for ChatGPT model listings' in result.stderr, diagnostic
             print(f'OK {mode} named --refresh: unsupported before HTTP')
-        elif mode == 'b8s':
+        elif mode == 'previous':
             assert result.returncode == 1 and not result.stdout and not fx.calls, diagnostic
             assert 'model discovery failed' in result.stderr, diagnostic
-            print('OK b8s alternate tagged catalog: model discovery failed before HTTP')
+            print('OK previous alternate tagged catalog: model discovery failed before HTTP')
         else:
             assert result.returncode == 0, diagnostic
             assert fx.calls == [('GET', DISCOVERY), ('GET', fx.mount + '/models')], diagnostic
@@ -278,8 +278,8 @@ def list_catalog(binary, mode, *, refresh=False):
 
 def launch_boundaries(binary):
     fx = Journey('named', tagged=True)
-    with tempfile.TemporaryDirectory(prefix='b8tp-', dir='/tmp') as directory, \
-            egress_sink() as (sink, blocked), fx.peer('b8t') as origin:
+    with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
+            egress_sink() as (sink, blocked), fx.peer('current') as origin:
         cli, env, config, work = clone(Path(directory), binary, sink)
         fx.configure(config, origin)
         base = config.read_text(encoding='utf-8')
@@ -304,13 +304,13 @@ def launch_boundaries(binary):
                                     text=True, capture_output=True, timeout=6)
             assert result.returncode == 1 and not result.stdout and json.loads(result.stderr) == SDK_ERROR
         assert not fx.calls and not blocked and not fx.issues and list(cli.parent.iterdir()) == [cli]
-        print('OK b8t launch only: no live rebind or reserved profile promotion before HTTP')
+        print('OK current launch only: no live rebind or reserved profile promotion before HTTP')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, metavar='ABS_BINARY')
-    parser.add_argument('mode', choices=('go', 'b8s', 'b8t'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -319,9 +319,9 @@ def main():
     for profile, tagged in (('canonical', False), ('named', False), ('named', True), ('alternate', True)):
         drive(args.binary, args.mode, profile, tagged=tagged)
     list_catalog(args.binary, args.mode)
-    if args.mode != 'b8s':
+    if args.mode != 'previous':
         drive(args.binary, args.mode, 'alternate', tagged=True, wrong_model=True)
-    if args.mode == 'b8t':
+    if args.mode == 'current':
         # Version-specific standalone gaps belong here, not in evergreen tests.
         launch_boundaries(args.binary)
         list_catalog(args.binary, args.mode, refresh=True)

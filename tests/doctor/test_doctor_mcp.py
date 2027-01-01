@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor accepts opaque MCP server names but rejects unknown policy fields."""
+"""Doctor accepts opaque MCP server names but rejects unknown policy fields."""
 
 import json
 from pathlib import Path
@@ -15,9 +15,9 @@ mcp:
     prod.db:
       agents: []
     Prod.DB:
-      agents: [a52-fixture-only-agent]
+      agents: [fixture-only-agent]
 """
-TYPO_VALUE = "a52-fixture-typo-value"
+TYPO_VALUE = "fixture-typo-value"
 # A literal dotted key can match the warning check's flattened schema paths
 # without being accepted by the strict MCP policy decoder.
 CASES = (
@@ -30,7 +30,7 @@ CASES = (
 
 
 def check_mcp(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-mcp-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mcp-") as tmp:
         root = Path(tmp).resolve()
         env = {
             "PATH": "/usr/bin:/bin",
@@ -53,7 +53,7 @@ def check_mcp(exe):
                 cwd=root, env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, encoding="utf-8", timeout=5,
             )
-            for value in ("a52-fixture-only-agent", TYPO_VALUE):
+            for value in ("fixture-only-agent", TYPO_VALUE):
                 assert value not in result.stdout and value not in result.stderr, "scalar leaked"
             assert config.read_text(encoding="utf-8") == source, "doctor changed config"
             assert result.returncode == expected_status, (result.returncode, result.stdout, result.stderr)

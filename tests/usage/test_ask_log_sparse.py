@@ -98,7 +98,7 @@ def check(binary, label, snapshots, expected):
             self.end_headers()
             self.wfile.write(payload)
 
-    with TemporaryDirectory(prefix=f"a43-{label}-") as tmp:
+    with TemporaryDirectory(prefix=f"{label}-") as tmp:
         root = Path(tmp)
         env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "TERM": "dumb", "LC_ALL": "C.UTF-8",
                "TERM_LLM_SKIP_UPDATE_CHECK": "1"}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor warns and fails validation on a strict MCP policy typo."""
+"""Doctor warns and fails validation on a strict MCP policy typo."""
 
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ CORRECTED = TYPO.replace(b"agent:", b"agents:")
 
 
 def journey(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-mcpjourney-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mcpjourney-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",

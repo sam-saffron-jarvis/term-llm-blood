@@ -19,8 +19,8 @@ from web_chat_fixture import payload
 PROVIDER = 'opencode-go'
 MODEL = 'future-fixture-44'
 SELECTOR = PROVIDER + ':' + MODEL
-KEY = 'synthetic-b8d-shared-provider-key'
-WEB_TOKEN = 'synthetic-b8d-shared-web-token'
+KEY = 'synthetic-shared-provider-key'
+WEB_TOKEN = 'synthetic-shared-web-token'
 COMMAND = 'printf fixture > must-not-run'
 
 

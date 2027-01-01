@@ -137,6 +137,8 @@ class EditFixture:
             def reply(self, status, packets, kind='application/json'):
                 try:
                     self.send_response(status)
+                    if status == 429:  # Beyond the retry window, so final at once.
+                        self.send_header('Retry-After', '3600')
                     self.send_header('Content-Type', kind)
                     self.send_header('Content-Length', str(sum(map(len, packets))))
                     self.end_headers()

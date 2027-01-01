@@ -35,7 +35,7 @@ def drain(s, seconds):
 
 
 def check():
-    with Chat(args=(), turns=TURNS) as s:
+    with Chat(args=("--no-search",), turns=TURNS) as s:
         s.send(PROMPT + '\r')
         wait_requests(s, 1)
 

@@ -148,7 +148,7 @@ def check(binary):
         ]
     }
 
-    with tempfile.TemporaryDirectory(prefix="blood-a11-models-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-models-") as tmp:
         root = Path(tmp).resolve()
         home = root / "home"
         xdg = root / "config"

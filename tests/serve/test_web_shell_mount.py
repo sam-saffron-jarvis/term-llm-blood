@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A17 serves the web shell and API only under the configured mount."""
+"""Serves the web shell and API only under the configured mount."""
 
 import json
 from pathlib import Path
@@ -34,4 +34,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     main(sys.argv[1])
-    print("OK: A17 nested web mount redirects and isolates routes")
+    print("OK: nested web mount redirects and isolates routes")

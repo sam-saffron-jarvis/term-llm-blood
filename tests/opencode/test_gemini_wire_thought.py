@@ -8,8 +8,8 @@ from opencode_fixture import OC, gcall, gem, gevent
 
 
 def check(binary):
-    thought = "a16-private-thought-marker"
-    signature = "YTE2LXNpZw=="  # base64 for a16-sig
+    thought = "private-thought-marker"
+    signature = "c2lnbmF0dXJl"  # base64 for signature
     ident = "call_1"
     args = {"path": "x.txt", "start_line": 1, "end_line": 1}
     final = "Read complete."
@@ -20,10 +20,10 @@ def check(binary):
                     finish="")] + gcall("read_file", args, ident),
             gem(final),
         ]
-        result = f.run("ask", "--text", "--no-spinner", "--tools", "read_file",
+        result = f.run("ask", "--porcelain", "--no-spinner", "--tools", "read_file",
                        "-p", "opencode-go:gemini-4-argon-low", "Read x.txt.")
         assert result.returncode == 0, (result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         assert thought not in result.stderr and signature not in result.stderr, result.stderr
         assert len(f.posts) == 2, f.requests
         assert all(thought not in json.dumps(post["body"]) for post in f.posts), f.posts

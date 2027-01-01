@@ -116,7 +116,64 @@ pub fn catalog_ids(catalog: str) -> Result<Vec<str>,str> {
     catalog_decode(catalog) catch { _ => .Err(proxyclient.BAD_CATALOG) }
 }
 
-test "A34 ChatGPT retains hidden and legacy IDs in first-seen upstream order" {
+pub struct PickerCatalog {
+    models: Vec<str> = [],
+    speed_models: Map<str,Vec<str>> = Map.new<str,Vec<str>>(),
+    speed_aliases: Map<str,(str,str)> = Map.new<str,(str,str)>(),
+    pending_speed: str = "",
+    attempts: u8 = 0,
+}
+
+// Only a catalog-proven alias is translated into a paid tier. A literal
+// upstream ID ending in '-fast' must remain an ordinary model identifier.
+pub fn picker_catalog(doc: str) -> Result<PickerCatalog,str> {
+    let ids = catalog_ids(doc)?
+    picker_metadata(doc, ids) catch { _ => .Err(proxyclient.BAD_CATALOG) }
+}
+
+priv fn picker_metadata(doc: str, ids: Vec<str>) -> Result<PickerCatalog,str> fails { std.json.Bad } {
+    let rows = std.json.Cursor.new(doc).field("models")?
+    let inventory = rows
+    let literal: Map<str,bool> = Map.new()
+    while (inventory.next_elem()?) is .Some(row) {
+        let id = catalog_id(row)?
+        if !id.is_empty() { literal.insert(id, true) }
+    }
+    let speed_models: Map<str,Vec<str>> = Map.new()
+    let speed_aliases: Map<str,(str,str)> = Map.new()
+    let seen: Set<str> = Set.new()
+    while (rows.next_elem()?) is .Some(row) {
+        let id = catalog_id(row)?
+        if id.is_empty() || !seen.insert(id.clone()) { continue }
+        let (fast, ultrafast) = catalog_speeds(row)?
+        let tiers: Vec<str> = []
+        if fast { tiers.push("priority") }
+        if ultrafast { tiers.push("ultrafast") }
+        if tiers.is_empty() { continue }
+        let candidates = catalog_candidates(row, id, literal)?
+        for i in 1..candidates.len() {
+            let alias = candidates[i].clone()
+            let suffix = if alias.ends_with("-fast") { "-fast" } else { "-ultrafast" }
+            let model = alias[..alias.len()-suffix.len()].clone()
+            let tier = if suffix == "-fast" { "priority" } else { "ultrafast" }
+            speed_models.insert(model.clone(), tiers.clone())
+            speed_aliases.insert(move alias, (move model, move tier))
+        }
+        speed_models.insert(move id, move tiers)
+    }
+    .Ok(PickerCatalog { models: ids.clone(), speed_models: move speed_models, speed_aliases: move speed_aliases, attempts: 1 })
+}
+
+test "ChatGPT picker only translates advertised speed variants and respects exact literals" {
+    let catalog = picker_catalog(r#"{"models":[{"slug":"m","additional_speed_tiers":["fast","ultrafast"]},{"slug":"m-fast"}]}"#).value()?
+    assert catalog.models.contains("m-fast") && catalog.models.contains("m-ultrafast")
+    assert !catalog.speed_aliases.contains("m-fast")
+    assert catalog.speed_aliases.get("m-ultrafast")? == ("m", "ultrafast")
+    assert !catalog.speed_models.contains("m-fast")
+    assert catalog.speed_models.get("m")? == ["priority", "ultrafast"]
+}
+
+test "ChatGPT retains hidden and legacy IDs in first-seen upstream order" {
     let ids = catalog_ids(r#"{"models":[
         {"slug":" z-model ","id":"shadowed","visibility":"hide"},
         {"slug":"","id":"A"}, {"id":"z-model"}, {"slug":null,"id":"a"},
@@ -125,7 +182,7 @@ test "A34 ChatGPT retains hidden and legacy IDs in first-seen upstream order" {
     assert ids.len() == 3 && ids[0] == "z-model" && ids[1] == "A" && ids[2] == "a"
 }
 
-test "A34 ChatGPT emits only advertised speeds and preserves exact-ID precedence" {
+test "ChatGPT emits only advertised speeds and preserves exact-ID precedence" {
     let ids = catalog_ids(r#"{"models":[
         {"slug":"m","service_tiers":[{"id":" Priority "},{"id":"burst","name":"ultrafast"}],
          "additional_speed_tiers":["ULTRAFAST","fast"],
@@ -140,7 +197,7 @@ test "A34 ChatGPT emits only advertised speeds and preserves exact-ID precedence
     for i in 0..want.len() { assert ids[i] == want[i] }
 }
 
-test "A34 ChatGPT catalog rejects malformed JSON and ambiguous keys" {
+test "ChatGPT catalog rejects malformed JSON and ambiguous keys" {
     for bad in ["", "null", "[]", "{}", r#"{"models":null}"#, r#"{"models":{}}"#,
                 r#"{"models":[]} {}"#, r#"{"models":[{"slug":"a"},]}"#,
                 r#"{"models":[],"m\u006fdels":[]}"#, r#"{"models":[{"slug":"a","s\u006cug":"b"}]}"#,

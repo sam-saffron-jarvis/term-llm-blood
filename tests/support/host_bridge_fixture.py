@@ -1,10 +1,11 @@
-"""Shared real PTY and synthetic, isolated loopback peer for B4b tests."""
+"""Shared real PTY and synthetic, isolated loopback peer for host bridge tests."""
 
-import json
 from pathlib import Path
 
+from cell_fixture import cell_receipt
+
 from background_fixture import calls, has_result, last_user, replay, wire_route
-from installed_tools_fixture import (B4AFixture, DECLARED_ENV, DECLARED_VALUE, DESCRIPTION, INHERITED_ENV,
+from installed_tools_fixture import (InstalledToolsFixture, DECLARED_ENV, DECLARED_VALUE, DESCRIPTION, INHERITED_ENV,
                          MODEL, PROFILE, SCHEMA, SCRIPT, SYSTEM, TOOL, enable_profile, send)
 from teams_fixture import tool_names
 from profile_tools_fixture import STARTUP_PROMPT
@@ -14,7 +15,7 @@ CODE_TOOLS = ('spawn_script', 'wait_script', 'cancel_script')
 CONSENT = 'Enable the Code Mode host bridge for this chat?'
 
 
-class B4BFixture(B4AFixture):
+class HostBridgeFixture(InstalledToolsFixture):
     """Real installed profile declaring Code Mode in the existing tools list."""
 
     def __init__(self, binary, reply, *, enabled=('read_file',), delegate=False,
@@ -60,9 +61,7 @@ def receipt(body, spec):
     output = replay(body, spec)
     matched = [item['type'] for item in body['input'] if item.get('call_id') == spec[0]]
     assert matched == ['function_call', 'function_call_output'], matched
-    decoded = json.loads(output)
-    assert isinstance(decoded, dict), decoded
-    return decoded
+    return cell_receipt(output)
 
 
 def require_binary(argv):

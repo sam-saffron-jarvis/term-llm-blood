@@ -1,0 +1,88 @@
+namespace tools.agentdelivery
+
+priv fn pending(run: session.AgentRun) -> bool {
+    run.collected_at.is_empty() && run.notified_at.is_empty() && !run.wake_suppressed && run.stop_reason != "parent_stopped"
+}
+
+// rows is the current snapshot, after durable recovery and the caller's live
+// state have been reconciled. An unresolved owner is still outstanding.
+pub fn pending_barrier(parent: str, rows: [session.AgentRun]) -> Vec<session.AgentRun> {
+    let events: Vec<session.AgentRun> = []
+    if parent.is_empty() { return events }
+    for row in rows {
+        if row.parent_session_id != parent { continue }
+        if !tools.agentrun.child_terminal(row.status) { return [] }
+        if pending(row) { events.push(row.clone()) }
+    }
+    events
+}
+
+// A barrier ignores notify_when_done/origin; eager notification is a separate
+// policy for interactive hosts and never counts collected generations twice.
+pub fn pending_eager(parent: str, rows: [session.AgentRun]) -> Vec<session.AgentRun> {
+    let events: Vec<session.AgentRun> = []
+    if parent.is_empty() { return events }
+    for row in rows {
+        if row.parent_session_id == parent && (row.notify_when_done || row.stop_reason == "host_restarted") &&
+            (row.notify_origin == "web" || row.notify_origin == "tui") &&
+            tools.agentrun.child_terminal(row.status) && pending(row) { events.push(row.clone()) }
+    }
+    events
+}
+
+test "agent barrier waits for all direct children and ignores suppressed generations" {
+    let rows: Vec<session.AgentRun> = [
+        session.AgentRun { agent_id: "done", parent_session_id: "parent", agent_name: "developer", status: "completed" },
+        session.AgentRun { agent_id: "foreign", parent_session_id: "other", agent_name: "developer", status: "running" },
+        session.AgentRun { agent_id: "local", parent_session_id: "parent", agent_name: "codebase", status: "running_elsewhere" },
+        session.AgentRun { agent_id: "stopped", parent_session_id: "parent", agent_name: "codebase", status: "interrupted", stop_reason: "parent_stopped" },
+        session.AgentRun { agent_id: "collected", parent_session_id: "parent", agent_name: "codebase", status: "completed", collected_at: "already read" },
+    ]
+    assert pending_barrier("parent", rows).is_empty()
+    assert pending_eager("parent", rows).is_empty()
+    rows[2].status = "interrupted"
+    rows[2].stop_reason = "host_restarted"
+    rows[2].notify_origin = "tui"
+    assert pending_barrier("parent", rows).len() == 2
+    let eager = pending_eager("parent", rows)
+    assert eager.len() == 1 && eager[0].agent_id == "local"
+    rows[2].notified_at = "already sent"
+    assert pending_barrier("parent", rows).len() == 1
+    assert pending_eager("parent", rows).is_empty()
+}
+
+pub struct WatchMatch {
+    pub state: str = "pending",
+    pub events: Vec<session.AgentRun> = [],
+}
+
+pub fn evaluate_watch(watch: session.AgentWatch, rows: [session.AgentRun]) -> WatchMatch {
+    let outstanding = false
+    let failed = false
+    let events: Vec<session.AgentRun> = []
+    for target in watch.targets {
+        for row in rows {
+            if row.parent_session_id != watch.parent_session_id || row.agent_id != target.agent_id { continue }
+            if row.run_generation > target.run_generation { return WatchMatch { state: "settled" } }
+            if row.run_generation < target.run_generation { continue }
+            if !tools.agentrun.child_terminal(row.status) { outstanding = true; continue }
+            if !pending(row) { continue }
+            failed = failed || row.status != "completed"
+            events.push(row.clone())
+        }
+    }
+    if !events.is_empty() && (!outstanding || watch.mode == "any" || (watch.fail_fast && failed)) {
+        return WatchMatch { state: "ready", events: move events }
+    }
+    if outstanding { WatchMatch {} } else { WatchMatch { state: "settled" } }
+}
+
+pub fn merge_events(mut events: Vec<session.AgentRun>, group: [session.AgentRun]) {
+    for item in group {
+        let seen = false
+        for event in events {
+            if event.agent_id == item.agent_id && event.run_generation == item.run_generation { seen = true; break }
+        }
+        if !seen { events.push(item.clone()) }
+    }
+}

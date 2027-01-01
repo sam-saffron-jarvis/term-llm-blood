@@ -31,7 +31,7 @@ def check(binary):
                 if index > 1:
                     selector = switched if target == responses else initial
                     tty.send(f"/model {selector}\r".encode())
-                    tty.expect(f"Model: {selector}", timeout=timeout)
+                    tty.expect(f"Switched model to {selector}", timeout=timeout)
                     assert len(f.posts) == index - 1, f.posts
                 tty.send(f"{prompt}\r".encode())
                 tty.expect_idle(timeout=timeout)

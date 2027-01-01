@@ -28,7 +28,7 @@ static bool shell_metadata(const char *key, json_t *value)
             if (!json_is_object(entry) || json_object_size(entry) != 2 ||
                 !action_string(json_object_get(entry, "path"), 1, 4096, false) ||
                 !action_string(json_object_get(entry, "kind"), 1, 11, false)) return false;
-            const char *kind = lt_str(entry, "kind");
+            const char *kind = tool_str(entry, "kind");
             if (strcmp(kind, "transform") && strcmp(kind, "generate") &&
                 strcmp(kind, "materialize")) return false;
         }
@@ -74,7 +74,7 @@ json_t *guardian_action(const char *name, json_t *args, const char **err)
             return NULL;
         }
         if (!shell_arguments(args)) goto invalid;
-        path = lt_str(args, "working_dir");
+        path = tool_str(args, "working_dir");
     } else {
         if (!action_string(json_object_get(args, "path"), 1, SIZE_MAX, false)) goto invalid;
         if (write && !action_string(json_object_get(args, "content"), 0, 1024 * 1024, true))
@@ -82,7 +82,7 @@ json_t *guardian_action(const char *name, json_t *args, const char **err)
         if (edit && (!action_string(json_object_get(args, "old_text"), 1, 256 * 1024, false) ||
                      !action_string(json_object_get(args, "new_text"), 0, 8 * 1024 * 1024, false)))
             goto invalid;
-        path = lt_str(args, "path");
+        path = tool_str(args, "path");
     }
 
     char *workdir = getcwd(NULL, 0);
@@ -90,7 +90,8 @@ json_t *guardian_action(const char *name, json_t *args, const char **err)
         *err = "guardian could not resolve the current working directory";
         return NULL;
     }
-    char *scope = lt_path(path && *path ? path : workdir, !shell, write, err);
+    char *scope = shell ? tool_shell_directory(path && *path ? path : workdir, err) :
+                         tool_path(path, true, write, err);
     if (!scope) {
         free(workdir);
         return NULL;
@@ -110,7 +111,7 @@ json_t *guardian_action(const char *name, json_t *args, const char **err)
     json_t *action = arguments ? json_pack("{s:s,s:s,s:O,s:s,s:s,s:s}",
         "type", shell ? "shell" : "file", "tool", name, "arguments", arguments,
         "scope", scope, "workdir", shell ? scope : workdir,
-        shell ? "command" : "path", shell ? lt_str(args,"command") : scope) : NULL;
+        shell ? "command" : "path", shell ? tool_str(args,"command") : scope) : NULL;
     json_decref(arguments);
     free(scope);
     free(workdir);

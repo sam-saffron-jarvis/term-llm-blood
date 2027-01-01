@@ -12,6 +12,7 @@ import sys
 
 sys.dont_write_bytecode = True
 from recovery_fixture import watch_effect
+from developer_context_fixture import authored_user, offers_plan
 from web_agent_fixture import Fixture, last_user, receipt, tool_names
 from opencode_fixture import answer, call
 from test_scoped_shared import Handler
@@ -190,7 +191,7 @@ providers:
     def ask(self, label, *, selector=MODEL, wire=MODEL, effort=None, tools='none', expected=None,
             error=None, allow_preflight_refusal=False, **settings):
         self.configure(startup=selector, **settings)
-        stdout, bodies = self.invoke(label, ['ask', '--text', '--no-spinner', '--no-search', '--no-session',
+        stdout, bodies = self.invoke(label, ['ask', '--porcelain', '--no-spinner', '--no-search', '--no-session',
             '--skills', 'none', '--approval', 'prompt', '--tools', tools, '-p', f'{ALIAS}:{selector}',
             *(['@developer'] if settings.get('role') is not None else []), PROMPT],
             ((DISCOVERY, self.chat),) if expected is None else expected, error=error,
@@ -199,7 +200,11 @@ providers:
             assert stdout.strip() == REPLY, (label, stdout)
         for body in bodies:
             assert body['model'] == wire and body['stream'] is True, (label, body)
-            assert last_user(body) == PROMPT and 'input' not in body, (label, body)
+            # @developer conversations also carry the folded developer context.
+            user = last_user(body)
+            if settings.get('role') is not None:
+                user = authored_user(user, plan=offers_plan(body))
+            assert user == PROMPT and 'input' not in body, (label, body)
             assert body.get('reasoning_effort') == effort, (label, body)
         return bodies
 
@@ -304,7 +309,7 @@ def approval(fx):
     settings = dict(tagged=True, selector=selector, effort='high', local=(selector, MODEL),
                     remote=(selector, MODEL), tools='write_file', expected=((DISCOVERY, fx.chat, fx.chat),))
     initial, follow = fx.ask('enabled writes still need explicit approval', scripts=((fx.chat, proposal),), **settings)
-    assert tool_names(initial) == {'write_file'}
+    assert tool_names(initial) == {'manage_workspace', 'write_file'}
     denied = receipt(follow['messages'], ident, 'write_file', args)
     assert 'interactive approval required' in denied.lower() and state() == before, denied
     fx.ask('a throttled continuation cannot rediscover, retry or switch protocol',

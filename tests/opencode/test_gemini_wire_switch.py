@@ -23,7 +23,7 @@ with OC(sys.argv[1]) as f:
             if i:
                 selector = f"opencode-go:{model}-low"
                 tty.send(f"/model {selector}\r".encode())
-                tty.expect(f"Model: {selector}", timeout=30)
+                tty.expect(f"Switched model to {selector}", timeout=30)
                 assert len(f.posts) == i, f.posts
             tty.send(f"{prompt}\r".encode())
             tty.expect_idle(timeout=30)

@@ -7,7 +7,7 @@ from opencode_fixture import OC, msg
 
 
 def check(binary, suffix):
-    key = "synthetic-a15-opencode-direct-key"
+    key = "synthetic-opencode-direct-key"
     reply = "Synthetic direct Messages reply."
     with OC(binary) as f:
         f.config.write_text(
@@ -18,7 +18,7 @@ def check(binary, suffix):
             "    model: qwen4-max\n"
             f'    base_url: "{f.url}{suffix}"\n'
             "    headers:\n"
-            "      X-Fixture-Direct: synthetic-a15-direct-header\n",
+            "      X-Fixture-Direct: synthetic-direct-header\n",
             encoding="utf-8",
         )
         f.env["OPENCODE_API_KEY"] = key
@@ -35,7 +35,7 @@ def check(binary, suffix):
         assert headers.get("x-api-key") == key, headers
         assert "authorization" not in headers, headers
         assert headers.get("anthropic-version") == "2023-06-01", headers
-        assert headers.get("x-fixture-direct") == "synthetic-a15-direct-header", headers
+        assert headers.get("x-fixture-direct") == "synthetic-direct-header", headers
 
 
 if __name__ == "__main__":

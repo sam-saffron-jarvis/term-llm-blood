@@ -13,7 +13,7 @@ def request(session):
     return session.requests[0]
 
 
-def assert_messages(body, user, system=None):
+def assert_messages(body, user, system="You are a helpful assistant."):
     expected = [] if system is None else [{"role": "system", "content": system}]
     expected.append({"role": "user", "content": user})
     assert body["messages"] == expected, body["messages"]
@@ -54,7 +54,7 @@ def test_marker_and_flag_values():
         assert not body.get("tools"), body
         assert_messages(body, "Begin --json --trace --tools=read_file "
                         "--file=missing.txt --unknown --", system="--")
-        assert session.stdout == b"Hello world\n", session.stdout
+        assert session.stdout == b"Hello world\n\n", session.stdout
 
     # A flags-looking value before the marker is not a second option either.
     with Ask(args=["--system-message", "--json", "--no-search",
@@ -62,7 +62,7 @@ def test_marker_and_flag_values():
         body = request(session)
         assert_messages(body, "Summarize latency.", system="--json")
         assert not body.get("tools"), body
-        assert session.stdout == b"Hello world\n", session.stdout
+        assert session.stdout == b"Hello world\n\n", session.stdout
 
 
 def test_attached_values():
@@ -95,6 +95,10 @@ def test_config_instructions():
     for args, system in cases:
         with Ask(args=args, config_suffix=config_suffix) as session:
             assert_messages(request(session), "Summarize latency.", system=system)
+
+    # An explicit empty setting stays empty instead of taking the default.
+    with Ask(config_suffix='ask:\n  instructions: ""\n') as session:
+        assert_messages(request(session), "Summarize latency.", system=None)
 
 
 if __name__ == "__main__":

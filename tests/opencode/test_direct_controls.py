@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone B8d policy and dispatch checks against a disposable OpenCode Go peer."""
+"""Standalone policy and dispatch checks against a disposable OpenCode Go peer."""
 
 import json
 from pathlib import Path
@@ -17,8 +17,8 @@ PINNED = 'deepseek-v4.1-flash'
 GET = ('GET', '/v1/models')
 POST = ('POST', '/v1/chat/completions')
 SDK_ERROR = 'could not launch the provider SDK adapter'
-PROMPT = 'Check the synthetic B8d controls fixture.'
-REPLY = 'B8d controls fixture reply.'
+PROMPT = 'Check the synthetic controls fixture.'
+REPLY = 'Controls fixture reply.'
 
 
 def configure(f, *, model=MODEL, allowed=(), enabled=True, provider_type=PROVIDER,
@@ -51,7 +51,7 @@ def request(f, label, model, tools, scripts, private=''):
     f.posts.clear()
     f.turns[:] = scripts
     result = subprocess.run(
-        [f.binary, 'ask', '--text', '--no-spinner', '--no-session', '--no-search',
+        [f.binary, 'ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
          '--approval', 'prompt', '--tools', tools, '-p', f'{PROVIDER}:{model}', PROMPT],
         cwd=f.root, env=f.env, stdin=subprocess.DEVNULL,
         text=True, capture_output=True, timeout=4,
@@ -107,7 +107,7 @@ def policy(f):
 def failures(f):
     configure(f)
     f.catalog = {'data': [{'id': MODEL}]}
-    private = 'b8d-private-fixture-error'
+    private = 'private-fixture-error'
     error_doc = {'error': {'message': f'{private} {f.token}'}}
 
     f.catalog_status = 503
@@ -182,8 +182,9 @@ def routes(f):
 
     # A configured upstream sharing the name must still use its own adapter.
     configure(f, provider_type='openai_compatible')
-    (body,) = ask(f, 'configured upstream unchanged', (POST,), scripts=[answer(REPLY)])
-    assert body['model'] == MODEL and body['stream'] is True, body
+    (body,) = ask(f, 'configured adapter handles the effort suffix', (POST,), scripts=[answer(REPLY)])
+    assert body['model'] == WIRE and body['reasoning_effort'] == 'high', body
+    assert body['stream'] is True, body
 
     configure(f, model=PINNED)
     (body,) = ask(f, 'pinned direct route unchanged', (POST,), model=PINNED,
@@ -199,7 +200,7 @@ def approvals(f):
     target.write_bytes(original)
     before = target.stat()
     arguments = {'path': target.name, 'content': 'Unexpected write.\n'}
-    call_id = 'b8d-write-approval'
+    call_id = 'write-approval'
     denial = call('write_file', arguments, ident=call_id)
 
     (disabled,) = ask(f, 'unsolicited call with tools disabled', (GET, POST),
@@ -210,8 +211,9 @@ def approvals(f):
     first, followup = ask(f, 'advertised write still needs approval', (GET, POST, POST),
                           tools='write_file', scripts=[denial, answer(REPLY)])
     assert all(body['model'] == MODEL for body in (first, followup))
-    (offered,) = first['tools']
-    assert offered['type'] == 'function' and offered['function']['name'] == 'write_file'
+    assert [(t['type'], t['function']['name']) for t in first['tools']] == [
+        ('function', 'manage_workspace'), ('function', 'write_file'),
+    ], first['tools']
     assistant, receipt = followup['messages'][-2:]
     assert followup['messages'][:-2] == first['messages'] and assistant['role'] == 'assistant'
     (invocation,) = assistant['tool_calls']
@@ -238,7 +240,7 @@ def main():
             # appear as an unexpected /api.json request.
             f.env['OPENCODE_CATALOG_BASE_URL'] = f.url
             check(f)
-    print('OK: B8d standalone route boundaries, terminal failures, model policy and approval denial')
+    print('OK: standalone route boundaries, terminal failures, model policy and approval denial')
 
 
 if __name__ == '__main__':

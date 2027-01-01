@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include "internal/app/serve/jobs/jobs.h"
 int db_exec(sqlite3 *, const char *);
 int db_table(sqlite3 *, const char *);
@@ -30,6 +31,7 @@ int db_projection(sqlite3 *);
 /* Requires validated Go schema and registered db_timestamp. Zero may mean no pairs. */
 int db_projection_selected(sqlite3 *, sqlite3_int64 number);
 int db_flush(sqlite3 *, const char *);
+int db_flush_with_start(sqlite3 *, const char *, json_t *, json_t *, bool);
 int db_web_open(sqlite3 *);
 int db_proxy_old(sqlite3 *, int64_t);
 int db_grant_insert(sqlite3 *, const char *, json_t *);

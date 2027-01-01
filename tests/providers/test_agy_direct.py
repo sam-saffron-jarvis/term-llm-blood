@@ -11,12 +11,12 @@ import tempfile
 MODEL = 'gemini-4-neon-high'
 TURN = ['initialize', 'session/new', 'session/set_config_option', 'session/prompt']
 TEARDOWN = {'session/cancel', 'session/close'}
-THOUGHT_CANARY = b'A35_PRIVATE_THOUGHT_CANARY'
+THOUGHT_CANARY = b'PRIVATE_THOUGHT_CANARY'
 PEER = Path(__file__).resolve().parents[1] / 'support' / 'acp_peer.py'
 
 
 def check(source, mode):
-    with tempfile.TemporaryDirectory(prefix=f'blood-a35-{mode}-') as temp:
+    with tempfile.TemporaryDirectory(prefix=f'blood-{mode}-') as temp:
         root = Path(temp)
         env = dict(TERM='dumb', NO_COLOR='1', LC_ALL='C.UTF-8',
                    TERM_LLM_SKIP_UPDATE_CHECK='1')

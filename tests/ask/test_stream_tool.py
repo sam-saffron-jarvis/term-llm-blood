@@ -29,7 +29,7 @@ def argument_delta(fragment):
 
 def read_notes(contents):
     with Ask(
-        args=['--tools', 'read_file', '--max-turns', '2'],
+        args=['--porcelain', '--tools', 'read_file', '--max-turns', '3'],
         question=QUESTION,
         files={PATH: contents},
         turns=[
@@ -61,7 +61,7 @@ def read_notes(contents):
         assert call['id'] == result['tool_call_id'] == CALL_ID, messages
         assert call['type'] == 'function' and call['function']['name'] == 'read_file', call
         assert json.loads(call['function']['arguments']) == {'path': PATH}, call
-        assert s.stdout == f'{FINAL}\n'.encode(), (s.stdout, s.stderr)
+        assert s.stdout == f'{FINAL}\n\n'.encode(), (s.stdout, s.stderr)
         return result['content']
 
 

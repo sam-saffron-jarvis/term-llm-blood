@@ -15,8 +15,8 @@ from named_agent_job_fixture import Fixture, READ_ARGS
 class Controls(Fixture):
     ESCAPE_PROMPT = 'Read the fixture link.'
     WRITE_PROMPT = 'Return only the synthetic unadvertised write call.'
-    escape = ('b7a-refused-read', 'read_file', {'path': 'outside-link.txt'})
-    write = ('b7a-refused-write', 'write_file', {'path': 'must-not-exist.txt', 'content': 'synthetic'})
+    escape = ('refused-read', 'read_file', {'path': 'outside-link.txt'})
+    write = ('refused-write', 'write_file', {'path': 'must-not-exist.txt', 'content': 'synthetic'})
     read = (READ_ID, 'read_file', READ_ARGS)
 
     def reply(self, body, index):

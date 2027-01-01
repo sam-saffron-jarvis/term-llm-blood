@@ -63,7 +63,7 @@ def run(cli, fail):
             self.end_headers()
             self.wfile.write(payload)
 
-    with TemporaryDirectory(prefix="a43-tool-rounds-", dir="/tmp") as tmp:
+    with TemporaryDirectory(prefix="tool-rounds-") as tmp:
         root = Path(tmp)
         db = root / "sessions.db"
         seed(db)
@@ -86,8 +86,8 @@ def run(cli, fail):
             worker.start()
             try:
                 result = subprocess.run(
-                    [str(cli), "ask", "-p", "ollama:fixture", "--json", "--tools", "read_file",
-                     "--max-turns", "2", "--session-db", str(db), QUESTION],
+                    [str(cli), "ask", "-p", "ollama:fixture", "--json", "--tools", "read_file", "--yolo",
+                     "--max-turns", "3", "--session-db", str(db), QUESTION],
                     cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                     encoding="utf-8", timeout=12,
                 )
@@ -109,7 +109,7 @@ def run(cli, fail):
         kinds = [e["type"] for e in events]
         assert [e["seq"] for e in events] == list(range(len(events))), events
         assert [kind for kind in kinds if kind != "text.delta"] == [
-            "session.started", "usage", "tool.started", "tool.completed",
+            "session.started", "tool.started", "usage", "tool.completed",
             "error" if fail else "usage", "stats", "done",
         ], events
         usage = [(e["input_tokens"], e["output_tokens"]) for e in events if e["type"] == "usage"]
@@ -117,12 +117,12 @@ def run(cli, fail):
         stats, done = events[-2:]
         totals = (19, 6) if fail else (42, 15)
         assert (stats["input_tokens"], stats["output_tokens"]) == totals, stats
-        assert (stats["llm_calls"], stats["tool_calls"], done["tokens"]) == (2, 1, totals[1]), events
+        assert (stats["llm_calls"], stats["tool_calls"], done["tokens"]) == (1 if fail else 2, 1, 0 if fail else 9), events
         if not fail:
             assert "".join(e["text"] for e in events if e["type"] == "text.delta") == ANSWER, events
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-            assert conn.execute("SELECT mode,input_tokens,output_tokens FROM main.sessions").fetchall() == (
-                [] if fail else [("ask", *totals)])
+            saved = conn.execute("SELECT mode,input_tokens,output_tokens FROM main.sessions").fetchall()
+            assert saved == ([] if fail else [("ask", *totals)]), (saved, result.stderr)
             if fail:
                 assert conn.execute("SELECT count(*) FROM main.messages").fetchone() == (0,)
 

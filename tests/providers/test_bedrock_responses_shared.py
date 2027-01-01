@@ -30,7 +30,7 @@ SELECTOR = MODEL + '-high'
 OTHER = 'global.openai.gpt-oss-120b-1:0'
 PIN = f'{PROVIDER}:{SELECTOR}'
 DISCOVERY = '/_proxy/client/v2/providers'
-MOUNT, INACTIVE = '/fixture/b8p-bedrock', '/fixture/b8p-neighbor'
+MOUNT, INACTIVE = '/fixture/bedrock', '/fixture/neighbor'
 ENDPOINT = MOUNT + '/openai/v1/responses'
 COMMAND = 'printf fixture > must-not-run'
 
@@ -239,7 +239,7 @@ def chat_journey(fx):
     target = fx.workspace / 'chat-note.txt'
     old, new = 'status: draft', 'status: updated'
     target.write_text(old + '\n', encoding='utf-8')
-    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session',
+    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 34, 140)) as tty:
@@ -255,21 +255,21 @@ def chat_journey(fx):
             # User-turn rebinding cadence is not part of this PTY contract.
             first = fx.take(fresh=len(fx.trace) > 1, pending=1)
             history.append(('user', prompt))
-            assert tool_names(first) == {'edit_file'} and conversation(first) == history
+            assert tool_names(first) == {'edit_file', 'manage_workspace'} and conversation(first) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             follow = fx.take(fresh=False)
-            assert tool_names(follow) == {'edit_file'} and conversation(follow) == history
+            assert tool_names(follow) == {'edit_file', 'manage_workspace'} and conversation(follow) == history
             invoke, receipt = follow['input'][-2:]
             assert invoke['type'] == 'function_call' and receipt['type'] == 'function_call_output'
             assert invoke['call_id'] == receipt['call_id'] == ident and invoke['name'] == 'edit_file'
             assert json.loads(invoke['arguments']) == arguments
             if decision == b'y':
-                assert receipt['output'].startswith('Edited file:')
+                assert receipt['output'].startswith(f'Edited {target.resolve()}:')
                 assert target.read_text(encoding='utf-8') == new + '\n'
             else:
-                assert 'denied by user' in receipt['output'].lower()
+                assert 'access denied' in receipt['output'].lower()
                 assert target.read_text(encoding='utf-8') == old + '\n'
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
@@ -356,7 +356,8 @@ def guardian_journey(fx):
         assert START not in json.dumps(body)
         fx.no_secrets(json.dumps(body))
     receipt, = [item for item in resumed['input'] if item.get('type') == 'function_call_output']
-    assert receipt['call_id'] == 'call_review' and 'Guardian: denied' in receipt['output']
+    denial = 'Error [PERMISSION_DENIED]: guardian denied this action: ' + VERDICT['rationale']
+    assert receipt['call_id'] == 'call_review' and receipt['output'].startswith(denial), receipt
     fx.trace.clear()
 
 

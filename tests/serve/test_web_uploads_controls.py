@@ -32,7 +32,7 @@ INLINE_FILE = {'type': 'input_file', 'filename': 'draft.txt',
 
 @contextmanager
 def request(server, method, path, *, body=None, headers=None, bearer=True):
-    fields = {'X-Term-LLM-UI-Version': 'fixture-b6b-controls', 'Accept': 'application/json'}
+    fields = {'X-Term-LLM-UI-Version': 'fixture-uploads-controls', 'Accept': 'application/json'}
     if bearer:
         fields['Authorization'] = 'Bearer ' + server.token
     fields.update(headers or {})
@@ -269,7 +269,7 @@ def main():
     supported_controls(binary)
     approval_controls(binary)
     unsupported_controls(binary)
-    print('B6b controls passed: bounded staging, fail-closed admission, exact attachment turn, approval/cancel, unchanged no-agent mode')
+    print('Upload controls passed: bounded staging, fail-closed admission, exact attachment turn, approval/cancel, unchanged no-agent mode')
 
 
 if __name__ == '__main__':

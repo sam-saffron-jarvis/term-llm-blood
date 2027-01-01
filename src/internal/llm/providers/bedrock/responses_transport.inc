@@ -32,7 +32,7 @@ uint64_t term_bedrock_responses_start(const uint8_t *selector,size_t sl,const ui
         sl!=strlen(pv.copilot.launch) || memcmp(selector,pv.copilot.launch,sl)) return 0;
     memcpy(pv.copilot.id,id,n);
     pv.copilot.id[n]=0;
-    if (!pv_allowed(pv.entry,pv.copilot.id)) return 0;
+    if (!provider_allowed(pv.entry,pv.copilot.id)) return 0;
     return delegated_discover(selector,sl,ms,1);
 }
 

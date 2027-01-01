@@ -1,0 +1,52 @@
+namespace agents
+
+priv fn instruction_mode(value: std.json.Cursor) -> Result<str,str> fails { std.json.Bad } {
+    let mode = if value.kind()? == .Bool { if value.as_bool()? { "true" } else { "false" } } else { string(value)? }
+    match mode {
+        "" | "auto" | "true" | "false" => .Ok(move mode),
+        _ => .Err("invalid agents_md: ${std.json.encode(mode)} (valid: auto, true, false)"),
+    }
+}
+
+// Auto uses the configured agent tools, not per-invocation --tools overrides.
+// For determining applicability, model the Go preference's replacement of a
+// manifest list; the port's separate tool admission policy is unchanged.
+pub fn should_load_project_instructions(profile: agents.profile.AgentProfile) -> bool {
+    if profile.agents_md == "true" { return true }
+    if profile.agents_md == "false" { return false }
+    let enabled = if !profile.pref_enabled.is_empty() { profile.pref_enabled.view_of() }
+        else if !profile.pref_disabled.is_empty() { [] }
+        else { profile.enabled.view_of() }
+    let disabled = if !profile.pref_disabled.is_empty() { profile.pref_disabled.view_of() }
+        else { profile.disabled.view_of() }
+    for name in ["write_file", "edit_file", "shell"] {
+        if if enabled.is_empty() { !has(disabled, name) } else { has(enabled, name) } { return true }
+    }
+    false
+}
+
+test "project instructions agent mode follows the Go coding tool list" {
+    assert should_load_project_instructions(agents.profile.AgentProfile {})
+    assert should_load_project_instructions(agents.profile.AgentProfile { enabled: ["shell"] })
+    assert !should_load_project_instructions(agents.profile.AgentProfile { agents_md: "auto", enabled: ["read_file"] })
+    assert !should_load_project_instructions(agents.profile.AgentProfile { agents_md: "false", enabled: ["shell"] })
+    assert should_load_project_instructions(agents.profile.AgentProfile { agents_md: "true", enabled: ["read_file"] })
+    assert !should_load_project_instructions(agents.profile.AgentProfile { disabled: ["write_file", "edit_file", "shell"] })
+    assert should_load_project_instructions(agents.profile.AgentProfile { disabled: ["write_file", "edit_file"] })
+    assert !should_load_project_instructions(agents.profile.AgentProfile { enabled: ["shell"], pref_enabled: ["read_file"] })
+    assert should_load_project_instructions(agents.profile.AgentProfile { enabled: ["read_file"], pref_disabled: ["shell"] })
+    let .Some(developer) = agents.builtin.builtin_raw("developer") else { assert false; return }
+    let .Some(active_review) = agents.builtin.builtin_raw("active-review") else { assert false; return }
+    let .Some(sysadmin) = agents.builtin.builtin_raw("sysadmin") else { assert false; return }
+    assert should_load_project_instructions(developer)
+    assert should_load_project_instructions(active_review)
+    assert !should_load_project_instructions(sysadmin)
+}
+
+test "project instructions agent mode accepts bool and strings in ask and chat" {
+    let ask = decode_ask("a", "user", r#"{"agents_md":true}"#, "").value()?
+    let chat = decode_chat("a", r#"{"agents_md":"true"}"#, "").value()?
+    assert ask.agents_md == "true" && chat.agents_md == "true"
+    assert decode_ask("a", "user", r#"{"agents_md":"tru"}"#, "").is_err()
+    assert decode_chat("a", r#"{"agents_md":"tru"}"#, "").is_err()
+}

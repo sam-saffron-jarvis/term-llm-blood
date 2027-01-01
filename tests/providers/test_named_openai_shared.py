@@ -39,7 +39,7 @@ class Shared(Fixture):
         super().__init__()
         self.source, self.tag = source, tag
         self.caller = 'sk-tlp-' + token_hex(32)
-        self.direct = 'synthetic-b8t-direct-' + token_hex(12)
+        self.direct = 'synthetic-direct-' + token_hex(12)
         self.granted, self.revision = [MODEL], 1
         self.trace, self.replies = [], deque()
 
@@ -228,7 +228,7 @@ def chat_journey(fx):
     target = fx.workspace / 'pty-note.txt'
     old, new = 'status: draft', 'status: verified'
     target.write_text(old + '\n', encoding='utf-8')
-    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session',
+    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 34, 150)) as tty:
@@ -248,17 +248,17 @@ def chat_journey(fx):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == old + '\n'
             first = fx.take(pending=1)
             history.append(('user', prompt))
-            assert tools(first) == {'edit_file'} and conversation(first['input']) == history
+            assert tools(first) == {'edit_file', 'manage_workspace'} and conversation(first['input']) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             follow = fx.take(fresh=False)
-            assert tools(follow) == {'edit_file'} and conversation(follow['input']) == history
+            assert tools(follow) == {'edit_file', 'manage_workspace'} and conversation(follow['input']) == history
             call, receipt = follow['input'][-2:]
             assert (call['type'], call['name'], call['call_id']) == ('function_call', 'edit_file', ident)
             assert json.loads(call['arguments']) == args
             assert (receipt['type'], receipt['call_id']) == ('function_call_output', ident)
-            expected, line = ('Edited file:', new) if decision == b'y' else ('denied by user', old)
+            expected, line = (f'Edited {target.resolve()}:', new) if decision == b'y' else ('access denied', old)
             assert expected.lower() in receipt['output'].lower()
             assert target.read_text(encoding='utf-8') == line + '\n'
             history.append(('assistant', reply))

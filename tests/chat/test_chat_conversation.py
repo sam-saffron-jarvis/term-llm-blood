@@ -17,6 +17,7 @@ prompts = [
     "Now remember the library.",
     "Describe the current place.",
     "Describe it again.",
+    "And what did we discuss?",
 ]
 answers = [
     "Orchard noted.",
@@ -25,6 +26,7 @@ answers = [
     "Library noted.",
     "Quiet shelves.",
     "Rows of books.",
+    "The library.",
 ]
 system = 'Use "very short" replies.'
 new_model = "conversation-model-v2"
@@ -59,7 +61,11 @@ with Chat(turns=[[answer] for answer in answers], gap=0) as s:
     turn(2, command="/clear", model=initial_model)
     turn(3, command="/new", model=initial_model)
     turn(4, 3, command=f"/system {system}", instruction=system, model=initial_model)
+    # A local code row is not dialogue and must not shift subsequent pairs.
+    # The test works whether this platform can run the cell or reports an error.
+    s.send('/code return "display only"\r')
     turn(5, 3, 4, command=f"/model ollama:{new_model}", instruction=system, model=new_model)
+    turn(6, 3, 4, 5, instruction=system, model=new_model)
 
     assert s.quit() == 0, s.text
     assert len(s.requests) == len(prompts), s.requests

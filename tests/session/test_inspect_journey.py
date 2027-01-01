@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A42/g08: recover completed and unfinished tool conversations with either CLI."""
+"""Recover completed and unfinished tool conversations with either CLI."""
 
 import json
 import os
@@ -33,7 +33,7 @@ def markdown_dialogue(markdown):
 
 
 def journey(exe):
-    with tempfile.TemporaryDirectory(prefix="a42-sessions-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sessions-") as tmp:
         root = Path(tmp).resolve()
         cwd = root / "workspace"
         cwd.mkdir()

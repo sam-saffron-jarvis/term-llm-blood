@@ -21,10 +21,10 @@ static size_t clean_id(json_t *value, int gemini, char checked[MODEL_ID_LIMIT + 
     }
     memcpy(checked, id, len);
     checked[len] = '\0';
-    return len && pv_valid_model(checked) ? len : 0;
+    return len && provider_valid_model(checked) ? len : 0;
 }
 
-json_t *pv_models_decode(const char *type, json_t *payload)
+json_t *provider_models_decode(const char *type, json_t *payload)
 {
     int gemini = type && !strcmp(type, "gemini");
     int named = gemini || (type && !strcmp(type, "ollama"));
@@ -98,7 +98,7 @@ static char *model_text(const char *name, json_t *ids)
         if (out) memcpy(out, empty, sizeof(empty));
         return out;
     }
-    if (!name || !pv_valid_name(name)) return NULL;
+    if (!name || !provider_valid_name(name)) return NULL;
     size_t name_len = strlen(name);
     size_t len = sizeof(heading) - 1 + name_len + 3 + sizeof(guide) - 1 +
                  name_len + sizeof(model) - 1;
@@ -126,11 +126,11 @@ static char *model_text(const char *name, json_t *ids)
     return out;
 }
 
-char *pv_model_output(const char *name, json_t *ids, int as_json)
+char *provider_model_output(const char *name, json_t *ids, int as_json)
 {
     if (!json_is_array(ids)) return NULL;
     // Configured IDs can reach this path without passing through the decoder.
-    json_t *clean = pv_models_decode(NULL, ids);
+    json_t *clean = provider_models_decode(NULL, ids);
     if (!clean) return NULL;
     char *out = as_json ? model_json(name, clean) : model_text(name, clean);
     json_decref(clean);

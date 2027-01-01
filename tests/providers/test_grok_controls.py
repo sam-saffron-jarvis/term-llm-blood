@@ -17,8 +17,8 @@ from opencode_fixture import rcall, resp
 
 MODEL = 'grok-4.6'
 OTHER = 'grok-4.6-other'
-TOKEN = 'synthetic-b8h-controls-token'
-PRIVATE = 'synthetic-b8h-unpublished-peer-detail'
+TOKEN = 'synthetic-controls-token'
+PRIVATE = 'synthetic-unpublished-peer-detail'
 PROMPT = 'Check the synthetic Grok binding.'
 REPLY = 'Synthetic Grok binding confirmed.'
 MOUNT = '/fixture/controls/nested-grok/'
@@ -97,7 +97,7 @@ proxy:
         server.replies = deque(replies if replies is not None else (success,))
         server.backup = success
         result = subprocess.run(
-            [exe, '--config', config, 'ask', '--text', '--no-spinner', '--no-session', '--no-search',
+            [exe, '--config', config, 'ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
              '--approval', 'prompt', '--tools', tools, '--skills', 'none', '-p', f'grok:{MODEL}',
              *(['@developer'] if role is not None else []), PROMPT],
             cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding='utf-8', timeout=5,
@@ -162,7 +162,7 @@ proxy:
     original = b'Keep this disposable file unchanged.\n'
     target.write_bytes(original)
     before = target.stat().st_mtime_ns
-    ident = 'call_b8h_write_approval'
+    ident = 'call_write_approval'
     proposal = stream(rcall('write_file', {'path': target.name, 'content': 'Unapproved write.\n'}, ident=ident))
     unfinished = rcall('write_file', {'path': target.name, 'content': 'unfinished'}, ident=ident)
     unfinished[0]['response']['output'][0]['status'] = 'incomplete'
@@ -222,7 +222,7 @@ def check(binary):
 
         do_GET = do_POST = do_CONNECT = do_HEAD = do_PUT = do_PATCH = do_DELETE = answer
 
-    with tempfile.TemporaryDirectory(prefix='b8h-controls-', dir='/tmp') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='controls-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Peer) as server:
         server.requests = []
         thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)

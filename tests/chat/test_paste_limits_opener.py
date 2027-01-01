@@ -12,35 +12,35 @@ def journey(executable):
     with chat(executable) as tty:
         tty.wait_for(lambda: b"\x1b[?2004h" in tty.raw, "bracketed-paste mode")
         tty.paint(0, "Type a message")
-        prefix = b"A37PreservedDraft "
-        tail = b"A37PasteTail"
+        prefix = b"PreservedDraft "
+        tail = b"PasteTail"
         mark = len(tty.raw)
         tty.send(prefix)
-        tty.paint(mark, "A37PreservedDraft")
+        tty.paint(mark, "PreservedDraft")
         tty.send(OPEN[:4])  # ESC [ 2 0, still missing 0 ~
         tty.quiet(.25, 0, "partial opener beyond the Escape timeout")
         tty.send(OPEN[4:5])
         tty.quiet(.1, 0, "partial opener after another fragment")
         mark = len(tty.raw)
-        tty.send(OPEN[5:] + b"A37PasteHead\r" + tail + CLOSE)
+        tty.send(OPEN[5:] + b"PasteHead\r" + tail + CLOSE)
         tty.quiet(.25, 0, "paste containing CR")
-        tty.paint(mark, "A37PreservedDraft A37PasteHead")
-        tty.paint(mark, "A37PasteTail")
-        tty.turn(0, prefix + b"A37PasteHead\n" + tail, tail)
+        tty.paint(mark, "PreservedDraft PasteHead")
+        tty.paint(mark, "PasteTail")
+        tty.turn(0, prefix + b"PasteHead\n" + tail, tail)
         mark = len(tty.raw)
         set_size(tty.fd, 76, 22)
         tty.paint(mark, REPLIES[0])
 
         # Unlike a partial opener, a lone Escape still clears the draft.
         mark = len(tty.raw)
-        tty.send(b"A37DiscardThis")
-        tty.paint(mark, "A37DiscardThis")
+        tty.send(b"DiscardThis")
+        tty.paint(mark, "DiscardThis")
         tty.send(b"\x1b")
         tty.quiet(.25, 1, "lone Escape")
         mark = len(tty.raw)
-        tty.send(b"A37FreshDraft")
-        tty.paint(mark, "A37FreshDraft")
-        tty.turn(1, b"A37FreshDraft", b"A37FreshDraft")
+        tty.send(b"FreshDraft")
+        tty.paint(mark, "FreshDraft")
+        tty.turn(1, b"FreshDraft", b"FreshDraft")
         mark = len(tty.raw)
         set_size(tty.fd, 64, 19)
         tty.paint(mark, REPLIES[1])

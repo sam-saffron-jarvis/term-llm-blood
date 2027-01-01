@@ -109,9 +109,9 @@ def check_success(result, label):
 
 def test_valid_static_roster(binary):
     tokens = {
-        "alpha": "n06-alpha-row-token",
-        "beta": "n06-beta-row-token",
-        "gamma": "n06-gamma-row-token",
+        "alpha": "alpha-row-token",
+        "beta": "beta-row-token",
+        "gamma": "gamma-row-token",
     }
     document = {
         "agents": [
@@ -192,7 +192,7 @@ def test_board_tool_selection(binary):
         ("empty overridden", [], ("--swarm-tools=board_post",), {"board_post"}),
     )
     for label, tools, extra, want in cases:
-        token = "n06-board-case-token"
+        token = "board-case-token"
         document = {"agents": [{"agent": "developer", "prompt": token}]}
         if tools is not omit:
             document["tools"] = tools
@@ -212,8 +212,8 @@ def test_board_tool_selection(binary):
 
 
 def rejected_cases(cwd):
-    sentinel_js = cwd / "n06-js-executed.marker"
-    sentinel_tool = cwd / "n06-tool-executed.marker"
+    sentinel_js = cwd / "js-executed.marker"
+    sentinel_tool = cwd / "tool-executed.marker"
     cases = []
 
     def add(label, source, *extra, static=True):

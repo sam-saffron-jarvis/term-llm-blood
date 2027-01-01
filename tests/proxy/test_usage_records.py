@@ -11,7 +11,7 @@ def check(binary):
     with Proxy(binary) as p:
         issued = p.issue(name="records-fixture")
         caller, token = issued["caller"], issued["token"]
-        marker = "a24-synthetic-forward-payload-marker"
+        marker = "synthetic-forward-payload-marker"
         payload = {"model": "synthetic-model", "messages": [{"role": "user", "content": marker}]}
         assert p.api("GET", "/local/models", token=token) == (200, {"data": [{"id": "tiny"}]})
         assert p.api("POST", "/local/chat/completions", payload, token) == (200, {"echo": payload})

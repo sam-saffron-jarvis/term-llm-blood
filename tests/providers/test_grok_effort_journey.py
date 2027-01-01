@@ -13,7 +13,7 @@ from test_grok_journey import (ARGS, DISCOVERY, MODEL, SYSTEM, FixtureHandler, G
 
 
 class EffortJourney(GrokJourney):
-    # GrokJourney inherits B6a's short private /tmp tree and copies only the CLI.
+    # GrokJourney inherits the web agent fixture's short private /tmp tree and copies only the CLI.
     limit = 3072
 
     def configure(self, binary, sink, *, effort, requested, tool):
@@ -53,7 +53,8 @@ class EffortJourney(GrokJourney):
         assert self.inactive_line not in raw and self.token not in raw
         tools = body.get('tools') or []
         if self.tool:
-            tool, = tools
+            assert sorted(t['name'] for t in tools) == ['manage_workspace', 'read_file']
+            tool, = [t for t in tools if t['name'] == 'read_file']
             assert tool['type'] == 'function' and tool['name'] == 'read_file'
             assert body['tool_choice'] == 'auto'
         else:

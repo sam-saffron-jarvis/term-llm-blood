@@ -102,7 +102,7 @@ static char *read_lines(int fd, json_t *args, const char **err) {
     if (start < 1) start = 1;
 
     size_t len;
-    char *data = fd < 0 ? lt_load(path, FILE_LIMIT, &len, err)
+    char *data = fd < 0 ? tool_load(path, FILE_LIMIT, &len, err)
                         : workspace_read_fd(fd, FILE_LIMIT, &len, err);
     if (!data) return NULL;
     if (memchr(data, '\0', len < 512 ? len : 512)) {
@@ -168,7 +168,7 @@ static char *read_lines(int fd, json_t *args, const char **err) {
     return workspace_read_text(out, used, err);
 }
 
-LT_TOOL(read_file) {
+TOOL_HANDLER(read_file) {
     return read_lines(-1, args, err);
 }
 
@@ -176,30 +176,4 @@ char *workspace_read_lines(int fd, json_t *args, const char **err) {
     if (fd >= 0) return read_lines(fd, args, err);
     *err = "invalid workspace read descriptor";
     return NULL;
-}
-
-LT_TOOL(write_file) {
-    const char *path = file_path_arg(args, err);
-    if (!path) return NULL;
-    json_t *value = json_object_get(args, "content");
-    const char *content = json_string_value(value);
-    if (!content) {
-        *err = "content must be a string";
-        return NULL;
-    }
-    size_t len = json_string_length(value);
-    if (len > FILE_LIMIT) {
-        *err = "content exceeds the 1 MiB file limit";
-        return NULL;
-    }
-    char *result;
-    if (asprintf(&result, "Wrote %zu bytes.", len) < 0) {
-        *err = "out of memory";
-        return NULL;
-    }
-    if (lt_save(path, content, len, err) != 0) {
-        free(result);
-        return NULL;
-    }
-    return result;
 }

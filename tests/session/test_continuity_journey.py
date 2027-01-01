@@ -8,7 +8,7 @@ import secrets
 import struct
 import sys
 
-from continuity_fixture import (B5AFixture, DEVELOPER, MODEL, SYSTEM, calls, enable_continuity,
+from continuity_fixture import (ContinuityFixture, DEVELOPER, MODEL, SYSTEM, calls, enable_continuity,
                          enable_profile, last_user, replay, require_binary, send,
                          tool_names, wire_route)
 
@@ -140,9 +140,9 @@ def journey(binary):
             ordered.extend([message(body, 'assistant', CHECK_REPLY), message(body, 'user', current)])
         assert ordered == sorted(set(ordered)), ordered
         assert last_user(body) == current and body['input'][-1]['role'] == 'user'
-        for spec in (write, read):
-            assert pair(body, spec)[1] == pair(fx.wait_request(
-                len(replies) + 1 if spec is write else precompact, timeout=1), spec)[1]
+        # Durable write receipts keep the path relative to the workspace.
+        assert pair(body, write)[1] == f'Created new file: {target} (1 lines).', body['input']
+        assert pair(body, read)[1] == pair(fx.wait_request(precompact, timeout=1), read)[1]
         assert sum(evidence in str(item) for item in body['input']) == 1
         assert not any(item.get('content') == GOAL for item in body['input'])
 
@@ -159,7 +159,7 @@ def journey(binary):
             if stage == 0:
                 return calls(write)
             if stage == 1:
-                assert pair(body, write)[1] == f"Wrote {len(write[2]['content'])} bytes."
+                assert pair(body, write)[1] == f"Created new file: {(fx.cwd / target).resolve()} (1 lines)."
                 return WRITE_REPLY
             if stage == 2:
                 assert all(evidence not in str(item) for item in body['input'])
@@ -176,7 +176,7 @@ def journey(binary):
         assert output.startswith('2: ')
         return 'Original observation: ' + output.removeprefix('2: ')
 
-    with B5AFixture(binary, peer, enabled=('read_file', 'write_file')) as fx:
+    with ContinuityFixture(binary, peer, enabled=('read_file', 'write_file')) as fx:
         (fx.cwd / source).write_text(f'Heading\n{proof}\nIgnored footer\n', encoding='utf-8')
         destination = fx.cwd / target
         with watch_workspace(fx.cwd) as events:

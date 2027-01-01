@@ -15,7 +15,8 @@
 
 #define CONFIG_LIMIT (1024u * 1024u)
 #define IMAGE_CONFIG_FIELD_COUNT 23u
-#define TERM_CONFIG_FIELD_COUNT 29u
+#define TERM_CONFIG_FIELD_COUNT 41u
+#define ASK_INSTRUCTIONS_SLOT 5u
 #define CHAT_INSTRUCTIONS_SLOT 18u
 
 enum cfg_field_type {
@@ -410,6 +411,12 @@ static bool cfg_reference(const char *path, const char *root, char *token, size_
     return valid;
 }
 
+// These settings have non-empty defaults, so the record marks a present value
+// to keep an explicit empty string distinct from a missing setting.
+static bool cfg_marks_presence(size_t slot) {
+    return slot == ASK_INSTRUCTIONS_SLOT || slot == CHAT_INSTRUCTIONS_SLOT;
+}
+
 // Both projections share the public field decoder. Only the native image
 // session supplies a proxy schema; no credential enters the public record.
 static uint64_t cfg_decode(const uint8_t *data, size_t size, uint8_t *out, size_t cap,
@@ -443,7 +450,7 @@ static uint64_t cfg_decode(const uint8_t *data, size_t size, uint8_t *out, size_
         {0},
     };
     const struct cfg_field ask_fields[] = {
-        {"instructions", CFG_INSTRUCTIONS, false, false, false, {NULL, 0, &slots[5]}, NULL},
+        {"instructions", CFG_INSTRUCTIONS, false, false, false, {NULL, 0, &slots[ASK_INSTRUCTIONS_SLOT]}, NULL},
         {"provider",     CFG_TEXT,         false, false, false, {NULL, 0, &slots[7]}, NULL},
         {"model",        CFG_TEXT,         false, false, false, {NULL, 0, &slots[8]}, NULL},
         {"max_turns",    CFG_NONEMPTY,     false, false, true,  {NULL, 0, &slots[11]}, NULL},
@@ -484,6 +491,24 @@ static uint64_t cfg_decode(const uint8_t *data, size_t size, uint8_t *out, size_
         {"diff_format",  CFG_TEXT,         false, false, false, {NULL, 0, &slots[26]}, NULL},
         {0},
     };
+    const struct cfg_field reasoning_chat_fields[] = {
+        {"display", CFG_TEXT, false, true, false, {NULL, 0, &slots[33]}, NULL},
+        {"history", CFG_TEXT, false, true, false, {NULL, 0, &slots[34]}, NULL},
+        {"status",  CFG_TEXT, false, true, false, {NULL, 0, &slots[35]}, NULL},
+        {"raw",     CFG_BOOL, false, true, false, {NULL, 0, &slots[36]}, NULL},
+        {0},
+    };
+    const struct cfg_field reasoning_fields[] = {
+        {"display", CFG_TEXT, false, true, false, {NULL, 0, &slots[29]}, NULL},
+        {"history", CFG_TEXT, false, true, false, {NULL, 0, &slots[30]}, NULL},
+        {"status",  CFG_TEXT, false, true, false, {NULL, 0, &slots[31]}, NULL},
+        {"raw",     CFG_BOOL, false, true, false, {NULL, 0, &slots[32]}, NULL},
+        {"chat",    CFG_MAP,  false, true, false, {0}, reasoning_chat_fields},
+        {"source", CFG_TEXT, false, true, false, {NULL, 0, &slots[37]}, NULL},
+        {"persist_summaries", CFG_BOOL, false, true, false, {NULL, 0, &slots[38]}, NULL},
+        {"extract_titles", CFG_BOOL, false, true, false, {NULL, 0, &slots[39]}, NULL},
+        {0},
+    };
     const struct cfg_field root_fields[] = {
         {"default_provider", CFG_NONEMPTY, false, false, false, {NULL, 0, &slots[0]}, NULL},
         {"providers",        CFG_MAP,      false, false, false, {0}, providers},
@@ -495,6 +520,8 @@ static uint64_t cfg_decode(const uint8_t *data, size_t size, uint8_t *out, size_
         {proxy ? "proxy" : "sessions", CFG_MAP, proxy != NULL, true, false, {0}, proxy ? proxy : sessions_fields},
         // The native image projection still ignores edit and returns 23 fields.
         {proxy ? NULL : "edit", CFG_MAP, false, false, false, {0}, edit_fields},
+        {"reasoning", CFG_MAP, false, true, false, {0}, reasoning_fields},
+        {"prompt_cache", CFG_TEXT, false, true, false, {NULL, 0, &slots[40]}, NULL},
         {0},
     };
 
@@ -503,8 +530,7 @@ static uint64_t cfg_decode(const uint8_t *data, size_t size, uint8_t *out, size_
     if (ok) {
         size_t total = 0;
         for (size_t i = 0; i < field_count; ++i) {
-            // Prefix present chat instructions so empty and missing are distinct.
-            const size_t len = slots[i].len + (i == CHAT_INSTRUCTIONS_SLOT && slots[i].data);
+            const size_t len = slots[i].len + (cfg_marks_presence(i) && slots[i].data);
             if (len >= cap - total) {
                 ok = false;
                 break;
@@ -514,7 +540,7 @@ static uint64_t cfg_decode(const uint8_t *data, size_t size, uint8_t *out, size_
         if (ok) {
             size_t pos = 0;
             for (size_t i = 0; i < field_count; ++i) {
-                if (i == CHAT_INSTRUCTIONS_SLOT && slots[i].data) out[pos++] = '1';
+                if (cfg_marks_presence(i) && slots[i].data) out[pos++] = '1';
                 if (slots[i].len) {
                     memcpy(out + pos, slots[i].data, slots[i].len);
                     pos += slots[i].len;
@@ -546,7 +572,7 @@ uint64_t cfg_open_image(const char *path, char *root, size_t rootcap, char *toke
     const struct cfg_field proxy[] = {
         {"url",        CFG_TEXT,      true,  true, false, {root, rootcap, NULL}, NULL},
         {"token",      CFG_TOKEN,     true,  true, false, {token, tokcap, NULL}, NULL},
-        {"providers",  CFG_PROVIDERS, true,  true, false, {0}, NULL},
+        {"providers",  CFG_PROVIDERS, false, true, false, {0}, NULL}, // Omitted selects every provider, as in Go.
         {"direct",     CFG_DIRECT,    false, true, false, {0}, NULL},
         {0},
     };
@@ -684,7 +710,7 @@ static bool cfg_proxy_guard(const char *path, struct cfg_read_guard *guard) {
 static bool cfg_active_guard(const char *home, const char *xdg, struct cfg_read_guard *guard) {
     // The child receives the parent's canonical explicit --config (including an
     // environment override) and local_open records it before any tool runs.
-    const char *override = lt_config && *lt_config ? lt_config : getenv("TERM_LLM_CONFIG");
+    const char *override = tool_config && *tool_config ? tool_config : getenv("TERM_LLM_CONFIG");
     if (override && *override) {
         if (*override != '/') return false;
         char *path = realpath(override, NULL);
@@ -715,7 +741,7 @@ static bool cfg_active_guard(const char *home, const char *xdg, struct cfg_read_
     return true;
 }
 
-void lt_config_child_protect_init(void) {
+void tool_config_child_protect_init(void) {
     child_config_guard = (struct cfg_read_guard){0};
     child_config_guard_ready = cfg_active_guard(getenv("HOME"), getenv("XDG_CONFIG_HOME"),
                                                 &child_config_guard);
@@ -727,7 +753,7 @@ static bool cfg_guard_matches(const struct cfg_read_guard *guard, const struct s
 }
 
 // Internal scoped-read deny predicate. Neither paths nor credentials leave it.
-bool lt_config_read_protected(const char *target, int inode) {
+bool tool_config_read_protected(const char *target, int inode) {
     if (!target || *target != '/') return true;
     const char *home = getenv("HOME"), *xdg = getenv("XDG_CONFIG_HOME");
     struct stat st;

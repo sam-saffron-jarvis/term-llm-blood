@@ -13,8 +13,8 @@ import threading
 MODEL = "fixture"
 SYSTEM = "Answer with plain text."
 PROMPT = "State on disk: {{state.txt}}"
-STATES = ("A48InitialState", "A48UpdatedState")
-REPLIES = ("A48FirstReply", "A48SecondReply")
+STATES = ("InitialState", "UpdatedState")
+REPLIES = ("FirstReply", "SecondReply")
 NATIVE = "/api/chat"
 COMPAT = "/v1/chat/completions"
 MAXIMUM = 4
@@ -32,7 +32,7 @@ def stream_reply(endpoint, answer):
                 "done": True, "done_reason": "stop", "prompt_eval_count": 12, "eval_count": 4}
         return "application/x-ndjson", json_bytes(first) + b"\n", json_bytes(last) + b"\n"
 
-    header = {"id": "a48-fixture", "object": "chat.completion.chunk", "model": MODEL}
+    header = {"id": "fixture", "object": "chat.completion.chunk", "model": MODEL}
     first = dict(header, choices=[{"index": 0, "finish_reason": None,
                                    "delta": {"role": "assistant", "content": answer}}])
     last = dict(header, choices=[{"index": 0, "finish_reason": "stop", "delta": {}}])
@@ -125,7 +125,7 @@ def assert_turn(body, expected_state):
 
 
 def journey(executable):
-    with tempfile.TemporaryDirectory(prefix="a48-journey-") as temp:
+    with tempfile.TemporaryDirectory(prefix="journey-") as temp:
         root = Path(temp).resolve()
         dirs = {
             "HOME": root / "home",

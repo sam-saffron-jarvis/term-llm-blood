@@ -6,35 +6,29 @@ synthetic loopback provider only returns plain text, so no tool is ever called;
 the assertions inspect the advertised tool catalog on the wire.
 """
 
+import json
 import time
+from pathlib import Path
 
 from ask_driver import Ask
 from chat_driver import Chat
 
 
-ALL_TOOL_NAMES = [
-    'ask_user',
-    'cancel_agent',
-    'continue_agent',
-    'edit_file',
-    'glob',
-    'grep',
-    'image_generate',
+# tools.StandardToolNames in the pinned Go registry is also the explicit
+# selection order of chat --tools all. manage_workspace is added by the host.
+STANDARD = [
+    'read_file', 'write_file', 'edit_file', 'unified_diff', 'shell', 'grep',
+    'glob', 'view_image', 'show_media', 'image_generate', 'ask_user',
+    'spawn_agent', 'wait_agent', 'continue_agent', 'cancel_agent',
+    'list_agents', 'queue_agent', 'wait_for_jobs', 'run_agent_script',
     'initiate_handover',
-    'list_agents',
-    'manage_workspace',
-    'queue_agent',
-    'read_file',
-    'run_agent_script',
-    'shell',
-    'show_media',
-    'spawn_agent',
-    'unified_diff',
-    'view_image',
-    'wait_agent',
-    'wait_for_jobs',
-    'write_file',
 ]
+SCHEMA_DIR = Path(__file__).resolve().parents[1] / 'testdata' / 'tool_schemas'
+GO_DEFINITIONS = {
+    tool['function']['name']: tool
+    for path in SCHEMA_DIR.glob('*.json')
+    for tool in json.loads(path.read_text(encoding='utf-8'))
+}
 FINAL = 'Final OK'
 
 
@@ -54,15 +48,17 @@ def advertised_tools(request):
 
 def check_request(request, expected):
     names = advertised_tools(request)
-    assert len(names) == len(expected), (names, expected, request)
-    assert set(names) == set(expected), (names, expected, request)
+    assert names == expected, (names, expected)
+    for entry in request.get('tools') or []:
+        name = entry['function']['name']
+        assert entry == GO_DEFINITIONS[name], (entry, GO_DEFINITIONS[name])
     messages = request.get('messages') or []
     assert not any(message.get('role') == 'tool' for message in messages), messages
     assert not any(message.get('tool_calls') for message in messages), messages
 
 
 def check_chat(selection, expected):
-    with Chat(args=('--tools', selection), turns=[[FINAL]],
+    with Chat(args=('--no-search', '--tools', selection), turns=[[FINAL]],
               start=.02, gap=.01) as s:
         s.send('hello\r')
         s.expect(FINAL, timeout=6)
@@ -85,14 +81,15 @@ def check_ask(selection, expected):
 
 def main():
     cases = [
-        ('all', ALL_TOOL_NAMES),
-        ('read_file', ['read_file']),
+        ('all', STANDARD + ['manage_workspace']),
+        ('write_file,read_file', ['write_file', 'read_file', 'manage_workspace']),
+        ('read_file', ['read_file', 'manage_workspace']),
         ('none', []),
     ]
-    for selection, expected in cases:
-        check_chat(selection, expected)
-        check_ask(selection, expected)
-    print('OK: chat and ask advertise all 21, individual, and no tools without calls')
+    for selection, chat_order in cases:
+        check_chat(selection, chat_order)
+        check_ask(selection, sorted(chat_order))
+    print('OK: both surfaces advertise the pinned Go schemas in request order')
 
 
 if __name__ == '__main__':

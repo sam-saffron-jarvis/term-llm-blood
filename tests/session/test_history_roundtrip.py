@@ -37,7 +37,7 @@ class AskHistoryRoundTrip(unittest.TestCase):
             db = fixture.root / "visible.db"
             saved = fixture.run("ask", "--session-db", db, "-m", system, QUESTION)
             self.assertEqual(saved.returncode, 0, saved.stderr)
-            self.assertEqual(saved.stdout, (REPLY + "\n").encode())
+            self.assertEqual(saved.stdout, (REPLY + "\n\n").encode())
             self.assertEqual(len(fixture.requests), 1)
             self.assertIn(system, json.dumps(fixture.requests[0]))
             shown = fixture.run("--session-db", db, "sessions", "show", "--json", "#1")
@@ -57,7 +57,7 @@ class AskHistoryRoundTrip(unittest.TestCase):
             saved = fixture.run("ask", "--session-db", db, question)
             self.assertEqual(saved.returncode, 0, saved.stderr)
             self.assertEqual(saved.stderr, b"")
-            self.assertEqual(saved.stdout, (answer + "\n").encode())
+            self.assertEqual(saved.stdout, (answer + "\n\n").encode())
             with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
                 self.assertEqual(conn.execute("SELECT user_text,assistant_text FROM blood_turns").fetchall(),
                                  [("[redacted]", "[redacted]")])

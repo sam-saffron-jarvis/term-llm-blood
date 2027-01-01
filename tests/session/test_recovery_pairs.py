@@ -6,7 +6,7 @@ import secrets
 import sys
 
 from continuity_fixture import (
-    B5AFixture, calls, enable_continuity, enable_profile, last_user, replay,
+    ContinuityFixture, calls, enable_continuity, enable_profile, last_user, replay,
     require_binary, send, tool_names,
 )
 from test_continuity_journey import watch_workspace, MOVED_TO, OPEN
@@ -35,10 +35,10 @@ def journey(binary):
     private_search = ('call_grep_private', 'grep', {
         'pattern': 'Hidden', 'path': 'other.txt', 'context_lines': 0,
     })
-    large = ('call_grep_large', 'grep', {'pattern': 'Oversize', 'path': 'big.txt', 'context_lines': 0})
+    large = ('call_grep_large', 'grep', {'pattern': 'Oversize', 'path': 'big', 'context_lines': 0})
     specs = (edit, listing, search, private_listing, private_search, large)
     earlier = [f'Review draft agenda {i}.' for i in range(1, 6)]
-    edited = 'Edited file: replaced 1 lines with 1 lines.'
+    edited = 'Edited marker.txt: replaced 1 lines with 1 lines.'
     live_receipts = {}
 
     def durable(body):
@@ -55,7 +55,8 @@ def journey(binary):
         results = {spec[0]: replay(body, spec) for spec in specs}
         assert results[edit[0]] == edited
         for spec in (listing, search):
-            assert results[spec[0]] == live_receipts[spec[0]].replace(root, '')
+            assert results[spec[0]] == live_receipts[spec[0]].removeprefix(
+                f'[paths relative to: {fx.cwd}]\n').replace(root, '')
         for spec in (private_listing, private_search, large):
             assert results[spec[0]] == OMITTED, results[spec[0]]
         check = json.dumps(items)
@@ -79,13 +80,12 @@ def journey(binary):
             assert tool_names(body) == set(TOOLS) and prompt == PROMPT
             receipts = {spec[0]: replay(body, spec) for spec in specs}
             root = str(fx.cwd) + '/'
-            assert receipts[edit[0]] == edited
+            assert receipts[edit[0]] == f"Edited {(fx.cwd / 'marker.txt').resolve()}: replaced 1 lines with 1 lines."
             assert receipts[listing[0]].endswith(root + 'report-main.txt')
-            assert receipts[search[0]] == ''.join((
-                root + 'report-main.txt-1-Opening note\n',
-                root + 'report-main.txt:2:' + matches + '\n',
-                root + 'report-main.txt-3-Closing note\n',
-            )), receipts[search[0]]
+            assert receipts[search[0]] == (
+                f'[paths relative to: {fx.cwd}]\n1 match in 1 file\n\n'
+                f'report-main.txt (1 match):\n  1: Opening note\n> 2: {matches}\n  3: Closing note\n'
+            ), receipts[search[0]]
             assert (root + 'password-sample.txt') in receipts[private_listing[0]]
             assert live_only in receipts[private_search[0]]
             assert oversized in receipts[large[0]] and len(receipts[large[0]]) > 4096
@@ -96,20 +96,28 @@ def journey(binary):
             durable(body)
             return 'The saved report is available.'
         assert step == 3 and prompt == COLD and not tool_names(body)
-        proof = durable(body).splitlines()[1].split(':2:', 1)[1]
+        proof, = (line.removeprefix('> 2: ') for line in durable(body).splitlines()
+                  if line.startswith('> 2: '))
         return 'Recovered observation: ' + proof
 
-    with B5AFixture(binary, peer, enabled=TOOLS) as fx:
+    with ContinuityFixture(binary, peer, enabled=TOOLS) as fx:
         marker = fx.cwd / 'marker.txt'
         files = {
             'marker.txt': 'Initial marker\n',
             'report-main.txt': f'Opening note\n{matches}\nClosing note\n',
             'password-sample.txt': 'Fixture-only unrelated content.\n',
             'other.txt': f'Hidden api_key={live_only}\n',
-            'big.txt': (oversized + ' ' + 'x' * 800 + '\n') * 10,
         }
         for name, content in files.items():
             (fx.cwd / name).write_text(content, encoding='utf-8')
+        # The Go formatter clips each displayed row to 120 characters and
+        # displays at most ten matches per file; exceed the durable limit
+        # with multiple files, not an exceptionally long individual line.
+        (fx.cwd / 'big').mkdir()
+        for i in range(4):
+            name = f'big/block-{i}.txt'
+            files[name] = (oversized + ' ' + 'x' * 800 + '\n') * 10
+            (fx.cwd / name).write_text(files[name], encoding='utf-8')
         with watch_workspace(fx.cwd) as events:
             with fx.launch() as tty:
                 enable_profile(tty, fx)

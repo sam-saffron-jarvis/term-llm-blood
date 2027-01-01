@@ -1,4 +1,4 @@
-"""Disposable named S52 chat profile, PTY, and threaded Responses peer."""
+"""Disposable named chat profile, PTY, and threaded Responses peer."""
 
 from contextlib import contextmanager
 import json
@@ -37,7 +37,7 @@ def result(body, call_id):
     return output['output']
 
 
-class S52Fixture(SwarmFixture):
+class TeamsFixture(SwarmFixture):
     """Run interactive chat against a scripted loopback-only ChatGPT route.
 
     ``reply(body, index)`` runs concurrently. Classify workers by prompt/history
@@ -110,11 +110,11 @@ agents:
         agents.mkdir(mode=0o700)
         self.bundle = agents / AGENT
         self.bundle.mkdir(mode=0o700)
-        # Same T52 custom declarations but no executable memory scripts: S52
+        # Same custom declarations as the profile tools fixture, but no executable memory scripts: teams
         # exchanges only synthetic worker prompts and receipts in these tests.
         put(self.bundle / 'agent.yaml', f'''\
 name: {AGENT}
-description: Synthetic S52 observatory
+description: Synthetic team observatory
 platform_messages: {{chat_developer_message: {json.dumps(PLATFORM)}}}
 max_turns: 200
 session_history: true

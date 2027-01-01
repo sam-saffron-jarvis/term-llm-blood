@@ -1,0 +1,141 @@
+namespace tools
+
+pub const UPDATE_PLAN_GUIDANCE: str = """
+<update_plan_guidance>
+Use update_plan for meaningful multi-step, uncertain, or cross-package work. For trivial changes and informational requests, proceed directly. Normally publish 3–7 outcome-oriented steps and update them at meaningful transitions. Keep at most one step in_progress, revise stale plans when the approach changes, complete verification steps only after verification succeeds, and mark every step completed before a successful final response.
+Call update_plan with exactly this shape: {"explanation":"optional concise reason","plan":[{"step":"Inspect code","status":"in_progress"}]}. Set "plan" to an array and use only the optional "explanation" alongside it. In each plan item, use exactly "step" for its text and "status" for its state.
+</update_plan_guidance>
+"""
+
+priv fn plan_rune_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.char_indices() { count += 1 }
+    count
+}
+
+priv fn plan_step_key(text: str) -> str {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for (offset, rune) in text.char_indices() {
+        if llm.engine.tool_args_go_trim(text[offset..offset + std.text.decode_char(text, offset).len]).is_empty() {
+            if offset > start { words.push(text[start..offset].clone()) }
+            start = offset + std.text.decode_char(text, offset).len
+        }
+    }
+    if text.len() > start { words.push(text[start..].clone()) }
+    std.text.lower(std.text.join(words, " "))
+}
+
+// Plan replacements live in successful tool call/result pairs. Do not report
+// success for a malformed snapshot: Go uses only successful pairs for replay.
+priv struct PlanStep {
+    step: str,
+    status: str,
+}
+
+priv struct PlanSnapshot {
+    explanation: str,
+    steps: Vec<PlanStep>,
+}
+
+priv fn parse_plan_snapshot(arguments: str) -> Result<PlanSnapshot,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(if arguments.trim().is_empty() { "{}" } else { arguments.clone() })
+    let .Some(root) = docs.next_doc()? else { return .Err("plan is required") }
+    if !docs.at_end() { return .Err("parse plan arguments: multiple JSON values") }
+    if root.kind()? == .Null { return .Err("plan is required") }
+    let object = root.clone()
+    let items: Option<std.json.Cursor> = .None
+    let explanation = ""
+    while (object.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        match std.text.ascii_lower_str(key) {
+            "plan" => {
+                let kind = field.value.kind()?
+                if kind != .Null && kind != .Array { return .Err("parse plan arguments: plan must be an array") }
+                items = if kind == .Null { .None } else { .Some(field.value) }
+            },
+            "explanation" => {
+                if field.value.kind()? != .Str { return .Err("explanation must be a string") }
+                explanation = llm.engine.tool_args_go_trim(field.value.as_str()?)
+            },
+            _ => return .Err("parse plan arguments: json: unknown field ${std.json.encode(key)}"),
+        }
+    }
+    let .Some(array) = items else { return .Err("plan is required") }
+    if plan_rune_count(explanation) > 500 { return .Err("explanation must be at most 500 Unicode code points") }
+    let seen: Vec<str> = []
+    let steps: Vec<PlanStep> = []
+    let in_progress: u64 = 0
+    while (array.next_elem()?) is .Some(item) {
+        let index = seen.len() + 1
+        if index > 20 { return .Err("plan must contain at most 20 steps") }
+        let step = ""
+        let status = ""
+        let fields = item.clone()
+        if item.kind()? != .Null {
+            while (fields.next_field()?) is .Some(field) {
+                let key = field.key_str()?
+                match std.text.ascii_lower_str(key) {
+                    "step" => { if field.value.kind()? != .Null { step = llm.engine.tool_args_go_trim(field.value.as_str()?) } },
+                    "status" => { if field.value.kind()? != .Null { status = field.value.as_str()? } },
+                    _ => return .Err("parse plan arguments: json: unknown field ${std.json.encode(key)}"),
+                }
+            }
+        }
+        if step.is_empty() { return .Err("step $index is required") }
+        if plan_rune_count(step) > 240 { return .Err("step $index must be at most 240 Unicode code points") }
+        if status == "in_progress" { in_progress += 1 }
+        else if status != "pending" && status != "completed" { return .Err("step $index has invalid status ${std.json.encode(status)}") }
+        let normalized = plan_step_key(step)
+        if seen.contains(normalized) { return .Err("plan contains duplicates after step-text normalization") }
+        seen.push(normalized)
+        steps.push(PlanStep { step: move step, status: move status })
+    }
+    if in_progress > 1 { return .Err("plan may contain at most one in_progress step") }
+    .Ok(PlanSnapshot { explanation: move explanation, steps: move steps })
+}
+
+priv const PLAN_SHAPE: str = r#"Expected an object with the required array field "plan" and optional string field "explanation". Use exactly "step" and "status" in each plan item; status must be "pending", "in_progress", or "completed". Example: {"explanation":"optional concise reason","plan":[{"step":"Inspect code","status":"in_progress"}]}"#
+
+pub fn update_plan_output(arguments: str) -> Result<str,str> {
+    let parsed = parse_plan_snapshot(arguments) catch { _ => .Err("parse plan arguments: invalid JSON or field type") }
+    match parsed {
+        .Ok(snapshot) => .Ok(if snapshot.steps.is_empty() { "Plan cleared" } else { "Plan updated" }),
+        .Err(error) => .Err(tool_error_string("INVALID_PARAMS", "invalid update_plan arguments: $error. $PLAN_SHAPE")),
+    }
+}
+
+// Plain ask and JSON event preview, following UpdatePlanTool.Preview.
+pub fn update_plan_preview(arguments: str) -> str {
+    let parsed = parse_plan_snapshot(arguments) catch { std.json.Bad { .. } => return "update plan" }
+    let .Ok(snapshot) = parsed else { return "update plan" }
+    let count = snapshot.steps.len()
+    if count == 0 { return "clear plan" }
+    let label = if count == 1 { "step" } else { "steps" }
+    "update plan: $count $label"
+}
+
+/// The same validated snapshot drives the tool result and the display. No
+/// raw argument blob is stored in the presentation ledger.
+pub fn update_plan_checklist(arguments: str) -> str {
+    let parsed = parse_plan_snapshot(arguments) catch { std.json.Bad { .. } => return "" }
+    let .Ok(snapshot) = parsed else { return "" }
+    if snapshot.steps.is_empty() { return "Plan cleared" }
+    let explanation = app.ask.status_single_line(snapshot.explanation)
+    let text = if explanation.is_empty() { "Plan updated" } else { "Plan updated — $explanation" }
+    text.push("\n")
+    for step in snapshot.steps {
+        let marker = match step.status { "completed" => "✓", "in_progress" => "→", _ => "○" }
+        text.push("\n$marker ${app.ask.status_single_line(step.step)}")
+    }
+    text
+}
+
+test "update_plan accepts replacing or clearing a complete snapshot" {
+    assert update_plan_output(r#"{"plan":[{"step":"Inspect","status":"in_progress"}]}"#) == .Ok("Plan updated")
+    assert update_plan_output(r#"{"plan":[]}"#) == .Ok("Plan cleared")
+    let .Err(diagnostic) = update_plan_output(r#"{"steps":[]}"#) else { assert false; return }
+    assert diagnostic.contains(r#"unknown field "steps""#) && diagnostic.contains(r#"required array field "plan""#)
+    assert update_plan_output(r#"{"plan":[{"step":"A","status":"in_progress"},{"step":"B","status":"in_progress"}]}"#).is_err()
+    assert update_plan_output(r#"{"plan":[{"step":" RUN   TESTS ","status":"pending"},{"step":"run tests","status":"pending"}]}"#).is_err()
+}

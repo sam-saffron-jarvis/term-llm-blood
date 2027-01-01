@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Zen differential: named_zen_parity.py ABS_BINARY go|b8t|b8u.
+"""Offline Zen differential: named_zen_parity.py ABS_BINARY go|previous|current.
 
 The copied executable alone gets the same Go YAML, workspace file and streaming
 Chat Completions fixture in every mode. Go additionally needs one-session PTY
@@ -36,7 +36,7 @@ class ZenJourney(Journey):
         super().__init__(binary, (FAMILY, wire_model, 'chat/completions', effort), tagged, sink)
         self.name, self.selector, self.gap, self.deny = name, selector, gap, deny
         self.mode, self.listing = mode, listing
-        self.parts = ('B8u paired Zen read: ', uuid4().hex)
+        self.parts = ('Current paired Zen read: ', uuid4().hex)
         names = {'zen': MAIN, 'zen-lab': MAIN, 'zen-other': NEIGHBOR}
         self.profiles = {n: ([m], self.mount if n == name else '/neighbor/' + uuid4().hex + '/')
                          for n, m in names.items()}
@@ -151,7 +151,7 @@ def drive(binary, mode, name, selector, model, *, tagged=False, effort='', listi
         argv = ([str(fx.cli), 'models', '-p', name, '--json'] if listing else fx.argv())
         if gap == 'catalog refresh':
             argv.append('--refresh')
-        needs_sdk = (mode == 'b8t' and name != FAMILY) or gap not in ('', 'catalog refresh')
+        needs_sdk = (mode == 'previous' and name != FAMILY) or gap not in ('', 'catalog refresh')
         with watch_effect(fx.note, opens=True) as drain:
             if mode == 'go' and not listing and not deny:
                 shown = go_read(fx)
@@ -179,7 +179,7 @@ def drive(binary, mode, name, selector, model, *, tagged=False, effort='', listi
             assert run.returncode == 1 and not run.stdout and not fx.trace and not hits, diagnostic
             assert '--refresh is only supported for ChatGPT model listings' in run.stderr, diagnostic
             result = 'refresh not supported; no HTTP'
-        elif mode == 'b8u' and deny == 'spaced':
+        elif mode == 'current' and deny == 'spaced':
             assert run.returncode != 0 and not run.stdout and not hits and not fx.trace, diagnostic
             assert 'invalid provider model identifier' in run.stderr, diagnostic
             result = 'non-ID spelling rejected without losing the original selector'
@@ -216,7 +216,7 @@ def launch_boundaries(binary):
     # Both target models are allowed locally. Rejecting a switch cannot rely
     # on an unrelated profile denial or a missing proxy selection.
     with egress_sink() as (sink, blocked), ZenJourney(
-            binary, 'b8u', 'zen-lab', MAIN, MAIN, True, sink) as fx:
+            binary, 'current', 'zen-lab', MAIN, MAIN, True, sink) as fx:
         yaml = fx.config.read_text(encoding='utf-8')
         fx.config.write_text(yaml.replace(json.dumps([MAIN]), json.dumps([MAIN, NEIGHBOR])), encoding='utf-8')
         argv = [str(fx.cli), 'chat', '--no-session', '--skills', 'none', '--tools', 'none',
@@ -232,13 +232,13 @@ def launch_boundaries(binary):
             tty.quit()
         assert not fx.trace and not blocked
         fx.only_cli()
-        print('OK b8u same-alias and cross-alias live rebinding refused before HTTP')
+        print('OK current same-alias and cross-alias live rebinding refused before HTTP')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, metavar='ABS_BINARY')
-    parser.add_argument('mode', choices=('go', 'b8t', 'b8u'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -251,10 +251,10 @@ def main():
     drive(binary, mode, 'zen-lab', 'BIG_PICKLE', 'big-pickle', tagged=True)
     drive(binary, mode, 'zen-lab', MAIN + '-high', MAIN, tagged=True, effort='high')
     drive(binary, mode, 'zen-other', NEIGHBOR, NEIGHBOR, tagged=True, listing=True)
-    if mode in ('go', 'b8u'):
+    if mode in ('go', 'current'):
         drive(binary, mode, 'zen-other', MAIN, NEIGHBOR, tagged=True, deny='local')
         drive(binary, mode, 'zen-lab', 'Big Pickle', 'big-pickle', deny='spaced')
-    if mode == 'b8u':
+    if mode == 'current':
         # Strict temporary gaps are asserted only in this wave's candidate mode.
         drive(binary, mode, 'zen-lab', MAIN + '-high', MAIN, effort='high', deny='wire')
         drive(binary, mode, 'zen-lab', MAIN + '-high', MAIN, effort='high', deny='selector')

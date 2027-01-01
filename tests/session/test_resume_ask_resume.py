@@ -78,7 +78,7 @@ class AskResumeTest(unittest.TestCase):
                 OLD_QUESTION,
             )
             self.assertEqual(first.returncode, 0, first.stderr)
-            self.assertEqual(first.stdout, (OLD_ANSWER + "\n").encode())
+            self.assertEqual(first.stdout, (OLD_ANSWER + "\n\n").encode())
             self.assertEqual(first.stderr, b"")
             self.assertEqual(len(fixture.requests), 1)
             first_wire = json.dumps(fixture.requests[0], ensure_ascii=False)
@@ -100,7 +100,7 @@ class AskResumeTest(unittest.TestCase):
                 NEWER_QUESTION,
             )
             self.assertEqual(second.returncode, 0, second.stderr)
-            self.assertEqual(second.stdout, (NEWER_ANSWER + "\n").encode())
+            self.assertEqual(second.stdout, (NEWER_ANSWER + "\n\n").encode())
             self.assertEqual(second.stderr, b"")
             self.assertEqual(len(fixture.requests), 2)
 
@@ -156,7 +156,7 @@ class AskResumeTest(unittest.TestCase):
                 NEW_PROMPT,
             )
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
-            self.assertEqual(resumed.stdout, (RESUME_ANSWER + "\n").encode())
+            self.assertEqual(resumed.stdout, (RESUME_ANSWER + "\n\n").encode())
             self.assertEqual(resumed.stderr, b"")
             self.assertEqual(len(fixture.requests), 3, "resume must issue one model request")
 

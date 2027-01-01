@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline B8p Bedrock Responses differential: ABS_BINARY go|b8o|b8p.
+"""Offline Bedrock Responses differential: ABS_BINARY go|previous|current.
 
 Exercise the same YAML and CLI flags on each physical executable copy. Only Go
 needs interactive one-session workspace consent for the read case. The fixture
@@ -47,7 +47,7 @@ CASES = (
          model_map=(('lab', 'openai.other-fixture'), ('lab-high', MODEL))),
 )
 # Historical limitations belong here, rather than in an evergreen route test.
-B8P_GAPS = (
+CURRENT_GAPS = (
     Case('mapped non-OpenAI protocol', 'synthetic', model_map=(('synthetic', 'amazon.fixture-v1:0'),), sdk_only=True),
     Case('non-OpenAI protocol', 'amazon.fixture-v1:0', 'amazon.fixture-v1:0', sdk_only=True),
 )
@@ -57,7 +57,7 @@ class BedrockJourney(Journey):
     def __init__(self, binary, case, sink):
         super().__init__(binary, ('bedrock', case.wire, 'openai/v1/responses', ''), False, sink)
         self.case = case
-        self.parts = ('fixture-', 'ok') if case.label == 'bed-proof resp' else ('B8p scoped ', case.label + ' verified.')
+        self.parts = ('fixture-', 'ok') if case.label == 'bed-proof resp' else ('Current scoped ', case.label + ' verified.')
         self.allowed = list(dict.fromkeys(x for x in (case.selector, case.configured, self.model) if x))
 
     def _setup(self, root):
@@ -160,7 +160,7 @@ def drive(binary, mode, case):
         assert not blocked, 'unexpected external fallback or public metadata request'
         assert not any(secret in shown for secret in (fx.token, fx.witness, fx.unrequested, 'opaque_' + fx.call_id))
         assert fx.note.read_text(encoding='utf-8') == fx.original
-        if mode == 'b8o' or case.sdk_only:
+        if mode == 'previous' or case.sdk_only:
             assert run.returncode == 1 and not run.stdout, (mode, case.label, run.returncode)
             try:
                 error = json.loads(run.stderr)
@@ -190,15 +190,15 @@ def drive(binary, mode, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8o', 'b8p'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
     if not args.binary.is_absolute() or not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         parser.error('ABS_BINARY must be an absolute path to an executable')
-    for case in CASES + (B8P_GAPS if args.mode == 'b8p' else ()):
+    for case in CASES + (CURRENT_GAPS if args.mode == 'current' else ()):
         drive(args.binary, args.mode, case)
-    if args.mode == 'b8p':
+    if args.mode == 'current':
         # Use the established CLI-only SDK and live-switch probes without
         # changing older wave contracts or installing a helper.
         profile = ('bedrock', MODEL, 'openai/v1/responses', '')

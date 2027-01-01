@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <jansson.h>
+#include "internal/codemode/modules.h"
 
 #define CM_MAX_OUT 32768
 #define CM_MAX_STATE 65536
@@ -18,34 +19,53 @@
 
 #define CM_MAX_REQUEST 8192 // wire bytes, including the 'Q' tag
 #define CM_MAX_REQUEST_DEPTH 32
+#define CM_REPLY_HEADER (1 + sizeof(uint32_t)) // macOS tagged bridge reply
 #define CM_MAX_REPLY 16384 // encoded bytes per reply, excluding any terminator
 #define CM_MAX_REPLY_TEXT 8192 // UTF-8 bytes before JSON encoding
-#define CM_MAX_CALLS 16
+#define CM_MAX_CALLS 16 // legacy local /code supervisor
+#define CM_MAX_BRIDGE_CALLS 64
 #define CM_MAX_REPLY_TOTAL 65536 // encoded reply bytes per cell
 
-// One reply at a time. The parent writes len/data then release-publishes id.
-// The child has only a read-only mapping: acquire-load id and copy the reply
-// before sending another request. Only the parent may create/publish mailboxes.
+// Append-only payload arena: one immutable, independently published slot per
+// request. The sandboxed worker can acquire and copy but cannot write to it.
+struct cm_reply_slot {
+    _Atomic uint32_t len;
+    uint32_t offset;
+};
 struct cm_reply {
-    _Atomic uint32_t id;
-    uint32_t len;
-    char data[CM_MAX_REPLY];
+    // Separate synchronous private module response. The sandbox worker can
+    // only read this sealed mapping. The next module request acknowledges
+    // that it has copied the previous response bytes.
+    _Atomic uint32_t module_id;
+    uint32_t module_len;
+    char module_data[CM_MODULE_CHUNK];
+    struct cm_reply_slot slots[CM_MAX_BRIDGE_CALLS];
+    uint32_t used; // parent only
+    char data[CM_MAX_REPLY_TOTAL];
 };
 
-// Parent: create owned RW and RO mappings (caller munmaps), 0 on success.
-// Only RO may survive the fork into the child. No mailbox FD survives setup.
-int cm_reply_open(struct cm_reply **rw, const struct cm_reply **ro);
-void cm_reply_publish(struct cm_reply *rw, uint32_t id, const char *wire, size_t len);
+#ifdef __linux__
+#include <sys/types.h>
+// Parent: create a writable view (caller munmaps) and a sealed CLOEXEC FD.
+int cm_reply_open(struct cm_reply **rw, int *fd);
+// Clean worker: map the sealed FD read-only and verify it cannot become writable.
+const struct cm_reply *cm_reply_map(int fd);
+int cm_linux_start(pid_t *pid, int *fd, const char *code, const char *snapshot,
+                   const char *roster, int reply_fd, bool bridged);
+// Clean worker: cooperative interrupt ahead of the unchanged hard CPU cap.
+bool cm_linux_cpu_expired(void);
+#endif
+int cm_reply_publish(struct cm_reply *rw, uint32_t id, const char *wire, size_t len);
 
 // Child only. Evaluate after installing descriptor, syscall and environment
 // isolation. Broker inputs are immutable; pure cells have no reply mapping.
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #define CM_ISOLATION_AVAILABLE 1
 #else
 #define CM_ISOLATION_AVAILABLE 0
 #endif
-#define CM_ISOLATION_ERROR "Code Mode needs the Linux seccomp sandbox and is unavailable on this platform"
-int cm_isolate(int outfd); // install no_new_privs, rlimits + seccomp. 0 OK
+#define CM_ISOLATION_ERROR "Code Mode is unavailable without a supported OS sandbox"
+int cm_isolate(int outfd); // install the OS sandbox and resource limits; 0 on success
 char *cm_eval(const char *code, const char *snapshot, unsigned timeout_ms,
               const char *roster_json, const struct cm_reply *reply,
               bool bridged); // owned JSON packet or NULL
@@ -57,8 +77,8 @@ const char *cm_validate(const char *name, json_t *args);
 json_t *cm_packet(const char *bytes, size_t length);
 // Validate a tagged broker request for the exact expected id; NULL on failure.
 json_t *cm_request(const char *wire, size_t len, uint32_t expected);
-// Atomic merge writes into state, null means DELETE. Return 0 on success,
-// nonzero leaves state unchanged.
+// Atomic merge writes: null means DELETE, [value] means SET (including JSON null).
+// Return 0 on success, nonzero leaves state unchanged.
 int cm_commit(json_t **state, json_t *writes);
 // Summary includes status, cell_id, output and error strings, utf8 limit on output.
 json_t *cm_receipt(const char *status, const char *id, const char *output, const char *error, unsigned max_output_tokens);
@@ -71,6 +91,9 @@ char *cm_tool_reply(const char *text, bool is_error, bool timed_out); // owned b
 // Cooperative deadline and interruption scope for one parent native call.
 void cm_local_begin(uint64_t monotonic_deadline_ms);
 void cm_local_end(void);
+void cm_local_bind_cancel(const _Atomic bool *cancel);
+void cm_bridge_shell_allow(bool allow);
+bool cm_bridge_shell_pending(void);
 uint64_t cm_local_deadline_ms(void); // 0 outside scope
 bool cm_local_stop(void); // false outside scope
 
@@ -83,7 +106,7 @@ uint64_t term_code_reset(void);
 // receipt is private to the native pump, never a provider tool response. Only
 // an admitted, currently claimed callback may be resolved or detached.
 uint64_t term_code_bridge_run(const uint8_t *name, size_t n, const uint8_t *args, size_t len,
-                           const uint8_t *roster, size_t roster_len, uint64_t epoch,
+                           const uint8_t *roster, size_t roster_len, const uint8_t *call_id, size_t call_len, uint64_t epoch,
                            uint64_t budget_ms, uint8_t *out, size_t cap);
 uint64_t term_code_bridge_resolve(const uint8_t *cell_id, size_t len, uint64_t epoch,
                                uint64_t request_id, const uint8_t *reply, size_t reply_len,

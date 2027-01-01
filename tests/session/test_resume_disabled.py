@@ -41,7 +41,7 @@ class ResumeDisabledTests(unittest.TestCase):
     maxDiff = None
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="blood-n02-resume-disabled-")
+        tmp = tempfile.TemporaryDirectory(prefix="blood-resume-disabled-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.home = self.root / "home"
@@ -220,7 +220,7 @@ class ResumeDisabledTests(unittest.TestCase):
         probe = self.run_cli("ask", "Synthetic probe question.")
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual(probe.stderr, b"")
-        self.assertEqual(probe.stdout, REPLY.encode("utf-8") + b"\n")
+        self.assertEqual(probe.stdout, REPLY.encode("utf-8") + b"\n\n")
         self.assertEqual(len(self.model.requests), before_model + 1)
         self.assertEqual(self.model.errors, [])
 
@@ -238,7 +238,7 @@ class ResumeDisabledTests(unittest.TestCase):
         proc = self.run_cli("ask", "--session-db", str(path), prompt)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, b"")
-        self.assertEqual(proc.stdout, REPLY.encode("utf-8") + b"\n")
+        self.assertEqual(proc.stdout, REPLY.encode("utf-8") + b"\n\n")
         self.assertEqual(len(self.model.requests), before + 1)
         self.assertTrue(path.is_file(), f"seed ask did not create {path}")
         return self.path_state(path)

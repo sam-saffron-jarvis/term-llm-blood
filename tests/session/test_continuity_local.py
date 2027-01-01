@@ -30,14 +30,14 @@ def directory_sync_fault(root):
     #include <sys/syscall.h>
     #include <unistd.h>
     int fsync(int fd) {
-        if (faccessat(fd, ".b5a-fail-directory-sync", F_OK, 0) == 0) {
+        if (faccessat(fd, ".fail-directory-sync", F_OK, 0) == 0) {
             errno = EIO;
             return -1;
         }
         return syscall(SYS_fsync, fd);
     }
     """
-    library = root / 'b5a_sync_fixture.so'
+    library = root / 'sync_fixture.so'
     subprocess.run(['cc', '-shared', '-fPIC', '-x', 'c', '-', '-o', str(library)],
                    input=source, text=True, cwd=root, check=True, timeout=10,
                    env={'PATH': '/usr/bin:/bin', 'HOME': str(root), 'TMPDIR': str(root)})
@@ -123,7 +123,7 @@ def drive(binary, root):
                 assert text not in json.dumps(resumed) and text.encode() not in checkpoint.read_bytes()
             assert not source.exists()
             previous = json.loads(checkpoint.read_bytes())['record']
-            armed = fx.cwd / '.b5a-fail-directory-sync'
+            armed = fx.cwd / '.fail-directory-sync'
             armed.touch()
             exchange(tty, '/compact', 'Could not confirm saving compaction')
             armed.unlink()

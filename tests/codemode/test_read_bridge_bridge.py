@@ -13,11 +13,12 @@ import json
 import time
 
 from chat_driver import Chat
+from cell_fixture import cell_receipt
 
 
 CALL_ID = "bridge_spawn_1"
 PROMPT = "Inspect the selected read-only tools from inside one JavaScript cell."
-FINAL = "Bridge acceptance complete"
+FINAL = "BridgeCompleted"
 
 READ_FILE = "range-source.txt"
 READ_HEADER = "OUT_OF_RANGE_HEADER_7A3E"
@@ -42,7 +43,7 @@ GREP_AFTER = "grep context after 9B44"
 GREP_BODY = "\n".join((GREP_BEFORE, f"{GREP_MATCH} first matched body", GREP_AFTER)) + "\n"
 
 CODE = """const names = Object.keys(tools);
-const all = await describeTools();
+const all = await describeTools(names);
 const picked = await describeTools(["read_file", "grep", "glob"]);
 const read = await tools.read_file({path: "range-source.txt", start_line: 2, end_line: 3});
 const globbed = await tools.glob({pattern: "*.txt"});
@@ -100,7 +101,8 @@ def check_schema_summary(payload):
     }
     for name, (required, properties) in requirements.items():
         entry = described[name]
-        assert entry["keys"] == ["description", "inputSchema", "name"], (name, entry)
+        assert entry["keys"] == ["description", "inputSchema", "name", "outputSchema",
+                                  "returns", "schema_hash"], (name, entry)
         assert entry["described"] is True, (name, entry)
         assert entry["schemaType"] == "object", (name, entry)
         assert entry["required"] == required, (name, entry)
@@ -126,8 +128,8 @@ def check_tool_results(payload):
     grep_text = payload["grep"]["text"]
     assert GREP_FILE in grep_text, grep_text
     assert GREP_MATCH in grep_text, grep_text
-    for omitted in (GREP_BEFORE, GREP_AFTER):
-        assert omitted not in grep_text, (omitted, grep_text)
+    # Go's grep.go defaults context_lines <= 0 to two context lines.
+    assert GREP_BEFORE in grep_text and GREP_AFTER in grep_text, grep_text
 
     # The full hidden file was returned to JavaScript but only its length was
     # emitted; a zero/error read would not prove the intermediate path ran.
@@ -140,7 +142,7 @@ def check():
         [FINAL],
     ]
     with Chat(
-        args=("--tools", "spawn_script,read_file,glob,grep"),
+        args=("--tools", "spawn_script,read_file,glob,grep", "--no-search", "--yolo"),
         turns=turns,
         start=.08,
         gap=.05,
@@ -172,10 +174,10 @@ def check():
         assert "Allow spawn_script?" not in s.text, s.text[-900:]
 
         assert result.get("tool_call_id") == CALL_ID, result
-        receipt = json.loads(result["content"])
+        receipt = cell_receipt(result["content"])
         assert isinstance(receipt, dict), receipt
         assert receipt.get("status") == "completed", receipt
-        assert receipt.get("error") == "", receipt
+        assert not receipt.get("error"), receipt
         assert isinstance(receipt.get("cell_id"), str) and receipt["cell_id"], receipt
         output = receipt.get("output")
         assert isinstance(output, str), receipt

@@ -1,0 +1,76 @@
+namespace tui.chat
+
+priv fn handover_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str {
+    let pending = s.handover
+    let target = app.chat.command_label(pending.target)
+    let target = if pending.provider.is_empty() { "$target" } else { "$target (${app.chat.command_label(pending.provider)})" }
+    let body = app.ask.ask_clean(pending.document).split("\n")
+    let chrome = if pending.editing { 7 } else { 5 }
+    let height = std.num.max(1, std.num.max(rows,chrome)-chrome)
+    s.limit = body.len() - std.num.min(body.len(),height)
+    s.top = std.num.min(s.top,s.limit)
+    let lines: Vec<str> = []
+    for i in s.top..std.num.min(body.len(),s.top+height) {
+        lines.push(ui.info.screen_fit(body[i].replace("\t","  "),cols))
+    }
+    for _ in lines.len()..height { lines.push("") }
+    let labels = ["Confirm handover", "Add instructions", "Keep chatting"]
+    for i in 0..3 {
+        let label = labels[i]
+        let row = if s.selected == i { "> $label" } else { "  $label" }
+        lines.push(ui.style(if s.selected == i { "highlighted" } else { "muted" },row,s.color))
+    }
+    if pending.editing {
+        lines.push("Instructions for @${app.chat.command_label(pending.target)}:")
+        lines.push("> ${app.chat.command_label(pending.instructions.text)}█")
+    }
+    let footer = if !s.notice.is_empty() { app.chat.command_label(s.notice) }
+        else if pending.editing { "Enter to confirm · Esc to go back" }
+        else { "↑/↓ Select · PgUp/PgDn Scroll briefing · Esc Keep chatting" }
+    tui.inspector.panel_frame("Handover to @$target",footer,lines.view_of(),0,cols,rows,s.color)
+}
+
+priv fn handover_cancel(mut s: app.chat.State) {
+    panel_open(mut s,"")
+    s.handover = app.chat.Handover {}
+    s.notice = "Handover cancelled."
+}
+
+priv fn handover_key(mut s: app.chat.State, ctx: CommandContext, key: str) -> Result<CommandResult,str>
+needs { config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, session.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    if key == "<ctrl-c>" { handover_cancel(mut s); return .Ok(.Handled) }
+    if s.handover.editing {
+        if key == "<esc>" { s.handover.editing = false; return .Ok(.Handled) }
+        if key != "<enter>" {
+            let _ = chat_edit(mut s.handover.instructions,key)
+            return .Ok(.Handled)
+        }
+    } else {
+        match key {
+            "<esc>" => { handover_cancel(mut s); return .Ok(.Handled) },
+            "<up>" => { s.selected = std.num.max(1,s.selected)-1; return .Ok(.Handled) },
+            "<down>" => { s.selected = std.num.min(2,s.selected+1); return .Ok(.Handled) },
+            "<page-up>" | "<wheel-up>" => { let n = std.num.max(7,s.rows)-6; s.top = std.num.max(n,s.top)-n; return .Ok(.Handled) },
+            "<page-down>" | "<wheel-down>" => { s.top = std.num.min(s.limit,s.top+std.num.max(7,s.rows)-6); return .Ok(.Handled) },
+            "<enter>" => {
+                if s.selected == 2 { handover_cancel(mut s); return .Ok(.Handled) }
+                if s.selected == 1 { s.handover.editing = true; return .Ok(.Handled) }
+            },
+            _ => return .Ok(.Handled),
+        }
+    }
+    // Enter cannot consent to a recipient or action hidden by clipping.
+    let scope = "Handover to @${app.chat.command_label(s.handover.target)} (${app.chat.command_label(s.handover.provider)})"
+    let size = ui.ui_size()
+    let cols = size.cols.to_u64()
+    let rows = size.rows.to_u64()
+    if rows < 9 || cols != s.cols || rows != s.rows || ui.info.screen_fit(scope,cols) != scope {
+        s.notice = "Enlarge the terminal to review the recipient and confirm."
+        return .Ok(.Handled)
+    }
+    s.notice = ""
+    match handover_commit(mut s,ctx) {
+        .Ok(prompt) => .Ok(.Send(move prompt)),
+        .Err(error) => { s.handover.editing = false; s.notice = "Handover failed: $error"; .Ok(.Handled) },
+    }
+}

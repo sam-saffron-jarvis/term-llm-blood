@@ -12,7 +12,6 @@ def norm(s):return '\n'.join(l.rstrip(' ') for l in ansi.sub('',s).split('\n')).
 def driver(src,root,blood):
     out=root/'render';tmp=root/'src';shutil.copytree(src,tmp,dirs_exist_ok=True)
     main=tmp/'cmd/root.blood';t=(cli/'tests/render/driver.blood.txt').read_text()
-    if not (tmp/'internal/render/markdown/parse.blood').exists(): t=t.replace(', MdParser','')
     main.write_text(main.read_text().split('pub fn main()')[0]+t)
     subprocess.run([blood,'--db',str(root/'db'),'--frozen','build','--opt','0','-o',str(out)],cwd=tmp,check=True,env=dict(os.environ,BLOOD_DAEMON='0'))
     return out

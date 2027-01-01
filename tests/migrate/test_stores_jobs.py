@@ -8,13 +8,13 @@ from scheduler_fixture import Scheduler, job
 
 
 with Scheduler(sys.argv[1]) as s:
-    payload = job(name="a22-persistence", args=["A22_PERSISTED"])
+    payload = job(name="persistence", args=["PERSISTED"])
     job_id = s.create(payload)["id"]
     run_id = s.trigger(job_id)["id"]
     run_path = f"/v2/runs/{run_id}"
     run = s.wait(run_id)
     assert (run["job_id"], run["status"], run["exit_code"], run["stdout"]) == (
-        job_id, "succeeded", 0, "A22_PERSISTED"
+        job_id, "succeeded", 0, "PERSISTED"
     ), run
     events = s.get(f"{run_path}/events")["data"]
     assert [e["event_type"] for e in events] == ["queued", "running", "succeeded"], events
@@ -40,7 +40,7 @@ with Scheduler(sys.argv[1]) as s:
             "scheduled_for, started_at, finished_at, created_at, updated_at "
             "FROM job_runs_v2 WHERE id=?", (run_id,)
         ).fetchone()
-        assert saved_run and saved_run[:6] == (job_id, 1, "manual", "succeeded", 0, "A22_PERSISTED"), saved_run
+        assert saved_run and saved_run[:6] == (job_id, 1, "manual", "succeeded", 0, "PERSISTED"), saved_run
         assert all(saved_run[6:]), saved_run
         saved_events = db.execute(
             "SELECT id, run_id, event_type, message, created_at FROM job_run_events_v2 "

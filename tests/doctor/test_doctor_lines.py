@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: quoted YAML keys retain source line numbers without exposing values."""
+"""Quoted YAML keys retain source line numbers without exposing values."""
 
 import json
 from pathlib import Path
@@ -11,22 +11,22 @@ import tempfile
 # Include both quote styles and an escaped key spelling. The quoted values are
 # legal YAML scalars; the colon and hash must not start a mapping or comment.
 FIXTURE = "\r\n".join((
-    "# café — 無関係: a52_comment_marker",                       # 1
+    "# café — 無関係: fx_comment_marker",                       # 1
     '"default_provider": "ollama"',                          # 2
     "'exec':",                                               # 3
-    "  'instructions': 'a52_instruction_marker: # note'",    # 4
-    "  # 🐈: a52_nested_comment_marker",                     # 5
-    r'  "sugge\u0073tons": "a52_nested_value_marker: # n"',    # 6
+    "  'instructions': 'fx_instruction_marker: # note'",    # 4
+    "  # 🐈: fx_nested_comment_marker",                     # 5
+    r'  "sugge\u0073tons": "fx_nested_value_marker: # n"',    # 6
     "",                                                      # 7
-    "# naïve: a52_root_comment_marker",                      # 8
-    "'default_provder': 'a52_root_value_marker: # r'",        # 9
+    "# naïve: fx_root_comment_marker",                      # 8
+    "'default_provder': 'fx_root_value_marker: # r'",        # 9
     "",
 )).encode("utf-8")
 EXPECTED = (("exec.suggestons", 6), ("default_provder", 9))
 
 
 def check_lines(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-lines-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="lines-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",
@@ -50,7 +50,7 @@ def check_lines(exe):
                 encoding="utf-8", timeout=5,
             )
             assert result.returncode == 0, (flags, result.returncode, result.stderr)
-            assert "a52_" not in result.stdout, "doctor exposed a fixture value or comment"
+            assert "fx_" not in result.stdout, "doctor exposed a fixture value or comment"
             assert "ollama" not in result.stdout, "doctor exposed default_provider's value"
             assert config.read_bytes() == FIXTURE, "doctor modified the CRLF config"
             return result.stdout

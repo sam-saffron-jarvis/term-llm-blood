@@ -5,7 +5,7 @@ namespace codemode
 pub fn chat_signal(watcher: std.sys.SignalWatcher) -> Result<(),str>
 needs { std.sys.Signals } {
     let pending = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("exit") }
-    if pending.is_some() { return .Err("exit") }
+    if pending.is_some() { return .Err("cancelled") }
     .Ok(())
 }
 
@@ -18,16 +18,30 @@ needs { Native, std.sys.Signals } {
 }
 
 priv fn chat_turn_budget(s: app.chat.State) -> Result<u64,str> needs { std.sys.Clock } {
-    let timeout = if s.timeout == 0 { app.chat.TRANSFER_DEFAULT_NS } else { s.timeout }
+    let cap: u64 = 180000
+    // As in Go, a turn without --timeout has no deadline: a long answer must
+    // not leave its own tool calls out of time.
+    if s.timeout == 0 { return .Ok(cap) }
     let elapsed = std.sys.Clock.now() - s.start
-    if elapsed >= timeout || timeout - elapsed < 1000000 { return .Err("chat timeout: deadline exceeded") }
-    .Ok(std.num.min(if s.code_bridge_epoch != 0 { 180000 } else { 2250 }, (timeout - elapsed) / 1000000))
+    if elapsed >= s.timeout || s.timeout - elapsed < 1000000 { return .Err("chat timeout: deadline exceeded") }
+    .Ok(std.num.min(cap, (s.timeout - elapsed) / 1000000))
+}
+
+test "a chat turn without a timeout never runs out of tool time" {
+    let s = app.chat.State { model: "fixture", system: "", user: "", thinking: false, color: false,
+        spin: false, timeout: 0, history: [], start: 0 }
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(600))
+        assert chat_turn_budget(s) == .Ok(180000)
+        s.timeout = 1000000
+        assert chat_turn_budget(s) == .Err("chat timeout: deadline exceeded")
+    }
 }
 
 // Resolve named worker policy before any approval or child request. The
 // native host separately limits the scoped child's route, tools and lifecycle.
 priv fn foreground_agent_interactive(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, call: Call) -> Result<str,str>
-needs { image.Native, render.markdown.Parser, mcp.Native, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, agents.profile.Native, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     let agent = match tools.local_native("agent_name", tools.local_request(call.name, call.arguments)) {
         .Ok(value) => value,
         .Err(error) => return .Ok("Tool error: $error"),
@@ -108,8 +122,13 @@ needs { swarm.Native, render.markdown.Parser, mcp.Native, agents.profile.Native,
 }
 
 // Tool exposure is opt-in. Reuse chat transport for every continuation.
-pub fn turn(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, base: str, initial: str, activation: str = "") -> Result<app.ask.Stream,str>
-needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile.Native, session.Native, swarm.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+pub fn turn(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, base: str, initial: str, activation: str = "", swarm_instruction: str = "", lifecycle: Option<app.serve.childlifecycle.LifecycleNotice> = .None) -> Result<app.ask.Stream,str>
+needs { classify.transport.Native, image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile.Native, session.Native, swarm.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    let recovery = s.child_context.recovery
+    // Pro is a turn option; effort and speed may change at a later request boundary.
+    let pro = s.reasoning_pro
+    s.child_context.recovery = lifecycle.is_some()
+    defer { s.child_context.recovery = recovery }
     s.background_replay = ""
     s.continuity_state.pending.clear()
     s.continuity_state.paired_actions.clear()
@@ -119,14 +138,52 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
         // observations have a separate durable lifecycle.
         if !finished { s.continuity_state.pending.clear(); s.continuity_state.paired_actions.clear() }
     }
-    let search_defs = skills.search_defs(s.skill_run)
-    let search_enabled = !search_defs.is_empty()
-    // With no advertised tools, keep tui.chat.submit's existing failed-turn path.
-    if !search_enabled && !s.code_enabled && s.mcp.is_empty() && s.local_names.is_empty() && s.installed_profile_defs.is_empty() {
-        let wire = app.chat.skill_wire(initial, activation)?
-        return app.chat.transfer(watcher,mut s,base,wire)
+    // An installed profile's explicit capability mode has its own activation
+    // approval and reference scope. Never replace that activation with the
+    // ordinary instruction-only runtime or bypass it using inline overlays.
+    // session_agent identifies the named installed profile even when an
+    // explicit --tools list makes the opt-in profile host unavailable.
+    let protected_skills = !s.session_agent.is_empty() || s.installed_agent_profile.is_some() || s.installed_profile_enabled
+    let skill_defs = if !protected_skills { skills.tool_defs(s.skill_run) }
+        else if s.profile_cli_skills && s.skill_run.discover { skills.search_defs(s.skill_run) }
+        else { "" }
+    let search_enabled = !skill_defs.is_empty()
+    let activate_enabled = search_enabled && !protected_skills
+    let fold_skills = !base.starts_with("chatgpt:")
+    let search_name = tools.sessionrecall.SEARCH
+    let read_name = tools.sessionrecall.READ
+    // Installed-profile recall is registered in the local host under the
+    // profile's scoped, approval-gated tools, not in the installed skill list.
+    let installed = if s.installed_profile_enabled { s.installed_profile_private.clone() } else { "" }
+    let recall_search = tools.local_contains(s.tool_order,search_name) && !tools.local_contains(installed,search_name)
+    let recall_read = tools.local_contains(s.tool_order,read_name) && !tools.local_contains(installed,read_name)
+    // A borrowed historical branch cannot read past its own replay boundary.
+    let recall_run = if s.continuity_state.cursor < 0 {
+        tools.sessionrecall.bind(s.session_db,s.session_id,recall_search,recall_read)
+    } else { session.recall.Run {} }
+    // No-tool chat still runs through text steering boundaries. Keep the
+    // existing rejection path for unsolicited tool calls with tools disabled.
+    let tools_disabled = !recall_search && !recall_read && !search_enabled && !s.code_enabled &&
+        s.mcp.is_empty() && s.local_names.is_empty() && s.installed_profile_defs.is_empty() && s.swarm_cap < 2
+    let epoch = if s.code_enabled { bind_chat_code(mut s)? } else { 0 }
+    let roster = if epoch == 0 || protected_skills { "[]" } else {
+        match bridge_catalog(s) { .Ok(value) => move value, .Err(_) => "[]" }
     }
-    let body = if s.code_enabled { code_tools(initial, bridge_active(s), s.code_bridge_team_cap >= 2)? } else { initial.clone() }
+    skill_module_policy(epoch, roster, s.skill_run, s.guard.yolo)?
+    let preload_notes = if protected_skills { "" } else { chat_skill_module_preload(epoch, s.skill_run) }
+    let scoped: Option<agents.profile.SkillDoc> = if activation.is_empty() { .None } else { chat_skill_module(s) }
+    let activation = "$activation$preload_notes"
+    let module_scope = !protected_skills && epoch != 0 && scoped.is_some()
+    if module_scope { module_host(2, epoch)? }
+    defer { if module_scope { let _ = module_host(3, epoch) } }
+    if scoped is .Some(doc) {
+        let admitted = admit_skill_module(if protected_skills { 0 } else { epoch }, doc)?
+        activation.push(skills.code_activation_note(doc, admitted))
+    }
+
+    let swarm_available = chat_swarm_limit(s) > 0
+    let body = if s.code_enabled { code_tools(initial, true, s.code_bridge_team_cap >= 2 || swarm_available)? } else { initial.clone() }
+    let body = with_roster_notice(body, swarm_instruction, fold_skills)?
     if !s.local_names.is_empty() {
         // /model can change the winning model between turns, not the provider
         // or its opened transport. Pass the same selector as this turn uses.
@@ -138,10 +195,10 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
         let route = std.json.encode("$provider:$model")
         let _ = tools.local_native("turn","{\"provider\":$route}")?
         // Keep the trusted reader catalog intact across saved-session switches.
-        let defs = tools.agentrun.builder.spawn_schema(s.local_defs, s.worker_build)?
-        let merged = if s.background_enabled {
-            mcp.mcp_body(body, tools.agentrun.background_tools_schema(defs)?)?
-        } else { mcp.mcp_body(body, defs)? }
+        let defs = tui.chat.filter_search_specs(s.local_defs, !s.web_muted)?
+        let defs = tools.agentrun.builder.spawn_schema(defs, s.worker_build)?
+        let defs = if s.background_enabled { tools.agentrun.background_tools_schema(defs)? } else { move defs }
+        let merged = mcp.mcp_body(body, swarm_spawn_hint(defs, swarm_available)?)?
         body = move merged
     }
     if s.swarm_cap >= 2 {
@@ -155,50 +212,141 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
         let merged = mcp.mcp_body(body, s.installed_profile_defs)?
         body = move merged
     }
-    if search_enabled { let merged = mcp.mcp_body(body,search_defs)?; body = move merged }
+    if search_enabled { let merged = mcp.mcp_body(body,skill_defs)?; body = move merged }
     let input: u64 = 0
     let output: u64 = 0
-    let round: u64 = 0
-    loop {
+    let context_tokens: u64 = 0
+    let cached: u64 = 0
+    let cache_write: u64 = 0
+    let tool_output_chars = llm.engine.tool_output_limit(cfg.profiles.settings_json)
+    let run = llm.engine.RunLoop.new(s.code_rounds.to_i64())
+    let invalid_turns: u64 = 0
+    let wake_claimed = false
+    while (run.begin()) is .Some(round) {
         if s.continuity_state.enabled && !session.continuity.current(s) { return .Err(session.continuity.journal_record_fault(mut s)) }
-        let base_wire = if !s.local_names.is_empty() && round > 0 { tools.local_native("wire",body)? } else { body.clone() }
+        let base_wire = if (s.code_enabled || !s.local_names.is_empty()) && round > 0 { tools.local_native("wire",body)? } else { body.clone() }
         let wire = app.chat.skill_wire(base_wire, activation)?
-        let stream = app.chat.transfer(watcher,mut s,base,wire,round > 0)?
+        let wire = if protected_skills { wire.clone() } else { skills.with_request_context(wire, s.skill_run, fold_skills)? }
+        let defs = tools.sessionrecall.offer(mut recall_run)
+        let wire = if defs.is_empty() { wire.clone() } else { mcp.mcp_body(wire,defs)? }
+        let wire = if session.recall.offered(recall_run,search_name) && session.recall.offered(recall_run,read_name) {
+            tools.sessionrecall.with_cue(wire)?
+        } else { wire.clone() }
+        let wire = tools.order_request(wire, s.tool_order)?
+        let wire = project_live_notice(wire, epoch, mut s.code_notices, fold_skills)?
+        if round == 0 && s.developer_context.plan_prompt == 0 && s.builtin_key == "developer" &&
+            llm.engine.request_offers(wire, "update_plan") {
+            s.developer_context.plan_prompt = llm.engine.request_prompts(wire)
+        }
+        let wire = llm.engine.developer_context(wire, s.developer_context, llm.engine.fold_developer(base, cfg.provider_json))?
+        let wire = llm.engine.final_turn_body(wire, round, run.max_turns(), !base.starts_with("chatgpt:"))?
+        let round_model = if round > 0 { s.pending_effort.clone() } else { "" }
+        let wire = app.chat.model_control_body(wire, round_model, s.speed_override, pro)?
+        s.busy_can_rush = run.can_advance() && !s.background_enabled && !s.continuity_state.enabled && lifecycle.is_none()
+        let streamed = app.chat.transfer(watcher,mut s,base,wire,round > 0)
+        s.busy_can_rush = false
+        let stream = match streamed {
+            .Ok(value) => move value,
+            .Err(message) => {
+                if message != "steer now" { return .Err(message.clone()) }
+                let partial = s.partial.clone()
+                match steer_turn(mut s, cfg, body, .Some(partial), true) {
+                    .Ok(.Some(next)) => {
+                        body = move next
+                        let _ = run.complete(true)
+                        continue
+                    },
+                    _ => { s.busy_stop = true; return .Err("interrupted") },
+                }
+            },
+        }
+        if stream.input_tokens > 0 || stream.output_tokens > 0 {
+            context_tokens = stream.input_tokens + std.num.min(stream.output_tokens, std.u64.MAX - stream.input_tokens)
+        }
         input += std.num.min(stream.input_tokens, 18446744073709551615 - input)
         output += std.num.min(stream.output_tokens, 18446744073709551615 - output)
-        if stream.turn.tool_calls.is_empty() {
+        cached += std.num.min(stream.cached_input_tokens, std.u64.MAX - cached)
+        cache_write += std.num.min(stream.cache_write_tokens, std.u64.MAX - cache_write)
+        if stream.turn.tool_calls.is_empty() || tools_disabled {
+            if stream.turn.tool_calls.is_empty() && run.can_advance() {
+                let reply = if !stream.turn.content.is_empty() { stream.turn.content.clone() } else { stream.turn.refusal.clone() }
+                if (steer_turn(mut s, cfg, body, .Some(reply))?) is .Some(next) {
+                    body = move next
+                    let _ = run.complete(true)
+                    continue
+                }
+            }
+            if !wake_claimed && lifecycle is .Some(notice) && stream.turn.tool_calls.is_empty() &&
+                (!stream.turn.content.trim().is_empty() || !stream.turn.refusal.trim().is_empty()) {
+                let _ = app.serve.childlifecycle.lifecycle_claim_notice(mut s.child_runtime,s.child_context,notice)?
+            }
+            let _ = run.complete(false)
             finished = true
             stream.input_tokens = input
             stream.output_tokens = output
+            stream.cached_input_tokens = cached
+            stream.cache_write_tokens = cache_write
+            stream.context_tokens = context_tokens
             return .Ok(stream)
         }
-        if round >= s.code_rounds { return .Err("Tool round limit reached") }
-        round += 1
-        let calls = code_calls(stream)?
-        let results: Vec<str> = []
-        let actions: Vec<u64> = []
-        let capture = s.continuity_state.enabled && !s.continuity_state.blocked
-        // Validate the entire batch before running any of its calls.
-        for c in calls {
-            if c.name == "search_skills" {
-                if !search_enabled { return .Err("Tool is not enabled") }
-                continue
+        let prepared = chat_calls(stream)?
+        let calls: Vec<Call> = Vec.with_capacity(prepared.len())
+        let rejected: Vec<str> = Vec.with_capacity(prepared.len())
+        let rejected_flags: Vec<bool> = Vec.with_capacity(prepared.len())
+        let bad_calls: u64 = 0
+        let bad_name = ""
+        let bad_parse = ""
+        let reason = if stream.turn.refusal.is_empty() { stream.turn.finish_reason.clone() } else { "refusal" }
+        // Resolve the current registry and all syntax errors before effects.
+        // A rejected call still has a terminal result in its original slot.
+        for c in prepared {
+            calls.push(Call { id: c.id.clone(), name: c.name.clone(), arguments: c.arguments.clone() })
+            let error = if c.invalid is .Some(info) {
+                bad_calls += 1
+                bad_name = c.name.clone()
+                bad_parse = info.parse_error.clone()
+                llm.engine.format_invalid_tool_arguments_error(c.name, info, reason)
+            } else if tools.sessionrecall.named(c.name) && !tools.local_contains(installed,c.name) {
+                if !session.recall.offered(recall_run,c.name) { "Error: tool ${std.json.encode(c.name)} is unavailable" }
+                else { "" }
+            } else {
+                let enabled = if s.web_muted && tui.chat.web_tool(c.name) { false }
+                    else if c.name == "search_skills" { search_enabled }
+                    else if c.name == "activate_skill" && activate_enabled { true }
+                    else if c.name == "swarm_run" { s.swarm_cap >= 2 }
+                    else { (s.installed_profile_enabled && tools.local_contains(s.installed_profile_names, c.name)) ||
+                        (s.code_enabled && tools.local_script(c.name)) || tools.local_contains(s.local_names, c.name) ||
+                        (!s.mcp.is_empty() && mcp.known(c.name)) }
+                if !enabled { llm.engine.unknown_tool_error(c.name) }
+                else if !llm.engine.tool_delta_trim_space(c.arguments).starts_with("{") {
+                    // Do not pass non-object inputs to native execution or approval.
+                    "Error: tool arguments must be a JSON object"
+                } else { "" }
             }
-            if c.name == "swarm_run" {
-                if s.swarm_cap < 2 { return .Err("Tool is not enabled") }
-                continue
-            }
-            if s.installed_profile_enabled && tools.local_contains(s.installed_profile_names, c.name) { continue }
-            if s.code_enabled && tools.local_script(c.name) { continue }
-            if tools.local_contains(s.local_names,c.name) { continue }
-            if s.mcp.is_empty() || !mcp.known(c.name) { return .Err("Tool is not enabled") }
+            rejected_flags.push(!error.is_empty())
+            rejected.push(move error)
         }
+        if !wake_claimed && lifecycle is .Some(notice) && rejected_flags.contains(false) {
+            // Never retry a wake after a call can have affected the outside
+            // world. Transport and invalid-call failures before this point
+            // have not consumed the offered generations.
+            let _ = app.serve.childlifecycle.lifecycle_claim_notice(mut s.child_runtime,s.child_context,notice)?
+            wake_claimed = true
+        }
+        let results: Vec<str> = []
+        let clip_results: Vec<u64> = []
+        let actions: Vec<u64> = []
+        let keep_receipts = !s.installed_profile_enabled && s.swarm_cap < 2
+        // Separate operational-continuity consent can retain proven native
+        // pairs. The dispatch loop still excludes private/profile tools.
+        let capture = s.continuity_state.enabled && !s.continuity_state.blocked
         // Wait for the full, validated batch. Argument deltas are not calls.
         // Render any preamble once, before the first row of its round.
         s.partial = ""
         s.notice = ""
         let first = true
-        for c in calls {
+        for i in 0..calls.len() {
+            let c = calls[i]
             // A response or a cooperative wait may end mid-paste. Never let
             // the suffix reach an approval reader as individual keystrokes.
             while s.paste.active || s.paste.opener != 0 {
@@ -210,13 +358,41 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
             let team = c.name == "swarm_run"
             let sensitive = (s.installed_profile_enabled && tools.local_contains(s.installed_profile_private, c.name)) ||
                 (s.code_bridge_epoch != 0 && tools.local_script(c.name))
-            tui.chat.tool_rows_start(mut s, c.name, if team || sensitive { "" } else { c.arguments.clone() }, intro)
+            tui.chat.tool_rows_start(mut s, c.name, if team || sensitive { "" } else { c.arguments.clone() }, intro, c.id)
             let _ = tui.chat.draw(mut s)?
-            if c.name == "search_skills" {
+            if rejected_flags[i] {
                 capture = false
-                let receipt = match skills.search(s.skill_run,c.arguments) {
+                let error = rejected[i]
+                // The chat row parser uses this UI-only prefix, not provider text.
+                tui.chat.tool_rows_end(mut s, "Tool error: $error")
+                results.push(error.clone())
+                continue
+            }
+            if tools.sessionrecall.named(c.name) && !tools.local_contains(installed,c.name) {
+                capture = false
+                let _ = chat_signal(watcher)?
+                let _ = chat_turn_budget(s)?
+                let limit = if tool_output_chars > 0 { tool_output_chars.to_u64() } else { 0 }
+                let result = session.recall.dispatch(mut recall_run,c.name,c.arguments,limit)
+                let _ = chat_signal(watcher)?
+                let _ = chat_turn_budget(s)?
+                match result {
+                    .Ok(receipt) => {
+                        tui.chat.tool_rows_end(mut s, receipt)
+                        results.push(receipt.clone())
+                    },
+                    .Err(err) => {
+                        tui.chat.tool_rows_end(mut s, "Tool error: $err")
+                        results.push("Error: $err")
+                    },
+                }
+                continue
+            }
+            if c.name == "search_skills" || (activate_enabled && c.name == "activate_skill") {
+                capture = false
+                let receipt = match skill_module_dispatch(s.skill_run, c.name, c.arguments, epoch) {
                     .Ok(v) => v,
-                    .Err(e) => "Tool error: $e",
+                    .Err(e) => e,
                 }
                 tui.chat.tool_rows_end(mut s, receipt)
                 results.push(move receipt)
@@ -247,6 +423,14 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
                         "Tool error: $error"
                     },
                 }
+            } else if s.native_children && builtin && app.serve.childlifecycle.lifecycle_tool(c.name) {
+                match chat_lifecycle_call(watcher, mut s, cfg, c.name, c.arguments, c.id) {
+                    .Ok(value) => value,
+                    .Err(error) => {
+                        if error == "interrupted" || error == "exit" { return .Err(error.clone()) }
+                        if error.starts_with("{") { error.clone() } else { "Tool error: $error" }
+                    },
+                }
             } else if advanced {
                 match tools.agentrun.background_dispatch(watcher, mut s, cfg, c) {
                     .Ok(value) => value,
@@ -261,9 +445,13 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
             else if single { foreground_agent_interactive(watcher,mut s,cfg,c)? }
             else if builtin { tools.local_interactive(watcher,mut s,c)? } else if script {
                 let budget_ms = chat_turn_budget(s)?
-                if s.code_bridge_epoch != 0 { bridge_run_call(watcher, mut s, cfg, c, budget_ms)? }
-                else { chat_call(watcher,c.name,c.arguments,s.code_read,budget_ms)? }
+                bridge_run_call(watcher, mut s, cfg, c, budget_ms)?
             } else { mcp.interactive(watcher,mut s,c)? }
+            if file_native && !s.tool_rows.is_empty() {
+                if tools.local_native("take_file_diff", "{}") is .Ok(diff) {
+                    s.tool_rows[s.tool_rows.len()-1].file_diff = move diff
+                }
+            }
             if action >= 0 {
                 if capture { actions.push(action.to_u64()) }
                 let script_native = script && !skill && !advanced && !builtin
@@ -308,7 +496,13 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
                 }
                 else { s.code_trace.push(code_trace(c.name,c.arguments,receipt)) }
             }
-            results.push(move receipt)
+            if tool_output_chars > 0 && builtin && !skill && !advanced && !team && !single && !build && !receipt.starts_with("Tool error: ") {
+                clip_results.push(results.len())
+            }
+            if script && !builtin && !skill {
+                rejected_flags[i] = receipt_is_error(receipt, c.name)
+                results.push(render_receipt(receipt, c.id))
+            } else { results.push(move receipt) }
         }
         if capture {
             let prior = s.continuity_state.pending.len()
@@ -319,15 +513,38 @@ needs { image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile
                 for index in actions { s.continuity_state.paired_actions.push(index) }
             }
         }
+        // The continuity journal above verifies complete dispatch receipts;
+        // clipping affects only the model-facing copy and its live replay.
+        for index in clip_results {
+            let clipped = tools.truncate_tool_result_text(results[index], tool_output_chars.to_u64())
+            results[index] = move clipped
+        }
         // Restore the transcript after a modal, even while the next request connects.
         s.activity = std.sys.Clock.now()
         let _ = tui.chat.draw(mut s)?
         // Only a DeepSeek tool continuation on the original native route
         // needs this field. Do not carry it into later turns or other models.
-        let continuation = if stream.oc_native { stream.turn.reasoning.clone() } else { "" }
-        let next = code_replay(body,calls.view_of(),results.view_of(),stream.turn.content,continuation,!stream.bedrock_invocation_suffix.is_empty())?
+        let continuation = if stream.opencode_native { stream.turn.reasoning.clone() } else { "" }
+        let messages = !stream.bedrock_invocation_suffix.is_empty()
+        let next = code_replay(body,calls.view_of(),results.view_of(),stream.turn.content,continuation,messages,rejected_flags.view_of())?
+        // These consented hosts send their tool results only within the
+        // current turn. In particular /profile off must not replay grants
+        // as prior assistant calls or disclose the earlier tool results.
+        if keep_receipts {
+            app.chat.remember_tool_round(mut s, calls.view_of(), results.view_of(), stream.turn.content, messages)
+        }
         body = move next
+        invalid_turns = llm.engine.invalid_tool_argument_turns(invalid_turns, calls.len(), bad_calls)
+        if invalid_turns >= llm.engine.MAX_INVALID_ARGUMENT_TURNS {
+            return .Err(llm.engine.invalid_tool_argument_loop_error(invalid_turns, bad_name, bad_parse))
+        }
+        if run.complete(true) is .TurnLimit {
+            s.partial = llm.engine.max_turns_exceeded_warning(run.max_turns())
+            break
+        }
+        if (steer_turn(mut s, cfg, body)?) is .Some(next) { body = move next }
     }
+    .Err(llm.engine.max_turns_exceeded_error(run.max_turns()))
 }
 
 pub fn command(watcher: std.sys.SignalWatcher, mut s: app.chat.State,line: str) -> Result<(),str>
@@ -341,7 +558,7 @@ needs { Native, swarm.Native, mcp.Native, session.Native, std.sys.Env, std.sys.S
     if code == "on" || code == "off" {
         if code == "off" { bridge_revoke(mut s) }
         s.code_enabled = code == "on"
-        if !s.code_enabled { reset() }
+        if !s.code_enabled { reset_chat_code(mut s) }
         s.notice = if s.code_enabled { "Code Mode on · isolated JavaScript" } else { "Code Mode off · cells and state cleared" }
         return .Ok(())
     }

@@ -2,6 +2,7 @@
 #include "internal/tools/local_tools.h"
 #include "internal/tools/agentrun/steer.h"
 #include "internal/swarm/native.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,6 +16,7 @@ extern int gpt_final_text(Gpt *s,json_t *response);
 static Gpt stream;
 static size_t consumed;
 static const char *failure;
+static char reason[320];
 
 void gpt_reset(void) {
     protocol=NULL;replay_stream=replay_refusal=tool_finish=binary_stream=false;
@@ -22,6 +24,15 @@ void gpt_reset(void) {
     free(stream.pending); free(stream.event_data);
     memset(&stream,0,sizeof stream); consumed=0;failure=NULL;
 }
+// A transport that knows more than a status code names the failure itself.
+void gpt_fail(const char *message){
+    if(failure)return;
+    snprintf(reason,sizeof reason,"%s",message);
+    failure=reason;
+}
+// The caller dropped every byte passed to gpt_drain so far. Partial lines and
+// events are already held by the feeder, so a long stream is not kept whole.
+void gpt_rewind(void){consumed=0;}
 void gpt_start_provider(const char *wire){
     gpt_reset();
     replay_stream = !strcmp(wire, "grok-responses") || !strcmp(wire, "scoped-responses");
@@ -40,7 +51,7 @@ char *gpt_prepare(const uint8_t *body,size_t len) {
     gpt_reset();
     // The refusal gate also protects tool-less and board-only worker runs:
     // a terminal refusal must supersede tentative text, even without a cwd.
-    stream.scoped_worker = lt_child_mode() == 4 || sw_proc_workspace_root() != NULL || background_steer_attached();
+    stream.scoped_worker = tool_child_mode() == 4 || sw_proc_workspace_root() != NULL || background_steer_attached();
     stream.queue=json_array();stream.calls=json_object();
     if(!stream.queue || !stream.calls || len>GPT_LIMIT)return NULL;
     json_t *input=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
@@ -88,13 +99,13 @@ int gpt_event(Gpt *s,json_t *event) {
                     if (json_is_object(tool) && !json_is_true(json_object_get(tool, "closed"))) return -1;
                 }
             }
-            int result = pv_anthropic_event(s, event);
+            int result = provider_anthropic_event(s, event);
             const char *reason = json_string_value(json_object_get(s->calls, "stop_reason"));
             return reason && !strcmp(reason, "refusal") ? -1 : result;
         }
-        if(!strcmp(protocol,"chat"))return pv_chat_event(s,event);
-        if(!strcmp(protocol,"anthropic"))return pv_anthropic_event(s,event);
-        if(!strcmp(protocol,"gemini"))return pv_gemini_event(s,event);
+        if(!strcmp(protocol,"chat"))return provider_chat_event(s,event);
+        if(!strcmp(protocol,"anthropic"))return provider_anthropic_event(s,event);
+        if(!strcmp(protocol,"gemini"))return provider_gemini_event(s,event);
     }
     const char *type=json_string_value(json_object_get(event,"type"));
     if(!type || s->failed)return -1;
@@ -145,8 +156,11 @@ int gpt_event(Gpt *s,json_t *event) {
 size_t gpt_drain(const char *data,size_t len,unsigned status,uint8_t *out,size_t cap) {
     if(!cap)return 0;
     if(status!=200 && status!=3 && status!=4) {
-        if(!failure)failure=gpt_http_error(status);
-    } else if(!failure && (len<consumed || len>GPT_LIMIT ||
+        // 0 to 2 are transport outcomes of the event loop, not HTTP statuses.
+        if(!failure)failure=status==0?"ChatGPT connection failed or was cut off. Check the proxy URL, network and TLS.":
+            status==1?"ChatGPT request timed out.":
+            status==2?"ChatGPT response is too large":gpt_http_error(status);
+    } else if(!failure && (len<consumed ||
               (binary_stream ? bedrock_event_feed : gpt_feed)(&stream,data?data+consumed:"",len-consumed,status==200))) {
         failure=stream.error?stream.error:"ChatGPT: invalid or incomplete response";
     }

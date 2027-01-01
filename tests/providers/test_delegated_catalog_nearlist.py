@@ -82,7 +82,7 @@ def check(binary):
 
         do_GET = do_POST = do_HEAD = do_CONNECT = respond
 
-    with tempfile.TemporaryDirectory(prefix="blood-a34-nearlist-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="blood-nearlist-") as tmp, \
             HTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(tmp)
         bin_dir = root / "bin"

@@ -11,8 +11,8 @@ import time
 ROOT = Path(__file__).resolve().parent
 MODEL = 'gemini-4-neon-high'
 SESSION = 'fixture-session'
-FAILURE = 'A35_PRIVATE_FAILURE_CANARY'
-THOUGHT = 'A35_PRIVATE_THOUGHT_CANARY'
+FAILURE = 'PRIVATE_FAILURE_CANARY'
+THOUGHT = 'PRIVATE_THOUGHT_CANARY'
 MODES = {'ok', 'badcaps', 'wrongid', 'wrongsid', 'eof', 'badjson', 'unavailable',
          'auth', 'deny', 'stall', 'exiterror', 'split', 'duplicate', 'thought'}
 

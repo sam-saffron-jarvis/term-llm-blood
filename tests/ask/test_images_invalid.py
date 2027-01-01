@@ -12,7 +12,7 @@ from ask_images_fixture import fixture
 
 
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
-CANARY = b"synthetic-a39-invalid-image-content"
+CANARY = b"synthetic-invalid-image-content"
 INVALID = b"invalid or unsupported PNG"
 
 
@@ -50,7 +50,7 @@ def assert_refused(case, label, result, diagnostic, raw=b"", path=None):
 
 def check_path(binary, kind, diagnostic):
     with fixture(binary) as case:
-        path = case.root / "synthetic-a39-private-source.png"
+        path = case.root / "synthetic-private-source.png"
         if kind == "directory":
             path.mkdir()
         elif kind == "FIFO":
@@ -64,7 +64,7 @@ def check_image(binary, label, raw, *, as_stdin=False, ranged=False):
         if as_stdin:
             assert_refused(case, label, case.ask(stdin=raw), INVALID, raw)
             return
-        path = case.root / "synthetic-a39-private-image.png"
+        path = case.root / "synthetic-private-image.png"
         path.write_bytes(raw)
         spec = str(path) + (":1-1" if ranged else "")
         diagnostic = b"ask PNG attachments do not support line ranges" if ranged else INVALID

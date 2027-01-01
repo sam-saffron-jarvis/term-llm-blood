@@ -14,7 +14,7 @@ CONTROL = "glm-5.4-high"
 CONTROL_MODEL = "glm-5.4"
 CONTROL_EFFORT = "high"
 CONTROL_PROMPT = "system model control"
-CONTROL_REPLY = "a13 typo control reply"
+CONTROL_REPLY = "typo control reply"
 DISCOVERY = "/_proxy/client/v2/providers"
 CHAT_PATH = "/fixture/oc/chat/completions"
 

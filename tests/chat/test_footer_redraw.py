@@ -49,9 +49,13 @@ def main():
         f.send(DRAFT)
         expect(f, 80, 16, DRAFT, 9, FULL)
 
-        # Ctrl+L alone should paint the same frame. A left arrow in the same
-        # input batch makes the post-redraw cursor position distinguishable.
-        f.send("\x0c\x1b[D")
+        # Pinned Go keys.go binds Ctrl+L to the model picker. Opening and
+        # dismissing it preserves the draft and the exact editor cursor.
+        f.send("\x0c")
+        f.wait(lambda v: any("Select Model" in line for line in v.lines))
+        f.send("\x1b")
+        expect(f, 80, 16, DRAFT, 9, FULL)
+        f.send("\x1b[D")
         expect(f, 80, 16, DRAFT, 8, FULL)
         f.resize(25, 12)
         expect(f, 25, 12, DRAFT, 8, NARROW)
@@ -59,7 +63,10 @@ def main():
         f.send("\x1b")  # Escape discards the draft without submitting it.
         expect(f, 25, 12, PLACEHOLDER, 2, NARROW)
         f.send("\x0c")
+        f.wait(lambda v: any("Select Model" in line for line in v.lines))
         f.resize(80, 18)
+        f.wait(lambda v: len(v.lines) == 18 and any("Select Model" in line for line in v.lines))
+        f.send("\x1b")
         expect(f, 80, 18, PLACEHOLDER, 2, FULL)
         assert not f.requests, f.requests
 

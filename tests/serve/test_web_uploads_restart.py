@@ -101,7 +101,7 @@ def main():
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error('provide an absolute executable path')
     exercise(args.binary)
-    print('B6b restart: metadata survives, upload bytes stay volatile, continuation refuses before the provider')
+    print('Upload restart: metadata survives, upload bytes stay volatile, continuation refuses before the provider')
 
 
 if __name__ == '__main__':

@@ -9,16 +9,16 @@ import unittest
 
 
 BINARY = None
-FILE_MARKER = b'a51-synthetic-yaml-body'
-PATH_MARKER = b'a51-synthetic-config-path'
-VALUE_MARKER = b'a51-synthetic-edit-value'
+FILE_MARKER = b'synthetic-yaml-body'
+PATH_MARKER = b'synthetic-config-path'
+VALUE_MARKER = b'synthetic-edit-value'
 BASE = (b'ask: {model: fixture-old}\n'
         b'extension: ' + FILE_MARKER + b'\n')
 
 
 class InvalidYamlTests(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix='a51-invalid-', dir='/tmp')
+        scratch = tempfile.TemporaryDirectory(prefix='invalid-')
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         for name in ('home', 'config', 'tmp'):

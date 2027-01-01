@@ -7,7 +7,7 @@ import sys
 from threading import Barrier, Event
 
 from background_fixture import approve_route
-from host_bridge_fixture import (B4BFixture, CODE_TOOLS, MODEL, calls, enable_code, has_result,
+from host_bridge_fixture import (HostBridgeFixture, CODE_TOOLS, MODEL, calls, enable_code, has_result,
                          last_user, receipt, replay, require_binary, send, spawn, tool_names,
                          wire_route)
 
@@ -169,7 +169,7 @@ def worker_posts(fx):
 def check(binary, custom):
     exchange = Exchange()
     workspace = ('read_file', 'write_file', 'edit_file', 'glob', 'grep', 'shell')
-    with B4BFixture(binary, exchange.reply, enabled=workspace, delegate=True) as fx:
+    with HostBridgeFixture(binary, exchange.reply, enabled=workspace, delegate=True) as fx:
         assert set(fx.enabled) == {*workspace, 'spawn_agent', 'spawn_script'}
         if not custom:
             # The native team must not depend on any custom-tool declaration.

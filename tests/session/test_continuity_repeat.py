@@ -4,7 +4,7 @@
 import secrets
 import sys
 
-from continuity_fixture import (B5AFixture, MODEL, SYSTEM, enable_continuity, last_user,
+from continuity_fixture import (ContinuityFixture, MODEL, SYSTEM, enable_continuity, last_user,
                          require_binary, send, wire_route)
 from test_continuity_compact import text_entries, typed_turn
 
@@ -60,7 +60,7 @@ def repeat(binary, *, goal_only=False, late_focus=False):
         assert last_user(body) == question
         return reply + f' Turn {index} completed.'
 
-    with B5AFixture(binary, peer) as fx:
+    with ContinuityFixture(binary, peer) as fx:
         with fx.launch() as tty:
             enable_continuity(tty, fx)
             for index, (question, _) in enumerate(turns[:-1]):

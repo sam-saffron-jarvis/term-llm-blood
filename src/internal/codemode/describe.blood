@@ -1,0 +1,67 @@
+namespace codemode
+
+priv const DESCRIBE_RETURNS: str = "MCP: {content, structuredContent?, isError?}; native: {text,isError,timedOut,content?}; image blocks use cell-scoped handle, explicit image(block) emits"
+
+// Match encoding/json's escaping and map order for the Go ToolSpec identity.
+priv fn describe_string(value: str) -> str {
+    std.json.encode(value).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace(" ", "\\u2028").replace(" ", "\\u2029")
+}
+
+priv fn describe_canonical(input: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let cursor = input
+    match cursor.kind()? {
+        .Object => {
+            let properties = std.BTreeMap.new<str,str>()
+            while (cursor.next_field()?) is .Some(field) {
+                let key = field.key_str()?
+                let encoded = describe_canonical(field.value)?
+                properties.insert(key.clone(), "${describe_string(key)}:$encoded")
+            }
+            let ordered = std.BTreeMap.into_values(move properties)
+            "{${std.text.join(ordered, ",")}}"
+        },
+        .Array => {
+            let entries: Vec<str> = []
+            while (cursor.next_elem()?) is .Some(entry) { entries.push(describe_canonical(entry)?) }
+            "[${std.text.join(entries, ",")}]"
+        },
+        .Str => describe_string(cursor.as_str()?),
+        _ => std.text.from_utf8_slice(cursor.raw()?)?,
+    }
+}
+
+pub fn describe_metadata(name: str, description: str, input_schema: str, output_schema: str, remote: bool = false) -> str
+fails { std.json.Bad, std.Malformed } {
+    let label = describe_string(name)
+    let full = describe_string(description)
+    let clipped = describe_string(description[..description.floor_char_boundary(std.num.min(description.len(),1024))])
+    let input = describe_canonical(std.json.Cursor.new(input_schema))?
+    let output = describe_canonical(std.json.Cursor.new(output_schema))?
+    let returns = describe_string(DESCRIBE_RETURNS)
+    // Go includes process-local MCP manager identity in its binding hash.
+    // Blood does not hot-replace the foreground connection/catalogue: the
+    // exact qualified route remains fixed for the lifetime of its cells.
+    let identity = "{\"Name\":$label,\"Description\":$full,\"Schema\":$input,\"Strict\":false,\"AllowedCallers\":null,\"OutputSchema\":$output}"
+    if remote { identity.push("\nmcp") }
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(identity)))
+    // The broker rechecks dependency policy; describeTools projects only the public fields.
+    let origin = if remote { r#","mcp_binding":true"# } else { "" }
+    "{\"description\":$clipped,\"inputSchema\":$input,\"name\":$label,\"outputSchema\":$output,\"returns\":$returns,\"schema_hash\":\"$hash\"$origin}"
+}
+
+test "descriptor hash ignores JSON map order and notices schema changes" {
+    let first = describe_metadata("demo", "say <hi>", r#"{"type":"object","properties":{}}"#, "null")?
+    let reordered = describe_metadata("demo", "say <hi>", r#"{"properties":{},"type":"object"}"#, "null")?
+    let updated = describe_metadata("demo", "say <hi>", r#"{"properties":{},"type":"object"}"#, "{}")?
+    assert first == reordered && first != updated
+    let hash = std.json.Cursor.new(first).field("schema_hash")?.as_str()?
+    assert hash.len() == 64
+}
+
+test "descriptor identity matches the pinned Go read_file ToolSpec hash" {
+    let description = "Read file contents. Returns line-numbered output. Use start_line/end_line for pagination."
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string","description":"Absolute or relative path to the file to read"},"start_line":{"type":"integer","description":"1-indexed start line (default: 1)"},"end_line":{"type":"integer","description":"1-indexed end line (default: EOF)"}},"required":["path"],"additionalProperties":false}"#
+    let descriptor = describe_metadata("read_file",description,schema,"null")?
+    let hash = std.json.Cursor.new(descriptor).field("schema_hash")?.as_str()?
+    assert hash == "2b18afac0b1bb9ef87c267812a13ec0318e57b1a5ab903d733b87704fa126373"
+}

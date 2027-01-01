@@ -71,10 +71,10 @@ static bool scope_outside_web_state(const char *cwd) {
 }
 
 static const char *open_scope(const char *names, json_t *req, const char **err) {
-    unsigned readers = lt_workspace_readers(names);
-    const char *dir = lt_str(req, "dir"), *config = lt_str(req, "config");
+    unsigned readers = tool_workspace_readers(names);
+    const char *dir = tool_str(req, "dir"), *config = tool_str(req, "config");
     *err = "cannot establish the explicit web read scope";
-    if (web_rootfd >= 0 || lt_child_mode() != 0 || lt_config || !readers ||
+    if (web_rootfd >= 0 || tool_child_mode() != 0 || tool_config || !readers ||
         !json_is_object(req) || json_object_size(req) != 2 || !dir || *dir != '/' || !config) return NULL;
 
     char cwd[PATH_MAX];
@@ -87,20 +87,20 @@ static const char *open_scope(const char *names, json_t *req, const char **err) 
     int fd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
     *err = "web read scope or active configuration is inaccessible or protected";
     char *path = NULL;
-    if (fd >= 0 && lt_child_root_valid(fd, cwd)) {
+    if (fd >= 0 && tool_child_root_valid(fd, cwd)) {
         path = *config ? realpath(config, NULL) : strdup("");
         if (path) {
             // Reuse the native config and proxy-token inode/path guard. The
             // process owns this snapshot for the lifetime of the scope.
-            lt_config = path;
-            lt_config_child_protect_init();
-            if (!lt_config_read_protected(cwd, fd)) {
+            tool_config = path;
+            tool_config_child_protect_init();
+            if (!tool_config_read_protected(cwd, fd)) {
                 strcpy(web_root, cwd);
                 web_readers = readers;
                 web_rootfd = fd;
                 return web_root;
             }
-            lt_config = NULL;
+            tool_config = NULL;
         }
     }
     if (fd >= 0) close(fd);
@@ -146,7 +146,7 @@ uint64_t term_web_agent_tools(const uint8_t *raw_op, size_t op_len,
     if (!strcmp(op, "open")) {
         text = open_scope(name, args, &err);
     } else if (!strcmp(op, "validate") || !strcmp(op, "execute")) {
-        if (web_rootfd < 0 || !(web_readers & lt_workspace_reader(name))) {
+        if (web_rootfd < 0 || !(web_readers & tool_workspace_reader(name))) {
             err = "tool is not enabled in the web profile";
         } else if (args && workspace_tool_validate(name, args, &err)) {
             if (!strcmp(op, "validate")) {

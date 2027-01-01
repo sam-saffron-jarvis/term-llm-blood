@@ -43,7 +43,8 @@ def main():
             call, receipt = gpt.requests[1]["input"][-2:]
             assert call["type"] == "function_call" and call["name"] == "write_file"
             assert call["call_id"] == receipt["call_id"] == call_id
-            assert receipt["type"] == "function_call_output" and "Wrote" in receipt["output"]
+            assert receipt["type"] == "function_call_output"
+            assert receipt["output"] == f"Created new file: {target.resolve()} (1 lines).", receipt
             before = show_detail(gpt, db, "#1")
             assert [(m["role"], m["text_content"]) for m in before["messages"]] == [
                 ("user", question), ("tool", "write_file"), ("assistant", answer)]
@@ -58,7 +59,7 @@ def main():
                                     cwd=chat.root, env=gpt.env, input=b"",
                                     capture_output=True, timeout=10)
             assert result.returncode == 0 and result.stderr == b"", result.stderr
-            assert result.stdout == (reply + "\n").encode(), result.stdout
+            assert result.stdout == (reply + "\n\n").encode(), result.stdout
             assert not target.exists()
         assert len(gpt.requests) == 3
         resumed = gpt.requests[-1]
@@ -66,7 +67,7 @@ def main():
                         ("assistant", answer), ("user", prompt)])
         assert not resumed.get("tools"), resumed
         wire = json.dumps(resumed)
-        for excluded in (filename, content.strip(), call_id, "write_file", "Wrote", "Prior system"):
+        for excluded in (filename, content.strip(), call_id, "write_file", "Created new file:", "Prior system"):
             assert excluded not in wire, (excluded, wire)
         assert not (gpt.root / filename).exists()
         after = show_detail(gpt, db, session_id)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cold delegated listing differential: named_listing_parity.py ABS_BINARY go|b8q|b8r.
+"""Cold delegated listing differential: named_listing_parity.py ABS_BINARY go|previous|current.
 
 The same YAML and real loopback payloads are used in each mode. Each case
 starts with a new HOME/XDG and only a physical copy of the CLI on PATH; no
@@ -30,7 +30,7 @@ from test_grok_journey import FixtureHandler, egress_sink
 
 FAMILY = 'opencode-go'
 DISCOVERY = '/_proxy/client/v2/providers'
-TOKEN = 'synthetic-b8r-parity-token'
+TOKEN = 'synthetic-parity-token'
 PIN = 'quarry-configured-pin-44'
 LITERAL = 'quarry-literal-44-high'
 PUBLIC_ONLY = 'quarry-public-only-44'
@@ -117,7 +117,7 @@ def scoped_peer(selected, seen, errors, constraints):
 @contextmanager
 def fixture(binary, selected, *, constraints='', mapped=False):
     seen, errors = [], []
-    with tempfile.TemporaryDirectory(prefix='b8rp-', dir='/tmp') as directory, \
+    with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
             scoped_peer(selected, seen, errors, constraints) as url, \
             public_origin(metadata()) as (mirror, public), \
             egress_sink() as (sink, blocked):
@@ -177,10 +177,10 @@ def live(binary, mode, selected, *, as_json=True, constraints=''):
     label = constraints or ('JSON' if as_json else 'plain')
     with fixture(binary, selected, constraints=constraints) as (run, seen, public):
         proc = run('models', '-p', selected.key, *(['--json'] if as_json else []))
-        if mode == 'b8q':
+        if mode == 'previous':
             assert proc.returncode == 1 and not proc.stdout and 'model discovery failed' in proc.stderr, proc
             assert not seen and not public, (seen, public)
-            print(f'OK b8q {selected.key} {label}: live listing failed before fixture HTTP (SDK absent)')
+            print(f'OK previous {selected.key} {label}: live listing failed before fixture HTTP (SDK absent)')
             return
 
         assert proc.returncode == 0, proc
@@ -219,7 +219,7 @@ def candidate_boundaries(binary):
         proc = run('models', '-p', A.key, '--refresh')
         assert proc.returncode == 1 and not proc.stdout and '--refresh' in proc.stderr, proc
         assert not seen and not public, (seen, public)
-        print('OK b8r gap: unsupported refresh before HTTP')
+        print('OK current gap: unsupported refresh before HTTP')
         # A real authorized catalog can contain pinned-family IDs. Reading it
         # must not install a new inference encoder or grant via metadata.
         listing = run('models', '--provider=' + A.key, '--json')
@@ -231,17 +231,17 @@ def candidate_boundaries(binary):
                    '--tools', 'none', '-p', f'{A.key}:{A.model}', 'Check the synthetic pin.')
         assert proc.returncode == 1 and not proc.stdout and 'could not launch the provider SDK adapter' in proc.stderr, proc
         assert not seen and not public, (seen, public)
-        print('OK b8r gap: a listed pinned-family ID still requires the SDK for named inference')
+        print('OK current gap: a listed pinned-family ID still requires the SDK for named inference')
     with fixture(binary, A, mapped=True) as (run, seen, public):
         proc = run('models', '-p', A.key, '--json')
         assert proc.returncode == 1 and not proc.stdout and 'model discovery failed' in proc.stderr, proc
         assert not seen and not public, (seen, public)
-        print('OK b8r gap: structured mapping needs the SDK before any request')
+        print('OK current gap: structured mapping needs the SDK before any request')
 
 
 def pin_is_display_only(binary, mode):
     with fixture(binary, A) as (run, seen, public):
-        if mode == 'b8r':
+        if mode == 'current':
             # Keep this one HOME warm on purpose: seeing a display pin in a
             # real listing must not authorize the next process to infer.
             listing = run('models', '-p', A.key, '--json')
@@ -296,7 +296,7 @@ providers:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, metavar='ABS_BINARY')
-    parser.add_argument('mode', choices=('go', 'b8q', 'b8r'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     parser.add_argument('--installed-sdk', action='store_true',
                         help='also check the supplied Blood executable with its existing SDK sibling in place')
     args = parser.parse_args()
@@ -315,7 +315,7 @@ def main():
         direct_refresh(args.binary, args.mode)
         if args.installed_sdk:
             direct_refresh(args.binary, args.mode, installed=True)
-    if args.mode == 'b8r':
+    if args.mode == 'current':
         candidate_boundaries(args.binary)
 
 

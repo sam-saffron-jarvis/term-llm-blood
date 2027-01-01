@@ -1,4 +1,4 @@
-"""Synthetic installed profile, real PTY, and loopback Responses peer for B4a."""
+"""Synthetic installed profile, real PTY, and loopback Responses peer for installed tools."""
 
 from contextlib import contextmanager
 from functools import partial
@@ -20,8 +20,8 @@ SYSTEM = 'Synthetic installed observer profile instructions.'
 TOOL = 'fixture_echo'
 SCRIPT = 'scripts/echo.py'
 DESCRIPTION = 'Echo the approved synthetic input.'
-INHERITED_ENV = 'B4A_INHERITED_CANARY'
-DECLARED_ENV = 'B4A_DECLARED_CANARY'
+INHERITED_ENV = 'INHERITED_CANARY'
+DECLARED_ENV = 'DECLARED_CANARY'
 DECLARED_VALUE = 'fixture-declared'
 SCHEMA = {
     'type': 'object',
@@ -68,7 +68,7 @@ max_turns: 24
     return script.with_name('echo-runs.jsonl')
 
 
-class B4AFixture(SwarmFixture):
+class InstalledToolsFixture(SwarmFixture):
     """Use no host settings and keep even temporary fixtures within the stage."""
 
     def __init__(self, binary, reply, *, delegate=False, enabled=None, config_extra=''):

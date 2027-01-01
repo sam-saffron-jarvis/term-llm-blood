@@ -17,19 +17,19 @@ def check(binary):
         (f.root / args["path"]).write_text(line + "\n", encoding="utf-8")
         f.turns = [rcall("read_file", args, ident=call_id), resp(final)]
         result = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:gpt-6-luna-low", "Read line 1 of notes.txt.",
         )
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
 
         assert len(f.posts) == 2, f.requests
         first, followup = (post["body"] for post in f.posts)
         for post in f.posts:
             assert post["path"] == "/fixture/oc/responses", post
             body = post["body"]
-            assert len(body["tools"]) == 1, body["tools"]
-            (tool,) = body["tools"]
+            assert sorted(tool["name"] for tool in body["tools"]) == ["manage_workspace", "read_file"]
+            (tool,) = (t for t in body["tools"] if t["name"] == "read_file")
             assert tool["type"] == "function" and tool["name"] == "read_file", tool
             assert "function" not in tool, tool
             schema = tool["parameters"]
@@ -50,4 +50,4 @@ def check(binary):
 
 if __name__ == "__main__":
     check(sys.argv[1])
-    print("OK: native opencode-go Responses advertises and replays only read_file")
+    print("OK: native opencode-go Responses advertises workspace management and replays read_file")

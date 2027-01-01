@@ -257,7 +257,7 @@ def journey(binary, fx, browser, *, interrupted):
 
 
 def exercise(binary, *, interrupted):
-    # Fixture inherits B6a's short private /tmp root, including browser temp files.
+    # Fixture inherits the web agent fixture's short private /tmp root, including browser temp files.
     scenario = 'interrupted' if interrupted else 'success'
     with Fixture(hold_child='after_read', scenario=scenario) as fx, \
             patch.dict(os.environ, fx.env, clear=True), sync_playwright() as playwright:
@@ -273,7 +273,7 @@ def exercise(binary, *, interrupted):
 
 
 def deadline_expired(*_):
-    raise AssertionError('B7b restart exceeded its fixture time bound')
+    raise AssertionError('queue agent restart exceeded its fixture time bound')
 
 
 def main(binary):

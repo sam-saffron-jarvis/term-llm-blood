@@ -59,7 +59,7 @@ def check_provider_selector(binary, raw):
     with fixture(binary, provider=COMPATIBLE) as case:
         config = case.root / "config/term-llm/config.yaml"
         with config.open("a", encoding="utf-8") as stream:
-            stream.write(f"\nproxy:\n  url: {case.url}\n  token: synthetic-a39-local-token\n"
+            stream.write(f"\nproxy:\n  url: {case.url}\n  token: synthetic-local-token\n"
                          f"  providers: [{COMPATIBLE}]\n")
         assert_denied(case, case.ask(stdin=raw), OLLAMA_ONLY, raw)
 

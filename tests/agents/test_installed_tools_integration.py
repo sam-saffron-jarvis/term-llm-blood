@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from background_fixture import approve_route, calls, replay, tool_names
-from installed_tools_fixture import B4AFixture, TOOL, enable_profile, send
+from installed_tools_fixture import InstalledToolsFixture, TOOL, enable_profile, send
 from test_installed_tools_journey import DELEGATION
 from test_installed_tools_skills import skill, write
 
@@ -44,7 +44,7 @@ def mixed(binary):
         assert 'workspace-marker' in replay(body, read)
         return 'MIXED-OK'
 
-    with B4AFixture(binary, reply, delegate=True) as fx:
+    with InstalledToolsFixture(binary, reply, delegate=True) as fx:
         configure(fx)
         with fx.launch() as tty:
             enable_profile(tty, fx)
@@ -66,11 +66,12 @@ def mixed(binary):
 
 def explicit(binary):
     def reply(body, index):
-        assert tool_names(body) == ({'read_file'} if index == 1 else set()), body
+        # LocalToolRegistry adds manage_workspace for explicit path tools.
+        assert tool_names(body) == ({'read_file', 'manage_workspace'} if index == 1 else set()), body
         assert 'instruction-marker' not in json.dumps(body)
         return 'LIMITS-OK'
 
-    with B4AFixture(binary, reply) as fx:
+    with InstalledToolsFixture(binary, reply) as fx:
         configure(fx)
         with fx.config.open('a') as out:
             out.write(f'    {fx.bundle.name}:\n      tools_disabled: [search_skills]\n')

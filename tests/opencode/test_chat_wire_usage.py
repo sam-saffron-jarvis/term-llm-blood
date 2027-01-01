@@ -27,7 +27,7 @@ USAGE_TOTAL = USAGE_IN + USAGE_OUT
 
 def chunk(delta, finish_reason=None):
     return {
-        "id": "chatcmpl-a13-usage",
+        "id": "chatcmpl-usage",
         "object": "chat.completion.chunk",
         "created": 1,
         "model": MODEL,
@@ -46,7 +46,7 @@ def usage_stream():
         chunk({"content": PART2}),
         chunk({}, "stop"),
         {
-            "id": "chatcmpl-a13-usage",
+            "id": "chatcmpl-usage",
             "object": "chat.completion.chunk",
             "created": 1,
             "model": MODEL,

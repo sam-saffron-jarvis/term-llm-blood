@@ -1,4 +1,5 @@
 #include "internal/llm/factory/provider.h"
+#include <errno.h>
 
 static bool present(json_t *value) {
     return value && !json_is_null(value);
@@ -40,8 +41,138 @@ static bool bounded_json(json_t *value, unsigned depth, size_t *budget) {
     return true;
 }
 
-json_t *pv_chat_request(json_t *body, json_t *entry, const char *type) {
-    (void)type;
+// The native YAML snapshot keeps non-boolean scalars as strings.
+static json_int_t positive_cap(json_t *block) {
+    json_t *value = json_object_get(block, "max_output_tokens");
+    if (!string_ok(value)) return 0;
+    const char *s = json_string_value(value);
+    if (*s < '0' || *s > '9') return 0;
+    char *end;
+    errno = 0;
+    long long n = strtoll(s, &end, 10);
+    return !errno && !*end && n > 0 ? (json_int_t)n : 0;
+}
+
+static bool model_named(json_t *row, const char *model) {
+    return string_is(json_object_get(row, "id"), model) ||
+           string_is(json_object_get(row, "alias"), model);
+}
+
+static bool effort_suffix(const char *model, const char *effort, size_t *base_size) {
+    size_t n = strlen(model), m = strlen(effort);
+    if (!m || n <= m + 1 || model[n - m - 1] != '-' || strcmp(model + n - m, effort)) return false;
+    *base_size = n - m - 1;
+    return true;
+}
+
+// Return the configured row, canonical wire ID, and selected effort. Exact
+// configured names take precedence over suffix interpretation, as in Go.
+static json_t *custom_model(json_t *models, const char *model, json_t **wire_id,
+                            const char **suffix, size_t *base_size) {
+    json_t *row;
+    size_t i;
+    json_array_foreach(models, i, row) {
+        if (model_named(row, model)) {
+            *wire_id = json_object_get(row, "id");
+            return row;
+        }
+    }
+    json_array_foreach(models, i, row) {
+        json_t *efforts = json_object_get(row, "reasoning_efforts"), *effort;
+        size_t j;
+        json_array_foreach(efforts, j, effort) {
+            if (!string_ok(effort) || !effort_suffix(model, json_string_value(effort), base_size)) continue;
+            const char *keys[] = {"id", "alias"};
+            for (size_t k = 0; k < sizeof keys / sizeof *keys; ++k) {
+                json_t *name = json_object_get(row, keys[k]);
+                if (string_ok(name) && json_string_length(name) == *base_size &&
+                    !memcmp(json_string_value(name), model, *base_size)) {
+                    *wire_id = json_object_get(row, "id");
+                    *suffix = json_string_value(effort);
+                    return row;
+                }
+            }
+        }
+    }
+    static const char *const standard[] = {"minimal", "medium", "xhigh", "high", "low", "max"};
+    for (size_t j = 0; j < sizeof standard / sizeof *standard; ++j) {
+        if (!effort_suffix(model, standard[j], base_size)) continue;
+        // A configured base with no matching advertised effort stays literal.
+        json_array_foreach(models, i, row) {
+            json_t *id = json_object_get(row, "id"), *alias = json_object_get(row, "alias");
+            if ((string_ok(id) && json_string_length(id) == *base_size && !memcmp(json_string_value(id), model, *base_size)) ||
+                (string_ok(alias) && json_string_length(alias) == *base_size && !memcmp(json_string_value(alias), model, *base_size)))
+                return NULL;
+        }
+        *suffix = standard[j];
+        break;
+    }
+    return NULL;
+}
+
+static bool effort_is(const char *effort, const char *name) {
+    return effort && !strcasecmp(effort, name);
+}
+
+static int vllm_controls(json_t *request, json_t *entry, json_t *model_config, const char *effort) {
+    const char *override = json_string_value(json_object_get(entry, "vllm_thinking_param"));
+    const char *model = json_string_value(json_object_get(request, "model"));
+    bool deepseek = effort_is(override, "thinking") || effort_is(override, "think") || effort_is(override, "deepseek");
+    if (!deepseek && !effort_is(override, "enable_thinking") && !effort_is(override, "enable-thinking") && !effort_is(override, "qwen")) {
+        for (const char *p = model; *p && !deepseek; ++p) deepseek = !strncasecmp(p, "deepseek", 8);
+    }
+    bool advertised = json_array_size(json_object_get(model_config, "reasoning_efforts")) != 0;
+    bool enabled = effort && *effort && !effort_is(effort, "default") && !effort_is(effort, "none") &&
+        !effort_is(effort, "off") && !effort_is(effort, "false") &&
+        (!effort_is(effort, "minimal") || (deepseek && advertised));
+    const char *key = deepseek ? "thinking" : "enable_thinking";
+    if (json_object_set_new(request, "chat_template_kwargs", json_pack("{s:b}", key, enabled))) return -1;
+    if (!enabled) { json_object_del(request, "reasoning_effort"); return 0; }
+    bool high = effort_is(effort, "high"), max = effort_is(effort, "max") || effort_is(effort, "xhigh");
+    if (deepseek) {
+        const char *wire = advertised ? effort : (max ? "max" : "high");
+        return json_object_set_new(request, "reasoning_effort", json_string(wire));
+    }
+    int budget = high || max ? 10000 : effort_is(effort, "medium") ? 4096 : effort_is(effort, "low") ? 1024 : 0;
+    json_object_del(request, "reasoning_effort");
+    return budget ? json_object_set_new(request, "thinking_token_budget", json_integer(budget)) : 0;
+}
+
+static int apply_custom_controls(json_t *request, json_t *entry, const char *type) {
+    if (strcmp(type, "openai_compatible") && strcmp(type, "vllm")) return 0;
+    const char *model = json_string_value(json_object_get(request, "model"));
+    json_t *wire_id = NULL;
+    const char *suffix = NULL;
+    size_t base_size = 0;
+    json_t *model_config = custom_model(json_object_get(entry, "models"), model, &wire_id, &suffix, &base_size);
+    if (string_ok(wire_id) && json_string_length(wire_id)) {
+        if (!provider_allowed(entry, json_string_value(wire_id)) || json_object_set(request, "model", wire_id)) return -1;
+    } else if (suffix) {
+        json_t *base = json_stringn(model, base_size);
+        if (!base) return -1;
+        bool allowed = provider_allowed(entry, json_string_value(base));
+        int rc = allowed ? json_object_set(request, "model", base) : -1;
+        json_decref(base);
+        if (rc) return -1;
+    }
+    json_int_t cap = positive_cap(model_config);
+    if (!cap) cap = positive_cap(entry);
+    json_int_t requested = json_integer_value(json_object_get(request, "max_tokens"));
+    if (cap && (requested <= 0 || requested > cap) &&
+        json_object_set_new(request, "max_tokens", json_integer(cap))) return -1;
+
+    json_t *default_effort = json_object_get(model_config, "default_reasoning_effort");
+    json_t *chosen = json_object_get(request, "reasoning_effort");
+    const char *effort = suffix ? suffix :
+        string_ok(default_effort) ? json_string_value(default_effort) : NULL;
+    if (string_ok(chosen) && json_string_length(chosen)) effort = json_string_value(chosen);
+    if (!strcmp(type, "vllm")) return vllm_controls(request, entry, model_config, effort);
+    if (effort && *effort && (!chosen || string_is(chosen, "")))
+        return json_object_set_new(request, "reasoning_effort", json_string(effort));
+    return 0;
+}
+
+json_t *provider_chat_request(json_t *body, json_t *entry, const char *type) {
     size_t budget = GPT_LIMIT;
     if (!json_is_object(body) || !bounded_json(body, 0, &budget)) return NULL;
     json_t *model = json_object_get(body, "model");
@@ -79,7 +210,8 @@ json_t *pv_chat_request(json_t *body, json_t *entry, const char *type) {
     // Preserve their order and tool IDs, without prepending or rebuilding them.
     json_t *request = json_copy(body);
     if (!request) return NULL;
-    if (json_object_set(request, "stream", json_true()) ||
+    if (apply_custom_controls(request, entry, type) ||
+        json_object_set(request, "stream", json_true()) ||
         (!json_is_true(omit_usage) && json_object_set_new(request, "stream_options",
             json_pack("{s:b}", "include_usage", 1)))) {
         json_decref(request);
@@ -209,7 +341,7 @@ static int copy_usage(json_t *out, json_t *in) {
     return 0;
 }
 
-int pv_chat_event(Gpt *s, json_t *event) {
+int provider_chat_event(Gpt *s, json_t *event) {
     size_t budget = GPT_LIMIT;
     if (s->failed || !json_is_object(event) || !bounded_json(event, 0, &budget) ||
         present(json_object_get(event, "error"))) return -1;

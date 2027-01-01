@@ -1,11 +1,7 @@
 namespace tui.chat.footer
 
-// A coarse UTF-8 bytes-per-token heuristic with per-message framing. This
-// counts model-facing content, not rendered rows, unsent edits, or reasoning.
 priv fn message_tokens(text: str) -> u64 {
-    let size = text.len()
-    if size == 0 { return 0 }
-    4 + 1 + (size - 1) / 4
+    llm.engine.estimate_text_tokens(text)
 }
 
 priv fn usage_add(a: u64, b: u64) -> u64 {
@@ -42,8 +38,7 @@ priv fn estimated_usage(s: app.chat.State) -> u64 {
     used
 }
 
-pub fn footer_usage(s: app.chat.State) -> str {
-    if s.context_limit == 0 { return "" }
+pub fn context_tokens(s: app.chat.State) -> u64 {
     let used: u64 = 0
     if !s.busy {
         let i = s.history.len()
@@ -51,12 +46,18 @@ pub fn footer_usage(s: app.chat.State) -> str {
             i -= 1
             let msg = s.history[i]
             if msg.role == "assistant" && !msg.failed {
-                used = usage_add(msg.input, msg.output)
+                used = if msg.context_tokens > 0 { msg.context_tokens } else { usage_add(msg.input, msg.output) }
                 break
             }
         }
     }
     if used == 0 { used = estimated_usage(s) }
+    used
+}
+
+pub fn footer_usage(s: app.chat.State) -> str {
+    if s.context_limit == 0 { return "" }
+    let used = context_tokens(s)
     let current = if used == 0 { "0" } else { count(used) }
     let limit = count(s.context_limit)
     "~$current/$limit"
@@ -68,7 +69,7 @@ test "footer context meter requires a known limit and ignores unsent input" {
     s.context_limit = 128000
     assert footer_usage(s) == "~0/128K"
     s.system = "12345"
-    assert estimated_usage(s) == 6
+    assert estimated_usage(s) == 2
     assert footer_usage(s) == "~0K/128K"
 }
 
@@ -82,7 +83,7 @@ test "footer context meter prefers the latest successful reported total when idl
     assert footer_usage(s) == "~31K/128K"
     s.history.push(app.chat.Msg { role: "user", text: "next" })
     s.history.push(app.chat.Msg { role: "assistant", text: "done" })
-    assert estimated_usage(s) == 20
+    assert estimated_usage(s) == 4
     assert footer_usage(s) == "~0K/128K"
 }
 
@@ -92,10 +93,10 @@ test "footer context meter estimates active prompt and output during streaming" 
         app.chat.Msg { role: "assistant", text: "hey", input: 80, output: 7 },
         app.chat.Msg { role: "user", text: "next" },
     ] }
-    assert estimated_usage(s) == 15
+    assert estimated_usage(s) == 3
     assert footer_usage(s) == "~0K/128K"
     s.partial = "hello"
-    assert estimated_usage(s) == 21
+    assert estimated_usage(s) == 5
     assert footer_usage(s) == "~0K/128K"
     s.stream_tokens = 13000
     assert footer_usage(s) == "~13K/128K"

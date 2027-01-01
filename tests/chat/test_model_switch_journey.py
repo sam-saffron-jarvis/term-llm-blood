@@ -1,4 +1,4 @@
-"""A40 g06: switch between two Ollama routes in one real chat PTY."""
+"""Switch between two Ollama routes in one real chat PTY."""
 
 from contextlib import contextmanager, suppress
 import errno
@@ -24,8 +24,8 @@ COMPAT = "/v1/chat/completions"
 FIRST = "fixture-first"
 TARGET = "fixture-selected"
 OTHER_DEFAULT = "fixture-other-default"
-PROMPTS = ("A40 first synthetic question", "A40 second synthetic question")
-ANSWERS = ("A40FirstRouteReceipt", "A40NamedRouteReceipt")
+PROMPTS = ("First synthetic question", "Second synthetic question")
+ANSWERS = ("FirstRouteReceipt", "NamedRouteReceipt")
 SELECTOR = f"other:{TARGET}"
 TIMEOUT = 10
 COLUMNS = 140
@@ -49,7 +49,7 @@ def inference_reply(endpoint, model, answer):
                 "done": True, "done_reason": "stop", "prompt_eval_count": 12, "eval_count": 4}
         return "application/x-ndjson", json_bytes(first) + b"\n" + json_bytes(last) + b"\n"
 
-    header = {"id": "a40-fixture", "model": model, "object": "chat.completion.chunk"}
+    header = {"id": "fixture", "model": model, "object": "chat.completion.chunk"}
     first = dict(header, choices=[{"index": 0, "finish_reason": None,
                                    "delta": {"role": "assistant", "content": answer}}])
     last = dict(header, choices=[{"index": 0, "finish_reason": "stop", "delta": {}}])
@@ -336,7 +336,7 @@ providers:
 
 def journey(executable):
     dialogue = [("user", PROMPTS[0])]
-    with tempfile.TemporaryDirectory(prefix="term-llm-a40-", dir="/tmp") as temp, \
+    with tempfile.TemporaryDirectory(prefix="term-llm-") as temp, \
             Route((FIRST,), ANSWERS[0]) as first, \
             Route((TARGET, OTHER_DEFAULT), ANSWERS[1]) as other:
         assert first.server_port != other.server_port

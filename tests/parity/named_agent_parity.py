@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare the same installed-agent jobs journey on Go, B6c, and B7a.
+"""Compare the same installed-agent jobs journey on Go, the previous build and this one.
 
-Usage: python3 -B tests/parity/named_agent_parity.py ABS_BINARY go|b6c|b7a
+Usage: python3 -B tests/parity/named_agent_parity.py ABS_BINARY go|previous|current
 
 The loopback oracle answers only after seeing the installed-only system marker
-and an exactly paired read of a withheld value. B6c must reject this canonical
+and an exactly paired read of a withheld value. The previous build must reject this canonical
 job before inference, not silently fall back to an unnamed text job. Go offers
 additional tools on the wire; the oracle never invokes any of them.
 """
@@ -20,7 +20,7 @@ from named_agent_job_fixture import FINAL_USAGE, READ_USAGE, Fixture
 
 
 GO_TOOLS = {'read_file', 'read_url', 'web_search'}
-JOB_NAME = 'b7a-parity-workspace-read'
+JOB_NAME = 'parity-workspace-read'
 
 
 class ParityFixture(Fixture):
@@ -64,7 +64,7 @@ def usage(value):
 
 def prior_rejection(created, fx, definition):
     assert created.returncode != 0 and '400' in created.stderr, (created.stdout, created.stderr)
-    # B6c's CLI discards the HTTP detail. Verify the exact native runner-config
+    # The previous build's CLI discards the HTTP detail. Verify the exact native runner-config
     # rejection rather than accepting an auth, parsing, or startup failure.
     status, detail = fx.api('POST', '/v2/jobs', definition)
     assert status == 400 and 'unsupported llm runner_config field' in json.dumps(detail), detail
@@ -77,7 +77,7 @@ def drive(binary, mode):
         definition = fx.job(name=JOB_NAME)
         raw = json.dumps(definition, separators=(',', ':'))
         created = fx.cli('create', '--data', raw, '--json')
-        if mode == 'b6c':
+        if mode == 'previous':
             prior_rejection(created, fx, definition)
         else:
             assert created.returncode == 0, created.stderr.replace(fx.token, '[fixture bearer]')
@@ -95,7 +95,7 @@ def drive(binary, mode):
                     raise AssertionError(('provider did not receive verified read', fx.run_get(run_id)))
                 active = fx.cli_json('active', '--json')
                 assert any(row['run_id'] == run_id and row['status'] == 'running' for row in active), active
-                # Go exposes the upstream ID in progress; B7a uses an ordinal
+                # Go exposes the upstream ID in progress; the current build uses an ordinal
                 # instead, while its provider-facing pair must still match READ_ID.
                 event_call_id = READ_ID if mode == 'go' else 'call-1'
                 progress(wait_events(fx, run_id, 'tool_end'), run_id, event_call_id)
@@ -110,8 +110,8 @@ def drive(binary, mode):
             assert terminal['event_type'] == 'succeeded' and terminal['run_id'] == run_id
             usage(terminal['data'])
             assert len(fx.requests) == 2, 'expected exactly two provider requests'
-    if mode == 'b6c':
-        print('OK b6c: same named LLM definition rejected as unsupported (HTTP 400, no job, run, or inference)')
+    if mode == 'previous':
+        print('OK previous: same named LLM definition rejected as unsupported (HTTP 400, no job, run, or inference)')
     else:
         print(f'OK {mode}: installed marker and withheld workspace read verified; '
               'active run and tool events visible before final response (2 provider requests)')
@@ -120,7 +120,7 @@ def drive(binary, mode):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b6c', 'b7a'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')

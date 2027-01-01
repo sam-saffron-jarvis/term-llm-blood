@@ -14,7 +14,7 @@ BINARY = None
 
 class ConfigCreateTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="blood-a51-create-")
+        temp = tempfile.TemporaryDirectory(prefix="blood-create-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.xdg = self.root / "missing" / "xdg"

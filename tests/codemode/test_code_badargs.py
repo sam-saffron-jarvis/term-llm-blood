@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Run with python3 -B tests/codemode/test_code_badargs.py ./term-llm.
 
-A spawn_script call without a code argument returns a failed JSON receipt as
-its tool result; the failed receipt does not abort the turn, and the model's
-follow-up answer arrives normally.
+The control tool in Go decodes missing code as the empty string; the empty
+cell completes normally and the provider continues under the same call ID.
 """
 
 import json
 
 from chat_driver import Chat
+from cell_fixture import cell_receipt
 
 
 CALL_ID = 'c1'
-FINAL = 'recovered from bad arguments'
+FINAL = 'empty cell observed'
 
 
 with Chat(
@@ -40,14 +40,12 @@ with Chat(
     assert call['type'] == 'function' and call['function']['name'] == 'spawn_script', call
     assert json.loads(call['function']['arguments']) == {}, call
 
-    receipt = json.loads(result['content'])
-    assert {'status', 'cell_id', 'output', 'error'} <= set(receipt), receipt
-    assert receipt['status'] == 'failed', receipt
-    assert receipt['cell_id'] == '', receipt
-    assert receipt['output'] == '', receipt
-    assert receipt['error'] and 'code' in receipt['error'], receipt
-    assert receipt.get('output_limited') is False, receipt
+    receipt = cell_receipt(result['content'])
+    assert receipt['status'] == 'completed' and receipt['state_committed'], receipt
+    assert receipt['cell_id'] and receipt['tool_call_id'] == CALL_ID, receipt
+    assert not receipt['output'] and not receipt.get('error'), receipt
+    assert not receipt.get('output_limited'), receipt
 
     assert s.quit() == 0, s.text
 
-print('OK: spawn_script without code fails with a receipt and the chat continues')
+print('OK: omitted code executes an empty cell and the chat continues')

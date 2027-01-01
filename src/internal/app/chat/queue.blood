@@ -1,0 +1,167 @@
+namespace app.chat
+
+pub const QUEUE_LINES: u64 = 16
+
+// Enter while a reply streams. Past the limit the line stays in the editor.
+priv fn enqueue(mut s: State) {
+    if s.edit.text.trim().is_empty() { return }
+    if s.queued.len() >= QUEUE_LINES { s.notice = "Too many queued messages; draft kept"; return }
+    s.queued.push(s.edit.text.clone())
+    tui.chat.edit_discard(mut s.edit)
+}
+
+// Go gives these keys to pending steering only with an empty composer.
+priv fn queue_key(mut s: State, key: str) -> bool {
+    let count = s.queued.len()
+    if count == 0 || !s.edit.text.trim().is_empty() { return false }
+    match key {
+        "<up>" => { s.queue_selected = if s.queue_selected == 0 { count } else { std.num.max(2, s.queue_selected) - 1 } },
+        "<down>" => { s.queue_selected = if s.queue_selected >= 1 && s.queue_selected < count { s.queue_selected + 1 } else { 0 } },
+        "<delete>" | "<backspace>" => {
+            if s.queue_selected == 0 || s.queue_selected > count { return false }
+            let _ = s.queued.try_remove(s.queue_selected - 1)
+            s.queue_selected = std.num.min(s.queue_selected, s.queued.len())
+            s.notice = "Queued message removed."
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Puts the next queued line in the editor, ready to be entered. The draft
+/// being typed is set aside and comes back once the queue is empty.
+pub fn dequeue(mut s: State) -> bool {
+    s.queue_selected = 0
+    if s.queued.is_empty() {
+        if !s.held.is_empty() {
+            let draft = "${s.held}${s.edit.text}"
+            let pos = if s.edit.text.is_empty() { s.held_pos } else { s.held.len() + s.edit.pos }
+            let pasted = s.held_pasted || s.edit.pasted
+            if draft.len() > tui.chat.EDIT_BYTES {
+                // These were distinct drafts, so a bounded composer cannot
+                // merge them. Keep the older draft recoverable, in full.
+                let older = std.mem.take(mut s.held)
+                add_unsent(mut s, [older])
+                s.notice = "Previous draft kept in /unsent."
+            } else {
+                refill(mut s, draft)
+                s.edit.pos = pos
+                s.edit.pasted = pasted
+            }
+            s.held = ""
+            s.held_pos = 0
+            s.held_pasted = false
+        }
+        return false
+    }
+    if !s.edit.text.is_empty() {
+        let pos = s.held.len() + s.edit.pos
+        if s.held.len() + s.edit.text.len() > tui.chat.EDIT_BYTES {
+            let older = std.mem.take(mut s.held)
+            add_unsent(mut s, [older])
+            s.held_pos = s.edit.pos
+            s.held_pasted = s.edit.pasted
+        } else {
+            s.held_pos = pos
+            s.held_pasted = s.held_pasted || s.edit.pasted
+        }
+        s.held.push(s.edit.text)
+    }
+    let next = s.queued.try_remove(0) ?? ""
+    refill(mut s, next)
+    s.edit.pasted = true
+    true
+}
+
+pub fn stop_command(input: str) -> bool {
+    let line = std.text.lower(input.trim())
+    line == "/stop" || line == "/cancel"
+}
+
+// Keep recoverable guidance separate from the runnable queue and the draft.
+pub fn add_unsent(mut s: State, move pending: Vec<str>) {
+    let rows = s.unsent.remove(s.session_id) ?? []
+    rows.append_move(move pending)
+    let id = s.session_id.clone()
+    s.unsent.insert(move id, move rows)
+}
+
+// Provider streams can access the consented session database. Tool-wait
+// adapters keep using busy_input, without adding storage privileges to them.
+pub fn busy_provider_input(mut s: State, key: str) -> Result<(),str>
+needs { session.Native, std.sys.Env, std.sys.Stdio, render.markdown.Parser } {
+    if !s.side_helper && key == "<enter>" && s.panel.is_empty() && !s.paste.active {
+        let line = s.edit.text.trim()
+        let at = command_word(line)
+        if std.text.lower(line[..at]) == "/unsent" && !line.ends_with("\\") {
+            let args = tui.chat.slash_fields(line[at..])
+            tui.chat.completion_hide(mut s)
+            tui.chat.unsent_with_store(mut s, line, args.view_of())
+            return .Ok(())
+        }
+    }
+    busy_input(mut s, key)
+}
+
+pub fn park_queue(mut s: State) {
+    if s.queued.is_empty() { return }
+    let pending = std.mem.take(mut s.queued)
+    add_unsent(mut s, move pending)
+    s.queue_selected = 0
+}
+
+/// A failed reply sends nothing more. Keep the existing draft; guidance that
+/// cannot fit in the composer in full remains recoverable through /unsent.
+pub fn unqueue(mut s: State) {
+    if s.queued.is_empty() { return }
+    let parts = s.queued.clone()
+    let text = std.text.join(parts, "\n")
+    if !s.held.is_empty() || !s.edit.text.is_empty() || text.len() > tui.chat.EDIT_BYTES {
+        park_queue(mut s)
+        s.notice = "Use /unsent to recover queued guidance."
+        return
+    }
+    s.queued.clear()
+    s.queue_selected = 0
+    refill(mut s, text)
+    s.edit.pasted = true
+}
+
+priv fn refill(mut s: State, text: str) {
+    tui.chat.edit_discard(mut s.edit)
+    tui.chat.edit_replace(mut s.edit, 0, 0, text)
+}
+
+test "lines entered during a reply run in order and then the draft returns" {
+    let s = State { model: "fixture", busy: true }
+    for key in ["<enter>", "<paste>one", "<enter>", "<paste>two", "<enter>", "<paste>dra"] { transfer_input(mut s, key) }
+    assert s.queued.len() == 2 && s.edit.text == "dra"
+    assert dequeue(mut s) && s.edit.text == "one"
+    tui.chat.edit_discard(mut s.edit)
+    transfer_input(mut s, "<paste>ft")
+    assert dequeue(mut s) && s.edit.text == "two"
+    tui.chat.edit_discard(mut s.edit)
+    assert !dequeue(mut s) && s.edit.text == "draft" && s.held.is_empty()
+}
+
+test "a failed reply does not splice queued guidance into an existing draft" {
+    let s = State { model: "fixture", busy: true }
+    for key in ["<paste>one", "<enter>", "<paste>two", "<left>"] { transfer_input(mut s, key) }
+    unqueue(mut s)
+    assert s.queued.is_empty() && s.edit.text == "two" && s.edit.pos == 2 && !dequeue(mut s)
+    let parked = s.unsent.remove("") ?? []
+    assert parked == ["one"]
+}
+
+test "dequeue preserves the draft cursor and paste provenance" {
+    let s = State { model: "fixture", queued: ["first"], edit: Edit { text: "draft", pos: 2, pasted: true } }
+    assert dequeue(mut s) && s.edit.text == "first" && s.edit.pasted
+    tui.chat.edit_discard(mut s.edit)
+    assert !dequeue(mut s) && s.edit.text == "draft" && s.edit.pos == 2 && s.edit.pasted
+}
+
+test "a full queue keeps the next line as the draft" {
+    let s = State { model: "fixture", busy: true }
+    for _ in 0..QUEUE_LINES + 1 { transfer_input(mut s, "<paste>x"); transfer_input(mut s, "<enter>") }
+    assert s.queued.len() == QUEUE_LINES && s.edit.text == "x"
+}

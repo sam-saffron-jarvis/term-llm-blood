@@ -21,7 +21,7 @@ def check(binary):
             expected_tables = tables(db)
             assert db.execute("PRAGMA user_version").fetchone() == (17,)
             assert db.execute("SELECT revision FROM configuration").fetchall() == [(0,)]
-        issued = p.issue(name="a22-fixture")
+        issued = p.issue(name="fixture")
         caller, token = issued["caller"]["id"], issued["token"]
         providers = p.discovery(token)["providers"]
         assert [(provider["id"], [r["name"] for r in provider["routes"]])
@@ -35,7 +35,7 @@ def check(binary):
             [(revision, data)] = db.execute("SELECT revision,data FROM configuration WHERE id=1")
             assert revision >= 0 and isinstance(json.loads(data), dict)
             assert db.execute("SELECT id,name,revoked FROM callers").fetchall() == [
-                (caller, "a22-fixture", 0)]
+                (caller, "fixture", 0)]
             assert db.execute("SELECT caller,route FROM grants").fetchall() == [(caller, "local")]
             [(data,)] = db.execute(
                 "SELECT data FROM requests WHERE caller=? AND route='local' "

@@ -1,0 +1,86 @@
+namespace codemode
+
+priv const ROSTER_OPEN: str = "<live_code_cells>\n"
+priv const ROSTER_CLOSE: str = "</live_code_cells>\nStatus as of the next message; later script results and lists replace it. Up to eight live scripts per session. Use wait_script/cancel_script with these handles. Collect session recall output this turn. Other cells survive turn end; human Stop cancels all. Never replay uncertain effects."
+
+// Only new information belongs next to a new prompt. An empty snapshot must
+// explicitly withdraw the old roster if the model was told about cells.
+pub fn roster_notice(previous: str, current: str) -> str {
+    let before = if previous.is_empty() { "none\n" } else { previous }
+    let now = if current.is_empty() { "none\n" } else { current }
+    if now == before { return "" }
+    "$ROSTER_OPEN$now$ROSTER_CLOSE"
+}
+
+priv fn roster_overlay(body: str, notice: str, fold: bool) -> str fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(body)
+    let out = "{"
+    while (root.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key != "messages" {
+            out.push(std.text.from_utf8_slice(field.value.raw()?)?)
+            continue
+        }
+        let messages = field.value.clone()
+        let index: u64 = 0
+        let active: Option<u64> = .None
+        while (messages.next_elem()?) is .Some(message) {
+            if message.str_or("role", "")? == "user" { active = .Some(index) }
+            index += 1
+        }
+        out.push("[")
+        let messages = field.value.clone()
+        index = 0
+        while (messages.next_elem()?) is .Some(message) {
+            if index > 0 { out.push(",") }
+            if active == .Some(index) {
+                if fold {
+                    let text = message.field("content")?.as_str()?
+                    let content = std.json.encode("<developer>\n$notice\n</developer>\n\n$text")
+                    out.push("{\"role\":\"user\",\"content\":$content}")
+                    index += 1
+                    continue
+                }
+                let content = std.json.encode(notice)
+                out.push("{\"role\":\"developer\",\"content\":$content},")
+            }
+            out.push(std.text.from_utf8_slice(message.raw()?)?)
+            index += 1
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+// Apply once at the start of a user turn. Replay must reuse the resulting
+// request rather than announcing roster changes during tool continuations.
+pub fn with_roster_notice(body: str, notice: str, fold: bool = false) -> Result<str,str> {
+    if notice.is_empty() { return .Ok(body.clone()) }
+    let wire = roster_overlay(body, notice, fold) catch { _ => return .Err("cannot prepare live code cell notice") }
+    if wire.len() > providerhttp.BODY_LIMIT { return .Err(providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)) }
+    .Ok(wire)
+}
+
+test "script roster notice follows stable prefixes and withdraws when empty" {
+    let roster = "s1 completed live=false more_output=false unsettled=0\n"
+    assert roster_notice("", "") == "" && roster_notice(roster, roster) == ""
+    assert roster_notice(roster, "").starts_with("<live_code_cells>\nnone\n</live_code_cells>\n")
+    let body = r#"{"stream":true,"messages":[{"role":"user","content":"same"},{"role":"assistant","content":"old"},{"role":"user","content":"same"}]}"#
+    let notice = roster_notice("", roster)
+    let wire = with_roster_notice(body, notice).value()?
+    let root = std.json.Cursor.new(wire)
+    let messages = root.field("messages")?
+    assert root.field("stream")?.as_bool()?
+    assert messages.index(0)?.field("content")?.as_str()? == "same"
+    assert messages.index(2)?.field("role")?.as_str()? == "developer"
+    assert messages.index(2)?.field("content")?.as_str()? == notice
+    assert messages.index(3)?.field("content")?.as_str()? == "same"
+    let folded = with_roster_notice(body, notice, true).value()?
+    let last = std.json.Cursor.new(folded).field("messages")?.index(2)?
+    assert last.field("role")?.as_str()? == "user"
+    assert last.field("content")?.as_str()? == "<developer>\n$notice\n</developer>\n\nsame"
+}

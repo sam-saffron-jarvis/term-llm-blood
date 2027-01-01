@@ -1,6 +1,6 @@
 #include "internal/app/proxy/proxy.h"
 
-json_t *px_grants(json_t *cfg, json_t *providers) {
+json_t *proxy_grants(json_t *cfg, json_t *providers) {
     json_t *configured = json_object_get(cfg, "providers");
     json_t *routes = json_object_get(cfg, "routes");
     if (!json_is_object(configured) || !json_is_array(routes) || !json_is_array(providers) ||

@@ -28,8 +28,8 @@ static int gemini_text(Gpt *s, json_t *text, bool thought) {
     return 0;
 }
 
-extern int pv_oc_signature(const char *,json_t *,json_t *);
-extern size_t pv_oc_call_index(size_t);
+extern int provider_oc_signature(const char *,json_t *,json_t *);
+extern size_t provider_oc_call_index(size_t);
 static int gemini_call(Gpt *s, json_t *call, json_t *signature) {
     if (!json_is_object(call)) return -1;
     const char *name = gemini_string(json_object_get(call, "name"), 64);
@@ -53,7 +53,7 @@ static int gemini_call(Gpt *s, json_t *call, json_t *signature) {
     char fallback[64];
     if (!native) {
         // Native IDs stay intact for function responses. Skip any already used ID.
-        snprintf(fallback, sizeof fallback, "call_gemini_%zu", pv_oc_call_index(index));
+        snprintf(fallback, sizeof fallback, "call_gemini_%zu", provider_oc_call_index(index));
         for (size_t suffix = 1; json_object_get(ids, fallback); ++suffix)
             snprintf(fallback, sizeof fallback, "call_gemini_%zu_%zu", index, suffix);
         id = fallback;
@@ -72,7 +72,7 @@ static int gemini_call(Gpt *s, json_t *call, json_t *signature) {
     if (previous) {
         // Only a native ID identifies a replay; identical anonymous calls may be distinct.
         rc = json_equal(previous, fn) ? 0 : -1;
-    } else if (pv_oc_signature(id, fn, signature) || json_object_set(ids, id, native ? fn : json_null())) {
+    } else if (provider_oc_signature(id, fn, signature) || json_object_set(ids, id, native ? fn : json_null())) {
         rc = -1;
     } else {
         json_t *delta = json_pack("{s:[{s:I,s:s,s:s,s:O}]}", "tool_calls",
@@ -123,7 +123,7 @@ static int gemini_usage(json_t *meta, json_t **usage) {
     return 0;
 }
 
-int pv_gemini_event(Gpt *s, json_t *event) {
+int provider_gemini_event(Gpt *s, json_t *event) {
     if (s->failed) return -1;
     json_t *usage = NULL;
     if (!json_is_object(event) || !json_is_object(s->calls)) goto fail;

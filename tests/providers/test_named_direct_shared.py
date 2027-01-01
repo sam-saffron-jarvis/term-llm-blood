@@ -261,7 +261,7 @@ def chat_journey(fx):
         ('Change the marker after approval.', 'First marker applied.', draft, approved, b'y'),
         ('Consider a second marker change.', 'Second marker declined.', approved, denied, b'n'),
     )
-    args = [str(fx.binary), 'chat', '-p', fx.pin, '--no-session',
+    args = [str(fx.binary), 'chat', '-p', fx.pin, '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), args, fx.env, fx.workspace, 34, 160)) as tty:
@@ -275,17 +275,17 @@ def chat_journey(fx):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == original
             history.append(('user', prompt))
             body = fx.take(pending=1, launch=index == 0)
-            assert tool_names(body) == {'edit_file'} and conversation(body) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             body = fx.take(launch=False)
             output = receipt(body['messages'], ident, 'edit_file', action)
-            assert tool_names(body) == {'edit_file'} and conversation(body) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body) == history
             if decision == b'y':
-                assert output.startswith('Edited file:') and target.read_text(encoding='utf-8') == replacement
+                assert output.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == replacement
             else:
-                assert 'denied by user' in output.lower() and target.read_text(encoding='utf-8') == original
+                assert 'access denied' in output.lower() and target.read_text(encoding='utf-8') == original
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)

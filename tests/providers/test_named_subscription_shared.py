@@ -283,7 +283,7 @@ def chat_journey(fx):
     target = fx.workspace / 'chat-note.txt'
     draft, reviewed = 'status: draft', 'status: reviewed'
     target.write_text(draft + '\n', encoding='utf-8')
-    argv = [str(fx.binary), 'chat', '-p', CHAT.pin, '--no-session',
+    argv = [str(fx.binary), 'chat', '-p', CHAT.pin, '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 32, 140)) as tty:
@@ -300,17 +300,17 @@ def chat_journey(fx):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == draft + '\n'
             first = fx.take(CHAT, catalog=index == 0, pending=1)
             history.append(('user', prompt))
-            assert tool_names(first) == {'edit_file'} and conversation(first['messages']) == history
+            assert tool_names(first) == {'edit_file', 'manage_workspace'} and conversation(first['messages']) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             follow = fx.take(CHAT, discover=False)
-            assert tool_names(follow) == {'edit_file'} and conversation(follow['messages']) == history
+            assert tool_names(follow) == {'edit_file', 'manage_workspace'} and conversation(follow['messages']) == history
             result = receipt(follow['messages'], ident, 'edit_file', args)
             if decision == b'y':
-                assert result.startswith('Edited file:') and target.read_text(encoding='utf-8') == reviewed + '\n'
+                assert result.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == reviewed + '\n'
             else:
-                assert 'denied by user' in result.lower() and target.read_text(encoding='utf-8') == draft + '\n'
+                assert 'access denied' in result.lower() and target.read_text(encoding='utf-8') == draft + '\n'
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)

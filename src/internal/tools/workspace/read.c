@@ -50,7 +50,7 @@ bool workspace_relative(const char *s, bool dot) {
 int workspace_pin(const char *relative, char **absolute, const char **err) {
     *absolute = NULL;
     if (!workspace_relative(relative, false)) { *err = bad_path; return -1; }
-    return lt_child_pin(relative, absolute, err);
+    return tool_child_pin(relative, absolute, err);
 }
 
 /* The interactive team scheduler holds one consent-time descriptor at a time.
@@ -64,7 +64,7 @@ const char *workspace_read_root(int fd) {
 
 static const char *worker_root(int fd) {
     if (fd != 4) return NULL;
-    switch (lt_child_mode()) {
+    switch (tool_child_mode()) {
     case 4: return getenv("TERM_LLM_CHILD_ROOT");
     case 0: return sw_proc_workspace_root();
     default: return NULL;
@@ -149,21 +149,21 @@ static bool matches(const WorkspacePattern *pattern, const char *path, bool *can
 static bool validate(const char *name, json_t *args, bool scope_paths, const char **err) {
     json_t *def = workspace_tool_definition(name);
     if (!def) { *err = "unknown workspace read tool"; return false; }
-    int invalid = lt_validate(json_object_get(json_object_get(def, "function"), "parameters"), args, err);
+    int invalid = tool_validate(json_object_get(json_object_get(def, "function"), "parameters"), args, err);
     json_decref(def);
     if (invalid) return false;
     if (!scope_paths) return true;
     bool file = !strcmp(name, "read_file");
-    const char *path = lt_str(args, "path");
+    const char *path = tool_str(args, "path");
     if ((file || path) && !workspace_relative(path, !file)) { *err = bad_path; return false; }
     if (file) return true;
-    const char *p = lt_str(args, "pattern");
+    const char *p = tool_str(args, "pattern");
     if (!strcmp(name, "glob")) {
         WorkspacePattern pattern = {0};
         if (pattern_init(&pattern, p)) return true;
     } else {
         WorkspacePattern include = {0}, exclude = {0};
-        const char *i = lt_str(args, "include"), *e = lt_str(args, "exclude");
+        const char *i = tool_str(args, "include"), *e = tool_str(args, "exclude");
         if (p && strlen(p) <= WORKSPACE_GREP_PATTERN &&
             (!i || !*i || pattern_init(&include, i)) && (!e || !*e || pattern_init(&exclude, e)))
             return true;
@@ -206,7 +206,7 @@ static int open_inode(WorkspaceSearch *s, const char *path) {
     char full[PATH_MAX];
     int n = snprintf(full, sizeof full, "%s/%s", s->root, strcmp(path, ".") ? path : "");
     if (fstat(fd, &st) < 0 || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) ||
-        n < 0 || (size_t)n >= sizeof full || lt_config_read_protected(full, fd)) {
+        n < 0 || (size_t)n >= sizeof full || tool_config_read_protected(full, fd)) {
         close(fd);
         return -1;
     }
@@ -277,7 +277,7 @@ static void grep_file(WorkspaceSearch *s, const struct stat *info) {
         (s->exclude.n && filter(&s->exclude, s->path))) return;
     if (info->st_size > WORKSPACE_FILE_MAX) { s->oversized = true; return; }
     const char *ignored = NULL;
-    int fd = lt_child_open_read(s->rootfd, s->root, s->path, &ignored);
+    int fd = tool_child_open_read(s->rootfd, s->root, s->path, &ignored);
     if (fd < 0) { s->unreadable = true; return; }
     size_t len;
     size_t remaining = WORKSPACE_SEARCH_BYTES - s->searched;
@@ -379,7 +379,7 @@ static void search(WorkspaceSearch *s, size_t len, unsigned depth) {
 static char *walk_search(int rootfd, const char *root, const char *name, json_t *args, const char **err) {
     WorkspaceSearch *s = calloc(1, sizeof *s);
     if (!s) { *err = "out of memory"; return NULL; }
-    const char *p = lt_str(args, "pattern"), *base = lt_str(args, "path");
+    const char *p = tool_str(args, "pattern"), *base = tool_str(args, "path");
     s->root = root;
     s->rootfd = rootfd;
     s->regex = JS_UNDEFINED;
@@ -389,12 +389,12 @@ static char *walk_search(int rootfd, const char *root, const char *name, json_t 
         s->base_len = strlen(base);
     }
     if (s->grep) {
-        s->context = lt_int(args, "context_lines", 2);
-        s->max = (unsigned)lt_int(args, "max_results", 100);
+        s->context = tool_int(args, "context_lines", 2);
+        s->max = (unsigned)tool_int(args, "max_results", 100);
         s->names = json_is_true(json_object_get(args, "files_with_matches"));
         if (s->names) s->context = 0;
-        pattern_init(&s->include, lt_str(args, "include"));
-        pattern_init(&s->exclude, lt_str(args, "exclude"));
+        pattern_init(&s->include, tool_str(args, "include"));
+        pattern_init(&s->exclude, tool_str(args, "exclude"));
         if (!regex_init(s, p)) s->err = "invalid workspace regex or insufficient resources";
     } else {
         s->max = WORKSPACE_GLOB_MAX;
@@ -434,7 +434,7 @@ static char *walk_search(int rootfd, const char *root, const char *name, json_t 
 }
 
 char *workspace_tool_at(int fd, const char *root, const char *name, json_t *args, const char **err) {
-    if (!root || !lt_child_root_valid(fd, root)) { *err = bad_root; return NULL; }
+    if (!root || !tool_child_root_valid(fd, root)) { *err = bad_root; return NULL; }
     if (!validate(name, args, true, err)) return NULL;
     bool own_deadline = !cm_local_deadline_ms();
     if (own_deadline) {
@@ -444,10 +444,10 @@ char *workspace_tool_at(int fd, const char *root, const char *name, json_t *args
     }
     char *text = NULL;
     if (!strcmp(name, "read_file")) {
-        int input = lt_child_open_read(fd, root, lt_str(args, "path"), err);
+        int input = tool_child_open_read(fd, root, tool_str(args, "path"), err);
         if (input >= 0) { text = workspace_read_lines(input, args, err); close(input); }
     } else text = walk_search(fd, root, name, args, err);
-    if (text && (!lt_child_root_valid(fd, root) || cm_local_stop())) {
+    if (text && (!tool_child_root_valid(fd, root) || cm_local_stop())) {
         free(text);
         text = NULL;
         *err = "workspace read stopped or scope changed";
@@ -474,13 +474,13 @@ uint64_t term_workspace_read(const uint8_t *raw_op, size_t op_len, int64_t fd,
     if (name_len) memcpy(name, raw_name, name_len);
     const char *text = NULL, *err = "invalid workspace request";
     char *owned = NULL;
-    if (!strcmp(op, "open") && lt_child_mode() == 0 && team_fd < 0 && cap >= sizeof number) {
+    if (!strcmp(op, "open") && tool_child_mode() == 0 && team_fd < 0 && cap >= sizeof number) {
         char *cwd = args_len ? strndup((const char *)raw_args, args_len) : NULL;
         team_fd = workspace_pin(cwd, &team_root, &err);
         free(cwd);
         if (team_fd >= 0) { snprintf(number, sizeof number, "%d", team_fd); text = number; }
     } else if (!strcmp(op, "root") && fd >= 0 && fd == team_fd && team_root &&
-               lt_child_root_valid(team_fd, team_root)) {
+               tool_child_root_valid(team_fd, team_root)) {
         // Trusted, terminal-only build disclosure. Never use this path as a grant.
         text = team_root;
     } else if (!strcmp(op, "close") && fd >= 0 && fd == team_fd) {

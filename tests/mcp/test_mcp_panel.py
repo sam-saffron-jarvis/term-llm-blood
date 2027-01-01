@@ -2,7 +2,7 @@
 """Run with python3 -B tests/mcp/test_mcp_panel.py ./term-llm.
 
 Checks that Ctrl+T and /mcp open the MCP panel with the selected server and
-its tool names, that q and Esc close it without sending anything, and that
+its ready state, that Escape closes it without sending anything, and that
 opening, searching, and closing the panel never clobbers the chat draft.
 """
 
@@ -62,9 +62,11 @@ with tempfile.TemporaryDirectory(prefix="mcp-panel-") as tmp:
     log_path = Path(tmp) / "fixture.jsonl"
     args = ("--mcp", "demo", "--mcp-config", panel_config(log_path))
     with Chat(args=args, turns=[[answer] for answer in answers], gap=0) as s:
-        names = ("MCP", "demo", "add", "echo", "fail")
+        # Pinned Go dialog.go shows server state/count in the picker;
+        # commands_mcp.go reserves actual tool names for /mcp status tools.
+        names = ("MCP", "demo", "ready", "3 tools")
 
-        # Ctrl+T opens the panel with server and tool names; q closes it and
+        # Ctrl+T opens the picker with server status; Escape closes it and
         # the typed draft is still submitted verbatim.
         s.send("draft one")
         s.read(.15)
@@ -72,8 +74,8 @@ with tempfile.TemporaryDirectory(prefix="mcp-panel-") as tmp:
         s.send(b"\x14")
         expect_all(s, mark, names)
         assert len(s.requests) == 0, s.requests
-        s.send("q")
-        s.read(.2)
+        s.send(b"\x1b")
+        s.read(.25)
         assert len(s.requests) == 0, s.requests
         s.send("\r")
         s.expect(answers[0])
@@ -108,13 +110,11 @@ with tempfile.TemporaryDirectory(prefix="mcp-panel-") as tmp:
         mark = len(s.text)
         s.send(b"\x14")
         expect_all(s, mark, names)
-        s.send("/add")
-        s.read(.2)
+        # handlers_dialog.go routes printable keys (including q) to the filter.
+        s.send("q")
+        expect_all(s, mark, ("No matching servers",))
         s.send(b"\x1b")
         s.read(.25)
-        assert len(s.requests) == 2, s.requests
-        s.send("q")
-        s.read(.2)
         assert len(s.requests) == 2, s.requests
         s.send("\r")
         s.expect(answers[2])
@@ -124,13 +124,13 @@ with tempfile.TemporaryDirectory(prefix="mcp-panel-") as tmp:
         }, s.requests[2]["messages"]
         s.read(.15)
 
-        # /mcp opens the same panel, is never sent to the model, and q closes.
+        # /mcp opens the same picker, is never sent to the model, and Escape closes.
         mark = len(s.text)
         s.send("/mcp\r")
         expect_all(s, mark, names)
         assert len(s.requests) == 3, s.requests
-        s.send("q")
-        s.read(.2)
+        s.send(b"\x1b")
+        s.read(.25)
         assert len(s.requests) == 3, s.requests
         s.send("after slash\r")
         s.expect(answers[3])
@@ -155,6 +155,11 @@ with tempfile.TemporaryDirectory(prefix="mcp-panel-") as tmp:
             "role": "user", "content": "still fine"
         }, s.requests[4]["messages"]
 
+        mark = len(s.text)
+        s.send("/mcp status tools\r")
+        expect_all(s, mark, ("MCP Status", "demo__add", "demo__echo", "demo__fail"))
+        s.send(b"\x1b")
+        s.read(.25)
         assert SECRET not in s.text, s.text[-900:]
         assert s.quit() == 0, s.text
         assert len(s.requests) == 5, s.requests
@@ -163,4 +168,4 @@ with tempfile.TemporaryDirectory(prefix="mcp-panel-") as tmp:
     assert "tools/list" in seen, seen
     assert "tools/call" not in seen, seen
 
-print("OK: MCP panel via Ctrl+T and /mcp lists tools, closes with q/Esc, keeps draft")
+print("OK: MCP picker opens via Ctrl+T and /mcp, filters independently, and keeps drafts")

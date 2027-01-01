@@ -21,7 +21,7 @@ static void reply(struct evhttp_request *r, int code, const char *s, const char 
     evhttp_send_reply(r, code, NULL, b);
     evbuffer_free(b);
 }
-void px_error(struct evhttp_request *r, int code) {
+void proxy_error(struct evhttp_request *r, int code) {
     reply(r, code, "{\"error\":\"proxy request unavailable or not permitted\"}",
           "application/json");
 }
@@ -29,7 +29,7 @@ static void send_object(struct evhttp_request *r, int code, json_t *o) {
     char *s = o ? json_dumps(o, JSON_COMPACT) : NULL;
     json_decref(o);
     if (!s)
-        px_error(r, code >= 400 ? code : 500);
+        proxy_error(r, code >= 400 ? code : 500);
     else
         reply(r, code, s, "application/json");
     free(s);
@@ -58,11 +58,11 @@ static void admin_api(Proxy *p, struct evhttp_request *r, const char *path, int 
         if (download || (len == 8 && !strncmp(path, "requests", 8))) {
             json_t *filters = pr_filters(path[len] ? path + len + 1 : "");
             if (!filters)
-                return px_error(r, 400);
+                return proxy_error(r, 400);
             json_t *page = pr_history(p->db, filters, download ? 1000 : 50);
             json_decref(filters);
             if (!page)
-                return px_error(r, 500);
+                return proxy_error(r, 500);
             if (download)
                 evhttp_add_header(evhttp_request_get_output_headers(r), "Content-Disposition",
                                   "attachment; filename=proxy-requests.json");
@@ -70,13 +70,13 @@ static void admin_api(Proxy *p, struct evhttp_request *r, const char *path, int 
         }
     }
     if (strcmp(path, "callers"))
-        return px_error(r, 404);
+        return proxy_error(r, 404);
     json_t *body = read_object(r), *response = NULL;
     int code = 400;
     if (method == EVHTTP_REQ_POST)
-        response = px_issue(p, body, &code);
-    else if (method == EVHTTP_REQ_DELETE && px_keys(body, "id")) {
-        code = px_revoke(p, js_text(body, "id"));
+        response = proxy_issue(p, body, &code);
+    else if (method == EVHTTP_REQ_DELETE && proxy_keys(body, "id")) {
+        code = proxy_revoke(p, js_text(body, "id"));
         if (code == 200)
             response = json_pack("{s:b}", "ok", 1);
     }
@@ -97,45 +97,45 @@ static void handle(struct evhttp_request *r, void *opaque) {
     evhttp_add_header(out, "Cache-Control", "no-store");
     evhttp_add_header(out, "X-Content-Type-Options", "nosniff");
     if (p->draining)
-        return px_error(r, 503);
+        return proxy_error(r, 503);
     if (m == EVHTTP_REQ_GET && !strcmp(path, "/healthz"))
         return reply(r, 200, "ok\n", "text/plain");
     if (evhttp_find_header(h, "Origin") || evhttp_find_header(h, "Sec-Fetch-Site"))
-        return px_error(r, 403);
+        return proxy_error(r, 403);
     const char *auth = NULL;
     char hash[65];
     for (struct evkeyval *k = h->tqh_first; k; k = k->next.tqe_next)
         if (!strcasecmp(k->key, "Authorization")) {
             if (auth)
-                return px_error(r, 401);
+                return proxy_error(r, 401);
             auth = k->value;
         }
-    if (!auth || strncmp(auth, "Bearer ", 7) || !auth[7] || !px_digest(auth + 7, hash))
-        return px_error(r, 401);
+    if (!auth || strncmp(auth, "Bearer ", 7) || !auth[7] || !proxy_digest(auth + 7, hash))
+        return proxy_error(r, 401);
     if (!strncmp(path, "/_proxy/api/", 12)) {
         if (CRYPTO_memcmp(hash, p->admin, 64))
-            return px_error(r, 401);
+            return proxy_error(r, 401);
         return admin_api(p, r, path + 12, m);
     }
     json_t *grants = db_caller_lookup(p->db, hash);
     if (!grants)
-        return px_error(r, 401);
+        return proxy_error(r, 401);
     if (m == EVHTTP_REQ_GET && !strcmp(path, "/_proxy/client/v2/providers")) {
-        json_t *disc = px_discovery(p->cfg, grants, p->rev);
+        json_t *disc = proxy_discovery(p->cfg, grants, p->rev);
         json_decref(grants);
         return send_object(r, 200, disc);
     }
     size_t i;
     json_t *route;
     json_array_foreach(json_object_get(p->cfg, "routes"), i, route) {
-        const char *suffix = px_match(route, proxy_relay_verb(m), path);
-        if (suffix && px_has(grants, js_text(route, "name"))) {
+        const char *suffix = proxy_match(route, proxy_relay_verb(m), path);
+        if (suffix && proxy_has(grants, js_text(route, "name"))) {
             json_decref(grants);
-            return px_forward(p, r, route, suffix, proxy_relay_verb(m), hash);
+            return proxy_forward(p, r, route, suffix, proxy_relay_verb(m), hash);
         }
     }
     json_decref(grants);
-    px_error(r, 403);
+    proxy_error(r, 403);
 }
 // The listener and all immutable state are prepared on the main thread. No libevent
 // object is driven by multiple threads. A thread owns each connection until close.
@@ -147,7 +147,7 @@ uint64_t term_proxy(const uint8_t *wire, size_t n) {
     int ok = port >= 1 && port <= 65535 && !strcmp(js_text(o, "host"), "127.0.0.1") &&
              json_is_true(json_object_get(o, "health"));
     json_decref(o);
-    return ok ? px_health(port) : 0;
+    return ok ? proxy_health(port) : 0;
 }
 static int build(Proxy *p, int listener, int index) {
     p->shard = index;
@@ -189,7 +189,7 @@ uint64_t term_proxy_shards_init(const uint8_t *wire, size_t n) {
     int listener = proxy_shard_listener(port);
     if (listener < 0)
         return 0;
-    if (strcmp(js_text(opts, "auth"), "bearer") || !px_init(p, opts) || !proxy_wal(p->db) ||
+    if (strcmp(js_text(opts, "auth"), "bearer") || !proxy_init(p, opts) || !proxy_wal(p->db) ||
         !proxy_writer_init(p->db,0))
         return 9;
     json_decref(opts);

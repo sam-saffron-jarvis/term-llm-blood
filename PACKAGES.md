@@ -28,15 +28,19 @@ directory and its row get out of step.
 | `internal/app/serve/completions` | `internal/app/serve` | The `/v1/chat/completions` endpoint |
 | `internal/app/serve/jobs` | Same | Jobs server, scheduler and API |
 | `internal/app/serve/jobs/runner` | `internal/app/serve/jobs` | Runs jobs that use a named agent |
+| `internal/app/serve/sessioninputs` | Same | Shared session prompt resolution |
 | `internal/app/serve/sessions` | `internal/app/serve` | Web sessions, runs, replay and recovery |
 | `internal/app/serve/uploads` | `internal/app/serve` | Web attachments |
 | `internal/app/serve/webagents` | Same | Agents in the web UI |
 | `internal/app/transcribe` | Same | The `transcribe` command |
+| `internal/classify` | Same | Classifier selection and the System One request and response shapes |
+| `internal/classify/transport` | Same | Classification HTTP exchange, credentials and retries |
 | `internal/codemode` | Same | Code Mode: QuickJS cells and their tool bridge |
 | `internal/config` | Same | YAML configuration and the `config` command |
 | `internal/doctor` | Same | The `doctor` command |
 | `internal/edit` | Same | The `edit` command and edit application |
 | `internal/embedding` | Same | The `embed` command and embedding requests |
+| `internal/emoji` | Same | Local Unicode emoji catalog search |
 | `internal/guardian` | Same | Automatic review of tool and shell actions |
 | `internal/image` | Same | The `image` command and image providers |
 | `internal/jobs` | Same | The `jobs` client command |
@@ -66,20 +70,27 @@ directory and its row get out of step.
 | `internal/proxyclient` | Same | Inference through a delegated credential proxy |
 | `internal/render/markdown` | Same | Markdown to terminal text |
 | `internal/render/markdown/highlight` | `internal/render/markdown` | Syntax highlighting, one file per language |
+| `internal/search` | Same | External web search providers and shared web transport |
 | `internal/serveui` | Same | Embedded web UI assets (generated) |
+| `internal/shellcmd` | Same | Shell command words and allow-pattern matching |
 | `internal/session` | Same | Session history and the `sessions` command |
 | `internal/session/continuity` | `internal/session` | Chat journal, compaction, branches and crash recovery |
 | `internal/session/export` | Same | Session export |
 | `internal/session/migrate` | `internal/session` | Session schema upgrades |
+| `internal/session/recall` | Same | Bounded current-session conversation recall |
 | `internal/session/store` | `internal/session` | Session database reads and writes |
+| `internal/share` | Same | Session sharing provider protocol |
 | `internal/skills` | Same | Skills and the `skills` command |
 | `internal/sqliteutil` | Same | SQLite schema, copying and integrity checks; the `db` command |
 | `internal/swarm` | Same | The `swarm` command |
 | `internal/termimage` | Same | Images in the terminal |
 | `internal/tools` | Same | Local tools, their catalog and approvals |
+| `internal/tools/agentdelivery` | Same | Child completion barrier and eager delivery policy |
+| `internal/tools/agentnotice` | Same | Host-authored child lifecycle notices |
 | `internal/tools/agentrun` | Same | Subagents: spawning, steering and supervision |
 | `internal/tools/agentrun/builder` | `internal/tools/agentrun` | Build workers on private workspace copies |
 | `internal/tools/jobtools` | `internal/tools` | `queue_agent` and `wait_for_jobs` |
+| `internal/tools/sessionrecall` | Same | Turn-bound session search and read tool schemas |
 | `internal/tools/workspace` | `internal/tools` | Approved workspace readers |
 | `internal/tui/chat` | Same | Chat screen, composer and key handling |
 | `internal/tui/chat/footer` | `internal/tui/chat` | Chat footer |
@@ -88,3 +99,4 @@ directory and its row get out of step.
 | `internal/ui/info` | `internal/ui` | Scrolling information viewer |
 | `internal/ui/tooldisplay` | `internal/ui` | Tool call and approval summaries |
 | `internal/usage` | Same | The `usage` command |
+| `internal/worktree` | Same | Git worktrees, previews, and promotion |

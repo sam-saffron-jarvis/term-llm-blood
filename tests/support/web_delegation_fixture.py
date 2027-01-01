@@ -1,6 +1,6 @@
 """Installed browser-agent pair and real loopback Chat Completions oracle.
 
-The B6a harness owns the short private /tmp root, environment, and executable.
+The web agent harness owns the short private /tmp root, environment, and executable.
 This fixture never provides the worker's nonce until its actual scoped read
 receipt appears in the worker request, nor answers the parent with that nonce
 until the matched spawn receipt contains the worker's actual final message.
@@ -15,24 +15,24 @@ import threading
 import time
 
 from web_agent_fixture import (
-    MODEL as B6A_MODEL, READ_FILE, READ_ID, Fixture as B6AFixture, last_user, receipt, text_content,
+    MODEL as WEB_AGENT_MODEL, READ_FILE, READ_ID, Fixture as WebAgentFixture, last_user, receipt, text_content,
     tool_call, tool_names,
 )
 
-PARENT_AGENT = 'fixture-b6c-parent'
-CHILD_AGENT = 'fixture-b6c-child'
-MISSING_AGENT = 'fixture-b6c-missing'
-PARENT_MODEL = 'b6c-coordinator'
-CHILD_MODEL = 'b6c-evidence-reader'
-PARENT_SYSTEM = 'Synthetic B6c coordinator: inspect the repository and delegate evidence collection.'
-CHILD_SYSTEM = 'Synthetic B6c evidence reader: independently verify a scoped repository fact.'
+PARENT_AGENT = 'fixture-delegation-parent'
+CHILD_AGENT = 'fixture-delegation-child'
+MISSING_AGENT = 'fixture-delegation-missing'
+PARENT_MODEL = 'coordinator'
+CHILD_MODEL = 'evidence-reader'
+PARENT_SYSTEM = 'Synthetic delegation coordinator: inspect the repository and delegate evidence collection.'
+CHILD_SYSTEM = 'Synthetic delegation evidence reader: independently verify a scoped repository fact.'
 CHILD_FILE = 'delegated-evidence.txt'
 ATTACHMENT_FILE = 'browser-sample.txt'
 SPAWN_PROMPT = 'Inspect this repository and delegate the second evidence read to the installed reader.'
 CONTINUE_PROMPT = 'Continue this session and repeat the verified child evidence without using a tool.'
 CHILD_PROMPT = f'Read only line 2 of {CHILD_FILE} and report the evidence.'
-SPAWN_ID = 'call_b6c_spawn'
-CHILD_READ_ID = 'call_b6c_child_read'
+SPAWN_ID = 'call_spawn'
+CHILD_READ_ID = 'call_child_read'
 CHILD_ARGS = {'path': CHILD_FILE, 'start_line': 2, 'end_line': 2}
 READ_ARGS = {'path': READ_FILE}
 SPAWN_ARGS = {'agent_name': CHILD_AGENT, 'prompt': CHILD_PROMPT}
@@ -52,7 +52,7 @@ _FAILURES = {
 
 def _sse(reply, index, model):
     def event(delta, finish=None):
-        frame = dict(id=f'chatcmpl-b6c-{index}', object='chat.completion.chunk',
+        frame = dict(id=f'chatcmpl-{index}', object='chat.completion.chunk',
                      created=1700000000, model=model,
                      choices=[dict(index=0, delta=delta, finish_reason=finish)])
         return ('data: ' + json.dumps(frame) + '\n\n').encode()
@@ -73,13 +73,13 @@ def _sse(reply, index, model):
     yield b'data: [DONE]\n\n'
 
 
-class Fixture(B6AFixture):
+class Fixture(WebAgentFixture):
     """Successful parent read/spawn and worker read by default.
 
     `hold_child` blocks the first worker response before any tool is emitted.
     Cancellation/timeout tests can verify the upstream closed without releasing
     it. `attachment` requires a real text upload on the first parent turn.
-    `prior` installs a B6a-compatible parent without spawn configured.
+    `prior` installs a compatible parent without spawn configured.
     """
 
     def __init__(self, reply=None, *, hold_child=False, attachment=False, scenario='success',
@@ -125,13 +125,13 @@ class Fixture(B6AFixture):
                              if self.scenario == 'success' else _FAILURES.get(self.scenario, ('', ''))[0])
         self.continue_answer = f'Earlier verified child evidence: {self.child_value}.'
         config = self.config.read_text(encoding='utf-8')
-        config = config.replace(f'    model: {B6A_MODEL}\n', f'    model: {PARENT_MODEL}\n')
+        config = config.replace(f'    model: {WEB_AGENT_MODEL}\n', f'    model: {PARENT_MODEL}\n')
         if self.scenario != 'prior':
             config = config.replace('  ollama:\n', f'  ollama:\n    allowed_models: [{PARENT_MODEL}, {CHILD_MODEL}]\n')
             config += (f'agents:\n  preferences:\n    {CHILD_AGENT}:\n'
                        f'      max_turns: 3\n      allowed_models: ["ollama:{CHILD_MODEL}"]\n')
         self.config.write_text(config, encoding='utf-8')
-        parent_yaml = (f'name: {self.agent}\ndescription: Synthetic installed B6c coordinator\n'
+        parent_yaml = (f'name: {self.agent}\ndescription: Synthetic installed delegation coordinator\n'
                        f'provider: ollama\nmodel: {PARENT_MODEL}\nmax_turns: 5\n'
                        f'tools: {{enabled: {json.dumps(self._enabled)}}}\n')
         if self.scenario != 'prior':
@@ -147,7 +147,7 @@ class Fixture(B6AFixture):
         self.child_bundle = self.bundle.with_name(CHILD_AGENT)
         self.child_bundle.mkdir(mode=0o700)
         (self.child_bundle / 'agent.yaml').write_text(
-            f'name: {CHILD_AGENT}\ndescription: Synthetic installed B6c evidence reader\n'
+            f'name: {CHILD_AGENT}\ndescription: Synthetic installed delegation evidence reader\n'
             f'provider: ollama\nmodel: {CHILD_MODEL}\nmax_turns: 4\n'
             f'allowed_models: ["ollama:{CHILD_MODEL}"]\ntools: {{enabled: [read_file]}}\n', encoding='utf-8')
         (self.child_bundle / 'system.md').write_text(CHILD_SYSTEM + '\n', encoding='utf-8')

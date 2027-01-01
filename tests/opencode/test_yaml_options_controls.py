@@ -19,8 +19,8 @@ RESERVED = 'gemini-fixture-unpinned-91'
 REVIEWER = 'zircon-reviewer-unapproved-91'
 PROMPT = 'Check this synthetic delegated request.'
 REPLY = 'Synthetic delegated request completed.'
-DIRECT_KEY = 'synthetic-b8j-direct-unused'
-PRIVATE_ERROR = 'synthetic-b8j-private-peer-error'
+DIRECT_KEY = 'synthetic-direct-unused'
+PRIVATE_ERROR = 'synthetic-private-peer-error'
 TOKEN = 'sk-tlp-' + '76543210fedcba98' * 4
 TAG = 'offline.boundary-1'
 DISCOVERY = ('GET', '/_proxy/client/v2/providers')
@@ -76,7 +76,7 @@ def ask(f, public, label, expected, *, selected=SELECTOR, metadata=False, turns=
     backup = resp(REPLY)
     f.turns[:] = [*turns, backup]
     result = subprocess.run(
-        [f.binary, 'ask', '--text', '--no-session', '--no-search', '--no-spinner',
+        [f.binary, 'ask', '--porcelain', '--no-session', '--no-search', '--no-spinner',
          '--skills', 'none', '--approval', approval, '--tools', tools,
          '-p', f'opencode-go:{selected}', PROMPT],
         cwd=f.root, env=f.env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=5,
@@ -142,7 +142,7 @@ def guardian_controls(f, public):
     target.write_bytes(b'Unchanged synthetic note.\n')
     before = target.read_bytes(), target.stat().st_mtime_ns
     proposal = rcall('write_file', {'path': target.name, 'content': 'Unapproved write.\n'},
-                     ident='call_b8j_boundary')
+                     ident='call_boundary')
     ask(f, public, 'foreground route cannot grant the disallowed Guardian model', (),
         approval='auto', tools='write_file', error='auto approval unavailable')
     offered, follow = ask(f, public, 'explicit prompt mode does not apply a noninteractive write',
@@ -150,7 +150,7 @@ def guardian_controls(f, public):
                           tools='write_file')
     assert any(tool['name'] == 'write_file' for tool in offered['tools'])
     receipt, = [item for item in follow['input'] if item['type'] == 'function_call_output']
-    assert receipt['call_id'] == 'call_b8j_boundary' and 'interactive approval required' in receipt['output'].lower()
+    assert receipt['call_id'] == 'call_boundary' and 'interactive approval required' in receipt['output'].lower()
     assert (target.read_bytes(), target.stat().st_mtime_ns) == before
     first, second = (post['headers'].get('x-opencode-session') for post in f.posts)
     assert first and first == second

@@ -23,8 +23,8 @@ from web_chat_fixture import payload
 
 MODEL = 'deepseek-v4-flash'
 PROVIDER = 'zen:' + MODEL
-KEY = 'synthetic-b8c-shared-key'
-WEB_TOKEN = 'synthetic-b8c-private-web-token'
+KEY = 'synthetic-shared-key'
+WEB_TOKEN = 'synthetic-private-web-token'
 ROOT = '/custom/shared/zen'
 COMMAND = 'printf fixture > must-not-run'
 
@@ -284,7 +284,7 @@ def check_web_policy(f):
 
 
 def check(source):
-    with tempfile.TemporaryDirectory(prefix='b8c-shared-', dir='/tmp') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='shared-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Peer) as peer:
         f = Fixture(Path(tmp), source, peer)
         worker = threading.Thread(target=peer.serve_forever, args=(0.02,), daemon=True)

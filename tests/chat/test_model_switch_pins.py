@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+
+from developer_context_fixture import authored_user
 import pty
 import re
 import select
@@ -61,6 +63,8 @@ def provider():
                 self.send_error(404)
                 return
             users = [msg["content"] for msg in body["messages"] if msg["role"] == "user"]
+            if len(users) == 1:
+                users[0] = authored_user(users[0])
             if not users or users[-1] not in ANSWERS:
                 self.send_error(400)
                 return
@@ -216,7 +220,7 @@ agents:
 
 
 def check(binary, *, children):
-    with tempfile.TemporaryDirectory(prefix="a40-pins-") as directory, provider() as first, provider() as other:
+    with tempfile.TemporaryDirectory(prefix="pins-") as directory, provider() as first, provider() as other:
         root = Path(directory).resolve()
         first_url, first_requests = first
         other_url, other_requests = other
@@ -256,7 +260,12 @@ def check(binary, *, children):
             messages = body["messages"]
             system, = [m["content"] for m in messages if m["role"] == "system"]
             systems.append(system)
-            expected.append(("user", prompt))
+            if not expected:
+                first_user, = (m["content"] for m in messages if m["role"] == "user")
+                assert authored_user(first_user) == prompt, first_user
+                expected.append(("user", first_user))
+            else:
+                expected.append(("user", prompt))
             assert [(m["role"], m["content"]) for m in messages if m["role"] != "system"] == expected, messages
             functions = {tool["function"]["name"] for tool in body.get("tools", [])}
             assert ("spawn_agent" in functions) == children, functions

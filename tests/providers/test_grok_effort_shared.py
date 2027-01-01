@@ -30,8 +30,8 @@ NEARBY = 'nearby'
 MODEL = 'grok-4.6'
 HIGH, LOW = MODEL + '-high', MODEL + '-low'
 ALLOWED = [MODEL, HIGH, LOW]
-TOKEN = 'synthetic-b8m-shared-delegated'
-DECOY = 'synthetic-b8m-shared-nearby'
+TOKEN = 'synthetic-shared-delegated'
+DECOY = 'synthetic-shared-nearby'
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/scoped/main'
 CATALOG, RESPONSES = MOUNT + '/models', MOUNT + '/responses'
@@ -222,7 +222,7 @@ def web_journey(fx):
 
         # A fresh session must inherit neither history nor file authority.
         prompt = 'Do not run the unsolicited tool.'
-        fx.replies.append(tool_events('read_file', {'path': fx.read_path.name}, 'call_b8m_web_denied'))
+        fx.replies.append(tool_events('read_file', {'path': fx.read_path.name}, 'call_web_denied'))
         with post(prompt, fresh=True) as response:
             result = finish(events(response), 'response.failed')
         assert not any(row['type'].startswith(('response.approval.', 'response.tool_exec.')) for row in result)
@@ -237,7 +237,7 @@ def chat_journey(fx):
     target = fx.workspace / 'chat-note.txt'
     original, replacement = 'status: draft', 'status: updated'
     target.write_text(original + '\n', encoding='utf-8')
-    argv = [str(fx.binary), 'chat', '-p', f'{PROVIDER}:{LOW}', '--no-session',
+    argv = [str(fx.binary), 'chat', '-p', f'{PROVIDER}:{LOW}', '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     actions = ((b'n', 'Consider updating the marker.', 'No change made.'),
                (b'y', 'Update the marker now.', 'Approved change made.'))
@@ -245,7 +245,7 @@ def chat_journey(fx):
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 32, 140)) as tty:
         tty.expect_idle(timeout=5)
         for i, (decision, prompt, reply) in enumerate(actions):
-            ident = f'call_b8m_chat_{i}'
+            ident = f'call_chat_{i}'
             arguments = dict(path=target.name, old_text=original, new_text=replacement)
             fx.replies.extend((tool_events('edit_file', arguments, ident), resp(reply)))
             tty.send((prompt + '\r').encode())
@@ -254,8 +254,8 @@ def chat_journey(fx):
             body = fx.take('low', pending=1)
             history.append(('user', prompt))
             assert conversation(body) == history
-            tool, = body['tools']
-            assert tool['type'] == 'function' and tool['name'] == 'edit_file'
+            assert sorted(t['name'] for t in body['tools']) == ['edit_file', 'manage_workspace']
+            assert all(t['type'] == 'function' for t in body['tools'])
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
@@ -267,10 +267,10 @@ def chat_journey(fx):
             assert call['call_id'] == receipt['call_id'] == ident
             assert call['name'] == 'edit_file' and json.loads(call['arguments']) == arguments
             if decision == b'y':
-                assert receipt['output'].startswith('Edited file:')
+                assert receipt['output'].startswith(f'Edited {target.resolve()}:')
                 assert target.read_text(encoding='utf-8') == replacement + '\n'
             else:
-                assert 'denied by user' in receipt['output'].lower()
+                assert 'access denied' in receipt['output'].lower()
                 assert target.read_text(encoding='utf-8') == original + '\n'
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
@@ -284,7 +284,7 @@ def exec_journey(fx):
     assert blocked.returncode != 0 and not blocked.stdout and 'non-interactive' in blocked.stderr, blocked
     fx.idle()
     fx.replies.append(tool_events('suggest_commands', {'suggestions': [
-        {'command': COMMAND, 'explanation': 'Preview only.', 'likelihood': 9}]}, 'call_b8m_suggest'))
+        {'command': COMMAND, 'explanation': 'Preview only.', 'likelihood': 9}]}, 'call_suggest'))
     result = fx.run('exec', '--print-only', '-n', '1', '-p', pin, prompt)
     assert result.returncode == 0 and result.stdout == COMMAND + '\n', result
     body = fx.take('low')

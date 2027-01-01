@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: report only outermost unknown keys, in YAML source order."""
+"""Report only outermost unknown keys, in YAML source order."""
 
 import json
 from pathlib import Path
@@ -20,7 +20,7 @@ exec: {unmatched_exec_option: fixture, suggestions: 4}
 
 
 def check(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-outer-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="outer-") as tmp:
         root = Path(tmp).resolve()
         env = {
             "PATH": "/usr/bin:/bin",

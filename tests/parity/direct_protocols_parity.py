@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Standalone B8e differential: python3 -B tests/parity/direct_protocols_parity.py ABS_BINARY go|b8d|b8e.
+"""Standalone direct-protocol differential: python3 -B tests/parity/direct_protocols_parity.py ABS_BINARY go|previous|current.
 
-The Go and B8e executables use the same direct-base config, CLI flags and
-scripted wire events. B8d requires the absent SDK for the same requests.
+The Go and current executables use the same direct-base config, CLI flags and
+scripted wire events. The previous build requires the absent SDK for the same requests.
 This comparison covers protocol and semantic request fields, not byte-for-byte
 JSON, generated session IDs, or a live service.
 """
@@ -18,7 +18,7 @@ from subprocess import CompletedProcess
 
 sys.dont_write_bytecode = True
 from opencode_fixture import OC, gem, rcall, resp
-from direct_parity import b8d_switches, sdk_only
+from direct_parity import live_switches, sdk_only
 from test_model_switch_guardian import Chat
 import test_direct_chat as chat_fixture
 import test_direct_controls as old_controls
@@ -30,10 +30,10 @@ CASES = (
     ('responses', 'muse-spark-preview-44', '/v1/responses', resp),
     ('gemini', 'gemini-future-44', '/v1/models/gemini-future-44:streamGenerateContent?alt=sse', gem),
 )
-CALL = 'call_b8e_read'
+CALL = 'call_protocol_read'
 READ_PROMPT = 'Read parity-note.txt with read_file.'
 TEXT_PROMPT = 'Check the direct Gemini fixture.'
-REPLY = 'B8e direct proof complete.'
+REPLY = 'Direct proof complete.'
 
 
 def standalone(f, binary):
@@ -158,7 +158,7 @@ def drive(binary, mode, protocol, model, endpoint, encode):
             (f.root / arguments['path']).write_text(nonce + '\n', encoding='utf-8')
         turns = [read_events(arguments), encode(REPLY)] if read else [encode(REPLY)]
         result, trace = submit(f, mode, model, prompt, turns, read)
-        if mode == 'b8d':
+        if mode == 'previous':
             requires_sdk(result, trace)
             assert not f.posts and f.turns == turns
             print(f'{mode} {model}: SDK required before I/O')
@@ -208,7 +208,7 @@ def drive(binary, mode, protocol, model, endpoint, encode):
         print(f'{mode} {model}: {routes}; {"verified read receipt; " if read else ""}answer verified')
 
 
-def b8e_switches(chat, f):
+def protocol_switches(chat, f):
     # Selecting an allowed ID at launch and switching to it from a different
     # binding are separate permissions. A same-key selection still needs the
     # SDK before I/O; a cross-key switch cannot acquire an unpinned route.
@@ -218,37 +218,37 @@ def b8e_switches(chat, f):
         chat.send('This route needs the adapter.')
         chat.expect(SDK_ERROR)
         assert len(f.requests) == 4
-    b8d_switches(chat, f)  # Switches to the other provider after the old probes.
+    live_switches(chat, f)  # Switches to the other provider after the old probes.
     for _, model, _, _ in CASES:
         chat.send(f'/model opencode-go:{model}')
         chat.expect('model has no supported native OpenCode route')
         assert len(f.requests) == 4
 
 
-def b8e_gaps(binary):
-    # These are B8e's scope boundaries, not permanent capability assertions.
+def protocol_gaps(binary):
+    # These are the current build's scope boundaries, not permanent capability assertions.
     with OC(binary) as f:
         standalone(f, binary)
-        f.env['B8E_FIXTURE_KEY'] = f.token
+        f.env['DIRECT_FIXTURE_KEY'] = f.token
         for model, config in (
             ('future-fixture-44', {'scoped': True}),
             ('catalog-responses-44', {'scoped': True}),
             ('catalog-gemini-44', {'scoped': True}),
             ('catalog-messages-44', {'scoped': True}),
-            ('muse-spark-preview-44', {'key': '${B8E_FIXTURE_KEY}'}),
+            ('muse-spark-preview-44', {'key': '${DIRECT_FIXTURE_KEY}'}),
             ('gemini-future-44', {'headers': '    headers:\n      X-Goog-Api-Client: synthetic-configured\n'}),
             ('gemini-future-44', {'scoped': True, 'key': 'synthetic-direct-only'}),
             ('muse-spark-preview-44', {'scoped': True, 'key': 'synthetic-direct-only'}),
         ):
             configure(f, model, **config)
-            result, trace = submit(f, 'b8e', model, TEXT_PROMPT, [])
+            result, trace = submit(f, 'current', model, TEXT_PROMPT, [])
             requires_sdk(result, trace)
 
         # Credentials in managed headers are a hard policy refusal, not
-        # an SDK-only setting. Match the native B8d Chat preflight failure.
+        # an SDK-only setting. Match the native previous Chat preflight failure.
         for _, model, _, _ in CASES:
             configure(f, model, headers='    headers:\n      X-Goog-Api-Key: synthetic-configured\n')
-            result, trace = submit(f, 'b8e', model, TEXT_PROMPT, [])
+            result, trace = submit(f, 'current', model, TEXT_PROMPT, [])
             assert result.returncode == 1 and trace == [], (model, result, trace)
             assert SDK_ERROR not in result.stdout + result.stderr
             assert json.loads(result.stderr) == {
@@ -282,14 +282,14 @@ def b8e_gaps(binary):
         allowed = ', '.join(model for _, model, _, _ in CASES)
         f.config.write_text(config.replace(f'{chat_fixture.ALTERNATE}]',
                                            f'{chat_fixture.ALTERNATE}, {allowed}]'), encoding='utf-8')
-        chat_fixture.guardian(f, b8e_switches)
-    print('b8e scope: delegated/unsupported config and inherited Guardian/rebind checks passed')
+        chat_fixture.guardian(f, protocol_switches)
+    print('Current scope: delegated/unsupported config and inherited Guardian/rebind checks passed')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8d', 'b8e'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -297,8 +297,8 @@ def main():
         parser.error('ABS_BINARY must be an absolute path to the executable')
     for case in CASES:
         drive(args.binary, args.mode, *case)
-    if args.mode == 'b8e':
-        b8e_gaps(args.binary)
+    if args.mode == 'current':
+        protocol_gaps(args.binary)
 
 
 if __name__ == '__main__':

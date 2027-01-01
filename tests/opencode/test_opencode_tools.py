@@ -18,12 +18,12 @@ def check(binary):
         (f.root / args["path"]).write_text(file_line + "\n", encoding="utf-8")
         f.turns = [call("read_file", args, ident=call_id, reasoning=reasoning), answer(final)]
         r = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:deepseek-v4.1-flash-max", "Read line 1 of notes.txt.",
         )
         assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
         assert reasoning not in r.stdout and reasoning not in r.stderr, (r.stdout, r.stderr)
-        assert r.stdout == final + "\n", r.stdout
+        assert r.stdout == final + "\n\n", r.stdout
 
         assert len(f.posts) == 2, f.requests
         first, followup = f.posts

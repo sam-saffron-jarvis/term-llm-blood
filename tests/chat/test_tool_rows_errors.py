@@ -13,7 +13,7 @@ from chat_session_fixture import OfflineChat
 TOOL = "read_file"
 MISSING = "unavailable.rb"
 PRESENT = "fare.rb"
-BODY = "A10-FILE-BODY-SENTINEL"
+BODY = "FILE-BODY-SENTINEL"
 PROMPT = "Try the two workspace reads in order."
 ANSWER = "The second read completed."
 
@@ -79,6 +79,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"Usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="blood-a10-errors-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-errors-") as tmp:
         check(Path(sys.argv[1]), Path(tmp).resolve())
     print("OK: failed and successful read rows persist in order without exposing results")

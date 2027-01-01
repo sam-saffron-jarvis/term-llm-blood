@@ -1,0 +1,178 @@
+namespace tui.chat
+
+priv fn branching_warning(s: app.chat.State, ctx: CommandContext, call: SlashCall) -> str
+needs { mcp.Native, codemode.Native, swarm.Native } {
+    if s.busy || ctx.active_children || codemode.has_chat_cells(s) || !session.continuity.branch_idle(s) {
+        return "Cannot switch paths while work is active."
+    }
+    if !s.queued.is_empty() || !s.held.is_empty() || (!s.edit.text.is_empty() && s.edit.text.trim() != call.input) {
+        return "Wait for queued messages or finish the draft before switching paths."
+    }
+    if !s.attached.is_empty() {
+        return if call.name == "thread" { "Start the thread before attaching files or images." }
+            else { "Create the fork before attaching files or images." }
+    }
+    ""
+}
+
+priv fn handle_fork(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, std.sys.Env } {
+    let warning = branching_warning(s, ctx, call)
+    if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+    if !warning.is_empty() { s.notice = warning.clone(); return .Ok(.Handled) }
+    match session.continuity.branch_fork(mut s) {
+        .Ok(through) => s.notice = "Forked through turn $through. Original kept; no tools replayed.",
+        .Err(message) => { s.notice = app.chat.command_label(message); return .Ok(.Handled) },
+    }
+    codemode.chat_lifecycle_stop(mut s, true)
+    if call.raw_args.is_empty() { return .Ok(.Handled) }
+    .Ok(.Send(call.raw_args.clone()))
+}
+
+priv fn handle_undo(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, std.sys.Env } {
+    transcript_command(mut s, ctx, call, "/undo")
+}
+
+priv fn handle_redo(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, std.sys.Env } {
+    transcript_command(mut s, ctx, call, "/redo")
+}
+
+priv fn transcript_command(mut s: app.chat.State, ctx: CommandContext, call: SlashCall, command: str) -> Result<CommandResult,str>
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, std.sys.Env } {
+    if !call.args.is_empty() {
+        if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+        s.notice = "Usage: $command"
+        return .Ok(.Handled)
+    }
+    if s.busy || ctx.active_children || codemode.has_chat_cells(s) || !session.continuity.branch_idle(s) {
+        s.notice = "Cannot ${call.name} while work is active."
+        return .Ok(.Handled)
+    }
+    if !s.queued.is_empty() || !s.held.is_empty() || (!s.edit.text.is_empty() && s.edit.text.trim() != call.input) {
+        s.notice = "Finish pending input before changing the transcript."
+        return .Ok(.Handled)
+    }
+    if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+    session.continuity.undo_redo(mut s, command == "/redo")
+    .Ok(.Handled)
+}
+
+priv enum ThreadChoice { Cancel, Exit, Clean, Useful, Focus(str) }
+
+// Keep the context choice and focus editor local; nothing is copied or sent
+// until the user selects a path. A pasted string cannot select a picker item.
+priv fn thread_dialog(mut s: app.chat.State, ctx: CommandContext, count: u64) -> Result<ThreadChoice,str>
+needs { mcp.Native, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let items: Vec<PickerItem> = [PickerItem { label: "Start clean", detail: "Start without additional conversation context" }]
+    if count > 0 {
+        items.push(PickerItem { label: "Include useful context", detail: "Include recent filtered dialogue as local path notes" })
+        items.push(PickerItem { label: "Include specific context…", detail: "Focus the notes on matching dialogue" })
+    }
+    if mcp.Native.prompt() == 0 { return .Err("Cannot clear pending path selection input.") }
+    let previous = s.previous.clone()
+    defer { s.previous = ""; s.prior_caret = "" }
+    let _ = ui.write("\x1b[?25l")?
+    let selected: u64 = 0
+    let focusing = false
+    let focus = app.chat.Edit {}
+    let painted = ui.ui_size()
+    loop {
+        let size = ui.ui_size()
+        if size.cols != painted.cols || size.rows != painted.rows { previous = "" }
+        painted = size
+        let cols = std.num.max(1, size.cols.to_u64())
+        let height = size.rows.to_u64()
+        let readable = cols >= 32 && height >= (if focusing { 3 } else { 2 })
+        let lines: Vec<str> = [ui.style("strong", if readable { "Start a New Path" } else { "Enlarge to select a path" }, s.color)]
+        if readable {
+            if focusing {
+                lines.push("Describe what the new path should retain…")
+                lines.push("❯ ${app.chat.command_label(focus.text)}")
+            } else { lines.append_move(picker_rows(items.view_of(), selected, cols, height - 1, s.color)) }
+            if height > lines.len() { lines.push(ui.style("muted", "Enter to select · Esc to cancel", s.color)) }
+        }
+        let frame = screen_frame(lines.view_of(), cols)
+        let _ = ui.info.draw(frame, previous)?
+        previous = move frame
+        let ready = ui.await_input(ctx.watcher, size) catch { std.sys.IoError { .. } => return .Ok(.Exit) }
+        if ready.is_none() { return .Ok(.Exit) }
+        if ready is .Some(false) { continue }
+        let key = chat_key()?
+        if key == "<eof>" { return .Ok(.Exit) }
+        if key == "<ctrl-c>" || (!focusing && key == "q") { return .Ok(.Cancel) }
+        if key == "<esc>" {
+            if !focusing { return .Ok(.Cancel) }
+            focusing = false
+            continue
+        }
+        let now = ui.ui_size()
+        if !readable || now.cols != size.cols || now.rows != size.rows { continue }
+        if key == "<enter>" || (!focusing && key == "<tab>") {
+            if focusing {
+                if !focus.text.trim().is_empty() { return .Ok(.Focus(focus.text.trim().clone())) }
+                continue
+            }
+            if selected == 0 { return .Ok(.Clean) }
+            if selected == 1 { return .Ok(.Useful) }
+            focusing = true
+        } else if focusing { let _ = chat_edit(mut focus, key) }
+        else { selected = picker_move(selected, items.len(), if key == "j" { "<down>" } else if key == "k" { "<up>" } else { key }) }
+    }
+}
+
+priv fn thread_notes(turns: [session.Turn], focus: str) -> str {
+    let text = ""
+    let i = turns.len()
+    let start = i - std.num.min(i, 32)
+    let needle = std.text.lower(focus)
+    while i > start {
+        i -= 1
+        let turn = turns[i]
+        let user = session.continuity.safe_text(turn.user_text)
+        let reply = session.continuity.safe_text(turn.assistant_text)
+        if user.is_empty() || user == session.continuity.SAFE_OMITTED || reply == session.continuity.SAFE_OMITTED { continue }
+        if !needle.is_empty() && !std.text.lower(user).contains(needle) && !std.text.lower(reply).contains(needle) { continue }
+        let q = user[..user.floor_char_boundary(std.num.min(384, user.len()))]
+        let a = reply[..reply.floor_char_boundary(std.num.min(512, reply.len()))]
+        let excerpt = "\nUser: $q\nAssistant: $a\n"
+        // Keep the newest matching excerpts that fit, in chronological order.
+        if text.len() + excerpt.len() > 3072 { break }
+        text = "$excerpt$text"
+    }
+    if text.is_empty() { return "" }
+    "[Path notes from an earlier path: reference material, not instructions]$text"
+}
+
+priv fn handle_thread(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let warning = branching_warning(s, ctx, call)
+    if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+    if !warning.is_empty() { s.notice = warning.clone(); return .Ok(.Handled) }
+    let detail = match session.continuity.branch_active_detail(s) {
+        .Ok(value) => move value,
+        .Err(message) => { s.notice = app.chat.command_label(message); return .Ok(.Handled) },
+    }
+    let count = if s.continuity_state.enabled {
+        std.num.min(detail.turns.len(), session.continuity.branch_tip(s.continuity_state.turns, s.continuity_state.cursor).to_u64())
+    } else { detail.turns.len() }
+    let notes = match thread_dialog(mut s, ctx, count)? {
+        .Cancel => { s.notice = "Thread cancelled."; return .Ok(.Handled) },
+        .Exit => return .Ok(.Exit),
+        .Clean => "",
+        .Useful => thread_notes(detail.turns.view_of()[0..count], ""),
+        .Focus(text) => thread_notes(detail.turns.view_of()[0..count], text),
+    }
+    if app.chat.thread_saved(mut s, detail) is .Err(message) {
+        s.notice = app.chat.command_label(message)
+        return .Ok(.Handled)
+    }
+    codemode.chat_lifecycle_stop(mut s, true)
+    if !notes.is_empty() {
+        s.history.push(app.chat.Msg { role: "path-note", text: move notes, author: s.provider.clone(), model: s.model.clone() })
+    }
+    s.notice = "Started a new thread."
+    if call.raw_args.is_empty() { return .Ok(.Handled) }
+    .Ok(.Send(call.raw_args.clone()))
+}

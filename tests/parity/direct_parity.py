@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Compare one standalone OpenCode Go direct-custom-base request.
 
-Usage: python3 -B tests/parity/direct_parity.py ABS_BINARY go|b8c|b8d
+Usage: python3 -B tests/parity/direct_parity.py ABS_BINARY go|previous|current
 
 All three runs use fresh private state, a physically copied CLI, and the same
 synthetic catalog, ask flags, and SSE answer. This is a loopback transport
 comparison, not certification of a live provider or full request-body parity.
 A separate case-folded live match checks literal casing and suffix handling.
-The mandatory b8d mode also pins the SDK-only gaps of this exact wave.
+The mandatory current mode also pins the SDK-only gaps of this exact wave.
 These negative capability assertions do not belong in the reusable suite.
 """
 
@@ -27,7 +27,7 @@ CASES = (
     ('case-folded-literal', 'future-fixture-44-max', 'Future-Fixture-44-Max'),
 )
 PROMPT = 'Check the direct chat fixture.'
-ANSWER = 'b8d-direct-proof-ok'
+ANSWER = 'direct-proof-ok'
 
 
 def user_text(content):
@@ -67,7 +67,7 @@ def drive(binary, mode, case, listed, selected):
         evidence = {'mode': mode, 'case': case, 'exit': result.returncode, 'calls': calls}
         diagnostic = (calls, result.returncode, result.stdout, result.stderr)
 
-        if mode == 'b8c':
+        if mode == 'previous':
             assert result.returncode == 1 and calls == [], diagnostic
             assert not fixture.posts and len(fixture.turns) == 1, diagnostic
             assert SDK_ERROR in result.stdout + result.stderr, diagnostic
@@ -99,7 +99,7 @@ def sdk_only(f, label, model=MODEL):
     assert trace == [] and not f.posts, (label, trace)
 
 
-def b8d_switches(chat, f):
+def live_switches(chat, f):
     # A different unpinned selector on the same key retains its old SDK path.
     chat.send(f'/model opencode-go:{chat_fixture.ALTERNATE}')
     chat.expect(f'Model: opencode-go:{chat_fixture.ALTERNATE}')
@@ -112,9 +112,9 @@ def b8d_switches(chat, f):
     chat.expect('model has no supported native OpenCode route')
 
 
-def b8d_gaps(binary):
+def direct_gaps(binary):
     # Do not move these assertions into a test_*.py: legitimate future native
-    # support must not be mistaken for a regression against B8d's scope.
+    # support must not be mistaken for a regression against the current build's scope.
     with OC(binary) as f:
         assert list(f.binary.parent.iterdir()) == [f.binary]
         assert not f.binary.is_symlink() and not f.binary.samefile(binary)
@@ -126,8 +126,8 @@ def b8d_gaps(binary):
         configure(f, delegated=True)
         f.catalog = {'data': [{'id': MODEL}]}
         sdk_only(f, 'unpinned delegated route')
-        f.env['B8D_CONTROLS_KEY'] = f.token
-        configure(f, key='${B8D_CONTROLS_KEY}')
+        f.env['DIRECT_CONTROLS_KEY'] = f.token
+        configure(f, key='${DIRECT_CONTROLS_KEY}')
         sdk_only(f, 'SDK credential resolver')
 
     with OC(binary) as f:
@@ -178,21 +178,21 @@ def b8d_gaps(binary):
 
     with OC(binary) as f:
         chat_fixture.configure(f)
-        chat_fixture.guardian(f, b8d_switches)
-    print('B8d only: 14 SDK-only controls and 6 deferred probes rejected before I/O; exact PTY rebind boundaries passed')
+        chat_fixture.guardian(f, live_switches)
+    print('Current build only: 14 SDK-only controls and 6 deferred probes rejected before I/O; exact PTY rebind boundaries passed')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8c', 'b8d'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not args.binary.is_absolute() or not args.binary.is_file():
         parser.error('ABS_BINARY must be an absolute path to the executable')
     for case in CASES:
         drive(args.binary, args.mode, *case)
-    if args.mode == 'b8d':
-        b8d_gaps(args.binary)
+    if args.mode == 'current':
+        direct_gaps(args.binary)
 
 
 if __name__ == '__main__':

@@ -15,7 +15,7 @@ BINARY = None
 
 class McpCatalogPathTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="term-llm-a45-path-")
+        temp = tempfile.TemporaryDirectory(prefix="term-llm-path-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.home = self.root / "home"

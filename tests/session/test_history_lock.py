@@ -16,12 +16,12 @@ from pathlib import Path
 from ask_driver import Ask
 
 
-SEED_Q = "Seed n01 lock question."
-SEED_A = "Seed n01 lock answer."
-LOCKED_Q = "Locked n01 lock question."
-LOCKED_A = "Locked n01 lock answer."
-APPEND_Q = "Append n01 lock question."
-APPEND_A = "Append n01 lock answer."
+SEED_Q = "Seed lock question."
+SEED_A = "Seed lock answer."
+LOCKED_Q = "Locked lock question."
+LOCKED_A = "Locked lock answer."
+APPEND_Q = "Append lock question."
+APPEND_A = "Append lock answer."
 
 SIDECARS = ("-journal", "-wal", "-shm")
 MAX_WARNING_BYTES = 512
@@ -82,7 +82,7 @@ def main():
     if len(sys.argv) < 2:
         raise SystemExit(f"usage: {sys.argv[0]} ./term-llm")
 
-    with tempfile.TemporaryDirectory(prefix="n01-lock-") as work:
+    with tempfile.TemporaryDirectory(prefix="lock-") as work:
         db = Path(work) / "sessions.db"
         assert not db.exists()
         assert_no_sidecars(db)
@@ -91,7 +91,7 @@ def main():
         code, out, err, requests = run_ask(db, SEED_Q, SEED_A)
         assert code == 0, (code, out, err)
         assert requests == 1, requests
-        assert out == f"{SEED_A}\n".encode(), out
+        assert out == f"{SEED_A}\n\n".encode(), out
         assert err == b"", err
         assert db.is_file(), db
         assert_no_sidecars(db)
@@ -112,7 +112,7 @@ def main():
             code, out, err, requests = run_ask(db, LOCKED_Q, LOCKED_A)
             assert code == 0, (code, out, err)
             assert requests == 1, requests
-            assert out == f"{LOCKED_A}\n".encode(), out
+            assert out == f"{LOCKED_A}\n\n".encode(), out
             check_warning(err, db)
 
             # The failed save must not change or add any row.
@@ -130,7 +130,7 @@ def main():
         code, out, err, requests = run_ask(db, APPEND_Q, APPEND_A)
         assert code == 0, (code, out, err)
         assert requests == 1, requests
-        assert out == f"{APPEND_A}\n".encode(), out
+        assert out == f"{APPEND_A}\n\n".encode(), out
         assert err == b"", err
         assert_no_sidecars(db)
 

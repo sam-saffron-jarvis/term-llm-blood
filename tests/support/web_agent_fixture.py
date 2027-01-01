@@ -19,19 +19,19 @@ import time
 from types import SimpleNamespace
 
 
-AGENT = PROFILE = 'fixture-b6a'
-MODEL = 'b6a-tiny'
-SYSTEM = 'Synthetic B6a repository observer instructions.'
+AGENT = PROFILE = 'fixture-web-agent'
+MODEL = 'tiny'
+SYSTEM = 'Synthetic repository observer instructions.'
 READ_FILE = 'observation.txt'
 DENY_FILE = 'denied.txt'
 READ_PROMPT = f'Inspect this repository by reading {READ_FILE} and report its value.'
 DENY_PROMPT = f'Inspect this repository by reading {DENY_FILE} and report its value.'
 CONTINUE_PROMPT = 'Continue this session and repeat the earlier observed value without another tool.'
 PLAIN_PROMPT = 'Reply with the plain baseline marker.'
-PLAIN_REPLY = 'B6a plain baseline marker.'
+PLAIN_REPLY = 'Web agent plain baseline marker.'
 DENY_REPLY = 'The file read was denied.'
-READ_ID = 'call_b6a_read'
-DENY_ID = 'call_b6a_deny'
+READ_ID = 'call_read'
+DENY_ID = 'call_deny'
 
 
 def tool_call(call_id, name, arguments):
@@ -75,7 +75,7 @@ def receipt(messages, call_id, name, args):
 
 def _sse(reply, index):
     def event(delta, finish=None):
-        return ('data: ' + json.dumps(dict(id=f'chatcmpl-b6a-{index}',
+        return ('data: ' + json.dumps(dict(id=f'chatcmpl-{index}',
                 object='chat.completion.chunk', created=1700000000, model=MODEL,
                 choices=[dict(index=0, delta=delta, finish_reason=finish)])) + '\n\n').encode()
 
@@ -116,7 +116,7 @@ class Fixture:
     def __enter__(self):
         # Chromium's SingletonSocket must fit the Unix socket path limit,
         # even when the source directory or inherited TMPDIR is deeply nested.
-        self._temp = tempfile.TemporaryDirectory(prefix='b6a-', dir='/tmp')
+        self._temp = tempfile.TemporaryDirectory(prefix='tl-')
         try:
             self._setup(Path(self._temp.name))
             return self
@@ -141,7 +141,7 @@ class Fixture:
         self.home = root / 'home'
         self.workspace = self.cwd = root / 'repo'
         self.agent = AGENT
-        self.token = 'b6a-loopback-' + secrets.token_hex(16)
+        self.token = 'loopback-' + secrets.token_hex(16)
         self.read_path = self.workspace / READ_FILE
         self.deny_path = self.workspace / DENY_FILE
         self.read_value = 'observation-' + secrets.token_hex(16)
@@ -155,7 +155,7 @@ class Fixture:
         (git / 'objects').mkdir(parents=True)
         (git / 'refs' / 'heads').mkdir(parents=True)
         (git / 'HEAD').write_text('ref: refs/heads/main\n', encoding='utf-8')
-        (self.workspace / 'README.md').write_text('# Synthetic B6a repository\n', encoding='utf-8')
+        (self.workspace / 'README.md').write_text('# Synthetic observed repository\n', encoding='utf-8')
         self.read_path.write_text(self.read_value + '\n', encoding='utf-8')
         self.deny_path.write_text(self.deny_value + '\n', encoding='utf-8')
 
@@ -185,7 +185,7 @@ skills:
 {self._config_extra}''', encoding='utf-8')
         (self.bundle / 'agent.yaml').write_text(f'''\
 name: {self.agent}
-description: Synthetic installed B6a repository observer
+description: Synthetic installed repository observer
 provider: ollama
 model: {MODEL}
 max_turns: 4

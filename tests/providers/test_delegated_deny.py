@@ -116,7 +116,7 @@ def main(source):
         'duplicate-mount': [provider(), provider('vllm', route('vllm', 'vllm'))],
         'wrong-identity': [provider('unrelated-provider')],
     }
-    with TemporaryDirectory(prefix='blood-a33-deny-') as temp:
+    with TemporaryDirectory(prefix='blood-deny-') as temp:
         root = Path(temp)
         (root / 'bin').mkdir(mode=0o700)
         binary = root / 'bin' / 'term-llm'

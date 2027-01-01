@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hard-kill real B3 team workers with queued steering; recover without replay."""
+"""Hard-kill real background team workers with queued steering; recover without replay."""
 
 import json
 import os
@@ -12,7 +12,7 @@ from threading import Event
 import time
 
 from background_fixture import MODEL, approve_route, has_result, opt_in
-from recovery_fixture import (B5BFixture, calls, confirm_continuity, enable_profile, hard_kill,
+from recovery_fixture import (RecoveryFixture, calls, confirm_continuity, enable_profile, hard_kill,
                           last_user, replay, require_binary, send, tool_names, wire_route)
 from profile_tools_fixture import AGENT, SYSTEM, declarations, put
 from test_swarm_cancel import track_children
@@ -138,7 +138,7 @@ def journey(binary):
         assert 'denied' in replay(body, fresh).lower()
         return DENIED
 
-    with B5BFixture(binary, peer) as fx:
+    with RecoveryFixture(binary, peer) as fx:
         install_advanced(fx)
         tracked = {}
         try:

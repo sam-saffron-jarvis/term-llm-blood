@@ -1,0 +1,97 @@
+namespace app.chat
+
+pub const STEERING_INTERRUPTED: str = "The previous run was interrupted to deliver pending steering. Partial actions may have completed and independent background processes may still be running. Check state before repeating side effects."
+
+pub fn interrupted_steering(text: str) -> str {
+    "<developer>\n$STEERING_INTERRUPTED\n</developer>\n\n$text"
+}
+
+pub struct ReplayRound {
+    content: str,
+    calls: Vec<HistoryCall>,
+    results: Vec<str>,
+    messages: bool,
+    steering: Vec<str> = [],
+    rush: bool = false,
+    fold: bool = true,
+}
+
+pub struct LiveReplay {
+    provider: str = "",
+    base: str = "",
+    model: str = "",
+    rounds: Vec<ReplayRound> = [],
+}
+
+// Retain only complete batches that were admitted to this route's current
+// request history. This is live context, never display or durable storage.
+pub fn remember_tool_round(mut s: State, calls: [codemode.Call], results: [str], content: str, messages: bool) {
+    if s.background_enabled || s.continuity_state.enabled || s.history.is_empty() ||
+        calls.is_empty() || calls.len() != results.len() { return }
+    let index = s.history.len() - 1
+    if s.history[index].role != "user" { return }
+    let batch: Vec<HistoryCall> = []
+    for call in calls {
+        batch.push(HistoryCall { id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone() })
+    }
+    initialize_replay_route(mut s, index)
+    s.history[index].replay.rounds.push(ReplayRound { content: content.clone(), calls: move batch,
+        results: results.to_vec(), messages })
+}
+
+priv fn initialize_replay_route(mut s: State, index: u64) {
+    if s.history[index].replay.rounds.is_empty() {
+        s.history[index].replay.provider = s.provider.clone()
+        s.history[index].replay.base = s.base.clone()
+        s.history[index].replay.model = s.model.clone()
+    }
+}
+
+pub fn remember_steering(mut s: State, move entries: Vec<str>, assistant: Option<str>, rush: bool = false, fold: bool = true) {
+    if s.history.is_empty() { return }
+    let index = s.history.len() - 1
+    let count = s.history[index].replay.rounds.len()
+    if s.history[index].role != "user" { return }
+    if assistant is .Some(reply) {
+        initialize_replay_route(mut s, index)
+        s.history[index].replay.rounds.push(ReplayRound { content: reply.clone(), calls: [], results: [], messages: false,
+            steering: move entries, rush, fold })
+    } else if count > 0 {
+        s.history[index].replay.rounds[count - 1].steering = move entries
+    }
+}
+
+priv fn replay_matches_route(replay: LiveReplay, s: State) -> bool {
+    !replay.rounds.is_empty() && replay.provider == s.provider && replay.base == s.base && replay.model == s.model
+}
+
+priv fn replay_rounds(mut builder: providers.opencompat.RequestBuilder, replay: LiveReplay, mut size: u64) -> Result<bool,str> {
+    let too_large = providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)
+    for round in replay.rounds {
+        size += round.content.len()
+        for i in 0..round.calls.len() {
+            let call = round.calls[i]
+            size += call.id.len() + call.name.len() + call.arguments.len() + round.results[i].len()
+        }
+        if size > providerhttp.BODY_LIMIT { return .Err(too_large) }
+        if !round.content.is_empty() || !round.calls.is_empty() { builder.push_assistant(round.content, round.calls.clone()) }
+        for i in 0..round.calls.len() {
+            let call = round.calls[i]
+            let receipt = round.results[i]
+            let status = if round.messages { ui.tooldisplay.outcome(call.name, receipt) } else { "" }
+            builder.push_tool_result(call.id, receipt, status == "failed" || status == "denied" || status == "cancelled")
+        }
+        for i in 0..round.steering.len() {
+            let entry = round.steering[i]
+            if i == 0 && round.rush && !round.fold {
+                size += STEERING_INTERRUPTED.len() + 33
+                builder.push_text("developer", STEERING_INTERRUPTED)
+            }
+            let text = if i == 0 && round.rush && round.fold { interrupted_steering(entry) } else { entry.clone() }
+            size += text.len() + 28
+            if size > providerhttp.BODY_LIMIT { return .Err(too_large) }
+            builder.push_text("user", text)
+        }
+    }
+    .Ok(true)
+}

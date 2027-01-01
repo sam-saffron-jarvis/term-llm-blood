@@ -1,8 +1,8 @@
 #include "internal/llm/factory/provider.h"
 
-#define PV_HEADER_NAME_MAX 128
-#define PV_HEADER_VALUE_MAX 8192
-#define PV_HEADER_COUNT_MAX 64
+#define PROVIDER_HEADER_NAME_MAX 128
+#define PROVIDER_HEADER_VALUE_MAX 8192
+#define PROVIDER_HEADER_COUNT_MAX 64
 
 typedef struct { const char *s; size_t n; } HeaderText;
 
@@ -44,7 +44,7 @@ static int header_text(HeaderText *t, size_t max) {
 static int config_text(json_t *v, HeaderText *out) {
     if (!json_is_string(v)) return -1;
     *out = (HeaderText){json_string_value(v), json_string_length(v)};
-    return header_text(out, PV_HEADER_VALUE_MAX);
+    return header_text(out, PROVIDER_HEADER_VALUE_MAX);
 }
 
 static int header_token(HeaderText name) {
@@ -57,7 +57,7 @@ static int header_token(HeaderText name) {
     return 1;
 }
 
-static int managed_header(HeaderText name, const PvSpec *spec) {
+static int managed_header(HeaderText name, const ProviderSpec *spec) {
     static const char *const common[] = {
         "authorization", "proxy-authorization", "proxy-authenticate", "host",
         "content-type", "content-length", "accept", "user-agent", "content-encoding",
@@ -89,7 +89,7 @@ static void wipe(char *s, size_t n) {
 
 static int append_header(struct curl_slist **headers, HeaderText name,
                          const char *prefix, HeaderText value) {
-    char line[PV_HEADER_NAME_MAX + PV_HEADER_VALUE_MAX + sizeof(": Bearer ")];
+    char line[PROVIDER_HEADER_NAME_MAX + PROVIDER_HEADER_VALUE_MAX + sizeof(": Bearer ")];
     size_t prefix_len = strlen(prefix), n = name.n;
     memcpy(line, name.s, n);
     memcpy(line + n, ": ", 2); n += 2;
@@ -107,16 +107,16 @@ static int named_header(struct curl_slist **headers, const char *name, HeaderTex
     return append_header(headers, (HeaderText){name, strlen(name)}, "", value);
 }
 
-static int configured_headers(struct curl_slist **out, json_t *entry, const PvSpec *spec) {
+static int configured_headers(struct curl_slist **out, json_t *entry, const ProviderSpec *spec) {
     json_t *map = json_object_get(entry, "headers");
     if (!map || json_is_null(map)) return 0;
-    if (!json_is_object(map) || json_object_size(map) > PV_HEADER_COUNT_MAX) return -1;
+    if (!json_is_object(map) || json_object_size(map) > PROVIDER_HEADER_COUNT_MAX) return -1;
 
-    HeaderText seen[PV_HEADER_COUNT_MAX];
+    HeaderText seen[PROVIDER_HEADER_COUNT_MAX];
     size_t count = 0;
     for (void *it = json_object_iter(map); it; it = json_object_iter_next(map, it)) {
         HeaderText name = {json_object_iter_key(it), json_object_iter_key_len(it)}, value;
-        if (header_text(&name, PV_HEADER_NAME_MAX) || !header_token(name) ||
+        if (header_text(&name, PROVIDER_HEADER_NAME_MAX) || !header_token(name) ||
             managed_header(name, spec) || config_text(json_object_iter_value(it), &value)) return -1;
         for (size_t i = 0; i < count; ++i)
             if (same_text(seen[i], name)) return -1;
@@ -134,7 +134,7 @@ static int attribution_header(struct curl_slist **out, json_t *entry,
     return value.n ? named_header(out, name, value) : 0;
 }
 
-int pv_headers(const PvSpec *spec, json_t *entry, const char *name, struct curl_slist **headers) {
+int provider_headers(const ProviderSpec *spec, json_t *entry, const char *name, struct curl_slist **headers) {
     if (!spec || !spec->name || !spec->wire || !spec->credential || !headers ||
         (entry && !json_is_object(entry))) return -1;
     if (strcmp(spec->wire, "sdk") == 0 || strcmp(spec->wire, "chatgpt") == 0) return -1;
@@ -151,7 +151,7 @@ int pv_headers(const PvSpec *spec, json_t *entry, const char *name, struct curl_
         else if (strcmp(spec->name, "vllm") == 0 && name && strcmp(name, "vllm") == 0)
             env = "VLLM_API_KEY";
         char custom[160];
-        if(!strcmp(spec->name,"openai_compatible") && name && !pv_spec(name) && pv_valid_name(name)) {
+        if(!strcmp(spec->name,"openai_compatible") && name && !provider_spec(name) && provider_valid_name(name)) {
             size_t i=0;
             for(;name[i];++i)custom[i]=(name[i]>='a' && name[i]<='z')?name[i]-32:name[i];
             strcpy(custom+i,"_API_KEY");env=custom;
@@ -159,7 +159,7 @@ int pv_headers(const PvSpec *spec, json_t *entry, const char *name, struct curl_
         const char *s = env && *env ? getenv(env) : NULL;
         if (s) {
             key = (HeaderText){s, strlen(s)};
-            if (header_text(&key, PV_HEADER_VALUE_MAX)) return -1;
+            if (header_text(&key, PROVIDER_HEADER_VALUE_MAX)) return -1;
         }
     }
     if (venice && starts_with(key, "bearer ")) {

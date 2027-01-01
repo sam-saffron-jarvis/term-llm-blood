@@ -34,7 +34,7 @@ def test_edit():
             receipt, = [m['content'] for m in messages if m['role'] == 'tool'
                         and m.get('tool_call_id') == call['id']]
             if verdict == ALLOW:
-                assert receipt.startswith('Edited file:'), receipt
+                assert receipt == f'Edited {target.resolve()}: replaced 1 lines with 1 lines.', receipt
             else:
                 assert 'denied' in receipt.lower(), receipt
 

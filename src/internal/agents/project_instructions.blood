@@ -1,0 +1,116 @@
+namespace agents
+
+// Project files are read implicitly at launch. Refuse non-regular files and
+// bound each document, rather than block on a FIFO or allocate without limit.
+priv const INSTRUCTION_FILE_LIMIT: u64 = 1048576
+priv const INSTRUCTION_SEPARATOR: str = "\n\n---\n\n"
+
+// Go's exec.Command refuses the first executable if PATH resolved it
+// relative to the process CWD. Never implicitly execute a repository's git.
+priv fn instruction_git_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var_non_empty("PATH") ?? ""
+    if path.is_empty() { return "" }
+    for dir in path.split(":") {
+        let candidate = if dir.is_empty() { "./git" } else { "$dir/git" }
+        if std.sys.which(candidate, .BinaryOnly).is_some() {
+            return if candidate.starts_with("/") { candidate } else { "" }
+        }
+    }
+    ""
+}
+
+// Like Go, bound git's startup probes to two seconds. Pass arguments directly,
+// never through a shell; a project path can contain shell metacharacters.
+pub fn instruction_git_output(cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let git = instruction_git_path()
+    if git.is_empty() { return "" }
+    let command = std.sys.command(git)
+    if !cwd.is_empty() { std.sys.in_dir(mut command, cwd) }
+    for arg in args { std.sys.arg(mut command, arg) }
+    std.sys.timeout(mut command, 2000000000)
+    let result = std.sys.run_bytes(command, INSTRUCTION_FILE_LIMIT) catch { _ => return "" }
+    if result.truncated || result.timed_out || result.status != (std.sys.Exit.Code { code: 0 }) { return "" }
+    std.text.from_utf8_lossy(result.stdout.view_of())
+}
+
+pub fn instruction_git_root(cwd: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    instruction_git_output(cwd, ["rev-parse", "--show-toplevel"]).trim()
+}
+
+priv fn user_instruction_file() -> str needs { std.sys.Env, std.sys.Fs } {
+    let base = if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) { xdg }
+        else if std.sys.Env.var_non_empty("HOME") is .Some(home) { std.path.join(home, ".config") }
+        else { return "" }
+    let path = std.path.join(base, "term-llm/AGENTS.md")
+    let bytes = std.sys.Fs.read_regular_bounded(path, INSTRUCTION_FILE_LIMIT) catch { _ => return "" }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn repo_instruction_file(dir: str, name: str) -> str needs { std.sys.Fs } {
+    // Refuse symlinked files or hidden fallback directories in untrusted
+    // repositories: only the requested project documents should be read.
+    let path = std.path.join(dir, name)
+    if name.contains("/") {
+        let parent = std.path.parent(path) catch { _ => return "" }
+        let info = std.sys.Fs.lstat(parent) catch { _ => return "" }
+        if info.kind != .Dir { return "" }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, INSTRUCTION_FILE_LIMIT) catch { _ => return "" }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+// Search only within the repository; outside Git, use only the runtime
+// directory. The reversed directory list also gives cwd-first fallback order.
+priv fn instruction_dirs(cwd: str, git_root: str) -> Vec<str> {
+    let dirs: Vec<str> = [cwd.clone()]
+    if git_root.is_empty() || git_root == cwd { return dirs }
+    let dir = cwd.clone()
+    while dir != git_root {
+        let parent = std.path.parent(dir) catch { _ => return [cwd.clone()] }
+        if parent == dir || parent.is_empty() { return [cwd.clone()] }
+        dir = move parent
+        dirs.push(dir.clone())
+    }
+    dirs
+}
+
+pub fn discover_project_instructions(cwd: str, provider: str, model: str) -> str
+needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process } {
+    let user = filter_instructions_for_model(user_instruction_file(), provider, model)
+    let parts: Vec<str> = []
+    if !user.trim().is_empty() { parts.push(move user) }
+    let here = if cwd.trim().is_empty() { std.sys.cwd() ?? "" }
+        else { std.sys.Fs.resolve(cwd.trim()) ?? "" }
+    if here.is_empty() { return std.text.join(parts, INSTRUCTION_SEPARATOR) }
+    let dirs = instruction_dirs(here, instruction_git_root(here))
+    let project_found = false
+    let i = dirs.len()
+    while i > 0 {
+        i -= 1
+        let dir = dirs[i]
+        let text = repo_instruction_file(dir, "AGENTS.override.md")
+        if text.is_empty() { text = repo_instruction_file(dir, "AGENTS.md") }
+        if !text.is_empty() {
+            project_found = true
+            parts.push(move text)
+        }
+    }
+    if !project_found {
+        for dir in dirs {
+            for name in ["CLAUDE.md", ".github/copilot-instructions.md", ".cursor/rules", "CONTRIBUTING.md", ".github/CONTRIBUTING.md"] {
+                let text = repo_instruction_file(dir, name)
+                if !text.is_empty() {
+                    parts.push(move text)
+                    return std.text.join(parts, INSTRUCTION_SEPARATOR)
+                }
+            }
+        }
+    }
+    std.text.join(parts, INSTRUCTION_SEPARATOR)
+}
+
+test "project instructions do not traverse out of a repository" {
+    assert instruction_dirs("/some/root/sub/deep", "/some/root") == ["/some/root/sub/deep", "/some/root/sub", "/some/root"]
+    assert instruction_dirs("/some/root/sub/deep", "") == ["/some/root/sub/deep"]
+    assert instruction_dirs("/some/rooty/sub", "/some/root") == ["/some/rooty/sub"]
+}

@@ -18,10 +18,10 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from background_fixture import B3Fixture, MODEL, has_result, opt_in
-from teams_fixture import S52Fixture
+from background_fixture import BackgroundFixture, MODEL, has_result, opt_in
+from teams_fixture import TeamsFixture
 from installed_tools_fixture import SCRIPT, TOOL, install_profile
-from continuity_fixture import (B5AFixture, calls, enable_profile, last_user, replay,
+from continuity_fixture import (ContinuityFixture, calls, enable_profile, last_user, replay,
                          require_binary, send, tool_names)
 from chat_session_fixture import Terminal
 import swarm_fixture
@@ -51,7 +51,7 @@ def companion(db, sid):
 
 
 def companions(root):
-    return [path for pattern in ('*.b5a-*.json', '.b5a-*.tmp', '.b5b-*.tmp')
+    return [path for pattern in ('*.b5a-*.json', '.b5a-*.tmp', '.undo-*.tmp')
             for path in root.rglob(pattern)]
 
 
@@ -122,7 +122,7 @@ def script_controls(binary):
         assert replay(body, spec).strip() == stdout
         return f'Verified {phase} script.'
 
-    with B5AFixture(binary, peer) as fx:
+    with ContinuityFixture(binary, peer) as fx:
         run_log = install_profile(fx.bundle, enabled=fx.enabled)
         # Keep a proof independent of the wire. The actual subprocess appends
         # once and emits a distinct secret-free stdout canary, neither supplied
@@ -158,7 +158,7 @@ print({stdout!r})
                 run(tty, 'declined', 0)
                 send(tty, '/quit')
             assert not companions(fx.root)
-            assert not [name for name, _ in events() if '.b5a-' in name or '.b5b-' in name]
+            assert not [name for name, _ in events() if '.b5a-' in name or '.undo-' in name]
 
             with fx.launch() as tty:
                 enable_profile(tty, fx, names=(TOOL,))
@@ -208,7 +208,7 @@ print({stdout!r})
                 run(tty, 'revoked', 6)
                 send(tty, '/quit')
             assert not companions(fx.root)
-            assert not [name for name, _ in events() if '.b5a-' in name or '.b5b-' in name]
+            assert not [name for name, _ in events() if '.b5a-' in name or '.undo-' in name]
             assert [json.loads(line) for line in run_log.read_text().splitlines()] == [args[p] for p in phases]
 
 
@@ -233,7 +233,7 @@ def failed_marker(binary):
         assert goal in str(body['input']) and spec[2]['content'] not in str(body['input'])
         return 'Clean checkpoint still present.'
 
-    with B5AFixture(binary, peer, enabled=('write_file',)) as fx:
+    with ContinuityFixture(binary, peer, enabled=('write_file',)) as fx:
         destination = fx.cwd / spec[2]['path']
         with watch_workspace(fx.cwd) as events:
             with fx.launch() as tty:
@@ -295,7 +295,7 @@ def commit_gap(binary, *, after_db):
         if index == 1:
             return calls(spec)
         if index == 2:
-            assert replay(body, spec).startswith('Wrote ')
+            assert replay(body, spec) == f"Created new file: {(fx.cwd / spec[2]['path']).resolve()} (1 lines)."
             assert release.wait(5), 'test did not arm the commit barrier'
             return final
         assert not tool_names(body)
@@ -312,11 +312,11 @@ def commit_gap(binary, *, after_db):
             assert 'earlier consent does not authorize' in evidence.lower(), evidence
             assert not any(item.get('call_id') == spec[0] for item in body['input'])
         else:
-            assert replay(body, spec).startswith('Wrote ')
+            assert replay(body, spec) == f"Created new file: {spec[2]['path']} (1 lines)."
             assert 'action write_file:' not in wire, wire
         return 'Gap check passed.'
 
-    with B5AFixture(binary, peer, enabled=('write_file',)) as fx:
+    with ContinuityFixture(binary, peer, enabled=('write_file',)) as fx:
         with watch_workspace(fx.cwd) as events:
             argv = ['chat', '--session-db', fx.db, '@' + fx.bundle.name]
             with terminal(fx, *argv) as tty:
@@ -453,8 +453,8 @@ def worker_privacy(binary):
 
     stage = Path(__file__).resolve().parents[2]
     local_temp = SimpleNamespace(TemporaryDirectory=partial(tempfile.TemporaryDirectory, dir=stage))
-    # Match B4AFixture's temporary-directory isolation for the B3 installer.
-    with patch.object(swarm_fixture, 'tempfile', local_temp), B3Fixture(binary, peer) as fx:
+    # Match InstalledToolsFixture's temporary-directory isolation for the background installer.
+    with patch.object(swarm_fixture, 'tempfile', local_temp), BackgroundFixture(binary, peer) as fx:
         (fx.cwd / 'repo').mkdir()
         with fx.launch(rows=44, cols=166) as tty:
             opt_in(tty, fx)
@@ -480,7 +480,7 @@ def worker_privacy(binary):
         assert 'steering sequence 1' in data
         for marker in (task, direction, output, fx.token, 'Allow spawn_agent?', 'y/n (Esc denies)'):
             assert marker not in data, marker
-        with S52Fixture.launch(fx, '--resume', agent=None, rows=44, cols=166) as tty:
+        with TeamsFixture.launch(fx, '--resume', agent=None, rows=44, cols=166) as tty:
             tty.expect_idle(timeout=4)
             assert fx.posts == 6
             reply(tty, check, 'Worker privacy verified.')

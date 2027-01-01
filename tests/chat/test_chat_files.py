@@ -45,7 +45,11 @@ with Chat(turns=[[ANSWER]], start=.08, gap=.06, cols=80, rows=24) as s:
 
     # /file attaches local text to the next message without calling the model.
     s.send(f"/file {note}\r")
-    s.read(0.35)
+    # Pinned Go files.go: attachFile prompts when no approved directory
+    # contains the file, even for a file inside the working directory.
+    s.expect("Directory Access")
+    s.send("\t")
+    s.expect("Attached local-note.txt")
     assert s.requests == [], s.requests
     assert note.is_file(), note
 

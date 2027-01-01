@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline undo/redo differential: recovery_parity.py ABS_BINARY go|b5a|b5b.
+"""Offline undo/redo differential: recovery_parity.py ABS_BINARY go|previous|current.
 
 Two isolated journeys per version: /undo then restart, and /undo /redo
 then restart. Both seed the same real read/write turns, reopen to issue the
@@ -19,7 +19,7 @@ import time
 from readers_parity import configure, text, tool
 from background_fixture import wire_route
 from background_parity import one_tool_pair
-from continuity_fixture import B5AFixture, MODEL, enable_continuity, enable_profile, put, send
+from continuity_fixture import ContinuityFixture, MODEL, enable_continuity, enable_profile, put, send
 from continuity_parity import go_workspace, session_id
 from swarm_fixture import RESPONSES_PATH
 
@@ -28,7 +28,7 @@ WRITE = 'Write the local archive receipt; acknowledge without quoting it.'
 PROBE = 'Check the active history for the beacon and receipt. Do not use any tools.'
 READ_REPLY = 'Archive beacon inspected without quoting it.'
 WRITE_REPLY = 'Archive receipt stored without quoting it.'
-READ_ID, WRITE_ID = 'b5b_archive_read', 'b5b_archive_write'
+READ_ID, WRITE_ID = 'archive_read', 'archive_write'
 READ_ARGS = {'path': 'archive-beacon.txt'}
 UNDO = 'Removed the latest turn.'
 REDO = 'Restored the undone turn.'
@@ -68,7 +68,7 @@ class Journey:
         self.beacon = 'beacon-' + secrets.token_hex(10)
         self.write_args = {'path': 'archive-receipt.txt',
                            'content': 'receipt-' + secrets.token_hex(10) + '\n'}
-        self.receipt_in_history = redo or mode == 'b5a'
+        self.receipt_in_history = redo or mode == 'previous'
         self.answer = ('Active history has the beacon and receipt.' if self.receipt_in_history
                        else 'Active history has the beacon but no receipt.')
         self.read_output = self.write_output = None
@@ -134,7 +134,7 @@ class Journey:
         return self.answer
 
     def run(self, binary):
-        with B5AFixture(binary, self.reply, enabled=('read_file', 'write_file'), config_extra=CONFIG) as fx:
+        with ContinuityFixture(binary, self.reply, enabled=('read_file', 'write_file'), config_extra=CONFIG) as fx:
             configure(fx)
             self.target = fx.cwd / self.write_args['path']
             beacon = fx.cwd / READ_ARGS['path']
@@ -179,18 +179,18 @@ class Journey:
                 put(self.target, sentinel)
                 before = self.target.stat()
                 send(tty, '/undo')
-                if self.mode == 'b5a':
+                if self.mode == 'previous':
                     tty.expect_idle(timeout=5)
-                tty.expect(UNKNOWN if self.mode == 'b5a' else UNDO, timeout=5)
+                tty.expect(UNKNOWN if self.mode == 'previous' else UNDO, timeout=5)
                 if self.mode == 'go':
                     assert WRITE in tty.screen(), 'expected the undone prompt in the Go composer'
                     tty.send(b'\x15')  # Ctrl-U: clear Go's restored prompt without submitting it.
                     tty.read(.25)
                 if self.redo:
                     send(tty, '/redo')
-                    if self.mode == 'b5a':
+                    if self.mode == 'previous':
                         tty.expect_idle(timeout=5)
-                    tty.expect(UNKNOWN if self.mode == 'b5a' else REDO, timeout=5)
+                    tty.expect(UNKNOWN if self.mode == 'previous' else REDO, timeout=5)
                 assert fx.posts - self.title_calls == pre, 'mutation ran inference'
                 send(tty, '/quit')
 
@@ -218,7 +218,7 @@ class Journey:
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b5a', 'b5b'))
+    cli.add_argument('mode', choices=('go', 'previous', 'current'))
     args = cli.parse_args()
     if not __debug__:
         cli.error('enable Python assertions')
@@ -226,8 +226,8 @@ def main():
         cli.error('binary must be an absolute path to an existing executable')
     for redo in (False, True):
         Journey(args.mode, redo).run(args.binary.resolve())
-    if args.mode == 'b5a':
-        print('OK b5a negative control: /undo and /redo were unknown; the real read and write pairs remained '
+    if args.mode == 'previous':
+        print('OK previous negative control: /undo and /redo were unknown; the real read and write pairs remained '
               'after both restarts, exposing the missing undo/redo rather than a successful restore.')
     else:
         consent = ('session-only workspace access' if args.mode == 'go'

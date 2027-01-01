@@ -70,7 +70,7 @@ def check(binary):
             else:
                 self.reply(404, 'application/json', b'{}')
 
-    with tempfile.TemporaryDirectory(prefix='blood-a33-gemini-') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='blood-gemini-') as tmp, \
             http.server.HTTPServer(('127.0.0.1', 0), Fixture) as server:
         root = Path(tmp)
         bindir = root / 'bin'

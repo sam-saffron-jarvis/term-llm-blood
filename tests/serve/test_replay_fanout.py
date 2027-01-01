@@ -18,7 +18,7 @@ HOST = "127.0.0.1"
 MOUNT = "/rejoin-fanout"
 RESPONSES = "/v1/responses"
 MODEL = "tiny"
-PROMPT = "A50 fanout fixture"
+PROMPT = "Fanout fixture"
 DELTA = "response.output_text.delta"
 PIECES = ("first ", "second ", "third")
 LIMIT = 64 * 1024
@@ -268,7 +268,7 @@ def exercise(child, port, upstream):
 
 
 def run(executable):
-    with tempfile.TemporaryDirectory(prefix="a50-fanout-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fanout-") as tmp:
         root = Path(tmp).resolve()
         dirs = {"HOME": "home", "XDG_CONFIG_HOME": "config", "XDG_CACHE_HOME": "cache",
                 "XDG_DATA_HOME": "data", "XDG_RUNTIME_DIR": "runtime", "XDG_STATE_HOME": "state",

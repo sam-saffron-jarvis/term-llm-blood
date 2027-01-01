@@ -23,7 +23,7 @@ REQUEST = "Propose a change for this file."
 TARGET = "target.txt"
 ORIGINAL = b"alpha\nbeta\ngamma\n"
 FIXED_MTIME_NS = 1_577_836_800_000_000_000  # 2020-01-01 UTC
-CANARY = "N03-UNCHANGED-CANARY"
+CANARY = "UNCHANGED-CANARY"
 TRANSPORTS = ("ollama", "chatgpt")
 ANSI_CSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 

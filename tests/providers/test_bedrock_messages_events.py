@@ -142,8 +142,9 @@ skills:
         assert {'model', 'stream'}.isdisjoint(body), 'Bedrock invocation puts these fields in the operation URL'
         assert type(body['max_tokens']) is int and body['max_tokens'] > 0
         assert SYSTEM in json.dumps(body['system'])
-        tool, = body['tools']
-        assert tool['name'] == 'read_file' and tool['input_schema']['properties']['path']['type'] == 'string'
+        declarations = {tool['name']: tool for tool in body['tools']}
+        assert len(body['tools']) == 2 and declarations.keys() == {'manage_workspace', 'read_file'}
+        assert declarations['read_file']['input_schema']['properties']['path']['type'] == 'string'
         raw = json.dumps(body, ensure_ascii=False)
         assert self.prompt in raw and self.outside not in raw and self.token not in raw
         assert (self.receipt in raw) == followup, 'file bytes are only allowed in the follow-up'
@@ -268,8 +269,12 @@ def journey(binary, failure=None, *, fail_followup=False):
             assert proc.returncode == 0 and not errors, (proc.returncode, proc.stderr, errors)
             text = ''.join(row['text'] for row in rows if row['type'] == 'text.delta')
             assert text == ''.join(fx.answer), 'text was lost, duplicated, or reordered'
-            assert [(row['input_tokens'], row['output_tokens']) for row in rows if row['type'] == 'usage'] == [
-                (17, 3), (29, 5)]
+            usage = [(row['input_tokens'], row['output_tokens'], row['cached_input_tokens'],
+                      row['cache_write_tokens']) for row in rows if row['type'] == 'usage']
+            assert usage == [(17, 3, 0, 0), (21, 5, 5, 3)], usage
+            stats, = [row for row in rows if row['type'] == 'stats']
+            assert tuple(stats[key] for key in ('input_tokens', 'output_tokens',
+                                                'cached_input_tokens', 'cache_write_tokens')) == (38, 8, 5, 3), stats
         else:
             assert proc.returncode != 0 and len(errors) == 1 and errors[0]['message'], (failure, proc.returncode)
 

@@ -13,11 +13,84 @@ term-llm sessions --session-db ./history.db export '#1' ./transcript.md
 term-llm chat --session-db ./history.db --resume='#1'
 ```
 
-Use a session number, `#number`, full ID, or unique ID prefix. Bare `--resume` or `-r` picks the most recent session; a failed lookup does not start a new one. In chat, `/save [NAME]` labels the current saved conversation, and `/resume` opens the history browser. `/tree` copies a conversation through a selected completed turn instead of editing the original. These actions don't submit a prompt. Ordinary resume restores dialogue under the current policy, not past tool calls, results, or approvals. See [agents and continuity](agents.md#resume-a-working-conversation-safely) for opt-in recovery and branching beyond ordinary dialogue.
+Use a session number, `#number`, full ID, or unique ID prefix. Bare `--resume`
+or `-r` picks the most recent session; a failed lookup does not start a new one.
+Ordinary resume restores dialogue under the current policy, not past tool
+calls, results, or approvals. See [agents and continuity](agents.md#resume-a-working-conversation-safely)
+for opt-in operational recovery.
 
 Local history records bounded visible questions and answers, attempted tool names, and session metadata, not hidden reasoning, attachments, raw tool payloads, or approvals. Redaction is not a guarantee: keep secrets out of prompts and session names. Search is literal and folds only ASCII case. The store is capped at 256 MiB and does not automatically expire old sessions. Exports write visible dialogue to new private files without overwriting; `.html` and `.htm` produce inert HTML.
 
 You can also use `sessions list`, `show`, and `export` on an explicitly selected, detached Go v87 snapshot, never the default Go database. Inspection uses the saved display text, not provider-expanded prompts; it omits embedded attachment bodies and internal steering and context. It can show unfinished dialogue and name-only tool summaries without making those conversations resumable. The port can continue compatible completed text conversations, not arbitrary Go tool or multimedia history. Records it cannot project are not deleted by inspection.
+
+## Chat session controls
+
+- `/new` and `/clear` switch to a fresh transcript without deleting the old saved one.
+  Like Go, they do not prompt for confirmation on a safe switch. Native chat opens the
+  next durable session on its first saved turn. It refuses to switch while work or
+  queued input is pending, while a draft or attachment would be lost, or if a
+  configured store failed to save a successful turn. Export an unsaved conversation
+  before leaving chat. With storage disabled, clearing an in-memory transcript does
+  not create a database.
+- `/save` joins words with hyphens; `/title` keeps literal interior spaces. Both
+  reject unsafe controls and credential-like names. The legacy store exposes one
+  title. `/autotitle` explicitly requests a bounded, redacted excerpt of saved
+  dialogue from a configured, allowed fast model on the current provider. It does not
+  use attachments or tool output, execute tools, change providers, or save the
+  auxiliary exchange. It updates the displayed title only on a valid response. Native
+  chat does not yet persist separate generated title fields or implement Go's
+  background title generation, custom terminal title formats, tmux, or Ghostty title
+  integration.
+- `/export [path]` defaults to `chat-export-YYYY-MM-DD_HH-MM-SS.md` (UTC). Markdown
+  keeps native chat's plain transcript headings and failed-turn labels. It omits
+  embedded file bytes, tool traces, system prompts, and reasoning. The destination
+  must be new; the private (0600) file is created without following a destination
+  symlink or replacing a file.
+- `/resume` accepts a session number, ID, or unambiguous prefix. The browser supports
+  preview, search, sorting, and switching without replaying tools or carrying consent.
+  It does not delete sessions. The legacy status filter distinguishes the current path
+  from saved transcripts; it cannot recover historical error states. Operational
+  continuity targets still require a validated `chat --resume`. In-process saved
+  dialogue is restored under the current launch route and permissions, not a runtime
+  reconstructed from the saved metadata.
+- `/tree` shows saved related paths and copies a completed turn prefix into a new
+  branch. `p` switches between paths and branch points; in an unbranched session the
+  completed-turn picker opens directly. Branch edges are recorded with the copied
+  rows, and the source remains unchanged. Older Blood branches without a recorded edge
+  are not guessed. Native branching here has completed-turn anchors, not Go's
+  arbitrary message/tool anchors, path-note dialog, or background active-run
+  navigation.
+
+### Related paths and private questions
+
+- `/fork [message]` copies the latest completed saved prefix (or the current undone
+  prefix), leaves the original intact, and sends the optional message in the new path.
+  `/thread [message]` opens **Start a New Path**; **Start clean** starts from an empty
+  prefix, and cancellation creates nothing. Both need Blood's explicit session
+  database and a settled turn. No approvals, workers, or live tools move to the new
+  path. Unlike Go's model-generated, persisted path notes, Blood's optional thread
+  notes are bounded, filtered dialogue excerpts, optionally matched to a focus phrase.
+  They stay in memory, are reference material rather than instructions, and are only
+  sent on the selected provider/model route.
+- `/undo` and `/redo` require separately confirmed `/continuity on`. Go changes the
+  stored transcript and normally restores undone text to the composer. Blood moves a
+  durable view cursor without deleting transcript rows or pre-filling potentially
+  sensitive text. File effects remain. Undo cannot cross the compacted boundary;
+  sending from an undone path forks instead of rewriting the original.
+- `/compact` and `/compact soft` condense older context and preserve at least the
+  latest two exchanges. `/compact hard` replaces the whole active context with bounded
+  excerpts, without keeping raw turns or tool pairs. Both require continuity and run
+  locally; they do not contact a provider or change the visible transcript. Blood
+  still accepts `/compact GUIDANCE` for locally focused soft compaction. Go can ask
+  the model or provider to compact.
+- `/side [question]` opens a private, tool-free helper on the selected route. It uses
+  bounded filtered dialogue (without attachments, tool data, or raw reasoning), and
+  side follow-ups and drafts stay only in memory in that chat. Side answers are not
+  saved or appended to the main conversation. With Blood's foreground transfer, a
+  `/side` submitted during a main reply waits for the reply to finish. Opaque
+  CLI-agent routes are refused when Blood cannot guarantee isolation. Ctrl+Y copies
+  the latest side answer, not the main conversation; side mouse selection is not
+  implemented.
 
 ## Back up before migrating
 

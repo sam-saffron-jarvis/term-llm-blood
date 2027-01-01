@@ -14,15 +14,15 @@ import socket
 import threading
 import time
 
-from web_agent_fixture import MODEL as BASE_MODEL, Fixture as B6AFixture, receipt, text_content, tool_call, tool_names
+from web_agent_fixture import MODEL as BASE_MODEL, Fixture as WebAgentFixture, receipt, text_content, tool_call, tool_names
 from web_delegation_fixture import _sse
 
-PARENT_AGENT = 'fixture-b7b-parent'
-CHILD_AGENT = 'fixture-b7b-worker'
-PARENT_MODEL = 'b7b-coordinator'
-CHILD_MODEL = 'b7b-reader'
-PARENT_SYSTEM = 'Synthetic B7b coordinator for explicitly authorized background jobs.'
-CHILD_SYSTEM = 'Synthetic B7b worker for read-only evidence collection.'
+PARENT_AGENT = 'fixture-queue-parent'
+CHILD_AGENT = 'fixture-queue-worker'
+PARENT_MODEL = 'coordinator'
+CHILD_MODEL = 'reader'
+PARENT_SYSTEM = 'Synthetic queue coordinator for explicitly authorized background jobs.'
+CHILD_SYSTEM = 'Synthetic queue worker for read-only evidence collection.'
 CHILD_FILE = 'background-evidence.txt'
 CHILD_PROMPT = f'Read only line 2 of {CHILD_FILE}. Report its exact text and the verification footer.'
 QUEUE_PROMPT = f'Queue installed worker {CHILD_AGENT} in the background to verify {CHILD_FILE}.'
@@ -30,9 +30,9 @@ CONTINUE_PROMPT = 'Acknowledge this second foreground turn without using any too
 WAIT_PROMPT = 'Retrieve the exact full result of the previously queued run.'
 WAIT_OTHER_PROMPT = 'Look up the original conversation run from this different conversation.'
 OTHER_PROMPT = 'Respond to this separate conversation without calling any tools.'
-QUEUE_ID = 'call_b7b_queue'
-WAIT_ID = 'call_b7b_wait'
-CHILD_READ_ID = 'call_b7b_read'
+QUEUE_ID = 'call_queue'
+WAIT_ID = 'call_wait'
+CHILD_READ_ID = 'call_worker_read'
 CHILD_ARGS = {'path': CHILD_FILE, 'start_line': 2, 'end_line': 2}
 WORKER_TIMEOUT = 30
 PARENT_TOOLS = ('read_file', 'queue_agent', 'wait_for_jobs')
@@ -40,7 +40,7 @@ GO_WEB_TOOLS = {'manage_workspace', 'read_url', 'web_search'}
 DENIED = r'den(?:ied|ial|y)|not approved|reject|declin|refus|unavailable|not found|not permitted'
 
 
-class Fixture(B6AFixture):
+class Fixture(WebAgentFixture):
     """Real web transport and locally scripted provider, no jobs API substitutes.
 
     `hold_child` is None, 'before_read', or 'after_read'. For an interrupted
@@ -93,7 +93,7 @@ class Fixture(B6AFixture):
                    f'      max_turns: 3\n      allowed_models: ["ollama:{CHILD_MODEL}"]\n')
         self.config.write_text(config, encoding='utf-8')
         (self.bundle / 'agent.yaml').write_text(
-            f'name: {self.agent}\ndescription: Synthetic installed B7b coordinator\n'
+            f'name: {self.agent}\ndescription: Synthetic installed queue coordinator\n'
             f'provider: ollama\nmodel: {PARENT_MODEL}\nmax_turns: 5\n'
             f'tools: {{enabled: {json.dumps(PARENT_TOOLS)}}}\n'
             f'allowed_models: ["ollama:{PARENT_MODEL}", "ollama:{CHILD_MODEL}"]\n'
@@ -102,7 +102,7 @@ class Fixture(B6AFixture):
             f'  agent_models: {{{CHILD_AGENT}: "ollama:{CHILD_MODEL}"}}\n', encoding='utf-8')
         (self.bundle / 'system.md').write_text(PARENT_SYSTEM + '\n', encoding='utf-8')
         (self.child_bundle / 'agent.yaml').write_text(
-            f'name: {CHILD_AGENT}\ndescription: Synthetic installed B7b workspace reader\n'
+            f'name: {CHILD_AGENT}\ndescription: Synthetic installed queue workspace reader\n'
             f'provider: ollama\nmodel: {CHILD_MODEL}\nmax_turns: 4\nworkspace: none\n'
             f'allowed_models: ["ollama:{CHILD_MODEL}"]\ntools: {{enabled: [read_file]}}\n', encoding='utf-8')
         (self.child_bundle / 'system.md').write_text(CHILD_SYSTEM + '\n', encoding='utf-8')
@@ -218,7 +218,7 @@ class Fixture(B6AFixture):
                     if held and not fixture._hold(self.connection):
                         return
                     if reply is None:
-                        self._send(400, b'{"error":{"message":"synthetic B7b worker provider failure"}}')
+                        self._send(400, b'{"error":{"message":"synthetic queue worker provider failure"}}')
                     for part in parts:
                         self.wfile.write(part)
                         self.wfile.flush()

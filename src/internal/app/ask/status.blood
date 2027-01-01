@@ -1,16 +1,43 @@
 namespace app.ask
 
-/// Compact completed-tool label for human output. The caller owns line breaks
-/// and decides whether tool status belongs in the selected output mode.
-pub fn status(name: str, args: str, color: bool, failed: bool = false) -> str {
-    let preview = if name == "read_file" {
-        read_preview(args) catch {
-            std.json.Bad { .. } => "(invalid JSON arguments)"
-        }
-    } else { "" }
+/// A nested call is identified by the provider's outer spawn call ID.
+/// The plain ask UI shows the breadcrumb in place of nested arguments.
+pub fn status(name: str, args: str, color: bool, failed: bool = false, parent_call: str = "") -> str {
     let marker = if color && failed { "\x1b[38;2;239;68;68m●\x1b[0m" } else if color { "\x1b[38;2;79;185;101m●\x1b[0m" } else { "●" }
-    let label = status_single_line(name)
-    "$marker $label$preview"
+    let label = status_single_line(if name == "swarm.run" && !parent_call.is_empty() { "spawn_agent" } else { name.clone() })
+    if !parent_call.is_empty() && !codemode.is_control(name) {
+        return "$marker $label[cell: ${status_single_line(parent_call)}]"
+    }
+    let (error, _) = llm.engine.tool_args_json_error(args)
+    let script = script_preview(name, if error.is_empty() { args.clone() } else { "" })
+    let preview = if !script.is_empty() { script.clone() }
+        else if error.is_empty() && name == "read_file" { read_preview(args) }
+        else if error.is_empty() { status_single_line(tools.terminal_tool_preview(name, args)) }
+        else if name == "read_file" { "(invalid JSON arguments)" }
+        else { "" }
+    let info = if preview.is_empty() || preview.starts_with("(") { preview.clone() } else { "($preview)" }
+    "$marker $label$info"
+}
+
+/// Clean the path before adding its line range, so an unfinished escape
+/// sequence in the path cannot swallow the range.
+priv fn read_preview(args: str) -> str {
+    let shown = tools.terminal_tool_preview("read_file", args)
+    let path = tools.validate_read_file_arguments(args).path
+    if !shown.starts_with(path) { return status_single_line(shown) }
+    "${status_single_line(path)}${shown[path.len()..]}"
+}
+
+priv fn script_preview(name: str, args: str) -> str {
+    match name {
+        "spawn_script" => {
+            let script = ui.tooldisplay.script_started(name, args)
+            if script.label.is_empty() { "fresh async JavaScript cell" } else { script.label.clone() }
+        },
+        "wait_script" => "wait for async JavaScript cell",
+        "cancel_script" => "cancel async JavaScript cell",
+        _ => "",
+    }
 }
 
 pub fn status_single_line(text: str) -> str {
@@ -24,25 +51,6 @@ pub fn status_single_line(text: str) -> str {
         }
     }
     label
-}
-
-priv fn read_preview(args: str) -> str fails { std.json.Bad } {
-    if args.trim().is_empty() { return "" }
-    let docs = std.json.Cursor.new(args)
-    let .Some(doc) = docs.next_doc()? else { return "" }
-    if !docs.at_end() { return "(invalid JSON arguments)" }
-    if doc.kind()? != .Object { return "" }
-
-    let parsed = tools.validate_read_file_arguments(args)
-    if parsed.error.is_some() { return "" }
-    let path = status_single_line(parsed.path)
-    if path.is_empty() { return "" }
-    let start = parsed.start_line
-    let end = parsed.end_line
-    if start > 0 && end > 0 { return "($path:$start-$end)" }
-    if start > 0 { return "($path:$start-)" }
-    if end > 0 { return "($path:1-$end)" }
-    "($path)"
 }
 
 test "ask status uses Go read_file range labels and optional green marker" {
@@ -59,4 +67,13 @@ test "ask status is one safe line and never echoes invalid arguments" {
     assert status("read_file", "{\"path\":\"secret\",\"start_line\":true}", false) == "● read_file"
     assert status("unknown\x1b[2J\nname", args, false) == "● unknown name"
     assert status("read_file", "{\"path\":\"p\\u001b]unfinished\",\"start_line\":4}", false) == "● read_file(p:4-)"
+}
+
+test "ask script statuses show Go previews and nested cell breadcrumbs" {
+    assert status("spawn_script", r#"{"label":"Read samples","code":"private"}"#, false) == "● spawn_script(Read samples)"
+    assert status("spawn_script", r#"{"label":"@unsafe"}"#, false) == "● spawn_script(fresh async JavaScript cell)"
+    assert status("wait_script", r#"{"cell_id":"s000"}"#, false) == "● wait_script(wait for async JavaScript cell)"
+    assert status("cancel_script", "{}", false) == "● cancel_script(cancel async JavaScript cell)"
+    assert status("read_file", r#"{"path":"not shown"}"#, false, false, "c1\x1b[2J") == "● read_file[cell: c1]"
+    assert status("swarm.run", "{}", false, false, "c1") == "● spawn_agent[cell: c1]"
 }

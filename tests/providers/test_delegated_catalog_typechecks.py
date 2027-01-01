@@ -149,6 +149,6 @@ sessions:
 if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
-    with tempfile.TemporaryDirectory(prefix='a34-typechecks-') as directory:
+    with tempfile.TemporaryDirectory(prefix='typechecks-') as directory:
         check(sys.argv[1], Path(directory).resolve())
     print('OK: incompatible discovery type blocks delegated inference and model discovery')

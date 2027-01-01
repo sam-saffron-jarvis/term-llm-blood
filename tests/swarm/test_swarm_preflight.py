@@ -100,24 +100,24 @@ class SwarmPreflight(unittest.TestCase):
 
     def test_later_missing_profile_fails_before_discovery_or_receipts(self):
         with SwarmFixture(BINARY, lambda body, index: REPLY) as fx:
-            valid = "n06-preflight-valid"
+            valid = "preflight-valid"
             write_profile(fx, valid, provider="chatgpt", model=MODEL,
-                          system="N06-VALID-PROFILE-INSTRUCTIONS\n")
+                          system="VALID-PROFILE-INSTRUCTIONS\n")
             roster = write_roster(fx, "missing-profile.js", [
                 {"agent": valid, "prompt": "first valid roster row"},
-                {"agent": "n06-preflight-absent", "prompt": "later missing profile row"},
+                {"agent": "preflight-absent", "prompt": "later missing profile row"},
             ])
             result = fx.run("swarm", "--json", "--concurrency", "1", roster.name)
             self.assert_rejected_before_traffic(fx, result, "missing profile")
 
     def test_later_unsupported_provider_fails_before_discovery_or_receipts(self):
         with SwarmFixture(BINARY, lambda body, index: REPLY) as fx:
-            valid = "n06-preflight-valid"
-            local = "n06-preflight-local"
+            valid = "preflight-valid"
+            local = "preflight-local"
             write_profile(fx, valid, provider="chatgpt", model=MODEL,
-                          system="N06-VALID-PROFILE-INSTRUCTIONS\n")
+                          system="VALID-PROFILE-INSTRUCTIONS\n")
             write_profile(fx, local, provider="ollama", model="fixture-local",
-                          system="N06-LOCAL-PROFILE-INSTRUCTIONS\n")
+                          system="LOCAL-PROFILE-INSTRUCTIONS\n")
 
             manifest_roster = write_roster(fx, "unsupported-manifest.js", [
                 {"agent": valid, "prompt": "first valid roster row"},
@@ -138,12 +138,12 @@ class SwarmPreflight(unittest.TestCase):
             self.assert_rejected_before_traffic(fx, result, "profile unsupported provider")
 
     def test_profile_instructions_reach_only_selected_workers(self):
-        alpha = "n06-instructions-alpha"
-        beta = "n06-instructions-beta"
-        unused = "n06-instructions-unused"
-        alpha_note = "N06-ALPHA-INSTRUCTIONS-7C21"
-        beta_note = "N06-BETA-INSTRUCTIONS-5D03"
-        unused_note = "N06-UNUSED-INSTRUCTIONS-91BE"
+        alpha = "instructions-alpha"
+        beta = "instructions-beta"
+        unused = "instructions-unused"
+        alpha_note = "ALPHA-INSTRUCTIONS-7C21"
+        beta_note = "BETA-INSTRUCTIONS-5D03"
+        unused_note = "UNUSED-INSTRUCTIONS-91BE"
         alpha_prompt = "alpha-only prompt B43E"
         beta_prompt = "beta-only prompt E812"
 
@@ -192,10 +192,10 @@ class SwarmPreflight(unittest.TestCase):
                     self.assertNotIn(note, receipt["output"])
 
     def test_cli_selector_beats_empty_losing_profile_provider(self):
-        agent = "n06-cli-precedence"
+        agent = "cli-precedence"
         losing_provider = "ollama"
         losing_model = "losing-profile-model"
-        system_note = "N06-CLI-OVERRIDE-INSTRUCTIONS-4F19"
+        system_note = "CLI-OVERRIDE-INSTRUCTIONS-4F19"
         prompt = "CLI selector precedence prompt A77C"
 
         with SwarmFixture(BINARY, lambda body, index: REPLY) as fx:
@@ -238,10 +238,10 @@ class SwarmPreflight(unittest.TestCase):
             self.assert_rejected_before_traffic(fx, result, 'unsupported effective override')
 
     def test_manifest_and_cli_selectors_outrank_losing_profile_values(self):
-        agent = "n06-selector-precedence"
+        agent = "selector-precedence"
         losing_provider = "ollama"
         losing_model = "losing-profile-model"
-        system_note = "N06-SELECTOR-OVERRIDE-INSTRUCTIONS-2B8A"
+        system_note = "SELECTOR-OVERRIDE-INSTRUCTIONS-2B8A"
         manifest_prompt = "manifest overriding prompt 1C4F"
         cli_prompt = "CLI overriding prompt 8E70"
 
@@ -282,8 +282,8 @@ class SwarmPreflight(unittest.TestCase):
                 self.assertNotIn(losing_model, texts[found[0]])
 
     def test_profile_model_outranks_global_config_model(self):
-        agent = "n06-profile-precedence"
-        system_note = "N06-PROFILE-PRECEDENCE-INSTRUCTIONS-6D42"
+        agent = "profile-precedence"
+        system_note = "PROFILE-PRECEDENCE-INSTRUCTIONS-6D42"
         prompt = "profile model precedence prompt F105"
 
         with SwarmFixture(BINARY, lambda body, index: REPLY) as fx:
@@ -307,9 +307,9 @@ class SwarmPreflight(unittest.TestCase):
     def test_provider_ceiling_fails_closed_before_discovery(self):
         with SwarmFixture(BINARY, lambda body, index: REPLY) as fx:
             original = fx.config.read_text(encoding="utf-8")
-            write_profile(fx, "n06-ceiling", provider="chatgpt", model=MODEL)
+            write_profile(fx, "ceiling", provider="chatgpt", model=MODEL)
             roster = write_roster(fx, "ceiling.js", [
-                {"agent": "n06-ceiling", "prompt": "resolved through profile"},
+                {"agent": "ceiling", "prompt": "resolved through profile"},
                 {"agent": "developer", "prompt": "winning manifest override", "model": SELECTOR},
             ])
             for policy, invocations in (

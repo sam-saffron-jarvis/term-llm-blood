@@ -1,0 +1,125 @@
+namespace shellcmd
+
+// Go's shell allow-list matching (internal/tools/approval.go).
+
+pub fn valid_pattern(pattern: str) -> bool {
+    let .Some(words) = split_words(pattern) else { return false }
+    if words.is_empty() { return false }
+    for word in words { if !valid_glob(word) { return false } }
+    true
+}
+
+// One command without shell operators against one pattern.
+priv fn matches_single(pattern: str, command: str) -> bool {
+    if pattern.is_empty() { return false }
+    if pattern == command { return true }
+    if has_unsafe_syntax(pattern) || has_unsafe_syntax(command) { return false }
+    let .Some(patterns) = split_words(pattern) else { return false }
+    let .Some(words) = split_words(command) else { return false }
+    if patterns.is_empty() { return false }
+    // A final `*` word accepts any remaining arguments, including none.
+    let rest = patterns[patterns.len() - 1] == "*"
+    let fixed = if rest { patterns.len() - 1 } else { patterns.len() }
+    if words.len() < fixed || (!rest && words.len() != fixed) { return false }
+    for i in 0..fixed {
+        if !match_word(patterns[i], words[i]) { return false }
+    }
+    true
+}
+
+// A command is allowed when one pattern matches it whole, or when every part of
+// a compound command matches some pattern.
+pub fn allowed(patterns: [str], command: str) -> bool {
+    let usable: Vec<str> = []
+    for pattern in patterns { if valid_pattern(pattern) { usable.push(pattern.clone()) } }
+    for pattern in usable { if pattern == command { return true } }
+    if !approval_lexically_safe(command) { return false }
+    for pattern in usable { if matches_single(pattern, command) { return true } }
+    if !has_unsafe_syntax(command) { return false }
+    let sequence = split_sequential(command)
+    if sequence.is_empty() { return false }
+    for chain in sequence {
+        let parts = split_pipes(chain)
+        if parts.is_empty() { return false }
+        for part in parts {
+            let covered = false
+            for pattern in usable { if matches_single(pattern, part) { covered = true; break } }
+            if !covered { return false }
+        }
+    }
+    true
+}
+
+priv fn has_glob(word: str) -> bool {
+    word.contains("*") || word.contains("?") || word.contains("[") || word.contains("{")
+}
+
+priv fn base_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let text = path[..end]
+    let start: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '/' { start = i + 1 } }
+    text[start..].clone()
+}
+
+priv fn versioned_interpreter(name: str) -> bool {
+    for interpreter in ["python", "node", "ruby", "perl", "php", "lua", "deno", "bun", "pwsh"] {
+        if !name.starts_with(interpreter) { continue }
+        let version = true
+        for i in interpreter.len()..name.len() {
+            let b = name.byte(i)
+            if !((b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') { version = false }
+        }
+        if version { return true }
+    }
+    false
+}
+
+// Broad patterns that could run arbitrary code. Go suspends them in auto mode
+// so the Guardian reviews the command instead.
+pub fn arbitrary_execution(pattern: str) -> bool {
+    let .Some(words) = split_words(pattern) else { return false }
+    if words.is_empty() { return false }
+    if has_glob(words[0]) { return true }
+    let program = base_name(words[0])
+    if program.ends_with(".exe") { program = program[..program.len() - 4].clone() }
+    let broad_git = program == "git" && words.len() > 1 && (has_glob(words[1]) || words[1].starts_with("-"))
+    let runner = match program {
+        "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "powershell" | "cmd" | "wsl" | "env" |
+        "xargs" | "sudo" | "doas" | "uv" | "npx" | "pipx" | "find" | "make" | "gmake" | "npm" |
+        "yarn" | "pnpm" => true,
+        _ => false,
+    }
+    if !broad_git && !runner && !versioned_interpreter(program) { return false }
+    for i in 1..words.len() { if has_glob(words[i]) { return true } }
+    false
+}
+
+test "allow patterns cover whole and compound commands like Go" {
+    let patterns: Vec<str> = ["git diff *", "git status", "echo *", "head *"]
+    let list = patterns.view_of()
+    for command in ["git status", "git diff", "git diff --stat HEAD", "echo 'a; b'", "git status && echo hi",
+        "git diff | head -5", "git status; echo done || echo no"] {
+        assert allowed(list, command)
+    }
+    for command in ["git status --short", "git push", "git status && rm -rf x", "echo hi > out", "echo $(id)",
+        "echo `id`", "git status & rm x", "git diff\nrm x", "git diff | sh", "echo \"$$SECRET\"", "git diff </etc/passwd", ""] {
+        assert !allowed(list, command)
+    }
+}
+
+test "exact and unusable patterns" {
+    assert allowed(["a | b"], "a | b") && !allowed(["a | b"], "a | c")
+    assert !allowed(["git ["], "git [x") && !allowed([""], "") && !allowed(["'unterminated"], "x")
+    assert valid_pattern("git log *") && !valid_pattern("") && !valid_pattern("git [") && !valid_pattern("'x")
+}
+
+test "broad interpreter patterns are suspended in auto mode" {
+    for pattern in ["python *", "python3.12 *", "/usr/bin/bash -c *", "git *", "git -c * status", "npm *", "make *", "find *", "p* x", "env *"] {
+        assert arbitrary_execution(pattern)
+    }
+    for pattern in ["git status *", "git log *", "python script.py", "ls *", "gh pr view *", "pwd", "pythonista *"] {
+        assert !arbitrary_execution(pattern)
+    }
+}

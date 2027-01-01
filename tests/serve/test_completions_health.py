@@ -11,7 +11,7 @@ from completions_fixture import Scenario, _respond
 
 HEALTH = "/audit/healthz"
 CHAT = "/audit/v1/chat/completions"
-TOKEN = "a49-synthetic-probe-token"
+TOKEN = "synthetic-probe-token"
 
 
 def probe(port, method, path, body=None, headers=None):

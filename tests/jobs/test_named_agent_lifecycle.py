@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise B7a lifecycle with real workers and a held loopback reply (Linux)."""
+"""Exercise named agent job lifecycle with real workers and a held loopback reply (Linux)."""
 
 from contextlib import ExitStack, contextmanager, suppress
 import ctypes
@@ -134,7 +134,7 @@ def check_next(fx, name, prior_id):
 
 
 def cancel(binary):
-    name = 'b7a-lifecycle-cancel'
+    name = 'lifecycle-cancel'
     with Fixture(binary, hold='after_read') as fx:
         try:
             job_id, run_id = start_held(fx, name, concurrency_policy='forbid',
@@ -166,7 +166,7 @@ def cancel(binary):
 def timeout(binary):
     with Fixture(binary, hold='after_read') as fx:
         try:
-            _, run_id = start_held(fx, 'b7a-lifecycle-timeout', timeout_seconds=5)
+            _, run_id = start_held(fx, 'lifecycle-timeout', timeout_seconds=5)
             with held_workers(fx) as (scheduler, actor):
                 check_terminal(fx, run_id, 'timed_out', 'timeout')
                 fx.wait_disconnected()
@@ -178,7 +178,7 @@ def timeout(binary):
 
 
 def shutdown(binary, *, crash):
-    name = 'b7a-lifecycle-crash' if crash else 'b7a-lifecycle-shutdown'
+    name = 'lifecycle-crash' if crash else 'lifecycle-shutdown'
     with Fixture(binary, hold='after_read') as fx:
         try:
             job_id, run_id = start_held(fx, name)

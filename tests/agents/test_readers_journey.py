@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import threading
 
-from readers_fixture import (B1Fixture, Evidence, MODEL, READERS, WORKSPACE, approve, calls,
+from readers_fixture import (ReadersFixture, Evidence, MODEL, READERS, WORKSPACE, approve, calls,
                         has_result, last_user, opt_in, pinned, replay)
 from teams_fixture import tool_names
 from profile_tools_fixture import SYSTEM
@@ -164,7 +164,7 @@ class Journey:
 
 def journey(binary):
     scenario = Journey()
-    with B1Fixture(binary, scenario.reply) as fixture:
+    with ReadersFixture(binary, scenario.reply) as fixture:
         scenario.install(fixture.cwd)
         with fixture.launch() as tty:
             opt_in(tty, fixture)

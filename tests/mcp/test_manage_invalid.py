@@ -17,8 +17,8 @@ import unittest
 
 BINARY = None
 CATALOG_LIMIT = 1024 * 1024
-CONFIG_MARKER = b"A45_SYNTHETIC_CONFIG_91ac"
-ARG_MARKER = "A45_SYNTHETIC_ARG_35ef"
+CONFIG_MARKER = b"SYNTHETIC_CONFIG_91ac"
+ARG_MARKER = "SYNTHETIC_ARG_35ef"
 VALID_CATALOG = (
     b'{"servers":{"existing":{"command":"' + CONFIG_MARKER + b'"}}}\n'
 )
@@ -26,7 +26,7 @@ VALID_CATALOG = (
 
 class McpInvalidManagementTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="blood-a45-invalid-")
+        temp = tempfile.TemporaryDirectory(prefix="blood-invalid-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         home = self.root / "home"

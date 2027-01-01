@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blood A41: approve a subset, skip a no-op, and reject an unselected destination.
+"""Blood: approve a subset, skip a no-op, and reject an unselected destination.
 
 Run with: python3 -B tests/edit/test_multi_file_subset.py /absolute/path/to/blood-cli
 """

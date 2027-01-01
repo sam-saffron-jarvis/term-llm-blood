@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Executable B1 checks: bounded searches and refusing Responses workers."""
+"""Executable workspace reader checks: bounded searches and refusing Responses workers."""
 
 import json
 from pathlib import Path
 import sys
 
-from readers_fixture import B1Fixture, calls, last_user, pinned
+from readers_fixture import ReadersFixture, calls, last_user, pinned
 from chatgpt_driver import GPT
 from teams_fixture import result, tool_names
 from test_readers_controls import (BOARD, QUESTION, READERS, DONE, chat, consent, finish,
@@ -34,7 +34,7 @@ def run(binary, args, answer, install=None):
         workers.append(body)
         return answer(body)
 
-    with B1Fixture(binary, reply) as fx:
+    with ReadersFixture(binary, reply) as fx:
         root = fx.cwd / 'repo'
         root.mkdir()
         (root / 'proof.txt').write_text(FILE_DATA, encoding='utf-8')

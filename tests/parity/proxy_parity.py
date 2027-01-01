@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Compare direct offline upgrades from identical pinned proxy vintages.
 
-Usage: python3 -B tests/parity/proxy_parity.py ABS_BINARY go|b8a|b8b
+Usage: python3 -B tests/parity/proxy_parity.py ABS_BINARY go|previous|current
 The pinned synthetic corpus must be in ../dbref/corpus relative to the stage.
 Go mode uses the pinned offline migrator, not ABS_BINARY (the Go CLI).
-Set B8B_GO_MIGRATOR to its absolute path, or use the campaign default
-ABS_BINARY.resolve().parent / 'accepted/B7a/term-llm-db-migrate'.
+Set PROXY_GO_MIGRATOR to its absolute path, or use the campaign default
+ABS_BINARY.resolve().parent / 'accepted/previous/term-llm-db-migrate'.
 Neither Blood mode reads this override or installs any helper.
 """
 
@@ -175,7 +175,7 @@ def executable(path):
 
 
 def drives(binary, mode, oracle):
-    with tempfile.TemporaryDirectory(prefix='b8b-parity-', dir='/tmp') as tmp:
+    with tempfile.TemporaryDirectory(prefix='parity-') as tmp:
         root = Path(tmp)
         home, bindir = (root / name for name in ('home', 'bin'))
         for directory in home, bindir:
@@ -216,15 +216,15 @@ def drives(binary, mode, oracle):
             assert source.read_bytes() == before and quiet(source), 'input was modified'
             assert source.stat().st_ino == source_info.st_ino and source.stat().st_mtime_ns == source_info.st_mtime_ns
             seed = hashlib.sha256(before).hexdigest()
-            if mode == 'b8a':
+            if mode == 'previous':
                 assert proc.returncode > 0 and 'migration refused' in proc.stderr, (proc.stdout, proc.stderr)
                 assert set(work.iterdir()) == {source} and quiet(result), 'refusal left output or scratch'
-                print(f'OK b8a: proxy v{version} refused without helper; source={seed}')
+                print(f'OK previous: proxy v{version} refused without helper; source={seed}')
                 continue
             assert proc.returncode == 0, (proc.stdout, proc.stderr)
             assert stat.S_IMODE(result.stat().st_mode) == 0o600 and quiet(result)
             assert set(work.iterdir()) == {source, result}, 'migration left unexpected scratch files'
-            if mode == 'b8b':
+            if mode == 'current':
                 checked = run(cli, 'db', 'check', 'proxy', result)
                 assert checked.returncode == 0 and 'v17 OK' in checked.stdout, (checked.stdout, checked.stderr)
             logical = verify_result(result, version)
@@ -236,7 +236,7 @@ def drives(binary, mode, oracle):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8a', 'b8b'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -244,8 +244,8 @@ if __name__ == '__main__':
         parser.error('binary must be an absolute path to an existing executable')
     oracle = None
     if args.mode == 'go':
-        default = args.binary.resolve().parent / 'accepted/B7a/term-llm-db-migrate'
-        oracle = Path(os.environ.get('B8B_GO_MIGRATOR', default))
+        default = args.binary.resolve().parent / 'accepted/previous/term-llm-db-migrate'
+        oracle = Path(os.environ.get('PROXY_GO_MIGRATOR', default))
         if not executable(oracle) or digest(oracle) != GO_PIN:
-            parser.error('B8B_GO_MIGRATOR must identify the pinned absolute offline migration executable')
+            parser.error('PROXY_GO_MIGRATOR must identify the pinned absolute offline migration executable')
     drives(args.binary.resolve(), args.mode, oracle)

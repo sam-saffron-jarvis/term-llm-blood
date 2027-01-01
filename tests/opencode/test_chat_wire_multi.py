@@ -26,11 +26,11 @@ def check(binary):
             answer(final),
         ]
         result = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:hy4-high", "Read first.txt, then second.txt.",
         )
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         assert reasoning not in result.stdout and reasoning not in result.stderr, (
             result.stdout, result.stderr,
         )

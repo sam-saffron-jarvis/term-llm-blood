@@ -14,8 +14,8 @@ import tempfile
 from threading import Event, Thread
 
 
-KEY = "a38-fixture-only-key"
-MARKER = b"a38-private-pipe-sentinel"
+KEY = "fixture-only-key"
+MARKER = b"private-pipe-sentinel"
 PIPE = (MARKER + b"\n").ljust(16384, b"x")
 QUESTION = "Review the staged text."
 NOTICE_PATH = re.compile(r'Saved local path: ("(?:[^"\\]|\\.)*")\. ')
@@ -250,6 +250,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("Usage: python3 -B tests/ask/test_stdin_cleanup.py /path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="blood-a38-cleanup-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="blood-cleanup-") as temp:
         check(Path(sys.argv[1]).resolve(), Path(temp).resolve())
     print("OK: unsafe TMPDIR prevented dispatch; provider failure and MCP setup signals cleaned the stage")

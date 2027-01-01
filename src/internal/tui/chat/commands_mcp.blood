@@ -1,0 +1,205 @@
+namespace tui.chat
+
+priv const MCP_QUICK_START: str = "MCP servers give the LLM tools like browser automation, database access, and more.\n\nPopular servers:\n  playwright - Browser automation with accessibility snapshots\n  filesystem - Secure file operations\n  git - Git repository operations\n  github - GitHub API integration\n  fetch - Web content fetching\n\nGet started:\n  /mcp add playwright - Add a server\n  /mcp list - See all available servers"
+
+priv fn command_content(mut s: app.chat.State, title: str, content: str) -> CommandResult {
+    panel_open(mut s, "skills")
+    s.skill_panel_title = title.clone()
+    s.skill_panel = content.clone()
+    .Handled
+}
+
+priv fn mcp_list_text() -> str {
+    let servers = mcp.bundled_servers()
+    let out = ""
+    for category in ["Reference", "Browser", "DevTools", "Database", "Cloud", "Productivity", "Search", "Data", "Finance", "Communication", "Other"] {
+        let started = false
+        for entry in servers {
+            if entry.category != category { continue }
+            if !started { out.push("$category:\n"); started = true }
+            out.push("  ${entry.name} - ${entry.description}\n")
+        }
+        if started { out.push("\n") }
+    }
+    out.push("Use /mcp add <name> to add a server.\n")
+    out
+}
+
+priv fn mcp_find(rows: [mcp.LiveServer], query: str) -> Result<mcp.LiveServer,str> {
+    let wanted = std.text.lower(query)
+    let prefix: Vec<u64> = []
+    let inside: Vec<u64> = []
+    for i in 0..rows.len() {
+        let name = std.text.lower(rows[i].name)
+        if name == wanted { return .Ok(rows[i].clone()) }
+        if name.starts_with(wanted) { prefix.push(i) }
+        else if name.contains(wanted) { inside.push(i) }
+    }
+    let matches = if prefix.is_empty() { move inside } else { move prefix }
+    if matches.len() == 1 { return .Ok(rows[matches[0]].clone()) }
+    if rows.is_empty() { return .Err("No MCP servers configured. Use /mcp add $query to add it.") }
+    let names: Vec<str> = []
+    if matches.is_empty() {
+        for row in rows { names.push(row.name.clone()) }
+        return .Err("No server matches '$query'. Configured: ${std.text.join(names, ", ")}")
+    }
+    for i in matches { names.push(rows[i].name.clone()) }
+    .Err("Multiple servers match '$query': ${std.text.join(names, ", ")}. Be more specific.")
+}
+
+priv fn mcp_status_text(s: app.chat.State, rows: [mcp.LiveServer], show_tools: bool) -> str {
+    if rows.is_empty() {
+        return "No MCP servers configured.\n\nQuick start:\n  /mcp add playwright  Browser automation\n  /mcp add github      GitHub integration\n  /mcp add filesystem  File operations\n  /mcp list            See all available servers"
+    }
+    let out = ""
+    let active: u64 = 0
+    let stopped: u64 = 0
+    let names: Vec<str> = []
+    for row in rows {
+        if row.ready {
+            active += 1
+            out.push("${row.name}: ready (${row.tools.len()} catalogued tools)\n")
+            for name in row.tools { names.push(name.clone()) }
+        } else if s.mcp_failures.lookup(row.name) is .Some(err) {
+            out.push("${row.name}: failed\n  error: $err\n")
+        } else { stopped += 1 }
+    }
+    if active == 0 { out.push("No MCP servers are running.\n") }
+    if stopped > 0 { out.push("$stopped other configured servers stopped.\n") }
+    out.push(if names.is_empty() { "\nModel access: no catalogued tools\n" }
+        else { "\nModel access: ${names.len()} tools included directly (calls require approval)\n" })
+    if !names.is_empty() {
+        if show_tools {
+            out.push("\nCatalogued tools (${names.len()}):\n")
+            for name in names { out.push("  $name\n") }
+        } else { out.push("\nRun /mcp status tools to list tool names.") }
+    }
+    out
+}
+
+priv fn mcp_update(mut s: app.chat.State, ctx: CommandContext, op: str, name: str, expected: str = "") -> Result<bool,str>
+needs { mcp.Native, std.sys.Signals } {
+    let .Some(fd) = std.sys.Signals.poll_fd(ctx.watcher) else { return .Err("Cannot watch MCP server signals") }
+    match mcp.change(mut s, op, name, fd.raw_fd(), expected) {
+        .Ok(_) => { let _ = s.mcp_failures.remove(name); .Ok(true) },
+        .Err(err) => {
+            if op != "disable" { s.mcp_failures.insert(name.clone(), app.chat.command_label(err)) }
+            .Err(err.clone())
+        },
+    }
+}
+
+priv fn mcp_find_bundled(query: str) -> Option<mcp.BundledServer> {
+    let wanted = std.text.lower(query)
+    let servers = mcp.bundled_servers()
+    for entry in servers { if std.text.lower(entry.name) == wanted { return .Some(entry.clone()) } }
+    for entry in servers {
+        if std.text.lower(entry.name).contains(wanted) || std.text.lower(entry.description).contains(wanted) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn mcp_add(mut s: app.chat.State, ctx: CommandContext, query: str, rows: [mcp.LiveServer]) -> Result<CommandResult,str>
+needs { mcp.CatalogNative, mcp.Native, render.markdown.Parser, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let .Some(server) = mcp_find_bundled(query) else {
+        return .Err("No server found matching '$query'. Use /mcp list to see available servers.")
+    }
+    let name = server.name
+    for row in rows {
+        if row.name != name { continue }
+        if row.overlay { return .Err("Server '$name' is defined by --mcp-config. Use /mcp start $name to enable it.") }
+        return .Err("Server '$name' is already configured. Use /mcp start $name to enable it.")
+    }
+    let entry = mcp.bundled_config(server)
+    let scope = "Add '$name' to your global MCP config and start it. A stdio command may install and execute code as you; an HTTP server contacts the shown URL. Model tool calls still require approval."
+    let preview = mcp.native("preview", entry)?
+    loop {
+        let size = ui.ui_size()
+        let frame = mcp.confirm("mcp_add", preview, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), s.color, scope)
+        if frame.is_empty() { return .Err("Enlarge the terminal to show the complete MCP add approval.") }
+        if swarm.foreground_decision_frame(ctx.watcher, mut s, frame, size, true)? is .Some(allowed) {
+            if !allowed {
+                s.notice = "MCP add cancelled; nothing changed."
+                return .Ok(.Handled)
+            }
+            break
+        }
+    }
+    let _ = mcp.manage_config(mcp.ManageArgs { op: "add", name: name.clone(), entry: entry.clone() })?
+    match mcp_update(mut s, ctx, "enable", name, entry) {
+        .Ok(_) => s.notice = "Enabled $name. ${server.description}",
+        .Err(err) => s.notice = "Added '$name' but failed to start: $err",
+    }
+    .Ok(.Handled)
+}
+
+priv fn mcp_oauth(row: mcp.LiveServer, login: bool) -> Result<CommandResult,str> {
+    if row.transport != "http" { return .Err("MCP server '${row.name}' does not use HTTP OAuth.") }
+    let action = if login { "sign in to" } else { "sign out of" }
+    .Err("Cannot $action '${row.name}': the Blood MCP transport has no browser OAuth or token store.")
+}
+
+fn handle_mcp(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { mcp.CatalogNative, mcp.Native, render.markdown.Parser, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    if call.args.is_empty() { return mcp_picker(mut s, ctx) }
+    let action = std.text.lower(call.args[0])
+    let tail = call.args.view_of()[1..]
+    if action == "list" { return .Ok(command_content(mut s, "Available MCP Servers", mcp_list_text())) }
+    if action == "status" {
+        let tools = !tail.is_empty() && std.text.lower(tail[0]) == "tools"
+        if !tail.is_empty() && !tools { return .Err("Usage: /mcp status [tools]") }
+        let rows = mcp.available(s.mcp_setup)?
+        let content = mcp_status_text(s, rows.view_of(), tools)
+        return .Ok(command_content(mut s, "MCP Status", content))
+    }
+    if action != "add" && action != "start" && action != "stop" && action != "restart" && action != "login" && action != "logout" {
+        return .Err("Unknown subcommand: $action. Use /mcp [start|stop|restart|login|logout|add|list|status [tools]].")
+    }
+    if action == "add" && s.mcp_setup.strict {
+        return .Err("Cannot use /mcp add in a --strict-mcp-config session; strict mode ignores global mcp.json.")
+    }
+    if tail.is_empty() || ((action == "login" || action == "logout") && tail.len() != 1) {
+        return .Err("Usage: /mcp $action <server>")
+    }
+    if ctx.pasted { return .Err("Type the MCP command directly to change server state.") }
+    let query = if action == "restart" { tail[0].clone() } else { std.text.join(tail.to_vec(), " ") }
+    let rows = mcp.available(s.mcp_setup)?
+    if action == "add" { return mcp_add(mut s, ctx, query, rows.view_of()) }
+    let row = mcp_find(rows.view_of(), query)?
+    if action == "login" || action == "logout" { return mcp_oauth(row, action == "login") }
+    mcp_apply_command(mut s, ctx, row, action)
+}
+
+priv fn mcp_apply_command(mut s: app.chat.State, ctx: CommandContext, row: mcp.LiveServer, action: str) -> Result<CommandResult,str>
+needs { mcp.Native, std.sys.Signals } {
+    let name = row.name
+    if action == "start" && row.ready { s.notice = "Server '$name' is already running."; return .Ok(.Handled) }
+    if action == "stop" && !row.ready && !s.mcp_failures.contains(name) {
+        s.notice = "Server '$name' is not running."
+        return .Ok(.Handled)
+    }
+    let op = match action { "start" => "enable", "stop" => "disable", _ => "restart" }
+    match mcp_update(mut s, ctx, op, name) {
+        .Ok(_) => s.notice = match action {
+            "start" => "Started $name. Tools are available.",
+            "stop" => "Stopped $name.",
+            _ => "Restarted MCP server: $name",
+        },
+        .Err(err) => s.notice = "Failed to $action $name: ${app.chat.command_label(err)}",
+    }
+    .Ok(.Handled)
+}
+
+test "MCP selection prefers exact names and unique prefixes to contains matches" {
+    let rows = [
+        mcp.LiveServer { name: "read", transport: "stdio", ready: false, overlay: false, tools: [] },
+        mcp.LiveServer { name: "reader", transport: "stdio", ready: false, overlay: false, tools: [] },
+        mcp.LiveServer { name: "file-reader", transport: "http", ready: false, overlay: false, tools: [] },
+    ]
+    assert mcp_find(rows, "READ").value()?.name == "read"
+    assert mcp_find(rows, "reade").value()?.name == "reader"
+    assert mcp_find(rows, "-read").value()?.name == "file-reader"
+    assert mcp_find(rows, "rea").is_err()
+}

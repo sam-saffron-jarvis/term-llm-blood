@@ -11,7 +11,7 @@ from opencode_fixture import OC, answer, call
 
 MODEL = "glm-5.3-fast"
 TOOL = "write_file"
-CALL_ID = "a13-denied-write"
+CALL_ID = "denied-write"
 TARGET = "guarded-note.txt"
 ORIGINAL = b"Keep this synthetic note unchanged.\n"
 REPLACEMENT = "Synthetic replacement that must not be written.\n"
@@ -28,7 +28,7 @@ def check(binary):
 
         # An empty stdin pipe cannot approve a write; stdout/stderr are also pipes.
         result = subprocess.run(
-            [str(f.binary), "ask", "--approval", "prompt", "--text", "--no-spinner", "--no-session",
+            [str(f.binary), "ask", "--approval", "prompt", "--porcelain", "--no-spinner", "--no-session",
              "--tools", TOOL, "-p", f"opencode-go:{MODEL}",
              f"Replace the contents of {TARGET}."],
             cwd=f.root, env=f.env, input="", text=True, capture_output=True, timeout=20,

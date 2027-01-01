@@ -103,7 +103,7 @@ bool build_tool_validate(const char *ceiling_csv, const char *approved_test,
     if (is_reader(name)) return workspace_tool_validate(name, args, err);
     bool shell = !strcmp(name, "shell"), edit = !strcmp(name, "edit_file");
     if (shell) {
-        const char *requested = lt_str(args, "command");
+        const char *requested = tool_str(args, "command");
         if (!approved_test || !build_test_command_valid(approved_test) || !requested || strcmp(approved_test, requested)) {
             *err = "test command does not match the exact terminal approval";
             return false;
@@ -112,11 +112,11 @@ bool build_tool_validate(const char *ceiling_csv, const char *approved_test,
     json_t *def = build_tool_definition(name, approved_test);
     if (!def) { *err = "unsupported builder tool"; return false; }
     json_t *schema = json_object_get(json_object_get(def, "function"), "parameters");
-    int invalid = lt_validate(schema, args, err);
+    int invalid = tool_validate(schema, args, err);
     json_decref(def);
     if (invalid) return false;
     if (shell) return true;
-    const char *path = lt_str(args, "path");
+    const char *path = tool_str(args, "path");
     if (!patchable_path(path)) {
         *err = "builder write path must be visible and relative, using only ASCII letters, numbers, _, -, +, . and /";
         return false;
@@ -160,7 +160,7 @@ static int temp_file(int dir, char name[37]) {
     unsigned char random[16];
     static const char hex[] = "0123456789abcdef";
     if (getentropy(random, sizeof random) < 0) return -1;
-    memcpy(name, ".b2-", 4);
+    memcpy(name, ".bt-", 4);
     for (size_t i = 0; i < sizeof random; ++i) {
         name[4 + i * 2] = hex[random[i] >> 4];
         name[5 + i * 2] = hex[random[i] & 15];
@@ -184,10 +184,10 @@ static bool save_file(int rootfd, const char *root, int dir, const char *parent,
     struct stat prepared, current;
     bool ready = !len && fchmod(fd, original ? original->st_mode & 0777 : 0644) == 0 && fstat(fd, &prepared) == 0;
     if (close(fd) < 0) ready = false;
-    int check_dir = ready && !cm_local_stop() && lt_child_root_valid(rootfd, root)
+    int check_dir = ready && !cm_local_stop() && tool_child_root_valid(rootfd, root)
         ? open_at(rootfd, parent, O_DIRECTORY) : -1;
     bool saved = false;
-    if (check_dir >= 0 && lt_child_same_directory(dir, check_dir) &&
+    if (check_dir >= 0 && tool_child_same_directory(dir, check_dir) &&
         destination(check_dir, temp, &current) == 1 && unchanged(&prepared, &current)) {
         int state = destination(check_dir, name, &current);
         if (original && state == 1 && unchanged(original, &current))
@@ -201,7 +201,7 @@ static bool save_file(int rootfd, const char *root, int dir, const char *parent,
 }
 
 static json_t *mutate(int rootfd, const char *root, const char *tool, json_t *args) {
-    const char *path = lt_str(args, "path"), *err = NULL;
+    const char *path = tool_str(args, "path"), *err = NULL;
     bool edit = !strcmp(tool, "edit_file");
     char absolute[PATH_MAX], rel[PATH_MAX];
     int full = snprintf(absolute, sizeof absolute, "%s/%s", root, path);
@@ -217,13 +217,13 @@ static json_t *mutate(int rootfd, const char *root, const char *tool, json_t *ar
     char *original = NULL, *replacement = NULL;
     struct stat st, loaded;
     int state = destination(dir, name, &st);
-    if (state < 0 || lt_config_read_protected(absolute, dir)) {
+    if (state < 0 || tool_config_read_protected(absolute, dir)) {
         answer = result("refused", "builder target is protected or not a regular single-link file");
         goto done;
     }
     size_t original_len = 0;
     if (state == 1) {
-        int file = lt_child_open_read(rootfd, root, path, &err);
+        int file = tool_child_open_read(rootfd, root, path, &err);
         if (file < 0) { answer = result("refused", err); goto done; }
         if (fstat(file, &loaded) == 0 && unchanged(&st, &loaded))
             original = workspace_read_fd(file, BUILD_TEXT_MAX, &original_len, &err);
@@ -240,7 +240,7 @@ static json_t *mutate(int rootfd, const char *root, const char *tool, json_t *ar
     const char *data = json_string_value(value);
     size_t len = json_string_length(value);
     if (edit) {
-        const char *old = lt_str(args, "old_text");
+        const char *old = tool_str(args, "old_text");
         size_t n = strlen(old);
         const char *match = memmem(original, original_len, old, n);
         if (!match) { answer = result("error", "old_text was not found"); goto done; }
@@ -281,8 +281,8 @@ json_t *build_tool_call(int rootfd, const char *root, const char *ceiling_csv,
                      const char *approved_test, const char *name, json_t *args) {
     const char *err = NULL;
     if (!build_tool_validate(ceiling_csv, approved_test, name, args, &err)) return result("refused", err);
-    if (!root || !lt_child_root_valid(rootfd, root)) return result("refused", "private workspace identity changed");
-    if (!strcmp(name, "shell")) return build_test_run(rootfd, approved_test, lt_str(args, "command"));
+    if (!root || !tool_child_root_valid(rootfd, root)) return result("refused", "private workspace identity changed");
+    if (!strcmp(name, "shell")) return build_test_run(rootfd, approved_test, tool_str(args, "command"));
     if (is_reader(name)) {
         char *text = workspace_tool_at(rootfd, root, name, args, &err);
         json_t *answer = result(text ? "ok" : "error", text ? text : err);

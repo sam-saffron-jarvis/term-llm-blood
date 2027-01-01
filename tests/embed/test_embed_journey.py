@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A46/g31: exercise named embeddings against a synthetic local HTTP server."""
+"""Exercise named embeddings against a synthetic local HTTP server."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -163,7 +163,7 @@ def journey(exe):
         reply("baseline", [(0, [1, 0]), (1, [3, 4])]),
     ]
     handler = fixture_handler(requests, replies)
-    with tempfile.TemporaryDirectory(prefix="a46-embed-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="embed-") as tmp:
         with HTTPServer(("127.0.0.1", 0), handler) as server:
             thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
             thread.start()

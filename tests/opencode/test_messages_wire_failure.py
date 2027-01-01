@@ -13,7 +13,7 @@ FINAL = "Finished reading."
 
 
 def check(binary, fail):
-    call_id = "toolu_a15_read"
+    call_id = "toolu_read"
     line = "actual content from the Messages fixture"
     with OC(binary) as f:
         (f.root / "notes.txt").write_text(line + "\n", encoding="utf-8")
@@ -25,7 +25,7 @@ def check(binary, fail):
         args = {"path": "notes.txt", "start_line": 1, "end_line": 1}
         f.turns = [mcall("read_file", args, ident=call_id), followup]
 
-        result = f.run("ask", "--text", "--no-spinner", "--tools", "read_file",
+        result = f.run("ask", "--porcelain", "--no-spinner", "--tools", "read_file",
                        "-p", "opencode-go:qwen4-max-low", "Read line 1 of notes.txt.")
         requests = [(r["method"], r["path"]) for r in f.requests]
         assert requests == [("GET", "/_proxy/client/v2/providers"),
@@ -45,7 +45,7 @@ def check(binary, fail):
             assert "HTTP 429" in result.stderr, result.stderr
         else:
             assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-            assert result.stdout == FINAL + "\n", result.stdout
+            assert result.stdout == FINAL + "\n\n", result.stdout
 
 
 if __name__ == "__main__":

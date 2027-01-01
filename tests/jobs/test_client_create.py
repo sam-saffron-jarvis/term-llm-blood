@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A19 creates a job from inline nested JSON without coercing values."""
+"""Creates a job from inline nested JSON without coercing values."""
 
 import json
 import sys

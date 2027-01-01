@@ -22,11 +22,11 @@ with OC(sys.argv[1]) as f:
         assert arrived.wait(5), 'no discovery'
         proc.send_signal(signal.SIGINT)
         stdout,stderr=proc.communicate(timeout=3)
-        assert not stdout and proc.returncode!=0 and not f.posts,(proc.returncode,stdout,stderr)
+        assert not stdout and proc.returncode==0 and not f.posts,(proc.returncode,stdout,stderr)
     finally:
         release.set()
         if proc.poll() is None:proc.kill();proc.wait()
     f.discovery=original
     r=f.run(*args)
-    assert r.returncode==0 and r.stdout=='ok\n' and len(f.posts)==1,(r.returncode,r.stdout,r.stderr)
+    assert r.returncode==0 and r.stdout=='ok\n\n' and len(f.posts)==1,(r.returncode,r.stdout,r.stderr)
 print('OK: interrupt cancels pending discovery; fresh control posts exactly once')

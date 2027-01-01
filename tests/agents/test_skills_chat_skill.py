@@ -25,9 +25,13 @@ def names(request):
     return [entry['function']['name'] for entry in request.get('tools', [])]
 
 
+def skill_names(request):
+    return [name for name in names(request) if name in ('activate_skill', 'search_skills')]
+
+
 def check_chat():
     with tempfile.TemporaryDirectory(prefix='blood-profile-chat-') as root:
-        home = Path(root)
+        home = Path(root).resolve()
         agent = home / 'reviewer'
         agent.mkdir()
         (agent / 'agent.yaml').write_text('provider: ollama\nmodel: agent-model\nmax_turns: 1\n'
@@ -42,7 +46,7 @@ def check_chat():
         turns = [dict(calls=[('skill-search', 'search_skills', {'query': 'ledger'})]),
                  ['ACTIVATION-DONE'], ['NEXT-DONE'], ['FRESH-DONE']]
         flags = ('--agent', str(agent), '@ignored', '--tools', 'grep,read_file,spawn_script',
-                 '--skills', 'primer,+', '--session-db', str(db), '--no-spinner')
+                 '--skills', 'primer,+', '--max-turns', '2', '--session-db', str(db), '--no-spinner')
         with Chat(flags, turns=turns, env={'HOME': str(home)},
                   config_suffix='skills: {never_auto: [private]}\n') as chat:
             chat.send('/skills list\r')
@@ -77,13 +81,14 @@ def check_chat():
             assert b'\x1b[?1049l' in chat.raw and 'ACTIVATION-CANARY' not in chat.text
             first, continuation, later, cleared = chat.requests
             for req in chat.requests:
-                assert req['model'] == 'agent-model' and names(req) == ['grep', 'search_skills'], req
+                assert req['model'] == 'agent-model' and set(names(req)) == {
+                    'activate_skill', 'grep', 'manage_workspace', 'search_skills'}, req
                 assert req['messages'][0]['content'].startswith('CHAT PROFILE SYSTEM\n\n')
                 assert 'PRIMER-INSTRUCTIONS' in req['messages'][0]['content']
             assert first['messages'][-1] == {'role': 'user', 'content': INVOKE}, first
             assert first['messages'][0]['content'].count(EXPANDED) == 1
             assert continuation['messages'][0]['content'] == first['messages'][0]['content']
-            metadata = continuation['messages'][-1]
+            metadata = next(row for row in continuation['messages'] if row.get('tool_call_id') == 'skill-search')
             assert metadata['role'] == 'tool' and 'Ledger operator metadata' in metadata['content']
             for forbidden in ('ACTIVATION-CANARY', 'Ledger hidden', 'LEDGER-LOCKED', str(home)):
                 assert forbidden not in metadata['content'], metadata
@@ -111,33 +116,36 @@ def check_chat():
             assert req['messages'] == [{'role': 'user', 'content': 'Initial'}], json.dumps(req)
 
 
-def check_activation_without_tools():
+def check_activation_without_local_tools():
     with tempfile.TemporaryDirectory(prefix='blood-skill-chat-no-tools-') as root:
-        home = Path(root)
+        home = Path(root).resolve()
         fixture(home, 'operator', 'Ledger operator metadata', BODY)
-        turns = [dict(calls=[('forced-search', 'search_skills', {'query': 'ledger'})]),
-                 ['RECOVERED-WITHOUT-TOOLS']]
+        turns = [dict(calls=[('skill-search', 'search_skills', {'query': 'ledger'})]),
+                 ['ACTIVATION-LOADED'], ['INDEPENDENT-REPLY']]
         with Chat(('--tools', 'none'), turns=turns, env={'HOME': str(home)}) as chat:
             chat.send(INVOKE + '\r')
-            chat.expect('Tools are disabled')
-            assert len(chat.requests) == 1, chat.requests
-            first = chat.requests[0]
-            assert not names(first) and first['messages'][-1]['content'] == INVOKE, first
+            chat.expect('ACTIVATION-LOADED')
+            chat.expect_idle()
+            first, continuation = chat.requests
+            assert skill_names(first) == ['activate_skill', 'search_skills'], first
+            assert not {'read_file', 'grep', 'shell'} & set(names(first)), first
+            assert first['messages'][-1]['content'] == INVOKE, first
             assert first['messages'][0]['content'].count(EXPANDED) == 1, first
+            result = next(row for row in continuation['messages'] if row.get('tool_call_id') == 'skill-search')
+            assert 'Ledger operator metadata' in result['content']
 
             chat.send('Independent prompt\r')
-            chat.expect('RECOVERED-WITHOUT-TOOLS')
+            chat.expect('INDEPENDENT-REPLY')
             assert chat.quit() == 0
-            _, next_request = chat.requests
-            assert not names(next_request), next_request
-            assert [m['role'] for m in next_request['messages']] == ['system', 'user'], next_request
+            _, _, next_request = chat.requests
+            assert skill_names(next_request) == ['activate_skill', 'search_skills'], next_request
             assert next_request['messages'][-1]['content'] == 'Independent prompt', next_request
             assert 'ACTIVATION-CANARY' not in json.dumps(next_request), next_request
 
 
 def check_provider_only():
     with tempfile.TemporaryDirectory(prefix='blood-provider-chat-') as root:
-        agent = Path(root) / 'reviewer'
+        agent = Path(root).resolve() / 'reviewer'
         agent.mkdir()
         (agent / 'agent.yaml').write_text('provider: ollama\n', encoding='utf-8')
         with Chat(('--agent', str(agent)), turns=[['PROVIDER-DONE']],
@@ -151,7 +159,7 @@ def check_provider_only():
 
 def check_optional_skill_root():
     with tempfile.TemporaryDirectory(prefix='blood-linked-skill-root-') as root:
-        home = Path(root)
+        home = Path(root).resolve()
         fixture(home, 'linked', 'LINKED-METADATA-CANARY', 'LINKED-BODY-CANARY')
         linked = home / '.skills'
         target = home / 'target'
@@ -170,7 +178,7 @@ def check_optional_skill_root():
             first, second = chat.requests
             assert first['messages'][-1]['content'] == 'Ordinary prompt', first
             assert second['messages'][-1]['content'] == 'Still chatting', second
-            assert not names(first) and not names(second), chat.requests
+            assert not skill_names(first) and not skill_names(second), chat.requests
             for canary in ('LINKED-METADATA-CANARY', 'LINKED-BODY-CANARY', str(home)):
                 assert canary not in chat.text + json.dumps(chat.requests)
 
@@ -190,7 +198,7 @@ def check_optional_skill_root():
 
 if __name__ == '__main__':
     check_chat()
-    check_activation_without_tools()
+    check_activation_without_local_tools()
     check_provider_only()
     check_optional_skill_root()
     print('ok: PTY profile/provider precedence, ephemeral activation, search, disabled tools, and unsafe skill root recovery')

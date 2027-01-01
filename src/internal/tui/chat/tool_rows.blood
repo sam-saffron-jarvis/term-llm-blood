@@ -3,44 +3,138 @@ namespace tui.chat
 priv const TOOL_ROWS_LIMIT: u64 = 64
 priv const TOOL_ROW_TEXT_BYTES: u64 = 1024
 
-pub fn tool_rows_start(mut s: app.chat.State, name: str, args: str, intro: str) {
+priv fn script_batch(rows: [app.chat.ToolRow], cell: str) -> Option<ui.tooldisplay.ScriptRow> {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let row = rows[i]
+        if row.name == "spawn_script" && row.script.cell == cell { return .Some(row.script.clone()) }
+    }
+    .None
+}
+
+priv fn script_previous(s: app.chat.State, cell: str) -> ui.tooldisplay.ScriptRow {
+    if cell.is_empty() { return ui.tooldisplay.ScriptRow {} }
+    if script_batch(s.tool_rows, cell) is .Some(script) { return script }
+    let i = s.history.len()
+    while i > 0 {
+        i -= 1
+        if script_batch(s.history[i].tool_rows, cell) is .Some(script) { return script }
+    }
+    ui.tooldisplay.ScriptRow {}
+}
+
+priv fn tool_rows_append(mut s: app.chat.State, move entry: app.chat.ToolRow) {
     let count = s.tool_rows.len()
     if count >= TOOL_ROWS_LIMIT {
-        let skip = count - TOOL_ROWS_LIMIT + 1
+        // An enclosing spawn_script must survive even if the cell makes
+        // enough nested calls to fill the visible list.
+        let omit: u64 = count
+        for i in 0..count {
+            if s.tool_rows[i].status != "running" { omit = i; break }
+        }
+        if omit == count { return }
         let kept: Vec<app.chat.ToolRow> = []
-        for i in skip..count {
-            let row = s.tool_rows[i]
-            kept.push(app.chat.ToolRow {
-                name: row.name.clone(), info: row.info.clone(), guardian: row.guardian.clone(),
-                status: row.status.clone(), intro: row.intro.clone(),
-            })
+        for i in 0..count {
+            if i != omit { kept.push(s.tool_rows[i].clone()) }
         }
         s.tool_rows = move kept
-        s.skipped_tools += skip
+        s.skipped_tools += 1
     }
-    s.tool_rows.push(app.chat.ToolRow {
+    s.tool_rows.push(move entry)
+}
+
+pub fn tool_rows_steering(mut s: app.chat.State, entries: [str], intro: str) {
+    for i in 0..entries.len() {
+        tool_rows_append(mut s, app.chat.ToolRow {
+            status: "steering", info: codemode.trace_clip(entries[i], TOOL_ROW_TEXT_BYTES),
+            intro: if i == 0 { codemode.trace_clip(intro, TOOL_ROW_TEXT_BYTES) } else { "" },
+        })
+    }
+}
+
+pub fn tool_rows_start(mut s: app.chat.State, name: str, args: str, intro: str, call_id: str = "") {
+    tool_row_start(mut s, name, args, intro, "", call_id)
+}
+
+pub fn tool_rows_nested_start(mut s: app.chat.State, name: str, args: str, cell: str, cell_id: str = "", callback_id: str = "") {
+    if !callback_id.is_empty() {
+        for row in s.tool_rows { if row.nested_call == callback_id { return } }
+    }
+    let original = script_previous(s, cell_id).spawn_call_id
+    let parent = codemode.trace_clip(if original.is_empty() { cell.clone() } else { original.clone() }, 128)
+    if parent.is_empty() { return }
+    tool_row_start(mut s, name, args, "", parent, callback_id, cell_id)
+}
+
+priv fn tool_row_start(mut s: app.chat.State, name: str, args: str, intro: str, parent: str, call_id: str, cell_id: str = "") {
+    let script = if codemode.is_control(name) { ui.tooldisplay.script_started(name, args) } else { ui.tooldisplay.ScriptRow {} }
+    if name == "spawn_script" { script.spawn_call_id = codemode.trace_clip(call_id, 128) }
+    else if !script.cell.is_empty() { script.label = script_previous(s, script.cell).label }
+    tool_rows_append(mut s, app.chat.ToolRow {
+        script: move script, parent_call: parent.clone(), nested_cell: cell_id.clone(),
+        nested_call: if parent.is_empty() { "" } else { call_id.clone() },
+        child_label: if name == "spawn_agent" { spawn_row_label(args) } else { "" },
         name: codemode.trace_clip(name, TOOL_ROW_TEXT_BYTES),
-        info: ui.tooldisplay.tool_info(name, args),
+        info: if name == "update_plan" { tools.update_plan_checklist(args) } else { ui.tooldisplay.tool_info(name, args) },
         intro: codemode.trace_clip(intro, TOOL_ROW_TEXT_BYTES),
     })
 }
 
-// Calls dispatch serially. Only the tail can represent the active call;
-// pending async receipts belong to completed dispatches, not this call.
+// A nested callback and its enclosing control have independent rows.
+priv fn running_row(s: app.chat.State, nested: bool, callback_id: str) -> Option<u64> {
+    let i = s.tool_rows.len()
+    while i > 0 {
+        i -= 1
+        let row = s.tool_rows[i]
+        if row.parent_call.is_empty() == nested { continue }
+        if !callback_id.is_empty() && row.nested_call != callback_id { continue }
+        // Do not reopen an older, settled interaction at the same level.
+        if row.status == "running" { return .Some(i) }
+        return .None
+    }
+    .None
+}
+
 pub fn tool_rows_end(mut s: app.chat.State, receipt: str) {
-    let count = s.tool_rows.len()
-    if count == 0 || s.tool_rows[count - 1].status != "running" { return }
-    let row = s.tool_rows.pop() ?? app.chat.ToolRow {}
+    tool_row_end(mut s, receipt, false, "")
+}
+
+pub fn tool_rows_nested_end(mut s: app.chat.State, receipt: str, callback_id: str = "") {
+    tool_row_end(mut s, receipt, true, callback_id)
+}
+
+pub fn tool_rows_nested_abort(mut s: app.chat.State, cell: str, cancelled: bool) {
+    if cell.is_empty() { return }
+    for row in mut s.tool_rows {
+        if row.nested_cell == cell && row.status == "running" {
+            row.status = if cancelled { "cancelled" } else { "failed" }
+        }
+    }
+}
+
+priv fn tool_row_end(mut s: app.chat.State, receipt: str, nested: bool, callback_id: str) {
+    let .Some(at) = running_row(s, nested, callback_id) else { return }
+    let row = s.tool_rows[at].clone()
     row.status = ui.tooldisplay.outcome(row.name, receipt)
-    s.tool_rows.push(move row)
+    if row.name == "update_plan" && receipt != "Plan updated" && receipt != "Plan cleared" {
+        if row.status == "ok" { row.status = "failed" }
+        row.info = ""
+    }
+    if codemode.is_control(row.name) {
+        row.script = ui.tooldisplay.script_observed(row.name, row.script, receipt)
+        if row.name != "spawn_script" && row.script.label.is_empty() && !row.script.cell.is_empty() {
+            row.script.label = script_previous(s, row.script.cell).label
+        }
+    }
+    observe_spawn_rows(mut s, mut row, receipt)
+    s.tool_rows[at] = move row
 }
 
 priv fn tool_rows_abort(mut s: app.chat.State, cancelled: bool) {
-    let count = s.tool_rows.len()
-    if count == 0 || s.tool_rows[count - 1].status != "running" { return }
-    let row = s.tool_rows.pop() ?? app.chat.ToolRow {}
-    row.status = if cancelled { "cancelled" } else { "failed" }
-    s.tool_rows.push(move row)
+    for i in 0..s.tool_rows.len() {
+        if s.tool_rows[i].status == "running" { s.tool_rows[i].status = if cancelled { "cancelled" } else { "failed" } }
+    }
 }
 
 test "tool rows record summaries and settle without storing receipts" {
@@ -83,4 +177,42 @@ test "tool rows retain the latest 64 calls and clip intro on a UTF-8 boundary" {
     assert s.skipped_tools == 2 && s.tool_rows.len() == 64
     assert s.tool_rows[0].name == "mcp__fixture__2" && s.tool_rows[63].name == "mcp__fixture__65"
     assert s.tool_rows[63].intro.len() <= 1024 && s.tool_rows[63].intro.ends_with("…")
+}
+
+test "chat nested tool rows settle independently and retain the active script" {
+    let s = app.chat.State { model: "fixture" }
+    tool_rows_start(mut s, "spawn_script", r#"{"label":"Read fixtures"}"#, "")
+    for _ in 0..70 {
+        tool_rows_nested_start(mut s, "read_file", r#"{"path":"fixture"}"#, "c1")
+        tool_rows_nested_end(mut s, "file contents")
+    }
+    assert s.skipped_tools == 7 && s.tool_rows.len() == 64
+    assert s.tool_rows[0].status == "running" && s.tool_rows[0].script.label == "Read fixtures"
+    assert s.tool_rows[63].parent_call == "c1" && s.tool_rows[63].status == "ok"
+    tool_rows_end(mut s, r#"{"status":"completed","cell_id":"s0001"}"#)
+    assert s.tool_rows[0].script.cell == "s0001" && s.tool_rows[0].status == "ok"
+}
+
+test "chat remembers the original nested breadcrumb when waiting on a yielded cell" {
+    let s = app.chat.State { model: "fixture" }
+    tool_rows_start(mut s, "spawn_script", "{}", "", "spawn-outer")
+    tool_rows_end(mut s, r#"{"cell_id":"s0123","status":"yielded"}"#)
+    let rows = std.mem.take(mut s.tool_rows)
+    s.history.push(app.chat.Msg { role: "assistant", text: "", tool_rows: move rows })
+    tool_rows_start(mut s, "wait_script", r#"{"cell_id":"s0123"}"#, "", "wait-observation")
+    tool_rows_nested_start(mut s, "read_file", "{}", "wait-observation", "s0123")
+    assert s.tool_rows[1].parent_call == "spawn-outer"
+}
+
+
+test "overlapping chat callbacks settle only their matching row" {
+    let s = app.chat.State { model: "fixture" }
+    tool_rows_nested_start(mut s,"shell","{}","outer","s0123","first")
+    tool_rows_nested_start(mut s,"shell","{}","outer","s0123","second")
+    tool_rows_nested_start(mut s,"shell","{}","outer","s0123","first")
+    tool_rows_nested_end(mut s,"","first")
+    assert s.tool_rows.len() == 2
+    assert s.tool_rows[0].status == "ok" && s.tool_rows[1].status == "running"
+    tool_rows_nested_abort(mut s,"s0123",true)
+    assert s.tool_rows[1].status == "cancelled"
 }

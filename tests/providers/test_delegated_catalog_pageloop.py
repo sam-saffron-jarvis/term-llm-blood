@@ -126,7 +126,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
     source = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a34-pageloop-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="pageloop-") as tmp:
         root = Path(tmp)
         binary = root / "bin" / "term-llm"
         binary.parent.mkdir()

@@ -12,7 +12,7 @@ from proxy_fixture import Proxy
 def check(binary):
     p = Proxy(binary, meter=True)
     p.env['TERM_PROXY_NATIVE'] = '1'
-    prompt, answer = 'a30-sized-private-prompt', 'a30-sized-private-answer'
+    prompt, answer = 'sized-private-prompt', 'sized-private-answer'
     payload = {'model': 'tiny', 'messages': [{'role': 'user', 'content': prompt}]}
     reply = json.dumps({
         'object': 'chat.completion', 'model': 'tiny',

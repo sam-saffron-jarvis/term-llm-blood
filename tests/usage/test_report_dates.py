@@ -101,7 +101,7 @@ def check_explicit_edges(binary, cwd, env, log):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="term-llm-a44-dates-") as directory:
+    with tempfile.TemporaryDirectory(prefix="term-llm-dates-") as directory:
         root = Path(directory)
         env = {"TZ": "UTC", "LC_ALL": "C"}
         for name in (

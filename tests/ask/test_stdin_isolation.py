@@ -13,9 +13,9 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 
-QUESTION = "A38 fixture question"
-ANSWER = "A38 fixture answer"
-MARKER = b"a38_local_stdin_text"
+QUESTION = "Fixture question"
+ANSWER = "Fixture answer"
+MARKER = b"local_stdin_text"
 STAGED = (MARKER + b"\n") * 64
 NOTICE = re.compile(
     r'^\[User uploaded file: "stdin\.txt" \(MIME type: "text/plain", size: (\d+) bytes\)\. '
@@ -186,7 +186,7 @@ def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with TemporaryDirectory(prefix="blood-a38-isolation-", dir="/tmp") as temporary:
+    with TemporaryDirectory(prefix="blood-isolation-") as temporary:
         with HTTPServer(("127.0.0.1", 0), Fixture) as server:
             server.requests = []
             thread = Thread(target=server.serve_forever)

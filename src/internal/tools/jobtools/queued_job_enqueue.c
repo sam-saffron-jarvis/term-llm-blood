@@ -10,7 +10,9 @@
 #include <sys/stat.h>
 
 /* Private provenance, not a new Go runner_config or a public jobs API. The
- * native definition, run, queued event and owner receipt commit together. */
+ * native definition, run, queued event and owner receipt commit together.
+ * The b7b_ names are stored in existing jobs databases; renaming them needs a
+ * migration. */
 static const char owner_schema[] =
     "CREATE TABLE IF NOT EXISTS main.b7b_owners ("
     "run_id TEXT NOT NULL PRIMARY KEY REFERENCES job_runs_v2(id) ON DELETE CASCADE,"

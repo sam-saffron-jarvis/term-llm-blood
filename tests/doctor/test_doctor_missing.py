@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: missing/default config, clean documents, and doctor exit summaries."""
+"""Missing/default config, clean documents, and doctor exit summaries."""
 
 import json
 from pathlib import Path
@@ -13,7 +13,7 @@ DOCTOR_ERROR = "Error: doctor found problems that need attention\n"
 
 
 def check(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-missing-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="missing-") as tmp:
         root = Path(tmp).resolve()
         env = {
             "PATH": "/usr/bin:/bin",

@@ -125,7 +125,7 @@ static int name_order(const void *a, const void *b) {
     return strcmp(*left, *right);
 }
 
-static size_t profile_list(int root, uint8_t *out, size_t cap) {
+static size_t profile_list(int root, bool regular_only, uint8_t *out, size_t cap) {
     int fd = openat(root, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return error_packet(out, cap, "Cannot enumerate profile directory");
     DIR *dir = fdopendir(fd);
@@ -153,8 +153,10 @@ static size_t profile_list(int root, uint8_t *out, size_t cap) {
             error = "Cannot inspect profile directory entry";
             break;
         }
-        // Retain unsafe entries as identities so they shadow later roots.
-        // The descriptor-based read decides whether each is a valid bundle.
+        if (regular_only && (!S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+                             st.st_nlink != 1 || st.st_mode & (S_IWGRP | S_IWOTH))) continue;
+        // Retain unsafe bundle identities so they shadow later roots. For
+        // resource metadata list only regular, owner-controlled files.
         names[n] = strdup(ent->d_name);
         if (!names[n]) {
             error = "Cannot allocate profile inventory";
@@ -336,8 +338,17 @@ static size_t profile_local_facts(uint8_t *out, size_t cap) {
     if (!name || !zone_name(name))
         return error_packet(out, cap, "Cannot resolve local profile timezone name");
 
-    json_t *facts = json_pack("{s:s,s:s,s:s}", "weekday", weekdays[local.tm_wday],
-                              "date", date, "timezone", name);
+    char minute[32], zone[64], start[128];
+    if (!strftime(minute, sizeof(minute), "%Y-%m-%d %H:%M", &local) ||
+        !strftime(zone, sizeof(zone), "%Z", &local))
+        return error_packet(out, cap, "Cannot resolve local profile date");
+    long offset = local.tm_gmtoff;
+    char sign = offset < 0 ? '-' : '+';
+    if (offset < 0) offset = -offset;
+    snprintf(start, sizeof(start), "%s %s (UTC%c%02ld:%02ld)",
+             minute, zone, sign, offset / 3600, (offset % 3600) / 60);
+    json_t *facts = json_pack("{s:s,s:s,s:s,s:s}", "weekday", weekdays[local.tm_wday],
+                              "date", date, "timezone", name, "start", start);
     char *body = facts ? json_dumps(facts, JSON_COMPACT) : NULL;
     json_decref(facts);
     if (!body) return error_packet(out, cap, "Cannot encode local profile time");
@@ -346,8 +357,73 @@ static size_t profile_local_facts(uint8_t *out, size_t cap) {
     return used;
 }
 
+/* agent.yaml include: a bundle-relative file. No "..", no absolute names and
+   no symlinks at any step, so it cannot leave the bundle. */
+static size_t include_read(int bundle, const char *file, uid_t uid,
+                           uint8_t *out, size_t cap) {
+    char path[PATH_MAX];
+    size_t len = strlen(file);
+    if (*file == '/' || len >= sizeof(path) || !path_ok(file))
+        return error_packet(out, cap, "escapes agent directory");
+    memcpy(path, file, len + 1);
+    int fd = dup(bundle);
+    char *save = NULL;
+    char *part = strtok_r(path, "/", &save);
+    while (fd >= 0 && part) {
+        char *next = strtok_r(NULL, "/", &save);
+        if (!strcmp(part, ".")) {
+            part = next;
+            continue;
+        }
+        if (!next) break;
+        int child = openat(fd, part, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int err = errno;
+        close(fd);
+        if (child < 0) return lookup_error(out, cap, err, "Unsafe or inaccessible include directory");
+        fd = child;
+        part = next;
+        if (!trusted_dir(fd, uid, true)) {
+            close(fd);
+            return error_packet(out, cap, "Unsafe include directory (ownership or permissions)");
+        }
+    }
+    if (fd < 0) return error_packet(out, cap, "Cannot open agent directory");
+    size_t used = part ? read_manifest(fd, part, uid, out, cap)
+                       : error_packet(out, cap, "Include is not a file");
+    close(fd);
+    return used;
+}
+
+static bool resource_group(const char *file) {
+    return !strcmp(file, "references") || !strcmp(file, "scripts") || !strcmp(file, "assets");
+}
+
+static size_t resource_list(int bundle, const char *group, uid_t uid,
+                            uint8_t *out, size_t cap) {
+    int fd = openat(bundle, group, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return lookup_error(out, cap, errno, "Unsafe or inaccessible skill resource directory");
+    size_t used = trusted_dir(fd, uid, true) ? profile_list(fd, true, out, cap)
+        : error_packet(out, cap, "Unsafe skill resource directory");
+    close(fd);
+    return used;
+}
+
+// Snapshot callers keep the checked directory pinned until every declared
+// source has been read. Do not resolve the skill root again for each file.
+int term_profile_open_skill_bundle(const char *root, const char *name) {
+    if (!root || !bundle_name_ok(name) || !*name) { errno = EINVAL; return -1; }
+    uid_t uid = geteuid();
+    int fd = profile_root(root, uid);
+    if (fd < 0) return -1;
+    int bundle = openat(fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(fd);
+    if (bundle >= 0 && !trusted_dir(bundle, uid, true)) { close(bundle); errno = EPERM; return -1; }
+    return bundle;
+}
+
 static size_t profile_access(const char *root, const char *name, const char *file,
-                             bool list, bool context, uint8_t *out, size_t cap) {
+                             bool list, bool context, bool include, bool resources,
+                             uint8_t *out, size_t cap) {
     uid_t uid = geteuid();
     int fd = profile_root(root, uid);
     if (fd < 0) return lookup_error(out, cap, errno, "Unsafe or inaccessible profile root");
@@ -363,8 +439,10 @@ static size_t profile_access(const char *root, const char *name, const char *fil
             return error_packet(out, cap, "Unsafe profile bundle (ownership or permissions)");
         }
     }
-    size_t used = list ? profile_list(fd, out, cap)
+    size_t used = list ? profile_list(fd, false, out, cap)
+        : resources ? resource_list(fd, file, uid, out, cap)
         : context ? context_read(fd, file, uid, out, cap)
+        : include ? include_read(fd, file, uid, out, cap)
         : read_manifest(fd, file, uid, out, cap);
     close(fd);
     return used;
@@ -377,9 +455,11 @@ size_t term_profile_fs(const uint8_t *op, size_t op_len, const uint8_t *input,
     bool read = op && op_len == 4 && !memcmp(op, "read", 4);
     bool context = op && op_len == 7 && !memcmp(op, "context", 7);
     bool facts = op && op_len == 5 && !memcmp(op, "facts", 5);
+    bool include = op && op_len == 7 && !memcmp(op, "include", 7);
+    bool resources = op && op_len == 9 && !memcmp(op, "resources", 9);
     if (facts && input && input_len == 2 && !memcmp(input, "{}", 2))
         return profile_local_facts(out, out_cap);
-    if ((!list && !read && !context) || !input || input_len > PROFILE_PACKET_CAP)
+    if ((!list && !read && !context && !include && !resources) || !input || input_len > PROFILE_PACKET_CAP)
         return error_packet(out, out_cap, "Invalid profile filesystem operation");
     json_t *request = json_loadb((const char *)input, input_len, JSON_REJECT_DUPLICATES, NULL);
     const char *root = json_string_value(json_object_get(request, "root"));
@@ -388,8 +468,9 @@ size_t term_profile_fs(const uint8_t *op, size_t op_len, const uint8_t *input,
     if (context) file = context_basename(file);
     bool valid = root && json_object_size(request) == (list ? 1u : 3u) &&
                  (list || (bundle_name_ok(name) && file &&
-                           (context ? (*name && user_agent_root(root)) : fixed_manifest(file))));
-    size_t used = valid ? profile_access(root, name, file, list, context, out, out_cap)
+                           (resources ? (*name && resource_group(file)) : include ? true :
+                            context ? (*name && user_agent_root(root)) : fixed_manifest(file))));
+    size_t used = valid ? profile_access(root, name, file, list, context, include, resources, out, out_cap)
                         : error_packet(out, out_cap, "Invalid profile path or manifest name");
     json_decref(request);
     return used;

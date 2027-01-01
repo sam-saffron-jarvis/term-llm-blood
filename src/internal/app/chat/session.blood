@@ -11,7 +11,7 @@ priv fn without_children(names: str) -> str {
 }
 
 pub fn run_chat(args: [str], cfg: cmd.CliConfig, path: str, session_db: str = "", resume: Option<str> = .None) -> u8
-needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { classify.transport.Native, config.Yaml, agents.profile.Native, image.Native, mcp.Native, mcp.CatalogNative, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) || !std.sys.Stdio.is_tty(2) ||
         (std.sys.Env.var("TERM") ?? "") == "dumb" {
         return cmd.cli_error("chat requires an interactive terminal on stdin, stdout, and stderr (TERM must not be dumb)")
@@ -27,6 +27,7 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
     // resume still projects visible dialogue only and loads no agent config.
     let session_id = ""
     let history: Vec<Msg> = []
+    let conversation_start = ""
     let edit = Edit {}
     let restored: Option<session.continuity.Record> = .None
     if resume is .Some(selector) {
@@ -43,6 +44,7 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
         let turns = saved.turns.view_of()[0..through]
         session_id = saved.session.id.clone()
         history = resume_history(turns)
+        conversation_start = saved.conversation_start.clone()
         edit = tui.chat.recall_seed(turns)
     }
     let base_cfg = cfg.clone()
@@ -58,6 +60,8 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
             .Ok(value) => config.config_command(value, "chat"),
             .Err(message) => return cmd.cli_error(message),
         }
+        // Executable selection comes only from the initial shell launch snapshot.
+        base_cfg.share_json = cfg.share_json.clone()
         if !base_cfg.sessions_enabled { return cmd.cli_error("session storage is disabled; cannot resume") }
         agent_selector = record.owner.clone()
         provider_selector = record.provider.clone()
@@ -71,7 +75,9 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
     let agent_label = ""
     let session_agent = ""
     let builtin_models: Vec<str> = []
+    let shell = tools.ShellAllow {}
     let agent_system = ""
+    let prompt_profile: Option<agents.profile.AgentProfile> = .None
     let agent_skills = ""
     let deny_skill_search = false
     let chat_root = ""
@@ -86,8 +92,13 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
     let candidate_readers = ""
     let candidate_build = ""
     let local_names = opts.local_names.clone()
+    let tool_order = opts.tool_order.clone()
     let code_enabled = opts.code_enabled
     let profile_code_allowed = true
+    let workspace_none = false
+    let read_dirs: Vec<str> = []
+    let agent_search = agent_selector.is_empty() && resume.is_none() && restored.is_none()
+    let disabled_web: Vec<str> = []
     if !agent_selector.is_empty() {
         let profile = match agents.find_chat(base_cfg, agent_selector) {
             .Ok(value) => value,
@@ -101,12 +112,23 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
                 return cmd.cli_error("continuity owner or installed profile root differs")
             }
         }
+        agent_search = profile.run.search ?? false
+        if !opts.tools_explicit {
+            for tool in profile.disabled { disabled_web.push(tool.clone()) }
+            for tool in profile.pref_disabled { disabled_web.push(tool.clone()) }
+        }
         agent_label = profile.key.clone()
         if profile.source == "builtin" {
             builtin_key = profile.key.clone()
             builtin_models = profile.allowed_models.clone()
+            // Installed-chat profiles still require their explicit capability boundary.
+            shell = tools.ShellAllow { patterns: profile.run.shell_allow.clone(), scripts: profile.run.shell_scripts.clone() }
         }
         agent_system = profile.system.clone()
+        prompt_profile = .Some(profile.clone())
+        workspace_none = profile.run.workspace_none
+        // Installed profiles retain their separately consented chat boundary.
+        if profile.source == "builtin" { read_dirs = profile.run.read_dirs.clone() }
         agent_skills = profile.skills.clone()
         chat_root = profile.chat_root.clone()
         chat_developer = profile.chat_developer.clone()
@@ -147,13 +169,45 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
         }
         if profile.source == "builtin" && !opts.tools_explicit {
             local_names = agents.builtin_chat_tools(profile)
+            // Rank only declared tools; automatic bindings sort after them.
+            // Only the root script tool is declared by the embedded profile.
+            let declared: Vec<str> = []
+            for name in profile.enabled {
+                if !tools.local_contains("wait_script,cancel_script,wait_agent,continue_agent,cancel_agent,list_agents", name) {
+                    declared.push(name.clone())
+                }
+            }
+            tool_order = std.text.join(declared, ",")
+            code_enabled = agents.has(profile.enabled.view_of(), "spawn_script")
         }
+        tool_order = tools.sessionrecall.effective_order(tool_order,profile,opts.tools_explicit)
         let (names, code) = agents.limit_tools(profile, local_names, code_enabled)
         // A declared parallel ceiling cannot be applied to the native child
         // pool. Do not expose that pool, even if independently requested.
         local_names = if profile.chat_no_spawn { without_children(names) } else { move names }
         code_enabled = code
         profile_code_allowed = agents.code_allowed(profile)
+        if profile.source == "builtin" && !opts.tools_explicit {
+            // Go's spawn_script marker registers both control tools. A
+            // preference can select the marker or explicitly veto a control.
+            profile_code_allowed = agents.allows(profile, "spawn_script")
+            for control in ["wait_script", "cancel_script"] {
+                if agents.has(profile.disabled.view_of(), control) || agents.has(profile.pref_disabled.view_of(), control) {
+                    profile_code_allowed = false
+                }
+            }
+            code_enabled = agents.has(profile.enabled.view_of(), "spawn_script") && profile_code_allowed
+            // A built-in spawn marker registers its lifecycle tools together.
+            // Explicit vetoes still remove the family instead of exposing a
+            // launcher without its control tools.
+            let spawn = agents.allows(profile, "spawn_agent")
+            for control in ["continue_agent", "wait_agent", "cancel_agent", "list_agents"] {
+                if agents.has(profile.disabled.view_of(), control) || agents.has(profile.pref_disabled.view_of(), control) { spawn = false }
+            }
+            if spawn && !profile.chat_no_spawn && !workspace_none {
+                local_names = agents.profile.join([local_names.clone(), "spawn_agent,wait_agent,continue_agent,cancel_agent,list_agents"])
+            }
+        }
         // A CLI provider selector overrides the whole profile provider/model pair.
         if !opts.provider.is_empty() && restored.is_none() {
             profile.provider = ""
@@ -189,29 +243,39 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
         return cmd.cli_error("continuity model no longer resolves to the saved route")
     }
     if !session.continuity.route_supported(name, model) { continuity_state.blocked = true }
-    let system = if !chat_root.is_empty() {
-        let resolved: Result<str,str> = if opts.system_set {
-            // Preserve the literal CLI override without reading unused memory.
+    let explicit_system: Option<str> = if opts.system_set { .Some(opts.system.clone()) } else { .None }
+    let expanded_agent: Option<str> = if !chat_root.is_empty() {
+        if opts.system_set {
+            // Validate installed input without reading unselected memory files.
             if agent_validate_system(agent_system) is .Err(message) { return cmd.cli_error(message) }
-            if chat_developer.is_empty() { .Ok(opts.system.clone()) }
-            else { agent_context(opts.system, chat_developer) }
-        } else if app.ask.input_is_blank(agent_system) {
-            if chat_developer.is_empty() { .Ok(effective.chat_instructions.clone()) }
-            else { agent_context(effective.chat_instructions, chat_developer) }
+            .None
+        } else if llm.engine.system_prompt_is_blank(agent_system) {
+            .None
         } else {
-            agent_prompt(agent_system, chat_developer, chat_root, agent_label, "$name:$model")
+            match agent_prompt(agent_system, "", chat_root, agent_label, "$name:$model") {
+                .Ok(value) => .Some(move value),
+                .Err(message) => return cmd.cli_error(message),
+            }
         }
-        match resolved {
-            .Ok(value) => value,
+    } else { .None }
+    // Go resolves fresh chat prompt templates from the initial configured
+    // metadata and profile defaults, before the provider is opened.
+    let ctx = agents.TemplateContext { platform: "chat", provider: base_cfg.chat_provider.clone(), model: base_cfg.chat_model.clone() }
+    if prompt_profile is .Some(profile) {
+        if !profile.provider.is_empty() { ctx.provider = profile.provider.clone() }
+        if !profile.model.is_empty() { ctx.model = profile.model.clone() }
+    }
+    let system = match app.serve.sessioninputs.resolve_profile_prompt(explicit_system, prompt_profile, effective.chat_instructions, ctx, expanded_agent) {
+        .Ok(value) => value,
+        .Err(message) => return cmd.cli_error(message),
+    }
+    if !chat_developer.is_empty() {
+        match agent_context(system, chat_developer) {
+            .Ok(value) => system = move value,
             .Err(message) => return cmd.cli_error(message),
         }
-    } else if opts.system_set { opts.system.clone() }
-        else if !app.ask.input_is_blank(agent_system) { agent_system }
-        else { effective.chat_instructions.clone() }
-    if !skill_run_local.preload.is_empty() {
-        if !system.is_empty() { system.push("\n\n") }
-        system.push(skill_run_local.preload)
     }
+    system = app.serve.sessioninputs.finalize_skill_prompt(system, skill_run_local)
     // Profile declarations are ceilings, not grants. Before the extended
     // prompt, validate the pinned model and local delegated transport without
     // contacting the proxy. Preserve the original memory choice if unavailable.
@@ -280,15 +344,68 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
             .Err(msg) => return cmd.cli_error(msg),
         }
     }
+    let native_search = false
+    // The installed/delegated host has a separate trusted capability envelope.
+    // Search selection must not grant new network tools inside that envelope.
+    if !opts.web.no_search && (opts.web.search || agent_search) && memory.is_none() &&
+        delegation.single == 0 && installed.is_none() && !continuity_state.enabled {
+        let defaults = match llm.engine.web_defaults(path,name) {
+            .Ok(value) => value,
+            .Err(message) => return cmd.cli_error(message),
+        }
+        let caps = llm.engine.web_capabilities(base,effective.provider_json,name,model)
+        let web = llm.engine.web_tools(opts.web,agent_search,caps,defaults,disabled_web.view_of())
+        local_names = llm.engine.web_names(local_names,web.names)
+        native_search = web.native
+    }
+    // Preserve the separate approved scoped mode for unprofiled direct chat.
+    // Named roles and cell-enabled sessions use the shared child runtime.
+    // Resume may observe an explicitly offered lifecycle registry; saved
+    // agent names, policies, and results never grant launch authority.
+    let resume_children = resume.is_some() && !session_db.is_empty() && opts.tools_explicit && tools.local_contains(local_names,"wait_agent")
+    let native_children = memory.is_none() && !workspace_none && (resume_children ||
+        ((code_enabled || !opts.agent.is_empty()) && tools.local_contains(local_names, "spawn_agent")))
+    let child_context = app.serve.childlifecycle.LifecycleContext {}
+    if native_children {
+        let cwd = match app.serve.childlifecycle.working_directory() {
+            .Ok(value) => move value,
+            .Err(error) => return cmd.cli_error(error),
+        }
+        child_context.request = app.serve.childlifecycle.ChildRequest { cwd: move cwd, config_path: path.clone() }
+        if prompt_profile is .Some(profile) {
+            child_context.settings = profile.run.clone()
+            if !profile.allowed_models.is_empty() { child_context.request.inherited_model_rules.push(profile.allowed_models.clone()) }
+        }
+        if !session_db.is_empty() {
+            child_context.store_path = match session.session_path(session_db) {
+                .Ok(value) => move value,
+                .Err(error) => return cmd.cli_error(error),
+            }
+        }
+        child_context.origin = "tui"
+        child_context.automatic_wake = !child_context.store_path.is_empty()
+        child_context.restricted = resume_children
+        child_context.request.parent_session = session_id.clone()
+    }
     let max_turns = opts.max_turns ?? effective.chat_max_turns
     let s = State {
         continuity_state: move continuity_state,
+        developer_context: llm.engine.DeveloperContext { start: move conversation_start },
+        time_grounding: if prompt_profile is .Some(profile) { profile.time_grounding } else { false },
         builtin_key: move builtin_key,
         agent_label: move agent_label,
         builtin_models: move builtin_models,
-        context_limit: tui.chat.footer.config_limit(effective.pv_json,name,model) catch { _ => 0 },
+        shell: move shell,
+        shell_classify_all: tools.classify_all_shell(effective.profiles.settings_json),
+        context_limit: tui.chat.footer.config_limit(effective.provider_json,name,model) catch { _ => 0 },
         base: base.clone(),
+        native_search: native_search,
+        model_index: effective.provider_json.clone(),
+        web_options: opts.web.clone(),
+        web_disabled: disabled_web.clone(),
+        native_children,
         background_enabled: advanced,
+        child_context: move child_context,
         installed_agent_profile: move installed,
         profile_cli_skills: opts.skills.is_some(),
         installed_profile_system_end: system_end,
@@ -301,8 +418,10 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
         model: model,
         provider: name,
         code_enabled: code_enabled,
+        tool_order: move tool_order,
         profile_code_allowed: profile_code_allowed,
-        code_rounds: if max_turns > 0 && max_turns < 8 { max_turns.to_u64() } else { 8 },
+        code_rounds: llm.engine.effective_max_turns(max_turns),
+        information: tui.chat.information_init(effective),
         skill_run: move skill_run_local,
         system: system.clone(),
         session_system: system,
@@ -320,21 +439,30 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
         if advanced {
             tools.agentrun.background_reset()
             // The editor no longer ticks retiring workers on process exit.
-            let _ = swarm.native("b3_team_drain")
+            let _ = swarm.native("background_team_drain")
         }
         mcp.close()
         let _ = mcp.Native.local_close()
     }
-    if !local_names.is_empty() {
+    if memory.is_none() && s.spawn_cap == 0 { local_names = tools.workspace_tool_names(local_names) }
+    if !local_names.is_empty() || (memory.is_none() && s.installed_agent_profile.is_none() && !opts.web.no_search && !s.continuity_state.enabled) {
         s.local_names = local_names.clone()
         // Saved history cannot grant tools; require literal CLI opt-in and the effective profile ceiling.
-        let child_read = opts.child_read && tools.local_contains(s.local_names,"spawn_agent") && tools.local_contains(s.local_names,"read_file")
+        let child_read = !native_children && opts.child_read && tools.local_contains(s.local_names,"spawn_agent") && tools.local_contains(s.local_names,"read_file")
         s.local_defs = match tools.local_open(s.local_names,s.provider,s.model,path,base,child_read,memory,s.spawn_cap,s.worker_readers) {
             .Ok(v) => v,
             .Err(e) => return cmd.cli_error(e),
         }
+        if memory.is_none() && s.spawn_cap == 0 {
+            match tools.workspace_apply_reads(read_dirs, workspace_none) {
+                .Ok(failed) => {
+                    if failed != "[]" { std.sys.Stdio.eprintln("warning: agent read.dirs not available: $failed") }
+                },
+                .Err(e) => return cmd.cli_error(e),
+            }
+        }
         if advanced {
-            if tools.local_native("b3_enable", "{}") != .Ok("ok") { return cmd.cli_error("cannot open advanced delegation") }
+            if tools.local_native("background_enable", "{}") != .Ok("ok") { return cmd.cli_error("cannot open advanced delegation") }
         }
         // Builder instructions belong to this launch, never the system prompt
         // restored by an in-process saved-session switch or branch.
@@ -357,6 +485,11 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
         .Ok(v) => v,
         .Err(e) => return cmd.cli_error(e),
     }
+    match tools.workspace_filter_specs(s.local_defs, s.guard.yolo || workspace_none) {
+        .Ok(defs) => s.local_defs = move defs,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if s.guard.yolo || workspace_none { s.local_names = tools.workspace_tool_names(s.local_names, false) }
     if s.guard.warning { s.notice = "warning: Guardian unavailable; using prompt mode (check policy and provider)" }
     if mcp.start(mut s,opts,path) is .Err(err) { return cmd.cli_error(err) }
     if s.continuity_state.restored {
@@ -381,27 +514,34 @@ needs { config.Yaml, agents.profile.Native, image.Native, mcp.Native, codemode.N
         std.sys.Stdio.eprintln("term-llm: $notice")
         if s.notice.is_empty() { s.notice = move notice }
     }
-    let mode = std.sys.Tty.raw_mode(input) catch {
+    let terminal_mode = std.sys.Tty.raw_mode(input) catch {
         std.sys.IoError { .. } => return cmd.cli_error("cannot enter terminal input mode"),
     }
-    let result: Result<bool, str> = match ui.write("\x1b[?1049h\x1b[?25l\x1b[?2004h\x1b]12;#c0c0c0\x1b\\\x1b[1 q\x1b[H") {
+    s.shell_tty = .Some(terminal_mode)
+    let result: Result<bool, str> = match ui.write(tui.chat.CHAT_TERMINAL_ENTER) {
         .Ok(_) => {
             // Interactive startup only auto-submits a user-supplied message.
+            tui.chat.initialize_worktree_directory(mut s)
             let status = tui.chat.chat_loop(watcher, mut s, effective, path, opts.initial)
-            codemode.reset()
+            codemode.chat_lifecycle_stop(mut s, true)
+            codemode.reset_chat_code(mut s)
             status
         },
         .Err(message) => .Err(message),
     }
     // Even a failed entry write can have applied some of the terminal modes.
     // Attempt both restorations before reporting a failure on the main screen.
-    let cleanup = ui.write("\x1b]112\x1b\\\x1b[0 q\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
-    std.sys.Tty.restore(input, mode) catch {
+    let cleanup = ui.write(tui.chat.CHAT_TERMINAL_LEAVE)
+    std.sys.Tty.restore(input, terminal_mode) catch {
         std.sys.IoError { .. } => return cmd.cli_error("cannot restore terminal input mode"),
     }
     if cleanup is .Err(message) { return cmd.cli_error(message) }
     match result {
         .Ok(_) => 0,
+        .Err("cancelled") => {
+            let _ = cmd.cli_error("cancelled")
+            130
+        },
         .Err(message) => cmd.cli_error(message),
     }
 }

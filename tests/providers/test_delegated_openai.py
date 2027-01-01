@@ -74,7 +74,7 @@ def check(source):
         def do_POST(self):
             self.handle_request(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
 
-    with tempfile.TemporaryDirectory(prefix='blood-a33-openai-') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='blood-openai-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(tmp)
         binary = root / 'term-llm'

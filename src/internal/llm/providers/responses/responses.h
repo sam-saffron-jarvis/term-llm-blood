@@ -6,7 +6,7 @@
 #define GPT_LIMIT (8u*1024u*1024u)
 // Borrow inputs, returned json_t* new references. On error NULL or -1, static *err string only.
 json_t *gpt_model(const char *name,const char **err); // {model:string,reasoning?:{effort:string}}
-json_t *gpt_input(json_t *messages,const char **err); // {instructions:string,input:array}; includes tool call and result items
+json_t *gpt_input(json_t *messages,const char **err); // {input:array}; system text as developer items, plus tool call and result items
 json_t *gpt_tools(json_t *tools,const char **err); // OpenAI function definitions -> Responses tool array
 json_t *gpt_request(json_t *body,const char **err); // combine these three projections
 // Receive one bounded SSE stream. Complete data records dispatched to gpt_event by gpt_feed. JSON fallback allowed. No external service calls.
@@ -31,4 +31,18 @@ json_t *gpt_calls(Gpt *s,json_t *response); // returns ChatCompletions delta.too
 json_t *gpt_usage(json_t *response); // ChatCompletion usage object, JSON null if absent, NULL if invalid
 const char *gpt_failure(json_t *event); // safe static reason only, never echo message
 const char *gpt_http_error(unsigned status); // safe static reason only
+// Response headers that decide when a failed POST may be sent again. Zeroed
+// per attempt; durations are milliseconds.
+typedef struct {
+    uint64_t retry_after_ms, retry_after, codex_reset;
+    unsigned primary_used, secondary_used;
+} GptHttpHeaders;
+void gpt_http_header(GptHttpHeaders *headers, const char *line, size_t n);
+bool gpt_retryable_status(unsigned status);
+// The wait the server asked for, or 0 when it named none.
+uint64_t gpt_retry_after(const GptHttpHeaders *headers, unsigned status, const char *body, size_t n);
+uint64_t gpt_retry_backoff(unsigned attempt, unsigned random);
+void gpt_duration(char *out, size_t cap, uint64_t ms);
+void gpt_status_message(char *out, size_t cap, unsigned status, const GptHttpHeaders *headers,
+                        const char *body, size_t n); // safe, no provider text
 int gpt_emit(Gpt *s,json_t *delta,const char *finish,json_t *usage); // parent, borrows refs, finish NULL or stop/tool_calls/length, usage optional

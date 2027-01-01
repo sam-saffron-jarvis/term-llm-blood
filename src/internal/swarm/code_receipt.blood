@@ -1,0 +1,151 @@
+namespace swarm
+
+pub struct CodeResult {
+    pub agent_id: str = "",
+    pub handle: str = "",
+    pub status: str = "",
+    pub result_pending: bool = false,
+    pub id: str = "",
+    pub agent: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub output: str = "",
+    pub error: str = "",
+}
+
+// Budget the actual Go wire encoding, including HTML and line separator escapes.
+priv const CODE_MEMBER_BYTES: u64 = 2000
+priv const CODE_RECEIPT_BYTES: u64 = 256 * 1024
+
+priv fn receipt_string(mut row: Vec<str>, name: str, value: str, required: bool = false) {
+    if required || !value.is_empty() { row.push("\"$name\":${app.ask.json_string(value)}") }
+}
+
+priv fn code_result_json(result: CodeResult) -> str {
+    let fields: Vec<str> = []
+    receipt_string(mut fields, "agent_id", result.agent_id)
+    receipt_string(mut fields, "handle", result.handle)
+    receipt_string(mut fields, "status", result.status)
+    if result.result_pending { fields.push("\"result_pending\":true") }
+    receipt_string(mut fields, "id", result.id, true)
+    receipt_string(mut fields, "agent", result.agent, true)
+    receipt_string(mut fields, "model", result.model)
+    receipt_string(mut fields, "provider", result.provider)
+    receipt_string(mut fields, "output", result.output)
+    receipt_string(mut fields, "error", result.error)
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn code_result_fits(result: CodeResult) -> bool {
+    result.output.len() + result.error.len() <= CODE_MEMBER_BYTES &&
+        code_result_json(result).len() <= CODE_MEMBER_BYTES
+}
+
+// Truncate only a receipt snapshot: the durable child output is untouched.
+// The caller fills in result_pending for media, an unsaved result, or when
+// collection cannot be staged, and stages only results that remain complete.
+pub fn code_result(snapshot: CodeResult) -> CodeResult {
+    let result = snapshot.clone()
+    if !code_result_fits(result) {
+        result.result_pending = true
+        result.output = ""
+        if !code_result_fits(result) { result.error = "" }
+    }
+    result
+}
+
+pub fn code_receipt(id: str, members: [Member], results: [CodeResult], posts: Option<u64>) -> Result<str,str> {
+    let total = members.len()
+    if total == 0 || total > 128 { return .Err("swarm receipt requires between 1 and 128 roster members") }
+    let roster = std.Set.new<str>()
+    for member in members {
+        if member.id.is_empty() || !roster.insert(member.id.clone()) {
+            return .Err("invalid or duplicate swarm roster ID ${std.json.encode(member.id)}")
+        }
+    }
+    let indices = Map.new<str,u64>()
+    for i in 0..results.len() {
+        let key = results[i].id
+        if !roster.contains(key) { return .Err("unknown swarm result ID ${std.json.encode(key)}") }
+        if indices.contains(key) { return .Err("duplicate swarm result ID ${std.json.encode(key)}") }
+        indices.insert(key.clone(), i)
+    }
+    let counts = Map.new<str,u64>()
+    counts.insert("total", total)
+    let ordered: Vec<str> = []
+    let bytes = 0u64
+    for member in members {
+        let .Some(index) = indices.lookup(member.id) else { return .Err("missing swarm result for ${member.id}") }
+        let result = results[index].clone()
+        result.agent = member.agent.clone()
+        if result.status.is_empty() {
+            result.status = if result.error.is_empty() { "completed" } else { "not_started" }
+        }
+        if result.status == "total" { return .Err("invalid swarm result status \"total\" for ${member.id}") }
+        let n = counts.lookup(result.status) ?? 0
+        counts.insert(result.status.clone(), n + 1)
+        if result.output.len() + result.error.len() > CODE_RECEIPT_BYTES - bytes {
+            return .Err("swarm receipt exceeds 262144 bytes")
+        }
+        let wire = code_result_json(result)
+        bytes += wire.len()
+        if bytes > CODE_RECEIPT_BYTES { return .Err("swarm receipt exceeds 262144 bytes") }
+        ordered.push(move wire)
+    }
+    let completed = counts.lookup("completed") ?? 0
+    let status = if completed == total { "completed" } else if completed == 0 { "failed" } else { "partial" }
+    let keys = counts.keys_view().to_vec()
+    keys.sort()
+    let fields: Vec<str> = []
+    for key in keys { fields.push("${app.ask.json_string(key)}:${counts.lookup(key) ?? 0}") }
+    let board = if posts is .Some(count) { ",\"board_posts\":$count" } else { "" }
+    let receipt = "{\"id\":${app.ask.json_string(id)},\"status\":\"$status\",\"counts\":{${std.text.join(fields, ",")}}$board,\"members\":[${std.text.join(ordered, ",")}]}"
+    if receipt.len() > CODE_RECEIPT_BYTES { return .Err("swarm receipt exceeds 262144 bytes") }
+    .Ok(move receipt)
+}
+
+test "swarm code receipt orders 20 or 128 members and preserves native metadata" {
+    for count in [20u64, 128u64] {
+        let members: Vec<Member> = []
+        let results: Vec<CodeResult> = []
+        for i in 0..count {
+            let n = i + 1
+            let reverse = count - i
+            members.push(Member { id: "w$n", agent: "developer", selector: "", prompt: "private prompt" })
+            results.push(CodeResult { id: "w$reverse", agent: "untrusted agent", agent_id: "native-$reverse", handle: "handle-$reverse", provider: "test", model: "resolved", output: "answer-$reverse" })
+        }
+        let raw = code_receipt("test", members.view_of(), results.view_of(), .Some(0)).value()?
+        assert raw.contains("\"completed\":$count,\"total\":$count")
+        assert raw.contains("\"board_posts\":0")
+        assert !raw.contains("private prompt") && !raw.contains("untrusted agent")
+        let first = raw.find("\"output\":\"answer-1\"")?
+        let last = raw.find("\"output\":\"answer-$count\"")?
+        assert first < last
+    }
+}
+
+test "swarm code receipt leaves oversized results pending and distinguishes partial failure" {
+    // HTML escapes expand a valid string that is itself below the byte limit.
+    let original = CodeResult { id: "w01", agent: "developer", agent_id: "native-id", output: std.text.repeat("&", 500), status: "completed", error: "diagnostic" }
+    let bounded = code_result(original)
+    assert original.output.len() == 500
+    assert bounded.result_pending && bounded.output.is_empty() && bounded.error == "diagnostic"
+    let bounded_error = code_result(CodeResult { status: "failed", error: std.text.repeat("<", 500) })
+    assert bounded_error.result_pending && bounded_error.error.is_empty()
+    let members = [
+        Member { id: "w01", agent: "developer", selector: "", prompt: "work" },
+        Member { id: "w02", agent: "developer", selector: "", prompt: "work" },
+        Member { id: "w03", agent: "developer", selector: "", prompt: "work" },
+    ]
+    let limited = CodeResult { id: "w02", status: "turn_limit", output: "partial answer", error: "turn budget reached" }
+    let denied = CodeResult { id: "w03", error: "start denied" }
+    let raw = code_receipt("mixed", members, [denied.clone(), bounded, limited.clone()], .None).value()?
+    assert raw.contains("\"status\":\"partial\"") && raw.contains("\"counts\":{\"completed\":1,\"not_started\":1,\"total\":3,\"turn_limit\":1}")
+    assert raw.contains("\"result_pending\":true") && !raw.contains("board_posts")
+    let failed = code_receipt("failed", [members[1].clone(), members[2].clone()], [limited.clone(), denied.clone()], .None).value()?
+    assert failed.contains("\"status\":\"failed\"") && !failed.contains("\"completed\"")
+    assert code_receipt("missing", members, [denied.clone(), limited.clone()], .None).is_err()
+    assert code_receipt("duplicate", members, [denied.clone(), denied, limited], .None).is_err()
+    assert code_receipt("foreign", members, [CodeResult { id: "native-id" }], .None).is_err()
+    assert code_receipt("escaped", [members[0].clone()], [CodeResult { id: "w01", output: std.text.repeat("\0", 50 * 1024) }], .None).is_err()
+}

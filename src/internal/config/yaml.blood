@@ -3,12 +3,29 @@ namespace config
 // One libyaml event reader for both projections. Text receives only selected
 // public fields. The image session keeps bearer credentials in native memory.
 extern service Yaml {
-    fn pv_index(data: [u8], mut out: [u8]) -> u64 = "term_pv_index";
+    fn provider_index(data: [u8], mut out: [u8]) -> u64 = "term_provider_index";
     fn parse(data: [u8], mut out: [u8]) -> u64 = "term_config_parse";
     fn candidate(path: [u8]) -> u64 = "term_config_candidate";
     fn config_scalar_candidate(path: [u8]) -> u64 = "term_config_scalar_candidate";
     fn doctor_scan(path: [u8], mut out: [u8]) -> u64 = "term_doctor_scan";
     fn edit(path: [u8], key: [u8], encoded: [u8], mut out: [u8]) -> u64 = "term_config_scalar_edit";
+}
+
+pub struct ChatReasoning {
+    display: str = "collapsed",
+    history: str = "",
+    status: str = "title",
+    source: str = "summary_or_provider_safe",
+    raw: bool = false,
+    persist_summaries: bool = true,
+    extract_titles: bool = true,
+}
+
+priv fn chat_reasoning_setting(top: str, surface: str, fallback: str) -> str {
+    let local = std.text.lower(surface.trim())
+    if !local.is_empty() && local != "inherit" { return local }
+    let global = std.text.lower(top.trim())
+    if global.is_empty() { fallback.clone() } else { global }
 }
 
 pub fn parse_config(text: str) -> Result<cmd.CliConfig, str> needs { Yaml } {
@@ -23,10 +40,10 @@ pub fn parse_config(text: str) -> Result<cmd.CliConfig, str> needs { Yaml } {
 pub fn provider_attach(cfg: cmd.CliConfig, text: str) -> Result<cmd.CliConfig,str> needs { Yaml } {
     let out = cfg.clone()
     let buf = std.bytes.Bytes.zeroed(1048576)
-    let n = Yaml.pv_index(std.bytes.of_str(text), mut buf.slice_mut(0,buf.len()))
+    let n = Yaml.provider_index(std.bytes.of_str(text), mut buf.slice_mut(0,buf.len()))
     if n > 0 && n <= buf.len() {
-        out.pv_json = buf.to_str_range(0,n) catch { std.Malformed { .. } => return .Err("invalid provider catalog") }
-    } else { out.pv_json = "" }
+        out.provider_json = buf.to_str_range(0,n) catch { std.Malformed { .. } => return .Err("invalid provider catalog") }
+    } else { out.provider_json = "" }
     .Ok(move out)
 }
 
@@ -49,7 +66,7 @@ priv fn record(buf: std.bytes.Bytes, n: u64) -> Result<cmd.CliConfig,str> {
     let wire = buf.to_str_range(0, n-1) catch { std.Malformed { .. } => return .Err("invalid UTF-8 in config") }
     let fields = wire.split("\0")
     // Legacy packets omit stdin limits, and native image packets also omit edit.
-    if fields.len() != 23 && fields.len() != 27 && fields.len() != 29 { return .Err("invalid configuration record") }
+    if fields.len() != 23 && fields.len() != 27 && fields.len() != 29 && fields.len() != 41 { return .Err("invalid configuration record") }
     let cfg = cmd.CliConfig {}
     if !fields[0].is_empty() { cfg.provider = fields[0].clone() }
     if !fields[1].is_empty() { cfg.model = fields[1].clone() }
@@ -59,7 +76,6 @@ priv fn record(buf: std.bytes.Bytes, n: u64) -> Result<cmd.CliConfig,str> {
         if cfg.suggestions < 1 || cfg.suggestions > 20 { return .Err("expected exec.suggestions from 1 to 20") }
     }
     cfg.instructions = fields[4].clone()
-    cfg.ask_instructions = fields[5].clone()
     cfg.spinner_color = fields[6].clone()
     cfg.ask_provider = fields[7].clone()
     cfg.ask_model = fields[8].clone()
@@ -76,6 +92,7 @@ priv fn record(buf: std.bytes.Bytes, n: u64) -> Result<cmd.CliConfig,str> {
     cfg.chat_provider = fields[16].clone()
     cfg.chat_model = fields[17].clone()
     // The native reader prefixes present instructions, including an explicit empty string.
+    if !fields[5].is_empty() { cfg.ask_instructions = fields[5][1..fields[5].len()].clone() }
     if !fields[18].is_empty() { cfg.chat_instructions = fields[18][1..fields[18].len()].clone() }
     if !fields[19].is_empty() {
         cfg.chat_max_turns = std.num.parse_i64(fields[19]) ?? -1
@@ -91,13 +108,26 @@ priv fn record(buf: std.bytes.Bytes, n: u64) -> Result<cmd.CliConfig,str> {
         cfg.edit_instructions = fields[25].clone()
         cfg.edit_diff_format = fields[26].clone()
     }
-    if fields.len() == 29 {
+    if fields.len() >= 29 {
         if !fields[27].is_empty() {
             cfg.ask_stdin_inline_max_bytes = stdin_bytes(fields[27], "ask.stdin_inline_max_bytes")?
         }
         if !fields[28].is_empty() {
             cfg.ask_stdin_max_bytes = stdin_bytes(fields[28], "ask.stdin_max_bytes")?
         }
+    }
+    if fields.len() == 41 {
+        let raw = chat_reasoning_setting(fields[32], fields[36], "false")
+        cfg.chat_reasoning = ChatReasoning {
+            display: chat_reasoning_setting(fields[29], fields[33], "collapsed"),
+            history: chat_reasoning_setting(fields[30], fields[34], ""),
+            status: chat_reasoning_setting(fields[31], fields[35], "title"),
+            source: std.text.lower(fields[37].trim()),
+            raw: raw == "true",
+            persist_summaries: fields[38] != "false",
+            extract_titles: fields[39] != "false",
+        }
+        cfg.prompt_cache = std.text.lower(fields[40].trim())
     }
     .Ok(move cfg)
 }
@@ -202,7 +232,22 @@ test "yaml skips unrelated subtrees without matching recognized names" {
         assert cfg.model == "left:right"
         assert cfg.suggestions == 3
         assert cfg.instructions.is_empty()
-        assert cfg.ask_instructions.is_empty()
+        assert cfg.ask_instructions == app.chat.DEFAULT_INSTRUCTIONS
+    }
+}
+
+test "yaml tells absent ask and chat instructions from empty and set ones" {
+    provide { Yaml } {
+        for text in ["", "{}", "ask: {model: tag}\nchat: {model: tag}\n"] {
+            let .Ok(cfg) = parse_config(text) else { assert false; return }
+            assert cfg.ask_instructions == "You are a helpful assistant."
+            assert cfg.chat_instructions == "You are a helpful assistant."
+        }
+        let .Ok(empty) = parse_config("ask: {instructions: \"\"}\nchat: {instructions: ''}\n") else { assert false; return }
+        assert empty.ask_instructions.is_empty() && empty.chat_instructions.is_empty()
+        // A leading digit must survive the record's presence marker.
+        let .Ok(set) = parse_config("ask: {instructions: '1 rule'}\nchat: {instructions: '  '}\n") else { assert false; return }
+        assert set.ask_instructions == "1 rule" && set.chat_instructions == "  "
     }
 }
 

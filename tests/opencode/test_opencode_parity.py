@@ -1,4 +1,4 @@
-"""Compare A12's direct OpenCode Go request with the pinned Go wire contract.
+"""Compare the direct OpenCode Go request with the pinned Go wire contract.
 
 Set GO_TERM_LLM to the absolute path of the pinned v0.9.169 executable to
 also compare against a live capture from that CLI on the same local fixture.
@@ -61,7 +61,7 @@ def direct_env(root, origin, config):
         f'    base_url: "{origin}/v1"\n'
         f'    api_key: "{KEY}"\n'
     )
-    # Go reads its standard XDG config path; A12 uses TERM_LLM_CONFIG.
+    # Go reads its standard XDG config path; the port uses TERM_LLM_CONFIG.
     xdg_config = config_dir / "term-llm/config.yaml"
     for path in (config, xdg_config):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,7 +116,7 @@ def main():
     with OC(sys.argv[1]) as f:
         origin = urlsplit(f.url)
         assert origin.scheme == "http" and origin.hostname in {"127.0.0.1", "::1"}
-        env = direct_env(f.root / "a12-parity", f.url, f.config)
+        env = direct_env(f.root / "parity", f.url, f.config)
         f.env.clear()
         f.env.update(env)
         args = ("-p", PROVIDER, PROMPT)
@@ -130,7 +130,7 @@ def main():
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
             ))
             assert actual == go_wire, (actual, go_wire)
-    print("A12 direct Go wire parity: OK" + (" (CLI capture)" if go else " (static contract)"))
+    print("Direct Go wire parity: OK" + (" (CLI capture)" if go else " (static contract)"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,60 @@
+namespace llm.engine
+
+/// Apply the agent-loop defaults after local, MCP and code-mode tools have
+/// been merged. One-shot requests (exec, Guardian, edit, etc.) do not use this.
+/// ChatGPT's Responses adapter consumes parallel_tool_calls even without tools.
+pub fn request_controls(body: str, chatgpt: bool = false) -> Result<str,str> {
+    controls(body, chatgpt) catch { _ => .Err("cannot encode agent request controls") }
+}
+
+priv fn controls(body: str, chatgpt: bool) -> Result<str,str> fails { std.json.Bad, providers.opencompat.RequestError } {
+    let fields = std.json.Cursor.new(body)
+    let streaming = false
+    let has_tools = false
+    let has_choice = false
+    let has_usage = false
+    let out = "{"
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "stream" => streaming = field.value.as_bool()?,
+            "tools" => {
+                let items = field.value
+                has_tools = items.next_elem()?.is_some()
+            },
+            "tool_choice" => has_choice = true,
+            "stream_options" => has_usage = true,
+            // The portable encoder may have emitted its non-agent default.
+            "parallel_tool_calls" => continue,
+            _ => (),
+        }
+        control_member(mut out, key, providers.opencompat.raw_json(field.value)?)
+    }
+    if !streaming && !chatgpt { return .Ok(body.clone()) }
+    if chatgpt || has_tools { control_member(mut out, "parallel_tool_calls", "true") }
+    if has_tools && !has_choice { control_member(mut out, "tool_choice", "\"auto\"") }
+    if !chatgpt && !has_usage { control_member(mut out, "stream_options", r#"{"include_usage":true}"#) }
+    out.push("}")
+    .Ok(move out)
+}
+
+priv fn control_member(mut out: str, key: str, raw: str) {
+    if out.len() == 1 {
+        out.push(std.json.encode(key))
+        out.push(":")
+        out.push(raw)
+    } else {
+        providers.opencompat.chat_push_member(mut out, key, raw)
+    }
+}
+
+test "agent request controls are installed after the final tool merge" {
+    let text = r#"{"stream":true,"messages":[{"role":"user","content":"雪"}],"max_tokens":17,"temperature":0,"reasoning_effort":"low"}"#
+    let no_tools = request_controls(text).value()?
+    assert !no_tools.contains("parallel_tool_calls") && !no_tools.contains("tool_choice")
+    assert no_tools.contains(r#""stream_options":{"include_usage":true}"#)
+    let tools = r#"{"stream":true,"tools":[{}],"parallel_tool_calls":false,"tool_choice":"required"}"#
+    let wire = request_controls(tools).value()?
+    assert wire == r#"{"stream":true,"tools":[{}],"tool_choice":"required","parallel_tool_calls":true,"stream_options":{"include_usage":true}}"#
+    assert request_controls(r#"{"stream":false}"#) == .Ok(r#"{"stream":false}"#)
+}

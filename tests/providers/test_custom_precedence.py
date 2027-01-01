@@ -22,15 +22,15 @@ import threading
 
 
 PROMPT = "hello"
-FIRST_REPLY = "A11-FIRST-REPLY"
-SECOND_REPLY = "A11-SECOND-REPLY"
-FALLBACK_REPLY = "A11-FALLBACK-REPLY"
+FIRST_REPLY = "FIRST-REPLY"
+SECOND_REPLY = "SECOND-REPLY"
+FALLBACK_REPLY = "FALLBACK-REPLY"
 
-ALPHA_KEY = "fixture-a11-alpha-key"
-BETA_KEY = "fixture-a11-beta-key"
-DISABLED_KEY = "fixture-a11-disabled-key"
-BLOCKED_KEY = "fixture-a11-blocked-key"
-FALLBACK_KEY = "fixture-a11-fallback-key"
+ALPHA_KEY = "fixture-alpha-key"
+BETA_KEY = "fixture-beta-key"
+DISABLED_KEY = "fixture-disabled-key"
+BLOCKED_KEY = "fixture-blocked-key"
+FALLBACK_KEY = "fixture-fallback-key"
 SECRETS = (ALPHA_KEY, BETA_KEY, DISABLED_KEY, BLOCKED_KEY, FALLBACK_KEY)
 
 DISABLED_ERROR = rb"disabled|enabled|unavailable|not available"
@@ -40,7 +40,7 @@ ALLOWED_ERROR = rb"allowed_models|allowed|permit|exclude|denied|policy|ceiling"
 def sse_body(reply: str) -> bytes:
     events = [
         {
-            "id": "chatcmpl-a11",
+            "id": "chatcmpl",
             "object": "chat.completion.chunk",
             "model": "fixture",
             "choices": [{
@@ -50,7 +50,7 @@ def sse_body(reply: str) -> bytes:
             }],
         },
         {
-            "id": "chatcmpl-a11",
+            "id": "chatcmpl",
             "object": "chat.completion.chunk",
             "model": "fixture",
             "choices": [{
@@ -538,7 +538,7 @@ def main():
     second = Loopback("/alt/v1", SECOND_REPLY)
     fallback = Loopback("/v1", FALLBACK_REPLY)
     try:
-        with tempfile.TemporaryDirectory(prefix="a11-precedence-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="precedence-") as tmp:
             root = Path(tmp).resolve()
             Checker(binary, root, first, second, fallback).run()
     finally:

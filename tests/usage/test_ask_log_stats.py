@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A43: opt-in ask stats on native Blood, without Go's text pricing path.
+"""Opt-in ask stats follow Go’s elapsed work and token format.
 
 Run with python3 -B tests/usage/test_ask_log_stats.py /absolute/path/to/blood-term-llm.
 """
@@ -20,10 +20,10 @@ ANSWER = "fixture reply"
 COUNTS = (120, 30)
 INFERENCE = "/v1/chat/completions"
 SUMMARY = re.compile(
-    r"(?:Stats: )?elapsed (?:[0-9]+(?:\.[0-9]+)?[ \t]*(?:ns|[µμu]s|ms|s|m|h))+"
-    r"[ \t]*·[ \t]*([0-9]+) in → ([0-9]+) out[ \t]*·[ \t]*1 call"
+    r"Stats: active [0-9]+\.[0-9]s \| ([0-9]+) in → ([0-9]+) out"
+    r"(?: \| TTFT [0-9]+\.[0-9]s(?:, [0-9]+ tok/s)?)? \| 1 call"
 )
-STATS_MARKER = re.compile(r"\belapsed\s|\bin\s*→|\b[0-9]+ calls?\b")
+STATS_MARKER = re.compile(r"^Stats:")
 
 
 class OllamaFixture(BaseHTTPRequestHandler):
@@ -105,20 +105,20 @@ def check(binary, root, server):
 
     for flags, counts in ((["--stats"], COUNTS), (["--stats=true"], (17, 7)), (["--stats"], (0, 0))):
         result = ask(*flags, counts=counts)
-        assert result.stdout == ANSWER + "\n", result.stdout
+        assert result.stdout == ANSWER + "\n\n", result.stdout
         lines = [line for line in result.stderr.splitlines() if STATS_MARKER.search(line)]
         assert len(lines) == 1, result.stderr
         match = SUMMARY.fullmatch(lines[0])
         assert match and tuple(map(int, match.groups())) == counts, result.stderr
 
     result = ask("--stats", counts=None)
-    assert result.stdout == ANSWER + "\n", result.stdout
+    assert result.stdout == ANSWER + "\n\n", result.stdout
     lines = [line for line in result.stderr.splitlines() if STATS_MARKER.search(line)]
-    assert len(lines) == 1 and lines[0].endswith(" · usage unknown · 1 call"), result.stderr
+    assert len(lines) == 1 and SUMMARY.fullmatch(lines[0]).groups() == ("0", "0"), result.stderr
 
     for flags in ((), ("--stats=false",), ("--stats", "--stats=false")):
         result = ask(*flags)
-        assert result.stdout == ANSWER + "\n", result.stdout
+        assert result.stdout == ANSWER + "\n\n", result.stdout
         assert not STATS_MARKER.search(result.stderr), result.stderr
 
     result = ask("--stats", "--json")
@@ -143,7 +143,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/blood-term-llm")
     executable = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a43-stats-") as tmp, HTTPServer(
+    with tempfile.TemporaryDirectory(prefix="stats-") as tmp, HTTPServer(
         ("127.0.0.1", 0), OllamaFixture
     ) as fixture:
         fixture.requests = []

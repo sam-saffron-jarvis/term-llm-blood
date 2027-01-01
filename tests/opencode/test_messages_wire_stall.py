@@ -28,7 +28,8 @@ with OC(sys.argv[1]) as f:
         assert [post['path'] for post in f.posts] == [path], f.posts
         proc.send_signal(signal.SIGINT)
         stdout, stderr = proc.communicate(timeout=3)
-        assert proc.returncode != 0 and not stdout, (proc.returncode, stdout, stderr)
+        # A user interrupt after streaming starts is a clean stop, not an error.
+        assert (proc.returncode, stdout, stderr) == (0, b'', b''), (proc.returncode, stdout, stderr)
         assert len(f.posts) == 1, ('interrupted Messages request retried', f.posts)
     finally:
         release.set()
@@ -38,6 +39,6 @@ with OC(sys.argv[1]) as f:
 
     f.turns = [msg('ok')]
     r = f.run(*args)
-    assert r.returncode == 0 and r.stdout == 'ok\n', (r.returncode, r.stdout, r.stderr)
+    assert r.returncode == 0 and r.stdout == 'ok\n\n', (r.returncode, r.stdout, r.stderr)
     assert [post['path'] for post in f.posts] == [path, path], f.posts
 print('OK: stalled Messages request interrupted without retry; fresh control succeeded')

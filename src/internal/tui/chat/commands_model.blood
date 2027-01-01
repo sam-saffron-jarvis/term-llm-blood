@@ -1,0 +1,351 @@
+namespace tui.chat
+
+priv fn handle_model(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { config.Yaml, image.Native, std.sys.Env } {
+    if call.args.is_empty() { model_picker(mut s, ctx.cfg); return .Ok(.Handled) }
+    if call.args[0].ends_with("-fast") || call.args[0].ends_with("-ultrafast") {
+        let _ = refresh_chatgpt_catalog(mut s)
+    }
+    let selector = resolve_model_arg(s, ctx.cfg, call.args[0])
+    apply_model_change(mut s, ctx.cfg, ctx.path, selector, "")
+    .Ok(.Handled)
+}
+
+priv fn apply_model_change(mut s: app.chat.State, cfg: cmd.CliConfig, path: str, selector: str, effort: str)
+needs { config.Yaml, image.Native, std.sys.Env } {
+    if s.continuity_state.enabled {
+        s.notice = "Use /continuity off before changing the model or system prompt."
+        return
+    }
+    let prior_provider = s.provider.clone()
+    let prior_model = s.model.clone()
+    let changed_route = match app.chat.model_apply(mut s, cfg, path, selector) {
+        .Err(message) => { s.notice = app.chat.command_label(message); return },
+        .Ok(changed) => changed,
+    }
+    if changed_route { s.session_provider_changed = true }
+    if s.provider != prior_provider || s.model != prior_model { s.model_code_epoch += 1 }
+    if effort.is_empty() {
+        s.speed_override = .None
+        s.notice = "Switched model to ${s.provider}:${s.model}"
+    } else {
+        s.notice = "Switched effort to $effort for ${s.provider}:${s.model}. Next response will use the selected reasoning effort."
+    }
+    s.pending_effort = ""
+    if s.reasoning_pro && !supports_pro(s) { s.reasoning_pro = false }
+}
+
+priv struct ModelEffort {
+    base: str,
+    effort: str = "",
+    supported: Vec<str> = [],
+    configured_default: Option<str> = .None,
+    wire_id: str = "",
+}
+
+priv fn is_gpt56(model: str) -> bool {
+    model == "gpt-5.6-sol" || model == "gpt-5.6-terra" || model == "gpt-5.6-luna"
+}
+
+// Go resolves configured capabilities first; suffixes are selectors only if
+// advertised by the selected model, not because they happen to end in '-max'.
+priv fn model_effort(cfg: cmd.CliConfig, provider: str, model: str) -> ModelEffort {
+    let spec = resolved_model_effort(cfg, provider, model)
+    let allowed: Vec<str> = []
+    for effort in spec.supported {
+        if config.resolve_model(cfg, provider, "${spec.base}-$effort").is_ok() { allowed.push(effort.clone()) }
+    }
+    spec.supported = move allowed
+    spec
+}
+
+priv fn resolved_model_effort(cfg: cmd.CliConfig, provider: str, model: str) -> ModelEffort {
+    if (configured_effort(cfg, provider, model) catch { _ => .None }) is .Some(spec) { return spec }
+    let kind = provider_field(cfg, provider, "type")
+    let normalized = std.text.lower(model)
+    for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        let suffix = "-$effort"
+        if !normalized.ends_with(suffix) { continue }
+        let base = model[..model.len()-suffix.len()].clone()
+        let allowed = static_efforts(kind, std.text.lower(base))
+        if allowed.contains(effort) { return ModelEffort { base: move base, effort: effort.clone(), supported: move allowed } }
+    }
+    ModelEffort { base: model.clone(), supported: static_efforts(kind, normalized) }
+}
+
+// Canonical Ollama may have an explicitly configured compatible endpoint.
+// That raw transport has no native adapter to split configured effort aliases.
+pub fn compat_effort_wire(s: app.chat.State, body: str) -> Result<str,str> {
+    let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+    if provider_field(cfg, s.provider, "type") != "openai_compatible" { return .Ok(body.clone()) }
+    let selected = proxyclient.request_model(body)?
+    let .Some(spec) = (configured_effort(cfg, s.provider, selected) catch { _ => .None }) else { return .Ok(body.clone()) }
+    let effort = if spec.effort.is_empty() { spec.configured_default.clone() ?? "" } else { spec.effort.clone() }
+    if !spec.supported.contains(effort) { return .Ok(body.clone()) }
+    let wire_model = if spec.wire_id.is_empty() { spec.base.clone() } else { spec.wire_id.clone() }
+    app.chat.model_control_body(body, wire_model, .None, false, effort)
+}
+
+priv fn static_efforts(kind: str, model: str) -> Vec<str> {
+    if kind == "openai" {
+        if is_gpt56(model) || model == "gpt-6-luna" { return ["none", "low", "medium", "high", "xhigh", "max"] }
+        if model == "gpt-6.1-sol" || model == "gpt-6.3-astra" { return ["low", "medium", "high", "xhigh", "max"] }
+    }
+    if kind == "chatgpt" {
+        if model == "gpt-6.2-sol" { return ["low", "medium", "high"] }
+        if model == "codex-auto-review" { return ["low", "medium", "high", "xhigh"] }
+        if model == "gpt-6.3-astra" || model == "gpt-6-astra" || model == "gpt-6.1-sol" || model == "gpt-6-luna" || is_gpt56(model) {
+            return ["low", "medium", "high", "xhigh", "max"]
+        }
+    }
+    if (kind == "openai" || kind == "chatgpt" || kind == "copilot") && model.starts_with("gpt-5") && !model.ends_with("-codex-max") {
+        return ["minimal", "low", "medium", "high", "xhigh"]
+    }
+    if kind == "gemini" {
+        return match model {
+            "gemini-4-neon" | "gemini-4-hydrogen" => ["low", "medium", "high", "xhigh"],
+            "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash" | "gemini-3.7-flash" |
+            "gemini-3.1-pro-preview" | "gemini-3.1-pro-preview-customtools" => ["low", "medium", "high"],
+            "gemini-3.6-flash" | "gemini-3.5-flash" | "gemini-3.5-flash-lite" |
+            "gemini-3.1-flash-lite" | "gemini-3-flash-preview" => ["minimal", "low", "medium", "high"],
+            "gemini-3-pro-preview" => ["low", "high"],
+            _ => [],
+        }
+    }
+    if kind == "anthropic" {
+        return match model {
+            "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-fable-5-2" | "claude-haiku-5-5" |
+            "claude-sonnet-5-5" | "claude-opus-5-5" | "claude-fable-5-1" | "claude-opus-5" |
+            "claude-sonnet-5" | "claude-fable-5" | "claude-opus-4-8" | "claude-opus-4-7" =>
+                ["low", "medium", "high", "xhigh", "max"],
+            "claude-sonnet-4-6" | "claude-opus-4-6" => ["low", "medium", "high", "max"],
+            "claude-opus-4-5" | "claude-opus-4-5-20251101" => ["low", "medium", "high"],
+            _ => [],
+        }
+    }
+    if kind == "grok" && model == "grok-4.6" { return ["low", "medium", "high", "xhigh"] }
+    if kind == "grok" && model == "grok-4.5" { return ["low", "medium", "high"] }
+    if kind == "claude-bin" {
+        if model == "opus" || model == "fable" { return ["low", "medium", "high", "xhigh", "max"] }
+        if model == "sonnet" { return ["low", "medium", "high"] }
+    }
+    if kind == "grok-bin" && model.starts_with("grok-4") { return ["low", "medium", "high", "xhigh"] }
+    []
+}
+
+priv fn configured_effort(cfg: cmd.CliConfig, provider: str, model: str) -> Option<ModelEffort> fails { std.json.Bad } {
+    let .Some(metadata) = provider_row(cfg, provider)?.opt_field("model_efforts")? else { return .None }
+    let folded = std.text.lower(model)
+    // Match an exact configured name before splitting a suffix from another name.
+    for exact in [true, false] {
+        let rows = metadata
+        while (rows.next_field()?) is .Some(field) {
+            let name = field.key_str()?
+            let base = std.text.lower(name)
+            if (exact && folded != base) || (!exact && !folded.starts_with("$base-")) { continue }
+            let values = field.value.field("levels")?
+            let efforts: Vec<str> = []
+            while (values.next_elem()?) is .Some(value) {
+                let level = std.text.lower(value.as_str()?.trim())
+                if !level.is_empty() && !efforts.contains(level) { efforts.push(move level) }
+            }
+            let effort = if exact { "" } else { folded[base.len()+1..].clone() }
+            if efforts.is_empty() || (!exact && !efforts.contains(effort)) { continue }
+            let default = field.value.field("default")?.as_str()?
+            let wire_id = try { field.value.field("id")?.as_str()? } catch { _ => "" }
+            return .Some(ModelEffort { base: move name, effort: move effort, supported: move efforts,
+                configured_default: .Some(move default), wire_id: move wire_id })
+        }
+    }
+    .None
+}
+
+priv fn effort_label(effort: str) -> str { if effort.is_empty() { "default" } else { effort.clone() } }
+
+priv fn effort_available(spec: ModelEffort) -> str {
+    let available = std.text.join(spec.supported, ", ")
+    if available.is_empty() { "default" } else { "$available, default" }
+}
+
+priv fn effort_status(mut s: app.chat.State, cfg: cmd.CliConfig) {
+    let spec = model_effort(cfg, s.provider, s.model)
+    if spec.supported.is_empty() {
+        s.notice = "Model ${s.provider}:${s.model} does not expose switchable reasoning efforts."
+        return
+    }
+    let pending = if s.pending_effort.is_empty() { "" } else {
+        let requested = model_effort(cfg, s.provider, s.pending_effort)
+        "Queued: ${effort_label(requested.effort)} (applies at next model turn). "
+    }
+    s.notice = "Current effort: ${effort_label(spec.effort)}. ${pending}Available: ${effort_available(spec)}. Usage: /effort <value>"
+}
+
+// Resolve and admit using the original, verified session policy. A rejected
+// target never replaces an earlier queued change or reaches the provider.
+priv fn schedule_effort(mut s: app.chat.State, cfg: cmd.CliConfig, from_model: str, requested: str) -> (str,str) {
+    let blank = ("", "")
+    let spec = model_effort(cfg, s.provider, from_model)
+    let label = std.text.lower(requested)
+    if label == "auto" || ((label == "none" || label == "off") && !spec.supported.contains("none")) { label = "default" }
+    if label == "off" { label = "none" }
+    if label != "default" && !spec.supported.contains(label) {
+        s.notice = "Unsupported effort ${std.json.encode(app.chat.command_label(label))} for ${s.provider}:${spec.base}. Available: ${effort_available(spec)}."
+        return blank
+    }
+    let model = if label == "default" { spec.base.clone() } else { "${spec.base}-$label" }
+    if model == s.model {
+        if s.pending_effort.is_empty() { s.notice = "Effort already $label for ${s.provider}:${s.model}." }
+        else {
+            s.pending_effort = ""
+            s.notice = "Effort $label already active; cleared queued effort change."
+        }
+        return blank
+    }
+    if s.continuity_state.enabled {
+        s.notice = "Use /continuity off before changing the model or system prompt."
+        return blank
+    }
+    let selector = "${s.provider}:$model"
+    let admitted = match app.chat.model_admit(s, cfg, selector) {
+        .Ok((_, value)) => value.clone(),
+        .Err(message) => { s.notice = app.chat.command_label(message); return blank },
+    }
+    if s.busy {
+        s.pending_effort = move admitted
+        s.notice = "Effort $label queued; will apply at the next model turn."
+        return blank
+    }
+    (move selector, move label)
+}
+
+priv fn cycle_from(mut s: app.chat.State, cfg: cmd.CliConfig) -> (str,str) {
+    let from = if s.pending_effort.is_empty() { s.model.clone() } else { s.pending_effort.clone() }
+    let spec = model_effort(cfg, s.provider, from)
+    if spec.supported.is_empty() {
+        s.notice = "Model ${s.provider}:$from does not expose switchable reasoning efforts."
+        return ("", "")
+    }
+    let current = if spec.effort.is_empty() { spec.configured_default.clone() ?? "" } else { spec.effort.clone() }
+    let next = spec.supported[0].clone()
+    for i in 0..spec.supported.len() {
+        if spec.supported[i] != current { continue }
+        if i+1 < spec.supported.len() { next = spec.supported[i+1].clone() }
+        else if spec.configured_default.is_none() { next = "default" }
+        break
+    }
+    schedule_effort(mut s, cfg, from, next)
+}
+
+pub fn cycle_effort(mut s: app.chat.State, ctx: CommandContext)
+needs { config.Yaml, image.Native, std.sys.Env } {
+    let (selector, label) = cycle_from(mut s, ctx.cfg)
+    if !selector.is_empty() { apply_model_change(mut s, ctx.cfg, ctx.path, selector, label) }
+}
+
+priv fn handle_effort(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { config.Yaml, image.Native, std.sys.Env } {
+    if call.args.is_empty() { effort_status(mut s, ctx.cfg); return .Ok(.Handled) }
+    let from = s.model.clone()
+    let (selector, label) = schedule_effort(mut s, ctx.cfg, from, call.args[0])
+    if !selector.is_empty() { apply_model_change(mut s, ctx.cfg, ctx.path, selector, label) }
+    .Ok(.Handled)
+}
+
+pub fn flush_model_switch(mut s: app.chat.State, cfg: cmd.CliConfig, path: str)
+needs { config.Yaml, image.Native, std.sys.Env } {
+    if !s.pending_effort.is_empty() {
+        let model = std.mem.take(mut s.pending_effort)
+        let spec = model_effort(cfg, s.provider, model)
+        let selector = "${s.provider}:$model"
+        apply_model_change(mut s, cfg, path, selector, effort_label(spec.effort))
+    }
+    if !s.chatgpt_catalog.pending_speed.is_empty() {
+        let speed = std.mem.take(mut s.chatgpt_catalog.pending_speed)
+        if refresh_chatgpt_catalog(mut s) { toggle_speed(mut s, speed) }
+        else { s.notice = "Could not load model metadata; speed support unknown." }
+    }
+}
+
+priv fn supports_pro(s: app.chat.State) -> bool {
+    let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+    if provider_field(cfg, s.provider, "type") != "openai" { return false }
+    let effort = model_effort(cfg, s.provider, s.model)
+    is_gpt56(std.text.lower(effort.base))
+}
+
+priv fn set_pro(mut s: app.chat.State, arg: str) {
+    let requested = std.text.lower(arg)
+    let supported = supports_pro(s)
+    let current = if s.reasoning_pro { "on" } else { "off" }
+    if requested.is_empty() || requested == "status" {
+        if !supported && s.reasoning_pro {
+            s.reasoning_pro = false
+            s.notice = "Pro mode was disabled because the current provider/model does not support it."
+        } else { s.notice = "Pro mode: $current (OpenAI API GPT-5.6 only)" }
+        return
+    }
+    if requested != "on" && requested != "off" {
+        s.notice = "Usage: /pro [on|off|status]"
+        return
+    }
+    if requested == "on" && !supported {
+        s.notice = "Pro mode is not supported by ${s.provider}:${s.model}; it is available only through the OpenAI API GPT-5.6 models."
+        return
+    }
+    s.reasoning_pro = requested == "on"
+    s.notice = "Pro mode: $requested"
+}
+
+priv fn handle_pro(mut s: app.chat.State, _ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str> {
+    let arg = if call.args.is_empty() { "" } else { call.args[0].clone() }
+    set_pro(mut s, arg)
+    .Ok(.Handled)
+}
+
+pub fn effort_argument_options(s: app.chat.State, arg: str) -> Vec<(str,str)> {
+    let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+    let spec = model_effort(cfg, s.provider, s.model)
+    let matches: Vec<(str,str)> = []
+    if spec.supported.is_empty() { return matches }
+    let terms = spec.supported.clone()
+    terms.push("default")
+    terms.push("auto")
+    for effort in terms {
+        if !effort.starts_with(std.text.lower(arg)) { continue }
+        let target = if effort == "default" || effort == "auto" { spec.base.clone() } else { "${spec.base}-$effort" }
+        let detail = if target == s.model { "current" } else { "switch to $target" }
+        matches.push((effort.clone(), move detail))
+    }
+    matches
+}
+
+test "chat effort picks only variants admitted by the current provider" {
+    let cfg = cmd.CliConfig { provider_json: r#"{"voice":{"type":"anthropic","enabled":true,"model":"claude-sonnet-4-6","allowed_models":["claude-sonnet-4-6-max"]}}"# }
+    let spec = model_effort(cfg, "voice", "claude-sonnet-4-6-max")
+    assert spec.base == "claude-sonnet-4-6" && spec.effort == "max" && spec.supported == ["max"]
+    assert static_efforts("openai", "gpt-6-luna").contains("none")
+    assert !static_efforts("grok", "grok-4.5").contains("xhigh")
+}
+
+// Streaming providers already own their input loops. These controls only
+// change local state; the next request boundary applies admitted settings.
+pub fn busy_model_command(mut s: app.chat.State, key: str) -> bool {
+    let cfg = cmd.CliConfig { provider_json: s.model_index.clone() }
+    if key == "<ctrl-r>" { let _ = cycle_from(mut s, cfg); return true }
+    if key != "<enter>" { return false }
+    let command = resolve_slash(s.edit.text.trim())
+    let .Resolved(call) = command else { return false }
+    if call.name != call.token { return false }
+    let arg = if call.args.is_empty() { "" } else { call.args[0].clone() }
+    match call.name {
+        "effort" => {
+            if arg.is_empty() { effort_status(mut s, cfg) }
+            else { let from = s.model.clone(); let _ = schedule_effort(mut s, cfg, from, arg) }
+        },
+        "pro" => set_pro(mut s, arg),
+        "fast" | "ultrafast" => toggle_speed(mut s, call.name),
+        _ => return false,
+    }
+    edit_discard(mut s.edit)
+    true
+}

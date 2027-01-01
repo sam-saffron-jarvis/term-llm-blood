@@ -9,9 +9,9 @@ import unittest
 
 
 BINARY = None
-BODY = b"A51_PRIVATE_BODY_81cf"
-ARG = "A51_UNSAFE_ARGUMENT_73ad"
-PATH = "A51_PRIVATE_PATH_098f"
+BODY = b"PRIVATE_BODY_81cf"
+ARG = "UNSAFE_ARGUMENT_73ad"
+PATH = "PRIVATE_PATH_098f"
 FIXTURE = (
     b'# preserve this comment\n'
     b'default_provider: fixture\n'
@@ -29,7 +29,7 @@ FIXTURE = (
 
 class PublicConfigTest(unittest.TestCase):
     def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="blood-a51-public-", dir="/tmp")
+        scratch = tempfile.TemporaryDirectory(prefix="blood-public-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.env = {

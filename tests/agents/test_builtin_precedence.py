@@ -14,11 +14,11 @@ from chatgpt_driver import GPT
 
 
 KEY = "developer"
-MISSING = "developer-unknown-a09"
+MISSING = "developer-unknown"
 BUILTIN_PROMPT = "You are a developer agent"
 PROVIDER = "chatgpt:gpt-6.2-sol-medium"
-LABELS = ("A09 User Override", "A09 First Configured Override", "A09 Second Configured Override")
-REPLY = "A09-LOCAL-REPLY"
+LABELS = ("User Override", "First Configured Override", "Second Configured Override")
+REPLY = "LOCAL-REPLY"
 
 
 def system_prompt(label):
@@ -65,7 +65,7 @@ class AgentPrecedence(unittest.TestCase):
 
             def ask_args(key):
                 return ("ask", "-p", PROVIDER, "--tools=none", "--skills=none",
-                        f"@{key}", "A09 precedence smoke test")
+                        f"@{key}", "Precedence smoke test")
 
             def shown(source, label):
                 text = success("agents", "show", KEY)

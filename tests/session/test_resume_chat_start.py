@@ -129,7 +129,7 @@ def assert_saved_detail(detail, pairs, original, label):
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     sys.argv[1] = str(binary)
-    with tempfile.TemporaryDirectory(prefix="n02-chat-start-") as store_dir, \
+    with tempfile.TemporaryDirectory(prefix="chat-start-") as store_dir, \
             GPT() as fixture:
         db = Path(store_dir) / "sessions.db"
         fixture.turns = [
@@ -140,11 +140,11 @@ def main():
         # Seed two real saved transcripts through ask and the fake proxy.
         first = fixture.run("ask", "--session-db", db, "-m", ASK_SYSTEM, SEED_USER_1)
         assert first.returncode == 0, first.stderr
-        assert first.stdout == (SEED_REPLY_1 + "\n").encode("utf-8"), first.stdout
+        assert first.stdout == (SEED_REPLY_1 + "\n\n").encode("utf-8"), first.stdout
         assert first.stderr == b"", first.stderr
         second = fixture.run("ask", "--session-db", db, SEED_USER_2)
         assert second.returncode == 0, second.stderr
-        assert second.stdout == (SEED_REPLY_2 + "\n").encode("utf-8"), second.stdout
+        assert second.stdout == (SEED_REPLY_2 + "\n\n").encode("utf-8"), second.stdout
         assert second.stderr == b"", second.stderr
         assert len(fixture.requests) == 2, len(fixture.requests)
         traffic = (fixture.gets, len(fixture.headers), len(fixture.requests))

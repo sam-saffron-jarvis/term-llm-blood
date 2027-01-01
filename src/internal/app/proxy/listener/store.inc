@@ -57,7 +57,7 @@ uint64_t term_proxy_native_init(const uint8_t *wire, size_t len) {
     p->days = json_integer_value(json_object_get(opts, "days"));
     p->max_body = json_integer_value(json_object_get(opts, "body"));
     if (p->limit < 1 || p->limit > 1024 || p->max_body < 1 || p->timeout_ms < 1 ||
-        strcmp(js_text(opts, "auth"), "bearer") || !px_init(p, opts) || !proxy_wal(p->db) ||
+        strcmp(js_text(opts, "auth"), "bearer") || !proxy_init(p, opts) || !proxy_wal(p->db) ||
         !proxy_writer_init(p->db, p->days))
         return 0;
     native_host.slots = p->limit < 64 ? 80 : p->limit + 16;
@@ -277,7 +277,7 @@ uint64_t term_proxy_classify(const uint8_t *vb, size_t vn, const uint8_t *path, 
         memcpy(out, "ok\n", 3);
         return 200 * unit + 3;
     }
-    if (strncmp(token, "Bearer ", 7) || !token[7] || !px_digest(token + 7, hash))
+    if (strncmp(token, "Bearer ", 7) || !token[7] || !proxy_digest(token + 7, hash))
         return 401 * unit;
     Proxy *p = native_host.p + client_slot % 4;
     pthread_mutex_t *lock = native_host.locks + client_slot % 4;
@@ -304,14 +304,14 @@ uint64_t term_proxy_classify(const uint8_t *vb, size_t vn, const uint8_t *path, 
         if (grants) {
             code = 403;
             if (!strcmp(verb, "GET") && !strcmp(target, "/_proxy/client/v2/providers")) {
-                answer = px_discovery(p->cfg, grants, p->rev);
+                answer = proxy_discovery(p->cfg, grants, p->rev);
                 code = answer ? 200 : 500;
             } else {
                 size_t i;
                 json_t *route;
                 json_array_foreach(json_object_get(p->cfg, "routes"), i, route) {
-                    const char *suffix = px_match(route, verb, target);
-                    if (!suffix || !px_has(grants, js_text(route, "name")))
+                    const char *suffix = proxy_match(route, verb, target);
+                    if (!suffix || !proxy_has(grants, js_text(route, "name")))
                         continue;
                     const char *key = js_text(
                         p->keys, js_text(json_object_get(json_object_get(route, "set_headers"),

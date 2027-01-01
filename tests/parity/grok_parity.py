@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scoped Grok differential: grok_parity.py ABS_BINARY go|b8g|b8h.
+"""Scoped Grok differential: grok_parity.py ABS_BINARY go|previous|current.
 
 Run the same ordinary ask through a disposable v2 proxy with each executable
 copied alone. Compare the request, streamed text and final answer, not the
@@ -39,10 +39,10 @@ SDK_ERROR = {'event': 'error', 'message': 'could not launch the provider SDK ada
 
 def sse():
     # The terminal event contains no answer; both output deltas must be consumed.
-    items = [dict(type='response.output_text.delta', item_id='msg_b8h', output_index=0,
+    items = [dict(type='response.output_text.delta', item_id='msg', output_index=0,
                   content_index=0, delta=delta) for delta in DELTAS]
     items.append(dict(type='response.completed', response=dict(
-        id='resp_b8h', object='response', status='completed', output=[],
+        id='resp', object='response', status='completed', output=[],
         usage=dict(input_tokens=17, output_tokens=5, total_tokens=22))))
     return (''.join(f"event: {item['type']}\ndata: {json.dumps(item)}\n\n" for item in items)
             + 'data: [DONE]\n\n').encode('utf-8')
@@ -111,7 +111,7 @@ def scoped_proxy(allowed):
 
 
 def ask(binary, url, selector, allowed, *, proxy_selection="providers: [grok]", options=""):
-    with tempfile.TemporaryDirectory(prefix='b8h-parity-', dir='/tmp') as directory:
+    with tempfile.TemporaryDirectory(prefix='parity-') as directory:
         root = Path(directory)
         bindir = root / 'bin'
         bindir.mkdir(mode=0o700)
@@ -256,21 +256,21 @@ def drive(binary, mode):
     allowed = [MODEL]
     with scoped_proxy(allowed) as (url, mount, trace):
         result = ask(binary, url, MODEL, allowed)
-        if mode == 'b8g':
+        if mode == 'previous':
             check_sdk(result, trace)
-            print('OK b8g: standalone Grok ask required the SDK before any HTTP')
+            print('OK previous: standalone Grok ask required the SDK before any HTTP')
         else:
             success(result, trace, url, mount)
             print(f'OK {mode}: GET discovery; authorized POST {mount}/responses; '
                   f'model={MODEL}, stream=true, store=false, exact Grok fields and SSE delta answer verified (generated IDs)')
     if mode == 'go':
         go_read(binary)
-    if mode == 'b8h':
+    if mode == 'current':
         journey(binary, tool=True)
-    if mode != 'b8g':
+    if mode != 'previous':
         print(f'OK {mode}: authorized read, paired result, opaque reasoning replay and 64000 output clamp')
-    if mode == 'b8h':
-        # Version-specific: B8h leaves Grok effort selectors on the SDK path.
+    if mode == 'current':
+        # Version-specific: the current build leaves Grok effort selectors on the SDK path.
         selector = MODEL + '-high'
         allowed = [MODEL, selector]
         with scoped_proxy(allowed) as (url, _, trace):
@@ -281,13 +281,13 @@ def drive(binary, mode):
             for option in ('reasoning: high', 'models: [{id: grok-4.6, alias: mapped}]'):
                 check_sdk(ask(binary, url, MODEL, allowed, options=f'    {option}\n'), trace)
         candidate_switches(binary)
-        print('OK b8h gaps: effort, proxy exclusions, configured overrides and live switches before HTTP')
+        print('OK current gaps: effort, proxy exclusions, configured overrides and live switches before HTTP')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8g', 'b8h'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')

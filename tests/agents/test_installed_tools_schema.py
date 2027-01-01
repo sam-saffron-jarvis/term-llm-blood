@@ -46,7 +46,7 @@ def put(path, text, mode=0o600):
 
 @contextmanager
 def fixture(binary, schema):
-    with TemporaryDirectory(prefix='b4a-schema-', dir=Path(__file__).resolve().parents[2]) as tmp:
+    with TemporaryDirectory(prefix='schema-', dir=Path(__file__).resolve().parents[2]) as tmp:
         with OfflineChat(binary, Path(tmp), rows=42, cols=180) as peer:
             env = peer.env
             for key in ('XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR', 'TMPDIR'):

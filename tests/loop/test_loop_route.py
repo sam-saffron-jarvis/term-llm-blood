@@ -10,14 +10,14 @@ import tempfile
 from threading import Thread
 
 
-CANARY = 'a48-synthetic-private-setting'
-ASK_MODEL = 'a48-ask-model'
-CLI_MODEL = 'a48-cli-model'
+CANARY = 'synthetic-private-setting'
+ASK_MODEL = 'ask-model'
+CLI_MODEL = 'cli-model'
 DENIED_MODEL = CANARY + '-denied-model'
-SYSTEM = 'a48 ask instructions'
-PROMPT = 'a48 route prompt'
-REPLY = 'a48 fixture reply'
-HEADER = 'X-A48-Synthetic-Setting'
+SYSTEM = 'ask instructions'
+PROMPT = 'route prompt'
+REPLY = 'fixture reply'
+HEADER = 'X-Synthetic-Setting'
 
 
 class OllamaFixture(BaseHTTPRequestHandler):
@@ -48,12 +48,13 @@ class OllamaFixture(BaseHTTPRequestHandler):
         pass
 
 
-def settings(origin, *, ask_model=ASK_MODEL, entry_extra='', root_extra='', suffix=''):
+def settings(origin, *, ask_model=ASK_MODEL, entry_extra='', root_extra='', suffix='', instructions=SYSTEM):
+    line = '' if instructions is None else f'  instructions: {json.dumps(instructions)}\n'
     return (
-        'default_provider: ollama:a48-global-model\n'
-        f'ask:\n  provider: ollama\n  model: {ask_model}\n  instructions: {json.dumps(SYSTEM)}\n'
+        'default_provider: ollama:global-model\n'
+        f'ask:\n  provider: ollama\n  model: {ask_model}\n{line}'
         'tools:\n  enabled: []\n'
-        'providers:\n  ollama:\n    model: a48-provider-model\n'
+        'providers:\n  ollama:\n    model: provider-model\n'
         f'    allowed_models: [{ASK_MODEL}, {CLI_MODEL}]\n'
         f'    base_url: {json.dumps(origin + suffix)}\n'
         + entry_extra + root_extra
@@ -135,11 +136,14 @@ def main(binary, root):
         serving = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
         serving.start()
         try:
-            for flags, model, system in (
-                ((), ASK_MODEL, SYSTEM),
-                (('-p', f'ollama:{CLI_MODEL}', '-m', 'a48 override'), CLI_MODEL, 'a48 override'),
-                (('--system-message=',), ASK_MODEL, ''),
+            for instructions, flags, model, system in (
+                (SYSTEM, (), ASK_MODEL, SYSTEM),
+                (SYSTEM, ('-p', f'ollama:{CLI_MODEL}', '-m', 'override'), CLI_MODEL, 'override'),
+                (SYSTEM, ('--system-message=',), ASK_MODEL, ''),
+                (None, (), ASK_MODEL, 'You are a helpful assistant.'),
+                ('', (), ASK_MODEL, ''),
             ):
+                config.write_text(settings(origin, suffix='/', instructions=instructions), encoding='utf-8')
                 server.posts.clear()
                 result = run(*flags)
                 assert result.returncode == 0 and result.stdout == (REPLY + '\n').encode(), (
@@ -169,6 +173,6 @@ if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a48-route-') as temp:
+    with tempfile.TemporaryDirectory(prefix='route-') as temp:
         main(binary, Path(temp))
     print('OK: loop rejects unsupported route settings before dialing and sends a direct request')

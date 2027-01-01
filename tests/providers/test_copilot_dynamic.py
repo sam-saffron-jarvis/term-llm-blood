@@ -122,7 +122,7 @@ def exercise(source, root, peer, model, label, endpoints, expected, *, blocked=F
         env[key] = env[key.lower()] = origin
     env['NO_PROXY'] = env['no_proxy'] = '127.0.0.1'
     env['OPENCODE_CATALOG_BASE_URL'] = origin + '/unexpected-public-catalog'
-    token = 'synthetic-b8i-' + uuid4().hex
+    token = 'synthetic-' + uuid4().hex
     mount = '/fixture/' + uuid4().hex + '/custom-copilot/'
     config = Path(env['XDG_CONFIG_HOME']) / 'term-llm' / 'config.yaml'
     config.parent.mkdir(mode=0o700)
@@ -185,7 +185,7 @@ skills:
 
 def check(binary):
     model = 'unfamiliar-fixture-' + uuid4().hex
-    with tempfile.TemporaryDirectory(prefix='b8i-dyn-', dir='/tmp') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='dyn-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Peer) as peer:
         thread = threading.Thread(target=peer.serve_forever, args=(0.02,), daemon=True)
         thread.start()

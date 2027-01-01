@@ -86,7 +86,7 @@ def _fixture_binary(path):
 class PortableDeveloperTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(BINARY)
-        temp = tempfile.TemporaryDirectory(prefix="a09-portable-")
+        temp = tempfile.TemporaryDirectory(prefix="portable-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve(strict=True)
         self.home = self.root / "home"
@@ -182,9 +182,13 @@ class PortableDeveloperTests(unittest.TestCase):
             ) as ask:
                 self.assertEqual(ask.finish(), 0, (ask.stdout, ask.stderr))
                 self.assertIn(ASK_REPLY.encode(), ask.stdout)
+                # Pinned Go passes the profile's search setting through Ask
+                # preparation to the engine request (app/ask/runtime.go:18).
                 self.assertEqual(ask.stderr, b"")
                 self.assertEqual(len(ask.requests), 1, ask.requests)
                 request = ask.requests[0]
+                tools = {entry["function"]["name"] for entry in request["tools"]}
+                self.assertTrue({"web_search", "read_url"} <= tools, tools)
                 self.assertEqual(request.get("model"), "fixture", request)
                 _assert_developer_prompt(self, _system_prompt(self, request))
 

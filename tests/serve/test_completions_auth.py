@@ -11,9 +11,9 @@ HEALTH = BASE + "/healthz"
 MODELS = BASE + "/v1/models"
 PROVIDERS = BASE + "/v1/providers"
 COMPLETIONS = BASE + "/v1/chat/completions"
-TOKEN = "a49-synthetic-bearer-A"
+TOKEN = "synthetic-bearer-A"
 BEARER = {"Authorization": f"Bearer {TOKEN}"}
-WRONG = {"Authorization": "Bearer a49-synthetic-bearer-B"}
+WRONG = {"Authorization": "Bearer synthetic-bearer-B"}
 COOKIE = {"Cookie": f"term_llm_token={TOKEN}"}
 METADATA = ((MODELS, "id", "tiny"), (PROVIDERS, "name", "ollama"))
 DENIED_BODY = {"messages": [{"role": "user", "content": "denied prompt"}]}

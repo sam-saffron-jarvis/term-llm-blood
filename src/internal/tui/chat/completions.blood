@@ -1,0 +1,253 @@
+namespace tui.chat
+
+pub struct Completion {
+    visible: bool = false,
+    selected: u64 = 0,
+    palette: bool = false,
+    // Keep what Enter will select stable if the stream finishes mid-pick.
+    live_only: bool = false,
+    // Ctrl+P needs a separate query only when it would replace a draft.
+    separate: bool = false,
+    query: app.chat.Edit = app.chat.Edit {},
+}
+
+priv fn completion_input(s: app.chat.State) -> str {
+    if s.completion.separate { s.completion.query.text.clone() } else { s.edit.text.clone() }
+}
+
+priv fn completion_exact(cmd: SlashCommand, token: str) -> bool {
+    cmd.name == token || cmd.aliases.contains(token)
+}
+
+priv fn completion_seen(entries: [SlashCommand], name: str) -> bool {
+    for entry in entries { if entry.name == name { return true } }
+    false
+}
+
+// The pinned fuzzy matcher boosts leading, adjacent, and word-start matches;
+// apply it only after direct canonical prefixes and exact aliases.
+priv fn completion_score(name: str, needle: str) -> Option<i64> {
+    if needle.is_empty() || needle.len() > name.len() { return .None }
+    let chars = needle.chars()
+    let matches: Vec<std.text.Char> = []
+    for c in chars { matches.push(c) }
+    let matched: u64 = 0
+    let score: i64 = matches.len().to_i64() - name.len().to_i64()
+    let prev: u32 = 0
+    let prev_at: u64 = 0
+    let last_match: u64 = 0
+    let best: i64 = -1
+    let best_at: u64 = 0
+    let adjacency: i64 = 0
+    let at: u64 = 0
+    while at < name.len() && matched < matches.len() {
+        let ch = std.text.decode_char(name, at)
+        let cp: u32 = ch.c
+        if ch.c == matches[matched] {
+            let quality: i64 = if at == 0 { 10 } else { 0 }
+            if prev == 45 || prev == 95 || prev == 47 || prev == 32 || prev == 46 || prev == 92 { quality += 20 }
+            if matched > 0 && prev_at == last_match {
+                let bonus = adjacency * 2 + 5
+                quality += bonus
+                adjacency = std.num.min(adjacency + bonus, 1000000)
+            }
+            if quality > best { best = quality; best_at = at }
+        }
+        let next = at + ch.len
+        let commit = next == name.len() || (matched + 1 < matches.len() && std.text.decode_char(name, next).c == matches[matched+1])
+        if commit && best >= 0 {
+            score += best
+            if matched == 0 { score -= std.num.min(best_at, 3).to_i64() * 5 }
+            last_match = best_at
+            matched += 1
+            best = -1
+        }
+        prev = cp
+        prev_at = at
+        at = next
+    }
+    if matched == matches.len() { .Some(score) } else { .None }
+}
+
+priv fn complete_parents(cmds: [SlashCommand], query: str) -> Vec<SlashCommand> {
+    if query.is_empty() { return cmds.to_vec() }
+    if query.len() > 1 {
+        for cmd in cmds { if cmd.name == query { return [cmd.clone()] } }
+    }
+    let out: Vec<SlashCommand> = []
+    for cmd in cmds { if cmd.name.starts_with(query) { out.push(cmd.clone()) } }
+    if query.len() > 1 {
+        for cmd in cmds {
+            if cmd.aliases.contains(query) && !completion_seen(out.view_of(), cmd.name) { out.push(cmd.clone()) }
+        }
+    }
+    let rest: Vec<(i64,u64)> = []
+    for i in 0..cmds.len() {
+        if completion_seen(out.view_of(), cmds[i].name) { continue }
+        if completion_score(cmds[i].name, query) is .Some(score) { rest.push((-score, i)) }
+    }
+    rest.sort()
+    for entry in rest { out.push(cmds[entry.1].clone()) }
+    out
+}
+
+priv fn complete_children(cmds: [SlashCommand], token: str, args: str, busy: bool) -> Vec<SlashCommand> {
+    let out: Vec<SlashCommand> = []
+    if busy && token != "effort" && token != "skills" { return out }
+    for cmd in cmds {
+        if !completion_exact(cmd, token) { continue }
+        for sub in cmd.subcommands {
+            if sub.name.starts_with(args) {
+                out.push(SlashCommand { name: "${cmd.name} ${sub.name}", description: sub.description.clone(), usage: cmd.usage.clone() })
+            }
+        }
+        break
+    }
+    out
+}
+
+pub fn complete_commands(input: str, busy: bool = false) -> Vec<SlashCommand> {
+    if !input.starts_with("/") { return [] }
+    let query = std.text.lower(input[1..])
+    let cmds = all_commands()
+    let split = query.find(" ") ?? query.len()
+    if split < query.len() {
+        return complete_children(cmds.view_of(), query[..split], app.ask.flag_trim_space(query[split..]), busy)
+    }
+    let entries = complete_parents(cmds.view_of(), query)
+    if !busy { return entries }
+    let out: Vec<SlashCommand> = []
+    for cmd in entries { if cmd.live || cmd.name == "skills" { out.push(cmd.clone()) } }
+    out
+}
+
+priv fn argument_item(name: str, description: str) -> SlashCommand {
+    SlashCommand { name: name.clone(), description: description.clone(), usage: "/$name" }
+}
+
+priv fn complete_mcp_operands(s: app.chat.State, token: str, args: str) -> Option<Vec<SlashCommand>> {
+    let split = args.find(" ") ?? args.len()
+    if split == args.len() { return .None }
+    let op = std.text.lower(args[..split])
+    let partial = std.text.lower(app.ask.flag_trim_space(args[split..]))
+    let out: Vec<SlashCommand> = []
+    if op == "add" {
+        let servers = mcp.bundled_servers()
+        for server in servers {
+            if !std.text.lower(server.name).contains(partial) { continue }
+            let configured = false
+            for cfg in s.mcp_picker_rows {
+                if std.text.lower(cfg.name) == std.text.lower(server.name) { configured = true; break }
+            }
+            if !configured { out.push(argument_item("mcp add ${server.name}", server.description)) }
+            if out.len() == 15 { break }
+        }
+    } else if op == "start" || op == "stop" || op == "restart" || op == "login" || op == "logout" {
+        for server in s.mcp_picker_rows {
+            if std.text.lower(server.name).contains(partial) {
+                out.push(argument_item("$token $op ${server.name}", if server.ready { "running" } else { "stopped" }))
+            }
+        }
+    } else { return .None }
+    .Some(out)
+}
+
+priv fn complete_session_args(s: app.chat.State, query: str, token: str, args: str, live_only: bool) -> Option<Vec<SlashCommand>> {
+    let low = std.text.lower(token)
+    let partial = app.ask.flag_trim_space(args)
+    let out: Vec<SlashCommand> = []
+    if skill_argument_entries(s, std.text.lower(query)) is .Some(items) { return .Some(items.clone()) }
+    if low == "effort" {
+        for pair in effort_argument_options(s, partial) { out.push(argument_item("$token ${pair.0}", pair.1)) }
+        return .Some(out)
+    }
+    if live_only { return .Some(out) }
+    match low {
+        "model" | "m" => {
+            for name in model_argument_options(s, partial) { out.push(argument_item("$token $name", "model")) }
+        },
+        "mcp" => return complete_mcp_operands(s, token, args),
+        "worktree" | "wt" => return worktree_completions(s, "/$query"),
+        "shell" | "sh" => {
+            if "--no-rc".starts_with(std.text.lower(partial)) {
+                out.push(argument_item("$token --no-rc", "Start shell without user rc/config files"))
+            }
+        },
+        "handover" | "ho" => {
+            let split = args.find(" ") ?? args.len()
+            if split < args.len() && args.starts_with("@") {
+                for model in model_argument_options(s, app.ask.flag_trim_space(args[split..])) {
+                    out.push(argument_item("$token ${args[..split]} $model", "model"))
+                }
+            } else {
+                let needle = std.text.lower(if partial.starts_with("@") { partial[1..].clone() } else { partial.clone() })
+                for name in agents.builtin.names() {
+                    if name.contains(needle) { out.push(argument_item("$token @$name", "agent")) }
+                }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+priv fn completion_items(s: app.chat.State) -> Vec<SlashCommand> {
+    if !s.completion.visible { return [] }
+    let input = completion_input(s)
+    if !input.starts_with("/") { return [] }
+    let query = input[1..]
+    let split = query.find(" ") ?? query.len()
+    let cmds: Vec<SlashCommand> = []
+    for entry in all_commands() {
+        if entry.name != "ultrafast" || command_ultrafast(s) { cmds.push(entry.clone()) }
+    }
+    if split < query.len() {
+        let raw_args = query[split+1..]
+        if complete_session_args(s, query, query[..split], raw_args, s.completion.live_only) is .Some(items) { return items.clone() }
+        return complete_children(cmds.view_of(), std.text.lower(query[..split]), std.text.lower(app.ask.flag_trim_space(raw_args)), s.completion.live_only)
+    }
+    let skill_entries = skill_slash_entries(s)
+    cmds.append_move(move skill_entries)
+    let entries = complete_parents(cmds.view_of(), std.text.lower(query))
+    if !s.completion.live_only { return entries }
+    let live: Vec<SlashCommand> = []
+    for entry in entries { if entry.live || entry.name == "skills" { live.push(entry.clone()) } }
+    live
+}
+
+pub fn completion_rows(s: app.chat.State, cols: u64, max_rows: u64) -> Vec<str> {
+    if max_rows == 0 || !s.completion.visible { return [] }
+    let cmds = completion_items(s)
+    if cmds.is_empty() && !s.completion.palette { return [] }
+    let out: Vec<str> = []
+    if s.completion.palette {
+        out.push(ui.style("strong", "Commands › ${app.chat.command_label(completion_input(s))}", s.color))
+        if out.len() == max_rows { return out }
+    }
+    if cmds.is_empty() {
+        out.push(ui.style("muted", "No matching commands", s.color))
+        return out
+    }
+    let rows = std.num.min(10, max_rows - out.len())
+    let items: Vec<PickerItem> = []
+    for cmd in cmds {
+        let label = if cmd.argument_hint.is_empty() { "/${cmd.name}" } else { "/${cmd.name} ${cmd.argument_hint}" }
+        items.push(PickerItem { label, detail: cmd.description.clone() })
+    }
+    let rendered = picker_rows(items.view_of(), s.completion.selected, cols, rows, s.color)
+    out.append_move(move rendered)
+    out
+}
+
+test "slash completions rank canonical matches ahead of aliases and filter subcommands" {
+    let entries = complete_commands("/sh")
+    assert entries.len() >= 2 && entries[0].name == "share" && entries[1].name == "shell"
+    let exact = complete_commands("/shell")
+    assert exact.len() == 1 && exact[0].name == "shell"
+    let sub = complete_commands("/WT s")
+    assert sub.len() == 1 && sub[0].name == "worktree switch"
+    let live = complete_commands("/", true)
+    assert live[0].name == "unsent"
+    assert complete_commands("/worktree ", true).is_empty()
+    assert complete_commands("/tmp/foo").is_empty()
+}

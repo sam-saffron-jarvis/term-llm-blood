@@ -175,8 +175,9 @@ class McpStrictChatTests(unittest.TestCase):
             s.expect("explicit", timeout=5)
             panel = s.text
             self.assertNotIn("xdgdefault", panel)
-            s.send("q")
-            s.read(.1)
+            # Pinned Go handlers_dialog.go uses Escape to close this picker.
+            s.send(b"\x1b")
+            s.read(.18)
 
             s.send("add\r")
             s.expect("Allow", timeout=5)

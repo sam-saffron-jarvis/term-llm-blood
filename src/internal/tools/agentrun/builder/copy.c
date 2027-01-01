@@ -32,7 +32,7 @@
 #else
 #define BUILD_TEMP_ROOT "/tmp"
 #endif
-#define BUILD_TEMP BUILD_TEMP_ROOT "/b2-build-XXXXXX"
+#define BUILD_TEMP BUILD_TEMP_ROOT "/term-build-XXXXXX"
 #define BUILD_RESOLVE (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)
 
 struct build_copy {
@@ -89,7 +89,7 @@ int build_copy_pin(const char *absolute_path, char *error, size_t cap) {
     int slash = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
     int fd = slash < 0 ? -1 : open_beneath(slash, absolute_path + 1, O_PATH | O_DIRECTORY, true);
     if (slash >= 0) close(slash);
-    if (fd < 0 || !local_filesystem(fd) || !lt_child_root_valid(fd, absolute_path)) {
+    if (fd < 0 || !local_filesystem(fd) || !tool_child_root_valid(fd, absolute_path)) {
         if (fd >= 0) close(fd);
         return fail(error, cap, "cannot pin build source on a supported local filesystem");
     }
@@ -285,7 +285,7 @@ static bool copy_directory(struct transfer *t, int inode, const struct stat *bef
             if (n < 0 || (size_t)n >= sizeof absolute) {
                 t->error = "build source path exceeds the snapshot path limit";
                 ok = false;
-            } else if (lt_config_read_protected(absolute, child)) {
+            } else if (tool_config_read_protected(absolute, child)) {
                 t->error = "build source contains protected configuration or credentials";
                 ok = false;
             } else if (st.st_uid != geteuid() || (st.st_mode & 07000)) {
@@ -373,12 +373,12 @@ static bool clone_into(int source, const char *absolute, int proc, int dest, con
               clock_gettime(CLOCK_MONOTONIC, &t.deadline) == 0;
     if (ok) {
         t.deadline.tv_sec += 5;
-        if (lt_config_read_protected(absolute, source)) {
+        if (tool_config_read_protected(absolute, source)) {
             t.error = "build source contains protected configuration or credentials";
             ok = false;
         } else {
             ok = copy_directory(&t, source, &st, dest, 0, 0) && !stopped(&t) &&
-                 lt_child_root_valid(source, absolute);
+                 tool_child_root_valid(source, absolute);
         }
     }
     if (!ok) *reason = t.error;
@@ -401,7 +401,7 @@ int build_copy_create_at(int source_fd, const char *approved, build_copy **out, 
         return fail(error, cap, "build source must be on a supported local filesystem");
     }
     source_path[n] = 0;
-    if ((approved && strcmp(approved, source_path)) || !lt_child_root_valid(source_fd, source_path)) {
+    if ((approved && strcmp(approved, source_path)) || !tool_child_root_valid(source_fd, source_path)) {
         close(proc);
         return fail(error, cap, "approved build directory no longer matches its pin");
     }
@@ -436,10 +436,10 @@ int build_copy_create_at(int source_fd, const char *approved, build_copy **out, 
     snprintf(baseline_path, sizeof baseline_path, "%s/baseline", copy->root);
     snprintf(copy->path, sizeof copy->path, "%s/workspace", copy->root);
     if (pthread_mutex_lock(&copy_mutex) != 0) goto done;
-    lt_config_child_protect_init();
+    tool_config_child_protect_init();
     if (clone_into(source_fd, source_path, proc, base_write, &reason) &&
         clone_into(copy->baseline, baseline_path, proc, work_write, &reason)) {
-        if (lt_child_root_valid(source_fd, source_path)) {
+        if (tool_child_root_valid(source_fd, source_path)) {
             *out = copy;
             copy = NULL;
         } else {

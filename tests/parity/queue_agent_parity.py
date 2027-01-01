@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Real Chromium differential: queue_agent_parity.py ABS_BINARY go|b7a|b7b.
+"""Real Chromium differential: queue_agent_parity.py ABS_BINARY go|previous|current.
 
 Both positive modes use the same installed agents, prompts, loopback peer and
 withheld file evidence. Go mounts its jobs API and can automatically continue
-a session on notification; B7b uses a private scheduler, two per-run consents
-and a display-only notice. B7a must not start the named worker for this call.
+a session on notification; the current build uses a private scheduler, two per-run consents
+and a display-only notice. The previous build must not start the named worker for this call.
 """
 
 import argparse
@@ -49,7 +49,7 @@ class ParityFixture(Fixture):
         return args
 
     def reply(self, body, index):
-        if self.mode == 'b7a':
+        if self.mode == 'previous':
             assert index == 0 and last_user(body) == QUEUE_PROMPT, 'unexpected prior inference'
             assert {'queue_agent', 'wait_for_jobs'}.isdisjoint(tool_names(body))
             # Still send the identical call: absence from advertised tools alone
@@ -68,7 +68,7 @@ def connect(page, server, fx):
     assert not fx.requests, 'opening the draft contacted the provider'
 
 
-def approve_b7b(page, fx, *, reader):
+def approve_current(page, fx, *, reader):
     dialog = approval(page)
     question = 'to read the workspace?' if reader else 'to run?'
     expect(dialog.get_by_role('heading', name=f'Allow background worker {CHILD_AGENT} {question}')).to_be_visible()
@@ -79,7 +79,7 @@ def approve_b7b(page, fx, *, reader):
         expect(details).to_contain_text(f'Read-only workspace (physical, exact): {fx.workspace}')
         expect(details).to_contain_text('Permitted tool: read_file only')
     expect(details).not_to_contain_text(fx.child_value)
-    approve(page, 'b7b', fx.workspace)
+    approve(page, 'current', fx.workspace)
 
 
 def prior(page, initial, server, fx, opened):
@@ -113,7 +113,7 @@ def notice(page, fx):
     expect(notices).to_contain_text(fx.run_id)
     expect(notices).to_contain_text(fx.job_id)
     expect(notices).to_contain_text('wait_for_jobs')
-    if fx.mode == 'b7b':
+    if fx.mode == 'current':
         expect(notices).not_to_contain_text(fx.child_value)
     durable_id = notices.get_attribute('data-durable-id') or notices.get_attribute('data-message-id')
     assert durable_id, 'notice lacks a durable key'
@@ -128,13 +128,13 @@ def exercise(page, server, fx):
             send(page, QUEUE_PROMPT)
         initial = begun.value
         assert initial.ok, initial.status
-        if fx.mode == 'b7a':
+        if fx.mode == 'previous':
             prior(page, initial, server, fx, opened)
             return
-        if fx.mode == 'b7b':
+        if fx.mode == 'current':
             for reader in (False, True):
                 assert not fx.child_requests and not opened()
-                approve_b7b(page, fx, reader=reader)
+                approve_current(page, fx, reader=reader)
 
         fx.wait_held()
         assistant_text(page, 'Background worker queued. Exact run ID:')
@@ -143,7 +143,7 @@ def exercise(page, server, fx):
         assert fx.run_id and fx.job_id and len(fx.child_requests) == 1 and not opened()
         if fx.mode == 'go':
             # Read-only corroboration from the real mounted Go scheduler.
-            # B7b intentionally does not expose a jobs endpoint here.
+            # The current build intentionally does not expose a jobs endpoint here.
             response = page.request.get(f'{server.url}/v2/runs/{fx.run_id}',
                                         headers={'Authorization': f'Bearer {fx.token}'},
                                         max_redirects=0, timeout=WAIT)
@@ -195,7 +195,7 @@ def drive(binary, mode):
     with ParityFixture(mode) as fx:
         try:
             with fx.serve(binary) as server:
-                # Isolate the Playwright driver too: B6a owns a short private
+                # Isolate the Playwright driver too: the web agent fixture owns a short private
                 # /tmp root even if the extracted checkout path is very long.
                 with patch.dict(os.environ, fx.env, clear=True), sync_playwright() as playwright:
                     browser = playwright.chromium.launch(executable_path='/usr/bin/chromium',
@@ -215,8 +215,8 @@ def drive(binary, mode):
         except Exception:
             fx.assert_clean()
             raise
-        if mode == 'b7a':
-            print('OK b7a: same installed profile and queue call; detached tools absent and '
+        if mode == 'previous':
+            print('OK previous: same installed profile and queue call; detached tools absent and '
                   'forced call failed without worker inference, read or notice')
         else:
             details = ('startup read-only allowlist, no per-run consent; one upstream automatic notice turn'
@@ -228,7 +228,7 @@ def drive(binary, mode):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b7a', 'b7b'))
+    cli.add_argument('mode', choices=('go', 'previous', 'current'))
     args = cli.parse_args()
     if not __debug__:
         cli.error('enable Python assertions')

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bundled built-in default prompts reach the Ollama wire; explicit input wins."""
 from ask_driver import Ask
+from developer_context_fixture import authored_user
 
 BUNDLED = {
     'reviewer': (
@@ -36,7 +37,7 @@ def messages(request, name):
     system, user = entries
     assert system.get('role') == 'system', (name, entries)
     assert user.get('role') == 'user', (name, entries)
-    return system['content'], user['content']
+    return system['content'], authored_user(user['content'])
 
 
 def check_bundled_system(system, name, markers):

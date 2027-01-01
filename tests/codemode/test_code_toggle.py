@@ -30,7 +30,7 @@ def assert_spawn_script(request):
 
 
 def check_toggle_from_default():
-    with Chat(turns=[["default reply"], ["on reply"], ["off reply"]], gap=0) as s:
+    with Chat(args=("--no-search",), turns=[["default reply"], ["on reply"], ["off reply"]], gap=0) as s:
         s.send("default turn\r")
         s.expect("default reply")
         assert len(s.requests) == 1, s.requests
@@ -65,7 +65,8 @@ def check_toggle_from_default():
 
 
 def check_flag_opt_in_and_off():
-    with Chat(args=("--tools", "spawn_script"), turns=[["flag reply"], ["off reply"]], gap=0) as s:
+    with Chat(args=("--tools", "spawn_script", "--no-search"),
+              turns=[["flag reply"], ["off reply"]], gap=0) as s:
         s.send("flag turn\r")
         s.expect("flag reply")
         assert len(s.requests) == 1, s.requests

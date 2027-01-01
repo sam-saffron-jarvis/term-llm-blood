@@ -10,7 +10,8 @@ from ask_driver import Ask, delta
 first = 'First live JSON delta'
 last_marker = 'Last live JSON delta'
 last = f'\n{last_marker}: "雪" \\ path\n'
-usage = {'choices': [], 'usage': {'prompt_tokens': 17, 'completion_tokens': 6, 'total_tokens': 23}}
+usage = {'choices': [], 'usage': {'prompt_tokens': 17, 'completion_tokens': 6, 'total_tokens': 23,
+                                  'prompt_tokens_details': {'cached_tokens': 5}}}
 gap = 1.0
 
 with Ask(args=['--json'], turns=[[delta(first), delta(last), usage]], gap=gap) as s:
@@ -31,9 +32,10 @@ with Ask(args=['--json'], turns=[[delta(first), delta(last), usage]], gap=gap) a
     assert [event['seq'] for event in events] == list(range(len(events))), events
     assert ''.join(event['text'] for event in events[1:3]) == first + last, events
     measured, stats, done = events[-3:]
-    assert (measured['input_tokens'], measured['output_tokens']) == (17, 6), measured
-    assert (stats['input_tokens'], stats['output_tokens']) == (17, 6), stats
-    assert stats['tool_calls'] == 0, stats
+    assert (measured['input_tokens'], measured['output_tokens'], measured['cached_input_tokens']) == (12, 6, 5), measured
+    assert (stats['input_tokens'], stats['output_tokens'], stats['cached_input_tokens']) == (12, 6, 5), stats
+    assert stats['tool_calls'] == stats['tool_ms'] == stats['cache_write_tokens'] == 0, stats
+    assert stats['llm_ms'] > 0, stats
     assert done['tokens'] == stats['output_tokens'], done
 
 print('OK: ask --json streams ordered JSONL deltas, stats and done')

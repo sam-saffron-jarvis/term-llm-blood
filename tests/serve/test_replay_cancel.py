@@ -1,4 +1,4 @@
-"""Check that an A50 web disconnect detaches, while Stop closes the upstream."""
+"""Check that a web disconnect detaches, while Stop closes the upstream."""
 
 from contextlib import ExitStack, contextmanager
 import http.client
@@ -50,7 +50,7 @@ class Gate:
 def chunk(text):
     choice = {'index': 0, 'delta': {'content': text} if text is not None else {},
               'finish_reason': 'stop' if text is None else None}
-    event = {'id': 'fixture-a50-stop', 'object': 'chat.completion.chunk',
+    event = {'id': 'fixture-replay-stop', 'object': 'chat.completion.chunk',
              'created': 1, 'model': 'tiny', 'choices': [choice]}
     return ('data: ' + json.dumps(event) + '\n\n').encode()
 
@@ -163,7 +163,7 @@ def serve(binary, upstream):
 def request(port, method, path, *, sid='', payload=None):
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=TIMEOUT)
     try:
-        headers = {'X-Term-LLM-UI-Version': 'fixture-a50-stop'}
+        headers = {'X-Term-LLM-UI-Version': 'fixture-replay-stop'}
         if sid:
             headers['X-Term-LLM-Session-ID'] = sid
         if payload is not None:
@@ -220,7 +220,7 @@ def end_events(stream, kind):
 def check(binary):
     stopped, following, calls = Gate(), Gate(), []
     with provider(stopped, following, calls) as upstream, serve(binary, upstream) as port:
-        with answer(port, SEED, 'a50-stop-seed') as (_, response):
+        with answer(port, SEED, 'stop-seed') as (_, response):
             sid, seed = response.headers['X-Session-ID'], response.headers['X-Response-ID']
             assert sid and seed
             end_events(events(response), 'response.completed')
@@ -228,7 +228,7 @@ def check(binary):
         before = metadata(port, session, sid=sid)
         assert before['lastResponseId'] == seed and before['transcript_rev'] == 2, before
 
-        with answer(port, STOPPED, 'a50-stop-cancel', sid=sid, previous=seed) as (conn, response):
+        with answer(port, STOPPED, 'stop-cancel', sid=sid, previous=seed) as (conn, response):
             rid = response.headers['X-Response-ID']
             assert rid and rid != seed and response.headers['X-Session-ID'] == sid
             cursor = first_delta(events(response), PARTIAL)
@@ -262,7 +262,7 @@ def check(binary):
         assert repeated['id'] == rid and repeated['status'] == 'cancelled', repeated
         assert repeated['replayed'] is True, repeated
 
-        with answer(port, NEXT, 'a50-stop-next', sid=sid, previous=seed) as (_, response):
+        with answer(port, NEXT, 'stop-next', sid=sid, previous=seed) as (_, response):
             new_rid = response.headers['X-Response-ID']
             assert new_rid and new_rid not in (seed, rid) and response.headers['X-Session-ID'] == sid
             stream = events(response)

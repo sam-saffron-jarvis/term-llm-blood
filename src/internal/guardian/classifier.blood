@@ -1,0 +1,132 @@
+namespace guardian
+
+// The classify backend: which classifier setup bound, and one assessment of one
+// pending action. A classifier outcome of any kind is returned for the fallback
+// rules to judge; only cancellation ends the review here.
+
+priv const DISCOVERY_NS: u64 = 10000000000
+
+pub struct Classifier {
+    path: str,
+    target: classify.Target,
+    min_confidence: f64,
+    fallback_provider: str,
+    fallback_model: str,
+}
+
+priv struct Trace {
+    request: str = "",
+    sent: bool = false,
+    stage: str = "build",
+    answers: str = "",
+    error: str = "",
+    model: str,
+    input_tokens: u64 = 0,
+    output_tokens: u64 = 0,
+    duration_ms: u64 = 0,
+    /// The well-formed verdict, when there is one.
+    verdict: Option<Verdict> = .None,
+}
+
+priv struct Floor {
+    min_confidence: f64,
+    fallback_provider: str,
+    fallback_model: str,
+}
+
+priv fn floor_of(settings: str) -> Result<Floor,str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(settings)
+    .Ok(Floor { min_confidence: root.field("min_confidence")?.as_f64()?,
+        fallback_provider: root.field("fallback_provider")?.as_str()?,
+        fallback_model: root.field("fallback_model")?.as_str()? })
+}
+
+// `settings_json` comes from the native configuration gate and holds no secret.
+priv fn classifier(settings_json: str, path: str, watcher: std.sys.SignalWatcher) -> Result<Classifier,str>
+needs { classify.transport.Native,std.sys.Clock,std.sys.Signals } {
+    let settings = std.json.decode<classify.Settings>(settings_json) catch {
+        std.json.Bad { .. } => return .Err("invalid classify configuration"),
+    }
+    let floor = floor_of(settings_json) catch { std.json.Bad { .. } => return .Err("invalid classify configuration") }
+    let limits = floor?
+    let document = ""
+    if classify.needs_discovery(settings) {
+        let call = classify.transport.exchange(path, "", "", "", DISCOVERY_NS)?
+        defer { let _ = classify.transport.Native.stop() }
+        loop {
+            let _ = codemode.chat_signal(watcher)?
+            match classify.transport.poll(mut call, false) {
+                .Done { body } => { document = body.clone(); break },
+                .Failed { message } => return .Err("proxy discovery failed: $message"),
+                _ => {},
+            }
+        }
+    }
+    let target = classify.resolve(settings, document)?
+    if !classify.transport.credentials(path, target.name, !target.mount.is_empty()) {
+        return .Err("classify provider \"${target.name}\" has no usable credential")
+    }
+    .Ok(Classifier { path: path.clone(), target: move target, min_confidence: limits.min_confidence,
+        fallback_provider: limits.fallback_provider.clone(), fallback_model: limits.fallback_model.clone() })
+}
+
+priv fn assess(watcher: std.sys.SignalWatcher, mut s: app.chat.State, using: Classifier, action: str,
+    policy: str, evidence: str, budget: u64, chat: bool) -> Result<Trace,str>
+needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let started = std.sys.Clock.now()
+    let trace = Trace { model: using.target.model.clone() }
+    let view = std.json.decode<ActionView>(action) catch {
+        std.json.Bad { .. } => { trace.error = "guardian classify request: invalid action"; return .Ok(move trace) },
+    }
+    let entries = std.json.decode<Vec<HistoryEntry>>(evidence) catch {
+        std.json.Bad { .. } => { trace.error = "guardian classify request: invalid history"; return .Ok(move trace) },
+    }
+    let request = match classify_request(policy, using.target.model, view, entries) {
+        .Ok(built) => built,
+        .Err(message) => { trace.error = message.clone(); return .Ok(move trace) },
+    }
+    trace.request = classify.encode(request)
+    trace.sent = true
+    trace.stage = "transport"
+    let reply = send(watcher, mut s, using, trace.request, std.num.min(budget, using.target.timeout_ns), chat)?
+    trace.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    let body = match reply {
+        .Ok(body) => body,
+        .Err(message) => { trace.error = "guardian classify review: $message"; return .Ok(move trace) },
+    }
+    trace.stage = "validate"
+    let response = match classify.decode(body, request) {
+        .Ok(found) => found,
+        .Err(message) => { trace.error = "guardian classify review: $message"; return .Ok(move trace) },
+    }
+    trace.model = response.model.clone()
+    trace.answers = response.answers_json.clone()
+    trace.input_tokens = response.input_tokens
+    trace.output_tokens = response.output_tokens
+    match judge(response, using.min_confidence) {
+        .Ok(verdict) => { trace.stage = "decision"; trace.verdict = .Some(move verdict) },
+        .Err(message) => trace.error = message.clone(),
+    }
+    .Ok(move trace)
+}
+
+// The outer error is a cancelled review; the inner one is a classifier failure.
+priv fn send(watcher: std.sys.SignalWatcher, mut s: app.chat.State, using: Classifier, body: str,
+    timeout: u64, chat: bool) -> Result<Result<str,str>,str>
+needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let call = match classify.transport.exchange(using.path, using.target.name, using.target.mount, body, timeout) {
+        .Ok(started) => started,
+        .Err(message) => return .Ok(.Err(message.clone())),
+    }
+    defer { let _ = classify.transport.Native.stop() }
+    loop {
+        let _ = codemode.chat_signal(watcher)?
+        match classify.transport.poll(mut call, chat) {
+            .Pending => {},
+            .Input => { let _ = attend(mut s)? },
+            .Done { body } => return .Ok(.Ok(body.clone())),
+            .Failed { message } => return .Ok(.Err(message.clone())),
+        }
+    }
+    .Err("classification ended unexpectedly")
+}

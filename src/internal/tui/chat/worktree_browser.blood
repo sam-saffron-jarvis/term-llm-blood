@@ -1,0 +1,298 @@
+namespace tui.chat
+
+pub struct WorktreePanel {
+    mode: str = "",
+    root: str = "",
+    rows: Vec<worktree.Checkout> = [],
+    fields: Vec<app.chat.Edit> = [],
+    focus: u64 = 0,
+    text: str = "",
+    title: str = "",
+    error: str = "",
+    catalog: Vec<worktree.Checkout> = [],
+    target: worktree.Checkout = worktree.Checkout {},
+    promotion: worktree.Promotion = worktree.Promotion {},
+    owner_count: u64 = 0,
+}
+
+priv fn open_worktree_browser(mut s: app.chat.State, dir: str) -> Result<bool,str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let root = worktree.main_root(dir)?
+    let entries = worktree.list(root)?
+    panel_open(mut s, "worktree")
+    s.worktrees = WorktreePanel { mode: "browse", root: root.clone(), rows: entries.clone(), catalog: move entries }
+    .Ok(true)
+}
+
+priv fn worktree_browser_refresh(mut s: app.chat.State) needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    match worktree.list(s.worktrees.root) {
+        .Ok(items) => {
+            s.worktrees.rows = items.clone()
+            s.worktrees.catalog = items.clone()
+            s.selected = std.num.min(s.selected, std.num.max(1, items.len()) - 1)
+            s.worktrees.error = ""
+        },
+        .Err(e) => s.worktrees.error = e.clone(),
+    }
+}
+
+priv fn worktree_browser_close(mut s: app.chat.State) {
+    s.worktrees = WorktreePanel { catalog: s.worktrees.catalog.clone() }
+    panel_open(mut s, "")
+}
+
+priv fn worktree_ref(item: worktree.Checkout) -> str {
+    if !item.branch.is_empty() { return item.branch.clone() }
+    "detached@${short_worktree_sha(item.head)}"
+}
+
+priv fn worktree_labels(state: WorktreePanel) -> Vec<PickerItem> {
+    if state.promotion.dirty_root || state.promotion.conflict {
+        return [PickerItem { label: "Yes — start assisted recovery" }, PickerItem { label: "No — leave everything unchanged" }]
+    }
+    [PickerItem { label: "Yes — remove it anyway" }, PickerItem { label: "No — keep the worktree" }]
+}
+
+priv fn worktree_recovery_question(state: WorktreePanel) -> str {
+    let res = state.promotion.clone()
+    let question = if res.dirty_root { "The root checkout is dirty. Would you like me to inspect the dirty root/worktree state and help sort it out before retrying?" }
+        else if res.conflict { "This worktree does not promote cleanly onto the current root branch. Would you like me to resolve it directly in the root checkout, leaving the result staged and uncommitted?" }
+        else { "The promotion succeeded, but this worktree is used by ${state.owner_count} other session(s). Remove it anyway?" }
+    question.push("\n\nSource: ${res.source.dir}\nRoot: ${res.source.repo_root}")
+    if res.dirty_root { worktree_root_status(mut question, res.root_status) }
+    if res.conflict && !res.conflicts.is_empty() { question.push("\nConflicts: ${std.text.join(res.conflicts, ", ")}") }
+    if !res.cleanup_error.is_empty() { question.push("\nConflict cleanup failed: ${res.cleanup_error}") }
+    question
+}
+
+pub fn worktree_screen(mut s: app.chat.State, cols: u64, rows: u64) -> str {
+    let lines: Vec<str> = []
+    let mode = s.worktrees.mode.clone()
+    if mode == "create" {
+        lines.push("Create Worktree")
+        let labels = ["Name", "Base", "Branch"]
+        for i in 0..s.worktrees.fields.len() {
+            let mark = if i == s.worktrees.focus { ">" } else { " " }
+            lines.push("$mark ${labels[i]}: ${app.ask.status_single_line(s.worktrees.fields[i].text)}")
+        }
+        lines.push("")
+        lines.push("Tab/↑/↓ fields  Enter create  Esc cancel")
+        if !s.worktrees.error.is_empty() { lines.push("Error: ${app.ask.status_single_line(s.worktrees.error)}") }
+    } else if mode == "content" || mode == "details" {
+        lines.push(s.worktrees.title.clone())
+        let body = s.worktrees.text.lines()
+        let room = std.num.max(3, rows) - 2
+        s.limit = body.len() - std.num.min(room, body.len())
+        s.top = std.num.min(s.top, s.limit)
+        for at in s.top..std.num.min(s.top + room, body.len()) { lines.push(body[at].clone()) }
+        lines.push("↑/↓ scroll  q/Esc back")
+    } else if mode == "recovery" {
+        lines.push(if s.worktrees.promotion.dirty_root || s.worktrees.promotion.conflict { "Assisted Worktree Recovery" } else { "Remove Promoted Worktree?" })
+        let question = app.ask.ask_clean(worktree_recovery_question(s.worktrees))
+        let body = question.lines()
+        for i in 0..std.num.min(body.len(), std.num.max(4, rows) - 4) { lines.push(body[i].clone()) }
+        let choices = picker_rows(worktree_labels(s.worktrees), s.selected, cols, 2, s.color)
+        for line in choices { lines.push(line.clone()) }
+        lines.push("Enter select  q/Esc cancel")
+    } else {
+        lines.push("Worktree Browser")
+        lines.push("  name                 ref                  state      last used  path")
+        let room = std.num.max(5, rows) - 4
+        let start = if s.selected >= room { s.selected + 1 - room } else { 0 }
+        for i in start..std.num.min(start + room, s.worktrees.rows.len()) {
+            let wt = s.worktrees.rows[i].clone()
+            let select = if i == s.selected { ">" } else { " " }
+            let mark = if wt.dir == s.runtime_cwd { "*" } else { " " }
+            let state = if wt.dirty > 0 { "dirty:${wt.dirty}" } else { "ready" }
+            let last = if wt.last_bound_at.is_empty() { "—" } else { wt.last_bound_at.clone() }
+            lines.push("$select$mark ${app.ask.status_single_line(wt.name)}   ${app.ask.status_single_line(worktree_ref(wt))}   $state   $last   ${app.ask.status_single_line(wt.dir)}")
+        }
+        while lines.len() < room + 2 { lines.push("") }
+        lines.push("──────────────────────────────────────────────────────────────────────────────")
+        if mode == "remove" {
+            lines.push("Remove ${app.ask.status_single_line(s.worktrees.target.name)}? This checks dirty state and active sessions. (y/n)")
+        } else if mode == "force" {
+            lines.push("FORCE REMOVE? ${app.ask.status_single_line(s.worktrees.error)} (y/n)")
+        } else if !s.worktrees.error.is_empty() {
+            lines.push("Error: ${app.ask.status_single_line(s.worktrees.error)}")
+        } else { lines.push("[enter] open  [n] create  [i] details  [d] delete  [r] refresh  [q] back") }
+    }
+    screen_frame(lines.view_of()[..std.num.min(std.num.max(1, rows), lines.len())], cols)
+}
+
+priv fn recovery_prompt(res: worktree.Promotion, dirty: bool) -> str {
+    let wt = res.source.clone()
+    let context = "Source worktree: ${wt.name} (${wt.dir})\nDestination root: ${wt.repo_root}\nBase SHA: ${wt.base}\nRoot HEAD: ${res.prior_head}\nWorktree HEAD: ${wt.head}\nRoot status:\n${res.root_status}\n"
+    if dirty {
+        return "The user confirmed interactive recovery for a `/worktree promote` that was blocked because the root checkout is dirty. You have permission to inspect and help sort this out safely.\n\nDetermine why the root checkout is dirty and preserve those changes before retrying worktree promotion. Do not discard, overwrite, commit, push, or stash changes unless you clearly explain the action first and it is safe. If uncertain, ask the user.\n\n$context\nStart with `git status --short`. Once root is clean, retry `/worktree promote` or use `/worktree promote --branch` if safer."
+    }
+    "The user confirmed interactive recovery for a failed `/worktree promote`. The worktree snapshot has been applied directly to the current root checkout branch.\n\nResolve all source worktree changes on the current root branch and leave them staged and uncommitted. Do not commit, push, switch branches, discard user changes, or remove the original worktree.\n\n$context\nSnapshot: ${res.snapshot}\nConflict files: ${std.text.join(res.conflicts, ", ")}\nChanged files: ${std.text.join(res.changed, "; ")}\n\nRun `git status --short`, inspect and resolve any conflicts, then stage the resolved files. If cherry-pick state remains, use `git cherry-pick --quit`, not `--continue`. Compare the final staged diff with the source worktree and summarize the result."
+}
+
+priv fn resolve_worktree_recovery(mut s: app.chat.State, proceed: bool) -> Result<CommandResult,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    let res = s.worktrees.promotion.clone()
+    let wt = res.source.clone()
+    worktree_browser_close(mut s)
+    if !proceed {
+        if res.dirty_root {
+            s.notice = "Okay — leaving the root checkout unchanged. Clean/commit/stash root changes, then retry `/worktree promote` when ready."
+        } else if res.conflict {
+            s.notice = "Okay — leaving the root checkout clean. You can retry the promotion, promote to a branch instead, or ask for help later."
+        } else { worktree_content(mut s, "Worktree Promote", merge_content(res, false)) }
+        return .Ok(.Handled)
+    }
+    if !res.dirty_root && !res.conflict {
+        let _ = finish_remove(mut s, wt, true)?
+        worktree_content(mut s, "Worktree Promote", merge_content(res, true))
+        return .Ok(.Handled)
+    }
+    let _ = bind_runtime_directory(mut s, wt.repo_root, false)?
+    if res.dirty_root { return .Ok(.Send(app.ask.ask_clean(recovery_prompt(res, true)))) }
+    let fresh = worktree.get(wt.dir)?
+    let prepared = worktree.merge(fresh, true)?
+    if prepared.dirty_root {
+        worktree_content(mut s, "Assisted Worktree Recovery", "Assisted recovery could not start because the root checkout became dirty.\n\nThe root checkout was not changed. Clean, commit, or stash root changes, then retry the promotion.")
+        return .Ok(.Handled)
+    }
+    if prepared.changed.is_empty() {
+        worktree_content(mut s, "Assisted Worktree Recovery", "Assisted recovery did not need to start: there are no worktree changes to apply.\n\nThe root checkout was not changed.")
+        return .Ok(.Handled)
+    }
+    .Ok(.Send(app.ask.ask_clean(recovery_prompt(prepared, false))))
+}
+
+priv fn browser_remove(mut s: app.chat.State, force: bool) -> Result<bool,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    let wt = s.worktrees.target.clone()
+    if !force {
+        let users = match worktree_users(s, wt.dir) {
+            .Ok(items) => items.clone(),
+            .Err(e) => { s.worktrees.mode = "browse"; s.worktrees.error = e.clone(); return .Ok(false) },
+        }
+        if !users.is_empty() {
+            if mcp.Native.prompt() == 0 { return .Err("Cannot read a fresh worktree removal confirmation.") }
+            s.worktrees.mode = "force"
+            let risks = "used by ${users.len()} other session(s)"
+            if wt.dirty > 0 { risks.push("; contains ${wt.dirty} dirty file(s)") }
+            for user in users {
+                let label = if user.name.is_empty() { user.id.clone() } else { user.name.clone() }
+                risks.push("; #${user.number} $label")
+            }
+            s.worktrees.error = move risks
+            return .Ok(true)
+        }
+    }
+    match finish_remove(mut s, wt, force) {
+        .Ok(_) => {
+            s.worktrees.mode = "browse"
+            worktree_browser_refresh(mut s)
+        },
+        .Err(e) => {
+            if e == worktree.DIRTY {
+                if mcp.Native.prompt() == 0 { return .Err("Cannot read a fresh worktree removal confirmation.") }
+                s.worktrees.mode = "force"
+                s.worktrees.error = "worktree has uncommitted changes; force permanently discards them"
+            } else {
+                s.worktrees.mode = "browse"
+                s.worktrees.error = e.clone()
+            }
+        },
+    }
+    .Ok(true)
+}
+
+pub fn worktree_key(mut s: app.chat.State, ctx: CommandContext, key: str) -> Result<CommandResult,str>
+needs { mcp.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let mode = s.worktrees.mode.clone()
+    if s.continuity_state.enabled && (key == "<enter>" || key == "y" || key == "Y") && mode != "content" && mode != "details" {
+        s.worktrees.mode = "browse"
+        s.worktrees.error = "Use /continuity off before changing worktrees."
+        return .Ok(.Handled)
+    }
+    if mode == "content" || mode == "details" {
+        if key == "q" || key == "<esc>" || key == "<escape>" || (mode == "content" && key == "<enter>") {
+            if mode == "content" { worktree_browser_close(mut s) }
+            else { s.worktrees.mode = "browse"; s.top = 0 }
+        } else { s.top = ui.info.scroll(key, s.top, s.limit, std.num.max(3, s.rows) - 2) }
+        return .Ok(.Handled)
+    }
+    if mode == "recovery" {
+        if key == "q" || key == "<esc>" || key == "<escape>" { return resolve_worktree_recovery(mut s, false) }
+        if key == "<enter>" && !ctx.pasted && !ctx.active_children && !s.busy { return resolve_worktree_recovery(mut s, s.selected == 0) }
+        let move_key = if key == "j" { "<down>" } else if key == "k" { "<up>" } else { key.clone() }
+        if move_key == "<down>" || move_key == "<up>" { s.selected = picker_move(s.selected, 2, move_key) }
+        return .Ok(.Handled)
+    }
+    if mode == "create" {
+        if key == "<esc>" || key == "<escape>" { s.worktrees.mode = "browse"; s.worktrees.error = "" }
+        else if key == "<tab>" || key == "<down>" { s.worktrees.focus = (s.worktrees.focus + 1) % 3 }
+        else if key == "<shift-tab>" || key == "<up>" { s.worktrees.focus = (s.worktrees.focus + 2) % 3 }
+        else if key == "<enter>" && !ctx.pasted {
+            if s.busy || ctx.active_children { s.worktrees.error = "cannot create worktrees while a response is streaming"; return .Ok(.Handled) }
+            let name = s.worktrees.fields[0].text.trim()
+            if name.is_empty() { s.worktrees.error = "name is required"; return .Ok(.Handled) }
+            let opts = worktree.CreateOptions { name: move name, base: s.worktrees.fields[1].text.trim(), branch: s.worktrees.fields[2].text.trim() }
+            match worktree.create(s.worktrees.root, opts) {
+                .Ok(wt) => match bind_checkout(mut s, wt) {
+                    .Ok(_) => { worktree_browser_close(mut s); worktree_notice(mut s, "Created and switched to worktree ${wt.name}") },
+                    .Err(e) => s.worktrees.error = e.clone(),
+                },
+                .Err(e) => s.worktrees.error = e.clone(),
+            }
+        } else {
+            let at = s.worktrees.focus
+            let value = s.worktrees.fields[at].clone()
+            let _ = chat_edit(mut value, key)
+            let _ = s.worktrees.fields.replace(at, move value) catch { _ => return .Ok(.Handled) }
+        }
+        return .Ok(.Handled)
+    }
+    if mode == "remove" || mode == "force" {
+        if key == "n" || key == "N" || key == "q" || key == "<esc>" || key == "<escape>" {
+            s.worktrees.mode = "browse"
+            s.worktrees.error = ""
+            s.worktrees.target = worktree.Checkout {}
+        } else if (key == "y" || key == "Y") && !ctx.pasted && !s.busy && !ctx.active_children {
+            let _ = browser_remove(mut s, mode == "force")?
+        }
+        return .Ok(.Handled)
+    }
+    if key == "<esc>" || key == "<escape>" || key == "q" { worktree_browser_close(mut s); return .Ok(.Handled) }
+    if key == "r" { worktree_browser_refresh(mut s); return .Ok(.Handled) }
+    if key == "n" {
+        if mcp.Native.prompt() == 0 { return .Err("Cannot read fresh worktree creation input.") }
+        s.worktrees.mode = "create"
+        s.worktrees.error = ""
+        s.worktrees.focus = 0
+        s.worktrees.fields = [app.chat.Edit {}, app.chat.Edit { text: "HEAD", pos: 4 }, app.chat.Edit {}]
+        return .Ok(.Handled)
+    }
+    if s.selected >= s.worktrees.rows.len() { return .Ok(.Handled) }
+    let wt = s.worktrees.rows[s.selected].clone()
+    if key == "<enter>" && !ctx.pasted {
+        if s.busy || ctx.active_children { s.worktrees.error = "cannot switch worktrees while a response is streaming"; return .Ok(.Handled) }
+        match bind_checkout(mut s, wt) {
+            .Ok(_) => { worktree_browser_close(mut s); worktree_notice(mut s, "Switched worktree to ${wt.dir}") },
+            .Err(e) => s.worktrees.error = e.clone(),
+        }
+    } else if key == "i" {
+        let users = worktree_users(s, wt.dir)?
+        let diff = worktree.diff(wt)?
+        let text = "Name: ${wt.name}\nPath: ${wt.dir}\nBranch: ${worktree_ref(wt)}\nBase: ${wt.base}\nHEAD: ${wt.head}\nDirty files: ${wt.dirty}\nCreated: ${wt.created_at}\nLast used: ${wt.last_bound_at}\n\nSessions using this worktree: ${users.len()}\n"
+        for user in users { text.push("#${user.number} ${user.name}\n") }
+        text.push(if diff.trim().is_empty() { "\nDiff:\nWorktree is clean." } else { "\nDiff:\n$diff" })
+        s.worktrees.mode = "details"
+        s.worktrees.title = "Worktree Details"
+        s.worktrees.text = app.ask.ask_clean(text)
+        s.top = 0
+    } else if key == "d" {
+        if mcp.Native.prompt() == 0 { return .Err("Cannot read a fresh worktree removal confirmation.") }
+        s.worktrees.target = wt.clone()
+        s.worktrees.mode = "remove"
+        s.worktrees.error = ""
+    } else if key != "b" && key != "f" && key != "u" && key != " " {
+        s.selected = ui.info.scroll(key, s.selected, s.worktrees.rows.len() - 1, std.num.max(5, s.rows) - 4)
+    }
+    .Ok(.Handled)
+}

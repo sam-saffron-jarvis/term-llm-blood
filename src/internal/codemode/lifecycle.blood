@@ -1,0 +1,180 @@
+namespace codemode
+
+/// Model-facing snapshot, without script labels, source, or output.
+/// A zero epoch is the separate local /code evaluator, not a model session.
+pub fn live_notice(epoch: u64, had_notice: bool = false) -> str needs { Native } {
+    if epoch == 0 { return "" }
+    let buffer = std.bytes.Bytes.zeroed(4096)
+    let op: u64 = if had_notice { 1 } else { 0 }
+    let n = Native.code_lifecycle(op, epoch, [], mut buffer.slice_mut(0, buffer.len()))
+    if n == 0 || n > buffer.len() { return "" }
+    buffer.to_str_range(0, n) catch { std.Malformed { .. } => "" }
+}
+
+/// Explicit human Stop. Keep committed state and terminal observations.
+pub fn stop_cells() needs { Native } {
+    let out = std.bytes.Bytes.zeroed(0)
+    let _ = Native.code_lifecycle(2, 0, [], mut out.slice_mut(0, 0))
+}
+
+/// Give the interactive owner a chance to read input during a native wait.
+/// Ending a slice does not cancel any work or drain any output.
+pub fn bridge_slice(enabled: bool) needs { Native } {
+    let out = std.bytes.Bytes.zeroed(0)
+    let op: u64 = if enabled { 3 } else { 4 }
+    let _ = Native.code_lifecycle(op, 0, [], mut out.slice_mut(0, 0))
+}
+
+pub fn bridge_resume(cell: str, epoch: u64, mut buffer: std.bytes.Bytes) -> u64 needs { Native } {
+    Native.code_lifecycle(5, epoch, std.bytes.of_str(cell), mut buffer.slice_mut(0, buffer.len()))
+}
+
+priv struct LiveNoticeEntry {
+    prompt: u64,
+    notice: str,
+}
+
+/// Request-only history of live-cell notices. This is never session storage.
+pub struct LiveNotices {
+    prompt_count: u64 = 0,
+    entries: Vec<LiveNoticeEntry> = [],
+}
+
+priv fn inject_notice(item: std.json.Cursor, notice: str, merge_user: bool) -> str fails { std.json.Bad, std.Malformed } {
+    if !merge_user {
+        let original = std.text.from_utf8_slice(item.raw()?)?
+        let text = std.json.encode(notice)
+        return "{\"role\":\"developer\",\"content\":$text},$original"
+    }
+    // OpenAI-compatible providers in the Go port merge developer context into
+    // the following user turn (including the text part of multimodal turns).
+    let prefix = "<developer>\n$notice\n</developer>\n\n"
+    let message = "{"
+    let first = true
+    let fields = item.clone()
+    while (fields.next_field()?) is .Some(field) {
+        if !first { message.push(",") }
+        first = false
+        let key = field.key_str()?
+        message.push(std.json.encode(key))
+        message.push(":")
+        if key != "content" {
+            message.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        } else if field.value.kind()? == .Array {
+            let raw = std.text.from_utf8_slice(field.value.raw()?)?
+            let text = std.json.encode(prefix)
+            let values = field.value.clone()
+            let separator = if values.next_elem()?.is_none() { "" } else { "," }
+            message.push("[{\"type\":\"text\",\"text\":$text}$separator${raw[1..]}")
+        } else {
+            let content = field.value.as_str()?
+            message.push(std.json.encode("$prefix$content"))
+        }
+    }
+    message.push("}")
+    move message
+}
+
+// The media projector inserts image-only user messages after tool results.
+// Like Go's opencompat projection, these are not user prompts and must not
+// receive developer context (including on subsequent history replays).
+priv fn live_user_prompt(item: std.json.Cursor, after_tool: bool) -> bool fails { std.json.Bad } {
+    if item.str_or("role", "")? != "user" { return false }
+    let parts = item.field("content")?
+    if !after_tool || parts.kind()? != .Array { return true }
+    let has_image = false
+    while (parts.next_elem()?) is .Some(part) {
+        if part.str_or("type", "")? != "image_url" { return true }
+        has_image = true
+    }
+    !has_image
+}
+
+priv fn insert_notices(body: str, notices: LiveNotices, merge_user: bool) -> str fails { std.json.Bad, std.Malformed } {
+    if notices.entries.is_empty() { return body.clone() }
+    let root = std.json.Cursor.new(body)
+    let array = root.field("messages")?
+    let raw = std.text.from_utf8_slice(array.raw()?)?
+    let at = body.find(raw) ?? body.len()
+    if at == body.len() { return body.clone() }
+    let request = "${body[..at]}["
+    let prompt = 0u64
+    let entry = 0u64
+    let first = true
+    let after_tool = false
+    while (array.next_elem()?) is .Some(item) {
+        if !first { request.push(",") }
+        first = false
+        let is_prompt = live_user_prompt(item, after_tool)?
+        after_tool = item.str_or("role", "")? == "tool"
+        if is_prompt {
+            prompt += 1
+            if entry < notices.entries.len() && notices.entries[entry].prompt == prompt {
+                request.push(inject_notice(item, notices.entries[entry].notice, merge_user)?)
+                entry += 1
+                continue
+            }
+        }
+        request.push(std.text.from_utf8_slice(item.raw()?)?)
+    }
+    request.push("]${body[at+raw.len()..]}")
+    move request
+}
+
+priv fn live_prompt_count(body: str) -> u64 fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let array = root.field("messages")?
+    let prompt = 0u64
+    let after_tool = false
+    while (array.next_elem()?) is .Some(item) {
+        if live_user_prompt(item, after_tool)? { prompt += 1 }
+        after_tool = item.str_or("role", "")? == "tool"
+    }
+    prompt
+}
+
+/// Replay previous notices at their original prompts and emit new cell news
+/// only before a new user message. Call on the outgoing request copy, not the
+/// request carried forward for tool replay or retained as session history.
+pub fn project_live_notice(body: str, epoch: u64, mut notices: LiveNotices, merge_user: bool = true) -> Result<str,str> needs { Native } {
+    let malformed = "Invalid request messages for Code Mode cell notice"
+    let count = live_prompt_count(body) catch { std.json.Bad { .. } => return .Err(malformed) }
+    if count < notices.prompt_count {
+        // A rebuilt or compacted history no longer has these ordinal anchors.
+        notices = LiveNotices {}
+    }
+    if count > notices.prompt_count {
+        let previous = if notices.entries.is_empty() { "" } else { notices.entries[notices.entries.len()-1].notice.clone() }
+        let next = live_notice(epoch, !previous.is_empty())
+        if !next.is_empty() && next != previous {
+            notices.entries.push(LiveNoticeEntry { prompt: count, notice: move next })
+        }
+        notices.prompt_count = count
+    }
+    let result = insert_notices(body, notices, merge_user) catch {
+        std.json.Bad { .. } => return .Err(malformed),
+        std.Malformed { .. } => return .Err(malformed),
+    }
+    if result.len() > providerhttp.BODY_LIMIT { return .Err(providerhttp.error_text(providerhttp.HttpError.RequestTooLarge)) }
+    .Ok(move result)
+}
+
+test "live notice goes before the selected prompt and leaves later tool results contiguous" {
+    let wire = r#"{"messages":[{"role":"user","content":"old"},{"role":"user","content":"new"},{"role":"assistant","content":""},{"role":"tool","tool_call_id":"a","content":"done"}],"model":"fixture"}"#
+    let log = LiveNotices { prompt_count: 2, entries: [LiveNoticeEntry { prompt: 2, notice: "cells" }] }
+    let folded = insert_notices(wire, log, true)?
+    assert folded == r#"{"messages":[{"role":"user","content":"old"},{"role":"user","content":"<developer>\ncells\n</developer>\n\nnew"},{"role":"assistant","content":""},{"role":"tool","tool_call_id":"a","content":"done"}],"model":"fixture"}"#
+    let separate = insert_notices(wire, log, false)?
+    assert separate.contains(r#"{"role":"developer","content":"cells"},{"role":"user","content":"new"}"#)
+    assert live_prompt_count(folded)? == 2
+}
+
+test "cell notice anchors skip outgoing tool-image turns" {
+    let images = r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}"#
+    let wire = r#"{"messages":[{"role":"user","content":"old"},{"role":"tool","tool_call_id":"a","content":"done"},"#
+    let wire = "$wire$images,{\"role\":\"user\",\"content\":\"real next prompt\"}]}"
+    let log = LiveNotices { prompt_count: 2, entries: [LiveNoticeEntry { prompt: 2, notice: "cells" }] }
+    let folded = insert_notices(wire, log, true)?
+    assert live_prompt_count(wire)? == 2 && folded.contains(images)
+    assert folded.contains("\"content\":\"<developer>\\ncells\\n</developer>\\n\\nreal next prompt\"")
+}

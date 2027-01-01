@@ -1,4 +1,4 @@
-"""B1 test helpers layered on the disposable installed S52 chat fixture."""
+"""Workspace reader helpers layered on the disposable installed team chat fixture."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,7 +8,7 @@ import secrets
 
 from chat_driver import _visible
 from chat_session_fixture import Screen
-from teams_fixture import MODEL, STARTUP_PROMPT, S52Fixture, result
+from teams_fixture import MODEL, STARTUP_PROMPT, TeamsFixture, result
 
 
 READERS = {'read_file', 'glob', 'grep'}
@@ -30,7 +30,7 @@ class Transcript(Screen):
         return _visible(''.join(self.writes).encode())
 
 
-class B1Fixture(S52Fixture):
+class ReadersFixture(TeamsFixture):
     @contextmanager
     def launch(self, *flags, rows=36, cols=144):
         try:

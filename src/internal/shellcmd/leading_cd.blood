@@ -1,0 +1,66 @@
+namespace shellcmd
+
+priv fn blanks_after(text: str, offset: u64) -> u64 {
+    let i = offset
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+// Extract Go's leading `cd dir && command` before approving or executing it.
+// Only fold literal operands: leave shell expansions, options and `cd -` to
+// the ordinary approval path. Keep `..` and symlinks for native path checks.
+pub fn leading_cd(command: str, work_dir: str, home: str) -> Option<(str,str)> {
+    let text = trim_shell_space(command)
+    if !text.starts_with("cd ") && !text.starts_with("cd\t") { return .None }
+    let start = blanks_after(text, 2)
+    if start >= text.len() { return .None }
+    let quote = text.byte(start)
+    let quoted = quote == '\'' || quote == '"'
+    let from = if quoted { start + 1 } else { start }
+    let end = from
+    while end < text.len() {
+        let b = text.byte(end)
+        if quoted {
+            if b == quote { break }
+        } else if b == ' ' || b == '\t' { break }
+        if b == 0u8 || b == '\r' || b == '\n' || b == 36u8 || b == '`' || b == '\\' { return .None }
+        if !quoted && (b == '\'' || b == '"' || b == '#' || b == '*' || b == '?' || b == '[' ||
+            b == '{' || b == ';' || b == '|' || b == '&' || b == '<' || b == '>' || b == '(' || b == ')') { return .None }
+        end += 1
+    }
+    if end >= text.len() || end == from { return .None }
+    let path = text[from..end].clone()
+    if path.starts_with("-") { return .None }
+    let suffix = blanks_after(text, if quoted { end + 1 } else { end })
+    if !text[suffix..].starts_with("&&") { return .None }
+    let rest = blanks_after(text, suffix + 2)
+    if rest == text.len() { return .None }
+    // The suffix must contain a command, not an orphaned comment or operator.
+    let first = text.byte(rest)
+    if first == '#' || first == ';' || first == '&' || first == '|' { return .None }
+    if path.starts_with("~") {
+        // Do not consult the user database, or expand quoted `~`.
+        if quoted || (!path.starts_with("~/") && path != "~") || !home.starts_with("/") { return .None }
+        path = "$home${path[1..]}"
+    }
+    if path.starts_with("/") {
+        // Do not erase an explicitly supplied working directory before the
+        // native workspace check has had a chance to see it.
+        if !work_dir.is_empty() { return .None }
+    } else if !work_dir.is_empty() {
+        path = "$work_dir/$path"
+    }
+    .Some((text[rest..].clone(), move path))
+}
+
+test "fold leading literal cd like Go" {
+    for command in ["cd child && echo ready", "cd 'child' && echo ready", "cd\t\"child\"&&echo ready"] {
+        assert leading_cd(command, "/fixture", "") == .Some(("echo ready", "/fixture/child"))
+    }
+    assert leading_cd("cd 'two words' && pwd", "", "") == .Some(("pwd", "two words"))
+    assert leading_cd("cd ~/child && pwd", "", "/fixture") == .Some(("pwd", "/fixture/child"))
+    for command in ["cd child; echo ready", r#"cd "$TARGET" && echo ready"#, "cd '~/child' && pwd", "cd - && pwd",
+        "cd child &&", "cd 'unterminated && pwd", "cd ? && pwd", "cd child&&pwd", "cd # && pwd", "cd '' && pwd"] {
+        assert leading_cd(command, "/fixture", "/fixture").is_none()
+    }
+}

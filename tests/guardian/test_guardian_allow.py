@@ -8,7 +8,8 @@ def test_default_allow():
     with Guard(calls=[WRITE], verdicts=[ALLOW]) as g:
         result = g.run()
         assert result.returncode == 0, (result.stdout, result.stderr)
-        assert result.stdout.strip() == "FINISHED", result.stdout
+        # Pinned Go plain ask prints tool status before the final answer.
+        assert result.stdout.strip().splitlines()[-1:] == ["FINISHED"], result.stdout
 
         _, args = WRITE
         assert (g.root / args["path"]).read_text(encoding="utf-8") == args["content"]

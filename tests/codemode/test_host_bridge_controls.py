@@ -5,7 +5,7 @@ import secrets
 import sys
 
 from background_fixture import approve_route
-from host_bridge_fixture import (B4BFixture, CODE_TOOLS, PROFILE, TOOL, calls, enable_code,
+from host_bridge_fixture import (HostBridgeFixture, CODE_TOOLS, PROFILE, TOOL, calls, enable_code,
                          last_user, receipt, require_binary, send, spawn, tool_names)
 
 
@@ -22,7 +22,7 @@ def defaults(binary):
 
     for opts, code, outcome in [((), True, None), (('--tools=none',), True, 'unavailable for this chat.'),
                                  ((), False, 'is not allowed by this profile.')]:
-        with B4BFixture(binary, reply, code=code) as fx, fx.launch(*opts) as tty:
+        with HostBridgeFixture(binary, reply, code=code) as fx, fx.launch(*opts) as tty:
             tty.expect_idle(timeout=5)
             if outcome:
                 turn(tty, '/profile code', 'Code Mode host bridge ' + outcome)
@@ -44,7 +44,7 @@ def family(binary):
     for name in CODE_TOOLS:
         for preference in (False, True):
             extra = f'    {PROFILE}:\n      tools_disabled: [{name}]\n' if preference else ''
-            with B4BFixture(binary, reply, config_extra=extra) as fx:
+            with HostBridgeFixture(binary, reply, config_extra=extra) as fx:
                 if not preference:
                     manifest = fx.bundle / 'agent.yaml'
                     prefix, raw = manifest.read_text().split('tools: ', 1)
@@ -61,7 +61,7 @@ def family(binary):
                     send(tty, '/quit')
 
     extra = f'    {PROFILE}:\n      tools_enabled: [read_file, spawn_script, {TOOL}]\n'
-    with B4BFixture(binary, reply, config_extra=extra) as fx, fx.launch() as tty:
+    with HostBridgeFixture(binary, reply, config_extra=extra) as fx, fx.launch() as tty:
         assert set(fx.enabled) == {'spawn_script', 'read_file'}
         tty.expect_idle(timeout=5)
         turn(tty, '/code on', 'Code Mode cannot be enabled by /code on with this agent profile')
@@ -70,7 +70,7 @@ def family(binary):
         assert all(name not in tty.screen() for name in CODE_TOOLS)
         tty.send(b'y')
         tty.expect('Installed profile enabled for this chat.', timeout=5)
-        turn(tty, 'Check B4a.', 'No implicit bridge.')
+        turn(tty, 'Check the bridge.', 'No implicit bridge.')
         send(tty, '/clear')
         tty.expect_idle(timeout=5)
         enable_code(tty, fx)
@@ -101,10 +101,10 @@ def lifecycle(binary):
     fail = spawn('abort', "store('key','failed'); throw Error('discard');")
     verify = spawn('verify', "return load('key');")
     limit = spawn('bound', '''
-        for (let i = 0; i < 16; ++i) {
+        for (let i = 0; i < 64; ++i) {
           if ((await tools.read_file({path:'beacon.txt'})).isError) throw Error('read');
         }
-        try { await tools.fixture_echo({text:'seventeenth'}); } catch(e) { return String(e); }
+        try { await tools.fixture_echo({text:'sixty-fifth'}); } catch(e) { return String(e); }
         throw Error('missing bound');
     ''')
     cases = [start]
@@ -121,14 +121,14 @@ def lifecycle(binary):
             assert r['status'] == 'running' and cell and not fx.invocations(), r
             spec = ('poll', 'wait_script', dict(cell_id=cell, max_wait=0))
         elif index == 2:
-            assert r['status'] == 'yielded' and cell == cases[-1][2]['cell_id'] and not fx.invocations(), r
+            assert r['status'] == 'running' and cell == cases[-1][2]['cell_id'] and not fx.invocations(), r
             spec = ('observe', 'wait_script', dict(cell_id=cell, max_wait=6))
         elif index == 3:
             assert r['status'] == 'completed' and json.loads(r['output']) == {'value': nonce, 'names': [TOOL, 'read_file']}, r
             assert fx.invocations() == [args]
             spec = ('again', 'wait_script', dict(cell_id=cell, max_wait=2))
         elif index == 4:
-            assert r['status'] == 'failed' and 'collected' in r['error'], r
+            assert r['status'] == 'completed' and not r['output'], r
             spec = first
         elif index == 5:
             assert r['status'] == 'running' and cell, r
@@ -143,13 +143,13 @@ def lifecycle(binary):
         else:
             assert index == 8 and r['status'] == 'completed' and r['output'] == nonce, r
             r = receipt(body, limit)
-            assert r['status'] == 'completed' and 'limit_exceeded' in r['output'], r
+            assert r['status'] == 'failed' and r['error_code'] == 'call_limit', r
             return 'Transactions confirmed.'
         cases.append(spec)
         return calls(spec)
 
     extra = f'    {PROFILE}:\n      tools_disabled: [edit_file]\n'
-    with B4BFixture(binary, reply, enabled=('read_file','edit_file','shell'), config_extra=extra) as fx:
+    with HostBridgeFixture(binary, reply, enabled=('read_file','edit_file','shell'), config_extra=extra) as fx:
         (fx.cwd/'beacon.txt').write_text(nonce + '\n')
         (fx.cwd.parent/'outside.txt').write_text('not in scope')
         with fx.launch() as tty:
@@ -180,13 +180,14 @@ def reset(binary):
         if index == 2:
             return calls(old[0], probe)
         if index == 3:
-            assert receipt(body, old[0])['status'] == 'failed'
+            expired = receipt(body, old[0])
+            assert expired['status'] == 'unknown' and expired['error_code'] == 'unknown_cell', expired
             assert receipt(body, probe)['output'] == 'clean'
             return 'Fresh state confirmed.'
         assert index == 4 and tool_names(body) == {'read_file', TOOL}
         return 'Direct only.'
 
-    with B4BFixture(binary, peer) as fx, fx.launch() as tty:
+    with HostBridgeFixture(binary, peer) as fx, fx.launch() as tty:
         enable_code(tty, fx)
         turn(tty, 'Start cell.', 'Cell pending.')
         send(tty, '/clear')

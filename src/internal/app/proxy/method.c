@@ -21,7 +21,7 @@ int proxy_method(const char *s) {
 }
 
 int proxy_rule_matches(const char *rule, const char *method, const char *path) {
-    if (!rule || !proxy_method(method) || !px_path(path))
+    if (!rule || !proxy_method(method) || !proxy_path(path))
         return 0;
 
     size_t method_len = strlen(method);
@@ -33,12 +33,12 @@ int proxy_rule_matches(const char *rule, const char *method, const char *path) {
         return strcmp(pattern + 1, path) == 0;
 
     size_t len = strlen(pattern);
-    char prefix[1025]; /* px_path accepts at most 1024 bytes. */
+    char prefix[1025]; /* proxy_path accepts at most 1024 bytes. */
     if (len < 3 || len - 2 >= sizeof(prefix) || pattern[len - 2] != '/' || pattern[len - 1] != '*')
         return 0;
 
     size_t base_len = len - 2;
     memcpy(prefix, pattern, base_len);
     prefix[base_len] = '\0';
-    return px_path(prefix) && strncmp(path, pattern, base_len + 1) == 0;
+    return proxy_path(prefix) && strncmp(path, pattern, base_len + 1) == 0;
 }

@@ -1,0 +1,78 @@
+namespace codemode
+
+priv fn module_host(op: u64, epoch: u64, request: str = "") -> Result<(),str> needs { Native } {
+    let buffer = std.bytes.Bytes.zeroed(4096)
+    let n = Native.code_modules(op, epoch, std.bytes.of_str(request), mut buffer.slice_mut(0, buffer.len()))
+    if n == 1 && buffer.view_range(0, 1)[0] == '+' { return .Ok(()) }
+    if n < 2 || n > buffer.len() || buffer.view_range(0, 1)[0] != '-' { return .Err("skill code module host unavailable") }
+    .Err(buffer.to_str_range(1, n) catch { _ => "invalid skill code module diagnostic" })
+}
+
+pub fn skill_module_policy(epoch: u64, roster: str, run: agents.profile.SkillRun, yolo: bool) -> Result<(),str> needs { Native } {
+    if epoch == 0 { return .Ok(()) }
+    let project = run.allow_project_code || yolo
+    module_host(0, epoch, "{\"roster\":$roster,\"project\":$project}")
+}
+
+priv fn admit_skill_module(epoch: u64, doc: agents.profile.SkillDoc) -> Result<bool,str> needs { Native } {
+    let .Some(code) = doc.code else { return .Ok(false) }
+    if epoch == 0 { return .Ok(false) }
+    let root = std.path.parent(doc.source_path) catch { _ => return .Err("skill code module root unavailable") }
+    let root_wire = std.json.encode(root)
+    let name = std.json.encode(doc.name)
+    let entry = std.json.encode(code.entry)
+    let paths = std.json.encode(code.files)
+    let types = std.json.encode(code.types)
+    let deps = std.json.encode(code.dependencies)
+    // Origin comes from registry roots, never from the skill's frontmatter.
+    let installed = doc.source == "user" || doc.source == "builtin"
+    module_host(1, epoch, "{\"root\":$root_wire,\"name\":$name,\"entry\":$entry,\"files\":$paths,\"types\":$types,\"tools\":$deps,\"installed\":$installed}")?
+    .Ok(true)
+}
+
+pub fn skill_module_dispatch(run: agents.profile.SkillRun, name: str, args: str, epoch: u64) -> Result<str,str> needs { Native } {
+    if epoch == 0 || name != "activate_skill" || !skills.runtime_available(run) { return skills.dispatch(run, name, args) }
+    match skills.model_activation(run, args) {
+        .Err(receipt) => .Ok(receipt.clone()),
+        .Ok((doc, prompt)) => {
+            let admitted = admit_skill_module(epoch, doc)?
+            let text = skills.render_model_activation(doc, prompt)?
+            .Ok("$text${skills.code_activation_note(doc, admitted)}")
+        },
+    }
+}
+
+pub fn skill_module_preload(epoch: u64, run: agents.profile.SkillRun) -> Result<str,str> needs { Native } {
+    let instructions = ""
+    for doc in run.preloaded_code {
+        let admitted = admit_skill_module(epoch, doc)?
+        instructions.push(skills.code_activation_note(doc, admitted))
+    }
+    .Ok(instructions)
+}
+
+priv fn chat_skill_module_preload(epoch: u64, run: agents.profile.SkillRun) -> str
+needs { Native, std.sys.Stdio } {
+    if run.preloaded_code.is_empty() || epoch == 0 || module_host(4, epoch).is_err() { return "" }
+    match skill_module_preload(epoch, run) {
+        .Ok(notes) => notes.clone(),
+        .Err(error) => {
+            std.sys.Stdio.eprintln("warning: skills preloading failed: $error")
+            ""
+        },
+    }
+}
+
+// Only the explicit /skills run overlay enters here. Recover its skill from
+// the authored (not prompt-expanded) user turn, not from provider arguments.
+priv fn chat_skill_module(s: app.chat.State) -> Option<agents.profile.SkillDoc> {
+    if s.history.is_empty() { return .None }
+    let row = s.history[s.history.len() - 1]
+    if row.role != "user" { return .None }
+    let name = tui.chat.skill_invocation_name(row.authored)
+    if name.is_empty() { return .None }
+    match skills.find(s.skill_run.catalog.view_of(), name) {
+        .Ok(doc) => if doc.code.is_some() { .Some(doc.clone()) } else { .None },
+        .Err(_) => .None,
+    }
+}

@@ -7,8 +7,8 @@ from opencode_fixture import OC, gem
 
 
 def check(binary):
-    key = "synthetic-a16-opencode-direct-key"
-    custom = "synthetic-a16-direct-header"
+    key = "synthetic-opencode-direct-key"
+    custom = "synthetic-direct-header"
     reply = "Synthetic direct Gemini reply."
     with OC(binary) as f:
         f.config.write_text(

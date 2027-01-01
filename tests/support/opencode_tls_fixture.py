@@ -15,7 +15,7 @@ from test_delegated_catalog_tagfile import fixture_tls
 def scoped_tls(binary):
     """Yield OC's normal fixture API with an HTTPS URL and fixture-only CA."""
     with ExitStack() as stack:
-        root = Path(stack.enter_context(TemporaryDirectory(prefix='b8jt-', dir='/tmp')))
+        root = Path(stack.enter_context(TemporaryDirectory(prefix='tl-')))
         context, cert = fixture_tls(root, dict(HOME=str(root), TMPDIR=str(root), PATH=os.defpath))
 
         def secure_peer(address, handler):

@@ -10,7 +10,7 @@ MARKDOWN = [
     '\n- 東京: 37 ms\n\n',
     '```csv\nregion,p95\nZürich,42\n```',
 ]
-EXPECTED = (''.join(MARKDOWN) + '\n').encode('utf-8')
+EXPECTED = (''.join(MARKDOWN) + '\n\n').encode('utf-8')
 FILE = 'latency.csv'
 FILE_BODY = 'fixture-region,51'
 
@@ -29,9 +29,11 @@ def check(mode, *, tty=False, read=False):
         turns[-1] = [*MARKDOWN, '\n']
     with Ask(args=args, turns=turns, files=files, tty=tty, cols=20) as s:
         assert s.finish() == 0, (mode, tty, s.stdout, s.stderr)
-        expected = (EXPECTED + b'\n').replace(b'\n', b'\r\n') if tty else EXPECTED
-        # Raw bytes, not s.text: catch ANSI, CR, dropped Markdown markers,
-        # wrapping, banners, progress or status text, and excess newlines.
+        expected = EXPECTED.replace(b'\n', b'\r\n') if tty else EXPECTED
+        if read and '--porcelain' not in mode:
+            expected = b'\x1b[38;2;79;185;101m\xe2\x97\x8f\x1b[0m read_file(latency.csv)\n\n' + expected
+        # Keep exact Markdown bytes while distinguishing human progress from
+        # script-facing porcelain output.
         assert s.stdout == expected, (mode, tty, s.stdout, expected)
         assert s.stderr == b'', (mode, tty, s.stderr)
         assert len(s.requests) == len(turns), (mode, s.requests)
@@ -40,7 +42,7 @@ def check(mode, *, tty=False, read=False):
             assert result['role'] == 'tool' and f'1: {FILE_BODY}' in result['content'], result
 
 
-# A completed tool call must not contaminate redirected output in any mode.
+# Go adds a plain progress row unless --porcelain suppresses it.
 for flags in ((), ('--text',), ('-t',), ('--porcelain',)):
     check(flags, read=True)
 

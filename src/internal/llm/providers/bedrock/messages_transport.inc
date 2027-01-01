@@ -6,7 +6,7 @@ uint64_t term_bedrock_messages_submit(const uint8_t *mount,size_t ml,const uint8
     if (!bedrock_responses_bind_mount(mount,ml,0) || !len || len>GPT_LIMIT || memchr(wire,0,len) ||
         !sl || sl>=sizeof pv.copilot.invoke || memchr(suffix,0,sl) ||
         !n || n!=strlen(pv.copilot.id) || memcmp(id,pv.copilot.id,n) ||
-        !pv_allowed(pv.entry,pv.copilot.id) || !pv_allowed(pv.entry,pv.delegated.model)) return 0;
+        !provider_allowed(pv.entry,pv.copilot.id) || !provider_allowed(pv.entry,pv.delegated.model)) return 0;
     if (ml) {
         char *escaped=curl_easy_escape(NULL,pv.copilot.id,(int)n);
         if (!escaped) return 0;
@@ -23,6 +23,6 @@ uint64_t term_bedrock_messages_submit(const uint8_t *mount,size_t ml,const uint8
     pv.copilot.stage=SCOPED_HTTP_POST;
     int ok=delegated_http(DELEGATED_STREAM,url,body);
     free(body);
-    if (!ok) pv_cancel();
+    if (!ok) provider_cancel();
     return ok;
 }

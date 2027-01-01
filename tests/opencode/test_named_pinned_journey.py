@@ -217,7 +217,7 @@ def ask(source, route, *, read=False):
         # DeepSeek also exercises the configured named default, not only -p.
         selector = [] if read else ['-p', fx.selector]
         with watch_effect(note, opens=True) as drain:
-            result = fx.run('ask', '--text', '--no-session', '--no-search', '--skills', 'none',
+            result = fx.run('ask', '--porcelain', '--no-session', '--no-search', '--skills', 'none',
                             '--approval', 'prompt', '--tools', 'read_file' if read else 'none',
                             *selector, prompt)
             opened = drain()
@@ -228,7 +228,7 @@ def ask(source, route, *, read=False):
         if read:
             assert opened and all(mask == 0x20 for mask in opened), 'expected actual file access without a write'
             follow, = followups
-            assert tool_names(first) == tool_names(follow) == {'read_file'}
+            assert tool_names(first) == tool_names(follow) == {'read_file', 'manage_workspace'}
             assert follow['messages'][:-2] == first['messages'], 'continuation lost the original turn'
             assert receipt(follow['messages'], call_id, 'read_file', READ_ARGS).rstrip('\n') == f'2: {witness}'
             assert outside not in json.dumps(follow, ensure_ascii=False)

@@ -163,7 +163,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="blood-a33-catalogpolicy-") as tmp, Fixture() as server:
+    with tempfile.TemporaryDirectory(prefix="blood-catalogpolicy-") as tmp, Fixture() as server:
         worker = threading.Thread(target=server.serve_forever, args=(0.02,))
         worker.start()
         try:

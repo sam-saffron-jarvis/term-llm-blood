@@ -19,71 +19,163 @@ pub fn board_defs(tools: [str]) -> str {
     out
 }
 
-// Seed the shared board before any worker launches. Quote only the host-resolved
-// agent name; model identifiers, system instructions and prompts are not shared.
-pub fn board_seed(members: [Ready]) -> Result<bool,str> needs { Native } {
-    let prefix = "Swarm roster: "
-    let message = prefix.clone()
-    for member in members {
-        let entry = "${member.id}=${std.json.encode(member.agent)}"
-        if std.text.char_count(entry) + prefix.len() > 1000 || entry.len() + prefix.len() > 4000 {
-            return .Err("swarm roster entry exceeds board limit")
+pub fn board_suffix(id: str, agent: str, total: u64, tool_names: [str]) -> str {
+    if tool_names.is_empty() { return "" }
+    let text = "Swarm member ID: $id (agent ${std.json.encode(agent)}); $total members total."
+    for name in tool_names {
+        match name {
+            "board_read" => text.push("\nUse board_read for the roster and updates. Do not wait for everyone: peers may be queued."),
+            "board_post" => text.push("\nUse board_post for brief coordination (work claims, blockers, useful findings), not secrets or final answers. The session owner has read-only access to worker posts in web Activity while the runtime retains them. Send your final answer to the caller."),
+            _ => (),
         }
-        if message.len() > prefix.len() {
-            if std.text.char_count(message) + 2 + std.text.char_count(entry) > 1000 ||
-                message.len() + 2 + entry.len() > 4000 {
-                let _ = native("board_post", message, 0)?
-                message = prefix.clone()
-            } else { message.push(", ") }
-        }
-        message.push(entry)
     }
-    if message.len() > prefix.len() { let _ = native("board_post", message, 0)? }
+    text
+}
+
+// Only trusted launch code owns a board descriptor; tool arguments cannot
+// provide a descriptor, an author or a member's read cursor.
+priv fn board_native(op: str, fd: i32, payload: str, value: u64) -> Result<str,str> needs { Native } {
+    let cap = if op == "r" { NATIVE_PACKET_CAP } else { 256u64 }
+    let out = std.bytes.Bytes.zeroed(cap)
+    let n = Native.board(std.bytes.of_str(op), fd, std.bytes.of_str(payload), value, mut out.slice_mut(0, cap))
+    if n == 0 || n > cap { return .Err("invalid native swarm board response length") }
+    packet_bounded(out.view_range(0, n), cap)
+}
+
+pub fn board_open() -> Result<i32,str> needs { Native } {
+    let text = board_native("o", -1, "", 0)?
+    let fd = std.num.parse_u64(text) catch { _ => return .Err("invalid swarm board descriptor") }
+    if fd > 2147483647 { return .Err("invalid swarm board descriptor") }
+    .Ok(fd.to_i32())
+}
+
+pub fn board_close(fd: i32) -> Result<str,str> needs { Native } {
+    board_native("c", fd, "", 0)
+}
+
+pub fn board_post_count(fd: i32) -> Result<u64,str> needs { Native } {
+    let text = board_native("n", fd, "", 0)?
+    let count = std.num.parse_u64(text) catch { _ => return .Err("invalid swarm board count") }
+    .Ok(count)
+}
+
+priv const ROSTER_PREFIX: str = "Swarm roster: "
+
+priv fn board_system(fd: Option<i32>, message: str) -> Result<str,str> needs { Native } {
+    if fd is .Some(value) { return board_native("p", value, message, 0) }
+    native("board_post", message, 0)
+}
+
+// Seed before any worker launches. Never share prompts, system instructions or
+// model selectors. Keep the same split-at-entry rule as Go.
+priv fn board_seed_entry(fd: Option<i32>, id: str, agent: str, mut message: str) -> Result<bool,str> needs { Native } {
+    let entry = "$id=${std.json.encode(agent)}"
+    let size = std.text.char_count(entry)
+    if size + ROSTER_PREFIX.len() > 1000 { return .Err("swarm roster entry exceeds board limit") }
+    if message.len() > ROSTER_PREFIX.len() {
+        if std.text.char_count(message) + 2 + size > 1000 {
+            let _ = board_system(fd, message)?
+            message = ROSTER_PREFIX.clone()
+        } else { message.push(", ") }
+    }
+    message.push(entry)
     .Ok(true)
 }
 
+priv fn board_seed_ready(fd: Option<i32>, members: [Ready]) -> Result<bool,str> needs { Native } {
+    let message = ROSTER_PREFIX.clone()
+    for member in members { let _ = board_seed_entry(fd, member.id, member.agent, mut message)? }
+    if message.len() > ROSTER_PREFIX.len() { let _ = board_system(fd, message)? }
+    .Ok(true)
+}
+
+pub fn board_seed(members: [Ready]) -> Result<bool,str> needs { Native } {
+    board_seed_ready(.None, members)
+}
+
+pub fn board_seed_fd(fd: i32, members: [Ready]) -> Result<bool,str> needs { Native } {
+    board_seed_ready(.Some(fd), members)
+}
+
+pub fn board_seed_members(fd: i32, members: [Member]) -> Result<bool,str> needs { Native } {
+    let message = ROSTER_PREFIX.clone()
+    let board: Option<i32> = .Some(fd)
+    for member in members { let _ = board_seed_entry(board, member.id, member.agent, mut message)? }
+    if message.len() > ROSTER_PREFIX.len() { let _ = board_system(board, message)? }
+    .Ok(true)
+}
+
+priv fn board_exit_message(id: str, failed: bool) -> str {
+    let status = if failed { "failed" } else { "succeeded" }
+    "Swarm member $id exited ($status)."
+}
+
+priv fn board_exit(id: str, failed: bool) -> Result<str,str> needs { Native } {
+    board_system(.None, board_exit_message(id, failed))
+}
+
+pub fn board_exit_fd(fd: i32, member: u64, failed: bool) -> Result<str,str> needs { Native } {
+    if member == 0 || member > 128 { return .Err("invalid swarm board author") }
+    let id = if member < 10 { "w0$member" } else { "w$member" }
+    board_system(.Some(fd), board_exit_message(id, failed))
+}
+
+priv const BOARD_OBJECT_ERROR: str = "arguments must be a JSON object"
+
 priv fn board_post_args(args: str) -> Result<str,str> fails { std.json.Bad, providers.opencompat.ChatEncodeError } {
-    if providers.opencompat.chat_check_fragment(args)? != .Object { return .Err(BOARD_INVALID) }
+    if providers.opencompat.chat_check_fragment(args)? != .Object { return .Err(BOARD_OBJECT_ERROR) }
     let fields = std.json.Cursor.new(args)
-    let .Some(field) = fields.next_field()? else { return .Err(BOARD_INVALID) }
-    if field.key_str()? != "message" || field.value.kind()? != .Str { return .Err(BOARD_INVALID) }
-    let message = field.value.as_str()?
-    if fields.next_field()?.is_some() { return .Err(BOARD_INVALID) }
-    if message.len() > 4000 || std.text.char_count(message) > 1000 {
+    let message: Option<str> = .None
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key != "message" { return .Err("unknown argument ${std.json.encode(key)}") }
+        if message.is_some() { return .Err(BOARD_INVALID) }
+        if field.value.kind()? != .Str { return .Err("message must be a string") }
+        message = .Some(field.value.as_str()?)
+    }
+    let .Some(text) = message else { return .Err("message must be a string") }
+    if llm.engine.tool_args_go_trim(text).is_empty() { return .Err("board message must not be blank") }
+    if text.len() > 4000 || std.text.char_count(text) > 1000 {
         return .Err("board message must be at most 1000 characters")
     }
-    if message.contains("\0") || llm.engine.tool_args_go_trim(message).is_empty() {
-        return .Err("board message must not be blank or contain NUL")
+    if text.contains("\0") { return .Err("board message must not contain NUL") }
+    .Ok(text)
+}
+
+priv fn board_number(value: std.json.Cursor, key: str) -> Result<i64,str> fails { std.json.Bad } {
+    let message = "$key must be a non-negative integer"
+    if value.kind()? != .Number { return .Err(message) }
+    for byte in value.raw()? {
+        if byte == '.' || byte == 'e' || byte == 'E' { return .Err(message) }
     }
-    .Ok(message.clone())
+    let number = value.as_i64() catch { _ => return .Err(message) }
+    if number < 0 { return .Err(message) }
+    .Ok(number)
 }
 
 priv fn board_read_args(args: str, cursor: u64) -> Result<(u64,u64),str> fails { std.json.Bad, providers.opencompat.ChatEncodeError } {
-    if providers.opencompat.chat_check_fragment(args)? != .Object { return .Err(BOARD_INVALID) }
+    if providers.opencompat.chat_check_fragment(args)? != .Object { return .Err(BOARD_OBJECT_ERROR) }
     let fields = std.json.Cursor.new(args)
     let after = cursor
     let wait_ms: u64 = 0
     let have_after = false
     let have_wait = false
     while (fields.next_field()?) is .Some(field) {
-        if field.value.kind()? != .Number { return .Err(BOARD_INVALID) }
-        for byte in field.value.raw()? {
-            if byte == '.' || byte == 'e' || byte == 'E' { return .Err(BOARD_INVALID) }
-        }
-        let value = field.value.as_i64()?
-        if value < 0 { return .Err(BOARD_INVALID) }
-        match field.key_str()? {
+        let key = field.key_str()?
+        match key {
             "after" => {
                 if have_after { return .Err(BOARD_INVALID) }
                 have_after = true
-                after = value.to_u64()
+                after = (board_number(field.value, key)?)?.to_u64()
             },
             "wait_ms" => {
-                if have_wait || value > 5000 { return .Err(BOARD_INVALID) }
+                if have_wait { return .Err(BOARD_INVALID) }
                 have_wait = true
+                let value = (board_number(field.value, key)?)?
+                if value > 5000 { return .Err("wait_ms must be between 0 and 5000") }
                 wait_ms = value.to_u64()
             },
-            _ => return .Err(BOARD_INVALID),
+            _ => return .Err("unknown argument ${std.json.encode(key)}"),
         }
     }
     .Ok((after, wait_ms))
@@ -114,12 +206,13 @@ needs { std.sys.Clock, std.sys.Signals } {
     .Ok(true)
 }
 
-priv fn board_read(watcher: std.sys.SignalWatcher, after: u64, wait_ms: u64, mut cursor: u64, deadline: u64) -> Result<str,str>
+priv fn board_read(watcher: std.sys.SignalWatcher, fd: Option<i32>, after: u64, wait_ms: u64, mut cursor: u64, deadline: u64) -> Result<str,str>
 needs { Native, std.sys.Clock, std.sys.Signals } {
     let wait_until = std.sys.Clock.now() + wait_ms * 1000000
     loop {
         let _ = board_check(watcher, deadline)?
-        let page = native("board_read", "", after)?
+        let page = if fd is .Some(value) { board_native("r", value, "", after)? }
+                   else { native("board_read", "", after)? }
         let last = (board_page_last(page, after) catch { _ => .Err("invalid swarm board page") })?
         let _ = board_check(watcher, deadline)?
         if last > after {
@@ -133,36 +226,53 @@ needs { Native, std.sys.Clock, std.sys.Signals } {
         let until = if deadline == 0 { wait_until } else { std.num.min(wait_until, deadline) }
         if now >= until { return .Err("swarm member deadline exceeded") }
         let ms = std.num.max(1u64, std.num.min(25u64, (until - now) / 1000000))
-        let _ = native("pause", "", ms)?
+        if fd.is_some() { std.time.sleep(std.time.millis(ms.to_i64())) }
+        else { let _ = native("pause", "", ms)? }
     }
 }
 
 pub fn board_validate(name: str, args: str) -> Result<bool,str> {
     match name {
-        "board_post" => { let _ = (board_post_args(args) catch { _ => .Err(BOARD_INVALID) })? },
-        "board_read" => { let _ = (board_read_args(args, 0) catch { _ => .Err(BOARD_INVALID) })? },
+        "board_post" => { let _ = (board_post_args(args) catch { _ => .Err(BOARD_OBJECT_ERROR) })? },
+        "board_read" => { let _ = (board_read_args(args, 0) catch { _ => .Err(BOARD_OBJECT_ERROR) })? },
         _ => return .Err(BOARD_INVALID),
     }
     .Ok(true)
 }
 
-pub fn board_call_until(watcher: std.sys.SignalWatcher, job: Job, name: str, args: str, mut cursor: u64, deadline: u64) -> Result<str,str>
+priv fn board_call(watcher: std.sys.SignalWatcher, fd: Option<i32>, member: u64, tool_names: [str], name: str, args: str, mut cursor: u64, deadline: u64) -> Result<str,str>
 needs { Native, std.sys.Clock, std.sys.Signals } {
     let enabled = false
-    for tool in job.tools.view_of() { if name == tool { enabled = true; break } }
+    for tool_name in tool_names { if tool_name == name { enabled = true; break } }
     if !enabled { return .Err("unadvertised swarm board tool") }
     match name {
         "board_post" => {
-            let message = (board_post_args(args) catch { _ => .Err(BOARD_INVALID) })?
+            let message = (board_post_args(args) catch { _ => .Err(BOARD_OBJECT_ERROR) })?
             let _ = board_check(watcher, deadline)?
-            // System author 0 is reserved for the parent roster seed.
-            if job.member == 0 || job.member > 128 { return .Err("invalid swarm board author") }
-            native("board_post", message, job.member)
+            // System author 0 is reserved for host announcements.
+            if member == 0 || member > 128 { return .Err("invalid swarm board author") }
+            if fd is .Some(value) { board_native("p", value, message, member) }
+            else { native("board_post", message, member) }
         },
         "board_read" => {
-            let (after, wait_ms) = (board_read_args(args, cursor) catch { _ => .Err(BOARD_INVALID) })?
-            board_read(watcher, after, wait_ms, mut cursor, deadline)
+            let (after, wait_ms) = (board_read_args(args, cursor) catch { _ => .Err(BOARD_OBJECT_ERROR) })?
+            board_read(watcher, fd, after, wait_ms, mut cursor, deadline)
         },
         _ => .Err("unadvertised swarm board tool"),
+    }
+}
+
+pub fn board_call_until(watcher: std.sys.SignalWatcher, job: Job, name: str, args: str, mut cursor: u64, deadline: u64) -> Result<str,str>
+needs { Native, std.sys.Clock, std.sys.Signals } {
+    board_call(watcher, .None, job.member, job.tools.view_of(), name, args, mut cursor, deadline)
+}
+
+pub fn board_call_fd_until(watcher: std.sys.SignalWatcher, fd: i32, member: u64, tool_names: [str], name: str, args: str, mut cursor: u64, deadline: u64) -> Result<str,str>
+needs { Native, std.sys.Clock, std.sys.Signals } {
+    match board_call(watcher, .Some(fd), member, tool_names, name, args, mut cursor, deadline) {
+        .Ok(text) => .Ok(text.clone()),
+        .Err("interrupted") => .Err("interrupted"),
+        .Err("swarm member deadline exceeded") => .Err("swarm member deadline exceeded"),
+        .Err(message) => .Err("$name: $message"),
     }
 }

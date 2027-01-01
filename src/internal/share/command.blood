@@ -1,0 +1,242 @@
+namespace share
+
+pub const PROTOCOL: str = "term-llm-share"
+
+@derive(std.Json)
+pub struct Settings {
+    provider: str = "github",
+    command: Vec<str> = [],
+    timeout: str = "120s",
+}
+
+@derive(std.Json)
+pub struct Provider {
+    id: str,
+    name: str,
+    help: str = "",
+}
+
+@derive(std.Json)
+pub struct Capabilities {
+    protocol: str,
+    version: u64,
+    provider: Provider,
+    operations: Vec<str>,
+    visibilities: Vec<str>,
+    default_visibility: str,
+    notes: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct File {
+    name: str = "index.html",
+    media_type: str = "text/html; charset=utf-8",
+    role: str = "entrypoint",
+}
+
+@derive(std.Json)
+pub struct Request {
+    protocol: str = PROTOCOL,
+    version: u64 = 1,
+    request_id: str,
+    @std.Json(omit_empty)
+    id: str = "",
+    title: str,
+    description: str,
+    visibility: str,
+    entrypoint: str = "index.html",
+    files: Vec<File> = [File {}],
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    protocol: str,
+    version: u64,
+    id: str,
+    url: str,
+    source_url: str = "",
+    visibility: str,
+}
+
+pub fn visibility(value: str) -> bool {
+    value == "public" || value == "unlisted" || value == "private"
+}
+
+pub fn valid_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 256 { return false }
+    for c in std.bytes.of_str(value) {
+        if c < 33 || c > 126 { return false }
+    }
+    true
+}
+
+priv fn display_ok(value: str, limit: u64) -> bool {
+    if value.len() > limit { return false }
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || tui.chat.key_hidden(c) { return false }
+    }
+    true
+}
+
+priv fn capabilities_ok(value: Capabilities) -> bool {
+    if value.protocol != PROTOCOL || value.version != 1 || !valid_id(value.provider.id) ||
+        value.provider.id == "github" || value.provider.id.len() > 64 || value.operations.len() > 2 || value.provider.name.trim().is_empty() || !display_ok(value.provider.name, 128) ||
+        !display_ok(value.provider.help, 2048) || value.notes.len() > 16 || !value.operations.contains("create") ||
+        !value.visibilities.contains(value.default_visibility) || value.visibilities.len() > 3 { return false }
+    for i in 0..value.operations.len() {
+        let operation = value.operations[i]
+        if operation != "create" && operation != "update" { return false }
+        for seen in 0..i { if value.operations[seen] == operation { return false } }
+    }
+    for i in 0..value.visibilities.len() {
+        let entry = value.visibilities[i]
+        if !visibility(entry) { return false }
+        for seen in 0..i { if value.visibilities[seen] == entry { return false } }
+    }
+    for note in value.notes.view_of() { if note.trim().is_empty() || !display_ok(note, 1024) { return false } }
+    true
+}
+
+pub fn url_ok(value: str) -> bool {
+    if value.is_empty() || !display_ok(value, 2048) { return false }
+    for c in value.chars() { if slash_space(c) { return false } }
+    let base: u64 = if value.starts_with("https://") { 8 } else if value.starts_with("http://") { 7 } else { return false }
+    let end = base
+    while end < value.len() && value.byte(end) != '/' && value.byte(end) != '?' && value.byte(end) != '#' {
+        if value.byte(end) == '@' || value.byte(end) == '\\' { return false }
+        end += 1
+    }
+    if end == base { return false }
+    let url = std.url.parse(value) catch { _ => return false }
+    if url.host.is_empty() || !url.userinfo.is_empty() { return false }
+    url.scheme == "https" || (url.scheme == "http" && (url.host == "127.0.0.1" || url.host == "[::1]" || url.host == "localhost" || url.host == "localhost."))
+}
+
+priv fn slash_space(c: u32) -> bool {
+    c == 32 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+pub fn timeout(value: str) -> Result<u64,str> {
+    let value = value.trim()
+    if value.is_empty() { return .Ok(120000000000) }
+    let invalid = "Share unavailable: share.timeout must be a positive duration no greater than 600s."
+    let start: u64 = if value.starts_with("+") { 1 } else { 0 }
+    let total: f64 = 0.0
+    while start < value.len() {
+        let end = start
+        while end < value.len() && ((value.byte(end) >= '0' && value.byte(end) <= '9') || value.byte(end) == '.') { end += 1 }
+        if end == start { return .Err(invalid) }
+        let count = std.num.parse_f64(value[start..end]) catch { _ => return .Err(invalid) }
+        let unit = end
+        while end < value.len() && !((value.byte(end) >= '0' && value.byte(end) <= '9') || value.byte(end) == '.') { end += 1 }
+        let scale: f64 = match value[unit..end] {
+            "ns" => 1.0,
+            "us" | "µs" | "μs" => 1000.0,
+            "ms" => 1000000.0,
+            "s" => 1000000000.0,
+            "m" => 60000000000.0,
+            "h" => 3600000000000.0,
+            _ => return .Err(invalid),
+        }
+        total += count * scale
+        if total > 600000000000.0 { return .Err(invalid) }
+        start = end
+    }
+    if total < 1.0 { .Err(invalid) } else { .Ok(total.to_u64()) }
+}
+
+// Resolve before switching to the share bundle directory. Only the explicit
+// config may select an executable, never a provider response or transcript.
+pub fn resolve(settings: Settings) -> Result<Vec<str>,str> needs { std.sys.Env, std.sys.Fs } {
+    let provider = std.text.lower(settings.provider.trim())
+    if provider.is_empty() || provider == "github" {
+        return .Err("Share unavailable: GitHub publishing is not configured in native chat. Set share.provider to command and configure share.command.")
+    }
+    if provider != "command" || settings.command.is_empty() || settings.command.len() > 64 || settings.command[0].trim().is_empty() {
+        return .Err("Share unavailable: configure share.provider: command and share.command as executable arguments.")
+    }
+    for arg in settings.command.view_of() {
+        if arg.len() > 4096 || arg.contains("\0") { return .Err("Share unavailable: invalid share helper arguments.") }
+    }
+    let argv = settings.command.clone()
+    let program = std.sys.which(argv[0], .BinaryOnly) ?? return .Err("Share unavailable: share helper executable was not found.")
+    if !program.starts_with("/") { return .Err("Share unavailable: use an absolute executable or an absolute PATH entry.") }
+    argv[0] = move program
+    .Ok(move argv)
+}
+
+priv fn exchange(argv: [str], operation: str, cwd: str, wire: str, ns: u64) -> Result<str,str>
+needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.arg(mut cmd, operation)
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    std.sys.timeout(mut cmd, ns)
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, opts) catch { _ => return .Err("Could not start share helper") }
+    let line = "$wire\n"
+    let output = exchange_io(mut child, line, ns)
+    // Abort also handles the already-exited case without leaking descriptors.
+    std.sys.IoChild.abort(move child)
+    output
+}
+
+priv fn exchange_io(mut child: std.sys.IoChild, input: str, ns: u64) -> Result<str,str> needs { std.sys.Process } {
+    let failed = "Share helper did not complete successfully"
+    child.write_all(std.bytes.of_str(input)) catch { _ => return .Err(failed) }
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    while true {
+        let count = child.read_stdout_within(mut output, ns) catch { _ => return .Err(failed) }
+        if output.len() > 1048576 { return .Err("Share helper output exceeded 1 MiB") }
+        if count == 0 { break }
+    }
+    let status = child.wait_within(ns) catch { _ => return .Err(failed) }
+    if status != .Some(std.sys.Exit.Code { code: 0 }) { return .Err(failed) }
+    let text = output.to_str() catch { _ => return .Err("Invalid share helper response") }
+    .Ok(text)
+}
+
+pub fn request_id() -> Result<str,str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => return .Err("Could not generate share request identity") }
+    .Ok(std.enc.hex_str(bytes.view_of()))
+}
+
+pub fn capabilities(argv: [str]) -> Result<Capabilities,str> needs { std.sys.Process, std.sys.Random } {
+    let id = request_id()?
+    let wire = "{\"protocol\":\"$PROTOCOL\",\"version\":1,\"request_id\":\"$id\"}"
+    let response = exchange(argv, "capabilities", "", wire, 10000000000)?
+    let value = std.json.decode<Capabilities>(response) catch { _ => return .Err("Provider returned invalid capabilities") }
+    if !capabilities_ok(value) { return .Err("Provider returned invalid capabilities") }
+    .Ok(value)
+}
+
+pub fn publish(argv: [str], caps: Capabilities, req: Request, dir: str, ns: u64) -> Result<Receipt,str> needs { std.sys.Process } {
+    let operation = if req.id.is_empty() { "create" } else { "update" }
+    let response = exchange(argv, operation, dir, std.json.encode(req), ns)?
+    let receipt = std.json.decode<Receipt>(response) catch { _ => return .Err("Share helper returned an invalid result") }
+    if receipt.protocol != PROTOCOL || receipt.version != 1 || !valid_id(receipt.id) || !url_ok(receipt.url) ||
+        (!receipt.source_url.is_empty() && !url_ok(receipt.source_url)) || !caps.visibilities.contains(receipt.visibility) {
+        return .Err("Share helper returned an invalid result")
+    }
+    .Ok(receipt)
+}
+
+test "share command duration is bounded and accepts combined units" {
+    assert timeout("1m30.5s") == .Ok(90500000000)
+    assert timeout("600s") == .Ok(600000000000)
+    assert timeout("601s").is_err() && timeout("0s").is_err() && timeout("-5s").is_err()
+    assert timeout("10").is_err() && timeout("bad").is_err()
+}
+
+
+test "share helper responses reject relative and credential URLs" {
+    assert url_ok("https://example.invalid/transcript")
+    assert url_ok("http://[::1]:8123/fixture")
+    assert url_ok("http://127.0.0.1:8123/fixture")
+    assert !url_ok("http://example.invalid/transcript")
+    assert !url_ok("https:example.invalid/transcript")
+    assert !url_ok("https:///example.invalid/transcript")
+    assert !url_ok("https://@example.invalid/transcript")
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A43: a resumed ask adds its measured delta to exactly one v87 session."""
+"""A resumed ask adds its measured delta to exactly one v87 session."""
 
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -14,10 +14,10 @@ from threading import Thread
 
 MODEL = "fixture-local"
 TURNS = (
-    ("A43 orchard question", "A43 orchard answer", (120, 30)),
-    ("A43 meadow question", "A43 meadow answer", (205, 11)),
-    ("A43 woodland question", "A43 woodland answer", None),
-    ("A43 river question", "A43 river answer", (0, 0)),
+    ("Orchard question", "Orchard answer", (120, 30)),
+    ("Meadow question", "Meadow answer", (205, 11)),
+    ("Woodland question", "Woodland answer", None),
+    ("River question", "River answer", (0, 0)),
 )
 SCHEMA = Path(__file__).resolve().parents[2] / "src/internal/sqliteutil/schema.inc"
 
@@ -101,7 +101,7 @@ def check(binary):
                     **usage,
                 }) + "\n")
                 return
-            chunk = {"id": "a43-resume", "model": MODEL, "object": "chat.completion.chunk"}
+            chunk = {"id": "resume", "model": MODEL, "object": "chat.completion.chunk"}
             frames = [
                 {**chunk, "choices": [{"index": 0, "delta": {
                     "role": "assistant", "content": answer,
@@ -124,7 +124,7 @@ def check(binary):
             self.end_headers()
             self.wfile.write(data)
 
-    with tempfile.TemporaryDirectory(prefix="a43-resume-") as tmp, \
+    with tempfile.TemporaryDirectory(prefix="resume-") as tmp, \
             HTTPServer(("127.0.0.1", 0), Peer) as peer:
         root = Path(tmp).resolve()
         origin = f"http://127.0.0.1:{peer.server_port}"

@@ -38,7 +38,7 @@ pub fn discover_wait(watcher: std.sys.SignalWatcher, mut wait: image.Wait) -> Re
 needs { image.Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let doc = match image.request("","",0,10000,mut wait,watcher) {
         .Ok(v) => v,
-        .Err(msg) => return .Err(msg.replace("image proxy","ChatGPT proxy").replace("image","ChatGPT")),
+        .Err(msg) => return .Err(discovery_error(msg)),
     }
     let prefix = match image.route(doc) {
         .Ok(v) => v,
@@ -47,6 +47,20 @@ needs { image.Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty
     .Ok("chatgpt:$prefix")
 }
 
+// Discovery shares the image transport, whose diagnostics name its own feature.
+priv fn discovery_error(message: str) -> str {
+    message.replace("ChatGPT image","ChatGPT").replace("image proxy","ChatGPT proxy").replace("image","ChatGPT")
+}
+
+test "ChatGPT discovery failures name the provider once" {
+    let failed = discovery_error(image.http_error(401, true))
+    assert failed.starts_with("ChatGPT proxy discovery failed (HTTP 401)") && !failed.contains("ChatGPT ChatGPT")
+    assert discovery_error("cannot reach image proxy; check it") == "cannot reach ChatGPT proxy; check it"
+}
+
+// A zero timeout is the user giving none. As in Go, the Responses POST then has
+// no total deadline, only limits on how long it may stay silent. The other
+// adapters bound a whole transfer and have no idle limit, so keep their 120 s.
 pub fn begin(mut stream: app.ask.Stream,base: str,body: str,timeout: u64,followup: bool = false) -> Result<bool,str> needs { image.Native } {
     if base.starts_with("native:/") {
         let ms = if timeout == 0 { 120000 } else { std.num.max(1,timeout/1000000) }
@@ -55,7 +69,7 @@ pub fn begin(mut stream: app.ask.Stream,base: str,body: str,timeout: u64,followu
         if base.starts_with(llm.factory.OPENCODE_NAMED_SCOPED_ROUTE) {
             // Even for known selectors, the profile key selects discovery and
             // both model ceilings. Never route an alias through providers.opencodego.begin.
-            stream.oc_named_provider = base[llm.factory.OPENCODE_NAMED_SCOPED_ROUTE.len()..].clone()
+            stream.opencode_named_provider = base[llm.factory.OPENCODE_NAMED_SCOPED_ROUTE.len()..].clone()
             let selected = providers.opencodego.request_model(body)?
             let _ = llm.factory.named_direct_check_model(stream,selected)?
             if providers.opencodego.scoped_begin(mut stream,body,selected,ms,followup)? { return .Ok(true) }
@@ -63,7 +77,7 @@ pub fn begin(mut stream: app.ask.Stream,base: str,body: str,timeout: u64,followu
         if base.starts_with(llm.factory.OPENCODE_DIRECT_ROUTE) {
             // A named custom base uses only its own availability catalog. A
             // pinned encoder can otherwise guess the wrong protocol/effort.
-            stream.oc_named_provider = base[llm.factory.OPENCODE_DIRECT_ROUTE.len()..].clone()
+            stream.opencode_named_provider = base[llm.factory.OPENCODE_DIRECT_ROUTE.len()..].clone()
             let selected = providers.opencodego.request_model(body)?
             if providers.opencodego.live_begin(mut stream,body,selected,ms)? { return .Ok(true) }
         }
@@ -85,16 +99,16 @@ pub fn begin(mut stream: app.ask.Stream,base: str,body: str,timeout: u64,followu
         let wire = if base.starts_with(llm.factory.ZEN_NAMED_DIRECT_ROUTE) {
             // Named Zen has no public metadata. Normalize only this wire;
             // preserve the launch identity for history, policy and replays.
-            stream.oc_named_provider = base[llm.factory.ZEN_NAMED_DIRECT_ROUTE.len()..].clone()
+            stream.opencode_named_provider = base[llm.factory.ZEN_NAMED_DIRECT_ROUTE.len()..].clone()
             let .Ok(request) = providers.zen.chat_body(body,true) else { return .Err("invalid direct Zen chat request") }
             let _ = llm.factory.named_direct_check_model(stream,providers.opencodego.request_model(request)?)?
             move request
         } else { body }
-        let n = image.Native.pv_begin(std.bytes.of_str(wire),ms,mut buf.slice_mut(0,buf.len()))
+        let n = image.Native.provider_begin(std.bytes.of_str(wire),ms,mut buf.slice_mut(0,buf.len()))
         return llm.factory.result(buf,n)
     }
     if !base.starts_with("chatgpt:/") { return .Err("invalid ChatGPT route") }
-    let ms = if timeout == 0 { 120000 } else { std.num.max(1,timeout/1000000) }
+    let ms = if timeout == 0 { 0 } else { std.num.max(1,timeout/1000000) }
     if image.Native.http(std.bytes.of_str(base[8..]),std.bytes.of_str(body),3,ms) != 3 {
         return .Err("could not prepare ChatGPT Responses request")
     }
@@ -106,9 +120,9 @@ pub fn begin(mut stream: app.ask.Stream,base: str,body: str,timeout: u64,followu
 pub fn pump(mut stream: app.ask.Stream, status: u64, mode: app.ask.EventMode = .General) -> Result<bool,str> needs { image.Native } {
     if stream.acp.phase != 0 { return providers.agyacp.poll(mut stream,status) }
     if !stream.delegated_pending.is_empty() { return proxyclient.poll(mut stream,status) }
-    if !stream.oc_live_pending.is_empty() { return providers.opencodego.live_poll(mut stream,status) }
-    if stream.oc_scoped_phase != 0 { return providers.opencodego.scoped_poll(mut stream,status) }
-    if !stream.oc_pending.is_empty() { return providers.opencodego.poll(mut stream,status) }
+    if !stream.opencode_live_pending.is_empty() { return providers.opencodego.live_poll(mut stream,status) }
+    if stream.opencode_scoped_phase != 0 { return providers.opencodego.scoped_poll(mut stream,status) }
+    if !stream.opencode_pending.is_empty() { return providers.opencodego.poll(mut stream,status) }
     let bytes = std.bytes.Bytes.zeroed(65536)
     let n = image.Native.gpt_read(status,mut bytes.slice_mut(0,bytes.len()))
     if n > bytes.len() {
@@ -119,6 +133,10 @@ pub fn pump(mut stream: app.ask.Stream, status: u64, mode: app.ask.EventMode = .
     if n > 0 {
         let data = bytes.to_str_range(1,n) catch { std.Malformed { .. } => return .Err("invalid ChatGPT response encoding") }
         if bytes.view_of()[0] == 45 { return .Err(data) }
+        if bytes.view_of()[0] == 126 { // "~": the POST was refused and will be sent again
+            stream.retry = retry_notice(data)
+            return .Ok(false)
+        }
         for line in data.split("\n") {
             if !line.is_empty() { let _ = app.ask.event_mode(mut stream,line,mode)? }
         }
@@ -139,28 +157,83 @@ pub fn pump(mut stream: app.ask.Stream, status: u64, mode: app.ask.EventMode = .
     .Ok(true)
 }
 
+priv fn retry_notice(wire: str) -> Option<app.ask.Retry> {
+    let parts = wire.split(" ")
+    if parts.len() != 2 { return .None }
+    let attempt = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow => return .None,
+    }
+    .Some(app.ask.Retry { attempt, wait: parts[1].clone() })
+}
+
+// Go's FormatRetryStatus for a time-budgeted retry, which names no maximum.
+priv fn retry_text(retry: app.ask.Retry) -> str {
+    let seconds = std.num.parse_f64(retry.wait) catch { std.Malformed { .. } => 0.0 }
+    let whole = (seconds + 0.5).to_u64()
+    "Retrying (${retry.attempt}), waiting ${whole}s..."
+}
+
+test "ChatGPT retry notices read like Go's" {
+    let .Some(retry) = retry_notice("2 1.600") else { assert false; return }
+    assert retry_text(retry) == "Retrying (2), waiting 2s..."
+    assert retry_notice("2").is_none() && retry_notice("x 1").is_none()
+}
+
+priv fn chat_catalog_wire(s: app.chat.State, base: str, body: str) -> Result<str,str> {
+    if !base.starts_with("chatgpt:/") || s.chatgpt_catalog.models.is_empty() { return .Ok(body.clone()) }
+    let selected = proxyclient.request_model(body)?
+    let (model, suffix_tier) = s.chatgpt_catalog.speed_aliases.get(selected) catch { _ => (selected.clone(), "") }
+    let explicit = try { std.json.Cursor.new(body).opt_field("service_tier")?.is_some() } catch { _ => false }
+    if explicit {
+        // The explicit value (including empty for standard) wins over suffix.
+        return app.chat.model_control_body(body, if model == selected { "" } else { model.clone() }, .None, false)
+    }
+    let requested = suffix_tier
+    if requested.is_empty() {
+        requested = try {
+            std.json.Cursor.new(s.model_index).field(s.provider)?.field("service_tier")?.as_str()?
+        } catch { _ => "" }
+    }
+    if requested == "fast" { requested = "priority" }
+    let supported = s.chatgpt_catalog.speed_models.get(model) catch { _ => [] }
+    if !supported.contains(requested) {
+        requested = if requested == "ultrafast" && supported.contains("priority") { "priority" } else { "" }
+    }
+    let wire_model = if selected == model { "" } else { model.clone() }
+    app.chat.model_control_body(body, wire_model, if requested.is_empty() { .None } else { .Some(move requested) }, false)
+}
+
 pub fn chat(watcher: std.sys.SignalWatcher,mut s: app.chat.State,base: str,body: str,followup: bool) -> Result<app.ask.Stream,str>
-needs { image.Native, render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals, std.os.Libc } {
+needs { image.Native, mcp.Native, session.Native, render.markdown.Parser, std.sys.Env, std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals, std.os.Libc } {
     defer { let _ = image.Native.gpt_stop() }
     let stream = app.ask.Stream { builtin_models: s.builtin_models.clone(), is_engine_turn: true }
-    let _ = begin(mut stream,base,body,s.timeout,followup)?
+    let wire = chat_catalog_wire(s, base, body)?
+    let _ = begin(mut stream,base,wire,s.timeout,followup)?
     let draw: u64 = 0
     loop {
         let sig = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("exit") }
-        if sig.is_some() { return .Err("exit") }
+        if sig.is_some() { return .Err("cancelled") }
         let now = std.sys.Clock.now()
         if s.timeout > 0 && now-s.start >= s.timeout { return .Err("chat timeout: deadline exceeded") }
+        let _ = app.serve.childlifecycle.chat_terminal_approval(watcher,mut s,if s.timeout == 0 { 0u64 } else { s.start + s.timeout })?
         if now-draw >= app.chat.TRANSFER_TICK_NS { let _ = tui.chat.draw(mut s)?; draw = now }
         let status = image.Native.step(1)
+        // The transfer holds the same deadline and may notice it first.
+        if status == 1 && s.timeout > 0 && std.sys.Clock.now()-s.start >= s.timeout { return .Err("chat timeout: deadline exceeded") }
         if status == 4 {
-            // An advanced wake can begin or finish during a bracketed paste.
-            // Keep the editor's frame across transfers; never time it out as EOF.
-            let key = if s.background_enabled { tui.chat.editor_key(mut s.paste)? } else { tui.chat.chat_key()? }
-            if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
-            if key == "<eof>" { return .Err("exit") }
-            app.chat.transfer_input(mut s,key)
+            // Keep split paste frames with the same editor across transfers.
+            let key = tui.chat.editor_key(mut s.paste)?
+            let _ = app.chat.busy_provider_input(mut s, key)?
         }
-        if pump(mut stream,status)? {
+        let done = pump(mut stream,status)?
+        tui.chat.reasoning_live(mut s, stream)
+        if std.mem.replace<Option<app.ask.Retry>>(mut stream.retry,.None) is .Some(retry) {
+            s.notice = retry_text(retry)
+        } else if done || !stream.turn.content.is_empty() {
+            if s.notice.starts_with("Retrying (") { s.notice = "" }
+        }
+        if done {
             // Only a newly resolved Copilot turn supplies a scoped budget.
             // A zero drops stale metadata; replay keeps the current turn's.
             if stream.copilot_input_limit is .Some(limit) { s.context_limit = limit }
@@ -171,37 +244,44 @@ needs { image.Native, render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.
     }
 }
 
-pub fn ask(watcher: std.sys.SignalWatcher,mut out: app.ask.Output,base: str,body: str) -> Result<app.ask.Stream,str>
+priv fn report_retry(mut out: app.ask.Output, retry: app.ask.Retry) -> bool
+needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.os.Libc } {
+    if out.flags.json {
+        if !app.ask.emit(app.ask.json_retry(out.seq,app.ask.stamp(),retry)) { return false }
+        out.seq += 1
+        return true
+    }
+    if !app.ask.clear_spin(mut out) { return false }
+    std.sys.Stdio.eprintln("\r${retry_text(retry)}")
+    true
+}
+
+pub fn ask(watcher: std.sys.SignalWatcher,mut out: app.ask.Output,base: str,body: str,followup: bool) -> Result<app.ask.Stream,str>
 needs { image.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals, std.os.Libc } {
     defer { let _ = image.Native.gpt_stop() }
     let stream = app.ask.Stream { builtin_models: out.flags.builtin_models.clone(), is_engine_turn: !out.quiet_reply }
-    let _ = begin(mut stream,base,body,out.timeout,out.turns > 1)?
-    let plain_preview = !out.quiet_reply && !out.rich && !out.flags.json &&
-        !out.flags.allow_read && out.flags.mcp.is_empty() && out.flags.local_names.is_empty() &&
-        !out.flags.code_enabled && skills.search_defs(out.flags.skill_run).is_empty()
-    // Coalesce the start of a plain stream so a terminal failure in the same
-    // burst wins over tentative text. Longer tool-free streams remain live;
-    // bytes already sent to a pipe cannot be withdrawn on a later failure.
-    let preview_at: u64 = 0
+    let _ = begin(mut stream,base,body,out.timeout,followup)?
     out.activity = std.sys.Clock.now()
     loop {
         if app.ask.interruption(watcher,out) is .Some(err) { return .Err(err) }
         if !out.web_rid.is_empty() && !app.serve.sessions.tick(mut out) { return .Err("web run interrupted") }
         if !app.ask.spin(mut out,std.sys.Clock.now()) { return .Err("cannot write progress") }
         let status = image.Native.step(if out.interactive { 1 } else { 0 })
+        // The transfer holds the same deadline and may notice it first.
+        if status == 1 && app.ask.interruption(watcher,out) is .Some(err) { return .Err(err) }
         if status == 4 {
             let key = ui.ui_key()?
             if key == "<esc>" || key == "<ctrl-c>" || key == "<eof>" { return .Err("interrupted") }
         }
         let web = !out.web_rid.is_empty()
         let done = pump(mut stream,status,if web { .WebText } else { .General })?
+        if std.mem.replace<Option<app.ask.Retry>>(mut stream.retry,.None) is .Some(retry) {
+            if !web && !out.quiet_reply && !report_retry(mut out,retry) { return .Err("cannot write progress") }
+        }
         if web && (!stream.turn.tool_calls.is_empty() || !app.serve.sessions.ws_delta(mut out,stream.turn.content)) { return .Err("web stream failed") }
         if out.quiet_reply && stream.turn.content.len() > edit.REPLY_LIMIT { return .Err("edit provider reply exceeds 256 KiB") }
-        if plain_preview && preview_at == 0 && !stream.turn.content.is_empty() {
-            preview_at = std.sys.Clock.now() + 150_000_000
-        }
-        let preview_ready = plain_preview && !done && preview_at != 0 && std.sys.Clock.now() >= preview_at
-        if !out.quiet_reply && (out.rich || out.flags.json || preview_ready) && stream.turn.tool_calls.is_empty() {
+        // Plain pipes publish only committed turns, through the shared ask renderer.
+        if !out.quiet_reply && (out.rich || out.flags.json) && stream.turn.tool_calls.is_empty() {
             if !app.ask.update(mut out, stream.turn.content,false) { return .Err("cannot write answer") }
         }
         if done { return .Ok(stream) }
@@ -212,7 +292,7 @@ pub fn info(watcher: std.sys.SignalWatcher,mut page: ui.info.Page,base: str,body
 needs { image.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals, std.os.Libc } {
     defer { let _ = image.Native.gpt_stop() }
     let stream = app.ask.Stream {}
-    if begin(mut stream,base,body,120000000000) is .Err(message) { return .Failed { message: message.clone() } }
+    if begin(mut stream,base,body,0) is .Err(message) { return .Failed { message: message.clone() } }
     loop {
         let signal = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Interrupted }
         if signal.is_some() { return .Interrupted }
@@ -232,7 +312,7 @@ pub fn exec(base: str, body: str, active: bool, spinner: bool, tint: str) -> Res
 needs { image.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Tty,std.sys.Env, std.os.Libc } {
     defer { let _ = image.Native.gpt_stop() }
     let stream = app.ask.Stream {}
-    let _ = begin(mut stream,base,body,120000000000)?
+    let _ = begin(mut stream,base,body,0)?
     let start = std.sys.Clock.now()
     let last = start
     loop {

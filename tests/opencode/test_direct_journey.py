@@ -1,4 +1,4 @@
-"""Standalone B8d direct OpenCode Go ask with an allowed local tool replay.
+"""Standalone direct OpenCode Go ask with an allowed local tool replay.
 
 Run: python3 -B tests/opencode/test_direct_journey.py /absolute/path/to/term-llm
 """
@@ -16,7 +16,7 @@ MODEL = "Future-Fixture-44-Max"
 BASE_ID = "Future-Fixture-44"
 PROMPT = "Read the second line of the synthetic fixture."
 FINAL = "Direct chat read complete."
-CALL_ID = "b8d-read-1"
+CALL_ID = "read-1"
 REASONING = "Synthetic private reasoning: inspect only the requested line."
 
 
@@ -62,11 +62,11 @@ def journey(binary):
 
         f.turns = Turns([first_turn, answer(FINAL)])
         observed = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", f"opencode-go:{MODEL}", PROMPT,
         )
         assert observed.returncode == 0, (observed.returncode, observed.stdout, observed.stderr)
-        assert observed.stdout == FINAL + "\n", observed.stdout
+        assert observed.stdout == FINAL + "\n\n", observed.stdout
         assert not f.turns
         assert all(marker not in observed.stdout + observed.stderr
                    for marker in (f.token, REASONING))
@@ -87,7 +87,7 @@ def journey(binary):
             assert body["model"] == MODEL, body
             assert not body.get("reasoning_effort"), body  # -Max is a literal, live ID.
             assert body["stream"] is True, body
-            assert [tool["function"]["name"] for tool in body["tools"]] == ["read_file"]
+            assert [tool["function"]["name"] for tool in body["tools"]] == ["manage_workspace", "read_file"]
             assert [m["content"] for m in body["messages"] if m["role"] == "user"] == [PROMPT]
         assert token not in json.dumps(first["body"], ensure_ascii=False)
 
@@ -110,16 +110,16 @@ def journey(binary):
         request_count = len(f.requests)
         next_final = "Direct chat after availability changed."
         f.turns.append(answer(next_final))
-        observed = f.run("ask", "--text", "--no-spinner", "-p", f"opencode-go:{MODEL}", PROMPT)
+        observed = f.run("ask", "--porcelain", "--no-spinner", "-p", f"opencode-go:{MODEL}", PROMPT)
         assert observed.returncode == 0, (observed.returncode, observed.stdout, observed.stderr)
-        assert observed.stdout == next_final + "\n", observed.stdout
+        assert observed.stdout == next_final + "\n\n", observed.stdout
         requests = [(r["method"], r["path"]) for r in f.requests[request_count:]]
         assert requests == [("GET", "/v1/models"), ("POST", "/v1/chat/completions")], requests
         body = f.posts[-1]["body"]
         assert body["model"] == BASE_ID and body.get("reasoning_effort") == "Max", body
         assert not f.turns and list(f.binary.parent.iterdir()) == [f.binary]
 
-    print("PASS B8d standalone: bound live selection and actual read_file replay")
+    print("PASS: standalone bound live selection and actual read_file replay")
 
 
 if __name__ == "__main__":

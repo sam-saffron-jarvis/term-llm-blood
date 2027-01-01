@@ -21,12 +21,12 @@ from test_web_agent_controls import events, finish, text_of
 
 
 PROVIDER = 'opencode-go'
-RESPONSE_MODEL = 'fixture-b8f-web-responses'
-CHAT_MODEL = 'fixture-b8f-exec-chat'
-PROXY_TOKEN = 'synthetic-b8f-shared-proxy-token'
-DIRECT_KEY = 'synthetic-b8f-shared-inactive-direct-key'
-DIRECT_HEADER = 'synthetic-b8f-shared-direct-header'
-MOUNT = '/fixture/b8f-scope'
+RESPONSE_MODEL = 'fixture-web-responses'
+CHAT_MODEL = 'fixture-exec-chat'
+PROXY_TOKEN = 'synthetic-shared-proxy-token'
+DIRECT_KEY = 'synthetic-shared-inactive-direct-key'
+DIRECT_HEADER = 'synthetic-shared-direct-header'
+MOUNT = '/fixture/scope'
 DISCOVERY = '/_proxy/client/v2/providers'
 COMMAND = 'printf fixture > must-not-run'
 
@@ -89,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class SharedFixture(Fixture):
-    """Retain the B6a short private /tmp home, workspace and server lifecycle."""
+    """Retain the web agent fixture's short private /tmp home, workspace and server lifecycle."""
 
     def _setup(self, root):
         self.scoped = []
@@ -350,7 +350,7 @@ def web_journey(fx):
             assert not opened()
             if i == 1:
                 # The running service continues from its original policy snapshot.
-                fx.config.write_text(old_config.replace(PROXY_TOKEN, 'synthetic-b8f-retarget-trap-token')
+                fx.config.write_text(old_config.replace(PROXY_TOKEN, 'synthetic-retarget-trap-token')
                                      .replace('allowed_models: [', 'allowed_models: [trap-', 1), encoding='utf-8')
         fx.config.write_text(old_config, encoding='utf-8')
 

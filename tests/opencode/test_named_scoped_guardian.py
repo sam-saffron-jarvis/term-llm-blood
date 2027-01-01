@@ -47,7 +47,8 @@ def check(binary):
         assert reviewer['model'] == scoped.REVIEWER_MODEL and not reviewer.get('tools')
         assert START in json.dumps(reviewer['messages']) and START not in json.dumps(resumed['input'])
         receipt, = [item for item in resumed['input'] if item.get('type') == 'function_call_output']
-        assert receipt['call_id'] == scoped.CALL_ID and 'Guardian: denied' in receipt['output']
+        assert receipt['call_id'] == scoped.CALL_ID
+        assert receipt['output'].startswith('Error [PERMISSION_DENIED]: guardian denied this action:'), receipt
         verify_copy(f, binary)
 
 

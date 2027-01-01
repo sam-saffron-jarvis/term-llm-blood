@@ -4,7 +4,7 @@ extern size_t openai_scoped_wire_len(const char *, json_t *);
 
 static int openai_scoped_launch(const uint8_t *model, size_t n) {
     return !reviewing && !pv.rebind && n && n==strlen(pv.copilot.launch) &&
-        !memcmp(model,pv.copilot.launch,n) && pv_delegated_mode(pv.root,pv.name)==1 &&
+        !memcmp(model,pv.copilot.launch,n) && provider_delegated_mode(pv.root,pv.name)==1 &&
         openai_scoped_config(pv.root,pv.entry,pv.copilot.launch);
 }
 
@@ -20,7 +20,7 @@ uint64_t term_openai_scoped_model(const uint8_t *model, size_t n, uint8_t *out, 
     size_t len=openai_scoped_wire_len(pv.copilot.launch,pv.entry);
     if (!len || len>=sizeof id || len>=cap) return 0;
     memcpy(id,pv.copilot.launch,len);id[len]=0;
-    if (!pv_allowed(pv.entry,pv.copilot.launch) || !pv_allowed(pv.entry,id)) return 0;
+    if (!provider_allowed(pv.entry,pv.copilot.launch) || !provider_allowed(pv.entry,id)) return 0;
     out[0]='+';
     memcpy(out+1,id,len);
     return len+1;

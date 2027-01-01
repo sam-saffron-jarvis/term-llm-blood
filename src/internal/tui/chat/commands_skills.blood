@@ -1,0 +1,77 @@
+namespace tui.chat
+
+priv fn skill_label(doc: agents.profile.SkillDoc) -> str {
+    if skill_reserved(doc.name) { return "/skills run ${doc.name}" }
+    "/${doc.name}"
+}
+
+priv fn skill_hint(doc: agents.profile.SkillDoc) -> str {
+    if doc.argument_hint.is_empty() { "" } else { " ${doc.argument_hint}" }
+}
+
+priv fn skill_list_text(s: app.chat.State) -> str {
+    let out = ""
+    let visible = false
+    for doc in s.skill_run.catalog {
+        if !doc.unsupported.is_empty() {
+            out.push("⚠ ${doc.name} · ${doc.unsupported}\n")
+            continue
+        }
+        if !doc.user_invocable { continue }
+        visible = true
+        let collision = if skill_reserved(doc.name) { " · /${doc.name} is a built-in command" } else { "" }
+        out.push("${skill_label(doc)}${skill_hint(doc)}  ${doc.description} · ${doc.source}$collision\n")
+    }
+    if !visible { out.push("No user-invocable skills are installed.\n") }
+    out.push("\nRun a skill with /<name> [arguments]. /skills show <name> shows its details.")
+    out
+}
+
+priv fn skill_show_text(doc: agents.profile.SkillDoc) -> str {
+    let invocation = if !doc.user_invocable { "model only (user-invocable: false)" }
+        else if skill_reserved(doc.name) { "${skill_label(doc)}${skill_hint(doc)} (/${doc.name} is a built-in command)" }
+        else { "${skill_label(doc)}${skill_hint(doc)}" }
+    let model = if doc.model_invocable { "yes" } else { "no (disable-model-invocation)" }
+    let text = "Description: ${doc.description}\nInvoke: $invocation\nExecution: main (adds instructions to this conversation)\nModel invocable: $model\nSource: ${doc.source}\nPath: ${doc.source_path}\n"
+    if !doc.resources.is_empty() { text.push("\n${doc.resources}") }
+    text
+}
+
+fn handle_skills(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str> {
+    if !s.skill_run.enabled { return .Err("Skills are not enabled for this session.") }
+    if !s.skill_run.catalog_error.is_empty() { return .Err(s.skill_run.catalog_error.clone()) }
+    let (operand, tail) = app.chat.skill_token(call.raw_args)
+    let action = std.text.lower(operand)
+    match action {
+        "" | "list" => {
+            let text = skill_list_text(s)
+            .Ok(command_content(mut s, "Skills", text))
+        },
+        "show" => {
+            if call.args.len() != 2 { return .Err("Usage: /skills show <name>") }
+            let name = std.text.lower(call.args[1])
+            let doc = skills.find(s.skill_run.catalog.view_of(), name)?
+            .Ok(command_content(mut s, "Skill: $name", skill_show_text(doc)))
+        },
+        "run" => {
+            let (name, args) = app.chat.skill_token(tail)
+            if name.is_empty() { return .Err("Usage: /skills run <name> [arguments]") }
+            skill_execute(s, ctx, std.text.lower(name), args, skill_join("/skills run $name", args))
+        },
+        "active" => {
+            s.notice = "No active isolated skill runs."
+            .Ok(.Handled)
+        },
+        "cancel" => {
+            if call.args.len() != 2 { return .Err("Usage: /skills cancel <run-id>") }
+            .Err("Active isolated skill run ${std.json.encode(call.args[1])} not found")
+        },
+        _ => {
+            if !skill_slash_known(s, action) {
+                return .Err("Unknown skill ${std.json.encode(operand)}. Usage: /skills [list|show|run|active|cancel] or /skills <name> [arguments]")
+            }
+            let invocation = if skill_reserved(action) { "/skills run $action" } else { "/$action" }
+            skill_execute(s, ctx, action, tail, skill_join(invocation, tail))
+        },
+    }
+}

@@ -8,7 +8,7 @@ import signal
 import sys
 from threading import Event
 
-from background_fixture import B3Fixture, approve_route, calls, has_result, last_user, opt_in, wire_route
+from background_fixture import BackgroundFixture, approve_route, calls, has_result, last_user, opt_in, wire_route
 from test_readers_worker_results import REFUSAL, refusal_events
 from test_background_lifecycle import (SOLO_PIN, gate, paired, send, settle, target, wait_call)
 from test_swarm_cancel import track_children
@@ -53,7 +53,7 @@ def exercise(binary, kind):
                 assert row['error'] == 'provider refused', row
         return 'Chat remains usable.'
 
-    with B3Fixture(binary, reply) as fx:
+    with BackgroundFixture(binary, reply) as fx:
         with fx.launch(rows=42, cols=170) as tty:
             try:
                 opt_in(tty, fx)

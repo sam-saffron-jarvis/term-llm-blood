@@ -97,9 +97,9 @@ def egress_sink():
 
 
 class GrokJourney(Fixture):
-    """Use B6a's short private /tmp tree with an exact Grok route binding."""
+    """Use the web agent fixture's short private /tmp tree with an exact Grok route binding."""
 
-    expected_tools = ['read_file']
+    expected_tools = ['manage_workspace', 'read_file']
 
     def _setup(self, root):
         self.request_ids = set()
@@ -226,7 +226,7 @@ skills:
 
     def argv(self):
         tools = ['--tools', 'read_file'] if self.tool else []
-        return [str(self.binary), 'ask', '--text', '--no-session', '--no-search',
+        return [str(self.binary), 'ask', '--porcelain', '--no-session', '--no-search',
                 '--approval', 'prompt', '--system-message', SYSTEM, '--max-output-tokens', '100000',
                 *tools, '-p', f'grok:{MODEL}', self.prompt]
 

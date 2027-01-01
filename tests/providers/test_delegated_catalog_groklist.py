@@ -92,7 +92,7 @@ def check(source):
 
         do_GET = do_HEAD = do_POST = do_CONNECT = respond
 
-    with tempfile.TemporaryDirectory(prefix="a34-groklist-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="groklist-") as temp, \
             HTTPServer(("127.0.0.1", 0), Peer) as server:
         root = Path(temp)
         env = {"TERM": "dumb", "NO_COLOR": "1", "TERM_LLM_SKIP_UPDATE_CHECK": "1"}

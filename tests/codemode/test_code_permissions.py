@@ -21,7 +21,7 @@ PROBE = (
 )
 
 
-with Chat(turns=[["Still here"]], gap=0) as s:
+with Chat(args=("--no-search",), turns=[["Still here"]], gap=0) as s:
     # Manual /code is local: no --tools needed, no HTTP request, no writes.
     s.send("/code " + PROBE + "\r")
     s.expect("PERM_CLEAN")

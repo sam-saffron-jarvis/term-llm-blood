@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 from chat_session_fixture import OfflineChat
+from developer_context_fixture import authored_user, offers_plan
 
 
 TOOL = "edit_file"
@@ -60,7 +61,9 @@ def check(binary, root):
             expect_approval(tty, note, approve, BEFORE)
             first, = fixture.requests
             assert first["model"] == MODEL, first["model"]
-            assert first["messages"][-1] == {"role": "user", "content": PROMPT}
+            user = first["messages"][-1]
+            assert user["role"] == "user"
+            assert authored_user(user["content"], plan=offers_plan(first)) == PROMPT
             assert any(m["role"] == "system" and "You are a developer agent" in m["content"]
                        for m in first["messages"]), first["messages"]
             assert TOOL in {entry["function"]["name"] for entry in first["tools"]
@@ -72,14 +75,14 @@ def check(binary, root):
             assert len(fixture.requests) == 2, fixture.requests
             second = fixture.requests[1]
             success = edit_result(first, second, 0, approve)
-            assert success.startswith("Edited file:"), success
+            assert success == f"Edited {note.resolve()}: replaced 1 lines with 1 lines.", success
             tty.send(b"n")
 
             tty.expect(DONE, timeout=TIMEOUT)
             tty.expect_idle(timeout=TIMEOUT)
             assert len(fixture.requests) == 3, fixture.requests
             refusal = edit_result(second, fixture.requests[2], 1, deny)
-            assert "denied by user" in refusal.lower(), refusal
+            assert "access denied" in refusal.lower(), refusal
             assert note.read_bytes() == AFTER, note.read_bytes()
             tty.send(b"/quit\r")
         assert note.read_bytes() == AFTER, note.read_bytes()
@@ -89,6 +92,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(__doc__)
-    with tempfile.TemporaryDirectory(prefix="a09-chat-edit-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="chat-edit-") as tmp:
         check(sys.argv[1], Path(tmp).resolve())
     print("OK: built-in developer chat edits only with explicit approval")

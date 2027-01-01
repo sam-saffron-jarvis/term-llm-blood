@@ -42,7 +42,7 @@ def install_memory(peer, root):
     )]
     put(bundle / 'agent.yaml', f'''\
 name: {AGENT}
-description: Synthetic B4a memory profile
+description: Synthetic installed memory profile
 max_turns: 32
 tools:
   enabled: [read_file]
@@ -58,7 +58,7 @@ tools:
 
         assert os.environ['MEMORY_AGENT'] == {AGENT!r}
         assert Path.home() == Path({str(peer.home)!r})
-        assert 'T52_AMBIENT' not in os.environ and 'HTTP_PROXY' not in os.environ
+        assert 'AMBIENT_SECRET' not in os.environ and 'HTTP_PROXY' not in os.environ
         raw = sys.stdin.read()
         args = json.loads(raw)
         db = sqlite3.connect(Path.home() / 'synthetic-fragments.db')
@@ -222,6 +222,6 @@ def check(binary, root):
 if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit('usage: test_installed_tools_memory.py /absolute/path/to/term-llm')
-    with TemporaryDirectory(prefix='b4a-memory-', dir=Path(__file__).resolve().parents[2]) as temporary:
+    with TemporaryDirectory(prefix='memory-', dir=Path(__file__).resolve().parents[2]) as temporary:
         check(Path(sys.argv[1]), Path(temporary))
     print('OK: legacy memory reads plus individually approved create and SHA-guarded update; stale and duplicate writes conflict')

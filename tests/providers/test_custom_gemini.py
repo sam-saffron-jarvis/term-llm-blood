@@ -19,8 +19,8 @@ from pathlib import Path
 
 
 MODEL = "fixture"
-API_KEY = "fixture-gemini-key-a11"
-SYSTEM_MARKER = "synthetic-a11-gemini-system-role"
+API_KEY = "fixture-gemini-key"
+SYSTEM_MARKER = "synthetic-gemini-system-role"
 PROMPT = "hello"
 ANSWER_PARTS = ("Gemini ", "stream OK")
 EXPECTED_TEXT = "".join(ANSWER_PARTS)
@@ -132,7 +132,7 @@ def check(binary):
     thread.start()
 
     try:
-        with tempfile.TemporaryDirectory(prefix="blood-a11-gemini-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="blood-gemini-") as tmp:
             root = Path(tmp).resolve()
             home = root / "home"
             xdg = root / "xdg"

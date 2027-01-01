@@ -40,7 +40,10 @@ def main():
         press(right, draft, 3)
         press(right, draft, 5)
         press(right, draft, 6)
-        press(backspace, "A界Z", 5)  # remove base and combining mark together
+        # Pinned Go's textarea keeps the base letter when Backspace removes
+        # its final combining mark; a second Backspace then removes the base.
+        press(backspace, "A界eZ", 6)
+        press(backspace, "A界Z", 5)
         press(backspace, "AZ", 3)  # remove both cells of the wide glyph
         assert not f.requests
 

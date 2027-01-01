@@ -1,4 +1,5 @@
 #include "internal/guardian/guardian.h"
+#include <stdio.h>
 
 #define GUARDIAN_MESSAGE_ENTRY 8000
 #define GUARDIAN_TOOL_ENTRY 4000
@@ -33,20 +34,21 @@ static bool continuation(char c) {
     return ((unsigned char)c & 0xc0) == 0x80;
 }
 
-static void trim_entry(struct transcript_entry *e) {
-    while (e->text_len) {
-        size_t width = space_width((const unsigned char *)e->text, e->text_len);
+const char *guardian_trim_space(const char *text, size_t *length) {
+    while (*length) {
+        size_t width = space_width((const unsigned char *)text, *length);
         if (!width) break;
-        e->text += width;
-        e->text_len -= width;
+        text += width;
+        *length -= width;
     }
-    while (e->text_len) {
-        size_t last = e->text_len - 1;
-        while (last && continuation(e->text[last])) last--;
-        size_t width = e->text_len - last;
-        if (space_width((const unsigned char *)e->text + last, width) != width) break;
-        e->text_len = last;
+    while (*length) {
+        size_t last = *length - 1;
+        while (last && continuation(text[last])) last--;
+        size_t width = *length - last;
+        if (space_width((const unsigned char *)text + last, width) != width) break;
+        *length = last;
     }
+    return text;
 }
 
 static const char *allowed_role(json_t *role) {
@@ -77,7 +79,7 @@ static char *render_entry(const struct transcript_entry *e, size_t index, size_t
     json_t *obj = json_pack("{s:I,s:s,s:s#}", "index", (json_int_t)index,
                             "role", e->role, "text", text, (int)len);
     if (!obj) return NULL;
-    char *line = json_dumps(obj, JSON_COMPACT | JSON_ENSURE_ASCII);
+    char *line = guardian_prompt_json(obj, JSON_COMPACT, 6 * cap + 128);
     json_decref(obj);
     return line;
 }
@@ -88,13 +90,13 @@ static int retain_entry(struct transcript_entry *e, size_t index, size_t *remain
     bool tool = strcmp(e->role, "tool") == 0;
     char *line = render_entry(e, index, tool ? GUARDIAN_TOOL_ENTRY : GUARDIAN_MESSAGE_ENTRY);
     if (!line) return -1;
-    size_t len = strlen(line) + 1;
+    size_t len = strlen(line);
     // Heavy JSON escaping must not prevent retaining both endpoint user entries.
     if (strcmp(e->role, "user") == 0 && len > GUARDIAN_MESSAGE_TOTAL / 2) {
         free(line);
         line = render_entry(e, index, 3000); // At most 6 wire bytes per text byte.
         if (!line) return -1;
-        len = strlen(line) + 1;
+        len = strlen(line);
     }
     if (len > *remaining) {
         free(line);
@@ -129,7 +131,7 @@ char *guardian_transcript(json_t *messages, const char **err) {
         e->text = json_string_value(text);
         if (!e->role || !e->text) goto done;
         e->text_len = json_string_length(text);
-        trim_entry(e);
+        e->text = guardian_trim_space(e->text, &e->text_len);
         if (e->text_len && strcmp(e->role, "user") == 0) {
             if (first == SIZE_MAX) first = i;
             last = i;
@@ -155,17 +157,27 @@ char *guardian_transcript(json_t *messages, const char **err) {
     }
 
     size_t bytes = (GUARDIAN_MESSAGE_TOTAL - message_left) + (GUARDIAN_TOOL_TOTAL - tool_left);
-    out = malloc(bytes + 1);
+    size_t retained = 0, omitted = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].line) retained++;
+        else if (entries[i].text_len) omitted++;
+    }
+    if (retained > (SIZE_MAX - bytes - 128) / 2) goto done;
+    size_t capacity = bytes + 2 * retained + 128;
+    out = malloc(capacity);
     if (!out) goto done;
     size_t pos = 0;
     for (size_t i = 0; i < count; i++) {
         if (!entries[i].line) continue;
+        if (pos) out[pos++] = '\n';
         size_t len = entries[i].line_len;
-        memcpy(out + pos, entries[i].line, len - 1);
+        memcpy(out + pos, entries[i].line, len);
         pos += len;
-        out[pos - 1] = '\n';
+        out[pos++] = '\n';
     }
     out[pos] = '\0';
+    if (omitted)
+        snprintf(out + pos, capacity - pos, "\n%zu transcript entries were omitted due to the review budget.\n", omitted);
     failure = NULL;
 
 done:

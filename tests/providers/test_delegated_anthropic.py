@@ -93,7 +93,7 @@ def check(source):
                 return self.reject(400, "invalid Messages request body")
             self.reply(200, messages_stream(), "text/event-stream")
 
-    with tempfile.TemporaryDirectory(prefix="a33-anthropic-") as directory:
+    with tempfile.TemporaryDirectory(prefix="anthropic-") as directory:
         root = Path(directory)
         bin_dir = root / "bin"
         bin_dir.mkdir()

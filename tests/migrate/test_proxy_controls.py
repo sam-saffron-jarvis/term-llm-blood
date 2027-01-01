@@ -102,7 +102,7 @@ class Offline:
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix='b8b-ctl-', dir='/tmp') as tmp:
+    with tempfile.TemporaryDirectory(prefix='ctl-') as tmp:
         root = Path(tmp)
         lab = Offline(binary, root)
         inputs, outputs = root / 'input', root / 'output'

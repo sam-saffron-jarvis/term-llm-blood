@@ -16,20 +16,46 @@ priv fn safe_decimal(text: str, maximum: u64) -> bool {
     (std.num.parse_u64(text) ?? (maximum + 1)) <= maximum
 }
 
-// lt_edit.c emits a fixed receipt after a successful save (or a no-op).
-// This is completion evidence, not proof that the file actually changed.
-priv fn safe_edit_result(result: str) -> bool {
-    let prefix = "Edited file: replaced "
+// Validate native completion framing independently of the path, then redact
+// it separately at the persistence boundary. Paths may contain delimiters.
+priv fn receipt_delimiter(result: str, delimiter: str, after: u64) -> Option<u64> {
+    if result.len() > 8192 { return .None }
+    let last = after
+    loop {
+        let found: Option<u64> = try result.find_from(delimiter, last + 1)
+        let .Some(next) = found else { break }
+        last = next
+    }
+    if last > after { .Some(last) } else { .None }
+}
+
+priv fn edit_receipt_split(result: str) -> Option<u64> {
+    let prefix = "Edited "
+    let delimiter = ": replaced "
     let separator = " lines with "
-    if result.len() > 85 || !result.starts_with(prefix) { return false }
-    let first = result.find(separator) ?? 0
-    if first <= prefix.len() || result.byte(prefix.len()) == '0' ||
-        !safe_decimal(result[prefix.len()..first], 1048576) { return false }
-    let start = first + separator.len()
-    let ending = result.find_from(" lines", start) ?? 0
-    if ending <= start || !safe_decimal(result[start..ending], 1048576) { return false }
+    if !result.starts_with(prefix) { return .None }
+    let .Some(path_end) = receipt_delimiter(result,delimiter,prefix.len()) else { return .None }
+    let start = path_end + delimiter.len()
+    let first = result.find_from(separator,start) ?? 0
+    if first <= start || result.byte(start) == '0' ||
+        !safe_decimal(result[start..first], 8388608) { return .None }
+    let next = first + separator.len()
+    let ending = result.find_from(" lines", next) ?? 0
+    if ending <= next || !safe_decimal(result[next..ending], 8388608) { return .None }
     let suffix = result[ending..]
-    suffix == " lines." || suffix == " lines (context match)." || suffix == " lines (elided match)."
+    if suffix == " lines." || suffix == " lines (context match)." || suffix == " lines (elided match)." ||
+        suffix == " lines (fuzzy match — old_text did not exactly match file content)." { .Some(path_end) }
+    else { .None }
+}
+
+priv fn safe_edit_result(result: str) -> bool {
+    edit_receipt_split(result).is_some()
+}
+
+priv fn safe_edit_receipt(result: str, workspace: str) -> str {
+    let .Some(end) = edit_receipt_split(result) else { return SAFE_RESULT_OMITTED }
+    let .Some(path) = safe_result_path(result[7..end].clone(),workspace) else { return SAFE_RESULT_OMITTED }
+    "Edited $path${result[end..]}"
 }
 
 priv fn safe_edit_fallback(path: str = SAFE_PATH_OMITTED) -> str {
@@ -190,34 +216,102 @@ priv fn safe_grep_row(row: str, workspace: str, filenames: bool) -> Option<str> 
     .Some("$path${row[path_end..]}")
 }
 
+// Grouped native grep output has a count line, a file heading per group,
+// and numbered match/context rows. Drop the host root header, not evidence.
+priv fn grep_count(count: str, noun: str) -> bool {
+    let end = count.find(" ") ?? 0
+    if end == 0 || !safe_decimal(count[..end],10000) || count[..end] == "0" { return false }
+    let suffix = count[end + 1..]
+    suffix == (if count[..end] == "1" { noun.clone() } else if noun == "match" { "matches" } else { "files" })
+}
+
+priv fn grep_summary(row: str) -> bool {
+    let at = row.find(" in ") ?? 0
+    at > 0 && grep_count(row[..at],"match") && grep_count(row[at + 4..],"file")
+}
+
+priv fn safe_grouped_grep(body: str, workspace: str) -> str {
+    let end = body.find("\n") ?? 0
+    if end == 0 || !grep_summary(body[..end]) || !body.ends_with("\n") { return SAFE_RESULT_OMITTED }
+    let value = body[..end + 1].clone()
+    let start = end + 1
+    let rows: u64 = 0
+    let heading = false
+    let numbered = false
+    while start < body.len() {
+        if rows == JOURNAL_SEARCH_ROWS { return SAFE_RESULT_OMITTED }
+        rows += 1
+        let end = body.find_from("\n",start) ?? body.len()
+        let row = body[start..end]
+        if row.is_empty() {
+            if heading || (rows > 1 && !numbered) { return SAFE_RESULT_OMITTED }
+            heading = true
+            numbered = false
+            value.push("\n")
+        } else if heading {
+            let at = row.find(" (") ?? 0
+            if at == 0 || !row.ends_with("):") || at + 2 >= row.len() - 2 ||
+                !grep_count(row[at + 2..row.len() - 2],"match") { return SAFE_RESULT_OMITTED }
+            let root = if row.starts_with("/") { workspace.clone() } else { "" }
+            let .Some(path) = safe_result_path(row[..at].clone(),root) else { return SAFE_RESULT_OMITTED }
+            value.push("$path${row[at..]}\n")
+            heading = false
+        } else {
+            if row.len() < 3 || rows == 1 { return SAFE_RESULT_OMITTED }
+            if row != "  …" {
+                if !row.starts_with("> ") && !row.starts_with("  ") { return SAFE_RESULT_OMITTED }
+                let at = row.find_from(": ",2) ?? 0
+                if at <= 2 || row.byte(2) == '0' || !safe_decimal(row[2..at],262144) { return SAFE_RESULT_OMITTED }
+                numbered = true
+            } else if !numbered { return SAFE_RESULT_OMITTED }
+            value.push("$row\n")
+        }
+        start = end + 1
+    }
+    if !numbered || heading || value.contains("\\") || safe_text(value,JOURNAL_SEARCH_RESULT) != value { return SAFE_RESULT_OMITTED }
+    value
+}
+
 pub fn safe_search_result(result: str, grep: bool, filenames: bool, workspace: str) -> str {
     if result == (if grep { JOURNAL_GREP_EMPTY } else { JOURNAL_GLOB_EMPTY }) { return result.clone() }
     if result.is_empty() || result.len() > JOURNAL_SEARCH_RESULT { return SAFE_RESULT_OMITTED }
+    let body = result
+    let relative = false
+    if grep && result.starts_with("[paths relative to: ") {
+        let header = "[paths relative to: $workspace]\n"
+        if workspace.is_empty() || !result.starts_with(header) { return SAFE_RESULT_OMITTED }
+        body = result[header.len()..]
+        relative = true
+    }
+    if grep && !filenames && grep_summary(body[..(body.find("\n") ?? body.len())]) {
+        return safe_grouped_grep(body,workspace)
+    }
     let value = ""
     let start: u64 = 0
     let rows: u64 = 0
-    while start < result.len() {
+    while start < body.len() {
         if rows == JOURNAL_SEARCH_ROWS { return SAFE_RESULT_OMITTED }
         rows += 1
-        let end = result.find_from("\n",start) ?? result.len()
-        let row = result[start..end].clone()
-        let last = end >= result.len() - 1
+        let end = body.find_from("\n",start) ?? body.len()
+        let row = body[start..end].clone()
+        let last = end >= body.len() - 1
         if grep && row == JOURNAL_GREP_LIMIT && last {
             value.push(row)
         } else if !grep && (row == JOURNAL_GLOB_COUNT || row == JOURNAL_GLOB_LIMIT) && last {
             value.push(row)
         } else if !grep && row.is_empty() && !last &&
-            (result[end + 1..] == JOURNAL_GLOB_COUNT || result[end + 1..] == JOURNAL_GLOB_LIMIT) {
-            // lt_glob.c separates its optional truncation marker by a blank line.
+            (body[end + 1..] == JOURNAL_GLOB_COUNT || body[end + 1..] == JOURNAL_GLOB_LIMIT) {
+            // tool_glob.c separates its optional truncation marker by a blank line.
         } else {
-            let projected = if grep { safe_grep_row(row,workspace,filenames) } else { safe_glob_row(row,workspace) }
+            let root = if relative && !row.starts_with("/") { "" } else { workspace.clone() }
+            let projected = if grep { safe_grep_row(row,root,filenames) } else { safe_glob_row(row,workspace) }
             let .Some(safe) = projected else { return SAFE_RESULT_OMITTED }
             if safe.contains("\\") || safe_text(safe,JOURNAL_SEARCH_RESULT) != safe {
                 return SAFE_RESULT_OMITTED
             }
             value.push(safe)
         }
-        if end < result.len() { value.push("\n") }
+        if end < body.len() { value.push("\n") }
         start = end + 1
     }
     if safe_text(value,JOURNAL_SEARCH_RESULT) != value { return SAFE_RESULT_OMITTED }
@@ -232,6 +326,8 @@ priv fn search_completed(name: str, receipt: str) -> bool {
             receipt.starts_with("[f] ") || receipt.starts_with("[d] ")
     }
     name == "grep" && (receipt == JOURNAL_GREP_EMPTY || receipt == "$JOURNAL_GREP_LIMIT\n" ||
+        receipt.starts_with("[paths relative to: ") ||
+        grep_summary(receipt[..(receipt.find("\n") ?? receipt.len())]) ||
         (receipt.starts_with("/") && receipt.ends_with("\n")))
 }
 
@@ -243,6 +339,12 @@ test "continuity projects only bounded native edit and search history" {
     assert safe_edit_result("Edited file: replaced 4 lines with 0 lines (elided match).")
     assert !safe_edit_result("Edited file: replaced 0 lines with 1 lines.")
     assert !safe_edit_result("Edited file: replaced 1 lines with 1 lines. extra content")
+    let live_edit = "Edited /test/home/notes.txt: replaced 1 lines with 0 lines."
+    assert safe_edit_receipt(live_edit,"/test/home") == "Edited notes.txt: replaced 1 lines with 0 lines."
+    assert safe_edit_receipt(live_edit,"/test/elsewhere") == SAFE_RESULT_OMITTED
+    let live_write = "Updated /test/home/notes.txt: 2 lines -> 0 lines."
+    assert safe_write_receipt(live_write,"/test/home") == "Updated notes.txt: 2 lines -> 0 lines."
+    assert safe_write_receipt("Created new file: /test/home/.env (1 lines).","/test/home") == SAFE_RESULT_OMITTED
     let hidden = r#"{"path":"notes.txt","old_text":"api_\u006bey=hidden-old","new_text":"hidden-value"}"#
     let .Some(omitted) = safe_pair("x","edit_file",hidden,changed,true) else { assert false; return }
     assert omitted.arguments == safe_edit_fallback("notes.txt") && omitted.result == changed
@@ -261,4 +363,16 @@ test "continuity projects only bounded native edit and search history" {
     assert safe_search_result("/test/home/private.txt:1:unlabeled\n",true,false,"/test/home") == SAFE_RESULT_OMITTED
     assert safe_search_result("/test/home/notes.txt:1:token=hidden\n",true,false,"/test/home") == SAFE_RESULT_OMITTED
     assert safe_search_result("/test/home/notes.txt:1:${std.text.repeat("z",4096)}\n",true,false,"/test/home") == SAFE_RESULT_OMITTED
+}
+
+
+test "continuity normalizes grouped grep results without persisting the host root or sensitive rows" {
+    let body = "1 match in 1 file\n\nnotes.txt (1 match):\n  1: Opening\n> 2: Shoreline evidence\n"
+    let live = "[paths relative to: /work]\n$body"
+    assert capture_completed("grep",live)
+    assert safe_search_result(live,true,false,"/work") == body
+    assert safe_search_result(body,true,false,"") == body
+    assert safe_search_result(live,true,false,"/elsewhere") == SAFE_RESULT_OMITTED
+    assert safe_search_result(live.replace("notes.txt","password.txt"),true,false,"/work") == SAFE_RESULT_OMITTED
+    assert safe_search_result(live.replace("Shoreline evidence","api_key=hidden"),true,false,"/work") == SAFE_RESULT_OMITTED
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise native B2 builders through a real PTY and a local scripted provider."""
+"""Exercise native builders through a real PTY and a local scripted provider."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ import secrets
 import shutil
 import threading
 
-from builders_fixture import (B2Fixture, READERS, TEST_PREFIX, WORKSPACE, WRITERS,
+from builders_fixture import (BuildersFixture, READERS, TEST_PREFIX, WORKSPACE, WRITERS,
                         approve_build, calls, has_result, last_user, opt_in, pinned,
                         replay, replay_patch, scratch_empty, workspace_bytes)
 from teams_fixture import MODEL, tool_names
@@ -50,7 +50,7 @@ def check_schema(body, name, test=False):
 
 
 def drive(binary, scenario, name, count, tools):
-    with B2Fixture(binary, scenario.reply) as fixture:
+    with BuildersFixture(binary, scenario.reply) as fixture:
         scenario.fixture = fixture
         source = fixture.cwd / WORKSPACE
         source.mkdir()
@@ -122,11 +122,11 @@ class Single:
         self.original = {SOURCE: old_data, SCRIPT: script.encode()}
         self.expected = self.original | {SOURCE: new_data, CREATED: created.encode()}
         self.patches = []
-        self.launch = ('b2-single', 'spawn_agent', dict(agent_name='developer', prompt=self.prompt,
+        self.launch = ('single', 'spawn_agent', dict(agent_name='developer', prompt=self.prompt,
                                                        cwd=WORKSPACE, build=True, test_command=COMMAND))
-        self.edit = ('b2-edit', 'edit_file', dict(path=SOURCE, old_text=old, new_text=new))
-        self.write = ('b2-write', 'write_file', dict(path=CREATED, content=created))
-        self.shell = ('b2-check', 'shell', dict(command=COMMAND))
+        self.edit = ('edit', 'edit_file', dict(path=SOURCE, old_text=old, new_text=new))
+        self.write = ('write', 'write_file', dict(path=CREATED, content=created))
+        self.shell = ('check', 'shell', dict(command=COMMAND))
 
     def reply(self, body, _index):
         pinned(body)
@@ -174,19 +174,19 @@ class Concurrent:
         self.with_test = with_test
         old = 'shared-' + nonce()
         self.original = {SOURCE: f'header\n{old}\n'.encode()}
-        self.reads = [(f'b2-team-read-{i}', 'read_file', dict(path=SOURCE, start_line=2, end_line=2))
+        self.reads = [(f'team-read-{i}', 'read_file', dict(path=SOURCE, start_line=2, end_line=2))
                       for i in range(len(self.prompts))]
         self.patches = []
         self.barrier = threading.Barrier(2, timeout=6)
         self.variants = ['left-' + nonce(), 'right-' + nonce()]
-        self.edits = [(f'b2-team-edit-{i}', 'edit_file', dict(path=SOURCE, old_text=old, new_text=value))
+        self.edits = [(f'team-edit-{i}', 'edit_file', dict(path=SOURCE, old_text=old, new_text=value))
                       for i, value in enumerate(self.variants)]
-        self.launch = ('b2-team', 'swarm_run', dict(cwd=WORKSPACE, build=True, agents=[
+        self.launch = ('team', 'swarm_run', dict(cwd=WORKSPACE, build=True, agents=[
             dict(agent='developer', prompt=prompt) for prompt in self.prompts]))
 
         self.signal = 'ready-' + nonce()
-        self.board = [('b2-post', 'board_post', dict(message=self.signal)),
-                      ('b2-read', 'board_read', dict(after=1, wait_ms=3500))]
+        self.board = [('post', 'board_post', dict(message=self.signal)),
+                      ('read', 'board_read', dict(after=1, wait_ms=3500))]
         self.shell = ('team-check', 'shell', dict(command=COMMAND))
         if with_test:
             self.launch[2]['test_command'] = COMMAND

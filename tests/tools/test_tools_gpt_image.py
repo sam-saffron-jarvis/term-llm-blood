@@ -12,7 +12,9 @@ with GPT() as g:
             event['item']['name']='view_image'
     g.turns=[turn,'Viewed chart']
     r=g.run('ask','--tools','view_image','Inspect chart')
-    assert r.returncode==0 and r.stdout.strip()==b'Viewed chart',r
+    # Go's non-porcelain ask prints a tool status row before the final text.
+    assert r.returncode==0 and r.stdout.strip().endswith(b'Viewed chart'),r
+    assert b'view_image' in r.stdout,r
     call,result,user=g.requests[-1]['input'][-3:]
     assert call['call_id']==result['call_id']==CALL_ID and call['name']=='view_image'
     [part]=user['content']

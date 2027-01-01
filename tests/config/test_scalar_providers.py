@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A51: typed provider edits survive a fresh, offline catalog load."""
+"""Typed provider edits survive a fresh, offline catalog load."""
 
 import json
 import subprocess
@@ -33,7 +33,7 @@ def catalog_models(cli):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix='a51-providers-', dir='/tmp') as temp:
+    with tempfile.TemporaryDirectory(prefix='providers-') as temp:
         work = Path(temp)
         env = {
             'PATH': '/usr/bin:/bin', 'TERM_LLM_SKIP_UPDATE_CHECK': '1',
@@ -76,4 +76,4 @@ def check(binary):
 
 if __name__ == '__main__':
     check(Path(sys.argv[1]).resolve(strict=True))
-    print('A51 provider edits and offline consumer reload passed')
+    print('Provider edits and offline consumer reload passed')

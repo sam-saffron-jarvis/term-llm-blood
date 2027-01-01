@@ -71,8 +71,8 @@ class CompatFixture:
         if BINARY is None:
             raise RuntimeError("binary path unavailable")
         self.binary = BINARY
-        self._tmp = tempfile.TemporaryDirectory(prefix="a11-compat-")
-        self.root = Path(self._tmp.name)
+        self._tmp = tempfile.TemporaryDirectory(prefix="compat-")
+        self.root = Path(self._tmp.name).resolve()
         self.home = self.root / "home"
         self.xdg = self.root / "xdg"
         self.work = self.root / "work"
@@ -235,6 +235,13 @@ class CompatWireTests(unittest.TestCase):
         self.assertIsInstance(body, dict)
         self.assertEqual(body.get("model"), model)
         self.assertIs(body.get("stream"), True)
+        self.assertEqual(body.get("stream_options"), {"include_usage": True})
+        if body.get("tools"):
+            self.assertIs(body.get("parallel_tool_calls"), True)
+            self.assertEqual(body.get("tool_choice"), "auto")
+        else:
+            self.assertNotIn("parallel_tool_calls", body)
+            self.assertNotIn("tool_choice", body)
         return body
 
     def check_hygiene(self, result, fixture, *requests):
@@ -261,6 +268,7 @@ class CompatWireTests(unittest.TestCase):
                     "ask",
                     "--no-session",
                     "--text",
+                    "--porcelain",
                     "--no-spinner",
                     "-p",
                     f"{provider}:{model}",
@@ -268,7 +276,8 @@ class CompatWireTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-            self.assertEqual(result.stdout, (expected + "\n").encode("utf-8"))
+            # Go's plain-text renderer ends the final answer with a blank line.
+            self.assertEqual(result.stdout, (expected + "\n\n").encode("utf-8"))
             self.assertEqual(result.stderr, b"")
             self.assertEqual(fx.served, 1)
             self.assertEqual(len(fx.requests), 1)
@@ -276,8 +285,8 @@ class CompatWireTests(unittest.TestCase):
             body = self.check_request(request, path, key, model)
             messages = body.get("messages")
             self.assertIsInstance(messages, list)
-            self.assertEqual([m.get("role") for m in messages], ["user"], messages)
-            self.assertEqual(messages[0].get("content"), prompt)
+            self.assertEqual([m.get("role") for m in messages], ["system", "user"], messages)
+            self.assertEqual(messages[1].get("content"), prompt)
             self.assertEqual(body.get("tools", []), [])
             self.check_hygiene(result, fx, request)
 
@@ -313,9 +322,11 @@ class CompatWireTests(unittest.TestCase):
                     "ask",
                     "--no-session",
                     "--text",
+                    "--porcelain",
                     "--no-spinner",
                     "--tools",
                     "read_file",
+                    "--yolo",  # Go does not offer manage_workspace in this mode.
                     "--max-turns",
                     "3",
                     "-p",
@@ -324,7 +335,7 @@ class CompatWireTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
-            self.assertEqual(result.stdout, (final + "\n").encode("utf-8"))
+            self.assertEqual(result.stdout, (final + "\n\n").encode("utf-8"))
             self.assertEqual(result.stderr, b"")
             self.assertNotIn(marker.encode("utf-8"), result.stdout)
             self.assertEqual(fx.served, 2)
@@ -338,9 +349,9 @@ class CompatWireTests(unittest.TestCase):
             first_messages = first.get("messages")
             self.assertIsInstance(first_messages, list)
             self.assertEqual(
-                [m.get("role") for m in first_messages], ["user"], first_messages
+                [m.get("role") for m in first_messages], ["system", "user"], first_messages
             )
-            self.assertEqual(first_messages[0].get("content"), prompt)
+            self.assertEqual(first_messages[1].get("content"), prompt)
             tools = first.get("tools")
             self.assertIsInstance(tools, list)
             self.assertEqual(len(tools), 1, tools)
@@ -358,11 +369,11 @@ class CompatWireTests(unittest.TestCase):
             self.assertIsInstance(messages, list)
             self.assertEqual(
                 [m.get("role") for m in messages],
-                ["user", "assistant", "tool"],
+                ["system", "user", "assistant", "tool"],
                 messages,
             )
-            self.assertEqual(messages[0].get("content"), prompt)
-            assistant = messages[1]
+            self.assertEqual(messages[1].get("content"), prompt)
+            assistant = messages[2]
             calls = assistant.get("tool_calls")
             self.assertIsInstance(calls, list)
             self.assertEqual(len(calls), 1, assistant)
@@ -373,13 +384,66 @@ class CompatWireTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(call["function"]["arguments"]), arguments, call
             )
-            tool_result = messages[2]
+            tool_result = messages[3]
             self.assertEqual(tool_result.get("tool_call_id"), call_id)
             content = tool_result.get("content")
             self.assertIsInstance(content, str)
             self.assertIn(marker, content)
             self.assertIn("second line", content)
             self.check_hygiene(result, fx, first_request, second_request)
+
+    def test_custom_model_budget_and_reasoning_are_projected(self):
+        # Go resolves the per-model cap and default effort before it streams.
+        # An explicit smaller request stays smaller, and zero/unset uses the cap.
+        turn = [delta(content="ok"), finish("stop"), DONE]
+        with CompatFixture("lab", [turn, turn, turn]) as fx:
+            cfg = fx.config.read_text().replace(
+                f"    model: {LAB_MODEL}\n",
+                f"    model: {LAB_MODEL}\n"
+                "    max_output_tokens: 60\n"
+                "    no_stream_options: true\n"
+                "    models:\n"
+                f"      - id: {LAB_MODEL}\n"
+                "        max_output_tokens: 40\n"
+                "        reasoning_efforts: [low, high]\n"
+                "        default_reasoning_effort: low\n",
+            )
+            fx.config.write_text(cfg)
+            for explicit in ([], ["--max-output-tokens", "20"], ["--max-output-tokens", "70"]):
+                result = fx.run(["ask", "--no-session", "--text", *explicit, "Hello"])
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            bodies = [json.loads(request["body"]) for request in fx.requests]
+            self.assertEqual([body["max_tokens"] for body in bodies], [40, 20, 40])
+            self.assertEqual([body["reasoning_effort"] for body in bodies], ["low"] * 3)
+            self.assertTrue(all("stream_options" not in body for body in bodies))
+            self.assertTrue(all("temperature" not in body for body in bodies))
+
+    def test_compatible_effort_suffix_resolves_model_and_vllm_controls(self):
+        for provider, model in (("lab", LAB_MODEL), ("vllm", VLLM_MODEL)):
+            with self.subTest(provider=provider), CompatFixture(provider, [[delta(content="ok"), finish("stop"), DONE]]) as fx:
+                result = fx.run(["ask", "--no-session", "--text", "-p", f"{provider}:{model}-low", "Hello"])
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                request, = fx.requests
+                body = json.loads(request["body"])
+                self.assertEqual(body["model"], model)
+                if provider == "lab":
+                    self.assertEqual(body["reasoning_effort"], "low")
+                    self.assertNotIn("chat_template_kwargs", body)
+                else:
+                    self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True})
+                    self.assertEqual(body["thinking_token_budget"], 1024)
+                    self.assertNotIn("reasoning_effort", body)
+
+    def test_effort_suffix_does_not_bypass_model_allowlist(self):
+        with CompatFixture("lab", []) as fx:
+            selected = f"{LAB_MODEL}-low"
+            fx.config.write_text(fx.config.read_text().replace(
+                f"    model: {LAB_MODEL}\n",
+                f"    model: {selected}\n    allowed_models: [{selected}]\n",
+            ))
+            result = fx.run(["ask", "--no-session", "--text", "Hello"])
+            self.assertNotEqual(result.returncode, 0, (result.stdout, result.stderr))
+            self.assertEqual(fx.requests, [])
 
     def test_lab_custom_streams_at_advanced_path_root(self):
         self.check_text_stream("lab", LAB_MODEL, LAB_PATH, LAB_KEY)

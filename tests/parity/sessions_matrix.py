@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual B8a differential test; supply synthetic fixtures only.
+"""Manual session differential test; supply synthetic fixtures only.
 
 python3 -B tests/parity/sessions_matrix.py ABS_NATIVE CORPUS_DIR GO_UPGRADED_DIR
 
@@ -134,8 +134,8 @@ def compare(actual, oracle):
     # External-content messages_fts can return content rows even with a broken
     # inverted index. Compare every term's offsets and execute actual MATCH.
     for db in (actual, oracle):
-        db.execute('CREATE VIRTUAL TABLE temp.b8a_vocab USING fts5vocab(main, messages_fts, instance)')
-    vocab = 'SELECT term, doc, col, offset FROM temp.b8a_vocab ORDER BY term, doc, col, offset'
+        db.execute('CREATE VIRTUAL TABLE temp.vocab USING fts5vocab(main, messages_fts, instance)')
+    vocab = 'SELECT term, doc, col, offset FROM temp.vocab ORDER BY term, doc, col, offset'
     expected = oracle.execute(vocab).fetchall()
     require(expected, 'oracle has no indexed terms')
     require(actual.execute(vocab).fetchall() == expected, 'FTS postings differ')
@@ -168,14 +168,14 @@ def attempt(binary, work, env, source, upgraded, version):
     require(file_digest(before) == checksum and offline(before), 'migration changed its source or left a sidecar')
     if result.returncode:
         require(not os.path.lexists(after) and offline(after), 'refusal published a destination or sidecar')
-        require(not list(work.glob('.db22-*')), 'refusal left a staged copy')
+        require(not list(work.glob('.dbcp-*')), 'refusal left a staged copy')
         raise Mismatch(f'migration refused (status {result.returncode})')
     require(result.stdout.strip() == 'sessions schema v87 OK', 'unexpected migration success message')
     mode = after.lstat()
     require(stat.S_ISREG(mode.st_mode) and stat.S_IMODE(mode.st_mode) == 0o600 and
             mode.st_nlink == 1 and mode.st_uid == os.getuid() and offline(after),
             'destination is not a private offline regular file')
-    require(not list(work.glob('.db22-*')), 'migration left a staged copy')
+    require(not list(work.glob('.dbcp-*')), 'migration left a staged copy')
     checksum = file_digest(after)
     checked = cli('check', 'sessions', after)
     require(checked.returncode == 0 and checked.stdout.strip() == 'sessions schema v87 OK', 'db check failed')
@@ -190,7 +190,7 @@ def run(executable, corpus, go_upgraded, versions):
             require((folder / f'sessions{version}').is_file(), f'missing sessions{version} input')
     started = time.monotonic()
     failures = {}
-    with tempfile.TemporaryDirectory(prefix='b8a-matrix-', dir='/tmp') as root:
+    with tempfile.TemporaryDirectory(prefix='matrix-') as root:
         bindir = Path(root) / 'bin'
         bindir.mkdir(mode=0o700)
         binary = bindir / 'term-llm'
@@ -216,7 +216,7 @@ def run(executable, corpus, go_upgraded, versions):
     for message, failed in failures.items():
         print(f'FAIL {len(failed)} start(s) [{", ".join(map(str, failed))}]: {message}')
     passed = len(versions) - sum(map(len, failures.values()))
-    print(f'B8a native-only session parity: {passed}/{len(versions)} passed ({time.monotonic()-started:.1f}s)')
+    print(f'Native-only session parity: {passed}/{len(versions)} passed ({time.monotonic()-started:.1f}s)')
     return int(bool(failures))
 
 

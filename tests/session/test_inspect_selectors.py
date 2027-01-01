@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blood A42 inspection: filtering, ordering, and selectors use the same broad view.
+"""Blood inspection: filtering, ordering, and selectors use the same broad view.
 
 Usage: python3 -B tests/session/test_inspect_selectors.py /absolute/path/to/term-llm
 """
@@ -146,7 +146,7 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"Usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a42-selectors-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="selectors-") as tmp:
         check(binary, Path(tmp).resolve())
     print("OK: broad session list, filtering, ordering and selectors")
 

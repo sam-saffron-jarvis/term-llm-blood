@@ -12,7 +12,7 @@ if __name__ == "__main__":
     answer = "".join(parts)
     message = {
         "type": "message",
-        "id": "msg_a15_json",
+        "id": "msg_json",
         "role": "assistant",
         "model": "qwen4-max",
         "content": [{"type": "text", "text": part} for part in parts],
@@ -28,5 +28,5 @@ if __name__ == "__main__":
             assert result.returncode == 0, (label, result.returncode, result.stdout, result.stderr)
         assert [post["path"] for post in f.posts] == ["/fixture/oc/messages/v1/messages"] * 2, f.requests
         assert whole.stdout == streamed.stdout, (whole.stdout, streamed.stdout)
-        assert whole.stdout in (answer, answer + "\n"), whole.stdout
+        assert whole.stdout == answer + "\n\n", whole.stdout
     print("OK: whole Messages JSON and SSE produce the same visible answer")

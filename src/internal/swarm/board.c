@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <jansson.h>
 #include <stdbool.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -32,11 +33,19 @@ static off_t board_offset(size_t index)
     return (off_t)(BOARD_CAP + index * sizeof(struct board_record));
 }
 
+// Custom tools use the same anonymous descriptor, but distinct byte ranges.
+// Source bindings are written once before launch. State is double-buffered;
+// even if a worker dies mid-write, the published slot is never torn.
+enum { JS_BINDINGS_CAP = 240 * 1024, JS_STATE_CAP = 64 * 1024 };
+static off_t js_base(void) { return board_offset(BOARD_CAP); }
+static off_t js_state(void) { return js_base() + sizeof(uint32_t) + JS_BINDINGS_CAP; }
+static off_t js_slot(uint8_t slot) { return js_state() + 1 + slot * (sizeof(uint32_t) + JS_STATE_CAP); }
+
 int sw_board_create(void)
 {
     int fd = memfd_create("term-swarm-board", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return -1;
-    if (ftruncate(fd, board_offset(BOARD_CAP)) < 0 ||
+    if (ftruncate(fd, js_slot(2)) < 0 ||
         fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
         close(fd);
         return -1;
@@ -46,7 +55,7 @@ int sw_board_create(void)
 
 static bool board_lock(int fd, short type)
 {
-    struct flock lock = {.l_type = type, .l_whence = SEEK_SET};
+    struct flock lock = {.l_type = type, .l_whence = SEEK_SET, .l_len = js_base()};
     int rc;
     /* Traditional POSIX locks are per-process, unlike OFD locks or flock
      * on the open file description that all swarm workers inherit. */
@@ -83,12 +92,35 @@ static bool board_write_bytes(int fd, const void *src, size_t len, off_t off)
     return true;
 }
 
-static bool board_count(int fd, size_t *count)
+/* POSIX record locks only serialize different processes. Also serialize
+ * threads in the host, since independent child lifecycles may share a board. */
+static pthread_mutex_t board_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static bool board_begin(int fd, short type)
+{
+    if (pthread_mutex_lock(&board_mutex) != 0) return false;
+    if (board_lock(fd, type)) return true;
+    pthread_mutex_unlock(&board_mutex);
+    return false;
+}
+
+static bool board_end(int fd)
+{
+    bool ok = board_lock(fd, F_UNLCK);
+    pthread_mutex_unlock(&board_mutex);
+    return ok;
+}
+
+static bool board_count(int fd, size_t *count, size_t *workers)
 {
     uint8_t markers[BOARD_CAP];
     if (!board_read_bytes(fd, markers, sizeof(markers), 0)) return false;
     const uint8_t *end = memchr(markers, 0, sizeof(markers));
     *count = end ? (size_t)(end - markers) : BOARD_CAP;
+    if (workers) {
+        *workers = 0;
+        for (size_t i = 0; i < *count; i++) *workers += markers[i] != 1;
+    }
     return true;
 }
 
@@ -130,17 +162,17 @@ size_t sw_board_post(int fd, uint64_t author, const uint8_t *message, size_t len
     struct board_record record = {.author = (uint16_t)author, .len = (uint16_t)len};
     memcpy(record.data, message, len);
 
-    if (!board_lock(fd, F_WRLCK)) return sw_error("board lock failed", out, cap);
+    if (!board_begin(fd, F_WRLCK)) return sw_error("board lock failed", out, cap);
     const char *error = NULL;
     size_t count;
     char reply[32];
     int n = -1;
-    if (!board_count(fd, &count)) {
+    if (!board_count(fd, &count, NULL)) {
         error = "board read failed";
     } else if (count == BOARD_CAP) {
         error = "board is full";
     } else {
-        const uint8_t marker = 1;
+        const uint8_t marker = (uint8_t)(author + 1);
         n = snprintf(reply, sizeof(reply), "{\"id\":%zu}", count + 1);
         if (n < 0 || (size_t)n >= sizeof(reply) || (size_t)n >= cap) {
             error = "board reply too large";
@@ -149,7 +181,7 @@ size_t sw_board_post(int fd, uint64_t author, const uint8_t *message, size_t len
             error = "board write failed";
         }
     }
-    if (!board_lock(fd, F_UNLCK)) return sw_error("board unlock failed", out, cap);
+    if (!board_end(fd)) return sw_error("board unlock failed", out, cap);
     if (error) return sw_error(error, out, cap);
     return sw_packet(true, reply, (size_t)n, out, cap);
 }
@@ -189,10 +221,10 @@ size_t sw_board_read(int fd, uint64_t after, uint8_t *out, size_t cap)
 {
     if (fd < 0) return sw_error("board unavailable", out, cap);
     if (cap == 0) return 0;
-    if (!board_lock(fd, F_RDLCK)) return sw_error("board lock failed", out, cap);
+    if (!board_begin(fd, F_RDLCK)) return sw_error("board lock failed", out, cap);
     size_t count;
-    bool counted = board_count(fd, &count);
-    if (!board_lock(fd, F_UNLCK)) return sw_error("board unlock failed", out, cap);
+    bool counted = board_count(fd, &count, NULL);
+    if (!board_end(fd)) return sw_error("board unlock failed", out, cap);
     if (!counted) return sw_error("board read failed", out, cap);
 
     /* Once published, records never change. Snapshot only the count under
@@ -217,4 +249,99 @@ size_t sw_board_read(int fd, uint64_t after, uint8_t *out, size_t cap)
     if (rc != 0) return sw_error("board reply too large", out, cap);
     out[0] = '+';
     return reply.len;
+}
+
+static size_t js_read(int fd, off_t offset, size_t limit, uint8_t *out, size_t cap) {
+    uint32_t len;
+    if (!board_read_bytes(fd, &len, sizeof len, offset) || len > limit || len >= cap)
+        return sw_error("invalid swarm JavaScript data", out, cap);
+    if (!board_read_bytes(fd, out + 1, len, offset + sizeof len))
+        return sw_error("cannot read swarm JavaScript data", out, cap);
+    out[0] = '+';
+    return len + 1;
+}
+
+static bool js_write(int fd, off_t offset, const uint8_t *payload, size_t len) {
+    uint32_t count = (uint32_t)len;
+    return board_write_bytes(fd, payload, len, offset + sizeof count) &&
+           board_write_bytes(fd, &count, sizeof count, offset);
+}
+
+static size_t js_lock(int fd, bool release, uint8_t *out, size_t cap) {
+    struct flock lock = { .l_type = release ? F_UNLCK : F_WRLCK, .l_whence = SEEK_SET,
+                          .l_start = js_state(), .l_len = 1 };
+    // Each member is a separate process and calls tools serially. F_SETLK
+    // avoids holding a thread indefinitely when a waiting member is cancelled.
+    if (fcntl(fd, F_SETLK, &lock) == 0) return sw_packet(true, "ready", 5, out, cap);
+    if (!release && (errno == EAGAIN || errno == EACCES || errno == EINTR))
+        return sw_packet(true, "busy", 4, out, cap);
+    return sw_error("swarm JavaScript state lock failed", out, cap);
+}
+
+/* Trusted host binding. The FD and author come from launch context, not the
+ * tool call. The command's private worker still uses its stricter native gate. */
+uint64_t term_swarm_board(const uint8_t *op, size_t op_len, int32_t fd,
+                          const uint8_t *payload, size_t len, uint64_t value,
+                          uint8_t *out, size_t cap)
+{
+    bool empty = len == 0 && value == 0;
+    if (!out || cap == 0) return 0;
+    if (op_len == 1 && *op == 'o' && empty && fd == -1) {
+        int fresh = sw_board_create();
+        if (fresh < 0) return sw_error("cannot create swarm board", out, cap);
+        char number[32];
+        int n = snprintf(number, sizeof(number), "%d", fresh);
+        size_t written = n > 0 && n < (int)sizeof(number) ? sw_packet(true, number, (size_t)n, out, cap) : 0;
+        if (!written) close(fresh);
+        return written;
+    }
+    if (fd < 0 || op_len != 1) return sw_error("board unavailable", out, cap);
+    switch (*op) {
+        case 'I':
+            if (value || len == 0 || len > JS_BINDINGS_CAP) break;
+            if (!js_write(fd, js_base(), payload, len)) return sw_error("cannot publish swarm source bindings", out, cap);
+            return sw_packet(true, NULL, 0, out, cap);
+        case 'i':
+            if (!empty) break;
+            return js_read(fd, js_base(), JS_BINDINGS_CAP, out, cap);
+        case 'L':
+        case 'U':
+            if (!empty) break;
+            return js_lock(fd, *op == 'U', out, cap);
+        case 'S':
+        case 'W': {
+            if (value || (*op == 'S' ? len != 0 : len == 0 || len > JS_STATE_CAP)) break;
+            uint8_t slot;
+            if (!board_read_bytes(fd, &slot, sizeof slot, js_state()) || slot > 1)
+                return sw_error("invalid swarm JavaScript state slot", out, cap);
+            if (*op == 'S') return js_read(fd, js_slot(slot), JS_STATE_CAP, out, cap);
+            slot = 1 - slot;
+            if (!js_write(fd, js_slot(slot), payload, len) ||
+                !board_write_bytes(fd, &slot, sizeof slot, js_state()))
+                return sw_error("cannot commit swarm JavaScript state", out, cap);
+            return sw_packet(true, NULL, 0, out, cap);
+        }
+        case 'c':
+            if (!empty) break;
+            if (close(fd) != 0) return sw_error("cannot close swarm board", out, cap);
+            return sw_packet(true, NULL, 0, out, cap);
+        case 'p':
+            return sw_board_post(fd, value, payload, len, out, cap);
+        case 'r':
+            if (!len) return sw_board_read(fd, value, out, cap);
+            break;
+        case 'n': {
+            if (!empty) break;
+            if (!board_begin(fd, F_RDLCK)) return sw_error("board lock failed", out, cap);
+            size_t count, workers;
+            bool counted = board_count(fd, &count, &workers);
+            if (!board_end(fd)) return sw_error("board unlock failed", out, cap);
+            if (!counted) return sw_error("board read failed", out, cap);
+            char number[32];
+            int n = snprintf(number, sizeof(number), "%zu", workers);
+            if (n < 0 || n >= (int)sizeof(number)) return sw_error("board reply failed", out, cap);
+            return sw_packet(true, number, (size_t)n, out, cap);
+        }
+    }
+    return sw_error("invalid swarm board operation", out, cap);
 }

@@ -46,4 +46,4 @@ with Chat(sys.argv[1]) as c:
         assert assistant['parts'] == [{'type': 'text', 'text': answers[turn - 1]}], assistant
         messages = current
 
-print('A18 selected transcript: two turns OK')
+print('Selected transcript: two turns OK')

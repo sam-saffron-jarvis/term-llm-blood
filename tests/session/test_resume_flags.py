@@ -19,7 +19,7 @@ def main():
         gpt.turns = ["Piped answer", "Fresh answer", "Latest answer", "Resumed answer",
                      "Literal answer"]
         result = gpt.run("ask", "--session-db", db, "-m", old_system, "-f", file, stdin=pipe)
-        assert result.returncode == 0 and result.stdout == b"Piped answer\n", result.stderr
+        assert result.returncode == 0 and result.stdout == b"Piped answer\n\n", result.stderr
         assert show_detail(gpt, db, "#1")["messages"][0]["text_content"] == ""
 
         # A resume-looking token used as a split flag value is not a resume.

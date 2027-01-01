@@ -2,6 +2,8 @@
 
 static const char prompt_mode[] = "prompt";
 static const char auto_mode[] = "auto";
+// Only the command line can ask for this; configuration cannot.
+static const char yolo_mode[] = "yolo";
 
 // UTF-8 encodings of the whitespace recognized by Go's strings.TrimSpace.
 static size_t space_width(const unsigned char *s, size_t n) {
@@ -76,8 +78,9 @@ const char *guardian_mode(json_t *root, const char *surface, const char *cli, bo
     if (cli && *cli) {
         if (!strcmp(cli, prompt_mode)) explicit_mode = prompt_mode;
         else if (!strcmp(cli, auto_mode)) explicit_mode = auto_mode;
+        else if (!strcmp(cli, yolo_mode)) explicit_mode = yolo_mode;
         else {
-            error = "invalid CLI approval mode: expected prompt or auto";
+            error = "invalid CLI approval mode: expected prompt, auto or yolo";
             goto fail;
         }
     }

@@ -78,7 +78,7 @@ def check(fx):
         if body:
             assert body['model'] == MODEL and body['store'] is False
     receipt, = [row for row in fx.trace[-1][-1]['input'] if row.get('type') == 'function_call_output']
-    assert receipt['call_id'] == 'call_guarded' and 'Guardian: denied' in receipt['output']
+    assert receipt['call_id'] == 'call_guarded' and 'Error [PERMISSION_DENIED]: guardian denied this action:' in receipt['output']
     fx.trace.clear()
 
 

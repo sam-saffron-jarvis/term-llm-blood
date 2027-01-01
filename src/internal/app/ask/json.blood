@@ -5,7 +5,17 @@ pub fn json_string(text: str) -> str {
     std.json.encode(text).replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e").replace(" ", r"\u2028").replace(" ", r"\u2029")
 }
 
-pub fn json_start(seq: u64, ts: str, model: str, tools: bool, names: str = "", code: bool = false, skill_search: bool = false) -> str {
+pub struct JSONSession {
+    agent: str = "",
+    mcp: str = "",
+    provider: str = "",
+    id: str = "",
+    resuming: bool = false,
+    search: bool = false,
+    yolo: bool = false,
+}
+
+pub fn json_start(seq: u64, ts: str, model: str, tools: bool, names: str = "", code: bool = false, skill_search: bool = false, meta: JSONSession = JSONSession {}) -> str {
     let tool_names = if tools { "read_file" } else { names.clone() }
     if code {
         if !tool_names.is_empty() { tool_names.push(",") }
@@ -15,10 +25,8 @@ pub fn json_start(seq: u64, ts: str, model: str, tools: bool, names: str = "", c
         if !tool_names.is_empty() { tool_names.push(",") }
         tool_names.push("search_skills")
     }
-    let model_json = json_string(model)
-    let time_json = json_string(ts)
-    // The local stream has no persisted session ID or Go provider label.
-    "{\"agent\":null,\"mcp\":\"\",\"model\":$model_json,\"resuming\":false,\"search\":false,\"seq\":$seq,\"tools\":\"$tool_names\",\"ts\":$time_json,\"type\":\"session.started\",\"yolo\":false}\n"
+    let agent = if meta.agent.is_empty() { "null" } else { json_string(meta.agent) }
+    "{\"agent\":$agent,\"mcp\":${json_string(meta.mcp)},\"model\":${json_string(model)},\"provider\":${json_string(meta.provider)},\"resuming\":${meta.resuming},\"search\":${meta.search},\"seq\":$seq,\"session_id\":${json_string(meta.id)},\"tools\":${json_string(tool_names)},\"ts\":${json_string(ts)},\"type\":\"session.started\",\"yolo\":${meta.yolo}}\n"
 }
 
 pub fn json_delta(seq: u64, ts: str, text: str) -> str {
@@ -27,17 +35,22 @@ pub fn json_delta(seq: u64, ts: str, text: str) -> str {
     "{\"seq\":$seq,\"text\":$text_json,\"ts\":$time_json,\"type\":\"text.delta\"}\n"
 }
 
-pub fn json_usage(seq: u64, ts: str, input: u64, output: u64) -> str {
+pub fn json_usage(seq: u64, ts: str, input: u64, output: u64, cached: u64 = 0, write: u64 = 0) -> str {
     let time_json = json_string(ts)
-    "{\"input_tokens\":$input,\"output_tokens\":$output,\"seq\":$seq,\"ts\":$time_json,\"type\":\"usage\"}\n"
+    "{\"cache_write_tokens\":$write,\"cached_input_tokens\":$cached,\"input_tokens\":$input,\"output_tokens\":$output,\"seq\":$seq,\"ts\":$time_json,\"type\":\"usage\"}\n"
 }
 
-pub fn json_end(seq: u64, ts: str, input: u64, output: u64, duration_ms: u64, turns: u64, calls: u64) -> str {
+pub fn json_retry(seq: u64, ts: str, retry: Retry) -> str {
+    let time_json = json_string(ts)
+    "{\"attempt\":${retry.attempt},\"max\":0,\"seq\":$seq,\"ts\":$time_json,\"type\":\"retry\",\"wait_seconds\":${retry.wait}}\n"
+}
+
+pub fn json_end(seq: u64, ts: str, input: u64, output: u64, duration_ms: u64, turns: u64, calls: u64,
+                stats: UsageStats = UsageStats {}, last: Option<u64> = .None) -> str {
     let time_json = json_string(ts)
     let done_seq = seq + 1
-    // Only report measured counts and duration; cache and phase metrics are unavailable.
-    // Go's done.tokens is the completion token count, not prompt plus completion.
-    "{\"duration_ms\":$duration_ms,\"input_tokens\":$input,\"llm_calls\":$turns,\"output_tokens\":$output,\"seq\":$seq,\"tool_calls\":$calls,\"ts\":$time_json,\"type\":\"stats\"}\n{\"seq\":$done_seq,\"tokens\":$output,\"ts\":$time_json,\"type\":\"done\"}\n"
+    let done_tokens = last ?? output
+    "{\"cache_write_tokens\":${stats.cache_write},\"cached_input_tokens\":${stats.cached},\"duration_ms\":$duration_ms,\"input_tokens\":$input,\"llm_calls\":$turns,\"llm_ms\":${stats.llm_ns / 1000000},\"output_tokens\":$output,\"seq\":$seq,\"tool_calls\":$calls,\"tool_ms\":${stats.tool_ns / 1000000},\"ts\":$time_json,\"type\":\"stats\"}\n{\"seq\":$done_seq,\"tokens\":$done_tokens,\"ts\":$time_json,\"type\":\"done\"}\n"
 }
 
 pub fn json_error(seq: u64, ts: str, message: str) -> str {
@@ -49,7 +62,7 @@ pub fn json_error(seq: u64, ts: str, message: str) -> str {
 test "ask JSON start reports the local model and enabled tool without a fabricated session" {
     let ts = "2026-12-28T08:12:14Z"
     let start = json_start(0, ts, "local\"model", true)
-    assert start == "{\"agent\":null,\"mcp\":\"\",\"model\":\"local\\\"model\",\"resuming\":false,\"search\":false,\"seq\":0,\"tools\":\"read_file\",\"ts\":\"2026-12-28T08:12:14Z\",\"type\":\"session.started\",\"yolo\":false}\n"
+    assert start == "{\"agent\":null,\"mcp\":\"\",\"model\":\"local\\\"model\",\"provider\":\"\",\"resuming\":false,\"search\":false,\"seq\":0,\"session_id\":\"\",\"tools\":\"read_file\",\"ts\":\"2026-12-28T08:12:14Z\",\"type\":\"session.started\",\"yolo\":false}\n"
     let disabled = std.json.Cursor.new(json_start(0, ts, "local", false))
     assert disabled.field("tools")?.as_str()? == ""
 }
@@ -81,10 +94,10 @@ test "ask JSON deltas and errors escape newlines and retain the original text" {
 
 test "ask JSON usage emits one record with exact counts including zero" {
     let usage = json_usage(4, "2026-12-28T08:12:16Z", 120, 0)
-    assert usage == "{\"input_tokens\":120,\"output_tokens\":0,\"seq\":4,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"usage\"}\n"
+    assert usage == "{\"cache_write_tokens\":0,\"cached_input_tokens\":0,\"input_tokens\":120,\"output_tokens\":0,\"seq\":4,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"usage\"}\n"
 }
 
 test "ask JSON final records have adjacent sequence numbers and exact counters" {
     let end = json_end(5, "2026-12-28T08:12:16Z", 17, 8, 2186, 2, 1)
-    assert end == "{\"duration_ms\":2186,\"input_tokens\":17,\"llm_calls\":2,\"output_tokens\":8,\"seq\":5,\"tool_calls\":1,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"stats\"}\n{\"seq\":6,\"tokens\":8,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"done\"}\n"
+    assert end == "{\"cache_write_tokens\":0,\"cached_input_tokens\":0,\"duration_ms\":2186,\"input_tokens\":17,\"llm_calls\":2,\"llm_ms\":0,\"output_tokens\":8,\"seq\":5,\"tool_calls\":1,\"tool_ms\":0,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"stats\"}\n{\"seq\":6,\"tokens\":8,\"ts\":\"2026-12-28T08:12:16Z\",\"type\":\"done\"}\n"
 }

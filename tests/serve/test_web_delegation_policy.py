@@ -132,7 +132,7 @@ def main(binary):
                        ('read_file', {'path': '../outside.txt'})):
         blocked(binary, name, forbidden=(name, args))
     single_attempt(binary)
-    print('B6c policy: model and agent ceilings, preferences, route assertions and child scope passed')
+    print('Delegation policy: model and agent ceilings, preferences, route assertions and child scope passed')
 
 
 if __name__ == '__main__':

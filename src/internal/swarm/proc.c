@@ -123,7 +123,7 @@ static bool sigchld_safe(void) {
  * reopen by name to repair a missing or replaced approved root. */
 static int pin_workspace(int workspace, char *root, size_t cap) {
     const char *approved = workspace_read_root(workspace);
-    if (!approved || strlen(approved) >= cap || !lt_child_root_valid(workspace, approved)) return -1;
+    if (!approved || strlen(approved) >= cap || !tool_child_root_valid(workspace, approved)) return -1;
     int pin = fcntl(workspace, F_DUPFD_CLOEXEC, FIRST_TEMP_FD);
     if (pin >= 0) memcpy(root, approved, strlen(approved) + 1);
     return pin;
@@ -131,7 +131,7 @@ static int pin_workspace(int workspace, char *root, size_t cap) {
 
 size_t sw_proc_begin(const char *root, int workspace, uint8_t *out, size_t cap) {
     struct sigaction ignore = {.sa_handler = SIG_IGN};
-    if (!out || !cap || active || checked || lt_child_mode() != 0 ||
+    if (!out || !cap || active || checked || tool_child_mode() != 0 ||
         !root || strnlen(root, sizeof parent_root) >= sizeof parent_root || !img_valid_root(root))
         return sw_error(SW_LAUNCH_ERROR, out, cap);
 
@@ -165,7 +165,7 @@ size_t sw_proc_begin_build(const char *root, int workspace, const char *test,
     // Copy-time credential checks use the trusted parent configuration.
     char error[192];
     slots[0].evidence_fd = -1;
-    if (!lt_child_root_valid(workspace_fd, parent_workspace_root)) {
+    if (!tool_child_root_valid(workspace_fd, parent_workspace_root)) {
         (void)sw_proc_stop(out, cap);
         return sw_error("approved builder workspace is unavailable", out, cap);
     }
@@ -173,7 +173,7 @@ size_t sw_proc_begin_build(const char *root, int workspace, const char *test,
         (void)sw_proc_stop(out, cap);
         return sw_error(error, out, cap);
     }
-    if (!lt_child_root_valid(workspace_fd, parent_workspace_root)) {
+    if (!tool_child_root_valid(workspace_fd, parent_workspace_root)) {
         (void)sw_proc_stop(out, cap);
         return sw_error("approved builder workspace changed during snapshot", out, cap);
     }
@@ -320,7 +320,7 @@ static bool spawn_slot(struct swarm_slot *slot, const uint8_t *job, size_t len,
     snprintf(root_env, sizeof root_env, SW_ROOT "=%s", root);
     if (test) snprintf(test_env, sizeof test_env, BUILD_TEAM_TEST_ENV "=%s", test);
     if (member_workspace >= 0) {
-        if (!workspace_root || board_fd < 0 || !lt_child_root_valid(member_workspace, workspace_root) ||
+        if (!workspace_root || board_fd < 0 || !tool_child_root_valid(member_workspace, workspace_root) ||
             strlen(workspace_root) >= PATH_MAX) goto done;
         snprintf(workspace_env, sizeof workspace_env, SW_WORKSPACE_ROOT "=%s", workspace_root);
     }
@@ -465,7 +465,7 @@ size_t sw_proc_poll(unsigned index, uint8_t *out, size_t cap) {
 }
 
 sw_proc_team *sw_proc_team_create(const char *root, int workspace, size_t count) {
-    if (active || checked || lt_child_mode() != 0 || !sigchld_safe() || !count || count > SLOT_COUNT ||
+    if (active || checked || tool_child_mode() != 0 || !sigchld_safe() || !count || count > SLOT_COUNT ||
         !root || strnlen(root, ROOT_MAX) >= ROOT_MAX || !img_valid_root(root)) return NULL;
     sw_proc_team *team = calloc(1, sizeof(*team) + count * sizeof(team->slots[0]));
     if (!team) return NULL;
@@ -578,7 +578,7 @@ static bool has_seals(int fd, int required, int forbidden) {
 }
 
 bool sw_proc_child_check(bool *board_enabled) {
-    if (!board_enabled || checked || active || lt_child_mode() != 0) return false;
+    if (!board_enabled || checked || active || tool_child_mode() != 0) return false;
     const char *owner = getenv(SW_OWNER), *root = getenv(SW_ROOT), *board = getenv(SW_BOARD);
     if (!owner || !root || !board || (strcmp(board, "0") && strcmp(board, "1")) ||
         strnlen(root, sizeof checked_root) >= sizeof checked_root || !img_valid_root(root))
@@ -610,12 +610,13 @@ bool sw_proc_child_check(bool *board_enabled) {
     if (enabled) {
         if (!descriptor_shape(BOARD_FD, &st, O_RDWR) || !S_ISREG(st.st_mode) ||
             st.st_size <= 0 || !descriptor_target(BOARD_FD, MEMFD_TARGET("term-swarm-board"), true) ||
-            !has_seals(BOARD_FD, SIZE_SEALS, F_SEAL_WRITE))
+            !has_seals(BOARD_FD, SIZE_SEALS, F_SEAL_WRITE) ||
+            fcntl(BOARD_FD, F_SETFD, FD_CLOEXEC) < 0)
             return false;
     }
     const char *workspace = getenv(SW_WORKSPACE_ROOT);
     if (workspace && (!enabled || strnlen(workspace, sizeof checked_workspace_root) >= sizeof checked_workspace_root ||
-        !lt_child_root_valid(WORKSPACE_FD, workspace) || fcntl(WORKSPACE_FD, F_SETFD, FD_CLOEXEC) < 0))
+        !tool_child_root_valid(WORKSPACE_FD, workspace) || fcntl(WORKSPACE_FD, F_SETFD, FD_CLOEXEC) < 0))
         return false;
     const char *test = getenv(BUILD_TEAM_TEST_ENV);
     if (test) {

@@ -21,7 +21,7 @@ from test_grok_journey import FixtureHandler, egress_sink
 
 DISCOVERY = '/_proxy/client/v2/providers'
 DEFAULT, ALTERNATE = 'writing-lab', 'research-lab'
-READ = {'path': 'b8u-note.txt', 'start_line': 2, 'end_line': 2}
+READ = {'path': 'note.txt', 'start_line': 2, 'end_line': 2}
 
 
 class ZenJourney(Fixture):
@@ -43,7 +43,7 @@ class ZenJourney(Fixture):
         intent = 'Read only the second line of ' + READ['path'] if tagged else 'Answer without tools'
         self.prompt = f'{intent}. Request {nonce}.'
         self.answer = f'Scoped Zen stream complete: café 雪 {nonce}'
-        self.call_id = 'call_b8u_' + nonce
+        self.call_id = 'call_' + nonce
         self.witness = 'Recorded observation 雪 ' + token_hex(16)
         self.outside = 'Outside the requested slice ' + token_hex(16)
 
@@ -114,7 +114,8 @@ providers:
         assert [text_content(m) for m in messages if m['role'] == 'user'] == [self.prompt]
         tools = body.get('tools') or []
         if self.tagged:
-            [tool] = tools
+            assert sorted(t['function']['name'] for t in tools) == ['manage_workspace', 'read_file']
+            [tool] = [t for t in tools if t['function']['name'] == 'read_file']
             assert tool['type'] == 'function' and tool['function']['name'] == 'read_file'
             assert tool['function']['parameters']['properties']['path']['type'] == 'string'
         else:
@@ -175,7 +176,7 @@ providers:
     def ask(self):
         select = ['-p', f'{self.selected}:{self.selector}'] if self.tagged else []
         tools = 'read_file' if self.tagged else 'none'
-        return subprocess.run([self.binary, 'ask', '--text', '--no-session', '--no-search', '--skills', 'none',
+        return subprocess.run([self.binary, 'ask', '--porcelain', '--no-session', '--no-search', '--skills', 'none',
                                '--approval', 'prompt', '--tools', tools, *select, self.prompt],
                               cwd=self.workspace, env=self.env, stdin=subprocess.DEVNULL,
                               capture_output=True, encoding='utf-8', timeout=10)

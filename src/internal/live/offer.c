@@ -12,7 +12,7 @@ static const char *offer_text(json_t *body, const char *key, int optional) {
 }
 
 json_t *lv_offer(json_t *body) {
-    if (!px_keys(body, "sdp session_id audio_transport"))
+    if (!proxy_keys(body, "sdp session_id audio_transport"))
         return NULL;
 
     const char *sdp = offer_text(body, "sdp", 0);

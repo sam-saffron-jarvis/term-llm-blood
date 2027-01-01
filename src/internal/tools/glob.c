@@ -93,7 +93,7 @@ static void visit(GlobWalk *w, int fd, const char *name, char **next,
     // Apply the same policy to descendants, including protected paths and
     // special filesystem mounts, rather than just approving the base path.
     const char *ignored = NULL;
-    char *allowed = lt_path(w->path, false, false, &ignored);
+    char *allowed = tool_path(w->path, false, false, &ignored);
     if (!allowed) { w->path[len] = '\0'; return; }
     free(allowed);
     if (stopped(w)) { w->path[len] = '\0'; return; }
@@ -343,7 +343,7 @@ static char *format(GlobWalk *w) {
     return result;
 }
 
-LT_TOOL(glob) {
+TOOL_HANDLER(glob) {
     json_t *jp = json_object_get(args, "pattern"), *jb = json_object_get(args, "path");
     const char *p = json_string_value(jp), *base = json_string_value(jb);
     if (!p || json_string_length(jp) != strlen(p) || strlen(p) > GLOB_PATTERN || !valid_pattern(p)) {
@@ -356,7 +356,7 @@ LT_TOOL(glob) {
     }
     GlobWalk w = {0};
     if (stopped(&w)) { *err = "glob stopped"; return NULL; }
-    char *root = lt_path(base && *base ? base : ".", false, false, err);
+    char *root = tool_path(base && *base ? base : ".", false, false, err);
     if (!root) return NULL;
     size_t len = strlen(root);
     if (!len || root[0] != '/' || len >= sizeof w.path) {

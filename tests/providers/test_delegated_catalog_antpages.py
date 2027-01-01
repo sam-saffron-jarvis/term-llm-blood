@@ -69,7 +69,7 @@ def check(source):
         do_GET = do_HEAD = do_POST = do_OPTIONS = do_CONNECT = respond
         do_PUT = do_DELETE = do_PATCH = do_TRACE = respond
 
-    with tempfile.TemporaryDirectory(prefix="blood-a34-antpages-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="blood-antpages-") as temp, \
             HTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(temp)
         dirs = {name: root / name for name in ("bin", "home", "conf", "data", "cache", "state", "tmp")}

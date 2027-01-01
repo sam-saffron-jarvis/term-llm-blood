@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: the config-only doctor accepts ordinary root and nested settings."""
+"""The config-only doctor accepts ordinary root and nested settings."""
 
 import json
 from pathlib import Path
@@ -67,7 +67,7 @@ file_tracking:
 
 
 def check_clean(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-clean-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="clean-") as tmp:
         root = Path(tmp).resolve()
         env = {
             "PATH": "/usr/bin:/bin",

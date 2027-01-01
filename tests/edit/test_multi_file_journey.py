@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A41/g12: preview a coordinated literal edit with Go or native Blood."""
+"""Preview a coordinated literal edit with Go or native Blood."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -57,7 +57,7 @@ def stream(route, reply):
              "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 5},
         ]
         return "application/x-ndjson", "".join(json.dumps(row) + "\n" for row in rows)
-    header = {"id": "a41-fixture", "model": MODEL, "object": "chat.completion.chunk"}
+    header = {"id": "fixture", "model": MODEL, "object": "chat.completion.chunk"}
     rows = [
         dict(header, choices=[{"index": 0, "delta": {"role": "assistant", "content": reply},
                                "finish_reason": None}]),
@@ -119,7 +119,7 @@ def target_state(path):
 
 
 def journey(exe):
-    with tempfile.TemporaryDirectory(prefix="a41-edit-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="edit-") as tmp:
         home = Path(tmp).resolve()
         root = home / "workspace"
         root.mkdir()

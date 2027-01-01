@@ -12,7 +12,7 @@ def check(binary):
         f.config.write_text(config.replace(
             "\nproxy:\n", "\n    headers:\n      X-Fixture-Direct: direct-only\nproxy:\n",
         ), encoding="utf-8")
-        f.env["OPENCODE_API_KEY"] = "synthetic-a15-direct-key"
+        f.env["OPENCODE_API_KEY"] = "synthetic-direct-key"
         f.turns = [msg("Synthetic Messages reply.")]
         result = f.run(
             "ask", "--text", "--no-spinner", "-p", "opencode-go:minimax-m3", "hello",

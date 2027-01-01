@@ -37,7 +37,7 @@ def check(binary):
             return 'Recovered pair.'
         return 'Search complete.'
 
-    preferences = 'agents:\n  preferences:\n    fixture-b6a:\n      tools_disabled: [read_file]\n'
+    preferences = 'agents:\n  preferences:\n    fixture-web-agent:\n      tools_disabled: [read_file]\n'
     with Fixture(peer, enabled=('read_file', 'glob', 'grep', 'shell'), config_extra=preferences) as fx:
         target = fx.workspace / filename
         target.write_text(value + '\n')

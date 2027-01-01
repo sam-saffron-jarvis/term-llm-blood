@@ -99,11 +99,11 @@ static char *chat_memory_invoke(const char *op,const char *name,json_t *schema,j
         *err="Memory tool denied: interactive approval required";
         return NULL;
     }
-    // lt_validate treats null optional builtin arguments as omitted. Memory
+    // tool_validate treats null optional builtin arguments as omitted. Memory
     // scripts accept the stricter fixed schema; check before displaying it.
-    if (lt_validate(schema,args,NULL) || json_is_null(json_object_get(args,"mode")) ||
+    if (tool_validate(schema,args,NULL) || json_is_null(json_object_get(args,"mode")) ||
         json_is_null(json_object_get(args,"path_prefix")) || json_is_null(json_object_get(args,"max_chars")) ||
-        (!strcmp(name,"memory_inspect") && !chat_memory_fragment(lt_str(args,"path")))) {
+        (!strcmp(name,"memory_inspect") && !chat_memory_fragment(tool_str(args,"path")))) {
         *err="Invalid memory tool arguments";
         return NULL;
     }

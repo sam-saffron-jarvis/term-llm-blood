@@ -35,3 +35,55 @@ pub fn max_turns_exceeded_warning(max_turns: u64) -> str {
     }
     "WARNING: agent is out of turns. Send a follow-up with updated instructions or increase max_turns."
 }
+
+priv const FINAL_TURN_HINT: str = "IMPORTANT: Do not call any tools. Use the information already retrieved and answer directly."
+
+/// Project Go's request-only instruction without adding it to replay history.
+/// A one-turn run is not restricted; its first request may advertise tools.
+pub fn final_turn_body(body: str, attempt: u64, limit: u64, fold: bool) -> Result<str,str> {
+    if attempt == 0 || limit == 0 || attempt != limit - 1 { return .Ok(body.clone()) }
+    let wire = append_final_turn(body, fold) catch { _ => return .Err("cannot prepare final turn") }
+    .Ok(move wire)
+}
+
+priv fn append_final_turn(body: str, fold: bool) -> str fails { std.json.Bad, providers.opencompat.RequestError } {
+    let role = if fold { "user" } else { "developer" }
+    let text = if fold { "<developer>\n$FINAL_TURN_HINT\n</developer>" } else { FINAL_TURN_HINT.clone() }
+    let hint = "{\"role\":\"$role\",\"content\":${std.json.encode(text)}}"
+    let fields = std.json.Cursor.new(body)
+    let out = "{"
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let raw = if key == "messages" {
+            let rows = field.value
+            let messages = "["
+            while (rows.next_elem()?) is .Some(row) {
+                if messages.len() > 1 { messages.push(",") }
+                messages.push(providers.opencompat.raw_json(row)?)
+            }
+            if messages.len() > 1 { messages.push(",") }
+            messages.push(hint)
+            messages.push("]")
+            move messages
+        } else { providers.opencompat.raw_json(field.value)? }
+        control_member(mut out, key, raw)
+    }
+    out.push("}")
+    out
+}
+
+test "final turn hint is request only and skips the first attempt" {
+    let body = r#"{"messages":[{"role":"tool","tool_call_id":"test","content":"result"}],"tool_choice":"auto"}"#
+    assert final_turn_body(body, 0, 1, true) == .Ok(body.clone())
+    assert final_turn_body(body, 1, 3, true) == .Ok(body.clone())
+    for fold in [true, false] {
+        let wire = final_turn_body(body, 1, 2, fold).value()?
+        let root = std.json.Cursor.new(wire)
+        let rows = root.field("messages")?
+        assert rows.index(0)?.str_or("tool_call_id", "")? == "test"
+        let hint = rows.index(1)?
+        assert hint.str_or("role", "")? == if fold { "user" } else { "developer" }
+        assert hint.str_or("content", "")? == if fold { "<developer>\n$FINAL_TURN_HINT\n</developer>" } else { FINAL_TURN_HINT }
+        assert root.str_or("tool_choice", "")? == "auto"
+    }
+}

@@ -22,11 +22,11 @@ import tempfile
 from chat_driver import Chat
 
 
-CALL_ID = "n08-trace-read-1"
+CALL_ID = "trace-read-1"
 TOOL = "read_file"
 INPUT_FILE = "trace-input.txt"
-RESULT_CANARY = "N08_TRACE_RESULT_CANARY_7c4e"
-SECOND_CANARY = "N08_TRACE_LINE_TWO_CANARY_9a2f"
+RESULT_CANARY = "TRACE_RESULT_CANARY_7c4e"
+SECOND_CANARY = "TRACE_LINE_TWO_CANARY_9a2f"
 FILE_BODY = f"{RESULT_CANARY}\n{SECOND_CANARY}\n"
 PROMPT = "Read the synthetic trace fixture once, then report."
 FINAL_REPLY = "The trace fixture was read; this visible reply is saved."
@@ -53,7 +53,7 @@ def dialogue(request):
 
 def check_tool_round(initial, followup):
     offered = [entry["function"]["name"] for entry in initial.get("tools", [])]
-    assert offered == [TOOL], offered
+    assert sorted(offered) == sorted([TOOL, "manage_workspace"]), offered
     assert dialogue(initial) == [("user", PROMPT)], initial.get("messages")
     initial_wire = json.dumps(initial, ensure_ascii=False)
     for mark in PRIVATE_MARKS:
@@ -131,13 +131,13 @@ def stored_turns(db):
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     assert binary.is_file(), binary
-    with tempfile.TemporaryDirectory(prefix="n08-trace-summary-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="trace-summary-") as tmp:
         store = Path(tmp)
         db = store / "sessions.db"
         export_path = store / "trace-export.md"
 
         with Chat(
-            args=("--session-db", str(db), "--tools", TOOL),
+            args=("--session-db", str(db), "--no-search", "--tools", TOOL),
             turns=[
                 {"calls": [(CALL_ID, TOOL, {"path": INPUT_FILE})]},
                 [FINAL_REPLY],
@@ -169,7 +169,7 @@ def main():
             assert mark.encode("utf-8") not in first_db, mark
 
         with Chat(
-            args=("--session-db", str(db), f"--resume={session_id}", "--tools", TOOL),
+            args=("--session-db", str(db), f"--resume={session_id}", "--no-search", "--tools", TOOL),
             turns=[[NEXT_REPLY]],
             start=.02,
             gap=0,

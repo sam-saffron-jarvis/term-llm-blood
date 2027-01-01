@@ -22,7 +22,7 @@ import time
 
 from web_agent_fixture import (
     AGENT, MODEL, READ_FILE, READ_ID, READ_PROMPT, SYSTEM,
-    Fixture as B6AFixture, _sse, last_user, receipt, text_content, tool_call, tool_names,
+    Fixture as WebAgentFixture, _sse, last_user, receipt, text_content, tool_call, tool_names,
 )
 
 READ_ARGS = {'path': READ_FILE}
@@ -40,7 +40,7 @@ def _stream(reply, index):
     return (*parts[:-1], b'data: ' + json.dumps(chunk).encode() + b'\n\n', parts[-1])
 
 
-class Fixture(B6AFixture):
+class Fixture(WebAgentFixture):
     """Use `hold='before_read'` or `'after_read'` to hold one provider response.
 
     `wait_held()` guarantees the selected request passed provider validation.

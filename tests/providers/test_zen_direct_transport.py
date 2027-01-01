@@ -13,9 +13,9 @@ from pathlib import Path
 
 ROOT_PATH = '/fixture/tenant/zen/v1'
 MODEL = 'deepseek-v4-flash'
-CONFIG_KEY = 'synthetic-b8c-explicit-zen'
-ENV_KEY = 'synthetic-b8c-environment-zen'
-HEADER = 'synthetic-b8c-gateway'
+CONFIG_KEY = 'synthetic-explicit-zen'
+ENV_KEY = 'synthetic-environment-zen'
+HEADER = 'synthetic-gateway'
 PROMPT = 'Check direct Zen transport.'
 PARTS = ('Native Zen ', 'streamed response.')
 
@@ -64,7 +64,7 @@ def check(source):
 
         do_CONNECT = do_GET
 
-    with tempfile.TemporaryDirectory(prefix='b8c-wire-', dir='/tmp') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='wire-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(tmp)
         standalone = root / 'standalone'
@@ -113,7 +113,7 @@ providers:
                     cwd=workspace, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=12,
                 )
                 assert result.returncode == 0, f'direct ask exited {result.returncode}'
-                assert result.stdout == (''.join(PARTS) + '\n').encode(), 'unexpected response text'
+                assert result.stdout == (''.join(PARTS) + '\n\n').encode(), 'unexpected response text'
                 assert [(method, path) for method, path, _, _ in requests] == [
                     ('POST', f'{ROOT_PATH}/chat/completions')], 'unexpected request sequence'
                 _, _, headers, raw = requests[0]

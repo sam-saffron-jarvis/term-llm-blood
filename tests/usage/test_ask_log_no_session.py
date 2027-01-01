@@ -105,7 +105,7 @@ def file_snapshot(path):
 
 
 def exercise(binary):
-    with TemporaryDirectory(prefix="a43-no-session-") as directory, \
+    with TemporaryDirectory(prefix="no-session-") as directory, \
             ThreadingHTTPServer(("127.0.0.1", 0), OllamaFixture) as server:
         root = Path(directory)
         host = f"http://127.0.0.1:{server.server_port}"

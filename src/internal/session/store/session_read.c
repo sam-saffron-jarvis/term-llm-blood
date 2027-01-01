@@ -1,4 +1,5 @@
 #include "internal/sqliteutil/store.h"
+#include "internal/session/db.h"
 
 /* Reject the entire transcript if any row cannot be represented as plain text.
  * Guard JSON traversal so one malformed row cannot hide other sessions. */
@@ -23,8 +24,11 @@
 #define MESSAGE_VIEW(binary, filter)                                              \
     "CREATE TEMP VIEW db_projected_messages AS SELECT m.session_id,m.role,m.parts,m.compaction_tail," \
     "m.sequence - EXISTS(SELECT 1 FROM main.messages h WHERE h.session_id" binary "=m.session_id AND " \
-    "h.sequence=0 AND h.role" binary "='system') AS sequence FROM main.messages m " \
-    "WHERE NOT(m.sequence=0 AND m.role" binary "='system')" filter
+    "h.sequence=0 AND h.role" binary "='system') " \
+    "- (SELECT count(*) FROM main.messages d WHERE d.session_id" binary "=m.session_id " \
+    "AND d.sequence>=0 AND d.sequence<m.sequence AND " SESSION_START_ROW("d") ") " \
+    "AS sequence FROM main.messages m WHERE NOT(m.sequence=0 AND m.role" binary "='system') " \
+    "AND NOT " SESSION_START_ROW("m") filter
 
 /* A dense even-length sequence plus the role check guarantees complete pairs. */
 #define SESSION_ROWS(binary, filter, extra)                                       \
@@ -38,7 +42,7 @@
     filter                                                                       \
     "AND ((s.mode='chat' AND s.origin='tui' AND s.provider_key=s.provider "      \
     "AND s.user_turns=0 AND s.transcript_rev=0 AND NOT EXISTS "                   \
-    "(SELECT 1 FROM main.messages m WHERE m.session_id" binary "=s.id)) "       \
+    "(SELECT 1 FROM main.messages m WHERE m.session_id" binary "=s.id AND NOT " SESSION_START_ROW("m") ")) "       \
     "OR EXISTS (SELECT count(*) FROM db_projected_messages m WHERE m.session_id" binary "=s.id " \
     "HAVING count(*)>0 AND count(*)%2=0 AND min(m.sequence)=0 "                    \
     "AND max(m.sequence)=count(*)-1 AND sum(CASE "                                \

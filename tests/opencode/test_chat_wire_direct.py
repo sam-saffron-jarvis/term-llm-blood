@@ -12,8 +12,8 @@ from opencode_fixture import OC, answer
 
 WIRE_MODEL = "minimax-m4"
 SELECTED = "minimax-m4-xhigh"
-ENV_KEY = "synthetic-a13-opencode-direct-key"
-CUSTOM_VALUE = "synthetic-a13-direct-header"
+ENV_KEY = "synthetic-opencode-direct-key"
+CUSTOM_VALUE = "synthetic-direct-header"
 REPLY = "synthetic direct MiniMax reply"
 
 

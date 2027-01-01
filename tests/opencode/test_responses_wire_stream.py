@@ -8,7 +8,7 @@ from opencode_fixture import OC, finished, resp
 
 
 ARGS = {"path": "notes.txt", "start_line": 2, "end_line": 2}
-CALL_ID = "call_a14_read"
+CALL_ID = "call_read"
 FILE_LINE = "Actual content from the Responses fixture."
 PROMPT = "Read line 2 of notes.txt."
 ANSWER = "Finished reading."
@@ -16,7 +16,7 @@ ANSWER = "Finished reading."
 
 def tool_stream(with_snapshot):
     arguments = json.dumps(ARGS)
-    item = dict(type="function_call", id="fc_a14_read", call_id=CALL_ID,
+    item = dict(type="function_call", id="fc_read", call_id=CALL_ID,
                 name="read_file", status="completed")
     added = dict(type="response.output_item.added", output_index=0,
                  item={**item, "arguments": "", "status": "in_progress"})

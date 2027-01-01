@@ -40,8 +40,7 @@ class GPTAskWire(unittest.TestCase):
             self.assertIsInstance(reasoning, dict, "missing reasoning object")
             self.assertEqual(reasoning.get("effort"), "medium")
 
-            self.assertIn("instructions", body, "missing instructions field")
-            self.assertIsInstance(body["instructions"], str)
+            self.assertNotIn("instructions", body, "system text belongs in input")
             self.assertIn("input", body, "missing input field")
             self.assertIsInstance(body["input"], list)
             self.assertTrue(body["input"], "input must contain the user prompt")
@@ -67,6 +66,7 @@ class GPTAskWire(unittest.TestCase):
     def test_default_ask_failure_is_redacted(self):
         with GPT() as g:
             g.status = 401
+            g.turns = ["HELLO-GPT"] * 2
             result = g.run("ask", PROMPT)
             self.assertNotEqual(result.returncode, 0, "expected a CLI error")
             self.assertGreater(result.returncode, 0, "expected a CLI error, not a signal")
@@ -75,7 +75,8 @@ class GPTAskWire(unittest.TestCase):
             self.assertTrue(bool(diagnostics.strip()), "missing error diagnostic")
             self.assertNotIn(g.token.encode(), diagnostics, "fixture credential leaked")
             self.assertNotIn(str(g.config).encode(), diagnostics, "config path leaked")
-            self.assertEqual(len(g.requests), 1, "failed ask must not retry or fall back")
+            # Go authenticates once more on 401; nothing else is sent or tried.
+            self.assertEqual(len(g.requests), 2, "failed ask must not retry beyond re-auth or fall back")
             self.assertNotIn(g.token, json.dumps(g.requests, ensure_ascii=False))
 
 

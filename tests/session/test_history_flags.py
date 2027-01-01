@@ -126,7 +126,8 @@ class SessionFlags(unittest.TestCase):
     def test_placement_and_syntax_save_sessions(self):
         with GPT() as fixture:
             fixture.turns = [REPLY] * 16
-            root = fixture.root
+            root = fixture.root.resolve()
+            fixture.env["HOME"] = str(root)
             initial = tree(root)
             baseline = self.ask_baseline(fixture)
             self.assertEqual(tree(root), initial, "ask without --session-db created files")
@@ -179,7 +180,7 @@ class SessionFlags(unittest.TestCase):
     def test_last_wins_and_no_session_false(self):
         with GPT() as fixture:
             fixture.turns = [REPLY] * 40
-            root = fixture.root
+            root = fixture.root.resolve()
             initial = tree(root)
             baseline = self.ask_baseline(fixture)
             self.assertEqual(tree(root), initial, "ask without opt-in created storage")
@@ -274,7 +275,7 @@ class SessionFlags(unittest.TestCase):
     def test_flag_looking_values_and_operands_are_preserved(self):
         with GPT() as fixture:
             fixture.turns = [REPLY] * 30
-            root = fixture.root
+            root = fixture.root.resolve()
             baseline = self.ask_baseline(fixture)
             self.assertEqual(baseline.stderr, b"")
 
@@ -529,7 +530,7 @@ class SessionFlags(unittest.TestCase):
     def test_sessions_flags_last_wins_and_validation(self):
         with GPT() as fixture:
             fixture.turns = [REPLY] * 2
-            root = fixture.root
+            root = fixture.root.resolve()
             seed = root / "seed.db"
             proc = fixture.run("--session-db", seed, "ask", QUESTION)
             self.assertEqual(proc.returncode, 0, proc.stderr)

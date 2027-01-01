@@ -8,6 +8,7 @@ import tempfile
 
 from chat_driver import _turn_packets
 from chat_session_fixture import OfflineChat
+from developer_context_fixture import authored_user, offers_plan
 
 
 TOOL = "read_file"
@@ -44,7 +45,7 @@ def check_round(previous, followup, intro, calls, contents):
 def check(binary, root):
     with OfflineChat(binary, root, rows=32, cols=160) as fixture:
         names = ["fare.rb", "route.rb", "zone.rb"]
-        contents = ["A10_RESULT_FARE", "A10_RESULT_ROUTE", "A10_RESULT_ZONE"]
+        contents = ["RESULT_FARE", "RESULT_ROUTE", "RESULT_ZONE"]
         calls = []
         for name, content in zip(names, contents):
             path = fixture.cwd / name
@@ -78,7 +79,9 @@ def check(binary, root):
         # and reordered dispatches without relying on terminal repaint counts.
         assert len(fixture.requests) == 3, fixture.requests
         initial, next_round, final = fixture.requests
-        assert initial["messages"][-1] == {"role": "user", "content": PROMPT}
+        user = initial["messages"][-1]
+        assert user["role"] == "user"
+        assert authored_user(user["content"], plan=offers_plan(initial)) == PROMPT
         check_round(initial, next_round, FIRST_INTRO, calls[:2], contents[:2])
         check_round(next_round, final, SECOND_INTRO, calls[2:], contents[2:])
 
@@ -86,6 +89,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(__doc__)
-    with tempfile.TemporaryDirectory(prefix="a10-batch-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="batch-") as tmp:
         check(sys.argv[1], Path(tmp).resolve())
     print("OK: batched and subsequent read calls persist once each in PTY order")

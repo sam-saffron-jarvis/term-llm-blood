@@ -16,7 +16,7 @@ static int key_in(const char *key, const char *const *keys) {
 }
 
 /* Before proxy setup can replace the provider fields, validate the original
- * normalized pv_yaml entry. Empty defaults are harmless; never consult them
+ * normalized provider_yaml entry. Empty defaults are harmless; never consult them
  * for an endpoint or credentials. The caller verifies the canonical provider
  * name and owns scoped binding authorization. */
 int acp_guard(json_t *root, const char *model, int delegated) {
@@ -32,8 +32,8 @@ int acp_guard(json_t *root, const char *model, int delegated) {
                                             "resolved_url",
                                             NULL};
     const char *trace = getenv("TERM_LLM_CLI_WIRE_TRACE");
-    if ((trace && !blank(trace)) || !json_is_object(root) || !pv_valid_model(model) ||
-        (delegated != 0 && delegated != 1) || delegated != pv_agy_delegated(root))
+    if ((trace && !blank(trace)) || !json_is_object(root) || !provider_valid_model(model) ||
+        (delegated != 0 && delegated != 1) || delegated != provider_agy_delegated(root))
         return 0;
     for (size_t i = 0; efforts[i]; ++i)
         if (!strcasecmp(model, efforts[i]))
@@ -49,7 +49,7 @@ int acp_guard(json_t *root, const char *model, int delegated) {
     if (providers && !json_is_object(providers))
         return 0;
     json_t *entry = json_object_get(providers, "agy-bin");
-    if (!pv_allowed(entry, model))
+    if (!provider_allowed(entry, model))
         return 0;
 
     json_object_foreach(entry, key, value) {

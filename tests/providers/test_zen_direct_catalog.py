@@ -11,8 +11,8 @@ import tempfile
 import threading
 
 
-TOKEN = "b8c-catalog-synthetic-key"
-PRIVATE = "b8c-fixture-metadata-not-for-output"
+TOKEN = "catalog-synthetic-key"
+PRIVATE = "fixture-metadata-not-for-output"
 MOUNT = "/custom/tenant/zen"
 MODEL_IDS = ["org/Zeta:trial", "alpha"]
 FREE = ["Big-Pickle", "BIG_PICKLE", "bigpickle", "Big Pickle", "beta-FrEe"]
@@ -54,7 +54,7 @@ def check(binary):
 
         do_GET = do_POST = do_HEAD = do_OPTIONS = do_CONNECT = respond
 
-    with tempfile.TemporaryDirectory(prefix="b8c-cat-", dir="/tmp") as temp, \
+    with tempfile.TemporaryDirectory(prefix="cat-") as temp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(temp)
         for name in ("bin", "home", "config", "data", "state", "cache", "tmp", "repo"):

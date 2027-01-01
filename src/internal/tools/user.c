@@ -240,7 +240,7 @@ done:
     return result;
 }
 
-LT_TOOL(ask_user) {
+TOOL_HANDLER(ask_user) {
     json_t *questions = questions_for(args);
     if (!questions) { *err = "Invalid ask_user questions or options"; return NULL; }
     json_t *answers = json_array(), *response = NULL;

@@ -39,12 +39,14 @@ with tempfile.TemporaryDirectory() as td, ThreadingHTTPServer(('127.0.0.1',0),Fi
     def run(*args):
         r=subprocess.run([cli,'--config','test.yaml',*args],env={'HOME':td,'PATH':'/usr/bin','LAB_API_KEY':'fixture-lab-key'},cwd=td,stdin=subprocess.DEVNULL,capture_output=True,text=True,timeout=12)
         assert r.returncode==0,(r.stdout,r.stderr,len(requests));return r.stdout
-    assert run('ask','--no-session','-p','anthropic:claude-sonnet-4-6','--text','--no-spinner','--tools','read_file','read ferry.txt')=='done\n'
+    assert run('ask','--no-session','-p','anthropic:claude-sonnet-4-6','--porcelain','--no-spinner','--tools','read_file','read ferry.txt')=='done\n\n'
     assert len(requests)==2
     for path,h,d in requests:
         assert path=='/v1/messages' and h['x-api-key']=='fake-test-fixture' and h['anthropic-version']=='2023-06-01'
         assert d['model']=='claude-sonnet-4-6' and d['stream'] and d['max_tokens']>0
-        assert d['tools'][0]['name']=='read_file' and 'input_schema' in d['tools'][0]
+        assert sorted(t['name'] for t in d['tools'])==['manage_workspace','read_file']
+        read_file, = (t for t in d['tools'] if t['name']=='read_file')
+        assert 'input_schema' in read_file
     turns=d['messages']; use=turns[-2]['content'][-1];result=turns[-1]['content'][0]
     assert use['type']=='tool_use' and use['input']=={'path':'ferry.txt'} and use['id']=='toolu_1'
     assert result['type']=='tool_result' and result['tool_use_id']==use['id'] and 'circular-quay-729' in str(result['content'])

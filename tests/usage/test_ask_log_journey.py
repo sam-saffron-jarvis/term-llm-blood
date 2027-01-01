@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A43/g30+g03: one measured Ollama ask through JSONL and v87 storage."""
+"""One measured Ollama ask through JSONL and v87 storage."""
 
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -158,7 +158,7 @@ def count_pair(event):
 
 
 def journey(exe):
-    with tempfile.TemporaryDirectory(prefix="a43-usage-", dir="/tmp") as temporary:
+    with tempfile.TemporaryDirectory(prefix="usage-") as temporary:
         root = Path(temporary)
         db_path = root / "sessions.db"
         seed(db_path)

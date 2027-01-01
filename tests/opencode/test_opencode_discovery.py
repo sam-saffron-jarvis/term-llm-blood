@@ -11,8 +11,8 @@ DISCOVERY = '/_proxy/client/v2/providers'
 ASK = ('ask', '--text', '--no-spinner', '-p',
        'opencode-go:deepseek-v4.1-flash-max', 'Hello')
 MODELS = ('models', '-p', 'opencode-go', '--json')
-BODY_MARKER = 'a12-synthetic-discovery-body-must-not-be-echoed'
-ANSWER = 'a12-discovery-answer'
+BODY_MARKER = 'synthetic-discovery-body-must-not-be-echoed'
+ANSWER = 'discovery-answer'
 
 
 def request_paths(f):

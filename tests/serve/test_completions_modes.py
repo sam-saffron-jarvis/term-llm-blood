@@ -95,7 +95,7 @@ def main(binary):
                 assert len(server.posts) == 1, (modes, base, server.posts)
 
     # Public health must work without an Authorization header even with bearer on.
-    with Scenario(binary, flags=("--auth", "bearer", "--token", "a49-mode-fixture-token")) as server:
+    with Scenario(binary, flags=("--auth", "bearer", "--token", "mode-fixture-token")) as server:
         assert_health(server, "/audit")
 
     print("OK: API-only, web, and web+api route exposure at custom and root mounts")

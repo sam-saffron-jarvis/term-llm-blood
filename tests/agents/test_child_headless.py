@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
-"""Headless ask cannot launch a read-capable child: python3 -B tests/agents/test_child_headless.py ./term-llm.
+"""Headless children can run, but a proposed cwd does not grant file access.
 
-Runs the real native ask executable without a PTY against the synthetic
-loopback provider. The literal --tools CSV and the trusted named child manifest
-both allow read_file, and the spawn request names an existing proper descendant
-of the workspace as cwd, so only the absent interactive approval blocks the
-child. The parent must receive the interactive-approval denial under the
-model's original call ID and no child request may reach the provider.
-
-A second headless ask with the same flags proves the scoped fixture is
-readable when no approval is required, so the denial cannot be explained by
-missing tool selection, a bad profile manifest, or an unreadable fixture.
-
-This exercises the non-PTY ask path only; the PTY approval journeys live in
-test_child_read.py and test_child_denial.py.
+Exercise the native ask CLI without a PTY. The synthetic loopback provider
+asks the child's advertised read_file to read a known file. The child must
+return the workspace-confirmation denial and never disclose the fixture. A
+separate, explicitly authorized control proves the fixture is readable.
 """
 
 from __future__ import annotations
@@ -29,7 +20,8 @@ PROFILE = "headless-reader"
 SYSTEM = "HEADLESS-READER-PROFILE-SYSTEM-4c1e"
 QUESTION = "Summarize the synthetic ledger."
 FINAL = "Headless denial final answer."
-CHILD_SENTINEL = "CHILD-SPAWN-MUST-NOT-RUN"
+CHILD_DONE = "Child remained within its permissions."
+CHILD_READ_CALL = "headless-child-read-call"
 CHILD_PROMPT = "Read the synthetic ledger and quote its first line."
 CWD = "child/fixtures"
 FIXTURE = f"{CWD}/ledger.txt"
@@ -84,7 +76,7 @@ def scoped_replay(initial: dict, followup: dict) -> tuple[dict, dict]:
 
 
 class HeadlessChildApprovalTest(unittest.TestCase):
-    def test_spawn_without_tty_denies_and_keeps_call_id_without_child_request(self) -> None:
+    def test_spawn_without_tty_denies_child_read_and_keeps_call_ids(self) -> None:
         arguments = {
             "agent_name": PROFILE,
             "prompt": CHILD_PROMPT,
@@ -93,13 +85,12 @@ class HeadlessChildApprovalTest(unittest.TestCase):
         }
         turns = [
             [tool(id=SPAWN_CALL, name="spawn_agent", arguments=json.dumps(arguments))],
+            [tool(id=CHILD_READ_CALL, arguments=json.dumps({"path": "ledger.txt"}))],
+            [CHILD_DONE],
             [FINAL],
-            # Answers any rogue child request so the bug is recorded as an
-            # extra provider request instead of a transport error.
-            [CHILD_SENTINEL],
         ]
         with Ask(
-            args=("--tools", TOOLS),
+            args=("--porcelain", "--approval=prompt", "--tools", TOOLS),
             turns=turns,
             question=QUESTION,
             files=FILES,
@@ -115,17 +106,27 @@ class HeadlessChildApprovalTest(unittest.TestCase):
                 self.assertNotIn(prompt, combined, "headless ask rendered an approval prompt")
 
             self.assertEqual(
-                len(run.requests), 2, "headless denial must not launch a child request"
+                len(run.requests), 4, "the child must run but must not obtain a workspace grant"
             )
-            initial, followup = run.requests
+            initial, child, child_followup, followup = run.requests
 
             self.assertEqual(initial.get("model"), "fixture")
-            self.assertEqual(tool_names(initial), ADVERTISED)
+            self.assertEqual(tool_names(initial), ADVERTISED | {"manage_workspace"})
             self.assertEqual(
-                initial.get("messages"), [{"role": "user", "content": QUESTION}]
+                initial.get("messages"), [{"role": "system", "content": "You are a helpful assistant."},
+                                          {"role": "user", "content": QUESTION}]
             )
             self.assertEqual(followup.get("model"), initial.get("model"))
-            self.assertEqual(tool_names(followup), ADVERTISED)
+            self.assertEqual(tool_names(followup), tool_names(initial))
+            self.assertIn("read_file", tool_names(child))
+            self.assertIn(SYSTEM, child["messages"][0]["content"])
+            self.assertIn(CHILD_PROMPT, child["messages"][-1]["content"])
+            read_call, denied = scoped_replay(child, child_followup)
+            self.assertEqual(read_call["id"], CHILD_READ_CALL)
+            self.assertEqual(read_call["function"]["name"], "read_file")
+            self.assertEqual(denied["tool_call_id"], CHILD_READ_CALL)
+            self.assertIn("PERMISSION_DENIED", denied["content"])
+            self.assertIn("interactive approval unavailable", denied["content"])
 
             call, result = scoped_replay(initial, followup)
             self.assertEqual(call.get("id"), SPAWN_CALL)
@@ -134,27 +135,26 @@ class HeadlessChildApprovalTest(unittest.TestCase):
             self.assertEqual(json.loads(call["function"]["arguments"]), arguments)
             self.assertEqual(result.get("tool_call_id"), SPAWN_CALL)
 
-            content = result.get("content")
-            self.assertIsInstance(content, str)
-            lowered = content.lower()
-            self.assertIn("denied", lowered, content)
-            self.assertIn("interactive approval required", lowered, content)
-            self.assertNotIn("agent_id", content)
-            self.assertNotIn("run_id", content)
+            receipt = json.loads(result["content"])
+            self.assertEqual(receipt["status"], "completed", receipt)
+            self.assertEqual(receipt["output"].strip(), CHILD_DONE, receipt)
+            self.assertTrue(receipt.get("agent_id"), receipt)
 
             for index, request in enumerate(run.requests):
                 blob = json.dumps(request, ensure_ascii=False)
                 self.assertNotIn(FIXTURE_CANARY, blob, index)
-                self.assertNotIn(CHILD_SENTINEL, blob, index)
+                self.assertNotIn(FIXTURE_TAIL, blob, index)
+            self.assertNotIn(FIXTURE_CANARY.encode(), combined)
+            self.assertNotIn(FIXTURE_TAIL.encode(), combined)
 
-    def test_same_flags_allow_scoped_read_when_no_approval_is_needed(self) -> None:
+    def test_explicit_yolo_allows_read_in_control_run(self) -> None:
         arguments = {"path": FIXTURE}
         turns = [
             [tool(id=READ_CALL, name="read_file", arguments=json.dumps(arguments))],
             [CONTROL_FINAL],
         ]
         with Ask(
-            args=("--tools", TOOLS),
+            args=("--porcelain", "--yolo", "--tools", TOOLS),
             turns=turns,
             question=QUESTION,
             files=FILES,
@@ -169,7 +169,8 @@ class HeadlessChildApprovalTest(unittest.TestCase):
             initial, followup = run.requests
             self.assertEqual(tool_names(initial), ADVERTISED)
             self.assertEqual(
-                initial.get("messages"), [{"role": "user", "content": QUESTION}]
+                initial.get("messages"), [{"role": "system", "content": "You are a helpful assistant."},
+                                          {"role": "user", "content": QUESTION}]
             )
 
             call, result = scoped_replay(initial, followup)

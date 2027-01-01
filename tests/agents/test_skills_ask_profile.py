@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from selectors import DefaultSelector, EVENT_READ
 from time import monotonic
@@ -88,7 +89,10 @@ def check_profiles():
         assert system['content'].startswith(SYSTEM + '\n\n<preloaded_skills>')
         assert system['content'].count(SKILL_BODY) == 1
         assert user == {'role': 'user', 'content': DEFAULT}
-        assert not names(r) and 'PROJECT-AGENTS-CANARY' not in json.dumps(r)
+        # The preference replaces the profile's list; project instructions stay unread.
+        # Go registers skill tools independently of the profile's local tools.
+        assert set(names(r)) == {'activate_skill', 'grep', 'manage_workspace', 'read_file', 'search_skills'}
+        assert 'PROJECT-AGENTS-CANARY' not in json.dumps(r)
         listed = catalog(f, 'agents', '--user')
         assert listed.returncode == 0 and b'reviewer (Display label)' in listed.stdout, listed
         shown = catalog(f, 'agents', 'show', 'reviewer')
@@ -104,18 +108,18 @@ def check_profiles():
               '--tools', 'read_file,grep,glob', '@literal', '@'], question='Question',
              files=FILES, config_suffix=CONFIG) as f:
         r = success(f)
-        assert r['model'] == 'cli-model' and names(r) == ['grep'], r
+        assert r['model'] == 'cli-model' and set(names(r)) == {'read_file', 'grep', 'glob', 'manage_workspace'}, r
         assert r['messages'] == [{'role': 'user', 'content': '@literal @ Question'}], r
 
     with Ask(['--agent=./.config/term-llm/agents/reviewer', '--skills=none', '-f', 'canary.txt'],
              question=None, stdin='stdin fixture', files=FILES, config_suffix=CONFIG) as f:
         r = success(f)
-        assert r['model'] == 'profile-model', r  # no registry preferences for a path
+        assert r['model'] == 'profile-model' and set(names(r)) == {'grep', 'manage_workspace'}, r  # no registry preferences for a path
         wire = r['messages'][-1]['content']
         assert 'stdin fixture' in wire and 'UNREAD-CANARY' in wire and DEFAULT not in wire, wire
 
-    # Explicit read_file is denied by the ceiling, including its separate fast path.
-    with Ask(['@reviewer', '--tools', 'read_file'], files=FILES, config_suffix=CONFIG,
+    # --tools none wins over the profile: a requested read does not run.
+    with Ask(['@reviewer', '--tools', 'none', '--skills=none'], files=FILES, config_suffix=CONFIG,
              turns=[[tool(arguments='{"path":"canary.txt"}')]]) as f:
         assert f.finish() == 1, (f.stdout, f.stderr)
         assert len(f.requests) == 1 and not names(f.requests[0]), f.requests
@@ -132,20 +136,24 @@ def check_provider_only():
 def check_search():
     calls = [[tool('s1', 'search_skills', '{"query":"LEDGER"}')],
              [tool('s2', 'search_skills', '{"query":true}')], ['SEARCH-OK']]
-    with Ask(['@reviewer', '--skills=ledger,+', '--max-turns=3'], turns=calls,
+    with Ask(['@reviewer', '--tools=none', '--skills=ledger,+', '--max-turns=3'], turns=calls,
              files=FILES, config_suffix=CONFIG) as f:
         assert f.finish() == 0, (f.stdout, f.stderr)
         first, second, third = f.requests
-        assert names(first) == ['search_skills']
-        schema = first['tools'][0]['function']['parameters']
+        assert names(first) == ['activate_skill', 'search_skills']
+        schema = first['tools'][1]['function']['parameters']
         assert schema['required'] == ['query'] and list(schema['properties']) == ['query']
         result = second['messages'][-1]
         assert result['role'] == 'tool' and 'Ledger review checklist' in result['content'], result
         for forbidden in ('SKILL-BODY', str(f.root), 'Ledger hidden', 'Ledger tool request'):
             assert forbidden not in result['content'], result
-        assert 'query' in third['messages'][-1]['content'] and b'SEARCH-OK' in f.stdout
+        invalid = next(row for row in third['messages'] if row.get('tool_call_id') == 's2')
+        assert json.loads(invalid['content'])['error'] == {
+            'type': 'INVALID_PARAMS', 'message': 'failed to parse arguments: json: cannot unmarshal bool '
+            'into Go struct field SearchSkillsArgs.query of type string'}
+        assert b'SEARCH-OK' in f.stdout
 
-    with Ask(['@reviewer', '--skills=+'], turns=calls, files=FILES, config_suffix=CONFIG) as f:
+    with Ask(['@reviewer', '--tools=none', '--skills=+'], turns=calls, files=FILES, config_suffix=CONFIG) as f:
         assert f.finish() == 1 and len(f.requests) == 2, (f.stderr, f.requests)
         assert b'turn' in f.stderr.lower(), f.stderr
 
@@ -154,14 +162,18 @@ def check_search():
                          (['--skills=none'], CONFIG)]:
         with Ask(args, files=FILES, config_suffix=suffix) as f:
             req = success(f)
-            assert not names(req), f.requests
+            assert names(req) == ([] if '--skills=none' in args else ['activate_skill', 'search_skills']), f.requests
             assert all(marker not in json.dumps(req) for marker in (SKILL_BODY, "PRIVATE-A", "PRIVATE-B"))
 
 
 def check_refusals():
-    cases = [(['--agent=reviewer', '-f', 'nonexistent'], {'on_complete: never-run': 'unsupported requirement'}),
-             (['--agent=reviewer'], {'allowed_models: []': 'allowlists'}),
-             (['--agent=reviewer', '--skills=none'], {'skills: all': 'cannot enable skill discovery'})]
+    # A completion hook is reported and never run.
+    with Ask(['--agent=reviewer', '--skills=none'],
+             files={**FILES, AGENT + 'agent.yaml': 'on_complete: "touch never-run"\n'}) as f:
+        success(f)
+        assert b'on_complete' in f.stderr and not (f.root / 'never-run').exists(), f.stderr
+
+    cases = [(['--agent=reviewer'], {'allowed_models: ["ollama:other"]': 'allowed_models'})]
     for args, case in cases:
         extra, diagnostic = next(iter(case.items()))
         manifest = 'name: reviewer\n' + extra + '\n'
@@ -169,8 +181,19 @@ def check_refusals():
             assert f.finish() == 1 and not f.requests, (f.stderr, f.requests)
             assert diagnostic.encode() in f.stderr and b'never-run' not in f.stderr, f.stderr
 
-    for args, extra, message in [(['@reviewer'], {AGENT + 'system.md': '{{ file: never-read }}'}, 'template'),
-                                 (['--skills=blocked'], {}, 'allowed-tools'),
+    with Ask(['--agent=reviewer', '--skills=none'], files={**FILES,
+             AGENT + 'agent.yaml': 'name: reviewer\nskills: all\n'}) as f:
+        # SetupSkills resolves the CLI selector before applying the profile.
+        assert not names(success(f))
+
+    # The pinned resolver only expands defined template keys. An unknown
+    # expression must not open the file or disclose its contents.
+    with Ask(['@reviewer'], files={**FILES, AGENT + 'system.md': '{{ file: never-read }}',
+                                  'never-read': 'FILE-INCLUDE-CANARY'}) as f:
+        req = success(f)
+        assert 'FILE-INCLUDE-CANARY' not in json.dumps(req)
+
+    for args, extra, message in [(['--skills=blocked'], {}, 'allowed-tools'),
                                  (['--resume', '--skills=ledger'], {}, 'fresh ask'),
                                  (['--resume', '@reviewer'], {}, 'fresh ask'),
                                  (['@reviewer'], {AGENT + 'agent.yaml': 'name: [bad\n'}, 'YAML')]:
@@ -181,14 +204,23 @@ def check_refusals():
 
     with Ask(['@reviewer'], files={**FILES, AGENT + 'agent.yaml': 'name: [bad\n',
                                   'secondary/reviewer/agent.yaml': 'name: Fallback\n'}) as f:
+        assert f.finish() == 1, f.stderr
         p = f.root / '.config/term-llm/config.yaml'
         result = catalog(f, 'agents', 'show', 'reviewer')
         assert result.returncode == 1 and b'YAML' in result.stderr
         assert p.is_file() and not f.requests
 
 
-def check_responses():
+@contextmanager
+def trusted_gpt():
     with GPT() as g:
+        root = g.root.resolve()
+        g.env.update(HOME=str(root), XDG_CONFIG_HOME=str(root / '.config'))
+        yield g
+
+
+def check_responses():
+    with trusted_gpt() as g:
         agents = g.root / AGENT
         agents.mkdir(parents=True)
         (agents / 'agent.yaml').write_text('provider: chatgpt\nmodel: gpt-6.2-sol-medium\nmax_turns: 2\n')
@@ -209,11 +241,12 @@ def check_responses():
                                                        'status': 'completed', 'output': [item]}},
         ], 'RESPONSES-OK']
         result = g.run('ask', '@reviewer', '--skills', 'all', 'Find metadata')
-        assert result.returncode == 0 and result.stdout.strip() == b'RESPONSES-OK', result
+        assert result.returncode == 0 and result.stdout.rstrip().endswith(b'RESPONSES-OK'), result
         first, second = g.requests
-        assert [t['name'] for t in first['tools']] == ['search_skills'], first
+        assert [t['name'] for t in first['tools']] == ['activate_skill', 'search_skills'], first
         assert SYSTEM in json.dumps(first) and SKILL_BODY not in json.dumps(first)
-        receipt = second['input'][-1]
+        receipt = next(row for row in second['input'] if row.get('call_id') == 'call_search' and
+                       row['type'] == 'function_call_output')
         assert receipt['type'] == 'function_call_output' and receipt['call_id'] == 'call_search'
         assert 'Ledger review checklist' in receipt['output'] and SKILL_BODY not in receipt['output']
 
@@ -224,7 +257,7 @@ def check_plain_responses():
         'status': 'failed', 'error': {'code': 'server_error', 'message': 'PRIVATE-ERROR-CANARY'}}}
     argv = ('ask', '@reviewer', '--tools=none', '--skills=none', 'Review fixture')
     for events in ([delta, failed], [delta], None):
-        with GPT() as g:
+        with trusted_gpt() as g:
             agent = g.root / AGENT
             agent.mkdir(parents=True)
             (agent / 'agent.yaml').write_text('provider: chatgpt\n')
@@ -239,9 +272,9 @@ def check_plain_responses():
                 assert canary.encode() not in result.stderr, result
             assert g.gets == 1 and len(g.requests) == 1 and g.requests[0]['stream'] is True
 
-    # Tool-free Responses still previews when completion is delayed; a fast
-    # failure returning no text must not turn streaming into full buffering.
-    with GPT() as g:
+    # Pinned Go plain_text.go buffers until Done, even when no tools are
+    # offered. Delayed completion must still commit the text exactly once.
+    with trusted_gpt() as g:
         agent = g.root / AGENT
         agent.mkdir(parents=True)
         (agent / 'agent.yaml').write_text('provider: chatgpt\n')
@@ -262,12 +295,12 @@ def check_plain_responses():
                         if not chunk:
                             break
                         early.extend(chunk)
-                assert early == b'PREVIEW-ONCE' and monotonic() < deadline, early
+                assert not early, early
                 rest, stderr = p.communicate(timeout=8)
             finally:
                 if p.poll() is None:
                     p.kill()
-            assert p.returncode == 0 and rest == b'\n' and stderr == b'', (p.returncode, rest, stderr)
+            assert p.returncode == 0 and rest == b'PREVIEW-ONCE\n\n' and stderr == b'', (p.returncode, rest, stderr)
         assert g.gets == 1 and len(g.requests) == 1 and not g.requests[0].get('tools')
 
 

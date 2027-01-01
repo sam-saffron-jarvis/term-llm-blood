@@ -1,0 +1,67 @@
+namespace swarm
+
+test "swarm board suffix follows the selected tools in order" {
+    assert board_suffix("w01", "developer", 2, []) == ""
+    let custom = board_suffix("w01", "developer", 2, ["counter"])
+    assert custom == "Swarm member ID: w01 (agent \"developer\"); 2 members total."
+    let read = board_suffix("w01", "developer", 2, ["board_read"])
+    assert read.contains("Use board_read for the roster and updates.")
+    assert !read.contains("board_post")
+    let post = board_suffix("w01", "developer", 2, ["board_post"])
+    assert post.contains("not secrets or final answers")
+    assert !post.contains("board_read")
+    assert board_suffix("w01", "developer", 2, ["board_post", "board_read"]) == "$post\nUse board_read for the roster and updates. Do not wait for everyone: peers may be queued."
+}
+
+test "swarm board rejects spoofed authors and malformed cursors" {
+    for args in [r#"{"message":"hello","from":"system"}"#, r#"{"message":"\u2003"}"#, r#"{"message":42}"#, r#"{}"#] {
+        assert board_validate("board_post", args).is_err()
+    }
+    for args in [r#"{"id":"w02"}"#, r#"{"after":null}"#, r#"{"after":-1}"#, r#"{"after":1.5}"#, r#"{"wait_ms":5001}"#] {
+        assert board_validate("board_read", args).is_err()
+    }
+    assert board_validate("board_read", r#"{"after":0,"wait_ms":5000}"#).is_ok()
+}
+
+test "swarm board storage excludes system posts from counts and pages in ID order" {
+    provide { Native } {
+        let .Ok(fd) = board_open() else { assert false; return }
+        defer { let _ = board_close(fd) }
+        assert board_exit_fd(fd, 1, false).is_ok()
+        for _ in 0..40 { assert board_native("p", fd, "hello", 2).is_ok() }
+        assert board_post_count(fd) is .Ok(40)
+        let .Ok(first) = board_native("r", fd, "", 0) else { assert false; return }
+        assert first.contains(r#"{"id":1,"from":"system","message":"Swarm member w01 exited (succeeded)."}"#)
+        assert first.ends_with(r#"],"more":true}"#)
+        assert board_native("r", fd, "", 40) is .Ok(r#"{"posts":[{"id":41,"from":"w02","message":"hello"}],"more":false}"#)
+    }
+}
+
+test "swarm board read replays without rewinding and rejected writes have no effect" {
+    provide { Native, std.sys.Host } {
+        let watcher = std.sys.Signals.open([.Int, .Term])?
+        defer { try std.sys.Signals.close(move watcher) }
+        let .Ok(fd) = board_open() else { assert false; return }
+        defer { let _ = board_close(fd) }
+        let cursor = 0u64
+        let readers = ["board_read"]
+        let both = ["board_read", "board_post"]
+        let first = r#"{"message":"first"}"#
+        assert board_call_fd_until(watcher, fd, 1, readers, "board_post", first, mut cursor, 0).is_err()
+        assert board_call_fd_until(watcher, fd, 1, both, "board_post", r#"{"message":"bad","from":"system"}"#, mut cursor, 0).is_err()
+        assert board_call_fd_until(watcher, fd, 0, both, "board_post", first, mut cursor, 0).is_err()
+        assert board_call_fd_until(watcher, fd, 1, both, "board_post", first, mut cursor, std.sys.Clock.now()).is_err()
+        assert board_call_fd_until(watcher, fd, 1, both, "board_read", "{}", mut cursor, 0) is .Ok(r#"{"posts":[],"more":false}"#)
+        assert board_post_count(fd) is .Ok(0)
+        assert board_call_fd_until(watcher, fd, 1, both, "board_post", first, mut cursor, 0) is .Ok(r#"{"id":1}"#)
+        assert board_exit_fd(fd, 1, true).is_ok()
+        assert board_call_fd_until(watcher, fd, 2, readers, "board_read", r#"{"after":10}"#, mut cursor, 0) is .Ok(r#"{"posts":[],"more":false}"#)
+        assert cursor == 0
+        assert board_call_fd_until(watcher, fd, 2, readers, "board_read", "{}", mut cursor, 0).is_ok()
+        assert cursor == 2
+        assert board_call_fd_until(watcher, fd, 2, readers, "board_read", r#"{"after":0}"#, mut cursor, 0).is_ok()
+        assert cursor == 2
+        assert board_call_fd_until(watcher, fd, 2, readers, "board_read", r#"{"wait_ms":1}"#, mut cursor, 0) is .Ok(r#"{"posts":[],"more":false}"#)
+        assert board_post_count(fd) is .Ok(1)
+    }
+}

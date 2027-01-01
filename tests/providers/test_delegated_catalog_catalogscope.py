@@ -145,7 +145,7 @@ proxy:
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="blood-a34-catalogscope-") as directory:
+    with tempfile.TemporaryDirectory(prefix="blood-catalogscope-") as directory:
         root = Path(directory)
         executable = root / "term-llm"
         shutil.copy2(sys.argv[1], executable)

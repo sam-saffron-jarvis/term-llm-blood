@@ -11,7 +11,7 @@ import threading
 import wave
 
 
-TOKEN = 'synthetic-a47-redirect-token'
+TOKEN = 'synthetic-redirect-token'
 PCM = b'\x00\xff\x80\x7f' * 32
 REQUEST_PATH = '/fixture/v1/audio/transcriptions'
 
@@ -151,6 +151,6 @@ if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/executable')
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a47-redirect-') as temp:
+    with tempfile.TemporaryDirectory(prefix='redirect-') as temp:
         check(binary, Path(temp))
     print('OK: custom transcription rejects 307 without following or retrying')

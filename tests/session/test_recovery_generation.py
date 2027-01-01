@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import time
 
-from recovery_fixture import B5BFixture, confirm_continuity, last_user, require_binary, send
+from recovery_fixture import RecoveryFixture, confirm_continuity, last_user, require_binary, send
 
 
 def step(tty, prompt, expected):
@@ -31,7 +31,7 @@ def journey(binary):
             assert visible == [first, 'Original answer.', check], visible
         return ['Original answer.', 'Superseded answer.', 'New branch answer.', 'Original intact.'][index]
 
-    with B5BFixture(binary, peer) as fx:
+    with RecoveryFixture(binary, peer) as fx:
         with fx.launch() as old:
             confirm_continuity(old, fx)
             step(old, first, 'Original answer.')

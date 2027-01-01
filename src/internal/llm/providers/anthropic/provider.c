@@ -16,8 +16,10 @@ static int an_missing(const json_t *v) {
     return !v || json_is_null(v);
 }
 
-static int an_cache(json_t *v) {
-    return json_object_set_new(v, "cache_control", json_pack("{s:s}", "type", "ephemeral"));
+static int an_cache(json_t *v, int long_cache) {
+    json_t *control = long_cache ? json_pack("{s:s,s:s}", "type", "ephemeral", "ttl", "1h")
+                                 : json_pack("{s:s}", "type", "ephemeral");
+    return json_object_set_new(v, "cache_control", control);
 }
 
 static json_t *an_text(const char *text) {
@@ -183,7 +185,7 @@ static int an_flush_developer(json_t *messages, const char *developer) {
     return rc;
 }
 
-static int an_messages(json_t *out, json_t *messages) {
+static int an_messages(json_t *out, json_t *messages, int long_cache) {
     json_t *turns = json_array(), *blocks = NULL;
     char *system = NULL, *developer = NULL, *text = NULL;
     int rc = -1, assistant_ended = 0;
@@ -229,11 +231,11 @@ static int an_messages(json_t *out, json_t *messages) {
     if (!count) goto done;
     json_t *last = json_object_get(json_array_get(turns, count - 1), "content");
     json_t *block = json_array_get(last, json_array_size(last) - 1);
-    if (!an_is(json_object_get(block, "type"), "tool_use") && an_cache(block)) goto done;
+    if (!an_is(json_object_get(block, "type"), "tool_use") && an_cache(block, long_cache)) goto done;
     if (system && *system) {
         json_t *sys = an_text(system);
         json_t *arr = json_array();
-        int failed = !sys || !arr || an_cache(sys) || json_array_append(arr, sys) || json_object_set(out, "system", arr);
+        int failed = !sys || !arr || an_cache(sys, long_cache) || json_array_append(arr, sys) || json_object_set(out, "system", arr);
         json_decref(sys);
         json_decref(arr);
         if (failed) goto done;
@@ -303,21 +305,27 @@ static json_t *an_choice(json_t *body) {
         json_pack("{s:s,s:s}", "type", "tool", "name", name) : NULL;
 }
 
-static int an_tools(json_t *out, json_t *body, int thinking) {
+static int an_tools(json_t *out, json_t *body, int thinking, int long_cache) {
     json_t *specs = json_object_get(body, "tools");
-    if (an_missing(specs)) return 0;
-    if (!json_is_array(specs)) return -1;
-    if (!json_array_size(specs)) return 0;
+    int search = json_is_true(json_object_get(body, "term_native_search"));
+    if (!an_missing(specs) && !json_is_array(specs)) return -1;
+    if (!search && !json_array_size(specs)) return 0;
     json_t *tools = json_array();
     if (!tools) return -1;
     size_t i;
     json_t *spec;
     int rc = -1;
+    if (search && (json_array_append_new(tools, json_pack("{s:s,s:s,s:i}",
+        "type", "web_search_20250305", "name", "web_search", "max_uses", 5)) ||
+        json_array_append_new(tools, json_pack("{s:s,s:s,s:i}",
+        "type", "web_fetch_20250910", "name", "web_fetch", "max_uses", 3)))) goto done;
     json_array_foreach(specs, i, spec) {
         if (json_array_append_new(tools, an_tool(spec))) goto done;
     }
-    if (an_cache(json_array_get(tools, json_array_size(tools) - 1)) || json_object_set(out, "tools", tools)) goto done;
-    if (!thinking && json_object_set_new(out, "tool_choice", an_choice(body))) goto done;
+    if (an_cache(json_array_get(tools, json_array_size(tools) - 1), long_cache) || json_object_set(out, "tools", tools)) goto done;
+    if (!thinking && json_array_size(specs) && json_object_set_new(out, "tool_choice", search ?
+        json_pack("{s:s,s:b}", "type", "auto", !json_is_true(json_object_get(body, "parallel_tool_calls"))) :
+        an_choice(body))) goto done;
     rc = 0;
 done:
     json_decref(tools);
@@ -349,10 +357,10 @@ static void an_version(const char *model, int *major, int *minor) {
     }
 }
 
-json_t *pv_anthropic_request(json_t *body, json_t *entry) {
+json_t *provider_anthropic_request(json_t *body, json_t *entry) {
     (void)entry;
     const char *model = an_string(json_object_get(body, "model"));
-    if (!model || !*model || !pv_valid_model(model)) return NULL;
+    if (!model || !*model || !provider_valid_model(model)) return NULL;
     size_t len = strlen(model);
     char *wire_model = malloc(len + 1), *effort = NULL;
     json_t *out = NULL;
@@ -383,7 +391,9 @@ json_t *pv_anthropic_request(json_t *body, json_t *entry) {
     if (max > 0 && budget >= max) budget = max - 1;
     if (max <= 0) max = adaptive || budget ? 16000 : 4096;
     out = json_pack("{s:s,s:I,s:b}", "model", wire_model, "max_tokens", max, "stream", 1);
-    if (!out || an_messages(out, json_object_get(body, "messages")) || an_tools(out, body, budget > 0 || adaptive)) goto fail;
+    int long_cache = an_is(json_object_get(body, "_term_chat_cache_ttl"), "1h");
+    if (!out || an_messages(out, json_object_get(body, "messages"), long_cache) ||
+        an_tools(out, body, budget > 0 || adaptive, long_cache)) goto fail;
     if (adaptive || major >= 5) {
         json_t *t = (major >= 5 || (major == 4 && minor >= 7)) ?
             json_pack("{s:s,s:s}", "type", "adaptive", "display", "summarized") :

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Offline compact/restart differential: continuity_parity.py ABS_BINARY go|b4b|b5a.
+"""Offline compact/restart differential: continuity_parity.py ABS_BINARY go|previous|current.
 
 Same task, installed profile and Responses fixture on every executable. Go
 uses a soft-compaction inference and an ephemeral workspace grant;
-B5a opts in to local continuity and separately approves the actual write.
-B4b is expected to keep visible dialogue but not durable tool context.
+the current build opts in to local continuity and separately approves the actual write.
+The previous build is expected to keep visible dialogue but not durable tool context.
 """
 
 import argparse
@@ -17,7 +17,7 @@ import sqlite3
 from readers_parity import configure, text, tool
 from background_fixture import wire_route
 from background_parity import one_tool_pair
-from continuity_fixture import (B5AFixture, DEFAULT_MODEL, MODEL, SYSTEM, enable_continuity,
+from continuity_fixture import (ContinuityFixture, DEFAULT_MODEL, MODEL, SYSTEM, enable_continuity,
                          enable_profile, put, send)
 from swarm_fixture import RESPONSES_PATH
 
@@ -77,7 +77,7 @@ class Case:
         if self.mode == 'go':
             assert body['model'] == MODEL and body['stream'] is True, (body['model'], body.get('stream'))
         else:
-            wire_route(body, DEFAULT_MODEL if self.mode == 'b4b' and prompt == FOLLOW else MODEL)
+            wire_route(body, DEFAULT_MODEL if self.mode == 'previous' and prompt == FOLLOW else MODEL)
         if self.mode == 'go' and prompt.startswith('Produce two session titles from this conversation slice.'):
             self.title_calls += 1
             assert self.title_calls == 1 and not body.get('tools')
@@ -86,7 +86,7 @@ class Case:
             self.follow_bytes = self.request_bytes(index)
             assert 'export the green inventory, but never publish it' in wire, 'original goal lost'
             assert WRITE in users and READ in users and READ_REPLY in wire, 'recent exact dialogue lost'
-            if self.mode == 'b4b':
+            if self.mode == 'previous':
                 assert OLD_FILLER.format(1) * 5 in wire, 'baseline unexpectedly compacted the old dialogue'
                 assert SYSTEM not in wire, 'baseline unexpectedly rebound the installed profile'
                 assert not completed(body, READ_ID) and self.nonce not in wire, 'baseline has durable read context'
@@ -96,7 +96,7 @@ class Case:
             pair = [item for item in body['input'] if item.get('call_id') == WRITE_ID]
             assert [item['type'] for item in pair] == ['function_call', 'function_call_output'], pair
             assert pair[0]['name'] == 'write_file' and json.loads(pair[0]['arguments'])['path'] == WRITE_ARGS['path']
-            if self.mode == 'b5a':
+            if self.mode == 'current':
                 offered = {item.get('name') for item in body.get('tools', [])}
                 assert not {'read_file', 'write_file'} & offered, 'prior grants carried into restart'
             assert OLD_FILLER.format(1) * 5 not in wire, 'raw early bulk survived compaction'
@@ -149,7 +149,7 @@ def exchange(tty, user, reply):
 def drive(binary, mode):
     case = Case(mode)
     config = 'sessions: {enabled: true}\nlifecycle: {enabled: false}\nauto_compact: false\n'
-    with B5AFixture(binary, case.reply, enabled=('read_file', 'write_file'), config_extra=config) as fx:
+    with ContinuityFixture(binary, case.reply, enabled=('read_file', 'write_file'), config_extra=config) as fx:
         configure(fx)
         case.fx = fx
         case.target = fx.cwd / WRITE_ARGS['path']
@@ -160,7 +160,7 @@ def drive(binary, mode):
                 go_workspace(tty, fx)
             else:
                 enable_profile(tty, fx)
-                if mode == 'b5a':
+                if mode == 'current':
                     enable_continuity(tty, fx)
                     tty.expect('Continuity on; waiting for the first saved exchange.', timeout=6)
             assert fx.posts == 0
@@ -181,12 +181,12 @@ def drive(binary, mode):
             if mode == 'go':
                 tty.expect('Conversation compacted.', timeout=9)
                 assert fx.posts == pre + 1 and case.summary_calls == 1
-            elif mode == 'b4b':
+            elif mode == 'previous':
                 tty.expect('Unknown command', timeout=6)
                 assert fx.posts == pre
             else:
                 tty.expect('Compacted working context; local transcript unchanged.', timeout=7)
-                assert fx.posts == pre, 'B5a /compact must be local'
+                assert fx.posts == pre, '/compact must be local in the current build'
             send(tty, '/quit')
 
         # No process can get the original read value from disk now. A replayed
@@ -204,9 +204,9 @@ def drive(binary, mode):
             else:
                 tty.expect_idle(timeout=6)
             assert fx.posts == pre, 'inference on startup'
-            exchange(tty, FOLLOW, MISSING if mode == 'b4b' else VERIFIED + case.nonce)
+            exchange(tty, FOLLOW, MISSING if mode == 'previous' else VERIFIED + case.nonce)
             send(tty, '/quit')
-        assert case.verified == (mode != 'b4b')
+        assert case.verified == (mode != 'previous')
         assert case.target.read_text(encoding='utf-8') == sentinel
         after = case.target.stat()
         assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
@@ -216,8 +216,8 @@ def drive(binary, mode):
         assert all(event['path'] == RESPONSES_PATH and event['body'] is not None
                    for event in fx.traffic if event['method'] == 'POST')
 
-    if mode == 'b4b':
-        print('OK b4b control: actual write/read succeeded; /compact was unknown; '
+    if mode == 'previous':
+        print('OK previous control: actual write/read succeeded; /compact was unknown; '
               'cold resume fell back to the default route and retained dialogue only, not read evidence.')
     else:
         variant = ('provider brief; ephemeral workspace consent' if mode == 'go' else
@@ -229,7 +229,7 @@ def drive(binary, mode):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b4b', 'b5a'))
+    cli.add_argument('mode', choices=('go', 'previous', 'current'))
     args = cli.parse_args()
     if not __debug__:
         cli.error('enable Python assertions')

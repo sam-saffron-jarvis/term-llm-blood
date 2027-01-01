@@ -29,15 +29,21 @@ typedef struct {
     struct stat identity;
     unsigned id;
     bool write;
+    bool configured_read; // read.dirs is policy, not a revocable session grant
 } Workspace;
 
 static Workspace primary;
 static Workspace grants[WORKSPACE_LIMIT];
 static unsigned next_id = 1;
+static bool hide_cwd; // an agent's `workspace: none`
+static bool exact_child_call;
+static bool chat_bound;
+static bool unconfirmed_cwd; // child cwd alone conveys no file-tool grant
 
 static bool within(const char *path, const char *root)
 {
     size_t n = strlen(root);
+    if (n == 1 && *root == '/') return *path == '/'; // only read.dirs grants "/"
     return !strncmp(path, root, n) && (!path[n] || path[n] == '/');
 }
 
@@ -167,11 +173,12 @@ static bool safe_filesystem(int fd)
 // Walk anchored directory descriptors, rejecting symlinks before traversing
 // them. Also verify that a grant still names the directory that was approved.
 static bool walk(char *path, const Workspace *scope, bool missing_ok,
-                 bool directory, struct stat *result)
+                 bool directory, struct stat *result, bool *missing)
 {
+    if (missing) *missing = false;
     int fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return false;
-    bool seen = !scope, ok = false;
+    bool seen = !scope || !strcmp(scope->path, "/"), ok = false;
     for (char *p = path + 1; *p;) {
         char *slash = strchr(p, '/');
         if (slash) *slash = '\0';
@@ -180,7 +187,9 @@ static bool walk(char *path, const Workspace *scope, bool missing_ok,
         bool root = scope && !strcmp(path, scope->path);
         if (slash) *slash = '/';
         if (next < 0) {
-            ok = missing_ok && seen && open_error == ENOENT;
+            bool absent = seen && open_error == ENOENT;
+            if (missing) *missing = absent;
+            ok = missing_ok && absent;
             break;
         }
         close(fd);
@@ -208,7 +217,7 @@ static bool init_primary(const char **err)
     if (primary.path) return true;
     char cwd[PATH_MAX], path[PATH_MAX];
     if (!getcwd(cwd, sizeof(cwd)) || !normalize(cwd, NULL, path) || !strcmp(path, "/") ||
-        protected(path, false) || !walk(path, NULL, false, true, &primary.identity)) {
+        protected(path, false) || !walk(path, NULL, false, true, &primary.identity, NULL)) {
         *err = "current workspace is not an accessible, safe directory";
         return false;
     }
@@ -218,35 +227,55 @@ static bool init_primary(const char **err)
     return primary.path != NULL;
 }
 
-static Workspace *covering(const char *path, bool writing)
+static Workspace *covering(const char *path, bool writing, bool include_configured)
 {
-    if (within(path, primary.path)) return &primary;
+    if ((!unconfirmed_cwd || exact_child_call) && (writing || !hide_cwd) && within(path, primary.path)) return &primary;
     for (size_t i = 0; i < WORKSPACE_LIMIT; ++i)
-        if (grants[i].path && (!writing || grants[i].write) && within(path, grants[i].path))
+        if (grants[i].path && (include_configured || !grants[i].configured_read) &&
+            (!writing || grants[i].write) && within(path, grants[i].path))
             return &grants[i];
     return NULL;
 }
 
-char *lt_path(const char *input, bool writing, bool missing_ok, const char **err)
+static char *resolve_path(const char *input, bool writing, bool missing_ok, bool shell_dir, const char **err)
 {
     if (!init_primary(err)) return NULL;
     char path[PATH_MAX];
     if (!normalize(input, primary.path, path) || protected(path, writing)) {
-        *err = "invalid or protected workspace path";
+        bool traversal = input && (!strncmp(input, "../", 3) || !strcmp(input, "..") || component(input, ".."));
+        *err = traversal ? "Error [PERMISSION_DENIED]: invalid or protected workspace path" :
+            "invalid or protected workspace path";
         return NULL;
     }
-    Workspace *scope = covering(path, writing);
+    Workspace *scope = covering(path, writing, true);
+    // This only validates where an independently approved shell action runs.
+    // Never use it for file operations or as approval of the shell itself.
+    if (shell_dir && unconfirmed_cwd && !hide_cwd && within(path, primary.path)) scope = &primary;
     if (!scope) {
-        *err = "path is outside the permitted workspace scope";
+        *err = unconfirmed_cwd && within(path, primary.path) ?
+            "PERMISSION_DENIED: proposed primary workspace requires explicit human read/write confirmation: interactive approval unavailable" :
+            "Error [PERMISSION_DENIED]: path is outside the permitted workspace scope";
         return NULL;
     }
-    if (!walk(path, scope, missing_ok, false, NULL)) {
-        *err = "workspace path is missing, unsafe, or inaccessible";
+    bool missing;
+    if (!walk(path, scope, missing_ok, false, NULL, &missing)) {
+        *err = missing ? "Error [FILE_NOT_FOUND]: workspace path is missing" :
+            "workspace path is missing, unsafe, or inaccessible";
         return NULL;
     }
     char *out = strdup(path);
     if (!out) *err = "out of memory";
     return out;
+}
+
+char *tool_path(const char *input, bool writing, bool missing_ok, const char **err)
+{
+    return resolve_path(input, writing, missing_ok, false, err);
+}
+
+char *tool_shell_directory(const char *path, const char **err)
+{
+    return resolve_path(path, false, false, true, err);
 }
 
 static int child_open_at(int dir, const char *path, int flags, bool no_mount)
@@ -261,7 +290,7 @@ static int child_open_at(int dir, const char *path, int flags, bool no_mount)
 }
 
 #ifdef __APPLE__
-bool lt_child_same_directory(int a, int b)
+bool tool_child_same_directory(int a, int b)
 {
     // macOS has no bind mounts, so device and inode identify a location.
     struct stat first, second;
@@ -269,7 +298,7 @@ bool lt_child_same_directory(int a, int b)
            S_ISDIR(second.st_mode) && first.st_dev == second.st_dev && first.st_ino == second.st_ino;
 }
 #else
-bool lt_child_same_directory(int a, int b)
+bool tool_child_same_directory(int a, int b)
 {
     const unsigned mask = STATX_TYPE | STATX_INO | STATX_MNT_ID;
     struct statx first, second;
@@ -291,21 +320,23 @@ static bool child_at_location(int fd, const char *absolute)
     int named = child_open_at(slash, absolute + 1, O_DIRECTORY, false);
     close(slash);
     if (named < 0) return false;
-    bool same = lt_child_same_directory(fd, named);
+    bool same = tool_child_same_directory(fd, named);
     close(named);
     return same;
 }
 
-int lt_child_pin(const char *cwd, char **absolute, const char **err)
+static int pin_child_directory(const char *cwd, char **absolute, bool proper_descendant, const char **err)
 {
-    *absolute = NULL;
+    if (absolute) *absolute = NULL;
     if (!init_primary(err)) return -1;
     const char *nonblank = cwd;
     while (nonblank && isspace((unsigned char)*nonblank)) ++nonblank;
     char path[PATH_MAX];
     if (!nonblank || !*nonblank || !normalize(cwd, primary.path, path) ||
-        !within(path, primary.path) || !strcmp(path, primary.path) || protected(path, false)) {
-        *err = "child read scope must be a safe, proper descendant of the primary workspace";
+        !within(path, primary.path) || (proper_descendant && !strcmp(path, primary.path)) ||
+        protected(path, !proper_descendant)) {
+        *err = proper_descendant ? "child read scope must be a safe, proper descendant of the primary workspace" :
+            "PERMISSION_DENIED: child cwd must remain within the parent workspace";
         return -1;
     }
 
@@ -318,20 +349,31 @@ int lt_child_pin(const char *cwd, char **absolute, const char **err)
         *err = "primary workspace identity could not be verified";
         return -1;
     }
-    int fd = child_open_at(parent, path + strlen(primary.path) + 1, O_DIRECTORY, true);
+    const char *relative = !strcmp(path, primary.path) ? "." : path + strlen(primary.path) + 1;
+    int fd = child_open_at(parent, relative, O_DIRECTORY, true);
     close(parent);
     if (fd < 0 || !safe_filesystem(fd) || !child_at_location(fd, path)) {
         if (fd >= 0) close(fd);
         *err = "child read scope is missing, unsafe, or inaccessible";
         return -1;
     }
-    *absolute = strdup(path);
-    if (!*absolute) {
+    if (absolute) *absolute = strdup(path);
+    if (absolute && !*absolute) {
         close(fd);
         *err = "out of memory";
         return -1;
     }
     return fd;
+}
+
+int tool_child_pin(const char *cwd, char **absolute, const char **err)
+{
+    return pin_child_directory(cwd, absolute, true, err);
+}
+
+int tool_private_child_pin(const char *cwd, const char **err)
+{
+    return pin_child_directory(cwd && *cwd ? cwd : ".", NULL, false, err);
 }
 
 // Reopen only the verified O_PATH inode for data. Use the kernel's procfs
@@ -373,7 +415,7 @@ static bool child_single_regular(int fd, struct stat *st)
     return fstat(fd, st) == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1;
 }
 
-bool lt_child_root_valid(int rootfd, const char *root)
+bool tool_child_root_valid(int rootfd, const char *root)
 {
     char normalized[PATH_MAX];
     int flags = fcntl(rootfd, F_GETFL);
@@ -382,10 +424,10 @@ bool lt_child_root_valid(int rootfd, const char *root)
            safe_filesystem(rootfd) && child_at_location(rootfd, root);
 }
 
-int lt_child_open_read(int rootfd, const char *root, const char *input, const char **err)
+int tool_child_open_read(int rootfd, const char *root, const char *input, const char **err)
 {
     char path[PATH_MAX];
-    if (!lt_child_root_valid(rootfd, root)) {
+    if (!tool_child_root_valid(rootfd, root)) {
         *err = "child read scope no longer identifies an approved directory";
         return -1;
     }
@@ -399,7 +441,7 @@ int lt_child_open_read(int rootfd, const char *root, const char *input, const ch
     *err = "child read path is missing, unsafe, or inaccessible";
     int inode = child_open_at(rootfd, relative, 0, true);
     if (inode < 0) return -1;
-    if (lt_config_read_protected(path, inode)) {
+    if (tool_config_read_protected(path, inode)) {
         close(inode);
         *err = "path is protected within the child read scope";
         return -1;
@@ -426,11 +468,76 @@ static void release(Workspace *w)
     *w = (Workspace){0};
 }
 
-void lt_workspace_close(void)
+void tool_workspace_close(void)
 {
     release(&primary);
     for (size_t i = 0; i < WORKSPACE_LIMIT; ++i) release(&grants[i]);
     next_id = 1;
+    chat_bound = false;
+    hide_cwd = unconfirmed_cwd = exact_child_call = false;
+}
+
+// An explicit terminal operation may replace the primary checkout, not the
+// policy: configured grants, hidden cwd, and protected path checks stay intact.
+bool tool_workspace_chat_bind(const char *dir, const char **err)
+{
+    char real[PATH_MAX], path[PATH_MAX];
+    Workspace candidate = {.write = true};
+    if (unconfirmed_cwd || !dir || *dir != '/' || !realpath(dir, real) ||
+        !normalize(real, NULL, path) || !strcmp(path, "/") ||
+        !walk(path, NULL, false, true, &candidate.identity, NULL)) {
+        *err = "worktree directory is not accessible";
+        return false;
+    }
+    candidate.path = strdup(path);
+    if (!candidate.path) { *err = "out of memory"; return false; }
+    release(&primary);
+    primary = candidate;
+    chat_bound = true;
+    return true;
+}
+
+bool tool_workspace_chat_bound(void) { return chat_bound; }
+
+void tool_workspace_hide_cwd(void) { hide_cwd = true; }
+void tool_workspace_require_confirmation(void) { unconfirmed_cwd = true; }
+
+// Route a proposed cwd access to direct human confirmation before allowing
+// the exact call. Configured grants still take precedence over a new prompt.
+bool tool_workspace_child_pending(const char *input, bool writing)
+{
+    const char *err = NULL;
+    char path[PATH_MAX];
+    return unconfirmed_cwd && !hide_cwd && init_primary(&err) &&
+        normalize(input,primary.path,path) && !protected(path,writing) && within(path,primary.path) &&
+        !covering(path,writing,true);
+}
+
+void tool_workspace_child_exact(bool enabled) { exact_child_call = enabled; }
+
+// The profile names this directory, so resolve its symlinks once here. Later
+// paths are still walked without following any.
+bool tool_workspace_read_grant(const char *dir, const char **err)
+{
+    char joined[PATH_MAX], real[PATH_MAX], path[PATH_MAX];
+    struct stat st;
+    if (!init_primary(err)) return false;
+    *err = "read directory is missing, protected or inaccessible";
+    if (!normalize(dir, primary.path, joined) || !realpath(joined, real) ||
+        !normalize(real, NULL, path) || protected(path, false)) return false;
+    if (!strcmp(path, "/")) {
+        if (stat(path, &st)) return false;
+    } else if (!walk(path, NULL, false, true, &st, NULL)) {
+        return false;
+    }
+    for (size_t i = 0; i < WORKSPACE_LIMIT; ++i) {
+        if (grants[i].path) continue;
+        grants[i] = (Workspace){.path = strdup(path), .identity = st, .configured_read = true};
+        if (!grants[i].path) break;
+        return true;
+    }
+    *err = "too many read directories";
+    return false;
 }
 
 static void workspace_id(const Workspace *w, char out[32])
@@ -444,8 +551,23 @@ static const char *access_name(const Workspace *w)
     return w->write ? "write" : "read";
 }
 
+static int compare_workspace_path(const void *a, const void *b)
+{
+    const Workspace *const *left = a, *const *right = b;
+    return strcmp((*left)->path, (*right)->path);
+}
+
 static char *list(const char **err)
 {
+    const Workspace *listed[WORKSPACE_LIMIT + 1];
+    size_t count = 0;
+    if (primary.path && !hide_cwd && !unconfirmed_cwd) listed[count++] = &primary;
+    size_t additional = count;
+    for (size_t i = 0; i < WORKSPACE_LIMIT; ++i)
+        if (grants[i].path && !grants[i].configured_read) listed[count++] = &grants[i];
+    if (!count) return strdup("No session workspace capabilities are bound.");
+    qsort(listed + additional, count - additional, sizeof(*listed), compare_workspace_path);
+
     char *out = NULL;
     size_t size = 0;
     FILE *stream = open_memstream(&out, &size);
@@ -454,13 +576,12 @@ static char *list(const char **err)
         return NULL;
     }
     bool ok = fputs("Session workspace capabilities:", stream) >= 0;
-    for (size_t i = 0; ok && i <= WORKSPACE_LIMIT; ++i) {
-        const Workspace *w = i ? &grants[i - 1] : &primary;
-        if (!w->path) continue;
+    for (size_t i = 0; ok && i < count; ++i) {
+        const Workspace *w = listed[i];
         char id[32];
         workspace_id(w, id);
         ok = fprintf(stream, "\n- id=%s path=%s access=%s status=confirmed provenance=%s kind=%s%s%s",
-                     id, w->path, access_name(w), i ? "explicit" : "cwd", i ? "additional" : "primary",
+                     id, w->path, access_name(w), w->id ? "user" : "cwd", w->id ? "additional" : "primary",
                      w->reason ? " reason=" : "", w->reason ? w->reason : "") >= 0;
     }
     if (fclose(stream) != 0 || !ok) {
@@ -477,7 +598,7 @@ static char *grant_result(const Workspace *w, bool changed, const char **err)
     workspace_id(w, id);
     if (asprintf(&out, "Workspace %s: id=%s path=%s access=%s provenance=%s (session runtime only)",
                  changed ? "granted" : "already granted", id, w->path, access_name(w),
-                 w->id ? "explicit" : "cwd") >= 0) return out;
+                 w->id ? "user" : "cwd") >= 0) return out;
     *err = "could not format workspace grant";
     return NULL;
 }
@@ -503,8 +624,8 @@ static char *grant(json_t *args, const char *input, const char *access, const ch
         return NULL;
     }
     struct stat st;
-    Workspace *existing = covering(path, write);
-    if (!walk(path, existing, false, true, &st)) {
+    Workspace *existing = covering(path, write, false);
+    if (!walk(path, existing, false, true, &st, NULL)) {
         *err = "workspace directory is unsafe or inaccessible";
         return NULL;
     }
@@ -512,6 +633,7 @@ static char *grant(json_t *args, const char *input, const char *access, const ch
 
     Workspace *slot = NULL;
     for (size_t i = 0; i < WORKSPACE_LIMIT; ++i) {
+        if (grants[i].configured_read) continue;
         if (grants[i].path && !strcmp(grants[i].path, path)) {
             slot = &grants[i];
             if (st.st_dev != slot->identity.st_dev || st.st_ino != slot->identity.st_ino) {
@@ -544,20 +666,21 @@ static char *grant(json_t *args, const char *input, const char *access, const ch
 
 static char *revoke_grant(const char *path, const char *id, const char **err)
 {
-    if (((path == NULL) == (id == NULL)) || (path && *path != '/') || (id && !*id)) {
-        *err = "revoke requires one grant ID or exact canonical path";
+    const char *selector = id && *id ? id : path;
+    if (!selector || !*selector) {
+        *err = "INVALID_PARAMS: grant_id or path is required";
         return NULL;
     }
-    if ((id && !strcmp(id, "primary")) || (path && !strcmp(path, primary.path))) {
-        *err = "cannot revoke the primary workspace";
+    if (!strcmp(selector, "primary") || !strcmp(selector, primary.path)) {
+        *err = "PERMISSION_DENIED: the primary workspace cannot be revoked; rebind the session workspace instead";
         return NULL;
     }
     for (size_t i = 0; i < WORKSPACE_LIMIT; ++i) {
         Workspace *w = &grants[i];
-        if (!w->path) continue;
+        if (!w->path || w->configured_read) continue;
         char current_id[32];
         workspace_id(w, current_id);
-        if (id ? strcmp(id, current_id) : strcmp(path, w->path)) continue;
+        if (strcmp(selector, current_id) && strcmp(selector, w->path)) continue;
         char *out;
         if (asprintf(&out, "Revoked workspace grant: id=%s path=%s access=%s",
                      current_id, w->path, access_name(w)) < 0) {
@@ -572,7 +695,7 @@ static char *revoke_grant(const char *path, const char *id, const char **err)
     return out;
 }
 
-LT_TOOL(manage_workspace)
+TOOL_HANDLER(manage_workspace)
 {
     if (!json_is_object(args)) {
         *err = "invalid manage_workspace arguments";
@@ -588,9 +711,9 @@ LT_TOOL(manage_workspace)
             return NULL;
         }
     }
-    const char *action = lt_str(args, "action"), *path = lt_str(args, "path");
-    const char *access = lt_str(args, "access"), *reason = lt_str(args, "reason");
-    const char *id = lt_str(args, "grant_id");
+    const char *action = tool_str(args, "action"), *path = tool_str(args, "path");
+    const char *access = tool_str(args, "access"), *reason = tool_str(args, "reason");
+    const char *id = tool_str(args, "grant_id");
     if (action && !strcmp(action, "list") && !path && !access && !reason && !id)
         return init_primary(err) ? list(err) : NULL;
     if (action && !strcmp(action, "grant") && path && !id)

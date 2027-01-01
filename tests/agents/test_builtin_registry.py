@@ -43,7 +43,7 @@ DEADLINE = None
 
 class RegistryTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="blood-a09-registry-")
+        tmp = tempfile.TemporaryDirectory(prefix="blood-registry-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         home = self.root / "home"

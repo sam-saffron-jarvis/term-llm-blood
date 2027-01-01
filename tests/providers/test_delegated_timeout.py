@@ -85,7 +85,7 @@ def check(binary):
             self.record()
             self.send_error(403)
 
-    with tempfile.TemporaryDirectory(prefix="a33-timeout-") as temp, \
+    with tempfile.TemporaryDirectory(prefix="timeout-") as temp, \
             ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         root = Path(temp)
         home = root / "home"

@@ -1,0 +1,100 @@
+namespace llm.factory
+
+// Pinned Go providerspec defaults; they apply only to stock endpoints.
+priv fn stock_fast_model(provider_type: str) -> str {
+    match provider_type {
+        "anthropic" | "bedrock" => "claude-haiku-4-5",
+        "openai" | "chatgpt" => "gpt-6-luna",
+        "grok" => "grok-4.6",
+        "gemini" => "gemini-3.5-flash-lite",
+        "openrouter" => "openrouter/free",
+        "xai" => "grok-3-mini-fast",
+        "venice" => "llama-3.2-3b",
+        "nearai" => "Qwen/Qwen3.6-35B-A3B-FP8",
+        "sambanova" => "Meta-Llama-3.3-70B-Instruct",
+        "obscurify" => "deepseek/deepseek-v4-flash",
+        "zen" | "opencode-go" => "deepseek-v4-flash",
+        "copilot" => "gpt-4.1",
+        "claude-bin" => "haiku",
+        "grok-bin" => "grok-composer-2.5-fast",
+        "cursor-bin" => "composer-2.5",
+        "agy-bin" => "gemini-3.6-flash-low",
+        "vibe-bin" => "zai-glm-5-3-flash",
+        "ollama" => "qwen2.5-coder:7b",
+        "vllm" => "Qwen/Qwen3.5-122B-A10B",
+        _ => "",
+    }
+}
+
+priv fn fast_field(entry: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(value) = entry.opt_field(key)? else { return "" }
+    value.as_str()?.trim().clone()
+}
+
+priv fn fast_defaults(entry: std.json.Cursor, provider: str) -> str fails { std.json.Bad } {
+    let .Some(stock) = entry.opt_field("stock_fast")? else { return "" }
+    if !stock.as_bool()? { return "" }
+    let kind = fast_field(entry, "type")?
+    stock_fast_model(if kind.is_empty() { provider } else { kind })
+}
+
+priv fn own_fast_target(index: std.json.Cursor, provider: str) -> Option<(str,str)> fails { std.json.Bad } {
+    let .Some(entry) = index.opt_field(provider)? else { return .None }
+    let next = fast_field(entry, "fast_provider")?
+    let target = if next.is_empty() { provider.clone() } else { next }
+    let model = fast_field(entry, "fast_model")?
+    if !model.is_empty() { return .Some((move target, move model)) }
+    if provider == target {
+        model = fast_defaults(entry, provider)?
+    } else if index.opt_field(target)? is .Some(other) {
+        // Do not follow a second redirect, or use that redirect's model.
+        if fast_field(other, "fast_provider")?.is_empty() { model = fast_field(other, "fast_model")? }
+        if model.is_empty() { model = fast_defaults(other, target)? }
+    }
+    if model.is_empty() { return .None }
+    .Some((move target, move model))
+}
+
+priv fn configured_fast_target(cfg: cmd.CliConfig, provider: str) -> Option<(str,str)> fails { std.json.Bad } {
+    let index = std.json.Cursor.new(cfg.provider_json)
+    let active = provider_name(cfg, provider)
+    if own_fast_target(index, active)? is .Some(target) { return .Some(move target) }
+    let fallback = provider_name(cfg, "")
+    if fallback != active { return own_fast_target(index, fallback)? }
+    .None
+}
+
+/// Resolve the model alias only; the caller must still use the ordinary route
+/// selection and model allowlists for the resulting provider/model.
+pub fn fast_target(cfg: cmd.CliConfig, provider: str) -> Result<(str,str),str> {
+    let outcome = configured_fast_target(cfg, provider) catch { _ => .None }
+    if outcome is .Some(target) { return .Ok(move target) }
+    .Err("no fast model configured for provider ${std.json.encode(provider_name(cfg, provider))}")
+}
+
+test "fast target uses configured local model, redirects once, and falls back to default provider" {
+    let cfg = cmd.CliConfig { provider: "base", provider_json: r#"{
+        "base":{"fast_model":"base-fast"},
+        "primary":{"fast_provider":"small","fast_model":"quick"},
+        "indirect":{"fast_provider":"small"},
+        "small":{"fast_model":"small-fast"},
+        "no-chain":{"fast_provider":"primary"},
+        "custom":{"stock_fast":false,"type":"anthropic"},
+        "stock":{"stock_fast":true,"type":"anthropic"}
+    }"# }
+    assert fast_target(cfg, "primary").value()? == ("small", "quick")
+    assert fast_target(cfg, "indirect").value()? == ("small", "small-fast")
+    assert fast_target(cfg, "no-chain").value()? == ("base", "base-fast")
+    assert fast_target(cfg, "custom").value()? == ("base", "base-fast")
+    assert fast_target(cfg, "stock").value()? == ("stock", "claude-haiku-4-5")
+    cfg.provider = "custom"
+    assert fast_target(cfg, "custom").error()? == "no fast model configured for provider \"custom\""
+}
+
+test "fast target receives redacted YAML metadata without API endpoints" {
+    provide { config.Yaml } {
+        let cfg = config.parse_config("default_provider: primary\nproviders:\n  primary:\n    type: openai_compatible\n    fast_provider: alt\n    fast_model: '  tiny:tag  '\n    base_url: http://127.0.0.1:9999/v1\n  alt:\n    type: openai_compatible\n").value()?
+        assert !cfg.provider_json.contains("127.0.0.1:9999")
+        assert fast_target(cfg, "primary").value()? == ("alt", "tiny:tag")
+    }
+}

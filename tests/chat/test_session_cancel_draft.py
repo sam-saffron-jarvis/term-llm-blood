@@ -31,9 +31,9 @@ import time
 
 
 STALL_PROMPT = "Start the reply that stalls after a partial chunk"
-PARTIAL = "PARTIAL-N08-CANCEL-DRAFT-REPLY"
+PARTIAL = "PARTIAL-CANCEL-DRAFT-REPLY"
 AHEAD_DRAFT = "typed-ahead draft kept across cancel"
-DRAFT_REPLY = "COMPLETED-N08-DRAFT-ANSWER"
+DRAFT_REPLY = "COMPLETED-DRAFT-ANSWER"
 SYSTEM_PROMPT = "You are a helpful assistant."
 FORBIDDEN = (STALL_PROMPT, PARTIAL, "Cancelled")
 TIMEOUT = 8
@@ -150,7 +150,7 @@ class CancelDraftFixture:
                 except OSError:
                     pass
 
-        self._tmp = tempfile.TemporaryDirectory(prefix='n08-cancel-draft-')
+        self._tmp = tempfile.TemporaryDirectory(prefix='cancel-draft-')
         self.root = Path(self._tmp.name)
         self.cwd = self.root
         self.db = self.root / 'sessions.db'
@@ -285,7 +285,9 @@ class ChatPty:
             try:
                 os.chdir(self._cwd)
                 self._set_size(0, *self._size)
-                argv = [str(self._binary), 'chat', '--session-db', str(self._db)]
+                # The draft/storage journey does not exercise web search.
+                # Pinned Go enables it in fresh, unprofiled chat by default.
+                argv = [str(self._binary), 'chat', '--no-search', '--session-db', str(self._db)]
                 os.execve(self._binary, argv, self._env)
             finally:
                 os._exit(127)

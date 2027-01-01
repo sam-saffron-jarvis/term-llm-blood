@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A51: quoted YAML keys and literal dots do not change CLI path traversal."""
+"""Quoted YAML keys and literal dots do not change CLI path traversal."""
 
 from pathlib import Path
 import subprocess
@@ -91,6 +91,6 @@ def check(binary, root):
 
 if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a51-keys-', dir='/tmp') as temp:
+    with tempfile.TemporaryDirectory(prefix='keys-') as temp:
         check(binary, Path(temp))
-    print('A51 quoted keys and literal dotted siblings passed')
+    print('Quoted keys and literal dotted siblings passed')

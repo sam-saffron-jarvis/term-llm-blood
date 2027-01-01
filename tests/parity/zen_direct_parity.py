@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Run the same offline, custom-base Zen journey on Go, B8b, or B8c.
+"""Run the same offline, custom-base Zen journey on Go, the previous build, or this one.
 
-Usage: python3 -B tests/parity/zen_direct_parity.py ABS_BINARY go|b8b|b8c
+Usage: python3 -B tests/parity/zen_direct_parity.py ABS_BINARY go|previous|current
 Each run copies just the executable and uses disposable loopback and XDG state.
 This tests wire behavior, not availability or pricing on the live service.
 """
@@ -34,7 +34,7 @@ def stream(model):
     chunks = []
     deltas = ({'role': 'assistant', 'content': REPLY[0]}, {'content': REPLY[1]}, {})
     for delta, finish in zip(deltas, (None, None, 'stop')):
-        chunk = {'id': 'chatcmpl-b8c-fixture', 'object': 'chat.completion.chunk',
+        chunk = {'id': 'chatcmpl-fixture', 'object': 'chat.completion.chunk',
                  'model': model, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
         chunks.append(f'data: {json.dumps(chunk)}\n\n'.encode())
     return b''.join(chunks) + b'data: [DONE]\n\n'
@@ -89,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def drive(source, mode):
-    with tempfile.TemporaryDirectory(prefix='b8c-', dir='/tmp') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='tl-') as tmp, \
             ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         root = Path(tmp)
         bin_dir = root / 'bin'
@@ -137,10 +137,10 @@ providers:
             return result, calls
 
         def check(result, calls, method, path, old_message):
-            if mode == 'b8b':
-                assert result.returncode == 1, f'{method}: B8b exit {result.returncode}, expected 1'
-                assert old_message in result.stdout + result.stderr, f'{method}: wrong B8b error'
-                assert not calls, f'{method}: B8b should fail before any HTTP'
+            if mode == 'previous':
+                assert result.returncode == 1, f'{method}: previous build exit {result.returncode}, expected 1'
+                assert old_message in result.stdout + result.stderr, f'{method}: wrong previous build error'
+                assert not calls, f'{method}: previous build should fail before any HTTP'
                 return None
             assert result.returncode == 0, (mode, method, 'unexpected exit', result.returncode,
                                             result.stderr.decode(errors='replace')[-300:])
@@ -171,15 +171,15 @@ providers:
             if call is not None:
                 models = json.loads(result.stdout)
                 assert sorted(model['id'] for model in models) == sorted(OFFERED), f'{mode}: wrong listed IDs'
-                if mode == 'b8c':
-                    assert all(model.keys() == {'id'} for model in models), 'B8c should emit IDs only'
+                if mode == 'current':
+                    assert all(model.keys() == {'id'} for model in models), 'the current build should emit IDs only'
             ask(ALIAS, CANONICAL)
         finally:
             server.shutdown()
             thread.join(timeout=3)
 
-    if mode == 'b8b':
-        print('OK b8b: direct ask cannot launch SDK; models fails discovery; spaced alias invalid; zero HTTP')
+    if mode == 'previous':
+        print('OK previous: direct ask cannot launch SDK; models fails discovery; spaced alias invalid; zero HTTP')
     else:
         print(f'OK {mode}: streamed direct Zen and normalized alias (2 authorized POSTs); '
               'listed only non-free IDs (1 authorized GET); no other HTTP')
@@ -188,7 +188,7 @@ providers:
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b8b', 'b8c'))
+    cli.add_argument('mode', choices=('go', 'previous', 'current'))
     args = cli.parse_args()
     if not __debug__:
         cli.error('enable Python assertions')

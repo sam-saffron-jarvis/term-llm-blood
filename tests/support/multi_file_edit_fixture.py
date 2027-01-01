@@ -1,4 +1,4 @@
-"""Private loopback and real-terminal fixture for A41 boundary tests."""
+"""Private loopback and real-terminal fixture for multi-file edit boundary tests."""
 
 from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
@@ -176,7 +176,7 @@ class Fixture:
 
     def _check_server(self):
         if self._errors:
-            raise AssertionError('A41 loopback fixture failed') from self._errors[0]
+            raise AssertionError('multi-file edit loopback fixture failed') from self._errors[0]
 
     def _wait_reply(self):
         if self._reply_gate is None:
@@ -243,7 +243,7 @@ class Fixture:
 
     def __enter__(self):
         with ExitStack() as cleanup:
-            base = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='a41-edit-', dir='/tmp')))
+            base = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='edit-')))
             self.root = base / 'workspace'
             dirs = dict(HOME=base / 'home', XDG_CONFIG_HOME=base / 'config',
                         XDG_DATA_HOME=base / 'data', XDG_STATE_HOME=base / 'state',
@@ -287,7 +287,7 @@ class Fixture:
         if exc is None:
             self._check_server()
         elif self._errors and hasattr(exc, 'add_note'):
-            exc.add_note(f'A41 loopback fixture also failed: {self._errors[0]!r}')
+            exc.add_note(f'multi-file edit loopback fixture also failed: {self._errors[0]!r}')
 
     def argv(self, *args):
         return [str(self.exe), 'edit', '-p', 'ollama:fixture', *map(str, args)]

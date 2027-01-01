@@ -31,7 +31,7 @@ with OC(sys.argv[1]) as f:
         assert len(f.posts) == 1, f.posts
         proc.send_signal(signal.SIGINT)
         stdout, stderr = proc.communicate(timeout=3)
-        assert not stdout and proc.returncode != 0, (proc.returncode, stdout, stderr)
+        assert not stdout and proc.returncode == 0, (proc.returncode, stdout, stderr)
         assert len(f.posts) == 1, ('interrupted request retried', f.posts)
     finally:
         release.set()
@@ -40,6 +40,6 @@ with OC(sys.argv[1]) as f:
             proc.wait()
     f.turns = [answer('ok')]
     r = f.run(*args)
-    assert r.returncode == 0 and r.stdout == 'ok\n', (r.returncode, r.stdout, r.stderr)
+    assert r.returncode == 0 and r.stdout == 'ok\n\n', (r.returncode, r.stdout, r.stderr)
     assert len(f.posts) == 2, ('fresh control did not post exactly once', f.posts)
 print('OK: interrupt during stalled SSE exits quickly with no second POST; fresh control posts once')

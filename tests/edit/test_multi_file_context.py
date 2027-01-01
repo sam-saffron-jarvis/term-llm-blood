@@ -10,7 +10,7 @@ from multi_file_edit_fixture import Fixture
 
 TARGETS = ("a.txt", "b.txt")
 REFERENCE = "context.txt"
-PRIVATE = 'A41 private reference with "quotes" and \\slashes'
+PRIVATE = 'Private reference with "quotes" and \\slashes'
 FILES = {"a.txt": b"alpha\n", "b.txt": b"beta\n", REFERENCE: (PRIVATE + "\n").encode()}
 REQUEST = "Uppercase the two selected files using the reference"
 ARGS = ("--diff-format=replace", "-f", TARGETS[0], "-c", REFERENCE,
@@ -23,7 +23,7 @@ def block(label, old, new):
 
 
 VALID = block(TARGETS[0], "alpha", "ALPHA") + "\n" + block(TARGETS[1], "beta", "BETA")
-INVALID = VALID + "\n" + block(REFERENCE, PRIVATE, "A41 reference must not change")
+INVALID = VALID + "\n" + block(REFERENCE, PRIVATE, "Reference must not change")
 
 
 def file_state(root):
@@ -80,7 +80,7 @@ def check_context_rejected(exe, *, interactive):
         assert status == 1, (interactive, status, output)
         assert output.strip(), (interactive, "missing rejection diagnostic")
         for marker in (b"--- a.txt", b"--- b.txt", b"--- context.txt", b"+ALPHA", b"+BETA",
-                       b"Apply?", b"A41 reference must not change", PRIVATE.encode()):
+                       b"Apply?", b"Reference must not change", PRIVATE.encode()):
             assert marker not in output, (interactive, marker, output)
         check_request(fixture)
         assert file_state(fixture.root) == before, "rejected proposal changed a file"

@@ -41,6 +41,17 @@ priv fn edit_forget_recall(mut e: app.chat.Edit) {
     e.saved_pos = 0
 }
 
+pub struct EditRange {
+    start: u64,
+    end: u64,
+}
+
+pub fn edit_selection(e: app.chat.Edit) -> EditRange {
+    let pos = e.text.floor_char_boundary(std.num.min(e.pos, e.text.len()))
+    let anchor = e.text.floor_char_boundary(std.num.min(e.anchor ?? pos, e.text.len()))
+    EditRange { start: std.num.min(pos, anchor), end: std.num.max(pos, anchor) }
+}
+
 pub fn edit_replace(mut e: app.chat.Edit, start: u64, end: u64, insert: str) {
     let kept = e.text.len() - (end - start)
     let limit = EDIT_BYTES - std.num.min(kept, EDIT_BYTES)
@@ -50,9 +61,11 @@ pub fn edit_replace(mut e: app.chat.Edit, start: u64, end: u64, insert: str) {
     text.push(insert[0..taken])
     text.push(e.text[end..e.text.len()])
     e.pos = edit_boundary(text, start + taken)
+    e.anchor = .None
     // A modified recall becomes a new draft; cursor-only moves retain recall.
     if e.back > 0 && e.text != text { edit_forget_recall(mut e) }
     e.text = move text
+    if e.text.is_empty() { e.pasted = false }
 }
 
 pub fn edit_word_start(text: str, pos: u64) -> u64 {
@@ -69,7 +82,77 @@ pub fn edit_word_start(text: str, pos: u64) -> u64 {
     at
 }
 
+priv fn edit_word_end(text: str, word: u64) -> u64 {
+    let at = word
+    while at < text.len() && !std.text.is_whitespace(std.text.decode_char(text, at).c) {
+        at = std.text.cluster_at(text, at).end
+    }
+    at
+}
+
+priv fn edit_next_word(text: str, pos: u64, limit: u64) -> u64 {
+    let at = pos
+    while at < limit && std.text.is_whitespace(std.text.decode_char(text, at).c) {
+        at = std.text.cluster_at(text, at).end
+    }
+    at
+}
+
+priv fn edit_previous_word(text: str, pos: u64) -> u64 {
+    let at = pos
+    while at > 0 {
+        let prev = std.text.prev_grapheme(text, at)
+        if !std.text.is_whitespace(std.text.decode_char(text, prev).c) {
+            return edit_word_start(text, at)
+        }
+        at = prev
+    }
+    0
+}
+
+priv fn edit_backspace_start(text: str, pos: u64) -> u64 {
+    let cluster = std.text.prev_grapheme(text, pos)
+    let at = cluster
+    while at < pos {
+        let c = std.text.decode_char(text, at)
+        // Keep emoji sequences intact, but let Backspace correct a combining mark.
+        if c.c == 0x200d || (c.c >= 0xfe00 && c.c <= 0xfe0f) ||
+            (c.c >= 0xe0100 && c.c <= 0xe01ef) || (c.c >= 0x1f1e6 && c.c <= 0x1f1ff) ||
+            (c.c >= 0x1f3fb && c.c <= 0x1f3ff) || (c.c >= 0xe0020 && c.c <= 0xe007f) { return cluster }
+        at += c.len
+    }
+    text.floor_char_boundary(pos - 1)
+}
+
+priv fn edit_transpose(mut e: app.chat.Edit, pos: u64) {
+    let begin = edit_line_start(e.text, pos)
+    let stop = edit_line_end(e.text, pos)
+    let at = if pos == stop && pos > begin { std.text.prev_grapheme(e.text, pos) } else { pos }
+    if at <= begin { return }
+    let first = std.text.prev_grapheme(e.text, at)
+    let end = std.text.cluster_at(e.text, at).end
+    let replacement = e.text[at..end].clone()
+    replacement.push(e.text[first..at])
+    edit_replace(mut e, first, end, replacement)
+}
+
+priv fn edit_case(mut e: app.chat.Edit, pos: u64, key: str) {
+    let word = edit_next_word(e.text, pos, e.text.len())
+    let end = edit_word_end(e.text, word)
+    if word == end { e.pos = word; return }
+    let replacement = if key == "<alt-u>" { std.text.upper(e.text[word..end]) }
+        else if key == "<alt-l>" { std.text.lower(e.text[word..end]) }
+        else {
+            let first = std.text.decode_char(e.text, word).len + word
+            let changed = std.text.upper(e.text[word..first])
+            changed.push(e.text[first..end])
+            changed
+        }
+    edit_replace(mut e, word, end, replacement)
+}
+
 priv fn edit_history(mut e: app.chat.Edit, older: bool, restore_pos: bool) {
+    e.anchor = .None
     if older {
         if e.back >= e.past.len() { return }
         if e.back == 0 {
@@ -87,17 +170,18 @@ priv fn edit_history(mut e: app.chat.Edit, older: bool, restore_pos: bool) {
         edit_forget_recall(mut e)
     } else {
         e.text = e.past[e.past.len() - e.back].clone()
+        e.pasted = true
         e.pos = e.text.len()
     }
 }
 
 // Move between logical lines, matching the display column as closely as
 // possible without placing the cursor inside a wide grapheme.
-priv fn edit_vertical(mut e: app.chat.Edit, up: bool, restore_pos: bool) {
+priv fn edit_vertical(mut e: app.chat.Edit, up: bool, restore_pos: bool, recall: bool = true) {
     let start = edit_line_start(e.text, e.pos)
     let end = edit_line_end(e.text, e.pos)
-    if e.back > 0 || (up && start == 0) || (!up && end == e.text.len()) {
-        edit_history(mut e, up, restore_pos)
+    if (recall && e.back > 0) || (up && start == 0) || (!up && end == e.text.len()) {
+        if recall { edit_history(mut e, up, restore_pos) }
         return
     }
     let from = start
@@ -121,11 +205,23 @@ priv fn edit_vertical(mut e: app.chat.Edit, up: bool, restore_pos: bool) {
 // A paste either fits in full or leaves the draft and recall untouched.
 pub fn edit_insert_paste(mut e: app.chat.Edit, text: str) -> bool {
     if text.is_empty() { return true }
-    let len = e.text.len()
-    if text.len() > EDIT_BYTES - std.num.min(len, EDIT_BYTES) { return false }
-    let pos = e.text.floor_char_boundary(std.num.min(e.pos, len))
-    edit_replace(mut e, pos, pos, text)
+    let selected = edit_selection(e)
+    let kept = e.text.len() - (selected.end - selected.start)
+    if text.len() > EDIT_BYTES - std.num.min(kept, EDIT_BYTES) { return false }
+    edit_replace(mut e, selected.start, selected.end, text)
+    e.pasted = true
     true
+}
+
+test "chat records paste provenance until the draft is discarded" {
+    let edit = app.chat.Edit {}
+    assert !edit_insert_paste(mut edit, std.text.repeat("a", EDIT_BYTES + 1)) && !edit.pasted
+    assert edit_insert_paste(mut edit, "/shell id") && edit.pasted
+    assert !edit_insert_paste(mut edit, std.text.repeat("a", EDIT_BYTES + 1)) && edit.pasted
+    let _ = chat_edit(mut edit, "x")
+    assert edit.pasted
+    edit_discard(mut edit)
+    assert !edit.pasted
 }
 
 /// Consume editor key events. Paste payloads are already sanitized by chat_key.
@@ -134,38 +230,67 @@ pub fn chat_edit(mut e: app.chat.Edit, key: str) -> bool {
     let len = e.text.len()
     let pos = e.text.floor_char_boundary(std.num.min(e.pos, len))
     e.pos = pos
+    let selected = edit_selection(e)
     match key {
-        "<left>" | "<ctrl-b>" => if pos > 0 { e.pos = std.text.prev_grapheme(e.text, pos) },
-        "<right>" | "<ctrl-f>" => if pos < len { e.pos = std.text.cluster_at(e.text, pos).end },
-        "<backspace>" => if pos > 0 {
-            let start = std.text.prev_grapheme(e.text, pos)
-            edit_replace(mut e, start, pos, "")
+        "<shift-left>" | "<shift-right>" | "<ctrl-shift-left>" | "<alt-shift-left>" | "<alt-shift-b>" |
+        "<ctrl-shift-right>" | "<alt-shift-right>" | "<alt-shift-f>" | "<shift-up>" | "<shift-down>" => {
+            if e.anchor.is_none() { e.anchor = .Some(pos) }
+            match key {
+                "<shift-left>" => if pos > 0 { e.pos = std.text.prev_grapheme(e.text, pos) },
+                "<shift-right>" => if pos < len { e.pos = std.text.cluster_at(e.text, pos).end },
+                "<ctrl-shift-left>" | "<alt-shift-left>" | "<alt-shift-b>" => { e.pos = edit_previous_word(e.text, pos) },
+                "<ctrl-shift-right>" | "<alt-shift-right>" | "<alt-shift-f>" => { e.pos = edit_word_end(e.text, edit_next_word(e.text, pos, len)) },
+                _ => edit_vertical(mut e, key == "<shift-up>", false, false),
+            }
         },
-        "<delete>" | "<ctrl-d>" => if pos < len {
-            let end = std.text.cluster_at(e.text, pos).end
-            edit_replace(mut e, pos, end, "")
-        },
-        "<home>" | "<ctrl-a>" => { e.pos = edit_line_start(e.text, pos) },
-        "<end>" => { e.pos = edit_line_end(e.text, pos) },
-        "<ctrl-u>" | "<ctrl-w>" => {
+        "<ctrl-g>" => { e.anchor = .Some(0); e.pos = len },
+        "<left>" | "<ctrl-b>" => { e.anchor = .None; if pos > 0 { e.pos = std.text.prev_grapheme(e.text, pos) } },
+        "<right>" | "<ctrl-f>" => { e.anchor = .None; if pos < len { e.pos = std.text.cluster_at(e.text, pos).end } },
+        "<alt-left>" | "<ctrl-left>" | "<alt-b>" => { e.anchor = .None; e.pos = edit_previous_word(e.text, pos) },
+        "<alt-right>" | "<ctrl-right>" | "<alt-f>" => { e.anchor = .None; e.pos = edit_word_end(e.text, edit_next_word(e.text, pos, len)) },
+        "<home>" | "<ctrl-a>" => { e.anchor = .None; e.pos = edit_line_start(e.text, pos) },
+        "<end>" | "<ctrl-e>" => { e.anchor = .None; e.pos = edit_line_end(e.text, pos) },
+        "<ctrl-home>" | "<alt-<>" => { e.anchor = .None; e.pos = 0 },
+        "<ctrl-end>" | "<alt->>" => { e.anchor = .None; e.pos = len },
+        "<backspace>" | "<ctrl-h>" | "<delete>" | "<ctrl-d>" | "<ctrl-u>" | "<ctrl-k>" |
+        "<ctrl-w>" | "<alt-backspace>" | "<ctrl-backspace>" | "<alt-delete>" | "<ctrl-delete>" | "<alt-d>" => {
+            if selected.start != selected.end {
+                edit_replace(mut e, selected.start, selected.end, "")
+                return true
+            }
             let line = edit_line_start(e.text, pos)
-            let start = if pos == line && line > 0 { line - 1 }
-                else if key == "<ctrl-w>" { edit_word_start(e.text, pos) }
-                else { line }
-            edit_replace(mut e, start, pos, "")
+            let stop = edit_line_end(e.text, pos)
+            let start = pos
+            let end = pos
+            match key {
+                "<backspace>" | "<ctrl-h>" => if pos > 0 { start = edit_backspace_start(e.text, pos) },
+                "<delete>" | "<ctrl-d>" => if pos < len {
+                    end = std.text.cluster_at(e.text, pos).end
+                    if end == stop && end < len { end += 1 }
+                },
+                "<ctrl-u>" => { start = if pos == line && line > 0 { line - 1 } else { line } },
+                "<ctrl-k>" => { end = if pos == stop && stop < len { stop + 1 } else { stop } },
+                "<alt-delete>" | "<ctrl-delete>" | "<alt-d>" => {
+                    end = if pos == stop && stop < len { stop + 1 }
+                        else { edit_word_end(e.text, edit_next_word(e.text, pos, stop)) }
+                },
+                _ => { start = if pos == line && line > 0 { line - 1 } else { edit_word_start(e.text, pos) } },
+            }
+            edit_replace(mut e, start, end, "")
         },
-        "<up>" => edit_vertical(mut e, true, false),
-        "<down>" => edit_vertical(mut e, false, false),
+        "<up>" | "<down>" => { e.anchor = .None; edit_vertical(mut e, key == "<up>", false) },
+        "<ctrl-p>" | "<ctrl-n>" => { e.anchor = .None; edit_vertical(mut e, key == "<ctrl-p>", false, false) },
+        "<ctrl-t>" => edit_transpose(mut e, pos),
+        "<alt-u>" | "<alt-l>" | "<alt-c>" => edit_case(mut e, pos, key),
         "<newline>" => edit_replace(mut e, pos, pos, "\n"),
+        "<ctrl-m>" => edit_replace(mut e, selected.start, selected.end, "\n"),
         _ => {
             if key.is_empty() { return false }
             let scalar = std.text.decode_char(key, 0)
             let c = scalar.c
             // Keep combining marks and emoji joiners, but not controls.
-            if scalar.len != key.len() || c < 0x20 || (c >= 0x7f && c <= 0x9f) ||
-                c == 0x61c || c == 0x200e || c == 0x200f || c == 0xfeff ||
-                (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
-            edit_replace(mut e, pos, pos, key)
+            if scalar.len != key.len() || c < 0x20 || (c >= 0x7f && c <= 0x9f) || key_hidden(c) { return false }
+            edit_replace(mut e, selected.start, selected.end, key)
         },
     }
     true
@@ -173,8 +298,17 @@ pub fn chat_edit(mut e: app.chat.Edit, key: str) -> bool {
 
 // An active recall owns the arrows until edited. Otherwise the main
 // composer gets the first chance to move within the displayed draft.
-priv fn main_edit(mut e: app.chat.Edit, key: str, cols: u64, rows: u64) -> bool {
+pub fn main_edit(mut e: app.chat.Edit, key: str, cols: u64, rows: u64) -> bool {
+    if key == "<shift-up>" || key == "<shift-down>" || key == "<ctrl-n>" || key == "<ctrl-p>" {
+        if composer_limit(rows) <= 1 { return chat_edit(mut e, key) }
+        let selecting = key == "<shift-up>" || key == "<shift-down>"
+        if !selecting { e.anchor = .None }
+        else if e.anchor.is_none() { e.anchor = .Some(e.pos) }
+        let _ = composer_vertical(mut e, cols, key == "<shift-up>" || key == "<ctrl-p>")
+        return true
+    }
     if key != "<up>" && key != "<down>" { return chat_edit(mut e, key) }
+    e.anchor = .None
     let up = key == "<up>"
     e.pos = e.text.floor_char_boundary(std.num.min(e.pos, e.text.len()))
     if composer_limit(rows) <= 1 {
@@ -187,7 +321,9 @@ priv fn main_edit(mut e: app.chat.Edit, key: str, cols: u64, rows: u64) -> bool 
 
 pub fn edit_discard(mut e: app.chat.Edit) {
     e.text = ""
+    e.pasted = false
     e.pos = 0
+    e.anchor = .None
     edit_forget_recall(mut e)
 }
 
@@ -245,7 +381,8 @@ test "chat editor handles multiline paste and line editing without submitting" {
     assert chat_edit(mut e, "<ctrl-a>")
     assert e.pos == 6
     assert chat_edit(mut e, "<end>")
-    assert !chat_edit(mut e, "<ctrl-e>")
+    // The modal textarea gets Ctrl+E as line end; the main chat intercepts it.
+    assert chat_edit(mut e, "<ctrl-e>")
     assert chat_edit(mut e, "<ctrl-u>")
     assert e.text == "first\n"
     assert chat_edit(mut e, "<newline>")

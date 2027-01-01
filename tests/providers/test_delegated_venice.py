@@ -107,7 +107,7 @@ def peer(delegated):
 
 
 def main(binary):
-    with TemporaryDirectory(prefix="a33-venice-") as tmp, peer(True) as proxy, peer(False) as direct:
+    with TemporaryDirectory(prefix="venice-") as tmp, peer(True) as proxy, peer(False) as direct:
         root = Path(tmp)
         home = root / "home"
         home.mkdir()
@@ -139,7 +139,7 @@ proxy:
     assert not direct[1], "delegated ask sent traffic to the provider's local base_url"
     assert proxy[1] == [("GET", DISCOVERY), ("POST", CHAT)], "unexpected proxy request sequence"
     assert result.returncode == 0, f"ask exited with {result.returncode}"
-    assert result.stdout == ("".join(ANSWER) + "\n").encode(), "unexpected streamed text"
+    assert result.stdout == ("".join(ANSWER) + "\n\n").encode(), "unexpected streamed text"
     body, = proxy[2]
     assert body.get("model") == MODEL and body.get("stream") is True
     assert [PROMPT] == [

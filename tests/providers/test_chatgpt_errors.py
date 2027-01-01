@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ChatGPT provider HTTP failures fail closed without retry or token leaks:
+"""ChatGPT provider HTTP failures fail closed without token or body leaks:
 python3 -B tests/providers/test_chatgpt_errors.py ./term-llm."""
 
 import errno
@@ -20,6 +20,9 @@ from chatgpt_driver import GPT
 
 
 STATUSES = (401, 403, 429, 500)
+# Go authenticates a second time on 401 and 403. It resends 429 and 5xx too,
+# unless the server asks for a wait beyond its 30 minute window, as here.
+POSTS = {401: 2, 403: 2, 429: 1, 500: 1}
 PROMPT = "Synthetic provider error probe"
 REPLY = "HELLO-GPT"
 BODY_CANARY = "BLOOD-GPT-ERROR-BODY-CANARY"
@@ -43,6 +46,8 @@ def configure_error(g, status):
     """Send a synthetic provider error body that would leak if echoed raw."""
     payload = (BODY_CANARY + " " + g.token).encode("ascii")
     g.status = status
+    g.turns = [REPLY] * POSTS[status]
+    g.error_headers = {"Retry-After": "3600"} if status in (429, 500) else {}
     g.raw = json.dumps({"error": {"message": payload.decode("ascii"),
                                   "code": "server_error"}}).encode("ascii")
 
@@ -58,8 +63,8 @@ class GptErrors(unittest.TestCase):
                 configure_error(g, status)
                 result = g.run("ask", PROMPT, timeout=12)
 
-                self.assertEqual(len(g.requests), 1,
-                                 f"ask retried or skipped HTTP {status}")
+                self.assertEqual(len(g.requests), POSTS[status],
+                                 f"wrong ask attempts for HTTP {status}")
                 self.assertGreater(result.returncode, 0,
                                    f"ask did not fail closed on HTTP {status}")
                 self.assertFalse(result.stdout,
@@ -128,8 +133,8 @@ class GptErrors(unittest.TestCase):
 
             # Give any implicit retry time to happen before checking the wire.
             pump(.6)
-            self.assertEqual(len(g.requests), 1,
-                             f"chat retried or skipped HTTP {status}")
+            self.assertEqual(len(g.requests), POSTS[status],
+                             f"wrong chat attempts for HTTP {status}")
             self.assertTrue(g.token.encode("ascii") not in raw and
                             g.token not in visible(raw),
                             f"chat leaked proxy token on HTTP {status}")
@@ -139,10 +144,12 @@ class GptErrors(unittest.TestCase):
             self.assertIsNone(proc.poll(),
                               f"chat exited on HTTP {status} before /quit")
             os.write(master, b"/quit\r")
-            try:
-                code = proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.fail(f"chat did not quit after HTTP {status}")
+            # Keep draining: a small PTY buffer would block the exiting chat.
+            deadline = time.monotonic() + 5
+            while proc.poll() is None and time.monotonic() < deadline:
+                pump(.05)
+            code = proc.poll()
+            self.assertIsNotNone(code, f"chat did not quit after HTTP {status}")
             pump(.1)
             self.assertEqual(code, 0, f"chat /quit exit on HTTP {status}")
             self.assertTrue(g.token.encode("ascii") not in raw,

@@ -20,7 +20,7 @@ import threading
 
 PROVIDER = "lab"
 MODEL = "fixture-edit-model"
-API_KEY = "fixture-a11-edit-key"
+API_KEY = "fixture-edit-key"
 TARGET = "edit-note.txt"
 REQUEST = "Replace the draft status with reviewed."
 BEFORE = "title: synthetic note\nstatus: draft\nowner: fixture\n"
@@ -48,7 +48,7 @@ def sse_bytes(model):
     split = len(PROPOSAL) // 2
     events = [
         {
-            "id": "chatcmpl-a11-edit",
+            "id": "chatcmpl-edit",
             "object": "chat.completion.chunk",
             "created": 1700000000,
             "model": model,
@@ -59,7 +59,7 @@ def sse_bytes(model):
             }],
         },
         {
-            "id": "chatcmpl-a11-edit",
+            "id": "chatcmpl-edit",
             "object": "chat.completion.chunk",
             "created": 1700000000,
             "model": model,
@@ -70,7 +70,7 @@ def sse_bytes(model):
             }],
         },
         {
-            "id": "chatcmpl-a11-edit",
+            "id": "chatcmpl-edit",
             "object": "chat.completion.chunk",
             "created": 1700000000,
             "model": model,
@@ -89,7 +89,7 @@ def sse_bytes(model):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a11-edit-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="edit-") as temporary:
         root = Path(temporary).resolve()
         workspace = root / "workspace"
         home = root / "home"

@@ -19,7 +19,7 @@ class PlatformTests(unittest.TestCase):
                 self.assert_rejected(*args)
 
     def test_unsupported_options_do_not_echo_token(self):
-        secret = "a17-test-token-never-echo"
+        secret = "test-token-never-echo"
         for token_args in [("--token", secret), (f"--token={secret}",)]:
             self.assert_rejected("web", *token_args, "--search", secret=secret)
 

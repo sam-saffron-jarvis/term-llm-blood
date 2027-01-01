@@ -70,6 +70,8 @@ def main():
             draft,
         ], messages
 
+        # /quit is not executed while Go is still streaming the response.
+        s.expect_idle()
         assert s.quit() == 0, s.text[-900:]
 
 

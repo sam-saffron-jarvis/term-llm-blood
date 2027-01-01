@@ -17,7 +17,7 @@ BINARY = None
 
 class McpCatalogLockTests(unittest.TestCase):
     def setUp(self):
-        workspace = tempfile.TemporaryDirectory(prefix="term-llm-a45-lock-")
+        workspace = tempfile.TemporaryDirectory(prefix="term-llm-lock-")
         self.addCleanup(workspace.cleanup)
         self.root = Path(workspace.name).resolve()
         self.env = {"PATH": os.defpath}

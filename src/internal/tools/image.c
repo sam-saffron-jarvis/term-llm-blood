@@ -31,10 +31,13 @@ static const char *image_arg(json_t *value, size_t limit) {
     return len && len <= limit && !memchr(text, '\0', len) ? text : NULL;
 }
 
-LT_TOOL(image_generate) {
-    const char *prompt = image_arg(json_object_get(args, "prompt"), 65536);
+TOOL_HANDLER(image_generate) {
+    json_t *prompt_arg = json_object_get(args, "prompt");
+    const char *prompt = image_arg(prompt_arg, 65536);
     if (!prompt) {
-        *err = "image_generate requires a nonempty prompt of at most 64 KiB";
+        *err = json_is_string(prompt_arg) && !json_string_length(prompt_arg) ?
+               "Error [INVALID_PARAMS]: prompt is required" :
+               "image_generate requires a nonempty prompt of at most 64 KiB";
         return NULL;
     }
 
@@ -42,17 +45,18 @@ LT_TOOL(image_generate) {
     const char *ignored = NULL;
     const char *key;
     json_t *value;
-    char *argv[24];
+    char *argv[25];
     size_t argc = 0;
     argv[argc++] = "/proc/self/exe";
-    if (lt_config && *lt_config) {
+    if (tool_config && *tool_config) {
         argv[argc++] = "--config";
-        argv[argc++] = (char *)lt_config;
+        argv[argc++] = (char *)tool_config;
     }
     argv[argc++] = "image";
     argv[argc++] = "--no-display";
     argv[argc++] = "--no-clipboard";
     argv[argc++] = "--no-spinner";
+    argv[argc++] = "--internal-tool-result";
     argv[argc++] = "--timeout";
     argv[argc++] = "170s";
 
@@ -110,12 +114,15 @@ LT_TOOL(image_generate) {
         name = default_name;
     }
     char *result = NULL, *out = NULL, *errors = NULL;
+    char *destination = tool_path(name, true, true, err);
+    json_t *report = NULL;
+    if (!destination) goto done;
     if (input) {
         size_t len = 0;
         // Copy only vetted scoped bytes; the child must not reopen the
         // model-supplied path or handle stdin, URLs, or clipboard inputs.
-        char *bytes = lt_load(input, 20 * 1024 * 1024, &len, &ignored);
-        bool saved = bytes && len && lt_save(source, bytes, len, &ignored) == 0;
+        char *bytes = tool_load(input, 20 * 1024 * 1024, &len, &ignored);
+        bool saved = bytes && len && tool_save(source, bytes, len, &ignored) == 0;
         free(bytes);
         if (!saved) {
             *err = "cannot stage the scoped local input image";
@@ -131,7 +138,7 @@ LT_TOOL(image_generate) {
     argv[argc] = NULL;
 
     int status = -1;
-    if (lt_exec(argv, NULL, NULL, NULL, 180, 4096, &out, &errors, &status, &ignored) != 0 || status != 0) {
+    if (tool_exec(argv, NULL, NULL, NULL, 180, 4096, &out, &errors, &status, &ignored) != 0 || status != 0) {
         *err = "delegated image generation failed";
         goto done;
     }
@@ -139,7 +146,19 @@ LT_TOOL(image_generate) {
         *err = "delegated image generation produced no file";
         goto done;
     }
-    if (asprintf(&result, "Saved to: %s", name) < 0) {
+    report = out ? json_loads(out, JSON_REJECT_DUPLICATES, NULL) : NULL;
+    const char *mime = json_string_value(json_object_get(report, "mime"));
+    const char *provider = json_string_value(json_object_get(report, "provider"));
+    long width = tool_int(report, "width", 0), height = tool_int(report, "height", 0);
+    char dimensions[64] = "";
+    if (width > 0 && height > 0) snprintf(dimensions, sizeof(dimensions), "Dimensions: ~%ldx%ld\n", width, height);
+    if (asprintf(&result,
+            "Generated image saved to: %s\n"
+            "For follow-up edits, use this path as input_image: %s\n"
+            "Do not embed or repeat the image path in markdown unless the user explicitly asks for the file location.\n"
+            "Prompt: %s\nFormat: %s\nSize: %lld bytes\n%sProvider: %s\n",
+            destination, destination, prompt, mime ? mime : "image/png", (long long)st.st_size,
+            dimensions, provider ? provider : "ChatGPT") < 0) {
         result = NULL;
         *err = "cannot allocate image result";
         goto done;
@@ -152,6 +171,8 @@ LT_TOOL(image_generate) {
         result = NULL;
     }
 done:
+    json_decref(report);
+    free(destination);
     free(out);
     free(errors);
     if (input) unlink(source);

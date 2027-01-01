@@ -34,7 +34,9 @@ int gpt_text(Gpt *s, json_t *event) {
     }
 
     json_t *delta = json_pack("{s:O}", key, value);
-    if (!delta) {
+    if (!delta || (strcmp(type, "response.reasoning_summary_text.delta") == 0 &&
+                    json_object_set_new(delta, "reasoning_kind", json_string("summary")))) {
+        json_decref(delta);
         s->error = "Could not allocate ChatGPT text delta";
         return -1;
     }

@@ -6,7 +6,7 @@
 #include <jansson.h>
 #define MP_CAP (1024u*1024u)
 #define MP_MAX 8
-// Owned by host, initially zero with fds -1. config borrowed until close.
+// Owned by host, initially zero with fds -1. config retains a reference until close.
 typedef struct {char name[65]; json_t *config; pid_t pid; int rd,wr; char *pending; size_t used; char *session; unsigned seq; bool http; char version[32];} Mp;
 // All returned JSON/string pointers NEW refs or malloc; arguments borrowed. Errors static, safe messages via *err. int returns 0 success/-1 failure. Absolute monotonic deadlines in milliseconds.
 uint64_t mp_now(void);

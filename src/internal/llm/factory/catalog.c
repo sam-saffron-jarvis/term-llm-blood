@@ -59,7 +59,7 @@ static const char *field(json_t *obj, const char *key) {
 }
 
 static int is_builtin(const char *name) {
-    return strcmp(name, "openai_compatible") != 0 && pv_spec(name) != NULL;
+    return strcmp(name, "openai_compatible") != 0 && provider_spec(name) != NULL;
 }
 
 static int disabled(json_t *entry) {
@@ -72,7 +72,7 @@ static int is_configured(json_t *entry) {
 
 static int add_model(json_t *models, json_t *seen, json_t *v) {
     const char *id = str(v);
-    if (!id || !pv_valid_model(id) || json_object_get(seen, id)) return 0;
+    if (!id || !provider_valid_model(id) || json_object_get(seen, id)) return 0;
     if (json_object_set_new(seen, id, json_true())) return -1;
     return json_array_append(models, v);
 }
@@ -90,13 +90,13 @@ static json_t *model_list(json_t *entry) {
     if (json_array_size(list)) {
         json_array_foreach(list, i, v) {
             const char *id = str(v);
-            if (id && pv_valid_model(id) && (!json_array_size(allowed) || pv_allowed(entry, id)) &&
+            if (id && provider_valid_model(id) && (!json_array_size(allowed) || provider_allowed(entry, id)) &&
                     add_model(models, seen, v)) goto fail;
         }
     } else {
         v = json_object_get(entry, "model");
         const char *id = str(v);
-        if (id && pv_valid_model(id) && (!json_array_size(allowed) || pv_allowed(entry, id)) &&
+        if (id && provider_valid_model(id) && (!json_array_size(allowed) || provider_allowed(entry, id)) &&
                 add_model(models, seen, v)) goto fail;
     }
     json_array_foreach(allowed, i, v) {
@@ -112,7 +112,7 @@ fail:
 
 static json_t *provider_info(const char *name, json_t *entry) {
     const char *type = field(entry, "type");
-    const PvSpec *spec = type ? pv_spec(type) : NULL;
+    const ProviderSpec *spec = type ? provider_spec(type) : NULL;
     if (!spec) return NULL;
     int builtin = is_builtin(name);
     int configured = is_configured(entry);
@@ -203,7 +203,7 @@ static int compare_names(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-char *pv_catalog(json_t *index, const char *name, int builtin, int configured, int as_json) {
+char *provider_catalog(json_t *index, const char *name, int builtin, int configured, int as_json) {
     if (!json_is_object(index)) return NULL;
     json_t *output = NULL;
     const char **names = NULL;
@@ -211,7 +211,7 @@ char *pv_catalog(json_t *index, const char *name, int builtin, int configured, i
     int detail = name && *name;
     if (detail) {
         // Like Go, a named lookup takes precedence over the list filters.
-        if (!pv_valid_name(name) || !strcmp(name, "openai_compatible")) return NULL;
+        if (!provider_valid_name(name) || !strcmp(name, "openai_compatible")) return NULL;
         output = provider_info(name, json_object_get(index, name));
     } else {
         size_t count = json_object_size(index), n = 0;
@@ -221,7 +221,7 @@ char *pv_catalog(json_t *index, const char *name, int builtin, int configured, i
         const char *key;
         json_t *entry;
         json_object_foreach(index, key, entry) {
-            if (!pv_valid_name(key) || strcmp(key, "openai_compatible") == 0 ||
+            if (!provider_valid_name(key) || strcmp(key, "openai_compatible") == 0 ||
                 (builtin && !is_builtin(key)) || (configured && !is_configured(entry))) continue;
             names[n++] = key;
         }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blood A46 input boundaries: run with python3 -B tests/embed/test_embed_input.py ./term-llm."""
+"""Blood input boundaries: run with python3 -B tests/embed/test_embed_input.py ./term-llm."""
 
 import json
 import os
@@ -169,6 +169,6 @@ def check(binary, root, server):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(f"usage: {sys.argv[0]} /path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a46-input-") as work, loopback() as server:
+    with tempfile.TemporaryDirectory(prefix="input-") as work, loopback() as server:
         check(Path(sys.argv[1]).resolve(strict=True), Path(work), server)
     print("OK: embed preserves ordered inputs and rejects invalid input before network I/O")

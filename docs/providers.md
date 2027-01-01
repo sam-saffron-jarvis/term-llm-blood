@@ -16,9 +16,79 @@ This guide covers outbound text inference and model listing on Linux x86-64. The
 
 Replace `NAME` and `MODEL` with a configured provider key and model. Set `CONFIG` to the absolute path of your private YAML file. `models` takes a provider name, not a model selector. `-p NAME[:MODEL]` selects the provider at startup for `ask`, `chat`, `exec`, or `edit` where supported, overriding defaults within applicable provider and agent policy.
 
-At an idle chat prompt, `/model` shows the current choice; `/model NAME:MODEL` can switch between eligible native routes. An unsupported switch leaves the old selection in place. Select named Zen and OpenCode Go routes in a new chat, not via `/model`. A saved session records a successful cross-provider change on the next saved turn, not at selection. Resume does not restore the route. Switching does not change the Guardian reviewer or existing approvals; cross-provider switching is unavailable with child-capable local tools, into ChatGPT, or into SDK-only routes.
+An unsupported `/model NAME:MODEL` switch leaves the earlier selection in
+place. Select named Zen and OpenCode Go routes in a new chat. Switching does
+not change existing approvals or the Guardian; cross-provider switching is
+unavailable with child-capable local tools, into ChatGPT, or into SDK-only
+routes.
 
 `providers` reports registry metadata, not login or connectivity. `models --stale` reads local configuration only, not a cached remote catalog. Use ordinary `models -p NAME` for a live lookup where supported; `--refresh` is not a portable way to force one and is rejected on several named routes. Native listings report IDs, not reliable prices, limits, or a promise that a model has a native inference route. Scoped listings apply local and discovered restrictions. Some lists include configured choices that were not returned live. Listing a model grants neither inference nor tool access.
+
+### Model and information controls in chat
+
+- `/model [provider:model-or-alias]` and Ctrl+L use a searchable picker that leaves
+  the draft intact. The Blood picker uses configured providers/model aliases and the
+  authenticated ChatGPT model list; it does not probe other providers in the
+  background or maintain Go's cross-process model recency history. ChatGPT metadata is
+  read on demand from the opened proxy mount, not from a local login or alternate
+  endpoint. Existing launch-only route and model policy checks still apply. The saved
+  session’s provider/model advances after a successful reply rather than on selection
+  alone.
+- `/effort [value]` and Ctrl+R use configured and supported static effort levels.
+  During a reply they defer an admitted change to the following provider request and
+  keep the current reply and draft. Blood does not refresh every provider’s dynamic
+  effort catalog. `/pro` is limited to supported public OpenAI GPT-5.6 models, but its
+  setting is not persisted in the session database.
+- `/fast` and `/ultrafast` apply at the next provider request; ChatGPT requires an
+  advertised speed tier from its authenticated catalog. An uncached metadata lookup
+  waits until the active reply releases its transport. `/ultrafast` is hidden from
+  suggestions if not advertised; typing it explicitly still shows the
+  provider-specific explanation.
+- `/search` and Ctrl+S change search for later requests. Blood keeps explicit
+  `--no-search`, installed-profile ceilings, and existing continuity/delegation
+  restrictions. Pasted or queued commands cannot enable search. Search selection is
+  not restored from database rows and does not add tools to an existing protected
+  capability envelope.
+
+- `/stats` opens the **Chat Stats** dialog. It reports active context, retained
+  history, fresh/provider input and output as received, cache counts, and visible
+  turn/tool activity. Blood uses its existing context estimate when the provider does
+  not supply a total. This dialog does not carry Go's pricing, request-by-request
+  provider/guardian accounting, compaction pressure grid or tool-discovery
+  diagnostics.
+- `/usage` is distinct from local token accounting. Providers without a live-usage
+  facility receive the same kind of error as Go. Blood's TUI does not yet connect to
+  the separately authorized ChatGPT account endpoint or the OpenCode Go and Grok
+  account endpoints. No account request or credential fallback is attempted.
+- `/cache [auto|5m|1h]` controls cache breakpoints on the native Anthropic chat route;
+  it starts short and auto upgrades after a long pause. Blood keeps the choice for the
+  current open conversation only, not in Go's saved cache state. `/cache stats`
+  reports that this chat does not run cache keepalives; there is no keepalive
+  scheduler or saved cost report.
+- `/thinking` cycles collapsed → expanded → off → collapsed, supports `status` and
+  `raw`, and recognizes its `/reasoning` alias. The raw mode requires `reasoning.raw`,
+  a chat-specific override, or `TERM_LLM_SHOW_RAW_REASONING`. Click a rendered header
+  to expand or collapse just that block, including an active stream. The Ctrl+R
+  reasoning-effort binding is separate: it changes provider effort, not visibility.
+  Ctrl+E only changes tool details. Blood displays a single retained reasoning block
+  per finished visible reply; it does not reconstruct Go's ordered reasoning/tool
+  segments or rehydrate reasoning from saved transcripts. Status titles and bodies
+  pass through the terminal cleaner; wire-only reasoning replay is not copied to the
+  display or exported.
+- `/inspect` retains Blood's transcript, system-prompt and metadata inspector. It does
+  not yet render Go's tool-discovery catalogue and keepalive history. `/system` uses
+  Go's argument folding, shows short notices or a scrollable dialog, and changes
+  subsequent requests in the current conversation only. Blood preserves its appended
+  capability limits and still requires turning operational continuity off before
+  changing the prompt.
+- `/user` names future displayed user turns, not previous turns or provider messages.
+  The current implementation does not populate the Go author directory or stamp queued
+  messages until Blood admits them to the request stream.
+- `/persistent` requires an explicit typed command; abbreviated, pasted and queued
+  invocations do not confer consent. On other models/routes it reports the pinned
+  model restriction. Blood cannot yet start the 24-hour Astra work on the eligible
+  routes because the persistent request deadline and clock support are not
+  implemented. It never substitutes an ordinary request.
 
 ## Native text routes
 
@@ -33,6 +103,8 @@ At an idle chat prompt, `/model` shows the current choice; `/model NAME:MODEL` c
 | Grok, Copilot | Direct subscription routes use the SDK. | Canonical or explicitly typed named profiles. Grok uses Responses; plain IDs skip the inference catalog lookup, while supported effort variants use it. Copilot selects Chat Completions or Responses from the scoped catalog and applies advertised efforts. | Native scoped. |
 | Bedrock | Direct AWS access uses the SDK. | Eligible Bedrock OpenAI Responses and Anthropic Messages; Messages accepts SSE and AWS binary EventStream. The proxy handles AWS authentication. | Local metadata, not a live Bedrock inventory. |
 | Antigravity (`agy-bin`) | Native ACP with the official `agy` executable. | Native ACP with an existing Go Antigravity proxy. | Local metadata only, as for other CLI companions. |
+
+ChatGPT requests follow Go: system text is sent as `developer` input items, and every turn asks for reasoning summaries and encrypted reasoning with `store: false`. Unlike Go, this port does not replay the encrypted reasoning items, either on tool follow-up rounds or in later turns, so the model does not carry its earlier reasoning forward.
 
 ### Configure an endpoint
 
@@ -68,6 +140,25 @@ proxy:
 
 Nonempty `allowed_models` lists are exact and case-sensitive. Authorize both the requested selector and any different resolved wire ID wherever policy applies. A scalar `models` list is metadata, not an allowlist or a model mapping. An eligible Bedrock request can use a supported full ID or a simple `model_map` alias for it. Use a full OpenAI ID such as `global.openai.MODEL` on `<mount>/openai/v1/responses`; exact aliases take precedence over splitting effort suffixes. Anthropic Messages also accepts supported inference-profile ARNs and streams through `/model/<escaped-id>/invoke-with-response-stream` on the mount. Do not change proxy selection, strip required settings, or relax an allowlist to force a native transport.
 
+### Long answers and refused requests on ChatGPT
+
+As in Go, a ChatGPT answer has no total deadline or total stream size limit unless you set `--timeout`, which is then exact. The request fails if no response headers arrive within 2 minutes, or if nothing at all arrives for 5 minutes. Single events, decoded text and non-streaming JSON bodies are limited to 8 MiB.
+
+A POST that is refused before any output is sent again as Go does:
+
+- `401` and `403`: once more, immediately. A proxy that has just refreshed its upstream credential accepts the same delegated token.
+- `408`, `425`, `429` and `5xx`: for up to 30 minutes, waiting for `Retry-After` (or the ChatGPT reset time on a `429`), or else backing off from 1 to 30 seconds. `ask` and `chat` show each wait; Ctrl-C, Esc and `--timeout` still end it. A wait beyond the window fails at once and names it.
+
+Nothing is sent again after a `200` response has started. Error messages report the status and reset time but never the provider's error text. Requests carry `originator: term-llm`, a `proxy-` account ID derived as in Go, and a `session_id` used for prompt-cache routing.
+
+Differences from Go:
+
+- Connection failures, silent streams and error events inside a `200` stream are reported, not retried.
+- `session_id` is random per `term-llm` process, not the saved session's ID, so resumed conversations start with a new cache route.
+- `User-Agent` is `term-llm/blood` and `X-Term-LLM-Proxy-App` is `term-llm-blood`, so proxy logs can tell this client from Go's.
+- Discovery does not send `X-Term-LLM-Proxy-Capabilities`: this client only reads the ChatGPT route, not the extra entries those capabilities request.
+- The other native adapters still limit a whole response to 120 seconds without `--timeout`.
+
 ### How OpenCode Go resolves models
 
 - Canonical pinned selectors use the reviewed rules in `src/internal/llm/providers/responsesproviders/opencodego/rules.blood`. A compatible endpoint must speak the pinned protocol. New versions and unsupported effort variants in reserved model families are not automatically pinned.
@@ -95,7 +186,7 @@ Direct `openai_compatible` inference with a file-backed custom header also requi
 
 **Do not invoke the SDK as a dry run.** Its Go configuration loader can resolve credentials and perform proxy discovery before sending inference. An SDK listing can consult configured or cached entries as well as the network. A missing helper can therefore explain a failure before HTTP, but is not proof that installing it would succeed. The CLI does not follow a sibling symlink, provide a login flow or try a different account.
 
-Once native discovery, lookup, or inference starts, a failure, denial, or cancellation does not launch the SDK, retry, switch mount or protocol, or fall back to a direct account. An approved tool follow-up is a new request, not a retry. Some routes rediscover the binding for each tool round, while others retain it for one turn. Failed or incomplete tool proposals do not grant permission to execute anything.
+Once native discovery, lookup, or inference starts, a failure, denial, or cancellation does not launch the SDK, retry, switch mount or protocol, or fall back to a direct account. An approved tool follow-up is a new request, not a retry. The one exception is a ChatGPT POST refused by its HTTP status, [described above](#long-answers-and-refused-requests-on-chatgpt). Some routes rediscover the binding for each tool round, while others retain it for one turn. Failed or incomplete tool proposals do not grant permission to execute anything.
 
 Startup text routes also serve eligible `exec --print-only` suggestions, `edit --dry-run` previews and ordinary Web Responses (`POST /ui/v1/responses`). Applying an edit still requires approval. A Web request cannot rebind the server's startup selection or grant tools. Outbound Chat Completions is separate from the server's inbound `/ui/v1/chat/completions` and installed web-agent routes. Foreground transport support does not expand Guardian review, nested workers, swarm, or attached steering; see [Agents and approvals](agents.md).
 

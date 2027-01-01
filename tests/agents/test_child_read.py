@@ -109,7 +109,7 @@ def check():
         turns.requests = s.requests
         install_fixture(s.root)
         s.send(f"/model ollama:{MODEL}\r")
-        s.expect(f"Model: ollama:{MODEL}")
+        s.expect(f"Switched model to ollama:{MODEL}")
         s.send(QUESTION + "\r")
         s.expect("Allow spawn_agent?")
         s.expect("y/n")

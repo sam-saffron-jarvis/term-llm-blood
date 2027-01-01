@@ -135,7 +135,7 @@ def check(binary):
     with OC(binary) as f, Catalog().listen() as public:
         assert not f.binary.samefile(binary) and not f.binary.is_symlink()
         setup(f, public)
-        # Plain selected ID is the B8f control. Its exact cap is intentionally
+        # Plain selected ID is the control inherited from plain scoped routing. Its exact cap is intentionally
         # smaller than either of the independently advertised literal IDs.
         base = stream(f, public, BASE, [BASE], path=CHAT, model=BASE, maximum=850)
         assert 'reasoning_effort' not in base

@@ -5,7 +5,7 @@ import json
 import secrets
 import sys
 
-from continuity_fixture import (B5AFixture, DEVELOPER, MODEL, SYSTEM, calls, enable_continuity,
+from continuity_fixture import (ContinuityFixture, DEVELOPER, MODEL, SYSTEM, calls, enable_continuity,
                          enable_profile, last_user, replay, require_binary, send, wire_route)
 
 
@@ -132,7 +132,7 @@ def check(binary):
             return 'Restored gauge: ' + observed
         return reply
 
-    with B5AFixture(binary, peer, enabled=('read_file',)) as fx:
+    with ContinuityFixture(binary, peer, enabled=('read_file',)) as fx:
         evidence = fx.cwd / READ[2]['path']
         evidence.write_text(observation + '\n', encoding='utf-8')
         with fx.launch() as tty:

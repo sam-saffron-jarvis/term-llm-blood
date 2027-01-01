@@ -13,7 +13,7 @@ pub fn resume_history(turns: [session.Turn]) -> Vec<Msg> {
     history
 }
 
-pub fn restore_saved(mut s: State, id: str, move history: Vec<Msg>, move edit: Edit)
+pub fn restore_saved(mut s: State, id: str, move history: Vec<Msg>, move edit: Edit, start: str = "")
 needs { mcp.Native, codemode.Native } {
     if id == s.session_id || !session.store_id(id) { return }
 
@@ -23,14 +23,17 @@ needs { mcp.Native, codemode.Native } {
     s.worker_build = ""
     s.background_enabled = false
     s.background_replay = ""
-    codemode.reset()
+    codemode.reset_chat_code(mut s)
     let _ = tools.local_native("clear", "{}")
     s.session_id = id.clone()
+    s.developer_context = llm.engine.DeveloperContext { start: start.clone() }
     // Legacy switches do not carry operational continuity. An operational
     // fork installs its separately published, bound state after this reset.
     s.continuity_state = session.continuity.State { blocked: true }
     s.session_provider_changed = false
+    reset_session_model_controls(mut s)
     s.system = s.session_system.clone()
+    s.information.system = .None
     s.session_tools.clear()
     s.attached = ""
     s.busy = false
@@ -42,7 +45,23 @@ needs { mcp.Native, codemode.Native } {
     tui.chat.panel_open(mut s, "")
 }
 
+// The runtime doesn't persist these options yet. Never carry a potentially
+// more expensive request into a different transcript implicitly.
+pub fn reset_session_model_controls(mut s: State) {
+    s.reasoning_pro = false
+    s.speed_override = .None
+    s.pending_effort = ""
+}
+
+pub fn reset_side(mut s: State) {
+    s.side_history.clear()
+    s.side_route = ""
+    s.side_edit = Edit {}
+}
+
 pub fn replace_saved_view(mut s: State, move history: Vec<Msg>, move edit: Edit) {
+    reset_side(mut s)
+    tui.chat.information_reset(mut s)
     s.history = move history
     s.edit = move edit
     s.code_trace = ""
@@ -90,8 +109,7 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
         return .Err("branch source is not the active saved session")
     }
     if !session.continuity.branch_idle(s) { return .Err("Wait for active workers to finish before branching.") }
-    if through < (if s.continuity_state.enabled { 0 } else { 1 }) ||
-        through > detail.turns.len().to_i64() || through > detail.session.user_turns {
+    if through < 0 || through > detail.turns.len().to_i64() || through > detail.session.user_turns {
         return .Err("invalid saved turn to branch from")
     }
     let prefix = detail.turns.view_of()[0..through.to_u64()]
@@ -115,6 +133,12 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
         state = move branch.continuity
     } else {
         let branch = session.branch(path, source_id, through)?
+        if through > 0 {
+            let copied = session.session_resume(s.session_db, branch.id)?
+            if std.json.encode(copied.turns) != std.json.encode(prefix.to_vec()) {
+                return .Err("Saved branch differs from the selected transcript; still on the original session.")
+            }
+        }
         id = branch.id.clone()
     }
     // Reset only after the new destination is confirmed. No live worker,
@@ -122,8 +146,26 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
     agents.profile.off(mut s)
     s.installed_agent_profile = .None
     revoke_branch_launch_grant(mut s)
-    restore_saved(mut s, id, move history, move edit)
+    restore_saved(mut s, id, move history, move edit, detail.conversation_start)
     s.continuity_state = move state
+    s.guard = guardian.State {}
+    .Ok(true)
+}
+
+// A new thread is a zero-prefix branch, not an operational fork. In particular
+// it must not publish an empty companion or inherit the parent's grants.
+pub fn thread_saved(mut s: State, detail: session.Detail) -> Result<bool,str>
+needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
+    let id = detail.session.id
+    if id != s.session_id || !session.store_id(id) { return .Err("The source conversation changed; try again.") }
+    if !session.continuity.branch_idle(s) { return .Err("Wait for active workers to finish before starting the thread.") }
+    if s.continuity_state.enabled && !session.continuity.current(s) { return .Err(session.continuity.DISK_WARNING) }
+    let path = session.session_path(s.session_db)?
+    let child = session.branch(path, id, 0)?
+    agents.profile.off(mut s)
+    s.installed_agent_profile = .None
+    revoke_branch_launch_grant(mut s)
+    restore_saved(mut s, child.id, [], Edit {})
     s.guard = guardian.State {}
     .Ok(true)
 }

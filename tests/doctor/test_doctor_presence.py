@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: strict config key validation distinguishes absent from retained values."""
+"""Strict config key validation distinguishes absent from retained values."""
 
 import json
 from pathlib import Path
@@ -10,12 +10,12 @@ import tempfile
 
 
 BASE = "default_provider: ollama\n"
-VALUE = "a52-presence-synthetic-value"
+VALUE = "presence-synthetic-value"
 NUMBER = "712439085"
 
 
 def check_presence(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-presence-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="presence-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",

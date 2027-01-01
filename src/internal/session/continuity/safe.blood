@@ -139,7 +139,7 @@ priv fn safe_args(args: str, reader: bool) -> (str,bool) fails { std.json.Bad } 
     ("{\"path\":$label,\"content\":$omitted_content}",true)
 }
 
-priv fn safe_write_result(result: str) -> bool {
+priv fn legacy_write_result(result: str) -> bool {
     if !result.starts_with("Wrote ") || !result.ends_with(" bytes.") || result.len() < 14 || result.len() > 20 { return false }
     let amount = result[6..result.len() - 7]
     let count: u64 = 0
@@ -149,6 +149,32 @@ priv fn safe_write_result(result: str) -> bool {
         count = count * 10 + (b - '0').to_u64()
     }
     amount.len() > 0 && count <= 1048576 && (amount.len() == 1 || amount.byte(0) != '0')
+}
+
+priv fn write_receipt_split(result: str) -> Option<(u64,u64)> {
+    if result.starts_with("Created new file: ") && result.ends_with(" lines).") {
+        let .Some(end) = receipt_delimiter(result," (",18) else { return .None }
+        let finish = result.len() - 8
+        if finish > end + 2 && safe_decimal(result[end + 2..finish],1048576) { return .Some((18,end)) }
+    } else if result.starts_with("Updated ") && result.ends_with(" lines.") {
+        let .Some(end) = receipt_delimiter(result,": ",8) else { return .None }
+        let split = result.find_from(" lines -> ",end + 2) ?? 0
+        let finish = result.len() - 7
+        if split > end + 2 && split + 10 < finish && safe_decimal(result[end + 2..split],999999999) &&
+            safe_decimal(result[split + 10..finish],1048576) { return .Some((8,end)) }
+    }
+    .None
+}
+
+priv fn safe_write_result(result: str) -> bool {
+    legacy_write_result(result) || write_receipt_split(result).is_some()
+}
+
+priv fn safe_write_receipt(result: str, workspace: str) -> str {
+    if legacy_write_result(result) { return result.clone() }
+    let .Some((start,end)) = write_receipt_split(result) else { return SAFE_RESULT_OMITTED }
+    let .Some(path) = safe_result_path(result[start..end].clone(),workspace) else { return SAFE_RESULT_OMITTED }
+    "${result[..start]}$path${result[end..]}"
 }
 
 // Called only after a trusted native dispatch completed. This signature is
@@ -161,7 +187,7 @@ pub fn safe_pair(id: str, name: str, args: str, result: str, read_body: bool = f
     }
     if name == "edit_file" {
         let arguments = safe_edit_args(args) catch { _ => safe_edit_fallback() }
-        let safe_result = if safe_edit_result(result) { result.clone() } else { SAFE_RESULT_OMITTED }
+        let safe_result = safe_edit_receipt(result,workspace)
         return .Some(Pair { id: id.clone(), name: name.clone(), arguments: move arguments, result: move safe_result })
     }
     if name == "glob" || name == "grep" {
@@ -180,7 +206,7 @@ pub fn safe_pair(id: str, name: str, args: str, result: str, read_body: bool = f
         if path_ok && read_body && !result.is_empty() && result != SAFE_OMITTED && safe_text(result,SAFE_READ) == result {
             result.clone()
         } else { SAFE_RESULT_OMITTED }
-    } else if safe_write_result(result) { result.clone() } else { SAFE_RESULT_OMITTED }
+    } else { safe_write_receipt(result,workspace) }
     .Some(Pair { id: id.clone(), name: name.clone(), arguments: move arguments, result: move safe_result })
 }
 

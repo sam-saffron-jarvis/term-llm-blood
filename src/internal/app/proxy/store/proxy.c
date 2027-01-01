@@ -37,7 +37,7 @@ static int route_authority(json_t *r, char out[65]) {
         return -1;
     char *text = json_dumps(doc, JSON_COMPACT | JSON_PRESERVE_ORDER);
     json_decref(doc);
-    int ok = text && px_digest(text, out);
+    int ok = text && proxy_digest(text, out);
     free(text);
     return ok ? 0 : -1;
 }

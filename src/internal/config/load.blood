@@ -52,7 +52,7 @@ pub fn load_file(path: str, required: bool) -> Result<cmd.CliConfig, str> needs 
 
 // Validate the legacy configuration first, then project only profile settings
 // from the same snapshot. The stricter projection does not run for old callers.
-priv fn load_profile_file(path: str, required: bool, swarm: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, agents.profile.Native, std.sys.Fs } {
+priv fn load_profile_file(path: str, required: bool, swarm: bool = false, profiles: bool = true, with_share: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, agents.profile.Native, std.sys.Fs } {
     let text = match read_file(path, required) {
         .Ok(.Some(value)) => value,
         .Ok(.None) => return .Ok(cmd.CliConfig {}),
@@ -62,12 +62,19 @@ priv fn load_profile_file(path: str, required: bool, swarm: bool = false) -> Res
         .Ok(value) => value,
         .Err(message) => return .Err(message),
     }
-    let mode = if swarm { "swarm-config" } else { "config" }
-    let settings = match agents.profile.bundle_yaml(mode, text) {
-        .Ok(value) => value,
-        .Err(_) => return .Err("invalid agents or skills configuration: use a bounded YAML mapping without aliases, tags or duplicate keys"),
+    if profiles || swarm {
+        let mode = if swarm { "swarm-config" } else { "config" }
+        let settings = match agents.profile.bundle_yaml(mode, text) {
+            .Ok(value) => value,
+            .Err(_) => return .Err("invalid agents or skills configuration: use a bounded YAML mapping without aliases, tags or duplicate keys"),
+        }
+        cfg.profiles = agents.profile.Config { settings_json: settings }
     }
-    cfg.profiles = agents.profile.Config { settings_json: settings }
+    if with_share {
+        // An invalid share section does not block unrelated chat use. A share
+        // request diagnoses it locally and can never run its helper.
+        cfg.share_json = agents.profile.bundle_yaml("share-config", text).ok() ?? ""
+    }
     .Ok(move cfg)
 }
 
@@ -127,13 +134,13 @@ pub fn provider_model(mut cfg: cmd.CliConfig, model: str) {
     if name == "chatgpt" { cfg.gpt_model = model.clone() }
     if name == "ollama" { cfg.model = model.clone() }
     if name != "ollama" && name != "chatgpt" {
-        cfg.pv_override_name = name.clone()
-        cfg.pv_override_model = model.clone()
+        cfg.provider_override_name = name.clone()
+        cfg.provider_override_model = model.clone()
     }
 }
 
 pub fn config_loaded(input: cmd.CliConfig, catalog_only: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, std.sys.Env } {
-    let cfg = if input.pv_json == "{}" { provider_attach(input, "")? } else { input.clone() }
+    let cfg = if input.provider_json == "{}" { provider_attach(input, "")? } else { input.clone() }
     if catalog_only { return .Ok(cfg) }
     let model = std.sys.Env.var_non_empty("BLOOD_MODEL") ?? ""
     let base = std.sys.Env.var_non_empty("BLOOD_BASE_URL") ?? ""
@@ -163,13 +170,13 @@ pub fn load_config_show(explicit_path: str) -> Result<(cmd.CliConfig, str), str>
 /// The caller passes any TERM_LLM_CONFIG override as explicit_path. Specify
 /// with_profiles only for commands that consume agent or skill settings.
 /// Swarm also projects its provider's policy from the same file snapshot.
-pub fn load_config(explicit_path: str, with_profiles: bool = false, catalog_only: bool = false, swarm: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+pub fn load_config(explicit_path: str, with_profiles: bool = false, catalog_only: bool = false, swarm: bool = false, with_share: bool = false) -> Result<cmd.CliConfig, str> needs { Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
     let required = !explicit_path.is_empty()
     let path = config_path(explicit_path)
     let cfg = if path.is_empty() {
         cmd.CliConfig {}
     } else {
-        let loaded = if with_profiles || swarm { load_profile_file(path, required, swarm) } else { load_file(path, required) }
+        let loaded = if with_profiles || swarm || with_share { load_profile_file(path, required, swarm, with_profiles, with_share) } else { load_file(path, required) }
         match loaded {
             .Ok(value) => value,
             .Err(message) => return .Err(message),
@@ -183,16 +190,16 @@ pub fn load_config(explicit_path: str, with_profiles: bool = false, catalog_only
 pub fn resolve_model(cfg: cmd.CliConfig, provider: str, model: str) -> Result<str, str> {
     if providers.chatgpt.gpt_selected(cfg,provider) {
         let chosen = providers.chatgpt.select(cfg,provider,model)?
-        if cfg.pv_json == "{}" { return .Ok(chosen) }
+        if cfg.provider_json == "{}" { return .Ok(chosen) }
         return llm.factory.provider_model(cfg,"chatgpt","",chosen)
     }
     let selected = if provider.is_empty() { cfg.provider.clone() } else { provider.clone() }
     let colon = selected.find(":") ?? selected.len()
     if selected[0..colon] != "ollama" {
         let (name, inline) = app.ask.split_ask_provider_model(selected)
-        if cfg.pv_json.is_empty() { return .Err("invalid provider config; check YAML for aliases and duplicate settings") }
+        if cfg.provider_json.is_empty() { return .Err("invalid provider config; check YAML for aliases and duplicate settings") }
         if !llm.factory.known(cfg,name) {
-            if cfg.pv_json == "{}" { return .Err("unsupported provider: only ollama is supported") }
+            if cfg.provider_json == "{}" { return .Err("unsupported provider: only ollama is supported") }
             return .Err("unsupported provider: see term-llm providers")
         }
         if colon < selected.len() && inline.is_empty() { return .Err("empty model selector") }
@@ -208,7 +215,7 @@ pub fn resolve_model(cfg: cmd.CliConfig, provider: str, model: str) -> Result<st
     if std.text.trim(value).is_empty() {
         return .Err("Ollama model is required")
     }
-    if cfg.pv_json != "{}" { return llm.factory.provider_model(cfg,"ollama","",value) }
+    if cfg.provider_json != "{}" { return llm.factory.provider_model(cfg,"ollama","",value) }
     .Ok(value)
 }
 

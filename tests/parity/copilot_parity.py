@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Scoped Copilot differential: copilot_parity.py ABS_BINARY go|b8h|b8i.
+"""Scoped Copilot differential: copilot_parity.py ABS_BINARY go|previous|current.
 
 Same v2 loopback discovery, model catalog, ask flags, checked requests and
-streamed answer in all modes. The Go and B8i comparators also run an actual
+streamed answer in all modes. The Go and current-build comparators also run an actual
 read_file continuation on both protocols. Never contacts a live provider.
-Version-specific SDK-only assertions belong in the mandatory b8i mode here,
+Version-specific SDK-only assertions belong in the mandatory current mode here,
 not in an evergreen test_*.py.
 """
 
@@ -56,8 +56,8 @@ class Journey:
         ident = uuid4().hex
         self.model, self.wire, self.tool, self.mode = model, wire, tool, mode
         self.mount = '/fixture/' + ident + '/nested/scoped/'
-        self.token = 'synthetic-b8i-proxy-' + ident
-        self.call_id = 'call_b8i_' + ident
+        self.token = 'synthetic-proxy-' + ident
+        self.call_id = 'call_' + ident
         self.trace, self.bodies, self.errors = [], [], []
         self.hidden, self.read_value = 'unread-' + uuid4().hex, 'private-slice-' + uuid4().hex
         self.parts = ('Scoped Copilot ', 'loopback verified.')
@@ -278,7 +278,7 @@ def check_sdk(result, fixture):
 
 def drive(binary, mode, model, wire, *, tool=False, gap=None):
     fixture = Journey(model, wire, tool, mode)
-    with tempfile.TemporaryDirectory(prefix='b8i-parity-', dir='/tmp') as directory, \
+    with tempfile.TemporaryDirectory(prefix='parity-') as directory, \
             egress_sink() as (sink, blocked), fixture.serve() as url:
         kwargs = gap(url) if gap else {}
         argv, env, workspace = fixture.configure(Path(directory), binary, url, sink, **kwargs)
@@ -294,7 +294,7 @@ def drive(binary, mode, model, wire, *, tool=False, gap=None):
                                         text=True, timeout=12)
             hits = drain()
         assert not blocked, ('unexpected public catalog or external fallback', blocked)
-        if mode == 'b8h' or gap:
+        if mode == 'previous' or gap:
             check_sdk(result, fixture)
             assert not hits
         else:
@@ -314,7 +314,7 @@ def drive(binary, mode, model, wire, *, tool=False, gap=None):
         assert note.read_text(encoding='utf-8') == original
         assert list(Path(argv[0]).parent.iterdir()) == [Path(argv[0])], 'SDK sibling must remain absent'
         if not gap:
-            evidence = 'SDK required; no HTTP' if mode == 'b8h' else (
+            evidence = 'SDK required; no HTTP' if mode == 'previous' else (
                 'GET discovery, GET scoped models, checked POST' + (' x2 + actual read receipt' if tool else '')
                 + ', final SSE text' + (' (explicit PTY consent)' if mode == 'go' and tool else ''))
             print(f'OK {mode}: {model} /{wire} {"read" if tool else "ask"}: {evidence}')
@@ -322,8 +322,8 @@ def drive(binary, mode, model, wire, *, tool=False, gap=None):
 
 def candidate_rebind(binary):
     model, wire = CASES[0]
-    fixture = Journey(model, wire, False, 'b8i')
-    with tempfile.TemporaryDirectory(prefix='b8i-switch-', dir='/tmp') as directory, \
+    fixture = Journey(model, wire, False, 'current')
+    with tempfile.TemporaryDirectory(prefix='switch-') as directory, \
             egress_sink() as (sink, blocked), fixture.serve() as url:
         other = f"""  other:
     type: openai_compatible
@@ -344,7 +344,7 @@ def candidate_rebind(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8h', 'b8i'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -353,23 +353,23 @@ def main():
     for model, wire in CASES:
         for tool in (False, True):
             drive(args.binary, args.mode, model, wire, tool=tool)
-    if args.mode == 'b8i':
+    if args.mode == 'current':
         model, wire = CASES[0]
         gaps = (
             ('proxy exemption', lambda url: {'proxy_selection': 'direct: [copilot]'}),
             ('exact provider URL', lambda url: {'provider_extra': f'    url: {url}/exact-url-trap\n'}),
             ('configured reasoning mode', lambda url: {'provider_extra': '    reasoning: disabled\n'}),
             ('mapped models', lambda url: {'provider_extra': f'    models: [{{id: {model}, alias: mapped}}]\n'}),
-            ('header references', lambda url: {'provider_extra': '    headers:\n      X-Fixture: "${B8I_TEST_HEADER}"\n'}),
+            ('header references', lambda url: {'provider_extra': '    headers:\n      X-Fixture: "${COPILOT_TEST_HEADER}"\n'}),
             ('tagged caller', lambda url: {'proxy_selection': 'providers: [copilot]\n  tag: parity'}),
         )
         for label, gap in gaps:
             try:
                 drive(args.binary, args.mode, model, wire, gap=gap)
             except AssertionError as exc:
-                raise AssertionError(f'B8i SDK gap {label}: {exc}') from exc
+                raise AssertionError(f'current SDK gap {label}: {exc}') from exc
         candidate_rebind(args.binary)
-        print('OK b8i scope: ' + ', '.join(label for label, _ in gaps)
+        print('OK current scope: ' + ', '.join(label for label, _ in gaps)
               + ' require SDK; cross-provider Copilot rebind rejected before HTTP')
 
 

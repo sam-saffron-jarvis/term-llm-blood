@@ -228,7 +228,7 @@ def chat_journey(fx):
     target = fx.workspace / 'pty-note.txt'
     old, new = 'status: draft', 'status: verified'
     target.write_text(old + '\n', encoding='utf-8')
-    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session',
+    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 34, 150)) as tty:
@@ -249,14 +249,14 @@ def chat_journey(fx):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == old + '\n'
             first = fx.take(pending=1)
             history.append(('user', prompt))
-            assert tool_names(first) == {'edit_file'} and conversation(first) == history
+            assert tool_names(first) == {'edit_file', 'manage_workspace'} and conversation(first) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             follow = fx.take(fresh=False)
-            assert tool_names(follow) == {'edit_file'} and conversation(follow) == history
+            assert tool_names(follow) == {'edit_file', 'manage_workspace'} and conversation(follow) == history
             output = receipt(follow['messages'], ident, 'edit_file', args)
-            expected, line = ('Edited file:', new) if decision == b'y' else ('denied by user', old)
+            expected, line = (f'Edited {target.resolve()}:', new) if decision == b'y' else ('access denied', old)
             assert expected.lower() in output.lower()
             assert target.read_text(encoding='utf-8') == line + '\n'
             history.append(('assistant', reply))

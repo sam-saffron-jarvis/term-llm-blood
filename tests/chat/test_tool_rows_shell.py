@@ -39,7 +39,7 @@ def main(binary):
     first = 'Failure check complete.'
     second = 'Directory check complete.'
     with (
-        TemporaryDirectory(prefix='a10-shell-') as tmp,
+        TemporaryDirectory(prefix='shell-') as tmp,
         OfflineChat(binary, Path(tmp), cols=100, rows=30) as fixture,
     ):
         fixture.tool('shell', {'command': 'false'})

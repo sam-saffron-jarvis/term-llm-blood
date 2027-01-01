@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline Bedrock Messages differential: bedrock_messages_parity.py ABS_BINARY go|b8p|b8q.
+"""Offline Bedrock Messages differential: bedrock_messages_parity.py ABS_BINARY go|previous|current.
 
 Each mode runs isolated physical CLI copies against identical synthetic v2
 routes. Assertions compare an exact URL and the common request semantics, not
@@ -55,7 +55,7 @@ CASES = (
     Case('local alias overrides region', 'claude-sonnet-4-6', HAIKU, region='eu-west-1', mapped=True),
 )
 # Candidate-only gaps belong in this versioned gate, not a permanent test.
-B8Q_GAPS = (
+CURRENT_GAPS = (
     Case('Messages thinking suffix', SONNET + '-thinking', SONNET, sdk_only=True),
     Case('unverified friendly alias', 'claude-haiku-4-5', HAIKU, sdk_only=True),
     Case('non-Anthropic Bedrock ID', 'amazon.fixture-v1:0', 'amazon.fixture-v1:0', sdk_only=True),
@@ -216,7 +216,7 @@ def drive(binary, mode, case):
         assert not blocked, 'unexpected public catalog or alternate route'
         assert all(value not in shown for value in (fx.token, fx.witness, fx.unrequested))
         assert fx.note.read_text(encoding='utf-8') == fx.original
-        if mode == 'b8p' or case.sdk_only:
+        if mode == 'previous' or case.sdk_only:
             assert run.returncode == 1 and not run.stdout, ('wrong baseline exit', run.returncode)
             assert json.loads(run.stderr) == SDK_ERROR, 'wrong baseline failure'
             assert not fx.trace and not fx.bodies and not hits, 'baseline attempted work before fallback'
@@ -239,16 +239,16 @@ def drive(binary, mode, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b8p', 'b8q'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
     if not args.binary.is_absolute() or not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         parser.error('ABS_BINARY must be an absolute path to an executable')
-    for case in CASES + (B8Q_GAPS if args.mode == 'b8q' else ()):
+    for case in CASES + (CURRENT_GAPS if args.mode == 'current' else ()):
         drive(args.binary, args.mode, case)
     responses_control(args.binary, args.mode, RESPONSES_CASES[0])
-    if args.mode == 'b8q':
+    if args.mode == 'current':
         profile = ('bedrock', SONNET, 'model/' + SONNET + '/invoke-with-response-stream', '')
         for gap in ('fast', 'mapped models', 'exact URL', 'direct exception', 'no selections',
                     'file reference', 'ambiguous YAML tag'):

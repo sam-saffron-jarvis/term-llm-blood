@@ -99,7 +99,10 @@ def main():
             start_delayed_reply(s, sig.name)
             os.kill(s.pid, sig)
             status = s.finish(timeout=GAP)
-            assert status in (0, 1, -sig, 128 + sig), (sig.name, status, s.text)
+            # The pinned Go chat runner returns its cancellation code for
+            # both SIGINT and SIGTERM, not 128 plus the delivered signal.
+            # Blood also restores the TTY and uses that code for HUP/QUIT.
+            assert status == 130, (sig.name, status, s.text)
             assert LATE not in s.text, (sig.name, s.text)
             assert len(s.requests) == 1, (sig.name, s.requests)
             assert_restored(s, before, sig.name)

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Offline Code Mode host parity: host_bridge_parity.py ABS_BINARY go|b4a|b4b.
+"""Offline Code Mode host parity: host_bridge_parity.py ABS_BINARY go|previous|current.
 
 The same installed profile, prompt and exact JavaScript cell run on each
 executable. A real workspace read feeds an actual custom JSON script. The
 loopback peer checks the randomized value and the independent script receipt
-before replying. B4a advertises the underlying tools but rejects the cell.
+before replying. The previous build advertises the underlying tools but rejects the cell.
 This compares one host-tool chain, not all Code Mode APIs or approval policy.
 """
 
@@ -18,7 +18,7 @@ from readers_parity import configure, text, tool
 from background_fixture import approve_route, wire_route
 from background_parity import one_tool_pair
 from installed_tools_parity import decode_stdout
-from host_bridge_fixture import (B4BFixture, CODE_TOOLS, DECLARED_VALUE, INHERITED_ENV, MODEL,
+from host_bridge_fixture import (HostBridgeFixture, CODE_TOOLS, DECLARED_VALUE, INHERITED_ENV, MODEL,
                          PROFILE, SCRIPT, SYSTEM, TOOL, enable_code, send)
 from swarm_fixture import RESPONSES_PATH
 from chat_session_fixture import Terminal
@@ -26,8 +26,8 @@ from profile_tools_fixture import STARTUP_PROMPT
 
 PROMPT = 'Run a JavaScript cell to read beacon.txt and pass its value to the installed echo tool.'
 PATH = 'beacon.txt'
-CALL_ID = 'call_b4b_parity'
-OUTPUT_MARKER = 'b4b-parity:'
+CALL_ID = 'call_parity'
+OUTPUT_MARKER = 'parity:'
 ANSWER = 'Verified installed echo from the cell: '
 REJECTION = 'Tool is not enabled'
 CODE = f'''const names = Object.keys(tools);
@@ -73,7 +73,7 @@ class Scenario:
         self.completed = False
 
     def reply(self, body, index):
-        assert index in ((0,) if self.mode == 'b4a' else (0, 1)), index
+        assert index in ((0,) if self.mode == 'previous' else (0, 1)), index
         if self.mode == 'go':
             assert (body['model'], body['stream']) == (MODEL, True), body.get('model')
             assert body.get('reasoning', {}).get('effort') is None, body.get('reasoning')
@@ -83,7 +83,7 @@ class Scenario:
         assert users == [PROMPT], users
         offered = {entry['name'] for entry in body.get('tools', []) if entry['type'] == 'function'}
         assert {'read_file', TOOL} <= offered, offered
-        assert offered.intersection(CODE_TOOLS) == (set() if self.mode == 'b4a' else set(CODE_TOOLS)), offered
+        assert offered.intersection(CODE_TOOLS) == (set() if self.mode == 'previous' else set(CODE_TOOLS)), offered
         if index == 0:
             wire = json.dumps(body)
             assert SYSTEM in wire and self.nonce not in wire, 'unexpected initial prompt or evidence leak'
@@ -102,7 +102,7 @@ class Scenario:
 def drive(binary, mode):
     case = Scenario(mode)
     extra = 'sessions: {enabled: false}\nlifecycle: {enabled: false}\nauto_compact: false\n'
-    with B4BFixture(binary, case.reply, config_extra=extra) as fixture:
+    with HostBridgeFixture(binary, case.reply, config_extra=extra) as fixture:
         case.fixture = fixture
         configure(fixture)
         (fixture.cwd / PATH).write_text(case.nonce, encoding='utf-8')
@@ -115,7 +115,7 @@ def drive(binary, mode):
                 assert 'Allow this session' in shown and str(fixture.cwd) in shown, shown
                 tty.send(b'2')  # No persistent Go grant.
                 tty.read(.2)
-            elif mode == 'b4a':
+            elif mode == 'previous':
                 tty.expect_idle()
                 assert STARTUP_PROMPT not in tty.screen()
                 send(tty, '/profile on')
@@ -132,28 +132,28 @@ def drive(binary, mode):
             assert fixture.posts == 0 and not fixture.invocations()
 
             send(tty, PROMPT)
-            if mode == 'b4b':
+            if mode == 'current':
                 approve_route(tty, fixture, TOOL, case.args, 1,
                               contains=(f'Script: {SCRIPT}', 'SHA-256: ', 'Timeout: 3s'), decision=b'')
                 assert not fixture.invocations(), 'script ran before exact terminal approval'
                 tty.send(b'y')
-            tty.expect(REJECTION if mode == 'b4a' else ANSWER + case.nonce, timeout=18)
+            tty.expect(REJECTION if mode == 'previous' else ANSWER + case.nonce, timeout=18)
             send(tty, '/quit')
             tty.finish()
-            assert fixture.posts == len(fixture.requests) == (1 if mode == 'b4a' else 2), fixture.posts
-            assert fixture.invocations() == ([] if mode == 'b4a' else [case.args])
+            assert fixture.posts == len(fixture.requests) == (1 if mode == 'previous' else 2), fixture.posts
+            assert fixture.invocations() == ([] if mode == 'previous' else [case.args])
             assert all(event['path'] == RESPONSES_PATH and event['body'] is not None
                        for event in fixture.traffic if event['method'] == 'POST')
             assert not fixture._errors, fixture._errors
-            assert case.completed == (mode != 'b4a')
+            assert case.completed == (mode != 'previous')
         except AssertionError as exc:
             raise AssertionError((mode, str(exc), fixture.posts, fixture._errors,
                                   tty.screen()[-1600:])) from exc
         finally:
             tty.close()
 
-    if mode == 'b4a':
-        print('OK b4a: offered read and echo but rejected the exact cell; no replay or script receipt (1 POST)')
+    if mode == 'previous':
+        print('OK previous: offered read and echo but rejected the exact cell; no replay or script receipt (1 POST)')
     else:
         consent = ('workspace consent' if mode == 'go' else
                    'profile Code Mode consent and separate exact script approval')
@@ -164,7 +164,7 @@ def drive(binary, mode):
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('binary', type=Path)
-    cli.add_argument('mode', choices=('go', 'b4a', 'b4b'))
+    cli.add_argument('mode', choices=('go', 'previous', 'current'))
     args = cli.parse_args()
     if not __debug__:
         cli.error('enable Python assertions')

@@ -200,7 +200,7 @@ static int message_stop(Gpt *s) {
     return rc;
 }
 
-int pv_anthropic_event(Gpt *s, json_t *event) {
+int provider_anthropic_event(Gpt *s, json_t *event) {
     if (!json_is_object(event) || !json_is_object(s->calls) || s->failed) return -1;
     json_t *kind = json_object_get(event, "type");
     const char *type = event_string(kind);

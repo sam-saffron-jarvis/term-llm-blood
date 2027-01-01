@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: pin Go's config-key edit distance and tie rules through the CLI."""
+"""Pin Go's config-key edit distance and tie rules through the CLI."""
 
 import json
 from pathlib import Path
@@ -35,7 +35,7 @@ CASES = (
 
 
 def check(exe):
-    with tempfile.TemporaryDirectory(prefix="a52-distance-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="distance-") as tmp:
         root = Path(tmp)
         env = {
             "PATH": "/usr/bin:/bin",
@@ -59,7 +59,7 @@ def check(exe):
             encoding="utf-8", timeout=5,
         )
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        # Go's unrelated provider diagnostics and repair text are outside A52.
+        # Go's unrelated provider diagnostics and repair text are outside this check.
         findings = [f for f in json.loads(result.stdout)["findings"]
                     if f["title"].startswith("unknown config key ")]
         assert len(findings) == len(CASES), findings

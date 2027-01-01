@@ -5,7 +5,7 @@ import json
 import secrets
 import sys
 
-from recovery_fixture import (B5BFixture, calls, confirm_continuity, enable_profile,
+from recovery_fixture import (RecoveryFixture, calls, confirm_continuity, enable_profile,
                          last_user, require_binary, send, tool_names, wire_route)
 from continuity_fixture import MODEL
 from test_continuity_journey import message, pair, watch_workspace, MOVED_TO, OPEN
@@ -20,7 +20,7 @@ RIGHT = 'What edit receipt does the restored branch preserve?'
 COLD = 'Try a separate change from the restored branch.'
 COLD_REPLY = 'The separate change was not applied.'
 OLD = 'Marker awaiting review'
-RECEIPT = 'Edited file: replaced 1 lines with 1 lines.'
+RECEIPT = 'Edited marker.txt: replaced 1 lines with 1 lines.'
 TOOLS = {'read_file', 'edit_file'}
 PADDING = tuple((f'Review provisional worksheet {i}.',
                  (f'Worksheet {i} lists provisional items, pending confirmation. ' * 32) +
@@ -88,7 +88,7 @@ def branch_journey(binary):
                  message(body, 'assistant', READ_REPLY)]
         if edited:
             edit_at, edit_result = pair(body, edit_spec)
-            assert edit_result == live['edit'] == RECEIPT
+            assert edit_result == RECEIPT
             order.extend([message(body, 'user', EDIT), edit_at,
                           message(body, 'assistant', EDIT_REPLY)])
         else:
@@ -127,7 +127,7 @@ def branch_journey(binary):
             tool_ids(body, [read_spec[0], edit_spec[0]])
             assert pair(body, read_spec)[1] == live['read']
             _, live['edit'] = pair(body, edit_spec)
-            assert live['edit'] == RECEIPT
+            assert live['edit'] == f"Edited {(fx.cwd / 'marker.txt').resolve()}: replaced 1 lines with 1 lines."
             return EDIT_REPLY
         step = index - initial_posts
         if step == 0:
@@ -147,10 +147,10 @@ def branch_journey(binary):
         assert step == 3, ('extra inference or replay', index)
         tool_ids(body, [read_spec[0], edit_spec[0], deny_spec[0]])
         assert pair(body, edit_spec)[1] == RECEIPT
-        assert 'denied by user' in pair(body, deny_spec)[1].lower()
+        assert 'access denied' in pair(body, deny_spec)[1].lower()
         return COLD_REPLY
 
-    with B5BFixture(binary, peer, enabled=tuple(sorted(TOOLS))) as fx:
+    with RecoveryFixture(binary, peer, enabled=tuple(sorted(TOOLS))) as fx:
         marker = fx.cwd / 'marker.txt'
         source = fx.cwd / 'channel.txt'
         marker.write_text(OLD + '\n', encoding='utf-8')

@@ -2,11 +2,12 @@
 """Run with python3 -B tests/agents/test_builtin_overrides.py /absolute/path/to/term-llm."""
 
 from chat_driver import Chat
+from developer_context_fixture import authored_user
 
 
 PROMPT = "Check this synthetic fixture."
-REPLY = "A09 fixture acknowledged."
-MODEL = "a09-overrides-fixture"
+REPLY = "Fixture acknowledged."
+MODEL = "overrides-fixture"
 DEVELOPER = "You are a developer agent"
 CONFIG_SYSTEM = "Synthetic instructions from chat configuration."
 CLI_SYSTEM = "Synthetic instructions from the command line."
@@ -17,7 +18,8 @@ SUBSET = ("--tools", "read_file,grep")
 def check(label, args, expected_tools=(), *, system=None):
     # Chat provides an isolated HOME and routes ollama to a loopback-only peer.
     # The peer sends only text, so none of the advertised tools is run.
-    with Chat(args=("-p", f"ollama:{MODEL}", "--timeout", "3s", *args),
+    # Prompt approval can expose the independent native workspace grant tool.
+    with Chat(args=("-p", f"ollama:{MODEL}", "--no-search", "--yolo", "--timeout", "3s", *args),
               turns=[[REPLY]], config_suffix=CONFIG, gap=0) as chat:
         chat.send(PROMPT + "\r")
         chat.expect(REPLY, timeout=4)
@@ -29,7 +31,11 @@ def check(label, args, expected_tools=(), *, system=None):
     assert request["model"] == MODEL, (label, request["model"])
     system_message, user_message = request["messages"]
     assert system_message["role"] == "system", (label, system_message)
-    assert user_message == {"role": "user", "content": PROMPT}, (label, user_message)
+    user = user_message["content"]
+    assert user_message["role"] == "user", user_message
+    if "@developer" in args:
+        user = authored_user(user)
+    assert user == PROMPT, (label, user_message)
     content = system_message["content"]
     if system is None:
         assert DEVELOPER in content and CONFIG_SYSTEM not in content, (label, content)

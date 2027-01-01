@@ -1,0 +1,627 @@
+namespace app.serve.childlifecycle
+
+pub struct LifecycleContext {
+    pub request: ChildRequest = ChildRequest {},
+    pub settings: agents.profile.RunSettings = agents.profile.RunSettings {},
+    pub store_path: str = "",
+    pub origin: str = "",
+    pub automatic_wake: bool = false,
+    pub restricted: bool = false,
+    pub recovery: bool = false,
+}
+
+priv struct ActiveChild {
+    pub handle: ChildHandle,
+    pub run: session.AgentRun,
+    pub prior_turns: u64 = 0,
+    pub admitted_at: u64,
+    pub notify_ignored: bool = false,
+    pub steering_sequence: u64 = 0,
+    pub pending_label: Option<str> = .None,
+}
+
+priv struct QueuedChild {
+    request: ChildRequest,
+    selection: ChildSelection,
+    run: session.AgentRun,
+    admitted_at: u64,
+    notify_ignored: bool = false,
+}
+
+pub struct Lifecycle {
+    priv queued: Vec<QueuedChild> = [],
+    priv durations: Map<str,i64> = Map.new(),
+    priv active: Vec<ActiveChild> = [],
+    priv finished: Vec<session.AgentRun> = [],
+    priv histories: Map<str,str> = Map.new(),
+    priv launched: str = "",
+    priv bridge_launch: Option<BridgeLaunch> = .None,
+    priv bridge_pending: std.BTreeMap<str,BridgeWait> = std.BTreeMap.new<str,BridgeWait>(),
+}
+
+pub fn Lifecycle.new() -> Lifecycle { Lifecycle {} }
+
+// Read only after a lifecycle call. Empty means no new child generation was
+// admitted (e.g. a running steer or a rejected continuation).
+pub fn lifecycle_launched(host: Lifecycle) -> str { host.launched.clone() }
+
+pub struct LifecycleNotice {
+    pub text: str = "",
+    priv events: Vec<session.AgentRun> = [],
+    priv watches: Vec<str> = [],
+}
+
+pub fn lifecycle_tool(name: str) -> bool {
+    tools.local_contains("spawn_agent,continue_agent,wait_agent,cancel_agent,list_agents", name)
+}
+
+priv fn durable(ctx: LifecycleContext) -> bool {
+    !ctx.store_path.is_empty() && !ctx.request.parent_session.is_empty()
+}
+
+priv fn remember(ctx: LifecycleContext, mut run: session.AgentRun, history: Option<str> = .None, begin: bool = false, label_commit: bool = false) -> Result<bool,str> needs { session.Native } {
+    if durable(ctx) { run.handle = session.put_agent_run(ctx.store_path,run,history,begin,label_commit)? }
+    .Ok(true)
+}
+
+priv fn saved_history(host: Lifecycle, ctx: LifecycleContext, run: session.AgentRun) -> Result<str,str> needs { session.Native } {
+    if durable(ctx) { return session.agent_run_history(ctx.store_path,run) }
+    .Ok(host.histories.get(run.agent_id) ?? "")
+}
+
+priv fn view(ctx: LifecycleContext, live: bool, run: session.AgentRun, saved: bool = false) -> tools.agentrun.ChildView {
+    let terminal = tools.agentrun.child_terminal(run.status)
+    tools.agentrun.ChildView { local: live, lifecycle_restricted: ctx.restricted, recovery: ctx.recovery,
+        sessionless: ctx.request.parent_session.is_empty(), saved_history: saved,
+        automatic_wake: ctx.automatic_wake, watch_available: ctx.automatic_wake && durable(ctx),
+        history_unavailable: terminal && !saved && (run.started || run.status == "interrupted" || run.status == "completed" || run.status == "turn_limit") }
+}
+
+priv fn elapsed_ms(admitted_at: u64) -> i64 needs { std.sys.Clock } {
+    ((std.sys.Clock.now() - admitted_at) / 1000000).to_i64()
+}
+
+priv fn dispatch_queued(mut host: Lifecycle, ctx: LifecycleContext) -> Result<bool,str>
+needs { mcp.Native, session.Native, std.sys.Clock } {
+    let limits = tools.agentrun.spawn_limits(ctx.settings)
+    while !host.queued.is_empty() && host.active.len() < limits.parallel && active_children()? < std.num.max(limits.parallel,limits.swarm_parallel) {
+        // Admission already happened. Remove the item before the native call:
+        // even an unknown launch outcome must never be submitted again.
+        let item = host.queued.remove(0) catch { _ => break }
+        let run = item.run.clone()
+        match start_child(item.request,item.selection) {
+            .Ok(handle) => {
+                // As in Go, owning a slot means running, not waiting for the
+                // proc's ready byte. The first zero-wait receipt may still
+                // have been made from the admitted queued record.
+                run.status = "running"
+                run.last_activity = app.ask.stamp()
+                host.active.push(ActiveChild { handle: move handle, run: run.clone(), prior_turns: run.turns_used,
+                    admitted_at: item.admitted_at, notify_ignored: item.notify_ignored })
+                let _ = remember(ctx,mut run)?
+            },
+            .Err(message) => {
+                run.status = "failed"
+                run.stop_reason = "failed"
+                run.error = message.clone()
+                run.last_activity = app.ask.stamp()
+                host.finished.push(run.clone())
+                let _ = remember(ctx,mut run)?
+            },
+        }
+    }
+    .Ok(true)
+}
+
+// Persist before retiring the process handle. A failed store write preserves the
+// terminal snapshot and does not relaunch or repeat any tool work.
+priv fn refresh(mut host: Lifecycle, ctx: LifecycleContext) -> Result<bool,str> needs { mcp.Native, session.Native, std.sys.Clock } {
+    let index: u64 = 0
+    while index < host.active.len() {
+        let child = host.active[index].clone()
+        let status = observe_child(child.handle)?
+        if status is .Some(result) {
+            let label_commit = false
+            if child.pending_label is .Some(label) && result.steering_ack >= child.steering_sequence {
+                child.run.label = label.clone()
+                child.pending_label = .None
+                label_commit = true
+            }
+            if !tools.agentrun.child_terminal(result.status) {
+                // The process owns a slot before its ready byte arrives;
+                // a native pre-ready report never puts it back in the queue.
+                let running = if result.status == "queued" { "running" } else { result.status.clone() }
+                if child.run.status != running || child.run.started != result.started || label_commit {
+                    child.run.status = move running
+                    child.run.started = result.started
+                    child.run.last_activity = app.ask.stamp()
+                    let _ = remember(ctx,mut child.run,.None,false,label_commit)?
+                    host.active[index] = child.clone()
+                }
+                index += 1
+                continue
+            }
+            child.run.status = result.status.clone()
+            child.run.started = result.started
+            child.run.output = result.output.clone()
+            child.run.error = result.error.clone()
+            child.run.turns_used = child.prior_turns + result.turns
+            child.run.stop_reason = result.status.clone()
+            child.run.last_activity = app.ask.stamp()
+            let _ = remember(ctx,mut child.run,.Some(result.history.clone()),false,label_commit)?
+            if !durable(ctx) && !result.history.is_empty() { host.histories.insert(child.run.agent_id.clone(),result.history.clone()) }
+            let _ = collect_child(mut child.handle)?
+            let _ = host.active.remove(index) ?? child.clone()
+            host.durations.insert(child.run.agent_id.clone(),elapsed_ms(child.admitted_at))
+            host.finished.push(child.run.clone())
+        } else { index += 1 }
+    }
+    dispatch_queued(mut host,ctx)
+}
+
+priv fn entries(host: Lifecycle, ctx: LifecycleContext) -> Result<Vec<tools.agentrun.ChildSnapshot>,str> needs { session.Native, std.sys.Clock } {
+    let rows: Vec<tools.agentrun.ChildSnapshot> = []
+    for child in host.queued {
+        let policy = view(ctx,true,child.run)
+        policy.duration_ms = elapsed_ms(child.admitted_at)
+        rows.push(tools.agentrun.ChildSnapshot { run: child.run.clone(), view: move policy, settled: false })
+    }
+    for child in host.active {
+        let policy = view(ctx,true,child.run)
+        policy.duration_ms = elapsed_ms(child.admitted_at)
+        rows.push(tools.agentrun.ChildSnapshot { run: child.run.clone(), view: move policy, settled: false })
+    }
+    if durable(ctx) {
+        for item in session.list_agent_runs(ctx.store_path,ctx.request.parent_session)? {
+            let raw = item.clone()
+            let in_process = false
+            for row in rows { if row.run.agent_id == item.agent_id { in_process = true; break } }
+            if in_process { continue }
+            if !tools.agentrun.child_terminal(raw.status) { raw.status = "running_elsewhere" }
+            let saved = tools.agentrun.child_terminal(raw.status) && !saved_history(host,ctx,raw)?.is_empty()
+            let policy = view(ctx,host.durations.contains(raw.agent_id),raw,saved)
+            policy.duration_ms = host.durations.get(raw.agent_id) ?? 0
+            rows.push(tools.agentrun.ChildSnapshot { run: move raw, view: move policy })
+        }
+    } else {
+        for item in host.finished {
+            let policy = view(ctx,host.durations.contains(item.agent_id),item,host.histories.contains(item.agent_id))
+            policy.duration_ms = host.durations.get(item.agent_id) ?? 0
+            rows.push(tools.agentrun.ChildSnapshot { run: item.clone(), view: move policy })
+        }
+    }
+    .Ok(move rows)
+}
+
+priv fn select_entries(rows: [tools.agentrun.ChildSnapshot], ctx: LifecycleContext, refs: [str]) -> Result<Vec<tools.agentrun.ChildSnapshot>,str> {
+    let candidates: Vec<tools.agentrun.ChildRef> = []
+    for row in rows {
+        candidates.push(tools.agentrun.ChildRef { id: row.run.agent_id.clone(), handle: row.run.handle.clone(), parent: row.run.parent_session_id.clone() })
+    }
+    let ids = tools.agentrun.child_resolve_refs(ctx.request.parent_session,refs,candidates.view_of())?
+    let selected: Vec<tools.agentrun.ChildSnapshot> = []
+    for id in ids {
+        for row in rows {
+            if row.run.agent_id == id { selected.push(row.clone()); break }
+        }
+    }
+    .Ok(move selected)
+}
+
+priv fn mark_collected(mut host: Lifecycle, ctx: LifecycleContext, run: session.AgentRun) -> Result<bool,str> needs { session.Native, std.sys.Clock } {
+    if durable(ctx) {
+        let _ = session.collect_agent_run(ctx.store_path,ctx.request.parent_session,run.agent_id,run.run_generation)?
+    }
+    for i in 0..host.finished.len() {
+        if host.finished[i].agent_id == run.agent_id { host.finished[i].collected_at = app.ask.stamp(); break }
+    }
+    .Ok(true)
+}
+
+// Observe the exact generation returned by an earlier spawn. A chat host
+// can service its input loop between observations without replaying launch.
+pub fn lifecycle_observe_spawn(mut host: Lifecycle, ctx: LifecycleContext, id: str, generation: u64 = 0) -> Result<Option<str>,str>
+needs { mcp.Native, session.Native, std.sys.Clock } {
+    let _ = refresh(mut host,ctx)?
+    for child in host.finished {
+        if child.agent_id != id || child.parent_session_id != ctx.request.parent_session ||
+            (generation != 0 && child.run_generation != generation) { continue }
+        let snapshot = child.clone()
+        let _ = mark_collected(mut host,ctx,snapshot)?
+        let saved = !saved_history(host,ctx,snapshot)?.is_empty()
+        let policy = view(ctx,true,snapshot,saved)
+        policy.duration_ms = host.durations.get(id) ?? 0
+        return .Ok(.Some(tools.agentrun.child_receipt(snapshot,policy)))
+    }
+    .Ok(.None)
+}
+
+// Sessionless storage policy is separate from the lifetime of a running CLI
+// request. A live parent with a volatile ID may recover staged swarm output
+// without creating a database or leaving a durable ID for another process.
+pub fn lifecycle_register_transient(mut host: Lifecycle, parent: str, rows: [session.AgentRun]) {
+    if parent.is_empty() { return }
+    for row in rows {
+        if row.parent_session_id != parent || !tools.agentrun.child_terminal(row.status) { continue }
+        host.finished.push(row.clone())
+    }
+}
+
+pub fn lifecycle_commit_transient(mut host: Lifecycle, parent: str, ids: [str]) {
+    if parent.is_empty() { return }
+    for row in mut host.finished {
+        if row.parent_session_id == parent && row.collected_at.is_empty() {
+            for id in ids { if row.agent_id == id { row.collected_at = row.last_activity.clone(); break } }
+        }
+    }
+}
+
+priv fn interrupted(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch { _ => return .Err("cannot watch child lifecycle") }
+    .Ok(signal.is_some())
+}
+
+priv fn wait_until(seconds: u64, host_ms: u64) -> u64 needs { std.sys.Clock } {
+    let ms = if host_ms == 0 { seconds * 1000 } else { std.num.min(seconds * 1000,host_ms) }
+    std.sys.Clock.now() + ms * 1000000
+}
+
+priv fn failed_spawn(message: str) -> str {
+    tools.agentrun.spawn_error(tools.agentrun.SpawnFailure { kind: "EXECUTION_FAILED", message: message.clone() })
+}
+
+priv fn lifecycle_spawn(watcher: std.sys.SignalWatcher, mut host: Lifecycle, cfg: cmd.CliConfig,
+    ctx: LifecycleContext, raw: str, max_wait_ms: u64, terminal: bool, detach: bool) -> Result<str,str>
+needs { mcp.Native, agents.profile.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    if ctx.restricted || ctx.request.no_delegation { return .Err("This host lifecycle turn cannot spawn child work.") }
+    let args = match tools.agentrun.spawn_admit(cfg,ctx.settings,ctx.request.remaining_depth,ctx.request.cwd,raw) {
+        .Ok(value) => value,
+        .Err(error) => return .Err(tools.agentrun.spawn_error(error)),
+    }
+    let request = ctx.request.clone()
+    request.agent = args.agent.clone()
+    request.prompt = args.prompt.clone()
+    request.model = args.model.clone()
+    request.cwd = args.cwd.clone()
+    request.depth += 1
+    request.remaining_depth = .Some(args.remaining_depth)
+    request.max_turns = 0
+    let selection = match resolve_child(cfg,request) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(failed_spawn(message)),
+    }
+    let bits = std.sys.Random.bytes(16) catch { _ => return .Err(failed_spawn("cannot generate a child ID")) }
+    let id = std.enc.hex_str(bits.view_of())
+    request.child_session = id.clone()
+    let origin = if durable(ctx) && ctx.automatic_wake && (ctx.origin == "tui" || ctx.origin == "web") { ctx.origin.clone() } else { "" }
+    let ignore_notify = args.notify_when_done && origin.is_empty()
+    let run = session.AgentRun { agent_id: id.clone(), parent_session_id: request.parent_session.clone(),
+        agent_name: args.agent.clone(), label: args.label.clone(), prompt: args.prompt.clone(), handle: "a${id[..4]}",
+        model: args.model.clone(), base_dir: request.cwd.clone(), status: "queued",
+        notify_when_done: args.notify_when_done && !origin.is_empty(), notify_origin: move origin,
+        turns_granted: selection.max_turns.to_u64(), last_activity: app.ask.stamp() }
+    let admitted_at = std.sys.Clock.now()
+    let _ = remember(ctx,mut run)?
+    host.queued.push(QueuedChild { request: move request, selection: move selection, run: run.clone(), admitted_at,
+        notify_ignored: ignore_notify })
+    host.launched = id.clone()
+    let _ = dispatch_queued(mut host,ctx)?
+    if args.wait == 0 && !ctx.request.parent_session.is_empty() {
+        let policy = view(ctx,true,run)
+        policy.notify_ignored = ignore_notify
+        return .Ok(tools.agentrun.child_receipt(run,policy))
+    }
+    if detach {
+        host.bridge_launch = .Some(BridgeLaunch { id: id.clone(), generation: run.run_generation, seconds: args.wait,
+            sessionless: ctx.request.parent_session.is_empty() })
+        return .Ok("")
+    }
+    await_child(watcher,mut host,ctx,id,args.wait,max_wait_ms,terminal)
+}
+
+priv fn await_child(watcher: std.sys.SignalWatcher, mut host: Lifecycle, ctx: LifecycleContext,
+    id: str, seconds: u64, max_wait_ms: u64, terminal: bool) -> Result<str,str>
+needs { mcp.Native, session.Native, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let sessionless = ctx.request.parent_session.is_empty()
+    let until = if sessionless && max_wait_ms > 0 { std.sys.Clock.now() + max_wait_ms * 1000000 } else { wait_until(seconds,max_wait_ms) }
+    loop {
+        if interrupted(watcher)? {
+            for child in mut host.active { if child.run.agent_id == id { cancel_child(mut child.handle); break } }
+            return .Err("interrupted")
+        }
+        if terminal && std.sys.Clock.now() < until {
+            let _ = terminal_approval(watcher,until)?
+        }
+        if lifecycle_observe_spawn(mut host,ctx,id)? is .Some(receipt) { return .Ok(receipt) }
+        if std.sys.Clock.now() >= until {
+            if !sessionless {
+                for child in host.active {
+                    if child.run.agent_id != id { continue }
+                    let policy = view(ctx,true,child.run)
+                    policy.duration_ms = elapsed_ms(child.admitted_at)
+                    policy.notify_ignored = child.notify_ignored
+                    return .Ok(tools.agentrun.child_receipt(child.run,policy))
+                }
+                for child in host.queued {
+                    if child.run.agent_id != id { continue }
+                    let policy = view(ctx,true,child.run)
+                    policy.duration_ms = elapsed_ms(child.admitted_at)
+                    policy.notify_ignored = child.notify_ignored
+                    return .Ok(tools.agentrun.child_receipt(child.run,policy))
+                }
+                return .Err("child outcome_unknown; do not retry")
+            }
+            if max_wait_ms > 0 {
+                for child in mut host.active { if child.run.agent_id == id { cancel_child(mut child.handle); break } }
+                return .Err("child outcome_unknown after callback deadline; do not retry")
+            }
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv fn lifecycle_resume(watcher: std.sys.SignalWatcher, mut host: Lifecycle, cfg: cmd.CliConfig,
+    ctx: LifecycleContext, target: tools.agentrun.ChildSnapshot, args: tools.agentrun.ChildControlArgs, max_wait_ms: u64, terminal: bool, detach: bool) -> Result<str,str>
+needs { mcp.Native, agents.profile.Native, session.Native, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    if ctx.request.no_delegation { return .Err("This host lifecycle turn cannot continue child work.") }
+    let limits = tools.agentrun.spawn_limits(ctx.settings)
+    let depth = std.num.min(ctx.request.remaining_depth ?? limits.depth,limits.depth)
+    let action = tools.agentrun.child_continue_action(args,target,depth,limits.timeout)?
+    let .Resume(seconds) = action else { return .Err("child status changed; observe before continuing") }
+    let prior = target.run
+    let history = saved_history(host,ctx,prior)?
+    if history.is_empty() && (prior.started || prior.status == "interrupted" || prior.status == "running_elsewhere" ||
+        prior.status == "completed" || prior.status == "turn_limit") {
+        return .Err("saved child history is unavailable; do not restart automatically")
+    }
+    let request = ctx.request.clone()
+    request.agent = prior.agent_name.clone()
+    request.prompt = prior.prompt.clone()
+    request.model = prior.model.clone()
+    request.cwd = prior.base_dir.clone()
+    request.child_session = prior.agent_id.clone()
+    request.depth += 1
+    request.remaining_depth = .Some(depth - 1)
+    request.resume = !history.is_empty()
+    request.history = history.clone()
+    request.instructions = args.instructions.clone()
+    if !request.resume && !args.instructions.trim().is_empty() { request.prompt.push("\n\nAdditional instructions: ${args.instructions}") }
+    let selection = resolve_child(cfg,request)?
+    let run = prior.clone()
+    run.prompt = request.prompt.clone()
+    run.run_generation += 1
+    run.turns_used = if request.resume { prior.turns_used } else { 0 }
+    run.turns_granted = selection.max_turns.to_u64() + (if request.resume { prior.turns_granted } else { 0 })
+    run.collected_at = ""
+    run.notified_at = ""
+    run.wake_suppressed = false
+    run.status = "queued"
+    run.stop_reason = ""
+    run.output = ""
+    run.error = ""
+    run.started = false
+    run.last_activity = app.ask.stamp()
+    if args.label is .Some(label) { run.label = label.clone() }
+    let _ = remember(ctx,mut run,.None,true)?
+    let _ = host.histories.remove(run.agent_id)
+    let _ = host.durations.remove(run.agent_id)
+    for i in 0..host.finished.len() {
+        if host.finished[i].agent_id == run.agent_id { let _ = host.finished.remove(i) ?? prior.clone(); break }
+    }
+    host.queued.push(QueuedChild { request: move request, selection: move selection, run: run.clone(), admitted_at: std.sys.Clock.now() })
+    host.launched = run.agent_id.clone()
+    if detach {
+        host.bridge_launch = .Some(BridgeLaunch { id: run.agent_id.clone(), generation: run.run_generation,
+            seconds, warning: prior.status == "running_elsewhere" })
+        return .Ok("")
+    }
+    let receipt = await_child(watcher,mut host,ctx,run.agent_id,seconds,max_wait_ms,terminal)?
+    if prior.status == "running_elsewhere" {
+        return .Ok("${receipt[..receipt.len()-1]},\"warning\":\"possible duplicate side effects: another process may still be running\"}")
+    }
+    .Ok(receipt)
+}
+
+pub struct LifecycleWait {
+    priv immediate: Option<str> = .None,
+    priv options: tools.agentrun.ChildWaitArgs,
+    pub seconds: u64,
+}
+
+// Resolve every target before polling; freeze canonical IDs, not aliases.
+pub fn lifecycle_prepare_wait(mut host: Lifecycle, ctx: LifecycleContext, raw: str) -> Result<LifecycleWait,str>
+needs { mcp.Native, session.Native, std.sys.Clock, std.sys.Random } {
+    if ctx.request.parent_session.is_empty() { return .Err("agent lifecycle requires a parent session") }
+    let options = tools.agentrun.child_wait_args(raw)?
+    let _ = refresh(mut host,ctx)?
+    let initial = entries(host,ctx)?
+    let selected = select_entries(initial.view_of(),ctx,options.agent_ids.view_of())?
+    let seconds = tools.agentrun.child_wait_budget(mut options)?
+    if options.mode == "watch" {
+        let _ = tools.agentrun.child_watch_check(options,ctx.restricted,durable(ctx),ctx.automatic_wake)?
+        let bits = std.sys.Random.bytes(16) catch { _ => return .Err("cannot generate a watch ID") }
+        let watch = session.AgentWatch { watch_id: std.enc.hex_str(bits.view_of()), parent_session_id: ctx.request.parent_session.clone(),
+            mode: options.return_when.clone(), fail_fast: options.fail_fast, note: options.note.clone(), targets: [] }
+        let runs: Vec<session.AgentRun> = []
+        for row in selected {
+            watch.targets.push(session.AgentWatchTarget { agent_id: row.run.agent_id.clone(), run_generation: row.run.run_generation })
+            runs.push(row.run.clone())
+        }
+        let readiness = tools.agentdelivery.evaluate_watch(watch,runs.view_of())
+        let state = readiness.state.clone()
+        if state != "settled" { let _ = session.put_agent_watch(ctx.store_path,watch)? }
+        let result = tools.agentrun.child_watch_result(options,selected.view_of(),watch.watch_id,state)
+        return .Ok(LifecycleWait { options: move options, seconds: 0, immediate: .Some(move result) })
+    }
+    options.agent_ids.clear()
+    for row in selected { options.agent_ids.push(row.run.agent_id.clone()) }
+    .Ok(LifecycleWait { options: move options, seconds })
+}
+
+pub fn lifecycle_observe_wait(mut host: Lifecycle, ctx: LifecycleContext, request: LifecycleWait, final: bool) -> Result<Option<str>,str>
+needs { mcp.Native, session.Native, std.sys.Clock } {
+    if request.immediate is .Some(receipt) { return .Ok(.Some(receipt.clone())) }
+    let options = request.options
+    let _ = refresh(mut host,ctx)?
+    let rows = entries(host,ctx)?
+    let selected = select_entries(rows.view_of(),ctx,options.agent_ids.view_of())?
+    if !final && !tools.agentrun.child_wait_ready(options,selected.view_of()) { return .Ok(.None) }
+    let result = tools.agentrun.child_wait_result(options,selected.view_of())
+    for index in result.collect { let _ = mark_collected(mut host,ctx,selected[index].run)? }
+    .Ok(.Some(result.content.clone()))
+}
+
+pub fn lifecycle_call(watcher: std.sys.SignalWatcher, mut host: Lifecycle, cfg: cmd.CliConfig,
+    ctx: LifecycleContext, name: str, args: str, max_wait_ms: u64 = 0, terminal: bool = false, detach: bool = false) -> Result<str,str>
+needs { mcp.Native, agents.profile.Native, session.Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    host.launched.clear()
+    host.bridge_launch = .None
+    let _ = refresh(mut host,ctx)?
+    if name == "spawn_agent" { return lifecycle_spawn(watcher,mut host,cfg,ctx,args,max_wait_ms,terminal,detach) }
+    if ctx.request.parent_session.is_empty() { return .Err("agent lifecycle requires a parent session") }
+    if name == "list_agents" {
+        let options = tools.agentrun.child_control_args(args)?
+        let rows = entries(host,ctx)?
+        return .Ok(tools.agentrun.child_list(ctx.request.parent_session,rows.view_of(),options.status))
+    }
+    if name == "wait_agent" {
+        let request = lifecycle_prepare_wait(mut host,ctx,args)?
+        let until = wait_until(request.seconds,max_wait_ms)
+        loop {
+            if interrupted(watcher)? { return .Err("interrupted") }
+            if terminal && std.sys.Clock.now() < until { let _ = terminal_approval(watcher,until)? }
+            if lifecycle_observe_wait(mut host,ctx,request,std.sys.Clock.now() >= until)? is .Some(receipt) { return .Ok(receipt) }
+            std.time.sleep(std.time.millis(10))
+        }
+    }
+    if name != "cancel_agent" && name != "continue_agent" { return .Err("unknown child lifecycle tool") }
+    if ctx.restricted { return .Err("This host lifecycle turn cannot control child work.") }
+    let options = tools.agentrun.child_control_args(args)?
+    let rows = entries(host,ctx)?
+    let refs = [options.agent_id.clone()]
+    let selected = select_entries(rows.view_of(),ctx,refs)?
+    let id = selected[0].run.agent_id.clone()
+    if name == "cancel_agent" {
+        for i in 0..host.queued.len() {
+            if host.queued[i].run.agent_id != id { continue }
+            let child = host.queued.remove(i) catch { _ => break }
+            let run = child.run.clone()
+            run.status = "cancelled"
+            run.stop_reason = "cancelled"
+            run.last_activity = app.ask.stamp()
+            host.finished.push(run.clone())
+            let _ = remember(ctx,mut run)?
+            return .Ok(tools.agentrun.child_receipt(run,view(ctx,true,run)))
+        }
+        for child in mut host.active { if child.run.agent_id == id { cancel_child(mut child.handle); break } }
+        if detach {
+            host.bridge_launch = .Some(BridgeLaunch { id: id.clone(), generation: selected[0].run.run_generation,
+                seconds: 5, cancel: true })
+            return .Ok("")
+        }
+        let until = wait_until(5,max_wait_ms)
+        loop {
+            if interrupted(watcher)? { return .Err("interrupted") }
+            let _ = refresh(mut host,ctx)?
+            let current = entries(host,ctx)?
+            let target = select_entries(current.view_of(),ctx,refs)?
+            if tools.agentrun.child_terminal(target[0].run.status) || !target[0].view.local || std.sys.Clock.now() >= until {
+                return .Ok(tools.agentrun.child_receipt(target[0].run,target[0].view))
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+    }
+    let target = selected[0]
+    let _ = tools.agentrun.child_continue_label(mut options,target.run.status)?
+    if target.view.local && target.run.status == "queued" {
+        return .Ok(tools.agentrun.child_queued_receipt(target,options))
+    }
+    for child in mut host.active {
+        if child.run.agent_id != id { continue }
+        if options.instructions.trim().is_empty() { return .Err("instructions required to steer a running agent") }
+        // Do not overwrite a not-yet-recorded acknowledgement if the child
+        // consumes it concurrently with this call.
+        if child.pending_label.is_some() { return .Ok(tools.agentrun.child_steering_receipt(target,options,"","undelivered")) }
+        let token = steer_child(child.handle,options.instructions)?
+        if token == "undelivered" { return .Ok(tools.agentrun.child_steering_receipt(target,options,"",token)) }
+        if options.label is .Some(label) {
+            child.steering_sequence = std.num.parse_u64(token[2..]) catch { _ => return .Err("steering outcome_unknown; do not retry") }
+            child.pending_label = .Some(label.clone())
+        }
+        return .Ok(tools.agentrun.child_steering_receipt(target,options,token,"queued"))
+    }
+    lifecycle_resume(watcher,mut host,cfg,ctx,target,options,max_wait_ms,terminal,detach)
+}
+
+pub fn lifecycle_stop(mut host: Lifecycle, ctx: LifecycleContext, suppress_wake: bool)
+needs { mcp.Native, session.Native } {
+    host.bridge_pending.clear()
+    host.bridge_launch = .None
+    while !host.queued.is_empty() {
+        let child = host.queued.remove(0) catch { _ => break }
+        let run = child.run.clone()
+        run.status = if suppress_wake { "cancelled" } else { "interrupted" }
+        run.stop_reason = if suppress_wake { "parent_stopped" } else { "host_restarted" }
+        run.wake_suppressed = suppress_wake
+        let _ = remember(ctx,mut run)
+        host.finished.push(move run)
+    }
+    for child in mut host.active { cancel_child(mut child.handle) }
+    if suppress_wake && durable(ctx) { let _ = session.suppress_agent_wakes(ctx.store_path,ctx.request.parent_session) }
+}
+
+pub fn lifecycle_outstanding(host: Lifecycle) -> bool { !host.queued.is_empty() || !host.active.is_empty() }
+
+pub fn lifecycle_notice(watcher: std.sys.SignalWatcher, mut host: Lifecycle, ctx: LifecycleContext, wait: bool = false) -> Result<LifecycleNotice,str>
+needs { mcp.Native, session.Native, std.sys.Signals, std.sys.Clock } {
+    let parent = ctx.request.parent_session
+    loop {
+        if interrupted(watcher)? { return .Err("interrupted") }
+        let _ = refresh(mut host,ctx)?
+        if ctx.automatic_wake && !parent.is_empty() {
+            let rows = entries(host,ctx)?
+            let runs: Vec<session.AgentRun> = []
+            for row in rows { runs.push(row.run.clone()) }
+            let events = tools.agentdelivery.pending_barrier(parent,runs.view_of())
+            let all_done = !events.is_empty()
+            let eager = tools.agentdelivery.pending_eager(parent,runs.view_of())
+            tools.agentdelivery.merge_events(mut events,eager.view_of())
+            let watches: Vec<tools.agentnotice.Watch> = []
+            let watch_ids: Vec<str> = []
+            if durable(ctx) {
+                for watch in session.list_agent_watches(ctx.store_path,parent)? {
+                    let result = tools.agentdelivery.evaluate_watch(watch,runs.view_of())
+                    if result.state == "settled" { let _ = session.retire_agent_watch(ctx.store_path,watch)? }
+                    if result.state == "ready" {
+                        watches.push(tools.agentnotice.Watch { watch_id: watch.watch_id.clone(), return_when: watch.mode.clone(), note: watch.note.clone() })
+                        watch_ids.push(watch.watch_id.clone())
+                        tools.agentdelivery.merge_events(mut events,result.events.view_of())
+                    }
+                }
+            }
+            if !events.is_empty() {
+                let text = tools.agentnotice.message(events.view_of(),all_done,watches.view_of())
+                return .Ok(LifecycleNotice { text: move text, events: move events, watches: move watch_ids })
+            }
+        }
+        if !wait || !lifecycle_outstanding(host) { return .Ok(LifecycleNotice {}) }
+        std.time.sleep(std.time.millis(10))
+    }
+    .Ok(LifecycleNotice {})
+}
+
+pub fn lifecycle_claim_notice(mut host: Lifecycle, ctx: LifecycleContext, notice: LifecycleNotice) -> Result<(),str>
+needs { session.Native, std.sys.Clock } {
+    if notice.events.is_empty() { return .Ok(()) }
+    if durable(ctx) {
+        return session.claim_agent_wake(ctx.store_path,ctx.request.parent_session,notice.events.view_of(),notice.watches.view_of())
+    }
+    for run in mut host.finished {
+        for event in notice.events {
+            if event.agent_id == run.agent_id && event.run_generation == run.run_generation && event.parent_session_id == run.parent_session_id {
+                run.notified_at = app.ask.stamp()
+            }
+        }
+    }
+    .Ok(())
+}

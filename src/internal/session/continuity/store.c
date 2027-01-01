@@ -195,6 +195,7 @@ uint64_t term_continuity_checkpoint(const uint8_t *op, size_t op_n, const uint8_
     char *slash = strrchr(absolute, '/');
     if (!slash)
         goto done;
+    // Existing journals already carry the .b5a- suffix on disk; keep it.
     if (snprintf(file, sizeof(file), "%s.b5a-%s.json", slash + 1, id) > NAME_MAX) {
         if (load)
             error = "continuity not found"; // No such leaf can exist here.

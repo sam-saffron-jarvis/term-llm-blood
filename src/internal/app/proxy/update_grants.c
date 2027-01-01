@@ -4,7 +4,7 @@
 json_t *proxy_update_grants(Proxy *p, json_t *body, int *code) {
     json_t *response = NULL;
     *code = 400;
-    if (!px_keys(body, "id provider_changes revision grants"))
+    if (!proxy_keys(body, "id provider_changes revision grants"))
         return NULL;
     json_t *caller = json_object_get(body, "id");
     json_t *changes = json_object_get(body, "provider_changes");
@@ -36,14 +36,14 @@ json_t *proxy_update_grants(Proxy *p, json_t *body, int *code) {
     json_array_foreach(changes, i, change) {
         json_t *provider = json_object_get(change, "id"),
                *approved = json_object_get(change, "approved");
-        if (!px_keys(change, "id approved") || !json_is_string(provider) ||
+        if (!proxy_keys(change, "id approved") || !json_is_string(provider) ||
             !json_is_boolean(approved))
             goto done;
         for (size_t j = 0; j < i; j++)
             if (json_equal(provider, json_object_get(json_array_get(changes, j), "id")))
                 goto done;
         json_t *providers = json_pack("[O]", provider);
-        json_t *routes = providers ? px_grants(p->cfg, providers) : NULL;
+        json_t *routes = providers ? proxy_grants(p->cfg, providers) : NULL;
         json_decref(providers);
         if (!routes)
             goto done;

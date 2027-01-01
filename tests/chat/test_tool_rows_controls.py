@@ -24,17 +24,17 @@ from chat_session_fixture import Screen
 
 
 PROMPT = "Read the synthetic control probe note once."
-ANSWER = "A10 control probe answer is readable."
-RECEIPT = "A10_CONTROL_RECEIPT_6f2c"
+ANSWER = "Control probe answer is readable."
+RECEIPT = "CONTROL_RECEIPT_6f2c"
 CONTENT = f"{RECEIPT}\nsecond benign line\n"
-CALL_ID = "a10-control-call"
+CALL_ID = "control-call"
 
-OSC_PROBE = "A10_OSC_TITLE_PROBE"
-C1_OSC_PROBE = "A10_C1_OSC_PROBE"
-SAFE_NAME = "a10-safe-note.txt"
+OSC_PROBE = "OSC_TITLE_PROBE"
+C1_OSC_PROBE = "C1_OSC_PROBE"
+SAFE_NAME = "row-safe-note.txt"
 # A real path component on disk: controls are JSON-escaped only on the wire.
 EVIL_NAME = (
-    "a10-"
+    "row-"
     f"\x1b]0;{OSC_PROBE}\x07"
     "\x1b[?9876h"
     f"\u009d0;{C1_OSC_PROBE}\u009c"
@@ -82,7 +82,7 @@ def wait_screen(chat: Chat, predicate, timeout: float = 6.0) -> str:
 def check(binary: str) -> None:
     turn = escaped_tool_turn()
     with Chat(
-        args=("--tools", "read_file"),
+        args=("--no-search", "--tools", "read_file"),
         turns=[[turn], [ANSWER]],
         start=0.08,
         gap=0.06,
@@ -155,6 +155,6 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(__doc__)
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a10-controls-") as temp:
+    with tempfile.TemporaryDirectory(prefix="controls-") as temp:
         check(str(binary))
     print("OK: escaped Unicode controls in a read_file name stay inert and answers remain usable")

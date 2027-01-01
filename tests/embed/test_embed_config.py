@@ -11,9 +11,9 @@ import unittest
 
 SELECTOR = "fixture:inline-override"
 MODEL = "0012"  # The Go setting is a string, even when YAML looks numeric.
-TOKEN = "synthetic-embed-token-a46"
-HEADER = "synthetic-embed-header-a46"
-ENDPOINT_PATH = "synthetic-embed-path-a46"
+TOKEN = "synthetic-embed-token"
+HEADER = "synthetic-embed-header"
+ENDPOINT_PATH = "synthetic-embed-path"
 LEGACY = """\
 default_provider: ollama
 providers:
@@ -29,7 +29,7 @@ BINARY = None
 
 class EmbedConfigTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="blood-a46-config-")
+        tmp = tempfile.TemporaryDirectory(prefix="blood-config-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.env = {}
@@ -140,8 +140,8 @@ embed:
         self.assert_success(implicit)
         self.assertEqual(implicit.stdout, result.stdout)
 
-        unknown_key = "synthetic_unknown_field_a46"
-        unknown_value = "synthetic-unknown-value-a46"
+        unknown_key = "synthetic_unknown_field"
+        unknown_value = "synthetic-unknown-value"
         self.write_config(document + f"{unknown_key}: {unknown_value}\n")
         result = self.cli("config", "get", unknown_key)
         self.assert_rejected(result)

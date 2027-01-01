@@ -4,7 +4,7 @@
 import json
 import sys
 
-from recovery_fixture import (B5BFixture, calls, confirm_continuity, enable_profile,
+from recovery_fixture import (RecoveryFixture, calls, confirm_continuity, enable_profile,
                          last_user, replay, require_binary, send, tool_names, watch_effect)
 from test_recovery_crash import review
 
@@ -15,7 +15,9 @@ def journey(binary):
         for name in ('orchard', 'field', 'valley'))
     goal = 'Update our markers after review.'
     probes = ('Check the saved evidence.', 'Check the evidence after restarting.')
-    edited = 'Edited file: replaced 1 lines with 1 lines.'
+    def edited(spec, live=False):
+        path = (fx.cwd / spec[2]['path']).resolve() if live else spec[2]['path']
+        return f'Edited {path}: replaced 1 lines with 1 lines.'
 
     def peer(body, index):
         if index <= 2:
@@ -23,16 +25,16 @@ def journey(binary):
             if index == 0:
                 return calls(first, denied)
             if index == 1:
-                assert replay(body, first) == edited
+                assert replay(body, first) == edited(first, live=True)
                 assert 'denied' in replay(body, denied).lower()
                 return calls(later)
-            assert replay(body, later) == edited
+            assert replay(body, later) == edited(later, live=True)
             return 'Marker review finished.'
         assert last_user(body) == probes[index - 3]
         assert tool_names(body) == ({'edit_file'} if index == 3 else set())
         return 'Evidence inspected.'
 
-    with B5BFixture(binary, peer, enabled=('edit_file',)) as fx:
+    with RecoveryFixture(binary, peer, enabled=('edit_file',)) as fx:
         a, b, c = targets = [fx.cwd / spec[2]['path'] for spec in specs]
         for target in targets:
             target.write_text('Seed\n')
@@ -62,7 +64,7 @@ def journey(binary):
             assert fx.posts == 5 and not wa() and not wb() and not wc()
             assert [t.read_text() for t in targets] == ['Changed orchard\n', 'Seed\n', 'Changed valley\n']
             for body in fx.requests[3:]:
-                assert replay(body, later) == edited
+                assert replay(body, later) == edited(later)
                 assert [i['call_id'] for i in body['input'] if 'call_id' in i] == [later[0]] * 2
                 wire = json.dumps(body['input'])
                 assert 'Changed orchard' not in wire and 'Changed field' not in wire

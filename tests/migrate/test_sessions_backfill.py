@@ -139,7 +139,7 @@ def verify_v26(db):
     fts(db, 'fir', 105)
     fts(db, 'cedar', 108)
     # Exercise triggers on the migrated copy, not just the existence of their names.
-    db.execute('SAVEPOINT b8a_trigger_probe')
+    db.execute('SAVEPOINT trigger_probe')
     db.execute("UPDATE messages SET text_content='maple visible' WHERE id=103")
     expect(db, "SELECT message_count FROM sessions WHERE id='transcript'", [(4,)])
     fts(db, 'maple', 103)
@@ -153,14 +153,14 @@ def verify_v26(db):
     db.execute("""INSERT INTO messages(session_id, role, parts, text_content, sequence, author_id)
                   VALUES ('unpinned', 'user', '[]', 'hazel first', 0, 'synthetic-author')""")
     expect(db, "SELECT message_count, created_by FROM sessions WHERE id='unpinned'", [(1, 'synthetic-author')])
-    db.execute('ROLLBACK TO b8a_trigger_probe')
-    db.execute('RELEASE b8a_trigger_probe')
+    db.execute('ROLLBACK TO trigger_probe')
+    db.execute('RELEASE trigger_probe')
 
 
 def main(executable):
     executable = Path(executable)
     assert executable.is_absolute() and executable.is_file(), 'provide the absolute standalone executable path'
-    with tempfile.TemporaryDirectory(prefix='b8a-', dir='/tmp') as tmp:
+    with tempfile.TemporaryDirectory(prefix='tl-') as tmp:
         root = Path(tmp)
         bin_dir, home, work = (root / name for name in ('bin', 'home', 'work'))
         for path in (bin_dir, home, work):

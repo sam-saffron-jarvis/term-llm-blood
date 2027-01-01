@@ -43,7 +43,7 @@ def sse_reply(model, name):
     chunks = [({'role': 'assistant'}, None), ({'content': name}, None),
               ({'content': ' delegated reply'}, None), ({}, 'stop')]
     events = [
-        {'id': 'chatcmpl-a33', 'object': 'chat.completion.chunk', 'created': 1,
+        {'id': 'chatcmpl', 'object': 'chat.completion.chunk', 'created': 1,
          'model': model, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
         for delta, finish in chunks
     ]
@@ -164,7 +164,7 @@ proxy:
 def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
-    with tempfile.TemporaryDirectory(prefix='a33-named-') as directory:
+    with tempfile.TemporaryDirectory(prefix='named-') as directory:
         root = Path(directory).resolve()
         bin_dir = root / 'bin'
         bin_dir.mkdir()

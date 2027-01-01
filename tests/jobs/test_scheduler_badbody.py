@@ -6,7 +6,7 @@ from scheduler_fixture import Scheduler, job
 def main():
     cases = [
         ("shell-option", {"shell": True}, {}),
-        ("env-option", {"env": {"A20_TEST": "synthetic"}}, {}),
+        ("env-option", {"env": {"TEST": "synthetic"}}, {}),
         ("scalar-args", {"args": "HELLO"}, {}),
         ("nonstring-arg", {"args": ["HELLO", 7]}, {}),
         ("unknown-runner", {}, {"runner_type": "unknown"}),

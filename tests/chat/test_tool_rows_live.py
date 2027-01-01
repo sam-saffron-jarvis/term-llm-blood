@@ -22,7 +22,7 @@ from chat_session_fixture import OfflineChat
 
 TOOL = "read_file"
 SOURCE = "fare.rb"
-CANARY = "A10_LIVE_GATE_CANARY_4f2a"
+CANARY = "LIVE_GATE_CANARY_4f2a"
 PROMPT = "Inspect the fare helper once."
 ANSWER = "The fare helper was inspected before this answer arrived."
 ROW = "● read_file (fare.rb)"
@@ -66,8 +66,9 @@ def dialogue(request):
 
 
 def check_rounds(first, second):
-    assert [tool["function"]["name"] for tool in first.get("tools", [])
-            if tool.get("type") == "function"] == [TOOL], first
+    names = sorted(tool["function"]["name"] for tool in first.get("tools", [])
+                   if tool.get("type") == "function")
+    assert names == ["manage_workspace", TOOL], first
     assert dialogue(first) == [("user", PROMPT)], first
     assert second["messages"][:-2] == first["messages"], second
     assistant, result = second["messages"][-2:]
@@ -102,7 +103,7 @@ def check_normal_screen(tty, *, answered):
 
 
 def check(binary):
-    with TemporaryDirectory(prefix="a10-live-") as temp:
+    with TemporaryDirectory(prefix="live-") as temp:
         root = Path(temp).resolve()
         with OfflineChat(binary, root, rows=30, cols=120) as chat:
             (chat.cwd / SOURCE).write_text(CANARY + "\n", encoding="utf-8")
@@ -112,7 +113,7 @@ def check(binary):
             )
             chat.plans = gate
             try:
-                with chat.launch("--tools", TOOL) as tty:
+                with chat.launch("--no-search", "--tools", TOOL) as tty:
                     tty.expect_idle()
                     tty.send((PROMPT + "\r").encode())
 

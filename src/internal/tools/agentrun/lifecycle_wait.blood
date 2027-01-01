@@ -1,0 +1,251 @@
+namespace tools.agentrun
+
+pub struct ChildWaitResult {
+    pub content: str,
+    // Mark these targets collected only when delivery is committed. Indices
+    // refer to the validated snapshot order, not the registry order.
+    pub collect: Vec<u64>,
+}
+
+priv fn child_eligible(entry: ChildSnapshot, fail_fast: bool) -> bool {
+    entry.settled && child_terminal(entry.run.status) && entry.run.collected_at.is_empty() &&
+        (!fail_fast || entry.run.status != "completed")
+}
+
+priv fn child_timestamp_before(a: str, b: str) -> bool {
+    if a.is_empty() { return !b.is_empty() }
+    if b.is_empty() { return false }
+    let first: Option<std.time.Timestamp> = try std.time.parse_rfc3339(a)
+    let second: Option<std.time.Timestamp> = try std.time.parse_rfc3339(b)
+    if first is .Some(x) && second is .Some(y) { return std.time.between(x, y).ns > 0 }
+    a < b
+}
+
+priv fn child_earliest(entries: [ChildSnapshot], fail_fast: bool) -> Option<u64> {
+    let chosen: Option<u64> = .None
+    for i in 0..entries.len() {
+        let current = entries[i]
+        if !child_eligible(current, fail_fast) { continue }
+        if chosen is .Some(previous) {
+            if !child_timestamp_before(current.run.last_activity, entries[previous].run.last_activity) { continue }
+        }
+        chosen = .Some(i)
+    }
+    chosen
+}
+
+/// A detached/remote child with no process to wait on never burns the budget.
+/// Debounce using the runner's completion wake or clock outside this function.
+pub fn child_wait_ready(args: ChildWaitArgs, entries: [ChildSnapshot]) -> bool {
+    if args.mode != "collect" { return true }
+    if (args.return_when == "any" || args.fail_fast) && child_earliest(entries, args.fail_fast).is_some() { return true }
+    for entry in entries {
+        if entry.view.local && (!entry.settled || !child_terminal(entry.run.status)) { return false }
+    }
+    true
+}
+
+pub fn child_wait_result(args: ChildWaitArgs, entries: [ChildSnapshot]) -> ChildWaitResult {
+    let rows: Vec<str> = []
+    let collected: Vec<u64> = []
+    let chosen: Option<u64> = if args.return_when == "any" || args.fail_fast { child_earliest(entries, args.fail_fast) } else { .None }
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let deliver = args.mode == "collect" && (if args.return_when == "any" { chosen == .Some(i) }
+            else { chosen.is_none() || child_eligible(entry, false) })
+        if deliver {
+            if child_eligible(entry, false) { collected.push(i) }
+            rows.push(child_receipt(entry.run, entry.view))
+        } else {
+            rows.push(child_status_row(entry.run, entry.view))
+        }
+    }
+    ChildWaitResult { content: "[${std.text.join(rows, ",")}]", collect: move collected }
+}
+
+/// Hosts without durable watch registration or an automatic wake must reject
+/// the request, not silently turn it into a status lookup or collect.
+pub fn child_watch_check(args: ChildWaitArgs, restricted: bool, durable: bool, automatic_wake: bool) -> Result<(),str> {
+    let count: u64 = 0
+    for ch in args.note.chars() { count += 1 }
+    if count > 1000 { return .Err("note must be at most 1000 characters") }
+    if restricted { return .Err("this host lifecycle turn cannot register child watches") }
+    if !durable { return .Err("wait_agent watch mode requires durable session storage; use collect or peek on this host") }
+    if !automatic_wake { return .Err("wait_agent watch mode is unavailable on this host because it has no automatic parent wake; use collect or peek") }
+    .Ok(())
+}
+
+/// Render a registration from the durable watch host, using the pinned
+/// generation snapshots even if a child has since resumed.
+pub fn child_watch_result(args: ChildWaitArgs, entries: [ChildSnapshot], watch_id: str, status: str) -> str {
+    let rows: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let fields = child_receipt_fields(entry.run, entry.view, true)
+        child_string(mut fields, "watch_id", watch_id, false)
+        child_string(mut fields, "watch_status", status, false)
+        if i == 0 {
+            child_string(mut fields, "return_when", args.return_when, false)
+            child_boolean(mut fields, "fail_fast", args.fail_fast)
+            child_string(mut fields, "note", args.note)
+            let next = if status == "settled" { "the watch is already settled and no wake is needed; proceed without waiting" }
+                else { "the host will wake this parent when the watch is satisfied; yield without blocking or finish the turn, then use wait_agent to collect results" }
+            child_string(mut fields, "next", next)
+        }
+        rows.push(child_sorted_row(mut fields))
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+pub fn child_label(label: str) -> Result<str,str> {
+    let normalized = ""
+    let space = false
+    let count: u64 = 0
+    for ch in label.chars() {
+        let cp: u32 = ch
+        if std.text.is_whitespace(ch) || cp <= 31 || (cp >= 127 && cp <= 159) {
+            if !normalized.is_empty() { space = true }
+            continue
+        }
+        if space {
+            normalized.push(" ")
+            count += 1
+            space = false
+        }
+        std.text.push_char(mut normalized, ch)
+        count += 1
+    }
+    if (normalized.is_empty() && !std.text.split_whitespace(label).is_empty()) || count > 76 || normalized.contains("@") {
+        return .Err("label must be a single-line description of at most 76 characters without @mentions")
+    }
+    .Ok(move normalized)
+}
+
+pub fn child_continue_label(mut args: ChildControlArgs, status: str = "") -> Result<(),str> {
+    if args.label is .Some(value) {
+        let normalized = child_label(value)?
+        if (status == "queued" || status == "running" || status == "awaiting_approval") &&
+           std.text.split_whitespace(args.instructions).is_empty() {
+            return .Err("label requires nonblank instructions while the agent is queued or running; it was not changed")
+        }
+        args.label = .Some(move normalized)
+    }
+    .Ok(())
+}
+
+pub enum ChildIntervention {
+    Queued,
+    Steer,
+    Resume(u64),
+}
+
+pub fn child_continue_action(args: ChildControlArgs, entry: ChildSnapshot, remaining_depth: u64, fallback: u64 = CHILD_WAIT_SECONDS) -> Result<ChildIntervention,str> {
+    let run = entry.run
+    let view = entry.view
+    if view.lifecycle_restricted { return .Err("This host lifecycle turn cannot continue child work.") }
+    if view.local {
+        if run.status == "queued" { return .Ok(.Queued) }
+        if run.status == "running" || run.status == "awaiting_approval" {
+            if std.text.split_whitespace(args.instructions).is_empty() { return .Err("instructions required to steer a running agent") }
+            return .Ok(.Steer)
+        }
+    }
+    if view.recovery && !child_resumable(run, view) {
+        return .Err("A host lifecycle notice may continue only completed or turn_limit children; obtain explicit user confirmation in a subsequent turn to restart interrupted, cancelled, or failed work.")
+    }
+    if run.status == "running_elsewhere" && !args.force {
+        return .Err("agent may still be running on another process; pass force:true to risk duplicate side effects")
+    }
+    if run.status == "failed" && !child_resumable(run, view) {
+        return .Err("failed agent has no saved assistant/tool history; call spawn_agent again")
+    }
+    let budget = child_continue_budget(args, fallback)?
+    if remaining_depth < 1 { return .Err("spawn depth budget exhausted (this agent may spawn 0 more levels)") }
+    .Ok(.Resume(budget))
+}
+
+priv fn child_label_retry(args: ChildControlArgs) -> str {
+    if args.label is .Some(label) { return " The label was NOT changed; include \"label\":${std.json.encode(label)} when retrying." }
+    ""
+}
+
+// A queued intervention has not reached a child turn. A label changes only
+// after an acknowledged running steer or a newly admitted generation.
+pub fn child_queued_receipt(entry: ChildSnapshot, args: ChildControlArgs) -> str {
+    if std.text.split_whitespace(args.instructions).is_empty() { return child_receipt(entry.run, entry.view) }
+    let view = entry.view.clone()
+    view.intervention_disposition = "undelivered"
+    let next = "The agent has not started; your instructions were NOT delivered. Retry the correction with continue_agent once it is running.${child_label_retry(args)}"
+    let fields = child_receipt_fields(entry.run, view, false, next)
+    "{${std.text.join(fields, ",")}}"
+}
+
+pub fn child_resume_receipt(entry: ChildSnapshot, prior_status: str) -> str {
+    let fields = child_receipt_fields(entry.run, entry.view, false)
+    if prior_status == "running_elsewhere" {
+        child_string(mut fields, "warning", "possible duplicate side effects: another process may still be running")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+pub fn child_steering_receipt(entry: ChildSnapshot, args: ChildControlArgs, steering_id: str, disposition: str) -> str {
+    let fields: Vec<str> = []
+    child_string(mut fields, "agent_id", entry.run.agent_id, false)
+    child_string(mut fields, "status", entry.run.status, false)
+    child_string(mut fields, "steering_id", steering_id, false)
+    child_string(mut fields, "intervention_disposition", disposition, false)
+    child_boolean(mut fields, "resumable", false)
+    child_metadata(mut fields, entry.run, entry.view)
+    child_string(mut fields, "provider_activity", entry.view.provider_activity)
+    if disposition == "queued" && args.label is .Some(label) { child_string(mut fields, "pending_label", label, false) }
+    let next = if disposition == "undelivered" {
+        "instruction was NOT delivered; call continue_agent({\"agent_id\":${std.json.encode(entry.run.agent_id)},\"instructions\":${std.json.encode(args.instructions)}}) again after the agent stops${child_label_retry(args)}"
+    } else { child_running_next(entry.run, entry.view) }
+    child_string(mut fields, "next", next, false)
+    child_sorted_row(mut fields)
+}
+
+test "child lifecycle any selects oldest eligible result and peek never collects" {
+    let first = session.AgentRun { agent_id: "first", parent_session_id: "p", agent_name: "dev", status: "completed", output: "later", last_activity: "2026-01-01T01:00:00.9Z" }
+    let second = session.AgentRun { agent_id: "second", parent_session_id: "p", agent_name: "dev", status: "failed", error: "earlier", last_activity: "2026-01-01T01:00:00Z" }
+    let entries = [ChildSnapshot { run: move first }, ChildSnapshot { run: move second }]
+    let args = child_wait_args(r#"{"agent_ids":["first","second"],"mode":"peek"}"#).value()?
+    let _ = child_wait_budget(mut args).value()?
+    let peek = child_wait_result(args, entries)
+    assert peek.collect.is_empty() && !peek.content.contains("earlier") && !peek.content.contains("later")
+    args.mode = "collect"
+    args.return_when = "any"
+    let any = child_wait_result(args, entries)
+    assert any.collect == [1] && any.content.contains("earlier") && !any.content.contains("later")
+    args.return_when = "all"
+    args.fail_fast = true
+    assert child_wait_ready(args, entries)
+    assert child_wait_result(args, entries).collect == [0, 1]
+}
+
+test "child lifecycle rejects unsafe steering labels and preserves pending label" {
+    assert child_label("\t Second\npass  ").value()? == "Second pass"
+    assert child_label("ask @jarvis").is_err()
+    let args = child_control_args(r#"{"label":"New","instructions":" "}"#).value()?
+    assert child_continue_label(mut args, "running").is_err()
+    args.instructions = "switch"
+    let _ = child_continue_label(mut args, "running").value()?
+    let entry = ChildSnapshot { run: session.AgentRun { agent_id: "child", parent_session_id: "p", agent_name: "dev", status: "running", label: "Original" }, view: ChildView { local: true } }
+    let raw = child_steering_receipt(entry, args, "st1", "queued")
+    assert raw.contains(r#""label":"Original""#) && raw.contains(r#""pending_label":"New""#)
+}
+
+
+test "child lifecycle watch rejection and queued correction cannot collect or rename" {
+    let args = child_wait_args(r#"{"agent_ids":["child"],"mode":"watch","note":"later"}"#).value()?
+    let _ = child_wait_budget(mut args).value()?
+    assert child_watch_check(args, false, false, true) == .Err("wait_agent watch mode requires durable session storage; use collect or peek on this host")
+    assert child_watch_check(args, false, true, false) == .Err("wait_agent watch mode is unavailable on this host because it has no automatic parent wake; use collect or peek")
+    let row = ChildSnapshot { run: session.AgentRun { agent_id: "child", parent_session_id: "p", agent_name: "dev", status: "queued", label: "Original" }, view: ChildView { local: true } }
+    let result = child_watch_result(args, [row.clone()], "watch-id", "pending")
+    assert result.contains(r#""watch_status":"pending""#) && result.contains(r#""status_only":true"#) && !result.contains(r#""output""#)
+    let control = child_control_args(r#"{"agent_id":"child","instructions":"try again","label":"Pending label"}"#).value()?
+    let queued = child_queued_receipt(row, control)
+    assert queued.contains(r#""label":"Original""#) && queued.contains(r#""intervention_disposition":"undelivered""#)
+    assert queued.contains("The label was NOT changed") && !queued.contains("pending_label")
+}

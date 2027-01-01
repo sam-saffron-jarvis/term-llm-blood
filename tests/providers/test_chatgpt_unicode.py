@@ -210,7 +210,7 @@ def main():
             assert len(g.requests) == 1, g.requests
             body = g.requests[0]
             assert body.get("model") == "gpt-6.2-sol", body.get("model")
-            assert body.get("reasoning") == {"effort": "medium"}, (
+            assert body.get("reasoning") == {"effort": "medium", "summary": "auto"}, (
                 body.get("reasoning"))
             assert body.get("stream") is True, body.get("stream")
             assert body.get("store") is False, body.get("store")

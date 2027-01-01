@@ -4,7 +4,7 @@
 #include "internal/app/serve/jobs/jobs.h"
 
 /* The Go migration validates the rewritten plan, not an activated proxy. The
- * runtime's px_rule/px_name have different grammars. Do not interpret paths,
+ * runtime's proxy_rule/proxy_name have different grammars. Do not interpret paths,
  * look up accounts or resolve destinations/headers during this upgrade. */
 static int alnum_ascii(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');

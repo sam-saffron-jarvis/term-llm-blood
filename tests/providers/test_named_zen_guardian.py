@@ -79,7 +79,7 @@ def check(fx):
         if body:
             assert body['model'] == MODEL and body['stream'] is True
     output = receipt(fx.trace[-1][-1]['messages'], 'call_review', 'write_file', args)
-    assert 'Guardian: denied' in output
+    assert 'Error [PERMISSION_DENIED]: guardian denied this action:' in output
     fx.trace.clear()
 
 

@@ -170,7 +170,7 @@ skills:
     def ask(self, label, expected, *, error=None, tools='none', pin=f'{NAME}:{SELECTOR}', **settings):
         self.configure(**settings)
         result = subprocess.run(
-            [self.binary, 'ask', '--text', '--no-spinner', '--no-session', '--no-search',
+            [self.binary, 'ask', '--porcelain', '--no-spinner', '--no-session', '--no-search',
              '--tools', tools, '--skills', 'none', '--approval', 'prompt', '-p', pin,
              *(['@developer'] if settings.get('role') is not None else []), PROMPT],
             cwd=self.workspace, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
@@ -279,7 +279,7 @@ def approvals(fx):
     assert not first.get('tools') and state() == before
     first, follow = fx.ask('a write proposal without interactive approval is denied', (*BOUND, POST),
                            tools='write_file', turns=[write, stream(resp(REPLY))])
-    assert [tool['name'] for tool in first['tools']] == ['write_file']
+    assert sorted(tool['name'] for tool in first['tools']) == ['manage_workspace', 'write_file']
     receipt, = [item for item in follow['input'] if item.get('type') == 'function_call_output']
     assert receipt['call_id'] == ident and 'interactive approval required' in receipt['output'].lower()
     assert state() == before

@@ -17,7 +17,7 @@ from opencode_fixture import resp, rcall
 
 DISCOVERY = '/_proxy/client/v2/providers'
 CAP = 1234
-ARGS = {'path': 'observation-b8i.txt', 'start_line': 2, 'end_line': 2}
+ARGS = {'path': 'observation-copilot.txt', 'start_line': 2, 'end_line': 2}
 
 
 def chat_events(model, call_id, parts):
@@ -29,7 +29,7 @@ def chat_events(model, call_id, parts):
         return [chunk({'role': 'assistant', 'content': parts[0]}),
                 *[chunk({'content': part}) for part in parts[1:]], chunk({}, 'stop')]
     args = json.dumps(ARGS)
-    split = args.index('b8i') + 1
+    split = args.index('copilot') + 1
     return [chunk({'role': 'assistant', 'tool_calls': [{'index': 0, 'id': call_id, 'type': 'function',
              'function': {'name': 'read_file', 'arguments': args[:split]}}]}),
             chunk({'tool_calls': [{'index': 0, 'function': {'arguments': args[split:]}}]}),
@@ -46,7 +46,7 @@ def responses_events(call_id, parts):
     done['response']['id'] = 'resp_' + call_id
     item, = done['response']['output']
     args = item['arguments']
-    split = args.index('b8i') + 1
+    split = args.index('copilot') + 1
     return [
         {'type': 'response.output_item.added', 'output_index': 0,
          'item': {**item, 'status': 'in_progress', 'arguments': ''}},
@@ -209,7 +209,7 @@ skills:
         return Peer
 
     def argv(self):
-        return [str(self.binary), 'ask', '--text', '--no-search', '--no-session', '--approval', 'prompt',
+        return [str(self.binary), 'ask', '--porcelain', '--no-search', '--no-session', '--approval', 'prompt',
                 '--tools', 'read_file', '--max-output-tokens', '4096', '-p', 'copilot:' + self.model, self.prompt]
 
     def ask(self):
@@ -240,4 +240,4 @@ if __name__ == '__main__':
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
     journey(Path(sys.argv[1]), 'gpt-4.1', 'chat/completions')
     journey(Path(sys.argv[1]), 'gpt-5.4', 'responses')
-    print('PASS B8i standalone delegated Copilot: both scoped streams and actual read_file replay (loopback only)')
+    print('PASS: standalone delegated Copilot: both scoped streams and actual read_file replay (loopback only)')

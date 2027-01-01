@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse a two-worker edit on the public B1 Git tree; use a full Git clone.
+"""Rehearse a two-worker edit on the public workspace reader Git tree; use a full Git clone.
 
 Run with python3 -B tests/parity/builders_repository.py /absolute/path/to/term-llm.
 The fixture supplies deterministic model replies over loopback. The actual CLI
@@ -12,14 +12,14 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from builders_fixture import (B2Fixture, WORKSPACE, approve_build, calls, has_result,
+from builders_fixture import (BuildersFixture, WORKSPACE, approve_build, calls, has_result,
                         last_user, opt_in, replay, scratch_empty, workspace_bytes)
 import test_builders_journey as journey
 
 REV = '76df9f282a39462c7587376c0de730bbcd019cb5'
-SRC = 'src/b1_profile.blood'
+SRC = 'src/profile.blood'
 OLD = 'worker profile permits no approved workspace readers'
-CHECKER = '''line = open("src/b1_profile.blood").read().splitlines()[34]
+CHECKER = '''line = open("src/profile.blood").read().splitlines()[34]
 assert "if readers.is_empty()" in line and "worker profile permits" not in line
 print(line.split(chr(34))[1])
 '''
@@ -53,7 +53,7 @@ class Repository(journey.Concurrent):
 
 def run(binary):
     scenario = Repository()
-    with B2Fixture(binary, scenario.reply) as fixture:
+    with BuildersFixture(binary, scenario.reply) as fixture:
         scenario.fixture = fixture
         source = fixture.cwd / WORKSPACE
         source.mkdir()
@@ -62,7 +62,7 @@ def run(binary):
         (source / 'test.py').write_text(CHECKER)
         scenario.original = workspace_bytes(source)
         assert scenario.original[SRC].count(OLD.encode()) == 1
-        print('B1 Git tree plus checker:', len(scenario.original), 'files')
+        print('Workspace reader Git tree plus checker:', len(scenario.original), 'files')
         with fixture.launch(rows=40, cols=160) as tty:
             opt_in(tty, fixture)
             tty.send((scenario.question + '\r').encode())

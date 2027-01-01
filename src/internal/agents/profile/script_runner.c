@@ -283,7 +283,7 @@ static bool snapshot(const char *root, const char *key, const char *script,
     size_t total = 0;
     unsigned char digest[32];
     unsigned int n;
-    dest = memfd_create("b4a-approved-python", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    dest = memfd_create("approved-python", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     hash = EVP_MD_CTX_new();
     if (dest < 0 || !hash || EVP_DigestInit_ex(hash, EVP_sha256(), NULL) != 1 ||
         !copy_source(dir, leaf, 0, uid, dest, hash, &total, main_stat) ||

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check TTY Ctrl-C: python3 -B tests/ask/test_stream_control.py ./term-llm."""
 
+import json
 import os
 import pty
 import re
@@ -68,11 +69,27 @@ for stage, start in (('pending', STALL), ('streaming', 0)):
         # One typed key only; no Enter, external kill, or PTY hangup.
         s.send(b'\x03')
         status = s.finish(timeout=EXIT_LIMIT)
-        assert status in (0, 1, 130, -signal.SIGINT), (stage, status, s.text)
+        assert status == 0, (stage, status, s.text)
         assert len(s.requests) == 1, (stage, s.requests)
         assert LATE not in s.text, (stage, s.text)
         if stage == 'pending':
             assert FIRST not in s.text, (stage, s.text)
         assert_terminal_restored(s, before, stage)
 
-print('OK: TTY Ctrl-C promptly exits pending and streaming ask and leaves a sane terminal')
+# The pinned ask runner treats both signals as normal completion, including
+# its machine-readable stream. They do not turn a pending request into an error.
+for sig in (signal.SIGINT, signal.SIGTERM):
+    for args in (['--no-session'], ['--no-session', '--json']):
+        with Ask(args=args, turns=[[LATE]], start=STALL) as s:
+            wait_for_request(s)
+            os.kill(s.pid, sig)
+            assert s.finish(timeout=EXIT_LIMIT) == 0, (sig, s.text, s.stderr)
+            assert not s.stderr, (sig, s.stderr)
+            if '--json' in args:
+                events = [json.loads(row) for row in s.stdout.splitlines()]
+                assert [event['type'] for event in events] == ['session.started', 'stats', 'done'], (sig, events)
+                assert events[1]['llm_calls'] == 0, (sig, events)
+            else:
+                assert not s.stdout, (sig, s.stdout)
+
+print('OK: TTY Ctrl-C and process signals promptly stop ask without an error')

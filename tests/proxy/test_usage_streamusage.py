@@ -11,10 +11,10 @@ from proxy_fixture import Proxy
 
 CHUNKS = (
     b'event: response.output_text.delta\r\ndata: {"type":"response.output_text.delta",',
-    b'"delta":"synthetic-a24-delta"}\r\n\r\nevent: response.completed\r\nda',
+    b'"delta":"synthetic-delta"}\r\n\r\nevent: response.completed\r\nda',
     b'ta: {"type":"response.com',
     b'pleted","response":{"status":"completed","usage":{"input_tokens":1',
-    b'7,"output_tokens":5,"total_tokens":22,"extra":"synthetic-a24-extra"}}}\r\n\r',
+    b'7,"output_tokens":5,"total_tokens":22,"extra":"synthetic-extra"}}}\r\n\r',
     b'\n',
 )
 
@@ -45,7 +45,7 @@ def check(binary):
     with p:
         token = p.issue()["token"]
         with closing(HTTPConnection("127.0.0.1", p.port, timeout=5)) as conn:
-            conn.request("POST", "/local/responses", json.dumps({"stream": True, "input": "synthetic-a24-input"}),
+            conn.request("POST", "/local/responses", json.dumps({"stream": True, "input": "synthetic-input"}),
                          {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
             response = conn.getresponse()
             assert response.status == 200, response.status
@@ -63,7 +63,7 @@ def check(binary):
         usage = row["usage"]["usage"]
         for key, value in {"input": 17, "output": 5, "total": 22}.items():
             assert type(usage[key]) is int and usage[key] == value, usage
-        assert "synthetic-a24-" not in json.dumps(history), "admin history leaked payload"
+        assert "synthetic-" not in json.dumps(history), "admin history leaked payload"
 
 
 if __name__ == "__main__":

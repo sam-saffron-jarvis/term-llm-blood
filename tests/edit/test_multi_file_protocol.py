@@ -9,7 +9,7 @@ from multi_file_edit_fixture import Fixture
 
 ARGS = ("--diff-format=replace", "-f", "a.txt", "-f", "b.txt", "Update both files")
 FILES = {"a.txt": b"alpha\nomega\n", "b.txt": b"beta\n", "foreign.txt": b"beta\n"}
-FIRST_CHANGE = "A41_FIRST_VALID_CHANGE"
+FIRST_CHANGE = "FIRST_VALID_CHANGE"
 
 
 def block(label, search, replacement):
@@ -23,7 +23,7 @@ def bad_replies():
     tails = {
         "foreign-label": block("foreign.txt", "beta", "FOREIGN"),
         # Both duplicate blocks replay independently, or even in sequence.
-        "duplicate-label": block("a.txt", "omega", "A41_DUPLICATE_CHANGE"),
+        "duplicate-label": block("a.txt", "omega", "DUPLICATE_CHANGE"),
         "missing-final-file-close": second.removesuffix("[/FILE]\n"),
         "trailing-text": "This is not an ABOUT block.\n",
         "text-after-about": second + "[ABOUT]\nComplete.\n[/ABOUT]\nStray text.\n",

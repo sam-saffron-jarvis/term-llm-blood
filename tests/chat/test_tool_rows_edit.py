@@ -39,14 +39,14 @@ def receipt(request, index, args):
     return result['content']
 
 
-def check_collapsed(screen, *args):
+def check_collapsed(screen, *args, with_diff=False):
     rows = [(i, row.strip()) for i, row in enumerate(screen.splitlines())
             if row.strip().startswith(('● edit_file', '○ edit_file'))]
     assert len(rows) == len(args), screen
     for (_, row), call in zip(rows, args):
         assert row.startswith('● edit_file ('), screen
         assert Path(call['path']).name + ')' in row, screen
-    for call in args:
+    for call in (args[:-1] if with_diff else args):
         assert call['old_text'] not in screen and call['new_text'] not in screen, screen
     assert 'Allow edit_file?' not in screen and 'Arguments:' not in screen, screen
     return rows
@@ -93,20 +93,25 @@ def check(binary, root):
             assert edited.read_bytes() == contents(before_second)
             tty.send(b'y')
             result = receipt(fixture.wait_request(3), 2, allow_args)
-            assert result.startswith('Edited file: replaced '), result
+            assert result == f'Edited {edited.resolve()}: replaced 1 lines with 1 lines.', result
             tty.expect(APPROVED)
             tty.expect_idle()
             screen = tty.screen()
             (denied_index, denied_row), (success_index, success_row) = check_collapsed(
-                screen, deny_args, allow_args)
+                screen, deny_args, allow_args, with_diff=True)
             assert 'denied' in denied_row.lower(), screen
             assert not any(status in success_row.lower() for status in (
                 'denied', 'failed', 'cancelled', 'pending', 'running')), screen
             lines = screen.splitlines()
             first_answer = next(i for i, line in enumerate(lines) if DENIED in line)
             second_answer = next(i for i, line in enumerate(lines) if APPROVED in line)
-            assert denied_index < first_answer < success_index < second_answer, screen
-            assert 'Edited file: replaced' not in screen, screen
+            diff_header = next(i for i, line in enumerate(lines) if f"Edit: {edited.resolve()}" in line)
+            assert denied_index < first_answer < success_index < diff_header < second_answer, screen
+            assert f"2- {before_second}" in screen and f"2+ {after_second}" in screen, screen
+            assert f"Edit: {refused.resolve()}" not in screen, screen
+            # The native comparison is a presentation event, not model text.
+            assert f"2- {before_second}" not in json.dumps(fixture.requests[3]), fixture.requests[3]
+            assert result not in screen, screen
             assert refused.read_bytes() == contents(before_first)
             assert edited.read_bytes() == contents(after_second)
             tty.send(b'/quit\r')
@@ -119,6 +124,6 @@ def check(binary, root):
 if __name__ == '__main__':
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
-    with TemporaryDirectory(prefix='a10-edit-') as temporary:
+    with TemporaryDirectory(prefix='edit-') as temporary:
         check(sys.argv[1], Path(temporary).resolve())
     print('OK: collapsed edit_file rows persist and reflect the denied and approved file states')

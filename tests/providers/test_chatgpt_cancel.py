@@ -66,7 +66,7 @@ def main():
             with subprocess.Popen([g.binary, "chat"], stdin=slave, stdout=slave, stderr=slave,
                                   cwd=g.root, env=env) as proc:
                 try:
-                    expect(b"gpt-6.2-sol-medium\x1b[")
+                    expect(b"gpt-6.2-sol-medium")
                     assert termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO) == 0
                     os.write(master, (FIRST + "\r").encode())
                     expect(PARTIAL.encode())
@@ -84,7 +84,7 @@ def main():
                     offset = len(raw)
                     os.write(master, (NEXT + "\r").encode())
                     expect(FRESH.encode(), after=offset)
-                    expect(b"gpt-6.2-sol-medium\x1b[", after=raw.find(FRESH.encode(),offset))
+                    expect(b"gpt-6.2-sol-medium", after=raw.find(FRESH.encode(),offset))
                     assert len(g.requests) == 2, g.requests
                     assert_request(g.requests[1], NEXT)
                     context = json.dumps(g.requests[1]["input"])

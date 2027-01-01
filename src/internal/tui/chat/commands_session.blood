@@ -1,0 +1,133 @@
+namespace tui.chat
+
+// Launch capabilities and active work belong to the original session. Keep
+// queued input and its held draft there instead of routing it to a new thread.
+priv fn session_change_warning(s: app.chat.State, stops_cells: bool = false) -> str needs { mcp.Native, codemode.Native, swarm.Native } {
+    if s.busy || (!stops_cells && codemode.has_chat_cells(s)) || !session.continuity.branch_idle(s) {
+        return "Wait for active work to finish before switching sessions."
+    }
+    if !s.queued.is_empty() || !s.held.is_empty() {
+        return "Wait for queued messages before switching sessions."
+    }
+    if s.continuity_state.fault { return session.continuity.DISK_WARNING.clone() }
+    if !s.session_db.is_empty() {
+        for i in 1..s.history.len() {
+            let user = s.history[i - 1]
+            let reply = s.history[i]
+            if user.role == "user" && reply.role == "assistant" && !reply.failed && user.saved_user.is_empty() && !user.authored.is_empty() {
+                return "warning: A turn is not saved. Export the conversation before restarting chat."
+            }
+        }
+    }
+    ""
+}
+
+priv fn fresh_session(mut s: app.chat.State, call: SlashCall) -> CommandResult
+needs { mcp.Native, codemode.Native, swarm.Native, session.Native } {
+    // A fresh session stops its own cells below, so they do not block it.
+    let warning = session_change_warning(s, true)
+    if !warning.is_empty() { s.notice = warning.clone(); return .Handled }
+    if !s.attached.is_empty() {
+        s.notice = "Send or remove attachments before starting a new session."
+        return .Handled
+    }
+    agents.profile.off(mut s)
+    tools.agentrun.background_idle_clear(mut s)
+    codemode.chat_lifecycle_stop(mut s, true)
+    codemode.reset_chat_code(mut s)
+    let _ = tools.local_native("clear", "{}")
+    let name = call.name
+    let _ = app.chat.chat_command(mut s, "/$name")
+    s.system = s.session_system.clone()
+    app.chat.reset_session_model_controls(mut s)
+    s.guard = guardian.State {}
+    s.notice = "Started a new session."
+    .Fresh
+}
+
+priv fn session_export_path(args: [str]) -> str needs { std.sys.Clock } {
+    if !args.is_empty() { return std.text.join(args.to_vec(), " ") }
+    let stamp = app.ask.stamp()
+    let date = stamp[0..10]
+    let clock = stamp[11..19].clone().replace(":", "-")
+    "chat-export-${date}_$clock.md"
+}
+
+priv fn session_export(mut s: app.chat.State, args: [str]) needs { std.sys.Clock, std.sys.Fs } {
+    if s.history.is_empty() { s.notice = "No messages to export."; return }
+    let path = session_export_path(args)
+    let history: Vec<app.chat.Msg> = []
+    for entry in s.history {
+        if entry.role != "user" && entry.role != "assistant" { continue }
+        let message = entry.clone()
+        // `text` may be the provider prompt with embedded file bytes; export
+        // only what the user typed. Restored users have projected text only.
+        if message.role == "user" && !message.authored.is_empty() { message.text = message.authored.clone() }
+        history.push(move message)
+    }
+    s.notice = match app.chat.export(history.view_of(), path) {
+        .Ok(_) => "Exported conversation to ${app.chat.command_label(path)}.",
+        .Err(message) => message.clone(),
+    }
+}
+
+priv fn handle_session(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str>
+needs { session.Native, std.sys.Env, std.sys.Fs, std.sys.Clock, mcp.Native, codemode.Native, swarm.Native, image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } {
+    match call.name {
+        "new" | "clear" => {
+            // A shortcut can run while an unrelated draft is in the composer.
+            if s.edit.text.trim() != call.input && !s.edit.text.is_empty() {
+                s.notice = "Draft kept. Submit /new or /clear to start a new session."
+                return .Ok(.Handled)
+            }
+            if ctx.active_children {
+                s.notice = "Wait for active work to finish before starting a new session."
+                return .Ok(.Handled)
+            }
+            if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+            return .Ok(fresh_session(mut s, call))
+        },
+        "save" => {
+            app.chat.name_saved(mut s, call.raw_args)
+            if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+        },
+        "title" => {
+            app.chat.set_saved_title(mut s, call.raw_args)
+            if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+        },
+        "autotitle" => {
+            if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+            session_autotitle(mut s, ctx)?
+        },
+        "export" => {
+            session_export(mut s, call.args.view_of())
+            if s.edit.text.trim() == call.input { edit_discard(mut s.edit) }
+        },
+        "resume" | "tree" => {
+            // Keep same-launch command recall, but never replace the draft
+            // when another entry point opened the modal.
+            // Same-launch command recall predates the registry. Its dispatcher
+            // may already have consumed the submitted line, but not a draft.
+            if s.edit.text.is_empty() { edit_replace(mut s.edit, 0, 0, call.input) }
+            if s.edit.text.trim() == call.input { remember(mut s.edit) }
+            let prior_id = s.session_id.clone()
+            let was_advanced = s.background_enabled
+            if call.name == "resume" {
+                let selector = call.args.get_cloned(0) ?? ""
+                saved_resume_command(mut s, selector)
+            } else { saved_tree_command(mut s, call.raw_args) }
+            if prior_id != s.session_id { codemode.chat_lifecycle_stop(mut s, true) }
+            if was_advanced && !s.background_enabled { tools.agentrun.background_reset() }
+            agents.profile.saved_consent_switch(mut s, prior_id)
+        },
+        _ => {},
+    }
+    .Ok(.Handled)
+}
+
+test "chat export uses a timestamp by default and joins supplied path fields" {
+    provide { std.sys.Clock.Fixed } {
+        assert session_export_path([]) == "chat-export-1970-01-01_00-00-00.md"
+        assert session_export_path(["my", "notes.md"]) == "my notes.md"
+    }
+}

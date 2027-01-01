@@ -13,7 +13,7 @@ PROMPT = "Check the synthetic fare fixture once."
 ANSWER = "The fare fixture was checked."
 DRAFT = "Keep this exact draft through both redraws."
 NEXT_ANSWER = "The preserved draft arrived."
-CANARY = "A10_REDRAW_FILE_CONTENT_60b5"
+CANARY = "REDRAW_FILE_CONTENT_60b5"
 TRACE = f"Output: 1: {CANARY}"
 COMPACT = re.compile(
     r"^\s*● read_file \((?:[^)]*/)?fare\.rb\)(?:\s+\(CTRL\+e to expand\))?\s*$"
@@ -38,7 +38,7 @@ def check_screen(tty, *, expanded, drafting):
 
 
 def check(binary):
-    with TemporaryDirectory(prefix="a10-redraw-") as temp:
+    with TemporaryDirectory(prefix="redraw-") as temp:
         with OfflineChat(binary, Path(temp).resolve(), rows=28, cols=140) as fixture:
             fare = fixture.cwd / "fare.rb"
             fare.write_text(CANARY + "\n", encoding="utf-8")
@@ -71,12 +71,13 @@ def check(binary):
                 assert len(fixture.requests) == 2, fixture.requests
 
                 # Submitting verifies the visible draft was preserved in editor state.
-                # The new turn must not replay the old call, receipt, or display row.
+                # The old call and receipt stay in context but must not execute
+                # again or insert another visible row.
                 tty.send(b"\r")
                 messages = fixture.wait_request(2)["messages"]
-                assert all(not m.get("tool_calls") and not m.get("tool_call_id") for m in messages), messages
-                assert [(m["role"], m["content"]) for m in messages if m["role"] != "system"] == [
-                    ("user", PROMPT), ("assistant", ANSWER), ("user", DRAFT),
+                assert messages == continuation["messages"] + [
+                    {"role": "assistant", "content": ANSWER},
+                    {"role": "user", "content": DRAFT},
                 ], messages
                 tty.expect(NEXT_ANSWER)
                 tty.expect_idle()

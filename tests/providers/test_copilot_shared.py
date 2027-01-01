@@ -28,13 +28,13 @@ from test_web_agent_controls import events, finish, request, text_of
 PROVIDER = 'copilot'
 CHAT_MODEL = 'gpt-4.1'
 RESPONSE_MODEL = 'gpt-5.4'
-TOKEN = 'synthetic-b8i-shared-proxy-token'
+TOKEN = 'synthetic-shared-proxy-token'
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/custom/copilot'
 CATALOG = MOUNT + '/models'
 REVIEW_MODEL = 'fixture-policy-reviewer'
 REVIEW = '/review/v1/chat/completions'
-REVIEW_AUTH = 'synthetic-b8i-guardian-key'
+REVIEW_AUTH = 'synthetic-guardian-key'
 
 
 def response_tool(name, args, call_id):
@@ -328,7 +328,7 @@ def check_guardian(fx):
         (REVIEW, answer(json.dumps(VERDICT))),
         (fx.endpoint, resp(denied)),
     ])
-    args = [str(fx.binary), 'chat', '--no-session', '--skills', 'none', '--tools', 'write_file',
+    args = [str(fx.binary), 'chat', '--no-session', '--no-search', '--skills', 'none', '--tools', 'write_file',
             '--approval', 'auto', '-p', PROVIDER + ':' + fx.model]
     with Chat(args, fx.env, fx.workspace) as tty:
         tty.expect('Type a message', idle_model=fx.model, timeout=5)
@@ -336,11 +336,13 @@ def check_guardian(fx):
         tty.expect(denied, idle_model=fx.model, timeout=7)
         initial, review, followup = fx.take(fx.endpoint, REVIEW, fx.endpoint)
         assert not target.exists()
-        assert [tool['name'] for tool in initial['tools']] == ['write_file']
+        assert sorted(tool['name'] for tool in initial['tools']) == ['manage_workspace', 'write_file']
         assert START in json.dumps(review['messages']) and not review.get('tools')
         assert START not in json.dumps(followup)
         receipt, = [item for item in followup['input'] if item['type'] == 'function_call_output']
-        assert receipt['call_id'] == 'call_denied' and 'Guardian: denied' in receipt['output']
+        assert receipt['call_id'] == 'call_denied'
+        denial = 'Error [PERMISSION_DENIED]: guardian denied this action: ' + VERDICT['rationale']
+        assert receipt['output'].startswith(denial), receipt
         fx.streams.append((fx.endpoint, resp(repeated)))
         tty.send('Recheck the selected policy.')
         tty.expect(repeated, idle_model=fx.model, timeout=7)

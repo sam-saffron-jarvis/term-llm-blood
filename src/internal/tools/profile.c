@@ -66,7 +66,7 @@ static int reopen_file(int pinned) {
     return term_mac_reopen(pinned, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 #else
     char path[PATH_MAX];
-    lt_exec_fd_path(pinned, path);
+    tool_exec_fd_path(pinned, path);
     return open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 #endif
 }
@@ -76,7 +76,7 @@ static bool text_control(const unsigned char *p) {
            (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f);
 }
 
-char *lt_profile(const char *name, const char **err) {
+char *tool_profile(const char *name, const char **err) {
     if (!name_ok(name, 64)) { *err = "invalid agent name"; return NULL; }
     int pinned = installed_file(name, "", "system.md");
     if (pinned < 0) {
@@ -126,13 +126,13 @@ fail:
     return NULL;
 }
 
-LT_TOOL(initiate_handover) {
-    const char *name = lt_str(args, "agent");
+TOOL_HANDLER(initiate_handover) {
+    const char *name = tool_str(args, "agent");
     if (!name || strlen(name) != json_string_length(json_object_get(args, "agent"))) {
         *err = "invalid agent name";
         return NULL;
     }
-    char *system = lt_profile(name, err);
+    char *system = tool_profile(name, err);
     if (!system) return NULL;
     char *persona = strdup(name);
     char *result = strdup("{\"status\":\"confirmed\"}");
@@ -143,10 +143,10 @@ LT_TOOL(initiate_handover) {
         *err = "out of memory";
         return NULL;
     }
-    free(lt_persona);
-    free(lt_system);
-    lt_persona = persona;
-    lt_system = system;
+    free(tool_persona);
+    free(tool_system);
+    tool_persona = persona;
+    tool_system = system;
     return result;
 }
 
@@ -191,9 +191,9 @@ static const char *script_text(char *text) {
     return text;
 }
 
-LT_TOOL(run_agent_script) {
-    const char *name = lt_persona ? lt_persona : "default";
-    const char *script = lt_str(args, "script");
+TOOL_HANDLER(run_agent_script) {
+    const char *name = tool_persona ? tool_persona : "default";
+    const char *script = tool_str(args, "script");
     if (!name_ok(name, 64) || !name_ok(script, 128) ||
         strlen(script) != json_string_length(json_object_get(args, "script"))) {
         *err = "invalid installed script name";
@@ -223,11 +223,11 @@ LT_TOOL(run_agent_script) {
     }
     // Execute the checked inode, not a path that could have been replaced.
     char path[PATH_MAX];
-    lt_exec_fd_path(fd, path);
+    tool_exec_fd_path(fd, path);
     argv[0] = path;
     char *out = NULL, *errors = NULL, *result = NULL;
     int status = 0;
-    int rc = lt_exec_profile(fd, argv, (int)seconds, SCRIPT_OUTPUT_LIMIT,
+    int rc = tool_exec_profile(fd, argv, (int)seconds, SCRIPT_OUTPUT_LIMIT,
                      &out, &errors, &status, err);
     close(fd);
     if (rc == 0) {

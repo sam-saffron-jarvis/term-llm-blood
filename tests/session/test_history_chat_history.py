@@ -83,7 +83,8 @@ with Chat(args=("--session-db", DB_NAME),
     show(chat.root, first_id, TURNS[:1])
 
     chat.send(f"/system {SYSTEM_MARKER}\r")
-    chat.expect("System prompt updated.")
+    # Pinned Go cmdSystem uses this notice and preserves the full short prompt.
+    chat.expect(f"System prompt set for this session: {SYSTEM_MARKER}")
     submit(chat, 1)
     assert listed_ids(chat.root) == [first_id]
     before_reset = show(chat.root, first_id, TURNS[:2])

@@ -5,6 +5,19 @@ priv const BRIDGE_WRITERS: str = "edit_file,write_file"
 priv const BRIDGE_SESSION: str = "session_search,session_read"
 priv const BRIDGE_SKILLS: str = "activate_skill,read_skill_resource"
 
+// Concrete builtin tools with CodeModeExposure.Allowed in the Go registry.
+// Selection alone is not authority: caller must supply the live registered
+// descriptors and recheck membership before dispatching through host policy.
+priv const BRIDGE_NATIVE: str = "read_file,write_file,edit_file,unified_diff,shell,grep,glob,view_image,show_media,image_generate,spawn_agent,wait_agent,continue_agent,cancel_agent,list_agents,queue_agent,wait_for_jobs,run_agent_script,update_plan,web_search,read_url"
+
+pub fn bridge_native_names(local_names: str) -> str {
+    let names: Vec<str> = []
+    for name in local_names.split(",") {
+        if tools.local_contains(BRIDGE_NATIVE, name) { names.push(name.clone()) }
+    }
+    std.text.join(names, ",")
+}
+
 // Intersect the effective installed profile with the narrow bridge surface.
 // Never expose shell, legacy memory, media, delegation, workspace management,
 // MCP, or cells themselves as ordinary JS bindings.
@@ -32,42 +45,43 @@ priv fn bridge_dispatch_names(profile: agents.profile.AgentProfile, local_names:
 
 // Compile descriptors from the same live schemas supplied to the provider.
 // This is discovery only; native dispatch validates the original schema.
-priv fn bridge_dispatch_describe(local_defs: str, skill_defs: str, names: str) -> Result<str,str>
-fails { std.json.Bad, std.Malformed } {
+pub fn bridge_dispatch_describe(sources: [str], names: str, remote_names: Option<str> = .None) -> Result<str,str>
+needs { mcp.Native } fails { std.json.Bad, std.Malformed } {
     let invalid = "Invalid bridge tool catalog"
-    let seen = ""
-    let out = "["
-    for source in [local_defs.clone(),skill_defs.clone()] {
+    let descriptors = std.BTreeMap.new<str,str>()
+    for i in 0..sources.len() {
+        let source = sources[i]
         if source.is_empty() { continue }
+        let remote = remote_names.is_some() && i + 1 == sources.len()
+        let exact = if remote { (remote_names ?? "").clone() } else { names.clone() }
         let array = std.json.Cursor.new(source)
         if array.kind()? != .Array { return .Err(invalid) }
         while (array.next_elem()?) is .Some(tool) {
             let fun = tool.field("function")?
             let name = fun.field("name")?.as_str()?
-            if !tools.local_contains(names,name) { continue }
-            if tools.local_contains(seen,name) { return .Err(invalid) }
+            if !tools.local_contains(exact,name) || (!remote && tools.local_contains(remote_names ?? "",name)) { continue }
+            if descriptors.contains(name) { return .Err(invalid) }
             let params = fun.field("parameters")?
             if params.kind()? != .Object { return .Err(invalid) }
             let schema = std.text.from_utf8_slice(params.raw()?)?
-            let label = std.json.encode(name)
-            let description = std.json.encode(fun.field("description")?.as_str()?)
-            if !seen.is_empty() { out.push(",") }
-            out.push("{\"name\":$label,\"description\":$description,\"inputSchema\":$schema}")
-            seen = agents.profile.join([seen.clone(), name.clone()])
+            let description = fun.str_or("description", "")?
+            let output = if remote { mcp_bridge_output_schema(name)? } else { "null" }
+            let descriptor = describe_metadata(name, description, schema, output, remote)?
+            descriptors.insert(move name, move descriptor)
         }
     }
     for name in names.split(",") {
-        if !name.is_empty() && !tools.local_contains(seen,name) { return .Err(invalid) }
+        if !name.is_empty() && !descriptors.contains(name) { return .Err(invalid) }
     }
-    out.push("]")
-    .Ok(move out)
+    let ordered = std.BTreeMap.into_values(move descriptors)
+    .Ok("[${std.text.join(ordered, ",")}]")
 }
 
-priv fn bridge_dispatch_catalog(s: app.chat.State) -> Result<str,str> {
+priv fn bridge_dispatch_catalog(s: app.chat.State) -> Result<str,str> needs { mcp.Native } {
     if !bridge_active(s) { return .Err("Code Mode host bridge is not enabled") }
     let .Some(profile) = s.installed_agent_profile else { return .Err("No installed profile is active") }
     let names = bridge_dispatch_names(profile,s.local_names,s.installed_profile_names)
-    bridge_dispatch_describe(s.local_defs,s.installed_profile_defs,names) catch { _ => .Err("Invalid bridge tool catalog") }
+    bridge_dispatch_describe([s.local_defs.clone(),s.installed_profile_defs.clone()],names) catch { _ => .Err("Invalid bridge tool catalog") }
 }
 
 priv fn bridge_dispatch_reply(text: str, failed: bool, timed_out: bool = false) -> str needs { mcp.Native } {
@@ -206,9 +220,9 @@ needs { agents.profile.Native, render.markdown.Parser, mcp.Native, std.sys.Env, 
         .Ok(v) => v,
         .Err(e) => return .Ok(bridge_dispatch_status("Tool error: $e")),
     }
-    defer { if mode == "profile_confirm" { let _ = tools.local_native("b4a_forget", "{}") } }
+    defer { if mode == "profile_confirm" { let _ = tools.local_native("profile_forget", "{}") } }
     if mode == "profile_confirm" && !tools.local_contains(BRIDGE_READERS,name) && !tools.local_contains(BRIDGE_WRITERS,name) {
-        let note = match tools.local_native("b4a_note",request) {
+        let note = match tools.local_native("profile_note",request) {
             .Ok(v) => v,
             .Err(e) => return .Ok(bridge_dispatch_status("Tool error: $e")),
         }
@@ -244,15 +258,19 @@ needs { agents.profile.Native, render.markdown.Parser, mcp.Native, std.sys.Env, 
 }
 
 test "Bridge discovery derives only descriptors selected from active schemas" {
-    let local = r#"[{"type":"function","function":{"name":"shell","description":"shell","parameters":{}}},{"type":"function","function":{"name":"glob","description":"glob","parameters":{"type":"object"}}}]"#
-    assert bridge_dispatch_describe(local,"","glob")? == .Ok(r#"[{"name":"glob","description":"glob","inputSchema":{"type":"object"}}]"#)
-    assert bridge_dispatch_describe(local,"","")? == .Ok("[]")
-    assert (bridge_dispatch_describe(local,"","grep")?).is_err()
-    assert (bridge_dispatch_describe(local,local,"glob")?).is_err()
+    provide { mcp.Native } {
+        let local = r#"[{"type":"function","function":{"name":"shell","description":"shell","parameters":{}}},{"type":"function","function":{"name":"glob","description":"glob","parameters":{"type":"object"}}}]"#
+        let glob = describe_metadata("glob", "glob", r#"{"type":"object"}"#, "null")?
+        assert bridge_dispatch_describe([local.clone()],"glob")? == .Ok("[$glob]")
+        assert bridge_dispatch_describe([local.clone()],"")? == .Ok("[]")
+        assert (bridge_dispatch_describe([local.clone()],"grep")?).is_err()
+        assert (bridge_dispatch_describe([local.clone(),local.clone()],"glob")?).is_err()
+        assert bridge_dispatch_describe([local.clone(),local.clone()],"glob",.Some(""))? == .Ok("[$glob]")
+    }
 }
 
 
-test "Bridge excludes non-admitted B4a tools and honors custom declaration ceilings" {
+test "Bridge excludes non-admitted profile tools and honors custom declaration ceilings" {
     let profile = agents.profile.AgentProfile {
         source: "user", chat_root: "/synthetic", key: "fixture",
         installed_custom_tools: [agents.profile.CustomTool {name: "fixture_echo", description: "fixture", script: "scripts/echo.py", schema: "{}", env: "{}", timeout_seconds: 1},

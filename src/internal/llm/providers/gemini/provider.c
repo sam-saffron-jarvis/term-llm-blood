@@ -312,7 +312,7 @@ static int set_generation(json_t *request, json_t *body) {
     return status;
 }
 
-json_t *pv_gemini_request(json_t *body, json_t *entry) {
+json_t *provider_gemini_request(json_t *body, json_t *entry) {
     (void)entry;
     size_t remaining = GPT_LIMIT;
     if (!json_is_object(body) || validate_json(body, 0, &remaining)) return NULL;
@@ -322,6 +322,16 @@ json_t *pv_gemini_request(json_t *body, json_t *entry) {
         set_generation(request, body)) {
         json_decref(request);
         return NULL;
+    }
+    if (json_is_true(json_object_get(body, "term_native_search"))) {
+        json_t *tools = json_object_get(request, "tools");
+        json_t *options = json_object_get(request, "toolConfig");
+        int failed = tools ? json_array_insert_new(tools, 0, json_pack("{s:{}}", "googleSearch")) :
+            json_object_set_new(request, "tools", json_pack("[{s:{}}]", "googleSearch"));
+        if (failed || (options && json_object_set_new(options, "includeServerSideToolInvocations", json_true()))) {
+            json_decref(request);
+            return NULL;
+        }
     }
     // Gemini selects the model and SSE framing from the endpoint, not the body.
     return request;

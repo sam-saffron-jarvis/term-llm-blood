@@ -20,6 +20,7 @@ pub enum RequestError {
 /// stateless ask images are attached only during Chat Completions encoding.
 pub struct RequestBuilder {
     priv history: app.chat.History,
+    pub conversation_start: str = "",
     priv initial_user_has_text: bool = false,
     priv ask_images: Vec<str> = [],
 }
@@ -78,6 +79,54 @@ pub fn RequestBuilder.push_text(mut b: RequestBuilder, role: str, content: str) 
 /// Current sanitized wire messages array.
 pub fn RequestBuilder.messages_json(b: RequestBuilder) -> str {
     b.history.messages_json()
+}
+
+// Replay only committed child messages. The current profile supplies the
+// system prompt and tool definitions; neither can be restored from history.
+pub fn request_resume_child(system: str, checkpoint: str, instruction: str) -> Result<RequestBuilder,str> {
+    let prior = std.json.decode<Vec<app.chat.HistoryWireMessage>>(checkpoint) catch { _ => return .Err("invalid saved child history") }
+    if prior.is_empty() { return .Err("invalid saved child history") }
+    let b = request_new_with_system(system, "")
+    for msg in prior {
+        match msg.role {
+            "system" => (),
+            "developer" => {
+                if b.conversation_start != "" || !msg.content.starts_with("Conversation started at ") {
+                    return .Err("invalid saved child developer context")
+                }
+                b.conversation_start = msg.content.clone()
+            },
+            "user" => b.push_text("user",msg.content),
+            "assistant" => {
+                let calls: Vec<app.chat.HistoryCall> = []
+                for call in msg.tool_calls {
+                    calls.push(app.chat.HistoryCall { id: call.id.clone(), name: call.function.name.clone(), arguments: call.function.arguments.clone() })
+                }
+                b.push_assistant(msg.content,move calls)
+            },
+            "tool" => b.push_tool_result(msg.tool_call_id,msg.content,msg.is_error ?? false),
+            _ => return .Err("invalid saved child history role"),
+        }
+    }
+    b.push_text("user",instruction)
+    .Ok(move b)
+}
+
+// Do not put old instructions or reasoning in the private replay checkpoint.
+pub fn RequestBuilder.child_checkpoint(b: RequestBuilder) -> str {
+    let prior = std.json.decode<Vec<app.chat.HistoryWireMessage>>(b.messages_json()) catch { _ => return "" }
+    let rows: Vec<app.chat.HistoryWireMessage> = []
+    if b.conversation_start != "" {
+        rows.push(app.chat.HistoryWireMessage { role: "developer", content: b.conversation_start.clone() })
+    }
+    for msg in prior {
+        if msg.role == "system" { continue }
+        let saved = msg.clone()
+        saved.reasoning_content = ""
+        rows.push(move saved)
+    }
+    let wire = std.json.encode(rows)
+    if wire.len() > 512 * 1024 { "" } else { wire }
 }
 
 /// The read_file tool schema from internal/tools/read.go encoded as a Chat Completions

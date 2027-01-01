@@ -1,4 +1,4 @@
-"""A40: only successful turns advance the saved provider/model pair."""
+"""Only successful turns advance the saved provider/model pair."""
 
 from contextlib import closing
 import json
@@ -11,8 +11,8 @@ import tempfile
 from test_model_switch_journey import ANSWERS, FIRST, OTHER_DEFAULT, PROMPTS, SELECTOR, TARGET
 from test_model_switch_journey import Route, chat, check_request
 
-FAILED = "A40 synthetic request that fails"
-RESUMED = ("A40 prompt after resuming", "A40 resumed fixture reply")
+FAILED = "Synthetic request that fails"
+RESUMED = ("Prompt after resuming", "Resumed fixture reply")
 
 
 def snapshot(path, go_schema):
@@ -40,7 +40,7 @@ def snapshot(path, go_schema):
 
 
 def run(executable, go_schema):
-    with tempfile.TemporaryDirectory(prefix="term-llm-a40-saved-", dir="/tmp") as temp, \
+    with tempfile.TemporaryDirectory(prefix="term-llm-saved-") as temp, \
             Route((FIRST,), ANSWERS[0]) as first, \
             Route((TARGET, OTHER_DEFAULT), ANSWERS[1], fail_first=True) as other:
         root = Path(temp)

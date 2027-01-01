@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import threading
 
-from teams_fixture import MODEL, STARTUP_PROMPT, S52Fixture, result, tool, tool_names
+from teams_fixture import MODEL, STARTUP_PROMPT, TeamsFixture, result, tool, tool_names
 from profile_tools_fixture import LOCAL_TOOLS, MEMORY_TOOLS
 from test_profile_scope_journey import Transcript
 
@@ -169,7 +169,7 @@ def approve(tty, fx, name, args, expected_posts):
 
 def journey(binary):
     scenario = Journey()
-    with S52Fixture(binary, scenario.reply) as fx:
+    with TeamsFixture(binary, scenario.reply) as fx:
         with fx.launch() as tty:
             tty.frame = trace = Transcript()
             tty.expect(STARTUP_PROMPT)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: compare the legacy provider key's ordered diagnostics with offline Go."""
+"""Compare the legacy provider key's ordered diagnostics with offline Go."""
 
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 
 
 CONTROL = "default_provider: ollama\n"
-SENTINEL = "A52_ALIAS_SCALAR_SENTINEL"
+SENTINEL = "ALIAS_SCALAR_SENTINEL"
 LEGACY = f"# Synthetic offline fixture\nprovider: ollama\ndefalt_provider: {SENTINEL}\n"
 SKIPPED = ["db", "credentials", "mcp", "stale", "binaries"]
 EXPECTED = [
@@ -50,7 +50,7 @@ def check_order(findings):
 
 
 def check(exe, go):
-    with tempfile.TemporaryDirectory(prefix="a52-aliascli-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="aliascli-") as tmp:
         root = Path(tmp)
         home, xdg = root / "home", root / "xdg"
         home.mkdir(mode=0o700)

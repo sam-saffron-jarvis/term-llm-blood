@@ -26,24 +26,16 @@ priv fn json_raw_args(args: str) -> str {
     out.replace("&", r"\u0026").replace("<", r"\u003c").replace(">", r"\u003e").replace(" ", r"\u2028").replace(" ", r"\u2029")
 }
 
-/// Go's read_file execution preview, also used for the completion event.
+/// Go's execution preview, also used for the completion event.
 pub fn json_tool_info(name: str, args: str) -> str {
     if args.is_empty() { return "" }
     let (error, _) = llm.engine.tool_args_json_error(args)
     if !error.is_empty() { return "(invalid JSON arguments)" }
-    if name == "read_file" {
-        let parsed = tools.validate_read_file_arguments(args)
-        if parsed.error.is_none() {
-            let path = parsed.path
-            let start = parsed.start_line
-            let end = parsed.end_line
-            let preview = if start > 0 && end > 0 { "$path:$start-$end" }
-                else if start > 0 { "$path:$start-" }
-                else if end > 0 { "$path:1-$end" }
-                else { path.clone() }
-            if preview.starts_with("(") { return preview }
-            return "($preview)"
-        }
+    let script = script_preview(name, args)
+    let preview = if script.is_empty() { tools.tool_preview(name, args) } else { script.clone() }
+    if !preview.is_empty() {
+        if preview.starts_with("(") { return preview }
+        return "($preview)"
     }
     json_generic_info(args) catch { std.json.Bad { .. } => "" }
 }
@@ -112,10 +104,10 @@ priv fn json_tool_number(n: f64) -> str {
     out
 }
 
-pub fn json_call(seq: u64, ts: str, id: str, name: str, args: str) -> str {
+pub fn json_call(seq: u64, ts: str, id: str, name: str, args: str, preview: Option<str> = .None) -> str {
     let args_json = json_raw_args(args)
     let id_json = json_string(id)
-    let info_json = json_string(json_tool_info(name, args))
+    let info_json = json_string(preview ?? json_tool_info(name, args))
     let name_json = json_string(name)
     let ts_json = json_string(ts)
     "{\"args\":$args_json,\"call_id\":$id_json,\"info\":$info_json,\"name\":$name_json,\"seq\":$seq,\"ts\":$ts_json,\"type\":\"tool.started\"}\n"
@@ -159,4 +151,13 @@ test "ask JSON tool info keeps Go scalar fallback and range shapes" {
     assert json_tool_info("read_file", "{\"path\":\"file\",\"start_line\":3}") == "(file:3-)"
     assert json_tool_info("read_file", "{\"start_line\":true,\"path\":\"file\",\"path\":\"other\"}") == "(path:other, start_line:true)"
     assert json_tool_info("unknown", "{\"z\":{},\"b\":3.0,\"a\":\"test\",\"c\":null}") == "(a:test, b:3)"
+}
+
+test "ask JSON script previews do not expose source or use handles as labels" {
+    assert json_tool_info("spawn_script", r#"{"label":"Test fixtures","code":"private"}"#) == "(Test fixtures)"
+    assert json_tool_info("spawn_script", r#"{"code":"private"}"#) == "(fresh async JavaScript cell)"
+    assert json_tool_info("wait_script", r#"{"cell_id":"s0001"}"#) == "(wait for async JavaScript cell)"
+    assert json_tool_info("cancel_script", "{}") == "(cancel async JavaScript cell)"
+    let started = json_call(1, "2026-12-28T08:12:14Z", "call_1", "read_file", r#"{"path":"x"}"#, .Some("[cell: outer]"))
+    assert started.contains(r#""info":"[cell: outer]""#)
 }

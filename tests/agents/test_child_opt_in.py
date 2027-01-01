@@ -74,7 +74,7 @@ def expected_parent_tools(selection):
         return set(ALL_TOOL_NAMES)
     names = set(CONTROLS)
     if "read_file" in selection.split(","):
-        names.add("read_file")
+        names.update({"read_file", "manage_workspace"})
     return names
 
 
@@ -111,7 +111,7 @@ def run_case(label, selection, extra_args, expected_child_tools):
         [child_reply],
         [parent_reply],
     ]
-    with Chat(args=("-p", f"ollama:{MODEL}", "--tools", selection), turns=turns,
+    with Chat(args=("-p", f"ollama:{MODEL}", "--no-search", "--tools", selection), turns=turns,
               cols=150, rows=42) as s:
         install_fixture(s.root)
         s.send(PROMPT + "\r")

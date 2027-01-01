@@ -82,16 +82,15 @@ with Chat(args=(), turns=TURNS, start=.08, gap=0, cols=80, rows=12) as s:
     s.send(DRAFT)
     wait_output(s, start, DRAFT)
 
-    # Ctrl+H opens a full-screen Help panel with shortcut and footer hints,
-    # without sending the draft or exposing it inside the panel.
+    # Go's showHelpModal starts with the full slash catalog, then the keys.
+    # Neither display sends or exposes the held editor draft.
     requests_before = len(s.requests)
     start = len(s.text)
     s.send(CTRL_H)
-    wait_output(s, start, 'Keyboard shortcuts')
+    wait_output(s, start, 'Slash commands')
     settle(s, .15)
     chunk = s.text[start:]
-    assert 'Help' in chunk, chunk
-    for hint in ('/inspect', '/transcript', 'Esc'):
+    for hint in ('Help', '/stop', '/help', 'Esc'):
         assert hint in chunk, (hint, chunk)
     foot = footer_line(chunk)
     assert 'Esc' in foot and 'scroll' in foot, foot
@@ -101,10 +100,10 @@ with Chat(args=(), turns=TURNS, start=.08, gap=0, cols=80, rows=12) as s:
     # Paging and stepping move the help body while keeping the panel open.
     start = len(s.text)
     s.send(PAGE_DOWN)
-    wait_output(s, start, 'PageUp')
+    wait_output(s, start, '/share')
     start = len(s.text)
     s.send('G')
-    settle(s, .1)  # G at the last page does not need a repaint.
+    wait_output(s, start, 'PageUp')
     start = len(s.text)
     s.send('g')
     wait_output(s, start, 'Slash commands')
@@ -112,7 +111,7 @@ with Chat(args=(), turns=TURNS, start=.08, gap=0, cols=80, rows=12) as s:
     for _ in range(3):
         s.send(DOWN)
         s.read(.02)
-    wait_output(s, start, 'Ctrl+H')
+    wait_output(s, start, '/swarm')
     assert len(s.requests) == requests_before
 
     # Keys inside the help panel never edit the hidden draft.
@@ -141,10 +140,10 @@ with Chat(args=(), turns=TURNS, start=.08, gap=0, cols=80, rows=12) as s:
     s.read(.15)
     start = len(s.text)
     s.send('\r')
-    wait_output(s, start, 'Keyboard shortcuts')
+    wait_output(s, start, 'Slash commands')
     settle(s, .15)
     chunk = s.text[start:]
-    assert 'Help' in chunk and 'Slash commands' in chunk, chunk
+    assert 'Help' in chunk and '/stop' in chunk, chunk
     foot = footer_line(chunk)
     assert 'Esc' in foot and 'scroll' in foot, foot
     assert len(s.requests) == 4
@@ -154,7 +153,7 @@ with Chat(args=(), turns=TURNS, start=.08, gap=0, cols=80, rows=12) as s:
     wait_output(s, start, 'PageUp')
     start = len(s.text)
     s.send(PAGE_UP)
-    wait_output(s, start, 'Slash commands')
+    wait_output(s, start, 'Keyboard shortcuts')
     assert len(s.requests) == 4
 
     # q closes /help back at the conversation bottom and clears the command.

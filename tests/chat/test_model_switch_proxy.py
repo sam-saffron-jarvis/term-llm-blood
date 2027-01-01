@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A40: exercise native delegated Zen rebind and revocation in one Blood PTY."""
+"""Exercise native delegated Zen rebind and revocation in one Blood PTY."""
 
 from contextlib import ExitStack, contextmanager, suppress
 import errno
@@ -23,27 +23,27 @@ import time
 
 LOCAL_MODEL = 'fixture-local-model'
 ZEN_MODEL = 'deepseek-v4-flash'
-LOCAL_KEY = 'synthetic-a40-local-provider-key'
-ZEN_KEY = 'synthetic-a40-direct-zen-key'
-TOKEN = 'synthetic-a40-scoped-proxy-token'
+LOCAL_KEY = 'synthetic-local-provider-key'
+ZEN_KEY = 'synthetic-direct-zen-key'
+TOKEN = 'synthetic-scoped-proxy-token'
 DISCOVERY = '/_proxy/client/v2/providers'
 MOUNT = '/fixture/live-zen/'
 DELEGATED_CHAT = MOUNT + 'chat/completions'
 LOCAL_CHAT = '/v1/chat/completions'
-FIRST = 'A40 local opening prompt.'
-SECOND = 'A40 delegated follow-up prompt.'
-DENIED = 'A40 revoked delegation prompt.'
-RECOVERY = 'A40 local recovery prompt.'
-LOCAL_REPLY = 'A40 local answer.'
-ZEN_REPLY = 'A40 delegated answer.'
-RECOVERY_REPLY = 'A40 recovery answer.'
+FIRST = 'Local opening prompt.'
+SECOND = 'Delegated follow-up prompt.'
+DENIED = 'Revoked delegation prompt.'
+RECOVERY = 'Local recovery prompt.'
+LOCAL_REPLY = 'Local answer.'
+ZEN_REPLY = 'Delegated answer.'
+RECOVERY_REPLY = 'Recovery answer.'
 POLICY_ERROR = 'model is not allowed by proxy discovery allowed_models'
 CSI = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]')
 SGR = re.compile(rb'\x1b\[[0-9;]*m')
 
 
 def stream(model, answer):
-    header = {'id': 'a40-fixture', 'object': 'chat.completion.chunk', 'model': model}
+    header = {'id': 'fixture', 'object': 'chat.completion.chunk', 'model': model}
     choices = [({'role': 'assistant', 'content': answer}, None), ({}, 'stop')]
     events = [dict(header, choices=[{'index': 0, 'delta': delta, 'finish_reason': finish}])
               for delta, finish in choices]
@@ -206,7 +206,7 @@ def check_wire(events):
 def run(source):
     events = []
     with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='a40-proxy-', dir='/tmp')))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='proxy-')))
         local, _ = stack.enter_context(fixture('local', events))
         proxy, revoked = stack.enter_context(fixture('proxy', events))
         trap, _ = stack.enter_context(fixture('trap', events))
@@ -259,7 +259,12 @@ proxy:
             # transport. It must not use the plain launch-only base instead.
             tty.expect(tty.send('/model ollama:fixture-proxied-ollama'),
                        ['provider has no supported native switch route'], 'proxy policy for Ollama')
+            # Go cmdModel opens a picker for bare /model, rather than returning
+            # to the composer with a one-line status notice.
             tty.expect(tty.send('/model'), [f'Current model: local:{LOCAL_MODEL}'], 'unchanged route')
+            mark = len(tty.output)
+            os.write(fd, b'\x1b')
+            tty.expect(mark, [LOCAL_MODEL], 'close model picker')
             target = f'zen:{ZEN_MODEL}'
             tty.expect(tty.send(f'/model {target}'), [f'Switched model to {target}'], 'Zen switch')
             assert [event[:3] for event in events] == [('local', 'POST', LOCAL_CHAT)], (

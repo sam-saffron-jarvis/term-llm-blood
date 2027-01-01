@@ -32,8 +32,10 @@ int cm_commit(json_t **state, json_t *writes)
         if (json_is_null(value)) {
             if (json_object_getn(next, key, len) && json_object_deln(next, key, len))
                 goto fail;
-        } else if (json_object_setn(next, key, len, value)) {
-            goto fail;
+        } else {
+            if (!json_is_array(value) || json_array_size(value) != 1 ||
+                json_object_setn(next, key, len, json_array_get(value, 0)))
+                goto fail;
         }
     }
 

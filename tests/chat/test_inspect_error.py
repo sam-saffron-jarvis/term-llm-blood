@@ -77,6 +77,8 @@ def check():
         s.send(NEXT + '\r')
         wait_requests(s, 2)
         s.expect('Ready.', timeout=5)
+        # Pinned Go does not execute /quit from the streaming slash handler.
+        s.expect_idle()
         assert len(s.requests) == 2, ('unexpected extra request', s.requests)
 
         code = s.quit()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A50: a reattached Web Responses stream preserves visible refusals."""
+"""A reattached Web Responses stream preserves visible refusals."""
 from contextlib import closing
 import json
 from pathlib import Path

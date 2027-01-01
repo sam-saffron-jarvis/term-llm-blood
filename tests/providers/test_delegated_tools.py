@@ -18,18 +18,18 @@ DISCOVERY = "/_proxy/client/v2/providers"
 MOUNT = "/fixture/openrouter/"
 CHAT = MOUNT + "chat/completions"
 TOKEN = "synthetic-fixture-token-1234"
-MODEL = "fixture/a33-tools"
-PROMPT = "Read only line two of a33-note.txt."
+MODEL = "fixture/tools"
+PROMPT = "Read only line two of note.txt."
 ANSWER = "The fixture note was read."
-CALL_ID = "call-a33-read"
-ARGS = {"path": "a33-note.txt", "start_line": 2, "end_line": 2}
+CALL_ID = "call-read"
+ARGS = {"path": "note.txt", "start_line": 2, "end_line": 2}
 LINE = 'wharf 731: "ferry" & café'
 
 
 def stream(deltas, stop):
     def event(delta, reason):
         return {
-            "id": "chatcmpl-a33-tools", "object": "chat.completion.chunk",
+            "id": "chatcmpl-tools", "object": "chat.completion.chunk",
             "created": 1767000000, "model": MODEL,
             "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
         }
@@ -124,7 +124,7 @@ def check(binary, root):
         thread.start()
         try:
             result = subprocess.run([
-                str(exe), "--config", str(config), "--no-session", "ask", "--text", "--no-spinner",
+                str(exe), "--config", str(config), "--no-session", "ask", "--porcelain", "--no-spinner",
                 "--no-search", "-p", f"openrouter:{MODEL}", "--tools", "read_file", PROMPT,
             ], cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, encoding="utf-8", errors="replace", timeout=15)
@@ -134,7 +134,7 @@ def check(binary, root):
 
     assert TOKEN not in result.stdout + result.stderr, "proxy token leaked by ask"
     assert result.returncode == 0, (result.returncode, result.stderr[:1000], requests)
-    assert result.stdout == ANSWER + "\n", result.stdout
+    assert result.stdout == ANSWER + "\n\n", result.stdout
     # Discovery can be reused or repeated when the continuation starts.
     assert requests in (
         [("GET", DISCOVERY), ("POST", CHAT), ("POST", CHAT)],
@@ -143,8 +143,8 @@ def check(binary, root):
     first, replay = posts
     for body in posts:
         assert body["model"] == MODEL and body["stream"] is True
-        assert [(tool["type"], tool["function"]["name"]) for tool in body["tools"]] == [
-            ("function", "read_file"),
+        assert sorted((tool["type"], tool["function"]["name"]) for tool in body["tools"]) == [
+            ("function", "manage_workspace"), ("function", "read_file"),
         ]
     initial = first["messages"]
     assert [m for m in initial if m["role"] == "user"] == [{"role": "user", "content": PROMPT}]
@@ -161,6 +161,6 @@ def check(binary, root):
 if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a33-tools-") as directory:
+    with tempfile.TemporaryDirectory(prefix="tools-") as directory:
         check(Path(sys.argv[1]).resolve(strict=True), Path(directory))
     print("OK: SDK-free OpenRouter ask replays one read_file call and its exact result")

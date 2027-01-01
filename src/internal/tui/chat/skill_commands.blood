@@ -1,0 +1,91 @@
+namespace tui.chat
+
+priv fn skill_reserved(name: str) -> bool {
+    for cmd in all_commands() {
+        if cmd.name == name || cmd.aliases.contains(name) { return true }
+    }
+    false
+}
+
+priv fn skills_alias(token: str) -> bool {
+    for cmd in all_commands() {
+        if cmd.name == "skills" { return cmd.name == token || cmd.aliases.contains(token) }
+    }
+    false
+}
+
+fn skill_slash_known(s: app.chat.State, name: str) -> bool {
+    if !s.skill_run.enabled || !s.skill_run.catalog_error.is_empty() { return false }
+    for doc in s.skill_run.catalog {
+        if doc.name == name { return doc.user_invocable && doc.unsupported.is_empty() }
+    }
+    false
+}
+
+priv fn skill_join(head: str, args: str) -> str {
+    if args.is_empty() { head.clone() } else { "$head $args" }
+}
+
+priv fn skill_execute(s: app.chat.State, ctx: CommandContext, name: str, args: str, authored: str) -> Result<CommandResult,str> {
+    let doc = skills.find(s.skill_run.catalog.view_of(), name)?
+    // Instruction-only queued activations stay safe. Admission of a module,
+    // however, must not be inferred from pasted or queued text.
+    if ctx.pasted && doc.code.is_some() {
+        return .Err("Type the skill invocation directly to use its Code Mode module.")
+    }
+    let activation = skills.activation(doc, args, false)?
+    .Ok(.Activated(authored.clone(), move activation))
+}
+
+fn handle_skill_slash(mut s: app.chat.State, ctx: CommandContext, call: SlashCall) -> Result<CommandResult,str> {
+    skill_execute(s, ctx, call.token, call.raw_args, call.input)
+}
+
+// Recover the exact source name from an already-admitted command, not
+// from provider JSON or expanded skill text.
+pub fn skill_invocation_name(line: str) -> str {
+    let (command, operands) = app.chat.skill_token(line)
+    if !command.starts_with("/") { return "" }
+    let token = std.text.lower(command[1..])
+    if !skills_alias(token) { return token }
+    let (verb, rest) = app.chat.skill_token(operands)
+    if std.text.lower(verb) != "run" { return "" }
+    let (name, _) = app.chat.skill_token(rest)
+    std.text.lower(name)
+}
+
+fn skill_slash_entries(s: app.chat.State) -> Vec<SlashCommand> {
+    let entries: Vec<SlashCommand> = []
+    if !s.skill_run.enabled || !s.skill_run.catalog_error.is_empty() { return entries }
+    for doc in s.skill_run.catalog {
+        if !doc.user_invocable || !doc.unsupported.is_empty() || skill_reserved(doc.name) { continue }
+        entries.push(SlashCommand { name: doc.name.clone(), description: "${doc.description} · ${doc.source}",
+            usage: skill_join("/${doc.name}", doc.argument_hint), argument_hint: doc.argument_hint.clone(), live: true })
+    }
+    entries
+}
+
+// This augments the shared subcommand registry only after an operand separator.
+// The caller passes the text after '/' with spaces intact.
+fn skill_argument_entries(s: app.chat.State, query: str) -> Option<Vec<SlashCommand>> {
+    let token_end = query.find(" ") ?? query.len()
+    if token_end == query.len() || !skills_alias(query[..token_end]) { return .None }
+    let after_token = query[token_end + 1..]
+    let sub_end = after_token.find(" ") ?? after_token.len()
+    if sub_end == after_token.len() { return .None }
+    let sub = after_token[..sub_end]
+    let name = after_token[sub_end + 1..].trim()
+    if sub != "show" && sub != "run" { return .Some([]) }
+    let out: Vec<SlashCommand> = []
+    if !s.skill_run.enabled || !s.skill_run.catalog_error.is_empty() { return .Some(out) }
+    for doc in s.skill_run.catalog {
+        if !doc.unsupported.is_empty() || !doc.name.starts_with(name) || (sub == "run" && !doc.user_invocable) { continue }
+        let prefix = query[..token_end]
+        let invocation = "$prefix $sub ${doc.name}"
+        let hint = if sub == "run" { doc.argument_hint.clone() } else { "" }
+        let suffix = if skill_reserved(doc.name) { " · built-in collision" } else { "" }
+        out.push(SlashCommand { name: invocation.clone(), description: "${doc.description} · ${doc.source}$suffix",
+            usage: skill_join("/$invocation", hint), argument_hint: hint, live: true })
+    }
+    .Some(out)
+}

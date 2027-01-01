@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Developer tool preferences narrow ask --tools all without granting tools.
+"""Developer tool preferences and --tools follow Go's precedence.
 
 Run with:
     python3 -B tests/agents/test_builtin_profileprefs.py /absolute/path/to/term-llm
 
 Each case runs a synthetic ask against the loopback provider in an isolated
-HOME. agents.preferences.developer tools_enabled/tools_disabled may only
-intersect the built-in developer tool ceiling: denied tools must be absent,
-permitted tools must remain, and neither preference may grant a tool outside
-the ceiling or restore tools when the CLI explicitly selects none.
+HOME. A tools_enabled or tools_disabled preference replaces the built-in
+developer lists, as Go's Agent.Merge does, and an explicit --tools replaces
+both.
 """
 
 from __future__ import annotations
@@ -22,9 +21,8 @@ from ask_driver import Ask
 QUESTION = "List the tools available for this synthetic task."
 REPLY = "PREF-OK"
 
-# Native ask --tools all names enabled by the bundled developer profile
-# (its supported Go tools, including script/agent wait/cancel companions,
-# intersected with the 21-tool native ask catalog).
+# Local tools shared by the developer and --tools all. Workspace registration,
+# search and profile-specific tools are checked separately.
 DEVELOPER_ASK_CEILING = frozenset({
     "ask_user",
     "cancel_agent",
@@ -43,15 +41,18 @@ DEVELOPER_ASK_CEILING = frozenset({
     "write_file",
 })
 
-# Native ask --tools all names outside the bundled developer ceiling.
+# Local tools enabled by --tools all but not the default developer profile.
 OUTSIDE_DEVELOPER_CEILING = frozenset({
     "initiate_handover",
-    "manage_workspace",
     "queue_agent",
     "run_agent_script",
     "unified_diff",
     "wait_for_jobs",
 })
+
+
+CODE = frozenset({"spawn_script", "wait_script", "cancel_script"})
+DERIVED = frozenset({"manage_workspace", "read_url", "web_search"})
 
 
 def advertised_tools(request):
@@ -69,7 +70,8 @@ def advertised_tools(request):
 
 
 def request_developer_tools(config_suffix, tools="all"):
-    args = ("--tools", tools, "-p", "ollama:fixture", "@developer")
+    selection = () if tools is None else ("--tools", tools)
+    args = (*selection, "--approval", "prompt", "-p", "ollama:fixture", "@developer")
     with Ask(args=args, turns=[[REPLY]], question=QUESTION,
              config_suffix=config_suffix, start=.02, gap=.01) as fixture:
         assert fixture.finish() == 0, (fixture.stdout, fixture.stderr)
@@ -100,65 +102,34 @@ def expect_tools(label, actual, expected):
 
 
 def check_baseline():
-    actual = request_developer_tools(config_with(""))
-    expect_tools("developer --tools all baseline", actual, DEVELOPER_ASK_CEILING)
-    assert OUTSIDE_DEVELOPER_CEILING.isdisjoint(actual), (
-        "baseline granted tools outside the developer ceiling",
-        sorted(actual & OUTSIDE_DEVELOPER_CEILING),
-    )
+    actual = request_developer_tools(config_with(""), tools=None)
+    expect_tools("developer baseline", actual, DEVELOPER_ASK_CEILING | CODE | DERIVED | {"inspect_media", "update_plan"})
 
 
-def check_tools_enabled_restricts():
-    prefs = (
-        "  preferences:\n"
-        "    developer:\n"
-        "      tools_enabled: [read_file, grep]\n"
-    )
-    actual = request_developer_tools(config_with(prefs))
-    expect_tools("tools_enabled allowlist", actual, {"read_file", "grep"})
-    assert {"read_file", "grep"} <= actual, actual
-    assert {"shell", "write_file", "spawn_agent", "glob", "edit_file"}.isdisjoint(actual), actual
+def check_explicit_tools_replace_the_profile():
+    prefs = "  preferences:\n    developer:\n      tools_enabled: [grep]\n"
+    actual = request_developer_tools(config_with(prefs), tools="all")
+    expect_tools("--tools all", actual, DEVELOPER_ASK_CEILING | OUTSIDE_DEVELOPER_CEILING | DERIVED)
+    actual = request_developer_tools(config_with(prefs), tools="read_file,unified_diff")
+    expect_tools("--tools list", actual, {"read_file", "unified_diff"} | DERIVED)
 
 
-def check_tools_enabled_does_not_widen():
-    prefs = (
-        "  preferences:\n"
-        "    developer:\n"
-        "      tools_enabled: [read_file, unified_diff, manage_workspace]\n"
-    )
-    actual = request_developer_tools(config_with(prefs))
-    expect_tools(
-        "tools_enabled cannot grant tools outside the developer ceiling",
-        actual,
-        {"read_file"},
-    )
-    assert {"unified_diff", "manage_workspace"} <= OUTSIDE_DEVELOPER_CEILING
-    assert {"unified_diff", "manage_workspace"}.isdisjoint(actual), actual
+def check_tools_enabled_replaces():
+    prefs = "  preferences:\n    developer:\n      tools_enabled: [read_file, unified_diff]\n"
+    actual = request_developer_tools(config_with(prefs), tools=None)
+    expect_tools("tools_enabled replaces the list", actual, {"read_file", "unified_diff"} | DERIVED)
 
 
-def check_tools_disabled_restricts_without_widening():
-    prefs = (
-        "  preferences:\n"
-        "    developer:\n"
-        "      tools_disabled: [shell, write_file]\n"
-    )
-    actual = request_developer_tools(config_with(prefs))
-    expected = DEVELOPER_ASK_CEILING - {"shell", "write_file"}
-    expect_tools("tools_disabled denylist", actual, expected)
-    assert {"shell", "write_file"}.isdisjoint(actual), actual
-    assert {"read_file", "grep", "glob", "edit_file", "spawn_agent"} <= actual, actual
-    assert OUTSIDE_DEVELOPER_CEILING.isdisjoint(actual), (
-        "tools_disabled widened past the developer ceiling",
-        sorted(actual & OUTSIDE_DEVELOPER_CEILING),
-    )
+def check_tools_disabled_replaces():
+    # Go clears the enabled list: every standard tool except the disabled ones.
+    prefs = "  preferences:\n    developer:\n      tools_disabled: [shell, write_file]\n"
+    actual = request_developer_tools(config_with(prefs), tools=None)
+    standard = DEVELOPER_ASK_CEILING | OUTSIDE_DEVELOPER_CEILING | DERIVED
+    expect_tools("tools_disabled replaces the list", actual, standard - {"shell", "write_file"})
 
 
 def check_explicit_none_stays_tool_free():
-    prefs = (
-        "  preferences:\n"
-        "    developer:\n"
-        "      tools_enabled: [read_file, grep]\n"
-    )
+    prefs = "  preferences:\n    developer:\n      tools_enabled: [read_file, grep]\n      search: false\n"
     actual = request_developer_tools(config_with(prefs), tools="none")
     expect_tools("preferences cannot add tools to --tools none", actual, set())
 
@@ -167,14 +138,11 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
     check_baseline()
-    check_tools_enabled_restricts()
-    check_tools_enabled_does_not_widen()
-    check_tools_disabled_restricts_without_widening()
+    check_explicit_tools_replace_the_profile()
+    check_tools_enabled_replaces()
+    check_tools_disabled_replaces()
     check_explicit_none_stays_tool_free()
-    print(
-        "ok: developer tools_enabled/tools_disabled preferences restrict ask --tools all "
-        "without granting tools beyond the built-in ceiling"
-    )
+    print("ok: developer tool preferences replace the profile's lists; --tools replaces both")
 
 
 if __name__ == "__main__":

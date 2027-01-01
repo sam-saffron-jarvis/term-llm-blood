@@ -1,0 +1,164 @@
+namespace shellcmd
+
+// Ports of Go's internal/shellcmd parsing used by shell approval. Nothing here
+// runs a command.
+
+// Splits a command line into words without invoking a shell. None means an
+// unterminated quote or escape.
+pub fn split_words(input: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    let started = false
+    let single = false
+    let double = false
+    let escaped = false
+    for (at, _) in input.char_indices() {
+        let c = input[at..at + std.text.decode_char(input, at).len]
+        if escaped {
+            word.push(c)
+            started = true
+            escaped = false
+        } else if single {
+            if c == "'" { single = false } else { word.push(c); started = true }
+        } else if double {
+            if c == "\"" { double = false }
+            else if c == "\\" { escaped = true }
+            else { word.push(c); started = true }
+        } else if c == "'" {
+            single = true
+            started = true
+        } else if c == "\"" {
+            double = true
+            started = true
+        } else if c == "\\" {
+            escaped = true
+            started = true
+        } else if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            if started {
+                words.push(word.clone())
+                word = ""
+                started = false
+            }
+        } else {
+            word.push(c)
+            started = true
+        }
+    }
+    if escaped || single || double { return .None }
+    if started { words.push(move word) }
+    .Some(move words)
+}
+
+// Reports shell operators or expansions that need a shell to mean anything.
+pub fn has_unsafe_syntax(input: str) -> bool {
+    let single = false
+    let double = false
+    let escaped = false
+    for (at, _) in input.char_indices() {
+        let c = input[at..at + std.text.decode_char(input, at).len]
+        if escaped {
+            escaped = false
+        } else if single {
+            if c == "'" { single = false }
+        } else if double {
+            if c == "\"" { double = false }
+            else if c == "\\" { escaped = true }
+            else if c == "$" || c == "`" { return true }
+        } else if c == "'" {
+            single = true
+        } else if c == "\"" {
+            double = true
+        } else if c == "\\" {
+            escaped = true
+        } else if c == ";" || c == "|" || c == "&" || c == "<" || c == ">" || c == "(" || c == ")" ||
+            c == "\n" || c == "\r" || c == "$" || c == "`" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn keep_part(mut parts: Vec<str>, part: str) {
+    let text = trim_shell_space(part)
+    if !text.is_empty() { parts.push(move text) }
+}
+
+// Splits on unquoted operators. With `pipes` it splits on a single `|` and
+// leaves `||` alone; otherwise on `;`, `&&` and `||`, keeping pipe chains whole.
+priv fn split_operators(input: str, pipes: bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    let part = ""
+    let single = false
+    let double = false
+    let escaped = false
+    let skip: u64 = 0
+    for (at, _) in input.char_indices() {
+        if at < skip { continue }
+        let c = input[at..at + std.text.decode_char(input, at).len]
+        let next = if at + 1 < input.len() { input.byte(at + 1) } else { 0u8 }
+        if escaped {
+            part.push(c)
+            escaped = false
+        } else if single {
+            part.push(c)
+            if c == "'" { single = false }
+        } else if double {
+            part.push(c)
+            if c == "\"" { double = false } else if c == "\\" { escaped = true }
+        } else if c == "'" {
+            single = true
+            part.push(c)
+        } else if c == "\"" {
+            double = true
+            part.push(c)
+        } else if c == "\\" {
+            escaped = true
+            part.push(c)
+        } else if c == "|" && next == 124u8 {
+            if pipes { part.push("||") }
+            else { keep_part(mut parts, part); part = "" }
+            skip = at + 2
+        } else if pipes && c == "|" {
+            keep_part(mut parts, part)
+            part = ""
+        } else if !pipes && c == ";" {
+            keep_part(mut parts, part)
+            part = ""
+        } else if !pipes && c == "&" && next == 38u8 {
+            keep_part(mut parts, part)
+            part = ""
+            skip = at + 2
+        } else {
+            part.push(c)
+        }
+    }
+    keep_part(mut parts, part)
+    parts
+}
+
+pub fn split_sequential(input: str) -> Vec<str> { split_operators(input, false) }
+
+pub fn split_pipes(input: str) -> Vec<str> { split_operators(input, true) }
+
+test "words follow quoting without running a shell" {
+    let words = split_words(r#"git log -n 1 'a b' "c\"d" e\ f ''"#) ?? []
+    assert words.len() == 8
+    assert words[4] == "a b" && words[5] == "c\"d" && words[6] == "e f" && words[7].is_empty()
+    assert split_words("a 'b").is_none() && split_words("a \\").is_none() && split_words("a \"b").is_none()
+}
+
+test "expansions and operators need a shell" {
+    for command in ["a; b", "a|b", "a && b", "a > f", "a < f", "(a)", "a\nb", "echo $$X", "echo `x`", "echo \"$$X\"", "a & b"] {
+        assert has_unsafe_syntax(command)
+    }
+    for command in ["ls -la", "echo 'a; b'", "echo \"a | b\"", "echo a\\;b", "echo '$$HOME'"] {
+        assert !has_unsafe_syntax(command)
+    }
+}
+
+test "compound commands split like Go" {
+    let parts = split_sequential("a | b && c || d; e 'f && g' ;;")
+    assert parts.len() == 4 && parts[0] == "a | b" && parts[1] == "c" && parts[3] == "e 'f && g'"
+    let pipes = split_pipes("a | b '|' c || d")
+    assert pipes.len() == 2 && pipes[0] == "a" && pipes[1] == "b '|' c || d"
+}

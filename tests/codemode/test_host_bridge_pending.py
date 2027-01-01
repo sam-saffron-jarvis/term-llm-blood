@@ -5,7 +5,7 @@ import sys
 import threading
 
 from background_fixture import approve_route
-from host_bridge_fixture import (B4BFixture, CODE_TOOLS, calls, enable_code, last_user, receipt, require_binary,
+from host_bridge_fixture import (HostBridgeFixture, CODE_TOOLS, calls, enable_code, last_user, receipt, require_binary,
                          send, spawn, tool_names)
 
 
@@ -28,7 +28,7 @@ def check(binary, cancel, escape=False):
             return calls(start)
         if index == 3:
             row = receipt(body, start)
-            assert row['status'] == 'running' and not row['output'] and not release.is_set(), row
+            assert row['status'] == 'yielded' and not row['output'] and not release.is_set(), row
             action = ('stop', 'cancel_script', {'cell_id': row['cell_id']}) if cancel else (
                 'resume', 'wait_script', {'cell_id': row['cell_id'], 'max_wait': 6})
             next_calls.append(action)
@@ -39,7 +39,10 @@ def check(binary, cancel, escape=False):
             # An explicit new user turn may inspect state; the interrupted
             # turn must not have auto-continued or replayed the team.
             assert last_user(body) == 'Check after Esc.' and release.is_set()
-            assert not any(item.get('type') == 'function_call' for item in body['input'])
+            # A previously observed spawn may remain as a paired historical
+            # result; the interrupted wait and incomplete nested call may not.
+            original = [item.get('call_id') for item in body['input'] if item.get('type') == 'function_call']
+            assert original in ([], [start[0]]), original
             return calls(verify)
         if index == 4:
             row = receipt(body, next_calls[0])
@@ -57,7 +60,7 @@ def check(binary, cancel, escape=False):
 
     # Exercise both the fully explicit declaration and grouped family form.
     enabled = ('read_file', *CODE_TOOLS) if escape else ('read_file',)
-    with B4BFixture(binary, reply, enabled=enabled, delegate=True) as fx:
+    with HostBridgeFixture(binary, reply, enabled=enabled, delegate=True) as fx:
         try:
             with fx.launch() as tty:
                 enable_code(tty, fx)

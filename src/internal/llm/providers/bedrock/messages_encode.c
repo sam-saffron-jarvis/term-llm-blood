@@ -10,7 +10,7 @@ uint64_t term_bedrock_messages_encode(const uint8_t *body, size_t len, const uin
         return 0;
     memcpy(model, id, n);
     model[n] = '\0';
-    if (!pv_valid_model(model)) return 0;
+    if (!provider_valid_model(model)) return 0;
 
     json_t *source = json_loadb((const char *)body, len, JSON_REJECT_DUPLICATES, NULL);
     json_t *wire = NULL;
@@ -39,7 +39,7 @@ uint64_t term_bedrock_messages_encode(const uint8_t *body, size_t len, const uin
     if (limit == completion && json_is_integer(completion) && !json_integer_value(completion))
         json_object_del(source, "max_tokens");
 
-    wire = pv_anthropic_request(source, NULL);
+    wire = provider_anthropic_request(source, NULL);
     const char *converted = json_string_value(json_object_get(wire, "model"));
     if (!converted || strcmp(converted, leaf) || json_object_get(wire, "thinking")) goto done;
     if (output_limit && (uint64_t)json_integer_value(json_object_get(wire, "max_tokens")) > output_limit &&

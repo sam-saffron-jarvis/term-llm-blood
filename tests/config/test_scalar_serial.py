@@ -134,6 +134,6 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         raise SystemExit(f"usage: {sys.argv[0]} TERM_LLM_BINARY")
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="term-llm-a51-serial-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="term-llm-serial-") as scratch:
         check_serial(binary, Path(scratch))
-    print("A51 serial config edits: ok")
+    print("Serial config edits: ok")

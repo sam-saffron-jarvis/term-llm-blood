@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B1 denial, reader authority, root identity and lifecycle in real loopback chat."""
+"""Workspace reader denial, authority, root identity and lifecycle in real loopback chat."""
 
 from contextlib import contextmanager
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import threading
 
-from readers_fixture import B1Fixture, READERS, calls as packets, last_user, pinned
+from readers_fixture import ReadersFixture, READERS, calls as packets, last_user, pinned
 from teams_fixture import PROFILE_TOOLS, STARTUP_PROMPT, result, tool, tool_names
 
 
@@ -131,7 +131,7 @@ def check_no_session_opt_in(binary):
         assert not tool_names(body) & {'spawn_agent', 'continue_agent', 'swarm_run'}, body
         return DONE
 
-    with B1Fixture(binary, reply) as fx:
+    with ReadersFixture(binary, reply) as fx:
         setup(fx)
         with chat(fx, answer=b'\r') as (tty, _):
             finish(tty)
@@ -141,7 +141,7 @@ def check_no_session_opt_in(binary):
 def check_declines(binary):
     solo, crew = single(), team('Denied team A', 'Denied team B')
     flow = Flow([('spawn_agent', solo, denied), ('swarm_run', crew, denied), ('list_agents', {}, empty)])
-    with B1Fixture(binary, flow.reply) as fx:
+    with ReadersFixture(binary, flow.reply) as fx:
         setup(fx)
         with chat(fx) as (tty, _):
             consent(fx, tty, 'spawn_agent', solo, 1, answer=b'n', readers=READERS)
@@ -154,7 +154,7 @@ def check_preflight(binary):
     for name, args in (('spawn_agent', single()), ('swarm_run', team('Rejected A', 'Rejected B'))):
         calls = []
         flow = Flow(calls)
-        with B1Fixture(binary, flow.reply) as fx:
+        with ReadersFixture(binary, flow.reply) as fx:
             repo = setup(fx)
             # The parent allows eight tool rounds in one turn.
             wrong = ('.', '', '../work/repo', 'missing', f'{ROOT}/{NOTE}', 'root-link', str(repo), None)
@@ -186,7 +186,7 @@ def check_ceilings(binary):
 
     flow = Flow([('spawn_agent', solo, completed), ('swarm_run', crew, completed)], worker,
                 parent_tools={'read_file', 'grep'})
-    with B1Fixture(binary, flow.reply, enabled=tuple(n for n in PROFILE_TOOLS if n != 'glob'),
+    with ReadersFixture(binary, flow.reply, enabled=tuple(n for n in PROFILE_TOOLS if n != 'glob'),
                     preferences={'developer': {'tools_disabled': ['grep']}}) as fx:
         setup(fx)
         with chat(fx) as (tty, _):
@@ -201,7 +201,7 @@ def check_ceilings(binary):
         {'preferences': {'developer': {'tools_disabled': sorted(READERS)}}},
     ):
         flow = Flow(calls)
-        with B1Fixture(binary, flow.reply, **options) as fx:
+        with ReadersFixture(binary, flow.reply, **options) as fx:
             setup(fx)
             with chat(fx) as (tty, frames):
                 finish(tty)
@@ -225,7 +225,7 @@ def check_absent_scope(binary):
             assert row['status'] == 'completed' and row['output'].strip() == 'Unscoped worker.', row
 
     flow = Flow([('spawn_agent', solo, completed), ('swarm_run', crew, completed)], worker)
-    with B1Fixture(binary, flow.reply) as fx:
+    with ReadersFixture(binary, flow.reply) as fx:
         setup(fx)
         with chat(fx) as (tty, _):
             consent(fx, tty, 'spawn_agent', solo, 1)
@@ -249,8 +249,8 @@ def check_confinement(binary):
                 return packets(reads[0], reads[3], *forbidden)
             assert INSIDE in result(body, 'inside-read'), body
             assert OUTSIDE not in result(body, 'outside-relative'), body
-            for tag, _, _ in forbidden:
-                assert 'not enabled' in result(body, tag).lower(), body
+            for tag, name, _ in forbidden:
+                assert result(body, tag) == f'Error: tool not registered: {name}', body
             return 'Solo confinement checked.'
 
         assert tool_names(body) == BOARD | READERS, body
@@ -283,7 +283,7 @@ def check_confinement(binary):
             assert not row['output'], row
 
     flow = Flow([('spawn_agent', solo, completed), ('swarm_run', crew, failed)], worker)
-    with B1Fixture(binary, flow.reply) as fx:
+    with ReadersFixture(binary, flow.reply) as fx:
         repo = setup(fx)
         marker = repo / 'shell-marker'
         forbidden.extend([
@@ -329,7 +329,7 @@ def check_launch_identity(binary):
     solo, crew = single(), team('Replaced team A', 'Replaced team B')
     calls = []
     flow = Flow(calls)
-    with B1Fixture(binary, flow.reply) as fx:
+    with ReadersFixture(binary, flow.reply) as fx:
         repo = setup(fx)
 
         def rejected_swap(text):
@@ -369,7 +369,7 @@ def check_continuation_identity(binary):
                   ('continue_agent', lambda: resume, rejected), ('continue_agent', lambda: resume, rejected),
                   ('list_agents', {}, unchanged)])
     flow = Flow(calls, worker)
-    with B1Fixture(binary, flow.reply) as fx:
+    with ReadersFixture(binary, flow.reply) as fx:
         repo = setup(fx)
         with chat(fx) as (tty, _):
             consent(fx, tty, 'spawn_agent', solo, 1, readers=READERS)
@@ -413,7 +413,7 @@ def check_running_identity(binary):
                        for row in rows), rows
 
         flow = Flow([(name, args, complete)], worker)
-        with B1Fixture(binary, flow.reply) as fx:
+        with ReadersFixture(binary, flow.reply) as fx:
             repo = setup(fx)
             with chat(fx) as (tty, _):
                 consent(fx, tty, name, args, 1, readers=READERS)
@@ -449,7 +449,7 @@ def check_cancel_cleanup(binary):
         assert prompt in {member['prompt'] for member in fresh['agents']}, body
         return 'Fresh workspace response.'
 
-    with B1Fixture(binary, reply) as fx:
+    with ReadersFixture(binary, reply) as fx:
         setup(fx)
         with chat(fx) as (tty, _):
             try:
@@ -490,4 +490,4 @@ if __name__ == '__main__':
     check_continuation_identity(binary)
     check_running_identity(binary)
     check_cancel_cleanup(binary)
-    print('OK: B1 scoped worker approvals, ceilings, confinement, identity checks, and cleanup')
+    print('OK: scoped worker approvals, ceilings, confinement, identity checks, and cleanup')

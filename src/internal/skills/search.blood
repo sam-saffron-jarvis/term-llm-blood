@@ -3,7 +3,7 @@ namespace skills
 priv const SEARCH_QUERY_BYTES: u64 = 256
 priv const SEARCH_LIMIT: u64 = 10
 priv const SEARCH_INVALID: str = "search_skills expects a JSON object with exactly one string field, query"
-priv const SEARCH_DEFS: str = r#"[{"type":"function","function":{"name":"search_skills","description":"Search for skills by keyword. Returns matching skill names and descriptions.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Search query — matches against skill names and descriptions"}},"required":["query"],"additionalProperties":false}}}]"#
+priv const SEARCH_DEFS: str = r#"{"type":"function","function":{"name":"search_skills","description":"Search for skills by keyword. Returns matching skill names and descriptions.\nUse this when the skill you need is not listed in <available_skills>.\nAfter finding a relevant skill, use activate_skill to load it.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Search query — matches against skill names and descriptions"}},"required":["query"],"additionalProperties":false}}}"#
 
 // setup applies the configured model-invocation policy to this snapshot.
 // Do not use user_invocable as a substitute for model_invocable.
@@ -12,27 +12,29 @@ pub fn search_eligible(doc: agents.profile.SkillDoc) -> bool {
 }
 
 pub fn search_defs(run: agents.profile.SkillRun) -> str {
-    if !run.enabled || !run.discover { return "" }
-    for doc in run.catalog {
-        if search_eligible(doc) { return SEARCH_DEFS }
-    }
-    ""
+    if !runtime_available(run) { return "" }
+    "[$SEARCH_DEFS]"
 }
 
-priv fn search_query(raw: str) -> Result<str,str> fails { std.json.Bad, providers.opencompat.ChatEncodeError } {
+priv fn search_query(raw: str) -> Result<str,str> fails { std.json.Bad } {
     let (syntax_error, _) = llm.engine.tool_args_json_error(raw)
-    if !syntax_error.is_empty() || providers.opencompat.chat_check_fragment(raw)? != .Object { return .Err(SEARCH_INVALID) }
+    if !syntax_error.is_empty() { return .Err("failed to parse arguments: $syntax_error") }
     let fields = std.json.Cursor.new(raw)
-    let .Some(field) = fields.next_field()? else { return .Err(SEARCH_INVALID) }
-    if field.key_str()? != "query" || field.value.kind()? != .Str {
-        return .Err(SEARCH_INVALID)
+    let kind = fields.kind()?
+    if kind == .Null { return .Err("query is required") }
+    if kind != .Object { return .Err("failed to parse arguments: json: cannot unmarshal ${skill_arg_type(kind)} into Go value of type tools.SearchSkillsArgs") }
+    let .Some(field) = fields.next_field()? else { return .Err("query is required") }
+    if field.key_str()? != "query" { return .Err(SEARCH_INVALID) }
+    let kind = field.value.kind()?
+    if kind == .Null { return .Err("query is required") }
+    if kind != .Str {
+        return .Err("failed to parse arguments: json: cannot unmarshal ${skill_arg_type(kind)} into Go struct field SearchSkillsArgs.query of type string")
     }
     let query = field.value.as_str()?
     if (fields.next_field()?) is .Some(_) { return .Err(SEARCH_INVALID) }
     if query.len() > SEARCH_QUERY_BYTES { return .Err("search_skills query exceeds 256 bytes") }
-    let trimmed = llm.engine.tool_args_go_trim(query)
-    if trimmed.is_empty() { return .Err("search_skills query must not be empty") }
-    .Ok(trimmed)
+    if query.is_empty() { return .Err("query is required") }
+    .Ok(query)
 }
 
 priv fn search_terms(lower: str) -> Vec<str> {
@@ -90,7 +92,7 @@ pub fn search(run: agents.profile.SkillRun, args_json: str) -> Result<str,str> {
     })?
     let terms = search_terms(std.text.lower(query))
     let scores: Vec<u64> = []
-    for doc in run.catalog { scores.push(search_score(doc, terms.view_of())) }
+    for doc in run.catalog { scores.push(if run.discover { search_score(doc, terms.view_of()) } else { 0 }) }
 
     let rows = ""
     let count: u64 = 0
@@ -120,7 +122,7 @@ pub fn search(run: agents.profile.SkillRun, args_json: str) -> Result<str,str> {
     }
     let display = search_display(query, SEARCH_QUERY_BYTES)
     if count == 0 { return .Ok("No skills found matching: $display") }
-    .Ok("Found $count skill(s) matching \"$display\":\n\n$rows")
+    .Ok("Found $count skill(s) matching \"$display\":\n\n$rows\nUse activate_skill to load any of these skills.")
 }
 
 test "skill discovery ranks matches without exposing hidden metadata or bodies" {
@@ -133,15 +135,16 @@ test "skill discovery ranks matches without exposing hidden metadata or bodies" 
     ] }
     assert !search_defs(run).is_empty()
     let .Ok(reply) = search(run, r#"{"query":"HIKING"}"#) else { assert false; return }
-    assert reply == "Found 3 skill(s) matching \"HIKING\":\n\n- **hiking** — A guide (source: user)\n- **trail** — Hiking tips (source: user)\n- **zebra** — HIKing tips (source: local)\n"
+    assert reply == "Found 3 skill(s) matching \"HIKING\":\n\n- **hiking** — A guide (source: user)\n- **trail** — Hiking tips (source: user)\n- **zebra** — HIKing tips (source: local)\n\nUse activate_skill to load any of these skills."
 }
 
 test "skill discovery rejects invalid queries and fabricated disabled calls" {
     let run = agents.profile.SkillRun { enabled: true, discover: true, catalog: [agents.profile.SkillDoc { name: "hiking" }] }
-    let disabled = agents.profile.SkillRun { enabled: true, catalog: [agents.profile.SkillDoc { name: "hiking" }] }
+    let disabled = agents.profile.SkillRun { catalog: [agents.profile.SkillDoc { name: "hiking" }] }
     assert search_defs(disabled).is_empty()
     assert search(disabled, r#"{"query":"hiking"}"#).is_err()
-    for args in ["", "{}", "[]", r#"{"query":null}"#, r#"{"query":" \t "}"#,
+    assert search(run, r#"{"query":"   "}"#).value()? == "No skills found matching:    "
+    for args in ["", "{}", "[]", r#"{"query":null}"#, r#"{"query":""}"#,
                  r#"{"query":"hiking","extra":false}"#, r#"{"query":"hiking","query":"other"}"#,
                  r#"{"query":"hiking",}"#] {
         assert search(run, args).is_err()

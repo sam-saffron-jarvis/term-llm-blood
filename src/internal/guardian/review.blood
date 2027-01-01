@@ -1,0 +1,261 @@
+namespace guardian
+
+// One pending action, reviewed once. The native side holds the validated call;
+// only guard_take can run it, and it checks the verdict again first. Every
+// path that does not reach guard_take leaves the action unrun.
+
+// A verdict from an LLM reviewer, not yet judged.
+priv struct Reply {
+    content: str,
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+priv fn allowance(s: app.chat.State) -> Result<u64,str> needs { std.sys.Clock } {
+    let budget = s.guard.timeout
+    if s.timeout > 0 {
+        let elapsed = std.sys.Clock.now() - s.start
+        if elapsed >= s.timeout { return .Err("timeout") }
+        budget = std.num.min(budget, s.timeout - elapsed)
+    }
+    .Ok(budget)
+}
+
+// Keys typed while a review runs: Esc cancels it, the rest is kept.
+priv fn attend(mut s: app.chat.State) -> Result<(),str>
+needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let key = tui.chat.chat_key()?
+    let _ = app.chat.busy_input(mut s, key)?
+    let _ = tui.chat.draw(mut s)?
+    .Ok(())
+}
+
+priv fn consult(watcher: std.sys.SignalWatcher,mut s: app.chat.State,body: str,chat: bool) -> Result<Reply,str>
+needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let budget = allowance(s)?
+    let start = std.sys.Clock.now()
+    let stream = app.ask.Stream {}
+    {
+        defer { let _ = image.Native.gpt_stop() }
+        let _ = providers.chatgpt.begin(mut stream,s.guard.base,body,budget)?
+        loop {
+            let _ = codemode.chat_signal(watcher)?
+            if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
+            let status = image.Native.step(if chat { 1 } else { 0 })
+            if status == 1 { return .Err("timeout") }
+            if status == 4 && chat { let _ = attend(mut s)? }
+            if providers.chatgpt.pump(mut stream,status)? { break }
+        }
+    }
+    let _ = codemode.chat_signal(watcher)?
+    if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
+    // A stream can finish with only a tool proposal. Just like an empty text
+    // response, it contains no JSON verdict and cannot authorize the action.
+    if stream.done && stream.turn.refusal.is_empty() && stream.turn.content.trim().is_empty() {
+        return .Err("unexpected end of JSON input")
+    }
+    if !stream.done || !stream.stopped || !stream.turn.tool_calls.is_empty() || !stream.turn.refusal.is_empty() ||
+       stream.turn.finish_reason != "stop" || stream.turn.content.len() > 32768 { return .Err("invalid review") }
+    .Ok(Reply { content: stream.turn.content.clone(), input_tokens: stream.input_tokens, output_tokens: stream.output_tokens })
+}
+
+priv fn judge_reply(answer: str) -> Result<str,str> needs { mcp.Native } {
+    let encoded = std.json.encode(answer)
+    tools.local_native("guard_judge","{\"answer\":$encoded}")
+}
+
+priv fn take(mut s: app.chat.State, answer: str, escalated: bool, detail: str = "") -> Result<str,str> needs { mcp.Native } {
+    let encoded = std.json.encode(answer)
+    match tools.local_native("guard_take","{\"answer\":$encoded}") {
+        .Ok(value) => { s.guard_event = summary(answer,true,escalated); .Ok(move value) },
+        .Err(e) => {
+            if e == "Guardian denied action" {
+                return refuse(mut s, if detail.is_empty() { rationale(answer) } else { detail.clone() })
+            }
+            if e.starts_with("Local result") { return .Err("Allowed tool failed: result unavailable; do not retry") }
+            .Err(e.clone())
+        },
+    }
+}
+
+// The action is never run from here: this only records a denial.
+priv fn rationale_field(verdict: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(verdict).field("rationale")?.as_str()?
+}
+
+priv fn rationale(verdict: str) -> str {
+    let text = rationale_field(verdict) catch { std.json.Bad { .. } => "" }
+    if text.is_empty() { "no rationale provided" } else { move text }
+}
+
+priv fn refuse(mut s: app.chat.State, detail: str) -> Result<str,str> {
+    s.guard_event = review_notice("guardian: denied: $detail")
+    .Err("guardian denied this action: $detail")
+}
+
+priv fn review(watcher: std.sys.SignalWatcher,mut s: app.chat.State,req: str,id: str,chat: bool) -> Result<str,str>
+needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let pending = pending_evidence(req,id) catch { std.json.Bad { .. } => "" }
+    let evidence = guardian_history(s,pending)
+    let budget = allowance(s)?
+    // Cleanup in the order transfer -> provider -> pending action. Nothing
+    // survives cancellation, failed setup, truncated streams or denial.
+    defer { let _ = tools.local_native("guard_abort","{}") }
+    let prepared = tools.local_native("guard_start","{\"call\":$req,\"messages\":$evidence}")?
+    match s.guard.classifier {
+        .None => {
+            let reply = consult(watcher,mut s,prepared,chat)?
+            let normal = judge_reply(reply.content)?
+            let _ = codemode.chat_signal(watcher)?
+            let _ = allowance(s)?
+            take(mut s,normal,false)
+        },
+        .Some(chosen) => {
+            let using = copy_classifier(chosen)
+            classified(watcher,mut s,using,prepared,evidence,budget,chat)
+        },
+    }
+}
+
+priv fn copy_classifier(c: Classifier) -> Classifier {
+    Classifier { path: c.path.clone(), target: classify.Target { name: c.target.name.clone(), model: c.target.model.clone(),
+        mount: c.target.mount.clone(), timeout_ns: c.target.timeout_ns }, min_confidence: c.min_confidence,
+        fallback_provider: c.fallback_provider.clone(), fallback_model: c.fallback_model.clone() }
+}
+
+// Go's FallbackReviewer: a classifier allow is final; a denial or a failure
+// goes to the LLM reviewer when there is one. A broken fallback never
+// overturns a denial and never turns a failure into an allow.
+priv fn classified(watcher: std.sys.SignalWatcher,mut s: app.chat.State,using: Classifier,prepared: str,
+    evidence: str,budget: u64,chat: bool) -> Result<str,str>
+needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let parts = prepared.split("\n")
+    if parts.len() != 2 { return .Err("invalid review") }
+    let policy = tools.local_native("guard_policy","{}")?
+    let trace = assess(watcher,mut s,using,parts[1],policy,evidence,budget,chat)?
+    let _ = allowance(s)?
+    let denied = ""
+    if trace.verdict is .Some(verdict) {
+        let _ = codemode.chat_signal(watcher)?
+        if verdict.allowed { return take(mut s,verdict_json(verdict),false) }
+        denied = verdict_json(verdict)
+    }
+    if using.fallback_provider.is_empty() {
+        if !denied.is_empty() { return refuse(mut s,rationale(denied)) }
+        return .Err(trace.error.clone())
+    }
+
+    let second = Second {}
+    let answer = ""
+    let started = std.sys.Clock.now()
+    let outcome: Result<Reply,str> = if parts[0].is_empty() || s.guard.base.is_empty() {
+        .Err("guardian could not review this exact action")
+    } else { consult(watcher,mut s,parts[0],chat) }
+    second.duration_ms = (std.sys.Clock.now() - started) / 1000000
+    match outcome {
+        .Err(message) => {
+            // A cancelled review is never completed or logged.
+            if review_interrupted(message) { return .Err(message.clone()) }
+            second.error = "guardian review: $message"
+        },
+        .Ok(reply) => {
+            second.input_tokens = reply.input_tokens
+            second.output_tokens = reply.output_tokens
+            match judge_reply(reply.content) {
+                .Ok(normal) => { second.verdict = normal.clone(); answer = move normal },
+                .Err(_) => second.error = "invalid Guardian verdict",
+            }
+        },
+    }
+    let _ = codemode.chat_signal(watcher)?
+    let _ = allowance(s)?
+    let warning = escalate(using,trace,second)
+    let reason = escalation_reason(trace, denied)
+    let result: Result<str,str> = if !answer.is_empty() {
+        let detail = rationale(answer)
+        take(mut s,answer,true,"escalated from classify ($reason); llm: $detail")
+    } else if !denied.is_empty() {
+        refuse(mut s,"classify $reason; fallback unavailable: ${second.error}")
+    } else {
+        .Err("guardian fallback review: ${second.error} (after classify $reason)")
+    }
+    if !warning.is_empty() {
+        if chat { s.notice = warning.clone() } else { std.sys.Stdio.eprintln(warning) }
+    }
+    move result
+}
+
+priv fn escalation_reason(trace: Trace, denied: str) -> str {
+    if !trace.error.is_empty() { return "error: ${trace.error}" }
+    let detail = rationale(denied)
+    let gates = detail.split("failed gates: ")
+    if gates.len() > 1 { return "denied: failed gates: ${gates[gates.len() - 1]}" }
+    "denied: $detail"
+}
+
+priv fn review_notice(text: str) -> str {
+    ui.info_sanitize(text).replace("\n", " ").trim()
+}
+
+priv fn failure_detail(reason: str) -> str {
+    if reason == "timeout" { return "context deadline exceeded" }
+    if reason.is_empty() { return "no review detail was provided" }
+    reason.trim()
+}
+
+priv fn review_interrupted(reason: str) -> bool {
+    reason == "exit" || reason == "interrupted" || reason == "cancelled"
+}
+
+priv fn guardian_issue(reason: str) -> str {
+    let detail = failure_detail(reason)
+    review_notice("guardian: review failed ($detail); action denied")
+}
+
+priv fn guardian_receipt(reason: str) -> str {
+    if reason.starts_with("Allowed tool failed:") { return reason.clone() }
+    let detail = failure_detail(reason)
+    let message = if detail.starts_with("guardian denied this action: ") { move detail }
+        else { "guardian could not review this action: $detail" }
+    let separator = if message.ends_with(".") { " " } else { ". " }
+    "Error [PERMISSION_DENIED]: $message${separator}Do not retry this action or achieve the same outcome through a workaround. Choose a materially safer alternative, or ask the user to authorize this exact action explicitly."
+}
+
+pub fn chat(watcher: std.sys.SignalWatcher,mut s: app.chat.State,call: codemode.Call,req: str) -> Result<str,str>
+needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    s.guard_event = ""
+    s.notice = activity(call.name)
+    let _ = tui.chat.draw(mut s)?
+    let result = review(watcher,mut s,req,call.id,true)
+    s.notice = ""
+    match result {
+        .Ok(text) => .Ok(move text),
+        .Err(reason) => {
+            if reason == "exit" { return .Err("exit") }
+            if review_interrupted(reason) { return .Err("interrupted") }
+            if s.guard_event.is_empty() { s.guard_event = guardian_issue(reason) }
+            if reason.starts_with("Allowed tool failed:") { return .Ok("Tool error: $reason") }
+            .Ok(guardian_receipt(reason))
+        },
+    }
+}
+
+pub fn ask(watcher: std.sys.SignalWatcher, out: app.ask.Output, req: str, id: str = "") -> Result<llm.mockprovider.ReplayOutput,str>
+needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let s = app.chat.State { model:"", guard:out.flags.guard.clone(), timeout:out.timeout, start:out.start,
+        history:[app.chat.Msg {role:"user",text:"",authored:out.flags.guard_user.clone()}] }
+    match review(watcher,mut s,req,id,false) {
+        .Ok(text) => { std.sys.Stdio.eprintln(s.guard_event); .Ok(llm.mockprovider.ReplayOutput {text:move text}) },
+        .Err(reason) => {
+            if review_interrupted(reason) { return .Err("interrupted") }
+            let issue = if reason.starts_with("Allowed tool failed:") { reason.clone() } else { guardian_issue(reason) }
+            std.sys.Stdio.eprintln(if s.guard_event.is_empty() { issue } else { s.guard_event })
+            .Ok(llm.mockprovider.replay_tool_error(guardian_receipt(reason)))
+        },
+    }
+}
+
+// Yolo skips review entirely. The native side checks the mode and tool again.
+pub fn unreviewed(req: str) -> Result<str,str> needs { mcp.Native } {
+    tools.local_native("guard_yolo",req)
+}

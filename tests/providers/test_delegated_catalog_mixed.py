@@ -142,7 +142,7 @@ proxy:
 def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f'usage: {sys.argv[0]} /absolute/path/to/term-llm')
-    with tempfile.TemporaryDirectory(prefix='a34-mixed-') as directory:
+    with tempfile.TemporaryDirectory(prefix='mixed-') as directory:
         root = Path(directory).resolve()
         bin_dir = root / 'bin'
         bin_dir.mkdir()

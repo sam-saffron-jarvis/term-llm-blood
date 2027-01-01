@@ -30,6 +30,6 @@ for tty in (True, False):
             # print of the same answer still counts as a duplicate.
             assert s.text.count(ANSWER) == 1, (mode, s.text)
         else:
-            assert s.stdout == (ANSWER + '\n').encode('utf-8'), (mode, s.stdout)
+            assert s.stdout == (ANSWER + '\n\n').encode('utf-8'), (mode, s.stdout)
 
 print('OK: JSON fallback displays the answer once on a terminal and through a pipe')

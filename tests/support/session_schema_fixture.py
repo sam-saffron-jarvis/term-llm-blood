@@ -136,4 +136,4 @@ class IsolatedCLI:
 
 
 def isolated_root():
-    return TemporaryDirectory(prefix='b8a-', dir='/tmp')
+    return TemporaryDirectory(prefix='tl-')

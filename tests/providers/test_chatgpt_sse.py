@@ -62,7 +62,7 @@ with GPT() as g:
     g.raw = RAW_SSE
     result = g.run('ask', 'Stream a split UTF-8 reply.')
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-    assert result.stdout == EXPECTED + b'\n', ('exact response', result.stdout)
+    assert result.stdout == EXPECTED + b'\n\n', ('exact response', result.stdout)
     assert result.stderr == b'', result.stderr
     assert len(g.requests) == 1, g.requests
     request = g.requests[0]

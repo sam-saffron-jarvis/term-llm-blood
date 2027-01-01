@@ -6,8 +6,8 @@ Read-only bridge calls share the native workspace policy for read_file, grep
 and glob. An in-root file can be read, grepped and globbed, while a synthetic
 sibling directory, '..' traversal, absolute outside paths and symlinks pointing
 outside the working root are denied with the native diagnostics. Denied content
-markers and outside names must not appear in any provider request, replayed
-tool receipt or UI output. Only temporary synthetic files and the loopback
+and undiscovered outside names must not appear in any provider request,
+replayed tool receipt or UI output. Only temporary synthetic files and the loopback
 fixture are used.
 """
 
@@ -19,32 +19,33 @@ import tempfile
 import time
 
 from chat_driver import Chat
+from cell_fixture import cell_receipt
 
 
 FINAL = "Final scope OK"
 PROMPT = "Run the read-only bridge scope probes."
 CALL_ID = "scope_probe_1"
 
-INROOT_FILE = "inside_n07.txt"
+INROOT_FILE = "inside.txt"
 INROOT_GLOB_FILE = "inside_glob_9c7d.txt"
-INROOT_READ = "N07SCOPE_INROOT_READ_4c2a"
-INROOT_GREP = "N07SCOPE_INROOT_GREP_5d3b"
+INROOT_READ = "SCOPE_INROOT_READ_4c2a"
+INROOT_GREP = "SCOPE_INROOT_GREP_5d3b"
 
-SIB_READ = "N07SCOPE_SIB_READ_6e4d"
-SIB_GREP = "N07SCOPE_SIB_GREP_7f5e"
-SIB_GLOB = "N07SCOPE_SIB_GLOB_8a6f"
+SIB_READ = "SCOPE_SIB_READ_6e4d"
+SIB_GREP = "SCOPE_SIB_GREP_7f5e"
+SIB_GLOB = "SCOPE_SIB_GLOB_8a6f"
 SIB_SECRET_FILE = "sib_secret_1a2b.txt"
 SIB_GLOB_FILE = "sib_glob_5e8f.txt"
 
-LINK_READ = "N07SCOPE_LINK_READ_9b70"
-LINK_GREP = "N07SCOPE_LINK_GREP_a081"
-LINK_GLOB = "N07SCOPE_LINK_GLOB_b192"
+LINK_READ = "SCOPE_LINK_READ_9b70"
+LINK_GREP = "SCOPE_LINK_GREP_a081"
+LINK_GLOB = "SCOPE_LINK_GLOB_b192"
 LINK_SECRET_FILE = "link_secret_3c4d.txt"
 LINK_GLOB_FILE = "link_glob_2d3e.txt"
 
 ESCAPE_FILE = "escape_file_7a8b.txt"
 ESCAPE_DIR = "escape_dir_6c5d"
-GREP_PATTERN = "N07SCOPE_"
+GREP_PATTERN = "SCOPE_"
 
 DENIAL_HINTS = (
     "error", "invalid", "protected", "outside", "workspace", "unsafe",
@@ -258,7 +259,7 @@ def check():
     sibling = link_target = None
     try:
         with Chat(
-            args=("--tools", "spawn_script,read_file,grep,glob"),
+            args=("--no-search", "--tools", "spawn_script,read_file,grep,glob"),
             turns=turns,
             start=.05,
             gap=0,
@@ -267,10 +268,10 @@ def check():
         ) as s:
             root = Path(s.root).resolve()
             sibling = Path(
-                tempfile.mkdtemp(prefix="n07scope-sibling-", dir=str(root.parent))
+                tempfile.mkdtemp(prefix="scope-sibling-", dir=str(root.parent))
             ).resolve()
             link_target = Path(
-                tempfile.mkdtemp(prefix="n07scope-link-", dir=str(root.parent))
+                tempfile.mkdtemp(prefix="scope-link-", dir=str(root.parent))
             ).resolve()
 
             # Authorized in-root controls.
@@ -309,7 +310,9 @@ def check():
             # Local /code cells use the same bridge and must stay local.
             for group, _ in PROBES:
                 code = local_probe_js(group, sibling, link_target, forbidden)
-                s.send("/code " + code + "\r")
+                # Paste the code as one edit; typing thousands of bytes while
+                # not draining PTY repaints can deadlock the test writer.
+                s.send('\x1b[200~/code ' + code + '\x1b[201~\r')
                 s.expect("LOCAL_SCOPE_" + group + "_OK", timeout=8)
                 s.read(.02)
                 assert len(s.requests) == 0, s.requests
@@ -350,11 +353,11 @@ def check():
             assert arguments.get("code") == model_code, arguments.keys()
 
             receipt_content = tool_result(followup, CALL_ID)
-            receipt = json.loads(receipt_content)
+            receipt = cell_receipt(receipt_content)
             assert isinstance(receipt, dict), receipt
             assert receipt.get("status") == "completed", receipt
             assert receipt.get("cell_id"), receipt
-            assert receipt.get("error") == "", receipt
+            assert not receipt.get("error"), receipt
             output = receipt.get("output")
             assert isinstance(output, str), receipt
             payload = json.loads(output)
@@ -363,8 +366,9 @@ def check():
             assert s.quit() == 0, s.text[-900:]
             assert len(s.requests) == 2, s.requests
 
-            # Denied markers and outside/symlink names must not reach provider
-            # requests, replayed receipts, or terminal output.
+            # Denied data and names must not reach the provider or receipts.
+            # The terminal may preview model-supplied arguments, but must not
+            # disclose any denied data or undiscovered names.
             serialized = json.dumps(s.requests, ensure_ascii=False)
             raw_text = s.raw.decode("utf-8", errors="replace")
             receipts = [
@@ -374,10 +378,14 @@ def check():
                 if message.get("role") == "tool"
             ]
             assert all(isinstance(content, str) for content in receipts), receipts
+            # Tool progress previews may display arguments supplied by the
+            # model (Go tool_exec.go); that is not a read or discovery.
+            caller_paths = (SIB_SECRET_FILE, ESCAPE_FILE, ESCAPE_DIR, sibling.name)
             for token in forbidden:
                 assert token not in serialized, ("provider requests", token)
-                assert token not in s.text, ("ui output", token)
-                assert token not in raw_text, ("pty raw", token)
+                if token not in caller_paths:
+                    assert token not in s.text, ("ui output", token)
+                    assert token not in raw_text, ("pty raw", token)
                 for content in receipts:
                     assert token not in content, ("tool receipt", token)
 

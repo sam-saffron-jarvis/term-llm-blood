@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A17 rejects malformed and out-of-range ports before serving web."""
+"""Rejects malformed and out-of-range ports before serving web."""
 
 from pathlib import Path
 import sys
@@ -21,4 +21,4 @@ if __name__ == "__main__":
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     main(sys.argv[1])
-    print("OK: A17 rejects invalid web ports")
+    print("OK: rejects invalid web ports")

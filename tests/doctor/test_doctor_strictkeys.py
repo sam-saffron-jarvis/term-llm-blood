@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A52: doctor distinguishes absent values from retained strict config typos."""
+"""Doctor distinguishes absent values from retained strict config typos."""
 
 import json
 from pathlib import Path
@@ -8,8 +8,8 @@ import sys
 import tempfile
 
 
-BASE = "default_provider: ollama\nproviders:\n  ollama:\n    model: a52-strictkeys-fixture\n"
-MARKER = "a52-synthetic-private-value"
+BASE = "default_provider: ollama\nproviders:\n  ollama:\n    model: strictkeys-fixture\n"
+MARKER = "synthetic-private-value"
 SCOPES = (
     ("memory", "memory:\n", "  ", "exclude_path", "exclude_paths", " []"),
     ("memory.secrets", "memory:\n  secrets:\n", "    ", "patterms", "patterns", " []"),
@@ -60,7 +60,7 @@ def cases():
 
 
 def check(exe, source, status, warnings):
-    with tempfile.TemporaryDirectory(prefix="a52-strictkeys-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="strictkeys-") as tmp:
         root = Path(tmp)
         env = {"PATH": "/usr/bin:/bin", "TERM_LLM_SKIP_UPDATE_CHECK": "1", "TERM_LLM_OFFLINE": "1"}
         for var in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",

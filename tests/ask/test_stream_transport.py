@@ -8,7 +8,7 @@ from ask_driver import Ask, delta
 
 FIRST = "Latency check 🧪: שלום"
 LAST = "\n**Sydney:** 247 ms."
-EXPECTED = (FIRST + LAST + "\n").encode("utf-8")
+EXPECTED = (FIRST + LAST + "\n\n").encode("utf-8")
 
 
 def first_event():

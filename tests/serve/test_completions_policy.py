@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that Blood's A49 startup route honors provider policy without leaks."""
+"""Check that Blood's Chat Completions startup route honors provider policy without leaks."""
 
 import http.client
 import json
@@ -14,11 +14,11 @@ from pathlib import Path
 
 
 CHAT = "/audit/v1/chat/completions"
-PROMPT = "a49-literal-prompt-not-for-diagnostics"
-TOKEN = "a49-literal-fake-proxy-key"
-CUSTOM_KEY = "a49-literal-fake-provider-key"
-HEADER = "a49-literal-fake-header-value"
-ALT_PATH = "/a49-literal-alternate-route"
+PROMPT = "literal-prompt-not-for-diagnostics"
+TOKEN = "literal-fake-proxy-key"
+CUSTOM_KEY = "literal-fake-provider-key"
+HEADER = "literal-fake-header-value"
+ALT_PATH = "/literal-alternate-route"
 
 
 class Upstream(HTTPServer):
@@ -93,7 +93,7 @@ def wait_ready(child, port):
 def check(binary, label, settings, *, selector="ollama:tiny", allowed=False,
           default="ollama:tiny", upstream_url="{base}/v1", overrides=None, modes=("api",)):
     web = "web" in modes
-    with tempfile.TemporaryDirectory(prefix="blood-a49-policy-") as tmp, Upstream() as upstream:
+    with tempfile.TemporaryDirectory(prefix="blood-policy-") as tmp, Upstream() as upstream:
         root = Path(tmp)
         env = {"PATH": "/usr/bin:/bin", "TERM_LLM_SKIP_UPDATE_CHECK": "1"}
         for name in ("HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
@@ -106,7 +106,7 @@ def check(binary, label, settings, *, selector="ollama:tiny", allowed=False,
             assert key in {"BLOOD_MODEL", "BLOOD_BASE_URL"}
             env[key] = value.replace("{base}", base).replace("{port}", str(upstream.server_port))
         route = upstream_url.replace("{base}", base).replace("{port}", str(upstream.server_port))
-        config = root / "a49-private-fixture.yaml"
+        config = root / "private-fixture.yaml"
         config.write_text(
             f"default_provider: {default}\n"
             "providers:\n"
@@ -228,14 +228,14 @@ def main(binary):
         "disabled provider": "    enabled: false\n",
         "global proxy": f"proxy:\n  url: {{base}}{ALT_PATH}\n  token: {TOKEN}\n  providers: [ollama]\n",
         "scoped proxy": f"    proxy:\n      url: {{base}}{ALT_PATH}\n      token: {TOKEN}\n",
-        "custom headers": f"    headers:\n      X-A49-Fixture: {HEADER}\n",
+        "custom headers": f"    headers:\n      X-Fixture: {HEADER}\n",
         "custom key": f"    api_key: {CUSTOM_KEY}\n",
         "alternate url": f"    url: {{base}}{ALT_PATH}\n",
     }
     for label, settings in cases.items():
         refusal = check(binary, label, settings)
         assert refusal == denied, f"{label}: policy-specific response"
-    print("OK: A49 provider policy admits only the supported route and refuses without traffic or leaks")
+    print("OK: provider policy admits only the supported route and refuses without traffic or leaks")
 
 
 if __name__ == "__main__":

@@ -64,7 +64,8 @@ def _turn_packets(turn):
 
 class Chat:
     def __init__(self, args=(), turns=None, start=.08, gap=.06, cols=80, rows=24,
-                 env=None, config_suffix=''):
+                 env=None, config_suffix='', files=None, cwd='.'):
+        self._files, self._cwd = {} if files is None else files, cwd
         self._binary = Path(sys.argv[1]).resolve(strict=True)
         self._args = tuple(args)
         self._turns = [['Ready']] if turns is None else turns
@@ -128,7 +129,7 @@ class Chat:
 
         try:
             self._tmp = tempfile.TemporaryDirectory(prefix='chat-pty-')
-            self.root = Path(self._tmp.name)
+            self.root = Path(self._tmp.name).resolve()
             self._server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
             config = self.root / '.config' / 'term-llm'
             config.mkdir(parents=True)
@@ -136,6 +137,14 @@ class Chat:
                 'default_provider: ollama\nproviders:\n  ollama:\n    type: openai_compatible\n'
                 f'    model: fixture\n    base_url: http://127.0.0.1:{self._server.server_port}/v1\n'
                 + self._config_suffix, encoding='utf-8')
+            workdir = (self.root / self._cwd).resolve()
+            assert workdir.is_relative_to(self.root)
+            workdir.mkdir(parents=True, exist_ok=True)
+            for name, content in self._files.items():
+                path = (self.root / name).resolve()
+                assert path.is_relative_to(self.root)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content if isinstance(content, bytes) else content.encode())
             env = dict(PATH='/usr/bin:/bin', TERM='xterm-256color', COLORTERM='truecolor',
                        HOME=str(self.root), XDG_CONFIG_HOME=str(config.parent), LC_ALL='C.UTF-8',
                        SHELL='/bin/sh', TERM_LLM_SKIP_UPDATE_CHECK='1')
@@ -146,7 +155,7 @@ class Chat:
             if self.pid == 0:
                 try:
                     self._server.server_close()
-                    os.chdir(self.root)
+                    os.chdir(workdir)
                     self._set_size(0, *self._size)
                     os.execve(self._binary, argv, env)
                 finally:

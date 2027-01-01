@@ -1,7 +1,11 @@
 #define _GNU_SOURCE
 #include "macos/compat.h"
-#include "internal/codemode/code.h"
+#include "internal/codemode/receipt.h"
+#include "internal/tools/local_tools.h"
 #include "internal/codemode/bridge_rpc.h"
+#include "internal/codemode/darwin_worker.h"
+#include "internal/codemode/images.h"
+#include "internal/tools/media.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -9,7 +13,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -22,42 +25,109 @@
 #define CODE_BRIDGE_WALL_MS (1000U * CODE_BRIDGE_WALL_SECONDS)
 #define CODE_BRIDGE_ROSTER_BYTES 65536
 #define CELL_SLOTS 8
+#define BRIDGE_SLOTS (2 * CELL_SLOTS)
+#define OBSERVATION_SLICE_MS 50
+#define OUTPUT_SETTLE_MS 20
+
+struct cm_callback {
+    json_t *request;
+    struct cm_shell_job *shell;
+    bool admitted;
+    uint64_t next_poll;
+};
 
 struct observation {
     uint64_t deadline;
     unsigned max_tokens;
-    bool spawn;
+    unsigned max_wait;
+    bool poll;
+    char tool_call_id[CM_PROVIDER_CALL_ID + 1];
 };
 
 // One CLI session owns the table; never entered concurrently. The child only
 // has the private snapshot, its result socket and (if admitted) its RO reply.
 struct cell {
-    char id[24];
+    char id[CM_CELL_ID_SIZE];
+    char label[CM_LABEL_SIZE];
+    uint64_t started_ms;
+    size_t output_read;
+    char *live_output;
+    size_t live_size;
+    uint64_t live_written_ms;
+    struct cm_audit audit;
+    struct cm_images images;
     pid_t pid;
     int fd;
     uint64_t deadline;
     uint64_t rpc_deadline;
     json_t *receipt;
     struct cm_reply *reply;
+    bool can_call;
     uint32_t read_mask;
     uint32_t calls;
     size_t reply_bytes;
     bool limited;
 
-    // Only interactive bridged cells hold a roster and a pending callback.
+    // At most one callback is handed to the UI pump at a time. Detached
+    // work belongs to its own (epoch, cell, request ID) until settlement.
     json_t *roster;
-    json_t *pending;
-    bool claimed;
-    bool admitted;
+    json_t *modules;
+    uint32_t module_calls;
+    struct cm_callback pending[CM_MAX_BRIDGE_CALLS];
+    uint32_t claimed;
+    uint32_t poll_cursor;
+    bool observed;
+    bool suspended;
+    uint64_t started_order;
+    uint64_t finished_order;
     struct observation observation;
 };
 static struct cell cells[CELL_SLOTS];
-static struct cell bridge_cells[CELL_SLOTS];
+static struct cell bridge_cells[BRIDGE_SLOTS];
 static json_t *state;
 static json_t *bridge_state;
 static uint64_t bridge_epoch;
 static bool bridge_bound;
-static uint64_t sequence;
+static bool bridge_sliced;
+static uint64_t bridge_order;
+static _Thread_local bool bridge_shell_allowed;
+
+void cm_bridge_shell_allow(bool allow) {
+    bridge_shell_allowed=allow;
+}
+
+static struct cm_shell_job **code_bridge_claimed_shell(void) {
+    for (size_t i=0;i<BRIDGE_SLOTS;++i) {
+        struct cell *c=&bridge_cells[i];
+        if (!c->pid || !c->claimed) continue;
+        struct cm_callback *call=&c->pending[c->claimed-1];
+        const char *name=json_string_value(json_object_get(call->request,"name"));
+        return name && !strcmp(name,"shell")?&call->shell:NULL;
+    }
+    return NULL;
+}
+
+struct cm_shell_job **cm_bridge_shell_slot(void) {
+    return bridge_shell_allowed && cm_local_deadline_ms()?code_bridge_claimed_shell():NULL;
+}
+
+bool cm_bridge_shell_pending(void) {
+    struct cm_shell_job **slot=code_bridge_claimed_shell();
+    return slot && *slot;
+}
+
+static bool code_bridge_shell_capacity(void) {
+    unsigned running=0;
+    for (size_t i=0;i<BRIDGE_SLOTS;++i) {
+        const struct cell *c=&bridge_cells[i];
+        if (!c->pid) continue;
+        for (uint32_t j=0;j<c->calls;++j) {
+            const struct cm_shell_job *job=c->pending[j].shell;
+            if (job && !cm_shell_ready(job) && ++running>=4) return false;
+        }
+    }
+    return true;
+}
 
 static uint64_t now_ms(void) {
     struct timespec t;
@@ -78,11 +148,22 @@ static bool interrupted(void) {
 }
 
 static void finish(struct cell *c) {
+    // Signal every job before joining any of them, so cancellation itself
+    // cannot become serialized behind another running command.
+    for (uint32_t i=0;i<c->calls && i<CM_MAX_BRIDGE_CALLS;++i)
+        cm_shell_cancel(c->pending[i].shell);
+    for (uint32_t i=0;i<c->calls && i<CM_MAX_BRIDGE_CALLS;++i) {
+        cm_shell_close(c->pending[i].shell);
+        c->pending[i].shell=NULL;
+    }
+    cm_images_close(&c->images);
+    json_decref(c->modules); c->modules=NULL;
     if (c->pid > 0) {
         kill(c->pid,SIGKILL);
         while (waitpid(c->pid,NULL,0)<0 && errno==EINTR) {}
         close(c->fd);
         c->pid=0;
+        if (c->started_order) c->finished_order=++bridge_order;
     }
     if (c->reply) {
         munmap(c->reply,sizeof *c->reply);
@@ -92,9 +173,12 @@ static void finish(struct cell *c) {
 
 static void forget(struct cell *c) {
     finish(c);
+    cm_images_clear(&c->images);
     json_decref(c->receipt);
     json_decref(c->roster);
-    json_decref(c->pending);
+    for (size_t i=0;i<CM_MAX_BRIDGE_CALLS;++i) json_decref(c->pending[i].request);
+    cm_audit_clear(&c->audit);
+    free(c->live_output);
     memset(c,0,sizeof *c);
 }
 
@@ -105,7 +189,9 @@ uint64_t term_code_reset(void) {
 }
 
 static json_t *failure(const char *id,const char *reason) {
-    return cm_receipt("failed",id,"",reason,10000);
+    json_t *r=cm_receipt("failed",id,"",reason,10000);
+    if (reason && strstr(reason,"outcome_unknown")) json_object_set_new(r,"error_code",json_string("outcome_unknown"));
+    return r;
 }
 
 static void fail_cell(struct cell *c,const char *reason) {
@@ -136,6 +222,18 @@ static bool caller_expired(uint64_t caller_end) {
     return !now || now>=caller_end;
 }
 
+static const char *script_error_code(const char *error) {
+    if (!error || !strncmp(error,"script_error:",13)) return "script_error";
+    if (strstr(error,"memory_limit")) return "memory_limit";
+    if (strstr(error,"state_total_limit") || strstr(error,"state_value_limit") ||
+        strstr(error,"state_limit") || strstr(error,"state_image_handle") || strstr(error,"invalid_state")) return "state_limit";
+    if (strstr(error,"image")) return "image_error";
+    if (strstr(error,"call_limit") || strstr(error,"arguments_limit")) return "call_limit";
+    if (strstr(error,"output_limit") || strstr(error,"text_limit") || strstr(error,"queue_limit")) return "output_limit";
+    if (strstr(error,"unawaited_calls")) return "unawaited_calls";
+    return "script_error";
+}
+
 static void collect_final(struct cell *c,const char *data,size_t len,uint64_t caller_end,
                           json_t **session_state) {
     finish(c);
@@ -147,26 +245,54 @@ static void collect_final(struct cell *c,const char *data,size_t len,uint64_t ca
     const char *out=json_string_value(json_object_get(pkt,"output"));
     const char *error=json_string_value(json_object_get(pkt,"error"));
     bool ok=json_is_true(json_object_get(pkt,"ok"));
+    if (ok && c->roster) {
+        for (uint32_t i=0;i<c->calls;++i) {
+            if (!c->pending[i].request) continue;
+            ok=false;
+            error="unawaited_calls: external effects may still be running";
+            break;
+        }
+    }
+    if (ok && c->started_order && (strlen(out)!=c->live_size ||
+        (c->live_size && memcmp(out,c->live_output,c->live_size)))) {
+        json_decref(pkt);
+        c->receipt=failure(c->id,"Invalid Code Mode terminal output");
+        return;
+    }
     json_t *next=NULL;
+    const char *code=NULL;
     if (ok) {
         // Prepare against a private reference; don't publish if interrupted
         // during packet validation or the potentially allocating state merge.
         next=json_incref(*session_state);
         if (cm_commit(&next,json_object_get(pkt,"writes"))) {
             json_decref(next); next=NULL;
-            ok=false; error="State size limit exceeded";
+            ok=false; error="state_total_limit: merged state exceeds limit"; code="state_commit_failed";
         }
     }
     c->receipt=cm_receipt(ok?"completed":"failed",c->id,out,error,10000);
+    if (!ok) json_object_set_new(c->receipt,"error_code",json_string(code?code:script_error_code(error)));
     // A buffered terminal packet may have finished before the cell deadline
     // even if collected later; the child enforced its own evaluator budget.
     if (interrupted() || caller_expired(caller_end)) {
         json_decref(c->receipt);
         c->receipt=failure(c->id,"Script interrupted or timed out");
     } else if (next && c->receipt) {
-        json_decref(*session_state);
-        *session_state=next;
-        next=NULL;
+        size_t bytes=json_dumpb(next,NULL,0,JSON_COMPACT);
+        if (bytes && !json_object_set_new(c->receipt,"state_bytes",json_integer((json_int_t)bytes)) &&
+            !json_object_set_new(c->receipt,"state_committed",json_true())) {
+            json_decref(*session_state);
+            *session_state=next;
+            next=NULL;
+        } else {
+            json_decref(c->receipt);
+            c->receipt=failure(c->id,"Cannot record state commit");
+        }
+    }
+    if (json_string_length(json_object_get(c->receipt,"output"))>=c->live_size) {
+        free(c->live_output);
+        c->live_output=NULL;
+        c->live_size=0;
     }
     json_decref(next);
     json_decref(pkt);
@@ -179,6 +305,65 @@ static const char *rejection(const char *err) {
     if (err && !strcmp(err,"invalid_arguments")) return "{\"error\":\"invalid_arguments\"}";
     if (err && !strcmp(err,"tool_unavailable")) return "{\"error\":\"tool_unavailable\"}";
     return NULL;
+}
+
+static int publish(struct cell *c, uint32_t id, const char *wire, size_t size) {
+#ifdef __APPLE__
+    if (!c->roster) return cm_darwin_send(c->fd,wire,size,true);
+    char frame[CM_REPLY_HEADER+CM_MAX_REPLY];
+    if (size>CM_MAX_REPLY) return -1;
+    frame[0]='R';
+    memcpy(frame+1,&id,sizeof id);
+    memcpy(frame+CM_REPLY_HEADER,wire,size);
+    return cm_darwin_send(c->fd,frame,CM_REPLY_HEADER+size,true);
+#else
+    return cm_reply_publish(c->reply,id,wire,size);
+#endif
+}
+
+static ssize_t peek_packet(int fd, char *tag) {
+#ifdef __APPLE__
+    return cm_darwin_peek(fd,tag);
+#else
+    return recv(fd,tag,1,MSG_DONTWAIT|MSG_PEEK|MSG_TRUNC);
+#endif
+}
+
+static ssize_t take_packet(int fd, char *data, size_t capacity) {
+#ifdef __APPLE__
+    return cm_darwin_take(fd,data,capacity);
+#else
+    return recv(fd,data,capacity,MSG_DONTWAIT|MSG_TRUNC);
+#endif
+}
+
+// Accept only bounded UTF-8 text. Output is not a callback and never grants
+// any authority to handle requests or commit a terminal packet.
+static void collect_output(struct cell *c, ssize_t length) {
+    if (length<2 || (size_t)(length-1)>CM_MAX_OUT-c->live_size) {
+        fail_cell(c,"Invalid Code Mode output frame size");
+        return;
+    }
+    char frame[CM_MAX_OUT+1];
+    ssize_t got=take_packet(c->fd,frame,(size_t)length);
+    if (got<0 && errno==EINTR) return;
+    size_t size=(size_t)(length-1);
+    json_t *checked=got==length && frame[0]=='O' && !memchr(frame+1,0,size)?json_stringn(frame+1,size):NULL;
+    if (!checked) {
+        fail_cell(c,"Invalid Code Mode output frame");
+        return;
+    }
+    json_decref(checked);
+    char *next=realloc(c->live_output,c->live_size+size+1);
+    if (!next) {
+        fail_cell(c,"Cannot retain Code Mode output");
+        return;
+    }
+    memcpy(next+c->live_size,frame+1,size);
+    c->live_size+=size;
+    next[c->live_size]=0;
+    c->live_output=next;
+    c->live_written_ms=now_ms();
 }
 
 static void broker(struct cell *c,const char *data,size_t len,uint32_t authority,
@@ -195,6 +380,11 @@ static void broker(struct cell *c,const char *data,size_t len,uint32_t authority
     const char *wire=NULL;
     char *encoded=NULL;
     c->calls=id;
+    if (cm_audit_begin(&c->audit,id,name)) {
+        json_decref(request);
+        fail_cell(c,"Cannot record Code Mode broker request");
+        return;
+    }
     // Reserve a worst-case reply before dispatch, and room to reject the
     // next request. Once limited, no more requests can reach native tools.
     if (id>CM_MAX_CALLS || remaining<CM_MAX_REPLY+sizeof limit_reply-1) {
@@ -227,8 +417,12 @@ static void broker(struct cell *c,const char *data,size_t len,uint32_t authority
         if (!used || used>remaining || used>CM_MAX_REPLY) {
             fail_cell(c,"Cannot encode Code Mode broker reply");
         } else {
+            json_t *reply=json_loadb(wire,used,JSON_REJECT_DUPLICATES,NULL);
+            if (reply) cm_audit_reply(&c->audit,id,reply);
+            json_decref(reply);
             c->reply_bytes+=used;
-            cm_reply_publish(c->reply,id,wire,used);
+            if (publish(c,id,wire,used))
+                fail_cell(c,"Code Mode broker reply transport failed");
         }
     }
     free(encoded);
@@ -239,14 +433,14 @@ static void broker(struct cell *c,const char *data,size_t len,uint32_t authority
 static void harvest(struct cell *c,uint32_t authority,uint64_t end,uint64_t caller_end) {
     if (!c->pid || interrupted() || caller_expired(caller_end)) return;
     char tag;
-    ssize_t n=recv(c->fd,&tag,1,MSG_DONTWAIT|MSG_PEEK|MSG_TRUNC);
+    ssize_t n=peek_packet(c->fd,&tag);
     if (n<0 && (errno==EAGAIN || errno==EINTR) && now_ms()<c->deadline) return;
     if (n<=0) {
         fail_cell(c,"Script timed out, exhausted limits or failed to start");
         return;
     }
     if (tag=='Q') {
-        if (!c->reply || n>CM_MAX_REQUEST) {
+        if (!c->can_call || n>CM_MAX_REQUEST) {
             fail_cell(c,"Invalid Code Mode broker request");
             return;
         }
@@ -257,7 +451,7 @@ static void harvest(struct cell *c,uint32_t authority,uint64_t end,uint64_t call
         uint64_t deadline=earlier(c->rpc_deadline,earlier(end,caller_end));
         if (!end || now_ms()>=deadline || interrupted()) return;
         char data[CM_MAX_REQUEST];
-        ssize_t got=recv(c->fd,data,sizeof data,MSG_DONTWAIT|MSG_TRUNC);
+        ssize_t got=take_packet(c->fd,data,sizeof data);
         if (got==n) broker(c,data,(size_t)got,authority,deadline,caller_end);
         else if (got>=0 || errno!=EINTR) fail_cell(c,"Invalid Code Mode broker request");
         return;
@@ -268,9 +462,23 @@ static void harvest(struct cell *c,uint32_t authority,uint64_t end,uint64_t call
     }
     if (interrupted() || caller_expired(caller_end)) return;
     char data[CM_MAX_PACKET];
-    ssize_t got=recv(c->fd,data,sizeof data,MSG_DONTWAIT|MSG_TRUNC);
+    ssize_t got=take_packet(c->fd,data,sizeof data);
     if (got==n) collect_final(c,data,(size_t)got,caller_end,&state);
     else if (got>=0 || errno!=EINTR) fail_cell(c,"Invalid Code Mode terminal packet");
+}
+
+static const char *input_code(json_t *args) {
+    const char *code=json_string_value(json_object_get(args,"code"));
+    return code?code:"";
+}
+
+static json_t *start_failure(int rc, const char *label) {
+    const char *reason=rc==-2?"script cell ID unavailable after eight draws":
+        CM_ISOLATION_AVAILABLE?"Cannot start code cell":CM_ISOLATION_ERROR;
+    json_t *r=failure("",reason);
+    json_object_set_new(r,"error_code",json_string(rc==-2?"cell_id_unavailable":"start_failed"));
+    if (label && *label) json_object_set_new(r,"label",json_string(label));
+    return r;
 }
 
 static int start(struct cell *c,const char *code,uint32_t offered,uint64_t caller_end,
@@ -279,12 +487,13 @@ static int start(struct cell *c,const char *code,uint32_t offered,uint64_t calle
     char *snapshot=json_dumps(snapshot_state,JSON_COMPACT), *roster_wire=NULL;
     uint32_t mask=0;
     struct cm_reply *rw=NULL;
-    const struct cm_reply *ro=NULL;
     int rc=-1;
     if (!snapshot || !CM_ISOLATION_AVAILABLE) goto done;
+    bool can_call=false;
     if (bridged) {
         roster_wire=json_dumps(bridge_roster,JSON_COMPACT);
-        if (!roster_wire || (json_array_size(bridge_roster) && cm_reply_open(&rw,&ro))) goto done;
+        if (!roster_wire) goto done;
+        can_call=json_array_size(bridge_roster)!=0;
     } else if (offered) {
         json_t *roster=cm_lt_describe(offered);
         if (!json_is_array(roster)) { json_decref(roster); goto done; }
@@ -299,39 +508,35 @@ static int start(struct cell *c,const char *code,uint32_t offered,uint64_t calle
         }
         if (mask) roster_wire=json_dumps(roster,JSON_COMPACT);
         json_decref(roster);
-        if (mask && (!roster_wire || cm_reply_open(&rw,&ro))) goto done;
+        if (mask && !roster_wire) goto done;
+        can_call=mask!=0;
     }
     if (interrupted() || now_ms()>=caller_end) goto done;
-    int pair[2];
-    if (socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair)) goto done;
-    pid_t owner=getpid();
+    char id[CM_CELL_ID_SIZE];
+    if (cm_cell_id(id)) { rc=-2; goto done; }
     uint64_t fork_ms=now_ms();
-    pid_t pid=fork();
-    if (pid==0) {
-        if (prctl(PR_SET_PDEATHSIG,SIGKILL) || getppid()!=owner) _exit(1);
-        if (dup2(pair[1],3)<0 || close_range(4,~0u,0)) _exit(1);
-        close(0); close(1); close(2);
-        sigset_t empty; sigemptyset(&empty);
-        if (clearenv() || sigprocmask(SIG_SETMASK,&empty,NULL)) _exit(1);
-        signal(SIGALRM,SIG_DFL); alarm(bridged ? CODE_BRIDGE_WALL_SECONDS : 3);
-        if (cm_isolate(3)) _exit(1);
-        char *packet=cm_eval(code,snapshot,EVAL_MS,roster_wire,ro,bridged);
-        if (!packet) _exit(1);
-        size_t len=strnlen(packet,CM_MAX_PACKET+1);
-        if (len>CM_MAX_PACKET || write(3,packet,len)!=(ssize_t)len) _exit(1);
-        _exit(0);
-    }
-    if (ro) { munmap((void *)ro,sizeof *ro); ro=NULL; }
-    close(pair[1]);
-    if (pid<0) { close(pair[0]); goto done; }
-    c->pid=pid; c->fd=pair[0]; c->deadline=fork_ms+(bridged ? CODE_BRIDGE_WALL_MS : CELL_MS);
+    pid_t pid;
+    int fd;
+#ifdef __APPLE__
+    if (cm_darwin_start(&pid,&fd,code,snapshot,roster_wire,bridged)) goto done;
+#elif defined(__linux__)
+    int reply_fd=-1;
+    if ((can_call || bridged) && cm_reply_open(&rw,&reply_fd)) goto done;
+    int started=cm_linux_start(&pid,&fd,code,snapshot,roster_wire,reply_fd,bridged);
+    if (reply_fd>=0) close(reply_fd);
+    if (started) goto done;
+#else
+    goto done;
+#endif
+    c->pid=pid; c->fd=fd; c->deadline=fork_ms+(bridged ? CODE_BRIDGE_WALL_MS : CELL_MS);
     c->rpc_deadline=fork_ms+EVAL_MS;
-    c->read_mask=mask; c->reply=rw; rw=NULL;
+    c->read_mask=mask; c->reply=rw; c->can_call=can_call; rw=NULL;
     c->roster=json_incref(bridge_roster);
-    snprintf(c->id,sizeof c->id,"s%llu",(unsigned long long)++sequence);
+    if (bridged) c->modules=cm_modules_capture(bridge_epoch);
+    memcpy(c->id,id,sizeof c->id);
+    c->started_ms=fork_ms;
     rc=0;
  done:
-    if (ro) munmap((void *)ro,sizeof *ro);
     if (rw) munmap(rw,sizeof *rw);
     free(roster_wire);
     free(snapshot);
@@ -360,6 +565,36 @@ static void wait_selected(struct cell *c,uint32_t authority,uint64_t end,uint64_
     }
 }
 
+static json_t *observe_receipt(struct cell *c, bool poll) {
+    uint64_t now=now_ms();
+    uint64_t elapsed=now>c->started_ms?now-c->started_ms:0;
+    bool unread=c->output_read<c->live_size || c->images.read<c->images.count;
+    json_t *source=c->pid?cm_receipt(poll||unread?"running":"yielded",c->id,c->live_output,"",10000):json_copy(c->receipt);
+    if (!c->pid && c->live_size>json_string_length(json_object_get(source,"output")) &&
+        json_object_set_new(source,"output",json_stringn(c->live_output,c->live_size))) {
+        json_decref(source);
+        source=NULL;
+    }
+    size_t offset=c->output_read;
+    json_t *r=cm_observe_receipt(source,&offset,c->observation.max_tokens,c->observation.max_wait,elapsed,c->label);
+    json_decref(source);
+    if (!r) return failure(c->id,"Cannot encode cell observation");
+    if (!cm_audit_page(&c->audit,r,!c->pid)) {
+        json_decref(r);
+        return failure(c->id,"Cannot encode cell audit");
+    }
+    cm_images_observe(&c->images,r,offset,c->observation.tool_call_id);
+    c->output_read=offset;
+    c->observed=!c->pid;
+    return r;
+}
+
+static json_t *unknown_cell(const char *id) {
+    json_t *r=cm_receipt("unknown",id,"","unknown or expired cell_id; up to eight live and eight recent terminal cells per session are retained",10000);
+    json_object_set_new(r,"error_code",json_string("unknown_cell"));
+    return r;
+}
+
 static json_t *dispatch(const char *name,json_t *args,uint32_t authority,uint64_t caller_end) {
     const char *reason=cm_validate(name,args);
     if (reason) return failure("",reason);
@@ -371,7 +606,8 @@ static json_t *dispatch(const char *name,json_t *args,uint32_t authority,uint64_
         struct cell *slot=&cells[i];
         if (spawn ? !slot->id[0] : !strcmp(slot->id,id)) c=slot;
     }
-    if (!c) return failure(id,spawn?"Eight pending cells; collect or cancel one":"Unknown or collected cell");
+    if (!c) return spawn?failure(id,"Eight pending cells; collect or cancel one"):unknown_cell(id);
+    unsigned seconds=0;
     if (cancel) {
         // Cancel before touching any queued request or staged terminal write.
         if (c->pid) {
@@ -382,7 +618,8 @@ static json_t *dispatch(const char *name,json_t *args,uint32_t authority,uint64_
         if (!state) state=json_object();
         if (!state) return failure(id,"Cannot allocate cell state");
         json_t *w=json_object_get(args,"max_wait");
-        uint64_t wait_ms=1000*(json_is_integer(w)?json_integer_value(w):60);
+        seconds=json_is_integer(w)?(unsigned)json_integer_value(w):60;
+        uint64_t wait_ms=1000U*seconds;
         uint64_t end=now_ms()+wait_ms;
         // Preserve prior terminal receipts and state from completed siblings;
         // this pass never consumes an unrelated cell's queued request.
@@ -394,24 +631,21 @@ static json_t *dispatch(const char *name,json_t *args,uint32_t authority,uint64_
             if (c->pid) fail_cell(c,"Script timed out");
             else if (spawn) return failure("","Script timed out");
         }
-        if (spawn && start(c,json_string_value(json_object_get(args,"code")),authority,caller_end,state,NULL)) {
-            if (interrupted()) return interrupt_cells();
-            return failure("",CM_ISOLATION_AVAILABLE ? "Cannot start cell" : CM_ISOLATION_ERROR);
+        if (spawn) {
+            char label[CM_LABEL_SIZE];
+            cm_label(json_object_get(args,"label"),label);
+            int rc=start(c,input_code(args),authority,caller_end,state,NULL);
+            if (rc) return interrupted()?interrupt_cells():start_failure(rc,label);
+            memcpy(c->label,label,strlen(label)+1);
         }
         if (wait_ms) wait_selected(c,authority,end,caller_end);
         else if (!spawn) harvest(c,0,0,caller_end);
     }
     if (interrupted()) return interrupt_cells();
-    if (c->pid) return cm_receipt(spawn?"running":"yielded",c->id,"","",10000);
-    json_t *r=c->receipt; c->receipt=NULL;
-    if (!r) r=failure(c->id,"Cell failed");
-    json_t *cap=json_object_get(args,"max_output_tokens");
-    if (r && json_is_integer(cap)) {
-        json_t *trimmed=cm_receipt(json_string_value(json_object_get(r,"status")),c->id,
-          json_string_value(json_object_get(r,"output")),json_string_value(json_object_get(r,"error")),json_integer_value(cap));
-        json_decref(r);r=trimmed;
-    }
-    forget(c);
+    c->observation=(struct observation){.max_wait=seconds,
+        .max_tokens=(unsigned)json_integer_value(json_object_get(args,"max_output_tokens"))};
+    json_t *r=observe_receipt(c,!seconds);
+    if (c->observed && r && !json_is_true(json_object_get(r,"has_more_output"))) forget(c);
     return r;
 }
 
@@ -434,14 +668,17 @@ uint64_t term_code_run(const uint8_t *name,size_t n,const uint8_t *args,size_t l
 static const char callback_unknown[]="Code Mode callback outcome_unknown; not replayed";
 
 uint64_t term_code_bridge_reset(void) {
-    for (size_t i=0;i<CELL_SLOTS;i++) forget(&bridge_cells[i]);
+    for (size_t i=0;i<BRIDGE_SLOTS;i++) forget(&bridge_cells[i]);
+    cm_modules_reset();
+    bridge_sliced=false;
     json_decref(bridge_state); bridge_state=NULL;
     bridge_bound=false;
     return bridge_epoch==UINT64_MAX ? 0 : bridge_epoch+1;
 }
 
 static struct cell *code_bridge_find(const char *id) {
-    for (size_t i=0;i<CELL_SLOTS;i++)
+    if (!id || !*id) return NULL;
+    for (size_t i=0;i<BRIDGE_SLOTS;i++)
         if (!strcmp(bridge_cells[i].id,id)) return &bridge_cells[i];
     return NULL;
 }
@@ -476,16 +713,37 @@ static json_t *code_bridge_roster(const uint8_t *wire,size_t len) {
     return NULL;
 }
 
-static bool code_bridge_unknown(const struct cell *c) {
-    return c->pending && c->admitted;
+static size_t code_bridge_unsettled(const struct cell *c) {
+    size_t count=0;
+    for (uint32_t i=0;i<c->calls && i<CM_MAX_BRIDGE_CALLS;++i)
+        if (c->pending[i].request && c->pending[i].admitted) count++;
+    return count;
+}
+
+static uint32_t code_bridge_ready(const struct cell *c,uint64_t now) {
+    // Start fresh requests before polling previously admitted work, so a
+    // wait on a child can never hold up another request to start a child.
+    for (uint32_t i=0;i<c->calls;++i) {
+        const struct cm_callback *call=&c->pending[i];
+        if (!call->request || call->admitted) continue;
+        const char *name=json_string_value(json_object_get(call->request,"name"));
+        if (strcmp(name,"shell") || code_bridge_shell_capacity()) return i+1;
+    }
+    for (uint32_t n=0;n<c->calls;++n) {
+        uint32_t i=(c->poll_cursor+n)%c->calls;
+        const struct cm_callback *call=&c->pending[i];
+        if (call->request && call->admitted && call->next_poll<=now &&
+            (!call->shell || cm_shell_ready(call->shell))) return i+1;
+    }
+    return 0;
 }
 
 static void code_bridge_interrupt(void) {
-    for (size_t i=0;i<CELL_SLOTS;i++) {
+    for (size_t i=0;i<BRIDGE_SLOTS;i++) {
         struct cell *c=&bridge_cells[i];
         if (!c->pid) continue;
         finish(c);
-        c->receipt=cm_receipt("cancelled",c->id,"",code_bridge_unknown(c)?callback_unknown:"Interrupted",10000);
+        c->receipt=cm_receipt("cancelled",c->id,"",code_bridge_unsettled(c)?callback_unknown:"Interrupted",10000);
     }
 }
 
@@ -496,44 +754,109 @@ static bool code_bridge_peer_closed(const struct cell *c) {
            (rc>0 && (p.revents & (POLLHUP|POLLERR|POLLNVAL)));
 }
 
-static void code_bridge_publish(struct cell *c,const char *wire,size_t bytes) {
+static void code_bridge_publish(struct cell *c,uint32_t id,const char *wire,size_t bytes) {
     if (!bytes || bytes>CM_MAX_REPLY || bytes>CM_MAX_REPLY_TOTAL-c->reply_bytes) {
         fail_cell(c,"Cannot encode Code Mode broker reply");
         return;
     }
     c->reply_bytes+=bytes;
-    cm_reply_publish(c->reply,c->calls,wire,bytes);
+    if (publish(c,id,wire,bytes))
+        fail_cell(c,code_bridge_unsettled(c)?callback_unknown:"Code Mode broker reply transport failed");
 }
 
-// Passive harvesting never admits a callback, not even one that is queued
-// behind a pending script in a different cell. Once claimed, a request remains
-// the only outstanding one for this cell until resolved or killed.
+// The JS method is synthetic, but the host invocation is the admitted native
+// spawn_agent tool (pinned Go nestedCell.CallSwarm).
+static const char *code_bridge_audit_name(const char *name) {
+    return !strcmp(name,CM_RPC_SWARM)?"spawn_agent":name;
+}
+
+static void collect_image(struct cell *c, ssize_t length) {
+    char frame[CM_IMAGE_FRAME];
+    const char *error = "invalid image frame";
+    if (length > 0 && (size_t)length <= sizeof frame) {
+        ssize_t got = take_packet(c->fd, frame, sizeof frame);
+        if (got < 0 && errno == EINTR) return;
+        if (got == length && frame[0] == 'I') {
+            error = cm_images_frame(&c->images,frame,(size_t)got,c->live_size);
+            if (!error && frame[1] == '.') c->live_written_ms=now_ms();
+        }
+    }
+    if (error) {
+        char message[256];
+        snprintf(message,sizeof message,"image emission: %s",error);
+        fail_cell(c,message);
+        json_object_set_new(c->receipt,"error_code",json_string("image_error"));
+    }
+}
+
+// Reads only immutable source snapshots and checks their live policy.
+// This tag cannot admit a callback, grant a tool, or read a guest path.
+static void code_bridge_module(struct cell *c, ssize_t n) {
+    char request[CM_MODULE_REQUEST], response[CM_MODULE_CHUNK + CM_REPLY_HEADER];
+    if (n <= 0 || n > (ssize_t)sizeof request || c->module_calls >= CM_MODULE_CALLS) goto invalid;
+    ssize_t got=take_packet(c->fd,request,sizeof request);
+    if (got<0 && errno==EINTR) return;
+    if (got!=n) goto invalid;
+    uint32_t id=++c->module_calls;
+    char *wire=response+CM_REPLY_HEADER;
+    size_t len=cm_modules_lookup(bridge_epoch,c->modules,c->roster,request,(size_t)got,wire);
+    if (!len || len>CM_MODULE_CHUNK) goto invalid;
+#ifdef __APPLE__
+    response[0]='M';
+    memcpy(response+1,&id,sizeof id);
+    if (cm_darwin_send(c->fd,response,len+CM_REPLY_HEADER,true)) goto invalid;
+#elif defined(__linux__)
+    if (!c->reply) goto invalid;
+    memcpy(c->reply->module_data,wire,len);
+    c->reply->module_len=(uint32_t)len;
+    atomic_store_explicit(&c->reply->module_id,id,memory_order_release);
+#else
+    goto invalid;
+#endif
+    return;
+invalid:
+    fail_cell(c,code_bridge_unsettled(c)?callback_unknown:"Code Mode module transport failed");
+}
+
+// Passive harvesting never admits callbacks. Only the selected positive
+// observation may consume a queued request.
 static void code_bridge_harvest(struct cell *c,uint64_t admit_until) {
     if (!c->pid || interrupted()) return;
     if (caller_expired(c->deadline)) {
-        fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Code Mode cell wall limit exceeded");
-        return;
-    }
-    if (c->pending) {
-        if (code_bridge_peer_closed(c))
-            fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Code Mode callback peer closed");
+        fail_cell(c,code_bridge_unsettled(c)?callback_unknown:"Code Mode cell wall limit exceeded");
         return;
     }
     char tag;
-    ssize_t n=recv(c->fd,&tag,1,MSG_DONTWAIT|MSG_PEEK|MSG_TRUNC);
+    ssize_t n=peek_packet(c->fd,&tag);
     if (n<0 && (errno==EAGAIN || errno==EINTR)) return;
     if (n<=0) {
-        fail_cell(c,"Script timed out, exhausted limits or failed to start");
+        fail_cell(c,code_bridge_unsettled(c)?callback_unknown:"Script timed out, exhausted limits or failed to start");
+        return;
+    }
+    if (tag=='I') {
+        collect_image(c,n);
+        return;
+    }
+    if (c->images.size) {
+        fail_cell(c,"Incomplete Code Mode image frame");
+        return;
+    }
+    if (tag=='O') {
+        collect_output(c,n);
+        return;
+    }
+    if (tag=='M') {
+        code_bridge_module(c,n);
         return;
     }
     if (tag=='Q') {
-        if (!c->reply || n>CM_MAX_REQUEST || c->limited) {
+        if (!c->can_call || n>CM_MAX_REQUEST || c->limited) {
             fail_cell(c,"Invalid Code Mode broker request");
             return;
         }
         if (!admit_until || caller_expired(admit_until) || interrupted()) return;
         char data[CM_MAX_REQUEST];
-        ssize_t got=recv(c->fd,data,sizeof data,MSG_DONTWAIT|MSG_TRUNC);
+        ssize_t got=take_packet(c->fd,data,sizeof data);
         if (got<0 && errno==EINTR) return;
         uint32_t id=c->calls+1;
         json_t *request=got==n?cm_bridge_request(data,(size_t)got,id):NULL;
@@ -543,14 +866,15 @@ static void code_bridge_harvest(struct cell *c,uint64_t admit_until) {
         }
         c->calls=id;
         const char *name=json_string_value(json_object_get(request,"name"));
-        if (id>CM_MAX_CALLS || CM_MAX_REPLY_TOTAL-c->reply_bytes<CM_MAX_REPLY+sizeof limit_reply-1) {
-            c->limited=true;
-            code_bridge_publish(c,limit_reply,sizeof limit_reply-1);
+        if (CM_MAX_REPLY_TOTAL-c->reply_bytes<CM_MAX_REPLY+CM_MAX_BRIDGE_CALLS*sizeof limit_reply) {
+            if (!cm_audit_begin(&c->audit,id,code_bridge_audit_name(name))) cm_audit_finish(&c->audit,id,"not_dispatched","limit_exceeded",false);
+            code_bridge_publish(c,id,limit_reply,sizeof limit_reply-1);
         } else if (!code_bridge_roster_has(c->roster,name)) {
             const char *wire=rejection("unknown_tool");
-            code_bridge_publish(c,wire,strlen(wire));
+            if (!cm_audit_begin(&c->audit,id,code_bridge_audit_name(name))) cm_audit_finish(&c->audit,id,"not_dispatched","unknown_tool",false);
+            code_bridge_publish(c,id,wire,strlen(wire));
         } else {
-            c->pending=request;
+            c->pending[id-1].request=request;
             return;
         }
         json_decref(request);
@@ -561,63 +885,115 @@ static void code_bridge_harvest(struct cell *c,uint64_t admit_until) {
         return;
     }
     char data[CM_MAX_PACKET];
-    ssize_t got=recv(c->fd,data,sizeof data,MSG_DONTWAIT|MSG_TRUNC);
+    ssize_t got=take_packet(c->fd,data,sizeof data);
     if (got==n) collect_final(c,data,(size_t)got,c->deadline,&bridge_state);
     else if (got>=0 || errno!=EINTR) fail_cell(c,"Invalid Code Mode terminal packet");
 }
 
-static json_t *code_bridge_callback(struct cell *c) {
+static json_t *code_bridge_callback(struct cell *c,uint32_t id) {
+    struct cm_callback *call=&c->pending[id-1];
     const struct observation *o=&c->observation;
     uint64_t deadline=earlier(o->deadline,c->deadline);
     if (interrupted() || caller_expired(deadline)) return NULL;
     if (code_bridge_peer_closed(c)) {
-        fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Code Mode callback peer closed");
+        fail_cell(c,code_bridge_unsettled(c)?callback_unknown:"Code Mode callback peer closed");
         return NULL;
     }
     json_t *r=json_pack("{s:s,s:s,s:s,s:s,s:I,s:O,s:O,s:I,s:I,s:b}",
         "status","callback","cell_id",c->id,"output","","error","",
-        "request_id",(json_int_t)c->calls,
-        "name",json_object_get(c->pending,"name"),"arguments",json_object_get(c->pending,"arguments"),
+        "request_id",(json_int_t)id,
+        "name",json_object_get(call->request,"name"),"arguments",json_object_get(call->request,"arguments"),
         "deadline_ms",(json_int_t)deadline,
-        "wall_ms",(json_int_t)c->deadline,"resumed",(int)c->admitted);
+        "wall_ms",(json_int_t)c->deadline,"resumed",(int)call->admitted);
     if (r) {
         if (interrupted() || caller_expired(deadline)) {
             json_decref(r);
             return NULL;
         }
-        c->claimed=true;
-        c->admitted=true;
+        if (!call->admitted && cm_audit_begin(&c->audit,id,code_bridge_audit_name(json_string_value(json_object_get(call->request,"name"))))) {
+            json_decref(r);
+            fail_cell(c,"Cannot record Code Mode callback");
+            return NULL;
+        }
+        json_t *key=json_object_get(c->audit.rows[id-1],"call_id");
+        if (!json_is_string(key) || json_object_set(r,"call_id",key) ||
+            (call->shell && json_object_set_new(r,"host_reply",json_string(cm_shell_reply(call->shell))))) {
+            json_decref(r);
+            fail_cell(c,code_bridge_unsettled(c)?callback_unknown:"Cannot report Code Mode callback identity");
+            return NULL;
+        }
+        c->claimed=id;
+        call->admitted=true;
+        c->poll_cursor=id;
     } else {
-        fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Cannot allocate Code Mode callback receipt");
+        fail_cell(c,code_bridge_unsettled(c)?callback_unknown:"Cannot allocate Code Mode callback receipt");
     }
     return r;
 }
 
-static json_t *code_bridge_receipt(struct cell *c) {
-    if (c->pid) return cm_receipt(c->observation.spawn?"running":"yielded",c->id,"","",10000);
-    json_t *r=c->receipt;
-    c->receipt=NULL;
-    if (!r) r=failure(c->id,"Cell failed");
-    if (r && c->observation.max_tokens<10000) {
-        json_t *trimmed=cm_receipt(json_string_value(json_object_get(r,"status")),c->id,
-            json_string_value(json_object_get(r,"output")),json_string_value(json_object_get(r,"error")),
-            c->observation.max_tokens);
-        json_decref(r); r=trimmed;
+static const char *code_bridge_unread(const struct cell *c) {
+    json_t *text=json_object_get(c->receipt,"output");
+    const char *output=c->live_size>json_string_length(text)?c->live_output:json_string_value(text);
+    return output ? output+c->output_read : "";
+}
+
+// Go retains eight live and eight terminal cells independently. When a
+// terminal receipt must expire, prefer an observed, fully drained one.
+static void code_bridge_prune(void) {
+    for (;;) {
+        size_t count=0;
+        struct cell *oldest=NULL,*drained=NULL;
+        for (size_t i=0;i<BRIDGE_SLOTS;i++) {
+            struct cell *c=&bridge_cells[i];
+            if (!c->id[0] || c->pid || c->suspended) continue;
+            count++;
+            if (!oldest || c->finished_order<oldest->finished_order) oldest=c;
+            if (c->observed && !*code_bridge_unread(c) && c->images.read==c->images.count &&
+                (!drained || c->finished_order<drained->finished_order)) drained=c;
+        }
+        if (count<=CELL_SLOTS) break;
+        forget(drained ? drained : oldest);
     }
-    forget(c);
+}
+
+static json_t *code_bridge_receipt(struct cell *c) {
+    c->suspended=false;
+    json_t *r=observe_receipt(c,c->observation.poll);
+    code_bridge_prune();
     return r;
 }
 
 static json_t *code_bridge_observe(struct cell *c) {
+    c->suspended=false;
+    uint64_t phase_start=now_ms();
+    uint64_t slice_end=phase_start+OBSERVATION_SLICE_MS;
     while (c->pid && !interrupted()) {
         uint64_t end=earlier(c->deadline,c->observation.deadline);
         code_bridge_harvest(c,end);
         uint64_t now=now_ms();
         if (!c->pid || !now || now>=end || interrupted()) break;
-        if (c->pending) {
-            json_t *r=code_bridge_callback(c);
+        if (c->output_read<c->live_size || c->images.read<c->images.count) {
+            // Returning from a broker (possibly a human prompt) starts a
+            // fresh observation phase. Let its reply reach the worker before
+            // deciding that the earlier text burst is all that is available.
+            uint64_t written=c->live_written_ms>phase_start?c->live_written_ms:phase_start;
+            uint64_t settle=written+OUTPUT_SETTLE_MS;
+            if (now>=settle) break;
+            end=earlier(end,settle);
+        }
+        uint32_t ready=code_bridge_ready(c,now);
+        if (ready) {
+            json_t *r=code_bridge_callback(c,ready);
             if (r) return r;
             break;
+        }
+        if (bridge_sliced) {
+            if (now>=slice_end) {
+                json_t *r=cm_receipt("observing",c->id,"","",10000);
+                if (r) c->suspended=true;
+                return r;
+            }
+            end=earlier(end,slice_end);
         }
         struct pollfd p={c->fd,POLLIN,0};
         int rc=poll(&p,1,(int)earlier(POLL_MS,end-now));
@@ -635,7 +1011,7 @@ static uint64_t code_bridge_dump(json_t *r,uint8_t *out,size_t cap) {
 }
 
 static json_t *code_bridge_dispatch(const char *name,json_t *args,const uint8_t *roster,size_t roster_len,
-                            uint64_t started,uint64_t budget_ms) {
+                            uint64_t started,uint64_t budget_ms,const char *tool_call_id) {
     const char *invalid=cm_validate(name,args);
     if (invalid) return failure("",invalid);
     if (interrupted()) {
@@ -645,23 +1021,52 @@ static json_t *code_bridge_dispatch(const char *name,json_t *args,const uint8_t 
     bool spawn=!strcmp(name,"spawn_script");
     bool cancel=!strcmp(name,"cancel_script");
     const char *id=spawn?"":json_string_value(json_object_get(args,"cell_id"));
-    struct cell *c=code_bridge_find(id);
-    if (!c) return failure(id,spawn?"Eight pending cells; collect or cancel one":"Unknown or collected cell");
-    if (cancel) {
-        // Never read a staged terminal packet when the selected action is cancel.
-        if (c->pid) {
-            finish(c);
-            c->receipt=cm_receipt("cancelled",c->id,"",code_bridge_unknown(c)?callback_unknown:"",10000);
-        }
-        return code_bridge_receipt(c);
-    }
-    if (c->claimed) return failure(id,"Code Mode callback is already claimed");
-    for (size_t i=0;i<CELL_SLOTS;i++)
-        if (&bridge_cells[i]!=c) code_bridge_harvest(&bridge_cells[i],0);
+    struct cell *c=NULL;
+    for (size_t i=0;i<BRIDGE_SLOTS;i++)
+        if (!cancel || strcmp(bridge_cells[i].id,id)) code_bridge_harvest(&bridge_cells[i],0);
+    code_bridge_prune();
     if (interrupted()) {
         code_bridge_interrupt();
         return failure(id,"Interrupted");
     }
+    if (spawn) {
+        size_t live=0;
+        for (size_t i=0;i<BRIDGE_SLOTS;i++) {
+            if (bridge_cells[i].pid) live++;
+            else if (!bridge_cells[i].id[0] && !c) c=&bridge_cells[i];
+        }
+        if (live>=CELL_SLOTS || !c) {
+            json_t *busy=cm_receipt("busy","","","eight live cells already admitted; wait or cancel a live cell",10000);
+            json_t *ids=json_array();
+            for (size_t i=0;ids && i<BRIDGE_SLOTS;i++)
+                if (bridge_cells[i].pid) json_array_append_new(ids,json_string(bridge_cells[i].id));
+            json_object_set_new(busy,"error_code",json_string("session_cell_limit"));
+            json_object_set_new(busy,"live_cell_ids",ids);
+            return busy;
+        }
+    } else {
+        c=code_bridge_find(id);
+        if (!c) return unknown_cell(id);
+    }
+    if (cancel) {
+        // Drain only already-emitted text: a cancel cannot admit a request
+        // or consume a terminal packet containing staged state writes.
+        while (c->pid && !interrupted()) {
+            char tag;
+            ssize_t n=peek_packet(c->fd,&tag);
+            if (n<=0 || (tag!='O' && tag!='I')) break;
+            if (tag=='O') collect_output(c,n);
+            else collect_image(c,n);
+        }
+        if (c->pid) {
+            finish(c);
+            c->receipt=cm_receipt("cancelled",c->id,"",code_bridge_unsettled(c)?callback_unknown:"",10000);
+        }
+        c->observation=(struct observation){.max_tokens=10000};
+        strcpy(c->observation.tool_call_id,tool_call_id);
+        return code_bridge_receipt(c);
+    }
+    if (c->pid && c->claimed) return failure(id,"Code Mode callback is already claimed");
     json_t *wait=json_object_get(args,"max_wait");
     json_t *tokens=json_object_get(args,"max_output_tokens");
     uint64_t wait_ms=1000*(json_is_integer(wait)?(uint64_t)json_integer_value(wait):60);
@@ -671,32 +1076,46 @@ static json_t *code_bridge_dispatch(const char *name,json_t *args,const uint8_t 
         if (!bridge_state) return failure("","Cannot allocate cell state");
         json_t *parsed=code_bridge_roster(roster,roster_len);
         if (!parsed) return failure("","Invalid Code Mode bridge roster");
-        int rc=start(c,json_string_value(json_object_get(args,"code")),0,caller_end,bridge_state,parsed);
+        char label[CM_LABEL_SIZE];
+        cm_label(json_object_get(args,"label"),label);
+        int rc=start(c,input_code(args),0,caller_end,bridge_state,parsed);
         json_decref(parsed);
-        if (rc) return failure("",CM_ISOLATION_AVAILABLE ? "Cannot start code cell" : CM_ISOLATION_ERROR);
+        if (rc) return start_failure(rc,label);
+        memcpy(c->label,label,strlen(label)+1);
+        c->started_order=++bridge_order;
     }
     c->observation=(struct observation){
         .deadline=earlier(started+wait_ms,caller_end),
-        .max_tokens=json_is_integer(tokens)?(unsigned)json_integer_value(tokens):10000,
-        .spawn=spawn,
+        .max_tokens=json_integer_value(tokens)>0?(unsigned)json_integer_value(tokens):10000,
+        .max_wait=(unsigned)(wait_ms/1000),
+        .poll=!wait_ms,
     };
+    strcpy(c->observation.tool_call_id,tool_call_id);
     if (!wait_ms && spawn) return code_bridge_receipt(c);
     return code_bridge_observe(c);
 }
 
 uint64_t term_code_bridge_run(const uint8_t *name,size_t n,const uint8_t *args,size_t len,
-                           const uint8_t *roster,size_t roster_len,uint64_t epoch,
+                           const uint8_t *roster,size_t roster_len,const uint8_t *call_id,size_t call_len,uint64_t epoch,
                            uint64_t budget_ms,uint8_t *out,size_t cap) {
     uint64_t started=now_ms();
     if (!started || !name || !args || !out || cap<2*CM_MAX_PACKET ||
-        !n || n>32 || memchr(name,0,n) || len>CM_MAX_PACKET) return 0;
+        !n || n>32 || memchr(name,0,n) || len>CM_MAX_PACKET || call_len>CM_PROVIDER_CALL_ID ||
+        (call_len && (!call_id || memchr(call_id,0,call_len)))) return 0;
     if (!epoch || (bridge_bound ? epoch!=bridge_epoch : epoch<=bridge_epoch))
         return code_bridge_dump(failure("","Stale Code Mode bridge grant"),out,cap);
     bridge_bound=true;
     bridge_epoch=epoch;
     char tool[33]; memcpy(tool,name,n); tool[n]=0;
     json_t *input=json_loadb((const char *)args,len,JSON_REJECT_DUPLICATES,NULL);
-    json_t *r=json_is_object(input)?code_bridge_dispatch(tool,input,roster,roster_len,started,budget_ms):
+    char call[CM_PROVIDER_CALL_ID+1]={0};
+    if (call_len) {
+        memcpy(call,call_id,call_len);
+        // A provider reusing an ID must never cause previously emitted bytes
+        // to attach to an unrelated observation under the same ID.
+        json_decref(tool_media_take(call));
+    }
+    json_t *r=json_is_object(input)?code_bridge_dispatch(tool,input,roster,roster_len,started,budget_ms,call):
                                    failure("","Expected JSON object");
     json_decref(input);
     return code_bridge_dump(r,out,cap);
@@ -708,7 +1127,7 @@ static struct cell *code_bridge_claimed(const uint8_t *cell_id,size_t len,uint64
         memchr(cell_id,0,len)) return NULL;
     memcpy(id,cell_id,len); id[len]=0;
     struct cell *c=code_bridge_find(id);
-    return c && c->pid && c->pending && c->claimed && c->calls==request_id?c:NULL;
+    return c && c->pid && c->claimed && c->claimed==request_id?c:NULL;
 }
 
 uint64_t term_code_bridge_resolve(const uint8_t *cell_id,size_t len,uint64_t epoch,
@@ -721,18 +1140,53 @@ uint64_t term_code_bridge_resolve(const uint8_t *cell_id,size_t len,uint64_t epo
         code_bridge_interrupt();
         return code_bridge_dump(code_bridge_receipt(c),out,cap);
     }
-    const char *name=json_string_value(json_object_get(c->pending,"name"));
-    json_t *valid=cm_rpc_reply((const char *)reply,reply_len,!strcmp(name,CM_RPC_SWARM));
+    struct cm_callback *call=&c->pending[request_id-1];
+    const char *name=json_string_value(json_object_get(call->request,"name"));
+    bool typed=!strcmp(name,CM_RPC_SWARM);
+    json_t *valid=cm_rpc_host_reply((const char *)reply,reply_len,typed);
     if (!valid || interrupted() || caller_expired(c->deadline) || code_bridge_peer_closed(c)) {
         json_decref(valid);
         fail_cell(c,callback_unknown);
         return code_bridge_dump(code_bridge_receipt(c),out,cap);
     }
+    const char *image_error=NULL;
+    char *projected=NULL;
+    const char *nested_id=!strcmp(name,"view_image")?json_string_value(
+        json_object_get(c->audit.rows[request_id-1],"call_id")):NULL;
+    if (nested_id || json_object_get(valid,"content")) {
+        image_error=cm_images_project(&c->images,valid,nested_id);
+        if (image_error) {
+            json_decref(valid);
+            valid=json_pack("{s:s}","error",image_error);
+        }
+        projected=json_dumps(valid,JSON_COMPACT);
+        reply=(const uint8_t *)projected;
+        reply_len=projected?strlen(projected):0;
+    }
+    static const char result_limit[]="{\"error\":\"result_limit\"}";
+    size_t remaining=CM_MAX_REPLY_TOTAL-c->reply_bytes;
+    size_t reserve=CM_MAX_BRIDGE_CALLS*sizeof limit_reply;
+    if (!reply_len || reply_len>CM_MAX_REPLY || remaining<=reserve || reply_len>remaining-reserve) {
+        reply=(const uint8_t *)result_limit;
+        reply_len=sizeof result_limit-1;
+        if (json_object_get(valid,"error") || json_is_true(json_object_get(valid,"timedOut")))
+            cm_audit_reply(&c->audit,(uint32_t)request_id,valid);
+        else
+            cm_audit_finish(&c->audit,(uint32_t)request_id,"completed","result_limit",false);
+    } else if (image_error) {
+        // Tool effects already completed. A bad artifact rejects only its JS projection.
+        cm_audit_finish(&c->audit,(uint32_t)request_id,"completed","image_error",false);
+    } else {
+        cm_audit_reply(&c->audit,(uint32_t)request_id,valid);
+    }
     json_decref(valid);
-    json_decref(c->pending); c->pending=NULL;
-    c->admitted=false;
-    c->claimed=false;
-    code_bridge_publish(c,(const char *)reply,reply_len);
+    code_bridge_publish(c,(uint32_t)request_id,(const char *)reply,reply_len);
+    free(projected);
+    if (!c->pid) return code_bridge_dump(code_bridge_receipt(c),out,cap);
+    json_decref(call->request);
+    cm_shell_close(call->shell);
+    *call=(struct cm_callback){0};
+    c->claimed=0;
     return code_bridge_dump(code_bridge_observe(c),out,cap);
 }
 
@@ -741,13 +1195,78 @@ uint64_t term_code_bridge_yield(const uint8_t *cell_id,size_t len,uint64_t epoch
     if (!out || cap<2*CM_MAX_PACKET) return 0;
     struct cell *c=code_bridge_claimed(cell_id,len,epoch,request_id);
     if (!c) return code_bridge_dump(failure("","Stale Code Mode callback"),out,cap);
-    const char *name=json_string_value(json_object_get(c->pending,"name"));
-    if (strcmp(name,CM_RPC_SWARM)) {
-        fail_cell(c,callback_unknown);
-        return code_bridge_dump(code_bridge_receipt(c),out,cap);
+    c->pending[request_id-1].next_poll=now_ms()+POLL_MS;
+    c->claimed=0;
+    return code_bridge_dump(code_bridge_observe(c),out,cap);
+}
+
+static uint64_t code_bridge_notice(uint64_t epoch,bool tell_empty,uint8_t *out,size_t cap) {
+    if (!out || !cap || !epoch) return 0;
+    if (bridge_bound && epoch!=bridge_epoch) return 0;
+    for (size_t i=0;i<BRIDGE_SLOTS;i++) code_bridge_harvest(&bridge_cells[i],0);
+    code_bridge_prune();
+    size_t used=0;
+    uint64_t after=0;
+    int n=snprintf((char *)out,cap,"<live_code_cells>\n");
+    if (n<0 || (size_t)n>=cap) return 0;
+    used=(size_t)n;
+    for (;;) {
+        struct cell *c=NULL;
+        for (size_t i=0;i<BRIDGE_SLOTS;i++) {
+            struct cell *candidate=&bridge_cells[i];
+            if (candidate->started_order>after && (!c || candidate->started_order<c->started_order)) c=candidate;
+        }
+        if (!c) break;
+        after=c->started_order;
+        const char *status=json_string_value(json_object_get(c->receipt,"status"));
+        if (c->pid) {
+            char tag=0;
+            bool waiting=code_bridge_ready(c,0) || (peek_packet(c->fd,&tag)>0 && tag=='Q');
+            status=waiting && !code_bridge_unsettled(c) ? "waiting_calls" : "running";
+        }
+        n=snprintf((char *)out+used,cap-used,"%s %s live=%s more_output=%s unsettled=%zu\n", c->id,
+            status ? status : "failed", c->pid ? "true" : "false", (*code_bridge_unread(c) || c->images.read<c->images.count) ? "true" : "false",
+            code_bridge_unsettled(c));
+        if (n<0 || (size_t)n>=cap-used) return 0;
+        used+=(size_t)n;
     }
-    c->claimed=false;
-    if (interrupted()) code_bridge_interrupt();
-    else code_bridge_harvest(c,0);
-    return code_bridge_dump(code_bridge_receipt(c),out,cap);
+    if (!after && !tell_empty) return 0;
+    n=snprintf((char *)out+used,cap-used,"%s</live_code_cells>\n"
+        "Status as of the next message; later script results and lists replace it. Up to eight live scripts per session. "
+        "Use wait_script/cancel_script with these handles. Collect session recall output this turn. Other cells survive turn end; "
+        "human Stop cancels all. Never replay uncertain effects.", after ? "" : "none\n");
+    return n>=0 && (size_t)n<cap-used ? used+(size_t)n : 0;
+}
+
+// These operations are for the trusted request/UI pump only, never admitted
+// to the guest's roster. A slice resumes the same observation, not a new
+// script or wait, and cannot re-admit a claimed callback.
+uint64_t term_code_lifecycle(uint64_t op,uint64_t epoch,const uint8_t *id,size_t len,uint8_t *out,size_t cap) {
+    switch (op) {
+        case 0: case 1:
+            return code_bridge_notice(epoch,op==1,out,cap);
+        case 2:
+            code_bridge_interrupt();
+            code_bridge_prune();
+            json_decref(interrupt_cells());
+            return 0;
+        case 3: case 4:
+            bridge_sliced=op==3;
+            if (!bridge_sliced) {
+                for (size_t i=0;i<BRIDGE_SLOTS;i++) bridge_cells[i].suspended=false;
+                code_bridge_prune();
+            }
+            return 0;
+        case 5: {
+            char key[sizeof bridge_cells[0].id];
+            if (!out || cap<2*CM_MAX_PACKET || !id || !len || len>=sizeof key || memchr(id,0,len) ||
+                !bridge_sliced || !bridge_bound || epoch!=bridge_epoch) return 0;
+            memcpy(key,id,len); key[len]=0;
+            struct cell *c=code_bridge_find(key);
+            if (!c || c->claimed || !c->suspended) return 0;
+            return code_bridge_dump(code_bridge_observe(c),out,cap);
+        }
+        default:
+            return 0;
+    }
 }

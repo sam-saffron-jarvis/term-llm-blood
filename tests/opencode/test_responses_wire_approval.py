@@ -11,7 +11,7 @@ from opencode_fixture import OC, rcall, resp
 
 MODEL = "gpt-6-luna"
 TOOL = "write_file"
-CALL_ID = "a14-denied-write"
+CALL_ID = "denied-write"
 TARGET = "guarded-note.txt"
 ORIGINAL = b"Keep this synthetic note unchanged.\n"
 FINAL = "The tool could not write the note."
@@ -27,7 +27,7 @@ def check(binary):
 
         # input creates an empty stdin pipe, not an interactive approval terminal.
         result = subprocess.run(
-            [str(f.binary), "ask", "--approval", "prompt", "--text", "--no-spinner", "--no-session",
+            [str(f.binary), "ask", "--approval", "prompt", "--porcelain", "--no-spinner", "--no-session",
              "--tools", TOOL, "-p", f"opencode-go:{MODEL}-low",
              f"Replace the contents of {TARGET}."],
             cwd=f.root, env=f.env, input="", text=True, capture_output=True, timeout=20,

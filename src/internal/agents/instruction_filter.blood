@@ -1,0 +1,144 @@
+namespace agents
+
+// Gates are read only in the user's own AGENTS.md; project files pass through
+// unchanged. Gate delimiters are literal inside indented and fenced code.
+priv fn marker_indent(line: str) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && at < 4 && line.byte(at) == 32u8 { at += 1 }
+    at
+}
+
+priv fn fence_delimiter(line: str) -> str {
+    let at = marker_indent(line)
+    if at > 3 || at == line.len() { return "" }
+    let delimiter = line.byte(at)
+    if delimiter != 96u8 && delimiter != 126u8 { return "" }
+    let end = at + 1
+    while end < line.len() && line.byte(end) == delimiter { end += 1 }
+    if end - at >= 3 { line[at..end].clone() } else { "" }
+}
+
+priv fn gate_marker(line: str) -> Option<str> {
+    let at = marker_indent(line)
+    if at > 3 { return .None }
+    let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+    while end > at && line.byte(end - 1) == 32u8 { end -= 1 }
+    if end < at + 6 || !line[at..end].starts_with("[[[") || !line[at..end].ends_with("]]]") { return .None }
+    let spec = line[at + 3..end - 3]
+    if spec.contains("[") || spec.contains("]") { return .None }
+    .Some(spec.clone())
+}
+
+// The only wildcard metacharacter is '*', and it spans slash as well.
+priv fn gate_glob(actual: str, want: str) -> bool {
+    let pieces = want.split("*")
+    let head = pieces[0]
+    let tail = pieces[pieces.len() - 1]
+    if !actual.starts_with(head) || !actual.ends_with(tail) || head.len() + tail.len() > actual.len() { return false }
+    let between = actual[head.len()..actual.len() - tail.len()]
+    let at: u64 = 0
+    for i in 1..pieces.len() - 1 {
+        let piece = pieces[i]
+        if piece.is_empty() { continue }
+        let pos = between.find_from(piece, at) catch { _ => return false }
+        at = pos + piece.len()
+    }
+    true
+}
+
+priv fn gate_component(actual: str, want: str) -> bool {
+    if want.is_empty() || want == "*" { return true }
+    if actual.is_empty() { return false }
+    if actual == want { return true }
+    if want.contains("*") { return gate_glob(actual, want) }
+    if !actual.starts_with(want) { return false }
+    !std.text.is_alphanumeric(std.text.decode_char(actual, want.len()).c)
+}
+
+priv fn gate_spec(spec: str, provider: str, model: str) -> bool {
+    let colon = spec.find(":") ?? spec.len()
+    if colon < spec.len() {
+        if gate_component(provider, spec[..colon]) && gate_component(model, spec[colon + 1..]) { return true }
+        // Some model IDs themselves include a colon (e.g. llama3.2:latest).
+        return gate_component(model, spec)
+    }
+    gate_component(provider, spec) || gate_component(model, spec)
+}
+
+priv fn gate_matches(specs: str, provider: str, model: str) -> bool {
+    let positive = false
+    let matched = false
+    for raw in specs.replace("|", ",").split(",") {
+        let spec = std.text.lower(raw.trim())
+        let negated = spec.starts_with("!")
+        if negated { spec = spec[1..].trim() }
+        if spec.is_empty() { continue }
+        let applies = spec == "*" || spec == "all" || gate_spec(spec, provider, model)
+        if negated {
+            if applies { return false }
+        } else {
+            positive = true
+            matched = matched || applies
+        }
+    }
+    !positive || matched
+}
+
+pub fn filter_instructions_for_model(content: str, provider: str, model: str) -> str {
+    if !content.contains("[[[") { return content.clone() }
+    let provider_key = std.text.lower(provider.trim())
+    let model_name = std.text.lower(model.trim())
+    let unknown = provider_key.is_empty() && model_name.is_empty()
+    let out = ""
+    let include = true
+    let saw_gate = false
+    let fence = ""
+    let blank = false
+    for line in content.split("\n") {
+        let delim = fence_delimiter(line)
+        if !fence.is_empty() || !delim.is_empty() {
+            if fence.is_empty() { fence = move delim }
+            else if delim.len() >= fence.len() && delim.byte(0) == fence.byte(0) { fence = "" }
+        } else if gate_marker(line) is .Some(specs) {
+            saw_gate = true
+            include = unknown || gate_matches(specs, provider_key, model_name)
+            continue
+        }
+        if !include { continue }
+        if line.trim().is_empty() { blank = true; continue }
+        if !out.is_empty() {
+            out.push("\n")
+            if blank { out.push("\n") }
+        }
+        blank = false
+        out.push(line)
+    }
+    if saw_gate { out } else { content.clone() }
+}
+
+test "project instructions filter user gate lists, vetoes, and resets" {
+    let doc = "\nshared\n\n[[[CLAUDE-BIN:opus | :sol, !opus]]]\nnot opus\n\n---\ntext\n[[[]]]\n\n\nclosing\n\n"
+    assert filter_instructions_for_model(doc, "claude-bin", "opus-max") == "shared\n\nclosing"
+    assert filter_instructions_for_model(doc, " CHATGPT ", "Sol-high ") == "shared\n\nnot opus\n\n---\ntext\n\nclosing"
+    assert filter_instructions_for_model(doc, "", "").contains("not opus")
+    assert filter_instructions_for_model("[[[!opus]]]\nno opus\n[[[opus]]]\nopus only\n---\nend\n", "claude-bin", "opus-max") == "opus only\n---\nend"
+}
+
+test "project instructions gates retain inline, fenced and indented syntax" {
+    let literal = "intro `[[[foo]]]`\r\n\r\n````md\r\n```\r\n[[[foo]]]\r\n````\r\n\r\n    [[[foo]]]\r\n"
+    assert filter_instructions_for_model(literal, "chatgpt", "sol") == literal
+    let gated = "  [[[foo]]]  \r\nreject\r\n[[[all]]]\r\nretain\r\n"
+    assert filter_instructions_for_model(gated, "chatgpt", "sol") == "retain\r"
+}
+
+test "project instructions match model prefixes and explicit globs" {
+    assert gate_spec("opus", "claude-bin", "opus-max")
+    assert !gate_spec("opus", "claude-bin", "opusculum")
+    assert !gate_spec("opus", "claude-bin", "opus2")
+    assert !gate_spec("opus", "claude-bin", "claude-opus-5")
+    assert gate_spec("*opus*", "claude-bin", "claude-opus-5")
+    assert gate_spec("*/deepseek*", "cdck", "deepseek-ai/deepseek-v4-flash")
+    assert gate_spec("ollama:llama3.2:latest", "ollama", "llama3.2:latest")
+    assert gate_spec("llama3.2:latest", "ollama", "llama3.2:latest")
+    assert !gate_spec("llama3.2:latest", "ollama", "llama3.2:7b")
+}

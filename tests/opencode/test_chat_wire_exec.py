@@ -7,8 +7,8 @@ from opencode_fixture import OC, call
 
 TOOL = "suggest_commands"
 PROMPT = "Write a fixture marker with printf"
-MARKER = "a13-exec-marker.txt"
-COMMAND = f"printf '%s\\n' a13-exec-marker > {MARKER}"
+MARKER = "exec-marker.txt"
+COMMAND = f"printf '%s\\n' exec-marker > {MARKER}"
 
 
 def main():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blood A50: one bearer principal, explicit session binding, and live replay."""
+"""Blood: one bearer principal, explicit session binding, and live replay."""
 
 import json
 import sys
@@ -31,15 +31,15 @@ def data_frames(response):
 
 
 def check(executable):
-    token = "a50-fake-bearer-token"
+    token = "fake-bearer-token"
     auth = {"Authorization": "Bearer " + token}
-    other_sid = "a50-unrelated-session"
+    other_sid = "unrelated-session"
     sid_header = "X-Term-LLM-Session-ID"
 
     with Scenario(executable, token=token) as scenario:
         with request(
             scenario, "POST", "/v1/responses",
-            {"stream": True, "input": "Owner check", "client_message_id": "a50-owner-turn"},
+            {"stream": True, "input": "Owner check", "client_message_id": "owner-turn"},
             {**auth, "Content-Type": "application/json", "X-Term-LLM-UI-Version": "fixture"},
         ) as initial:
             require_status(initial, 200, "initial stream")
@@ -71,7 +71,7 @@ def check(executable):
         for method, path, body, method_headers in routes:
             for case, headers, mounted, expected in (
                 ("no auth", {}, True, 401),
-                ("wrong auth", {"Authorization": "Bearer a50-wrong-token"}, True, 401),
+                ("wrong auth", {"Authorization": "Bearer wrong-token"}, True, 401),
                 ("wrong SID", {**auth, sid_header: other_sid}, True, 404),
                 ("explicit empty SID", {**auth, sid_header: ""}, True, 404),
                 ("wrong mount", auth, False, 404),
@@ -130,4 +130,4 @@ def check(executable):
 
 if __name__ == "__main__":
     check(sys.argv[1])
-    print("A50 owner: denied probes leave the single authorized run intact")
+    print("Owner: denied probes leave the single authorized run intact")

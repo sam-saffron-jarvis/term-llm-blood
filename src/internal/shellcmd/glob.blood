@@ -1,0 +1,244 @@
+namespace shellcmd
+
+// One-word globs with the grammar Go accepts in shell patterns (doublestar):
+// `*`, `?`, `[...]`, `{a,b}` and `\` escapes. `*` and `?` stop at `/`; a word
+// that is `**` between slashes crosses them and can match zero path segments.
+
+priv const ONE: u64 = 0     // one listed character
+priv const ANY: u64 = 1     // ? : any character but '/'
+priv const CLASS: u64 = 2   // [...]
+priv const STAR: u64 = 3    // * : any run without '/'
+priv const GLOBSTAR: u64 = 4
+priv const DIRECTORIES: u64 = 5 // **/ : empty or a run ending in '/'
+priv const TAIL_SLASH: u64 = 6  // final /** : skip both tokens, or consume '/'
+
+priv struct Token {
+    kind: u64,
+    negated: bool = false,
+    low: Vec<u32> = [],
+    high: Vec<u32> = [],
+}
+
+priv const EXPANSIONS: u64 = 64
+priv const VALUE_LIMIT: u64 = 16 * 1024
+
+priv fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+// Expands the first unescaped brace group, recursively. None means unbalanced
+// braces or too many alternatives.
+priv fn expand(pattern: str, mut out: Vec<str>) -> bool {
+    let depth: u64 = 0
+    let open: u64 = 0
+    let from: u64 = 0
+    let in_class = false
+    let skip = false
+    let choices: Vec<str> = []
+    for (at, _) in pattern.char_indices() {
+        if skip { skip = false; continue }
+        let b = pattern.byte(at)
+        if b == 92u8 { skip = true; continue }
+        if in_class { if b == 93u8 { in_class = false }; continue }
+        if b == 91u8 { in_class = true }
+        else if b == 123u8 {
+            if depth == 0 { open = at; from = at + 1 }
+            depth += 1
+        } else if b == 44u8 && depth == 1 {
+            choices.push(pattern[from..at].clone())
+            from = at + 1
+        } else if b == 125u8 {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 {
+                choices.push(pattern[from..at].clone())
+                let head = pattern[..open].clone()
+                let tail = pattern[at + 1..].clone()
+                for choice in choices {
+                    if !expand("$head$choice$tail", mut out) { return false }
+                }
+                return true
+            }
+        }
+    }
+    if depth != 0 || out.len() >= EXPANSIONS { return false }
+    out.push(pattern.clone())
+    true
+}
+
+priv fn tokens(pattern: str) -> Option<Vec<Token>> {
+    let p = scalars(pattern)
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == 92 {
+            if i + 1 >= p.len() { return .None }
+            out.push(Token { kind: ONE, low: [p[i + 1]] })
+            i += 2
+        } else if c == 63 {
+            out.push(Token { kind: ANY })
+            i += 1
+        } else if c == 47 && i > 0 && i + 3 == p.len() && p[i + 1] == 42 && p[i + 2] == 42 {
+            out.push(Token { kind: TAIL_SLASH })
+            out.push(Token { kind: GLOBSTAR })
+            i += 3
+        } else if c == 42 {
+            let end = i
+            while end < p.len() && p[end] == 42 { end += 1 }
+            let segment = end - i == 2 && (i == 0 || p[i - 1] == 47) && (end == p.len() || p[end] == 47)
+            if segment && end < p.len() {
+                out.push(Token { kind: DIRECTORIES })
+                i = end + 1
+            } else {
+                out.push(Token { kind: if segment { GLOBSTAR } else { STAR } })
+                i = end
+            }
+        } else if c == 91 {
+            let token = Token { kind: CLASS }
+            i += 1
+            if i < p.len() && (p[i] == 33 || p[i] == 94) { token.negated = true; i += 1 }
+            let closed = false
+            while i < p.len() {
+                if p[i] == 93 && !token.low.is_empty() { closed = true; i += 1; break }
+                let low = p[i]
+                if low == 92 {
+                    if i + 1 >= p.len() { return .None }
+                    i += 1
+                    low = p[i]
+                } else if low == 93 || low == 45 { return .None }
+                i += 1
+                let high = low
+                if i + 1 < p.len() && p[i] == 45 && p[i + 1] != 93 {
+                    i += 1
+                    high = p[i]
+                    if high == 92 {
+                        if i + 1 >= p.len() { return .None }
+                        i += 1
+                        high = p[i]
+                    }
+                    i += 1
+                }
+                token.low.push(low)
+                token.high.push(high)
+            }
+            if !closed { return .None }
+            out.push(move token)
+        } else {
+            out.push(Token { kind: ONE, low: [c] })
+            i += 1
+        }
+    }
+    .Some(move out)
+}
+
+priv fn accepts(token: Token, c: u32) -> bool {
+    match token.kind {
+        ONE => token.low[0] == c,
+        ANY => c != 47,
+        CLASS => {
+            if c == 47 { return false }
+            let found = false
+            for i in 0..token.low.len() {
+                if c >= token.low[i] && c <= token.high[i] { found = true }
+            }
+            found != token.negated
+        },
+        STAR => c != 47,
+        TAIL_SLASH => c == 47,
+        _ => true,
+    }
+}
+
+// Marks a position and every position reachable by letting stars match nothing.
+priv fn reach(pattern: [Token], mut states: Vec<bool>, at: u64) {
+    let i = at
+    while true {
+        states[i] = true
+        if i >= pattern.len() { break }
+        match pattern[i].kind {
+            STAR | GLOBSTAR | DIRECTORIES => { i += 1 },
+            TAIL_SLASH => { i += 2 },
+            _ => { break },
+        }
+    }
+}
+
+// Simulates all pattern positions at once, so no pattern can backtrack.
+priv fn run(pattern: [Token], value: [u32]) -> bool {
+    let states: Vec<bool> = Vec.filled(pattern.len() + 1, false)
+    reach(pattern, mut states, 0)
+    for c in value {
+        let next: Vec<bool> = Vec.filled(pattern.len() + 1, false)
+        let alive = false
+        for i in 0..pattern.len() {
+            if !states[i] || !accepts(pattern[i], c) { continue }
+            let kind = pattern[i].kind
+            if kind == DIRECTORIES {
+                next[i] = true
+                if c == 47 { reach(pattern, mut next, i + 1) }
+            } else {
+                let star = kind == STAR || kind == GLOBSTAR
+                reach(pattern, mut next, if star { i } else { i + 1 })
+            }
+            alive = true
+        }
+        if !alive { return false }
+        states = move next
+    }
+    states[pattern.len()]
+}
+
+pub fn valid_glob(pattern: str) -> bool {
+    let choices: Vec<str> = []
+    if !expand(pattern, mut choices) { return false }
+    for choice in choices { if tokens(choice).is_none() { return false } }
+    true
+}
+
+pub fn match_word(pattern: str, value: str) -> bool {
+    if value.len() > VALUE_LIMIT || !valid_glob(pattern) { return false }
+    let choices: Vec<str> = []
+    let _ = expand(pattern, mut choices)
+    let text = scalars(value)
+    for choice in choices {
+        if tokens(choice) is .Some(compiled) {
+            if run(compiled.view_of(), text.view_of()) { return true }
+        }
+    }
+    false
+}
+
+test "word globs match like doublestar for shell arguments" {
+    assert match_word("*", "") && match_word("*", "--stat") && !match_word("*", "a/b")
+    assert match_word("diff**", "diff") && match_word("diff**", "diffx") && !match_word("diff**", "diff/x")
+    assert match_word("**", "a/b/c") && match_word("src/**", "src/a/b") && !match_word("src/*", "src/a/b")
+    assert match_word("a?c", "abc") && !match_word("a?c", "a/c") && match_word("[a-c]x", "bx")
+    assert !match_word("[!a-c]x", "bx") && match_word("[^a-c]x", "dx")
+    assert match_word("{log,show}", "show") && !match_word("{log,show}", "diff")
+    assert match_word("a{b,c{d,e}}f", "acef") && match_word("\\*", "*") && !match_word("\\*", "x")
+    assert match_word("*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+}
+
+test "recursive shell approval globs accept zero whole path segments" {
+    assert match_word("src/**/*.go", "src/main.go")
+    assert match_word("src/**/*.go", "src/lib/main.go")
+    assert match_word("**/main.go", "main.go")
+    assert !match_word("**/main.go", "not-main.go")
+    assert !match_word("src/**/main.go", "src/not-main.go")
+    assert match_word("tree/**", "tree") && match_word("tree/**", "tree/path")
+    assert !match_word("tree/**", "treehouse")
+    assert match_word("xyz/***/item", "xyz/lib/item")
+    assert !match_word("xyz/***/item", "xyz/lib/deep/item")
+}
+
+test "bad glob syntax never matches" {
+    for pattern in ["[", "[]", "{a", "a}", "\\"] {
+        assert !valid_glob(pattern) && !match_word(pattern, pattern)
+    }
+}

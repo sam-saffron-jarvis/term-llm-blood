@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Blood A47 multipart filenames: python3 -B tests/transcribe/test_transcribe_filename.py /absolute/term-llm."""
+"""Blood multipart filenames: python3 -B tests/transcribe/test_transcribe_filename.py /absolute/term-llm."""
 
 import io
 import subprocess
@@ -140,7 +140,7 @@ def check(binary, root, server):
 def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit(f"usage: {sys.argv[0]} /absolute/path/to/term-llm")
-    with tempfile.TemporaryDirectory(prefix="a47-filename-") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as server:
+    with tempfile.TemporaryDirectory(prefix="filename-") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as server:
         server.connections = 0
         server.uploads = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -151,7 +151,7 @@ def main():
             server.shutdown()
             thread.join(timeout=4)
             assert not thread.is_alive(), "loopback server did not stop"
-    print("A47 multipart filename assertions passed")
+    print("Multipart filename assertions passed")
 
 
 if __name__ == "__main__":

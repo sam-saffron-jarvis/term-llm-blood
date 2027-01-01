@@ -13,7 +13,7 @@ from opencode_fixture import OC, answer
 
 MODEL = "deepseek-v4.1-flash"
 PROMPT = "Send a greeting from the fixture."
-REPLY = "A12 chat fixture says hello."
+REPLY = "Chat fixture says hello."
 TIMEOUT = 30
 
 
@@ -46,7 +46,7 @@ def check(binary):
         f.turns.append(answer(REPLY))
         env = dict(f.env, TERM="xterm-256color", LC_ALL="C.UTF-8", NO_COLOR="1")
         argv = [
-            str(f.binary), "chat", "--no-session", "--tools", "none",
+            str(f.binary), "chat", "--no-session", "--no-search", "--tools", "none",
             "-p", f"opencode-go:{MODEL}",
         ]
         rows, cols = 30, 120

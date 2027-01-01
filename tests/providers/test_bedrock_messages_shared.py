@@ -30,7 +30,7 @@ MODEL = 'us.anthropic.claude-haiku-4-5-20251001-v1:0'
 OTHER = 'global.openai.gpt-6-luna'
 PIN = f'{PROVIDER}:{MODEL}'
 DISCOVERY = '/_proxy/client/v2/providers'
-MOUNT, INACTIVE = '/fixture/b8q-bedrock', '/fixture/b8q-neighbor'
+MOUNT, INACTIVE = '/fixture/bedrock', '/fixture/neighbor'
 ENDPOINT = MOUNT + '/model/' + quote(MODEL, safe='') + '/invoke-with-response-stream'
 COMMAND = 'printf fixture > must-not-run'
 
@@ -254,7 +254,7 @@ def chat_journey(fx):
     target = fx.workspace / 'chat-note.txt'
     old, new = 'status: draft', 'status: updated'
     target.write_text(old + '\n', encoding='utf-8')
-    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session',
+    argv = [str(fx.binary), 'chat', '-p', PIN, '--no-session', '--no-search',
             '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), argv, fx.env, fx.workspace, 34, 140)) as tty:
@@ -271,17 +271,17 @@ def chat_journey(fx):
             # precede an explicit user prompt; the tool round must not rebind.
             first = fx.take(discovery=turn == 0 or len(fx.trace) == 2, pending=1)
             history.append(('user', prompt))
-            assert tool_names(first) == {'edit_file'} and conversation(first) == history
+            assert tool_names(first) == {'edit_file', 'manage_workspace'} and conversation(first) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             follow = fx.take(discovery=False)
-            assert tool_names(follow) == {'edit_file'} and conversation(follow) == history
+            assert tool_names(follow) == {'edit_file', 'manage_workspace'} and conversation(follow) == history
             output = receipt(follow, ident, 'edit_file', args, denied=decision == b'n')
             if decision == b'y':
-                assert output.startswith('Edited file:') and target.read_text(encoding='utf-8') == new + '\n'
+                assert output.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == new + '\n'
             else:
-                assert 'denied by user' in output.lower() and target.read_text(encoding='utf-8') == old + '\n'
+                assert 'access denied' in output.lower() and target.read_text(encoding='utf-8') == old + '\n'
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)
@@ -369,7 +369,8 @@ def guardian_journey(fx):
         assert START not in json.dumps(body)
         fx.no_secrets(json.dumps(body))
     result = receipt(fx.trace[-1][-1], 'toolu_review', 'write_file', arguments, denied=True)
-    assert 'Guardian: denied' in result
+    denial = 'Error [PERMISSION_DENIED]: guardian denied this action: ' + VERDICT['rationale']
+    assert result.startswith(denial), result
     fx.trace.clear()
 
 

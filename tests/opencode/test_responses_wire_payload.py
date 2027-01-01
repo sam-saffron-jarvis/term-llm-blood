@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A14 Responses payload: developer system prompt and quoted Unicode user text.
+"""Responses payload: developer system prompt and quoted Unicode user text.
 
 Run with python3 -B tests/opencode/test_responses_wire_payload.py /absolute/path/to/term-llm.
 """
@@ -11,7 +11,7 @@ from opencode_fixture import OC, resp
 
 
 MODEL = "gpt-6-luna-low"
-SYSTEM = 'System "A14" 雪: keep JSON {braces} and quotes.'
+SYSTEM = 'System "Quoted" 雪: keep JSON {braces} and quotes.'
 PROMPT = '{"note": "say \\"hi\\""} and literal "quotes" — café 雪 🚀'
 REPLY = 'UTF-8 reply: café 雪 🚀 "quoted"'
 PATH = "/fixture/oc/responses"

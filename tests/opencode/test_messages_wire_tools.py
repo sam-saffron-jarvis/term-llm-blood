@@ -9,7 +9,7 @@ from opencode_fixture import OC, mcall, msg
 
 def check(binary):
     args = {"path": "notes.txt", "start_line": 1, "end_line": 1}
-    call_id = "toolu_a15_read"
+    call_id = "toolu_read"
     line = "actual content from the local fixture"
     final = "Finished reading."
     turn = mcall("read_file", args, call_id)
@@ -26,14 +26,16 @@ def check(binary):
     with OC(binary) as f:
         (f.root / args["path"]).write_text(line + "\nnot requested\n", encoding="utf-8")
         f.turns = [turn, msg(final)]
-        result = f.run("ask", "--text", "--no-spinner", "--trace", "--tools", "read_file",
+        result = f.run("ask", "--porcelain", "--no-spinner", "--trace", "--tools", "read_file",
                        "-p", "opencode-go:qwen4-max-low", "Read line 1 of notes.txt.")
         assert result.returncode == 0, (result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         assert len(f.posts) == 2, f.requests
         for post in f.posts:
-            (tool,) = post["body"]["tools"]
-            assert tool["name"] == "read_file" and not {"type", "parameters", "function"} & tool.keys(), tool
+            workspace, tool = post["body"]["tools"]
+            assert [workspace["name"], tool["name"]] == ["manage_workspace", "read_file"]
+            for declaration in (workspace, tool):
+                assert not {"type", "parameters", "function"} & declaration.keys(), declaration
             schema = tool["input_schema"]
             assert schema["type"] == "object" and schema["properties"]["path"]["type"] == "string", schema
 

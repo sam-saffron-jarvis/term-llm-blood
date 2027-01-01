@@ -1,4 +1,4 @@
-"""Compare A13's direct Chat Completions requests with pinned Go v0.9.169.
+"""Compare the direct Chat Completions requests with pinned Go v0.9.169.
 
 Set GO_TERM_LLM to the absolute path of the pinned executable for the live
 CLI differential. Without it, check the captured Blood wire against the
@@ -30,7 +30,7 @@ def main():
         # Go would not split it. An unlisted suffix uses Go's effort fallback.
         f.catalog = {"data": [{"id": model} for model, _ in CASES]}
         loopback_env = f.env.copy()
-        f.env.update(direct_env(f.root / "a13-parity", f.url, f.config))
+        f.env.update(direct_env(f.root / "parity", f.url, f.config))
         for model, effort in CASES:
             selected = f"{model}-{effort}"
             args = ("-p", f"opencode-go:{selected}", PROMPT)
@@ -48,7 +48,7 @@ def main():
                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
                 ))
                 assert blood_wire == go_wire, (selected, blood_wire, go_wire)
-    print("A13 direct Go wire parity: OK" + (" (CLI capture)" if go else " (static contract)"))
+    print("Direct Go wire parity: OK" + (" (CLI capture)" if go else " (static contract)"))
 
 
 if __name__ == "__main__":

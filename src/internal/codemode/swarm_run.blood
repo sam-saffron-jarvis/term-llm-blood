@@ -1,0 +1,245 @@
+namespace codemode
+
+// All authority in this context comes from the current parent binding; the
+// cell may supply only the plan JSON. In particular it cannot set approval,
+// parent identity, depth, working directory, or board descriptors.
+pub struct SwarmContext {
+    pub request: app.serve.childlifecycle.ChildRequest = app.serve.childlifecycle.ChildRequest {},
+    pub settings: agents.profile.RunSettings = agents.profile.RunSettings {},
+    pub store_path: str = "",
+    pub admitted: bool = false,
+}
+
+priv struct SwarmActiveMember {
+    index: u64,
+    handle: app.serve.childlifecycle.ChildHandle,
+    record: session.AgentRun,
+}
+
+pub struct SwarmRun {
+    priv id: str = "",
+    priv plan: swarm.CodePlan = swarm.CodePlan { members: [], tools: [], source: .None, model: "", label: "", concurrency: 0, max_turns: 0 },
+    priv prepared: Vec<app.serve.childlifecycle.SwarmPreparedMember> = [],
+    priv fd: i32 = -1,
+    priv workers: Vec<SwarmActiveMember> = [],
+    priv next: u64 = 0,
+    priv parallel: u64 = 0,
+    priv wall_ms: u64 = 0,
+    priv results: Vec<swarm.CodeResult> = [],
+    priv staged: Vec<str> = [],
+    priv transient: Vec<session.AgentRun> = [],
+}
+
+pub fn swarm_limit(ctx: SwarmContext) -> u64 {
+    app.serve.childlifecycle.swarm_ceiling(ctx.request, ctx.settings, ctx.admitted)
+}
+
+// Exposing a descriptor is separate from rechecking live admission on every
+// host callback. The synthetic binding never enters Object.keys(tools).
+pub fn swarm_roster(roster: str, limit: u64) -> str {
+    if limit == 0 || roster.len() < 2 || !roster.ends_with("]") { return roster.clone() }
+    let comma = if roster == "[]" { "" } else { "," }
+    "${roster[..roster.len()-1]}$comma{\"name\":\"swarm.run\",\"description\":\"\",\"inputSchema\":{},\"swarmLimit\":$limit}]"
+}
+
+priv fn swarm_invalid(message: str) -> str { "invalid_swarm: $message" }
+
+pub fn swarm_error_wire(error: str) -> str {
+    let prefix = "invalid_swarm: "
+    if error.starts_with(prefix) {
+        // Broker and receiver share a 4089-byte error limit. Truncate on a
+        // character boundary so large diagnostics still settle as not dispatched.
+        let safe = error.replace("\0", "\\x00")
+        let end = safe.floor_char_boundary(std.num.min(safe.len(), 4089))
+        return "{\"error\":${std.json.encode(safe[..end])}}"
+    }
+    let code = if error == "permission_denied" { error.clone() } else { "outcome_unknown" }
+    "{\"error\":${std.json.encode(code)}}"
+}
+
+pub fn swarm_start(mut run: SwarmRun, cfg: cmd.CliConfig, ctx: SwarmContext, args: str, wall_ms: u64 = 0) -> Result<bool,str>
+needs { Native, swarm.Native, agents.profile.Native, std.sys.Env, std.sys.Random } {
+    let limit = swarm_limit(ctx)
+    if limit == 0 { return .Err("permission_denied") }
+    if !run.id.is_empty() { return .Err("A swarm is already bound to this callback") }
+    let parsed = match swarm.code_plan(args) {
+        .Ok(value) => move value,
+        .Err(message) => return .Err(swarm_invalid(message)),
+    }
+    let plan = match swarm.complete_source(parsed) {
+        .Ok(value) => move value,
+        .Err(message) => return .Err(swarm_invalid(message)),
+    }
+    let prepared = match app.serve.childlifecycle.prepare_swarm(cfg, ctx.request, ctx.settings,
+        plan.members.view_of(), plan.tools.view_of(), plan.label, plan.max_turns) {
+        .Ok(rows) => move rows,
+        .Err(message) => return .Err(swarm_invalid(message)),
+    }
+    let bits = std.sys.Random.bytes(16) catch { _ => return .Err("cannot generate a swarm ID") }
+    let parallel = if plan.concurrency == 0 { limit } else { std.num.min(limit, plan.concurrency) }
+    let fd = swarm.board_open()?
+    if plan.custom_tools != "[]" {
+        let source = plan.source ?? ""
+        if swarm.publish_js_tools(fd, source, plan.custom_tools) is .Err(message) {
+            let _ = swarm.board_close(fd)
+            return .Err(swarm_invalid(message))
+        }
+    }
+    if swarm.board_seed_members(fd, plan.members.view_of()) is .Err(message) {
+        let _ = swarm.board_close(fd)
+        return .Err(move message)
+    }
+    run = SwarmRun {
+        id: "call_${std.enc.base32_str(bits.view_of(), .StandardNoPad)}", plan: move plan,
+        parallel: parallel, prepared: move prepared, fd: fd, wall_ms,
+    }
+    .Ok(true)
+}
+
+priv fn swarm_member_id() -> Result<str,str> needs { std.sys.Random, std.sys.Clock } {
+    let bits = std.sys.Random.bytes(8) catch { _ => return .Err("cannot generate a swarm member ID") }
+    let clock = std.sys.Clock.now()
+    .Ok("$clock-${std.enc.hex_str(bits.view_of())}")
+}
+
+priv fn swarm_record(ctx: SwarmContext, record: session.AgentRun) -> Result<str,str> needs { session.Native } {
+    if ctx.store_path.is_empty() || ctx.request.parent_session.is_empty() { return .Ok("") }
+    session.put_agent_run(ctx.store_path, record)
+}
+
+priv fn swarm_launch(run: SwarmRun, cfg: cmd.CliConfig, ctx: SwarmContext, index: u64) -> Result<SwarmActiveMember,str>
+needs { mcp.Native, session.Native, std.sys.Random, std.sys.Clock } {
+    let prepared = run.prepared[index]
+    let member = run.plan.members[index]
+    let request = prepared.request.clone()
+    request.child_session = swarm_member_id()?
+    request.no_delegation = true
+    request.resume = false
+    request.instructions = ""
+    if run.wall_ms > 0 {
+        let now = std.sys.Clock.now() / 1000000
+        if now >= run.wall_ms { return .Err("swarm deadline exceeded") }
+        request.approval_budget_ms = run.wall_ms - now
+    }
+    request.board_fd = run.fd
+    request.board_member = index + 1
+    request.board_tools = run.plan.tools.clone()
+    request.system_suffix = swarm.board_suffix(member.id, member.agent, run.plan.members.len(), run.plan.tools.view_of())
+    let label = tools.agentrun.child_label(run.plan.label).ok() ?? ""
+    let record = session.AgentRun {
+        agent_id: request.child_session.clone(), parent_session_id: request.parent_session.clone(),
+        agent_name: member.agent.clone(), label: if label.is_empty() { tools.agentrun.child_label(member.prompt).ok() ?? "" } else { move label },
+        prompt: member.prompt.clone(), model: request.model.clone(), base_dir: request.cwd.clone(),
+        status: "queued", turns_granted: request.max_turns, last_activity: app.ask.stamp(),
+    }
+    record.handle = swarm_record(ctx, record)?
+    if ctx.store_path.is_empty() && !ctx.request.parent_session.is_empty() {
+        let id = record.agent_id
+        record.handle = "a${id[id.len()-8..id.len()-4]}"
+    }
+    match app.serve.childlifecycle.launch_child(cfg, request, prepared.selection) {
+        .Ok(handle) => .Ok(SwarmActiveMember { index: index, handle: move handle, record: move record }),
+        .Err(message) => {
+            record.status = "failed"
+            record.error = message.clone()
+            let _ = swarm_record(ctx, record)
+            .Err(move message)
+        },
+    }
+}
+
+priv fn swarm_terminal(mut run: SwarmRun, ctx: SwarmContext, worker: SwarmActiveMember,
+    child: app.serve.childlifecycle.ChildResult) -> () needs { mcp.Native, session.Native, swarm.Native } {
+    let member = run.plan.members[worker.index]
+    let record = worker.record.clone()
+    record.status = child.status.clone()
+    record.started = child.started
+    record.turns_used = child.turns
+    record.output = child.output.clone()
+    record.error = child.error.clone()
+    let saved = swarm_record(ctx, record).is_ok()
+    if ctx.store_path.is_empty() && !ctx.request.parent_session.is_empty() { run.transient.push(record.clone()) }
+    let result = swarm.code_result(swarm.CodeResult {
+        agent_id: record.agent_id.clone(), handle: record.handle.clone(), status: child.status.clone(),
+        id: member.id.clone(), agent: member.agent.clone(), provider: child.provider.clone(), model: child.model.clone(),
+        output: child.output.clone(), error: child.error.clone(), result_pending: !saved,
+    })
+    if saved && !result.result_pending { run.staged.push(record.agent_id.clone()) }
+    let _ = swarm.board_exit_fd(run.fd, worker.index + 1, !child.error.is_empty())
+    run.results.push(move result)
+}
+
+// A positive observation drives an invocation. The caller retains this state
+// across yields and never gives the guest a way to choose or replay a handle.
+pub fn swarm_poll(mut run: SwarmRun, cfg: cmd.CliConfig, ctx: SwarmContext, deadline_ms: u64 = 0) -> Result<Option<str>,str>
+needs { mcp.Native, session.Native, swarm.Native, std.sys.Random, std.sys.Clock } {
+    if run.id.is_empty() || run.fd < 0 { return .Err("missing or settled swarm callback; do not retry") }
+    if swarm_limit(ctx) == 0 { return .Err("permission_denied") }
+    let workers = std.mem.take(mut run.workers)
+    for i in 0..workers.len() {
+        let worker = workers[i].clone()
+        match app.serve.childlifecycle.collect_child(mut worker.handle) {
+            .Ok(.Some(child)) => swarm_terminal(mut run, ctx, worker, child),
+            .Ok(.None) => run.workers.push(move worker),
+            .Err(message) => {
+                // Keep ownership for caller cleanup. Never spawn a replacement
+                // for a launch whose effects may already have happened.
+                for j in i..workers.len() { run.workers.push(workers[j].clone()) }
+                return .Err(move message)
+            },
+        }
+    }
+    while run.next < run.plan.members.len() && run.workers.len() < run.parallel {
+        if deadline_ms != 0 && std.sys.Clock.now() / 1000000 >= deadline_ms { break }
+        if app.serve.childlifecycle.active_children()? >= swarm_limit(ctx) { break }
+        let index = run.next
+        run.next += 1
+        match swarm_launch(run, cfg, ctx, index) {
+            .Ok(worker) => run.workers.push(move worker),
+            .Err(message) => {
+                if message.contains("outcome_unknown") || message.contains("not retried") { return .Err(move message) }
+                let member = run.plan.members[index]
+                run.results.push(swarm.CodeResult { id: member.id.clone(), agent: member.agent.clone(), status: "not_started", error: move message })
+                let _ = swarm.board_exit_fd(run.fd, index + 1, true)
+            },
+        }
+    }
+    if run.results.len() != run.plan.members.len() { return .Ok(.None) }
+    let posts: Option<u64> = if run.plan.tools.contains("board_post") { .Some(swarm.board_post_count(run.fd)?) } else { .None }
+    let receipt = swarm.code_receipt(run.id, run.plan.members.view_of(), run.results.view_of(), posts)?
+    let _ = swarm.board_close(run.fd)
+    run.fd = -1
+    .Ok(.Some("{\"value\":$receipt}"))
+}
+
+// Move these IDs into a parent-owned settlement ledger keyed by the original
+// cell. Commit only after the native receipt confirms completed state.
+pub fn swarm_take_transient(mut run: SwarmRun) -> Vec<session.AgentRun> { std.mem.take(mut run.transient) }
+
+pub fn swarm_stage(mut run: SwarmRun) -> Vec<str> {
+    let ids = std.mem.take(mut run.staged)
+    run = SwarmRun {}
+    move ids
+}
+
+pub fn swarm_commit(ctx: SwarmContext, ids: [str]) -> () needs { session.Native } {
+    if ctx.store_path.is_empty() || ctx.request.parent_session.is_empty() { return }
+    for id in ids { let _ = session.collect_agent_run(ctx.store_path, ctx.request.parent_session, id, 1) }
+}
+
+pub fn swarm_stop(mut run: SwarmRun, ctx: SwarmContext) -> () needs { mcp.Native, session.Native, swarm.Native } {
+    for i in 0..run.workers.len() {
+        let worker = run.workers[i].clone()
+        app.serve.childlifecycle.cancel_child(mut worker.handle)
+        if app.serve.childlifecycle.collect_child(mut worker.handle) is .Ok(.Some(child)) {
+            swarm_terminal(mut run, ctx, worker, child)
+        } else {
+            let record = worker.record.clone()
+            record.status = "interrupted"
+            record.error = "swarm interrupted; child outcome_unknown"
+            let _ = swarm_record(ctx, record)
+        }
+    }
+    if run.fd >= 0 { let _ = swarm.board_close(run.fd) }
+    run = SwarmRun {}
+}

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Real Chromium differential: web_delegation_parity.py ABS_BINARY go|b6b|b6c.
+"""Real Chromium differential: web_delegation_parity.py ABS_BINARY go|previous|current.
 
 The same installed parent task, repository reads and named child run against a
 local streaming Chat Completions peer. Go uses a session-scoped workspace grant;
-B6c authorizes each operation once. B6b runs the same parent read but cannot
+the current build authorizes each operation once. The previous build runs the same parent read but cannot
 execute the same spawn call. The fixture checks actual function result pairs.
 """
 
@@ -78,7 +78,7 @@ def exercise(page, server, fx, mode):
         fx.wait_posts(2, timeout=6)
         assert parent_opens() == [OPEN] and not child_opens(), 'parent read opened the wrong file'
 
-        if mode == 'b6b':
+        if mode == 'previous':
             expect(page.locator('#sendBtn:not(.loading)')).to_be_visible(timeout=WAIT)
             cursor = initial.headers['x-response-id']
             snapshot = page.request.get(f'{server.url}/v1/responses/{cursor}',
@@ -88,10 +88,10 @@ def exercise(page, server, fx, mode):
             assert [r['model'] for r in fx.requests] == [PARENT_MODEL, PARENT_MODEL]
             assert not child_opens(), 'previous executable opened the child file'
             assert not page.get_by_text(fx.spawn_answer, exact=True).count()
-            print('b6b: same named parent and approved read; rejected the spawn call, no child POST or read')
+            print('previous: same named parent and approved read; rejected the spawn call, no child POST or read')
             return
 
-        if mode == 'b6c':
+        if mode == 'current':
             expect(approval(page)).to_be_visible()
             assert len(fx.requests) == 2 and not child_opens(), 'child started before spawn approval'
             approve(page, mode, fx.spawn_args['agent_name'])
@@ -100,7 +100,7 @@ def exercise(page, server, fx, mode):
         assert not child_opens(), 'child file opened before the child requested it'
         assert [r['model'] for r in fx.requests] == [PARENT_MODEL, PARENT_MODEL, CHILD_MODEL]
         fx.release_child()
-        if mode == 'b6c':
+        if mode == 'current':
             expect(approval(page)).to_be_visible()
             assert len(fx.requests) == 3 and not child_opens(), 'child read advanced before approval'
             approve(page, mode, fx.child_path.name)
@@ -128,14 +128,14 @@ def exercise(page, server, fx, mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
-    parser.add_argument('mode', choices=('go', 'b6b', 'b6c'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not args.binary.is_absolute() or not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         parser.error('provide an absolute executable path')
-    with Fixture(prior=args.mode == 'b6b', hold_child=args.mode != 'b6b', attachment=False) as fx:
+    with Fixture(prior=args.mode == 'previous', hold_child=args.mode != 'previous', attachment=False) as fx:
         with fx.serve(args.binary, go=args.mode == 'go') as server:
             # Playwright's driver creates the profile, so isolate its temp and
-            # home too. B6a constructs the required short private /tmp root.
+            # home too. The web agent fixture constructs the required short private /tmp root.
             with patch.dict(os.environ, fx.env, clear=True), sync_playwright() as playwright:
                 browser = playwright.chromium.launch(
                     executable_path='/usr/bin/chromium', headless=True, env=fx.env,

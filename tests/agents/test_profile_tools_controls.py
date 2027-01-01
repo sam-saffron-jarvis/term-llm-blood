@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed T52 controls using only synthetic profiles, a PTY and loopback inference."""
+"""Fail-closed profile tool controls using only synthetic profiles, a PTY and loopback inference."""
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -14,14 +14,14 @@ from profile_tools_fixture import (AGENT, INSPECT_ARGS, INSPECT_RECEIPT, LOCAL_T
 
 
 PROMPT = 'Exercise the synthetic authority controls.'
-DONE = 'T52 control turn finished.'
-SENTINEL = 't52-private-control-sentinel'
+DONE = 'Profile control turn finished.'
+SENTINEL = 'private-control-sentinel'
 WAIT = 5
 
 
 @contextmanager
 def fixture(binary, **profile):
-    with tempfile.TemporaryDirectory(prefix='t52-controls-', dir='/tmp') as directory:
+    with tempfile.TemporaryDirectory(prefix='controls-') as directory:
         root = Path(directory)
         with OfflineChat(binary, root, rows=32, cols=180) as peer:
             yield peer, install(peer, root, **profile)
@@ -98,9 +98,9 @@ def check_decline_and_explicit(binary):
         # Recognizing the declaration cannot augment a literal CLI selection.
         # Plain chat does not inherit a preceding named profile's authority.
         for args, expected in (
-            ((), ()),
+            (('--no-search',), ()),
             ((agent, '--tools=none'), ()),
-            ((agent, '--tools=read_file'), ('read_file',)),
+            ((agent, '--tools=read_file'), ('read_file', 'manage_workspace')),
         ):
             index = len(peer.requests)
             peer.reply(DONE)
@@ -195,11 +195,16 @@ def check_workspace_controls(binary):
                 assert not target.exists(), target
                 tty.send(answer)
                 content = receipt(peer, index).lower()
-                if answer == b'n':
-                    assert 'denied' in content, content
+                if name == 'shell':
+                    # Go includes the exact (unexecuted) command in this error.
+                    assert content == 'error [permission_denied]: command not allowed: ' + shell['command'][:47].lower() + '...', content
+                elif answer == b'n':
+                    assert content == 'error [permission_denied]: access denied: ' + write_target.name, content
                 else:
                     assert 'outside the permitted workspace scope' in content, content
-                assert SENTINEL not in content and not target.exists(), (content, target)
+                assert not target.exists(), (content, target)
+                if name != 'shell':
+                    assert SENTINEL not in content, content
             finish(tty)
         assert len(peer.requests) == 4 and not any(p.exists() for p in (shell_target, write_target, outside))
 
@@ -291,4 +296,4 @@ if __name__ == '__main__':
     for check in (check_decline_and_explicit, check_old_profile, check_preference_ceiling,
                   check_workspace_controls, check_memory_controls, check_unsafe_or_failed_script):
         check(binary)
-        print(f'OK: T52 {check.__name__}', flush=True)
+        print(f'OK: profile tools {check.__name__}', flush=True)

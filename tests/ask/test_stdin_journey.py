@@ -1,4 +1,4 @@
-"""A38 g03: run the same oversized stdin journey against one absolute executable."""
+"""Run the same oversized stdin journey against one absolute executable."""
 
 import base64
 from contextlib import suppress
@@ -14,10 +14,10 @@ import tempfile
 import threading
 
 
-MARKER = b"A38_PRIVATE_STDIN_MARKER"
+MARKER = b"PRIVATE_STDIN_MARKER"
 ROW = MARKER + b" is a synthetic text row.\n"
 PAYLOAD = (ROW * (16384 // len(ROW) + 1))[:16384]
-REPLY = "A38StagedInputReceipt"
+REPLY = "StagedInputReceipt"
 QUESTION = "q"
 NOTICE = re.compile(
     r'\[User uploaded file: "stdin\.txt" \(MIME type: "text/plain", size: 16384 bytes\)\. '
@@ -69,7 +69,7 @@ def observe_request(root, body):
 
 
 def completion():
-    chunk = {"id": "a38-fixture", "object": "chat.completion.chunk", "model": "fixture"}
+    chunk = {"id": "fixture", "object": "chat.completion.chunk", "model": "fixture"}
     events = [
         dict(chunk, choices=[{"index": 0, "delta": {"role": "assistant", "content": REPLY},
                               "finish_reason": None}]),
@@ -122,7 +122,7 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 def journey(executable):
-    with tempfile.TemporaryDirectory(prefix="term-llm-a38-", dir="/tmp") as temp, \
+    with tempfile.TemporaryDirectory(prefix="term-llm-") as temp, \
             HTTPServer(("127.0.0.1", 0), Fixture) as server:
         root = Path(temp).resolve()
         env = {key: str(root / leaf) for key, leaf in {
@@ -141,7 +141,7 @@ def journey(executable):
             "tools:\n  enabled: []\nskills:\n  enabled: false\n"
             "ask:\n  stdin_inline_max_bytes: 4096\n  stdin_max_bytes: 32768\n"
             "providers:\n  fixture-local:\n    type: openai_compatible\n"
-            "    model: fixture\n    api_key: synthetic-a38-key\n"
+            "    model: fixture\n    api_key: synthetic-key\n"
             f"    base_url: http://127.0.0.1:{server.server_port}/v1\n",
             encoding="utf-8",
         )

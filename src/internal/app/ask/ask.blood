@@ -24,13 +24,26 @@ pub fn png_ollama_type(index: str) -> bool fails { std.json.Bad } {
     entry.field("type")?.as_str()? == "ollama" && entry.field("wire")?.as_str()? == "ollama"
 }
 
-pub fn run_ask(args: [str], cfg: cmd.CliConfig, path: str, session_db: str = "", resume: Option<str> = .None) -> u8
-needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+pub fn run_ask(args: [str], cfg: cmd.CliConfig, path: str, session_db: str = "", resume: Option<str> = .None, transient_children: bool = false) -> u8
+needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, swarm.Native, render.markdown.Parser, session.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    let private_run = match app.serve.childlifecycle.private_child() {
+        .Ok(value) => value,
+        .Err(message) => return cmd.cli_error(message),
+    }
+    if private_run is .Some(invocation) {
+        if resume.is_some() || !session_db.is_empty() || args.len() != 5 || args[0] != "--json" ||
+            args[1] != "--no-spinner" || args[2] != "-p" || args[3] != invocation.route ||
+            args[4] != "--agent=${invocation.agent}" {
+            return cmd.cli_error("invalid private child ask launch")
+        }
+    }
+    defer { app.serve.childlifecycle.close_children() }
     let mode = match tools.local_native("child_mode", "{}") {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
     }
     let child = mode != "parent"
+    if child && private_run.is_some() { return cmd.cli_error("conflicting child launch modes") }
     if child && (resume.is_some() || !session_db.is_empty() || !child_args(args, mode)) {
         return cmd.cli_error("invalid local child ask launch")
     }
@@ -41,7 +54,7 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
     if resume.is_some() && (!flags.agent.is_empty() || flags.skills.is_some()) {
         return cmd.cli_error("cannot select an agent or skills with --resume; start a fresh ask")
     }
-    let stdin_limits = if child {
+    let stdin_limits = if child || private_run.is_some() {
         StdinLimits { inline_max: DEFAULT_STDIN_MAX_BYTES, hard_max: DEFAULT_STDIN_MAX_BYTES }
     } else {
         match ask_stdin_limits(cfg, flags.inline_max_bytes) {
@@ -49,6 +62,7 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
             .Err(message) => return cmd.cli_error(message),
         }
     }
+    flags.cli_interrupt_ok = !child && private_run.is_none()
     flags.spinner_color = cfg.spinner_color.clone()
     let timeout: u64 = if flags.timeout.is_empty() { 0 } else {
         match deadline(flags.timeout) { .Ok(n) => n, .Err(message) => return cmd.cli_error(message) }
@@ -115,7 +129,7 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
         }
-        let profile = match agents.find(cfg, flags.agent) {
+        let profile = match agents.find_ask(cfg, flags.agent) {
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
         }
@@ -133,18 +147,20 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
         default_question = profile.default_prompt.clone()
         profile_skills = profile.skills.clone()
 
-        // Ask only narrows explicitly selected tools; built-in interactive
-        // defaults never grant tools to a one-shot ask.
-        // The stand-alone read_file fast path has the same profile ceiling as
-        // native tools, but keeps its existing registration/dispatch path.
-        if flags.allow_read {
-            let (read, _) = agents.limit_tools(profile, "read_file", false)
-            flags.allow_read = !read.is_empty()
+        apply_agent(profile, mut flags)
+        if private_run is .Some(invocation) {
+            let request = app.serve.childlifecycle.ChildRequest { model: invocation.route.clone(),
+                inherited_model_rules: invocation.inherited_model_rules.clone() }
+            if app.serve.childlifecycle.select_child(cfg, profile, request) is .Err(message) { return cmd.cli_error(message) }
+            flags.board = match app.serve.childlifecycle.bind_swarm_tools(7, invocation.board_member, invocation.board_tools.view_of()) {
+                .Ok(scope) => scope,
+                .Err(message) => return cmd.cli_error(message),
+            }
+            child_turns = invocation.max_turns
+            flags.local_names = app.serve.childlifecycle.delegated_tool_names(flags.local_names, invocation.no_delegation)
         }
-        let (names, code) = agents.limit_tools(profile, flags.local_names, flags.code_enabled)
-        flags.local_names = names
-        flags.code_enabled = code
-        if profile.source == "builtin" { flags.builtin_models = profile.allowed_models.clone() }
+        flags.shell_classify_all = tools.classify_all_shell(cfg.profiles.settings_json)
+        for line in agent_warnings(profile, flags) { std.sys.Stdio.eprintln(line) }
         profile_policy = .Some(move profile)
     }
     // Resume does not reapply the original profile's tool ceiling. Keep the
@@ -163,14 +179,14 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
         if session_db.is_empty() { return cmd.cli_error("session storage is disabled; cannot resume") }
         current_session.user = parsed.prompt.clone()
     }
-    let inputs = if child { FileInputs {} } else {
+    let inputs = if child || private_run.is_some() { FileInputs {} } else {
         match file_inputs(flags.files, stdin_limits.hard_max) {
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
         }
     }
     let image_stdin = false
-    let stdin_text: Option<str> = if child {
+    let stdin_text: Option<str> = if child || private_run.is_some() {
         match input_read_stdin(DEFAULT_STDIN_MAX_BYTES) {
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
@@ -205,7 +221,7 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
             .Err(message) => return cmd.cli_error(message),
         }
         if !inputs.images.is_empty() {
-            let direct_ollama = png_ollama_type(effective.pv_json) catch { std.json.Bad { .. } => false }
+            let direct_ollama = png_ollama_type(effective.provider_json) catch { std.json.Bad { .. } => false }
             if llm.factory.provider_name(effective, parsed.provider) != "ollama" || !direct_ollama {
                 return cmd.cli_error("ask PNG attachments require Ollama")
             }
@@ -214,7 +230,7 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
             }
         }
         if profile_policy is .Some(profile) {
-            if agents.builtin.route_check(profile, effective, parsed.provider, parsed.model) is .Err(message) {
+            if agents.builtin.route_check(model_gate(profile), effective, parsed.provider, parsed.model) is .Err(message) {
                 return cmd.cli_error(message)
             }
             if config.resolve_model(effective, parsed.provider, parsed.model) is .Err(message) { return cmd.cli_error(message) }
@@ -233,6 +249,7 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
         }
         current_session.id = saved.session.id.clone()
         current_session.turns = saved.turns.clone()
+        current_session.conversation_start = saved.conversation_start.clone()
     }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return cmd.cli_error("cannot watch ask signals"),
@@ -245,7 +262,7 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
             std.sys.Stdio.eprintln("warning: could not clean up staged stdin file")
         }
     }
-    if !child && stdin_text is .Some(text) {
+    if !child && private_run.is_none() && stdin_text is .Some(text) {
         if text.contains("\0") { return cmd.cli_error("unsupported binary stdin (NUL byte); expected UTF-8 text") }
         if text.len() > stdin_limits.inline_max {
             let staged_path = match stage_stdin(text) {
@@ -266,11 +283,12 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
     }
     // The stdin tempfile carries the child's actual assignment, not context
     // attached to a separate user question. Public ask keeps its framing.
-    let ask = if child {
+    let ask = if child || private_run.is_some() {
         let question = stdin_text ?? ""
         if input_is_blank(question) { return cmd.cli_error("local child assignment is empty") }
+        let route = if private_run is .Some(invocation) { invocation.route.clone() } else { "" }
         ResolvedAskInput { user_prompt: question.clone(), system_prompt: agent_system.clone(),
-            provider: "", model: "", max_turns: 0, max_turns_set: false, max_output_tokens: 0, messages: [] }
+            provider: move route, model: "", max_turns: 0, max_turns_set: false, max_output_tokens: 0, messages: [] }
     } else {
         match prompt(flags.args, stdin_text, inputs.text.view_of(), effective.ask_instructions, agent_system,
             default_question, stdin_notice, image_stdin) {
@@ -291,6 +309,25 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
     }
     let delegated = providers.chatgpt.gpt_selected(effective, route)
     let provider = llm.factory.provider_name(effective, route)
+    let system = if child || resume.is_some() {
+        // Scoped children and resumed asks keep their existing pinned inputs.
+        ask.system_prompt.clone()
+    } else {
+        let explicit = match scan_system_flag(flags.args) {
+            .Ok(value) => value.system_message.clone(),
+            .Err(message) => return cmd.cli_error(message),
+        }
+        let ctx = agents.TemplateContext { provider: provider.clone(), model: model.clone(), platform: "console", files: flags.files.clone() }
+        let fallback = if private_run.is_some() { "" } else { effective.ask_instructions.clone() }
+        let prompt = match app.serve.sessioninputs.resolve_profile_prompt(explicit, profile_policy, fallback, ctx) {
+            .Ok(value) => value,
+            .Err(message) => return cmd.cli_error(message),
+        }
+        let rendered = app.serve.sessioninputs.finalize_skill_prompt(prompt, flags.skill_run)
+        if private_run is .Some(invocation) {
+            app.serve.childlifecycle.delegated_system(rendered, invocation.system_suffix)
+        } else { move rendered }
+    }
     let base = if child {
         if delegated && providers.chatgpt.open(path) is .Err(message) { return cmd.cli_error(message) }
         let proposed = std.json.encode(if delegated { "" } else { effective.base_url.clone() })
@@ -310,6 +347,31 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
         }
     } else { effective.base_url.clone() }
     defer { mcp.close(); let _ = mcp.Native.local_close(); codemode.reset() }
+    if !child {
+        // Ordinary --tools=read_file also needs the workspace executor. Keep the
+        // separate child reader path, whose ceiling cannot include this tool.
+        if flags.allow_read {
+            flags.allow_read = false
+            flags.local_names = "read_file"
+        }
+        flags.local_names = tools.workspace_tool_names(flags.local_names)
+        let agent_search = if profile_policy is .Some(profile) { profile.run.search ?? false } else { false }
+        if !flags.web.no_search && (flags.web.search || agent_search) {
+            let defaults = match llm.engine.web_defaults(path,provider) {
+                .Ok(value) => value,
+                .Err(message) => return cmd.cli_error(message),
+            }
+            let caps = llm.engine.web_capabilities(base,effective.provider_json,provider,model)
+            let disabled: Vec<str> = []
+            if profile_policy is .Some(profile) && !flags.tools_set {
+                for name in profile.disabled { disabled.push(name.clone()) }
+                for name in profile.pref_disabled { disabled.push(name.clone()) }
+            }
+            let web = llm.engine.web_tools(flags.web,agent_search,caps,defaults,disabled.view_of())
+            flags.local_names = llm.engine.web_names(flags.local_names,web.names)
+            flags.native_search = web.native
+        }
+    }
     if !flags.local_names.is_empty() {
         let child_read = !child && flags.child_read && tools.local_contains(flags.local_names,"spawn_agent") &&
             tools.local_contains(flags.local_names,"read_file")
@@ -317,15 +379,39 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
             .Ok(v) => v,
             .Err(e) => return cmd.cli_error(e),
         }
+        if profile_policy is .Some(profile) {
+            match limit_host(profile) {
+                .Ok(warnings) => for line in warnings { std.sys.Stdio.eprintln(line) },
+                .Err(e) => return cmd.cli_error(e),
+            }
+        }
     }
     if setup_check(watcher) is .Err(message) { return setup_error(flags, message) }
     if !child {
-        flags.guard = match guardian.prepare("ask",flags.approval_cli,flags.local_names,resume.is_some(),config.config_path(path),watcher) {
-            .Ok(v) => v,
-            .Err(e) => return setup_error(flags, e),
+        if private_run is .Some(invocation) {
+            if app.serve.childlifecycle.configure_approval(watcher, invocation.approval_mode, mut flags, config.config_path(path)) is .Err(message) {
+                return setup_error(flags, message)
+            }
+        } else {
+            flags.guard = match guardian.prepare("ask",flags.approval_cli,flags.local_names,resume.is_some(),config.config_path(path),watcher) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let from_agent = profile_policy.is_some() && !flags.tools_set
+                    if !from_agent || !guardian_fallback(flags.approval_cli, e) { return setup_error(flags, e) }
+                    guardian.State { warning: true }
+                },
+            }
         }
+        let workspace_none = if profile_policy is .Some(profile) { profile.run.workspace_none } else { false }
+        match tools.workspace_filter_specs(flags.local_defs, flags.guard.yolo || workspace_none) {
+            .Ok(defs) => flags.local_defs = move defs,
+            .Err(e) => return cmd.cli_error(e),
+        }
+        if flags.guard.yolo || workspace_none { flags.local_names = tools.workspace_tool_names(flags.local_names, false) }
         if flags.guard.warning { std.sys.Stdio.eprintln("warning: Guardian unavailable; using prompt mode (check policy and provider)") }
-        if !flags.guard.base.is_empty() {
+        if private_run is .Some(invocation) {
+            flags.guard_user = invocation.approval_user.clone()
+        } else if guardian.reviewing(flags.guard) {
             flags.guard_user = match authored_question(flags.args,has_stdin) {
                 .Ok(v) => v,
                 .Err(_) => "",
@@ -333,6 +419,15 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
         }
     }
     if setup_check(watcher) is .Err(message) { return setup_error(flags, message) }
+    if profile_policy is .Some(profile) && flags.mcp_names.is_empty() && !profile.run.mcp.is_empty() {
+        match agent_mcp(profile, flags, path) {
+            .Ok((keep, warning)) => {
+                flags.mcp_names = keep.clone()
+                if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
+            },
+            .Err(e) => return cmd.cli_error(e),
+        }
+    }
     if !flags.mcp_names.is_empty() {
         let .Some(signal_fd) = std.sys.Signals.poll_fd(watcher) else {
             return cmd.cli_error("cannot watch MCP setup signals")
@@ -348,17 +443,55 @@ needs { config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, ren
     let turns = if child_turns > 0 { child_turns } else if ask.max_turns_set {
         ask.max_turns.to_i64()
     } else { effective.ask_max_turns }
-    let system = ask.system_prompt.clone()
-    if !flags.skill_run.preload.is_empty() {
-        if !system.is_empty() { system.push("\n\n") }
-        system.push(flags.skill_run.preload)
-    }
-    if !session_db.is_empty() { current_session.provider = provider.clone() }
+    current_session.provider = provider.clone()
+    let time_grounding = !child && resume.is_none() &&
+        (if profile_policy is .Some(profile) { profile.time_grounding } else { false })
+    let plan_guidance = if profile_policy is .Some(profile) {
+        profile.source == "builtin" && profile.key == "developer"
+    } else { false }
     // A successful exec alone is not startup: profile, route, prompt and tool
     // setup must all succeed before publishing a new generation.
     if child && tools.local_native("child_ready", "{}") is .Err(message) { return cmd.cli_error(message) }
+    if private_run.is_some() && app.serve.childlifecycle.private_ready() is .Err(message) { return cmd.cli_error(message) }
+    flags.tool_output_chars = llm.engine.tool_output_limit(cfg.profiles.settings_json)
+    let child_ctx: Option<app.serve.childlifecycle.LifecycleContext> = .None
+    if !child && tools.local_contains(flags.local_names,"spawn_agent") {
+        let cwd = match app.serve.childlifecycle.working_directory() {
+            .Ok(value) => value,
+            .Err(message) => return cmd.cli_error(message),
+        }
+        let parent = current_session.id.clone()
+        // A managed child needs its own volatile lifecycle scope; it must
+        // never list or control the children owned by its parent process.
+        if parent.is_empty() && (transient_children || private_run.is_some()) {
+            let bits = std.sys.Random.bytes(16) catch { _ => return cmd.cli_error("cannot generate a child scope") }
+            parent = std.enc.hex_str(bits.view_of())
+        }
+        let request = app.serve.childlifecycle.ChildRequest {
+            parent_provider: provider.clone(), parent_model: model.clone(), parent_session: move parent,
+            cwd: move cwd, config_path: path.clone(), approval_mode: app.serve.childlifecycle.approval_mode(flags.guard),
+            approval_user: flags.guard_user.clone(),
+        }
+        if private_run is .Some(invocation) {
+            request.depth = invocation.depth
+            request.remaining_depth = invocation.remaining_depth
+            request.inherited_model_rules = invocation.inherited_model_rules.clone()
+        }
+        let settings = if profile_policy is .Some(profile) {
+            if !profile.allowed_models.is_empty() { request.inherited_model_rules.push(profile.allowed_models.clone()) }
+            profile.run.clone()
+        } else { agents.profile.RunSettings {} }
+        let store = if current_session.id.is_empty() { "" } else {
+            match session.session_path(session_db) { .Ok(value) => value, .Err(message) => return cmd.cli_error(message) }
+        }
+        child_ctx = .Some(app.serve.childlifecycle.LifecycleContext { request: move request, settings: move settings,
+            store_path: move store })
+    }
     llm.mockprovider.live_provider_run(watcher, base, model, ask.user_prompt, turns, "",
-        system, ask.max_output_tokens, flags.allow_read, flags.trace, true, flags, timeout, current_session, inputs.images.view_of(), mode == "workspace")
+        system, ask.max_output_tokens, flags.allow_read, flags.trace, true, flags, timeout, current_session, inputs.images.view_of(),
+        mode == "workspace", !child && resume.is_none(), cfg, child_ctx,
+        if private_run is .Some(invocation) { .Some(invocation.history.clone()) } else { .None },
+        time_grounding, plan_guidance)
 }
 
 priv fn setup_check(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {

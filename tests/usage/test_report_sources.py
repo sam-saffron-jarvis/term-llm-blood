@@ -64,7 +64,7 @@ def seed_source(base, model, tokens, cost):
 
 
 def check(binary):
-    with tempfile.TemporaryDirectory(prefix="a44-sources-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sources-") as tmp:
         root = Path(tmp).resolve()
         env = {"TZ": "UTC", "LC_ALL": "C"}
         for name in (

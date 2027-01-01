@@ -1,0 +1,91 @@
+namespace agents
+
+// Go's Agent.Merge for `ask`: a preference replaces the profile's list, except
+// shell_allow which adds to it. Preferences come from the user's config.yaml.
+
+priv fn merge(profile: agents.profile.AgentProfile, settings: str) -> Result<agents.profile.AgentProfile,str> fails { std.json.Bad } {
+    let p = profile.clone()
+    let .Some(root) = std.json.Cursor.new(settings).opt_field("agents")? else { return .Ok(move p) }
+    if root.kind()? == .Null { return .Ok(move p) }
+    let .Some(all) = root.opt_field("preferences")? else { return .Ok(move p) }
+    if all.kind()? == .Null { return .Ok(move p) }
+    let .Some(fields) = all.opt_field(p.key)? else { return .Ok(move p) }
+    if fields.kind()? == .Null { return .Ok(move p) }
+    while (fields.next_field()?) is .Some(field) {
+        let v = field.value
+        let key = field.key_str()?
+        if v.kind()? == .Null { continue }
+        match key {
+            "provider" => { let value = string(v)?.trim(); if !value.is_empty() { p.provider = value.clone() } },
+            "model" => { let value = string(v)?.trim(); if !value.is_empty() { p.model = value.clone() } },
+            "max_turns" => p.max_turns = int(v)?,
+            "tools_enabled" => {
+                let names = (ask_tool_list(v)?)?
+                if !names.is_empty() { p.enabled = move names; p.disabled = [] }
+            },
+            "tools_disabled" => {
+                let names = (ask_tool_list(v)?)?
+                if !names.is_empty() { p.disabled = move names; p.enabled = [] }
+            },
+            // The remaining list and spawn keys read like their agent.yaml form.
+            "mcp" => {
+                p.run.mcp = []
+                let cursor = v.clone()
+                while (cursor.next_elem()?) is .Some(item) {
+                    let server = string(item)?
+                    if server.contains(",") { return .Err("agent mcp server names cannot contain commas") }
+                    if !server.is_empty() { p.run.mcp.push(move server) }
+                }
+            },
+            "shell_allow" => {
+                let cursor = v.clone()
+                while (cursor.next_elem()?) is .Some(item) {
+                    let pattern = string(item)?
+                    if !shellcmd.valid_pattern(pattern) { return .Err("agent preference shell_allow has an invalid pattern") }
+                    p.run.shell_allow.push(move pattern)
+                }
+            },
+            "spawn_allowed_agents" => {
+                let names: Vec<str> = []
+                let cursor = v.clone()
+                while (cursor.next_elem()?) is .Some(item) { names.push(string(item)?) }
+                if !names.is_empty() { p.run.spawn_agents = move names }
+            },
+            "spawn_max_parallel" => p.run.spawn_parallel = int(v)?,
+            "spawn_max_swarm_parallel" => p.run.spawn_swarm_parallel = int(v)?,
+            "spawn_max_depth" => p.run.spawn_depth = int(v)?,
+            "spawn_timeout" => p.run.spawn_timeout = int(v)?,
+            "allowed_models" => {
+                let entries = (model_list(v)?)?
+                if !entries.is_empty() { p.allowed_models = move entries }
+            },
+            "shell_auto_run" => { let _ = v.as_bool()? },
+            "search" => p.run.search = search_setting(v)?,
+            _ => return .Err("unknown field in selected agent preferences"),
+        }
+    }
+    // Only trusted built-in routing defaults can wait for the winning CLI selectors.
+    if p.source != "builtin" { validate_defaults(p)? }
+    .Ok(move p)
+}
+
+pub fn ask_preferences(profile: agents.profile.AgentProfile, settings_json: str) -> Result<agents.profile.AgentProfile,str> {
+    merge(profile, settings_json) catch { _ => .Err("invalid selected agent preferences") }
+}
+
+test "ask preferences replace lists as Go does and append shell patterns" {
+    let p = agents.profile.AgentProfile { key: "a", source: "user", enabled: ["read_file"],
+        run: agents.profile.RunSettings { shell_allow: ["pwd"], mcp: ["old"], search: .Some(true) } }
+    let settings = r#"{"agents":{"preferences":{"a":{"tools_disabled":["shell"],"shell_allow":["ls *"],"mcp":[],"search":false,"max_turns":7,"spawn_allowed_agents":["codebase"],"spawn_max_parallel":1,"spawn_max_depth":2,"spawn_max_swarm_parallel":4,"spawn_timeout":7}}}}"#
+    let merged = ask_preferences(p, settings).value()?
+    assert merged.enabled.is_empty() && merged.disabled[0] == "shell" && merged.max_turns == 7
+    assert merged.run.shell_allow.len() == 2 && merged.run.mcp.is_empty() && merged.run.unsupported.is_empty()
+    assert merged.run.search == .Some(false)
+    let only_search = r#"{"agents":{"preferences":{"a":{"search":false}}}}"#
+    assert preferences(p, only_search).value()?.run.search == .Some(false)
+    assert merged.run.spawn_depth == 2 && merged.run.spawn_swarm_parallel == 4 && merged.run.spawn_timeout == 7
+    assert merged.run.spawn_agents[0] == "codebase" && merged.run.spawn_parallel == 1
+    assert ask_preferences(p, r#"{"agents":{"preferences":{"a":{"shell_allow":["x ["]}}}}"#).is_err()
+    assert ask_preferences(p, r#"{"agents":{"preferences":{"a":{"bogus":1}}}}"#).is_err()
+    assert ask_preferences(p, r#"{"agents":{"preferences":{"other":{"bogus":1}}}}"#).is_ok()
+}

@@ -139,7 +139,7 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         raise SystemExit('usage: test_paste_limits_hangup.py /absolute/blood-term')
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a37-hangup-') as tmp, \
+    with tempfile.TemporaryDirectory(prefix='hangup-') as tmp, \
             socket.socket(socket.AF_INET, socket.SOCK_STREAM) as peer:
         peer.bind(('127.0.0.1', 0))
         peer.listen()

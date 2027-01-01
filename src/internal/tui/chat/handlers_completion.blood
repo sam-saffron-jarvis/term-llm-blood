@@ -1,0 +1,112 @@
+namespace tui.chat
+
+pub enum CompletionKey {
+    Ignored,
+    Consumed,
+    Execute(str, bool), // completed input, preserve the independent draft
+}
+
+pub fn completion_hide(mut s: app.chat.State) {
+    s.completion = Completion {}
+}
+
+pub fn completion_palette(mut s: app.chat.State) {
+    let separate = !s.edit.text.is_empty()
+    s.completion = Completion { visible: true, palette: true, live_only: s.busy, separate }
+    if separate { s.completion.query = app.chat.Edit { text: "/", pos: 1 } }
+    else { edit_replace(mut s.edit, 0, 0, "/") }
+}
+
+pub fn completion_refresh(mut s: app.chat.State) {
+    s.completion.selected = 0
+    s.completion.live_only = s.busy
+    if s.completion.separate { return }
+    s.completion.visible = s.edit.text.starts_with("/")
+    if !s.completion.visible { completion_hide(mut s) }
+}
+
+priv fn completion_set(mut s: app.chat.State, value: str) {
+    if s.completion.separate {
+        edit_replace(mut s.completion.query, 0, s.completion.query.text.len(), value)
+    } else { edit_replace(mut s.edit, 0, s.edit.text.len(), value) }
+    completion_refresh(mut s)
+}
+
+// A multi-word item replaces the corresponding words but preserves any raw
+// suffix; a single-word item replaces only the command token.
+priv fn completion_line(input: str, selected: SlashCommand) -> str {
+    let text = app.ask.flag_trim_space(input)
+    let at: u64 = 0
+    for _ in slash_fields(selected.name) {
+        at += app.chat.command_word(text[at..])
+        while at < text.len() {
+            let ch = std.text.decode_char(text, at)
+            if !app.ask.flag_is_space(ch.c) { break }
+            at += ch.len
+        }
+    }
+    if at == text.len() { "/${selected.name}" } else { "/${selected.name} ${text[at..]}" }
+}
+
+pub fn completion_key(mut s: app.chat.State, key: str) -> CompletionKey {
+    if !s.completion.visible { return .Ignored }
+    let cmds = completion_items(s)
+    if key == "<esc>" && (!cmds.is_empty() || s.completion.palette) {
+        completion_hide(mut s)
+        return .Consumed
+    }
+    if key == "<enter>" && !s.completion.separate && app.chat.swarm_command(s.edit.text) {
+        // Completion never rewrites a deliberately authored swarm invocation.
+        completion_hide(mut s)
+        return .Ignored
+    }
+    if cmds.is_empty() {
+        if s.completion.palette && key == "<enter>" {
+            let line = completion_input(s)
+            if resolve_chat_slash(s, line) is .Prompt {
+                let at = app.chat.command_word(line)
+                let token = std.text.lower(if line.starts_with("/") { line[1..at].clone() } else { line[..at].clone() })
+                let message = unknown_slash(token)
+                if !s.completion.separate { edit_discard(mut s.edit) }
+                completion_hide(mut s)
+                if s.busy { s.notice = app.ask.status_single_line(message) }
+                else { command_notice(mut s, message) }
+                return .Consumed
+            }
+            if s.completion.separate { completion_hide(mut s); return .Execute(line, true) }
+        }
+        if !s.completion.separate { return .Ignored }
+    } else {
+        if key == "<up>" || key == "<down>" || key == "<ctrl-p>" || key == "<ctrl-n>" {
+            s.completion.selected = picker_move(s.completion.selected, cmds.len(), key)
+            return .Consumed
+        }
+        let cmd = cmds[std.num.min(s.completion.selected, cmds.len() - 1)]
+        let fields = slash_fields(completion_input(s))
+        let first = fields.get_cloned(0) ?? ""
+        let skill_arguments = !cmd.argument_hint.is_empty() && skill_slash_known(s, cmd.name) &&
+            fields.len() <= 1 && std.text.lower(first) != "/${cmd.name}"
+        if key == "<tab>" || (key == "<enter>" && (cmd.name == "swarm" || cmd.name == "persistent" || skill_arguments)) {
+            completion_set(mut s, "/${cmd.name} ")
+            return .Consumed
+        }
+        if key == "<enter>" {
+            let line = completion_line(completion_input(s), cmd)
+            let separate = s.completion.separate
+            completion_hide(mut s)
+            return .Execute(line, separate)
+        }
+    }
+    if s.completion.separate && key != "<ctrl-c>" {
+        if !key.starts_with("<paste>") && chat_edit(mut s.completion.query, key) { completion_refresh(mut s) }
+        return .Consumed
+    }
+    .Ignored
+}
+
+test "completion shifts selected tokens without losing raw argument spacing" {
+    let command = SlashCommand { name: "title", usage: "/title", description: "" }
+    let sub = SlashCommand { name: "goal set", usage: "/goal", description: "" }
+    assert completion_line("/tit  three   spaces ", command) == "/title three   spaces"
+    assert completion_line("/goal se  three   spaces ", sub) == "/goal set three   spaces"
+}

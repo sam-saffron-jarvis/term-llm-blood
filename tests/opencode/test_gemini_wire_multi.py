@@ -30,11 +30,11 @@ def check(binary):
             ])
         f.turns.append(gem(final))
         result = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", "opencode-go:gemini-4-argon-low", prompt,
         )
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert result.stdout == final + "\n", result.stdout
+        assert result.stdout == final + "\n\n", result.stdout
         endpoint = "/fixture/oc/gemini/models/gemini-4-argon:streamGenerateContent?alt=sse"
         assert [post["path"] for post in f.posts] == [endpoint] * 3, f.requests
         for index, post in enumerate(f.posts):

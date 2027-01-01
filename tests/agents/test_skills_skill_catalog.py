@@ -22,58 +22,58 @@ from pathlib import Path
 
 MAX_DIAGNOSTIC = 4096
 
-DESC_XDG_SHARED = "n04c-desc-xdg-shared"
-DESC_HOME_SHADOW = "n04c-desc-home-shadow"
-DESC_PROJECT_SHARED = "n04c-desc-project-shared"
-DESC_XDG_SHARED_OPTIN = "n04c-desc-xdg-shared-optin"
-DESC_XDG_ONLY = "n04c-desc-xdg-only"
-DESC_HOME_ONLY = "n04c-desc-home-only"
-DESC_LEGACY_OK = "n04c-desc-legacy-ok"
-DESC_LINE_BLOCK = "n04c-desc-line-folded\nsecond-row-sentinel"
-DESC_LINE_SANITIZED = "n04c-desc-line-folded second-row-sentinel"
-DESC_DUAL_UPPER = "n04c-desc-dual-upper"
-DESC_DUAL_LOWER = "n04c-desc-dual-lower"
-DESC_META = "n04c-desc-meta"
-DESC_HOME_CONFIG = "n04c-desc-home-config"
-DESC_PROJECT_ONLY = "n04c-desc-project-only"
-DESC_CONFIG_ROOT = "n04c-desc-config-root"
-DESC_HOME_ROOT = "n04c-desc-home-root"
-DESC_HOME_CONFIG_SHARED = "n04c-desc-home-config-shared"
-DESC_HOME_DOT_SHARED = "n04c-desc-home-dot-shared"
-DESC_SHADOW_LOWER = "n04c-desc-shadow-lower"
-DESC_LEGACY_SHADOW_LOWER = "n04c-desc-legacy-shadow-lower"
-DESC_DUAL_BAD_LOWER = "n04c-desc-dual-bad-lower"
-DESC_UNSUPPORTED = "n04c-desc-unsupported"
-DESC_VALID = "n04c-desc-valid"
-DESC_CLAUDE = "n04c-desc-claude"
-DESC_OUTSIDE = "n04c-desc-outside"
+DESC_XDG_SHARED = "desc-xdg-shared"
+DESC_HOME_SHADOW = "desc-home-shadow"
+DESC_PROJECT_SHARED = "desc-project-shared"
+DESC_XDG_SHARED_OPTIN = "desc-xdg-shared-optin"
+DESC_XDG_ONLY = "desc-xdg-only"
+DESC_HOME_ONLY = "desc-home-only"
+DESC_LEGACY_OK = "desc-legacy-ok"
+DESC_LINE_BLOCK = "desc-line-folded\nsecond-row-sentinel"
+DESC_LINE_SANITIZED = "desc-line-folded second-row-sentinel"
+DESC_DUAL_UPPER = "desc-dual-upper"
+DESC_DUAL_LOWER = "desc-dual-lower"
+DESC_META = "desc-meta"
+DESC_HOME_CONFIG = "desc-home-config"
+DESC_PROJECT_ONLY = "desc-project-only"
+DESC_CONFIG_ROOT = "desc-config-root"
+DESC_HOME_ROOT = "desc-home-root"
+DESC_HOME_CONFIG_SHARED = "desc-home-config-shared"
+DESC_HOME_DOT_SHARED = "desc-home-dot-shared"
+DESC_SHADOW_LOWER = "desc-shadow-lower"
+DESC_LEGACY_SHADOW_LOWER = "desc-legacy-shadow-lower"
+DESC_DUAL_BAD_LOWER = "desc-dual-bad-lower"
+DESC_UNSUPPORTED = "desc-unsupported"
+DESC_VALID = "desc-valid"
+DESC_CLAUDE = "desc-claude"
+DESC_OUTSIDE = "desc-outside"
 
-RAW_SHADOW = "RAW-SHADOW-SECRET-n04c-1a2b"
-RAW_LEGACY_SHADOW = "RAW-LEGACY-SECRET-n04c-3c4d"
+RAW_SHADOW = "RAW-SHADOW-SECRET-1a2b"
+RAW_LEGACY_SHADOW = "RAW-LEGACY-SECRET-3c4d"
 
-BODY_XDG_SHARED = "BODY-n04c-XDG-SHARED-6a1f"
-BODY_HOME_SHARED = "BODY-n04c-HOME-SHARED-2b7e"
-BODY_PROJECT_SHARED = "BODY-n04c-PROJECT-SHARED-9c3d"
-BODY_XDG_ONLY = "BODY-n04c-XDG-ONLY-4e8a"
-BODY_HOME_ONLY = "BODY-n04c-HOME-ONLY-7f2b"
-BODY_LEGACY_OK = "BODY-n04c-LEGACY-OK-1d5c"
-BODY_LINE = "BODY-n04c-LINE-6e9a"
-BODY_DUAL_UPPER = "BODY-n04c-DUAL-UPPER-3a4f"
-BODY_DUAL_LOWER = "BODY-n04c-DUAL-LOWER-8b1c"
-BODY_META = "BODY-n04c-META-5c2d"
-BODY_HOME_CONFIG = "BODY-n04c-HOME-CONFIG-0e7d"
-BODY_PROJECT_ONLY = "BODY-n04c-PROJECT-ONLY-aa91"
-BODY_CONFIG_ROOT = "BODY-n04c-CONFIG-ROOT-ab12"
-BODY_HOME_ROOT = "BODY-n04c-HOME-ROOT-cd23"
-BODY_HOME_CONFIG_SHARED = "BODY-n04c-HOME-CONFIG-SHARED-ef34"
-BODY_HOME_DOT_SHARED = "BODY-n04c-HOME-DOT-SHARED-0156"
-BODY_SHADOW_LOWER = "BODY-n04c-SHADOW-LOWER-bb42"
-BODY_LEGACY_SHADOW_LOWER = "BODY-n04c-LEGACY-SHADOW-LOWER-cc53"
-BODY_DUAL_BAD_LOWER = "BODY-n04c-DUAL-BAD-LOWER-dd64"
-BODY_UNSUPPORTED = "BODY-n04c-UNSUPPORTED-ee75"
-BODY_VALID = "BODY-n04c-VALID-ff86"
-BODY_CLAUDE = "BODY-n04c-CLAUDE-1234"
-BODY_OUTSIDE = "BODY-n04c-OUTSIDE-5678"
+BODY_XDG_SHARED = "BODY-XDG-SHARED-6a1f"
+BODY_HOME_SHARED = "BODY-HOME-SHARED-2b7e"
+BODY_PROJECT_SHARED = "BODY-PROJECT-SHARED-9c3d"
+BODY_XDG_ONLY = "BODY-XDG-ONLY-4e8a"
+BODY_HOME_ONLY = "BODY-HOME-ONLY-7f2b"
+BODY_LEGACY_OK = "BODY-LEGACY-OK-1d5c"
+BODY_LINE = "BODY-LINE-6e9a"
+BODY_DUAL_UPPER = "BODY-DUAL-UPPER-3a4f"
+BODY_DUAL_LOWER = "BODY-DUAL-LOWER-8b1c"
+BODY_META = "BODY-META-5c2d"
+BODY_HOME_CONFIG = "BODY-HOME-CONFIG-0e7d"
+BODY_PROJECT_ONLY = "BODY-PROJECT-ONLY-aa91"
+BODY_CONFIG_ROOT = "BODY-CONFIG-ROOT-ab12"
+BODY_HOME_ROOT = "BODY-HOME-ROOT-cd23"
+BODY_HOME_CONFIG_SHARED = "BODY-HOME-CONFIG-SHARED-ef34"
+BODY_HOME_DOT_SHARED = "BODY-HOME-DOT-SHARED-0156"
+BODY_SHADOW_LOWER = "BODY-SHADOW-LOWER-bb42"
+BODY_LEGACY_SHADOW_LOWER = "BODY-LEGACY-SHADOW-LOWER-cc53"
+BODY_DUAL_BAD_LOWER = "BODY-DUAL-BAD-LOWER-dd64"
+BODY_UNSUPPORTED = "BODY-UNSUPPORTED-ee75"
+BODY_VALID = "BODY-VALID-ff86"
+BODY_CLAUDE = "BODY-CLAUDE-1234"
+BODY_OUTSIDE = "BODY-OUTSIDE-5678"
 
 # Every instruction body sentinel must stay out of discovery/list output.
 ALL_BODIES = (
@@ -323,7 +323,7 @@ class Fixture:
 
 
 def test_default_roots_and_show(binary):
-    with Fixture(binary, "blood-n04c-default-") as fx:
+    with Fixture(binary, "blood-default-") as fx:
         fx.write_skill(fx.xdg_skills, "shared-skill", DESC_XDG_SHARED, BODY_XDG_SHARED)
         fx.write_skill(fx.xdg_skills, "xdg-only", DESC_XDG_ONLY, BODY_XDG_ONLY)
         fx.write_skill(fx.xdg_skills, "line-skill", DESC_LINE_BLOCK, BODY_LINE)
@@ -466,7 +466,7 @@ def test_default_roots_and_show(binary):
 
 
 def test_malformed_shadow_and_legacy(binary):
-    with Fixture(binary, "blood-n04c-shadow-") as fx:
+    with Fixture(binary, "blood-shadow-") as fx:
         # Higher-priority XDG bundles are present but invalid. They must keep
         # their identity, be marked non-activatable, and never fall through to
         # matching HOME bundles (including legacy skill.md bundles).
@@ -618,7 +618,7 @@ def test_malformed_shadow_and_legacy(binary):
 
 
 def test_explicit_project_discovery(binary):
-    with Fixture(binary, "blood-n04c-project-") as fx:
+    with Fixture(binary, "blood-project-") as fx:
         fx.write_config("skills:\n  include_project_skills: true\n")
         fx.write_skill(fx.xdg_skills, "shared-skill", DESC_XDG_SHARED_OPTIN, BODY_XDG_SHARED)
         fx.write_skill(fx.xdg_skills, "xdg-only", DESC_XDG_ONLY, BODY_XDG_ONLY)
@@ -686,7 +686,7 @@ def test_explicit_project_discovery(binary):
 
 
 def test_home_config_fallback_and_filters(binary):
-    with Fixture(binary, "blood-n04c-home-") as fx:
+    with Fixture(binary, "blood-home-") as fx:
         fx.write_config("skills:\n  include_project_skills: true\n", home_config=True)
         fx.write_skill(
             fx.home_config_skills,

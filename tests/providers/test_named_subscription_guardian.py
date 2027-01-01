@@ -88,7 +88,7 @@ guardian:
     assert START in json.dumps(review['messages']) and not review.get('tools')
     fx.no_secrets(json.dumps(review))
     receipt, = [r for r in last['input'] if r.get('type') == 'function_call_output']
-    assert receipt['call_id'] == 'call_rev' and 'Guardian: denied' in receipt['output']
+    assert receipt['call_id'] == 'call_rev' and 'Error [PERMISSION_DENIED]: guardian denied this action:' in receipt['output']
 
 
 if __name__ == '__main__':

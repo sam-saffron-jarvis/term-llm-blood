@@ -1,0 +1,135 @@
+namespace session.recall
+
+priv struct Token { term: str, start: u64, end: u64 }
+
+priv fn token_char(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+        (c >= 128 && !(c >= 0x2000 && c <= 0x206f) && !(c >= 0x3000 && c <= 0x303f))
+}
+
+priv fn tokens(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let start = text.len()
+    for (i,c) in text.char_indices() {
+        if token_char(c) {
+            if start == text.len() { start = i }
+        } else if start != text.len() {
+            out.push(Token { term: std.text.lower(text[start..i]), start, end: i })
+            start = text.len()
+        }
+    }
+    if start != text.len() { out.push(Token { term: std.text.lower(text[start..]), start, end: text.len() }) }
+    out
+}
+
+priv fn span(terms: [str], text: str) -> Option<(u64,u64)> {
+    let starts = Vec.filled(terms.len(), text.len())
+    let pending = terms.len()
+    for token in tokens(text) {
+        for i in 0..terms.len() {
+            if token.term != terms[i] { continue }
+            if starts[i] == text.len() { pending -= 1 }
+            starts[i] = token.start
+            if pending == 0 {
+                let first = token.start
+                for seen in starts { first = std.num.min(first,seen) }
+                return .Some((if token.end - first <= 240 { first } else { token.start }, token.end))
+            }
+            break
+        }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct Hit {
+    ref: str,
+    role: str,
+    time: str,
+    @std.Json(omit_empty) before_compaction: Option<bool> = .None,
+    snippet: str,
+    @std.Json(omit_empty) redacted: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct SearchPage {
+    scope: str = "current",
+    hits: Vec<Hit> = [],
+    @std.Json(omit_empty) next: str = "",
+    @std.Json(omit_empty) limited_by: str = "",
+    @std.Json(omit_empty) partial: Option<bool> = .None,
+    @std.Json(omit_empty) hint: str = "",
+}
+
+priv fn yes(value: bool) -> Option<bool> { if value { .Some(true) } else { .None } }
+
+priv fn search_page(mut run: Run, input: Request, from: Option<PagePosition>, budget: u64) -> str needs { session.Native } {
+    let req = if from is .Some(pos) { pos.request.clone() } else { input.clone() }
+    if req.scope != "" && req.scope != "current" && req.scope != "history" { return problem("invalid_args","Choose current or history scope.") }
+    if req.limit > 10 { return problem("invalid_args","Use search parameters and a limit from 1 to 10.") }
+    if (!req.session_id.is_empty() && req.scope != "history") ||
+        (req.query.is_empty() && (req.scope != "history" || !req.role.is_empty() || !req.session_id.is_empty())) {
+        return problem("invalid_args","A query is required except when listing other chats; session_id is only for history.")
+    }
+    if !req.role.is_empty() && req.role != "user" && req.role != "assistant" { return problem("invalid_args","Choose user or assistant for role.") }
+    let terms: Vec<str> = []
+    if !req.query.is_empty() {
+        if req.query.len() > 512 { return problem("invalid_args","Use valid UTF-8 up to 512 bytes.") }
+        for token in tokens(req.query) {
+            if !terms.contains(token.term) { terms.push(token.term.clone()) }
+        }
+        if terms.is_empty() { return problem("invalid_args","Use at least one literal search term.") }
+        if terms.len() > 12 { return problem("invalid_args","Use at most 12 distinct search terms.") }
+    }
+    if req.scope == "history" { return problem("unavailable","History recall is not available here.") }
+    let limit = if req.limit == 0 { 5 } else { req.limit }
+    let offset = if from is .Some(pos) { pos.sequence } else { 0 }
+    let edge = if from.is_some() { "before" } else { "latest" }
+    let .Ok(snapshot) = source(run.access,edge,offset,0,false) else {
+        return problem("unavailable","Cannot read this conversation.")
+    }
+    let page = SearchPage { partial: yes(snapshot.partial) }
+    let previous_found = from.is_none()
+    let last: Option<PagePosition> = .None
+    let stopped = ""
+    for row in snapshot.rows {
+        let (text, redacted) = project(row)
+        if !previous_found {
+            if from is .Some(pos) {
+                if row.id == pos.id && row.sequence == pos.sequence && digest(text) == pos.hash { previous_found = true }
+            }
+            continue
+        }
+        if redacted || (!req.role.is_empty() && row.role != req.role) { continue }
+        let .Some((start,end)) = span(terms.view_of(),text) else { continue }
+        if page.hits.len() >= limit { stopped = "count"; break }
+        let middle = (240 - std.num.min(240,end - start))/2
+        let around = if start > middle { start - middle } else { 0 }
+        let latest = if text.len() > 240 { text.len() - 240 } else { 0 }
+        let lo = std.num.min(around, latest)
+        while lo < start && !text.is_char_boundary(lo) { lo += 1 }
+        page.hits.push(Hit { ref: reference(row.id,text,start), role: row.role.clone(), time: row.time.clone(),
+            before_compaction: yes(row.sequence < snapshot.boundary), snippet: clip(text[lo..],240), redacted: yes(redacted) })
+        // Reserve room for pagination metadata and actual wire JSON escaping.
+        if std.json.encode(page).len() + 96 > budget {
+            let _ = page.hits.pop() ?? Hit { ref: "", role: "", time: "", snippet: "" }
+            stopped = "bytes"
+            break
+        }
+        last = .Some(PagePosition { search: true, request: req.clone(), sequence: row.sequence, id: row.id, hash: digest(text) })
+    }
+    if !previous_found { return problem("stale_cursor","Repeat the original search.") }
+    if snapshot.partial {
+        page.hint = "Scan incomplete. Retry or search within one known chat."
+    } else if page.hits.is_empty() {
+        if stopped == "bytes" { return BUDGET }
+        page.hint = "Try fewer words or read the prompts view."
+    } else if !stopped.is_empty() && last is .Some(pos) {
+        page.next = random_cursor(snapshot.seed,"search")
+        if !page.next.is_empty() {
+            page.limited_by = stopped.clone()
+            remember(mut run,page.next,pos)
+        }
+    }
+    std.json.encode(page)
+}

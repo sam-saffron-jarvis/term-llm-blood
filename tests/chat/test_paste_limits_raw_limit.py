@@ -100,7 +100,7 @@ def test_raw_limit(binary):
             self.end_headers()
             self.wfile.write(body)
 
-    with tempfile.TemporaryDirectory(prefix='a37-raw-') as directory, \
+    with tempfile.TemporaryDirectory(prefix='raw-') as directory, \
             http.server.HTTPServer(('127.0.0.1', 0), Peer) as server:
         root = Path(directory)
         env = dict(PATH='/usr/bin:/bin', LC_ALL='C.UTF-8', TERM='xterm-256color',

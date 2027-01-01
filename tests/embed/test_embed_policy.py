@@ -11,7 +11,7 @@ import tempfile
 import threading
 
 
-CANARY = 'private-a46-policy-marker'
+CANARY = 'private-policy-marker'
 FIRST_TOKEN = CANARY + '-first-token'
 SECOND_TOKEN = CANARY + '-second-token'
 TEXT = 'synthetic embedding input'
@@ -139,8 +139,8 @@ def rejected_cases(origin, credential):
     ):
         yield field, snapshot(origin, overrides={field: value}), 'second'
     for label, reference in (
-        ('environment reference', '${A46_SYNTHETIC_TOKEN}'),
-        ('unbraced environment reference', '$A46_SYNTHETIC_TOKEN'),
+        ('environment reference', '${SYNTHETIC_TOKEN}'),
+        ('unbraced environment reference', '$SYNTHETIC_TOKEN'),
         ('file reference', credential.as_uri()),
         ('vault reference', f'op://{CANARY}/entry/token'),
         ('command reference', f'$({CANARY}-missing-command)'),
@@ -192,7 +192,7 @@ def check_rejected(binary, root, config, env, credential):
 
 def main(binary, root):
     env = dict(TERM='dumb', NO_COLOR='1', LC_ALL='C.UTF-8', TERM_LLM_SKIP_UPDATE_CHECK='1',
-               A46_SYNTHETIC_TOKEN=CANARY)
+               SYNTHETIC_TOKEN=CANARY)
     for key in ('HOME', 'PATH', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME',
                 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR'):
         path = root / key.lower()
@@ -213,6 +213,6 @@ if __name__ == '__main__':
     if len(sys.argv) != 2:
         raise SystemExit(f'usage: {sys.argv[0]} path/to/term-llm')
     binary = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix='a46-policy-') as temp:
+    with tempfile.TemporaryDirectory(prefix='policy-') as temp:
         main(binary, Path(temp))
     print('OK: explicit named embedding routes work; rejected configs never connect')

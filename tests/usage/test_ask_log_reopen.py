@@ -177,7 +177,7 @@ def main():
     if len(sys.argv) != 2 or not Path(sys.argv[1]).is_absolute():
         sys.exit(f"Usage: python3 -B {sys.argv[0]} /absolute/path/to/term-llm")
     executable = Path(sys.argv[1]).resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="a43-reopen-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="reopen-") as tmp:
         with HTTPServer(("127.0.0.1", 0), OllamaFixture) as server:
             server.posts = []
             thread = threading.Thread(target=server.serve_forever, daemon=True)

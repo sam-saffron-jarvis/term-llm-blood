@@ -165,7 +165,7 @@ class SavedMarkdownExport(unittest.TestCase):
             self.assertEqual(result.returncode, 0, (index, result.stderr))
             self.assertEqual(result.stderr, b"", index)
             self.assertEqual(
-                result.stdout, (reply + "\n").encode("utf-8"),
+                result.stdout, (reply + "\n\n").encode("utf-8"),
                 f"seed turn {index} visible output changed",
             )
             self.assertEqual(

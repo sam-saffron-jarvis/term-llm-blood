@@ -1,0 +1,141 @@
+namespace tui.chat
+
+priv struct ContentPos { line: u64 = 0, col: u64 = 0 }
+
+pub struct Selection {
+    anchor: ContentPos = ContentPos {},
+    cursor: ContentPos = ContentPos {},
+    active: bool = false,
+    dragging: bool = false,
+}
+
+priv fn selection_start(sel: Selection) -> (ContentPos, ContentPos) {
+    if sel.anchor.line < sel.cursor.line || (sel.anchor.line == sel.cursor.line && sel.anchor.col <= sel.cursor.col) {
+        (sel.anchor.clone(), sel.cursor.clone())
+    } else { (sel.cursor.clone(), sel.anchor.clone()) }
+}
+
+priv fn selection_range(sel: Selection, row: u64, width: u64) -> Option<(u64, u64)> {
+    if !sel.active { return .None }
+    let (first, last) = selection_start(sel)
+    if row < first.line || row > last.line { return .None }
+    let lo = if row == first.line { std.num.min(width, first.col) } else { 0 }
+    let hi = if row == last.line { std.num.min(width, last.col) } else { width }
+    .Some((lo, hi))
+}
+
+// Align both endpoints to grapheme boundaries, so copying or highlighting a
+// wide glyph never splits its UTF-8 bytes or a combining sequence.
+priv fn selection_byte(text: str, col: u64) -> u64 {
+    let i: u64 = 0
+    let cell: u64 = 0
+    while i < text.len() && cell < col {
+        let cluster = std.text.cluster_at(text, i)
+        i = cluster.end
+        cell += cluster.width
+    }
+    i
+}
+
+priv fn selection_same_rows(sel: Selection, before: [str], after: [str]) -> bool {
+    if !sel.active { return true }
+    let (first, last) = selection_start(sel)
+    if last.line >= before.len() || last.line >= after.len() { return false }
+    for i in first.line..=last.line {
+        if before[i] != after[i] { return false }
+    }
+    true
+}
+
+priv fn selection_highlight(sel: Selection, text: str, row: u64) -> str {
+    if !sel.active { return text.clone() }
+    let plain = ui.paint_plain(text)
+    let .Some((lo, hi)) = selection_range(sel, row, std.text.str_width(plain)) else { return text.clone() }
+    if lo == hi { return text.clone() }
+    let a = selection_byte(plain, lo)
+    let b = selection_byte(plain, hi)
+    if b <= a { return text.clone() }
+    "${plain[..a]}\x1b[7m${plain[a..b]}\x1b[m${plain[b..]}"
+}
+
+priv fn selection_text(history: [str], sel: Selection) -> str {
+    if !sel.active { return "" }
+    let (first, last) = selection_start(sel)
+    if (first.line == last.line && first.col == last.col) || first.line >= history.len() { return "" }
+    let out = ""
+    for i in first.line..std.num.min(last.line + 1, history.len()) {
+        if i > first.line { out.push("\n") }
+        let row = ui.paint_plain(history[i])
+        let end = row.len()
+        while end > 0 && row.byte(end - 1) == ' ' { end -= 1 }
+        let plain = row[..end]
+        let .Some((lo, hi)) = selection_range(sel, i, std.text.str_width(plain)) else { continue }
+        let a = selection_byte(plain, lo)
+        let b = selection_byte(plain, hi)
+        out.push(plain[a..b])
+    }
+    out
+}
+
+priv fn selection_take(mut s: app.chat.State, key: str) -> Option<str> {
+    if key != "<ctrl-c>" && key != "<ctrl-y>" && key != "<ctrl-shift-c>" { return .None }
+    if !s.selection.active || !s.panel.is_empty() || s.help { return .None }
+    let text = selection_text(s.cached_lines.view_of(), s.selection)
+    s.selection = Selection {}
+    .Some(move text)
+}
+
+pub fn selection_key(mut s: app.chat.State, key: str) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if selection_take(mut s, key) is .Some(text) { copy_text(mut s, text, "selection"); return true }
+    selection_mouse(mut s, key)
+}
+
+priv fn selection_mouse(mut s: app.chat.State, key: str) -> bool {
+    if !key.starts_with("<mouse>") {
+        // Escape is handled after cancellation checks: an idle selection is
+        // dismissed without also discarding a draft, but a live turn stops.
+        if key == "<enter>" || key == "<backspace>" || key == "<delete>" || key == "<newline>" ||
+            key.starts_with("<paste>") || !key.starts_with("<") { s.selection = Selection {} }
+        return false
+    }
+    if s.help || !s.panel.is_empty() || s.information.viewport_rows == 0 || s.cached_lines.is_empty() { return true }
+    if key.len() <= 8 { return true }
+    let tail = key[key.len() - 1..]
+    let fields = key[7..key.len() - 1].clone().split(";")
+    if fields.len() != 3 { return true }
+    let b = std.num.parse_u64(fields[0]) ?? 999
+    let x = std.num.parse_u64(fields[1]) ?? 0
+    let y = std.num.parse_u64(fields[2]) ?? 0
+    if x == 0 || y == 0 || b > 63 { return true }
+    // SGR flags can include modifiers; low bits select the mouse button and
+    // bit 5 marks motion. A release's final byte is lowercase m.
+    let press = tail == "M" && (b & 32) == 0 && (b & 3) == 0
+    let move_button = tail == "M" && (b & 32) != 0 && (b & 3) == 0
+    let release = tail == "m" && ((b & 3) == 0 || (b & 3) == 3)
+    let source_row = s.information.viewport_start + std.num.min(y, s.information.viewport_rows) - 1
+    if press && (y > s.information.viewport_rows || source_row >= s.cached_lines.len()) {
+        s.selection = Selection {}
+        return true
+    }
+    let row = std.num.min(s.cached_lines.len() - 1, source_row)
+    let pos = ContentPos { line: row, col: std.num.min(x - 1, s.cols) }
+    if press {
+        if reasoning_click(mut s, y) { s.selection = Selection {}; return true }
+        s.selection = Selection { anchor: pos.clone(), cursor: move pos, active: true, dragging: true }
+    } else if s.selection.dragging && (move_button || release) {
+        s.selection.cursor = move pos
+        if release {
+            s.selection.dragging = false
+            if s.selection.anchor.line == s.selection.cursor.line && s.selection.anchor.col == s.selection.cursor.col {
+                s.selection = Selection {}
+            }
+        }
+    }
+    true
+}
+
+test "chat selection extracts normalized rendered text with display columns" {
+    let sel = Selection { active: true, anchor: ContentPos { line: 1, col: 4 }, cursor: ContentPos { line: 0, col: 1 } }
+    assert selection_text(["A\x1b[31m界\x1b[m b   ", "e\u{301}def z"], sel) == "界 b\ne\u{301}def"
+    assert selection_highlight(sel, "A界 b", 0) == "A\x1b[7m界 b\x1b[m"
+}

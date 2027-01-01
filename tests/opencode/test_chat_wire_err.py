@@ -28,7 +28,7 @@ def check(binary, fail):
 
         # OC.run bounds the subprocess lifetime, so stalling also fails the test.
         result = f.run(
-            "ask", "--text", "--no-spinner", "--tools", "read_file",
+            "ask", "--porcelain", "--no-spinner", "--tools", "read_file",
             "-p", f"opencode-go:{MODEL}", "Read line 1 of notes.txt.",
         )
         requests = [(request["method"], request["path"]) for request in f.requests]
@@ -51,7 +51,7 @@ def check(binary, fail):
                 assert f.token not in output, (stream, "proxy token leaked")
         else:
             assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-            assert result.stdout == FINAL + "\n", result.stdout
+            assert result.stdout == FINAL + "\n\n", result.stdout
 
 
 if __name__ == "__main__":

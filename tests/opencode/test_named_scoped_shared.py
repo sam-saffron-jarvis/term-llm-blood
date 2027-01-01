@@ -30,7 +30,7 @@ PUBLIC = '/metadata/api.json'
 MOUNTS = {WEB: '/local/review/v1', CHAT: '/local/commands/v1', CANONICAL: '/unused/canonical'}
 ENDPOINTS = {WEB: MOUNTS[WEB] + '/responses', CHAT: MOUNTS[CHAT] + '/chat/completions'}
 ALLOWED = {WEB: [WEB_BASE, WEB_MODEL], CHAT: [CHAT_MODEL], CANONICAL: [WEB_BASE, WEB_MODEL, CHAT_MODEL]}
-TOKEN = 'synthetic-only-b8l-proxy-bearer'
+TOKEN = 'synthetic-only-proxy-bearer'
 COMMAND = 'printf fixture > must-not-run'
 
 
@@ -301,7 +301,7 @@ def chat_journey(fx):
     target.write_text(draft, encoding='utf-8')
     plans = (('Update the note.', 'Approved update.', draft, approved, b'y'),
              ('Consider another edit.', 'Declined update.', approved, declined, b'n'))
-    args = [str(fx.binary), 'chat', '-p', pin(CHAT), '--no-session', '--tools', 'edit_file', '--approval', 'prompt']
+    args = [str(fx.binary), 'chat', '-p', pin(CHAT), '--no-session', '--no-search', '--tools', 'edit_file', '--approval', 'prompt']
     history = []
     with closing(Terminal(str(fx.binary), args, fx.env, fx.workspace, 34, 160)) as tty:
         tty.expect_idle(timeout=5)
@@ -315,17 +315,17 @@ def chat_journey(fx):
             assert target.name in tty.screen() and target.read_text(encoding='utf-8') == original
             history.append(('user', prompt))
             body = fx.take(CHAT, pending=1)
-            assert tool_names(body) == {'edit_file'} and conversation(body['messages']) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body['messages']) == history
             tty.send(decision)
             tty.expect(reply, timeout=5)
             tty.expect_idle(timeout=5)
             body = fx.take(CHAT, fresh=False)
-            assert tool_names(body) == {'edit_file'} and conversation(body['messages']) == history
+            assert tool_names(body) == {'edit_file', 'manage_workspace'} and conversation(body['messages']) == history
             output = receipt(body['messages'], ident, 'edit_file', action)
             if decision == b'y':
-                assert output.startswith('Edited file:') and target.read_text(encoding='utf-8') == replacement
+                assert output.startswith(f'Edited {target.resolve()}:') and target.read_text(encoding='utf-8') == replacement
             else:
-                assert 'denied by user' in output.lower() and target.read_text(encoding='utf-8') == original
+                assert 'access denied' in output.lower() and target.read_text(encoding='utf-8') == original
             history.append(('assistant', reply))
         tty.send(b'/quit\r')
         tty.finish(timeout=4)

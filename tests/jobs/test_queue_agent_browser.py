@@ -57,8 +57,8 @@ def capture(page, directory, name):
     if not directory:
         return
     stage = Path(__file__).resolve().parents[2]
-    dest = (Path(directory) / f'b7b-{name}.png').resolve()
-    assert dest.is_relative_to(stage), 'B7B_SCREENSHOT_DIR must be inside stage'
+    dest = (Path(directory) / f'queue-{name}.png').resolve()
+    assert dest.is_relative_to(stage), 'QUEUE_AGENT_SCREENSHOT_DIR must be inside stage'
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Do not overwrite a capture or other existing file.
     with dest.open('xb') as out:
@@ -258,7 +258,7 @@ def journey(page, server, fx, screenshots):
 
 
 def main(executable):
-    screenshots = os.environ.get('B7B_SCREENSHOT_DIR')
+    screenshots = os.environ.get('QUEUE_AGENT_SCREENSHOT_DIR')
     with Fixture(hold_child='before_read') as fx, fx.serve(executable) as server:
         with chromium(fx, server) as page:
             journey(page, server, fx, screenshots)

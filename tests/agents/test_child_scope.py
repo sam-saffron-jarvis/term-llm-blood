@@ -71,9 +71,10 @@ def check_reads():
         for i, (path, reason) in enumerate(zip(paths, reasons)):
             denied = tool_result(child_replay, f"denied-{i}")
             assert reason in denied.lower() and CANARY not in denied and path not in denied, denied
-        for name in ("unselected-write", "unselected-spawn"):
-            error = tool_result(child_replay, name)
-            assert "not enabled" in error.lower(), error
+        # Calls invented by the provider are rejected before tool dispatch.
+        for call_id, name in (("unselected-write", "write_file"), ("unselected-spawn", "spawn_agent")):
+            error = tool_result(child_replay, call_id)
+            assert error == f"Error: tool not registered: {name}", error
         assert (scope / FILE).read_bytes() == body
         row = json.loads(tool_result(parent_replay, "parent-spawn"))
         assert row["status"] == "completed" and row["output"].strip() == CHILD, row

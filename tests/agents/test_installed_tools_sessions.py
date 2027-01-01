@@ -9,7 +9,7 @@ import sqlite3
 import sys
 
 from background_fixture import approve_route, calls, replay
-from installed_tools_fixture import B4AFixture, PROFILE, TOOL, enable_profile, send
+from installed_tools_fixture import InstalledToolsFixture, PROFILE, TOOL, enable_profile, send
 from teams_fixture import tool_names
 
 SEARCH = 'session_search'
@@ -94,7 +94,9 @@ def saved_chat(binary, *, initialize):
         if index == 3:
             return calls(lookup)
         if index == 4:
-            result = json.loads(replay(body, lookup))
+            output = replay(body, lookup)
+            assert output.startswith('{'), output
+            result = json.loads(output)
             assert len(result['sessions']) == 1, result
             hit = result['sessions'][0]
             assert hit['best_hit']['snippet'] == answers[0], hit
@@ -111,7 +113,7 @@ def saved_chat(binary, *, initialize):
             assert 'not found' in replay(body, spec).lower(), spec
         return DONE
 
-    with B4AFixture(binary, peer, enabled=(SEARCH, READ)) as fx:
+    with InstalledToolsFixture(binary, peer, enabled=(SEARCH, READ)) as fx:
         if initialize:
             result = fx.run('db', 'init', 'sessions', str(fx.db))
             assert result.returncode == 0, result.stderr
@@ -123,7 +125,7 @@ def saved_chat(binary, *, initialize):
         # Even the same manifest display name must not confer scope.
         (foreign / 'agent.yaml').write_bytes(profile.read_bytes())
         for agent, answer in zip((PROFILE, foreign.name, None), answers):
-            with fx.launch(agent=agent) as tty:
+            with fx.launch(*(['--no-search'] if agent is None else []), agent=agent) as tty:
                 tty.expect_idle(timeout=5)
                 send(tty, prompt)
                 tty.expect(answer, timeout=5)
@@ -201,7 +203,7 @@ def run_history(binary):
         assert index == 6 and 'denied by user' in wire(body, deny).lower()
         return DONE
 
-    with B4AFixture(binary, peer, enabled=(SEARCH, READ)) as fx:
+    with InstalledToolsFixture(binary, peer, enabled=(SEARCH, READ)) as fx:
         profile = fx.bundle / 'agent.yaml'
         with profile.open('a', encoding='utf-8') as out:
             out.write('session_history: true\n')
@@ -235,7 +237,7 @@ def check_without_authority(binary, *, opted_in):
             assert fingerprint(fx) == initial
         return DONE
 
-    with B4AFixture(binary, peer, enabled=(SEARCH, READ)) as fx:
+    with InstalledToolsFixture(binary, peer, enabled=(SEARCH, READ)) as fx:
         with (fx.bundle / 'agent.yaml').open('a', encoding='utf-8') as out:
             out.write(f'session_history: {str(opted_in).lower()}\n')
         seed(fx, attributed=opted_in)
@@ -244,7 +246,7 @@ def check_without_authority(binary, *, opted_in):
             if opted_in:
                 enable_profile(tty, fx)
             else:
-                # Establish B4a is active even though the profile only grants
+                # Establish installed tools are active even though the profile only grants
                 # its custom tool and explicitly opts out of recall.
                 tty.expect_idle(timeout=5)
                 send(tty, '/profile on')

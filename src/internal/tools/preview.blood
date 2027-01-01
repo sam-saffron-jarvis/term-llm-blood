@@ -1,0 +1,129 @@
+namespace tools
+
+// The interactive preview only reads summary arguments, never tool results or
+// large payloads such as file contents. Escape handling belongs to the renderer.
+pub fn tool_preview(name: str, args: str) -> str {
+    if name == "update_plan" { return update_plan_preview(args) }
+    preview_fields(name, args) catch { std.json.Bad { .. } => "" }
+}
+
+// Human progress is visible by default. Check complete decoded summary fields
+// before abbreviation, so a prefix of a recognizable credential cannot leak.
+pub fn terminal_tool_preview(name: str, args: str) -> str {
+    if args.len() > 65536 { return "" }
+    if !(preview_fields_public(args) ?? false) { return "" }
+    tool_preview(name, args)
+}
+
+priv fn preview_fields_public(args: str) -> bool fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(args)
+    if doc.kind()? != .Object { return false }
+    while (doc.next_field()?) is .Some(field) {
+        let key = std.text.lower(field.key_str()?)
+        let summarized = match key {
+            "path" | "pattern" | "include" | "exclude" | "type" | "command" | "description" | "agent_name"
+            | "label" | "prompt" | "mode" | "status" | "query" | "name" | "action" | "grant_id" => true,
+            _ => false,
+        }
+        if !summarized { continue }
+        if field.value.kind()? == .Str && ui.tooldisplay.summary_hides_private_text(field.value.as_str()?) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn preview_fields(name: str, args: str) -> str fails { std.json.Bad } {
+    if name == "read_file" {
+        let p = validate_read_file_arguments(args)
+        if p.error.is_some() { return "" }
+        if p.start_line > 0 && p.end_line > 0 { return "${p.path}:${p.start_line}-${p.end_line}" }
+        if p.start_line > 0 { return "${p.path}:${p.start_line}-" }
+        if p.end_line > 0 { return "${p.path}:1-${p.end_line}" }
+        return p.path.clone()
+    }
+    let doc = std.json.Cursor.new(args)
+    match name {
+        "activate_skill" => {
+            let skill = doc.str_or("name", "")?
+            if skill.is_empty() { "" } else { "Activating skill: $skill" }
+        },
+        "search_skills" => {
+            let query = doc.str_or("query", "")?
+            if query.is_empty() { "" } else { "Searching skills: $query" }
+        },
+        "edit_file" | "write_file" => doc.str_or("path", "")?,
+        "manage_workspace" => {
+            let action = std.text.lower(doc.str_or("action", "")?.trim())
+            if action == "list" { return "list workspaces" }
+            let path = doc.str_or("path", "")?.trim()
+            let selector = if path.is_empty() { doc.str_or("grant_id", "")?.trim() } else { path.clone() }
+            if selector.is_empty() { action } else { "$action $selector" }
+        },
+        "glob" | "grep" => {
+            let pattern = doc.str_or("pattern", "")?
+            if pattern.is_empty() { return "" }
+            let path = doc.str_or("path", "")?
+            let out = if name == "grep" { "/${preview_limit(pattern, 30)}/" } else { pattern.clone() }
+            if !path.is_empty() { out.push(" in $path") }
+            if name == "grep" {
+                let include = doc.str_or("include", "")?
+                let kind = doc.str_or("type", "")?
+                let exclude = doc.str_or("exclude", "")?
+                if !include.is_empty() { out.push(" ($include)") }
+                if !kind.is_empty() { out.push(" type:$kind") }
+                if !exclude.is_empty() { out.push(" exclude:$exclude") }
+                if (doc.opt_field("multiline")?) is .Some(value) {
+                    if value.kind()? != .Null && value.as_bool()? { out.push(" multiline") }
+                }
+            }
+            out
+        },
+        "shell" => {
+            let cmd = doc.str_or("command", "")?
+            if cmd.is_empty() { return "" }
+            let description = doc.str_or("description", "")?
+            if description.is_empty() { return preview_limit(cmd, 50) }
+            let count: u64 = 0
+            let cut: u64 = 0
+            for (at, c) in description.char_indices() {
+                if count == 97 { cut = at }
+                if count == 100 { return "${description[..cut]}..." }
+                count += 1
+            }
+            description
+        },
+        "spawn_agent" => {
+            let agent = doc.str_or("agent_name", "")?
+            if agent.is_empty() { return "" }
+            let label = doc.str_or("label", "")?.trim()
+            if !label.is_empty() { return "@$agent: $label" }
+            let prompt = doc.str_or("prompt", "")?
+            "@$agent: ${preview_limit(prompt, 50)}"
+        },
+        "wait_agent" => {
+            let .Some(ids) = doc.opt_field("agent_ids")? else { return "" }
+            let n: u64 = 0
+            while (ids.next_elem()?) is .Some(id) { n += 1 }
+            let label = if n == 1 { "1 subagent" } else { "$n subagents" }
+            let mode = doc.str_or("mode", "")?
+            if mode == "peek" || mode == "watch" { return "$mode: $label" }
+            label
+        },
+        "list_agents" => doc.str_or("status", "")?,
+        "close_agent" | "steer_agent" | "resume_agent" => "subagent",
+        _ => "",
+    }
+}
+
+test "workspace preview shows only operation and selector" {
+    assert tool_preview("manage_workspace", "{\"action\":\" list \"}") == "list workspaces"
+    assert tool_preview("manage_workspace", "{\"action\":\"revoke\",\"grant_id\":\"primary\"}") == "revoke primary"
+    assert tool_preview("manage_workspace", "{\"action\":\"grant\",\"path\":\"ref\",\"reason\":\"do not show\"}") == "grant ref"
+}
+
+priv fn preview_limit(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let cut = text.floor_char_boundary(limit - 3)
+    "${text[..cut]}..."
+}

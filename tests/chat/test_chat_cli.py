@@ -216,23 +216,18 @@ class HelpTopicTests(ChatCliCase):
             "/code JS",
             "/inspect",
             "/transcript", "--mcp", "Ctrl+T",
+            "--yolo", "Ctrl+R", "Ctrl+S", "/compact", "/handover", "/reload",
         ):
             self.assertIn(control, text)
-        # Only the supported subset is advertised.
+        # Pinned Go chat --help and showHelpModal document these shortcuts and
+        # commands. The Blood-only supported CLI flag boundary still applies.
         for unsupported in (
-            "--yolo",
             "--worktree",
             "--json",
             "--debug",
             "--auto-pick",
             "--shell",
             "--no-search",
-            "Ctrl+R",
-            "Ctrl+S",
-
-            "/compact",
-            "/handover",
-            "/reload",
         ):
             self.assertNotIn(unsupported, text)
         self.assertFalse(text.endswith("\n\n"), repr(text[-40:]))

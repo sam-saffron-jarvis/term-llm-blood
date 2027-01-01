@@ -110,7 +110,7 @@ def check(binary, allow):
     }
     judge_responses = {("POST", REVIEW): [("text/event-stream", sse(dict(content=verdict), "stop"))]}
 
-    with tempfile.TemporaryDirectory(prefix="a33-guard-") as directory:
+    with tempfile.TemporaryDirectory(prefix="guard-") as directory:
         root = Path(directory).resolve()
         home, bin_dir, work = (root / name for name in ("home", "bin", "work"))
         config_dir = home / ".config" / "term-llm"
@@ -149,7 +149,7 @@ guardian:
 """, encoding="utf-8")
             config.chmod(0o600)
             result = subprocess.run(
-                [str(exe), "ask", "--no-session", "--text", "--no-spinner", "--no-search",
+                [str(exe), "ask", "--no-session", "--porcelain", "--no-spinner", "--no-search",
                  "--tools", "shell", "--approval", "auto", PROMPT],
                 cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, timeout=20,
@@ -179,21 +179,23 @@ guardian:
                    for entry in (json.loads(line) for line in transcript.splitlines() if line.startswith("{")))
         proposal = section(evidence, "APPROVAL REQUEST")
         assert json.loads(proposal[proposal.index("{"):]) == {
-            "type": "shell", "tool": "shell", "arguments": ARGS, "command": ARGS["command"],
-            "scope": str(work), "workdir": str(work),
+            "type": "shell", "command": ARGS["command"], "workdir": str(work),
         }, "Guardian did not receive the exact local action"
         assert first["model"] == follow["model"] == MODEL
         assert any(tool["function"]["name"] == "shell" for tool in first["tools"])
         assert first["tools"] == follow["tools"]
-        assert all(marker not in json.dumps(follow) for marker in ("APPROVAL REQUEST START", RATIONALE))
+        assert "APPROVAL REQUEST START" not in json.dumps(follow)
         receipt, = [message for message in follow["messages"] if message["role"] == "tool"]
         assert receipt["tool_call_id"] == TOOL_ID
-        content = receipt["content"].lower()
-        assert "interactive approval required" not in content
+        assert RATIONALE not in json.dumps([m for m in follow["messages"] if m is not receipt])
+        content = receipt["content"]
+        assert "interactive approval required" not in content.lower()
         if allow:
-            assert "denied" not in content and target.read_bytes() == b"x"
+            assert RATIONALE not in content and "denied" not in content.lower()
+            assert target.read_bytes() == b"x"
         else:
-            assert "denied" in content and not target.exists()
+            assert content.startswith(f"Error [PERMISSION_DENIED]: guardian denied this action: {RATIONALE}. ")
+            assert not target.exists()
 
 
 def main():

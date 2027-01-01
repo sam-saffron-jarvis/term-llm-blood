@@ -95,7 +95,7 @@ def check():
         }]})]},
         [FINAL],
     ]
-    with Chat(args=("--tools", "ask_user"), turns=turns, start=.08, gap=.06,
+    with Chat(args=("--no-search", "--tools", "ask_user"), turns=turns, start=.08, gap=.06,
               cols=100, rows=30) as s:
         s.send("choose a channel\r")
         visible = wait_prompt(s)

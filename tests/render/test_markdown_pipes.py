@@ -35,7 +35,7 @@ def check(args):
             text = ''.join(event['text'] for event in events if event['type'] == 'text.delta')
             assert text == SOURCE, (text, SOURCE)
         else:
-            expected = (SOURCE + '\n').encode('utf-8')
+            expected = (SOURCE + '\n\n').encode('utf-8')
             assert session.stdout == expected, (args, session.stdout, expected)
 
 

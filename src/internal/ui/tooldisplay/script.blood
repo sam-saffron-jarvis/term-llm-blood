@@ -1,0 +1,87 @@
+namespace ui.tooldisplay
+
+// Only display explicitly user-facing metadata. Source, output and error
+// details belong in the expanded view, not in the collapsed transcript.
+pub struct ScriptRow {
+    cell: str = "",
+    label: str = "",
+    spawn_call_id: str = "",
+    observation: str = "",
+    live: bool = false,
+}
+
+priv fn cell_token(raw: str) -> str {
+    if raw.len() < 2 || raw.len() > 20 || !raw.starts_with("s") { return "" }
+    for i in 1..raw.len() {
+        let c = raw.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') { return "" }
+    }
+    raw.clone()
+}
+
+priv fn script_label(raw: str) -> str {
+    for c in raw.chars() {
+        if c == 10 || c == 13 || c == 11 || c == 12 || c == 0x0085 || c == 0x2028 || c == 0x2029 { return "" }
+    }
+    let label = safe_summary(raw)
+    if label.contains("@") || label.ends_with("…") { return "" }
+    let count: u64 = 0
+    for _ in label.chars() { count += 1 }
+    if count > 76 { return "" }
+    label
+}
+
+pub fn script_started(name: str, args: str) -> ScriptRow {
+    if name == "spawn_script" { return ScriptRow { label: script_label(field(args, "label")) } }
+    ScriptRow { cell: cell_token(field(args, "cell_id")) }
+}
+
+priv fn script_elapsed(raw: str) -> str {
+    let ms = std.num.parse_u64(raw) ?? return ""
+    if ms > 9223372036854 { return "" }
+    let sec = (ms + 500) / 1000
+    if sec < 60 { return "${sec}s" }
+    let minutes = sec / 60
+    let seconds = sec % 60
+    if seconds == 0 { "${minutes}m" } else { "${minutes}m${seconds}s" }
+}
+
+pub fn script_observed(name: str, prior: ScriptRow, receipt: str) -> ScriptRow {
+    let cell = cell_token(field(receipt, "cell_id"))
+    let label = script_label(field(receipt, "label"))
+    let out = ScriptRow {
+        cell: if cell.is_empty() { prior.cell.clone() } else { cell.clone() },
+        label: if label.is_empty() { prior.label.clone() } else { label.clone() },
+        spawn_call_id: prior.spawn_call_id.clone(),
+    }
+    let status = field(receipt, "status")
+    if name == "spawn_script" && cell.is_empty() && status == "failed" { return out }
+    let elapsed = script_elapsed(field(receipt, "elapsed_ms"))
+    if status == "running" || status == "yielded" || status == "cancelling" {
+        out.live = true
+        let phase = if status == "yielded" { "running" } else { status.clone() }
+        out.observation = if elapsed.is_empty() { "$phase when checked" } else { "$phase at $elapsed" }
+    } else if status == "completed" || status == "failed" || status == "cancelled" || status == "unknown" {
+        out.observation = if elapsed.is_empty() { status.clone() } else { "$status · $elapsed" }
+    } else {
+        out.observation = "no receipt"
+    }
+    let count = std.num.parse_u64(field(receipt, "in_flight_calls")) ?? 0
+    if count > 0 { out.observation.push(" · $count running") }
+    out
+}
+
+test "script observations show actual status and never output or raw typed fields" {
+    let p = script_started("spawn_script", r#"{"label":"Check transfer progress","code":"private source"}"#)
+    let r = script_observed("spawn_script", p, r#"{"cell_id":"s3k9x","status":"yielded","elapsed_ms":1200,"output":"private result"}"#)
+    assert r.label == "Check transfer progress" && r.cell == "s3k9x" && r.live
+    assert r.observation == "running at 1s"
+    let c = script_observed("cancel_script", r, r#"{"cell_id":"s3k9x","status":"cancelling"}"#)
+    assert c.live && c.observation == "cancelling when checked"
+    let w = script_observed("wait_script", r, r#"{"cell_id":"s3k9x","status":"completed","elapsed_ms":279800}"#)
+    assert !w.live && w.observation == "completed · 4m40s"
+    assert script_started("spawn_script", r#"{"label":"@worker"}"#).label.is_empty()
+    assert script_started("spawn_script", r#"{"label":"a\nb"}"#).label.is_empty()
+    assert script_started("spawn_script", r#"{"label":"password=unsafe"}"#).label.is_empty()
+    assert script_started("wait_script", r#"{"cell_id":"s1\u001b[2J"}"#).cell.is_empty()
+}

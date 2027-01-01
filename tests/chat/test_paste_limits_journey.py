@@ -1,4 +1,4 @@
-"""A37 g05: run the same real chat paste journey against one absolute executable."""
+"""Run the same real chat paste journey against one absolute executable."""
 
 import contextlib
 import errno
@@ -20,7 +20,7 @@ import time
 
 
 OPEN, CLOSE = b"\x1b[200~", b"\x1b[201~"
-REPLIES = ("A37LargePasteReceipt", "A37FragmentedPasteReceipt")
+REPLIES = ("LargePasteReceipt", "FragmentedPasteReceipt")
 TIMEOUT = 8
 # Remove escape controls before looking for painted text, not styling or OSC titles.
 ESCAPE = re.compile(
@@ -199,7 +199,7 @@ class Terminal:
 
 @contextlib.contextmanager
 def chat(executable):
-    with tempfile.TemporaryDirectory(prefix="term-llm-a37-") as name, \
+    with tempfile.TemporaryDirectory(prefix="term-llm-") as name, \
             http.server.HTTPServer(("127.0.0.1", 0), Fixture) as server:
         root = Path(name)
         dirs = {key: root / leaf for key, leaf in {
@@ -267,14 +267,14 @@ def journey(executable):
         tty.quiet(.2, 0, "large-paste draft")
         tty.turn(0, large, end)
 
-        prefix = b"A37DraftPrefix "
-        line1 = b"A37FirstPasteLine\n"
+        prefix = b"DraftPrefix "
+        line1 = b"FirstPasteLine\n"
         scalar = "雪".encode("utf-8")
-        line2 = b" A37SecondPasteLine"
-        suffix = b" A37TypedSuffix"
+        line2 = b" SecondPasteLine"
+        suffix = b" TypedSuffix"
         mark = len(tty.raw)
         tty.send(prefix)
-        tty.paint(mark, "A37DraftPrefix")
+        tty.paint(mark, "DraftPrefix")
         # Give the reader separate opportunities to see each fragment without
         # holding an ordinary ambiguous Escape beyond its keyboard timeout.
         tty.send(OPEN[:3])
@@ -284,7 +284,7 @@ def journey(executable):
         tty.quiet_until(now + .05, 1, "open paste before resize")
         mark = len(tty.raw)
         set_size(tty.fd, 64, 19)
-        tty.paint(mark, "A37DraftPrefix")
+        tty.paint(mark, "DraftPrefix")
         tty.quiet_until(now + 1.25, 1, "1.25-second open paste")
 
         mark = len(tty.raw)
@@ -293,11 +293,11 @@ def journey(executable):
         tty.send(scalar[1:] + line2 + CLOSE[:3])
         tty.quiet(.005, 1, "split paste closer")
         tty.send(CLOSE[3:])
-        tty.paint(mark, "A37SecondPasteLine")
+        tty.paint(mark, "SecondPasteLine")
         tty.paint(mark, "雪")
         mark = len(tty.raw)
         tty.send(suffix)
-        tty.paint(mark, "A37TypedSuffix")
+        tty.paint(mark, "TypedSuffix")
         tty.quiet(.2, 1, "fragmented-paste draft")
         tty.turn(1, prefix + line1 + scalar + line2 + suffix, suffix)
 

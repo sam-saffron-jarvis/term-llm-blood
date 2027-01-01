@@ -11,7 +11,7 @@ from threading import Thread
 import wave
 
 
-MARKER = "a47-private-response-marker"
+MARKER = "private-response-marker"
 
 
 def json_body(text):
@@ -52,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def run_case(binary, name, status, body, *, want=None):
-    with TemporaryDirectory(prefix="term-llm-a47-response-") as temp:
+    with TemporaryDirectory(prefix="term-llm-response-") as temp:
         root = Path(temp)
         env = {"TERM": "dumb", "NO_COLOR": "1", "TERM_LLM_SKIP_UPDATE_CHECK": "1"}
         for key in (

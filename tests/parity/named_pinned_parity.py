@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B8s differential: named_pinned_parity.py ABS_BINARY go|b8r|b8s.
+"""Offline pinned-route differential: named_pinned_parity.py ABS_BINARY go|previous|current.
 
 Each case copies only the CLI and uses fresh private state and numeric loopback
 peers. The same scoped config, prompts, and SSE scripts drive all modes. This
@@ -36,9 +36,9 @@ from test_grok_journey import FixtureHandler, egress_sink
 
 FAMILY = 'opencode-go'
 DISCOVERY = '/_proxy/client/v2/providers'
-TOKEN = 'synthetic-b8s-proxy-caller'
-DIRECT = 'synthetic-b8s-direct-only'
-HEADER = 'synthetic-b8s-local-header'
+TOKEN = 'synthetic-proxy-caller'
+DIRECT = 'synthetic-direct-only'
+HEADER = 'synthetic-local-header'
 NOTE = 'parity-note.txt'
 ARGS = {'path': NOTE, 'start_line': 1, 'end_line': 1}
 SIGNATURE = 'Zml4dHVyZQ=='
@@ -284,7 +284,7 @@ class Journey:
 def drive(binary, mode, case, boundary=''):
     fx = Journey(case, mode, boundary)
     metadata = {}
-    with tempfile.TemporaryDirectory(prefix='b8sp-', dir='/tmp') as directory, \
+    with tempfile.TemporaryDirectory(prefix='tl-') as directory, \
             egress_sink() as (sink, blocked), public_origin(metadata) as (mirror, public), fx.peer() as url:
         cli, env, config, work = clone(Path(directory), binary, sink)
         env['OPENCODE_CATALOG_BASE_URL'] = mirror
@@ -311,7 +311,7 @@ def drive(binary, mode, case, boundary=''):
         assert note.read_text(encoding='utf-8') == original
         discovery = [('GET', DISCOVERY)]
         scoped = discovery + [('GET', fx.mount + '/models')]
-        needs_sdk = boundary in ('structured mapping', 'reserved typo') or (mode == 'b8r' and case.read and not boundary)
+        needs_sdk = boundary in ('structured mapping', 'reserved typo') or (mode == 'previous' and case.read and not boundary)
         if needs_sdk:
             assert result.returncode == 1 and not result.stdout, result
             assert json.loads(result.stderr) == SDK_ERROR, result.stderr
@@ -335,7 +335,7 @@ def drive(binary, mode, case, boundary=''):
             # fetched metadata, the public request still may not carry identity.
             if public:
                 check_public(public, TOKEN)
-            print('OK b8s public-only exact model: not granted by metadata; no inference')
+            print('OK current public-only exact model: not granted by metadata; no inference')
         else:
             assert fx.calls == scoped + [('POST', fx.mount + case.path)] * fx.num_turns, (fx.calls, result)
             final = result.stdout.strip().splitlines() if mode == 'go' and case.read else [result.stdout.strip()]
@@ -351,7 +351,7 @@ def drive(binary, mode, case, boundary=''):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, metavar='ABS_BINARY')
-    parser.add_argument('mode', choices=('go', 'b8r', 'b8s'))
+    parser.add_argument('mode', choices=('go', 'previous', 'current'))
     args = parser.parse_args()
     if not __debug__:
         parser.error('enable Python assertions')
@@ -361,9 +361,9 @@ def main():
         drive(args.binary, args.mode, case)
     # On the older CLI only plain dynamic inference reaches local policy.
     drive(args.binary, args.mode, CASES[-1], 'wrong profile')
-    if args.mode != 'b8r':
+    if args.mode != 'previous':
         drive(args.binary, args.mode, CASES[0], 'wrong profile')
-    if args.mode == 'b8s':
+    if args.mode == 'current':
         drive(args.binary, args.mode, CASES[0], 'public only')
         # Release-specific SDK gaps: durable route/permission tests must not
         # require the implementation to stay incapable in later versions.
