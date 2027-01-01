@@ -1,0 +1,108 @@
+# Contributing
+
+## Build
+
+Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and
+Clang 16 or newer on Linux x86-64. Install the development headers and
+libraries for OpenSSL, libevent 2.1, Jansson 2.14+, libseccomp, libcurl 7.85+,
+libyaml, libpng16, giflib 5, SQLite, and zlib. See [storage requirements](docs/storage.md#supported-inputs-and-intentional-changes)
+for SQLite features. Keep the lockfile intact.
+
+```sh
+export BLOOD=/absolute/path/to/blood
+(cd src && "$BLOOD" pkg fetch && "$BLOOD" pkg fetch --frozen)
+./build.sh
+./term-llm --help
+```
+
+On a fresh machine, the first fetch provisions the locked packages and records
+local provenance; `--frozen` alone needs those receipts already present. With
+the verified packages provisioned, the build runs `check`, runs the native
+Blood tests, and produces an optimized `term-llm` using frozen resolution.
+Use `ASK_BUILD_CACHE` to select a private build cache. The build replaces the
+binary in this checkout, not the CLI installed on your `PATH`.
+
+### Source and artifact provenance
+
+The Linux x86-64 Blood 0.0.28 release archive SHA-256 is
+`6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`.
+The five packages in [the lockfile](src/package.lock) use `anomalyco/blood`
+revision `c3b7430d145ebedb7248e0b92a86780d14c8c211`.
+
+The source baseline is upstream Go term-llm at
+`721c9686607bf9bb97703061be88c7a424c90db4` (v0.9.169). The optional provider SDK
+and the test-only migration oracle build against that revision. With a local
+checkout of it and Go modules already cached:
+
+```sh
+./build-provider-sdk.sh "$GO_CHECKOUT"
+# Optional test oracle; keep it out of the runtime directory.
+python3 compat22/build.py "$GO_CHECKOUT" /absolute/path/to/private-test-bin/term-llm-db-migrate
+```
+
+The SDK is not required to build the CLI. See [Providers and transports](docs/providers.md)
+for the routes that still use it. The Go executable used for behavioral
+comparison is v0.9.170 (`e031c6b7`), **not** the source pin above.
+
+The embedded profiles and browser UI come from the source pin. Normal builds
+use the checked-in assets. To refresh them, run
+`python3 embed-agents.py "$GO_CHECKOUT"` (requires PyYAML) or `python3 embed-web.py "$GO_CHECKOUT"`
+(after building the upstream frontend), then review the output and notices.
+`python3 embed-prelude.py` updates the embedded wrapper from `src/code_prelude.js`.
+
+## Make and verify changes
+
+- Name APIs, files, and tests after the task or behavior they own. Reuse the
+  existing domain path rather than adding a parallel workaround or a special
+  case for a fixture. Keep setup and limits in the relevant task guide. If
+  built-in jobs help points to an older document, use [Web and automation](docs/automation.md).
+- Preserve supported Go YAML keys, value shapes, and selection rules. Keep
+  existing safety checks, restrictions, allowlists, and explicit approval
+  decisions intact. Test a successful path and the relevant denial or failure
+  path; verify that denied actions did not happen. Keep historical regressions.
+- Prefer a focused black-box check with disposable `HOME`, XDG directories,
+  config, and state; use synthetic loopback peers, never live accounts or
+  services. Browser fixtures need a short private temporary path. Each new
+  `tests/test_*.py` takes the absolute CLI path as its first argument, cleans up
+  after itself, and finishes in under 90 seconds.
+
+```sh
+python3 -B tests/test_help.py "$PWD/term-llm"
+python3 -B tests/test_config.py "$PWD/term-llm"
+./verify.sh
+# Add Go comparisons with a separately built reference binary:
+GO_TERM_LLM=/absolute/path/to/go-term-llm ./verify.sh
+```
+
+Use Python 3.11+ for executable tests. The full `verify.sh` run requires the
+provider sibling for SDK regressions and additional local prerequisites such
+as a PTY and browser. Python is not needed for basic inference, but some
+[agent tools](docs/agents.md) require it. `check-baseline.sh` is an optional
+historical comparison requiring a separately retained baseline bundle; it is
+not part of the standalone build.
+
+## Prove a path works without the SDK
+
+Physically copy the CLI into an empty private directory (do not symlink it):
+the optional SDK is an executable sibling of the running binary. Leave out the
+SDK and the migration oracle, and use a clean environment and disposable state
+with no alternative helper on `PATH`. Run the same fixture against separate
+copies of the prior CLI and the pinned Go reference. Record exact invocations,
+exit status, and observed requests, results, and effects; help output, a locally
+configured model list, or a missing-helper error alone is not proof of native
+operation. A synthetic fixture is not evidence of live provider compatibility.
+
+Keep the existing SDK path for supported cases that are not native. Select it
+before native provider I/O; a native discovery, transport, or protocol failure
+must not replay the operation through the SDK, switch accounts, or bypass a
+policy decision. Test the still-supported SDK case separately and assert that
+rejections and failures do not cause a second attempt.
+
+## Recover a local installation
+
+Keep a known-good binary and matching optional helper together, separate from
+the candidate. Before switching, [back up state](docs/storage.md#back-up-before-migrating)
+and test the actual copied executable with `--version`, `--help` and a local
+fixture. To roll back, stop all writers, restore the previous pair and its
+compatible state from backup, and repeat the smoke checks. Do not open an
+upgraded database with the older binary or replay uncertain tool or job effects.

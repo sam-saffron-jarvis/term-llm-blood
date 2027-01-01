@@ -1,0 +1,80 @@
+# Session history, backups, and offline database upgrades
+
+## Save and inspect local history
+
+History is off unless `ask` or `chat` gets `--session-db PATH`. Use an existing directory you own that others cannot write to. `--no-session` and `sessions.enabled: false` disable reading and saving; setting `sessions.path` alone does not opt in. A new ordinary history file is private (`0600`) and uses the port's own format. [Installed profile chats](agents.md#choose-a-profile-and-grant-tools) can create Go-compatible stores instead. To create a Go-format history file explicitly, first run `db init sessions` on a new absolute path, then select it with `--session-db`.
+
+```sh
+term-llm chat --session-db ./history.db
+term-llm sessions --session-db ./history.db list
+term-llm sessions --session-db ./history.db show --json '#1'
+term-llm sessions --session-db ./history.db search example
+term-llm sessions --session-db ./history.db export '#1' ./transcript.md
+term-llm chat --session-db ./history.db --resume='#1'
+```
+
+Use a session number, `#number`, full ID, or unique ID prefix. Bare `--resume` or `-r` picks the most recent session; a failed lookup does not start a new one. In chat, `/save [NAME]` labels the current saved conversation, and `/resume` opens the history browser. `/tree` copies a conversation through a selected completed turn instead of editing the original. These actions don't submit a prompt. Ordinary resume restores dialogue under the current policy, not past tool calls, results, or approvals. See [agents and continuity](agents.md#resume-a-working-conversation-safely) for opt-in recovery and branching beyond ordinary dialogue.
+
+Local history records bounded visible questions and answers, attempted tool names, and session metadata, not hidden reasoning, attachments, raw tool payloads, or approvals. Redaction is not a guarantee: keep secrets out of prompts and session names. Search is literal and folds only ASCII case. The store is capped at 256 MiB and does not automatically expire old sessions. Exports write visible dialogue to new private files without overwriting; `.html` and `.htm` produce inert HTML.
+
+You can also use `sessions list`, `show`, and `export` on an explicitly selected, detached Go v87 snapshot, never the default Go database. Inspection uses the saved display text, not provider-expanded prompts; it omits embedded attachment bodies and internal steering and context. It can show unfinished dialogue and name-only tool summaries without making those conversations resumable. The port can continue compatible completed text conversations, not arbitrary Go tool or multimedia history. Records it cannot project are not deleted by inspection.
+
+## Back up before migrating
+
+1. Stop **every** process using the source and keep it offline. Use the original application or SQLite's backup mechanism on the quiescent store to obtain a consistent snapshot. Never copy just the main file from a running SQLite database. If you find `-wal`, `-shm`, or `-journal` files, don't delete them to bypass the check. Recover with the original application and take a fresh, consistent offline backup.
+2. Keep the original and a known-good backup. Work from a separate private source copy. Use absolute paths, an owned, regular, single-link source file with mode `0600`, and an owned destination directory with mode `0700`. Use a local filesystem with room for another full copy and SQLite's temporary work. Choose a new output path with no file or sidecars at that name. Don't use symlinks or aliases to a live store.
+3. Migrate and check the output before deliberately selecting it in an isolated setup. For example:
+
+   ```sh
+   term-llm db migrate sessions /absolute/private/source.sqlite3 /absolute/private/sessions-v87.sqlite3
+   term-llm db check sessions /absolute/private/sessions-v87.sqlite3
+   ```
+
+   Both commands report `sessions schema v87 OK` on success. The migrator works on a private temporary copy and publishes a separate file only after validation; it cannot overwrite an output or change the source, config, permissions, or approvals. `db check` is read-only and checks the **current** schema, integrity, and foreign keys. `db init` creates an empty current store at a new path. Neither checks whether all legacy payloads will run, and neither repairs or upgrades old files.
+
+A database copy does not include external keys, login state, operator configuration, assets, or separate companion stores. Back up those separately as appropriate and keep all copies private. Use isolated home and XDG data directories and separate proxy state when testing. Do not start a scheduler against a migrated jobs database to inspect it: queued or due jobs can execute. Migration itself never starts a service or runs a job.
+
+## Supported inputs and intentional changes
+
+The offline upgrade targets Go revision `721c9686607bf9bb97703061be88c7a424c90db4` (term-llm v0.9.169). All three kinds run in-process, without the Go CLI, a migration companion, or the provider SDK. This is separate from [provider transport](providers.md) and does not imply full Go runtime parity. The supported Linux x86-64 setup was validated with SQLite 3.55.0. Sessions require FTS5 and window functions, including FTS5 trigger operations with `trusted_schema=OFF`; proxy requires JSON expression indexes usable with that same setting. An unsuitable SQLite build is not a reason to relax schema trust.
+
+| Kind | Supported inputs | Output |
+| --- | --- | --- |
+| `sessions` | Recognized versionless Go baseline and v0–v87; supported older private CLI and Web history use separate conversion paths. | v87 |
+| `proxy` | Go v1–v17. No unversioned or private port-format proxy conversion through `db migrate`. | v17 |
+| `jobs` | Recognized unversioned Go layout and v1–v2; supported private jobs layouts. | v2 |
+
+- **Sessions:** Go input needs the baseline `sessions` and `messages` rowid tables and keys, zero application and user-version pragmas, and either no marker for the recognized baseline or the expected `schema_version` layout. An early single-column marker may be empty or repeat the same integer; from v49 onward the marker must be a single valid row with `id=1`. Invalid, conflicting, negative, or future versions and unexpected schema objects are refused. Historical transitions backfill session numbers, counters, and activity timestamps, and the Go migration checks the external-content FTS index against the transcript before publication. It is not a session merge: table rebuilds may not reserve deleted high-water message IDs, retired side sessions and dependent data are removed, competing steering queues are refused rather than merged, and retired push candidates are not delivered. Migrated attribution is not device ownership.
+- **Proxy:** The v2 transition removes **all v1 origin-only grants**. Caller records survive but their former access cannot be inferred safely. Review the intended scope and explicitly regrant through normal proxy approvals only if warranted. The pinned transitions rewrite stored provider and route data where needed and can mark legacy account slots as needing login; they do not convert proxy YAML, contact upstreams, or infer missing policy. Rewrites preserve untouched JSON numeric values, not whitespace or key order. Ambiguous legacy aliases or case variants, duplicate keys in affected legacy JSON, and unsupported numeric ranges can cause refusal.
+- **Jobs and other stores:** Validated jobs data is not permission to run it. Memory is a separate store, not a `db migrate` kind; back up older memory databases and use the matching Go version's upgrade path on a copy. These commands don't migrate unrelated Go stores or reconstruct private proxy grants from application files.
+
+## Recover from a refusal or roll back
+
+Check the kind, path, ownership and modes, sidecars, destination, SQLite capabilities, and supported schema before retrying with a fresh offline copy. Even a database with the current version marker must validate. For a damaged snapshot or ambiguous legacy data, use a compatible previous application to inspect a separate offline copy or start again from a known-good backup. Don't edit markers, remove sidecars, drop data to pass validation, or broaden permissions. `db check` is not a search-index repair tool or a general integrity audit of stored payloads.
+
+If testing the upgraded copy fails, stop all readers and writers before switching back. Reopen an untouched backup with the application version that last wrote that format, using its matching configuration or external state as needed. Never assume an earlier version can reopen a newer store: starting some services on an older private store can itself upgrade that store. Keep the original backup separate from the test and preserve any newer copy if it contains work you need to recover. No automatic live cutover or rollback is provided.
+
+## Reproduce compatibility checks with synthetic data
+
+Never use operator databases or profiles. From the standalone source directory, use an absolute executable path; for the native-only check, put **only** a physical copy of the candidate in the private executable directory. The [compatibility matrix](../compat22/matrix.py) compares migrated stores with fresh native stores, checking schema, integrity, selected rows, source preservation, and refusal to overwrite. Supply a read-only synthetic corpus:
+
+```sh
+(
+  set -eu
+  umask 077
+  corpus=/absolute/path/to/synthetic-corpus
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  mkdir "$work/bin"
+  cp /absolute/path/to/candidate/term-llm "$work/bin/term-llm"
+  chmod 700 "$work/bin/term-llm"
+  python3 -B compat22/matrix.py "$corpus" "$work/bin/term-llm" "$work/results"
+  cat "$work/results/report.json"
+)
+```
+
+The corpus has 88 session starts (versionless and v1–v87), 17 proxy starts, and three jobs starts. These are synthetic migration chains, not 108 independent user backups. To regenerate them in scratch space, pass the pinned clean Go tree, a new corpus directory, and a test-only migrator to [the corpus builder](../compat22/corpus.py), in that order. [The oracle builder](../compat22/build.py) takes the pinned tree and a scratch output path; it uses overlays and cached modules, without writing to the Go checkout. Never run the oracle on operator data.
+
+- For a logical comparison against independently Go-upgraded copies, pass the absolute native executable, original corpus directory, and Go-upgraded directory to the [cross-kind comparison](../tests/b8b_matrix.py) and [session comparison](../tests/b8a_matrix.py), in that order. The cross-kind comparison also accepts `--proxy-fixture NAME` for a populated pair in separate directories. Compare logical data and schema, not raw SQLite bytes.
+- Pass the candidate and corpus directory to the [populated session cases](../tests/b8a_variants.py) for additional historical backfills. The [session data-journey](../tests/test_b8a_journey.py), [private conversion](../tests/test_b8a_private.py), [proxy policy](../tests/test_b8b_policy.py), [proxy precision](../tests/test_b8b_precision.py), and [copy refusal](../tests/test_a22_copy.py) regressions take the absolute candidate path as their first argument. The precision test optionally takes `--go-helper` followed by the pinned oracle path.
+- The [session](../tests/b8a_parity.py) and [proxy](../tests/b8b_parity.py) differential drivers describe their candidate, pinned oracle, and older negative-control modes in `--help`. The [session](../tests/test_a22_session_exchange.py), [Web](../tests/test_a22_web_exchange.py), and [proxy](../tests/test_a22_exchange.py) exchange tests use `GO_TERM_LLM` to name the pinned second executable and use synthetic loopback peers for bidirectional checks. No oracle is a runtime dependency.
