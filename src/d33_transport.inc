@@ -12,6 +12,7 @@ extern int b8i_copilot_config(json_t *, json_t *, const char *);
 static int b8i_headers(const json_t *);
 static int b8t_openai_launch(const uint8_t *, size_t);
 static uint64_t b8t_openai_submit(const uint8_t *, size_t, const uint8_t *, size_t);
+static uint64_t b8u_zen_submit(const uint8_t *, size_t, const uint8_t *, size_t);
 static int d33_http_request(int phase, const char *url, const char *wire, const json_t *request) {
     if (!b8o_delegated_provider()) return 0;
     const int grok_stream = phase == D33_STREAM && b8o_selected_is("grok");
@@ -90,7 +91,8 @@ uint64_t term_d33_start(const uint8_t *path,size_t n,const uint8_t *name,size_t 
     } else if (!ml || !pv.spec || !pv.sdk) return 3;
     if (!pv.sdk) return 3;
     if (ml && (json_is_true(json_object_get(pv.entry,"use_websocket")) || *field(pv.entry,"service_tier"))) return 3;
-    if (ml && !strcmp(pv.name,"chatgpt")) return 3;
+    // The named Zen wire must be projected and admitted before discovery.
+    if (ml && (!strcmp(pv.name,"chatgpt") || b8o_selected_is("zen"))) return 3;
     const int copilot = ml && b8o_selected_is("copilot");
     const int grok = ml && b8o_selected_is("grok");
     const int openai_alias = ml && b8o_selected_is("openai");
@@ -155,6 +157,13 @@ uint64_t term_d33_submit(const uint8_t *mount,size_t n,const uint8_t *suffix,siz
         if (len) {
             if (tl || sl!=sizeof("/responses")-1 || memcmp(suffix,"/responses",sl)) return 0;
             return b8t_openai_submit(mount,n,body,len);
+        }
+        if (sl!=sizeof("/models")-1 || memcmp(suffix,"/models",sl)) return 0;
+    }
+    if (b8o_selected_is("zen")) {
+        if (len) {
+            if (tl || sl!=sizeof("/chat/completions")-1 || memcmp(suffix,"/chat/completions",sl)) return 0;
+            return b8u_zen_submit(mount,n,body,len);
         }
         if (sl!=sizeof("/models")-1 || memcmp(suffix,"/models",sl)) return 0;
     }

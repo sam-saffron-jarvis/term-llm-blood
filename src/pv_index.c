@@ -154,7 +154,9 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
     if (!entry) return -1;
     if ((named_direct && json_object_set_new(entry, "b8k_direct_family", json_string(named_direct->name))) ||
         (named_scoped && !strcmp(spec->name, "openai") &&
-         json_object_set_new(entry, "b8t_scoped_openai", json_true()))) {
+         json_object_set_new(entry, "b8t_scoped_openai", json_true())) ||
+        (named_scoped && !strcmp(spec->name, "zen") &&
+         json_object_set_new(entry, "b8u_scoped_zen", json_true()))) {
         json_decref(entry);
         return -1;
     }
@@ -189,7 +191,8 @@ json_t *pv_index(json_t *root)
         const PvSpec *spec = index_spec(block, pv_spec(generic_type));
         if (!spec) continue;
         const PvSpec *direct = b8k_named_spec(root, name);
-        bool scoped = b8l_named_spec(root, name) == spec;
+        bool scoped = b8l_named_spec(root, name) == spec ||
+                      (!strcmp(spec->name, "zen") && b8u_zen_scoped(root, name));
         if (!strcmp(spec->name, "openai") && b8o_scoped_kind(root, name) &&
             pv_d33_mode(root, name) == 1 && pv_uses_sdk(root, name) == 1) scoped = true;
         if (index_add(index, name, block, spec, direct, scoped)) goto fail;

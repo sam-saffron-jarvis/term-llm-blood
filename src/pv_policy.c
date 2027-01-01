@@ -684,10 +684,10 @@ const PvSpec *b8k_named_spec(json_t *root, const char *name) {
     return spec && pv_uses_sdk(root, name) == 1 ? spec : NULL;
 }
 
-// Keep OpenAI opt-in narrower than the legacy scoped codecs. In particular,
+// Keep new named opt-ins narrower than the legacy scoped codecs. In particular,
 // a proxy integration ID is not a new inference alias, even where it has no
 // entry in the inference registry (proxyprofile.All and ReservedAlias in Go).
-static int b8t_openai_alias(const char *name) {
+static int scoped_custom_alias(const char *name) {
     static const char *const reserved[] = {
         "chatgpt-backend", "chatgpt-openai", "gemini-live", "openai-compatible",
         "cursor-bin-agent", "cursor-bin-repo", "elevenlabs", "flux", "jina",
@@ -713,10 +713,10 @@ const char *b8o_scoped_kind(json_t *root, const char *name) {
     const PvSpec *spec = entry_spec(entry, name);
     const char *explicit_type = field(entry, "type");
     if (!spec) return NULL;
-    if (!strcmp(spec->name, "openai")) {
-        // Don't change canonical OpenAI startup, catalog or live rebind.
-        return !pv_spec(name) && explicit_type && !strcmp(explicit_type, "openai") &&
-               b8t_openai_alias(name) ? spec->name : NULL;
+    if (!strcmp(spec->name, "openai") || !strcmp(spec->name, "zen")) {
+        // Keep canonical startup, catalog and live rebind unchanged.
+        return !pv_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) &&
+               scoped_custom_alias(name) ? spec->name : NULL;
     }
     if (strcmp(spec->name, "grok") && strcmp(spec->name, "copilot") &&
         strcmp(spec->name, "bedrock")) return NULL;
@@ -754,6 +754,30 @@ int b8t_openai_config(json_t *root, json_t *entry, const char *model) {
         if (!id || scalar_type_ambiguous(id)) return 0;
     }
     return !model || (strcmp(model, "fast") && pv_allowed(entry, model));
+}
+
+// Go replaces the selected block's direct base, credentials and headers.
+// Leave mappings, provider-local proxy settings and credential resolvers to
+// the SDK. Missing a configured model is valid for a live catalog.
+static int b8u_zen_config(json_t *root, json_t *entry) {
+    static const char *const keys[] = {
+        "type", "enabled", "model", "allowed_models", "models", "fast_model",
+        "base_url", "api_key", "credentials", "headers", NULL
+    };
+    if (!keys_are(entry, keys) || header_policy(entry) || !scalar_models(entry) ||
+        ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0) ||
+        !b8n_scoped_proxy_config(root)) return 0;
+    const char *fast = field(entry, "fast_model");
+    const char *model = field(entry, "model");
+    if (!fast || (*fast && !pv_valid_model(fast)) || !model ||
+        (*model && (scalar_type_ambiguous(model) || !pv_valid_model(model)))) return 0;
+    json_t *item;
+    size_t i;
+    json_array_foreach(json_object_get(entry, "allowed_models"), i, item) {
+        const char *id = text(item);
+        if (!id || scalar_type_ambiguous(id)) return 0;
+    }
+    return 1;
 }
 
 /* Classify only the already-validated choose() snapshot. proxy_route() also
@@ -795,6 +819,8 @@ static int scoped_mode(json_t *root, const char *name) {
     // Do not tighten the older canonical catalog behavior.
     if (scoped_kind && !strcmp(scoped_kind, "openai")) {
         if (!img_valid_root(url) || !b8t_openai_config(root, entry, NULL)) return 0;
+    } else if (scoped_kind && !strcmp(scoped_kind, "zen")) {
+        if (!img_valid_root(url) || !b8u_zen_config(root, entry)) return 0;
     } else if (scoped_kind && strcmp(name, scoped_kind) && !b8n_scoped_proxy_config(root)) return 0;
 
     int ref = ref_kind(token, 1);
@@ -827,6 +853,12 @@ static int b8n_scoped_proxy_config(json_t *root) {
 int pv_d33_mode(json_t *root, const char *name) {
     const char *kind = b8o_scoped_kind(root, name);
     return kind && !strcmp(kind, "bedrock") ? 0 : scoped_mode(root, name);
+}
+
+int b8u_zen_scoped(json_t *root, const char *name) {
+    const char *kind = b8o_scoped_kind(root, name);
+    return kind && !strcmp(kind, "zen") && scoped_mode(root, name) == 1 &&
+           pv_uses_sdk(root, name) == 1;
 }
 
 int b8p_scoped_config(json_t *root, const char *name, const char *selector) {

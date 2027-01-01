@@ -113,8 +113,8 @@ uint64_t term_b8i_copilot_submit(const uint8_t *id, size_t n, uint64_t responses
 // 1: no admitted scoped turn to continue. 0: cannot continue safely. A
 // longer result exposes only route metadata, never mount, bearer or session.
 uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap) {
-    const int openai_alias=b8o_selected_is("openai");
-    if (followup>1 || (!b8o_selected_is("copilot") && !b8o_selected_is("bedrock") && !openai_alias) || pv.running || pv.delegated.phase || pv.oc.active || !ms || ms>86400000) return 0;
+    const int launch_deadline=b8o_selected_is("openai") || b8o_selected_is("zen");
+    if (followup>1 || (!b8o_selected_is("copilot") && !b8o_selected_is("bedrock") && !launch_deadline) || pv.running || pv.delegated.phase || pv.oc.active || !ms || ms>86400000) return 0;
     if (!followup) {
         if (pv.copilot.attempted) b8h_drop_items();
         b8i_forget_turn();
@@ -124,7 +124,7 @@ uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap
     if (!pv.copilot.attempted) return 1;
     uint64_t now=oc_ms();
     if (!pv.copilot_replay.phase || !now || reviewing || pv.rebind || !pv.sdk ||
-        (openai_alias && now>=pv.copilot_replay.deadline) ||
+        (launch_deadline && now>=pv.copilot_replay.deadline) ||
         strcmp(pv.name,pv.copilot_replay.provider) || strcmp(pv.copilot.launch,pv.copilot_replay.model) ||
         !pv_allowed(pv.entry,pv.copilot.launch) || !pv_allowed(pv.entry,pv.copilot.id)) return 0;
     json_t *choice=json_pack("{s:s,s:s,s:b,s:s,s:I}","selected",pv.copilot.launch,"id",pv.copilot.id,
@@ -134,7 +134,7 @@ uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap
     if (n<2 || n>cap) return 0;
     pv.delegated=pv.copilot_replay;
     explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
-    if (!openai_alias || now+ms<pv.delegated.deadline) pv.delegated.deadline=now+ms;
+    if (!launch_deadline || now+ms<pv.delegated.deadline) pv.delegated.deadline=now+ms;
     pv.delegated.phase=D33_READY;
     pv.copilot.stage=B8I_READY;
     pv.sdk=0;
@@ -142,3 +142,4 @@ uint64_t term_b8i_round(uint64_t followup, uint64_t ms, uint8_t *out, size_t cap
 }
 
 #include "b8t_openai_transport.inc"
+#include "b8u_zen_transport.inc"
