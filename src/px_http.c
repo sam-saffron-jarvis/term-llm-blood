@@ -1,5 +1,5 @@
-#include "db22.h"
-#include "p29.h"
+#include "db_store.h"
+#include "proxy_shard.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <event2/buffer.h>
@@ -45,11 +45,11 @@ static json_t *read_object(struct evhttp_request *r) {
 }
 static void admin_api(Proxy *p, struct evhttp_request *r, const char *path, int method) {
     if (method == EVHTTP_REQ_GET && !strcmp(path, "state")) {
-        json_t *rows = d22_callers(p->db);
+        json_t *rows = db_callers(p->db);
         return send_object(r, 200,
                            rows ? json_pack("{s:I,s:o,s:b,s:o,s:o}", "revision", (json_int_t)p->rev,
                                             "callers", rows, "bearer", 1, "config",
-                                            p27_state(p->cfg), "totals", p27_aggregate(p->db))
+                                            proxy_state(p->cfg), "totals", proxy_usage_totals(p->db))
                                 : NULL);
     }
     if (method == EVHTTP_REQ_GET) {
@@ -117,7 +117,7 @@ static void handle(struct evhttp_request *r, void *opaque) {
             return px_error(r, 401);
         return admin_api(p, r, path + 12, m);
     }
-    json_t *grants = d22_lookup(p->db, hash);
+    json_t *grants = db_caller_lookup(p->db, hash);
     if (!grants)
         return px_error(r, 401);
     if (m == EVHTTP_REQ_GET && !strcmp(path, "/_proxy/client/v2/providers")) {
@@ -128,10 +128,10 @@ static void handle(struct evhttp_request *r, void *opaque) {
     size_t i;
     json_t *route;
     json_array_foreach(json_object_get(p->cfg, "routes"), i, route) {
-        const char *suffix = px_match(route, p27_verb(m), path);
+        const char *suffix = px_match(route, proxy_relay_verb(m), path);
         if (suffix && px_has(grants, js_text(route, "name"))) {
             json_decref(grants);
-            return px_forward(p, r, route, suffix, p27_verb(m), hash);
+            return px_forward(p, r, route, suffix, proxy_relay_verb(m), hash);
         }
     }
     json_decref(grants);
@@ -151,7 +151,7 @@ uint64_t term_proxy(const uint8_t *wire, size_t n) {
 }
 static int build(Proxy *p, int listener, int index) {
     p->shard = index;
-    p->stopfd = p28_event();
+    p->stopfd = proxy_writer_event();
     if (p->stopfd < 0 || !(p->base = event_base_new()) || !(p->http = evhttp_new(p->base)))
         return 0;
     struct evhttp *server = p->http;
@@ -161,16 +161,16 @@ static int build(Proxy *p, int listener, int index) {
     evhttp_set_allowed_methods(server, EVHTTP_REQ_GET | EVHTTP_REQ_POST | EVHTTP_REQ_DELETE |
                                            EVHTTP_REQ_HEAD | EVHTTP_REQ_PATCH | EVHTTP_REQ_PUT);
     int fd = fcntl(listener, F_DUPFD_CLOEXEC, 3);
-    if (fd < 0 || !(p->listener = evhttp_accept_socket_with_handle(server, fd)) || !p28_box(p) ||
-        !p27_start(p))
+    if (fd < 0 || !(p->listener = evhttp_accept_socket_with_handle(server, fd)) || !proxy_writer_box_init(p) ||
+        !proxy_reactor_start(p))
         return 0;
     evhttp_set_gencb(server, handle, p);
     return 1;
 }
-uint64_t term_p29_prepare(const uint8_t *wire, size_t n) {
+uint64_t term_proxy_shards_init(const uint8_t *wire, size_t n) {
     json_t *opts = json_loadb((const char *)wire, n, JSON_REJECT_DUPLICATES, NULL);
     int port = json_integer_value(json_object_get(opts, "port"));
-    total = p29_count();
+    total = proxy_shard_count();
     if (!total)
         fputs("Invalid TERM_PROXY_SHARDS: expected 1, 2, 4 or 8\n", stderr);
     if (!total || port < 1 || port > 65535 || strcmp(js_text(opts, "host"), "127.0.0.1"))
@@ -186,15 +186,15 @@ uint64_t term_p29_prepare(const uint8_t *wire, size_t n) {
     p->max_body = json_integer_value(json_object_get(opts, "body"));
     if (p->limit < 1 || p->limit > 1024 || p->timeout_ms < 1 || p->max_body < 1 || p->days < 1)
         return 0;
-    int listener = p29_listener(port);
+    int listener = proxy_shard_listener(port);
     if (listener < 0)
         return 0;
-    if (strcmp(js_text(opts, "auth"), "bearer") || !px_init(p, opts) || !p27_wal(p->db) ||
-        !p28_init(p->db,0))
+    if (strcmp(js_text(opts, "auth"), "bearer") || !px_init(p, opts) || !proxy_wal(p->db) ||
+        !proxy_writer_init(p->db,0))
         return 9;
     json_decref(opts);
     for (int i = 0; i < total; i++) {
-        if (i && !p29_clone(parts + i, p))
+        if (i && !proxy_shard_clone(parts + i, p))
             return 0;
         if (!build(parts + i, listener, i))
             return 0;
@@ -203,30 +203,30 @@ uint64_t term_p29_prepare(const uint8_t *wire, size_t n) {
     fprintf(stderr, "Proxy listening on http://127.0.0.1:%d (bearer, static routes)\n", port);
     return total;
 }
-uint64_t term_p29_halt(void) {
+uint64_t term_proxy_shards_halt(void) {
     for (int i = 0; i < total; i++)
-        p28_notify(parts[i].stopfd);
+        proxy_writer_notify(parts[i].stopfd);
     return 0;
 }
-uint64_t term_p29_shard(uint64_t id) {
+uint64_t term_proxy_shard_run(uint64_t id) {
     if (id >= (uint64_t)total)
         return 0;
     Proxy *p = &parts[id];
     event_base_dispatch(p->base);
     if (!p->draining || p->active) {
-        term_p29_halt();
+        term_proxy_shards_halt();
         return 0;
     }
     return 3;
 }
-uint64_t term_p29_close(void) {
-    p29_report(parts, total);
+uint64_t term_proxy_shards_close(void) {
+    proxy_shard_report(parts, total);
     for (int i = 0; i < total; i++) {
         Proxy *p = &parts[i];
         if (p->active)
             continue; // hard drain cutoff; late writer completions still own their boxes
-        p28_free(p);
-        p27_stop(p);
+        proxy_writer_box_free(p);
+        proxy_reactor_stop(p);
         evhttp_free(p->http);
         event_base_free(p->base);
         close(p->stopfd);

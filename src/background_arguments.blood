@@ -1,0 +1,181 @@
+namespace harness
+
+pub struct BackgroundAssignment {
+    pub agent: str,
+    pub prompt: str,
+    pub model: str,
+}
+
+pub struct BackgroundLaunch {
+    pub rows: Vec<BackgroundAssignment>,
+    pub cwd: str,
+    pub wake: bool,
+}
+
+priv const BACKGROUND_LAUNCH_SHAPE: str = "advanced delegation requires background:true, exact ChatGPT model-with-effort pins, and no build or legacy fields"
+
+// Presence, even with invalid values, selects strict validation. Escaped key
+// spellings have the same semantics; prompts mentioning these keys do not.
+priv fn background_requested_fields(raw: str) -> bool fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(raw)
+    if root.kind()? != .Object { return false }
+    while (root.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key == "background" || key == "handle" { return true }
+    }
+    false
+}
+
+pub fn background_requested(raw: str) -> bool {
+    background_requested_fields(raw) catch { _ => false }
+}
+
+priv fn background_assignment(move agent: Option<str>, move prompt: Option<str>, move model: Option<str>) -> Result<BackgroundAssignment,str> {
+    let .Some(name) = agent else { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    let .Some(text) = prompt else { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    let .Some(pin) = model else { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    if !agent_registry_name(name) || name.starts_with("@") || ask_flag_trim_space(name) != name {
+        return .Err("advanced delegation requires an agent name, not a path or selector")
+    }
+    if text.len() > FOREGROUND_ROSTER_PROMPT_LIMIT || text.contains("\0") || ask_flag_trim_space(text).is_empty() {
+        return .Err("advanced delegation prompts must be nonblank, NUL-free, and at most 64 KiB")
+    }
+    if !pin.starts_with("chatgpt:") || pin.len() < 9 || pin.len() > 255 {
+        return .Err("advanced delegation requires an exact chatgpt:model-with-effort pin")
+    }
+    // Transport/model/effort availability is checked by background_route_resolve, not
+    // guessed here from the spelling of a provider's current model catalog.
+    for ch in pin.chars() {
+        if ch <= 0x20 || ch >= 0x7f { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    }
+    .Ok(BackgroundAssignment { agent: move name, prompt: move text, model: move pin })
+}
+
+priv fn background_team_assignment(item: std.json.Cursor) -> Result<BackgroundAssignment,str> fails { std.json.Bad, std.Malformed } {
+    if item.kind()? != .Object { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    let fields = item.clone()
+    let agent: Option<str> = .None
+    let prompt: Option<str> = .None
+    let model: Option<str> = .None
+    while (fields.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "agent" => {
+                if agent.is_some() { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                agent = .Some(field.value.as_str()?)
+            },
+            "prompt" => {
+                if prompt.is_some() { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                prompt = .Some(field.value.as_str()?)
+            },
+            "model" => {
+                if model.is_some() { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                model = .Some(field.value.as_str()?)
+            },
+            _ => return .Err(BACKGROUND_LAUNCH_SHAPE),
+        }
+    }
+    background_assignment(move agent, move prompt, move model)
+}
+
+priv fn background_launch_decode(tool: str, raw: str, cap: u64, workspace: bool) -> Result<BackgroundLaunch,str> fails { std.json.Bad, std.Malformed } {
+    let team = tool == "swarm_run"
+    if (!team && tool != "spawn_agent") || cap < (if team { 2u64 } else { 1u64 }) {
+        return .Err("advanced delegation is unavailable with this tool or profile limit")
+    }
+    let docs = std.json.Cursor.new(raw)
+    let .Some(root) = docs.next_doc()? else { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    let agent: Option<str> = .None
+    let prompt: Option<str> = .None
+    let model: Option<str> = .None
+    let agents: Option<std.json.Cursor> = .None
+    let cwd: Option<str> = .None
+    let wake: Option<bool> = .None
+    let background = false
+    while (root.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "background" => {
+                if background || !field.value.as_bool()? { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                background = true
+            },
+            "wake" => {
+                if wake.is_some() { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                wake = .Some(field.value.as_bool()?)
+            },
+            "cwd" => {
+                if !workspace || cwd.is_some() { return .Err("advanced delegation cwd is unavailable or duplicated") }
+                let path = field.value.as_str()?
+                if !workspace_roster_cwd(path) { return .Err("advanced delegation cwd must be a relative project subdirectory") }
+                cwd = .Some(move path)
+            },
+            "agents" => {
+                if !team || agents.is_some() || field.value.kind()? != .Array { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                agents = .Some(field.value.clone())
+            },
+            "agent_name" => {
+                if team || agent.is_some() { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                agent = .Some(field.value.as_str()?)
+            },
+            "prompt" => {
+                if team || prompt.is_some() { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                prompt = .Some(field.value.as_str()?)
+            },
+            "model" => {
+                if team || model.is_some() { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+                model = .Some(field.value.as_str()?)
+            },
+            _ => return .Err(BACKGROUND_LAUNCH_SHAPE),
+        }
+    }
+    if !background { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+    let rows: Vec<BackgroundAssignment> = []
+    if team {
+        let .Some(items) = agents else { return .Err(BACKGROUND_LAUNCH_SHAPE) }
+        let limit = std.num.min(cap, FOREGROUND_ROSTER_MAX)
+        let count_error = "advanced swarm_run requires between 2 and $limit agents"
+        while (items.next_elem()?) is .Some(item) {
+            if rows.len() >= limit { return .Err(count_error) }
+            let row = (background_team_assignment(item)?)?
+            rows.push(move row)
+        }
+        if rows.len() < 2 { return .Err(count_error) }
+    } else {
+        let row = background_assignment(move agent, move prompt, move model)?
+        rows.push(move row)
+    }
+    .Ok(BackgroundLaunch { rows: move rows, cwd: cwd ?? "", wake: wake ?? false })
+}
+
+pub fn background_launch_parse(tool: str, raw: str, cap: u64, workspace: bool) -> Result<BackgroundLaunch,str> {
+    if raw.len() > HTTP_BODY_LIMIT { return .Err("advanced delegation arguments exceed 1 MiB") }
+    background_launch_decode(tool, raw, cap, workspace) catch { _ => .Err(BACKGROUND_LAUNCH_SHAPE) }
+}
+
+test "B3 selectors are explicit and strict; legacy arguments do not select them" {
+    assert background_requested(r#"{"\u0062ackground":false}"#)
+    assert background_requested(r#"{"handle":null}"#)
+    assert !background_requested(r#"{"prompt":"background","model":"chatgpt:anything"}"#)
+    let prefix = r#"{"agent_name":"developer","prompt":" a  b ","model":"chatgpt:gpt-6.2-sol-medium""#
+    let request = background_launch_parse("spawn_agent", "$prefix,\"background\":true}", 1, false).value()?
+    assert request.rows.len() == 1 && request.rows[0].prompt == " a  b " && !request.wake && request.cwd.is_empty()
+    for suffix in ["", r#", "background":false"#, r#", "background":true,"\u0062ackground":true"#,
+                   r#", "background":true,"wake":null"#, r#", "background":true,"wake":false,"wake":true"#,
+                   r#", "background":true,"build":true"#, r#", "background":true,"test_command":"python3 x.py"#,
+                   r#", "background":true,"wait":0"#, r#", "background":true,"cwd":"repo"#] {
+        assert background_launch_parse("spawn_agent", "$prefix$suffix}", 1, false).is_err()
+    }
+}
+
+test "B3 team validation covers every assignment before returning a roster" {
+    let row = r#"{"agent":"developer","prompt":"task","model":"chatgpt:gpt-6.2-sol-medium"}"#
+    let args = "{\"background\":true,\"agents\":[$row,$row],\"cwd\":\"repo/sub\",\"wake\":true}"
+    assert background_launch_parse("swarm_run", args, 2, true).value()?.wake
+    assert background_launch_parse("swarm_run", args, 2, false).is_err()
+    assert background_launch_parse("swarm_run", args, 1, true).is_err()
+    assert background_launch_parse("swarm_run", "$args {}", 2, true).is_err()
+    for invalid in [r#"{"agent":"developer","prompt":"task"}"#,
+                    r#"{"agent":"developer","prompt":"task","model":"other:model"}"#,
+                    r#"{"agent":"developer","prompt":"task","model":"chatgpt:t","cwd":"repo"}"#] {
+        assert background_launch_parse("swarm_run", "{\"background\":true,\"agents\":[$row,$invalid]}", 2, true).is_err()
+    }
+}

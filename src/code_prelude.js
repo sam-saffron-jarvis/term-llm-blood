@@ -4,7 +4,7 @@
   // Keep these in sync with code.h. QuickJS has no TextEncoder or OS modules.
   const MAX_CODE = 65536, MAX_STATE = 65536, MAX_OUT = 32768, MAX_PACKET = 131072;
   const MAX_REQUEST = 8192, MAX_REQUEST_DEPTH = 32;
-  // Keep this internal name and roster limit in sync with b4b_rpc.h.
+  // Keep this internal name and roster limit in sync with code_bridge_rpc.h.
   const SWARM_CALL = "swarm.run", MAX_ROSTER = 64;
   const AsyncFunction = (async function () {}).constructor;
   const { create, freeze, getPrototypeOf, setPrototypeOf, getOwnPropertyDescriptor, defineProperty } = Object;

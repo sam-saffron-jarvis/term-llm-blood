@@ -1,0 +1,55 @@
+namespace harness
+
+// Reuse the exact pinned selector grammar, including the older DeepSeek
+// spellings. Extract only its identity: a pin is not availability and must
+// not choose the named binding's protocol, effort metadata or limits.
+priv fn oc_named_preset_base(selected: str, named: bool) -> str {
+    if !named { return "" }
+    if oc_match(selected) is .Some(pin) { return pin.model.clone() }
+    for protocol in ["responses", "messages", "gemini"] {
+        if oc_resolve(selected,protocol) is .Some(pin) { return pin.model.clone() }
+    }
+    ""
+}
+
+priv fn oc_named_candidate(selected: str, named: bool) -> bool {
+    oc_scoped_candidate(selected) || !oc_named_preset_base(selected,named).is_empty()
+}
+
+test "B8s named admission recognizes exact existing pinned selectors without relaxing the reservation" {
+    let cases: Vec<(str,str)> = [
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+        ("deepseek-v4-pro-fast-medium", "deepseek-v4-pro-fast"),
+        ("gpt-6-luna-high", "gpt-6-luna"),
+        ("gemini-4-argon", "gemini-4-argon"),
+        ("claude-haiku-5-5", "claude-haiku-5-5"),
+    ]
+    for (selected, base) in cases {
+        assert oc_named_candidate(selected,true) && !oc_named_candidate(selected,false)
+        assert oc_named_preset_base(selected,true) == base
+    }
+    for near in ["gpt-6-lunna", "GLM-5.3-fast", "gemini-4-argon-HIGH", "claude-haiku-5-5-high-max", "gpt-6-luna ", "fast"] {
+        assert !oc_named_candidate(near,true)
+    }
+    assert oc_named_candidate("orbit-77",true) && oc_named_candidate("orbit-77",false)
+}
+
+test "B8s scoped literals precede their supported preset base; public metadata cannot shorten a pin" {
+    let doc = r#"{"opencode-go":{"models":{"deepseek-v4-pro":{"reasoning_options":[{"type":"effort","values":["fast","fast-medium"]}]},"deepseek-v4-pro-fast":{"reasoning_options":[{"type":"effort","values":["medium"]}],"limit":{"output":12000}},"deepseek-v4-pro-fast-medium":{"provider":{"endpoint":"https://ignored.invalid/responses"},"limit":{"output":2000}}}}}"#
+    let short = r#"{"data":[{"id":"deepseek-v4-pro"}]}"#
+    assert oc_scoped_available("deepseek-v4-pro-fast",short,true).is_err()
+    assert oc_scoped_available("deepseek-v4-pro-fast-medium",short,true).is_err()
+    assert oc_scoped_resolve("deepseek-v4-pro-fast",["deepseek-v4-pro"],doc,true).is_err()
+    let selected = "deepseek-v4-pro-fast-medium"
+    let scoped = r#"{"data":[{"id":"deepseek-v4-pro"},{"id":"deepseek-v4-pro-fast"}]}"#
+    assert oc_scoped_available(selected,scoped).is_err()
+    let ids = oc_scoped_available(selected,scoped,true).value()?
+    assert ids == ["deepseek-v4-pro-fast"]
+    assert oc_scoped_resolve(selected,ids.view_of(),"{}",true).is_err()
+    let (alias, protocol) = oc_scoped_resolve(selected,ids.view_of(),doc,true).value()?
+    assert alias.model == "deepseek-v4-pro-fast" && alias.effort == "medium" && alias.limit == 12000 && protocol == 0
+    let scoped = r#"{"data":[{"id":"deepseek-v4-pro-fast"},{"id":"deepseek-v4-pro-fast-medium"}]}"#
+    let ids = oc_scoped_available(selected,scoped,true).value()?
+    let (literal, protocol) = oc_scoped_resolve(selected,ids.view_of(),doc,true).value()?
+    assert literal.model == selected && literal.effort == "" && literal.limit == 2000 && protocol == 1
+}

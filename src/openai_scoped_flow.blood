@@ -1,0 +1,59 @@
+namespace harness
+
+// Native Responses owns the encoding rule. Return only the final wire ID,
+// without exposing config, bearer, mount or provider-private output items.
+priv fn openai_scoped_wire_id(model: str) -> Result<Option<str>,str> needs { ImageNative } {
+    let out = std.bytes.Bytes.zeroed(257)
+    let n = ImageNative.openai_scoped_model(std.bytes.of_str(model),mut out.slice_mut(0,out.len()))
+    if n == 1 { return .Ok(.None) }
+    if n < 2 || n > out.len() || out.view_of()[0] != '+' {
+        return .Err("OpenAI wire model is invalid or not permitted by allowed_models")
+    }
+    let id = out.to_str_range(1,n) catch { std.Malformed { .. } => return .Err("invalid OpenAI wire model") }
+    .Ok(.Some(id))
+}
+
+priv fn openai_scoped_post(mount: str, body: str) -> Result<bool,str> needs { ImageNative } {
+    if ImageNative.delegated_submit(std.bytes.of_str(mount),std.bytes.of_str("/responses"),std.bytes.of_str(body),std.bytes.of_str("")) != 1 {
+        return .Err("cannot submit named OpenAI Responses request; not retried")
+    }
+    .Ok(true)
+}
+
+priv fn openai_scoped_round(mut stream: AskStream, body: str, ms: u64, followup: bool) -> Result<bool,str> needs { ImageNative } {
+    let out = std.bytes.Bytes.zeroed(1024)
+    let n = ImageNative.scoped_http_round(if followup { 1 } else { 0 },ms,mut out.slice_mut(0,out.len()))
+    let invalid = "invalid named OpenAI continuation"
+    if n != 1 {
+        if !followup || n == 0 || n > out.len() { return .Err(invalid) }
+        let doc = out.to_str_range(0,n) catch { std.Malformed { .. } => return .Err(invalid) }
+        let selected = delegated_request_model(body)?
+        let replay = copilot_replay_target(doc,selected) catch { _ => return .Err(invalid) }
+        let target = replay?
+        if !target.responses { return .Err(invalid) }
+        let provider = delegated_provider_name()?
+        let _ = bedrock_responses_role(stream,provider,selected)?
+        let _ = bedrock_responses_role(stream,provider,target.id)?
+        stream.delegated_profile = "openai"
+        return openai_scoped_post("",body)
+    }
+    // A first round that used the SDK stays there for its entire tool loop.
+    if followup { return .Ok(false) }
+    let selected = delegated_request_model(body)?
+    if openai_scoped_wire_id(selected)?.is_none() { return .Ok(false) }
+    if !delegated_begin(mut stream,body,ms)? { return .Err("cannot open named OpenAI route; not retried") }
+    .Ok(true)
+}
+
+priv fn openai_scoped_poll(mut stream: AskStream, doc: str, mount: str, selected: str) -> Result<bool,str> needs { ImageNative } {
+    let .Some(id) = openai_scoped_wire_id(selected)? else { return .Err("missing named OpenAI wire model") }
+    let rules = delegated_model_policy(doc,stream.delegated_name)?
+    if !delegated_model_admitted(rules.view_of(),id) {
+        return .Err("OpenAI wire model is not allowed by proxy discovery allowed_models")
+    }
+    let _ = bedrock_responses_role(stream,stream.delegated_name,selected)?
+    let _ = bedrock_responses_role(stream,stream.delegated_name,id)?
+    let _ = openai_scoped_post(mount,stream.delegated_pending)?
+    stream.delegated_pending = ""
+    .Ok(false)
+}

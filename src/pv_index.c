@@ -10,7 +10,7 @@ enum {
 };
 
 static const char generic_type[] = "openai_compatible";
-extern int pv_d33_mode(json_t *, const char *);
+extern int pv_delegated_mode(json_t *, const char *);
 
 static const char *index_string(json_t *value, size_t max)
 {
@@ -130,7 +130,7 @@ static int index_add(json_t *index, const char *name, json_t *block, const PvSpe
     json_t *raw_model = json_object_get(block, "model");
     const char *model = index_model(raw_model);
     if (!model && !strcmp(spec->name, "zen") && (!strcmp(name, "zen") || named_direct)) {
-        model = b8c_zen_config_model(index_string(raw_model, INDEX_MODEL_MAX));
+        model = zen_direct_config_model(index_string(raw_model, INDEX_MODEL_MAX));
         // A non-ID spelling cannot match a restricted named profile's exact list.
         if (model && named_direct && json_array_size(json_object_get(block, "allowed_models")))
             model = "";
@@ -190,11 +190,11 @@ json_t *pv_index(json_t *root)
         if (!json_is_object(block)) continue;
         const PvSpec *spec = index_spec(block, pv_spec(generic_type));
         if (!spec) continue;
-        const PvSpec *direct = b8k_named_spec(root, name);
-        bool scoped = b8l_named_spec(root, name) == spec ||
-                      (!strcmp(spec->name, "zen") && b8u_zen_scoped(root, name));
-        if (!strcmp(spec->name, "openai") && b8o_scoped_kind(root, name) &&
-            pv_d33_mode(root, name) == 1 && pv_uses_sdk(root, name) == 1) scoped = true;
+        const PvSpec *direct = named_direct_spec(root, name);
+        bool scoped = oc_named_scoped_spec(root, name) == spec ||
+                      (!strcmp(spec->name, "zen") && zen_named_scoped(root, name));
+        if (!strcmp(spec->name, "openai") && delegated_scoped_kind(root, name) &&
+            pv_delegated_mode(root, name) == 1 && pv_uses_sdk(root, name) == 1) scoped = true;
         if (index_add(index, name, block, spec, direct, scoped)) goto fail;
         ++custom;
     }

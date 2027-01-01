@@ -90,38 +90,38 @@ needs { SessionNative, std.sys.Env } {
     .Ok(true)
 }
 
-// Failed replies stay visible but never enter the next request. Completed B3
+// Failed replies stay visible but never enter the next request. Completed worker
 // tool pairs can still be replayed as evidence, never executed again locally.
 priv fn chat_submit(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, line: str,
                     activation: str = "", initial_turn: bool = false,
-                    event: Option<B3Event> = .None) -> Result<bool,str>
+                    event: Option<BackgroundEvent> = .None) -> Result<bool,str>
 needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals } {
     // A failed revocation must not turn into an unfenced transcript append
     // that strands the current owner's companion.
-    if !s.b5a.enabled && !s.b5a.nonce.is_empty() {
+    if !s.continuity_state.enabled && !s.continuity_state.nonce.is_empty() {
         s.notice = "warning: Continuity removal unconfirmed; request not sent. Retry /continuity off or /new."
         return .Ok(true)
     }
     // Sending after an undo forks before inference, without inheriting a
     // capability grant or modifying the cursor of the saved original.
-    if s.b5a.cursor >= 0 {
-        if b5b_branch_diverge(mut s) is .Err(message) {
+    if s.continuity_state.cursor >= 0 {
+        if continuity_branch_diverge(mut s) is .Err(message) {
             s.notice = message.clone()
             return .Ok(true)
         }
     }
-    if s.b5a.enabled && b5b_prepare_turn(mut s).is_err() {
+    if s.continuity_state.enabled && journal_prepare_turn(mut s).is_err() {
         s.notice = "warning: Continuity stale or unavailable; request not sent. Restart or /continuity off."
         return .Ok(true)
     }
     let exclude = !s.attached.is_empty() || !activation.is_empty()
     s.session_tools.clear()
-    s.b3_replay = ""
+    s.background_replay = ""
     let waking = event.is_some()
     let prompt = if waking { "" } else { "${s.attached}$line" }
     let request = chat_request(s, prompt, event)
     // Keep the terminal record even if a too-large receipt prevents a wake.
-    if event is .Some(completion) { b3_idle_record(mut s, completion) }
+    if event is .Some(completion) { background_idle_record(mut s, completion) }
     let body = match request {
         .Ok(v) => v,
         .Err(msg) => { s.notice = msg.clone(); return .Ok(true) },
@@ -142,13 +142,13 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.skipped_tools = 0
     let _ = chat_draw(mut s)?
     let base = s.base.clone()
-    let previous_events = s.b5a.events.clone()
+    let previous_events = s.continuity_state.events.clone()
     let result = code_turn(watcher, mut s, cfg, base, body, activation)
     s.busy = false
     let elapsed = std.sys.Clock.now() - s.start
-    let answer = ChatMsg { role: "assistant", trace: s.code_trace.clone(), source: s.b3_replay.clone(),
+    let answer = ChatMsg { role: "assistant", trace: s.code_trace.clone(), source: s.background_replay.clone(),
         text: "", model: s.model.clone(), elapsed }
-    s.b3_replay = ""
+    s.background_replay = ""
     match result {
         .Ok(stream) => {
             answer.text = if !stream.turn.content.is_empty() { stream.turn.content.clone() } else { stream.turn.refusal.clone() }
@@ -186,7 +186,7 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
         let last = s.history.len()-1
         s.history[last].failed = true
     }
-    let save = !waking && !answer.failed && !s.session_db.is_empty() && !v12_is_blank(ask_clean(answer.text))
+    let save = !waking && !answer.failed && !s.session_db.is_empty() && !ask_input_is_blank(ask_clean(answer.text))
     // Transfer the display ledger once. A later provider error never changes
     // the outcome of a tool that has already finished.
     answer.tool_rows = s.tool_rows.clone()
@@ -194,26 +194,26 @@ needs { ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative
     s.tool_rows.clear()
     s.skipped_tools = 0
     s.history.push(move answer)
-    if save && s.b5a.enabled {
-        if b5a_save_exchange(mut s,line,exclude,previous_events).is_err() {
-            s.b5a.fault = true
-            s.notice = B5A_DISK_WARNING
+    if save && s.continuity_state.enabled {
+        if continuity_save_exchange(mut s,line,exclude,previous_events).is_err() {
+            s.continuity_state.fault = true
+            s.notice = CONTINUITY_DISK_WARNING
         }
     } else if save {
         // Keep storage errors separate from inference and the in-memory history.
         if chat_save_exchange(mut s, line).is_err() { s.notice = "warning: session save failed" }
     }
-    s.b5a.pending.clear()
-    s.b5a.paired_actions.clear()
+    s.continuity_state.pending.clear()
+    s.continuity_state.paired_actions.clear()
     .Ok(true)
 }
 
 priv fn chat_loop(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, path: str, initial: str) -> Result<bool,str>
 needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative, SwarmNative, ProfileNative,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Net,std.sys.Tty,std.sys.Signals } {
     defer {
-        b4a_off(mut s)
+        installed_profile_off(mut s)
         // No editor ticks remain to reap cancelled bridged teams on exit.
-        if s.b4b_serial != 0 { let _ = swarm_native("b3_team_drain") }
+        if s.code_bridge_serial != 0 { let _ = swarm_native("b3_team_drain") }
     }
     let fresh = initial.trim().is_empty()
     if !fresh && !chat_submit(watcher, mut s, cfg, initial, "", true)? { return .Ok(true) }
@@ -240,27 +240,27 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         // split bracketed pastes, over starting a new provider transfer.
         // Cancellation suppresses notices immediately; keep reaping the team
         // even after a saved session switch has dropped its launch grant.
-        b4b_expire_job(mut s)
-        let retiring = (s.swarm_cap > 0 || s.b4b_serial != 0) && b3_team_busy()
-        let pending = s.b3_enabled && b3_event_pending()
+        code_bridge_expire_job(mut s)
+        let retiring = (s.swarm_cap > 0 || s.code_bridge_serial != 0) && background_team_busy()
+        let pending = s.background_enabled && background_event_pending()
         let ready = ui_await_input(watcher, painted, notice_at != 0 || pending || retiring) catch { std.sys.IoError { .. } => return .Err("chat input failed") }
         if ready.is_none() { return .Ok(true) }
         if ready is .Some(false) {
-            if pending || retiring { b3_tick() }
+            if pending || retiring { background_tick() }
             if pending {
-                if b3_idle_safe(s) {
-                    match b3_event_next() {
+                if background_idle_safe(s) {
+                    match background_event_next() {
                         .Ok(.Some(event)) => {
                             notice_at = 0
-                            b5b_worker_completion(mut s, event)
-                            if s.b5a.enabled && s.b5a.fault {
-                                b3_idle_record(mut s, event)
-                                s.notice = B5A_DISK_WARNING
+                            continuity_worker_completion(mut s, event)
+                            if s.continuity_state.enabled && s.continuity_state.fault {
+                                background_idle_record(mut s, event)
+                                s.notice = CONTINUITY_DISK_WARNING
                                 continue
                             }
                             if event.mode == "continue" {
                                 if !chat_submit(watcher, mut s, cfg, "", "", false, .Some(move event))? { return .Ok(true) }
-                            } else { b3_idle_record(mut s, event) }
+                            } else { background_idle_record(mut s, event) }
                         },
                         .Ok(.None) => {},
                         .Err(_) => { s.notice = "warning: background completion could not be read" },
@@ -285,20 +285,20 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         }
         notice_at = 0
         if chat_in_saved_panel(s) {
-            let was_advanced = s.b3_enabled
+            let was_advanced = s.background_enabled
             let prior_id = s.session_id.clone()
             chat_saved_key(mut s, key)
-            if was_advanced && !s.b3_enabled { b3_reset() }
-            b4a_consent_saved_switch(mut s, prior_id)
+            if was_advanced && !s.background_enabled { background_reset() }
+            profile_saved_consent_switch(mut s, prior_id)
             continue
         }
         if !s.panel.is_empty() { chat_panel_key(mut s,key); continue }
         if key == "<shift-tab>" {
             if !s.guard.base.is_empty() {
-                s.guard = G26Guard {}
+                s.guard = GuardianState {}
                 s.notice = ""
-            } else if g26_eligible(s.local_names) {
-                match g26_prepare("chat","auto",s.local_names,false,s.guard_path,watcher) {
+            } else if guardian_eligible(s.local_names) {
+                match guardian_prepare("chat","auto",s.local_names,false,s.guard_path,watcher) {
                     .Ok(next) => { s.guard=move next; s.notice=if s.guard.warning { "Guardian unavailable; using prompt mode" } else { "" } },
                     .Err(_) => s.notice="Guardian unavailable; using prompt mode",
                 }
@@ -312,7 +312,7 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-e>" { s.details = !s.details; s.notice = if s.details { "Details on" } else { "Details off" }; continue }
         if key == "<ctrl-l>" { s.previous = ""; continue }
         if key == "<tab>" {
-            let commands = palette_commands("", s.b4a_profile.is_some(), b5a_ui_shown(s))
+            let commands = palette_commands("", s.installed_agent_profile.is_some(), continuity_ui_shown(s))
             if chat_complete(mut s.edit,commands.view_of()) {
                 s.notice = ""
             } else {
@@ -342,10 +342,10 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key == "<ctrl-d>" && s.edit.text.is_empty() { return .Ok(true) }
         if key == "<ctrl-y>" { chat_copy(mut s); continue }
         if key == "<ctrl-k>" || key == "<ctrl-n>" {
-            b4a_off(mut s)
+            installed_profile_off(mut s)
             fresh = true
             draft_pasted = false
-            b3_idle_clear(mut s)
+            background_idle_clear(mut s)
             code_reset(); let _ = local_native("clear","{}")
             let _ = chat_command(mut s, if key == "<ctrl-n>" { "/new" } else { "/clear" })
             s.attached = ""
@@ -356,19 +356,19 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
         if key != "<enter>" { let _ = chat_main_edit(mut s.edit,key,s.cols,s.rows); continue }
         if s.edit.text.trim().is_empty() { continue }
         let line = s.edit.text.clone()
-        let text = b33_trim_space(line)
+        let text = ask_flag_trim_space(line)
         let at = chat_command_word(text)
         let command = std.text.lower(text[..at])
         let pasted = draft_pasted
         draft_pasted = false
-        if b5b_ui_command(mut s, command, text[at..].trim())? { continue }
+        if continuity_branch_command(mut s, command, text[at..].trim())? { continue }
         if command == "/continuity" || command == "/compact" {
             // Consent and compaction guidance are local controls, not prompts or recall entries.
             chat_edit_discard(mut s.edit)
-            if !b5a_ui_command(watcher, mut s, command, text[at..].trim(), pasted, fresh)? { return .Ok(true) }
+            if !continuity_ui_command(watcher, mut s, command, text[at..].trim(), pasted, fresh)? { return .Ok(true) }
             continue
         }
-        if s.b5a.enabled && (command == "/model" || command == "/system") && !text[at..].trim().is_empty() {
+        if s.continuity_state.enabled && (command == "/model" || command == "/system") && !text[at..].trim().is_empty() {
             chat_edit_discard(mut s.edit)
             s.notice = "Use /continuity off before changing the model or system prompt."
             continue
@@ -378,8 +378,8 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             chat_edit_discard(mut s.edit)
             let args = text[at..].trim()
             if std.text.lower(args) == "code" {
-                if !b4b_profile_command(watcher, mut s, cfg, path, pasted, fresh)? { return .Ok(true) }
-            } else if !b4a_profile_command(watcher, mut s, cfg, path, args, pasted, fresh)? { return .Ok(true) }
+                if !code_bridge_profile_command(watcher, mut s, cfg, path, pasted, fresh)? { return .Ok(true) }
+            } else if !installed_profile_command(watcher, mut s, cfg, path, args, pasted, fresh)? { return .Ok(true) }
             continue
         }
         if command == "/save" {
@@ -389,11 +389,11 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             continue
         }
         chat_remember(mut s.edit)
-        let was_advanced = s.b3_enabled
+        let was_advanced = s.background_enabled
         let prior_id = s.session_id.clone()
         if chat_saved_command(mut s, line) {
-            if was_advanced && !s.b3_enabled { b3_reset() }
-            b4a_consent_saved_switch(mut s, prior_id)
+            if was_advanced && !s.background_enabled { background_reset() }
+            profile_saved_consent_switch(mut s, prior_id)
             continue
         }
         s.scroll = 0
@@ -409,9 +409,9 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
             continue
         }
         if command == "/clear" || command == "/new" {
-            b4a_off(mut s)
+            installed_profile_off(mut s)
             fresh = true
-            b3_idle_clear(mut s)
+            background_idle_clear(mut s)
             code_reset(); let _ = local_native("clear","{}")
         }
         if chat_panel_command(mut s,line) { continue }
@@ -429,9 +429,9 @@ needs { ConfigYaml, ImageNative, McpNative, CodeNative, MdParser, SessionNative,
                 .Err(message) => message.clone(),
             }
             if s.provider != prior_provider || s.model != prior_model {
-                b4a_off(mut s)
-                s.b4a_profile = .None
-                s.b5a.blocked = true
+                installed_profile_off(mut s)
+                s.installed_agent_profile = .None
+                s.continuity_state.blocked = true
             }
             notice_at = 0
             continue

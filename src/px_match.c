@@ -1,4 +1,4 @@
-#include "p27.h"
+#include "proxy_relay.h"
 
 const char *px_match(json_t *route, const char *method, const char *uri) {
     if (!json_is_true(json_object_get(route, "enabled")) || !method || !uri)
@@ -17,7 +17,7 @@ const char *px_match(json_t *route, const char *method, const char *uri) {
     json_t *entry;
     json_array_foreach(allow, index, entry) {
         const char *rule = json_string_value(entry);
-        if (p27_rule(rule, method, suffix))
+        if (proxy_rule_matches(rule, method, suffix))
             return suffix;
     }
     return NULL;

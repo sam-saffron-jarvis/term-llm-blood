@@ -1,4 +1,4 @@
-#include "p27.h"
+#include "proxy_relay.h"
 
 static const char *route_text(json_t *route, const char *key) {
     json_t *value = json_object_get(route, key);
@@ -25,7 +25,7 @@ int px_route(json_t *r, json_t *cfg) {
     const char *family =
         js_text(json_object_get(json_object_get(cfg, "providers"), provider), "family");
     int classified = !strcmp(profile, "typesafe") || !strcmp(profile, "openai-decisions");
-    if (classified != (!strcmp(family, "classification")) || p27_usage_mode(r) < 0)
+    if (classified != (!strcmp(family, "classification")) || proxy_usage_mode(r) < 0)
         return 0;
     if (json_object_get(r, "model")) {
         const char *m = route_text(r, "model");
@@ -37,7 +37,7 @@ int px_route(json_t *r, json_t *cfg) {
     }
     if (!px_name(route_text(r, "name")) || !px_name(provider) ||
         !json_object_get(json_object_get(cfg, "providers"), provider) ||
-        (!classified && !p27_profile(profile)) || !px_prefix(route_text(r, "local_prefix")) ||
+        (!classified && !proxy_bearer_profile(profile)) || !px_prefix(route_text(r, "local_prefix")) ||
         !px_url(route_text(r, "upstream"), json_is_true(insecure)))
         return 0;
 

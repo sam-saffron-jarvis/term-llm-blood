@@ -1,0 +1,151 @@
+namespace harness
+
+priv fn chatgpt_catalog_first(row: std.json.Cursor, keys: [str]) -> str fails { std.json.Bad } {
+    for key in keys {
+        let .Some(field) = row.opt_field(key)? else { continue }
+        if field.kind()? == .Null { continue }
+        let value = field.as_str()?
+        if !value.is_empty() { return value }
+    }
+    ""
+}
+
+priv fn chatgpt_catalog_id(row: std.json.Cursor) -> str fails { std.json.Bad } {
+    if row.kind()? == .Null { return "" }
+    delegated_clean_id(chatgpt_catalog_first(row, ["slug", "id"])?, false)
+}
+
+priv fn chatgpt_catalog_speeds(row: std.json.Cursor) -> (bool,bool) fails { std.json.Bad } {
+    let fast = false
+    let ultrafast = false
+    for key in ["service_tiers", "additional_speed_tiers"] {
+        let .Some(tiers) = row.opt_field(key)? else { continue }
+        if tiers.kind()? == .Null { continue }
+        while (tiers.next_elem()?) is .Some(item) {
+            if item.kind()? == .Null { continue }
+            let tier = if key == "service_tiers" { chatgpt_catalog_first(item, ["id"])? } else { item.as_str()? }
+            match std.text.ascii_lower_str(tier.trim()) {
+                "priority" | "fast" => { fast = true },
+                "ultrafast" => { ultrafast = true },
+                _ => {},
+            }
+        }
+    }
+    (fast, ultrafast)
+}
+
+priv fn chatgpt_catalog_candidates(row: std.json.Cursor, id: str, literal: Map<str,bool>) -> Vec<str> fails { std.json.Bad } {
+    let candidates: Vec<str> = [id.clone()]
+    let (fast, ultrafast) = chatgpt_catalog_speeds(row)?
+    if !fast && !ultrafast { return candidates }
+    let bases: Vec<str> = [id.clone()]
+    let considered: Set<str> = Set.new()
+    if (row.opt_field("supported_reasoning_levels")?) is .Some(source) {
+        let levels = source.clone()
+        if levels.kind()? != .Null {
+            while (levels.next_elem()?) is .Some(item) {
+                let effort = match item.kind()? {
+                    .Str => item.as_str()?,
+                    .Object => chatgpt_catalog_first(item, ["effort", "level", "value", "id", "name"])?,
+                    _ => continue,
+                }
+                let level = std.text.ascii_lower_str(effort.trim())
+                // Codex's ultra maps to max; disabled and persistent are not wire efforts.
+                let wire = if level == "ultra" { "max" } else { level }
+                let known = match wire {
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
+                    _ => false,
+                }
+                if !known || !considered.insert(wire.clone()) { continue }
+                let base = "${id}-${wire}"
+                // A literal effort-suffixed model owns its own speed metadata.
+                if !literal.contains_str(base) { bases.push(base) }
+            }
+        }
+    }
+    for base in bases {
+        for suffix in ["fast", "ultrafast"] {
+            if (suffix == "fast" && !fast) || (suffix == "ultrafast" && !ultrafast) { continue }
+            let alias = delegated_clean_id("${base}-${suffix}", false)
+            if !alias.is_empty() && !literal.contains_str(alias) { candidates.push(alias) }
+        }
+    }
+    candidates
+}
+
+priv fn chatgpt_catalog_decode(catalog: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(catalog)
+    let .Some(root) = docs.next_doc()? else { return .Err(DELEGATED_BAD_CATALOG) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(DELEGATED_BAD_CATALOG)
+    }
+    let rows = root.field("models")?
+    if rows.kind()? != .Array { return .Err(DELEGATED_BAD_CATALOG) }
+
+    // Inventory literal IDs before emitting aliases, so a later exact match
+    // remains in its upstream position. Hidden models remain selectable in Go.
+    let scan = rows.clone()
+    let literal: Map<str,bool> = Map.new()
+    while (scan.next_elem()?) is .Some(row) {
+        let id = chatgpt_catalog_id(row)?
+        if !id.is_empty() { literal.insert(id, true) }
+    }
+
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0
+    while (rows.next_elem()?) is .Some(row) {
+        let id = chatgpt_catalog_id(row)?
+        if id.is_empty() || !seen.insert(id.clone()) { continue }
+        let candidates = chatgpt_catalog_candidates(row, id, literal)?
+        for i in 0..candidates.len() {
+            let candidate = candidates[i]
+            if i != 0 && !seen.insert(candidate.clone()) { continue }
+            bytes += candidate.len() + 1
+            if bytes > DELEGATED_ID_BYTES { return .Err("delegated model catalog has too many ID bytes") }
+            ids.push(candidate.clone())
+        }
+    }
+    .Ok(ids)
+}
+
+priv fn chatgpt_catalog_ids(catalog: str) -> Result<Vec<str>,str> {
+    if catalog.len() > DELEGATED_CATALOG_BYTES { return .Err("delegated model catalog is too large") }
+    let (syntax_error, _) = tool_args_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(DELEGATED_BAD_CATALOG) }
+    chatgpt_catalog_decode(catalog) catch { _ => .Err(DELEGATED_BAD_CATALOG) }
+}
+
+test "A34 ChatGPT retains hidden and legacy IDs in first-seen upstream order" {
+    let ids = chatgpt_catalog_ids(r#"{"models":[
+        {"slug":" z-model ","id":"shadowed","visibility":"hide"},
+        {"slug":"","id":"A"}, {"id":"z-model"}, {"slug":null,"id":"a"},
+        {"slug":"bad id","id":"shadowed"}, {"slug":"invalid\u007f"}, {}, null
+    ]}"#).value()?
+    assert ids.len() == 3 && ids[0] == "z-model" && ids[1] == "A" && ids[2] == "a"
+}
+
+test "A34 ChatGPT emits only advertised speeds and preserves exact-ID precedence" {
+    let ids = chatgpt_catalog_ids(r#"{"models":[
+        {"slug":"m","service_tiers":[{"id":" Priority "},{"id":"burst","name":"ultrafast"}],
+         "additional_speed_tiers":["ULTRAFAST","fast"],
+         "supported_reasoning_levels":[{"effort":"High"},"medium",{"level":"ultra"},"max","foo","persistent"]},
+        {"slug":"plain","supported_reasoning_levels":["high"]},
+        {"slug":"m-fast"}, {"slug":"m-high"}, {"slug":"m-medium-fast"},
+        {"slug":"old","additional_speed_tiers":["fast"]}
+    ]}"#).value()?
+    let want = ["m", "m-ultrafast", "m-medium-ultrafast", "m-max-fast", "m-max-ultrafast",
+                "plain", "m-fast", "m-high", "m-medium-fast", "old", "old-fast"]
+    assert ids.len() == want.len()
+    for i in 0..want.len() { assert ids[i] == want[i] }
+}
+
+test "A34 ChatGPT catalog rejects malformed JSON and ambiguous keys" {
+    for bad in ["", "null", "[]", "{}", r#"{"models":null}"#, r#"{"models":{}}"#,
+                r#"{"models":[]} {}"#, r#"{"models":[{"slug":"a"},]}"#,
+                r#"{"models":[],"m\u006fdels":[]}"#, r#"{"models":[{"slug":"a","s\u006cug":"b"}]}"#,
+                r#"{"models":[{"slug":"a","service_tiers":[{"id":"fast","id":"ultrafast"}]}]}"#] {
+        assert chatgpt_catalog_ids(bad).error()? == DELEGATED_BAD_CATALOG
+    }
+    assert chatgpt_catalog_ids(r#"{"models":[]}"#).value()?.is_empty()
+}

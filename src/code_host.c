@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "code.h"
-#include "b4b_rpc.h"
+#include "code_bridge_rpc.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -17,9 +17,9 @@
 #define EVAL_MS 2000
 #define CELL_MS 2250
 #define POLL_MS 20
-#define B4B_WALL_SECONDS 180
-#define B4B_WALL_MS (1000U * B4B_WALL_SECONDS)
-#define B4B_ROSTER_BYTES 65536
+#define CODE_BRIDGE_WALL_SECONDS 180
+#define CODE_BRIDGE_WALL_MS (1000U * CODE_BRIDGE_WALL_SECONDS)
+#define CODE_BRIDGE_ROSTER_BYTES 65536
 #define CELL_SLOTS 8
 
 struct observation {
@@ -312,7 +312,7 @@ static int start(struct cell *c,const char *code,uint32_t offered,uint64_t calle
         close(0); close(1); close(2);
         sigset_t empty; sigemptyset(&empty);
         if (clearenv() || sigprocmask(SIG_SETMASK,&empty,NULL)) _exit(1);
-        signal(SIGALRM,SIG_DFL); alarm(bridged ? B4B_WALL_SECONDS : 3);
+        signal(SIGALRM,SIG_DFL); alarm(bridged ? CODE_BRIDGE_WALL_SECONDS : 3);
         if (cm_isolate(3)) _exit(1);
         char *packet=cm_eval(code,snapshot,EVAL_MS,roster_wire,ro,bridged);
         if (!packet) _exit(1);
@@ -323,7 +323,7 @@ static int start(struct cell *c,const char *code,uint32_t offered,uint64_t calle
     if (ro) { munmap((void *)ro,sizeof *ro); ro=NULL; }
     close(pair[1]);
     if (pid<0) { close(pair[0]); goto done; }
-    c->pid=pid; c->fd=pair[0]; c->deadline=fork_ms+(bridged ? B4B_WALL_MS : CELL_MS);
+    c->pid=pid; c->fd=pair[0]; c->deadline=fork_ms+(bridged ? CODE_BRIDGE_WALL_MS : CELL_MS);
     c->rpc_deadline=fork_ms+EVAL_MS;
     c->read_mask=mask; c->reply=rw; rw=NULL;
     c->roster=json_incref(bridge_roster);
@@ -432,20 +432,20 @@ uint64_t term_code_run(const uint8_t *name,size_t n,const uint8_t *args,size_t l
 // admission. A detached callback can be observed again, but never re-admitted.
 static const char callback_unknown[]="Code Mode callback outcome_unknown; not replayed";
 
-uint64_t term_b4b_code_reset(void) {
+uint64_t term_code_bridge_reset(void) {
     for (size_t i=0;i<CELL_SLOTS;i++) forget(&bridge_cells[i]);
     json_decref(bridge_state); bridge_state=NULL;
     bridge_bound=false;
     return bridge_epoch==UINT64_MAX ? 0 : bridge_epoch+1;
 }
 
-static struct cell *b4b_find(const char *id) {
+static struct cell *code_bridge_find(const char *id) {
     for (size_t i=0;i<CELL_SLOTS;i++)
         if (!strcmp(bridge_cells[i].id,id)) return &bridge_cells[i];
     return NULL;
 }
 
-static bool b4b_roster_has(json_t *roster,const char *name) {
+static bool code_bridge_roster_has(json_t *roster,const char *name) {
     size_t i; json_t *entry;
     json_array_foreach(roster,i,entry) {
         const char *listed=json_string_value(json_object_get(entry,"name"));
@@ -454,8 +454,8 @@ static bool b4b_roster_has(json_t *roster,const char *name) {
     return false;
 }
 
-static json_t *b4b_roster(const uint8_t *wire,size_t len) {
-    if (!wire || !len || len>B4B_ROSTER_BYTES) return NULL;
+static json_t *code_bridge_roster(const uint8_t *wire,size_t len) {
+    if (!wire || !len || len>CODE_BRIDGE_ROSTER_BYTES) return NULL;
     json_t *roster=json_loadb((const char *)wire,len,JSON_REJECT_DUPLICATES,NULL);
     if (!json_is_array(roster) || json_array_size(roster)>CM_RPC_MAX_ROSTER) goto invalid;
     size_t i; json_t *entry;
@@ -475,27 +475,27 @@ static json_t *b4b_roster(const uint8_t *wire,size_t len) {
     return NULL;
 }
 
-static bool b4b_unknown(const struct cell *c) {
+static bool code_bridge_unknown(const struct cell *c) {
     return c->pending && c->admitted;
 }
 
-static void b4b_interrupt(void) {
+static void code_bridge_interrupt(void) {
     for (size_t i=0;i<CELL_SLOTS;i++) {
         struct cell *c=&bridge_cells[i];
         if (!c->pid) continue;
         finish(c);
-        c->receipt=cm_receipt("cancelled",c->id,"",b4b_unknown(c)?callback_unknown:"Interrupted",10000);
+        c->receipt=cm_receipt("cancelled",c->id,"",code_bridge_unknown(c)?callback_unknown:"Interrupted",10000);
     }
 }
 
-static bool b4b_peer_closed(const struct cell *c) {
+static bool code_bridge_peer_closed(const struct cell *c) {
     struct pollfd p={c->fd,POLLIN,0};
     int rc=poll(&p,1,0);
     return (rc<0 && errno!=EINTR) ||
            (rc>0 && (p.revents & (POLLHUP|POLLERR|POLLNVAL)));
 }
 
-static void b4b_publish(struct cell *c,const char *wire,size_t bytes) {
+static void code_bridge_publish(struct cell *c,const char *wire,size_t bytes) {
     if (!bytes || bytes>CM_MAX_REPLY || bytes>CM_MAX_REPLY_TOTAL-c->reply_bytes) {
         fail_cell(c,"Cannot encode Code Mode broker reply");
         return;
@@ -507,15 +507,15 @@ static void b4b_publish(struct cell *c,const char *wire,size_t bytes) {
 // Passive harvesting never admits a callback, not even one that is queued
 // behind a pending script in a different cell. Once claimed, a request remains
 // the only outstanding one for this cell until resolved or killed.
-static void b4b_harvest(struct cell *c,uint64_t admit_until) {
+static void code_bridge_harvest(struct cell *c,uint64_t admit_until) {
     if (!c->pid || interrupted()) return;
     if (caller_expired(c->deadline)) {
-        fail_cell(c,b4b_unknown(c)?callback_unknown:"Code Mode cell wall limit exceeded");
+        fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Code Mode cell wall limit exceeded");
         return;
     }
     if (c->pending) {
-        if (b4b_peer_closed(c))
-            fail_cell(c,b4b_unknown(c)?callback_unknown:"Code Mode callback peer closed");
+        if (code_bridge_peer_closed(c))
+            fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Code Mode callback peer closed");
         return;
     }
     char tag;
@@ -535,7 +535,7 @@ static void b4b_harvest(struct cell *c,uint64_t admit_until) {
         ssize_t got=recv(c->fd,data,sizeof data,MSG_DONTWAIT|MSG_TRUNC);
         if (got<0 && errno==EINTR) return;
         uint32_t id=c->calls+1;
-        json_t *request=got==n?cm_b4b_request(data,(size_t)got,id):NULL;
+        json_t *request=got==n?cm_bridge_request(data,(size_t)got,id):NULL;
         if (!request) {
             fail_cell(c,"Invalid Code Mode broker request");
             return;
@@ -544,10 +544,10 @@ static void b4b_harvest(struct cell *c,uint64_t admit_until) {
         const char *name=json_string_value(json_object_get(request,"name"));
         if (id>CM_MAX_CALLS || CM_MAX_REPLY_TOTAL-c->reply_bytes<CM_MAX_REPLY+sizeof limit_reply-1) {
             c->limited=true;
-            b4b_publish(c,limit_reply,sizeof limit_reply-1);
-        } else if (!b4b_roster_has(c->roster,name)) {
+            code_bridge_publish(c,limit_reply,sizeof limit_reply-1);
+        } else if (!code_bridge_roster_has(c->roster,name)) {
             const char *wire=rejection("unknown_tool");
-            b4b_publish(c,wire,strlen(wire));
+            code_bridge_publish(c,wire,strlen(wire));
         } else {
             c->pending=request;
             return;
@@ -565,12 +565,12 @@ static void b4b_harvest(struct cell *c,uint64_t admit_until) {
     else if (got>=0 || errno!=EINTR) fail_cell(c,"Invalid Code Mode terminal packet");
 }
 
-static json_t *b4b_callback(struct cell *c) {
+static json_t *code_bridge_callback(struct cell *c) {
     const struct observation *o=&c->observation;
     uint64_t deadline=earlier(o->deadline,c->deadline);
     if (interrupted() || caller_expired(deadline)) return NULL;
-    if (b4b_peer_closed(c)) {
-        fail_cell(c,b4b_unknown(c)?callback_unknown:"Code Mode callback peer closed");
+    if (code_bridge_peer_closed(c)) {
+        fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Code Mode callback peer closed");
         return NULL;
     }
     json_t *r=json_pack("{s:s,s:s,s:s,s:s,s:I,s:O,s:O,s:I,s:I,s:b}",
@@ -587,12 +587,12 @@ static json_t *b4b_callback(struct cell *c) {
         c->claimed=true;
         c->admitted=true;
     } else {
-        fail_cell(c,b4b_unknown(c)?callback_unknown:"Cannot allocate Code Mode callback receipt");
+        fail_cell(c,code_bridge_unknown(c)?callback_unknown:"Cannot allocate Code Mode callback receipt");
     }
     return r;
 }
 
-static json_t *b4b_receipt(struct cell *c) {
+static json_t *code_bridge_receipt(struct cell *c) {
     if (c->pid) return cm_receipt(c->observation.spawn?"running":"yielded",c->id,"","",10000);
     json_t *r=c->receipt;
     c->receipt=NULL;
@@ -607,14 +607,14 @@ static json_t *b4b_receipt(struct cell *c) {
     return r;
 }
 
-static json_t *b4b_observe(struct cell *c) {
+static json_t *code_bridge_observe(struct cell *c) {
     while (c->pid && !interrupted()) {
         uint64_t end=earlier(c->deadline,c->observation.deadline);
-        b4b_harvest(c,end);
+        code_bridge_harvest(c,end);
         uint64_t now=now_ms();
         if (!c->pid || !now || now>=end || interrupted()) break;
         if (c->pending) {
-            json_t *r=b4b_callback(c);
+            json_t *r=code_bridge_callback(c);
             if (r) return r;
             break;
         }
@@ -622,53 +622,53 @@ static json_t *b4b_observe(struct cell *c) {
         int rc=poll(&p,1,(int)earlier(POLL_MS,end-now));
         if (rc<0 && errno!=EINTR) fail_cell(c,"Cannot wait for cell");
     }
-    if (interrupted()) b4b_interrupt();
-    return b4b_receipt(c);
+    if (interrupted()) code_bridge_interrupt();
+    return code_bridge_receipt(c);
 }
 
-static uint64_t b4b_dump(json_t *r,uint8_t *out,size_t cap) {
+static uint64_t code_bridge_dump(json_t *r,uint8_t *out,size_t cap) {
     if (!r) return 0;
     size_t n=json_dumpb(r,(char *)out,cap,JSON_COMPACT);
     json_decref(r);
     return n<=cap?n:0;
 }
 
-static json_t *b4b_dispatch(const char *name,json_t *args,const uint8_t *roster,size_t roster_len,
+static json_t *code_bridge_dispatch(const char *name,json_t *args,const uint8_t *roster,size_t roster_len,
                             uint64_t started,uint64_t budget_ms) {
     const char *invalid=cm_validate(name,args);
     if (invalid) return failure("",invalid);
     if (interrupted()) {
-        b4b_interrupt();
+        code_bridge_interrupt();
         return failure("","Interrupted");
     }
     bool spawn=!strcmp(name,"spawn_script");
     bool cancel=!strcmp(name,"cancel_script");
     const char *id=spawn?"":json_string_value(json_object_get(args,"cell_id"));
-    struct cell *c=b4b_find(id);
+    struct cell *c=code_bridge_find(id);
     if (!c) return failure(id,spawn?"Eight pending cells; collect or cancel one":"Unknown or collected cell");
     if (cancel) {
         // Never read a staged terminal packet when the selected action is cancel.
         if (c->pid) {
             finish(c);
-            c->receipt=cm_receipt("cancelled",c->id,"",b4b_unknown(c)?callback_unknown:"",10000);
+            c->receipt=cm_receipt("cancelled",c->id,"",code_bridge_unknown(c)?callback_unknown:"",10000);
         }
-        return b4b_receipt(c);
+        return code_bridge_receipt(c);
     }
     if (c->claimed) return failure(id,"Code Mode callback is already claimed");
     for (size_t i=0;i<CELL_SLOTS;i++)
-        if (&bridge_cells[i]!=c) b4b_harvest(&bridge_cells[i],0);
+        if (&bridge_cells[i]!=c) code_bridge_harvest(&bridge_cells[i],0);
     if (interrupted()) {
-        b4b_interrupt();
+        code_bridge_interrupt();
         return failure(id,"Interrupted");
     }
     json_t *wait=json_object_get(args,"max_wait");
     json_t *tokens=json_object_get(args,"max_output_tokens");
     uint64_t wait_ms=1000*(json_is_integer(wait)?(uint64_t)json_integer_value(wait):60);
-    uint64_t caller_end=started+earlier(budget_ms,B4B_WALL_MS);
+    uint64_t caller_end=started+earlier(budget_ms,CODE_BRIDGE_WALL_MS);
     if (spawn) {
         if (!bridge_state) bridge_state=json_object();
         if (!bridge_state) return failure("","Cannot allocate cell state");
-        json_t *parsed=b4b_roster(roster,roster_len);
+        json_t *parsed=code_bridge_roster(roster,roster_len);
         if (!parsed) return failure("","Invalid Code Mode bridge roster");
         int rc=start(c,json_string_value(json_object_get(args,"code")),0,caller_end,bridge_state,parsed);
         json_decref(parsed);
@@ -679,74 +679,74 @@ static json_t *b4b_dispatch(const char *name,json_t *args,const uint8_t *roster,
         .max_tokens=json_is_integer(tokens)?(unsigned)json_integer_value(tokens):10000,
         .spawn=spawn,
     };
-    if (!wait_ms && spawn) return b4b_receipt(c);
-    return b4b_observe(c);
+    if (!wait_ms && spawn) return code_bridge_receipt(c);
+    return code_bridge_observe(c);
 }
 
-uint64_t term_b4b_code_run(const uint8_t *name,size_t n,const uint8_t *args,size_t len,
+uint64_t term_code_bridge_run(const uint8_t *name,size_t n,const uint8_t *args,size_t len,
                            const uint8_t *roster,size_t roster_len,uint64_t epoch,
                            uint64_t budget_ms,uint8_t *out,size_t cap) {
     uint64_t started=now_ms();
     if (!started || !name || !args || !out || cap<2*CM_MAX_PACKET ||
         !n || n>32 || memchr(name,0,n) || len>CM_MAX_PACKET) return 0;
     if (!epoch || (bridge_bound ? epoch!=bridge_epoch : epoch<=bridge_epoch))
-        return b4b_dump(failure("","Stale Code Mode bridge grant"),out,cap);
+        return code_bridge_dump(failure("","Stale Code Mode bridge grant"),out,cap);
     bridge_bound=true;
     bridge_epoch=epoch;
     char tool[33]; memcpy(tool,name,n); tool[n]=0;
     json_t *input=json_loadb((const char *)args,len,JSON_REJECT_DUPLICATES,NULL);
-    json_t *r=json_is_object(input)?b4b_dispatch(tool,input,roster,roster_len,started,budget_ms):
+    json_t *r=json_is_object(input)?code_bridge_dispatch(tool,input,roster,roster_len,started,budget_ms):
                                    failure("","Expected JSON object");
     json_decref(input);
-    return b4b_dump(r,out,cap);
+    return code_bridge_dump(r,out,cap);
 }
 
-static struct cell *b4b_claimed(const uint8_t *cell_id,size_t len,uint64_t epoch,uint64_t request_id) {
+static struct cell *code_bridge_claimed(const uint8_t *cell_id,size_t len,uint64_t epoch,uint64_t request_id) {
     char id[sizeof bridge_cells[0].id];
     if (!bridge_bound || epoch!=bridge_epoch || !cell_id || !len || len>=sizeof id ||
         memchr(cell_id,0,len)) return NULL;
     memcpy(id,cell_id,len); id[len]=0;
-    struct cell *c=b4b_find(id);
+    struct cell *c=code_bridge_find(id);
     return c && c->pid && c->pending && c->claimed && c->calls==request_id?c:NULL;
 }
 
-uint64_t term_b4b_code_resolve(const uint8_t *cell_id,size_t len,uint64_t epoch,
+uint64_t term_code_bridge_resolve(const uint8_t *cell_id,size_t len,uint64_t epoch,
                                uint64_t request_id,const uint8_t *reply,size_t reply_len,
                                uint8_t *out,size_t cap) {
     if (!out || cap<2*CM_MAX_PACKET) return 0;
-    struct cell *c=b4b_claimed(cell_id,len,epoch,request_id);
-    if (!c) return b4b_dump(failure("","Stale Code Mode callback"),out,cap);
+    struct cell *c=code_bridge_claimed(cell_id,len,epoch,request_id);
+    if (!c) return code_bridge_dump(failure("","Stale Code Mode callback"),out,cap);
     if (interrupted()) {
-        b4b_interrupt();
-        return b4b_dump(b4b_receipt(c),out,cap);
+        code_bridge_interrupt();
+        return code_bridge_dump(code_bridge_receipt(c),out,cap);
     }
     const char *name=json_string_value(json_object_get(c->pending,"name"));
     json_t *valid=cm_rpc_reply((const char *)reply,reply_len,!strcmp(name,CM_RPC_SWARM));
-    if (!valid || interrupted() || caller_expired(c->deadline) || b4b_peer_closed(c)) {
+    if (!valid || interrupted() || caller_expired(c->deadline) || code_bridge_peer_closed(c)) {
         json_decref(valid);
         fail_cell(c,callback_unknown);
-        return b4b_dump(b4b_receipt(c),out,cap);
+        return code_bridge_dump(code_bridge_receipt(c),out,cap);
     }
     json_decref(valid);
     json_decref(c->pending); c->pending=NULL;
     c->admitted=false;
     c->claimed=false;
-    b4b_publish(c,(const char *)reply,reply_len);
-    return b4b_dump(b4b_observe(c),out,cap);
+    code_bridge_publish(c,(const char *)reply,reply_len);
+    return code_bridge_dump(code_bridge_observe(c),out,cap);
 }
 
-uint64_t term_b4b_code_yield(const uint8_t *cell_id,size_t len,uint64_t epoch,
+uint64_t term_code_bridge_yield(const uint8_t *cell_id,size_t len,uint64_t epoch,
                              uint64_t request_id,uint8_t *out,size_t cap) {
     if (!out || cap<2*CM_MAX_PACKET) return 0;
-    struct cell *c=b4b_claimed(cell_id,len,epoch,request_id);
-    if (!c) return b4b_dump(failure("","Stale Code Mode callback"),out,cap);
+    struct cell *c=code_bridge_claimed(cell_id,len,epoch,request_id);
+    if (!c) return code_bridge_dump(failure("","Stale Code Mode callback"),out,cap);
     const char *name=json_string_value(json_object_get(c->pending,"name"));
     if (strcmp(name,CM_RPC_SWARM)) {
         fail_cell(c,callback_unknown);
-        return b4b_dump(b4b_receipt(c),out,cap);
+        return code_bridge_dump(code_bridge_receipt(c),out,cap);
     }
     c->claimed=false;
-    if (interrupted()) b4b_interrupt();
-    else b4b_harvest(c,0);
-    return b4b_dump(b4b_receipt(c),out,cap);
+    if (interrupted()) code_bridge_interrupt();
+    else code_bridge_harvest(c,0);
+    return code_bridge_dump(code_bridge_receipt(c),out,cap);
 }

@@ -16,4 +16,4 @@ with tempfile.TemporaryDirectory() as d:
             emit('ddl_job_marker',next(sql for name,sql,t in rows if name=='jobs_v2_schema_version')+';'+seeds[kind])
         # Required names and types for fail-closed validation against historical DBs with ALTER variants.
         emit('req_'+kind,'WITH required(n,t) AS (VALUES '+','.join("('%s','%s')"%(n,t) for n,sql,t in rows)+') SELECT NOT EXISTS(SELECT * FROM required EXCEPT SELECT name,type FROM main.sqlite_schema)')
-(Path(__file__).resolve().parents[1]/'src/db22_schema.inc').write_text('\n'.join(out)+'\n')
+(Path(__file__).resolve().parents[1]/'src/db_schema.inc').write_text('\n'.join(out)+'\n')

@@ -1,0 +1,144 @@
+namespace harness
+
+priv const WEB_CHILD_TIMEOUT_LIMIT: u64 = 30
+
+priv struct WebChildProfilePolicy {
+    depth: i64 = 0,
+    parallel: i64 = 0,
+    timeout: u64 = WEB_CHILD_TIMEOUT_LIMIT,
+    allowed_agents: Vec<str> = [],
+    agent_models: Vec<(str,str)> = [],
+    allowed_models: Vec<str> = [],
+    pref_models: Vec<str> = [],
+}
+
+priv fn web_child_profile_agent_list(value: std.json.Cursor) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    if value.kind()? != .Array { return .Err("spawn allowed_agents must list exact installed agent names") }
+    let value = value.clone()
+    while (value.next_elem()?) is .Some(item) {
+        let name = item.as_str()?
+        if names.len() >= 32 || name != name.trim() || name.contains("*") || !agent_registry_name(name) || agent_has(names.view_of(),name) {
+            return .Err("spawn allowed_agents must list up to 32 unique exact installed agent names")
+        }
+        names.push(move name)
+    }
+    .Ok(move names)
+}
+
+priv fn web_child_profile_spawn_policy(mut policy: WebChildProfilePolicy, key: str, value: std.json.Cursor, preference: bool = false) -> Result<bool,str> fails { std.json.Bad } {
+    if value.kind()? == .Null { return .Ok(true) }
+    match key {
+        "max_depth" | "max_parallel" | "max_swarm_parallel" | "timeout" => {
+            let n = value.as_i64()?
+            if n < 0 { return .Err("agent spawn limits must be nonnegative integers") }
+            if key == "max_depth" { policy.depth = if preference { std.num.min(policy.depth,n) } else { n } }
+            if key == "max_parallel" { policy.parallel = if preference { std.num.min(policy.parallel,n) } else { n } }
+            if key == "timeout" && n > 0 { policy.timeout = std.num.min(policy.timeout,n.to_u64()) }
+        },
+        "allowed_agents" => {
+            let names = (web_child_profile_agent_list(value)?)?
+            // Go ignores empty preference lists. In this host a nonempty
+            // override only narrows the installed whitelist, never replaces it.
+            if !preference { policy.allowed_agents = move names }
+            else if !names.is_empty() {
+                let narrowed: Vec<str> = []
+                for name in policy.allowed_agents {
+                    if agent_has(names.view_of(),name) { narrowed.push(name.clone()) }
+                }
+                policy.allowed_agents = move narrowed
+            }
+        },
+        "agent_models" => {
+            if value.kind()? != .Object { return .Err("spawn agent_models must be a mapping") }
+            let value = value.clone()
+            while (value.next_field()?) is .Some(field) {
+                let name = field.key_str()?
+                let route = field.value.as_str()?.trim()
+                if policy.agent_models.len() >= 32 || !agent_registry_name(name) || route.is_empty() {
+                    return .Err("spawn agent_models must map exact installed names to model selectors")
+                }
+                policy.agent_models.push((name.clone(),route.clone()))
+            }
+        },
+        _ => return .Err("unknown field in agent spawn settings"),
+    }
+    .Ok(true)
+}
+
+priv fn web_child_profile_models(entries: [str], provider: str, model: str) -> Result<bool,str> {
+    if entries.len() == 0 { return .Ok(true) }
+    for entry in entries {
+        let at = entry.find(":") ?? entry.len()
+        if at == entry.len() { continue }
+        let pattern = entry[at+1..]
+        if entry[..at] == provider && (pattern == model || pattern == "*") { return .Ok(true) }
+    }
+    .Err("agent model is not permitted by allowed_models")
+}
+
+priv fn web_child_profile_model_policy(policy: WebChildProfilePolicy, provider: str, model: str) -> Result<bool,str> {
+    let _ = web_child_profile_models(policy.allowed_models.view_of(),provider,model)?
+    web_child_profile_models(policy.pref_models.view_of(),provider,model)
+}
+
+// The YAML bridge supplies validated JSON. Pass unchanged field values through
+// to the Web and profile decoders rather than fork their policy handling.
+priv fn web_child_profile_copy_field(mut json: str, name: str, value: std.json.Cursor)
+fails { std.json.Bad, std.Malformed } {
+    if json.len() > 1 { json.push(",") }
+    json.push(std.json.encode(name))
+    json.push(":")
+    json.push(std.text.from_utf8_slice(value.raw()?)?)
+}
+
+priv fn web_child_profile_metadata(raw: str, key: str, settings: str) -> Result<(str,str,WebChildProfilePolicy),str>
+fails { std.json.Bad, std.Malformed } {
+    let policy = WebChildProfilePolicy {}
+    let manifest = "{"
+    let fields = std.json.Cursor.new(raw)
+    if fields.kind()? != .Object { return .Err("invalid installed agent definition") }
+    while (fields.next_field()?) is .Some(field) {
+        let name = field.key_str()?
+        let value = field.value
+        if name == "spawn" {
+            if value.kind()? == .Null { continue }
+            if value.kind()? != .Object { return .Err("agent spawn settings must be a mapping") }
+            while (value.next_field()?) is .Some(setting) {
+                let _ = (web_child_profile_spawn_policy(mut policy,setting.key_str()?,setting.value)?)?
+            }
+        } else if name == "allowed_models" {
+            policy.allowed_models = (agent_model_list(value)?)?
+        } else {
+            web_child_profile_copy_field(mut manifest,name,value)?
+        }
+    }
+    manifest.push("}")
+    let selected = "{"
+    if (std.json.Cursor.new(settings).opt_field("agents")?) is .Some(agents) && agents.kind()? != .Null {
+        if (agents.opt_field("preferences")?) is .Some(preferences) && preferences.kind()? != .Null {
+            if (preferences.opt_field(key)?) is .Some(pref) && pref.kind()? != .Null {
+                if pref.kind()? != .Object { return .Err("invalid selected agent preferences") }
+                let pref = pref.clone()
+                while (pref.next_field()?) is .Some(field) {
+                    let name = field.key_str()?
+                    let value = field.value
+                    if name == "allowed_models" {
+                        policy.pref_models = (agent_model_list(value)?)?
+                    } else if name.starts_with("spawn_") {
+                        let setting = name[6..]
+                        if !local_contains("max_depth,max_parallel,max_swarm_parallel,timeout,allowed_agents",setting) {
+                            return .Err("unknown field in selected agent preferences")
+                        }
+                        let _ = (web_child_profile_spawn_policy(mut policy,setting,value,true)?)?
+                    } else {
+                        web_child_profile_copy_field(mut selected,name,value)?
+                    }
+                }
+            }
+        }
+    }
+    selected.push("}")
+    let prefs = "{\"agents\":{\"preferences\":{${std.json.encode(key)}:$selected}}}"
+    .Ok((move manifest,prefs,move policy))
+}

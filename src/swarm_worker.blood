@@ -44,7 +44,7 @@ priv fn swarm_job_shape(packet: str) -> bool fails { std.json.Bad } {
     seen == 511
 }
 
-priv fn b1_swarm_tools_valid(names: [str], scoped: bool) -> bool {
+priv fn workspace_swarm_tools_valid(names: [str], scoped: bool) -> bool {
     if !scoped { return swarm_validate_tools(names).is_ok() }
     let seen: Set<str> = Set.new()
     let have_reader = false
@@ -67,7 +67,7 @@ priv fn swarm_job_parse(packet: str) -> Result<SwarmJob,str> {
     let number = job.member
     let expected = if number < 10 { "w0$number" } else { "w$number" }
     if job.id != expected || job.config_path.is_empty() || job.config_path.contains("\0") ||
-       job.prompt.len() > 65536 || v12_is_blank(job.prompt) || job.prompt.contains("\0") || job.system.contains("\0") {
+       job.prompt.len() > 65536 || ask_input_is_blank(job.prompt) || job.prompt.contains("\0") || job.system.contains("\0") {
         return .Err(SWARM_BAD_JOB)
     }
     if !job.base.starts_with("chatgpt:/") || job.base.len() > SWARM_BASE_LIMIT { return .Err(SWARM_BAD_JOB) }
@@ -80,7 +80,7 @@ priv fn swarm_job_parse(packet: str) -> Result<SwarmJob,str> {
 
 priv fn swarm_job_decode_scoped(packet: str, scoped: bool) -> Result<SwarmJob,str> {
     let job = swarm_job_parse(packet)?
-    if !b1_swarm_tools_valid(job.tools.view_of(), scoped) { return .Err(SWARM_BAD_JOB) }
+    if !workspace_swarm_tools_valid(job.tools.view_of(), scoped) { return .Err(SWARM_BAD_JOB) }
     .Ok(job)
 }
 
@@ -123,7 +123,7 @@ priv fn swarm_worker_outcome(result: Result<str,str>) -> SwarmOutcome {
         .Err(message) => return swarm_worker_failure(message),
     }
     if text.len() > SWARM_WORKER_OUTPUT_LIMIT { return swarm_worker_failure("provider final text exceeds 8 KiB") }
-    if v12_is_blank(text) { return swarm_worker_failure("provider returned no final text") }
+    if ask_input_is_blank(text) { return swarm_worker_failure("provider returned no final text") }
     if text.contains("\0") { return swarm_worker_failure("provider round failed") }
     SwarmOutcome { output: text.trim().clone(), error: "" }
 }
@@ -135,24 +135,24 @@ needs { ConfigYaml, ImageNative, MdParser, SwarmNative, McpNative, std.sys.Env, 
     // stdin) and any config or provider operation.
     let .Ok(mode) = swarm_native("child_check") else { return 1 }
     let build = mode == "build" || mode == "build,test"
-    let steering = b3_steer_active()
-    defer { if steering { b3_steer_finish() } }
+    let steering = background_steer_active()
+    defer { if steering { background_steer_finish() } }
     if steering && build { return 1 }
     if !build && !mode.is_empty() { return 1 }
-    let .Ok(input) = v12_read_stdin(SWARM_JOB_LIMIT) else { return 1 }
+    let .Ok(input) = ask_input_read_stdin(SWARM_JOB_LIMIT) else { return 1 }
     let .Some(packet) = input else { return 1 }
     // An inherited descriptor, verified by the private launcher gate, grants
     // scope. The provider and the sealed JSON job cannot supply a workspace.
     let scoped = swarm_native("workspace") is .Ok("4")
     if build && !scoped { return 1 }
-    let decoded = if build { b2_swarm_job_decode(packet, mode == "build,test") }
+    let decoded = if build { build_swarm_job_decode(packet, mode == "build,test") }
         else if scoped { swarm_job_decode_scoped(packet, true) } else { swarm_job_decode(packet) }
     let .Ok(job) = decoded else { return 1 }
     // Protect the actual config (including an explicit --config path) before
     // accepting provider requests. The path is from the sealed launcher job.
     if scoped && swarm_native("workspace_protect", job.config_path).is_err() { return 1 }
     let outcome = swarm_worker_outcome(swarm_worker_rounds(job, scoped, build))
-    if steering { b3_steer_finish() }
+    if steering { background_steer_finish() }
     let wire = std.json.encode(outcome)
     // Pipe framing is one JSON document followed by EOF, not stdout JSONL.
     if wire.len() > 65536 { return 1 }

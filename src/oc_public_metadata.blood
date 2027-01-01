@@ -1,0 +1,159 @@
+namespace harness
+
+priv const OC_PUBLIC_CATALOG_BYTES: u64 = 8388608
+priv const OC_REASONING_ITEMS: u64 = 256
+// opencodeGoOutputTokenMax in the Go catalog, not a universal output limit.
+priv const OC_THINKING_BUDGET_CAP: i64 = 32000
+
+priv struct OcPublicMetadata {
+    protocol: u64 = 0,
+    output_limit: u64 = 0,
+    efforts: Vec<str> = [],
+    high_budget: u64 = 0,
+    max_budget: u64 = 0,
+}
+
+priv fn oc_public_integer(object: std.json.Cursor, name: str) -> i64 fails { std.json.Bad } {
+    let .Some(key) = oc_scoped_catalog_key(object,name,true)? else { return 0 }
+    let value = object.field(key)?
+    if value.kind()? == .Null { return 0 }
+    if value.kind()? == .Number {
+        for byte in value.raw()? {
+            // Go's signed integer fields do not accept fractions or exponents.
+            if byte == '.' || byte == 'e' || byte == 'E' {
+                fail std.json.Bad { at: value.offset(), expected: "catalog integer", found: .Other }
+            }
+        }
+        return value.as_i64()?
+    }
+    fail std.json.Bad { at: value.offset(), expected: "catalog integer", found: .Other }
+}
+
+priv fn oc_public_output_limit(model: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let .Some(key) = oc_scoped_catalog_key(model,"limit",true)? else { return 0 }
+    let limit = model.field(key)?
+    let output = oc_public_integer(limit,"output")?
+    if output > 0 { output.to_u64() } else { 0 }
+}
+
+priv fn oc_public_efforts(option: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let efforts: Vec<str> = []
+    let .Some(key) = oc_scoped_catalog_key(option,"values",true)? else { return efforts }
+    let values = option.field(key)?
+    if values.kind()? == .Null { return efforts }
+    if values.kind()? != .Array {
+        fail std.json.Bad { at: values.offset(), expected: "catalog effort values", found: .Other }
+    }
+    let seen: Set<str> = Set.new()
+    let count: u64 = 0
+    while (values.next_elem()?) is .Some(value) {
+        count += 1
+        if count > OC_REASONING_ITEMS {
+            fail std.json.Bad { at: value.offset(), expected: "bounded catalog effort values", found: .Other }
+        }
+        if value.kind()? == .Null { continue }
+        let effort = std.text.lower(tool_args_go_trim(value.as_str()?))
+        if !effort.is_empty() && seen.insert(effort.clone()) { efforts.push(effort) }
+    }
+    efforts
+}
+
+priv fn oc_public_reasoning(model: std.json.Cursor, output_limit: u64) -> (Vec<str>,u64,u64) fails { std.json.Bad } {
+    let .Some(key) = oc_scoped_catalog_key(model,"reasoning_options",true)? else { return ([],0,0) }
+    let options = model.field(key)?
+    if options.kind()? == .Null { return ([],0,0) }
+    if options.kind()? != .Array {
+        fail std.json.Bad { at: options.offset(), expected: "catalog reasoning options", found: .Other }
+    }
+    let declared: Vec<str> = []
+    let has_efforts = false
+    let budget: Option<(i64,i64)> = .None
+    let count: u64 = 0
+    while (options.next_elem()?) is .Some(option) {
+        count += 1
+        if count > OC_REASONING_ITEMS {
+            fail std.json.Bad { at: option.offset(), expected: "bounded catalog reasoning options", found: .Other }
+        }
+        let kind = oc_scoped_catalog_string(option,"type")?
+        let values = oc_public_efforts(option)?
+        let minimum = oc_public_integer(option,"min")?
+        let maximum = oc_public_integer(option,"max")?
+        if kind == "effort" && !has_efforts {
+            has_efforts = true
+            declared = move values
+        }
+        if kind == "budget_tokens" && !budget.is_some() { budget = .Some((minimum,maximum)) }
+    }
+    // Go selects the first literal "effort" option, even if it is empty or
+    // follows a budget. Otherwise it uses only the first literal budget option.
+    if has_efforts { return (declared,0,0) }
+    let .Some((minimum, maximum)) = budget else { return ([],0,0) }
+    let cap = if maximum <= 0 || maximum >= OC_THINKING_BUDGET_CAP { OC_THINKING_BUDGET_CAP - 1 } else { maximum }
+    let capped = if output_limit > 0 && cap.to_u64() >= output_limit { output_limit - 1 } else { cap.to_u64() }
+    if capped == 0 { return ([],0,0) }
+    let high = (capped + 1) / 2
+    if minimum > 0 && minimum.to_u64() > high { high = minimum.to_u64() }
+    if high > capped { high = capped }
+    (["high","max"],high,capped)
+}
+
+priv fn oc_public_model_row(model: std.json.Cursor, npm: str) -> OcPublicMetadata fails { std.json.Bad } {
+    let marker = npm.clone()
+    if (oc_scoped_catalog_key(model,"provider",true)?) is .Some(key) {
+        let provider = model.field(key)?
+        let endpoint = oc_scoped_catalog_string(provider,"endpoint")?
+        let row_npm = oc_scoped_catalog_string(provider,"npm")?
+        if !endpoint.is_empty() { marker = endpoint }
+        else if !row_npm.is_empty() { marker = row_npm }
+    }
+    let output = oc_public_output_limit(model)?
+    let (efforts, high, max) = oc_public_reasoning(model,output)?
+    OcPublicMetadata {
+        protocol: oc_scoped_metadata_protocol(marker), output_limit: output,
+        efforts: efforts, high_budget: high, max_budget: max,
+    }
+}
+
+// Only join raw IDs from the scoped availability catalog. A public row can
+// supply capabilities but can neither make a model available nor pick its
+// wire name, host or mount. Preserve the scoped precedence in result order.
+priv fn oc_public_join(ids: [str], doc: str) -> Result<Vec<OcPublicMetadata>,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(doc)
+    let .Some(root) = docs.next_doc()? else { return .Err(OC_SCOPED_METADATA_INVALID) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(OC_SCOPED_METADATA_INVALID) }
+    let rows: Vec<OcPublicMetadata> = []
+    let slots: Map<str,u64> = Map.new()
+    for id in ids {
+        if slots.contains_str(id) { return .Err(OC_LIVE_CATALOG_INVALID) }
+        slots.insert(id.clone(),rows.len())
+        rows.push(OcPublicMetadata { protocol: oc_live_protocol(std.text.lower(tool_args_go_trim(id))) })
+    }
+    let .Some(key) = oc_scoped_catalog_key(root,"opencode-go",false)? else { return .Ok(rows) }
+    let provider = root.field(key)?
+    let npm = oc_scoped_catalog_string(provider,"npm")?
+    let .Some(models_key) = oc_scoped_catalog_key(provider,"models",true)? else { return .Ok(rows) }
+    let models = provider.field(models_key)?
+    if models.kind()? == .Null { return .Ok(rows) }
+    if models.kind()? != .Object { return .Err(OC_SCOPED_METADATA_INVALID) }
+    let seen: Set<str> = Set.new()
+    while (models.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let .Some(slot) = slots.lookup_str(key) else { continue }
+        if !seen.insert(key) { return .Err(OC_SCOPED_METADATA_INVALID) }
+        rows[slot] = oc_public_model_row(field.value,npm)?
+    }
+    .Ok(rows)
+}
+
+priv fn oc_public_models(ids: [str], doc: str) -> Result<Vec<OcPublicMetadata>,str> {
+    if doc.len() > OC_PUBLIC_CATALOG_BYTES { return .Err("OpenCode Go public model metadata is too large") }
+    let (syntax_error, _) = tool_args_json_error(doc)
+    if !syntax_error.is_empty() { return .Err(OC_SCOPED_METADATA_INVALID) }
+    oc_public_join(ids,doc) catch { _ => .Err(OC_SCOPED_METADATA_INVALID) }
+}
+
+priv fn oc_public_metadata(id: str, doc: str) -> Result<OcPublicMetadata,str> {
+    let rows = oc_public_models([id.clone()],doc)?
+    let row = rows.pop() ?? return .Err(OC_SCOPED_METADATA_INVALID)
+    .Ok(row)
+}

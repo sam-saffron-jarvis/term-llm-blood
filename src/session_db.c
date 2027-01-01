@@ -2,7 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "session_db.h"
-#include "db22.h"
+#include "db_store.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -391,9 +391,9 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             if (!open_db(absolute, false, &db) || !same_file(absolute, &identity) ||
                 !sql(db, "BEGIN"))
                 goto done;
-            go_store = d22_table(db,"schema_version")==1;
+            go_store = db_table(db,"schema_version")==1;
             if(go_store){
-                if (d22_current(db, "sessions") || (!write && !inspect && d22_projection(db)))
+                if (db_current(db, "sessions") || (!write && !inspect && db_projection(db)))
                     goto done;
                 named=true;
             }else if(!verify_store(db,&named))goto done;
@@ -407,8 +407,8 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             /* Validate again under the writer lock before touching existing data. */
             if (!same_file(absolute, &identity) || !open_db(absolute, true, &db) ||
                 !same_file(absolute, &identity) || !sql(db, "BEGIN IMMEDIATE") ||
-                (created && (go_store ? d22_fresh(db, "sessions") != 0 : !init_store(db))) ||
-                (go_store ? d22_projection(db)!=0 : !verify_store(db, &named)))
+                (created && (go_store ? db_fresh(db, "sessions") != 0 : !init_store(db))) ||
+                (go_store ? db_projection(db)!=0 : !verify_store(db, &named)))
                 goto done;
             if (operation->kind == SESSION_RENAME) {
                 /* Upgrade and rename are one transaction, including reply validation. */
@@ -422,7 +422,7 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
                 result = session_reserve_write(db, in, &err);
             } else {
                 if (operation->kind == SESSION_APPEND) {
-                    append_lock = b5b_append_lock(db, go_store, absolute, &identity, in);
+                    append_lock = journal_append_lock(db, go_store, absolute, &identity, in);
                     if (append_lock < 0 || json_object_del(in, "expected_nonce")) goto done;
                 }
                 result = session_write(db, in, &err);
@@ -437,7 +437,7 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         }
     }
 
-    if (!result || (write && go_store && d22_flush(db, agent)) || (write && !bounded_file(db))) goto done;
+    if (!result || (write && go_store && db_flush(db, agent)) || (write && !bounded_file(db))) goto done;
     /* Check encoding and size before committing a write; never retry it. */
     if (json_dump_callback(result, append_reply, &reply, JSON_COMPACT) != 0) {
         err = SESSION_ERR_TOO_LARGE;
@@ -470,13 +470,13 @@ done:
 
 /* Continuity reads precisely the broker's verified private/offline projection.
  * No migration, attaching another DB, or new schema objects on disk. */
-sqlite3 *b5a_projection(const char *path, const struct stat *identity, bool *go) {
+sqlite3 *continuity_projection(const char *path, const struct stat *identity, bool *go) {
     sqlite3 *db = NULL;
     bool named = false;
     if (!open_db(path, false, &db) || !same_file(path, identity) || !sql(db, "BEGIN"))
         goto failed;
-    *go = d22_table(db, "schema_version") == 1;
-    if (*go ? d22_projection(db) != 0 : !verify_store(db, &named)) goto failed;
+    *go = db_table(db, "schema_version") == 1;
+    if (*go ? db_projection(db) != 0 : !verify_store(db, &named)) goto failed;
     return db;
 failed:
     close_db(db);

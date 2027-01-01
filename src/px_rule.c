@@ -1,4 +1,4 @@
-#include "p27.h"
+#include "proxy_relay.h"
 int px_rule(const char *s) {
     char method[8], prefix[1025];
     const char *space = s ? strchr(s, ' ') : NULL;
@@ -6,7 +6,7 @@ int px_rule(const char *s) {
         return 0;
     memcpy(method, s, space - s);
     method[space - s] = 0;
-    if (!p27_method(method))
+    if (!proxy_method(method))
         return 0;
     const char *rule = space + 1;
     if (*rule == '=')
@@ -18,7 +18,7 @@ int px_rule(const char *s) {
     prefix[n - 2] = 0;
     return px_path(prefix);
 }
-const char *p27_verb(int method) {
+const char *proxy_relay_verb(int method) {
     switch (method) {
     case EVHTTP_REQ_GET:
         return "GET";

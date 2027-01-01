@@ -206,7 +206,7 @@ static int set_generation(json_t *request, json_t *body) {
 
 // A delegated named launch can check the same exact wire ID before any HTTP.
 // Never consult the canonical OpenAI config for another profile's selector.
-size_t b8t_openai_wire_len(const char *model, json_t *entry) {
+size_t openai_scoped_wire_len(const char *model, json_t *entry) {
     size_t len = strlen(model);
     split_effort(model, entry, &len);
     return len;

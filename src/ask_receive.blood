@@ -32,7 +32,7 @@ priv struct AskOutput {
     input: u64 = 0,
     output: u64 = 0,
     usage_measured: bool = false,
-    b8q_messages: bool = false,
+    bedrock_messages_active: bool = false,
     written: u64 = 0,
     previous: Vec<str> = [],
     last_width: u64 = 0,
@@ -57,7 +57,7 @@ priv fn ask_fail(out: AskOutput, message: str) -> u8 needs { std.sys.Clock, std.
     }
     if out.written > 0 { let _ = ask_emit("\n") }
     if clean == "interrupted" { return 130 }
-    b01_fatal(clean)
+    replay_fatal(clean)
 }
 
 // Keep the temporary row in the same physical coordinate system as Markdown.
@@ -143,9 +143,9 @@ priv const ASK_PNG_REPLY_ECHO: str = "provider echoed PNG data in assistant text
 // ordinary text can still stream and a split echo is never published in parts.
 priv fn ask_png_reply_boundary(text: str, safe: u64) -> Result<u64,str> {
     let pending = text[safe..]
-    if pending.contains(V03_PNG_HEADER) { return .Err(ASK_PNG_REPLY_ECHO) }
+    if pending.contains(PNG_BASE64_HEADER) { return .Err(ASK_PNG_REPLY_ECHO) }
     let boundary = text.len()
-    for marker in ["data:image/png;base64,$V03_PNG_HEADER", V03_PNG_HEADER] {
+    for marker in ["data:image/png;base64,$PNG_BASE64_HEADER", PNG_BASE64_HEADER] {
         let size = std.num.min(pending.len(), marker.len() - 1)
         while size > 0 {
             if pending.ends_with(marker[..size]) {
@@ -169,9 +169,9 @@ test "PNG reply boundary withholds split markers and releases ordinary lookalike
     assert ask_png_reply_boundary(text, 0) == .Ok(safe)
     assert ask_png_reply_boundary("${text}R", safe) == .Ok(safe)
     assert ask_png_reply_boundary("${text} different", safe) == .Ok("${text} different".len())
-    assert ask_png_reply_boundary("雪: data:image/png;base64,$V03_PNG_HEADER", safe) == .Err(ASK_PNG_REPLY_ECHO)
+    assert ask_png_reply_boundary("雪: data:image/png;base64,$PNG_BASE64_HEADER", safe) == .Err(ASK_PNG_REPLY_ECHO)
     assert ask_png_reply_boundary("reply iVBOR", 0) == .Ok(6)
-    assert ask_png_reply_boundary("reply $V03_PNG_HEADER", 6) == .Err(ASK_PNG_REPLY_ECHO)
+    assert ask_png_reply_boundary("reply $PNG_BASE64_HEADER", 6) == .Err(ASK_PNG_REPLY_ECHO)
 }
 
 priv fn ask_parse_bytes(mut out: AskOutput, mut stream: AskStream, rx: [u8], eof: bool,
@@ -195,15 +195,15 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty } {
         }
         if wire.status != 200 { return .Err(openai_status_error("OpenAI-compatible", wire.status.to_i64(), json)) }
         if !out.web_rid.is_empty() && !ws_text_message(json) { return .Err("unsupported web reply") }
-        stream.turn = v03_decode_live_turn(json, turn) catch {
-            V03WireError.InvalidResponse { .. } => return .Err("invalid live response at turn $turn: expected an assistant choice"),
-            V03WireError.ProviderError { message } => return .Err(message.clone()),
+        stream.turn = live_provider_decode_turn(json, turn) catch {
+            LiveProviderWireError.InvalidResponse { .. } => return .Err("invalid live response at turn $turn: expected an assistant choice"),
+            LiveProviderWireError.ProviderError { message } => return .Err(message.clone()),
         }
         if !out.web_rid.is_empty() && !stream.turn.refusal.is_empty() { return .Err("unsupported web reply") }
         if out.png_reply_guard {
             let termination = ChatTermination.new()
             let visible = termination.observe_content(stream.turn.content, stream.turn.refusal)
-            if visible.contains(V03_PNG_HEADER) { return .Err(ASK_PNG_REPLY_ECHO) }
+            if visible.contains(PNG_BASE64_HEADER) { return .Err(ASK_PNG_REPLY_ECHO) }
         }
         if ask_usage_json(mut stream, json) is .Err(message) { return .Err(message.clone()) }
         stream.done = true
@@ -212,7 +212,7 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty } {
     let wa = out.wa_meta.is_some()
     let web = !out.web_rid.is_empty()
     let mode: AskEventMode = if wa { .ApiText } else if web && out.web_agent { .WebAgent } else if web { .WebText } else { .General }
-    // A49 still publishes complete deltas preceding a truncated final frame.
+    // Publish complete deltas preceding a truncated final frame.
     let frames = match ask_frames_mode(bytes, mut cursor, wire.complete && !wa, wa || web) {
         .Ok(value) => value,
         .Err(message) => return .Err(message.clone()),
@@ -248,10 +248,10 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Clock, std.sys.Tty } {
 
 priv fn ask_transfer(watcher: std.sys.SignalWatcher, mut out: AskOutput, base: str, body: str, turn: u64) -> Result<AskStream,str>
 needs { ImageNative, MdParser, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals }
-fails { std.sys.IoError, V03HttpError } {
+fails { std.sys.IoError, HttpHttpError } {
     if pv_stream(base) { return gpt_ask(watcher,mut out,base,body) }
-    let endpoint = v03_parse_base_url(base)?
-    let request = v03_http_request(endpoint, body)?
+    let endpoint = http_parse_chat_url(base)?
+    let request = http_json_request(endpoint, body)?
     let poll = std.sys.Poll.open()?
     defer { try std.sys.Poll.close(mut poll) }
     if std.sys.Signals.poll_fd(watcher) is .Some(signal_fd) {
@@ -324,7 +324,7 @@ fails { std.sys.IoError, V03HttpError } {
     }
 }
 
-priv fn ask_receive(watcher: std.sys.SignalWatcher, mut out: AskOutput, base: str, body: str, turn: u64) -> Result<B40ReplayTurn,str>
+priv fn ask_receive(watcher: std.sys.SignalWatcher, mut out: AskOutput, base: str, body: str, turn: u64) -> Result<ReplayTurn,str>
 needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     let stdin = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move stdin) }
@@ -336,11 +336,11 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.
     }
     let result: Result<AskStream,str> = ask_transfer(watcher, mut out, base, body, turn) catch {
         std.sys.IoError { .. } => .Err("live provider request failed: I/O error"),
-        V03HttpError.Timeout => .Err("ask timeout"),
-        V03HttpError.InvalidUrl => .Err(v03_http_error_text(V03HttpError.InvalidUrl)),
-        V03HttpError.RequestTooLarge => .Err(v03_http_error_text(V03HttpError.RequestTooLarge)),
-        V03HttpError.ResponseTooLarge => .Err(v03_http_error_text(V03HttpError.ResponseTooLarge)),
-        V03HttpError.BadResponse => .Err(v03_http_error_text(V03HttpError.BadResponse)),
+        HttpHttpError.Timeout => .Err("ask timeout"),
+        HttpHttpError.InvalidUrl => .Err(http_error_text(HttpHttpError.InvalidUrl)),
+        HttpHttpError.RequestTooLarge => .Err(http_error_text(HttpHttpError.RequestTooLarge)),
+        HttpHttpError.ResponseTooLarge => .Err(http_error_text(HttpHttpError.ResponseTooLarge)),
+        HttpHttpError.BadResponse => .Err(http_error_text(HttpHttpError.BadResponse)),
     }
     let cleared = ask_clear_spin(mut out)
     if mode is .Some(saved) {
@@ -353,7 +353,7 @@ needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.
         .Ok(stream) => {
             // Only a completed native Messages transfer may carry tool error
             // flags in its internal history. Ordinary OpenAI payloads omit them.
-            out.b8q_messages = !stream.b8q_suffix.is_empty()
+            out.bedrock_messages_active = !stream.bedrock_invocation_suffix.is_empty()
             // Some adapters supply positive counts without a presence flag.
             let measured = stream.usage_measured || stream.input_tokens > 0 || stream.output_tokens > 0
             out.input += std.num.min(stream.input_tokens, std.u64.MAX - out.input)

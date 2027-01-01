@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "swarm_native.h"
-#include "b2_team.h"
-#include "b3_team.h"
+#include "build_team.h"
+#include "background_team.h"
 #include "lt.h"
 
 #include <errno.h>
@@ -34,11 +34,11 @@ static bool is(const uint8_t *data, size_t len, const char *text) {
 uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
                     size_t len, uint64_t slot, uint8_t *out, size_t cap) {
     if (!out || !cap) return 0;
-    const char *b3_prefix = "b3_team_";
-    if (op_len >= strlen(b3_prefix) && !memcmp(op, b3_prefix, strlen(b3_prefix))) {
+    const char *background_prefix = "b3_team_";
+    if (op_len >= strlen(background_prefix) && !memcmp(op, background_prefix, strlen(background_prefix))) {
         if (parent_active || child_checked || lt_child_mode() != 0)
             return sw_error("background team requires an idle native parent launcher", out, cap);
-        return b3_team_dispatch(op, op_len, payload, len, slot, out, cap);
+        return background_team_dispatch(op, op_len, payload, len, slot, out, cap);
     }
     if (is(op, op_len, "manifest") && !slot && !parent_active && !child_checked)
         return sw_manifest(payload, len, out, cap);
@@ -46,7 +46,7 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
     bool build_begin = is(op, op_len, "begin_build");
     if (!parent_active && !child_checked &&
         (scoped_begin || build_begin || (is(op, op_len, "begin") && !slot))) {
-        if (b3_team_busy()) return sw_error("a background team is still active", out, cap);
+        if (background_team_busy()) return sw_error("a background team is still active", out, cap);
         size_t n;
         if (build_begin) {
             char test[257];
@@ -77,7 +77,7 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
         if (!sw_proc_child_check(&board)) return sw_error("invalid swarm worker launch", out, cap);
         child_checked = true;
         if (board) board_fd = CHILD_BOARD_FD;
-        const char *mode = b2_team_child_mode();
+        const char *mode = build_team_child_mode();
         return sw_packet(true, mode, strlen(mode), out, cap);
     }
     if (is(op, op_len, "workspace") && !len && !slot && child_checked && sw_proc_workspace_root())
@@ -101,11 +101,11 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
             is(op, op_len, "build_validate") ? "build_validate" :
             is(op, op_len, "build_tool") ? "build_tool" : NULL;
         if (build_op && builder_ready)
-            return b2_team_child_dispatch(build_op, payload, len, 4, sw_proc_workspace_root(), out, cap);
+            return build_team_child_dispatch(build_op, payload, len, 4, sw_proc_workspace_root(), out, cap);
     }
     if (is(op, op_len, "root_match") && !len && !slot && child_checked) {
         if (!sw_proc_root_match(lt_img_root())) return sw_error("delegated proxy root changed", out, cap);
-        if (*b2_team_child_mode()) {
+        if (*build_team_child_mode()) {
             // The broker may resolve a relative --config during transport
             // startup. Discard its original cwd before enabling any tool.
             const char *workspace = sw_proc_workspace_root();
@@ -119,7 +119,7 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
         return sw_proc_spawn((unsigned)slot, payload, len, board_fd, out, cap);
     if (is(op, op_len, "poll") && parent_active && !len && slot < SWARM_SLOTS)
         return sw_proc_poll((unsigned)slot, out, cap);
-    if (is(op, op_len, "patch_build") && parent_active && !len && slot < B2_TEAM_MEMBER_MAX)
+    if (is(op, op_len, "patch_build") && parent_active && !len && slot < BUILD_TEAM_MEMBER_MAX)
         return sw_proc_patch_build((unsigned)slot, out, cap);
     if (is(op, op_len, "reap") && parent_active && !len && !slot) {
         sw_proc_reap();
@@ -140,9 +140,9 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
     }
     if (is(op, op_len, "board_post") && board_fd >= 0 &&
         ((parent_active && !slot) ||
-         (child_checked && slot && slot <= SWARM_SLOTS && b2_team_board_allowed(true))))
+         (child_checked && slot && slot <= SWARM_SLOTS && build_team_board_allowed(true))))
         return sw_board_post(board_fd, slot, payload, len, out, cap);
-    if (is(op, op_len, "board_read") && !len && child_checked && board_fd >= 0 && b2_team_board_allowed(false))
+    if (is(op, op_len, "board_read") && !len && child_checked && board_fd >= 0 && build_team_board_allowed(false))
         return sw_board_read(board_fd, slot, out, cap);
     return sw_error("invalid native swarm operation", out, cap);
 }

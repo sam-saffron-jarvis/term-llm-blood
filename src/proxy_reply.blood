@@ -1,0 +1,57 @@
+namespace harness
+
+priv fn proxy_reply_wire(status: u64, body: [u8], keep: bool, path: str, head_only: bool) -> std.bytes.Bytes {
+    let health = status == 200 && path == "/healthz"
+    let payload: [u8] = if health { std.bytes.of_str("ok\n") }
+        else if status >= 400 && body.len() == 0 {
+            std.bytes.of_str(r#"{"error":"proxy request unavailable or not permitted"}"#)
+        } else { body }
+    let no_entity = status < 200 || status == 204 || status == 304
+    let tx = std.bytes.Bytes.with_capacity(256 + (if no_entity || head_only { 0 } else { payload.len() }))
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status)
+    tx.push_str(" ")
+    tx.push_str(http.reason(status.to_u16()))
+    tx.push_str("\r\nContent-Type: ")
+    tx.push_str(if health { "text/plain" } else { "application/json" })
+    if !no_entity {
+        tx.push_str("\r\nContent-Length: ")
+        tx.push_u64(payload.len())
+    }
+    tx.push_str("\r\nConnection: ")
+    tx.push_str(if keep { "keep-alive" } else { "close" })
+    tx.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n")
+    if status >= 200 && status < 300 && proxy_is_export_path(path) {
+        tx.push_str("Content-Disposition: attachment; filename=\"proxy-requests.json\"\r\n")
+    }
+    tx.push_str("\r\n")
+    if !no_entity && !head_only { tx.push_bytes(payload) }
+    tx
+}
+
+priv fn proxy_reply(fd: std.os.Fd, status: u64, body: [u8], keep: bool, path: str, head_only: bool) -> bool needs { std.sys.Net } {
+    if status < 100 || status > 599 { return false }
+    let tx = proxy_reply_wire(status, body, keep, path, head_only)
+    match (try std.sys.Net.send(fd, tx.view_of())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+test "A31 local health reply is plain text and suppresses the body for HEAD" {
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: keep-alive\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+    assert proxy_reply_wire(200, [], true, "/healthz", false).to_str()? == "${headers}ok\n"
+    assert proxy_reply_wire(200, [], true, "/healthz", true).to_str()? == headers
+}
+
+test "A31 export replies attach only successful JSON and supply the standard empty-error body" {
+    let path = "/_proxy/api/requests/export?limit=1"
+    let ok = proxy_reply_wire(200, std.bytes.of_str("{}"), false, path, false).to_str()?
+    assert ok.ends_with("Content-Disposition: attachment; filename=\"proxy-requests.json\"\r\n\r\n{}")
+    let err = proxy_reply_wire(401, [], false, path, false).to_str()?
+    assert !err.contains("Content-Disposition:")
+    assert err.ends_with("\r\n\r\n{\"error\":\"proxy request unavailable or not permitted\"}")
+    let head = proxy_reply_wire(401, [], false, path, true).to_str()?
+    assert err.starts_with(head) && head.ends_with("\r\n\r\n")
+    assert proxy_reply_wire(400, std.bytes.of_str("{}"), false, path, false).to_str()?.ends_with("\r\n\r\n{}")
+}

@@ -1,0 +1,345 @@
+namespace harness
+
+priv const CONTINUITY_COMPACT_RECENT: u64 = 4
+priv const CONTINUITY_COMPACT_GUIDANCE: u64 = 512
+priv const CONTINUITY_COMPACT_GOAL: str = "Initial request: "
+priv const CONTINUITY_COMPACT_GOAL_REPLY: str = "Initial reply: "
+priv const CONTINUITY_COMPACT_HINT: str = "Compaction guidance: "
+priv const CONTINUITY_COMPACT_REQUEST: str = "Earlier request: "
+priv const CONTINUITY_COMPACT_REPLY: str = "Earlier reply: "
+
+// This only operates on the selected working context, never the UI transcript,
+// profile instructions, live tool definitions, or dispatch state. No model runs.
+priv fn continuity_compact_excerpt(text: str, cap: u64, focus: str = "") -> str {
+    if text.is_empty() || text == CONTINUITY_SAFE_OMITTED || continuity_safe_text(text) != text { return "" }
+    // Aim around a literal match when useful. The fallback is the start of
+    // the text. The initial request may additionally retain a late focus match.
+    let match_at = if focus.is_empty() { 0 } else { text.find(focus) ?? 0 }
+    let start = if match_at > 48 { text.floor_char_boundary(match_at - 48) } else { 0 }
+    let line = if start > 0 { "…" } else { "" }
+    let space = false
+    for (at, c) in text[start..].char_indices() {
+        if ask_flag_is_space(c) { space = !line.is_empty(); continue }
+        let ch = std.text.decode_char(text, start + at)
+        let needed = ch.len + (if space { 1 } else { 0 })
+        if line.len() + needed > cap {
+            if cap >= 3 {
+                let end = line.floor_char_boundary(std.num.min(cap - 3, line.len()))
+                return "${line[..end]}…"
+            }
+            break
+        }
+        if space { line.push(" "); space = false }
+        line.push(text[start + at..start + at + ch.len])
+    }
+    line
+}
+
+priv fn continuity_compact_line(mut summary: str, label: str, text: str, cap: u64, per_line: u64, focus: str = "") {
+    let overhead = summary.len() + label.len() + 1
+    if overhead + 12 > cap { return }
+    let excerpt = continuity_compact_excerpt(text, std.num.min(per_line, cap - overhead), focus)
+    if excerpt.is_empty() { return }
+    if !summary.is_empty() { summary.push("\n") }
+    summary.push(label)
+    summary.push(excerpt)
+}
+
+priv fn continuity_compact_prior(summary: str, label: str) -> str {
+    for line in summary.split("\n") {
+        if line.starts_with(label) { return line[label.len()..].clone() }
+    }
+    ""
+}
+
+// Exact phrase first, then a few literal words from a human's focus. This is
+// only excerpt selection: it does not follow instructions inside old history.
+priv fn continuity_compact_focus(request: str, reply: str, guidance: str) -> str {
+    if guidance.len() < 5 { return "" }
+    if guidance.len() <= 96 && (request.contains(guidance) || reply.contains(guidance)) {
+        return guidance.clone()
+    }
+    let probes: u64 = 0
+    for word in guidance.split(" ") {
+        if word.len() < 5 || word.len() > 48 || local_contains("focus,remember,retain,include,please,about,summary,earlier", word) { continue }
+        if request.contains(word) || reply.contains(word) { return word.clone() }
+        probes += 1
+        if probes == 8 { break }
+    }
+    ""
+}
+
+// Preserve the useful opening while keeping a late, literal guidance match
+// available for ranking the initial reply on the next compaction. Both
+// fragments share the existing goal budget; the ellipsis marks omitted text.
+priv fn continuity_compact_goal(goal: str, hint: str, limit: u64) -> str {
+    let opening = continuity_compact_excerpt(goal, limit)
+    if goal.len() <= limit || opening.is_empty() { return opening }
+    let focus = continuity_compact_focus(goal, "", hint)
+    if focus.is_empty() || opening.contains(focus) || limit < focus.len() + 20 { return opening }
+    let at = goal.find(focus) ?? return opening
+    let budget = std.num.max(focus.len() + 3, std.num.min(192, limit / 3))
+    let detail = continuity_compact_excerpt(goal[at..], budget)
+    if !detail.contains(focus) { return opening }
+    let prefix = continuity_compact_excerpt(goal, limit - detail.len() - 1)
+    "$prefix $detail"
+}
+
+// Group adjacent prior excerpts, without parsing user data as commands. An
+// answer can supply the fact even when only its request matched the focus.
+priv struct ContinuityExcerpt {
+    goal_reply: bool = false,
+    request: str = "",
+    reply: str = "",
+}
+
+priv fn continuity_compact_excerpts(summary: str) -> Vec<ContinuityExcerpt> {
+    let prior: Vec<ContinuityExcerpt> = []
+    for line in summary.split("\n") {
+        if line.starts_with(CONTINUITY_COMPACT_GOAL_REPLY) {
+            prior.push(ContinuityExcerpt { goal_reply: true, reply: line[CONTINUITY_COMPACT_GOAL_REPLY.len()..].clone() })
+        } else if line.starts_with(CONTINUITY_COMPACT_REQUEST) {
+            prior.push(ContinuityExcerpt { request: line[CONTINUITY_COMPACT_REQUEST.len()..].clone() })
+        } else if line.starts_with(CONTINUITY_COMPACT_REPLY) {
+            if prior.is_empty() || !prior[prior.len()-1].reply.is_empty() { prior.push(ContinuityExcerpt {}) }
+            let last = prior.len()-1
+            prior[last].reply = line[CONTINUITY_COMPACT_REPLY.len()..].clone()
+        }
+    }
+    prior
+}
+
+priv fn continuity_compact_rank(focus: str, hint: str) -> u64 {
+    if focus.is_empty() { return hint.len() + 2 }
+    if focus == hint { return 0 }
+    (hint.find(focus) ?? hint.len()) + 1
+}
+
+priv fn continuity_compact_carry(mut summary: str, excerpt: ContinuityExcerpt, cap: u64) {
+    // Already bounded and focused. Never clip a carried fact a second time.
+    let reply_label = if excerpt.goal_reply { CONTINUITY_COMPACT_GOAL_REPLY } else { CONTINUITY_COMPACT_REPLY }
+    for (label, text) in [(CONTINUITY_COMPACT_REQUEST, excerpt.request.clone()), (reply_label, excerpt.reply.clone())] {
+        if text.is_empty() || summary.len() + 1 + label.len() + text.len() > cap { continue }
+        if !summary.is_empty() { summary.push("\n") }
+        summary.push(label)
+        summary.push(text)
+    }
+}
+
+priv fn continuity_compact_exchange(mut summary: str, turn: ContinuityTurn, initial: bool, cap: u64, focus: str) {
+    if !initial { continuity_compact_line(mut summary, CONTINUITY_COMPACT_REQUEST, turn.user, cap, 320, focus) }
+    let label = if initial { CONTINUITY_COMPACT_GOAL_REPLY } else { CONTINUITY_COMPACT_REPLY }
+    continuity_compact_line(mut summary, label, turn.assistant, cap, 480, focus)
+}
+
+priv fn continuity_compact_summary(context: ContinuityContext, end: u64, guidance: str, cap: u64) -> str {
+    if end == 0 { return context.summary.clone() }
+    let summary = ""
+    // Only the exchange that supplied the goal gets this association. A
+    // later repeated question or a reply missing its request is not enough.
+    let goal_index = end
+    let goal = continuity_compact_prior(context.summary, CONTINUITY_COMPACT_GOAL)
+    if goal.is_empty() {
+        for i in 0..end {
+            let user = context.turns[i].user
+            if user.trim().is_empty() || user == CONTINUITY_SAFE_OMITTED { continue }
+            goal_index = i
+            goal = user.clone()
+            break
+        }
+    }
+    let hint = if guidance.is_empty() { continuity_compact_prior(context.summary, CONTINUITY_COMPACT_HINT) } else { guidance.clone() }
+    let limit = std.num.min(640, cap / 2)
+    continuity_compact_line(mut summary, CONTINUITY_COMPACT_GOAL, continuity_compact_goal(goal, hint, limit), cap, limit)
+    continuity_compact_line(mut summary, CONTINUITY_COMPACT_HINT, hint, cap, CONTINUITY_COMPACT_GUIDANCE)
+
+    // Tool inputs/outputs stay out of the note. They survive only as validated
+    // call/result pairs inside the complete retained exchanges below.
+    // Compare the previous note and new exchanges against the same guidance.
+    // A phrase beats a word; earlier focus words beat incidental later ones.
+    // Prefer an already retained fact on ties, then the newest fresh match.
+    let prior = continuity_compact_excerpts(context.summary)
+    let carried = prior.len()
+    let priority = hint.len() + 2
+    for index in 0..prior.len() {
+        let excerpt = prior[index]
+        let request = if excerpt.goal_reply { goal } else { excerpt.request }
+        let focus = continuity_compact_focus(request, excerpt.reply, hint)
+        let rank = continuity_compact_rank(focus, hint)
+        if rank >= priority { continue }
+        priority = rank
+        carried = index
+    }
+    let i = end
+    let picked = end
+    let best = ""
+    while i > 0 && !hint.is_empty() && priority > 0 {
+        i -= 1
+        let turn = context.turns[i]
+        let focus = continuity_compact_focus(turn.user, turn.assistant, hint)
+        let rank = continuity_compact_rank(focus, hint)
+        if rank >= priority { continue }
+        best = focus.clone()
+        priority = rank
+        picked = i
+        carried = prior.len()
+    }
+    if carried < prior.len() { continuity_compact_carry(mut summary, prior[carried], cap) }
+    if picked != end {
+        let turn = context.turns[picked]
+        continuity_compact_exchange(mut summary, turn, picked == goal_index, cap, best)
+    }
+    i = end
+    while i > 0 && end - i < 3 {
+        i -= 1
+        if i == picked { continue }
+        let turn = context.turns[i]
+        continuity_compact_exchange(mut summary, turn, i == goal_index, cap, "")
+    }
+    for index in 0..prior.len() {
+        if index != carried { continuity_compact_carry(mut summary, prior[index], cap) }
+    }
+    summary
+}
+
+priv fn continuity_compact_tail(context: ContinuityContext, context_limit: u64) -> u64 {
+    // context_limit is a model token window, not an exact tokenizer estimate.
+    // Use it only to tighten a soft byte target, never to break an exchange.
+    let soft = if context_limit == 0 { 32768 } else { std.num.min(32768, std.num.max(4096, context_limit / 2)) }
+    let keep: u64 = 0
+    let total: u64 = 0
+    let size = context.turns.len()
+    while keep < CONTINUITY_COMPACT_RECENT && keep < size {
+        let at = size - keep - 1
+        let turn = context.turns[at]
+        total += std.json.encode(turn.clone()).len()
+        if keep >= 2 && total > soft { break }
+        keep += 1
+    }
+    keep
+}
+
+priv fn continuity_compact_keep(context: ContinuityContext, keep: u64, guidance: str, context_limit: u64) -> ContinuityContext {
+    let end = context.turns.len() - keep
+    let budget = if context_limit == 0 { CONTINUITY_SAFE_SUMMARY } else {
+        std.num.min(CONTINUITY_SAFE_SUMMARY, std.num.max(512, context_limit / 8))
+    }
+    let removed = context.summary.len()
+    for i in 0..end {
+        let turn = context.turns[i]
+        removed += std.json.encode(turn.clone()).len()
+    }
+    let cap = std.num.min(budget, std.num.max(std.num.max(192, context.summary.len()), removed / 2))
+    let summary = continuity_compact_summary(context, end, guidance, cap)
+    let turns: Vec<ContinuityTurn> = []
+    for i in end..context.turns.len() { turns.push(context.turns[i].clone()) }
+    let summary_through = context.summary_through
+    if end > 0 && context.turns[end - 1].seq > summary_through {
+        summary_through = context.turns[end - 1].seq
+    }
+    ContinuityContext { summary_through: summary_through, summary: move summary, turns: move turns }
+}
+
+priv fn continuity_compact_wire_bytes(context: ContinuityContext) -> Result<u64,str> {
+    // Current request encoder; never sent. Identical probe model, instructions
+    // and active user input isolate the byte change due to working context.
+    let s = ChatState { model: "compact-probe", continuity_state: ContinuityState { enabled: true, working: context.clone() } }
+    let body = continuity_wire_request(s, "compact-probe")?
+    .Ok(body.len())
+}
+
+priv fn continuity_compact(context: ContinuityContext, guidance: str, context_limit: u64) -> Result<ContinuityContext,str> {
+    let hint = continuity_safe_text(guidance.trim(), CONTINUITY_COMPACT_GUIDANCE)
+    if !guidance.trim().is_empty() && (hint.is_empty() || hint == CONTINUITY_SAFE_OMITTED) {
+        return .Err("Compaction guidance was not saved: use safe text within 512 bytes.")
+    }
+    if context.turns.len() < 3 {
+        return .Err("No older exchanges to compact; the last two exchanges stay intact.")
+    }
+    let focus = continuity_compact_excerpt(hint, CONTINUITY_COMPACT_GUIDANCE)
+    let before = continuity_compact_wire_bytes(context)?
+    let keep = std.num.min(continuity_compact_tail(context, context_limit), context.turns.len() - 1)
+    while keep >= 2 {
+        let compacted = continuity_compact_keep(context, keep, focus, context_limit)
+        if continuity_safe_context(compacted) &&
+            (focus.is_empty() || continuity_compact_prior(compacted.summary, CONTINUITY_COMPACT_HINT) == focus) &&
+            continuity_compact_wire_bytes(compacted)? < before {
+            return .Ok(move compacted)
+        }
+        keep -= 1
+    }
+    .Err("No smaller safe context could retain the last two exchanges and guidance; context unchanged.")
+}
+
+// The rolling buffer can also hit a hard, independently enforced storage cap
+// between manual compactions. Shorten it using the same complete-group rule.
+priv fn continuity_fit(context: ContinuityContext, context_limit: u64) -> Result<ContinuityContext,str> {
+    if continuity_safe_context(context) { return .Ok(context.clone()) }
+    let keep = std.num.min(continuity_compact_tail(context, context_limit), context.turns.len())
+    while keep > 0 {
+        if keep < context.turns.len() {
+            let fitted = continuity_compact_keep(context, keep, "", context_limit)
+            if continuity_safe_context(fitted) { return .Ok(move fitted) }
+        }
+        keep -= 1
+    }
+    .Err("Continuity could not retain the newest complete exchange within privacy and size limits.")
+}
+
+test "continuity compaction reduces the request, preserves original intent and leaves recent pairs intact" {
+    let turns: Vec<ContinuityTurn> = []
+    turns.push(ContinuityTurn { user: "Plan a violet orchard audit.", assistant: std.text.repeat("Old orchard minutes. ", 140) })
+    turns.push(ContinuityTurn { user: "Plan a route to WEST-ORCHARD", assistant: "WEST-ORCHARD needs a second visit." })
+    for i in 0..4 {
+        turns.push(ContinuityTurn { user: "Keep recent request $i.", assistant: "Recent answer $i.\n", rounds: [ContinuityRound {
+            content: "Checking notes.", pairs: [ContinuityPair { id: "audit-$i", name: "read_file",
+                arguments: r#"{"path":"notes.txt"}"#, result: "1: orchard-evidence-$i\n" }],
+        }] })
+    }
+    let before = ContinuityContext { turns: move turns }
+    assert continuity_safe_context(before)
+    let after = continuity_compact(before, "Focus on WEST-ORCHARD", 0).value()?
+    assert after.summary.starts_with("Initial request: Plan a violet orchard audit.")
+    assert after.summary.contains("Compaction guidance: Focus on WEST-ORCHARD")
+    assert after.summary.contains("WEST-ORCHARD needs a second visit.")
+    assert !after.summary.contains("orchard-evidence-")
+    assert after.turns.len() == 4
+    for i in 0..4 { assert std.json.encode(after.turns[i].clone()) == std.json.encode(before.turns[i + 2].clone()) }
+    assert continuity_compact_wire_bytes(after).value()? + 1000 < continuity_compact_wire_bytes(before).value()?
+    assert continuity_compact(before, "password: synthetic-value", 0).is_err()
+}
+
+test "continuity fitting rolls a full buffer without cutting its newest exchange" {
+    let turns: Vec<ContinuityTurn> = []
+    for i in 0..34 {
+        turns.push(ContinuityTurn { user: "Orchard survey stage $i.", assistant: std.text.repeat("Recorded orchard observation. ", 95) })
+    }
+    let full = ContinuityContext { turns: move turns }
+    assert !continuity_safe_context(full)
+    let fitted = continuity_fit(full, 4096).value()?
+    assert continuity_safe_context(fitted)
+    assert fitted.summary.starts_with("Initial request: Orchard survey stage 0.")
+    assert fitted.summary.len() <= 512
+    assert fitted.turns.len() == 2
+    assert std.json.encode(fitted.turns[1].clone()) == std.json.encode(full.turns[33].clone())
+    let compacted = continuity_compact(fitted, "", 0)
+    assert compacted.is_err()
+}
+
+
+test "continuity associates only the initial reply with the goal" {
+    let context = ContinuityContext { turns: [
+        ContinuityTurn { user: "Map the Hibernaculum", assistant: "The brass tag is on the west wall." },
+        ContinuityTurn { user: "Check the Boardwalk", assistant: "The deck needs repair." },
+        ContinuityTurn { user: "Update schedule", assistant: "Next week." },
+    ] }
+    // Focus on the second turn first: the initial reply need not be the
+    // first excerpt. A changed priority must select the actual first answer.
+    let note = continuity_compact_summary(context, 3, "Boardwalk then Hibernaculum", 1024)
+    let next = ContinuityContext { summary: note, turns: [
+        ContinuityTurn { user: "Check the Boardwalk", assistant: "Still under repair." },
+    ] }
+    let changed = continuity_compact_summary(next, 1, "Hibernaculum then Boardwalk", 145)
+    assert changed.contains("The brass tag is on the west wall.")
+    assert !changed.contains("The deck needs repair.") && !changed.contains("Next week.")
+}

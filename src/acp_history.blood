@@ -1,0 +1,150 @@
+namespace harness
+
+priv const ACP_HISTORY_INVALID: str = "invalid agy ACP chat history"
+
+priv fn acp_history(body: str) -> Result<(str,str),str> {
+    acp_history_decode(body) catch { _ => .Err(ACP_HISTORY_INVALID) }
+}
+
+priv fn acp_history_identifier(text: str) -> bool {
+    !text.is_empty() && text.trim() == text && !text.contains("\0")
+}
+
+// The Go adapter emits text parts with role-specific separators. Tool results
+// come from that adapter as one concatenated string, with no part separators.
+priv fn acp_history_content(value: std.json.Cursor, role: str) -> Result<str,str> fails { std.json.Bad } {
+    let separator = match role { "system" => "\n\n", "tool" => "", _ => "\n" }
+    let out = ""
+    if value.kind()? == .Str {
+        let text = value.as_str()?
+        if text.contains("\0") { return .Err(ACP_HISTORY_INVALID) }
+        if role == "system" && text.is_empty() { return .Ok(out) }
+        out.push(text)
+        out.push(separator)
+    } else if value.kind()? == .Array {
+        let parts = value.clone()
+        let seen = false
+        while (parts.next_elem()?) is .Some(part) {
+            seen = true
+            if part.kind()? != .Object || part.field("type")?.as_str()? != "text" {
+                return .Err(ACP_HISTORY_INVALID)
+            }
+            let text = part.field("text")?.as_str()?
+            if text.contains("\0") { return .Err(ACP_HISTORY_INVALID) }
+            if role == "system" && text.is_empty() { continue }
+            out.push(text)
+            out.push(separator)
+        }
+        if !seen { return .Err(ACP_HISTORY_INVALID) }
+    } else { return .Err(ACP_HISTORY_INVALID) }
+    .Ok(out)
+}
+
+priv fn acp_history_decode(body: str) -> Result<(str,str),str> fails { std.json.Bad } {
+    let (syntax_error, _) = tool_args_json_error(body)
+    if !syntax_error.is_empty() { return .Err(ACP_HISTORY_INVALID) }
+    let request = std.json.Cursor.new(body)
+    if request.kind()? != .Object || !oc_assistant_unique(request)? { return .Err(ACP_HISTORY_INVALID) }
+    // Definitions are projected separately by the MCP adapter, not from history.
+    if (request.opt_field("tools")?) is .Some(tools) && tools.kind()? != .Array && tools.kind()? != .Null {
+        return .Err(ACP_HISTORY_INVALID)
+    }
+    let messages = request.field("messages")?
+    if messages.kind()? != .Array { return .Err(ACP_HISTORY_INVALID) }
+    let system = ""
+    let prompt = ""
+    // A blank stored name denotes a completed call; identifiers may be reused
+    // after a receipt, as in the Go adapter, but not while a call is pending.
+    let pending: Map<str,str> = Map.new()
+    while (messages.next_elem()?) is .Some(message) {
+        if message.kind()? != .Object { return .Err(ACP_HISTORY_INVALID) }
+        let role = message.field("role")?.as_str()?
+        if role != "system" && role != "developer" && role != "user" && role != "assistant" && role != "tool" {
+            return .Err(ACP_HISTORY_INVALID)
+        }
+        let has_content = false
+        let text = ""
+        if (message.opt_field("content")?) is .Some(content) && content.kind()? != .Null {
+            let .Ok(decoded) = acp_history_content(content, role)? else { return .Err(ACP_HISTORY_INVALID) }
+            text = move decoded
+            has_content = true
+        }
+        if !has_content && role != "assistant" { return .Err(ACP_HISTORY_INVALID) }
+
+        let calls_text = ""
+        if (message.opt_field("tool_calls")?) is .Some(items) && items.kind()? != .Null {
+            let calls = items.clone()
+            if calls.kind()? != .Array { return .Err(ACP_HISTORY_INVALID) }
+            while (calls.next_elem()?) is .Some(call) {
+                if role != "assistant" || call.kind()? != .Object || call.field("type")?.as_str()? != "function" {
+                    return .Err(ACP_HISTORY_INVALID)
+                }
+                let id = call.field("id")?.as_str()?
+                let function = call.field("function")?
+                let name = function.field("name")?.as_str()?
+                if !acp_history_identifier(id) || !acp_history_identifier(name) || !(pending.lookup_str(id) ?? "").is_empty() {
+                    return .Err(ACP_HISTORY_INVALID)
+                }
+                let raw = function.field("arguments")?.as_str()?
+                let args = if raw.trim().is_empty() { "{}" } else { raw.clone() }
+                let (args_error, _) = tool_args_json_error(args)
+                if !args_error.is_empty() || !oc_assistant_unique(std.json.Cursor.new(args))? {
+                    return .Err(ACP_HISTORY_INVALID)
+                }
+                let id_json = std.json.encode(id)
+                let name_json = std.json.encode(name)
+                calls_text.push("{\"id\":$id_json,\"name\":$name_json,\"arguments\":$args}\n")
+                pending.insert(id.clone(), name.clone())
+            }
+        }
+        if role == "system" {
+            system.push(text)
+            continue
+        }
+        if !has_content && calls_text.is_empty() { return .Err(ACP_HISTORY_INVALID) }
+        if role != "user" { prompt.push("\n[replayed $role]\n") }
+        if role == "tool" {
+            let id = message.field("tool_call_id")?.as_str()?
+            let name = pending.lookup_str(id) ?? ""
+            if name.is_empty() { return .Err(ACP_HISTORY_INVALID) }
+            if (message.opt_field("name")?) is .Some(label) && label.kind()? != .Null {
+                let explicit = label.as_str()?
+                if !explicit.is_empty() && explicit != name { return .Err(ACP_HISTORY_INVALID) }
+            }
+            let id_json = std.json.encode(id)
+            let name_json = std.json.encode(name)
+            prompt.push("{\"id\":$id_json,\"name\":$name_json}\n")
+            pending.insert(id.clone(), "")
+        }
+        prompt.push(text)
+        prompt.push(calls_text)
+        // Stateless ACP cannot read Go spill files. Fail instead of dropping
+        // history or forwarding a prompt the peer cannot accept.
+        if prompt.len() > 150000 { return .Err("agy ACP chat history exceeds prompt limit") }
+    }
+    if prompt.is_empty() { return .Err(ACP_HISTORY_INVALID) }
+    let encoded = std.json.encode(prompt)
+    .Ok((system, "[{\"type\":\"text\",\"text\":$encoded}]"))
+}
+
+test "agy ACP history retains text roles, exact arguments, and tool receipt IDs" {
+    let body = r#"{"messages":[{"role":"system","content":[{"type":"text","text":"rules"},{"type":"text","text":""}]},{"role":"developer","content":"policy"},{"role":"user","content":[{"type":"text","text":"start"},{"type":"text","text":"雪"}]},{"role":"system","content":"more"},{"role":"assistant","content":"checking","reasoning_content":"not replayed","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{ \"n\":1e+02 }"}}]},{"role":"tool","tool_call_id":"call-\u0031","content":[{"type":"text","text":"receipt"},{"type":"text","text":"!"}]}],"tools":[]}"#
+    let (system, blocks) = acp_history(body).value()?
+    assert system == "rules\n\nmore\n\n"
+    let items = std.json.Cursor.new(blocks)
+    let .Some(block) = items.next_elem()? else { assert false; return }
+    assert block.field("type")?.as_str()? == "text"
+    assert block.field("text")?.as_str()? == "\n[replayed developer]\npolicy\nstart\n雪\n\n[replayed assistant]\nchecking\n{\"id\":\"call-1\",\"name\":\"lookup\",\"arguments\":{ \"n\":1e+02 }}\n\n[replayed tool]\n{\"id\":\"call-1\",\"name\":\"lookup\"}\nreceipt!"
+    assert items.next_elem()?.is_none()
+}
+
+test "agy ACP history rejects malformed, ambiguous, and nontext content" {
+    for body in ["{} {}", r#"{"messages":[]}"#, r#"{"messages":[],"m\u0065ssages":[]}"#,
+                 r#"{"messages":[{"role":"user","content":"x"}],"tools":{}}"#,
+                 r#"{"messages":[{"role":"assistant","content":null}]}"#,
+                 r#"{"messages":[{"role":"tool","tool_call_id":"missing","content":"receipt"}]}"#,
+                 r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}"#,
+                 r#"{"messages":[{"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup","arguments":"{\"a\":1,\"\\u0061\":2}"}}]}]}"#] {
+        assert acp_history(body) == .Err(ACP_HISTORY_INVALID)
+    }
+}

@@ -1,9 +1,9 @@
 #define _GNU_SOURCE
 #include "swarm_native.h"
-#include "b1_read.h"
-#include "b2_copy.h"
-#include "b2_team.h"
-#include "b3_steer.h"
+#include "workspace_read.h"
+#include "build_copy.h"
+#include "build_team.h"
+#include "background_steer.h"
 #include "lt.h"
 
 #include <errno.h>
@@ -31,7 +31,7 @@
 
 enum {
     SLOT_COUNT = 128, JOB_MAX = 1024 * 1024, PACKET_MAX = 64 * 1024,
-    ROOT_MAX = 2048, BOARD_FD = 3, WORKSPACE_FD = 4, FIRST_TEMP_FD = B3_STEER_FD + 1,
+    ROOT_MAX = 2048, BOARD_FD = 3, WORKSPACE_FD = 4, FIRST_TEMP_FD = BACKGROUND_STEER_FD + 1,
     SIZE_SEALS = F_SEAL_SEAL | F_SEAL_GROW | F_SEAL_SHRINK,
     INPUT_SEALS = SIZE_SEALS | F_SEAL_WRITE,
     EXEC_FAILED = 127,
@@ -42,7 +42,7 @@ struct swarm_slot {
     int output;
     size_t len;
     bool eof, build_started, build_done, bad_packet;
-    b2_copy *copy;
+    build_copy *copy;
     int evidence_fd;
     uint8_t packet[PACKET_MAX];
 };
@@ -93,7 +93,7 @@ static void release_slot(struct swarm_slot *slot) {
 static void release_build(struct swarm_slot *slot) {
     if (slot->evidence_fd >= 0) close(slot->evidence_fd);
     slot->evidence_fd = -1;
-    b2_copy_free(slot->copy);
+    build_copy_free(slot->copy);
     slot->copy = NULL;
     slot->build_done = false;
 }
@@ -119,7 +119,7 @@ static bool sigchld_safe(void) {
 /* The original path and descriptor were captured before consent. Never
  * reopen by name to repair a missing or replaced approved root. */
 static int pin_workspace(int workspace, char *root, size_t cap) {
-    const char *approved = b1_workspace_root(workspace);
+    const char *approved = workspace_read_root(workspace);
     if (!approved || strlen(approved) >= cap || !lt_child_root_valid(workspace, approved)) return -1;
     int pin = fcntl(workspace, F_DUPFD_CLOEXEC, FIRST_TEMP_FD);
     if (pin >= 0) memcpy(root, approved, strlen(approved) + 1);
@@ -154,7 +154,7 @@ size_t sw_proc_begin(const char *root, int workspace, uint8_t *out, size_t cap) 
 
 size_t sw_proc_begin_build(const char *root, int workspace, const char *test,
                            uint8_t *out, size_t cap) {
-    if (workspace < 0 || !b2_team_test_valid(test))
+    if (workspace < 0 || !build_team_test_valid(test))
         return sw_error("invalid approved builder scope", out, cap);
     size_t n = sw_proc_begin(root, workspace, out, cap);
     if (!n || out[0] != '+') return n;
@@ -166,7 +166,7 @@ size_t sw_proc_begin_build(const char *root, int workspace, const char *test,
         (void)sw_proc_stop(out, cap);
         return sw_error("approved builder workspace is unavailable", out, cap);
     }
-    if (b2_copy_create_at(workspace_fd, parent_workspace_root, &slots[0].copy, error, sizeof error) < 0) {
+    if (build_copy_create_at(workspace_fd, parent_workspace_root, &slots[0].copy, error, sizeof error) < 0) {
         (void)sw_proc_stop(out, cap);
         return sw_error(error, out, cap);
     }
@@ -245,7 +245,7 @@ static char **worker_env(char *owner, char *root, char *board, char *workspace, 
     for (size_t i = 0; i < count; i++) {
         if (!strncmp(environ[i], "TERM_LLM_CHILD", sizeof("TERM_LLM_CHILD") - 1) ||
             !strncmp(environ[i], "TERM_LLM_SWARM_", sizeof("TERM_LLM_SWARM_") - 1) ||
-            !strncmp(environ[i], B3_STEER_ENV "=", sizeof(B3_STEER_ENV))) continue;
+            !strncmp(environ[i], BACKGROUND_STEER_ENV "=", sizeof(BACKGROUND_STEER_ENV))) continue;
         // The builder broker needs only trusted proxy TLS/guard settings.
         // The separately sandboxed test receives none of these settings.
         if (test && strncmp(environ[i], "HOME=", 5) &&
@@ -261,7 +261,7 @@ static char **worker_env(char *owner, char *root, char *board, char *workspace, 
     env[n++] = board;
     if (workspace) env[n++] = workspace;
     if (test) env[n++] = test;
-    if (steering) env[n] = B3_STEER_ENV "=1";
+    if (steering) env[n] = BACKGROUND_STEER_ENV "=1";
     return env;
 }
 
@@ -277,14 +277,14 @@ static void worker_exec(pid_t owner, int input, int output, int quiet, int board
         close(BOARD_FD);
     }
     if (workspace >= 0 && dup2(workspace, WORKSPACE_FD) < 0) _exit(EXEC_FAILED);
-    if (evidence >= 0 && dup2(evidence, B2_TEAM_EVIDENCE_FD) < 0) _exit(EXEC_FAILED);
+    if (evidence >= 0 && dup2(evidence, BUILD_TEAM_EVIDENCE_FD) < 0) _exit(EXEC_FAILED);
     if (steer >= 0) {
-        if (dup2(steer, B3_STEER_FD) < 0) _exit(EXEC_FAILED);
+        if (dup2(steer, BACKGROUND_STEER_FD) < 0) _exit(EXEC_FAILED);
         if (workspace < 0) close(WORKSPACE_FD);
-        close(B2_TEAM_EVIDENCE_FD);
+        close(BUILD_TEAM_EVIDENCE_FD);
     }
-    unsigned first_close = steer >= 0 ? FIRST_TEMP_FD : evidence >= 0 ? B3_STEER_FD :
-        workspace >= 0 ? B2_TEAM_EVIDENCE_FD : WORKSPACE_FD;
+    unsigned first_close = steer >= 0 ? FIRST_TEMP_FD : evidence >= 0 ? BACKGROUND_STEER_FD :
+        workspace >= 0 ? BUILD_TEAM_EVIDENCE_FD : WORKSPACE_FD;
     if (close_range(first_close, UINT_MAX, 0) < 0) _exit(EXEC_FAILED);
 
     struct sigaction defaults = {.sa_handler = SIG_DFL};
@@ -310,12 +310,12 @@ static bool spawn_slot(struct swarm_slot *slot, const uint8_t *job, size_t len,
     int input = -1, quiet = -1, board = -1, steer = -1, pipefd[2] = {-1, -1};
     char owner_env[64], root_env[sizeof(SW_ROOT) + ROOT_MAX];
     char workspace_env[sizeof(SW_WORKSPACE_ROOT) + PATH_MAX];
-    char test_env[sizeof(B2_TEAM_TEST_ENV) + sizeof parent_test];
+    char test_env[sizeof(BUILD_TEAM_TEST_ENV) + sizeof parent_test];
     char **env = NULL;
     pid_t owner = getpid(), pid = -1;
     snprintf(owner_env, sizeof owner_env, SW_OWNER "=%ld", (long)owner);
     snprintf(root_env, sizeof root_env, SW_ROOT "=%s", root);
-    if (test) snprintf(test_env, sizeof test_env, B2_TEAM_TEST_ENV "=%s", test);
+    if (test) snprintf(test_env, sizeof test_env, BUILD_TEAM_TEST_ENV "=%s", test);
     if (member_workspace >= 0) {
         if (!workspace_root || board_fd < 0 || !lt_child_root_valid(member_workspace, workspace_root) ||
             strlen(workspace_root) >= PATH_MAX) goto done;
@@ -369,19 +369,19 @@ size_t sw_proc_spawn(unsigned index, const uint8_t *job, size_t len, int board_f
     int workspace = workspace_fd;
     const char *workspace_root = parent_workspace_root;
     if (parent_build) {
-        if (index >= B2_TEAM_MEMBER_MAX || slot->build_started || !slots[0].copy ||
+        if (index >= BUILD_TEAM_MEMBER_MAX || slot->build_started || !slots[0].copy ||
             (index != 0 && !slots[0].build_started)) return launch_error(out, cap);
         if (index != 0) {
             char error[192];
             slot->evidence_fd = -1;
-            if (b2_copy_create(b2_copy_baseline_fd(slots[0].copy), &slot->copy, error, sizeof error) < 0)
+            if (build_copy_create(build_copy_baseline_fd(slots[0].copy), &slot->copy, error, sizeof error) < 0)
                 return launch_error(out, cap);
         }
-        if (!slot->copy || (slot->evidence_fd = raise_fd(b2_team_evidence_create())) < 0)
+        if (!slot->copy || (slot->evidence_fd = raise_fd(build_team_evidence_create())) < 0)
             return launch_error(out, cap);
-        workspace = raise_fd(fcntl(b2_copy_workspace_fd(slot->copy), F_DUPFD_CLOEXEC, FIRST_TEMP_FD));
+        workspace = raise_fd(fcntl(build_copy_workspace_fd(slot->copy), F_DUPFD_CLOEXEC, FIRST_TEMP_FD));
         if (workspace < 0) return launch_error(out, cap);
-        workspace_root = b2_copy_workspace(slot->copy);
+        workspace_root = build_copy_workspace(slot->copy);
     }
     bool spawned = spawn_slot(slot, job, len, parent_root, board_fd, workspace,
                               workspace_root, parent_build ? parent_test : NULL, -1);
@@ -522,11 +522,11 @@ void sw_proc_team_free(sw_proc_team *team) {
 }
 
 size_t sw_proc_patch_build(unsigned index, uint8_t *out, size_t cap) {
-    if (!active || broken || !parent_build || index >= B2_TEAM_MEMBER_MAX ||
+    if (!active || broken || !parent_build || index >= BUILD_TEAM_MEMBER_MAX ||
         slots[index].pid || !slots[index].copy || !slots[index].build_done)
         return sw_error("builder evidence unavailable", out, cap);
     struct swarm_slot *slot = &slots[index];
-    size_t n = b2_team_evidence(b2_copy_baseline_fd(slot->copy), b2_copy_workspace_fd(slot->copy),
+    size_t n = build_team_evidence(build_copy_baseline_fd(slot->copy), build_copy_workspace_fd(slot->copy),
                                slot->evidence_fd, out, cap);
     release_build(slot);
     return n;
@@ -588,15 +588,15 @@ bool sw_proc_child_check(bool *board_enabled) {
     if (workspace && (!enabled || strnlen(workspace, sizeof checked_workspace_root) >= sizeof checked_workspace_root ||
         !lt_child_root_valid(WORKSPACE_FD, workspace) || fcntl(WORKSPACE_FD, F_SETFD, FD_CLOEXEC) < 0))
         return false;
-    const char *test = getenv(B2_TEAM_TEST_ENV);
+    const char *test = getenv(BUILD_TEAM_TEST_ENV);
     if (test) {
         struct stat input;
         if (!workspace || fstat(STDIN_FILENO, &input) < 0 ||
-            !b2_team_child_init(STDIN_FILENO, (size_t)input.st_size, B2_TEAM_EVIDENCE_FD, test))
+            !build_team_child_init(STDIN_FILENO, (size_t)input.st_size, BUILD_TEAM_EVIDENCE_FD, test))
             return false;
     }
-    if (getenv(B3_STEER_ENV) && (!enabled || test)) return false;
-    if (!b3_steer_child_attach() || getppid() != parent) return false;
+    if (getenv(BACKGROUND_STEER_ENV) && (!enabled || test)) return false;
+    if (!background_steer_child_attach() || getppid() != parent) return false;
     if (workspace) memcpy(checked_workspace_root, workspace, strlen(workspace) + 1);
     memcpy(checked_root, root, strlen(root) + 1);
     checked = true;

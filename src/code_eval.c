@@ -1,5 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
-#include "b4b_rpc.h"
+#include "code_bridge_rpc.h"
 #include "vendor/quickjs/quickjs.h"
 #include "code_prelude.h"
 

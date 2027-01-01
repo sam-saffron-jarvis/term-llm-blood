@@ -1,0 +1,71 @@
+namespace harness
+
+priv const ACP_BAD_PROPOSAL: str = "invalid agy tool proposal"
+
+// The caller supplies the pending permission name and a safe, unique call ID.
+// This only stages the proposal. The caller must close ACP before Guardian sees it.
+priv fn acp_proposal(mut stream: AskStream, params: str, sid: str, name: str, call_id: str) -> Result<bool,str> {
+    if stream.done || stream.stopped || !stream.turn.tool_calls.is_empty() ||
+        sid.is_empty() || name.is_empty() || call_id.is_empty() {
+        return .Err(ACP_BAD_PROPOSAL)
+    }
+    acp_proposal_decode(mut stream, params, sid, name, call_id) catch { _ => .Err(ACP_BAD_PROPOSAL) }
+}
+
+priv fn acp_proposal_decode(mut stream: AskStream, params: str, sid: str, name: str, call_id: str) -> Result<bool,str> fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(params)
+    let .Some(root) = docs.next_doc()? else { return .Err(ACP_BAD_PROPOSAL) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(ACP_BAD_PROPOSAL)
+    }
+    let meta = root.field("_meta")?
+    let args = root.field("arguments")?
+    if root.field("name")?.as_str()? != name || meta.kind()? != .Object ||
+        meta.field("antigravity.google/conversation_id")?.as_str()? != sid || args.kind()? != .Object {
+        return .Err(ACP_BAD_PROPOSAL)
+    }
+
+    let event = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","id":"#
+    event.push(std.json.encode(call_id))
+    event.push(r#", "function":{"name":"#)
+    event.push(std.json.encode(name))
+    event.push(r#", "arguments":"#)
+    event.push(std.json.encode(std.text.from_utf8_slice(args.raw()?)?))
+    event.push(r#"}}]},"finish_reason":"tool_calls"}]}"#)
+    if ask_event(mut stream, event).is_err() { return .Err(ACP_BAD_PROPOSAL) }
+    ask_event(mut stream, "[DONE]")
+}
+
+test "agy proposal stages one completed tool call with original args and supplied id" {
+    let stream = AskStream {}
+    let args = r#"{"command":"echo \"雪\"","nested":[{"n":1e+02}]}"#
+    let params = "{\"name\":\"shell\",\"_meta\":{\"antigravity.google/conversation_id\":\"s1\"},\"arguments\":$args}"
+    assert acp_proposal(mut stream, params, "s1", "shell", "agy_1") == .Ok(false)
+    assert stream.done && stream.stopped && stream.turn.finish_reason == "tool_calls"
+    assert stream.turn.tool_calls.len() == 1
+    let tool = stream.turn.tool_calls[0]
+    assert tool.index == .Some(0) && tool.id == "agy_1" && tool.name == "shell" && tool.arguments == args
+    assert acp_proposal(mut stream, params, "s1", "shell", "agy_2").is_err()
+    assert stream.turn.tool_calls.len() == 1
+}
+
+test "agy proposal rejects ambiguous or unmatched params without staging a call" {
+    let valid = r#"{"name":"shell","arguments":{},"_meta":{"antigravity.google/conversation_id":"s1"}}"#
+    let stream = AskStream {}
+    for raw in ["", "[]", "{}", "$valid {}",
+                r#"{"name":"other","arguments":{},"_meta":{"antigravity.google/conversation_id":"s1"}}"#,
+                r#"{"name":"shell","arguments":{},"_meta":{"antigravity.google/conversation_id":"s2"}}"#,
+                r#"{"name":"shell","arguments":{},"_meta":{"antigravity.google/conversation_id":1}}"#,
+                r#"{"name":"shell","arguments":{},"_meta":[]}"#,
+                r#"{"name":"shell","arguments":null,"_meta":{"antigravity.google/conversation_id":"s1"}}"#,
+                r#"{"name":"shell","arguments":"{}","_meta":{"antigravity.google/conversation_id":"s1"}}"#,
+                r#"{"name":"shell","_meta":{"antigravity.google/conversation_id":"s1"}}"#,
+                r#"{"name":"shell","name":"shell","arguments":{},"_meta":{"antigravity.google/conversation_id":"s1"}}"#,
+                r#"{"name":"shell","arguments":{"x":[{"n":0,"\u006e":1}]},"_meta":{"antigravity.google/conversation_id":"s1"}}"#] {
+        assert acp_proposal(mut stream, raw, "s1", "shell", "agy_1") == .Err(ACP_BAD_PROPOSAL)
+    }
+    assert acp_proposal(mut stream, valid, "", "shell", "agy_1").is_err()
+    assert acp_proposal(mut stream, valid, "s1", "", "agy_1").is_err()
+    assert acp_proposal(mut stream, valid, "s1", "shell", "").is_err()
+    assert !stream.done && !stream.stopped && stream.turn.tool_calls.is_empty()
+}

@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
-#include "b7a_events.h"
-#include "b7a_result.h"
-#include "b7a_worker.h"
-#include "b7b_enqueue.h"
+#include "named_job_events.h"
+#include "named_job_result.h"
+#include "named_job_worker.h"
+#include "queued_job_enqueue.h"
 #include "js.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -30,7 +30,7 @@ static struct {
     const char *stop;
     char rid[48];
     struct capture out, err;
-    B7aEvents events;
+    NamedJobEvents events;
 } current;
 static int channel = -1;
 static pid_t private_service_pid;
@@ -132,7 +132,7 @@ static void close_worker_fds(void) {
 static int progress(sqlite3 *db) {
     if (current.progress_fd < 0)
         return 0;
-    int state = b7a_events_drain(&current.events, current.progress_fd, db, current.rid);
+    int state = named_job_events_drain(&current.events, current.progress_fd, db, current.rid);
     if (state)
         close_fd(&current.progress_fd);
     return state < 0 ? -1 : 0;
@@ -156,7 +156,7 @@ static int legacy_config(json_t *opts) {
 
 /* The tools implementation also checks overlap with the live store path,
  * before the self-exec removes the serve process's ambient environment. */
-extern const char *b7a_tools_check_launch(const char *, const char *, const char *);
+extern const char *named_job_tools_check_launch(const char *, const char *, const char *);
 
 static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_scope *scope) {
     json_t *opts = json_object_get(job, "runner_config"), *args = json_object_get(opts, "args");
@@ -169,7 +169,7 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_sc
     if (timeout < 1 || timeout > 86400)
         return -1;
     if (scope && (!current.named || strcmp(cwd, scope->workspace) ||
-                  !b7b_launch_allowed(db, job, cfg)))
+                  !queued_job_launch_allowed(db, job, cfg)))
         return -1;
     if (current.llm) {
         const char *dir = getenv("HOME");
@@ -199,8 +199,8 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_sc
             }
             argv[0] = "term-llm";
             argv[1] = "__b7a-job";
-            input = b7a_worker_input(opts);
-            if (input < 0 || b7a_worker_pipe(events))
+            input = named_job_worker_input(opts);
+            if (input < 0 || named_job_worker_pipe(events))
                 goto done;
         } else {
             const char *m = js_text(opts, "model");
@@ -231,7 +231,7 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_sc
                 return -1;
         }
     }
-    if (b7a_worker_pipe(out) || b7a_worker_pipe(err))
+    if (named_job_worker_pipe(out) || named_job_worker_pipe(err))
         goto done;
 
     pid_t parent = getpid(), pid = fork();
@@ -257,14 +257,14 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_sc
                 snprintf(conf, sizeof conf, "TERM_LLM_CONFIG=%s", cfg);
             }
             /* The private scheduler changed to / at startup. Apply every
-             * existing B7a exclusion there, then enter the pinned root. */
-            if (scope && (b7a_tools_check_launch(cwd, cfg, dbpath) || private_cwd(scope)))
+             * existing job exclusion there, then enter the pinned root. */
+            if (scope && (named_job_tools_check_launch(cwd, cfg, dbpath) || private_cwd(scope)))
                 _exit(69);
-            if (dup2(input, B7A_INPUT_FD) < 0 || dup2(events[1], B7A_PROGRESS_FD) < 0 ||
-                close_range(B7A_FIRST_TEMP_FD, ~0u, 0) ||
+            if (dup2(input, NAMED_JOB_INPUT_FD) < 0 || dup2(events[1], NAMED_JOB_PROGRESS_FD) < 0 ||
+                close_range(NAMED_JOB_FIRST_TEMP_FD, ~0u, 0) ||
                 prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L))
                 _exit(126);
-            if (!scope && b7a_tools_check_launch(cwd, cfg, dbpath))
+            if (!scope && named_job_tools_check_launch(cwd, cfg, dbpath))
                 _exit(69);
         } else if (close_range(3, ~0u, 0))
             _exit(126);
@@ -460,7 +460,7 @@ static int service(int fd, const char *cfg, const struct web_scope *scope, const
     umask(077);
     if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
         return 1;
-    sqlite3 *db = scope ? b7b_open(cfg, parent, scope->workspace) : js_open();
+    sqlite3 *db = scope ? queued_job_open(cfg, parent, scope->workspace) : js_open();
     if (!db)
         return 1;
     int due = 0;
@@ -502,7 +502,7 @@ static int service(int fd, const char *cfg, const struct web_scope *scope, const
             json_t *req = json_loadb(buf, len, JSON_REJECT_DUPLICATES, NULL);
             free(buf);
             int code = 400;
-            json_t *res = req ? (scope ? b7b_dispatch(db, req, &code) : js_dispatch(db, req, &code))
+            json_t *res = req ? (scope ? queued_job_dispatch(db, req, &code) : js_dispatch(db, req, &code))
                               : NULL;
             json_decref(req);
             char *body = res ? json_dumps(res, JSON_COMPACT) : NULL;

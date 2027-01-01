@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "lt.h"
-#include "b3_steer.h"
+#include "background_steer.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -21,7 +21,7 @@
 #define CHILD_BASE "TERM_LLM_CHILD_BASE"
 #define CHILD_PROXY "TERM_LLM_CHILD_PROXY"
 #define CHILD_READERS "TERM_LLM_CHILD_READERS"
-enum { CHILD_READY_FD = 3, CHILD_ROOT_FD, CHILD_PROGRESS_FD, CHILD_FIRST_TEMP_FD = B3_STEER_FD + 1 };
+enum { CHILD_READY_FD = 3, CHILD_ROOT_FD, CHILD_PROGRESS_FD, CHILD_FIRST_TEMP_FD = BACKGROUND_STEER_FD + 1 };
 
 static bool child_root_fd(int fd)
 {
@@ -71,7 +71,7 @@ int lt_child_mode(void)
     const char *root = getenv(CHILD_ROOT);
     const char *base = getenv(CHILD_BASE), *proxy = getenv(CHILD_PROXY);
     const char *readers = getenv(CHILD_READERS);
-    const char *steer = getenv(B3_STEER_ENV);
+    const char *steer = getenv(BACKGROUND_STEER_ENV);
     // A swarm worker may independently carry the steering marker and is
     // authenticated by its own launch gate, not this ordinary-ask marker.
     if (!mode) return root || base || proxy || readers ? -1 : 0;
@@ -115,7 +115,7 @@ bool lt_child_ready(bool readable)
         (flags & (O_ACCMODE | O_PATH)) != O_WRONLY ||
         fstat(CHILD_READY_FD, &st) < 0 || !S_ISFIFO(st.st_mode)) return false;
     if (readable && !lt_child_root_valid(CHILD_ROOT_FD, getenv(CHILD_ROOT))) return false;
-    if (!b3_steer_child_attach()) return false;
+    if (!background_steer_child_attach()) return false;
     const char event = readable ? 'R' : 'N';
     ssize_t n;
     do { n = write(CHILD_READY_FD, &event, 1); } while (n < 0 && errno == EINTR);
@@ -180,7 +180,7 @@ static char **child_env(char *mode, char *root, char *base, char *proxy, char *r
             strncmp(environ[i], CHILD_BASE "=", sizeof(CHILD_BASE)) != 0 &&
             strncmp(environ[i], CHILD_PROXY "=", sizeof(CHILD_PROXY)) != 0 &&
             strncmp(environ[i], CHILD_READERS "=", sizeof(CHILD_READERS)) != 0 &&
-            strncmp(environ[i], B3_STEER_ENV "=", sizeof(B3_STEER_ENV)) != 0)
+            strncmp(environ[i], BACKGROUND_STEER_ENV "=", sizeof(BACKGROUND_STEER_ENV)) != 0)
             env[n++] = environ[i];
     }
     if (mode) env[n++] = mode;
@@ -188,7 +188,7 @@ static char **child_env(char *mode, char *root, char *base, char *proxy, char *r
     if (base) env[n++] = base;
     if (proxy) env[n++] = proxy;
     if (readers) env[n++] = readers;
-    if (steer) env[n++] = B3_STEER_ENV "=1";
+    if (steer) env[n++] = BACKGROUND_STEER_ENV "=1";
     env[n] = NULL;
     return env;
 }
@@ -369,9 +369,9 @@ static pid_t child_launch(const char *prompt, const char *system, const char *na
             close(CHILD_PROGRESS_FD);
         }
         if (background) {
-            if (dup2(steer_copy, B3_STEER_FD) < 0) goto child_fail;
+            if (dup2(steer_copy, BACKGROUND_STEER_FD) < 0) goto child_fail;
         } else {
-            close(B3_STEER_FD);
+            close(BACKGROUND_STEER_FD);
         }
         if (close_range(CHILD_FIRST_TEMP_FD, ~0u, 0) < 0) goto child_fail;
 
@@ -451,7 +451,7 @@ pid_t lt_child_agent(const char *prompt, const char *name, const char *cwd, int 
     return child_launch(prompt, NULL, name, cwd, rootfd, delegated, workspace, outfd, progressfd, readable, NULL, -1, NULL, err);
 }
 
-pid_t b3_child_launch(const char *prompt, const char *name, const char *cwd, int anchor,
+pid_t background_child_launch(const char *prompt, const char *name, const char *cwd, int anchor,
                       unsigned workspace, const char *selector, int steerfd,
                       int *outfd, int *progressfd, int *readyfd, const char **err)
 {

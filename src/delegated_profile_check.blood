@@ -1,0 +1,93 @@
+namespace harness
+
+/// Reject an explicit discovery type contradicting the selected transport.
+/// Go's provider types are exact strings; in particular, the route profile
+/// "openai-compatible" corresponds to the type "openai_compatible".
+priv fn delegated_compatible(doc: str, name: str, profile: str = "") -> Result<bool,str> {
+    if doc.len() > 1048576 { return .Err("proxy discovery response is too large") }
+    let (syntax_error, _) = tool_args_json_error(doc)
+    if !syntax_error.is_empty() { return .Err("malformed proxy discovery provider type") }
+    delegated_compat_decode(doc, name, profile) catch { _ => .Err("malformed proxy discovery provider type") }
+}
+
+priv fn delegated_compat_decode(doc: str, name: str, profile: str) -> Result<bool,str> fails { std.json.Bad, DiscoveryPolicyInvalid } {
+    let invalid = "malformed proxy discovery provider type"
+    let docs = std.json.Cursor.new(doc)
+    let .Some(root) = docs.next_doc()? else { return .Err(invalid) }
+    if !docs.at_end() || !oc_assistant_unique(root)? { return .Err(invalid) }
+    let providers = delegated_policy_required(root, "providers")?
+    if providers.kind()? != .Array { return .Err(invalid) }
+    let seen = false
+    let expected = if profile.is_empty() { delegated_route_profile(name) } else { profile.clone() }
+    let declared = ""
+    while (providers.next_elem()?) is .Some(provider) {
+        if delegated_policy_required(provider, "id")?.as_str()? != name { continue }
+        if seen { return .Err(invalid) }
+        seen = true
+        let .Some(config) = delegated_policy_field(provider, "config")? else { continue }
+        if config.kind()? == .Null { continue }
+        let .Some(kind) = delegated_policy_field(config, "type")? else { continue }
+        if kind.kind()? == .Null { continue }
+        declared = kind.as_str()?.clone()
+        if expected == "openai-compatible" && !declared.is_empty() {
+            expected = delegated_compat_named_type(provider)?
+        }
+    }
+    if !seen { return .Err(invalid) }
+    if !declared.is_empty() && declared != expected {
+        return .Err("incompatible proxy provider type")
+    }
+    .Ok(true)
+}
+
+// A named provider's type follows its compatible route profile, not its ID or
+// advertised config.type. Routing independently decides which mounts to allow.
+priv fn delegated_compat_named_type(provider: std.json.Cursor) -> str fails { std.json.Bad, DiscoveryPolicyInvalid } {
+    let .Some(routes) = delegated_policy_field(provider, "routes")? else { return "openai_compatible" }
+    if routes.kind()? != .Array {
+        fail DiscoveryPolicyInvalid { message: "invalid compatible proxy routes" }
+    }
+    let expected = ""
+    while (routes.next_elem()?) is .Some(route) {
+        let profile = delegated_policy_required(route, "profile")?.as_str()?
+        let kind = match profile {
+            "openai-compatible" => "openai_compatible",
+            "vllm" => "vllm",
+            _ => continue,
+        }
+        if !expected.is_empty() {
+            fail DiscoveryPolicyInvalid { message: "ambiguous compatible proxy routes" }
+        }
+        expected = kind.clone()
+    }
+    if expected.is_empty() { return "openai_compatible" }
+    expected
+}
+
+priv fn d34_compat_fixture(name: str, profile: str, fields: str) -> str {
+    let other = r#"{"id":"unrelated","family":"inference","config":{"type":"ignored"}}"#
+    "{\"providers\":[$other,{\"id\":\"$name\",\"family\":\"inference\",\"routes\":[{\"profile\":\"$profile\"}]$fields}]}"
+}
+
+test "delegated discovery allows omitted, null, empty, or exact provider types" {
+    for fields in ["", r#", "config":null"#, r#", "config":{}"#, r#", "config":{"type":null}"#,
+        r#", "config":{"type":""}"#, r#", "config":{"type":"openrouter"}"#] {
+        assert delegated_compatible(d34_compat_fixture("openrouter", "openrouter", fields), "openrouter") == .Ok(true)
+    }
+    for fields in [r#", "config":{"type":"xai"}"#, r#", "config":{"type":"OpenRouter"}"#,
+        r#", "config":{"type":true}"#, r#", "config":[]"#, r#", "config":{"TYPE":"openrouter"}"#,
+        r#", "config":{"type":null,"t\u0079pe":"openrouter"}"#] {
+        assert delegated_compatible(d34_compat_fixture("openrouter", "openrouter", fields), "openrouter").is_err()
+    }
+}
+
+test "delegated discovery checks the named compatible profile rather than its ID" {
+    let compatible = r#", "config":{"type":"openai_compatible"}"#
+    let vllm = r#", "config":{"type":"vllm"}"#
+    assert delegated_compatible(d34_compat_fixture("lab", "openai-compatible", compatible), "lab") == .Ok(true)
+    assert delegated_compatible(d34_compat_fixture("lab", "openai-compatible", vllm), "lab").is_err()
+    assert delegated_compatible(d34_compat_fixture("lab", "vllm", compatible), "lab").is_err()
+    assert delegated_compatible(d34_compat_fixture("lab", "vllm", vllm), "lab") == .Ok(true)
+    assert delegated_compatible(d34_compat_fixture("vllm", "vllm", vllm), "vllm") == .Ok(true)
+    assert delegated_compatible(d34_compat_fixture("lab", "vllm", vllm), "missing").is_err()
+}

@@ -33,7 +33,7 @@ def provisional_stream():
 
 
 def seed_v87(path):
-    schema = Path(__file__).resolve().parents[1] / "src" / "db22_schema.inc"
+    schema = Path(__file__).resolve().parents[1] / "src" / "db_schema.inc"
     _, declaration, literals = schema.read_text(encoding="utf-8").partition(
         "static const char ddl_sessions[]=\n"
     )

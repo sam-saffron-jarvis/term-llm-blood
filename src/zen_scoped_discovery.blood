@@ -1,0 +1,55 @@
+namespace harness
+
+// A named Zen Chat Completions delegate can use only its own advertised
+// inference route. Refuse request settings this adapter would otherwise drop.
+priv fn zen_scoped_discovery(doc: str, name: str) -> bool fails { std.json.Bad, DiscoveryPolicyInvalid } {
+    let providers = delegated_policy_required(std.json.Cursor.new(doc),"providers")?
+    while (providers.next_elem()?) is .Some(provider) {
+        if delegated_policy_required(provider,"id")?.as_str()? != name { continue }
+        if delegated_policy_required(provider,"family")?.as_str()? != "inference" { return false }
+        let routes = delegated_policy_required(provider,"routes")?
+        let .Some(route) = routes.next_elem()? else { return false }
+        if routes.next_elem()?.is_some() || delegated_policy_required(route,"profile")?.as_str()? != "zen" { return false }
+        let _ = delegated_policy_required(route,"name")?
+        let _ = delegated_policy_required(route,"local_prefix")?
+        let _ = delegated_policy_field(route,"websocket")?
+        let .Some(config) = delegated_policy_field(provider,"config")? else { return true }
+        if config.kind()? == .Null { return true }
+        while (config.next_field()?) is .Some(field) {
+            match field.key_str()? {
+                "type" => {
+                    if field.value.kind()? == .Null { continue }
+                    let kind = field.value.as_str()?
+                    if !kind.is_empty() && kind != "zen" { return false }
+                },
+                "allowed_models" => {},
+                "model" => {
+                    if field.value.kind()? == .Null { continue }
+                    let id = field.value.as_str()?
+                    if !id.is_empty() && !pv_selector_valid_model(id) &&
+                        (id.len() > 256 || zen_normalize_model(id) != "big-pickle") { return false }
+                },
+                _ => return false,
+            }
+        }
+        return true
+    }
+    false
+}
+
+test "named Zen discovery uses the exact alias for Chat and catalog routes" {
+    let doc = r#"{"providers":[{"id":"zen","family":"inference","routes":[{"name":"zen","profile":"zen","local_prefix":"/canonical/"}],"config":{"allowed_models":["canonical-model"]}},{"id":"team-a","family":"inference","routes":[{"name":"team-mount","profile":"zen","local_prefix":"/platform/alias/","websocket":true}],"config":{"type":"zen","model":"hint","allowed_models":["team-model"]}}]}"#
+    assert delegated_route(doc,"zen","canonical-model") == .Ok("/canonical")
+    assert delegated_route(doc,"team-a","team-model","zen") == .Ok("/platform/alias")
+    assert delegated_models_target(doc,"team-a","zen") == .Ok(("/platform/alias","/models","zen"))
+    assert delegated_route(doc,"team-a","canonical-model","zen").is_err()
+    assert delegated_route(doc,"team-mount","team-model","zen").is_err()
+    assert delegated_route(doc,"team-a","team-model").is_err()
+    for invalid in [doc.replace("\"type\":\"zen\"","\"type\":\"openai\""),
+        doc.replace("\"model\":\"hint\"","\"fast_model\":\"hint\""),
+        doc.replace("\"websocket\":true","\"websocket\":true,\"LOCAL_PREFIX\":\"/wrong/\""),
+        doc.replace("\"websocket\":true}",r#""websocket":true},{"name":"side","profile":"openai","local_prefix":"/side/"}"#)] {
+        assert delegated_route(invalid,"team-a","team-model","zen").is_err()
+        assert delegated_models_target(invalid,"team-a","zen").is_err()
+    }
+}

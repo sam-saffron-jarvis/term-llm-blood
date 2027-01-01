@@ -5,18 +5,18 @@ namespace harness
 // decoding. End-to-end loopback success/failure controls live in verify_live.py.
 
 test "base url accepts loopback roots and appends chat completions" {
-    let a = v03_parse_base_url("http://127.0.0.1:9000/v1")?
+    let a = http_parse_chat_url("http://127.0.0.1:9000/v1")?
     assert a.port == 9000
     assert a.path == "/v1/chat/completions"
-    let b = v03_parse_base_url("http://127.0.0.1:1234")?
+    let b = http_parse_chat_url("http://127.0.0.1:1234")?
     assert b.path == "/v1/chat/completions"
-    let c = v03_parse_base_url("http://127.0.0.1:1234/")?
+    let c = http_parse_chat_url("http://127.0.0.1:1234/")?
     assert c.path == "/v1/chat/completions"
-    let d = v03_parse_base_url("http://127.0.0.1:1234/v1/")?
+    let d = http_parse_chat_url("http://127.0.0.1:1234/v1/")?
     assert d.path == "/v1/chat/completions"
-    let e = v03_parse_base_url("http://127.0.0.1:1234/v1/chat/completions")?
+    let e = http_parse_chat_url("http://127.0.0.1:1234/v1/chat/completions")?
     assert e.path == "/v1/chat/completions"
-    let f = v03_parse_base_url("http://127.0.0.1:65535/api/v1")?
+    let f = http_parse_chat_url("http://127.0.0.1:65535/api/v1")?
     assert f.port == 65535
     assert f.path == "/api/v1/chat/completions"
 }
@@ -36,31 +36,31 @@ test "base url refuses non-loopback and malformed endpoints" {
         "",
     ]
     for item in bad {
-        let attempt = try v03_parse_base_url(item)
+        let attempt = try http_parse_chat_url(item)
         assert attempt.is_err()
     }
 }
 
 test "http request encodes exact method path headers and byte length" {
-    let endpoint = V03Endpoint { port: 9012, path: "/v1/chat/completions" }
+    let endpoint = HttpEndpoint { port: 9012, path: "/v1/chat/completions" }
     let body = "{\"question\":\"茶\",\"stream\":false}"
-    let request = v03_http_request(endpoint, body).to_str()?
+    let request = http_json_request(endpoint, body).to_str()?
     assert request == "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:9012\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: 33\r\n\r\n$body"
-    let authed = v03_http_request(endpoint, body, "test-token").to_str()?
+    let authed = http_json_request(endpoint, body, "test-token").to_str()?
     assert authed.contains("\r\nAuthorization: Bearer test-token\r\n")
-    let injected = try v03_http_request(endpoint, body, "bad\r\nX: y")
+    let injected = try http_json_request(endpoint, body, "bad\r\nX: y")
     assert injected.is_err()
 }
 
 test "response head parses content length chunked and close framing" {
-    let len_head = v03_parse_head(std.bytes.of_str("HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 17\r\nX-Other: ignored").view_of())?
+    let len_head = http_parse_head(std.bytes.of_str("HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 17\r\nX-Other: ignored").view_of())?
     assert len_head.status == 200
-    assert len_head.framing == V03Framing.ContentLength { len: 17 }
-    let chunked = v03_parse_head(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked").view_of())?
-    assert chunked.framing == V03Framing.Chunked
-    let close = v03_parse_head(std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Type: application/json").view_of())?
-    assert close.framing == V03Framing.UntilClose
-    let not_found = v03_parse_head(std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0").view_of())?
+    assert len_head.framing == HttpFraming.ContentLength { len: 17 }
+    let chunked = http_parse_head(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked").view_of())?
+    assert chunked.framing == HttpFraming.Chunked
+    let close = http_parse_head(std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Type: application/json").view_of())?
+    assert close.framing == HttpFraming.UntilClose
+    let not_found = http_parse_head(std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0").view_of())?
     assert not_found.status == 404
 }
 
@@ -78,40 +78,40 @@ test "response head rejects ambiguous or unsupported framing" {
         "HTTP/1.1 200 OK\r\nBadHeaderWithoutColon",
     ]
     for item in bad {
-        let attempt = try v03_parse_head(std.bytes.of_str(item).view_of())
+        let attempt = try http_parse_head(std.bytes.of_str(item).view_of())
         assert attempt.is_err()
     }
-    let too_big = try v03_parse_head(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 1048577").view_of())
+    let too_big = try http_parse_head(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 1048577").view_of())
     assert too_big.is_err()
 }
 
 test "chunked decoder decodes complete body with extensions and partial prefixes" {
-    let complete = v03_decode_chunked(std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").view_of())
+    let complete = http_decode_chunked(std.bytes.of_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").view_of())
     match complete {
         .Complete { body } => assert body.to_str()? == "hello world",
         _ => assert false,
     }
-    let extension = v03_decode_chunked(std.bytes.of_str("5;ext=1\r\nhello\r\n0\r\n\r\n").view_of())
+    let extension = http_decode_chunked(std.bytes.of_str("5;ext=1\r\nhello\r\n0\r\n\r\n").view_of())
     match extension {
         .Complete { body } => assert body.to_str()? == "hello",
         _ => assert false,
     }
-    let partial = v03_decode_chunked(std.bytes.of_str("5\r\nhel").view_of())
+    let partial = http_decode_chunked(std.bytes.of_str("5\r\nhel").view_of())
     match partial {
         .Incomplete => (),
         _ => assert false,
     }
-    let malformed = v03_decode_chunked(std.bytes.of_str("zz\r\nhello\r\n0\r\n\r\n").view_of())
+    let malformed = http_decode_chunked(std.bytes.of_str("zz\r\nhello\r\n0\r\n\r\n").view_of())
     match malformed {
         .Malformed => (),
         _ => assert false,
     }
-    let bad_terminator = v03_decode_chunked(std.bytes.of_str("5\r\nhelloXX0\r\n\r\n").view_of())
+    let bad_terminator = http_decode_chunked(std.bytes.of_str("5\r\nhelloXX0\r\n\r\n").view_of())
     match bad_terminator {
         .Malformed => (),
         _ => assert false,
     }
-    let too_large = v03_decode_chunked(std.bytes.of_str("200000\r\n").view_of())
+    let too_large = http_decode_chunked(std.bytes.of_str("200000\r\n").view_of())
     match too_large {
         .TooLarge => (),
         _ => assert false,
@@ -119,11 +119,11 @@ test "chunked decoder decodes complete body with extensions and partial prefixes
 }
 
 test "live turn decoder reads final text and tool calls" {
-    let final_turn = v03_decode_live_turn("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}", 0)?
+    let final_turn = live_provider_decode_turn("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}", 0)?
     assert final_turn.content == "done"
     assert final_turn.finish_reason == "stop"
     assert final_turn.tool_calls.is_empty()
-    let call_turn = v03_decode_live_turn("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"sample.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}", 1)?
+    let call_turn = live_provider_decode_turn("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"sample.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}", 1)?
     assert call_turn.content == ""
     assert call_turn.finish_reason == "tool_calls"
     assert call_turn.tool_calls.len() == 1
@@ -133,28 +133,28 @@ test "live turn decoder reads final text and tool calls" {
 }
 
 test "live turn decoder reports provider errors and rejects malformed choices" {
-    let failed = try v03_decode_live_turn("{\"error\":{\"message\":\"boom\"}}", 2)
+    let failed = try live_provider_decode_turn("{\"error\":{\"message\":\"boom\"}}", 2)
     assert failed.is_err()
     match failed {
-        .Err(V03WireError.ProviderError { message }) => assert message == "OpenAI-compatible API error: boom",
+        .Err(LiveProviderWireError.ProviderError { message }) => assert message == "OpenAI-compatible API error: boom",
         _ => assert false,
     }
-    let empty = try v03_decode_live_turn("{\"choices\":[]}", 2)
+    let empty = try live_provider_decode_turn("{\"choices\":[]}", 2)
     assert empty.is_err()
-    let wrong_role = try v03_decode_live_turn("{\"choices\":[{\"message\":{\"role\":\"user\",\"content\":\"x\"}}]}", 2)
+    let wrong_role = try live_provider_decode_turn("{\"choices\":[{\"message\":{\"role\":\"user\",\"content\":\"x\"}}]}", 2)
     assert wrong_role.is_err()
-    let malformed = try v03_decode_live_turn("{not json", 2)
+    let malformed = try live_provider_decode_turn("{not json", 2)
     assert malformed.is_err()
 }
 
 test "request builder in live mode omits stream and commits actual history" {
-    let options = V04RequestOptions {
+    let options = OpenAiRequestOptions {
         model: "fixture-model".clone(),
         stream: false,
         include_usage: .None,
         include_read_file_tool: true,
     }
-    let builder = v04_request_new("read sample")
+    let builder = openai_request_new("read sample")
     let first = builder.encode_request(options)?
     assert !first.contains("\"stream\"")
     assert !first.contains("\"stream_options\"")
@@ -165,7 +165,7 @@ test "request builder in live mode omits stream and commits actual history" {
     assert messages1.index(0)?.field("content")?.as_str()? == "read sample"
     assert first_cursor.field("tools")?.index(0)?.field("function")?.field("name")?.as_str()? == "read_file"
 
-    builder.push_assistant("", [B36HistoryCall { id: "call_1", name: "read_file", arguments: "{\"path\":\"sample.txt\"}" }])
+    builder.push_assistant("", [ChatHistoryCall { id: "call_1", name: "read_file", arguments: "{\"path\":\"sample.txt\"}" }])
     builder.push_tool_result("call_1", "1: hello\n2: ")
     let second = builder.encode_request(options)?
     let messages2 = std.json.Cursor.new(second).field("messages")?

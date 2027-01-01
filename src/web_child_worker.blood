@@ -1,0 +1,185 @@
+namespace harness
+
+// Four tool rounds plus a concluding provider request, bounded further by the profile.
+priv const WEB_CHILD_TURNS: i64 = 5
+priv const WEB_CHILD_CALLS: u64 = 8
+priv const WEB_CHILD_TEXT_BYTES: u64 = 16384
+priv const WEB_CHILD_EXPIRED: str = "child worker deadline exceeded"
+
+priv fn web_child_worker_failed(text: str) -> WebAgentToolResult {
+    WebAgentToolResult { text: text.clone(), error: true }
+}
+
+priv fn web_child_worker_history(system: str, prompt: str) -> ChatHistory {
+    // A distinct, ephemeral conversation. No parent messages, tool results,
+    // attachments, saved state, or private reasoning are threaded through it.
+    let history = ChatHistory { entries: [] }
+    history.push_text("system",system)
+    history.push_text("user",prompt)
+    history
+}
+
+priv fn web_child_worker_check(watcher: std.sys.SignalWatcher, mut out: AskOutput, deadline: u64) -> Result<bool,str>
+needs { ImageNative, std.sys.Clock, std.sys.Signals } {
+    // The parent always takes precedence, including on the exact tick on
+    // which both deadlines expire or a cancel is queued during a child wait.
+    let _ = web_agent_round_check(watcher,mut out)?
+    if std.sys.Clock.now() >= deadline { return .Err(WEB_CHILD_EXPIRED) }
+    .Ok(true)
+}
+
+priv fn web_child_worker_receive(watcher: std.sys.SignalWatcher, mut out: AskOutput, base: str, wire: str, turn: u64, deadline: u64) -> Result<ReplayTurn,str>
+needs { ImageNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let _ = web_child_worker_check(watcher,mut out,deadline)?
+    let start = out.start
+    let timeout = out.timeout
+    let child = out.web_child
+    // Use the same native transfer/pump and its socket lifetime, but do not
+    // publish child deltas as parent text. Bound this POST to both deadlines.
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .Err(WEB_CHILD_EXPIRED) }
+    let remaining = if timeout == 0 { deadline - now } else {
+        let elapsed = now - start
+        if elapsed >= timeout { return .Err("ask timeout: deadline exceeded") }
+        std.num.min(deadline - now,timeout - elapsed)
+    }
+    out.start = now
+    out.timeout = remaining
+    out.web_child = true
+    let received = ask_receive(watcher,mut out,base,wire,turn)
+    out.web_child = child
+    out.timeout = timeout
+    out.start = start
+    // The receive path may already have consumed the signal. Preserve that
+    // stop rather than treating it as a provider failure and resuming parent.
+    if received is .Err(reason) {
+        if reason == "interrupted" || reason == "web run interrupted" { return .Err(reason.clone()) }
+    }
+    let _ = web_child_worker_check(watcher,mut out,deadline)?
+    match move received {
+        .Ok(reply) => .Ok(move reply),
+        .Err(_) => .Err("Child provider request failed"),
+    }
+}
+
+priv fn web_child_worker_loop(watcher: std.sys.SignalWatcher, mut out: AskOutput, plan: WebSpawn, scope: WebAgentTools, base: str, id: str, deadline: u64) -> Result<WebAgentToolResult,str>
+needs { ImageNative, McpNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let .Ok(defs) = web_child_tools_definitions(scope) else { return .Ok(web_child_worker_failed("Child tool scope is unavailable")) }
+    let history = web_child_worker_history(plan.child.system,plan.prompt)
+    let seen: Set<str> = Set.new()
+    let rounds: u64 = 0
+    let count: u64 = 0
+    let limit = if plan.child.max_turns > 0 {
+        std.num.min(plan.child.max_turns,WEB_CHILD_TURNS).to_u64()
+    } else { WEB_CHILD_TURNS.to_u64() }
+    let _ = web_child_worker_check(watcher,mut out,deadline)?
+    if !web_child_progress(mut out,id,"starting","starting") { return .Err("cannot publish child worker activity") }
+    loop {
+        let _ = web_child_worker_check(watcher,mut out,deadline)?
+        let .Ok(wire) = web_agent_request(history,plan.child.model,defs) else {
+            return .Ok(web_child_worker_failed("Cannot encode child conversation"))
+        }
+        if wire.len() > HTTP_BODY_LIMIT { return .Ok(web_child_worker_failed("Child conversation limit reached")) }
+        if !web_child_progress(mut out,id,"running","thinking",count) { return .Err("cannot publish child worker activity") }
+        let reply = match web_child_worker_receive(watcher,mut out,base,wire,rounds,deadline) {
+            .Ok(value) => move value,
+            .Err(reason) => {
+                if reason == "Child provider request failed" { return .Ok(web_child_worker_failed(reason)) }
+                return .Err(reason.clone())
+            },
+        }
+        if !reply.refusal.is_empty() || reply.content.len() > WEB_CHILD_TEXT_BYTES {
+            return .Ok(web_child_worker_failed("Child reply is refused or too large"))
+        }
+        if reply.finish_reason == "stop" && reply.tool_calls.is_empty() && !reply.content.trim().is_empty() {
+            return .Ok(WebAgentToolResult { text: reply.content.clone(), error: false })
+        }
+        if reply.finish_reason != "tool_calls" || reply.tool_calls.is_empty() {
+            return .Ok(web_child_worker_failed("Incomplete child provider response"))
+        }
+        if rounds + 1 >= limit { return .Ok(web_child_worker_failed("Child provider turn limit reached")) }
+        let .Ok(calls) = code_calls(AskStream { turn: reply.clone() }) else {
+            return .Ok(web_child_worker_failed("Invalid child tool call"))
+        }
+        if calls.is_empty() || calls.len() > WEB_CHILD_CALLS - count {
+            return .Ok(web_child_worker_failed("Child tool call limit reached"))
+        }
+        // Validate the entire batch before disclosing or executing any call.
+        let plans: Vec<WebAgentToolPlan> = []
+        for call in calls {
+            if !seen.insert(call.id.clone()) { return .Ok(web_child_worker_failed("Duplicate child tool call")) }
+            let .Ok(read) = web_child_tools_plan(scope,call) else {
+                return .Ok(web_child_worker_failed("Child tool call is not permitted"))
+            }
+            read.child = plan.child.key.clone()
+            read.model = plan.approval.model.clone()
+            plans.push(move read)
+        }
+        let pairs: Vec<WebAgentHistoryPair> = []
+        for i in 0..calls.len() {
+            let _ = web_child_worker_check(watcher,mut out,deadline)?
+            let read = plans[i]
+            count += 1
+            if !web_child_progress(mut out,id,"waiting","waiting",count,read.name) { return .Err("cannot publish child worker activity") }
+            let approved = match web_agent_await_approval(watcher,mut out,read,deadline) {
+                .Ok(value) => value,
+                .Err(reason) => {
+                    if reason == "child approval timed out" { return .Err(WEB_CHILD_EXPIRED) }
+                    return .Err(reason.clone())
+                },
+            }
+            let _ = web_child_worker_check(watcher,mut out,deadline)?
+            if !approved { return .Ok(web_child_worker_failed("Child tool call denied by user")) }
+            let read_deadline = if out.timeout == 0 { deadline } else { std.num.min(deadline,out.start + out.timeout) }
+            let result = web_child_tools_execute(read,true,read_deadline)
+            let _ = web_child_worker_check(watcher,mut out,deadline)?
+            if result.error { return .Ok(web_child_worker_failed("Scoped child read failed")) }
+            pairs.push(web_child_tools_pair(calls[i],result))
+        }
+        web_agent_history_round(mut history,WebAgentHistoryRound { content: reply.content.clone(), pairs: move pairs })
+        rounds += 1
+    }
+}
+
+// Called only for the admitted singleton spawn after its explicit one-time
+// consent. No subprocess, background handle, second provider, or child grant.
+priv fn web_child_worker(watcher: std.sys.SignalWatcher, mut out: AskOutput, profile: WebAgentProfile, plan: WebSpawn, id: str) -> Result<WebAgentToolResult,str>
+needs { ImageNative, McpNative, MdParser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let _ = web_agent_round_check(watcher,mut out)?
+    if !profile.spawn || !out.web_agent || out.web_rid.is_empty() || plan.timeout == 0 || plan.timeout > WEB_CHILD_TIMEOUT_LIMIT {
+        return .Ok(web_child_worker_failed("Child launch is not permitted"))
+    }
+    let base = profile.cfg.base_url.clone()
+    let endpoint = http_parse_chat_url(base) catch { _ => return .Ok(web_child_worker_failed("Child provider is unavailable")) }
+    if profile.provider != "ollama" || endpoint.ip.octets()[0] != 127 || pv_stream(base) {
+        return .Ok(web_child_worker_failed("Child provider is unavailable"))
+    }
+    if profile.tools.workspace.is_empty() || plan.child.tools.workspace != profile.tools.workspace {
+        return .Ok(web_child_worker_failed("Child workspace is not permitted"))
+    }
+    let scope = web_child_tools_scope(profile.tools,plan.child.tools.names)
+    let deadline = std.sys.Clock.now() + plan.timeout * 1000000000
+    let result = web_child_worker_loop(watcher,mut out,plan,scope,base,id,deadline)
+    if result is .Err(reason) {
+        if reason == WEB_CHILD_EXPIRED {
+            let _ = web_agent_round_check(watcher,mut out)?
+            return .Ok(web_child_worker_failed("Child worker timed out"))
+        }
+    }
+    result
+}
+
+test "B6c child-only conversation carries just the installed instructions and approved task" {
+    let history = web_child_worker_history("Child installed instructions","Explicit scoped assignment")
+    let wire = web_agent_request(history,"child-fixture","[]").value()?
+    let root = std.json.Cursor.new(wire)
+    assert root.field("model")?.as_str()? == "child-fixture"
+    let messages = root.field("messages")?
+    let system = messages.index(0)?
+    assert system.field("role")?.as_str()? == "system"
+    assert system.field("content")?.as_str()? == "Child installed instructions"
+    let user = messages.index(1)?
+    assert user.field("role")?.as_str()? == "user"
+    assert user.field("content")?.as_str()? == "Explicit scoped assignment"
+    assert messages.next_elem()?.is_some() && messages.next_elem()?.is_some() && messages.next_elem()?.is_none()
+}

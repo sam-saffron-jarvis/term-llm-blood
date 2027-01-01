@@ -1,0 +1,54 @@
+namespace harness
+
+// Return the decoded wire token, not a model ID or a URL-encoded value.
+priv fn delegated_catalog_next(name: str, catalog: str) -> Result<str,str> {
+    if name != "gemini" && name != "anthropic" { return .Ok("") }
+    let (syntax_error, _) = tool_args_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(DELEGATED_BAD_CATALOG) }
+    delegated_catalog_next_decode(name, catalog) catch { _ => .Err(DELEGATED_BAD_CATALOG) }
+}
+
+priv fn delegated_catalog_next_decode(name: str, catalog: str) -> Result<str,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(catalog)
+    let .Some(root) = docs.next_doc()? else { return .Err(DELEGATED_BAD_CATALOG) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(DELEGATED_BAD_CATALOG)
+    }
+
+    let key = if name == "gemini" { "nextPageToken" } else { "last_id" }
+    let token = ""
+    if (root.opt_field(key)?) is .Some(value) && value.kind()? != .Null {
+        token = value.as_str()?.clone()
+    }
+    if name == "gemini" { return .Ok(token) }
+
+    if (root.opt_field("has_more")?) is .Some(more) && more.kind()? != .Null && more.as_bool()? {
+        if token.is_empty() { return .Err(DELEGATED_BAD_CATALOG) }
+        return .Ok(token)
+    }
+    .Ok("")
+}
+
+test "delegated pagination returns opaque provider tokens without normalization" {
+    assert delegated_catalog_next("gemini", r#"{"models":[],"nextPageToken":" a\u002bb/c=% "}"#) == .Ok(" a+b/c=% ")
+    assert delegated_catalog_next("anthropic", r#"{"data":[],"has_more":true,"last_id":" id?&+# "}"#) == .Ok(" id?&+# ")
+    assert delegated_catalog_next("anthropic", r#"{"data":[],"has_more":false,"last_id":"model-a"}"#) == .Ok("")
+    assert delegated_catalog_next("anthropic", r#"{"data":[],"has_more":null,"last_id":null}"#) == .Ok("")
+    assert delegated_catalog_next("anthropic", r#"{"data":[]}"#) == .Ok("")
+    assert delegated_catalog_next("gemini", r#"{"models":[],"nextPageToken":null}"#) == .Ok("")
+    assert delegated_catalog_next("gemini", r#"{"models":[]}"#) == .Ok("")
+    assert delegated_catalog_next("zen", r#"{"data":[],"nextPageToken":"ignored"}"#) == .Ok("")
+}
+
+test "delegated pagination rejects malformed pages with static errors" {
+    for bad in ["", "[]", "null", "{} {}", r#"{"nextPageToken":"opaque""#,
+                r#"{"nextPageToken":14}"#, r#"{"nextPageToken":"a","nextPage\u0054oken":"b"}"#,
+                r#"{"models":[{"meta":{"k":1,"k":2}}]}"#, r#"{"models":[true,]}"#] {
+        assert delegated_catalog_next("gemini", bad) == .Err(DELEGATED_BAD_CATALOG)
+    }
+    for bad in [r#"{"has_more":true}"#, r#"{"has_more":true,"last_id":""}"#,
+                r#"{"has_more":true,"last_id":null}"#, r#"{"has_more":"true","last_id":"opaque"}"#,
+                r#"{"has_more":false,"last_id":14}"#] {
+        assert delegated_catalog_next("anthropic", bad) == .Err(DELEGATED_BAD_CATALOG)
+    }
+}

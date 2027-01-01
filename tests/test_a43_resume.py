@@ -19,7 +19,7 @@ TURNS = (
     ("A43 woodland question", "A43 woodland answer", None),
     ("A43 river question", "A43 river answer", (0, 0)),
 )
-SCHEMA = Path(__file__).resolve().parents[1] / "src" / "db22_schema.inc"
+SCHEMA = Path(__file__).resolve().parents[1] / "src" / "db_schema.inc"
 
 
 def seed(path):

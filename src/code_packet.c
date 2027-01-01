@@ -1,4 +1,4 @@
-#include "b4b_rpc.h"
+#include "code_bridge_rpc.h"
 
 #include <string.h>
 
@@ -139,7 +139,7 @@ json_t *cm_request(const char *wire, size_t len, uint32_t expected) {
     return request_packet(wire, len, expected, false);
 }
 
-json_t *cm_b4b_request(const char *wire, size_t len, uint32_t expected) {
+json_t *cm_bridge_request(const char *wire, size_t len, uint32_t expected) {
     return request_packet(wire, len, expected, true);
 }
 

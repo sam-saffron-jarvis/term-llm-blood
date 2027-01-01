@@ -1,0 +1,113 @@
+namespace harness
+
+priv const ACP_TOOLS_INVALID: str = "invalid agy-bin tool definitions"
+
+priv fn acp_tool_name_valid(name: str) -> bool {
+    // OpenAI function names are ASCII letters, digits, hyphens or underscores.
+    if name.is_empty() || name.len() > 64 || name == "read_spill" { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !pv_selector_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn acp_tools(body: str) -> Result<str,str> {
+    let (syntax_error, _) = tool_args_json_error(body)
+    if !syntax_error.is_empty() { return .Err(ACP_TOOLS_INVALID) }
+    acp_tools_decode(body) catch { _ => .Err(ACP_TOOLS_INVALID) }
+}
+
+priv fn acp_tools_decode(body: str) -> Result<str,str> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(body)
+    if root.kind()? != .Object || !oc_assistant_unique(root)? { return .Err(ACP_TOOLS_INVALID) }
+    let .Some(tools) = root.get_field("tools")? else { return .Ok("[]") }
+    if tools.kind()? == .Null { return .Ok("[]") }
+    if tools.kind()? != .Array { return .Err(ACP_TOOLS_INVALID) }
+
+    let names: Set<str> = Set.new()
+    let out = "["
+    while (tools.next_elem()?) is .Some(tool) {
+        if tool.kind()? != .Object || tool.field("type")?.as_str()? != "function" {
+            return .Err(ACP_TOOLS_INVALID)
+        }
+        let spec = tool.field("function")?
+        if spec.kind()? != .Object { return .Err(ACP_TOOLS_INVALID) }
+        let name = spec.field("name")?.as_str()?.clone()
+        if !acp_tool_name_valid(name) || !names.insert(name.clone()) { return .Err(ACP_TOOLS_INVALID) }
+
+        let description = if (spec.get_field("description")?) is .Some(field) {
+            std.json.encode(field.as_str()?)
+        } else { "\"\"" }
+        let schema = spec.field("parameters")?
+        if schema.kind()? != .Object || schema.field("type")?.as_str()? != "object" {
+            return .Err(ACP_TOOLS_INVALID)
+        }
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"name\":")
+        out.push(std.json.encode(name))
+        openai_chat_push_member(mut out, "description", description)
+        openai_chat_push_member(mut out, "inputSchema", std.text.from_utf8_slice(schema.raw()?)?)
+        // CHAT does not convey Go's internal DeferLoading flag, so tools are eager.
+        out.push(",\"_meta\":{\"antigravity/alwaysLoad\":true}}")
+    }
+    out.push("]")
+    .Ok(out)
+}
+
+priv fn acp_registered(tools: str, name: str) -> bool {
+    if !acp_tool_name_valid(name) { return false }
+    let (syntax_error, _) = tool_args_json_error(tools)
+    if !syntax_error.is_empty() { return false }
+    acp_registered_decode(tools, name) catch { _ => false }
+}
+
+priv fn acp_registered_decode(tools: str, name: str) -> bool fails { std.json.Bad } {
+    let array = std.json.Cursor.new(tools)
+    if array.kind()? != .Array || !oc_assistant_unique(array)? { return false }
+    let names: Set<str> = Set.new()
+    let found = false
+    while (array.next_elem()?) is .Some(tool) {
+        if tool.kind()? != .Object { return false }
+        let registered = tool.field("name")?.as_str()?.clone()
+        if !acp_tool_name_valid(registered) || !names.insert(registered.clone()) { return false }
+        if registered == name { found = true }
+    }
+    found
+}
+
+test "agy-bin converts Chat definitions to ordered eager MCP tools" {
+    let schema = r#"{ "type":"object", "properties":{"n":{"default":1e+02}} }"#
+    let first = r#"{"type":"function","function":{"name":"l\u006fokup","description":"a\n雪","parameters":"#
+    let second = r#"{"type":"function","function":{"name":"ping-2","parameters":{"type":"object"}}}"#
+    let raw = acp_tools("{\"tools\":[$first$schema}},$second]}").value()?
+    let tools = std.json.Cursor.new(raw)
+    let tool = tools.index(0)?
+    assert tool.field("name")?.as_str()? == "lookup"
+    assert tool.field("description")?.as_str()? == "a\n雪"
+    assert tool.field("_meta")?.field("antigravity/alwaysLoad")?.as_bool()?
+    assert raw.contains(schema)
+    assert tools.index(1)?.field("name")?.as_str()? == "ping-2"
+    assert tools.index(1)?.field("description")?.as_str()? == ""
+    assert acp_registered(raw, "lookup") && acp_registered(raw, "ping-2")
+    assert !acp_registered(raw, "Lookup") && !acp_registered(raw, "mcp_term-llm_lookup")
+}
+
+test "agy-bin tool registration rejects invalid and ambiguous definitions" {
+    let valid = r#"{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}"#
+    let duplicate = valid.replace("ping", r"p\u0069ng")
+    let reserved = valid.replace("ping", r"read_\u0073pill")
+    let invalid_name = valid.replace("ping", "ping space")
+    let invalid_schema = valid.replace("object", "array")
+    let invalid_type = valid.replace("\"type\":\"function\"", "\"type\":\"custom\"")
+    for raw in ["[]", "{} {}", r#"{"tools":true}"#, r#"{"tools":[],"t\u006fols":[]}"#,
+                "{\"tools\":[$valid,$duplicate]}", "{\"tools\":[$reserved]}", "{\"tools\":[$invalid_name]}",
+                "{\"tools\":[$invalid_schema]}", "{\"tools\":[$invalid_type]}", "{\"tools\":[$valid,]}"] {
+        assert acp_tools(raw) == .Err(ACP_TOOLS_INVALID)
+    }
+    for raw in ["{}", r#"{"tools":null}"#, r#"{"tools":[]}"#] { assert acp_tools(raw) == .Ok("[]") }
+    assert !acp_registered(r#"[{"name":"ping"},{"name":"p\u0069ng"}]"#, "ping")
+    assert !acp_registered(r#"[{"name":"ping","na\u006de":"pong"}]"#, "ping")
+    assert !acp_registered(r#"[{"name":"ping"}] {}"#, "ping")
+    assert !acp_registered(r#"[{"name":"read_spill"}]"#, "read_spill")
+}

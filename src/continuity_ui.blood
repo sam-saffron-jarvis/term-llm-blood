@@ -1,0 +1,158 @@
+namespace harness
+
+priv const CONTINUITY_UI_DISCLOSURE: str = "Keep a private local companion beside the explicit session database.\nIt stores bounded, filtered dialogue and completed tool pairs.\nIncludes bounded action, worker and steering status for crash recovery.\nThese may include file paths, excerpts, small edits and write contents.\nLater requests can send that saved material to the selected provider.\nNo raw reasoning, attachments, approval decisions or grants are saved here.\nRecognizable credentials are filtered. Do not enter secrets.\nNo tools or grants are replayed.\n/continuity off removes the local companion, not the transcript."
+
+priv fn continuity_ui_frame(size: std.sys.Winsize, color: bool) -> str {
+    approval_frame("Enable operational continuity?", "What changes:", CONTINUITY_UI_DISCLOSURE,
+        INSTALLED_PROFILE_CONSENT_HINT, std.num.max(2, size.cols.to_u64()) - 1, size.rows.to_u64(), color)
+}
+
+// A typed command and a fresh decision are separate input events. A resize,
+// queued keys, bracketed paste, or an incomplete disclosure cannot consent.
+priv fn continuity_ui_confirm(watcher: std.sys.SignalWatcher, mut s: ChatState) -> Result<bool,str>
+needs { McpNative, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let size = ui_size()
+    let frame = continuity_ui_frame(size, s.color)
+    if frame.is_empty() { return .Err("Enlarge the terminal to read the continuity disclosure.") }
+    if McpNative.prompt() == 0 { return .Err("Cannot clear pending continuity approval input.") }
+    s.previous = ""
+    s.prior_caret = ""
+    let _ = ui_write("\x1b[?25l")?
+    let _ = info_draw(frame, "")?
+    let ready = ui_await_input(watcher, size) catch { std.sys.IoError { .. } => return .Err("Continuity approval input failed.") }
+    if ready.is_none() { return .Err("exit") }
+    if ready is .Some(false) { return .Ok(false) }
+    let key = chat_key()?
+    if key == "<eof>" { return .Err("exit") }
+    if McpNative.prompt() == 0 || (key != "y" && key != "Y") { return .Ok(false) }
+    let current = ui_size()
+    if current.cols != size.cols || current.rows != size.rows { return .Ok(false) }
+    let interrupted = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => return .Err("exit") }
+    if interrupted.is_some() { return .Err("exit") }
+    .Ok(true)
+}
+
+priv fn continuity_ui_available(s: ChatState) -> bool {
+    !s.session_db.is_empty() && !s.continuity_state.blocked && s.provider == s.launch_provider &&
+        s.model == s.launch_model && (s.system == s.session_system || s.system == s.installed_profile_system ||
+            s.system == s.code_bridge_system || (s.background_enabled && !s.worker_build.is_empty() &&
+                s.system.starts_with(s.session_system)))
+}
+
+priv fn continuity_ui_shown(s: ChatState) -> bool {
+    continuity_ui_available(s) || s.continuity_state.enabled || !s.continuity_state.nonce.is_empty()
+}
+
+priv fn continuity_ui_status(s: ChatState) -> str {
+    if s.continuity_state.enabled {
+        if s.continuity_state.fault { return CONTINUITY_DISK_WARNING }
+        if s.continuity_state.nonce.is_empty() { return "Continuity on; waiting for the first saved exchange." }
+        if s.continuity_state.restored { return "Continuity on; working context restored. No grants restored." }
+        return "Continuity on; operational context saved locally."
+    }
+    if !s.continuity_state.nonce.is_empty() || s.continuity_state.fault { return "warning: Continuity off here; local removal not confirmed." }
+    if !continuity_ui_available(s) { return "Continuity unavailable for this launch." }
+    "Continuity off."
+}
+
+priv fn continuity_ui_command(watcher: std.sys.SignalWatcher, mut s: ChatState, command: str,
+    args: str, pasted: bool, fresh: bool) -> Result<bool,str>
+needs { SessionNative, McpNative, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    if command == "/compact" {
+        if !s.continuity_state.enabled { s.notice = "Continuity is off; /compact requires continuity."; return .Ok(true) }
+        if s.continuity_state.fault { s.notice = CONTINUITY_DISK_WARNING; return .Ok(true) }
+        if s.continuity_state.nonce.is_empty() { s.notice = "Complete a saved exchange before /compact."; return .Ok(true) }
+        if s.continuity_state.cursor >= 0 { s.notice = "Use /fork or /redo before compacting an undone transcript."; return .Ok(true) }
+        let next = match continuity_compact(s.continuity_state.working, args, s.context_limit) {
+            .Ok(context) => move context,
+            .Err(message) => { s.notice = message.clone(); return .Ok(true) },
+        }
+        s.notice = match continuity_commit(mut s, move next) {
+            .Ok(true) => "Compacted working context; local transcript unchanged.",
+            _ => {
+                // A directory sync can fail after rename. Only allow a retry
+                // in this editor if the previous generation is still current.
+                if !continuity_current(s) { s.continuity_state.fault = true }
+                "warning: Could not confirm saving compaction; disk and chat may differ. Restart."
+            },
+        }
+        return .Ok(true)
+    }
+    match std.text.lower(args) {
+        "" | "status" => s.notice = continuity_ui_status(s),
+        "off" => {
+            // Do not append a clipped conversation to the original after
+            // deleting the only durable representation of its cursor.
+            let clipped = s.continuity_state.cursor >= 0
+            s.continuity_state.enabled = false
+            s.continuity_state.restored = false
+            s.continuity_state.working = ContinuityContext {}
+            s.continuity_state.pending.clear()
+            s.continuity_state.events = ""
+            if s.continuity_state.nonce.is_empty() {
+                s.notice = if s.continuity_state.fault { "warning: Continuity off here; local removal not confirmed." } else { "Continuity off." }
+            } else {
+                s.notice = match continuity_drop(mut s) {
+                    .Ok(true) => "Continuity off; local companion removed.",
+                    _ => "warning: Continuity off here; removal unconfirmed. Retry /continuity off.",
+                }
+            }
+            if clipped && s.continuity_state.nonce.is_empty() {
+                s.session_id = ""
+                s.notice = "Continuity off; original transcript kept. New replies will start a separate session."
+            }
+        },
+        "on" => {
+            if s.continuity_state.enabled { s.notice = continuity_ui_status(s); return .Ok(true) }
+            if pasted { s.notice = "Type /continuity on directly to request continuity."; return .Ok(true) }
+            if s.session_db.is_empty() { s.notice = "Continuity requires explicit --session-db PATH."; return .Ok(true) }
+            if !fresh || !s.session_id.is_empty() || !s.history.is_empty() {
+                s.notice = "Use /continuity on before the first turn of a fresh chat."
+                return .Ok(true)
+            }
+            if !continuity_ui_available(s) || session_path(s.session_db).is_err() {
+                s.notice = "Continuity unavailable for this launch."
+                return .Ok(true)
+            }
+            match continuity_ui_confirm(watcher, mut s) {
+                .Ok(true) => {
+                    s.continuity_state.enabled = true
+                    s.notice = continuity_ui_status(s)
+                },
+                .Ok(false) => s.notice = "Continuity declined.",
+                .Err(message) => {
+                    if message == "exit" { return .Ok(false) }
+                    s.notice = message.clone()
+                },
+            }
+        },
+        _ => s.notice = "Usage: /continuity on | off | status",
+    }
+    .Ok(true)
+}
+
+// Reset per-conversation consent without erasing the prior conversation's
+// durable context. Retain only launch eligibility and trusted profile binding.
+priv fn continuity_ui_new(mut s: ChatState) {
+    s.continuity_state = ContinuityState { owner: s.continuity_state.owner.clone(), root: s.continuity_state.root.clone(), blocked: s.continuity_state.blocked }
+}
+
+test "continuity consent separates disk storage and provider disclosure" {
+    let size = std.sys.Winsize { cols: 80, rows: 24, x_pixels: 0, y_pixels: 0 }
+    let frame = continuity_ui_frame(size, false)
+    assert frame.starts_with("Enable operational continuity?") && frame.ends_with(INSTALLED_PROFILE_CONSENT_HINT)
+    assert frame.contains("private local companion") && frame.contains("selected provider")
+    assert frame.contains("No tools or grants are replayed")
+    let tiny = std.sys.Winsize { cols: 80, rows: 4, x_pixels: 0, y_pixels: 0 }
+    assert continuity_ui_frame(tiny, false).is_empty()
+}
+
+test "continuity resets consent but keeps launch ownership on new chats" {
+    let s = ChatState { model: "fixture", continuity_state: ContinuityState { enabled: true, restored: true,
+        owner: "profile", root: "/fixture", nonce: "old", turns: 1,
+        working: ContinuityContext { summary: "old conversation" } } }
+    assert continuity_ui_status(s).contains("No grants restored")
+    continuity_ui_new(mut s)
+    assert !s.continuity_state.enabled && !s.continuity_state.restored && s.continuity_state.nonce.is_empty() && s.continuity_state.turns == 0
+    assert s.continuity_state.owner == "profile" && s.continuity_state.root == "/fixture" && s.continuity_state.working.summary.is_empty()
+}

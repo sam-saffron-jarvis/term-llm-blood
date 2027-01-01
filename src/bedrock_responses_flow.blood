@@ -1,0 +1,97 @@
+namespace harness
+
+priv fn bedrock_responses_role(stream: AskStream, provider: str, model: str) -> Result<bool,str> {
+    if stream.builtin_models.is_empty() { return .Ok(true) }
+    let role = AgentProfile { source: "builtin", allowed_models: stream.builtin_models.clone() }
+    builtin_model_check(role,provider,model)
+}
+
+priv fn bedrock_responses_submit(mount: str, target: BedrockResponsesTarget, wire: str) -> Result<bool,str> needs { ImageNative } {
+    if ImageNative.bedrock_responses_submit(std.bytes.of_str(mount),std.bytes.of_str(target.model),
+            std.bytes.of_str(wire),std.bytes.of_str(target.effort)) != 1 {
+        return .Err("cannot submit delegated Bedrock Responses request; not retried")
+    }
+    .Ok(true)
+}
+
+// Only a completed native tool batch can restore a binding. The shared
+// native replay transport retains the scope, token, and opaque reasoning;
+// no tool output, history entry, or discovery refresh can replace them.
+priv fn bedrock_responses_replay(mut stream: AskStream, body: str, doc: str) -> Result<bool,str> needs { ImageNative } {
+    let selected = delegated_request_model(body)?
+    let replay = copilot_replay_target(doc,selected) catch { _ => return .Err("invalid delegated Bedrock continuation") }
+    let target = replay?
+    let provider = delegated_provider_name()?
+    let _ = bedrock_responses_role(stream,provider,selected)?
+    let _ = bedrock_responses_role(stream,provider,target.id)?
+    stream.delegated_profile = "bedrock"
+    if !target.responses { return bedrock_messages_replay(mut stream,body,target) }
+    let (wire, effort) = bedrock_responses_wire(body,target.id,target.effort,stream.is_engine_turn)?
+    if effort != target.effort { return .Err("Bedrock continuation effort changed") }
+    bedrock_responses_submit("",BedrockResponsesTarget { model: target.id.clone(), effort: move effort },wire)
+}
+
+// A false result selects the existing SDK binding only before discovery.
+// Once native discovery or continuation begins, every failure is terminal.
+priv fn bedrock_responses_begin(mut stream: AskStream, body: str, ms: u64, followup: bool) -> Result<bool,str> needs { ImageNative } {
+    let round = std.bytes.Bytes.zeroed(1024)
+    let n = ImageNative.scoped_http_round(if followup { 1 } else { 0 },ms,mut round.slice_mut(0,round.len()))
+    if n != 1 {
+        let invalid = "invalid delegated Bedrock continuation"
+        if !followup || n == 0 || n > round.len() { return .Err(invalid) }
+        let doc = round.to_str_range(0,n) catch { std.Malformed { .. } => return .Err(invalid) }
+        return bedrock_responses_replay(mut stream,body,doc)
+    }
+    // No admitted native turn: this continuation must stay on the SDK
+    // selected for its first round, even if this envelope is now encodable.
+    if followup { return .Ok(false) }
+
+    let selected = delegated_request_model(body)?
+    let config = std.bytes.Bytes.zeroed(65536)
+    let size = ImageNative.bedrock_responses_config(std.bytes.of_str(selected),mut config.slice_mut(0,config.len()))
+    if size == 1 { return .Ok(false) }
+    let invalid = "invalid delegated Bedrock provider configuration"
+    if size == 0 || size > config.len() { return .Err(invalid) }
+    let doc = config.to_str_range(0,size) catch { std.Malformed { .. } => return .Err(invalid) }
+    let .Some(target) = bedrock_responses_select_target(doc,selected)? else {
+        return bedrock_messages_begin(mut stream,body,ms,doc,selected)
+    }
+    let provider = bedrock_responses_config_provider(doc) catch { _ => return .Err(invalid) }
+    if !pv_selector_valid_name(provider) { return .Err(invalid) }
+    let _ = bedrock_responses_role(stream,provider,selected)?
+    let _ = bedrock_responses_role(stream,provider,target.model)?
+    let .Ok(projected) = bedrock_responses_wire(body,target.model,target.effort,stream.is_engine_turn) else { return .Ok(false) }
+    // Pin the actual request override, not just the selector suffix. An
+    // omitted override on a tool follow-up must not lose the first effort.
+    let (wire, effort) = projected
+    if effort.len() >= 128 || effort.contains("\u{0}") { return .Ok(false) }
+    if ImageNative.bedrock_responses_start(std.bytes.of_str(selected),std.bytes.of_str(target.model),ms) != 2 {
+        return .Err("cannot open delegated Bedrock route; check provider policy and proxy configuration; not retried")
+    }
+    stream.delegated_name = move provider
+    stream.delegated_profile = "bedrock"
+    stream.delegated_pending = move wire
+    stream.bedrock_responses_selector = move selected
+    stream.bedrock_responses_target = .Some(BedrockResponsesTarget { model: target.model.clone(), effort: move effort })
+    .Ok(true)
+}
+
+priv fn bedrock_responses_config_provider(doc: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(doc).field("provider")?.as_str()?
+}
+
+// The initial envelope is already projected. Discovery authorizes its exact
+// full wire ID and original selector, and only supplies the admitted mount.
+priv fn bedrock_responses_poll(mut stream: AskStream, doc: str) -> Result<bool,str> needs { ImageNative } {
+    let .Some(target) = stream.bedrock_responses_target else { return .Err("missing Bedrock selection") }
+    let mount = bedrock_responses_discovery_mount(doc,stream.delegated_name,stream.bedrock_responses_selector,target)?
+    if stream.bedrock_invocation_suffix.is_empty() {
+        let _ = bedrock_responses_submit(mount,target,stream.delegated_pending)?
+    } else {
+        let _ = bedrock_messages_submit(stream,mount,target.model,stream.delegated_pending)?
+    }
+    stream.delegated_pending = ""
+    stream.bedrock_responses_selector = ""
+    stream.bedrock_responses_target = .None
+    .Ok(false)
+}

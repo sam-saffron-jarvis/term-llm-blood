@@ -1,4 +1,4 @@
-#include "b7a_result.h"
+#include "named_job_result.h"
 
 int js_recover(sqlite3 *db) {
     /* js_open owns the transaction, so all recovered results and their

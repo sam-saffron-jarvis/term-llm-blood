@@ -13,9 +13,9 @@
 #include <signal.h>
 #include <sys/random.h>
 #include "web_assets.inc"
-#include "b6b_http.h"
-#include "lv24.h"
-#include "lv24_page.inc"
+#include "web_upload_http.h"
+#include "voice.h"
+#include "voice_page.inc"
 static struct event_base *loop;
 static struct evhttp *server;
 static struct evhttp_request *pending;
@@ -489,7 +489,7 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(writing && !pending)return error_json(r,503);
         if(pending||run_busy)return error_json(r,409);
         int status=500;
-        json_t *result=b6b_http_upload(r,upload_owner,&status);
+        json_t *result=web_upload_http_handle(r,upload_owner,&status);
         char *encoded=result?json_dumps(result,JSON_COMPACT):NULL;
         json_decref(result);
         if(!encoded)return error_json(r,500);

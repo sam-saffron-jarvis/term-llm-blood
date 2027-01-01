@@ -19,7 +19,7 @@ QUESTION = "fixture question"
 REPLY = "fixture reply"
 INPUT, OUTPUT = 120, 30
 NATIVE, COMPAT = "/api/chat", "/v1/chat/completions"
-SCHEMA = Path(__file__).resolve().parents[1] / "src" / "db22_schema.inc"
+SCHEMA = Path(__file__).resolve().parents[1] / "src" / "db_schema.inc"
 # The generated array uses only these JSON-compatible C escapes. Reject any
 # other syntax rather than attempting to interpret arbitrary C expressions.
 LITERAL = re.compile(r'("(?:[^"\\\x00-\x1f]|\\["\\nrt])*")(;?)')

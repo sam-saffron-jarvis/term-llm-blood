@@ -1,0 +1,130 @@
+namespace harness
+
+priv const NAMED_JOB_CONFIG_LIMIT: u64 = 65536
+priv const NAMED_JOB_INSTRUCTIONS_LIMIT: u64 = 32768
+priv const NAMED_JOB_MAX_TURNS: i64 = 8
+
+priv struct NamedJobDefinition {
+    agent_name: str = "",
+    instructions: str = "",
+    cwd: str = "",
+    provider: str = "",
+    model: str = "",
+    tools: str = "",
+    read_dir: Vec<str> = [],
+    max_turns: i64 = 0,
+}
+
+// This is only a lexical check. The worker must verify the real directory and
+// bind reads to it without following symlinks or trusting a process cwd.
+priv fn named_job_definition_cwd(cwd: str) -> bool {
+    if cwd.len() < 2 || cwd.len() > 4095 || !cwd.starts_with("/") || cwd.ends_with("/") ||
+        cwd.contains("//") || !agent_registry_safe_path(cwd) { return false }
+    for part in cwd.split("/") {
+        if part == "." { return false }
+    }
+    true
+}
+
+priv fn named_job_definition_model(model: str) -> bool {
+    pv_selector_valid_model(model) && !model.contains("://") && std.text.lower(model) != "fast"
+}
+
+priv fn named_job_definition_provider(spec: str) -> bool {
+    let at = spec.find(":") ?? spec.len()
+    if !pv_selector_valid_name(spec[..at]) { return false }
+    at == spec.len() || (!spec.contains("://") && named_job_definition_model(spec[at + 1..]))
+}
+
+priv fn named_job_definition_fields(raw: str, fields: std.json.Cursor) -> Result<NamedJobDefinition,str>
+fails { std.json.Bad } {
+    if raw.len() > NAMED_JOB_CONFIG_LIMIT { return .Err("named llm runner_config exceeds 64 KiB") }
+    let job = NamedJobDefinition {}
+    let no_session = false
+    let fields = fields.clone()
+    while (fields.next_field()?) is .Some(field) {
+        let value = field.value
+        match field.key_str()? {
+            "agent_name" => {
+                let invalid = "named llm agent_name must be an exact installed agent name"
+                if value.kind()? != .Str { return .Err(invalid) }
+                let name = value.as_str()?
+                if name != name.trim() || !agent_registry_name(name) { return .Err(invalid) }
+                job.agent_name = move name
+            },
+            "instructions" => {
+                let text = value.as_str()?
+                if text.trim().is_empty() || text.len() > NAMED_JOB_INSTRUCTIONS_LIMIT || text.contains("\0") {
+                    return .Err("named llm instructions must be nonblank text up to 32 KiB without NUL bytes")
+                }
+                job.instructions = move text
+            },
+            "cwd" => {
+                let cwd = value.as_str()?
+                if !named_job_definition_cwd(cwd) { return .Err("named llm cwd must be a canonical absolute non-root directory") }
+                job.cwd = move cwd
+            },
+            "provider" => {
+                let provider = value.as_str()?
+                if !named_job_definition_provider(provider) {
+                    return .Err("named llm provider must be a provider name or provider:model selector")
+                }
+                job.provider = move provider
+            },
+            "model" => {
+                let model = value.as_str()?
+                if !named_job_definition_model(model) { return .Err("invalid named llm model identifier") }
+                job.model = move model
+            },
+            "tools" => {
+                let tools = value.as_str()?
+                if tools != "read_file" { return .Err("named llm tools must be read_file") }
+                job.tools = move tools
+            },
+            "read_dir" => {
+                if value.kind()? != .Array { return .Err("named llm read_dir must contain exactly cwd") }
+                while (value.next_elem()?) is .Some(item) {
+                    if !job.read_dir.is_empty() { return .Err("named llm read_dir must contain exactly cwd") }
+                    job.read_dir.push(item.as_str()?)
+                }
+            },
+            "max_turns" => {
+                let turns = js_policy_uint(value)?
+                if turns < 1 || turns > NAMED_JOB_MAX_TURNS {
+                    return .Err("named llm max_turns must be an integer between 1 and 8")
+                }
+                job.max_turns = turns
+            },
+            "persist_session" => {
+                if value.kind()? != .Bool || value.as_bool()? {
+                    return .Err("named llm requires persist_session:false")
+                }
+                no_session = true
+            },
+            _ => { return .Err("unsupported named llm runner_config field") },
+        }
+    }
+    if job.agent_name.is_empty() { return .Err("named llm agent_name is required") }
+    if job.instructions.is_empty() { return .Err("named llm instructions are required") }
+    if job.cwd.is_empty() { return .Err("named llm cwd is required") }
+    if job.tools.is_empty() { return .Err("named llm tools must be explicitly set to read_file") }
+    if job.read_dir.len() != 1 || job.read_dir[0] != job.cwd {
+        return .Err("named llm read_dir must contain exactly cwd")
+    }
+    if job.max_turns == 0 { return .Err("named llm max_turns is required") }
+    if !no_session { return .Err("named llm requires persist_session:false") }
+    .Ok(move job)
+}
+
+priv fn named_job_definition_decode(raw: str) -> Result<NamedJobDefinition,str> fails { std.json.Bad, OpenAiChatEncodeError } {
+    if raw.len() > NAMED_JOB_CONFIG_LIMIT { return .Err("named llm runner_config exceeds 64 KiB") }
+    if openai_chat_check_fragment(raw)? != .Object { return .Err("named llm runner_config must be an object") }
+    let fields = std.json.Cursor.new(raw)
+    if !oc_assistant_unique(fields)? { return .Err("duplicate named llm runner_config key") }
+    named_job_definition_fields(raw,fields)?
+}
+
+// The private job executable uses the same decoder as creation and update.
+priv fn named_job_definition(raw: str) -> Result<NamedJobDefinition,str> {
+    named_job_definition_decode(raw) catch { _ => .Err("invalid named llm runner_config") }
+}

@@ -1,4 +1,4 @@
-#include "p27.h"
+#include "proxy_relay.h"
 
 static int compare_provider_ids(const void *a, const void *b) {
     const char *const *left = a;
@@ -68,7 +68,7 @@ json_t *px_discovery(json_t *cfg, json_t *grants, int64_t rev) {
         }
     }
     result = json_pack("{s:I,s:O,s:o}", "revision", (json_int_t)rev, "providers", out, "defaults",
-                       p27_defaults(cfg, out));
+                       proxy_defaults(cfg, out));
 
 done:
     json_decref(out);

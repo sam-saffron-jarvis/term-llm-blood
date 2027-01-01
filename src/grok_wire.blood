@@ -1,0 +1,110 @@
+namespace harness
+
+priv const GROK_WIRE_INVALID: str = "invalid delegated Grok Responses request"
+
+// Go's generic cold-cache Grok limits use the longest token-boundary prefix.
+// Do not infer an effort, change the ID or add a max when none was requested.
+priv fn grok_default_limit(model: str) -> u64 {
+    let lower = std.text.ascii_lower_str(model)
+    for prefix in ["grok-4-1", "grok-4", "grok-code", "grok-3", "grok-2"] {
+        if !lower.starts_with(prefix) { continue }
+        if lower.len() > prefix.len() && pv_selector_alnum(lower.byte(prefix.len())) { continue }
+        return match prefix {
+            "grok-4-1" => 32000,
+            "grok-4" => 64000,
+            "grok-code" => 16384,
+            _ => 8192,
+        }
+    }
+    0
+}
+
+// Keep system roles until after the shared Responses projection validates
+// history and pairs every call and output. Grok lifts only system messages.
+priv fn grok_history(raw: str, mut out: str) -> Result<bool,str>
+fails { std.json.Bad, std.Malformed, OpenAiChatEncodeError } {
+    let decoded = ocr_input_decode(raw,true)?
+    let items = decoded?
+    let rows = std.json.Cursor.new(items)
+    let input = "["
+    let instructions = ""
+    while (rows.next_elem()?) is .Some(item) {
+        if item.field("type")?.as_str()? == "message" && item.field("role")?.as_str()? == "system" {
+            if !instructions.is_empty() { instructions.push("\n\n") }
+            instructions.push(item.field("content")?.as_str()?)
+            continue
+        }
+        if input.len() > 1 { input.push(",") }
+        input.push(std.text.from_utf8_slice(item.raw()?)?)
+    }
+    if input.len() == 1 { return .Err(GROK_WIRE_INVALID) }
+    input.push("]")
+    if tool_args_go_trim(instructions).is_empty() { instructions = "You are a helpful assistant." }
+    openai_chat_push_member(mut out,"instructions",std.json.encode(instructions))
+    openai_chat_push_member(mut out,"input",input)
+    .Ok(true)
+}
+
+priv fn grok_encode(body: str, resolved: str, effort: str, output_limit: u64) -> Result<str,str> fails { std.json.Bad, std.Malformed, OpenAiChatEncodeError } {
+    let root = std.json.Cursor.new(body)
+    if !oc_assistant_unique(root)? { return .Err(GROK_WIRE_INVALID) }
+    let selected = root.field("model")?.as_str()?
+    let model = if resolved.is_empty() { selected } else { resolved.clone() }
+    if !pv_selector_valid_model(model) { return .Err(GROK_WIRE_INVALID) }
+    let out = r#"{"stream":true,"store":false,"text":{"verbosity":"low"},"include":["reasoning.encrypted_content"]"#
+    openai_chat_push_member(mut out,"model",std.json.encode(model))
+    let history = std.text.from_utf8_slice(root.field("messages")?.raw()?)?
+    let parsed = grok_history(history,mut out)?
+    let _ = parsed?
+    if root.opt_field("tools")? is .Some(definitions) {
+        let tools = ocr_tools(std.text.from_utf8_slice(definitions.raw()?)?)?
+        if tools != "[]" {
+            let choice = if root.opt_field("tool_choice")? is .Some(value) {
+                ocr_choice(std.text.from_utf8_slice(value.raw()?)?)?
+            } else { "\"auto\"" }
+            openai_chat_push_member(mut out,"tools",tools)
+            openai_chat_push_member(mut out,"tool_choice",choice)
+            openai_chat_push_member(mut out,"parallel_tool_calls","true")
+        }
+    }
+    for key in ["temperature", "top_p"] {
+        if root.opt_field(key)? is .Some(value) {
+            if value.kind()? != .Number { return .Err(GROK_WIRE_INVALID) }
+            openai_chat_push_member(mut out,key,std.text.from_utf8_slice(value.raw()?)?)
+        }
+    }
+    if root.opt_field("max_tokens")? is .Some(value) {
+        // Go prefers a positive exact bound from the catalog, even if it is
+        // greater than a generic family cap. No absent max is synthesized.
+        let limit = if output_limit > 0 { output_limit } else { grok_default_limit(model) }
+        let cap = oc_limit(std.text.from_utf8_slice(value.raw()?)?,limit)?
+        openai_chat_push_member(mut out,"max_output_tokens",cap)
+    }
+    let preferred = if root.opt_field("reasoning_effort")? is .Some(value) { tool_args_go_trim(value.as_str()?) } else { "" }
+    let reasoning = if preferred.is_empty() { effort.clone() } else { preferred }
+    if !reasoning.is_empty() {
+        openai_chat_push_member(mut out,"reasoning","{\"effort\":${std.json.encode(reasoning)},\"summary\":\"auto\"}")
+    }
+    out.push("}")
+    .Ok(out)
+}
+
+priv fn grok_wire(body: str, model: str = "", effort: str = "", output_limit: u64 = 0) -> Result<str,str> {
+    let (error, _) = tool_args_json_error(body)
+    if !error.is_empty() { return .Err(GROK_WIRE_INVALID) }
+    grok_encode(body,model,effort,output_limit) catch { _ => .Err(GROK_WIRE_INVALID) }
+}
+
+test "Grok Responses lifts system messages and admits only stateless request fields" {
+    let body = r#"{"model":"grok-4.6","messages":[{"role":"system","content":"one"},{"role":"system","content":"two"},{"role":"user","content":"hi"}],"store":true,"previous_response_id":"forbidden","max_tokens":100000,"reasoning_effort":" high "}"#
+    let wire = grok_wire(body).value()?
+    let root = std.json.Cursor.new(wire)
+    assert root.field("instructions")?.as_str()? == "one\n\ntwo"
+    assert root.field("input")?.index(0)?.field("content")?.as_str()? == "hi"
+    assert !root.field("store")?.as_bool()? && root.field("stream")?.as_bool()?
+    assert root.field("reasoning")?.field("effort")?.as_str()? == "high"
+    assert root.field("max_output_tokens")?.as_u64()? == 64000
+    assert !wire.contains("forbidden") && !wire.contains("tool_choice")
+    assert grok_default_limit("Grok-4-1-fast") == 32000 && grok_default_limit("grok-40") == 0
+    assert grok_wire(body.replace("\"role\":\"user\"","\"role\":\"tool\"")).is_err()
+}

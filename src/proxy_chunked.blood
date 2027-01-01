@@ -1,0 +1,60 @@
+namespace harness
+
+// 0 = complete, 1 = more input needed; other values are HTTP error statuses.
+priv fn proxy_upload_step(mut decoder: http.ChunkedDecoder, mut buf: std.bytes.Bytes, limit: u64, mut body: std.bytes.Bytes) -> u64 {
+    while buf.len() != 0 {
+        let size = if buf.len() < 65536 { buf.len() } else { 65536 }
+        let used = http.ChunkedDecoder.feed(mut decoder, buf.view_range(0, size), mut body) catch {
+            http.BadReply { .. } => return 400
+        }
+        if body.len() > limit { return 413 }
+        // Consume exactly the decoder's wire bytes, never the next request.
+        buf.consume(used)
+        if decoder.is_done() { return 0 }
+        if used == 0 { return 400 }
+    }
+    1
+}
+
+priv fn proxy_upload(fd: std.os.Fd, mut buf: std.bytes.Bytes, end: u64, limit: u64, mut body: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    if end > buf.len() { return 400 }
+    buf.consume(end)
+    body.clear()
+    let decoder = http.ChunkedDecoder.new()
+    loop {
+        let status = proxy_upload_step(mut decoder, mut buf, limit, mut body)
+        if status != 1 { return status }
+        let received = std.sys.Net.recv_upto(fd, mut buf, 65536) catch {
+            std.sys.IoError { .. } => return 400
+        }
+        if received == 0 { return 400 }
+    }
+}
+
+test "chunked proxy upload preserves pipelined bytes across split input" {
+    let decoder = http.ChunkedDecoder.new()
+    let wire = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    wire.push_str("2\r\n{")
+    assert proxy_upload_step(mut decoder, mut wire, 2, mut body) == 1
+    assert wire.len() == 0
+    wire.push_str("}\r\n0\r\n\r")
+    assert proxy_upload_step(mut decoder, mut wire, 2, mut body) == 1
+    wire.push_str("\nGET /v1/models HTTP/1.1\r\n\r\n")
+    assert proxy_upload_step(mut decoder, mut wire, 2, mut body) == 0
+    assert std.bytes.eq(body.view_of(), std.bytes.of_str("{}"))
+    assert std.bytes.eq(wire.view_of(), std.bytes.of_str("GET /v1/models HTTP/1.1\r\n\r\n"))
+}
+
+test "chunked proxy upload rejects oversized bodies and malformed framing" {
+    let decoder = http.ChunkedDecoder.new()
+    let wire = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    wire.push_str("2\r\n{}\r\n0\r\n\r\n")
+    assert proxy_upload_step(mut decoder, mut wire, 1, mut body) == 413
+    let invalid = http.ChunkedDecoder.new()
+    wire.clear()
+    body.clear()
+    wire.push_str("Z\r\n")
+    assert proxy_upload_step(mut invalid, mut wire, 64, mut body) == 400
+}

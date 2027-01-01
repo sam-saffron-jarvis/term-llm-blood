@@ -37,7 +37,7 @@ int session_prepare(const char *path, bool create, char **absolute, bool *create
                     const char **err);
 /* Helpers run inside the broker's transaction and return a new JSON reference. */
 struct stat;
-int b5b_append_lock(sqlite3 *db, bool go, char *path, const struct stat *identity, json_t *in);
+int journal_append_lock(sqlite3 *db, bool go, char *path, const struct stat *identity, json_t *in);
 json_t *session_write(sqlite3 *db, json_t *in, const char **err);
 json_t *session_reserve_write(sqlite3 *db, json_t *in, const char **err);
 json_t *session_branch_write(sqlite3 *db, json_t *in, const char **err);

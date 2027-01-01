@@ -54,8 +54,7 @@ use the checked-in assets. To refresh them, run
 
 - Name APIs, files, and tests after the task or behavior they own. Reuse the
   existing domain path rather than adding a parallel workaround or a special
-  case for a fixture. Keep setup and limits in the relevant task guide. If
-  built-in jobs help points to an older document, use [Web and automation](docs/automation.md).
+  case for a fixture. Keep setup and limits in the relevant task guide.
 - Preserve supported Go YAML keys, value shapes, and selection rules. Keep
   existing safety checks, restrictions, allowlists, and explicit approval
   decisions intact. Test a successful path and the relevant denial or failure

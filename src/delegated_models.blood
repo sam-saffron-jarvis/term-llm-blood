@@ -1,0 +1,73 @@
+namespace harness
+
+priv fn delegated_models_get(limit: u64) -> Result<str,str> needs { ImageNative } {
+    loop {
+        let status = ImageNative.step(0)
+        if status != 3 && status != 4 { return delegated_document(status,limit) }
+    }
+}
+
+priv fn delegated_models_target(doc: str, name: str, profile: str = "") -> Result<(str,str,str),str> {
+    let mount = delegated_route(doc,name,"",profile)?
+    let _ = delegated_compatible(doc,name,profile)?
+    let codec = if profile.is_empty() { name.clone() } else { profile.clone() }
+    let suffix = delegated_catalog_page(codec,"")?
+    .Ok((mount,suffix,codec))
+}
+
+priv fn delegated_models(path: str, name: str, index: str, as_json: bool) -> Result<bool,str>
+needs { ImageNative, std.sys.Stdio } {
+    if path.is_empty() || name.is_empty() { return .Ok(false) }
+    let state = ImageNative.delegated_start(std.bytes.of_str(path),std.bytes.of_str(name),std.bytes.of_str(""),30000)
+    // Only a pre-dispatch miss may fall through to the legacy catalog.
+    if state == 3 { return .Ok(false) }
+    if state == 5 { return .Err("provider is disabled") }
+    defer { let _ = ImageNative.gpt_stop() }
+    if state != 2 { return .Err("cannot open delegated model catalog; check provider policy and proxy configuration") }
+    let active = delegated_provider_name()?
+    // The exact key owns the mount, restrictions and output name. Only
+    // protocol operations use the type verified by native startup.
+    let profile = delegated_codec()?
+    let doc = delegated_models_get(1048576)?
+    let (mount,suffix,codec) = delegated_models_target(doc,active,profile)?
+    // Check both policies before requesting the first page. Publish only
+    // after validating and merging every page from the selected mount.
+    let local = (delegated_local_rules(index,active) catch { _ => .Err("invalid provider configuration") })?
+    let policy = delegated_model_policy(doc,active)?
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let tokens: Set<str> = Set.new()
+    let total: u64 = 0
+    loop {
+        if ImageNative.delegated_submit(std.bytes.of_str(mount),std.bytes.of_str(suffix),std.bytes.of_str(""),std.bytes.of_str("")) != 1 {
+            return .Err("cannot start delegated model catalog request")
+        }
+        let catalog = delegated_models_get(8388608)?
+        total += catalog.len()
+        if total > 33554432 { return .Err("delegated catalog exceeds byte limit") }
+        // The named Zen endpoint returns an OpenAI data object, not an
+        // already-decoded SDK array. Leave legacy catalog formats intact.
+        if profile == "zen" {
+            let kind = std.json.Cursor.new(catalog).kind() catch { _ => return .Err(DELEGATED_BAD_CATALOG) }
+            if kind != .Object { return .Err(DELEGATED_BAD_CATALOG) }
+        }
+        let page = delegated_catalog_decode(codec,catalog)?
+        let _ = delegated_catalog_add(mut ids,mut seen,page.view_of())?
+        let token = delegated_catalog_next(codec,catalog)?
+        if token.is_empty() { break }
+        if tokens.len() >= 31 || !tokens.insert(token.clone()) { return .Err("invalid or excessive catalog pagination") }
+        suffix = delegated_catalog_page(codec,token)?
+    }
+    let output = delegated_catalog_render(ids.view_of(),local.view_of(),policy.view_of(),active,as_json)?
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(output)) catch { std.sys.IoError { .. } => return .Err("cannot write stdout") }
+    .Ok(true)
+}
+
+test "delegated models selects the exact advertised mount and listing suffix" {
+    let doc = "{\"revision\":1,\"providers\":[{\"id\":\"openrouter\",\"family\":\"inference\",\"routes\":[{\"name\":\"openrouter\",\"profile\":\"openrouter\",\"local_prefix\":\"/fixture/catalog/\",\"websocket\":false}]}]}"
+    let (mount,suffix,codec) = delegated_models_target(doc,"openrouter").value()?
+    assert codec == "openrouter"
+    assert mount == "/fixture/catalog"
+    assert suffix == "/models"
+    assert delegated_models_target(doc,"openai").is_err()
+}

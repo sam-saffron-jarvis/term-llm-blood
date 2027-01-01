@@ -1,9 +1,9 @@
 // Provider runtime shared by ask, chat, edit, exec and Info. One command-scoped
 // snapshot. No bearer, endpoint, error body or config JSON crosses the FFI.
 #include "pv.h"
-#include "g26.h"
+#include "guardian.h"
 #include "lt.h"
-#include "b3_steer.h"
+#include "background_steer.h"
 #include "swarm_native.h"
 static json_t *review_snapshot;
 #include <unistd.h>
@@ -16,17 +16,17 @@ static json_t *review_snapshot;
 #include <fcntl.h>
 
 extern void gpt_reset(void);
-extern int b8h_grok_calls_pending(void);
-extern int b8i_tool_batch_complete(void);
+extern int grok_calls_pending(void);
+extern int tool_batch_complete(void);
 extern size_t gpt_drain(const char *, size_t, unsigned, uint8_t *, size_t);
 extern void gpt_start_provider(const char *);
-enum { D33_DISCOVERY=1, D33_READY, D33_CATALOG, D33_STREAM };
-enum B8mGrokStage { B8M_NONE, B8M_CATALOG, B8M_RESOLVE, B8M_BOUND };
-enum B8iStage { B8I_IDLE, B8I_DISCOVERY, B8I_CATALOG, B8I_READY, B8I_POST };
+enum { DELEGATED_DISCOVERY=1, DELEGATED_READY, DELEGATED_CATALOG, DELEGATED_STREAM };
+enum GrokCatalogStage { GROK_CATALOG_IDLE, GROK_CATALOG_FETCH, GROK_CATALOG_RESOLVE, GROK_CATALOG_BOUND };
+enum ScopedHttpStage { SCOPED_HTTP_IDLE, SCOPED_HTTP_DISCOVERY, SCOPED_HTTP_CATALOG, SCOPED_HTTP_READY, SCOPED_HTTP_POST };
 enum OcProtocol { OC_CHAT, OC_RESPONSES, OC_MESSAGES, OC_GEMINI };
-enum B8fStage {
-    B8F_IDLE, B8F_DISCOVERY, B8F_MOUNT, B8F_AVAILABILITY, B8F_PUBLIC_READY,
-    B8F_PUBLIC, B8F_SELECT, B8F_READY, B8F_POST
+enum OcScopedStage {
+    OC_SCOPED_IDLE, OC_SCOPED_DISCOVERY, OC_SCOPED_MOUNT, OC_SCOPED_AVAILABILITY, OC_SCOPED_PUBLIC_READY,
+    OC_SCOPED_PUBLIC, OC_SCOPED_SELECT, OC_SCOPED_READY, OC_SCOPED_POST
 };
 static struct ProviderState {
     json_t *root, *entry, *snapshot;
@@ -37,7 +37,7 @@ static struct ProviderState {
         char root[2048], mount[514], token[8192], session[64];
         int prepared, delegated, active, listing, phase, adaptive, live, live_confirmed;
         enum OcProtocol protocol;
-        enum B8fStage scoped_stage;
+        enum OcScopedStage scoped_stage;
         int scoped_get_complete, scoped_replay;
         uint64_t scoped_limit, scoped_high, scoped_max;
         char public_endpoint[8192];
@@ -54,7 +54,7 @@ static struct ProviderState {
         char root[2048], token[8192], model[257], provider[256];
         uint64_t deadline;
         int phase;
-        enum B8mGrokStage grok_stage;
+        enum GrokCatalogStage grok_stage;
         int grok_get_complete;
         char grok_model[257], grok_effort[16];
         uint64_t grok_limit;
@@ -66,7 +66,7 @@ static struct ProviderState {
         char invoke[832]; // Blood-encoded Bedrock Messages operation, pinned per turn
         char zen_wire[257]; // Blood-resolved and locally admitted before discovery
         uint64_t output_limit;
-        enum B8iStage stage;
+        enum ScopedHttpStage stage;
         int attempted, get_complete, responses;
     } copilot;
     CURL *easy; CURLM *multi; struct curl_slist *headers;
@@ -76,19 +76,19 @@ static struct ProviderState {
 
 // The installed codec is separate from the selected provider key. All
 // delegated operations retain the exact key that opened the transfer.
-static int b8o_selected_is(const char *codec) {
-    const char *kind = b8o_scoped_kind(pv.root,pv.name);
+static int delegated_codec_is(const char *codec) {
+    const char *kind = delegated_scoped_kind(pv.root,pv.name);
     return kind && pv.spec && !strcmp(kind,codec) && !strcmp(pv.spec->name,codec);
 }
-static int b8o_delegated_provider(void) {
+static int delegated_provider_active(void) {
     return pv.delegated.phase && !strcmp(pv.delegated.provider,pv.name);
 }
 
 // Read the installed codec, never a discovery hint. The exact selection is
-// still exposed separately by term_d33_name and remains the policy key.
-uint64_t term_b8o_profile(void) {
+// still exposed separately by term_delegated_name and remains the policy key.
+uint64_t term_delegated_codec(void) {
     if (!pv.spec || !pv.root) return 1;
-    const char *kind = b8o_scoped_kind(pv.root, pv.name);
+    const char *kind = delegated_scoped_kind(pv.root, pv.name);
     if (!kind) return 1;
     if (strcmp(kind, pv.spec->name)) return 0;
     if (!strcmp(kind, "grok")) return 2;
@@ -103,7 +103,7 @@ static const char *field(json_t *obj,const char *key) {
     json_t *v=json_object_get(obj,key);const char *s=json_string_value(v);
     return s && strlen(s)==json_string_length(v) ? s : "";
 }
-#include "b8h_replay.inc"
+#include "responses_replay.inc"
 static size_t reply(uint8_t *out, size_t cap, int ok, const char *s) {
     if(!s || !cap || strlen(s)>=cap)return 0;
     size_t n=strlen(s);out[0]=ok?'+':'-';memcpy(out+1,s,n);return n+1;
@@ -119,10 +119,10 @@ static void close_http(void) {
     free_headers(pv.headers);pv.headers=NULL;pv.easy=NULL;pv.multi=NULL;
 }
 int pv_active(void){return pv.running;}
-extern void a35_stop(void);
-extern uint64_t a35_step(int);
+extern void acp_stop(void);
+extern uint64_t acp_step(int);
 static void oc_clear_signatures(void);
-static void b8i_forget_turn(void) {
+static void scoped_http_clear_turn(void) {
     explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
     explicit_bzero(pv.copilot.session,sizeof pv.copilot.session);
     pv.copilot.mount[0]=pv.copilot.id[0]=pv.copilot.effort[0]=0;
@@ -130,7 +130,7 @@ static void b8i_forget_turn(void) {
     pv.copilot.responses=0;
     pv.copilot.output_limit=0;
 }
-static void b8f_forget_scope(void) {
+static void oc_scoped_forget_scope(void) {
     oc_clear_signatures();
     explicit_bzero(pv.oc.token, sizeof pv.oc.token);
     pv.oc.root[0]=pv.oc.mount[0]=pv.oc.session[0]=pv.oc.live_wire[0]=0;
@@ -139,19 +139,19 @@ static void b8f_forget_scope(void) {
     pv.oc.public_endpoint[0]=0;
 }
 void pv_cancel(void) {
-    if(pv.acy_live){a35_stop();pv.acy_live=0;}
+    if(pv.acy_live){acp_stop();pv.acy_live=0;}
     if((pv.agy_delegated || pv.copilot.stage) && pv.bytes)explicit_bzero(pv.bytes,pv.length);
     if(pv.running && pv.sdk)pv_sdk_stop();
     json_decref(pv.grok_items);pv.grok_items=NULL;
-    if(!pv.grok_replay.phase && !pv.copilot_replay.phase)b8h_drop_items();
-    if(pv.copilot.attempted && !pv.copilot_replay.phase)b8i_forget_turn();
-    pv.copilot.stage=B8I_IDLE;pv.copilot.get_complete=0;
+    if(!pv.grok_replay.phase && !pv.copilot_replay.phase)responses_replay_clear();
+    if(pv.copilot.attempted && !pv.copilot_replay.phase)scoped_http_clear_turn();
+    pv.copilot.stage=SCOPED_HTTP_IDLE;pv.copilot.get_complete=0;
     if(pv.delegated.phase){explicit_bzero(&pv.delegated,sizeof pv.delegated);pv.sdk=1;}
     if(pv.oc.active){
         if(pv.oc.scoped_stage){
             if(pv.oc.live_confirmed)pv.oc.scoped_replay=1;
-            else b8f_forget_scope();
-            pv.oc.scoped_stage=B8F_IDLE;
+            else oc_scoped_forget_scope();
+            pv.oc.scoped_stage=OC_SCOPED_IDLE;
             pv.oc.scoped_get_complete=0;
         }
         if(pv.oc.live){
@@ -163,7 +163,7 @@ void pv_cancel(void) {
     close_http();free(pv.bytes);pv.bytes=NULL;pv.capacity=pv.length=0;
     pv.sdk_bytes=NULL;pv.sdk_length=0;pv.running=0;
 }
-void pv_close(void){pv_cancel();b8h_drop_items();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
+void pv_close(void){pv_cancel();responses_replay_clear();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
 
 // Web owns one immutable launch configuration, not a shared inference
 // session. Drop the previous selection, tokens, signatures and transfer
@@ -183,7 +183,7 @@ uint64_t term_pv_index(const uint8_t *data,size_t len,uint8_t *out,size_t cap) {
     pv_close();pv.root=pv_yaml(data,len);
     if(!json_is_object(pv.root))return 0;
     pv.snapshot=json_stringn(len?(const char*)data:"",len);if(!pv.snapshot)return 0;
-    g26_snapshot(pv.root);
+    guardian_snapshot(pv.root);
     json_decref(review_snapshot);review_snapshot=json_incref(pv.snapshot);
     json_t *index=pv_index(pv.root);if(!index)return 0;
     // Expand a ChatGPT base rule only for selectors our actual wire encoder
@@ -259,8 +259,8 @@ static bool reviewing;
 static PvSpec zen_chat;
 static int bind_direct_zen(void) {
     if (reviewing || !pv.spec || strcmp(pv.spec->name, "zen")) return 0;
-    if (!strcmp(pv.name, "zen") ? !b8c_zen_direct(pv.root, pv.name) :
-                                  b8k_named_spec(pv.root, pv.name) != pv.spec) return 0;
+    if (!strcmp(pv.name, "zen") ? !zen_canonical_direct(pv.root, pv.name) :
+                                  named_direct_spec(pv.root, pv.name) != pv.spec) return 0;
     zen_chat = *pv.spec;
     zen_chat.wire = "chat";
     pv.spec = &zen_chat;
@@ -278,14 +278,14 @@ static const char *choose(const uint8_t *path,size_t n,const char *name) {
 static struct ProviderState primary;
 
 static PvSpec ollama_review;
-void g26_pop(void) {
+void guardian_pop(void) {
     if (!reviewing) return;
     pv_close();
     pv = primary;
     explicit_bzero(&primary,sizeof primary);
     reviewing = false;
 }
-const char *g26_push(json_t *root,const char *name,const char *model,const char *path) {
+const char *guardian_push(json_t *root,const char *name,const char *model,const char *path) {
     if (reviewing || pv.running || !root || !name || !model || !path) return "Guardian transport unavailable";
     primary = pv;
     memset(&pv,0,sizeof pv);
@@ -311,14 +311,14 @@ const char *g26_push(json_t *root,const char *name,const char *model,const char 
             } else {json_decref(pv.root);pv.root=copy;pv.entry=entry;}
         }
     }
-    if (failure) g26_pop();
+    if (failure) guardian_pop();
     return failure;
 }
 
 extern int pv_oc_mode(json_t *,json_t *);
-extern int pv_d33_mode(json_t *,const char *);
+extern int pv_delegated_mode(json_t *,const char *);
 extern int img_valid_root(const char *);
-extern int a35_guard(json_t *,const char *,int);
+extern int acp_guard(json_t *,const char *,int);
 
 static int preflight_direct(const struct ProviderState *next,const PvSpec *spec,const char *model) {
     char *url=pv_endpoint(spec,next->entry,model,0);
@@ -339,12 +339,12 @@ static int delegated_config(const struct ProviderState *next) {
            *token && strlen(token)<sizeof next->delegated.token;
 }
 
-static int d33_can_rebind(const struct ProviderState *next,const char *model) {
+static int delegated_can_rebind(const struct ProviderState *next,const char *model) {
     const char *name=next->name;
-    if(pv_d33_mode(next->root,name)!=1 || strlen(model)>=sizeof next->delegated.model ||
+    if(pv_delegated_mode(next->root,name)!=1 || strlen(model)>=sizeof next->delegated.model ||
        !strcmp(name,"chatgpt") || !strcmp(name,"copilot") || !strcmp(name,"grok") ||
-       b8o_scoped_kind(next->root,name))return 0;
-    // Match the inference (not catalog) pre-dispatch gates in term_d33_start.
+       delegated_scoped_kind(next->root,name))return 0;
+    // Match the inference (not catalog) pre-dispatch gates in term_delegated_start.
     json_t *entry=next->entry;
     if(json_is_true(json_object_get(entry,"use_websocket")) || *field(entry,"service_tier") ||
        ((!strcmp(name,"vllm") || !strcmp(next->spec->name,"openai_compatible")) && *field(entry,"reasoning_effort")) ||
@@ -377,9 +377,9 @@ static const char *validate_rebind(const struct ProviderState *next,const char *
         return NULL;
     }
     if(!strcmp(next->name,"agy-bin") && next->agy_delegated &&
-       strlen(model)<sizeof next->delegated.model && a35_guard(next->root,model,1))
+       strlen(model)<sizeof next->delegated.model && acp_guard(next->root,model,1))
         return delegated_config(next)?NULL:invalid;
-    return d33_can_rebind(next,model)?NULL:unsupported;
+    return delegated_can_rebind(next,model)?NULL:unsupported;
 }
 
 uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_t len,const uint8_t *model,size_t ml,uint64_t mode,uint8_t *out,size_t cap) {
@@ -400,16 +400,16 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     if(!error && (!pv_valid_model(id) || !pv_allowed(next.entry,id)))error="model not permitted by provider policy";
     if(!error && mode)error=validate_rebind(&next,id);
     const int foreground = !error && !mode && !reviewing && !lt_child_mode() &&
-        !sw_proc_workspace_root() && !b3_steer_attached();
+        !sw_proc_workspace_root() && !background_steer_attached();
     // Preserve the selected block and its SDK fallback. Only mark a named
     // foreground launch; the canonical pinned encoders never see aliases.
     const int oc_launch = foreground && !strcmp(next.spec->name,"opencode-go");
-    const int scoped_oc = oc_launch && b8l_named_spec(next.root,name)==next.spec;
-    const int named_oc = scoped_oc || (oc_launch && b8k_named_spec(next.root,name)==next.spec);
+    const int scoped_oc = oc_launch && oc_named_scoped_spec(next.root,name)==next.spec;
+    const int named_oc = scoped_oc || (oc_launch && named_direct_spec(next.root,name)==next.spec);
     const int named_openai = foreground && next.sdk && !strcmp(next.spec->name,"openai") &&
-        b8o_scoped_kind(next.root,name) && pv_d33_mode(next.root,name)==1;
+        delegated_scoped_kind(next.root,name) && pv_delegated_mode(next.root,name)==1;
     const int named_zen = foreground && next.sdk && ml<sizeof pv.copilot.launch &&
-        strcmp(id,"fast") && b8u_zen_scoped(next.root,name);
+        strcmp(id,"fast") && zen_named_scoped(next.root,name);
     if((named_oc || named_openai || named_zen) && (pv.oc.active || pv.delegated.phase || pv.acy_live))error="provider route is busy";
     if(!error && mode){
         // Retire only foreground-owned state; the YAML objects and the
@@ -426,12 +426,12 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
             // catalog resolution, credentials or opaque tool history.
             oc_clear_signatures();
             explicit_bzero(&pv.oc,sizeof pv.oc);
-        }else if(pv.oc.scoped_replay)b8f_forget_scope();
-        const char *scoped_kind=b8o_scoped_kind(pv.root,name);
+        }else if(pv.oc.scoped_replay)oc_scoped_forget_scope();
+        const char *scoped_kind=delegated_scoped_kind(pv.root,name);
         pv.grok_launch[0]=0;
         if(foreground && scoped_kind && !strcmp(scoped_kind,"grok") &&
             ml<sizeof pv.grok_launch) memcpy(pv.grok_launch,id,ml+1);
-        if(pv.copilot.attempted)b8h_drop_items();
+        if(pv.copilot.attempted)responses_replay_clear();
         explicit_bzero(&pv.copilot,sizeof pv.copilot);
         explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
         if(!mode && scoped_kind && ml<sizeof pv.copilot.launch &&
@@ -448,25 +448,25 @@ uint64_t term_pv_open(const uint8_t *path,size_t n,const uint8_t *provider,size_
     // Web normalizes Zen aliases only for this direct wire.
     return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":scoped_oc?"S":named_oc?"O":named_openai?"R":named_zen?"Y":"ok"));
 }
-#define B8D_CATALOG_LIMIT (4u * 1024u * 1024u)
+#define OC_LIVE_CATALOG_LIMIT (4u * 1024u * 1024u)
 enum { OC_DISCOVERY_PHASE = 1, OC_CATALOG_PHASE, OC_STREAM_PHASE };
-static int b8q_messages(void) {
-    return pv.copilot.stage==B8I_POST && *pv.copilot.invoke;
+static int bedrock_messages_active(void) {
+    return pv.copilot.stage==SCOPED_HTTP_POST && *pv.copilot.invoke;
 }
-static int b8q_success(long status) {
-    return status>=200 && status<300 && b8q_messages();
+static int bedrock_messages_success(long status) {
+    return status>=200 && status<300 && bedrock_messages_active();
 }
 static size_t receive(char *data,size_t size,size_t count,void *ctx){
     size_t limit = (pv.oc.live || (pv.oc.active && pv.oc.listing && strcmp(pv.name,"opencode-go"))) &&
-        pv.oc.phase == OC_CATALOG_PHASE ? B8D_CATALOG_LIMIT : GPT_LIMIT;
-    if (pv.oc.scoped_stage == B8F_DISCOVERY || pv.copilot.stage == B8I_DISCOVERY) limit = 1024u * 1024u;
-    if (pv.delegated.grok_stage == B8M_CATALOG) limit = 1024u * 1024u;
-    if (pv.oc.scoped_stage == B8F_PUBLIC) limit = GPT_LIMIT;
+        pv.oc.phase == OC_CATALOG_PHASE ? OC_LIVE_CATALOG_LIMIT : GPT_LIMIT;
+    if (pv.oc.scoped_stage == OC_SCOPED_DISCOVERY || pv.copilot.stage == SCOPED_HTTP_DISCOVERY) limit = 1024u * 1024u;
+    if (pv.delegated.grok_stage == GROK_CATALOG_FETCH) limit = 1024u * 1024u;
+    if (pv.oc.scoped_stage == OC_SCOPED_PUBLIC) limit = GPT_LIMIT;
     if (!size || !count || pv.length > limit || count > (limit - pv.length) / size) return 0;
     (void)ctx;
     // Select the decoder once, before any body bytes have been consumed.
     // Like Go, treat non-AWS media as SSE, never sniff or retry a frame.
-    if (!pv.length && b8q_messages()) {
+    if (!pv.length && bedrock_messages_active()) {
         char *type=NULL;
         if (curl_easy_getinfo(pv.easy,CURLINFO_CONTENT_TYPE,&type)!=CURLE_OK) return 0;
         if (type) {
@@ -486,13 +486,13 @@ static int add_header(const char *s){struct curl_slist *list=curl_slist_append(p
 static int http_start_impl(const char *url,const char *body,uint64_t ms,int public_metadata){
     if(!url || !ms || ms>86400000 || (public_metadata && (body || pv.headers || pv.easy || pv.multi)))return -1;
     pv.easy=curl_easy_init();if(!pv.easy)return -1;
-    const char *accept = !body || b8q_messages() ? "Accept: application/json" :
-        pv.copilot.stage == B8I_POST || (b8o_delegated_provider() && b8o_selected_is("grok")) ||
+    const char *accept = !body || bedrock_messages_active() ? "Accept: application/json" :
+        pv.copilot.stage == SCOPED_HTTP_POST || (delegated_provider_active() && delegated_codec_is("grok")) ||
         (pv.oc.live && (pv.oc.protocol == OC_RESPONSES || pv.oc.protocol == OC_GEMINI)) ?
         "Accept: text/event-stream" : "Accept: text/event-stream, application/json";
     if((!public_metadata && !pv.oc.active && !pv.delegated.phase && pv_headers(pv.spec,pv.entry,pv.name,&pv.headers)) || add_header("Expect:") ||
-        add_header(accept) || (b8q_messages() && add_header("Anthropic-Version: 2023-06-01")) ||
-        (body && !(pv.copilot.stage == B8I_POST && b8o_selected_is("copilot")) &&
+        add_header(accept) || (bedrock_messages_active() && add_header("Anthropic-Version: 2023-06-01")) ||
+        (body && !(pv.copilot.stage == SCOPED_HTTP_POST && delegated_codec_is("copilot")) &&
          add_header("Content-Type: application/json")))return -1;
 #define SET(k,v) if(curl_easy_setopt(pv.easy,CURLOPT_##k,v)!=CURLE_OK)return -1
     SET(URL,url);SET(HTTPHEADER,pv.headers);SET(PROXY,"");SET(NOSIGNAL,1L);
@@ -520,7 +520,7 @@ static int http_start_impl(const char *url,const char *body,uint64_t ms,int publ
 static int http_start(const char *url,const char *body,uint64_t ms){
     return http_start_impl(url,body,ms,0);
 }
-#include "b8f_public.inc"
+#include "oc_public_catalog.inc"
 static int sdk_start(json_t *body,const char *model,int listing,uint64_t ms){
     json_t *packet=json_pack("{s:s,s:s,s:s,s:O,s:b,s:O}","Kind",pv.spec->name,"Name",pv.name,"Model",model,"Snapshot",pv.snapshot,"List",listing,"Body",body?body:json_null());
     if(packet && !strcmp(pv.spec->name,"agy-bin") && !strcmp(pv.name,"agy-bin") &&
@@ -545,7 +545,7 @@ static const char *begin(json_t *body,uint64_t ms){
     char *url=pv_endpoint(pv.spec,pv.entry,model,0);
     if(!url)return "invalid or missing provider endpoint";
     json_t *data=NULL;
-    if(pv.spec==&zen_chat)data=d33_body(pv.spec,pv.entry,body,"");
+    if(pv.spec==&zen_chat)data=delegated_body(pv.spec,pv.entry,body,"");
     else if(!strcmp(wire,"chat"))data=pv_chat_request(body,pv.entry,pv.spec->name);
     else if(!strcmp(wire,"anthropic"))data=pv_anthropic_request(body,pv.entry);
     else if(!strcmp(wire,"gemini"))data=pv_gemini_request(body,pv.entry);
@@ -564,7 +564,7 @@ uint64_t term_pv_begin(const uint8_t *body,size_t len,uint64_t ms,uint8_t *out,s
 }
 uint64_t pv_step(uint64_t keyboard){
     if(!pv.running)return 0;
-    if(pv.acy_live)return a35_step((int)keyboard);
+    if(pv.acy_live)return acp_step((int)keyboard);
     if(pv.sdk)return pv_sdk_step((int)keyboard,&pv.sdk_bytes,&pv.sdk_length);
     int active=0,count=0;if(!pv.multi || curl_multi_perform(pv.multi,&active)!=CURLM_OK)return 0;
     if(active){struct curl_waitfd in={STDIN_FILENO,CURL_WAIT_POLLIN,0};
@@ -574,14 +574,14 @@ uint64_t pv_step(uint64_t keyboard){
     if(!msg || msg->msg!=CURLMSG_DONE)return 0;
     if(msg->data.result==CURLE_OPERATION_TIMEDOUT)return 1;
     if(msg->data.result!=CURLE_OK || curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&status)!=CURLE_OK || status<100)return 0;
-    if(status==200 && (pv.oc.scoped_stage==B8F_DISCOVERY ||
-       pv.oc.scoped_stage==B8F_AVAILABILITY || pv.oc.scoped_stage==B8F_PUBLIC))
+    if(status==200 && (pv.oc.scoped_stage==OC_SCOPED_DISCOVERY ||
+       pv.oc.scoped_stage==OC_SCOPED_AVAILABILITY || pv.oc.scoped_stage==OC_SCOPED_PUBLIC))
         pv.oc.scoped_get_complete=1;
-    if(status==200 && (pv.copilot.stage==B8I_DISCOVERY || pv.copilot.stage==B8I_CATALOG))
+    if(status==200 && (pv.copilot.stage==SCOPED_HTTP_DISCOVERY || pv.copilot.stage==SCOPED_HTTP_CATALOG))
         pv.copilot.get_complete=1;
-    if (status==200 && pv.delegated.grok_stage==B8M_CATALOG)
+    if (status==200 && pv.delegated.grok_stage==GROK_CATALOG_FETCH)
         pv.delegated.grok_get_complete=1;
-    return b8q_success(status) ? 200 : (uint64_t)status;
+    return bedrock_messages_success(status) ? 200 : (uint64_t)status;
 }
 uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     if(status==0 && pv.sdk && !strcmp(pv.name,"agy-bin"))
@@ -594,16 +594,16 @@ uint64_t pv_read(uint64_t status,uint8_t *out,size_t cap){
     }
     if(!pv.sdk){
         long code=0;
-        if(curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || (code!=200 && !b8q_success(code)))return 0;
+        if(curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || (code!=200 && !bedrock_messages_success(code)))return 0;
     }
     const char *data=pv.sdk?pv.sdk_bytes:pv.bytes;size_t n=pv.sdk?pv.sdk_length:pv.length;
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
     if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
     // Only a fully received, decoded tool batch can continue a scoped turn.
-    if(pv.delegated.phase==D33_STREAM && b8o_delegated_provider() && b8o_selected_is("grok") && pv.grok_mount[0] &&
-       status==200 && cap && result<=cap && b8h_grok_calls_pending())
+    if(pv.delegated.phase==DELEGATED_STREAM && delegated_provider_active() && delegated_codec_is("grok") && pv.grok_mount[0] &&
+       status==200 && cap && result<=cap && grok_calls_pending())
         pv.grok_replay=pv.delegated;
-    if(pv.copilot.stage==B8I_POST && b8o_delegated_provider() && status==200 && cap && result<=cap && b8i_tool_batch_complete())
+    if(pv.copilot.stage==SCOPED_HTTP_POST && delegated_provider_active() && status==200 && cap && result<=cap && tool_batch_complete())
         pv.copilot_replay=pv.delegated;
     if(pv.oc.live && pv.oc.phase==OC_STREAM_PHASE && status==200 && cap && result<=cap)
         pv.oc.live_confirmed=1;
@@ -635,7 +635,7 @@ static json_t *discover(json_t *info,int stale){
     json_t *doc=json_loadb(p?p:"",pv.sdk?pv.sdk_length:pv.length,JSON_REJECT_DUPLICATES,NULL);
     json_t *ids=pv_models_decode(pv.spec->name,doc);json_decref(doc);return ids;
 }
-static int b8k_oc_list(void);
+static int oc_direct_list(void);
 
 uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t rlen,uint8_t *out,size_t cap){
     json_t *args=json_loadb((const char*)request,rlen,JSON_REJECT_DUPLICATES,NULL);
@@ -658,14 +658,14 @@ uint64_t term_pv_list(const uint8_t *path,size_t n,const uint8_t *request,size_t
         error="model discovery failed; check provider configuration or use --stale";
         json_t *info=json_object_get(index,name);
         if(!json_is_true(json_object_get(info,"enabled")))goto done;
-        const PvSpec *named = !stale ? b8k_named_spec(pv.root, name) : NULL;
+        const PvSpec *named = !stale ? named_direct_spec(pv.root, name) : NULL;
         const int named_oc = named && !strcmp(named->name,"opencode-go");
         if(named_oc || (!stale && bind_direct_zen())){
             // Only bounded successful raw catalogs cross into Blood. Never
             // retry a transport or catalog error through the SDK.
             uint64_t status=0;
             if(!named_oc)status=fetch_models();
-            else if(b8k_oc_list()){do {status=pv_step(0);}while(status==3);}
+            else if(oc_direct_list()){do {status=pv_step(0);}while(status==3);}
             if(status==200 && pv.length && pv.length<cap){
                 out[0]=named_oc?'O':'Z';
                 memcpy(out+1,pv.bytes,pv.length);
@@ -697,7 +697,7 @@ done:;
 // the discovery document, chooses models and constructs provider JSON.
 extern int pv_oc_mode(json_t *, json_t *);
 extern int cfg_provider_token(const char *, const char *, char *, size_t);
-extern int d34_tag(char *, size_t, const char *);
+extern int delegated_tag_token(char *, size_t, const char *);
 extern int img_valid_root(const char *);
 static uint64_t oc_ms(void) {
     struct timespec t;
@@ -719,7 +719,7 @@ static int oc_prepare_transport(int delegated, int scoped) {
         if (n && root[n - 1] == '/') pv.oc.root[n - 1] = 0;
         if (!cfg_provider_token(pv.path, root, pv.oc.token, sizeof pv.oc.token)) return 0;
         // Go enforces the proxy token minimum on the resolved value.
-        if (scoped && (strlen(pv.oc.token) < 16 || !d34_tag(pv.oc.token, sizeof pv.oc.token, tag)))
+        if (scoped && (strlen(pv.oc.token) < 16 || !delegated_tag_token(pv.oc.token, sizeof pv.oc.token, tag)))
             return 0;
     }
     unsigned char id[16];
@@ -796,7 +796,7 @@ static int oc_transfer(int discovery, const char *body) {
     uint64_t now = oc_ms();
     if (!now || now >= pv.oc.deadline) return 0;
     uint64_t ms = pv.oc.deadline - now;
-    const int b8f = pv.oc.scoped_stage != B8F_IDLE;
+    const int oc_scoped = pv.oc.scoped_stage != OC_SCOPED_IDLE;
     char url[3500], session[96], *direct = NULL;
     const int gemini = body && pv.oc.protocol == OC_GEMINI;
     const int messages = body && pv.oc.protocol == OC_MESSAGES;
@@ -807,10 +807,10 @@ static int oc_transfer(int discovery, const char *body) {
                            messages ? "/messages/v1/messages" : responses ? "/responses" : "/chat/completions";
         char google_path[830];
         if (gemini) {
-            char *escaped = b8f ? pv_oc_escape_model(pv.oc.path_model) : NULL;
-            if (b8f && !escaped) return 0;
+            char *escaped = oc_scoped ? pv_oc_escape_model(pv.oc.path_model) : NULL;
+            if (oc_scoped && !escaped) return 0;
             int size = snprintf(google_path, sizeof google_path, "/gemini/models/%s:streamGenerateContent?alt=sse",
-                                b8f ? escaped : pv.oc.path_model);
+                                oc_scoped ? escaped : pv.oc.path_model);
             curl_free(escaped);
             if (size < 0 || (size_t)size >= sizeof google_path) return 0;
             path = google_path;
@@ -826,10 +826,10 @@ static int oc_transfer(int discovery, const char *body) {
         }
         explicit_bzero(auth, sizeof auth);
         if (rc) return 0;
-        if (b8f && discovery) {
+        if (oc_scoped && discovery) {
             if (add_header("X-Term-LLM-Proxy-Capabilities: classification, classification-default, "
                            "classification-names, embedding-names, embedding-default, stall-guard, mcp")) return 0;
-        } else if (add_header(b8f ? "X-Term-LLM-Proxy-App: term-llm" : "X-Term-LLM-Proxy-App: term-llm-blood")) return 0;
+        } else if (add_header(oc_scoped ? "X-Term-LLM-Proxy-App: term-llm" : "X-Term-LLM-Proxy-App: term-llm-blood")) return 0;
     } else {
         PvSpec chat = *pv.spec;
         chat.wire = wire;
@@ -860,7 +860,7 @@ static int oc_transfer(int discovery, const char *body) {
     if (body) gpt_start_provider(responses ? "opencode-responses" : messages ? "opencode-messages" : wire);
     return 1;
 }
-#include "b8k_transport.inc"
+#include "oc_direct_transport.inc"
 
 // 1 ready; 2 poll discovery first; 3 different provider type or SDK-only config.
 uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, size_t len,
@@ -870,7 +870,7 @@ uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, s
     if (!len && choose(path, n, "opencode-go")) return 0;
     if (!pv.spec || strcmp(pv.name, "opencode-go")) return 0;
     if (strcmp(pv.spec->name, "opencode-go")) return 3;
-    if (pv.oc.scoped_replay) b8f_forget_scope();
+    if (pv.oc.scoped_replay) oc_scoped_forget_scope();
     pv.oc.live_wire[0] = 0;
     if (len) {
         char id[257];
@@ -905,13 +905,13 @@ uint64_t term_oc_start(const uint8_t *path, size_t n, const uint8_t *selected, s
 // Deliver bounded successful GET responses only. Never return HTTP errors.
 uint64_t term_oc_read(uint8_t *out, size_t cap) {
     long code = 0;
-    enum B8fStage next = B8F_IDLE;
+    enum OcScopedStage next = OC_SCOPED_IDLE;
     if (pv.oc.scoped_stage) {
         if (!pv.oc.scoped_get_complete) return 0;
         switch (pv.oc.scoped_stage) {
-        case B8F_DISCOVERY: next = B8F_MOUNT; break;
-        case B8F_AVAILABILITY: next = B8F_PUBLIC_READY; break;
-        case B8F_PUBLIC: next = B8F_SELECT; break;
+        case OC_SCOPED_DISCOVERY: next = OC_SCOPED_MOUNT; break;
+        case OC_SCOPED_AVAILABILITY: next = OC_SCOPED_PUBLIC_READY; break;
+        case OC_SCOPED_PUBLIC: next = OC_SCOPED_SELECT; break;
         default: return 0;
         }
     }
@@ -932,14 +932,14 @@ uint64_t term_oc_read(uint8_t *out, size_t cap) {
     pv.oc.scoped_get_complete = 0;
     return size;
 }
-#include "b8d_transport.inc"
-#include "b8r_transport.inc"
-#include "b8f_transport.inc"
+#include "oc_live_transport.inc"
+#include "oc_scoped_list_transport.inc"
+#include "oc_scoped_transport.inc"
 
 uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, size_t len) {
     if (!pv.oc.active || pv.oc.phase || pv.running || (pv.oc.listing != (len == 0)) || len > GPT_LIMIT)
         return 0;
-    if (pv.oc.scoped_stage && (pv.oc.scoped_stage != B8F_READY || n || !len)) return 0;
+    if (pv.oc.scoped_stage && (pv.oc.scoped_stage != OC_SCOPED_READY || n || !len)) return 0;
     if (n) {
         if (!pv.oc.delegated || *pv.oc.mount || n >= sizeof pv.oc.mount || mount[0] != '/' ||
             memchr(mount, 0, n))
@@ -979,7 +979,7 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
         free(wire);
         return 0;
     }
-    if (pv.oc.scoped_stage) pv.oc.scoped_stage = B8F_POST;
+    if (pv.oc.scoped_stage) pv.oc.scoped_stage = OC_SCOPED_POST;
     int ok = oc_transfer(0, wire);
     free(wire);
     if (ok && pv.oc.live) strcpy(pv.oc.live_wire, pv.oc.path_model);
@@ -987,12 +987,12 @@ uint64_t term_oc_submit(const uint8_t *mount, size_t n, const uint8_t *body, siz
     return ok;
 }
 
-static void b8h_submitted(const uint8_t *mount, size_t n);
-static int b8h_principal(const uint8_t *mount, size_t n);
-#include "d33_transport.inc"
-#include "b8i_transport.inc"
-#include "b8p_transport.inc"
-#include "b8q_transport.inc"
-#include "b8h_binding.inc"
-#include "b8m_grok_transport.inc"
-#include "a35_transport.inc"
+static void grok_save_mount(const uint8_t *mount, size_t n);
+static int grok_principal(const uint8_t *mount, size_t n);
+#include "delegated_transport.inc"
+#include "scoped_http_transport.inc"
+#include "bedrock_responses_transport.inc"
+#include "bedrock_messages_transport.inc"
+#include "grok_binding.inc"
+#include "grok_catalog_transport.inc"
+#include "acp_transport.inc"

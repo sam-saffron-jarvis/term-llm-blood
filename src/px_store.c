@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
-#include "db22.h"
-#include "p30.h"
+#include "db_store.h"
+#include "proxy_native.h"
 #include "px.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -78,7 +78,7 @@ static int storage(Proxy *p, const char *dir, const char *hash) {
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW,
                         NULL) != SQLITE_OK)
         return 0;
-    return !d22_proxy(p->db, p->cfg, hash, &p->rev);
+    return !db_proxy(p->db, p->cfg, hash, &p->rev);
 }
 int px_init(Proxy *p, json_t *opts) {
     char *admin = load(js_text(opts, "admin"), 1);
@@ -143,7 +143,7 @@ json_t *px_issue(Proxy *p, json_t *body, int *code) {
            *providers = json_object_get(body, "providers");
     if (!!routes == !!providers)
         return NULL;
-    json_t *g = routes ? p31_explicit(p->cfg, routes) : px_grants(p->cfg, providers);
+    json_t *g = routes ? proxy_explicit_grants(p->cfg, routes) : px_grants(p->cfg, providers);
     if (!g)
         return NULL;
     *code = 500;
@@ -160,7 +160,7 @@ json_t *px_issue(Proxy *p, json_t *body, int *code) {
     hex(data, token + 7);
     if (!px_digest(token, digest) || !strcmp(p->admin, digest))
         goto done;
-    if (d22_exec(p->db, "BEGIN IMMEDIATE"))
+    if (db_exec(p->db, "BEGIN IMMEDIATE"))
         goto done;
     if (sqlite3_prepare_v2(p->db, "INSERT INTO callers(id,name,hash,created) VALUES(?,?,?,?)", -1,
                            &s, NULL))
@@ -169,10 +169,10 @@ json_t *px_issue(Proxy *p, json_t *body, int *code) {
     sqlite3_bind_text(s, 2, name, -1, SQLITE_STATIC);
     sqlite3_bind_text(s, 3, digest, -1, SQLITE_STATIC);
     sqlite3_bind_int64(s, 4, now);
-    if (sqlite3_step(s) == SQLITE_DONE && !d22_grant_insert(p->db, id, g)) {
+    if (sqlite3_step(s) == SQLITE_DONE && !db_grant_insert(p->db, id, g)) {
         response = json_pack("{s:{s:s,s:s,s:O,s:I,s:b},s:s}", "caller", "id", id, "name", name,
                              "grants", g, "created", (json_int_t)now, "revoked", 0, "token", token);
-        if (response && !d22_exec(p->db, "COMMIT"))
+        if (response && !db_exec(p->db, "COMMIT"))
             *code = 201;
         else {
             json_decref(response);
@@ -182,7 +182,7 @@ json_t *px_issue(Proxy *p, json_t *body, int *code) {
 done:
     sqlite3_finalize(s);
     if (!sqlite3_get_autocommit(p->db))
-        d22_exec(p->db, "ROLLBACK");
+        db_exec(p->db, "ROLLBACK");
     free(raw);
     json_decref(g);
     return response;

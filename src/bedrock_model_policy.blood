@@ -1,0 +1,184 @@
+namespace harness
+
+priv struct BedrockResponsesTarget {
+    priv model: str,
+    priv effort: str,
+}
+
+// Go Bedrock Responses matches ^(?:[a-z-]+\.)?openai\.(.+)$, but
+// retain the native literal model-ID limits. This is not an AWS hostname.
+// Return the offset of the nonempty OpenAI leaf, or zero for other IDs.
+priv fn bedrock_responses_openai_leaf(id: str) -> u64 {
+    if !pv_selector_valid_model(id) { return 0 }
+    let bare: u64 = if id.starts_with("openai.") && id.len() > 7 { 7 } else { 0 }
+    let dot = id.find(".openai.") ?? return bare
+    if dot == 0 || id.len() <= dot + 8 { return bare }
+    for i in 0..dot {
+        let c = id.byte(i)
+        if (c < 'a' || c > 'z') && c != '-' { return bare }
+    }
+    dot + 8
+}
+
+// The YAML loader normalizes map keys, including model_map. Admit only
+// unambiguous model keys and literal IDs as values; this is not a resolver
+// for credentials, endpoints, YAML references or nested structures.
+priv fn bedrock_responses_literal_alias(alias: str) -> bool {
+    if !pv_selector_valid_model(alias) { return false }
+    let first = alias.byte(0)
+    if first < 'a' || first > 'z' || std.text.ascii_lower_str(alias) != alias { return false }
+    match alias {
+        "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n" => false,
+        _ => true,
+    }
+}
+
+priv fn bedrock_qualified_model(model: str) -> bool {
+    model.starts_with("anthropic.") || model.starts_with("us.anthropic.") ||
+        model.starts_with("eu.anthropic.") || model.starts_with("ap.anthropic.") ||
+        model.starts_with("global.anthropic.") || model.starts_with("arn:aws:bedrock:")
+}
+
+priv fn bedrock_mapped_model(model: str, aliases: Option<std.json.Cursor>) -> str fails { std.json.Bad } {
+    // Go bypasses the alias map for qualified IDs. Its built-in aliases are
+    // all non-OpenAI, so none can confer Responses eligibility.
+    if bedrock_qualified_model(model) { return model.clone() }
+    if aliases is .Some(table) && table.opt_field(model)? is .Some(value) { return value.as_str()? }
+    model.clone()
+}
+
+priv fn bedrock_effort_suffix(last: str) -> bool {
+    match last {
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
+        _ => false,
+    }
+}
+
+priv fn bedrock_responses_aliases_valid(aliases: Option<std.json.Cursor>) -> bool fails { std.json.Bad } {
+    if aliases is .Some(table) {
+        if table.kind()? != .Object || !oc_assistant_unique(table)? { return false }
+        let fields = table
+        let n: u64 = 0
+        while (fields.next_field()?) is .Some(field) {
+            n += 1
+            if n > 256 || !bedrock_responses_literal_alias(field.key_str()?) || field.value.kind()? != .Str ||
+                !pv_selector_valid_model(field.value.as_str()?) { return false }
+        }
+    }
+    true
+}
+
+priv fn bedrock_responses_decode_target(doc: str, raw: str) -> Option<BedrockResponsesTarget> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(doc)
+    let .Some(entry) = docs.next_doc()? else { return .None }
+    if !docs.at_end() || entry.kind()? != .Object || !oc_assistant_unique(entry)? { return .None }
+    let aliases = entry.opt_field("model_map")?
+    if !bedrock_responses_aliases_valid(aliases)? { return .None }
+    let selector = tool_args_go_trim(raw)
+    if !pv_selector_valid_model(selector) || selector == "fast" { return .None }
+    let resolved = bedrock_mapped_model(selector, aliases)?
+    // An exact alias resolving to a different OpenAI ID wins even when its
+    // own name ends in an effort. A mapped ID is never parsed for a suffix.
+    if resolved != selector && bedrock_responses_openai_leaf(resolved) != 0 {
+        return .Some(BedrockResponsesTarget { model: move resolved, effort: "" })
+    }
+    let effort = ""
+    let dash = selector.rfind("-") ?? 0
+    if dash > 0 {
+        let last = selector[dash + 1..selector.len()]
+        if bedrock_effort_suffix(last) {
+            resolved = bedrock_mapped_model(selector[0..dash].clone(), aliases)?
+            effort = last.clone()
+        }
+    }
+    if bedrock_responses_openai_leaf(resolved) == 0 { return .None }
+    .Some(BedrockResponsesTarget { model: move resolved, effort: move effort })
+}
+
+// The provider receives the launch selection after Go's command/agent/model
+// overrides. The caller holds that selection fixed on every continuation.
+// Per-request reasoning effort still takes priority over this suffix effort.
+priv fn bedrock_responses_select_target(doc: str, selector: str) -> Result<Option<BedrockResponsesTarget>,str> {
+    if doc.len() > 65536 { return .Ok(.None) }
+    let target = bedrock_responses_decode_target(doc, selector) catch {
+        _ => return .Err("invalid Bedrock native launch configuration"),
+    }
+    .Ok(move target)
+}
+
+priv fn bedrock_responses_discovery_config(doc: str, name: str) -> Result<bool,str> fails { std.json.Bad, DiscoveryPolicyInvalid } {
+    let root = std.json.Cursor.new(doc)
+    let providers = delegated_policy_required(root,"providers")?
+    let unsupported = "unsupported Bedrock proxy discovery configuration"
+    while (providers.next_elem()?) is .Some(provider) {
+        if delegated_policy_required(provider,"id")?.as_str()? != name { continue }
+        let routes = delegated_policy_required(provider,"routes")?
+        let .Some(route) = routes.next_elem()? else { return .Err(unsupported) }
+        if delegated_policy_required(route,"profile")?.as_str()? != "bedrock" || routes.next_elem()?.is_some() { return .Err(unsupported) }
+        let .Some(config) = delegated_policy_field(provider,"config")? else { return .Ok(false) }
+        if config.kind()? == .Null { return .Ok(false) }
+        let has_models = delegated_policy_field(config,"allowed_models")?.is_some()
+        let _ = delegated_policy_field(config,"model")?
+        while (config.next_field()?) is .Some(field) {
+            match field.key_str()? {
+                "type" | "allowed_models" => {},
+                "model" => {
+                    // A default hint does not replace the pinned launch
+                    // selector, and grants no permission to use another ID.
+                    if field.value.kind()? == .Null { continue }
+                    let model = field.value.as_str()?
+                    if !model.is_empty() && !pv_selector_valid_model(model) { return .Err(unsupported) }
+                },
+                _ => return .Err(unsupported),
+            }
+        }
+        return .Ok(has_models)
+    }
+    .Err(unsupported)
+}
+
+// Both the original selector and its final wire ID must pass the same
+// exact selected-row model ceiling. The C snapshot separately checks local
+// policy; no remote metadata can confer eligibility or change resolution.
+priv fn bedrock_responses_discovery_mount(doc: str, name: str, selector: str, target: BedrockResponsesTarget) -> Result<str,str> {
+    let mount = delegated_mount(doc, name, "bedrock")?
+    let _ = delegated_compatible(doc, name, "bedrock")?
+    let config = bedrock_responses_discovery_config(doc, name) catch {
+        _ => return .Err("malformed Bedrock proxy discovery configuration"),
+    }
+    if !config? { return .Ok(move mount) }
+    let models = delegated_model_policy(doc, name)?
+    if !delegated_model_admitted(models.view_of(), selector) || !delegated_model_admitted(models.view_of(), target.model) {
+        return .Err("model is not allowed by Bedrock proxy discovery allowed_models")
+    }
+    .Ok(move mount)
+}
+
+test "Bedrock launch preserves full IDs and literal alias precedence over suffixes" {
+    let aliases = r#"{"model_map":{"orbit":"global.openai.gpt-6-luna","orbit-high":"us.openai.gpt-6-luna-low"}}"#
+    let .Some(exact) = bedrock_responses_select_target(aliases, "orbit-high").value()? else { assert false; return }
+    assert exact.model == "us.openai.gpt-6-luna-low" && exact.effort == ""
+    let .Some(suffix) = bedrock_responses_select_target(aliases, "orbit-xhigh").value()? else { assert false; return }
+    assert suffix.model == "global.openai.gpt-6-luna" && suffix.effort == "xhigh"
+    let .Some(full) = bedrock_responses_select_target("{}", "eu.openai.gpt-6-luna-v1:0-minimal").value()? else { assert false; return }
+    assert full.model == "eu.openai.gpt-6-luna-v1:0" && full.effort == "minimal"
+}
+
+test "Bedrock OpenAI classification does not reinterpret qualified foreign IDs" {
+    let aliases = r#"{"model_map":{"us.anthropic.claude":"global.openai.gpt-6-luna","arn:aws:bedrock:example":"openai.gpt-6-luna"}}"#
+    assert bedrock_responses_select_target(aliases, "us.anthropic.claude").value()?.is_none()
+    assert bedrock_responses_select_target(aliases, "arn:aws:bedrock:example").value()?.is_none()
+    assert bedrock_responses_openai_leaf("global.other.openai.gpt-6-luna") == 0
+    assert bedrock_responses_openai_leaf("global.openai.") == 0
+    assert bedrock_responses_openai_leaf("openai.gpt-6-luna") == 7
+}
+
+test "Bedrock discovery binds both IDs only on the exact safe scoped row" {
+    let doc = r#"{"providers":[{"id":"bedrock","family":"inference","routes":[{"name":"bedrock","profile":"bedrock","local_prefix":"/decoy/"}]},{"id":"lab","family":"inference","routes":[{"name":"lab","profile":"bedrock","local_prefix":"/team/bed/"}],"config":{"type":"bedrock","allowed_models":["orbit","global.openai.gpt-6-luna"]}}]}"#
+    let id = BedrockResponsesTarget { model: "global.openai.gpt-6-luna", effort: "" }
+    assert bedrock_responses_discovery_mount(doc, "lab", "orbit", id) == .Ok("/team/bed")
+    assert bedrock_responses_discovery_mount(doc, "lab", "other", id).is_err()
+    assert bedrock_responses_discovery_mount(doc, "lab", "orbit", BedrockResponsesTarget { model: "global.openai.other", effort: "" }).is_err()
+    assert bedrock_responses_discovery_mount(doc.replace("/team/bed/", "/decoy/bed/"), "lab", "orbit", id).is_err()
+    assert bedrock_responses_discovery_mount(doc.replace(r#""type":"bedrock""#,r#""type":"openai""#), "lab", "orbit", id).is_err()
+}

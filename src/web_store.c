@@ -2,8 +2,8 @@
 // in-memory storage when sessions.enabled is false. A client ID is consumed
 // before dispatch, even when the upstream connection ends ambiguously.
 #define _GNU_SOURCE
-#include "db22.h"
-#include "b6b_store.h"
+#include "db_store.h"
+#include "web_upload_store.h"
 #include <sqlite3.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -68,7 +68,7 @@ static int store_open(int persist, const char *workspace) {
                         NULL) != SQLITE_OK)
         return 0;
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 8388608);
-    return d22_web_open(db) == 0;
+    return db_web_open(db) == 0;
 }
 // Immutable startup binding. Keep these out of the public API: only the
 // installed agent label is part of the frontend's session metadata.
@@ -130,7 +130,7 @@ done:
 }
 
 static json_t *list(void) {
-    json_t *rows = d22_web_list(db);
+    json_t *rows = db_web_list(db);
     for (size_t i = json_array_size(rows); i > 0; --i) {
         json_t *row = json_array_get(rows, i - 1);
         const char *id = getstr(row, "id");
@@ -147,16 +147,16 @@ static json_t *list(void) {
 static int attachment_refs(json_t *refs, json_t *index) {
     size_t i, count = json_array_size(refs);
     json_t *ref;
-    if (!json_is_array(refs) || !count || count > B6B_UPLOAD_MAX_COUNT || !json_is_integer(index) ||
+    if (!json_is_array(refs) || !count || count > WEB_UPLOAD_MAX_COUNT || !json_is_integer(index) ||
         json_integer_value(index) < 0 || json_integer_value(index) > (json_int_t)count)
         return 0;
     json_array_foreach(refs, i, ref) {
         const char *id = getstr(ref, "upload_id");
         const char *name = getstr(ref, "filename"), *mime = getstr(ref, "media_type");
         json_t *size = json_object_get(ref, "size_bytes");
-        if (!id || strlen(id) != B6B_UPLOAD_ID_CAP - 1 || strncmp(id, "upl_", 4) || !name || !*name ||
+        if (!id || strlen(id) != WEB_UPLOAD_ID_CAP - 1 || strncmp(id, "upl_", 4) || !name || !*name ||
             !mime || (strcmp(mime, "image/png") && strcmp(mime, "text/plain")) ||
-            !json_is_integer(size) || json_integer_value(size) < 1 || json_integer_value(size) > B6B_UPLOAD_MAX_BYTES)
+            !json_is_integer(size) || json_integer_value(size) < 1 || json_integer_value(size) > WEB_UPLOAD_MAX_BYTES)
             return 0;
     }
     return 1;
@@ -164,7 +164,7 @@ static int attachment_refs(json_t *refs, json_t *index) {
 
 static int load_attachments(sqlite3_stmt *s, const char *session, json_t *turn) {
     if (sqlite3_column_type(s, 1) == SQLITE_NULL)
-        return 1; // B6a, or an ordinary text turn.
+        return 1; // Web tools, or an ordinary text turn.
     const char *data = (const char *)sqlite3_column_text(s, 1);
     size_t len = (size_t)sqlite3_column_bytes(s, 1);
     json_t *packet = data && len <= 8192 ? json_loadb(data, len, JSON_REJECT_DUPLICATES, NULL) : NULL;
@@ -179,7 +179,7 @@ static int load_attachments(sqlite3_stmt *s, const char *session, json_t *turn) 
         // Never accept payloads from SQLite. Only the live, exact-session store
         // may supply media bytes and only when its attested metadata matches.
         json_object_del(ref, "data");
-        json_t *upload = b6b_store_attachment(bound("agent"), session, getstr(ref, "upload_id"));
+        json_t *upload = web_upload_store_attachment(bound("agent"), session, getstr(ref, "upload_id"));
         const char *name = getstr(upload, "filename"), *mime = getstr(upload, "media_type");
         json_t *payload = json_object_get(upload, "data");
         int matches = name && !strcmp(name, getstr(ref, "filename")) &&
@@ -199,7 +199,7 @@ done:
 }
 
 static json_t *load(const char *selector) {
-    json_t *chat = d22_web_read(db, selector);
+    json_t *chat = db_web_read(db, selector);
     const char *id = getstr(chat, "id");
     sqlite3_stmt *s = NULL;
     if (!id || owned(id) != 1)
@@ -374,7 +374,7 @@ static json_t *save(json_t *val) {
         return NULL;
     int owner = owned(id);
     json_t *last = json_array_get(turns, count - 1);
-    if (owner >= 0 && !d22_web_save(db, val) &&
+    if (owner >= 0 && !db_web_save(db, val) &&
         (!binding || ((owner == 1 || first_binding(id)) && save_rounds(id, last) &&
                       save_attachments(id, last))) &&
         execute("COMMIT"))
@@ -388,7 +388,7 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
     if (!db)
         return 0;
     if (op == 5 || op == 6)
-        return binding ? b6b_pending(bound("agent"), op == 6, data, len, out, cap) : 0;
+        return binding ? web_upload_pending(bound("agent"), op == 6, data, len, out, cap) : 0;
     json_t *v = NULL,
            *arg = len ? json_loadb((const char *)data, len, JSON_REJECT_DUPLICATES, NULL) : NULL;
     if (op == 1)

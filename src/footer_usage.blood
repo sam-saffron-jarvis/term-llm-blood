@@ -1,0 +1,111 @@
+namespace harness
+
+// A coarse UTF-8 bytes-per-token heuristic with per-message framing. This
+// counts model-facing content, not rendered rows, unsent edits, or reasoning.
+priv fn footer_message_tokens(text: str) -> u64 {
+    let size = text.len()
+    if size == 0 { return 0 }
+    4 + 1 + (size - 1) / 4
+}
+
+priv fn footer_usage_add(a: u64, b: u64) -> u64 {
+    let max_tokens: u64 = 18446744073709551615
+    if b > max_tokens - a { return max_tokens }
+    a + b
+}
+
+priv fn footer_estimated_usage(s: ChatState) -> u64 {
+    let used = footer_message_tokens(s.system)
+    // Mirror chat_request: only adjacent, complete, successful exchanges
+    // are replayed; a running turn has a separate trailing user prompt.
+    let i: u64 = 1
+    while i < s.history.len() {
+        let user = s.history[i - 1]
+        let answer = s.history[i]
+        i += 1
+        if user.role != "user" || answer.role != "assistant" || user.failed || answer.failed ||
+            user.text.is_empty() || answer.text.is_empty() {
+            continue
+        }
+        used += footer_message_tokens(user.text) + footer_message_tokens(answer.text)
+    }
+    if s.busy {
+        if !s.history.is_empty() {
+            let last = s.history[s.history.len() - 1]
+            if last.role == "user" && !last.failed { used += footer_message_tokens(last.text) }
+        }
+        // Prefer live output tokens when available; don't count the same
+        // text twice. Without a live count, estimate from the partial reply.
+        let output = if s.stream_tokens > 0 { s.stream_tokens } else { footer_message_tokens(s.partial) }
+        used = footer_usage_add(used, output)
+    }
+    used
+}
+
+priv fn footer_usage(s: ChatState) -> str {
+    if s.context_limit == 0 { return "" }
+    let used: u64 = 0
+    if !s.busy {
+        let i = s.history.len()
+        while i > 0 {
+            i -= 1
+            let msg = s.history[i]
+            if msg.role == "assistant" && !msg.failed {
+                used = footer_usage_add(msg.input, msg.output)
+                break
+            }
+        }
+    }
+    if used == 0 { used = footer_estimated_usage(s) }
+    let current = if used == 0 { "0" } else { footer_count(used) }
+    let limit = footer_count(s.context_limit)
+    "~$current/$limit"
+}
+
+test "footer context meter requires a known limit and ignores unsent input" {
+    let s = ChatState { model: "fixture", edit: ChatEdit { text: "draft" } }
+    assert footer_usage(s) == ""
+    s.context_limit = 128000
+    assert footer_usage(s) == "~0/128K"
+    s.system = "12345"
+    assert footer_estimated_usage(s) == 6
+    assert footer_usage(s) == "~0K/128K"
+}
+
+test "footer context meter prefers the latest successful reported total when idle" {
+    let s = ChatState { model: "fixture", context_limit: 128000, history: [
+        ChatMsg { role: "user", text: "hi" },
+        ChatMsg { role: "assistant", text: "hey", input: 30720, output: 7 },
+        ChatMsg { role: "user", text: "no", failed: true },
+        ChatMsg { role: "assistant", text: "error", input: 80, output: 9, failed: true },
+    ] }
+    assert footer_usage(s) == "~31K/128K"
+    s.history.push(ChatMsg { role: "user", text: "next" })
+    s.history.push(ChatMsg { role: "assistant", text: "done" })
+    assert footer_estimated_usage(s) == 20
+    assert footer_usage(s) == "~0K/128K"
+}
+
+test "footer context meter estimates active prompt and output during streaming" {
+    let s = ChatState { model: "fixture", context_limit: 128000, busy: true, history: [
+        ChatMsg { role: "user", text: "hi" },
+        ChatMsg { role: "assistant", text: "hey", input: 80, output: 7 },
+        ChatMsg { role: "user", text: "next" },
+    ] }
+    assert footer_estimated_usage(s) == 15
+    assert footer_usage(s) == "~0K/128K"
+    s.partial = "hello"
+    assert footer_estimated_usage(s) == 21
+    assert footer_usage(s) == "~0K/128K"
+    s.stream_tokens = 13000
+    assert footer_usage(s) == "~13K/128K"
+}
+
+priv fn footer_config_limit(index: str, provider: str, model: str) -> u64 fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(index)
+    let .Some(root) = docs.next_doc()? else { return 0 }
+    let .Some(entry) = root.opt_field(provider)? else { return 0 }
+    let .Some(limits) = entry.opt_field("input_budgets")? else { return 0 }
+    let .Some(limit) = limits.opt_field(model)? else { return 0 }
+    limit.as_u64()?
+}

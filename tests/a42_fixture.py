@@ -41,7 +41,7 @@ HIDDEN_MARKERS = (
     "cedar-private-argument",
 )
 
-_SCHEMA = Path(__file__).resolve().parents[1] / "src" / "db22_schema.inc"
+_SCHEMA = Path(__file__).resolve().parents[1] / "src" / "db_schema.inc"
 _STAMP = "2026-01-02T03:04:05Z"
 
 

@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "p28.h"
+#include "proxy_writer.h"
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
 #include <sys/socket.h>
@@ -17,7 +17,7 @@ struct relay {
     char caller[192], id[40];
     long long seq, start, first, activity;
     json_t *meta;
-    P28Op op;
+    ProxyWriteOp op;
     int waiting, result;
     long status;
 };
@@ -53,14 +53,14 @@ static int evidence(struct relay *x, int final) {
                       "Tell us how this provider is billed; excluded from spending.");
     return m && !json_object_set_new(x->meta, "money", m);
 }
-static void delivered(P28Op *op);
+static void delivered(ProxyWriteOp *op);
 // Native workers wait off the network reactor; wake each only after its batch commits.
 struct native_ack {
     pthread_mutex_t mutex;
     pthread_cond_t wake;
     int done;
 };
-static void acknowledged(P28Op *op) {
+static void acknowledged(ProxyWriteOp *op) {
     struct native_ack *a = op->owner;
     pthread_mutex_lock(&a->mutex);
     a->done = 1;
@@ -68,8 +68,8 @@ static void acknowledged(P28Op *op) {
     pthread_mutex_unlock(&a->mutex);
 }
 static int submit(struct relay *x, int final) {
-    P28Op *o = &x->op;
-    *o = (P28Op){.owner = x,
+    ProxyWriteOp *o = &x->op;
+    *o = (ProxyWriteOp){.owner = x,
                  .ready = delivered,
                  .box = x->p->box,
                  .id = x->id,
@@ -82,7 +82,7 @@ static int submit(struct relay *x, int final) {
                  .outcome = js_text(x->meta, "outcome"),
                  .final = final,
                  .text = json_dumps(x->meta, JSON_COMPACT),
-                 .wire = p28_money(x->meta)};
+                 .wire = proxy_charge_record(x->meta)};
     if (!o->text || !o->wire) {
         free(o->text);
         free(o->wire);
@@ -94,7 +94,7 @@ static int submit(struct relay *x, int final) {
         o->owner = &a;
         o->ready = acknowledged;
         pthread_mutex_lock(&a.mutex);
-        p28_enqueue(o);
+        proxy_writer_enqueue(o);
         while (!a.done)
             pthread_cond_wait(&a.wake, &a.mutex);
         pthread_mutex_unlock(&a.mutex);
@@ -105,7 +105,7 @@ static int submit(struct relay *x, int final) {
         return o->ok;
     }
     x->waiting = 1;
-    p28_enqueue(o);
+    proxy_writer_enqueue(o);
     return 1;
 }
 static int admit(struct relay *x, json_t *route, const char *path, const char *method, size_t n,
@@ -135,7 +135,7 @@ static int admit(struct relay *x, json_t *route, const char *path, const char *m
                         "revision", (json_int_t)p->rev, "sent", (json_int_t)n);
     clear(s);
     x->local = !strcmp(js_text(route, "billing"), "local");
-    if (!x->meta || !evidence(x, 0) || !p27_limits(x->caller, 1, p->limit))
+    if (!x->meta || !evidence(x, 0) || !proxy_forward_limit(x->caller, 1, p->limit))
         return 503;
     p->active++;
     return 0;
@@ -144,17 +144,17 @@ static json_t *usage(struct relay *x) {
     if (!x->sample || !x->bytes)
         return NULL;
     if (x->sse)
-        return p27_sse(x->sample, x->bytes);
+        return proxy_stream_usage(x->sample, x->bytes);
     if (!x->json)
         return NULL;
     json_t *body = json_loadb(x->sample, x->bytes, JSON_REJECT_DUPLICATES, NULL);
     if (!body)
         return NULL;
-    json_t *u = p27_gemini(body);
+    json_t *u = proxy_gemini_usage(body);
     if (!u)
-        u = p27_anthropic(body);
+        u = proxy_anthropic_usage(body);
     if (!u)
-        u = p27_ollama(body);
+        u = proxy_ollama_usage(body);
     if (!u)
         u = pr_usage(body);
     json_decref(body);
@@ -182,7 +182,7 @@ static int begin(struct relay *x, long status) {
         return 0;
     char *ct = NULL;
     curl_easy_getinfo(x->easy, CURLINFO_CONTENT_TYPE, &ct);
-    const char *type = p27_content(ct);
+    const char *type = proxy_content_type(ct);
     x->sse = !strcmp(type, "text/event-stream");
     x->json = !strcmp(type, "application/json");
     evhttp_add_header(evhttp_request_get_output_headers(x->r), "Content-Type", type);
@@ -199,7 +199,7 @@ static void finish(struct relay *x, int ok) {
     if (x->easy)
         curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &status);
     if (x->attached)
-        p27_remove(p, x->easy);
+        proxy_reactor_remove(p, x->easy);
     if (!x->r || status < 200 || status >= 300)
         ok = 0;
     if (x->timeout)
@@ -236,15 +236,15 @@ static void respond(struct relay *x, int ok, long status) {
     if (x->easy)
         curl_easy_cleanup(x->easy);
     curl_slist_free_all(x->headers);
-    p27_limits(x->caller, -1, p->limit);
+    proxy_forward_limit(x->caller, -1, p->limit);
     p->active--;
     json_decref(x->meta);
     free(x->sample);
     free(x->override);
     free(x);
-    p27_drained(p);
+    proxy_reactor_drained(p);
 }
-void p27_done(CURL *easy, CURLcode code) {
+void proxy_relay_done(CURL *easy, CURLcode code) {
     struct relay *x = NULL;
     curl_easy_getinfo(easy, CURLINFO_PRIVATE, &x);
     if (x) {
@@ -267,7 +267,7 @@ static int schedule(struct relay *x) {
     struct timeval t = {ms / 1000, (ms % 1000) * 1000};
     return evtimer_add(x->deadline, &t);
 }
-static void delivered(P28Op *o) {
+static void delivered(ProxyWriteOp *o) {
     struct relay *x = o->owner;
     x->waiting = 0;
     if (!o->ok)
@@ -275,7 +275,7 @@ static void delivered(P28Op *o) {
     if (o->final)
         return respond(x, x->result, x->status);
     x->seq = o->seq;
-    if (!x->r || schedule(x) || !p27_submit(x->p, x->easy))
+    if (!x->r || schedule(x) || !proxy_reactor_submit(x->p, x->easy))
         return finish(x, 0);
     x->attached = 1;
 }
@@ -380,7 +380,7 @@ void px_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *s
         if (*model && !strcmp(method, "POST") &&
             ((!strcmp(profile, "openai-decisions") && !strcmp(suffix, "/decisions")) ||
              (!strcmp(profile, "typesafe") && !strcmp(suffix, "/v1/systemone")))) {
-            int e = p27_override(model, body, n, &override);
+            int e = proxy_model_override(model, body, n, &override);
             if (e)
                 return px_error(r, e);
             if (override) {
@@ -409,7 +409,7 @@ void px_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *s
     x->r = r;
     x->override = override;
     x->activity = x->start = now();
-    x->tap = p27_usage_mode(route) == 1 && strcmp(method, "HEAD") && strcmp(suffix, "/models");
+    x->tap = proxy_usage_mode(route) == 1 && strcmp(method, "HEAD") && strcmp(suffix, "/models");
     int err = admit(x, route, suffix, method, n, hash);
     if (err) {
         free(override);
@@ -454,4 +454,4 @@ void px_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char *s
 }
 
 // Shared accounting functions, native transport bridge.
-#include "p30_store.inc"
+#include "proxy_native_store.inc"

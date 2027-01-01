@@ -1,0 +1,178 @@
+namespace harness
+
+priv const PROFILE_SKILL_ACTIVATE_PARAMS: str = r#"{"type":"object","properties":{"name":{"type":"string","description":"Installed skill name"},"prompt":{"type":"string","description":"Optional task context"}},"required":["name"],"additionalProperties":false}"#
+priv const PROFILE_SKILL_RESOURCE_DEF: str = r#"{"type":"function","function":{"name":"read_skill_resource","description":"Read a text reference named in an activated installed skill's instructions. Only bounded Markdown and plain text under references/ can be read. Requires separate approval.","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Previously activated installed skill"},"path":{"type":"string","description":"Relative path named by the skill, e.g. references/guide.md"}},"required":["name","path"],"additionalProperties":false}}}"#
+
+priv fn profile_skill_selected(selection: SkillRunSelection, doc: SkillDoc) -> bool {
+    !selection.off && (selection.discover || agent_has(selection.names.view_of(), doc.name)) &&
+        doc.source == "user" && skill_search_eligible(doc)
+}
+
+pub fn profile_skill_registry(profile: AgentProfile, skills: SkillRun) -> Result<(str,str),str> {
+    if !skills.enabled || !installed_profile_allows(profile, "activate_skill") { return .Ok(("", "")) }
+    if !skills.catalog_error.is_empty() { return .Err(skills.catalog_error.clone()) }
+    let selected = skill_run_selection(profile.skills)?
+    let names = ""
+    let count: u64 = 0
+    for doc in skills.catalog {
+        if !profile_skill_selected(selected, doc) { continue }
+        if count >= 64 || names.len() + doc.name.len() + 2 > 4096 {
+            return .Err("profile skill catalog exceeds the activation limit; select fewer skills")
+        }
+        if count > 0 { names.push(", ") }
+        names.push(doc.name)
+        count += 1
+    }
+    if count == 0 { return .Ok(("", "")) }
+    let desc = std.json.encode("Activate an installed skill to load its instructions. Activation never executes scripts or adds tools. Available skills: $names.")
+    let activate_def = "{\"type\":\"function\",\"function\":{\"name\":\"activate_skill\",\"description\":$desc,\"parameters\":$PROFILE_SKILL_ACTIVATE_PARAMS}}"
+    if installed_profile_allows(profile, "read_skill_resource") {
+        return .Ok(("activate_skill,read_skill_resource", "[$activate_def,$PROFILE_SKILL_RESOURCE_DEF]"))
+    }
+    .Ok(("activate_skill", "[$activate_def]"))
+}
+
+priv fn profile_skill_args(raw: str, resource: bool) -> Result<(str,str),str> fails { std.json.Bad, OpenAiChatEncodeError } {
+    let invalid = "invalid skill arguments"
+    if raw.len() > 4096 { return .Err(invalid) }
+    let (syntax_error, _) = tool_args_json_error(raw)
+    if !syntax_error.is_empty() || openai_chat_check_fragment(raw)? != .Object { return .Err(invalid) }
+    let fields = std.json.Cursor.new(raw)
+    let name = ""
+    let value = ""
+    let seen_value = false
+    let key = if resource { "path" } else { "prompt" }
+    while (fields.next_field()?) is .Some(field) {
+        let field_key = field.key_str()?
+        if field_key == "name" && name.is_empty() {
+            name = field.value.as_str()?
+            if !skill_name_valid(name) { return .Err(invalid) }
+        } else if field_key == key && !seen_value {
+            value = field.value.as_str()?
+            seen_value = true
+        } else { return .Err(invalid) }
+    }
+    if name.is_empty() || (resource && value.is_empty()) || value.len() > 1024 || value.contains("\0") {
+        return .Err(invalid)
+    }
+    .Ok((move name, move value))
+}
+
+priv fn profile_skill_reference_path(path: str) -> bool {
+    if path.len() > 240 || !path.starts_with("references/") ||
+        !(path.ends_with(".md") || path.ends_with(".markdown") || path.ends_with(".txt")) { return false }
+    for component in path.split("/") {
+        if component.is_empty() || component.starts_with(".") { return false }
+        for c in component.chars() {
+            if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') &&
+                c != '_' && c != '-' && c != '.' { return false }
+        }
+    }
+    true
+}
+
+priv fn profile_skill_ref_boundary(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 39u8 || c == 34u8 || c == 96u8 ||
+        c == 40u8 || c == 41u8 || c == 91u8 || c == 93u8 || c == 60u8 || c == 62u8
+}
+
+// Only exact literal references from the installed instruction body grant a
+// read. Never let prompt arguments, a sibling resource, or a path substring
+// supply a reference. No extension of the ordinary read_file path scope.
+priv fn profile_skill_mentions(body: str, path: str) -> bool {
+    if !profile_skill_reference_path(path) || !body.contains(path) { return false }
+    for (i, c) in body.char_indices() {
+        if c != 'r' || (i != 0 && !profile_skill_ref_boundary(body.byte(i - 1))) { continue }
+        let end = i + path.len()
+        if end > body.len() || (end < body.len() && !profile_skill_ref_boundary(body.byte(end))) { continue }
+        if body[i..end] == path { return true }
+    }
+    false
+}
+
+priv fn profile_skill_read_reference(cfg: CliConfig, doc: SkillDoc, path: str) -> Result<str,str>
+needs { ProfileNative, std.sys.Env } {
+    // Resolve the same installed source, not the current working directory.
+    // Abort on a broken higher-priority entry, just like catalog discovery.
+    let roots = skill_registry_roots(cfg, true)?
+    for root in roots {
+        if !skill_registry_contains(root.names.view_of(), doc.name) { continue }
+        let filename = "SKILL.md"
+        let raw = bundle_read(root.path, doc.name, filename)?
+        if raw.is_none() {
+            filename = "skill.md"
+            raw = bundle_read(root.path, doc.name, filename)?
+        }
+        let .Some(manifest) = raw else { continue }
+        let now = skill_decode(doc.name, "user", manifest)?
+        if !skill_search_eligible(now) || now.body != doc.body || now.description != doc.description {
+            return .Err("installed skill changed since chat startup")
+        }
+        return profile_skill_native_read(root.path, doc.name, filename, manifest, path)
+    }
+    .Err("installed skill is no longer available")
+}
+
+pub fn profile_skill_dispatch(watcher: std.sys.SignalWatcher, mut s: ChatState, cfg: CliConfig, c: CodeCall) -> Result<str,str>
+needs { ProfileNative, MdParser, McpNative, std.sys.Env, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty } {
+    let resource = c.name == "read_skill_resource"
+    if !s.installed_profile_enabled || !local_contains(s.installed_profile_names,c.name) || (!resource && c.name != "activate_skill") {
+        return .Err("skill tool is not enabled")
+    }
+    let .Some(profile) = s.installed_agent_profile else { return .Err("no installed profile is active") }
+    let (name, value) = (profile_skill_args(c.arguments,resource) catch { _ => .Err("invalid skill arguments") })?
+    let selected = skill_run_selection(profile.skills)?
+    let doc = skill_find(s.skill_run.catalog.view_of(), name)?
+    if !profile_skill_selected(selected, doc) { return .Err("skill is not available for model activation in this profile") }
+    if resource && (!local_contains(s.profile_skill_active,name) || !profile_skill_mentions(doc.body,value)) {
+        return .Err("only text references named by an activated installed skill can be read")
+    }
+    let scope = if resource { "Read one referenced text file from this installed skill. Text may reach the selected provider; no scripts or tools are loaded." }
+        else { "Load this installed skill's instructions for the selected provider. No scripts or tools are loaded; any bundled reference requires separate approval." }
+    if !foreground_swarm_decision(watcher, mut s, c.arguments, scope, c.name, true)? {
+        return .Ok("Tool call denied: skill approval not granted")
+    }
+    if resource {
+        let text = profile_skill_read_reference(cfg,doc,value)?
+        return .Ok("# Skill reference: $name/$value\n\n**Source:** installed skill\n\n$text")
+    }
+    let instructions = skill_activation(doc,"",true)?
+    if !local_contains(s.profile_skill_active,name) {
+        if !s.profile_skill_active.is_empty() { s.profile_skill_active.push(",") }
+        s.profile_skill_active.push(name)
+    }
+    if value.is_empty() { return .Ok(instructions) }
+    .Ok("**Task context:** $value\n\n$instructions")
+}
+
+test "B4a skill args reject malformed and duplicated fields" {
+    assert profile_skill_args(r#"{"name":"guide","prompt":"context"}"#,false)?.is_ok()
+    assert profile_skill_args(r#"{"name":"guide","path":"references/guide.md"}"#,true)?.is_ok()
+    assert profile_skill_args(r#"{"name":"guide","prompt":"one","prompt":"two"}"#,false)?.is_err()
+    assert (profile_skill_args(r#"{"name":"guide","path":null}"#,true) catch { _ => .Err("invalid skill arguments") }).is_err()
+    assert profile_skill_args(r#"{"name":"guide"}"#,true)?.is_err()
+}
+
+test "B4a skill reads are bound to exact safe text references" {
+    let path = "references/guide.md"
+    assert profile_skill_mentions("Read [this](references/guide.md) for more information.",path)
+    assert profile_skill_mentions("Read `references/guide.md` for more information.",path)
+    for body in ["x/references/guide.md", "references/guide.md.txt", "references/guide.md/b", "../references/guide.md"] {
+        assert !profile_skill_mentions(body,path)
+    }
+    for file in ["/references/guide.md", "references/../guide.md", "references//guide.md", "references/.hidden.md", "scripts/guide.txt", "references/guide.sh", "references/guide.md\0"] {
+        assert !profile_skill_reference_path(file)
+    }
+}
+
+priv fn profile_skill_native_read(root: str, name: str, filename: str, manifest: str, path: str) -> Result<str,str>
+needs { ProfileNative } {
+    let req = "{\"root\":${std.json.encode(root)},\"name\":${std.json.encode(name)},\"manifest_name\":${std.json.encode(filename)},\"manifest\":${std.json.encode(manifest)},\"path\":${std.json.encode(path)}}"
+    let out = std.bytes.Bytes.zeroed(32769)
+    let n = ProfileNative.profile_skill_read(std.bytes.of_str(req), mut out.slice_mut(0,out.len()))
+    if n == 0 || n > out.len() { return .Err("invalid native skill reference response") }
+    let .Some(text) = profile_packet(out.view_range(0,n), false)? else {
+        return .Err("invalid native skill reference response")
+    }
+    .Ok(move text)
+}

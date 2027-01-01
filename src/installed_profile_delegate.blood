@@ -1,0 +1,82 @@
+namespace harness
+
+pub fn profile_delegate_names() -> str {
+    delegation_spawn_names()
+}
+
+// Candidate only: the interactive caller must check the current parent route,
+// effective selection and terminal grant before opening the constrained host.
+// Go's spawn_agent declaration denotes the native lifecycle family. Neither
+// memory scripts nor a Code Mode marker are required for ordinary workers.
+pub fn profile_delegate_limits(profile: AgentProfile) -> DelegationLimits {
+    if profile.source != "user" || profile.chat_root.is_empty() || profile.chat_spawn_pref_override {
+        return DelegationLimits {}
+    }
+    if !agent_has(profile.enabled.view_of(), "spawn_agent") ||
+        (!profile.pref_enabled.is_empty() && !agent_has(profile.pref_enabled.view_of(), "spawn_agent")) {
+        return DelegationLimits {}
+    }
+    for name in profile_delegate_names().split(",") {
+        if agent_has(profile.disabled.view_of(), name) || agent_has(profile.pref_disabled.view_of(), name) {
+            return DelegationLimits {}
+        }
+    }
+    // An omitted or zero max_parallel uses the upstream default. Unknown or
+    // unsupported restrictions are rejected by the manifest/preference decoder.
+    let declared = profile.chat_spawn_parallel
+    if declared < 0 || declared > 32 { return DelegationLimits {} }
+    let single = if declared == 0 { 3u64 } else { declared.to_u64() }
+    // Native swarm_run is a separate legacy extension, never implicit in
+    // ordinary delegation. Reuse its existing marker, denial and cap rules.
+    DelegationLimits { single: single, swarm: delegation_profile_limits(profile).swarm }
+}
+
+test "B4a installed ordinary delegation does not require memory or Code Mode" {
+    let profile = agent_decode_chat("example", r#"{"tools":{"enabled":["read_file","spawn_agent"]}}"#, "").value()?
+    assert profile.chat_memory.is_empty()
+    assert profile_delegate_limits(profile).single == 0
+    profile.chat_root = "/synthetic"
+    assert profile_delegate_limits(profile).single == 3
+    assert profile_delegate_limits(profile).swarm == 0
+    assert delegation_profile_limits(profile).single == 0
+    let bounded = agent_decode_chat("example", r#"{"tools":{"enabled":["spawn_agent"]},"spawn":{"max_parallel":1,"max_swarm_parallel":2}}"#, "").value()?
+    bounded.chat_root = "/synthetic"
+    assert profile_delegate_limits(bounded).single == 1
+    assert profile_delegate_limits(bounded).swarm == 0
+    bounded.chat_spawn_parallel = 33
+    assert profile_delegate_limits(bounded).single == 0
+}
+
+test "B4a preferences and explicit denials only narrow declared delegation" {
+    let profile = AgentProfile {
+        source: "user", chat_root: "/synthetic", key: "example",
+        enabled: ["read_file", "spawn_agent"],
+    }
+    for policy in [
+        "\"tools_enabled\":[\"read_file\"]",
+        "\"tools_disabled\":[\"wait_agent\"]",
+        "\"tools_disabled\":[\"spawn_agent\"]",
+        "\"spawn_max_parallel\":0",
+    ] {
+        let effective = agent_preferences(profile, "{\"agents\":{\"preferences\":{\"example\":{$policy}}}}").value()?
+        assert profile_delegate_limits(effective).single == 0
+    }
+    let allowed = agent_preferences(profile, r#"{"agents":{"preferences":{"example":{"tools_enabled":["spawn_agent"]}}}}"#).value()?
+    assert profile_delegate_limits(allowed).single == 3
+    profile.enabled = ["read_file"]
+    profile.pref_enabled = ["spawn_agent"]
+    assert profile_delegate_limits(profile).single == 0
+}
+
+test "B4a native swarm never expands the S52 policy" {
+    let profile = agent_decode_chat("example", r#"{"tools":{"enabled":["spawn_agent","spawn_script"]},"spawn":{"max_parallel":2,"max_swarm_parallel":50}}"#, "").value()?
+    profile.chat_root = "/synthetic"
+    let caps = profile_delegate_limits(profile)
+    assert caps.single == 2 && caps.swarm == 8
+    profile.pref_disabled = ["swarm_run"]
+    let solo = profile_delegate_limits(profile)
+    assert solo.single == 2 && solo.swarm == 0
+    profile.pref_disabled = ["spawn_script"]
+    let no_code = profile_delegate_limits(profile)
+    assert no_code.single == 2 && no_code.swarm == 0
+}

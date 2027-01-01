@@ -1,4 +1,4 @@
-#include "b7a_result.h"
+#include "named_job_result.h"
 
 /* A process can emit arbitrary bytes, or be clipped mid-codepoint. */
 json_t *js_output(const char *text) {

@@ -1,0 +1,77 @@
+namespace harness
+
+priv const ZEN_CHAT_BODY_INVALID: str = "invalid delegated Zen chat request"
+
+// Only named custom Zen opts into the Go opencompat effort parser.
+priv fn zen_chat_body(body: str, named: bool = false) -> Result<str,str> {
+    if body.len() > OC_REQUEST_MODEL_BODY_LIMIT { return .Err(ZEN_CHAT_BODY_INVALID) }
+    let (syntax_error, _) = tool_args_json_error(body)
+    if !syntax_error.is_empty() { return .Err(ZEN_CHAT_BODY_INVALID) }
+    zen_chat_body_decode(body,named) catch { _ => .Err(ZEN_CHAT_BODY_INVALID) }
+}
+
+priv fn zen_chat_body_decode(body: str, named: bool) -> Result<str,str> fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(body)
+    let .Some(root) = docs.next_doc()? else { return .Err(ZEN_CHAT_BODY_INVALID) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(ZEN_CHAT_BODY_INVALID)
+    }
+    let selected = root.field("model")?.as_str()?
+    let model = zen_normalize_model(selected)
+    let effort = ""
+    if named {
+        // Unlike OpenCode Go, ParseModelEffort is case-sensitive, excludes
+        // -none and has no availability lookup. Explicit effort wins.
+        for suffix in ["minimal", "medium", "xhigh", "high", "low", "max"] {
+            if model.ends_with("-${suffix}") {
+                model = model[..model.len() - suffix.len() - 1].clone()
+                effort = suffix.clone()
+                break
+            }
+        }
+    }
+    if !pv_selector_valid_model(model) { return .Err(ZEN_CHAT_BODY_INVALID) }
+    if model == selected { return .Ok(body.clone()) }
+
+    let out = "{"
+    while (root.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if key == "reasoning_effort" && !effort.is_empty() {
+            if field.value.kind()? == .Null || tool_args_go_trim(field.value.as_str()?).is_empty() { continue }
+            effort = ""
+        }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key == "model" {
+            out.push(std.json.encode(model))
+        } else {
+            // Copy raw values rather than reparsing numbers or escaped strings.
+            out.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        }
+    }
+    if !effort.is_empty() { openai_chat_push_member(mut out,"reasoning_effort",std.json.encode(effort)) }
+    out.push("}")
+    .Ok(out)
+}
+
+test "delegated Zen chat normalizes only the top-level model" {
+    let messages = r#"[{"role":"user","content":"雪"},{"role":"assistant","model":"bigpickle"}]"#
+    let extra = r#"{ "null":null, "enabled":false, "n":1e+02, "s":"\u0061", "big":9007199254740993 }"#
+    let body = "{\"messages\":$messages,\"mo\\u0064el\":\"\\tBIG PICKLE \",\"extension\":$extra,\"stream\":true}"
+    let expected = "{\"messages\":$messages,\"model\":\"big-pickle\",\"extension\":$extra,\"stream\":true}"
+    assert zen_chat_body(body) == .Ok(expected)
+    let unchanged = " { \"mo\\u0064el\":\"vendor/Model\\u002dv1\", \"extension\":$extra } "
+    assert zen_chat_body(unchanged) == .Ok(unchanged.clone())
+}
+
+test "delegated Zen chat rejects invalid envelopes and decoded duplicate keys" {
+    for body in ["", "[]", "{}", "{\"model\":null}", "{\"model\":1}", "{\"model\":\" \"}",
+                 "{\"model\":\"bigpickle\"} {}", "{\"model\":\"bigpickle\",}",
+                 "{\"model\":\"bigpickle\",\"mo\\u0064el\":\"other\"}",
+                 "{\"model\":\"bigpickle\",\"extra\":[],\"extra\":null}",
+                 "{\"model\":\"bigpickle\",\"extra\":[{\"x\":1,\"\\u0078\":2}]}",
+                 "{\"model\":\"bigpickle\",\"extra\":01}"] {
+        assert zen_chat_body(body) == .Err(ZEN_CHAT_BODY_INVALID)
+    }
+}

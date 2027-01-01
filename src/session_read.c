@@ -1,5 +1,5 @@
 #include "session_db.h"
-#include "db22.h"
+#include "db_store.h"
 
 #include <string.h>
 
@@ -413,14 +413,14 @@ static void inspect_paste_sql(sqlite3_context *ctx, int argc, sqlite3_value **ar
 #define INSPECT_PROVIDER "coalesce(nullif(s.provider_key COLLATE BINARY,''),s.provider)"
 #define INSPECT_MODE "coalesce(s.mode,'chat')"
 #define INSPECT_META "s.number,s.id," INSPECT_MODE "," INSPECT_PROVIDER ",s.model," \
-    "d22_time(s.created_at),d22_time(s.updated_at),(SELECT count(*) FROM main.messages m WHERE " \
+    "db_timestamp(s.created_at),db_timestamp(s.updated_at),(SELECT count(*) FROM main.messages m WHERE " \
     INSPECT_SESSION_ID " AND " INSPECT_USER "),s.name"
 #define INSPECT_ELIGIBLE "s.number>0 AND typeof(s.number)='integer' AND coalesce(s.archived,0)=0 " \
     "AND " INSPECT_MODE " COLLATE BINARY IN ('ask','chat','exec') AND typeof(s.id)='text' " \
     "AND length(CAST(s.id AS BLOB))=32 AND s.id GLOB '????????-??????-????????????????' " \
     "AND substr(s.id,1,8) NOT GLOB '*[^0-9]*' AND substr(s.id,10,6) NOT GLOB '*[^0-9]*' " \
     "AND substr(s.id,17) NOT GLOB '*[^0-9a-f]*' " \
-    "AND d22_time(s.created_at) IS NOT NULL AND d22_time(s.updated_at) IS NOT NULL "
+    "AND db_timestamp(s.created_at) IS NOT NULL AND db_timestamp(s.updated_at) IS NOT NULL "
 #define INSPECT_FIND "SELECT " INSPECT_META ",CASE s.status COLLATE BINARY " \
     "WHEN 'active' THEN 0 WHEN '' THEN 0 WHEN 'complete' THEN 1 WHEN 'error' THEN 2 " \
     "WHEN 'interrupted' THEN 3 ELSE CASE WHEN s.status IS NULL THEN 0 ELSE 4 END END," \
@@ -502,7 +502,7 @@ static const char *inspect_attachment_start(const char *text) {
     return first;
 }
 
-/* Unicode White_Space, as used by Go strings.TrimSpace and v12_is_blank. */
+/* Unicode White_Space, as used by Go strings.TrimSpace and ask_input_is_blank. */
 static size_t inspect_space_width(const char *text) {
     static const char *const spaces[] = {
         "\xc2\x85", "\xc2\xa0", "\xe1\x9a\x80", "\xe2\x80\xa8", "\xe2\x80\xa9",
@@ -891,7 +891,7 @@ static int inspect_legacy(sqlite3 *db, json_t *meta, size_t budget, const char *
     sqlite3_stmt *stmt = NULL;
     json_t *turns = NULL, *detail = NULL;
     int result = -1;
-    if (d22_projection_selected(db, number) ||
+    if (db_projection_selected(db, number) ||
         sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK ||
         sqlite3_bind_int64(stmt, 1, number) != SQLITE_OK) goto done;
     int rc = sqlite3_step(stmt);
@@ -986,7 +986,7 @@ done:
 
 json_t *session_inspect_go(sqlite3 *db, const char *op, json_t *in, size_t budget, const char **err) {
     *err = SESSION_ERR_UNAVAILABLE;
-    if (d22_register_time(db) ||
+    if (db_register_timestamp(db) ||
         sqlite3_create_function_v2(db, "blood_is_handover", 1,
                                   SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, NULL,
                                    inspect_handover_sql, NULL, NULL, NULL) != SQLITE_OK ||
@@ -996,9 +996,9 @@ json_t *session_inspect_go(sqlite3 *db, const char *op, json_t *in, size_t budge
         sqlite3_create_function_v2(db, "blood_paste_excerpt", 2,
                                     SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, NULL,
                                     inspect_paste_sql, NULL, NULL, NULL) != SQLITE_OK ||
-        d22_num(db, "SELECT CASE WHEN id=1 AND typeof(id)='integer' THEN version END FROM main.schema_version") != 87 ||
+        db_num(db, "SELECT CASE WHEN id=1 AND typeof(id)='integer' THEN version END FROM main.schema_version") != 87 ||
         /* Validate the inspection and compatibility columns without scanning any transcript. */
-        d22_exec(db, "SELECT s.status,m.turn_index,m.client_message_id,m.text_content,md.key,md.value FROM main.sessions s,"
+        db_exec(db, "SELECT s.status,m.turn_index,m.client_message_id,m.text_content,md.key,md.value FROM main.sessions s,"
                      "main.messages m,main.metadata md LIMIT 0")) return NULL;
     json_t *result = NULL;
     if (!strcmp(op, "inspect_list")) result = inspect_list(db, in, budget, err);

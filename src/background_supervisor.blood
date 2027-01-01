@@ -1,0 +1,289 @@
+namespace harness
+
+@derive(std.Json)
+priv struct BackgroundTeamLaunchMember {
+    job: str,
+    agent: str,
+    model: str,
+    effort: str,
+}
+
+@derive(std.Json)
+priv struct BackgroundTeamLaunchPacket {
+    jobs: Vec<BackgroundTeamLaunchMember>,
+    concurrency: u64,
+    wake: bool,
+}
+
+priv fn background_team_packets(roster: WorkspaceRoster, path: str, base: str, workspace: i64, cap: u64) -> Result<str,str> {
+    let limit = std.num.min(cap, FOREGROUND_ROSTER_MAX)
+    let count = roster.members.len()
+    if roster.build || !roster.build_tools.is_empty() || !roster.test_command.is_empty() ||
+       count < 2 || count > limit || roster.background_routes.len() != count {
+        return .Err("invalid approved background roster")
+    }
+    let scoped = workspace >= 0
+    if (scoped && (roster.cwd.is_empty() || roster.readers.len() != count)) ||
+       (!scoped && (workspace != -1 || !roster.cwd.is_empty() || !roster.readers.is_empty())) {
+        return .Err("invalid approved background workspace")
+    }
+    let jobs: Vec<BackgroundTeamLaunchMember> = []
+    for slot in 0..count {
+        let member = roster.members[slot]
+        let route = roster.background_routes[slot]
+        if member.max_turns > FOREGROUND_ROSTER_TURNS || member.model != route.selector ||
+           route.model.is_empty() || route.effort.is_empty() || !agent_registry_name(member.agent) ||
+           route.selector != "${route.model}-${route.effort}" {
+            return .Err("invalid approved background worker route")
+        }
+        let tools: Vec<str> = ["board_read", "board_post"]
+        if scoped {
+            for reader in roster.readers[slot].split(",") {
+                if reader != "read_file" && reader != "glob" && reader != "grep" {
+                    return .Err("invalid approved background workspace")
+                }
+                tools.push(reader.clone())
+            }
+        }
+        let packet = swarm_run_job(member, tools.view_of(), path, base, slot)
+        if swarm_job_decode_scoped(packet, scoped).is_err() {
+            return .Err("invalid approved background worker job")
+        }
+        jobs.push(BackgroundTeamLaunchMember {
+            job: move packet, agent: member.agent.clone(), model: route.model.clone(), effort: route.effort.clone(),
+        })
+    }
+    .Ok(std.json.encode(BackgroundTeamLaunchPacket { jobs: move jobs, concurrency: limit, wake: roster.wake }))
+}
+
+priv fn background_team_handle(handle: str) -> bool {
+    if !handle.starts_with("team-") || handle.len() <= 5 || handle.len() > 25 || handle.byte(5) == '0' { return false }
+    for i in 5..handle.len() {
+        let c = handle.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+// Called once per approved launch, while the consent-time workspace remains
+// pinned. Native owns the independent duplicate and all process lifetimes.
+pub fn background_team_launch(roster: WorkspaceRoster, path: str, base: str, workspace: i64, cap: u64) -> Result<str,str>
+needs { SwarmNative } {
+    let payload = background_team_packets(roster, path, base, workspace, cap)?
+    let handle = swarm_native("b3_team_start", payload, if workspace < 0 { 0 } else { workspace.to_u64() + 1 })?
+    if !background_team_handle(handle) { return .Err("background team launch acknowledgement invalid; do not retry") }
+    // Once start has returned a valid handle, never turn a secondary read
+    // error into a launch error; the caller must retain the live handle.
+    match swarm_native("b3_team_status", handle) {
+        .Ok(receipt) if !receipt.is_empty() => .Ok(receipt),
+        _ => {
+            let id = std.json.encode(handle)
+            .Ok("{\"handle\":$id,\"generation\":1,\"status\":\"queued\",\"error\":\"current status unavailable\"}")
+        },
+    }
+}
+
+pub fn background_team_tick() -> () needs { SwarmNative } {
+    let _ = swarm_native("b3_team_tick")
+}
+
+pub fn background_team_reset() -> () needs { SwarmNative } {
+    let _ = swarm_native("b3_team_reset")
+}
+
+pub fn background_team_busy() -> bool needs { SwarmNative } {
+    // Unknown lifecycle state isn't permission to start competing workers.
+    !(swarm_native("b3_team_busy") is .Ok("0"))
+}
+
+priv const BACKGROUND_BAD_TEAM_CONTROL: str = "invalid background team control arguments"
+
+priv struct BackgroundTeamControl {
+    handle: str,
+    wait: u64,
+    member: u64,
+    prompt: str,
+}
+
+priv fn background_team_control_number(value: std.json.Cursor) -> Result<u64,str> fails { std.json.Bad } {
+    if value.kind()? != .Number { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+    for byte in value.raw()? {
+        if byte < '0' || byte > '9' { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+    }
+    .Ok(value.as_u64()?)
+}
+
+priv fn background_team_control_parse(call: CodeCall) -> Result<BackgroundTeamControl,str> fails { std.json.Bad, std.Malformed } {
+    let docs = std.json.Cursor.new(call.arguments)
+    let .Some(fields) = docs.next_doc()? else { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+    if !docs.at_end() || fields.kind()? != .Object { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+    let handle: Option<str> = .None
+    let generation = false
+    let wait: Option<u64> = .None
+    let member: Option<u64> = .None
+    let prompt: Option<str> = .None
+    while (fields.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "handle" => {
+                if handle.is_some() { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                let id = field.value.as_str()?
+                if !background_team_handle(id) { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                handle = .Some(move id)
+            },
+            "generation" => {
+                if generation { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                if (background_team_control_number(field.value)?)? != 1 { return .Err("unknown background team generation") }
+                generation = true
+            },
+            "wait" if call.name == "wait_agent" => {
+                if wait.is_some() { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                let seconds = (background_team_control_number(field.value)?)?
+                if seconds > 30 { return .Err("background wait must be between 0 and 30 seconds") }
+                wait = .Some(seconds)
+            },
+            "member" if call.name == "continue_agent" => {
+                if member.is_some() { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                let id = field.value.as_str()?
+                if id.len() != 3 || !id.starts_with("w0") { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                let n = id.byte(2)
+                if n < '1' || n > '8' { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                member = .Some((n - '1').to_u64())
+            },
+            "prompt" if call.name == "continue_agent" => {
+                if prompt.is_some() { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                let text = field.value.as_str()?
+                if text.len() > 65536 || text.contains("\0") || ask_input_is_blank(text) { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+                prompt = .Some(move text)
+            },
+            _ => return .Err(BACKGROUND_BAD_TEAM_CONTROL),
+        }
+    }
+    let .Some(id) = handle else { return .Err(BACKGROUND_BAD_TEAM_CONTROL) }
+    if !generation || (call.name == "continue_agent" && (member.is_none() || prompt.is_none())) {
+        return .Err(BACKGROUND_BAD_TEAM_CONTROL)
+    }
+    .Ok(BackgroundTeamControl { handle: move id, wait: wait ?? 0, member: member ?? 0, prompt: prompt ?? "" })
+}
+
+pub fn background_team_validate_control(call: CodeCall) -> Result<(),str> {
+    let _ = (background_team_control_parse(call) catch { _ => .Err(BACKGROUND_BAD_TEAM_CONTROL) })?
+    .Ok(())
+}
+
+// Also used for solo waits. Input still belongs to the busy chat transfer:
+// preserve any draft via the normal key handler, never submit it from here.
+priv fn background_wait_pause_io(watcher: std.sys.SignalWatcher, mut s: ChatState, wait_ns: u64) -> Result<(),str>
+needs { MdParser, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock }
+fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    }
+    let _ = code_chat_signal(watcher)?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))?
+    let _ = code_chat_signal(watcher)?
+    for event in events {
+        if event.token.raw != 1 { continue }
+        if event.error || event.hangup { return .Err("exit") }
+        if !event.readable { continue }
+        let .Ok(key) = chat_editor_key(mut s.paste) else { return .Err("exit") }
+        if key == "<eof>" { return .Err("exit") }
+        if key == "<esc>" || key == "<ctrl-c>" { return .Err("interrupted") }
+        chat_transfer_input(mut s, key)
+    }
+    let _ = chat_draw(mut s)?
+    .Ok(())
+}
+
+pub fn background_wait_pause(watcher: std.sys.SignalWatcher, mut s: ChatState, wait_ns: u64 = 50000000) -> Result<(),str>
+needs { MdParser, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+    background_wait_pause_io(watcher, mut s, wait_ns) catch { std.sys.IoError { .. } => .Err("exit") }
+}
+
+priv fn background_team_terminal(receipt: str) -> Result<bool,str> fails { std.json.Bad, std.Malformed } {
+    let doc = std.json.Cursor.new(receipt)
+    match doc.field("status")?.as_str()? {
+        "queued" | "running" | "cancelling" => .Ok(false),
+        "completed" | "failed" | "cancelled" | "interrupted" => .Ok(true),
+        _ => .Err("invalid background team status"),
+    }
+}
+
+// Dispatch only after the caller has approved any steering instruction.
+// Terminal receipt collection acknowledges the event, but does not replay work.
+pub fn background_team_control(watcher: std.sys.SignalWatcher, mut s: ChatState, call: CodeCall) -> Result<str,str>
+needs { SwarmNative, MdParser, std.sys.Signals, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+    let control = (background_team_control_parse(call) catch { _ => .Err(BACKGROUND_BAD_TEAM_CONTROL) })?
+    let _ = code_chat_signal(watcher)?
+    match call.name {
+        "cancel_agent" => swarm_native("b3_team_cancel", control.handle),
+        "continue_agent" => {
+            let handle = control.handle
+            let prompt = control.prompt
+            swarm_native("b3_team_steer", "$handle\n$prompt", control.member)
+        },
+        "wait_agent" => {
+            let timeout = if s.timeout == 0 { CHAT_TRANSFER_DEFAULT_NS } else { s.timeout }
+            let deadline = std.num.min(std.sys.Clock.now() + control.wait * 1000000000, s.start + timeout)
+            loop {
+                background_team_tick()
+                let status = swarm_native("b3_team_status", control.handle)?
+                if (background_team_terminal(status) catch { _ => .Err("invalid background team status") })? {
+                    return swarm_native("b3_team_receipt", control.handle)
+                }
+                let now = std.sys.Clock.now()
+                if now >= deadline { return .Ok(move status) }
+                let _ = background_wait_pause(watcher, mut s, std.num.min(50000000, deadline - now))?
+            }
+        },
+        _ => .Err(BACKGROUND_BAD_TEAM_CONTROL),
+    }
+}
+
+test "B3 team controls reject ambiguous handles and payloads before dispatch" {
+    let args = r#"{"handle":"team-4","generation":1,"member":"w02","prompt":"new scope\nnot a new grant"}"#
+    let control = (background_team_control_parse(CodeCall { id: "", name: "continue_agent", arguments: args.clone() })?).value()?
+    assert control.handle == "team-4" && control.member == 1
+    assert control.prompt == "new scope\nnot a new grant"
+    for bad in [args.replace("team-4", "team-04"), args.replace("team-4", "agent-4"),
+                args.replace("w02", "w00"), args.replace("\"generation\":1", "\"generation\":1.0"),
+                args.replace("\"generation\":1", "\"generation\":2"),
+                args.replace("\"generation\":1", "\"generation\":1,\"generation\":1")] {
+        assert (background_team_control_parse(CodeCall { id: "", name: "continue_agent", arguments: bad.clone() })?).is_err()
+    }
+    let wait = r#"{"handle":"team-4","generation":1}"#
+    let request = (background_team_control_parse(CodeCall { id: "", name: "wait_agent", arguments: wait.clone() })?).value()?
+    assert request.wait == 0
+    assert (background_team_control_parse(CodeCall { id: "", name: "wait_agent", arguments: wait.replace("}", ",\"wait\":31}") })?).is_err()
+}
+
+
+test "B3 sealed team jobs preserve each approved route and reject builders" {
+    let roster = WorkspaceRoster {
+        members: [
+            SwarmReady { id: "w01", agent: "developer", model: "gpt-6.2-sol-low", system: "one", prompt: "first", max_turns: 2 },
+            SwarmReady { id: "w02", agent: "developer", model: "gpt-6.3-astra-high", system: "two", prompt: "second", max_turns: 4 },
+        ],
+        background_routes: [
+            BackgroundRoute { model: "gpt-6.2-sol", effort: "low", selector: "gpt-6.2-sol-low" },
+            BackgroundRoute { model: "gpt-6.3-astra", effort: "high", selector: "gpt-6.3-astra-high" },
+        ],
+        cwd: "", readers: [], wake: true,
+    }
+    let wire = background_team_packets(roster, "fixture.yaml", "chatgpt:/fixture", -1, 3).value()?
+    let packet = std.json.decode<BackgroundTeamLaunchPacket>(wire)?
+    assert packet.jobs.len() == 2 && packet.concurrency == 3 && packet.wake
+    assert packet.jobs[0].model == "gpt-6.2-sol" && packet.jobs[0].effort == "low"
+    assert packet.jobs[1].model == "gpt-6.3-astra" && packet.jobs[1].effort == "high"
+    let first = swarm_job_decode(packet.jobs[0].job).value()?
+    let second = swarm_job_decode(packet.jobs[1].job).value()?
+    assert first.id == "w01" && first.model == "gpt-6.2-sol-low" && first.tools.len() == 2
+    assert second.id == "w02" && second.model == "gpt-6.3-astra-high" && second.tools.len() == 2
+    assert background_team_packets(roster, "fixture.yaml", "chatgpt:/fixture", 10, 3).is_err()
+    assert background_team_packets(roster, "fixture.yaml", "chatgpt:/fixture", -1, 1).is_err()
+    roster.build = true
+    assert background_team_packets(roster, "fixture.yaml", "chatgpt:/fixture", -1, 3).is_err()
+}

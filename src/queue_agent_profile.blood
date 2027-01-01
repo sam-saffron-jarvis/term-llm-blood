@@ -1,0 +1,149 @@
+namespace harness
+
+// Detached launch and readback are a single opt-in. Effective preferences
+// may remove either name but cannot add authority to the installed manifest.
+// Neither foreground spawn nor a deny-only tools list implies this opt-in.
+priv fn queue_agent_profile_enabled(profile: AgentProfile, policy: WebChildProfilePolicy) -> bool {
+    if !installed_profile_eligible(profile).is_ok() || policy.depth <= 0 || policy.parallel <= 0 ||
+        policy.allowed_agents.is_empty() { return false }
+    for tool in ["read_file","queue_agent","wait_for_jobs"] {
+        if !agent_has(profile.enabled.view_of(),tool) || !agent_allows(profile,tool) { return false }
+    }
+    true
+}
+
+// Detached work uses the stricter job route projection. Both paths must
+// point to the same canonical local Chat Completions endpoint, and a missing
+// or disallowed route must not activate a private scheduler.
+priv fn queue_agent_profile_route(profile: WebAgentProfile, snapshot: Option<str>) -> Result<str,str>
+needs { ProfileNative } {
+    let error = "detached web agents require the same explicit local Ollama route for parent and worker"
+    let .Some(text) = snapshot else { return .Err(error) }
+    let .Ok(base) = wa_route(text,profile.cfg,profile.provider,profile.model) else { return .Err(error) }
+    if wa_base(profile.cfg.base_url) != .Ok(base.clone()) { return .Err(error) }
+    .Ok(move base)
+}
+
+// Resolve only under the startup-pinned installed registry. Reuse the named
+// manual job's exact manifest shape, but still apply the web parent's child
+// whitelist, provider/model ceilings and read capability. The actual job
+// executor will independently check its current installed worker policy.
+priv fn queue_agent_profile_child(parent: WebAgentProfile, name: str, model: str) -> Result<WebChild,str>
+needs { ProfileNative } {
+    if !parent.queue || !parent.wait || !named_job_definition_cwd(parent.tools.workspace) ||
+        !local_contains(parent.tools.names,"read_file") {
+        return .Err("detached jobs are not enabled for this web profile")
+    }
+    if name == parent.key || !agent_registry_name(name) || !agent_has(parent.policy.allowed_agents.view_of(),name) {
+        return .Err("worker is not in the allowed list for this web profile")
+    }
+    if !parent.root.starts_with("/") || !agent_registry_safe_path(parent.root) {
+        return .Err("invalid installed worker directory")
+    }
+    let .Some(manifest) = bundle_read(parent.root,name,"agent.yaml")? else { return .Err("named installed worker is unavailable") }
+    let .Some(system) = bundle_read(parent.root,name,"system.md")? else { return .Err("named installed worker requires its own system.md instructions") }
+    let raw = bundle_yaml("agent",manifest)?
+    queue_agent_profile_child_fields(parent,name,model,raw,system)
+}
+
+priv fn queue_agent_profile_child_fields(parent: WebAgentProfile, name: str, model: str, raw: str, system: str) -> Result<WebChild,str> {
+    if ask_input_is_blank(system) { return .Err("named installed worker requires its own system.md instructions") }
+    let metadata = (named_job_profile_fields(raw,name) catch { _ => .Err("invalid named installed worker profile") })?
+    let (fields,prefs,policy) = (web_child_profile_metadata(metadata,name,parent.cfg.profiles.settings_json) catch {
+        _ => .Err("invalid installed worker or preference policy"),
+    })?
+    // Deliberately do not render chat templates, developer messages, or
+    // includes. Detached workers use the job literal-instruction boundary.
+    let installed = agent_decode(name,"user",fields,system)?
+    installed.chat_root = parent.root.clone()
+    let child = agent_preferences(installed,prefs)?
+    let _ = installed_profile_eligible(child)?
+    if !agent_has(installed.enabled.view_of(),"read_file") || !agent_allows(child,"read_file") ||
+        !child.skills.is_empty() {
+        return .Err("installed worker must explicitly enable the requested read tool without skills")
+    }
+    let (provider,_) = split_ask_provider_model(child.provider)
+    if !provider.is_empty() && provider != parent.provider {
+        return .Err("worker profile must use the parent's local provider")
+    }
+    let resolved = web_child_profile_model(parent,child,policy,"")?
+    if !named_job_definition_model(resolved) { return .Err("invalid configured worker model") }
+    if !model.is_empty() && model != resolved && model != "${parent.provider}:$resolved" {
+        return .Err("requested model does not match the configured worker model")
+    }
+    let turns = NAMED_JOB_MAX_TURNS
+    for limit in [installed.max_turns,child.max_turns] {
+        if limit > 0 { turns = std.num.min(turns,limit) }
+    }
+    .Ok(WebChild {key:name.clone(),model:move resolved,system:system.clone(),
+        tools:WebAgentTools {workspace:parent.tools.workspace.clone(),names:"read_file"},
+        max_turns:turns,timeout:parent.policy.timeout})
+}
+
+test "B7b parent tools require a joint exact installed and effective opt-in" {
+    let parent = AgentProfile {key:"parent",source:"user",chat_root:"/synthetic/agents",
+        enabled:["read_file","queue_agent","wait_for_jobs"]}
+    let policy = WebChildProfilePolicy {depth:1,parallel:1,allowed_agents:["worker"]}
+    assert queue_agent_profile_enabled(parent,policy) && !web_child_profile_enabled(parent,policy)
+    parent.pref_enabled = ["read_file","queue_agent"]
+    assert !queue_agent_profile_enabled(parent,policy)
+    parent.pref_enabled = []
+    parent.pref_disabled = ["queue_agent"]
+    assert !queue_agent_profile_enabled(parent,policy)
+    parent.pref_disabled = []
+    policy.depth = 0
+    assert !queue_agent_profile_enabled(parent,policy)
+    policy.depth = 1
+    policy.parallel = 0
+    assert !queue_agent_profile_enabled(parent,policy)
+    policy.parallel = 1
+    policy.allowed_agents = []
+    assert !queue_agent_profile_enabled(parent,policy)
+    policy.allowed_agents = ["worker"]
+    parent.enabled = ["read_file","spawn_agent"]
+    assert !queue_agent_profile_enabled(parent,policy) && web_child_profile_enabled(parent,policy)
+    parent.enabled = []
+    parent.disabled = ["shell"]
+    parent.pref_enabled = ["read_file","queue_agent","wait_for_jobs"]
+    assert !queue_agent_profile_enabled(parent,policy)
+}
+
+test "B7b worker policy is literal, exact, and only read_file survives" {
+    let cfg = CliConfig {pv_json:r#"{"ollama":{"enabled":true,"model":"parent","allowed_models":["parent","child:v1"]}}"#}
+    let parent = WebAgentProfile {key:"parent",root:"/synthetic/agents",system:"parent",names:"read_file",provider:"ollama",model:"parent",max_turns:4,
+        cfg, tools:WebAgentTools {workspace:"/synthetic/work",names:"read_file"},
+        policy:WebChildProfilePolicy {allowed_models:["ollama:*"],agent_models:[("worker","ollama:child:v1")],timeout:12}}
+    let manifest = r#"{"name":"worker","workspace":"none","tools":{"enabled":["read_file","shell","write_file","queue_agent"]},"max_turns":3,"allowed_models":["ollama:child:v1"]}"#
+    let worker = queue_agent_profile_child_fields(parent,"worker","child:v1",manifest,"literal instructions").value()?
+    assert worker.key == "worker" && worker.model == "child:v1" && worker.system == "literal instructions"
+    assert worker.tools.workspace == "/synthetic/work" && worker.tools.names == "read_file"
+    assert worker.max_turns == 3 && worker.timeout == 12
+    assert queue_agent_profile_child_fields(parent,"worker","ollama:parent",manifest,"literal instructions").is_err()
+    assert queue_agent_profile_child_fields(parent,"worker","",manifest,"{{file:secret.txt}}").is_err()
+    assert queue_agent_profile_child_fields(parent,"worker","",manifest,"").is_err()
+    let bad = r#"{"name":"worker","workspace":"none","tools":{"disabled":["shell"]}}"#
+    assert queue_agent_profile_child_fields(parent,"worker","",bad,"literal instructions").is_err()
+    let bad = r#"{"name":"worker","tools":{"enabled":["read_file"]}}"#
+    assert queue_agent_profile_child_fields(parent,"worker","",bad,"literal instructions").is_err()
+    let restricted = parent.cfg.clone()
+    restricted.profiles = ProfileConfig {settings_json:r#"{"agents":{"preferences":{"worker":{"tools_disabled":["read_file"]}}}}"#}
+    parent.cfg = move restricted
+    assert queue_agent_profile_child_fields(parent,"worker","",manifest,"literal instructions").is_err()
+}
+
+
+test "B7b detached route is the same redacted canonical endpoint as its parent" {
+    provide { ConfigYaml, ProfileNative } {
+        let config = "default_provider: ollama\nproviders:\n  ollama:\n    type: openai_compatible\n    model: local\n    base_url: http://127.0.0.1:9876/v1/\n"
+        let cfg = parse_config(config).value()?
+        cfg.base_url = "http://127.0.0.1:9876/v1"
+        let parent = WebAgentProfile {key:"parent",root:"/synthetic/agents",system:"parent",names:"read_file",provider:"ollama",model:"local",max_turns:4,cfg}
+        assert queue_agent_profile_route(parent,.Some(config.clone())) == .Ok("http://127.0.0.1:9876/v1/chat/completions")
+        assert queue_agent_profile_route(parent,.None).is_err()
+        assert queue_agent_profile_route(parent,.Some("${config}    headers: {}\n")).is_err()
+        let different = parent.cfg.clone()
+        different.base_url = "http://127.0.0.1:9875/v1"
+        parent.cfg = move different
+        assert queue_agent_profile_route(parent,.Some(config)).is_err()
+    }
+}

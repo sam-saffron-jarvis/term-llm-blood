@@ -57,7 +57,7 @@ class OllamaFixture(BaseHTTPRequestHandler):
 
 def seed_v87(path):
     # Decode only the checked-in schema's adjacent quoted string literals.
-    source = Path(__file__).resolve().parents[1] / "src" / "db22_schema.inc"
+    source = Path(__file__).resolve().parents[1] / "src" / "db_schema.inc"
     _, marker, tail = source.read_text(encoding="utf-8").partition("static const char ddl_sessions[]=\n")
     assert marker, "missing v87 fixture DDL"
     sql = []

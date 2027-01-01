@@ -1,0 +1,56 @@
+namespace harness
+
+priv fn anthropic_catalog_decode(catalog: str) -> Result<Vec<str>,str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(catalog)
+    let .Some(root) = docs.next_doc()? else { return .Err(DELEGATED_BAD_CATALOG) }
+    if !docs.at_end() || root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(DELEGATED_BAD_CATALOG)
+    }
+    // Anthropic pages carry model records in data; pagination is independent.
+    let rows = root.field("data")?.clone()
+    if rows.kind()? != .Array { return .Err(DELEGATED_BAD_CATALOG) }
+
+    let ids: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let bytes: u64 = 0
+    while (rows.next_elem()?) is .Some(row) {
+        if row.kind()? == .Null { continue }
+        if row.kind()? != .Object { return .Err(DELEGATED_BAD_CATALOG) }
+        let .Some(value) = row.opt_field("id")? else { continue }
+        if value.kind()? == .Null { continue }
+        let id = delegated_clean_id(value.as_str()?, false)
+        if id.is_empty() || !seen.insert(id.clone()) { continue }
+        bytes += id.len() + 1
+        if bytes > DELEGATED_ID_BYTES { return .Err("delegated model catalog has too many ID bytes") }
+        ids.push(id)
+    }
+    .Ok(ids)
+}
+
+priv fn anthropic_catalog_ids(catalog: str) -> Result<Vec<str>,str> {
+    if catalog.len() > DELEGATED_CATALOG_BYTES { return .Err("delegated model catalog is too large") }
+    let (syntax_error, _) = tool_args_json_error(catalog)
+    if !syntax_error.is_empty() { return .Err(DELEGATED_BAD_CATALOG) }
+    anthropic_catalog_decode(catalog) catch { _ => .Err(DELEGATED_BAD_CATALOG) }
+}
+
+test "A34 Anthropic catalog keeps first-seen clean record IDs" {
+    let ids = anthropic_catalog_ids(r#"{"data":[
+        {"id":" claude-z ","capabilities":{"thinking":{"supported":true}}},
+        null, {}, {"id":null}, {"id":"bad id"}, {"id":"bad\t"},
+        {"id":"claude-\u007a"}, {"id":"models/claude-a"}, {"id":"Claude-z"}
+    ],"has_more":true,"last_id":"opaque+/="}"#).value()?
+    assert ids.len() == 3
+    assert ids[0] == "claude-z" && ids[1] == "models/claude-a" && ids[2] == "Claude-z"
+    assert anthropic_catalog_ids(r#"{"data":[],"has_more":false}"#).value()?.is_empty()
+}
+
+test "A34 Anthropic catalog rejects malformed pages without partial results" {
+    for bad in ["", "null", "[]", "{}", r#"{"data":null}"#, r#"{"data":{}}"#,
+                r#"{"data":[]} {}"#, r#"{"data":[{"id":"ok"},]}"#,
+                r#"{"data":[{"id":"ok"},"bad"]}"#, r#"{"data":[{"id":"ok"},{"id":1}]}"#,
+                r#"{"data":[],"d\u0061ta":[]}"#,
+                r#"{"data":[{"id":"ok","capabilities":{"x":true,"\u0078":false}}]}"#] {
+        assert anthropic_catalog_ids(bad).error()? == DELEGATED_BAD_CATALOG
+    }
+}

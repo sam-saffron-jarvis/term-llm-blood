@@ -1,0 +1,54 @@
+namespace harness
+
+// A scoped server may advertise the selector or its possible base while we
+// fetch metadata. If it advertises the base, validate it again after catalog
+// resolution; a literal ID must not inherit a different advertised default.
+priv fn grok_discovery_pending(doc: str, selector: str, name: str = "grok") -> Result<bool,str> {
+    if !grok_has_suffix(selector) { return grok_discovery(doc,selector,name) }
+    let dash = selector.rfind("-") ?? return .Err("invalid Grok selector")
+    grok_discovery_model(doc,selector,selector[0..dash],name)
+}
+
+// The original selector has already passed delegated_route (discovery policy)
+// and native selection (local provider policy). A catalog supplies metadata,
+// never authority to use a different ID. Check the resolved ID against the
+// same discovery policy, independently of the local checks at native bind.
+priv fn grok_admit_base(doc: str, model: str, name: str = "grok") -> Result<bool,str> {
+    if !pv_selector_valid_model(model) {
+        return .Err("invalid resolved Grok model")
+    }
+    if !delegated_allowed(doc,name,model)? {
+        return .Err("resolved Grok model is not allowed by proxy discovery allowed_models")
+    }
+    .Ok(true)
+}
+
+test "scoped Grok selector and resolved ID each require discovery admission" {
+    let base = "grok-4.6"
+    let selector = "grok-4.6-high"
+    let both = b8h_grok_route_fixture("", r#"{"type":"grok","allowed_models":["grok-4.6","grok-4.6-high"]}"#)
+    let selector_only = both.replace("\"grok-4.6\",", "")
+    let base_only = both.replace(",\"grok-4.6-high\"", "")
+    assert delegated_route(both,"grok",selector) == .Ok("/custom/primary")
+    assert grok_admit_base(both,base) == .Ok(true)
+    assert delegated_route(selector_only,"grok",selector) == .Ok("/custom/primary")
+    assert grok_admit_base(selector_only,base).is_err()
+    assert grok_admit_base(selector_only,selector) == .Ok(true)
+    assert delegated_route(base_only,"grok",selector).is_err()
+    assert grok_admit_base(base_only,base) == .Ok(true)
+    assert grok_admit_base(both,"Grok-4.6").is_err()
+    assert grok_admit_base(both,"grok-4.*").is_err()
+}
+
+test "scoped Grok discovery validates a possible default before and after resolution" {
+    let selector = "grok-4.6-high"
+    let doc = b8h_grok_route_fixture("", r#"{"type":"grok","model":"grok-4.6"}"#)
+    assert grok_discovery(doc,selector).is_err()
+    assert grok_discovery_pending(doc,selector) == .Ok(true)
+    assert grok_discovery_model(doc,selector,"grok-4.6") == .Ok(true)
+    assert grok_discovery_model(doc,selector,selector).is_err()
+    assert grok_discovery_pending(doc.replace("4.6","4.5"),selector).is_err()
+    assert grok_discovery_pending(doc.replace("model","fast_model"),selector).is_err()
+    let dup = b8h_grok_route_fixture("", r#"{"type":"grok","model":"grok-4.6","mo\u0064el":"grok-4.6-high"}"#)
+    assert grok_discovery_pending(dup,selector).is_err()
+}

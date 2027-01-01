@@ -1,0 +1,117 @@
+namespace harness
+
+priv const ACP_BAD_MCP: str = "invalid agy MCP request"
+priv const ACP_BAD_MCP_TOOLS: str = "invalid agy MCP tool list"
+
+priv fn acp_mcp(line: str, tools: str) -> Result<(str,str),str> {
+    let .Ok((method, id, params)) = acp_rpc(line) else { return .Err(ACP_BAD_MCP) }
+    if method == "result" || method == "error" { return .Err(ACP_BAD_MCP) }
+    acp_mcp_dispatch(method, id, params, tools) catch { _ => .Err(ACP_BAD_MCP) }
+}
+
+priv fn acp_mcp_dispatch(method: str, id: str, params: str, tools: str) -> Result<(str,str),str> fails { std.json.Bad } {
+    // Every proposal needs an ID; an unacknowledged notification cannot propose a tool.
+    if method.starts_with("notifications/") {
+        if !id.is_empty() { return .Err(ACP_BAD_MCP) }
+        if !params.is_empty() && std.json.Cursor.new(params).kind()? != .Object { return .Err(ACP_BAD_MCP) }
+        return .Ok(("", ""))
+    }
+    if id.is_empty() { return .Err(ACP_BAD_MCP) }
+
+    let result = match method {
+        "server/discover" => {
+            if std.json.Cursor.new(params).kind()? != .Object { return .Err(ACP_BAD_MCP) }
+            r#"{"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"term-llm","version":"1.0.0"}},"ttlMs":0,"cacheScope":"private","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"],"capabilities":{"tools":{"listChanged":false}}}"#
+        },
+        "initialize" => {
+            let fields = std.json.Cursor.new(params)
+            let offered = fields.field("protocolVersion")?.as_str()?
+            if offered.is_empty() { return .Err(ACP_BAD_MCP) }
+            // Mirror Blood's initialize-era MCP client versions. For a newer
+            // offer, advertise our latest so the client can accept or disconnect.
+            let protocol = match offered {
+                "2025-11-25" => "2025-11-25",
+                "2025-06-18" => "2025-06-18",
+                "2025-03-26" => "2025-03-26",
+                "2024-11-05" => "2024-11-05",
+                _ => "2025-11-25",
+            }
+            "{\"protocolVersion\":\"$protocol\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"term-llm\",\"version\":\"1.0.0\"}}"
+        },
+        "tools/list" => {
+            if !params.is_empty() && std.json.Cursor.new(params).kind()? != .Object { return .Err(ACP_BAD_MCP) }
+            let docs = std.json.Cursor.new(tools)
+            let .Some(rows) = docs.next_doc()? else { return .Err(ACP_BAD_MCP_TOOLS) }
+            if !docs.at_end() || rows.kind()? != .Array || !oc_assistant_unique(rows)? { return .Err(ACP_BAD_MCP_TOOLS) }
+            if acp_modern_list(params)? {
+                "{\"resultType\":\"complete\",\"tools\":$tools,\"ttlMs\":0,\"cacheScope\":\"private\"}"
+            } else { "{\"tools\":$tools}" }
+        },
+        "ping" => {
+            if !params.is_empty() && std.json.Cursor.new(params).kind()? != .Object { return .Err(ACP_BAD_MCP) }
+            "{}"
+        },
+        "tools/call" => {
+            if std.json.Cursor.new(params).kind()? != .Object { return .Err(ACP_BAD_MCP) }
+            return .Ok(("", params.clone()))
+        },
+        _ => return .Ok(("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}", "")),
+    }
+    .Ok(("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}", ""))
+}
+
+test "agy MCP negotiates and echoes request IDs without reencoding" {
+    let req = r#"{"jsonrpc":"2.0","method":"initialize","id":"x\u002dy","params":{"protocolVersion":"2025-03-26"}}"#
+    let .Ok((reply, proposal)) = acp_mcp(req, "[]") else { assert false; return }
+    assert reply.contains(r#""id":"x\u002dy""#)
+    let result = std.json.Cursor.new(reply).field("result")?
+    assert result.field("protocolVersion")?.as_str()? == "2025-03-26"
+    assert result.field("capabilities")?.field("tools")?.kind()? == .Object
+    assert proposal == ""
+    assert acp_mcp(r#"{"jsonrpc":"2.0","method":"ping","id":17}"#, "[]") == .Ok((r#"{"jsonrpc":"2.0","id":17,"result":{}}"#, ""))
+}
+
+test "agy MCP only returns proposals for identified tools call requests" {
+    let args = r#"{ "name":"shell", "arguments":{"value":1e+02}}"#
+    let prefix = r#"{"jsonrpc":"2.0","method":"tools/call""#
+    assert acp_mcp("$prefix,\"id\":1,\"params\":$args}", "[]") == .Ok(("", args.clone()))
+    assert acp_mcp("$prefix,\"params\":$args}", "[]").is_err()
+    assert acp_mcp("$prefix,\"id\":1,\"params\":[]}", "[]").is_err()
+    assert acp_mcp(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "[]") == .Ok(("", ""))
+    assert acp_mcp(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, "[]").is_err()
+    assert acp_mcp(r#"{"jsonrpc":"2.0","method":"unsupported","id":"opaque"}"#, "[]") == .Ok((r#"{"jsonrpc":"2.0","id":"opaque","error":{"code":-32601,"message":"Method not found"}}"#, ""))
+}
+
+test "agy MCP validates the prebuilt tools array before embedding it" {
+    let req = r#"{"jsonrpc":"2.0","method":"tools/list","id":1}"#
+    let rows = r#"[{"name":"shell","inputSchema":{"type":"object"}}]"#
+    assert acp_mcp(req, rows) == .Ok(("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":$rows}}", ""))
+    for bad in ["", "{}", "[] []", r#"[{"name":"one","n\u0061me":"two"}]"#] {
+        assert acp_mcp(req, bad).is_err()
+    }
+}
+
+priv fn acp_modern_list(params: str) -> bool fails { std.json.Bad } {
+    if params.is_empty() { return false }
+    let .Some(meta) = std.json.Cursor.new(params).get_field("_meta")? else { return false }
+    let .Some(version) = meta.get_field("io.modelcontextprotocol/protocolVersion")? else { return false }
+    version.as_str()? == "2026-07-28"
+}
+
+test "agy discovery, scoped list and notifications never propose a tool" {
+    let discover = r#"{"jsonrpc":"2.0","method":"server/discover","id":7,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#
+    let .Ok((reply, proposal)) = acp_mcp(discover, "[]") else { assert false; return }
+    let result = std.json.Cursor.new(reply).field("result")?
+    assert result.field("resultType")?.as_str()? == "complete"
+    assert result.field("supportedVersions")?.index(0)?.as_str()? == "2026-07-28"
+    assert proposal.is_empty()
+    let list = r#"{"jsonrpc":"2.0","method":"tools/list","id":8,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#
+    let .Ok((response, tool)) = acp_mcp(list, "[]") else { assert false; return }
+    let listed = std.json.Cursor.new(response).field("result")?
+    assert listed.field("resultType")?.as_str()? == "complete"
+    assert listed.field("cacheScope")?.as_str()? == "private"
+    assert listed.field("tools")?.kind()? == .Array
+    assert tool.is_empty()
+    assert acp_mcp(r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#, "[]") == .Ok(("", ""))
+    assert acp_mcp(r#"{"jsonrpc":"2.0","method":"notifications/progress","id":9,"params":{}}"#, "[]").is_err()
+}

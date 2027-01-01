@@ -1,0 +1,208 @@
+namespace harness
+
+// The cursor is a prefix length in the immutable, completed transcript. -1
+// means the full tip (and is the default for old companions).
+priv fn continuity_branch_tip(turns: i64, cursor: i64) -> i64 {
+    if cursor < 0 { turns } else { cursor }
+}
+
+priv fn continuity_branch_match(turn: ContinuityTurn, saved: SessionTurn) -> bool {
+    turn.user == saved.user_text && turn.assistant == saved.assistant_text
+}
+
+// Untagged context may be a tail, with intentional gaps. Match backwards
+// so repeated identical exchanges set a conservative compaction boundary.
+// Never infer a tool call from transcript text or stored tool names.
+priv fn continuity_branch_normalize(mut record: ContinuityRecord, detail: SessionDetail) -> bool {
+    if record.turns < 0 || record.turns != detail.turns.len().to_i64() ||
+        record.cursor < -1 || (record.cursor >= 0 && record.cursor >= record.turns) ||
+        record.context.summary_through < 0 || record.context.summary_through > record.turns {
+        return false
+    }
+    let before = record.turns + 1
+    let i = record.context.turns.len()
+    while i > 0 {
+        i -= 1
+        let seq = record.context.turns[i].seq
+        if seq == 0 {
+            // Zero is used only by legacy checkpoints. An explicitly clipped record must
+            // already have unambiguous positions for all its retained turns.
+            if record.cursor >= 0 { return false }
+            let found = before - 1
+            while found > record.context.summary_through {
+                if continuity_branch_match(record.context.turns[i], detail.turns[(found - 1).to_u64()]) { break }
+                found -= 1
+            }
+            if found <= record.context.summary_through { return false }
+            record.context.turns[i].seq = found
+            before = found
+        } else {
+            if seq <= record.context.summary_through || seq >= before ||
+                !continuity_branch_match(record.context.turns[i], detail.turns[(seq - 1).to_u64()]) { return false }
+            before = seq
+        }
+    }
+    if !record.context.summary.is_empty() && record.context.summary_through == 0 {
+        // In legacy checkpoints the summary is sourced only from before the retained tail.
+        // When there is no matched tail, do not allow clipping the summary.
+        record.context.summary_through = before - 1
+    }
+    continuity_branch_tip(record.turns, record.cursor) >= record.context.summary_through
+}
+
+priv fn continuity_branch_context(s: ChatState) -> ContinuityContext {
+    if s.continuity_state.cursor < 0 { return s.continuity_state.working.clone() }
+    continuity_branch_prefix(s.continuity_state.working, s.continuity_state.cursor)
+}
+
+priv fn continuity_branch_prefix(context: ContinuityContext, through: i64) -> ContinuityContext {
+    let out = ContinuityContext {}
+    if context.summary_through <= through {
+        out.summary = context.summary.clone()
+        out.summary_through = context.summary_through
+    }
+    for turn in context.turns {
+        if turn.seq > 0 && turn.seq <= through { out.turns.push(turn.clone()) }
+    }
+    out
+}
+
+priv fn continuity_branch_idle(s: ChatState) -> bool needs { McpNative, SwarmNative } {
+    if !s.code_bridge_job.handle.is_empty() { return false }
+    if !s.background_enabled && s.spawn_cap == 0 && s.swarm_cap == 0 { return true }
+    !background_team_busy() && !background_event_pending() && (local_native("agent_idle", "{}") is .Ok("idle"))
+}
+
+priv fn continuity_branch_active_detail(s: ChatState) -> Result<SessionDetail,str>
+needs { SessionNative, std.sys.Env } {
+    if !session_store_id(s.session_id) { return .Err("No active saved session.") }
+    if s.continuity_state.enabled { return continuity_chat_resume(s.session_db, s.session_id) }
+    session_resume(s.session_db, s.session_id)
+}
+
+priv fn continuity_branch_move(mut s: ChatState, redo: bool) -> Result<bool,str>
+needs { SessionNative, std.sys.Env, McpNative, SwarmNative } {
+    if !s.continuity_state.enabled { return .Err("Undo and redo require operational continuity.") }
+    if !continuity_branch_idle(s) { return .Err("Wait for active workers to finish before changing the transcript.") }
+    if s.session_id.is_empty() { return .Ok(false) }
+    if !continuity_current(s) { return .Err(CONTINUITY_DISK_WARNING) }
+    let tip = continuity_branch_tip(s.continuity_state.turns, s.continuity_state.cursor)
+    if redo && tip == s.continuity_state.turns { return .Ok(false) }
+    if !redo && tip == 0 { return .Ok(false) }
+    if !redo && tip <= s.continuity_state.working.summary_through {
+        return .Err("Cannot undo into compacted history.")
+    }
+    let through = if redo { tip + 1 } else { tip - 1 }
+    let detail = continuity_branch_active_detail(s)?
+    if detail.session.id != s.session_id || detail.turns.len().to_i64() != s.continuity_state.turns {
+        return .Err(CONTINUITY_DISK_WARNING)
+    }
+    let prefix = detail.turns.view_of()[0..through.to_u64()]
+    let history = chat_resume_history(prefix)
+    let edit = chat_recall_seed(prefix)
+    let prior = s.continuity_state.cursor
+    s.continuity_state.cursor = if through == s.continuity_state.turns { -1 } else { through }
+    let working = s.continuity_state.working.clone()
+    if continuity_commit(mut s, move working).is_err() {
+        s.continuity_state.cursor = prior
+        if !continuity_current(s) { s.continuity_state.fault = true }
+        return .Err(CONTINUITY_DISK_WARNING)
+    }
+    // The live worker request path has its own worker replay envelope. Switch a
+    // now-idle worker editor to the clipped, validated continuity projection.
+    if s.background_enabled { chat_revoke_branch_launch_grant(mut s) }
+    chat_replace_saved_view(mut s, move history, move edit)
+    .Ok(true)
+}
+
+priv fn continuity_branch_fork(mut s: ChatState) -> Result<i64,str>
+needs { SessionNative, std.sys.Env, McpNative, CodeNative, SwarmNative } {
+    let detail = continuity_branch_active_detail(s)?
+    let through = if s.continuity_state.enabled { continuity_branch_tip(s.continuity_state.turns, s.continuity_state.cursor) } else { detail.turns.len().to_i64() }
+    let _ = chat_branch_saved(mut s, detail, through)?
+    .Ok(through)
+}
+
+priv fn continuity_branch_diverge(mut s: ChatState) -> Result<bool,str>
+needs { SessionNative, std.sys.Env, McpNative, CodeNative, SwarmNative } {
+    if s.continuity_state.cursor < 0 { return .Ok(false) }
+    if !s.continuity_state.enabled { return .Err("Start a new chat or restart before sending from this cursor.") }
+    if !s.attached.is_empty() { return .Err("Clear attachments before branching; use /file clear.") }
+    let _ = continuity_branch_fork(mut s)?
+    .Ok(true)
+}
+
+// Build and publish a new companion using only the clipped context, current
+// trusted binding, and bounded historical events. Never mutate the source's
+// companion. In case of ambiguous publication, leave both DB rows intact and
+// keep the editor on the source; do not retry or roll back external effects.
+priv struct ContinuityBranch {
+    id: str,
+    continuity: ContinuityState,
+}
+
+priv fn continuity_branch_publish(s: ChatState, path: str, prefix: [SessionTurn]) -> Result<ContinuityBranch,str>
+needs { SessionNative, std.sys.Env } {
+    let through = prefix.len().to_i64()
+    let events: Vec<JournalEvent> = []
+    let evidence_tip = if s.continuity_state.cursor < 0 && through == s.continuity_state.turns { through + 1 } else { through }
+    for event in continuity_recovery_events(s.continuity_state.events, s.continuity_state.turns)? {
+        // A same-tip fork should not hide effects from a final interrupted
+        // attempt; older anchors intentionally exclude later branch history.
+        if continuity_recover_visible(event,evidence_tip) { events.push(event.clone()) }
+    }
+    let working = continuity_branch_prefix(s.continuity_state.working, through)
+    if through < s.continuity_state.working.summary_through {
+        // A tree anchor can predate compaction. Re-seed from bounded visible
+        // text only; compacted-away tool evidence is not recoverable.
+        let start = prefix.len() - std.num.min(prefix.len(), CONTINUITY_SAFE_TURNS)
+        for i in start..prefix.len() {
+            let turn = prefix[i]
+            let user = continuity_safe_text(turn.user_text)
+            let assistant = continuity_safe_text(turn.assistant_text)
+            if user.is_empty() || assistant.is_empty() || assistant == CONTINUITY_SAFE_OMITTED { continue }
+            working.turns.push(ContinuityTurn { seq: turn.seq, user: move user, assistant: move assistant })
+        }
+        working = continuity_fit(working, s.context_limit)?
+    }
+    let branch = session_branch(path, s.session_id, through, s.continuity_state.owner, true)?
+    if through > 0 {
+        let copied = session_resume(s.session_db, branch.id)?
+        if copied.turns.len() != prefix.len() || copied.session.provider != s.provider || copied.session.model != s.model {
+            return .Err("Saved branch differs from the selected transcript; still on the original session.")
+        }
+        for i in 0..prefix.len() {
+            if copied.turns[i].seq != prefix[i].seq || copied.turns[i].user_text != prefix[i].user_text ||
+                copied.turns[i].assistant_text != prefix[i].assistant_text {
+                return .Err("Saved branch differs from the selected transcript; still on the original session.")
+            }
+        }
+    }
+    if !continuity_current(s) { return .Err(CONTINUITY_DISK_WARNING) }
+    let child = ChatState {
+        session_db: s.session_db.clone(), session_id: branch.id.clone(), provider: s.provider.clone(), model: s.model.clone(),
+        continuity_state: ContinuityState { enabled: true, restored: true, owner: s.continuity_state.owner.clone(), root: s.continuity_state.root.clone(),
+            turns: through, events: std.json.encode(events) },
+    }
+    if continuity_commit(mut child, move working).is_err() {
+        return .Err("Could not confirm branch continuity; still on the original session.")
+    }
+    .Ok(ContinuityBranch { id: branch.id.clone(), continuity: move child.continuity_state })
+}
+
+test "branch prefix retains complete tool rounds at their saved sequence and never future summary" {
+    let context = ContinuityContext { summary: "initial compacted facts", summary_through: 3, turns: [
+        ContinuityTurn { seq: 5, user: "first", assistant: "done", rounds: [ContinuityRound { pairs: [
+            ContinuityPair { id: "edit-1", name: "edit_file", arguments: "{}", result: "receipt" },
+        ] }] },
+        ContinuityTurn { seq: 6, user: "future", assistant: "future reply" },
+    ] }
+    let before = continuity_branch_prefix(context, 2)
+    assert before.summary.is_empty() && before.turns.is_empty()
+    let fork = continuity_branch_prefix(context, 5)
+    assert fork.summary == context.summary && fork.summary_through == 3
+    assert fork.turns.len() == 1 && fork.turns[0].seq == 5
+    assert fork.turns[0].rounds[0].pairs[0].id == "edit-1"
+    assert context.turns.len() == 2 && context.turns[1].user == "future"
+    assert continuity_branch_tip(6, -1) == 6 && continuity_branch_tip(6, 0) == 0
+}

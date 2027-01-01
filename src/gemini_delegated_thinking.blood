@@ -1,0 +1,101 @@
+namespace harness
+
+// Mirror the native Go ReasoningEfforts table: unfamiliar IDs are not
+// inferred to support portable effort suffixes from their spelling.
+priv fn gemini_delegated_level_ok(model: str, level: str) -> bool {
+    match model {
+        "gemini-4-neon" | "gemini-4-hydrogen" =>
+            level == "LOW" || level == "MEDIUM" || level == "HIGH" || level == "XHIGH",
+        "gemini-4-carbon" | "gemini-4-argon" | "gemini-3.8-flash" | "gemini-3.7-flash" |
+        "gemini-3.1-pro-preview" | "gemini-3.1-pro-preview-customtools" =>
+            level == "LOW" || level == "MEDIUM" || level == "HIGH",
+        "gemini-3.6-flash" | "gemini-3.5-flash" | "gemini-3.5-flash-lite" |
+        "gemini-3.1-flash-lite" | "gemini-3-flash-preview" =>
+            level == "MINIMAL" || level == "LOW" || level == "MEDIUM" || level == "HIGH",
+        "gemini-3-pro-preview" => level == "LOW" || level == "HIGH",
+        _ => false,
+    }
+}
+
+priv fn gemini_delegated_level(level: str) -> str {
+    "{\"thinkingLevel\":\"${level}\"}"
+}
+
+// The second value is the thinkingConfig object for a text request, or ""
+// when absent. Go removes the resource prefix at URL construction, not while
+// interpreting aliases. This does not change the selected ID for model policy.
+priv fn gemini_delegated_thinking(model: str) -> Result<(str,str),str> {
+    let resource = "models/"
+    let start = if model.starts_with(resource) { resource.len() } else { 0 }
+    let id = model[start..]
+    if !pv_selector_valid_model(id) || id.contains("/") || id.contains(":") {
+        return .Err("invalid Gemini model path identifier")
+    }
+    if start != 0 { return .Ok((id.clone(), "")) }
+
+    for (suffix, level) in [("-minimal", "MINIMAL"), ("-low", "LOW"),
+                            ("-medium", "MEDIUM"), ("-high", "HIGH"), ("-xhigh", "XHIGH")] {
+        if !model.ends_with(suffix) { continue }
+        let base = model[0..model.len() - suffix.len()]
+        if gemini_delegated_level_ok(base, level) {
+            return .Ok((base.clone(), gemini_delegated_level(level)))
+        }
+    }
+
+    // Only the literal legacy -thinking suffix takes this Go compatibility
+    // path; for Gemini 2.5 it still selects the historical zero budget.
+    let legacy_suffix = "-thinking"
+    let legacy = model.ends_with(legacy_suffix)
+    let end = if legacy { model.len() - legacy_suffix.len() } else { model.len() }
+    let base = model[0..end]
+    let dot3 = base.starts_with("gemini-3.")
+    if base.starts_with("gemini-3-flash") || (dot3 && base.contains("flash")) {
+        if legacy { return .Ok((base.clone(), gemini_delegated_level("HIGH"))) }
+        if gemini_delegated_level_ok(base, "MINIMAL") {
+            return .Ok((base.clone(), gemini_delegated_level("MINIMAL")))
+        }
+    } else if base.starts_with("gemini-3-pro") || (dot3 && base.contains("pro")) {
+        if legacy { return .Ok((base.clone(), gemini_delegated_level("HIGH"))) }
+        if gemini_delegated_level_ok(base, "LOW") {
+            return .Ok((base.clone(), gemini_delegated_level("LOW")))
+        }
+    } else if base.starts_with("gemini-2.5") {
+        return .Ok((base.clone(), r#"{"thinkingBudget":0}"#))
+    }
+    .Ok((model.clone(), ""))
+}
+
+test "delegated Gemini uses only Go portable effort suffixes for the exact model" {
+    for (model, url, level) in [
+        ("gemini-4-neon-xhigh", "gemini-4-neon", "XHIGH"),
+        ("gemini-4-carbon-medium", "gemini-4-carbon", "MEDIUM"),
+        ("gemini-3.5-flash-minimal", "gemini-3.5-flash", "MINIMAL"),
+        ("gemini-3.1-pro-preview-customtools-low", "gemini-3.1-pro-preview-customtools", "LOW"),
+        ("gemini-3-pro-preview-high", "gemini-3-pro-preview", "HIGH"),
+    ] {
+        assert gemini_delegated_thinking(model) == .Ok((url.clone(), gemini_delegated_level(level)))
+    }
+    for model in ["gemini-4-carbon-xhigh", "gemini-3-pro-preview-medium", "gemini-3.7-flash-minimal",
+                  "gemini-4-neon-HIGH", "gemini-4-neon-max", "gemini-3.99-flash-high", "gemini-4-neon-thinking"] {
+        assert gemini_delegated_thinking(model) == .Ok((model.clone(), ""))
+    }
+}
+
+test "delegated Gemini follows Go implicit defaults and legacy thinking" {
+    assert gemini_delegated_thinking("gemini-3.5-flash") == .Ok(("gemini-3.5-flash", r#"{"thinkingLevel":"MINIMAL"}"#))
+    assert gemini_delegated_thinking("gemini-3.7-flash") == .Ok(("gemini-3.7-flash", ""))
+    assert gemini_delegated_thinking("gemini-3.1-pro-preview") == .Ok(("gemini-3.1-pro-preview", r#"{"thinkingLevel":"LOW"}"#))
+    assert gemini_delegated_thinking("gemini-3.99-flash") == .Ok(("gemini-3.99-flash", ""))
+    assert gemini_delegated_thinking("gemini-3.99-flash-thinking") == .Ok(("gemini-3.99-flash", r#"{"thinkingLevel":"HIGH"}"#))
+    for model in ["gemini-2.5-flash", "gemini-2.5-flash-thinking"] {
+        assert gemini_delegated_thinking(model) == .Ok(("gemini-2.5-flash", r#"{"thinkingBudget":0}"#))
+    }
+}
+
+test "delegated Gemini normalizes resource names only for the URL and rejects unsafe segments" {
+    assert gemini_delegated_thinking("models/gemini-4-neon-xhigh") == .Ok(("gemini-4-neon-xhigh", ""))
+    assert gemini_delegated_thinking("models/gemini-3-flash-preview") == .Ok(("gemini-3-flash-preview", ""))
+    for model in ["", "models/", "models/models/a", "models/../a", "a:generateContent", "a%2fb", "a?alt=sse", "a\n"] {
+        assert gemini_delegated_thinking(model).is_err()
+    }
+}

@@ -1,0 +1,86 @@
+namespace harness
+
+// Only the named installed-user registry path sets chat_root after validating
+// the bundle. Explicit paths, configured search roots, and embedded roles are
+// intentionally not alternate capability origins.
+pub fn installed_profile_eligible(p: AgentProfile) -> Result<bool,str> {
+    if p.source != "user" || !p.chat_root.starts_with("/") || !agent_registry_name(p.key) {
+        return .Err("profile tools require a named installed user profile")
+    }
+    if !p.installed_profile_error.is_empty() { return .Err(p.installed_profile_error.clone()) }
+    .Ok(true)
+}
+
+priv fn profile_skill_tool_name(name: str) -> bool {
+    local_contains("activate_skill,read_skill_resource,search_skills", name)
+}
+
+// Custom declarations and skill activation are separate from Go's standard
+// local-tool list. Session recall is on that list and additionally needs
+// its own opt-in. Effective preference ceilings and explicit denials always win.
+pub fn installed_profile_allows(p: AgentProfile, name: str) -> bool {
+    if !installed_profile_eligible(p).is_ok() { return false }
+    if chat_agent_policy_unavailable_tool(name) { return p.profile_history_requested && agent_allows(p, name) }
+    (p.pref_enabled.is_empty() || agent_has(p.pref_enabled.view_of(), name)) &&
+        !agent_has(p.disabled.view_of(), name) && !agent_has(p.pref_disabled.view_of(), name)
+}
+
+pub fn installed_profile_custom(p: AgentProfile) -> Vec<ProfileCustomTool> {
+    let allowed: Vec<ProfileCustomTool> = []
+    for tool in p.installed_custom_tools {
+        if installed_profile_allows(p, tool.name) { allowed.push(tool.clone()) }
+    }
+    allowed
+}
+
+// Only this small, existing local-tool surface is available to installed profiles.
+// A deny-only manifest selects its complement within that surface. A
+// profile with neither list makes no local-tool selection, and preferences
+// are ceilings, not declarations. Delegation has its own projected bounds.
+pub fn installed_profile_local_names(p: AgentProfile) -> str {
+    if !installed_profile_eligible(p).is_ok() || (p.enabled.is_empty() && p.disabled.is_empty()) { return "" }
+    let (names, _) = agent_limit_tools(p, "read_file,glob,grep,edit_file,write_file,shell", false)
+    names
+}
+
+test "B4a projects local tools without any legacy memory requirement" {
+    let fields = r#"{"tools":{"enabled":["read_file","grep","shell","spawn_agent","session_read"]},"session_history":true}"#
+    let p = agent_decode_chat("fixture", fields, "").value()?
+    assert !installed_profile_eligible(p).is_ok()
+    p.chat_root = "/synthetic/agents"
+    assert installed_profile_eligible(p).is_ok() && p.profile_history_requested
+    assert chat_capability_tools(p).is_empty()
+    assert installed_profile_local_names(p) == "read_file,grep,shell"
+    assert installed_profile_allows(p, "session_read") && !installed_profile_allows(p, "session_search")
+    p.profile_history_requested = false
+    assert !installed_profile_allows(p, "session_read")
+    p.profile_history_requested = true
+    let effective = agent_preferences(p, r#"{"agents":{"preferences":{"fixture":{"tools_enabled":["read_file","session_read"]}}}}"#).value()?
+    assert installed_profile_local_names(effective) == "read_file"
+    assert installed_profile_allows(effective, "session_read") && !installed_profile_allows(effective, "session_search")
+    p.source = "search-path"
+    assert !installed_profile_eligible(p).is_ok() && installed_profile_local_names(p).is_empty()
+    p.source = "user"
+    p.enabled = []
+    assert installed_profile_local_names(p).is_empty()
+    p.disabled = ["shell", "write_file"]
+    assert installed_profile_local_names(p) == "read_file,glob,grep,edit_file"
+}
+
+test "B4a keeps custom declarations separate from built-ins and applies denials" {
+    let tool = r#"{"name":"fixture_status","description":"fixture","script":"scripts/status.py","call":"json"}"#
+    let fields = "{\"tools\":{\"enabled\":[\"read_file\"],\"custom\":[$tool]}}"
+    let p = agent_decode_chat("fixture", fields, "").value()?
+    assert installed_profile_custom(p).is_empty()
+    p.chat_root = "/synthetic/agents"
+    assert installed_profile_custom(p).len() == 1
+    let deny = r#"{"agents":{"preferences":{"fixture":{"tools_disabled":["fixture_status"]}}}}"#
+    assert installed_profile_custom(agent_preferences(p, deny).value()?).is_empty()
+    let denied = agent_decode_chat("fixture", "{\"tools\":{\"disabled\":[\"fixture_status\"],\"custom\":[$tool]}}", "").value()?
+    denied.chat_root = p.chat_root.clone()
+    assert installed_profile_custom(denied).is_empty()
+    let unsupported = r#"{"tools":{"custom":[{"name":"fixture_run","description":"fixture","script":"scripts/run.sh","call":"args"}]}}"#
+    let legacy = agent_decode_chat("fixture", unsupported, "").value()?
+    legacy.chat_root = p.chat_root.clone()
+    assert legacy.chat_custom_count == 1 && !installed_profile_eligible(legacy).is_ok()
+}

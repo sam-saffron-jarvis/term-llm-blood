@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
-#include "db22.h"
-#include "b7b_enqueue.h"
+#include "db_store.h"
+#include "queued_job_enqueue.h"
 #include <event2/http.h>
 #include <event2/keyvalq_struct.h>
 #include <sys/file.h>
@@ -81,7 +81,7 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
         goto fail;
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4194304);
     if (js_sql(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE") ||
-        d22_scheduler(db) || recover(db) || js_sql(db, "COMMIT"))
+        db_scheduler(db) || recover(db) || js_sql(db, "COMMIT"))
         goto fail;
     // The private scheduler process owns fd until exit. The worker exec does
     // not inherit it, and failed open attempts never retain a lease.
@@ -95,7 +95,7 @@ sqlite3 *js_open(void) {
     return js_open_store("jobs.sqlite3", js_recover);
 }
 int js_put(sqlite3 *db, const char *table, json_t *doc, time_t due) {
-    return !strcmp(table, "jobs") ? d22_put_job(db, doc, due) : d22_put_run(db, doc);
+    return !strcmp(table, "jobs") ? db_put_job(db, doc, due) : db_put_run(db, doc);
 }
 json_t *js_one(sqlite3 *db, const char *sql, const char *id) {
     sqlite3_stmt *s = NULL;

@@ -54,7 +54,7 @@ priv fn ws_record_delta(mut runs: WsRuns, text: str) -> bool needs { ImageNative
     let written = run.text.len()
     let ok = !run.cancelled_requested && text.len() <= 262144 && text.len() >= written
     if ok && text.len() > written {
-        let frame = if run.agent.is_empty() { web_delta(run.slot.response,ws_seq(run),text[written..]) } else { b6a_segment_delta(run,text[written..]) }
+        let frame = if run.agent.is_empty() { web_delta(run.slot.response,ws_seq(run),text[written..]) } else { web_agent_segment_delta(run,text[written..]) }
         run.text = text.clone()
         ws_publish(mut run,frame)
     }
@@ -95,8 +95,8 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
     if !ws_tick(mut out) { return .Err("web run interrupted") }
     // A Web inline selector retains its original identity. pv_open checked
     // that selection; begin() also checks the normalized wire ID.
-    let wire = if base == B8C_ZEN_DIRECT && chat.model != d34_zen_model(chat.model) {
-        d34_zbody(body)?
+    let wire = if base == ZEN_DIRECT_ROUTE && chat.model != zen_normalize_model(chat.model) {
+        zen_chat_body(body)?
     } else { body }
     let reply = ask_receive(watcher,mut out,base,wire,0)?
     if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || reply.content.is_empty() {
@@ -106,11 +106,11 @@ needs { ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.T
     .Ok(reply.content.clone())
 }
 
-priv fn ws_commit(mut chat: WebChat, input: WebInput, slot: WebSlot, result: B6ATurnResult, mut out: AskOutput) -> bool
+priv fn ws_commit(mut chat: WebChat, input: WebInput, slot: WebSlot, result: WebAgentTurnResult, mut out: AskOutput) -> bool
 needs { ImageNative, std.sys.Clock } {
     if chat.id.is_empty() { chat.id = slot.id.clone(); chat.number = slot.number; chat.created = slot.at }
     chat.updated = slot.at
-    let rounds = b6a_history_retain(result.rounds.view_of())
+    let rounds = web_agent_history_retain(result.rounds.view_of())
     chat.turns.push(WebTurn { user: input.text.clone(), answer: result.answer.clone(), rounds: move rounds,
         attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index, client: slot.client.clone(), response: slot.response.clone(), at: slot.at })
     // Only references and display metadata cross the durable store boundary.
@@ -129,12 +129,12 @@ needs { ImageNative, std.sys.Clock } {
 priv fn ws_settle(mut runs: WsRuns, committed: bool, now: u64) needs { ImageNative, std.sys.Clock } {
     let active = std.mem.replace<Option<WsRun>>(mut runs.active,.None)
     let .Some(run) = move active else { return }
-    if run.pending.is_some() { b6a_resolve(mut run,"cancelled") }
+    if run.pending.is_some() { web_agent_resolve(mut run,"cancelled") }
     if !run.tools.is_empty() {
         let last = run.tools.len() - 1
         if run.tools[last].status == "running" {
             let id = run.tools[last].id.clone()
-            let _ = b6a_record_end(mut run,id,false)
+            let _ = web_agent_record_end(mut run,id,false)
         }
     }
     let seq = ws_seq(run)
@@ -156,7 +156,7 @@ priv fn ws_settle(mut runs: WsRuns, committed: bool, now: u64) needs { ImageNati
     ws_terminal(mut runs,now)
 }
 
-priv fn ws_post(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<B6AProfile>, mut runs: WsRuns)
+priv fn ws_post(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<WebAgentProfile>, mut runs: WsRuns)
 needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     ws_prune(mut runs,std.sys.Clock.now())
     if runs.active.is_some() { ws_error(409,"Response already running"); return }
@@ -165,7 +165,7 @@ needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env
         .Err(reason) => { ws_error(400,if profile.is_some() { reason } else { "Expected one user text message and stream:true" }); return },
     }
     if !input.upload_ids.is_empty() && profile.is_none() { ws_error(400,"Uploads require an installed web agent"); return }
-    if !b6a_profile_request(profile,input.agent) { ws_error(400,"Agent is fixed at startup"); return }
+    if !web_agent_profile_request(profile,input.agent) { ws_error(400,"Agent is fixed at startup"); return }
     if (!input.provider.is_empty() && input.provider != name) || (!input.model.is_empty() && input.model != model) {
         ws_error(400,"Provider and model are fixed at startup"); return
     }
@@ -183,13 +183,13 @@ needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env
             chat.workspace = workspace.clone()
         }
     }
-    if !b6a_profile_binding(profile,chat.agent,chat.root) || workspace != chat.workspace {
+    if !web_agent_profile_binding(profile,chat.agent,chat.root) || workspace != chat.workspace {
         ws_error(409,"Session belongs to another agent or workspace"); return
     }
     if chat.model != model || chat.provider != name || (!input.previous.is_empty() && input.previous != ws_meta(chat).last) {
         ws_error(409,"Stale session or changed provider; reload or start a new chat"); return
     }
-    if !b6b_history_available(chat) {
+    if !web_attachment_history_available(chat) {
         ws_error(410,"Historical attachments are no longer available; start a new chat and upload again"); return
     }
     let body = if profile.is_some() { "" } else {
@@ -200,10 +200,10 @@ needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env
     // The composer keeps its completed uploads after a rejected send. Check
     // the actual encoded request before consuming either IDs or client key.
     if profile is .Some(p) {
-        if b6b_input_preview(mut input) is .Err(status) {
+        if web_attachment_input_preview(mut input) is .Err(status) {
             ws_error(status,"Upload unavailable, expired or already submitted; upload again"); return
         }
-        if b6b_round_preflight(chat,p,input) is .Err(reason) {
+        if web_attachment_round_preflight(chat,p,input) is .Err(reason) {
             let hint = if input.upload_ids.is_empty() { "Shorten the prompt or start a new chat" } else {
                 "Reduce the batch and retry with the remaining attachments, or start a new chat"
             }
@@ -226,7 +226,7 @@ needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env
     } }
     // Recheck and consume once, after preflight. As with the client ID, an
     // admitted upload remains consumed on cancellation or provider failure.
-    if !b6b_input_claim(slot.id,input) {
+    if !web_attachment_input_claim(slot.id,input) {
         ws_recover_reply(handle,410,"",r#"{"error":{"message":"Upload expired before admission; upload again"}}"#)
         return
     }
@@ -243,7 +243,7 @@ needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env
     runs.active = .Some(move run)
     let ledger = std.mem.replace<WsRuns>(mut runs,WsRuns {})
     let out = AskOutput { flags: AskFlags {}, start: std.sys.Clock.now(), timeout: WS_TIMEOUT_NS, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
-    let transfer: Result<B6ATurnResult,str> = if profile is .Some(p) {
+    let transfer: Result<WebAgentTurnResult,str> = if profile is .Some(p) {
         // The reserved session, not a provider-supplied ID, owns even a job
         // queued during the first turn before ws_commit has saved the chat.
         if p.queue && chat.id.is_empty() {
@@ -251,10 +251,10 @@ needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env
             chat.number = slot.number
             chat.created = slot.at
         }
-        b6a_transfer(p,chat,input,mut out)
+        web_agent_transfer(p,chat,input,mut out)
     } else {
         match ws_transfer(cfg,path,chat,body,mut out) {
-            .Ok(answer) => .Ok(B6ATurnResult { answer: move answer }),
+            .Ok(answer) => .Ok(WebAgentTurnResult { answer: move answer }),
             .Err(e) => .Err(move e),
         }
     }

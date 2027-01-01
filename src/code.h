@@ -72,17 +72,17 @@ uint64_t term_code_run(const uint8_t *name, size_t n, const uint8_t *args, size_
                        uint64_t read_mask, uint64_t budget_ms, uint8_t *out, size_t cap);
 uint64_t term_code_reset(void);
 
-// B4b interactive bridge, separate from the legacy /code state and grant.
+// Interactive tool bridge, separate from the legacy /code state and grant.
 // For each output buffer provide at least 2 * CM_MAX_PACKET bytes. A callback
 // receipt is private to the native pump, never a provider tool response. Only
 // an admitted, currently claimed callback may be resolved or detached.
-uint64_t term_b4b_code_run(const uint8_t *name, size_t n, const uint8_t *args, size_t len,
+uint64_t term_code_bridge_run(const uint8_t *name, size_t n, const uint8_t *args, size_t len,
                            const uint8_t *roster, size_t roster_len, uint64_t epoch,
                            uint64_t budget_ms, uint8_t *out, size_t cap);
-uint64_t term_b4b_code_resolve(const uint8_t *cell_id, size_t len, uint64_t epoch,
+uint64_t term_code_bridge_resolve(const uint8_t *cell_id, size_t len, uint64_t epoch,
                                uint64_t request_id, const uint8_t *reply, size_t reply_len,
                                uint8_t *out, size_t cap);
-uint64_t term_b4b_code_yield(const uint8_t *cell_id, size_t len, uint64_t epoch,
+uint64_t term_code_bridge_yield(const uint8_t *cell_id, size_t len, uint64_t epoch,
                              uint64_t request_id, uint8_t *out, size_t cap);
 // Revoke, discard all staged data, return the next available epoch.
-uint64_t term_b4b_code_reset(void);
+uint64_t term_code_bridge_reset(void);

@@ -1,6 +1,6 @@
 namespace harness
 
-pub struct B14ToolDelta {
+pub struct ToolDelta {
     // Streaming may flatten multiple per-event arrays into one replay turn.
     pub event_position: Option<u64> = .None
     pub index: Option<i64> = .None
@@ -9,7 +9,7 @@ pub struct B14ToolDelta {
     pub arguments: str = ""
 }
 
-pub struct B14ToolCall {
+pub struct AssembledToolCall {
     pub id: str
     pub name: str
     pub arguments: str
@@ -17,35 +17,35 @@ pub struct B14ToolCall {
 }
 
 @derive(Copy)
-pub enum B14ToolDeltaError {
+pub enum ToolDeltaError {
     MissingID { index: i64 }
     MissingName { index: i64 }
 }
 
-pub fn B14ToolDeltaError.message(error: B14ToolDeltaError) -> str {
+pub fn ToolDeltaError.message(error: ToolDeltaError) -> str {
     match error {
         .MissingID(index) => "OpenAI-compatible stream missing tool call id for tool call $index"
         .MissingName(index) => "OpenAI-compatible stream missing tool name for tool call $index"
     }
 }
 
-priv struct B14PendingToolCall {
+priv struct PendingToolDeltaCall {
     priv index: i64
     priv id: str = ""
     priv name: str = ""
     priv arguments: str = ""
 }
 
-pub struct B14ToolDeltaState {
-    priv calls: Vec<B14PendingToolCall>
+pub struct ToolDeltaState {
+    priv calls: Vec<PendingToolDeltaCall>
     priv by_index: Map<i64, u64>
     priv implicit_by_position: Map<u64, i64>
     priv next_implicit_index: i64
     priv has_implicit_index: bool
 }
 
-pub fn B14ToolDeltaState.new() -> B14ToolDeltaState {
-    B14ToolDeltaState {
+pub fn ToolDeltaState.new() -> ToolDeltaState {
+    ToolDeltaState {
         calls: []
         by_index: Map.new()
         implicit_by_position: Map.new()
@@ -54,7 +54,7 @@ pub fn B14ToolDeltaState.new() -> B14ToolDeltaState {
     }
 }
 
-priv fn b14_delta_index(mut state: B14ToolDeltaState, position: u64, delta: B14ToolDelta) -> i64 {
+priv fn tool_delta_index(mut state: ToolDeltaState, position: u64, delta: ToolDelta) -> i64 {
     if delta.index is .Some(index) {
         if state.implicit_by_position.lookup(position) is .Some(mapped) && mapped < 0 {
             return mapped
@@ -71,7 +71,7 @@ priv fn b14_delta_index(mut state: B14ToolDeltaState, position: u64, delta: B14T
     index
 }
 
-priv fn b14_add_delta(mut pending: B14PendingToolCall, delta: B14ToolDelta) {
+priv fn tool_delta_append(mut pending: PendingToolDeltaCall, delta: ToolDelta) {
     if !delta.id.is_empty() {
         pending.id = delta.id.clone()
     }
@@ -84,35 +84,35 @@ priv fn b14_add_delta(mut pending: B14PendingToolCall, delta: B14ToolDelta) {
 }
 
 /// Appends the deltas from one choice, in their original array order.
-pub fn B14ToolDeltaState.add(mut state: B14ToolDeltaState, deltas: [B14ToolDelta]) {
+pub fn ToolDeltaState.add(mut state: ToolDeltaState, deltas: [ToolDelta]) {
     for position in 0..deltas.len() {
         let delta = deltas[position]
-        let index = b14_delta_index(mut state, delta.event_position ?? position, delta)
+        let index = tool_delta_index(mut state, delta.event_position ?? position, delta)
         if state.by_index.lookup(index) is .Some(slot) {
-            b14_add_delta(mut state.calls[slot], delta)
+            tool_delta_append(mut state.calls[slot], delta)
         } else {
             let slot = state.calls.len()
-            let pending = B14PendingToolCall { index: index }
-            b14_add_delta(mut pending, delta)
+            let pending = PendingToolDeltaCall { index: index }
+            tool_delta_append(mut pending, delta)
             state.calls.push(pending)
             state.by_index.insert(index, slot)
         }
     }
 }
 
-pub fn B14ToolDeltaState.validate(state: B14ToolDeltaState) fails { B14ToolDeltaError } {
+pub fn ToolDeltaState.validate(state: ToolDeltaState) fails { ToolDeltaError } {
     for pending in state.calls {
-        if b14_trim_space(pending.id).is_empty() {
+        if tool_delta_trim_space(pending.id).is_empty() {
             fail .MissingID(pending.index)
         }
-        if b14_trim_space(pending.name).is_empty() {
+        if tool_delta_trim_space(pending.name).is_empty() {
             fail .MissingName(pending.index)
         }
     }
 }
 
 // Go's strings.TrimSpace uses Unicode White_Space; Blood str.trim is ASCII-only.
-priv fn b14_trim_space(raw: str) -> view str {
+priv fn tool_delta_trim_space(raw: str) -> view str {
     let start: u64 = 0
     let end = raw.len()
     while start < end {
@@ -129,33 +129,33 @@ priv fn b14_trim_space(raw: str) -> view str {
     raw[start..end]
 }
 
-priv fn b14_valid_json(raw: str) -> bool {
+priv fn tool_delta_valid_json(raw: str) -> bool {
     let at: u64 = 0
     let parsed = try std.json.skip_value(raw, mut at)
     parsed.is_ok() && std.json.skip_ws(raw, at) == raw.len()
 }
 
-pub fn B14ToolDeltaState.has_invalid_arguments(state: B14ToolDeltaState) -> bool {
+pub fn ToolDeltaState.has_invalid_arguments(state: ToolDeltaState) -> bool {
     for pending in state.calls {
-        let trimmed = b14_trim_space(pending.arguments)
-        if !trimmed.is_empty() && !b14_valid_json(trimmed) {
+        let trimmed = tool_delta_trim_space(pending.arguments)
+        if !trimmed.is_empty() && !tool_delta_valid_json(trimmed) {
             return true
         }
     }
     false
 }
 
-// Allow the integration to use Go-compatible parse diagnostics from b22
+// Allow the integration to use Go-compatible parse diagnostics
 // without losing the raw input on an invalid call.
-pub fn B14ToolDeltaState.replay_calls(state: B14ToolDeltaState) -> Vec<B14ToolDelta> {
+pub fn ToolDeltaState.replay_calls(state: ToolDeltaState) -> Vec<ToolDelta> {
     let order: Vec<i64> = Vec.with_capacity(state.calls.len())
     for pending in state.calls { order.push(pending.index) }
     if !state.has_implicit_index { order.sort() }
-    let out: Vec<B14ToolDelta> = Vec.with_capacity(order.len())
+    let out: Vec<ToolDelta> = Vec.with_capacity(order.len())
     for index in order {
         if state.by_index.lookup(index) is .Some(slot) {
             let pending = state.calls[slot]
-            out.push(B14ToolDelta { index: .Some(index), id: pending.id.clone(), name: pending.name.clone(), arguments: pending.arguments.clone() })
+            out.push(ToolDelta { index: .Some(index), id: pending.id.clone(), name: pending.name.clone(), arguments: pending.arguments.clone() })
         }
     }
     out
@@ -163,7 +163,7 @@ pub fn B14ToolDeltaState.replay_calls(state: B14ToolDeltaState) -> Vec<B14ToolDe
 
 /// Preserves valid argument bytes; empty arguments and malformed arguments become "{}".
 /// Malformed calls must be rejected by the consumer, not executed using the placeholder.
-pub fn B14ToolDeltaState.calls(state: B14ToolDeltaState) -> Vec<B14ToolCall> {
+pub fn ToolDeltaState.calls(state: ToolDeltaState) -> Vec<AssembledToolCall> {
     let order: Vec<i64> = Vec.with_capacity(state.calls.len())
     for pending in state.calls {
         order.push(pending.index)
@@ -171,14 +171,14 @@ pub fn B14ToolDeltaState.calls(state: B14ToolDeltaState) -> Vec<B14ToolCall> {
     if !state.has_implicit_index {
         order.sort()
     }
-    let out: Vec<B14ToolCall> = Vec.with_capacity(order.len())
+    let out: Vec<AssembledToolCall> = Vec.with_capacity(order.len())
     for index in order {
         if state.by_index.lookup(index) is .Some(slot) {
             let pending = state.calls[slot]
-            let trimmed = b14_trim_space(pending.arguments)
-            let invalid = !trimmed.is_empty() && !b14_valid_json(trimmed)
+            let trimmed = tool_delta_trim_space(pending.arguments)
+            let invalid = !trimmed.is_empty() && !tool_delta_valid_json(trimmed)
             let arguments = if trimmed.is_empty() || invalid { "{}" } else { pending.arguments.clone() }
-            out.push(B14ToolCall {
+            out.push(AssembledToolCall {
                 id: pending.id.clone()
                 name: pending.name.clone()
                 arguments: arguments

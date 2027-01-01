@@ -1,0 +1,39 @@
+namespace harness
+
+// This display-only projection is not part of WebTurn or the provider history.
+// IDs above 1024 are disjoint from the two message rows per turn (max 256).
+@derive(std.Json)
+priv struct QueuedJobHistoryNotice {
+    ordinal: u64, job_id: str, run_id: str, agent: str, status: str,
+    text: str, delivery: str, at: u64, after_turn: u64 = 0,
+}
+
+priv fn queued_job_history_notices(chat: WebChat) -> Vec<QueuedJobHistoryNotice> needs { ImageNative } {
+    if chat.agent.is_empty() || chat.turns.is_empty() { return [] }
+    let request = "{\"action\":\"notices\",\"owner_session\":${std.json.encode(chat.id)},\"owner_agent\":${std.json.encode(chat.agent)}}"
+    let .Ok(raw) = queued_job_rpc(request,131072) else { return [] }
+    let rows = std.json.decode<Vec<QueuedJobHistoryNotice>>(raw) catch { _ => return [] }
+    // A card is a separate row, never a new user message. Insert after
+    // the last turn that had already started at the time of publication.
+    let after: u64 = 1
+    for i in 0..rows.len() {
+        while after < chat.turns.len() && chat.turns[after].at <= rows[i].at { after += 1 }
+        rows[i].after_turn = after
+    }
+    move rows
+}
+
+priv fn queued_job_history_card(row: QueuedJobHistoryNotice, seq: u64) -> str {
+    let id = 1024 + row.ordinal
+    let info = "{\"job_id\":${std.json.encode(row.job_id)},\"run_id\":${std.json.encode(row.run_id)},\"agent\":${std.json.encode(row.agent)},\"status\":${std.json.encode(row.status)},\"delivery\":${std.json.encode(row.delivery)}}"
+    ",{\"id\":$id,\"sequence\":$seq,\"created_at\":${row.at},\"role\":\"job-notice\",\"parts\":[{\"type\":\"job_notification\",\"text\":${std.json.encode(row.text)},\"job_notification\":$info}]}"
+}
+
+// Preserve only the actual scheduler receipt, not the worker assignment,
+// workspace, wait response or notice. Restoring a pair never runs a tool.
+priv fn queued_job_history_queue(pair: WebAgentHistoryPair) -> Option<WebAgentHistoryPair> {
+    if pair.failed || !code_call_id_valid(pair.id) || continuity_safe_text(pair.id,128) != pair.id || pair.result.len() > 4096 { return .None }
+    let name = std.json.Cursor.new(pair.result).field("agent_name").as_str() catch { _ => return .None }
+    if !agent_registry_name(name) { return .None }
+    .Some(WebAgentHistoryPair { id: pair.id.clone(), name: "queue_agent", arguments: "{\"agent_name\":${std.json.encode(name)}}", result: pair.result.clone() })
+}

@@ -1,8 +1,8 @@
 #define _GNU_SOURCE
 #include "lt.h"
-#include "b1_read.h"
-#include "b4a_dispatch.h"
-#include "g26.h"
+#include "workspace_read.h"
+#include "profile_tool_dispatch.h"
+#include "guardian.h"
 #include "code.h"
 #include "lt_catalog.inc"
 #include <stdlib.h>
@@ -28,15 +28,15 @@ static const char *local_text(json_t *req,const char *key) {
     const char *s=json_string_value(value);
     return s && strlen(s)==json_string_length(value) ? s : NULL;
 }
-#include "t52_host.inc"
+#include "chat_memory_host.inc"
 
 static bool agent_launch(const char *name) {
     return name && (!strcmp(name,"spawn_agent") || !strcmp(name,"continue_agent"));
 }
-static bool s52_agent_tool(const char *name) {
+static bool foreground_agent_tool(const char *name) {
     return agent_launch(name) || !strcmp(name,"wait_agent") || !strcmp(name,"list_agents") || !strcmp(name,"cancel_agent");
 }
-static bool s52_agent_schema(const char *name,json_t *fn,json_t *schema) {
+static bool foreground_agent_schema(const char *name,json_t *fn,json_t *schema) {
     if(!agent_launch(name))return true;
     bool spawn=!strcmp(name,"spawn_agent");
     json_t *props=json_object_get(schema,"properties");
@@ -62,15 +62,15 @@ static bool s52_agent_schema(const char *name,json_t *fn,json_t *schema) {
 
 static void local_reset(void) {
     advanced=false;
-    b4a_host_close();
+    profile_host_close();
     lt_agents_close(); lt_media_close(); lt_workspace_close();
     free(lt_persona); lt_persona=NULL;
     free(lt_system); lt_system=NULL;
 }
 uint64_t term_local_close(void) {
-    g26_close();local_reset();
+    guardian_close();local_reset();
     json_decref(enabled); enabled=NULL;
-    t52_close();
+    chat_memory_close();
     child_read=false; spawn_cap=workspace=0;
     free((void*)lt_provider); lt_provider=NULL;
     free((void*)lt_config); lt_config=NULL;
@@ -106,7 +106,7 @@ static char *start(json_t *req,int mode,const char **err) {
         return NULL;
     }
     unsigned memory_allowed=0, memory_added=0;
-    if(!t52_open(json_object_get(req,"memory"),mode,opt_in,&memory_allowed)){
+    if(!chat_memory_open(json_object_get(req,"memory"),mode,opt_in,&memory_allowed)){
         *err="Invalid memory tool grant";
         term_local_close();
         return NULL;
@@ -128,30 +128,30 @@ static char *start(json_t *req,int mode,const char **err) {
     char *copy=strdup(names), *save=NULL, *result=NULL;
     if(!copy || !enabled || !defs || !json_is_array(catalog)) goto done;
     if(profile && json_is_true(opt_in)){*err="Invalid installed profile tool grant";goto done;}
-    if(!b4a_host_open(profile,catalog,mode,err))goto done;
+    if(!profile_host_open(profile,catalog,mode,err))goto done;
     for(char *n=strtok_r(copy,",",&save);n;n=strtok_r(NULL,",",&save)) {
         if(!mode_allows_tool(mode,n)){*err="Tool is not enabled in child mode";goto done;}
         if(mode==4) {
-            json_t *entry=b1_workspace_definition(n);
+            json_t *entry=workspace_tool_definition(n);
             json_t *schema=json_object_get(json_object_get(entry,"function"),"parameters");
             bool ok=entry && schema && !json_object_set(enabled,n,schema) && !json_array_append(defs,entry);
             json_decref(entry);
             if(!ok){*err="missing child workspace reader schema";goto done;}
             continue;
         }
-        unsigned memory_bit=t52_tool(n);
+        unsigned memory_bit=chat_memory_tool(n);
         if(memory_bit){
-            if(!(memory_allowed & memory_bit) || (memory_added & memory_bit) || !t52_add(memory_bit,defs,enabled)){
+            if(!(memory_allowed & memory_bit) || (memory_added & memory_bit) || !chat_memory_add(memory_bit,defs,enabled)){
                 *err="Invalid memory tool grant";goto done;
             }
             memory_added |= memory_bit;
             continue;
         }
-        if(b4a_host_has(n)) {
-            if(!b4a_host_add(n,defs,enabled)){*err="Invalid installed profile tool roster";goto done;}
+        if(profile_host_has(n)) {
+            if(!profile_host_add(n,defs,enabled)){*err="Invalid installed profile tool roster";goto done;}
             continue;
         }
-        if((profile || memory_allowed || spawn_cap) && !t52_workspace_name(n) && !(spawn_cap && s52_agent_tool(n))){
+        if((profile || memory_allowed || spawn_cap) && !chat_workspace_tool_name(n) && !(spawn_cap && foreground_agent_tool(n))){
             *err="Invalid chat tool grant";goto done;
         }
         size_t i; json_t *entry;
@@ -159,14 +159,14 @@ static char *start(json_t *req,int mode,const char **err) {
             json_t *fn=json_object_get(entry,"function"); const char *name=lt_str(fn,"name");
             if(!name || strcmp(name,n)) continue;
             json_t *schema=json_object_get(fn,"parameters");
-            if(spawn_cap && !s52_agent_schema(n,fn,schema))goto done;
+            if(spawn_cap && !foreground_agent_schema(n,fn,schema))goto done;
             if(json_object_set(enabled,n,schema) || json_array_append(defs,entry))goto done;
             break;
         }
         if(!json_object_get(enabled,n)){*err="missing local tool schema";goto done;}
     }
     if(memory_added!=memory_allowed){*err="Invalid memory tool grant";goto done;}
-    if(!b4a_host_all_added()){*err="Invalid installed profile tool roster";goto done;}
+    if(!profile_host_all_added()){*err="Invalid installed profile tool roster";goto done;}
     if(spawn_cap && !json_object_get(enabled,"spawn_agent")){*err="Invalid chat delegation grant";goto done;}
     for(unsigned bit=1;bit<=4;bit<<=1) {
         if((workspace & bit) && !json_object_get(enabled,lt_workspace_csv(bit))) {
@@ -201,9 +201,9 @@ static char *invoke_checked(const char *op,json_t *req,int mode,const char **err
     const char *name=json_string_value(identity);
     json_t *schema=mode_allows_tool(mode,name)?json_object_get(enabled,name):NULL;
     if(!schema){*err="Tool is not enabled";return NULL;}
-    if(b4a_host_has(name))return b4a_host_call(op,name,args,mode,reviewed,err);
-    b4a_host_forget();
-    if(t52_tool(name))return t52_invoke(op,name,schema,args,mode,reviewed,err);
+    if(profile_host_has(name))return profile_host_call(op,name,args,mode,reviewed,err);
+    profile_host_forget();
+    if(chat_memory_tool(name))return chat_memory_invoke(op,name,schema,args,mode,reviewed,err);
     for(size_t i=0;i<sizeof registry/sizeof registry[0];i++) {
         const struct binding *b=registry+i;
         if(strcmp(b->name,name)) continue;
@@ -236,7 +236,7 @@ static char *invoke_checked(const char *op,json_t *req,int mode,const char **err
         if(!b->fn)return lt_agents(name,args,ordinary_launch && child_read,spawn_cap,workspace,err);
         char *result=NULL;
         if(mode==4) {
-            if(lt_child_workspace_valid())result=b1_workspace_tool(4,name,args,err);
+            if(lt_child_workspace_valid())result=workspace_tool(4,name,args,err);
             else *err="Child workspace no longer identifies the approved directory";
         } else result=b->fn(args,err);
         if(mode==2 || mode==4)lt_child_progress(result?'R':'E');
@@ -308,12 +308,12 @@ char *cm_lt_invoke(uint32_t mask,const char *name,json_t *args,const char **err)
 static char *internal_request(const char *op,json_t *req,int mode,const char **err) {
     if(!strcmp(op,"b4a_forget")) {
         if(mode || json_object_size(req))return NULL;
-        b4a_host_forget();
+        profile_host_forget();
         return strdup("ok");
     }
     if(mode==0 && !strncmp(op,"guard_",6)) {
         if(!strcmp(op,"guard_take")) {
-            json_t *call=g26_take(req,err);
+            json_t *call=guardian_take(req,err);
             if (!call) return NULL;
             char *result=invoke_checked("confirmed",call,mode,err,true);
             json_decref(call);
@@ -323,14 +323,14 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
         if(!strcmp(op,"guard_start")) {
             json_t *call=json_object_get(req,"call");
             const char *name=lt_str(call,"name");
-            if(t52_tool(name)){*err="Guardian does not review memory tools";return NULL;}
-            if(b4a_host_has(name)){*err="Guardian does not review installed profile tools";return NULL;}
+            if(chat_memory_tool(name)){*err="Guardian does not review memory tools";return NULL;}
+            if(profile_host_has(name)){*err="Guardian does not review installed profile tools";return NULL;}
             if(spawn_cap && agent_launch(name)){*err="Guardian does not review delegated agent launches";return NULL;}
             char *check=invoke_checked("check",call,mode,err,false);
             bool ok=check && !strcmp(check,"confirm");free(check);
             if(!ok)return NULL;
         }
-        return g26_control(op,req,err);
+        return guardian_control(op,req,err);
     }
     if(!strcmp(op,"child_mode")) {
         if(json_object_size(req))return NULL;
@@ -366,7 +366,7 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
         }
         return result;
     }
-    // B3 operations are private dispatcher verbs, never model-controlled tool
+    // Worker operations are private dispatcher verbs, never model-controlled tool
     // names. The advanced argument schemas are checked by the manager rather
     // than weakening the registered legacy schemas (including model denial).
     if(!strncmp(op,"b3_",3)) {
@@ -377,19 +377,19 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
         }
         if(!strcmp(op,"b3_reset") && !json_object_size(req)) {
             advanced=false;
-            b3_agent_reset();
+            background_agent_reset();
             return strdup("ok");
         }
         const char *name=local_text(req,"name");
         json_t *args=json_object_get(req,"arguments");
-        if(!advanced || !name || !s52_agent_tool(name) || !json_object_get(enabled,name) ||
+        if(!advanced || !name || !foreground_agent_tool(name) || !json_object_get(enabled,name) ||
            !json_is_object(args) || !isatty(0) || !isatty(2)) return NULL;
         bool control=!strcmp(op,"b3_call") || !strcmp(op,"b3_collect");
         if(agent_launch(name)==control) return NULL;
         unsigned readers=lt_workspace_readers(local_text(req,"workspace_readers"));
         if(json_object_get(req,"workspace_readers") &&
            (strcmp(op,"b3_note") || !readers || (readers & ~workspace))) return NULL;
-        return b3_agent_tool(op+3,name,args,spawn_cap,workspace,readers,err);
+        return background_agent_tool(op+3,name,args,spawn_cap,workspace,readers,err);
     }
     if(!strcmp(op,"agent_idle")) {
         if(mode!=0 || !spawn_cap || json_object_size(req))return NULL;

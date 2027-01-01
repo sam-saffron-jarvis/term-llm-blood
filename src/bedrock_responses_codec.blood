@@ -1,0 +1,119 @@
+namespace harness
+
+priv const BEDROCK_RESPONSES_INVALID: str = "unsupported delegated Bedrock Responses request"
+
+priv fn bedrock_responses_effort(body: str, fallback: str) -> str fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    if root.opt_field("reasoning_effort")? is .Some(value) && value.kind()? != .Null {
+        let effort = tool_args_go_trim(value.as_str()?)
+        if !effort.is_empty() { return effort }
+    }
+    fallback.clone()
+}
+
+priv fn bedrock_responses_encode(body: str, model: str, effort: str, engine_turn: bool) -> Result<(str,str),str>
+fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(body)
+    if root.kind()? != .Object || !oc_assistant_unique(root)? {
+        return .Err(BEDROCK_RESPONSES_INVALID)
+    }
+    // Admission owns syntax and alias resolution. Only consult the prefix
+    // marker here to select the curated cap, after retaining the full ID.
+    let leaf = bedrock_responses_openai_leaf(model)
+    if leaf == 0 { return .Err(BEDROCK_RESPONSES_INVALID) }
+    let wire = r#"{"stream":true,"store":false,"include":["reasoning.encrypted_content"]"#
+    openai_chat_push_member(mut wire,"model",std.json.encode(model))
+    let history = copilot_wire_raw(root.field("messages")?)?
+    let input = copilot_responses_history(history)?
+    openai_chat_push_member(mut wire,"input",input?)
+
+    let has_tools = false
+    if root.opt_field("tools")? is .Some(value) {
+        let tools = ocr_tools(copilot_wire_raw(value)?)?
+        if tools != "[]" {
+            openai_chat_push_member(mut wire,"tools",copilot_responses_tools(tools)?)
+            has_tools = true
+        }
+    }
+    let choice = root.opt_field("tool_choice")?
+    let engine_choices = engine_turn && choice.is_none()
+    if choice is .Some(value) {
+        openai_chat_push_member(mut wire,"tool_choice",ocr_choice(copilot_wire_raw(value)?)?)
+    } else if engine_choices && has_tools {
+        openai_chat_push_member(mut wire,"tool_choice",r#""auto""#)
+    }
+    if has_tools {
+        // The shared Chat envelope inserts false by default even for ask;
+        // Go asks for parallel proposals in engine turns, not in helpers.
+        let parallel = if root.opt_field("parallel_tool_calls")? is .Some(value) { value.as_bool()? } else { false }
+        openai_chat_push_member(mut wire,"parallel_tool_calls",std.json.encode(parallel || engine_choices))
+    }
+    for key in ["temperature", "top_p"] {
+        if root.opt_field(key)? is .Some(value) {
+            if value.kind()? != .Number { return .Err(BEDROCK_RESPONSES_INVALID) }
+            openai_chat_push_member(mut wire,key,copilot_wire_raw(value)?)
+        }
+    }
+    if root.opt_field("max_tokens")? is .Some(value) && value.as_i64()? > 0 {
+        let limit = copilot_prefix_limit(std.text.ascii_lower_str(model[leaf..model.len()].clone()))
+        openai_chat_push_member(mut wire,"max_output_tokens",oc_limit(copilot_wire_raw(value)?,limit)?)
+    }
+    let actual = bedrock_responses_effort(body,effort)?
+    let reasoning = r#"{"summary":"auto""#
+    if !actual.is_empty() { openai_chat_push_member(mut reasoning,"effort",std.json.encode(actual)) }
+    reasoning.push("}")
+    openai_chat_push_member(mut wire,"reasoning",reasoning)
+    wire.push("}")
+    .Ok((move wire,move actual))
+}
+
+// Only explicitly projected, stateless fields go back to the scoped root.
+// Continuation items proving ownership of provider IDs live in transport,
+// never in the caller's neutral envelope or session history.
+priv fn bedrock_responses_wire(body: str, model: str, effort: str, engine_turn: bool) -> Result<(str,str),str> {
+    let (error, _) = tool_args_json_error(body)
+    if !error.is_empty() { return .Err(BEDROCK_RESPONSES_INVALID) }
+    bedrock_responses_encode(body,model,effort,engine_turn) catch { _ => .Err(BEDROCK_RESPONSES_INVALID) }
+}
+
+test "Bedrock Responses keeps the full model and current developer policy and trims effort" {
+    let body = r#"{"model":"alias","messages":[{"role":"system","content":"initial rules"},{"role":"user","content":"hello"}],"store":true,"previous_response_id":"unknown","reasoning_effort":"\u2003low\u00a0","temperature":0,"top_p":0.5,"max_tokens":200000}"#
+    let (wire, effort) = bedrock_responses_wire(body,"global.openai.gpt-6-luna","high",true).value()?
+    let root = std.json.Cursor.new(wire)
+    assert root.field("model")?.as_str()? == "global.openai.gpt-6-luna"
+    assert root.field("stream")?.as_bool()? && !root.field("store")?.as_bool()?
+    assert root.field("include")?.index(0)?.as_str()? == "reasoning.encrypted_content"
+    assert root.field("input")?.index(0)?.field("role")?.as_str()? == "developer"
+    assert root.field("input")?.index(0)?.field("content")?.as_str()? == "initial rules"
+    assert root.field("reasoning")?.field("summary")?.as_str()? == "auto"
+    assert effort == "low" && root.field("reasoning")?.field("effort")?.as_str()? == effort
+    assert root.field("temperature")?.as_i64()? == 0 && root.field("top_p")?.as_f64()? == 0.5
+    assert root.field("max_output_tokens")?.as_i64()? == 128000
+    for field in ["previous_response_id", "instructions", "parallel_tool_calls", "tools", "tool_choice"] {
+        assert root.opt_field(field)?.is_none()
+    }
+    assert bedrock_responses_effort(body.replace("low",""),"high")? == "high"
+}
+
+test "Bedrock Responses forwards paired tool history and gives a helper only its named tool choice" {
+    let body = r#"{"messages":[{"role":"user","content":"inspect"},{"role":"assistant","content":"","reasoning_content":"foreign","tool_calls":[{"id":"call_one","type":"function","function":{"name":"lookup","arguments":" {} "}}]},{"role":"tool","tool_call_id":"call_one","content":"{\"ok\":true}"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"lookup"}},"parallel_tool_calls":false}"#
+    let (wire, _) = bedrock_responses_wire(body,"openai.gpt-6-luna","",false).value()?
+    let root = std.json.Cursor.new(wire)
+    assert root.field("input")?.index(1)?.field("arguments")?.as_str()? == " {} "
+    assert root.field("input")?.index(2)?.field("type")?.as_str()? == "function_call_output"
+    assert root.field("input")?.index(2)?.field("call_id")?.as_str()? == "call_one"
+    assert root.field("input")?.index(2)?.field("output")?.as_str()? == r#"{"ok":true}"#
+    assert root.field("tools")?.index(0)?.field("name")?.as_str()? == "lookup"
+    assert root.field("tool_choice")?.field("name")?.as_str()? == "lookup"
+    assert !root.field("parallel_tool_calls")?.as_bool()?
+    assert root.field("reasoning")?.field("summary")?.as_str()? == "auto"
+    assert root.field("reasoning")?.opt_field("effort")?.is_none()
+    assert !wire.contains("foreign")
+    let auto = body.replace(r#""tool_choice":{"type":"function","function":{"name":"lookup"}},"#,"")
+    let (engine, _) = bedrock_responses_wire(auto,"openai.gpt-6-luna","medium",true).value()?
+    let engine_root = std.json.Cursor.new(engine)
+    assert engine_root.field("parallel_tool_calls")?.as_bool()?
+    assert engine_root.field("tool_choice")?.as_str()? == "auto"
+    assert engine_root.field("reasoning")?.field("effort")?.as_str()? == "medium"
+    assert bedrock_responses_wire(body.replace(r#""tool_call_id":"call_one""#,r#""tool_call_id":"orphan""#),"openai.gpt-6-luna","",false).is_err()
+}

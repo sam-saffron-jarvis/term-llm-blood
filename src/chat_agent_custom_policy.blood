@@ -1,0 +1,107 @@
+namespace harness
+
+priv fn chat_agent_policy_identifier(text: str, env: bool) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let letter = (c >= 97u8 && c <= 122u8) || (env && c >= 65u8 && c <= 90u8)
+        let other = (c == 95u8 && (env || i > 0)) || (i > 0 && c >= 48u8 && c <= 57u8)
+        if !letter && !other { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn chat_agent_policy_script(path: str) -> bool {
+    if path.is_empty() || path.len() > 1024 { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        let i: u64 = 0
+        while i < part.len() {
+            let c = part.byte(i)
+            if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) ||
+                 (c >= 48u8 && c <= 57u8) || c == 95u8 || c == 45u8 || c == 46u8) { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn chat_agent_policy_env(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if value.kind()? == .Null { return true }
+    if value.kind()? != .Object { return false }
+    let fields = value.clone()
+    while (fields.next_field()?) is .Some(field) {
+        if !chat_agent_policy_identifier(field.key_str()?, true) || field.value.kind()? != .Str { return false }
+    }
+    true
+}
+
+priv fn chat_agent_policy_schema(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if value.kind()? == .Null { return true }
+    if value.kind()? != .Object { return false }
+    // Match Go's root object contract. The memory tool recognizer compares
+    // eligible declarations against fixed shapes; no original schema is sent.
+    let .Some(kind) = value.opt_field("type")? else { return false }
+    kind.kind()? == .Str && kind.as_str()? == "object"
+}
+
+priv fn chat_agent_policy_custom_name(value: std.json.Cursor) -> Result<str,str> fails { std.json.Bad } {
+    if value.kind()? != .Object { return .Err("agent custom tool declarations must be mappings") }
+    let fields = value.clone()
+    let name = ""
+    let description = false
+    let script = false
+    while (fields.next_field()?) is .Some(field) {
+        let item = field.value
+        match field.key_str()? {
+            "name" => name = item.as_str()?,
+            "description" => description = !item.as_str()?.trim().is_empty(),
+            "script" => script = chat_agent_policy_script(item.as_str()?),
+            "input" => { if !chat_agent_policy_schema(item)? { return .Err("agent custom tool input must be an object schema") } },
+            "env" => { if !chat_agent_policy_env(item)? { return .Err("agent custom tool env must map variable names to strings") } },
+            "call" => {
+                if item.kind()? != .Null {
+                    let mode = item.as_str()?
+                    if !mode.is_empty() && !local_contains("args,positional,json", mode) { return .Err("invalid agent custom tool call mode") }
+                }
+            },
+            "timeout_seconds" => {
+                let n = chat_agent_policy_int(item)?
+                if n < 0 || n > 300 { return .Err("invalid agent custom tool timeout") }
+            },
+            _ => return .Err("unknown field in agent custom tool declaration"),
+        }
+    }
+    let invalid = "invalid agent custom tool name"
+    if !chat_agent_policy_identifier(name, false) || local_contains(LOCAL_ALL, name) || local_script(name) ||
+        name == "inspect_media" || name == "show_image" || chat_agent_policy_unavailable_tool(name) { return .Err(invalid) }
+    if !description { return .Err("agent custom tool requires a description") }
+    if !script { return .Err("agent custom tool script must be a safe bundle-relative path") }
+    .Ok(move name)
+}
+
+// These names never configure an invocation. Only the two exact memory tool
+// declarations can produce fixed candidate names for legacy startup consent.
+priv fn chat_agent_custom_declarations(value: std.json.Cursor, key: str) -> Result<(Vec<str>,Vec<str>),str> fails { std.json.Bad } {
+    let supported: Vec<str> = []
+    if value.kind()? == .Null { return .Ok((move supported, [])) }
+    if value.kind()? != .Array { return .Err("agent custom tools must be a list") }
+    let items = value.clone()
+    let names: Vec<str> = []
+    while (items.next_elem()?) is .Some(item) {
+        let name = (chat_agent_policy_custom_name(item)?)?
+        if agent_has(names.view_of(), name) { return .Err("duplicate agent custom tool name") }
+        if !key.is_empty() && (chat_capability_match(item, key, name) catch { _ => false }) {
+            supported.push(name.clone())
+        }
+        names.push(name)
+    }
+    .Ok((move supported, move names))
+}
+
+pub fn chat_agent_policy_custom(value: std.json.Cursor) -> Result<bool,str> fails { std.json.Bad } {
+    let (_, names) = (chat_agent_custom_declarations(value, "")?)?
+    .Ok(!names.is_empty())
+}

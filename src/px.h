@@ -30,7 +30,7 @@ typedef struct {
     int64_t max_body;
     sqlite3_stmt *begin, *end, *identity, *money;
     struct engine *engine;
-    struct P28Box *box;
+    struct ProxyWriterBox *box;
     int shard, stopfd;
     unsigned long long served;
 } Proxy;

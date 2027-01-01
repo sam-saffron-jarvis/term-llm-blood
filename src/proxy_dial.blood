@@ -1,0 +1,38 @@
+namespace harness
+
+priv fn proxy_dial_timeout(ms: u64) -> std.os.Timespec {
+    // Keep the interval representable even on a poll backend using signed milliseconds.
+    let bounded = if ms > 2147483647 { 2147483647 } else { ms }
+    std.os.Timespec {
+        sec: (bounded / 1000).to_i64(),
+        nsec: ((bounded % 1000) * 1000000).to_i64(),
+    }
+}
+
+// The connect timeout applies to each address attempt; the resolver owns DNS timing.
+priv fn proxy_dial(host: str, port: u16, ms: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } {
+    let timeout = proxy_dial_timeout(ms)
+    match (try std.sys.SocketAddr.parse_ip(host, port)) {
+        .Ok(addr) => {
+            let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { std.sys.IoError { .. } => return .None }
+            return .Some(move fd)
+        },
+        .Err(_) => {},
+    }
+    let .Ok(hosts) = (try std.sys.Dns.resolve(host)) else { return .None }
+    let .Ok(addrs) = (try std.sys.SocketAddr.from_dns(hosts, port)) else { return .None }
+    for i in 0..addrs.len() {
+        let fd = std.sys.Net.connect(addrs[i], .Some(timeout)) catch { std.sys.IoError { .. } => continue }
+        return .Some(move fd)
+    }
+    .None
+}
+
+test "proxy dial converts finite millisecond connect timeouts" {
+    let immediate = proxy_dial_timeout(0)
+    assert(immediate.sec == 0 && immediate.nsec == 0)
+    let partial = proxy_dial_timeout(1250)
+    assert(partial.sec == 1 && partial.nsec == 250000000)
+    let capped = proxy_dial_timeout(18446744073709551615u64)
+    assert(capped.sec == 2147483 && capped.nsec == 647000000)
+}

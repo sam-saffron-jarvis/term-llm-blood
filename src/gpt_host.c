@@ -1,15 +1,15 @@
 #include "pv.h"
 #include "lt.h"
-#include "b3_steer.h"
+#include "background_steer.h"
 #include "swarm_native.h"
 #include <stdlib.h>
 #include <string.h>
 
 static const char *protocol;
 static bool replay_stream, replay_refusal, tool_finish, binary_stream;
-extern int b8q_feed(Gpt *, const char *, size_t, bool);
-extern int b8h_grok_event(json_t *);
-extern int b8h_grok_seal(json_t *);
+extern int bedrock_event_feed(Gpt *, const char *, size_t, bool);
+extern int responses_replay_event(json_t *);
+extern int responses_replay_seal(json_t *);
 
 extern int gpt_final_text(Gpt *s,json_t *response);
 static Gpt stream;
@@ -31,16 +31,16 @@ void gpt_start_provider(const char *wire){
     protocol = stream.keep_streamed_arguments ? "responses" : wire;
     stream.queue=json_array();stream.calls=json_object();
 }
-int b8h_grok_calls_pending(void) {
+int grok_calls_pending(void) {
     return stream.completed && !stream.failed && json_object_size(stream.calls) != 0;
 }
-int b8i_tool_batch_complete(void) { return tool_finish && stream.completed && !stream.failed && !failure; }
+int tool_batch_complete(void) { return tool_finish && stream.completed && !stream.failed && !failure; }
 int gpt_uses_responses(void){return !protocol || !strcmp(protocol,"responses");}
 char *gpt_prepare(const uint8_t *body,size_t len) {
     gpt_reset();
-    // The refusal gate also protects tool-less and board-only B3 runs:
+    // The refusal gate also protects tool-less and board-only worker runs:
     // a terminal refusal must supersede tentative text, even without a cwd.
-    stream.scoped_worker = lt_child_mode() == 4 || sw_proc_workspace_root() != NULL || b3_steer_attached();
+    stream.scoped_worker = lt_child_mode() == 4 || sw_proc_workspace_root() != NULL || background_steer_attached();
     stream.queue=json_array();stream.calls=json_object();
     if(!stream.queue || !stream.calls || len>GPT_LIMIT)return NULL;
     json_t *input=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
@@ -103,7 +103,7 @@ int gpt_event(Gpt *s,json_t *event) {
     }
     if(s->completed)return -1;
     if (replay_stream) {
-        if (b8h_grok_event(event)) return -1;
+        if (responses_replay_event(event)) return -1;
         if (gpt_refusal_event(event)) replay_refusal=true;
     }
     if (s->scoped_worker && gpt_refusal_event(event)) s->worker_refusal = true;
@@ -125,7 +125,7 @@ int gpt_event(Gpt *s,json_t *event) {
         }
         if(gpt_final_text(s,response))return -1;
         json_t *calls=gpt_calls(s,response); if(!calls)return -1;
-        if (replay_stream && json_array_size(calls) && (replay_refusal || b8h_grok_seal(calls))) {
+        if (replay_stream && json_array_size(calls) && (replay_refusal || responses_replay_seal(calls))) {
             json_decref(calls);
             return -1;
         }
@@ -147,7 +147,7 @@ size_t gpt_drain(const char *data,size_t len,unsigned status,uint8_t *out,size_t
     if(status!=200 && status!=3 && status!=4) {
         if(!failure)failure=gpt_http_error(status);
     } else if(!failure && (len<consumed || len>GPT_LIMIT ||
-              (binary_stream ? b8q_feed : gpt_feed)(&stream,data?data+consumed:"",len-consumed,status==200))) {
+              (binary_stream ? bedrock_event_feed : gpt_feed)(&stream,data?data+consumed:"",len-consumed,status==200))) {
         failure=stream.error?stream.error:"ChatGPT: invalid or incomplete response";
     }
     consumed=len;

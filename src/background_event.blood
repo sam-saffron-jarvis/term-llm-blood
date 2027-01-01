@@ -1,0 +1,80 @@
+namespace harness
+
+@derive(std.Json)
+pub struct BackgroundEvent {
+    pub handle: str,
+    pub generation: u64,
+    pub mode: str,
+    pub status: str,
+    pub receipt: str,
+}
+
+priv fn background_event_native(op: str, cap: u64) -> Result<str,str> needs { SwarmNative } {
+    let out = std.bytes.Bytes.zeroed(cap)
+    let n = SwarmNative.event(std.bytes.of_str(op), mut out.slice_mut(0, out.len()))
+    if n == 0 || n > out.len() { return .Err("invalid completion packet length") }
+    swarm_packet_bounded(out.view_range(0, n), cap)
+}
+
+pub fn background_event_pending() -> bool needs { SwarmNative } {
+    background_event_native("pending", 64) is .Ok("yes")
+}
+
+priv fn background_event_handle(handle: str) -> bool {
+    if handle.len() >= 32 { return false }
+    let prefix: u64 = if handle.starts_with("agent-") { 6 } else if handle.starts_with("team-") { 5 } else { return false }
+    if prefix == handle.len() || handle.byte(prefix) == '0' { return false }
+    for byte in std.bytes.of_str(handle[prefix..]) {
+        if byte < '0' || byte > '9' { return false }
+    }
+    true
+}
+
+priv fn background_event_terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted"
+}
+
+priv fn background_event_decode(wire: str) -> Result<Option<BackgroundEvent>,str> {
+    if wire.is_empty() { return .Ok(.None) }
+    let invalid = "invalid completion event"
+    let event = std.json.decode<BackgroundEvent>(wire) catch { _ => return .Err(invalid) }
+    if !background_event_handle(event.handle) || event.generation == 0 || (event.mode != "notice" && event.mode != "continue") {
+        return .Err(invalid)
+    }
+    if !background_event_terminal(event.status) { return .Err(invalid) }
+    .Ok(.Some(move event))
+}
+
+// Only take an event once the editor is at a genuine idle/safe boundary.
+pub fn background_event_next() -> Result<Option<BackgroundEvent>,str> needs { SwarmNative } {
+    background_event_decode(background_event_native("next", BACKGROUND_RESULT_PACKET_CAP)?)
+}
+
+// The trusted marker contains only native ledger fields. Worker content is
+// appended separately as assistant data, never as a privileged instruction or
+// as a user message.
+pub fn background_event_label(event: BackgroundEvent) -> str {
+    "Background ${event.handle} (generation ${event.generation}) ${event.status}."
+}
+
+// Disarm producers before discarding pending notifications.
+pub fn background_event_reset() needs { SwarmNative } {
+    let _ = background_event_native("reset", 64)
+}
+
+test "B3 completion decoder rejects running events and invalid consent" {
+    assert background_event_decode("") is .Ok(.None)
+    assert background_event_decode("{\"handle\":\"agent-1\",\"generation\":1,\"mode\":\"notice\",\"status\":\"running\",\"receipt\":\"\"}").is_err()
+    assert background_event_decode("{\"handle\":\"agent-1\",\"generation\":1,\"mode\":\"default\",\"status\":\"completed\",\"receipt\":\"\"}").is_err()
+}
+
+test "B3 completion decoder preserves interrupted generation with no receipt" {
+    let decoded = background_event_decode("{\"handle\":\"team-2\",\"generation\":3,\"mode\":\"continue\",\"status\":\"interrupted\",\"receipt\":\"\"}").value()?
+    if decoded is .Some(event) {
+        assert event.handle == "team-2"
+        assert event.generation == 3
+        assert event.mode == "continue"
+        assert event.status == "interrupted"
+        assert event.receipt.is_empty()
+    } else { assert false }
+}

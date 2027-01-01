@@ -19,13 +19,13 @@ priv struct WebConfig { file: str, web: bool, jobs: bool, api: bool, base: str, 
 priv struct WebRequest { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", }
 
 @derive(std.Json)
-priv struct B7BServiceStart { file: str, parent: str, workspace: str, endpoint: str }
+priv struct QueuedJobServiceStart { file: str, parent: str, workspace: str, endpoint: str }
 
 priv fn web_send(status: u64, body: str) needs { ImageNative } {
     let _ = ImageNative.web_reply(status,std.bytes.of_str(body))
 }
 
-priv fn web_dispatch(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<B6AProfile>, jobs: bool, mut runs: WsRuns) needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+priv fn web_dispatch(req: WebRequest, name: str, model: str, cfg: CliConfig, path: str, profile: Option<WebAgentProfile>, jobs: bool, mut runs: WsRuns) needs { ProfileNative, McpNative, ConfigYaml, ImageNative, MdParser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     if req.path.starts_with("/v2/") {
         if jobs && profile.is_none() { js_dispatch(req) }
         else { web_send(404,"{\"error\":{\"message\":\"Not found\"}}") }
@@ -40,9 +40,9 @@ priv fn web_dispatch(req: WebRequest, name: str, model: str, cfg: CliConfig, pat
     if req.method == "GET" {
         if req.path == "/v1/health" { web_send(200,"{\"status\":\"ok\"}"); return }
         if req.path == "/v1/events" { web_send(1000,"id: 0\nevent: ready\ndata: {\"v\":1,\"instance_id\":\"local\",\"latest_sequence\":0,\"heartbeat_ms\":10000,\"replay_limit\":0}\n\n"); return }
-        if req.path == "/v1/capabilities" && profile.is_some() { web_send(200,b6b_web_capabilities()); return }
+        if req.path == "/v1/capabilities" && profile.is_some() { web_send(200,web_upload_capabilities()); return }
         let agent = if profile is .Some(p) { p.key.clone() } else { "" }
-        let data = if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" { ws_query(req) } else { b6a_web_read(req.path,name,model,agent,profile.is_some()) }
+        let data = if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" { ws_query(req) } else { web_agent_read(req.path,name,model,agent,profile.is_some()) }
         if !data.is_empty() { web_send(200,data); return }
     }
     if req.method == "POST" && req.path == "/v1/responses" {
@@ -90,27 +90,27 @@ priv fn web_main(args: [str], path: str) -> u8 needs { McpNative, ConfigYaml, Im
     // Resolve the installed profile and pin the read boundary before binding.
     // A browser can never select a profile or widen the launch permissions.
     let service_endpoint = ""
-    let profile: Option<B6AProfile> = if !opts.agent.is_empty() {
-        let canonical = match b6a_profile_config(source,snapshot) {
+    let profile: Option<WebAgentProfile> = if !opts.agent.is_empty() {
+        let canonical = match web_agent_profile_config(source,snapshot) {
             .Ok(value) => move value,
             .Err(e) => return cli_error(e),
         }
-        let selected = match b6a_profile_resolve(canonical,opts.agent,opts.provider) {
+        let selected = match web_agent_profile_resolve(canonical,opts.agent,opts.provider) {
             .Ok(value) => move value,
             .Err(e) => return cli_error(e),
         }
-        selected.tools = match b6a_tools_open(selected.names,if snapshot.is_some() { file.clone() } else { "" },opts.read_dir) {
+        selected.tools = match web_agent_tools_open(selected.names,if snapshot.is_some() { file.clone() } else { "" },opts.read_dir) {
             .Ok(value) => move value,
             .Err(e) => return cli_error(e),
         }
         // Detached history and its owning chat must survive together. In
-        // ephemeral sessions retain B6a/B6c tools, not orphaned B7b grants.
+        // ephemeral sessions retain foreground tools, not detached job grants.
         if !selected.cfg.sessions_enabled {
             selected.queue = false
             selected.wait = false
         }
         if selected.queue && selected.wait {
-            service_endpoint = match b7b_profile_route(selected,snapshot) {
+            service_endpoint = match queue_agent_profile_route(selected,snapshot) {
                 .Ok(value) => move value,
                 .Err(e) => return cli_error(e),
             }
@@ -134,8 +134,8 @@ priv fn web_main(args: [str], path: str) -> u8 needs { McpNative, ConfigYaml, Im
     let settings = WebConfig {
         file: file.clone(), web: opts.web, jobs: opts.jobs, api, base: opts.base.clone(), title, token, approvals: profile.is_some(),
         uploads: profile.is_some(), upload_owner: if profile is .Some(p) { p.key.clone() } else { "" },
-        yes: if opts.web { b6a_web_bootstrap(opts.base,opts.title,true,opts.agent,profile.is_some()) } else { "" },
-        no: if opts.web { b6a_web_bootstrap(opts.base,opts.title,false,opts.agent,profile.is_some()) } else { "" },
+        yes: if opts.web { web_agent_bootstrap(opts.base,opts.title,true,opts.agent,profile.is_some()) } else { "" },
+        no: if opts.web { web_agent_bootstrap(opts.base,opts.title,false,opts.agent,profile.is_some()) } else { "" },
     }
     let raw = std.json.encode(settings)
     if ImageNative.web_open(std.bytes.of_str(raw), opts.port) != 1 { return cli_error("cannot start local web listener") }
@@ -147,7 +147,7 @@ priv fn web_main(args: [str], path: str) -> u8 needs { McpNative, ConfigYaml, Im
     if profile is .Some(pinned) && !service_endpoint.is_empty() {
         // This runtime-only mode does not set WebConfig.jobs and does not
         // expose any of the public routes or the program runner.
-        let spec = std.json.encode(B7BServiceStart {
+        let spec = std.json.encode(QueuedJobServiceStart {
             file: file.clone(), parent: pinned.key.clone(), workspace: pinned.tools.workspace.clone(), endpoint: move service_endpoint,
         })
         let init = std.bytes.Bytes.zeroed(1)

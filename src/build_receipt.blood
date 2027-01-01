@@ -1,0 +1,161 @@
+namespace harness
+
+@derive(std.Json)
+priv struct BuildTeamPatchReceipt {
+    status: str,
+    text: str,
+    changed_files: u64,
+    error: str,
+}
+
+@derive(std.Json)
+priv struct BuildTeamTestReceipt {
+    status: str,
+    output: str,
+    error: str,
+    truncated: bool,
+}
+
+@derive(std.Json)
+priv struct BuildTeamEvidence {
+    patch: BuildTeamPatchReceipt,
+    @std.Json(rename: "test")
+    check: BuildTeamTestReceipt,
+}
+
+@derive(std.Json)
+priv struct BuildTeamMemberReceipt {
+    id: str,
+    agent: str,
+    model: str,
+    provider: str,
+    status: str,
+    output: str,
+    error: str,
+    patch: BuildTeamPatchReceipt,
+    @std.Json(rename: "test")
+    check: BuildTeamTestReceipt,
+}
+
+@derive(std.Json)
+priv struct BuildTeamReceipt {
+    members: Vec<BuildTeamMemberReceipt>,
+}
+
+priv fn build_swarm_evidence_decode(packet: str, test_approved: bool) -> Result<BuildTeamEvidence,str> {
+    let invalid = "invalid builder evidence"
+    let value = std.json.decode<BuildTeamEvidence>(packet) catch { _ => return .Err(invalid) }
+    let patch_ok = match value.patch.status {
+        "verified" => value.patch.changed_files != 0 && !value.patch.text.is_empty() &&
+            value.patch.text.len() <= 8192 && !value.patch.text.contains("\0") && value.patch.error.is_empty(),
+        "empty" => value.patch.changed_files == 0 && value.patch.text.is_empty() && value.patch.error.is_empty(),
+        "error" => value.patch.changed_files == 0 && value.patch.text.is_empty() && !value.patch.error.is_empty(),
+        _ => false,
+    }
+    let test_ok = match value.check.status {
+        "not_run" => value.check.output.is_empty() && value.check.error.is_empty() && !value.check.truncated,
+        "passed" => test_approved && value.check.error.is_empty(),
+        "failed" | "timeout" | "refused" | "error" => test_approved,
+        _ => false,
+    }
+    if !patch_ok || !test_ok || value.check.output.len() > 2048 || value.check.error.len() > 256 ||
+        value.patch.error.len() > 256 { return .Err(invalid) }
+    .Ok(value)
+}
+
+// This one-shot native result is sized separately from reader operations. An
+// invalid/oversized reply is a failure, not a shortened patch or a retry.
+priv fn build_swarm_evidence(slot: u64, test_approved: bool) -> Result<BuildTeamEvidence,str> needs { SwarmNative } {
+    let out = std.bytes.Bytes.zeroed(65536)
+    let n = SwarmNative.run(std.bytes.of_str("patch_build"), std.bytes.of_str(""), slot, mut out.slice_mut(0, out.len()))
+    if n == 0 || n > out.len() { return .Err("invalid builder evidence length") }
+    let packet = swarm_native_packet(out.view_range(0, n))?
+    build_swarm_evidence_decode(packet, test_approved)
+}
+
+priv fn build_missing_team_evidence(started: bool, test_approved: bool) -> BuildTeamEvidence {
+    BuildTeamEvidence {
+        patch: BuildTeamPatchReceipt { status: "unavailable", text: "", changed_files: 0, error: "" },
+        check: BuildTeamTestReceipt {
+            status: if started && test_approved { "unavailable" } else { "not_run" },
+            output: "", error: "", truncated: false,
+        },
+    }
+}
+
+// Keep worker text and process/test/patch evidence in independent fields. In
+// particular a verified patch may accompany a test failure or model refusal.
+priv fn build_team_settle(member: SwarmReady, outcome: SwarmOutcome, evidence: BuildTeamEvidence) -> ForegroundMemberReceipt {
+    let error = if !outcome.error.is_empty() { outcome.error.clone() }
+        else if evidence.patch.status == "error" { "patch verification failed" }
+        else if evidence.check.status == "failed" || evidence.check.status == "timeout" ||
+            evidence.check.status == "refused" || evidence.check.status == "error" { "approved test did not pass" }
+        else { "" }
+    let status = if error.is_empty() { "completed" } else if error == "provider refused" { "refused" } else { "failed" }
+    foreground_member_receipt(member, status, outcome.output, error)
+}
+
+priv fn build_team_receipt(receipts: [ForegroundMemberReceipt], evidence: [BuildTeamEvidence]) -> Result<str,str> {
+    if receipts.len() != evidence.len() { return .Err("invalid builder roster evidence") }
+    let members: Vec<BuildTeamMemberReceipt> = []
+    for slot in 0..receipts.len() {
+        let row = receipts[slot]
+        let patch = evidence[slot].patch
+        let check = evidence[slot].check
+        let member = BuildTeamMemberReceipt {
+            id: row.id.clone(), agent: row.agent.clone(), model: row.model.clone(), provider: row.provider.clone(),
+            status: row.status.clone(), output: row.output.clone(), error: row.error.clone(),
+            patch: BuildTeamPatchReceipt {
+                status: patch.status.clone(), text: patch.text.clone(), changed_files: patch.changed_files, error: patch.error.clone(),
+            },
+            check: BuildTeamTestReceipt {
+                status: check.status.clone(), output: check.output.clone(), error: check.error.clone(), truncated: check.truncated,
+            },
+        }
+        if receipts.len() == 1 {
+            let wire = std.json.encode(member)
+            if wire.len() > 262144 { return .Err("complete builder receipt exceeds limit") }
+            return .Ok(move wire)
+        }
+        members.push(move member)
+    }
+    let wire = std.json.encode(BuildTeamReceipt { members: move members })
+    if wire.len() > 262144 { return .Err("complete builder receipt exceeds limit") }
+    .Ok(move wire)
+}
+
+test "B2 team evidence preserves exact patch independently of failed test" {
+    let packet = r#"{"patch":{"status":"verified","text":"--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+雪\n","changed_files":1,"error":""},"test":{"status":"failed","output":"failure\n","error":"nonzero exit","truncated":false}}"#
+    let .Ok(evidence) = build_swarm_evidence_decode(packet, true) else { assert false; return }
+    assert build_swarm_evidence_decode(packet, false).is_err()
+    assert build_swarm_evidence_decode(packet.replace("verified", "error"), true).is_err()
+    let ready = SwarmReady { id: "w01", agent: "developer", model: "fixture", system: "", prompt: "", max_turns: 1 }
+    let row = build_team_settle(ready, SwarmOutcome { output: "claimed passed", error: "" }, evidence)
+    assert row.status == "failed"
+    let .Ok(wire) = build_team_receipt([row], [evidence]) else { assert false; return }
+    let result = std.json.decode<BuildTeamMemberReceipt>(wire)?
+    assert result.patch.text == "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+雪\n"
+    assert result.check.status == "failed"
+    assert result.output == "claimed passed"
+}
+
+test "B2 team receipt keeps larger per-slot patches intact and in roster order" {
+    let large = std.text.repeat("x", 7900)
+    let patch = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-before\n+$large\n"
+    let wire = std.json.encode(BuildTeamEvidence {
+        patch: BuildTeamPatchReceipt { status: "verified", text: patch.clone(), changed_files: 1, error: "" },
+        check: BuildTeamTestReceipt { status: "not_run", output: "", error: "", truncated: false },
+    })
+    let first = build_swarm_evidence_decode(wire, false).value()?
+    let second = build_swarm_evidence_decode(wire.replace("before", "different"), false).value()?
+    assert build_swarm_evidence_decode(wire.replace(large, std.text.repeat("x", 8193)), false).is_err()
+    let left = SwarmReady { id: "w01", agent: "developer", model: "fixture", system: "", prompt: "", max_turns: 1 }
+    let right = SwarmReady { id: "w02", agent: "developer", model: "fixture", system: "", prompt: "", max_turns: 1 }
+    let rows = [foreground_member_receipt(left, "completed", "done", ""), foreground_member_receipt(right, "refused", "", "provider refused")]
+    let receipt = build_team_receipt(rows, [first, second]).value()?
+    let result = std.json.decode<BuildTeamReceipt>(receipt)?
+    assert result.members.len() == 2
+    assert result.members[0].id == "w01" && result.members[0].patch.text == patch
+    assert result.members[1].id == "w02" && result.members[1].patch.text == patch.replace("before", "different")
+    assert result.members[1].status == "refused"
+}

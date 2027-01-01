@@ -82,7 +82,7 @@ size_t pv_go_space(const unsigned char *s) {
 /* The public model index rejects arbitrary non-ID strings. Recognize only
  * the Go/Blood Zen aliases before applying that restriction to the configured
  * model. The Blood selector still normalizes explicit CLI model selectors. */
-const char *b8c_zen_config_model(const char *model) {
+const char *zen_direct_config_model(const char *model) {
     if (!model || strnlen(model, 257) > 256) return NULL;
     const unsigned char *s = (const unsigned char *)model;
     size_t n;
@@ -364,7 +364,7 @@ static int header_policy(json_t *entry) {
     return sdk;
 }
 
-// Preserve A11's SDK path for non-native credential resolvers and proxy
+// Keep the SDK path for non-native credential resolvers and proxy
 // features. This choice is made before opening any file or network request.
 int pv_oc_mode(json_t *root, json_t *entry) {
     if (oc_delegated(root)) {
@@ -397,7 +397,7 @@ static int command_reference(json_t *value, unsigned depth) {
     return 0;
 }
 
-static const PvSpec *b8k_named_candidate(json_t *root, const char *name);
+static const PvSpec *named_direct_candidate(json_t *root, const char *name);
 
 int pv_uses_sdk(json_t *root, const char *name) {
     if (!json_is_object(root) || !pv_valid_name(name)) return -1;
@@ -435,8 +435,8 @@ int pv_uses_sdk(json_t *root, const char *name) {
     const char *model = field(entry, "model");
     if (!model) return -1;
     if (*model && !pv_valid_model(model) &&
-        (!b8c_zen_config_model(model) || strcmp(spec->name, "zen") ||
-         (!b8c_zen_direct(root, name) && !b8k_named_candidate(root, name)))) return -1;
+        (!zen_direct_config_model(model) || strcmp(spec->name, "zen") ||
+         (!zen_canonical_direct(root, name) && !named_direct_candidate(root, name)))) return -1;
     static const char *const expandable[] = {"api_key", "base_url", "url", "app_url", "app_title", NULL};
     for (size_t i = 0; expandable[i]; ++i) {
         int ref = ref_kind(field(entry, expandable[i]), i == 0);
@@ -529,13 +529,13 @@ static int oc_direct_config(json_t *root, json_t *entry, int named) {
     return 1;
 }
 
-int b8d_oc_direct(json_t *root, json_t *entry) {
+int oc_live_direct(json_t *root, json_t *entry) {
     return unscoped_custom_root(root, entry) && oc_direct_config(root, entry, 0);
 }
 
 /* Go decodes URL escapes and cleans file paths; the existing native resolver
  * opens the literal path. Only opt in when those spellings select the same path. */
-static int b8j_literal_file_ref(const char *s) {
+static int proxy_literal_file_ref(const char *s) {
     if (strncmp(s, "file:///", 8)) return 0;
     const char *part = s + 8;
     for (const char *p = part; ; ++p) {
@@ -567,7 +567,7 @@ static int oc_scoped_config(json_t *root, json_t *entry) {
     // Leave type-ambiguous YAML tag scalars to Go's weak string decoder.
     if (*tag && scalar_type_ambiguous(tag)) return 0;
     int ref = ref_kind(token, 1);
-    if (ref && (ref < 0 || strncmp(url, "https://", 8) || !b8j_literal_file_ref(token))) return 0;
+    if (ref && (ref < 0 || strncmp(url, "https://", 8) || !proxy_literal_file_ref(token))) return 0;
     const char *fast = field(entry, "fast_model");
     if (!fast || (*fast && !pv_valid_model(fast))) return 0;
     return scalar_models(entry);
@@ -575,11 +575,11 @@ static int oc_scoped_config(json_t *root, json_t *entry) {
 
 /* Keep the canonical launch gate separate from named identity. The legacy
  * classifier still governs pins, listing and rebinding. */
-int b8f_oc_delegated(json_t *root, json_t *entry) {
+int oc_scoped_eligible(json_t *root, json_t *entry) {
     return oc_delegated(root) && oc_scoped_config(root, entry);
 }
 
-const PvSpec *b8l_named_spec(json_t *root, const char *name) {
+const PvSpec *oc_named_scoped_spec(json_t *root, const char *name) {
     if (!pv_valid_name(name) || pv_spec(name) || opencode_part(name)) return NULL;
     size_t len = strlen(name);
     // Go validates discovery IDs independently of YAML key syntax. Its loader
@@ -603,10 +603,10 @@ const PvSpec *b8l_named_spec(json_t *root, const char *name) {
     return pv_spec(type);
 }
 
-const PvSpec *b8r_listing_spec(json_t *root, const char *name) {
+const PvSpec *oc_scoped_list_spec(json_t *root, const char *name) {
     // Do not opt the special debug selector or Go's retired selector in.
     if (!name || !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
-    const PvSpec *spec = b8l_named_spec(root, name);
+    const PvSpec *spec = oc_named_scoped_spec(root, name);
     if (!spec) return NULL;
     // Keep Go-valid roots that the native transfer cannot represent (for
     // example, paths with repeated trailing slashes) on the SDK before
@@ -650,7 +650,7 @@ static int zen_direct_config(json_t *root, const char *name) {
     return scalar_models(entry);
 }
 
-int b8c_zen_direct(json_t *root, const char *name) {
+int zen_canonical_direct(json_t *root, const char *name) {
     return name && !strcmp(name, "zen") && zen_direct_config(root, name);
 }
 
@@ -658,7 +658,7 @@ int b8c_zen_direct(json_t *root, const char *name) {
 // Even a proxy allowlist that omits this name can register another binding
 // with the same API root. Delegate those configurations to the SDK instead
 // of assuming the custom base proves an independent direct connection.
-static const PvSpec *b8k_named_candidate(json_t *root, const char *name) {
+static const PvSpec *named_direct_candidate(json_t *root, const char *name) {
     if (!pv_valid_name(name) || pv_spec(name) || opencode_part(name)) return NULL;
     size_t len = strlen(name);
     if (len >= 4 && !strcmp(name + len - 4, "-bin")) return NULL;
@@ -679,8 +679,8 @@ static const PvSpec *b8k_named_candidate(json_t *root, const char *name) {
     return spec;
 }
 
-const PvSpec *b8k_named_spec(json_t *root, const char *name) {
-    const PvSpec *spec = b8k_named_candidate(root, name);
+const PvSpec *named_direct_spec(json_t *root, const char *name) {
+    const PvSpec *spec = named_direct_candidate(root, name);
     return spec && pv_uses_sdk(root, name) == 1 ? spec : NULL;
 }
 
@@ -705,7 +705,7 @@ static int scoped_custom_alias(const char *name) {
 
 /* Only the exact configured name contributes type provenance. Discovery can
  * confirm it, but must not promote an untyped alias to a scoped codec. */
-const char *b8o_scoped_kind(json_t *root, const char *name) {
+const char *delegated_scoped_kind(json_t *root, const char *name) {
     // Go reserves debug for an internal provider and rejects gemini-cli.
     if (!identifier(name, 64, "-_") || opencode_part(name) ||
         !strcmp(name, "debug") || !strcmp(name, "gemini-cli")) return NULL;
@@ -724,12 +724,12 @@ const char *b8o_scoped_kind(json_t *root, const char *name) {
     return !pv_spec(name) && explicit_type && !strcmp(explicit_type, spec->name) ? spec->name : NULL;
 }
 
-static int b8n_scoped_proxy_config(json_t *root);
+static int scoped_proxy_config_valid(json_t *root);
 
 // Only features implemented by the existing native Responses HTTP path.
 // No selector means catalog: it needs no launch model. For inference the
 // caller also checks foreground state, the exact alias and the launch model.
-int b8t_openai_config(json_t *root, json_t *entry, const char *model) {
+int openai_scoped_config(json_t *root, json_t *entry, const char *model) {
     static const char *const keys[] = {
         "type", "enabled", "model", "allowed_models", "models", "fast_model",
         "base_url", "api_key", "credentials", "headers", "use_websocket",
@@ -737,7 +737,7 @@ int b8t_openai_config(json_t *root, json_t *entry, const char *model) {
     };
     if (!keys_are(entry, keys) || header_policy(entry) || !scalar_models(entry) ||
         ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0) ||
-        !b8n_scoped_proxy_config(root)) return 0;
+        !scoped_proxy_config_valid(root)) return 0;
     const char *fast = field(entry, "fast_model");
     const char *configured = field(entry, "model");
     if (!fast || (*fast && !pv_valid_model(fast)) || !configured ||
@@ -759,14 +759,14 @@ int b8t_openai_config(json_t *root, json_t *entry, const char *model) {
 // Go replaces the selected block's direct base, credentials and headers.
 // Leave mappings, provider-local proxy settings and credential resolvers to
 // the SDK. Missing a configured model is valid for a live catalog.
-static int b8u_zen_config(json_t *root, json_t *entry) {
+static int zen_scoped_config(json_t *root, json_t *entry) {
     static const char *const keys[] = {
         "type", "enabled", "model", "allowed_models", "models", "fast_model",
         "base_url", "api_key", "credentials", "headers", NULL
     };
     if (!keys_are(entry, keys) || header_policy(entry) || !scalar_models(entry) ||
         ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0) ||
-        !b8n_scoped_proxy_config(root)) return 0;
+        !scoped_proxy_config_valid(root)) return 0;
     const char *fast = field(entry, "fast_model");
     const char *model = field(entry, "model");
     if (!fast || (*fast && !pv_valid_model(fast)) || !model ||
@@ -793,7 +793,7 @@ static int scoped_mode(json_t *root, const char *name) {
     const PvSpec *spec = entry_spec(entry, name);
     if (!spec) return -1;
     int named = entry && !pv_spec(name) && !strcmp(spec->name, "openai_compatible");
-    const char *scoped_kind = b8o_scoped_kind(root, name);
+    const char *scoped_kind = delegated_scoped_kind(root, name);
     if (!named && !scoped_kind) {
         if (strcmp(spec->name, name)) return 0;
         size_t i = 0;
@@ -818,10 +818,10 @@ static int scoped_mode(json_t *root, const char *name) {
     // Named catalogs use the same configuration admission as named inference.
     // Do not tighten the older canonical catalog behavior.
     if (scoped_kind && !strcmp(scoped_kind, "openai")) {
-        if (!img_valid_root(url) || !b8t_openai_config(root, entry, NULL)) return 0;
+        if (!img_valid_root(url) || !openai_scoped_config(root, entry, NULL)) return 0;
     } else if (scoped_kind && !strcmp(scoped_kind, "zen")) {
-        if (!img_valid_root(url) || !b8u_zen_config(root, entry)) return 0;
-    } else if (scoped_kind && strcmp(name, scoped_kind) && !b8n_scoped_proxy_config(root)) return 0;
+        if (!img_valid_root(url) || !zen_scoped_config(root, entry)) return 0;
+    } else if (scoped_kind && strcmp(name, scoped_kind) && !scoped_proxy_config_valid(root)) return 0;
 
     int ref = ref_kind(token, 1);
     if (ref < 0 || !token_ok(token, 0)) return -1;
@@ -839,7 +839,7 @@ static int scoped_mode(json_t *root, const char *name) {
 // Scoped inference uses the literal caller token path it already supported.
 // pv_yaml drops scalar styles; defer ambiguous tag spellings to Go rather
 // than risk attributing a request to a different label (e.g. true -> "1").
-static int b8n_scoped_proxy_config(json_t *root) {
+static int scoped_proxy_config_valid(json_t *root) {
     json_t *proxy = json_object_get(root, "proxy"), *providers = json_object_get(root, "providers");
     const char *tag = field(proxy, "tag");
     return proxy && tag && !(*tag && scalar_type_ambiguous(tag)) &&
@@ -850,18 +850,18 @@ static int b8n_scoped_proxy_config(json_t *root) {
 
 // Keep Bedrock out of generic inference, listing and live rebind. Its only
 // native entry point is the preflighted foreground Bedrock adapter.
-int pv_d33_mode(json_t *root, const char *name) {
-    const char *kind = b8o_scoped_kind(root, name);
+int pv_delegated_mode(json_t *root, const char *name) {
+    const char *kind = delegated_scoped_kind(root, name);
     return kind && !strcmp(kind, "bedrock") ? 0 : scoped_mode(root, name);
 }
 
-int b8u_zen_scoped(json_t *root, const char *name) {
-    const char *kind = b8o_scoped_kind(root, name);
+int zen_named_scoped(json_t *root, const char *name) {
+    const char *kind = delegated_scoped_kind(root, name);
     return kind && !strcmp(kind, "zen") && scoped_mode(root, name) == 1 &&
            pv_uses_sdk(root, name) == 1;
 }
 
-int b8p_scoped_config(json_t *root, const char *name, const char *selector) {
+int bedrock_responses_scoped_config(json_t *root, const char *name, const char *selector) {
     static const char *const keys[] = {
         "type", "enabled", "model", "allowed_models", "models", "fast_model",
         "model_map", "region", "base_url", "api_key", "credentials", "headers", NULL
@@ -872,22 +872,22 @@ int b8p_scoped_config(json_t *root, const char *name, const char *selector) {
         ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0)) return 0;
     const char *fast = field(entry, "fast_model"), *region = field(entry, "region");
     return fast && (!*fast || pv_valid_model(fast)) && region && (!*region || identifier(region,64,"-")) &&
-           b8n_scoped_proxy_config(root) && scoped_mode(root, name) == 1;
+           scoped_proxy_config_valid(root) && scoped_mode(root, name) == 1;
 }
 
-#include "b8h_grok_route.inc"
+#include "grok_route_policy.inc"
 
 // Startup-only Copilot inference, after choose() and before discovery. Leave
 // model mappings, custom routing and credential resolvers with the SDK. Go
 // replaces static local endpoint/key/headers with the delegated binding.
-int b8i_copilot_config(json_t *root, json_t *entry, const char *model) {
+int copilot_config(json_t *root, json_t *entry, const char *model) {
     static const char *const keys[] = {
         "type", "enabled", "model", "allowed_models", "models", "fast_model",
         "base_url", "api_key", "credentials", "headers", NULL
     };
     if (!keys_are(entry, keys) || header_policy(entry) || !strcmp(model, "fast") ||
         ref_kind(field(entry, "api_key"), 1) || ref_kind(field(entry, "base_url"), 0)) return 0;
-    if (!b8n_scoped_proxy_config(root)) return 0;
+    if (!scoped_proxy_config_valid(root)) return 0;
     const char *fast = field(entry, "fast_model");
     if (!fast || (*fast && !pv_valid_model(fast))) return 0;
     json_t *models = json_object_get(entry, "models"), *item;

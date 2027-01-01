@@ -1,0 +1,54 @@
+namespace harness
+
+// Inspect only the validated request head, not the body or a pipelined request.
+priv fn proxy_admin_json(rx: [u8], end: u64) -> bool {
+    if end > rx.len() { return false }
+    let at: u64 = 0
+    while at < end && rx[at] != '\n' { at += 1 }
+    at += 1
+
+    let seen = false
+    while at < end && rx[at] != '\r' {
+        let start = at
+        while at < end && rx[at] != ':' && rx[at] != '\n' { at += 1 }
+        let colon = at
+        while at < end && rx[at] != '\n' { at += 1 }
+        if proxy_field_name_is(rx, start, colon, "content-type") {
+            if seen || at <= colon + 1u64 { return false }
+            let value = try { http.text(rx, colon + 1u64, at - 1u64)? } catch {
+                std.Malformed { .. } => return false,
+            }
+            let semi = value.find(";") ?? value.len()
+            if !value[0u64..semi].trim().eq_ignore_ascii_case("application/json") { return false }
+            seen = true
+        }
+        at += 1
+    }
+    seen
+}
+
+test "proxy admin accepts JSON content type with mixed case and optional parameters" {
+    for head in [
+        "POST /admin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\r\n",
+        "POST /admin HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-TyPe:\tApplication/JSON ; charset=utf-8\r\n\r\n",
+    ] {
+        assert proxy_admin_json(std.bytes.of_str(head), head.len())
+    }
+}
+
+test "proxy admin rejects missing wrong or ambiguous content type" {
+    for head in [
+        "POST /admin HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n",
+        "POST /admin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/jsonp\r\n\r\n",
+        "POST /admin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json, text/plain\r\n\r\n",
+        "POST /admin HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\ncontent-type: application/json\r\n\r\n",
+    ] {
+        assert !proxy_admin_json(std.bytes.of_str(head), head.len())
+    }
+}
+
+test "proxy admin ignores content type text after the head" {
+    let head = "POST /admin HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\n"
+    let request = "${head}Content-Type: application/json\r\n"
+    assert !proxy_admin_json(std.bytes.of_str(request), head.len())
+}
