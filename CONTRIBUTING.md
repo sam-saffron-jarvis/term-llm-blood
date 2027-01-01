@@ -22,6 +22,12 @@ using frozen resolution. It does not run tests; `make test` does.
 Use `ASK_BUILD_CACHE` to select a private build cache. The build replaces the
 binary in this checkout, not the CLI installed on your `PATH`.
 
+The build script defaults `SOURCE_DATE_EPOCH` to `0` if it is unset. This lets
+Blood 0.0.30 reuse the QuickJS object despite a false positive in its C
+preprocessor date/time check. For direct `blood build` invocations, set the same
+value to reuse that cache. A caller-supplied epoch takes precedence; keep it
+stable across builds to avoid invalidating cached objects.
+
 ### Source and artifact provenance
 
 The Linux x86-64 Blood 0.0.28 release archive SHA-256 is
