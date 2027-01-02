@@ -184,20 +184,34 @@ def run_acceptance(binary, label):
                     assistant_text(page, final_answer)
                     assert page.url == chat_url, (label, page.url, chat_url)
 
-                    # Post-turn reload: persisted transcript must render identically.
+                    # First post-turn reload: persisted transcript must render identically.
                     page.reload(wait_until='domcontentloaded')
                     assistant_text(page, final_answer)
                     expect(page.locator('article.message.user')).to_contain_text(user_prompt, timeout=WAIT)
+                    first_reload_dom = page.locator('article.message.assistant').last.inner_text()
+
+                    # Second post-turn reload: transcript, tool results, and files stay identical.
+                    page.reload(wait_until='domcontentloaded')
+                    assistant_text(page, final_answer)
+                    expect(page.locator('article.message.user')).to_contain_text(user_prompt, timeout=WAIT)
+                    second_reload_dom = page.locator('article.message.assistant').last.inner_text()
+                    assert second_reload_dom == first_reload_dom, (label, first_reload_dom, second_reload_dom)
                 finally:
                     context.close()
                     browser.close()
 
-            # Inspect persisted transcript via the web bootstrap API.
+            # Inspect persisted transcript twice (matching post-turn reload stability).
             boot = json_request(
                 server, 'GET',
                 f'/v1/sessions?selected_only=1&include_transcript=1&selected_session={sid}',
                 sid=sid, token=fx.token,
             )
+            boot2 = json_request(
+                server, 'GET',
+                f'/v1/sessions?selected_only=1&include_transcript=1&selected_session={sid}',
+                sid=sid, token=fx.token,
+            )
+            assert boot == boot2, (label, 'persisted transcript changed across reloads', boot, boot2)
             sel = boot.get('selected_session', {})
             assert sel.get('id') == sid, (label, boot)
             assert sel.get('agent') == 'developer', (label, sel)
