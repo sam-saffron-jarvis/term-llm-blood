@@ -42,8 +42,7 @@ Local history records bounded visible questions and answers, attempted tool name
   keeps native chat's plain transcript headings and failed-turn labels. It omits
   embedded file bytes, tool traces, system prompts, and reasoning. The destination
   must be new; the private (0600) file is created without following a destination
-  symlink or replacing a file. As in Go, a refusal-handover event has a heading
-  but no event text in the chat export.
+  symlink or replacing a file. As in Go, a refusal-handover event is not exported.
 - `/resume` accepts a session number, ID, or unambiguous prefix. The browser supports
   preview, search, sorting, and switching without replaying tools or carrying consent.
   It does not delete sessions. The legacy status filter distinguishes the current path

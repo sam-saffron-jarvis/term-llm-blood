@@ -218,6 +218,10 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(self.complete("jobs", "run", "get", *where, "run"), (["run_1\trunning job_1"], NO_FILE))
         self.assertEqual(seen[0], ("/v2/jobs?limit=500", "Bearer secret"))
         self.assertEqual(seen[2][0], "/v2/runs?limit=200&offset=0&summary=true")
+        env = {"TERM_LLM_JOBS_TOKEN": "from-env"}
+        for token, sent in ((), "Bearer from-env"), (("--token=",), None):
+            self.complete("jobs", "get", *where[:2], *token, "", env=env)
+            self.assertEqual(seen[-1][1], sent)
         self.assertEqual(self.complete("jobs", "get", "--server", "http://127.0.0.1:1", ""), ([], NO_FILE))
 
     def test_memory(self):
