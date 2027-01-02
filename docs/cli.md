@@ -481,7 +481,7 @@ safety checks or change which operations require approval.
 
 | Command or area | Go surface not registered in Blood |
 | --- | --- |
-| Root | `agy-login`, `audio`, `auth`, `benchmark`, `classify`, `contain`, `debug-log`, `extensions`, `lifecycle`, `live`, `music`, `notify`, `pprof`, `process`, `proxy` (native client connector), `service`, `setup`, `upgrade`, `video`; `--debug-raw`, `--cpuprofile`, `--memprofile`, `--pprof`. |
+| Root | `agy-login`, `audio`, `auth`, `benchmark`, `contain`, `debug-log`, `extensions`, `lifecycle`, `live`, `music`, `notify`, `pprof`, `proxy` (native client connector), `service`, `setup`, `upgrade`, `video`; `--debug-raw`, `--cpuprofile`, `--memprofile`, `--pprof`. |
 | `ask`, `chat` | Shared: `--debug`, `--read-dir`, `--write-dir`, `--shell-allow`, `--allow-project-skill-tools`. Ask: `--persistent`, `--progressive`, `--stop-when`, `--continue-with`, `--fast`, `--user`, `--session-origin`. Chat: `--auto-send`, `--text`, `--user`. |
 | `exec`, `edit`, `loop` | Shared: `--debug`, `--mcp`, `--mcp-config`, `--strict-mcp-config`, `--read-dir`, `--write-dir`, `--shell-allow`, `--approval`, `--auto`, `--yolo`. Exec and loop: `--search`, `--native-search`, `--no-native-search`, `--no-web-fetch`, `--max-turns` where declared upstream. Exec/edit: `--tools` and `--skills` where declared upstream. Loop: `--agent`, `--done`. |
 | `swarm` | `--read-dir`, `--write-dir`: local directory tools are unavailable. |
@@ -491,7 +491,7 @@ safety checks or change which operations require approval.
 | `config`, `skills` | Skills: `browse`, `update`, `add`. `skills.include_ecosystem_paths` is `false` by default; Go defaults to `true`. When it is `true`, `skills new`, `copy`, `path`, `edit`, `validate`, `--local` and `--source` read the `claude`, `codex`, `gemini` and `cursor` folders, but plain `skills`, `skills show`, `ask` and `chat` refuse to run. |
 | `sessions`, `mcp` | Sessions: `share`, `browse`, and `export gist`; `sessions list` (including `--status` and `--tag`) uses Blood's compact single-line format rather than Go's wide header table; `sessions delete` cleans the default `agy-safe` store, not proxy-registered native agy roots (`proxyclient.RegisteredAgyNativeRoots`). MCP: `browse`, `login`, `logout`, upstream OAuth `status`, and registry resolution in `add`. |
 | `memory` | `mine --insights` (fails before calling a provider). |
-| `usage`, `doctor` | Usage: `--days`, `--daily`, `--copilot-scope`, `--copilot-entity`, `--year`, `--month`, `--day`, `--copilot-model`, `--copilot-product`, `--copilot-user`, `--copilot-org`, `--copilot-enterprise`, `--copilot-cost-center`. |
+| `usage`, `doctor`, `classify`, `process` | All `usage` flags are registered and validated (live external APIs remain unavailable without an HTTPS client). `classify` supports TypeSafe System One (direct and proxied); `classify models` and OpenAI/Cloudflare backends fail closed. `process list` validates local Linux procfs records and cleans stale entries; `process restart`/`restart-all` fail closed without `pidfd`. |
 
 Blood-only compatibility entries are intentionally hidden: root `--config`
 and `db` (and its `init`, `check`, `migrate` routes); `config show` and
