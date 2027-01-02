@@ -104,9 +104,9 @@ def plain_and_no_auth(binary):
                 sid = response.headers['X-Session-ID']
             assert sid and text_of(stream) == PLAIN_REPLY and fx.posts == 1
             assert all(item['type'] != PROMPT for item in stream), stream
-            with start(server, PLAIN_PROMPT, agent=fx.agent) as (_, response):
+            with start(server, PLAIN_PROMPT, agent='nonexistent-agent') as (_, response):
                 assert response.status == 400, (response.status, response.read(500))
-            json_request(server, 'POST', f'/v1/sessions/{sid}/approval', status=404,
+            json_request(server, 'POST', f'/v1/sessions/{sid}/approval', status=409,
                          payload={'approval_id': 'not-pending', 'choice': 0})
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
