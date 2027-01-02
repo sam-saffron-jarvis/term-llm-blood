@@ -23,6 +23,35 @@ pub struct CreateOptions {
     move_changes: bool = true,
 }
 
+pub struct CheckoutDetails {
+    pub name: str = "",
+    pub dir: str = "",
+    pub repo_root: str = "",
+    pub branch: str = "",
+    pub detached: bool = false,
+    pub base: str = "",
+    pub head_sha: str = "",
+    pub upstream: str = "",
+    pub upstream_available: bool = false,
+    pub ahead: i64 = 0,
+    pub behind: i64 = 0,
+    pub diverged: bool = false,
+    pub main_ahead: i64 = 0,
+    pub main_behind: i64 = 0,
+    pub main_divergence_available: bool = false,
+    pub metadata_error: str = "",
+    pub dirty_files: u64 = 0,
+    pub status: str = "ready",
+    pub created_at: str = "",
+    pub last_bound_at: str = "",
+}
+
+pub struct DiffResult {
+    pub diff: str = "",
+    pub truncated: bool = false,
+    pub truncation_reasons: Vec<str> = [],
+}
+
 pub const DIRTY: str = "worktree has uncommitted changes"
 priv const DIFF_LIMIT: u64 = 2097152
 priv const GIT_TIMEOUT: u64 = 300000000000
@@ -167,10 +196,255 @@ priv fn read_metadata(dir: str, name: str) -> Option<Checkout> needs { std.sys.F
     .Some(move item)
 }
 
+priv fn read_all_metadata(dir: str) -> Vec<Checkout> needs { std.sys.Fs } {
+    let out: Vec<Checkout> = []
+    let entries = std.sys.Fs.list(std.path.join(dir, ".meta")) catch { _ => return out }
+    for entry in entries {
+        if entry.kind == .Dir || !entry.name.ends_with(".json") { continue }
+        let raw = std.sys.Fs.read_text(std.path.join(dir, ".meta/${entry.name}")) catch { _ => continue }
+        let item = std.json.decode<Checkout>(raw) catch { _ => continue }
+        if !item.dir.is_empty() { out.push(move item) }
+    }
+    out
+}
+
+priv fn find_metadata_by_dir(metas: [Checkout], dir: str) -> Option<Checkout> needs { std.sys.Fs, std.sys.FsSys } {
+    for meta in metas {
+        if same_path(meta.dir, dir) { return .Some(meta.clone()) }
+    }
+    .None
+}
+
 priv fn write_metadata(path: str, wt: Checkout) -> Result<bool,str> needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all(std.path.join(path,".meta")) catch { std.sys.IoError { .. } => return .Err("worktree: create metadata dir") }
     std.sys.write_text(metadata_path(path, wt.name), std.json.encode(wt)) catch { std.sys.IoError { .. } => return .Err("worktree: write metadata") }
     .Ok(true)
+}
+
+priv fn is_zero_timestamp(ts: str) -> bool {
+    let trimmed = ts.trim()
+    trimmed.is_empty() || trimmed == "0001-01-01T00:00:00Z"
+}
+
+priv fn compare_timestamps_desc(a: str, b: str) -> Ordering {
+    let za = is_zero_timestamp(a)
+    let zb = is_zero_timestamp(b)
+    if za && zb { return .Equal }
+    if za { return .Greater }
+    if zb { return .Less }
+    let pa = try std.time.parse_rfc3339(a.trim())
+    let pb = try std.time.parse_rfc3339(b.trim())
+    if (pa is .Ok(ta)) && (pb is .Ok(tb)) {
+        if ta.ns > tb.ns { return .Less }
+        if ta.ns < tb.ns { return .Greater }
+        return .Equal
+    }
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn parse_rev_list_counts(raw: str) -> Option<(i64, i64)> {
+    let parts: Vec<str> = []
+    for tok in raw.trim().split(" ") {
+        for sub in tok.split("\t") {
+            let trimmed = sub.trim()
+            if !trimmed.is_empty() { parts.push(trimmed) }
+        }
+    }
+    if parts.len() != 2 { return .None }
+    let ahead = std.text.parse_i64(parts[0]) catch { _ => return .None }
+    let behind = std.text.parse_i64(parts[1]) catch { _ => return .None }
+    .Some((ahead, behind))
+}
+
+priv fn branch_from_porcelain(ref_str: str) -> str {
+    let trimmed = ref_str.trim()
+    if (try trimmed.strip_prefix("refs/heads/")) is .Ok(short) { return short }
+    trimmed
+}
+
+priv fn populate_checkout_details(mut wt: CheckoutDetails) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if wt.dir.trim().is_empty() { return }
+    if wt.head_sha.is_empty() {
+        wt.head_sha = rev(wt.dir, "HEAD").unwrap_or("")
+    }
+    if wt.branch.is_empty() && !wt.detached {
+        wt.branch = branch_name(wt.dir)
+        wt.detached = wt.branch.is_empty()
+    }
+    if wt.detached { return }
+    let upstream_res = git(wt.dir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+    let .Ok(upstream_raw) = upstream_res else { return }
+    wt.upstream = upstream_raw.trim()
+    wt.upstream_available = !wt.upstream.is_empty()
+    if !wt.upstream_available { return }
+    let counts_res = git(wt.dir, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+    let .Ok(counts_raw) = counts_res else {
+        wt.metadata_error = "divergence unavailable"
+        return
+    }
+    let .Some((ahead, behind)) = parse_rev_list_counts(counts_raw) else {
+        wt.metadata_error = "divergence unavailable"
+        return
+    }
+    wt.ahead = ahead
+    wt.behind = behind
+    wt.diverged = ahead > 0 && behind > 0
+}
+
+pub fn describe_checkout(dir: str) -> Result<CheckoutDetails, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let root = main_root(dir)?
+    let abs = absolute(dir)
+    let wt = CheckoutDetails {
+        name: basename(abs),
+        dir: abs.clone(),
+        repo_root: root,
+        status: "ready",
+    }
+    populate_checkout_details(mut wt)
+    match git(abs, ["status", "--porcelain", "--untracked-files=normal"]) {
+        .Ok(out) => {
+            let trimmed = out.trim()
+            if !trimmed.is_empty() {
+                for line in trimmed.lines() {
+                    if !line.trim().is_empty() { wt.dirty_files += 1 }
+                }
+            }
+        },
+        .Err(_) => {
+            wt.metadata_error = "status unavailable"
+        },
+    }
+    .Ok(move wt)
+}
+
+pub fn list_detailed(repo_root: str) -> Result<Vec<CheckoutDetails>, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let main = main_root(repo_root)?
+    let bkt = bucket(main)?
+    let clean_bkt = std.path.normalize(bkt)
+    let phys_bkt = physical(bkt)
+    let out = git(main, ["worktree", "list", "--porcelain", "-z"])?
+    let metas = read_all_metadata(bkt)
+    let seen_dirs: Vec<str> = []
+    let prunable_seen = false
+    let result: Vec<CheckoutDetails> = []
+    let cur_dir = ""
+    let cur_head = ""
+    let cur_branch = ""
+    let cur_prunable = false
+    for field in out.split("\0") {
+        if field.starts_with("worktree ") {
+            cur_dir = field[9..].clone()
+            cur_head = ""
+            cur_branch = ""
+            cur_prunable = false
+        } else if field.starts_with("HEAD ") {
+            cur_head = field[5..].trim()
+        } else if field.starts_with("branch ") {
+            cur_branch = branch_from_porcelain(field[7..])
+        } else if field == "prunable" || field.starts_with("prunable ") {
+            cur_prunable = true
+        } else if field.is_empty() && !cur_dir.is_empty() {
+            if cur_prunable {
+                prunable_seen = true
+            } else if !same_path(cur_dir, main) {
+                let clean_dir = std.path.normalize(cur_dir)
+                let phys_dir = physical(cur_dir)
+                let in_bucket = clean_dir.starts_with("$clean_bkt/") || phys_dir.starts_with("$phys_bkt/")
+                if in_bucket {
+                    let abs = absolute(cur_dir)
+                    let fallback_name = slug(basename(abs))
+                    if fallback_name.is_empty() { fallback_name = basename(abs) }
+                    let wt = CheckoutDetails {
+                        name: fallback_name,
+                        dir: abs.clone(),
+                        repo_root: main.clone(),
+                        branch: cur_branch.clone(),
+                        detached: cur_branch.is_empty(),
+                        head_sha: cur_head.clone(),
+                        status: "ready",
+                    }
+                    if find_metadata_by_dir(metas.view_of(), abs) is .Some(m) {
+                        wt.name = m.name.clone()
+                        wt.base = m.base.clone()
+                        if !m.repo_root.is_empty() { wt.repo_root = m.repo_root.clone() }
+                        wt.created_at = m.created_at.clone()
+                        wt.last_bound_at = m.last_bound_at.clone()
+                        if wt.base.trim().is_empty() {
+                            let root_head = rev(main, "HEAD").unwrap_or("HEAD")
+                            wt.base = (git(abs, ["merge-base", "HEAD", root_head]).unwrap_or("")).trim()
+                            if !wt.base.is_empty() {
+                                let updated = m.clone()
+                                updated.base = wt.base.clone()
+                                let _ = write_metadata(bkt, updated)
+                            }
+                        }
+                    } else {
+                        let root_head = rev(main, "HEAD").unwrap_or("HEAD")
+                        wt.base = (git(abs, ["merge-base", "HEAD", root_head]).unwrap_or("")).trim()
+                        wt.created_at = now()
+                        let m = Checkout {
+                            name: wt.name.clone(),
+                            dir: abs.clone(),
+                            repo_root: main.clone(),
+                            base: wt.base.clone(),
+                            branch: wt.branch.clone(),
+                            created_at: wt.created_at.clone(),
+                        }
+                        let _ = write_metadata(bkt, m)
+                    }
+                    seen_dirs.push(abs)
+                    result.push(move wt)
+                }
+            }
+            cur_dir = ""
+            cur_head = ""
+            cur_branch = ""
+            cur_prunable = false
+        }
+    }
+    let main_head = rev(main, "HEAD").unwrap_or("")
+    for i in 0..result.len() {
+        let dir = result[i].dir.clone()
+        if status(dir) is .Ok(st_out) {
+            let count: u64 = 0
+            for line in st_out.lines() {
+                if !line.trim().is_empty() { count += 1 }
+            }
+            result[i].dirty_files = count
+        }
+        if !main_head.is_empty() {
+            if git(dir, ["rev-list", "--left-right", "--count", "HEAD...$main_head"]) is .Ok(counts_raw) {
+                if parse_rev_list_counts(counts_raw) is .Some((ahead, behind)) {
+                    result[i].main_ahead = ahead
+                    result[i].main_behind = behind
+                    result[i].main_divergence_available = true
+                }
+            }
+        }
+        let item = result[i].clone()
+        populate_checkout_details(mut item)
+        result[i] = move item
+    }
+    for m in metas {
+        let still_present = false
+        for seen in seen_dirs {
+            if same_path(m.dir, seen) { still_present = true; break }
+        }
+        if !still_present {
+            let _ = std.sys.Fs.remove(metadata_path(bkt, m.name)) catch { _ => () }
+        }
+    }
+    if prunable_seen {
+        let _ = git(main, ["worktree", "prune"])
+    }
+    result.sort_by { a, b =>
+        let cmp = compare_timestamps_desc(a.last_bound_at, b.last_bound_at)
+        if cmp != .Equal { cmp }
+        else { compare_timestamps_desc(a.created_at, b.created_at) }
+    }
+    .Ok(move result)
 }
 
 priv fn now() -> str needs { std.sys.Clock } {
@@ -197,11 +471,19 @@ pub fn get(dir: str, include_dirty: bool = true) -> Result<Checkout,str> needs {
     }
     let name = slug(basename(abs_dir))
     let wt = Checkout { name: name.clone(), dir: abs_dir.clone(), repo_root: root.clone() }
-    if bucket(root) is .Ok(path) && read_metadata(path, name) is .Some(meta) && same_path(meta.dir, abs_dir) {
-        wt.name = meta.name.clone()
-        wt.base = meta.base.clone()
-        wt.created_at = meta.created_at.clone()
-        wt.last_bound_at = meta.last_bound_at.clone()
+    if bucket(root) is .Ok(path) {
+        let matched = read_metadata(path, name)
+        if matched is .Some(meta) && same_path(meta.dir, abs_dir) {
+            wt.name = meta.name.clone()
+            wt.base = meta.base.clone()
+            wt.created_at = meta.created_at.clone()
+            wt.last_bound_at = meta.last_bound_at.clone()
+        } else if find_metadata_by_dir(read_all_metadata(path).view_of(), abs_dir) is .Some(meta) {
+            wt.name = meta.name.clone()
+            wt.base = meta.base.clone()
+            wt.created_at = meta.created_at.clone()
+            wt.last_bound_at = meta.last_bound_at.clone()
+        }
     }
     wt.head = rev(abs_dir, "HEAD").unwrap_or("")
     wt.branch = branch_name(abs_dir)
@@ -440,44 +722,113 @@ pub fn remove(wt: Checkout, force: bool) -> Result<bool,str> needs { std.sys.Env
     .Ok(true)
 }
 
-pub fn diff(wt: Checkout) -> Result<str,str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let base = if wt.base.is_empty() { "HEAD" } else { wt.base.clone() }
-    let tracked = run("git", wt.dir, ["diff", "--no-ext-diff", "--binary", base, "--"], DIFF_LIMIT, GIT_TIMEOUT)?
-    let text = std.text.from_utf8_lossy(tracked.stdout.view_of())
-    if tracked.truncated { return .Ok("$text\n[Diff truncated: output exceeded 2 MiB]\n") }
-    if !output_ok(tracked) { return .Err("worktree: diff tracked files: ${diagnostic(tracked)}") }
-    match untracked_diff(wt.dir, DIFF_LIMIT - tracked.stdout.len()) {
-        .Ok(extra) => text.push(extra),
-        .Err(_) => text.push("\n[Diff truncated: some untracked files could not be included]\n"),
+priv fn add_truncation_reason(mut res: DiffResult, reason: str) {
+    res.truncated = true
+    for existing in res.truncation_reasons {
+        if existing == reason { return }
     }
-    .Ok(move text)
+    res.truncation_reasons.push(reason.clone())
 }
 
-priv fn untracked_diff(dir: str, limit: u64) -> Result<str,str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let paths = git(dir, ["ls-files", "--others", "--exclude-standard", "-z"])?
-    if paths.is_empty() { return .Ok("") }
-    let temp = std.r#test.TempDir.with_prefix("term-llm-diff-index-") catch { _ => return .Err("create temporary index") }
+pub fn display_diff(res: DiffResult) -> str {
+    if !res.truncated { return res.diff.clone() }
+    let labels: Vec<str> = []
+    for reason in res.truncation_reasons {
+        match reason {
+            "output_limit" => labels.push("output exceeded 2 MiB"),
+            "untracked_file_limit" => labels.push("more than 100 untracked files"),
+            "untracked_unavailable" => labels.push("some untracked files could not be included"),
+            _ => labels.push(reason.clone()),
+        }
+    }
+    let notice = "[Diff truncated"
+    if !labels.is_empty() {
+        notice.push(": ")
+        for i in 0..labels.len() {
+            if i > 0 { notice.push("; ") }
+            notice.push(labels[i])
+        }
+    }
+    notice.push("]")
+    if res.diff.is_empty() { return notice }
+    let sep = if res.diff.ends_with("\n") { "" } else { "\n" }
+    "${res.diff}${sep}${notice}\n"
+}
+
+pub fn diff(wt: Checkout) -> Result<str,str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    .Ok(display_diff(diff_result(wt)?))
+}
+
+pub fn diff_result(wt: Checkout) -> Result<DiffResult,str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let res = DiffResult {}
+    let base = wt.base.trim()
+    if base.is_empty() { base = "HEAD" }
+    let tracked = run("git", wt.dir, ["diff", "--no-ext-diff", "--binary", base, "--"], DIFF_LIMIT, GIT_TIMEOUT)?
+    res.diff = std.text.from_utf8_lossy(tracked.stdout.view_of())
+    if tracked.truncated {
+        add_truncation_reason(mut res, "output_limit")
+        return .Ok(move res)
+    }
+    if !output_ok(tracked) { return .Err("worktree: diff tracked files: ${diagnostic(tracked)}") }
+    let paths_res = git(wt.dir, ["ls-files", "--others", "--exclude-standard", "-z"])
+    let .Ok(paths_raw) = paths_res else {
+        add_truncation_reason(mut res, "untracked_unavailable")
+        return .Ok(move res)
+    }
+    let untracked: Vec<str> = []
+    let more = false
+    for p in paths_raw.split("\0") {
+        if p.is_empty() { continue }
+        if untracked.len() == 100 { more = true; break }
+        untracked.push(p.clone())
+    }
+    if more { add_truncation_reason(mut res, "untracked_file_limit") }
+    if untracked.is_empty() { return .Ok(move res) }
+    if !res.diff.is_empty() && !res.diff.ends_with("\n") {
+        if res.diff.len() >= DIFF_LIMIT {
+            add_truncation_reason(mut res, "output_limit")
+            return .Ok(move res)
+        }
+        res.diff.push("\n")
+    }
+    let temp = std.r#test.TempDir.with_prefix("term-llm-diff-index-") catch {
+        _ => {
+            add_truncation_reason(mut res, "untracked_unavailable")
+            return .Ok(move res)
+        }
+    }
     let index = "${temp.path()}/index"
     defer { std.r#test.TempDir.close(move temp) catch { _ => () } }
     let env = [("GIT_INDEX_FILE", index), ("GIT_LITERAL_PATHSPECS", "1")]
-    let _ = git(dir, ["read-tree", "--empty"], env)?
-    let args: Vec<str> = ["add", "-N", "--"]
-    let count: u64 = 0
-    let more = false
-    for path in paths.split("\0") {
-        if path.is_empty() { continue }
-        if count == 100 { more = true; break }
-        args.push(path.clone())
-        count += 1
+    if git(wt.dir, ["read-tree", "--empty"], env).is_err() {
+        add_truncation_reason(mut res, "untracked_unavailable")
+        return .Ok(move res)
     }
-    let _ = git(dir, args, env)?
-    if limit == 0 { return .Ok("\n[Diff truncated: output exceeded 2 MiB]\n") }
-    let out = run("git", dir, ["diff", "--no-ext-diff", "--binary", "--"], limit, GIT_TIMEOUT, env)?
-    let text = std.text.from_utf8_lossy(out.stdout.view_of())
-    if out.truncated { text.push("\n[Diff truncated: output exceeded 2 MiB]\n") }
-    else if !output_ok(out) { return .Err(diagnostic(out)) }
-    if more { text.push("\n[Diff truncated: more than 100 untracked files]\n") }
-    .Ok(move text)
+    let args: Vec<str> = ["add", "-N", "--"]
+    for p in untracked { args.push(p.clone()) }
+    if git(wt.dir, args, env).is_err() {
+        add_truncation_reason(mut res, "untracked_unavailable")
+        return .Ok(move res)
+    }
+    let used = res.diff.len()
+    if used >= DIFF_LIMIT {
+        add_truncation_reason(mut res, "output_limit")
+        return .Ok(move res)
+    }
+    let out = match run("git", wt.dir, ["diff", "--no-ext-diff", "--binary", "--"], DIFF_LIMIT - used, GIT_TIMEOUT, env) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            add_truncation_reason(mut res, "untracked_unavailable")
+            return .Ok(move res)
+        },
+    }
+    res.diff.push(std.text.from_utf8_lossy(out.stdout.view_of()))
+    if out.truncated {
+        add_truncation_reason(mut res, "output_limit")
+    } else if !output_ok(out) {
+        add_truncation_reason(mut res, "untracked_unavailable")
+    }
+    .Ok(move res)
 }
 
 // Go TestRunScript: a timed-out setup script takes its background children with

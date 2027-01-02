@@ -1,0 +1,278 @@
+namespace app.serve
+
+// Read-only legacy worktree endpoints:
+//   GET /v1/worktrees
+//   GET /v1/worktrees/diff?dir=...
+// Go: internal/app/serve/serve_worktrees.go (handleWorktreeList, handleWorktreeDiff).
+
+priv const ZERO_RFC3339: str = "0001-01-01T00:00:00Z"
+priv const LEGACY_WORKTREE_LINK: str = "</v1/projects/{project_id}/worktrees>; rel=\"successor-version\""
+
+priv struct WorktreeInUseSession {
+    id: str = "",
+    number: i64 = 0,
+    name: str = "",
+    title: str = "",
+    status: str = "",
+    updated_at: str = "",
+}
+
+priv fn send_legacy_worktree_json(status: u64, body: str) needs { image.Native } {
+    let hdrs: Vec<(str, str)> = [
+        ("Deprecation", "true"),
+        ("Link", LEGACY_WORKTREE_LINK),
+    ]
+    send_raw(status, hdrs.view_of(), std.bytes.of_str(body))
+}
+
+priv fn send_legacy_worktree_allow(allow: str) needs { image.Native } {
+    let hdrs: Vec<(str, str)> = [
+        ("Deprecation", "true"),
+        ("Link", LEGACY_WORKTREE_LINK),
+        ("Allow", allow.clone()),
+    ]
+    let body = app.serve.sessions.openai_error("invalid_request_error", "method not allowed")
+    send_raw(405, hdrs.view_of(), std.bytes.of_str(body))
+}
+
+priv fn rfc3339_or_zero(ts: str) -> str {
+    let trimmed = ts.trim()
+    if trimmed.is_empty() { return ZERO_RFC3339 }
+    trimmed
+}
+
+priv fn preferred_short_title(name: str, short_title: str, summary: str) -> str {
+    let a = name.trim()
+    if !a.is_empty() { return a }
+    let b = short_title.trim()
+    if !b.is_empty() { return b }
+    summary.trim()
+}
+
+priv fn encode_in_use_session(s: WorktreeInUseSession) -> str {
+    let out = "{\"id\":${std.json.encode(s.id)}"
+    if s.number != 0 { out.push(",\"number\":${s.number}") }
+    if !s.name.is_empty() { out.push(",\"name\":${std.json.encode(s.name)}") }
+    if !s.title.is_empty() { out.push(",\"title\":${std.json.encode(s.title)}") }
+    if !s.status.is_empty() { out.push(",\"status\":${std.json.encode(s.status)}") }
+    out.push(",\"updated_at\":${std.json.encode(rfc3339_or_zero(s.updated_at))}}")
+    out
+}
+
+priv fn encode_worktree_row(
+    wt: worktree.CheckoutDetails,
+    main_branch: str,
+    is_root: bool,
+    in_use: [WorktreeInUseSession],
+) -> str {
+    let out = "{\"name\":${std.json.encode(wt.name)},\"dir\":${std.json.encode(wt.dir)}"
+    if !wt.repo_root.is_empty() { out.push(",\"repo_root\":${std.json.encode(wt.repo_root)}") }
+    if !wt.branch.is_empty() { out.push(",\"branch\":${std.json.encode(wt.branch)}") }
+    out.push(",\"detached\":${if wt.detached { "true" } else { "false" }}")
+    if !wt.base.is_empty() { out.push(",\"base\":${std.json.encode(wt.base)}") }
+    if !wt.head_sha.is_empty() { out.push(",\"head_sha\":${std.json.encode(wt.head_sha)}") }
+    if !wt.upstream.is_empty() { out.push(",\"upstream\":${std.json.encode(wt.upstream)}") }
+    out.push(",\"upstream_available\":${if wt.upstream_available { "true" } else { "false" }}")
+    out.push(",\"ahead\":${wt.ahead},\"behind\":${wt.behind}")
+    out.push(",\"diverged\":${if wt.diverged { "true" } else { "false" }}")
+    if !main_branch.is_empty() { out.push(",\"main_branch\":${std.json.encode(main_branch)}") }
+    out.push(",\"main_ahead\":${wt.main_ahead},\"main_behind\":${wt.main_behind}")
+    out.push(",\"main_divergence_available\":${if wt.main_divergence_available { "true" } else { "false" }}")
+    if !wt.metadata_error.is_empty() { out.push(",\"metadata_error\":${std.json.encode(wt.metadata_error)}") }
+    out.push(",\"dirty_files\":${wt.dirty_files}")
+    if !wt.status.is_empty() { out.push(",\"status\":${std.json.encode(wt.status)}") }
+    out.push(",\"created_at\":${std.json.encode(rfc3339_or_zero(wt.created_at))}")
+    out.push(",\"last_bound_at\":${std.json.encode(rfc3339_or_zero(wt.last_bound_at))}")
+    if is_root { out.push(",\"root\":true") }
+    if !in_use.is_empty() {
+        out.push(",\"in_use\":[")
+        for i in 0..in_use.len() {
+            if i > 0 { out.push(",") }
+            out.push(encode_in_use_session(in_use[i]))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn encode_diff_result(res: worktree.DiffResult) -> str {
+    let out = "{\"diff\":${std.json.encode(res.diff)},\"truncated\":${if res.truncated { "true" } else { "false" }}"
+    if !res.truncation_reasons.is_empty() {
+        out.push(",\"truncation_reasons\":${std.json.encode(res.truncation_reasons)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn load_in_use_by_item(items: [worktree.CheckoutDetails]) -> Vec<Vec<WorktreeInUseSession>>
+needs { image.Native, std.sys.Fs, std.sys.FsSys } {
+    let per_item: Vec<Vec<WorktreeInUseSession>> = []
+    for _ in 0..items.len() { per_item.push([]) }
+    if items.is_empty() { return per_item }
+    let probe = match app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql: "SELECT 1" }], 4096) {
+        .Ok(b) => move b,
+        .Err(_) => return per_item,
+    }
+    let (own_clause, own_params) = app.serve.sessions.ownership_sql(probe.bound, "s", 1)
+    let sql = "SELECT s.id, COALESCE(s.number, 0) AS number, COALESCE(s.name, '') AS name, COALESCE(s.generated_short_title, '') AS short_title, COALESCE(s.summary, '') AS summary, COALESCE(s.status, 'active') AS status, COALESCE(s.worktree_dir, '') AS worktree_dir, COALESCE(db_timestamp(s.updated_at), '') AS updated_at FROM main.sessions s WHERE COALESCE(s.archived, 0) = 0 AND COALESCE(s.status, 'active') = 'active' AND COALESCE(s.worktree_dir, '') != ''${own_clause} ORDER BY db_timestamp(s.updated_at) DESC, s.number DESC LIMIT 10000"
+    let params_json = app.serve.sessions.sql_params_json(own_params.view_of())
+    let batch = match app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql, params_json }]) {
+        .Ok(b) => move b,
+        .Err(_) => return per_item,
+    }
+    if batch.results.is_empty() { return per_item }
+    try {
+        let arr = std.json.Cursor.new(batch.results[0].rows_json)
+        while (arr.next_elem()?) is .Some(row) {
+            let wt_dir = app.serve.sessions.sql_row_str(row, "worktree_dir")
+            if wt_dir.trim().is_empty() { continue }
+            let id = app.serve.sessions.sql_row_str(row, "id")
+            if id.is_empty() { continue }
+            let number = app.serve.sessions.sql_row_i64(row, "number")
+            let name = app.serve.sessions.sql_row_str(row, "name")
+            let short_title = app.serve.sessions.sql_row_str(row, "short_title")
+            let summary = app.serve.sessions.sql_row_str(row, "summary")
+            let status = app.serve.sessions.sql_row_str(row, "status", "active")
+            let updated_at = app.serve.sessions.sql_row_str(row, "updated_at")
+            let entry = WorktreeInUseSession {
+                id,
+                number,
+                name: name.clone(),
+                title: preferred_short_title(name, short_title, summary),
+                status,
+                updated_at,
+            }
+            for i in 0..items.len() {
+                if same_serve_path(wt_dir, items[i].dir) {
+                    per_item[i].push(entry.clone())
+                }
+            }
+        }
+    } catch { _ => {} }
+    per_item
+}
+
+pub fn handle_worktrees(req: Request, startup_git_root: Result<str, str>, sessions_enabled: bool)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if req.method != "GET" || req.head {
+        send_legacy_worktree_allow("GET")
+        return
+    }
+    let .Ok(root) = startup_git_root else {
+        send_legacy_worktree_json(409, app.serve.sessions.openai_error("invalid_request_error", "not a git repository"))
+        return
+    }
+    let root_row = match worktree.describe_checkout(root) {
+        .Ok(d) => {
+            let r = d.clone()
+            r.name = "root"
+            r.dir = root.clone()
+            r.repo_root = root.clone()
+            r.status = "ready"
+            move r
+        },
+        .Err(_) => worktree.CheckoutDetails {
+            name: "root",
+            dir: root.clone(),
+            repo_root: root.clone(),
+            status: "ready",
+            metadata_error: "HEAD metadata unavailable",
+        },
+    }
+    let items = match worktree.list_detailed(root) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_legacy_worktree_json(500, app.serve.sessions.openai_error("server_error", msg))
+            return
+        },
+    }
+    let in_use_by_item: Vec<Vec<WorktreeInUseSession>> = if sessions_enabled && !items.is_empty() {
+        load_in_use_by_item(items.view_of())
+    } else {
+        []
+    }
+    let empty_in_use: Vec<WorktreeInUseSession> = []
+    let out = "{\"worktrees\":["
+    out.push(encode_worktree_row(root_row, "", true, empty_in_use.view_of()))
+    for i in 0..items.len() {
+        out.push(",")
+        let iu = if i < in_use_by_item.len() { in_use_by_item[i].view_of() } else { empty_in_use.view_of() }
+        out.push(encode_worktree_row(items[i], root_row.branch, false, iu))
+    }
+    out.push("]}")
+    send_legacy_worktree_json(200, out)
+}
+
+pub fn handle_worktree_diff(req: Request, startup_git_root: Result<str, str>)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    if req.method != "GET" || req.head {
+        send_legacy_worktree_allow("GET")
+        return
+    }
+    let .Ok(root) = startup_git_root else {
+        send_legacy_worktree_json(409, app.serve.sessions.openai_error("invalid_request_error", "not a git repository"))
+        return
+    }
+    let dirs = query_values(req.query, "dir")
+    let dir = if dirs.is_empty() { "" } else { dirs[0].clone() }
+    let wt = match managed_worktree_for_root(root, dir) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_legacy_worktree_json(400, app.serve.sessions.openai_error("invalid_request_error", msg))
+            return
+        },
+    }
+    let res = match worktree.diff_result(wt) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_legacy_worktree_json(500, app.serve.sessions.openai_error("server_error", msg))
+            return
+        },
+    }
+    send_legacy_worktree_json(200, encode_diff_result(res))
+}
+
+test "encode_worktree_row matches Go field names and omit-empty rules" {
+    let empty: Vec<WorktreeInUseSession> = []
+    let root = worktree.CheckoutDetails {
+        name: "root",
+        dir: "/tmp/repo",
+        repo_root: "/tmp/repo",
+        branch: "main",
+        detached: false,
+        head_sha: "abc123",
+        dirty_files: 1,
+        status: "ready",
+    }
+    let raw = encode_worktree_row(root, "", true, empty.view_of())
+    let doc = std.json.Cursor.new(raw)
+    assert doc.field("name")?.as_str()? == "root"
+    assert doc.field("root")?.as_bool()?
+    assert doc.field("branch")?.as_str()? == "main"
+    assert doc.field("dirty_files")?.as_u64()? == 1
+    assert doc.field("created_at")?.as_str()? == ZERO_RFC3339
+    assert doc.field("last_bound_at")?.as_str()? == ZERO_RFC3339
+    assert doc.opt_field("in_use")?.is_none()
+    assert doc.opt_field("main_branch")?.is_none()
+    assert doc.opt_field("base")?.is_none()
+}
+
+test "encode_diff_result omits empty truncation_reasons and includes them when truncated" {
+    let clean = encode_diff_result(worktree.DiffResult { diff: "diff --git\n", truncated: false })
+    let cdoc = std.json.Cursor.new(clean)
+    assert cdoc.field("diff")?.as_str()? == "diff --git\n"
+    assert !cdoc.field("truncated")?.as_bool()?
+    assert cdoc.opt_field("truncation_reasons")?.is_none()
+
+    let trunc = encode_diff_result(worktree.DiffResult {
+        diff: "partial",
+        truncated: true,
+        truncation_reasons: ["output_limit"],
+    })
+    let tdoc = std.json.Cursor.new(trunc)
+    assert tdoc.field("truncated")?.as_bool()?
+    let reasons = tdoc.field("truncation_reasons")?
+    let .Some(first) = reasons.next_elem()? else { assert false; return }
+    assert first.as_str()? == "output_limit"
+}
