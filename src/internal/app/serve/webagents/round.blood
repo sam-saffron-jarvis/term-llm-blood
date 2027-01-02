@@ -30,6 +30,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
     // Startup still pins the agent and its exact workspace/tool ceiling.
     // A user model switch or committed refusal handover may select another route.
     let defs = app.serve.childlifecycle.spawn_definitions(profile)?
+    let skill_defs = skills.tool_defs(profile.skill_run)
     let prepared = app.serve.uploads.attachment_round_prepare(chat,profile.system,input)?
     let rounds: Vec<HistoryRound> = []
     let ids: Set<str> = Set.new()
@@ -68,6 +69,8 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
     out.web_agent = true
     loop {
         let wire = request(prepared.history,app.serve.sessions.model_selector(active_chat),defs,prepared.users.view_of())?
+        let wire = if skill_defs.is_empty() { move wire } else { mcp.mcp_body(wire, skill_defs)? }
+        let wire = skills.with_request_context(wire, profile.skill_run, !base.starts_with("chatgpt:"))?
         if wire.len() > 1048576 { return .Err("web agent history too large") }
         let _ = round_check(watcher,mut out)?
         let got = app.ask.receive(watcher,mut out,base,wire,rounds.len())
@@ -127,7 +130,10 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
         } else {
             let plans: Vec<Option<ToolPlan>> = []
             for call in calls {
-                if lifecycle_ctx.is_some() && app.serve.childlifecycle.lifecycle_tool(call.name) &&
+                if !skill_defs.is_empty() && skills.is_runtime_tool(call.name) {
+                    if call.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
+                    plans.push(.None)
+                } else if lifecycle_ctx.is_some() && app.serve.childlifecycle.lifecycle_tool(call.name) &&
                     tools.local_contains(profile.names, call.name) {
                     if call.arguments.len() > 16384 { return .Err("web agent tool arguments exceed activity limit") }
                     plans.push(.None)
@@ -148,6 +154,18 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
                     pairs.push(HistoryPair {
                         id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
                         result: result.text.clone(), failed: result.is_error,
+                    })
+                } else if !skill_defs.is_empty() && skills.is_runtime_tool(call.name) {
+                    if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
+                    let (text, failed) = match skills.dispatch(profile.skill_run, call.name, call.arguments) {
+                        .Ok(v) => (v, false),
+                        .Err(e) => (e, true),
+                    }
+                    let is_err = failed || text.contains("\"error\":{\"type\":")
+                    if !tool_end(mut out,call.id,!is_err) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: move text, failed: is_err,
                     })
                 } else if lifecycle_ctx is .Some(ctx) {
                     if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
