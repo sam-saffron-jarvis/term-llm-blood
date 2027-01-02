@@ -1,0 +1,233 @@
+namespace app.serve
+
+// POST /v1/worktrees/merge and POST /v1/projects/{id}/worktrees/merge.
+// Go: internal/app/serve/serve_worktrees.go (handleWorktreeMerge).
+
+priv struct WorktreeMergeReq {
+    dir: str = "",
+    commit: bool = false,
+    message: str = "",
+    keep: bool = false,
+    force: bool = false,
+}
+
+priv fn decode_worktree_merge_req(body: str) -> Result<WorktreeMergeReq, str> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err("dir is required") }
+    let out = WorktreeMergeReq {}
+    try {
+        let docs = std.json.Cursor.new(trimmed)
+        let .Some(root) = docs.next_doc()? else { return .Err("dir is required") }
+        if root.kind()? != .Object { return .Err("dir is required") }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            if val.kind()? == .Null { continue }
+            match key {
+                "dir" => { out.dir = val.as_str()? },
+                "commit" => { out.commit = val.as_bool()? },
+                "message" => { out.message = val.as_str()? },
+                "keep" => { out.keep = val.as_bool()? },
+                "force" => { out.force = val.as_bool()? },
+                _ => {},
+            }
+        }
+        if out.dir.trim().is_empty() { return .Err("dir is required") }
+        .Ok(move out)
+    } catch {
+        _ => .Err("dir is required")
+    }
+}
+
+priv fn encode_merge_result(res: worktree.MergeResult) -> str {
+    let out = "{\"applied\":${if res.applied { "true" } else { "false" }},\"committed\":${if res.committed { "true" } else { "false" }}"
+    if !res.snapshot_commit.is_empty() { out.push(",\"snapshot_commit\":${std.json.encode(res.snapshot_commit)}") }
+    if !res.conflicts.is_empty() { out.push(",\"conflicts\":${std.json.encode(res.conflicts)}") }
+    if !res.message.is_empty() { out.push(",\"message\":${std.json.encode(res.message)}") }
+    if !res.worktree_dir.is_empty() { out.push(",\"worktree_dir\":${std.json.encode(res.worktree_dir)}") }
+    if !res.root_dir.is_empty() { out.push(",\"root_dir\":${std.json.encode(res.root_dir)}") }
+    if !res.worktree_name.is_empty() { out.push(",\"worktree_name\":${std.json.encode(res.worktree_name)}") }
+    if !res.base.is_empty() { out.push(",\"base\":${std.json.encode(res.base)}") }
+    if !res.worktree_head.is_empty() { out.push(",\"worktree_head\":${std.json.encode(res.worktree_head)}") }
+    if !res.root_head.is_empty() { out.push(",\"root_head\":${std.json.encode(res.root_head)}") }
+    if !res.root_status.is_empty() { out.push(",\"root_status\":${std.json.encode(res.root_status)}") }
+    if !res.changed_files.is_empty() { out.push(",\"changed_files\":${std.json.encode(res.changed_files)}") }
+    if res.conflict_reset { out.push(",\"conflict_reset\":true") }
+    if !res.conflict_cleanup_error.is_empty() { out.push(",\"conflict_cleanup_error\":${std.json.encode(res.conflict_cleanup_error)}") }
+    out.push("}")
+    out
+}
+
+pub fn encode_cleanup_result(removed: bool, in_use: [WorktreeInUseSession]) -> str {
+    let out = "{\"removed\":${if removed { "true" } else { "false" }}"
+    if !in_use.is_empty() {
+        out.push(",\"in_use\":[")
+        for i in 0..in_use.len() {
+            if i > 0 { out.push(",") }
+            let s = in_use[i]
+            out.push("{\"id\":${std.json.encode(s.id)}")
+            if s.number != 0 { out.push(",\"number\":${s.number}") }
+            if !s.name.is_empty() { out.push(",\"name\":${std.json.encode(s.name)}") }
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn encode_conflict_recovery_offer(res: worktree.MergeResult, caller_available: bool) -> str {
+    let available = res.conflict_reset && caller_available
+    let reason = if !res.conflict_reset {
+        "Automatic conflict cleanup did not complete. Inspect and clean the root checkout before retrying."
+    } else if !caller_available {
+        "Open a conversation bound to this worktree or the root checkout to start assisted recovery."
+    } else {
+        ""
+    }
+    let out = "{\"kind\":\"conflict\",\"available\":${if available { "true" } else { "false" }}"
+    if !reason.is_empty() { out.push(",\"unavailable_reason\":${std.json.encode(reason)}") }
+    if !res.worktree_dir.is_empty() { out.push(",\"worktree_dir\":${std.json.encode(res.worktree_dir)}") }
+    if !res.worktree_name.is_empty() { out.push(",\"worktree_name\":${std.json.encode(res.worktree_name)}") }
+    if !res.root_dir.is_empty() { out.push(",\"root_dir\":${std.json.encode(res.root_dir)}") }
+    if !res.conflicts.is_empty() { out.push(",\"conflicts\":${std.json.encode(res.conflicts)}") }
+    out.push("}")
+    out
+}
+
+pub fn handle_worktree_merge_for_root(
+    req: Request,
+    root_res: Result<str, str>,
+    active_sid: str,
+    sessions_enabled: bool,
+    legacy: bool,
+) needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if req.method != "POST" {
+        send_worktree_allow("POST", legacy)
+        return
+    }
+    let .Ok(root) = root_res else {
+        send_worktree_json(409, app.serve.sessions.openai_error("invalid_request_error", "not a git repository"), legacy)
+        return
+    }
+    let parsed = match decode_worktree_merge_req(req.body) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_worktree_json(400, app.serve.sessions.openai_error("invalid_request_error", msg), legacy)
+            return
+        },
+    }
+    let wt = match managed_worktree_for_root(root, parsed.dir) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_worktree_json(400, app.serve.sessions.openai_error("invalid_request_error", msg), legacy)
+            return
+        },
+    }
+    if !parsed.force {
+        let active = match active_root_runs_for_worktree(root, active_sid, sessions_enabled) {
+            .Ok(v) => move v,
+            .Err(_) => {
+                send_worktree_json(500, app.serve.sessions.openai_error("server_error", "failed to inspect active root runs"), legacy)
+                return
+            },
+        }
+        if !active.is_empty() {
+            send_active_root_run_conflict(active.view_of(), legacy)
+            return
+        }
+    }
+    let caller_sess: Option<WorktreeSessionRow> = if sessions_enabled && !req.sid.trim().is_empty() {
+        match load_worktree_session(req.sid.trim()) {
+            .Ok(v) => move v,
+            .Err(_) => {
+                send_worktree_json(500, app.serve.sessions.openai_error("server_error", "failed to load calling session"), legacy)
+                return
+            },
+        }
+    } else { .None }
+    let cleanup_caller_sid = ""
+    let has_recovery_caller = false
+    if caller_sess is .Some(cs) {
+        if !cs.worktree_dir.trim().is_empty() && same_serve_path(cs.worktree_dir, wt.dir) {
+            cleanup_caller_sid = cs.id.clone()
+            has_recovery_caller = true
+        } else if cs.worktree_dir.trim().is_empty() && same_serve_path(cs.cwd, root) {
+            has_recovery_caller = true
+        }
+    }
+    let res = match worktree.merge_back(wt, parsed.commit, parsed.message) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_worktree_json(500, app.serve.sessions.openai_error("server_error", msg), legacy)
+            return
+        },
+    }
+    if res.dirty_root {
+        send_worktree_json(409, "{\"result\":${encode_merge_result(res)},\"error\":\"root_dirty\",\"message\":\"root checkout has uncommitted changes\"}", legacy)
+        return
+    }
+    if res.conflict {
+        let msg = if res.conflict_reset {
+            "root checkout was reset cleanly after conflicts"
+        } else {
+            "merge conflicts occurred and automatic cleanup did not fully complete; inspect the root checkout"
+        }
+        let offer = encode_conflict_recovery_offer(res, has_recovery_caller)
+        send_worktree_json(409, "{\"result\":${encode_merge_result(res)},\"error\":\"conflicts\",\"message\":${std.json.encode(msg)},\"recovery\":$offer}", legacy)
+        return
+    }
+    let moved_session_json = "null"
+    let cleanup_removed = false
+    let cleanup_in_use: Vec<WorktreeInUseSession> = []
+    if !parsed.keep {
+        if !cleanup_caller_sid.is_empty() {
+            let caller_active = match session_has_active_run(cleanup_caller_sid, active_sid) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let err_msg = "changes merged, but the conversation could not move to root; the source checkout was kept: $e"
+                    send_worktree_json(409, "{\"result\":${encode_merge_result(res)},\"error\":\"workspace_move_failed\",\"message\":${std.json.encode(err_msg)}}", legacy)
+                    return
+                },
+            }
+            if caller_active {
+                let err_msg = "changes merged, but the conversation could not move to root; the source checkout was kept: calling conversation is active"
+                send_worktree_json(409, "{\"result\":${encode_merge_result(res)},\"error\":\"workspace_move_failed\",\"message\":${std.json.encode(err_msg)}}", legacy)
+                return
+            }
+            let pid = if caller_sess is .Some(cs) { cs.project_id.clone() } else { "" }
+            match switch_session_workspace_db(cleanup_caller_sid, pid, res.root_dir, "") {
+                .Ok(moved) => { moved_session_json = encode_worktree_session(moved) },
+                .Err(e) => {
+                    let err_msg = "changes merged, but the conversation could not move to root; the source checkout was kept: $e"
+                    send_worktree_json(409, "{\"result\":${encode_merge_result(res)},\"error\":\"workspace_move_failed\",\"message\":${std.json.encode(err_msg)}}", legacy)
+                    return
+                },
+            }
+        }
+        let still_in_use = match load_in_use_for_dir(wt.dir, sessions_enabled) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                let warn = "changes merged, but source checkout cleanup failed: $e"
+                let cleanup_json = encode_cleanup_result(false, cleanup_in_use.view_of())
+                send_worktree_json(200, "{\"result\":${encode_merge_result(res)},\"cleanup\":$cleanup_json,\"session\":$moved_session_json,\"warning\":${std.json.encode(warn)}}", legacy)
+                return
+            },
+        }
+        if !still_in_use.is_empty() {
+            cleanup_in_use = move still_in_use
+        } else {
+            match worktree.remove(wt, true) {
+                .Ok(_) => { cleanup_removed = true },
+                .Err(e) => {
+                    let warn = "changes merged, but source checkout cleanup failed: $e"
+                    let cleanup_json = encode_cleanup_result(false, cleanup_in_use.view_of())
+                    send_worktree_json(200, "{\"result\":${encode_merge_result(res)},\"cleanup\":$cleanup_json,\"session\":$moved_session_json,\"warning\":${std.json.encode(warn)}}", legacy)
+                    return
+                },
+            }
+        }
+    }
+    let cleanup_json = encode_cleanup_result(cleanup_removed, cleanup_in_use.view_of())
+    send_worktree_json(200, "{\"result\":${encode_merge_result(res)},\"cleanup\":$cleanup_json,\"session\":$moved_session_json}", legacy)
+}
