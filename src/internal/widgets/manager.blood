@@ -1,0 +1,1441 @@
+namespace widgets
+
+// Non-blocking widget state machine: manifest registry, lazy startup probes,
+// concurrent streaming reverse proxy, non-blocking stops, stdout->stderr draining,
+// and 10-minute idle reaping.
+// Go: internal/widgets/manager.go, internal/widgets/index.go, internal/widgets/settings.go.
+
+pub const PUBLIC_PREFIX_HEADER: str = "X-Term-LLM-Public-Prefix"
+priv const SOCKET_RUNTIME_DIR: str = "/tmp/term-llm-widgets"
+priv const STARTUP_TIMEOUT_NS: u64 = 10_000_000_000
+priv const STARTUP_PROBE_INTERVAL_NS: u64 = 100_000_000
+priv const STARTUP_PROBE_TIMEOUT_NS: u64 = 500_000_000
+priv const STOP_GRACE_NS: u64 = 3_000_000_000
+priv const IDLE_TIMEOUT_NS: u64 = 10 * 60 * 1_000_000_000
+priv const READ_CHUNK_BYTES: u64 = 65536
+
+@derive(std.Eq, Copy)
+pub enum WidgetState {
+    Stopped,
+    Starting,
+    Running,
+    Error,
+}
+
+pub struct WidgetStatus {
+    id: str = "",
+    mount: str = "",
+    title: str = "",
+    description: str = "",
+    state: str = "stopped",
+    error: str = "",
+    port: u64 = 0,
+}
+
+pub struct StatusResponse {
+    widgets: Vec<WidgetStatus> = [],
+    load_errors: Vec<str> = [],
+}
+
+pub enum WidgetEvent {
+    Reply { handle: u64, status: u64, headers_wire: Vec<u8>, body: Vec<u8> },
+    StreamStart { handle: u64, status: u64, headers_wire: Vec<u8> },
+    StreamChunk { handle: u64, data: Vec<u8> },
+    StreamEnd { handle: u64 },
+    StreamAbort { handle: u64 },
+}
+
+pub enum AdminReplyKind {
+    StopAll,
+    Action { warning: str },
+    Reload { errors: Vec<str> },
+}
+
+priv struct WidgetEntry {
+    manifest: Manifest,
+    state: WidgetState = .Stopped,
+    err_msg: str = "",
+    port: u16 = 0,
+    sock_path: str = "",
+    disabled: bool = false,
+    last_req_ns: u64 = 0,
+    in_flight: u64 = 0,
+    // Non-blocking startup probe state (active while state == .Starting)
+    start_deadline_ns: u64 = 0,
+    next_probe_ns: u64 = 0,
+    probe_fd: i32 = -1,
+    probe_connecting: bool = false,
+    probe_tx: Vec<u8> = [],
+    probe_tx_sent: u64 = 0,
+    probe_deadline_ns: u64 = 0,
+    probe_parser: StreamParser,
+    last_probe_err: str = "",
+}
+
+@derive(std.Eq, Copy)
+priv enum ConnPhase {
+    WaitStart,
+    Connecting,
+    Sending,
+    Streaming,
+}
+
+priv struct ProxyConn {
+    handle: u64,
+    mount: str,
+    method: str,
+    widget_path: str,
+    query: str,
+    in_headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    fallback_host: str,
+    phase: ConnPhase = .WaitStart,
+    fd: i32 = -1,
+    tx: Vec<u8> = [],
+    tx_sent: u64 = 0,
+    headers_sent: bool = false,
+    paused: bool = false,
+    parser: StreamParser,
+}
+
+priv struct StoppingMeta {
+    stop_id: u64,
+    deadline_ns: u64,
+    mode: str,
+    widget_id: str,
+}
+
+priv struct PendingAdminReply {
+    handle: u64,
+    stop_ids: Vec<u64>,
+    kind: AdminReplyKind,
+}
+
+pub struct Engine {
+    widgets_dir: str,
+    base_path: str,
+    base_env: Vec<(str, str)>,
+    entries: Vec<WidgetEntry>,
+    children: Vec<Option<std.sys.IoChild>>,
+    load_errors: Vec<str>,
+    conns: Vec<ProxyConn>,
+    stopping: Vec<StoppingMeta>,
+    stop_children: Vec<Option<std.sys.IoChild>>,
+    pending_admins: Vec<PendingAdminReply>,
+    next_stop_id: u64 = 1,
+}
+
+priv fn trim_right_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && std.text.byte(s, end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+pub fn valid_forwarded_prefix(prefix: str) -> bool {
+    if prefix.is_empty() || !prefix.starts_with("/") || prefix.starts_with("//") || prefix.contains("//") {
+        return false
+    }
+    for b in std.bytes.of_str(prefix) {
+        if b <= 0x20 || b >= 0x7f || b == '?' || b == '#' || b == '\\' {
+            return false
+        }
+    }
+    let low = std.text.ascii_lower_str(prefix)
+    if low.contains("%2e") || low.contains("%2f") || low.contains("%5c") || low.contains("%00") {
+        return false
+    }
+    for seg in std.text.split(prefix, "/") {
+        if seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+pub fn widget_public_prefix(public_prefix: str, forwarded_prefix: str, local_base_path: str, mount: str) -> str {
+    let pub_trimmed = public_prefix.trim()
+    let prefix = if valid_forwarded_prefix(pub_trimmed) {
+        pub_trimmed.clone()
+    } else {
+        let fwd_trimmed = forwarded_prefix.trim()
+        let local_clean = trim_right_slash(local_base_path)
+        if valid_forwarded_prefix(fwd_trimmed) {
+            "${trim_right_slash(fwd_trimmed)}$local_clean"
+        } else {
+            local_clean
+        }
+    }
+    "${trim_right_slash(prefix)}/widgets/$mount"
+}
+
+pub fn forwarded_host(host: str, fallback: str) -> str {
+    let h = host.trim()
+    if h.is_empty() { return fallback.clone() }
+    for b in std.bytes.of_str(h) {
+        if b <= 0x20 || b >= 0x7f || b == '/' || b == '\\' || b == '?' || b == '#' || b == ',' || b == '"' || b == '<' || b == '>' || b == '@' {
+            return fallback.clone()
+        }
+    }
+    h.clone()
+}
+
+pub fn forwarded_proto(proto: str) -> str {
+    if std.text.ascii_lower_str(proto.trim()) == "https" { "https" } else { "http" }
+}
+
+priv fn escape_html(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        match b {
+            '&' => out.push("&amp;"),
+            '<' => out.push("&lt;"),
+            '>' => out.push("&gt;"),
+            '"' => out.push("&#34;"),
+            '\'' => out.push("&#39;"),
+            _ => {
+                let single: Vec<u8> = [b]
+                out.push(std.text.from_utf8(single) catch { _ => "" })
+            },
+        }
+    }
+    out
+}
+
+priv fn encode_widget_status_json(s: WidgetStatus) -> str {
+    let out = "{\"id\":${std.json.encode(s.id)},\"mount\":${std.json.encode(s.mount)},\"title\":${std.json.encode(s.title)}"
+    if !s.description.is_empty() {
+        out.push(",\"description\":${std.json.encode(s.description)}")
+    }
+    out.push(",\"state\":${std.json.encode(s.state)}")
+    if !s.error.is_empty() {
+        out.push(",\"error\":${std.json.encode(s.error)}")
+    }
+    if s.port > 0 {
+        out.push(",\"port\":${s.port}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn encode_status_response(resp: StatusResponse) -> str {
+    let out = "{\"widgets\":["
+    let i: u64 = 0
+    while i < resp.widgets.len() {
+        if i > 0 { out.push(",") }
+        out.push(encode_widget_status_json(resp.widgets[i]))
+        i += 1
+    }
+    out.push("]")
+    if !resp.load_errors.is_empty() {
+        out.push(",\"load_errors\":[")
+        let j: u64 = 0
+        while j < resp.load_errors.len() {
+            if j > 0 { out.push(",") }
+            out.push(std.json.encode(resp.load_errors[j]))
+            j += 1
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn encode_action_response(resp: StatusResponse, warning: str) -> str {
+    let out = "{\"widgets\":["
+    let i: u64 = 0
+    while i < resp.widgets.len() {
+        if i > 0 { out.push(",") }
+        out.push(encode_widget_status_json(resp.widgets[i]))
+        i += 1
+    }
+    out.push("]")
+    if !resp.load_errors.is_empty() {
+        out.push(",\"load_errors\":[")
+        let j: u64 = 0
+        while j < resp.load_errors.len() {
+            if j > 0 { out.push(",") }
+            out.push(std.json.encode(resp.load_errors[j]))
+            j += 1
+        }
+        out.push("]")
+    }
+    out.push(",\"ok\":true")
+    if !warning.is_empty() {
+        out.push(",\"warning\":${std.json.encode(warning)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn encode_reload_response(errs: [str]) -> str {
+    let ok = errs.is_empty()
+    let out = "{\"ok\":$ok"
+    if !errs.is_empty() {
+        out.push(",\"errors\":[")
+        let i: u64 = 0
+        while i < errs.len() {
+            if i > 0 { out.push(",") }
+            out.push(std.json.encode(errs[i]))
+            i += 1
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn plain_reply_event(handle: u64, status: u64, message: str) -> WidgetEvent {
+    WidgetEvent.Reply {
+        handle,
+        status,
+        headers_wire: format_headers_wire([("Content-Type", "text/plain; charset=utf-8")]),
+        body: std.bytes.of_str("$message\n"),
+    }
+}
+
+priv fn json_reply_event(handle: u64, status: u64, body_str: str, no_store: bool = false) -> WidgetEvent {
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json; charset=utf-8")]
+    if no_store { hdrs.push(("Cache-Control", "no-store")) }
+    WidgetEvent.Reply {
+        handle,
+        status,
+        headers_wire: format_headers_wire(hdrs.view_of()),
+        body: std.bytes.of_str(body_str),
+    }
+}
+
+priv fn consume_child_opt(move opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move opt {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+priv fn remove_socket_file(mode: str, widget_id: str) needs { std.sys.Fs } {
+    if mode == "socket" && !widget_id.is_empty() {
+        let _ = try std.sys.Fs.remove("$SOCKET_RUNTIME_DIR/$widget_id.sock")
+    }
+}
+
+priv fn find_mount(e: Engine, mount: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < e.entries.len() {
+        if e.entries[i].manifest.mount == mount { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn make_entry(mf: Manifest, disabled: bool, now: u64) -> WidgetEntry {
+    WidgetEntry {
+        manifest: mf.clone(),
+        state: .Stopped,
+        last_req_ns: now,
+        disabled,
+        probe_parser: stream_parser_new(false),
+    }
+}
+
+pub fn engine_new(
+    widgets_dir: str,
+    base_path: str,
+    base_env: Vec<(str, str)>,
+    manifests: Vec<Manifest>,
+    load_errors: Vec<str>,
+    disabled_ids: Vec<str>,
+    now: u64,
+) -> Engine {
+    let dis_map: Map<str, bool> = Map.new()
+    for id in disabled_ids { dis_map.insert(id.clone(), true) }
+    let entries: Vec<WidgetEntry> = []
+    let children = std.Vec.new_linear<Option<std.sys.IoChild>>()
+    for mf in manifests {
+        let off = (try dis_map.get(mf.id)).ok() ?? false
+        entries.push(make_entry(mf, off, now))
+        std.Vec.push_linear(mut children, .None)
+    }
+    Engine {
+        widgets_dir: widgets_dir.clone(),
+        base_path: base_path.clone(),
+        base_env: base_env.clone(),
+        entries: move entries,
+        children: move children,
+        load_errors: load_errors.clone(),
+        conns: [],
+        stopping: [],
+        stop_children: std.Vec.new_linear<Option<std.sys.IoChild>>(),
+        pending_admins: [],
+        next_stop_id: 1,
+    }
+}
+
+priv fn begin_stop_child(mut e: Engine, move child: std.sys.IoChild, mode: str, widget_id: str, now: u64) -> u64
+needs { std.sys.Process } {
+    let pid = child.pid()
+    if pid > 0 {
+        let _ = try std.sys.Process.kill(pid.to_u64(), 15)
+    }
+    let sid = e.next_stop_id
+    e.next_stop_id += 1
+    e.stopping.push(StoppingMeta {
+        stop_id: sid,
+        deadline_ns: now + STOP_GRACE_NS,
+        mode: mode.clone(),
+        widget_id: widget_id.clone(),
+    })
+    std.Vec.push_linear(mut e.stop_children, .Some(move child))
+    sid
+}
+
+priv fn begin_stop_entry_at(mut e: Engine, idx: u64, now: u64) -> Option<u64>
+needs { std.sys.Fs, std.sys.Process, UnixNet } {
+    if e.entries[idx].probe_fd >= 0 {
+        close_nb(e.entries[idx].probe_fd)
+        e.entries[idx].probe_fd = -1
+    }
+    let child_opt = std.mem.replace<Option<std.sys.IoChild>>(mut e.children[idx], .None)
+    let mode = placeholder_mode(e.entries[idx].manifest).ok() ?? ""
+    let wid = e.entries[idx].manifest.id.clone()
+    e.entries[idx].state = .Stopped
+    e.entries[idx].err_msg = ""
+    e.entries[idx].port = 0
+    e.entries[idx].sock_path = ""
+    match move child_opt {
+        .Some(c) => .Some(begin_stop_child(mut e, move c, mode, wid, now)),
+        .None => {
+            remove_socket_file(mode, wid)
+            .None
+        },
+    }
+}
+
+pub fn engine_status(e: Engine) -> StatusResponse {
+    let out: Vec<WidgetStatus> = []
+    for entry in e.entries {
+        let st_str = if entry.disabled {
+            "disabled"
+        } else {
+            match entry.state {
+                .Stopped => "stopped",
+                .Starting => "starting",
+                .Running => "running",
+                .Error => "error",
+            }
+        }
+        let err_str = if entry.state == .Error && !entry.disabled { entry.err_msg.clone() } else { "" }
+        out.push(WidgetStatus {
+            id: entry.manifest.id.clone(),
+            mount: entry.manifest.mount.clone(),
+            title: entry.manifest.title.clone(),
+            description: entry.manifest.description.clone(),
+            state: st_str,
+            error: move err_str,
+            port: entry.port.to_u64(),
+        })
+    }
+    StatusResponse { widgets: move out, load_errors: e.load_errors.clone() }
+}
+
+pub fn engine_render_index(e: Engine) -> str {
+    let resp = engine_status(e)
+    let html = "<!DOCTYPE html><html><head><title>Widgets</title></head><body><h1>Widgets</h1>"
+    if !resp.load_errors.is_empty() {
+        html.push("<h2>Load Errors</h2><ul>")
+        for err in resp.load_errors {
+            html.push("<li>")
+            html.push(escape_html(err))
+            html.push("</li>")
+        }
+        html.push("</ul>")
+    }
+    if resp.widgets.is_empty() {
+        html.push("<p>No widgets loaded.</p>")
+    } else {
+        html.push("<table border=\"1\" cellpadding=\"4\"><tr><th>Mount</th><th>Title</th><th>State</th><th>Link</th></tr>")
+        for st in resp.widgets {
+            html.push("<tr><td>")
+            html.push(escape_html(st.mount))
+            html.push("</td><td>")
+            html.push(escape_html(st.title))
+            html.push("</td><td>")
+            html.push(escape_html(st.state))
+            html.push("</td><td>")
+            if st.state != "disabled" {
+                html.push("<a href=\"")
+                html.push(escape_html("widgets/${st.mount}/"))
+                html.push("\">open</a>")
+            }
+            html.push("</td></tr>")
+        }
+        html.push("</table>")
+    }
+    html.push("</body></html>")
+    html
+}
+
+priv fn drain_child_stdout(mut c: std.sys.IoChild) needs { std.sys.Stdio } {
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..8 {
+        tmp.clear()
+        let n = c.read_stdout_within(mut tmp, 0) catch { _ => break }
+        if n == 0 { break }
+        let _ = try std.sys.Stdio.write_err_bytes(tmp.view_of())
+    }
+}
+
+priv fn build_widget_env(base_env: [(str, str)], mf: Manifest, base_path: str, mode: str, port: u16, sock_path: str) -> Vec<str> {
+    let env: Vec<str> = []
+    for (k, v) in base_env {
+        if k == "TERM_LLM_WIDGET_ID" || k == "TERM_LLM_WIDGET_MOUNT" || k == "TERM_LLM_WIDGET_BASE_PATH" ||
+           k == "BASE_PATH" || k == "TERM_LLM_WIDGET_HOST" || k == "TERM_LLM_WIDGET_PORT" ||
+           k == "HOST" || k == "PORT" || k == "TERM_LLM_WIDGET_SOCKET" || k == "SOCKET" {
+            continue
+        }
+        env.push("$k=$v")
+    }
+    let widget_base = "$base_path/widgets/${mf.mount}"
+    env.push("TERM_LLM_WIDGET_ID=${mf.id}")
+    env.push("TERM_LLM_WIDGET_MOUNT=${mf.mount}")
+    env.push("TERM_LLM_WIDGET_BASE_PATH=$widget_base")
+    env.push("BASE_PATH=$widget_base")
+    if mode == "socket" {
+        env.push("TERM_LLM_WIDGET_SOCKET=$sock_path")
+        env.push("SOCKET=$sock_path")
+    } else {
+        env.push("TERM_LLM_WIDGET_HOST=127.0.0.1")
+        env.push("TERM_LLM_WIDGET_PORT=$port")
+        env.push("HOST=127.0.0.1")
+        env.push("PORT=$port")
+    }
+    env
+}
+
+priv fn begin_start_entry(mut e: Engine, idx: u64, now: u64) -> Result<(), str>
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, UnixNet } {
+    let mf = e.entries[idx].manifest.clone()
+    let mode = placeholder_mode(mf)?
+    e.entries[idx].state = .Starting
+    e.entries[idx].err_msg = ""
+    e.entries[idx].last_probe_err = ""
+    if e.entries[idx].probe_fd >= 0 {
+        close_nb(e.entries[idx].probe_fd)
+        e.entries[idx].probe_fd = -1
+    }
+
+    let port: u16 = 0
+    let sock_path = ""
+    let argv: Vec<str> = []
+    if mode == "socket" {
+        std.sys.Fs.create_dir_mode(SOCKET_RUNTIME_DIR, 0o700u32) catch {
+            err => {
+                if err.kind != .Exists {
+                    e.entries[idx].state = .Error
+                    e.entries[idx].err_msg = "create socket dir: ${io_err_msg(err)}"
+                    return .Err(e.entries[idx].err_msg.clone())
+                }
+            }
+        }
+        sock_path = "$SOCKET_RUNTIME_DIR/${mf.id}.sock"
+        let _ = try std.sys.Fs.remove(sock_path)
+        argv = subst_args(mf.command.view_of(), "$$SOCKET", sock_path)
+        e.entries[idx].sock_path = sock_path.clone()
+        e.entries[idx].port = 0
+    } else {
+        port = match free_port() {
+            .Ok(p) => p,
+            .Err(err) => {
+                e.entries[idx].state = .Error
+                e.entries[idx].err_msg = "allocate port: $err"
+                return .Err(e.entries[idx].err_msg.clone())
+            },
+        }
+        argv = subst_args(mf.command.view_of(), "$$PORT", "$port")
+        e.entries[idx].port = port
+        e.entries[idx].sock_path = ""
+    }
+
+    if argv.is_empty() {
+        e.entries[idx].state = .Error
+        e.entries[idx].err_msg = "empty command"
+        return .Err("empty command")
+    }
+    let rest_args: Vec<str> = []
+    let ai: u64 = 1
+    while ai < argv.len() {
+        rest_args.push(argv[ai].clone())
+        ai += 1
+    }
+    let cmd = std.sys.Command {
+        program: argv[0].clone(),
+        args: move rest_args,
+        cwd: mf.dir.clone(),
+        env: .Some(build_widget_env(e.base_env.view_of(), mf, e.base_path, mode, port, sock_path)),
+        stdout: .Capture,
+        stderr: .Inherit,
+        timeout_ns: 0,
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) catch {
+        err => {
+            e.entries[idx].state = .Error
+            e.entries[idx].port = 0
+            e.entries[idx].sock_path = ""
+            e.entries[idx].err_msg = "start process: ${io_err_msg(err)}"
+            return .Err(e.entries[idx].err_msg.clone())
+        }
+    }
+    let prev = std.mem.replace<Option<std.sys.IoChild>>(mut e.children[idx], .Some(move child))
+    consume_child_opt(move prev)
+
+    e.entries[idx].start_deadline_ns = now + STARTUP_TIMEOUT_NS
+    e.entries[idx].next_probe_ns = now
+    e.entries[idx].probe_fd = -1
+    .Ok(())
+}
+
+priv fn find_header_ci(headers: [(str, str)], name_lower: str) -> str {
+    for (k, v) in headers {
+        if std.text.ascii_lower_str(k) == name_lower { return v.clone() }
+    }
+    ""
+}
+
+priv fn start_conn_socket(mut e: Engine, conn_idx: u64, entry_idx: u64, now: u64, mut events: Vec<WidgetEvent>) -> bool
+needs { std.os.Libc, UnixNet } {
+    let mount = e.entries[entry_idx].manifest.mount.clone()
+    let widget_id = e.entries[entry_idx].manifest.id.clone()
+    let .Ok(mode) = placeholder_mode(e.entries[entry_idx].manifest) else {
+        events.push(plain_reply_event(e.conns[conn_idx].handle, 502, "widget $mount: proxy misconfigured"))
+        return false
+    }
+    let port = e.entries[entry_idx].port
+    let sock_path = e.entries[entry_idx].sock_path.clone()
+    e.entries[entry_idx].last_req_ns = now
+
+    // Strip sensitive credentials & rewritten headers, preserve all other request headers.
+    let out_headers: Vec<(str, str)> = []
+    for (k, v) in e.conns[conn_idx].in_headers {
+        let low = std.text.ascii_lower_str(k)
+        if low == "authorization" || low == "cookie" || low == "x-api-key" ||
+           low == "forwarded" || low == "x-term-llm-public-prefix" ||
+           low == "x-forwarded-prefix" || low == "x-forwarded-host" ||
+           low == "x-forwarded-proto" || low == "x-forwarded-for" ||
+           low == "x-term-llm-widget" || low == "host" || low == "content-length" {
+            continue
+        }
+        out_headers.push((k.clone(), v.clone()))
+    }
+    let in_pub_prefix = find_header_ci(e.conns[conn_idx].in_headers.view_of(), "x-term-llm-public-prefix")
+    let in_fwd_prefix = find_header_ci(e.conns[conn_idx].in_headers.view_of(), "x-forwarded-prefix")
+    let in_fwd_host = find_header_ci(e.conns[conn_idx].in_headers.view_of(), "x-forwarded-host")
+    let in_fwd_proto = find_header_ci(e.conns[conn_idx].in_headers.view_of(), "x-forwarded-proto")
+    let in_fwd_for = find_header_ci(e.conns[conn_idx].in_headers.view_of(), "x-forwarded-for")
+    let in_host = find_header_ci(e.conns[conn_idx].in_headers.view_of(), "host")
+    let host_fallback = if !in_host.is_empty() { in_host } else { e.conns[conn_idx].fallback_host.clone() }
+    let xff = if in_fwd_for.trim().is_empty() { "127.0.0.1" } else { "${in_fwd_for.trim()}, 127.0.0.1" }
+
+    out_headers.push(("X-Forwarded-Prefix", widget_public_prefix(in_pub_prefix, in_fwd_prefix, e.base_path, mount)))
+    out_headers.push(("X-Forwarded-Host", forwarded_host(in_fwd_host, host_fallback)))
+    out_headers.push(("X-Forwarded-Proto", forwarded_proto(in_fwd_proto)))
+    out_headers.push(("X-Forwarded-For", move xff))
+    out_headers.push(("X-Term-LLM-Widget", widget_id))
+
+    let target = if e.conns[conn_idx].query.is_empty() {
+        e.conns[conn_idx].widget_path.clone()
+    } else {
+        "${e.conns[conn_idx].widget_path}?${e.conns[conn_idx].query}"
+    }
+    let preq = ProxyRequest {
+        method: e.conns[conn_idx].method.clone(),
+        target_path: move target,
+        host_header: if mode == "socket" { "widget" } else { "127.0.0.1:$port" },
+        headers: move out_headers,
+        body: e.conns[conn_idx].body.view_of().to_vec(),
+    }
+    let wire = encode_http_request(preq)
+    let conn_res = if mode == "socket" {
+        connect_unix_nb(sock_path)
+    } else {
+        connect_tcp_nb(port)
+    }
+    match conn_res {
+        .Ok((fd, connecting)) => {
+            e.conns[conn_idx].fd = fd
+            e.conns[conn_idx].tx = move wire
+            e.conns[conn_idx].tx_sent = 0
+            e.conns[conn_idx].body = []
+            e.conns[conn_idx].phase = if connecting { .Connecting } else { .Sending }
+            true
+        },
+        .Err(err) => {
+            events.push(plain_reply_event(e.conns[conn_idx].handle, 502, "widget $mount: $err"))
+            false
+        },
+    }
+}
+
+priv fn remove_conn_at(mut e: Engine, idx: u64) needs { UnixNet } {
+    if e.conns[idx].fd >= 0 {
+        close_nb(e.conns[idx].fd)
+        e.conns[idx].fd = -1
+    }
+    let mount = e.conns[idx].mount.clone()
+    if find_mount(e, mount) is .Some(ei) {
+        if e.entries[ei].in_flight > 0 { e.entries[ei].in_flight -= 1 }
+    }
+    let next: Vec<ProxyConn> = []
+    let i: u64 = 0
+    while i < e.conns.len() {
+        if i != idx { next.push(e.conns[i].clone()) }
+        i += 1
+    }
+    e.conns = move next
+}
+
+pub fn engine_submit_proxy(
+    mut e: Engine,
+    handle: u64,
+    mount: str,
+    method: str,
+    widget_path: str,
+    query: str,
+    in_headers: Vec<(str, str)>,
+    body: Vec<u8>,
+    fallback_host: str,
+    now: u64,
+    mut events: Vec<WidgetEvent>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, UnixNet } {
+    let .Some(idx) = find_mount(e, mount) else {
+        events.push(plain_reply_event(handle, 404, "widget not found: $mount"))
+        return
+    }
+    if e.entries[idx].disabled {
+        events.push(plain_reply_event(handle, 404, "widget disabled: $mount"))
+        return
+    }
+    if e.entries[idx].state == .Error {
+        events.push(plain_reply_event(handle, 502, "widget $mount: in error state: ${e.entries[idx].err_msg} (use reload to reset)"))
+        return
+    }
+
+    let is_head = method == "HEAD"
+    let conn = ProxyConn {
+        handle,
+        mount: mount.clone(),
+        method: method.clone(),
+        widget_path: widget_path.clone(),
+        query: query.clone(),
+        in_headers: in_headers.clone(),
+        body: body.clone(),
+        fallback_host: fallback_host.clone(),
+        phase: .WaitStart,
+        fd: -1,
+        parser: stream_parser_new(is_head),
+    }
+    e.entries[idx].in_flight += 1
+    e.entries[idx].last_req_ns = now
+    e.conns.push(move conn)
+    let conn_idx = e.conns.len() - 1
+
+    if e.entries[idx].state == .Running {
+        if !start_conn_socket(mut e, conn_idx, idx, now, mut events) {
+            remove_conn_at(mut e, conn_idx)
+        }
+        return
+    }
+    if e.entries[idx].state == .Stopped {
+        if begin_start_entry(mut e, idx, now) is .Err(err) {
+            events.push(plain_reply_event(handle, 502, "widget $mount: $err"))
+            remove_conn_at(mut e, conn_idx)
+        }
+    }
+    // If state == .Starting, conn stays in .WaitStart sharing the in-progress startup!
+}
+
+pub fn engine_client_gone(mut e: Engine, handle: u64) needs { UnixNet } {
+    let i: u64 = 0
+    while i < e.conns.len() {
+        if e.conns[i].handle == handle {
+            remove_conn_at(mut e, i)
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn engine_set_backpressure(mut e: Engine, handle: u64, paused: bool) {
+    let i: u64 = 0
+    while i < e.conns.len() {
+        if e.conns[i].handle == handle {
+            e.conns[i].paused = paused
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn engine_apply_reload(
+    mut e: Engine,
+    handle: u64,
+    manifests: Vec<Manifest>,
+    load_errors: Vec<str>,
+    settings_ok: bool,
+    disabled_ids: Vec<str>,
+    now: u64,
+    mut events: Vec<WidgetEvent>,
+) needs { std.sys.Fs, std.sys.Process, UnixNet } {
+    let dis_map: Map<str, bool> = Map.new()
+    for id in disabled_ids { dis_map.insert(id.clone(), true) }
+
+    let old_entries = std.mem.replace<Vec<WidgetEntry>>(mut e.entries, [])
+    let old_children = std.mem.replace<Vec<Option<std.sys.IoChild>>>(mut e.children, std.Vec.new_linear<Option<std.sys.IoChild>>())
+    let claimed: Vec<bool> = []
+    for _ in 0..old_entries.len() { claimed.push(false) }
+
+    let stop_ids: Vec<u64> = []
+    for mf in manifests {
+        let off = (try dis_map.get(mf.id)).ok() ?? false
+        let found_old: Option<u64> = .None
+        let k: u64 = 0
+        while k < old_entries.len() {
+            if !claimed[k] && old_entries[k].manifest.mount == mf.mount && old_entries[k].manifest.id == mf.id {
+                found_old = .Some(k)
+                break
+            }
+            k += 1
+        }
+        if found_old is .Some(oi) {
+            claimed[oi] = true
+            let entry = old_entries[oi].clone()
+            let ch = std.mem.replace<Option<std.sys.IoChild>>(mut old_children[oi], .None)
+            entry.manifest = mf.clone()
+            if settings_ok { entry.disabled = off }
+            let should_stop = entry.disabled || entry.state == .Error
+            if should_stop {
+                if entry.probe_fd >= 0 { close_nb(entry.probe_fd); entry.probe_fd = -1 }
+                let mode = placeholder_mode(entry.manifest).ok() ?? ""
+                let wid = entry.manifest.id.clone()
+                entry.state = .Stopped
+                entry.err_msg = ""
+                entry.port = 0
+                entry.sock_path = ""
+                match move ch {
+                    .Some(c) => stop_ids.push(begin_stop_child(mut e, move c, mode, wid, now)),
+                    .None => remove_socket_file(mode, wid),
+                }
+                std.Vec.push_linear(mut e.children, .None)
+            } else {
+                std.Vec.push_linear(mut e.children, move ch)
+            }
+            e.entries.push(move entry)
+        } else {
+            e.entries.push(make_entry(mf, if settings_ok { off } else { false }, now))
+            std.Vec.push_linear(mut e.children, .None)
+        }
+    }
+
+    let ci: u64 = 0
+    while ci < old_entries.len() {
+        if !claimed[ci] && old_entries[ci].probe_fd >= 0 {
+            close_nb(old_entries[ci].probe_fd)
+        }
+        let ch = std.mem.replace<Option<std.sys.IoChild>>(mut old_children[ci], .None)
+        match move ch {
+            .Some(c) => {
+                let mode = placeholder_mode(old_entries[ci].manifest).ok() ?? ""
+                let wid = old_entries[ci].manifest.id.clone()
+                stop_ids.push(begin_stop_child(mut e, move c, mode, wid, now))
+            },
+            .None => {},
+        }
+        ci += 1
+    }
+    std.Vec.drain_with(move old_children, |move ch| { consume_child_opt(move ch) })
+    e.load_errors = load_errors.clone()
+
+    if stop_ids.is_empty() {
+        events.push(json_reply_event(handle, 200, encode_reload_response(load_errors.view_of())))
+    } else {
+        e.pending_admins.push(PendingAdminReply { handle, stop_ids: move stop_ids, kind: .Reload { errors: load_errors.clone() } })
+    }
+}
+
+pub fn engine_submit_stop_all(mut e: Engine, handle: u64, now: u64, mut events: Vec<WidgetEvent>)
+needs { std.sys.Fs, std.sys.Process, UnixNet } {
+    let stop_ids: Vec<u64> = []
+    let i: u64 = 0
+    while i < e.entries.len() {
+        if begin_stop_entry_at(mut e, i, now) is .Some(sid) {
+            stop_ids.push(sid)
+        }
+        i += 1
+    }
+    if stop_ids.is_empty() {
+        events.push(json_reply_event(handle, 200, "{\"ok\":true}"))
+    } else {
+        e.pending_admins.push(PendingAdminReply { handle, stop_ids: move stop_ids, kind: .StopAll })
+    }
+}
+
+pub fn engine_submit_stop_mount(mut e: Engine, handle: u64, mount: str, now: u64, mut events: Vec<WidgetEvent>)
+needs { std.sys.Fs, std.sys.Process, UnixNet } {
+    let .Some(idx) = find_mount(e, mount) else {
+        events.push(plain_reply_event(handle, 404, "widget not found: ${std.json.encode(mount)}"))
+        return
+    }
+    match begin_stop_entry_at(mut e, idx, now) {
+        .Some(sid) => {
+            e.pending_admins.push(PendingAdminReply { handle, stop_ids: [sid], kind: .Action { warning: "" } })
+        },
+        .None => {
+            events.push(json_reply_event(handle, 200, encode_action_response(engine_status(e), "")))
+        },
+    }
+}
+
+pub fn engine_submit_set_disabled(mut e: Engine, handle: u64, mount: str, disabled: bool, now: u64, mut events: Vec<WidgetEvent>)
+needs { std.sys.Fs, std.sys.Process, UnixNet } {
+    let .Some(idx) = find_mount(e, mount) else {
+        events.push(plain_reply_event(handle, 404, "widget not found: ${std.json.encode(mount)}"))
+        return
+    }
+    e.entries[idx].disabled = disabled
+    if disabled {
+        if begin_stop_entry_at(mut e, idx, now) is .Some(sid) {
+            e.pending_admins.push(PendingAdminReply { handle, stop_ids: [sid], kind: .Action { warning: "" } })
+            return
+        }
+    }
+    events.push(json_reply_event(handle, 200, encode_action_response(engine_status(e), "")))
+}
+
+priv fn fail_waiting_conns(mut e: Engine, mount: str, status: u64, msg: str, mut events: Vec<WidgetEvent>) needs { UnixNet } {
+    let i: u64 = 0
+    while i < e.conns.len() {
+        if e.conns[i].phase == .WaitStart && e.conns[i].mount == mount {
+            events.push(plain_reply_event(e.conns[i].handle, status, msg))
+            remove_conn_at(mut e, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn wake_waiting_conns(mut e: Engine, entry_idx: u64, now: u64, mut events: Vec<WidgetEvent>) needs { std.os.Libc, UnixNet } {
+    let mount = e.entries[entry_idx].manifest.mount.clone()
+    let i: u64 = 0
+    while i < e.conns.len() {
+        if e.conns[i].phase == .WaitStart && e.conns[i].mount == mount {
+            if !start_conn_socket(mut e, i, entry_idx, now, mut events) {
+                remove_conn_at(mut e, i)
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn step_children_and_idle(mut e: Engine, now: u64, mut events: Vec<WidgetEvent>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, UnixNet } {
+    let i: u64 = 0
+    while i < e.entries.len() {
+        let child_opt = std.mem.replace<Option<std.sys.IoChild>>(mut e.children[i], .None)
+        match move child_opt {
+            .Some(c) => {
+                drain_child_stdout(mut c)
+                let exited = match (try c.try_wait()) {
+                    .Ok(.Some(_)) => true,
+                    .Ok(.None) => false,
+                    .Err(_) => true,
+                }
+                if exited {
+                    let _ = try std.sys.IoChild.wait(move c)
+                    let mode = placeholder_mode(e.entries[i].manifest).ok() ?? ""
+                    let wid = e.entries[i].manifest.id.clone()
+                    let mount = e.entries[i].manifest.mount.clone()
+                    if e.entries[i].probe_fd >= 0 {
+                        close_nb(e.entries[i].probe_fd)
+                        e.entries[i].probe_fd = -1
+                    }
+                    let was_starting = e.entries[i].state == .Starting
+                    e.entries[i].port = 0
+                    e.entries[i].sock_path = ""
+                    remove_socket_file(mode, wid)
+                    if was_starting {
+                        e.entries[i].state = .Error
+                        e.entries[i].err_msg = "process exited during startup"
+                        fail_waiting_conns(mut e, mount, 502, "widget $mount: process exited during startup", mut events)
+                    } else if e.entries[i].state == .Running {
+                        e.entries[i].state = .Stopped
+                    }
+                } else {
+                    let prev = std.mem.replace<Option<std.sys.IoChild>>(mut e.children[i], .Some(move c))
+                    consume_child_opt(move prev)
+                }
+            },
+            .None => {},
+        }
+        // 10-minute idle reaping (never while a request is in flight!)
+        if e.entries[i].state == .Running && e.entries[i].in_flight == 0 && now > e.entries[i].last_req_ns && (now - e.entries[i].last_req_ns) > IDLE_TIMEOUT_NS {
+            let _ = begin_stop_entry_at(mut e, i, now)
+        }
+        i += 1
+    }
+}
+
+priv fn step_starts(mut e: Engine, now: u64, mut events: Vec<WidgetEvent>)
+needs { std.sys.Fs, std.sys.Process, std.os.Libc, UnixNet } {
+    let scratch = std.bytes.Bytes.zeroed(4096)
+    let i: u64 = 0
+    while i < e.entries.len() {
+        if e.entries[i].state != .Starting { i += 1; continue }
+        let mount = e.entries[i].manifest.mount.clone()
+        if now >= e.entries[i].start_deadline_ns {
+            let last_err = e.entries[i].last_probe_err.clone()
+            let _ = begin_stop_entry_at(mut e, i, now)
+            e.entries[i].state = .Error
+            e.entries[i].err_msg = "did not respond within 10s: $last_err"
+            fail_waiting_conns(mut e, mount, 502, "widget $mount: ${e.entries[i].err_msg}", mut events)
+            i += 1
+            continue
+        }
+
+        // Start a new non-blocking probe if none is active and interval elapsed
+        if e.entries[i].probe_fd < 0 && now >= e.entries[i].next_probe_ns {
+            let mode = placeholder_mode(e.entries[i].manifest).ok() ?? "port"
+            let port = e.entries[i].port
+            let sock_path = e.entries[i].sock_path.clone()
+            let res = if mode == "socket" { connect_unix_nb(sock_path) } else { connect_tcp_nb(port) }
+            match res {
+                .Ok((fd, connecting)) => {
+                    e.entries[i].probe_fd = fd
+                    e.entries[i].probe_connecting = connecting
+                    e.entries[i].probe_tx = encode_http_request(ProxyRequest {
+                        method: "GET",
+                        target_path: "/",
+                        host_header: if mode == "socket" { "widget" } else { "127.0.0.1:$port" },
+                        headers: [],
+                        body: [],
+                    })
+                    e.entries[i].probe_tx_sent = 0
+                    e.entries[i].probe_deadline_ns = now + STARTUP_PROBE_TIMEOUT_NS
+                    e.entries[i].probe_parser = stream_parser_new(false)
+                },
+                .Err(err) => {
+                    e.entries[i].last_probe_err = move err
+                    e.entries[i].next_probe_ns = now + STARTUP_PROBE_INTERVAL_NS
+                },
+            }
+        }
+
+        // Advance active non-blocking probe
+        if e.entries[i].probe_fd >= 0 {
+            let pfd = e.entries[i].probe_fd
+            if now >= e.entries[i].probe_deadline_ns {
+                close_nb(pfd)
+                e.entries[i].probe_fd = -1
+                e.entries[i].last_probe_err = "probe timeout"
+                e.entries[i].next_probe_ns = now + STARTUP_PROBE_INTERVAL_NS
+                i += 1
+                continue
+            }
+            let probe_failed = false
+            if e.entries[i].probe_connecting {
+                let rev = poll_fd_ready(pfd, std.os.POLLOUT, 0)
+                if (rev & (std.os.POLLOUT | std.os.POLLERR | std.os.POLLHUP)) != 0 {
+                    match check_connect_nb(pfd) {
+                        .Ok(_) => { e.entries[i].probe_connecting = false },
+                        .Err(err) => {
+                            e.entries[i].last_probe_err = move err
+                            probe_failed = true
+                        },
+                    }
+                }
+            }
+            if !probe_failed && !e.entries[i].probe_connecting && e.entries[i].probe_tx_sent < e.entries[i].probe_tx.len() {
+                let wres = write_nb(pfd, e.entries[i].probe_tx.view_of()[e.entries[i].probe_tx_sent..])
+                match wres {
+                    .Ok(.Some(n)) => { e.entries[i].probe_tx_sent += n },
+                    .Ok(.None) => {},
+                    .Err(err) => {
+                        e.entries[i].last_probe_err = err.clone()
+                        probe_failed = true
+                    },
+                }
+            }
+            if !probe_failed && !e.entries[i].probe_connecting && e.entries[i].probe_tx_sent >= e.entries[i].probe_tx.len() {
+                let rres = read_nb(pfd, mut scratch.slice_mut(0, scratch.len()))
+                match rres {
+                    .Ok(.Some(n)) => {
+                        let eof = n == 0
+                        let slice = if n > 0 { scratch.view_of()[0..n] } else { scratch.view_of()[0..0] }
+                        let pres = stream_parser_feed(mut e.entries[i].probe_parser, slice, eof)
+                        match pres {
+                            .Ok(step) => {
+                                if step.head.is_some() {
+                                    // Startup probe received a valid HTTP response!
+                                    close_nb(pfd)
+                                    e.entries[i].probe_fd = -1
+                                    e.entries[i].state = .Running
+                                    e.entries[i].last_req_ns = now
+                                    wake_waiting_conns(mut e, i, now, mut events)
+                                    i += 1
+                                    continue
+                                }
+                            },
+                            .Err(err) => {
+                                e.entries[i].last_probe_err = err.clone()
+                                probe_failed = true
+                            },
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(err) => {
+                        e.entries[i].last_probe_err = err.clone()
+                        probe_failed = true
+                    },
+                }
+            }
+            if probe_failed {
+                close_nb(pfd)
+                e.entries[i].probe_fd = -1
+                e.entries[i].next_probe_ns = now + STARTUP_PROBE_INTERVAL_NS
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn step_conns(mut e: Engine, now: u64, mut events: Vec<WidgetEvent>) needs { std.os.Libc, UnixNet } {
+    let scratch = std.bytes.Bytes.zeroed(READ_CHUNK_BYTES)
+    let i: u64 = 0
+    while i < e.conns.len() {
+        let phase = e.conns[i].phase
+        if phase == .WaitStart { i += 1; continue }
+        let fd = e.conns[i].fd
+        let handle = e.conns[i].handle
+        let mount = e.conns[i].mount.clone()
+
+        if phase == .Connecting {
+            let rev = poll_fd_ready(fd, std.os.POLLOUT, 0)
+            if (rev & (std.os.POLLOUT | std.os.POLLERR | std.os.POLLHUP)) != 0 {
+                match check_connect_nb(fd) {
+                    .Ok(_) => { e.conns[i].phase = .Sending },
+                    .Err(err) => {
+                        events.push(plain_reply_event(handle, 502, "widget $mount: $err"))
+                        remove_conn_at(mut e, i)
+                        continue
+                    },
+                }
+            } else {
+                i += 1
+                continue
+            }
+        }
+
+        if e.conns[i].phase == .Sending {
+            let done_sending = false
+            let send_err = ""
+            for _ in 0..8 {
+                if e.conns[i].tx_sent >= e.conns[i].tx.len() {
+                    done_sending = true
+                    break
+                }
+                let wres = write_nb(fd, e.conns[i].tx.view_of()[e.conns[i].tx_sent..])
+                match wres {
+                    .Ok(.Some(n)) => {
+                        if n == 0 { send_err = "short write"; break }
+                        e.conns[i].tx_sent += n
+                    },
+                    .Ok(.None) => break,
+                    .Err(err) => { send_err = err.clone(); break },
+                }
+            }
+            if !send_err.is_empty() {
+                events.push(plain_reply_event(handle, 502, "widget $mount: $send_err"))
+                remove_conn_at(mut e, i)
+                continue
+            }
+            if done_sending || e.conns[i].tx_sent >= e.conns[i].tx.len() {
+                e.conns[i].tx = []
+                e.conns[i].phase = .Streaming
+            } else {
+                i += 1
+                continue
+            }
+        }
+
+        if e.conns[i].phase == .Streaming {
+            if e.conns[i].paused { i += 1; continue }
+            let remove_this = false
+            // Read up to 4 chunks per tick per connection so large 20MB downloads fly
+            // while still multiplexing fairly across concurrent widgets.
+            for _ in 0..4 {
+                match read_nb(fd, mut scratch.slice_mut(0, scratch.len())) {
+                    .Ok(.None) => break,
+                    .Ok(.Some(n)) => {
+                        let eof = n == 0
+                        let slice = if n > 0 { scratch.view_of()[0..n] } else { scratch.view_of()[0..0] }
+                        match stream_parser_feed(mut e.conns[i].parser, slice, eof) {
+                            .Ok(step) => {
+                                if find_mount(e, mount) is .Some(ei) { e.entries[ei].last_req_ns = now }
+                                if step.head is .Some(head) {
+                                    let hwire = format_headers_wire(head.headers.view_of())
+                                    if !head.has_body {
+                                        events.push(WidgetEvent.Reply { handle, status: head.status, headers_wire: move hwire, body: [] })
+                                        remove_this = true
+                                        break
+                                    }
+                                    events.push(WidgetEvent.StreamStart { handle, status: head.status, headers_wire: move hwire })
+                                    e.conns[i].headers_sent = true
+                                }
+                                for chunk in step.chunks {
+                                    if !chunk.is_empty() {
+                                        events.push(WidgetEvent.StreamChunk { handle, data: chunk.view_of().to_vec() })
+                                    }
+                                }
+                                if step.done {
+                                    if e.conns[i].headers_sent {
+                                        events.push(WidgetEvent.StreamEnd { handle })
+                                    }
+                                    remove_this = true
+                                    break
+                                }
+                                if eof {
+                                    if e.conns[i].headers_sent {
+                                        events.push(WidgetEvent.StreamEnd { handle })
+                                    } else {
+                                        events.push(plain_reply_event(handle, 502, "widget $mount: unexpected EOF"))
+                                    }
+                                    remove_this = true
+                                    break
+                                }
+                            },
+                            .Err(err) => {
+                                if e.conns[i].headers_sent {
+                                    events.push(WidgetEvent.StreamAbort { handle })
+                                } else {
+                                    events.push(plain_reply_event(handle, 502, "widget $mount: $err"))
+                                }
+                                remove_this = true
+                                break
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        if e.conns[i].headers_sent {
+                            events.push(WidgetEvent.StreamAbort { handle })
+                        } else {
+                            events.push(plain_reply_event(handle, 502, "widget $mount: $err"))
+                        }
+                        remove_this = true
+                        break
+                    },
+                }
+            }
+            if remove_this {
+                remove_conn_at(mut e, i)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn step_stopping(mut e: Engine, now: u64, mut events: Vec<WidgetEvent>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if e.stopping.is_empty() && e.pending_admins.is_empty() { return }
+    let next_meta: Vec<StoppingMeta> = []
+    let next_children = std.Vec.new_linear<Option<std.sys.IoChild>>()
+    let old_meta = std.mem.replace<Vec<StoppingMeta>>(mut e.stopping, [])
+    let old_children = std.mem.replace<Vec<Option<std.sys.IoChild>>>(mut e.stop_children, std.Vec.new_linear<Option<std.sys.IoChild>>())
+
+    let i: u64 = 0
+    while i < old_meta.len() {
+        let meta = old_meta[i].clone()
+        let ch = std.mem.replace<Option<std.sys.IoChild>>(mut old_children[i], .None)
+        match move ch {
+            .Some(c) => {
+                drain_child_stdout(mut c)
+                let exited = match (try c.try_wait()) {
+                    .Ok(.Some(_)) => true,
+                    .Ok(.None) => false,
+                    .Err(_) => true,
+                }
+                if exited {
+                    let _ = try std.sys.IoChild.wait(move c)
+                    remove_socket_file(meta.mode, meta.widget_id)
+                } else if now >= meta.deadline_ns {
+                    std.sys.IoChild.abort(move c)
+                    remove_socket_file(meta.mode, meta.widget_id)
+                } else {
+                    next_meta.push(move meta)
+                    std.Vec.push_linear(mut next_children, .Some(move c))
+                }
+            },
+            .None => {
+                remove_socket_file(meta.mode, meta.widget_id)
+            },
+        }
+        i += 1
+    }
+    std.Vec.drain_with(move old_children, |move ch| { consume_child_opt(move ch) })
+    e.stopping = move next_meta
+    let dropped = std.mem.replace<Vec<Option<std.sys.IoChild>>>(mut e.stop_children, move next_children)
+    std.Vec.drain_with(move dropped, |move ch| { consume_child_opt(move ch) })
+
+    // Complete any pending admin requests whose stop_ids have all finished
+    let rem_admins: Vec<PendingAdminReply> = []
+    for pa in e.pending_admins {
+        let still_waiting = false
+        for sid in pa.stop_ids {
+            for sm in e.stopping {
+                if sm.stop_id == sid { still_waiting = true; break }
+            }
+            if still_waiting { break }
+        }
+        if still_waiting {
+            rem_admins.push(pa.clone())
+        } else {
+            match pa.kind {
+                .StopAll => events.push(json_reply_event(pa.handle, 200, "{\"ok\":true}")),
+                .Action { warning } => events.push(json_reply_event(pa.handle, 200, encode_action_response(engine_status(e), warning))),
+                .Reload { errors } => events.push(json_reply_event(pa.handle, 200, encode_reload_response(errors.view_of()))),
+            }
+        }
+    }
+    e.pending_admins = move rem_admins
+}
+
+pub fn engine_has_active_work(e: Engine) -> bool {
+    if !e.conns.is_empty() || !e.stopping.is_empty() || !e.pending_admins.is_empty() { return true }
+    for entry in e.entries {
+        if entry.state == .Starting { return true }
+    }
+    false
+}
+
+pub fn engine_poll_wait(e: Engine, timeout_ms: i32) needs { std.os.Libc, std.sys.Clock } {
+    let fds: Vec<(i32, i16)> = []
+    for entry in e.entries {
+        if entry.state == .Starting && entry.probe_fd >= 0 {
+            let ev: i16 = if entry.probe_connecting || entry.probe_tx_sent < entry.probe_tx.len() {
+                std.os.POLLOUT
+            } else {
+                std.os.POLLIN
+            }
+            fds.push((entry.probe_fd, ev))
+        }
+    }
+    for conn in e.conns {
+        if conn.fd < 0 { continue }
+        if conn.phase == .Connecting || conn.phase == .Sending {
+            fds.push((conn.fd, std.os.POLLOUT))
+        } else if conn.phase == .Streaming && !conn.paused {
+            fds.push((conn.fd, std.os.POLLIN))
+        }
+    }
+    if fds.is_empty() {
+        std.sys.Clock.sleep(std.time.millis(timeout_ms.to_i64()))
+        return
+    }
+    let count = if fds.len() > 16 { 16 } else { fds.len() }
+    let batch = std.os.PollBatch { items: [std.os.PollFd { fd: -1, events: 0i16, revents: 0i16 }; 16] }
+    let i: u64 = 0
+    while i < count {
+        batch.items[i] = std.os.PollFd { fd: fds[i].0, events: fds[i].1, revents: 0i16 }
+        i += 1
+    }
+    let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), timeout_ms)
+}
+
+pub fn engine_step(mut e: Engine, now: u64, mut events: Vec<WidgetEvent>)
+needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, UnixNet } {
+    step_children_and_idle(mut e, now, mut events)
+    step_starts(mut e, now, mut events)
+    step_conns(mut e, now, mut events)
+    step_stopping(mut e, now, mut events)
+}
+
+pub fn engine_shutdown(move e: Engine)
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, UnixNet } {
+    let eng = move e
+    let now = std.sys.Clock.now()
+    for conn in eng.conns {
+        if conn.fd >= 0 { close_nb(conn.fd) }
+    }
+    eng.conns = []
+    let i: u64 = 0
+    while i < eng.entries.len() {
+        let _ = begin_stop_entry_at(mut eng, i, now)
+        i += 1
+    }
+    // Wait up to 3s for all stopping widget processes to exit cleanly, then abort stragglers
+    let deadline = now + STOP_GRACE_NS
+    while !eng.stopping.is_empty() && std.sys.Clock.now() < deadline {
+        let dummy: Vec<WidgetEvent> = []
+        let next_meta: Vec<StoppingMeta> = []
+        let next_children = std.Vec.new_linear<Option<std.sys.IoChild>>()
+        let old_meta = std.mem.replace<Vec<StoppingMeta>>(mut eng.stopping, [])
+        let old_children = std.mem.replace<Vec<Option<std.sys.IoChild>>>(mut eng.stop_children, std.Vec.new_linear<Option<std.sys.IoChild>>())
+        let k: u64 = 0
+        while k < old_meta.len() {
+            let meta = old_meta[k].clone()
+            let ch = std.mem.replace<Option<std.sys.IoChild>>(mut old_children[k], .None)
+            match move ch {
+                .Some(c) => {
+                    let exited = match (try c.try_wait()) {
+                        .Ok(.Some(_)) => true,
+                        .Ok(.None) => false,
+                        .Err(_) => true,
+                    }
+                    if exited {
+                        let _ = try std.sys.IoChild.wait(move c)
+                        remove_socket_file(meta.mode, meta.widget_id)
+                    } else {
+                        next_meta.push(move meta)
+                        std.Vec.push_linear(mut next_children, .Some(move c))
+                    }
+                },
+                .None => remove_socket_file(meta.mode, meta.widget_id),
+            }
+            k += 1
+        }
+        std.Vec.drain_with(move old_children, |move ch| { consume_child_opt(move ch) })
+        eng.stopping = move next_meta
+        let dropped = std.mem.replace<Vec<Option<std.sys.IoChild>>>(mut eng.stop_children, move next_children)
+        std.Vec.drain_with(move dropped, |move ch| { consume_child_opt(move ch) })
+        let _ = dummy
+        if !eng.stopping.is_empty() {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    for meta in eng.stopping {
+        remove_socket_file(meta.mode, meta.widget_id)
+    }
+    let Engine { children, stop_children, .. } = move eng
+    std.Vec.drain_with(move children, |move ch| { consume_child_opt(move ch) })
+    std.Vec.drain_with(move stop_children, |move ch| { consume_child_opt(move ch) })
+}
+
+test "widget_public_prefix and forwarded_host match Go security rules" {
+    assert widget_public_prefix("", "", "/ui", "notes") == "/ui/widgets/notes"
+    assert widget_public_prefix("/hub/node", "", "/ui", "notes") == "/hub/node/widgets/notes"
+    assert widget_public_prefix("", "/outer", "/chat", "memory") == "/outer/chat/widgets/memory"
+    assert widget_public_prefix("/node/%2e%2e/evil", "", "/chat", "memory") == "/chat/widgets/memory"
+    assert widget_public_prefix("/node/a b", "", "/chat", "memory") == "/chat/widgets/memory"
+    assert widget_public_prefix("//evil.example", "", "/chat", "memory") == "/chat/widgets/memory"
+    assert forwarded_host("app.example:8443", "127.0.0.1:8080") == "app.example:8443"
+    assert forwarded_host("evil/path", "127.0.0.1:8080") == "127.0.0.1:8080"
+    assert forwarded_proto("HTTPS") == "https"
+    assert forwarded_proto("http") == "http"
+    assert forwarded_proto("") == "http"
+}

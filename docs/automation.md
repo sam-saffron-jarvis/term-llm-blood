@@ -25,7 +25,7 @@ sessions:
   enabled: true
 ```
 
-The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, and the web shell. Projects can be enabled with `--projects` or `serve.projects.enabled: true` (advertising `projects.enabled: true` in `/v1/capabilities`), registered/ordered/browsed through `/v1/projects`, `/v1/projects/order`, and `/v1/project-directories`, and bound to chats on `/v1/responses`, skills, and `@` mentions. A provider's `display_name` is used in the model picker, as in Go.
+The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, and the web shell. Projects can be enabled with `--projects` or `serve.projects.enabled: true` (advertising `projects.enabled: true` in `/v1/capabilities`), registered/ordered/browsed through `/v1/projects`, `/v1/projects/order`, and `/v1/project-directories`, and bound to chats on `/v1/responses`, skills, and `@` mentions. Managed worktree mutations (create with uncommitted migration, delete, merge, and promote) hold a non-blocking flock on `term-llm-worktree-mutation.lock` inside the repository's `.git` common directory and leave that lock file in place afterwards; unlike Go's in-process lock, Blood also refuses a concurrent worktree mutation from another `term-llm` server process targeting the same repository. A provider's `display_name` is used in the model picker, as in Go.
 
 ### Work in a folder with an installed agent
 
