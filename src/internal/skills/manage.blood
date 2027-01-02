@@ -178,10 +178,14 @@ needs { agents.profile.Native } {
         .None => "",
     }
     let meta: Map<str, str> = Map.new()
-    if agents.yaml_map_get(doc, "metadata") is .Some(.Map { entries }) {
-        for e in entries {
-            meta.insert(e.key.clone(), yaml_scalar_to_str(e.val))
-        }
+    match agents.yaml_map_get(doc, "metadata") {
+        .Some(.Map { entries }) => {
+            for e in entries {
+                meta.insert(e.key.clone(), yaml_scalar_to_str(e.val))
+            }
+        },
+        .None | .Some(.Null) => {},
+        _ => return .Err("parse frontmatter: metadata must be a mapping"),
     }
     .Ok(ParsedSkill {
         name: move name,
@@ -313,17 +317,23 @@ needs { agents.profile.Native, std.sys.Fs } {
 
 pub fn resolve_skill_by_name(name: str, config_path_arg: str, include_project: bool = true) -> Result<ParsedSkill, str>
 needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    if !skill_name_pattern_ok(name) || name.len() > 64 || name.contains("--") {
+        return .Err("invalid skill lookup name \"$name\"")
+    }
     let mcfg = load_skills_manage_cfg(config_path_arg)?
     let roots = build_manage_search_roots(include_project || mcfg.include_project_skills, mcfg.include_ecosystem_paths)
     // Fast direct directory check first, then full scan (matching Go Registry.Get).
     for root in roots {
         let sdir = std.path.join(root.path, name)
         if find_manifest_path(sdir).is_some() {
-            if load_skill_from_dir(sdir, root.source) is .Ok(sk) {
-                if validate_parsed_skill(sk).is_ok() && sk.name == name {
-                    return .Ok(move sk)
-                }
+            // The nearest directory with this name decides, even when it is broken:
+            // falling through would act on a different, shadowed skill.
+            let sk = match load_skill_from_dir(sdir, root.source) {
+                .Ok(s) => s,
+                .Err(e) => return .Err("load skill $name: $e"),
             }
+            if validate_parsed_skill(sk) is .Err(e) { return .Err("invalid skill $name: $e") }
+            return .Ok(move sk)
         }
     }
     let (all, _) = discover_valid_skills(roots.view_of())
@@ -347,26 +357,23 @@ priv fn invalid_cli_skill_name(name: str) -> bool {
 }
 
 priv fn title_skill_heading(name: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.new()
     let cap_next = true
     let b = std.bytes.of_str(name)
     for i in 0..b.len() {
         let c = b[i]
         if c == 45u8 {
-            out.push(" ")
+            out.push_byte(32u8)
             cap_next = true
         } else if cap_next && c >= 97u8 && c <= 122u8 {
-            let up = std.bytes.Bytes.new()
-            up.push_byte(c - 32u8)
-            let s_up = up.to_str() catch { _ => name[i..i + 1].clone() }
-            out.push(s_up)
+            out.push_byte(c - 32u8)
             cap_next = false
         } else {
-            out.push(name[i..i + 1])
+            out.push_byte(c)
             cap_next = (c == 32u8)
         }
     }
-    out
+    out.to_str() catch { _ => name.clone() }
 }
 
 priv fn template_skill_md(name: str) -> str {
@@ -499,12 +506,6 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
         return cmd.cli_error("create skill: write SKILL.md: $e")
     }
     cmd.print_cli("Created skill: $skill_dir\n\nFiles created:\n  SKILL.md - Skill configuration and instructions\n\nEdit with: term-llm skills edit $name\n")
-}
-
-priv fn replace_first(text: str, needle: str, repl: str) -> str {
-    if needle.is_empty() { return text.clone() }
-    let .Some(idx) = (try text.find(needle)).ok() else { return text.clone() }
-    "${text[..idx]}$repl${text[idx + needle.len()..]}"
 }
 
 priv fn open_temp_skill_file(dir: str, base: str, mode: u32) -> Result<(str, std.os.Fd), str> needs { std.sys.Fs } {
