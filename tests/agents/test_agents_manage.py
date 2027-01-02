@@ -93,12 +93,32 @@ def test_new_copy_path_edit_and_local(binary: str):
         copied_bi = root / 'cfg' / 'term-llm' / 'agents' / 'my-reviewer'
         assert (copied_bi / 'agent.yaml').is_file()
         assert (copied_bi / 'system.md').is_file()
-        assert 'name: my-reviewer' in (copied_bi / 'agent.yaml').read_text(encoding='utf-8')
+        copied_bi_yaml = (copied_bi / 'agent.yaml').read_text(encoding='utf-8')
+        assert 'name: my-reviewer' in copied_bi_yaml, copied_bi_yaml
+        # Must preserve full shell section (allow, auto_run, scripts) and handover_mode
+        assert 'auto_run: true' in copied_bi_yaml, copied_bi_yaml
+        assert 'git-changes:' in copied_bi_yaml, copied_bi_yaml
+        assert 'review-branch-main:' in copied_bi_yaml, copied_bi_yaml
+        assert 'handover_mode: light' in copied_bi_yaml, copied_bi_yaml
         assert "Copied 'reviewer' to" in p_cp_bi.stdout, p_cp_bi.stdout
 
-        # Copy user agent to --local
+        # `agents show` on copied user agent includes Path:, Shell allow:, Shell auto-run:, Shell scripts:
+        p_show_rev = run_cli(binary, root, 'agents', 'show', 'my-reviewer')
+        assert f'Path: {copied_bi}' in p_show_rev.stdout, p_show_rev.stdout
+        assert 'Shell auto-run: true' in p_show_rev.stdout, p_show_rev.stdout
+        assert 'Shell scripts:' in p_show_rev.stdout, p_show_rev.stdout
+        assert '  git-changes:' in p_show_rev.stdout, p_show_rev.stdout
+
+        # Missing source agent reports exact Go error
+        p_cp_missing = run_cli(binary, root, 'agents', 'copy', 'nobody', 'x', ok=False)
+        assert 'agent not found: nobody' in p_cp_missing.stderr, p_cp_missing.stderr
+
+        # Copy user agent to --local (copies agent.yaml and system.md only, matching Go CopyAgent)
+        (user_agent_dir / 'extra.txt').write_text('not copied by Go\n', encoding='utf-8')
         p_cp_loc = run_cli(binary, root, 'agents', 'copy', 'my-agent', 'local-copy', '--local', cwd=proj)
         assert (proj / 'term-llm-agents' / 'local-copy' / 'agent.yaml').is_file()
+        assert (proj / 'term-llm-agents' / 'local-copy' / 'system.md').is_file()
+        assert not (proj / 'term-llm-agents' / 'local-copy' / 'extra.txt').exists()
         assert "Copied 'my-agent' to" in p_cp_loc.stdout, p_cp_loc.stdout
 
         # Duplicate copy fails
@@ -270,9 +290,112 @@ def test_export_and_import_gist_with_fake_gh(binary: str):
         assert 'warning: skipping unsafe filename' in p_imp.stderr, p_imp.stderr
 
 
+def test_preferences_preserve_yaml_anchors_and_partial_set(binary: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg = root / 'cfg' / 'term-llm' / 'config.yaml'
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        rich_cfg = (
+            '# header comment\n'
+            'default_provider: ollama   # trailing\n'
+            'providers:\n'
+            '  ollama:\n'
+            '    type: openai_compatible\n'
+            '    model: "quoted model"\n'
+            '    allowed_models: [a, \'b\']\n'
+            'a: &shared\n'
+            '  k: 1\n'
+            'b: *shared\n'
+            '# before agents\n'
+            'agents:\n'
+            '  preferences:\n'
+            '    developer:\n'
+            '      model: old   # keep me\n'
+            '      shell_allow: ["git *", \'ls\']\n'
+            'multi: |\n'
+            '  line one\n'
+            '    indented\n'
+            '"weird key": yes\n'
+        )
+        cfg.write_text(rich_cfg, encoding='utf-8')
+
+        # 1. `get` reads preferences even when unrelated YAML anchors/aliases exist
+        p_get = run_cli(binary, root, 'agents', 'get', 'developer')
+        assert '  model: old' in p_get.stdout, p_get.stdout
+        assert '  shell_allow: git *, ls' in p_get.stdout, p_get.stdout
+
+        # 2. Partial error in `set`: first valid pair is saved & printed, second fails
+        p_part = run_cli(binary, root, 'agents', 'set', 'developer', 'model=zzz', 'max_turns=x', ok=False)
+        assert 'Set developer.model = zzz' in p_part.stdout, p_part.stdout
+        assert 'invalid integer value for max_turns: x' in p_part.stderr, p_part.stderr
+        after_part = cfg.read_text(encoding='utf-8')
+        assert '      model: zzz # keep me' in after_part, after_part
+        # Untouched lines remain verbatim (comments, quoting, flow lists, anchors, block scalars)
+        for intact in (
+            '# header comment',
+            'default_provider: ollama   # trailing',
+            '    model: "quoted model"',
+            "    allowed_models: [a, 'b']",
+            'a: &shared\n  k: 1\nb: *shared',
+            '# before agents',
+            '      shell_allow: ["git *", \'ls\']',
+            'multi: |\n  line one\n    indented',
+            '"weird key": yes',
+        ):
+            assert intact in after_part, (intact, after_part)
+
+        # 3. `clear` preserves anchors/comments and leaves `agents: {}` when empty
+        run_cli(binary, root, 'agents', 'clear', 'developer')
+        after_clr = cfg.read_text(encoding='utf-8')
+        assert '# before agents\nagents: {}\n' in after_clr, after_clr
+        assert 'a: &shared\n  k: 1\nb: *shared' in after_clr, after_clr
+        assert '# header comment' in after_clr, after_clr
+
+        # 4. `get` reports an error on malformed YAML instead of claiming "No preferences set"
+        cfg.write_text(':\n  - [unclosed\n', encoding='utf-8')
+        p_bad = run_cli(binary, root, 'agents', 'get', 'developer', ok=False)
+        assert 'No preferences set' not in p_bad.stdout, p_bad.stdout
+        assert p_bad.stderr.strip(), p_bad.stderr
+
+
+def test_tool_aliases_cannot_allow_denied_tools(binary: str):
+    """Go does not alias read/write/edit to read_file/write_file/edit_file.
+    Verify aliases are rejected and cannot bypass a denied tool in ask."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg = root / 'cfg' / 'term-llm' / 'config.yaml'
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(
+            'default_provider: ollama\n'
+            'providers:\n'
+            '  ollama:\n'
+            '    type: openai_compatible\n'
+            '    base_url: http://127.0.0.1:9/v1\n'
+            '    model: m\n',
+            encoding='utf-8',
+        )
+        # Create an agent that disables write_file, then try to allow `write` via preference
+        agent_dir = root / 'cfg' / 'term-llm' / 'agents' / 'restricted'
+        agent_dir.mkdir(parents=True)
+        (agent_dir / 'agent.yaml').write_text(
+            'name: restricted\ntools:\n  disabled: [write_file, edit_file, shell]\n',
+            encoding='utf-8',
+        )
+        run_cli(binary, root, 'agents', 'set', 'restricted', 'tools_enabled=write')
+        p_ask = run_cli(binary, root, 'ask', '--agent', 'restricted', 'hello', ok=False)
+        assert 'unsupported tool' in p_ask.stderr, p_ask.stderr
+
+        # And a profile directly naming `read` (as in `agents new`) is rejected by `ask`
+        run_cli(binary, root, 'agents', 'new', 'fresh-template')
+        p_ask2 = run_cli(binary, root, 'ask', '--agent', 'fresh-template', 'hello', ok=False)
+        assert 'unsupported tool' in p_ask2.stderr, p_ask2.stderr
+
+
 if __name__ == '__main__':
     binary = str(Path(sys.argv[1]).resolve())
     test_new_copy_path_edit_and_local(binary)
     test_preferences_set_get_clear(binary)
+    test_preferences_preserve_yaml_anchors_and_partial_set(binary)
+    test_tool_aliases_cannot_allow_denied_tools(binary)
     test_export_and_import_gist_with_fake_gh(binary)
     print('OK: agents new, copy, path, get, set, clear, edit, export gist, import gist, and --local')

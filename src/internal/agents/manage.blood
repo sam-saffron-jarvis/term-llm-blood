@@ -90,85 +90,368 @@ needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     cmd.print_cli(out)
 }
 
-priv fn find_filesystem_agent_dir(cfg: cmd.CliConfig, key: str) -> Result<Option<(str, str)>, str>
+priv struct AgentsManageCfg {
+    priv use_builtin: bool,
+    priv search_paths: Vec<str>,
+    priv preferences: Option<YamlVal>,
+}
+
+priv fn load_agents_manage_cfg(config_path_arg: str) -> Result<AgentsManageCfg, str>
+needs { config.Yaml, std.sys.Env, std.sys.Fs } {
+    let out = AgentsManageCfg { use_builtin: true, search_paths: [], preferences: .None }
+    let file = config.config_path(config_path_arg)
+    if file.is_empty() { return .Ok(move out) }
+    let .Some(raw) = config.read_file(file, false)? else { return .Ok(move out) }
+    let doc = parse_yaml_doc(raw, file)?
+    if yaml_map_get_fold(doc, "agents") is .Some(ag) {
+        if yaml_map_get_fold(ag, "use_builtin") is .Some(.Bool { v }) {
+            out.use_builtin = v
+        }
+        if yaml_map_get_fold(ag, "search_paths") is .Some(sp) {
+            out.search_paths = yaml_str_list(sp)
+        }
+        if yaml_map_get_fold(ag, "preferences") is .Some(pr) {
+            out.preferences = .Some(move pr)
+        }
+    }
+    .Ok(move out)
+}
+
+priv struct ResolvedAgent {
+    priv key: str,
+    priv name: str,
+    priv description: str,
+    priv source: str,
+    priv dir: str,
+    priv yaml_doc: YamlVal,
+    priv system: str,
+}
+
+priv fn load_filesystem_agent_for_manage(dir: str, key: str, source: str) -> Result<ResolvedAgent, str>
+needs { std.sys.Fs } {
+    let yaml_path = std.path.join(dir, "agent.yaml")
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(yaml_path, 1048576) catch {
+        _ => return .Err("load agent $key: read agent.yaml failed"),
+    }
+    let raw = raw_bytes.to_str() catch { _ => return .Err("load agent $key: invalid UTF-8 in agent.yaml") }
+    let doc = match parse_yaml_doc(raw, "agent.yaml") {
+        .Ok(d) => d,
+        .Err(e) => return .Err("load agent $key: parse agent.yaml: invalid YAML ($e)"),
+    }
+    let name = match yaml_map_get(doc, "name") {
+        .Some(.Str { v }) if !v.is_empty() => v,
+        _ => key.clone(),
+    }
+    let desc = match yaml_map_get(doc, "description") {
+        .Some(.Str { v }) => v,
+        _ => "",
+    }
+    let system = ""
+    if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, "system.md"), 4194304)) is .Ok(sb) {
+        system = sb.to_str() catch { _ => "" }
+    }
+    if yaml_map_get(doc, "include") is .Some(inc) {
+        for rel in yaml_str_list(inc) {
+            if !registry_safe_path(rel) || rel.starts_with("/") { continue }
+            if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, rel), 1048576)) is .Ok(ib) {
+                if (try ib.to_str()).ok() is .Some(text) {
+                    system.push("\n\n---\n\n")
+                    system.push(text)
+                }
+            }
+        }
+    }
+    .Ok(ResolvedAgent {
+        key: key.clone(),
+        name: move name,
+        description: move desc,
+        source: source.clone(),
+        dir: dir.clone(),
+        yaml_doc: move doc,
+        system: move system,
+    })
+}
+
+priv fn resolve_agent_for_manage(mcfg: AgentsManageCfg, name: str) -> Result<ResolvedAgent, str>
 needs { std.sys.Env, std.sys.Fs } {
-    let roots = registry_roots(cfg)?
-    for root in roots {
-        let candidate = std.path.join(root.path, key)
+    if !registry_name(name) {
+        return .Err("invalid agent lookup name \"$name\"")
+    }
+    let roots: Vec<(str, str)> = []
+    let user_root = registry_user_root()
+    if !user_root.is_empty() { roots.push((move user_root, "user")) }
+    for sp in mcfg.search_paths { roots.push((sp.clone(), "search-path")) }
+    for (root, source) in roots {
+        let candidate = std.path.join(root, name)
         let manifest = std.path.join(candidate, "agent.yaml")
-        if (try std.sys.Fs.lstat(manifest)) is .Ok(st) {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(manifest))) is .Ok(st) {
             if st.kind is .File {
-                return .Ok(.Some((move candidate, root.source.clone())))
+                return load_filesystem_agent_for_manage(candidate, name, source)
+            }
+        }
+    }
+    if mcfg.use_builtin {
+        if agents.builtin.builtin_raw(name) is .Some(bi) {
+            let doc: YamlVal = if agents.builtin.builtin_raw_yaml(name) is .Some(raw_yaml) {
+                parse_yaml_doc(raw_yaml, "agent.yaml").ok() ?? YamlVal.Map { entries: [] }
+            } else {
+                YamlVal.Map { entries: [] }
+            }
+            return .Ok(ResolvedAgent {
+                key: name.clone(),
+                name: bi.name.clone(),
+                description: bi.description.clone(),
+                source: "builtin",
+                dir: "",
+                yaml_doc: move doc,
+                system: bi.system.clone(),
+            })
+        }
+    }
+    .Err("agent not found: $name")
+}
+
+/// Lightweight metadata reader for `agents` listing when execution-time tool
+/// validation rejects a template tool name (e.g. `read` from `agents new`).
+pub fn read_meta_for_list(root: str, bundle: str, key: str, source: str) -> Result<Option<agents.profile.AgentProfile>, str>
+needs { agents.profile.Native } {
+    let .Some(manifest) = agents.profile.bundle_read(root, bundle, "agent.yaml")? else { return .Ok(.None) }
+    let doc = match parse_yaml_doc(manifest, "agent.yaml") {
+        .Ok(d) => d,
+        .Err(e) => return .Err("invalid YAML in agent.yaml: $e"),
+    }
+    let name = match yaml_map_get(doc, "name") {
+        .Some(.Str { v }) if !v.is_empty() => v,
+        _ => key.clone(),
+    }
+    let desc = match yaml_map_get(doc, "description") {
+        .Some(.Str { v }) => v,
+        _ => "",
+    }
+    .Ok(.Some(agents.profile.AgentProfile {
+        key: key.clone(),
+        name: move name,
+        description: move desc,
+        source: source.clone(),
+        bundle_root: root.clone(),
+        bundle_name: bundle.clone(),
+    }))
+}
+
+priv fn truncate_bytes_500(s: str) -> str {
+    if s.len() <= 500 { return s.clone() }
+    let cut: u64 = 500
+    while cut > 0 && (s.byte(cut) & 0xC0u8) == 0x80u8 { cut -= 1 }
+    "${s[..cut]}\n..."
+}
+
+priv fn truncate_script_60(s: str) -> str {
+    if s.len() <= 60 { return s.clone() }
+    let cut: u64 = 57
+    while cut > 0 && (s.byte(cut) & 0xC0u8) == 0x80u8 { cut -= 1 }
+    "${s[..cut]}..."
+}
+
+priv fn format_show_filesystem_agent(res: ResolvedAgent, pref_opt: Option<YamlVal>) -> str {
+    let doc = res.yaml_doc
+    let provider = match yaml_map_get(doc, "provider") { .Some(v) => yaml_str_value(v), _ => "" }
+    let model = match yaml_map_get(doc, "model") { .Some(v) => yaml_str_value(v), _ => "" }
+    let max_turns: i64 = match yaml_map_get(doc, "max_turns") { .Some(.Int { v }) => v, _ => 0 }
+    let workspace = match yaml_map_get(doc, "workspace") { .Some(v) => yaml_str_value(v), _ => "" }
+    let session_history = match yaml_map_get(doc, "session_history") { .Some(.Bool { v }) => v, _ => false }
+
+    let tools_enabled: Vec<str> = []
+    let tools_disabled: Vec<str> = []
+    if yaml_map_get(doc, "tools") is .Some(tm) {
+        if yaml_map_get(tm, "enabled") is .Some(ev) { tools_enabled = yaml_str_list(ev) }
+        if yaml_map_get(tm, "disabled") is .Some(dv) { tools_disabled = yaml_str_list(dv) }
+    }
+
+    let shell_allow: Vec<str> = []
+    let shell_auto_run = false
+    let shell_scripts: Vec<(str, str)> = []
+    if yaml_map_get(doc, "shell") is .Some(sm) {
+        if yaml_map_get(sm, "allow") is .Some(av) { shell_allow = yaml_str_list(av) }
+        if yaml_map_get(sm, "auto_run") is .Some(.Bool { v }) { shell_auto_run = v }
+        if yaml_map_get(sm, "scripts") is .Some(.Map { entries }) {
+            for e in sort_yaml_entries(entries.view_of()) {
+                shell_scripts.push((e.key.clone(), yaml_str_value(e.val)))
+            }
+        }
+    }
+
+    let read_dirs: Vec<str> = []
+    if yaml_map_get(doc, "read") is .Some(rm) {
+        if yaml_map_get(rm, "dirs") is .Some(dv) { read_dirs = yaml_str_list(dv) }
+    }
+
+    let has_mcp = false
+    let mcp_items: Vec<(str, str)> = []
+    if yaml_map_get(doc, "mcp") is .Some(.Seq { items }) {
+        has_mcp = true
+        for item in items {
+            if item is .Map { .. } {
+                let mname = match yaml_map_get(item, "name") { .Some(v) => yaml_str_value(v), _ => "" }
+                let mcmd = match yaml_map_get(item, "command") { .Some(v) => yaml_str_value(v), _ => "" }
+                mcp_items.push((move mname, move mcmd))
+            } else {
+                let mname = yaml_str_value(item)
+                if !mname.is_empty() { mcp_items.push((move mname, "")) }
+            }
+        }
+    }
+
+    // Merge agent preferences from config.yaml (matching Go Agent.Merge).
+    if pref_opt is .Some(pref) {
+        if yaml_map_get_fold(pref, "provider") is .Some(v) {
+            let s = yaml_str_value(v)
+            if !s.is_empty() { provider = move s }
+        }
+        if yaml_map_get_fold(pref, "model") is .Some(v) {
+            let s = yaml_str_value(v)
+            if !s.is_empty() { model = move s }
+        }
+        if yaml_map_get_fold(pref, "tools_enabled") is .Some(v) {
+            let xs = yaml_str_list(v)
+            if !xs.is_empty() { tools_enabled = move xs; tools_disabled = [] }
+        }
+        if yaml_map_get_fold(pref, "tools_disabled") is .Some(v) {
+            let xs = yaml_str_list(v)
+            if !xs.is_empty() { tools_disabled = move xs; tools_enabled = [] }
+        }
+        if yaml_map_get_fold(pref, "mcp") is .Some(mv) {
+            if mv is .Seq { .. } {
+                has_mcp = true
+                mcp_items = []
+                for name in yaml_str_list(mv) { mcp_items.push((name.clone(), "")) }
+            }
+        }
+        if yaml_map_get_fold(pref, "shell_allow") is .Some(v) {
+            for pat in yaml_str_list(v) { shell_allow.push(pat.clone()) }
+        }
+        if yaml_map_get_fold(pref, "shell_auto_run") is .Some(.Bool { v }) {
+            shell_auto_run = v
+        }
+        if yaml_map_get_fold(pref, "max_turns") is .Some(.Int { v }) {
+            max_turns = v
+        }
+    }
+
+    let out = "Agent: ${res.name}\nSource: ${res.source}\n"
+    if !res.dir.is_empty() { out.push("Path: ${res.dir}\n") }
+    out.push("\n")
+    if !res.description.is_empty() { out.push("Description: ${res.description}\n\n") }
+
+    if !provider.is_empty() || !model.is_empty() {
+        out.push("Model:\n")
+        if !provider.is_empty() { out.push("  provider: $provider\n") }
+        if !model.is_empty() { out.push("  model: $model\n") }
+        out.push("\n")
+    }
+
+    if !tools_enabled.is_empty() {
+        out.push("Tools (enabled): ${std.text.join(tools_enabled, ", ")}\n")
+    } else if !tools_disabled.is_empty() {
+        out.push("Tools (disabled): ${std.text.join(tools_disabled, ", ")}\n")
+    }
+    if !shell_allow.is_empty() {
+        out.push("Shell allow: ${std.text.join(shell_allow, ", ")}\n")
+    }
+    if shell_auto_run {
+        out.push("Shell auto-run: true\n")
+    }
+    if !shell_scripts.is_empty() {
+        out.push("Shell scripts:\n")
+        for (sname, sbody) in shell_scripts {
+            out.push("  $sname: ${truncate_script_60(sbody)}\n")
+        }
+    }
+    if !read_dirs.is_empty() {
+        out.push("Read dirs: ${std.text.join(read_dirs, ", ")}\n")
+    }
+    if !workspace.is_empty() {
+        out.push("Workspace: $workspace\n")
+    }
+    if session_history {
+        if res.source == "user" || res.source == "builtin" {
+            out.push("Session history: own chats across projects\n")
+        } else {
+            out.push("Session history: ignored for untrusted agent source\n")
+        }
+    }
+    if max_turns > 0 {
+        out.push("Max turns: $max_turns\n")
+    }
+
+    if has_mcp {
+        out.push("\n")
+        if mcp_items.is_empty() {
+            out.push("MCP servers: none\n")
+        } else {
+            out.push("MCP servers:\n")
+            for (mname, mcmd) in mcp_items {
+                if !mcmd.is_empty() {
+                    out.push("  - $mname: $mcmd\n")
+                } else {
+                    out.push("  - $mname\n")
+                }
+            }
+        }
+    }
+
+    if !res.system.is_empty() {
+        out.push("\nSystem prompt:\n---\n")
+        out.push(truncate_bytes_500(res.system))
+        out.push("\n---\n")
+    }
+    out
+}
+
+/// If `key` resolves to a filesystem agent (`user` or `search-path`), formats it
+/// matching Go's `showAgent` (including `Path:`, `Shell allow:`, `Shell scripts:`,
+/// and without rejecting template tool names like `read`). Returns `.Ok(.None)` if
+/// `key` should fall through to built-in handling.
+pub fn show_filesystem_agent(key: str, config_path_arg: str) -> Result<Option<str>, str>
+needs { config.Yaml, std.sys.Env, std.sys.Fs } {
+    if !registry_name(key) {
+        return .Err("invalid agent lookup name \"$key\"")
+    }
+    let mcfg = load_agents_manage_cfg(config_path_arg)?
+    let roots: Vec<(str, str)> = []
+    let user_root = registry_user_root()
+    if !user_root.is_empty() { roots.push((move user_root, "user")) }
+    for sp in mcfg.search_paths { roots.push((sp.clone(), "search-path")) }
+    for (root, source) in roots {
+        let candidate = std.path.join(root, key)
+        let manifest = std.path.join(candidate, "agent.yaml")
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(manifest))) is .Ok(st) {
+            if st.kind is .File {
+                let res = load_filesystem_agent_for_manage(candidate, key, source)?
+                let pref_opt: Option<YamlVal> = match mcfg.preferences {
+                    .Some(pr) => yaml_map_get_fold(pr, key),
+                    .None => .None,
+                }
+                return .Ok(.Some(format_show_filesystem_agent(res, pref_opt)))
             }
         }
     }
     .Ok(.None)
 }
 
-priv fn serialize_builtin_agent_yaml(p: agents.profile.AgentProfile, new_name: str) -> str {
-    let doc = YamlVal.Map { entries: [] }
-    yaml_map_set(mut doc, "name", .Str { v: new_name.clone() })
-    if !p.description.is_empty() { yaml_map_set(mut doc, "description", .Str { v: p.description.clone() }) }
-    if !p.provider.is_empty() { yaml_map_set(mut doc, "provider", .Str { v: p.provider.clone() }) }
-    if !p.model.is_empty() { yaml_map_set(mut doc, "model", .Str { v: p.model.clone() }) }
-    if !p.default_prompt.is_empty() { yaml_map_set(mut doc, "default_prompt", .Str { v: p.default_prompt.clone() }) }
-    if p.max_turns > 0 { yaml_map_set(mut doc, "max_turns", .Int { v: p.max_turns }) }
-    if p.time_grounding { yaml_map_set(mut doc, "time_grounding", .Bool { v: true }) }
-    if !p.agents_md.is_empty() {
-        if p.agents_md == "true" { yaml_map_set(mut doc, "agents_md", .Bool { v: true }) }
-        else if p.agents_md == "false" { yaml_map_set(mut doc, "agents_md", .Bool { v: false }) }
-        else { yaml_map_set(mut doc, "agents_md", .Str { v: p.agents_md.clone() }) }
-    }
-    if !p.enabled.is_empty() || !p.disabled.is_empty() {
-        let tools_map = YamlVal.Map { entries: [] }
-        if !p.enabled.is_empty() {
-            let items: Vec<YamlVal> = []
-            for t in p.enabled { items.push(.Str { v: t.clone() }) }
-            yaml_map_set(mut tools_map, "enabled", .Seq { items: move items })
-        }
-        if !p.disabled.is_empty() {
-            let items: Vec<YamlVal> = []
-            for t in p.disabled { items.push(.Str { v: t.clone() }) }
-            yaml_map_set(mut tools_map, "disabled", .Seq { items: move items })
-        }
-        yaml_map_set(mut doc, "tools", move tools_map)
-    }
-    if !p.run.shell_allow.is_empty() {
-        let shell_map = YamlVal.Map { entries: [] }
-        let items: Vec<YamlVal> = []
-        for s in p.run.shell_allow { items.push(.Str { v: s.clone() }) }
-        yaml_map_set(mut shell_map, "allow", .Seq { items: move items })
-        yaml_map_set(mut doc, "shell", move shell_map)
-    }
-    if !p.run.spawn_agents.is_empty() || p.run.spawn_parallel > 0 || p.run.spawn_depth > 0 || p.run.spawn_timeout > 0 {
-        let spawn_map = YamlVal.Map { entries: [] }
-        if !p.run.spawn_agents.is_empty() {
-            let items: Vec<YamlVal> = []
-            for a in p.run.spawn_agents { items.push(.Str { v: a.clone() }) }
-            yaml_map_set(mut spawn_map, "allowed_agents", .Seq { items: move items })
-        }
-        if p.run.spawn_parallel > 0 { yaml_map_set(mut spawn_map, "max_parallel", .Int { v: p.run.spawn_parallel }) }
-        if p.run.spawn_depth > 0 { yaml_map_set(mut spawn_map, "max_depth", .Int { v: p.run.spawn_depth }) }
-        if p.run.spawn_timeout > 0 { yaml_map_set(mut spawn_map, "timeout", .Int { v: p.run.spawn_timeout }) }
-        yaml_map_set(mut doc, "spawn", move spawn_map)
-    }
-    emit_yaml_doc(doc)
-}
-
 pub fn copy_main(args: Vec<str>, local: bool, config_path_arg: str) -> u8
-needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+needs { config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     if args.len() != 2 { return cmd.cli_error("accepts 2 arg(s), received ${args.len()}") }
     let src_name = args[0].clone()
     let dest_name = args[1].clone()
     if !is_lookup_name(dest_name) {
         return cmd.cli_error("invalid agent name \"$dest_name\": use at most $MAX_LOOKUP_NAME_RUNES letters, digits, underscores, or non-trailing spaces, dots, and hyphens")
     }
-    let cfg = match config.load_config(config_path_arg, true, true, false, false) {
+    let mcfg = match load_agents_manage_cfg(config_path_arg) {
         .Ok(c) => c,
         .Err(e) => return cmd.cli_error(e),
     }
-    let src_profile = match find_ask(cfg, src_name, false) {
-        .Ok(p) => p,
+    let src = match resolve_agent_for_manage(mcfg, src_name) {
+        .Ok(r) => r,
         .Err(e) => return cmd.cli_error(e),
     }
     let dest_base = match (if local { get_local_agents_dir() } else { get_user_agents_dir() }) {
@@ -181,34 +464,40 @@ needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Std
     }
     std.sys.Fs.make_dir_all(dest_dir) catch { _ => return cmd.cli_error("copy agent: create directory failed") }
 
-    if src_profile.source != "builtin" {
-        let .Ok(.Some((src_dir, _))) = find_filesystem_agent_dir(cfg, src_name) else {
-            return cmd.cli_error("copy agent: source directory not found for '$src_name'")
-        }
-        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(src_dir, "agent.yaml"), 1048576)) is .Ok(raw_b) {
-            let s = raw_b.to_str() catch { _ => "" }
-            if !s.is_empty() {
+    if src.source != "builtin" {
+        // Matches Go CopyAgent: copy agent.yaml and system.md directly from source directory.
+        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(src.dir, "agent.yaml"), 1048576)) is .Ok(raw_b) {
+            if (try raw_b.to_str()).ok() is .Some(s) {
                 if write_file_with_mode(std.path.join(dest_dir, "agent.yaml"), s, 0o644u32) is .Err(e) {
                     return cmd.cli_error("copy agent: write agent.yaml: $e")
                 }
             }
         }
-        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(src_dir, "system.md"), 4194304)) is .Ok(raw_b) {
-            let s = raw_b.to_str() catch { _ => "" }
-            if !s.is_empty() {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(src.dir, "system.md"), 4194304)) is .Ok(raw_b) {
+            if (try raw_b.to_str()).ok() is .Some(s) {
                 if write_file_with_mode(std.path.join(dest_dir, "system.md"), s, 0o644u32) is .Err(e) {
                     return cmd.cli_error("copy agent: write system.md: $e")
                 }
             }
         }
     } else {
-        let raw_builtin = agents.builtin.builtin_raw(src_name) ?? src_profile
-        let yaml_text = serialize_builtin_agent_yaml(raw_builtin, dest_name)
+        let .Some(raw_yaml) = agents.builtin.builtin_raw_yaml(src_name) else {
+            return cmd.cli_error("copy agent: read agent.yaml: builtin '$src_name' missing")
+        }
+        let yaml_text = if dest_name == src_name {
+            raw_yaml
+        } else {
+            let parsed = match parse_yaml_doc(raw_yaml, "agent.yaml") {
+                .Ok(d) => d,
+                .Err(e) => return cmd.cli_error("copy agent: parse agent.yaml: $e"),
+            }
+            emit_go_agent_yaml(parsed, dest_name)
+        }
         if write_file_with_mode(std.path.join(dest_dir, "agent.yaml"), yaml_text, 0o644u32) is .Err(e) {
             return cmd.cli_error("copy agent: write agent.yaml: $e")
         }
-        if !raw_builtin.system.is_empty() {
-            if write_file_with_mode(std.path.join(dest_dir, "system.md"), raw_builtin.system, 0o644u32) is .Err(e) {
+        if !src.system.is_empty() {
+            if write_file_with_mode(std.path.join(dest_dir, "system.md"), src.system, 0o644u32) is .Err(e) {
                 return cmd.cli_error("copy agent: write system.md: $e")
             }
         }
@@ -217,17 +506,13 @@ needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Std
 }
 
 pub fn path_main(config_path_arg: str) -> u8
-needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+needs { config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let use_builtin = true
     let search_paths: Vec<str> = []
-    match config.load_config(config_path_arg, true, true, false, false) {
-        .Ok(cfg) => {
-            if builtin_enabled(cfg) is .Ok(b) { use_builtin = b }
-            if registry_roots(cfg) is .Ok(roots) {
-                for r in roots {
-                    if r.source == "search-path" { search_paths.push(r.path.clone()) }
-                }
-            }
+    match load_agents_manage_cfg(config_path_arg) {
+        .Ok(mcfg) => {
+            use_builtin = mcfg.use_builtin
+            search_paths = mcfg.search_paths
         },
         .Err(e) => {
             let _ = try std.sys.Stdio.write_err_bytes("Warning: could not load configured agent paths; showing defaults: $e\n")
@@ -255,25 +540,22 @@ priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
 }
 
 pub fn edit_main(args: Vec<str>, config_path_arg: str) -> u8
-needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+needs { config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
     let name = args[0].clone()
-    let cfg = match config.load_config(config_path_arg, true, true, false, false) {
+    let mcfg = match load_agents_manage_cfg(config_path_arg) {
         .Ok(c) => c,
         .Err(e) => return cmd.cli_error(e),
     }
-    let prof = match find_ask(cfg, name, false) {
-        .Ok(p) => p,
+    let res = match resolve_agent_for_manage(mcfg, name) {
+        .Ok(r) => r,
         .Err(e) => return cmd.cli_error(e),
     }
-    if prof.source == "builtin" {
+    if res.source == "builtin" {
         return cmd.cli_error("cannot edit built-in agent '$name'. Copy it first: term-llm agents copy $name my-$name")
     }
-    let .Ok(.Some((agent_dir, _))) = find_filesystem_agent_dir(cfg, name) else {
-        return cmd.cli_error("agent directory not found for '$name'")
-    }
     let editor = std.sys.Env.var_non_empty("EDITOR") ?? "vi"
-    let yaml_path = std.path.join(agent_dir, "agent.yaml")
+    let yaml_path = std.path.join(res.dir, "agent.yaml")
     let raw_cmd = std.sys.RawCommand {
         argv: [bytes_from_str(editor), bytes_from_str(yaml_path)],
         cwd: "",
@@ -363,7 +645,7 @@ priv fn check_gh_auth() -> Result<(), str> needs { std.sys.Process } {
 }
 
 priv fn save_gist_id_to_agent_yaml(yaml_path: str, gist_id: str) -> Result<(), str>
-needs { agents.profile.Native, std.sys.Fs, std.os.Libc } {
+needs { std.sys.Fs, std.os.Libc } {
     let .Some(raw) = config.read_file(yaml_path, true)? else { return .Err("agent.yaml missing") }
     let doc = decode_yaml_doc(raw)?
     yaml_map_set(mut doc, "gist_id", .Str { v: gist_id.clone() })
@@ -396,32 +678,26 @@ priv fn make_temp_gist_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs
 }
 
 pub fn export_gist_main(args: Vec<str>, is_public: bool, config_path_arg: str) -> u8
-needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+needs { config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
     let name = args[0].clone()
-    let cfg = match config.load_config(config_path_arg, true, true, false, false) {
+    let mcfg = match load_agents_manage_cfg(config_path_arg) {
         .Ok(c) => c,
         .Err(e) => return cmd.cli_error(e),
     }
-    let prof = match find_ask(cfg, name, false) {
-        .Ok(p) => p,
+    let res = match resolve_agent_for_manage(mcfg, name) {
+        .Ok(r) => r,
         .Err(e) => return cmd.cli_error(e),
     }
-    if prof.source == "builtin" {
+    if res.source == "builtin" {
         return cmd.cli_error("cannot export built-in agent '$name'. Copy it first: term-llm agents copy $name my-$name")
     }
-    let .Ok(.Some((agent_dir, _))) = find_filesystem_agent_dir(cfg, name) else {
-        return cmd.cli_error("agent directory not found for '$name'")
-    }
+    let agent_dir = res.dir.clone()
     if check_gh_auth() is .Err(e) { return cmd.cli_error(e) }
 
     let yaml_path = std.path.join(agent_dir, "agent.yaml")
     let gist_id = ""
-    if config.read_file(yaml_path, false) is .Ok(.Some(raw)) {
-        if decode_yaml_doc(raw) is .Ok(doc) {
-            if yaml_map_get(doc, "gist_id") is .Some(.Str { v }) { gist_id = v.trim() }
-        }
-    }
+    if yaml_map_get(res.yaml_doc, "gist_id") is .Some(.Str { v }) { gist_id = v.trim() }
 
     let entries = std.sys.Fs.list(agent_dir) catch { _ => return cmd.cli_error("read agent directory failed") }
     let file_names: Vec<str> = []
@@ -462,10 +738,10 @@ needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Std
         file_paths.push(move fp)
     }
 
-    let description = if prof.description.is_empty() {
-        "term-llm agent: ${prof.name}"
+    let description = if res.description.is_empty() {
+        "term-llm agent: ${res.name}"
     } else {
-        "term-llm agent: ${prof.name} - ${prof.description}"
+        "term-llm agent: ${res.name} - ${res.description}"
     }
 
     let gist_url = ""
