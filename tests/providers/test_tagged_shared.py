@@ -218,6 +218,7 @@ def web_journey(fx):
                 fx.no_secrets(json.dumps(result))
                 fx.take(dispatched=False)
                 fx.granted, fx.revision = fx.allowed[:], fx.revision + 1
+                history.append(('user', 'Do not send with the base grant revoked.'))
 
             fx.replies.append(resp(reply))
             with post(prompt, overrides={} if previous else None) as response:

@@ -287,7 +287,10 @@ def run_midturn_case(binary, outcome):
                 sid=sid, token=fx.token,
             )
             msgs = boot['selected_transcript']['bodies']['messages']
-            event_msgs = [m for m in msgs if m.get('role') == 'event']
+            event_msgs = [
+                m for m in msgs
+                if m.get('role') == 'event' and any(p.get('type') == 'model_swap' for p in m.get('parts', []))
+            ]
             assert len(event_msgs) == 1, (outcome, msgs)
             assert event_msgs[0]['parts'][0]['model_swap']['status'] == 'succeeded', (outcome, event_msgs)
             asst_parts = [p for m in msgs if m.get('role') == 'assistant' for p in m.get('parts', [])]

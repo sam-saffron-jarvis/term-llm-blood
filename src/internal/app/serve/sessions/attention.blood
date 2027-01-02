@@ -179,7 +179,7 @@ pub fn foreign_turn_owned(raw_sid: str) -> bool needs { image.Native } {
 // already exists in SQLite, using this server process's unique owner_instance_id and
 // refusing admission atomically (via INSERT ... WHERE NOT EXISTS) if another live owner
 // holds the session's turn. Returns (fencing_token, owner_instance_id, started_rev, admitted).
-pub fn admit_response_run(session_id: str, response_id: str, started_ms: u64) -> (i64, str, i64, bool) needs { image.Native } {
+pub fn admit_response_run(session_id: str, response_id: str, started_ms: u64, override_started_rev: i64 = -1) -> (i64, str, i64, bool) needs { image.Native } {
     if session_id.is_empty() || response_id.is_empty() { return (0, "", 0, true) }
     let sid_json = std.json.encode(session_id)
     let rid_json = std.json.encode(response_id)
@@ -193,9 +193,9 @@ pub fn admit_response_run(session_id: str, response_id: str, started_ms: u64) ->
     if probe.results.is_empty() || !rows_non_empty(probe.results[0].rows_json) {
         return (0, owner, 0, true)
     }
-    let started_rev = first_row_i64(probe.results[0].rows_json, "rev", 0)
+    let started_rev = if override_started_rev >= 0 { override_started_rev } else { first_row_i64(probe.results[0].rows_json, "rev", 0) }
     let Ok(admit) = sql_exec(true, [
-        SqlStmt { sql: "INSERT INTO main.metadata(key, value) VALUES('serve_response_fencing_token', '0') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)" },
+        SqlStmt { sql: "INSERT INTO main.metadata(key, value) VALUES('serve_response_fencing_token', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)" },
         SqlStmt { sql: "SELECT CAST(value AS INTEGER) AS token FROM main.metadata WHERE key='serve_response_fencing_token'" },
         SqlStmt {
             sql: "INSERT INTO main.serve_response_lifecycle(response_id, session_id, run_epoch, state, owner_instance_id, fencing_token, lease_expires_at, started_rev, started_at, updated_at) SELECT ?1, ?2, 1, 'running', ?3, CAST(value AS INTEGER), $SQL_NOW_MS + $RESPONSE_RUN_LEASE_MS, ?4, ?5, $SQL_NOW_MS FROM main.metadata WHERE key='serve_response_fencing_token' AND NOT EXISTS(SELECT 1 FROM main.serve_response_lifecycle l WHERE l.session_id=?2 AND l.state='running' AND l.owner_instance_id<>?3 AND l.lease_expires_at + $RESPONSE_RUN_ORPHAN_GRACE_MS > $SQL_NOW_MS)",
@@ -276,7 +276,7 @@ pub fn finalize_recent_attention(mut runs: Runs) needs { image.Native } {
                 continue
             }
             stmts.push(SqlStmt {
-                sql: "INSERT INTO main.metadata(key, value) VALUES('serve_response_fencing_token', '0') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+                sql: "INSERT INTO main.metadata(key, value) VALUES('serve_response_fencing_token', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
             })
             stmts.push(SqlStmt {
                 sql: "INSERT OR IGNORE INTO main.serve_response_lifecycle(response_id, session_id, run_epoch, state, owner_instance_id, fencing_token, lease_expires_at, started_rev, final_rev, durable_output_count, started_at, ended_at, updated_at) SELECT ?1, ?2, 1, ?3, ?4, CAST(value AS INTEGER), $SQL_NOW_MS, ?5, ?6, ?7, ?8, $SQL_NOW_MS, $SQL_NOW_MS FROM main.metadata WHERE key='serve_response_fencing_token'",

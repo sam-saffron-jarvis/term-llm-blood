@@ -201,6 +201,7 @@ def web_journey(fx):
                         sid='' if new else sid, request_id=key)
 
         for prompt, reply in (('Remember indigo.', 'Noted indigo.'), ('Which color?', 'Indigo.')):
+            failed_prefix = ''
             for override in ({'provider': NEARBY}, {'model': OTHER}):
                 with post('Reject a different startup pin.', override) as denied:
                     assert denied.status == 400, denied.status
@@ -215,6 +216,7 @@ def web_journey(fx):
                     fx.no_secrets(json.dumps(failed))
                 fx.take(invoked=False)
                 fx.granted, fx.revision = [MODEL, OTHER], fx.revision + 1
+                failed_prefix = 'Do not invoke with the model grant revoked.'
 
             fx.replies.append(msg(reply))
             with post(prompt, {} if previous else None) as response:
@@ -226,7 +228,8 @@ def web_journey(fx):
                 fx.no_secrets(json.dumps(result))
                 sid, previous = next_sid, rid
             body = fx.take()
-            history.append(('user', prompt))
+            # Bedrock Messages merges consecutive user turns into one user message.
+            history.append(('user', (failed_prefix + prompt) if failed_prefix else prompt))
             assert conversation(body) == history and not tool_names(body)
             history.append(('assistant', reply))
 

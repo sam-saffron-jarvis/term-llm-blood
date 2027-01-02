@@ -165,7 +165,7 @@ def deltas(items):
     return "".join(event["delta"] for event in items if event["type"] == "response.output_text.delta")
 
 
-def snapshot(port, sid, rid, turns, active_rid=None):
+def snapshot_rows(port, sid, expected_rid, expected_rows, active_rid=None):
     state_path = f"/v1/sessions/{quote(sid, safe='')}/state"
     with request(port, state_path, sid=sid) as response:
         state = json.load(response)
@@ -174,14 +174,14 @@ def snapshot(port, sid, rid, turns, active_rid=None):
         selected = json.load(response)
     assert selected["selected_session"]["id"] == sid, selected
     messages = selected["selected_transcript"]["bodies"]["messages"]
-    expected = [(role, text) for prompt, answer, _, _ in turns for role, text in (("user", prompt), ("assistant", answer))]
-    assert [(m["role"], "".join(part["text"] for part in m["parts"])) for m in messages] == expected, messages
-    assert [m["client_message_id"] for m in messages[::2]] == [client for _, _, client, _ in turns]
-    assert [m["response_id"] for m in messages[1::2]] == [response_id for _, _, _, response_id in turns]
-    assert state["active_run"] is (active_rid is not None) and state["lastResponseId"] == rid, state
+    actual = [(m["role"], "".join(part.get("text", "") for part in m["parts"]) if m["role"] != "event" else m["parts"][0]["type"]) for m in messages]
+    assert actual == expected_rows, (actual, expected_rows)
+    assert state["active_run"] is (active_rid is not None), state
+    if expected_rid is not None:
+        assert state["lastResponseId"] == expected_rid, state
     assert state.get("active_response_id") == active_rid, state
-    assert state["transcript_rev"] == len(expected), state
-    return messages
+    assert state["transcript_rev"] == len(expected_rows), state
+    return state, messages
 
 
 def complete(port, sid, previous, prompt, client):
@@ -236,32 +236,37 @@ def main(binary):
             assert replay == items and deltas(replay) == END, replay
             assert posts == [[("user", FIRST)]], posts
 
-            saved = [(FIRST, ANSWERS[FIRST], "first", rid)]
-            before = snapshot(port, sid, rid, saved)
+            saved = [("user", FIRST), ("assistant", ANSWERS[FIRST])]
+            _, _ = snapshot_rows(port, sid, rid, saved)
             with send(port, FAILED, "failed", sid=sid, previous=rid) as response:
                 failed_rid = response.getheader("X-Response-ID")
                 assert failed_rid and failed_rid != rid, failed_rid
-                assert snapshot(port, sid, rid, saved, active_rid=failed_rid) == before
+                # Matching Go, the user message is saved before the provider call.
+                st_mid, _ = snapshot_rows(port, sid, None, saved + [("user", FAILED)], active_rid=failed_rid)
+                assert st_mid["lastResponseId"].startswith("resp_msg_"), st_mid
                 release_failure.set()
                 terminal(response, "response.failed")
-            assert snapshot(port, sid, rid, saved) == before
-            second = complete(port, sid, rid, SECOND, "second")
-            saved.append((SECOND, ANSWERS[SECOND], "second", second))
-            before_restart = snapshot(port, sid, second, saved)
+            saved.extend([("user", FAILED), ("event", "error")])
+            st_fail, _ = snapshot_rows(port, sid, None, saved)
+            assert st_fail["lastResponseId"].startswith("resp_msg_"), st_fail
+            second = complete(port, sid, st_fail["lastResponseId"], SECOND, "second")
+            saved.extend([("user", SECOND), ("assistant", ANSWERS[SECOND])])
+            _, before_restart = snapshot_rows(port, sid, second, saved)
 
         with web(binary, home, env) as port:
-            assert snapshot(port, sid, second, saved) == before_restart
+            _, after_restart = snapshot_rows(port, sid, second, saved)
+            assert after_restart == before_restart
             third = complete(port, sid, second, THIRD, "third")
             assert len({rid, failed_rid, second, third}) == 4
-            saved.append((THIRD, ANSWERS[THIRD], "third", third))
-            snapshot(port, sid, third, saved)
+            saved.extend([("user", THIRD), ("assistant", ANSWERS[THIRD])])
+            snapshot_rows(port, sid, third, saved)
 
         first_pair = [("user", FIRST), ("assistant", ANSWERS[FIRST])]
         assert posts == [
             [("user", FIRST)],
             first_pair + [("user", FAILED)],
-            first_pair + [("user", SECOND)],
-            first_pair + [("user", SECOND), ("assistant", ANSWERS[SECOND]), ("user", THIRD)],
+            first_pair + [("user", FAILED), ("user", SECOND)],
+            first_pair + [("user", FAILED), ("user", SECOND), ("assistant", ANSWERS[SECOND]), ("user", THIRD)],
         ], posts
 
 

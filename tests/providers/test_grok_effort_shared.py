@@ -205,6 +205,7 @@ def web_journey(fx):
                     fx.idle()
                 finally:
                     fx.granted, fx.revision = ALLOWED, fx.revision + 1
+                history.append(('user', 'Do not dispatch with the base grant removed.'))
 
             fx.replies.append(resp(reply))
             with post(prompt, overrides={} if previous else None) as response:

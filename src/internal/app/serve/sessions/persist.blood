@@ -1,0 +1,693 @@
+namespace app.serve.sessions
+
+// Unified incremental web turn persistence in pure Blood via sql_exec.
+// Every message (developer skill activation, user prompt, model_swap event,
+// assistant segment with optional tool_call parts, tool result, run_error event)
+// is written to canonical main.messages as soon as it happens, matching Go's
+// internal/app/serve/serve_run_persistence.go.
+
+priv fn ts_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1000000
+}
+
+pub fn encode_text_parts(text: str) -> str {
+    "[{\"Type\":\"text\",\"Text\":${std.json.encode(text)}}]"
+}
+
+priv fn valid_json_object(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "{}" }
+    let ok = try {
+        let cur = std.json.Cursor.new(trimmed)
+        cur.kind()? == .Object
+    } catch { _ => false }
+    if ok { trimmed.clone() } else { "{}" }
+}
+
+pub fn encode_assistant_round_parts(round: app.serve.webagents.HistoryRound) -> str {
+    let out = "["
+    let count: u64 = 0
+    if !round.content.is_empty() {
+        out.push("{\"Type\":\"text\",\"Text\":${std.json.encode(round.content)}}")
+        count += 1
+    }
+    for pair in round.pairs {
+        if count > 0 { out.push(",") }
+        let id = std.json.encode(pair.id)
+        let name = std.json.encode(pair.name)
+        let args = valid_json_object(pair.arguments)
+        out.push("{\"Type\":\"tool_call\",\"ToolCall\":{\"ID\":$id,\"Name\":$name,\"Arguments\":$args,\"ToolInfo\":\"\"}}")
+        count += 1
+    }
+    if count == 0 {
+        out.push("{\"Type\":\"text\",\"Text\":\"\"}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn encode_tool_result_parts(round: app.serve.webagents.HistoryRound) -> str {
+    let out = "["
+    for i in 0..round.pairs.len() {
+        if i > 0 { out.push(",") }
+        let pair = round.pairs[i]
+        let id = std.json.encode(pair.id)
+        let name = std.json.encode(pair.name)
+        let content_raw = if pair.result.is_empty() && pair.name == "spawn_agent" {
+            if pair.spawn is .Some(receipt) { app.serve.childlifecycle.spawn_result(receipt) } else { "" }
+        } else { pair.result.clone() }
+        let content = std.json.encode(content_raw)
+        let is_err = if pair.failed { "true" } else { "false" }
+        out.push("{\"Type\":\"tool_result\",\"ToolResult\":{\"ID\":$id,\"Name\":$name,\"Content\":$content,\"Display\":\"\",\"IsError\":$is_err}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn encode_skill_dev_parts(skill_name: str, instructions: str, allowed_tools_present: bool, allowed_tools: [str]) -> str {
+    let allowed_extra = if allowed_tools_present {
+        let items = "["
+        for i in 0..allowed_tools.len() {
+            if i > 0 { items.push(",") }
+            items.push(std.json.encode(allowed_tools[i]))
+        }
+        items.push("]")
+        ",\"allowed_tools\":$items,\"allowed_tools_present\":true"
+    } else { "" }
+    "[{\"Type\":\"skill_activation\",\"SkillActivation\":{\"name\":${std.json.encode(skill_name)},\"origin\":\"user\",\"execution\":\"main\",\"status\":\"running\"$allowed_extra}},{\"Type\":\"text\",\"Text\":${std.json.encode(instructions)}}]"
+}
+
+priv fn encode_attachments_packet(attachments: [Attachment], prompt_index: u64) -> Option<str> {
+    if attachments.is_empty() { return .None }
+    let refs = "["
+    for i in 0..attachments.len() {
+        if i > 0 { refs.push(",") }
+        let a = attachments[i]
+        // Allowlist only immutable metadata; never persist raw payload bytes in SQLite.
+        refs.push("{\"upload_id\":${std.json.encode(a.upload_id)},\"filename\":${std.json.encode(a.filename)},\"media_type\":${std.json.encode(a.media_type)},\"size_bytes\":${a.size_bytes}}")
+    }
+    refs.push("]")
+    let packet = "{\"attachments\":$refs,\"prompt_index\":$prompt_index}"
+    if packet.len() > 8192 { return .None }
+    .Some(move packet)
+}
+
+pub fn encode_run_error_marker(response_id: str, err_type: str, message: str) -> str {
+    "{\"type\":\"run_error\",\"response_id\":${std.json.encode(response_id)},\"error_type\":${std.json.encode(err_type)},\"message\":${std.json.encode(message)}}"
+}
+
+pub fn parse_run_error_marker(raw: str) -> Option<(str, str)> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("{") { return .None }
+    try {
+        let cur = std.json.Cursor.new(trimmed)
+        if cur.str_or("type", "")? != "run_error" { return .None }
+        let err_type = cur.str_or("error_type", "server_error")?
+        let message = cur.str_or("message", "")?
+        if message.is_empty() { return .None }
+        .Some((move err_type, move message))
+    } catch { _ => .None }
+}
+
+pub fn parse_durable_msg_id(previous: str) -> Option<i64> {
+    if !previous.starts_with("resp_msg_") { return .None }
+    let rest = previous[9..]
+    if rest.is_empty() { return .None }
+    let val: i64 = 0
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_i64()
+        if val > (9223372036854775807 - digit) / 10 { return .None }
+        val = val * 10 + digit
+    }
+    if val <= 0 { return .None }
+    .Some(val)
+}
+
+pub fn resolve_session_by_previous(previous: str) -> Option<str> needs { image.Native } {
+    let .Some(msg_id) = parse_durable_msg_id(previous) else { return .None }
+    let batch = match sql_exec(false, [SqlStmt {
+        sql: "SELECT session_id FROM main.messages WHERE id = ?1 AND role IN ('user', 'assistant') LIMIT 1",
+        params_json: "[$msg_id]",
+    }], 4096) {
+        .Ok(b) => move b,
+        .Err(_) => return .None,
+    }
+    if batch.results.is_empty() { return .None }
+    try {
+        let rows = std.json.Cursor.new(batch.results[0].rows_json)
+        let .Some(row) = rows.next_elem()? else { return .None }
+        let sid = sql_row_str(row, "session_id")
+        if sid.is_empty() { .None } else { .Some(move sid) }
+    } catch { _ => .None }
+}
+
+pub fn client_message_committed(sid: str, client_id: str) -> bool needs { image.Native } {
+    if sid.is_empty() || client_id.is_empty() { return false }
+    let batch = match sql_exec(false, [SqlStmt {
+        sql: "SELECT 1 AS hit FROM main.messages WHERE session_id = ?1 AND client_message_id = ?2 LIMIT 1",
+        params_json: "[${std.json.encode(sid)},${std.json.encode(client_id)}]",
+    }], 1024) {
+        .Ok(b) => move b,
+        .Err(_) => return false,
+    }
+    if batch.results.is_empty() { return false }
+    try {
+        let rows = std.json.Cursor.new(batch.results[0].rows_json)
+        rows.next_elem()?.is_some()
+    } catch { _ => false }
+}
+
+pub fn latest_visible_msg_id(chat: Chat) -> i64 {
+    let i = chat.rows.len()
+    while i > 0 {
+        i -= 1
+        let role = chat.rows[i].role
+        if role == "user" || role == "assistant" {
+            return chat.rows[i].id
+        }
+    }
+    0
+}
+
+pub fn latest_assistant_response_id(chat: Chat) -> str {
+    let i = chat.rows.len()
+    while i > 0 {
+        i -= 1
+        if chat.rows[i].role == "assistant" && !chat.rows[i].response_id.is_empty() {
+            return chat.rows[i].response_id.clone()
+        }
+    }
+    ""
+}
+
+pub fn previous_response_matches(chat: Chat, previous: str) -> bool {
+    if previous.is_empty() { return true }
+    if parse_durable_msg_id(previous) is .Some(msg_id) {
+        let latest_id = latest_visible_msg_id(chat)
+        return latest_id > 0 && latest_id == msg_id
+    }
+    let latest_asst = latest_assistant_response_id(chat)
+    if !latest_asst.is_empty() {
+        return previous == latest_asst
+    }
+    let latest = meta(chat).last
+    !latest.is_empty() && previous == latest
+}
+
+priv fn push_switch_commit_stmts(mut stmts: Vec<SqlStmt>, sid: str, response_id: str, at_ms: u64, marker_json: str,
+                                 provider_key: str, display: str, model: str, effort: str) {
+    let marker_parts = encode_text_parts(marker_json)
+    stmts.push(SqlStmt {
+        sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'event',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?5,-1)",
+        params_json: sql_params_json([
+            std.json.encode(sid),
+            std.json.encode(marker_parts),
+            std.json.encode(marker_json),
+            "$at_ms",
+            std.json.encode(response_id),
+        ]),
+    })
+    let eff_display = if display.is_empty() { provider_key.clone() } else { display.clone() }
+    stmts.push(SqlStmt {
+        sql: "UPDATE main.sessions SET provider=?2,provider_key=?3,model=?4,reasoning_effort=?5,reasoning_mode='',last_total_tokens=0,last_message_count=0,last_context_window=0,last_model_selection='' WHERE id=?1",
+        params_json: sql_params_json([
+            std.json.encode(sid),
+            std.json.encode(eff_display),
+            std.json.encode(provider_key),
+            std.json.encode(model),
+            std.json.encode(effort),
+        ]),
+    })
+}
+
+pub struct TurnStartCtx {
+    pub turn_ws: TurnWorkspace,
+    pub idempotency_key: str = "",
+    pub pre_rev: i64 = 0,
+    pub persist_mcp: bool = false,
+    pub mcp_servers: str = "",
+    pub started: bool = false,
+}
+
+/// Persist the turn's opening rows (session if fresh + developer skill + user
+/// message + workspace binding) right after provider setup succeeds and before
+/// the first model call, matching Go's openInputBoundary timing.
+pub fn ensure_turn_started(mut chat: Chat, input: Input, slot: Slot, cfg: cmd.CliConfig,
+                           mut start: TurnStartCtx, mut out: app.ask.Output) -> Result<bool, str>
+needs { image.Native, std.sys.Clock } {
+    if start.started { return .Ok(true) }
+    let row_id = persist_turn_start(mut chat, input, slot, cfg, start.turn_ws, start.idempotency_key)?
+    start.started = true
+    let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
+    if (move ledger) is .Some(runs) {
+        if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(active_run) {
+            active_run.fresh_session = false
+            active_run.anchor_row_id = row_id
+            if active_run.fencing_token <= 0 {
+                let (fence, owner, srev, admitted) = admit_response_run(chat.id, slot.response, slot.at, start.pre_rev)
+                active_run.fencing_token = fence
+                active_run.owner_instance_id = move owner
+                active_run.started_rev = srev
+                if !admitted { active_run.cancelled_requested = true }
+            }
+            runs.active = .Some(move active_run)
+        }
+        out.web_runs = .Some(move runs)
+    }
+    .Ok(true)
+}
+
+/// Persist the session row (if new), optional developer skill activation,
+/// user message, attachments metadata, and workspace binding in one atomic
+/// transaction BEFORE the first model call. Returns the inserted user row ID.
+pub fn persist_turn_start(mut chat: Chat, input: Input, slot: Slot, cfg: cmd.CliConfig,
+                          turn_ws: TurnWorkspace, idempotency_key: str) -> Result<i64, str>
+needs { image.Native } {
+    if slot.id.is_empty() || slot.response.is_empty() {
+        return .Err("missing session or response identifier")
+    }
+    let fresh = chat.id.is_empty()
+    let sid = if fresh { slot.id.clone() } else { chat.id.clone() }
+    let at_ms = slot.at
+    let title = if !chat.title.is_empty() { chat.title.clone() } else { web_title(input.text) }
+    let display = if !chat.display.is_empty() { chat.display.clone() } else { app.serve.display_name(cfg, chat.provider) }
+    let cwd = if !chat.agent.is_empty() || !turn_ws.project_id.is_empty() || !turn_ws.worktree_dir.is_empty() {
+        if !turn_ws.dir.is_empty() { turn_ws.dir.clone() } else { chat.workspace.clone() }
+    } else { "" }
+
+    let stmts: Vec<SqlStmt> = []
+    if fresh {
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO main.sessions(id,number,name,summary,provider,provider_key,model,reasoning_effort,mode,origin,agent,cwd,approval_mode,status,created_at,updated_at,last_user_message_at,last_message_at,user_turns,llm_turns,transcript_rev,archived) VALUES(?1,?2,?3,?3,?4,?5,?6,?7,'chat','web',?8,?9,'prompt','active',strftime('%Y-%m-%dT%H:%M:%S',?10/1000,'unixepoch')||printf('.%03dZ',?10%1000),strftime('%Y-%m-%dT%H:%M:%S',?10/1000,'unixepoch')||printf('.%03dZ',?10%1000),strftime('%Y-%m-%dT%H:%M:%S',?10/1000,'unixepoch')||printf('.%03dZ',?10%1000),strftime('%Y-%m-%dT%H:%M:%S',?10/1000,'unixepoch')||printf('.%03dZ',?10%1000),0,0,0,0)",
+            params_json: sql_params_json([
+                std.json.encode(sid),
+                "${slot.number}",
+                std.json.encode(title),
+                std.json.encode(display),
+                std.json.encode(chat.provider),
+                std.json.encode(chat.model),
+                std.json.encode(chat.effort),
+                std.json.encode(chat.agent),
+                std.json.encode(cwd),
+                "$at_ms",
+            ]),
+        })
+        if !chat.root.is_empty() {
+            stmts.push(SqlStmt {
+                sql: "INSERT INTO metadata(key,value) VALUES('blood.web.root.'||?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params_json: sql_params_json([std.json.encode(sid), std.json.encode(chat.root)]),
+            })
+        }
+    }
+    // Bind project/worktree via UPDATE so any BEFORE UPDATE trigger on project_id fires atomically.
+    let bind_ws = turn_ws.fresh_binding && (!turn_ws.project_id.is_empty() || !turn_ws.worktree_dir.is_empty())
+    let bind_ws_idx: u64 = 0
+    if bind_ws {
+        bind_ws_idx = stmts.len()
+        stmts.push(SqlStmt {
+            sql: "UPDATE main.sessions SET project_id=?1,cwd=?2,worktree_dir=?3 WHERE id=?4",
+            params_json: sql_params_json([
+                std.json.encode(turn_ws.project_id),
+                std.json.encode(turn_ws.dir),
+                std.json.encode(turn_ws.worktree_dir),
+                std.json.encode(sid),
+            ]),
+        })
+    }
+    if !turn_ws.project_id.is_empty() {
+        stmts.push(SqlStmt {
+            sql: "UPDATE main.projects SET last_used_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            params_json: "[${std.json.encode(turn_ws.project_id)}]",
+        })
+    }
+    if !idempotency_key.is_empty() && idempotency_key != slot.client {
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES('blood.web.admit.'||?1,'1')",
+            params_json: "[${std.json.encode(idempotency_key)}]",
+        })
+    }
+    let inserted_rows: i64 = 0
+    if !input.skill_instructions.is_empty() {
+        let dev_parts = encode_skill_dev_parts(input.skill_name, input.skill_instructions, input.allowed_tools_present, input.allowed_tools.view_of())
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'developer',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?5,-1)",
+            params_json: sql_params_json([
+                std.json.encode(sid),
+                std.json.encode(dev_parts),
+                std.json.encode(input.skill_instructions),
+                "$at_ms",
+                std.json.encode(slot.response),
+            ]),
+        })
+        let skill_key = "blood.web.skill.$sid.${slot.response}"
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params_json: sql_params_json([std.json.encode(skill_key), std.json.encode(input.skill_instructions)]),
+        })
+        inserted_rows += 1
+    }
+    let user_stmt_idx = stmts.len()
+    let user_parts = encode_text_parts(input.text)
+    let msg_client = input.client.clone()
+    stmts.push(SqlStmt {
+        sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'user',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,?5,'',-1)",
+        params_json: sql_params_json([
+            std.json.encode(sid),
+            std.json.encode(user_parts),
+            std.json.encode(input.text),
+            "$at_ms",
+            std.json.encode(msg_client),
+        ]),
+    })
+    inserted_rows += 1
+    if encode_attachments_packet(input.attachments.view_of(), input.attachment_prompt_index) is .Some(packet) {
+        let att_key = "blood.web.attachments.$sid.${slot.response}"
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params_json: sql_params_json([std.json.encode(att_key), std.json.encode(packet)]),
+        })
+    }
+    if !chat.agent.is_empty() {
+        let rounds_key = "blood.web.rounds.$sid.${slot.response}"
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES(?1,'[]') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params_json: "[${std.json.encode(rounds_key)}]",
+        })
+    }
+    let update_idx = stmts.len()
+    stmts.push(SqlStmt {
+        sql: "UPDATE main.sessions SET name=CASE WHEN COALESCE(name,'')='' THEN ?2 ELSE name END,updated_at=strftime('%Y-%m-%dT%H:%M:%S',?3/1000,'unixepoch')||printf('.%03dZ',?3%1000),last_user_message_at=strftime('%Y-%m-%dT%H:%M:%S',?3/1000,'unixepoch')||printf('.%03dZ',?3%1000),last_message_at=strftime('%Y-%m-%dT%H:%M:%S',?3/1000,'unixepoch')||printf('.%03dZ',?3%1000),user_turns=COALESCE(user_turns,0)+1,transcript_rev=COALESCE(transcript_rev,0)+?4,status='active' WHERE id=?1 AND COALESCE(archived,0)=0",
+        params_json: sql_params_json([
+            std.json.encode(sid),
+            std.json.encode(title),
+            "$at_ms",
+            "$inserted_rows",
+        ]),
+    })
+    let batch = sql_exec(true, stmts.view_of(), 16384)?
+    if bind_ws && (bind_ws_idx >= batch.results.len() || batch.results[bind_ws_idx].changes != 1) {
+        return .Err("failed to bind session workspace")
+    }
+    if update_idx >= batch.results.len() || batch.results[update_idx].changes != 1 {
+        return .Err("session not found or archived")
+    }
+    let user_row_id = if user_stmt_idx < batch.results.len() { batch.results[user_stmt_idx].last_id } else { 0 }
+    if fresh {
+        chat.id = sid
+        chat.number = slot.number
+        chat.created = at_ms
+        chat.title = title
+    }
+    chat.updated = at_ms
+    chat.display = display
+    if !turn_ws.project_id.is_empty() { chat.project_id = turn_ws.project_id.clone() }
+    if !turn_ws.worktree_dir.is_empty() { chat.worktree_dir = turn_ws.worktree_dir.clone() }
+    if !cwd.is_empty() { chat.saved_cwd = cwd }
+    .Ok(user_row_id)
+}
+
+/// Persist one completed tool round (assistant text+tool_call row and tool result row),
+/// committing any pending user model switch atomically in the same transaction.
+pub fn persist_tool_round(mut chat: Chat, exec_chat: Chat, slot: Slot, cfg: cmd.CliConfig,
+                          round: app.serve.webagents.HistoryRound, all_rounds: [app.serve.webagents.HistoryRound],
+                          seg_ordinal: i64, mut pending: Option<app.serve.modelswap.Switch>,
+                          mut out: app.ask.Output) -> Result<bool, str>
+needs { image.Native, std.sys.Clock } {
+    if chat.id.is_empty() || slot.response.is_empty() {
+        return .Err("cannot persist tool round without session")
+    }
+    let single = app.serve.webagents.history_retain([round.clone()], chat.workspace)
+    let screened = if !single.is_empty() { single[0].clone() } else {
+        // Preserve call IDs/names even if continuity dropped a round (e.g. cap).
+        let fallback_pairs: Vec<app.serve.webagents.HistoryPair> = []
+        for p in round.pairs {
+            fallback_pairs.push(app.serve.webagents.HistoryPair {
+                id: p.id.clone(), name: p.name.clone(),
+                arguments: if p.arguments.len() <= 8192 { p.arguments.clone() } else { "{}" },
+                result: if p.failed { "[Historical tool attempt did not run successfully.]" } else { "[Completed historical call; result text omitted by continuity.]" },
+                failed: p.failed, spawn: p.spawn.clone(),
+            })
+        }
+        app.serve.webagents.HistoryRound { content: session.continuity.safe_text(round.content), pairs: move fallback_pairs }
+    }
+    let kept_all = app.serve.webagents.history_retain(all_rounds, chat.workspace)
+    let rounds_json = std.json.encode(kept_all)
+
+    let at_ms = ts_now_ms()
+    let stmts: Vec<SqlStmt> = []
+    let rows_inserted: i64 = 0
+
+    let committing_sw: Option<(app.serve.modelswap.Switch, str, str)> = .None
+    if app.serve.modelswap.answers(round.content, round.pairs.len()) {
+        if std.mem.replace<Option<app.serve.modelswap.Switch>>(mut pending, .None) is .Some(sw) {
+            if sw.begin_commit_answer() is .Some((prev_status, prev_strategy)) {
+                let display = app.serve.display_name(cfg, exec_chat.provider)
+                push_switch_commit_stmts(mut stmts, chat.id, slot.response, at_ms, sw.marker.marker_json(),
+                                         exec_chat.provider, display, exec_chat.model, exec_chat.effort)
+                rows_inserted += 1
+                committing_sw = .Some((move sw, move prev_status, move prev_strategy))
+            } else {
+                pending = .Some(move sw)
+            }
+        }
+    }
+
+    let asst_parts = encode_assistant_round_parts(screened)
+    stmts.push(SqlStmt {
+        sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'assistant',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?5,?6)",
+        params_json: sql_params_json([
+            std.json.encode(chat.id),
+            std.json.encode(asst_parts),
+            std.json.encode(screened.content),
+            "$at_ms",
+            std.json.encode(slot.response),
+            "$seg_ordinal",
+        ]),
+    })
+    rows_inserted += 1
+
+    let tool_parts = encode_tool_result_parts(screened)
+    stmts.push(SqlStmt {
+        sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'tool',?2,'',0,strftime('%Y-%m-%dT%H:%M:%S',?3/1000,'unixepoch')||printf('.%03dZ',?3%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?4,-1)",
+        params_json: sql_params_json([
+            std.json.encode(chat.id),
+            std.json.encode(tool_parts),
+            "$at_ms",
+            std.json.encode(slot.response),
+        ]),
+    })
+    rows_inserted += 1
+
+    if !chat.agent.is_empty() && rounds_json.len() <= 32800 {
+        let rounds_key = "blood.web.rounds.${chat.id}.${slot.response}"
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params_json: sql_params_json([std.json.encode(rounds_key), std.json.encode(rounds_json)]),
+        })
+    }
+
+    let tool_count = screened.pairs.len().to_i64()
+    let update_idx = stmts.len()
+    stmts.push(SqlStmt {
+        sql: "UPDATE main.sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),llm_turns=COALESCE(llm_turns,0)+1,tool_calls=COALESCE(tool_calls,0)+?3,transcript_rev=COALESCE(transcript_rev,0)+?4 WHERE id=?1 AND COALESCE(archived,0)=0",
+        params_json: sql_params_json([
+            std.json.encode(chat.id),
+            "$at_ms",
+            "$tool_count",
+            "$rows_inserted",
+        ]),
+    })
+
+    let res = sql_exec(true, stmts.view_of(), 8192)
+    let ok = match res {
+        .Ok(b) => update_idx < b.results.len() && b.results[update_idx].changes == 1,
+        .Err(_) => false,
+    }
+    if (move committing_sw) is .Some((sw, prev_status, prev_strategy)) {
+        let committed = sw.finish_commit_answer(ok, prev_status, prev_strategy)
+        if committed {
+            chat.provider = exec_chat.provider.clone()
+            chat.model = exec_chat.model.clone()
+            chat.effort = exec_chat.effort.clone()
+            chat.display = app.serve.display_name(cfg, exec_chat.provider)
+            let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
+            if (move ledger) is .Some(runs) {
+                if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
+                    record_switch_state(mut run, sw.marker, true)
+                    runs.active = .Some(move run)
+                }
+                out.web_runs = .Some(move runs)
+            }
+        }
+        pending = .Some(move sw)
+    }
+    if !ok { return .Err("failed to persist tool round") }
+    chat.updated = at_ms
+    .Ok(true)
+}
+
+/// Persist one completed assistant text reply, committing any pending user
+/// model switch atomically in the same transaction.
+pub fn persist_assistant_reply(mut chat: Chat, exec_chat: Chat, slot: Slot, cfg: cmd.CliConfig,
+                               answer: str, seg_ordinal: i64, mut pending: Option<app.serve.modelswap.Switch>,
+                               mut out: app.ask.Output) -> Result<bool, str>
+needs { image.Native, std.sys.Clock } {
+    if chat.id.is_empty() || slot.response.is_empty() {
+        return .Err("cannot persist assistant reply without session")
+    }
+    let at_ms = ts_now_ms()
+    let stmts: Vec<SqlStmt> = []
+    let rows_inserted: i64 = 0
+
+    let committing_sw: Option<(app.serve.modelswap.Switch, str, str)> = .None
+    if app.serve.modelswap.answers(answer, 0) {
+        if std.mem.replace<Option<app.serve.modelswap.Switch>>(mut pending, .None) is .Some(sw) {
+            if sw.begin_commit_answer() is .Some((prev_status, prev_strategy)) {
+                let display = app.serve.display_name(cfg, exec_chat.provider)
+                push_switch_commit_stmts(mut stmts, chat.id, slot.response, at_ms, sw.marker.marker_json(),
+                                         exec_chat.provider, display, exec_chat.model, exec_chat.effort)
+                rows_inserted += 1
+                committing_sw = .Some((move sw, move prev_status, move prev_strategy))
+            } else {
+                pending = .Some(move sw)
+            }
+        }
+    }
+
+    let asst_parts = encode_text_parts(answer)
+    stmts.push(SqlStmt {
+        sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'assistant',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?5,?6)",
+        params_json: sql_params_json([
+            std.json.encode(chat.id),
+            std.json.encode(asst_parts),
+            std.json.encode(answer),
+            "$at_ms",
+            std.json.encode(slot.response),
+            "$seg_ordinal",
+        ]),
+    })
+    rows_inserted += 1
+
+    let update_idx = stmts.len()
+    stmts.push(SqlStmt {
+        sql: "UPDATE main.sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),llm_turns=COALESCE(llm_turns,0)+1,transcript_rev=COALESCE(transcript_rev,0)+?3 WHERE id=?1 AND COALESCE(archived,0)=0",
+        params_json: sql_params_json([
+            std.json.encode(chat.id),
+            "$at_ms",
+            "$rows_inserted",
+        ]),
+    })
+
+    let res = sql_exec(true, stmts.view_of(), 8192)
+    let ok = match res {
+        .Ok(b) => update_idx < b.results.len() && b.results[update_idx].changes == 1,
+        .Err(_) => false,
+    }
+    if (move committing_sw) is .Some((sw, prev_status, prev_strategy)) {
+        let committed = sw.finish_commit_answer(ok, prev_status, prev_strategy)
+        if committed {
+            chat.provider = exec_chat.provider.clone()
+            chat.model = exec_chat.model.clone()
+            chat.effort = exec_chat.effort.clone()
+            chat.display = app.serve.display_name(cfg, exec_chat.provider)
+            let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
+            if (move ledger) is .Some(runs) {
+                if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
+                    record_switch_state(mut run, sw.marker, true)
+                    runs.active = .Some(move run)
+                }
+                out.web_runs = .Some(move runs)
+            }
+        }
+        pending = .Some(move sw)
+    }
+    if !ok { return .Err("failed to persist assistant reply") }
+    chat.updated = at_ms
+    .Ok(true)
+}
+
+/// Persist an automatic refusal handover boundary (model_swap event + session
+/// model update) after the user prompt was already saved by persist_turn_start.
+pub fn persist_handover_switch(mut chat: Chat, slot: Slot, cfg: cmd.CliConfig,
+                               route: llm.engine.HandoverRoute, mut out: app.ask.Output) -> Result<bool, str>
+needs { image.Native, std.sys.Clock } {
+    if !tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout { return .Err("web run interrupted") }
+    let change = web_change(cfg, route.change)
+    if change.boundary_id.is_empty() { change.boundary_id = "${slot.response}:model-switch:1" }
+    let display = app.serve.display_name(cfg, route.provider)
+    let at_ms = ts_now_ms()
+    let stmts: Vec<SqlStmt> = []
+    push_switch_commit_stmts(mut stmts, chat.id, slot.response, at_ms, change.marker_json(),
+                             route.provider, display, change.to_model, change.to_effort)
+    let update_idx = stmts.len()
+    stmts.push(SqlStmt {
+        sql: "UPDATE main.sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),transcript_rev=COALESCE(transcript_rev,0)+1 WHERE id=?1 AND COALESCE(archived,0)=0",
+        params_json: sql_params_json([std.json.encode(chat.id), "$at_ms"]),
+    })
+    let batch = match sql_exec(true, stmts.view_of(), 8192) {
+        .Ok(b) => move b,
+        .Err(_) => return .Err("model switch boundary was not durably persisted"),
+    }
+    if update_idx >= batch.results.len() || batch.results[update_idx].changes != 1 {
+        return .Err("model switch boundary was not durably persisted")
+    }
+    chat.provider = route.provider.clone()
+    chat.model = change.to_model.clone()
+    chat.effort = change.to_effort.clone()
+    chat.display = display
+    chat.updated = at_ms
+    let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
+    let .Some(runs) = move ledger else { return .Err("web run interrupted") }
+    if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
+        record_switch(mut run, change)
+        runs.active = .Some(move run)
+    }
+    out.web_runs = .Some(move runs)
+    .Ok(true)
+}
+
+/// Record non-completed turn outcome (interrupted on Stop/timeout, error on provider error).
+/// Matches Go: provider errors and timeouts persist a run_error event row; Stop does not.
+pub fn persist_turn_outcome(chat_id: str, response_id: str, status: str, err_type: str, err_message: str)
+needs { image.Native, std.sys.Clock } {
+    if chat_id.is_empty() { return }
+    let at_ms = ts_now_ms()
+    let stmts: Vec<SqlStmt> = []
+    let rev_delta: i64 = 0
+    if !err_message.is_empty() {
+        let marker = encode_run_error_marker(response_id, if err_type.is_empty() { "server_error" } else { err_type }, err_message)
+        let parts = encode_text_parts(marker)
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'event',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?5,-1)",
+            params_json: sql_params_json([
+                std.json.encode(chat_id),
+                std.json.encode(parts),
+                std.json.encode(marker),
+                "$at_ms",
+                std.json.encode(response_id),
+            ]),
+        })
+        rev_delta = 1
+    }
+    stmts.push(SqlStmt {
+        sql: "UPDATE main.sessions SET status=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%S',?3/1000,'unixepoch')||printf('.%03dZ',?3%1000),transcript_rev=COALESCE(transcript_rev,0)+?4 WHERE id=?1 AND COALESCE(archived,0)=0",
+        params_json: sql_params_json([
+            std.json.encode(chat_id),
+            std.json.encode(status),
+            "$at_ms",
+            "$rev_delta",
+        ]),
+    })
+    let _ = sql_exec(true, stmts.view_of(), 4096)
+}
+
+test "parse_durable_msg_id and run_error marker round-trip" {
+    assert parse_durable_msg_id("resp_msg_42") == .Some(42)
+    assert parse_durable_msg_id("resp_msg_0").is_none()
+    assert parse_durable_msg_id("resp_abc").is_none()
+    let m = encode_run_error_marker("resp_1", "timeout_error", "request timed out")
+    assert parse_run_error_marker(m) == .Some(("timeout_error", "request timed out"))
+    assert parse_run_error_marker("{\"type\":\"model_swap\"}").is_none()
+}
