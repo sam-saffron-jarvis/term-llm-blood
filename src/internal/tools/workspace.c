@@ -102,7 +102,8 @@ static bool protected(const char *path, bool writing)
     const char *p = path;
     while ((p = strchr(p, '/'))) {
         if (protected_tree(p, "/.config/term-llm") || protected_tree(p, "/.local/state/term-llm") ||
-            (protected_tree(p, "/.local/share/term-llm") && !(chat_bound && primary.path && within(path, primary.path)))) return true;
+            (protected_tree(p, "/.local/share/term-llm") && !(chat_bound && p < path + strlen(primary.path) && // the checkout itself, not a tree inside it
+                protected_tree(p, "/.local/share/term-llm/worktrees") && within(path, primary.path)))) return true;
         ++p;
     }
     return (writing && component(path, ".git")) || component(path, ".ssh") ||

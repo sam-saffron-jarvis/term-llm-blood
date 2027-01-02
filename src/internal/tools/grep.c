@@ -492,8 +492,8 @@ TOOL_HANDLER(grep) {
 #else
 #define GREP_EXCLUDE "--glob"
 #endif
-    argv[n++] = tool_workspace_chat_bound() ? GREP_EXCLUDE "=!**/{.git,.ssh,.gnupg,.aws,.config/term-llm,.local/state/term-llm}" : GREP_EXCLUDE "=!**/" GREP_PROTECTED;
-    argv[n++] = tool_workspace_chat_bound() ? GREP_EXCLUDE "=!**/{.git,.ssh,.gnupg,.aws,.config/term-llm,.local/state/term-llm}/**" : GREP_EXCLUDE "=!**/" GREP_PROTECTED "/**";
+    argv[n++] = GREP_EXCLUDE "=!**/" GREP_PROTECTED;
+    argv[n++] = GREP_EXCLUDE "=!**/" GREP_PROTECTED "/**";
 #undef GREP_PROTECTED
 #undef GREP_EXCLUDE
     size_t options_end = n;
