@@ -480,16 +480,6 @@ static json_t *mutate_op(int step, json_t *arg) {
         if (!id || !owned_search(id, 1))
             return json_pack("{s:b}", "not_found", 1);
     }
-    if (step == 4 && binding) {
-        json_t *pos = json_object_get(arg, "positions");
-        size_t i;
-        json_t *item;
-        json_array_foreach(pos, i, item) {
-            const char *id = getstr(item, "id");
-            if (!id || !owned_search(id, 1))
-                return json_pack("{s:b}", "conflict", 1);
-        }
-    }
     json_t *out = db_web_mutate(db, step, arg);
     if (!out)
         return NULL;
@@ -500,19 +490,13 @@ static json_t *mutate_op(int step, json_t *arg) {
             return json_pack("{s:b}", "not_found", 1);
         }
     }
-    if (step == 3 && binding) {
-        json_t *cur = json_object_get(out, "current");
-        for (size_t i = json_array_size(cur); i > 0; --i) {
-            const char *id = getstr(json_array_get(cur, i - 1), "id");
-            if (!id || !owned_search(id, 1))
-                json_array_remove(cur, i - 1);
-        }
-        json_t *states = json_object_get(out, "states");
-        const char *key;
-        json_t *val;
-        json_object_foreach(states, key, val) {
-            if (!owned_search(key, 1))
-                json_object_set_new(states, key, json_integer(0));
+    if (step == 3) {
+        json_t *b = json_pack("{s:b,s:s,s:s,s:s}", "active", binding != NULL,
+                              "agent", bound("agent"), "root", bound("root"), "workspace", bound("workspace"));
+        if (!b || json_object_set_new(out, "bound", b)) {
+            json_decref(b);
+            json_decref(out);
+            return NULL;
         }
     }
     return out;

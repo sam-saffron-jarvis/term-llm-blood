@@ -470,6 +470,7 @@ static void receive(struct evhttp_request *r,void *opaque){
     const char *upload_owner=web && *secret && !strcmp(path,"/uploads") &&
         json_is_true(json_object_get(config,"uploads"))?setting("upload_owner"):NULL;
     int recovery=web && (state || approval || !strncmp(path,"/v1/responses/",14));
+    int meta_patch=web && cmd==EVHTTP_REQ_PATCH && (!strcmp(path,"/v1/sessions/pinned-order") || (!strncmp(path,"/v1/sessions/",13) && !strchr(path+13,'/')));
     int priority=recovery && (!state || cmd==EVHTTP_REQ_GET);
     // Reserve extended methods for route-specific Allow responses.
     if(!health && !completion && !metadata && !recovery && !upload_owner && !(cmd&WEB_METHODS) && (web||jobs))return evhttp_send_error(r,501,NULL);
@@ -529,7 +530,7 @@ static void receive(struct evhttp_request *r,void *opaque){
         return method_error(r,"GET");
     }
     if(writing && !pending)return error_json(r,503);
-    if((pending||run_busy)&&!read&&!(run_busy&&priority))return error_json(r,409);
+    if((pending||run_busy)&&!read&&!(run_busy&&(priority||meta_patch)))return error_json(r,409);
     if(completion && !completion_json(in))return error_json(r,415);
     struct evbuffer *input=evhttp_request_get_input_buffer(r);size_t len=evbuffer_get_length(input);
     if(approval&&len>4096)return error_json(r,413);
@@ -578,7 +579,7 @@ static void receive(struct evhttp_request *r,void *opaque){
     // the same run queue (never a second response, mutation, or event feed).
     int metadata_read=web && cmd==EVHTTP_REQ_GET && !len &&
         (startup_read(path,query,sid) || (json_is_true(json_object_get(config,"approvals")) && strcmp(path,"/v1/events")));
-    if(run_busy&&(priority||bootstrap||metadata_read))return run_enqueue(r,req);
+    if(run_busy&&(priority||bootstrap||metadata_read||meta_patch))return run_enqueue(r,req);
     char *encoded=json_dumps(req,JSON_COMPACT);json_decref(req);
     if(!encoded)return error_json(r,503);
     if(pending||run_busy){
