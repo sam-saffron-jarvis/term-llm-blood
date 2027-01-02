@@ -412,16 +412,18 @@ pub fn get_fragment(db: str, agent: str, path: str) -> Result<Option<Fragment>, 
     .Ok(.Some(frags[0].clone()))
 }
 
-pub fn create_fragment(db: str, agent: str, path: str, content: str, source: str) -> Result<str, str>
+pub fn create_fragment_with_time(db: str, agent: str, path: str, content: str, source: str, created_at: str, updated_at: str) -> Result<str, str>
 needs { SqlNative, std.sys.Clock, std.sys.Random } {
     let ag = agent.trim()
     let p = path.trim()
     let src = if source.trim().is_empty() { "mine" } else { source.trim() }
     let id = new_uuid()
-    let ts = now_rfc3339()
+    let now_ts = now_rfc3339()
+    let c_ts = if created_at.trim().is_empty() { now_ts.clone() } else { created_at.trim() }
+    let u_ts = if updated_at.trim().is_empty() { c_ts.clone() } else { updated_at.trim() }
     let s1 = SqlStmt {
         sql: "INSERT INTO memory_fragments(id, agent, path, content, source, created_at, updated_at, decay_score, pinned) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1.0, 0)",
-        params_json: "[${std.json.encode(id)},${std.json.encode(ag)},${std.json.encode(p)},${std.json.encode(content)},${std.json.encode(src)},${std.json.encode(ts)},${std.json.encode(ts)}]",
+        params_json: "[${std.json.encode(id)},${std.json.encode(ag)},${std.json.encode(p)},${std.json.encode(content)},${std.json.encode(src)},${std.json.encode(c_ts)},${std.json.encode(u_ts)}]",
     }
     let s2 = SqlStmt {
         sql: "INSERT INTO memory_fts(rowid, id, agent, path, content) SELECT rowid, id, agent, path, content FROM memory_fragments WHERE id = ?1",
@@ -429,6 +431,11 @@ needs { SqlNative, std.sys.Clock, std.sys.Random } {
     }
     let _ = sql_batch(db, "memory_rw", [s1, s2], 65536)?
     .Ok(move id)
+}
+
+pub fn create_fragment(db: str, agent: str, path: str, content: str, source: str) -> Result<str, str>
+needs { SqlNative, std.sys.Clock, std.sys.Random } {
+    create_fragment_with_time(db, agent, path, content, source, "", "")
 }
 
 /// Update an existing fragment by (agent, path). Returns (id, updated).
@@ -677,6 +684,35 @@ priv fn decode_col_str(raw: str, col: str) -> Result<Vec<str>, str> fails { std.
     let out: Vec<str> = []
     while (cur.next_elem()?) is .Some(row) { out.push(json_str_or(row, col)) }
     .Ok(move out)
+}
+
+pub fn list_images(db: str, agent: str, limit: i64, offset: i64) -> Result<Vec<ImageRecord>, str> needs { SqlNative } {
+    let lim = if limit <= 0 { 20 } else { limit }
+    let off = if offset < 0 { 0 } else { offset }
+    let ag = agent.trim()
+    let sql = if ag.is_empty() {
+        "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images ORDER BY created_at DESC LIMIT ?1 OFFSET ?2"
+    } else {
+        "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images WHERE agent = ?1 ORDER BY created_at DESC LIMIT ?2 OFFSET ?3"
+    }
+    let params = if ag.is_empty() {
+        "[$lim,$off]"
+    } else {
+        "[${std.json.encode(ag)},$lim,$off]"
+    }
+    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
+    decode_images_json(res[0].rows_json) catch { _ => .Err("decode images failed") }
+}
+
+pub fn search_images(db: str, query: str, agent: str, limit: i64) -> Result<Vec<ImageRecord>, str> needs { SqlNative } {
+    let lim = if limit <= 0 { 10 } else { limit }
+    let fts_q = build_fts_query(query)
+    if fts_q.is_empty() { return .Ok([]) }
+    let ag = agent.trim()
+    let sql = "SELECT g.id, g.agent, g.session_id, g.prompt, g.output_path, g.mime_type, g.provider, g.width, g.height, g.file_size, g.created_at FROM generated_images_fts f JOIN generated_images g ON g.rowid = f.rowid WHERE generated_images_fts MATCH ?1 AND (?2 = '' OR g.agent = ?2) ORDER BY rank LIMIT ?3"
+    let params = "[${std.json.encode(fts_q)},${std.json.encode(ag)},$lim]"
+    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
+    decode_images_json(res[0].rows_json) catch { _ => .Err("decode image search failed") }
 }
 
 pub fn list_images_since(db: str, agent: str, since_rfc3339: str) -> Result<Vec<ImageRecord>, str> needs { SqlNative } {

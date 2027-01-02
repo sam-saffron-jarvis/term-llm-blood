@@ -490,7 +490,7 @@ safety checks or change which operations require approval.
 | `serve proxy` | `--debug-payload-dir`, `--debug-payload-max-bytes`, `--debug-payload-max-total-bytes`, `--passkey-bootstrap-token-file`, `--passkey-recovery-token-file`, `--public-url`. |
 | `config`, `agents`, `skills` | Config: `edit`, `reset`, `edit-mcp`. Agents: `new`, `edit`, `copy`, `path`, `get`, `set`, `clear`, `export`, `import` and `--local`. Skills: `new`, `edit`, `copy`, `path`, `validate`, `browse`, `update`, `add` and `--local`, `--source`. |
 | `sessions`, `mcp` | Sessions: `delete`, `share`, `reset`, `name`, `tag`, `untag`, `browse`, `autotitle`, `export gist`, and `list --status` / `--tag`. MCP: `browse`, `login`, `logout`, upstream OAuth `status`, and registry resolution in `add`. |
-| `memory` | `freshen`, `images`, `fragments sync`; `search --embed-provider`; `mine --insights` and `mine --embed` / `--embed-provider` (default `--embed` warns on stderr and skips; `--insights` and `--embed-provider` fail before calling a provider). |
+| `memory` | `search --embed-provider`; `mine --insights` and `mine --embed` / `--embed-provider` (default `--embed` warns on stderr and skips; `--insights` and `--embed-provider` fail before calling a provider). |
 | `usage`, `doctor` | Usage: `--days`, `--daily`, `--copilot-scope`, `--copilot-entity`, `--year`, `--month`, `--day`, `--copilot-model`, `--copilot-product`, `--copilot-user`, `--copilot-org`, `--copilot-enterprise`, `--copilot-cost-center`. Doctor: `--fix`, `--yes` (`-y`). |
 
 Blood-only compatibility entries are intentionally hidden: root `--config`
