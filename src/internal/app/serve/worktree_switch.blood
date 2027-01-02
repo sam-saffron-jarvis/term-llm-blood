@@ -1,0 +1,241 @@
+namespace app.serve
+
+// POST /v1/worktrees/switch and POST /v1/projects/{id}/worktrees/switch.
+// Go: internal/app/serve/serve_worktrees.go (handleWorktreeSwitch).
+
+pub struct WorktreeSessionRow {
+    pub id: str = "",
+    pub number: i64 = 0,
+    pub name: str = "",
+    pub summary: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub cwd: str = "",
+    pub worktree_dir: str = "",
+    pub project_id: str = "",
+    pub status: str = "active",
+    pub created_at: str = "",
+    pub updated_at: str = "",
+}
+
+priv fn decode_worktree_dir_body(body: str) -> Result<str, str> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err("invalid JSON body") }
+    let dir = ""
+    try {
+        let docs = std.json.Cursor.new(trimmed)
+        let .Some(root) = docs.next_doc()? else { return .Err("invalid JSON body") }
+        if root.kind()? != .Object { return .Err("invalid JSON body") }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            if val.kind()? == .Null { continue }
+            if key == "dir" { dir = val.as_str()? }
+        }
+        .Ok(dir)
+    } catch {
+        _ => .Err("invalid JSON body")
+    }
+}
+
+pub fn load_worktree_session(sid: str) -> Result<Option<WorktreeSessionRow>, str> needs { image.Native } {
+    if sid.trim().is_empty() { return .Ok(.None) }
+    let probe = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql: "SELECT 1" }], 4096)?
+    let (own_clause, own_params) = app.serve.sessions.ownership_sql(probe.bound, "s", 2)
+    let params: Vec<str> = [std.json.encode(sid)]
+    for p in own_params { params.push(p.clone()) }
+    let sql = "SELECT s.id, COALESCE(s.number, 0) AS number, COALESCE(s.name, '') AS name, COALESCE(s.summary, '') AS summary, COALESCE(NULLIF(s.provider_key, ''), s.provider, '') AS provider, COALESCE(s.model, '') AS model, COALESCE(s.cwd, '') AS cwd, COALESCE(s.worktree_dir, '') AS worktree_dir, COALESCE(s.project_id, '') AS project_id, COALESCE(s.status, 'active') AS status, COALESCE(db_timestamp(s.created_at), '') AS created_at, COALESCE(db_timestamp(s.updated_at), '') AS updated_at FROM main.sessions s WHERE s.id = ?1${own_clause} LIMIT 1"
+    let batch = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt {
+        sql,
+        params_json: app.serve.sessions.sql_params_json(params.view_of()),
+    }], 32768)?
+    if batch.results.is_empty() { return .Err("failed to load session") }
+    try {
+        let arr = std.json.Cursor.new(batch.results[0].rows_json)
+        if arr.kind()? != .Array { return .Err("decode session: expected array") }
+        let .Some(row) = arr.next_elem()? else { return .Ok(.None) }
+        .Ok(.Some(WorktreeSessionRow {
+            id: app.serve.sessions.sql_row_str(row, "id"),
+            number: app.serve.sessions.sql_row_i64(row, "number"),
+            name: app.serve.sessions.sql_row_str(row, "name"),
+            summary: app.serve.sessions.sql_row_str(row, "summary"),
+            provider: app.serve.sessions.sql_row_str(row, "provider"),
+            model: app.serve.sessions.sql_row_str(row, "model"),
+            cwd: app.serve.sessions.sql_row_str(row, "cwd"),
+            worktree_dir: app.serve.sessions.sql_row_str(row, "worktree_dir"),
+            project_id: app.serve.sessions.sql_row_str(row, "project_id"),
+            status: app.serve.sessions.sql_row_str(row, "status", "active"),
+            created_at: app.serve.sessions.sql_row_str(row, "created_at"),
+            updated_at: app.serve.sessions.sql_row_str(row, "updated_at"),
+        }))
+    } catch {
+        _ => .Err("decode session failed")
+    }
+}
+
+pub fn session_has_active_run(sid: str, active_sid: str) -> Result<bool, str> needs { image.Native, std.sys.Clock } {
+    if sid.is_empty() { return .Ok(false) }
+    if active_sid == sid { return .Ok(true) }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let batch = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt {
+        sql: "SELECT 1 AS active FROM main.serve_response_lifecycle WHERE session_id = ?1 AND state IN ('running', 'awaiting_input') AND lease_expires_at > ?2 LIMIT 1",
+        params_json: "[${std.json.encode(sid)}, $now_ms]",
+    }], 4096)?
+    if batch.results.is_empty() { return .Err("failed to query active response") }
+    try {
+        let arr = std.json.Cursor.new(batch.results[0].rows_json)
+        if arr.kind()? != .Array { return .Err("decode active response: expected array") }
+        .Ok(arr.next_elem()?.is_some())
+    } catch {
+        _ => .Err("decode active response failed")
+    }
+}
+
+pub fn encode_worktree_session(s: WorktreeSessionRow) -> str {
+    let out = "{\"id\":${std.json.encode(s.id)}"
+    if s.number != 0 { out.push(",\"number\":${s.number}") }
+    if !s.name.is_empty() { out.push(",\"name\":${std.json.encode(s.name)}") }
+    if !s.summary.is_empty() { out.push(",\"summary\":${std.json.encode(s.summary)}") }
+    if !s.provider.is_empty() { out.push(",\"provider\":${std.json.encode(s.provider)}") }
+    if !s.model.is_empty() { out.push(",\"model\":${std.json.encode(s.model)}") }
+    if !s.cwd.is_empty() { out.push(",\"cwd\":${std.json.encode(s.cwd)}") }
+    if !s.worktree_dir.is_empty() { out.push(",\"worktree_dir\":${std.json.encode(s.worktree_dir)}") }
+    if !s.project_id.is_empty() { out.push(",\"project_id\":${std.json.encode(s.project_id)}") }
+    if !s.status.is_empty() { out.push(",\"status\":${std.json.encode(s.status)}") }
+    if !s.created_at.is_empty() { out.push(",\"created_at\":${std.json.encode(s.created_at)}") }
+    if !s.updated_at.is_empty() { out.push(",\"updated_at\":${std.json.encode(s.updated_at)}") }
+    out.push("}")
+    out
+}
+
+pub fn switch_session_workspace_db(sid: str, project_id: str, cwd: str, worktree_dir: str) -> Result<WorktreeSessionRow, str>
+needs { image.Native } {
+    let params = app.serve.sessions.sql_params_json([
+        std.json.encode(cwd),
+        std.json.encode(worktree_dir),
+        std.json.encode(sid),
+        std.json.encode(project_id),
+    ])
+    let batch = app.serve.sessions.sql_exec(true, [app.serve.sessions.SqlStmt {
+        sql: "UPDATE main.sessions SET cwd = ?1, worktree_dir = ?2, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?3 AND COALESCE(project_id, '') = ?4",
+        params_json: params,
+    }])?
+    if batch.results.is_empty() || batch.results[0].changes == 0 {
+        return .Err("could not switch the conversation workspace")
+    }
+    match load_worktree_session(sid)? {
+        .Some(s) => .Ok(move s),
+        .None => .Err("could not reload switched session"),
+    }
+}
+
+pub fn handle_worktree_switch_for_root(
+    req: Request,
+    root_res: Result<str, str>,
+    active_sid: str,
+    projects_enabled: bool,
+    sessions_enabled: bool,
+    scoped_project: bool,
+) needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if req.method != "POST" {
+        send_allow("POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+        return
+    }
+    let .Ok(root) = root_res else {
+        send(409, app.serve.sessions.openai_error("invalid_request_error", "not a git repository"))
+        return
+    }
+    let sid = req.sid.trim()
+    if sid.is_empty() || !sessions_enabled {
+        send(400, app.serve.sessions.openai_error("invalid_request_error", "session id is required"))
+        return
+    }
+    let req_dir = match decode_worktree_dir_body(req.body) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send(400, app.serve.sessions.openai_error("invalid_request_error", msg))
+            return
+        },
+    }
+    let sess = match load_worktree_session(sid) {
+        .Ok(.Some(s)) => move s,
+        .Ok(.None) => {
+            send(404, app.serve.sessions.openai_error("not_found_error", "session not found"))
+            return
+        },
+        .Err(_) => {
+            send(500, app.serve.sessions.openai_error("server_error", "failed to load session"))
+            return
+        },
+    }
+    if scoped_project {
+        if sess.project_id.trim().is_empty() {
+            send(409, app.serve.sessions.openai_error("conflict_error", "session is not bound to a project"))
+            return
+        }
+        let proj = match get_project_db(sess.project_id) {
+            .Ok(.Some(p)) => move p,
+            .Ok(.None) => {
+                send(409, app.serve.sessions.openai_error("conflict_error", "session belongs to a different project"))
+                return
+            },
+            .Err(_) => {
+                send(500, app.serve.sessions.openai_error("server_error", "failed to load project"))
+                return
+            },
+        }
+        if !same_serve_path(proj.canonical_dir, root) {
+            send(409, app.serve.sessions.openai_error("conflict_error", "session belongs to a different project"))
+            return
+        }
+    } else if projects_enabled || !sess.project_id.is_empty() || (sess.worktree_dir.is_empty() && !sess.cwd.is_empty() && !same_serve_path(sess.cwd, root)) {
+        send(409, app.serve.sessions.openai_error("conflict_error", "session belongs to a different workspace"))
+        return
+    } else if !sess.worktree_dir.is_empty() {
+        if managed_worktree_for_root(root, sess.worktree_dir).is_err() {
+            send(409, app.serve.sessions.openai_error("conflict_error", "session belongs to a different workspace"))
+            return
+        }
+    }
+    let target_dir = root.clone()
+    let worktree_dir = ""
+    let target_wt: Option<worktree.Checkout> = .None
+    if !req_dir.trim().is_empty() {
+        let wt = match managed_worktree_for_root(root, req_dir) {
+            .Ok(v) => move v,
+            .Err(msg) => {
+                send(400, app.serve.sessions.openai_error("invalid_request_error", msg))
+                return
+            },
+        }
+        target_dir = wt.dir.clone()
+        worktree_dir = wt.dir.clone()
+        target_wt = .Some(move wt)
+    }
+    if same_serve_path(sess.cwd, target_dir) && same_serve_path(sess.worktree_dir, worktree_dir) {
+        send(200, "{\"session\":${encode_worktree_session(sess)},\"worktree_dir\":${std.json.encode(worktree_dir)},\"cwd\":${std.json.encode(target_dir)}}")
+        return
+    }
+    match session_has_active_run(sid, active_sid) {
+        .Ok(true) => {
+            send(409, app.serve.sessions.openai_error("conflict_error", "cannot switch worktrees while a response is active"))
+            return
+        },
+        .Ok(false) => {},
+        .Err(_) => {
+            send(500, app.serve.sessions.openai_error("server_error", "failed to check active response"))
+            return
+        },
+    }
+    let persisted = match switch_session_workspace_db(sid, sess.project_id, target_dir, worktree_dir) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send(409, app.serve.sessions.openai_error("conflict_error", msg))
+            return
+        },
+    }
+    if target_wt is .Some(wt) {
+        let _ = worktree.touch(wt)
+    }
+    send(200, "{\"session\":${encode_worktree_session(persisted)},\"worktree_dir\":${std.json.encode(worktree_dir)},\"cwd\":${std.json.encode(target_dir)}}")
+}

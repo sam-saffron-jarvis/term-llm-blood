@@ -415,7 +415,7 @@ static char *agent_limits(const char *op,json_t *req,int mode,const char **err) 
 static char *internal_request(const char *op,json_t *req,int mode,const char **err) {
     if (!strcmp(op, "chat_workspace_bind")) {
         const char *path = local_text(req, "path");
-        if (mode || !path || json_object_size(req) != 1 || !isatty(STDIN_FILENO)) return NULL;
+        if (mode || !path || json_object_size(req) != 1) return NULL;
         return tool_workspace_chat_bind(path, err) ? strdup("ok") : NULL;
     }
     // Set by the terminal adapter, not a provider-facing tool or argument.

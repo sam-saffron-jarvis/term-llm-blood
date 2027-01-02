@@ -145,7 +145,7 @@ priv fn session_workspace(sid: str) -> Option<SessionWorkspaceRow> needs { image
     .Some(move row)
 }
 
-priv fn resolve_mention_search_root(sid: str, requested_worktree: str) -> Result<str, str>
+pub fn resolve_mention_search_root(sid: str, requested_worktree: str) -> Result<str, str>
 needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
     let cwd = std.sys.cwd() ?? return .Err("resolve server project root failed")
     let base = canonical_serve_path(cwd)?
@@ -241,8 +241,8 @@ priv fn encode_mention_response(
     out
 }
 
-pub fn handle_mentions_search(req: Request, provider_name: str, model_name: str)
-needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+pub fn handle_mentions_search(req: Request, provider_name: str, model_name: str, projects_enabled: bool = false, sessions_enabled: bool = true)
+needs { image.Native, mcp.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
     if req.method != "POST" {
         send_allow("POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
         return
@@ -302,11 +302,25 @@ needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } 
             }
         }
         if !model_only {
-            let root_res = resolve_mention_search_root(req.sid, mreq.worktree_dir)
+            let root_res: Result<str, app.serve.sessions.WorkspaceErr> = if projects_enabled || !mreq.project_id.trim().is_empty() {
+                match app.serve.sessions.resolve_workspace_readonly(req.sid, mreq.project_id, mreq.no_project, mreq.worktree_dir, projects_enabled, sessions_enabled) {
+                    .Ok(ws) => .Ok(ws.dir),
+                    .Err(werr) => .Err(werr),
+                }
+            } else {
+                match resolve_mention_search_root(req.sid, mreq.worktree_dir) {
+                    .Ok(dir) => .Ok(dir),
+                    .Err(msg) => .Err(app.serve.sessions.WorkspaceErr { status: 400, message: msg }),
+                }
+            }
             match root_res {
-                .Err(msg) => {
+                .Err(werr) => {
                     if model_items.is_empty() && !models_pending {
-                        send(400, app.serve.sessions.openai_error("invalid_request_error", msg))
+                        if !werr.code.is_empty() {
+                            app.serve.sessions.send_workspace_error(werr)
+                        } else {
+                            send(werr.status, app.serve.sessions.openai_error("invalid_request_error", werr.message))
+                        }
                         return
                     }
                 },

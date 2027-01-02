@@ -104,15 +104,19 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         return
     }
     if req.path == "/v1/mentions/search" {
-        handle_mentions_search(req, name, model)
+        handle_mentions_search(req, name, model, projects_enabled, cfg.sessions_enabled)
         return
     }
     if req.path == "/v1/worktrees" {
-        handle_worktrees(req, startup_git_root, cfg.sessions_enabled)
+        handle_worktrees(req, startup_git_root, app.serve.sessions.active_session_id(runs), cfg.sessions_enabled)
         return
     }
     if req.path == "/v1/worktrees/diff" {
         handle_worktree_diff(req, startup_git_root)
+        return
+    }
+    if req.path == "/v1/worktrees/switch" {
+        handle_worktree_switch_for_root(req, startup_git_root, app.serve.sessions.active_session_id(runs), projects_enabled, cfg.sessions_enabled, false)
         return
     }
     if req.path == "/v1/project-directories" {
@@ -128,7 +132,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         return
     }
     if req.path.starts_with("/v1/projects/") {
-        handle_project_by_id(req, projects_enabled, cfg.sessions_enabled)
+        handle_project_by_id(req, projects_enabled, app.serve.sessions.active_session_id(runs), cfg.sessions_enabled)
         return
     }
     if req.path == "/v1/attention" {
@@ -197,13 +201,36 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
             send_allow("GET", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
             return
         }
-        send(200, app.serve.webagents.session_skills_json(agents_state.canonical_cfg))
+        let wt_vals = query_values(req.query, "worktree_dir")
+        let req_wt = if wt_vals.is_empty() { "" } else { wt_vals[0].trim().clone() }
+        let pid_vals = query_values(req.query, "project_id")
+        let req_pid = if pid_vals.is_empty() { "" } else { pid_vals[0].trim().clone() }
+        let np_vals = query_values(req.query, "no_project")
+        let req_no_proj = !np_vals.is_empty() && (np_vals[0] == "true" || np_vals[0] == "1")
+        let skill_dir = if projects_enabled || !req_pid.is_empty() {
+            match app.serve.sessions.resolve_workspace_readonly("", req_pid, req_no_proj, req_wt, projects_enabled, cfg.sessions_enabled) {
+                .Ok(ws) => move ws.dir,
+                .Err(werr) => {
+                    app.serve.sessions.send_workspace_error(werr)
+                    return
+                },
+            }
+        } else if !req_wt.is_empty() {
+            match resolve_mention_search_root("", req_wt) {
+                .Ok(d) => move d,
+                .Err(msg) => {
+                    send(400, app.serve.sessions.openai_error("invalid_request_error", msg))
+                    return
+                },
+            }
+        } else { "" }
+        send(200, app.serve.webagents.session_skills_json(agents_state.canonical_cfg, skill_dir))
         return
     }
     if req.method == "GET" {
         if req.path == "/v1/health" { send(200,"{\"status\":\"ok\"}"); return }
         if req.path == "/v1/events" { send(1000,"id: 0\nevent: ready\ndata: {\"v\":1,\"instance_id\":\"local\",\"latest_sequence\":0,\"heartbeat_ms\":10000,\"replay_limit\":0}\n\n"); return }
-        if req.path == "/v1/capabilities" && agents_state.pinned.is_some() { send(200,app.serve.uploads.capabilities()); return }
+        if req.path == "/v1/capabilities" && agents_state.pinned.is_some() { send(200,app.serve.uploads.capabilities(projects_enabled)); return }
         if req.path.starts_with("/v1/sessions/") && req.path.ends_with("/skills") {
             let sid = req.path[13..req.path.len() - 7]
             if !sid.is_empty() && !sid.contains("/") {
@@ -212,7 +239,14 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
                         send(403, app.serve.sessions.openai_error("permission_error", "session_id header does not match the requested session"))
                         return
                     }
-                    send(200, app.serve.webagents.session_skills_json(agents_state.canonical_cfg))
+                    let skill_dir = match app.serve.sessions.resolve_session_skills_dir(chat, projects_enabled, cfg.sessions_enabled) {
+                        .Ok(d) => move d,
+                        .Err(werr) => {
+                            app.serve.sessions.send_workspace_error(werr)
+                            return
+                        },
+                    }
+                    send(200, app.serve.webagents.session_skills_json(agents_state.canonical_cfg, skill_dir))
                 } else {
                     if req.sid.is_empty() || req.sid != sid {
                         send(403, app.serve.sessions.openai_error("permission_error", "session_id header does not match the requested session"))
@@ -231,7 +265,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         let agent = if agents_state.pinned is .Some(p) { p.key.clone() } else { "" }
         let data = if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" {
             app.serve.sessions.query(req,.None,runs.approval_default,runs.approval_effective,runs.guardian_available)
-        } else { agent_read(req.path,name,model,agent,agents_state.pinned.is_some(),runs.display,agents_state.catalog_json) }
+        } else { agent_read(req.path,name,model,agent,agents_state.pinned.is_some(),runs.display,agents_state.catalog_json,projects_enabled) }
         if !data.is_empty() { send(200,data); return }
         send(404,"{\"error\":{\"message\":\"Not found\"}}")
         return
@@ -485,6 +519,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
         guardian_available,
         response_timeout_ns,
         sessions_enabled: cfg.sessions_enabled,
+        projects_enabled,
         web_push_key_id: if web_push.public_key.is_empty() { "" } else { web_push_key_id(web_push.public_key) },
         store_path: store_path.clone(),
     }
