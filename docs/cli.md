@@ -482,7 +482,7 @@ safety checks or change which operations require approval.
 | Command or area | Go surface not registered in Blood |
 | --- | --- |
 | Root | `agy-login`, `audio`, `auth`, `benchmark`, `classify`, `contain`, `debug-log`, `extensions`, `lifecycle`, `live`, `music`, `notify`, `pprof`, `process`, `proxy` (native client connector), `service`, `setup`, `upgrade`, `video`; `--debug-raw`, `--cpuprofile`, `--memprofile`, `--pprof`. |
-| `ask`, `chat` | Shared: `--debug`, `--read-dir`, `--write-dir`, `--shell-allow`, `--allow-project-skill-tools`. Ask: `--persistent`, `--progressive`, `--stop-when`, `--continue-with`, `--fast`, `--user`, `--session-origin`. Chat: `--auto-send`, `--text`, `--user`. |
+| `ask`, `chat` | All Go flags are registered (`--debug`, `--read-dir`, `--write-dir`, `--shell-allow`, `--allow-project-skill-tools`, `--fast`, `--user`, `--session-origin`, `--persistent`, `--progressive`, `--stop-when`, `--continue-with`, `--auto-send`, `--text`). Ask `--persistent` (Astra 6.3) and `--progressive` validate flags and fail closed until those engines are ported. |
 | `exec`, `edit`, `loop` | Flags are registered; local tool/MCP/search execution loops are not yet wired into `exec`/`edit`/`loop` (non-empty tool/MCP/search flags fail closed). |
 | `swarm` | `--read-dir`, `--write-dir`: local directory tools are unavailable. |
 | `image` and `models` | Image: `--operation`, `--edit-model`, `--width`, `--height`, `--steps`, `--cfg-scale`, `--negative-prompt`, `--safe-mode`, `--scale`, `--enhance`, `--enhance-prompt`, `--enhance-creativity`, `--replication`. Models: `--type`. |

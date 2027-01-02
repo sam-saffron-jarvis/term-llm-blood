@@ -99,7 +99,7 @@ class HelpTests(unittest.TestCase):
         ):
             with self.subTest(token=token):
                 self.assertIn(token, help_text)
-        for unsupported in (b"--progressive ", b"--no-spinner", b"--trace"):
+        for unsupported in (b"--no-spinner", b"--trace"):
             with self.subTest(unsupported=unsupported):
                 self.assertNotIn(unsupported, help_text)
         invalid = self.run_cli("ask", "--no-session", "--resume=#1", "question")

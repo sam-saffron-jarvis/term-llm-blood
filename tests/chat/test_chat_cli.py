@@ -192,7 +192,7 @@ class HelpTopicTests(ChatCliCase):
                         "--approval", "Shift+Tab", "--tools", "/inspect", "--mcp", "Ctrl+T",
                         "--yolo", "Ctrl+R", "Ctrl+S", "/compact", "/handover", "/reload"):
             self.assertIn(control, text)
-        for unsupported in ("--worktree", "--json", "--debug", "--auto-pick", "--shell", "--no-spinner"):
+        for unsupported in ("--worktree", "--json", "--auto-pick", "--shell ", "--no-spinner"):
             self.assertNotIn(unsupported, text)
         self.assertFalse(text.endswith("\n\n"), repr(text[-40:]))
         (poison / "config.yaml").write_text("{}\n", encoding="utf-8")

@@ -52,6 +52,37 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
     }
+    flags.user = match validate_cli_user(flags.user, flags.user_set) {
+        .Ok(v) => v,
+        .Err(message) => return cmd.cli_error(message),
+    }
+    if flags.persistent && flags.progressive {
+        return cmd.cli_error("--persistent requires one root turn, not --progressive")
+    }
+    let stop_when = flags.stop_when.trim()
+    let continue_with = flags.continue_with.trim()
+    if !flags.progressive {
+        if !stop_when.is_empty() { return cmd.cli_error("--stop-when requires --progressive") }
+        if !continue_with.is_empty() { return cmd.cli_error("--continue-with requires --progressive") }
+    } else {
+        let effective_stop = if !stop_when.is_empty() {
+            stop_when.clone()
+        } else if !flags.timeout.is_empty() {
+            "timeout"
+        } else {
+            "done"
+        }
+        if effective_stop != "done" && effective_stop != "timeout" {
+            return cmd.cli_error("invalid --stop-when ${std.json.encode(stop_when)}")
+        }
+        if !continue_with.is_empty() && effective_stop != "timeout" {
+            return cmd.cli_error("--continue-with requires --stop-when timeout")
+        }
+        return cmd.cli_error("--progressive execution is not yet supported in Blood")
+    }
+    if flags.persistent {
+        return cmd.cli_error("--persistent requires an Astra 6.3 provider/model")
+    }
     if resume.is_some() && (!flags.agent.is_empty() || flags.skills.is_some()) {
         return cmd.cli_error("cannot select an agent or skills with --resume; start a fresh ask")
     }
@@ -312,6 +343,15 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     // whitespace, which can change the resolved parent model from config.
     let route = if child { args[4].clone() } else { ask.provider.clone() }
     let selected_model = if child { "" } else { ask.model.clone() }
+    if !child && flags.fast {
+        let base_provider = llm.factory.provider_name(effective, route)
+        let (fast_prov, fast_model) = match llm.factory.fast_target(effective, base_provider) {
+            .Ok(pair) => pair,
+            .Err(message) => return cmd.cli_error(message),
+        }
+        route = fast_prov
+        selected_model = fast_model
+    }
     let model = match config.resolve_model(effective, route, selected_model) {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
@@ -353,7 +393,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             .Err(msg) => return setup_error(flags, msg),
         }
     } else if provider != "ollama" {
-        match llm.factory.open(path,provider,model,!ask.provider.is_empty(),true) {
+        match llm.factory.open(path,provider,model,!ask.provider.is_empty() || flags.fast,true) {
             .Ok(v) => v,
             .Err(msg) => return cmd.cli_error(msg),
         }
@@ -361,6 +401,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     defer { mcp.close(); let _ = mcp.Native.local_close(); codemode.reset() }
     let handover = llm.engine.RefusalHandover.none()
     if !child {
+        for pat in flags.shell_allow { flags.shell.patterns.push(pat.clone()) }
         // Ordinary --tools=read_file also needs the workspace executor. Keep the
         // separate child reader path, whose ceiling cannot include this tool.
         if flags.allow_read {
@@ -394,12 +435,31 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             .Ok(v) => v,
             .Err(e) => return cmd.cli_error(e),
         }
+        let extra_reads: Vec<str> = []
+        for d in flags.read_dirs { extra_reads.push(d.clone()) }
+        for d in flags.write_dirs { extra_reads.push(d.clone()) }
         if profile_policy is .Some(profile) {
             match limit_host(profile) {
                 .Ok(warnings) => for line in warnings { std.sys.Stdio.eprintln(line) },
                 .Err(e) => return cmd.cli_error(e),
             }
+            if !extra_reads.is_empty() {
+                let merged = profile.run.read_dirs.clone()
+                for d in extra_reads { merged.push(d.clone()) }
+                match tools.workspace_apply_reads(merged, profile.run.workspace_none) {
+                    .Ok(failed) => if failed != "[]" { std.sys.Stdio.eprintln("warning: read-dir not available: $failed") },
+                    .Err(e) => return cmd.cli_error(e),
+                }
+            }
+        } else if !extra_reads.is_empty() {
+            match tools.workspace_apply_reads(extra_reads, false) {
+                .Ok(failed) => if failed != "[]" { std.sys.Stdio.eprintln("warning: read-dir not available: $failed") },
+                .Err(e) => return cmd.cli_error(e),
+            }
         }
+    }
+    if flags.debug && !child {
+        std.sys.Stdio.eprintln("[debug] ask provider=$provider model=$model")
     }
     if setup_check(watcher) is .Err(message) { return setup_error(flags, message) }
     if !child {
