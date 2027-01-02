@@ -30,7 +30,18 @@ needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Cloc
     .Ok(())
 }
 
-priv fn consult(watcher: std.sys.SignalWatcher,mut s: app.chat.State,body: str,chat: bool) -> Result<Reply,str>
+priv fn pump_web_runs(mut web_runs: Option<app.serve.sessions.Runs>) -> Result<bool,str>
+needs { image.Native, std.sys.Clock } {
+    let moved = std.mem.replace<Option<app.serve.sessions.Runs>>(mut web_runs, .None)
+    if (move moved) is .Some(runs) {
+        let alive = app.serve.sessions.pump(mut runs)
+        web_runs = .Some(move runs)
+        if !alive { return .Err("cancelled") }
+    }
+    .Ok(true)
+}
+
+priv fn consult(watcher: std.sys.SignalWatcher,mut s: app.chat.State,body: str,chat: bool,mut web_runs: Option<app.serve.sessions.Runs>) -> Result<Reply,str>
 needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
     let budget = allowance(s)?
     let start = std.sys.Clock.now()
@@ -40,6 +51,7 @@ needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Cloc
         let _ = providers.chatgpt.begin(mut stream,s.guard.base,body,budget)?
         loop {
             let _ = codemode.chat_signal(watcher)?
+            let _ = pump_web_runs(mut web_runs)?
             if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
             let status = image.Native.step(if chat { 1 } else { 0 })
             if status == 1 { return .Err("timeout") }
@@ -48,6 +60,7 @@ needs { image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Cloc
         }
     }
     let _ = codemode.chat_signal(watcher)?
+    let _ = pump_web_runs(mut web_runs)?
     if std.sys.Clock.now()-start >= budget { return .Err("timeout") }
     // A stream can finish with only a tool proposal. Just like an empty text
     // response, it contains no JSON verdict and cannot authorize the action.
@@ -93,7 +106,7 @@ priv fn refuse(mut s: app.chat.State, detail: str) -> Result<str,str> {
     .Err("guardian denied this action: $detail")
 }
 
-priv fn review(watcher: std.sys.SignalWatcher,mut s: app.chat.State,req: str,id: str,chat: bool) -> Result<str,str>
+priv fn review(watcher: std.sys.SignalWatcher,mut s: app.chat.State,req: str,id: str,chat: bool,mut web_runs: Option<app.serve.sessions.Runs>) -> Result<str,str>
 needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
     let pending = pending_evidence(req,id) catch { std.json.Bad { .. } => "" }
     let evidence = guardian_history(s,pending)
@@ -104,7 +117,7 @@ needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser
     let prepared = tools.local_native("guard_start","{\"call\":$req,\"messages\":$evidence}")?
     match s.guard.classifier {
         .None => {
-            let reply = consult(watcher,mut s,prepared,chat)?
+            let reply = consult(watcher,mut s,prepared,chat,mut web_runs)?
             let normal = judge_reply(reply.content)?
             let _ = codemode.chat_signal(watcher)?
             let _ = allowance(s)?
@@ -112,7 +125,7 @@ needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser
         },
         .Some(chosen) => {
             let using = copy_classifier(chosen)
-            classified(watcher,mut s,using,prepared,evidence,budget,chat)
+            classified(watcher,mut s,using,prepared,evidence,budget,chat,mut web_runs)
         },
     }
 }
@@ -127,7 +140,7 @@ priv fn copy_classifier(c: Classifier) -> Classifier {
 // goes to the LLM reviewer when there is one. A broken fallback never
 // overturns a denial and never turns a failure into an allow.
 priv fn classified(watcher: std.sys.SignalWatcher,mut s: app.chat.State,using: Classifier,prepared: str,
-    evidence: str,budget: u64,chat: bool) -> Result<str,str>
+    evidence: str,budget: u64,chat: bool,mut web_runs: Option<app.serve.sessions.Runs>) -> Result<str,str>
 needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
     let parts = prepared.split("\n")
     if parts.len() != 2 { return .Err("invalid review") }
@@ -150,7 +163,7 @@ needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser
     let started = std.sys.Clock.now()
     let outcome: Result<Reply,str> = if parts[0].is_empty() || s.guard.base.is_empty() {
         .Err("guardian could not review this exact action")
-    } else { consult(watcher,mut s,parts[0],chat) }
+    } else { consult(watcher,mut s,parts[0],chat,mut web_runs) }
     second.duration_ms = (std.sys.Clock.now() - started) / 1000000
     match outcome {
         .Err(message) => {
@@ -226,7 +239,8 @@ needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser
     s.guard_event = ""
     s.notice = activity(call.name)
     let _ = tui.chat.draw(mut s)?
-    let result = review(watcher,mut s,req,call.id,true)
+    let no_web: Option<app.serve.sessions.Runs> = .None
+    let result = review(watcher,mut s,req,call.id,true,mut no_web)
     s.notice = ""
     match result {
         .Ok(text) => .Ok(move text),
@@ -244,12 +258,26 @@ pub fn ask(watcher: std.sys.SignalWatcher, out: app.ask.Output, req: str, id: st
 needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
     let s = app.chat.State { model:"", guard:out.flags.guard.clone(), timeout:out.timeout, start:out.start,
         history:[app.chat.Msg {role:"user",text:"",authored:out.flags.guard_user.clone()}] }
-    match review(watcher,mut s,req,id,false) {
+    let no_web: Option<app.serve.sessions.Runs> = .None
+    match review(watcher,mut s,req,id,false,mut no_web) {
         .Ok(text) => { std.sys.Stdio.eprintln(s.guard_event); .Ok(llm.mockprovider.ReplayOutput {text:move text}) },
         .Err(reason) => {
             if review_interrupted(reason) { return .Err("interrupted") }
             let issue = if reason.starts_with("Allowed tool failed:") { reason.clone() } else { guardian_issue(reason) }
             std.sys.Stdio.eprintln(if s.guard_event.is_empty() { issue } else { s.guard_event })
+            .Ok(llm.mockprovider.replay_tool_error(guardian_receipt(reason)))
+        },
+    }
+}
+
+pub fn web(watcher: std.sys.SignalWatcher, mut out: app.ask.Output, req: str, id: str = "") -> Result<llm.mockprovider.ReplayOutput,str>
+needs { classify.transport.Native,image.Native,mcp.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.Signals,std.sys.Tty,std.sys.Stdio, std.os.Libc } {
+    let s = app.chat.State { model:"", guard:out.flags.guard.clone(), timeout:out.timeout, start:out.start,
+        history:[app.chat.Msg {role:"user",text:"",authored:out.flags.guard_user.clone()}] }
+    match review(watcher,mut s,req,id,false,mut out.web_runs) {
+        .Ok(text) => .Ok(llm.mockprovider.ReplayOutput {text:move text}),
+        .Err(reason) => {
+            if review_interrupted(reason) { return .Err("web run interrupted") }
             .Ok(llm.mockprovider.replay_tool_error(guardian_receipt(reason)))
         },
     }

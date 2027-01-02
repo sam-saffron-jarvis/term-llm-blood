@@ -19,7 +19,7 @@ def check(binary):
     search = ('search-call', 'grep', {'path': filename, 'pattern': 'data-'})
 
     def peer(body, index):
-        assert tool_names(body) == {'glob', 'grep'}, 'installed preference or profile limit lost'
+        assert tool_names(body) == {'glob', 'grep', 'shell'}, 'installed preference or profile limit lost'
         messages = body['messages']
         assert SYSTEM in messages[0]['content']
         if index == 0:

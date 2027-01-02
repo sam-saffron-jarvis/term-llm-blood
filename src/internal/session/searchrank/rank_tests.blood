@@ -1,0 +1,76 @@
+namespace session.searchrank
+
+test "title_tokens matches unicode61 folding and diacritics" {
+    let a = title_tokens("CAFÉ café cafe\u{0301} • RÉSUMÉ coöperate Straße STRASSE")
+    assert std.text.join(a, ",") == "cafe,cafe,cafe,resume,cooperate,straße,strasse"
+
+    let b = title_tokens(" \u{0301}!src/MAIN.go\"OR * - (x) abc123!!!")
+    assert std.text.join(b, ",") == "src,main,go,or,x,abc123"
+
+    let c = title_tokens("Σςσ Μ µ Ι ι ι 杭州")
+    assert std.text.join(c, ",") == "σσσ,μ,μ,ι,ι,ι,杭州"
+}
+
+test "parse deduplicates normalized terms and preserves path phrases" {
+    let q = parse("cafe CAFÉ cafe\u{0301} missing", false)
+    assert q.terms.len() == 2
+    assert minimum(q) == 2
+    assert q.highlight == "\"cafe\" OR \"missing\""
+
+    let (m1, p1) = title_match(q, "Café")
+    assert m1 == 1 && !p1
+    let (m2, p2) = title_match(q, "cafe\u{0301} missing")
+    assert m2 == 3 && p2
+    let (m3, p3) = title_match(q, "missing café")
+    assert m3 == 3 && !p3
+    let (m4, p4) = title_match(q, "cafeteria")
+    assert m4 == 0 && !p4
+
+    let path = parse("src/main.go SRC-MAIN.GO", false)
+    assert path.highlight == "\"src main go\""
+    let (mp, _) = title_match(path, "src another main go")
+    assert mp == 0
+}
+
+test "prefix requires opt-in and unfinished alphabetic word" {
+    assert !parse("design form", false).prefix
+    let q_on = parse("design form", true)
+    assert q_on.prefix && q_on.highlight == "\"design\" OR \"form\"*"
+    assert !parse("design form\t", true).prefix
+    assert !parse("design form ", true).prefix
+    assert !parse("design form.", true).prefix
+    assert !parse("design form*", true).prefix
+    assert !parse("design src/form", true).prefix
+    assert !parse("design 1234", true).prefix
+    assert !parse("design abc", true).prefix
+    assert !parse("form", true).prefix
+    assert parse("design cafe\u{0301}", true).prefix
+    assert !parse("form design FORM", true).prefix
+    assert !parse("a b c d e f g h i j k l form", true).prefix
+
+    let (b_off, p_off) = title_match(parse("design form", false), "Design formatter")
+    assert b_off != 3 && !p_off
+    let (b_on, p_on) = title_match(q_on, "Design formatter")
+    assert b_on == 3 && p_on
+}
+
+test "rank orders by relevance, newest, and oldest" {
+    let q = parse("linux mount", false)
+    let c1 = candidate_from_titles(q, "s-old", "Linux Mount", "", "", "", 100)
+    let c2 = candidate_from_titles(q, "s-new", "Other", "", "", "", 200)
+    c2.coverage = 3
+    consider(mut c2, 10, 2, 1.5)
+
+    let all: Vec<Candidate> = [c1, c2]
+    let rel = rank(q, all, "relevance", 10)
+    assert rel.len() == 2
+    // Both cover 2 terms; c1 has phrase + title match so wins relevance.
+    assert rel[0].session_id == "s-old" && rel[0].title == "Linux Mount"
+    assert rel[1].session_id == "s-new" && rel[1].title == ""
+
+    let newest = rank(q, all, "newest", 10)
+    assert newest[0].session_id == "s-new" && newest[1].session_id == "s-old"
+
+    let oldest = rank(q, all, "oldest", 1)
+    assert oldest.len() == 1 && oldest[0].session_id == "s-old"
+}

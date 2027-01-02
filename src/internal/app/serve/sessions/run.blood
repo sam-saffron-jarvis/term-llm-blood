@@ -1,7 +1,6 @@
 namespace app.serve.sessions
 
 priv const AUX_CAP: u64 = 8192
-priv const TIMEOUT_NS: u64 = 120000000000
 priv const DONE: str = "data: [DONE]\n\n"
 
 pub fn error(status: u64, message: str) needs { image.Native } {
@@ -108,7 +107,7 @@ needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Random, std.s
 priv fn turn_input(mut chat: Chat, input: Input, slot: Slot, answer: str, rounds: [app.serve.webagents.HistoryRound], marker: str = "") {
     if chat.id.is_empty() { chat.id = slot.id.clone(); chat.number = slot.number; chat.created = slot.at }
     chat.updated = slot.at
-    chat.turns.push(Turn { user: input.text.clone(), answer: answer.clone(), rounds: app.serve.webagents.history_retain(rounds),
+    chat.turns.push(Turn { user: input.text.clone(), answer: answer.clone(), rounds: app.serve.webagents.history_retain(rounds, chat.workspace),
         attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index, client: slot.client.clone(),
         response: slot.response.clone(), at: slot.at, marker: marker.clone(), pending_answer: !marker.is_empty() })
 }
@@ -156,13 +155,13 @@ needs { image.Native, std.sys.Clock } {
     if switched {
         let i = chat.turns.len() - 1
         chat.turns[i].answer = result.answer.clone()
-        chat.turns[i].rounds = app.serve.webagents.history_retain(result.rounds.view_of())
+        chat.turns[i].rounds = app.serve.webagents.history_retain(result.rounds.view_of(), chat.workspace)
         chat.turns[i].pending_answer = false
     } else { turn_input(mut chat,input,slot,result.answer,result.rounds.view_of()) }
     tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && save_turn(chat,switched)
 }
 
-priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "") needs { image.Native, std.sys.Clock } {
+priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err_type: str = "server_error") needs { image.Native, std.sys.Clock } {
     let active = std.mem.replace<Option<Run>>(mut runs.active,.None)
     let .Some(run) = move active else { return }
     if run.pending.is_some() { app.serve.webagents.resolve(mut run,"cancelled") }
@@ -183,7 +182,7 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "") nee
         finished(run.slot.response,run.model,seq,run.text)
     } else {
         run.status = "failed"
-        failed(run.slot.response,seq,failure)
+        failed(run.slot.response,seq,failure,err_type)
     }
     let end = if frame.ends_with(DONE) { frame.len() - DONE.len() } else { frame.len() }
     publish(mut run,frame[..end].clone())
@@ -193,7 +192,7 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "") nee
 }
 
 pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, mut runs: Runs)
-needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     prune(mut runs,std.sys.Clock.now())
     if runs.active.is_some() { error(409,"Response already running"); return }
     let input = match web_input(req.body) {
@@ -279,8 +278,9 @@ needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.mar
     run.listeners.push(Listener { handle, after: 0 })
     publish(mut run,web_created(slot.response,chat.model))
     runs.active = .Some(move run)
+    let timeout_ns = if runs.response_timeout_ns > 0 { runs.response_timeout_ns } else { app.serve.DEFAULT_RESPONSE_TIMEOUT_NS }
     let ledger = std.mem.replace<Runs>(mut runs,Runs {})
-    let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: TIMEOUT_NS, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
+    let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
     let transfer: Result<app.serve.webagents.TurnResult,str> = if profile is .Some(p) {
         // The reserved session, not a provider-supplied ID, owns even a job
         // queued during the first turn before commit has saved the chat.
@@ -296,7 +296,12 @@ needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.mar
             .Err(e) => .Err(move e),
         }
     }
-    let failure = if transfer.is_err() && out.refused.is_some() { transfer.error() ?? "" } else { "" }
+    let err_msg = transfer.error() ?? ""
+    let timed_out = transfer.is_err() && err_msg == "ask timeout: deadline exceeded"
+    let failure = if timed_out { app.serve.response_timeout_message(timeout_ns) }
+        else if transfer.is_err() && out.refused.is_some() { err_msg }
+        else { "" }
+    let err_type = if timed_out { "timeout_error" } else { "server_error" }
     let committed = match move transfer {
         .Ok(result) => commit(mut chat,input,slot,result,mut out),
         .Err(_) => { let _ = tick(mut out); false },
@@ -305,7 +310,7 @@ needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.mar
     match move ledger {
         .Some(restored) => {
             runs = move restored
-            settle(mut runs,committed,std.sys.Clock.now(),failure)
+            settle(mut runs,committed,std.sys.Clock.now(),failure,err_type)
         },
         .None => {},
     }

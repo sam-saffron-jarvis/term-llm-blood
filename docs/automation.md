@@ -27,7 +27,7 @@ sessions:
 
 The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, projects, and the web shell. A provider's `display_name` is used in the model picker, as in Go.
 
-### Read a workspace with an installed agent
+### Work in a folder with an installed agent
 
 Install the profile under `$XDG_CONFIG_HOME/term-llm/agents/workspace-reader/` (default `~/.config/term-llm/agents/workspace-reader/`). Selecting another config file does not move the registry. Use an exact installed name, not a path, built-in, or repository profile. This example uses the configured numeric IPv4 HTTP loopback `ollama` route. An installed Web agent can also use a configured native text route with an applicable `on_refusal` rule; its browser approvals and workspace scope are unchanged.
 
@@ -49,9 +49,23 @@ term-llm serve web --base-path /chat --auth bearer --agent workspace-reader \
   --approval prompt --read-dir "$(pwd -P)"
 ```
 
-Use exactly one `--read-dir`, the canonical absolute path of the physical launch directory. Keep the private store out of that root. Open `http://127.0.0.1:8080/chat/`, connect, and ask the agent to read `observation.txt` (create it with non-sensitive content first). Paths are workspace-relative; an eligible profile can also expose `glob` or `grep`, using `.` for the root. The configured policy can narrow but cannot expand the read scope. There are no writes, shell, web search, widgets, or broader workspace grants. Do not combine installed-agent Web mode with `api` or `jobs`.
+The agent works in the folder you start the server from. Keep that folder separate from the private store. `--read-dir` is optional and, if given, must be that folder's canonical absolute path. Open `http://127.0.0.1:8080/chat/`, connect, and ask the agent to read `observation.txt` (create it with non-sensitive content first).
 
-**Approve** allows only the displayed operation once. **Deny** skips the operation and returns a denial result; it does not stop the answer. Approved tool results go to the selected model and may contribute to saved context. Neither a login, an attachment, nor a previous decision authorizes another call. The response deadline is 120 seconds, including time spent waiting for consent; eligible readers are bounded to eight tool rounds (or a lower configured limit), 64 decisions, and 48 KiB per tool result.
+The profile can enable `read_file`, `write_file`, `edit_file`, `glob`, `grep` and `shell`, with the same tool code and checks as `ask`. File tools stay inside the folder. A shell command does not: it runs as you and can reach anything you can. Web search, MCP servers and skills are not available to a web agent yet. Do not combine installed-agent Web mode with `api` or `jobs`.
+
+Choose who approves actions with `--approval`:
+
+| Mode | What happens |
+| --- | --- |
+| `auto` (default) | Guardian reviews writes, edits and shell commands. Reads run without asking. If Guardian is not available, the browser asks instead. |
+| `prompt` | The browser asks about every action, except shell commands the profile's allow list matches. |
+| `yolo` | Nothing is reviewed. |
+
+`--auto` and `--yolo` are short forms. `serve.approval_mode` and `approval.default_mode` in the config set the default.
+
+**Approve** allows only the displayed operation once. **Deny** skips the operation and returns a denial result; it does not stop the answer. Tool results go to the selected model and may contribute to saved context. Neither a login, an attachment, nor a previous decision authorizes another call.
+
+A response fails if the model takes longer than `--response-timeout` (default 30 minutes, or `serve.response_timeout`) to complete a reply. Each completed reply restarts the clock, and waiting for your decision pauses it. While a shell command runs, the server does not answer other requests, so **Stop** and reloading wait until it ends.
 
 ### Attach text or images
 

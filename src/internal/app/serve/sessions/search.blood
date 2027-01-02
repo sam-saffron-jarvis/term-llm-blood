@@ -1,0 +1,407 @@
+namespace app.serve.sessions
+
+// GET /v1/sessions/search — matches Go's internal/app/serve/sessionsearch/search.go
+// and internal/app/serve/serve_session_search.go.
+
+@derive(std.Json)
+priv struct SearchCandidateReq {
+    archived: bool,
+    categories: Vec<str>,
+    project_id: str,
+}
+
+@derive(std.Json)
+priv struct SearchCandidateRow {
+    id: str,
+    name: str,
+    summary: str,
+    short: str,
+    long: str,
+    activity: i64,
+}
+
+@derive(std.Json)
+priv struct SearchTermReq {
+    expr: str,
+    scope: str,
+}
+
+@derive(std.Json)
+priv struct SearchTermHit {
+    sid: str,
+    mid: i64,
+    user: bool,
+    rank: f64,
+}
+
+@derive(std.Json)
+priv struct SearchMatchRef {
+    session_id: str,
+    message_id: i64,
+    title: str,
+}
+
+@derive(std.Json)
+priv struct SearchHydrateReq {
+    matches: str,
+    highlight: str,
+    omit_snippet: bool,
+}
+
+@derive(std.Json)
+priv struct SearchHydratedRow {
+    id: str,
+    number: i64,
+    message_id: i64,
+    name: str,
+    summary: str,
+    generated_short_title: str,
+    generated_long_title: str,
+    title_source: str,
+    snippet: str,
+    provider: str,
+    provider_key: str,
+    model: str,
+    mode: str,
+    origin: str,
+    archived: bool,
+    pinned: bool,
+    pin_order: i64,
+    message_count: i64,
+    project_id: str,
+    project_name: str,
+    created_at: i64,
+    last_message_at: i64,
+    branch_parent_session_id: str,
+    branch_parent_number: i64,
+    attention_seq: i64,
+    attention_response_id: str,
+    attention_final_rev: i64,
+    seen_through_seq: i64,
+    seen_rev: i64,
+    seen_source: str,
+    attention_outcome: str,
+    attention_terminal_at: i64,
+    attention_store_instance_id: str,
+}
+
+priv struct MessageAccum {
+    sid: str,
+    mid: i64,
+    user: bool,
+    coverage: u64,
+    terms: u64,
+    rank_sum: f64,
+}
+
+pub fn openai_error(error_type: str, message: str) -> str {
+    "{\"error\":{\"message\":${std.json.encode(message)},\"type\":${std.json.encode(error_type)}}}"
+}
+
+// Matches Go's parseSidebarSessionCategories in internal/app/serve/serve_platforms.go.
+pub fn parse_sidebar_categories(raw: str, default_all: bool) -> Result<Vec<str>, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        if default_all { return .Ok(["all"]) }
+        return .Ok([])
+    }
+    let parts = std.text.split(trimmed, ",")
+    let seen: Map<str, bool> = Map.new()
+    let categories: Vec<str> = []
+    for part in parts {
+        let cat = std.text.ascii_lower_str(part.trim())
+        if cat.is_empty() { continue }
+        let valid = cat == "all" || cat == "chat" || cat == "web" || cat == "ask" || cat == "exec"
+        if !valid {
+            return .Err("invalid --sidebar-sessions value \"$cat\" (valid: all, chat, web, ask, plan, exec)")
+        }
+        if cat == "all" { return .Ok(["all"]) }
+        if !seen.contains(cat) {
+            seen.insert(cat.clone(), true)
+            categories.push(move cat)
+        }
+    }
+    if categories.is_empty() {
+        if default_all { return .Ok(["all"]) }
+        return .Ok([])
+    }
+    .Ok(move categories)
+}
+
+priv fn param_or(params: std.url.QueryParams, key: str) -> str {
+    if params.get(key) is .Some(v) { v.to_owned() } else { "" }
+}
+
+priv fn is_generated_title(name: str, short: str, source: str) -> bool {
+    source == "generated" && name.trim().is_empty() && !short.trim().is_empty()
+}
+
+priv fn project_search_entry(row: SearchHydratedRow) -> str {
+    let short_title = session.searchrank.preferred_short_title(row.name, row.generated_short_title, row.summary)
+    let long_title = session.searchrank.preferred_long_title(row.name, row.generated_long_title, row.generated_short_title, row.summary)
+    let title_gen = is_generated_title(row.name, row.generated_short_title, row.title_source)
+    let provider = if !row.provider_key.trim().is_empty() { row.provider_key.trim() } else { row.provider.clone() }
+    let last_msg = if row.last_message_at != 0 { row.last_message_at } else { row.created_at }
+    let pin_order = if row.pinned && row.pin_order > 0 { row.pin_order } else { 0 }
+
+    let out = "{\"id\":${std.json.encode(row.id)}"
+    if row.number != 0 { out.push(",\"number\":${row.number}") }
+    if !row.name.is_empty() { out.push(",\"name\":${std.json.encode(row.name)}") }
+    out.push(",\"short_title\":${std.json.encode(short_title)}")
+    if title_gen { out.push(",\"title_generated\":true") }
+    out.push(",\"long_title\":${std.json.encode(long_title)}")
+    if !row.mode.is_empty() { out.push(",\"mode\":${std.json.encode(row.mode)}") }
+    if !row.origin.is_empty() { out.push(",\"origin\":${std.json.encode(row.origin)}") }
+    if !provider.is_empty() { out.push(",\"provider\":${std.json.encode(provider)}") }
+    if !row.model.is_empty() { out.push(",\"model\":${std.json.encode(row.model)}") }
+    if !row.project_id.is_empty() { out.push(",\"project_id\":${std.json.encode(row.project_id)}") }
+    if !row.project_name.is_empty() { out.push(",\"project_name\":${std.json.encode(row.project_name)}") }
+    out.push(",\"archived\":${row.archived},\"pinned\":${row.pinned}")
+    if pin_order != 0 { out.push(",\"pin_order\":$pin_order") }
+    out.push(",\"created_at\":${row.created_at},\"last_message_at\":$last_msg,\"message_count\":${row.message_count}")
+    if row.attention_seq > 0 {
+        let unseen = row.attention_seq > row.seen_through_seq
+        if !row.attention_store_instance_id.is_empty() {
+            out.push(",\"attention_store_instance_id\":${std.json.encode(row.attention_store_instance_id)}")
+        }
+        out.push(",\"attention_seq\":${row.attention_seq}")
+        if !row.attention_response_id.is_empty() {
+            out.push(",\"attention_response_id\":${std.json.encode(row.attention_response_id)}")
+        }
+        if row.attention_final_rev != 0 {
+            out.push(",\"attention_final_rev\":${row.attention_final_rev}")
+        }
+        if row.seen_through_seq != 0 {
+            out.push(",\"seen_through_seq\":${row.seen_through_seq}")
+        }
+        out.push(",\"seen_rev\":${row.seen_rev}")
+        if !row.seen_source.is_empty() {
+            out.push(",\"seen_source\":${std.json.encode(row.seen_source)}")
+        }
+        if unseen { out.push(",\"attention_unseen\":true") }
+        if !row.attention_outcome.is_empty() {
+            out.push(",\"attention_outcome\":${std.json.encode(row.attention_outcome)}")
+        }
+        if row.attention_terminal_at > 0 {
+            out.push(",\"attention_terminal_at\":${row.attention_terminal_at}")
+        }
+    } else {
+        out.push(",\"seen_rev\":0")
+    }
+    if !row.branch_parent_session_id.is_empty() {
+        out.push(",\"branch_parent_session_id\":${std.json.encode(row.branch_parent_session_id)}")
+    }
+    if row.branch_parent_number != 0 {
+        out.push(",\"branch_parent_number\":${row.branch_parent_number}")
+    }
+    if !row.snippet.is_empty() {
+        out.push(",\"snippet\":${std.json.encode(row.snippet)}")
+    }
+    if row.message_id != 0 {
+        out.push(",\"message_id\":${row.message_id}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn search(req: app.serve.Request) -> (u64, str) needs { image.Native } {
+    let params = std.url.QueryParams.parse(req.query) catch {
+        _ => return (400, openai_error("invalid_request_error", "invalid query string"))
+    }
+    let created_by = param_or(params, "created_by")
+    if !created_by.is_empty() {
+        return (400, openai_error("invalid_request_error", "created_by must be me and requires an identified viewer"))
+    }
+    let order = param_or(params, "sort").trim()
+    if !order.is_empty() && order != "relevance" && order != "newest" && order != "oldest" {
+        return (400, openai_error("invalid_request_error", "sort must be relevance, newest, or oldest"))
+    }
+    let categories = match parse_sidebar_categories(param_or(params, "categories"), false) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let raw_arch = param_or(params, "include_archived").trim()
+    let include_archived = std.text.eq_ignore_ascii_case(raw_arch, "1") || std.text.eq_ignore_ascii_case(raw_arch, "true")
+    let raw_q = param_or(params, "q")
+    let query = if raw_q.trim().is_empty() { param_or(params, "query") } else { raw_q }
+    if query.trim().is_empty() {
+        return (200, "{\"sessions\":[]}")
+    }
+    let limit: u64 = 20
+    let raw_limit = param_or(params, "limit").trim()
+    if !raw_limit.is_empty() {
+        let parsed_limit = std.text.parse_i64(raw_limit) catch { _ => 0 }
+        if parsed_limit > 0 {
+            let u = parsed_limit.to_u64()
+            limit = if u > 50 { 50 } else { u }
+        }
+    }
+    let omit_snippet = param_or(params, "include_snippet") == "0"
+    let prefix = param_or(params, "prefix") == "1"
+    let project_id = param_or(params, "project_id").trim()
+
+    let q = session.searchrank.parse(query, prefix)
+    if q.highlight.is_empty() {
+        return (200, "{\"sessions\":[]}")
+    }
+
+    let cand_req = std.json.encode(SearchCandidateReq { archived: include_archived, categories: move categories, project_id })
+    let cand_raw = storage(8, cand_req, 4194304)
+    if cand_raw.is_empty() {
+        return (400, openai_error("invalid_request_error", "invalid search query"))
+    }
+    let cand_rows = std.json.decode<Vec<SearchCandidateRow>>(cand_raw) catch {
+        _ => return (400, openai_error("invalid_request_error", "invalid search query"))
+    }
+    if cand_rows.is_empty() {
+        return (200, "{\"sessions\":[]}")
+    }
+
+    let candidates: Vec<session.searchrank.Candidate> = []
+    let by_id: Map<str, u64> = Map.new()
+    let scope_ids: Vec<str> = []
+    for row in cand_rows {
+        let idx = candidates.len()
+        by_id.insert(row.id.clone(), idx)
+        if cand_rows.len() <= 64 { scope_ids.push(row.id.clone()) }
+        candidates.push(session.searchrank.candidate_from_titles(q, row.id.clone(), row.name, row.summary, row.short, row.long, row.activity))
+    }
+    let scope = if !scope_ids.is_empty() { std.json.encode(scope_ids) } else { "" }
+
+    let term_exprs: Vec<str> = []
+    if q.strict {
+        term_exprs.push(q.highlight.clone())
+    } else {
+        for t in q.terms { term_exprs.push(t.match_expr.clone()) }
+    }
+
+    let accums: Vec<MessageAccum> = []
+    let mid_to_idx: Map<i64, u64> = Map.new()
+    let ti: u64 = 0
+    while ti < term_exprs.len() {
+        let term_bit: u64 = 1 << ti
+        let req_json = std.json.encode(SearchTermReq { expr: term_exprs[ti].clone(), scope: scope.clone() })
+        let hits_raw = storage(9, req_json, 4194304)
+        if hits_raw.is_empty() {
+            return (400, openai_error("invalid_request_error", "invalid search query"))
+        }
+        let hits = std.json.decode<Vec<SearchTermHit>>(hits_raw) catch {
+            _ => return (400, openai_error("invalid_request_error", "invalid search query"))
+        }
+        for hit in hits {
+            if !by_id.contains(hit.sid) { continue }
+            if mid_to_idx.get_cloned(hit.mid) is .Some(aidx) {
+                let prev = accums[aidx]
+                if (prev.coverage & term_bit) == 0 {
+                    let _ = try accums.replace(aidx, MessageAccum {
+                        sid: prev.sid.clone(),
+                        mid: prev.mid,
+                        user: prev.user,
+                        coverage: prev.coverage | term_bit,
+                        terms: prev.terms + 1,
+                        rank_sum: prev.rank_sum + hit.rank,
+                    })
+                }
+            } else {
+                let aidx = accums.len()
+                mid_to_idx.insert(hit.mid, aidx)
+                accums.push(MessageAccum {
+                    sid: hit.sid.clone(),
+                    mid: hit.mid,
+                    user: hit.user,
+                    coverage: term_bit,
+                    terms: 1,
+                    rank_sum: hit.rank,
+                })
+            }
+        }
+        ti += 1
+    }
+
+    for acc in accums {
+        if by_id.get_cloned(acc.sid) is .Some(cidx) {
+            let weight = if acc.user { session.searchrank.USER_MESSAGE_WEIGHT } else { 1.0 }
+            let score = (0.0 - acc.rank_sum) * weight
+            let c = candidates[cidx]
+            let updated = session.searchrank.Candidate {
+                session_id: c.session_id.clone(),
+                message_id: c.message_id,
+                title: c.title.clone(),
+                activity: c.activity,
+                coverage: c.coverage | acc.coverage,
+                title_bits: c.title_bits,
+                phrase: c.phrase,
+                best_terms: c.best_terms,
+                best_score: c.best_score,
+            }
+            session.searchrank.consider(mut updated, acc.mid, acc.terms, score)
+            let _ = try candidates.replace(cidx, move updated)
+        }
+    }
+
+    let ranked = session.searchrank.rank(q, candidates, order, limit)
+    if ranked.is_empty() {
+        return (200, "{\"sessions\":[]}")
+    }
+
+    let refs: Vec<SearchMatchRef> = []
+    for c in ranked {
+        refs.push(SearchMatchRef { session_id: c.session_id.clone(), message_id: c.message_id, title: c.title.clone() })
+    }
+    let hyd_req = std.json.encode(SearchHydrateReq {
+        matches: std.json.encode(refs),
+        highlight: q.highlight.clone(),
+        omit_snippet,
+    })
+    let hyd_raw = storage(10, hyd_req, 4194304)
+    if hyd_raw.is_empty() {
+        return (400, openai_error("invalid_request_error", "invalid search query"))
+    }
+    let hyd_rows = std.json.decode<Vec<SearchHydratedRow>>(hyd_raw) catch {
+        _ => return (400, openai_error("invalid_request_error", "invalid search query"))
+    }
+
+    let out = "{\"sessions\":["
+    let first = true
+    for row in hyd_rows {
+        if !first { out.push(",") }
+        first = false
+        out.push(project_search_entry(row))
+    }
+    out.push("]}")
+    (200, move out)
+}
+
+test "parse_sidebar_categories matches Go validation and defaults" {
+    assert parse_sidebar_categories("", false) is .Ok(v) && v.is_empty()
+    assert parse_sidebar_categories("", true) is .Ok(v) && v.len() == 1 && v[0] == "all"
+    assert parse_sidebar_categories("web, CHAT, web", false) is .Ok(v) && v.len() == 2 && v[0] == "web" && v[1] == "chat"
+    assert parse_sidebar_categories("web,all", false) is .Ok(v) && v.len() == 1 && v[0] == "all"
+    assert parse_sidebar_categories("bogus", false) is .Err(e) && e.contains("invalid --sidebar-sessions value \"bogus\"")
+}
+
+test "project_search_entry omits empty optional fields and includes attention when active" {
+    let row = SearchHydratedRow {
+        id: "s1", number: 7, message_id: 42, name: "", summary: "fallback",
+        generated_short_title: "Short", generated_long_title: "Long Title", title_source: "generated",
+        snippet: "**needle** hit", provider: "openai", provider_key: "openai-work", model: "gpt-5",
+        mode: "chat", origin: "web", archived: false, pinned: true, pin_order: 2, message_count: 4,
+        project_id: "p1", project_name: "Alpha", created_at: 1000, last_message_at: 2000,
+        branch_parent_session_id: "p0", branch_parent_number: 1,
+        attention_seq: 5, attention_response_id: "resp_1", attention_final_rev: 4,
+        seen_through_seq: 3, seen_rev: 2, seen_source: "web", attention_outcome: "completed",
+        attention_terminal_at: 2500, attention_store_instance_id: "store_abc",
+    }
+    let encoded = project_search_entry(row)
+    let doc = std.json.Cursor.new(encoded)
+    assert doc.field("id")?.as_str()? == "s1"
+    assert doc.field("short_title")?.as_str()? == "Short"
+    assert doc.field("long_title")?.as_str()? == "Long Title"
+    assert doc.field("title_generated")?.as_bool()?
+    assert doc.field("provider")?.as_str()? == "openai-work"
+    assert doc.field("pin_order")?.as_i64()? == 2
+    assert doc.field("attention_unseen")?.as_bool()?
+    assert doc.field("attention_store_instance_id")?.as_str()? == "store_abc"
+    assert doc.field("snippet")?.as_str()? == "**needle** hit"
+    assert doc.field("message_id")?.as_i64()? == 42
+}
