@@ -467,6 +467,50 @@ static json_t *search_op(int step, json_t *arg) {
     return rows;
 }
 
+static json_t *mutate_op(int step, json_t *arg) {
+    if (step == 2) {
+        const char *id = getstr(arg, "id");
+        if (!id || !owned_search(id, 1))
+            return json_pack("{s:b}", "not_found", 1);
+    }
+    if (step == 4 && binding) {
+        json_t *pos = json_object_get(arg, "positions");
+        size_t i;
+        json_t *item;
+        json_array_foreach(pos, i, item) {
+            const char *id = getstr(item, "id");
+            if (!id || !owned_search(id, 1))
+                return json_pack("{s:b}", "conflict", 1);
+        }
+    }
+    json_t *out = db_web_mutate(db, step, arg);
+    if (!out)
+        return NULL;
+    if (step == 1 && !json_is_true(json_object_get(out, "not_found"))) {
+        const char *id = getstr(out, "id");
+        if (!id || !owned_search(id, 1)) {
+            json_decref(out);
+            return json_pack("{s:b}", "not_found", 1);
+        }
+    }
+    if (step == 3 && binding) {
+        json_t *cur = json_object_get(out, "current");
+        for (size_t i = json_array_size(cur); i > 0; --i) {
+            const char *id = getstr(json_array_get(cur, i - 1), "id");
+            if (!id || !owned_search(id, 1))
+                json_array_remove(cur, i - 1);
+        }
+        json_t *states = json_object_get(out, "states");
+        const char *key;
+        json_t *val;
+        json_object_foreach(states, key, val) {
+            if (!owned_search(key, 1))
+                json_object_set_new(states, key, json_integer(0));
+        }
+    }
+    return out;
+}
+
 uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *out, size_t cap) {
     if (op == 0)
         return open_store(data, len);
@@ -488,6 +532,8 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = db_web_preview(db, getstr(arg, "id"));
     if (op >= 8 && op <= 10 && arg)
         v = search_op((int)(op - 7), arg);
+    if (op >= 11 && op <= 14 && arg)
+        v = mutate_op((int)(op - 10), arg);
     json_decref(arg);
     if (!v)
         return 0;
