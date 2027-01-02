@@ -1,0 +1,165 @@
+namespace app.process
+
+// Execution and output formatting for `term-llm process` subcommands,
+// matching Go's internal/app/process.
+
+pub fn parse_pid(arg: str, self_pid: i64) -> Result<i64, str> {
+    let trimmed = arg.trim()
+    if trimmed.is_empty() { return .Err("PID must be a positive integer") }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            return .Err("PID must be a positive integer")
+        }
+    }
+    let pid = std.num.parse_i64(trimmed) catch {
+        std.Malformed { .. } => return .Err("PID must be a positive integer"),
+        std.Overflow { .. } => return .Err("PID must be a positive integer"),
+    }
+    if pid <= 0 { return .Err("PID must be a positive integer") }
+    if pid == self_pid { return .Err("refusing to restart self") }
+    .Ok(pid)
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        chars += 1
+        i += d.len
+    }
+    while chars < width {
+        out.push(" ")
+        chars += 1
+    }
+    out
+}
+
+priv fn char_len(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        n += 1
+        i += d.len
+    }
+    n
+}
+
+pub fn format_list(records: [process.Record], self_pid: i64, as_json: bool) -> str {
+    let visible: Vec<process.Record> = []
+    for r in records {
+        if r.pid != self_pid {
+            visible.push(r.clone())
+        }
+    }
+    visible.sort_by(|a, b| if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal })
+    if as_json {
+        return "${std.json.encode(visible)}\n"
+    }
+    let rows: Vec<Vec<str>> = [["PID", "MODE", "INSTANCE", "BUILD", "STATE"]]
+    for r in visible {
+        rows.push([std.text.show(r.pid), r.mode.clone(), r.instance.clone(), r.build.clone(), r.phase.clone()])
+    }
+    let w0: u64 = 0
+    let w1: u64 = 0
+    let w2: u64 = 0
+    let w3: u64 = 0
+    for row in rows {
+        w0 = std.num.max(w0, char_len(row[0]))
+        w1 = std.num.max(w1, char_len(row[1]))
+        w2 = std.num.max(w2, char_len(row[2]))
+        w3 = std.num.max(w3, char_len(row[3]))
+    }
+    let out = ""
+    for row in rows {
+        out.push(pad_right(row[0], w0 + 2))
+        out.push(pad_right(row[1], w1 + 2))
+        out.push(pad_right(row[2], w2 + 2))
+        out.push(pad_right(row[3], w3 + 2))
+        out.push(row[4])
+        out.push("\n")
+    }
+    out
+}
+
+pub fn list_main(as_json: bool) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let records = match process.list() {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let self_pid = std.os.current_pid().to_i64()
+    cmd.print_cli(format_list(records.view_of(), self_pid, as_json))
+}
+
+pub fn restart_main(all: bool, args: [str], flags: cli.FlagSet) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let timeout = cmd.flag_int(flags, "timeout")
+    if timeout < 0 {
+        return cmd.cli_error("--timeout must not be negative")
+    }
+    let self_pid = std.os.current_pid().to_i64()
+    let target_pid: i64 = 0
+    if !all {
+        target_pid = match parse_pid(args[0], self_pid) {
+            .Ok(p) => p,
+            .Err(e) => return cmd.cli_error(e),
+        }
+    }
+    let records = match process.list() {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let selected: Vec<process.Record> = []
+    for r in records {
+        if r.pid != self_pid && (all || r.pid == target_pid) {
+            selected.push(r.clone())
+        }
+    }
+    if selected.is_empty() {
+        if !all {
+            return cmd.cli_error("PID $target_pid has no validated process record")
+        }
+        return cmd.print_cli("No registered processes to restart.\n")
+    }
+    selected.sort_by(|a, b| if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal })
+    let failures: Vec<str> = []
+    for r in selected {
+        match process.restart(r, self_pid) {
+            .Ok(_) => {},
+            .Err(e) => {
+                let _ = cmd.print_cli("${r.pid}\tfailed\t$e\n")
+                failures.push("PID ${r.pid}: $e")
+            },
+        }
+    }
+    if !failures.is_empty() {
+        return cmd.cli_error(std.text.join(failures, "\n"))
+    }
+    0
+}
+
+test "parse_pid and format_list match Go output" {
+    assert parse_pid("42", 100) == .Ok(42)
+    assert parse_pid("100", 100) == .Err("refusing to restart self")
+    assert parse_pid("0", 100) == .Err("PID must be a positive integer")
+    assert parse_pid("-5", 100) == .Err("PID must be a positive integer")
+    assert parse_pid("abc", 100) == .Err("PID must be a positive integer")
+
+    let recs: Vec<process.Record> = [
+        process.Record { pid: 200, os_start: "b:2", instance: "inst-b", build: "v1", build_id: "h2", executable: "/bin/term-llm", mode: "serve", phase: "ready" },
+        process.Record { pid: 100, os_start: "b:1", instance: "inst-self", build: "v1", build_id: "h1", executable: "/bin/term-llm", mode: "command", phase: "ready" },
+        process.Record { pid: 150, os_start: "b:3", instance: "inst-a", build: "v2", build_id: "h3", executable: "/bin/term-llm", mode: "chat", phase: "ready" },
+    ]
+    let tbl = format_list(recs.view_of(), 100, false)
+    assert tbl.starts_with("PID  MODE   INSTANCE  BUILD  STATE\n")
+    assert tbl.contains("150  chat   inst-a    v2     ready\n")
+    assert tbl.contains("200  serve  inst-b    v1     ready\n")
+    assert !tbl.contains("inst-self")
+    let j = format_list(recs.view_of(), 100, true)
+    assert j.starts_with("[") && j.contains("\"pid\":150") && j.contains("\"pid\":200") && !j.contains("inst-self")
+    assert format_list([], 100, true) == "[]\n"
+}

@@ -1,0 +1,266 @@
+namespace process
+
+// Advisory local process discovery and registry validation, matching Go's
+// internal/process/process_linux.go.
+
+pub const ERR_UNSUPPORTED: str = "safe process discovery/restart requires Linux procfs and pidfd support"
+
+@derive(std.Json)
+pub struct Record {
+    pub pid: i64 = 0,
+    pub os_start: str = "",
+    pub instance: str = "",
+    pub build: str = "",
+    pub build_id: str = "",
+    pub executable: str = "",
+    pub mode: str = "",
+    pub phase: str = "",
+    @std.Json(omit_empty)
+    pub detail: str = "",
+    @std.Json(omit_empty)
+    pub attempt: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub last_error: str = "",
+}
+
+priv enum IdentityResult {
+    Live(str)
+    Dead
+    Error(str)
+}
+
+priv fn registry_base() -> Result<str, str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(v) && !v.is_empty() {
+        return .Ok(v)
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) && !v.is_empty() {
+        return .Ok(v)
+    }
+    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
+        return .Ok(std.path.join(h, ".cache"))
+    }
+    .Err("cannot determine process registry directory")
+}
+
+priv fn io_msg(kind: std.sys.IoKind, path: str) -> str {
+    let k = std.text.show(kind)
+    if path.is_empty() { k } else { "$k: $path" }
+}
+
+priv fn open_registry_dir() -> Result<(str, std.os.Fd), str>
+needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(my_uid) = std.os.current_euid() else {
+        return .Err(ERR_UNSUPPORTED)
+    }
+    let base = registry_base()?
+    let path = std.path.join(base, "term-llm-processes")
+    let exists = std.sys.Fs.exists_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        // Ensure parent exists, then create 0700 directory.
+        std.sys.Fs.make_dir_all(base) catch {
+            std.sys.IoError { kind, path: p } => return .Err("create registry parent: ${io_msg(kind, p)}"),
+        }
+        std.sys.Fs.create_dir_mode(path, 0o700u32) catch {
+            std.sys.IoError { kind, path: p } => {
+                // Re-check in case of concurrent creation.
+                let now_exists = std.sys.Fs.exists_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => false }
+                if !now_exists { return .Err("create registry: ${io_msg(kind, p)}") }
+            },
+        }
+    }
+    // Reject symlinked registry directory before opening.
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, path: p } => return .Err("stat registry: ${io_msg(kind, p)}"),
+    }
+    if st.kind == .Symlink {
+        return .Err("registry is a symlink")
+    }
+    if st.kind != .Dir {
+        return .Err("registry must be owner-private (0700)")
+    }
+    let cst = std.os.lstat(path) catch {
+        std.os.Errno { .. } => return .Err("lstat registry failed"),
+    }
+    if std.sys.stat_uid(cst) != my_uid || (st.mode & 0o777u16) != 0o700u16 {
+        return .Err("registry must be owner-private (0700)")
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, path: p } => return .Err("open registry: ${io_msg(kind, p)}"),
+    }
+    let fstat = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, path: p } => {
+            std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+            return .Err("stat opened registry: ${io_msg(kind, p)}")
+        },
+    }
+    if fstat.kind != .Dir || fstat.inode != st.inode || fstat.dev != st.dev || (fstat.mode & 0o777u16) != 0o700u16 {
+        std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+        return .Err("registry must be owner-private (0700)")
+    }
+    .Ok((path, move fd))
+}
+
+priv fn read_record(dir_path: str, name: str, my_uid: u32) -> Result<Record, str>
+needs { std.sys.Fs, std.os.Libc } {
+    let full = std.path.join(dir_path, name)
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(full)) catch {
+        std.sys.IoError { kind, path: p } => return .Err(io_msg(kind, p)),
+    }
+    if st.kind != .File || (st.mode & 0o777u16) != 0o600u16 {
+        return .Err("record is not a private regular file")
+    }
+    let cst = std.os.lstat(full) catch {
+        std.os.Errno { .. } => return .Err("invalid record owner/size/mode"),
+    }
+    if std.sys.stat_uid(cst) != my_uid || st.len > 16384 {
+        return .Err("invalid record owner/size/mode")
+    }
+    let fd = std.sys.Fs.open(full, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, path: p } => return .Err(io_msg(kind, p)),
+    }
+    defer { std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () } }
+    let fstat = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, path: p } => return .Err(io_msg(kind, p)),
+    }
+    if fstat.kind != .File || fstat.inode != st.inode || fstat.dev != st.dev ||
+        (fstat.mode & 0o777u16) != 0o600u16 || fstat.len > 16384 {
+        return .Err("invalid record owner/size/mode")
+    }
+    let buf = std.bytes.Bytes.new()
+    let total: u64 = 0
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+            std.sys.IoError { kind, path: p } => return .Err(io_msg(kind, p)),
+        }
+        if n == 0 { break }
+        total += n
+        if total > 16384 { return .Err("invalid record owner/size/mode") }
+        buf.push_bytes(chunk.view_of())
+    }
+    let raw = buf.to_str() catch {
+        std.Malformed { .. } => return .Err("invalid record UTF-8"),
+    }
+    let rec = std.json.decode<Record>(raw) catch {
+        std.json.Bad { .. } => return .Err("invalid record JSON"),
+    }
+    if rec.pid <= 0 || "${rec.pid}.json" != name || rec.instance.is_empty() ||
+        rec.os_start.is_empty() || rec.build_id.is_empty() || !rec.executable.starts_with("/") {
+        return .Err("invalid record identity")
+    }
+    .Ok(move rec)
+}
+
+priv fn parse_proc_stat_start(stat_text: str) -> Option<str> {
+    // Format: `<pid> (<comm>) <state> <ppid> ... <starttime is field index 19 after ')'>`
+    let end: i64 = -1
+    let i: u64 = stat_text.len()
+    while i > 0 {
+        i -= 1
+        if stat_text.byte(i) == ')' {
+            end = i.to_i64()
+            break
+        }
+    }
+    if end < 0 { return .None }
+    let rest = stat_text[(end + 1).to_u64()..]
+    let fields: Vec<str> = []
+    let pos: u64 = 0
+    while pos < rest.len() {
+        while pos < rest.len() && (rest.byte(pos) == ' ' || rest.byte(pos) == '\t' || rest.byte(pos) == '\n' || rest.byte(pos) == '\r') {
+            pos += 1
+        }
+        if pos >= rest.len() { break }
+        let start = pos
+        while pos < rest.len() && rest.byte(pos) != ' ' && rest.byte(pos) != '\t' && rest.byte(pos) != '\n' && rest.byte(pos) != '\r' {
+            pos += 1
+        }
+        fields.push(rest[start..pos].clone())
+    }
+    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" {
+        return .None
+    }
+    .Some(fields[19].clone())
+}
+
+priv fn proc_identity(pid: i64, my_uid: u32) -> IdentityResult
+needs { std.sys.Fs, std.os.Libc } {
+    let proc_dir = "/proc/$pid"
+    let exists = std.sys.Fs.exists(proc_dir) catch { std.sys.IoError { .. } => false }
+    if !exists { return .Dead }
+    let cst = std.os.lstat(proc_dir) catch {
+        std.os.Errno { .. } => return .Dead,
+    }
+    if std.sys.stat_uid(cst) != my_uid {
+        return .Error("process has different owner")
+    }
+    let stat_text = std.sys.Fs.read_text("/proc/$pid/stat") catch {
+        std.sys.IoError { .. } => return .Dead,
+        std.Malformed { .. } => return .Error("invalid proc stat"),
+    }
+    let .Some(start_ticks) = parse_proc_stat_start(stat_text) else {
+        return .Dead
+    }
+    let boot = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") catch {
+        std.sys.IoError { kind, path: p } => return .Error(io_msg(kind, p)),
+        std.Malformed { .. } => return .Error("invalid boot_id"),
+    }
+    .Live("${boot.trim()}:$start_ticks")
+}
+
+// List validates every record in the process registry against Linux procfs and
+// removes stale records whose OS identity is dead or mismatched.
+pub fn list() -> Result<Vec<Record>, str>
+needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(my_uid) = std.os.current_euid() else {
+        return .Err(ERR_UNSUPPORTED)
+    }
+    let (dir_path, dir_fd) = open_registry_dir()?
+    defer { std.sys.Fs.close(move dir_fd) catch { std.sys.IoError { .. } => () } }
+    std.sys.Fs.lock(dir_fd, .Exclusive) catch {
+        std.sys.IoError { kind, path: p } => return .Err("lock registry: ${io_msg(kind, p)}"),
+    }
+    defer { std.sys.Fs.lock(dir_fd, .Unlock) catch { std.sys.IoError { .. } => () } }
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { kind, path: p } => return .Err("read registry: ${io_msg(kind, p)}"),
+    }
+    let out: Vec<Record> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let .Ok(rec) = read_record(dir_path, entry.name, my_uid) else { continue }
+        match proc_identity(rec.pid, my_uid) {
+            .Live(start) => {
+                if start != rec.os_start {
+                    let _ = std.sys.Fs.remove(std.path.join(dir_path, entry.name)) catch { std.sys.IoError { .. } => () }
+                } else {
+                    out.push(move rec)
+                }
+            },
+            .Dead => {
+                let _ = std.sys.Fs.remove(std.path.join(dir_path, entry.name)) catch { std.sys.IoError { .. } => () }
+            },
+            .Error(_) => {},
+        }
+    }
+    .Ok(move out)
+}
+
+// Restart fails closed without pidfd_open/pidfd_send_signal (matching Go's
+// invariant: never fall back to numeric kill(2)).
+pub fn restart(rec: Record, self_pid: i64) -> Result<Record, str> {
+    if rec.pid == self_pid {
+        return .Err("refusing to restart self")
+    }
+    if rec.phase != "ready" {
+        return .Err("${rec.phase}: ${rec.detail}")
+    }
+    .Err(ERR_UNSUPPORTED)
+}
+
+test "parse_proc_stat_start extracts field 22 and handles parens in comm" {
+    let line = "1234 (term-llm (1)) S 1 1234 1234 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654 10000 500"
+    assert parse_proc_stat_start(line) == .Some("987654")
+    let zombie = "1234 (term-llm) Z 1 1234 1234 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 4 0 987654 10000 500"
+    assert parse_proc_stat_start(zombie) == .None
+    assert parse_proc_stat_start("malformed") == .None
+}

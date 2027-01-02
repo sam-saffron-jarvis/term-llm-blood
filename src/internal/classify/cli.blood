@@ -1,0 +1,1379 @@
+namespace classify
+
+// Full CLI runner for `term-llm classify` and `term-llm classify models`.
+// Uses the existing trusted libcurl transport (`classify.transport.Native`) for
+// direct and proxied TypeSafe System One calls with zero new C.
+
+priv const MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024
+
+pub struct CliQuestion {
+    pub id: str,
+    pub kind: str,
+    pub instructions_json: str,
+    pub criteria_json: str = "",
+}
+
+pub struct CliAnswer {
+    pub id: str,
+    pub kind: str = "",
+    pub choice: Option<str> = .None,
+    pub score: Option<f64> = .None,
+    pub noul: Option<f64> = .None,
+    pub confidence: Option<f64> = .None,
+}
+
+pub struct CliResponse {
+    pub model: str,
+    pub answers: Vec<CliAnswer>,
+    pub raw: str,
+}
+
+priv struct CliConfigInfo {
+    settings: Settings,
+    raw_yaml: str = "",
+    resolved_path: str = "",
+    provider_images: std.Map<str, str>,
+}
+
+priv fn validate_format(format: str, allow_value: bool) -> Result<(), str> {
+    if format == "json" || format == "table" || (allow_value && format == "value") {
+        return .Ok(())
+    }
+    if allow_value {
+        return .Err("--format must be json, table, or value")
+    }
+    .Err("--format must be json or table")
+}
+
+priv fn validate_early_flags(flags: cli.FlagSet, allow_value: bool) -> Result<(), str> {
+    let format = cmd.flag_string(flags, "format")
+    validate_format(format, allow_value)?
+    if flags.changed("timeout") && cmd.flag_int(flags, "timeout") <= 0 {
+        return .Err("--timeout must be greater than 0")
+    }
+    if allow_value && flags.changed("model") && cmd.flag_string(flags, "model").trim().is_empty() {
+        return .Err("--model must not be empty")
+    }
+    if flags.changed("base-url") && cmd.flag_string(flags, "base-url").trim().is_empty() {
+        return .Err("--base-url must not be empty")
+    }
+    if cmd.flag_bool(flags, "pretty-print") && format != "json" {
+        return .Err("--pretty-print may only be used with --format json")
+    }
+    if allow_value && !cmd.flag_string(flags, "answer").trim().is_empty() && format != "value" {
+        return .Err("--answer may only be used with --format value")
+    }
+    .Ok(())
+}
+
+priv fn io_err_text(kind: std.sys.IoKind, path: str) -> str {
+    let k = std.text.show(kind)
+    if path.is_empty() { k } else { "$k: $path" }
+}
+
+priv fn read_stdin_limited() -> Result<Vec<u8>, str> needs { std.sys.Stdio } {
+    let buf = std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES + 1) catch {
+        std.sys.IoError { kind, path } => return .Err("read stdin: ${io_err_text(kind, path)}"),
+    }
+    if buf.len() > MAX_INPUT_BYTES {
+        return .Err("input exceeds $MAX_INPUT_BYTES bytes")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn read_file_limited(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, path: p } => return .Err(io_err_text(kind, p)),
+    }
+    if st.kind == .Dir { return .Err("read $path: is a directory") }
+    if st.len > MAX_INPUT_BYTES {
+        return .Err("input exceeds $MAX_INPUT_BYTES bytes")
+    }
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: p } => return .Err(io_err_text(kind, p)),
+    }
+    if data.len() > MAX_INPUT_BYTES {
+        return .Err("input exceeds $MAX_INPUT_BYTES bytes")
+    }
+    .Ok(move data)
+}
+
+priv fn read_file_or_stdin(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" { return read_stdin_limited() }
+    read_file_limited(path)
+}
+
+priv fn bytes_trimmed_empty(data: [u8]) -> bool {
+    for b in data {
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { return false }
+    }
+    true
+}
+
+priv fn valid_json_value(text: str) -> bool {
+    let (err, _) = llm.engine.tool_args_json_error(text)
+    if !err.is_empty() { return false }
+    try {
+        let cur = std.json.Cursor.new(text)
+        let .Some(_) = cur.next_doc()? else { return false }
+        cur.at_end()
+    } catch { _ => false }
+}
+
+priv fn resolve_state(args: [str], flags: cli.FlagSet) -> Result<(str, bool), str>
+needs { std.sys.Fs, std.sys.Stdio } {
+    let joined = std.text.join(args.to_vec(), " ")
+    let positional = !joined.trim().is_empty()
+    let has_file = flags.changed("file")
+    let state_file = cmd.flag_string(flags, "file")
+    let stdin_for_questions = flags.changed("questions") && cmd.flag_string(flags, "questions") == "-"
+    let stdin_avail = app.ask.input_has_stdin() && state_file != "-" && !stdin_for_questions
+    let stdin_bytes: Vec<u8> = []
+    let has_stdin = false
+    if stdin_avail {
+        stdin_bytes = match read_stdin_limited() {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("read state: $e"),
+        }
+        has_stdin = !bytes_trimmed_empty(stdin_bytes.view_of())
+    }
+    let sources: u64 = (if positional { 1 } else { 0 }) + (if has_file { 1 } else { 0 }) + (if has_stdin { 1 } else { 0 })
+    let images = cmd.flag_list(flags, "image")
+    if sources == 0 {
+        if !images.is_empty() {
+            return .Ok(("", false))
+        }
+        return .Err("state is required as positional text, --file, stdin, or --image")
+    }
+    if sources > 1 {
+        if has_stdin && positional && flags.changed("question") {
+            return .Err("state source is ambiguous; stdin and positional state were both provided. If the positional words belong to a multi-word question, quote the flag value, for example: --question \"is it hello\"")
+        }
+        return .Err("state source is ambiguous; use only one of positional state, --file, or stdin")
+    }
+    let raw_bytes: Vec<u8> = []
+    let state_from_stdin = false
+    if positional {
+        if joined.len() > MAX_INPUT_BYTES {
+            return .Err("input exceeds $MAX_INPUT_BYTES bytes")
+        }
+        raw_bytes = std.bytes.of_str(joined)
+    } else if has_file {
+        if state_file.is_empty() {
+            return .Err("--file requires a path or -")
+        }
+        state_from_stdin = state_file == "-"
+        raw_bytes = match read_file_or_stdin(state_file) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("read state: $e"),
+        }
+    } else {
+        raw_bytes = move stdin_bytes
+        state_from_stdin = true
+    }
+    let text = std.text.from_utf8(raw_bytes) catch {
+        std.Malformed { .. } => return .Err("state must be valid UTF-8"),
+    }
+    if cmd.flag_bool(flags, "state-json") {
+        let trimmed = text.trim().clone()
+        if !valid_json_value(trimmed) {
+            return .Err("--state-json input must be valid JSON")
+        }
+        return .Ok((trimmed, state_from_stdin))
+    }
+    if text.trim().is_empty() {
+        return .Err("state must not be empty")
+    }
+    .Ok((app.ask.json_string(text), state_from_stdin))
+}
+
+priv fn sugar_changed(flags: cli.FlagSet) -> bool {
+    for name in ["type", "question", "name", "option", "level", "true-description", "false-description"] {
+        if flags.changed(name) { return true }
+    }
+    false
+}
+
+priv fn build_sugar_question(flags: cli.FlagSet) -> Result<Vec<CliQuestion>, str> {
+    let kind_raw = cmd.flag_string(flags, "type")
+    if !flags.changed("type") || kind_raw.trim().is_empty() {
+        return .Err("--type is required for single-question mode")
+    }
+    let prompt = cmd.flag_string(flags, "question")
+    if !flags.changed("question") || prompt.trim().is_empty() {
+        return .Err("--question is required for single-question mode")
+    }
+    let name = cmd.flag_string(flags, "name")
+    if name.trim().is_empty() {
+        return .Err("--name must not be empty")
+    }
+    let kind = std.text.ascii_lower_str(kind_raw.trim())
+    let instructions_json = app.ask.json_string(prompt)
+    let criteria_json = ""
+    if kind == "choice" {
+        let options = cmd.flag_list(flags, "option")
+        if options.is_empty() {
+            return .Err("--type choice requires at least one --option")
+        }
+        if flags.changed("level") || flags.changed("true-description") || flags.changed("false-description") {
+            return .Err("choice questions only accept --option criteria")
+        }
+        let entries: Vec<(str, str)> = []
+        let seen = Set.new<str>()
+        for raw_opt in options {
+            let key = raw_opt.trim().clone()
+            let has_desc = false
+            let desc = ""
+            if (try raw_opt.find("=")).ok() is .Some(eq_at) {
+                key = raw_opt[0..eq_at].trim().clone()
+                desc = raw_opt[eq_at + 1..].trim().clone()
+                has_desc = true
+            }
+            if key.is_empty() {
+                return .Err("--option key must not be empty")
+            }
+            if seen.contains(key) {
+                return .Err("duplicate --option \"$key\"")
+            }
+            let _ = seen.insert(key.clone())
+            let val_json = if has_desc { app.ask.json_string(desc) } else { "null" }
+            entries.push((key, val_json))
+        }
+        entries.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal })
+        criteria_json = "{"
+        let first = true
+        for pair in entries {
+            if !first { criteria_json.push(",") }
+            first = false
+            criteria_json.push(app.ask.json_string(pair.0))
+            criteria_json.push(":")
+            criteria_json.push(pair.1)
+        }
+        criteria_json.push("}")
+    } else if kind == "score" {
+        let levels = cmd.flag_list(flags, "level")
+        if levels.len() < 2 {
+            return .Err("--type score requires at least two --level values")
+        }
+        if flags.changed("option") || flags.changed("true-description") || flags.changed("false-description") {
+            return .Err("score questions only accept --level criteria")
+        }
+        criteria_json = "["
+        let first = true
+        for lv in levels {
+            if !first { criteria_json.push(",") }
+            first = false
+            criteria_json.push(app.ask.json_string(lv))
+        }
+        criteria_json.push("]")
+    } else if kind == "noul" {
+        if flags.changed("option") || flags.changed("level") {
+            return .Err("noul questions do not accept --option or --level")
+        }
+        if flags.changed("true-description") || flags.changed("false-description") {
+            let td = cmd.flag_string(flags, "true-description")
+            let fd = cmd.flag_string(flags, "false-description")
+            criteria_json = "{\"false\":${app.ask.json_string(fd)},\"true\":${app.ask.json_string(td)}}"
+        }
+    } else {
+        return .Err("--type must be one of choice, score, or noul")
+    }
+    .Ok([CliQuestion { id: name, kind: kind, instructions_json: instructions_json, criteria_json: criteria_json }])
+}
+
+priv fn valid_entry_cursor(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match c.kind()? {
+        .Str | .Object | .Array | .Null => true,
+        _ => false,
+    }
+}
+
+priv fn validate_question_cursor(id: str, obj: std.json.Cursor) -> Result<CliQuestion, str> fails { std.json.Bad, std.Malformed } {
+    if id.trim().is_empty() {
+        return .Err("classify: question id must not be empty")
+    }
+    if obj.kind()? != .Object {
+        return .Err("decode questions: question \"$id\" must be an object")
+    }
+    let kind = ""
+    let has_instructions = false
+    let instructions_json = ""
+    let has_criteria = false
+    let criteria_json = ""
+    let fields = obj.clone()
+    while (fields.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if key == "type" {
+            if f.value.kind()? != .Str { return .Err("decode questions: question \"$id\" type must be a string") }
+            kind = f.value.as_str()?.clone()
+        } else if key == "instructions" {
+            has_instructions = true
+            if !valid_entry_cursor(f.value)? {
+                return .Err("classify: question \"$id\" instructions must be a JSON string, object, array, or null")
+            }
+            instructions_json = std.text.from_utf8_slice(f.value.raw()?)?
+        } else if key == "criteria" {
+            has_criteria = true
+            criteria_json = std.text.from_utf8_slice(f.value.raw()?)?
+        } else {
+            return .Err("decode questions: json: unknown field \"$key\"")
+        }
+    }
+    if kind != "noul" && kind != "choice" && kind != "score" {
+        return .Err("classify: question \"$id\" has unsupported type \"$kind\"")
+    }
+    if !has_instructions {
+        return .Err("classify: question \"$id\" instructions are required")
+    }
+    if kind == "noul" {
+        if has_criteria && criteria_json.trim() != "null" {
+            let cc = std.json.Cursor.new(criteria_json)
+            if cc.kind()? != .Object {
+                return .Err("classify: question \"$id\" criteria must be an object or null")
+            }
+            while (cc.next_field()?) is .Some(cf) {
+                let ck = cf.key_str()?
+                if ck != "true" && ck != "false" {
+                    return .Err("classify: question \"$id\" criteria may only contain true and false")
+                }
+                if !valid_entry_cursor(cf.value)? {
+                    return .Err("classify: question \"$id\" criteria.$ck must be a JSON string, object, array, or null")
+                }
+            }
+        }
+    } else if kind == "choice" {
+        if !has_criteria || criteria_json.trim() == "null" {
+            return .Err("classify: question \"$id\" criteria are required")
+        }
+        let cc = std.json.Cursor.new(criteria_json)
+        if cc.kind()? != .Object {
+            return .Err("classify: question \"$id\" criteria must be an object")
+        }
+        let count: u64 = 0
+        while (cc.next_field()?) is .Some(cf) {
+            let ck = cf.key_str()?
+            if ck.trim().is_empty() {
+                return .Err("classify: question \"$id\" criteria choice id must not be empty")
+            }
+            if !valid_entry_cursor(cf.value)? {
+                return .Err("classify: question \"$id\" criteria.$ck must be a JSON string, object, array, or null")
+            }
+            count += 1
+        }
+        if count == 0 {
+            return .Err("classify: question \"$id\" criteria must include at least one choice")
+        }
+    } else {
+        if !has_criteria || criteria_json.trim() == "null" {
+            return .Err("classify: question \"$id\" criteria are required")
+        }
+        let cc = std.json.Cursor.new(criteria_json)
+        if cc.kind()? != .Array {
+            return .Err("classify: question \"$id\" criteria must be an array")
+        }
+        let idx: u64 = 0
+        while (cc.next_elem()?) is .Some(elem) {
+            if !valid_entry_cursor(elem)? {
+                return .Err("classify: question \"$id\" criteria level $idx must be a JSON string, object, array, or null")
+            }
+            idx += 1
+        }
+        if idx < 2 {
+            return .Err("classify: question \"$id\" criteria must include at least two levels")
+        }
+    }
+    .Ok(CliQuestion { id: id.clone(), kind: kind, instructions_json: instructions_json, criteria_json: criteria_json })
+}
+
+priv fn parse_questions_bytes(data: [u8]) -> Result<Vec<CliQuestion>, str> needs { agents.profile.Native } {
+    let text = std.text.from_utf8_slice(data) catch {
+        std.Malformed { .. } => return .Err("parse questions: invalid UTF-8"),
+    }
+    if text.trim().is_empty() {
+        return .Err("parse questions: EOF")
+    }
+    // Parse YAML/JSON via libyaml. bundle_yaml returns canonical JSON and rejects
+    // duplicate keys, aliases, and multi-document streams.
+    let json = match agents.profile.bundle_yaml("agent", text) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("parse questions: $e"),
+    }
+    let decoded = parse_questions_json(json) catch {
+        std.json.Bad { .. } => return .Err("decode questions: invalid JSON"),
+        std.Malformed { .. } => return .Err("decode questions: invalid UTF-8"),
+    }
+    decoded
+}
+
+priv fn parse_questions_json(json: str) -> Result<Vec<CliQuestion>, str> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(json)
+    if root.kind()? != .Object {
+        return .Err("questions file must contain a question map or {questions: ...}")
+    }
+    // Check if top-level is a {questions: {...}} wrapper.
+    let top_fields = root.clone()
+    let top_count: u64 = 0
+    let has_questions_key = false
+    while (top_fields.next_field()?) is .Some(tf) {
+        if tf.key_str()? == "questions" { has_questions_key = true }
+        top_count += 1
+    }
+    let target = root.clone()
+    if has_questions_key {
+        if (root.opt_field("questions")?) is .Some(wrapped) {
+            let is_typed_question = if wrapped.kind()? == .Object {
+                match wrapped.opt_field("type")? {
+                    .Some(tv) => tv.kind()? == .Str,
+                    .None => false,
+                }
+            } else { false }
+            if !is_typed_question {
+                if top_count != 1 {
+                    return .Err("questions wrapper may only contain the questions field")
+                }
+                if wrapped.kind()? != .Object {
+                    return .Err("decode questions wrapper: questions must be an object")
+                }
+                target = wrapped
+            }
+        }
+    }
+    let out: Vec<CliQuestion> = []
+    let scan = target.clone()
+    while (scan.next_field()?) is .Some(f) {
+        let qid = f.key_str()?.clone()
+        let q = match validate_question_cursor(qid, f.value)? {
+            .Ok(v) => move v,
+            .Err(e) => return .Err(e),
+        }
+        out.push(move q)
+    }
+    if out.is_empty() {
+        return .Err("questions file must contain a question map or {questions: ...}")
+    }
+    out.sort_by(|a, b| if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal })
+    .Ok(move out)
+}
+
+priv fn resolve_questions(flags: cli.FlagSet, state_from_stdin: bool) -> Result<Vec<CliQuestion>, str>
+needs { agents.profile.Native, std.sys.Fs, std.sys.Stdio } {
+    let has_q = flags.changed("questions")
+    let has_sugar = sugar_changed(flags)
+    if has_q && has_sugar {
+        return .Err("--questions cannot be combined with single-question flags")
+    }
+    if has_q {
+        let qpath = cmd.flag_string(flags, "questions")
+        if qpath.is_empty() {
+            return .Err("--questions requires a path or -")
+        }
+        if qpath == "-" && state_from_stdin {
+            return .Err("--questions - cannot read stdin because state also uses stdin")
+        }
+        let data = match read_file_or_stdin(qpath) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("read questions: $e"),
+        }
+        return parse_questions_bytes(data.view_of())
+    }
+    if has_sugar {
+        return build_sugar_question(flags)
+    }
+    .Err("questions are required via --questions or single-question flags")
+}
+
+// --- Images (--image) matching Go cmd/classify_images.go ---
+
+priv fn sniff_image_mime(data: [u8]) -> str {
+    if data.len() >= 8 &&
+        data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8 &&
+        data[4] == 0x0Du8 && data[5] == 0x0Au8 && data[6] == 0x1Au8 && data[7] == 0x0Au8 {
+        return "image/png"
+    }
+    if data.len() >= 3 && data[0] == 0xFFu8 && data[1] == 0xD8u8 && data[2] == 0xFFu8 {
+        return "image/jpeg"
+    }
+    if data.len() >= 6 &&
+        data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' &&
+        (data[4] == '7' || data[4] == '9') && data[5] == 'a' {
+        return "image/gif"
+    }
+    if data.len() >= 12 &&
+        data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+        data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
+        return "image/webp"
+    }
+    "application/octet-stream"
+}
+
+priv fn supported_image_mime(mime: str) -> bool {
+    mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp"
+}
+
+priv fn normalize_data_url(value: str) -> Result<str, str> {
+    let .Some(comma) = (try value.find(",")).ok() else {
+        return .Err("--image data URL must be data:image/{png,jpeg,gif,webp};base64,...")
+    }
+    let header = std.text.ascii_lower_str(value[0..comma].trim())
+    if !header.starts_with("data:") || !header.ends_with(";base64") {
+        return .Err("--image data URL must be data:image/{png,jpeg,gif,webp};base64,...")
+    }
+    let mime = header[5..header.len() - 7].clone()
+    if !supported_image_mime(mime) {
+        return .Err("--image data URL must be data:image/{png,jpeg,gif,webp};base64,...")
+    }
+    // Strip ASCII whitespace from base64 payload (Go strings.Fields).
+    let kept: Vec<u8> = []
+    for b in std.bytes.of_str(value[comma + 1..]) {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8 { continue }
+        kept.push(b)
+    }
+    let payload = std.text.from_utf8(kept) catch {
+        std.Malformed { .. } => return .Err("--image data URL has invalid base64"),
+    }
+    let decoded = std.enc.base64_decode_vec(payload, .Standard) catch {
+        std.Malformed { .. } => return .Err("--image data URL has invalid base64"),
+    }
+    if decoded.is_empty() {
+        return .Err("--image data URL is empty")
+    }
+    if decoded.len() > MAX_INPUT_BYTES {
+        return .Err("--image data URL exceeds $MAX_INPUT_BYTES bytes")
+    }
+    .Ok("$header,$payload")
+}
+
+priv fn load_images(values: [str]) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for raw in values {
+        let value = raw.trim().clone()
+        if value.is_empty() {
+            return .Err("--image must not be empty")
+        }
+        let lower = std.text.ascii_lower_str(value)
+        if lower.starts_with("data:") {
+            out.push(normalize_data_url(value)?)
+            continue
+        }
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return .Err("--image \"$value\": hosted image URLs are not supported; download the image and pass the file path")
+        }
+        if value == "-" {
+            return .Err("--image does not read stdin; pass a file path")
+        }
+        let data = match read_file_limited(value) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("read --image \"$value\": $e"),
+        }
+        let mime = sniff_image_mime(data.view_of())
+        if !supported_image_mime(mime) {
+            return .Err("--image \"$value\": unsupported image type \"$mime\" (want PNG, JPEG, GIF, or WebP)")
+        }
+        let encoded = std.enc.base64_str(data.view_of(), .Standard)
+        out.push("data:$mime;base64,$encoded")
+    }
+    .Ok(move out)
+}
+
+// --- TypeSafe System One full wire encoder & decoder ---
+
+priv fn encode_cli_request(state_json: str, model: str, questions: [CliQuestion], images: [str], image_format: str) -> Result<str, str>
+needs { std.sys.Random } {
+    let wire_state = state_json.clone()
+    let assets_json = ""
+    let inline_images_json = ""
+    if !images.is_empty() {
+        let fmt = if image_format.is_empty() { "assets" } else { image_format.clone() }
+        if fmt == "inline" {
+            if wire_state.trim().is_empty() { wire_state = "\"\"" }
+            inline_images_json = "["
+            let first = true
+            for img in images {
+                if !first { inline_images_json.push(",") }
+                first = false
+                inline_images_json.push(app.ask.json_string(img))
+            }
+            inline_images_json.push("]")
+        } else {
+            let refs: Vec<str> = []
+            assets_json = "{"
+            let first = true
+            let idx: u64 = 0
+            for img in images {
+                idx += 1
+                let .Some(comma) = (try img.find(",")).ok() else {
+                    return .Err("typesafe: image $idx must be a PNG or JPEG base64 data URL")
+                }
+                let hdr = std.text.ascii_lower_str(img[0..comma].clone())
+                let payload = img[comma + 1..].clone()
+                let asset_fmt = if hdr == "data:image/png;base64" {
+                    "png"
+                } else if hdr == "data:image/jpeg;base64" || hdr == "data:image/jpg;base64" {
+                    "jpg"
+                } else { "" }
+                if asset_fmt.is_empty() || payload.is_empty() {
+                    return .Err("typesafe: image $idx must be a PNG or JPEG base64 data URL")
+                }
+                let rand_bytes = std.sys.Random.bytes(16) catch {
+                    std.os.Errno { .. } => return .Err("typesafe: generate image reference failed"),
+                }
+                let ref_id = "image-${std.enc.hex_str(rand_bytes.view_of())}"
+                refs.push(ref_id.clone())
+                if !first { assets_json.push(",") }
+                first = false
+                assets_json.push(app.ask.json_string(ref_id))
+                assets_json.push(":{\"type\":\"image\",\"data_base64\":")
+                assets_json.push(app.ask.json_string(payload))
+                assets_json.push(",\"format\":")
+                assets_json.push(app.ask.json_string(asset_fmt))
+                assets_json.push("}")
+            }
+            assets_json.push("}")
+            if !wire_state.trim().is_empty() {
+                let imgs_arr = "["
+                let f2 = true
+                for r in refs {
+                    if !f2 { imgs_arr.push(",") }
+                    f2 = false
+                    imgs_arr.push(app.ask.json_string(r))
+                }
+                imgs_arr.push("]")
+                wire_state = "{\"state\":$wire_state,\"images\":$imgs_arr}"
+            } else if refs.len() == 1 {
+                wire_state = app.ask.json_string(refs[0])
+            } else {
+                wire_state = "["
+                let f2 = true
+                for r in refs {
+                    if !f2 { wire_state.push(",") }
+                    f2 = false
+                    wire_state.push(app.ask.json_string(r))
+                }
+                wire_state.push("]")
+            }
+        }
+    }
+    let out = "{\"state\":$wire_state,\"model\":${app.ask.json_string(model)},\"questions\":{"
+    let first_q = true
+    for q in questions {
+        if !first_q { out.push(",") }
+        first_q = false
+        out.push(app.ask.json_string(q.id))
+        out.push(":{\"type\":")
+        out.push(app.ask.json_string(q.kind))
+        out.push(",\"instructions\":")
+        out.push(q.instructions_json)
+        if !q.criteria_json.is_empty() {
+            out.push(",\"criteria\":")
+            out.push(q.criteria_json)
+        }
+        out.push("}")
+    }
+    out.push("}")
+    if !assets_json.is_empty() {
+        out.push(",\"assets\":")
+        out.push(assets_json)
+    }
+    if !inline_images_json.is_empty() {
+        out.push(",\"images\":")
+        out.push(inline_images_json)
+    }
+    out.push("}")
+    .Ok(move out)
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    !(v != v) && v <= 1.7976931348623157e308 && v >= -1.7976931348623157e308
+}
+
+priv fn decode_cli_response(body: str, questions: [CliQuestion]) -> Result<CliResponse, str> {
+    if body.len() > 1048576 { return .Err("classify: response is too large") }
+    let (syntax_error, _) = llm.engine.tool_args_json_error(body)
+    if !syntax_error.is_empty() { return .Err("typesafe: decode classify response: invalid JSON") }
+    let decoded = decode_cli_response_inner(body) catch {
+        std.json.Bad { .. } => return .Err("typesafe: decode classify response: unexpected JSON shape"),
+        std.Malformed { .. } => return .Err("typesafe: decode classify response: invalid encoding"),
+    }
+    let resp = decoded?
+    if resp.model.trim().is_empty() { return .Err("classify: response missing model") }
+    if resp.answers.is_empty() { return .Err("classify: response missing answers") }
+    for q in questions {
+        let found: Option<CliAnswer> = .None
+        for a in resp.answers {
+            if a.id == q.id { found = .Some(a.clone()); break }
+        }
+        let .Some(ans) = found else {
+            return .Err("classify: response missing answer for question \"${q.id}\"")
+        }
+        if ans.kind != q.kind {
+            return .Err("classify: answer \"${q.id}\" type \"${ans.kind}\" does not match question type \"${q.kind}\"")
+        }
+        if q.kind == "choice" {
+            if ans.choice.is_none() { return .Err("classify: answer \"${q.id}\" missing choice") }
+        } else if q.kind == "noul" {
+            let .Some(nv) = ans.noul else { return .Err("classify: answer \"${q.id}\" missing noul") }
+            if !unit_interval(nv) { return .Err("classify: answer \"${q.id}\" noul must be between 0 and 1") }
+        } else if q.kind == "score" {
+            let .Some(sv) = ans.score else { return .Err("classify: answer \"${q.id}\" missing score") }
+            if !is_finite_f64(sv) { return .Err("classify: answer \"${q.id}\" score must be a finite number") }
+        }
+        if ans.confidence is .Some(cv) && !unit_interval(cv) {
+            return .Err("classify: answer \"${q.id}\" confidence must be between 0 and 1")
+        }
+    }
+    .Ok(move resp)
+}
+
+priv fn decode_cli_response_inner(body: str) -> Result<CliResponse, str> fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(body)
+    if root.kind()? != .Object || !providers.opencodego.assistant_unique(root)? {
+        return .Err("typesafe: decode classify response: expected one object without duplicate keys")
+    }
+    let model = ""
+    if (present(root, "model")?) is .Some(mc) { model = mc.as_str()?.clone() }
+    let answers: Vec<CliAnswer> = []
+    let .Some(ans_obj) = present(root, "answers")? else {
+        return .Ok(CliResponse { model: model, answers: [], raw: body.clone() })
+    }
+    if ans_obj.kind()? != .Object {
+        return .Err("typesafe: decode classify response: answers must be an object")
+    }
+    let fields = ans_obj.clone()
+    while (fields.next_field()?) is .Some(f) {
+        let v = f.value
+        if v.kind()? != .Object {
+            return .Err("typesafe: decode classify response: answer must be an object")
+        }
+        let item = CliAnswer { id: f.key_str()?.clone() }
+        if (present(v, "type")?) is .Some(kc) { item.kind = kc.as_str()?.clone() }
+        if (present(v, "choice")?) is .Some(cc) { item.choice = .Some(cc.as_str()?.clone()) }
+        if (present(v, "score")?) is .Some(sc) { item.score = .Some(sc.as_f64()?) }
+        if (present(v, "noul")?) is .Some(nc) { item.noul = .Some(nc.as_f64()?) }
+        if (present(v, "confidence")?) is .Some(conf) { item.confidence = .Some(conf.as_f64()?) }
+        if (present(v, "probabilities")?) is .Some(probs) {
+            if probs.kind()? != .Object {
+                return .Err("typesafe: decode classify response: probabilities must be an object")
+            }
+            let pe = probs.clone()
+            while (pe.next_field()?) is .Some(pf) {
+                if !unit_interval(pf.value.as_f64()?) {
+                    return .Err("classify: answer \"${item.id}\" probability \"${pf.key_str()?}\" must be between 0 and 1")
+                }
+            }
+        }
+        answers.push(move item)
+    }
+    answers.sort_by(|a, b| if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal })
+    .Ok(CliResponse { model: model, answers: move answers, raw: body.clone() })
+}
+
+// --- Output formatting matching Go cmd/classify.go ---
+
+// Go's strconv.FormatFloat(v, 'g', -1, 64): shortest digits, with an
+// exponent when it is below -4 or at least 6.
+priv fn format_float_g(v: f64) -> str {
+    let raw = std.text.ascii_lower_str(std.text.show(v))
+    let sign = if raw.starts_with("-") { "-" } else { "" }
+    let digits = ""
+    let point: i64 = 0
+    let exponent: i64 = 0
+    let seen_point = false
+    let at: u64 = sign.len()
+    while at < raw.len() {
+        let b = raw.byte(at)
+        if b == '.' {
+            seen_point = true
+        } else if b >= '0' && b <= '9' {
+            digits.push(raw[at..at + 1])
+            if !seen_point { point += 1 }
+        } else if b == 'e' {
+            let text = raw[at + 1..].clone()
+            if text.starts_with("+") { text = text[1..].clone() }
+            exponent = std.num.parse_i64(text) catch { _ => return raw }
+            break
+        } else {
+            return raw
+        }
+        at += 1
+    }
+    let lead: u64 = 0
+    while lead < digits.len() && digits.byte(lead) == '0' { lead += 1 }
+    if lead == digits.len() { return "${sign}0" }
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    let sig = digits[lead..end].clone()
+    // Value is 0.sig times ten to the power `scale`.
+    let scale = point - lead.to_i64() + exponent
+    let exp = scale - 1
+    if exp < -4 || exp >= 6 {
+        let out = "$sign${sig[0..1]}"
+        if sig.len() > 1 { out.push(".${sig[1..]}") }
+        out.push(if exp < 0 { "e-" } else { "e+" })
+        let size = if exp < 0 { -exp } else { exp }
+        if size < 10 { out.push("0") }
+        out.push("$size")
+        return out
+    }
+    let out = sign.clone()
+    if scale <= 0 {
+        out.push("0.")
+        for _ in 0..(-scale).to_u64() { out.push("0") }
+        out.push(sig)
+        return out
+    }
+    let whole = scale.to_u64()
+    if whole >= sig.len() {
+        out.push(sig)
+        for _ in sig.len()..whole { out.push("0") }
+        return out
+    }
+    out.push("${sig[0..whole]}.${sig[whole..]}")
+    out
+}
+
+test "format_float_g prints numbers as Go does" {
+    assert format_float_g(0.0) == "0"
+    assert format_float_g(1.0) == "1"
+    assert format_float_g(0.875) == "0.875"
+    assert format_float_g(-2.5) == "-2.5"
+    assert format_float_g(120.0) == "120"
+    assert format_float_g(0.0001) == "0.0001"
+    assert format_float_g(0.00001) == "1e-05"
+    assert format_float_g(0.00000015) == "1.5e-07"
+    assert format_float_g(999999.0) == "999999"
+    assert format_float_g(1000000.0) == "1e+06"
+    assert format_float_g(1234567890.0) == "1.23456789e+09"
+}
+
+priv fn answer_value(a: CliAnswer) -> str {
+    if a.choice is .Some(c) { return c.clone() }
+    if a.score is .Some(s) { return format_float_g(s) }
+    if a.noul is .Some(n) { return format_float_g(n) }
+    ""
+}
+
+priv fn sanitize_single_line(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp < 0x20u32 || cp == 0x7Fu32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+            out.push(" ")
+        } else {
+            out.push(s[i..i + d.len])
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn quote_ascii(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp == 0x22u32 { out.push("\\\"") }
+        else if cp == 0x5Cu32 { out.push("\\\\") }
+        else if cp >= 0x20u32 && cp <= 0x7Eu32 { out.push(s[i..i + d.len]) }
+        else if cp <= 0xFFFFu32 {
+            out.push("\\u")
+            let hex = "0123456789abcdef"
+            let d3 = ((cp >> 12) & 0xFu32).to_u64()
+            let d2 = ((cp >> 8) & 0xFu32).to_u64()
+            let d1 = ((cp >> 4) & 0xFu32).to_u64()
+            let d0 = (cp & 0xFu32).to_u64()
+            out.push(hex[d3..d3 + 1])
+            out.push(hex[d2..d2 + 1])
+            out.push(hex[d1..d1 + 1])
+            out.push(hex[d0..d0 + 1])
+        } else {
+            out.push("\\U")
+            let hex = "0123456789abcdef"
+            for shift in [28u32, 24, 20, 16, 12, 8, 4, 0] {
+                let d0 = ((cp >> shift) & 0xFu32).to_u64()
+                out.push(hex[d0..d0 + 1])
+            }
+        }
+        i += d.len
+    }
+    out.push("\"")
+    out
+}
+
+priv fn table_cell(s: str) -> str {
+    let clean = sanitize_single_line(s)
+    let has_ws_ctrl = s.contains("\n") || s.contains("\r") || s.contains("\t")
+    if clean != s || has_ws_ctrl {
+        return quote_ascii(clean)
+    }
+    clean
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let chars: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        chars += 1
+        i += d.len
+    }
+    while chars < width {
+        out.push(" ")
+        chars += 1
+    }
+    out
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        n += 1
+        i += d.len
+    }
+    n
+}
+
+priv fn format_response(resp: CliResponse, format: str, pretty: bool, answer_id: str) -> Result<str, str> {
+    if format == "json" {
+        let raw = resp.raw.trim().clone()
+        if !pretty {
+            return .Ok("$raw\n")
+        }
+        let indented = std.json.format_pretty(raw) catch {
+            std.json.Bad { .. } => return .Err("pretty-print response: invalid JSON"),
+        }
+        return .Ok("$indented\n")
+    }
+    if format == "table" {
+        let rows: Vec<Vec<str>> = [["ANSWER", "TYPE", "VALUE", "CONFIDENCE"]]
+        for a in resp.answers {
+            let conf = match a.confidence {
+                .Some(c) => format_float_g(c),
+                .None => "",
+            }
+            rows.push([table_cell(a.id), table_cell(a.kind), table_cell(answer_value(a)), table_cell(conf)])
+        }
+        let w0: u64 = 0
+        let w1: u64 = 0
+        let w2: u64 = 0
+        for row in rows {
+            w0 = std.num.max(w0, char_count(row[0]))
+            w1 = std.num.max(w1, char_count(row[1]))
+            w2 = std.num.max(w2, char_count(row[2]))
+        }
+        let out = ""
+        for row in rows {
+            out.push(pad_right(row[0], w0 + 2))
+            out.push(pad_right(row[1], w1 + 2))
+            out.push(pad_right(row[2], w2 + 2))
+            out.push(row[3])
+            out.push("\n")
+        }
+        return .Ok(move out)
+    }
+    if format == "value" {
+        let id = answer_id.clone()
+        if id.is_empty() {
+            if resp.answers.len() != 1 {
+                return .Err("--format value requires --answer when response contains multiple answers")
+            }
+            id = resp.answers[0].id.clone()
+        }
+        for a in resp.answers {
+            if a.id == id {
+                return .Ok("${answer_value(a)}\n")
+            }
+        }
+        return .Err("answer \"$id\" not found")
+    }
+    .Err("unsupported format")
+}
+
+// --- Config loading & --base-url snapshot override ---
+
+priv fn load_cli_config(path_override: str, selected_provider: str) -> Result<CliConfigInfo, str>
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let resolved = config.config_path(path_override)
+    let raw = ""
+    let exists = std.sys.Fs.exists(resolved) catch { std.sys.IoError { .. } => false }
+    if exists {
+        raw = std.sys.Fs.read_text(resolved) catch {
+            std.sys.IoError { kind, path: p } => return .Err("load config: ${io_err_text(kind, p)}"),
+            std.Malformed { .. } => return .Err("load config: invalid UTF-8"),
+        }
+        let _ = config.parse_config(raw)?
+    } else if !path_override.trim().is_empty() {
+        return .Err("load config: config file not found: $resolved")
+    } else {
+        // Initialize an empty provider index so classify_snapshot is populated.
+        let _ = config.provider_attach(cmd.CliConfig {}, "{}\n")?
+    }
+    let settings = Settings { selected: selected_provider.trim().clone() }
+    let provider_images = Map.new<str, str>()
+    if !raw.trim().is_empty() {
+        let json = match agents.profile.bundle_yaml("agent", raw) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("load config: $e"),
+        }
+        let parsed = parse_classify_settings(json, mut settings, mut provider_images) catch {
+            std.json.Bad { .. } => return .Err("load config: invalid classify configuration"),
+        }
+        parsed?
+    }
+    .Ok(CliConfigInfo { settings: move settings, raw_yaml: raw, resolved_path: resolved, provider_images: move provider_images })
+}
+
+priv fn parse_classify_settings(json: str, mut settings: Settings, mut provider_images: std.Map<str, str>) -> Result<(), str>
+fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    if root.kind()? != .Object { return .Ok(()) }
+    if (root.opt_field("proxy")?) is .Some(proxy_obj) && proxy_obj.kind()? == .Object {
+        if (proxy_obj.opt_field("url")?) is .Some(u) && u.kind()? == .Str && !u.as_str()?.trim().is_empty() {
+            settings.proxy = true
+        }
+        if (proxy_obj.opt_field("providers")?) is .Some(pv) && pv.kind()? == .Array {
+            let list: Vec<str> = []
+            let it = pv.clone()
+            while (it.next_elem()?) is .Some(el) {
+                if el.kind()? == .Str { list.push(el.as_str()?.clone()) }
+            }
+            settings.requested = .Some(move list)
+        }
+        if (proxy_obj.opt_field("direct_providers")?) is .Some(dv) && dv.kind()? == .Array {
+            let it = dv.clone()
+            while (it.next_elem()?) is .Some(el) {
+                if el.kind()? == .Str { settings.direct.push(el.as_str()?.clone()) }
+            }
+        }
+    }
+    if (root.opt_field("classify")?) is .Some(cls_obj) && cls_obj.kind()? == .Object {
+        if (cls_obj.opt_field("default_provider")?) is .Some(dp) && dp.kind()? == .Str {
+            settings.default_provider = .Some(dp.as_str()?.clone())
+        }
+        if (cls_obj.opt_field("providers")?) is .Some(provs) && provs.kind()? == .Object {
+            let it = provs.clone()
+            while (it.next_field()?) is .Some(pf) {
+                let pname = pf.key_str()?.clone()
+                if pf.value.kind()? != .Object { continue }
+                let entry = Local { name: pname.clone() }
+                if (pf.value.opt_field("type")?) is .Some(tv) && tv.kind()? == .Str {
+                    entry.kind = tv.as_str()?.clone()
+                }
+                if (pf.value.opt_field("model")?) is .Some(mv) && mv.kind()? == .Str {
+                    entry.model = mv.as_str()?.clone()
+                }
+                if (pf.value.opt_field("timeout_seconds")?) is .Some(ts) && ts.kind()? == .Number {
+                    let v = ts.as_i64()?
+                    if v > 0 { entry.timeout_seconds = v.to_u64() }
+                }
+                if (pf.value.opt_field("images")?) is .Some(iv) && iv.kind()? == .Str {
+                    entry.images = iv.as_str()?.clone()
+                    provider_images.insert(pname.clone(), entry.images.clone())
+                }
+                settings.providers.push(move entry)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn apply_base_url_override(raw_yaml: str, provider_name: str, base_url: str) -> Result<(), str>
+needs { config.Yaml, agents.profile.Native } {
+    // Re-encode config YAML as JSON with classify.providers.<provider_name>.base_url overridden,
+    // and feed it to term_provider_index (JSON is valid YAML 1.2) so classify_snapshot picks it up.
+    let base_json = if raw_yaml.trim().is_empty() {
+        "{}"
+    } else {
+        match agents.profile.bundle_yaml("agent", raw_yaml) {
+            .Ok(v) => move v,
+            .Err(e) => return .Err("override --base-url: $e"),
+        }
+    }
+    let updated = rewrite_provider_base_url(base_json, provider_name, base_url) catch {
+        std.json.Bad { .. } => return .Err("override --base-url: invalid config JSON"),
+        std.Malformed { .. } => return .Err("override --base-url: invalid UTF-8"),
+    }
+    let _ = config.provider_attach(cmd.CliConfig {}, updated)?
+    .Ok(())
+}
+
+priv fn rewrite_provider_base_url(cfg_json: str, provider_name: str, base_url: str) -> str
+fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(cfg_json)
+    if root.kind()? != .Object {
+        return "{\"classify\":{\"providers\":{${app.ask.json_string(provider_name)}:{\"base_url\":${app.ask.json_string(base_url)}}}}}"
+    }
+    let out = "{"
+    let first = true
+    let saw_classify = false
+    let it = root.clone()
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if !first { out.push(",") }
+        first = false
+        out.push(app.ask.json_string(key))
+        out.push(":")
+        if key == "classify" && f.value.kind()? == .Object {
+            saw_classify = true
+            out.push(rewrite_classify_section(f.value, provider_name, base_url)?)
+        } else {
+            out.push(std.text.from_utf8_slice(f.value.raw()?)?)
+        }
+    }
+    if !saw_classify {
+        if !first { out.push(",") }
+        out.push("\"classify\":{\"providers\":{")
+        out.push(app.ask.json_string(provider_name))
+        out.push(":{\"base_url\":")
+        out.push(app.ask.json_string(base_url))
+        out.push("}}}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn rewrite_classify_section(cls: std.json.Cursor, provider_name: str, base_url: str) -> str
+fails { std.json.Bad, std.Malformed } {
+    let out = "{"
+    let first = true
+    let saw_providers = false
+    let it = cls.clone()
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if !first { out.push(",") }
+        first = false
+        out.push(app.ask.json_string(key))
+        out.push(":")
+        if key == "providers" && f.value.kind()? == .Object {
+            saw_providers = true
+            out.push(rewrite_providers_section(f.value, provider_name, base_url)?)
+        } else {
+            out.push(std.text.from_utf8_slice(f.value.raw()?)?)
+        }
+    }
+    if !saw_providers {
+        if !first { out.push(",") }
+        out.push("\"providers\":{")
+        out.push(app.ask.json_string(provider_name))
+        out.push(":{\"base_url\":")
+        out.push(app.ask.json_string(base_url))
+        out.push("}}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn rewrite_providers_section(provs: std.json.Cursor, provider_name: str, base_url: str) -> str
+fails { std.json.Bad, std.Malformed } {
+    let out = "{"
+    let first = true
+    let saw_target = false
+    let it = provs.clone()
+    while (it.next_field()?) is .Some(f) {
+        let key = f.key_str()?
+        if !first { out.push(",") }
+        first = false
+        out.push(app.ask.json_string(key))
+        out.push(":")
+        if key == provider_name && f.value.kind()? == .Object {
+            saw_target = true
+            let pobj = "{"
+            let pfirst = true
+            let pit = f.value.clone()
+            while (pit.next_field()?) is .Some(pf) {
+                let pkey = pf.key_str()?
+                if pkey == "base_url" { continue }
+                if !pfirst { pobj.push(",") }
+                pfirst = false
+                pobj.push(app.ask.json_string(pkey))
+                pobj.push(":")
+                pobj.push(std.text.from_utf8_slice(pf.value.raw()?)?)
+            }
+            if !pfirst { pobj.push(",") }
+            pobj.push("\"base_url\":")
+            pobj.push(app.ask.json_string(base_url))
+            pobj.push("}")
+            out.push(pobj)
+        } else {
+            out.push(std.text.from_utf8_slice(f.value.raw()?)?)
+        }
+    }
+    if !saw_target {
+        if !first { out.push(",") }
+        out.push(app.ask.json_string(provider_name))
+        out.push(":{\"base_url\":")
+        out.push(app.ask.json_string(base_url))
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn run_transport(path: str, provider: str, mount: str, body: str, timeout_ns: u64) -> Result<str, str>
+needs { transport.Native, std.sys.Clock } {
+    let ex = transport.exchange(path, provider, mount, body, timeout_ns)?
+    defer { let _ = transport.Native.stop() }
+    loop {
+        match transport.poll(mut ex, false) {
+            .Pending | .Input => {},
+            .Done { body } => return .Ok(move body),
+            .Failed { message } => return .Err(move message),
+        }
+    }
+}
+
+priv fn write_output(path: str, text: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !path.is_empty() {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 0o600u32) catch {
+            std.sys.IoError { kind, path: p } => return cmd.cli_error("write output: ${io_err_text(kind, p)}"),
+        }
+        let ok = true
+        let err_msg = ""
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text)) catch {
+            std.sys.IoError { kind, path: p } => { ok = false; err_msg = io_err_text(kind, p) },
+        }
+        std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+        if !ok { return cmd.cli_error("write output: $err_msg") }
+        return 0
+    }
+    cmd.print_cli(text)
+}
+
+pub fn classify_main(args: [str], flags: cli.FlagSet, config_path: str) -> u8
+needs { transport.Native, config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if validate_early_flags(flags, true) is .Err(e) { return cmd.cli_error(e) }
+    let (state_json, state_from_stdin) = match resolve_state(args, flags) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let questions = match resolve_questions(flags, state_from_stdin) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let answer_id = cmd.flag_string(flags, "answer")
+    if !answer_id.is_empty() {
+        let found = false
+        for q in questions {
+            if q.id == answer_id { found = true; break }
+        }
+        if !found {
+            return cmd.cli_error("--answer \"$answer_id\" is not one of the requested question ids")
+        }
+    }
+    let format = cmd.flag_string(flags, "format")
+    if format == "value" && answer_id.is_empty() {
+        if questions.len() != 1 {
+            return cmd.cli_error("--format value requires --answer when multiple questions are requested")
+        }
+        answer_id = questions[0].id.clone()
+    }
+    let images = match load_images(cmd.flag_list(flags, "image").view_of()) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let info = match load_cli_config(config_path, cmd.flag_string(flags, "provider")) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let timeout_override = cmd.flag_int(flags, "timeout")
+    let discovery_body = ""
+    if needs_discovery(info.settings) {
+        let disc_ns: u64 = if timeout_override > 0 { timeout_override.to_u64() } else { 10_000_000_000 }
+        discovery_body = match run_transport(info.resolved_path, "", "", "", disc_ns) {
+            .Ok(v) => move v,
+            .Err(e) => return cmd.cli_error(e),
+        }
+    }
+    let target = match resolve(info.settings, discovery_body) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let base_url_override = cmd.flag_string(flags, "base-url").trim().clone()
+    if !base_url_override.is_empty() {
+        if !target.mount.is_empty() {
+            return cmd.cli_error("--base-url cannot override a proxied classification provider")
+        }
+        if apply_base_url_override(info.raw_yaml, target.name, base_url_override) is .Err(e) {
+            return cmd.cli_error(e)
+        }
+    }
+    let model = cmd.flag_string(flags, "model").trim().clone()
+    if model.is_empty() { model = target.model.clone() }
+    let timeout_ns: u64 = if timeout_override > 0 { timeout_override.to_u64() } else { target.timeout_ns }
+    let image_fmt = info.provider_images.lookup(target.name) ?? ""
+    let body = match encode_cli_request(state_json, model, questions.view_of(), images.view_of(), image_fmt) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let resp_body = match run_transport(info.resolved_path, target.name, target.mount, body, timeout_ns) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let resp = match decode_cli_response(resp_body, questions.view_of()) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let out = match format_response(resp, format, cmd.flag_bool(flags, "pretty-print"), answer_id) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    write_output(cmd.flag_string(flags, "output"), out)
+}
+
+pub fn classify_models_main(flags: cli.FlagSet, config_path: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if validate_early_flags(flags, false) is .Err(e) { return cmd.cli_error(e) }
+    let _ = match load_cli_config(config_path, cmd.flag_string(flags, "provider")) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    cmd.cli_error("classify models is unavailable in this build (native transport only implements POST /v1/systemone)")
+}
+
+test "classify request encoding, response decoding, and formatting match Go" {
+    provide { std.sys.Host } {
+        let qs: Vec<CliQuestion> = [
+            CliQuestion { id: "priority", kind: "score", instructions_json: "\"Rate urgency\"", criteria_json: "[\"low\",\"high\"]" },
+            CliQuestion { id: "urgent", kind: "noul", instructions_json: "\"Is this urgent?\"", criteria_json: "" },
+        ]
+        let wire = encode_cli_request("\"Server down\"", "jev-latest", qs.view_of(), [], "").value()?
+        assert wire.contains("\"state\":\"Server down\"")
+        assert wire.contains("\"model\":\"jev-latest\"")
+        assert wire.contains("\"type\":\"noul\"")
+        assert wire.contains("\"type\":\"score\"")
+
+        let raw_resp = "{\"model\":\"jev-1\",\"answers\":{\"priority\":{\"type\":\"score\",\"score\":1.5,\"confidence\":0.8},\"urgent\":{\"type\":\"noul\",\"noul\":0.92,\"confidence\":0.95}}}"
+        let resp = decode_cli_response(raw_resp, qs.view_of()).value()?
+        assert resp.model == "jev-1"
+        assert format_response(resp, "value", false, "urgent").value()? == "0.92\n"
+        assert format_response(resp, "value", false, "priority").value()? == "1.5\n"
+        let tbl = format_response(resp, "table", false, "").value()?
+        assert tbl.starts_with("ANSWER") && tbl.contains("priority") && tbl.contains("urgent") && tbl.contains("0.92")
+        let pretty = format_response(resp, "json", true, "").value()?
+        assert pretty.contains("\n  \"model\": \"jev-1\"")
+    }
+}
+
+test "classify image sniffing and data URL normalization match Go" {
+    let png: Vec<u8> = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]
+    assert sniff_image_mime(png.view_of()) == "image/png"
+    let jpg: Vec<u8> = [0xFFu8, 0xD8, 0xFF, 0xE0]
+    assert sniff_image_mime(jpg.view_of()) == "image/jpeg"
+    let gif: Vec<u8> = [0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61]
+    assert sniff_image_mime(gif.view_of()) == "image/gif"
+    let webp: Vec<u8> = [0x52u8, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]
+    assert sniff_image_mime(webp.view_of()) == "image/webp"
+    assert sniff_image_mime([1u8, 2, 3]) == "application/octet-stream"
+
+    let norm = normalize_data_url("DATA:IMAGE/PNG;BASE64, iVBORw==\n").value()?
+    assert norm == "data:image/png;base64,iVBORw=="
+    assert normalize_data_url("data:image/png;base64,\u{e9}\u{e9}").is_err()
+    assert normalize_data_url("data:image/svg+xml;base64,AAAA").is_err()
+    assert normalize_data_url("data:image/png;base64,").is_err()
+    assert normalize_data_url("data:image/png;base64,not!valid!").is_err()
+}
