@@ -188,7 +188,7 @@ needs { image.Native, std.sys.Clock } {
 
 priv fn open_turn_profile(agents_state: app.serve.webagents.ServerAgents, selector: str) -> Result<app.serve.webagents.Profile, (u64, str)>
 needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Poll, std.os.Libc } {
-    let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg, selector, agents_state.provider_flag) {
+    let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg, selector, agents_state.provider_flag, false) {
         .Ok(v) => move v,
         .Err(e) => return .Err((400, e)),
     }
@@ -292,7 +292,7 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err
 }
 
 pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs)
-needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+needs { classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     prune(mut runs,std.sys.Clock.now())
     if runs.active.is_some() { error(409,"Response already running"); return }
     let pinned = agents_state.pinned.is_some()
@@ -439,17 +439,20 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
         runs.guardian_available = guardian.reviewing(p.guard)
     }
     let timeout_ns = if runs.response_timeout_ns > 0 { runs.response_timeout_ns } else { app.serve.DEFAULT_RESPONSE_TIMEOUT_NS }
+    let store_path = runs.store_path.clone()
+    let session_key = if chat.id.is_empty() { slot.id.clone() } else { chat.id.clone() }
+    let children = runs.children.remove(session_key) ?? app.serve.childlifecycle.Lifecycle.new()
     let ledger = std.mem.replace<Runs>(mut runs,Runs {})
     let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
     let transfer: Result<app.serve.webagents.TurnResult,str> = if profile is .Some(p) {
-        // The reserved session, not a provider-supplied ID, owns even a job
-        // queued during the first turn before commit has saved the chat.
-        if p.queue && chat.id.is_empty() {
+        // The reserved session, not a provider-supplied ID, owns jobs or
+        // managed children launched during the first turn before commit.
+        if (p.queue || p.managed_children) && chat.id.is_empty() {
             chat.id = slot.id.clone()
             chat.number = slot.number
             chat.created = slot.at
         }
-        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut out)
+        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut children,store_path,agents_state.config_file,mut out)
     } else {
         match web_transfer(cfg,path,mut chat,exec_chat,input,slot,body,mut pending_swap,mut out) {
             .Ok(answer) => .Ok(app.serve.webagents.TurnResult { answer: move answer }),
@@ -470,6 +473,18 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
     match move ledger {
         .Some(restored) => {
             runs = move restored
+            let explicit_stop = if runs.active is .Some(run) { run.cancelled_requested } else { false }
+            if explicit_stop && app.serve.childlifecycle.lifecycle_outstanding(children) {
+                let stop_ctx = app.serve.childlifecycle.LifecycleContext {
+                    request: app.serve.childlifecycle.ChildRequest { parent_session: session_key.clone() },
+                    store_path: runs.store_path.clone(),
+                    origin: "web",
+                }
+                app.serve.childlifecycle.lifecycle_stop(mut children, stop_ctx, true)
+            }
+            if !session_key.is_empty() {
+                runs.children.insert(session_key.clone(), move children)
+            }
             // If a pending model switch never received a saved answer before
             // failure or cancellation, settle its live marker without mutating
             // the session's persisted model.

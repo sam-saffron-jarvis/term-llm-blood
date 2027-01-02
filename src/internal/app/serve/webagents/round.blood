@@ -25,8 +25,8 @@ needs { image.Native, std.sys.Clock, std.sys.Signals } {
     .Ok(true)
 }
 
-pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut out: app.ask.Output) -> Result<TurnResult,str>
-needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut children: app.serve.childlifecycle.Lifecycle, store_path: str, config_file: str, mut out: app.ask.Output) -> Result<TurnResult,str>
+needs { classify.transport.Native, image.Native, mcp.Native, session.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     // Startup still pins the agent and its exact workspace/tool ceiling.
     // A user model switch or committed refusal handover may select another route.
     let defs = app.serve.childlifecycle.spawn_definitions(profile)?
@@ -44,6 +44,24 @@ needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
     let active_chat = exec_chat.clone()
+    let lifecycle_ctx: Option<app.serve.childlifecycle.LifecycleContext> = if profile.managed_children && !profile.spawn {
+        let req = app.serve.childlifecycle.ChildRequest {
+            parent_provider: active_chat.provider.clone(),
+            parent_model: app.serve.sessions.model_selector(active_chat),
+            parent_session: chat.id.clone(),
+            cwd: profile.tools.workspace.clone(),
+            config_path: if !path.is_empty() { path.clone() } else { config_file.clone() },
+            approval_mode: app.serve.childlifecycle.approval_mode(profile.guard),
+            approval_user: input.text.clone(),
+            web_approval: !profile.guard.yolo,
+        }
+        .Some(app.serve.childlifecycle.LifecycleContext {
+            request: move req,
+            settings: profile.run.clone(),
+            store_path: store_path.clone(),
+            origin: "web",
+        })
+    } else { .None }
     let base = app.serve.sessions.open_provider(profile.cfg,path,active_chat,watcher,mut out)?
     defer { let _ = image.Native.provider_finish_turn() }
     let handover = llm.engine.RefusalHandover.new(profile.cfg,path)
@@ -61,6 +79,11 @@ needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render
                 pending_swap = .None
                 let _ = app.serve.sessions.commit_handover(mut chat,input,slot,profile.cfg,route,rounds.view_of(),mut out)?
                 active_chat = chat.clone()
+                if std.mem.replace<Option<app.serve.childlifecycle.LifecycleContext>>(mut lifecycle_ctx, .None) is .Some(ctx) {
+                    ctx.request.parent_provider = active_chat.provider.clone()
+                    ctx.request.parent_model = app.serve.sessions.model_selector(active_chat)
+                    lifecycle_ctx = .Some(move ctx)
+                }
                 base = route.base.clone()
                 continue
             },
@@ -102,24 +125,39 @@ needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render
             spawn_attempted = true
             pairs.push(app.serve.childlifecycle.round_spawn(watcher,mut out,profile,calls[0],attempt)?)
         } else {
-            let plans: Vec<ToolPlan> = []
+            let plans: Vec<Option<ToolPlan>> = []
             for call in calls {
-                let plan = tools_plan(profile.tools,call)?
-                // Validate the activity payload before any call in the batch runs.
-                if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
-                plans.push(move plan)
+                if lifecycle_ctx.is_some() && app.serve.childlifecycle.lifecycle_tool(call.name) &&
+                    tools.local_contains(profile.names, call.name) {
+                    if call.arguments.len() > 16384 { return .Err("web agent tool arguments exceed activity limit") }
+                    plans.push(.None)
+                } else {
+                    let plan = tools_plan(profile.tools,call)?
+                    // Validate the activity payload before any call in the batch runs.
+                    if plan.arguments.len() > 8192 { return .Err("web agent tool arguments exceed activity limit") }
+                    plans.push(.Some(move plan))
+                }
             }
             for i in 0..calls.len() {
                 let call = calls[i]
-                let plan = plans[i]
                 let _ = round_check(watcher,mut out)?
-                if !tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
-                let result = tools.local_web(watcher,plan,mut out,call.id)?
-                if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
-                pairs.push(HistoryPair {
-                    id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
-                    result: result.text.clone(), failed: result.is_error,
-                })
+                if plans[i] is .Some(plan) {
+                    if !tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
+                    let result = tools.local_web(watcher,plan,mut out,call.id)?
+                    if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: result.text.clone(), failed: result.is_error,
+                    })
+                } else if lifecycle_ctx is .Some(ctx) {
+                    if !tool_start(mut out,call.id,call.name,call.arguments) { return .Err("cannot publish web agent tool activity") }
+                    let result = app.serve.childlifecycle.web_lifecycle_call(watcher,mut children,profile.cfg,ctx,call,mut out)?
+                    if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
+                    pairs.push(HistoryPair {
+                        id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
+                        result: result.text.clone(), failed: result.is_error,
+                    })
+                }
             }
         }
         // Pair each real tool result (or explicit denial) with the original
