@@ -61,11 +61,21 @@ def start(server, text, *, agent='', token=''):
 def events(response):
     assert response.status == 200, (response.status, response.read(500))
     assert response.headers.get_content_type() == 'text/event-stream', response.headers
+    kind = ''
     while line := response.readline(65536):
-        if line.startswith(b'data: '):
+        if line.startswith(b'event: '):
+            kind = line[7:].strip().decode()
+        elif line.startswith(b'data: '):
             assert line.endswith(b'\n'), 'truncated event'
             data = line[6:].strip()
-            yield '[DONE]' if data == b'[DONE]' else json.loads(data)
+            if data == b'[DONE]':
+                yield '[DONE]'
+                continue
+            item = json.loads(data)
+            # Go names the type only on the event line.
+            if isinstance(item, dict) and kind:
+                item.setdefault('type', kind)
+            yield item
 
 
 def finish(stream, kind):
