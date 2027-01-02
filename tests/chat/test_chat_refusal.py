@@ -97,7 +97,7 @@ def check_stream_and_resume():
             submit(tty, '/export handover.md', 'Exported conversation')
             export = (lab.root / 'handover.md').read_text()
             assert 'Read the local note' in export and 'Target answered' in export
-            assert '## 🤖 Assistant\n\n---\n\n## Assistant' in export
+            assert '## 🤖 Assistant' not in export and '\n---\n' not in export
             assert 'discard this partial attempt' not in export and 'model_swap' not in export
             submit(tty, 'Ask once more', 'Target again')
             assert 'synthetic fixture' in json.dumps(lab.requests[-1][1]['input'])
