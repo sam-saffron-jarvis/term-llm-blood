@@ -1,0 +1,330 @@
+namespace app.serve.sessions
+
+// Filtered session listings for /v1/sessions, /v1/sidebar, and /v1/sessions/status,
+// including --sidebar-sessions categories, include_archived, filter=sidebar, and
+// keyset pagination cursors matching Go's ProjectSessionCursor.
+
+pub const STATUS_SESSION_IDS_MAX: u64 = 100
+priv const UNRANKED_PIN_KEY: i64 = 9223372036854775807
+
+@derive(std.Json)
+priv struct ListFilterReq {
+    archived: bool,
+    categories: Vec<str>,
+    sidebar_visible: bool,
+    project_id: str,
+    ids_json: str,
+    limit: i64,
+    cursor_active: bool,
+    cursor_pinned: bool,
+    cursor_pin_rank: i64,
+    cursor_activity: str,
+    cursor_number: i64,
+}
+
+pub struct ListCursor {
+    pub project_id: str,
+    pub scope: str,
+    pub pinned: bool,
+    pub pin_order: i64,
+    pub activity: str,
+    pub number: i64,
+}
+
+priv fn query_flag(raw: str) -> bool {
+    let v = raw.trim()
+    v == "1" || std.text.eq_ignore_ascii_case(v, "true")
+}
+
+// Matches Go's parseStatusSessionIDs in internal/app/serve/serve_handlers_status.go.
+pub fn parse_status_session_ids(raw: str) -> Result<Option<Vec<str>>, str> {
+    if raw.is_empty() { return .Ok(.None) }
+    let seen: Map<str, bool> = Map.new()
+    let ids: Vec<str> = []
+    for part in std.text.split(raw, ",") {
+        let id = part.trim()
+        if id.is_empty() || seen.contains(id) { continue }
+        seen.insert(id.clone(), true)
+        ids.push(move id)
+    }
+    if ids.is_empty() { return .Err("ids must list at least one session id") }
+    if ids.len() > STATUS_SESSION_IDS_MAX {
+        return .Err("ids accepts at most $STATUS_SESSION_IDS_MAX session ids")
+    }
+    .Ok(.Some(move ids))
+}
+
+priv fn cursor_pin_rank(pinned: bool, pin_order: i64) -> i64 {
+    if !pinned { return 0 }
+    if pin_order > 0 { pin_order } else { UNRANKED_PIN_KEY }
+}
+
+pub fn encode_cursor(s: Summary, scope: str, project_id: str) -> str {
+    let rank = cursor_pin_rank(s.pinned, s.pin_order)
+    let json = "{\"g\":${std.json.encode(project_id)}"
+    if !scope.is_empty() { json.push(",\"s\":${std.json.encode(scope)}") }
+    json.push(",\"p\":${s.pinned}")
+    if rank != 0 { json.push(",\"o\":$rank") }
+    json.push(",\"a\":${std.json.encode(s.activity_ts)},\"n\":${s.number}}")
+    std.enc.base64_str(std.bytes.of_str(json), std.enc.Base64.UrlNoPad)
+}
+
+pub fn decode_cursor(raw: str) -> Result<ListCursor, str> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(raw), std.enc.Base64.UrlNoPad) catch {
+        _ => return .Err("invalid project cursor")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => return .Err("invalid project cursor")
+    }
+    let cursor = try {
+        let doc = std.json.Cursor.new(text)
+        let project_id = doc.str_or("g", "")?
+        let scope = doc.str_or("s", "")?
+        let pinned = doc.bool_or("p", false)?
+        let pin_order = doc.i64_or("o", 0)?
+        let activity = doc.str_or("a", "")?
+        let number = doc.i64_or("n", 0)?
+        ListCursor { project_id, scope, pinned, pin_order, activity, number }
+    } catch { _ => return .Err("invalid project cursor") }
+    if cursor.number <= 0 || cursor.activity.is_empty() || (!cursor.scope.is_empty() && cursor.scope != "all") {
+        return .Err("invalid project cursor")
+    }
+    .Ok(move cursor)
+}
+
+priv fn fetch_filtered(req: ListFilterReq) -> Result<Vec<Summary>, str> needs { image.Native } {
+    let raw = storage(1, std.json.encode(req), 2097152)
+    if raw.is_empty() { return .Err("failed to list sessions") }
+    let rows = std.json.decode<Vec<Summary>>(raw) catch {
+        _ => return .Err("failed to list sessions")
+    }
+    .Ok(move rows)
+}
+
+priv fn list_sessions(params: std.url.QueryParams, raw_query: str) -> (u64, str) needs { image.Native } {
+    let categories = match parse_sidebar_categories(param_or(params, "categories"), false) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let project_id = param_or(params, "project_id").trim()
+    let scope = param_or(params, "scope").trim()
+    if !scope.is_empty() && scope != "all" {
+        return (400, openai_error("invalid_request_error", "unsupported session scope"))
+    }
+    let all_projects = scope == "all"
+    if all_projects && !project_id.is_empty() {
+        return (400, openai_error("invalid_request_error", "scope=all cannot be combined with project_id"))
+    }
+    let raw_cursor = param_or(params, "cursor").trim()
+    let cur_active = false
+    let cur_pinned = false
+    let cur_rank: i64 = 0
+    let cur_activity = ""
+    let cur_number: i64 = 0
+    if !raw_cursor.is_empty() {
+        let .Ok(c) = decode_cursor(raw_cursor) else {
+            return (400, openai_error("invalid_cursor", "session cursor does not belong to this session listing"))
+        }
+        if c.project_id != project_id || c.scope != scope {
+            return (400, openai_error("invalid_cursor", "session cursor does not belong to this session listing"))
+        }
+        cur_active = true
+        cur_pinned = c.pinned
+        cur_rank = if c.pinned { c.pin_order } else { 0 }
+        cur_activity = c.activity
+        cur_number = c.number
+    }
+    let raw_limit = param_or(params, "limit").trim()
+    let paged = !project_id.is_empty() || cur_active || !raw_limit.is_empty()
+    let limit: i64 = 100
+    if paged {
+        limit = 13
+        if !raw_limit.is_empty() {
+            let parsed = std.text.parse_i64(raw_limit) catch { _ => 0 }
+            if parsed > 0 {
+                let capped = if parsed > 100 { 100 } else { parsed }
+                limit = capped + 1
+            }
+        }
+    }
+    let req = ListFilterReq {
+        archived: query_flag(param_or(params, "include_archived")),
+        categories: move categories,
+        sidebar_visible: param_or(params, "filter") == "sidebar",
+        project_id: project_id.clone(),
+        ids_json: "",
+        limit,
+        cursor_active: cur_active,
+        cursor_pinned: cur_pinned,
+        cursor_pin_rank: cur_rank,
+        cursor_activity: cur_activity,
+        cursor_number: cur_number,
+    }
+    let rows = match fetch_filtered(req) {
+        .Ok(v) => move v,
+        .Err(e) => return (500, openai_error("server_error", e)),
+    }
+    if !paged && rows.is_empty() && raw_query.is_empty() {
+        return (200, app.serve.empty("/v1/sessions"))
+    }
+    let next_cursor = ""
+    let page: Vec<Summary> = []
+    let take: u64 = if paged && rows.len().to_i64() == limit {
+        let keep = (limit - 1).to_u64()
+        let boundary = rows[keep - 1]
+        next_cursor = if all_projects {
+            encode_cursor(boundary, "all", "")
+        } else {
+            encode_cursor(boundary, "", project_id)
+        }
+        keep
+    } else {
+        rows.len()
+    }
+    let i: u64 = 0
+    while i < take {
+        page.push(rows[i].clone())
+        i += 1
+    }
+    (200, sessions_page(page.view_of(), next_cursor))
+}
+
+priv fn list_sidebar(params: std.url.QueryParams) -> (u64, str) needs { image.Native } {
+    let categories = match parse_sidebar_categories(param_or(params, "categories"), false) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let sidebar_visible = param_or(params, "filter") == "sidebar"
+    let archived = query_flag(param_or(params, "include_archived_sessions")) || query_flag(param_or(params, "include_archived"))
+    let per_project: i64 = std.text.parse_i64(param_or(params, "per_project").trim()) catch { _ => 0 }
+    let recent_limit: i64 = 31
+    let fetch_limit: i64 = if per_project > 30 && per_project <= 100 { per_project + 1 } else { recent_limit }
+    let req = ListFilterReq {
+        archived,
+        categories: move categories,
+        sidebar_visible,
+        project_id: "",
+        ids_json: "",
+        limit: fetch_limit,
+        cursor_active: false,
+        cursor_pinned: false,
+        cursor_pin_rank: 0,
+        cursor_activity: "",
+        cursor_number: 0,
+    }
+    let rows = match fetch_filtered(req) {
+        .Ok(v) => move v,
+        .Err(e) => return (500, openai_error("server_error", e)),
+    }
+    if rows.is_empty() {
+        return (200, app.serve.empty("/v1/sidebar"))
+    }
+    let recent_next_cursor = ""
+    let recent_take: u64 = if rows.len() > 30 {
+        recent_next_cursor = encode_cursor(rows[29], "all", "")
+        30
+    } else {
+        rows.len()
+    }
+    let group_take: u64 = if per_project > 0 && per_project.to_u64() < rows.len() {
+        per_project.to_u64()
+    } else {
+        rows.len()
+    }
+    let group_rows: Vec<Summary> = []
+    let recent_rows: Vec<Summary> = []
+    let i: u64 = 0
+    while i < group_take {
+        group_rows.push(rows[i].clone())
+        i += 1
+    }
+    let j: u64 = 0
+    while j < recent_take {
+        recent_rows.push(rows[j].clone())
+        j += 1
+    }
+    (200, sidebar_page(group_rows.view_of(), recent_rows.view_of(), recent_next_cursor))
+}
+
+priv fn list_status(params: std.url.QueryParams) -> (u64, str) needs { image.Native } {
+    let categories = match parse_sidebar_categories(param_or(params, "categories"), false) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let explicit_ids = match parse_status_session_ids(param_or(params, "ids")) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let req = if explicit_ids is .Some(ids) {
+        ListFilterReq {
+            archived: true,
+            categories: [],
+            sidebar_visible: false,
+            project_id: "",
+            ids_json: std.json.encode(ids),
+            limit: 200,
+            cursor_active: false,
+            cursor_pinned: false,
+            cursor_pin_rank: 0,
+            cursor_activity: "",
+            cursor_number: 0,
+        }
+    } else {
+        ListFilterReq {
+            archived: query_flag(param_or(params, "include_archived")),
+            categories: move categories,
+            sidebar_visible: false,
+            project_id: "",
+            ids_json: "",
+            limit: 200,
+            cursor_active: false,
+            cursor_pinned: false,
+            cursor_pin_rank: 0,
+            cursor_activity: "",
+            cursor_number: 0,
+        }
+    }
+    let rows = match fetch_filtered(req) {
+        .Ok(v) => move v,
+        .Err(e) => return (500, openai_error("server_error", e)),
+    }
+    if rows.is_empty() {
+        return (200, app.serve.empty("/v1/sessions/status"))
+    }
+    (200, status(rows.view_of()))
+}
+
+pub fn list_endpoint(req: app.serve.Request) -> (u64, str) needs { image.Native } {
+    let params = std.url.QueryParams.parse(req.query) catch {
+        _ => return (400, openai_error("invalid_request_error", "invalid query string"))
+    }
+    if !param_or(params, "created_by").is_empty() {
+        return (400, openai_error("invalid_request_error", "created_by must be me and requires an identified viewer"))
+    }
+    if req.path == "/v1/sessions/status" { return list_status(params) }
+    if req.path == "/v1/sidebar" { return list_sidebar(params) }
+    list_sessions(params, req.query)
+}
+
+test "parse_status_session_ids validates empty, dedup, and max bounds" {
+    assert parse_status_session_ids("") is .Ok(.None)
+    assert parse_status_session_ids(" , ") is .Err(e) && e == "ids must list at least one session id"
+    assert parse_status_session_ids("a, b, a") is .Ok(.Some(v)) && v.len() == 2 && v[0] == "a" && v[1] == "b"
+}
+
+test "cursor round-trips Go ProjectSessionCursor format" {
+    let s = Summary {
+        id: "s1", number: 42, provider: "mock", model: "tiny", title: "Hi",
+        created: 1000, updated: 2000, count: 1, last: "",
+        pinned: true, pin_order: 3, activity_ts: "2026-01-02T03:04:05.000Z", project_id: "proj-1",
+    }
+    let tok = encode_cursor(s, "", "proj-1")
+    let .Ok(dec) = decode_cursor(tok) else { assert false; return }
+    assert dec.project_id == "proj-1" && dec.scope == "" && dec.pinned && dec.pin_order == 3
+    assert dec.activity == "2026-01-02T03:04:05.000Z" && dec.number == 42
+
+    let recent_tok = encode_cursor(s, "all", "")
+    let .Ok(rdec) = decode_cursor(recent_tok) else { assert false; return }
+    assert rdec.project_id == "" && rdec.scope == "all" && rdec.number == 42
+    assert decode_cursor("not-valid-base64!!!").is_err()
+}

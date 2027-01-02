@@ -24,8 +24,9 @@ int db_pair(sqlite3 *, const char *, int, const char *, const char *, const char
 int db_web_save(sqlite3 *, json_t *);
 int db_web_old(sqlite3 *);
 json_t *db_web_read(sqlite3 *, const char *);
-json_t *db_web_list(sqlite3 *);
+json_t *db_web_list_filtered(sqlite3 *, json_t *, json_t *);
 json_t *db_web_search(sqlite3 *, int, json_t *);
+json_t *db_web_mutate(sqlite3 *, int, json_t *);
 json_t *db_web_preview(sqlite3 *, const char *id);
 int db_session_rows(sqlite3 *);
 int db_session_rows_for_id(sqlite3 *, const char *id);
