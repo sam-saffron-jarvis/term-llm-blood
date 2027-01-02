@@ -6,7 +6,7 @@ The Web UI, headless API, Jobs API, and static credential proxy bind only to `12
 
 ## Open a browser chat
 
-Set `TERM_LLM_SERVE_TOKEN` privately; the server does not generate a token. With a configured text provider, run `term-llm serve web` and open `http://127.0.0.1:8080/ui/`. Enter the bearer in **Server token**. The provider and model are selected at startup; `--provider NAME[:MODEL]` overrides that selection. Plain Web chat is text-only. Use `--no-auth` only for trusted local use; it is not available with installed agents or Jobs. The embedded frontend comes from Go term-llm at `0fe3a3ca3` ([notices](../licenses/WEB-NOTICES.md)); this listener does not require a Go server.
+Set `TERM_LLM_SERVE_TOKEN` privately; the server does not generate a token. With a configured text provider, run `term-llm serve web` and open `http://127.0.0.1:8080/ui/`. Enter the bearer in **Server token**. The provider and model are selected at startup; `--provider NAME[:MODEL]` overrides that selection. Plain Web chat is text-only. Use `--no-auth` only for trusted local use; it is not available with installed agents or Jobs. The embedded frontend comes from Go term-llm at `f3e656eb6` ([notices](../licenses/WEB-NOTICES.md)); this listener does not require a Go server.
 
 For a local Chat Completions peer at port `19001`, the following Go-format configuration also works for the named-agent and headless examples. Point `TERM_LLM_CONFIG` at its private absolute path. This example assumes the peer already serves the two named models; the tests provide synthetic peers, with no model accounts needed.
 

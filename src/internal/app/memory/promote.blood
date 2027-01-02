@@ -1,0 +1,282 @@
+namespace app.memory
+
+// `memory promote` command implementation.
+// Matches Go internal/app/memory/promote.go.
+
+priv const DEFAULT_INITIAL_PROMOTE_LOOKBACK_NS: i64 = 7 * 24 * 3600 * 1000000000
+
+pub struct PromoteOptions {
+    pub config_path: str = "",
+    pub db_path: str = "",
+    pub session_db_path: str = "",
+    pub no_session: bool = false,
+    pub agent: str = "",
+    pub dry_run: bool = false,
+    pub since_ns: i64 = 0,
+    pub recent_max_bytes: i64 = DEFAULT_RECENT_MAX_BYTES,
+    pub model: str = "",
+}
+
+pub struct MemoryPromoteFlowOptions {
+    pub config_path: str = "",
+    pub session_db_path: str = "",
+    pub no_session: bool = false,
+    pub agent: str = "",
+    pub since_ns: i64 = 0,
+    pub recent_max_bytes: i64 = DEFAULT_RECENT_MAX_BYTES,
+    pub model: str = "",
+    pub dry_run: bool = false,
+    pub quiet_nothing: bool = false,
+}
+
+pub fn memory_promote_meta_key(agent: str) -> str {
+    let ag = resolve_agent("", agent)
+    "last_promoted_at_$ag"
+}
+
+pub fn should_run_auto_promote(mem_db: str, agent: str, every_ns: i64) -> Result<bool, str> needs { SqlNative, std.sys.Clock } {
+    if every_ns <= 0 { return .Ok(true) }
+    let ag = resolve_agent("", agent)
+    let value = get_meta(mem_db, memory_promote_meta_key(ag))?
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return .Ok(true) }
+    let ts = std.time.parse_rfc3339(trimmed) catch { _ => return .Ok(true) }
+    let elapsed = now_epoch_ns() - ts.ns
+    .Ok(elapsed >= every_ns)
+}
+
+priv fn resolve_promotion_cutoff(mem_db: str, agent: str, since_ns: i64, now_ns: i64) -> Result<i64, str> needs { SqlNative, std.sys.Stdio } {
+    if since_ns > 0 {
+        return .Ok(now_ns - since_ns)
+    }
+    let last_promoted = match get_meta(mem_db, memory_promote_meta_key(agent)) {
+        .Ok(v) => v.trim(),
+        .Err(e) => return .Err("get last promoted timestamp: $e"),
+    }
+    if last_promoted.is_empty() {
+        return .Ok(now_ns - DEFAULT_INITIAL_PROMOTE_LOOKBACK_NS)
+    }
+    let ts = std.time.parse_rfc3339(last_promoted) catch {
+        _ => {
+            print_err("warning: invalid last promoted timestamp for $agent (\"$last_promoted\"), defaulting to 7d lookback\n")
+            return .Ok(now_ns - DEFAULT_INITIAL_PROMOTE_LOOKBACK_NS)
+        },
+    }
+    .Ok(ts.ns)
+}
+
+priv fn collect_promote_changed_fragments(mem_db: str, agent_name: str, since_ns: i64, now_ns: i64) -> Result<(Vec<Fragment>, i64), str>
+needs { SqlNative, std.sys.Stdio } {
+    let cutoff = resolve_promotion_cutoff(mem_db, agent_name, since_ns, now_ns)?
+    let fragments = match list_fragments(mem_db, agent_name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("list fragments for promote: $e"),
+    }
+    let changed: Vec<Fragment> = []
+    for frag in fragments {
+        let updated = parse_timestamp_ns(frag.updated_at) ?? 0
+        if updated > cutoff && updated <= now_ns {
+            changed.push(frag.clone())
+        }
+    }
+    .Ok((move changed, cutoff))
+}
+
+priv fn collect_promote_input(
+    cfg: cmd.CliConfig,
+    session_db_path: str,
+    no_session: bool,
+    mem_db: str,
+    agent_name: str,
+    since_ns: i64,
+    now_ns: i64,
+    missing: bool,
+    protection: MemoryProtection,
+) -> Result<(RecentInput, i64), str>
+needs { SqlNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (changed_raw, cutoff) = collect_promote_changed_fragments(mem_db, agent_name, since_ns, now_ns)?
+    let changed: Vec<Fragment> = []
+    let changed_ids: Set<str> = Set.new()
+    for f in changed_raw {
+        if !protection_excluded(protection, f.path) {
+            let _ = changed_ids.insert(f.id.clone())
+            changed.push(f.clone())
+        }
+    }
+
+    let others: Vec<Fragment> = []
+    if missing {
+        let all_recent = list_recent_fragments(mem_db, agent_name, protection)?
+        for f in all_recent {
+            if !changed_ids.contains(f.id) {
+                others.push(f.clone())
+            }
+        }
+    }
+
+    if changed.is_empty() && others.is_empty() {
+        return .Ok((RecentInput {}, 0))
+    }
+
+    // Sessions only date mined facts. Without them those facts may be added but cannot change anything.
+    let sess_db = ""
+    if !no_session && cfg.sessions_enabled {
+        if session.resolve_session_db(session_db_path, cfg.sessions_path) is .Ok(p) {
+            if (std.sys.Fs.exists(p) catch { _ => false }) {
+                sess_db = move p
+            }
+        }
+    }
+
+    let ev = RecentEvidence {}
+    let max_i64: i64 = 9223372036854775807
+    let _ = ev.add_fragments(mem_db, sess_db, changed.view_of(), max_i64, protection)?
+    let _ = ev.add_fragments(mem_db, sess_db, others.view_of(), DEFAULT_UPDATE_RECENT_FRAGMENT_CHARS, protection)?
+
+    let input = RecentInput {
+        evidence: move ev.text,
+        sources: move ev.sources,
+        checkpoints: [],
+    }
+    if changed.is_empty() {
+        return .Ok((move input, 0))
+    }
+
+    let promoted = changed.len().to_i64()
+    if since_ns > 0 {
+        let (backlog, _) = collect_promote_changed_fragments(mem_db, agent_name, 0, now_ns)?
+        let has_older_backlog = false
+        for f in backlog {
+            if protection_excluded(protection, f.path) { continue }
+            let updated = parse_timestamp_ns(f.updated_at) ?? 0
+            if updated <= cutoff {
+                has_older_backlog = true
+                break
+            }
+        }
+        if has_older_backlog {
+            return .Ok((move input, promoted))
+        }
+    }
+
+    input.checkpoints = [MetaUpdate {
+        key: memory_promote_meta_key(agent_name),
+        value: format_rfc3339_ns(now_ns),
+        merge: .MaxTime,
+    }]
+    .Ok((move input, promoted))
+}
+
+pub fn run_memory_promote_flow(
+    cfg: cmd.CliConfig,
+    mem_db: str,
+    protection: MemoryProtection,
+    watcher: std.sys.SignalWatcher,
+    pre_route: Option<(str, str)>,
+    opts: MemoryPromoteFlowOptions,
+) -> Result<i64, str>
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let agent_name = resolve_agent(opts.agent, "")
+    let max_bytes = if opts.recent_max_bytes > 0 { opts.recent_max_bytes } else { DEFAULT_RECENT_MAX_BYTES }
+    let recent_path = resolve_agent_recent_path(cfg, agent_name)?
+
+    let promoted: i64 = 0
+    let ed = RecentEditor {
+        mem_db: mem_db.clone(),
+        agent: agent_name.clone(),
+        path: move recent_path,
+        max_bytes,
+        dry_run: opts.dry_run,
+        protection: protection.clone(),
+    }
+
+    let _ = run_recent_editor(
+        mut ed,
+        { now_ns, missing =>
+            let (input, count) = collect_promote_input(
+                cfg,
+                opts.session_db_path,
+                opts.no_session,
+                mem_db,
+                agent_name,
+                opts.since_ns,
+                now_ns,
+                missing,
+                protection,
+            )?
+            promoted = count
+            .Ok(move input)
+        },
+        { prompt =>
+            let (model, base) = match pre_route {
+                .Some((m, b)) => (m.clone(), b.clone()),
+                .None => {
+                    let (_, m, b) = resolve_memory_provider_route(cfg, opts.config_path, opts.model, false, watcher)?
+                    (move m, move b)
+                },
+            }
+            request_recent_edits(watcher, base, model, prompt, max_bytes, protection)
+        },
+    )?
+
+    if promoted == 0 && !opts.quiet_nothing {
+        print_out("Nothing to promote: no changed fragments.\n")
+    }
+    if promoted > 0 && !opts.dry_run {
+        print_out("Promoted $promoted fragments into recent.md\n")
+    }
+    .Ok(promoted)
+}
+
+pub fn promote(opts: PromoteOptions) -> Result<(), str>
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let _ = recent_budget("--recent-max-bytes", opts.recent_max_bytes, 1)?
+    let cfg = config.load_config(opts.config_path)?
+    let mem_cfg = load_memory_config(opts.config_path)?
+    let protection = new_protection(mem_cfg)?
+    let mem_db = resolve_db_path(opts.db_path, "")
+
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch {
+        _ => return .Err("cannot open signal watcher"),
+    }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+
+    let _ = run_memory_promote_flow(
+        cfg,
+        mem_db,
+        protection,
+        watcher,
+        .None,
+        MemoryPromoteFlowOptions {
+            config_path: opts.config_path.clone(),
+            session_db_path: opts.session_db_path.clone(),
+            no_session: opts.no_session,
+            agent: opts.agent.clone(),
+            since_ns: opts.since_ns,
+            recent_max_bytes: opts.recent_max_bytes,
+            model: opts.model.trim(),
+            dry_run: opts.dry_run,
+            quiet_nothing: false,
+        },
+    )?
+    .Ok(())
+}
+
+pub fn promote_main(fs: cli.FlagSet, config_path: str) -> u8
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let opts = PromoteOptions {
+        config_path: config_path.clone(),
+        db_path: flag_str(fs, "db"),
+        session_db_path: flag_str(fs, "session-db"),
+        no_session: flag_bool(fs, "no-session"),
+        agent: flag_str(fs, "agent"),
+        dry_run: flag_bool(fs, "dry-run"),
+        since_ns: flag_duration(fs, "since"),
+        recent_max_bytes: flag_int(fs, "recent-max-bytes", DEFAULT_RECENT_MAX_BYTES),
+        model: flag_str(fs, "model"),
+    }
+    match promote(opts) {
+        .Ok(_) => 0u8,
+        .Err(msg) => cmd.cli_error(msg),
+    }
+}

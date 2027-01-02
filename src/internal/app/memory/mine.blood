@@ -1,0 +1,696 @@
+namespace app.memory
+
+priv const ACTIVE_SESSION_QUIET_NS: i64 = 10 * 60 * 1000000000
+
+priv struct AgentCorpus {
+    fragments: Vec<Fragment>,
+    taxonomy: str,
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+priv fn print_err(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(text)
+}
+
+pub fn resolve_mine_session_db(cfg: cmd.CliConfig, no_session: bool, session_db_path: str) -> Result<str, str>
+needs { std.sys.Env } {
+    if no_session || !cfg.sessions_enabled {
+        return .Err("session storage is disabled (check sessions.enabled and --no-session)")
+    }
+    session.resolve_session_db(session_db_path, cfg.sessions_path)
+}
+
+pub fn resolve_agent(filter: str, session_agent: str) -> str {
+    let f = filter.trim()
+    if !f.is_empty() { return f }
+    let s = session_agent.trim()
+    if s.is_empty() { "default" } else { s }
+}
+
+pub fn has_memory_mining_tag(tags: str) -> bool {
+    for raw in tags.split(",") {
+        if std.text.lower(raw.trim()) == "memory-mining" { return true }
+    }
+    false
+}
+
+pub fn active_session_may_be_writing(summary: SessionSummary, now_ns: i64) -> bool {
+    if summary.status != "active" { return false }
+    let .Some(updated_ns) = parse_timestamp_ns(summary.updated_at) else { return false }
+    updated_ns > now_ns - ACTIVE_SESSION_QUIET_NS
+}
+
+pub fn resolve_memory_provider_route(cfg_raw: cmd.CliConfig, config_path: str, model_override: str, use_fast: bool, watcher: std.sys.SignalWatcher) -> Result<(str, str, str), str>
+needs { config.Yaml, image.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let cfg = config.config_command(cfg_raw, "ask")
+    let provider = ""
+    let model = model_override.trim()
+    if use_fast {
+        let cur_provider = llm.factory.provider_name(cfg, "")
+        let (target, fast_model) = match llm.factory.fast_target(cfg, cur_provider) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err("fast provider: $e"),
+        }
+        provider = move target
+        model = move fast_model
+    } else if !model.is_empty() && model.contains(":") {
+        let (key, inline) = app.ask.split_ask_provider_model(model)
+        if llm.factory.known(cfg, key) {
+            if inline.is_empty() { return .Err("empty model selector") }
+            provider = move key
+            model = move inline
+        }
+    }
+    let resolved_model = config.resolve_model(cfg, provider, model)?
+    let resolved_provider = llm.factory.provider_name(cfg, provider)
+    let base = if resolved_provider == "ollama" {
+        config.load_base_url(cfg.base_url)?
+    } else if resolved_provider == "chatgpt" {
+        providers.chatgpt.base_with_watcher(config_path, watcher)?
+    } else {
+        llm.factory.open(config_path, resolved_provider, resolved_model, true)?
+    }
+    .Ok((move resolved_provider, move resolved_model, move base))
+}
+
+pub fn encode_mine_request(history: app.chat.History, model: str, max_output_tokens: i64, defs: str) -> Result<str, str> {
+    let messages = app.serve.uploads.attachment_round_messages(history, []) catch {
+        _ => return .Err("cannot encode memory extraction history"),
+    }
+    let max_out: i64 = if max_output_tokens > 0 { max_output_tokens } else { 0 }
+    let body = providers.opencompat.encode_openai_chat_request(providers.opencompat.ChatRequest {
+        model: model.clone(),
+        messages,
+        tools: [],
+        max_output_tokens: max_out,
+        stream: true,
+        include_usage: .Some(true),
+    }) catch { _ => return .Err("cannot encode memory extraction request") }
+    if defs.is_empty() { return .Ok(move body) }
+    mcp.mcp_body(body, defs)
+}
+
+pub fn run_llm_text_request(watcher: std.sys.SignalWatcher, base: str, model: str, system_prompt: str, user_prompt: str, max_output_tokens: i64, p: MemoryProtection) -> Result<str, str>
+needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let history = app.chat.History.empty()
+    history.push_text("system", system_prompt)
+    history.push_text("user", user_prompt)
+    let wire = encode_mine_request(history, model, max_output_tokens, "")?
+    let out = app.ask.Output {
+        flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: 0,
+        quiet_reply: true, rich: false, color: false, interactive: false, spinner: false,
+    }
+    let reply = match app.ask.receive(watcher, mut out, base, wire, 0) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(provider_error(p, "memory extraction provider operation failed", e)),
+    }
+    .Ok(reply.content.trim())
+}
+
+priv fn run_extraction_request(
+    watcher: std.sys.SignalWatcher,
+    base: str,
+    model: str,
+    opts: MineOptions,
+    mem_db: str,
+    agent: str,
+    prompt: str,
+    p: MemoryProtection,
+    mut stats: ExtractionStats,
+) -> (ExtractionResult, Option<str>)
+needs { SqlNative, image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    let col = ExtractionCollector {}
+    let defs = mine_tool_definitions_json()
+    let history = app.chat.History.empty()
+    history.push_text("system", MEMORY_EXTRACTION_SYSTEM_PROMPT)
+    history.push_text("user", prompt)
+    let out = app.ask.Output {
+        flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: 0,
+        quiet_reply: true, rich: false, color: false, interactive: false, spinner: false,
+    }
+    let final_text = ""
+    let run_err: Option<str> = .None
+    let max_turns = if opts.tool_max_turns > 0 { opts.tool_max_turns.to_u64() } else { 1 }
+    let turn: u64 = 0
+    while turn < max_turns {
+        let wire = match encode_mine_request(history, model, opts.max_output_tokens, defs) {
+            .Ok(w) => move w,
+            .Err(e) => { run_err = .Some(provider_error(p, "memory extraction provider operation failed", e)); break },
+        }
+        out.input = 0
+        out.output = 0
+        out.usage_measured = false
+        let reply = match app.ask.receive(watcher, mut out, base, wire, turn) {
+            .Ok(r) => move r,
+            .Err(e) => { run_err = .Some(provider_error(p, "memory extraction provider operation failed", e)); break },
+        }
+        if out.usage_measured {
+            stats.tool_turns += 1
+            stats.input_tokens += out.input.to_i64()
+            stats.output_tokens += out.output.to_i64()
+        }
+        if !reply.content.trim().is_empty() {
+            final_text = reply.content.trim()
+        }
+        if reply.tool_calls.is_empty() { break }
+        let calls = match codemode.code_calls(app.ask.Stream { turn: reply.clone() }) {
+            .Ok(c) => move c,
+            .Err(e) => { run_err = .Some(provider_error(p, "memory extraction provider operation failed", e)); break },
+        }
+        if calls.is_empty() { break }
+        let pairs: Vec<app.serve.webagents.HistoryPair> = []
+        for call in calls {
+            note_stats_tool_call(mut stats, call.name)
+            let (text, failed) = execute_mine_tool(mem_db, agent, opts.read_bytes, opts.dry_run, p, mut col, call.name, call.arguments)
+            pairs.push(app.serve.webagents.HistoryPair {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+                result: move text,
+                failed,
+            })
+        }
+        app.serve.webagents.history_round(mut history, app.serve.webagents.HistoryRound {
+            content: reply.content.clone(),
+            pairs: move pairs,
+        })
+        turn += 1
+        if turn >= max_turns {
+            run_err = .Some("memory extraction reached tool turn limit ($max_turns)")
+        }
+    }
+    let pending = collector_pending_error(col)
+    let combined_err: Option<str> = match (run_err, pending) {
+        (.Some(a), .Some(b)) => .Some("$a; $b"),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+    (collector_result(col, final_text), move combined_err)
+}
+
+priv fn record_extraction_sources(opts: MineOptions, mem_db: str, candidate: MineCandidate, start: i64, load: MineLoadResult, extracted: ExtractionResult)
+needs { SqlNative, std.sys.Stdio } {
+    let ranges: Vec<EvidenceRange> = if has_message_bounds(opts) {
+        load.evidence_ranges.clone()
+    } else {
+        [EvidenceRange { start, end: load.next_offset }]
+    }
+    for path in extracted.affected_paths {
+        let fid = extracted.affected_ids.get_cloned(path) ?? ""
+        if fid.is_empty() { continue }
+        for span in ranges {
+            if add_fragment_source_for_id(mem_db, candidate.agent, path, fid, candidate.summary.id, span.start, span.end) is .Err(e) {
+                if !has_message_bounds(opts) {
+                    print_err("warning: record fragment source $path: $e\n")
+                } else {
+                    print_err("warning: record memory source failed for evidence range [${span.start},${span.end})\n")
+                }
+            }
+        }
+    }
+}
+
+priv fn get_agent_corpus(mut cache: Map<str, AgentCorpus>, mem_db: str, agent: str, p: MemoryProtection, max_tokens: i64) -> Result<AgentCorpus, str>
+needs { SqlNative } {
+    let key = agent.trim()
+    if cache.get_cloned(key) is .Some(existing) { return .Ok(existing) }
+    let frags = list_fragments(mem_db, key)?
+    let tax = protected_taxonomy(p, frags.view_of(), max_tokens)
+    let corpus = AgentCorpus { fragments: move frags, taxonomy: move tax }
+    cache.insert(key, corpus.clone())
+    .Ok(move corpus)
+}
+
+priv fn image_prompt_slug(prompt: str) -> str {
+    let t = prompt.trim()
+    if t.is_empty() { return "image" }
+    let clipped = slice_first_chars(t, 40)
+    let lower = std.text.lower(clipped)
+    let out = ""
+    let last_hyphen = false
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            out.push_byte(c)
+            last_hyphen = false
+        } else if c == ' ' || c == '-' || c == '_' {
+            if !last_hyphen {
+                out.push("-")
+                last_hyphen = true
+            }
+        }
+    }
+    let start: u64 = 0
+    while start < out.len() && out.byte(start) == '-' { start += 1 }
+    let end = out.len()
+    while end > start && out.byte(end - 1) == '-' { end -= 1 }
+    let trimmed = out[start..end].clone()
+    if trimmed.is_empty() { "image" } else { trimmed }
+}
+
+priv fn format_bytes_human(b: i64) -> str {
+    if b <= 0 { return "unknown" }
+    if b < 1024 { return "${b} B" }
+    if b < 1024 * 1024 { return "${b / 1024} KB" }
+    "${b / (1024 * 1024)} MB"
+}
+
+priv fn build_image_fragment_path(img: ImageRecord) -> str needs { std.sys.Clock } {
+    let ts = if img.created_at.trim().is_empty() { now_rfc3339() } else { img.created_at.trim() }
+    let date = if ts.len() >= 10 { ts[0..10].clone() } else { "unknown" }
+    let slug = image_prompt_slug(img.prompt)
+    "images/$date/$slug.md"
+}
+
+priv fn build_image_fragment_content(img: ImageRecord) -> str needs { std.sys.Clock } {
+    let prompt = img.prompt.trim()
+    if prompt.is_empty() { prompt = "(untitled)" }
+    let provider = img.provider.trim()
+    if provider.is_empty() { provider = "unknown" }
+    let dims = if img.width > 0 && img.height > 0 { "${img.width}x${img.height}" } else { "unknown" }
+    let size = format_bytes_human(img.file_size)
+    let created = if img.created_at.trim().is_empty() { now_rfc3339() } else { img.created_at.trim() }
+    "# Image: $prompt\n\n- **Path:** ${img.output_path}\n- **Provider:** $provider\n- **Generated:** $created\n- **Size:** $dims ($size)\n"
+}
+
+priv fn mine_generated_images(mem_db: str, agent_filter: str, dry_run: bool, p: MemoryProtection) -> Result<i64, str>
+needs { SqlNative, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let agents: Vec<str> = if !agent_filter.trim().is_empty() {
+        [agent_filter.trim()]
+    } else {
+        list_image_agents(mem_db)?
+    }
+    let total: i64 = 0
+    let failures: Vec<str> = []
+    for ag in agents {
+        let effective = resolve_agent(agent_filter, ag)
+        let meta_key = "last_image_mine_at_$effective"
+        let last_val = get_meta(mem_db, meta_key).ok() ?? ""
+        let last_ns = parse_timestamp_ns(last_val) ?? 0
+        let images = match list_images_since(mem_db, ag, last_val.trim()) {
+            .Ok(list) => move list,
+            .Err(e) => { failures.push(e); continue },
+        }
+        if images.is_empty() { continue }
+        let created: i64 = 0
+        let excluded: i64 = 0
+        let blocked = false
+        let safe_through_ns = last_ns
+        let safe_through_str = last_val.trim()
+        let i: u64 = 0
+        while i < images.len() {
+            let group_ts = images[i].created_at
+            let group_ns = parse_timestamp_ns(group_ts) ?? 0
+            let end = i + 1
+            while end < images.len() && images[end].created_at == group_ts { end += 1 }
+            let group_ok = true
+            for k in i..end {
+                let img = images[k].clone()
+                img.prompt = sanitize(p, img.prompt)
+                img.output_path = sanitize(p, img.output_path)
+                img.provider = sanitize(p, img.provider)
+                img.session_id = sanitize(p, img.session_id)
+                let frag_path = sanitize(p, build_image_fragment_path(img))
+                if protection_excluded(p, frag_path) {
+                    excluded += 1
+                    continue
+                }
+                let content = sanitize(p, build_image_fragment_content(img))
+                let norm = match validate_fragment_path(frag_path) {
+                    .Ok(n) => move n,
+                    .Err(e) => { failures.push(provider_error(p, "image row failed; watermark retained", e)); group_ok = false; continue },
+                }
+                if check_fragment_safety(p, frag_path, norm, content) is .Err(dets) {
+                    failures.push(provider_error(p, "image row failed; watermark retained", detector_rejection_message(dets.view_of())))
+                    group_ok = false
+                    continue
+                }
+                if !dry_run {
+                    match create_fragment(mem_db, effective, norm, content, "mine") {
+                        .Ok(_) => {},
+                        .Err(e) => {
+                            if e.contains("UNIQUE constraint failed") {
+                                if update_fragment_with_id(mem_db, effective, norm, content) is .Err(ue) {
+                                    failures.push(provider_error(p, "image row failed; watermark retained", ue))
+                                    group_ok = false
+                                    continue
+                                }
+                            } else {
+                                failures.push(provider_error(p, "image row failed; watermark retained", e))
+                                group_ok = false
+                                continue
+                            }
+                        },
+                    }
+                }
+                created += 1
+            }
+            if !group_ok { blocked = true }
+            if !blocked && group_ns > safe_through_ns {
+                safe_through_ns = group_ns
+                safe_through_str = group_ts.clone()
+            }
+            i = end
+        }
+        if !dry_run && safe_through_ns > last_ns && !safe_through_str.is_empty() {
+            if set_meta(mem_db, meta_key, safe_through_str) is .Err(e) { failures.push(e) }
+        }
+        if excluded > 0 || !failures.is_empty() {
+            print_err("images: processed=$created excluded=$excluded failed=${failures.len()}; checkpoint_blocked=$blocked\n")
+        }
+        total += created
+    }
+    if !failures.is_empty() { return .Err(std.text.join(failures, "; ")) }
+    .Ok(total)
+}
+
+pub fn mine(opts: MineOptions) -> Result<(), str>
+needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    let promote_mode = validate_mine_options(opts)?
+    if opts.insights {
+        return .Err("--insights is not available yet")
+    }
+    if !opts.embed_provider.trim().is_empty() {
+        return .Err("--embed-provider is not available yet")
+    }
+    let cfg_res = config.load_config(opts.config_path)
+    let cfg = match move cfg_res {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("load config: $e"),
+    }
+    let mem_cfg = load_memory_config(opts.config_path)?
+    let prot = new_protection(mem_cfg)?
+
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("cannot open signal watcher") }
+    defer { try std.sys.Signals.close(move watcher) }
+
+    let (provider_name, model_name, base) = resolve_memory_provider_route(cfg, opts.config_path, opts.model, opts.use_fast_model, watcher)?
+    let mem_db = resolve_db_path(opts.db_path, opts.default_db_path)
+    let sess_db = resolve_mine_session_db(cfg, opts.no_session, opts.session_db_path)?
+
+    let current_id = session_current_id(sess_db)?
+    let source_sessions = session_list_sources(sess_db, "")?
+
+    let display_model = if model_name.trim().is_empty() { "(default model)" } else { model_name.trim() }
+    if !source_sessions.is_empty() {
+        if opts.limit > 0 {
+            print_out("Scanning ${source_sessions.len()} session(s) for up to ${opts.limit} extraction attempt(s) with $provider_name / $display_model\n")
+        } else {
+            print_out("Scanning ${source_sessions.len()} session(s) for extraction with $provider_name / $display_model\n")
+        }
+    }
+    if opts.dry_run {
+        print_out("Dry run mode: no database writes will be performed.\n")
+    }
+
+    let states = list_mining_states(mem_db)?
+    let states_by_session: Map<str, MiningState> = Map.new()
+    for st in states { states_by_session.insert(st.session_id.clone(), st.clone()) }
+    let max_seqs = session_max_sequences(sess_db)?
+
+    let now_ns = now_epoch_ns()
+    let cutoff_ns: Option<i64> = if opts.since_ns > 0 { .Some(now_ns - opts.since_ns) } else { .None }
+    let agent_filter = opts.agent.trim()
+
+    let frag_cache: Map<str, AgentCorpus> = Map.new()
+    let eligible: i64 = 0
+    let attempts: i64 = 0
+    let total_created: i64 = 0
+    let total_updated: i64 = 0
+    let total_skipped: i64 = 0
+    let batch_errors: Vec<str> = []
+    let successful_agents_set: Set<str> = Set.new()
+    let successful_agents: Vec<str> = []
+    let summary_stats = MineSummaryStats {}
+    let total_sessions = source_sessions.len()
+
+    for idx in 0..total_sessions {
+        if opts.limit > 0 && attempts >= opts.limit { break }
+        let summary = source_sessions[idx]
+        if states_by_session.get_cloned(summary.id) is .Some(st) {
+            if max_seqs.get_cloned(summary.id) is .Some(max_seq) && st.last_mined_offset > max_seq {
+                continue
+            }
+        }
+        // Candidate filtering (matching Go buildMemoryMineCandidate).
+        let updated_ns = parse_timestamp_ns(summary.updated_at) ?? 0
+        if opts.message_since_ns is .Some(ms) && updated_ns < ms { continue }
+        if cutoff_ns is .Some(cut) && updated_ns < cut { continue }
+        if active_session_may_be_writing(summary, now_ns) { continue }
+        if !current_id.is_empty() && summary.id == current_id { continue }
+        if !opts.include_subagents && (summary.is_subagent || !summary.parent_id.is_empty()) { continue }
+        if has_memory_mining_tag(summary.tags) { continue }
+        if !agent_filter.is_empty() && summary.agent.trim() != agent_filter { continue }
+
+        eligible += 1
+        let position = idx + 1
+        let cand_agent = resolve_agent(opts.agent, summary.agent)
+        let candidate = MineCandidate { summary: summary.clone(), agent: cand_agent.clone() }
+
+        let state_opt = get_mining_state(mem_db, summary.id)?
+        let start_offset: i64 = if state_opt is .Some(st) { st.last_mined_offset } else { 0 }
+        let corpus = get_agent_corpus(mut frag_cache, mem_db, cand_agent, prot, opts.taxonomy_max_tokens)?
+        let existing_count = corpus.fragments.len().to_i64()
+        let load = match load_messages_for_mining(opts, prot, sess_db, candidate, start_offset, corpus.taxonomy) {
+            .Loaded { result } => move result,
+            .Blocked { sequence, reason } => {
+                let msg = "message at sequence $sequence $reason; cursor retained"
+                batch_errors.push("session ${summary.id}: $msg")
+                print_err("warning: session ${summary.id} blocked: $msg\n")
+                continue
+            },
+            .Failed { error } => return .Err("load messages for session ${summary.id}: $error"),
+        }
+        let scope_line = format_message_scope_line(opts, summary.number, load)
+        if !scope_line.is_empty() { print_out(scope_line) }
+
+        let bounded = has_message_bounds(opts)
+        if load.messages.is_empty() || (bounded && !has_text_evidence(load.messages.view_of())) {
+            if bounded && load.skipped_before > 0 {
+                print_out("[$position/$total_sessions] #${summary.number} nothing in window; checkpoint unchanged\n")
+                continue
+            }
+            if !opts.dry_run && load.next_offset > start_offset {
+                let _ = upsert_mining_state(mem_db, summary.id, cand_agent, load.next_offset)?
+            }
+            print_out("[$position/$total_sessions] #${summary.number} no new messages to mine\n")
+            continue
+        }
+
+        attempts += 1
+        let parts = extraction_prompt(opts, prot, candidate, start_offset, load, corpus.taxonomy)
+        let stats = new_extraction_stats(candidate, start_offset, load.next_offset, existing_count, load, parts, opts.prompt_max_tokens)
+        let timer = std.time.Timer.start()
+        let (extracted, err_opt) = run_extraction_request(watcher, base, model_name, opts, mem_db, cand_agent, parts.prompt, prot, mut stats)
+        if !opts.dry_run {
+            record_extraction_sources(opts, mem_db, candidate, start_offset, load, extracted)
+        }
+        stats.duration_ms = timer.elapsed_ms()
+        if err_opt is .Some(err_msg) {
+            if opts.show_stats {
+                print_out("[$position/$total_sessions] #${summary.number} failed ${stats_one_line(stats)}\n")
+                summary_stats_add(mut summary_stats, stats)
+            }
+            let _ = frag_cache.remove(cand_agent.trim())
+            batch_errors.push(err_msg.clone())
+            total_created += extracted.created
+            total_updated += extracted.updated
+            print_err("warning: session ${summary.id} batch at offset $start_offset incomplete; cursor retained; create=${extracted.created} update=${extracted.updated} rejected=${rejection_summary(extracted)}: $err_msg\n")
+            continue
+        }
+        if !opts.dry_run {
+            let _ = upsert_mining_state(mem_db, summary.id, cand_agent, load.next_offset)?
+            if !extracted.affected_paths.is_empty() {
+                let _ = frag_cache.remove(cand_agent.trim())
+            }
+        }
+        if successful_agents_set.insert(cand_agent.clone()) {
+            successful_agents.push(cand_agent.clone())
+        }
+        total_created += extracted.created
+        total_updated += extracted.updated
+        total_skipped += extracted.skipped
+        print_out("[$position/$total_sessions] #${summary.number} mined messages [$start_offset,${load.next_offset}): create=${extracted.created} update=${extracted.updated} skip=${extracted.skipped} rejected=${rejection_summary(extracted)}\n")
+        if opts.show_stats {
+            print_out("[$position/$total_sessions] #${summary.number} ${stats_one_line(stats)}\n")
+            summary_stats_add(mut summary_stats, stats)
+        }
+    }
+
+    if eligible == 0 {
+        print_out("No sessions eligible for memory mining.\n")
+    }
+
+    let phase_errors: Vec<str> = []
+    if has_message_bounds(opts) {
+        print_out("Message-bounded mode: skipping image mining phase; image watermark unchanged.\n")
+    } else if opts.dry_run {
+        print_out("Dry run mode: skipping image mining phase.\n")
+    } else {
+        match mine_generated_images(mem_db, opts.agent, opts.dry_run, prot) {
+            .Ok(cnt) => {
+                if cnt > 0 { print_out("mined $cnt image fragment(s)\n") }
+            },
+            .Err(e) => {
+                phase_errors.push(e.clone())
+                print_err("warning: image mining incomplete: $e\n")
+            },
+        }
+    }
+    if opts.embed {
+        if opts.dry_run {
+            print_out("Dry run mode: skipping EMBED phase.\n")
+        } else {
+            print_err("warning: embedding is not available yet; skipping EMBED phase\n")
+        }
+    }
+    if promote_mode != "never" {
+        if opts.dry_run {
+            print_out("Dry run mode: skipping PROMOTE phase.\n")
+        } else {
+            let promote_agents: Vec<str> = if !agent_filter.is_empty() {
+                [agent_filter.clone()]
+            } else {
+                let sorted = successful_agents.clone()
+                sorted.sort()
+                move sorted
+            }
+            for ag in promote_agents {
+                if promote_mode == "auto" {
+                    match should_run_auto_promote(mem_db, ag, opts.promote_every_ns) {
+                        .Ok(true) => {},
+                        .Ok(false) => continue,
+                        .Err(e) => {
+                            print_err("warning: failed checking auto-promote schedule for $ag: $e\n")
+                            continue
+                        },
+                    }
+                }
+                match run_memory_promote_flow(
+                    cfg,
+                    mem_db,
+                    prot,
+                    watcher,
+                    .Some((model_name.clone(), base.clone())),
+                    MemoryPromoteFlowOptions {
+                        config_path: opts.config_path.clone(),
+                        session_db_path: opts.session_db_path.clone(),
+                        no_session: opts.no_session,
+                        agent: ag.clone(),
+                        since_ns: 0,
+                        recent_max_bytes: DEFAULT_RECENT_MAX_BYTES,
+                        model: opts.model.trim(),
+                        dry_run: false,
+                        quiet_nothing: true,
+                    },
+                ) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        phase_errors.push(e.clone())
+                        print_err("warning: promote failed for $ag: $e\n")
+                    },
+                }
+            }
+        }
+    }
+
+    print_out("Done. create=$total_created update=$total_updated skip=$total_skipped\n")
+    if opts.show_stats {
+        let s = format_summary_stats(summary_stats)
+        if !s.is_empty() { print_out(s) }
+    }
+    if !batch_errors.is_empty() {
+        phase_errors.push("${batch_errors.len()} failed memory batch(es); cursors retained for retry: ${std.text.join(batch_errors, "; ")}")
+    }
+    if !phase_errors.is_empty() {
+        return .Err(std.text.join(phase_errors, "\n"))
+    }
+    .Ok(())
+}
+
+pub fn mine_main(fs: cli.FlagSet, config_path: str) -> u8
+needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    let msg_since_raw = flag_str(fs, "message-since")
+    let msg_before_raw = flag_str(fs, "message-before")
+    let msg_since_ns = match parse_message_time_flag("message-since", msg_since_raw) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let msg_before_ns = match parse_message_time_flag("message-before", msg_before_raw) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let opts = MineOptions {
+        db_path: flag_str(fs, "db"),
+        default_db_path: default_db_path(),
+        session_db_path: flag_str(fs, "session-db"),
+        no_session: flag_bool(fs, "no-session"),
+        config_path: config_path.clone(),
+        agent: flag_str(fs, "agent"),
+        dry_run: flag_bool(fs, "dry-run"),
+        model: flag_str(fs, "model"),
+        since_ns: flag_duration(fs, "since"),
+        message_since_raw: move msg_since_raw,
+        message_before_raw: move msg_before_raw,
+        message_since_ns: msg_since_ns,
+        message_before_ns: msg_before_ns,
+        limit: flag_int(fs, "limit", 0),
+        batch_size: flag_int(fs, "batch-size", 10),
+        include_subagents: flag_bool(fs, "include-subagents"),
+        max_messages: flag_int(fs, "max-messages", 0),
+        read_bytes: flag_int(fs, "read-bytes", DEFAULT_MINE_READ_BYTES),
+        embed: flag_bool(fs, "embed"),
+        embed_provider: flag_str(fs, "embed-provider"),
+        promote: flag_str(fs, "promote"),
+        promote_every_ns: flag_duration(fs, "promote-every"),
+        insights: flag_bool(fs, "insights"),
+        prompt_max_tokens: flag_int(fs, "prompt-max-tokens", DEFAULT_MINE_PROMPT_MAX_TOKENS),
+        taxonomy_max_tokens: flag_int(fs, "taxonomy-max-tokens", DEFAULT_MINE_TAXONOMY_MAX_TOKENS),
+        tool_max_turns: flag_int(fs, "tool-max-turns", DEFAULT_MINE_TOOL_MAX_TURNS),
+        max_output_tokens: flag_int(fs, "max-output-tokens", DEFAULT_MINE_MAX_OUTPUT_TOKENS),
+        show_stats: flag_bool(fs, "stats"),
+        use_fast_model: flag_bool(fs, "fast-model"),
+    }
+    match mine(opts) {
+        .Ok(_) => 0,
+        .Err(e) => cmd.cli_error(e),
+    }
+}
+
+pub fn flag_str(fs: cli.FlagSet, name: str) -> str {
+    for flag in fs.flags {
+        if flag.name == name { return flag.value.text() }
+    }
+    ""
+}
+
+pub fn flag_bool(fs: cli.FlagSet, name: str) -> bool {
+    for flag in fs.flags {
+        if flag.name == name {
+            if flag.value is .Bool(v) { return v }
+        }
+    }
+    false
+}
+
+pub fn flag_int(fs: cli.FlagSet, name: str, fallback: i64) -> i64 {
+    for flag in fs.flags {
+        if flag.name == name {
+            if flag.value is .Int(v) { return v }
+        }
+    }
+    fallback
+}
+
+pub fn flag_duration(fs: cli.FlagSet, name: str) -> i64 {
+    for flag in fs.flags {
+        if flag.name == name {
+            if flag.value is .Duration(v) { return v }
+        }
+    }
+    0
+}

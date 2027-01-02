@@ -23,7 +23,7 @@ pub struct Options {
 @derive(std.Json)
 priv struct Config { file: str, web: bool, jobs: bool, api: bool, base: str, token: str, title: str, yes: str, no: str, approvals: bool = false, uploads: bool = false, upload_owner: str = "", }
 @derive(std.Json)
-pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", auth_ok: bool = false, head: bool = false, }
+pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, body_b64: bool = false, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", auth_ok: bool = false, head: bool = false, }
 
 @derive(std.Json)
 priv struct QueuedJobServiceStart { file: str, parent: str, workspace: str, endpoint: str }
@@ -78,6 +78,10 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         let ctl = std.bytes.Bytes.zeroed(1)
         let handle = if req.handle != 0 { req.handle } else { image.Native.web_run_ctl(0,mut ctl.slice_mut(0,1)) }
         app.serve.sessions.recover(req,handle,mut runs)
+        return
+    }
+    if req.path == "/v1/mentions/search" {
+        handle_mentions_search(req, name, model)
         return
     }
     if req.path == "/v1/sessions/pinned-order" {
@@ -348,7 +352,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         let init = std.bytes.Bytes.zeroed(1)
         if image.Native.js(2,std.bytes.of_str(spec),mut init.slice_mut(0,1)) != 1 { return cmd.cli_error("cannot open installed web agent's private job scheduler") }
     }
-    let buf = std.bytes.Bytes.zeroed(1048576)
+    let buf = std.bytes.Bytes.zeroed(12582912)
     let serial: u64 = 0
     let configured_timeout = match config_string(snapshot, "serve", "response_timeout") {
         .Ok(value) => move value,
@@ -388,7 +392,19 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         let text = buf.to_str_range(0,n) catch { _ => { send(400,"{}"); continue } }
         let req = std.json.decode<Request>(text) catch { _ => { send(400,"{}"); continue } }
         if api {
-            if req.method == "POST" && req.path == "/v1/chat/completions" {
+            if req.path == "/v1/transcribe" {
+                handle_transcribe(req, path)
+                continue
+            }
+            if req.path == "/v1/chat/completions" {
+                if req.method != "POST" {
+                    send_allow("POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+                    continue
+                }
+                if !app.serve.sessions.is_json_content_type(req.content_type) {
+                    send(415, app.serve.sessions.openai_error("invalid_request_error", "Content-Type must be application/json"))
+                    continue
+                }
                 if !req.sid.is_empty() || !req.query.is_empty() || !req.request_key.is_empty() {
                     send(400,app.serve.completions.completion_error("invalid_request_error","Chat completions are stateless"))
                 } else {
@@ -398,7 +414,11 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
                 continue
             }
             // Web discovery shares the effective identity with Responses via dispatch.
-            if !opts.web && req.method == "GET" {
+            if !opts.web && (req.path == "/v1/models" || req.path == "/v1/providers") {
+                if req.method != "GET" || req.head {
+                    send_allow("GET", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+                    continue
+                }
                 let data = web_catalog(req.path,api_name,api_model,display_name(cfg,api_name))
                 if !data.is_empty() { send(200,data); continue }
             }

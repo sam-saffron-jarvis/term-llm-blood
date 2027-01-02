@@ -1,0 +1,548 @@
+namespace app.memory
+
+// `memory update-recent` command implementation.
+// Matches Go internal/app/memory/freshen.go.
+
+pub const DEFAULT_UPDATE_RECENT_MAX_INPUT_CHARS: i64 = 120000
+pub const MEMORY_UPDATE_RECENT_BYTES_PER_TOKEN: i64 = 4
+pub const DEFAULT_UPDATE_RECENT_TARGET_TOKENS: i64 = 2500
+pub const DEFAULT_UPDATE_RECENT_FRAGMENT_CHARS: i64 = 10000
+priv const MEMORY_UPDATE_RECENT_LABEL_BYTES: u64 = 120
+priv const MEMORY_UPDATE_RECENT_USER_CHAR_CAP: u64 = 2000
+priv const MEMORY_UPDATE_RECENT_ASSISTANT_CHAR_CAP: u64 = 2000
+priv const UPDATE_RECENT_MSG_PAGE_SIZE: i64 = 100
+
+pub struct UpdateRecentOptions {
+    pub config_path: str = "",
+    pub db_path: str = "",
+    pub session_db_path: str = "",
+    pub no_session: bool = false,
+    pub agent: str = "",
+    pub dry_run: bool = false,
+    pub max_input_chars: i64 = DEFAULT_UPDATE_RECENT_MAX_INPUT_CHARS,
+    pub target_tokens: i64 = DEFAULT_UPDATE_RECENT_TARGET_TOKENS,
+    pub fragment_chars: i64 = DEFAULT_UPDATE_RECENT_FRAGMENT_CHARS,
+    pub model: str = "",
+    pub file: str = "",
+}
+
+pub struct UpdateRecentSession {
+    pub id: str = "",
+    pub number: i64 = 0,
+    pub status: str = "",
+    pub updated_at_ns: i64 = 0,
+    pub origin: str = "",
+    pub title: str = "",
+}
+
+pub struct UpdateRecentRead {
+    pub text: str = "",
+    pub sources: Vec<RecentSource> = [],
+    pub offsets: Map<str, i64> = Map.new(),
+    pub exhausted: bool = true,
+    pub changed: bool = false,
+    pub deferred_from_ns: i64 = 0,
+}
+
+pub fn memory_update_recent_meta_key(agent_name: str) -> str {
+    let ag = resolve_agent("", agent_name)
+    "update_recent_exhausted_at_$ag"
+}
+
+pub fn update_recent_offset_meta_key(session_id: str) -> str {
+    "update_recent_offset_${session_id.trim()}"
+}
+
+pub fn resolve_agent_recent_path(cfg: cmd.CliConfig, agent_name: str) -> Result<str, str>
+needs { agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let ag = resolve_agent("", agent_name)
+    // Check local .term-llm/agents/<ag>/agent.yaml first (matches Go agents.NewRegistry).
+    let local_dir = std.path.join(".term-llm/agents", ag)
+    let local_manifest = std.path.join(local_dir, "agent.yaml")
+    let has_local = std.sys.Fs.exists(local_manifest) catch { _ => false }
+    if has_local {
+        return .Ok(std.path.join(local_dir, "memory/recent.md"))
+    }
+    if agents.find_ask(cfg, ag, false) is .Ok(profile) {
+        if profile.source != "builtin" && !profile.bundle_root.is_empty() {
+            let source_path = if profile.bundle_name.is_empty() {
+                profile.bundle_root.clone()
+            } else {
+                std.path.join(profile.bundle_root, profile.bundle_name)
+            }
+            return .Ok(std.path.join(source_path, "memory/recent.md"))
+        }
+    }
+    let config_dir = if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        "$xdg/term-llm"
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        "$home/.config/term-llm"
+    } else {
+        return .Err("resolve config dir: HOME and XDG_CONFIG_HOME are unset")
+    }
+    .Ok(std.path.join(config_dir, "agents/$ag/memory/recent.md"))
+}
+
+pub fn resolve_update_recent_path(file: str, cfg: cmd.CliConfig, agent_name: str) -> Result<str, str>
+needs { agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let f = file.trim()
+    if !f.is_empty() { return .Ok(move f) }
+    resolve_agent_recent_path(cfg, agent_name)
+}
+
+priv fn read_last_updated_recent_at(mem_db: str, agent_name: str) -> Result<i64, str> needs { SqlNative, std.sys.Stdio } {
+    let val = match get_meta(mem_db, memory_update_recent_meta_key(agent_name)) {
+        .Ok(v) => v.trim(),
+        .Err(e) => return .Err("get last update-recent timestamp: $e"),
+    }
+    if val.is_empty() { return .Ok(0) }
+    let ts = std.time.parse_rfc3339(val) catch {
+        _ => {
+            print_err("warning: invalid last update-recent timestamp for $agent_name (\"$val\"), defaulting to zero\n")
+            return .Ok(0)
+        },
+    }
+    .Ok(ts.ns)
+}
+
+priv fn read_update_recent_offset(mem_db: str, session_id: str) -> Result<i64, str> needs { SqlNative, std.sys.Stdio } {
+    let val = match get_meta(mem_db, update_recent_offset_meta_key(session_id)) {
+        .Ok(v) => v.trim(),
+        .Err(e) => return .Err("get update-recent offset for session $session_id: $e"),
+    }
+    if val.is_empty() { return .Ok(0) }
+    let offset = std.text.parse_i64(val) catch {
+        _ => {
+            print_err("warning: invalid update-recent offset for session $session_id (\"$val\"), defaulting to 0\n")
+            return .Ok(0)
+        },
+    }
+    if offset < 0 {
+        print_err("warning: invalid update-recent offset for session $session_id (\"$val\"), defaulting to 0\n")
+        return .Ok(0)
+    }
+    .Ok(offset)
+}
+
+priv fn next_update_recent_checkpoint(run_start_ns: i64, read: UpdateRecentRead) -> i64 {
+    if read.deferred_from_ns > 0 && read.deferred_from_ns < run_start_ns {
+        read.deferred_from_ns
+    } else {
+        run_start_ns
+    }
+}
+
+priv fn update_recent_session_state(status: str) -> str {
+    match status {
+        "complete" => "completed",
+        "active" => "active",
+        "error" => "error",
+        "interrupted" => "interrupted",
+        _ => {
+            let s = status.trim()
+            if s.is_empty() { "unknown" } else { s }
+        },
+    }
+}
+
+priv fn truncate_update_recent_text(text: str, max_chars: u64, ellipsis: bool) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || max_chars == 0 { return "" }
+    let count: u64 = 0
+    let out = ""
+    let truncated = false
+    for ch in trimmed.chars() {
+        if count >= max_chars {
+            truncated = true
+            break
+        }
+        out.push_char(ch)
+        count += 1
+    }
+    if truncated && ellipsis {
+        out.push("...")
+    }
+    out
+}
+
+priv fn update_recent_label(protection: MemoryProtection, text: str) -> str {
+    let collapsed = collapse_fields(sanitize(protection, text))
+    if collapsed.len() <= MEMORY_UPDATE_RECENT_LABEL_BYTES {
+        return collapsed
+    }
+    safe_utf8_prefix(collapsed, MEMORY_UPDATE_RECENT_LABEL_BYTES)
+}
+
+priv fn format_update_recent_session_header(sess: UpdateRecentSession) -> str {
+    let name = if sess.number > 0 { "#${sess.number}" } else { sess.id.clone() }
+    let fields: Vec<str> = ["Session $name - ${update_recent_session_state(sess.status)}"]
+    if !sess.origin.is_empty() {
+        fields.push(sess.origin.clone())
+    }
+    if !sess.title.is_empty() {
+        fields.push(std.json.encode(sess.title))
+    }
+    if sess.updated_at_ns > 0 {
+        fields.push("last activity ${format_rfc3339_sec(sess.updated_at_ns)}")
+    }
+    "[${std.text.join(fields, " - ")}]"
+}
+
+priv fn format_update_recent_message(msg: SessionMessage) -> str {
+    match msg.role {
+        "user" => {
+            let text = truncate_update_recent_text(msg.text_content, MEMORY_UPDATE_RECENT_USER_CHAR_CAP, false)
+            if !text.is_empty() { "User: ${indent_evidence(text)}" } else { "" }
+        },
+        "assistant" => {
+            let text = truncate_update_recent_text(msg.text_content, MEMORY_UPDATE_RECENT_ASSISTANT_CHAR_CAP, true)
+            if !text.is_empty() { "Assistant: ${indent_evidence(text)}" } else { "" }
+        },
+        _ => "",
+    }
+}
+
+priv fn append_update_recent_message(
+    mut ev: RecentEvidence,
+    max_input_chars: i64,
+    sess: UpdateRecentSession,
+    mut header_written: bool,
+    msg: SessionMessage,
+) -> Result<bool, str> {
+    let body_line = format_update_recent_message(msg)
+    if body_line.is_empty() { return .Ok(false) }
+    let msg_ns = parse_timestamp_ns(msg.created_at) ?? 0
+    let source = if msg_ns <= 0 {
+        RecentSource { at_ns: sess.updated_at_ns, unresolved: true }
+    } else {
+        RecentSource { at_ns: msg_ns, unresolved: false }
+    }
+    let line = "${source.label(ev.sources.len() + 1)} $body_line"
+    let prefix = if !header_written {
+        let hdr = "${format_update_recent_session_header(sess)}\n"
+        if !ev.text.is_empty() { "\n\n---\n\n$hdr" } else { hdr }
+    } else {
+        "\n"
+    }
+    let remaining = max_input_chars - ev.text.len().to_i64() - prefix.len().to_i64()
+    if line.len().to_i64() > remaining {
+        if !ev.text.is_empty() {
+            return .Ok(true)
+        }
+        // Single message must not block progress: keep header + role prefix and clip text on UTF-8 boundary.
+        let colon = line.find(": ") ?? 0
+        let role = line[..colon].clone()
+        let text = if colon + 2 <= line.len() { line[(colon + 2)..].clone() } else { "" }
+        let text_budget = remaining - role.len().to_i64() - 2
+        if text_budget <= 0 {
+            return .Err("max-input-chars is too small for session ${sess.id} header and message")
+        }
+        let clipped = safe_utf8_prefix(text, text_budget.to_u64())
+        if clipped.is_empty() {
+            return .Err("max-input-chars is too small for session ${sess.id} message text")
+        }
+        line = "$role: $clipped"
+    }
+    ev.text.push(prefix)
+    ev.text.push(line)
+    ev.sources.push(move source)
+    header_written = true
+    .Ok(false)
+}
+
+priv fn list_update_recent_sessions(
+    sess_db: str,
+    agent_name: str,
+    updated_at_or_after_ns: i64,
+    current: Option<SessionSummary>,
+    now_ns: i64,
+) -> Result<(Vec<UpdateRecentSession>, i64), str> needs { SqlNative } {
+    let summaries = match session_list_sources(sess_db, agent_name) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("list memory source sessions: $e"),
+    }
+    let cutoff = if updated_at_or_after_ns > 0 { truncate_to_sec_ns(updated_at_or_after_ns) } else { 0 }
+    let seen: Set<str> = Set.new()
+    let deferred_from: i64 = 0
+    let sessions: Vec<UpdateRecentSession> = []
+
+    for summary in summaries {
+        let updated_ns = parse_timestamp_ns(summary.updated_at) ?? 0
+        if resolve_agent("", summary.agent) != agent_name { continue }
+        if cutoff > 0 && updated_ns < cutoff { continue }
+        if active_session_may_be_writing(summary, now_ns) {
+            if deferred_from <= 0 || updated_ns < deferred_from {
+                deferred_from = updated_ns
+            }
+            continue
+        }
+        sessions.push(UpdateRecentSession {
+            id: summary.id.clone(),
+            number: summary.number,
+            status: summary.status.clone(),
+            updated_at_ns: updated_ns,
+            origin: summary.origin.clone(),
+            title: summary.preferred_long_title(),
+        })
+        let _ = seen.insert(summary.id.clone())
+    }
+
+    if current is .Some(cur) {
+        let cur_updated = parse_timestamp_ns(cur.updated_at) ?? 0
+        if !seen.contains(cur.id) &&
+            resolve_agent("", cur.agent) == agent_name &&
+            (cutoff <= 0 || cur_updated >= cutoff) {
+            sessions.push(UpdateRecentSession {
+                id: cur.id.clone(),
+                number: cur.number,
+                status: cur.status.clone(),
+                updated_at_ns: cur_updated,
+            })
+        }
+    }
+
+    // Sort newest activity first, then number DESC, then id DESC.
+    for i in 1..sessions.len() {
+        let cur = sessions[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = sessions[j - 1]
+            let before = if prev.updated_at_ns == cur.updated_at_ns {
+                if prev.number == cur.number { prev.id < cur.id } else { prev.number < cur.number }
+            } else {
+                prev.updated_at_ns < cur.updated_at_ns
+            }
+            if before {
+                sessions[j] = sessions[j - 1].clone()
+                j -= 1
+            } else {
+                break
+            }
+        }
+        sessions[j] = move cur
+    }
+
+    .Ok((move sessions, deferred_from))
+}
+
+priv fn collect_memory_update_recent_input(
+    mem_db: str,
+    sess_db: str,
+    agent_name: str,
+    updated_at_or_after_ns: i64,
+    max_input_chars: i64,
+    protection: MemoryProtection,
+) -> Result<UpdateRecentRead, str> needs { SqlNative, std.sys.Clock, std.sys.Stdio } {
+    let current = match session_get_current(sess_db) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("get current session: $e"),
+    }
+    let now_ns = now_epoch_ns()
+    let (sessions, deferred_from) = list_update_recent_sessions(sess_db, agent_name, updated_at_or_after_ns, current, now_ns)?
+    let current_id = match current {
+        .Some(c) => c.id.clone(),
+        .None => "",
+    }
+    let tracked: Map<str, i64> = Map.new()
+    let ev = RecentEvidence {}
+    let exhausted = true
+    let changed = !sessions.is_empty() && sessions[0].updated_at_ns > updated_at_or_after_ns
+
+    for i in 0..sessions.len() {
+        let sess = sessions[i]
+        let start_offset = read_update_recent_offset(mem_db, sess.id)?
+        if !current_id.is_empty() && sess.id == current_id {
+            let unread = match session_messages_from(sess_db, sess.id, start_offset, 1) {
+                .Ok(v) => v,
+                .Err(e) => return .Err("check current session ${sess.id}: $e"),
+            }
+            if !unread.is_empty() && (deferred_from <= 0 || sess.updated_at_ns < deferred_from) {
+                deferred_from = sess.updated_at_ns
+            }
+            continue
+        }
+
+        let shown = UpdateRecentSession {
+            id: update_recent_label(protection, sess.id),
+            number: sess.number,
+            status: sess.status.clone(),
+            updated_at_ns: sess.updated_at_ns,
+            origin: update_recent_label(protection, sess.origin),
+            title: update_recent_label(protection, sess.title),
+        }
+        let header_written = false
+        loop {
+            let messages = match session_messages_from(sess_db, sess.id, start_offset, UPDATE_RECENT_MSG_PAGE_SIZE) {
+                .Ok(v) => v,
+                .Err(e) => return .Err("get messages for session ${sess.id}: $e"),
+            }
+            for raw_msg in messages {
+                let msg = raw_msg.clone()
+                msg.text_content = sanitize(protection, msg.text_content)
+                let stop = append_update_recent_message(mut ev, max_input_chars, shown, mut header_written, msg)?
+                if stop {
+                    return .Ok(UpdateRecentRead {
+                        text: move ev.text,
+                        sources: move ev.sources,
+                        offsets: move tracked,
+                        exhausted: false,
+                        changed,
+                        deferred_from_ns: deferred_from,
+                    })
+                }
+                start_offset = msg.sequence + 1
+                tracked.insert(sess.id.clone(), start_offset)
+            }
+            if messages.len().to_i64() < UPDATE_RECENT_MSG_PAGE_SIZE {
+                break
+            }
+            if ev.text.len().to_i64() >= max_input_chars {
+                return .Ok(UpdateRecentRead {
+                    text: move ev.text,
+                    sources: move ev.sources,
+                    offsets: move tracked,
+                    exhausted: false,
+                    changed,
+                    deferred_from_ns: deferred_from,
+                })
+            }
+        }
+        if ev.text.len().to_i64() >= max_input_chars {
+            exhausted = i == sessions.len() - 1
+            break
+        }
+    }
+
+    .Ok(UpdateRecentRead {
+        text: move ev.text,
+        sources: move ev.sources,
+        offsets: move tracked,
+        exhausted,
+        changed,
+        deferred_from_ns: deferred_from,
+    })
+}
+
+priv fn collect_update_recent(
+    mem_db: str,
+    sess_db: str,
+    agent_name: str,
+    opts: UpdateRecentOptions,
+    now_ns: i64,
+    missing: bool,
+    protection: MemoryProtection,
+) -> Result<RecentInput, str> needs { SqlNative, std.sys.Clock, std.sys.Stdio } {
+    let last_at = read_last_updated_recent_at(mem_db, agent_name)?
+    let read = collect_memory_update_recent_input(mem_db, sess_db, agent_name, last_at, opts.max_input_chars, protection)?
+    let input = RecentInput {
+        evidence: read.text.clone(),
+        sources: read.sources.clone(),
+        checkpoints: [],
+    }
+    for (sid, offset) in read.offsets.entries() {
+        input.checkpoints.push(MetaUpdate {
+            key: update_recent_offset_meta_key(sid),
+            value: "$offset",
+            merge: .MaxInt,
+        })
+    }
+    if read.exhausted && (!read.offsets.is_empty() || read.changed) {
+        let next_ns = next_update_recent_checkpoint(now_ns, read)
+        input.checkpoints.push(MetaUpdate {
+            key: memory_update_recent_meta_key(agent_name),
+            value: format_rfc3339_ns(next_ns),
+            merge: .MaxTime,
+        })
+    }
+    if (input.sources.is_empty() && !missing) || opts.fragment_chars <= 0 {
+        return .Ok(move input)
+    }
+    let fragments = list_recent_fragments(mem_db, agent_name, protection)?
+    let ev = RecentEvidence { text: input.evidence.clone(), sources: input.sources.clone() }
+    let _ = ev.add_fragments(mem_db, sess_db, fragments.view_of(), opts.fragment_chars, protection)?
+    input.evidence = move ev.text
+    input.sources = move ev.sources
+    .Ok(move input)
+}
+
+/// Resolves the LLM route for update-recent: tries fast provider when no `--model` is given,
+/// falling back to the normal provider if no fast model is configured.
+pub fn resolve_update_recent_provider_route(
+    cfg_raw: cmd.CliConfig,
+    config_path: str,
+    model_override: str,
+    watcher: std.sys.SignalWatcher,
+) -> Result<(str, str, str), str>
+needs { config.Yaml, image.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let m = model_override.trim()
+    if m.is_empty() {
+        if resolve_memory_provider_route(cfg_raw, config_path, "", true, watcher) is .Ok(route) {
+            return .Ok(move route)
+        }
+        return resolve_memory_provider_route(cfg_raw, config_path, "", false, watcher)
+    }
+    resolve_memory_provider_route(cfg_raw, config_path, m, false, watcher)
+}
+
+pub fn update_recent(opts: UpdateRecentOptions) -> Result<(), str>
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    if opts.max_input_chars <= 0 {
+        return .Err("--max-input-chars must be > 0")
+    }
+    let max_bytes = recent_budget("--target-recent-tokens", opts.target_tokens, MEMORY_UPDATE_RECENT_BYTES_PER_TOKEN)?
+
+    let cfg = config.load_config(opts.config_path)?
+    let mem_cfg = load_memory_config(opts.config_path)?
+    let protection = new_protection(mem_cfg)?
+    let agent_name = resolve_agent(opts.agent, "")
+    let mem_db = resolve_db_path(opts.db_path, "")
+
+    let sess_db = resolve_mine_session_db(cfg, opts.no_session, opts.session_db_path)?
+    let recent_path = resolve_update_recent_path(opts.file, cfg, agent_name)?
+
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch {
+        _ => return .Err("cannot open signal watcher"),
+    }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+
+    let ed = RecentEditor {
+        mem_db: mem_db.clone(),
+        agent: agent_name.clone(),
+        path: move recent_path,
+        max_bytes,
+        dry_run: opts.dry_run,
+        protection: protection.clone(),
+    }
+
+    run_recent_editor(
+        mut ed,
+        { now_ns, missing =>
+            collect_update_recent(mem_db, sess_db, agent_name, opts, now_ns, missing, protection)
+        },
+        { prompt =>
+            let (_, model, base) = resolve_update_recent_provider_route(cfg, opts.config_path, opts.model, watcher)?
+            request_recent_edits(watcher, base, model, prompt, max_bytes, protection)
+        },
+    )
+}
+
+pub fn update_recent_main(fs: cli.FlagSet, config_path: str) -> u8
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    let opts = UpdateRecentOptions {
+        config_path: config_path.clone(),
+        db_path: flag_str(fs, "db"),
+        session_db_path: flag_str(fs, "session-db"),
+        no_session: flag_bool(fs, "no-session"),
+        agent: flag_str(fs, "agent"),
+        dry_run: flag_bool(fs, "dry-run"),
+        max_input_chars: flag_int(fs, "max-input-chars", DEFAULT_UPDATE_RECENT_MAX_INPUT_CHARS),
+        target_tokens: flag_int(fs, "target-recent-tokens", DEFAULT_UPDATE_RECENT_TARGET_TOKENS),
+        fragment_chars: flag_int(fs, "fragment-chars", DEFAULT_UPDATE_RECENT_FRAGMENT_CHARS),
+        model: flag_str(fs, "model"),
+        file: flag_str(fs, "file"),
+    }
+    match update_recent(opts) {
+        .Ok(_) => 0u8,
+        .Err(msg) => cmd.cli_error(msg),
+    }
+}

@@ -14,6 +14,7 @@ directory and its row get out of step.
 | `internal/agents/profile` | `internal/agents` | Installed agent profiles: YAML, scripts, tools and consent |
 | `internal/app/ask` | Same | The `ask` command |
 | `internal/app/chat` | Same | The `chat` command: startup, turns and session wiring |
+| `internal/app/memory` | Same | Memory mining, promotion, consolidation, freshening, sync and images |
 | `internal/app/providers` | Same | The `providers` command |
 | `internal/app/proxy` | Same | Credential proxy: policy, callers, grants, forwarding and admin |
 | `internal/app/proxy/ledger` | Same | Proxy request and charge records |
@@ -72,6 +73,7 @@ directory and its row get out of step.
 | `internal/llm/providers/responsesproviders/zen` | `internal/llm/providers/responsesproviders` | OpenCode Zen |
 | `internal/mcp` | Same | MCP client and the `mcp` command |
 | `internal/memory` | Same | Memory store, search and the `memory` command |
+| `internal/mentions` | Same | Project `@` mention parsing, discovery, fuzzy matching, and model mention helpers |
 | `internal/providerhttp` | Same | Shared provider HTTP client |
 | `internal/proxyclient` | Same | Inference through a delegated credential proxy |
 | `internal/render/markdown` | Same | Markdown to terminal text |

@@ -1,0 +1,353 @@
+namespace app.memory
+
+pub struct ExtractionResult {
+    pub created: i64 = 0,
+    pub updated: i64 = 0,
+    pub skipped: i64 = 0,
+    pub rejected: i64 = 0,
+    pub detector_ids: Vec<str> = [],
+    pub affected_paths: Vec<str> = [],
+    pub affected_ids: Map<str, str> = Map.new(),
+    pub final_text: str = "",
+}
+
+pub fn rejection_summary(r: ExtractionResult) -> str {
+    if r.detector_ids.is_empty() { return "${r.rejected}" }
+    "${r.rejected} (${std.text.join(r.detector_ids, ", ")})"
+}
+
+pub struct ExtractionCollector {
+    pub created: i64 = 0,
+    pub updated: i64 = 0,
+    pub skipped: i64 = 0,
+    pub rejected: i64 = 0,
+    pub affected_ids: Map<str, str> = Map.new(),
+    pub pending: Set<str> = Set.new(),
+    pub detectors: Set<str> = Set.new(),
+    pub detector_list: Vec<str> = [],
+}
+
+priv fn write_key(p: str) -> str {
+    clean_posix_path(p)
+}
+
+pub fn collector_note_safety_failure(mut c: ExtractionCollector, p: str, detector_ids: [str]) {
+    let _ = c.pending.insert(write_key(p))
+    c.rejected += 1
+    for id in detector_ids {
+        if c.detectors.insert(id.clone()) { c.detector_list.push(id.clone()) }
+    }
+}
+
+pub fn collector_pending_error(c: ExtractionCollector) -> Option<str> {
+    if c.pending.is_empty() { return .None }
+    .Some("$MEMORY_SAFETY_PREFIX: ${c.pending.len()} unresolved write(s); batch cursor retained; retry a corrected write to the same path")
+}
+
+pub fn collector_note_created(mut c: ExtractionCollector, path: str, id: str) {
+    let _ = c.pending.remove(write_key(path))
+    c.created += 1
+    c.affected_ids.insert(path.clone(), id.clone())
+}
+
+pub fn collector_note_updated(mut c: ExtractionCollector, path: str, id: str) {
+    let _ = c.pending.remove(write_key(path))
+    c.updated += 1
+    c.affected_ids.insert(path.clone(), id.clone())
+}
+
+pub fn collector_note_unchanged(mut c: ExtractionCollector, path: str, id: str) {
+    let _ = c.pending.remove(write_key(path))
+    c.skipped += 1
+    c.affected_ids.insert(path.clone(), id.clone())
+}
+
+pub fn collector_note_skipped(mut c: ExtractionCollector) {
+    c.skipped += 1
+}
+
+priv fn sorted_keys(keys: [str]) -> Vec<str> {
+    let out = keys.to_vec()
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1] > cur {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = move cur
+    }
+    out
+}
+
+pub fn collector_result(c: ExtractionCollector, final_text: str) -> ExtractionResult {
+    let paths: Vec<str> = []
+    for (p, _) in c.affected_ids.entries() { paths.push(p.clone()) }
+    let skipped = c.skipped
+    if c.created == 0 && c.updated == 0 && skipped == 0 && c.pending.is_empty() {
+        skipped = 1
+    }
+    ExtractionResult {
+        created: c.created,
+        updated: c.updated,
+        skipped,
+        rejected: c.rejected,
+        detector_ids: sorted_keys(c.detector_list.view_of()),
+        affected_paths: sorted_keys(paths.view_of()),
+        affected_ids: c.affected_ids.clone(),
+        final_text: final_text.trim(),
+    }
+}
+
+pub fn mine_tool_definitions_json() -> str {
+    r#"[
+  {
+    "type": "function",
+    "function": {
+      "name": "memory_search_fragments",
+      "description": "Search existing memory fragments by content and path. Use this before creating a new fragment when duplicate or overlapping memory might already exist.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "description": "Search query describing the memory you want to inspect"},
+          "limit": {"type": "integer", "description": "Maximum number of hits to return (default 5, max 8)", "default": 5}
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "memory_list_fragments",
+      "description": "List existing memory fragment paths, optionally narrowed by prefix. Use this when you know the area of memory you want to inspect but not the exact path.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "prefix": {"type": "string", "description": "Optional path prefix such as fragments/preferences or images/2026-03"},
+          "limit": {"type": "integer", "description": "Maximum number of paths to return (default 20)", "default": 20}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "memory_get_fragment",
+      "description": "Read one existing memory fragment by exact path. Use this before updating a fragment so you can merge instead of overwrite blindly.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "Exact fragment path"}
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "memory_create_fragment",
+      "description": "Create a new durable memory fragment. Use this only when the memory does not already exist under a suitable path.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "Relative fragment path"},
+          "content": {"type": "string", "description": "Full fragment markdown/text content"},
+          "reason": {"type": "string", "description": "Why this new fragment is warranted"}
+        },
+        "required": ["path", "content"],
+        "additionalProperties": false
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "memory_update_fragment",
+      "description": "Update an existing durable memory fragment after inspecting it. Use this when the memory already exists and should be revised or expanded.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "Relative fragment path"},
+          "content": {"type": "string", "description": "Replacement fragment content"},
+          "reason": {"type": "string", "description": "Why this fragment should be updated"}
+        },
+        "required": ["path", "content"],
+        "additionalProperties": false
+      }
+    }
+  }
+]"#
+}
+
+priv fn safe_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    s[..end].clone()
+}
+
+priv fn exec_search_fragments(db: str, agent: str, read_bytes: i64, p: MemoryProtection, args: str) -> Result<str, str> needs { SqlNative } {
+    let cur = std.json.Cursor.new(args)
+    let kind = cur.kind() catch { _ => return .Err("parse memory_search_fragments args: invalid json") }
+    if kind != .Object { return .Err("parse memory_search_fragments args: expected object") }
+    let query = json_str_or(cur, "query").trim()
+    if query.is_empty() { return .Err("query is required") }
+    let limit = json_i64_or(cur, "limit", 5)
+    if limit <= 0 || limit > MINE_FRAGMENT_SEARCH_LIMIT { limit = 5 }
+    let hits = search_fragments_bm25(db, agent, query, limit)?
+    let items: Vec<str> = []
+    let snippet_limit = MINE_FRAGMENT_SNIPPET_CHARS
+    if read_bytes > 0 && read_bytes.to_u64() < snippet_limit { snippet_limit = read_bytes.to_u64() }
+    for hit in hits {
+        if protection_excluded(p, hit.path) { continue }
+        let frag = get_fragment(db, agent, hit.path)?
+        let .Some(f) = frag else { continue }
+        let snip = sanitize(p, f.content)
+        if snip.len() > snippet_limit { snip = "${safe_utf8_prefix(snip, snippet_limit)}..." }
+        let sp = sanitize(p, f.path)
+        let sa = sanitize(p, hit.agent)
+        items.push("    {\"id\":${std.json.encode(hit.id)},\"agent\":${std.json.encode(sa)},\"path\":${std.json.encode(sp)},\"snippet\":${std.json.encode(snip)},\"score\":${hit.score}}")
+    }
+    let arr = if items.is_empty() { "[]" } else { "[\n${std.text.join(items, ",\n")}\n  ]" }
+    .Ok("{\n  \"query\": ${std.json.encode(sanitize(p, query))},\n  \"agent\": ${std.json.encode(sanitize(p, agent))},\n  \"results\": $arr\n}")
+}
+
+priv fn exec_list_fragments(db: str, agent: str, p: MemoryProtection, args: str) -> Result<str, str> needs { SqlNative } {
+    let cur = std.json.Cursor.new(args)
+    let kind = cur.kind() catch { _ => return .Err("parse memory_list_fragments args: invalid json") }
+    if kind != .Object { return .Err("parse memory_list_fragments args: expected object") }
+    let prefix = json_str_or(cur, "prefix").trim()
+    let limit = json_i64_or(cur, "limit", MINE_FRAGMENT_LIST_LIMIT)
+    if limit <= 0 || limit > MINE_FRAGMENT_LIST_LIMIT { limit = MINE_FRAGMENT_LIST_LIMIT }
+    let paths = list_fragment_paths(db, agent, prefix, limit)?
+    let items: Vec<str> = []
+    for path in paths {
+        if !protection_excluded(p, path) {
+            items.push("    ${std.json.encode(sanitize(p, path))}")
+        }
+    }
+    let arr = if items.is_empty() { "[]" } else { "[\n${std.text.join(items, ",\n")}\n  ]" }
+    .Ok("{\n  \"agent\": ${std.json.encode(sanitize(p, agent))},\n  \"prefix\": ${std.json.encode(sanitize(p, prefix))},\n  \"paths\": $arr\n}")
+}
+
+priv fn exec_get_fragment(db: str, agent: str, read_bytes: i64, p: MemoryProtection, args: str) -> Result<str, str> needs { SqlNative } {
+    let cur = std.json.Cursor.new(args)
+    let kind = cur.kind() catch { _ => return .Err("parse memory_get_fragment args: invalid json") }
+    if kind != .Object { return .Err("parse memory_get_fragment args: expected object") }
+    let frag_path = json_str_or(cur, "path").trim()
+    if protection_excluded(p, frag_path) {
+        return .Ok("{\"found\":false,\"excluded\":true,\"reason\":\"owner memory.exclude_paths\"}")
+    }
+    if frag_path.is_empty() { return .Err("path is required") }
+    let frag = get_fragment(db, agent, frag_path)?
+    let .Some(f) = frag else {
+        return .Ok("{\n  \"agent\": ${std.json.encode(sanitize(p, agent))},\n  \"path\": ${std.json.encode(sanitize(p, frag_path))},\n  \"found\": false\n}")
+    }
+    let content = sanitize(p, f.content)
+    let safe_path = sanitize(p, f.path)
+    let limit = fragment_read_limit(read_bytes)
+    if content.len() > limit {
+        content = "${safe_utf8_prefix(content, limit)}\n... [truncated; this fragment cannot be updated, record new facts in a separate fragment]"
+    }
+    .Ok("{\n  \"agent\": ${std.json.encode(sanitize(p, agent))},\n  \"path\": ${std.json.encode(safe_path)},\n  \"found\": true,\n  \"content\": ${std.json.encode(content)}\n}")
+}
+
+priv fn exec_create_fragment(db: str, agent: str, dry_run: bool, p: MemoryProtection, mut col: ExtractionCollector, args: str) -> Result<str, str>
+needs { SqlNative, std.sys.Clock, std.sys.Random } {
+    let cur = std.json.Cursor.new(args)
+    let kind = cur.kind() catch { _ => return .Err("parse memory_create_fragment args: invalid json") }
+    if kind != .Object { return .Err("parse memory_create_fragment args: expected object") }
+    let raw_path = json_str_or(cur, "path")
+    let raw_content = json_str_or(cur, "content")
+    let frag_path = validate_fragment_path(raw_path)?
+    let content = raw_content.trim()
+    let _ = validate_fragment_content(content)?
+    if protection_excluded(p, frag_path) {
+        collector_note_skipped(mut col)
+        return .Ok("skipped: path excluded by owner memory.exclude_paths; do not relocate excluded material")
+    }
+    if check_fragment_safety(p, raw_path, frag_path, raw_content) is .Err(dets) {
+        collector_note_safety_failure(mut col, raw_path, dets.view_of())
+        return .Err(detector_rejection_message(dets.view_of()))
+    }
+    let id = ""
+    if !dry_run {
+        id = create_fragment(db, agent, frag_path, content, "mine")?
+    }
+    collector_note_created(mut col, frag_path, id)
+    .Ok("created ${sanitize(p, frag_path)}")
+}
+
+priv fn exec_update_fragment(db: str, agent: str, read_bytes: i64, dry_run: bool, p: MemoryProtection, mut col: ExtractionCollector, args: str) -> Result<str, str>
+needs { SqlNative, std.sys.Clock } {
+    let cur = std.json.Cursor.new(args)
+    let kind = cur.kind() catch { _ => return .Err("parse memory_update_fragment args: invalid json") }
+    if kind != .Object { return .Err("parse memory_update_fragment args: expected object") }
+    let raw_path = json_str_or(cur, "path")
+    let raw_content = json_str_or(cur, "content")
+    let frag_path = validate_fragment_path(raw_path)?
+    let content = raw_content.trim()
+    let _ = validate_fragment_content(content)?
+    if protection_excluded(p, frag_path) {
+        collector_note_skipped(mut col)
+        return .Ok("skipped: path excluded by owner memory.exclude_paths; do not relocate excluded material")
+    }
+    if check_fragment_safety(p, raw_path, frag_path, raw_content) is .Err(dets) {
+        collector_note_safety_failure(mut col, raw_path, dets.view_of())
+        return .Err(detector_rejection_message(dets.view_of()))
+    }
+    let existing = get_fragment(db, agent, frag_path)?
+    if existing is .Some(ex) {
+        let size = sanitize(p, ex.content).len()
+        let limit = fragment_read_limit(read_bytes)
+        if size > limit {
+            return .Err("fragment is unchanged: its $size bytes exceed the $limit-byte read limit, so replacing it would lose unread content; record new facts in a separate fragment")
+        }
+    }
+    let id = ""
+    if !dry_run {
+        let (found_id, updated) = update_fragment_with_id(db, agent, frag_path, content)?
+        if found_id.is_empty() { return .Err("fragment $frag_path does not exist") }
+        id = move found_id
+        if !updated {
+            collector_note_unchanged(mut col, frag_path, id)
+            return .Ok("unchanged ${sanitize(p, frag_path)}; corrected proposal already matches stored content")
+        }
+    }
+    collector_note_updated(mut col, frag_path, id)
+    .Ok("updated ${sanitize(p, frag_path)}")
+}
+
+pub fn execute_mine_tool(db: str, agent: str, read_bytes: i64, dry_run: bool, p: MemoryProtection, mut col: ExtractionCollector, name: str, args: str) -> (str, bool)
+needs { SqlNative, std.sys.Clock, std.sys.Random } {
+    let res: Result<str, str> = match name {
+        "memory_search_fragments" => exec_search_fragments(db, agent, read_bytes, p, args),
+        "memory_list_fragments" => exec_list_fragments(db, agent, p, args),
+        "memory_get_fragment" => exec_get_fragment(db, agent, read_bytes, p, args),
+        "memory_create_fragment" => exec_create_fragment(db, agent, dry_run, p, mut col, args),
+        "memory_update_fragment" => exec_update_fragment(db, agent, read_bytes, dry_run, p, mut col, args),
+        _ => .Err("unknown tool: $name"),
+    }
+    match res {
+        .Ok(text) => (move text, false),
+        .Err(err) => ("Error: $err", true),
+    }
+}
+
+test "collector tracks pending safety rejections and clears on corrected write to same path" {
+    let col = ExtractionCollector {}
+    collector_note_safety_failure(mut col, "auth/api.md", ["provider-key"])
+    assert collector_pending_error(col).is_some()
+    let r1 = collector_result(col, "done")
+    assert rejection_summary(r1) == "1 (provider-key)"
+
+    collector_note_created(mut col, "auth/api.md", "frag-1")
+    assert collector_pending_error(col).is_none()
+    let r2 = collector_result(col, "done")
+    assert r2.created == 1 && r2.rejected == 1 && r2.affected_paths == ["auth/api.md"]
+}

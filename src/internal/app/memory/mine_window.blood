@@ -1,0 +1,258 @@
+namespace app.memory
+
+priv const DEFAULT_PROMOTE_EVERY_NS: i64 = 21600000000000
+
+pub struct MineOptions {
+    pub db_path: str = "",
+    pub default_db_path: str = "",
+    pub session_db_path: str = "",
+    pub no_session: bool = false,
+    pub config_path: str = "",
+    pub agent: str = "",
+    pub dry_run: bool = false,
+    pub model: str = "",
+    pub since_ns: i64 = 0,
+    pub message_since_raw: str = "",
+    pub message_before_raw: str = "",
+    pub message_since_ns: Option<i64> = .None,
+    pub message_before_ns: Option<i64> = .None,
+    pub limit: i64 = 0,
+    pub batch_size: i64 = 10,
+    pub include_subagents: bool = false,
+    pub max_messages: i64 = 0,
+    pub read_bytes: i64 = DEFAULT_MINE_READ_BYTES,
+    pub embed: bool = true,
+    pub embed_provider: str = "",
+    pub promote: str = "never",
+    pub promote_every_ns: i64 = DEFAULT_PROMOTE_EVERY_NS,
+    pub insights: bool = false,
+    pub prompt_max_tokens: i64 = DEFAULT_MINE_PROMPT_MAX_TOKENS,
+    pub taxonomy_max_tokens: i64 = DEFAULT_MINE_TAXONOMY_MAX_TOKENS,
+    pub tool_max_turns: i64 = DEFAULT_MINE_TOOL_MAX_TURNS,
+    pub max_output_tokens: i64 = DEFAULT_MINE_MAX_OUTPUT_TOKENS,
+    pub show_stats: bool = false,
+    pub use_fast_model: bool = false,
+}
+
+pub enum LoadMessagesOutcome {
+    Loaded { result: MineLoadResult },
+    Blocked { sequence: i64, reason: str },
+    Failed { error: str },
+}
+
+pub fn has_message_bounds(opts: MineOptions) -> bool {
+    opts.message_since_ns.is_some() || opts.message_before_ns.is_some()
+}
+
+pub fn parse_message_time_flag(flag: str, value: str) -> Result<Option<i64>, str> {
+    if value.is_empty() { return .Ok(.None) }
+    if value.starts_with("0001-01-01T00:00:00") {
+        return .Err("--$flag must be a nonzero RFC3339 timestamp with timezone")
+    }
+    // Go requires RFC3339Nano with timezone (Z or +/-HH:MM) and nonzero timestamp.
+    let ts = std.time.parse_rfc3339(value) catch {
+        _ => return .Err("--$flag must be a nonzero RFC3339 timestamp with timezone")
+    }
+    .Ok(.Some(ts.ns))
+}
+
+pub fn validate_mine_options(opts: MineOptions) -> Result<str, str> {
+    if opts.message_since_ns is .Some(s) && opts.message_before_ns is .Some(b) && s >= b {
+        return .Err("--message-since must be earlier than --message-before")
+    }
+    if has_message_bounds(opts) && opts.insights {
+        return .Err("--insights is not supported with message time bounds; run it separately")
+    }
+    if opts.use_fast_model && !opts.model.trim().is_empty() {
+        return .Err("--fast-model and --model are mutually exclusive")
+    }
+    if opts.batch_size <= 0 { return .Err("--batch-size must be > 0") }
+    if opts.limit < 0 { return .Err("--limit must be >= 0") }
+    if opts.max_messages < 0 { return .Err("--max-messages must be >= 0") }
+    if opts.read_bytes < 0 { return .Err("--read-bytes must be >= 0") }
+    if opts.prompt_max_tokens <= 0 { return .Err("--prompt-max-tokens must be > 0") }
+    if opts.taxonomy_max_tokens <= 0 { return .Err("--taxonomy-max-tokens must be > 0") }
+    if opts.tool_max_turns <= 0 { return .Err("--tool-max-turns must be > 0") }
+    if opts.max_output_tokens <= 0 { return .Err("--max-output-tokens must be > 0") }
+
+    let mode = std.text.lower(opts.promote.trim())
+    match mode {
+        "auto" => {
+            if opts.promote_every_ns <= 0 {
+                return .Err("--promote-every must be > 0 when --promote=auto")
+            }
+        },
+        "always" | "never" => {},
+        _ => return .Err("--promote must be one of: auto, always, never"),
+    }
+    .Ok(move mode)
+}
+
+priv enum ScopeAction {
+    Include,
+    Skip,
+    Stop,
+    Blocked { sequence: i64, reason: str },
+}
+
+priv fn message_scope(opts: MineOptions, msg: SessionMessage) -> ScopeAction {
+    if !has_message_bounds(opts) { return .Include }
+    let .Some(ts) = parse_timestamp_ns(msg.created_at) else {
+        return .Blocked { sequence: msg.sequence, reason: "has no timestamp" }
+    }
+    if opts.message_before_ns is .Some(before) && ts >= before {
+        return .Stop
+    }
+    if opts.message_since_ns is .Some(since) && ts < since {
+        return .Skip
+    }
+    .Include
+}
+
+priv fn add_evidence_range(mut result: MineLoadResult, sequence: i64) {
+    let n = result.evidence_ranges.len()
+    if n > 0 && result.evidence_ranges[n - 1].end == sequence {
+        result.evidence_ranges[n - 1].end = sequence + 1
+        return
+    }
+    result.evidence_ranges.push(EvidenceRange { start: sequence, end: sequence + 1 })
+}
+
+pub fn format_evidence_ranges(ranges: [EvidenceRange]) -> str {
+    let parts: Vec<str> = []
+    for r in ranges { parts.push("{${r.start} ${r.end}}") }
+    "[${std.text.join(parts, " ")}]"
+}
+
+pub fn format_message_scope_line(opts: MineOptions, number: i64, r: MineLoadResult) -> str {
+    if !has_message_bounds(opts) { return "" }
+    let suffix = if r.upper_boundary { " (later sequences unexamined at upper boundary)" } else { "" }
+    "#$number message scope: skipped_before=${r.skipped_before} evidence_ranges=${format_evidence_ranges(r.evidence_ranges.view_of())} upper_boundary=${r.upper_boundary} next_offset=${r.next_offset}$suffix\n"
+}
+
+pub fn sanitize_candidate(p: MemoryProtection, c: MineCandidate) -> MineCandidate {
+    let out = c.clone()
+    out.summary.id = sanitize(p, c.summary.id)
+    out.agent = sanitize(p, c.agent)
+    out
+}
+
+pub fn extraction_prompt(opts: MineOptions, p: MemoryProtection, candidate: MineCandidate, start: i64, r: MineLoadResult, taxonomy: str) -> PromptParts {
+    let safe_cand = sanitize_candidate(p, candidate)
+    let parts = build_extraction_prompt_parts(safe_cand, start, r.next_offset, r.messages.view_of(), taxonomy)
+    if has_message_bounds(opts) {
+        let s_str = if opts.message_since_raw.is_empty() { "none" } else { opts.message_since_raw }
+        let b_str = if opts.message_before_raw.is_empty() { "none" } else { opts.message_before_raw }
+        parts.prompt.push("\nMessage evidence scope: since=$s_str (inclusive), before=$b_str (exclusive); Only timestamp-filtered evidence is supplied. The raw checkpoint range is not a claim all messages were mined.\n")
+    }
+    parts
+}
+
+priv fn bounded_prompt_fits(opts: MineOptions, p: MemoryProtection, candidate: MineCandidate, start: i64, end: i64, messages: [SessionMessage], taxonomy: str) -> bool {
+    let parts = extraction_prompt(opts, p, candidate, start, MineLoadResult { next_offset: end, messages: messages.to_vec() }, taxonomy)
+    estimate_tokens(MEMORY_EXTRACTION_SYSTEM_PROMPT) + estimate_tokens(parts.prompt) <= opts.prompt_max_tokens
+}
+
+pub fn load_messages_for_mining(opts: MineOptions, p: MemoryProtection, sess_db: str, candidate: MineCandidate, offset: i64, taxonomy_map: str) -> LoadMessagesOutcome
+needs { SqlNative } {
+    let remaining = opts.max_messages
+    let current_seq = offset
+    let all: Vec<SessionMessage> = []
+    let result = MineLoadResult {}
+    let safe_cand = sanitize_candidate(p, candidate)
+
+    loop {
+        let limit = opts.batch_size
+        if remaining > 0 && remaining < limit { limit = remaining }
+        let msgs = match session_messages_from(sess_db, candidate.summary.id, current_seq, limit) {
+            .Ok(v) => move v,
+            .Err(e) => return .Failed { error: e },
+        }
+        if msgs.is_empty() { break }
+
+        for raw_msg in msgs {
+            let next_seq = raw_msg.sequence + 1
+            match message_scope(opts, raw_msg) {
+                .Blocked { sequence, reason } => return .Blocked { sequence, reason },
+                .Stop => {
+                    result.upper_boundary = true
+                    result.messages = move all
+                    result.next_offset = current_seq
+                    return .Loaded { result: move result }
+                },
+                .Skip => {
+                    result.skipped_before += 1
+                    current_seq = next_seq
+                    continue
+                },
+                .Include => {},
+            }
+            if excluded_memory_evidence(raw_msg) {
+                current_seq = next_seq
+                continue
+            }
+            let msg = sanitize_message(p, raw_msg)
+            let cand_msgs = all.clone()
+            cand_msgs.push(move msg)
+            if has_message_bounds(opts) {
+                if !bounded_prompt_fits(opts, p, candidate, offset, next_seq, cand_msgs.view_of(), taxonomy_map) {
+                    result.prompt_budget_hit = true
+                    result.messages = move all
+                    result.next_offset = current_seq
+                    if result.messages.is_empty() {
+                        return .Blocked { sequence: raw_msg.sequence, reason: "exceeds lossless prompt budget; increase --prompt-max-tokens" }
+                    }
+                    return .Loaded { result: move result }
+                }
+                all = move cand_msgs
+                add_evidence_range(mut result, raw_msg.sequence)
+            } else {
+                let (fit, ok) = fit_messages_for_prompt_budget(safe_cand, offset, next_seq, cand_msgs.view_of(), taxonomy_map, opts.prompt_max_tokens)
+                if !ok {
+                    result.prompt_budget_hit = true
+                    result.messages = move all
+                    result.next_offset = current_seq
+                    return .Loaded { result: move result }
+                }
+                all = move fit.messages
+                result.truncated_messages = fit.truncated_messages
+                result.assistant_messages_cut = fit.assistant_messages_cut
+                result.user_messages_cut = fit.user_messages_cut
+                result.single_message_clipped = fit.single_message_clipped
+                if fit.truncated_messages > 0 { result.prompt_budget_hit = true }
+            }
+            current_seq = next_seq
+            if remaining > 0 {
+                remaining -= 1
+                if remaining <= 0 {
+                    result.messages = move all
+                    result.next_offset = current_seq
+                    return .Loaded { result: move result }
+                }
+            }
+        }
+        if msgs.len().to_i64() < limit { break }
+    }
+    result.messages = move all
+    result.next_offset = current_seq
+    .Loaded { result: move result }
+}
+
+test "validate_mine_options rejects invalid bounds, fast-model conflict, and bad promote mode" {
+    let opts = MineOptions {
+        message_since_ns: .Some(200),
+        message_before_ns: .Some(100),
+    }
+    assert validate_mine_options(opts).is_err()
+
+    let ins = MineOptions { message_since_ns: .Some(100), insights: true }
+    assert validate_mine_options(ins).is_err()
+
+    let fast = MineOptions { use_fast_model: true, model: "foo" }
+    assert validate_mine_options(fast).is_err()
+
+    let bad_promote = MineOptions { promote: "sometimes" }
+    assert validate_mine_options(bad_promote).is_err()
+
+    assert validate_mine_options(MineOptions {}).value()? == "never"
+}

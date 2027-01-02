@@ -1,0 +1,160 @@
+namespace app.memory
+
+// `memory fragments sync` command implementation.
+// Matches Go internal/app/memory/fragments.go FragmentsSync.
+
+pub struct FragmentsSyncOptions {
+    pub db_path: str = "",
+    pub agent: str = "",
+    pub dry_run: bool = false,
+    pub dir: str = "",
+}
+
+priv struct SyncCounts {
+    created: i64 = 0,
+    updated: i64 = 0,
+    skipped: i64 = 0,
+    errors: i64 = 0,
+}
+
+priv fn walk_sync_dir(
+    abs_root: str,
+    cur_dir: str,
+    rel_prefix: str,
+    mem_db: str,
+    agent: str,
+    dry_run: bool,
+    mut counts: SyncCounts,
+) -> Result<(), str> needs { SqlNative, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let entries = std.sys.Fs.list(cur_dir) catch {
+        std.sys.IoError { .. } => return .Err("walk error: cannot list $cur_dir"),
+    }
+    for entry in entries {
+        let full = std.path.join(cur_dir, entry.name)
+        let rel = if rel_prefix.is_empty() { entry.name.clone() } else { "$rel_prefix/${entry.name}" }
+        // As in Go's filepath.Walk, a linked folder is not followed.
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => {
+                print_err("  error reading $rel: stat failed\n")
+                counts.errors += 1
+                continue
+            },
+        }
+        if st.kind == .Dir {
+            let _ = walk_sync_dir(abs_root, full, rel, mem_db, agent, dry_run, mut counts)?
+            continue
+        }
+        if !entry.name.ends_with(".md") {
+            continue
+        }
+        let db_path = "fragments/$rel"
+        let bytes = std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => {
+                print_err("  error reading $rel: read failed\n")
+                counts.errors += 1
+                continue
+            },
+        }
+        let content_str = std.text.from_utf8_slice(bytes.view_of()) catch {
+            _ => {
+                print_err("  error reading $rel: invalid UTF-8\n")
+                counts.errors += 1
+                continue
+            },
+        }
+        if content_str.trim().is_empty() {
+            counts.skipped += 1
+            continue
+        }
+        let existing = match get_fragment(mem_db, agent, db_path) {
+            .Ok(v) => v,
+            .Err(e) => {
+                print_err("  error checking $db_path: $e\n")
+                counts.errors += 1
+                continue
+            },
+        }
+        if existing is .Some(ex) {
+            if ex.content == content_str {
+                counts.skipped += 1
+                continue
+            }
+            if dry_run {
+                print_out("  would update: $db_path\n")
+                counts.updated += 1
+                continue
+            }
+            match update_fragment_with_id(mem_db, agent, db_path, content_str) {
+                .Ok(_) => {
+                    print_out("  updated: $db_path\n")
+                    counts.updated += 1
+                },
+                .Err(e) => {
+                    print_err("  error updating $db_path: $e\n")
+                    counts.errors += 1
+                },
+            }
+            continue
+        }
+        if dry_run {
+            print_out("  would create: $db_path\n")
+            counts.created += 1
+            continue
+        }
+        let mtime_str = format_rfc3339_ns(st.modified.ns)
+        match create_fragment_with_time(mem_db, agent, db_path, content_str, "sync", mtime_str, mtime_str) {
+            .Ok(_) => {
+                print_out("  created: $db_path\n")
+                counts.created += 1
+            },
+            .Err(e) => {
+                print_err("  error creating $db_path: $e\n")
+                counts.errors += 1
+            },
+        }
+    }
+    .Ok(())
+}
+
+pub fn fragments_sync(opts: FragmentsSyncOptions) -> Result<(), str>
+needs { SqlNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let agent = opts.agent.trim()
+    if agent.is_empty() {
+        return .Err("--agent is required")
+    }
+    let dir = opts.dir.trim()
+    if dir.is_empty() {
+        return .Err("--dir is required")
+    }
+    let abs_dir = std.sys.Fs.resolve(dir) catch {
+        std.sys.IoError { .. } => return .Err("resolve dir: $dir"),
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs_dir)) catch {
+        std.sys.IoError { .. } => return .Err("dir not found: $abs_dir"),
+    }
+    if st.kind != .Dir {
+        return .Err("dir not found: $abs_dir is not a directory")
+    }
+
+    let mem_db = resolve_db_path(opts.db_path, "")
+    let counts = SyncCounts {}
+    let _ = walk_sync_dir(abs_dir, abs_dir, "", mem_db, agent, opts.dry_run, mut counts)?
+
+    let action = if opts.dry_run { "dry-run" } else { "sync" }
+    print_out("\n$action complete: ${counts.created} created, ${counts.updated} updated, ${counts.skipped} skipped, ${counts.errors} errors\n")
+    .Ok(())
+}
+
+pub fn fragments_sync_main(fs: cli.FlagSet) -> u8
+needs { SqlNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let opts = FragmentsSyncOptions {
+        db_path: flag_str(fs, "db"),
+        agent: flag_str(fs, "agent"),
+        dry_run: flag_bool(fs, "dry-run"),
+        dir: flag_str(fs, "dir"),
+    }
+    match fragments_sync(opts) {
+        .Ok(_) => 0u8,
+        .Err(msg) => cmd.cli_error(msg),
+    }
+}

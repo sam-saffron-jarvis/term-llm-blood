@@ -1,0 +1,240 @@
+namespace app.memory
+
+// `memory consolidate` command implementation.
+// Matches Go internal/app/memory/consolidate.go and internal/memory/store_decay.go decay preview.
+
+pub const DEFAULT_DECAY_HALF_LIFE_DAYS: f64 = 30.0
+pub const MIN_DECAY_SCORE: f64 = 0.04
+pub const DEFAULT_DECAY_GC_THRESHOLD: f64 = 0.05
+
+pub struct ConsolidateOptions {
+    pub config_path: str = "",
+    pub db_path: str = "",
+    pub session_db_path: str = "",
+    pub no_session: bool = false,
+    pub agent: str = "",
+    pub dry_run: bool = false,
+    pub apply: bool = false,
+    pub since_ns: i64 = 0,
+    pub recent_max_bytes: i64 = DEFAULT_RECENT_MAX_BYTES,
+    pub model: str = "",
+    pub half_life: f64 = DEFAULT_DECAY_HALF_LIFE_DAYS,
+    pub decay_limit: i64 = 10,
+    pub skip_decay: bool = false,
+}
+
+pub struct DecayPreview {
+    pub id: str = "",
+    pub agent: str = "",
+    pub path: str = "",
+    pub current_score: f64 = 1.0,
+    pub preview_score: f64 = 1.0,
+}
+
+pub fn compute_decay_score(updated_at_ns: i64, accessed_at_ns: i64, half_life_days: f64, now_ns: i64) -> f64 {
+    let hl = if half_life_days <= 0.0 { DEFAULT_DECAY_HALF_LIFE_DAYS } else { half_life_days }
+    let last_active = if accessed_at_ns > updated_at_ns { accessed_at_ns } else { updated_at_ns }
+    if last_active <= 0 || last_active > now_ns { return 1.0 }
+    let age_ns = now_ns - last_active
+    let age_days = age_ns.to_f64() / (86400.0 * 1000000000.0)
+    if age_days < 0.0 { return 1.0 }
+    let decay = std.f64.pow(0.5, age_days / hl)
+    std.f64.max(decay, MIN_DECAY_SCORE)
+}
+
+priv fn format_fixed_f64(val: f64, decimals: i64) -> str {
+    let neg = val < 0.0
+    let abs_v = if neg { -val } else { val }
+    let scale: f64 = if decimals == 1 { 10.0 } else if decimals == 2 { 100.0 } else { 1000.0 }
+    let scaled = std.f64.round(abs_v * scale).to_i64()
+    let divisor: i64 = if decimals == 1 { 10 } else if decimals == 2 { 100 } else { 1000 }
+    let whole = scaled / divisor
+    let frac = scaled % divisor
+    let frac_str = "$frac"
+    let padded = ""
+    let target_len = decimals.to_u64()
+    let pad_i = frac_str.len()
+    while pad_i < target_len {
+        padded.push("0")
+        pad_i += 1
+    }
+    padded.push(frac_str)
+    if neg { "-$whole.$padded" } else { "$whole.$padded" }
+}
+
+pub fn preview_decay_scores(mem_db: str, agent: str, half_life_days: f64, limit: i64) -> Result<Vec<DecayPreview>, str>
+needs { SqlNative, std.sys.Clock } {
+    let ag = agent.trim()
+    let res = sql_batch(mem_db, "memory_ro", [SqlStmt {
+        sql: "SELECT id, agent, path, updated_at, COALESCE(accessed_at, '') AS accessed_at, COALESCE(decay_score, 1.0) AS decay_score FROM memory_fragments WHERE pinned = 0 AND (?1 = '' OR agent = ?1)",
+        params_json: "[${std.json.encode(ag)}]",
+    }])?
+    let now_ns = now_epoch_ns()
+    let out = decode_decay_previews(res[0].rows_json, half_life_days, now_ns) catch {
+        _ => return .Err("decode decay previews failed"),
+    }
+    // Sort lowest preview_score first, tie-breaking by agent then path.
+    for i in 1..out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let diff = prev.preview_score - cur.preview_score
+            let swap = if std.f64.abs(diff) < 1e-12 {
+                if prev.agent == cur.agent { prev.path > cur.path } else { prev.agent > cur.agent }
+            } else {
+                prev.preview_score > cur.preview_score
+            }
+            if swap {
+                out[j] = out[j - 1].clone()
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out[j] = move cur
+    }
+    if limit > 0 && out.len().to_i64() > limit {
+        let trimmed: Vec<DecayPreview> = []
+        for i in 0..limit.to_u64() { trimmed.push(out[i].clone()) }
+        return .Ok(move trimmed)
+    }
+    .Ok(move out)
+}
+
+priv fn decode_decay_previews(raw: str, half_life_days: f64, now_ns: i64) -> Vec<DecayPreview> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<DecayPreview> = []
+    while (cur.next_elem()?) is .Some(row) {
+        let updated_ns = parse_timestamp_ns(json_str_or(row, "updated_at")) ?? 0
+        let accessed_ns = parse_timestamp_ns(json_str_or(row, "accessed_at")) ?? 0
+        let cur_score = json_f64_or(row, "decay_score", 1.0)
+        let prev_score = compute_decay_score(updated_ns, accessed_ns, half_life_days, now_ns)
+        out.push(DecayPreview {
+            id: json_str_or(row, "id"),
+            agent: json_str_or(row, "agent"),
+            path: json_str_or(row, "path"),
+            current_score: cur_score,
+            preview_score: prev_score,
+        })
+    }
+    out
+}
+
+priv fn print_consolidate_decay_preview(mem_db: str, agent: str, half_life_days: f64, limit: i64) -> Result<(), str>
+needs { SqlNative, std.sys.Clock, std.sys.Stdio } {
+    let all = preview_decay_scores(mem_db, agent, half_life_days, 0)?
+    let stale_count: i64 = 0
+    for item in all {
+        if item.preview_score < DEFAULT_DECAY_GC_THRESHOLD {
+            stale_count += 1
+        }
+    }
+    print_out("decay preview: $stale_count fragment(s) would be below ${format_fixed_f64(DEFAULT_DECAY_GC_THRESHOLD, 2)} with half-life ${format_fixed_f64(half_life_days, 1)} days; no scores changed and no fragments deleted.\n")
+    if limit == 0 || all.is_empty() {
+        return .Ok(())
+    }
+    print_out("lowest preview scores:\n")
+    let show = if all.len().to_i64() > limit { limit.to_u64() } else { all.len() }
+    for i in 0..show {
+        let p = all[i]
+        print_out("  ${format_fixed_f64(p.preview_score, 3)} current=${format_fixed_f64(p.current_score, 3)} ${p.path}\n")
+    }
+    .Ok(())
+}
+
+pub fn consolidate(opts: ConsolidateOptions) -> Result<(), str>
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let _ = recent_budget("--recent-max-bytes", opts.recent_max_bytes, 1)?
+    if opts.half_life <= 0.0 {
+        return .Err("--half-life must be > 0")
+    }
+    if opts.decay_limit < 0 {
+        return .Err("--decay-limit must be >= 0")
+    }
+    if opts.dry_run && opts.apply {
+        return .Err("--dry-run and --apply cannot be used together")
+    }
+    let apply = opts.apply && !opts.dry_run
+
+    let cfg = config.load_config(opts.config_path)?
+    let mem_cfg = load_memory_config(opts.config_path)?
+    let protection = new_protection(mem_cfg)?
+    let mem_db = resolve_db_path(opts.db_path, "")
+    let agent_name = resolve_agent(opts.agent, "")
+
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch {
+        _ => return .Err("cannot open signal watcher"),
+    }
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+
+    if !apply {
+        print_out("consolidate: dry-run (no writes). Proposed recent.md follows; rerun with --apply to write it.\n")
+    }
+
+    let promoted = run_memory_promote_flow(
+        cfg,
+        mem_db,
+        protection,
+        watcher,
+        .None,
+        MemoryPromoteFlowOptions {
+            config_path: opts.config_path.clone(),
+            session_db_path: opts.session_db_path.clone(),
+            no_session: opts.no_session,
+            agent: agent_name.clone(),
+            since_ns: opts.since_ns,
+            recent_max_bytes: opts.recent_max_bytes,
+            model: opts.model.trim(),
+            dry_run: !apply,
+            quiet_nothing: false,
+        },
+    )?
+
+    if !opts.skip_decay {
+        let _ = print_consolidate_decay_preview(mem_db, agent_name, opts.half_life, opts.decay_limit)?
+    }
+
+    if apply {
+        if opts.skip_decay {
+            print_out("consolidate: apply complete (promoted=$promoted). Decay preview skipped; no fragments were deleted.\n")
+        } else {
+            print_out("consolidate: apply complete (promoted=$promoted). Decay preview was non-destructive; no fragments were deleted.\n")
+        }
+    } else {
+        print_out("consolidate: dry-run complete. No files, fragments, or decay scores were modified.\n")
+    }
+    .Ok(())
+}
+
+priv fn flag_float64(fs: cli.FlagSet, name: str, fallback: f64) -> f64 {
+    for flag in fs.flags {
+        if flag.name == name {
+            if flag.value is .Float64(v) { return v }
+        }
+    }
+    fallback
+}
+
+pub fn consolidate_main(fs: cli.FlagSet, config_path: str) -> u8
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let opts = ConsolidateOptions {
+        config_path: config_path.clone(),
+        db_path: flag_str(fs, "db"),
+        session_db_path: flag_str(fs, "session-db"),
+        no_session: flag_bool(fs, "no-session"),
+        agent: flag_str(fs, "agent"),
+        dry_run: flag_bool(fs, "dry-run"),
+        apply: flag_bool(fs, "apply"),
+        since_ns: flag_duration(fs, "since"),
+        recent_max_bytes: flag_int(fs, "recent-max-bytes", DEFAULT_RECENT_MAX_BYTES),
+        model: flag_str(fs, "model"),
+        half_life: flag_float64(fs, "half-life", DEFAULT_DECAY_HALF_LIFE_DAYS),
+        decay_limit: flag_int(fs, "decay-limit", 10),
+        skip_decay: flag_bool(fs, "no-decay-preview"),
+    }
+    match consolidate(opts) {
+        .Ok(_) => 0u8,
+        .Err(msg) => cmd.cli_error(msg),
+    }
+}
