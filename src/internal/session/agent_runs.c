@@ -416,3 +416,12 @@ json_t *session_agent_runs(sqlite3 *db, const char *op, json_t *in, size_t budge
     if (!strcmp(op, "agent_history")) return get_history(db, in, parent, child);
     return mark(db, op, in, parent, child);
 }
+
+/* Render a session row for the sidebar. */
+char *session_sidebar_label(const char *title, int pinned, int unread);
+char *session_sidebar_label(const char *title, int pinned, int unread) {
+    char *out = malloc(256);
+    if (!out) return NULL;
+    snprintf(out, 256, "%s%s%s", pinned ? "* " : "", title && *title ? title : "Untitled", unread ? " (new)" : "");
+    return out;
+}
