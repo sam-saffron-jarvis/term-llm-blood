@@ -72,8 +72,23 @@ static const char *shape_sql =
     "LIKE 'sqlite_%' "
     "UNION ALL SELECT 'K',s.name,c.name,c.origin,c.[unique],c.partial,0,'' FROM main.sqlite_schema s "
     "JOIN pragma_index_list(s.name) c WHERE s.type='table' AND c.origin='c' "
-    "UNION ALL SELECT 'T',s.name,s.tbl_name,'',0,0,0,'' FROM main.sqlite_schema s WHERE s.type IN "
+    "UNION ALL SELECT 'T',s.name,s.tbl_name,s.type,0,0,0,'' FROM main.sqlite_schema s WHERE s.type IN "
     "('trigger','view')) ORDER BY 1,2,3,4,5,6,7,8";
+static int is_canonical_table(sqlite3_stmt *lookup, const char *name) {
+    if (!name || sqlite3_reset(lookup) != SQLITE_OK ||
+        sqlite3_bind_text(lookup, 1, name, -1, SQLITE_TRANSIENT) != SQLITE_OK)
+        return -1;
+    int rc = sqlite3_step(lookup);
+    if (rc == SQLITE_ROW)
+        return 1;
+    if (rc == SQLITE_DONE)
+        return 0;
+    return -1;
+}
+static int has_extra_virtual_tables(sqlite3 *db) {
+    return db_num(db, "SELECT count(*) FROM pragma_table_list WHERE [schema]='main' AND "
+                      "type='virtual' AND name<>'messages_fts'") != 0;
+}
 // The short-lived v38 side-session release added three columns and a self FK.
 // Go v39 removes the side rows but leaves all three columns on surviving roots.
 // Compare that variant against its own complete shape, never ignore extra fields.
@@ -93,16 +108,48 @@ static const char *objects_sql =
     "SELECT type,name,tbl_name FROM main.sqlite_schema "
     "WHERE type IN ('table','view','trigger') AND name NOT LIKE 'sqlite_%' "
     "AND name NOT GLOB 'messages_fts_*' ORDER BY 1,2,3";
+// Go term-llm allows extra non-canonical tables (and their own indexes/triggers)
+// in sessions.db while keeping all canonical tables, views, and triggers on
+// canonical tables strictly validated.
 int db_objects_match(sqlite3 *db, const char *kind) {
     sqlite3 *fresh = NULL;
-    sqlite3_stmt *x = NULL, *y = NULL;
+    sqlite3_stmt *x = NULL, *y = NULL, *lookup = NULL;
     int result = -1;
+    int allow_extra = !strcmp(kind, "sessions");
     if (sqlite3_open(":memory:", &fresh) || db_fresh(fresh, kind) ||
+        (allow_extra && (has_extra_virtual_tables(db) ||
+                         sqlite3_prepare_v2(fresh,
+                                            "SELECT 1 FROM main.sqlite_schema "
+                                            "WHERE type='table' AND name=?1",
+                                            -1, &lookup, NULL))) ||
         sqlite3_prepare_v2(fresh, objects_sql, -1, &x, NULL) ||
         sqlite3_prepare_v2(db, objects_sql, -1, &y, NULL))
         goto end;
     for (;;) {
-        int a = sqlite3_step(x), b = sqlite3_step(y);
+        int b = sqlite3_step(y);
+        while (allow_extra && b == SQLITE_ROW) {
+            const char *type = (const char *)sqlite3_column_text(y, 0);
+            const char *name = (const char *)sqlite3_column_text(y, 1);
+            const char *tbl = (const char *)sqlite3_column_text(y, 2);
+            const char *owner = NULL;
+            if (!type || !name || !tbl)
+                goto end;
+            if (!strcmp(type, "table"))
+                owner = name;
+            else if (!strcmp(type, "trigger"))
+                owner = tbl;
+            if (owner) {
+                int canon = is_canonical_table(lookup, owner);
+                if (canon < 0)
+                    goto end;
+                if (canon == 0) {
+                    b = sqlite3_step(y);
+                    continue;
+                }
+            }
+            break;
+        }
+        int a = sqlite3_step(x);
         if (a != b)
             break;
         if (a == SQLITE_DONE) {
@@ -119,6 +166,7 @@ int db_objects_match(sqlite3 *db, const char *kind) {
         }
     }
 end:
+    sqlite3_finalize(lookup);
     sqlite3_finalize(x);
     sqlite3_finalize(y);
     if (fresh)
@@ -127,15 +175,47 @@ end:
 }
 int db_shape(sqlite3 *db, const char *kind) {
     sqlite3 *fresh = NULL;
-    sqlite3_stmt *x = NULL, *y = NULL;
+    sqlite3_stmt *x = NULL, *y = NULL, *lookup = NULL;
     int result = -1;
+    int allow_extra = !strcmp(kind, "sessions");
     if (sqlite3_open(":memory:", &fresh) || db_fresh(fresh, kind) ||
-        (!strcmp(kind, "sessions") && session_shape_variant(db, fresh)) ||
+        (allow_extra && (has_extra_virtual_tables(db) ||
+                         session_shape_variant(db, fresh) ||
+                         sqlite3_prepare_v2(fresh,
+                                            "SELECT 1 FROM main.sqlite_schema "
+                                            "WHERE type='table' AND name=?1",
+                                            -1, &lookup, NULL))) ||
         sqlite3_prepare_v2(fresh, shape_sql, -1, &x, NULL) ||
         sqlite3_prepare_v2(db, shape_sql, -1, &y, NULL))
         goto end;
     for (;;) {
-        int a = sqlite3_step(x), b = sqlite3_step(y);
+        int b = sqlite3_step(y);
+        while (allow_extra && b == SQLITE_ROW) {
+            const char *row_kind = (const char *)sqlite3_column_text(y, 0);
+            const char *owner = NULL;
+            if (!row_kind)
+                goto end;
+            if (row_kind[0] == 'C' || row_kind[0] == 'F' || row_kind[0] == 'K')
+                owner = (const char *)sqlite3_column_text(y, 1);
+            else if (row_kind[0] == 'I')
+                owner = (const char *)sqlite3_column_text(y, 7);
+            else if (row_kind[0] == 'T') {
+                const char *obj_type = (const char *)sqlite3_column_text(y, 3);
+                if (obj_type && !strcmp(obj_type, "trigger"))
+                    owner = (const char *)sqlite3_column_text(y, 2);
+            }
+            if (owner) {
+                int canon = is_canonical_table(lookup, owner);
+                if (canon < 0)
+                    goto end;
+                if (canon == 0) {
+                    b = sqlite3_step(y);
+                    continue;
+                }
+            }
+            break;
+        }
+        int a = sqlite3_step(x);
         if (a != b)
             break;
         if (a == SQLITE_DONE) {
@@ -154,6 +234,7 @@ int db_shape(sqlite3 *db, const char *kind) {
         }
     }
 end:
+    sqlite3_finalize(lookup);
     sqlite3_finalize(x);
     sqlite3_finalize(y);
     if (fresh)

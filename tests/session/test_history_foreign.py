@@ -468,8 +468,6 @@ class ForeignSessionStoreTests(unittest.TestCase):
                      lambda path: check_header(path, version=2))
             register("wrong-marker", patched(68, 0x12345678),
                      lambda path: check_header(path, marker=0x12345678))
-            register("extra-table", sql_copy(["CREATE TABLE surprise(x)"]),
-                     lambda path: check_header(path))
             register("extra-view",
                      sql_copy(["CREATE VIEW surprise_view AS SELECT 1 AS x"]),
                      lambda path: check_header(path))
@@ -534,6 +532,106 @@ class ForeignSessionStoreTests(unittest.TestCase):
             self.assertGreaterEqual(user_at, 0, shown.stdout)
             self.assertGreater(assistant_at, user_at, shown.stdout)
             self.assert_unchanged(original, original_before, "original after reads")
+
+    def test_go_store_allows_extra_noncanonical_tables_and_their_triggers(self):
+        store_dir = self.make_dir("extra-tables")
+        db = store_dir / "sessions.db"
+        with GPT() as fixture:
+            self.isolate_fixture(fixture)
+            first = self.run_ask(fixture, db)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertNotIn(b"warning: session", first.stderr.lower(), first.stderr)
+            self.assert_go_header(db)
+
+            conn = sqlite3.connect(str(db), isolation_level=None)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE session_workers (
+                        child_session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                        coordinator_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                        task TEXT NOT NULL,
+                        status TEXT NOT NULL
+                    );
+                    CREATE INDEX idx_session_workers_status ON session_workers(status);
+                    CREATE TABLE session_worker_reports (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        child_session_id TEXT NOT NULL REFERENCES session_workers(child_session_id) ON DELETE CASCADE,
+                        body TEXT NOT NULL
+                    );
+                    CREATE TRIGGER session_worker_reports_content_immutable
+                    BEFORE UPDATE OF body ON session_worker_reports
+                    BEGIN
+                        SELECT RAISE(ABORT, 'worker report content is immutable');
+                    END;
+                    """
+                )
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            finally:
+                conn.close()
+            for suffix in SIDECARS:
+                leftover = Path(str(db) + suffix)
+                if leftover.exists():
+                    leftover.unlink()
+
+            checked = self.run_cli("db", "check", "sessions", str(db))
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+            listing = self.run_cli("--session-db", str(db), "sessions", "list")
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertEqual(listing.stderr, b"", listing.stderr)
+            ids = ID_RE.findall(listing.stdout)
+            self.assertEqual(len(ids), 1, listing.stdout)
+
+            shown = self.run_cli("--session-db", str(db), "sessions", "show", ids[0].decode("ascii"))
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            self.assertIn(PROMPT.encode("ascii"), shown.stdout)
+
+            second = self.run_ask(fixture, db)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertNotIn(b"warning: session", second.stderr.lower(), second.stderr)
+
+            listing2 = self.run_cli("--session-db", str(db), "sessions", "list")
+            self.assertEqual(listing2.returncode, 0, listing2.stderr)
+            self.assertEqual(len(ID_RE.findall(listing2.stdout)), 2, listing2.stdout)
+
+    def test_go_store_allows_large_message_parts_over_16mib(self):
+        store_dir = self.make_dir("large-row")
+        db = store_dir / "sessions.db"
+        with GPT() as fixture:
+            self.isolate_fixture(fixture)
+            first = self.run_ask(fixture, db)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertNotIn(b"warning: session", first.stderr.lower(), first.stderr)
+
+            big_parts = '[{"Type":"text","Text":"' + ("x" * (17 * 1024 * 1024)) + '"}]'
+            conn = sqlite3.connect(str(db), isolation_level=None)
+            try:
+                conn.execute(
+                    "INSERT INTO sessions(id, number, provider, provider_key, model, mode, origin, created_at, updated_at) "
+                    "VALUES ('20260101-000000-0123456789abcdef', 99, 'openai', 'openai', 'gpt-test', 'chat', 'tui', "
+                    "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+                )
+                conn.execute(
+                    "INSERT INTO messages(session_id, role, parts, text_content, sequence, created_at) "
+                    "VALUES ('20260101-000000-0123456789abcdef', 'user', ?, 'big', 0, '2026-01-01T00:00:00Z')",
+                    (big_parts,),
+                )
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            finally:
+                conn.close()
+            for suffix in SIDECARS:
+                leftover = Path(str(db) + suffix)
+                if leftover.exists():
+                    leftover.unlink()
+
+            listing = self.run_cli("--session-db", str(db), "sessions", "list")
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertEqual(len(ID_RE.findall(listing.stdout)), 2, listing.stdout)
+
+            second = self.run_ask(fixture, db)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertNotIn(b"warning: session", second.stderr.lower(), second.stderr)
 
 
 if __name__ == "__main__":
