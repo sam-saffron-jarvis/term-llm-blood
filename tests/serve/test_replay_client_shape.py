@@ -96,8 +96,11 @@ def assert_controls(state):
     assert policy["default_mode"] == policy["requested_mode"] == "auto", policy
     assert policy["effective_mode"] == "prompt", policy
     steering = state["steering"]
-    assert steering["protocol"] == 1 and steering["unavailable_reason"] == "run_not_consuming", steering
-    assert steering["can_rush"] is False and steering["can_steer"] is False, steering
+    assert steering["protocol"] == 1 and steering["can_rush"] is False, steering
+    if state["active_run"]:
+        assert steering["can_steer"] is True and "unavailable_reason" not in steering, steering
+    else:
+        assert steering["can_steer"] is False and steering["unavailable_reason"] == "run_not_consuming", steering
 
 
 def assert_snapshot(view, sid, rid, started_at, status, text):

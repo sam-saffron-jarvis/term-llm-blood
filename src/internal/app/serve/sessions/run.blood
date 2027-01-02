@@ -1,6 +1,6 @@
 namespace app.serve.sessions
 
-priv const AUX_CAP: u64 = 8192
+priv const AUX_CAP: u64 = 65536
 priv const DONE: str = "data: [DONE]\n\n"
 
 pub fn error(status: u64, message: str) needs { image.Native } {
@@ -94,39 +94,67 @@ pub fn text_message(json: str) -> bool {
 priv fn web_transfer(cfg: cmd.CliConfig, path: str, mut chat: Chat, exec_chat: Chat, input: Input, slot: Slot, body: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut start_ctx: TurnStartCtx, mut out: app.ask.Output) -> Result<str,str>
 needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if !tick(mut out) { return .Err("web run interrupted") }
-    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
     // The Web listener pins the launch configuration. Keep only that
     // snapshot across llm.factory.open turns, never the previous inference session.
     defer { let _ = image.Native.provider_finish_turn() }
-    let base = open_provider(cfg,path,exec_chat,watcher,mut out)?
+    let active_chat = exec_chat.clone()
+    let active_base = open_provider(cfg,path,active_chat,watcher,mut out)?
     if !tick(mut out) { return .Err("web run interrupted") }
+    let history = app.serve.webagents.agent_history(chat, "You are a helpful assistant.", input.text, input.skill_instructions, input.client, true)
     let _ = ensure_turn_started(mut chat, input, slot, cfg, mut start_ctx, mut out)?
-    // A Web inline selector retains its original identity. llm.factory.open checked
-    // that selection; begin() also checks the normalized wire ID.
-    let wire = if base == llm.factory.ZEN_DIRECT_ROUTE && exec_chat.model != providers.zen.normalize_model(exec_chat.model) {
-        providers.zen.chat_body(body)?
-    } else { body }
     let handover = llm.engine.RefusalHandover.new(cfg,path)
-    let initial = app.ask.receive(watcher,mut out,base,wire,0)
-    let reply = match move initial {
-        .Ok(value) => move value,
-        .Err(message) => {
-            let .Some(refusal) = out.refused else { return .Err(message.clone()) }
-            let .Some(route) = handover.route(watcher,refusal,exec_chat.provider,model_selector(exec_chat),base)? else { return .Err(message.clone()) }
-            pending_swap = .None
-            let _ = persist_handover_switch(mut chat,slot,cfg,route,mut out)?
-            let next = provider_request(chat,input.text,true,input.skill_instructions,input.client)?
-            app.ask.receive(watcher,mut out,route.base,next,0)?
-        },
+    let seg_ordinal: i64 = 0
+    let steer_rounds: u64 = 0
+    let current_body = body.clone()
+    loop {
+        if !tick(mut out) { return .Err("web run interrupted") }
+        // A Web inline selector retains its original identity. llm.factory.open checked
+        // that selection; begin() also checks the normalized wire ID.
+        let wire = if active_base == llm.factory.ZEN_DIRECT_ROUTE && active_chat.model != providers.zen.normalize_model(active_chat.model) {
+            providers.zen.chat_body(current_body)?
+        } else { current_body.clone() }
+        let initial = app.ask.receive(watcher,mut out,active_base,wire,steer_rounds)
+        let reply = match move initial {
+            .Ok(value) => move value,
+            .Err(message) => {
+                if steer_rounds > 0 { return .Err(message.clone()) }
+                let .Some(refusal) = out.refused else { return .Err(message.clone()) }
+                let .Some(route) = handover.route(watcher,refusal,active_chat.provider,model_selector(active_chat),active_base)? else { return .Err(message.clone()) }
+                pending_swap = .None
+                let _ = persist_handover_switch(mut chat,slot,cfg,route,mut out)?
+                active_chat = chat.clone()
+                active_base = route.base.clone()
+                let next = provider_request(chat,input.text,true,input.skill_instructions,input.client)?
+                app.ask.receive(watcher,mut out,active_base,next,0)?
+            },
+        }
+        if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || !app.serve.modelswap.answers(reply.content, 0) {
+            return .Err("incomplete response")
+        }
+        if !tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout { return .Err("web run interrupted") }
+        let _ = persist_assistant_reply(mut chat,active_chat,slot,cfg,reply.content,seg_ordinal,mut pending_swap,mut out)?
+        seg_ordinal += 1
+        if !ws_delta(mut out,reply.content) { return .Err("web run interrupted") }
+        let more = drain_and_persist_steering(mut chat, mut out)?
+        if !more.is_empty() && steer_rounds < 32 {
+            history.push_text("assistant", reply.content)
+            for s in more { history.push_text("user", s.text) }
+            if !app.serve.webagents.next_segment(mut out) { return .Err("web run interrupted") }
+            let messages = providers.opencompat.message_fragments(history.messages_json(), false, []) catch {
+                _ => return .Err("cannot encode web chat request"),
+            }
+            current_body = providers.opencompat.encode_openai_chat_request(providers.opencompat.ChatRequest {
+                model: model_selector(active_chat), messages, tools: [], max_output_tokens: 0,
+                stream: true, include_usage: .None,
+            }) catch { _ => return .Err("cannot encode web chat request") }
+            steer_rounds += 1
+            out.start = std.sys.Clock.now()
+            continue
+        }
+        return .Ok(reply.content.clone())
     }
-    if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || !app.serve.modelswap.answers(reply.content, 0) {
-        return .Err("incomplete response")
-    }
-    if !tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout { return .Err("web run interrupted") }
-    let _ = persist_assistant_reply(mut chat,exec_chat,slot,cfg,reply.content,0,mut pending_swap,mut out)?
-    if !ws_delta(mut out,reply.content) { return .Err("web run interrupted") }
-    .Ok(reply.content.clone())
 }
 
 priv fn open_turn_profile(agents_state: app.serve.webagents.ServerAgents, selector: str, ws: TurnWorkspace) -> Result<app.serve.webagents.Profile, (u64, str)>
@@ -467,6 +495,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     run.idempotency_key = req.request_key.clone()
     run.skill_invoke = accept_202
     run.anchor_row_id = anchor_row_id
+    run.can_steer = turn_started
     if accept_202 {
         recover_reply(handle, 202, "", skill_accepted_json(run))
     } else if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
@@ -514,6 +543,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     }
     turn_started = start_ctx.started
     let err_msg = transfer.error() ?? ""
+    let signal_stop = transfer.is_err() && err_msg == "interrupted"
     let timed_out = transfer.is_err() && err_msg == "ask timeout: deadline exceeded"
     let failure = if timed_out { app.serve.response_timeout_message(timeout_ns) }
         else if transfer.is_err() && (out.refused.is_some() || err_msg.starts_with("MCP ")) { err_msg }
@@ -543,6 +573,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
                 let _ = mcp_db_write(runs.store_path, chat.id, mcp_servers)
             }
             if !committed && turn_started && !chat.id.is_empty() {
+                steering_park_unsent(chat.id)
                 if explicit_stop {
                     persist_turn_outcome(chat.id, slot.response, "interrupted", "", "")
                 } else if timed_out {
@@ -552,6 +583,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
                     persist_turn_outcome(chat.id, slot.response, "error", err_type, stored_err)
                 }
             }
+            if signal_stop { runs.shutdown_requested = true }
             // If a pending model switch never received a saved answer before
             // failure or cancellation, settle its live marker without mutating
             // the session's persisted model.

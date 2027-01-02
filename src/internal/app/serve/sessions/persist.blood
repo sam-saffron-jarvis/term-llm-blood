@@ -245,6 +245,7 @@ needs { image.Native, std.sys.Clock } {
         if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(active_run) {
             active_run.fresh_session = false
             active_run.anchor_row_id = row_id
+            active_run.can_steer = true
             if active_run.fencing_token <= 0 {
                 let (fence, owner, srev, admitted) = admit_response_run(chat.id, slot.response, slot.at, start.pre_rev)
                 active_run.fencing_token = fence
@@ -645,6 +646,47 @@ needs { image.Native, std.sys.Clock } {
         runs.active = .Some(move run)
     }
     out.web_runs = .Some(move runs)
+    .Ok(true)
+}
+
+/// Atomically remove claimed steering items from `session_pending_steering` and
+/// insert them as canonical `user` rows into `main.messages` in one SQLite
+/// transaction. Any SQL error rolls back the whole transaction and is returned.
+pub fn persist_and_claim_steerings(mut chat: Chat, items: [QueuedSteering]) -> Result<bool, str>
+needs { image.Native, std.sys.Clock } {
+    if items.is_empty() { return .Ok(true) }
+    if chat.id.is_empty() { return .Err("cannot persist steering without a durable session") }
+    let at_ms = ts_now_ms()
+    let sid_j = std.json.encode(chat.id)
+    let stmts: Vec<SqlStmt> = []
+    for item in items {
+        let parts = encode_text_parts(item.text)
+        stmts.push(SqlStmt {
+            sql: "DELETE FROM main.session_pending_steering WHERE session_id = ?1 AND id = ?2",
+            params_json: "[$sid_j,${std.json.encode(item.id)}]",
+        })
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'user',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,?5,'',-1)",
+            params_json: sql_params_json([
+                sid_j.clone(),
+                std.json.encode(parts),
+                std.json.encode(item.text),
+                "$at_ms",
+                std.json.encode(item.id),
+            ]),
+        })
+    }
+    let count = items.len().to_i64()
+    let update_idx = stmts.len()
+    stmts.push(SqlStmt {
+        sql: "UPDATE main.sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_user_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),user_turns=user_turns+?3,transcript_rev=COALESCE(transcript_rev,0)+?3 WHERE id=?1 AND COALESCE(archived,0)=0",
+        params_json: sql_params_json([sid_j, "$at_ms", "$count"]),
+    })
+    let batch = sql_exec(true, stmts.view_of(), 8192)?
+    if update_idx >= batch.results.len() || batch.results[update_idx].changes != 1 {
+        return .Err("failed to persist steering message")
+    }
+    chat.updated = at_ms
     .Ok(true)
 }
 
