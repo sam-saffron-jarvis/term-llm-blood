@@ -41,15 +41,115 @@ pub fn skill_user_content(skill_instructions: str, text: str) -> str {
     "<developer>\n$skill_instructions\n</developer>\n\n$text"
 }
 
-pub fn agent_history(chat: app.serve.sessions.Chat, system: str, text: str, skill_instructions: str = "") -> app.chat.History {
+pub fn history_drop_unanswered_end(rows: [app.serve.sessions.MessageRow], incoming_client: str = "") -> u64 {
+    let end = rows.len()
+    let in_turn_switch = false
+    while end > 0 {
+        let row = rows[end - 1]
+        if row.role == "event" {
+            let raw = app.serve.sessions.extract_parts_text(row.parts_json, row.text_content)
+            if llm.core.ModelSwap.from_marker(raw) is .Some(m) {
+                if !m.boundary_id.starts_with("idle_") { in_turn_switch = true }
+            }
+            end -= 1
+            continue
+        }
+        if row.role == "developer" {
+            end -= 1
+            continue
+        }
+        if row.role != "user" { break }
+        let cid = row.client_message_id.trim()
+        let retried = !incoming_client.is_empty() && cid == incoming_client.trim()
+        if !retried && (!cid.is_empty() || in_turn_switch) {
+            break
+        }
+        end -= 1
+    }
+    // Restore any trailing non-dropped event rows? Event rows are skipped in provider history anyway.
+    end
+}
+
+pub fn history_push_row(mut history: app.chat.History, row: app.serve.sessions.MessageRow) {
+    if row.role == "user" {
+        let text = app.serve.sessions.extract_parts_text(row.parts_json, row.text_content)
+        history.push_text("user", skill_user_content(row.skill_instructions, text))
+        return
+    }
+    if row.role == "assistant" {
+        let text = ""
+        let calls: Vec<app.chat.HistoryCall> = []
+        try {
+            let arr = std.json.Cursor.new(row.parts_json)
+            if arr.kind()? == .Array {
+                while (arr.next_elem()?) is .Some(part) {
+                    let ptype = app.serve.sessions.sql_row_str(part, "Type")
+                    if ptype == "text" {
+                        let t = app.serve.sessions.sql_row_str(part, "Text")
+                        if !t.is_empty() {
+                            if !text.is_empty() { text.push("\n") }
+                            text.push(t)
+                        }
+                    } else if ptype == "tool_call" {
+                        if part.opt_field("ToolCall")? is .Some(tc) {
+                            let cid = app.serve.sessions.sql_row_str(tc, "ID")
+                            let name = app.serve.sessions.sql_row_str(tc, "Name")
+                            let args = if tc.opt_field("Arguments")? is .Some(av) {
+                                if av.kind()? == .Str { av.as_str()?.clone() }
+                                else { std.text.from_utf8_slice(av.raw()?)? }
+                            } else { "{}" }
+                            if !cid.is_empty() && !name.is_empty() {
+                                calls.push(app.chat.HistoryCall { id: move cid, name: move name, arguments: move args })
+                            }
+                        }
+                    }
+                }
+            }
+        } catch { _ => {} }
+        if calls.is_empty() {
+            history.push_text("assistant", if text.is_empty() { row.text_content.clone() } else { move text })
+        } else {
+            history.push_assistant(text, move calls, "")
+        }
+        return
+    }
+    if row.role == "tool" {
+        try {
+            let arr = std.json.Cursor.new(row.parts_json)
+            if arr.kind()? == .Array {
+                while (arr.next_elem()?) is .Some(part) {
+                    if app.serve.sessions.sql_row_str(part, "Type") != "tool_result" { continue }
+                    if part.opt_field("ToolResult")? is .Some(tr) {
+                        let cid = app.serve.sessions.sql_row_str(tr, "ID")
+                        let content = app.serve.sessions.sql_row_str(tr, "Content")
+                        if !cid.is_empty() {
+                            history.push_tool_result(cid, content)
+                        }
+                    }
+                }
+            }
+        } catch { _ => {} }
+    }
+}
+
+pub fn agent_history(chat: app.serve.sessions.Chat, system: str, text: str, skill_instructions: str = "", incoming_client: str = "", append_user: bool = true) -> app.chat.History {
     let history = app.chat.History.empty()
     if !system.is_empty() { history.push_text("system",system) }
-    for turn in chat.turns {
-        history.push_text("user",skill_user_content(turn.skill_instructions,turn.user))
-        for round in turn.rounds { history_round(mut history,round) }
-        if !turn.pending_answer { history.push_text("assistant",turn.answer) }
+    if !chat.rows.is_empty() {
+        let end = history_drop_unanswered_end(chat.rows.view_of(), incoming_client)
+        for i in 0..end {
+            history_push_row(mut history, chat.rows[i])
+        }
+    } else {
+        for turn in chat.turns {
+            history.push_text("user",skill_user_content(turn.skill_instructions,turn.user))
+            for round in turn.rounds { history_round(mut history,round) }
+            if !turn.pending_answer { history.push_text("assistant",turn.answer) }
+        }
     }
-    history.push_text("user",skill_user_content(skill_instructions,text))
+    if append_user {
+        history.push_text("user",skill_user_content(skill_instructions,text))
+    }
     history
 }
 

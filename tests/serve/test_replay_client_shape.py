@@ -41,7 +41,7 @@ def read_json(app, path):
 SIDEBAR_QUERY = "filter=sidebar&limit=30&include_archived=0"
 
 
-def startup_reads(app, api):
+def startup_reads(app, api, expected_sid=None):
     # Blood advertises neither projects nor a viewer identity. Follow the
     # embedded client's capabilities -> providers + session-list dependency.
     paths = (api + "/capabilities", api + "/providers", f"{api}/sessions?{SIDEBAR_QUERY}")
@@ -50,7 +50,8 @@ def startup_reads(app, api):
     assert caps["event_feed"]["sse"] is False, caps
     provider, = providers["data"]
     assert provider["name"] == "ollama" and provider["default_model"] == "tiny", providers
-    assert sidebar["sessions"] == [], sidebar
+    expected_ids = [expected_sid] if expected_sid else []
+    assert [row["id"] for row in sidebar["sessions"]] == expected_ids, sidebar
     for path in paths:
         status, _, _ = app.request("GET", path)
         assert status == 401, (path, status)
@@ -179,7 +180,7 @@ def check(binary):
             # Reload the actual route written by the browser after admission.
             # Startup has the number and bearer, not the canonical SID or RID.
             assert bootstrap(app, f"{BASE}/chat/{number}") == api
-            startup_reads(app, api)
+            startup_reads(app, api, expected_sid=original_sid)
             selection = (f"{api}/sessions?selected_only=1&include_transcript=1"
                          "&include_widget_status=1&selected_session=")
             numbered_path = selection + number
@@ -192,7 +193,8 @@ def check(binary):
             assert state["active_run"] is True and state["run_epoch"] == 1, state
             assert state["client_message_id"] == CLIENT, state
             assert state["provider"] == "ollama" and state["model"] == "tiny", state
-            assert state["transcript_rev"] == 0 and not state.get("lastResponseId"), state
+            # Matching Go, the user message is saved before the first model call.
+            assert state["transcript_rev"] == 1 and state.get("lastResponseId", "").startswith("resp_msg_"), state
             assert_controls(state)
             started_at = state["started_at"]
             assert type(started_at) is int and started_at > 0, state
@@ -205,8 +207,9 @@ def check(binary):
             assert selected["selected_session"]["id"] == sid, selected
             assert selected["sessions"] == [] and selected["widget_status"]["widgets"] == [], selected
             transcript = selected["selected_transcript"]
-            assert transcript["index"]["rev"] == transcript["bodies"]["rev"] == 0, transcript
-            assert transcript["bodies"]["messages"] == [], transcript
+            assert transcript["index"]["rev"] == transcript["bodies"]["rev"] == 1, transcript
+            user_only = transcript["bodies"]["messages"]
+            assert len(user_only) == 1 and user_only[0]["role"] == "user" and user_only[0]["client_message_id"] == CLIENT, transcript
             for path in (numbered_path, selected_path):
                 status, _, _ = app.request("GET", path)
                 assert status == 401, (path, status)

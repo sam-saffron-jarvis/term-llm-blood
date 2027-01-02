@@ -99,23 +99,25 @@ def check(binary):
             assert (fx.workspace / created_name).read_text(encoding='utf-8') == edited_text + '\n'
             assert (fx.workspace / shell_marker_name).read_text(encoding='utf-8').strip() == shell_token
 
-            # Verify transcript preserves all tool activity parts after completion.
+            # Verify transcript preserves all tool calls and error flags across incremental rows (matching Go).
             selected = json_request(
                 server, 'GET',
                 f'/v1/sessions?selected_only=1&include_transcript=1&include_widget_status=1&selected_session={sid}',
                 token=fx.token,
             )
             messages = selected['selected_transcript']['bodies']['messages']
-            assistant = [m for m in messages if m['role'] == 'assistant'][-1]
-            activities = [p for p in assistant['parts'] if p['type'] == 'tool_activity']
-            assert [(a['tool_call_id'], a['tool_name'], a['tool_status']) for a in activities] == [
+            calls = [
+                p for m in messages if m['role'] == 'assistant'
+                for p in m['parts'] if p['type'] in ('tool_call', 'tool_activity')
+            ]
+            assert [(a['tool_call_id'], a['tool_name'], 'error' if (a.get('tool_error') or a.get('tool_status') == 'error') else 'done') for a in calls] == [
                 ('c_write_deny', 'write_file', 'error'),
                 ('c_write_ok', 'write_file', 'done'),
                 ('c_edit_deny', 'edit_file', 'error'),
                 ('c_edit_ok', 'edit_file', 'done'),
                 ('c_shell_deny', 'shell', 'error'),
                 ('c_shell_ok', 'shell', 'done'),
-            ], activities
+            ], calls
         fx.assert_clean()
 
 

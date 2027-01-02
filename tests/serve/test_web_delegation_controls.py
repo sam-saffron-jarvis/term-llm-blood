@@ -64,11 +64,9 @@ def assert_idle(server, sid, rid, terminal):
     run = json_request(server, 'GET', f'/v1/responses/{rid}', **auth)
     assert run['id'] == rid and run['status'] == terminal, run
     if terminal != 'completed':
-        # A failed/cancelled first turn has no committed session. Its immutable
-        # terminal response snapshot remains available but must not retain a prompt.
-        json_request(server, 'GET', f'/v1/sessions/{sid}/state', status=404, **auth)
         assert not run.get('events'), run
-        return
+    # Matching Go, the session and its saved user/tool rows survive even if
+    # the first turn fails or is cancelled; state must report idle with no prompt.
     state = json_request(server, 'GET', f'/v1/sessions/{sid}/state', **auth)
     assert not state['active_run'] and not state.get('active_response_id'), state
     assert not state.get('pending_approval') and not state.get('pending_approvals'), state

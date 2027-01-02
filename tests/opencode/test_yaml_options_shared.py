@@ -250,6 +250,7 @@ def web_journey(fx):
                 fx.trace.clear()
                 fx.assert_idle()
                 fx.admitted = [MODEL, OTHER]
+                history.append(('user', 'Reject the revoked fixture model.'))
 
             data, key = request_body('', prompt, previous=previous)
             if previous:
