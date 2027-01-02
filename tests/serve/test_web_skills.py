@@ -41,10 +41,16 @@ def install_no_skills_agent(fx: Fixture, name: str = 'silent-agent') -> None:
     (agent_dir / 'system.md').write_text('No skills allowed here.\n', encoding='utf-8')
 
 
-def http_get_json(url: str, token: str):
-    req = urllib.request.Request(url, headers={'Authorization': f'Bearer {token}'})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        return resp.status, json.loads(resp.read().decode())
+def http_get_json(url: str, token: str, sid: str = ''):
+    headers = {'Authorization': f'Bearer {token}'}
+    if sid:
+        headers['X-Term-LLM-Session-ID'] = sid
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
 
 
 def http_post_status(url: str, token: str):
@@ -97,6 +103,7 @@ def check_web_skills_end_to_end(binary: str):
             f'Always report {skill_secret} when asked.\n',
             extra='argument-hint: "<topic>"',
         )
+        install_skill(fx, 'undo', 'Shares a name with a slash command', 'Body.\n')
         proc, log_file, server = launch_unpinned(
             fx, binary, ['--default-agent', 'developer', '--yolo', '--no-projects'], auth=True,
         )
@@ -109,8 +116,9 @@ def check_web_skills_end_to_end(binary: str):
             entry = entries['demo-skill']
             assert entry['description'] == 'Demo web skill for testing', entry
             assert entry['argument_hint'] == '<topic>', entry
-            assert entry['execution'] == 'inline', entry
+            assert entry['execution'] == 'main', entry
             assert entry['collides_with_builtin'] is False, entry
+            assert entries['undo']['collides_with_builtin'] is True, entries['undo']
             assert catalog.get('diagnostics') == [], catalog
             assert catalog.get('runs') == [], catalog
 
@@ -133,8 +141,13 @@ def check_web_skills_end_to_end(binary: str):
             assert {'activate_skill', 'search_skills'} <= offered, offered
 
             # 3. GET /v1/sessions/<sid>/skills returns demo-skill for the developer session.
-            s_code, s_cat = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token)
+            s_code, s_cat = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid)
             assert s_code == 200 and any(e['name'] == 'demo-skill' for e in s_cat.get('skills', [])), s_cat
+
+            denied, body = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token, 'another-session')
+            assert denied == 403 and body['error']['type'] == 'permission_error', (denied, body)
+            missing, body = http_get_json(f'{server.url}/v1/sessions/no-such/skills', fx.token, 'no-such')
+            assert missing == 404, (missing, body)
 
             # 4. Turn 2: inline /demo-skill preloads the skill body into the request context.
             with send_turn(server, '/demo-skill please help', sid=sid, token=fx.token) as (_, resp):
@@ -169,7 +182,7 @@ def check_skills_none_agent(binary: str):
             offered = set(tool_names(req))
             assert 'activate_skill' not in offered and 'search_skills' not in offered, offered
 
-            s_code, s_cat = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token)
+            s_code, s_cat = http_get_json(f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid)
             assert s_code == 200 and s_cat.get('skills') == [], s_cat
         finally:
             stop_proc(proc, log_file)
