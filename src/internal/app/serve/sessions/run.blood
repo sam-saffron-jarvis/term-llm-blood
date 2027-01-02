@@ -1,7 +1,6 @@
 namespace app.serve.sessions
 
 priv const AUX_CAP: u64 = 8192
-priv const TIMEOUT_NS: u64 = 120000000000
 priv const DONE: str = "data: [DONE]\n\n"
 
 pub fn error(status: u64, message: str) needs { image.Native } {
@@ -162,7 +161,7 @@ needs { image.Native, std.sys.Clock } {
     tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && save_turn(chat,switched)
 }
 
-priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "") needs { image.Native, std.sys.Clock } {
+priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err_type: str = "server_error") needs { image.Native, std.sys.Clock } {
     let active = std.mem.replace<Option<Run>>(mut runs.active,.None)
     let .Some(run) = move active else { return }
     if run.pending.is_some() { app.serve.webagents.resolve(mut run,"cancelled") }
@@ -183,7 +182,7 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "") nee
         finished(run.slot.response,run.model,seq,run.text)
     } else {
         run.status = "failed"
-        failed(run.slot.response,seq,failure)
+        failed(run.slot.response,seq,failure,err_type)
     }
     let end = if frame.ends_with(DONE) { frame.len() - DONE.len() } else { frame.len() }
     publish(mut run,frame[..end].clone())
@@ -279,8 +278,9 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
     run.listeners.push(Listener { handle, after: 0 })
     publish(mut run,web_created(slot.response,chat.model))
     runs.active = .Some(move run)
+    let timeout_ns = if runs.response_timeout_ns > 0 { runs.response_timeout_ns } else { app.serve.DEFAULT_RESPONSE_TIMEOUT_NS }
     let ledger = std.mem.replace<Runs>(mut runs,Runs {})
-    let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: TIMEOUT_NS, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
+    let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
     let transfer: Result<app.serve.webagents.TurnResult,str> = if profile is .Some(p) {
         // The reserved session, not a provider-supplied ID, owns even a job
         // queued during the first turn before commit has saved the chat.
@@ -296,7 +296,12 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
             .Err(e) => .Err(move e),
         }
     }
-    let failure = if transfer.is_err() && out.refused.is_some() { transfer.error() ?? "" } else { "" }
+    let err_msg = transfer.error() ?? ""
+    let timed_out = transfer.is_err() && err_msg == "ask timeout: deadline exceeded"
+    let failure = if timed_out { "Response timed out: no LLM response completed within the configured response timeout" }
+        else if transfer.is_err() && out.refused.is_some() { err_msg }
+        else { "" }
+    let err_type = if timed_out { "timeout_error" } else { "server_error" }
     let committed = match move transfer {
         .Ok(result) => commit(mut chat,input,slot,result,mut out),
         .Err(_) => { let _ = tick(mut out); false },
@@ -305,7 +310,7 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
     match move ledger {
         .Some(restored) => {
             runs = move restored
-            settle(mut runs,committed,std.sys.Clock.now(),failure)
+            settle(mut runs,committed,std.sys.Clock.now(),failure,err_type)
         },
         .None => {},
     }
