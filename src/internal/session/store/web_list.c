@@ -13,41 +13,156 @@ static const char *web_column_text(sqlite3_stmt *stmt, int column) {
     return text ? (const char *)text : "";
 }
 
-json_t *db_web_list(sqlite3 *db) {
-    static const char sql[] =
+static size_t append_category_filter(char *sql, size_t cap, size_t pos, json_t *cats, const char **binds, int *nbind, int max_binds) {
+    if (!json_is_array(cats) || json_array_size(cats) == 0)
+        return pos;
+    int any = 0;
+    for (size_t i = 0; i < json_array_size(cats); i++) {
+        const char *c = json_string_value(json_array_get(cats, i));
+        if (!c || !strcmp(c, "all"))
+            return pos;
+    }
+    pos += (size_t)snprintf(sql + pos, cap - pos, " AND (");
+    for (size_t i = 0; i < json_array_size(cats) && *nbind < max_binds; i++) {
+        const char *c = json_string_value(json_array_get(cats, i));
+        if (!c)
+            continue;
+        const char *sep = any ? " OR " : "";
+        if (!strcmp(c, "chat")) {
+            pos += (size_t)snprintf(sql + pos, cap - pos,
+                                    "%s(s.mode='chat' AND COALESCE(NULLIF(TRIM(s.origin),''),'tui')='tui')", sep);
+            any = 1;
+        } else if (!strcmp(c, "web")) {
+            pos += (size_t)snprintf(sql + pos, cap - pos,
+                                    "%s(COALESCE(NULLIF(TRIM(s.origin),''),'tui')='web')", sep);
+            any = 1;
+        } else if (!strcmp(c, "ask") || !strcmp(c, "plan") || !strcmp(c, "exec")) {
+            pos += (size_t)snprintf(sql + pos, cap - pos, "%s(s.mode=?)", sep);
+            binds[(*nbind)++] = c;
+            any = 1;
+        }
+    }
+    pos += (size_t)snprintf(sql + pos, cap - pos, "%s)", any ? "" : "1=0");
+    return pos;
+}
+
+// `binding` names the agent, root and workspace a pinned server owns; NULL means
+// an unpinned one. Ownership is part of the query so that LIMIT counts only
+// rows the caller may see.
+json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
+    int archived = arg && json_is_true(json_object_get(arg, "archived"));
+    int sidebar_vis = arg && json_is_true(json_object_get(arg, "sidebar_visible"));
+    const char *project_id = arg ? json_string_value(json_object_get(arg, "project_id")) : NULL;
+    const char *ids_json = arg ? json_string_value(json_object_get(arg, "ids_json")) : NULL;
+    json_t *cats = arg ? json_object_get(arg, "categories") : NULL;
+    int has_cursor = arg && json_is_true(json_object_get(arg, "cursor_active"));
+    int cur_pinned = has_cursor && json_is_true(json_object_get(arg, "cursor_pinned"));
+    sqlite3_int64 cur_rank = has_cursor ? (sqlite3_int64)json_integer_value(json_object_get(arg, "cursor_pin_rank")) : 0;
+    const char *cur_act = has_cursor ? json_string_value(json_object_get(arg, "cursor_activity")) : NULL;
+    sqlite3_int64 cur_num = has_cursor ? (sqlite3_int64)json_integer_value(json_object_get(arg, "cursor_number")) : 0;
+    int lim = arg && json_is_integer(json_object_get(arg, "limit")) ? (int)json_integer_value(json_object_get(arg, "limit")) : 100;
+    if (lim < 1)
+        lim = 100;
+    if (lim > 205)
+        lim = 205;
+
+    char sql[4096];
+    const char *tbinds[16];
+    int ntbind = 0;
+    int has_ids = ids_json && *ids_json;
+    int n = snprintf(sql, sizeof sql,
         "WITH recent AS ("
-        " SELECT id,number,coalesce(nullif(provider_key,''),provider) AS provider,model,"
-        " COALESCE(NULLIF(trim(name),''),NULLIF(trim(generated_short_title),''),"
-        " NULLIF(trim(summary),''),'') AS title,"
-        " db_timestamp(created_at) AS created,db_timestamp(updated_at) AS updated,"
-        " COALESCE(user_turns,0) AS user_turns,transcript_rev"
-        " FROM main.sessions WHERE COALESCE(archived,0)=0 AND parent_id IS NULL"
-        " ORDER BY rtrim(updated,'Z') DESC,number DESC,id DESC LIMIT 100"
-        ") SELECT r.id,r.number,r.provider,r.model,r.title," WEB_MS("r.created") "," WEB_MS(
-            "r.updated") ","
-                         " COALESCE(NULLIF(r.user_turns,0),"
-                         "  (SELECT count(*) FROM main.messages AS m WHERE m.session_id=r.id"
-                         "   AND m.role='user' AND COALESCE(m.compaction_tail,0)=0)),"
-                         " (SELECT m.response_id FROM main.messages AS m"
-                         "  WHERE m.session_id=r.id AND (m.role='assistant' OR (m.role='event' AND "
-                         "  CASE WHEN json_valid(m.text_content) THEN m.text_content->>'strategy' END='refusal'))"
-                         "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1),r.transcript_rev"
-                         " FROM recent AS r ORDER BY rtrim(r.updated,'Z') DESC,r.number DESC,r.id DESC";
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        " SELECT s.id,s.number,coalesce(nullif(s.provider_key,''),s.provider) AS provider,s.model,"
+        " COALESCE(NULLIF(trim(s.name),''),NULLIF(trim(s.generated_short_title),''),NULLIF(trim(s.summary),''),'') AS title,"
+        " COALESCE(NULLIF(trim(s.name),''),NULLIF(trim(s.generated_long_title),''),NULLIF(trim(s.generated_short_title),''),NULLIF(trim(s.summary),''),'') AS long_title,"
+        " COALESCE(s.name,'') AS name,COALESCE(NULLIF(trim(s.mode),''),'chat') AS mode,"
+        " COALESCE(NULLIF(trim(s.origin),''),'tui') AS origin,COALESCE(s.project_id,'') AS project_id,"
+        " COALESCE(s.pinned,0) AS pinned,"
+        " CASE WHEN COALESCE(s.pinned,0) AND COALESCE(s.pin_order,0)>0 THEN s.pin_order ELSE 0 END AS pin_order,"
+        " COALESCE(s.archived,0) AS archived,"
+        " CASE WHEN COALESCE(s.pinned,0) AND COALESCE(s.pin_order,0)>0 THEN s.pin_order"
+        "      WHEN COALESCE(s.pinned,0) THEN 9223372036854775807 ELSE 0 END AS pin_rank,"
+        " db_timestamp(s.created_at) AS created,"
+        " db_timestamp(COALESCE(NULLIF(s.last_message_at,''),NULLIF(s.last_user_message_at,''),s.created_at)) AS activity,"
+        " COALESCE(s.user_turns,0) AS user_turns,s.transcript_rev"
+        " FROM main.sessions s WHERE 1=1");
+    if (n < 0 || (size_t)n >= sizeof sql)
         return NULL;
+    size_t pos = (size_t)n;
+    if (has_ids) {
+        pos += (size_t)snprintf(sql + pos, sizeof sql - pos, " AND s.id IN (SELECT value FROM json_each(?))");
+        tbinds[ntbind++] = ids_json;
+    } else {
+        pos += (size_t)snprintf(sql + pos, sizeof sql - pos, " AND s.parent_id IS NULL");
+        if (!archived)
+            pos += (size_t)snprintf(sql + pos, sizeof sql - pos, " AND COALESCE(s.archived,0)=0");
+        if (project_id && *project_id) {
+            pos += (size_t)snprintf(sql + pos, sizeof sql - pos, " AND s.project_id=?");
+            tbinds[ntbind++] = project_id;
+        }
+        pos = append_category_filter(sql, sizeof sql, pos, cats, tbinds, &ntbind, 10);
+        if (sidebar_vis)
+            pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
+                                    " AND (COALESCE(NULLIF(TRIM(s.origin),''),'tui')<>'tui' OR COALESCE(s.mode,'') IN ('','chat'))");
+        if (has_cursor && cur_act && *cur_act) {
+            pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
+                " AND (COALESCE(s.pinned,0) < %d OR (COALESCE(s.pinned,0) = %d AND ("
+                "CASE WHEN COALESCE(s.pinned,0) AND COALESCE(s.pin_order,0)>0 THEN s.pin_order WHEN COALESCE(s.pinned,0) THEN 9223372036854775807 ELSE 0 END > %lld"
+                " OR (CASE WHEN COALESCE(s.pinned,0) AND COALESCE(s.pin_order,0)>0 THEN s.pin_order WHEN COALESCE(s.pinned,0) THEN 9223372036854775807 ELSE 0 END = %lld AND ("
+                "rtrim(db_timestamp(COALESCE(NULLIF(s.last_message_at,''),NULLIF(s.last_user_message_at,''),s.created_at)),'Z') < rtrim(db_timestamp(?),'Z')"
+                " OR (rtrim(db_timestamp(COALESCE(NULLIF(s.last_message_at,''),NULLIF(s.last_user_message_at,''),s.created_at)),'Z') = rtrim(db_timestamp(?),'Z') AND s.number < %lld))))))",
+                cur_pinned ? 1 : 0, cur_pinned ? 1 : 0, (long long)cur_rank, (long long)cur_rank, (long long)cur_num);
+            tbinds[ntbind++] = cur_act;
+            tbinds[ntbind++] = cur_act;
+        }
+    }
+    pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
+        " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=?%s",
+        binding ? " AND s.origin='web' AND s.agent=? AND s.cwd=?" : "");
+    tbinds[ntbind++] = binding ? json_string_value(json_object_get(binding, "root")) : "";
+    if (binding) {
+        tbinds[ntbind++] = json_string_value(json_object_get(binding, "agent"));
+        tbinds[ntbind++] = json_string_value(json_object_get(binding, "workspace"));
+    }
+    pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
+        " ORDER BY pinned DESC,pin_rank ASC,rtrim(activity,'Z') DESC,s.number DESC,s.id DESC LIMIT %d"
+        ") SELECT r.id,r.number,r.provider,r.model,r.title," WEB_MS("r.created") "," WEB_MS("r.activity") ","
+        " COALESCE(NULLIF(r.user_turns,0),"
+        "  (SELECT count(*) FROM main.messages AS m WHERE m.session_id=r.id AND m.role='user' AND COALESCE(m.compaction_tail,0)=0)),"
+        " (SELECT m.response_id FROM main.messages AS m WHERE m.session_id=r.id AND (m.role='assistant' OR (m.role='event' AND"
+        "  CASE WHEN json_valid(m.text_content) THEN m.text_content->>'strategy' END='refusal'))"
+        "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1),r.transcript_rev,"
+        " r.long_title,r.name,r.mode,r.origin,r.pinned,r.pin_order,r.archived,r.activity,r.project_id"
+        " FROM recent AS r ORDER BY r.pinned DESC,r.pin_rank ASC,rtrim(r.activity,'Z') DESC,r.number DESC,r.id DESC",
+        lim);
+    sqlite3_stmt *stmt = NULL;
+    if (pos >= sizeof sql || sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return NULL;
+    for (int i = 0; i < ntbind; i++)
+        sqlite3_bind_text(stmt, i + 1, tbinds[i], -1, SQLITE_TRANSIENT);
 
     json_t *rows = json_array();
     int rc = SQLITE_ERROR;
     if (rows) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             json_t *row =
-                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I}", "id", web_column_text(stmt, 0),
+                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I,s:s,s:s,s:s,s:s,s:b,s:I,s:b,s:s,s:s}",
+                          "id", web_column_text(stmt, 0),
                           "number", (json_int_t)sqlite3_column_int64(stmt, 1), "provider",
                           web_column_text(stmt, 2), "model", web_column_text(stmt, 3), "title",
                           web_column_text(stmt, 4), "created", (json_int_t)sqlite3_column_int64(stmt, 5),
                           "updated", (json_int_t)sqlite3_column_int64(stmt, 6), "count",
-                          (json_int_t)sqlite3_column_int64(stmt, 7), "last", web_column_text(stmt, 8), "revision", (json_int_t)sqlite3_column_int64(stmt, 9));
+                          (json_int_t)sqlite3_column_int64(stmt, 7), "last", web_column_text(stmt, 8),
+                          "revision", (json_int_t)sqlite3_column_int64(stmt, 9),
+                          "long_title", web_column_text(stmt, 10),
+                          "name", web_column_text(stmt, 11),
+                          "mode", web_column_text(stmt, 12),
+                          "origin", web_column_text(stmt, 13),
+                          "pinned", sqlite3_column_int(stmt, 14),
+                          "pin_order", (json_int_t)sqlite3_column_int64(stmt, 15),
+                          "archived", sqlite3_column_int(stmt, 16),
+                          "activity_ts", web_column_text(stmt, 17),
+                          "project_id", web_column_text(stmt, 18));
             if (!row || json_array_append_new(rows, row) != 0) {
                 rc = SQLITE_ERROR;
                 break;
@@ -101,39 +216,7 @@ static json_t *search_candidates(sqlite3 *db, json_t *arg) {
         pos += (size_t)snprintf(sql + pos, sizeof sql - pos, " AND s.project_id=?");
         binds[nbind++] = project_id;
     }
-    if (json_is_array(cats) && json_array_size(cats) > 0) {
-        int any = 0;
-        for (size_t i = 0; i < json_array_size(cats); i++) {
-            const char *c = json_string_value(json_array_get(cats, i));
-            if (!c || !strcmp(c, "all")) {
-                any = -1;
-                break;
-            }
-        }
-        if (any != -1) {
-            pos += (size_t)snprintf(sql + pos, sizeof sql - pos, " AND (");
-            for (size_t i = 0; i < json_array_size(cats) && nbind < 7; i++) {
-                const char *c = json_string_value(json_array_get(cats, i));
-                if (!c)
-                    continue;
-                const char *sep = any ? " OR " : "";
-                if (!strcmp(c, "chat")) {
-                    pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
-                                            "%s(s.mode='chat' AND COALESCE(NULLIF(TRIM(s.origin),''),'tui')='tui')", sep);
-                    any = 1;
-                } else if (!strcmp(c, "web")) {
-                    pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
-                                            "%s(COALESCE(NULLIF(TRIM(s.origin),''),'tui')='web')", sep);
-                    any = 1;
-                } else if (!strcmp(c, "ask") || !strcmp(c, "plan") || !strcmp(c, "exec")) {
-                    pos += (size_t)snprintf(sql + pos, sizeof sql - pos, "%s(s.mode=?)", sep);
-                    binds[nbind++] = c;
-                    any = 1;
-                }
-            }
-            pos += (size_t)snprintf(sql + pos, sizeof sql - pos, "%s)", any ? "" : "1=0");
-        }
-    }
+    pos = append_category_filter(sql, sizeof sql, pos, cats, binds, &nbind, 7);
     sqlite3_stmt *s = NULL;
     if (pos >= sizeof sql || sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK)
         return NULL;
@@ -302,5 +385,286 @@ json_t *db_web_search(sqlite3 *db, int step, json_t *arg) {
         return search_term(db, arg);
     if (step == 3)
         return search_hydrate(db, arg);
+    return NULL;
+}
+
+static json_t *mutate_get_row(sqlite3 *db, const char *id, int by_number, sqlite3_int64 num) {
+    static const char by_id_sql[] =
+        "SELECT id,COALESCE(name,''),COALESCE(summary,''),COALESCE(generated_short_title,''),"
+        "COALESCE(generated_long_title,''),COALESCE(title_source,''),COALESCE(title_generated_at,''),"
+        "COALESCE(mode,''),COALESCE(NULLIF(TRIM(origin),''),'tui'),COALESCE(archived,0),"
+        "COALESCE(pinned,0),COALESCE(pin_order,0)," WEB_MS("db_timestamp(created_at)")
+        " FROM main.sessions WHERE id=?1";
+    static const char by_num_sql[] =
+        "SELECT id,COALESCE(name,''),COALESCE(summary,''),COALESCE(generated_short_title,''),"
+        "COALESCE(generated_long_title,''),COALESCE(title_source,''),COALESCE(title_generated_at,''),"
+        "COALESCE(mode,''),COALESCE(NULLIF(TRIM(origin),''),'tui'),COALESCE(archived,0),"
+        "COALESCE(pinned,0),COALESCE(pin_order,0)," WEB_MS("db_timestamp(created_at)")
+        " FROM main.sessions WHERE number=?1";
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, by_number ? by_num_sql : by_id_sql, -1, &s, NULL) != SQLITE_OK)
+        return NULL;
+    if (by_number)
+        sqlite3_bind_int64(s, 1, num);
+    else
+        sqlite3_bind_text(s, 1, id ? id : "", -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(s);
+    json_t *out = NULL;
+    if (rc == SQLITE_DONE) {
+        out = json_pack("{s:b}", "not_found", 1);
+    } else if (rc == SQLITE_ROW) {
+        int pinned = sqlite3_column_int(s, 10);
+        sqlite3_int64 po = sqlite3_column_int64(s, 11);
+        out = json_pack("{s:b,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:b,s:b,s:I,s:I}",
+                        "not_found", 0,
+                        "id", web_column_text(s, 0),
+                        "name", web_column_text(s, 1),
+                        "summary", web_column_text(s, 2),
+                        "generated_short_title", web_column_text(s, 3),
+                        "generated_long_title", web_column_text(s, 4),
+                        "title_source", web_column_text(s, 5),
+                        "title_generated_at", web_column_text(s, 6),
+                        "mode", web_column_text(s, 7),
+                        "origin", web_column_text(s, 8),
+                        "archived", sqlite3_column_int(s, 9),
+                        "pinned", pinned,
+                        "pin_order", (json_int_t)(pinned && po > 0 ? po : 0),
+                        "created_at", (json_int_t)sqlite3_column_int64(s, 12));
+    }
+    sqlite3_finalize(s);
+    return out;
+}
+
+static json_t *mutate_patch(sqlite3 *db, json_t *arg) {
+    const char *id = json_string_value(json_object_get(arg, "id"));
+    if (!id || !*id)
+        return NULL;
+    const char *name = json_string_value(json_object_get(arg, "name"));
+    const char *short_t = json_string_value(json_object_get(arg, "generated_short_title"));
+    const char *long_t = json_string_value(json_object_get(arg, "generated_long_title"));
+    const char *source = json_string_value(json_object_get(arg, "title_source"));
+    int touch_gen = json_is_true(json_object_get(arg, "touch_title_generated_at"));
+    int archived = json_is_true(json_object_get(arg, "archived"));
+    int set_pinned = json_is_true(json_object_get(arg, "set_pinned"));
+    int pinned = json_is_true(json_object_get(arg, "pinned"));
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return NULL;
+    int ok = 0;
+    sqlite3_stmt *s = NULL;
+    static const char upd_sql[] =
+        "UPDATE main.sessions SET name=?2,generated_short_title=?3,generated_long_title=?4,"
+        "title_source=?5,title_generated_at=CASE WHEN ?6 THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE title_generated_at END,"
+        "archived=?7,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1";
+    if (sqlite3_prepare_v2(db, upd_sql, -1, &s, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(s, 2, name ? name : "", -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(s, 3, short_t ? short_t : "", -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(s, 4, long_t ? long_t : "", -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(s, 5, source ? source : "", -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_int(s, 6, touch_gen) == SQLITE_OK &&
+        sqlite3_bind_int(s, 7, archived) == SQLITE_OK &&
+        sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db) == 1) {
+        ok = 1;
+    }
+    sqlite3_finalize(s);
+    s = NULL;
+    if (ok && set_pinned) {
+        int cur_pin = 0;
+        sqlite3_int64 cur_ord = 0;
+        ok = 0;
+        if (sqlite3_prepare_v2(db, "SELECT COALESCE(pinned,0),COALESCE(pin_order,0) FROM main.sessions WHERE id=?1", -1, &s, NULL) == SQLITE_OK &&
+            sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_step(s) == SQLITE_ROW) {
+            cur_pin = sqlite3_column_int(s, 0);
+            cur_ord = sqlite3_column_int64(s, 1);
+            ok = 1;
+        }
+        sqlite3_finalize(s);
+        s = NULL;
+        if (ok && !(cur_pin == pinned && (!pinned || cur_ord > 0))) {
+            static const char pin_sql[] =
+                "UPDATE main.sessions SET pin_order=(SELECT COALESCE(MAX(pin_order),0)+1 FROM main.sessions WHERE COALESCE(pinned,0)),"
+                "updated_at=CASE WHEN COALESCE(pinned,0) THEN updated_at ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END,"
+                "pinned=1 WHERE id=?1";
+            static const char unpin_sql[] =
+                "UPDATE main.sessions SET pinned=0,pin_order=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1";
+            ok = sqlite3_prepare_v2(db, pinned ? pin_sql : unpin_sql, -1, &s, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_step(s) == SQLITE_DONE;
+            sqlite3_finalize(s);
+            s = NULL;
+        }
+    }
+    if (!ok || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return NULL;
+    }
+    return mutate_get_row(db, id, 0, 0);
+}
+
+static json_t *mutate_pinned_load(sqlite3 *db, json_t *arg) {
+    static const char sql[] =
+        "SELECT s.id,COALESCE(s.pin_order,0),COALESCE(s.agent,''),COALESCE(s.cwd,''),"
+        "COALESCE(s.origin,''),"
+        "COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'') "
+        "FROM main.sessions s WHERE COALESCE(s.pinned,0) "
+        "ORDER BY CASE WHEN COALESCE(s.pin_order,0)>0 THEN s.pin_order ELSE 9223372036854775807 END ASC,"
+        "COALESCE(s.last_message_at,s.last_user_message_at,s.created_at) DESC,s.number DESC,s.id";
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK)
+        return NULL;
+    json_t *current = json_array();
+    int rc = SQLITE_ERROR;
+    if (current) {
+        while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+            sqlite3_int64 po = sqlite3_column_int64(s, 1);
+            json_t *row = json_pack("{s:s,s:I,s:s,s:s,s:s,s:s}",
+                                    "id", web_column_text(s, 0),
+                                    "pin_order", (json_int_t)(po > 0 ? po : 0),
+                                    "agent", web_column_text(s, 2),
+                                    "cwd", web_column_text(s, 3),
+                                    "origin", web_column_text(s, 4),
+                                    "root", web_column_text(s, 5));
+            if (!row || json_array_append_new(current, row)) {
+                rc = SQLITE_ERROR;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(s);
+    if (rc != SQLITE_DONE) {
+        json_decref(current);
+        return NULL;
+    }
+    json_t *check = json_object_get(arg, "ids");
+    json_t *checked = json_array();
+    if (!checked) {
+        json_decref(current);
+        return NULL;
+    }
+    if (json_is_array(check)) {
+        static const char chk_sql[] =
+            "SELECT COALESCE(s.pinned,0),COALESCE(s.agent,''),COALESCE(s.cwd,''),"
+            "COALESCE(s.origin,''),"
+            "COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'') "
+            "FROM main.sessions s WHERE s.id=?1";
+        if (sqlite3_prepare_v2(db, chk_sql, -1, &s, NULL) == SQLITE_OK) {
+            size_t i;
+            json_t *item;
+            json_array_foreach(check, i, item) {
+                const char *cid = json_string_value(item);
+                if (!cid)
+                    continue;
+                sqlite3_reset(s);
+                sqlite3_bind_text(s, 1, cid, -1, SQLITE_TRANSIENT);
+                json_t *entry = NULL;
+                if (sqlite3_step(s) == SQLITE_ROW) {
+                    entry = json_pack("{s:s,s:b,s:b,s:s,s:s,s:s,s:s}",
+                                      "id", cid, "exists", 1,
+                                      "pinned", sqlite3_column_int(s, 0),
+                                      "agent", web_column_text(s, 1),
+                                      "cwd", web_column_text(s, 2),
+                                      "origin", web_column_text(s, 3),
+                                      "root", web_column_text(s, 4));
+                } else {
+                    entry = json_pack("{s:s,s:b,s:b,s:s,s:s,s:s,s:s}",
+                                      "id", cid, "exists", 0, "pinned", 0,
+                                      "agent", "", "cwd", "", "origin", "", "root", "");
+                }
+                if (entry)
+                    json_array_append_new(checked, entry);
+            }
+            sqlite3_finalize(s);
+        }
+    }
+    return json_pack("{s:o,s:o}", "current", current, "checked", checked);
+}
+
+static json_t *mutate_pinned_write(sqlite3 *db, json_t *arg) {
+    json_t *expected = json_object_get(arg, "expected");
+    json_t *positions = json_object_get(arg, "positions");
+    if (!json_is_array(expected) || !json_is_array(positions) ||
+        json_array_size(expected) != json_array_size(positions))
+        return NULL;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return NULL;
+    static const char snap_sql[] =
+        "SELECT id,COALESCE(pin_order,0) FROM main.sessions WHERE COALESCE(pinned,0) "
+        "ORDER BY CASE WHEN COALESCE(pin_order,0)>0 THEN pin_order ELSE 9223372036854775807 END ASC,"
+        "COALESCE(last_message_at,last_user_message_at,created_at) DESC,number DESC,id";
+    sqlite3_stmt *snap = NULL, *upd = NULL;
+    int ok = sqlite3_prepare_v2(db, snap_sql, -1, &snap, NULL) == SQLITE_OK;
+    int conflict = 0;
+    size_t idx = 0, exp_n = json_array_size(expected);
+    while (ok) {
+        int rc = sqlite3_step(snap);
+        if (rc == SQLITE_DONE) {
+            if (idx != exp_n) {
+                conflict = 1;
+                ok = 0;
+            }
+            break;
+        }
+        if (rc != SQLITE_ROW) {
+            ok = 0;
+            break;
+        }
+        if (idx >= exp_n) {
+            conflict = 1;
+            ok = 0;
+            break;
+        }
+        json_t *exp = json_array_get(expected, idx++);
+        const char *eid = json_string_value(json_object_get(exp, "id"));
+        sqlite3_int64 epo = (sqlite3_int64)json_integer_value(json_object_get(exp, "pin_order"));
+        sqlite3_int64 live_po = sqlite3_column_int64(snap, 1);
+        if (live_po < 0)
+            live_po = 0;
+        if (!eid || strcmp(web_column_text(snap, 0), eid) || live_po != epo) {
+            conflict = 1;
+            ok = 0;
+            break;
+        }
+    }
+    sqlite3_finalize(snap);
+    if (ok) {
+        ok = sqlite3_prepare_v2(db, "UPDATE main.sessions SET pin_order=?1 WHERE id=?2", -1, &upd, NULL) == SQLITE_OK;
+        for (size_t i = 0; ok && i < exp_n; i++) {
+            json_t *item = json_array_get(positions, i);
+            const char *id = json_string_value(json_object_get(item, "id"));
+            json_int_t rank = json_integer_value(json_object_get(item, "pin_order"));
+            int changed = json_is_true(json_object_get(item, "changed"));
+            if (!id || rank < 1) {
+                ok = 0;
+                break;
+            }
+            if (!changed)
+                continue;
+            sqlite3_reset(upd);
+            sqlite3_bind_int64(upd, 1, (sqlite3_int64)rank);
+            sqlite3_bind_text(upd, 2, id, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(upd) != SQLITE_DONE)
+                ok = 0;
+        }
+        sqlite3_finalize(upd);
+    }
+    if (!ok || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return conflict ? json_pack("{s:b}", "conflict", 1) : NULL;
+    }
+    return json_pack("{s:b}", "ok", 1);
+}
+
+json_t *db_web_mutate(sqlite3 *db, int op, json_t *arg) {
+    if (op == 1)
+        return mutate_get_row(db, json_string_value(json_object_get(arg, "id")),
+                              json_is_true(json_object_get(arg, "is_number")),
+                              (sqlite3_int64)json_integer_value(json_object_get(arg, "number")));
+    if (op == 2)
+        return mutate_patch(db, arg);
+    if (op == 3)
+        return mutate_pinned_load(db, arg);
+    if (op == 4)
+        return mutate_pinned_write(db, arg);
     return NULL;
 }

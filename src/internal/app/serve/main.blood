@@ -6,6 +6,7 @@ pub struct Options {
     port: u64 = 8080,
     base: str = "/ui",
     title: str = "",
+    sidebar_sessions: str = "all",
     provider: str = "",
     token: str = "",
     auth: str = "bearer",
@@ -18,7 +19,7 @@ pub struct Options {
 @derive(std.Json)
 priv struct Config { file: str, web: bool, jobs: bool, api: bool, base: str, token: str, title: str, yes: str, no: str, approvals: bool = false, uploads: bool = false, upload_owner: str = "", }
 @derive(std.Json)
-pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", }
+pub struct Request { method: str, path: str, query: str, sid: str, request_key: str, body: str, handle: u64 = 0, selected_owner: str = "", content_type: str = "", }
 
 @derive(std.Json)
 priv struct QueuedJobServiceStart { file: str, parent: str, workspace: str, endpoint: str }
@@ -39,6 +40,10 @@ priv fn config_serve_string(snapshot: Option<str>, section: str, key: str) -> st
     } catch { _ => "" }
 }
 
+pub fn send_allow(allow: str, body: str) needs { image.Native } {
+    let _ = image.Native.web_reply(1405, std.bytes.of_str("$allow\n$body"))
+}
+
 // `providers.NAME.display_name`: the web UI shows it instead of the key.
 pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
     try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
@@ -46,6 +51,7 @@ pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
 
 priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, jobs: bool, mut runs: app.serve.sessions.Runs) needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     if req.path.starts_with("/v2/") {
+        if req.method == "PUT" { send(405,"{\"error\":{\"message\":\"Method not allowed\"}}"); return }
         if jobs && profile.is_none() { app.serve.jobs.dispatch(req) }
         else { send(404,"{\"error\":{\"message\":\"Not found\"}}") }
         return
@@ -56,12 +62,46 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         app.serve.sessions.recover(req,handle,mut runs)
         return
     }
+    if req.path == "/v1/sessions/pinned-order" {
+        if req.method != "PATCH" {
+            send_allow("PATCH", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+            return
+        }
+        let (code, body) = app.serve.sessions.reorder_pinned(req)
+        send(code, body)
+        return
+    }
+    if req.path == "/v1/sessions/search" {
+        if req.method != "GET" {
+            send_allow("GET", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+            return
+        }
+        let (code, body) = app.serve.sessions.search(req)
+        send(code, body)
+        return
+    }
+    if req.path.starts_with("/v1/sessions/") {
+        let sub = req.path[13..]
+        if !sub.is_empty() && !sub.contains("/") && req.method != "GET" {
+            if req.method == "PATCH" {
+                let (code, body) = app.serve.sessions.patch_metadata(req, sub)
+                send(code, body)
+                return
+            }
+            if app.serve.sessions.missing_numeric_session(sub) {
+                send(404, app.serve.sessions.openai_error("not_found_error", "session not found"))
+                return
+            }
+            send_allow("GET, POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+            return
+        }
+    }
     if req.method == "GET" {
         if req.path == "/v1/health" { send(200,"{\"status\":\"ok\"}"); return }
         if req.path == "/v1/events" { send(1000,"id: 0\nevent: ready\ndata: {\"v\":1,\"instance_id\":\"local\",\"latest_sequence\":0,\"heartbeat_ms\":10000,\"replay_limit\":0}\n\n"); return }
         if req.path == "/v1/capabilities" && profile.is_some() { send(200,app.serve.uploads.capabilities()); return }
-        if req.path == "/v1/sessions/search" {
-            let (code, body) = app.serve.sessions.search(req)
+        if (req.path == "/v1/sessions" && req.sid.is_empty()) || req.path == "/v1/sidebar" || req.path == "/v1/sessions/status" {
+            let (code, body) = app.serve.sessions.list_endpoint(req)
             send(code, body)
             return
         }
@@ -70,12 +110,18 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
             app.serve.sessions.query(req,.None,runs.approval_default,runs.approval_effective,runs.guardian_available)
         } else { agent_read(req.path,name,model,agent,profile.is_some(),runs.display) }
         if !data.is_empty() { send(200,data); return }
+        send(404,"{\"error\":{\"message\":\"Not found\"}}")
+        return
     }
     if req.method == "POST" && req.path == "/v1/responses" {
+        if !app.serve.sessions.is_json_content_type(req.content_type) {
+            send(415, app.serve.sessions.openai_error("invalid_request_error", "Content-Type must be application/json"))
+            return
+        }
         app.serve.sessions.post(req,name,model,cfg,path,profile,mut runs)
         return
     }
-    send(404,"{\"error\":{\"message\":\"Not found\"}}")
+    send(405, app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
 }
 
 pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, agents.profile.Native, std.sys.Fs, std.os.Libc } {
@@ -182,12 +228,16 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         if p.guard.yolo { "yolo" } else if guardian.reviewing(p.guard) { "auto" } else { "prompt" }
     } else if approval_default == "yolo" { "yolo" } else { "prompt" }
     let guardian_available = if profile is .Some(p) { guardian.reviewing(p.guard) } else { false }
+    let sidebar_sessions = match app.serve.sessions.parse_sidebar_categories(opts.sidebar_sessions, true) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
     let title = if !opts.web { "" } else if opts.title.is_empty() { "Chat" } else { web_html(opts.title) }
     let settings = Config {
         file: file.clone(), web: opts.web, jobs: opts.jobs, api, base: opts.base.clone(), title, token, approvals: profile.is_some(),
         uploads: profile.is_some(), upload_owner: if profile is .Some(p) { p.key.clone() } else { "" },
-        yes: if opts.web { agent_bootstrap(opts.base,opts.title,true,opts.agent,profile.is_some(),approval_default) } else { "" },
-        no: if opts.web { agent_bootstrap(opts.base,opts.title,false,opts.agent,profile.is_some(),approval_default) } else { "" },
+        yes: if opts.web { agent_bootstrap(opts.base,opts.title,true,opts.agent,profile.is_some(),approval_default,sidebar_sessions.view_of()) } else { "" },
+        no: if opts.web { agent_bootstrap(opts.base,opts.title,false,opts.agent,profile.is_some(),approval_default,sidebar_sessions.view_of()) } else { "" },
     }
     let raw = std.json.encode(settings)
     if image.Native.web_open(std.bytes.of_str(raw), opts.port) != 1 { return cmd.cli_error("cannot start local web listener") }
