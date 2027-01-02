@@ -126,6 +126,7 @@ def main():
             assert st == 409 and hdrs.get("deprecation") == "true", (st, hdrs, body)
             err = json.loads(body)
             assert err["error"] == "root_dirty", err
+            assert err["result"]["root_status"] and not err["result"]["root_status"].endswith("\n"), err
             assert (repo / "root-dirty.txt").read_text() == "do not lose\n"
             assert not (repo / "feature.txt").exists()
             assert wt_feature.exists() and (wt_feature / "feature.txt").read_text() == "hello from feature\n"
@@ -145,6 +146,10 @@ def main():
             assert "shared.txt" in cbody["result"]["conflicts"], cbody
             assert cbody["recovery"]["kind"] == "conflict", cbody
             assert cbody["recovery"]["available"] is False, cbody
+            assert cbody["recovery"].get("decline_message", "").startswith("Okay "), cbody["recovery"]
+            assert "Source:" in cbody["recovery"].get("details", "") and "Conflicts: shared.txt" in cbody["recovery"].get("details", ""), cbody["recovery"]
+            assert cbody["recovery"].get("title") == "Assisted Worktree Recovery", cbody["recovery"]
+            assert cbody["recovery"].get("unavailable_reason"), cbody["recovery"]
             # Root is completely clean, unchanged, and no cherry-pick state remains.
             assert run_git(repo, env, "status", "--porcelain").strip() == ""
             assert (repo / "shared.txt").read_text() == "root version\n"
@@ -156,6 +161,7 @@ def main():
             assert st == 200 and hdrs.get("deprecation") == "true", (st, hdrs, body)
             mres = json.loads(body)
             assert mres["result"]["applied"] is True and mres["result"]["committed"] is False, mres
+            assert mres["result"]["root_status"] and not mres["result"]["root_status"].endswith("\n"), mres
             assert mres["cleanup"]["removed"] is False, mres
             assert (repo / "feature.txt").read_text() == "hello from feature\n"
             assert wt_feature.exists()
@@ -211,25 +217,75 @@ def main():
             assert not wt_cleanup.exists()
             assert (repo / "cleaned.txt").read_text() == "cleanup test\n"
 
-            # Half-way failure during commit (failing gpg signer): returns 500, worktree stays intact, nothing lost!
-            st, _, b4 = post_json(port, "/ui/v1/worktrees", {"name": "wt-halfway", "clean": True}, jauth)
+            # Commit hooks on merge commit=true:
+            # 1) Refusing pre-commit hook -> 500, changes stay staged in root, worktree is kept intact!
+            st, _, b4 = post_json(port, "/ui/v1/worktrees", {"name": "wt-hooks", "clean": True}, jauth)
             assert st == 200, (st, b4)
             wt_half = Path(json.loads(b4)["worktree"]["dir"])
             (wt_half / "precious.txt").write_text("do not lose me\n")
-            run_git(repo, env, "config", "commit.gpgSign", "true")
-            run_git(repo, env, "config", "gpg.program", "/bin/false")
+            pre_commit = repo / ".git/hooks/pre-commit"
+            pre_commit.write_text("#!/bin/sh\necho 'blocked by pre-commit' >&2\nexit 1\n")
+            pre_commit.chmod(0o755)
             try:
                 st, _, body = post_json(port, "/ui/v1/worktrees/merge", {"dir": str(wt_half), "commit": True}, jauth)
                 assert st == 500, (st, body)
                 assert wt_half.exists() and (wt_half / "precious.txt").read_text() == "do not lose me\n"
                 assert (repo / "precious.txt").read_text() == "do not lose me\n"
+                assert "A  precious.txt" in run_git(repo, env, "status", "--porcelain")
             finally:
-                run_git(repo, env, "config", "--unset", "commit.gpgSign")
-                run_git(repo, env, "config", "--unset", "gpg.program")
+                pre_commit.unlink(missing_ok=True)
                 run_git(repo, env, "reset", "--hard", "HEAD")
                 run_git(repo, env, "clean", "-fd")
 
+            # 2) Passing commit-msg hook that rewrites the commit message -> 200 with rewritten message!
+            commit_msg = repo / ".git/hooks/commit-msg"
+            commit_msg.write_text("#!/bin/sh\necho 'rewritten-by-default-hook' > \"$1\"\n")
+            commit_msg.chmod(0o755)
+            try:
+                st, _, body = post_json(
+                    port,
+                    "/ui/v1/worktrees/merge",
+                    {"dir": str(wt_half), "commit": True, "keep": True, "message": "original msg"},
+                    jauth,
+                )
+                assert st == 200, (st, body)
+                assert run_git(repo, env, "log", "-1", "--pretty=%s").strip() == "rewritten-by-default-hook"
+            finally:
+                commit_msg.unlink(missing_ok=True)
+
+            # 3) Custom core.hooksPath: honored on merge commit=true (both refusing and rewriting message).
+            custom_hooks = tmp / "custom-hooks"
+            custom_hooks.mkdir()
+            custom_pre = custom_hooks / "pre-commit"
+            custom_pre.write_text("#!/bin/sh\nexit 1\n")
+            custom_pre.chmod(0o755)
+            run_git(repo, env, "config", "core.hooksPath", str(custom_hooks))
+            try:
+                st, _, b5 = post_json(port, "/ui/v1/worktrees", {"name": "wt-custom-hook", "clean": True}, jauth)
+                assert st == 200, (st, b5)
+                wt_ch = Path(json.loads(b5)["worktree"]["dir"])
+                (wt_ch / "custom_hook.txt").write_text("custom\n")
+                # Refusing hook in custom core.hooksPath blocks commit and preserves worktree.
+                st, _, body = post_json(port, "/ui/v1/worktrees/merge", {"dir": str(wt_ch), "commit": True}, jauth)
+                assert st == 500, (st, body)
+                assert wt_ch.exists() and (repo / "custom_hook.txt").read_text() == "custom\n"
+                run_git(repo, env, "reset", "--hard", "HEAD")
+                run_git(repo, env, "clean", "-fd")
+
+                # Replace refusing pre-commit with rewriting commit-msg in custom core.hooksPath.
+                custom_pre.unlink()
+                custom_msg = custom_hooks / "commit-msg"
+                custom_msg.write_text("#!/bin/sh\necho 'rewritten-by-custom-hooks-path' > \"$1\"\n")
+                custom_msg.chmod(0o755)
+                st, _, body = post_json(port, "/ui/v1/worktrees/merge", {"dir": str(wt_ch), "commit": True}, jauth)
+                assert st == 200, (st, body)
+                assert run_git(repo, env, "log", "-1", "--pretty=%s").strip() == "rewritten-by-custom-hooks-path"
+                assert not wt_ch.exists()
+            finally:
+                run_git(repo, env, "config", "--unset", "core.hooksPath")
+
             # Fail-closed cleanup lookup: broken sessions.worktree_dir column -> merge succeeds with warning and KEEPS worktree!
+            (wt_half / "failclosed.txt").write_text("fc\n")
             conn = sqlite3.connect(str(db_path))
             try:
                 conn.execute("ALTER TABLE sessions RENAME COLUMN worktree_dir TO worktree_dir_broken")
@@ -242,7 +298,7 @@ def main():
                 mres = json.loads(body)
                 assert mres["result"]["applied"] is True and mres["cleanup"]["removed"] is False, mres
                 assert mres.get("warning"), mres
-                assert wt_half.exists() and (wt_half / "precious.txt").read_text() == "do not lose me\n"
+                assert wt_half.exists() and (wt_half / "failclosed.txt").read_text() == "fc\n"
             finally:
                 conn = sqlite3.connect(str(db_path))
                 try:

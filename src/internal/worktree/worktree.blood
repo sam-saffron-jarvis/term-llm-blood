@@ -58,13 +58,17 @@ priv const DIFF_LIMIT: u64 = 2097152
 priv const GIT_TIMEOUT: u64 = 300000000000
 
 // Always pass Git operands as argv. Never build a shell command out of a ref/path.
-priv fn run(program: str, dir: str, args: [str], limit: u64, timeout: u64, env: [(str,str)] = []) -> Result<std.sys.BytesOutput,str>
+priv fn run(program: str, dir: str, args: [str], limit: u64, timeout: u64, env: [(str,str)] = [], allow_hooks: bool = false) -> Result<std.sys.BytesOutput,str>
 needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let executable = std.sys.which(program, .BinaryOnly) ?? return .Err("Could not find $program")
     if !executable.starts_with("/") { return .Err("Could not resolve $program to an absolute executable") }
     let cmd = std.sys.command(executable)
     if program == "git" {
-        cmd.args = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+        cmd.args = if allow_hooks {
+            ["--no-pager", "-c", "core.fsmonitor=false"]
+        } else {
+            ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+        }
         for arg in args { cmd.args.push(arg.clone()) }
     } else { cmd.args = args.to_vec() }
     cmd.cwd = dir.clone()
@@ -97,9 +101,21 @@ priv fn diagnostic(out: std.sys.BytesOutput) -> str {
     std.text.from_utf8_lossy(out.stdout.view_of()).trim()
 }
 
-priv fn git(dir: str, args: [str], env: [(str,str)] = [], timeout: u64 = GIT_TIMEOUT) -> Result<str,str>
+priv fn git_combined(dir: str, args: [str], env: [(str,str)] = [], timeout: u64 = GIT_TIMEOUT, allow_hooks: bool = false) -> Result<str,str>
 needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let out = run("git", dir, args, 4194304, timeout, env)?
+    let out = run("git", dir, args, 4194304, timeout, env, allow_hooks)?
+    let stdout = std.text.from_utf8_lossy(out.stdout.view_of())
+    if output_ok(out) { return .Ok(move stdout) }
+    if out.timed_out { return .Err("command timed out") }
+    if out.truncated { return .Err("output limit exceeded") }
+    let stderr = std.text.from_utf8_lossy(out.stderr.view_of())
+    let combined = "$stdout$stderr"
+    .Err(combined.trim().clone())
+}
+
+priv fn git(dir: str, args: [str], env: [(str,str)] = [], timeout: u64 = GIT_TIMEOUT, allow_hooks: bool = false) -> Result<str,str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let out = run("git", dir, args, 4194304, timeout, env, allow_hooks)?
     if !output_ok(out) { return .Err(diagnostic(out)) }
     .Ok(std.text.from_utf8_lossy(out.stdout.view_of()))
 }
