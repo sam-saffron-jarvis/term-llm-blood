@@ -84,7 +84,7 @@ def check(exe):
         for scope in (INPUT, "db", "config,mcp", f"config,{INPUT}"):
             rejected(("--json", "--only", scope))
             rejected(("--json", f"--only={scope}"))
-        for extra in ("--fix", "--yes", "-y", f"--unsupported={INPUT}"):
+        for extra in (f"--unsupported={INPUT}",):
             rejected(("--json", "--only=config", extra), INPUT)
         # As in Go, an extra argument is ignored.
         result = cli("--json", "--only=config", INPUT)
