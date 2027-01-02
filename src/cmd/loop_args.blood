@@ -1,34 +1,73 @@
 namespace cmd
 
 pub struct LoopOptions {
+    pub done_cmd: str = "",
     pub done_path: str = "",
     pub marker: str = "",
     pub prompt: str = "",
     pub provider: str = "",
+    pub agent: str = "",
     pub system: Option<str> = .None,
     pub maximum: u64 = 10,
     pub history: u64 = 0,
     pub max_output_tokens: i64 = 0,
+    pub max_turns: i64 = 100,
+    pub debug: bool = false,
 }
 
 priv fn loop_options(args: Vec<str>, fs: cli.FlagSet) -> Result<LoopOptions,str> {
-    let opts = LoopOptions { prompt: std.text.join(args, " ") }
     let boundary = fs.args_len_at_dash
+    let at_agent = ""
+    let filtered: Vec<str> = []
     for i in 0..args.len() {
-        if boundary >= 0 && i.to_i64() >= boundary { break }
-        if args[i].starts_with("@") && args[i].len() > 1 { return .Err("loop does not support named agents") }
+        let before_dash = boundary < 0 || i.to_i64() < boundary
+        if before_dash && at_agent.is_empty() && args[i].starts_with("@") && args[i].len() > 1 {
+            at_agent = args[i][1..].clone()
+            continue
+        }
+        filtered.push(args[i].clone())
+    }
+    let opts = LoopOptions { prompt: std.text.join(filtered, " ") }
+    let flag_agent = flag_string(fs, "agent").trim()
+    if !flag_agent.is_empty() {
+        opts.agent = move flag_agent
+    } else if !at_agent.is_empty() {
+        opts.agent = move at_agent
     }
     for name in ["no-session", "no-search"] {
         if fs.changed(name) && !flag_bool(fs, name) { return .Err("loop requires --no-session and --no-search to be true when specified") }
     }
     if fs.changed("session-db") { return .Err("loop does not support --session-db") }
     if fs.changed("tools") && flag_string(fs, "tools") != "none" { return .Err("loop supports only --tools none") }
-    let done = flag_string(fs, "done-file")
-    if !fs.changed("done-file") { return .Err("loop requires --done-file FILE:TEXT") }
-    let colon = done.find(":") ?? done.len()
-    if colon == 0 || colon + 1 >= done.len() { return .Err("--done-file requires a nonempty FILE:TEXT") }
-    opts.done_path = done[..colon].clone()
-    opts.marker = done[colon + 1..].clone()
+    if flag_bool(fs, "search") || flag_bool(fs, "native-search") {
+        return .Err("loop web search is not yet supported in this port")
+    }
+    if !flag_list(fs, "read-dir").is_empty() || !flag_list(fs, "write-dir").is_empty() || !flag_list(fs, "shell-allow").is_empty() {
+        return .Err("loop local tool directory/shell flags are not yet supported in this port")
+    }
+    if fs.changed("approval") || flag_bool(fs, "auto") || flag_bool(fs, "yolo") {
+        return .Err("loop approval mode flags are not yet supported in this port")
+    }
+    if (fs.changed("mcp") && !flag_string(fs, "mcp").trim().is_empty()) || !flag_list(fs, "mcp-config").is_empty() {
+        return .Err("loop MCP servers are not yet supported in this port")
+    }
+    let has_done = fs.changed("done")
+    let has_done_file = fs.changed("done-file")
+    if !has_done && !has_done_file {
+        return .Err("at least one completion condition required: --done or --done-file")
+    }
+    if has_done {
+        let cmd_text = flag_string(fs, "done")
+        if cmd_text.trim().is_empty() { return .Err("--done requires a nonempty command") }
+        opts.done_cmd = move cmd_text
+    }
+    if has_done_file {
+        let done = flag_string(fs, "done-file")
+        let colon = done.find(":") ?? done.len()
+        if colon == 0 || colon + 1 >= done.len() { return .Err("--done-file requires a nonempty FILE:TEXT") }
+        opts.done_path = done[..colon].clone()
+        opts.marker = done[colon + 1..].clone()
+    }
     if app.ask.input_is_blank(opts.prompt) { return .Err("loop requires a nonblank prompt") }
     if fs.changed("provider") {
         let raw = flag_string(fs, "provider")
@@ -47,6 +86,9 @@ priv fn loop_options(args: Vec<str>, fs: cli.FlagSet) -> Result<LoopOptions,str>
     opts.history = history.to_u64()
     opts.max_output_tokens = flag_int(fs, "max-output-tokens")
     if opts.max_output_tokens < 0 { return .Err("--max-output-tokens must be nonnegative") }
+    opts.max_turns = flag_int(fs, "max-turns")
+    if opts.max_turns < 0 { return .Err("--max-turns must be nonnegative") }
+    opts.debug = flag_bool(fs, "debug")
     .Ok(opts)
 }
 
@@ -87,13 +129,17 @@ test "loop args enforce Go signed iteration and token limits" {
 }
 
 test "loop args fail closed before any file or provider activity" {
-    for flag in ["--done=secret", "--done", "@helper", "-a=helper", "--agent=helper", "--search=false", "-s",
+    for flag in ["--done=", "--done", "--search=true", "-s",
                  "--native-search", "--tools=all", "--tools=", "--mcp=server", "--mcp-config=file",
                  "--read-dir=private", "--write-dir=private", "--shell-allow=cmd", "--approval=auto", "--auto",
-                 "--yolo=false", "--session-db=private", "--no-session=false", "--no-search=false", "--unknown=secret", "-雪"] {
+                 "--yolo=true", "--session-db=private", "--no-session=false", "--no-search=false", "--unknown=secret", "-雪"] {
         let .Err(message) = loop_args(["--done-file=done:COMPLETE", "prompt", flag.clone()]) else { assert false; return }
         assert !message.contains("secret") && !message.contains("private")
     }
+    let .Ok(dc) = loop_args(["--done", "test -f ok", "@reviewer", "-d", "--max-turns=25", "prompt"]) else {
+        assert false; return
+    }
+    assert dc.done_cmd == "test -f ok" && dc.agent == "reviewer" && dc.debug && dc.max_turns == 25 && dc.prompt == "prompt"
     assert loop_args(["prompt"]).is_err()
     assert loop_args(["--done-file=done:text", "\u{2003}"]).is_err()
     for spec in ["done", ":text", "done:"] {

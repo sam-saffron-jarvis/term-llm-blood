@@ -25,7 +25,7 @@ pub fn png_ollama_type(index: str) -> bool fails { std.json.Bad } {
 }
 
 pub fn run_ask(args: [str], cfg: cmd.CliConfig, path: str, session_db: str = "", resume: Option<str> = .None, transient_children: bool = false, explicit_session_db: bool = false) -> u8
-needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, swarm.Native, render.markdown.Parser, session.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, swarm.Native, render.markdown.Parser, session.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let private_run = match app.serve.childlifecycle.private_child() {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
@@ -51,6 +51,40 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     let flags = match ask_flags(args) {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
+    }
+    flags.user = match validate_cli_user(flags.user, flags.user_set) {
+        .Ok(v) => v,
+        .Err(message) => return cmd.cli_error(message),
+    }
+    if flags.persistent && flags.progressive {
+        return cmd.cli_error("--persistent requires one root turn, not --progressive")
+    }
+    let stop_when = flags.stop_when.trim()
+    let continue_with = flags.continue_with.trim()
+    if !flags.progressive {
+        if !stop_when.is_empty() { return cmd.cli_error("--stop-when requires --progressive") }
+        if !continue_with.is_empty() { return cmd.cli_error("--continue-with requires --progressive") }
+    } else {
+        let effective_stop = if !stop_when.is_empty() {
+            stop_when.clone()
+        } else if !flags.timeout.is_empty() {
+            "timeout"
+        } else {
+            "done"
+        }
+        if effective_stop != "done" && effective_stop != "timeout" {
+            return cmd.cli_error("invalid --stop-when ${std.json.encode(stop_when)}")
+        }
+        if !continue_with.is_empty() && effective_stop != "timeout" {
+            return cmd.cli_error("--continue-with requires --stop-when timeout")
+        }
+        return cmd.cli_error("--progressive execution is not yet supported in Blood")
+    }
+    if flags.persistent {
+        return cmd.cli_error("--persistent is not yet supported in Blood")
+    }
+    if flags.allow_project_skill_tools {
+        return cmd.cli_error("--allow-project-skill-tools is not yet supported in Blood (project skill script tools are unavailable)")
     }
     if resume.is_some() && (!flags.agent.is_empty() || flags.skills.is_some()) {
         return cmd.cli_error("cannot select an agent or skills with --resume; start a fresh ask")
@@ -170,7 +204,11 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     flags.code_read = if !child && resume.is_none() && flags.code_enabled {
         tools.code_read_effective(flags.code_read, flags.local_names)
     } else { 0 }
-    let current_session = session.AskSession { db: active_session_db.clone() }
+    let current_session = session.AskSession {
+        db: active_session_db.clone(),
+        origin: if resume.is_none() { flags.session_origin.trim().clone() } else { "" },
+        author: flags.user.clone(),
+    }
     // Validate resumed argv and storage permission before reading any input;
     // delay opening the database until we know the turn has no images.
     if resume.is_some() {
@@ -312,6 +350,15 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     // whitespace, which can change the resolved parent model from config.
     let route = if child { args[4].clone() } else { ask.provider.clone() }
     let selected_model = if child { "" } else { ask.model.clone() }
+    if !child && flags.fast {
+        let base_provider = llm.factory.provider_name(effective, route)
+        let (fast_prov, fast_model) = match llm.factory.fast_target(effective, base_provider) {
+            .Ok(pair) => pair,
+            .Err(message) => return cmd.cli_error(message),
+        }
+        route = fast_prov
+        selected_model = fast_model
+    }
     let model = match config.resolve_model(effective, route, selected_model) {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
@@ -353,7 +400,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             .Err(msg) => return setup_error(flags, msg),
         }
     } else if provider != "ollama" {
-        match llm.factory.open(path,provider,model,!ask.provider.is_empty(),true) {
+        match llm.factory.open(path,provider,model,!ask.provider.is_empty() || flags.fast,true) {
             .Ok(v) => v,
             .Err(msg) => return cmd.cli_error(msg),
         }
@@ -361,6 +408,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     defer { mcp.close(); let _ = mcp.Native.local_close(); codemode.reset() }
     let handover = llm.engine.RefusalHandover.none()
     if !child {
+        for pat in flags.shell_allow { flags.shell.patterns.push(pat.clone()) }
         // Ordinary --tools=read_file also needs the workspace executor. Keep the
         // separate child reader path, whose ceiling cannot include this tool.
         if flags.allow_read {
@@ -394,12 +442,36 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             .Ok(v) => v,
             .Err(e) => return cmd.cli_error(e),
         }
+        let extra_reads: Vec<str> = []
+        for d in flags.read_dirs { extra_reads.push(d.clone()) }
         if profile_policy is .Some(profile) {
             match limit_host(profile) {
                 .Ok(warnings) => for line in warnings { std.sys.Stdio.eprintln(line) },
                 .Err(e) => return cmd.cli_error(e),
             }
+            if !extra_reads.is_empty() {
+                let merged = profile.run.read_dirs.clone()
+                for d in extra_reads { merged.push(d.clone()) }
+                match tools.workspace_apply_reads(merged, profile.run.workspace_none) {
+                    .Ok(failed) => if failed != "[]" { std.sys.Stdio.eprintln("warning: read-dir not available: $failed") },
+                    .Err(e) => return cmd.cli_error(e),
+                }
+            }
+        } else if !extra_reads.is_empty() {
+            match tools.workspace_apply_reads(extra_reads, false) {
+                .Ok(failed) => if failed != "[]" { std.sys.Stdio.eprintln("warning: read-dir not available: $failed") },
+                .Err(e) => return cmd.cli_error(e),
+            }
         }
+        if !flags.write_dirs.is_empty() {
+            match tools.workspace_apply_writes(flags.write_dirs) {
+                .Ok(failed) => if failed != "[]" { std.sys.Stdio.eprintln("warning: write-dir not available: $failed") },
+                .Err(e) => return cmd.cli_error(e),
+            }
+        }
+    }
+    if flags.debug && !child {
+        std.sys.Stdio.eprintln("[debug] ask provider=$provider model=$model")
     }
     if setup_check(watcher) is .Err(message) { return setup_error(flags, message) }
     if !child {
@@ -434,11 +506,26 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         }
     }
     if setup_check(watcher) is .Err(message) { return setup_error(flags, message) }
+    let td_cfg = match tooldiscovery.load_config(path) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error("failed to load config: $e"),
+    }
+    let mcp_best_effort: Vec<str> = []
     if profile_policy is .Some(profile) && flags.mcp_names.is_empty() && !profile.run.mcp.is_empty() {
         match agent_mcp(profile, flags, path) {
             .Ok((keep, warning)) => {
                 flags.mcp_names = keep.clone()
                 if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
+            },
+            .Err(e) => return cmd.cli_error(e),
+        }
+    } else if flags.mcp_names.is_empty() && !flags.mcp_sources.is_empty() {
+        match mcp.overlay_server_names(flags.mcp_sources.clone(), flags.mcp_strict, path, timeout) {
+            .Ok(names) => {
+                if !names.is_empty() {
+                    flags.mcp_names = std.text.join(names.clone(), ",")
+                    mcp_best_effort = move names
+                }
             },
             .Err(e) => return cmd.cli_error(e),
         }
@@ -449,11 +536,30 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         }
         let state = app.chat.State { model: model.clone() }
         let opts = app.chat.Opts { mcp: flags.mcp_names.clone(), mcp_sources: flags.mcp_sources.clone(), mcp_strict: flags.mcp_strict, timeout }
-        let started = mcp.start(mut state,opts,path,signal_fd.raw_fd())
+        let started = mcp.start_with_best_effort(mut state, opts, path, mcp_best_effort.view_of(), signal_fd.raw_fd())
         // Native I/O observes readiness without consuming the signal.
         if setup_check(watcher) is .Err(message) { return setup_error(flags, message) }
         if started is .Err(err) { return cmd.cli_error(err) }
         flags.mcp = state.mcp.clone()
+        if !flags.mcp.is_empty() {
+            match tooldiscovery.parse_mcp_catalogue(state.mcp_catalogue, flags.mcp) {
+                .Ok(catalog) => match tooldiscovery.new_planner(td_cfg, catalog) {
+                    .Ok(planner) => {
+                        if planner.deferred_active {
+                            if !current_session.id.is_empty() {
+                                if session.session_path(current_session.db) is .Ok(db_path) {
+                                    let prev = tooldiscovery.load_session_tools(db_path, current_session.id)
+                                    tooldiscovery.reload_tools(mut planner, prev.view_of())
+                                }
+                            }
+                            flags.discovery = .Some(move planner)
+                        }
+                    },
+                    .Err(e) => return cmd.cli_error("configure MCP tool discovery: $e"),
+                },
+                .Err(e) => std.sys.Stdio.eprintln("warning: parse MCP tool catalog: $e"),
+            }
+        }
     }
     let turns = if child_turns > 0 { child_turns } else if ask.max_turns_set {
         ask.max_turns.to_i64()

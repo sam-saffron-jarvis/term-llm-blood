@@ -6,10 +6,12 @@
 #include <jansson.h>
 #define MP_CAP (1024u*1024u)
 #define MP_MAX 8
-// Owned by host, initially zero with fds -1. config retains a reference until close.
-typedef struct {char name[65]; json_t *config; pid_t pid; int rd,wr; char *pending; size_t used; char *session; unsigned seq; bool http; char version[32];} Mp;
+// Owned by host, initially zero with fds -1. config and listing {server,init,tools} retain references until close.
+typedef struct {char name[65]; json_t *config, *listing; pid_t pid; int rd,wr; char *pending; size_t used; char *session; unsigned seq; bool http; char version[32];} Mp;
 // All returned JSON/string pointers NEW refs or malloc; arguments borrowed. Errors static, safe messages via *err. int returns 0 success/-1 failure. Absolute monotonic deadlines in milliseconds.
 uint64_t mp_now(void);
+bool mp_alnum(unsigned char c);
+bool mp_name_ok(const char *name); // NULL is not ok
 char *mp_path(void);
 json_t *mp_config(json_t *sources, bool strict, const char **err); // array strings path/inline, merged servers object
 int mp_policy(const char *yaml_path, const char *name, const char **err); // empty path default YAML XDG fallback

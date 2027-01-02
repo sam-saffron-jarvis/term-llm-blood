@@ -143,64 +143,8 @@ int tool_attach(const char *mime, const unsigned char *data, size_t len, const c
     return tool_attach_detail(mime, data, len, "auto", 0, err);
 }
 
-static int flush_images(json_t *messages, json_t **group) {
-    if (!*group) return 0;
-    json_t *user = json_pack("{s:s,s:o}", "role", "user", "content", *group);
-    *group = NULL;
-    return user ? json_array_append_new(messages, user) : -1;
-}
-
-char *tool_enrich(const char *body, const char **err) {
-    if (err) *err = NULL;
-    if (!body) {
-        if (err) *err = "Invalid request for tool image attachments";
-        return NULL;
-    }
-    if (!json_object_size(images)) {
-        char *copy = strdup(body);
-        if (!copy && err) *err = "Cannot copy request for tool image attachments";
-        return copy;
-    }
-
-    // Project onto a fresh wire copy. Keep results contiguous and flush one
-    // image-only user turn before the next assistant or real user message.
-    json_t *request = json_loads(body, JSON_REJECT_DUPLICATES, NULL);
-    json_t *messages = json_object_get(request, "messages");
-    json_t *wire = json_array(), *latest = json_object(), *group = NULL;
-    char *out = NULL;
-    if (!json_is_array(messages) || !wire || !latest) goto done;
-    size_t i;
-    json_t *message;
-    json_array_foreach(messages, i, message) {
-        const char *role = tool_str(message, "role"), *id = tool_str(message, "tool_call_id");
-        // If a provider reuses an ID, do not replay the new bytes at its earlier result.
-        if (role && !strcmp(role, "tool") && id && json_object_get(images, id) &&
-            json_object_set(latest, id, message)) goto done;
-    }
-    json_array_foreach(messages, i, message) {
-        const char *role = tool_str(message, "role");
-        bool tool = role && !strcmp(role, "tool");
-        if ((!tool && flush_images(wire, &group)) || json_array_append(wire, message)) goto done;
-        const char *id = tool ? tool_str(message, "tool_call_id") : NULL;
-        if (!id || json_object_get(latest, id) != message) continue;
-        if (!group) group = json_array();
-        if (!group) goto done;
-        size_t j;
-        json_t *part;
-        json_array_foreach(json_object_get(images,id),j,part) {
-            json_t *projected=json_pack("{s:s,s:O}","type","image_url","image_url",json_object_get(part,"image_url"));
-            if (!projected || json_array_append_new(group,projected)) goto done;
-        }
-    }
-    if (!flush_images(wire, &group) && !json_object_set(request, "messages", wire))
-        out = json_dumps(request, JSON_COMPACT);
-done:
-    if (!out && err) *err = "Cannot project tool image attachments";
-    json_decref(group);
-    json_decref(latest);
-    json_decref(wire);
-    json_decref(request);
-    return out;
+json_t *tool_media_snapshot(void) {
+    return images;
 }
 
 void tool_media_close(void) {

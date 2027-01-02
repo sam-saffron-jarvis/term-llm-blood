@@ -295,8 +295,12 @@ static char *invoke_checked(const char *op,json_t *req,int mode,const char **err
             if(action && (!strcmp(action,"list") || !strcmp(action,"revoke")))confirm=false;
         }
         if(!strcmp(op,"check"))return strdup(confirm?"confirm":"ready");
-        // Issued by the CLI/web host only, after shell allow list or browser approval.
-        bool preapproved=(!strcmp(op,"preapproved") && !strcmp(name,"shell")) || (!strcmp(op,"web_confirmed") && !mode && !ordinary_launch);
+        // Issued by the CLI/web host only, after shell allow list, write-dir, or browser approval.
+        bool write_preapproved = !strcmp(op, "preapproved") &&
+            (!strcmp(name, "write_file") || !strcmp(name, "edit_file")) &&
+            tool_workspace_write_grant_dir(tool_str(args, "path")) != NULL;
+        bool preapproved = (!strcmp(op, "preapproved") && !strcmp(name, "shell")) ||
+            write_preapproved || (!strcmp(op, "web_confirmed") && !mode && !ordinary_launch);
         // The managed-child operation consumes a one-shot decision for this
         // exact call. It never substitutes for a dedicated delegation grant.
         bool delegated_confirm = !strcmp(op,"child_confirmed") && confirm && !ordinary_launch &&
@@ -404,7 +408,7 @@ static char *agent_limits(const char *op,json_t *req,int mode,const char **err) 
     size_t i;json_t *dir;
     json_array_foreach(json_object_get(req,"dirs"),i,dir) {
         const char *why=NULL,*path=json_string_value(dir);
-        if(!path || !failed || (!tool_workspace_read_grant(path,&why) && json_array_append(failed,dir))) {
+        if(!path || !failed || (!tool_workspace_read_grant(path,json_is_true(json_object_get(req,"write")),&why) && json_array_append(failed,dir))) {
             json_decref(failed);return NULL;
         }
     }
@@ -441,6 +445,23 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
         return diff?diff:strdup("");
     }
     if(!strcmp(op,"agent_reads") || !strcmp(op,"agent_spawn"))return agent_limits(op,req,mode,err);
+    if (!strcmp(op, "write_grant")) {
+        if (mode != 0) return NULL;
+        const char *path = local_text(req, "path");
+        if (!path || json_object_size(req) != 1) return NULL;
+        const char *dir = tool_workspace_write_grant_dir(path);
+        return strdup(dir ? dir : "");
+    }
+    if (!strcmp(op, "wire_state")) {
+        if (json_object_size(req)) return NULL;
+        json_t *images = tool_media_snapshot();
+        if (!json_object_size(images) && (!tool_system || !*tool_system)) return strdup("{}");
+        json_t *out = json_pack("{s:O,s:s}", "images", images ? images : json_null(),
+                                "system", tool_system ? tool_system : "");
+        char *text = out ? json_dumps(out, JSON_COMPACT) : NULL;
+        json_decref(out);
+        return text;
+    }
     if(!strcmp(op,"profile_forget")) {
         if(mode || json_object_size(req))return NULL;
         profile_host_forget();
@@ -586,19 +607,6 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
     }
     return invoke_checked(op,req,mode,err,false);
 }
-static char *wire(const char *body,const char **err) {
-    char *out=tool_enrich(body,err);
-    if(!out || !tool_system)return out;
-    json_t *obj=json_loads(out,JSON_REJECT_DUPLICATES,NULL);free(out);out=NULL;
-    json_t *messages=json_object_get(obj,"messages");
-    if(json_is_array(messages)) {
-        // Replace the session's system instruction, not the user's messages.
-        const char *role=tool_str(json_array_get(messages,0),"role");
-        if(role && !strcmp(role,"system"))json_array_remove(messages,0);
-        if(!json_array_insert_new(messages,0,json_pack("{s:s,s:s}","role","system","content",tool_system)))out=json_dumps(obj,JSON_COMPACT);
-    }
-    json_decref(obj);return out;
-}
 uint64_t term_local(const uint8_t *operation,size_t olen,const uint8_t *payload,size_t plen,uint8_t *out,size_t cap) {
     char op[32];
     if(!cap || olen>=sizeof op || memchr(operation,0,olen) || plen>16*1024*1024)return 0;
@@ -607,7 +615,6 @@ uint64_t term_local(const uint8_t *operation,size_t olen,const uint8_t *payload,
     char *result=NULL; const char *err=NULL;
     int mode=tool_child_mode();
     if(mode<0) { err="Invalid child launch context"; }
-    else if(!strcmp(op,"wire")) { char *body=strndup((const char*)payload,plen); if(body)result=wire(body,&err); free(body); }
     else if(!strcmp(op,"clear")){ local_reset(); result=strdup("ok"); }
     else {
         int cfd=!strncmp(op,"call_fd:",8)?atoi(op+8):-1;

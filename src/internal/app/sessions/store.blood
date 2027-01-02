@@ -442,6 +442,40 @@ priv fn decode_title_messages(raw: str) -> Result<Vec<TitleMessage>, str> fails 
     .Ok(move out)
 }
 
+/// Stamps session `origin` (for newly created sessions) and display-only user
+/// `author_id` / `authors` directory entries matching Go's `authordb`.
+pub fn stamp_session_metadata(db_path: str, session_id: str, is_new: bool, origin: str, author_id: str)
+needs { app.memory.SqlNative } {
+    if db_path.is_empty() || db_path == ":memory:" || session_id.is_empty() { return }
+    let orig = origin.trim()
+    let auth = author_id.trim()
+    if (!is_new || orig.is_empty()) && auth.is_empty() { return }
+    let stmts: Vec<app.memory.SqlStmt> = []
+    if is_new && !orig.is_empty() {
+        stmts.push(app.memory.SqlStmt {
+            sql: "UPDATE sessions SET origin = ?1 WHERE id = ?2",
+            params_json: "[${std.json.encode(orig)},${std.json.encode(session_id)}]",
+        })
+    }
+    if !auth.is_empty() {
+        let a_enc = std.json.encode(auth)
+        let s_enc = std.json.encode(session_id)
+        stmts.push(app.memory.SqlStmt {
+            sql: "INSERT INTO authors(id, display_name, email, updated_at) VALUES(?1, ?1, '', CURRENT_TIMESTAMP) ON CONFLICT(id) DO NOTHING",
+            params_json: "[$a_enc]",
+        })
+        stmts.push(app.memory.SqlStmt {
+            sql: "UPDATE messages SET author_id = ?1 WHERE id = (SELECT id FROM messages WHERE session_id = ?2 AND role = 'user' AND COALESCE(author_id, '') = '' ORDER BY sequence DESC, id DESC LIMIT 1)",
+            params_json: "[$a_enc,$s_enc]",
+        })
+        stmts.push(app.memory.SqlStmt {
+            sql: "UPDATE sessions SET created_by = ?1 WHERE id = ?2 AND COALESCE(created_by, '') = '' AND (SELECT COUNT(*) FROM messages WHERE session_id = ?2 AND role = 'user') = 1",
+            params_json: "[$a_enc,$s_enc]",
+        })
+    }
+    let _ = app.memory.sql_batch(db_path, "session_rw", stmts, 65536)
+}
+
 test "expand_short_id matches Go session.ExpandShortID" {
     assert expand_short_id("240115-1430") == "20240115-1430%"
     assert expand_short_id("20240115-143052-abcdef0123456789") == "20240115-143052-abcdef0123456789"

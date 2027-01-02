@@ -195,7 +195,7 @@ pub fn live_provider_run(
     plan_guidance: bool = false,
     handover: llm.engine.RefusalHandover = llm.engine.RefusalHandover.none(),
 ) -> u8
-needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
+needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
     // A refusal can move the rest of the run to another provider.
     let (base_url, model, current_session, flags, handover) =
         (base_url.clone(), model.clone(), current_session.clone(), flags.clone(), handover.clone())
@@ -264,7 +264,12 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
             ""
         },
     }
-    let system_prompt = "$system_prompt$preload_notes"
+    let discovery = flags.discovery.clone()
+    let discovery_note = if discovery is .Some(dp) {
+        let note = tooldiscovery.deferred_system_instruction(dp)
+        if note.is_empty() { "" } else { "\n\n$note" }
+    } else { "" }
+    let system_prompt = "$system_prompt$preload_notes$discovery_note"
     let resuming = !current_session.id.is_empty()
     if flags.json {
         let provider = if current_session.provider == "ollama" { "Ollama ($model)" } else { current_session.provider.clone() }
@@ -355,15 +360,23 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
             body = move merged
         }
         if (flags.code_enabled || !flags.local_defs.is_empty()) && turn > 0 {
-            let wire = match tools.local_native("wire",body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
+            let wire = match tools.local_wire(body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
             body = move wire
         }
+        let offer_tool_search = discovery.is_some() && tooldiscovery.search_allowed_at(turn, limit)
         if !flags.mcp.is_empty() {
-            let merged = match mcp.mcp_body(body, flags.mcp) {
-                .Ok(v) => v,
-                .Err(msg) => return app.ask.ask_fail(out,msg),
+            let mcp_defs = if discovery is .Some(dp) {
+                tooldiscovery.visible_mcp_definitions(dp, offer_tool_search)
+            } else {
+                flags.mcp.clone()
             }
-            body = move merged
+            if !mcp_defs.is_empty() && mcp_defs != "[]" {
+                let merged = match mcp.mcp_body(body, mcp_defs) {
+                    .Ok(v) => v,
+                    .Err(msg) => return app.ask.ask_fail(out,msg),
+                }
+                body = move merged
+            }
         }
         let recall_defs = tools.sessionrecall.offer(mut recall_run)
         if !recall_defs.is_empty() {
@@ -396,6 +409,12 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
             .Ok(v) => v,
             .Err(e) => return app.ask.ask_fail(out, e),
         }
+        let wire = if offer_tool_search && tooldiscovery.needs_cutoff_notice(turn, limit) {
+            match llm.engine.append_developer_hint(wire, tooldiscovery.CUTOFF_NOTICE, !base_url.starts_with("chatgpt:")) {
+                .Ok(v) => v,
+                .Err(e) => return app.ask.ask_fail(out, e),
+            }
+        } else { move wire }
         let wire = match llm.engine.final_turn_body(wire, turn, limit, !base_url.starts_with("chatgpt:")) {
             .Ok(v) => v,
             .Err(e) => return app.ask.ask_fail(out, e),
@@ -545,7 +564,8 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
                 if status == 0 && save_session && !app.ask.input_is_blank(app.ask.ask_clean(final_text)) {
                     live_provider_save_session(current_session, model, final_text, session_tools.view_of(),
                                      out.input, out.output, out.usage_measured,
-                                     if resuming { "" } else { developer.start.clone() })
+                                     if resuming { "" } else { developer.start.clone() },
+                                     discovery)
                 }
                 if status == 0 && managed_history.is_none() {
                     if codemode.ask_child_boundary(watcher,mut code_host,lifecycle_ctx,false,false,child_deadline) is .Err(error) {
@@ -686,9 +706,39 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
                         .Ok(result) => move result,
                         .Err(error) => return app.ask.ask_fail(out,error),
                     }
+                } else if name == tooldiscovery.TOOL_SEARCH_NAME && discovery.is_some() {
+                    if save_session { session.note_tool(mut session_tools, name) }
+                    if discovery is .Some(dp) {
+                        let dpc = dp.clone()
+                        let res = tooldiscovery.execute_tool_search_with_count(mut dpc, call.function.arguments)
+                        if res is .Ok((_, loaded_n)) && loaded_n > 0 && save_session && !current_session.id.is_empty() {
+                            if session.session_path(current_session.db) is .Ok(db_path) {
+                                tooldiscovery.save_session_tools(db_path, current_session.id, dpc)
+                            }
+                        }
+                        discovery = .Some(move dpc)
+                        match res {
+                            .Ok((text, _)) => ReplayOutput { text: move text },
+                            .Err(err) => replay_tool_error("Error: $err"),
+                        }
+                    } else {
+                        ReplayOutput { text: "tool discovery unavailable", is_error: true }
+                    }
                 } else if !flags.mcp.is_empty() && mcp.known(name) {
-                    if save_session { session.note_tool(mut session_tools, "mcp") }
-                    mcp.ask(watcher,name,call.function.arguments)
+                    if discovery is .Some(dp) {
+                        if !tooldiscovery.is_tool_visible(dp, name) {
+                            replay_tool_error("tool ${std.json.encode(name)} is deferred; call tool_search to load it first")
+                        } else {
+                            let dpc = dp.clone()
+                            tooldiscovery.mark_executed(mut dpc, name)
+                            discovery = .Some(move dpc)
+                            if save_session { session.note_tool(mut session_tools, "mcp") }
+                            mcp.ask(watcher,name,call.function.arguments)
+                        }
+                    } else {
+                        if save_session { session.note_tool(mut session_tools, "mcp") }
+                        mcp.ask(watcher,name,call.function.arguments)
+                    }
                 } else if tools.local_contains(flags.local_names,name) {
                     if save_session { session.note_tool(mut session_tools, name) }
                     match tools.local_ask(watcher,name,call.function.arguments,out,call.id) {
@@ -765,8 +815,9 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
 }
 
 priv fn live_provider_save_session(current_session: session.AskSession, model: str, answer: str, tools: [str],
-                         input_tokens: u64, output_tokens: u64, usage_measured: bool, start: str)
-needs { session.Native, std.sys.Env, std.sys.Stdio } {
+                         input_tokens: u64, output_tokens: u64, usage_measured: bool, start: str,
+                         discovery: Option<tooldiscovery.Planner> = .None)
+needs { app.memory.SqlNative, session.Native, std.sys.Env, std.sys.Stdio } {
     let path = match session.session_path(current_session.db) {
         .Ok(value) => value,
         .Err(_) => {
@@ -774,10 +825,19 @@ needs { session.Native, std.sys.Env, std.sys.Stdio } {
             return
         },
     }
-    if !session.save(path, current_session.id, "ask", current_session.provider, model, current_session.user, answer, tools,
+    let was_new = current_session.id.is_empty()
+    match session.save(path, current_session.id, "ask", current_session.provider, model, current_session.user, answer, tools,
                      current_session.switched.is_some(), input_tokens, output_tokens, usage_measured, "", start,
-                     current_session.switched).is_ok() {
-        std.sys.Stdio.eprintln("warning: session could not be saved")
+                     current_session.switched) {
+        .Ok(saved) => {
+            app.sessions.stamp_session_metadata(path, saved.id, was_new, current_session.origin, current_session.author)
+            if discovery is .Some(dp) {
+                tooldiscovery.save_session_tools(path, saved.id, dp)
+            }
+        },
+        .Err(_) => {
+            std.sys.Stdio.eprintln("warning: session could not be saved")
+        },
     }
 }
 
@@ -796,7 +856,7 @@ priv fn live_provider_env_base_url() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn live_provider_fixture_main(path: str, base: str) -> u8
-needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
+needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
     let json = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return replay_fatal("cannot read fixture: $path"),
         std.Malformed { .. } => return replay_fatal("fixture is not UTF-8: $path"),

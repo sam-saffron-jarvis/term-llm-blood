@@ -123,7 +123,7 @@ needs { swarm.Native, render.markdown.Parser, mcp.Native, agents.profile.Native,
 
 // Tool exposure is opt-in. Reuse chat transport for every continuation.
 pub fn turn(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, base: str, initial: str, activation: str = "", swarm_instruction: str = "", lifecycle: Option<app.serve.childlifecycle.LifecycleNotice> = .None, main: bool = true) -> Result<app.ask.Stream,str>
-needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile.Native, session.Native, swarm.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile.Native, session.Native, swarm.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let recovery = s.child_context.recovery
     // Pro is a turn option; effort and speed may change at a later request boundary.
     let pro = s.reasoning_pro
@@ -211,7 +211,7 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native
         let merged = mcp.mcp_body(body, defs)?
         body = move merged
     }
-    if !s.mcp.is_empty() { let merged = mcp.mcp_body(body,s.mcp)?; body = move merged }
+    if !s.mcp.is_empty() && s.discovery.is_none() { let merged = mcp.mcp_body(body,s.mcp)?; body = move merged }
     if s.installed_profile_enabled && !s.installed_profile_defs.is_empty() {
         let merged = mcp.mcp_body(body, s.installed_profile_defs)?
         body = move merged
@@ -228,8 +228,21 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native
     let wake_claimed = false
     while (run.begin()) is .Some(round) {
         if s.continuity_state.enabled && !session.continuity.current(s) { return .Err(session.continuity.journal_record_fault(mut s)) }
-        let base_wire = if (s.code_enabled || !s.local_names.is_empty()) && round > 0 { tools.local_native("wire",body)? } else { body.clone() }
-        let wire = app.chat.skill_wire(base_wire, activation)?
+        let offer_tool_search = s.discovery.is_some() && tooldiscovery.search_allowed_at(round, run.max_turns())
+        let base_wire = if (s.code_enabled || !s.local_names.is_empty()) && round > 0 { tools.local_wire(body)? } else { body.clone() }
+        let turn_activation = activation.clone()
+        if s.discovery is .Some(dp) {
+            let dnote = tooldiscovery.deferred_system_instruction(dp)
+            if !dnote.is_empty() {
+                if !turn_activation.is_empty() { turn_activation.push("\n\n") }
+                turn_activation.push(dnote)
+            }
+        }
+        let wire = app.chat.skill_wire(base_wire, turn_activation)?
+        let wire = if s.discovery is .Some(dp) {
+            let mcp_defs = tooldiscovery.visible_mcp_definitions(dp, offer_tool_search)
+            if !mcp_defs.is_empty() && mcp_defs != "[]" { mcp.mcp_body(wire, mcp_defs)? } else { move wire }
+        } else { move wire }
         let wire = if protected_skills { wire.clone() } else { skills.with_request_context(wire, s.skill_run, fold_skills)? }
         let defs = tools.sessionrecall.offer(mut recall_run)
         let wire = if defs.is_empty() { wire.clone() } else { mcp.mcp_body(wire,defs)? }
@@ -243,6 +256,9 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native
             s.developer_context.plan_prompt = llm.engine.request_prompts(wire)
         }
         let wire = llm.engine.developer_context(wire, s.developer_context, llm.engine.fold_developer(base, cfg.provider_json))?
+        let wire = if offer_tool_search && tooldiscovery.needs_cutoff_notice(round, run.max_turns()) {
+            llm.engine.append_developer_hint(wire, tooldiscovery.CUTOFF_NOTICE, !base.starts_with("chatgpt:"))?
+        } else { move wire }
         let wire = llm.engine.final_turn_body(wire, round, run.max_turns(), !base.starts_with("chatgpt:"))?
         let round_model = if round > 0 { s.pending_effort.clone() } else { "" }
         let wire = app.chat.model_control_body(wire, round_model, s.speed_override, pro)?
@@ -338,15 +354,20 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native
                 if !session.recall.offered(recall_run,c.name) { "Error: tool ${std.json.encode(c.name)} is unavailable" }
                 else { "" }
             } else {
+                let is_search = c.name == tooldiscovery.TOOL_SEARCH_NAME && s.discovery.is_some()
+                let is_mcp_known = !s.mcp.is_empty() && mcp.known(c.name)
                 let enabled = if s.web_muted && tui.chat.web_tool(c.name) { false }
+                    else if is_search { true }
                     else if c.name == "search_skills" { search_enabled }
                     else if c.name == "activate_skill" && activate_enabled { true }
                     else if c.name == "swarm_run" { s.swarm_cap >= 2 }
                     else { (s.installed_profile_enabled && tools.local_contains(s.installed_profile_names, c.name)) ||
                         (s.code_enabled && tools.local_script(c.name)) || tools.local_contains(s.local_names, c.name) ||
-                        (!s.mcp.is_empty() && mcp.known(c.name)) }
+                        is_mcp_known }
                 if !enabled { llm.engine.unknown_tool_error(c.name) }
-                else if !llm.engine.tool_delta_trim_space(c.arguments).starts_with("{") {
+                else if !is_search && is_mcp_known && s.discovery is .Some(dp) && !tooldiscovery.is_tool_visible(dp, c.name) {
+                    "tool ${std.json.encode(c.name)} is deferred; call tool_search to load it first"
+                } else if !llm.engine.tool_delta_trim_space(c.arguments).starts_with("{") {
                     // Do not pass non-object inputs to native execution or approval.
                     "Error: tool arguments must be a JSON object"
                 } else { "" }
@@ -416,6 +437,31 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native
                 }
                 continue
             }
+            if c.name == tooldiscovery.TOOL_SEARCH_NAME && s.discovery.is_some() {
+                capture = false
+                if s.discovery is .Some(dp) {
+                    let dpc = dp.clone()
+                    let res = tooldiscovery.execute_tool_search_with_count(mut dpc, c.arguments)
+                    if res is .Ok((_, loaded_n)) && loaded_n > 0 && !s.session_id.is_empty() && !s.session_db.is_empty() {
+                        if session.session_path(s.session_db) is .Ok(db_path) {
+                            tooldiscovery.save_session_tools(db_path, s.session_id, dpc)
+                        }
+                    }
+                    s.discovery = .Some(move dpc)
+                    match res {
+                        .Ok((receipt, _)) => {
+                            if !s.session_db.is_empty() { session.note_tool(mut s.session_tools, c.name) }
+                            tui.chat.tool_rows_end(mut s, receipt)
+                            results.push(move receipt)
+                        },
+                        .Err(err) => {
+                            tui.chat.tool_rows_end(mut s, "Tool error: $err")
+                            results.push("Error: $err")
+                        },
+                    }
+                }
+                continue
+            }
             if c.name == "search_skills" || (activate_enabled && c.name == "activate_skill") {
                 capture = false
                 let receipt = match skill_module_dispatch(s.skill_run, c.name, c.arguments, epoch) {
@@ -474,7 +520,14 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native
             else if builtin { tools.local_interactive(watcher,mut s,c)? } else if script {
                 let budget_ms = chat_turn_budget(s)?
                 bridge_run_call(watcher, mut s, cfg, c, budget_ms)?
-            } else { mcp.interactive(watcher,mut s,c)? }
+            } else {
+                if s.discovery is .Some(dp) {
+                    let dpc = dp.clone()
+                    tooldiscovery.mark_executed(mut dpc, c.name)
+                    s.discovery = .Some(move dpc)
+                }
+                mcp.interactive(watcher,mut s,c)?
+            }
             if file_native && !s.tool_rows.is_empty() {
                 if tools.local_native("take_file_diff", "{}") is .Ok(diff) {
                     s.tool_rows[s.tool_rows.len()-1].file_diff = move diff

@@ -1,7 +1,7 @@
 namespace edit
 
 pub fn run_edit(opts: Options, cfg: cmd.CliConfig, path: str) -> u8
-needs { Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { Native, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return failure("cannot watch edit signals"),
     }
@@ -48,7 +48,7 @@ priv fn write_preview(text: str) -> Result<bool,str> needs { std.sys.Stdio } {
 }
 
 priv fn flow(watcher: std.sys.SignalWatcher, opts: Options, cfg: cmd.CliConfig, path: str) -> Result<u8,str>
-needs { Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { Native, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let targets: Vec<Target> = []
     for spec in opts.files {
         let target = edit_target(spec)?
@@ -81,6 +81,24 @@ needs { Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, 
     let _ = check_signal(watcher)?
     let context = edit_context(watcher, opts)?
     let instructions = if opts.system_message.is_empty() { cfg.edit_instructions.clone() } else { opts.system_message.clone() }
+    if !opts.skills.is_empty() && std.text.lower(opts.skills.trim()) != "none" {
+        if config.load_config(path, true, true) is .Ok(pcfg) {
+            match skills.setup(pcfg, .Some(opts.skills.clone()), "", false) {
+                .Ok(srun) => {
+                    if !srun.preload.is_empty() {
+                        if !instructions.is_empty() { instructions.push("\n\n") }
+                        instructions.push(srun.preload)
+                    }
+                },
+                .Err(e) => {
+                    let _ = try std.sys.Stdio.write_err_bytes("warning: skills preloading failed: $e\n")
+                },
+            }
+        }
+    }
+    if opts.debug {
+        let _ = try std.sys.Stdio.write_err_bytes("[debug] edit format=$format targets=${targets.len()} dry_run=${opts.dry_run} yolo=${opts.yolo}\n")
+    }
     let (system, user) = if batch {
         batch_prompts(opts, targets, snapshots, context, instructions)
     } else {
@@ -120,12 +138,17 @@ needs { Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, 
         let _ = write_preview("No edits proposed\n")?
         return .Ok(3)
     }
-    if !interactive {
-        if !opts.dry_run { let _ = ui.write("term-llm: non-TTY; preview only (no files written)\n")? }
+    if opts.dry_run {
         let _ = write_preview(diff)?
         return .Ok(0)
     }
-    match review(watcher, diff)? {
+    if !interactive {
+        let _ = ui.write("term-llm: non-TTY; preview only (no files written)\n")?
+        let _ = write_preview(diff)?
+        return .Ok(0)
+    }
+    let decision = review(watcher, diff)?
+    match decision {
         .Apply => {
             // The snapshot slots own the destinations. Stage only the bytes
             // used to draw the approved diff, retaining argv slot indices.

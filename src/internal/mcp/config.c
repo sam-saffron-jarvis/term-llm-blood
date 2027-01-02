@@ -39,17 +39,17 @@ static bool space(unsigned char c) {
     return c == ' ' || (c >= '\t' && c <= '\r');
 }
 
-static bool alnum(unsigned char c) {
+bool mp_alnum(unsigned char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
            (c >= '0' && c <= '9');
 }
 
-static bool name_ok(const char *name) {
-    size_t n = strlen(name);
-    if (!n || n > 64 || !alnum(*name) || strstr(name, "__")) return false;
+bool mp_name_ok(const char *name) {
+    size_t n = name ? strlen(name) : 0;
+    if (!n || n > 64 || !mp_alnum(*name) || strstr(name, "__")) return false;
     for (size_t i = 1; i < n; ++i) {
         unsigned char c = name[i];
-        if (!alnum(c) && c != '_' && c != '-' && c != '.') return false;
+        if (!mp_alnum(c) && c != '_' && c != '-' && c != '.') return false;
     }
     // The provider namespace replaces dots with underscores before appending "__".
     if (n >= 6 && !strncasecmp(name, "webmcp", 6)) {
@@ -93,7 +93,7 @@ static bool merge_document(json_t *out, json_t *doc, bool global, const char **e
     const char *name;
     json_t *entry;
     json_object_foreach(servers ? servers : other, name, entry) {
-        if (!name_ok(name) || !json_is_object(entry)) {
+        if (!mp_name_ok(name) || !json_is_object(entry)) {
             *err = "invalid MCP server definition";
             return false;
         }
