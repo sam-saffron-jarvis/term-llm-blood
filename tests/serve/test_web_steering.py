@@ -709,12 +709,64 @@ def check_atomic_claim_failure_does_not_drop_pending(binary: str) -> None:
             stop_proc(p, l)
 
 
+def check_second_server_leaves_live_steering_alone(binary):
+    """Starting another server on the same database must not take over guidance
+    that a running turn on the first server still has queued."""
+    gate = threading.Event()
+    entered = threading.Event()
+    step = {'i': 0}
+
+    def handle(_body, _path):
+        i = step['i']
+        step['i'] += 1
+        if i == 0:
+            entered.set()
+            gate.wait(20)
+        return ['FIRST', 'SECOND'][min(i, 1)]
+
+    with ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
+        write_provider_config(fx, peer)
+        flags = ['--yolo', '--no-projects']
+        servers = [launch_unpinned(fx, binary, flags, auth=True)]
+        url = servers[0][2].url
+        try:
+            out = {}
+            turn = threading.Thread(target=send_stream_async, args=(url, '', fx.token, 'T1', '', out))
+            turn.start()
+            assert entered.wait(10), 'provider did not receive the turn'
+            db_path = next(fx.root.rglob('sessions.db'))
+            with sqlite3.connect(db_path) as db:
+                sid = db.execute('SELECT id FROM sessions').fetchone()[0]
+            state = wait_active_run(url, sid, fx.token)
+            code, body, _ = req_steering(
+                'POST', f'{url}/v1/sessions/{sid}/steering', fx.token, sid=sid,
+                payload={'message': 'QUEUED', 'delivery': 'steer', 'steering_id': 's-live', 'client_message_id': 's-live',
+                         'expected_response_id': state['active_response_id'],
+                         'expected_run_epoch': state.get('run_epoch') or 1},
+            )
+            assert code == 200, (code, body)
+            servers.append(launch_unpinned(fx, binary, flags, auth=True))
+            code, state, _ = req_steering('GET', f'{url}/v1/sessions/{sid}/state', fx.token, sid=sid)
+            assert code == 200 and not state.get('unsent_steering'), state
+            assert [item['id'] for item in state.get('pending_steering') or []] == ['s-live'], state
+            gate.set()
+            turn.join(15)
+            _, doc, _ = req_steering('GET', f'{url}/v1/sessions/{sid}/messages', fx.token, sid=sid)
+            texts = [part.get('text') for message in doc['messages'] for part in message['parts']]
+            assert texts == ['T1', 'FIRST', 'QUEUED', 'SECOND'], texts
+        finally:
+            gate.set()
+            for proc, log, _ in servers:
+                stop_proc(proc, log)
+
+
 def main() -> None:
     binary = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else './term-llm')
     check_steering_flow(binary)
     check_agent_tool_steering_and_stop(binary)
     check_steering_order_and_recovery(binary)
     check_atomic_claim_failure_does_not_drop_pending(binary)
+    check_second_server_leaves_live_steering_alone(binary)
     print(f'ok: web steering verified on {binary}')
 
 
