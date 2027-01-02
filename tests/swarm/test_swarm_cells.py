@@ -44,7 +44,7 @@ def completed(request, call_id="team"):
     return json.loads(output), receipt
 
 
-def assert_team(run, outputs, posts=None):
+def assert_team(run, outputs, posts=0):
     assert run["id"] and run["status"] == "completed", run
     assert run["counts"] == {"total": len(outputs), "completed": len(outputs)}, run
     assert run.get("board_posts") == posts, run
@@ -84,8 +84,8 @@ def check_board_handoff():
         assert_team(receipt, ["Author finished.", "Reader finished."], posts=1)
 
 
-def check_chat_board_subset():
-    team_args = ONE_MEMBER[:-1] + ",tools:['board_read']}"
+def check_chat_default_board():
+    team_args = ONE_MEMBER
     turns = [spawn(f"return await swarm.run({team_args});"),
              call("read", "board_read"), ["Chat child finished."], [FINAL]]
     with Chat(args=("@developer", "--yolo"), turns=turns, start=.03, gap=0,
@@ -94,7 +94,7 @@ def check_chat_board_subset():
         run.expect(FINAL, timeout=12)
         assert len(run.requests) == 4, run.requests
         assert "board_read" in names(run.requests[1]), names(run.requests[1])
-        assert "board_post" not in names(run.requests[1]), names(run.requests[1])
+        assert "board_post" in names(run.requests[1]), names(run.requests[1])
         assert json.loads(result(run.requests[2], "read"))["posts"]
         receipt, _ = completed(run.requests[-1])
         assert_team(receipt, ["Chat child finished."])
@@ -104,8 +104,7 @@ def check_chat_board_subset():
 
 
 def check_invalid_plan_and_recovery():
-    # Named assignments are not part of the pinned Go plan schema. A bad
-    # second assignment must prevent even the first from being dispatched.
+    # A reserved name on the second assignment must veto the entire roster.
     code = """
 let reason;
 try {
@@ -116,20 +115,20 @@ let error;
 let validation;
 try {
   await swarm.run({agents:[{agent:'developer',prompt:'Never start the leading member.'},
-    {agent:'developer',name:'unsupported',prompt:'Never start this member either.'}]});
+    {agent:'developer',name:'Parent',prompt:'Never start this member either.'}]});
 } catch (e) { error = e.code; validation = e.message; }
-return {error, reason, validation, run: await swarm.run({agents:[{agent:'developer',prompt:'Valid member.'}],tools:[]})};
+return {error, reason, validation, run: await swarm.run({agents:[{agent:'developer',prompt:'Valid member.'}]})};
 """
     turns = [spawn(code), ["Only the valid assignment ran."], [FINAL]]
     with ask(turns, "--yolo") as run:
         finish(run, 3)
-        assert not any(n.startswith("board_") for n in names(run.requests[1])), names(run.requests[1])
+        assert {"board_read", "board_post"} <= names(run.requests[1]), names(run.requests[1])
         output, receipt = completed(run.requests[-1])
         assert output["error"] == "invalid_swarm", output
         # Pinned Go tools/swarm_preflight.go and swarm/code_mode.go name
         # the failing member or assignment, including the underlying reason.
         assert "swarm preflight w02 (missing): agent 'missing' is not in the allowed list" in output["reason"], output
-        assert 'swarm agents[1]: unknown field "name"' in output["validation"], output
+        assert 'swarm assignment 2: name "Parent" is reserved' in output["validation"], output
         assert [row["outcome"] for row in receipt["calls"][:2]] == ["not_dispatched"] * 2, receipt
         assert_team(output["run"], ["Only the valid assignment ran."])
 
@@ -185,7 +184,7 @@ def check_yield_and_wait_without_replay():
 
 if __name__ == "__main__":
     check_board_handoff()
-    check_chat_board_subset()
+    check_chat_default_board()
     check_invalid_plan_and_recovery()
     check_headless_child_write_denial()
     check_yield_and_wait_without_replay()

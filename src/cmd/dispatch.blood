@@ -1,0 +1,138 @@
+namespace cmd
+
+// Temporary application adapters serialize only flags admitted by the tree.
+// Keep inherited startup flags out of handlers that already receive them as
+// arguments, and do not reinterpret positional arguments as flags.
+priv fn application_argv(route: str, call: cli.Execution) -> Vec<str> {
+    let argv: Vec<str> = []
+    if route == "serve proxy health" { argv.push("health") }
+    for f in call.flags.flags {
+        if !f.changed || f.auto_generated { continue }
+        if f.name == "session-db" || f.name == "no-session" || f.name == "resume" { continue }
+        if f.name == "stats" && route != "ask" { continue }
+        if f.name == "config" && route != "serve proxy" { continue }
+        if f.name == "allow-no-auth" && call.flags.changed("no-auth") { continue }
+        if f.value is .StringArray(values) {
+            for value in values { argv.push("--${f.name}=$value") }
+        } else {
+            let name = if f.name == "allow-no-auth" { "no-auth" } else { f.name.clone() }
+            argv.push("--$name=${f.value.text()}")
+        }
+    }
+    // The legacy proxy parser supports flags only; the tree has already
+    // validated its NoArgs rule.
+    if !route.starts_with("serve proxy") {
+        argv.push("--")
+        for arg in call.args { argv.push(arg.clone()) }
+    }
+    argv
+}
+
+priv fn dispatch(route: str, call: cli.Execution) -> u8
+needs { classify.transport.Native, std.sys.Threads, app.proxy.ledger.ProxyNative, mcp.Native, mcp.CatalogNative, codemode.Native, render.markdown.Parser, config.Yaml, app.ask.StdinNative, image.Native, session.Native, edit.Native, agents.profile.Native, swarm.Native, usage.Native, LoopFileNative, std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Process, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+    if route == "version" { return print_cli("term-llm version $VERSION\n") }
+    let flags = call.flags
+    // Go ignores extra arguments to these commands.
+    let plain: Vec<str> = ["mcp list", "mcp path", "memory status", "memory fragments list", "memory fragments gc",
+        "memory insights list", "memory insights add", "memory insights decay", "memory insights gc", "models"]
+    let args: Vec<str> = if plain.contains(route) { [] } else { call.args.clone() }
+    let path = if route.starts_with("serve proxy") || !flags.changed("config") {
+        std.sys.Env.var("TERM_LLM_CONFIG") ?? ""
+    } else { flag_string(flags, "config") }
+    let disabled = flag_bool(flags, "no-session")
+    let db_path = flag_string(flags, "session-db")
+    let resume: Option<str> = if flags.changed("resume") { .Some(app.ask.flag_trim_space(flag_string(flags, "resume"))) } else { .None }
+    if route == "config path" || route == "config get" || route == "config set" {
+        let op = route[7..]
+        if op == "get" && args[0].starts_with("embed.") { return config.get(args[0], path) }
+        return config.scalar_command(op, args, path)
+    }
+    if route == "config example" { return config.output(["example"], CliConfig {}) }
+    if route == "config" || route == "config show" {
+        let (cfg, embed) = match config.load_config_show(path) {
+            .Ok(value) => value,
+            .Err(message) => return cli_error(message),
+        }
+        return config.output(["show"], cfg, embed)
+    }
+    if route == "doctor" {
+        if flag_list(flags, "only") != ["config"] { return cli_error("doctor requires --only config; see term-llm doctor --help") }
+        return doctor.command(flag_bool(flags, "json"), path)
+    }
+    if route.starts_with("db ") {
+        let dest = if args.len() > 2 { args[2].clone() } else { "" }
+        return sqliteutil.db_main(route[3..], args[0], args[1], dest)
+    }
+    if route.starts_with("mcp ") {
+        return mcp.run_mcp(route[4..], args, path, flag_int(flags, "timeout"), flags.args_len_at_dash)
+    }
+    if route == "serve proxy" || route == "serve proxy health" {
+        if route.ends_with(" health") && flags.changed("config") { return cli_error("unknown flag: --config") }
+        let argv = application_argv(route, call)
+        return app.proxy.proxy_main(argv.view_of())
+    }
+    if route == "serve" {
+        let argv = application_argv(route, call)
+        return app.serve.web_main(argv.view_of(), path)
+    }
+    if route == "sessions" || route.starts_with("sessions ") {
+        let action = if route == "sessions" { "list" } else { route[9..].clone() }
+        return session.run_sessions(action, args, flags, session.Options { db: db_path, disabled }, path)
+    }
+    if route == "jobs" || route.starts_with("jobs ") {
+        let action = if route == "jobs" { "list" } else { route[5..].clone().replace(" ", "-") }
+        return jobs.jobs_main(action, args, flags)
+    }
+    if route.starts_with("memory ") { return memory.memory_main(route[7..], args, flags) }
+    if route == "usage" {
+        return usage.usage_main(flags)
+    }
+    if route == "image" {
+        let opts = match image_options(args, flags) { .Ok(value) => value, .Err(err) => return cli_error(err) }
+        return image.run(opts, path)
+    }
+    if route == "embed" { return embedding.embed_main(args, flags, path) }
+    if route == "transcribe" {
+        return app.transcribe.transcribe_main(app.transcribe.Args {
+            file: args[0].clone(), provider: flag_string(flags,"provider"), language: flag_string(flags,"language"),
+            model: flag_string(flags,"model"), porcelain: flag_bool(flags,"porcelain"),
+        }, path)
+    }
+    if route == "loop" {
+        let opts = match loop_options(args, flags) { .Ok(value) => value, .Err(err) => return cli_error(err) }
+        return run_loop(opts, path)
+    }
+    if route == "swarm" {
+        let opts = match swarm.options(args, flags) { .Ok(value) => value, .Err(err) => return cli_error(err) }
+        return swarm.run_swarm(opts, path)
+    }
+    let is_agents = route == "agents" || route.starts_with("agents ")
+    let is_skills = route == "skills" || route.starts_with("skills ")
+    let profiles = is_agents || is_skills || (resume.is_none() && (route == "ask" || route == "chat"))
+    let cfg = match config.load_config(path, profiles, is_agents || is_skills, false, route == "chat") {
+        .Ok(value) => value,
+        .Err(message) => return cli_error(message),
+    }
+    defer { let _ = image.Native.close() }
+    if is_agents || is_skills {
+        let name: Option<str> = if route.ends_with(" show") { .Some(args[0].clone()) } else { .None }
+        if is_agents { return agents.profile.run_agents(name, flag_bool(flags, "builtin"), flag_bool(flags, "user"), cfg) }
+        return agents.profile.run_skills(name, flag_bool(flags, "user"), cfg)
+    }
+    if route == "providers" || route == "models" { return app.providers.commands(route, args, flags, cfg, path) }
+    if route == "edit" {
+        let opts = match edit.options(args, flags) { .Ok(value) => value, .Err(err) => return cli_error(err) }
+        return edit.run_edit(opts, cfg, path)
+    }
+    if route == "exec" {
+        let opts = match exec_options(args, flags) { .Ok(value) => value, .Err(err) => return cli_error(err) }
+        return run_exec(opts, config.config_command(cfg, route), path)
+    }
+    if route != "ask" && route != "chat" { return cli_error("unsupported command: $route") }
+    let argv = application_argv(route, call)
+    let selected = config.config_command(cfg, route)
+    let enabled = !disabled && selected.sessions_enabled
+    let session_db = if enabled { session.resolve_session_db(db_path, selected.sessions_path).ok() ?? "" } else { "" }
+    if route == "chat" { return app.chat.run_chat(argv.view_of(), selected, path, session_db, resume) }
+    app.ask.run_ask(argv.view_of(), selected, path, session_db, resume, enabled, enabled && !app.ask.input_is_blank(db_path))
+}

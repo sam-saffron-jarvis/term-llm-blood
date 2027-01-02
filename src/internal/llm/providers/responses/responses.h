@@ -9,6 +9,15 @@ json_t *gpt_model(const char *name,const char **err); // {model:string,reasoning
 json_t *gpt_input(json_t *messages,const char **err); // {input:array}; system text as developer items, plus tool call and result items
 json_t *gpt_tools(json_t *tools,const char **err); // OpenAI function definitions -> Responses tool array
 json_t *gpt_request(json_t *body,const char **err); // combine these three projections
+// A safety refusal: {provider, type, code, category, explanation}, or NULL.
+json_t *gpt_refusal(const char *provider, const char *type, const char *code,
+                    const char *category, const char *explanation);
+json_t *gpt_responses_event_refusal(json_t *event);
+json_t *gpt_responses_http_refusal(const char *body, size_t len);
+void gpt_refusal_redact(json_t *refusal, const char *secret);
+// Keep a refusal found in an HTTP error body. message is the error to show.
+bool gpt_note_http_refusal(const char *body, size_t len, const char *message, const char *secret);
+
 // Receive one bounded SSE stream. Complete data records dispatched to gpt_event by gpt_feed. JSON fallback allowed. No external service calls.
 typedef struct {
     char *pending; size_t used,capacity;
@@ -20,6 +29,7 @@ typedef struct {
     bool bedrock_messages; // strict Messages streaming only (SSE or binary)
     bool scoped_worker, worker_refusal; // private delegated Responses streams only
     bool keep_streamed_arguments; // OpenCode Responses can finish with an empty snapshot.
+    json_t *refusal;
     const char *error;
 } Gpt;
 int gpt_feed(Gpt *s,const char *data,size_t n,bool eof);

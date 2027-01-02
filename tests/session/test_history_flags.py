@@ -622,24 +622,22 @@ class SessionFlags(unittest.TestCase):
                 ("mode invalid",
                  ("sessions", "list", "--session-db", "seed.db", "--mode", "plan"), r"mode"),
                 ("list json unsupported",
-                 ("sessions", "list", "--session-db", "seed.db", "--json"), r"unsupported|session"),
+                 ("sessions", "list", "--session-db", "seed.db", "--json"), r"unknown flag"),
                 ("unknown option",
-                 ("sessions", "--session-db", "seed.db", "--bogus"), r"unsupported|session"),
-                ("list operand",
-                 ("sessions", "list", "--session-db", "seed.db", "extra"), r"argument|session"),
+                 ("sessions", "--session-db", "seed.db", "--bogus"), r"unknown flag"),
                 ("show missing selector",
-                 ("sessions", "show", "--session-db", "seed.db"), r"selector|session"),
+                 ("sessions", "show", "--session-db", "seed.db"), r"arg\(s\)|selector|session"),
                 ("show extra selector",
-                 ("sessions", "show", "--session-db", "seed.db", "1", "2"), r"selector|session"),
+                 ("sessions", "show", "--session-db", "seed.db", "1", "2"), r"arg\(s\)|selector|session"),
                 ("show bad json bool",
                  ("sessions", "show", "--session-db", "seed.db", "--json=maybe", "1"),
                  r"json|boolean|bool"),
                 ("search missing query",
-                 ("sessions", "search", "--session-db", "seed.db"), r"query|search|session"),
+                 ("sessions", "search", "--session-db", "seed.db"), r"requires at least|query|search|session"),
                 ("search blank query",
-                 ("sessions", "search", "--session-db", "seed.db", "   "), r"query|search|session"),
+                 ("sessions", "search", "--session-db", "seed.db", "   "), r"requires at least|query|search|session"),
                 ("delete unsupported",
-                 ("sessions", "delete", "--session-db", "seed.db", "1"), r"argument|option|session"),
+                 ("sessions", "delete", "--session-db", "seed.db", "1"), r"unknown command"),
             ]
             for label, args, pattern in errors:
                 with self.subTest(case=label):
@@ -648,6 +646,11 @@ class SessionFlags(unittest.TestCase):
                     self.assert_usage_error(proc, pattern)
                     self.assertEqual(self.provider_state(fixture), traffic, label)
                     self.assertEqual(tree(root), before_files, f"{label} created files")
+
+            # As in Go, `sessions list` ignores an extra argument.
+            plain = fixture.run("sessions", "list", "--session-db", "seed.db")
+            extra = fixture.run("sessions", "list", "--session-db", "seed.db", "extra")
+            self.assertEqual((extra.returncode, extra.stdout, extra.stderr), (0, plain.stdout, b""))
 
             self.assertEqual(tree(root), after_seed)
             self.assertEqual(self.provider_state(fixture), traffic)
@@ -706,10 +709,7 @@ class SessionFlags(unittest.TestCase):
                     r"sessions\.db|default|override|sessions\.enabled",
                     topic,
                 )
-                self.assertRegex(low, r"completed|successful|finished", topic)
-                self.assertRegex(low, r"save|saved|saves|stor|record", topic)
-                self.assertRegex(low, r"dialogue|question|prompt", topic)
-                self.assertIn("tool", low, topic)
+                self.assertRegex(low, r"--no-session\s+disable session persistence", topic)
                 if topic != "sessions":
                     self.assertIn("--resume", text, topic)
                     for export_only in ("--include-system", "--include-reasoning",
@@ -728,10 +728,9 @@ class SessionFlags(unittest.TestCase):
             sessions_text = expected["sessions"].decode("utf-8")
             for token in ("list", "show", "search", "export"):
                 self.assertIn(token, sessions_text, token)
-            self.assertNotRegex(
-                sessions_text.lower(),
-                r"(?<!\.local/)\b(?:delete|share|reset|browse|gist|untag)\b",
-            )
+            for missing in ("delete", "share", "reset", "browse", "gist", "untag"):
+                self.assertNotIn(f"\n  {missing} ", sessions_text)
+                self.assertNotIn(f"term-llm sessions {missing} ", sessions_text)
 
             for command, tokens in {
                 "list": ("--limit", "--provider", "--mode"),
@@ -760,10 +759,10 @@ class SessionFlags(unittest.TestCase):
             invalid = [
                 (("ask", "--no-session", "--resume=#1", "question"), b"session storage is disabled; cannot resume"),
                 (("ask", "--resume=#1", "question"), b"session not found"),
-                (("sessions", "export"), b"requires one nonblank selector"),
+                (("sessions", "export"), b"accepts between 1 and 2 arg(s), received 0"),
             ]
             invalid.extend(
-                (("sessions", "export", flag + "=invalid", "#1"), b"invalid boolean")
+                (("sessions", "export", flag + "=invalid", "#1"), b"strconv.ParseBool")
                 for flag in ("--include-system", "--include-reasoning",
                              "--include-raw-reasoning", "--include-audio")
             )

@@ -22,12 +22,8 @@ priv fn exec_reply_route(cfg: CliConfig, provider: str, model: str) -> Result<(s
     .Ok((name, resolved))
 }
 
-pub fn run_exec(args: [str], cfg: CliConfig, path: str) -> u8
-needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Tty, std.sys.Signals, std.os.Libc } {
-    let options = match parse_exec(args) {
-        .Ok(value) => value,
-        .Err(message) => return cli_error(message),
-    }
+pub fn run_exec(options: ExecOptions, cfg: CliConfig, path: str) -> u8
+needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Process, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     // Reject unapproved execution before reading input or contacting the provider.
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
     let allow = std.sys.Env.var("TERM_LLM_ALLOW_AUTORUN") ?? ""
@@ -68,6 +64,10 @@ needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Fs, std.sys.E
             .Err(msg) => return cli_error(msg),
         }
     }
+    let watcher = std.sys.Signals.open([.Hup,.Quit]) catch { _ => return cli_error("cannot watch terminal signals") }
+    defer { try std.sys.Signals.close(move watcher) }
+    let refused: Option<llm.core.Refusal> = .None
+    let handover = llm.engine.RefusalHandover.new(cfg,path)
     let term = std.sys.Env.var("TERM") ?? ""
     let interactive = tty && term != "dumb"
     let spinner = ui.spin_enabled(interactive, options.no_spinner)
@@ -77,10 +77,24 @@ needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Fs, std.sys.E
             .Ok(value) => value,
             .Err(message) => return cli_error(message),
         }
-        let content = match ui.fetch(base, body, interactive, spinner, cfg.spinner_color) {
+        let content = match ui.fetch(base, body, interactive, spinner, cfg.spinner_color, mut refused) {
             .Ok(.Some(value)) => value,
             .Ok(.None) => return 0,
-            .Err(message) => return cli_error(message),
+            .Err(message) => {
+                if refused is .Some(refusal) {
+                    match handover.route(watcher,refusal,provider,model,base) {
+                        .Ok(.Some(route)) => {
+                            provider = route.provider.clone()
+                            model = route.model.clone()
+                            base = route.base.clone()
+                            continue
+                        },
+                        .Ok(.None) => {},
+                        .Err(error) => return cli_error(error),
+                    }
+                }
+                return cli_error(message)
+            },
         }
         let items = match decode_suggestions(content, count) {
             .Ok(value) => value,
@@ -119,7 +133,7 @@ needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Fs, std.sys.E
                     .Info { .. } => return cli_error("unexpected selector action"),
                 }
             }
-            if selected.is_empty() { continue }
+            if selected.is_empty() { handover = llm.engine.RefusalHandover.new(cfg,path); continue }
         }
         if options.print_only {
             std.sys.Stdio.write_out_no_sigpipe("$selected\n") catch {
@@ -159,4 +173,21 @@ test "exec route resolves native providers without falling back" {
     assert exec_reply_route(CliConfig { provider: "" }, "", "").error()? == "invalid provider selector"
     let trailing = CliConfig { provider: "lab:", provider_json: index.clone() }
     assert exec_reply_route(trailing, "", "").error()? == "invalid provider selector"
+}
+
+priv fn add_exec(mut tree: cli.Tree) {
+    let spec = cli.CommandSpec.new("exec <request>")
+    spec.short = "Translate natural language to CLI commands"
+    spec.long = "Get command suggestions from AI and execute one.\n\nBy default, shows an interactive selection UI. Use --auto-pick to\nautomatically execute the highest-likelihood suggestion.\n\nSafety: auto-pick execution requires TERM_LLM_ALLOW_AUTORUN=1. In\nnon-interactive environments, use --print-only or --auto-pick explicitly.\n\nExamples:\n  term-llm exec \"list files by size\"\n  term-llm exec \"find go files\" --auto-pick    # auto-execute best\n  term-llm exec \"compress folder\" -n 5         # show max 5 options\n  term-llm exec \"disk usage\" -p                # print only, don't execute\n  term-llm exec -f log.txt \"find errors\"       # with file context\n  term-llm exec -f clipboard \"explain this\"    # from clipboard\n  git diff | term-llm exec \"commit message\"    # from stdin"
+    spec.args_rules = [.Minimum(1)]
+    spec.run = "exec"
+    spec.group_id = "core"
+    add_flag(mut spec.local, "print-only", "", "Print command instead of executing", .Bool(false))
+    add_flag(mut spec.local, "auto-pick", "a", "Auto-execute the best suggestion without prompting", .Bool(false))
+    add_flag(mut spec.local, "max", "n", "Maximum number of options to show (0 = no limit)", .Int(0))
+    common_flag(mut spec.local, "provider", 0, "")
+    common_flag(mut spec.local, "system-message", 0, "")
+    common_flag(mut spec.local, "file", 0, "File(s) to include as context (supports globs, 'clipboard')")
+    hidden_flag(mut spec.local, "no-spinner", "", "", .Bool(false))
+    let _ = tree.add_command(0, move spec)
 }

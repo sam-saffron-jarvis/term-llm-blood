@@ -35,10 +35,15 @@ The Linux x86-64 Blood 0.0.28 release archive SHA-256 is
 The five packages in [the lockfile](src/package.lock) use `anomalyco/blood`
 revision `c3b7430d145ebedb7248e0b92a86780d14c8c211`.
 
-The source baseline is upstream Go term-llm at
-`721c9686607bf9bb97703061be88c7a424c90db4` (v0.9.169). The optional provider SDK
-and the test-only migration oracle build against that revision. With a local
-checkout of it and Go modules already cached:
+The port follows the latest upstream Go term-llm, `origin/main`. Compare behavior
+with a Go binary built from it. [Catching up with Go](CATCHING_UP.md) records how
+far the port has got and how to bring it up to date; do that before porting
+anything new.
+
+Only the optional provider SDK and the test-only migration oracle are tied to a
+fixed revision, `721c9686607bf9bb97703061be88c7a424c90db4` (v0.9.169), so their
+builds are repeatable. It is not a porting target. With a local checkout of that
+revision and Go modules already cached:
 
 ```sh
 ./scripts/build-provider-sdk.sh "$GO_CHECKOUT"
@@ -47,10 +52,10 @@ python3 tests/oracle/build.py "$GO_CHECKOUT" /absolute/path/to/private-test-bin/
 ```
 
 The SDK is not required to build the CLI. See [Providers and transports](docs/providers.md)
-for the routes that still use it. The Go executable used for behavioral
-comparison is v0.9.170 (`e031c6b7`), **not** the source pin above.
+for the routes that still use it.
 
-The embedded profiles come from the source pin. The browser UI source
+The embedded agent profiles are generated from Go's built-in agents by
+`scripts/generate/builtin_agents.py`; refresh them from the latest Go. The browser UI source
 (`frontend/`), static shell (`src/internal/serveui/static/`), and shared emoji
 catalog (`src/internal/emoji/catalog.json`) are mirrored directly in this
 repository so Vite builds and frontend tests run standalone here. Normal builds
@@ -121,7 +126,7 @@ Physically copy the CLI into an empty private directory (do not symlink it):
 the optional SDK is an executable sibling of the running binary. Leave out the
 SDK and the migration oracle, and use a clean environment and disposable state
 with no alternative helper on `PATH`. Run the same fixture against separate
-copies of the prior CLI and the pinned Go reference. Record exact invocations,
+copies of the prior CLI and the latest Go CLI. Record exact invocations,
 exit status, and observed requests, results, and effects; help output, a locally
 configured model list, or a missing-helper error alone is not proof of native
 operation. A synthetic fixture is not evidence of live provider compatibility.

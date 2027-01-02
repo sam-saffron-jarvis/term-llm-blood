@@ -8,7 +8,7 @@
 #include "internal/config/scalar_site.inc"
 
 bool config_scalar_scan(const char *data, size_t len, const config_scalar_key *key, config_scalar_site *site) {
-    if (!data || len > CONFIG_SCALAR_LIMIT || !key || !key->count || key->count > 3 || !site) {
+    if (!data || len > CONFIG_SCALAR_LIMIT || !key || !key->count || key->count > 4 || !site) {
         return false;
     }
     for (size_t i = 0; i < key->count; ++i) {

@@ -18,6 +18,7 @@ guide uses `term-llm`, substitute the absolute path to this binary. See
 | Serve the browser UI or run background jobs | [Web and automation](docs/automation.md) |
 | Resume a chat, recover an interrupted turn, or migrate a database copy | [Session history](docs/storage.md), [interruption recovery](docs/agents.md#resume-a-working-conversation-safely) |
 | Build, test, or contribute a change | [Contributing](CONTRIBUTING.md) |
+| Bring the port up to date with Go | [Catching up](CATCHING_UP.md) |
 
 The source tree follows the Go original: `src/cmd/` is the command line and
 `src/internal/` holds the packages, starting from

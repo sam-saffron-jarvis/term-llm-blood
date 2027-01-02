@@ -6,11 +6,6 @@ pub struct Instant {
     pub nanos: i64,
 }
 
-pub struct Stamp {
-    pub instant: Instant,
-    pub day: str,
-}
-
 pub struct Range {
     pub since: Instant,
     pub until: Instant,
@@ -72,7 +67,7 @@ priv fn date_offset(bytes: [u8], at: u64) -> Option<i64> {
     .Some(if sign == 45u8 { -offset } else { offset })
 }
 
-pub fn timestamp(text: str) -> Option<Stamp> {
+pub fn timestamp(text: str) -> Option<Instant> {
     let bytes = std.bytes.of_str(text)
     if bytes.len() < 20 || bytes[4] != 45u8 || bytes[7] != 45u8 || bytes[10] != 84u8 ||
         bytes[13] != 58u8 || bytes[16] != 58u8 { return .None }
@@ -102,67 +97,84 @@ pub fn timestamp(text: str) -> Option<Stamp> {
     }
     let offset = date_offset(bytes, at) ?? return .None
     let seconds = midnight + hour * 3600 + minute * 60 + second - offset
-    .Some(Stamp { instant: Instant { seconds: seconds, nanos: nanos }, day: text[0..10].clone() })
+    .Some(Instant { seconds: seconds, nanos: nanos })
 }
 
-priv fn date_explicit(text: str, end: bool) -> Option<Stamp> {
+// A civil date; start and end are its first and last local instants.
+@derive(Copy)
+priv struct Date {
+    year: i64,
+    month: i64,
+    day: i64,
+}
+
+priv fn date_explicit(text: str) -> Option<Date> {
     let bytes = std.bytes.of_str(text)
     if bytes.len() != 8 { return .None }
-    let midnight = date_midnight(date_decimal(bytes, 0, 4),
-        date_decimal(bytes, 4, 6), date_decimal(bytes, 6, 8)) ?? return .None
-    let year = text[0..4]
-    let month = text[4..6]
-    let day = text[6..8]
-    let seconds = if end { midnight + 86399 } else { midnight }
-    .Some(Stamp { instant: Instant { seconds: seconds, nanos: 0 }, day: "$year-$month-$day" })
+    let date = Date { year: date_decimal(bytes, 0, 4), month: date_decimal(bytes, 4, 6), day: date_decimal(bytes, 6, 8) }
+    let _ = date_midnight(date.year, date.month, date.day) ?? return .None
+    .Some(date)
 }
 
-priv fn date_local(days: i32, end: i32) -> Option<Stamp> needs { Native } {
-    let label = std.bytes.Bytes.zeroed(10)
-    let seconds = Native.local_bound(days, end, mut label.slice_mut(0, label.len()))
+/// A time's calendar date in the local time zone.
+pub fn local_day(seconds: i64) -> Option<str> needs { Native } {
+    let label = std.bytes.Bytes.zeroed(32)
+    let n = Native.local_day(seconds, mut label.slice_mut(0, label.len()))
+    if n == 0 || n > label.len() { return .None }
+    let text = label.to_str_range(0, n) catch { _ => return .None }
+    .Some(text)
+}
+
+// Days outside the month carry, so offset can move across month boundaries.
+priv fn date_start(date: Date, offset: i64) -> Option<i64> needs { Native } {
+    let seconds = Native.day_start(date.year.to_i32(), date.month.to_i32(), (date.day + offset).to_i32())
     if seconds == std.i64.MIN { return .None }
-    let day = std.text.from_utf8_slice(label.view_of()) catch { _ => return .None }
-    .Some(Stamp { instant: Instant { seconds: seconds, nanos: 0 }, day: day })
+    .Some(seconds)
+}
+
+priv fn date_today() -> Option<Date> needs { Native } {
+    let label = local_day(Native.now()) ?? return .None
+    date_explicit(label.replace("-", ""))
 }
 
 pub fn usage_range(since: str, until: str) -> Result<Range,str> needs { Native } {
-    let start = date_explicit(since, false)
-    let end = date_explicit(until, true)
-    if since != "" && (start is .None) { return .Err("invalid --since date (expected YYYYMMDD)") }
-    if until != "" && (end is .None) { return .Err("invalid --until date (expected YYYYMMDD)") }
-    let first = if start is .Some(value) { value } else {
-        date_local(-6, 0) ?? return .Err("could not determine local start date")
+    let today = date_today() ?? return .Err("could not determine the local date")
+    let first = today
+    let back: i64 = -6
+    let last = today
+    if since != "" {
+        first = date_explicit(since) ?? return .Err("invalid --since date (expected YYYYMMDD)")
+        back = 0
     }
-    let last = if end is .Some(value) { value } else {
-        date_local(0, 1) ?? return .Err("could not determine local end date")
-    }
-    .Ok(Range { since: first.instant, until: last.instant, first_day: first.day, last_day: last.day })
+    if until != "" { last = date_explicit(until) ?? return .Err("invalid --until date (expected YYYYMMDD)") }
+    let start = date_start(first, back) ?? return .Err("could not determine local start date")
+    let next = date_start(last, 1) ?? return .Err("could not determine local end date")
+    .Ok(Range {
+        since: Instant { seconds: start, nanos: 0 },
+        until: Instant { seconds: next - 1, nanos: 999999999 },
+        first_day: local_day(start) ?? return .Err("could not determine local start date"),
+        last_day: local_day(next - 1) ?? return .Err("could not determine local end date"),
+    })
 }
 
-test "usage dates are strict Gregorian UTC bounds" {
+test "usage dates are strict Gregorian dates" {
     for bad in ["19000229", "21000229", "20260431", "20260001", "20260100", "2026-01-01", "2026111"] {
-        assert date_explicit(bad, false) is .None
+        assert date_explicit(bad) is .None
     }
-    let .Some(leap) = date_explicit("20000229", false) else { assert false; return }
-    assert leap.day == "2000-02-29" && leap.instant.seconds == 951782400
-    let .Some(end) = date_explicit("19700101", true) else { assert false; return }
-    assert end.instant.seconds == 86399 && end.instant.nanos == 0
-    let .Some(after) = timestamp("1970-01-01T23:59:59.000000001Z") else { assert false; return }
-    assert instant_before(end.instant, after.instant)
+    assert date_explicit("20000229").is_some() && date_explicit("19700101").is_some()
 }
 
-test "usage timestamps retain the recorded day but compare in UTC" {
+test "usage timestamps compare as instants" {
     let .Some(shifted) = timestamp("1969-12-31T19:00:00.012345678999-05:00") else { assert false; return }
     let .Some(utc) = timestamp("1970-01-01T00:00:00.012345678Z") else { assert false; return }
-    assert shifted.day == "1969-12-31" && utc.day == "1970-01-01"
-    assert shifted.instant.seconds == 0 && shifted.instant.nanos == 12345678
-    assert !instant_before(shifted.instant, utc.instant) && !instant_before(utc.instant, shifted.instant)
+    assert shifted.seconds == 0 && shifted.nanos == 12345678
+    assert !instant_before(shifted, utc) && !instant_before(utc, shifted)
     let .Some(negative) = timestamp("1970-01-01T00:29:59.5+00:30") else { assert false; return }
-    assert negative.instant.seconds == -1 && negative.instant.nanos == 500000000
-    assert instant_before(negative.instant, utc.instant)
+    assert negative.seconds == -1 && negative.nanos == 500000000
+    assert instant_before(negative, utc)
     let .Some(future) = timestamp("9999-12-31T23:59:59.999999999Z") else { assert false; return }
-    assert future.instant.seconds == 253402300799 && future.instant.nanos == 999999999
-    assert instant_before(negative.instant, future.instant)
+    assert future.seconds == 253402300799 && future.nanos == 999999999
+    assert instant_before(negative, future)
     for bad in ["2026-02-29T00:00:00Z", "2026-12-28T24:00:00Z", "2026-12-28T00:00:60Z",
         "2026-12-28T00:00:00.Z", "2026-12-28T00:00:00+24:00", "2026-12-28T00:00:00-00:60",
         "2026-12-28T00:00:00.123", "2026-12-28T00:00:00Zextra"] {

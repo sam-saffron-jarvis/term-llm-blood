@@ -20,6 +20,8 @@ pub struct Output {
     // Only the stateless Chat Completions adapter sets this mode.
     wa_meta: Option<app.serve.completions.Meta> = .None,
     wa_stream: bool = false,
+    wa_provisional: bool = false,
+    wa_pending: Vec<u64> = [],
     web_rid: str = "",
     // Only the opt-in local agent runner enables native tool deltas.
     web_agent: bool = false,
@@ -45,6 +47,10 @@ pub struct Output {
     bedrock_messages_active: bool = false,
     written: u64 = 0,
     previous: Vec<str> = [],
+    // The last attempt was refused; deltas counts the text it had published.
+    refused: Option<llm.core.Refusal> = .None,
+    partial: bool = false,
+    deltas: u64 = 0,
     last_width: u64 = 0,
     last_draw: u64 = 0,
 }
@@ -133,6 +139,7 @@ needs { render.markdown.Parser, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.o
         if text.len() > out.written {
             if !emit(json_delta(out.seq, stamp(), text[out.written..])) { return false }
             out.seq += 1
+            out.deltas += 1
         }
     } else if out.rich {
         let now = std.sys.Clock.now()
@@ -269,7 +276,7 @@ needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Clock, std.
         }
         if wa {
             if stream.turn.content.len() > app.serve.completions.REPLY_LIMIT { return .Err(app.serve.completions.UPSTREAM_ERROR) }
-            if out.wa_stream && !app.serve.completions.delta(mut out,stream.turn.content) { return .Err(app.serve.completions.UPSTREAM_ERROR) }
+            if out.wa_stream && !app.serve.completions.observe_delta(mut out,stream.turn.content) { return .Err(app.serve.completions.UPSTREAM_ERROR) }
         }
         if out.png_reply_guard {
             stream.png_reply_safe = match png_reply_boundary(stream.turn.content, stream.png_reply_safe) {
@@ -384,6 +391,8 @@ needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sy
     }
     out.first_text = 0
     out.last_text = 0
+    out.refused = .None
+    out.deltas = 0
     let started = std.sys.Clock.now()
     let result: Result<Stream,str> = transfer(watcher, mut out, base, body, turn) catch {
         std.sys.IoError { .. } => .Err("live provider request failed: I/O error"),
@@ -430,9 +439,48 @@ needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sy
                     if !out.deferred_usage && !emit_pending_usage(mut out) { return .Err("cannot write usage") }
                 }
             }
+            if stream.refused is .Some(refusal) {
+                out.refused = .Some(refusal.clone())
+                out.partial = out.written > 0 || out.deltas > 0 || !stream.turn.content.is_empty() || !stream.turn.reasoning.is_empty()
+                return .Err(refusal.text())
+            }
             .Ok(stream.turn)
         },
     }
+}
+
+/// Take back whatever a refused attempt had already shown.
+pub fn discard_attempt(mut out: Output) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.os.Libc } {
+    if out.partial && !out.quiet_reply {
+        if out.flags.json {
+            if !emit_pending_usage(mut out) || !emit(json_discard(out.seq, stamp(), out.deltas)) { return false }
+            out.seq += 1
+        } else if out.rich {
+            let size = ui.ui_size()
+            let blank: Vec<str> = [""]
+            if !out.previous.is_empty() &&
+                !emit("${paint(blank, out.previous, size.cols.to_u64(), size.rows.to_u64())}\r\x1b[2K") { return false }
+        } else {
+            std.sys.Stdio.eprintln("\nInterrupted response discarded; retrying...")
+        }
+    }
+    out.partial = false
+    out.written = 0
+    out.previous.clear()
+    out.last_draw = 0
+    true
+}
+
+/// Say which model takes over, on stderr or as a JSON event.
+pub fn report_switch(mut out: Output, change: llm.core.ModelSwap, private_child: bool = false) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    if out.quiet_reply && !private_child { return true }
+    if !out.flags.json {
+        std.sys.Stdio.eprintln(ask_clean(change.notice()).replace("\n", " "))
+        return true
+    }
+    if !emit_pending_usage(mut out) || !emit(json_switch(out.seq, stamp(), change)) { return false }
+    out.seq += 1
+    true
 }
 
 // The ask adapter emits tool starts before publishing the completed model

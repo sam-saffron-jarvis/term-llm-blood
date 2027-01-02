@@ -374,6 +374,31 @@ needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock }
     }
 }
 
+// A script's background children may outlive it, but a timeout kills them too.
+// Output goes to a file so a failure can still show it after a timeout.
+priv fn run_script(dir: str, script: str, log: str, timeout: u64) -> Result<(), str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let name = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+    let shell = std.sys.which(name, .BinaryOnly) ?? return .Err("Could not find $name")
+    let cmd = std.sys.command(shell)
+    cmd.args = ["-c", script.clone()]
+    cmd.cwd = dir.clone()
+    cmd.stdout = .File { path: log.clone() }
+    cmd.stderr = .MergeStdout
+    cmd.timeout_ns = timeout
+    let failure = try {
+        match std.sys.run_bytes(cmd, 1024)?.status {
+            .Code(0) => "",
+            .Code(code) => "exit status $code",
+            .Signal(number) => "signal: $number",
+            .Unknown => "unknown exit status",
+        }
+    } catch { std.sys.IoError { kind, .. } => if kind == .TimedOut { "context deadline exceeded" } else { kind.message() } }
+    let output = std.text.from_utf8_lossy((std.sys.Fs.read(log) ?? []).view_of())
+    let _ = std.sys.Fs.remove(log) catch { _ => () }
+    if failure.is_empty() { .Ok(()) } else { .Err("$failure\n${output.trim()}") }
+}
+
 priv fn complete_create(bucket_path: str, wt: Checkout, migration: Migration) -> Result<Checkout,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
     if !migration.reference.is_empty() {
@@ -385,9 +410,7 @@ needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
     if std.sys.Env.var_non_empty("TERM_LLM_WORKTREE_SETUP") is .Some(raw) {
         let script = raw.trim()
         if !script.is_empty() {
-            let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
-            let out = run(shell, wt.dir, ["-c", script], 1048576, 600000000000)?
-            if !output_ok(out) { return .Err("worktree: setup script failed: ${diagnostic(out)}") }
+            if run_script(wt.dir, script, "${metadata_path(bucket_path, wt.name)}.setup.log", 600000000000) is .Err(e) { return .Err("worktree: setup script failed: $e") }
         }
     }
     let created = get(wt.dir)?
@@ -444,4 +467,20 @@ priv fn untracked_diff(dir: str, limit: u64) -> Result<str,str> needs { std.sys.
     else if !output_ok(out) { return .Err(diagnostic(out)) }
     if more { text.push("\n[Diff truncated: more than 100 untracked files]\n") }
     .Ok(move text)
+}
+
+// Go TestRunScript: a timed-out setup script takes its background children with
+// it, and a failure reports the exit status with both output streams.
+test "setup scripts report failures and a timeout kills background children" {
+    provide { std.sys.Host } {
+        let log = std.path.join(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", "term-llm-setup-${std.time.wall_ns()}")
+        let path = "$log.late"
+        assert run_script("/", "echo fine", log, 5000000000) == .Ok(())
+        assert run_script("/", "echo out; echo err >&2; exit 3", log, 5000000000) == .Err("exit status 3\nout\nerr")
+        let started = std.time.wall_ns()
+        assert run_script("/", "echo begun; (sleep 2; echo late > '$path') & sleep 30", log, 500000000) == .Err("context deadline exceeded\nbegun")
+        assert std.time.wall_ns() - started < 1900000000
+        std.time.sleep(std.time.millis(2500))
+        assert !(std.sys.Fs.exists(path) ?? true) && !(std.sys.Fs.exists(log) ?? true)
+    }
 }

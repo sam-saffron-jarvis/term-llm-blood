@@ -32,13 +32,12 @@ priv fn optional(mut out: std.bytes.Bytes, key: str, value: str) {
     output_scalar(mut out, value)
 }
 
-pub fn get(args: [str], path: str) -> u8 needs { Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    if args.len() != 2 { return cmd.cli_error("usage: term-llm config get KEY") }
+pub fn get(key: str, path: str) -> u8 needs { Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let doc = match embedding.load_embed_config(path) {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
     }
-    match embedding.config_get(doc, args[1]) {
+    match embedding.config_get(doc, key) {
         .Ok(value) => cmd.print_cli(value),
         .Err(message) => cmd.cli_error(message),
     }
@@ -63,6 +62,8 @@ pub fn output_document(args: [str], cfg: cmd.CliConfig, embed: str = "") -> Resu
     output_scalar(mut out, effective.model)
     out.push_str("\n    base_url: ")
     output_scalar(mut out, effective.base_url)
+    refusal_show(mut out, effective.provider_json, true)
+    refusal_show(mut out, effective.provider_json, false)
     out.push_str("\nexec:\n  suggestions: ")
     out.push_i64(effective.suggestions)
     out.push_str("\n  instructions: ")
@@ -218,4 +219,17 @@ test "config output escapes YAML controls and breaks but keeps Unicode text" {
     let out = std.bytes.Bytes.new()
     output_scalar(mut out, value)
     assert out.to_str()? == "\"café 🌏\\u007f\\u0085\\u009b\\u2028\\u2029\\ufeff\\uffff\""
+}
+
+test "config show keeps local provider and model refusal rules without credentials" {
+    provide { Yaml } {
+        let input = "default_provider: primary\nproviders:\n  primary:\n    type: openai\n    model: one\n    api_key: synthetic-private-key\n    on_refusal: backup\n    models: [plain, {id: one, alias: preferred, on_refusal: off}]\n  backup: {type: openai, model: two}\n"
+        let .Ok(cfg) = parse_config(input) else { assert false; return }
+        let .Ok(out) = output_document(["show"], cfg) else { assert false; return }
+        let text = out.to_str()?
+        assert text.contains("\"plain\"") && !text.contains("synthetic-private-key")
+        let .Ok(roundtrip) = parse_config(text) else { assert false; return }
+        assert refusal_target(roundtrip.provider_json, "primary", "preferred", "cyber").is_none()
+        assert refusal_target(roundtrip.provider_json, "primary", "unlisted", "cyber") == .Some(("backup", "two"))
+    }
 }

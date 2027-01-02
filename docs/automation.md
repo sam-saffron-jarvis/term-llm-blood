@@ -6,7 +6,7 @@ The Web UI, headless API, Jobs API, and static credential proxy bind only to `12
 
 ## Open a browser chat
 
-Set `TERM_LLM_SERVE_TOKEN` privately; the server does not generate a token. With a configured text provider, run `term-llm serve web` and open `http://127.0.0.1:8080/ui/`. Enter the bearer in **Server token**. The provider and model are selected at startup; `--provider NAME[:MODEL]` overrides that selection. Plain Web chat is text-only. Use `--no-auth` only for trusted local use; it is not available with installed agents or Jobs. The embedded frontend comes from Go term-llm at `721c9686` ([notices](../licenses/WEB-NOTICES.md)); this listener does not require a Go server.
+Set `TERM_LLM_SERVE_TOKEN` privately; the server does not generate a token. With a configured text provider, run `term-llm serve web` and open `http://127.0.0.1:8080/ui/`. Enter the bearer in **Server token**. The provider and model are selected at startup; `--provider NAME[:MODEL]` overrides that selection. Plain Web chat is text-only. Use `--no-auth` only for trusted local use; it is not available with installed agents or Jobs. The embedded frontend comes from Go term-llm at `0fe3a3ca3` ([notices](../licenses/WEB-NOTICES.md)); this listener does not require a Go server.
 
 For a local Chat Completions peer at port `19001`, the following Go-format configuration also works for the named-agent and headless examples. Point `TERM_LLM_CONFIG` at its private absolute path. This example assumes the peer already serves the two named models; the tests provide synthetic peers, with no model accounts needed.
 
@@ -25,9 +25,11 @@ sessions:
   enabled: true
 ```
 
+The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, projects, and the web shell. A provider's `display_name` is used in the model picker, as in Go.
+
 ### Read a workspace with an installed agent
 
-Install the profile under `$XDG_CONFIG_HOME/term-llm/agents/workspace-reader/` (default `~/.config/term-llm/agents/workspace-reader/`). Selecting another config file does not move the registry. Use an exact installed name, not a path, built-in, or repository profile. This example uses the configured numeric IPv4 HTTP loopback `ollama` route; named Web agents do not use remote providers.
+Install the profile under `$XDG_CONFIG_HOME/term-llm/agents/workspace-reader/` (default `~/.config/term-llm/agents/workspace-reader/`). Selecting another config file does not move the registry. Use an exact installed name, not a path, built-in, or repository profile. This example uses the configured numeric IPv4 HTTP loopback `ollama` route. An installed Web agent can also use a configured native text route with an applicable `on_refusal` rule; its browser approvals and workspace scope are unchanged.
 
 `workspace-reader/agent.yaml`:
 
@@ -64,6 +66,12 @@ Reload the same chat URL (`/chat/chat/N` with the example mount) to reattach to 
 1. `GET /v1/sessions?selected_only=1&include_transcript=1&include_widget_status=1&selected_session=N` resolves the page number to `selected_session.id`.
 2. `GET /v1/sessions/{sid}/state` returns `active_response_id`. `GET /v1/responses/{rid}` returns status and a checkpoint; `GET /v1/responses/{rid}/events?after=N` replays events after the given sequence, then follows live. On a replay `409`, fetch a fresh checkpoint.
 3. To stop instead of reattaching, `POST /v1/responses/{rid}/cancel` with an empty body or `{}`. This prevents dispatch of an undecided operation; it cannot undo an operation already performed.
+
+A configured Web Responses handover writes the input, model-switch marker
+and new session identity before sending to the replacement. A client
+reconnecting to a running listener can replay the switch and gets the current
+model from its checkpoint. A stored switch survives a target failure or
+cancellation. The replacement does not inherit granted approvals.
 
 Replay and pending decisions live only in memory. Finished replay expires after 60 seconds and retains up to eight responses. Successful turns are saved in the shared Go v87 session store, normally `$XDG_DATA_HOME/term-llm/sessions.db` (default `~/.local/share/term-llm/sessions.db`, overridable via `sessions.path`); `sessions.enabled: false` keeps history only in memory. Reopen saved agent chats with the same installed profile and physical workspace. Restart does not resume unfinished responses, replay tool effects, restore grants, or recover an initial turn that never saved. Screening saved tool history is not a guarantee of redaction.
 
@@ -155,11 +163,11 @@ Set `RUN_ID` from the trigger's `id` field (`run_…`, not `job_…`). A trigger
 - **Recurring:** use `trigger_type: cron` and `trigger_config: {expression: "0 0 1 1 *", timezone: UTC}`. Check `next_run_at` with `jobs get`. A manual `jobs trigger` is separate and does not advance the five-field cron schedule.
 - **Restart:** keep the same configuration and data directories. Inspect `jobs runs`, `jobs run get` and `jobs run events` for terminal state. Interrupted in-flight attempts are marked terminal, not resumed or retried. Queued manual Jobs API runs that never started are retained and may still run. There is one worker and no overlapping run of the same job.
 
-Named Jobs require the exact installed name, literal nonblank `system.md` and instructions, explicit matching `read_dir`, `tools: read_file`, `workspace: none` in the installed profile, and explicit `persist_session: false`. `max_turns` must be 1–8. The runner rechecks profile/model policy at dispatch and accepts only the configured numeric HTTP loopback `ollama` route, without credential, header, endpoint, or proxy overrides. The submitted read scope supplies the sole workspace grant, with no interactive approval or additional roots. It cannot enable shell, writes, skills, delegation, arbitrary environment, or notifications. The native reader rejects hidden paths, traversal, links, special files and nested mount crossings. The runner caps instructions at 32 KiB and answers at 16 KiB. There is also a separate unnamed text-only Ollama runner. The shared Go v2 jobs database at `$XDG_DATA_HOME/term-llm/jobs_v2.db` (default under `~/.local/share`) retains definitions, events, and results even without a chat session.
+Named Jobs require the exact installed name, literal nonblank `system.md` and instructions, explicit matching `read_dir`, `tools: read_file`, `workspace: none` in the installed profile, and explicit `persist_session: false`. `max_turns` must be 1–8. The runner rechecks profile/model policy at dispatch. The loopback `ollama` route still denies credential, header, endpoint, or proxy overrides. A standalone named job may use a configured native text route that has an applicable `on_refusal` rule; the independent read-only workspace grant does not change. Browser-queued jobs remain pinned to their approved local endpoint. The submitted read scope supplies the sole workspace grant, with no interactive approval or additional roots. It cannot enable shell, writes, skills, delegation, arbitrary environment, or notifications. The native reader rejects hidden paths, traversal, links, special files and nested mount crossings. The runner caps instructions at 32 KiB and answers at 16 KiB. There is also a separate unnamed text-only runner. It defaults to Ollama; an explicit configured provider can use its handover rule. The shared Go v2 jobs database at `$XDG_DATA_HOME/term-llm/jobs_v2.db` (default under `~/.local/share`) retains definitions, events, and results even without a chat session.
 
 ## Serve headless text or a voice page
 
-Run `term-llm serve api --port 9090 --base-path /` with the configured numeric loopback `ollama` route and a private `TERM_LLM_SERVE_TOKEN`. This has no browser UI or session history. `GET` and `HEAD /healthz` are public; authenticated `GET /v1/models` and `GET /v1/providers` expose configured metadata even if inference is unavailable. `POST /v1/chat/completions` accepts JSON with `system`, `user`, and `assistant` text messages and at least one user message. Set `"stream":true` for SSE, or omit it for JSON. Omit `model` to use the startup model. For example, on a trusted local shell with the private token already set:
+Run `term-llm serve api --port 9090 --base-path /` with the configured numeric loopback `ollama` route and a private `TERM_LLM_SERVE_TOKEN`. An operator-selected native text route with an applicable `on_refusal` rule is also supported. A client cannot select a different route. This has no browser UI or session history. `GET` and `HEAD /healthz` are public; authenticated `GET /v1/models` and `GET /v1/providers` expose configured metadata even if inference is unavailable. `POST /v1/chat/completions` accepts JSON with `system`, `user`, and `assistant` text messages and at least one user message. Set `"stream":true` for SSE, or omit it for JSON. Omit `model` to use the startup model. For example, on a trusted local shell with the private token already set:
 
 ```sh
 curl -fsS http://127.0.0.1:9090/v1/chat/completions \
@@ -168,9 +176,9 @@ curl -fsS http://127.0.0.1:9090/v1/chat/completions \
   --data '{"messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
-This route uses the YAML startup configuration and does not fall back when the route is unsupported. It has no tools, attachments, credential forwarding, proxies, or remote inference. It allows 64 messages, 128 KiB decoded message text, and a 256 KiB reply, with a ten-second upstream deadline. Plain `serve web` also exposes these endpoints under its mount, but its displayed catalog describes Web Responses and can differ from the headless startup selection.
+This route uses the YAML startup configuration and does not fall back when the route is unsupported. It has no tools, attachments, or credential forwarding from HTTP clients. Only the server-selected configuration can authorize a provider or its proxy. It allows 64 messages, 128 KiB decoded message text, and a 256 KiB reply, with a ten-second upstream deadline. Plain `serve web` also exposes these endpoints under its mount, but its displayed catalog describes Web Responses and can differ from the headless startup selection.
 
-For experimental **voice-only WebRTC**, use bearer-authenticated plain `serve web` (not combined with `jobs`) and open `/ui/live` or `/live` under your custom mount. Use a supported text provider and a private `live` section with `enabled: true`, `provider: openai`, and `openai` settings such as `model: gpt-realtime`, `voice: marin`, and a server-side literal `api_key`. The optional base URL must use HTTPS or explicit loopback HTTP for testing. Enter the **Web token**, not the provider key, in the browser. Starting a call can send microphone audio and incur provider charges. Captions stay on the page; there is no recording store, history binding, tools, reconnect, or WebSocket control. Closing the peer and dropping the local slot are not provider shutdown acknowledgement. The supported JSON and multipart signaling paths have been exercised with synthetic peers, not cloud services. See `tests/parity/voice_demo.py` for the loopback browser demo (Python Playwright, Chromium, espeak-ng, and ffmpeg). The embedded voice page is built by `python3 scripts/generate/voice_page.py` after editing its sources; ordinary builds use the checked-in asset.
+For experimental **voice-only WebRTC**, use bearer-authenticated plain `serve web` (not combined with `jobs`) and open `/ui/live` or `/live` under your custom mount. Use a supported text provider and a private `live` section with `enabled: true`, `provider: openai`, and `openai` settings such as `model: gpt-realtime`, `voice: marin`, and a server-side literal `api_key`. The optional base URL must use HTTPS or explicit loopback HTTP for testing. Enter the **Web token**, not the provider key, in the browser. Starting a call can send microphone audio and incur provider charges. Camera and screen sharing (`live.video`) are not available. Captions stay on the page; there is no recording store, history binding, tools, reconnect, or WebSocket control. Closing the peer and dropping the local slot are not provider shutdown acknowledgement. The supported JSON and multipart signaling paths have been exercised with synthetic peers, not cloud services. See `tests/parity/voice_demo.py` for the loopback browser demo (Python Playwright, Chromium, espeak-ng, and ffmpeg). The embedded voice page is built by `python3 scripts/generate/voice_page.py` after editing its sources; ordinary builds use the checked-in asset.
 
 ## Run a static credential proxy
 
@@ -207,6 +215,45 @@ Using the **admin** bearer, read `GET /_proxy/api/state`, then `POST /_proxy/api
 
 The default native HTTP/1.1 proxy verifies HTTPS upstreams with system TLS. Unencrypted upstreams require `allow_insecure_http` and numeric IPv4 loopback. Supported route methods are GET, HEAD, POST, PUT, PATCH, and DELETE with exact or descendant allow rules. Responses can include JSON, SSE and binary data. There are no redirects, WebSockets, MCP bridge, passkeys, spend enforcement, or automatic retry or fallback after a transfer failure. `TERM_PROXY_NATIVE=1` explicitly restricts the native path to loopback HTTP; `TERM_PROXY_SHARDS=1`, `2`, `4` or `8` explicitly selects the legacy transport instead. Do not combine the selectors. The proxy idle timeout is not an overall request deadline. See [Providers](providers.md) for configuring a delegated client, rather than operating this service.
 
+#### Refusal handover for approved clients
+
+Put [refusal handover](providers.md#hand-over-after-a-provider-refusal) settings
+under `providers.<id>.client` for the source inference provider in operator YAML:
+
+```yaml
+on_refusal:
+  cyber: off
+  default: backup:approved-model
+models:
+  - id: sensitive-model
+    on_refusal: off
+```
+
+Use the target's exact proxy provider ID. A bare provider ID selects its default
+model. Each model can replace the provider rule entirely; omit its `on_refusal`
+to inherit, or set it to `off` (or `false`) to disable handover.
+
+The target must be an inference provider on the **same proxy**, already granted
+to the client and selected for proxy use. This rule adds no grants and does not
+use local vendor credentials. An unavailable target is `off` for that entry;
+it does not fall through to `default` or a lower-priority block. Local rules
+can override discovered rules. Structured Responses refusals are relayed to the
+client; unrelated upstream error bodies remain redacted.
+
+**The target receives the conversation, including earlier tool results.** Only
+route to providers you trust with that data. Once a switch is recorded, a target
+failure does not switch the session back.
+
+Port gaps: the static proxy shows normalized rules in authenticated admin state;
+it does not yet have Go's managed-provider **Client config** editor, validation
+preview, grant warnings, or operator-config export. Client-side discovery uses
+the native scoped inference and ChatGPT Responses transports. Unlike Go’s
+load-time discovery, the port takes the rules from the inference catalog;
+SDK-only and other specialized transports do not yet supply that snapshot.
+The port’s `config show` remains a credential-free projection, and `config set`
+can edit supported scalars but not whole model entries or collections.
+
+
 ## Verify locally
 
 From the project root, run executable tests with the **absolute** candidate path. For example, the following exercise the stateless API, Web reconnection, scheduled runs, and the static proxy with private synthetic loopback peers:
@@ -220,3 +267,19 @@ python3 -B tests/proxy/test_default_native.py "$BIN"
 ```
 
 The browser tests for read approvals, attachments, foreground delegation, and detached notices additionally need Python Playwright and system Chromium. They use the embedded frontend and disposable profiles and stores. From the project root, pass the same absolute executable to `tests/serve/test_web_agent_browser.py`, `tests/serve/test_web_uploads_browser.py`, `tests/serve/test_web_delegation_browser.py`, or `tests/jobs/test_queue_agent_browser.py`. Do not point these tests at a live home, profile, or model.
+
+### Provider handover parity limits
+
+- Web replay is process-local; an in-flight Go-style continuation is not
+  restored across listener restarts. The committed switch remains in the
+  transcript and the next turn starts on the saved provider and model. The
+  Blood Web and managed-child projections do not split billed usage by provider
+  across the switch as Go does.
+- Blood's narrow Web `spawn_agent` is a synchronous, ephemeral, local-reader
+  worker. It does not have Go Web's durable child lifecycle or cross-provider
+  child routes. The managed CLI child lifecycle is separate.
+- Browser-queued named jobs are still pinned to their existing Ollama Chat
+  Completions surface, which does not emit the Go structured refusal errors.
+  Go's progressive jobs, Web goals and manual model-swap orchestration,
+  Telegram, Live text/control runs, and the Anthropic compatibility endpoint
+  are not available in this host.

@@ -41,27 +41,51 @@ pub fn delta(mut out: app.ask.Output, text: str) -> bool needs { image.Native } 
     true
 }
 
+// This protocol has no attempt_discard event. Keep the boundaries of the
+// provisional text, and flush them in the original order only on success.
+pub fn observe_delta(mut out: app.ask.Output, text: str) -> bool needs { image.Native } {
+    if !out.wa_provisional { return delta(mut out,text) }
+    if text.len() > REPLY_LIMIT { return false }
+    let last = if out.wa_pending.is_empty() { 0 } else { out.wa_pending[out.wa_pending.len() - 1] }
+    if text.len() < last { return false }
+    if text.len() > last { out.wa_pending.push(text.len()) }
+    true
+}
+
+priv fn flush_deltas(mut out: app.ask.Output, text: str) -> bool needs { image.Native } {
+    let cuts = std.mem.replace<Vec<u64>>(mut out.wa_pending,[])
+    for cut in cuts {
+        if cut > text.len() || !text.is_char_boundary(cut) || !delta(mut out,text[..cut]) { return false }
+    }
+    delta(mut out,text)
+}
+
 priv fn failed(out: app.ask.Output) needs { image.Native } {
     // For this adapter seq tracks SSE state: unopened, open, or write failed.
     if out.seq == 0 { app.serve.send(502, completion_error("server_error", UPSTREAM_ERROR)) }
     else if out.seq == 1 { let _ = emit(2, sse_error()) }
 }
 
-priv fn transfer(mut out: app.ask.Output, base: str, body: str) -> Result<llm.mockprovider.ReplayTurn,str>
-needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err(UPSTREAM_ERROR) }
-    defer { try std.sys.Signals.close(move watcher) }
-    let .Ok(reply) = app.ask.receive(watcher, mut out, base, body, 0) else { return .Err(UPSTREAM_ERROR) }
-    if std.sys.Clock.now() - out.start >= TIMEOUT_NS || reply.finish_reason != "stop" ||
-        !reply.refusal.is_empty() || !reply.tool_calls.is_empty() || reply.content.is_empty() ||
-        reply.content.len() > REPLY_LIMIT {
-        return .Err(UPSTREAM_ERROR)
-    }
-    .Ok(move reply)
+priv fn refusal_failed(mut out: app.ask.Output, meta: Meta, stream: bool, reason: str) needs { image.Native } {
+    if !stream { app.serve.send(400,completion_error("invalid_request_error",reason)); return }
+    if out.seq == 0 && !emit(3, "") { return }
+    if out.seq != 2 { let _ = emit(2, refusal_chunk(meta,reason)) }
 }
 
-pub fn post(req: app.serve.Request, base: str, model: str, serial: u64)
-needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+priv fn completion_body(builder: providers.opencompat.RequestBuilder, model: str) -> Result<str,str> {
+    let wire = builder.encode_request(providers.opencompat.RequestOptions {
+        model: model.clone(), stream: true, include_usage: .Some(true), include_read_file_tool: false,
+    }) catch { _ => return .Err("Cannot encode messages") }
+    .Ok(wire)
+}
+
+priv fn valid_reply(out: app.ask.Output, reply: llm.mockprovider.ReplayTurn) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() - out.start < TIMEOUT_NS && reply.finish_reason == "stop" &&
+        reply.refusal.is_empty() && reply.tool_calls.is_empty() && !reply.content.is_empty() && reply.content.len() <= REPLY_LIMIT
+}
+
+pub fn post(req: app.serve.Request, direct: str, provider: str, model: str, serial: u64, cfg: cmd.CliConfig, path: str)
+needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     let input = match completion_input(req.body) {
         .Ok(value) => move value,
         .Err(message) => { app.serve.send(400, completion_error("invalid_request_error", message)); return },
@@ -71,28 +95,74 @@ needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sy
         app.serve.send(400, completion_error("invalid_request_error", "Model is fixed at server startup"))
         return
     }
+    let provisional = llm.engine.refusal_provisional(cfg,provider,model)
+    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => { app.serve.send(502,completion_error("server_error",UPSTREAM_ERROR)); return } }
+    defer { try std.sys.Signals.close(move watcher) }
+    defer { if provider != "ollama" || provisional { let _ = image.Native.provider_finish_turn() } }
+    let base = if !direct.is_empty() { direct.clone() } else if provider != "ollama" && provisional {
+        if provider == "chatgpt" { providers.chatgpt.base_with_watcher(path,watcher).ok() ?? "" }
+        else { llm.factory.open(path,provider,model,true).ok() ?? "" }
+    } else { "" }
     if base.is_empty() {
         app.serve.send(503, completion_error("server_error", "Chat completion provider is unavailable"))
         return
     }
     let stream = input.stream
     let builder = providers.opencompat.request_new_messages(input.messages)
-    let body = builder.encode_request(providers.opencompat.RequestOptions {
-        model: model.clone(), stream: true, include_usage: .Some(true), include_read_file_tool: false,
-    }) catch { _ => { app.serve.send(400, completion_error("invalid_request_error", "Cannot encode messages")); return } }
+    let .Ok(body) = completion_body(builder,model) else {
+        app.serve.send(400,completion_error("invalid_request_error","Cannot encode messages")); return
+    }
     let start = std.sys.Clock.now()
     let meta = Meta { id: "chatcmpl-$start-$serial", created: std.sys.Clock.wall().ns / 1000000000, model: model.clone() }
     let out = app.ask.Output {
         flags: app.ask.Flags {}, start: start, timeout: TIMEOUT_NS, quiet_reply: true,
         rich: false, color: false, interactive: false, spinner: false,
         wa_meta: .Some(Meta { id: meta.id.clone(), created: meta.created, model: meta.model.clone() }),
-        wa_stream: stream,
+        wa_stream: stream, wa_provisional: provisional,
     }
-    let .Ok(reply) = transfer(mut out, base, body) else { failed(out); return }
+    let initial = app.ask.receive(watcher,mut out,base,body,0)
+    let reply = match move initial {
+        .Ok(reply) => move reply,
+        .Err(_) => {
+            let .Some(refusal) = out.refused else { failed(out); return }
+            let handover = llm.engine.RefusalHandover.new(cfg,path)
+            let routed = handover.route(watcher,refusal,provider,model,base)
+            let route = match move routed {
+                .Ok(.Some(value)) => move value,
+                .Ok(.None) => { refusal_failed(mut out,meta,stream,refusal.text()); return },
+                .Err(message) => { refusal_failed(mut out,meta,stream,message); return },
+            }
+            meta.model = route.model.clone()
+            out.wa_meta = .Some(meta.clone())
+            out.wa_provisional = false
+            out.wa_pending.clear()
+            out.input = 0
+            out.output = 0
+            out.usage_measured = false
+            let .Ok(next) = completion_body(builder,route.model) else { failed(out); return }
+            let .Ok(reply) = app.ask.receive(watcher,mut out,route.base,next,0) else {
+                if out.refused is .Some(second) { refusal_failed(mut out,meta,stream,second.text()) } else { failed(out) }
+                return
+            }
+            move reply
+        },
+    }
+    if !valid_reply(out,reply) { failed(out); return }
     if !stream {
         app.serve.send(200, final(meta, reply.content, out.input, out.output, out.usage_measured))
         return
     }
-    if !delta(mut out, reply.content) { failed(out); return }
+    if !flush_deltas(mut out, reply.content) { failed(out); return }
     let _ = emit(2, chunk(meta, "", false, true))
+}
+
+
+test "compatibility buffering retains only growing delta boundaries without publishing" {
+    provide { image.Native } {
+        let out = app.ask.Output { flags: app.ask.Flags {}, start: 0, timeout: 1, rich: false, color: false,
+            interactive: false, spinner: false, wa_provisional: true }
+        assert observe_delta(mut out,"雪") && observe_delta(mut out,"雪") && observe_delta(mut out,"雪a")
+        assert out.wa_pending == [3,4] && out.written == 0 && out.seq == 0
+        assert !observe_delta(mut out,"x")
+    }
 }

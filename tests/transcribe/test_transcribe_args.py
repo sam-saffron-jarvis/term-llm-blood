@@ -139,9 +139,6 @@ def check(binary, root, server):
     )
     rejected("unsupported global flag", "--porcelain", "transcribe", file)
     session_path = root / "session-path-canary"
-    denied = rejected("unsupported global session path", f"--session-db={session_path}", "transcribe", file)
-    assert b"unsupported global flag for transcribe" in denied.stderr
-    assert b"session-path-canary" not in denied.stderr and not session_path.exists()
     rejected("invalid inherited boolean", "--no-session=perhaps", "transcribe", file)
     for label, args in (
         ("no operand", ()),
@@ -176,6 +173,9 @@ def check(binary, root, server):
         "--no-session", "transcribe", "--model", "other-model", file,
         "--provider=local", "--language", "--help", "--porcelain", "--timestamps=true",
     ), file, b"other-model", language=b"--help")
+    accepted("inherited session path is inert", (f"--session-db={session_path}", "transcribe", file,
+             "--porcelain"), file, b"configured-model")
+    assert not session_path.exists()
     accepted("explicit false booleans are not help or porcelain", (
         "transcribe", "--help=false", file, "--porcelain=false", "--language=ja",
     ), file, b"configured-model", language=b"ja", stderr=b"Transcribing fixture.WaV (audio/wav)...\n")

@@ -29,6 +29,7 @@ pub struct ChildRequest {
     pub board_tools: Vec<str> = [],
     pub instructions: str = "",
     pub resume: bool = false,
+    pub handover_resume: bool = false,
     pub history: str = "",
 }
 
@@ -43,6 +44,7 @@ pub struct ChildResult {
     pub started: bool = false,
     pub steering_ack: u64 = 0,
     pub history: str = "",
+    pub model_handover: Option<tools.agentdto.ModelHandover> = .None,
 }
 
 pub struct ChildSelection {
@@ -93,8 +95,12 @@ pub fn select_child(cfg: cmd.CliConfig, profile: agents.profile.AgentProfile, re
     }
     let selected = config.resolve_model(cfg, provider, model)?
     let key = llm.factory.provider_name(cfg, provider)
-    for rules in request.inherited_model_rules { let _ = child_model_rule(rules, key, selected)? }
-    let _ = child_model_rule(profile.allowed_models, key, selected)?
+    // A host-selected, previously committed handover retains its target
+    // across continuation. Ordinary admissions still check every ceiling.
+    if !request.resume || !request.handover_resume {
+        for rules in request.inherited_model_rules { let _ = child_model_rule(rules, key, selected)? }
+        let _ = child_model_rule(profile.allowed_models, key, selected)?
+    }
     let limit = if request.max_turns > 0 {
         std.num.min(request.max_turns, std.i64.MAX.to_u64()).to_i64()
     } else if profile.max_turns > 0 { profile.max_turns } else { 500 }
@@ -184,6 +190,7 @@ pub struct PrivateChild {
     pub route: str = "",
     pub max_turns: i64 = 0,
     pub history: str = "",
+    pub handover_resume: bool = false,
     pub approval_mode: str = "prompt",
     pub approval_user: str = "",
     pub depth: u64 = 0,
@@ -232,6 +239,7 @@ needs { mcp.Native } {
     let child = PrivateChild {
         agent: if request.agent.trim().is_empty() { "developer" } else { request.agent.trim().clone() },
         route: move route, max_turns: selection.max_turns, history: request.history.clone(),
+        handover_resume: request.resume && request.handover_resume,
         approval_mode: if request.approved_yolo || request.approval_mode == "yolo" { "yolo" }
             else { request.approval_mode.clone() },
         approval_user: request.approval_user.clone(),
@@ -259,14 +267,17 @@ priv struct ProcessStatus {
     turns: u64,
     steering_ack: u64 = 0,
     history: str = "",
+    model_switch: Option<tools.agentdto.ModelHandover> = .None,
 }
 
 priv fn child_status(op: str, handle: ChildHandle) -> Result<Option<ChildResult>,str> needs { mcp.Native } {
     let wire = process(op,handle.id,4*1024*1024)?
     if wire.is_empty() { return .Ok(.None) }
     let s = std.json.decode<ProcessStatus>(wire) catch { _ => return .Err("child status malformed; operation not retried") }
+    let provider = if s.model_switch is .Some(change) { change.to_provider.clone() } else { handle.provider.clone() }
+    let model = if s.model_switch is .Some(change) { change.to_model.clone() } else { handle.model.clone() }
     .Ok(.Some(ChildResult { status: s.status.clone(), started: s.started, turns: s.turns, output: s.output.clone(),
-        error: s.error.clone(), steering_ack: s.steering_ack, history: s.history.clone(), child_session: handle.session.clone(), provider: handle.provider.clone(), model: handle.model.clone() }))
+        error: s.error.clone(), steering_ack: s.steering_ack, history: s.history.clone(), child_session: handle.session.clone(), provider: move provider, model: move model, model_handover: s.model_switch.clone() }))
 }
 
 pub fn poll_child(mut handle: ChildHandle) -> Result<Option<ChildResult>,str> needs { mcp.Native } {

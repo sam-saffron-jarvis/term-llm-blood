@@ -365,7 +365,7 @@ class TestHelpAndCLIValidation(AskTestBase):
             self.assertEqual(sub.returncode, 0, f"ask --help failed: stderr={sub.stderr!r}")
             self.assertEqual(sub.stderr, b"", f"ask --help wrote to stderr: {sub.stderr!r}")
             sub_out = sub.stdout.decode("utf-8")
-            for token in ("--tools", "--max-turns", "--max-output-tokens", "--trace"):
+            for token in ("--tools", "--max-turns", "--max-output-tokens", "--provider"):
                 self.assertIn(token, sub_out)
 
             self.assertEqual(len(srv.requests), 0)

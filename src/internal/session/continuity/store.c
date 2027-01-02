@@ -19,7 +19,7 @@
 #define MAX_PACKET (128u * 1024u)
 #define FIELD(o, k) json_object_get((o), (k))
 #define STR(o, k) json_string_value(FIELD((o), (k)))
-extern sqlite3 *continuity_projection(const char *, const struct stat *, bool *);
+extern sqlite3 *continuity_projection(const char *, const struct stat *, bool *, const char *);
 
 static bool same(const char *a, const char *b) { return a && b && !strcmp(a, b); }
 static bool bounded(const char *s, size_t lim) { return s && strlen(s) <= lim; }
@@ -221,7 +221,7 @@ uint64_t term_continuity_checkpoint(const uint8_t *op, size_t op_n, const uint8_
     if (!missing && (json_object_size(doc) != 3 || json_integer_value(FIELD(doc, "version")) != 1 ||
                      !valid(old, id) || !STR(doc, "stamp")))
         goto done;
-    db = continuity_projection(absolute, &identity, &go);
+    db = continuity_projection(absolute, &identity, &go, id);
     if (!db)
         goto done;
     error = "continuity stale";

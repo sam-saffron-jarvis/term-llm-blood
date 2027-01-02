@@ -25,7 +25,7 @@ class GptHelpTests(unittest.TestCase):
         self.assertTrue(proc.stdout, f"{label}: help wrote nothing to stdout")
         return proc.stdout
 
-    def test_chatgpt_visible_in_ask_chat_exec_help_without_network(self) -> None:
+    def test_provider_override_visible_without_network(self) -> None:
         with GPT() as g:
             for topic in COMMANDS:
                 for args in ((topic, "--help"), ("help", topic)):
@@ -33,9 +33,9 @@ class GptHelpTests(unittest.TestCase):
                         proc = g.run(*args, stdin=b"", timeout=12)
                         text = self.assert_help(proc, repr(args))
                         self.assertIn(
-                            b"chatgpt",
+                            b"--provider",
                             text.lower(),
-                            f"{args!r} help does not mention chatgpt:\n{text.decode('utf-8', 'replace')}",
+                            f"{args!r} help does not describe provider selection:\n{text.decode('utf-8', 'replace')}",
                         )
             self.assertEqual(g.gets, 0, "help contacted the proxy discovery endpoint")
             self.assertEqual(g.requests, [], "help posted to the proxy")
@@ -66,7 +66,7 @@ class GptHelpTests(unittest.TestCase):
                         with self.subTest(args=args):
                             proc = g.run(*args, stdin=b"", timeout=12)
                             text = self.assert_help(proc, repr(args))
-                            self.assertIn(b"chatgpt", text.lower())
+                            self.assertIn(b"--provider", text.lower())
 
             self.assertEqual(g.gets, 0, "help contacted the proxy discovery endpoint")
             self.assertEqual(g.requests, [], "help posted to the proxy")

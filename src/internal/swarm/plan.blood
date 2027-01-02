@@ -13,6 +13,7 @@ pub struct Args {
 }
 
 pub struct Assignment {
+    pub name: str = "",
     pub agent: str,
     pub model: str = "",
     pub prompt: str,
@@ -78,47 +79,51 @@ priv fn select_tools(declared: Option<Vec<str>>, override_tools: Option<Vec<str>
         for name in names.view_of() { copy.push(name.clone()) }
         return .Ok(move copy)
     }
-    if declared is .Some(names) {
-        let copy: Vec<str> = []
-        for name in names.view_of() { copy.push(name.clone()) }
-        return .Ok(move copy)
-    }
     .Ok(["board_read", "board_post"])
 }
 
-pub fn expand(assignments: [Assignment], fallback: str) -> Result<Vec<Member>, str> {
-    if assignments.is_empty() { return .Err("swarm must contain at least one assignment") }
-    let total: i64 = 0
+priv fn member_name_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 32 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn expand(assignments: [Assignment], fallback: str, static_manifest: bool = false) -> Result<Vec<Member>, str> {
+    let prefix = if static_manifest { "swarm manifest static subset: " } else { "" }
+    if assignments.is_empty() { return .Err("${prefix}swarm must contain at least one assignment") }
     let row: u64 = 0
-    // Validate the whole roster and bound aggregate size before expanding it.
+    let members: Vec<Member> = []
+    let taken: Set<str> = Set.new()
     for item in assignments {
         row += 1
         if !agents.registry_name(item.agent) || item.agent.starts_with("@") || app.ask.flag_trim_space(item.agent) != item.agent {
-            return .Err("swarm assignment $row: invalid agent name ${std.json.encode(item.agent)}")
+            return .Err("${prefix}swarm assignment $row: invalid agent name ${std.json.encode(item.agent)}")
         }
-        if item.prompt.len() > 65536 {
-            return .Err("swarm assignment $row: prompt exceeds 64 KiB")
+        if item.prompt.len() > 65536 { return .Err("${prefix}swarm assignment $row: prompt exceeds 64 KiB") }
+        if app.ask.flag_trim_space(item.prompt).is_empty() { return .Err("${prefix}swarm assignment $row: prompt must not be blank") }
+        if item.count < 1 { return .Err("${prefix}swarm assignment $row: count must be positive") }
+        if item.count > 128 - members.len().to_i64() { return .Err("${prefix}swarm cannot exceed 128 members") }
+        if !item.name.is_empty() {
+            let quoted = std.json.encode(item.name)
+            let lower = std.text.lower(item.name)
+            if lower == "system" || lower == "parent" || lower == "all" {
+                return .Err("swarm assignment $row: name $quoted is reserved")
+            }
+            if !member_name_valid(item.name) { return .Err("swarm assignment $row: name $quoted must start with a letter and use at most 32 letters, digits, - or _") }
+            if item.count != 1 { return .Err("swarm assignment $row: a named member cannot have a count") }
         }
-        if app.ask.flag_trim_space(item.prompt).is_empty() {
-            return .Err("swarm assignment $row: prompt must not be blank")
-        }
-        if item.count < 1 {
-            return .Err("swarm assignment $row: count must be positive")
-        }
-        if item.count > 128 - total { return .Err("swarm cannot exceed 128 members") }
-        total += item.count
-    }
-
-    let members: Vec<Member> = []
-    for item in assignments {
         let model = app.ask.flag_trim_space(item.model)
-        let selector = if model.is_empty() { fallback.clone() } else { model }
-        let i: i64 = 0
-        while i < item.count {
+        let selector = if model.is_empty() { fallback } else { model }
+        for _ in 0..item.count.to_u64() {
             let n = members.len() + 1
-            let id = if n < 10 { "w0$n" } else { "w$n" }
+            let id = if !item.name.is_empty() { item.name.clone() } else if n < 10 { "w0$n" } else { "w$n" }
+            if !taken.insert(std.text.ascii_lower_str(id)) {
+                return .Err("swarm assignment $row: member name ${std.json.encode(id)} is already in use")
+            }
             members.push(Member { id: id, agent: item.agent.clone(), selector: selector.clone(), prompt: item.prompt.clone() })
-            i += 1
         }
     }
     .Ok(members)
@@ -142,13 +147,7 @@ pub fn swarm_plan(opts: Args) -> Result<Plan, str> needs { Native } {
         (inline, .None)
     }
     let tools = select_tools(declared, opts.tools)?
-    let members = match expand(assignments.view_of(), app.ask.flag_trim_space(opts.selector)) {
-        .Ok(value) => move value,
-        .Err(message) => {
-            if !opts.file.is_empty() { return .Err("swarm manifest static subset: $message") }
-            return .Err(message)
-        },
-    }
+    let members = expand(assignments.view_of(), app.ask.flag_trim_space(opts.selector), !opts.file.is_empty())?
     .Ok(Plan { members: members, tools: tools })
 }
 
@@ -173,4 +172,16 @@ test "swarm tools reject invalid declarations even with an override" {
     let .Ok(disabled) = swarm_tools(" none ") else { assert false; return }
     assert disabled.is_empty()
     assert select_tools(.Some(["unknown"]), .Some(disabled)) is .Err(_)
+}
+
+test "swarm names share one case-insensitive roster and reserve host authors" {
+    let named = Assignment { name: "Err_1", agent: "developer", prompt: "errors" }
+    let unnamed = Assignment { agent: "developer", prompt: "inputs" }
+    let roster = expand([named.clone(), unnamed.clone()], "").value()?
+    assert roster[0].id == "Err_1" && roster[1].id == "w02"
+    for name in ["aLL", "Parent", "system", "0bad", "bad.name", "err_1", "abcdefghijklmnopqrstuvwxyz1234567"] {
+        assert expand([named.clone(), Assignment { name: name.clone(), agent: "developer", prompt: "other" }], "").is_err()
+    }
+    assert expand([Assignment { name: "w02", agent: "developer", prompt: "first" }, unnamed], "").is_err()
+    assert expand([Assignment { name: "yes", agent: "developer", prompt: "first", count: 2 }], "").is_err()
 }

@@ -52,75 +52,24 @@ static int count(const char *s, int *v) {
     *v = atoi(s);
     return 0;
 }
-static const Handler *parse(Mem *m, json_t *args, json_t *opts, const char **dbpath) {
-    const char *pos[3];
-    size_t n = 0;
-    int literal = 0;
-    size_t i;
-    json_t *item;
-    json_array_foreach(args, i, item) {
-        const char *s = json_string_value(item);
-        if (!s)
-            return NULL;
-        if (!literal && !strcmp(s, "--")) {
-            literal = 1;
-            continue;
-        }
-        if (literal || strncmp(s, "--", 2)) {
-            if (n == 3 || blank(s))
-                return NULL;
-            pos[n++] = s;
-            continue;
-        }
-        s += 2;
-        size_t len = strcspn(s, "=");
-        if (len == 0 || len > 32 || len != strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789-"))
-            return NULL;
-        char key[33], token[36];
-        memcpy(key, s, len);
-        key[len] = 0;
-        snprintf(token, sizeof(token), " %s ", key);
-        if (json_object_get(opts, key))
-            return NULL;
-        const char *v = "1";
-        if (strstr(" json dry-run preview-decay delete touch decay freshness recency no-path "
-                   "no-decay bm25-only ",
-                   token)) {
-            if (s[len])
-                return NULL;
-        } else if (s[len])
-            v = s + len + 1;
-        else {
-            v = json_string_value(json_array_get(args, ++i));
-            if (!v || !strncmp(v, "--", 2))
-                return NULL;
-        }
-        if (json_object_set_new(opts, key, json_string(v)))
-            return NULL;
-    }
-    if (!n)
-        return NULL;
-    int group = !strcmp(pos[0], "fragments") || !strcmp(pos[0], "insights");
-    if (group && n < 2)
-        return NULL;
-    char name[64];
-    if (snprintf(name, sizeof(name), "%s%s%s", pos[0], group ? " " : "", group ? pos[1] : "") >=
-        (int)sizeof(name))
-        return NULL;
+static const Handler *read_options(Mem *m, json_t *request, json_t *opts, const char **dbpath) {
+    const char *name = mm_s(request, "op");
+    const char *arg = mm_s(request, "arg");
     const Handler *h = NULL;
-    for (i = 0; i < sizeof(handlers) / sizeof(*h); i++)
+    for (size_t i = 0; i < sizeof(handlers) / sizeof(*handlers); i++)
         if (!strcmp(name, handlers[i].op))
             h = &handlers[i];
-    if (!h || n != (size_t)(1 + group + h->positional))
+    if (!h || (h->positional ? blank(arg) : *arg))
         return NULL;
     m->op = h->op;
-    m->arg = h->positional ? pos[n - 1] : "";
+    m->arg = arg;
     m->limit = h->limit;
     m->tokens = 500;
     m->half = 30;
     m->confidence = .5;
     m->min_conf = .1;
     const char *key;
+    json_t *item;
     json_object_foreach(opts, key, item) {
         char flag[36];
         snprintf(flag, sizeof(flag), " %s ", key);
@@ -526,8 +475,8 @@ static void ensure_wal(sqlite3 *db) {
     db_exec(db, "PRAGMA synchronous=NORMAL;");
 }
 uint64_t term_memory_command(const uint8_t *input, size_t len) {
-    json_t *args = json_loadb((const char *)input, len, 0, NULL), *opts = json_object(),
-           *result = NULL;
+    json_t *args = json_loadb((const char *)input, len, 0, NULL), *result = NULL;
+    json_t *opts = json_object_get(args, "flags");
     int rc = 1, needs_wal = 0;
     Mem m = {0};
     char stamp[48];
@@ -539,9 +488,9 @@ uint64_t term_memory_command(const uint8_t *input, size_t len) {
     snprintf(stamp + 19, sizeof(stamp) - 19, ".%09ldZ", t.tv_nsec);
     m.now = stamp;
     const char *path = NULL;
-    if (!json_is_array(args) || !opts)
+    if (!json_is_object(args) || !json_is_object(opts))
         goto out;
-    const Handler *h = parse(&m, args, opts, &path);
+    const Handler *h = read_options(&m, args, opts, &path);
     if (!h)
         goto out;
     if (open_store(&m, path, h->call == mm_add || h->call == mm_iadd,
@@ -562,6 +511,5 @@ out:
         sqlite3_close(m.db);
     json_decref(result);
     json_decref(args);
-    json_decref(opts);
     return rc;
 }

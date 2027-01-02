@@ -8,6 +8,7 @@ pub struct SwarmContext {
     pub settings: agents.profile.RunSettings = agents.profile.RunSettings {},
     pub store_path: str = "",
     pub admitted: bool = false,
+    pub restricted: bool = false,
 }
 
 priv struct SwarmActiveMember {
@@ -39,7 +40,12 @@ pub fn swarm_limit(ctx: SwarmContext) -> u64 {
 pub fn swarm_roster(roster: str, limit: u64) -> str {
     if limit == 0 || roster.len() < 2 || !roster.ends_with("]") { return roster.clone() }
     let comma = if roster == "[]" { "" } else { "," }
-    "${roster[..roster.len()-1]}$comma{\"name\":\"swarm.run\",\"description\":\"\",\"inputSchema\":{},\"swarmLimit\":$limit}]"
+    let out = "${roster[..roster.len()-1]}$comma{\"name\":\"swarm.run\",\"description\":\"\",\"inputSchema\":{},\"swarmLimit\":$limit}"
+    for op in ["list", "read", "post"] {
+        out.push(",{\"name\":\"swarm.$op\",\"description\":\"\",\"inputSchema\":{}}")
+    }
+    out.push("]")
+    out
 }
 
 priv fn swarm_invalid(message: str) -> str { "invalid_swarm: $message" }
@@ -53,12 +59,13 @@ pub fn swarm_error_wire(error: str) -> str {
         let end = safe.floor_char_boundary(std.num.min(safe.len(), 4089))
         return "{\"error\":${std.json.encode(safe[..end])}}"
     }
-    let code = if error == "permission_denied" { error.clone() } else { "outcome_unknown" }
+    let code = if error == "permission_denied" || error.starts_with("permission_denied: ") { error.clone() } else { "outcome_unknown" }
     "{\"error\":${std.json.encode(code)}}"
 }
 
-pub fn swarm_start(mut run: SwarmRun, cfg: cmd.CliConfig, ctx: SwarmContext, args: str, wall_ms: u64 = 0) -> Result<bool,str>
+pub fn swarm_start(mut run: SwarmRun, mut boards: swarm.BoardHistory, cfg: cmd.CliConfig, ctx: SwarmContext, args: str, wall_ms: u64 = 0) -> Result<bool,str>
 needs { Native, swarm.Native, agents.profile.Native, std.sys.Env, std.sys.Random } {
+    if ctx.restricted { return .Err("permission_denied: swarm.run is not available on this turn") }
     let limit = swarm_limit(ctx)
     if limit == 0 { return .Err("permission_denied") }
     if !run.id.is_empty() { return .Err("A swarm is already bound to this callback") }
@@ -89,8 +96,10 @@ needs { Native, swarm.Native, agents.profile.Native, std.sys.Env, std.sys.Random
         let _ = swarm.board_close(fd)
         return .Err(move message)
     }
+    let id = "swarm_${std.enc.base32_str(bits.view_of(), .StandardNoPad)}"
+    boards.start(id, ctx.request.parent_session, fd, plan.label, plan.members.view_of())
     run = SwarmRun {
-        id: "call_${std.enc.base32_str(bits.view_of(), .StandardNoPad)}", plan: move plan,
+        id: move id, plan: move plan,
         parallel: parallel, prepared: move prepared, fd: fd, wall_ms,
     }
     .Ok(true)
@@ -171,7 +180,7 @@ priv fn swarm_terminal(mut run: SwarmRun, ctx: SwarmContext, worker: SwarmActive
 
 // A positive observation drives an invocation. The caller retains this state
 // across yields and never gives the guest a way to choose or replay a handle.
-pub fn swarm_poll(mut run: SwarmRun, cfg: cmd.CliConfig, ctx: SwarmContext, deadline_ms: u64 = 0) -> Result<Option<str>,str>
+pub fn swarm_poll(mut run: SwarmRun, mut boards: swarm.BoardHistory, cfg: cmd.CliConfig, ctx: SwarmContext, deadline_ms: u64 = 0) -> Result<Option<str>,str>
 needs { mcp.Native, session.Native, swarm.Native, std.sys.Random, std.sys.Clock } {
     if run.id.is_empty() || run.fd < 0 { return .Err("missing or settled swarm callback; do not retry") }
     if swarm_limit(ctx) == 0 { return .Err("permission_denied") }
@@ -205,8 +214,9 @@ needs { mcp.Native, session.Native, swarm.Native, std.sys.Random, std.sys.Clock 
         }
     }
     if run.results.len() != run.plan.members.len() { return .Ok(.None) }
-    let posts: Option<u64> = if run.plan.tools.contains("board_post") { .Some(swarm.board_post_count(run.fd)?) } else { .None }
+    let posts = swarm.board_post_count(run.fd)?
     let receipt = swarm.code_receipt(run.id, run.plan.members.view_of(), run.results.view_of(), posts)?
+    boards.finish(run.id)
     let _ = swarm.board_close(run.fd)
     run.fd = -1
     .Ok(.Some("{\"value\":$receipt}"))
@@ -227,7 +237,7 @@ pub fn swarm_commit(ctx: SwarmContext, ids: [str]) -> () needs { session.Native 
     for id in ids { let _ = session.collect_agent_run(ctx.store_path, ctx.request.parent_session, id, 1) }
 }
 
-pub fn swarm_stop(mut run: SwarmRun, ctx: SwarmContext) -> () needs { mcp.Native, session.Native, swarm.Native } {
+pub fn swarm_stop(mut run: SwarmRun, mut boards: swarm.BoardHistory, ctx: SwarmContext) -> () needs { mcp.Native, session.Native, swarm.Native } {
     for i in 0..run.workers.len() {
         let worker = run.workers[i].clone()
         app.serve.childlifecycle.cancel_child(mut worker.handle)
@@ -240,6 +250,22 @@ pub fn swarm_stop(mut run: SwarmRun, ctx: SwarmContext) -> () needs { mcp.Native
             let _ = swarm_record(ctx, record)
         }
     }
-    if run.fd >= 0 { let _ = swarm.board_close(run.fd) }
+    if run.fd >= 0 {
+        boards.finish(run.id)
+        let _ = swarm.board_close(run.fd)
+    }
     run = SwarmRun {}
+}
+
+priv fn swarm_board_call(boards: swarm.BoardHistory, ctx: SwarmContext, req: BridgeCallback) -> Result<Option<str>,str>
+needs { swarm.Native } {
+    if swarm_limit(ctx) == 0 { return .Ok(.Some(swarm_error_wire("permission_denied"))) }
+    let op = req.name[6..]
+    if ctx.restricted && op == "post" {
+        return .Ok(.Some(r#"{"error":"permission_denied: this host lifecycle turn cannot steer child work"}"#))
+    }
+    match boards.call(ctx.request.parent_session, op, req.args) {
+        .Ok(raw) => .Ok(.Some("{\"value\":$raw}")),
+        .Err(message) => .Ok(.Some(swarm_error_wire(swarm_invalid(message)))),
+    }
 }

@@ -750,8 +750,10 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         json_t *output_tokens = json_object_get(in, "output_tokens");
         json_t *owner = json_object_get(in, "agent");
         json_t *start = json_object_get(in, "conversation_start");
+        json_t *change = json_object_get(in, "model_switch");
         time_grounded = start != NULL;
-        if (json_object_size(in) != (size_t)((append ? 14 : 12) + time_grounded) ||
+        if (json_object_size(in) != (size_t)((append ? 14 : 12) + time_grounded + (change != NULL)) ||
+            (change && (!json_is_string(change) || !json_string_length(change) || json_string_length(change) > 65536)) ||
             (start && (!json_is_string(start) || !json_string_length(start) || json_string_length(start) > 256)) ||
             !json_is_string(id) || !json_is_string(owner) ||
             (append ? (!json_string_length(id) || json_string_length(owner) ||
@@ -808,10 +810,8 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
                     goto done;
             }
             go_store = db_table(db,"schema_version")==1;
-            bool go_search = go_store && !strcmp(operation->name, "search");
             if(go_store){
-                if (db_current(db, "sessions") || db_objects_match(db, "sessions") ||
-                    (!unsent_op && !worktree_op && !tree_op && !recall && !agent_op && !goal_op && !share_op && !write && !inspect && !go_search && db_projection(db)))
+                if (db_current(db, "sessions") || db_objects_match(db, "sessions"))
                     goto done;
                 named=true;
             }else if(recall || agent_op || !verify_store(db,&named))goto done;
@@ -826,10 +826,20 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             if (!same_file(absolute, &identity) || !open_db(absolute, true, &db) ||
                 !same_file(absolute, &identity) || !sql(db, "BEGIN IMMEDIATE") ||
                 (created && (go_store ? db_fresh(db, "sessions") != 0 : !init_store(db))) ||
-                (go_store ? (db_current(db, "sessions") != 0 || db_shape(db, "sessions") != 0 ||
-                             (!(agent_op || goal_op || share_op || worktree_op || unsent_op) && db_projection(db) != 0))
+                (go_store ? (db_current(db, "sessions") != 0 || db_shape(db, "sessions") != 0)
                           : !verify_store(db, &named)))
                 goto done;
+            if (go_store && !(agent_op || goal_op || share_op || worktree_op || unsent_op)) {
+                int proj_rc;
+                if (operation->kind == SESSION_RESERVE || (operation->kind == SESSION_SAVE && create)) {
+                    proj_rc = db_projection_empty(db);
+                } else if (operation->kind == SESSION_BRANCH || operation->kind == SESSION_CONTINUITY_BRANCH) {
+                    proj_rc = db_projection_for_id(db, json_string_value(json_object_get(in, "source_id")));
+                } else {
+                    proj_rc = db_projection_for_id(db, json_string_value(json_object_get(in, "id")));
+                }
+                if (proj_rc != 0) goto done;
+            }
             if (unsent_op) {
                 sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 1024u * 1024u);
                 result = session_unsent(db, operation->name, in, go_store, reply.cap - 1);
@@ -886,18 +896,28 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             if (recovery_show && sqlite3_create_function_v2(db, "blood_continuity_present", 1,
                     SQLITE_UTF8 | SQLITE_DIRECTONLY, absolute, continuity_present, NULL, NULL, NULL) != SQLITE_OK)
                 goto done;
+            if (go_store) {
+                int proj_rc = !strcmp(legacy_op, "list")
+                    ? db_projection_for_list(db, in)
+                    : db_projection_for_show(db, json_string_value(json_object_get(in, "selector")), recovery_show);
+                if (proj_rc != 0) goto done;
+            }
             result = session_read(db, legacy_op, in, reply.cap - 1, &err, named);
             if (result && go_store && (recovery_show || !strcmp(legacy_op, "show"))) {
                 const char *id = json_string_value(json_object_get(json_object_get(result, "session"), "id"));
                 json_t *start = id ? session_start_read(db, id) : NULL;
                 if (start && json_object_set_new(result, "conversation_start", start)) goto done;
+                if (!session_refusal_project(db, id, json_object_get(result, "turns"))) goto done;
             }
         }
     }
 
     bool branch = operation->kind == SESSION_BRANCH || operation->kind == SESSION_CONTINUITY_BRANCH;
+    const char *marker = operation->kind == SESSION_SAVE || operation->kind == SESSION_APPEND
+        ? json_string_value(json_object_get(in, "model_switch")) : NULL;
     if (!result || (write && go_store && !agent_op && !goal_op && !share_op && !worktree_op && !unsent_op &&
                     db_flush_with_start(db, agent, (branch || time_grounded) ? in : NULL, result, branch)) ||
+        (marker && go_store && db_switch_write(db, json_string_value(json_object_get(result, "id")), marker)) ||
         (branch && !branch_record(db, in, result, go_store)) || (write && !bounded_file(db))) goto done;
     /* Check encoding and size before committing a write; never retry it. */
     if (json_dump_callback(result, append_reply, &reply, JSON_COMPACT | (agent_op ? JSON_ENCODE_ANY : 0)) != 0) {
@@ -933,13 +953,14 @@ done:
 
 /* Continuity reads precisely the broker's verified private/offline projection.
  * No migration, attaching another DB, or new schema objects on disk. */
-sqlite3 *continuity_projection(const char *path, const struct stat *identity, bool *go) {
+sqlite3 *continuity_projection(const char *path, const struct stat *identity, bool *go,
+                               const char *id) {
     sqlite3 *db = NULL;
     bool named = false;
     if (!open_db(path, false, &db) || !same_file(path, identity) || !sql(db, "BEGIN"))
         goto failed;
     *go = db_table(db, "schema_version") == 1;
-    if (*go ? db_projection(db) != 0 : !verify_store(db, &named)) goto failed;
+    if (*go ? db_projection_for_id(db, id) != 0 : !verify_store(db, &named)) goto failed;
     return db;
 failed:
     close_db(db);

@@ -178,7 +178,7 @@ class Retry(unittest.TestCase):
             # One command's tool rounds share a prompt-cache routing ID.
             self.assertEqual(first['session_id'], second['session_id'])
             discovery, = g.get_headers
-            self.assertNotIn('x-term-llm-proxy-capabilities', discovery)
+            self.assertIn('on-refusal', discovery['x-term-llm-proxy-capabilities'].split(', '))
             self.assertNotIn('chatgpt-account-id', discovery)
             self.assertNotIn('session_id', discovery)
 

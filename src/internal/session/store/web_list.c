@@ -20,7 +20,7 @@ json_t *db_web_list(sqlite3 *db) {
         " COALESCE(NULLIF(trim(name),''),NULLIF(trim(generated_short_title),''),"
         " NULLIF(trim(summary),''),'') AS title,"
         " db_timestamp(created_at) AS created,db_timestamp(updated_at) AS updated,"
-        " COALESCE(user_turns,0) AS user_turns"
+        " COALESCE(user_turns,0) AS user_turns,transcript_rev"
         " FROM main.sessions WHERE COALESCE(archived,0)=0 AND parent_id IS NULL"
         " ORDER BY rtrim(updated,'Z') DESC,number DESC,id DESC LIMIT 100"
         ") SELECT r.id,r.number,r.provider,r.model,r.title," WEB_MS("r.created") "," WEB_MS(
@@ -29,8 +29,9 @@ json_t *db_web_list(sqlite3 *db) {
                          "  (SELECT count(*) FROM main.messages AS m WHERE m.session_id=r.id"
                          "   AND m.role='user' AND COALESCE(m.compaction_tail,0)=0)),"
                          " (SELECT m.response_id FROM main.messages AS m"
-                         "  WHERE m.session_id=r.id AND m.role='assistant'"
-                         "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1)"
+                         "  WHERE m.session_id=r.id AND (m.role='assistant' OR (m.role='event' AND "
+                         "  CASE WHEN json_valid(m.text_content) THEN m.text_content->>'strategy' END='refusal'))"
+                         "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1),r.transcript_rev"
                          " FROM recent AS r ORDER BY rtrim(r.updated,'Z') DESC,r.number DESC,r.id DESC";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
@@ -41,12 +42,12 @@ json_t *db_web_list(sqlite3 *db) {
     if (rows) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             json_t *row =
-                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s}", "id", web_column_text(stmt, 0),
+                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I}", "id", web_column_text(stmt, 0),
                           "number", (json_int_t)sqlite3_column_int64(stmt, 1), "provider",
                           web_column_text(stmt, 2), "model", web_column_text(stmt, 3), "title",
                           web_column_text(stmt, 4), "created", (json_int_t)sqlite3_column_int64(stmt, 5),
                           "updated", (json_int_t)sqlite3_column_int64(stmt, 6), "count",
-                          (json_int_t)sqlite3_column_int64(stmt, 7), "last", web_column_text(stmt, 8));
+                          (json_int_t)sqlite3_column_int64(stmt, 7), "last", web_column_text(stmt, 8), "revision", (json_int_t)sqlite3_column_int64(stmt, 9));
             if (!row || json_array_append_new(rows, row) != 0) {
                 rc = SQLITE_ERROR;
                 break;

@@ -2,7 +2,6 @@ namespace session
 
 priv struct CliArgs {
     command: str = "list",
-    help: bool = false,
     limit: i64 = 20,
     provider: str = "",
     mode: str = "",
@@ -10,114 +9,6 @@ priv struct CliArgs {
     json: bool = false,
     export_path: Option<str> = .None,
     include_audio: bool = false,
-}
-
-priv fn cli_help(command: str) -> str {
-    let usage = match command {
-        "list" => "Usage: term-llm sessions list [--limit N] [--provider NAME] [--mode ask|chat|exec]\n",
-        "show" => "Usage: term-llm sessions show [--json[=BOOL]] <number|#number|id|prefix>\n",
-        "search" => "Usage: term-llm sessions search <query...>\n",
-        "export" => "Usage: term-llm sessions export <number|#number|id|prefix> [path]\n\nWrites a new private Markdown file (default: session-<number>.md), or HTML for .html/.htm.\n  --include-system[=BOOL]\n  --include-reasoning[=BOOL]\n  --include-raw-reasoning[=BOOL]\n  --include-audio[=BOOL]\n  These flags are accepted for compatibility; the local store saves none of these fields.\n  --                  Treat remaining arguments as operands\n",
-        _ => return cmd.cli_help("sessions"),
-    }
-    "$usage\n  --session-db PATH    Override the session database path (default: $$XDG_DATA_HOME/term-llm/sessions.db)\n  --no-session        Disable session storage even if a path is provided\n  -h, --help          Show help without opening configuration or storage\n\nCompleted ask/chat turns save visible dialogue and attempted tool names.\nDo not include secrets in visible dialogue.\n"
-}
-
-priv fn cli_bool_flag(key: str, value: str) -> Result<bool, str> {
-    if session_bool(value) is .Some(enabled) { .Ok(enabled) } else { .Err("invalid boolean for $key") }
-}
-
-priv fn cli_export_flag(key: str) -> bool {
-    key == "--include-system" || key == "--include-reasoning" ||
-        key == "--include-raw-reasoning" || key == "--include-audio"
-}
-
-priv fn cli_parse(args: [str]) -> Result<CliArgs, str> {
-    let out = CliArgs {}
-    let i: u64 = 0
-    if !args.is_empty() {
-        let first = args[0]
-        if first == "list" || first == "show" || first == "search" || first == "export" {
-            out.command = first.clone()
-            i += 1
-        }
-    }
-    let positional_only = false
-    let have_operand = false
-    while i < args.len() {
-        let arg = args[i]
-        i += 1
-        if !positional_only && arg == "--" {
-            positional_only = true
-            continue
-        }
-        if positional_only || !arg.starts_with("-") || arg == "-" {
-            if out.command == "list" { return .Err("unexpected sessions argument; use term-llm sessions --help") }
-            if have_operand {
-                if out.command == "show" { return .Err("sessions show requires exactly one selector") }
-                if out.command == "export" {
-                    if out.export_path is .Some(_) { return .Err("sessions export accepts only one selector and an optional path") }
-                    out.export_path = .Some(arg.clone())
-                    continue
-                }
-                out.operand.push(" ")
-            }
-            out.operand.push(arg)
-            have_operand = true
-            continue
-        }
-        if arg == "--help" || arg == "-h" {
-            out.help = true
-            if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") { out.command = "" }
-            return .Ok(move out)
-        }
-        let eq = arg.find("=") ?? arg.len()
-        let key = arg[..eq]
-        let attached = eq < arg.len()
-        let json_flag = out.command == "show" && key == "--json"
-        if json_flag || (out.command == "export" && cli_export_flag(key)) {
-            let enabled = if attached {
-                match cli_bool_flag(key, arg[eq + 1..arg.len()]) {
-                    .Ok(value) => value,
-                    .Err(message) => return .Err(message),
-                }
-            } else { true }
-            if json_flag { out.json = enabled }
-            if key == "--include-audio" { out.include_audio = enabled }
-            continue
-        }
-        if out.command != "list" || (key != "--limit" && key != "--provider" && key != "--mode") {
-            return .Err("unsupported sessions option; use term-llm sessions --help")
-        }
-        let value = if attached {
-            arg[eq + 1..arg.len()].clone()
-        } else {
-            if i == args.len() { return .Err("$key requires a value") }
-            // A split value can be spelled -- or --help without ending flags.
-            let next = args[i].clone()
-            i += 1
-            next
-        }
-        if key == "--limit" {
-            out.limit = app.ask.flag_parse_int(value) ?? 0
-            if out.limit < 1 || out.limit > 100 { return .Err("--limit must be between 1 and 100") }
-        } else if key == "--provider" {
-            if value.len() > 256 { return .Err("--provider exceeds 256 bytes") }
-            out.provider = value
-        } else {
-            if value != "ask" && value != "chat" && value != "exec" { return .Err("--mode must be ask, chat or exec") }
-            out.mode = value
-        }
-    }
-    if out.command == "search" {
-        out.operand = app.ask.flag_trim_space(out.operand)
-        if out.operand.is_empty() || out.operand.len() > 512 { return .Err("sessions search requires a nonblank query of at most 512 bytes") }
-    } else if out.command == "show" {
-        if std.text.trim(out.operand).is_empty() || out.operand.len() > 512 { return .Err("sessions show requires one nonblank selector of at most 512 bytes") }
-    } else if out.command == "export" {
-        if std.text.trim(out.operand).is_empty() || out.operand.len() > 512 { return .Err("sessions export requires one nonblank selector of at most 512 bytes and accepts an optional path") }
-    }
-    .Ok(move out)
 }
 
 priv fn cli_rows(rows: [Hit], search: bool) -> str {
@@ -299,13 +190,23 @@ priv fn cli_export_visible(detail: VisibleDetail, parsed: CliArgs) -> u8 needs {
     }
 }
 
-pub fn run_sessions(args: [str], options: Options, config_path_arg: str) -> u8
+pub fn run_sessions(command: str, args: Vec<str>, fs: cli.FlagSet, options: Options, config_path_arg: str) -> u8
 needs { Native, config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let parsed = match cli_parse(args) {
-        .Ok(value) => value,
-        .Err(message) => return cmd.cli_error(message),
+    let parsed = CliArgs {
+        command: command.clone(), json: cmd.flag_bool(fs, "json"), include_audio: cmd.flag_bool(fs, "include-audio"),
+        limit: if fs.changed("limit") { cmd.flag_int(fs, "limit") } else { 20 },
+        provider: cmd.flag_string(fs, "provider"), mode: cmd.flag_string(fs, "mode"),
+        operand: if command == "search" { std.text.join(args, " ").trim().clone() } else if args.is_empty() { "" } else { args[0].clone() },
+        export_path: if args.len() > 1 && command == "export" { .Some(args[1].clone()) } else { .None },
     }
-    if parsed.help { return cmd.print_cli(cli_help(parsed.command)) }
+    if parsed.limit < 1 || parsed.limit > 100 { return cmd.cli_error("--limit must be between 1 and 100") }
+    if parsed.provider.len() > 256 { return cmd.cli_error("--provider exceeds 256 bytes") }
+    if fs.changed("mode") && parsed.mode != "ask" && parsed.mode != "chat" && parsed.mode != "exec" {
+        return cmd.cli_error("--mode must be ask, chat or exec")
+    }
+    if command != "list" && (parsed.operand.trim().is_empty() || parsed.operand.len() > 512) {
+        return cmd.cli_error("sessions $command requires a nonblank selector or query of at most 512 bytes")
+    }
     if options.disabled { return cmd.cli_error("session storage is disabled") }
 
     let cfg_path = ""

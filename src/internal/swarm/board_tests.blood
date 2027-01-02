@@ -3,14 +3,14 @@ namespace swarm
 test "swarm board suffix follows the selected tools in order" {
     assert board_suffix("w01", "developer", 2, []) == ""
     let custom = board_suffix("w01", "developer", 2, ["counter"])
-    assert custom == "Swarm member ID: w01 (agent \"developer\"); 2 members total."
+    assert custom == "Your swarm name is w01 (agent \"developer\"); 2 members total."
     let read = board_suffix("w01", "developer", 2, ["board_read"])
-    assert read.contains("Use board_read for the roster and updates.")
+    assert read.contains("Use board_read for the roster and general updates.")
     assert !read.contains("board_post")
     let post = board_suffix("w01", "developer", 2, ["board_post"])
     assert post.contains("not secrets or final answers")
     assert !post.contains("board_read")
-    assert board_suffix("w01", "developer", 2, ["board_post", "board_read"]) == "$post\nUse board_read for the roster and updates. Do not wait for everyone: peers may be queued."
+    assert board_suffix("w01", "developer", 2, ["board_post", "board_read"]) == "$post\nUse board_read for the roster and general updates. Do not wait for everyone: peers may be queued."
 }
 
 test "swarm board rejects spoofed authors and malformed cursors" {
@@ -63,5 +63,30 @@ test "swarm board read replays without rewinding and rejected writes have no eff
         assert cursor == 2
         assert board_call_fd_until(watcher, fd, 2, readers, "board_read", r#"{"wait_ms":1}"#, mut cursor, 0) is .Ok(r#"{"posts":[],"more":false}"#)
         assert board_post_count(fd) is .Ok(1)
+    }
+}
+
+test "swarm inbox batches the last twenty and stops after fifty deliveries" {
+    provide { Native } {
+        let fd = board_open().value()?
+        defer { let _ = board_close(fd) }
+        let _ = seed_names(.Some(fd), ["author", "peer"], true).value()?
+        let input = r#"{"message":"peer: fixture","targets":[2]}"#
+        let _ = board_native("P", fd, input, 1).value()?
+        let _ = board_native("r", fd, "2", 0).value()?
+        assert take_inbox(.Some(fd), 2).value()?.is_empty()
+        for _ in 0..21 { assert board_native("P", fd, input, 1).value()?.contains(r#""peer":"queued""#) }
+        let batch = take_inbox(.Some(fd), 2).value()?
+        assert batch.len() == 1 && batch[0].provenance.posts.len() == 20
+        assert batch[0].text.contains("1 earlier posts that name you are not shown; use board_read from after=1.")
+        for _ in 1..50 {
+            assert board_native("P", fd, input, 1).value()?.contains(r#""peer":"queued""#)
+            assert take_inbox(.Some(fd), 2).value()?.len() == 1
+        }
+        assert board_native("P", fd, input, 1).value()?.contains("limit_reached")
+        assert take_inbox(.Some(fd), 2).value()?.is_empty()
+        close_inbox(.Some(fd), 2)
+        assert board_native("P", fd, input, 1).value()?.contains("finished")
+        assert board_post_count(fd) is .Ok(73)
     }
 }

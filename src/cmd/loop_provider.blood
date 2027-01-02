@@ -5,11 +5,14 @@ pub struct LoopRoute {
     pub model: str,
     pub system: str,
     pub max_output_tokens: i64,
+    pub provider: str = "ollama",
+    pub cfg: CliConfig = CliConfig {},
 }
 
 pub enum LoopTurn {
     Answer { text: str },
     Failed,
+    Refused { message: str },
     Fatal { message: str },
     Interrupted,
 }
@@ -81,17 +84,27 @@ priv fn loop_model(cfg: CliConfig, provider: str) -> Result<str,str> {
     .Ok(model)
 }
 
-pub fn loop_route(opts: LoopOptions, path: str) -> Result<LoopRoute,str>
-needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+pub fn loop_route(opts: LoopOptions, path: str, watcher: std.sys.SignalWatcher) -> Result<LoopRoute,str>
+needs { config.Yaml, agents.profile.Native, image.Native, std.sys.Env, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let file = config.config_path(path)
     if file.is_empty() { return .Err(LOOP_CONFIG_ERROR) }
     let .Ok(input) = config.read_file(file, true) else { return .Err("cannot read loop configuration") }
     let .Some(snapshot) = input else { return .Err(LOOP_CONFIG_ERROR) }
+    let .Ok(cfg) = config.parse_config(snapshot) else { return .Err(LOOP_CONFIG_ERROR) }
+    let ask = config.config_command(cfg,"ask")
+    let name = llm.factory.provider_name(ask,opts.provider)
+    if name != "ollama" {
+        if !config.has_refusal_routes(ask.provider_json) { return .Err("loop supports only the ollama provider") }
+        let model = config.resolve_model(ask,opts.provider,"")?
+        if !llm.engine.refusal_provisional(ask,name,model) { return .Err("loop supports only the ollama provider") }
+        let base = if name == "chatgpt" { providers.chatgpt.base_with_watcher(file,watcher)? }
+            else { llm.factory.open(file,name,model,true)? }
+        return .Ok(LoopRoute { provider: name, model, base, system: opts.system.clone() ?? ask.ask_instructions.clone(),
+            max_output_tokens: opts.max_output_tokens, cfg: move ask })
+    }
     let .Ok(projection) = agents.profile.bundle_yaml("loop-config", snapshot) else { return .Err(LOOP_CONFIG_ERROR) }
     let base = loop_projected_origin(projection)?
-    // config.parse_config attaches the registry using this same snapshot. Do not
-    // consult config.config_loaded or the delegated/credentialed provider opener.
-    let .Ok(cfg) = config.parse_config(snapshot) else { return .Err(LOOP_CONFIG_ERROR) }
+    // The legacy direct route still uses the stricter projection of this snapshot.
     cfg.base_url = base
     let .Ok(effective) = config.load_effective(cfg, "", "") else { return .Err(LOOP_ORIGIN_ERROR) }
     let ask = config.config_command(effective, "ask")
@@ -99,7 +112,7 @@ needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
     .Ok(LoopRoute {
         base: ask.base_url.clone(), model: model,
         system: opts.system.clone() ?? ask.ask_instructions.clone(),
-        max_output_tokens: opts.max_output_tokens,
+        max_output_tokens: opts.max_output_tokens, cfg: move ask,
     })
 }
 
@@ -152,8 +165,8 @@ priv fn loop_receive_signal(watcher: std.sys.SignalWatcher) -> Option<LoopTurn> 
     .None
 }
 
-pub fn loop_turn(watcher: std.sys.SignalWatcher, route: LoopRoute, prompt: str) -> LoopTurn
-needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+pub fn loop_turn(watcher: std.sys.SignalWatcher, mut route: LoopRoute, path: str, prompt: str) -> LoopTurn
+needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if loop_receive_signal(watcher) is .Some(result) { return result }
     let body = match loop_request(route, prompt) {
         .Ok(value) => value,
@@ -167,7 +180,25 @@ needs { image.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sy
     let result = app.ask.receive(watcher, mut out, route.base, body, 1)
     // The receiver may itself have consumed the signal. Preserve that result,
     // and also reject a reply if cancellation arrived as the socket closed.
-    let classified = loop_receive_result(result)
+    let reply = if out.refused is .Some(refusal) {
+        if loop_receive_signal(watcher) is .Some(pending) { return pending }
+        let handover = llm.engine.RefusalHandover.new(route.cfg,path)
+        let selected = handover.route(watcher,refusal,route.provider,route.model,route.base)
+        match move selected {
+            .Ok(.Some(next)) => {
+                route.provider = next.provider.clone()
+                route.model = next.model.clone()
+                route.base = next.base.clone()
+                let .Ok(wire) = loop_request(route,prompt) else { return .Fatal { message: "cannot encode loop request" } }
+                let response = app.ask.receive(watcher,mut out,route.base,wire,1)
+                if out.refused is .Some(second) { return .Refused { message: second.text() } }
+                move response
+            },
+            .Ok(.None) => return .Refused { message: refusal.text() },
+            .Err(reason) => return .Refused { message: reason.clone() },
+        }
+    } else { move result }
+    let classified = loop_receive_result(reply)
     if classified is .Interrupted { return .Interrupted }
     if loop_receive_signal(watcher) is .Some(pending) { return pending }
     classified

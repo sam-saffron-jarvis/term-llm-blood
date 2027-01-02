@@ -101,7 +101,7 @@ def invalid_sets(fixture):
             # Check recognizable values directly; very short inputs (0, 1, etc.)
             # could be part of an unrelated static diagnostic such as a range.
             hidden = (value,) if len(value) >= 8 else ()
-            fixture.refused("set", key, value, hidden=hidden)
+            fixture.refused("set", "--", key, value, hidden=hidden)
 
 
 def invalid_gets(fixture):

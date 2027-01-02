@@ -19,6 +19,11 @@ static json_t *state_provider(json_t *in) {
     if (out && state_strings(out, in, fields, sizeof(fields) / sizeof(fields[0])) == 0) {
         if (!*js_text(out, "family"))
             json_object_set_new(out, "family", json_string("inference"));
+        json_t *client = json_object_get(in, "client");
+        if (json_object_size(client) && json_object_set(out, "client", client)) {
+            json_decref(out);
+            return NULL;
+        }
         return out;
     }
     json_decref(out);

@@ -3,6 +3,7 @@ namespace app.proxy
 priv struct BodyCapture {
     status: u64 = 502, kind: u64 = 0, bytes: u64 = 0, sent: bool = false,
     sample: std.bytes.Bytes = std.bytes.Bytes.new(),
+    refusal: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 priv fn stream_body(fd: std.os.Fd, mut state: BodyCapture, data: [u8]) -> bool needs { std.sys.Net, app.proxy.ledger.ProxyNative } {
     if data.len() == 0 { return true }
@@ -23,6 +24,43 @@ priv fn recv_upstream(peer:std.os.Fd,mut buf:std.bytes.Bytes,tls:bool,cap:u64) -
     buf.truncate(at+n)
     n
 }
+// Error bodies remain private except for a complete, bounded Responses refusal.
+priv fn receive_refusal(peer: std.os.Fd, mut buf: std.bytes.Bytes, head: http.ReplyHead, tls: bool) -> std.bytes.Bytes needs { std.sys.Net, app.proxy.ledger.ProxyNative } {
+    let limit: u64 = 65536
+    let body = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    loop {
+        match head.framing {
+            .Empty => return std.bytes.Bytes.new(),
+            .Sized {len} => {
+                if len > limit || buf.len() > len - body.len() { return std.bytes.Bytes.new() }
+                body.push_bytes(buf.view_of())
+                if body.len() == len { break }
+            },
+            .UntilClose => {
+                if buf.len() > limit - body.len() { return std.bytes.Bytes.new() }
+                body.push_bytes(buf.view_of())
+            },
+            .Chunked => {
+                let used = http.ChunkedDecoder.feed(mut decoder,buf.view_of(),mut body) catch { _ => return std.bytes.Bytes.new() }
+                if used != buf.len() || body.len() > limit { return std.bytes.Bytes.new() }
+                if decoder.is_done() { break }
+            },
+        }
+        buf.clear()
+        let n = recv_upstream(peer, mut buf, tls, 16384)
+        if n > 16384 { return std.bytes.Bytes.new() }
+        if n == 0 {
+            if head.framing is .UntilClose { break }
+            return std.bytes.Bytes.new()
+        }
+    }
+    let out = std.bytes.Bytes.zeroed(limit)
+    let n = app.proxy.ledger.ProxyNative.refusal_wire(body.view_of(), mut out.slice_mut(0,out.len()))
+    out.truncate(n)
+    out
+}
+
 priv fn stream_reply(fd: std.os.Fd, peer: std.os.Fd, wire: [u8], mut state: BodyCapture, tls:bool, head_only:bool, keep:bool) -> u64 needs { std.sys.Net, app.proxy.ledger.ProxyNative } {
     if app.proxy.ledger.ProxyNative.tune(fd.borrow().raw_fd(),11)==0 { state.status=499;return 0 }
     if tls {
@@ -39,7 +77,16 @@ priv fn stream_reply(fd: std.os.Fd, peer: std.os.Fd, wire: [u8], mut state: Body
     }
     let head = http.parse_reply_head(buf.view_of(),head_only) catch { http.BadReply { .. } => return 0 }
     let code=head.status.to_u64()
-    if code<200 || code>=300 { if code>=400 && code<=599 { state.status=code };return 0 }
+    if code < 200 || code >= 300 {
+        if code >= 400 && code <= 599 {
+            state.status = code
+            if !head_only && app.proxy.ledger.ProxyNative.native_state(9) != 0 {
+                buf.consume(head.body_start)
+                state.refusal = receive_refusal(peer, mut buf, head, tls)
+            }
+        }
+        return 0
+    }
     state.kind = app.proxy.listener.reply_mime(head)
     buf.consume(head.body_start)
     if head_only || code==204 {
@@ -85,7 +132,8 @@ pub fn transfer(fd: std.os.Fd, peer: std.os.Fd, wire: [u8],tls:bool,head_only:bo
             if (try std.sys.Net.send(fd,std.bytes.of_str(h))) is .Err {return 0}
             return result
         }
-        let _=reply(fd,if ok==0 {503} else {state.status},[],false,"",head_only)
+        let payload: [u8] = if ok == 0 { [] } else { state.refusal.view_of() }
+        let _=reply(fd,if ok==0 {503} else {state.status},payload,false,"",head_only)
         return 0
     }
     if result == 0 || ok == 0 || !app.proxy.listener.write_chunk(fd,[]) { return 0 }

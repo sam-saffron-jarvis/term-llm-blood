@@ -488,6 +488,8 @@ struct runtime_child {
     background_steer *steer;
     size_t used, allocated, text_len;
     uint64_t turns;
+    size_t committed_text;
+    json_t *model_handover;
     char *line, *text, *error, *history;
 };
 static struct runtime_child *runtime_children;
@@ -608,6 +610,7 @@ static void runtime_free(struct runtime_child *child)
     free(child->text);
     free(child->error);
     free(child->history);
+    json_decref(child->model_handover);
     free(child);
 }
 
@@ -783,7 +786,18 @@ static void runtime_line(struct runtime_child *child)
     } else if (kind && !strcmp(kind,"stats")) {
         json_int_t n = json_integer_value(json_object_get(event,"llm_calls"));
         if (n >= 0) child->turns = (uint64_t)n;
+    } else if (kind && !strcmp(kind,"attempt.discard")) {
+        child->text_len = child->committed_text;
+        if (child->text) child->text[child->text_len] = '\0';
+    } else if (kind && !strcmp(kind,"model.switch")) {
+        const char *strategy = tool_str(event,"strategy");
+        const char *to_model = tool_str(event,"to_model");
+        if (strategy && !strcmp(strategy,"refusal") && to_model && *to_model) {
+            json_decref(child->model_handover);
+            child->model_handover = json_incref(event);
+        }
     } else if (kind && !strcmp(kind,"child.history")) {
+        child->committed_text = child->text_len;
         json_t *history = json_object_get(event,"messages");
         char *checkpoint = json_is_array(history) ? json_dumps(history,JSON_COMPACT) : NULL;
         free(child->history);
@@ -1112,6 +1126,8 @@ uint64_t term_child_runtime(const uint8_t *op, size_t op_len, const uint8_t *pay
                     "output",child->done && child->text ? child->text : "","error",child->done && child->error ? child->error : "",
                     "turns",(json_int_t)child->turns,"history",child->done && child->history ? child->history : "",
                     "steering_ack",(json_int_t)steering_ack);
+                if (result && child->model_handover)
+                    json_object_set(result,"model_switch",child->model_handover);
                 char *wire = result ? json_dumps(result,JSON_COMPACT) : NULL;
                 n = runtime_reply(wire != NULL,wire ? wire : "cannot encode child result",out,cap);
                 if (wire && n && RUNTIME_OP("collect")) { *slot = child->next; runtime_free(child); }

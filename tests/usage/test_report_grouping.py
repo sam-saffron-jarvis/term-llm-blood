@@ -73,8 +73,8 @@ def check(binary):
         logs = root / "data" / "term-llm" / "usage"
         logs.mkdir(parents=True)
         repeated = row("2026-12-28T18:00:00Z", "zeta", "first-provider", (8, 3, 7, 9), 0.0625)
-        # Order models by instant, not by input order or local clock time.
-        # The first two rows record Dec 29 locally, although both are Dec 28 UTC.
+        # Order models by instant, not by input order or the recorded clock time.
+        # The first two rows record Dec 29, but both are Dec 28 in the local zone.
         shuffled = [
             row("2026-12-29T00:10:00+01:00", "alpha", "second-provider", (0, 0, 6, 11), 0.015625),
             row("2026-12-29T01:00:00+04:00", "", "middle-provider", (3, 7, 5, 2), 0.03125),
@@ -96,20 +96,19 @@ def check(binary):
             "daily": [
                 {
                     "date": "2026-12-28",
-                    **summary((66, 30, 49, 29), 174, 0.5, ["zeta", "alpha"]),
+                    **summary((69, 37, 60, 42), 208, 0.546875, ["zeta", "alpha", "middle-provider"]),
                     # Alpha has higher input + output despite zeta's higher all-token count.
                     "breakdown": [
-                        model_summary("alpha", (40, 20, 0, 2), 0.25),
+                        model_summary("alpha", (40, 20, 6, 13), 0.265625),
                         model_summary("zeta", (26, 10, 49, 27), 0.25),
+                        model_summary("middle-provider", (3, 7, 5, 2), 0.03125),
                     ],
                 },
                 {
                     "date": "2026-12-29",
-                    **summary((3, 9, 11, 14), 37, 0.0546875, ["middle-provider", "alpha"]),
+                    **summary((0, 2, 0, 1), 3, 0.0078125, None),
                     "breakdown": [
-                        model_summary("middle-provider", (3, 7, 5, 2), 0.03125),
                         model_summary("unknown", (0, 2, 0, 1), 0.0078125),
-                        model_summary("alpha", (0, 0, 6, 11), 0.015625),
                     ],
                 },
             ],

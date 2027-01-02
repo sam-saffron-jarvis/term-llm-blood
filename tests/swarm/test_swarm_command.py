@@ -32,6 +32,7 @@ with Chat(args=('@developer', '--yolo'), cols=120, rows=35, gap=0,
     wire = '\n'.join(str(message.get('content', '')) for message in first)
     marker = '/swarm — for the following user request only'
     assert wire.count(marker) == 1 and wire.index(marker) < wire.index(invocation), first
+    assert 'await swarm.post' in wire and 'Named assignments take no `count`' in wire, first
     assert 'Host concurrency: 50' in wire and '"ollama:fixture"' in wire, first
     run.send('Next turn.\r')
     run.expect('Second reply.')

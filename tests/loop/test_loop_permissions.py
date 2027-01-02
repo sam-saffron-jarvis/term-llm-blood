@@ -66,8 +66,9 @@ def check(binary):
         os.mkfifo(work / "read-pipe", 0o600)
 
         def run(label, done_path, *tail, prefix=()):
+            no_session = [] if "--no-session=false" in prefix else ["--no-session"]
             command = [
-                binary, *prefix, "loop", "-p", "ollama:fixture", "--no-session", "--no-search",
+                binary, *prefix, "loop", "-p", "ollama:fixture", *no_session, "--no-search",
                 "--max", "1", "--done-file", f"{done_path}:{MARKER.decode('ascii')}", *tail,
             ]
             try:

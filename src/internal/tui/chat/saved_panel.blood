@@ -81,8 +81,9 @@ needs { session.Native, std.sys.Env } {
     }
 }
 
-priv fn saved_restore(mut s: app.chat.State, detail: session.Detail) -> Result<bool,str>
-needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
+priv fn saved_restore(mut s: app.chat.State, ctx: CommandContext, detail: session.Detail) -> Result<bool,str>
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, config.Yaml, image.Native,
+    std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let id = detail.session.id.clone()
     if id == s.session_id {
         if !s.panel.is_empty() { saved_close(mut s) }
@@ -98,6 +99,13 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
         return .Err("Operational continuity requires restarting chat with --resume")
     }
     let history = app.chat.resume_history(detail.turns.view_of())
+    let has_switch = false
+    for msg in history { if msg.switched.is_some() { has_switch = true; break } }
+    if has_switch && (detail.session.provider != s.provider || detail.session.model != s.model) {
+        let model = llm.factory.provider_model(ctx.cfg, detail.session.provider, "", detail.session.model)?
+        let base = llm.factory.replace(ctx.watcher, ctx.path, detail.session.provider, model, ctx.cfg.base_url)?
+        app.chat.apply_handover_route(mut s, detail.session.provider, model, base)
+    }
     let edit = recall_seed(detail.turns.view_of())
     let number = detail.session.number
     app.chat.restore_saved(mut s, id, move history, move edit, detail.conversation_start)
@@ -107,8 +115,9 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
 }
 
 // The dispatcher uses the first Go Fields argument, not the entire tail.
-priv fn saved_resume_command(mut s: app.chat.State, selector: str)
-needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
+priv fn saved_resume_command(mut s: app.chat.State, ctx: CommandContext, selector: str)
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, config.Yaml, image.Native,
+    std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     if app.ask.input_is_blank(s.session_db) { s.notice = "Session storage is disabled."; return }
     if selector.is_empty() {
         match saved_hits(s.session_db, "") {
@@ -126,7 +135,7 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
         match session.session_resume(s.session_db, selector) {
             .Err(message) => s.notice = message.clone(),
             .Ok(detail) => {
-                if saved_restore(mut s, detail) is .Err(message) { s.notice = message.clone() }
+                if saved_restore(mut s, ctx, detail) is .Err(message) { s.notice = message.clone() }
             },
         }
     }
@@ -210,8 +219,9 @@ needs { session.Native, std.sys.Env } {
     }
 }
 
-priv fn saved_list_action(mut s: app.chat.State, preview: bool)
-needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
+priv fn saved_list_action(mut s: app.chat.State, ctx: CommandContext, preview: bool)
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, config.Yaml, image.Native,
+    std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let id = saved_selected_id(s.saved)
     if id.is_empty() { return }
     if !preview && id == s.session_id { saved_close(mut s); return }
@@ -225,15 +235,16 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
                 s.saved.limit = 0
                 s.saved.message = ""
                 s.panel = "saved-preview"
-            } else if saved_restore(mut s, detail) is .Err(message) {
+            } else if saved_restore(mut s, ctx, detail) is .Err(message) {
                 s.saved.message = message.clone()
             }
         },
     }
 }
 
-priv fn saved_key(mut s: app.chat.State, key: str)
-needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native } {
+priv fn saved_key(mut s: app.chat.State, ctx: CommandContext, key: str)
+needs { session.Native, mcp.Native, codemode.Native, swarm.Native, config.Yaml, image.Native,
+    std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     if s.saved.searching { saved_search_key(mut s, key); return }
     let preview = s.panel == "saved-preview"
     let tree = s.panel == "saved-tree"
@@ -268,16 +279,16 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
             if s.saved.selected >= s.saved.paths.len() { return }
             let id = s.saved.paths[s.saved.selected].id.clone()
             match session.session_resume(s.session_db, id) {
-                .Ok(detail) => { if saved_restore(mut s, detail) is .Err(message) { s.saved.message = message.clone() } },
+                .Ok(detail) => { if saved_restore(mut s, ctx, detail) is .Err(message) { s.saved.message = message.clone() } },
                 .Err(message) => s.saved.message = message.clone(),
             }
             return
         }
-        if !preview && !tree { saved_list_action(mut s, false); return }
+        if !preview && !tree { saved_list_action(mut s, ctx, false); return }
         // Restore/branch may clear the modal; own the snapshot across that mutation.
         if s.saved.detail.clone() is .Some(detail) {
             if preview {
-                if saved_restore(mut s, detail) is .Err(message) { s.saved.message = message.clone() }
+                if saved_restore(mut s, ctx, detail) is .Err(message) { s.saved.message = message.clone() }
             } else if s.saved.selected < detail.turns.len() {
                 let warning = session_change_warning(s)
                 if !warning.is_empty() { s.saved.message = warning.clone(); return }
@@ -317,7 +328,7 @@ needs { session.Native, std.sys.Env, mcp.Native, codemode.Native, swarm.Native }
             saved_refresh(mut s, query, preferred)
             return
         }
-        if key == "i" { saved_list_action(mut s, true); return }
+        if key == "i" { saved_list_action(mut s, ctx, true); return }
         if key == "/" || key == "<tab>" {
             s.saved.edit = app.chat.Edit { text: s.saved.query.clone(), pos: s.saved.query.len() }
             s.saved.searching = true

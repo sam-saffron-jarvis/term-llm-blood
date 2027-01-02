@@ -90,7 +90,7 @@ with Ask(args=('@test-manager', '--yolo'), turns=turns, files=files, start=.01, 
     assert not (names & (FAMILY | {'ask_user'})), names
     assert list(names)[-2:] == ['board_read', 'board_post'], names
     prompt = system(member)
-    assert '\n\nSwarm member ID: w01' in prompt and prompt.endswith('\n\n' + GUIDANCE), prompt
+    assert '\n\nYour swarm name is w01' in prompt and prompt.endswith('\n\n' + GUIDANCE), prompt
     assert 'blocked' in [m.get('tool_call_id') for m in member_after_denial['messages']]
     assert all(not any(m['role'] == 'user' and 'Do not launch this grandchild.' in m['content']
                        for m in req['messages']) for req in run.requests)

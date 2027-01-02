@@ -144,7 +144,7 @@ with Ask(args=ASK, tty=True, cwd='work', files={**FILES, 'work/image.png': PNG},
 ROLE = ('@developer', '--approval=prompt', '-p', 'ollama:fixture')
 team = call('team', 'spawn_script', max_wait=10, code=(
     "return await swarm.run({agents:[{agent:'developer',prompt:'Run worker fixture.',"
-    "model:'ollama:worker-model'}],tools:[]});"
+    "model:'ollama:worker-model'}]});"
 ))
 team_turns = [team, write_denied, write_allowed, ['Worker finished.'], ['Team finished.']]
 for driver in (Ask, Chat):

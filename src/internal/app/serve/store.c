@@ -357,7 +357,7 @@ static int save_rounds(const char *id, json_t *turn) {
         return 0;
     char *json = json_dumps(rounds, JSON_COMPACT);
     sqlite3_stmt *s = NULL;
-    static const char sql[] = "INSERT INTO metadata VALUES('blood.web.rounds.'||?1||'.'||?2,?3)";
+    static const char sql[] = "INSERT INTO metadata VALUES('blood.web.rounds.'||?1||'.'||?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
     int ok = json && strlen(json) <= 32800 &&
              sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK &&
              sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
@@ -419,9 +419,10 @@ static json_t *save(json_t *val) {
         return NULL;
     int owner = owned(id);
     json_t *last = json_array_get(turns, count - 1);
+    int finish = json_is_true(json_object_get(val, "finish_switch"));
     if (owner >= 0 && !db_web_save(db, val) &&
         (!binding || ((owner == 1 || first_binding(id)) && save_rounds(id, last) &&
-                      save_attachments(id, last))) &&
+                      (finish || save_attachments(id, last)))) &&
         execute("COMMIT"))
         return json_object();
     execute("ROLLBACK");
@@ -444,6 +445,8 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = admit(arg);
     if (op == 4 && arg)
         v = save(arg);
+    if (op == 7 && getstr(arg, "id") && owned(getstr(arg, "id")) == 1)
+        v = db_web_preview(db, getstr(arg, "id"));
     json_decref(arg);
     if (!v)
         return 0;

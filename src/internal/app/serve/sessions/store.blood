@@ -33,19 +33,36 @@ priv fn load(id: str) -> Option<Chat> needs { image.Native } {
 priv fn meta(c: Chat) -> Summary {
     let count = c.turns.len()
     let last = if count == 0 { "" } else { c.turns[count - 1].response.clone() }
-    Summary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone() }
+    Summary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone(), revision: .Some(chat_revision(c)), effort: c.effort.clone() }
 }
 
 priv fn bootstrap_chat(selector: str, active: Option<Run>, allow_number: bool = false) -> Option<Chat> needs { image.Native } {
     if active is .Some(run) {
         let number = run.slot.number
-        if run.fresh_session && (run.slot.id == selector || (allow_number && selector == "$number")) {
+        if run.fresh_session && run.swap.is_none() && (run.slot.id == selector || (allow_number && selector == "$number")) {
             // The first turn is not durable yet. Project canonical metadata only;
             // the response checkpoint, not session history, holds the partial text.
             return .Some(Chat { id: run.slot.id.clone(), number, provider: run.provider.clone(), model: run.model.clone(), title: "", created: run.slot.at, updated: run.slot.at, turns: [], agent: run.agent.clone(), root: run.root.clone(), workspace: run.workspace.clone() })
         }
     }
     load(selector)
+}
+
+// A session whose first reply is not saved yet has an empty excerpt.
+priv fn preview(id: str, active: Option<Run>) -> str needs { image.Native } {
+    let raw = storage(7,"{\"id\":${std.json.encode(id)}}",1048576)
+    let text = if raw.is_empty() {
+        if bootstrap_chat(id,active).is_none() { return "" }
+        ""
+    } else {
+        try {
+            let parts: Vec<str> = []
+            let list = std.json.Cursor.new(raw).field("text")?
+            while (list.next_elem()?) is .Some(part) { parts.push(part.as_str()?) }
+            std.text.join(parts,"\n")
+        } catch { _ => return "" }
+    }
+    "{\"excerpt\":${std.json.encode(session.promptnav.reply_snippet(text))}}"
 }
 
 pub fn query(req: app.serve.Request, active: Option<Run> = .None) -> str needs { image.Native } {
@@ -66,6 +83,7 @@ pub fn query(req: app.serve.Request, active: Option<Run> = .None) -> str needs {
     if req.path.starts_with("/v1/sessions/") {
         let sub = req.path[13..]
         let cut = sub.find("/") ?? sub.len()
+        if sub[cut..] == "/transcript/preview" { return preview(sub[0..cut],active) }
         let .Some(chat) = bootstrap_chat(sub[0..cut],active) else { return "" }
         if sub[cut..] == "/skills" { return app.serve.web_inventory("/v1/skills") }
         if sub[cut..] == "/tree" { return "{\"nodes\":[],\"edges\":[]}" }

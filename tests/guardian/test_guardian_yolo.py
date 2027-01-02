@@ -26,10 +26,10 @@ for config in ('approval: {default_mode: yolo}\n', 'ask: {approval_mode: yolo}\n
 
 # The flags are mutually exclusive, and yolo cannot be spelled as "off".
 refused = (
-    (('--yolo', '--auto'), 'mutually exclusive'),
-    (('--auto', '--yolo'), 'mutually exclusive'),
-    (('--approval', 'prompt', '--yolo'), 'mutually exclusive'),
-    (('--yolo', '--approval=yolo'), 'mutually exclusive'),
+    (('--yolo', '--auto'), 'if any flags in the group [approval yolo auto] are set'),
+    (('--auto', '--yolo'), 'if any flags in the group [approval yolo auto] are set'),
+    (('--approval', 'prompt', '--yolo'), 'if any flags in the group [approval yolo auto] are set'),
+    (('--yolo', '--approval=yolo'), 'if any flags in the group [approval yolo auto] are set'),
     (('--yolo=false',), '--yolo=false is not supported; use --approval prompt'),
     (('--approval', 'always'), 'invalid approval mode "always": must be one of prompt, auto, yolo'),
 )

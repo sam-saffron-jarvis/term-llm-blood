@@ -91,8 +91,12 @@ names Go does not know are errors. When the profile enables project instructions
 `AGENTS.md` can be included in the system prompt; it does not grant any tools.
 
 Native managed-child delegation in ask and chat uses profile, model, depth
-and workspace checks. The older scoped worker path and its approval rules
-are separate: `--yolo` does not grant terminal-only worker or installed-profile
+and workspace checks. A managed child can hand over under the configured
+provider rule independently of its parent. Its result and status report
+`model_handover` (source and target identity, refusal type and code, but no
+provider explanation). Continuing a saved child uses the committed target;
+the new generation reports a handover only if it switches again. The older
+scoped worker path and its approval rules are separate: `--yolo` does not grant terminal-only worker or installed-profile
 consent.
 
 ### Managed child approvals
@@ -423,8 +427,8 @@ fresh approval and keeps the approved scope.
 `chat @NAME`, use an eligible installed parent on the delegated ChatGPT route,
 without `--tools`. Eligibility requires a supported `memory_recall` or
 `memory_inspect` declaration, explicit `spawn_agent` and `spawn_script` under
-`tools.enabled`, and `spawn.max_parallel` (1–32) and `spawn.max_swarm_parallel`
-(at least 2). Press `y` to grant the displayed tools; Enter or Esc declines.
+`tools.enabled`, and `spawn.max_parallel` (1–32). `spawn.max_swarm_parallel` must be
+at least 2 if set. Press `y` to grant the displayed tools; Enter or Esc declines.
 The `spawn_script` declaration here does not grant Code Mode. In this mode,
 foreground workers use the parent's pinned route. For example, ask for these
 `spawn_agent` arguments:
@@ -480,6 +484,12 @@ strict JSON (optional trailing semicolon):
 ```js
 export default {"agents":[{"agent":"developer","prompt":"Review this design","count":3}],"tools":["board_read","board_post"]};
 ```
+
+An optional per-row `name` replaces the automatic roster-position ID (`w01`,
+`w02`, …). Names start with a letter, contain at most 32 ASCII letters, digits,
+hyphens or underscores, and are unique regardless of case. `all`, `parent`, and
+`system` are reserved. Use names on single-member assignments. Messages that
+name other members reach their conversations at the next turn boundary.
 
 A per-row `model` overrides `-p` and profile/global defaults. This command
 rejects nonempty `providers.chatgpt.allowed_models` rather than bypassing it.
@@ -621,13 +631,13 @@ permission. `swarm` is available only in an eligible async cell with native
 
 ```js
 return await swarm.run({agents: [
-  {agent: "developer", prompt: "Check the fixture and post one observation."},
-  {agent: "developer", prompt: "Independently check the fixture."},
+  {name: "in1", agent: "developer", prompt: "Check inputs. Post error findings to err1."},
+  {name: "err1", agent: "developer", prompt: "Check error paths, including posts from in1."},
 ], concurrency: 2});
 ```
 
 A roster has up to 128 members. Each assignment accepts `agent`, `prompt`,
-optional `count` and optional `model`; a per-row model takes precedence over
+optional `name`, `count` and `model`; a per-row model takes precedence over
 the roster default, subject to child and ancestor model rules. An optional
 `concurrency` or `max_turns` can lower, not raise, host grants. Members cannot
 spawn more children. Invalid rosters fail before launch: `swarm.run` rejects
@@ -643,14 +653,39 @@ configured lifecycle tools at zero inherited spawn budget, but another launch
 will be denied. Children do not receive `ask_user`; they can relay questions
 to the parent in their final result.
 
-Omit `tools` for `board_read` and `board_post`, list a subset, or use `[]` for
-none. The standalone command and `swarm.run` use the same invocation-local
-board. `board_read` pages at most 40 posts and can wait up to five seconds;
-an explicit `after` can replay posts without rewinding the worker's cursor.
-Worker identity is assigned by the host. The 1,000-character message limit
-follows Go. Blood also rejects embedded NULs and duplicate argument keys and
-stores at most 1,024 posts per invocation, including system messages. Go's
-retained Web Activity board view is not implemented.
+Workers always receive `board_read` and `board_post` in native Code Mode, plus
+any custom tools declared by an inline `source` manifest. Top-level `tools` is
+not accepted. The standalone command accepts `--swarm-tools` as an exact
+override. `board_read` pages at most 40 posts and can wait up to five seconds;
+an explicit `after` can replay posts without rewinding a worker's read cursor.
+Posts naming other members are also delivered between turns. A peer batch
+shows the latest 20 posts; delivery stops after 50 batches, but all messages
+remain visible through `board_read`. A board read can satisfy pending delivery.
+
+The launching agent can inspect and steer its own session's swarms:
+
+```js
+const [latest] = await swarm.list();
+const page = await swarm.read(latest.id, {after: 0});
+await swarm.post(latest.id, {to: ['err1'], message: 'Skip the parser; in1 has it.'});
+```
+
+Pass `page.cursor` as the next `after` if `page.more` is true. Parent posts
+can target `'all'` or exact member names and arrive as separate `[Swarm parent:`
+messages. They do not grant permissions. `board_posts` in the run receipt
+always counts worker posts only; the receipt ID is the board ID. Finished
+boards are read-only and retain the last 200 worker and parent posts, up to
+eight finished swarms while the session runtime is live.
+
+Port gaps: the standalone manifest reader only handles static JSON and built-in
+tool names; executable standalone manifests are not implemented in Blood. The native shared
+board still caps total records at 1,024, including system posts. The separate
+approval-gated chat bridge has named members and peer delivery, but not the
+native Code Mode parent board API. `serve` does not yet have Go's live native
+swarm board binding or retained Web Activity board data. Swarm provenance is
+preserved in the private child checkpoint and stripped from provider payloads;
+Blood does not yet write these delegated child turns as Go `messages` rows or
+project them into the web transcript.
 
 The swarm receipt lists members in assignment order and counts successful
 worker posts separately from system messages. Member failures are reported

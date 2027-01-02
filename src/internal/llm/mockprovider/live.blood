@@ -166,6 +166,10 @@ priv fn child_checkpoint(builder: providers.opencompat.RequestBuilder, valid: bo
     app.ask.emit("{\"type\":\"child.history\",\"messages\":$messages}\n")
 }
 
+priv fn live_request_cap(streaming: bool, base: str) -> u64 {
+    if streaming && base.starts_with("chatgpt:") { 8 * 1024 * 1024 } else { providerhttp.BODY_LIMIT }
+}
+
 pub fn live_provider_run(
     watcher: std.sys.SignalWatcher,
     base_url: str,
@@ -189,8 +193,12 @@ pub fn live_provider_run(
     managed_history: Option<str> = .None,
     time_grounding: bool = false,
     plan_guidance: bool = false,
+    handover: llm.engine.RefusalHandover = llm.engine.RefusalHandover.none(),
 ) -> u8
-needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
+needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
+    // A refusal can move the rest of the run to another provider.
+    let (base_url, model, current_session, flags, handover) =
+        (base_url.clone(), model.clone(), current_session.clone(), flags.clone(), handover.clone())
     let steering = streaming && tools.agentrun.background_steer_active()
     defer { if steering { tools.agentrun.background_steer_finish() } }
     let has_images = !images.is_empty()
@@ -202,6 +210,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
     // Derive dispatch authority from the same immutable schema we advertise.
     let board_defs = app.serve.childlifecycle.board_defs(flags.board)
     let board_cursor: u64 = 0
+    defer { app.serve.childlifecycle.board_inbox_close(flags.board) }
     let skill_defs = skills.tool_defs(flags.skill_run)
     let skill_tools_enabled = !skill_defs.is_empty()
     let terminal = streaming && std.sys.Stdio.is_tty(1)
@@ -213,7 +222,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
         plain_cli: streaming && flags.cli_interrupt_ok && !rich && !flags.json && !steering,
         // Native solo may finish a reply only to continue with queued steering.
         // Do not leak that intermediate reply onto its final-result stdout.
-        quiet_reply: steering,
+        quiet_reply: steering || flags.board.is_some(),
         interactive: rich, spinner: ui.spin_enabled(rich, flags.no_spinner),
         png_reply_guard: has_images,
     }
@@ -228,7 +237,8 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
     let swarm_ctx = if lifecycle_ctx is .Some(ctx) {
         codemode.SwarmContext {
             request: ctx.request.clone(), settings: ctx.settings.clone(), store_path: ctx.store_path.clone(),
-            admitted: !ctx.restricted && !ctx.request.no_delegation &&
+            restricted: ctx.restricted,
+            admitted: !ctx.request.no_delegation &&
                 tools.local_contains(flags.local_names, "spawn_agent") && tools.local_contains(flags.local_names, "wait_agent"),
         }
     } else { codemode.SwarmContext {} }
@@ -290,7 +300,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
     }
     // The delegated Responses adapter caps its input at GPT_LIMIT (gpt.h),
     // while the OpenAI-compatible transport accepts at most providerhttp.BODY_LIMIT.
-    let request_cap: u64 = if streaming && base_url.starts_with("chatgpt:") { 8 * 1024 * 1024 } else { providerhttp.BODY_LIMIT }
+    let request_cap = live_request_cap(streaming, base_url)
     let options = providers.opencompat.RequestOptions {
         model: model.clone(),
         stream: streaming,
@@ -302,7 +312,16 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
     let live_timeout_ns: u64 = 120_000_000_000
     let invalid_turns: u64 = 0
     let pending_ack = false
+    let inbox_taken = false
     while (run.begin()) is .Some(turn) {
+        if !inbox_taken {
+            let messages = match app.serve.childlifecycle.board_inbox(flags.board) {
+                .Ok(value) => move value,
+                .Err(error) => return app.ask.ask_fail(out, error),
+            }
+            for msg in messages { builder.push_swarm_message(msg) }
+        }
+        inbox_taken = false
         // Only consume at a request boundary, once the previous tool batch
         // has been completely dispatched and paired with its results.
         if steering && turn > 0 && !pending_ack {
@@ -406,6 +425,34 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
                     move value
                 },
                 .Err(message) => {
+                    if out.refused is .Some(refusal) && (!steering || managed_history.is_some()) && !workspace_worker && !has_images {
+                        let found = match handover.route(watcher, refusal, current_session.provider, model, base_url) {
+                            .Ok(value) => value,
+                            .Err(error) => return app.ask.ask_fail(out, error),
+                        }
+                        if found is .Some(route) {
+                            if !app.ask.discard_attempt(mut out) { return 1 }
+                            base_url = route.base.clone()
+                            model = route.model.clone()
+                            options.model = route.model.clone()
+                            current_session.provider = route.provider.clone()
+                            current_session.switched = .Some(route.change.clone())
+                            if std.mem.replace<Option<app.serve.childlifecycle.LifecycleContext>>(mut lifecycle_ctx,.None) is .Some(ctx) {
+                                ctx.request.parent_provider = route.provider.clone()
+                                ctx.request.parent_model = route.model.clone()
+                                lifecycle_ctx = .Some(move ctx)
+                            }
+                            request_cap = live_request_cap(streaming, base_url)
+                            if !app.ask.report_switch(mut out, route.change, managed_history.is_some()) { return 1 }
+                            flags.native_search = match handover.switch_web(route, mut flags.local_names, mut flags.local_defs) {
+                                .Ok(native) => native,
+                                .Err(error) => return app.ask.ask_fail(out, error),
+                            }
+                            // The refused request never spent a turn.
+                            run.retry()
+                            continue
+                        }
+                    }
                     // Private advanced solo receipt: transport loss is not a
                     // completed answer, and must not reissue the failed POST.
                     if steering && tools.agentrun.background_steer_transport_lost(message) { return 78 }
@@ -459,6 +506,20 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
                     }
                 } else { tools.agentrun.background_steer_finish() }
             }
+            if flags.board.is_some() && run.can_advance() && live_turn.finish_reason == "stop" && live_turn.refusal.is_empty() {
+                let messages = match app.serve.childlifecycle.board_inbox(flags.board, true) {
+                    .Ok(value) => move value,
+                    .Err(error) => return app.ask.ask_fail(out, error),
+                }
+                if !messages.is_empty() {
+                    builder.push_assistant(live_turn.content, [], live_turn.reasoning)
+                    for msg in messages { builder.push_swarm_message(msg) }
+                    inbox_taken = true
+                    if managed_history.is_some() && !child_checkpoint(builder) { return 1 }
+                    let _ = run.complete(true)
+                    continue
+                }
+            }
             let child_deadline = if out.timeout == 0 { 0 } else { out.start + out.timeout }
             if managed_history.is_some() {
                 builder.push_assistant(final_text, [], live_turn.reasoning)
@@ -496,7 +557,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, sw
             std.sys.Stdio.write_out("$final_text\n") catch { std.sys.IoError { .. } => return app.ask.ask_fail(out, "cannot write final response") }
             return 0
         }
-        if !allow_read && flags.mcp.is_empty() && flags.local_names.is_empty() && !flags.code_enabled && !skill_tools_enabled && recall_defs.is_empty() {
+        if !allow_read && flags.mcp.is_empty() && flags.local_names.is_empty() && !flags.code_enabled && !skill_tools_enabled && recall_defs.is_empty() && board_defs.is_empty() {
             return app.ask.ask_fail(out, "tools are disabled: provider requested tool execution (enable with --tools read_file)")
         }
         let call_state = llm.engine.ToolDeltaState.new()
@@ -714,7 +775,8 @@ needs { session.Native, std.sys.Env, std.sys.Stdio } {
         },
     }
     if !session.save(path, current_session.id, "ask", current_session.provider, model, current_session.user, answer, tools,
-                     false, input_tokens, output_tokens, usage_measured, "", start).is_ok() {
+                     current_session.switched.is_some(), input_tokens, output_tokens, usage_measured, "", start,
+                     current_session.switched).is_ok() {
         std.sys.Stdio.eprintln("warning: session could not be saved")
     }
 }
@@ -734,7 +796,7 @@ priv fn live_provider_env_base_url() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn live_provider_fixture_main(path: str, base: str) -> u8
-needs { classify.transport.Native, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
+needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, swarm.Native, agents.profile.Native, render.markdown.Parser, session.Native, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Env, std.sys.Signals, std.os.Libc } {
     let json = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return replay_fatal("cannot read fixture: $path"),
         std.Malformed { .. } => return replay_fatal("fixture is not UTF-8: $path"),

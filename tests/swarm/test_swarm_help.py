@@ -221,54 +221,18 @@ class SwarmHelpTests(unittest.TestCase):
                     )
 
             self.assertIn(b'swarm', root.lower())
-            self.assertIn(b'--config', root)
-
+            self.assertNotIn(b'--config', root)
             flat = b' '.join(topic.split())
-            lower = flat.lower()
             for token in (
-                b'term-llm swarm',
-                b'@agent',
-                b'@developer',
-                b'-p, --provider',
-                b'--count',
-                b'--concurrency',
-                b'--max-turns',
-                b'--json',
-                b'--swarm-tools',
-                b'-h, --help',
-                b'--config',
-                b'TERM_LLM_CONFIG',
-                b'board_read',
-                b'board_post',
-                b'none',
-                b'.js',
-                b'export default',
+                b'term-llm swarm [@agent] <prompt>', b'@developer', b'-p, --provider',
+                b'--count', b'--concurrency', b'--max-turns', b'--json', b'--swarm-tools',
+                b'-h, --help', b'JavaScript manifest', b'Use -- before a prompt',
+                b'shared board plus manifest tools',
             ):
                 with self.subTest(token=token):
-                    self.assertIn(token, topic, f'swarm help lacks {token!r}')
-            for phrase in (
-                b'chatgpt',
-                b'--json[=bool]',
-                b'1..128',
-                b'--swarm-tools=none',
-                b"--swarm-tools replaces the roster's tool selection",
-                b'data only',
-                b'literal export default',
-                b'strict json',
-                b'no javascript runs',
-                b'custom tools are unsupported',
-                b'same delegated chatgpt proxy',
-                b'other providers are not supported',
-                b'both are enabled when the roster omits tools',
-                b"max-turns=0 uses the agent's positive limit or 50",
-                b'--read-dir',
-                b'--write-dir',
-                b'--yolo',
-                b'no session history',
-                b'delegated tools are available',
-            ):
-                with self.subTest(phrase=phrase):
-                    self.assertIn(phrase, lower, f'swarm help lacks {phrase!r}')
+                    self.assertIn(token, flat)
+            for token in (b'--config', b'--read-dir', b'--write-dir'):
+                self.assertNotIn(token, topic)
 
             # The private member entry point is an implementation detail and
             # must never be advertised as a command by any help surface.

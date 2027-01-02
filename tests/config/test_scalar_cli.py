@@ -50,8 +50,8 @@ def check(binary):
             for private in (MARKER, str(root), path.name):
                 assert private not in result.stderr, result
             if usage:
-                assert "usage" in result.stderr.lower(), result
-                assert f"config {args[0]}" in result.stderr, result
+                self_expected = {"path": 0, "get": 1, "set": 2}[args[0]]
+                assert result.stderr == f"Error: accepts {self_expected} arg(s), received {len(args) - 1}\n", result
 
         before = config.stat()
 
@@ -59,7 +59,7 @@ def check(binary):
         help_result = cli("--help", path=malformed)
         assert help_result.returncode == 0 and help_result.stderr == "", help_result
         for verb, operands in (("path", ()), ("get", ("key",)), ("set", ("key", "value"))):
-            assert f"config {verb}" in help_result.stdout, help_result
+            assert f"\n  {verb} " in help_result.stdout, help_result
             for flag in ("--help", "-h"):
                 result = cli(verb, flag, path=malformed)
                 assert result.returncode == 0 and result.stderr == "", result
@@ -72,7 +72,6 @@ def check(binary):
         bad("get", "--", "--help")  # The option terminator suppresses help.
 
         for args in (
-            ("path", MARKER),
             ("get",),
             ("get", "sessions.enabled", MARKER),
             ("set",),
@@ -80,6 +79,10 @@ def check(binary):
             ("set", "sessions.enabled", "false", MARKER),
         ):
             bad(*args, usage=True)
+        # As in Go, `config path` ignores extra arguments.
+        plain = cli("path")
+        extra = cli("path", "operand")
+        assert plain.returncode == 0 and (extra.returncode, extra.stdout, extra.stderr) == (0, plain.stdout, ""), extra
 
         # Valid reads from this document distinguish bad leaves from a rejected fixture.
         for key, value in (("exec.provider", "openai"), ("sessions.enabled", "true")):

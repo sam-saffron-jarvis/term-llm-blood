@@ -1,0 +1,154 @@
+namespace session.promptnav
+
+// A short, plain-text form of a reply for the web sidebar.
+// Go: internal/session/promptnav/preview.go and normalizeSnippet in prompts.go.
+
+/// Flatten common reply formatting before folding lines and truncating. Keep
+/// link labels, not destinations; never render markup or load linked media.
+pub fn reply_snippet(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.split("\n") {
+        if preview_fence(line) { lines.push("") } else { lines.push(preview_heading(line)) }
+    }
+    let plain = preview_links(std.text.join(lines, "\n"))
+    normalize_snippet(preview_marked(preview_marked(plain, "**"), "`"), 200)
+}
+
+priv fn preview_fence(line: str) -> bool {
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    line[at..].starts_with("```")
+}
+
+// `## Title` and `## Title:` both become `Title:`.
+priv fn preview_heading(line: str) -> str {
+    let at: u64 = 0
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    let marks = at
+    while at < line.len() && line.byte(at) == '#' { at += 1 }
+    let space = at
+    while at < line.len() && preview_blank(line.byte(at)) { at += 1 }
+    if space == marks || space - marks > 6 || at == space { return line.clone() }
+    if at == line.len() {
+        // The title needs one character, which may be the last blank.
+        if at - space < 2 { return line.clone() }
+        at -= 1
+    }
+    let title = line[at..]
+    let end = title.len()
+    if title.ends_with("\r") { end -= 1 }
+    while end > 0 && preview_blank(title.byte(end - 1)) { end -= 1 }
+    if end > 0 && title.byte(end - 1) == ':' { end -= 1 }
+    if end == 0 { end = std.text.decode_char(title, 0).len }
+    "${title[..end]}:"
+}
+
+priv fn preview_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+// [label](target) and ![label](target) become label.
+priv fn preview_links(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let open = if text.byte(at) == '!' { at + 1 } else { at }
+        if open < text.len() && text.byte(open) == '[' && preview_until(text, open + 1, ']') is .Some(close) &&
+            close + 1 < text.len() && text.byte(close + 1) == '(' && preview_until(text, close + 2, ')') is .Some(end) {
+            out.push(text[from..at])
+            out.push(text[open + 1..close])
+            at = end + 1
+            from = at
+        } else { at += 1 }
+    }
+    out.push(text[from..])
+    out
+}
+
+// Drop a pair of markers around text on one line.
+priv fn preview_marked(text: str, mark: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 2 * mark.len() < text.len() {
+        let open = at + mark.len()
+        if preview_at(text, at, mark) && preview_until(text, open, mark.byte(0)) is .Some(close) &&
+            close > open && preview_at(text, close, mark) {
+            out.push(text[from..at])
+            out.push(text[open..close])
+            at = close + mark.len()
+            from = at
+        } else { at += 1 }
+    }
+    out.push(text[from..])
+    out
+}
+
+priv fn preview_at(text: str, at: u64, mark: str) -> bool {
+    if at + mark.len() > text.len() { return false }
+    for i in 0..mark.len() { if text.byte(at + i) != mark.byte(i) { return false } }
+    true
+}
+
+priv fn preview_until(text: str, start: u64, stop: u8) -> Option<u64> {
+    for i in start..text.len() {
+        if text.byte(i) == stop { return .Some(i) }
+        if text.byte(i) == '\n' { return .None }
+    }
+    .None
+}
+
+/// Fold whitespace to single spaces and cut to `limit` characters.
+priv fn normalize_snippet(text: str, limit: u64) -> str {
+    let out = ""
+    let gap = false
+    let chars: u64 = 0
+    let cut: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        if app.ask.flag_is_space(ch.c) { gap = !out.is_empty() } else {
+            if gap {
+                if chars == limit - 1 { cut = out.len() }
+                out.push(" ")
+                chars += 1
+                gap = false
+            }
+            if chars == limit - 1 { cut = out.len() }
+            out.push(text[at..at + ch.len])
+            chars += 1
+            if chars > limit { return "${out[..cut]}…" }
+        }
+        at += ch.len
+    }
+    out
+}
+
+test "reply snippets flatten formatting and cut like Go" {
+    assert reply_snippet("## Result\nThe **new** `preview` uses [plain text](https://example.org).\n```go\nreturn nil\n```") ==
+        "Result: The new preview uses plain text. return nil"
+    assert reply_snippet(" Visible\n reply\ncontinued") == "Visible reply continued"
+    assert reply_snippet(std.text.repeat("界", 220)) == "${std.text.repeat("界", 199)}…"
+    assert reply_snippet(std.text.repeat("界", 200)) == std.text.repeat("界", 200)
+    assert reply_snippet("") == "" && reply_snippet(" \n\t") == ""
+}
+
+test "reply snippet edge cases follow Go's patterns" {
+    for (text, want) in [
+        ("# a:  \r", "a:"),
+        ("## a::", "a::"),
+        ("# :", "::"),
+        ("#", "#"),
+        ("#  ", ":"),
+        ("####### a", "####### a"),
+        ("#a", "#a"),
+        ("![pic](x) [](y) [a]b](c) [a\n](b)", "pic [a]b](c) [a ](b)"),
+        ("***a** **b*c** ****", "*a **b*c **"),
+        ("`` `a` `b", "` a b"),
+        ("  ```x", ""),
+        ("!![a](b) ![c] [d](e", "!a ![c] [d](e"),
+        ("a **b** `c` ##", "a b c ##"),
+        (" ### x y : ", "x y :"),
+        ("**[a](b)** [`c`](d)", "a c")] {
+        assert reply_snippet(text) == want
+    }
+}

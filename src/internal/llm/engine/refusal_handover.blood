@@ -1,0 +1,129 @@
+namespace llm.engine
+
+// Go: internal/llm/engine/refusal_handover.go and refusalhandover/handover.go.
+
+/// Handover settings for one run. There is at most one switch per run.
+pub struct RefusalHandover {
+    priv enabled: bool = false,
+    priv used: bool = false,
+    priv run: str = "",
+    priv path: str = "",
+    priv index: str = "",
+    priv ollama: str = "",
+    priv web: WebChoice = WebChoice {},
+}
+
+/// The web search choices of a launch, kept so that a provider taking over gets
+/// the tools it needs: one may search natively where the other cannot.
+pub struct WebChoice {
+    pub options: WebOptions = WebOptions {},
+    pub agent: bool = false,
+    pub disabled: Vec<str> = [],
+}
+
+/// The provider that took over, and the record of the switch.
+pub struct HandoverRoute {
+    pub provider: str,
+    pub model: str,
+    pub base: str,
+    pub change: llm.core.ModelSwap,
+}
+
+/// A run that always keeps its provider.
+pub fn RefusalHandover.none() -> RefusalHandover { RefusalHandover {} }
+
+/// Nothing is opened or contacted until a refusal matches a configured rule.
+pub fn RefusalHandover.new(cfg: cmd.CliConfig, path: str, web: WebChoice = WebChoice {}) -> RefusalHandover needs { std.sys.Random } {
+    if !config.has_refusal_routes(cfg.provider_json) { return RefusalHandover {} }
+    let bits = std.sys.Random.bytes(12) catch { _ => return RefusalHandover {} }
+    RefusalHandover { enabled: true, run: "toolrun_${std.enc.hex_str(bits.view_of())}_1", path: path.clone(),
+        index: cfg.provider_json.clone(), ollama: cfg.base_url.clone(), web: web.clone() }
+}
+
+pub fn RefusalHandover.active(h: RefusalHandover) -> bool { h.enabled && !h.used }
+
+/// Whether any known refusal kind can select a target, without opening it.
+pub fn refusal_provisional(cfg: cmd.CliConfig, provider: str, model: str) -> bool {
+    for kind in ["", "cyber", "policy"] {
+        if config.refusal_target(cfg.provider_json,provider,model,kind).is_some() { return true }
+    }
+    false
+}
+
+/// Give the new provider the web tools it lacks, and take away those it has
+/// built in. Returns whether it searches natively.
+pub fn RefusalHandover.switch_web(h: RefusalHandover, route: HandoverRoute, mut names: str, mut defs: str) -> Result<bool,str>
+needs { mcp.Native } {
+    if h.web.options.no_search || (!h.web.options.search && !h.web.agent) { return .Ok(false) }
+    let offered = web_tools(h.web.options, h.web.agent, web_capabilities(route.base, h.index, route.provider, route.model),
+        web_defaults(h.path, route.provider)?, h.web.disabled.view_of())
+    let kept = ""
+    let current = ""
+    for name in names.split(",") {
+        if tui.chat.web_tool(name) { current = web_names(current, name) } else if !name.is_empty() { kept = web_names(kept, name) }
+    }
+    if current == offered.names { return .Ok(offered.native) }
+    let plain = tui.chat.filter_search_specs(defs, false)?
+    if names.is_empty() {
+        plain = tools.local_open(offered.names, route.provider, route.model, h.path, route.base)?
+    } else {
+        let added = tools.local_native("web_switch", "{\"names\":${std.json.encode(offered.names)}}")?
+        plain = tui.chat.merge_web_specs(plain, added) catch { _ => return .Err("cannot update web tools") }
+    }
+    defs = if plain == "[]" { "" } else { move plain }
+    names = web_names(kept, offered.names)
+    .Ok(offered.native)
+}
+
+/// Open the provider configured to answer after this refusal. None leaves the
+/// refusal as the answer: no rule, already handed over, or a tool call made.
+pub fn RefusalHandover.route(mut h: RefusalHandover, watcher: std.sys.SignalWatcher, refusal: llm.core.Refusal,
+                             provider: str, model: str, previous: str = "") -> Result<Option<HandoverRoute>,str>
+needs { config.Yaml, image.Native, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+    if !h.enabled || h.used || refusal.tools { return .Ok(.None) }
+    let failed = "${refusal.text()} (refusal handover failed: "
+    let local = config.refusal_target(h.index, provider, model, refusal.kind)
+    let (target, model_id, wire_model, mount) = if local is .Some((target, chosen)) {
+        let cfg = cmd.CliConfig { provider_json: h.index.clone() }
+        let selected = match llm.factory.provider_model(cfg, target, "", chosen) {
+            .Ok(value) => move value,
+            .Err(message) => return .Err("$failed$message)"),
+        }
+        (move target, selected.clone(), move selected, "")
+    } else {
+        let data = std.bytes.Bytes.zeroed(1_179_648)
+        let n = image.Native.provider_refusal_discovery(std.bytes.of_str(provider), mut data.slice_mut(0, data.len()))
+        if n == 0 || n > data.len() { return .Ok(.None) }
+        let doc = data.to_str_range(0,n) catch { _ => return .Ok(.None) }
+        let .Some(route) = config.proxy_refusal_target(h.index, doc, provider, model, refusal.kind) else { return .Ok(.None) }
+        (route.provider.clone(), route.model.clone(), route.wire_model.clone(), route.mount.clone())
+    }
+    let base = match llm.factory.replace(watcher, h.path, target, wire_model, h.ollama, mount, previous) {
+        .Ok(value) => move value,
+        .Err(message) => return .Err("$failed$message)"),
+    }
+    h.used = true
+    let change = llm.core.ModelSwap.after_refusal(refusal, (provider.clone(), model.clone()), (target.clone(), model_id.clone()),
+        "${h.run}:model-switch:1")
+    .Ok(.Some(HandoverRoute { provider: move target, model: move model_id, base: move base, change: move change }))
+}
+
+test "provisional compatibility output considers each refusal category without opening a route" {
+    provide { config.Yaml } {
+        let cfg = config.parse_config("""
+            providers:
+              primary:
+                type: openai
+                model: original
+                api_key: fixture
+                on_refusal: {policy: backup, default: off}
+              backup:
+                type: openai
+                model: target
+                api_key: fixture
+            """).value()?
+        assert refusal_provisional(cfg,"primary","original")
+        assert config.refusal_target(cfg.provider_json,"primary","original","cyber").is_none()
+        assert !refusal_provisional(cfg,"backup","target")
+    }
+}

@@ -41,7 +41,7 @@ priv fn size_ratio(aspect: str) -> (i64, i64) {
     let h = size_component(parts.after)
     if w <= 0 || h <= 0 { return (1, 1) }
     let (short, long) = if w < h { (w, h) } else { (h, w) }
-    if long > short.wrapping_mul(3) { return (1, 1) }
+    if long / 3 > short || (long / 3 == short && long % 3 != 0) { return (1, 1) }
 
     let a = w
     let b = h
@@ -53,48 +53,87 @@ priv fn size_ratio(aspect: str) -> (i64, i64) {
     (w / a, h / a)
 }
 
+priv const SIZE_STEP: i64 = 16
+priv const MAX_EDGE: i64 = 3840
+priv const MAX_PIXELS: i64 = 8_294_400
+priv const MIN_PIXELS: i64 = 655_360
+
+priv fn size_valid(w: i64, h: i64) -> bool {
+    if w <= 0 || h <= 0 || w > MAX_EDGE || h > MAX_EDGE || w % SIZE_STEP != 0 || h % SIZE_STEP != 0 { return false }
+    let pixels = w * h
+    pixels >= MIN_PIXELS && pixels <= MAX_PIXELS && std.num.max(w, h) <= 3 * std.num.min(w, h)
+}
+
+// The reduced ratio has at least one odd component, so both edges are
+// multiples of the step only when the scale is.
+priv fn size_exact(target: i64, w: i64, h: i64) -> Option<(i64, i64)> {
+    let limit = MAX_EDGE / std.num.max(w, h)
+    let best: Option<(i64, i64)> = .None
+    let scale = SIZE_STEP
+    while scale <= limit {
+        let width = w * scale
+        let height = h * scale
+        let pixels = width * height
+        scale += SIZE_STEP
+        if pixels > MAX_PIXELS { break }
+        if pixels < MIN_PIXELS { continue }
+        if pixels <= target || best.is_none() { best = .Some((width, height)) }
+        if pixels >= target { break }
+    }
+    best
+}
+
+priv fn size_edge(steps: f64) -> i64 {
+    std.num.max(SIZE_STEP, std.num.min(MAX_EDGE, steps.to_i64() * SIZE_STEP))
+}
+
+// No aligned size has this exact ratio. Choose the nearest aligned neighbor,
+// by ratio first and then by pixel count.
+priv fn size_nearest(target: i64, w: i64, h: i64) -> Option<(i64, i64)> {
+    let aspect = w.to_f64() / h.to_f64()
+    let ideal_w = std.f64.sqrt(target.to_f64() * aspect)
+    let ideal_h = std.f64.sqrt(target.to_f64() / aspect)
+    let edge = MAX_EDGE.to_f64()
+    if ideal_w > edge { ideal_w = edge; ideal_h = edge / aspect }
+    else if ideal_h > edge { ideal_w = edge * aspect; ideal_h = edge }
+    let step = SIZE_STEP.to_f64()
+    let widths = [size_edge(std.f64.floor(ideal_w / step)), size_edge(std.f64.ceil(ideal_w / step))]
+    let heights = [size_edge(std.f64.floor(ideal_h / step)), size_edge(std.f64.ceil(ideal_h / step))]
+    let best: Option<(i64, i64)> = .None
+    let best_ratio: f64 = 0.0
+    let best_pixels: i64 = 0
+    for width in widths {
+        for height in heights {
+            if !size_valid(width, height) { continue }
+            let ratio = std.f64.abs(std.f64.ln(width.to_f64() / height.to_f64() / aspect))
+            let pixels = width * height - target
+            if pixels < 0 { pixels = -pixels }
+            if best.is_none() || ratio < best_ratio - 0.000000000001 ||
+                (std.f64.abs(ratio - best_ratio) <= 0.000000000001 && pixels < best_pixels) {
+                best = .Some((width, height))
+                best_ratio = ratio
+                best_pixels = pixels
+            }
+        }
+    }
+    best
+}
+
 /// Match Go's ChatGPT size selection, including the flexible size fallback.
 pub fn image_size(size: str, aspect: str) -> str {
     let size = size_trim(size)
     let aspect = size_trim(aspect)
     if size == "" && aspect == "" { return "auto" }
 
-    let max_edge: i64 = 3840
-    let max_pixels: i64 = 8_294_400
-    let min_pixels: i64 = 655_360
     let target: i64 = match size {
-        "4K" | "4k" => max_pixels,
+        "4K" | "4k" => MAX_PIXELS,
         "2K" | "2k" => 2048 * 2048,
         _ => 1024 * 1024,
     }
     let (w, h) = size_ratio(aspect)
-    // The reduced ratio has at least one odd component, so the LCM of
-    // the scales needed for 16-pixel alignment on both axes is always 16.
-    let step: i64 = 16
-    // Preserve Go's signed integer products for extreme aspect components.
-    let ratio_pixels = w.wrapping_mul(h)
-    let scale = if ratio_pixels > 0 {
-        std.f64.sqrt(target.to_f64() / ratio_pixels.to_f64()).to_i64() / step * step
-    } else { 0 }
-    if scale < step { scale = step }
-
-    let width = w.wrapping_mul(scale)
-    let height = h.wrapping_mul(scale)
-    while scale > step && (width > max_edge || height > max_edge || width.wrapping_mul(height) > max_pixels) {
-        scale -= step
-        width = w.wrapping_mul(scale)
-        height = h.wrapping_mul(scale)
-    }
-    while width.wrapping_mul(height) < min_pixels {
-        let next = scale + step
-        let next_width = w.wrapping_mul(next)
-        let next_height = h.wrapping_mul(next)
-        if next_width > max_edge || next_height > max_edge || next_width.wrapping_mul(next_height) > max_pixels { break }
-        scale = next
-        width = next_width
-        height = next_height
-    }
-    if width <= 0 || height <= 0 { return "1024x1024" }
+    let chosen = size_exact(target, w, h)
+    if chosen.is_none() { chosen = size_nearest(target, w, h) }
+    let .Some((width, height)) = chosen else { return "1024x1024" }
     "${width}x$height"
 }
 
@@ -117,8 +156,22 @@ test "image size matches Go ratio fallbacks and scaling boundaries" {
     for aspect in ["16: 9", "9:3:1", "-16:9", "0:1", "1_6:9", "9223372036854775808:9"] {
         assert image_size("2K", aspect) == "2048x2048"
     }
-    assert image_size("", "43:41") == "1376x1312"
-    // Go keeps the smallest aligned exact ratio even when it exceeds the limits.
-    assert image_size("4K", "1001:1000") == "16016x16000"
-    assert image_size("", "2305843009213693953:2305843009213693955") == "480x1440"
+    for (size, aspect, want) in [
+        ("", "43:41", "1376x1312"), ("2K", "43:41", "2064x1968"), ("", "3:1", "1728x576"),
+        ("", "1:3", "576x1728"), ("4K", "21:9", "3808x1632"), ("", "239:100", "3824x1600"),
+    ] { assert image_size(size, aspect) == want }
+}
+
+test "image size approximates ratios with no aligned size within the limits" {
+    for (size, aspect, want) in [
+        ("4K", "1001:1000", "2880x2880"), ("2K", "1001:1000", "2048x2048"), ("", "241:240", "1024x1024"),
+        ("4K", "2999:1000", "3840x1280"), ("4K", "241:80", "2880x2880"),
+        ("", "2305843009213693953:2305843009213693955", "1024x1024"),
+    ] { assert image_size(size, aspect) == want }
+}
+
+test "image size checks the 3:1 limit without overflow" {
+    assert image_size("2K", "3001:1000") == "2048x2048"
+    assert image_size("2K", "9223372036854775807:3074457345618258603") == "3552x1184"
+    assert image_size("", "9223372036854775807:3074457345618258602") == "1024x1024"
 }

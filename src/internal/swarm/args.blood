@@ -2,125 +2,18 @@ namespace swarm
 
 priv const PROMPT_BYTES: u64 = 65536
 
-/// Used by entry's help scan. Attached values and switches consume no next token.
-pub fn flag_takes_value(arg: str) -> bool {
-    match arg {
-        "-p" | "--provider" | "--count" | "--concurrency" | "--max-turns" |
-        "--swarm-tools" | "--read-dir" | "--write-dir" | "--session-db" => true,
-        _ => false,
-    }
-}
-
-priv fn help_flag(arg: str) -> bool {
-    arg == "-h" || arg == "--help" || arg.starts_with("-h=") || arg.starts_with("--help=")
-}
-
-priv fn help_value(arg: str) -> Option<bool> {
-    if arg == "-h" || arg == "--help" { return .Some(true) }
-    if arg.starts_with("-h=") { return session.session_bool(arg[3..]) }
-    session.session_bool(arg[7..])
-}
-
-pub fn wants_help(args: [str]) -> bool {
-    let take_value = false
-    let help = false
-    for arg in args {
-        if take_value { take_value = false; continue }
-        if arg == "--" { break }
-        if help_flag(arg) {
-            let .Some(enabled) = help_value(arg) else { return false }
-            help = enabled
-        }
-        take_value = flag_takes_value(arg)
-    }
-    help
-}
-
-/// Parse and validate the invocation without opening the roster or config.
-pub fn swarm_args(args: [str]) -> Result<Args,str> {
+pub fn options(positionals: Vec<str>, fs: cli.FlagSet) -> Result<Args,str> {
     let opts = Args {
-        agent: "", prompt: "", file: "", selector: "", count: 0,
-        concurrency: 0, max_turns: 0, json: false, tools: .None,
+        agent: "", prompt: "", file: "", selector: app.ask.flag_trim_space(cmd.flag_string(fs, "provider")),
+        count: cmd.flag_int(fs, "count"), concurrency: cmd.flag_int(fs, "concurrency"),
+        max_turns: cmd.flag_int(fs, "max-turns"), json: cmd.flag_bool(fs, "json"), tools: .None,
     }
-    let positionals: Vec<str> = []
-    // Count only operands before the literal boundary, not flags or values.
-    let before_dash: u64 = 0
-    let count_set = false
-    let tools_text: Option<str> = .None
-    let literal = false
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        i += 1
-        if literal || !arg.starts_with("-") || arg == "-" {
-            positionals.push(arg.clone())
-            if !literal { before_dash += 1 }
-            continue
-        }
-        if arg == "--" { literal = true; continue }
-        if help_flag(arg) {
-            if help_value(arg).is_none() { return .Err("invalid boolean for --help") }
-            continue
-        }
-
-        let end = arg.len()
-        let value_start = end
-        let attached = false
-        let flag = if arg.starts_with("--") {
-            let at = arg.find("=") ?? end
-            if at < end { attached = true; value_start = at + 1 }
-            arg[..at].clone()
-        } else if arg.starts_with("-p") {
-            if end > 2 {
-                attached = true
-                value_start = if arg.byte(2) == '=' { 3 } else { 2 }
-            }
-            "--provider"
-        } else {
-            return .Err("unsupported swarm option; see term-llm swarm --help")
-        }
-        if flag == "--read-dir" || flag == "--write-dir" {
-            return .Err("$flag is not supported by swarm; local file tools are unavailable")
-        }
-        if flag == "--json" {
-            opts.json = if attached {
-                let .Some(enabled) = session.session_bool(arg[value_start..]) else {
-                    return .Err("invalid boolean for --json")
-                }
-                enabled
-            } else { true }
-            continue
-        }
-        if flag == "--session-db" || !flag_takes_value(flag) {
-            return .Err("unsupported swarm option; see term-llm swarm --help")
-        }
-        let value = if attached {
-            arg[value_start..].clone()
-        } else {
-            if i == args.len() { return .Err("$flag requires a value") }
-            let next = args[i].clone()
-            i += 1
-            next
-        }
-        match flag {
-            "--provider" => opts.selector = app.ask.flag_trim_space(value),
-            "--count" => {
-                let .Some(n) = app.ask.flag_parse_int(value) else { return .Err("--count must be an integer from 1 to 128") }
-                count_set = true
-                opts.count = n
-            },
-            "--concurrency" => {
-                let .Some(n) = app.ask.flag_parse_int(value) else { return .Err("--concurrency must be an integer from 0 to 128") }
-                opts.concurrency = n
-            },
-            "--max-turns" => {
-                let .Some(n) = app.ask.flag_parse_int(value) else { return .Err("--max-turns must be a nonnegative signed 64-bit integer") }
-                opts.max_turns = n
-            },
-            "--swarm-tools" => tools_text = .Some(move value),
-            _ => return .Err("unsupported swarm option; see term-llm swarm --help"),
-        }
+    let before_dash = if fs.args_len_at_dash < 0 { positionals.len() } else { fs.args_len_at_dash.to_u64() }
+    let count_set = fs.changed("count")
+    if fs.changed("session-db") || (fs.changed("no-session") && !cmd.flag_bool(fs, "no-session")) {
+        return .Err("swarm does not support session persistence")
     }
+    let tools_text: Option<str> = if fs.changed("swarm-tools") { .Some(cmd.flag_string(fs, "swarm-tools")) } else { .None }
     if count_set && (opts.count < 1 || opts.count > 128) { return .Err("--count must be an integer from 1 to 128") }
     if opts.concurrency < 0 || opts.concurrency > 128 { return .Err("--concurrency must be an integer from 0 to 128") }
     if opts.max_turns < 0 { return .Err("--max-turns must be a nonnegative signed 64-bit integer") }
@@ -160,6 +53,11 @@ pub fn swarm_args(args: [str]) -> Result<Args,str> {
     if opts.agent.is_empty() { opts.agent = "developer" }
     if opts.count == 0 { opts.count = 1 }
     .Ok(move opts)
+}
+
+priv fn swarm_args(args: [str]) -> Result<Args,str> {
+    let call = cmd.test_parse_command("swarm", args)?
+    options(call.args, call.flags)
 }
 
 test "swarm argv parses interspersed flags and preserves prompt words" {
@@ -209,13 +107,4 @@ test "swarm argv rejects unsupported flags and malformed values" {
     assert swarm_args(["@../developer", "prompt"]).is_err()
     assert swarm_args(["\u{3000}", "\t"]).is_err()
     assert swarm_args([]).is_err()
-}
-
-test "swarm help classifier skips only detached values" {
-    for flag in ["-p", "--provider", "--count", "--concurrency", "--max-turns", "--swarm-tools", "--read-dir", "--write-dir"] {
-        assert flag_takes_value(flag)
-    }
-    for token in ["--", "--json", "--json=true", "-p-h", "--count=1", "--help", "--no-session"] {
-        assert !flag_takes_value(token)
-    }
 }

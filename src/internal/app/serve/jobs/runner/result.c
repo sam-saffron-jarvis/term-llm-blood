@@ -138,6 +138,10 @@ static const char *job_error(int code, const char *fallback) {
         return "job workspace read failed or was not permitted";
     case 72:
         return "could not publish job progress";
+    case 73:
+        return "job provider refused the request";
+    case 74:
+        return "job provider refused the request (refusal handover failed)";
     default:
         return fallback && *fallback && strlen(fallback) <= 128 ? fallback : "job runner failed";
     }

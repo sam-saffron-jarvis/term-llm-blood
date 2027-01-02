@@ -196,7 +196,7 @@ def check_help_and_limits(exe):
         old = identity(target)
         for args, data in (
                 ((*ARGS, '--tools=all'), b''),
-                ((*ARGS, '--session-db=never.db'), b''),
+                ((*ARGS, '--session-db=never.db', '--unknown-edit-flag'), b''),
                 ((*ARGS, '-c', 'ref.txt'), b'x' * 100),
                 ((*ARGS, '-c', 'ref.txt:1-'), b''),
                 ((*ARGS, '-c', 'link.txt'), b''),

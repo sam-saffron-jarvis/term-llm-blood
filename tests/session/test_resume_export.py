@@ -359,8 +359,8 @@ class SavedMarkdownExport(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, b"")
         help_text = result.stdout.decode("utf-8")
-        self.assertIn("Usage: term-llm sessions export", help_text)
-        self.assertIn("session-<number>.md", help_text)
+        self.assertIn("Usage:\n  term-llm sessions export", help_text)
+        self.assertIn("Export session as Markdown or HTML", help_text)
         self.assertNotIn("\x1b", help_text)
         for option in (
             "--include-system", "--include-reasoning",

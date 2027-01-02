@@ -1,0 +1,269 @@
+namespace cli
+
+// The child shells see only a private temporary HOME and a fake term-llm.
+priv fn run_completion_shell(program: str, args: Vec<str>, dir: str) -> str
+    needs { std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.env = .Some(["HOME=$dir", "XDG_CONFIG_HOME=$dir", "XDG_DATA_HOME=$dir", "XDG_CACHE_HOME=$dir", "PATH=/usr/bin:/bin", "LC_ALL=C"])
+    cmd.cwd = dir.clone()
+    std.sys.timeout(mut cmd, 5000000000)
+    let output = std.sys.run_bytes(cmd, 65536)?
+    if output.status != (std.sys.Exit.Code { code: 0 }) {
+        dbg(std.text.from_utf8(output.stderr) ?? "")
+        assert false
+    }
+    std.text.from_utf8(output.stdout)?
+}
+
+test "Bash completion runtime and syntax" {
+    provide { std.sys.Host } {
+        let .Some(shell) = std.sys.which("bash", .BinaryOnly) else { return }
+        let temp = std.r#test.TempDir.with_prefix("cli-bash")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let dir = temp.path()
+        let script = gen_bash_completion("term-llm")
+        let path = temp.join("complete.sh")?
+        std.sys.write_text(path, script)?
+        let _ = run_completion_shell(shell, ["-n", path.clone()], dir)?
+        std.sys.Fs.make_dir_all("$dir/Project Files")?
+        std.sys.Fs.make_dir_all("$dir/confdir")?
+        std.sys.write_text("$dir/mcp.json", "{}")?
+        std.sys.write_text("$dir/notes.txt", "hi")?
+        assert run_completion_shell(shell, ["-c", "$script$BASH_COLON"], dir)? == "gpt-6\ngpt-6-mini\n"
+        assert run_completion_shell(shell, ["-c", "$script$BASH_EQUALS_BREAK"], dir)? == "openai\n"
+        assert run_completion_shell(shell, ["-c", "$script$BASH_INLINE"], dir)? == "--provider=openai\n"
+        let escaped = run_completion_shell(shell, ["-c", "$script$BASH_FILES"], dir)?
+        assert escaped.contains(r#"META:my\ session\$\(id\)"#)
+        assert escaped.contains("DIR_COUNT:1\nDIR0:Project Files\n")
+        assert escaped.contains("EXT:mcp.json") && !escaped.contains("notes.txt")
+        assert escaped.contains("TILDE_EXT:~/confdir")
+    }
+}
+
+test "Zsh completion autoload directive and syntax" {
+    provide { std.sys.Host } {
+        let .Some(shell) = std.sys.which("zsh", .BinaryOnly) else { return }
+        let temp = std.r#test.TempDir.with_prefix("cli-zsh")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let dir = temp.path()
+        let path = temp.join("_term-llm")?
+        std.sys.write_text(path, gen_zsh_completion("term-llm"))?
+        let _ = run_completion_shell(shell, ["-f", "-n", path.clone()], dir)?
+        std.sys.Fs.make_dir_all("$dir/bin")?
+        let handler = "$dir/bin/term-llm"
+        std.sys.write_text(handler, ZSH_TILDE)?
+        let _ = run_completion_shell("/bin/chmod", ["700", handler.clone()], dir)?
+        let out = run_completion_shell(shell, ["-f", "-c", ZSH_DRIVER], dir)?
+        assert out.contains("CALL_ARGC:3\nCALL_ARG:<__complete>\nCALL_ARG:<ask>\nCALL_ARG:<--pro>\n")
+        assert out.contains("COMP_COUNT:2\n") && out.contains("DESCRIBE_ARG_5:<-S>\nDESCRIBE_ARG_6:<>\n")
+        assert out.contains("COMPSET:-P 1 *=\n") && out.contains("FILES:-g *.(json|yaml)\n")
+        assert out.contains("TILDE_CMD:__complete ask --max-turns 5 --pro\n")
+    }
+}
+
+test "Fish completion empty inline extension tilde and syntax" {
+    provide { std.sys.Host } {
+        let .Some(shell) = std.sys.which("fish", .BinaryOnly) else { return }
+        let temp = std.r#test.TempDir.with_prefix("cli-fish")?
+        defer { std.r#test.TempDir.close_quiet(move temp) }
+        let dir = temp.path()
+        let path = temp.join("term-llm.fish")?
+        std.sys.write_text(path, gen_fish_completion("term-llm", true))?
+        let _ = run_completion_shell(shell, ["--no-config", "--no-execute", path.clone()], dir)?
+        std.sys.write_text("$dir/mcp.json", "{}")?
+        std.sys.write_text("$dir/notes.txt", "hi")?
+        std.sys.Fs.make_dir_all("$dir/bin")?
+        let handler = "$dir/bin/term-llm"
+        std.sys.write_text(handler, FISH_TILDE)?
+        let _ = run_completion_shell("/bin/chmod", ["700", handler.clone()], dir)?
+        let out = run_completion_shell(shell, ["--no-config", "-c", FISH_DRIVER], dir)?
+        assert out.contains("EMPTY_COUNT:0\n")
+        assert out.contains("EXT:--mcp-config=mcp.json") && !out.contains("--mcp-config=json")
+        assert out.contains("TILDE:from-tilde\n")
+    }
+}
+
+priv const BASH_COLON: str = r#"
+term-llm() {
+    printf 'ARGS:%s\n' "$*" >&2
+    printf '%s\n' "openai:gpt-6" "openai:gpt-6-mini" ":6"
+}
+COMP_WORDBREAKS=' "'$'\t''><=;|&(:'
+COMP_WORDS=(term-llm ask -p openai : gpt)
+COMP_CWORD=5
+__term_llm_complete
+printf '%s\n' "${COMPREPLY[@]}"
+"#
+
+priv const BASH_EQUALS_BREAK: str = r#"
+term-llm() {
+    printf '%s\n' "openai" "anthropic" ":4"
+}
+COMP_WORDBREAKS=' "'$'\t''><=;|&(:'
+COMP_WORDS=(term-llm ask --provider = op)
+COMP_CWORD=4
+__term_llm_complete
+printf '%s\n' "${COMPREPLY[@]}"
+"#
+
+priv const BASH_INLINE: str = r#"
+term-llm() {
+    printf '%s\n' "openai" "anthropic" ":4"
+}
+COMP_WORDBREAKS=' "'$'\t''><;|&(:'
+COMP_WORDS=(term-llm ask "--provider=op")
+COMP_CWORD=2
+__term_llm_complete
+printf '%s\n' "${COMPREPLY[@]}"
+"#
+
+priv const BASH_FILES: str = r#"
+term-llm() {
+    if [[ "$2" == "meta" ]]; then
+        printf '%s\n' 'my session$(id)' ':4'
+    elif [[ "$2" == "dirs" ]]; then
+        printf '%s\n' ':16'
+    else
+        printf '%s\n' 'json' ':8'
+    fi
+}
+COMP_WORDBREAKS=' "'$'\t''><=;|&(:'
+COMP_WORDS=(term-llm meta "my")
+COMP_CWORD=2
+__term_llm_complete
+printf 'META:%s\n' "${COMPREPLY[0]}"
+
+cd "$HOME"
+COMP_WORDS=(term-llm dirs "Proj")
+COMP_CWORD=2
+__term_llm_complete
+printf 'DIR_COUNT:%d\nDIR0:%s\n' "${#COMPREPLY[@]}" "${COMPREPLY[0]}"
+
+COMP_WORDS=(term-llm ext --mcp-config = "")
+COMP_CWORD=4
+__term_llm_complete
+printf 'EXT:%s\n' "${COMPREPLY[@]}"
+
+HOME="$HOME"
+COMP_WORDS=(term-llm ext --mcp-config = "~/conf")
+COMP_CWORD=4
+__term_llm_complete
+printf 'TILDE_EXT:%s\n' "${COMPREPLY[@]}"
+"#
+
+priv const ZSH_DRIVER: str = r#"
+fpath=("$HOME" $fpath)
+autoload -Uz _term-llm
+compdef() { : }
+compset() { printf 'COMPSET:%s\n' "$*"; }
+_files() { printf 'FILES:%s\n' "$*"; }
+_path_files() { printf 'PATHFILES:%s\n' "$*"; }
+_describe() {
+    printf 'DESCRIBE_ARGC:%d\n' "$#"
+    local i=1
+    for a in "$@"; do
+        printf 'DESCRIBE_ARG_%d:<%s>\n' "$i" "$a"
+        ((i++))
+    done
+    for a in "$@"; do
+        if [[ "$a" == "completions" ]]; then
+            printf 'COMP_COUNT:%d\n' "${#completions}"
+            printf 'COMP:%s\n' "${completions[@]}"
+        fi
+    done
+}
+term-llm() {
+    {
+        printf 'CALL_ARGC:%d\n' "$#"
+        for a in "$@"; do printf 'CALL_ARG:<%s>\n' "$a"; done
+    } >> "$HOME/calls.log"
+    if [[ "$2" == "ext" ]]; then
+        printf '%s\n' "json" "yaml" ":8"
+    else
+        printf '%s\n' "openai:gpt-6	OpenAI model" "openai:gpt-6-mini	Small model" ":6"
+    fi
+}
+
+# 1. First autoloaded invocation with multiple words and NoSpace (bit 2)
+words=(term-llm ask --pro)
+CURRENT=3
+_term-llm
+
+# 2. Inline flag with FilterFileExt (bit 8)
+words=(term-llm ext --mcp-config=foo)
+CURRENT=3
+_term-llm
+
+# 3. Tilde-prefixed binary path and quoted previous arg
+words=('~/bin/term-llm' ask --max-turns "'5'" --pro)
+CURRENT=5
+_term-llm
+cat "$HOME/calls.log"
+"#
+
+priv const FISH_DRIVER: str = r#"
+source "$HOME/term-llm.fish"
+function term-llm
+    if test "$argv[2]" = "empty"
+        echo ":4"
+    else if test "$argv[2]" = "ext"
+        echo "json"
+        echo ":8"
+    else
+        echo "openai"
+        echo "anthropic"
+        echo ":4"
+    end
+end
+
+# 1. Inline --provider= with zero matches must NOT emit --provider=:4
+function commandline
+    if test "$argv[1]" = "-opc"
+        printf '%s\n' term-llm empty
+    else
+        printf '%s' '--provider='
+    end
+end
+__term_llm_clear_perform_completion_once_result
+__term_llm_prepare_completions
+echo "EMPTY_COUNT:"(count $__term_llm_comp_results)
+
+# 2. Inline --mcp-config= with extension filter matches mcp.json with prefix intact
+cd "$HOME"
+function commandline
+    if test "$argv[1]" = "-opc"
+        printf '%s\n' term-llm ext
+    else
+        printf '%s' '--mcp-config='
+    end
+end
+__term_llm_clear_perform_completion_once_result
+__term_llm_prepare_completions
+for r in $__term_llm_comp_results
+    echo "EXT:$r"
+end
+
+# 3. Tilde-prefixed binary ~/bin/term-llm executes cleanly without eval
+function commandline
+    if test "$argv[1]" = "-opc"
+        printf '%s\n' '~/bin/term-llm' ask
+    else
+        printf '%s' ''
+    end
+end
+__term_llm_clear_perform_completion_once_result
+__term_llm_prepare_completions
+for r in $__term_llm_comp_results
+    echo "TILDE:$r"
+end
+"#
+
+priv const ZSH_TILDE: str = r#"#!/bin/sh
+printf 'TILDE_CMD:%s\n' "$*" >> "$HOME/calls.log"
+printf 'ok\n:4\n'
+"#
+
+priv const FISH_TILDE: str = r#"#!/bin/sh
+printf 'from-tilde\n:4\n'
+"#

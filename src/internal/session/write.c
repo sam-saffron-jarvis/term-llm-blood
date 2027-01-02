@@ -230,7 +230,8 @@ static bool append_at(sqlite3 *db, const char *id, const char *provider, const c
     static const char sql[] = APPEND_AT_SQL;
     static const char projected_sql[] = APPEND_AT_SQL
         " AND EXISTS(SELECT 1 FROM main.sessions g WHERE g.id=s.id AND g.user_turns=?4 "
-        "AND g.transcript_rev=2*?4 AND g.provider=g.provider_key AND g.provider=?2)";
+        "AND g.transcript_rev=2*?4+(SELECT count(*) FROM main.messages m WHERE m.session_id=g.id AND "
+        SESSION_REFUSAL_ROW("m") ") AND g.provider=g.provider_key AND g.provider=?2)";
 #undef APPEND_AT_SQL
     bool projected = sqlite3_table_column_metadata(db, "temp", "blood_sessions", "number",
                                                    NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
@@ -248,7 +249,8 @@ json_t *session_write(sqlite3 *db, json_t *in, const char **err) {
     *err = "invalid session save";
     json_t *expected = json_object_get(in, "expected_turns");
     json_t *start = json_object_get(in, "conversation_start");
-    if (!json_is_object(in) || json_object_size(in) != (size_t)((expected ? 13 : 12) + (start != NULL))) return NULL;
+    if (!json_is_object(in) || json_object_size(in) != (size_t)((expected ? 13 : 12) + (start != NULL) +
+            (json_object_get(in, "model_switch") != NULL))) return NULL;
     const char *id = save_string(json_object_get(in, "id"), 32);
     const char *mode = save_string(json_object_get(in, "mode"), 4);
     const char *provider = save_string(json_object_get(in, "provider"), SESSION_MAX_METADATA);
@@ -273,9 +275,18 @@ json_t *session_write(sqlite3 *db, json_t *in, const char **err) {
 
     *err = "cannot save session";
     if (sqlite3_get_autocommit(db)) return NULL;
-    if (expected && (!json_is_integer(expected) || json_integer_value(expected) < 0 || !*id ||
-                     strcmp(mode, "chat") || json_is_true(update_provider) ||
-                     !append_at(db, id, provider, model, json_integer_value(expected)))) return NULL;
+    if (expected) {
+        const char *raw = json_string_value(json_object_get(in, "model_switch"));
+        json_t *marker = raw ? json_loads(raw, JSON_REJECT_DUPLICATES, NULL) : NULL;
+        const char *from_provider = marker ? json_string_value(json_object_get(marker, "from_provider")) : provider;
+        const char *from_model = marker ? json_string_value(json_object_get(marker, "from_model")) : model;
+        /* The journal lock already checked the exact marker against both routes. */
+        bool ok = json_is_integer(expected) && json_integer_value(expected) >= 0 && *id && !strcmp(mode, "chat") &&
+            (raw ? marker && json_is_true(update_provider) && from_provider && from_model : !json_is_true(update_provider)) &&
+            append_at(db, id, from_provider, from_model, json_integer_value(expected));
+        json_decref(marker);
+        if (!ok) return NULL;
+    }
     char *tools_json = json_dumps(tools, JSON_COMPACT);
     if (!tools_json) return NULL;
     sqlite3_int64 number = 0;

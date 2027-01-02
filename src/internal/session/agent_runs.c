@@ -236,6 +236,20 @@ static json_t *put(sqlite3 *db, json_t *in, const char *parent, const char *chil
     if (sqlite3_finalize(stmt) != SQLITE_OK || rc != SQLITE_DONE) return NULL;
     if (!saved && json_is_true(json_object_get(in,"begin_generation"))) return NULL;
     if (saved && !put_history(db,child,in,text(in,"child_history"))) return NULL;
+    const char *active = text(in,"active_model");
+    if (saved && ((active && *active) || json_is_true(json_object_get(in,"begin_generation")))) {
+        sqlite3_stmt *meta = NULL;
+        json_t *handover = json_object_get(in,"model_handover");
+        json_t *packet = json_pack("{s:O,s:s}","model_handover",handover ? handover : json_null(),
+                                  "active_model",active ? active : "");
+        char *body = packet ? json_dumps(packet,JSON_COMPACT) : NULL;
+        json_decref(packet);
+        bool wrote = body && sqlite3_prepare_v2(db,"INSERT INTO main.metadata(key,value) VALUES("
+            "'blood.agent_route.'||?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",-1,&meta,NULL) == SQLITE_OK &&
+            bind_text(meta,1,child) && bind_text(meta,2,body) && sqlite3_step(meta) == SQLITE_DONE;
+        free(body);
+        if (sqlite3_finalize(meta) != SQLITE_OK || !wrote) return NULL;
+    }
     return agent_handle(db, parent, child, saved);
 }
 
@@ -249,9 +263,11 @@ static json_t *list(sqlite3 *db, const char *parent, size_t budget) {
         "'started',json(CASE WHEN started!=0 THEN 'true' ELSE 'false' END),"
         "'status',run_status,'stop_reason',stop_reason,'turns_used',turns_used,'turns_granted',turns_granted,"
         "'output',output,'error',error,'owner_instance_id',owner_instance_id,'last_activity',CAST(updated_at AS TEXT),"
-        "'notified_at',coalesce(CAST(notified_at AS TEXT),''),'collected_at',coalesce(CAST(collected_at AS TEXT),'')),"
+        "'notified_at',coalesce(CAST(notified_at AS TEXT),''),'collected_at',coalesce(CAST(collected_at AS TEXT),''),"
+        "'model_handover',json(meta.value)->'model_handover','active_model',coalesce(meta.value->>'active_model','')),"
         "run_status IN " ACTIVE " FROM main.session_agent_runs r LEFT JOIN main.session_agent_handles h "
         "ON h.parent_session_id=r.parent_session_id AND h.child_session_id=r.child_session_id "
+        "LEFT JOIN main.metadata meta ON meta.key='blood.agent_route.'||r.child_session_id "
         "WHERE r.parent_session_id=? ORDER BY updated_at DESC";
     sqlite3_stmt *stmt = NULL;
     json_t *rows = json_array();

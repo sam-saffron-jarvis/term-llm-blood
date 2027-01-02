@@ -31,7 +31,7 @@ static const char *const status_name[] = {
 
 struct member {
     enum status status;
-    char id[8], model[265], agent[256], effort[8];
+    char id[33], model[265], agent[256], effort[8];
     const char *error;
     json_t *output;
     background_steer *mail;
@@ -300,7 +300,6 @@ static bool member_metadata(struct member *member, json_t *row, size_t index) {
     const char *effort = bounded_string(row, "effort", sizeof member->effort - 1);
     const char *wire = bounded_string(row, "job", JOB_LIMIT);
     if (!wire || !agent || !model || !effort) return false;
-    snprintf(member->id, sizeof member->id, "w0%u", (unsigned)(index + 1));
     json_t *job = json_loads(wire, JSON_REJECT_DUPLICATES, NULL);
     const char *selector = bounded_string(job, "model", 256);
     const char *id = bounded_string(job, "id", sizeof member->id - 1);
@@ -308,10 +307,17 @@ static bool member_metadata(struct member *member, json_t *row, size_t index) {
     json_t *route = selector ? gpt_model(selector, NULL) : NULL;
     const char *effective_model = tool_str(route, "model");
     const char *effective_effort = tool_str(json_object_get(route, "reasoning"), "effort");
-    bool exact = json_object_size(job) == 9 && id && !strcmp(id, member->id) &&
+    bool valid_id = id && ((id[0] >= 'a' && id[0] <= 'z') || (id[0] >= 'A' && id[0] <= 'Z'));
+    for (size_t i = 1; valid_id && id[i]; ++i) {
+        char c = id[i];
+        valid_id = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '-' || c == '_';
+    }
+    bool exact = json_object_size(job) == 9 && valid_id &&
                  json_is_integer(worker) && json_integer_value(worker) == (json_int_t)(index + 1) &&
                  effective_model && effective_effort && !strcmp(effective_model, model) && !strcmp(effective_effort, effort);
     if (exact) {
+        memcpy(member->id, id, strlen(id) + 1);
         memcpy(member->agent, agent, strlen(agent) + 1);
         memcpy(member->effort, effort, strlen(effort) + 1);
         snprintf(member->model, sizeof member->model, "chatgpt:%s", selector);
@@ -322,6 +328,22 @@ static bool member_metadata(struct member *member, json_t *row, size_t index) {
 }
 
 static bool seed_board(const struct team *team) {
+    json_t *names = json_array();
+    if (!names) return false;
+    for (size_t i = 0; i < team->count; ++i) {
+        if (json_array_append_new(names, json_string(team->members[i].id)) != 0) {
+            json_decref(names);
+            return false;
+        }
+    }
+    char *roster = json_dumps(names, JSON_COMPACT);
+    json_decref(names);
+    if (!roster) return false;
+    uint8_t seeded[256];
+    size_t n = term_swarm_board((const uint8_t *)"y", 1, team->board,
+                                (const uint8_t *)roster, strlen(roster), 1, seeded, sizeof seeded);
+    free(roster);
+    if (!n || seeded[0] != '+') return false;
     for (size_t i = 0; i < team->count; ++i) {
         const struct member *member = &team->members[i];
         json_t *value = json_string(member->agent);

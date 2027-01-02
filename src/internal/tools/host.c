@@ -190,12 +190,14 @@ static char *start(json_t *req,int mode,const char **err) {
 
 // Called only after an explicit TUI opt-in. Keep search separate from host
 // startup: opening the host here would discard workspace and approval state.
-static char *enable_web(json_t *req, const char **err) {
+// A provider that takes over mid-run keeps the search the launch already granted,
+// so only that caller (granted) works without a terminal.
+static char *enable_web(json_t *req, bool granted, const char **err) {
     const char *names = local_text(req,"names");
     bool search = names && (!strcmp(names,"web_search") || !strcmp(names,"web_search,read_url"));
     bool fetch = names && (!strcmp(names,"read_url") || !strcmp(names,"web_search,read_url"));
     if ((!search && !fetch) || !enabled || !tool_config || spawn_cap || chat_memory_root ||
-        !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO) || json_object_size(req)!=1) {
+        (!granted && (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO))) || json_object_size(req)!=1) {
         *err="Web tools are unavailable in this chat's local tool scope";
         return NULL;
     }
@@ -541,7 +543,16 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
         if(json_object_size(req)!=1 || !name || strlen(name)!=json_string_length(json_object_get(req,"name")))return NULL;
         return tool_profile(name,err);
     }
-    if(mode==0 && !strcmp(op,"web_enable")) return enable_web(req,err);
+    if(mode==0 && !strcmp(op,"web_enable")) return enable_web(req,false,err);
+    if(mode==0 && !strcmp(op,"web_switch")) {
+        const char *names=local_text(req,"names");
+        if (!names || json_object_size(req)!=1) return NULL;
+        json_object_del(enabled,"web_search");
+        json_object_del(enabled,"read_url");
+        if (*names) return enable_web(req,true,err);
+        search_close();
+        return strdup("[]");
+    }
     if(mode==0 && !strcmp(op,"web_disable")) {
         if (json_object_size(req) || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) return NULL;
         if (enabled) {

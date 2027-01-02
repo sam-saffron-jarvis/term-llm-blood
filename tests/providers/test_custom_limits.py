@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as td:
         reject(['ask','-p',name,'x'],'engine-managed')
     conf.write_text('proxy: {providers: [grok-bin], url: "http://127.0.0.1:1", token: fixture-not-a-real-token}\n')
     reject(['ask','-p','grok-bin','--tools','read_file','x'],'--tools none')
-    reject(['models','--stale','--refresh'],'choose')
+    reject(['models','--stale','--refresh'],'if any flags in the group [stale refresh] are set')
 print('OK: disabled/allowed_models, explicit companion and no-tool gates')
 from chatgpt_driver import GPT
 with GPT() as g:

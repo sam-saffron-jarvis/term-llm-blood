@@ -43,7 +43,8 @@ static int delegated_http(int phase, const char *url, const char *wire) {
 // Shared GET only after the caller has checked this exact local binding.
 static uint64_t delegated_discover(const uint8_t *model,size_t ml,uint64_t ms,int scoped) {
     json_t *proxy = json_object_get(pv.root,"proxy");
-    const char *root=field(proxy,"url"), *token=field(proxy,"token");
+    const char *root=pv.refusal_proxy ? pv.refusal_scope.root : field(proxy,"url");
+    const char *token=pv.refusal_proxy ? pv.refusal_scope.token : field(proxy,"token");
     size_t len=strlen(root);
     if (!img_valid_root(root) || len>=sizeof pv.delegated.root || !*token ||
         strlen(token)>=sizeof pv.delegated.token) return 3;
@@ -57,8 +58,10 @@ static uint64_t delegated_discover(const uint8_t *model,size_t ml,uint64_t ms,in
     memcpy(pv.delegated.root,root,len+1);
     if (len && root[len-1]=='/') pv.delegated.root[len-1]=0;
     strcpy(pv.delegated.token,token);
-    if (!cfg_provider_token(pv.path,root,pv.delegated.token,sizeof pv.delegated.token)) goto fail;
-    if (!delegated_tag_token(pv.delegated.token, sizeof pv.delegated.token, field(proxy,"tag"))) goto fail;
+    if (!pv.refusal_proxy) {
+        if (!cfg_provider_token(pv.path,root,pv.delegated.token,sizeof pv.delegated.token)) goto fail;
+        if (!delegated_tag_token(pv.delegated.token, sizeof pv.delegated.token, field(proxy,"tag"))) goto fail;
+    }
     uint64_t now=opencode_ms();
     if (!now) goto fail;
     pv.delegated.deadline=now+ms;
@@ -67,6 +70,15 @@ static uint64_t delegated_discover(const uint8_t *model,size_t ml,uint64_t ms,in
     if (scoped) {
         pv.copilot.stage=SCOPED_HTTP_DISCOVERY;
         pv.copilot.attempted=1;
+    }
+    if (pv.refusal_cached==1 && pv.refusal_catalog) {
+        pv.refusal_cached=2;
+        pv.running=1;
+        return 2;
+    }
+    if (ml) {
+        json_decref(pv.refusal_catalog);pv.refusal_catalog=NULL;
+        if (!pv.refusal_proxy) explicit_bzero(&pv.refusal_scope,sizeof pv.refusal_scope);
     }
     if (delegated_http(DELEGATED_DISCOVERY,url,NULL)) return 2;
 fail:
@@ -107,10 +119,16 @@ uint64_t term_delegated_start(const uint8_t *path,size_t n,const uint8_t *name,s
         !grok_config(pv.root,pv.entry,pv.grok_launch))) return 3;
     // Keep Go's alias/effort resolver when a provider needs custom model metadata.
     json_t *models=json_object_get(pv.entry,"models"), *item;
-    if (ml && models) {
+    if (ml && models && !pv.refusal_proxy) {
         size_t i;
         if (!json_is_array(models)) return 3;
-        json_array_foreach(models,i,item) if (!json_is_string(item)) return 3;
+        json_array_foreach(models,i,item) {
+            if (json_is_string(item)) continue;
+            // A refusal rule is not a wire option. Keep ordinary structured
+            // models with aliases or per-model request controls on the SDK.
+            if (!json_is_object(item) || json_object_size(item)!=2 || !*field(item,"id") ||
+                !json_object_get(item,"on_refusal")) return 3;
+        }
     }
     if (ml && (!strcmp(pv.name,"vllm") || !strcmp(pv.spec->name,"openai_compatible")) && *field(pv.entry,"reasoning_effort")) return 3;
     if (ml && !strcmp(pv.name,"venice") && memchr(model,':',ml)) return 3;
@@ -131,12 +149,26 @@ uint64_t term_delegated_name(uint8_t *out,size_t cap) {
 uint64_t term_delegated_read(uint8_t *out,size_t cap) {
     long code=0;
     int phase=pv.delegated.phase;
+    if (pv.refusal_cached==2 && phase==DELEGATED_DISCOVERY && delegated_provider_active()) {
+        size_t n=json_dumpb(pv.refusal_catalog,(char *)out,cap,JSON_COMPACT);
+        pv.refusal_cached=0;pv.running=0;
+        pv.delegated.phase=DELEGATED_READY;pv.copilot.get_complete=0;
+        return n<=cap?n:0;
+    }
     if ((phase!=DELEGATED_DISCOVERY && phase!=DELEGATED_CATALOG) || !delegated_provider_active() || !pv.running || !pv.easy ||
         curl_easy_getinfo(pv.easy,CURLINFO_RESPONSE_CODE,&code)!=CURLE_OK || code!=200 ||
         !pv.length || pv.length>cap ||
         (pv.copilot.stage && !pv.copilot.get_complete) ||
         (pv.delegated.grok_stage == GROK_CATALOG_FETCH && !pv.delegated.grok_get_complete)) return 0;
     size_t n=pv.length;
+    if (phase==DELEGATED_DISCOVERY && *pv.delegated.model) {
+        json_decref(pv.refusal_catalog);
+        pv.refusal_catalog=json_loadb(pv.bytes,n,JSON_REJECT_DUPLICATES,NULL);
+        if (pv.refusal_catalog) {
+            strcpy(pv.refusal_scope.root,pv.delegated.root);
+            strcpy(pv.refusal_scope.token,pv.delegated.token);
+        }
+    }
     memcpy(out,pv.bytes,n);
     close_http();free(pv.bytes);pv.bytes=NULL;pv.length=pv.capacity=0;pv.running=0;
     // Page requests reuse only this snapshot and the original deadline.

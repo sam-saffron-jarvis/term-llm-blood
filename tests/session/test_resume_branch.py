@@ -18,7 +18,7 @@ def main():
         db = gpt.root / "branch.db"
         gpt.turns = [a1, a2, a3]
         ask(gpt, db, q1, a1)
-        ask(gpt, db, q2, a2, "-r#1")
+        ask(gpt, db, q2, a2, "-r=#1")
         original = show_detail(gpt, db, "#1")
         original_id = original["session"]["id"]
         snapshot = db.read_bytes()

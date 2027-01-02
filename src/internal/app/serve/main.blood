@@ -25,7 +25,12 @@ pub fn send(status: u64, body: str) needs { image.Native } {
     let _ = image.Native.web_reply(status,std.bytes.of_str(body))
 }
 
-priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, jobs: bool, mut runs: app.serve.sessions.Runs) needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+// `providers.NAME.display_name`: the web UI shows it instead of the key.
+pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
+    try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
+}
+
+priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, profile: Option<app.serve.webagents.Profile>, jobs: bool, mut runs: app.serve.sessions.Runs) needs { agents.profile.Native, mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     if req.path.starts_with("/v2/") {
         if jobs && profile.is_none() { app.serve.jobs.dispatch(req) }
         else { send(404,"{\"error\":{\"message\":\"Not found\"}}") }
@@ -42,7 +47,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         if req.path == "/v1/events" { send(1000,"id: 0\nevent: ready\ndata: {\"v\":1,\"instance_id\":\"local\",\"latest_sequence\":0,\"heartbeat_ms\":10000,\"replay_limit\":0}\n\n"); return }
         if req.path == "/v1/capabilities" && profile.is_some() { send(200,app.serve.uploads.capabilities()); return }
         let agent = if profile is .Some(p) { p.key.clone() } else { "" }
-        let data = if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" { app.serve.sessions.query(req) } else { agent_read(req.path,name,model,agent,profile.is_some()) }
+        let data = if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" { app.serve.sessions.query(req) } else { agent_read(req.path,name,model,agent,profile.is_some(),runs.display) }
         if !data.is_empty() { send(200,data); return }
     }
     if req.method == "POST" && req.path == "/v1/responses" {
@@ -52,7 +57,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
     send(404,"{\"error\":{\"message\":\"Not found\"}}")
 }
 
-pub fn web_main(args: [str], path: str) -> u8 needs { mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, agents.profile.Native, std.sys.Fs, std.os.Libc } {
+pub fn web_main(args: [str], path: str) -> u8 needs { mcp.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, agents.profile.Native, std.sys.Fs, std.os.Libc } {
     let opts = match parse(args) {
         .Ok(v) => v,
         .Err(e) => return cmd.cli_error(e),
@@ -155,7 +160,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { mcp.Native, config.Yaml, i
     }
     let buf = std.bytes.Bytes.zeroed(1048576)
     let serial: u64 = 0
-    let runs = app.serve.sessions.Runs {}
+    let runs = app.serve.sessions.Runs { display: display_name(cfg,name) }
     loop {
         let n = image.Native.web_next(mut buf.slice_mut(0,buf.len()))
         if n == 0 { return cmd.cli_error("web listener closed") }
@@ -170,13 +175,13 @@ pub fn web_main(args: [str], path: str) -> u8 needs { mcp.Native, config.Yaml, i
                     send(400,app.serve.completions.completion_error("invalid_request_error","Chat completions are stateless"))
                 } else {
                     serial += 1
-                    app.serve.completions.post(req,upstream,api_model,serial)
+                    app.serve.completions.post(req,upstream,api_name,api_model,serial,source,file)
                 }
                 continue
             }
             // Web discovery shares the effective identity with Responses via dispatch.
             if !opts.web && req.method == "GET" {
-                let data = web_catalog(req.path,api_name,api_model)
+                let data = web_catalog(req.path,api_name,api_model,display_name(cfg,api_name))
                 if !data.is_empty() { send(200,data); continue }
             }
         }

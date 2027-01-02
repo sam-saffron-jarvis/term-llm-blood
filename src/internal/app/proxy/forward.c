@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "macos/compat.h"
 #include "internal/app/proxy/ledger/writer.h"
+#include "internal/llm/providers/responses/responses.h"
 #include <event2/buffer.h>
 #include <event2/bufferevent.h>
 #include <sys/socket.h>
@@ -13,7 +14,10 @@ struct relay {
     struct curl_slist *headers;
     struct event *deadline, *retry;
     int attached, started, sse, json, local, tap, timeout;
-    char *sample, *override;
+    char *sample, *override, *refusal_body;
+    const char *refusal_key;
+    size_t refusal_len;
+    int refusal_complete;
     size_t cap, bytes;
     char caller[192], id[40];
     long long seq, start, first, activity;
@@ -22,6 +26,22 @@ struct relay {
     int waiting, result;
     long status;
 };
+// Preserve only the structured Responses refusal. The static proxy still
+// redacts unrelated upstream error bodies, and never exposes its bearer.
+enum { REFUSAL_BODY_MAX = 64 * 1024 };
+static char *refusal_response(const char *body, size_t n, const char *key) {
+    if (!key || !n || n > REFUSAL_BODY_MAX) return NULL;
+    json_t *refusal = gpt_responses_http_refusal(body, n);
+    if (!refusal) return NULL;
+    gpt_refusal_redact(refusal, key);
+    json_t *payload = json_pack("{s:{s:s,s:s}}", "error", "code", js_text(refusal, "code"),
+                                "message", js_text(refusal, "explanation"));
+    json_decref(refusal);
+    char *wire = json_dumps(payload, JSON_COMPACT);
+    json_decref(payload);
+    return wire;
+}
+
 static long long millis(clockid_t clk) {
     struct timespec t;
     clock_gettime(clk, &t);
@@ -227,8 +247,17 @@ static void respond(struct relay *x, int ok, long status) {
         else if (x->started) {
             // Truncated upstream must not become an apparently complete chunked response.
             evhttp_connection_free(conn);
-        } else
-            proxy_error(x->r, status >= 400 && status < 600 ? (int)status : 502);
+        } else {
+            char *refusal = x->refusal_complete && x->status == status && status >= 400 && status < 600 ?
+                refusal_response(x->refusal_body, x->refusal_len, x->refusal_key) : NULL;
+            struct evbuffer *buf = refusal ? evbuffer_new() : NULL;
+            if (buf && !evbuffer_add(buf, refusal, strlen(refusal))) {
+                evhttp_add_header(evhttp_request_get_output_headers(x->r), "Content-Type", "application/json");
+                evhttp_send_reply(x->r, (int)status, NULL, buf);
+            } else proxy_error(x->r, status >= 400 && status < 600 ? (int)status : 502);
+            if (buf) evbuffer_free(buf);
+            free(refusal);
+        }
     }
     if (x->deadline)
         event_free(x->deadline);
@@ -242,6 +271,7 @@ static void respond(struct relay *x, int ok, long status) {
     json_decref(x->meta);
     free(x->sample);
     free(x->override);
+    free(x->refusal_body);
     free(x);
     proxy_reactor_drained(p);
 }
@@ -249,6 +279,7 @@ void proxy_relay_done(CURL *easy, CURLcode code) {
     struct relay *x = NULL;
     curl_easy_getinfo(easy, CURLINFO_PRIVATE, &x);
     if (x) {
+        x->refusal_complete = code == CURLE_OK;
         if (code == CURLE_OPERATION_TIMEDOUT)
             x->timeout = 1;
         finish(x, code == CURLE_OK);
@@ -317,8 +348,16 @@ static size_t receive(char *data, size_t unit, size_t count, void *arg) {
         return 0;
     if (!x->started) {
         curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &status);
-        if (!begin(x, status))
-            return 0;
+        if (!begin(x, status)) {
+            if (!x->refusal_key || status < 400 || status >= 600 || len > REFUSAL_BODY_MAX - x->refusal_len)
+                return 0;
+            if (!x->refusal_body) x->refusal_body = malloc(REFUSAL_BODY_MAX);
+            if (!x->refusal_body) return 0;
+            memcpy(x->refusal_body + x->refusal_len, data, len);
+            x->refusal_len += len;
+            x->activity = now();
+            return len;
+        }
     }
     if (pr_wait(x->r))
         return retry_later(x) ? 0 : CURL_WRITEFUNC_PAUSE;
@@ -409,6 +448,7 @@ void proxy_forward(Proxy *p, struct evhttp_request *r, json_t *route, const char
     x->p = p;
     x->r = r;
     x->override = override;
+    if (!strcmp(method, "POST") && !strcmp(suffix, "/responses")) x->refusal_key = key;
     x->activity = x->start = now();
     x->tap = proxy_usage_mode(route) == 1 && strcmp(method, "HEAD") && strcmp(suffix, "/models");
     int err = admit(x, route, suffix, method, n, hash);

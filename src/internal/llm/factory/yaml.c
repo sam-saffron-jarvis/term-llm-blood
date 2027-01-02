@@ -1,4 +1,6 @@
 #include "internal/llm/factory/provider.h"
+#include <errno.h>
+#include <math.h>
 #include <yaml.h>
 
 #define PROVIDER_YAML_LIMIT (1024u * 1024u)
@@ -14,7 +16,7 @@ typedef struct {
 typedef enum {
     PROVIDER_ANY, PROVIDER_ROOT, PROVIDER_PROVIDERS, PROVIDER_PROVIDER, PROVIDER_ENV, PROVIDER_HEADERS, PROVIDER_MCP,
     PROVIDER_MODELS, PROVIDER_MODEL, PROVIDER_RESPONSES, PROVIDER_RESPONSE_FEATURE, PROVIDER_STALL_GUARD,
-    PROVIDER_KEEPALIVE, PROVIDER_BOOL
+    PROVIDER_KEEPALIVE, PROVIDER_BOOL, PROVIDER_REFUSAL
 } ProviderYamlScope;
 
 static void provider_event_delete(yaml_event_t *event) {
@@ -89,7 +91,32 @@ static char *provider_event_key(const yaml_event_t *event, ProviderYamlScope sco
     return key;
 }
 
+// on_refusal is the one setting whose YAML type matters: "off", false and null
+// each mean something different. Resolve plain scalars as yaml.v3 does.
+static json_t *provider_typed_scalar(const yaml_event_t *e) {
+    const char *s = (const char *)e->data.scalar.value;
+    size_t n = e->data.scalar.length;
+    if (e->data.scalar.style == YAML_PLAIN_SCALAR_STYLE) {
+        static const char *const nulls[] = {"", "~", "null", "Null", "NULL", NULL};
+        static const char *const yes[] = {"true", "True", "TRUE", NULL}, *const no[] = {"false", "False", "FALSE", NULL};
+        for (size_t i = 0; nulls[i]; ++i) if (!strcmp(s, nulls[i])) return json_null();
+        for (size_t i = 0; yes[i]; ++i) if (!strcmp(s, yes[i])) return json_true();
+        for (size_t i = 0; no[i]; ++i) if (!strcmp(s, no[i])) return json_false();
+        if (strspn(s, "+-.0123456789eE") == n && strpbrk(s, "0123456789")) {
+            char *end;
+            errno = 0;
+            long long whole = strtoll(s, &end, 10);
+            if (!*end && !errno) return json_integer(whole);
+            double real = strtod(s, &end);
+            if (!*end && isfinite(real)) return json_real(real);
+        }
+    }
+    return json_stringn(s, n);
+}
+
 static ProviderYamlScope provider_child(ProviderYamlScope scope, const char *key) {
+    if (scope == PROVIDER_REFUSAL) return scope;
+    if ((scope == PROVIDER_PROVIDER || scope == PROVIDER_MODEL) && !strcmp(key, "on_refusal")) return PROVIDER_REFUSAL;
     if (scope == PROVIDER_ROOT) {
         if (!strcmp(key, "providers")) return PROVIDER_PROVIDERS;
         if (!strcmp(key, "mcp")) return PROVIDER_MCP;
@@ -149,6 +176,7 @@ static json_t *provider_value(ProviderYaml *p, ProviderYamlScope scope, unsigned
             }
             return NULL;
         }
+        if (scope == PROVIDER_REFUSAL) return provider_typed_scalar(e);
         return json_stringn((const char *)s, n);
     }
 
@@ -156,7 +184,8 @@ static json_t *provider_value(ProviderYaml *p, ProviderYamlScope scope, unsigned
         if (e->data.sequence_start.anchor || e->data.sequence_start.tag) return NULL;
         json_t *array = json_array();
         if (!array) return NULL;
-        ProviderYamlScope item = scope == PROVIDER_MODELS ? PROVIDER_MODEL : (scope == PROVIDER_MCP ? PROVIDER_MCP : PROVIDER_ANY);
+        ProviderYamlScope item = scope == PROVIDER_MODELS ? PROVIDER_MODEL :
+            (scope == PROVIDER_MCP || scope == PROVIDER_REFUSAL ? scope : PROVIDER_ANY);
         while (provider_next(p)) {
             if (p->event.type == YAML_SEQUENCE_END_EVENT) return array;
             json_t *child = provider_value(p, item, depth + 1);

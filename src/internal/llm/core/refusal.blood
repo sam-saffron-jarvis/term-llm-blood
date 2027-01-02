@@ -1,0 +1,58 @@
+namespace llm.core
+
+/// A request the provider's safety system declined. The same request would be
+/// declined again, so it is never retried.
+pub struct Refusal {
+    pub provider: str = "",
+    // "cyber", "policy" or "".
+    pub kind: str = "",
+    pub code: str = "",
+    pub category: str = "",
+    pub explanation: str = "",
+    // The HTTP error that carried it. Go keeps that as the visible text.
+    pub error: str = "",
+    // The refused attempt had already made a tool call.
+    pub tools: bool = false,
+}
+
+pub fn Refusal.text(refusal: Refusal) -> str {
+    if !refusal.error.is_empty() { return refusal.error.clone() }
+    let text = "${refusal.provider} refused this request"
+    if !refusal.category.is_empty() { text.push(" (${refusal.category})") }
+    if refusal.explanation.is_empty() { return "$text: the provider gave no further reason" }
+    "$text: ${refusal.explanation}"
+}
+
+/// Read the refusal the native response decoder reports.
+pub fn parse_refusal(wire: str) -> Option<Refusal> {
+    (try {
+        let doc = std.json.Cursor.new(wire)
+        Refusal {
+            provider: doc.field("provider")?.as_str()?,
+            kind: doc.field("type")?.as_str()?,
+            code: doc.field("code")?.as_str()?,
+            category: doc.field("category")?.as_str()?,
+            explanation: doc.field("explanation")?.as_str()?,
+            error: if doc.opt_field("error")? is .Some(error) { error.as_str()? } else { "" },
+            tools: if doc.opt_field("tools")? is .Some(tools) { tools.as_bool()? } else { false },
+        }
+    }).ok()
+}
+
+test "refusal text matches Go with and without a category and explanation" {
+    // Go: internal/llm/core/refusal.go, RefusalError.Error.
+    assert Refusal { provider: "Claude" }.text() == "Claude refused this request: the provider gave no further reason"
+    assert Refusal { provider: "Claude", category: "cyber", explanation: "why" }.text() ==
+        "Claude refused this request (cyber): why"
+    assert Refusal { provider: "Responses API", explanation: "why", error: "HTTP 403: why" }.text() == "HTTP 403: why"
+}
+
+test "refusal reports from the decoder keep every field and reject anything else" {
+    let found = parse_refusal(r#"{"provider":"Responses API","type":"cyber","code":"cyber_policy","category":"","explanation":"no","error":"HTTP 403"}"#)
+    assert found is .Some(_)
+    if found is .Some(refusal) {
+        assert refusal.kind == "cyber" && refusal.code == "cyber_policy" && refusal.text() == "HTTP 403"
+    }
+    assert parse_refusal("{}").is_none()
+    assert parse_refusal("").is_none()
+}

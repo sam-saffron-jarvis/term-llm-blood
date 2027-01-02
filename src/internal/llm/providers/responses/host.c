@@ -20,7 +20,7 @@ static char reason[320];
 
 void gpt_reset(void) {
     protocol=NULL;replay_stream=replay_refusal=tool_finish=binary_stream=false;
-    json_decref(stream.queue); json_decref(stream.calls);
+    json_decref(stream.queue); json_decref(stream.calls); json_decref(stream.refusal);
     free(stream.pending); free(stream.event_data);
     memset(&stream,0,sizeof stream); consumed=0;failure=NULL;
 }
@@ -47,6 +47,16 @@ int grok_calls_pending(void) {
 }
 int tool_batch_complete(void) { return tool_finish && stream.completed && !stream.failed && !failure; }
 int gpt_uses_responses(void){return !protocol || !strcmp(protocol,"responses");}
+bool gpt_note_http_refusal(const char *body, size_t len, const char *message, const char *secret) {
+    if (!gpt_uses_responses()) return false;
+    json_decref(stream.refusal);
+    stream.refusal = gpt_responses_http_refusal(body, len);
+    if (!stream.refusal) return false;
+    gpt_refusal_redact(stream.refusal, secret);
+    // The HTTP error stays the visible text, as in Go.
+    json_object_set_new(stream.refusal, "error", json_string(message));
+    return true;
+}
 char *gpt_prepare(const uint8_t *body,size_t len) {
     gpt_reset();
     // The refusal gate also protects tool-less and board-only worker runs:
@@ -77,6 +87,11 @@ int gpt_event(Gpt *s,json_t *event) {
         if (bedrock || !strcmp(protocol,"opencode-messages")) {
             // Scoped Messages adapters must not finish a partial tool use.
             const char *kind = json_string_value(json_object_get(event, "type"));
+            const char *stop = json_string_value(json_object_get(s->calls, "stop_reason"));
+            // A scoped stream cannot overwrite a refusal with a successful
+            // tool terminal. Allow the final stop to report the refusal.
+            if (stop && !strcmp(stop, "refusal") &&
+                (!kind || (strcmp(kind, "message_stop") && strcmp(kind, "ping")))) return -1;
             // A unary Messages object cannot replace a streamed message_stop.
             if (bedrock && (!kind || !strcmp(kind,"message") || json_object_get(event,"error"))) return -1;
             if (bedrock && strcmp(kind,"message_start") && strcmp(kind,"ping") &&
@@ -88,10 +103,8 @@ int gpt_event(Gpt *s,json_t *event) {
             }
             if (kind && !strcmp(kind, "message_stop")) {
                 if (!json_object_get(s->calls, "started")) return -1;
-                if (bedrock && json_object_get(s->calls,"next_tool")) {
-                    const char *stop=json_string_value(json_object_get(s->calls,"stop_reason"));
-                    if (!stop || strcmp(stop,"tool_use")) return -1;
-                }
+                if (bedrock && json_object_get(s->calls,"next_tool") &&
+                    (!stop || (strcmp(stop,"tool_use") && strcmp(stop,"refusal")))) return -1;
                 const char *key;
                 json_t *tool;
                 json_object_foreach(json_object_get(s->calls, "blocks"), key, tool) {
@@ -99,9 +112,7 @@ int gpt_event(Gpt *s,json_t *event) {
                     if (json_is_object(tool) && !json_is_true(json_object_get(tool, "closed"))) return -1;
                 }
             }
-            int result = provider_anthropic_event(s, event);
-            const char *reason = json_string_value(json_object_get(s->calls, "stop_reason"));
-            return reason && !strcmp(reason, "refusal") ? -1 : result;
+            return provider_anthropic_event(s, event);
         }
         if(!strcmp(protocol,"chat"))return provider_chat_event(s,event);
         if(!strcmp(protocol,"anthropic"))return provider_anthropic_event(s,event);
@@ -110,6 +121,7 @@ int gpt_event(Gpt *s,json_t *event) {
     const char *type=json_string_value(json_object_get(event,"type"));
     if(!type || s->failed)return -1;
     if(!strcmp(type,"response.failed") || !strcmp(type,"error") || !strcmp(type,"response.incomplete")) {
+        if (strcmp(type, "response.incomplete") && !s->refusal) s->refusal = gpt_responses_event_refusal(event);
         s->error=gpt_failure(event);s->failed=true;return -1;
     }
     if(s->completed)return -1;
@@ -166,12 +178,18 @@ size_t gpt_drain(const char *data,size_t len,unsigned status,uint8_t *out,size_t
     }
     consumed=len;
     if(status==200 && !stream.completed && !failure)failure="ChatGPT: incomplete response";
-    if(failure) {
+    if(failure && !stream.refusal) {
         size_t n=strlen(failure);if(n>=cap)return 0;
         out[0]='-';memcpy(out+1,failure,n);return 1+n;
     }
-    if(!json_array_size(stream.queue))return 0;
-    size_t i,pos=1;json_t *event;out[0]='+';
+    if(!stream.refusal && !json_array_size(stream.queue))return 0;
+    size_t i,pos=1;json_t *event;out[0]=stream.refusal?'!':'+';
+    if (stream.refusal) {
+        // The first line is the refusal; text that arrived before it follows.
+        size_t n = json_dumpb(stream.refusal, (char *)out + pos, cap - pos, JSON_COMPACT);
+        if (!n || n >= cap - pos) return cap + 1;
+        pos += n; out[pos++] = '\n';
+    }
     json_array_foreach(stream.queue,i,event) {
         size_t n=json_dumpb(event,(char*)out+pos,cap-pos,JSON_COMPACT);
         if(!n || n>=cap-pos)return cap+1;

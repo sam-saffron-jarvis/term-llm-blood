@@ -9,14 +9,26 @@ goals conflict the earlier one wins.
 
 ## Porting rules
 
-- **Go decides behavior.** Read the Go code before you port or fix something.
-  A checkout usually sits at `../term-llm`. Treat it as read-only, and read the
-  pinned revision in [CONTRIBUTING.md](CONTRIBUTING.md#source-and-artifact-provenance)
-  (`git -C ../term-llm show <rev>:<path>`), because its working tree moves on.
+- **Catch up first.** Before new porting work, bring the port up to date with
+  Go by following [CATCHING_UP.md](CATCHING_UP.md). If that is too much to do
+  first, catch up at least the packages you will touch.
+- **Port the latest Go.** Read the Go code before you port or fix something. A
+  checkout usually sits at `../term-llm`. Fetch it, then read `origin/main`
+  (`git -C ../term-llm show origin/main:<path>`), because its working tree may
+  hold unfinished work. The revisions in
+  [CONTRIBUTING.md](CONTRIBUTING.md#source-and-artifact-provenance) only make SDK
+  and test oracle builds repeatable. They are not porting targets.
+- **Be 100% faithful.** Match Go's behavior, output, defaults, network use and
+  errors. Do not simplify, improve or leave out parts of a feature, and do not
+  offer that as an option.
+- **Fix Go's bugs in Go.** Track and fix them in
+  [term-llm](https://github.com/term-llm/term-llm) itself, as a separate change,
+  then port the fix. Never fix or work around one only here.
 - **Put code where Go puts it.** Go's `internal/mcp` is `src/internal/mcp` here.
   [PACKAGES.md](PACKAGES.md) maps every directory; search it first.
-- **Document differences.** If the port must differ from Go, say so in the
-  matching guide under `docs/`.
+- **Differences are unfinished work.** If something cannot match Go yet, record the
+  gap in the matching guide under `docs/` and close it later. A documented
+  difference is not permission to keep it.
 - **Prefer Blood to C.** Add C only for something Blood cannot do yet, and keep
   it beside the Blood code that calls it.
 

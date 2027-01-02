@@ -1,0 +1,328 @@
+namespace cli
+
+pub const COMPLETE_REQUEST: str = "__complete"
+pub const COMPLETE_NO_DESC_REQUEST: str = "__completeNoDesc"
+pub const COMP_DEFAULT: u64 = 0
+pub const COMP_ERROR: u64 = 1
+pub const COMP_NO_SPACE: u64 = 2
+pub const COMP_NO_FILE: u64 = 4
+pub const COMP_FILTER_EXT: u64 = 8
+pub const COMP_FILTER_DIRS: u64 = 16
+pub const COMP_KEEP_ORDER: u64 = 32
+
+pub struct CompletionRequest {
+    pub key: str
+    pub command: u64
+    pub flag: Option<str>
+    pub args: Vec<str>
+    pub prefix: str
+    pub flags: FlagSet
+}
+
+pub struct CompletionResult {
+    pub command: u64
+    pub candidates: Vec<str>
+    pub directive: u64
+    pub request: Option<CompletionRequest>
+    pub error: str
+    pub warnings: str
+    pub no_descriptions: bool
+}
+
+pub struct CompletionOutput {
+    pub output: str
+    pub stderr: str
+}
+
+pub fn completion_with_desc(choice: str, description: str) -> str {
+    if description == "" { choice.clone() } else { "$choice\t$description" }
+}
+
+pub fn completion_directive_text(directive: u64) -> str {
+    if directive == COMP_DEFAULT { return "ShellCompDirectiveDefault" }
+    let names: Vec<str> = []
+    let all = ["Error", "NoSpace", "NoFileComp", "FilterFileExt", "FilterDirs", "KeepOrder"]
+    for i in 0..all.len() {
+        if directive & (1u64 << i) != 0 { names.push("ShellCompDirective${all[i]}") }
+    }
+    std.text.join(names, ", ")
+}
+
+/// Supply the candidates/directive returned by the requesting callback. The
+/// callback may have arbitrary effects; parsing and formatting stay pure.
+pub fn CompletionResult.finish(mut result: CompletionResult, candidates: Vec<str>, directive: u64) {
+    if result.request.is_none() { return }
+    for candidate in candidates { result.candidates.push(candidate.clone()) }
+    result.directive = directive
+    result.request = .None
+}
+
+pub fn CompletionResult.render(result: CompletionResult) -> CompletionOutput {
+    let output = ""
+    let stderr = result.warnings.clone()
+    let directive = result.directive
+    if result.error != "" {
+        stderr.push("Completion error: ${result.error}\n")
+        directive = COMP_ERROR
+    } else {
+        for item in result.candidates {
+            let (line, _, _) = split_first(item, "\n")
+            if result.no_descriptions {
+                let (choice, _, _) = split_first(line, "\t")
+                output.push(choice.trim())
+            } else {
+                output.push(line.trim())
+            }
+            output.push("\n")
+        }
+    }
+    output.push(":$directive\n")
+    stderr.push("Completion ended with directive: ${completion_directive_text(directive)}\n")
+    CompletionOutput { output: move output, stderr: move stderr }
+}
+
+pub fn Tree.complete(t: Tree, request_cmd: str, args: Vec<str>) -> CompletionResult {
+    let result = CompletionResult {
+        command: 0, candidates: [], directive: COMP_DEFAULT, request: .None, error: "", warnings: "",
+        no_descriptions: request_cmd == COMPLETE_NO_DESC_REQUEST,
+    }
+    let prefix = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+    let preceding = if args.is_empty() { Vec.new<str>() } else { args.slice(0, args.len() - 1) }
+    if t.match_builtin_help(0, preceding) is .Some(help_args) {
+        result.directive = COMP_NO_FILE
+        let found = t.find(0, help_args)
+        if found.error == "" {
+            result.command = found.command
+            for sub in t.sorted_children(found.command) {
+                let child = t.commands[sub]
+                if t.available(sub) && child.name().starts_with(prefix) {
+                    result.candidates.push(completion_with_desc(child.name(), child.short))
+                }
+            }
+        }
+        return result
+    }
+    let found = t.find(0, preceding)
+    if found.error != "" {
+        result.error = "unable to find a command for arguments: [${std.text.join(preceding, " ")}]"
+        return result
+    }
+    let id = found.command
+    result.command = id
+    let spec = t.commands[id]
+    let views = t.flag_views(id, true)
+    let scan = scan_completion_args(spec, views.merged, found.args, prefix)
+    if scan.error != "" {
+        result.error = scan.error.clone()
+        return result
+    }
+    let pos_args = scan.args.clone()
+    if !spec.disable_flag_parsing {
+        let error = views.merged.parse(scan.args)
+        result.warnings = views.merged.warnings.clone()
+        if error != "" {
+            result.error = "error while parsing flags from args [${std.text.join(scan.args, " ")}]: $error"
+            return result
+        }
+        pos_args = views.merged.args.clone()
+    }
+    for name in ["help", "version"] {
+        if views.merged.lookup(name) is .Some(i) {
+            if views.merged.flags[i].auto_generated && views.merged.flags[i].changed {
+                result.directive = COMP_NO_FILE
+                return result
+            }
+        }
+    }
+    if scan.flag is .Some(i) {
+        let f = views.merged.flags[i]
+        if !f.filename_exts.is_empty() {
+            result.candidates = f.filename_exts.clone()
+            result.directive = COMP_FILTER_EXT
+        } else if f.dir_only {
+            result.directive = COMP_FILTER_DIRS
+        } else if f.completion != "" {
+            result.request = .Some(completion_request(f.completion, id, .Some(f.name.clone()), pos_args, scan.prefix, views.merged))
+        }
+        return result
+    }
+    let excluded = mutually_exclusive_blocked(t, id, views.merged)
+    if prefix.starts_with("-") && !prefix.contains("=") && !scan.terminated {
+        result.directive = COMP_NO_FILE
+        result.candidates = complete_required_flags(views.merged, prefix, excluded)
+        if result.candidates.is_empty() {
+            append_flag_candidates(mut result.candidates, views.inherited, views.merged, prefix, excluded)
+            append_flag_candidates(mut result.candidates, views.local, views.merged, prefix, excluded)
+        }
+        if spec.disable_flag_parsing && spec.completion != "" {
+            result.request = .Some(completion_request(spec.completion, id, .None, pos_args, prefix, views.merged))
+        }
+        return result
+    }
+    let local_changed = false
+    for f in views.non_persistent.flags {
+        if views.merged.changed(f.name) { local_changed = true }
+    }
+    if pos_args.is_empty() && !local_changed {
+        for sub in t.sorted_children(id) {
+            if !t.available(sub) { continue }
+            result.directive = COMP_NO_FILE
+            let child = t.commands[sub]
+            if child.name().starts_with(prefix) { result.candidates.push(completion_with_desc(child.name(), child.short)) }
+        }
+        if id == 0 && t.has_available_children(id) && t.find_child(id, "help").is_none() && "help".starts_with(prefix) {
+            result.candidates.push(completion_with_desc("help", "Help about any command"))
+        }
+    }
+    for candidate in complete_required_flags(views.merged, prefix, excluded) { result.candidates.push(candidate.clone()) }
+    if !spec.valid_args.is_empty() {
+        if pos_args.is_empty() {
+            result.directive = COMP_NO_FILE
+            for v in spec.valid_args {
+                if v.starts_with(prefix) { result.candidates.push(v.clone()) }
+            }
+        }
+    } else if spec.completion != "" {
+        result.request = .Some(completion_request(spec.completion, id, .None, pos_args, prefix, views.merged))
+    }
+    result
+}
+
+priv fn completion_request(key: str, id: u64, move flag: Option<str>, args: Vec<str>, prefix: str, flags: FlagSet) -> CompletionRequest {
+    CompletionRequest { key: key.clone(), command: id, flag: move flag, args: args.clone(), prefix: prefix.clone(), flags: flags.clone() }
+}
+
+priv fn complete_required_flags(flags: FlagSet, prefix: str, excluded: Set<str>) -> Vec<str> {
+    let candidates: Vec<str> = []
+    for i in flags.sorted_indices() {
+        let f = flags.flags[i]
+        if f.required && !f.changed && !f.hidden && f.deprecated == "" && !excluded.contains(f.name) {
+            append_flag_name(mut candidates, flags, i, prefix)
+        }
+    }
+    candidates
+}
+
+priv fn append_flag_candidates(mut candidates: Vec<str>, view_flags: FlagSet, parsed: FlagSet, prefix: str, excluded: Set<str>) {
+    for i in view_flags.sorted_indices() {
+        let f = view_flags.flags[i]
+        if f.hidden || f.deprecated != "" || excluded.contains(f.name) { continue }
+        if parsed.changed(f.name) && !f.value.repeatable() { continue }
+        append_flag_name(mut candidates, view_flags, i, prefix)
+    }
+}
+
+priv fn append_flag_name(mut candidates: Vec<str>, fs: FlagSet, i: u64, prefix: str) {
+    let f = fs.flags[i]
+    let long = "--${f.name}"
+    if long.starts_with(prefix) { candidates.push(completion_with_desc(long, f.usage)) }
+    let short = "-${f.shorthand}"
+    if prefix == "-" || prefix == short {
+        if fs.shorthand_lookup(f.shorthand) is .Some(si) && si == i { candidates.push(completion_with_desc(short, f.usage)) }
+    }
+}
+
+priv fn mutually_exclusive_blocked(t: Tree, command: u64, flags: FlagSet) -> Set<str> {
+    let blocked = Set.new<str>()
+    let cur: Option<u64> = .Some(command)
+    while cur is .Some(id) {
+        for group in t.commands[id].mutually_exclusive {
+            let any = false
+            for name in group {
+                if flags.changed(name) { any = true }
+            }
+            if any {
+                for name in group {
+                    if !flags.changed(name) { let _ = blocked.insert(name.clone()) }
+                }
+            }
+        }
+        cur = t.commands[id].parent
+    }
+    blocked
+}
+
+priv struct CompArgScan {
+    flag: Option<u64>
+    args: Vec<str>
+    prefix: str
+    terminated: bool
+    error: str
+}
+
+priv fn scan_completion_args(spec: CommandSpec, flags: FlagSet, args: Vec<str>, last: str) -> CompArgScan {
+    let scan = CompArgScan { flag: .None, args: args.clone(), prefix: last.clone(), terminated: false, error: "" }
+    if spec.disable_flag_parsing { return scan }
+    let pending: Option<u64> = .None
+    let pending_idx: u64 = 0
+    for i in 0..args.len() {
+        let arg = args[i]
+        if pending.is_some() {
+            pending = .None
+            continue
+        }
+        if arg == "--" || (!flags.interspersed && (arg.len() <= 1 || !arg.starts_with("-"))) {
+            scan.terminated = true
+            return scan
+        }
+        if arg.len() <= 1 || !arg.starts_with("-") { continue }
+        if arg.starts_with("--") {
+            if arg.contains("=") { continue }
+            if flags.lookup(arg[2..]) is .Some(f) && flags.flags[f].no_opt_def_val == "" {
+                pending = .Some(f)
+                pending_idx = i
+            }
+        } else if short_token_pending(flags, arg[1..]) is .Some(f) {
+            pending = .Some(f)
+            pending_idx = i
+        }
+    }
+    if pending.is_some() {
+        scan.flag = pending
+        let filtered: Vec<str> = []
+        for i in 0..args.len() {
+            if i != pending_idx { filtered.push(args[i].clone()) }
+        }
+        scan.args = move filtered
+        return scan
+    }
+    if last.starts_with("-") {
+        let (flag, prefix, has_eq) = split_first(last, "=")
+        if has_eq {
+            let (idx, name) = inline_completion_flag(flags, flag)
+            if idx.is_none() { scan.error = "subcommand ${go_quote(spec.name())} does not support flag ${go_quote(name)}" }
+            else {
+                scan.flag = idx
+                scan.prefix = move prefix
+            }
+        }
+    }
+    scan
+}
+
+priv fn short_token_pending(flags: FlagSet, body: str) -> Option<u64> {
+    if body.starts_with("test.") { return .None }
+    for i in 0..body.len() {
+        let .Some(f) = flags.shorthand_byte(body.byte(i)) else { return .None }
+        let tail = i + 1
+        if tail < body.len() && body.byte(tail) == 61 { return .None }
+        if flags.flags[f].no_opt_def_val != "" { continue }
+        if tail < body.len() { return .None }
+        return .Some(f)
+    }
+    .None
+}
+
+priv fn inline_completion_flag(flags: FlagSet, prefix: str) -> (Option<u64>, str) {
+    if prefix.starts_with("--") { return (flags.lookup(prefix[2..]), prefix[2..].clone()) }
+    for i in 1..prefix.len() {
+        let c = prefix.byte(i)
+        let found = flags.shorthand_byte(c)
+        if i + 1 == prefix.len() || found.is_none() {
+            let name = shorthand_rune(c)
+            return (found, name)
+        }
+        if found is .Some(f) && flags.flags[f].no_opt_def_val == "" { return (.None, prefix[i..i + 1].clone()) }
+    }
+    (.None, "")
+}

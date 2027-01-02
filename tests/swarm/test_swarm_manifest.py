@@ -186,9 +186,9 @@ def test_board_tool_selection(binary):
     cases = (
         ("omitted defaults", omit, (), {"board_read", "board_post"}),
         ("null defaults", None, (), {"board_read", "board_post"}),
-        ("empty disables", [], (), set()),
+        ("empty defaults", [], (), {"board_read", "board_post"}),
         ("none override disables", omit, ("--swarm-tools=none",), set()),
-        ("declared single", ["board_read"], (), {"board_read"}),
+        ("declared built-in does not override defaults", ["board_read"], (), {"board_read", "board_post"}),
         ("empty overridden", [], ("--swarm-tools=board_post",), {"board_post"}),
     )
     for label, tools, extra, want in cases:

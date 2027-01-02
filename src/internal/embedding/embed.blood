@@ -11,146 +11,6 @@ pub struct Opts {
     pub similarity: bool = false,
 }
 
-priv struct Args {
-    opts: Opts = Opts {},
-    help: bool = false,
-    has_output: bool = false,
-    dimensions_in_range: bool = true,
-}
-
-// pflag parses int flags as signed base-zero integers. Keep syntax errors
-// separate from the command's range check, which applies to the final value.
-priv fn dimension(raw: str) -> Result<Option<u64>, str> {
-    let invalid = "invalid integer for --dimensions"
-    let negative = raw.starts_with("-")
-    let at: u64 = if negative || raw.starts_with("+") { 1 } else { 0 }
-    if at == raw.len() { return .Err(invalid) }
-    let base: u64 = 10
-    let prefix = false
-    if raw.byte(at) == '0' && at + 1 < raw.len() {
-        match raw.byte(at + 1) {
-            'x' | 'X' => { base = 16; prefix = true },
-            'b' | 'B' => { base = 2; prefix = true },
-            'o' | 'O' => { base = 8; prefix = true },
-            _ => base = 8,
-        }
-    }
-    if prefix { at += 2 }
-    if at == raw.len() { return .Err(invalid) }
-    let previous_digit = prefix
-    let value: u64 = 0
-    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
-    while at < raw.len() {
-        let ch = raw.byte(at)
-        at += 1
-        if ch == '_' {
-            if !previous_digit { return .Err(invalid) }
-            previous_digit = false
-            continue
-        }
-        let digit: u64 = if ch >= '0' && ch <= '9' { (ch - '0').to_u64() }
-            else if ch >= 'a' && ch <= 'f' { (ch - 'a').to_u64() + 10 }
-            else if ch >= 'A' && ch <= 'F' { (ch - 'A').to_u64() + 10 }
-            else { return .Err(invalid) }
-        if digit >= base || value > (limit - digit) / base { return .Err(invalid) }
-        value = value * base + digit
-        previous_digit = true
-    }
-    if !previous_digit { return .Err(invalid) }
-    if (negative && value != 0) || value > 16384 { return .Ok(.None) }
-    .Ok(.Some(value))
-}
-
-priv fn embed_args(args: [str]) -> Result<Args, str> {
-    let parsed = Args {}
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        i += 1
-        if positional_only || !arg.starts_with("-") || arg == "-" {
-            parsed.opts.texts.push(arg.clone())
-            continue
-        }
-        if arg == "--" {
-            positional_only = true
-            continue
-        }
-
-        let end = arg.len()
-        let long = arg.starts_with("--")
-        let at: u64 = 1
-        while at < end {
-            let flag = if long {
-                let eq = arg.find("=") ?? end
-                if eq == 2 || arg.starts_with("---") { return .Err("bad embed flag syntax") }
-                at = eq
-                arg[2..eq].clone()
-            } else {
-                let short = arg.byte(at)
-                at += 1
-                match short {
-                    'h' => "help",
-                    'p' => "provider",
-                    'f' => "file",
-                    'o' => "output",
-                    _ => return .Err("unknown embed shorthand flag"),
-                }
-            }
-            let equals = at < end && arg.byte(at) == '='
-            match flag {
-                "help" | "similarity" | "no-session" => {
-                    let enabled = if equals {
-                        session.session_bool(arg[at + 1..end]) ?? return .Err("invalid boolean for --$flag")
-                    } else { true }
-                    if flag == "help" { parsed.help = enabled }
-                    if flag == "similarity" { parsed.opts.similarity = enabled }
-                    // --no-session is accepted but cannot change this command's isolation.
-                    if long || equals { break }
-                },
-                "provider" | "file" | "output" | "format" | "dimensions" | "task-type" => {
-                    let value = if at < end {
-                        let start = if equals { at + 1 } else { at }
-                        arg[start..end].clone()
-                    } else {
-                        // A detached value may literally spell --help or --.
-                        if i == args.len() { return .Err("flag needs an argument: --$flag") }
-                        let next = args[i].clone()
-                        i += 1
-                        next
-                    }
-                    match flag {
-                        "provider" => parsed.opts.provider = value,
-                        "file" => parsed.opts.files.push(value),
-                        "output" => {
-                            parsed.opts.output = value
-                            parsed.has_output = true
-                        },
-                        "format" => parsed.opts.format = value,
-                        "task-type" => parsed.opts.task_type = value,
-                        "dimensions" => {
-                            let dims = dimension(value)?
-                            parsed.dimensions_in_range = !dims.is_none()
-                            parsed.opts.dimensions = dims ?? 0
-                        },
-                        _ => {},
-                    }
-                    break
-                },
-                _ => return .Err("unknown embed flag"),
-            }
-        }
-    }
-    .Ok(parsed)
-}
-
-pub fn wants_help(args: [str]) -> bool {
-    match embed_args(args) {
-        .Ok(parsed) => parsed.help,
-        .Err(_) => false,
-    }
-}
-
 priv fn generate(opts: Opts, path: str) -> Result<str, str>
 needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let doc = load_embed_config(path)?
@@ -165,19 +25,20 @@ needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Std
     embed_render(result, opts.format, opts.similarity)
 }
 
-pub fn embed_main(args: [str], path: str) -> u8
+pub fn embed_main(args: Vec<str>, flags: cli.FlagSet, path: str) -> u8
 needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let parsed = match embed_args(args) {
-        .Ok(value) => value,
-        .Err(message) => return cmd.cli_error(message),
+    let dim = cmd.flag_int(flags, "dimensions")
+    if dim < 0 || dim > 16384 { return cmd.cli_error("--dimensions must be between 0 and 16384") }
+    let opts = Opts {
+        texts: args.clone(), files: cmd.flag_list(flags, "file"), provider: cmd.flag_string(flags, "provider"),
+        output: cmd.flag_string(flags, "output"), format: cmd.flag_string(flags, "format"),
+        dimensions: dim.to_u64(), task_type: cmd.flag_string(flags, "task-type"), similarity: cmd.flag_bool(flags, "similarity"),
     }
-    if !parsed.dimensions_in_range { return cmd.cli_error("--dimensions must be between 0 and 16384") }
-    let opts = parsed.opts
     if !opts.similarity && opts.format != "json" && opts.format != "array" && opts.format != "plain" {
         return cmd.cli_error("unknown format (valid: json, array, plain)")
     }
     let output = opts.output.clone()
-    if parsed.has_output && (app.ask.flag_trim_space(output).is_empty() || output.contains("\0")) {
+    if flags.changed("output") && (app.ask.flag_trim_space(output).is_empty() || output.contains("\0")) {
         return cmd.cli_error("invalid embedding output path")
     }
     let text = match generate(opts, path) {
@@ -199,33 +60,19 @@ needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Std
 }
 
 test "embed args preserve interspersed texts and literal values" {
-    let .Ok(parsed) = embed_args(["first", "-pa:b", "-f=a,b", "--file", "--help", "second", "-oout",
-        "--dimensions=0x10", "--similarity=t", "--no-session=0", "--", "-h"]) else {
-        assert false
-        return
-    }
-    let opts = parsed.opts
-    assert opts.texts.len() == 3 && opts.texts[0] == "first" && opts.texts[1] == "second" && opts.texts[2] == "-h"
-    assert opts.files.len() == 2 && opts.files[0] == "a,b" && opts.files[1] == "--help"
-    assert opts.provider == "a:b" && opts.output == "out" && opts.format == "json"
-    assert opts.dimensions == 16 && opts.similarity
-}
-
-test "embed help respects option values, the terminator, and boolean overrides" {
-    assert wants_help(["-p", "--", "-h"])
-    assert !wants_help(["--file", "--help"])
-    assert !wants_help(["-o-h", "--", "--help"])
-    assert !wants_help(["--help", "-h=False"])
+    let .Ok(call) = cmd.test_parse_command("embed", ["first", "-pa:b", "-f=a,b", "--file", "--help", "second", "-oout",
+        "--dimensions=0x10", "--similarity=t", "--no-session=0", "--", "-h"]) else { assert false; return }
+    assert call.args == ["first", "second", "-h"]
+    assert cmd.flag_list(call.flags, "file") == ["a,b", "--help"]
+    assert cmd.flag_string(call.flags, "provider") == "a:b" && cmd.flag_string(call.flags, "output") == "out"
+    assert cmd.flag_string(call.flags, "format") == "json"
+    assert cmd.flag_int(call.flags, "dimensions") == 16 && cmd.flag_bool(call.flags, "similarity")
 }
 
 test "embed dimensions distinguish flag syntax from final range" {
-    assert dimension("0x").is_err()
-    assert dimension("09").is_err()
-    assert dimension("1__0").is_err()
-    assert dimension("9223372036854775808").is_err()
-    let .Ok(parsed) = embed_args(["--dimensions=-1", "--dimensions=0x_4000"]) else {
-        assert false
-        return
+    for raw in ["0x", "09", "1__0", "9223372036854775808"] {
+        assert cmd.test_parse_command("embed", ["--dimensions=$raw"]).is_err()
     }
-    assert parsed.dimensions_in_range && parsed.opts.dimensions == 16384
+    let .Ok(call) = cmd.test_parse_command("embed", ["--dimensions=-1", "--dimensions=0x_4000"]) else { assert false; return }
+    assert cmd.flag_int(call.flags, "dimensions") == 16384
 }

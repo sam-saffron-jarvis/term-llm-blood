@@ -24,6 +24,67 @@ routes.
 
 `providers` reports registry metadata, not login or connectivity. `models --stale` reads local configuration only, not a cached remote catalog. Use ordinary `models -p NAME` for a live lookup where supported; `--refresh` is not a portable way to force one and is rejected on several named routes. Native listings report IDs, not reliable prices, limits, or a promise that a model has a native inference route. Scoped listings apply local and discovered restrictions. Some lists include configured choices that were not returned live. Listing a model grants neither inference nor tool access.
 
+### Hand over after a provider refusal
+
+`on_refusal` is opt-in. It lets another provider or model answer when the first
+provider explicitly blocks a request. **The target receives the conversation,
+including earlier tool results**, not just the latest prompt. Only configure a
+target you trust with that data. Its normal billing and policies apply.
+
+```yaml
+providers:
+  chatgpt:
+    on_refusal:
+      cyber: claude-bin:opus-max
+      policy: off
+      default: anthropic:claude-sonnet-4-6
+    models:
+      - id: gpt-6.3-astra
+        on_refusal: off
+```
+
+- `cyber` matches a Responses `cyber_policy` error or an Anthropic refusal with
+  the `cyber` category. `policy` matches a Responses `invalid_prompt` only when
+  the provider says it flagged the prompt. An ordinary invalid request, an
+  authentication error, or a model writing "I can't help" doesn't trigger a switch.
+- `default` handles recognized refusals without an entry of their own.
+  `on_refusal: provider:model` sets just `default`; a provider alone selects its
+  default model. `off` or `false` turns off the block or one entry, and a
+  matching `off` does not fall back to `default`.
+- The first defined block wins: **local model → local provider → discovered model →
+  discovered provider**. Blocks never merge. Omit the model’s `on_refusal` to
+  inherit; set it to `off` to suppress handover. With no matching rule in the
+  winning block, the original error is shown.
+- The [credential proxy](automation.md#refusal-handover-for-approved-clients)
+  advertises handover settings only to clients that negotiate `on-refusal`.
+  A discovered rule can only use inference through the same proxy with an
+  existing grant, never a direct provider or local credentials. An unavailable
+  discovered target acts as `off` for that entry; it does not try `default` or
+  a lower-priority block, or prevent configuration from loading.
+- The target must be enabled and pass its own `allowed_models`. It may be outside
+  the agent's `allowed_models`.
+
+Only the refused request is sent again. Completed tool results are kept, and
+unfinished text from that attempt is dropped. Nothing switches if the refused
+attempt already made a tool call, and there is at most one switch per run. If the
+target can't be opened, the session stays on the original model. Otherwise the
+session stays on the target until you change it, even if the target also refuses.
+
+In native interactive chat, a successful switch appears in the transcript and
+inspector; the saved route is used by a later turn or a cold resume. Side questions,
+compaction requests and `/swarm` launches do not hand over. Blood's compaction
+is local, and persistent chat turns are not implemented. The native chat's
+launch-pinned advanced delegation runtime does not participate in handover.
+
+A recognized refusal also skips ChatGPT's authentication and backoff retries.
+
+The engine-backed `ask`, managed child, `exec`, `loop`, Web Responses and
+named-job paths can use the rule on their supported routes. The stateless Chat
+Completions endpoint can also use it; it holds retractable text until the
+attempt succeeds so a client never sees it attributed to the replacement.
+Direct `edit` uses the provider's stream instead of the engine, as in Go, and
+does not hand over. OpenAI-compatible refusal text is not a structured refusal.
+
 ### Model and information controls in chat
 
 - `/model [provider:model-or-alias]` and Ctrl+L use a searchable picker that leaves
@@ -117,6 +178,8 @@ For registry HTTP adapters, use HTTPS or plain HTTP on numeric loopback for offl
 
 Named direct Zen and OpenCode Go require an explicit custom base outside `opencode.ai` and its subdomains and no active global or provider-local proxy binding. Zen normalizes `bigpickle`, `big_pickle` and `big pickle` to `big-pickle`. Use `big-pickle` in restricted profiles. A final lower-case `-minimal`, `-low`, `-medium`, `-high`, `-xhigh` or `-max` can select effort separately from the wire ID.
 
+`account`, which selects a separate `chatgpt`, `copilot` or `grok` login in Go, has no effect here: those providers only run through a delegated proxy, which owns the login. As in Go, it is an error on any other provider, and the name may only use lowercase letters, digits, `-` and `_`.
+
 ### Delegate to a proxy
 
 `proxy.url` is the proxy root, not the mount or operation URL. The client fetches `GET /_proxy/client/v2/providers`, selects the exact configured name and a compatible advertised inference mount, and uses the scoped caller bearer for requests on that mount. Put the exact key, not its type, in `proxy.providers` for a named binding. An omitted `proxy.providers` list can delegate all providers; an empty list disables delegation. Respect `proxy.direct` exceptions.
@@ -145,7 +208,8 @@ Nonempty `allowed_models` lists are exact and case-sensitive. Authorize both the
 
 As in Go, a ChatGPT answer has no total deadline or total stream size limit unless you set `--timeout`, which is then exact. The request fails if no response headers arrive within 2 minutes, or if nothing at all arrives for 5 minutes. Single events, decoded text and non-streaming JSON bodies are limited to 8 MiB.
 
-A POST that is refused before any output is sent again as Go does:
+An unsuccessful POST can be retried as in Go, unless it reports a recognized
+[provider refusal](#hand-over-after-a-provider-refusal):
 
 - `401` and `403`: once more, immediately. A proxy that has just refreshed its upstream credential accepts the same delegated token.
 - `408`, `425`, `429` and `5xx`: for up to 30 minutes, waiting for `Retry-After` (or the ChatGPT reset time on a `429`), or else backing off from 1 to 30 seconds. `ask` and `chat` show each wait; Ctrl-C, Esc and `--timeout` still end it. A wait beyond the window fails at once and names it.

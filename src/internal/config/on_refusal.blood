@@ -1,0 +1,481 @@
+namespace config
+
+// Which provider:model takes over after a provider's safety system refuses a
+// request. Port of Go's internal/config/on_refusal.go.
+
+priv const REFUSAL_EXPECTED: str = "must be \"off\", a provider[:model] target, or a mapping of cyber, policy, and default"
+priv fn refusal_efforts() -> Vec<str> { ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] }
+
+/// One on_refusal block. A model's block replaces its provider's entirely.
+pub struct RefusalRule {
+    pub disabled: bool = false,
+    pub cyber: str = "",
+    pub policy: str = "",
+    pub fallback: str = "",
+}
+
+pub struct RefusalModel {
+    pub id: str = "",
+    pub alias: str = "",
+    pub simple: bool = false,
+    pub efforts: Vec<str> = [],
+    pub rule: Option<RefusalRule> = .None,
+}
+
+priv struct RefusalProvider {
+    name: str,
+    model: str = "",
+    provider_type: str = "",
+    enabled: bool = true,
+    declared: bool = false,
+    proxied: bool = false,
+    global_proxy: bool = false,
+    local_models: bool = false,
+    local_model: bool = false,
+    discovery: str = "",
+    env: str = "",
+    env_set: bool = false,
+    allowed: Vec<str> = [],
+    rule: Option<RefusalRule> = .None,
+    models: Vec<RefusalModel> = [],
+}
+
+priv fn refusal_off(value: str) -> bool { std.text.lower(value.trim()) == "off" }
+
+// Go prints an unexpected value with %#v.
+priv fn refusal_value(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    match value.kind()? {
+        .Str => std.json.encode(value.as_str()?),
+        .Array => {
+            let items: Vec<str> = []
+            let list = value
+            while (list.next_elem()?) is .Some(item) { items.push(refusal_value(item)?) }
+            "[]interface {}{${std.text.join(items, ", ")}}"
+        },
+        .Object => {
+            let items: Vec<str> = []
+            let entries = value
+            while (entries.next_field()?) is .Some(item) {
+                items.push("${std.json.encode(item.key_str()?)}:${refusal_value(item.value)?}")
+            }
+            items.sort()
+            "map[string]interface {}{${std.text.join(items, ", ")}}"
+        },
+        .Null => "<nil>",
+        _ => value.raw()?.to_str() ?? "",
+    }
+}
+
+priv fn refusal_entry(key: str, value: std.json.Cursor) -> Result<str,str> fails { std.json.Bad } {
+    match value.kind()? {
+        .Bool => {
+            if !value.as_bool()? { return .Ok("off") }
+            .Err("$key: must be \"off\" or a provider[:model] target; got true")
+        },
+        .Str => {
+            let text = value.as_str()?.trim()
+            if text.is_empty() { return .Err("$key: must be \"off\" or a non-empty provider[:model] target") }
+            .Ok(if refusal_off(text) { "off" } else { text.clone() })
+        },
+        _ => .Err("$key: must be \"off\" or a provider[:model] target; got ${refusal_value(value)?}"),
+    }
+}
+
+priv fn refusal_rule(value: std.json.Cursor) -> Result<RefusalRule,str> fails { std.json.Bad } {
+    match value.kind()? {
+        .Bool => {
+            if !value.as_bool()? { return .Ok(RefusalRule { disabled: true }) }
+            .Err("$REFUSAL_EXPECTED; got true")
+        },
+        .Str => {
+            let text = value.as_str()?.trim()
+            if text.is_empty() { return .Err("must be \"off\" or a non-empty provider[:model] target") }
+            if refusal_off(text) { return .Ok(RefusalRule { disabled: true }) }
+            .Ok(RefusalRule { fallback: text.clone() })
+        },
+        .Object => {
+            let fields: Vec<(str,std.json.Cursor)> = []
+            let entries = value
+            while (entries.next_field()?) is .Some(field) {
+                // Go's YAML loader drops a key without a value.
+                if field.value.kind()? != .Null { fields.push((field.key_str()?, field.value)) }
+            }
+            fields.sort_by { a, b => std.text.cmp(a.0, b.0) }
+            let rule = RefusalRule {}
+            for (key, item) in fields {
+                if key != "cyber" && key != "policy" && key != "default" {
+                    return .Err("unknown key ${std.json.encode(key)}; expected cyber, policy, or default")
+                }
+                let target = match refusal_entry(key, item)? {
+                    .Ok(text) => move text,
+                    .Err(message) => return .Err(message),
+                }
+                if key == "cyber" { rule.cyber = move target }
+                else if key == "policy" { rule.policy = move target }
+                else { rule.fallback = move target }
+            }
+            .Ok(move rule)
+        },
+        _ => .Err("$REFUSAL_EXPECTED; got ${refusal_value(value)?}"),
+    }
+}
+
+priv fn refusal_strings(value: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let list = value
+    let out: Vec<str> = []
+    while (list.next_elem()?) is .Some(item) {
+        let text = item.as_str()?.trim()
+        if !text.is_empty() { out.push(text.clone()) }
+    }
+    out
+}
+
+priv fn refusal_path(path: str, message: str) -> str { "$path: $message" }
+
+// None when this configuration has no rule and no proxy that could bring one.
+priv fn refusal_provider(name: str, entry: std.json.Cursor) -> Result<Option<RefusalProvider>,str> fails { std.json.Bad } {
+    let .Some(info) = entry.opt_field("refusal")? else { return .Ok(.None) }
+    let provider = RefusalProvider {
+        name: name.clone(), model: entry.field("model")?.as_str()?, provider_type: entry.field("type")?.as_str()?, enabled: entry.field("enabled")?.as_bool()?,
+        declared: info.field("declared")?.as_bool()?, proxied: info.field("proxied")?.as_bool()?,
+        discovery: info.field("discovery")?.as_str()?, env: info.field("env")?.as_str()?,
+        env_set: info.field("env_set")?.as_bool()?,
+        allowed: refusal_strings(entry.field("allowed_models")?)?,
+    }
+    if info.opt_field("global")? is .Some(flag) { provider.global_proxy = flag.as_bool()? }
+    if info.opt_field("local_models")? is .Some(flag) { provider.local_models = flag.as_bool()? }
+    if info.opt_field("local_model")? is .Some(flag) { provider.local_model = flag.as_bool()? }
+    if info.opt_field("rule")? is .Some(raw) {
+        provider.rule = .Some(match refusal_rule(raw)? {
+            .Ok(rule) => move rule,
+            .Err(message) => return .Err(refusal_path("providers.$name.on_refusal", message)),
+        })
+    }
+    let rows = info.field("models")?
+    while (rows.next_elem()?) is .Some(row) {
+        let model = RefusalModel { id: row.field("id")?.as_str()?, alias: row.field("alias")?.as_str()?,
+            efforts: refusal_strings(row.field("efforts")?)? }
+        if row.opt_field("simple")? is .Some(flag) { model.simple = flag.as_bool()? }
+        if row.opt_field("rule")? is .Some(raw) {
+            model.rule = .Some(match refusal_rule(raw)? {
+                .Ok(rule) => move rule,
+                .Err(message) => return .Err(refusal_path("providers.$name.models.${refusal_label(model)}.on_refusal", message)),
+            })
+        }
+        provider.models.push(move model)
+    }
+    .Ok(.Some(move provider))
+}
+
+priv fn refusal_label(model: RefusalModel) -> str {
+    if model.alias.is_empty() { model.id.clone() } else { model.alias.clone() }
+}
+
+priv fn refusal_providers(index: str) -> Result<Vec<RefusalProvider>,str> {
+    // Unreadable YAML has no index. Callers report that on their own.
+    if index.is_empty() { return .Ok([]) }
+    let read = (try {
+        let out: Vec<RefusalProvider> = []
+        let failures: Vec<(str,str)> = []
+        let doc = std.json.Cursor.new(index)
+        while (doc.next_field()?) is .Some(field) {
+            let name = field.key_str()?
+            match refusal_provider(name, field.value)? {
+                .Ok(.Some(provider)) => out.push(move provider),
+                .Ok(.None) => return .Ok([]),
+                .Err(message) => failures.push((move name, message.clone())),
+            }
+        }
+        out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        failures.sort_by { a, b => std.text.cmp(a.0, b.0) }
+        if !failures.is_empty() { return .Err(failures[0].1.clone()) }
+        out
+    }).ok()
+    let .Some(out) = read else { return .Err("invalid provider catalog") }
+    .Ok(move out)
+}
+
+/// Split a handover target. Model IDs may contain colons.
+/// Go: internal/providerspec, ParseRefusalTarget.
+pub fn parse_refusal_target(raw: str) -> Result<(str,str),str> {
+    let text = raw.trim()
+    if text.is_empty() { return .Err("target must not be empty") }
+    let quoted = std.json.encode(raw)
+    let colon = text.find(":") ?? text.len()
+    let provider = std.text.lower(text[..colon].trim())
+    if provider.is_empty() || refusal_spaced(provider) {
+        return .Err("invalid target $quoted: expected provider or provider:model")
+    }
+    if colon == text.len() { return .Ok((move provider, "")) }
+    let model = text[colon + 1..].trim()
+    if model.is_empty() || refusal_spaced(model) {
+        return .Err("invalid target $quoted: model must be non-empty without whitespace")
+    }
+    .Ok((move provider, model.clone()))
+}
+
+priv fn refusal_spaced(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        if app.ask.flag_is_space(ch.c) { return true }
+        at += ch.len
+    }
+    false
+}
+
+priv fn refusal_named(model: RefusalModel, name: str) -> bool {
+    !name.is_empty() && (name == model.id || name == model.alias)
+}
+
+// The declared reasoning effort that turns this model's name into name.
+priv fn refusal_effort(model: RefusalModel, name: str) -> str {
+    if name.is_empty() || refusal_named(model, name) { return "" }
+    for base in [model.id.clone(), model.alias.clone()] {
+        if base.is_empty() { continue }
+        for effort in model.efforts { if name == "$base-$effort" { return effort.clone() } }
+    }
+    ""
+}
+
+priv fn refusal_split(model: str) -> Option<(str,str)> {
+    let lower = std.text.lower(model)
+    for effort in refusal_efforts() {
+        if lower.ends_with("-$effort") && model.len() > effort.len() + 1 {
+            return .Some((model[..model.len() - effort.len() - 1].clone(), effort.clone()))
+        }
+    }
+    .None
+}
+
+// Go's matchModelConfig: a full name first, then a declared effort variant.
+priv fn refusal_match(models: [RefusalModel], name: str) -> Option<u64> {
+    for i in 0..models.len() { if refusal_named(models[i], name) { return .Some(i) } }
+    for i in 0..models.len() { if !refusal_effort(models[i], name).is_empty() { return .Some(i) } }
+    .None
+}
+
+// Go's matchRefusalModelConfig also accepts the built-in effort suffixes.
+priv fn refusal_rule_match(models: [RefusalModel], name: str) -> Option<u64> {
+    if refusal_match(models, name) is .Some(at) { return .Some(at) }
+    let .Some((base, effort)) = refusal_split(name) else { return .None }
+    for i in 0..models.len() {
+        if !refusal_named(models[i], base) { continue }
+        if models[i].efforts.is_empty() { return .Some(i) }
+        for declared in models[i].efforts { if std.text.lower(declared) == effort { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn refusal_upstream(provider: RefusalProvider, name: str) -> str {
+    let lookup = if name.is_empty() { provider.model.clone() } else { name.clone() }
+    let .Some(at) = refusal_match(provider.models.view_of(), lookup) else { return name.clone() }
+    let model = provider.models[at]
+    if model.id.is_empty() { return name.clone() }
+    let effort = refusal_effort(model, name)
+    if effort.is_empty() { model.id.clone() } else { "${model.id}-$effort" }
+}
+
+priv fn refusal_same(provider: RefusalProvider, a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    a == b || refusal_upstream(provider, a) == refusal_upstream(provider, b)
+}
+
+priv fn refusal_allowed(provider: RefusalProvider, model: str) -> bool {
+    let upstream = refusal_upstream(provider, model)
+    for allowed in provider.allowed {
+        let target = refusal_upstream(provider, allowed)
+        if model == allowed || upstream == allowed || upstream == target { return true }
+        // An allowlist entry that names an effort is literal, not a family.
+        if refusal_split(target).is_some() { continue }
+        if refusal_match(provider.models.view_of(), allowed) is .Some(at) && !provider.models[at].efforts.is_empty() {
+            for effort in provider.models[at].efforts {
+                if upstream == "$target-$effort" || model == "$allowed-$effort" { return true }
+            }
+            continue
+        }
+        if refusal_split(upstream) is .Some((base, _)) && base == target { return true }
+        if refusal_split(model) is .Some((base, _)) && base == allowed { return true }
+    }
+    false
+}
+
+priv fn refusal_find(providers: [RefusalProvider], name: str) -> Option<u64> {
+    for i in 0..providers.len() { if providers[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn refusal_not_enabled(provider: RefusalProvider) -> Option<str> {
+    let mode = provider.discovery
+    let name = provider.name
+    if mode.is_empty() || mode == "auto" || provider.declared { return .None }
+    if mode == "env" && !provider.env.is_empty() {
+        return .Some("provider \"$name\" is not enabled: provider_discovery is \"$mode\" and neither providers.$name in config.yaml nor ${"$"}${provider.env} is set (add \"$name: {}\" under providers: to enable it)")
+    }
+    .Some("provider \"$name\" is not enabled: provider_discovery is \"$mode\" and config.yaml has no providers.$name block (add \"$name: {}\" under providers: to enable it)")
+}
+
+priv fn refusal_check_target(providers: [RefusalProvider], source: RefusalProvider, model: Option<u64>, raw: str) -> Result<bool,str> {
+    let (name, explicit) = parse_refusal_target(raw)?
+    if name == "gemini-cli" { return .Err("provider \"$name\" is no longer supported") }
+    let found = refusal_find(providers, name)
+    let proxied = source.proxied
+    let target = if found is .Some(at) { providers[at].clone() } else { RefusalProvider { name: name.clone() } }
+    if !target.enabled { return .Err("provider \"$name\" is disabled in config (providers.$name.enabled: false)") }
+    // A proxy can stop offering a provider at any time. That fails the
+    // handover, which reports it, and never loading the config.
+    if !proxied && !target.proxied && name != "debug" {
+        if found.is_none() { return .Err("unknown provider \"$name\"") }
+        if !(target.discovery == "env" && target.env_set) && refusal_not_enabled(target) is .Some(message) { return .Err(message) }
+    }
+    let chosen = if explicit.is_empty() { target.model.clone() } else { explicit.clone() }
+    if !target.allowed.is_empty() && !refusal_allowed(target, chosen) {
+        return .Err("model ${std.json.encode("$name:$chosen")} is not allowed by providers.$name.allowed_models (allowed: ${std.text.join(target.allowed, ", ")})")
+    }
+    if name != source.name { return .Ok(true) }
+    let same = if model is .Some(at) {
+        let row = source.models[at]
+        !chosen.is_empty() && (refusal_named(row, chosen) || (!row.id.is_empty() && refusal_upstream(source, chosen) == row.id))
+    } else {
+        explicit.is_empty() || (!source.model.is_empty() && refusal_same(source, source.model, chosen))
+    }
+    if same { return .Err("target ${std.json.encode(raw)} is the same model it is configured on") }
+    .Ok(true)
+}
+
+priv fn refusal_check_rule(providers: [RefusalProvider], source: RefusalProvider, model: Option<u64>, rule: Option<RefusalRule>, path: str) -> Result<bool,str> {
+    let .Some(block) = rule else { return .Ok(true) }
+    if block.disabled { return .Ok(true) }
+    for (key, raw) in [("cyber", block.cyber.clone()), ("policy", block.policy.clone()), ("default", block.fallback.clone())] {
+        if raw.is_empty() || refusal_off(raw) { continue }
+        if refusal_check_target(providers, source, model, raw) is .Err(message) { return .Err("$path.$key: $message") }
+    }
+    .Ok(true)
+}
+
+/// Check every on_refusal block when a config file is loaded.
+pub fn check_refusal(index: str) -> Result<bool,str> {
+    let providers = refusal_providers(index)?
+    for source in providers {
+        let path = "providers.${source.name}"
+        let _ = refusal_check_rule(providers.view_of(), source, .None, source.rule, "$path.on_refusal")?
+        for at in 0..source.models.len() {
+            let row = source.models[at]
+            let _ = refusal_check_rule(providers.view_of(), source, .Some(at), row.rule, "$path.models.${refusal_label(row)}.on_refusal")?
+        }
+    }
+    .Ok(true)
+}
+
+/// Whether any provider or model in this configuration can hand over.
+pub fn has_refusal_routes(index: str) -> bool {
+    let providers = match refusal_providers(index) { .Ok(list) => move list, .Err(_) => return false }
+    for provider in providers {
+        if provider.global_proxy { return true } // The first delegated request can bring a discovered rule.
+        if provider.rule is .Some(rule) && !rule.disabled { return true }
+        for model in provider.models { if model.rule is .Some(rule) && !rule.disabled { return true } }
+    }
+    false
+}
+
+/// The provider and model that take over when `provider` refuses `model`, or
+/// None to leave the refusal as the answer. An explicit off, or a target that
+/// is not available, ends the search instead of trying another rule.
+pub fn refusal_target(index: str, provider: str, model: str, kind: str) -> Option<(str,str)> {
+    let providers = match refusal_providers(index) { .Ok(list) => move list, .Err(_) => return .None }
+    let name = std.text.lower(provider.trim())
+    let .Some(at) = refusal_find(providers.view_of(), name) else { return .None }
+    let source = providers[at]
+    let refused = if model.trim().is_empty() { source.model.clone() } else { model.trim().clone() }
+    let .Some(rule) = local_refusal_block(source, refused) else { return .None }
+    let .Some((target, chosen)) = refusal_rule_target(rule, kind) else { return .None }
+    if chosen.is_empty() && refusal_find(providers.view_of(), target) is .Some(found) { chosen = providers[found].model.clone() }
+    if target == name && refusal_same(source, refused, chosen) { return .None }
+    .Some((move target, move chosen))
+}
+
+priv fn local_refusal_block(source: RefusalProvider, model: str) -> Option<RefusalRule> {
+    if refusal_rule_match(source.models.view_of(), model) is .Some(row) && source.models[row].rule.is_some() {
+        return source.models[row].rule.clone()
+    }
+    source.rule.clone()
+}
+
+priv fn refusal_rule_target(rule: RefusalRule, kind: str) -> Option<(str,str)> {
+    if rule.disabled { return .None }
+    let raw = match std.text.lower(kind.trim()) { "cyber" => rule.cyber.clone(), "policy" => rule.policy.clone(), _ => "" }
+    if raw.is_empty() { raw = rule.fallback.clone() }
+    if raw.is_empty() || refusal_off(raw) { return .None }
+    match parse_refusal_target(raw) { .Ok(pair) => .Some(move pair), .Err(_) => .None }
+}
+
+priv fn refusal_show_text(mut out: std.bytes.Bytes, indent: str, key: str, value: str) {
+    out.push_str("\n$indent$key: ")
+    output_scalar(mut out, value)
+}
+
+priv fn refusal_show_rule(mut out: std.bytes.Bytes, indent: str, rule: RefusalRule) {
+    if rule.disabled || (rule.cyber.is_empty() && rule.policy.is_empty() && !rule.fallback.is_empty()) {
+        refusal_show_text(mut out, indent, "on_refusal", if rule.disabled { "off" } else { rule.fallback.clone() })
+        return
+    }
+    out.push_str("\n${indent}on_refusal:")
+    if rule.cyber.is_empty() && rule.policy.is_empty() && rule.fallback.is_empty() { out.push_str(" {}") }
+    for (key, value) in [("cyber", rule.cyber.clone()), ("policy", rule.policy.clone()), ("default", rule.fallback.clone())] {
+        if !value.is_empty() { refusal_show_text(mut out, "$indent  ", key, value) }
+    }
+}
+
+// Only local rules and model selectors are shown. A discovery snapshot must
+// never become a persistent local rule by passing through config show.
+priv fn refusal_show(mut out: std.bytes.Bytes, index: str, ollama: bool) {
+    let .Ok(providers) = refusal_providers(index) else { return }
+    let any = false
+    for p in providers {
+        if p.rule.is_some() { any = true }
+        for m in p.models { if m.rule.is_some() { any = true } }
+    }
+    if !any { return }
+    for p in providers {
+        if (p.name == "ollama") != ollama { continue }
+        if !ollama {
+            if !p.declared { continue }
+            out.push_str("\n  ")
+            output_scalar(mut out, p.name)
+            out.push_str(":")
+            if !p.provider_type.is_empty() { refusal_show_text(mut out, "    ", "type", p.provider_type) }
+            if !p.model.is_empty() { refusal_show_text(mut out, "    ", "model", p.model) }
+            if !p.enabled { out.push_str("\n    enabled: false") }
+            if p.provider_type.is_empty() && p.model.is_empty() && p.enabled && p.rule.is_none() && p.models.is_empty() { out.push_str(" {}") }
+        }
+        if p.rule is .Some(rule) { refusal_show_rule(mut out, "    ", rule) }
+        if p.models.is_empty() { continue }
+        out.push_str("\n    models:")
+        for m in p.models {
+            out.push_str("\n      - ")
+            if m.simple {
+                output_scalar(mut out, m.id)
+                continue
+            }
+            if m.id.is_empty() && m.alias.is_empty() { out.push_str("{}") }
+            if !m.id.is_empty() {
+                out.push_str("id: ")
+                output_scalar(mut out, m.id)
+            }
+            if !m.alias.is_empty() {
+                if m.id.is_empty() {
+                    out.push_str("alias: ")
+                    output_scalar(mut out, m.alias)
+                } else { refusal_show_text(mut out, "        ", "alias", m.alias) }
+            }
+            if !m.efforts.is_empty() {
+                out.push_str("\n        reasoning_efforts:")
+                for effort in m.efforts {
+                    out.push_str("\n          - ")
+                    output_scalar(mut out, effort)
+                }
+            }
+            if m.rule is .Some(rule) { refusal_show_rule(mut out, "        ", rule) }
+        }
+    }
+}

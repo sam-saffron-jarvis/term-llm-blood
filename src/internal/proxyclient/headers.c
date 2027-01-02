@@ -28,7 +28,7 @@ static const struct {
 
 static const char discovery_capabilities[] =
     "X-Term-LLM-Proxy-Capabilities: classification, classification-default, "
-    "classification-names, embedding-names, embedding-default, stall-guard, mcp";
+    "classification-names, embedding-names, embedding-default, stall-guard, mcp, on-refusal";
 
 static void wipe(char *s, size_t n) {
     volatile char *p = s;

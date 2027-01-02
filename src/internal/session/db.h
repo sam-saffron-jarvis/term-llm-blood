@@ -47,6 +47,13 @@
     "AND json_array_length(" m ".parts)=2 ELSE 0 END)"
 
 /* Prepare returns a heap absolute path on success, 1 if missing, -1 if rejected. */
+// Only committed model switches with structured refusals belong to chat history.
+#define SESSION_REFUSAL_ROW(m) \
+    "(" m ".role='event' AND CASE WHEN json_valid(" m ".text_content) THEN " \
+    "json_extract(" m ".text_content,'$.type')='model_swap' AND " \
+    "json_extract(" m ".text_content,'$.status')='succeeded' AND " \
+    "json_type(" m ".text_content,'$.refusal')='object' ELSE 0 END)"
+
 int session_prepare(const char *path, bool create, char **absolute, bool *created,
                     const char **err);
 /* Helpers run inside the broker's transaction and return a new JSON reference. */
@@ -55,6 +62,7 @@ int journal_append_lock(sqlite3 *db, bool go, char *path, const struct stat *ide
 json_t *session_write(sqlite3 *db, json_t *in, const char **err);
 json_t *session_unsent(sqlite3 *db, const char *op, json_t *in, bool go, size_t budget);
 void session_unsent_present(sqlite3_context *ctx, int argc, sqlite3_value **args);
+bool session_refusal_project(sqlite3 *db, const char *id, json_t *turns);
 json_t *session_start_read(sqlite3 *db, const char *id);
 bool session_start_write(sqlite3 *db, json_t *in, json_t *reply, bool branch);
 void session_goal_present(sqlite3_context *ctx, int argc, sqlite3_value **args);

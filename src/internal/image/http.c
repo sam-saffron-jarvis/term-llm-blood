@@ -42,7 +42,7 @@ static struct {
     char root[2048], token[8192];
     unsigned char *reply;
     size_t len,capacity,limit;
-    int ready, posted;
+    int ready, posted, foreground;
     CURLM *multi;
     CURL *easy;
     struct curl_slist *headers;
@@ -103,7 +103,33 @@ uint64_t term_guard_open(const uint8_t *path,size_t n,uint8_t *out,size_t cap) {
 
 uint64_t term_img_open(const uint8_t *path,size_t n,uint8_t *out,size_t cap) {
     term_img_close();
-    return term_guard_open(path,n,out,cap);
+    uint64_t result=term_guard_open(path,n,out,cap);
+    if (result)session.foreground=1;
+    return result;
+}
+
+// The guard-opened session now belongs to the main conversation, which may use
+// the handover rules its discovery returns.
+uint64_t term_img_foreground(void) {
+    session.foreground=session.ready;
+    return (uint64_t)session.ready;
+}
+
+int img_refusal_scope(char *root,size_t rlen,char *token,size_t tlen) {
+    if (!session.ready || !session.foreground || strlen(session.root)>=rlen || strlen(session.token)>=tlen) return 0;
+    strcpy(root,session.root);
+    strcpy(token,session.token);
+    return 1;
+}
+
+// The factory has already validated the exact route and pinned the credentials
+// used for discovery. Installation does not read a changed file or start I/O.
+void img_refusal_install(const char *root,const char *token) {
+    reset_image();
+    strcpy(session.root,root);
+    strcpy(session.token,token);
+    session.ready=1;
+    session.foreground=1;
 }
 
 static uint64_t now_ms(void) {
@@ -207,7 +233,7 @@ static int account_header(char *out,size_t cap,const char *prefix,int n) {
 }
 
 // Build and start one transfer. ms is the total time left, or 0 for none.
-static int start(const char *endpoint,const char *body,size_t len,unsigned action,uint64_t ms) {
+static int start(const char *endpoint,const char *body,size_t len,unsigned action,uint64_t ms,int discovery) {
     CURL *handle=curl_easy_init();
     if (!handle) return 0;
     struct curl_slist *headers=NULL;
@@ -218,6 +244,8 @@ static int start(const char *endpoint,const char *body,size_t len,unsigned actio
     explicit_bzero(auth,sizeof auth);
     if (!ok || !append(&headers,action==3?"Accept: text/event-stream":"Accept: application/json") ||
         !append(&headers,"X-Term-LLM-Proxy-App: term-llm-blood")) goto done;
+    if (discovery && !append(&headers,"X-Term-LLM-Proxy-Capabilities: classification, classification-default, "
+        "classification-names, embedding-names, embedding-default, stall-guard, mcp, on-refusal")) goto done;
     if (action && (!append(&headers,"originator: term-llm") || !append(&headers,"Expect:") ||
                    !append(&headers,"Content-Type: application/json"))) goto done;
     if (action==3) {
@@ -248,13 +276,15 @@ done:
 static int resend(void) {
     uint64_t now=now_ms();
     uint64_t left=!session.post.deadline?0:session.post.deadline>now?session.post.deadline-now:1;
-    return start(session.post.endpoint,session.post.body,strlen(session.post.body),3,left);
+    return start(session.post.endpoint,session.post.body,strlen(session.post.body),3,left,0);
 }
 
 // GET the catalogue, then perform at most one image POST. No redirects or
 // alternate providers. Only a Responses POST that was refused is sent again.
 uint64_t term_img_http(const uint8_t *prefix,size_t n,const uint8_t *body,size_t len,
                        uint64_t action,uint64_t ms) {
+    int discovery=action==5;
+    if (discovery)action=0;
     if (session.easy || session.post.retry_at || !session.ready || session.posted ||
         (!ms && action!=3) || ms>86400000 || action>4) return 0;
     char endpoint[4096];
@@ -275,7 +305,7 @@ uint64_t term_img_http(const uint8_t *prefix,size_t n,const uint8_t *body,size_t
     session.limit=action==4?8u*1024*1024:action?36u*1024*1024:1024*1024;
     session.len=0;
     drop_post();
-    if (action!=3) return start(endpoint,(const char *)body,len,(unsigned)action,ms)?3:0;
+    if (action!=3) return start(endpoint,(const char *)body,len,(unsigned)action,ms,discovery)?3:0;
     char *request=gpt_prepare(body,len);
     if (!request) return 0;
     session.post.body=request;
@@ -302,6 +332,10 @@ static uint64_t post_done(CURLcode status,long http) {
     const char *body=(const char *)session.reply;
     size_t size=session.len;
     session.len=0;
+    char message[320];
+    gpt_status_message(message,sizeof message,(unsigned)http,&session.post.headers,body,size);
+    // A refused request would be refused again, so it is never resent.
+    if (gpt_note_http_refusal(body, size, message, session.token)) return (uint64_t)http;
     // Go re-authenticates once. A proxy that refreshed its own credential
     // after rejecting the request accepts the same delegated token then.
     if ((http==401 || http==403) && !session.post.reauthorized) {
@@ -309,8 +343,6 @@ static uint64_t post_done(CURLcode status,long http) {
         session.post.retry_at=now;
         return 3;
     }
-    char message[320];
-    gpt_status_message(message,sizeof message,(unsigned)http,&session.post.headers,body,size);
     if (gpt_retryable_status((unsigned)http)) {
         uint64_t wait=gpt_retry_after(&session.post.headers,(unsigned)http,body,size);
         int asked=wait!=0;

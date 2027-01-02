@@ -5,10 +5,10 @@
 #include <stdint.h>
 #define CONFIG_SCALAR_LIMIT (1024u * 1024u)
 
-/* Caller owns all strings. A key is an array of 1..3 nonempty NUL-terminated
+/* Caller owns all strings. A key is an array of 1..4 nonempty NUL-terminated
  * path segments. The FFI accepts only keys selected by the Blood CLI. */
 typedef struct {
-    const char *part[3];
+    const char *part[4];
     size_t count;
 } config_scalar_key;
 

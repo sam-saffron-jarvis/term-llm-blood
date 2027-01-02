@@ -44,16 +44,182 @@ static int projection_tables(sqlite3 *db) {
                     "PRIMARY KEY(session_number,seq));");
 }
 
+static int projection_snapshot(sqlite3 *db) {
+    return db_exec(
+        db, "CREATE TEMP TABLE db_session_snapshot AS SELECT s.*,n.name,(SELECT count(*) FROM blood_turns t "
+            "WHERE t.session_number=s.number) AS turns FROM blood_sessions s LEFT JOIN "
+            "blood_session_names n USING(number);CREATE INDEX temp.idx_session_snapshot_number ON db_session_snapshot(number);");
+}
+
 // These shadows exist only for the lifetime of a CLI operation. The durable
 // store stays canonical. Only append pairs or update explicitly changed names.
 int db_projection(sqlite3 *db) {
     if (db_register_timestamp(db) || db_current(db, "sessions") || projection_tables(db) ||
         db_session_rows(db))
         return -1;
-    return db_exec(
-        db, "CREATE TEMP TABLE db_session_snapshot AS SELECT s.*,n.name,(SELECT count(*) FROM blood_turns t "
-            "WHERE t.session_number=s.number) AS turns FROM blood_sessions s LEFT JOIN "
-            "blood_session_names n USING(number);CREATE INDEX temp.idx_session_snapshot_number ON db_session_snapshot(number);");
+    return projection_snapshot(db);
+}
+
+int db_projection_empty(sqlite3 *db) {
+    if (db_register_timestamp(db) || db_current(db, "sessions") || projection_tables(db))
+        return -1;
+    return projection_snapshot(db);
+}
+
+int db_projection_for_id(sqlite3 *db, const char *id) {
+    if (db_register_timestamp(db) || db_current(db, "sessions") || projection_tables(db))
+        return -1;
+    if (id && *id && db_session_rows_for_id(db, id))
+        return -1;
+    return projection_snapshot(db);
+}
+
+static sqlite3_int64 proj_positive_number(const char *selector) {
+    if (*selector == '#') selector++;
+    if (*selector == '+') selector++;
+    if (!*selector) return 0;
+    sqlite3_int64 value = 0;
+    for (; *selector; selector++) {
+        if (*selector < '0' || *selector > '9') return 0;
+        int digit = *selector - '0';
+        if (value > (INT64_MAX - digit) / 10) return 0;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+static int projected_matches(sqlite3 *db, const char *sid, bool recovery, const char *provider,
+                             const char *mode) {
+    const char *sql = recovery
+        ? "SELECT 1 FROM temp.blood_sessions s WHERE s.id=?1 "
+          "AND (?2='' OR s.provider=?2) AND (?3='' OR s.mode=?3) "
+          "AND (EXISTS(SELECT 1 FROM temp.blood_turns WHERE session_number=s.number) "
+          "OR (s.mode='chat' AND (blood_goal_present(s.id) OR blood_unsent_present(s.id) "
+          "OR blood_continuity_present(s.id))))"
+        : "SELECT 1 FROM temp.blood_sessions s WHERE s.id=?1 "
+          "AND (?2='' OR s.provider=?2) AND (?3='' OR s.mode=?3) "
+          "AND (EXISTS(SELECT 1 FROM temp.blood_turns WHERE session_number=s.number) "
+          "OR (s.mode='chat' AND (blood_goal_present(s.id) OR blood_unsent_present(s.id))))";
+    sqlite3_stmt *st = NULL;
+    int result = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(st, 1, sid, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_text(st, 2, provider ? provider : "", -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_text(st, 3, mode ? mode : "", -1, SQLITE_STATIC) != SQLITE_OK)
+        goto done;
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) result = 1;
+    else if (rc == SQLITE_DONE) result = 0;
+done:
+    sqlite3_finalize(st);
+    return result;
+}
+
+static int project_candidates(sqlite3 *db, const char *sql, const char *param, sqlite3_int64 num,
+                              bool use_num, bool recovery, const char *provider, const char *mode,
+                              int stop_after, int *matched_out) {
+    sqlite3_stmt *st = NULL;
+    int rc = -1;
+    int matched = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
+        goto done;
+    if (use_num) {
+        if (sqlite3_bind_int64(st, 1, num) != SQLITE_OK) goto done;
+    } else if (param) {
+        if (sqlite3_bind_text(st, 1, param, -1, SQLITE_STATIC) != SQLITE_OK) goto done;
+    } else if (provider || mode) {
+        if (sqlite3_bind_text(st, 1, provider ? provider : "", -1, SQLITE_STATIC) != SQLITE_OK ||
+            sqlite3_bind_text(st, 2, mode ? mode : "", -1, SQLITE_STATIC) != SQLITE_OK)
+            goto done;
+    }
+    int step;
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *sid = (const char *)sqlite3_column_text(st, 0);
+        if (!sid || !*sid) continue;
+        if (db_session_rows_for_id(db, sid)) goto done;
+        int m = projected_matches(db, sid, recovery, provider, mode);
+        if (m < 0) goto done;
+        if (m > 0) {
+            matched++;
+            if (stop_after > 0 && matched >= stop_after) {
+                step = SQLITE_DONE;
+                break;
+            }
+        }
+    }
+    if (step == SQLITE_DONE) {
+        if (matched_out) *matched_out = matched;
+        rc = 0;
+    }
+done:
+    sqlite3_finalize(st);
+    return rc;
+}
+
+int db_projection_for_show(sqlite3 *db, const char *selector, bool recovery) {
+    if (db_register_timestamp(db) || db_current(db, "sessions") || projection_tables(db))
+        return -1;
+    if (!selector)
+        return projection_snapshot(db);
+    int matched = 0;
+    if (!*selector) {
+        if (recovery && project_candidates(
+                db,
+                "SELECT s.id FROM main.sessions s "
+                "WHERE s.number>0 AND typeof(s.number)='integer' AND coalesce(s.archived,0)=0 "
+                "AND db_timestamp(s.updated_at) IS NOT NULL "
+                "ORDER BY db_timestamp(s.updated_at) DESC, s.number DESC",
+                NULL, 0, false, true, NULL, NULL, 1, &matched))
+            return -1;
+        return projection_snapshot(db);
+    }
+    sqlite3_int64 number = proj_positive_number(selector);
+    if (number > 0) {
+        if (project_candidates(
+                db,
+                "SELECT s.id FROM main.sessions s WHERE s.number=?1 AND coalesce(s.archived,0)=0",
+                NULL, number, true, recovery, "", "", 1, &matched))
+            return -1;
+        if (matched > 0)
+            return projection_snapshot(db);
+    }
+    if (project_candidates(
+            db,
+            "SELECT s.id FROM main.sessions s WHERE s.id=?1 AND coalesce(s.archived,0)=0",
+            selector, 0, false, recovery, "", "", 1, &matched))
+        return -1;
+    if (matched > 0)
+        return projection_snapshot(db);
+    if (project_candidates(
+            db,
+            "SELECT s.id FROM main.sessions s "
+            "WHERE substr(s.id,1,length(?1))=?1 AND coalesce(s.archived,0)=0",
+            selector, 0, false, recovery, "", "", 2, &matched))
+        return -1;
+    return projection_snapshot(db);
+}
+
+int db_projection_for_list(sqlite3 *db, json_t *in) {
+    if (db_register_timestamp(db) || db_current(db, "sessions") || projection_tables(db))
+        return -1;
+    json_int_t limit = json_integer_value(json_object_get(in, "limit"));
+    json_t *pv = json_object_get(in, "provider");
+    json_t *mv = json_object_get(in, "mode");
+    const char *provider = json_string_value(pv);
+    const char *mode = json_string_value(mv);
+    if (limit < 1 || limit > 100 || !provider || !mode)
+        return projection_snapshot(db);
+    if (project_candidates(
+            db,
+            "SELECT s.id FROM main.sessions s "
+            "WHERE s.number>0 AND typeof(s.number)='integer' AND coalesce(s.archived,0)=0 "
+            "AND db_timestamp(s.updated_at) IS NOT NULL "
+            "AND (?1='' OR coalesce(nullif(s.provider_key,''),s.provider)=?1) "
+            "AND (?2='' OR coalesce(s.mode,'chat')=?2 OR (?2='chat' AND s.mode NOT IN ('ask','chat','exec'))) "
+            "ORDER BY db_timestamp(s.updated_at) DESC, s.number DESC",
+            NULL, 0, false, false, provider, mode, (int)limit, NULL))
+        return -1;
+    return projection_snapshot(db);
 }
 
 int db_projection_selected(sqlite3 *db, sqlite3_int64 number) {
@@ -86,6 +252,36 @@ static int flush_usage(sqlite3 *db) {
                         "FROM temp.db_usage_delta u WHERE s.id=u.id;");
 }
 
+/* Project marker position from the actual transcript, not the cached turn
+ * index (which is not populated on all historical user/assistant rows). */
+static int refusal_rows(sqlite3 *db, const char *id, sqlite3_stmt **stmt) {
+    static const char sql[] =
+        "SELECT turn,text_content FROM (SELECT m.role,m.text_content,m.sequence,"
+        "count(CASE WHEN m.role='user' THEN 1 END) OVER (ORDER BY m.sequence) turn "
+        "FROM main.messages m JOIN main.sessions s ON s.id=m.session_id "
+        "WHERE m.session_id=?1 AND m.sequence>=coalesce(s.compaction_seq,0) "
+        "AND coalesce(m.compaction_tail,0)=0) m WHERE " SESSION_REFUSAL_ROW("m")
+        " AND length(CAST(m.text_content AS BLOB))<=65536 ORDER BY m.sequence";
+    return sqlite3_prepare_v2(db, sql, -1, stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(*stmt, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK ? 0 : -1;
+}
+
+bool session_refusal_project(sqlite3 *db, const char *id, json_t *turns) {
+    sqlite3_stmt *stmt = NULL;
+    bool ok = id && json_is_array(turns) && refusal_rows(db, id, &stmt) == 0;
+    int rc = SQLITE_ERROR;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        sqlite3_int64 turn = sqlite3_column_int64(stmt, 0);
+        if (turn <= 0 || (uint64_t)turn > json_array_size(turns)) continue;
+        const char *text = (const char *)sqlite3_column_text(stmt, 1);
+        ok = text && !json_object_set_new(json_array_get(turns, (size_t)turn - 1),
+                                         "model_switch", json_string(text));
+    }
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok && rc == SQLITE_DONE;
+}
+
+static int switch_write(sqlite3 *db, const char *id, const char *marker, sqlite3_int64 turn);
+
 int db_flush(sqlite3 *db, const char *agent) {
     return db_flush_with_start(db, agent, NULL, NULL, false);
 }
@@ -115,21 +311,24 @@ int db_flush_with_start(sqlite3 *db, const char *agent, json_t *in, json_t *repl
         return -1;
     if (flush_usage(db))
         return -1;
-    sqlite3_stmt *s = NULL, *seq_q = NULL;
-    int rc;
+    sqlite3_stmt *s = NULL, *seq_q = NULL, *switches = NULL;
+    const char *parent = branch ? json_string_value(json_object_get(in, "source_id")) : NULL;
+    int marker_rc = SQLITE_DONE, rc;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT id,user_text,assistant_text,updated_at FROM db_appended_turns "
+            "SELECT id,user_text,assistant_text,updated_at,seq FROM db_appended_turns "
             "ORDER BY session_number,seq",
             -1, &s, NULL) ||
         sqlite3_prepare_v2(
             db,
             "SELECT coalesce(max(sequence),-1)+1 FROM main.messages WHERE session_id=?1",
-            -1, &seq_q, NULL)) {
+            -1, &seq_q, NULL) || (parent && refusal_rows(db, parent, &switches))) {
+        sqlite3_finalize(switches);
         sqlite3_finalize(s);
         sqlite3_finalize(seq_q);
         return -1;
     }
+    if (switches) marker_rc = sqlite3_step(switches);
     while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
 #define COL(i) ((const char *)sqlite3_column_text(s, i))
         const char *sid = COL(0);
@@ -140,10 +339,18 @@ int db_flush_with_start(sqlite3 *db, const char *agent, json_t *in, json_t *repl
             next_seq = sqlite3_column_int(seq_q, 0);
         if (next_seq < 0 || db_pair(db, sid, next_seq, COL(1), COL(2), COL(3), "", ""))
             break;
+        sqlite3_int64 turn = sqlite3_column_int64(s, 4);
+        if (marker_rc == SQLITE_ROW && sqlite3_column_int64(switches, 0) == turn) {
+            const char *marker = (const char *)sqlite3_column_text(switches, 1);
+            if (!marker || switch_write(db, sid, marker, turn)) break;
+            do { marker_rc = sqlite3_step(switches); }
+            while (marker_rc == SQLITE_ROW && sqlite3_column_int64(switches, 0) <= turn);
+        }
 #undef COL
     }
     sqlite3_finalize(seq_q);
-    if (sqlite3_finalize(s) || rc != SQLITE_DONE)
+    int marker_err = sqlite3_finalize(switches);
+    if (sqlite3_finalize(s) || marker_err || rc != SQLITE_DONE)
         return -1;
     return db_exec(
         db, "INSERT INTO main.metadata(key,value) SELECT 'blood.tools.'||id||'.'||seq,tools_json FROM "
@@ -160,6 +367,37 @@ int db_flush_with_start(sqlite3 *db, const char *agent, json_t *in, json_t *repl
             "updated_at,transcript_rev=transcript_rev+2*a.n,user_turns=coalesce(user_turns,0)+a.n,llm_"
             "turns=coalesce(llm_turns,0)+a.n FROM blood_sessions s JOIN (SELECT id,count(*) n FROM "
             "db_appended_turns GROUP BY id) a ON a.id=s.id WHERE actual.id=s.id;");
+}
+
+/* Go's PersistRefusalHandover: an event between the question and its answer, and
+ * a session row that forgets what it measured on the provider that refused. */
+int db_switch_write(sqlite3 *db, const char *id, const char *marker) {
+    return switch_write(db, id, marker, 0);
+}
+
+static int switch_write(sqlite3 *db, const char *id, const char *marker, sqlite3_int64 turn) {
+    static const char *const steps[] = {
+        "UPDATE main.messages SET sequence=sequence+1 WHERE session_id=?1 AND role='assistant' "
+        "AND sequence=(SELECT max(sequence) FROM main.messages WHERE session_id=?1) AND ?2!='' AND ?3>=0",
+        "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,turn_index,created_at,"
+        "sequence,compaction_tail) SELECT s.id,'event',json_array(json_object('Type','text','Text',?2)),?2,0,"
+        "CASE WHEN ?3>0 THEN ?3 ELSE coalesce(s.user_turns,0) END,m.created_at,m.sequence-1,0 "
+        "FROM main.sessions s JOIN main.messages m "
+        "ON m.session_id=s.id WHERE s.id=?1 ORDER BY m.sequence DESC LIMIT 1",
+        "UPDATE main.sessions SET reasoning_effort='',reasoning_mode='',last_total_tokens=0,"
+        "last_message_count=0,last_context_window=0,last_model_selection='',transcript_rev=transcript_rev+1 "
+        "WHERE id=?1 AND ?2!='' AND ?3>=0",
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        sqlite3_stmt *stmt = NULL;
+        bool ok = sqlite3_prepare_v2(db, steps[i], -1, &stmt, NULL) == SQLITE_OK &&
+                  sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_bind_text(stmt, 2, marker, -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_bind_int64(stmt, 3, turn) == SQLITE_OK &&
+                  sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1;
+        if (sqlite3_finalize(stmt) != SQLITE_OK || !ok) return -1;
+    }
+    return 0;
 }
 
 /* A host supplies the exact current ID. Rows and admission come from the same

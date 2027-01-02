@@ -25,13 +25,10 @@ needs { image.Native, std.sys.Clock, std.sys.Signals } {
     .Ok(true)
 }
 
-pub fn transfer(profile: Profile, chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, mut out: app.ask.Output) -> Result<TurnResult,str>
-needs { image.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    // Never hand a tool context to a delegated transport or non-loopback
-    // origin. The startup resolver has already checked the effective route.
-    let base = profile.cfg.base_url.clone()
-    let endpoint = providerhttp.parse_chat_url(base) catch { _ => return .Err("unsupported web agent provider") }
-    if profile.provider != "ollama" || endpoint.ip.octets()[0] != 127 { return .Err("unsupported web agent provider") }
+pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut out: app.ask.Output) -> Result<TurnResult,str>
+needs { image.Native, mcp.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    // Startup still pins the agent and its exact workspace/tool ceiling.
+    // Only a committed session handover may select a different provider.
     let defs = app.serve.childlifecycle.spawn_definitions(profile)?
     let prepared = app.serve.uploads.attachment_round_prepare(chat,profile.system,input)?
     let rounds: Vec<HistoryRound> = []
@@ -40,12 +37,25 @@ needs { image.Native, mcp.Native, render.markdown.Parser, agents.profile.Native,
     let limit = if profile.max_turns > 0 && profile.max_turns < 8 { profile.max_turns.to_u64() } else { 8 }
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
+    let base = app.serve.sessions.open_provider(profile.cfg,path,chat,watcher,mut out)?
+    defer { let _ = image.Native.provider_finish_turn() }
+    let handover = llm.engine.RefusalHandover.new(profile.cfg,path)
     out.web_agent = true
     loop {
-        let wire = request(prepared.history,chat.model,defs,prepared.users.view_of())?
+        let wire = request(prepared.history,app.serve.sessions.model_selector(chat),defs,prepared.users.view_of())?
         if wire.len() > 1048576 { return .Err("web agent history too large") }
         let _ = round_check(watcher,mut out)?
-        let reply = app.ask.receive(watcher,mut out,base,wire,rounds.len())?
+        let got = app.ask.receive(watcher,mut out,base,wire,rounds.len())
+        let reply = match move got {
+            .Ok(value) => move value,
+            .Err(message) => {
+                let .Some(refusal) = out.refused else { return .Err(message.clone()) }
+                let .Some(route) = handover.route(watcher,refusal,chat.provider,app.serve.sessions.model_selector(chat),base)? else { return .Err(message.clone()) }
+                let _ = app.serve.sessions.commit_handover(mut chat,input,slot,profile.cfg,route,rounds.view_of(),mut out)?
+                base = route.base.clone()
+                continue
+            },
+        }
         if !reply.refusal.is_empty() { return .Err("web agent reply refused") }
         if reply.finish_reason == "stop" && reply.tool_calls.is_empty() && !reply.content.trim().is_empty() {
             // app.ask.receive has already emitted each complete text delta live.

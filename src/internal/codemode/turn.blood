@@ -122,11 +122,15 @@ needs { swarm.Native, render.markdown.Parser, mcp.Native, agents.profile.Native,
 }
 
 // Tool exposure is opt-in. Reuse chat transport for every continuation.
-pub fn turn(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, base: str, initial: str, activation: str = "", swarm_instruction: str = "", lifecycle: Option<app.serve.childlifecycle.LifecycleNotice> = .None) -> Result<app.ask.Stream,str>
-needs { classify.transport.Native, image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile.Native, session.Native, swarm.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+pub fn turn(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, base: str, initial: str, activation: str = "", swarm_instruction: str = "", lifecycle: Option<app.serve.childlifecycle.LifecycleNotice> = .None, main: bool = true) -> Result<app.ask.Stream,str>
+needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, Native, render.markdown.Parser, agents.profile.Native, session.Native, swarm.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let recovery = s.child_context.recovery
     // Pro is a turn option; effort and speed may change at a later request boundary.
     let pro = s.reasoning_pro
+    let base = base.clone()
+    let handover = app.chat.refusal_handover(s, cfg, main, swarm_instruction)
+    let fresh_route = false
+    let switched = false
     s.child_context.recovery = lifecycle.is_some()
     defer { s.child_context.recovery = recovery }
     s.background_replay = ""
@@ -243,7 +247,8 @@ needs { classify.transport.Native, image.Native, mcp.Native, Native, render.mark
         let round_model = if round > 0 { s.pending_effort.clone() } else { "" }
         let wire = app.chat.model_control_body(wire, round_model, s.speed_override, pro)?
         s.busy_can_rush = run.can_advance() && !s.background_enabled && !s.continuity_state.enabled && lifecycle.is_none()
-        let streamed = app.chat.transfer(watcher,mut s,base,wire,round > 0)
+        let streamed = app.chat.transfer(watcher,mut s,base,wire,round > 0 && !fresh_route,handover.active(),!switched || round == 0)
+        fresh_route = false
         s.busy_can_rush = false
         let stream = match streamed {
             .Ok(value) => move value,
@@ -259,6 +264,29 @@ needs { classify.transport.Native, image.Native, mcp.Native, Native, render.mark
                     _ => { s.busy_stop = true; return .Err("interrupted") },
                 }
             },
+        }
+        if stream.refused is .Some(refusal) {
+            if !stream.turn.tool_calls.is_empty() { return .Err(refusal.text()) }
+            let model = if round_model.is_empty() { s.model.clone() } else { round_model.clone() }
+            let .Some(route) = handover.route(watcher, refusal, s.provider, model, base)? else { return .Err(refusal.text()) }
+            app.chat.apply_refusal_handover(mut s, route)
+            base = route.base.clone()
+            pro = false
+            fold_skills = !base.starts_with("chatgpt:")
+            context_tokens = 0
+            fresh_route = true
+            switched = true
+            s.activity = std.sys.Clock.now()
+            let _ = tui.chat.draw(mut s)?
+            s.native_search = handover.switch_web(route, mut s.local_names, mut s.local_defs)?
+            s.web_provider = s.provider.clone()
+            tools_disabled = !recall_search && !recall_read && !search_enabled && !s.code_enabled &&
+                s.mcp.is_empty() && s.local_names.is_empty() && s.installed_profile_defs.is_empty() && s.swarm_cap < 2
+            let defs = if s.web_muted { "" } else { tui.chat.only_search_specs(s.local_defs)? }
+            body = app.chat.handover_body(body, s.model, defs)?
+            // The refused attempt published neither a reply nor a tool batch.
+            run.retry()
+            continue
         }
         if stream.input_tokens > 0 || stream.output_tokens > 0 {
             context_tokens = stream.input_tokens + std.num.min(stream.output_tokens, std.u64.MAX - stream.input_tokens)

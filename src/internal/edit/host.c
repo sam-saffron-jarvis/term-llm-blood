@@ -71,7 +71,7 @@ static bool edit_text(const char *bytes, size_t len) {
 }
 
 static bool edit_path_syntax(const char *path, size_t len) {
-    if (!len || len >= PATH_MAX || strpbrk(path, "*?[]")) return false;
+    if (!len || len >= PATH_MAX) return false;
     for (size_t i = 0; i < len; ++i) {
         unsigned char c = (unsigned char)path[i];
         if (c < 32 || c == 127 ||
@@ -93,7 +93,7 @@ static uint64_t edit_read(const char *bytes, size_t len, bool snapshot,
     memcpy(path, bytes, len);
     path[len] = '\0';
     if (!edit_path_syntax(path, len))
-        return edit_error(out, cap, "edit path must be literal and contain no control characters");
+        return edit_error(out, cap, "edit path must contain no control characters");
 
     const char *err = NULL;
     char *original = NULL;

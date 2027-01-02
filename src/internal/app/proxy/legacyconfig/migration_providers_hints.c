@@ -33,10 +33,11 @@ static const struct field responses[] = {
 static const struct field file_upload[] = {
     F(native_mime_types, STRINGS), F(max_native_bytes, INT), F(text_embed_mime_types, STRINGS), F(max_text_embed_bytes, INT), END
 };
+static const struct field on_refusal[] = {F(cyber, STR), F(policy, STR), F(default, STR), END};
 static const struct field model_fields[] = {
     F(id, STR), F(alias, STR), F(context_window, INT), F(max_output_tokens, INT),
     P(parse_reasoning, BOOL), P(include_reasoning, BOOL), F(thinking_param, STR), F(reasoning_efforts, STRINGS),
-    F(default_reasoning_effort, STR), F(vision_via, STR), GUARD, END
+    F(default_reasoning_effort, STR), F(vision_via, STR), GUARD, O(on_refusal), END
 };
 static const struct field provider_fields[] = {
     F(type, STR), F(model, STR), F(fast_model, STR), F(fast_provider, STR), F(service_tier, STR),
@@ -46,7 +47,7 @@ static const struct field provider_fields[] = {
     F(max_output_tokens, INT), P(no_stream_options, BOOL), F(vllm_thinking_param, STR), P(parse_reasoning, BOOL),
     P(include_reasoning, BOOL), F(thinking_param, STR), F(app_url, STR), F(app_title, STR), F(region, STR),
     F(model_map, MAP), P(think, BOOL), F(think_level, STR), P(top_k, INT), P(min_p, REAL),
-    P(presence_penalty, REAL), P(num_ctx, INT), P(num_predict, INT), F(headers, MAP), GUARD, END
+    P(presence_penalty, REAL), P(num_ctx, INT), P(num_predict, INT), F(headers, MAP), GUARD, O(on_refusal), END
 };
 #undef END
 #undef GUARD
@@ -120,7 +121,7 @@ static int norm_model(const json_t *v, int wire, json_t **out) {
         !nonblank(get_text(*out, "vision_via")) && !json_object_get(*out, "context_window") &&
         !json_object_get(*out, "max_output_tokens") && !json_object_get(*out, "parse_reasoning") &&
         !json_object_get(*out, "include_reasoning") && !json_object_get(*out, "reasoning_efforts") &&
-        !json_object_get(*out, "stall_guard")) {
+        !json_object_get(*out, "stall_guard") && !json_object_get(*out, "on_refusal")) {
         size_t n;
         const char *s = trim(get_text(*out, "id"), &n);
         json_t *simple = json_stringn(s, n);
@@ -374,4 +375,8 @@ int proxy_migration_validate_hint(const json_t *wire) {
         if (!model_ok(entry))
             return SQLITE_ERROR;
     return SQLITE_OK;
+}
+
+int proxy_client_config_normalize(const json_t *raw, json_t **out) {
+    return norm_object(raw, provider_fields, 1, 1, out);
 }

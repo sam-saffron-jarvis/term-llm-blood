@@ -1,8 +1,8 @@
 # Package map
 
-Every directory under `src/cmd` and `src/internal`. "Same" means the pinned Go
-tree (see [CONTRIBUTING.md](CONTRIBUTING.md#source-and-artifact-provenance)) has
-a directory at the same path. Otherwise the second column names the closest Go
+Every directory under `src/cmd` and `src/internal`. "Same" means the latest
+Go [term-llm](https://github.com/term-llm/term-llm) (`origin/main`) has a
+directory at the same path. Otherwise the second column names the closest Go
 directory whose code this one splits up. `scripts/check_layout.py` fails when a
 directory and its row get out of step.
 
@@ -35,6 +35,7 @@ directory and its row get out of step.
 | `internal/app/transcribe` | Same | The `transcribe` command |
 | `internal/classify` | Same | Classifier selection and the System One request and response shapes |
 | `internal/classify/transport` | Same | Classification HTTP exchange, credentials and retries |
+| `internal/cli` | Same | Command tree, flags, help, and shell completion library |
 | `internal/codemode` | Same | Code Mode: QuickJS cells and their tool bridge |
 | `internal/config` | Same | YAML configuration and the `config` command |
 | `internal/doctor` | Same | The `doctor` command |
@@ -47,6 +48,7 @@ directory and its row get out of step.
 | `internal/jobs` | Same | The `jobs` client command |
 | `internal/jobs/store` | `internal/jobs` | Jobs database |
 | `internal/live` | Same | Browser voice calls |
+| `internal/llm/core` | Same | Types and rules shared by every provider |
 | `internal/llm/engine` | Same | Turn limits, tool-call assembly and finish reasons |
 | `internal/llm/factory` | Same | Provider and model selection |
 | `internal/llm/mockprovider` | Same | Scripted and replayed provider turns |
@@ -81,6 +83,7 @@ directory and its row get out of step.
 | `internal/session/export` | Same | Session export |
 | `internal/session/migrate` | `internal/session` | Session schema upgrades |
 | `internal/session/recall` | Same | Bounded current-session conversation recall |
+| `internal/session/promptnav` | Same | Reply excerpts for the web sidebar |
 | `internal/session/store` | `internal/session` | Session database reads and writes |
 | `internal/share` | Same | Session sharing provider protocol |
 | `internal/skills` | Same | Skills and the `skills` command |
@@ -90,6 +93,7 @@ directory and its row get out of step.
 | `internal/tools` | Same | Local tools, their catalog and approvals |
 | `internal/tools/agentdelivery` | Same | Child completion barrier and eager delivery policy |
 | `internal/tools/agentnotice` | Same | Host-authored child lifecycle notices |
+| `internal/tools/agentdto` | Same | Safe child-run result data |
 | `internal/tools/agentrun` | Same | Subagents: spawning, steering and supervision |
 | `internal/tools/agentrun/builder` | `internal/tools/agentrun` | Build workers on private workspace copies |
 | `internal/tools/jobtools` | `internal/tools` | `queue_agent` and `wait_for_jobs` |

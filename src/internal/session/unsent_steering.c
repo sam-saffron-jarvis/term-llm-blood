@@ -66,7 +66,7 @@ static bool put(sqlite3 *db, const char *id, json_t *in, bool go) {
 
 static const char go_filter[] =
     " FROM main.session_pending_steering p WHERE p.session_id=?1 AND p.owner_kind='unsent' "
-    "AND p.origin<>'job_notification' AND NOT EXISTS(SELECT 1 FROM main.messages m "
+    "AND p.origin NOT IN ('job_notification','swarm_message') AND NOT EXISTS(SELECT 1 FROM main.messages m "
     "WHERE m.session_id=p.session_id AND m.client_message_id=p.id)";
 
 static const char go_select[] =

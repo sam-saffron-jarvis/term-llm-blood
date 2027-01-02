@@ -312,7 +312,7 @@ class ResumeDisabledTests(unittest.TestCase):
             ("short bare", ("ask", "--no-session", "-r", PROMPT)),
             ("long attached", ("ask", "--no-session", "--resume=#1", PROMPT)),
             ("short equals", ("ask", "--no-session", "-r=#1", PROMPT)),
-            ("short attached", ("ask", "--no-session", "-r#1", PROMPT)),
+            ("short latest again", ("ask", "--no-session", "-r", "-r=", PROMPT)),
             ("blank selector", ("ask", "--no-session", "--resume=   ", PROMPT)),
             ("mcp selected", ("ask", "--no-session", "--mcp", "demo", "--resume=#1", PROMPT)),
             (
@@ -405,7 +405,7 @@ class ResumeDisabledTests(unittest.TestCase):
                     "ask",
                     f"--session-db={explicit}",
                     "--no-session",
-                    "-r#1",
+                    "-r=#1",
                     PROMPT,
                 ),
             ),
@@ -503,7 +503,7 @@ class ResumeDisabledTests(unittest.TestCase):
             ),
             (
                 "short attached before command",
-                ("--session-db", str(explicit), "ask", "-r#1", PROMPT),
+                ("--session-db", str(explicit), "ask", "-r=#1", PROMPT),
             ),
             ("without explicit db", ("ask", "--resume=#1", PROMPT)),
         )
@@ -548,7 +548,7 @@ class ResumeDisabledTests(unittest.TestCase):
                 ("chat", "--no-session", "--resume", "--mcp", "demo", "hello"),
             ),
             ("explicit selector with mcp", ("chat", "--no-session", "--mcp", "demo", "--resume=#1")),
-            ("short attached with mcp", ("chat", "--no-session", "-r#1", "--mcp", "demo")),
+            ("short attached with mcp", ("chat", "--no-session", "-r=#1", "--mcp", "demo")),
             ("short bare with prompt", ("chat", "--no-session", "-r", "hello", "--mcp", "demo")),
             ("blank selector", ("chat", "--no-session", "--resume=   ", "--mcp", "demo")),
             (

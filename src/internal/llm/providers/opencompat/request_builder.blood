@@ -23,6 +23,7 @@ pub struct RequestBuilder {
     pub conversation_start: str = "",
     priv initial_user_has_text: bool = false,
     priv ask_images: Vec<str> = [],
+    priv swarm_messages: Map<u64,llm.core.SwarmMessageProvenance> = Map.new(),
 }
 
 /// Start a fresh ask from the fixture prompt (same coverage as
@@ -76,6 +77,15 @@ pub fn RequestBuilder.push_text(mut b: RequestBuilder, role: str, content: str) 
     b.history.push_text(role, content)
 }
 
+/// Provenance is retained in child checkpoints but never included in provider requests.
+pub fn RequestBuilder.push_swarm_message(mut b: RequestBuilder, message: llm.core.SwarmMessage) {
+    let prior = std.json.decode<Vec<app.chat.HistoryWireMessage>>(b.messages_json()) catch { _ => [] }
+    let users: u64 = 0
+    for row in prior { if row.role == "user" { users += 1 } }
+    b.swarm_messages.insert(users, message.provenance.clone())
+    b.push_text("user", message.text)
+}
+
 /// Current sanitized wire messages array.
 pub fn RequestBuilder.messages_json(b: RequestBuilder) -> str {
     b.history.messages_json()
@@ -96,7 +106,11 @@ pub fn request_resume_child(system: str, checkpoint: str, instruction: str) -> R
                 }
                 b.conversation_start = msg.content.clone()
             },
-            "user" => b.push_text("user",msg.content),
+            "user" => {
+                if msg.swarm_message is .Some(info) {
+                    b.push_swarm_message(llm.core.SwarmMessage { text: msg.content.clone(), provenance: info.clone() })
+                } else { b.push_text("user",msg.content) }
+            },
             "assistant" => {
                 let calls: Vec<app.chat.HistoryCall> = []
                 for call in msg.tool_calls {
@@ -119,10 +133,15 @@ pub fn RequestBuilder.child_checkpoint(b: RequestBuilder) -> str {
     if b.conversation_start != "" {
         rows.push(app.chat.HistoryWireMessage { role: "developer", content: b.conversation_start.clone() })
     }
+    let users: u64 = 0
     for msg in prior {
         if msg.role == "system" { continue }
         let saved = msg.clone()
         saved.reasoning_content = ""
+        if saved.role == "user" {
+            saved.swarm_message = b.swarm_messages.lookup(users)
+            users += 1
+        }
         rows.push(move saved)
     }
     let wire = std.json.encode(rows)
@@ -278,3 +297,14 @@ test "image-only ask is inserted after system and before replay history" {
     assert text_replay.index(1)?.field("role")?.as_str()? == "assistant"
 }
 
+
+test "worker checkpoint preserves swarm provenance without sending it to providers" {
+    let b = request_new("original assignment")
+    let info = llm.core.SwarmMessageProvenance { to: "in1", posts: [llm.core.SwarmMessagePost { id: 7, from: "parent", text: "new task" }] }
+    b.push_swarm_message(llm.core.SwarmMessage { text: "[Swarm parent: fixture]", provenance: info })
+    let checkpoint = b.child_checkpoint()
+    assert checkpoint.contains(r#""swarm_message":{"to":"in1","posts":[{"id":7,"from":"parent","text":"new task"}]}"#)
+    assert b.messages_json().contains("[Swarm parent: fixture]") && !b.messages_json().contains("swarm_message")
+    let resumed = request_resume_child("", checkpoint, "next assignment").value()?
+    assert resumed.child_checkpoint().contains("swarm_message") && !resumed.messages_json().contains("swarm_message")
+}

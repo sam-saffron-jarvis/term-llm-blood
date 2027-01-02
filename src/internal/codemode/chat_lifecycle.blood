@@ -8,7 +8,7 @@ pub struct ChatSwarm {
 priv fn chat_swarm_context(s: app.chat.State) -> SwarmContext {
     SwarmContext {
         request: s.child_context.request.clone(), settings: s.child_context.settings.clone(),
-        store_path: s.child_context.store_path.clone(),
+        store_path: s.child_context.store_path.clone(), restricted: s.child_context.restricted,
         admitted: s.native_children && tools.local_contains(s.local_names, "spawn_agent") &&
             tools.local_contains(s.local_names, "wait_agent"),
     }
@@ -24,7 +24,7 @@ needs { mcp.Native, session.Native, swarm.Native } {
     if !s.native_children { return }
     let ctx = chat_swarm_context(s)
     app.serve.childlifecycle.lifecycle_stop(mut s.child_runtime, s.child_context, !releasing)
-    while s.code_swarms.pop_first() is .Some((_, pending)) { swarm_stop(mut pending.run, ctx) }
+    while s.code_swarms.pop_first() is .Some((_, pending)) { swarm_stop(mut pending.run, mut s.code_boards, ctx) }
     s.code_swarm_collection.clear()
     s.code_child_users.clear()
     if releasing {
@@ -58,7 +58,7 @@ priv fn chat_expire_swarm_jobs(mut s: app.chat.State, cell: str) needs { mcp.Nat
     let pending = std.mem.take(mut s.code_swarms)
     let prefix = "$cell:"
     while pending.pop_first() is .Some((key,job)) {
-        if now >= job.wall_ms || (!cell.is_empty() && key.starts_with(prefix)) { swarm_stop(mut job.run, ctx) }
+        if now >= job.wall_ms || (!cell.is_empty() && key.starts_with(prefix)) { swarm_stop(mut job.run, mut s.code_boards, ctx) }
         else { s.code_swarms.insert(move key, move job) }
     }
 }
@@ -135,25 +135,25 @@ needs { Native, swarm.Native, mcp.Native, agents.profile.Native, session.Native,
             return .Ok(.Some(swarm_error_wire("pending swarm limit")))
         }
         let next = ChatSwarm { wall_ms: req.wall_ms, run: SwarmRun {} }
-        if swarm_start(mut next.run, cfg, ctx, req.args, req.wall_ms) is .Err(error) {
+        if swarm_start(mut next.run, mut s.code_boards, cfg, ctx, req.args, req.wall_ms) is .Err(error) {
             return .Ok(.Some(swarm_error_wire(error)))
         }
         move next
     }
     if chat_signal(watcher) is .Err(error) {
-        swarm_stop(mut job.run, ctx)
+        swarm_stop(mut job.run, mut s.code_boards, ctx)
         return .Err(error.clone())
     }
     let now = std.sys.Clock.now() / 1000000
     if now >= job.wall_ms {
-        swarm_stop(mut job.run, ctx)
+        swarm_stop(mut job.run, mut s.code_boards, ctx)
         return .Ok(.Some(swarm_error_wire("swarm deadline exceeded")))
     }
     if req.resumed && app.serve.childlifecycle.chat_terminal_approval(watcher,mut s,job.wall_ms * 1000000) is .Err(error) {
-        swarm_stop(mut job.run, ctx)
+        swarm_stop(mut job.run, mut s.code_boards, ctx)
         return .Err(error.clone())
     }
-    match swarm_poll(mut job.run, cfg, ctx, std.num.min(observation_ms, now + 20)) {
+    match swarm_poll(mut job.run, mut s.code_boards, cfg, ctx, std.num.min(observation_ms, now + 20)) {
         .Ok(.Some(result)) => {
             let ids = swarm_stage(mut job.run)
             let accumulated = s.code_swarm_collection.remove(req.cell) ?? []
@@ -166,7 +166,7 @@ needs { Native, swarm.Native, mcp.Native, agents.profile.Native, session.Native,
             .Ok(.None)
         },
         .Err(error) => {
-            swarm_stop(mut job.run, ctx)
+            swarm_stop(mut job.run, mut s.code_boards, ctx)
             .Ok(.Some(swarm_error_wire(error)))
         },
     }

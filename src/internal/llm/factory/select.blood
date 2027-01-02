@@ -106,7 +106,39 @@ priv fn selector_model(cfg: cmd.CliConfig, name: str, inline: str, model: str) -
 
 pub fn provider_model(cfg: cmd.CliConfig, name: str, inline: str, model: str) -> Result<str,str> {
     if !selector_valid_name(name) { return .Err("invalid provider identifier") }
-    selector_model(cfg, name, inline, model) catch { _ => .Err("invalid provider configuration") }
+    let chosen = selector_model(cfg, name, inline, model) catch { _ => return .Err("invalid provider configuration") }
+    if chosen.is_ok() && account_error(cfg, name) is .Some(message) { return .Err(message) }
+    move chosen
+}
+
+// Go: the account rules of config.ValidateProviderCompatibility.
+priv fn account_error(cfg: cmd.CliConfig, name: str) -> Option<str> {
+    let (kind, account) = try {
+        let entry = std.json.Cursor.new(cfg.provider_json).field(name)?
+        (entry.str_or("type", "")?, entry.str_or("account", "")?)
+    } catch { _ => return .None }
+    if account.is_empty() { return .None }
+    let provider = std.json.encode(name)
+    if kind != "chatgpt" && kind != "copilot" && kind != "grok" {
+        return .Some("provider $provider: account is only supported for chatgpt, copilot and grok")
+    }
+    let valid = account.len() <= 64 && account.byte(0) != '-' && account.byte(0) != '_'
+    for i in 0..account.len() {
+        let c = account.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { valid = false }
+    }
+    if valid { return .None }
+    .Some("provider $provider: invalid account name ${std.json.encode(account)}: use lowercase letters, digits, - and _")
+}
+
+test "provider accounts are limited to subscription logins and plain names" {
+    let cfg = cmd.CliConfig { provider_json: r#"{
+        "ollama":{"type":"ollama","enabled":true,"model":"m","allowed_models":[],"account":"work"},
+        "grok":{"type":"grok","enabled":true,"model":"m","allowed_models":[],"account":"work_2-a"},
+        "copilot":{"type":"copilot","enabled":true,"model":"m","allowed_models":[],"account":"-Work"}}"# }
+    assert provider_model(cfg, "ollama", "", "").error()? == r#"provider "ollama": account is only supported for chatgpt, copilot and grok"#
+    assert provider_model(cfg, "grok", "", "").value()? == "m"
+    assert provider_model(cfg, "copilot", "", "").error()? == r#"provider "copilot": invalid account name "-Work": use lowercase letters, digits, - and _"#
 }
 
 priv const SELECT_TEST_INDEX: str = "{\"lab_a\":{\"enabled\":true,\"model\":\"org/base:tag\",\"models\":[\"other\"],\"allowed_models\":[]},\"lab-b\":{\"enabled\":true,\"model\":\"pinned\",\"allowed_models\":[\"pinned\"]},\"off\":{\"enabled\":false,\"model\":\"anything\",\"allowed_models\":[]}}"

@@ -29,8 +29,14 @@ enum OpenCodeScopedStage {
     OPENCODE_SCOPED_IDLE, OPENCODE_SCOPED_DISCOVERY, OPENCODE_SCOPED_MOUNT, OPENCODE_SCOPED_AVAILABILITY, OPENCODE_SCOPED_PUBLIC_READY,
     OPENCODE_SCOPED_PUBLIC, OPENCODE_SCOPED_SELECT, OPENCODE_SCOPED_READY, OPENCODE_SCOPED_POST
 };
+struct RefusalScope { char root[2048], token[8192]; };
+void img_refusal_install(const char *,const char *);
+int img_refusal_scope(char *,size_t,char *,size_t);
 static struct ProviderState {
-    json_t *root, *entry, *snapshot;
+    json_t *root, *entry, *snapshot, *refusal_catalog;
+    int refusal_proxy, refusal_cached;
+    struct RefusalScope refusal_scope;
+    char refusal_wire_model[257];
     const ProviderSpec *spec;
     char name[256], path[4096];
     int sdk, running, cli_delegated, acy_tools, acy_live, claude_live, rebind;
@@ -152,6 +158,7 @@ void provider_cancel(void) {
     if(!pv.grok_replay.phase && !pv.copilot_replay.phase)responses_replay_clear();
     if(pv.copilot.attempted && !pv.copilot_replay.phase)scoped_http_clear_turn();
     pv.copilot.stage=SCOPED_HTTP_IDLE;pv.copilot.get_complete=0;
+    if(pv.refusal_cached==2)pv.refusal_cached=1;
     if(pv.delegated.phase){explicit_bzero(&pv.delegated,sizeof pv.delegated);pv.sdk=1;}
     if(pv.oc.active){
         if(pv.oc.scoped_stage){
@@ -171,7 +178,7 @@ void provider_cancel(void) {
 }
 static bool reviewing;
 // A review closes only its own provider, not the parked foreground child.
-void provider_close(void){if(!reviewing)claude_stop();provider_cancel();responses_replay_clear();json_decref(pv.oc.signatures);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
+void provider_close(void){if(!reviewing)claude_stop();provider_cancel();responses_replay_clear();json_decref(pv.oc.signatures);json_decref(pv.refusal_catalog);json_decref(pv.root);json_decref(pv.snapshot);explicit_bzero(&pv,sizeof pv);}
 
 // Web owns one immutable launch configuration, not a shared inference
 // session. Drop the previous selection, tokens, signatures and transfer
@@ -363,6 +370,112 @@ static int delegated_can_rebind(const struct ProviderState *next,const char *mod
     return delegated_config(next);
 }
 
+// This is a separate, command-scoped snapshot from the operator's YAML. It
+// only creates an undeclared inference alias for a discovered replacement;
+// it never installs any proxy-supplied credential, endpoint or header.
+static json_t *refusal_proxy_root(json_t *root, const char *name, json_t *discovered) {
+    if (!root || !provider_valid_name(name) || !strcmp(name,"debug") || !strcmp(name,"gemini-cli")) return NULL;
+    if (provider_entry(root,name) || provider_spec(name)) return json_incref(root);
+    const char *kind=field(json_object_get(discovered,"config"),"type");
+    if (!*kind) {
+        json_t *routes=json_object_get(discovered,"routes");
+        if (json_array_size(routes)!=1) return NULL;
+        kind=field(json_array_get(routes,0),"profile");
+        if (!strcmp(kind,"openai-compatible") || !*kind) kind="openai_compatible";
+    }
+    if (!provider_spec(kind)) return NULL;
+    json_t *copy=json_deep_copy(root);
+    if (!copy) return NULL;
+    json_t *providers=json_object_get(copy,"providers");
+    if (!providers) {
+        if (json_object_set_new(copy,"providers",json_object())) goto fail;
+        providers=json_object_get(copy,"providers");
+    }
+    if (json_object_set_new(providers,name,json_pack("{s:s}","type",kind))) goto fail;
+    return copy;
+fail:
+    json_decref(copy);
+    return NULL;
+}
+
+static const ProviderSpec *refusal_proxy_spec(json_t *root, const char *name) {
+    json_t *entry=provider_entry(root,name);
+    const char *type=field(entry,"type");
+    const ProviderSpec *spec=provider_spec(*type ? type : provider_spec(name) ? name : "openai_compatible");
+    if (!spec || json_is_false(json_object_get(entry,"enabled")) ||
+        provider_delegated_mode(root,name)!=1 || provider_uses_sdk(root,name)!=1) return NULL;
+    const char *mode=field(root,"provider_discovery");
+    if (!entry && !strcmp(mode,"config")) return NULL;
+    return spec;
+}
+
+// ChatGPT uses the native Responses session rather than term_delegated_read.
+// Pin its successfully authorized scope and restore the same local launch YAML.
+uint64_t term_provider_chatgpt_discovery(const uint8_t *data,size_t n) {
+    if (reviewing || pv.running || n>1048576 || !review_snapshot) return 0;
+    json_t *root=provider_yaml((const uint8_t *)json_string_value(review_snapshot),json_string_length(review_snapshot));
+    json_t *catalog=json_loadb((const char *)data,n,JSON_REJECT_DUPLICATES,NULL);
+    struct RefusalScope scope={0};
+    const char *url=field(json_object_get(root,"proxy"),"url");
+    size_t len=strlen(url);
+    while(len && url[len-1]=='/')--len;
+    if (!catalog || !refusal_proxy_spec(root,"chatgpt") ||
+        !img_refusal_scope(scope.root,sizeof scope.root,scope.token,sizeof scope.token) ||
+        strlen(scope.root)!=len || memcmp(scope.root,url,len)) goto done;
+    json_decref(pv.root);pv.root=json_incref(root);
+    json_decref(pv.snapshot);pv.snapshot=json_incref(review_snapshot);
+    json_decref(pv.refusal_catalog);pv.refusal_catalog=json_incref(catalog);
+    strcpy(pv.name,"chatgpt");
+    pv.entry=provider_entry(pv.root,pv.name);
+    pv.refusal_scope=scope;
+done:
+    explicit_bzero(&scope,sizeof scope);
+    json_decref(root);json_decref(catalog);
+    return 0;
+}
+
+uint64_t term_provider_refusal_model(uint8_t *out,size_t cap) {
+    size_t len=strlen(pv.refusal_wire_model);
+    if (!pv.refusal_proxy || reviewing || len>cap) return 0;
+    memcpy(out,pv.refusal_wire_model,len);
+    return len;
+}
+
+uint64_t term_provider_refusal_discovery(const uint8_t *source,size_t len,uint8_t *out,size_t cap) {
+    if (strlen(pv.name)!=len || memcmp(source,pv.name,len)) return 0;
+    if (!pv.refusal_catalog || !*pv.refusal_scope.token || !pv.root || reviewing || !refusal_proxy_spec(pv.root,pv.name)) return 0;
+    json_t *doc=json_pack("{s:O,s:{}}","catalog",pv.refusal_catalog,"bindings");
+    if (!doc) return 0;
+    json_t *bindings=json_object_get(doc,"bindings"), *row;
+    size_t i;
+    json_array_foreach(json_object_get(pv.refusal_catalog,"providers"),i,row) {
+        const char *name=field(row,"id");
+        if (strcmp(field(row,"family"),"inference")) continue;
+        json_t *candidate=refusal_proxy_root(pv.root,name,row);
+        if (!candidate) continue;
+        const ProviderSpec *spec=refusal_proxy_spec(candidate,name);
+        if (spec) {
+            const char *profile=!strcmp(spec->name,"openai_compatible") ? "openai-compatible" : spec->name;
+            if (json_object_set_new(bindings,name,json_pack("{s:s,s:s}","profile",profile,"model",spec->model ? spec->model : ""))) {
+                json_decref(candidate);json_decref(doc);return 0;
+            }
+        }
+        json_decref(candidate);
+    }
+    size_t n=json_dumpb(doc,(char *)out,cap,JSON_COMPACT);
+    json_decref(doc);
+    return n<=cap?n:0;
+}
+
+static json_t *refusal_proxy_candidate(const char *name) {
+    size_t i;
+    json_t *row;
+    json_array_foreach(json_object_get(pv.refusal_catalog,"providers"),i,row)
+        if (!strcmp(field(row,"id"),name) && !strcmp(field(row,"family"),"inference"))
+            return refusal_proxy_root(pv.root,name,row);
+    return NULL;
+}
+
 static const char *validate_rebind(const struct ProviderState *next,const char *model) {
     const ProviderSpec *spec=next->spec;
     const char *unsupported="provider has no supported native switch route";
@@ -393,8 +506,11 @@ static const char *validate_rebind(const struct ProviderState *next,const char *
 }
 
 uint64_t term_provider_open(const uint8_t *path,size_t n,const uint8_t *provider,size_t len,const uint8_t *model,size_t ml,uint64_t mode,uint8_t *out,size_t cap) {
+    // 0 launches, 1 is a /model switch, and 2 replaces a provider that refused
+    // the request. 3 replaces it only through the active global proxy.
+    const int launch = mode != 1;
     char name[256],id[512];
-    if(!out || cap<3 || mode>1 || !len || len>=sizeof name || memchr(provider,0,len) ||
+    if(!out || cap<3 || mode>3 || !len || len>=sizeof name || memchr(provider,0,len) ||
        !ml || ml>=sizeof id || memchr(model,0,ml))return 0;
     if(mode && (reviewing || pv.running || pv.oc.active || pv.delegated.phase || pv.acy_live || pv.claude_live))
         return reply(out,cap,0,"provider route is busy");
@@ -405,11 +521,19 @@ uint64_t term_provider_open(const uint8_t *path,size_t n,const uint8_t *provider
     json_t *restored=NULL;
     if(mode && !pv.root && snapshot)
         restored=provider_yaml((const uint8_t *)json_string_value(snapshot),json_string_length(snapshot));
-    struct ProviderState next={.root=pv.root?pv.root:restored,.snapshot=snapshot};
+    json_t *candidate=mode==3 ? refusal_proxy_candidate(name) : NULL;
+    struct ProviderState next={.root=mode==3 ? candidate : pv.root?pv.root:restored,.snapshot=snapshot};
     const char *error=prepare_selection(&next,path,n,name);
+    if(!error && mode==3 && (!refusal_proxy_spec(candidate,name) || !delegated_config(&next) ||
+       !*pv.refusal_scope.token || ml>=sizeof next.delegated.model ||
+       json_is_true(json_object_get(next.entry,"use_websocket")) || *field(next.entry,"service_tier")))
+        error="provider has no supported native inference route for this request";
     if(!error && (!provider_valid_model(id) || !provider_allowed(next.entry,id)))error="model not permitted by provider policy";
-    if(!error && mode)error=validate_rebind(&next,id);
-    const int foreground = !error && !mode && !reviewing && !tool_child_mode() &&
+    if(!error && mode==1)error=validate_rebind(&next,id);
+    // Check everything that can fail before the refused route is given up.
+    if(!error && mode==2 && !next.sdk && strcmp(next.spec->wire,"chatgpt") && !preflight_direct(&next,next.spec,id))
+        error="cannot prepare provider route; check endpoint, credentials and headers";
+    const int foreground = !error && launch && !reviewing && !tool_child_mode() &&
         !sw_proc_workspace_root() && !background_steer_attached();
     // Preserve the selected block and its SDK fallback. Only mark a named
     // foreground launch; the canonical pinned encoders never see aliases.
@@ -425,9 +549,19 @@ uint64_t term_provider_open(const uint8_t *path,size_t n,const uint8_t *provider
         // Retire only foreground-owned state; the YAML objects and the
         // independent image/Guardian bindings survive the commit.
         json_incref(next.root);json_incref(next.snapshot);
+        json_t *catalog=mode==3 ? json_incref(pv.refusal_catalog) : NULL;
+        struct RefusalScope scope={0};
+        if(mode==3)scope=pv.refusal_scope;
         if(pv.bytes)explicit_bzero(pv.bytes,pv.length);
         provider_close();
-        pv.root=next.root;pv.snapshot=next.snapshot;pv.rebind=1;
+        pv.root=next.root;pv.snapshot=next.snapshot;pv.rebind=!launch;
+        pv.refusal_catalog=catalog;pv.refusal_proxy=mode==3;pv.refusal_cached=mode==3;
+        pv.refusal_scope=scope;
+        if(mode==3) {
+            strcpy(pv.refusal_wire_model,id);
+            if(!strcmp(name,"chatgpt"))img_refusal_install(scope.root,scope.token);
+        }
+        explicit_bzero(&scope,sizeof scope);
     }
     if(!error){
         install_selection(&next);
@@ -444,16 +578,16 @@ uint64_t term_provider_open(const uint8_t *path,size_t n,const uint8_t *provider
         if(pv.copilot.attempted)responses_replay_clear();
         explicit_bzero(&pv.copilot,sizeof pv.copilot);
         explicit_bzero(&pv.copilot_replay,sizeof pv.copilot_replay);
-        if(!mode && scoped_kind && ml<sizeof pv.copilot.launch &&
+        if(launch && scoped_kind && ml<sizeof pv.copilot.launch &&
             ((!strcmp(scoped_kind,"copilot") && (foreground || !strcmp(name,"copilot"))) ||
              (!strcmp(scoped_kind,"bedrock") && foreground) || named_openai || named_zen))
             memcpy(pv.copilot.launch,id,ml+1);
         pv.oc.launch[0]=pv.oc.live_wire[0]=0;
-        if(!mode && (named_oc || (!strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go"))) &&
+        if(launch && (named_oc || (!strcmp(name,"opencode-go") && !strcmp(pv.spec->name,"opencode-go"))) &&
             ml<sizeof pv.oc.launch) memcpy(pv.oc.launch,id,ml+1);
-        if(!mode && !named_zen && (!strcmp(name,"zen") || (foreground && strcmp(id,"fast"))))bind_direct_zen();
+        if(launch && !named_zen && (!strcmp(name,"zen") || (foreground && strcmp(id,"fast"))))bind_direct_zen();
     }
-    json_decref(restored);
+    json_decref(restored);json_decref(candidate);
     // Signal the actual bound wire, not merely the requested provider name.
     // Web normalizes Zen aliases only for this direct wire.
     return reply(out,cap,!error,error?error:(pv.spec==&zen_chat?"Z":scoped_oc?"S":named_oc?"O":named_openai?"R":named_zen?"Y":"ok"));
@@ -548,7 +682,7 @@ static const char *begin(json_t *body,uint64_t ms){
         json_array_size(json_object_get(body,"tools")))
         return "CLI companions require --tools none; no approval bridge is available";
     if(!provider_allowed(pv.entry,model))return "model not permitted by allowed_models";
-    if(pv.rebind && pv.sdk)return "provider has no supported native inference route for this request";
+    if(pv.refusal_proxy || (pv.rebind && pv.sdk))return "provider has no supported native inference route for this request";
     const char *wire=pv.sdk || (pv.rebind && !strcmp(pv.spec->wire,"ollama"))?"chat":pv.spec->wire;
     gpt_start_provider(wire);pv.running=1;
     if(pv.sdk){if(sdk_start(body,model,0,ms))return "could not launch the provider SDK adapter";return NULL;}
@@ -577,6 +711,7 @@ uint64_t provider_step(uint64_t keyboard){
     if(!pv.running)return 0;
     if(pv.acy_live)return acp_step((int)keyboard);
     if(pv.claude_live)return claude_step((int)keyboard);
+    if(pv.refusal_cached==2)return 200;
     if(pv.sdk)return provider_sdk_step((int)keyboard,&pv.sdk_bytes,&pv.sdk_length);
     int active=0,count=0;if(!pv.multi || curl_multi_perform(pv.multi,&active)!=CURLM_OK)return 0;
     if(active){struct curl_waitfd in={STDIN_FILENO,CURL_WAIT_POLLIN,0};
@@ -602,6 +737,8 @@ uint64_t provider_read(uint64_t status,uint8_t *out,size_t cap){
             "agy-bin direct request failed; check the agy installation and local login (term-llm agy-login); not retried");
     if(status!=200 && status!=3 && status!=4){
         char msg[140];snprintf(msg,sizeof msg,"provider request failed (HTTP %u); not retried",(unsigned)status);
+        if (status >= 300 && !pv.sdk && gpt_note_http_refusal(pv.bytes,pv.length,msg,field(pv.entry,"api_key")))
+            return gpt_drain(NULL,0,(unsigned)status,out,cap);
         return reply(out,cap,0,status==1?"provider timed out; not retried":status==0?"provider transport failed; not retried":msg);
     }
     if(!pv.sdk){
@@ -610,7 +747,10 @@ uint64_t provider_read(uint64_t status,uint8_t *out,size_t cap){
     }
     const char *data=pv.sdk?pv.sdk_bytes:pv.bytes;size_t n=pv.sdk?pv.sdk_length:pv.length;
     size_t result=gpt_drain(data,n,(unsigned)status,out,cap);
-    if(result && result<=cap && out[0]=='-')return reply(out,cap,0,"invalid or incomplete provider response; not retried");
+    if(result && result<=cap) {
+        if (out[0]=='-') return reply(out,cap,0,"invalid or incomplete provider response; not retried");
+        if (out[0]=='!') return result;
+    }
     // Only a fully received, decoded tool batch can continue a scoped turn.
     if(pv.delegated.phase==DELEGATED_STREAM && delegated_provider_active() && delegated_codec_is("grok") && pv.grok_mount[0] &&
        status==200 && cap && result<=cap && grok_calls_pending())
@@ -657,7 +797,10 @@ uint64_t term_provider_list(const uint8_t *path,size_t n,const uint8_t *request,
     size_t result=0;
     if(!index || !args)goto done;
     int as_json=json_is_true(json_object_get(args,"json"));
-    if(*name && (!provider_valid_name(name)||!json_object_get(index,name))){error="unknown provider";goto done;}
+    if(*name && (!provider_valid_name(name)||!json_object_get(index,name))){
+        static char missing[8300];
+        snprintf(missing,sizeof missing,"provider '%s' not found. Use 'term-llm providers' to list available providers",name);
+        error=missing;goto done;}
     if(!strcmp(field(args,"command"),"providers")){
         text=provider_catalog(index,name,json_is_true(json_object_get(args,"builtin")),json_is_true(json_object_get(args,"configured")),as_json);
     }else if(!strcmp(field(args,"command"),"models")){
@@ -840,7 +983,7 @@ static int opencode_transfer(int discovery, const char *body) {
         if (rc) return 0;
         if (opencode_scoped && discovery) {
             if (add_header("X-Term-LLM-Proxy-Capabilities: classification, classification-default, "
-                           "classification-names, embedding-names, embedding-default, stall-guard, mcp")) return 0;
+                           "classification-names, embedding-names, embedding-default, stall-guard, mcp, on-refusal")) return 0;
         } else if (add_header(opencode_scoped ? "X-Term-LLM-Proxy-App: term-llm" : "X-Term-LLM-Proxy-App: term-llm-blood")) return 0;
     } else {
         ProviderSpec chat = *pv.spec;

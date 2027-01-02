@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pinned Go edit.FindMatch levels, line boundaries and failure receipts."""
+"""Go edit.FindMatch levels, line boundaries and failure receipts."""
 
 import json
 import stat
@@ -13,6 +13,14 @@ CASES = [
     ("stripped", "line A\n\tline B\nline C\n", "line A\nline B", "new A\nnew B", "new A\nnew B\nline C\n", "2 lines with 2 lines", FUZZY),
     ("blank", "  one\n\ntwo\ntail\n", "one\ntwo\n", "NEW\n", "NEW\ntail\n", "3 lines with 1 lines", FUZZY),
     ("elided", "top\nfirst\nmiddle\nlast\ntail\n", "first\n<<<elided>>>\nlast", "NEW", "top\nNEW\ntail\n", "3 lines with 1 lines", FUZZY),
+    # Go TestApplyMatch_NonContiguousWhitespaceSpan: replace the span in the file,
+    # whose indentation can be shorter or longer than the anchor's.
+    ("elided-tab", "\topen(1,\n\t\t2)\n\tclose()\nkeep()\n", "\topen(...    close()", "\tcall(3)", "\tcall(3)\nkeep()\n", "3 lines with 1 lines", FUZZY),
+    ("elided-spaces", "    open(1,\n        2)\n    close()\nkeep()\n", "    open(...\tclose()", "\tcall(3)", "\tcall(3)\nkeep()\n", "3 lines with 1 lines", FUZZY),
+    ("elided-eof", "\topen(1,\n\t\t2)\n\tclose()", "\topen(...    close()", "\tcall(3)", "\tcall(3)", "3 lines with 1 lines", FUZZY),
+    ("elided-first", "\topen(1,\n\t\t2)\n\tclose()\nkeep()\n", "    open(...    close()", "\tcall(3)", "\tcall(3)\nkeep()\n", "3 lines with 1 lines", FUZZY),
+    ("elided-inline", "pre(); open(1,\n\t2)\n\tclose() // note\nkeep()\n", "  open(...    close()", "\tcall(3)", "pre(); \tcall(3) // note\nkeep()\n", "3 lines with 1 lines", FUZZY),
+    ("elided-crlf", "\topen(1,\r\n\t\t2)\r\n\tmid()\r\n\tclose(\r\n\t\t3)\r\nkeep()\r\n", "    open(1,\n        2)...    close(\n        3)", "\tcall(3)", "\tcall(3)\r\nkeep()\r\n", "5 lines with 1 lines", FUZZY),
     ("fuzzy", 'line A\n\tfmt.Println("hello world")\nline C\n', 'line A\n\tfmt.Prinltn("hello world")', "new A\nnew B", "new A\nnew B\nline C\n", "2 lines with 2 lines", FUZZY),
     ("crlf", "line A\r\n\tline B\r\nline C\r\n", "line A\nline B", "new A\nnew B", "new A\nnew B\nline C\r\n", "2 lines with 2 lines", FUZZY),
     ("delete", "leave!\r\nDELETE\r\ntail\r\n", "DELETE\r\n", "", "leave!\r\ntail\r\n", "1 lines with 0 lines", ""),

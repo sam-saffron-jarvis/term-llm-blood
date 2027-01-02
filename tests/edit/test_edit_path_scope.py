@@ -5,7 +5,7 @@ Run with: python3 -B tests/edit/test_edit_path_scope.py ./term-llm
 
 Using the real executable, the loopback fixture and temporary siblings only:
 traversal, final/ancestor symlinks, hardlinks, FIFOs, protected .git paths,
-duplicate -f and wildcards must be rejected before any provider POST. Escape
+duplicate -f and unmatched wildcards must be rejected before any provider POST. Escape
 sentinels and missing targets must remain unread, unwritten and uncreated.
 """
 
@@ -486,7 +486,6 @@ def check_wildcard_targets(exe):
             ("star wildcard", "wild-*.txt"),
             ("question wildcard", "wild-?.txt"),
             ("class wildcard", "wild-[ot]*.txt"),
-            ("literal bracket name", "wild[b].txt"),
             ("path wildcard", "*/wild-sub.txt"),
             ("subdir wildcard", "sub/*.txt"),
             ("no match wildcard", "absent-*.txt"),
@@ -500,6 +499,20 @@ def check_wildcard_targets(exe):
             assert not os.path.lexists(root / "absent-*.txt"), (
                 label, "wildcard pattern created a literal target",
             )
+
+
+def check_literal_glob_name(exe):
+    """Go TestReadEditFiles: an existing file wins over its name's glob meaning."""
+    for name in ("wild[b].txt", "star*.txt", "why?.txt"):
+        with EditFixture(exe, transport=TRANSPORT, reply=ABOUT_ONLY) as fx:
+            marker = "LITERAL-GLOB-MARKER-k4"
+            write_fixture(Path(fx.root) / name, marker)
+            write_fixture(Path(fx.root) / "wildb.txt", "WRONG-FILE-MARKER-k5")
+            code, out, err = run_edit(fx, REQUEST, "-f", name, label=name)
+            assert code == 3, (name, code, out, err)
+            assert len(fx.requests) == 1, (name, len(fx.requests))
+            wire = json.dumps(fx.requests[0])
+            assert marker in wire and "WRONG-FILE-MARKER" not in wire, (name, wire)
 
 
 def check_missing_targets_not_created(exe):
@@ -585,6 +598,7 @@ def main():
     check_protected_git_path(exe)
     check_duplicate_file_flags(exe)
     check_wildcard_targets(exe)
+    check_literal_glob_name(exe)
     check_missing_targets_not_created(exe)
     print(
         "OK: edit path scope rejects traversal, symlinks, hardlinks, FIFO, "

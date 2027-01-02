@@ -14,7 +14,11 @@ int proxy_config(json_t *);
 const char *proxy_match(json_t *, const char *, const char *);
 json_t *proxy_grants(json_t *, json_t *);
 int proxy_has(json_t *, const char *);
-json_t *proxy_discovery(json_t *, json_t *, int64_t);
+#define PROXY_CAPABILITIES "X-Term-LLM-Proxy-Capabilities"
+enum { PROXY_CAP_ON_REFUSAL = 1, PROXY_CAP_STALL_GUARD = 2 };
+unsigned proxy_discovery_caps(const char *, size_t);
+json_t *proxy_discovery(json_t *, json_t *, int64_t, unsigned);
+json_t *proxy_project_refusal(json_t *, json_t *);
 int proxy_health(int);
 typedef struct {
     sqlite3 *db;

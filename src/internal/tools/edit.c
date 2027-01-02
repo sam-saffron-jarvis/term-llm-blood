@@ -193,15 +193,21 @@ static enum match stripped_anchor(const char *s, size_t n, const char *old, size
             size_t size = line.right - line.left;
             if (size >= *budget) { result = TOO_COMPLEX; break; }
             *budget -= size + 1;
-            if (find_bytes(s, line.left, line.right, old + pattern[0].left,
-                           pattern[0].right - pattern[0].left)) {
-                found->start = line.start;
+            size_t width = pattern[0].right - pattern[0].left;
+            const char *hit = find_bytes(s, line.left, line.right, old + pattern[0].left, width);
+            if (hit) {
+                // Keep text before an inline match, but take the indentation
+                // when the anchor was itself indented.
+                size_t pos = (size_t)(hit - s);
+                bool indented = (old[0] == ' ' || old[0] == '\t') && pos == line.left;
+                *found = (struct span){indented ? line.start : pos, pos + width};
                 result = UNIQUE;
                 break;
             }
         }
     } else if (lines && pattern) {
         result = context_match(s, lines, count, old, pattern, count_old, false, false, found, budget);
+        if (result == UNIQUE && found->end > found->start && s[found->end - 1] == '\r' && old[m - 1] != '\r') found->end--;
     }
     free(lines);
     free(pattern);
@@ -220,19 +226,17 @@ static enum match elided_match(const char *s, size_t len, const char *old,
             if (++anchors > ANCHOR_LIMIT || len - end >= *budget) return TOO_COMPLEX;
             *budget -= len - end + 1;
             const char *exact = find_bytes(s, end, len, p, n);
-            size_t pos;
+            struct span anchor;
             if (exact) {
-                pos = (size_t)(exact - s);
+                size_t pos = (size_t)(exact - s) - end;
+                anchor = (struct span){pos, pos + n};
             } else {
-                struct span anchor;
                 enum match result = stripped_anchor(s + end, len - end, p, n, &anchor, budget);
                 if (result != UNIQUE) return result;
-                pos = end + anchor.start;
             }
-            // Do not let a stripped anchor's original length overrun the file.
-            if (n > len - pos) return NONE;
-            if (anchors == 1) start = pos;
-            end = pos + n;
+            // Use the span matched in the file; its whitespace can differ.
+            if (anchors == 1) start = end + anchor.start;
+            end += anchor.end;
         }
         if (!marker) break;
         p = marker + 3;

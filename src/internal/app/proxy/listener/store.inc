@@ -123,6 +123,8 @@ uint64_t term_proxy_native_state(uint64_t op) {
         return upstream_route;
     if (op == 8)
         return current_relay.override ? strlen(current_relay.override) : 0;
+    if (op == 9)
+        return current_relay.refusal_key != NULL;
     return 0;
 }
 uint64_t term_proxy_tune_socket(int32_t fd, uint64_t op) {
@@ -260,7 +262,7 @@ static void close_relay(struct relay *x) {
 }
 // status * 4294967296ULL + byte count; 100 indicates permission to forward.
 uint64_t term_proxy_classify(const uint8_t *vb, size_t vn, const uint8_t *path, size_t pn,
-                         const uint8_t *auth, size_t an, const uint8_t *body, size_t n,
+                         const uint8_t *auth, size_t an, uint64_t caps, const uint8_t *body, size_t n,
                          uint8_t *out, size_t cap) {
     const uint64_t unit = 4294967296ULL;
     char verb[12] = {0}, target[1050] = {0}, token[4200] = {0}, hash[65];
@@ -304,7 +306,7 @@ uint64_t term_proxy_classify(const uint8_t *vb, size_t vn, const uint8_t *path, 
         if (grants) {
             code = 403;
             if (!strcmp(verb, "GET") && !strcmp(target, "/_proxy/client/v2/providers")) {
-                answer = proxy_discovery(p->cfg, grants, p->rev);
+                answer = proxy_discovery(p->cfg, grants, p->rev, (unsigned)caps);
                 code = answer ? 200 : 500;
             } else {
                 size_t i;
@@ -347,6 +349,7 @@ uint64_t term_proxy_classify(const uint8_t *vb, size_t vn, const uint8_t *path, 
                     // Operator endpoint and validated path are NUL-delimited. Never stringify the
                     // key in Blood.
                     upstream_route = i + 1;
+                    if (!strcmp(verb, "POST") && !strcmp(suffix, "/responses")) x->refusal_key = key;
                     code = 100;
                     bytes = u + l + k + 2;
                     memcpy(out, url, u + 1);
@@ -396,4 +399,12 @@ uint64_t term_proxy_finish_relay(uint64_t code, uint64_t kind, uint64_t count, c
     int ok = record(x, code >= 200 && code < 300, code);
     close_relay(x);
     return ok;
+}
+
+uint64_t term_proxy_refusal_wire(const uint8_t *body, size_t n, uint8_t *out, size_t cap) {
+    char *wire = refusal_response((const char *)body, n, current_relay.refusal_key);
+    size_t len = wire ? strlen(wire) : 0;
+    if (len <= cap && len) memcpy(out, wire, len);
+    free(wire);
+    return len <= cap ? len : 0;
 }

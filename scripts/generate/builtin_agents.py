@@ -51,9 +51,10 @@ for key in keys:
     if read.get('dirs'): run.append('read_dirs: ' + strings(read['dirs']))
     if cfg.get('workspace') == 'none': run.append('workspace_none: true')
     if spawn.get('allowed_agents'): run.append('spawn_agents: ' + strings(spawn['allowed_agents']))
-    for setting, field in [("max_parallel", "spawn_parallel"), ("max_swarm_parallel", "spawn_swarm_parallel"),
-                       ("max_depth", "spawn_depth"), ("timeout", "spawn_timeout")]:
+    for setting, field in [("max_parallel", "spawn_parallel"), ("max_depth", "spawn_depth"), ("timeout", "spawn_timeout")]:
         if spawn.get(setting): run.append(f'{field}: {spawn[setting]}')
+    if spawn.get('max_swarm_parallel') is not None:
+        run.append(f"spawn_swarm_parallel: .Some({spawn['max_swarm_parallel']})")
     if spawn.get("agent_models"):
         pairs = ", ".join(f"({quote(name)}, {quote(model)})" for name, model in spawn["agent_models"].items())
         run.append(f"spawn_models: agents.profile.spawn_model_map([{pairs}])")

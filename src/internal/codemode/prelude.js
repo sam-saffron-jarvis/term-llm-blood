@@ -259,23 +259,33 @@
         const swarm = create(null);
         if (limit !== undefined)
           swarm.help = swarmHelpFactory(swarmHelpOverview.replace("{{host_limit}}", toString(limit)));
-        swarm.run = async (args) => {
+        const callSwarm = async (operation, args, requestOverhead) => {
           try {
-            return (await hostCall(name, args, overhead)).value;
+            return (await hostCall(operation, args, requestOverhead)).value;
           } catch (error) {
             // The broker audits the stable prefix as not_dispatched. Expose the
             // reason separately from the machine-readable code in the guest.
-            const prefix = "invalid_swarm: ";
             const message = getOwnPropertyDescriptor(error, "message");
-            if (message && typeof message.value === "string" && startsWith(message.value, prefix))
-              throw toolError("invalid_swarm", slice(message.value, prefix.length));
+            if (message && typeof message.value === "string") {
+              for (const code of ["invalid_swarm", "permission_denied"]) {
+                const prefix = code + ": ";
+                if (startsWith(message.value, prefix))
+                  throw toolError(code, slice(message.value, prefix.length));
+              }
+            }
             throw error;
           }
         };
+        swarm.run = (args) => callSwarm(name, args, overhead);
+        if (limit !== undefined) {
+          swarm.list = () => callSwarm("swarm.list", {}, overhead + 1);
+          swarm.read = (id, options) => callSwarm("swarm.read", { ...options, id }, overhead + 1);
+          swarm.post = (id, options) => callSwarm("swarm.post", { ...options, id }, overhead + 1);
+        }
         const descriptor = create(null);
         descriptor.value = freeze(swarm);
         defineProperty(globalThis, "swarm", descriptor);
-      } else {
+      } else if (name !== "swarm.list" && name !== "swarm.read" && name !== "swarm.post") {
         descriptions[name] = typeof schema_hash === "string"
           ? stringify({ description, inputSchema, name, outputSchema, returns, schema_hash })
           : stringify({ name, description, inputSchema });

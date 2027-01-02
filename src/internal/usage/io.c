@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -191,24 +192,59 @@ int32_t term_usage_close(int64_t handle) {
     return release_usage();
 }
 
-int64_t term_usage_local_bound(int32_t days, int32_t end, uint8_t *out, size_t size) {
-    if (!out || size < 10 || (end != 0 && end != 1)) return INT64_MIN;
-    time_t now = time(NULL);
+static bool local_fields(int64_t seconds, struct tm *out) {
+    time_t at = (time_t)seconds;
+    return localtime_r(&at, out) != NULL;
+}
+
+// Days since 1970-01-01. Out-of-range days carry into the month.
+static int64_t civil_days(int64_t year, int month, int64_t day) {
+    year -= month <= 2;
+    int64_t era = (year >= 0 ? year : year - 399) / 400;
+    int64_t in_era = year - era * 400;
+    int64_t in_year = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    return era * 146097 + in_era * 365 + in_era / 4 - in_era / 100 + in_year - 719468;
+}
+
+// The first instant of a local calendar day. This follows Go's time.Date and
+// usage.startOfDay, including days whose midnight a clock change skips.
+int64_t term_usage_day_start(int32_t year, int32_t month, int32_t day) {
+    if (month < 1 || month > 12) return INT64_MIN;
+    tzset();
+    int64_t days = civil_days(year, month, day), midnight = days * 86400;
     struct tm local;
-    if (now == (time_t)-1 || !localtime_r(&now, &local)) return INT64_MIN;
-    int64_t day = (int64_t)local.tm_mday + days;
-    if (day < INT_MIN || day > INT_MAX) return INT64_MIN;
-    local.tm_mday = (int)day;
-    local.tm_hour = end ? 23 : 0;
-    local.tm_min = local.tm_sec = end ? 59 : 0;
-    local.tm_isdst = -1;
-    errno = 0;
-    time_t bound = mktime(&local);
-    if (bound == (time_t)-1 && errno != 0) return INT64_MIN;
-    if (local.tm_year < -1900 || local.tm_year > 8099) return INT64_MIN;
-    char label[11];
-    if (snprintf(label, sizeof(label), "%04d-%02d-%02d", local.tm_year + 1900,
-                 local.tm_mon + 1, local.tm_mday) != 10) return INT64_MIN;
-    memcpy(out, label, 10);
-    return (int64_t)bound;
+    if (!local_fields(midnight, &local)) return INT64_MIN;
+    int64_t start = midnight;
+    if (local.tm_gmtoff) {
+        if (!local_fields(midnight - local.tm_gmtoff, &local)) return INT64_MIN;
+        start = midnight - local.tm_gmtoff;
+    }
+    if (!local_fields(start, &local)) return INT64_MIN;
+    if (civil_days((int64_t)local.tm_year + 1900, local.tm_mon + 1, local.tm_mday) >= days) return start;
+    // Midnight fell in the gap and resolved to the previous day. The day
+    // starts at the clock change that ends this offset.
+    long offset = local.tm_gmtoff;
+    int64_t lo = start, hi = start + 2 * 86400;
+    if (!local_fields(hi, &local)) return INT64_MIN;
+    if (local.tm_gmtoff == offset) return start;
+    while (hi - lo > 1) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (!local_fields(mid, &local)) return INT64_MIN;
+        if (local.tm_gmtoff == offset) lo = mid;
+        else hi = mid;
+    }
+    return hi;
+}
+
+// Write a time's local date as YYYY-MM-DD and return its length, or 0.
+uint64_t term_usage_local_day(int64_t seconds, uint8_t *out, size_t size) {
+    struct tm local;
+    tzset();
+    if (!out || !local_fields(seconds, &local)) return 0;
+    int n = snprintf((char *)out, size, "%04d-%02d-%02d", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+    return n > 0 && (size_t)n < size ? (uint64_t)n : 0;
+}
+
+int64_t term_usage_now(void) {
+    return (int64_t)time(NULL);
 }

@@ -39,6 +39,22 @@ static bool journal_binding(json_t *a, json_t *b) {
            same(STR(a, "root"), STR(b, "root")) && same(STR(a, "nonce"), STR(b, "nonce"));
 }
 
+/* The only allowed route change is a committed refusal marker naming both
+ * ends of the same fenced journal transition. */
+static bool journal_switch(json_t *previous, json_t *next, const char *raw) {
+    if (!raw) return journal_binding(previous, next);
+    if (!bounded(raw, 65536) || !same(STR(previous, "id"), STR(next, "id")) ||
+        !same(STR(previous, "owner"), STR(next, "owner")) || !same(STR(previous, "root"), STR(next, "root")) ||
+        !same(STR(previous, "nonce"), STR(next, "nonce"))) return false;
+    json_t *marker = json_loads(raw, JSON_REJECT_DUPLICATES, NULL);
+    bool ok = same(STR(marker, "type"), "model_swap") && same(STR(marker, "status"), "succeeded") &&
+        json_is_object(FIELD(marker, "refusal")) &&
+        same(STR(marker, "from_provider"), STR(previous, "provider")) && same(STR(marker, "from_model"), STR(previous, "model")) &&
+        same(STR(marker, "to_provider"), STR(next, "provider")) && same(STR(marker, "to_model"), STR(next, "model"));
+    json_decref(marker);
+    return ok;
+}
+
 static bool journal_file(const struct stat *s) {
     return S_ISREG(s->st_mode) && s->st_uid == geteuid() && s->st_nlink == 1 &&
            (s->st_mode & 07777) == 0600 && s->st_size > 0 && s->st_size <= JOURNAL_FILE_MAX;
@@ -117,6 +133,25 @@ static char *journal_tools(json_t *tools) {
     return json_dumps(tools, JSON_COMPACT);
 }
 
+static bool journal_markers(sqlite3 *db, const char *id, const char *extra, EVP_MD_CTX *md, sqlite3_int64 *count) {
+    static const char sql[] = "SELECT m.text_content FROM main.messages m WHERE m.session_id=?1 AND "
+        SESSION_REFUSAL_ROW("m") " ORDER BY m.sequence";
+    sqlite3_stmt *stmt = NULL;
+    bool skipped = false;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_ERROR;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *text = (const char *)sqlite3_column_text(stmt, 0);
+        size_t n = (size_t)sqlite3_column_bytes(stmt, 0);
+        ++*count;
+        if (!text || n > 65536 || memchr(text, 0, n)) { ok = false; break; }
+        if (extra && same(text, extra) && !skipped) { skipped = true; continue; }
+        ok = digest(md, text, n);
+    }
+    return sqlite3_finalize(stmt) == SQLITE_OK && ok && rc == SQLITE_DONE && (!extra || skipped);
+}
+
 /* The uncommitted visible pair is compared by digest, not retained a second
  * time. A stage is accepted only against its exact previous prefix and either
  * no append, or the one visible append which was staged. */
@@ -159,7 +194,7 @@ static bool journal_stamp(sqlite3 *db, bool go, const char *path, const struct s
         "(m.role='system' OR m.text_content IS NOT json_extract(m.parts,'$[0].Text'))) ORDER BY t.seq";
     json_t *record = FIELD(payload, "record");
     sqlite3_int64 turns = NUM(record, "turns"), seen = 0, declared = -1;
-    const char *append_hash = STR(payload, "append");
+    const char *append_hash = STR(payload, "append"), *marker = STR(payload, "switch");
     sqlite3_stmt *stmt = NULL;
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     char *canonical = json_dumps(payload, JSON_COMPACT | JSON_SORT_KEYS);
@@ -174,18 +209,22 @@ static bool journal_stamp(sqlite3 *db, bool go, const char *path, const struct s
         sqlite3_bind_text(stmt, 1, STR(record, "id"), -1, SQLITE_STATIC) != SQLITE_OK)
         goto done;
     int rc = sqlite3_step(stmt);
-    if (rc != SQLITE_ROW || !same(journal_text(stmt, 0), STR(record, "provider")) ||
-        !same(journal_text(stmt, 1), STR(record, "model")) ||
-        (go && !same(journal_text(stmt, 2), STR(record, "owner"))))
-        goto done;
+    if (rc != SQLITE_ROW) goto done;
     if (go) {
+        sqlite3_int64 markers = 0;
         declared = sqlite3_column_int64(stmt, 10);
         if (sqlite3_column_type(stmt, 10) != SQLITE_INTEGER || sqlite3_column_type(stmt, 11) != SQLITE_INTEGER ||
             (declared != turns && (!append_hash || declared != turns + 1)) ||
-            sqlite3_column_int64(stmt, 11) != 2 * declared)
+            !journal_markers(db, STR(record, "id"), declared > turns ? marker : NULL, md, &markers) ||
+            sqlite3_column_int64(stmt, 11) != 2 * declared + markers)
             goto done;
-    }
-    for (int i = 0; i < 5; i++) {
+    } else if (marker) goto done;
+    json_t *route = marker && declared > turns ? FIELD(payload, "next") : record;
+    if (!same(journal_text(stmt, 0), STR(route, "provider")) || !same(journal_text(stmt, 1), STR(route, "model")) ||
+        (go && !same(journal_text(stmt, 2), STR(record, "owner")))) goto done;
+    const char *provider = STR(record, "provider"), *model = STR(record, "model");
+    if (!digest(md, provider, strlen(provider)) || !digest(md, model, strlen(model))) goto done;
+    for (int i = 2; i < 5; i++) {
         const unsigned char *p = sqlite3_column_text(stmt, i);
         size_t n = (size_t)sqlite3_column_bytes(stmt, i);
         if (!p || memchr(p, 0, n) || !digest(md, p, n)) goto done;
@@ -205,7 +244,10 @@ static bool journal_stamp(sqlite3 *db, bool go, const char *path, const struct s
                     goto done;
             } else {
                 for (int i = 6; i < 10; i++) {
-                    const char *s = journal_text(stmt, i);
+                    // The compact projection labels all old turns with the
+                    // session's latest model. Use the pre-switch label on
+                    // both sides of this staged append.
+                    const char *s = marker && i == 6 ? model : journal_text(stmt, i);
                     if (!s || !digest(md, s, strlen(s))) goto done;
                 }
             }
@@ -227,7 +269,9 @@ static bool journal_payload(json_t *payload, const char *id) {
     json_t *previous = FIELD(payload, "record"), *next = FIELD(payload, "next");
     if (!journal_record(previous, id, true)) return false;
     if (json_object_size(payload) == 1) return true;
-    return json_object_size(payload) == 3 && journal_record(next, id, true) && journal_binding(previous, next) &&
+    const char *marker = STR(payload, "switch");
+    return json_object_size(payload) == (marker ? 4u : 3u) && journal_record(next, id, true) &&
+           journal_switch(previous, next, marker) &&
            NUM(next, "turns") == NUM(previous, "turns") + 1 &&
            journal_string(payload, "append", 64) &&
            journal_token(STR(payload, "append"), 64);
@@ -255,7 +299,11 @@ int journal_append_lock(sqlite3 *db, bool go, char *path, const struct stat *ide
     bool ok = NUM(doc, "version") == 2 && json_object_size(doc) == 3 &&
               journal_payload(stage, id) && same(STR(FIELD(stage, "record"), "nonce"), STR(in, "expected_nonce")) &&
               NUM(FIELD(stage, "record"), "turns") == NUM(in, "expected_turns") &&
+              same(STR(FIELD(stage, "next"), "provider"), STR(in, "provider")) &&
+              same(STR(FIELD(stage, "next"), "model"), STR(in, "model")) &&
               journal_append_hash(STR(in, "model"), STR(in, "user_text"), STR(in, "assistant_text"), tools, append) &&
+              same(STR(in, "model_switch") ? STR(in, "model_switch") : "",
+                   STR(stage, "switch") ? STR(stage, "switch") : "") &&
               same(append, STR(stage, "append")) && journal_stamp(db, go, path, identity, stage, &appended, hash) &&
               !appended && same(hash, STR(doc, "stamp"));
     free(tools);
@@ -285,6 +333,7 @@ uint64_t term_continuity_store(const uint8_t *op, size_t op_n, const uint8_t *pa
     json_t *in = json_loadb((const char *)body, body_n, JSON_REJECT_DUPLICATES, NULL);
     json_t *doc = NULL, *current = NULL, *payload = NULL, *successor = NULL;
     json_t *r = prepare ? FIELD(in, "record") : in;
+    const char *marker = prepare ? STR(in, "model_switch") : NULL;
     const char *id = STR(r, "id");
     if (!journal_string(r, "id", 32) || !session_key(id) ||
         ((put || prepare) && !journal_record(r, id, prepare)) ||
@@ -313,7 +362,7 @@ uint64_t term_continuity_store(const uint8_t *op, size_t op_n, const uint8_t *pa
         reply = strdup("{}");
         goto done;
     }
-    db = continuity_projection(absolute, &identity, &go);
+    db = continuity_projection(absolute, &identity, &go, id);
     if (!db) goto done;
     error = "continuity stale";
     if (!missing) {
@@ -349,7 +398,7 @@ uint64_t term_continuity_store(const uint8_t *op, size_t op_n, const uint8_t *pa
         if (drop && (!same(STR(current, "nonce"), STR(in, "nonce")) ||
                      !same(STR(current, "owner"), STR(in, "owner")) || !same(STR(current, "root"), STR(in, "root"))))
             goto done;
-        if ((put || prepare) && (!journal_binding(current, r) ||
+        if ((put || prepare) && (!journal_switch(current, r, marker) ||
                                  NUM(r, "turns") != NUM(current, "turns") + (prepare ? 1 : 0)))
             goto done;
     } else if (!put || *STR(r, "nonce")) {
@@ -361,7 +410,7 @@ uint64_t term_continuity_store(const uint8_t *op, size_t op_n, const uint8_t *pa
         if (prepare) {
             // Check the exact pre-append ledger. The successor may settle
             // receipts against its pairs; the stamp covers both projections.
-            if (json_object_size(in) != 5 || !journal_string(in, "user_text", JOURNAL_TRANSCRIPT_MAX) ||
+            if (json_object_size(in) != (marker ? 6u : 5u) || !journal_string(in, "user_text", JOURNAL_TRANSCRIPT_MAX) ||
                 !journal_string(in, "assistant_text", JOURNAL_TRANSCRIPT_MAX) || !*STR(in, "assistant_text") ||
                 !journal_string(in, "previous_events", JOURNAL_EVENTS_MAX) ||
                 !same(STR(current, "events"), STR(in, "previous_events")))
@@ -380,6 +429,7 @@ uint64_t term_continuity_store(const uint8_t *op, size_t op_n, const uint8_t *pa
             goto done;
         payload = prepare ? json_pack("{s:O,s:O,s:s}", "record", current, "next", r, "append", append)
                           : json_pack("{s:O}", "record", r);
+        if (marker && (!payload || json_object_set(payload, "switch", FIELD(in, "model_switch")))) goto done;
         if (!payload || !journal_stamp(db, go, absolute, &identity, payload, &appended, hash) || appended)
             goto done;
         successor = json_pack("{s:i,s:s,s:O}", "version", 2, "stamp", hash,

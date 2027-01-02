@@ -1,0 +1,131 @@
+namespace app.chat
+
+// Only the main, non-persistent chat request gets the configured resolver.
+// Helpers use the same transport, but never opt in to handing over a refusal.
+pub fn refusal_handover(s: State, cfg: cmd.CliConfig, main: bool, swarm_instruction: str) -> llm.engine.RefusalHandover
+needs { std.sys.Random } {
+    if !main || s.background_enabled || s.side_helper || !swarm_instruction.is_empty() {
+        return llm.engine.RefusalHandover.none()
+    }
+    let options = s.web_options.clone()
+    if s.web_muted || s.installed_agent_profile.is_some() || s.spawn_cap > 0 || s.continuity_state.enabled {
+        options.no_search = true
+    }
+    if tui.chat.search_active(s) { options.search = true }
+    llm.engine.RefusalHandover.new(cfg, s.guard_path, llm.engine.WebChoice {
+        options, agent: s.web_agent, disabled: s.web_disabled.clone(),
+    })
+}
+
+pub fn apply_refusal_handover(mut s: State, route: llm.engine.HandoverRoute) {
+    rebind_refusal_replay(mut s, route)
+    apply_handover_route(mut s, route.provider, route.model, route.base)
+    s.session_provider_changed = true
+    reset_session_model_controls(mut s)
+    s.chatgpt_catalog.pending_speed = ""
+    reset_side(mut s)
+    tui.chat.reasoning_turn_begin(mut s)
+    s.partial = ""
+    s.notice = ""
+    s.stream_tokens = 0
+    s.turn_switch_tools = s.tool_rows.len()
+    s.turn_switch_skipped = s.skipped_tools
+    s.turn_switch = .Some(route.change.clone())
+}
+
+// Rebind provider-dependent UI state without a second handover marker when
+// selecting a transcript that had already switched providers.
+pub fn apply_handover_route(mut s: State, provider: str, model: str, base: str) {
+    if s.provider != provider { s.chatgpt_catalog = providers.chatgpt.PickerCatalog {} }
+    s.provider = provider.clone()
+    s.model = model.clone()
+    s.base = base.clone()
+    s.context_limit = tui.chat.footer.config_limit(s.model_index, provider, model) catch { std.json.Bad { .. } => 0 }
+    s.model_code_epoch += 1
+    s.child_context.request.parent_provider = provider.clone()
+    s.child_context.request.parent_model = model.clone()
+}
+
+// The canonical chat wire retains completed text and tool pairs. Strip only
+// route-specific reasoning and invocation metadata, not prior tool results.
+pub fn handover_body(body: str, model: str, web_specs: str) -> Result<str,str> {
+    rebuild_handover_body(body, model, web_specs) catch { _ => .Err("cannot encode chat refusal handover request") }
+}
+
+priv fn rebuild_handover_body(body: str, model: str, web_specs: str) -> Result<str,str>
+fails { std.json.Bad, providers.opencompat.RequestError } {
+    let out = "{"
+    let root = std.json.Cursor.new(body)
+    let tools_json = ""
+    while (root.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "model" | "tool_choice" | "service_tier" | "reasoning_effort" | "reasoning_mode" => {},
+            "tools" => { tools_json = providers.opencompat.raw_json(field.value)? },
+            "messages" => {
+                let rows = field.value
+                let messages = "["
+                while (rows.next_elem()?) is .Some(row) {
+                    if messages.len() > 1 { messages.push(",") }
+                    let entry = "{"
+                    let columns = row
+                    while (columns.next_field()?) is .Some(column) {
+                        let name = column.key_str()?
+                        if name == "reasoning_content" { continue }
+                        model_control_member(mut entry, name, providers.opencompat.raw_json(column.value)?)
+                    }
+                    messages.push("$entry}")
+                }
+                messages.push("]")
+                model_control_member(mut out, key, messages)
+            },
+            _ => { model_control_member(mut out, key, providers.opencompat.raw_json(field.value)?) },
+        }
+    }
+    let defs = tui.chat.filter_search_specs(tools_json, false)?
+    let defs = tui.chat.merge_web_specs(defs, web_specs)?
+    if defs != "[]" { model_control_member(mut out, "tools", defs) }
+    model_control_member(mut out, "model", std.json.encode(model))
+    out.push("}")
+    .Ok(out)
+}
+
+test "chat handover strips provider controls but preserves completed tool pairs" {
+    let body = r#"{"model":"source","service_tier":"priority","reasoning_effort":"high","messages":[{"role":"assistant","content":"done","reasoning_content":"private replay","tool_calls":[{"id":"c"}]},{"role":"tool","tool_call_id":"c","content":"kept","is_error":true}],"tools":[{"function":{"name":"web_search"}},{"function":{"name":"read_file"}}]}"#
+    let next = handover_body(body, "target", r#"[{"function":{"name":"read_url"}}]"#).value()?
+    assert next == r#"{"messages":[{"role":"assistant","content":"done","tool_calls":[{"id":"c"}]},{"role":"tool","tool_call_id":"c","content":"kept","is_error":true}],"tools":[{"function":{"name":"read_file"}},{"function":{"name":"read_url"}}],"model":"target"}"#
+}
+
+
+test "chat refusal commits the target and clears only source controls" {
+    let s = State { provider: "primary", model: "a", base: "native:/primary", partial: "discard",
+        context_limit: 123, model_index: r#"{"backup":{"input_budgets":{"b":64000}}}"#,
+        speed_override: .Some("priority"), reasoning_pro: true, pending_effort: "a-high", side_route: "primary:a",
+        tool_rows: [ToolRow { name: "read_file" }], stream_tokens: 55, queued: ["kept"],
+        history: [Msg { role: "user", text: "question", replay: LiveReplay { provider: "primary", model: "a",
+            base: "native:/primary", rounds: [ReplayRound { content: "completed batch", calls: [], results: [], messages: false }] } }] }
+    let route = llm.engine.HandoverRoute { provider: "backup", model: "b", base: "native:/backup",
+        change: llm.core.ModelSwap { from_provider: "primary", from_model: "a", to_provider: "backup", to_model: "b" } }
+    apply_refusal_handover(mut s, route)
+    assert s.provider == "backup" && s.model == "b" && s.base == "native:/backup" && s.context_limit == 64000
+    assert s.partial.is_empty() && s.speed_override.is_none() && !s.reasoning_pro && s.pending_effort.is_empty()
+    assert s.side_route.is_empty() && s.stream_tokens == 0 && s.session_provider_changed
+    assert s.turn_switch.is_some() && s.turn_switch_tools == 1 && s.queued[0] == "kept"
+    assert s.history[0].replay.provider == "backup" && s.history[0].replay.rounds[0].content == "completed batch"
+}
+
+
+test "chat refuses to arm handover for helper, background and swarm turns" {
+    let cfg = cmd.CliConfig { provider_json: r#"{"primary":{"type":"openai","enabled":true,"model":"a","allowed_models":[],"refusal":{"declared":true,"proxied":false,"discovery":"","env":"","env_set":false,"rule":"backup","models":[]}}}"# }
+    provide { std.sys.Random.Live } {
+        let s = State { model: "a" }
+        assert refusal_handover(s, cfg, true, "").active()
+        assert !refusal_handover(s, cfg, false, "").active()
+        assert !refusal_handover(s, cfg, true, "swarm launch").active()
+        s.side_helper = true
+        assert !refusal_handover(s, cfg, true, "").active()
+        s.side_helper = false
+        s.background_enabled = true
+        assert !refusal_handover(s, cfg, true, "").active()
+    }
+}

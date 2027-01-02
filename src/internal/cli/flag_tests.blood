@@ -1,0 +1,177 @@
+namespace cli
+
+priv fn mode_value(_previous: str, next: str) -> (str, str) {
+    if next == "fast" || next == "slow" { (next.clone(), "") } else { ("", "must be fast or slow") }
+}
+
+priv fn custom_mode() -> FlagValue {
+    .Custom { kind: "mode", text: "", parse: mode_value, repeatable: false }
+}
+
+priv fn check_flag_text(fs: FlagSet, name: str, text: str) {
+    let .Some(v) = fs.get(name) else { assert false
+        return }
+    assert v.text() == text
+}
+
+test "flag set parsing all Go value types" {
+    let fs = FlagSet.new("test")
+    assert fs.add_flag(Flag.new("provider", "p", "provider name", .String("default"))) == ""
+    assert fs.add_flag(Flag.new("search", "s", "enable search", .Bool(false))) == ""
+    assert fs.add_flag(Flag.new("debug", "d", "enable debug", .Bool(false))) == ""
+    assert fs.add_flag(Flag.new("turns", "n", "max turns", .Int(10))) == ""
+    assert fs.add_flag(Flag.new("chat-id", "", "chat ID", .Int64(0))) == ""
+    assert fs.add_flag(Flag.new("temp", "", "temperature", .Float64(0.5))) == ""
+    assert fs.add_flag(Flag.new("ratio", "", "ratio", .Float32(1.0))) == ""
+    assert fs.add_flag(Flag.new("timeout", "", "timeout", .Duration(30000000000))) == ""
+    assert fs.add_flag(Flag.new("file", "f", "files", .StringArray([]))) == ""
+    assert fs.add_flag(Flag.new("extensions", "", "extensions", .StringSlice([]))) == ""
+    assert fs.add_flag(Flag.new("mode", "", "mode", custom_mode())) == ""
+    assert fs.parse(["pos1", "-sd", "-popenai", "--turns=42", "--chat-id", "9876543210", "--temp", "0.75", "--ratio=0.25", "--timeout", "2m", "-f", "a,b.go", "-f", "c.go", "--extensions", "one,two", "--extensions=three", "--mode", "fast", "-", "--", "--not-a-flag", "pos2"]) == ""
+    assert fs.get("provider") is .Some(.String("openai"))
+    assert fs.get("search") is .Some(.Bool(true))
+    assert fs.get("debug") is .Some(.Bool(true))
+    assert fs.get("turns") is .Some(.Int(42))
+    assert fs.get("chat-id") is .Some(.Int64(9876543210))
+    let .Some(.Float64(temp)) = fs.get("temp") else { assert false
+        return }
+    assert temp == 0.75
+    let .Some(.Float32(ratio)) = fs.get("ratio") else { assert false
+        return }
+    assert ratio == 0.25
+    assert fs.get("timeout") is .Some(.Duration(120000000000))
+    let .Some(.StringArray(files)) = fs.get("file") else { assert false
+        return }
+    let .Some(.StringSlice(ext)) = fs.get("extensions") else { assert false
+        return }
+    assert files == ["a,b.go", "c.go"]
+    assert ext == ["one", "two", "three"]
+    check_flag_text(fs, "mode", "fast")
+    assert fs.args == ["pos1", "-", "--not-a-flag", "pos2"]
+    assert fs.args_len_at_dash == 2
+    assert fs.parse(["--mode=other"]) == "invalid argument \"other\" for \"--mode\" flag: must be fast or slow"
+}
+
+test "flag set optional values interspersed mode and Go test flags" {
+    let fs = FlagSet.new("chat")
+    let resume = Flag.new("resume", "r", "resume session", .String(""))
+    resume.no_opt_def_val = " "
+    let pprof = Flag.new("pprof", "", "pprof port", .String(""))
+    pprof.no_opt_def_val = "0"
+    assert fs.add_flag(move resume) == ""
+    assert fs.add_flag(move pprof) == ""
+    assert fs.add_flag(Flag.new("port", "", "port", .Int(8080))) == ""
+    assert fs.parse(["-r", "hello"]) == ""
+    assert fs.get("resume") is .Some(.String(" "))
+    assert fs.args == ["hello"]
+    assert fs.parse(["--resume=sess-123", "hello"]) == ""
+    assert fs.get("resume") is .Some(.String("sess-123"))
+    assert fs.args == ["hello"]
+    assert fs.parse(["-r=sess-9"]) == ""
+    assert fs.get("resume") is .Some(.String("sess-9"))
+    let (_, err) = fs.get_typed("port", "string")
+    assert err == "trying to get string value of flag of type int"
+    assert fs.usages().contains("-r, --resume[=string]") && fs.usages().contains("--pprof[=string]")
+    assert fs.parse(["-test.paniconexit0", "-test.timeout=10m", "--port", "9090"]) == ""
+    assert fs.get("port") is .Some(.Int(9090))
+    fs.interspersed = false
+    assert fs.add_flag(Flag.new("url", "", "proxy url", .String(""))) == ""
+    assert fs.parse(["--url", "https://proxy.test", "pr", "view", "123", "--json", "title"]) == ""
+    assert fs.get("url") is .Some(.String("https://proxy.test"))
+    assert fs.args == ["pr", "view", "123", "--json", "title"]
+    assert fs.args_len_at_dash == -1
+}
+
+test "flag set deprecations short errors help and ignored unknown values" {
+    let fs = FlagSet.new("test")
+    assert fs.add_flag(Flag.new("no-decay", "", "deprecated", .Bool(false))) == ""
+    assert fs.mark_deprecated("no-decay", "use --decay") == ""
+    assert fs.parse(["--no-decay"]) == ""
+    assert fs.warnings == "Flag --no-decay has been deprecated, use --decay\n"
+    assert fs.usages() == ""
+    assert fs.parse(["--unknown"]) == "unknown flag: --unknown"
+    assert fs.parse(["-z"]) == "unknown shorthand flag: 'z' in -z"
+    assert fs.parse(["--help"]) == "help requested"
+    assert fs.parse(["-h"]) == "help requested"
+    assert fs.parse(["--unknown", "skip", "-z=x", "separate", "--", "--unknown"], true) == ""
+    assert fs.args == ["separate", "--unknown"] && fs.args_len_at_dash == 1
+}
+
+test "detached flags keep defaults and share alias values but not changed bits" {
+    let source = FlagSet.new("serve")
+    assert source.add_flag(Flag.new("no-auth", "", "disable auth", .Bool(false))) == ""
+    assert source.add_alias("no-auth", "allow-no-auth", "", "alias for --no-auth") == ""
+    assert source.mark_hidden("allow-no-auth") == ""
+    assert source.add_flag(Flag.new("host", "", "host", .String("127.0.0.1"))) == ""
+    assert source.add_flag(Flag.new("port", "", "port", .Int(8080))) == ""
+    assert source.add_flag(Flag.new("cors-origin", "", "origins", .StringArray([]))) == ""
+    assert source.add_flag(Flag.new("file", "", "files", .StringArray(["a,b.go", "c.go"]))) == ""
+    assert source.add_flag(Flag.new("mode", "", "mode", custom_mode())) == ""
+    assert source.parse(["--no-auth", "--host=0.0.0.0", "--port=9999", "--cors-origin=https://live.example", "--mode=slow"]) == ""
+    assert source.changed("no-auth") && !source.changed("allow-no-auth")
+    assert source.get("allow-no-auth") is .Some(.Bool(true))
+    let rows: Vec<(Vec<str>, bool, bool, bool)> = [(["--allow-no-auth"], true, false, true), (["--no-auth"], true, true, false),
+                (["--no-auth=false", "--allow-no-auth=true"], true, true, true),
+                (["--allow-no-auth=true", "--no-auth=false"], false, true, true),
+                (["--no-auth=true", "--allow-no-auth=false"], false, true, true)]
+    for row in rows {
+        let (args, value, primary, alias) = row
+        let clone = source.detached()
+        assert clone.parse(args) == ""
+        let .Some(.Bool(a)) = clone.get("no-auth") else { assert false
+            return }
+        let .Some(.Bool(b)) = clone.get("allow-no-auth") else { assert false
+            return }
+        assert a == value && b == value
+        assert clone.changed("no-auth") == primary && clone.changed("allow-no-auth") == alias
+    }
+    let clone = source.detached()
+    assert clone.parse(["--port", "8081", "--cors-origin", "https://svc.example", "--mode", "fast"]) == ""
+    assert clone.get("host") is .Some(.String("127.0.0.1")) && !clone.changed("host")
+    assert clone.get("port") is .Some(.Int(8081))
+    let .Some(.StringArray(files)) = clone.get("file") else { assert false
+        return }
+    assert files == ["a,b.go", "c.go"]
+    assert source.get("host") is .Some(.String("0.0.0.0")) && source.get("port") is .Some(.Int(9999))
+    let .Some(.StringArray(origins)) = source.get("cors-origin") else { assert false
+        return }
+    assert origins == ["https://live.example"]
+    check_flag_text(clone, "mode", "fast")
+    check_flag_text(source, "mode", "slow")
+    check_flag_text(source.detached(), "mode", "")
+}
+
+test "flag values preserve Go integer bases decimal exponents and hex rounding" {
+    assert parse_integer("0x_7f") == (127, "")
+    assert parse_integer("0b1110_0001") == (225, "")
+    assert parse_integer("-0o77") == (-63, "")
+    assert parse_integer("-9223372036854775808") == (-9223372036854775807 - 1, "")
+    assert parse_integer("9223372036854775808") == (0, "value out of range")
+    assert parse_integer("0__7") == (0, "invalid syntax")
+    assert parse_float("0x1p-1074", false) == (std.f64.from_bits(1), "")
+    assert parse_float("0x1p-1075", false) == (0.0, "")
+    assert parse_float("0x1.00000000000000001p-1075", false) == (std.f64.from_bits(1), "")
+    assert parse_float("0x1.000001p0", true) == (1.0, "")
+    assert parse_float("0x1.0000010000000001p0", true) == (std.f32.from_bits(1065353217).to_f64(), "")
+    assert parse_float("0x1p1024", false) == (0.0, "value out of range")
+    assert parse_float("1_0.25E+0_1", false) == (102.5, "")
+    assert parse_float("+NaN", false) == (0.0, "invalid syntax")
+    assert float_text(std.f64.from_bits(1), false) == "5e-324"
+    assert float_text(1000000.0, false) == "1e+06"
+    assert float_text(-0.0, false) == "-0"
+    assert parse_duration("-2h3m.0001s") == (-7380000100000, "")
+    assert duration_text(-7380000100000) == "-2h3m0.0001s"
+    assert read_csv("\n\"one\r\ntwo\",three\nignored") == (["one\ntwo", "three"], "")
+    assert write_csv(["comma,value", "plain ", " ", "\\."]) == "\"comma,value\",plain ,\" \",\"\\.\""
+}
+
+test "Go quoting and first-record CSV retain exact special characters" {
+    assert go_quote("résumé\t👋") == r#""résumé\t👋""#
+    let private_use = std.text.from_utf8_slice([0xeeu8, 0x80, 0x80]) ?? ""
+    assert go_quote(private_use) == r#""\ue000""#
+    assert go_quote_shorthand(0xc3) == "'Ã'"
+    assert read_csv("\"foo\"\r") == (["foo"], "")
+    assert read_csv("\r") == ([], "EOF")
+    assert read_csv("a,\"b\nunterminated") == ([], "record on line 1; parse error on line 2, column 13: extraneous or missing \" in quoted-field")
+    assert write_csv(["trailing whitespace "]) == "trailing whitespace "
+}

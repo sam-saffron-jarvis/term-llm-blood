@@ -30,7 +30,7 @@ def main():
         assert_dialogue(gpt.requests[-1], [("user", "Fresh question"),
                         ("assistant", "Fresh answer"), ("user", "12345")])
 
-        ask(gpt, db, "Next question", "Resumed answer", "-r#2", "--resume= #1 ", "-m", "Current system")
+        ask(gpt, db, "Next question", "Resumed answer", "-r=#2", "--resume= #1 ", "-m", "Current system")
         request = gpt.requests[-1]
         assert_dialogue(request, [("developer", "Current system"), ("user", "[input not saved]"),
                         ("assistant", "Piped answer"), ("user", "Next question")])

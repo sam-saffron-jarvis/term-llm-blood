@@ -2,6 +2,7 @@
 
 #include <limits.h>
 #include <stdio.h>
+#include <strings.h>
 
 static const char *event_string(json_t *value) {
     const char *str = json_string_value(value);
@@ -114,11 +115,24 @@ static int block_delta(Gpt *s, json_t *event) {
     return rc;
 }
 
+static bool cyber_refusal(const char *text) {
+    const unsigned char *category = (const unsigned char *)text;
+    if (!category) return false;
+    size_t width;
+    while ((width = provider_go_space(category))) category += width;
+    if (strncasecmp((const char *)category, "cyber", 5)) return false;
+    category += 5;
+    while ((width = provider_go_space(category))) category += width;
+    return *category == '\0';
+}
+
 static int record_message(Gpt *s, json_t *message, json_t *usage) {
     json_t *reason = json_object_get(message, "stop_reason");
     if (reason && !json_is_null(reason)) {
         const char *str = event_string(reason);
         if (!str || (*str && json_object_set(s->calls, "stop_reason", reason))) return -1;
+        json_t *details = json_object_get(message, "stop_details");
+        if (details && !json_is_null(details) && json_object_set(s->calls, "stop_details", details)) return -1;
     }
     if (!usage || json_is_null(usage)) return 0;
     if (!json_is_object(usage)) return -1;
@@ -177,6 +191,22 @@ static json_t *normalized_usage(json_t *counts) {
 
 static int message_stop(Gpt *s) {
     const char *reason = json_string_value(json_object_get(s->calls, "stop_reason"));
+    if (reason && !strcmp(reason, "refusal")) {
+        json_t *details = json_object_get(s->calls, "stop_details");
+        const char *category = event_string(json_object_get(details, "category"));
+        json_decref(s->refusal);
+        s->refusal = gpt_refusal("Claude", cyber_refusal(category) ? "cyber" : "", "refusal", category,
+                                 event_string(json_object_get(details, "explanation")));
+        // A finished tool call rules out handing the request over, and the
+        // tokens were spent even though the answer is dropped.
+        const char *at;
+        json_t *block, *counts = json_object_get(s->calls, "usage");
+        json_object_foreach(json_object_get(s->calls, "blocks"), at, block)
+            if (json_is_true(json_object_get(block, "closed"))) json_object_set_new(s->refusal, "tools", json_true());
+        if (counts) json_object_set_new(s->refusal, "usage", normalized_usage(counts));
+        s->failed = true;
+        return -1;
+    }
     const char *finish = "stop";
     if (reason && (!strcmp(reason, "max_tokens") || !strcmp(reason, "model_context_window_exceeded")))
         finish = "length";

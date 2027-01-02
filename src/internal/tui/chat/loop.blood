@@ -59,9 +59,10 @@ needs { session.Native, std.sys.Env } {
     let last = s.history.len() - 1
     // A resume alone does not replace the saved provider. Only an explicit
     // cross-provider switch updates it, atomically with a completed exchange.
+    let reply = if s.history[last].failed { session.REFUSAL_NO_ANSWER } else { s.history[last].text.clone() }
     let saved = session.save(path, s.session_id, "chat", s.provider, s.history[last].model,
-        line, s.history[last].text, s.session_tools.view_of(), s.session_provider_changed,
-        0, 0, false, s.session_agent, s.developer_context.start)?
+        line, reply, s.session_tools.view_of(), s.session_provider_changed,
+        0, 0, false, s.session_agent, s.developer_context.start, s.history[last].switched)?
     s.session_id = saved.id.clone()
     if !s.runtime_cwd.is_empty() { let _ = session.set_worktree_directory(path, s.session_id, s.runtime_cwd, s.runtime_worktree)? }
     s.session_provider_changed = false
@@ -122,6 +123,7 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
     }
     let exclude = !s.attached.is_empty() || !activation.is_empty()
     s.session_tools.clear()
+    s.turn_switch = .None
     s.background_replay = ""
     let swarm_instruction = ""
     if !waking && app.chat.swarm_command(line) {
@@ -183,12 +185,14 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
     let _ = draw(mut s)?
     let base = s.base.clone()
     let previous_events = s.continuity_state.events.clone()
-    let result = codemode.turn(watcher, mut s, cfg, base, body, activation, swarm_instruction, lifecycle)
+    let result = codemode.turn(watcher, mut s, cfg, base, body, activation, swarm_instruction, lifecycle, !waking)
     s.busy = false
     let elapsed = std.sys.Clock.now() - s.start
     let answer = app.chat.Msg { role: "assistant", trace: s.code_trace.clone(), source: s.background_replay.clone(),
-        text: "", model: s.model.clone(), elapsed }
+        text: "", model: s.model.clone(), elapsed, switched: s.turn_switch.clone(),
+        switch_tools: s.turn_switch_tools, switch_skipped: s.turn_switch_skipped }
     s.background_replay = ""
+    let ending = ""
     match result {
         .Ok(stream) => {
             answer.text = if !stream.turn.content.is_empty() { stream.turn.content.clone() } else { stream.turn.refusal.clone() }
@@ -202,8 +206,14 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
             }
         },
         .Err(msg) => {
-            if msg == "exit" { return .Ok(false) }
-            if msg == "cancelled" { return .Err(msg.clone()) }
+            if msg == "exit" || msg == "cancelled" {
+                if answer.switched.is_none() {
+                    if msg == "exit" { return .Ok(false) }
+                    return .Err(msg.clone())
+                }
+                // A signal stops the target request, not the committed route.
+                ending = msg.clone()
+            }
             tool_rows_abort(mut s, msg == "interrupted")
             answer.failed = true
             let reason = if msg == "interrupted" {
@@ -236,7 +246,8 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
             s.notice.push(" Use /unsent to recover queued guidance.")
         }
     }
-    let save = !waking && !answer.failed && !s.session_db.is_empty() && !app.ask.input_is_blank(app.ask.ask_clean(answer.text))
+    let save = !waking && !s.session_db.is_empty() &&
+        (answer.switched.is_some() || (!answer.failed && !app.ask.input_is_blank(app.ask.ask_clean(answer.text))))
     // Transfer the display ledger once. A later provider error never changes
     // the outcome of a tool that has already finished.
     answer.tool_rows = s.tool_rows.clone()
@@ -245,7 +256,7 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
     s.skipped_tools = 0
     s.history.push(move answer)
     if save && s.continuity_state.enabled {
-        if session.continuity.save_exchange(mut s,line,exclude,previous_events).is_err() {
+        if session.continuity.save_exchange(mut s,line,exclude || s.history[s.history.len() - 1].failed,previous_events).is_err() {
             s.continuity_state.fault = true
             s.notice = session.continuity.DISK_WARNING
         }
@@ -253,8 +264,11 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
         // Keep storage errors separate from inference and the in-memory history.
         if save_exchange(mut s, line).is_err() { s.notice = "warning: session save failed" }
     }
+    s.turn_switch = .None
     s.continuity_state.pending.clear()
     s.continuity_state.paired_actions.clear()
+    if ending == "exit" { return .Ok(false) }
+    if ending == "cancelled" { return .Err(ending) }
     .Ok(true)
 }
 
@@ -426,7 +440,7 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
         if in_saved_panel(s) {
             let was_advanced = s.background_enabled
             let prior_id = s.session_id.clone()
-            saved_key(mut s, key)
+            saved_key(mut s, key_ctx, key)
             if prior_id != s.session_id { codemode.chat_lifecycle_stop(mut s, true) }
             if was_advanced && !s.background_enabled { tools.agentrun.background_reset() }
             agents.profile.saved_consent_switch(mut s, prior_id)

@@ -29,7 +29,7 @@ def graphics(data):
 def check(label, expected, **overrides):
     # Do not let a parent terminal or protocol override pick the renderer.
     env = dict(TERM='xterm-256color', TERM_PROGRAM='', LC_TERMINAL='',
-               KITTY_WINDOW_ID='', TMUX='', TERM_LLM_IMAGE_PROTOCOL='')
+               KITTY_WINDOW_ID='', TMUX='', STY='', ZELLIJ='', ZELLIJ_SESSION_NAME='', TERM_LLM_IMAGE_PROTOCOL='')
     env.update(overrides)
     with Image() as h:
         path = h.root / 'preview.png'
@@ -60,7 +60,11 @@ def main():
     check('iTerm2', 'iterm', TERM_PROGRAM='iTerm.app')
     check('WezTerm', 'iterm', TERM_PROGRAM='WezTerm')
     check('foot', 'sixel', TERM='foot')
-    check('term-llm', 'ansi', TERM_PROGRAM='term-llm', COLORTERM='truecolor')
+    # Go TestWebShell: the web UI's shell draws Kitty graphics from inline bytes,
+    # but a multiplexer inside it does not pass them through.
+    check('web shell', 'kitty', TERM_PROGRAM='term-llm', COLORTERM='truecolor')
+    check('web shell in Zellij', None, TERM_PROGRAM='term-llm', ZELLIJ='0')
+    check('web shell in screen', None, TERM_PROGRAM='term-llm', STY='1.pts')
     check('unrecognized terminal', None, TERM_PROGRAM='unknown', COLORTERM='truecolor')
     check('forced none in iTerm2', None, TERM_PROGRAM='iTerm.app',
           TERM_LLM_IMAGE_PROTOCOL='none')

@@ -1,0 +1,89 @@
+namespace app.serve.sessions
+
+pub fn model_selector(chat: Chat) -> str {
+    if chat.effort.is_empty() { chat.model.clone() } else { "${chat.model}-${chat.effort}" }
+}
+
+priv fn web_change(cfg: cmd.CliConfig, original: llm.core.ModelSwap) -> llm.core.ModelSwap {
+    let change = original.clone()
+    let (from, from_effort) = tui.chat.split_model_effort(cfg,change.from_provider,change.from_model)
+    let (to, to_effort) = tui.chat.split_model_effort(cfg,change.to_provider,change.to_model)
+    change.from_model = from
+    change.from_effort = from_effort
+    change.to_model = to
+    change.to_effort = to_effort
+    change
+}
+
+priv fn switched_identity(chat: Chat) -> bool {
+    for turn in chat.turns {
+        if llm.core.ModelSwap.from_marker(turn.marker) is .Some(change) {
+            if change.to_provider == chat.provider && change.to_model == chat.model { return true }
+        }
+    }
+    false
+}
+
+priv fn chat_revision(chat: Chat) -> u64 {
+    let count: u64 = 0
+    for turn in chat.turns {
+        count += 1
+        if !turn.marker.is_empty() { count += 1 }
+        if !turn.pending_answer { count += 1 }
+    }
+    count
+}
+
+priv fn switch_fields(change: llm.core.ModelSwap) -> str {
+    let from = std.json.encode(change.from_provider)
+    let to = std.json.encode(change.to_provider)
+    let model = std.json.encode(change.to_model)
+    let old = std.json.encode(change.from_model)
+    let id = std.json.encode(change.boundary_id)
+    let message = std.json.encode(change.display())
+    let from_effort = std.json.encode(change.from_effort)
+    let to_effort = std.json.encode(change.to_effort)
+    "\"model\":$model,\"reasoning_effort\":$to_effort,\"from_provider\":$from,\"from_model\":$old,\"from_reasoning_effort\":$from_effort,\"to_provider\":$to,\"to_model\":$model,\"to_reasoning_effort\":$to_effort,\"boundary_id\":$id,\"swap_status\":\"succeeded\",\"swap_strategy\":\"refusal\",\"message\":$message,\"refusal\":${change.refusal_json()}"
+}
+
+priv fn record_switch(mut run: Run, change: llm.core.ModelSwap) needs { image.Native } {
+    let id = std.json.encode(run.slot.response)
+    let segment = run.segments.len()
+    if !run.text.is_empty() {
+        run.text = ""
+        publish(mut run,web_frame("response.attempt.discard",web_seq(run),"{\"response_id\":$id,\"output_index\":$segment,\"provider_turn_index\":$segment}"))
+    }
+    run.provider = change.to_provider.clone()
+    run.model = change.to_model.clone()
+    run.effort = change.to_effort.clone()
+    run.fresh_session = false
+    run.swap = .Some(change.clone())
+    run.swap_sequence = web_seq(run)
+    run.swap_segment = segment
+    publish(mut run,web_frame("response.model_switch",run.swap_sequence,"{\"response_id\":$id,\"provider_turn_index\":$segment,${switch_fields(change)}}"))
+}
+
+pub fn switch_checkpoint(run: Run, change: llm.core.ModelSwap) -> str {
+    let seq = run.swap_sequence
+    let id = std.json.encode("${run.slot.response}_model_switch_$seq")
+    let rid = std.json.encode(run.slot.response)
+    let at = run.slot.at
+    let content = std.json.encode(change.display())
+    let from = std.json.encode(change.from_provider)
+    let to = std.json.encode(change.to_provider)
+    let old = std.json.encode(change.from_model)
+    let model = std.json.encode(change.to_model)
+    let boundary = std.json.encode(change.boundary_id)
+    let from_effort = std.json.encode(change.from_effort)
+    let to_effort = std.json.encode(change.to_effort)
+    "{\"id\":$id,\"role\":\"model-swap\",\"responseId\":$rid,\"response_id\":$rid,\"created\":$at,\"content\":$content,\"event_sequence\":$seq,\"boundary_id\":$boundary,\"from_provider\":$from,\"from_model\":$old,\"from_reasoning_effort\":$from_effort,\"to_provider\":$to,\"to_model\":$model,\"to_reasoning_effort\":$to_effort,\"swap_status\":\"succeeded\",\"swap_strategy\":\"refusal\",\"refusal\":${change.refusal_json()}}"
+}
+
+test "web refusal change exposes wire fields and a matching durable event" {
+    let change = llm.core.ModelSwap { from_provider: "old", from_model: "m", to_provider: "new", to_model: "n", kind: "cyber", boundary_id: "r:model-switch:1" }
+    let doc = std.json.Cursor.new("{${switch_fields(change)}}")
+    assert doc.field("to_model")?.as_str()? == "n"
+    assert doc.field("swap_strategy")?.as_str()? == "refusal"
+    assert doc.field("refusal")?.field("type")?.as_str()? == "cyber"
+    assert llm.core.ModelSwap.from_marker(change.marker_json()).is_some()
+}

@@ -151,6 +151,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         apply_agent(profile, mut flags)
         if private_run is .Some(invocation) {
             let request = app.serve.childlifecycle.ChildRequest { model: invocation.route.clone(),
+                resume: !invocation.history.is_empty(), handover_resume: invocation.handover_resume,
                 inherited_model_rules: invocation.inherited_model_rules.clone() }
             if app.serve.childlifecycle.select_child(cfg, profile, request) is .Err(message) { return cmd.cli_error(message) }
             flags.board = match app.serve.childlifecycle.bind_swarm_tools(7, invocation.board_member, invocation.board_tools.view_of()) {
@@ -232,7 +233,9 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             current_session.db = ""
         }
         if profile_policy is .Some(profile) {
-            if agents.builtin.route_check(model_gate(profile), effective, parsed.provider, parsed.model) is .Err(message) {
+            // The sealed private launch was checked against the applicable
+            // child policy above, including continuation of a committed route.
+            if private_run.is_none() && agents.builtin.route_check(model_gate(profile), effective, parsed.provider, parsed.model) is .Err(message) {
                 return cmd.cli_error(message)
             }
             if config.resolve_model(effective, parsed.provider, parsed.model) is .Err(message) { return cmd.cli_error(message) }
@@ -244,6 +247,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             .Err(message) => return cmd.cli_error(message),
         }
     }
+    let saved_route = ("", "")
     if resume is .Some(selector) {
         let saved = match session.session_resume(active_session_db, selector) {
             .Ok(value) => value,
@@ -252,6 +256,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         current_session.id = saved.session.id.clone()
         current_session.turns = saved.turns.clone()
         current_session.conversation_start = saved.conversation_start.clone()
+        saved_route = (flag_trim_space(saved.session.provider), flag_trim_space(saved.session.model))
     }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch {
         std.sys.IoError { .. } => return cmd.cli_error("cannot watch ask signals"),
@@ -297,6 +302,11 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
         }
+    }
+    // A resumed session keeps its provider and model unless -p names another.
+    if ask.provider.is_empty() && ask.model.is_empty() && !saved_route.0.is_empty() && !saved_route.1.is_empty() {
+        ask.provider = saved_route.0.clone()
+        ask.model = saved_route.1.clone()
     }
     // Use the native route verbatim for a child. Public -p parsing trims
     // whitespace, which can change the resolved parent model from config.
@@ -349,6 +359,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         }
     } else { effective.base_url.clone() }
     defer { mcp.close(); let _ = mcp.Native.local_close(); codemode.reset() }
+    let handover = llm.engine.RefusalHandover.none()
     if !child {
         // Ordinary --tools=read_file also needs the workspace executor. Keep the
         // separate child reader path, whose ceiling cannot include this tool.
@@ -372,7 +383,9 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             let web = llm.engine.web_tools(flags.web,agent_search,caps,defaults,disabled.view_of())
             flags.local_names = llm.engine.web_names(flags.local_names,web.names)
             flags.native_search = web.native
-        }
+            handover = llm.engine.RefusalHandover.new(effective, path,
+                llm.engine.WebChoice { options: flags.web.clone(), agent: agent_search, disabled: move disabled })
+        } else { handover = llm.engine.RefusalHandover.new(effective, path) }
     }
     if !flags.local_names.is_empty() {
         let child_read = !child && flags.child_read && tools.local_contains(flags.local_names,"spawn_agent") &&
@@ -493,7 +506,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         system, ask.max_output_tokens, flags.allow_read, flags.trace, true, flags, timeout, current_session, inputs.images.view_of(),
         mode == "workspace", !child && resume.is_none(), cfg, child_ctx,
         if private_run is .Some(invocation) { .Some(invocation.history.clone()) } else { .None },
-        time_grounding, plan_guidance)
+        time_grounding, plan_guidance, handover)
 }
 
 priv fn setup_check(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { std.sys.Signals } {

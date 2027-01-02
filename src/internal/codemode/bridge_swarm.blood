@@ -1,17 +1,19 @@
 namespace codemode
 
-priv const BRIDGE_SWARM_SHAPE: str = "swarm.run requires {agents:[{agent,prompt,model?,count?}],model?}; unsupported, duplicate or invalid field"
+priv const BRIDGE_SWARM_SHAPE: str = "swarm.run requires {agents:[{agent,prompt,name?,model?,count?}],model?}; unsupported, duplicate or invalid field"
 
-priv fn bridge_swarm_assign(value: std.json.Cursor, default_pin: str, limit: u64) -> Result<(tools.agentrun.BackgroundAssignment, u64),str>
+priv fn bridge_swarm_assign(value: std.json.Cursor, default_pin: str, limit: u64) -> Result<swarm.Assignment,str>
 fails { std.json.Bad, std.Malformed } {
     if value.kind()? != .Object { return .Err(BRIDGE_SWARM_SHAPE) }
     let name: Option<str> = .None
     let prompt: Option<str> = .None
     let model: Option<str> = .None
+    let member: Option<str> = .None
     let count: Option<u64> = .None
     let fields = value.clone()
     while (fields.next_field()?) is .Some(field) {
         match field.key_str()? {
+            "name" if member.is_none() => member = .Some(field.value.as_str()?),
             "agent" if name.is_none() => name = .Some(field.value.as_str()?),
             "prompt" if prompt.is_none() => prompt = .Some(field.value.as_str()?),
             "model" if model.is_none() => model = .Some(field.value.as_str()?),
@@ -29,10 +31,10 @@ fails { std.json.Bad, std.Malformed } {
     }
     let pin = model ?? default_pin.clone()
     let row = tools.agentrun.background_assignment(move name, move prompt, .Some(move pin))?
-    .Ok((move row, count ?? 1))
+    .Ok(swarm.Assignment { name: member ?? "", agent: row.agent.clone(), model: row.model.clone(), prompt: row.prompt.clone(), count: (count ?? 1).to_i64() })
 }
 
-priv fn bridge_swarm_roster_args(args: str, parent: str, limit: u64) -> Result<(Vec<tools.agentrun.BackgroundAssignment>,Option<str>),str>
+priv fn bridge_swarm_roster_args(args: str, parent: str, limit: u64) -> Result<(Vec<swarm.Member>,Option<str>),str>
 fails { std.json.Bad, std.Malformed } {
     let docs = std.json.Cursor.new(args)
     let .Some(root) = docs.next_doc()? else { return .Err(BRIDGE_SWARM_SHAPE) }
@@ -51,15 +53,18 @@ fails { std.json.Bad, std.Malformed } {
     }
     let .Some(items) = agents else { return .Err(BRIDGE_SWARM_SHAPE) }
     let pin = model.clone() ?? parent.clone()
-    let rows: Vec<tools.agentrun.BackgroundAssignment> = []
+    let rows: Vec<swarm.Assignment> = []
+    let total: u64 = 0
     let error = "swarm.run requires between 2 and $limit expanded team members"
     while (items.next_elem()?) is .Some(item) {
-        if rows.len() >= limit { return .Err(error) }
-        let (row, copies) = (bridge_swarm_assign(item, pin, limit - rows.len())?)?
-        for _ in 0..copies { rows.push(row.clone()) }
+        if total >= limit { return .Err(error) }
+        let row = (bridge_swarm_assign(item, pin, limit - total)?)?
+        total += row.count.to_u64()
+        rows.push(move row)
     }
-    if rows.len() < 2 { return .Err(error) }
-    .Ok((move rows, move model))
+    if total < 2 { return .Err(error) }
+    let members = swarm.expand(rows.view_of(), pin)?
+    .Ok((move members, move model))
 }
 
 priv fn bridge_swarm_ready(cfg: cmd.CliConfig, s: app.chat.State, args: str, limit: u64) -> Result<tools.workspace.Roster,str>
@@ -72,11 +77,10 @@ needs { swarm.Native, agents.profile.Native, std.sys.Env } {
     let members: Vec<swarm.Ready> = []
     let routes: Vec<tools.agentrun.BackgroundRoute> = []
     for row in rows {
-        let n = members.len() + 1
-        let route = tools.agentrun.background_route_resolve(cfg, row.model)?
+        let route = tools.agentrun.background_route_resolve(cfg, row.selector)?
         let profile = tools.agentrun.background_route_worker(cfg, row.agent, route)?
         members.push(swarm.Ready {
-            id: "w0$n", agent: row.agent.clone(), model: route.selector.clone(),
+            id: row.id.clone(), agent: row.agent.clone(), model: route.selector.clone(),
             system: profile.system.clone(), prompt: row.prompt.clone(),
             max_turns: std.num.min(swarm.FOREGROUND_ROSTER_TURNS, llm.engine.effective_max_turns(profile.max_turns)),
         })
@@ -185,11 +189,11 @@ test "swarm accepts bounded counted rosters and never ignores unsupported fields
     let model = "chatgpt:gpt-6.2-sol-medium"
     let raw = r#"{"agents":[{"agent":"developer","prompt":"inspect","count":2}]}"#
     let (rows, fallback) = bridge_swarm_roster_args(raw, model, 2)?.value()?
-    assert fallback.is_none() && rows.len() == 2 && rows[1].model == model && rows[0].agent == "developer"
+    assert fallback.is_none() && rows.len() == 2 && rows[1].selector == model && rows[0].agent == "developer"
     assert bridge_swarm_roster_args(raw, model, 1)?.is_err()
     let pinned = r#"{"model":"chatgpt:own-medium","agents":[{"agent":"developer","prompt":"first","model":"chatgpt:other-high"},{"agent":"developer","prompt":"second"}]}"#
     let (distinct, default_pin) = bridge_swarm_roster_args(pinned, model, 2)?.value()?
-    assert distinct[0].model == "chatgpt:other-high" && distinct[1].model == "chatgpt:own-medium"
+    assert distinct[0].selector == "chatgpt:other-high" && distinct[1].selector == "chatgpt:own-medium"
     assert default_pin is .Some("chatgpt:own-medium")
     for field in [r#""count":2.0"#, r#""count":0"#, r#""count":2,"count":2"#, r#""count":2,"cwd":"work""#] {
         assert (bridge_swarm_roster_args(raw.replace(r#""count":2"#, field), model, 2) catch { _ => .Err(BRIDGE_SWARM_SHAPE) }).is_err()

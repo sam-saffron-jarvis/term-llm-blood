@@ -1,0 +1,126 @@
+namespace cli
+
+test "command routes aliases and persistent flags and orders hooks" {
+    let root = CommandSpec.new("app")
+    root.version = "1.2.3"
+    root.persistent_pre_run = "pre"
+    root.persistent_post_run = "post"
+    assert root.persistent.add_flag(Flag.new("stats", "s", "show stats", .Bool(false))) == ""
+    let t = Tree.new(move root)
+    t.pre_execute = "before"
+    let ask = CommandSpec.new("ask <prompt>")
+    ask.aliases = ["a"]
+    ask.run = "ask"
+    ask.args_rules = [.Exact(1)]
+    assert ask.local.add_flag(Flag.new("model", "m", "model name", .String(""))) == ""
+    let id = t.add_command(0, move ask)
+    assert t.mark_flag_required(id, "model") == ""
+    let missing = t.execute(["ask", "hello"])
+    assert missing.error == r#"required flag(s) "model" not set"# && missing.execution.is_none()
+    let parsed = t.execute(["-s", "a", "-m", "gpt", "hello"])
+    let .Some(exec) = parsed.execution else { assert false
+        return }
+    assert exec.args == ["hello"]
+    assert exec.hooks == ["before", "pre", "ask", "post"]
+    assert exec.flags.get("model") is .Some(.String("gpt"))
+    assert exec.flags.changed("model") && t.commands[0].persistent.changed("stats")
+    let version = t.execute(["--version"])
+    assert version.output == "app version 1.2.3\n" && version.execution.is_none()
+    let bypass: Vec<Vec<str>> = [[], ["--help"], ["help", "ask"], ["ask", "--help"], ["bogus"], ["ask", "--bogus"], ["__complete", ""]]
+    for args in bypass {
+        assert t.execute(args).execution.is_none()
+    }
+}
+
+test "command isolated traits opaque args local and inherited flag sets" {
+    let root = CommandSpec.new("app")
+    assert root.persistent.add_flag(Flag.new("global", "g", "global", .String(""))) == ""
+    let t = Tree.new(move root)
+    let proxy = CommandSpec.new("proxy")
+    proxy.isolated_startup = true
+    proxy.skip_profiling = true
+    assert proxy.persistent.add_flag(Flag.new("db", "", "db", .String(""))) == ""
+    assert proxy.local.add_flag(Flag.new("local-only", "", "local", .Bool(false))) == ""
+    let pid = t.add_command(0, move proxy)
+    let leaf = CommandSpec.new("exec")
+    leaf.disable_flag_parsing = true
+    leaf.runnable = true
+    let eid = t.add_command(pid, move leaf)
+    assert t.has_isolated_startup(eid) && t.skips_profiling(eid)
+    let opaque = t.execute(["proxy", "exec", "box", "ls", "-la", "--unknown"])
+    let .Some(exec) = opaque.execution else { assert false
+        return }
+    assert exec.args == ["box", "ls", "-la", "--unknown"] && exec.flags.args_len_at_dash == -1
+    let views = t.flag_views(pid)
+    assert views.non_persistent.lookup("db").is_none() && views.non_persistent.lookup("global").is_none()
+    assert views.non_persistent.lookup("local-only").is_some()
+    let nested = t.flag_views(eid)
+    assert nested.inherited.lookup("db").is_some() && nested.inherited.lookup("global").is_some()
+    assert nested.inherited.lookup("local-only").is_none()
+
+    let child = CommandSpec.new("sub")
+    child.runnable = true
+    assert child.local.add_flag(Flag.new("group", "g", "group", .String(""))) == ""
+    let sid = t.add_command(0, move child)
+    let parsed = t.execute(["sub", "-g", "local-val", "--global", "root-val"])
+    let .Some(run) = parsed.execution else { assert false
+        return }
+    assert run.flags.get("group") is .Some(.String("local-val"))
+    assert run.flags.get("global") is .Some(.String("root-val"))
+    assert t.commands[0].persistent.changed("global")
+    let shadowed = t.flag_views(sid)
+    assert shadowed.non_persistent.lookup("global").is_none()
+    assert !shadowed.inherited.usages().contains("-g, --global")
+}
+
+test "command custom help request silence usage and group validation" {
+    let root = CommandSpec.new("app")
+    root.help = "custom-help"
+    let t = Tree.new(move root)
+    let spec = CommandSpec.new("serve")
+    spec.runnable = true
+    spec.args_rules = [.Exact(1)]
+    assert spec.local.add_flag(Flag.new("address", "", "address", .String(""))) == ""
+    assert spec.local.add_flag(Flag.new("socket", "", "socket", .String(""))) == ""
+    spec.one_required = [["address", "socket"]]
+    let id = t.add_command(0, move spec)
+    assert t.execute(["help", "serve"]).custom_help == "custom-help"
+    let absent = t.execute(["serve"])
+    assert absent.error == "at least one of the flags in the group [address socket] is required, none were set"
+    assert absent.stderr.contains("Usage:")
+    t.commands[id].silence_usage = true
+    let missing_args = t.execute(["serve", "--socket", "test"])
+    assert missing_args.stderr == "Error: accepts 1 arg(s), received 0\n"
+    t.commands[0].silence_errors = true
+    assert t.execute(["serve", "--nonexistent"]).stderr == ""
+    assert t.commands[id].local.args_len_at_dash == -1
+}
+
+test "command traversal parses parent-only flags without consuming flag values as subcommands" {
+    let root = CommandSpec.new("app")
+    assert root.local.add_flag(Flag.new("prefix", "", "prefix", .String(""))) == ""
+    let t = Tree.new(move root)
+    let cmd = CommandSpec.new("run")
+    cmd.runnable = true
+    let id = t.add_command(0, move cmd)
+    let traversed = t.traverse(0, ["--prefix", "run", "run", "--", "prefix"])
+    assert traversed.command == id && traversed.error == "" && traversed.args == ["--", "prefix"]
+    assert t.commands[0].local.get("prefix") is .Some(.String("run"))
+}
+
+priv fn validate_text_login(path: str, args: Vec<str>, flags: FlagSet) -> str {
+    if args.len() > 1 && !(flags.get("json") is .Some(.Bool(true))) {
+        return "$path: accepts at most 1 arg(s), received ${args.len()}"
+    }
+    ""
+}
+
+test "custom command operand validation can inspect parsed flags" {
+    let root = CommandSpec.new("app login [provider]")
+    root.run = "login"
+    root.args_rules = [.Check(validate_text_login)]
+    assert root.local.add_flag(Flag.new("json", "", "JSON mode", .Bool(false))) == ""
+    let t = Tree.new(move root)
+    assert t.execute(["one", "two"]).error == "app: accepts at most 1 arg(s), received 2"
+    assert t.execute(["one", "two", "--json"]).execution.is_some()
+}

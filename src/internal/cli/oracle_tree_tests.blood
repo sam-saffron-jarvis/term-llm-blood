@@ -1,0 +1,138 @@
+namespace cli
+
+// Mirrors tests/cli/oracle.go. The program-specific callbacks are dispatched
+// outside the parser, just as an application with effects would dispatch them.
+priv fn oracle_tree() -> Tree {
+    let root = CommandSpec.new("term-llm")
+    root.short = "Toolkit"
+    root.long = "CLI oracle toolkit.\n\n"
+    root.version = "1.2.3"
+    root.add_group(CommandGroup { id: "core", title: "Core Commands:" })
+    root.add_group(CommandGroup { id: "ops", title: "Operations:" })
+    assert root.persistent.add_flag(Flag.new("stats", "s", "show stats", .Bool(false))) == ""
+    assert root.persistent.add_flag(Flag.new("profile", "p", "global profile", .String("daily"))) == ""
+    assert root.persistent.add_flag(Flag.new("session-db", "", "session database", .String(""))) == ""
+    let t = Tree.new(move root)
+    let ask = CommandSpec.new("ask <prompt>")
+    ask.short = "Ask model"
+    ask.group_id = "core"
+    ask.aliases = ["a", "question"]
+    ask.example = "  term-llm ask hello\n\n"
+    ask.args_rules = [.Exact(1)]
+    ask.run = "ask"
+    let provider = Flag.new("provider", "p", "provider", .String(""))
+    provider.completion = "providers"
+    assert ask.local.add_flag(move provider) == ""
+    let model = Flag.new("model", "", "model", .String(""))
+    model.completion = "models"
+    assert ask.local.add_flag(move model) == ""
+    let resume = Flag.new("resume", "r", "resume session", .String(""))
+    resume.no_opt_def_val = " "
+    assert ask.local.add_flag(move resume) == ""
+    assert ask.local.add_flag(Flag.new("quoted", "", "quoted default", .String("one\ttwo\nthree"))) == ""
+    assert ask.local.add_flag(Flag.new("max-turns", "n", "max turns", .Int(10))) == ""
+    assert ask.local.add_flag(Flag.new("temp", "", "temperature", .Float64(0.00001))) == ""
+    assert ask.local.add_flag(Flag.new("ratio", "", "ratio", .Float32(1000000.0))) == ""
+    assert ask.local.add_flag(Flag.new("timeout", "", "request timeout", .Duration(30000000000))) == ""
+    let mcp_config = Flag.new("mcp-config", "", "MCP configuration", .StringArray([]))
+    mcp_config.filename_exts = ["json", "yaml"]
+    assert ask.local.add_flag(move mcp_config) == ""
+    assert ask.local.add_flag(Flag.new("formats", "", "formats", .StringSlice(["comma,value", "plain"]))) == ""
+    assert ask.local.add_flag(Flag.new("old", "", "deprecated flag", .Bool(false))) == ""
+    assert ask.local.mark_deprecated("old", "use --stats") == ""
+    assert ask.local.add_flag(Flag.new("stale", "", "stale", .Bool(false))) == ""
+    assert ask.local.add_flag(Flag.new("refresh", "", "refresh", .Bool(false))) == ""
+    ask.mutually_exclusive = [["stale", "refresh"]]
+    let dir = Flag.new("dir", "", "directory", .String(""))
+    dir.dir_only = true
+    assert ask.local.add_flag(move dir) == ""
+    let _ = t.add_command(0, move ask)
+
+    let notify = CommandSpec.new("notify")
+    notify.short = "Send notification"
+    notify.group_id = "ops"
+    notify.completion = "no-file"
+    let nid = t.add_command(0, move notify)
+    let telegram = CommandSpec.new("telegram")
+    telegram.short = "Telegram target"
+    telegram.completion = "no-file"
+    telegram.runnable = true
+    let chat_id = Flag.new("chat-id", "", "chat ID", .Int64(0))
+    chat_id.required = true
+    assert telegram.local.add_flag(move chat_id) == ""
+    let _ = t.add_command(nid, move telegram)
+    let misc = CommandSpec.new("misc")
+    misc.short = "Miscellaneous"
+    misc.valid_args = ["alpha\tFirst", "beta\tSecond"]
+    misc.args_rules = [.Range { min: 1, max: 2 }, .OnlyValid]
+    misc.runnable = true
+    let _ = t.add_command(0, move misc)
+    let secret = CommandSpec.new("secret")
+    secret.hidden = true
+    secret.runnable = true
+    let _ = t.add_command(0, move secret)
+    let opaque = CommandSpec.new("exec")
+    opaque.short = "Opaque operands"
+    opaque.group_id = "ops"
+    opaque.disable_flag_parsing = true
+    opaque.runnable = true
+    let _ = t.add_command(0, move opaque)
+    t
+}
+
+priv fn oracle_value(flags: FlagSet, name: str) -> str {
+    let .Some(v) = flags.get(name) else { return "" }
+    v.text()
+}
+
+priv fn oracle_execute(mut t: Tree, argv: Vec<str>) -> Invocation {
+    let invocation = t.execute(argv)
+    if invocation.execution is .Some(exec) {
+        if exec.hooks.contains("ask") {
+            let args = go_quote(std.text.join(exec.args, " "))
+            let provider = oracle_value(exec.flags, "provider")
+            let profile = oracle_value(exec.flags, "profile")
+            let stats = oracle_value(exec.flags, "stats")
+            invocation.output.push("args=$args provider=$provider profile=$profile stats=$stats dash=${exec.flags.args_len_at_dash}\n")
+        }
+    }
+    if invocation.completion is .Some(pending) {
+        let result = pending.clone()
+        if result.request is .Some(request) {
+            let out: Vec<str> = []
+            let directive = COMP_NO_FILE
+            match request.key {
+                "providers" => {
+                    for candidate in ["openai\tOpenAI model\nextra", "anthropic\tAnthropic model", "-dash-provider", "_activeHelp_ Choose a provider"] {
+                        if candidate.starts_with(request.prefix) { out.push(candidate.clone()) }
+                    }
+                    directive = COMP_NO_FILE | COMP_NO_SPACE
+                },
+                "models" => out.push(if oracle_value(request.flags, "provider") == "openai" { "gpt-6" } else { "claude" }),
+                "no-file" => {},
+                _ => { assert false },
+            }
+            result.finish(out, directive)
+        }
+        let rendered = result.render()
+        invocation.output = rendered.output.clone()
+        invocation.stderr = rendered.stderr.clone()
+    }
+    invocation
+}
+
+priv fn oracle_digest(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn check_oracle(args: Vec<str>, stdout: str, stderr: str, error: str) {
+    let t = oracle_tree()
+    let actual = oracle_execute(mut t, args)
+    if oracle_digest(actual.output) != stdout || oracle_digest(actual.stderr) != stderr || actual.error != error {
+        dbg(std.text.join(args, "|"))
+        dbg(actual.output)
+        dbg(actual.stderr)
+        dbg(actual.error)
+        assert false
+    }
+}

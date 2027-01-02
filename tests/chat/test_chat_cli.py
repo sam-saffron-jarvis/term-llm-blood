@@ -182,65 +182,29 @@ class HelpTopicTests(ChatCliCase):
         self.assertEqual(self.stdout("chat", "-h"), text)
         self.assert_no_network()
 
-        self.assertIn("term-llm [--config PATH] chat [flags] [prompt]", text)
-        self.assertIn("Requires terminals on stdin, stdout, and stderr.", text)
-        for option in (
-            "-p, --provider ollama[:MODEL]",
-            "-m, --system-message",
-            "--timeout",
-            "--no-spinner",
-            "--prompt",
-            "--resume",
-            "--agent",
-            "--skills",
-            "--max-turns",
-            "-h, --help",
-        ):
+        self.assertIn("term-llm chat [@agent] [flags]", text)
+        self.assertIn("Start an interactive TUI chat session with the LLM.", text)
+        for option in ("-p, --provider string", "-m, --system-message", "--resume", "--agent",
+                       "--skills", "--max-turns", "-h, --help", "--no-search", "Global Flags:"):
             self.assertIn(option, text)
-        for control in (
-            "Keyboard shortcuts:",
-            "Shift+Enter",
-            "PageUp/Down",
-            "/clear",
-            "/new",
-            "/model",
-            "/system",
-            "/user",
-            "/help",
-            "/quit",
-            "/file PATH",
-            "/export PATH",
-            "/copy",
-            "--approval", "Shift+Tab", "Guardian",
-            "--tools spawn_script",
-            "/code JS",
-            "/inspect",
-            "/transcript", "--mcp", "Ctrl+T",
-            "--yolo", "Ctrl+R", "Ctrl+S", "/compact", "/handover", "/reload",
-        ):
+        for control in ("Keyboard shortcuts:", "Shift+Enter", "PageUp/Down", "/clear", "/new",
+                        "/model", "/system", "/user", "/help", "/quit", "/file", "/export", "/copy",
+                        "--approval", "Shift+Tab", "--tools", "/inspect", "--mcp", "Ctrl+T",
+                        "--yolo", "Ctrl+R", "Ctrl+S", "/compact", "/handover", "/reload"):
             self.assertIn(control, text)
-        # Pinned Go chat --help and showHelpModal document these shortcuts and
-        # commands. The Blood-only supported CLI flag boundary still applies.
-        for unsupported in (
-            "--worktree",
-            "--json",
-            "--debug",
-            "--auto-pick",
-            "--shell",
-            "--no-search",
-        ):
+        for unsupported in ("--worktree", "--json", "--debug", "--auto-pick", "--shell", "--no-spinner"):
             self.assertNotIn(unsupported, text)
         self.assertFalse(text.endswith("\n\n"), repr(text[-40:]))
         (poison / "config.yaml").write_text("{}\n", encoding="utf-8")
-        for args, diagnostic in [(("--agent",), b"--agent requires a value"),
+        for args, diagnostic in [(("--agent",), b"flag needs an argument: --agent"),
                                  (("--skills=../invalid",), b"invalid skill selector"),
-                                 (("--max-turns=invalid",), b"expected signed integer")]:
+                                 (("--max-turns=invalid",), b"strconv.ParseInt")]:
             code, output = self.run_pty("chat", *args)
             self.assertEqual(code, 1, output)
             self.assertIn(diagnostic, output)
         invalid = self.run_cli("sessions", "list", "--resume=#1")
         self.assertNotEqual(invalid.returncode, 0)
-        self.assertIn(b"unsupported sessions option", invalid.stderr)
+        self.assertIn(b"unknown flag: --resume", invalid.stderr)
         self.assert_no_network()
 
         root_help = self.stdout("--help")
@@ -250,7 +214,7 @@ class HelpTopicTests(ChatCliCase):
     def test_unknown_help_topic_fails(self):
         proc = self.run_cli("help", "nope")
         self.assertNotEqual(proc.returncode, 0)
-        self.assertIn(b"unknown help topic", proc.stderr)
+        self.assertIn(b"unknown command", proc.stderr)
         self.assert_no_network()
 
 
@@ -319,10 +283,10 @@ class NonTtyTests(ChatCliCase):
 class InvalidFlagTests(ChatCliCase):
     def test_invalid_flags_fail_without_network(self):
         cases = (
-            (("chat", "--bogus"), r"unknown chat option"),
-            (("chat", "-Z"), r"unknown chat option"),
+            (("chat", "--bogus"), r"unknown flag: --bogus"),
+            (("chat", "-Z"), r"unknown shorthand flag"),
             (("chat", "--provider=zen!:tag"), r"invalid -p/--provider name"),
-            (("chat", "--provider"), r"--provider.*value|value.*--provider"),
+            (("chat", "--provider"), r"flag needs an argument: --provider"),
             (("chat", "--timeout=soon"), r"timeout|duration|deadline|invalid"),
             (("chat", "--no-spinner=maybe"), r"no-spinner"),
         )

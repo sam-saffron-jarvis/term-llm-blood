@@ -1,0 +1,101 @@
+namespace cmd
+
+// Shared flag definitions and Tier 1 normalization metadata from cmd/flags.go.
+priv fn common_flag(mut fs: cli.FlagSet, name: str, maximum: i64, description: str) {
+    let flag = match name {
+        "agent" => cli.Flag.new(name, "a", "Use an agent (name or path to agent directory)", .String("")),
+        "approval" => cli.Flag.new(name, "", "Approval mode: prompt, auto (guardian-reviewed), or yolo", .Custom { kind: "approval", text: "", parse: parse_approval_flag, repeatable: false }),
+        "auto" => cli.Flag.new(name, "", "Use guardian LLM review for unmatched shell and file approvals instead of prompting when safe", .Bool(false)),
+        "debug" => cli.Flag.new(name, "d", "Show debug information", .Bool(false)),
+        "file" => cli.Flag.new(name, "f", description, .StringArray([])),
+        "max-output-tokens" => cli.Flag.new(name, "", "Maximum output tokens (0 = provider default)", .Int(0)),
+        "max-turns" => cli.Flag.new(name, "", "Max agentic turns for tool execution", .Int(maximum)),
+        "mcp" => cli.Flag.new(name, "", "Enable MCP server(s), comma-separated (e.g., playwright,filesystem)", .String("")),
+        "mcp-config" => cli.Flag.new(name, "", "Load MCP server definitions from a JSON file or inline JSON (repeatable)", .StringArray([])),
+        "native-search" => cli.Flag.new(name, "", "Use provider's native search (override config)", .Bool(false)),
+        "no-native-search" => cli.Flag.new(name, "", "Use external search tools instead of provider's native search", .Bool(false)),
+        "no-search" => cli.Flag.new(name, "", "Disable web search and web fetch tools (overrides agent defaults)", .Bool(false)),
+        "no-web-fetch" => cli.Flag.new(name, "", "Disable external URL fetching (read_url) when search is enabled", .Bool(false)),
+        "provider" => cli.Flag.new(name, "p", "Override provider, optionally with model (e.g., openai:gpt-4o)", .String("")),
+        "search" => cli.Flag.new(name, "s", "Enable web search for current information", .Bool(false)),
+        "skills" => cli.Flag.new(name, "", "Skills: names to preload, 'name,+' to preload with discovery, 'all'/'*' for discovery, or 'none' to disable", .String("")),
+        "strict-mcp-config" => cli.Flag.new(name, "", "Only use MCP servers from --mcp-config, ignoring global mcp.json", .Bool(false)),
+        "system-message" => cli.Flag.new(name, "m", "System message/instructions for the LLM (overrides config)", .String("")),
+        "tools" => cli.Flag.new(name, "", tool_flag_usage(), .String("")),
+        "yolo" => cli.Flag.new(name, "", "Auto-approve all tool operations (for CI/container use, bypasses all prompts)", .Bool(false)),
+        _ => return,
+    }
+    if !description.is_empty() { flag.usage = description.clone() }
+    let _ = fs.add_flag(move flag)
+}
+
+priv fn add_flag(mut fs: cli.FlagSet, name: str, short: str, usage: str, move value: cli.FlagValue) {
+    let _ = fs.add_flag(cli.Flag.new(name, short, usage, move value))
+}
+
+priv fn hidden_flag(mut fs: cli.FlagSet, name: str, short: str, usage: str, move value: cli.FlagValue) {
+    add_flag(mut fs, name, short, usage, move value)
+    let _ = fs.mark_hidden(name)
+}
+
+priv fn set_optional(mut fs: cli.FlagSet, name: str, value: str) {
+    if fs.lookup(name) is .Some(i) { fs.flags[i].no_opt_def_val = value.clone() }
+}
+
+priv fn require_flag(mut fs: cli.FlagSet, name: str) {
+    if fs.lookup(name) is .Some(i) { fs.flags[i].required = true }
+}
+
+pub fn flag_string(fs: cli.FlagSet, name: str) -> str {
+    if fs.get(name) is .Some(.String(value)) { return value.clone() }
+    if fs.get(name) is .Some(.Custom { text, .. }) { return text.clone() }
+    ""
+}
+
+pub fn flag_bool(fs: cli.FlagSet, name: str) -> bool {
+    fs.get(name) is .Some(.Bool(true))
+}
+
+pub fn flag_int(fs: cli.FlagSet, name: str) -> i64 {
+    match fs.get(name) {
+        .Some(.Int(n)) | .Some(.Int64(n)) | .Some(.Duration(n)) => n,
+        _ => 0,
+    }
+}
+
+pub fn flag_list(fs: cli.FlagSet, name: str) -> Vec<str> {
+    match fs.get(name) {
+        .Some(.StringArray(xs)) | .Some(.StringSlice(xs)) => xs.clone(),
+        _ => [],
+    }
+}
+
+priv fn tool_flag_usage() -> str {
+    "Enable local tools (comma-separated, or 'all'): spawn_script (includes wait_script,cancel_script),read_file,write_file,edit_file,shell,grep,glob,view_image,inspect_media,show_media,image_generate,ask_user,spawn_agent (includes wait_agent,continue_agent,cancel_agent,list_agents),queue_agent,wait_for_jobs"
+}
+
+// Go ignores extra arguments to a command that declares no rule. A Go
+// subcommand the port lacks must still be reported, not taken for one of them:
+// `sessions delete 5` may not quietly list sessions.
+priv fn unported_command(path: str, args: Vec<str>, _flags: cli.FlagSet) -> str {
+    let missing = match path {
+        "term-llm agents" => "new edit copy path export import get set clear",
+        "term-llm config" => "edit completion reset edit-mcp",
+        "term-llm memory" => "mine update-recent promote consolidate images",
+        "term-llm sessions" => "delete share reset name tag untag browse autotitle",
+        "term-llm skills" => "new edit copy path validate browse update add",
+        _ => "",
+    }
+    for name in missing.split(" ") {
+        if !args.is_empty() && args[0] == name { return "unknown command \"$name\" for \"$path\"" }
+    }
+    ""
+}
+
+test "extra arguments are ignored like Go, but a missing subcommand is reported" {
+    assert test_parse_command("sessions", ["bogus"]).is_ok()
+    assert test_parse_command("doctor", ["bogus"]).is_ok()
+    assert test_parse_command("sessions list", ["bogus"]).is_ok()
+    assert test_parse_command("sessions", ["delete", "5"]).error()? == r#"unknown command "delete" for "term-llm sessions""#
+    assert test_parse_command("agents", ["new", "x"]).error()? == r#"unknown command "new" for "term-llm agents""#
+}

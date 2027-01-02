@@ -51,14 +51,16 @@ priv fn code_assignment(row: std.json.Cursor) -> Result<Assignment,str> fails { 
     if row.kind()? != .Object { return .Err("must be a JSON object") }
     let fields = row.clone()
     let seen: Vec<str> = []
+    let name = ""
     let agent = ""
     let model = ""
     let prompt = ""
     let count: i64 = 1
     while (fields.next_field()?) is .Some(field) {
         let key = field.key_str()?
-        let _ = (code_field(key, ["agent", "model", "prompt", "count"], mut seen, field.value)?)?
+        let _ = (code_field(key, ["name", "agent", "model", "prompt", "count"], mut seen, field.value)?)?
         match key {
+            "name" => name = code_string(field.value) catch { _ => return .Err(code_type_error(key, field.value, "string")?) },
             "agent" => agent = code_string(field.value) catch { _ => return .Err(code_type_error(key, field.value, "string")?) },
             "model" => model = code_string(field.value) catch { _ => return .Err(code_type_error(key, field.value, "string")?) },
             "prompt" => prompt = code_string(field.value) catch { _ => return .Err(code_type_error(key, field.value, "string")?) },
@@ -66,7 +68,7 @@ priv fn code_assignment(row: std.json.Cursor) -> Result<Assignment,str> fails { 
             _ => (),
         }
     }
-    .Ok(Assignment { agent: move agent, model: move model, prompt: move prompt, count: count })
+    .Ok(Assignment { name: move name, agent: move agent, model: move model, prompt: move prompt, count: count })
 }
 
 priv fn code_assignments(items: std.json.Cursor) -> Result<Vec<Assignment>,str> fails { std.json.Bad } {
@@ -89,40 +91,6 @@ priv fn code_assignments(items: std.json.Cursor) -> Result<Vec<Assignment>,str> 
     .Ok(move rows)
 }
 
-priv fn code_tools_list(items: std.json.Cursor) -> Result<Vec<str>,str> fails { std.json.Bad } {
-    if items.kind()? != .Array { return .Err(code_type_error("tools", items, "[]string")?) }
-    let names: Vec<str> = []
-    let cursor = items.clone()
-    while (cursor.next_elem()?) is .Some(item) {
-        // Go decodes a null array slot as an empty string; tool-name validation
-        // below still rejects it and no such tool is admitted.
-        names.push(if item.kind()? == .Null { "" } else {
-            code_string(item) catch { _ => return .Err(code_type_error("tools", item, "string")?) }
-        })
-    }
-    .Ok(move names)
-}
-
-priv fn validate_code_tools(names: [str]) -> Result<(),str> {
-    let seen: Vec<str> = []
-    for name in names {
-        let quoted = std.json.encode(name)
-        let valid = !name.is_empty() && name.len() <= 64
-        for i in 0..name.len() {
-            let b = name.byte(i)
-            if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
-                valid = false
-                break
-            }
-        }
-        if !valid { return .Err("invalid swarm tool name $quoted: use 1–64 letters, digits, underscores, or hyphens") }
-        if seen.contains(name) { return .Err("duplicate swarm tool $quoted") }
-        if name != "board_read" && name != "board_post" { return .Err("unknown swarm tool $quoted") }
-        seen.push(name.clone())
-    }
-    .Ok(())
-}
-
 priv fn code_plan_decode(raw: str) -> Result<CodePlan,str> fails { std.json.Bad } {
     let docs = std.json.Cursor.new(raw)
     let .Some(root) = docs.next_doc()? else { return .Err("swarm.run options: invalid JSON") }
@@ -131,14 +99,13 @@ priv fn code_plan_decode(raw: str) -> Result<CodePlan,str> fails { std.json.Bad 
     let seen: Vec<str> = []
     let source: Option<str> = .None
     let items: Option<std.json.Cursor> = .None
-    let over: Option<Vec<str>> = .None
     let label = ""
     let model = ""
     let concurrency: i64 = 0
     let max_turns: i64 = 0
     while (root.next_field()?) is .Some(field) {
         let key = field.key_str()?
-        if (code_field(key, ["label", "concurrency", "max_turns", "model", "source", "agents", "tools"], mut seen, field.value)?) is .Err(message) {
+        if (code_field(key, ["label", "concurrency", "max_turns", "model", "source", "agents"], mut seen, field.value)?) is .Err(message) {
             return .Err("swarm.run options: $message")
         }
         match key {
@@ -149,10 +116,6 @@ priv fn code_plan_decode(raw: str) -> Result<CodePlan,str> fails { std.json.Bad 
                 if field.value.kind()? != .Array { return .Err("swarm.run options: ${code_type_error(key, field.value, "[]json.RawMessage")?}") }
                 items = .Some(field.value.clone())
             },
-            "tools" => match code_tools_list(field.value)? {
-                .Ok(names) => over = .Some(move names),
-                .Err(message) => return .Err("swarm.run options: $message"),
-            },
             "concurrency" => concurrency = code_integer(field.value) catch { _ => return .Err("swarm.run options: ${code_type_error(key, field.value, "int")?}") },
             "max_turns" => max_turns = code_integer(field.value) catch { _ => return .Err("swarm.run options: ${code_type_error(key, field.value, "int")?}") },
             _ => (),
@@ -160,7 +123,7 @@ priv fn code_plan_decode(raw: str) -> Result<CodePlan,str> fails { std.json.Bad 
     }
     if concurrency < 0 || concurrency > 128 { return .Err("swarm concurrency must be between 0 and 128") }
     if max_turns < 0 { return .Err("swarm max_turns must not be negative") }
-    if source.is_some() && (items.is_some() || over.is_some()) { return .Err("swarm source cannot be combined with agents or tools") }
+    if source.is_some() && items.is_some() { return .Err("swarm source cannot be combined with agents") }
     model = app.ask.flag_trim_space(model)
     let members: Vec<Member> = if items is .Some(rows) {
         let assignments = (code_assignments(rows)?)?
@@ -170,9 +133,7 @@ priv fn code_plan_decode(raw: str) -> Result<CodePlan,str> fails { std.json.Bad 
     } else {
         return .Err("swarm.run requires either source or an agents array")
     }
-    let names = over ?? ["board_read", "board_post"]
-    if validate_code_tools(names.view_of()) is .Err(message) { return .Err("swarm tool override: $message") }
-    .Ok(CodePlan { members: move members, tools: move names, source: move source, model: move model, label: move label,
+    .Ok(CodePlan { members: move members, tools: ["board_read", "board_post"], source: move source, model: move model, label: move label,
         concurrency: concurrency.to_u64(), max_turns: max_turns.to_u64() })
 }
 
@@ -182,10 +143,10 @@ pub fn code_plan(raw: str) -> Result<CodePlan,str> {
     code_plan_decode(raw) catch { _ => .Err("swarm.run options: invalid JSON") }
 }
 
-test "code swarm plan preserves model precedence, limits, and explicit empty tools" {
-    let p = code_plan(r#"{"model":" openai:default ","agents":[{"agent":"codebase","prompt":" first ","model":" anthropic:override "},{"agent":"developer","prompt":"second","count":127}],"tools":[],"concurrency":128,"max_turns":3,"label":"Counter"}"#).value()?
-    assert p.source.is_none() && p.tools.is_empty() && p.members.len() == 128
-    assert p.members[0].selector == "anthropic:override" && p.members[0].prompt == " first "
+test "code swarm plan preserves model precedence, limits, and default board tools" {
+    let p = code_plan(r#"{"model":" openai:default ","agents":[{"name":"first","agent":"codebase","prompt":" first ","model":" anthropic:override "},{"agent":"developer","prompt":"second","count":127}],"concurrency":128,"max_turns":3,"label":"Counter"}"#).value()?
+    assert p.source.is_none() && p.tools == ["board_read", "board_post"] && p.members.len() == 128
+    assert p.members[0].id == "first" && p.members[0].selector == "anthropic:override" && p.members[0].prompt == " first "
     assert p.members[127].id == "w128" && p.members[127].selector == "openai:default"
     assert p.concurrency == 128 && p.max_turns == 3 && p.label == "Counter"
     let single = code_plan(r#"{"agents":[{"agent":"developer","prompt":"solo"}]}"#).value()?
@@ -198,8 +159,8 @@ test "code swarm plan reports pinned Go validation reasons" {
         (r#"{"agents":[{"agent":"developer","prompt":true}]}"#, r#"swarm agents[0]: field "prompt": json: cannot unmarshal bool into Go value of type string"#),
         (r#"{"concurrency":1.5}"#, r#"swarm.run options: field "concurrency": json: cannot unmarshal number 1.5 into Go value of type int"#),
         (r#"{"agents":[{"agent":"../developer","prompt":"x"}]}"#, r#"swarm assignment 1: invalid agent name "../developer""#),
-        ("$valid,\"tools\":[\"missing\"]}", r#"swarm tool override: unknown swarm tool "missing""#),
-        ("$valid,\"tools\":[\"board_read\",\"board_read\"]}", r#"swarm tool override: duplicate swarm tool "board_read""#),
+        ("$valid,\"tools\":[\"missing\"]}", r#"swarm.run options: unknown field "tools""#),
+        ("$valid,\"tools\":[\"board_read\",\"board_read\"]}", r#"swarm.run options: unknown field "tools""#),
     ] {
         let .Err(reason) = code_plan(raw) else { assert false; return }
         assert reason == expected

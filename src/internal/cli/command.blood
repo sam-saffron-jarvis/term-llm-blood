@@ -1,0 +1,524 @@
+namespace cli
+
+/// A Tree owns an indexed set of CommandSpecs. Each command declares owned
+/// local and persistent flags, groups and argument rules. Resolve argv first,
+/// then read the selected command, positional args, and typed flags from the
+/// result. Run/help/hooks and dynamic completion use caller dispatch keys so
+/// only callers handling those requests need I/O, config, or network effects.
+pub struct CommandSpec {
+    pub use_text: str
+    pub aliases: Vec<str>
+    pub short: str
+    pub long: str
+    pub example: str
+    pub version: str
+    pub group_id: str
+    pub hidden: bool
+    pub disable_flag_parsing: bool
+    pub silence_errors: bool
+    pub silence_usage: bool
+    pub isolated_startup: bool
+    pub skip_profiling: bool
+    pub annotations: Map<str, str>
+    pub valid_args: Vec<str>
+    pub args_rules: Vec<ArgRule>
+    pub completion: str
+    pub runnable: bool
+    pub run: str
+    pub persistent_pre_run: str
+    pub persistent_post_run: str
+    pub help: str
+    pub parent: Option<u64>
+    pub children: Vec<u64>
+    pub groups: Vec<CommandGroup>
+    pub local: FlagSet
+    pub persistent: FlagSet
+    pub mutually_exclusive: Vec<Vec<str>>
+    pub one_required: Vec<Vec<str>>
+}
+
+pub struct CommandGroup {
+    pub id: str
+    pub title: str
+}
+
+pub struct Tree {
+    pub commands: Vec<CommandSpec>
+    pub pre_execute: str
+}
+
+pub struct FlagViews {
+    pub merged: FlagSet
+    pub local: FlagSet
+    pub inherited: FlagSet
+    pub non_persistent: FlagSet
+}
+
+pub struct FindResult {
+    pub command: u64
+    pub args: Vec<str>
+    pub error: str
+}
+
+pub struct Execution {
+    pub command: u64
+    pub args: Vec<str>
+    pub flags: FlagSet
+    /// Dispatch in order; stop on failure and render it with `report_error`.
+    pub hooks: Vec<str>
+}
+
+pub struct Invocation {
+    pub command: u64
+    pub output: str
+    pub stderr: str
+    pub error: str
+    pub execution: Option<Execution>
+    pub custom_help: str
+    pub completion: Option<CompletionResult>
+}
+
+pub fn CommandSpec.new(use_text: str) -> CommandSpec {
+    let name = first_word(use_text)
+    CommandSpec {
+        use_text: use_text.clone(), aliases: [], short: "", long: "", example: "", version: "", group_id: "",
+        hidden: false, disable_flag_parsing: false, silence_errors: false, silence_usage: false,
+        isolated_startup: false, skip_profiling: false, annotations: Map.new<str, str>(),
+        valid_args: [], args_rules: [], completion: "", runnable: false, run: "", persistent_pre_run: "",
+        persistent_post_run: "", help: "", parent: .None, children: [], groups: [], local: FlagSet.new(name),
+        persistent: FlagSet.new(name), mutually_exclusive: [], one_required: [],
+    }
+}
+
+pub fn Tree.new(move root: CommandSpec) -> Tree { Tree { commands: [move root], pre_execute: "" } }
+
+pub fn Tree.add_command(mut t: Tree, parent: u64, move spec: CommandSpec) -> u64 {
+    let id = t.commands.len()
+    spec.parent = .Some(parent)
+    t.commands[parent].children.push(id)
+    t.commands.push(move spec)
+    id
+}
+
+pub fn CommandSpec.add_group(mut spec: CommandSpec, move group: CommandGroup) {
+    if group.id == "" { return }
+    for i in 0..spec.groups.len() {
+        if spec.groups[i].id == group.id {
+            spec.groups[i] = move group
+            return
+        }
+    }
+    spec.groups.push(move group)
+}
+
+pub fn CommandSpec.is_runnable(spec: CommandSpec) -> bool { spec.runnable || spec.run != "" }
+
+priv fn first_word(s: str) -> str {
+    let trimmed = s.trim()
+    let last: u64 = 0
+    for c in trimmed.chars() {
+        let cp: u32 = c
+        if unicode_space(cp) { break }
+        last += if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 }
+    }
+    trimmed[..last].clone()
+}
+
+priv fn unicode_space(cp: u32) -> bool {
+    (cp >= 9 && cp <= 13) || cp == 32 || cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
+        (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 || cp == 0x202f || cp == 0x205f || cp == 0x3000
+}
+
+pub fn CommandSpec.name(spec: CommandSpec) -> str { first_word(spec.use_text) }
+
+pub fn Tree.command_path(t: Tree, command: u64) -> str {
+    let spec = t.commands[command]
+    let name = spec.name()
+    if spec.parent is .Some(parent) { return "${t.command_path(parent)} $name" }
+    name
+}
+
+pub fn Tree.sorted_children(t: Tree, command: u64) -> Vec<u64> {
+    let children = t.commands[command].children.clone()
+    children.sort_by { a, b => byte_compare(t.commands[a].name(), t.commands[b].name()) }
+    children
+}
+
+pub fn Tree.has_available_children(t: Tree, command: u64) -> bool {
+    for sub in t.commands[command].children {
+        if t.available(sub) { return true }
+    }
+    false
+}
+
+pub fn Tree.available(t: Tree, command: u64) -> bool {
+    let spec = t.commands[command]
+    !spec.hidden && spec.name() != "help" && (spec.is_runnable() || t.has_available_children(command))
+}
+
+pub fn Tree.find_child(t: Tree, command: u64, name: str) -> Option<u64> {
+    for id in t.commands[command].children {
+        let sub = t.commands[id]
+        if sub.name() == name || sub.aliases.contains(name) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn Tree.ancestors(t: Tree, command: u64) -> Vec<u64> {
+    let ids: Vec<u64> = [command]
+    let cur = t.commands[command].parent
+    while cur is .Some(id) {
+        ids.push(id)
+        cur = t.commands[id].parent
+    }
+    ids
+}
+
+pub fn Tree.has_isolated_startup(t: Tree, command: u64) -> bool {
+    for id in Tree.ancestors(t, command) {
+        if t.commands[id].isolated_startup || (t.commands[id].annotations.get("isolated-startup") ?? "") == "true" { return true }
+    }
+    false
+}
+
+pub fn Tree.skips_profiling(t: Tree, command: u64) -> bool {
+    for id in Tree.ancestors(t, command) {
+        if t.commands[id].skip_profiling { return true }
+    }
+    false
+}
+
+/// Go's inherited view keeps the nearest declaration of a long flag name and
+/// only binds each shorthand once. A shadowed shorthand remains in metadata.
+pub fn Tree.flag_views(t: Tree, command: u64, auto_flags: bool = false) -> FlagViews {
+    let spec = t.commands[command]
+    let local = spec.local.clone()
+    let parents = FlagSet.new(spec.name())
+    for i in spec.persistent.sorted_indices() { local.add_merged(spec.persistent.flags[i].clone(), true) }
+    let cur = spec.parent
+    while cur is .Some(id) {
+        let flags = t.commands[id].persistent
+        for i in flags.sorted_indices() {
+            let flag = flags.flags[i]
+            if local.lookup(flag.name).is_some() { continue }
+            let bind = spec.local.shorthand_lookup(flag.shorthand).is_none() && spec.persistent.shorthand_lookup(flag.shorthand).is_none()
+            parents.add_merged(flag.clone(), bind)
+        }
+        cur = t.commands[id].parent
+    }
+    let merged = local.clone()
+    for i in parents.sorted_indices() {
+        let f = parents.flags[i]
+        merged.add_merged(f.clone(), parents.shorthand_lookup(f.shorthand) is .Some(j) && i == j)
+    }
+    let non_persistent = spec.local.clone()
+    if auto_flags && !spec.disable_flag_parsing {
+        for name in ["help", "version"] {
+            if merged.lookup(name).is_some() || (name == "version" && spec.version == "") { continue }
+            let short = if name == "help" { "h" } else { "v" }
+            let chosen = if merged.shorthand_lookup(short).is_none() { short.clone() } else { "" }
+            let auto = Flag.new(name, chosen, "$name for ${spec.name()}", .Bool(false))
+            auto.auto_generated = true
+            merged.add_merged(auto.clone(), true)
+            local.add_merged(auto.clone(), true)
+            non_persistent.add_merged(move auto, true)
+        }
+    }
+    FlagViews { merged: move merged, local: move local, inherited: move parents, non_persistent: move non_persistent }
+}
+
+priv struct IndexedToken {
+    index: u64
+    value: str
+}
+
+priv fn flag_optional(fs: FlagSet, name: str, byte: Option<u8>, has_version: bool) -> bool {
+    if byte is .Some(c) {
+        if fs.shorthand_byte(c) is .Some(i) { return fs.flags[i].no_opt_def_val != "" }
+        return c == 104 || (c == 118 && has_version)
+    }
+    if fs.lookup(name) is .Some(i) { return fs.flags[i].no_opt_def_val != "" }
+    name == "help" || (name == "version" && has_version)
+}
+
+priv fn short_needs_next(fs: FlagSet, body: str, has_version: bool) -> bool {
+    if body.starts_with("test.") { return false }
+    for i in 0..body.len() {
+        if i + 1 < body.len() && body.byte(i + 1) == 61 { return false }
+        if !flag_optional(fs, "", .Some(body.byte(i)), has_version) { return i + 1 == body.len() }
+    }
+    false
+}
+
+priv fn strip_flags(t: Tree, command: u64, argv: Vec<str>) -> Vec<IndexedToken> {
+    let non_flags: Vec<IndexedToken> = []
+    let views = t.flag_views(command)
+    let has_version = t.commands[command].version != ""
+    let i: u64 = 0
+    while i < argv.len() {
+        let token = argv[i]
+        if token == "--" { break }
+        if token.starts_with("--") {
+            if !token.contains("=") && !flag_optional(views.merged, token[2..], .None, has_version) { i += 1 }
+        } else if token.len() > 1 && token.starts_with("-") {
+            if !token.contains("=") && short_needs_next(views.merged, token[1..], has_version) { i += 1 }
+        } else {
+            non_flags.push(IndexedToken { index: i, value: token.clone() })
+        }
+        i += 1
+    }
+    non_flags
+}
+
+pub fn Tree.find(t: Tree, root: u64, argv: Vec<str>) -> FindResult {
+    let args = argv.clone()
+    let id = root
+    while !t.commands[id].disable_flag_parsing {
+        let indexed = strip_flags(t, id, args)
+        if indexed.is_empty() { break }
+        let .Some(sub) = t.find_child(id, indexed[0].value) else { break }
+        let remaining: Vec<str> = []
+        for i in 0..args.len() {
+            if i != indexed[0].index { remaining.push(args[i].clone()) }
+        }
+        args = move remaining
+        id = sub
+    }
+    let error = ""
+    if t.commands[id].args_rules.is_empty() {
+        let stripped: Vec<str> = []
+        for token in strip_flags(t, id, args) { stripped.push(token.value.clone()) }
+        error = t.default_args_check(id, stripped)
+    }
+    FindResult { command: id, args: move args, error: move error }
+}
+
+pub fn Tree.match_builtin_help(t: Tree, root: u64, argv: Vec<str>) -> Option<Vec<str>> {
+    if t.commands[root].children.is_empty() || t.find_child(root, "help").is_some() { return .None }
+    let words = strip_flags(t, root, argv)
+    if words.is_empty() || words[0].value != "help" { return .None }
+    .Some(argv.slice(words[0].index + 1, argv.len()))
+}
+
+/// Traverse additionally parses flags before each subcommand into its parent.
+pub fn Tree.traverse(mut t: Tree, root: u64, argv: Vec<str>) -> FindResult {
+    let id = root
+    let args = argv.clone()
+    while true {
+        let flags: Vec<str> = []
+        let pending = false
+        let views = t.flag_views(id)
+        let has_version = t.commands[id].version != ""
+        let found = false
+        for i in 0..args.len() {
+            let arg = args[i]
+            if arg == "--" { break }
+            if pending {
+                flags.push(arg.clone())
+                pending = false
+                continue
+            }
+            if arg.len() > 1 && arg.starts_with("-") {
+                flags.push(arg.clone())
+                if !arg.contains("=") {
+                    if arg.starts_with("--") { pending = !flag_optional(views.merged, arg[2..], .None, has_version) }
+                    else if arg.len() == 2 { pending = !flag_optional(views.merged, "", .Some(arg.byte(1)), has_version) }
+                }
+                continue
+            }
+            let .Some(sub) = t.find_child(id, arg) else { break }
+            let parsed = t.parse_flags(id, flags, false)
+            if parsed.error != "" { return FindResult { command: id, args: move args, error: parsed.error.clone() } }
+            id = sub
+            args = args.slice(i + 1, args.len())
+            found = true
+            break
+        }
+        if !found { break }
+    }
+    FindResult { command: id, args: move args, error: "" }
+}
+
+pub struct ParsedFlags {
+    pub flags: FlagSet
+    pub error: str
+}
+
+pub fn Tree.parse_flags(mut t: Tree, command: u64, argv: Vec<str>, automatic: bool = false) -> ParsedFlags {
+    let views = t.flag_views(command, automatic)
+    let flags = views.merged
+    if t.commands[command].disable_flag_parsing { return ParsedFlags { flags: move flags, error: "" } }
+    let error = flags.parse(argv)
+    t.commands[command].local.parsed = true
+    t.commands[command].local.args = flags.args.clone()
+    t.commands[command].local.args_len_at_dash = flags.args_len_at_dash
+    for f in flags.flags {
+        if f.auto_generated { continue }
+        if t.find_flag_owner(command, f.name) is .Some(owner) {
+            if owner.persistent {
+                t.commands[owner.id].persistent.flags[owner.index].value = f.value.clone()
+                t.commands[owner.id].persistent.flags[owner.index].changed = f.changed
+            } else {
+                t.commands[owner.id].local.flags[owner.index].value = f.value.clone()
+                t.commands[owner.id].local.flags[owner.index].changed = f.changed
+            }
+        }
+    }
+    ParsedFlags { flags: move flags, error: move error }
+}
+
+@derive(Copy)
+priv struct FlagOwner { id: u64, persistent: bool, index: u64 }
+
+pub fn Tree.args_len_at_dash(t: Tree, command: u64) -> i64 {
+    let spec = t.commands[command]
+    if spec.disable_flag_parsing || !spec.local.parsed { -1 } else { spec.local.args_len_at_dash }
+}
+
+priv fn Tree.find_flag_owner(t: Tree, command: u64, name: str) -> Option<FlagOwner> {
+    if t.commands[command].local.lookup(name) is .Some(index) { return .Some(FlagOwner { id: command, persistent: false, index }) }
+    for id in Tree.ancestors(t, command) {
+        if t.commands[id].persistent.lookup(name) is .Some(index) { return .Some(FlagOwner { id, persistent: true, index }) }
+    }
+    .None
+}
+
+pub fn Tree.mark_flag_required(mut t: Tree, command: u64, name: str) -> str {
+    let .Some(owner) = Tree.find_flag_owner(t, command, name) else { return "no such flag -$name" }
+    if owner.persistent { t.commands[owner.id].persistent.flags[owner.index].required = true }
+    else { t.commands[owner.id].local.flags[owner.index].required = true }
+    ""
+}
+
+pub fn Tree.mark_flag_filename(mut t: Tree, command: u64, name: str, extensions: Vec<str>) -> str {
+    let .Some(owner) = Tree.find_flag_owner(t, command, name) else { return "no such flag -$name" }
+    if owner.persistent { t.commands[owner.id].persistent.flags[owner.index].filename_exts = extensions.clone() }
+    else { t.commands[owner.id].local.flags[owner.index].filename_exts = extensions.clone() }
+    ""
+}
+
+pub fn Tree.register_flag_completion(mut t: Tree, command: u64, name: str, key: str) -> str {
+    let .Some(owner) = Tree.find_flag_owner(t, command, name) else { return "RegisterFlagCompletionFunc: flag ${go_quote(name)} does not exist" }
+    if owner.persistent { t.commands[owner.id].persistent.flags[owner.index].completion = key.clone() }
+    else { t.commands[owner.id].local.flags[owner.index].completion = key.clone() }
+    ""
+}
+
+pub fn Tree.validate_flags(t: Tree, command: u64, flags: FlagSet) -> str {
+    for id in Tree.ancestors(t, command) {
+        for group in t.commands[id].mutually_exclusive {
+            let set: Vec<str> = []
+            for name in group {
+                if flags.changed(name) { set.push(name.clone()) }
+            }
+            if set.len() > 1 { return "if any flags in the group [${std.text.join(group, " ")}] are set none of the others can be; [${std.text.join(set, " ")}] were all set" }
+        }
+        for group in t.commands[id].one_required {
+            let any = false
+            for name in group {
+                if flags.changed(name) { any = true }
+            }
+            if !any { return "at least one of the flags in the group [${std.text.join(group, " ")}] is required, none were set" }
+        }
+    }
+    let missing: Vec<str> = []
+    for i in flags.sorted_indices() {
+        let f = flags.flags[i]
+        if f.required && !f.changed { missing.push(go_quote(f.name)) }
+    }
+    if missing.is_empty() { "" } else { "required flag(s) ${std.text.join(missing, ", ")} not set" }
+}
+
+pub fn Tree.report_error(t: Tree, command: u64, error: str) -> str {
+    if error == "" { return "" }
+    let quiet_errors = false
+    let quiet_usage = false
+    for id in Tree.ancestors(t, command) {
+        quiet_errors = quiet_errors || t.commands[id].silence_errors
+        quiet_usage = quiet_usage || t.commands[id].silence_usage
+    }
+    let text = if quiet_errors { "" } else { "Error: $error\n" }
+    if !quiet_usage { text.push(t.usage(command)) }
+    text
+}
+
+priv fn new_invocation(command: u64) -> Invocation {
+    Invocation { command, output: "", stderr: "", error: "", execution: .None, custom_help: "", completion: .None }
+}
+
+pub fn Tree.execute(mut t: Tree, argv: Vec<str>) -> Invocation {
+    if !argv.is_empty() && (argv[0] == COMPLETE_REQUEST || argv[0] == COMPLETE_NO_DESC_REQUEST) {
+        let result = new_invocation(0)
+        let completion = t.complete(argv[0], argv.slice(1, argv.len()))
+        if completion.request.is_some() { result.completion = .Some(move completion) }
+        else {
+            let rendered = completion.render()
+            result.output = rendered.output.clone()
+            result.stderr = rendered.stderr.clone()
+        }
+        return result
+    }
+    let help_args = t.match_builtin_help(0, argv)
+    let found = if help_args is .Some(args) { t.find(0, args) } else { t.find(0, argv) }
+    let id = found.command
+    let result = new_invocation(id)
+    if found.error != "" {
+        result.stderr = t.report_error(id, found.error)
+        result.error = found.error.clone()
+        return result
+    }
+    if help_args.is_some() { return t.help_invocation(id, move result) }
+    let parsed = t.parse_flags(id, found.args, true)
+    result.stderr = parsed.flags.warnings.clone()
+    if parsed.error == "help requested" { return t.help_invocation(id, move result) }
+    if parsed.error != "" {
+        result.stderr.push(t.report_error(id, parsed.error))
+        result.error = parsed.error.clone()
+        return result
+    }
+    let spec = t.commands[id]
+    if !spec.disable_flag_parsing {
+        if auto_set(parsed.flags, "help") { return t.help_invocation(id, move result) }
+        if auto_set(parsed.flags, "version") {
+            result.output = "${spec.name()} version ${spec.version}\n"
+            return result
+        }
+    }
+    let args = if spec.disable_flag_parsing { found.args.clone() } else { parsed.flags.args.clone() }
+    if !spec.is_runnable() {
+        if args.is_empty() { return t.help_invocation(id, move result) }
+        result.error = t.default_args_check(id, args)
+        result.stderr.push(t.report_error(id, result.error))
+        return result
+    }
+    if !spec.disable_flag_parsing { result.error = t.validate_flags(id, parsed.flags) }
+    if result.error == "" { result.error = validate_args_with_flags(t, id, args, parsed.flags) }
+    if result.error != "" {
+        result.stderr.push(t.report_error(id, result.error))
+        return result
+    }
+    let stages: Vec<str> = []
+    if t.pre_execute != "" { stages.push(t.pre_execute.clone()) }
+    let ancestors = Tree.ancestors(t, id)
+    for owner in ancestors {
+        if t.commands[owner].persistent_pre_run != "" {
+            stages.push(t.commands[owner].persistent_pre_run.clone())
+            break
+        }
+    }
+    if spec.run != "" { stages.push(spec.run.clone()) }
+    for owner in ancestors {
+        if t.commands[owner].persistent_post_run != "" {
+            stages.push(t.commands[owner].persistent_post_run.clone())
+            break
+        }
+    }
+    result.execution = .Some(Execution { command: id, args: move args, flags: parsed.flags.clone(), hooks: move stages })
+    result
+}
+
+priv fn auto_set(flags: FlagSet, name: str) -> bool {
+    let .Some(i) = flags.lookup(name) else { return false }
+    let f = flags.flags[i]
+    f.auto_generated && f.changed && f.value is .Bool(true)
+}

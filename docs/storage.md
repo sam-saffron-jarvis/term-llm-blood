@@ -36,19 +36,28 @@ Local history records bounded visible questions and answers, attempted tool name
   auxiliary exchange. It updates the displayed title only on a valid response. Native
   chat does not yet persist separate generated title fields or implement Go's
   background title generation, custom terminal title formats, tmux, or Ghostty title
-  integration.
+  integration. Refusal handover updates the chat footer immediately; terminal
+  title updates and provider-triggered background titles are not available.
 - `/export [path]` defaults to `chat-export-YYYY-MM-DD_HH-MM-SS.md` (UTC). Markdown
   keeps native chat's plain transcript headings and failed-turn labels. It omits
   embedded file bytes, tool traces, system prompts, and reasoning. The destination
   must be new; the private (0600) file is created without following a destination
-  symlink or replacing a file.
+  symlink or replacing a file. As in Go, a refusal-handover event has a heading
+  but no event text in the chat export.
 - `/resume` accepts a session number, ID, or unambiguous prefix. The browser supports
   preview, search, sorting, and switching without replaying tools or carrying consent.
   It does not delete sessions. The legacy status filter distinguishes the current path
   from saved transcripts; it cannot recover historical error states. Operational
   continuity targets still require a validated `chat --resume`. In-process saved
-  dialogue is restored under the current launch route and permissions, not a runtime
-  reconstructed from the saved metadata.
+  dialogue normally uses the current launch route and permissions. A conversation
+  with a saved refusal handover restores its saved provider and model without
+  restoring new tool grants.
+- The native chat store commits a refusal handover when the turn settles, not at
+  the live boundary as in Go. It keeps the provider and event even if the target
+  refuses or the turn is cancelled, but an abrupt exit before settlement can lose
+  the handover. With no target answer it stores a local failed-turn placeholder;
+  that placeholder is not sent back to chat providers. The native chat projection
+  does not store complete structured tool history or split usage by model.
 - `/tree` shows saved related paths and copies a completed turn prefix into a new
   branch. `p` switches between paths and branch points; in an unbranched session the
   completed-turn picker opens directly. Branch edges are recorded with the copied
@@ -147,3 +156,7 @@ The corpus has 88 session starts (versionless and v1–v87), 17 proxy starts, an
 - For a logical comparison against independently Go-upgraded copies, pass the absolute native executable, original corpus directory, and Go-upgraded directory to the [cross-kind comparison](../tests/parity/proxy_matrix.py) and [session comparison](../tests/parity/sessions_matrix.py), in that order. The cross-kind comparison also accepts `--proxy-fixture NAME` for a populated pair in separate directories. Compare logical data and schema, not raw SQLite bytes.
 - Pass the candidate and corpus directory to the [populated session cases](../tests/parity/sessions_variants.py) for additional historical backfills. The [session data-journey](../tests/migrate/test_sessions_journey.py), [private conversion](../tests/migrate/test_sessions_private.py), [proxy policy](../tests/migrate/test_proxy_policy.py), [proxy precision](../tests/migrate/test_proxy_precision.py), and [copy refusal](../tests/migrate/test_stores_copy.py) regressions take the absolute candidate path as their first argument. The precision test optionally takes `--go-helper` followed by the pinned oracle path.
 - The [session](../tests/parity/sessions_parity.py) and [proxy](../tests/parity/proxy_parity.py) differential drivers describe their candidate, pinned oracle, and older negative-control modes in `--help`. The [Go/Blood interchange](../tests/migrate/test_go_interchange.py), [session](../tests/migrate/test_stores_session_exchange.py), [Web](../tests/migrate/test_stores_web_exchange.py), and [proxy](../tests/migrate/test_stores_exchange.py) exchange tests use `GO_TERM_LLM` to name the pinned second executable and use synthetic loopback peers for bidirectional checks. No oracle is a runtime dependency.
+
+The port does not yet implement Go's inference-backed `memory freshen`,
+`memory mine`, or `memory promote` commands. They add no handover path to
+Blood's existing local memory-store commands.

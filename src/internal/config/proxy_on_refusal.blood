@@ -1,0 +1,156 @@
+namespace config
+
+// Go's proxyRefusalSnapshot is independent of the local config. Likewise the
+// native transport passes a separate document from its authenticated discovery,
+// with only the provider IDs eligible to use that global proxy as bindings.
+priv fn proxy_rule(row: std.json.Cursor) -> Option<RefusalRule> fails { std.json.Bad } {
+    let .Some(raw) = row.opt_field("on_refusal")? else { return .None }
+    if raw.kind()? == .Null { return .None }
+    let rule = RefusalRule {}
+    let fields = raw
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let target = field.value.as_str()?
+        if key == "cyber" { rule.cyber = move target }
+        else if key == "policy" { rule.policy = move target }
+        else if key == "default" { rule.fallback = move target }
+        else { fail std.json.Bad { at: 0, expected: "a refusal category", found: .Other } }
+    }
+    .Some(rule)
+}
+
+priv fn proxy_text(row: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(value) = row.opt_field(key)? else { return "" }
+    if value.kind()? == .Null { return "" }
+    value.as_str()?.trim().clone()
+}
+
+priv fn proxy_models(row: std.json.Cursor, local_models: bool) -> Vec<RefusalModel> fails { std.json.Bad } {
+    let out: Vec<RefusalModel> = []
+    let .Some(entries) = row.opt_field("models")? else { return out }
+    if entries.kind()? == .Null { return out }
+    while (entries.next_elem()?) is .Some(entry) {
+        if entry.kind()? == .Str {
+            out.push(RefusalModel { id: entry.as_str()?.trim().clone() })
+            continue
+        }
+        let id = proxy_text(entry, "id")?
+        let alias = if local_models { "" } else { proxy_text(entry, "alias")? }
+        if id.is_empty() && alias.is_empty() { continue }
+        let model = RefusalModel { id: move id, alias: move alias, rule: proxy_rule(entry)? }
+        if entry.opt_field("reasoning_efforts")? is .Some(efforts) { model.efforts = refusal_strings(efforts)? }
+        out.push(move model)
+    }
+    out
+}
+
+priv fn proxy_provider(catalog: std.json.Cursor, provider: str) -> str fails { std.json.Bad } {
+    let items = catalog.field("providers")?
+    while (items.next_elem()?) is .Some(item) {
+        if item.field("id")?.as_str()? == provider { return item.raw()?.to_str() ?? "" }
+    }
+    fail std.json.Bad { at: 0, expected: "a proxy inference provider", found: .Other }
+}
+
+priv fn proxy_block(source: RefusalProvider, refused: str, row: std.json.Cursor) -> Option<RefusalRule> fails { std.json.Bad } {
+    let models = proxy_models(row, source.local_models)?
+    let model = refused.clone()
+    let base = ""
+    if source.local_models && !models.is_empty() {
+        let exact = refusal_match(source.models.view_of(), model)
+        let matched = if exact.is_some() { exact } else { refusal_rule_match(source.models.view_of(), model) }
+        if matched is .Some(at) && !source.models[at].id.is_empty() {
+            let local = source.models[at]
+            let effort = if exact.is_some() { refusal_effort(local, model) }
+                else if refusal_split(model) is .Some((_, suffix)) { suffix } else { "" }
+            model = local.id.clone()
+            if !effort.is_empty() {
+                base = model.clone()
+                model.push("-$effort")
+            }
+        }
+    }
+    let match_at = refusal_rule_match(models.view_of(), model)
+    if match_at.is_none() && !base.is_empty() { match_at = refusal_rule_match(models.view_of(), base) }
+    if match_at is .Some(at) && models[at].rule.is_some() { return models[at].rule.clone() }
+    proxy_rule(row)?
+}
+
+/// A discovered handover names both the selected model and its upstream ID.
+pub struct ProxyRefusalTarget {
+    pub provider: str,
+    pub model: str,
+    pub wire_model: str,
+    pub mount: str,
+}
+
+priv fn proxy_choice(index: str, snapshot: str, name: str, model: str, kind: str) -> Option<ProxyRefusalTarget>
+fails { std.json.Bad } {
+    let .Ok(providers) = refusal_providers(index) else { return .None }
+    let source = if refusal_find(providers.view_of(), name) is .Some(at) { providers[at].clone() }
+        else { RefusalProvider { name: name.clone() } }
+    let docs = std.json.Cursor.new(snapshot)
+    let .Some(root) = docs.next_doc()? else { return .None }
+    let catalog = root.field("catalog")?
+    let bindings = root.field("bindings")?
+    let doc = catalog.raw()?.to_str() ?? ""
+    let source_profile = bindings.field(name)?.field("profile")?.as_str()?
+    if !source.enabled || proxyclient.delegated_mount(doc, name, source_profile).is_err() { return .None }
+    let source_doc = std.json.Cursor.new(proxy_provider(catalog, name)?)
+    let .Some(source_row) = source_doc.next_doc()? else { return .None }
+    let row = source_row.field("config")?
+    let refused = if model.trim().is_empty() { source.model.clone() } else { model.trim().clone() }
+    if local_refusal_block(source, refused).is_some() { return .None }
+    let .Some(block) = proxy_block(source, refused, row)? else { return .None }
+    let .Some((target, selected)) = refusal_rule_target(block, kind) else { return .None }
+    let binding = bindings.field(target)?
+    let profile = binding.field("profile")?.as_str()?
+    let .Ok(mount) = proxyclient.delegated_mount(doc, target, profile) else { return .None }
+    if proxyclient.delegated_compatible(doc, target, profile).is_err() { return .None }
+    let pc = if refusal_find(providers.view_of(), target) is .Some(at) { providers[at].clone() }
+        else { RefusalProvider { name: target.clone() } }
+    let target_doc = std.json.Cursor.new(proxy_provider(catalog, target)?)
+    let .Some(target_row) = target_doc.next_doc()? else { return .None }
+    if target_row.opt_field("config")? is .Some(cfg) && cfg.kind()? != .Null {
+        if !pc.local_models { pc.models = proxy_models(cfg, false)? }
+        let advertised_model = proxy_text(cfg, "model")?
+        if !pc.local_model && !advertised_model.is_empty() { pc.model = move advertised_model }
+    }
+    if pc.model.is_empty() { pc.model = binding.field("model")?.as_str()? }
+    if selected.is_empty() { selected = pc.model.clone() }
+    if !pc.enabled || selected.is_empty() || (target == name && refusal_same(pc, refused, selected)) { return .None }
+    if !pc.allowed.is_empty() && !refusal_allowed(pc, selected) { return .None }
+    let wire = refusal_upstream(pc, selected)
+    if !llm.factory.selector_valid_model(wire) { return .None }
+    let .Ok(allowed) = proxyclient.model_policy(doc, target) else { return .None }
+    pc.allowed = move allowed
+    if !pc.allowed.is_empty() && !refusal_allowed(pc, selected) { return .None }
+    .Some(ProxyRefusalTarget { provider: move target, model: move selected, wire_model: move wire, mount: move mount })
+}
+
+/// Resolve only a discovered rule (local rules, including off, have priority).
+pub fn proxy_refusal_target(index: str, snapshot: str, name: str, model: str, kind: str) -> Option<ProxyRefusalTarget> {
+    proxy_choice(index, snapshot, name, model, kind) catch { _ => .None }
+}
+
+test "proxy refusal blocks honor local precedence, aliases, and exact entries without rules" {
+    let cfg = r#"{"source":{"type":"openai","enabled":true,"model":"a","allowed_models":[],"refusal":{"declared":true,"proxied":true,"global":true,"local_models":true,"discovery":"","env":"","env_set":false,"models":[{"id":"origin","alias":"a","efforts":["high"]}]}}}"#
+    let wire = r#"{"bindings":{"source":{"profile":"openai","model":"source-default"},"backup":{"profile":"openai-compatible","model":""}},"catalog":{"providers":[{"id":"source","family":"inference","routes":[{"name":"source","profile":"openai","local_prefix":"/source/"}],"config":{"on_refusal":{"default":"backup:provider"},"models":[{"id":"origin","alias":"remote","on_refusal":{"cyber":"backup"}},"origin-high"]}},{"id":"backup","family":"inference","routes":[{"name":"backup","profile":"openai-compatible","local_prefix":"/backup/"}],"config":{"model":"favorite","models":[{"id":"model-id","alias":"favorite"}],"allowed_models":["model-id","provider"]}}]}}"#
+    assert has_refusal_routes(cfg)
+    let .Some(route) = proxy_refusal_target(cfg, wire, "source", "a", "cyber") else { assert false; return }
+    assert route.provider == "backup" && route.model == "favorite" && route.wire_model == "model-id"
+    let .Some(variant) = proxy_refusal_target(cfg, wire, "source", "a-high", "cyber") else { assert false; return }
+    assert variant.model == "provider"
+    let .Some(remote) = proxy_refusal_target(cfg, wire, "source", "remote", "cyber") else { assert false; return }
+    assert remote.model == "provider"
+    // A discovered model's absent category does not inherit from its provider.
+    assert proxy_refusal_target(cfg, wire, "source", "a", "policy").is_none()
+    let off = cfg.replace(r#""env_set":false,"#, r#""env_set":false,"rule":{"policy":"off"},"#)
+    assert proxy_refusal_target(off, wire, "source", "a", "cyber").is_none()
+    let local_model = cfg.replace(r#""efforts":["high"]"#, r#""efforts":["high"],"rule":false"#)
+    assert proxy_refusal_target(local_model, wire, "source", "a", "cyber").is_none()
+    // Removing the authorized binding, or preventing the target model from
+    // meeting the grant, acts as off rather than falling back to provider.
+    assert proxy_refusal_target(cfg, wire.replace(r#""model-id","provider""#, r#""provider""#), "source", "a", "cyber").is_none()
+    assert proxy_refusal_target(cfg, wire.replace(r#""backup":{"profile""#, r#""direct-only":{"profile""#), "source", "a", "cyber").is_none()
+}

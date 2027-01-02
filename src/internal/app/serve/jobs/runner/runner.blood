@@ -49,8 +49,8 @@ priv fn runner_append(mut response: str, text: str) -> Result<bool,str> {
     .Ok(true)
 }
 
-priv fn runner_loop(watcher: std.sys.SignalWatcher, job: Definition, profile: Profile, scope: Tools) -> Result<str,str>
-needs { EventNative, ToolsNative, image.Native, mcp.Native, render.markdown.Parser, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+priv fn runner_loop(watcher: std.sys.SignalWatcher, job: Definition, profile: Profile, scope: Tools, initial: str) -> Result<str,str>
+needs { EventNative, ToolsNative, config.Yaml, image.Native, mcp.Native, render.markdown.Parser, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     let .Ok(defs) = tools_definitions(scope) else { return .Err("cannot authorize named job workspace") }
     let history = app.chat.History.empty()
     history.push_text("system",profile.system)
@@ -63,17 +63,38 @@ needs { EventNative, ToolsNative, image.Native, mcp.Native, render.markdown.Pars
     let response = ""
     let count: u64 = 0
     let limit = std.num.min(job.max_turns,profile.max_turns).to_u64()
-    for index in 0..limit {
+    let index: u64 = 0
+    let handover = llm.engine.RefusalHandover.new(profile.cfg,profile.config_path)
+    let (provider,model,base) = (profile.provider.clone(),profile.model.clone(),initial.clone())
+    let request_started = false
+    while index < limit {
         let _ = runner_check(watcher)?
-        let wire = runner_request(history,profile.model,defs)?
+        let wire = runner_request(history,model,defs)?
         if wire.len() > providerhttp.BODY_LIMIT { return .Err("named job conversation limit reached") }
-        if !event_phase("provider_request") { return .Err(RUNNER_PROGRESS) }
+        if !request_started {
+            if !event_phase("provider_request") { return .Err(RUNNER_PROGRESS) }
+            request_started = true
+        }
         out.input = 0
         out.output = 0
         out.usage_measured = false
-        let .Ok(reply) = app.ask.receive(watcher,mut out,profile.base_url,wire,index) else {
-            // Provider errors may contain arbitrary private response data.
-            return .Err("named job provider request failed")
+        let result = app.ask.receive(watcher,mut out,base,wire,index)
+        let reply = match move result {
+            .Ok(value) => move value,
+            .Err(_) => {
+                let .Some(refusal) = out.refused else { return .Err("named job provider request failed") }
+                let _ = runner_check(watcher)?
+                let selected = handover.route(watcher,refusal,provider,model,base)
+                let route = match move selected {
+                    .Ok(.Some(value)) => move value,
+                    .Ok(.None) => return .Err("named job provider refused the request"),
+                    .Err(_) => return .Err("named job refusal handover target is unavailable"),
+                }
+                provider = route.provider.clone()
+                model = route.model.clone()
+                base = route.base.clone()
+                continue
+            },
         }
         let _ = runner_check(watcher)?
         let stop = reply.finish_reason == "stop" && reply.tool_calls.is_empty()
@@ -82,7 +103,7 @@ needs { EventNative, ToolsNative, image.Native, mcp.Native, render.markdown.Pars
         // A completed exchange counts even when its answer is refused. Publish
         // only counters, then fail before appending any refusal or running tools.
         if !runner_turn_event(index + 1,out) { return .Err(RUNNER_PROGRESS) }
-        if !reply.refusal.is_empty() { return .Err("named job provider refused the request") }
+        if !reply.refusal.is_empty() { return .Err("named job provider sent refusal text") }
         let _ = runner_append(mut response,reply.content)?
         if stop {
             if response.trim().is_empty() { return .Err(RUNNER_EMPTY) }
@@ -123,19 +144,21 @@ needs { EventNative, ToolsNative, image.Native, mcp.Native, render.markdown.Pars
         // Preserve the actual provider IDs, original arguments and real read
         // result on the private wire. Neither events nor stderr may carry them.
         app.serve.webagents.history_round(mut history,app.serve.webagents.HistoryRound { content: reply.content.clone(), pairs: move pairs })
+        index += 1
+        request_started = false
     }
     .Err(RUNNER_MAX_TURNS)
 }
 
 priv fn runner_flow(watcher: std.sys.SignalWatcher) -> Result<str,str>
-needs { EventNative, ToolsNative, config.Yaml, image.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+needs { EventNative, ToolsNative, config.Yaml, image.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     let .Ok(raw) = inputs() else { return .Err("named job worker input is unavailable") }
     let .Ok(job) = definition(raw) else { return .Err("invalid named job runner config") }
     let .Ok(profile) = profile_resolve(job) else { return .Err("installed named job profile or provider policy denied execution") }
     // Do not pass control to a generic CLI runtime, browser approvals, MCP,
-    // session storage, or delegated transport. Both job and installed profile
-    // must independently permit precisely the read-only capability used here.
-    if profile.provider != "ollama" || llm.factory.stream(profile.base_url) || !definition_model(profile.model) ||
+    // session storage or broader workspace access. Both job and installed
+    // profile must independently permit the read-only capability used here.
+    if !definition_model(profile.model) ||
         job.tools != "read_file" || profile.names != "read_file" || profile.cwd != job.cwd ||
         !profile.config_path.starts_with("/") || profile.system.trim().is_empty() ||
         profile.max_turns < 1 || profile.max_turns > RUNNER_TURNS {
@@ -146,20 +169,27 @@ needs { EventNative, ToolsNative, config.Yaml, image.Native, mcp.Native, render.
     if std.sys.Env.var("TERM_LLM_JOB_ENDPOINT") is .Some(pinned) {
         if pinned != profile.base_url || job.model != profile.model { return .Err("invalid named job execution policy") }
     }
-    let endpoint = providerhttp.parse_chat_url(profile.base_url) catch { _ => return .Err("named job provider must be loopback Ollama") }
-    if endpoint.ip.octets()[0] != 127 { return .Err("named job provider must be loopback Ollama") }
+    if profile.provider == "ollama" {
+        let endpoint = providerhttp.parse_chat_url(profile.base_url) catch { _ => return .Err("named job provider must be loopback Ollama") }
+        if endpoint.ip.octets()[0] != 127 { return .Err("named job provider must be loopback Ollama") }
+    }
     let _ = runner_check(watcher)?
     let .Ok(scope) = tools_open(profile.cwd,profile.config_path) else {
         return .Err("cannot authorize named job workspace")
     }
     defer { tools_close(scope) }
-    runner_loop(watcher,job,profile,scope)
+    defer { let _ = image.Native.close() }
+    let base = if profile.provider == "ollama" { profile.base_url.clone() } else if profile.provider == "chatgpt" {
+        providers.chatgpt.base_with_watcher(profile.config_path,watcher).ok() ?? ""
+    } else { llm.factory.open(profile.config_path,profile.provider,profile.model,true).ok() ?? "" }
+    if base.is_empty() { return .Err("installed named job profile or provider policy denied execution") }
+    runner_loop(watcher,job,profile,scope,base)
 }
 
 // Private dispatch requires the scheduler's verified input channel. There
 // are no CLI flags that can enable this scope in an interactive run.
 pub fn job_main() -> u8
-needs { EventNative, ToolsNative, config.Yaml, image.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+needs { EventNative, ToolsNative, config.Yaml, image.Native, mcp.Native, render.markdown.Parser, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     let watcher = std.sys.Signals.open([.Int,.Term,.Hup,.Quit]) catch {
         _ => { std.sys.Stdio.eprintln("cannot watch named job signals"); return 1 },
     }
@@ -174,12 +204,14 @@ needs { EventNative, ToolsNative, config.Yaml, image.Native, mcp.Native, render.
             if message == RUNNER_MAX_TURNS { return 65 }
             if message == RUNNER_EMPTY { return 66 }
             if message == RUNNER_PROGRESS { return 72 }
+            if message == "named job provider refused the request" { return 73 }
+            if message == "named job refusal handover target is unavailable" { return 74 }
             match message {
                 "named job worker input is unavailable" | "invalid named job runner config" => 67,
                 "installed named job profile or provider policy denied execution" |
                     "invalid named job execution policy" | "named job provider must be loopback Ollama" => 68,
                 "cannot authorize named job workspace" => 69,
-                "named job provider request failed" | "named job provider refused the request" |
+                "named job provider request failed" | "named job provider sent refusal text" |
                     "incomplete named job provider response" |
                     "named job provider response is too large or contains NUL bytes" => 70,
                 "invalid named job tool calls" | "named job tool call limit reached" |

@@ -104,7 +104,7 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
         "COALESCE(NULLIF(name,''),NULLIF(generated_short_title,''),summary,''),"
         "CAST(round(unixepoch(db_timestamp(created_at),'subsec')*1000) AS INTEGER),"
         "CAST(round(unixepoch(db_timestamp(updated_at),'subsec')*1000) AS INTEGER),"
-        "COALESCE(compaction_seq,0) "
+        "COALESCE(compaction_seq,0),COALESCE(reasoning_effort,'') "
         "FROM main.sessions WHERE COALESCE(archived,0)=0 AND parent_id IS NULL "
         "AND (id=?1 OR CAST(number AS TEXT)=?1) ORDER BY (id=?1) DESC LIMIT 1";
     static const char message_sql[] =
@@ -115,7 +115,7 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
         "AND NOT (role='system' AND sequence=0) "
         "AND NOT " SESSION_START_ROW("main.messages") " ORDER BY sequence,id";
     sqlite3_stmt *stmt = NULL;
-    json_t *chat = NULL, *client = NULL;
+    json_t *chat = NULL, *client = NULL, *marker = NULL;
     char *u_text = NULL, *a_text = NULL, *last_resp = NULL;
     size_t u_len = 0, a_len = 0;
     int has_user = 0, has_assistant = 0, pending_tool = 0;
@@ -130,11 +130,11 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
         sqlite3_column_type(stmt, 6) == SQLITE_NULL || sqlite3_column_int64(stmt, 6) < 0)
         goto fail;
     comp_seq = sqlite3_column_int64(stmt, 7);
-    chat = json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:[]}", "id", column_text(stmt, 0), "number",
+    chat = json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:s,s:[]}", "id", column_text(stmt, 0), "number",
                      (json_int_t)sqlite3_column_int64(stmt, 1), "provider", column_text(stmt, 2),
                      "model", column_text(stmt, 3), "title", column_text(stmt, 4), "created",
                      (json_int_t)sqlite3_column_int64(stmt, 5), "updated",
-                     (json_int_t)sqlite3_column_int64(stmt, 6), "turns");
+                     (json_int_t)sqlite3_column_int64(stmt, 6), "effort", column_text(stmt, 8), "turns");
     sqlite3_finalize(stmt);
     stmt = NULL;
     if (!chat || sqlite3_prepare_v2(db, message_sql, -1, &stmt, NULL) != SQLITE_OK ||
@@ -147,15 +147,40 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
         const char *role = column_text(stmt, 0);
         if (!role)
             goto fail;
-        if (!strcmp(role, "system") || !strcmp(role, "developer") || !strcmp(role, "event"))
+        if (!strcmp(role, "event")) {
+            char *piece = NULL;
+            size_t length = 0;
+            if (has_user && !has_assistant && extract_parts(stmt, 1, &piece, &length, NULL) == 0) {
+                json_t *event = json_loadb(piece, length, 0, NULL);
+                const char *strategy = js_text(event, "strategy");
+                const char *type = js_text(event, "type");
+                if (type && strategy && !strcmp(type, "model_swap") && !strcmp(strategy, "refusal")) {
+                    json_decref(marker);
+                    marker = json_stringn(piece, length);
+                    const char *rid = column_text(stmt, 3);
+                    if (rid && *rid) {
+                        free(last_resp);
+                        last_resp = strdup(rid);
+                    }
+                }
+                json_decref(event);
+                free(piece);
+            }
+            continue;
+        }
+        if (!strcmp(role, "system") || !strcmp(role, "developer"))
             continue;
         if (!strcmp(role, "user")) {
             if (has_user) {
-                if (!has_assistant || pending_tool)
+                if ((!has_assistant && !marker) || pending_tool)
                     goto fail;
                 json_t *turn = json_pack("{s:s#,s:s#,s:O,s:s,s:I}", "user", u_text ? u_text : "",
                                          u_len, "answer", a_text ? a_text : "", a_len, "client",
                                          client, "response", last_resp ? last_resp : "", "at", at);
+                if (turn && marker) {
+                    json_object_set(turn, "marker", marker);
+                    json_object_set_new(turn, "pending_answer", json_boolean(!has_assistant));
+                }
                 if (!turn || json_array_append_new(turns, turn)) {
                     json_decref(turn);
                     goto fail;
@@ -164,6 +189,7 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
                 free(a_text); a_text = NULL; a_len = 0;
                 free(last_resp); last_resp = NULL;
                 json_decref(client); client = NULL;
+                json_decref(marker); marker = NULL;
                 has_assistant = 0;
                 pending_tool = 0;
             }
@@ -211,11 +237,15 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
     if (rc != SQLITE_DONE)
         goto fail;
     if (has_user) {
-        if (!has_assistant || pending_tool)
+        if ((!has_assistant && !marker) || pending_tool)
             goto fail;
         json_t *turn = json_pack("{s:s#,s:s#,s:O,s:s,s:I}", "user", u_text ? u_text : "", u_len,
                                  "answer", a_text ? a_text : "", a_len, "client", client,
                                  "response", last_resp ? last_resp : "", "at", at);
+        if (turn && marker) {
+            json_object_set(turn, "marker", marker);
+            json_object_set_new(turn, "pending_answer", json_boolean(!has_assistant));
+        }
         if (!turn || json_array_append_new(turns, turn)) {
             json_decref(turn);
             goto fail;
@@ -226,6 +256,7 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
     free(a_text);
     free(last_resp);
     json_decref(client);
+    json_decref(marker);
     return chat;
 
 fail:

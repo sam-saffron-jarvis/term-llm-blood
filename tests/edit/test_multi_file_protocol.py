@@ -60,7 +60,7 @@ def check_rejection(exe, name, reply, *, interactive):
 
         assert status == 1, (case, status, output)
         assert len(fixture.requests) == 1, (case, len(fixture.requests))
-        assert b"term-llm:" in output, (case, "missing diagnostic", output)
+        assert b"Error:" in output, (case, "missing diagnostic", output)
         for marker in (b"--- a.txt", FIRST_CHANGE.encode(), b"Proposed edit", b"Apply?", b"y/n"):
             assert marker not in output, (case, marker, output)
         assert file_state(fixture.root, FILES) == before, (case, "file changed")

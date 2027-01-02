@@ -29,6 +29,7 @@ assert result['overview'] == result['empty']
 assert result['overview'].startswith('# swarm.run\n\n')
 assert 'Host concurrency: 50 swarm members at most' in result['overview']
 assert 'Members cannot spawn children.' in result['overview']
+assert 'await swarm.post' in result['overview'] and 'Named assignments take no `count`' in result['overview']
 assert result['tools'].startswith('# Swarm tools\n\n')
 assert 'ctx.state.count = (ctx.state.count ?? 0) + 1;' in result['tools']
 assert result['examples'].startswith('# Swarm examples\n\n')

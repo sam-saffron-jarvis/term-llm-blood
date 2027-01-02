@@ -1142,12 +1142,20 @@ uint64_t term_code_bridge_resolve(const uint8_t *cell_id,size_t len,uint64_t epo
     }
     struct cm_callback *call=&c->pending[request_id-1];
     const char *name=json_string_value(json_object_get(call->request,"name"));
-    bool typed=!strcmp(name,CM_RPC_SWARM);
+    bool typed=cm_rpc_swarm_op(name,strlen(name));
     json_t *valid=cm_rpc_host_reply((const char *)reply,reply_len,typed);
     if (!valid || interrupted() || caller_expired(c->deadline) || code_bridge_peer_closed(c)) {
         json_decref(valid);
         fail_cell(c,callback_unknown);
         return code_bridge_dump(code_bridge_receipt(c),out,cap);
+    }
+    if (typed && strcmp(name,CM_RPC_SWARM) && json_object_get(valid,"value")) {
+        json_t *args=json_object_get(call->request,"arguments");
+        char *wire=json_dumps(args,JSON_COMPACT);
+        json_t *row=c->audit.rows[request_id-1];
+        if (wire && strlen(wire)<=4096) json_object_set(row,"arguments",args);
+        else json_object_set_new(row,"arguments_omitted",json_true());
+        free(wire);
     }
     const char *image_error=NULL;
     char *projected=NULL;

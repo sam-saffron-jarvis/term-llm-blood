@@ -11,127 +11,48 @@ pub struct LoopOptions {
     pub max_output_tokens: i64 = 0,
 }
 
-priv fn loop_value_option(flag: str) -> str {
-    match flag {
-        "-p" | "--provider" => "--provider",
-        "-m" | "--system-message" => "--system-message",
-        "--done-file" | "--max" | "--history" | "--max-output-tokens" | "--tools" => flag.clone(),
-        _ => "",
+priv fn loop_options(args: Vec<str>, fs: cli.FlagSet) -> Result<LoopOptions,str> {
+    let opts = LoopOptions { prompt: std.text.join(args, " ") }
+    let boundary = fs.args_len_at_dash
+    for i in 0..args.len() {
+        if boundary >= 0 && i.to_i64() >= boundary { break }
+        if args[i].starts_with("@") && args[i].len() > 1 { return .Err("loop does not support named agents") }
     }
-}
-
-/// Help scanning skips opaque detached values, even for known unported Go flags.
-pub fn loop_flag_takes_value(arg: str) -> bool {
-    if !loop_value_option(arg).is_empty() { return true }
-    match arg {
-        "--done" | "--agent" | "-a" | "--mcp" | "--mcp-config" | "--approval" |
-        "--read-dir" | "--write-dir" | "--shell-allow" | "--max-turns" | "--session-db" |
-        "--cpuprofile" | "--memprofile" => true,
-        _ => false,
+    for name in ["no-session", "no-search"] {
+        if fs.changed(name) && !flag_bool(fs, name) { return .Err("loop requires --no-session and --no-search to be true when specified") }
     }
-}
-
-priv fn loop_uint(value: str) -> Option<u64> {
-    if value.is_empty() { return .None }
-    for i in 0..value.len() {
-        let digit = value.byte(i)
-        if digit < '0' || digit > '9' { return .None }
-    }
-    let parsed = std.num.parse_u64(value) ?? return .None
-    .Some(parsed)
-}
-
-/// Parse and validate all arguments without opening files or reading configuration.
-pub fn loop_args(args: [str]) -> Result<LoopOptions,str> {
-    let opts = LoopOptions {}
-    let literal = false
-    let have_operand = false
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i].clone()
-        i += 1
-        if !literal && arg == "--" {
-            literal = true
-            continue
-        }
-        if literal || !arg.starts_with("-") || arg == "-" {
-            if !literal && arg.starts_with("@") && arg.len() > 1 {
-                return .Err("loop does not support named agents")
-            }
-            if have_operand { opts.prompt.push(" ") }
-            opts.prompt.push(arg)
-            have_operand = true
-            continue
-        }
-
-        let end = arg.len()
-        let flag_end = if arg.starts_with("--") { arg.find("=") ?? end } else {
-            // Only these ASCII short options have a value; don't slice an unknown UTF-8 short option.
-            if arg.byte(1) != 'p' && arg.byte(1) != 'm' {
-                return .Err("unsupported loop option; see term-llm loop --help")
-            }
-            2
-        }
-        let flag = arg[..flag_end].clone()
-        let attached = flag_end < end
-        let value_start = if attached && arg.byte(flag_end) == '=' { flag_end + 1 } else { flag_end }
-        if flag == "--no-session" || flag == "--no-search" {
-            if attached && session.session_bool(arg[value_start..end]) != .Some(true) {
-                return .Err("loop requires --no-session and --no-search to be true when specified")
-            }
-            continue
-        }
-        let option = loop_value_option(flag)
-        if option.is_empty() { return .Err("unsupported loop option; see term-llm loop --help") }
-        let value = if attached { arg[value_start..end].clone() } else {
-            if i == args.len() { return .Err("$option requires a value") }
-            let next = args[i].clone()
-            i += 1
-            next
-        }
-        match option {
-            "--done-file" => {
-                let colon = value.find(":") ?? value.len()
-                if colon == 0 || colon + 1 >= value.len() {
-                    return .Err("--done-file requires a nonempty FILE:TEXT")
-                }
-                opts.done_path = value[..colon].clone()
-                opts.marker = value[colon + 1..].clone()
-            },
-            "--provider" => {
-                let (name, model) = app.ask.split_ask_provider_model(value)
-                if !exec_provider_name_valid(name) || (value.contains(":") && model.is_empty()) {
-                    return .Err("--provider requires PROVIDER[:MODEL]")
-                }
-                opts.provider = value
-            },
-            "--system-message" => opts.system = .Some(value),
-            "--max" => {
-                let maximum = loop_uint(value) ?? 0
-                if maximum == 0 { return .Err("--max must be a positive decimal integer in the unsigned 64-bit range") }
-                opts.maximum = maximum
-            },
-            "--history" => {
-                let history = loop_uint(value) ?? 65
-                if history > 64 { return .Err("--history must be a decimal integer from 0 to 64") }
-                opts.history = history
-            },
-            "--max-output-tokens" => {
-                let tokens = loop_uint(value) ?? std.u64.MAX
-                if tokens > std.i64.MAX.to_u64() {
-                    return .Err("--max-output-tokens must be a nonnegative decimal integer in the signed 64-bit range")
-                }
-                opts.max_output_tokens = tokens.to_i64()
-            },
-            "--tools" => {
-                if value != "none" { return .Err("loop supports only --tools none") }
-            },
-            _ => {},
-        }
-    }
-    if opts.done_path.is_empty() { return .Err("loop requires --done-file FILE:TEXT") }
+    if fs.changed("session-db") { return .Err("loop does not support --session-db") }
+    if fs.changed("tools") && flag_string(fs, "tools") != "none" { return .Err("loop supports only --tools none") }
+    let done = flag_string(fs, "done-file")
+    if !fs.changed("done-file") { return .Err("loop requires --done-file FILE:TEXT") }
+    let colon = done.find(":") ?? done.len()
+    if colon == 0 || colon + 1 >= done.len() { return .Err("--done-file requires a nonempty FILE:TEXT") }
+    opts.done_path = done[..colon].clone()
+    opts.marker = done[colon + 1..].clone()
     if app.ask.input_is_blank(opts.prompt) { return .Err("loop requires a nonblank prompt") }
+    if fs.changed("provider") {
+        let raw = flag_string(fs, "provider")
+        let (name, model) = app.ask.split_ask_provider_model(raw)
+        if !exec_provider_name_valid(name) || (raw.contains(":") && model.is_empty()) { return .Err("--provider requires PROVIDER[:MODEL]") }
+        opts.provider = raw
+    }
+    if fs.changed("system-message") { opts.system = .Some(flag_string(fs, "system-message")) }
+    if fs.changed("max") {
+        let maximum = flag_int(fs, "max")
+        if maximum < 1 { return .Err("--max must be positive") }
+        opts.maximum = maximum.to_u64()
+    }
+    let history = flag_int(fs, "history")
+    if history < 0 || history > 64 { return .Err("--history must be from 0 to 64") }
+    opts.history = history.to_u64()
+    opts.max_output_tokens = flag_int(fs, "max-output-tokens")
+    if opts.max_output_tokens < 0 { return .Err("--max-output-tokens must be nonnegative") }
     .Ok(opts)
+}
+
+priv fn loop_args(args: [str]) -> Result<LoopOptions,str> {
+    let call = test_parse_command("loop", args)?
+    loop_options(call.args, call.flags)
 }
 
 test "loop args mix options and literal operands without rewriting their bytes" {
@@ -150,22 +71,11 @@ test "loop args mix options and literal operands without rewriting their bytes" 
     assert attached.maximum == 10 && attached.history == 0 && attached.max_output_tokens == 0
 }
 
-test "loop help arity only consumes detached option values" {
-    for arg in ["--done-file", "-p", "--provider", "-m", "--system-message", "--tools", "--max", "--history",
-                "--max-output-tokens", "--done", "--agent", "-a", "--session-db"] {
-        assert loop_flag_takes_value(arg)
-    }
-    for arg in ["--done-file=x:y", "--history=", "-m=", "-pollama", "--no-session", "--no-search=false",
-                "--", "-", "question", "--help", "--yolo"] {
-        assert !loop_flag_takes_value(arg)
-    }
-}
-
-test "loop args enforce exact unsigned iteration and signed token limits" {
-    let .Ok(opts) = loop_args(["--done-file=x:y", "prompt", "--max=18446744073709551615", "--history=64",
+test "loop args enforce Go signed iteration and token limits" {
+    let .Ok(opts) = loop_args(["--done-file=x:y", "prompt", "--max=9223372036854775807", "--history=64",
         "--max-output-tokens=9223372036854775807"]) else { assert false; return }
-    assert opts.maximum == std.u64.MAX && opts.history == 64 && opts.max_output_tokens == std.i64.MAX
-    for bad in ["0", "-1", "+1", "1.0", "1e2", "0x1", "1_0", " 1", "18446744073709551616", ""] {
+    assert opts.maximum == std.i64.MAX.to_u64() && opts.history == 64 && opts.max_output_tokens == std.i64.MAX
+    for bad in ["0", "-1", "1.0", "1e2", " 1", "18446744073709551616", ""] {
         assert loop_args(["--done-file=x:y", "prompt", "--max", bad.clone()]).is_err()
     }
     for bad in ["-1", "65", "1.0", "18446744073709551616", ""] {
@@ -193,5 +103,5 @@ test "loop args fail closed before any file or provider activity" {
         assert loop_args(["--done-file=x:y", "prompt", flag.clone()]).is_err()
     }
     assert loop_args(["--done-file=x:y", "prompt", "-p", "--approval"]).is_err()
-    assert loop_args(["--done-file=x:", "--done-file=x:y", "prompt"]).is_err()
+    assert loop_args(["--done-file=x:", "--done-file=x:y", "prompt"]).is_ok()
 }

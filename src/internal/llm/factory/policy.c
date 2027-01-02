@@ -269,6 +269,8 @@ static int keys_are(json_t *object, const char *const *known) {
     json_t *v;
     json_object_foreach(object, key, v) {
         (void)v;
+        // Chooses another provider after a refusal; never changes this one.
+        if (!strcmp(key, "on_refusal")) continue;
         size_t i = 0;
         while (known[i] && strcmp(key, known[i])) ++i;
         if (!known[i]) return 0;

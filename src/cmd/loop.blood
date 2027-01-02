@@ -77,9 +77,10 @@ priv fn loop_stdout(answer: str) -> Result<(),str> needs { std.sys.Stdio } {
 
 priv fn loop_flow(watcher: std.sys.SignalWatcher, opts: LoopOptions, path: str) -> Result<(),str>
 needs { LoopFileNative, config.Yaml, agents.profile.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+        std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     if loop_stop(watcher, opts, 0)? { return .Ok(()) }
-    let route = loop_route(opts, path)?
+    let route = loop_route(opts, path, watcher)?
+    defer { let _ = image.Native.close() }
     let history = LoopHistory { limit: opts.history }
     let maximum = opts.maximum
     let attempted: u64 = 0
@@ -97,11 +98,16 @@ needs { LoopFileNative, config.Yaml, agents.profile.Native, image.Native, render
         let _ = ui.write("[loop] Iteration $number/$maximum\n")?
         if loop_signal(watcher)? { return .Ok(()) }
         let started = std.sys.Clock.now()
-        let turn = loop_turn(watcher, route, prompt)
+        let turn = loop_turn(watcher, mut route, path, prompt)
         let elapsed = std.sys.Clock.now() - started
         match turn {
             .Interrupted => return .Ok(()),
             .Fatal(message) => return .Err(message),
+            .Refused { message } => {
+                if loop_signal(watcher)? { return .Ok(()) }
+                let _ = ui.write("[loop] Iteration $number failed: $message\n")?
+                loop_history_add(mut history, number, elapsed, "FAILED: $message")
+            },
             .Failed => {
                 if loop_signal(watcher)? { return .Ok(()) }
                 let _ = ui.write("[loop] Iteration $number failed: provider request failed\n")?
@@ -126,17 +132,13 @@ needs { LoopFileNative, config.Yaml, agents.profile.Native, image.Native, render
 }
 
 priv fn loop_error(message: str) -> u8 needs { std.sys.Stdio } {
-    let _ = ui.write("term-llm: $message\n")
+    let _ = ui.write("Error: $message\n")
     1
 }
 
-pub fn run_loop(args: [str], path: str) -> u8
+pub fn run_loop(opts: LoopOptions, path: str) -> u8
 needs { LoopFileNative, config.Yaml, agents.profile.Native, mcp.Native, image.Native, render.markdown.Parser, std.sys.Env, std.sys.Fs, std.sys.Net,
-        std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    let opts = match loop_args(args) {
-        .Ok(value) => value,
-        .Err(message) => return loop_error(message),
-    }
+        std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     if !(tools.local_native("child_mode", "{}") is .Ok("parent")) {
         return loop_error("loop requires a top-level invocation")
     }
@@ -171,4 +173,22 @@ test "loop history keeps the newest entries oldest first and formats elapsed sec
     loop_history_add(mut history, 2, 1500000000, "FAILED: provider request failed")
     loop_history_add(mut history, 3, 2500000000, "Output: retained")
     assert loop_history_render(history) == "\n\n## Previous Iterations\n\n### Iteration 2 (2s)\nFAILED: provider request failed\n\n### Iteration 3 (2s)\nOutput: retained\n\n"
+}
+
+priv fn add_loop(mut tree: cli.Tree) {
+    let spec = cli.CommandSpec.new("loop [@agent] <prompt>")
+    spec.short = "Run an autonomous agent loop until completion"
+    spec.long = "Run an agent in a loop until a completion condition is met.\n\nThe agent runs repeatedly with fresh context each iteration. State persists\nin the filesystem - the agent reads/writes files to track progress.\n\nCompletion conditions:\n  --done-file FILE:TEXT  Exit when file contains TEXT\n\nFile expansion:\n  Use {{file.md}} in the prompt to inline file contents. Files are\n  re-read each iteration, so agents can update them for inter-iteration state.\n\nHistory:\n  Use --history N to inject summaries of the last N iterations into the prompt.\n  This helps the agent avoid repeating failed approaches.\n\nExamples:\n  # Run until file contains completion marker\n  term-llm loop --done-file TODO.md:COMPLETE \\\n    \"Implement features in {{TODO.md}}. Mark COMPLETE when done.\""
+    spec.args_rules = [.Minimum(1)]
+    spec.run = "loop"
+    spec.group_id = "core"
+    add_flag(mut spec.local, "done-file", "", "FILE:TEXT - complete when file contains text", .String(""))
+    add_flag(mut spec.local, "max", "", "Maximum number of iterations (0 = unlimited)", .Int(0))
+    add_flag(mut spec.local, "history", "", "Number of iteration summaries to inject into prompt", .Int(0))
+    common_flag(mut spec.local, "provider", 0, "")
+    common_flag(mut spec.local, "system-message", 0, "")
+    common_flag(mut spec.local, "max-output-tokens", 0, "")
+    common_flag(mut spec.local, "tools", 0, "")
+    common_flag(mut spec.local, "no-search", 0, "")
+    let _ = tree.add_command(0, move spec)
 }

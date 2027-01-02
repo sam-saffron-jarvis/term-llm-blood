@@ -121,7 +121,12 @@ static void handle(struct evhttp_request *r, void *opaque) {
     if (!grants)
         return proxy_error(r, 401);
     if (m == EVHTTP_REQ_GET && !strcmp(path, "/_proxy/client/v2/providers")) {
-        json_t *disc = proxy_discovery(p->cfg, grants, p->rev);
+        unsigned caps = 0;
+        for (struct evkeyval *k = h->tqh_first; k; k = k->next.tqe_next)
+            if (!strcasecmp(k->key, PROXY_CAPABILITIES))
+                caps |= proxy_discovery_caps(k->value, strlen(k->value));
+        evhttp_add_header(out, "Vary", PROXY_CAPABILITIES);
+        json_t *disc = proxy_discovery(p->cfg, grants, p->rev, caps);
         json_decref(grants);
         return send_object(r, 200, disc);
     }

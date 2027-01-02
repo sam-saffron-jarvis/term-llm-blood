@@ -108,14 +108,18 @@ def check(binary, root):
     for args in (
         ("--since", "--help"), ("--until", "-h"),
         ("--provider", "--help"), ("-p", "-h"),
-        ("--", "--help"), ("--", "operand"), ("operand",),
-        ("--json", "false"), ("--json=maybe",), ("--include-external=",),
+        ("--json=maybe",), ("--include-external=",),
         ("--breakdown=maybe",), ("--help=maybe",),
         ("--unknown",), ("--model=fixture-direct",), ("--group-by=model",),
         ("--days=7",), ("--daily=false",), ("--copilot-model=fixture-direct",),
-        ("--provider=term-llm:fixture-direct",), ("--session-db=fixture.db",),
+        ("--provider=term-llm:fixture-direct",),
     ):
         failure(*LOCAL, *DATES, *args)
+    # As in Go, extra arguments are ignored.
+    for extra in (("--", "--help"), ("--", "operand"), ("operand",), ("false",)):
+        report(("usage", *LOCAL, *DATES, "--json", *extra), 0.125, 200)
+    report(("usage", *LOCAL, *DATES, "--json", "--session-db=fixture.db"), 0.125, 200)
+    assert not (root / "fixture.db").exists()
     for selector in ((), ("--provider=",), ("--provider=all",), ("-pclaude-code",)):
         diagnostic = failure(*selector, *DATES, "--json")
         assert "local" in diagnostic and "term-llm" in diagnostic, (selector, diagnostic)

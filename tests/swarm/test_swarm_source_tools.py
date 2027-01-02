@@ -38,9 +38,9 @@ def check_ask_state():
     with ask(turns, "--yolo") as run:
         finish(run, 11)
         custom = [row["function"] for row in run.requests[1]["tools"]
-                  if row["function"]["name"] in {"board_read", "bump"}]
-        assert [row["name"] for row in custom] == ["board_read", "bump"], custom
-        assert custom[1]["parameters"] == SCHEMA, custom
+                  if row["function"]["name"] in {"board_read", "board_post", "bump"}]
+        assert [row["name"] for row in custom] == ["board_read", "board_post", "bump"], custom
+        assert custom[2]["parameters"] == SCHEMA, custom
         assert json.loads(result(run.requests[2], "start")) == {"n": 1, "id": "w01"}
         assert "does not match the declared schema" in result(run.requests[3], "invalid")
         assert "abort increment" in result(run.requests[4], "throw")

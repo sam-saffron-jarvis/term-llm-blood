@@ -51,7 +51,7 @@ def roster(count, concurrency, *, override=True):
     agents = [dict(agent='developer', prompt=f'fake worker {i:02}') for i in range(1, count + 1)]
     if override:
         agents[0]['model'] = 'ollama:alternate'
-    return dict(agents=agents, concurrency=concurrency, tools=[], max_turns=1)
+    return dict(agents=agents, concurrency=concurrency, max_turns=1)
 
 
 class Provider:
@@ -206,7 +206,7 @@ class SwarmCodeLifecycle(unittest.TestCase):
                                             'failed': 1} if mixed else {'total': count, 'completed': count}))
         self.assertEqual([m['id'] for m in result['members']], [f'w{i:02}' for i in range(1, count + 1)])
         self.assertEqual(len(set(m['agent_id'] for m in result['members'])), count)
-        self.assertNotIn('board_posts', result)
+        self.assertEqual(result['board_posts'], 0)
         if mixed:
             by_id = {m['agent_id']: m for m in collected}
             self.assertEqual(by_id[result['members'][0]['agent_id']]['output'], 'answer 1')
@@ -229,6 +229,55 @@ class SwarmCodeLifecycle(unittest.TestCase):
 
     def test_developer_host_caps_active_members_at_fifty(self):
         self.run_queue(52, 0, 50)
+
+    def test_parent_board_lists_reads_and_steers_without_replaying_launch(self):
+        result = {}
+        code = """
+const running = swarm.run({label:'Parent steering', concurrency:1, max_turns:3,
+  agents:[{name:'first',agent:'developer',prompt:'fake worker 01'},
+          {name:'second',agent:'developer',prompt:'fake worker 02'}]});
+const [live] = await swarm.list();
+let error;
+try { await swarm.post(live.id, {to:['second','missing'], message:'must not arrive'}); }
+catch (e) { error = [e.code, e.message]; }
+const delivery = await swarm.post(live.id, {to:['second','second'], message:'synthetic steering'});
+const run = await running;
+const page = await swarm.read(run.id, {after:0});
+return {delivery, error, run, page, live};
+"""
+
+        def reply(request, user):
+            if user == PARENT:
+                if not any(m['role'] == 'tool' for m in request['messages']):
+                    return [script(code)]
+                result.update(cell_payload(request))
+                return ['Parent finished.']
+            text = json.dumps(request['messages'])
+            assert 'must not arrive' not in text, request
+            if user == 'fake worker 01':
+                if not any(m['role'] == 'tool' for m in request['messages']):
+                    return [call('board_read', {'after': 1, 'wait_ms': 3000}, 'wait-for-parent')]
+                return ['First worker finished.']
+            assert user == 'fake worker 02', request
+            assert '[Swarm parent: message from the agent that launched you.' in text, request
+            assert 'synthetic steering' in text and 'swarm_message' not in text, request
+            return ['Second worker finished.']
+
+        with Provider(reply) as fixture:
+            fixture.finish()
+        self.assertEqual(result['delivery']['delivery'], {'second': 'queued'})
+        self.assertEqual(result['error'], ['invalid_swarm', 'swarm.post: no member is named "missing"; members are first, second'])
+        self.assertTrue(result['run']['id'].startswith('swarm_'))
+        self.assertEqual(result['run']['board_posts'], 0)
+        self.assertEqual(result['run']['id'], result['live']['id'])
+        self.assertEqual(result['live']['status'], 'running')
+        page = result['page']
+        self.assertEqual(page['status'], 'finished')
+        self.assertEqual(page['post_count'], 1)
+        self.assertEqual(page['posts'], [
+            {'id': result['delivery']['id'], 'from': 'parent', 'agent': '', 'to': ['second'],
+             'message': 'synthetic steering', 'created_at': page['posts'][0]['created_at']},
+        ])
 
     def test_cancel_script_never_launches_waiting_members(self):
         options = roster(20, 1, override=False)

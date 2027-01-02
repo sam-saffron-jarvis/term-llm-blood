@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum config_scalar_kind { DENIED, ID, SUGGESTIONS, TURNS, BOOLEAN };
+enum config_scalar_kind { DENIED, ID, SUGGESTIONS, TURNS, BOOLEAN, REFUSAL };
 
 static bool name_char(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -18,7 +18,7 @@ static enum config_scalar_kind split_key(char *key, config_scalar_key *out) {
     out->part[0] = key;
     for (char *p = key; *p; ++p) {
         if (*p != '.') continue;
-        if (p == out->part[out->count - 1] || !p[1] || out->count == 3) return DENIED;
+        if (p == out->part[out->count - 1] || !p[1] || out->count == 4) return DENIED;
         *p = '\0';
         out->part[out->count++] = p + 1;
     }
@@ -26,11 +26,14 @@ static enum config_scalar_kind split_key(char *key, config_scalar_key *out) {
     const char *root = out->part[0];
     if (out->count == 1) return !strcmp(root, "default_provider") ? ID : DENIED;
     const char *second = out->part[1];
-    if (out->count == 3) {
-        if (strcmp(root, "providers") || strcmp(out->part[2], "model") || strlen(second) > 128)
-            return DENIED;
+    if (out->count >= 3) {
+        if (strcmp(root, "providers") || strlen(second) > 128) return DENIED;
         for (const char *p = second; *p; ++p) if (!name_char(*p)) return DENIED;
-        return ID;
+        if (out->count == 3 && !strcmp(out->part[2], "model")) return ID;
+        if (strcmp(out->part[2], "on_refusal")) return DENIED;
+        if (out->count == 3 || !strcmp(out->part[3], "cyber") || !strcmp(out->part[3], "policy") ||
+            !strcmp(out->part[3], "default")) return REFUSAL;
+        return DENIED;
     }
     if (!strcmp(root, "sessions") && !strcmp(second, "enabled")) return BOOLEAN;
     const bool exec = !strcmp(root, "exec");
@@ -43,7 +46,9 @@ static enum config_scalar_kind split_key(char *key, config_scalar_key *out) {
 
 static bool valid_value(enum config_scalar_kind kind, const char *s, size_t n) {
     if (!n) return false;
-    if (kind == ID) {
+    if (kind == REFUSAL && ((n == 4 && !memcmp(s, "true", 4)) || s[0] == ':' ||
+                           s[n - 1] == ':')) return false;
+    if (kind == ID || kind == REFUSAL) {
         if (n > 256 || s[0] == '-') return false;
         for (size_t i = 0; i < n; ++i) {
             unsigned char c = s[i];
@@ -71,7 +76,7 @@ static void wipe(void *data, size_t len) {
 
 uint64_t term_config_scalar_edit(const uint8_t *path, size_t path_len, const uint8_t *key, size_t key_len,
                        const uint8_t *encoded, size_t encoded_len, uint8_t *out, size_t cap) {
-    char filename[PATH_MAX], key_text[sizeof("providers..model") + 128], scalar[259];
+    char filename[PATH_MAX], key_text[sizeof("providers..on_refusal.default") + 128], scalar[259];
     const bool write_mode = encoded_len != 0;
     if (!path || !path_len || path_len >= sizeof filename || memchr(path, 0, path_len) ||
         !key || !key_len || key_len >= sizeof key_text || memchr(key, 0, key_len) ||
@@ -90,7 +95,7 @@ uint64_t term_config_scalar_edit(const uint8_t *path, size_t path_len, const uin
     if (write_mode) {
         memcpy(scalar, encoded, encoded_len);
         scalar[encoded_len] = '\0';
-        if (kind == ID) {
+        if (kind == ID || (kind == REFUSAL && strcmp(scalar, "false"))) {
             if (encoded_len < 3 || scalar[0] != '"' || scalar[encoded_len - 1] != '"') return 0;
             expected++;
             expected_len -= 2;

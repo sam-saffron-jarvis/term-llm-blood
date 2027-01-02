@@ -51,7 +51,12 @@ priv fn commit(mut s: app.chat.State, move context: Context) -> Result<bool,str>
         return .Err(DISK_ERROR)
     }
     let path = session.session_path(s.session_db)?
-    let packet = std.json.encode(journal_commit_record(s,move context,s.continuity_state.turns))
+    let record = journal_commit_record(s,move context,s.continuity_state.turns)
+    if s.session_provider_changed && s.turn_switch is .Some(change) {
+        record.provider = change.from_provider.clone()
+        record.model = change.from_model.clone()
+    }
+    let packet = std.json.encode(record)
     let result = native("put",path,packet)?
     let saved = std.json.decode<Record>(result) catch { _ => return .Err(DISK_ERROR) }
     if saved.id != s.session_id || saved.nonce.len() != 32 || saved.turns != s.continuity_state.turns {
@@ -90,6 +95,8 @@ priv struct JournalPreparePacket {
     user_text: str,
     assistant_text: str,
     tools: Vec<str>,
+    @std.Json(omit_empty)
+    model_switch: str = "",
 }
 
 // Stale editors cannot silently overwrite a newer compacted working set, or
@@ -99,8 +106,12 @@ pub fn current(s: app.chat.State) -> bool needs { session.Native, std.sys.Env } 
     if s.continuity_state.nonce.is_empty() { return s.session_id.is_empty() }
     let .Ok(path) = session.session_path(s.session_db) else { return false }
     let .Ok(.Some(saved)) = load(path,s.session_id) else { return false }
-    saved.nonce == s.continuity_state.nonce && saved.turns == s.continuity_state.turns && saved.owner == s.continuity_state.owner &&
-        saved.root == s.continuity_state.root && saved.provider == s.provider && saved.model == s.model
+    let route = (saved.provider == s.provider && saved.model == s.model) ||
+        (s.session_provider_changed && (if s.turn_switch is .Some(change) {
+            saved.provider == change.from_provider && saved.model == change.from_model
+        } else { false }))
+    route && saved.nonce == s.continuity_state.nonce && saved.turns == s.continuity_state.turns && saved.owner == s.continuity_state.owner &&
+        saved.root == s.continuity_state.root
 }
 
 // Compute only the successor ledger. Before the exact transcript append,
@@ -133,7 +144,8 @@ needs { session.Native, std.sys.Env } {
     let last = s.history.len() - 1
     let seq = s.continuity_state.turns + 1
     let user = safe_text(line)
-    let assistant = if exclude { SAFE_OMITTED } else { safe_text(s.history[last].text) }
+    let assistant = if s.history[last].failed { session.REFUSAL_NO_ANSWER }
+        else if exclude { SAFE_OMITTED } else { safe_text(s.history[last].text) }
     let next = s.continuity_state.working.clone()
     if !exclude {
         next.turns.push(Turn { seq, user: user.clone(), assistant: assistant.clone(), rounds: s.continuity_state.pending.clone() })
@@ -143,14 +155,14 @@ needs { session.Native, std.sys.Env } {
     let path = session.session_path(s.session_db)?
     let start = if seq == 1 { s.developer_context.start.clone() } else { "" }
     let packet = session.save_packet(path,s.session_id,"chat",s.provider,s.model,user,assistant,s.session_tools.view_of(),
-        false, 0, 0, false, "", start)?
+        s.turn_switch.is_some(), 0, 0, false, "", start, s.turn_switch)?
     // Stage the exact normalized append and successor context before touching
     // the transcript. A cold reader can distinguish both sides of this gap.
     let successor = journal_commit_record(s,fitted.clone(),seq)
     successor.events = journal_settled_events(s.continuity_state,before,exclude)?
     let prepared = native("prepare",path,std.json.encode(JournalPreparePacket {
         record: move successor, previous_events: s.continuity_state.events.clone(), user_text: packet.user_text.clone(),
-        assistant_text: packet.assistant_text.clone(), tools: packet.tools.clone(),
+        assistant_text: packet.assistant_text.clone(), tools: packet.tools.clone(), model_switch: packet.model_switch.clone(),
     }))?
     let staged = std.json.decode<Record>(prepared) catch { _ => return .Err(DISK_ERROR) }
     if staged.id != s.session_id || staged.turns != seq || staged.nonce.len() != 32 { return .Err(DISK_ERROR) }

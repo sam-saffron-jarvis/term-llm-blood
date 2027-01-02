@@ -284,10 +284,10 @@ def main():
         db = gpt.root / "history-switch.db"
         # Alpha (#1) has three completed prompts; beta (#2) has two.
         ask(gpt, db, ALPHA[0], ALPHA_REPLIES[0])
-        ask(gpt, db, ALPHA[1], ALPHA_REPLIES[1], "-r#1")
-        ask(gpt, db, ALPHA[2], ALPHA_REPLIES[2], "-r#1")
+        ask(gpt, db, ALPHA[1], ALPHA_REPLIES[1], "-r=#1")
+        ask(gpt, db, ALPHA[2], ALPHA_REPLIES[2], "-r=#1")
         ask(gpt, db, BETA[0], BETA_REPLIES[0])
-        ask(gpt, db, BETA[1], BETA_REPLIES[1], "-r#2")
+        ask(gpt, db, BETA[1], BETA_REPLIES[1], "-r=#2")
         assert len(gpt.requests) == 5, gpt.requests
         seeded = rows(gpt, db)
         assert [number for number, _ in seeded] == [2, 1], seeded

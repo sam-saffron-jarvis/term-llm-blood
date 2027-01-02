@@ -47,7 +47,7 @@ static char *put(char *dst, const char *data, size_t len) {
 
 bool config_scalar_patch(const char *data, size_t len, const config_scalar_key *key, const config_scalar_site *site,
                const char *encoded, char **result, size_t *result_len) {
-    if (len > CONFIG_SCALAR_LIMIT || !key->count || key->count > 3 ||
+    if (len > CONFIG_SCALAR_LIMIT || !key->count || key->count > 4 ||
         site->start > site->end || site->end > len) return false;
 
     size_t at = site->start, end = site->end, depth = site->depth;
@@ -99,7 +99,7 @@ bool config_scalar_patch(const char *data, size_t len, const config_scalar_key *
         }
     }
 
-    size_t lengths[3];
+    size_t lengths[4];
     for (size_t i = depth; i < key->count; ++i) {
         size_t n = strlen(key->part[i]);
         if (n == 0 || n > 128) return false;
@@ -110,7 +110,7 @@ bool config_scalar_patch(const char *data, size_t len, const config_scalar_key *
         }
         lengths[i] = n;
         inserted += n + 2; /* key and ": " */
-        if (i == 1 && key->count == 3) inserted += 2; /* quoted provider name */
+        if (i == 1 && key->count >= 3) inserted += 2; /* quoted provider name */
         if (i + 1 < key->count) inserted += 2; /* braces around next path component */
     }
 
@@ -124,7 +124,7 @@ bool config_scalar_patch(const char *data, size_t len, const config_scalar_key *
     if (leading_break) dst = put(dst, newline, nl);
     for (size_t i = depth; i < key->count; ++i) {
         /* Provider names can look like YAML booleans, numbers, or punctuation. */
-        bool quote = i == 1 && key->count == 3;
+        bool quote = i == 1 && key->count >= 3;
         if (quote) *dst++ = '"';
         dst = put(dst, key->part[i], lengths[i]);
         if (quote) *dst++ = '"';

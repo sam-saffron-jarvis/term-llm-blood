@@ -64,6 +64,7 @@ def check(exe):
             ("--json", "--only=config"),
             ("--verbose", "--skip-deferred", "--json", "--only", "config"),
             ("--only=config", "-v", "--json", "--skip-deferred"),
+            ("--only=config", "--json", "--skip-deferred=false"),
         ):
             result = cli(*args)
             assert result.returncode == 0 and result.stderr == "", result
@@ -83,8 +84,11 @@ def check(exe):
         for scope in (INPUT, "db", "config,mcp", f"config,{INPUT}"):
             rejected(("--json", "--only", scope))
             rejected(("--json", f"--only={scope}"))
-        for extra in ("--fix", "--yes", "-y", "--skip-deferred=false", f"--{INPUT}", INPUT):
-            rejected(("--json", "--only=config", extra), extra)
+        for extra in ("--fix", "--yes", "-y", f"--unsupported={INPUT}"):
+            rejected(("--json", "--only=config", extra), INPUT)
+        # As in Go, an extra argument is ignored.
+        result = cli("--json", "--only=config", INPUT)
+        assert result.returncode == 0 and json.loads(result.stdout) == REPORT and INPUT not in result.stderr, result
         rejected(("--only=config", "--only", "mcp"))
 
         for path, expected in before.items():

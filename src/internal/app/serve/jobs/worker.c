@@ -152,7 +152,14 @@ static int legacy_config(json_t *opts) {
             return 0;
     }
     const char *provider = js_text(opts, "provider");
-    return !*provider || !strcmp(provider, "ollama");
+    size_t len = strlen(provider);
+    if (len > 128) return 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = provider[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              (i && (c == '-' || c == '_')))) return 0;
+    }
+    return !len || len == json_string_length(json_object_get(opts, "provider"));
 }
 
 /* The tools implementation also checks overlap with the live store path,
@@ -204,15 +211,19 @@ static int launch(sqlite3 *db, json_t *job, const char *cfg, const struct web_sc
             if (input < 0 || named_job_worker_pipe(events))
                 goto done;
         } else {
-            const char *m = js_text(opts, "model");
+            const char *m = js_text(opts, "model"), *provider = js_text(opts, "provider");
             if (!legacy_config(opts) || strlen(m) > 470)
                 return -1;
-            snprintf(model, sizeof model, "ollama%s%s", *m ? ":" : "", m);
+            if (!*provider) provider = "ollama";
+            int n = snprintf(model, sizeof model, "%s%s%s", provider, *m ? ":" : "", m);
+            if (n < 0 || (size_t)n >= sizeof model) return -1;
             char *a[] = {"term-llm",
                          "ask",
                          "--text",
                          "--no-spinner",
                          "--no-session",
+                         "--tools=none",
+                         "--no-search",
                          "-p",
                          model,
                          "--",

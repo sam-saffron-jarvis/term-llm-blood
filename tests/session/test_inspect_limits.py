@@ -19,7 +19,7 @@ ROW_LIMIT = 4096
 TEXT_LIMIT = 16 * 1024
 MARKER_LIMIT = 64
 WIRE_LIMIT = 8 * 1024 * 1024
-GENERIC = b"term-llm: session storage unavailable\n"
+GENERIC = b"Error: session storage unavailable\n"
 CONTROL = ("The control question.", "The control answer.")
 NAMES = {
     1: "OrchardControl",

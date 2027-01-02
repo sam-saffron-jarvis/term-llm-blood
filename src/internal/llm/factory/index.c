@@ -159,6 +159,10 @@ static int index_fast_target(json_t *entry, json_t *block, const ProviderSpec *s
 // Expose only bounded identifiers from the configured catalog to the picker.
 static void index_model_controls(json_t *entry, json_t *block)
 {
+    const char *display = index_string(json_object_get(block, "display_name"), 256);
+    if (display && *display) json_object_set_new(entry, "display_name", json_string(display));
+    const char *account = index_string(json_object_get(block, "account"), 256);
+    if (account && *account) json_object_set_new(entry, "account", json_string(account));
     const char *tier = index_string(json_object_get(block, "service_tier"), 64);
     if (tier && *tier) {
         bool token = true;
@@ -191,6 +195,73 @@ static void index_model_controls(json_t *entry, json_t *block)
     }
     if (json_object_size(efforts)) json_object_set_new(entry, "model_efforts", efforts); else json_decref(efforts);
     if (json_array_size(aliases)) json_object_set_new(entry, "model_aliases", aliases); else json_decref(aliases);
+}
+
+static bool refusal_rules(json_t *root)
+{
+    const char *name;
+    json_t *block, *row;
+    json_object_foreach(json_object_get(root, "providers"), name, block) {
+        (void)name;
+        if (json_object_get(block, "on_refusal")) return true;
+        size_t i;
+        json_array_foreach(json_object_get(block, "models"), i, row)
+            if (json_object_get(row, "on_refusal")) return true;
+    }
+    return json_string_length(json_object_get(json_object_get(root, "proxy"), "url")) > 0;
+}
+
+static bool index_env_set(const char *name)
+{
+    const char *value = getenv(name);
+    size_t width;
+    while (value && (width = provider_go_space((const unsigned char *)value)) != 0) value += width;
+    return value && *value;
+}
+
+// What config/on_refusal.blood needs to check and choose a handover target.
+// Left out of the index unless some provider can hand over.
+static int index_refusal(json_t *root, json_t *entry, const char *name, json_t *block)
+{
+    const ProviderSpec *builtin = provider_spec(name);
+    json_t *rows = json_array(), *info = json_pack("{s:b,s:b,s:s,s:s,s:b,s:o*}",
+        "declared", block != NULL,
+        "proxied", json_string_length(json_object_get(json_object_get(root, "proxy"), "url")) ||
+                   json_string_length(json_object_get(json_object_get(block, "proxy"), "url")),
+        "discovery", index_string(json_object_get(root, "provider_discovery"), 64) ?
+                     json_string_value(json_object_get(root, "provider_discovery")) : "",
+        "env", builtin && builtin->env ? builtin->env : "",
+        "env_set", builtin && builtin->env && index_env_set(builtin->env), "models", rows);
+    if (!info) return -1;
+    json_t *global = json_object_get(root, "proxy");
+    if (json_string_length(json_object_get(global, "url")) && json_string_length(json_object_get(global, "token")))
+        json_object_set_new(info, "global", json_true());
+    if (json_object_get(block, "models")) json_object_set_new(info, "local_models", json_true());
+    if (json_object_get(block, "model")) json_object_set_new(info, "local_model", json_true());
+    json_t *rule = json_object_get(block, "on_refusal"), *row;
+    if (rule && !json_is_null(rule)) json_object_set(info, "rule", rule);
+    size_t i;
+    json_array_foreach(json_object_get(block, "models"), i, row) {
+        if (i >= INDEX_MODELS_MAX) break;
+        if (json_is_string(row)) {
+            const char *id = index_model(row);
+            if (id && json_array_append_new(rows, json_pack("{s:s,s:s,s:[],s:b}", "id", id, "alias", "", "efforts", "simple", 1))) {
+                json_decref(info);return -1;
+            }
+            continue;
+        }
+        if (!json_is_object(row)) continue;
+        const char *id = index_model(json_object_get(row, "id")), *alias = index_model(json_object_get(row, "alias"));
+        json_t *efforts = json_array(), *value;
+        size_t j;
+        json_array_foreach(json_object_get(row, "reasoning_efforts"), j, value)
+            if (index_string(value, 24)) json_array_append(efforts, value);
+        json_t *item = json_pack("{s:s,s:s,s:o}", "id", id ? id : "", "alias", alias ? alias : "", "efforts", efforts);
+        rule = json_object_get(row, "on_refusal");
+        if (item && rule && !json_is_null(rule)) json_object_set(item, "rule", rule);
+        if (json_array_append_new(rows, item)) { json_decref(info); return -1; }
+    }
+    return json_object_set_new(entry, "refusal", info);
 }
 
 static int index_add(json_t *index, const char *name, json_t *block, const ProviderSpec *spec,
@@ -280,6 +351,12 @@ json_t *provider_index(json_t *root)
             json_array_foreach(scope,i,v)if(json_is_string(v)&&!strcmp(json_string_value(v),key))listed=1;
             if(names?listed:!listed)json_object_set_new(item,"configured",json_true());
         }
+    }
+    if (refusal_rules(root)) {
+        const char *name;
+        json_t *entry;
+        json_object_foreach(index, name, entry)
+            if (index_refusal(root, entry, name, json_object_get(providers, name))) goto fail;
     }
     return index;
 

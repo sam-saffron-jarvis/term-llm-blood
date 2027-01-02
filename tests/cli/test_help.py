@@ -14,9 +14,9 @@ TIMEOUT = 5
 HELP_TOPICS = {
     "ask": (b"--tools", b"read_file", b"--max-turns"),
     "exec": (b"--print-only", b"--auto-pick", b"--provider"),
-    "config": (b"show", b"example"),
-    "agents": (b"agents show NAME", b"--user"),
-    "skills": (b"skills show NAME", b"--user"),
+    "config": (b"Print configuration file path", b"Set a configuration value"),
+    "agents": (b"agents show reviewer", b"--user"),
+    "skills": (b"skills show commit-message", b"--user"),
     "version": (),
 }
 
@@ -68,7 +68,7 @@ class HelpTests(unittest.TestCase):
         help_text = self.stdout("--help")
         self.assertEqual(self.stdout("-h"), help_text)
         self.assertEqual(self.stdout("help"), help_text)
-        for token in (b"usage", b"term-llm", b"--config", b"--version", b"ask", b"exec", b"config"):
+        for token in (b"usage", b"term-llm", b"--version", b"ask", b"exec", b"config"):
             with self.subTest(token=token):
                 self.assertIn(token, help_text.lower())
 
@@ -83,46 +83,26 @@ class HelpTests(unittest.TestCase):
                 self.assertIn(topic.encode(), help_text)
                 for token in tokens:
                     self.assertIn(token, help_text)
-        self.assertIn(b"term-llm help [command]", self.stdout("help", "help"))
+        self.assertEqual(self.stdout("help", "config", "set"), self.stdout("config", "set", "--help"))
+        self.assertEqual(self.stdout("help", "-h"), root)
+        self.assertNotIn(b"--config", root)
+        self.assertNotIn(b"\n  db ", root)
 
-    def test_ask_help_documents_supported_flags_and_local_limits(self):
+    def test_ask_help_documents_go_flag_types_and_supported_surface(self):
         help_text = self.stdout("ask", "--help")
         for token in (
-            b"-p, --provider ollama[:MODEL]",
-            b"-m, --system-message TEXT",
-            b"-f, --file PATH[:RANGE]",
-            b"repeatable",
-            b"-t, --text",
-            b"--porcelain",
-            b"without tool status lines",
-            b"--json",
-            b"newline-delimited JSON events on stdout",
-            b"--timeout DURATION",
-            b"0 disables it",
-            b"--max-turns",
-            b"--max-output-tokens",
-            b"--tools read_file",
-            b"off by default",
-            b"--trace",
-            b"--no-search",
-            b"--no-web-fetch",
-            b"plain text when redirected",
-            b"512 KiB total",
-            b"no globs or clipboard input",
-            b"notes.txt:10-20",
-            b"notes.txt:10- (through EOF)",
-            b"notes.txt:-20",
-            b"20 MiB",
-            b"--resume",
-            b"--agent",
-            b"--skills",
+            b"-p, --provider string", b"-m, --system-message string", b"-f, --file strings",
+            b"-t, --text", b"--porcelain", b"without tool status lines", b"--json",
+            b"Emit JSONL event stream on stdout", b"--timeout duration", b"--max-turns",
+            b"--max-output-tokens", b"--tools string", b"--no-search", b"--no-web-fetch",
+            b"main.go:11-22", b"--resume", b"--agent", b"--skills", b"Global Flags:",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, help_text)
-        for unsupported in (b"--search", b"--progressive"):
+        for unsupported in (b"--progressive ", b"--no-spinner", b"--trace"):
             with self.subTest(unsupported=unsupported):
                 self.assertNotIn(unsupported, help_text)
-        invalid = self.run_cli("ask", "--resume=#1", "question")
+        invalid = self.run_cli("ask", "--no-session", "--resume=#1", "question")
         self.assert_failed(invalid)
         self.assertIn(b"session storage is disabled; cannot resume", invalid.stderr)
         for args, diagnostic in [(("--agent",), b"flag needs an argument"),
@@ -134,16 +114,9 @@ class HelpTests(unittest.TestCase):
     def test_exec_help_documents_interactive_controls_and_safety(self):
         help_text = self.stdout("exec", "--help")
         for token in (
-            b"Up/Down or k/j",
-            b"Approve the highlighted command",
-            b"Show information about the highlighted command",
-            b"q, Esc, Ctrl+C",
-            b"something else...",
-            b"TERM=dumb", b"PgUp/PgDn",
-            b"with y to run the chosen command",
-            b"A pipe is not approval.",
-            b"TERM_LLM_ALLOW_AUTORUN=1",
-            b"--print-only never runs a command",
+            b"shows an interactive selection UI", b"execute the highest-likelihood suggestion",
+            b"TERM_LLM_ALLOW_AUTORUN=1", b"--print-only or --auto-pick explicitly",
+            b"Print command instead of executing",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, help_text)
@@ -151,7 +124,7 @@ class HelpTests(unittest.TestCase):
     def test_version_aliases(self):
         version = self.stdout("--version")
         self.assertEqual(self.stdout("version"), version)
-        self.assertIn(b"blood", version.lower())
+        self.assertEqual(version, b"term-llm version blood (commit: 0fe3a3ca3, built: unknown)\n")
 
     def test_unknown_command_and_help_topic(self):
         unknown = "unsupported-help-test-command"

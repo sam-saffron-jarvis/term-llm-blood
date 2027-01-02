@@ -442,8 +442,7 @@ static JSValue cm_native_call(JSContext *ctx, JSValueConst this_value,
     char packet[CM_MAX_REQUEST];
     uint32_t id = rpc->sent + 1;
     int prefix = -1;
-    const bool typed = rpc->bridged && name_len == sizeof(CM_RPC_SWARM) - 1 &&
-                       !strcmp(name, CM_RPC_SWARM);
+    const bool typed = rpc->bridged && cm_rpc_swarm_op(name, name_len);
     if (cm_tool_name(rpc, name, name_len))
         prefix = snprintf(packet, sizeof(packet), "Q{\"id\":%u,\"name\":\"%s\",\"arguments\":", (unsigned)id, name);
     JS_FreeCString(ctx, name);

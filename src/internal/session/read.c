@@ -396,7 +396,7 @@ static void inspect_paste_sql(sqlite3_context *ctx, int argc, sqlite3_value **ar
     "'I''ve reviewed the context summary. I''ll continue from where we left off.')"
 #define INSPECT_USER_VISIBLE "(NOT " INSPECT_COMPACTION_SUMMARY " AND " \
     "NOT EXISTS (SELECT 1 FROM json_each(" INSPECT_PARTS ") p WHERE " INSPECT_TYPE " " \
-    "IN ('goal_steering','stall_guard_nudge','job_notification')) AND " \
+    "IN ('goal_steering','stall_guard_nudge','job_notification','swarm_message')) AND " \
     "NOT EXISTS (SELECT 1 FROM (SELECT " INSPECT_RAW_TEXT " AS raw) WHERE " \
     "blood_is_handover(raw) OR " \
     /* Go's persisted ContextContinuationPrompt, not the transient brief request. */ \

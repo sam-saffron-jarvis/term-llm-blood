@@ -136,7 +136,7 @@ def check(binary, root, server):
 
     result = ask("--stats=invalid", valid=False)
     assert not result.stdout, result.stdout
-    assert "invalid boolean" in result.stderr and "--stats" in result.stderr, result.stderr
+    assert "strconv.ParseBool" in result.stderr and "--stats" in result.stderr, result.stderr
 
 
 if __name__ == "__main__":

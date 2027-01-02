@@ -142,7 +142,13 @@ uint64_t term_swarm(const uint8_t *op, size_t op_len, const uint8_t *payload,
         ((parent_active && !slot) ||
          (child_checked && slot && slot <= SWARM_SLOTS && build_team_board_allowed(true))))
         return sw_board_post(board_fd, slot, payload, len, out, cap);
-    if (is(op, op_len, "board_read") && !len && child_checked && board_fd >= 0 && build_team_board_allowed(false))
-        return sw_board_read(board_fd, slot, out, cap);
+    if (op_len == 1 && board_fd >= 0) {
+        if ((*op == 'y' && ((parent_active && len) || (child_checked && !len))) ||
+            (*op == 'F' && parent_active && !len) ||
+            (child_checked && ((*op == 'P' && slot && slot <= SWARM_SLOTS && build_team_board_allowed(true)) ||
+              (*op == 'r' && len <= 3 && build_team_board_allowed(false)) ||
+              ((*op == 't' || *op == 'T' || *op == 'F') && !len && build_team_board_allowed(false)))))
+            return term_swarm_board(op, op_len, board_fd, payload, len, slot, out, cap);
+    }
     return sw_error("invalid native swarm operation", out, cap);
 }

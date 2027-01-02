@@ -9,6 +9,7 @@
 // Ordinary callable identifier, not an authority check. The caller must also
 // require exact membership in the cell's roster and the live policy grant.
 bool cm_rpc_name(const char *name, size_t len);
+bool cm_rpc_swarm_op(const char *name, size_t len);
 bool cm_rpc_request_name(const char *name, size_t len); // also admits CM_RPC_SWARM
 
 // Interactive variant of cm_request: same tag, JSON shape, byte/depth and sequence

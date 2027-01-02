@@ -28,9 +28,10 @@
     "m.sequence - EXISTS(SELECT 1 FROM main.messages h WHERE h.session_id" binary "=m.session_id AND " \
     "h.sequence=0 AND h.role" binary "='system') " \
     "- (SELECT count(*) FROM main.messages d WHERE d.session_id" binary "=m.session_id " \
-    "AND d.sequence>=0 AND d.sequence<m.sequence AND " SESSION_START_ROW("d") ") " \
+    "AND d.sequence>=0 AND d.sequence<m.sequence AND (" SESSION_START_ROW("d") \
+    " OR " SESSION_REFUSAL_ROW("d") ")) " \
     "AS sequence FROM main.messages m WHERE NOT(m.sequence=0 AND m.role" binary "='system') " \
-    "AND NOT " SESSION_START_ROW("m") filter
+    "AND NOT " SESSION_START_ROW("m") " AND NOT coalesce(" SESSION_REFUSAL_ROW("m") ",0)" filter
 
 /* A dense even-length sequence plus the role check guarantees complete pairs. */
 #define SESSION_ROWS(binary, filter, extra)                                       \
@@ -119,9 +120,10 @@ static bool valid_tool_ident(const char *name, size_t n) {
 
 /* Project settled Go v87 sessions that include tool calls + tool results,
  * reasoning parts, compaction, or web origin so CLI resume/continue works
- * interchangeably across Go and Blood while still refusing pending tool calls. */
-static int project_rich_go_sessions(sqlite3 *db) {
-    static const char sess_sql[] =
+ * interchangeably across Go and Blood while still refusing pending tool calls.
+ * When only_id is non-NULL, only that single session is considered. */
+static int project_rich_go_sessions(sqlite3 *db, const char *only_id) {
+    static const char sess_all_sql[] =
         "SELECT s.number,s.id,"
         "CASE WHEN s.mode COLLATE BINARY IN ('ask','chat','exec') THEN s.mode ELSE 'chat' END,"
         "coalesce(nullif(s.provider_key COLLATE BINARY,''),s.provider),"
@@ -129,6 +131,17 @@ static int project_rich_go_sessions(sqlite3 *db) {
         "coalesce(s.name,''),coalesce(s.compaction_seq,0) "
         "FROM main.sessions s "
         "WHERE s.number>0 AND typeof(s.number)='integer' AND coalesce(s.archived,0)=0 "
+        "AND s.parent_id IS NULL AND typeof(s.id)='text' AND length(CAST(s.id AS BLOB))=32 "
+        "AND db_timestamp(s.created_at) IS NOT NULL AND db_timestamp(s.updated_at) IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM temp.blood_sessions b WHERE b.number=s.number)";
+    static const char sess_one_sql[] =
+        "SELECT s.number,s.id,"
+        "CASE WHEN s.mode COLLATE BINARY IN ('ask','chat','exec') THEN s.mode ELSE 'chat' END,"
+        "coalesce(nullif(s.provider_key COLLATE BINARY,''),s.provider),"
+        "s.model,db_timestamp(s.created_at),db_timestamp(s.updated_at),"
+        "coalesce(s.name,''),coalesce(s.compaction_seq,0) "
+        "FROM main.sessions s "
+        "WHERE s.id=?1 AND s.number>0 AND typeof(s.number)='integer' AND coalesce(s.archived,0)=0 "
         "AND s.parent_id IS NULL AND typeof(s.id)='text' AND length(CAST(s.id AS BLOB))=32 "
         "AND db_timestamp(s.created_at) IS NOT NULL AND db_timestamp(s.updated_at) IS NOT NULL "
         "AND NOT EXISTS (SELECT 1 FROM temp.blood_sessions b WHERE b.number=s.number)";
@@ -148,7 +161,8 @@ static int project_rich_go_sessions(sqlite3 *db) {
 
     sqlite3_stmt *sq = NULL, *mq = NULL, *is = NULL, *in = NULL, *it = NULL;
     int rc = -1;
-    if (sqlite3_prepare_v2(db, sess_sql, -1, &sq, NULL) != SQLITE_OK ||
+    if (sqlite3_prepare_v2(db, only_id ? sess_one_sql : sess_all_sql, -1, &sq, NULL) != SQLITE_OK ||
+        (only_id && sqlite3_bind_text(sq, 1, only_id, -1, SQLITE_STATIC) != SQLITE_OK) ||
         sqlite3_prepare_v2(db, msg_sql, -1, &mq, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(db, ins_sess, -1, &is, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(db, ins_name, -1, &in, NULL) != SQLITE_OK ||
@@ -358,11 +372,172 @@ done:
     return rc;
 }
 
+static int populate_one_projected(sqlite3 *db, const char *sid, bool binary, bool *non_int) {
+    *non_int = false;
+    if (db_exec(db, "CREATE TEMP TABLE IF NOT EXISTS db_one_proj("
+                    "session_id TEXT,role TEXT,parts TEXT,compaction_tail INTEGER,sequence INTEGER);"
+                    "CREATE INDEX IF NOT EXISTS temp.idx_one_proj ON db_one_proj(session_id,sequence);"
+                    "DELETE FROM temp.db_one_proj;"))
+        return -1;
+
+    const char *sys_sql = binary
+        ? "SELECT EXISTS(SELECT 1 FROM main.messages WHERE session_id COLLATE BINARY=?1 "
+          "AND sequence=0 AND role COLLATE BINARY='system')"
+        : "SELECT EXISTS(SELECT 1 FROM main.messages WHERE session_id=?1 "
+          "AND sequence=0 AND role='system')";
+    const char *msg_sql = binary
+        ? "SELECT m.role,m.parts,m.compaction_tail,m.sequence,"
+          "(m.sequence=0 AND m.role COLLATE BINARY='system')," SESSION_START_ROW("m") " OR " SESSION_REFUSAL_ROW("m") " "
+          "FROM main.messages m WHERE m.session_id COLLATE BINARY=?1 ORDER BY m.sequence"
+        : "SELECT m.role,m.parts,m.compaction_tail,m.sequence,"
+          "(m.sequence=0 AND m.role='system')," SESSION_START_ROW("m") " OR " SESSION_REFUSAL_ROW("m") " "
+          "FROM main.messages m WHERE m.session_id=?1 ORDER BY m.sequence";
+    static const char ins_sql[] =
+        "INSERT INTO temp.db_one_proj(session_id,role,parts,compaction_tail,sequence) "
+        "VALUES(?1,?2,?3,?4,?5)";
+
+    sqlite3_stmt *sq = NULL, *mq = NULL, *iq = NULL;
+    int rc = -1;
+    sqlite3_int64 has_sys = 0;
+    if (sqlite3_prepare_v2(db, sys_sql, -1, &sq, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(sq, 1, sid, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_step(sq) != SQLITE_ROW)
+        goto done;
+    has_sys = sqlite3_column_int64(sq, 0) ? 1 : 0;
+    sqlite3_finalize(sq);
+    sq = NULL;
+
+    if (sqlite3_prepare_v2(db, msg_sql, -1, &mq, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(mq, 1, sid, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_prepare_v2(db, ins_sql, -1, &iq, NULL) != SQLITE_OK)
+        goto done;
+
+    bool have_prev = false;
+    sqlite3_int64 prev_seq = 0, starts_before = 0, starts_at = 0;
+    int step;
+    while ((step = sqlite3_step(mq)) == SQLITE_ROW) {
+        if (sqlite3_column_type(mq, 3) != SQLITE_INTEGER) {
+            *non_int = true;
+            rc = 0;
+            goto done;
+        }
+        sqlite3_int64 seq = sqlite3_column_int64(mq, 3);
+        int is_sys = sqlite3_column_int(mq, 4);
+        int is_start = sqlite3_column_int(mq, 5);
+        if (!have_prev || seq != prev_seq) {
+            starts_before += starts_at;
+            starts_at = 0;
+            prev_seq = seq;
+            have_prev = true;
+        }
+        if (is_start) {
+            if (seq >= 0)
+                starts_at++;
+            continue;
+        }
+        if (is_sys)
+            continue;
+        sqlite3_reset(iq);
+        if (sqlite3_bind_text(iq, 1, sid, -1, SQLITE_STATIC) != SQLITE_OK ||
+            sqlite3_bind_value(iq, 2, sqlite3_column_value(mq, 0)) != SQLITE_OK ||
+            sqlite3_bind_value(iq, 3, sqlite3_column_value(mq, 1)) != SQLITE_OK ||
+            sqlite3_bind_value(iq, 4, sqlite3_column_value(mq, 2)) != SQLITE_OK ||
+            sqlite3_bind_int64(iq, 5, seq - has_sys - starts_before) != SQLITE_OK ||
+            sqlite3_step(iq) != SQLITE_DONE)
+            goto done;
+    }
+    if (step == SQLITE_DONE)
+        rc = 0;
+done:
+    sqlite3_finalize(iq);
+    sqlite3_finalize(mq);
+    sqlite3_finalize(sq);
+    return rc;
+}
+
+int db_session_rows_for_id(sqlite3 *db, const char *sid) {
+    if (!sid || !*sid)
+        return 0;
+    sqlite3_stmt *chk = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM temp.blood_sessions WHERE id=?1", -1, &chk, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(chk, 1, sid, -1, SQLITE_STATIC) != SQLITE_OK) {
+        sqlite3_finalize(chk);
+        return -1;
+    }
+    int already = sqlite3_step(chk);
+    sqlite3_finalize(chk);
+    if (already == SQLITE_ROW)
+        return 0;
+    if (already != SQLITE_DONE)
+        return -1;
+
+    bool non_int = false;
+    if (populate_one_projected(db, sid, false, &non_int))
+        return -1;
+
+    int inserted = 0;
+    if (!non_int) {
+        static const char one_sess_sql[] =
+            "INSERT OR IGNORE INTO temp.blood_sessions(number,id,mode,provider,model,created_at,updated_at) "
+            "SELECT "
+            "s.number,s.id,coalesce(s.mode,'chat'),coalesce(nullif(s.provider_key,''),s.provider),s.model,"
+            "db_timestamp(s.created_at),db_timestamp(s.updated_at) FROM main.sessions s "
+            "WHERE s.id=?1 AND s.number>0 AND typeof(s.number)='integer' AND coalesce(s.archived,0)=0 "
+            "AND coalesce(s.mode,'chat') IN ('ask','chat','exec') "
+            "AND db_timestamp(s.created_at) IS NOT NULL AND db_timestamp(s.updated_at) IS NOT NULL "
+            "AND ((s.mode='chat' AND s.origin='tui' AND s.provider_key=s.provider "
+            "AND s.user_turns=0 AND s.transcript_rev=0 AND NOT EXISTS "
+            "(SELECT 1 FROM main.messages m WHERE m.session_id=s.id AND NOT " SESSION_START_ROW("m") ")) "
+            "OR EXISTS (SELECT count(*) FROM temp.db_one_proj m WHERE m.session_id=s.id "
+            "HAVING count(*)>0 AND count(*)%2=0 AND min(m.sequence)=0 "
+            "AND max(m.sequence)=count(*)-1 AND sum(CASE "
+            "WHEN typeof(m.sequence)<>'integer' OR coalesce(m.compaction_tail,0)<>0 "
+            "OR m.role IS NOT (CASE WHEN m.sequence%2=0 THEN 'user' ELSE 'assistant' END) "
+            "THEN 1 ELSE " BAD_PARTS("") " END)=0))";
+        static const char one_name_sql[] =
+            "INSERT OR IGNORE INTO temp.blood_session_names(number,name) "
+            "SELECT t.number,s.name FROM temp.blood_sessions t JOIN main.sessions s ON s.id=t.id "
+            "WHERE t.id=?1 AND s.name<>''";
+        static const char one_turns_sql[] =
+            "INSERT INTO temp.blood_turns(session_number,seq,model,user_text,assistant_text,tools_json) "
+            "SELECT s.number,u.sequence/2+1,s.model," MESSAGE_TEXT("u.parts") "," MESSAGE_TEXT("a.parts") ","
+            "coalesce(md.value,'[]') FROM temp.blood_sessions s "
+            "JOIN temp.db_one_proj u ON u.session_id=s.id AND u.sequence%2=0 "
+            "JOIN temp.db_one_proj a ON a.session_id=s.id AND a.sequence=u.sequence+1 "
+            "LEFT JOIN main.metadata md ON md.key='blood.tools.'||s.id||'.'||(u.sequence/2+1) "
+            "WHERE s.id=?1";
+
+        sqlite3_stmt *st = NULL;
+        bool ok = sqlite3_prepare_v2(db, one_sess_sql, -1, &st, NULL) == SQLITE_OK &&
+                  sqlite3_bind_text(st, 1, sid, -1, SQLITE_STATIC) == SQLITE_OK &&
+                  sqlite3_step(st) == SQLITE_DONE;
+        if (sqlite3_finalize(st) != SQLITE_OK || !ok)
+            return -1;
+        inserted = sqlite3_changes(db);
+        if (inserted > 0) {
+            st = NULL;
+            ok = sqlite3_prepare_v2(db, one_name_sql, -1, &st, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(st, 1, sid, -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_step(st) == SQLITE_DONE;
+            if (sqlite3_finalize(st) != SQLITE_OK || !ok)
+                return -1;
+            st = NULL;
+            ok = sqlite3_prepare_v2(db, one_turns_sql, -1, &st, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(st, 1, sid, -1, SQLITE_STATIC) == SQLITE_OK &&
+                 sqlite3_step(st) == SQLITE_DONE;
+            if (sqlite3_finalize(st) != SQLITE_OK || !ok)
+                return -1;
+            return 0;
+        }
+    }
+    return project_rich_go_sessions(db, sid);
+}
+
 int db_session_rows(sqlite3 *db) {
     if (db_exec(db, MESSAGE_VIEW("", "") ";" SESSION_ROWS("", "", "") ";") ||
         db_exec(db, materialize_sql))
         return -1;
-    return project_rich_go_sessions(db);
+    return project_rich_go_sessions(db, NULL);
 }
 
 static int select_session(sqlite3 *db, sqlite3_int64 number) {

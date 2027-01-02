@@ -1,0 +1,95 @@
+namespace cli
+
+pub fn FlagSet.parse(mut fs: FlagSet, argv: Vec<str>, ignore_unknown: bool = false) -> str {
+    fs.args = []
+    fs.args_len_at_dash = -1
+    fs.parsed = true
+    fs.warnings = ""
+    let i: u64 = 0
+    while i < argv.len() {
+        let token = argv[i]
+        i += 1
+        if token.len() < 2 || !token.starts_with("-") {
+            fs.args.push(token.clone())
+            if !fs.interspersed { break }
+        } else if token == "--" {
+            fs.args_len_at_dash = fs.args.len().to_i64()
+            break
+        } else {
+            let (next, err) = if token.starts_with("--") { fs.parse_long(token, argv, i, ignore_unknown) }
+                else { fs.parse_short(token, argv, i, ignore_unknown) }
+            if err != "" { return err }
+            i = next
+        }
+    }
+    while i < argv.len() {
+        fs.args.push(argv[i].clone())
+        i += 1
+    }
+    ""
+}
+
+priv fn split_first(s: str, sep: str) -> (str, str, bool) {
+    let at = s.find(sep) catch { NotFound {} => return (s.clone(), "", false) }
+    (s[..at].clone(), s[at + sep.len()..].clone(), true)
+}
+
+priv fn skip_unknown(argv: Vec<str>, next: u64, has_eq: bool) -> u64 {
+    if has_eq || next >= argv.len() || argv[next].starts_with("-") { next } else { next + 1 }
+}
+
+priv fn FlagSet.parse_long(mut fs: FlagSet, token: str, argv: Vec<str>, next: u64, ignore_unknown: bool) -> (u64, str) {
+    let body = token[2..].clone()
+    if body.starts_with("-") || body.starts_with("=") {
+        return (next, if ignore_unknown { "" } else { "bad flag syntax: $token" })
+    }
+    let (name, inline, has_eq) = split_first(body, "=")
+    let .Some(flag) = fs.lookup(name) else {
+        if name == "help" { return (next, "help requested") }
+        if ignore_unknown { return (skip_unknown(argv, next, has_eq), "") }
+        return (next, "unknown flag: --$name")
+    }
+    if has_eq { return (next, fs.apply(flag, inline)) }
+    let opt = fs.flags[flag].no_opt_def_val.clone()
+    if opt != "" { return (next, fs.apply(flag, opt)) }
+    if next < argv.len() { return (next + 1, fs.apply(flag, argv[next])) }
+    (next, "flag needs an argument: --$name")
+}
+
+priv fn FlagSet.parse_short(mut fs: FlagSet, token: str, argv: Vec<str>, next: u64, ignore_unknown: bool) -> (u64, str) {
+    let i: u64 = 1
+    if token[i..].starts_with("test.") { return (next, "") }
+    while i < token.len() {
+        let c = token.byte(i)
+        let rest = i + 1
+        let .Some(flag) = fs.shorthand_byte(c) else {
+            if c == 104 { return (next, "help requested") }
+            if ignore_unknown {
+                if rest < token.len() && token.byte(rest) == 61 { return (next, "") }
+                return (skip_unknown(argv, next, false), "")
+            }
+            return (next, "unknown shorthand flag: ${go_quote_shorthand(c)} in -${token[i..]}")
+        }
+        if rest < token.len() && token.byte(rest) == 61 { return (next, fs.apply(flag, token[rest + 1..])) }
+        let opt = fs.flags[flag].no_opt_def_val.clone()
+        if opt != "" {
+            let err = fs.apply(flag, opt)
+            if err != "" { return (next, err) }
+            i = rest
+            continue
+        }
+        if rest < token.len() { return (next, fs.apply(flag, token[rest..])) }
+        if next < argv.len() { return (next + 1, fs.apply(flag, argv[next])) }
+        return (next, "flag needs an argument: ${go_quote_shorthand(c)} in -${token[i..]}")
+    }
+    (next, "")
+}
+
+priv fn FlagSet.apply(mut fs: FlagSet, index: u64, raw: str) -> str {
+    let name = fs.flags[index].name.clone()
+    let warning = fs.flags[index].deprecated.clone()
+    if warning != "" { fs.warnings.push("Flag --$name has been deprecated, $warning\n") }
+    let err = fs.set_index(index, raw)
+    if err == "" { return "" }
+    "invalid argument ${go_quote(raw)} for \"--$name\" flag: $err"
+}

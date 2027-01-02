@@ -1,13 +1,5 @@
 namespace cmd
 
-priv fn exec_args_switch(value: str) -> Result<bool, str> {
-    match value {
-        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Ok(true),
-        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Ok(false),
-        _ => .Err("invalid boolean for --print-only, --no-spinner or --auto-pick"),
-    }
-}
-
 // Syntax only: resolution against configured or built-in providers happens in
 // run_exec. Names follow the shared native provider identifier rules.
 priv fn exec_provider_name_valid(name: str) -> bool {
@@ -20,108 +12,27 @@ priv fn exec_provider_name_valid(name: str) -> bool {
     true
 }
 
-/// Parse exec arguments without reading stdin or opening any context files.
-pub fn parse_exec(args: [str]) -> Result<ExecOptions, str> {
-    let opts = ExecOptions {}
-    let have_operand = false
-    let positional_only = false
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        i += 1
-        if positional_only || !arg.starts_with("-") || arg == "-" {
-            if have_operand { opts.prompt.push(" ") }
-            opts.prompt.push(arg)
-            have_operand = true
-            continue
-        }
-        if arg == "--" {
-            positional_only = true
-            continue
-        }
-
-        let end = arg.len()
-        let value_start = end
-        let inline_value = false
-        let flag = if arg.starts_with("--") {
-            let at = arg.find("=") ?? end
-            if at < end {
-                value_start = at + 1
-                inline_value = true
-            }
-            arg[2..at].clone()
-        } else {
-            if end > 2 {
-                let equals = arg.byte(2) == '='
-                if arg.byte(1) == 'a' && !equals {
-                    return .Err("unknown exec option; see term-llm exec --help")
-                }
-                value_start = if equals { 3 } else { 2 }
-                inline_value = true
-            }
-            match arg.byte(1) {
-                'a' => "auto-pick",
-                'f' => "file",
-                'm' => "system-message",
-                'n' => "max",
-                'p' => "provider",
-                _ => return .Err("unknown exec option; see term-llm exec --help"),
-            }
-        }
-        if flag == "no-spinner" || flag == "print-only" || flag == "auto-pick" {
-            let enabled = if inline_value {
-                match exec_args_switch(arg[value_start..end]) {
-                    .Ok(value) => value,
-                    .Err(message) => return .Err(message),
-                }
-            } else { true }
-            if flag == "print-only" { opts.print_only = enabled }
-            else if flag == "no-spinner" { opts.no_spinner = enabled }
-            else { opts.auto_pick = enabled }
-            continue
-        }
-        if flag != "provider" && flag != "system-message" && flag != "max" && flag != "file" {
-            return .Err("unknown exec option; see term-llm exec --help")
-        }
-        let value = if inline_value {
-            arg[value_start..end].clone()
-        } else {
-            if i == args.len() {
-                if flag == "provider" {
-                    return .Err("-p/--provider requires PROVIDER[:MODEL]; use --print-only to print without running")
-                }
-                return .Err("--$flag requires a value")
-            }
-            let next = args[i].clone()
-            i += 1
-            next
-        }
-        match flag {
-            "provider" => {
-                let (provider, model) = app.ask.split_ask_provider_model(value)
-                if !exec_provider_name_valid(provider) || (value.contains(":") && model.is_empty()) {
-                    return .Err("-p/--provider requires PROVIDER[:MODEL] with a valid provider name; use --print-only to print without running")
-                }
-                opts.provider = provider
-                opts.model = model
-            },
-            "system-message" => opts.system_message = value,
-            "max" => {
-                let maximum = std.num.parse_i64(value) ?? -1
-                if maximum < 0 || maximum > 20 {
-                    return .Err("--max must be an integer from 0 to 20 (0 uses config)")
-                }
-                opts.maximum = maximum
-            },
-            "file" => {
-                if value.is_empty() { return .Err("--file requires a nonempty path") }
-                opts.files.push(value)
-            },
-            _ => {},
-        }
+priv fn exec_options(args: Vec<str>, fs: cli.FlagSet) -> Result<ExecOptions, str> {
+    let prompt = std.text.join(args, " ")
+    if prompt.trim().is_empty() { return .Err("exec requires a request") }
+    let raw = flag_string(fs, "provider")
+    let (provider, model) = app.ask.split_ask_provider_model(raw)
+    if fs.changed("provider") && (!exec_provider_name_valid(provider) || (raw.contains(":") && model.is_empty())) {
+        return .Err("-p/--provider requires PROVIDER[:MODEL] with a valid provider name; use --print-only to print without running")
     }
-    if opts.prompt.trim().is_empty() { return .Err("exec requires a request") }
-    .Ok(opts)
+    let maximum = flag_int(fs, "max")
+    if maximum < 0 || maximum > 20 { return .Err("--max must be an integer from 0 to 20 (0 uses config)") }
+    let files = flag_list(fs, "file")
+    for file in files { if file == "" { return .Err("--file requires a nonempty path") } }
+    .Ok(ExecOptions {
+        prompt, provider, model, maximum, files, system_message: flag_string(fs, "system-message"),
+        no_spinner: flag_bool(fs, "no-spinner"), print_only: flag_bool(fs, "print-only"), auto_pick: flag_bool(fs, "auto-pick"),
+    })
+}
+
+priv fn parse_exec(args: [str]) -> Result<ExecOptions, str> {
+    let call = test_parse_command("exec", args)?
+    exec_options(call.args, call.flags)
 }
 
 test "exec args default to config and require a request" {

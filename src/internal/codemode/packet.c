@@ -116,8 +116,13 @@ bool cm_rpc_name(const char *name, size_t len) {
     return true;
 }
 
+bool cm_rpc_swarm_op(const char *name, size_t len) {
+    return name && (name_is(name, len, CM_RPC_SWARM) || name_is(name, len, "swarm.list") ||
+                    name_is(name, len, "swarm.read") || name_is(name, len, "swarm.post"));
+}
+
 bool cm_rpc_request_name(const char *name, size_t len) {
-    return name && (name_is(name, len, CM_RPC_SWARM) || cm_rpc_name(name, len));
+    return cm_rpc_swarm_op(name, len) || cm_rpc_name(name, len);
 }
 
 static json_t *request_packet(const char *wire, size_t len, uint32_t expected, bool bridged) {
@@ -235,7 +240,7 @@ static json_t *rpc_reply(const char *wire, size_t len, bool typed, bool host) {
         if (fields == 1) {
             size_t error_len = json_string_length(json_object_get(packet, "error"));
             if ((error_len > 0 && error_len <= 4089) ||
-                (typed && json_is_object(json_object_get(packet, "value"))))
+                (typed && (json_is_object(json_object_get(packet, "value")) || json_is_array(json_object_get(packet, "value")))))
                 return packet;
         } else if (!typed && (fields == 3 || (!host && fields == 4 && content))) {
             bool has_image = false;

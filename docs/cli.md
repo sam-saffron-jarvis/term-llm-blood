@@ -55,6 +55,7 @@ don't trust. An explicit config file does not redirect every data store.
 | Editable key | Value |
 | --- | --- |
 | `default_provider`, `providers.NAME.model`, `provider` or `model` under `ask`, `chat`, `exec` | ID: 1–256 ASCII letters, digits or `._-:/+@`, no leading `-` or `://`. `NAME`: 1–128 ASCII letters, digits, `_` or `-`. |
+| `providers.NAME.on_refusal`, and its `cyber`, `policy`, or `default` entries | `off`, `false`, or a `provider[:model]` ID. Edit model-level rules directly in YAML. |
 | `exec.suggestions` | 1–20 |
 | `ask.max_turns`, `chat.max_turns` | 0–2147483647 |
 | `sessions.enabled` | `true` or `false`; enabling alone doesn't opt into a database. |
@@ -106,6 +107,11 @@ printf 'passed: 84\nfailed: 16\n' | ./term-llm --config demo.yaml ask --porcelai
   Successful nonempty plain output ends with a blank spacer line. Some
   Responses previews can still repeat their streamed prefix at completion.
   Check exit status even after seeing output: partial bytes can't be recalled.
+- After a recognized [provider refusal](providers.md#hand-over-after-a-provider-refusal),
+  `ask` ends with an error, or continues on the provider named by `on_refusal`.
+  It reports the switch on stderr, or as an `attempt.discard` and a
+  `model.switch` event with `--json`. The saved session keeps the new model, and
+  `--resume` continues on it unless `-p` names another.
 - `--json` emits newline-delimited events, including reported usage per call
   and final `stats` and `done`. `--stats` gives a non-JSON summary on stderr.
   Counts include tool rounds, not price estimates. No counts means unknown,
@@ -358,15 +364,18 @@ browser or alter credentials.
 - `./term-llm --config demo.yaml loop --done-file done.txt:COMPLETE --max 2 'Assess {{state.txt}}'`
   checks a local marker before sending. An external process must update it.
   Use an explicit Ollama HTTP IPv4 loopback **origin** with port (no `/v1`
-  suffix). Each attempt rereads named files and sends their contents, not the
+  suffix), or select a configured native text provider with an applicable
+  `on_refusal` rule. After a handover, subsequent iterations use the replacement.
+  Each attempt rereads named files and sends their contents, not the
   predicate. Use regular files without symlinks or hard links below the working directory on the
   same mount; 512 KiB per file and rendered prompt. `--history N` carries up to
-  64 summaries in memory. No tools, credentials, proxy or persistent session.
+  64 summaries in memory. There are no tools or persistent sessions. The
+  direct Ollama route does not use credentials or a proxy.
   Failures count toward `--max` (default 10); marker and limit both exit 0,
   so inspect the reason on stderr.
 - `./term-llm usage -p term-llm --since 20260101 --until 20260131 --json` reads
   recorded JSONL under `$XDG_DATA_HOME/term-llm/usage` (default data root
-  `~/.local/share`). Dates are inclusive UTC; the default is seven local
+  `~/.local/share`). Dates are inclusive local days; the default is seven local
   calendar days including today. `-p` selects the log source. Only recorded
   positive costs are summed. Unpriced rows retain their tokens; use
   `--include-external` for externally tracked entries. No live quota queries.
@@ -432,3 +441,49 @@ copying. A still is PNG; edit one local PNG, JPEG or WebP up to 20 MiB, or use
 `-i -` with an explicit prompt. `--gif` generates 2–16 frames without input,
 size or aspect ratio. A timeout or interruption doesn't cancel remote work;
 check the outcome before submitting again.
+
+## Command tree coverage
+
+The CLI parses public invocations before loading configuration, opening stores,
+reading stdin, or starting an application. Use `term-llm help COMMAND [SUBCOMMAND]`
+for the registered syntax. Put a literal value that starts with `-` after `--`
+when it is an operand; for a flag value use `--name=value` or give the flag its
+next argument. Optional `--resume` values require `=` (`--resume=#42` or `-r=#42`).
+Only Go's Tier 1 common flags are normalized before a command. Usage errors
+print `Error: …` without the help page. The tree does not replace application
+safety checks or change which operations require approval.
+
+| Command or area | Go surface not registered in Blood |
+| --- | --- |
+| Root | `agy-login`, `audio`, `auth`, `benchmark`, `classify`, `contain`, `debug-log`, `extensions`, `lifecycle`, `live`, `music`, `notify`, `pprof`, `process`, `proxy` (native client connector), `service`, `setup`, `upgrade`, `video`; `--debug-raw`, `--cpuprofile`, `--memprofile`, `--pprof`. |
+| `ask`, `chat` | Shared: `--debug`, `--read-dir`, `--write-dir`, `--shell-allow`, `--allow-project-skill-tools`. Ask: `--persistent`, `--progressive`, `--stop-when`, `--continue-with`, `--fast`, `--user`, `--session-origin`. Chat: `--auto-send`, `--text`, `--user`. |
+| `exec`, `edit`, `loop` | Shared: `--debug`, `--mcp`, `--mcp-config`, `--strict-mcp-config`, `--read-dir`, `--write-dir`, `--shell-allow`, `--approval`, `--auto`, `--yolo`. Exec and loop: `--search`, `--native-search`, `--no-native-search`, `--no-web-fetch`, `--max-turns` where declared upstream. Exec/edit: `--tools` and `--skills` where declared upstream. Loop: `--agent`, `--done`. |
+| `swarm` | `--read-dir`, `--write-dir`: local directory tools are unavailable. |
+| `image` and `models` | Image: `--operation`, `--edit-model`, `--width`, `--height`, `--steps`, `--cfg-scale`, `--negative-prompt`, `--safe-mode`, `--scale`, `--enhance`, `--enhance-prompt`, `--enhance-creativity`, `--replication`. Models: `--type`. |
+| `serve` | `hub`, `mcp`, and the `telegram` platform. Web/API flags not registered: `--identity-header`, `--identity-name-header`, `--identity-email-header`, `--public-url`, `--disable-location-sharing`, `--cors-origin`, `--session-ttl`, `--session-max`, `--setup`, `--telegram-carryover-chars`, `--jobs-server`, `--jobs-workers`, `--sidebar-sessions`, `--verbose`, `--tool-map`, `--suppress-server-tool-calls`, `--files-dir`, `--enable-widgets`, `--disable-widgets`, `--widgets-dir`, `--extensions`, `--extensions-dir`, `--disable-extensions`, `--csp`, `--response-timeout`, `--enable-file-tracking`, `--default-agent` / `--default_agent`, `--projects`, `--no-projects`, `--hub-url`, `--hub-node-id`, `--hub-node-name`, `--hub-connect`, `--hub-register`, `--hub-registration-token`, `--passkey-auth-file`, `--passkey-bootstrap-token-file`, `--passkey-recovery-token-file`, `--print-passkey-bootstrap-token`, `--passkey-trusted-proxy`, `--passkey-session-idle`, `--passkey-session-max-age`, `--debug`, `--search`, `--native-search`, `--no-native-search`, `--mcp`, `--max-turns`, `--tools`, `--write-dir`, `--shell-allow`, `--system-message`, `--yolo`, `--auto`, `--allow-project-skill-tools`. |
+| `serve proxy` | `--debug-payload-dir`, `--debug-payload-max-bytes`, `--debug-payload-max-total-bytes`, `--passkey-bootstrap-token-file`, `--passkey-recovery-token-file`, `--public-url`. |
+| `config`, `agents`, `skills` | Config: `edit`, `reset`, `edit-mcp`; `completion` and dynamic shell completion are deferred to a separate change. Agents: `new`, `edit`, `copy`, `path`, `get`, `set`, `clear`, `export`, `import` and `--local`. Skills: `new`, `edit`, `copy`, `path`, `validate`, `browse`, `update`, `add` and `--local`, `--source`. |
+| `sessions`, `mcp` | Sessions: `delete`, `share`, `reset`, `name`, `tag`, `untag`, `browse`, `autotitle`, `export gist`, and `list --status` / `--tag`. MCP: `browse`, `login`, `logout`, upstream OAuth `status`, and registry resolution in `add`. |
+| `memory` | `mine`, `update-recent`, `promote`, `consolidate`, `images`, `fragments sync`; `search --embed-provider`. |
+| `usage`, `doctor` | Usage: `--days`, `--daily`, `--copilot-scope`, `--copilot-entity`, `--year`, `--month`, `--day`, `--copilot-model`, `--copilot-product`, `--copilot-user`, `--copilot-org`, `--copilot-enterprise`, `--copilot-cost-center`. Doctor: `--fix`, `--yes` (`-y`). |
+
+Blood-only compatibility entries are intentionally hidden: root `--config`
+and `db` (and its `init`, `check`, `migrate` routes); `config show` and
+`config example`; `ask --trace` and `--no-spinner`; `chat --prompt` (`-q`),
+`--timeout`, and `--no-spinner`; `exec --no-spinner`; `image --internal-tool-result`;
+`serve --platform`; `mcp status` (local configured names, **not** OAuth grants);
+and `--json` on memory fragment/insight commands that lack a Go JSON flag.
+Private fixture and worker launch routes are not part of the public tree.
+The Jobs bearer token still defaults from the environment at runtime; unlike
+the Go declaration, help does not publish that environment-supplied secret.
+
+Help descriptions retain upstream text, so they can describe capabilities the
+Blood application does not yet implement: ask/editor attachment globs and
+clipboard, progressive runs, some chat controls, named loop agents, swarm
+manifest actions, additional media routes, skill ecosystems, serve platforms,
+passkeys and endpoint parity, session metadata and export fields, vector memory
+and external usage sources, and doctor scopes other than `config`. Examples that
+require an omitted command/flag were dropped. See the related guides for the
+working application subsets. The ask, chat, serve, and serve-proxy applications
+still receive argv after tree validation; their internal parsers remain to be
+converted. Native agent-run worker argument and descriptor contracts are unchanged.

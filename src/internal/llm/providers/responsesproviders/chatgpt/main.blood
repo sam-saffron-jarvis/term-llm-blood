@@ -28,6 +28,26 @@ needs { config.Yaml, image.Native, std.sys.Env, std.sys.Signals, std.sys.Clock, 
     discover(watcher)
 }
 
+// A refusal switch must not retire the current provider until discovery of
+// the replacement succeeds. The image transport's guarded opener is separate
+// from the foreground native provider state.
+pub fn replacement(watcher: std.sys.SignalWatcher, path: str, previous: str) -> Result<str,str>
+needs { config.Yaml, image.Native, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+    if previous.starts_with("chatgpt:") { return .Ok(previous.clone()) }
+    let file = config.config_path(path)
+    let buf = std.bytes.Bytes.zeroed(2 * 1048576 + 128)
+    if image.Native.guard_open(std.bytes.of_str(file),mut buf.slice_mut(0,buf.len())) == 0 {
+        return .Err("ChatGPT requires a configured delegated proxy with chatgpt selected; no direct login or fallback")
+    }
+    let _ = image.Native.foreground()
+    let wait = image.Wait { start: std.sys.Clock.now(), spin: false, keyboard: false, color: false, tint: "" }
+    let (route, doc) = discovery(watcher,mut wait)?
+    // Closing the old provider also drops its discovered rules, so keep the new ones after it.
+    let _ = image.Native.provider_finish_turn()
+    let _ = image.Native.provider_chatgpt_discovery(std.bytes.of_str(doc))
+    .Ok(route)
+}
+
 pub fn discover(watcher: std.sys.SignalWatcher) -> Result<str,str>
 needs { image.Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
     let wait = image.Wait { start: std.sys.Clock.now(), spin: false, keyboard: false, color: false, tint: "" }
@@ -36,7 +56,14 @@ needs { image.Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty
 
 pub fn discover_wait(watcher: std.sys.SignalWatcher, mut wait: image.Wait) -> Result<str,str>
 needs { image.Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
-    let doc = match image.request("","",0,10000,mut wait,watcher) {
+    let (route, doc) = discovery(watcher,mut wait)?
+    let _ = image.Native.provider_chatgpt_discovery(std.bytes.of_str(doc))
+    .Ok(route)
+}
+
+priv fn discovery(watcher: std.sys.SignalWatcher, mut wait: image.Wait) -> Result<(str,str),str>
+needs { image.Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.os.Libc } {
+    let doc = match image.request("","",0,10000,mut wait,watcher,true) {
         .Ok(v) => v,
         .Err(msg) => return .Err(discovery_error(msg)),
     }
@@ -44,7 +71,7 @@ needs { image.Native, std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Tty
         .Ok(v) => v,
         .Err(_) => return .Err("ChatGPT proxy discovery has no unambiguous, safe ChatGPT route"),
     }
-    .Ok("chatgpt:$prefix")
+    .Ok(("chatgpt:$prefix", move doc))
 }
 
 // Discovery shares the image transport, whose diagnostics name its own feature.
@@ -61,7 +88,8 @@ test "ChatGPT discovery failures name the provider once" {
 // A zero timeout is the user giving none. As in Go, the Responses POST then has
 // no total deadline, only limits on how long it may stay silent. The other
 // adapters bound a whole transfer and have no idle limit, so keep their 120 s.
-pub fn begin(mut stream: app.ask.Stream,base: str,body: str,timeout: u64,followup: bool = false) -> Result<bool,str> needs { image.Native } {
+pub fn begin(mut stream: app.ask.Stream,base: str,request: str,timeout: u64,followup: bool = false) -> Result<bool,str> needs { image.Native } {
+    let body = proxyclient.refusal_request(request)?
     if base.starts_with("native:/") {
         let ms = if timeout == 0 { 120000 } else { std.num.max(1,timeout/1000000) }
         if base == "native:/agy-bin" { return providers.agyacp.begin(mut stream,body,ms) }
@@ -138,6 +166,17 @@ pub fn pump(mut stream: app.ask.Stream, status: u64, mode: app.ask.EventMode = .
     if n > 0 {
         let data = bytes.to_str_range(1,n) catch { std.Malformed { .. } => return .Err("invalid ChatGPT response encoding") }
         if bytes.view_of()[0] == 45 { return .Err(data) }
+        if bytes.view_of()[0] == 33 { // "!": a safety refusal, which is never sent again
+            let rows = data.split("\n")
+            let .Some(refusal) = llm.core.parse_refusal(rows[0]) else { return .Err("invalid provider refusal") }
+            let text = refusal.text()
+            for line in rows.view_of()[1..] {
+                if !line.is_empty() { let _ = app.ask.event_mode(mut stream,line,mode)? }
+            }
+            let _ = app.ask.usage_json(mut stream, rows[0])
+            stream.refused = .Some(move refusal)
+            return .Err(text)
+        }
         if bytes.view_of()[0] == 126 { // "~": the POST was refused and will be sent again
             stream.retry = retry_notice(data)
             return .Ok(false)
@@ -209,7 +248,7 @@ priv fn chat_catalog_wire(s: app.chat.State, base: str, body: str) -> Result<str
     app.chat.model_control_body(body, wire_model, if requested.is_empty() { .None } else { .Some(move requested) }, false)
 }
 
-pub fn chat(watcher: std.sys.SignalWatcher,mut s: app.chat.State,base: str,body: str,followup: bool) -> Result<app.ask.Stream,str>
+pub fn chat(watcher: std.sys.SignalWatcher,mut s: app.chat.State,base: str,body: str,followup: bool,capture_refusal: bool) -> Result<app.ask.Stream,str>
 needs { image.Native, mcp.Native, session.Native, render.markdown.Parser, std.sys.Env, std.sys.Poll,std.sys.Clock,std.sys.Tty,std.sys.Stdio,std.sys.Signals, std.os.Libc } {
     defer { let _ = image.Native.gpt_stop() }
     let stream = app.ask.Stream { builtin_models: s.builtin_models.clone(), is_engine_turn: true }
@@ -231,7 +270,13 @@ needs { image.Native, mcp.Native, session.Native, render.markdown.Parser, std.sy
             let key = tui.chat.editor_key(mut s.paste)?
             let _ = app.chat.busy_provider_input(mut s, key)?
         }
-        let done = pump(mut stream,status)?
+        let done = match pump(mut stream,status) {
+            .Ok(value) => value,
+            .Err(error) => {
+                if capture_refusal && stream.refused.is_some() { return .Ok(move stream) }
+                return .Err(error.clone())
+            },
+        }
         tui.chat.reasoning_live(mut s, stream)
         if std.mem.replace<Option<app.ask.Retry>>(mut stream.retry,.None) is .Some(retry) {
             s.notice = retry_text(retry)
@@ -270,6 +315,7 @@ needs { image.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.T
     loop {
         if app.ask.interruption(watcher,out) is .Some(err) { return .Err(err) }
         if !out.web_rid.is_empty() && !app.serve.sessions.tick(mut out) { return .Err("web run interrupted") }
+        if out.wa_meta.is_some() && !app.serve.completions.emit(4, "") { return .Err("local completion disconnected") }
         if !app.ask.spin(mut out,std.sys.Clock.now()) { return .Err("cannot write progress") }
         let status = image.Native.step(if out.interactive { 1 } else { 0 })
         // The transfer holds the same deadline and may notice it first.
@@ -279,11 +325,27 @@ needs { image.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.T
             if key == "<esc>" || key == "<ctrl-c>" || key == "<eof>" { return .Err("interrupted") }
         }
         let web = !out.web_rid.is_empty()
-        let done = pump(mut stream,status,if web { .WebText } else { .General })?
+        let done = match pump(mut stream,status,if web && out.web_agent { .WebAgent } else if web { .WebText } else { .General }) {
+            .Ok(value) => value,
+            .Err(message) => {
+                // The caller decides whether another provider takes over.
+                if stream.refused.is_some() {
+                    if !out.quiet_reply && (out.rich || out.flags.json) &&
+                        !app.ask.update(mut out, stream.turn.content, false) { return .Err("cannot write answer") }
+                    return .Ok(stream)
+                }
+                return .Err(message.clone())
+            },
+        }
         if std.mem.replace<Option<app.ask.Retry>>(mut stream.retry,.None) is .Some(retry) {
             if !web && !out.quiet_reply && !report_retry(mut out,retry) { return .Err("cannot write progress") }
         }
-        if web && (!stream.turn.tool_calls.is_empty() || !app.serve.sessions.ws_delta(mut out,stream.turn.content)) { return .Err("web stream failed") }
+        if out.wa_meta.is_some() {
+            if !stream.turn.tool_calls.is_empty() || (out.wa_stream && !app.serve.completions.observe_delta(mut out,stream.turn.content)) {
+                return .Err(app.serve.completions.UPSTREAM_ERROR)
+            }
+        }
+        if web && !out.web_child && ((!out.web_agent && !stream.turn.tool_calls.is_empty()) || !app.serve.sessions.ws_delta(mut out,stream.turn.content)) { return .Err("web stream failed") }
         if out.quiet_reply && stream.turn.content.len() > edit.REPLY_LIMIT { return .Err("edit provider reply exceeds 256 KiB") }
         // Plain pipes publish only committed turns, through the shared ask renderer.
         if !out.quiet_reply && (out.rich || out.flags.json) && stream.turn.tool_calls.is_empty() {
@@ -313,7 +375,7 @@ needs { image.Native,render.markdown.Parser,std.sys.Poll,std.sys.Clock,std.sys.T
     }
 }
 
-pub fn exec(base: str, body: str, active: bool, spinner: bool, tint: str) -> Result<Option<providerhttp.HttpResponse>,str>
+pub fn exec(base: str, body: str, active: bool, spinner: bool, tint: str, mut refused: Option<llm.core.Refusal>) -> Result<Option<providerhttp.HttpResponse>,str>
 needs { image.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Tty,std.sys.Env, std.os.Libc } {
     defer { let _ = image.Native.gpt_stop() }
     let stream = app.ask.Stream {}
@@ -332,7 +394,10 @@ needs { image.Native,std.sys.Clock,std.sys.Poll,std.sys.Stdio,std.sys.Tty,std.sy
             let _ = ui.write("\r\x1b[2K$frame")?
             last = now
         }
-        if pump(mut stream,status)? { break }
+        match pump(mut stream,status) {
+            .Ok(done) => if done { break },
+            .Err(message) => { refused = stream.refused.clone(); return .Err(message.clone()) },
+        }
     }
     if stream.turn.tool_calls.is_empty() { return .Err("ChatGPT returned no structured command suggestions") }
     let calls = codemode.code_calls(stream)?

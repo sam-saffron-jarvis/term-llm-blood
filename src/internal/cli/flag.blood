@@ -1,0 +1,240 @@
+namespace cli
+
+pub struct Flag {
+    pub name: str
+    pub shorthand: str
+    pub usage: str
+    pub value: FlagValue
+    pub def_value: str
+    pub changed: bool
+    pub no_opt_def_val: str
+    pub deprecated: str
+    pub hidden: bool
+    pub required: bool
+    /// Nonempty keys identify caller-dispatched completion callbacks.
+    pub completion: str
+    pub filename_exts: Vec<str>
+    pub dir_only: bool
+    pub auto_generated: bool
+    pub binding: str
+    priv shorthand_bound: bool
+    priv default_value: FlagValue
+}
+
+pub fn Flag.new(name: str, shorthand: str, usage: str, move value: FlagValue) -> Flag {
+    let opt = if value is .Bool(_) { "true" } else { "" }
+    Flag {
+        name: name.clone(), shorthand: shorthand.clone(), usage: usage.clone(),
+        def_value: value.text(), default_value: value.clone(), value: move value,
+        no_opt_def_val: opt, changed: false, deprecated: "", hidden: false,
+        required: false, completion: "", filename_exts: [], dir_only: false,
+        auto_generated: false, binding: "", shorthand_bound: false,
+    }
+}
+
+pub struct FlagSet {
+    pub name: str
+    pub flags: Vec<Flag>
+    pub args: Vec<str>
+    pub args_len_at_dash: i64
+    pub interspersed: bool
+    pub warnings: str
+    pub parsed: bool
+}
+
+pub fn FlagSet.new(name: str = "") -> FlagSet {
+    FlagSet { name: name.clone(), flags: [], args: [], args_len_at_dash: -1, interspersed: true, warnings: "", parsed: false }
+}
+
+pub fn FlagSet.lookup(fs: FlagSet, name: str) -> Option<u64> {
+    for i in 0..fs.flags.len() {
+        if fs.flags[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn FlagSet.shorthand_lookup(fs: FlagSet, name: str) -> Option<u64> {
+    if name.len() != 1 { return .None }
+    fs.shorthand_byte(name.byte(0))
+}
+
+pub fn FlagSet.shorthand_byte(fs: FlagSet, c: u8) -> Option<u64> {
+    for i in 0..fs.flags.len() {
+        let f = fs.flags[i]
+        if f.shorthand_bound && f.shorthand.byte(0) == c { return .Some(i) }
+    }
+    .None
+}
+
+pub fn FlagSet.changed(fs: FlagSet, name: str) -> bool {
+    let .Some(i) = fs.lookup(name) else { return false }
+    fs.flags[i].changed
+}
+
+pub fn FlagSet.get(fs: FlagSet, name: str) -> Option<FlagValue> {
+    let .Some(i) = fs.lookup(name) else { return .None }
+    .Some(fs.flags[i].value.clone())
+}
+
+pub fn FlagSet.set(mut fs: FlagSet, name: str, raw: str) -> str {
+    let .Some(i) = fs.lookup(name) else { return "no such flag -$name" }
+    fs.set_index(i, raw)
+}
+
+pub fn FlagSet.set_index(mut fs: FlagSet, index: u64, raw: str) -> str {
+    let error = fs.flags[index].set_value(raw)
+    if error != "" { return error }
+    let binding = fs.flags[index].binding.clone()
+    if binding != "" {
+        let value = fs.flags[index].value.clone()
+        for i in 0..fs.flags.len() {
+            if i != index && fs.flags[i].binding == binding && fs.flags[i].value.kind() == value.kind() {
+                fs.flags[i].value = value.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Adds another name for a flag's value, retaining a distinct Changed bit.
+pub fn FlagSet.add_alias(mut fs: FlagSet, primary: str, alias: str, shorthand: str, usage: str) -> str {
+    let .Some(i) = fs.lookup(primary) else { return "no such flag -$primary" }
+    if fs.flags[i].binding == "" { fs.flags[i].binding = primary.clone() }
+    let f = fs.flags[i].clone()
+    f.name = alias.clone()
+    f.shorthand = shorthand.clone()
+    f.usage = usage.clone()
+    f.changed = false
+    fs.add_flag(move f)
+}
+
+/// Go-style checked access when a caller knows which type it declared.
+pub fn FlagSet.get_typed(fs: FlagSet, name: str, kind: str) -> (Option<FlagValue>, str) {
+    let .Some(i) = fs.lookup(name) else { return (.None, "flag accessed but not defined: $name") }
+    let actual = fs.flags[i].value.kind()
+    if actual != kind { return (.None, "trying to get $kind value of flag of type $actual") }
+    (.Some(fs.flags[i].value.clone()), "")
+}
+
+pub fn Flag.set_value(mut f: Flag, raw: str) -> str {
+    let (value, err) = parse_value(f.value, raw, f.changed)
+    if err != "" { return err }
+    f.value = move value
+    f.changed = true
+    ""
+}
+
+/// Add a declaration. Returns a registration error for invalid or duplicate shorthand.
+pub fn FlagSet.add_flag(mut fs: FlagSet, move flag: Flag) -> str {
+    if fs.lookup(flag.name).is_some() { return "" }
+    if flag.shorthand.len() > 1 { return "${go_quote(flag.shorthand)} shorthand is more than one ASCII character" }
+    if fs.shorthand_lookup(flag.shorthand) is .Some(i) {
+        return "unable to redefine ${go_quote(flag.shorthand)} shorthand in ${go_quote(fs.name)} flagset: it's already used for ${go_quote(fs.flags[i].name)} flag"
+    }
+    fs.add_merged(move flag, true)
+    ""
+}
+
+pub fn FlagSet.add_merged(mut fs: FlagSet, move flag: Flag, bind_shorthand: bool) {
+    if fs.lookup(flag.name).is_some() { return }
+    flag.shorthand_bound = bind_shorthand && flag.shorthand.len() == 1 && fs.shorthand_lookup(flag.shorthand).is_none()
+    fs.flags.push(move flag)
+}
+
+pub fn FlagSet.add_flags(mut fs: FlagSet, other: FlagSet) -> str {
+    for i in other.sorted_indices() {
+        let err = fs.add_flag(other.flags[i].clone())
+        if err != "" { return err }
+    }
+    ""
+}
+
+/// Detached parsing starts from the declarations rather than live values.
+pub fn FlagSet.detached(fs: FlagSet) -> FlagSet {
+    let copy = fs.clone()
+    for f in mut copy.flags {
+        f.value = f.default_value.clone()
+        f.changed = false
+    }
+    copy.args = []
+    copy.args_len_at_dash = -1
+    copy.parsed = false
+    copy.warnings = ""
+    copy
+}
+
+priv fn byte_compare(a: str, b: str) -> Ordering {
+    for pos in 0..std.num.min(a.len(), b.len()) {
+        if a.byte(pos) < b.byte(pos) { return .Less }
+        if a.byte(pos) > b.byte(pos) { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+pub fn FlagSet.sorted_indices(fs: FlagSet) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..fs.flags.len() { ids.push(i) }
+    ids.sort_by { a, b => byte_compare(fs.flags[a].name, fs.flags[b].name) }
+    ids
+}
+
+pub fn FlagSet.has_available_flags(fs: FlagSet) -> bool {
+    for f in fs.flags {
+        if !f.hidden && f.deprecated == "" { return true }
+    }
+    false
+}
+
+pub fn FlagSet.mark_hidden(mut fs: FlagSet, name: str) -> str {
+    let .Some(i) = fs.lookup(name) else { return "flag ${go_quote(name)} does not exist" }
+    fs.flags[i].hidden = true
+    ""
+}
+
+pub fn FlagSet.mark_deprecated(mut fs: FlagSet, name: str, message: str) -> str {
+    let .Some(i) = fs.lookup(name) else { return "flag ${go_quote(name)} does not exist" }
+    if message == "" { return "deprecated message for flag ${go_quote(name)} must be set" }
+    fs.flags[i].deprecated = message.clone()
+    fs.flags[i].hidden = true
+    ""
+}
+
+pub fn FlagSet.usages(fs: FlagSet) -> str {
+    let lefts: Vec<str> = []
+    let rights: Vec<str> = []
+    let width: u64 = 0
+    for i in fs.sorted_indices() {
+        let f = fs.flags[i]
+        if f.hidden || f.deprecated != "" { continue }
+        let left = if f.shorthand_bound { "  -${f.shorthand}, --${f.name}" } else { "      --${f.name}" }
+        let hint = match f.value.kind() {
+            "bool" => "",
+            "stringSlice" | "stringArray" => "strings",
+            other => other.clone(),
+        }
+        if hint != "" {
+            if f.no_opt_def_val != "" { left.push("[=$hint]") } else { left.push(" $hint") }
+        }
+        let usage = f.usage.clone()
+        match f.def_value {
+            "" | "false" | "0" | "0s" | "[]" => {},
+            _ => {
+                let def = if f.value is .String(_) { go_quote(f.def_value) } else { f.def_value.clone() }
+                usage.push(" (default $def)")
+            },
+        }
+        width = std.num.max(width, left.len())
+        lefts.push(move left)
+        rights.push(move usage)
+    }
+    let out = ""
+    for i in 0..lefts.len() {
+        out.push(lefts[i])
+        if rights[i] != "" {
+            out.push(std.text.repeat(" ", width - lefts[i].len() + 3))
+            out.push(rights[i])
+        }
+        out.push("\n")
+    }
+    out
+}

@@ -1,0 +1,118 @@
+namespace cli
+
+/// An empty rule list selects the default command validation. Use Arbitrary
+/// explicitly to bypass it; otherwise the listed rules run in order (MatchAll).
+@derive(Copy)
+pub enum ArgRule {
+    NoArgs
+    Arbitrary
+    Exact(i64)
+    Minimum(i64)
+    Maximum(i64)
+    Range { min: i64, max: i64 }
+    OnlyValid
+    /// Receives the command path, positional args, and parsed flags in that order.
+    Check(fn(str, Vec<str>, FlagSet) -> str)
+}
+
+pub fn Tree.validate_args(t: Tree, command: u64, argv: Vec<str>) -> str {
+    let views = t.flag_views(command)
+    validate_args_with_flags(t, command, argv, views.merged)
+}
+
+priv fn validate_args_with_flags(t: Tree, command: u64, argv: Vec<str>, flags: FlagSet) -> str {
+    let spec = t.commands[command]
+    if spec.args_rules.is_empty() { return t.default_args_check(command, argv) }
+    let count = argv.len().to_i64()
+    for rule in spec.args_rules {
+        match rule {
+            .NoArgs => {
+                if count > 0 { return unknown_command(t.command_path(command), argv[0]) }
+            },
+            .Arbitrary => {},
+            .Exact(n) => {
+                if count != n { return "accepts $n arg(s), received $count" }
+            },
+            .Minimum(n) => {
+                if count < n { return "requires at least $n arg(s), only received $count" }
+            },
+            .Maximum(n) => {
+                if count > n { return "accepts at most $n arg(s), received $count" }
+            },
+            .Range { min, max } => {
+                if count < min || count > max { return "accepts between $min and $max arg(s), received $count" }
+            },
+            .Check(validate) => {
+                let error = validate(t.command_path(command), argv, flags)
+                if error != "" { return error.clone() }
+            },
+            .OnlyValid => {
+                if spec.valid_args.is_empty() { continue }
+                for arg in argv {
+                    if !valid_arg_contains(spec.valid_args, arg) { return "invalid argument ${go_quote(arg)} for ${go_quote(t.command_path(command))}" }
+                }
+            },
+        }
+    }
+    ""
+}
+
+priv fn valid_arg_contains(valid: Vec<str>, arg: str) -> bool {
+    for candidate in valid {
+        let (name, _, _) = split_first(candidate, "\t")
+        if name == arg { return true }
+    }
+    false
+}
+
+priv fn unknown_command(path: str, arg: str) -> str {
+    "unknown command ${go_quote(arg)} for ${go_quote(path)}"
+}
+
+pub fn Tree.default_args_check(t: Tree, command: u64, argv: Vec<str>) -> str {
+    if argv.is_empty() || t.commands[command].children.is_empty() || t.commands[command].is_runnable() { return "" }
+    let msg = unknown_command(t.command_path(command), argv[0])
+    let suggested = t.suggestions(command, argv[0])
+    if !suggested.is_empty() {
+        msg.push("\n\nDid you mean this?")
+        for s in suggested { msg.push("\n\t$s") }
+    }
+    msg
+}
+
+pub fn Tree.suggestions(t: Tree, command: u64, typed: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if typed == "" { return out }
+    let lower = std.text.lower(typed)
+    for sub in t.sorted_children(command) {
+        if !t.available(sub) { continue }
+        let name = t.commands[sub].name()
+        let cmp_name = std.text.lower(name)
+        if cmp_name.starts_with(lower) || levenshtein(lower, cmp_name) <= 2 { out.push(move name) }
+    }
+    out
+}
+
+priv fn levenshtein(a: str, b: str) -> u64 {
+    let right: Vec<u32> = []
+    for c in b.chars() {
+        let cp: u32 = c
+        right.push(cp)
+    }
+    let rows = Vec.filled(right.len() + 1, 0u64)
+    for j in 0..rows.len() { rows[j] = j }
+    let row: u64 = 0
+    for c in a.chars() {
+        let cp: u32 = c
+        row += 1
+        let diagonal = rows[0]
+        rows[0] = row
+        for j in 1..rows.len() {
+            let above = rows[j]
+            let cost: u64 = if cp == right[j - 1] { 0 } else { 1 }
+            rows[j] = std.num.min(diagonal + cost, std.num.min(above, rows[j - 1]) + 1)
+            diagonal = above
+        }
+    }
+    rows[right.len()]
+}
