@@ -46,7 +46,10 @@ static size_t append_category_filter(char *sql, size_t cap, size_t pos, json_t *
     return pos;
 }
 
-json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
+// `binding` names the agent, root and workspace a pinned server owns; NULL means
+// an unpinned one. Ownership is part of the query so that LIMIT counts only
+// rows the caller may see.
+json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
     int archived = arg && json_is_true(json_object_get(arg, "archived"));
     int sidebar_vis = arg && json_is_true(json_object_get(arg, "sidebar_visible"));
     const char *project_id = arg ? json_string_value(json_object_get(arg, "project_id")) : NULL;
@@ -64,7 +67,7 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
         lim = 205;
 
     char sql[4096];
-    const char *tbinds[12];
+    const char *tbinds[16];
     int ntbind = 0;
     int has_ids = ids_json && *ids_json;
     int n = snprintf(sql, sizeof sql,
@@ -81,7 +84,7 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
         "      WHEN COALESCE(s.pinned,0) THEN 9223372036854775807 ELSE 0 END AS pin_rank,"
         " db_timestamp(s.created_at) AS created,"
         " db_timestamp(COALESCE(NULLIF(s.last_message_at,''),NULLIF(s.last_user_message_at,''),s.created_at)) AS activity,"
-        " COALESCE(s.user_turns,0) AS user_turns,s.transcript_rev"
+        " COALESCE(s.user_turns,0) AS user_turns,s.transcript_rev,COALESCE(s.agent,'') AS agent"
         " FROM main.sessions s WHERE 1=1");
     if (n < 0 || (size_t)n >= sizeof sql)
         return NULL;
@@ -114,6 +117,14 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
         }
     }
     pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
+        " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=?%s",
+        binding ? " AND s.origin='web' AND s.agent=? AND s.cwd=?" : "");
+    tbinds[ntbind++] = binding ? json_string_value(json_object_get(binding, "root")) : "";
+    if (binding) {
+        tbinds[ntbind++] = json_string_value(json_object_get(binding, "agent"));
+        tbinds[ntbind++] = json_string_value(json_object_get(binding, "workspace"));
+    }
+    pos += (size_t)snprintf(sql + pos, sizeof sql - pos,
         " ORDER BY pinned DESC,pin_rank ASC,rtrim(activity,'Z') DESC,s.number DESC,s.id DESC LIMIT %d"
         ") SELECT r.id,r.number,r.provider,r.model,r.title," WEB_MS("r.created") "," WEB_MS("r.activity") ","
         " COALESCE(NULLIF(r.user_turns,0),"
@@ -121,7 +132,7 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
         " (SELECT m.response_id FROM main.messages AS m WHERE m.session_id=r.id AND (m.role='assistant' OR (m.role='event' AND"
         "  CASE WHEN json_valid(m.text_content) THEN m.text_content->>'strategy' END='refusal'))"
         "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1),r.transcript_rev,"
-        " r.long_title,r.name,r.mode,r.origin,r.pinned,r.pin_order,r.archived,r.activity,r.project_id"
+        " r.long_title,r.name,r.mode,r.origin,r.pinned,r.pin_order,r.archived,r.activity,r.project_id,r.agent"
         " FROM recent AS r ORDER BY r.pinned DESC,r.pin_rank ASC,rtrim(r.activity,'Z') DESC,r.number DESC,r.id DESC",
         lim);
     sqlite3_stmt *stmt = NULL;
@@ -135,7 +146,7 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
     if (rows) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             json_t *row =
-                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I,s:s,s:s,s:s,s:s,s:b,s:I,s:b,s:s,s:s}",
+                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I,s:s,s:s,s:s,s:s,s:b,s:I,s:b,s:s,s:s,s:s}",
                           "id", web_column_text(stmt, 0),
                           "number", (json_int_t)sqlite3_column_int64(stmt, 1), "provider",
                           web_column_text(stmt, 2), "model", web_column_text(stmt, 3), "title",
@@ -151,7 +162,8 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
                           "pin_order", (json_int_t)sqlite3_column_int64(stmt, 15),
                           "archived", sqlite3_column_int(stmt, 16),
                           "activity_ts", web_column_text(stmt, 17),
-                          "project_id", web_column_text(stmt, 18));
+                          "project_id", web_column_text(stmt, 18),
+                          "agent", web_column_text(stmt, 19));
             if (!row || json_array_append_new(rows, row) != 0) {
                 rc = SQLITE_ERROR;
                 break;
@@ -163,10 +175,6 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg) {
         return rows;
     json_decref(rows);
     return NULL;
-}
-
-json_t *db_web_list(sqlite3 *db) {
-    return db_web_list_filtered(db, NULL);
 }
 
 #define WEB_SEARCH_VISIBLE                                                                             \

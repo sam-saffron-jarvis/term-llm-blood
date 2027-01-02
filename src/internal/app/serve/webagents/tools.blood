@@ -36,7 +36,19 @@ priv fn trim_trailing_slashes(path: str) -> str {
     path[0..end].clone()
 }
 
-priv fn scope_outside_state_tree(cwd: str, name: str) -> bool needs { std.sys.Env } {
+priv fn last_slash(path: str) -> Option<u64> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
+
+// Refuse a scope that covers either the shared term-llm state tree or the
+// legacy term-llm-blood state tree (or lies inside either), including when
+// XDG_DATA_HOME or HOME introduces a symlink alias or dangling symlink.
+priv fn scope_outside_state_tree(cwd: str, name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
     let home = std.sys.Env.var("HOME") ?? ""
     let use_xdg = xdg.starts_with("/")
@@ -45,10 +57,40 @@ priv fn scope_outside_state_tree(cwd: str, name: str) -> bool needs { std.sys.En
     let clean = trim_trailing_slashes(base)
     let state = if use_xdg { "$clean/$name" } else { "$clean/.local/share/$name" }
     if state.contains("//") || state.contains("/./") || state.contains("/../") { return false }
-    !within_path(state, cwd) && !within_path(cwd, state)
+    if within_path(state, cwd) || within_path(cwd, state) { return false }
+
+    let prefix = state.clone()
+    let split = state.len()
+    let physical = ""
+    loop {
+        let resolved: Result<str, bool> = try { .Ok(std.sys.Fs.resolve(prefix)?) } catch {
+            std.sys.IoError { kind, .. } => .Err(kind is .NotFound),
+        }
+        match resolved {
+            .Ok(path) => { physical = move path; break },
+            .Err(not_found) => {
+                if !not_found { return false }
+                // A dangling symlink may have an eventual destination elsewhere.
+                let link_exists = try { let _ = std.sys.Fs.lstat(prefix)?; true } catch {
+                    std.sys.IoError { kind: lkind, .. } => !(lkind is .NotFound),
+                }
+                if link_exists { return false }
+                let .Some(idx) = last_slash(prefix) else { return false }
+                split = idx
+                if split == 0 {
+                    physical = "/"
+                    break
+                }
+                prefix = prefix[0..split].clone()
+            },
+        }
+    }
+    let suffix = state[split..].clone()
+    let full = if physical == "/" { move suffix } else { "$physical$suffix" }
+    !within_path(full, cwd) && !within_path(cwd, full)
 }
 
-priv fn scope_outside_web_state(cwd: str) -> bool needs { std.sys.Env } {
+priv fn scope_outside_web_state(cwd: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     scope_outside_state_tree(cwd, "term-llm") && scope_outside_state_tree(cwd, "term-llm-blood")
 }
 
@@ -61,11 +103,13 @@ priv fn has_dotdot(path: str) -> bool {
 }
 
 pub fn tools_open(names: str, config_path: str, dir: str, provider: str = "ollama", model: str = "local", base: str = "web://local") -> Result<Tools,str>
-needs { mcp.Native, std.sys.Env } {
+needs { mcp.Native, std.sys.Env, std.sys.Fs } {
     let cwd = app.serve.childlifecycle.working_directory()?
-    if !dir.is_empty() {
-        if cwd != dir { return .Err("--read-dir must equal the physical launch directory") }
-        if !scope_outside_web_state(cwd) { return .Err("web read scope must be disjoint from private web storage") }
+    if !dir.is_empty() && cwd != dir {
+        return .Err("--read-dir must equal the physical launch directory")
+    }
+    if !scope_outside_web_state(cwd) {
+        return .Err("web read scope must be disjoint from private web storage")
     }
     let transport = if base.is_empty() { "web://local" } else { base.clone() }
     let defs = if names.is_empty() { "[]" } else { tools.local_open(names, provider, model, config_path, transport)? }

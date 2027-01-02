@@ -76,36 +76,6 @@ pub fn expand_home_dir(raw: str) -> str needs { std.sys.Env } {
     trimmed
 }
 
-// Parse serve.files_dir from config.yaml when --files-dir is not passed on CLI.
-pub fn config_serve_files_dir(snapshot: Option<str>) -> str {
-    let .Some(yaml) = snapshot else { return "" }
-    let in_serve = false
-    for raw_line in std.text.split(yaml, "\n") {
-        let line = raw_line.trim_end()
-        if line.trim().is_empty() || line.trim_start().starts_with("#") { continue }
-        let indent: u64 = 0
-        while indent < line.len() && (std.text.byte(line, indent) == ' ' || std.text.byte(line, indent) == '\t') {
-            indent += 1
-        }
-        let body = line[indent..]
-        if indent == 0 {
-            in_serve = body == "serve:" || body.starts_with("serve: ") || body.starts_with("serve:#")
-            continue
-        }
-        if !in_serve { continue }
-        if indent == 2 {
-            if (try body.strip_prefix("files_dir:")) is .Ok(rest) {
-                let v = rest.trim()
-                if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
-                    return v[1..v.len() - 1].clone()
-                }
-                return v
-            }
-        }
-    }
-    ""
-}
-
 priv fn has_unsafe_raw_escape(raw: str) -> bool {
     let low = std.text.ascii_lower_str(raw)
     low.contains("\\") || low.contains("%2f") || low.contains("%5c") || low.contains("%00")
@@ -292,13 +262,11 @@ pub fn serve_opened_file(req: Request, move fd: std.os.Fd, name_hint: str, force
             ]
             send_raw(416, hdrs.view_of(), std.bytes.of_str("invalid range\n"))
         },
-        .Satisfied(start, end) => {
+        .Satisfied(start, last) => {
+            // A 206 may carry less than was asked for. Players open a video with
+            // "bytes=0-" and ask again from where the answer stopped.
+            let end = if last - start >= MAX_SERVE_FILE_BYTES { start + MAX_SERVE_FILE_BYTES - 1 } else { last }
             let count = end - start + 1
-            if count > MAX_SERVE_FILE_BYTES {
-                std.sys.Fs.close_quiet(move fd)
-                send(413, app.serve.sessions.openai_error("invalid_request_error", "file range too large"))
-                return
-            }
             let payload: Vec<u8> = if req.head { [] } else {
                 std.sys.Fs.read_exact_at(fd, start, count) catch {
                     _ => { std.sys.Fs.close_quiet(move fd); send(500, app.serve.sessions.openai_error("server_error", "read failed")); return }

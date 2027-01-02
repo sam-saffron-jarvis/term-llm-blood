@@ -508,7 +508,7 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(query && *query)return error_json(r,400);
         return lv_http(r,path,cmd);
     }
-    if(approval && (!*secret || !json_is_true(json_object_get(config,"approvals"))))return recovery_missing(r);
+    if(approval && !json_is_true(json_object_get(config,"approvals")))return recovery_missing(r);
     if(approval && duplicate_header(in,"Authorization"))return error_json(r,401);
     const char *sid=recovery?recovery_sid(in):evhttp_find_header(in,"X-Term-LLM-Session-ID");
     if(recovery&&!sid)return recovery_missing(r);
@@ -578,7 +578,7 @@ static void receive(struct evhttp_request *r,void *opaque){
     // no connection for the decision. Service bounded authenticated reads via
     // the same run queue (never a second response, mutation, or event feed).
     int metadata_read=web && cmd==EVHTTP_REQ_GET && !len &&
-        (startup_read(path,query,sid) || (json_is_true(json_object_get(config,"approvals")) && strcmp(path,"/v1/events")));
+        (startup_read(path,query,sid) || (json_is_true(json_object_get(config,"approvals")) && strcmp(path,"/v1/events") && (strcmp(path,"/v1/sessions") || (query && *query))));
     if(run_busy&&(priority||bootstrap||metadata_read||meta_patch))return run_enqueue(r,req);
     char *encoded=json_dumps(req,JSON_COMPACT);json_decref(req);
     if(!encoded)return error_json(r,503);
@@ -595,7 +595,7 @@ uint64_t term_web_open(const uint8_t *json,size_t size,uint64_t port){
     if(loop||port<1||port>65535)return 0;
     config=json_loadb((const char*)json,size,JSON_REJECT_DUPLICATES,NULL);
     if(!config || !(mount=setting("base")) || !(secret=setting("token")) || !setting("yes") || !setting("no") || !setting("title") || strlen(mount)>900)return 0;
-    if(json_is_true(json_object_get(config,"approvals")) && (!*secret || !json_is_true(json_object_get(config,"web"))))return 0;
+    if(json_is_true(json_object_get(config,"approvals")) && !json_is_true(json_object_get(config,"web")))return 0;
     if(json_is_true(json_object_get(config,"uploads"))){
         const char *owner=setting("upload_owner");
         if(!owner || !*owner || !json_is_true(json_object_get(config,"approvals")))return 0;

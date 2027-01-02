@@ -37,23 +37,141 @@ needs { config.Yaml, agents.profile.Native } {
     .Ok(move cfg)
 }
 
+pub struct ServerAgents {
+    pub pinned: Option<Profile> = .None,
+    pub default_agent: str = "",
+    pub selectable: Vec<str> = [],
+    pub catalog_json: str = "",
+    pub actions_json: str = "{}",
+    pub canonical_cfg: cmd.CliConfig = cmd.CliConfig {},
+    pub provider_flag: str = "",
+    pub approval_flag: str = "",
+    pub read_dir: str = "",
+    pub config_file: str = "",
+}
+
+pub fn selectable_contains(names: [str], target: str) -> bool {
+    for item in names { if item == target { return true } }
+    false
+}
+
+pub fn resolve_default_agent(pinned: str, flag_set: bool, flag_val: str, config_val: str, selectable: [str]) -> Result<str, str> {
+    if !pinned.trim().is_empty() { return .Ok("") }
+    let raw = if flag_set { flag_val.trim() } else { config_val.trim() }
+    let key = if flag_set { "--default-agent" } else { "web.default_agent" }
+    if raw.is_empty() { return .Ok("") }
+    if !selectable_contains(selectable, raw) {
+        let avail = ""
+        for i in 0..selectable.len() {
+            if i > 0 { avail.push(", ") }
+            avail.push(selectable[i])
+        }
+        return .Err("invalid $key ${std.json.encode(raw)}: not an available agent (available: $avail)")
+    }
+    .Ok(raw.clone())
+}
+
+priv fn approval_governed_tool(name: str) -> bool {
+    tools.local_contains("read_file,write_file,edit_file,unified_diff,glob,grep,shell,view_image,show_media,inspect_media,image_generate,manage_workspace,spawn_agent,queue_agent,continue_agent,spawn_script", name)
+}
+
+priv fn profile_has_approval_actions(p: agents.profile.AgentProfile) -> bool {
+    let choice = agents.ask_tools_for(p)
+    let (limited, _) = agents.limit_tools(p, choice.names, choice.code)
+    if choice.code { return true }
+    for name in limited.split(",") {
+        if approval_governed_tool(name) { return true }
+    }
+    false
+}
+
+pub fn build_catalog(cfg: cmd.CliConfig) -> Result<(Vec<str>, str, str), str>
+needs { agents.profile.Native, std.sys.Env } {
+    let list = agents.list(cfg, false)?
+    let selectable: Vec<str> = []
+    let entries = "["
+    let actions = "{\"\":false"
+    for i in 0..list.len() {
+        let item = list[i]
+        let key = if !item.key.is_empty() { item.key.clone() } else { item.name.clone() }
+        selectable.push(key.clone())
+        if i > 0 { entries.push(",") }
+        let src = if item.source == "builtin" { "builtin" } else { "user" }
+        entries.push("{\"name\":${std.json.encode(key)}")
+        if !item.description.is_empty() { entries.push(",\"description\":${std.json.encode(item.description)}") }
+        entries.push(",\"source\":${std.json.encode(src)}")
+        if !item.provider.is_empty() { entries.push(",\"provider\":${std.json.encode(item.provider)}") }
+        if !item.model.is_empty() { entries.push(",\"model\":${std.json.encode(item.model)}") }
+        entries.push("}")
+        let has_actions = profile_has_approval_actions(item)
+        let flag = if has_actions { "true" } else { "false" }
+        actions.push(",${std.json.encode(key)}:$flag")
+    }
+    entries.push("]")
+    actions.push("}")
+    let sel_json = std.json.encode(selectable)
+    let catalog = "{\"agents\":$entries,\"selectable\":$sel_json,\"approval_actions\":$actions}"
+    .Ok((move selectable, move catalog, move actions))
+}
+
 pub fn profile_resolve(source: cmd.CliConfig, selector: str, provider_selector: str) -> Result<Profile,str>
 needs { agents.profile.Native, std.sys.Env } {
     // Reject directory selectors before the CLI lookup can interpret them.
-    if !agents.registry_name(selector) { return .Err("serve web requires a named installed user profile") }
+    if !agents.registry_name(selector) { return .Err("serve web requires a named installed or built-in agent") }
     let cfg = config.config_command(source,"chat")
-    // Keep the config sanity checks of the normal registry; never use its
-    // lower-priority roots to resolve web capability origins.
     let _ = agents.builtin_enabled(cfg)?
     let _ = agents.registry_roots(cfg)?
-    let (profile,policy) = app.serve.childlifecycle.profile_installed(cfg,agents.registry_user_root(),selector)?
-    let active = profile_project(cfg,profile,provider_selector)?
-    let _ = app.serve.childlifecycle.profile_model_policy(policy,active.provider,active.model)?
-    active.spawn = app.serve.childlifecycle.profile_enabled(profile,policy)
-    active.queue = tools.jobtools.queue_agent_profile_enabled(profile,policy)
-    active.wait = active.queue
-    active.policy = move policy
-    .Ok(move active)
+    let user_root = agents.registry_user_root()
+    let has_user = if !user_root.is_empty() {
+        (agents.profile.bundle_read(user_root, selector, "agent.yaml")?).is_some()
+    } else { false }
+    if has_user {
+        let (profile,policy) = app.serve.childlifecycle.profile_installed(cfg,user_root,selector)?
+        let active = profile_project(cfg,profile,provider_selector)?
+        let _ = app.serve.childlifecycle.profile_model_policy(policy,active.provider,active.model)?
+        active.spawn = app.serve.childlifecycle.profile_enabled(profile,policy)
+        active.queue = tools.jobtools.queue_agent_profile_enabled(profile,policy)
+        active.wait = active.queue
+        active.policy = move policy
+        return .Ok(move active)
+    }
+    let profile = agents.find_ask(cfg, selector, false)?
+    profile_project_general(cfg, profile, provider_selector)
+}
+
+priv fn profile_project_general(cfg: cmd.CliConfig, source: agents.profile.AgentProfile, provider_selector: str) -> Result<Profile,str>
+needs { agents.profile.Native, std.sys.Env } {
+    let profile = source.clone()
+    let choice = agents.ask_tools_for(profile)
+    let (limited, _) = agents.limit_tools(profile, choice.names, false)
+    let allowed_names = ""
+    for name in limited.split(",") {
+        if !tools.local_contains("read_file,write_file,edit_file,glob,grep,shell",name) { continue }
+        if !allowed_names.is_empty() { allowed_names.push(",") }
+        allowed_names.push(name)
+    }
+    if !provider_selector.is_empty() {
+        profile.provider = ""
+        profile.model = ""
+    }
+    let effective = agents.defaults(cfg,profile,"chat")?
+    let _ = agents.builtin.route_check(app.ask.model_gate(profile), effective, provider_selector, "")?
+    let provider = llm.factory.provider_name(effective,provider_selector)
+    let model = config.resolve_model(effective,provider_selector,"")?
+    if !llm.factory.selector_valid_model(model) { return .Err("invalid provider model identifier") }
+    let kind = agents.provider_type(effective.provider_json,provider) catch { _ => "" }
+    if provider == "ollama" && (kind == "ollama" || kind == "openai_compatible") {
+        effective.base_url = config.load_base_url(effective.base_url)?
+    }
+    let key = if !profile.key.is_empty() { profile.key.clone() } else { profile.name.clone() }
+    let root = if profile.source == "builtin" { "builtin" } else { profile.bundle_root.clone() }
+    let system = if app.ask.input_is_blank(profile.system) {
+        effective.chat_instructions.clone()
+    } else {
+        app.chat.agent_prompt(profile.system,"",root,key,"$provider:$model")?
+    }
+    .Ok(Profile { key, root, system, names: allowed_names,
+        provider, model, max_turns: effective.chat_max_turns, cfg: move effective, run: profile.run.clone() })
 }
 
 priv fn profile_project(cfg: cmd.CliConfig, source: agents.profile.AgentProfile, provider_selector: str) -> Result<Profile,str>

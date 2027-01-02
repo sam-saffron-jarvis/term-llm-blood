@@ -132,7 +132,7 @@ static uint64_t open_store(const uint8_t *data, size_t len) {
         json_decref(arg);
         return ok;
     }
-    if (!agent || !*agent || !root || *root != '/' || !workspace || *workspace != '/' ||
+    if (!agent || !*agent || !root || (*root != '/' && strcmp(root, "builtin")) || !workspace || *workspace != '/' ||
         !json_is_boolean(persist) || !store_open(json_is_true(persist), workspace, custom_path)) {
         json_decref(arg);
         return 0;
@@ -142,42 +142,43 @@ static uint64_t open_store(const uint8_t *data, size_t len) {
 }
 
 // 1 = owned session, 0 = absent ID, -1 = different binding, archived, or error.
-// Always compare the installed registry root and the startup workspace, never
-// a cookie, request setting, or a path restored from disk.
-static int owned(const char *id) {
+static int owned_info(const char *id, char *agent_out, size_t agent_cap, char *cwd_out, size_t cwd_cap) {
     static const char query[] =
         "SELECT COALESCE(agent,''),COALESCE(cwd,''),origin,COALESCE(archived,0),"
         "COALESCE((SELECT value FROM metadata WHERE key='blood.web.root.'||s.id),'') "
         "FROM sessions s WHERE id=?1";
     sqlite3_stmt *s = NULL;
     int result = -1;
+    if (agent_out && agent_cap) agent_out[0] = '\0';
+    if (cwd_out && cwd_cap) cwd_out[0] = '\0';
     if (sqlite3_prepare_v2(db, query, -1, &s, NULL) != SQLITE_OK ||
-        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK)
-        goto done;
+        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK) goto done;
     int rc = sqlite3_step(s);
-    if (rc == SQLITE_DONE) {
-        result = 0;
-    } else if (rc == SQLITE_ROW) {
+    if (rc == SQLITE_DONE) { result = 0; }
+    else if (rc == SQLITE_ROW) {
         const char *agent = (const char *)sqlite3_column_text(s, 0);
         const char *cwd = (const char *)sqlite3_column_text(s, 1);
         const char *origin = (const char *)sqlite3_column_text(s, 2);
         const char *root = (const char *)sqlite3_column_text(s, 4);
         if (agent && cwd && origin && root && !sqlite3_column_int(s, 3) &&
-            !strcmp(agent, bound("agent")) &&
             ((!binding && !*root) ||
-             (binding && !strcmp(origin, "web") && !strcmp(root, bound("root")) &&
-              !strcmp(cwd, bound("workspace")))))
+             (binding && !strcmp(agent, bound("agent")) && !strcmp(origin, "web") &&
+              !strcmp(root, bound("root")) && !strcmp(cwd, bound("workspace"))))) {
+            if (agent_out && agent_cap) snprintf(agent_out, agent_cap, "%s", agent);
+            if (cwd_out && cwd_cap) snprintf(cwd_out, cwd_cap, "%s", cwd);
             result = 1;
+        }
     }
 done:
     sqlite3_finalize(s);
     return result;
 }
+static int owned(const char *id) { return owned_info(id, NULL, 0, NULL, 0); }
 
 static int owned_search(const char *id, int allow_archived);
 
 static json_t *list(json_t *arg) {
-    json_t *rows = db_web_list_filtered(db, arg);
+    json_t *rows = db_web_list_filtered(db, arg, binding);
     if (!rows)
         return NULL;
     int allow_archived = arg && (json_is_true(json_object_get(arg, "archived")) ||
@@ -188,9 +189,6 @@ static json_t *list(json_t *arg) {
         int ok = id && (arg ? owned_search(id, allow_archived) : owned(id) == 1);
         if (!ok) {
             json_array_remove(rows, i - 1);
-        } else if (binding && json_object_set_new(row, "agent", json_string(bound("agent")))) {
-            json_decref(rows);
-            return NULL;
         }
     }
     return rows;
@@ -254,36 +252,35 @@ static json_t *load(const char *selector) {
     json_t *chat = db_web_read(db, selector);
     const char *id = getstr(chat, "id");
     sqlite3_stmt *s = NULL;
-    if (!id || owned(id) != 1)
-        goto fail;
-    if (!binding)
-        return chat;
-    if (json_object_set_new(chat, "agent", json_string(bound("agent"))) ||
-        json_object_set_new(chat, "root", json_string(bound("root"))) ||
-        json_object_set_new(chat, "workspace", json_string(bound("workspace"))) ||
+    char agent[256] = "", cwd[4096] = "";
+    if (!id || owned_info(id, agent, sizeof agent, cwd, sizeof cwd) != 1) goto fail;
+    if (!binding && !*agent) return chat;
+    if (json_object_set_new(chat, "agent", json_string(binding ? bound("agent") : agent)) ||
+        json_object_set_new(chat, "root", json_string(binding ? bound("root") : "")) ||
+        json_object_set_new(chat, "workspace", json_string(binding ? bound("workspace") : cwd)) ||
         sqlite3_prepare_v2(db, "SELECT value,(SELECT value FROM metadata WHERE "
                                "key='blood.web.attachments.'||?1||'.'||?2) FROM metadata WHERE "
                                "key='blood.web.rounds.'||?1||'.'||?2",
                            -1, &s, NULL) != SQLITE_OK ||
-        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK)
-        goto fail;
+        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK) goto fail;
     size_t i;
     json_t *turn;
     json_array_foreach(json_object_get(chat, "turns"), i, turn) {
         const char *response = getstr(turn, "response");
-        if (!response || sqlite3_bind_text(s, 2, response, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
-            sqlite3_step(s) != SQLITE_ROW)
-            goto fail;
+        if (!response || sqlite3_bind_text(s, 2, response, -1, SQLITE_TRANSIENT) != SQLITE_OK) goto fail;
+        int step = sqlite3_step(s);
+        if (step == SQLITE_DONE && !binding) {
+            // Started elsewhere, or by an older build: its tool steps are unknown.
+            if (sqlite3_reset(s) != SQLITE_OK || json_object_set_new(chat, "incomplete", json_true())) goto fail;
+            continue;
+        }
+        if (step != SQLITE_ROW) goto fail;
         const char *data = (const char *)sqlite3_column_text(s, 0);
         size_t bytes = (size_t)sqlite3_column_bytes(s, 0);
         json_t *rounds = data && bytes <= 32800 ? json_loadb(data, bytes, JSON_REJECT_DUPLICATES, NULL) : NULL;
-        if (!json_is_array(rounds)) {
-            json_decref(rounds);
-            goto fail;
-        }
-        if (json_object_set_new(turn, "rounds", rounds) || !load_attachments(s, id, turn) ||
-            sqlite3_reset(s) != SQLITE_OK)
-            goto fail;
+        if (!json_is_array(rounds)) { json_decref(rounds); goto fail; }
+        if (json_object_set_new(turn, "rounds", rounds) || (binding && !load_attachments(s, id, turn)) ||
+            sqlite3_reset(s) != SQLITE_OK) goto fail;
     }
     sqlite3_finalize(s);
     return chat;
@@ -337,21 +334,20 @@ static json_t *admit(json_t *arg) {
     return json_pack("{s:s,s:I,s:s,s:s,s:I}", "id", id, "number", (json_int_t)number, "client", client,
                      "response", response, "at", (json_int_t)t.tv_sec * 1000 + t.tv_nsec / 1000000);
 }
-static int first_binding(const char *id) {
+static int first_binding(const char *id, const char *agent, const char *ws, const char *root) {
     sqlite3_stmt *s = NULL;
-    static const char sql[] =
-        "UPDATE sessions SET agent=?2,cwd=?3,approval_mode='prompt' WHERE id=?1";
+    static const char sql[] = "UPDATE sessions SET agent=?2,cwd=?3,approval_mode='prompt' WHERE id=?1";
     int ok = sqlite3_prepare_v2(db, sql, -1, &s, NULL) == SQLITE_OK &&
              sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
-             sqlite3_bind_text(s, 2, bound("agent"), -1, SQLITE_STATIC) == SQLITE_OK &&
-             sqlite3_bind_text(s, 3, bound("workspace"), -1, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_bind_text(s, 2, agent, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+             sqlite3_bind_text(s, 3, ws, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
              sqlite3_step(s) == SQLITE_DONE && sqlite3_changes(db) == 1;
     sqlite3_finalize(s);
+    if (!ok || !root || !*root) return ok;
     s = NULL;
-    ok = ok && sqlite3_prepare_v2(db, "INSERT INTO metadata VALUES('blood.web.root.'||?1,?2)", -1,
-                                  &s, NULL) == SQLITE_OK &&
+    ok = sqlite3_prepare_v2(db, "INSERT INTO metadata VALUES('blood.web.root.'||?1,?2)", -1, &s, NULL) == SQLITE_OK &&
          sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
-         sqlite3_bind_text(s, 2, bound("root"), -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_bind_text(s, 2, root, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
          sqlite3_step(s) == SQLITE_DONE;
     sqlite3_finalize(s);
     return ok;
@@ -420,16 +416,17 @@ static int save_attachments(const char *id, json_t *turn) {
 static json_t *save(json_t *val) {
     json_t *chat = json_object_get(val, "chat");
     json_t *turns = json_object_get(chat, "turns");
-    const char *id = getstr(chat, "id");
+    const char *id = getstr(chat, "id"), *agent = getstr(chat, "agent"), *ws = getstr(chat, "workspace");
     size_t count = json_array_size(turns);
-    if (!id || !*id || !count || !execute("BEGIN IMMEDIATE"))
-        return NULL;
+    if (!id || !*id || !count || !execute("BEGIN IMMEDIATE")) return NULL;
     int owner = owned(id);
     json_t *last = json_array_get(turns, count - 1);
     int finish = json_is_true(json_object_get(val, "finish_switch"));
     if (owner >= 0 && !db_web_save(db, val) &&
-        (!binding || ((owner == 1 || first_binding(id)) && save_rounds(id, last) &&
-                      (finish || save_attachments(id, last)))) &&
+        (binding
+             ? ((owner == 1 || first_binding(id, bound("agent"), bound("workspace"), bound("root"))) &&
+                save_rounds(id, last) && (finish || save_attachments(id, last)))
+             : (!agent || !*agent || ((owner == 1 || first_binding(id, agent, ws ? ws : "", "")) && save_rounds(id, last)))) &&
         execute("COMMIT"))
         return json_object();
     execute("ROLLBACK");

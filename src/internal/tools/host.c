@@ -62,6 +62,7 @@ static bool foreground_agent_schema(const char *name,json_t *fn,json_t *schema) 
 
 static void local_reset(void) {
     advanced=false;
+    tool_shell_async(NULL,NULL,NULL);
     profile_host_close();
     tool_agents_close(); tool_media_close(); tool_workspace_close();
     free(tool_persona); tool_persona=NULL;
@@ -425,6 +426,7 @@ static char *internal_request(const char *op,json_t *req,int mode,const char **e
         tool_exec_watch_terminal((int)fd);
         return strdup("ok");
     }
+    if(!mode && (!strcmp(op,"shell_arm") || !strcmp(op,"shell_poll")))return tool_shell_async(op,req,err);
     // A launched worker may narrow its new registry. No tool callback may
     // issue this internal operation or turn an unconfirmed cwd into a grant.
     if(!strcmp(op,"child_unconfirmed_workspace")) {

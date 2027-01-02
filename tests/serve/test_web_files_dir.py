@@ -104,6 +104,16 @@ def main():
             st, hdrs, body = w.get("/ui/files/clip.mp4", headers={**auth, "Range": "bytes=-4"})
             assert st == 206 and body == b"6789" and hdrs["content-range"] == "bytes 6-9/10", (st, hdrs, body)
 
+            # A player's open-ended request on a long video gets a first part, not an error.
+            size = (64 << 20) + 5
+            with (fdir / "long.mp4").open("wb") as f:
+                f.truncate(size)
+            st, hdrs, body = w.get("/ui/files/long.mp4", headers={**auth, "Range": "bytes=0-"})
+            assert st == 206 and len(body) == 64 << 20, (st, len(body))
+            assert hdrs["content-range"] == f"bytes 0-{(64 << 20) - 1}/{size}", hdrs
+            st, hdrs, body = w.get("/ui/files/long.mp4", headers={**auth, "Range": f"bytes={64 << 20}-"})
+            assert st == 206 and len(body) == 5, (st, len(body))
+
             st, hdrs, _ = w.get("/ui/files/clip.mp4", headers={**auth, "Range": "bytes=100-200"})
             assert st == 416 and hdrs["content-range"] == "bytes */10", (st, hdrs)
 
@@ -132,7 +142,7 @@ def main():
         # 3. serve.files_dir in config.yaml works without --files-dir flag.
         w = Web(binary)
         cfg_file = w.home / ".config/term-llm/config.yaml"
-        cfg_file.write_text(cfg_file.read_text() + f"serve:\n  files_dir: {fdir}\n")
+        cfg_file.write_text(cfg_file.read_text() + f"serve: {{files_dir: '{fdir}'}}\n")
         with w:
             st, _, body = w.get("/ui/files/inside.txt")
             assert st == 200 and body == b"inside ok", (st, body)

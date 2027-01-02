@@ -65,7 +65,7 @@ Choose who approves actions with `--approval`:
 
 **Approve** allows only the displayed operation once. **Deny** skips the operation and returns a denial result; it does not stop the answer. Tool results go to the selected model and may contribute to saved context. Neither a login, an attachment, nor a previous decision authorizes another call.
 
-A response fails if the model takes longer than `--response-timeout` (default 30 minutes, or `serve.response_timeout`) to complete a reply. Each completed reply restarts the clock, and waiting for your decision pauses it. While a shell command runs, the server does not answer other requests, so **Stop** and reloading wait until it ends.
+A response fails if the model takes longer than `--response-timeout` (default 30 minutes, or `serve.response_timeout`) to complete a reply. Each completed reply restarts the clock, and waiting for your decision pauses it. While a shell command runs, the server continues answering state and reload requests, and **Stop** or `--response-timeout` terminates the command's process group immediately.
 
 ### Attach text or images
 
