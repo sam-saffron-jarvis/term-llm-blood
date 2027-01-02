@@ -13,6 +13,53 @@ static const char *web_column_text(sqlite3_stmt *stmt, int column) {
     return text ? (const char *)text : "";
 }
 
+static int ensure_store_instance_id(sqlite3 *db, char out[64]) {
+    out[0] = '\0';
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM main.metadata WHERE key='store_instance_id'", -1, &s, NULL) == SQLITE_OK) {
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            const char *v = web_column_text(s, 0);
+            if (*v && strlen(v) < 64) {
+                strcpy(out, v);
+                sqlite3_finalize(s);
+                return 1;
+            }
+        }
+        sqlite3_finalize(s);
+    }
+    unsigned char raw[16];
+    sqlite3_randomness(16, raw);
+    static const char hex[] = "0123456789abcdef";
+    char cand[40];
+    memcpy(cand, "store_", 6);
+    for (int i = 0; i < 16; i++) {
+        cand[6 + i * 2] = hex[raw[i] >> 4];
+        cand[7 + i * 2] = hex[raw[i] & 0x0F];
+    }
+    cand[38] = '\0';
+    s = NULL;
+    if (sqlite3_prepare_v2(db, "INSERT INTO main.metadata(key,value) VALUES('store_instance_id',?1) ON CONFLICT(key) DO NOTHING", -1, &s, NULL) != SQLITE_OK)
+        return 0;
+    sqlite3_bind_text(s, 1, cand, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(s);
+    sqlite3_finalize(s);
+    if (rc != SQLITE_DONE)
+        return 0;
+    s = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM main.metadata WHERE key='store_instance_id'", -1, &s, NULL) == SQLITE_OK) {
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            const char *v = web_column_text(s, 0);
+            if (*v && strlen(v) < 64) {
+                strcpy(out, v);
+                sqlite3_finalize(s);
+                return 1;
+            }
+        }
+        sqlite3_finalize(s);
+    }
+    return 0;
+}
+
 static size_t append_category_filter(char *sql, size_t cap, size_t pos, json_t *cats, const char **binds, int *nbind, int max_binds) {
     if (!json_is_array(cats) || json_array_size(cats) == 0)
         return pos;
@@ -132,8 +179,13 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
         " (SELECT m.response_id FROM main.messages AS m WHERE m.session_id=r.id AND (m.role='assistant' OR (m.role='event' AND"
         "  CASE WHEN json_valid(m.text_content) THEN m.text_content->>'strategy' END='refusal'))"
         "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1),r.transcript_rev,"
-        " r.long_title,r.name,r.mode,r.origin,r.pinned,r.pin_order,r.archived,r.activity,r.project_id,r.agent"
-        " FROM recent AS r ORDER BY r.pinned DESC,r.pin_rank ASC,rtrim(r.activity,'Z') DESC,r.number DESC,r.id DESC",
+        " r.long_title,r.name,r.mode,r.origin,r.pinned,r.pin_order,r.archived,r.activity,r.project_id,r.agent,"
+        " COALESCE(a.latest_attention_seq,0),COALESCE(a.response_id,''),COALESCE(a.final_rev,0),"
+        " COALESCE(a.seen_through_seq,0),COALESCE(a.seen_rev,0),COALESCE(a.seen_source,''),"
+        " COALESCE(a.outcome,''),COALESCE(a.terminal_at,0),"
+        " EXISTS(SELECT 1 FROM main.serve_response_lifecycle l WHERE l.session_id=r.id AND l.state='running')"
+        " FROM recent AS r LEFT JOIN main.session_attention a ON a.session_id=r.id"
+        " ORDER BY r.pinned DESC,r.pin_rank ASC,rtrim(r.activity,'Z') DESC,r.number DESC,r.id DESC",
         lim);
     sqlite3_stmt *stmt = NULL;
     if (pos >= sizeof sql || sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
@@ -141,12 +193,17 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
     for (int i = 0; i < ntbind; i++)
         sqlite3_bind_text(stmt, i + 1, tbinds[i], -1, SQLITE_TRANSIENT);
 
+    char store_id[64] = "";
+    ensure_store_instance_id(db, store_id);
+
     json_t *rows = json_array();
     int rc = SQLITE_ERROR;
     if (rows) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            sqlite3_int64 att_seq = sqlite3_column_int64(stmt, 20);
             json_t *row =
-                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I,s:s,s:s,s:s,s:s,s:b,s:I,s:b,s:s,s:s,s:s}",
+                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I,s:s,s:s,s:s,s:s,s:b,s:I,s:b,s:s,s:s,s:s,"
+                          "s:s,s:I,s:s,s:I,s:I,s:I,s:s,s:s,s:I,s:b}",
                           "id", web_column_text(stmt, 0),
                           "number", (json_int_t)sqlite3_column_int64(stmt, 1), "provider",
                           web_column_text(stmt, 2), "model", web_column_text(stmt, 3), "title",
@@ -163,7 +220,17 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
                           "archived", sqlite3_column_int(stmt, 16),
                           "activity_ts", web_column_text(stmt, 17),
                           "project_id", web_column_text(stmt, 18),
-                          "agent", web_column_text(stmt, 19));
+                          "agent", web_column_text(stmt, 19),
+                          "attention_store_instance_id", att_seq > 0 ? store_id : "",
+                          "attention_seq", (json_int_t)att_seq,
+                          "attention_response_id", web_column_text(stmt, 21),
+                          "attention_final_rev", (json_int_t)sqlite3_column_int64(stmt, 22),
+                          "seen_through_seq", (json_int_t)sqlite3_column_int64(stmt, 23),
+                          "seen_rev", (json_int_t)sqlite3_column_int64(stmt, 24),
+                          "seen_source", web_column_text(stmt, 25),
+                          "attention_outcome", web_column_text(stmt, 26),
+                          "attention_terminal_at", (json_int_t)sqlite3_column_int64(stmt, 27),
+                          "active_run", sqlite3_column_int(stmt, 28));
             if (!row || json_array_append_new(rows, row) != 0) {
                 rc = SQLITE_ERROR;
                 break;
@@ -668,4 +735,344 @@ json_t *db_web_mutate(sqlite3 *db, int op, json_t *arg) {
     if (op == 4)
         return mutate_pinned_write(db, arg);
     return NULL;
+}
+
+static json_t *read_attention_state_row(sqlite3 *db, const char *session_id, const char *store_id) {
+    static const char sql[] =
+        "SELECT session_id,latest_attention_seq,response_id,run_epoch,outcome,"
+        "started_rev,final_rev,COALESCE(terminal_at,0),seen_through_seq,COALESCE(seen_at,0),"
+        "seen_rev,COALESCE(seen_source,'') FROM main.session_attention WHERE session_id=?1";
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK)
+        return NULL;
+    sqlite3_bind_text(s, 1, session_id, -1, SQLITE_TRANSIENT);
+    json_t *out = NULL;
+    if (sqlite3_step(s) == SQLITE_ROW) {
+        sqlite3_int64 latest = sqlite3_column_int64(s, 1);
+        sqlite3_int64 seen = sqlite3_column_int64(s, 8);
+        out = json_pack("{s:s,s:s,s:I,s:s,s:I,s:s,s:I,s:I,s:I,s:I,s:I,s:s,s:I,s:b}",
+                        "store_instance_id", store_id,
+                        "session_id", web_column_text(s, 0),
+                        "latest_attention_seq", (json_int_t)latest,
+                        "response_id", web_column_text(s, 2),
+                        "run_epoch", (json_int_t)sqlite3_column_int64(s, 3),
+                        "outcome", web_column_text(s, 4),
+                        "started_rev", (json_int_t)sqlite3_column_int64(s, 5),
+                        "final_rev", (json_int_t)sqlite3_column_int64(s, 6),
+                        "terminal_at", (json_int_t)sqlite3_column_int64(s, 7),
+                        "seen_through_seq", (json_int_t)seen,
+                        "seen_rev", (json_int_t)sqlite3_column_int64(s, 10),
+                        "seen_source", web_column_text(s, 11),
+                        "seen_at", (json_int_t)sqlite3_column_int64(s, 9),
+                        "attention_unseen", latest > seen);
+    }
+    sqlite3_finalize(s);
+    return out;
+}
+
+json_t *db_web_attention_list(sqlite3 *db, json_t *arg, json_t *binding) {
+    const char *kind = json_string_value(json_object_get(arg, "kind"));
+    sqlite3_int64 req_ver = (sqlite3_int64)json_integer_value(json_object_get(arg, "snapshot_version"));
+    sqlite3_int64 limit = (sqlite3_int64)json_integer_value(json_object_get(arg, "limit"));
+    sqlite3_int64 c_seq = (sqlite3_int64)json_integer_value(json_object_get(arg, "cursor_seq"));
+    sqlite3_int64 c_started = (sqlite3_int64)json_integer_value(json_object_get(arg, "cursor_started_at"));
+    sqlite3_int64 c_req = (sqlite3_int64)json_integer_value(json_object_get(arg, "cursor_required_since"));
+    const char *c_resp = json_string_value(json_object_get(arg, "cursor_response_id"));
+    if (!kind || limit < 1 || limit > 500)
+        return NULL;
+    char store_id[64] = "";
+    if (!ensure_store_instance_id(db, store_id))
+        return NULL;
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
+        return NULL;
+
+    static const char ver_sql[] =
+        "SELECT COALESCE(MAX(sequence),0) FROM main.session_change_log WHERE kind IN ("
+        "'session.lifecycle_changed','session.attention_changed','session.created','session.deleted',"
+        "'session.metadata_changed','project.membership_changed','project.created','project.updated','project.deleted')";
+    sqlite3_stmt *vs = NULL;
+    sqlite3_int64 version = 0;
+    int vok = sqlite3_prepare_v2(db, ver_sql, -1, &vs, NULL) == SQLITE_OK && sqlite3_step(vs) == SQLITE_ROW;
+    if (vok)
+        version = sqlite3_column_int64(vs, 0);
+    sqlite3_finalize(vs);
+    if (!vok) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return NULL;
+    }
+    if (req_ver > 0 && req_ver != version) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return json_pack("{s:b}", "conflict", 1);
+    }
+
+    const char *own_clause = binding
+        ? " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=? AND s.origin='web' AND s.agent=? AND s.cwd=?"
+        : " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=?";
+    char sql[3072];
+    int n = -1;
+    if (!strcmp(kind, "unseen")) {
+        n = snprintf(sql, sizeof sql,
+            "SELECT a.session_id,COALESCE(s.number,0),a.response_id,COALESCE(l.state,a.outcome),a.latest_attention_seq,"
+            "a.started_rev,a.final_rev,COALESCE(s.generated_short_title,s.name,''),COALESCE(s.generated_long_title,''),"
+            "COALESCE(s.project_id,''),a.outcome,COALESCE(l.started_at,a.terminal_at,0),COALESCE(a.terminal_at,0),"
+            "COALESCE(l.lease_expires_at,0),0,'',0,0,a.seen_through_seq,a.seen_rev,COALESCE(a.seen_source,'') "
+            "FROM main.session_attention a JOIN main.sessions s ON s.id=a.session_id "
+            "LEFT JOIN main.serve_response_lifecycle l ON l.response_id=a.response_id "
+            "WHERE a.latest_attention_seq>a.seen_through_seq AND s.parent_id IS NULL%s "
+            "AND (?=0 OR a.latest_attention_seq<?) "
+            "ORDER BY a.latest_attention_seq DESC LIMIT ?", own_clause);
+    } else if (!strcmp(kind, "running")) {
+        n = snprintf(sql, sizeof sql,
+            "SELECT l.session_id,COALESCE(s.number,0),l.response_id,l.state,0,l.started_rev,l.final_rev,"
+            "COALESCE(s.generated_short_title,s.name,''),COALESCE(s.generated_long_title,''),"
+            "COALESCE(s.project_id,''),'',l.started_at,0,COALESCE(l.lease_expires_at,0),0,'',0,0,"
+            "COALESCE(a.seen_through_seq,0),COALESCE(a.seen_rev,0),COALESCE(a.seen_source,'') "
+            "FROM main.serve_response_lifecycle l JOIN main.sessions s ON s.id=l.session_id "
+            "LEFT JOIN main.session_attention a ON a.session_id=l.session_id "
+            "WHERE l.state='running' AND s.parent_id IS NULL%s "
+            "AND NOT EXISTS (SELECT 1 FROM main.serve_response_lifecycle newer "
+            "  WHERE newer.session_id=l.session_id AND newer.state='running' "
+            "    AND (newer.started_at>l.started_at OR (newer.started_at=l.started_at AND newer.response_id>l.response_id))) "
+            "AND (?=0 OR l.started_at>? OR (l.started_at=? AND l.response_id>?)) "
+            "ORDER BY l.started_at,l.response_id LIMIT ?", own_clause);
+    } else if (!strcmp(kind, "input_required")) {
+        n = snprintf(sql, sizeof sql,
+            "SELECT l.session_id,COALESCE(s.number,0),l.response_id,l.state,0,l.started_rev,l.final_rev,"
+            "COALESCE(s.generated_short_title,s.name,''),COALESCE(s.generated_long_title,''),"
+            "COALESCE(s.project_id,''),'',l.started_at,0,COALESCE(l.lease_expires_at,0),"
+            "l.interaction_required_count,COALESCE(l.interaction_required_kinds,''),COALESCE(l.interaction_required_since,0),"
+            "l.interaction_state_rev,COALESCE(a.seen_through_seq,0),COALESCE(a.seen_rev,0),COALESCE(a.seen_source,'') "
+            "FROM main.serve_response_lifecycle l JOIN main.sessions s ON s.id=l.session_id "
+            "LEFT JOIN main.session_attention a ON a.session_id=l.session_id "
+            "WHERE l.state='running' AND l.interaction_required_count>0 AND s.parent_id IS NULL%s "
+            "AND NOT EXISTS (SELECT 1 FROM main.serve_response_lifecycle newer "
+            "  WHERE newer.session_id=l.session_id AND newer.state='running' "
+            "    AND (newer.started_at>l.started_at OR (newer.started_at=l.started_at AND newer.response_id>l.response_id))) "
+            "AND (?=0 OR COALESCE(l.interaction_required_since,l.started_at)>? "
+            "     OR (COALESCE(l.interaction_required_since,l.started_at)=? AND l.response_id>?)) "
+            "ORDER BY COALESCE(l.interaction_required_since,l.started_at),l.response_id LIMIT ?", own_clause);
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (n < 0 || (size_t)n >= sizeof sql || sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return NULL;
+    }
+    int bi = 1;
+    sqlite3_bind_text(stmt, bi++, binding ? json_string_value(json_object_get(binding, "root")) : "", -1, SQLITE_TRANSIENT);
+    if (binding) {
+        sqlite3_bind_text(stmt, bi++, json_string_value(json_object_get(binding, "agent")), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(stmt, bi++, json_string_value(json_object_get(binding, "workspace")), -1, SQLITE_TRANSIENT);
+    }
+    if (!strcmp(kind, "unseen")) {
+        sqlite3_bind_int64(stmt, bi++, c_seq);
+        sqlite3_bind_int64(stmt, bi++, c_seq);
+    } else if (!strcmp(kind, "running")) {
+        sqlite3_bind_int64(stmt, bi++, c_started);
+        sqlite3_bind_int64(stmt, bi++, c_started);
+        sqlite3_bind_int64(stmt, bi++, c_started);
+        sqlite3_bind_text(stmt, bi++, c_resp ? c_resp : "", -1, SQLITE_TRANSIENT);
+    } else {
+        sqlite3_bind_int64(stmt, bi++, c_req);
+        sqlite3_bind_int64(stmt, bi++, c_req);
+        sqlite3_bind_int64(stmt, bi++, c_req);
+        sqlite3_bind_text(stmt, bi++, c_resp ? c_resp : "", -1, SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_int64(stmt, bi++, limit + 1);
+
+    json_t *rows = json_array();
+    int rc = SQLITE_ERROR;
+    if (rows) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            json_t *row = json_pack(
+                "{s:s,s:I,s:s,s:s,s:I,s:I,s:I,s:s,s:s,s:s,s:s,s:I,s:I,s:I,s:I,s:s,s:I,s:I,s:I,s:I,s:s}",
+                "session_id", web_column_text(stmt, 0),
+                "session_number", (json_int_t)sqlite3_column_int64(stmt, 1),
+                "response_id", web_column_text(stmt, 2),
+                "lifecycle_state", web_column_text(stmt, 3),
+                "attention_seq", (json_int_t)sqlite3_column_int64(stmt, 4),
+                "started_rev", (json_int_t)sqlite3_column_int64(stmt, 5),
+                "final_rev", (json_int_t)sqlite3_column_int64(stmt, 6),
+                "short_title", web_column_text(stmt, 7),
+                "long_title", web_column_text(stmt, 8),
+                "project_id", web_column_text(stmt, 9),
+                "outcome", web_column_text(stmt, 10),
+                "started_at", (json_int_t)sqlite3_column_int64(stmt, 11),
+                "terminal_at", (json_int_t)sqlite3_column_int64(stmt, 12),
+                "lease_expires_at", (json_int_t)sqlite3_column_int64(stmt, 13),
+                "pending_interaction_count", (json_int_t)sqlite3_column_int64(stmt, 14),
+                "pending_interaction_kinds_json", web_column_text(stmt, 15),
+                "interaction_required_since", (json_int_t)sqlite3_column_int64(stmt, 16),
+                "interaction_state_rev", (json_int_t)sqlite3_column_int64(stmt, 17),
+                "seen_through_seq", (json_int_t)sqlite3_column_int64(stmt, 18),
+                "seen_rev", (json_int_t)sqlite3_column_int64(stmt, 19),
+                "seen_source", web_column_text(stmt, 20));
+            if (!row || json_array_append_new(rows, row) != 0) {
+                rc = SQLITE_ERROR;
+                break;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    if (rc != SQLITE_DONE) {
+        json_decref(rows);
+        return NULL;
+    }
+    return json_pack("{s:s,s:I,s:o}", "store_instance_id", store_id, "snapshot_version", (json_int_t)version, "rows", rows);
+}
+
+json_t *db_web_attention_write(sqlite3 *db, json_t *arg, json_t *binding) {
+    const char *raw_id = json_string_value(json_object_get(arg, "session_id"));
+    int is_num = json_is_true(json_object_get(arg, "is_number"));
+    sqlite3_int64 num = (sqlite3_int64)json_integer_value(json_object_get(arg, "number"));
+    const char *req_store_id = json_string_value(json_object_get(arg, "store_instance_id"));
+    sqlite3_int64 through_seq = (sqlite3_int64)json_integer_value(json_object_get(arg, "through_seq"));
+    int unseen = json_is_true(json_object_get(arg, "unseen"));
+    const char *source = json_string_value(json_object_get(arg, "source"));
+    sqlite3_int64 now_ms = (sqlite3_int64)json_integer_value(json_object_get(arg, "now_ms"));
+    if (!raw_id || !req_store_id || through_seq <= 0)
+        return json_pack("{s:b}", "conflict", 1);
+
+    char store_id[64] = "";
+    if (!ensure_store_instance_id(db, store_id))
+        return NULL;
+    if (!unseen && strcmp(req_store_id, store_id) != 0)
+        return json_pack("{s:b}", "conflict", 1);
+
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return NULL;
+
+    char sid[256] = "";
+    const char *own_clause = binding
+        ? " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=?2 AND s.origin='web' AND s.agent=?3 AND s.cwd=?4"
+        : " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=?2";
+    char find_sql[512];
+    snprintf(find_sql, sizeof find_sql, "SELECT s.id FROM main.sessions s WHERE %s%s", is_num ? "s.number=?1" : "s.id=?1", own_clause);
+    sqlite3_stmt *fs = NULL;
+    int found = 0;
+    if (sqlite3_prepare_v2(db, find_sql, -1, &fs, NULL) == SQLITE_OK) {
+        if (is_num)
+            sqlite3_bind_int64(fs, 1, num);
+        else
+            sqlite3_bind_text(fs, 1, raw_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(fs, 2, binding ? json_string_value(json_object_get(binding, "root")) : "", -1, SQLITE_TRANSIENT);
+        if (binding) {
+            sqlite3_bind_text(fs, 3, json_string_value(json_object_get(binding, "agent")), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(fs, 4, json_string_value(json_object_get(binding, "workspace")), -1, SQLITE_TRANSIENT);
+        }
+        if (sqlite3_step(fs) == SQLITE_ROW) {
+            const char *v = web_column_text(fs, 0);
+            if (*v && strlen(v) < sizeof sid) {
+                strcpy(sid, v);
+                found = 1;
+            }
+        }
+        sqlite3_finalize(fs);
+    }
+    if (!found) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return json_pack("{s:b}", "not_found", 1);
+    }
+
+    json_t *cur = read_attention_state_row(db, sid, store_id);
+    if (!cur) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return json_pack("{s:b}", "conflict", 1);
+    }
+    sqlite3_int64 latest = (sqlite3_int64)json_integer_value(json_object_get(cur, "latest_attention_seq"));
+    sqlite3_int64 seen_through = (sqlite3_int64)json_integer_value(json_object_get(cur, "seen_through_seq"));
+    sqlite3_int64 final_rev = (sqlite3_int64)json_integer_value(json_object_get(cur, "final_rev"));
+
+    if (unseen) {
+        if (strcmp(req_store_id, store_id) != 0 || through_seq != latest || seen_through < through_seq) {
+            json_decref(cur);
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return json_pack("{s:b}", "conflict", 1);
+        }
+        sqlite3_stmt *us = NULL;
+        static const char u_sql[] =
+            "UPDATE main.session_attention SET seen_through_seq=("
+            "SELECT COALESCE(MAX(attention_seq),0) FROM main.serve_response_lifecycle WHERE session_id=?1 AND attention_seq<?2),"
+            "seen_rev=seen_rev+1,seen_source='manual',seen_at=NULL,updated_at=?3 WHERE session_id=?1";
+        int ok = sqlite3_prepare_v2(db, u_sql, -1, &us, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(us, 1, sid, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(us, 2, through_seq) == SQLITE_OK &&
+                 sqlite3_bind_int64(us, 3, now_ms) == SQLITE_OK &&
+                 sqlite3_step(us) == SQLITE_DONE;
+        sqlite3_finalize(us);
+        sqlite3_stmt *cs = NULL;
+        if (ok) {
+            ok = sqlite3_prepare_v2(db, "INSERT INTO main.session_change_log(kind,session_id,transcript_rev) VALUES('session.attention_changed',?1,?2)", -1, &cs, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(cs, 1, sid, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(cs, 2, final_rev) == SQLITE_OK &&
+                 sqlite3_step(cs) == SQLITE_DONE;
+            sqlite3_finalize(cs);
+        }
+        json_decref(cur);
+        if (!ok) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return NULL;
+        }
+        cur = read_attention_state_row(db, sid, store_id);
+        if (!cur || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+            json_decref(cur);
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return NULL;
+        }
+        return json_pack("{s:o}", "state", cur);
+    }
+
+    if (through_seq > latest) {
+        json_decref(cur);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return json_pack("{s:b}", "conflict", 1);
+    }
+    if (through_seq > seen_through) {
+        if (through_seq != latest) {
+            sqlite3_stmt *ms = NULL;
+            int exact = 0;
+            if (sqlite3_prepare_v2(db, "SELECT 1 FROM main.serve_response_lifecycle WHERE session_id=?1 AND attention_seq=?2", -1, &ms, NULL) == SQLITE_OK) {
+                sqlite3_bind_text(ms, 1, sid, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(ms, 2, through_seq);
+                exact = sqlite3_step(ms) == SQLITE_ROW;
+                sqlite3_finalize(ms);
+            }
+            if (!exact) {
+                json_decref(cur);
+                sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+                return json_pack("{s:b}", "conflict", 1);
+            }
+        }
+        sqlite3_stmt *us = NULL;
+        static const char s_sql[] =
+            "UPDATE main.session_attention SET seen_through_seq=MAX(seen_through_seq,?1),"
+            "seen_rev=seen_rev+1,seen_source=?2,seen_at=?3,updated_at=?3 WHERE session_id=?4";
+        int ok = sqlite3_prepare_v2(db, s_sql, -1, &us, NULL) == SQLITE_OK &&
+                 sqlite3_bind_int64(us, 1, through_seq) == SQLITE_OK &&
+                 sqlite3_bind_text(us, 2, source ? source : "", -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(us, 3, now_ms) == SQLITE_OK &&
+                 sqlite3_bind_text(us, 4, sid, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_step(us) == SQLITE_DONE;
+        sqlite3_finalize(us);
+        sqlite3_stmt *cs = NULL;
+        if (ok) {
+            ok = sqlite3_prepare_v2(db, "INSERT INTO main.session_change_log(kind,session_id,transcript_rev) VALUES('session.attention_changed',?1,?2)", -1, &cs, NULL) == SQLITE_OK &&
+                 sqlite3_bind_text(cs, 1, sid, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                 sqlite3_bind_int64(cs, 2, final_rev) == SQLITE_OK &&
+                 sqlite3_step(cs) == SQLITE_DONE;
+            sqlite3_finalize(cs);
+        }
+        json_decref(cur);
+        if (!ok) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return NULL;
+        }
+        cur = read_attention_state_row(db, sid, store_id);
+    }
+    if (!cur || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        json_decref(cur);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return NULL;
+    }
+    return json_pack("{s:o}", "state", cur);
 }

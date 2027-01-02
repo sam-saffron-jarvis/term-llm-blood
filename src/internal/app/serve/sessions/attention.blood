@@ -1,0 +1,415 @@
+namespace app.serve.sessions
+
+// GET /v1/attention and POST /v1/sessions/{id}/attention/{seen,unseen}.
+// Go: internal/app/serve/serve_attention.go and internal/session/attention.go.
+
+priv struct AttentionCursor {
+    seq: i64 = 0,
+    started_at: i64 = 0,
+    required_since: i64 = 0,
+    response_id: str = "",
+}
+
+@derive(std.Json)
+priv struct AttentionListReq {
+    kind: str,
+    limit: i64,
+    snapshot_version: i64,
+    cursor_seq: i64,
+    cursor_started_at: i64,
+    cursor_required_since: i64,
+    cursor_response_id: str,
+}
+
+@derive(std.Json)
+priv struct AttentionRow {
+    session_id: str = "",
+    session_number: i64 = 0,
+    response_id: str = "",
+    lifecycle_state: str = "",
+    attention_seq: i64 = 0,
+    started_rev: i64 = 0,
+    final_rev: i64 = 0,
+    short_title: str = "",
+    long_title: str = "",
+    project_id: str = "",
+    outcome: str = "",
+    started_at: i64 = 0,
+    terminal_at: i64 = 0,
+    lease_expires_at: i64 = 0,
+    pending_interaction_count: i64 = 0,
+    pending_interaction_kinds_json: str = "",
+    interaction_required_since: i64 = 0,
+    interaction_state_rev: i64 = 0,
+    seen_through_seq: i64 = 0,
+    seen_rev: i64 = 0,
+    seen_source: str = "",
+}
+
+@derive(std.Json)
+priv struct AttentionListResp {
+    conflict: bool = false,
+    store_instance_id: str = "",
+    snapshot_version: i64 = 0,
+    rows: Vec<AttentionRow> = [],
+}
+
+@derive(std.Json)
+priv struct AttentionWriteReq {
+    session_id: str,
+    is_number: bool,
+    number: i64,
+    store_instance_id: str,
+    through_seq: i64,
+    unseen: bool,
+    source: str,
+    now_ms: i64,
+}
+
+@derive(std.Json)
+priv struct AttentionStateRow {
+    store_instance_id: str = "",
+    session_id: str = "",
+    latest_attention_seq: i64 = 0,
+    response_id: str = "",
+    run_epoch: i64 = 0,
+    outcome: str = "",
+    started_rev: i64 = 0,
+    final_rev: i64 = 0,
+    terminal_at: i64 = 0,
+    seen_through_seq: i64 = 0,
+    seen_rev: i64 = 0,
+    seen_source: str = "",
+    seen_at: i64 = 0,
+    attention_unseen: bool = false,
+}
+
+@derive(std.Json)
+priv struct AttentionWriteResp {
+    not_found: bool = false,
+    conflict: bool = false,
+    state: Option<AttentionStateRow> = .None,
+}
+
+priv fn format_ms_rfc3339(ms: i64) -> str {
+    if ms <= 0 { return "" }
+    let ns = ms * 1_000_000
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+priv fn encode_attention_cursor(c: AttentionCursor) -> str {
+    let json = "{"
+    let first = true
+    if c.seq != 0 {
+        json.push("\"s\":${c.seq}")
+        first = false
+    }
+    if c.started_at != 0 {
+        if !first { json.push(",") }
+        json.push("\"t\":${c.started_at}")
+        first = false
+    }
+    if c.required_since != 0 {
+        if !first { json.push(",") }
+        json.push("\"u\":${c.required_since}")
+        first = false
+    }
+    if !c.response_id.is_empty() {
+        if !first { json.push(",") }
+        json.push("\"r\":${std.json.encode(c.response_id)}")
+    }
+    json.push("}")
+    std.enc.base64_str(std.bytes.of_str(json), std.enc.Base64.UrlNoPad)
+}
+
+priv fn decode_attention_cursor(raw: str) -> Result<AttentionCursor, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Ok(AttentionCursor {}) }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(trimmed), std.enc.Base64.UrlNoPad) catch {
+        _ => return .Err("conflict")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => return .Err("conflict")
+    }
+    let c = try {
+        let doc = std.json.Cursor.new(text)
+        let seq = doc.i64_or("s", 0)?
+        let started_at = doc.i64_or("t", 0)?
+        let required_since = doc.i64_or("u", 0)?
+        let response_id = doc.str_or("r", "")?
+        AttentionCursor { seq, started_at, required_since, response_id }
+    } catch { _ => return .Err("conflict") }
+    .Ok(move c)
+}
+
+priv fn encode_attention_state_json(s: AttentionStateRow) -> str {
+    let out = "{\"store_instance_id\":${std.json.encode(s.store_instance_id)},\"session_id\":${std.json.encode(s.session_id)},\"latest_attention_seq\":${s.latest_attention_seq}"
+    if !s.response_id.is_empty() { out.push(",\"response_id\":${std.json.encode(s.response_id)}") }
+    if s.run_epoch != 0 { out.push(",\"run_epoch\":${s.run_epoch}") }
+    if !s.outcome.is_empty() { out.push(",\"outcome\":${std.json.encode(s.outcome)}") }
+    if s.started_rev != 0 { out.push(",\"started_rev\":${s.started_rev}") }
+    if s.final_rev != 0 { out.push(",\"final_rev\":${s.final_rev}") }
+    if s.terminal_at > 0 { out.push(",\"terminal_at\":${std.json.encode(format_ms_rfc3339(s.terminal_at))}") }
+    out.push(",\"seen_through_seq\":${s.seen_through_seq},\"seen_rev\":${s.seen_rev}")
+    if !s.seen_source.is_empty() { out.push(",\"seen_source\":${std.json.encode(s.seen_source)}") }
+    if s.seen_at > 0 { out.push(",\"seen_at\":${std.json.encode(format_ms_rfc3339(s.seen_at))}") }
+    out.push(",\"attention_unseen\":${s.attention_unseen}}")
+    out
+}
+
+priv fn encode_attention_item_json(kind: str, r: AttentionRow) -> str {
+    let out = "{\"seen_through_seq\":${r.seen_through_seq},\"seen_rev\":${r.seen_rev}"
+    if !r.seen_source.is_empty() { out.push(",\"seen_source\":${std.json.encode(r.seen_source)}") }
+    out.push(",\"session_id\":${std.json.encode(r.session_id)}")
+    if r.session_number != 0 { out.push(",\"session_number\":${r.session_number}") }
+    out.push(",\"response_id\":${std.json.encode(r.response_id)},\"kind\":${std.json.encode(kind)},\"lifecycle_state\":${std.json.encode(r.lifecycle_state)}")
+    if r.attention_seq != 0 { out.push(",\"attention_seq\":${r.attention_seq}") }
+    if r.started_rev != 0 { out.push(",\"started_rev\":${r.started_rev}") }
+    if r.final_rev != 0 { out.push(",\"final_rev\":${r.final_rev}") }
+    if !r.short_title.is_empty() { out.push(",\"short_title\":${std.json.encode(r.short_title)}") }
+    if !r.long_title.is_empty() { out.push(",\"long_title\":${std.json.encode(r.long_title)}") }
+    if !r.project_id.is_empty() { out.push(",\"project_id\":${std.json.encode(r.project_id)}") }
+    if !r.outcome.is_empty() { out.push(",\"outcome\":${std.json.encode(r.outcome)}") }
+    if r.started_at > 0 { out.push(",\"started_at\":${std.json.encode(format_ms_rfc3339(r.started_at))}") }
+    if r.terminal_at > 0 { out.push(",\"terminal_at\":${std.json.encode(format_ms_rfc3339(r.terminal_at))}") }
+    if r.lease_expires_at > 0 { out.push(",\"lease_expires_at\":${std.json.encode(format_ms_rfc3339(r.lease_expires_at))}") }
+    if r.pending_interaction_count > 0 {
+        out.push(",\"interaction_required\":true")
+    }
+    if r.interaction_state_rev != 0 { out.push(",\"interaction_state_rev\":${r.interaction_state_rev}") }
+    if r.pending_interaction_count != 0 { out.push(",\"pending_interaction_count\":${r.pending_interaction_count}") }
+    if !r.pending_interaction_kinds_json.is_empty() {
+        let kinds = std.json.decode<Vec<str>>(r.pending_interaction_kinds_json) catch { _ => [] }
+        if !kinds.is_empty() {
+            out.push(",\"pending_interaction_kinds\":${std.json.encode(kinds)}")
+        }
+    }
+    if r.interaction_required_since > 0 {
+        out.push(",\"interaction_required_since\":${std.json.encode(format_ms_rfc3339(r.interaction_required_since))}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn decode_attention_write_body(raw: str) -> Result<(str, i64), str> fails { std.json.Bad } {
+    let err = "store_instance_id and a positive through_seq are required"
+    let docs = std.json.Cursor.new(raw)
+    let .Some(root) = docs.next_doc()? else { return .Err(err) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(err) }
+    let store_id = ""
+    let through_seq: i64 = 0
+    let seen_store = false
+    let seen_seq = false
+    while (root.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "store_instance_id" => {
+                if seen_store { return .Err(err) }
+                store_id = field.value.as_str()?.clone()
+                seen_store = true
+            },
+            "through_seq" => {
+                if seen_seq { return .Err(err) }
+                through_seq = field.value.as_i64()?
+                seen_seq = true
+            },
+            _ => return .Err(err),
+        }
+    }
+    if store_id.trim().is_empty() || through_seq <= 0 { return .Err(err) }
+    .Ok((store_id, through_seq))
+}
+
+priv fn sanitize_attention_source(raw: str) -> str {
+    match raw {
+        "web" | "tui" | "hub" | "manual" => raw.clone(),
+        _ => "",
+    }
+}
+
+pub fn handle_attention(req: app.serve.Request) needs { image.Native } {
+    if req.method != "GET" {
+        app.serve.send_allow("GET", openai_error("invalid_request_error", "method not allowed"))
+        return
+    }
+    let params = std.url.QueryParams.parse(req.query) catch {
+        _ => { app.serve.send(400, openai_error("invalid_request_error", "invalid query parameters")); return }
+    }
+    let kind = param_or(params, "kind").trim()
+    if kind != "unseen" && kind != "running" && kind != "input_required" {
+        app.serve.send(400, openai_error("invalid_request_error", "kind must be unseen, running, or input_required"))
+        return
+    }
+    let limit: i64 = 200
+    let limit_raw = param_or(params, "limit").trim()
+    if !limit_raw.is_empty() {
+        let parsed = std.text.parse_i64(limit_raw) catch {
+            _ => { app.serve.send(400, openai_error("invalid_request_error", "limit must be between 1 and 500")); return }
+        }
+        if parsed <= 0 || parsed > 500 {
+            app.serve.send(400, openai_error("invalid_request_error", "limit must be between 1 and 500"))
+            return
+        }
+        limit = parsed
+    }
+    let snap_ver: i64 = 0
+    let snap_raw = param_or(params, "snapshot_version").trim()
+    if !snap_raw.is_empty() {
+        let parsed = std.text.parse_i64(snap_raw) catch {
+            _ => { app.serve.send(400, openai_error("invalid_request_error", "snapshot_version must be positive")); return }
+        }
+        if parsed <= 0 {
+            app.serve.send(400, openai_error("invalid_request_error", "snapshot_version must be positive"))
+            return
+        }
+        snap_ver = parsed
+    }
+    let raw_cursor = param_or(params, "cursor")
+    let cursor = match decode_attention_cursor(raw_cursor) {
+        .Ok(v) => v,
+        .Err(_) => {
+            app.serve.send(409, openai_error("conflict_error", "attention snapshot changed; restart pagination"))
+            return
+        },
+    }
+    let db_req = AttentionListReq {
+        kind: kind.clone(),
+        limit,
+        snapshot_version: snap_ver,
+        cursor_seq: cursor.seq,
+        cursor_started_at: cursor.started_at,
+        cursor_required_since: cursor.required_since,
+        cursor_response_id: cursor.response_id.clone(),
+    }
+    let raw_resp = storage(15, std.json.encode(db_req), 2097152)
+    if raw_resp.is_empty() {
+        app.serve.send(500, openai_error("server_error", "failed to read attention snapshot"))
+        return
+    }
+    let resp = std.json.decode<AttentionListResp>(raw_resp) catch {
+        _ => { app.serve.send(500, openai_error("server_error", "failed to read attention snapshot")); return }
+    }
+    if resp.conflict {
+        app.serve.send(409, openai_error("conflict_error", "attention snapshot changed; restart pagination"))
+        return
+    }
+    let lim_u = limit.to_u64()
+    let has_more = resp.rows.len() > lim_u
+    let take = if has_more { lim_u } else { resp.rows.len() }
+    let next_cursor = ""
+    if has_more && take > 0 {
+        let last = resp.rows[take - 1]
+        if kind == "unseen" {
+            next_cursor = encode_attention_cursor(AttentionCursor { seq: last.attention_seq })
+        } else if kind == "input_required" {
+            let rs = if last.interaction_required_since > 0 { last.interaction_required_since } else { last.started_at }
+            next_cursor = encode_attention_cursor(AttentionCursor { required_since: rs, response_id: last.response_id.clone() })
+        } else {
+            next_cursor = encode_attention_cursor(AttentionCursor { started_at: last.started_at, response_id: last.response_id.clone() })
+        }
+    }
+    let pv: u64 = if kind == "input_required" { 2 } else { 1 }
+    let etag = "\"attention-v$pv-${resp.store_instance_id}-${resp.snapshot_version}-$kind-$limit\""
+    let hdrs: Vec<(str, str)> = [
+        ("ETag", etag.clone()),
+        ("Cache-Control", "private, no-cache"),
+    ]
+    if raw_cursor.is_empty() && req.if_none_match == etag {
+        app.serve.send_raw(304, hdrs.view_of(), [])
+        return
+    }
+    let body = "{\"protocol_version\":$pv,\"store_instance_id\":${std.json.encode(resp.store_instance_id)},\"snapshot_version\":${resp.snapshot_version},\"items\":["
+    let i: u64 = 0
+    while i < take {
+        if i > 0 { body.push(",") }
+        body.push(encode_attention_item_json(kind, resp.rows[i]))
+        i += 1
+    }
+    body.push("]")
+    if !next_cursor.is_empty() { body.push(",\"next_cursor\":${std.json.encode(next_cursor)}") }
+    body.push(",\"has_more\":$has_more}")
+    hdrs.push(("Content-Type", "application/json; charset=utf-8"))
+    app.serve.send_raw(200, hdrs.view_of(), std.bytes.of_str(body))
+}
+
+pub fn attention_write_result(req: app.serve.Request, raw_id: str, unseen: bool) -> (u64, str, str) needs { image.Native, std.sys.Clock } {
+    if req.method != "POST" {
+        return (405, "POST", openai_error("invalid_request_error", "method not allowed"))
+    }
+    if !is_json_content_type(req.content_type) {
+        return (415, "", openai_error("invalid_request_error", "Content-Type must be application/json"))
+    }
+    let (store_id, through_seq) = match (decode_attention_write_body(req.body) catch {
+        _ => .Err("store_instance_id and a positive through_seq are required")
+    }) {
+        .Ok(v) => v,
+        .Err(e) => return (400, "", openai_error("invalid_request_error", e)),
+    }
+    let is_num = false
+    let num: i64 = 0
+    if parse_positive_number(raw_id) is .Some(parsed) {
+        is_num = true
+        num = parsed
+    }
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let db_req = AttentionWriteReq {
+        session_id: raw_id.clone(),
+        is_number: is_num,
+        number: num,
+        store_instance_id: store_id,
+        through_seq,
+        unseen,
+        source: if unseen { "manual" } else { sanitize_attention_source(req.attention_source) },
+        now_ms,
+    }
+    let raw_resp = storage(16, std.json.encode(db_req), 65536)
+    if raw_resp.is_empty() {
+        return (500, "", openai_error("server_error", "failed to acknowledge attention"))
+    }
+    let resp = std.json.decode<AttentionWriteResp>(raw_resp) catch {
+        _ => return (500, "", openai_error("server_error", "failed to acknowledge attention"))
+    }
+    if resp.not_found {
+        return (404, "", openai_error("not_found_error", "session not found"))
+    }
+    if resp.conflict {
+        return (409, "", openai_error("conflict_error", "attention marker changed; reconcile authoritative session state"))
+    }
+    let .Some(state) = resp.state else {
+        return (500, "", openai_error("server_error", "failed to acknowledge attention"))
+    }
+    (200, "", encode_attention_state_json(state))
+}
+
+pub fn handle_attention_write(req: app.serve.Request, raw_id: str, unseen: bool) needs { image.Native, std.sys.Clock } {
+    let (code, allow, body) = attention_write_result(req, raw_id, unseen)
+    if code == 405 && !allow.is_empty() {
+        app.serve.send_allow(allow, body)
+    } else {
+        app.serve.send(code, body)
+    }
+}
+
+test "attention cursor round-trips unseen, running, and input_required forms" {
+    let c1 = encode_attention_cursor(AttentionCursor { seq: 42 })
+    let .Ok(d1) = decode_attention_cursor(c1) else { assert false; return }
+    assert d1.seq == 42 && d1.started_at == 0 && d1.response_id == ""
+
+    let c2 = encode_attention_cursor(AttentionCursor { started_at: 1700000000000, response_id: "resp_1" })
+    let .Ok(d2) = decode_attention_cursor(c2) else { assert false; return }
+    assert d2.started_at == 1700000000000 && d2.response_id == "resp_1"
+
+    assert decode_attention_cursor("not-valid-base64!!!").is_err()
+}
+
+test "decode_attention_write_body rejects unknown fields, non-positive seq, and empty store_id" {
+    let .Ok((sid, seq)) = (decode_attention_write_body(r#"{"store_instance_id":"store_1","through_seq":5}"#) catch { _ => .Err("") }) else { assert false; return }
+    assert sid == "store_1" && seq == 5
+    for bad in [
+        r#"{"store_instance_id":"store_1","through_seq":0}"#,
+        r#"{"store_instance_id":"","through_seq":5}"#,
+        r#"{"store_instance_id":"store_1","through_seq":5,"extra":1}"#,
+    ] {
+        let res = decode_attention_write_body(bad) catch { _ => .Err("bad") }
+        assert res.is_err()
+    }
+}
