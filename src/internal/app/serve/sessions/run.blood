@@ -39,6 +39,20 @@ pub fn pump(mut runs: Runs) -> bool needs { image.Native, std.sys.Clock } {
     running(runs)
 }
 
+/// Pump auxiliary HTTP requests while the server is preparing a turn (before
+/// SSE admission and `runs.active`), so read endpoints stay non-blocking.
+pub fn pump_aux(mut runs: Runs) needs { image.Native, std.sys.Clock } {
+    prune(mut runs, std.sys.Clock.now())
+    let buf = std.bytes.Bytes.zeroed(AUX_CAP)
+    for _ in 0..8 {
+        let n = image.Native.web_run_ctl(2, mut buf.slice_mut(0, buf.len()))
+        if n == 0 { break }
+        let raw = buf.to_str_range(0, n) catch { _ => continue }
+        let req = std.json.decode<app.serve.Request>(raw) catch { _ => continue }
+        recover(req, req.handle, mut runs)
+    }
+}
+
 pub fn ws_delta(mut out: app.ask.Output, text: str) -> bool needs { image.Native } {
     let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
     let .Some(runs) = move ledger else { return false }
@@ -435,6 +449,18 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             },
         }
     } else { ("", false) }
+    let mcp_opened = false
+    defer { if mcp_opened { mcp.close() } }
+    let mcp_defs = if !mcp_servers.is_empty() {
+        let mcp_cfg = if !path.is_empty() { path.clone() } else { agents_state.config_file.clone() }
+        match app.serve.webagents.mcp_open_for_turn(mcp_servers, mcp_cfg, mut runs) {
+            .Ok(defs) => { mcp_opened = true; move defs },
+            .Err(msg) => {
+                recover_reply(handle, 400, "", openai_error("invalid_request_error", msg))
+                return
+            },
+        }
+    } else { "" }
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
     if accept_202 {
@@ -478,7 +504,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             chat.number = slot.number
             chat.created = slot.at
         }
-        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut children,store_path,agents_state.config_file,mut out,mcp_servers)
+        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut children,store_path,agents_state.config_file,mut out,mcp_defs)
     } else {
         match web_transfer(cfg,path,mut chat,exec_chat,input,slot,body,mut pending_swap,mut out) {
             .Ok(answer) => .Ok(app.serve.webagents.TurnResult { answer: move answer }),
@@ -488,7 +514,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     let err_msg = transfer.error() ?? ""
     let timed_out = transfer.is_err() && err_msg == "ask timeout: deadline exceeded"
     let failure = if timed_out { app.serve.response_timeout_message(timeout_ns) }
-        else if transfer.is_err() && out.refused.is_some() { err_msg }
+        else if transfer.is_err() && (out.refused.is_some() || err_msg.starts_with("MCP ")) { err_msg }
         else { "" }
     let err_type = if timed_out { "timeout_error" } else { "server_error" }
     let committed = match move transfer {
