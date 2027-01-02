@@ -49,7 +49,7 @@ def main():
                 assert actual == PAYLOAD, 'binary response bytes changed'
 
         p.stop()
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             records = db.execute(
                 "SELECT route, method, ltrim(path, '/'), outcome FROM requests"

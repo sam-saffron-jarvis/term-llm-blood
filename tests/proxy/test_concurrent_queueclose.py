@@ -13,7 +13,7 @@ from proxy_fixture import Proxy
 with Proxy(sys.argv[1], flags=['--max-concurrent=1']) as p:
     token = p.issue()['token']
     path = '/local/chat/completions'
-    db_path = p.root / 'state/blood-proxy.sqlite3'
+    db_path = p.root / 'state/proxy.db'
     with closing(sqlite3.connect(db_path)) as lock:
         lock.execute('BEGIN IMMEDIATE')
         try:

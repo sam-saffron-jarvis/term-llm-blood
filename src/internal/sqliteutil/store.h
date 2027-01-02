@@ -41,6 +41,7 @@ int db_proxy(sqlite3 *, json_t *, const char *, int64_t *);
 int db_copy(const char *, const char *, const char *);
 int db_job_schema(sqlite3 *);
 int db_shape(sqlite3 *, const char *);
+int db_objects_match(sqlite3 *, const char *);
 int db_current_routes(sqlite3 *,json_t *);
 /* Disable extension loading, or confirm that SQLite was built without it. */
 static inline int db_extensions_off(sqlite3 *db) {

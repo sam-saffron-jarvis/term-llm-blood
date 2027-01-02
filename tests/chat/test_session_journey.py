@@ -57,12 +57,19 @@ def check_read(request, followup, filename, receipt):
 def saved(db):
     # Open read-only so an unexpected missing database cannot be created by the test.
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        sessions = conn.execute("SELECT number, id FROM blood_sessions ORDER BY number").fetchall()
-        turns = conn.execute("SELECT session_number, seq, user_text, assistant_text, tools_json "
-                             "FROM blood_turns ORDER BY session_number, seq").fetchall()
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        names = conn.execute("SELECT number, name FROM blood_session_names ORDER BY number").fetchall() \
-            if version == 2 else []
+        sessions = conn.execute("SELECT number, id FROM sessions ORDER BY number").fetchall()
+        turns = conn.execute(
+            "SELECT s.number, u.sequence / 2 + 1, u.text_content, a.text_content, "
+            "coalesce(mt.value, '[]') "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1) "
+            "ORDER BY s.number, u.sequence"
+        ).fetchall()
+        names = conn.execute(
+            "SELECT number, name FROM sessions WHERE coalesce(name, '') <> '' ORDER BY number"
+        ).fetchall()
     return sessions, [(number, seq, user, answer, json.loads(tools))
                       for number, seq, user, answer, tools in turns], names
 

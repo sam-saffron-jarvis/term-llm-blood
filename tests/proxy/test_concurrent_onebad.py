@@ -18,7 +18,7 @@ def main(binary):
         callers = {name: p.issue(name) for name in ('good', 'bad')}
         good_id = callers['good']['caller']['id']
         bad_id = callers['bad']['caller']['id']
-        with closing(sqlite3.connect(p.root / 'state/blood-proxy.sqlite3')) as db:
+        with closing(sqlite3.connect(p.root / 'state/proxy.db')) as db:
             quoted_bad, = db.execute('SELECT quote(?)', (bad_id,)).fetchone()
             db.execute(f'''CREATE TRIGGER reject_one_caller BEFORE INSERT ON requests
                            WHEN NEW.caller = {quoted_bad}

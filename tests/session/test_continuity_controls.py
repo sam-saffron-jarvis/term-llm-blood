@@ -59,8 +59,8 @@ def private_store(binary):
             send(tty, '/quit')
         assert not list(fx.cwd.glob('*.b5a-*'))
         with sqlite3.connect(fx.db) as db:
-            assert db.execute('PRAGMA user_version').fetchone() == (1,)
-            assert db.execute('SELECT count(*) FROM blood_sessions').fetchone() == (1,)
+            assert db.execute('SELECT version FROM schema_version').fetchone() == (87,)
+            assert db.execute('SELECT count(*) FROM sessions').fetchone() == (1,)
         argv = [fx.binary, 'chat', '--session-db', str(fx.db)]
         tty = Terminal(fx.binary, argv, fx.env, fx.cwd, 44, 166)
         try:
@@ -95,8 +95,8 @@ def private_store(binary):
             send(tty, '/quit')
         assert not file.exists()
         with sqlite3.connect(fx.db) as db:
-            assert db.execute('PRAGMA user_version').fetchone() == (2,)
-            assert db.execute('SELECT count(*) FROM blood_turns').fetchone() == (4,)
+            assert db.execute('SELECT version FROM schema_version').fetchone() == (87,)
+            assert db.execute("SELECT count(*) FROM messages WHERE role='user'").fetchone() == (4,)
         # A new profile conversation in an already-private store binds via
         # the companion, without adding a pretend owner column or migrating.
         with fx.launch() as tty:
@@ -114,7 +114,7 @@ def private_store(binary):
             assert not tool_names(fx.requests[-1])
             send(tty, '/quit')
         with sqlite3.connect(fx.db) as db:
-            assert db.execute('PRAGMA user_version').fetchone() == (2,)
+            assert db.execute('SELECT version FROM schema_version').fetchone() == (87,)
 
 
 def ownership(binary):

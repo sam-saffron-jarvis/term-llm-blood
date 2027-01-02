@@ -812,7 +812,7 @@ also offer a declared `memory_write` script: updates need the expected
 SHA-256 and the script must actually compare it and report success. `ok: false`
 is a failure receipt, not a write. No fallback backend or hidden file edit.
 
-For offline durable memory, use a separate explicit absolute private DB:
+For durable memory, `memory` defaults to Go's `$XDG_DATA_HOME/term-llm/memory.db` (default `~/.local/share/term-llm/memory.db`), or pass `--db PATH` to target an isolated private DB:
 
 ```sh
 umask 077
@@ -823,12 +823,11 @@ work=$(mktemp -d)
 
 `memory --help` lists explicit fragment and insight operations; use `--agent`
 for writes, including touch and deletion. Dry-run rolls back. This CLI creates
-or opens v12 stores and uses local FTS5/BM25; no vector retrieval or automatic
+or opens Go v12 WAL stores (auto-migrating historical Go v0–v11 memory stores
+to v12 on open) and uses local FTS5/BM25; no vector retrieval or automatic
 model calls, mining, consolidation, directory mirror or prompt injection.
-Updates remove stale vectors. For older stores, use the corresponding Go CLI
-to upgrade a private copy; this CLI does not migrate memory. Credential path
-filters are not a configurable secret detector. Keep the DB private and do
-not put credentials in it.
+Updates remove stale vectors. Credential path filters are not a configurable
+secret detector. Keep the DB private and do not put credentials in it.
 
 ## Resume a working conversation safely
 

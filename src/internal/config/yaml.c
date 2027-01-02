@@ -15,7 +15,7 @@
 
 #define CONFIG_LIMIT (1024u * 1024u)
 #define IMAGE_CONFIG_FIELD_COUNT 23u
-#define TERM_CONFIG_FIELD_COUNT 41u
+#define TERM_CONFIG_FIELD_COUNT 42u
 #define ASK_INSTRUCTIONS_SLOT 5u
 #define CHAT_INSTRUCTIONS_SLOT 18u
 
@@ -482,6 +482,7 @@ static uint64_t cfg_decode(const uint8_t *data, size_t size, uint8_t *out, size_
     };
     const struct cfg_field sessions_fields[] = {
         {"enabled", CFG_BOOL, false, true, false, {NULL, 0, &slots[22]}, NULL},
+        {"path",    CFG_TEXT, false, true, false, {NULL, 0, &slots[41]}, NULL},
         {0},
     };
     const struct cfg_field edit_fields[] = {

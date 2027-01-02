@@ -124,25 +124,59 @@ done:
     return result;
 }
 
-/* Replay checkpoints are private host data, not agent-run metadata. Keep
- * one checkpoint for the current generation without changing Go's tables. */
+/* Replay checkpoints are stored inside Go's existing metadata table so
+ * sessions.db never acquires extra non-Go tables that break Go doctor checks. */
 static bool put_history(sqlite3 *db, const char *child, json_t *in, const char *history) {
     if (!history) return true;
-    if (strlen(history) > 512 * 1024 || sqlite3_exec(db,
-        "CREATE TABLE IF NOT EXISTS main.blood_agent_history(child_session_id TEXT PRIMARY KEY "
-        "REFERENCES session_agent_runs(child_session_id) ON DELETE CASCADE, generation INTEGER NOT NULL, body TEXT NOT NULL)",
-        NULL, NULL, NULL) != SQLITE_OK) return false;
+    if (strlen(history) > 512 * 1024) return false;
+    json_t *envelope = json_pack("{s:I,s:s}", "generation",
+        (json_int_t)json_integer_value(json_object_get(in, "run_generation")),
+        "body", history);
+    char *wire = envelope ? json_dumps(envelope, JSON_COMPACT) : NULL;
+    json_decref(envelope);
+    if (!wire) return false;
     sqlite3_stmt *stmt = NULL;
-    bool ok = sqlite3_prepare_v2(db, "INSERT INTO main.blood_agent_history VALUES (?,?,?) "
-        "ON CONFLICT(child_session_id) DO UPDATE SET generation=excluded.generation,body=excluded.body", -1, &stmt, NULL) == SQLITE_OK &&
-        bind_text(stmt, 1, child) && sqlite3_bind_int64(stmt, 2, json_integer_value(json_object_get(in,"run_generation"))) == SQLITE_OK &&
-        bind_text(stmt, 3, history) && sqlite3_step(stmt) == SQLITE_DONE;
+    bool ok = sqlite3_prepare_v2(db,
+        "INSERT INTO main.metadata(key,value) VALUES('blood.agent_history.'||?1,?2) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", -1, &stmt, NULL) == SQLITE_OK &&
+        bind_text(stmt, 1, child) && bind_text(stmt, 2, wire) &&
+        sqlite3_step(stmt) == SQLITE_DONE;
+    free(wire);
     return sqlite3_finalize(stmt) == SQLITE_OK && ok;
 }
 
 static json_t *get_history(sqlite3 *db, json_t *in, const char *parent, const char *child) {
+    sqlite3_int64 generation = json_integer_value(json_object_get(in, "run_generation"));
     sqlite3_stmt *stmt = NULL;
-    bool ok = sqlite3_prepare_v2(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='blood_agent_history'", -1, &stmt, NULL) == SQLITE_OK;
+    bool ok = sqlite3_prepare_v2(db,
+        "SELECT m.value FROM main.metadata m JOIN main.session_agent_runs r "
+        "ON m.key='blood.agent_history.'||r.child_session_id "
+        "WHERE r.parent_session_id=? AND r.child_session_id=? AND r.run_generation=?",
+        -1, &stmt, NULL) == SQLITE_OK &&
+        bind_text(stmt, 1, parent) && bind_text(stmt, 2, child) &&
+        sqlite3_bind_int64(stmt, 3, generation) == SQLITE_OK;
+    int rc = ok ? sqlite3_step(stmt) : SQLITE_ERROR;
+    json_t *out = NULL;
+    if (rc == SQLITE_ROW) {
+        const char *raw = (const char *)sqlite3_column_text(stmt, 0);
+        int raw_len = sqlite3_column_bytes(stmt, 0);
+        json_t *doc = raw ? json_loadb(raw, (size_t)raw_len, JSON_REJECT_DUPLICATES, NULL) : NULL;
+        json_t *gen = json_object_get(doc, "generation");
+        json_t *body = json_object_get(doc, "body");
+        if (json_is_integer(gen) && json_integer_value(gen) == generation &&
+            json_is_string(body) && json_string_length(body) <= 512 * 1024)
+            out = json_incref(body);
+        else
+            out = json_string("");
+        json_decref(doc);
+        sqlite3_finalize(stmt);
+        return out;
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return NULL;
+    /* Read-only compatibility fallback if an older DB already had blood_agent_history. */
+    stmt = NULL;
+    ok = sqlite3_prepare_v2(db, "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='blood_agent_history'", -1, &stmt, NULL) == SQLITE_OK;
     int exists = ok ? sqlite3_step(stmt) : SQLITE_ERROR;
     if (sqlite3_finalize(stmt) != SQLITE_OK) return NULL;
     if (exists == SQLITE_DONE) return json_string("");
@@ -151,9 +185,9 @@ static json_t *get_history(sqlite3 *db, json_t *in, const char *parent, const ch
     ok = sqlite3_prepare_v2(db, "SELECT body FROM main.blood_agent_history h JOIN main.session_agent_runs r USING(child_session_id) "
         "WHERE r.parent_session_id=? AND r.child_session_id=? AND h.generation=? AND h.generation=r.run_generation", -1, &stmt, NULL) == SQLITE_OK &&
         bind_text(stmt, 1, parent) && bind_text(stmt, 2, child) &&
-        sqlite3_bind_int64(stmt, 3, json_integer_value(json_object_get(in,"run_generation"))) == SQLITE_OK;
-    int rc = ok ? sqlite3_step(stmt) : SQLITE_ERROR;
-    json_t *out = rc == SQLITE_DONE ? json_string("") : rc == SQLITE_ROW && sqlite3_column_bytes(stmt,0) <= 512 * 1024 ?
+        sqlite3_bind_int64(stmt, 3, generation) == SQLITE_OK;
+    rc = ok ? sqlite3_step(stmt) : SQLITE_ERROR;
+    out = rc == SQLITE_DONE ? json_string("") : rc == SQLITE_ROW && sqlite3_column_bytes(stmt,0) <= 512 * 1024 ?
         json_string((const char *)sqlite3_column_text(stmt,0)) : NULL;
     sqlite3_finalize(stmt);
     return out;

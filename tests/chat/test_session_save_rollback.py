@@ -25,63 +25,53 @@ from contextlib import closing
 from chat_driver import Chat
 
 
-APPLICATION_ID = 0x424C4453
-SCHEMA_VERSION = 1
-NAMED_SCHEMA_VERSION = 2
+APPLICATION_ID = 0
+GO_SCHEMA_VERSION = 87
 ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{16}")
 PROMPT = "Record the rollback orchard row"
 REPLY = "Rollback orchard row preserved — café"
 BAD_NAME_ARGS = "Rollback Must Fail"
 GOOD_NAME = "recovered-rollback"
 GOOD_NAME_ARGS = "recovered-rollback"
-SESSION_DDL = (
-    "CREATE TABLE blood_sessions(number INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, "
-    "mode TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, "
-    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-)
-TURNS_DDL = (
-    "CREATE TABLE blood_turns(session_number INTEGER NOT NULL REFERENCES blood_sessions(number), "
-    "seq INTEGER NOT NULL, model TEXT NOT NULL, user_text TEXT NOT NULL, "
-    "assistant_text TEXT NOT NULL, tools_json TEXT NOT NULL, PRIMARY KEY(session_number,seq))"
-)
-NAMES_DDL = (
-    "CREATE TABLE blood_session_names(number INTEGER PRIMARY KEY REFERENCES blood_sessions(number), "
-    "name TEXT NOT NULL)"
-)
-V1_OBJECTS = {
-    ("table", "blood_sessions", "blood_sessions"),
-    ("table", "blood_turns", "blood_turns"),
-    ("index", "sqlite_autoindex_blood_sessions_1", "blood_sessions"),
-    ("index", "sqlite_autoindex_blood_turns_1", "blood_turns"),
-}
 
 
 def read_snapshot(db):
     """Read every semantic part of the database through a read-only connection."""
-    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
         application_id = conn.execute("PRAGMA application_id").fetchone()[0]
-        user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        schema_version = int(
+            conn.execute("SELECT version FROM schema_version").fetchone()[0]
+        )
         schema = conn.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"
         ).fetchall()
         sessions = conn.execute(
             "SELECT number, id, mode, provider, model, created_at, updated_at "
-            "FROM blood_sessions ORDER BY number"
+            "FROM sessions ORDER BY number"
         ).fetchall()
         turns = conn.execute(
-            "SELECT session_number, seq, model, user_text, assistant_text, tools_json "
-            "FROM blood_turns ORDER BY session_number, seq"
+            "SELECT s.number, u.sequence / 2 + 1, s.model, u.text_content, a.text_content, "
+            "coalesce(mt.value, '[]') "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1) "
+            "ORDER BY s.number, u.sequence"
         ).fetchall()
         turn_bytes = conn.execute(
-            "SELECT session_number, seq, hex(CAST(model AS BLOB)), "
-            "hex(CAST(user_text AS BLOB)), hex(CAST(assistant_text AS BLOB)), "
-            "hex(CAST(tools_json AS BLOB)) FROM blood_turns "
-            "ORDER BY session_number, seq"
+            "SELECT s.number, u.sequence / 2 + 1, hex(CAST(s.model AS BLOB)), "
+            "hex(CAST(u.text_content AS BLOB)), hex(CAST(a.text_content AS BLOB)), "
+            "hex(CAST(coalesce(mt.value, '[]') AS BLOB)) "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1) "
+            "ORDER BY s.number, u.sequence"
         ).fetchall()
         integrity = conn.execute("PRAGMA integrity_check").fetchall()
     return {
         "application_id": application_id,
-        "user_version": user_version,
+        "schema_version": schema_version,
         "schema": schema,
         "sessions": sessions,
         "turns": turns,
@@ -91,9 +81,9 @@ def read_snapshot(db):
 
 
 def read_names(db):
-    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
         return conn.execute(
-            "SELECT number, name FROM blood_session_names ORDER BY number"
+            "SELECT number, name FROM sessions WHERE coalesce(name, '') <> '' ORDER BY number"
         ).fetchall()
 
 
@@ -103,18 +93,14 @@ def assert_no_sidecars(db):
         assert not sidecar.exists(), (db, "unexpected SQLite sidecar", sidecar)
 
 
-def assert_private_v1(db, snapshot):
+def assert_canonical_store(db, snapshot):
     info = db.lstat()
     assert stat.S_ISREG(info.st_mode), info
     assert stat.S_IMODE(info.st_mode) == 0o600, oct(stat.S_IMODE(info.st_mode))
     assert info.st_uid == os.geteuid() and info.st_nlink == 1, info
     assert snapshot["application_id"] == APPLICATION_ID, snapshot
-    assert snapshot["user_version"] == SCHEMA_VERSION, snapshot
-    schema = {(kind, name, table): ddl for kind, name, table, ddl in snapshot["schema"]}
-    assert set(schema) == V1_OBJECTS, schema
-    assert schema[("table", "blood_sessions", "blood_sessions")] == SESSION_DDL
-    assert schema[("table", "blood_turns", "blood_turns")] == TURNS_DDL
-    assert not any(name == "blood_session_names" for _, name, _, _ in snapshot["schema"])
+    assert snapshot["schema_version"] == GO_SCHEMA_VERSION, snapshot
+    assert not any(name.startswith("blood_") for _, name, _, _ in snapshot["schema"]), snapshot["schema"]
     assert snapshot["integrity"] == [("ok",)], snapshot["integrity"]
 
 
@@ -155,8 +141,8 @@ def run_sessions(binary, root, db, *args):
 
 def assert_unchanged_rows(after, before, label):
     assert after["application_id"] == before["application_id"], (label, after, before)
-    assert after["user_version"] == before["user_version"] == SCHEMA_VERSION, (
-        label, before["user_version"], after["user_version"])
+    assert after["schema_version"] == before["schema_version"] == GO_SCHEMA_VERSION, (
+        label, before["schema_version"], after["schema_version"])
     assert after["schema"] == before["schema"], (label, after["schema"], before["schema"])
     assert after["sessions"] == before["sessions"], (
         label, after["sessions"], before["sessions"])
@@ -182,7 +168,7 @@ def main():
             assert_no_sidecars(db)
 
             initial = read_snapshot(db)
-            assert_private_v1(db, initial)
+            assert_canonical_store(db, initial)
             assert len(initial["sessions"]) == 1, initial["sessions"]
             session = initial["sessions"][0]
             assert session[0] == 1 and session[2:5] == ("chat", "ollama", "fixture"), session
@@ -196,16 +182,20 @@ def main():
             # Change the persisted ID after chat has opened the old one. The
             # running chat still holds old_id and no longer sees it on disk.
             with closing(sqlite3.connect(str(db))) as conn:
+                conn.execute("PRAGMA foreign_keys = OFF")
                 with conn:
                     changed = conn.execute(
-                        "UPDATE blood_sessions SET id=? WHERE id=?", (new_id, old_id)
+                        "UPDATE sessions SET id=? WHERE id=?", (new_id, old_id)
                     )
                     assert changed.rowcount == 1, changed.rowcount
+                    conn.execute(
+                        "UPDATE messages SET session_id=? WHERE session_id=?", (new_id, old_id)
+                    )
             assert_no_sidecars(db)
 
             before_failed = read_snapshot(db)
             assert before_failed["application_id"] == APPLICATION_ID
-            assert before_failed["user_version"] == SCHEMA_VERSION
+            assert before_failed["schema_version"] == GO_SCHEMA_VERSION
             assert before_failed["schema"] == initial["schema"]
             assert before_failed["turns"] == initial["turns"]
             assert before_failed["turn_bytes"] == initial["turn_bytes"]
@@ -275,17 +265,8 @@ def main():
 
         assert_no_sidecars(db)
         final = read_snapshot(db)
-        assert final["application_id"] == APPLICATION_ID, final
-        assert final["user_version"] == NAMED_SCHEMA_VERSION, final
-        assert final["integrity"] == [("ok",)], final
-        schema = {(kind, name, table): ddl for kind, name, table, ddl in final["schema"]}
-        expected_objects = V1_OBJECTS | {
-            ("table", "blood_session_names", "blood_session_names")
-        }
-        assert set(schema) == expected_objects, schema
-        assert schema[("table", "blood_sessions", "blood_sessions")] == SESSION_DDL
-        assert schema[("table", "blood_turns", "blood_turns")] == TURNS_DDL
-        assert schema[("table", "blood_session_names", "blood_session_names")] == NAMES_DDL
+        assert_canonical_store(db, final)
+        assert final["schema"] == failed["schema"], final["schema"]
 
         assert len(final["sessions"]) == 1, final["sessions"]
         old_row, final_row = failed["sessions"][0], final["sessions"][0]
@@ -297,7 +278,7 @@ def main():
         names = read_names(db)
         assert names == [(1, GOOD_NAME)], names
 
-        print("OK: failed /save rolls back v1 naming storage; resumed /save renames")
+        print("OK: failed /save leaves store unchanged; resumed /save renames")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ from proxy_fixture import Proxy
 
 
 def snapshot(proxy):
-    path = proxy.root / 'state' / 'blood-proxy.sqlite3'
+    path = proxy.root / 'state' / 'proxy.db'
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
         with db:
             db.execute('BEGIN')

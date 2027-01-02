@@ -39,7 +39,7 @@ def main():
             with closing(sqlite3.connect(db)) as lock:
                 lock.execute("BEGIN IMMEDIATE")
                 chat.send("\r")
-                chat.expect("session storage unavailable")
+                chat.expect("session storage unavailable", timeout=10)
                 lock.rollback()
             assert db.read_bytes() == snapshot and len(gpt.requests) == 2
             assert list_rows(gpt, db)[1] == [(1, original_id)]

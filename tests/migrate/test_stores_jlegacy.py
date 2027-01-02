@@ -15,7 +15,7 @@ with Scheduler(sys.argv[1]) as s:
     saved_job = s.get(job_path)
 
     s.stop()
-    path = s.root / 'data/term-llm-blood/jobs.sqlite3'
+    path = s.root / 'data/term-llm/jobs_v2.db'
     with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True)) as db:
         with db:
             db.execute('DROP TABLE jobs_v2_schema_version')

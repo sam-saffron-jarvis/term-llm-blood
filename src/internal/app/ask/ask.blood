@@ -24,14 +24,14 @@ pub fn png_ollama_type(index: str) -> bool fails { std.json.Bad } {
     entry.field("type")?.as_str()? == "ollama" && entry.field("wire")?.as_str()? == "ollama"
 }
 
-pub fn run_ask(args: [str], cfg: cmd.CliConfig, path: str, session_db: str = "", resume: Option<str> = .None, transient_children: bool = false) -> u8
-needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, swarm.Native, render.markdown.Parser, session.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+pub fn run_ask(args: [str], cfg: cmd.CliConfig, path: str, session_db: str = "", resume: Option<str> = .None, transient_children: bool = false, explicit_session_db: bool = false) -> u8
+needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.Native, codemode.Native, swarm.Native, render.markdown.Parser, session.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let private_run = match app.serve.childlifecycle.private_child() {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
     }
     if private_run is .Some(invocation) {
-        if resume.is_some() || !session_db.is_empty() || args.len() != 5 || args[0] != "--json" ||
+        if resume.is_some() || explicit_session_db || args.len() != 5 || args[0] != "--json" ||
             args[1] != "--no-spinner" || args[2] != "-p" || args[3] != invocation.route ||
             args[4] != "--agent=${invocation.agent}" {
             return cmd.cli_error("invalid private child ask launch")
@@ -44,9 +44,10 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     }
     let child = mode != "parent"
     if child && private_run.is_some() { return cmd.cli_error("conflicting child launch modes") }
-    if child && (resume.is_some() || !session_db.is_empty() || !child_args(args, mode)) {
+    if child && (resume.is_some() || explicit_session_db || !child_args(args, mode)) {
         return cmd.cli_error("invalid local child ask launch")
     }
+    let active_session_db = if child || private_run.is_some() { "" } else { session_db.clone() }
     let flags = match ask_flags(args) {
         .Ok(value) => value,
         .Err(message) => return cmd.cli_error(message),
@@ -168,7 +169,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     flags.code_read = if !child && resume.is_none() && flags.code_enabled {
         tools.code_read_effective(flags.code_read, flags.local_names)
     } else { 0 }
-    let current_session = session.AskSession { db: session_db.clone() }
+    let current_session = session.AskSession { db: active_session_db.clone() }
     // Validate resumed argv and storage permission before reading any input;
     // delay opening the database until we know the turn has no images.
     if resume.is_some() {
@@ -176,7 +177,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
         }
-        if session_db.is_empty() { return cmd.cli_error("session storage is disabled; cannot resume") }
+        if active_session_db.is_empty() { return cmd.cli_error("session storage is disabled; cannot resume") }
         current_session.user = parsed.prompt.clone()
     }
     let inputs = if child || private_run.is_some() { FileInputs {} } else {
@@ -225,9 +226,10 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             if llm.factory.provider_name(effective, parsed.provider) != "ollama" || !direct_ollama {
                 return cmd.cli_error("ask PNG attachments require Ollama")
             }
-            if !session_db.is_empty() || resume.is_some() {
+            if explicit_session_db || resume.is_some() {
                 return cmd.cli_error("ask PNG attachments require a fresh ask without session storage")
             }
+            current_session.db = ""
         }
         if profile_policy is .Some(profile) {
             if agents.builtin.route_check(model_gate(profile), effective, parsed.provider, parsed.model) is .Err(message) {
@@ -243,7 +245,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
         }
     }
     if resume is .Some(selector) {
-        let saved = match session.session_resume(session_db, selector) {
+        let saved = match session.session_resume(active_session_db, selector) {
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
         }
@@ -275,7 +277,7 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
     if !stdin_notice.is_empty() { stdin_text = .None }
     if setup_check(watcher) is .Err(message) { return setup_error(flags, message) }
     // History takes only the authored question, never the framed file or pipe text.
-    if !session_db.is_empty() && current_session.id.is_empty() {
+    if !current_session.db.is_empty() && current_session.id.is_empty() {
         current_session.user = match authored_question(flags.args, has_stdin, default_question) {
             .Ok(value) => value,
             .Err(message) => return cmd.cli_error(message),
@@ -481,8 +483,8 @@ needs { classify.transport.Native, config.Yaml, StdinNative, image.Native, mcp.N
             if !profile.allowed_models.is_empty() { request.inherited_model_rules.push(profile.allowed_models.clone()) }
             profile.run.clone()
         } else { agents.profile.RunSettings {} }
-        let store = if current_session.id.is_empty() { "" } else {
-            match session.session_path(session_db) { .Ok(value) => value, .Err(message) => return cmd.cli_error(message) }
+        let store = if current_session.id.is_empty() || current_session.db.is_empty() { "" } else {
+            match session.session_path(current_session.db) { .Ok(value) => value, .Err(message) => return cmd.cli_error(message) }
         }
         child_ctx = .Some(app.serve.childlifecycle.LifecycleContext { request: move request, settings: move settings,
             store_path: move store })

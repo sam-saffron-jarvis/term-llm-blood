@@ -89,6 +89,42 @@ static int session_shape_variant(sqlite3 *db, sqlite3 *fresh) {
                            "CHECK (kind IN ('root', 'side'));"
                            "ALTER TABLE sessions ADD COLUMN side_state TEXT;");
 }
+static const char *objects_sql =
+    "SELECT type,name,tbl_name FROM main.sqlite_schema "
+    "WHERE type IN ('table','view','trigger') AND name NOT LIKE 'sqlite_%' "
+    "AND name NOT GLOB 'messages_fts_*' ORDER BY 1,2,3";
+int db_objects_match(sqlite3 *db, const char *kind) {
+    sqlite3 *fresh = NULL;
+    sqlite3_stmt *x = NULL, *y = NULL;
+    int result = -1;
+    if (sqlite3_open(":memory:", &fresh) || db_fresh(fresh, kind) ||
+        sqlite3_prepare_v2(fresh, objects_sql, -1, &x, NULL) ||
+        sqlite3_prepare_v2(db, objects_sql, -1, &y, NULL))
+        goto end;
+    for (;;) {
+        int a = sqlite3_step(x), b = sqlite3_step(y);
+        if (a != b)
+            break;
+        if (a == SQLITE_DONE) {
+            result = 0;
+            break;
+        }
+        if (a != SQLITE_ROW)
+            break;
+        for (int i = 0; i < 3; i++) {
+            const char *left = (const char *)sqlite3_column_text(x, i),
+                       *right = (const char *)sqlite3_column_text(y, i);
+            if (!left || !right || strcmp(left, right))
+                goto end;
+        }
+    }
+end:
+    sqlite3_finalize(x);
+    sqlite3_finalize(y);
+    if (fresh)
+        sqlite3_close(fresh);
+    return result;
+}
 int db_shape(sqlite3 *db, const char *kind) {
     sqlite3 *fresh = NULL;
     sqlite3_stmt *x = NULL, *y = NULL;

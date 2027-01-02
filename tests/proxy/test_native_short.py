@@ -19,7 +19,7 @@ def check(binary):
         assert reply == {'echo': payload}, 'caller did not receive upstream JSON echo'
 
         # Inspect the live store immediately after consuming the response; no retry or shutdown.
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             requests = db.execute('SELECT id, caller, route, method, path, outcome, data '
                                   'FROM requests').fetchall()

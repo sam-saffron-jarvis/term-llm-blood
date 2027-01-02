@@ -29,7 +29,7 @@ from test_queue_agent_browser import scope_once, terminal_notice
 
 def native_run(fx):
     """Read, but never mutate, this fixture's private native scheduler store."""
-    data = Path(fx.env['XDG_DATA_HOME']) / 'term-llm-blood'
+    data = Path(fx.env['XDG_DATA_HOME']) / 'term-llm'
     db, = data.glob('web-jobs-*.sqlite3')
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
         conn.row_factory = sqlite3.Row

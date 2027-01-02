@@ -58,7 +58,7 @@ def main(binary):
             assert p.proc.wait(timeout=6) == 0, p.proc.returncode
         finally:
             p.gate.set()
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             rows = db.execute('SELECT r.caller, r.outcome FROM requests r '
                               'JOIN money_history m ON m.request_id = r.id ORDER BY r.caller').fetchall()

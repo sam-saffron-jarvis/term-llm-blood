@@ -12,7 +12,7 @@ with Chat(['--session-db', 'reload.db'], [['Before reload'], ['After reload'], [
     chat.expect('Before reload')
     chat.expect_idle()
     with sqlite3.connect(db) as conn:
-        original_id, = conn.execute('SELECT id FROM blood_sessions').fetchone()
+        original_id, = conn.execute('SELECT id FROM sessions').fetchone()
 
     # Reload the public provider index, but retain the open provider, launch
     # model/system and settled transcript until an explicit model command.
@@ -32,7 +32,7 @@ with Chat(['--session-db', 'reload.db'], [['Before reload'], ['After reload'], [
         'first durable turn', 'prompt after reload'
     ], request
     with sqlite3.connect(db) as conn:
-        assert conn.execute('SELECT id FROM blood_sessions').fetchall() == [(original_id,)]
+        assert conn.execute('SELECT id FROM sessions').fetchall() == [(original_id,)]
 
     chat.send('/model ollama:fixture-new\r')
     chat.expect('Switched model to ollama:fixture-new')

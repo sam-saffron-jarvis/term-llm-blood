@@ -12,7 +12,7 @@ def check(binary):
         revoked = p.issue(name="to-revoke")
         active = p.issue(name="keep-active")
         models = "/local/models"
-        db_uri = (p.root / "state/blood-proxy.sqlite3").as_uri() + "?mode=ro"
+        db_uri = (p.root / "state/proxy.db").as_uri() + "?mode=ro"
 
         def counts():
             return db.execute("""

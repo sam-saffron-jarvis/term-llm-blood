@@ -30,7 +30,7 @@ def check(binary):
         time.sleep(1)  # Allow the request ledger to flush its asynchronous batch.
         p.stop()
 
-        with closing(sqlite3.connect(p.root / "state/blood-proxy.sqlite3")) as db:
+        with closing(sqlite3.connect(p.root / "state/proxy.db")) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (17,)
             [(revision, data)] = db.execute("SELECT revision,data FROM configuration WHERE id=1")
             assert revision >= 0 and isinstance(json.loads(data), dict)

@@ -61,8 +61,9 @@ static bool trusted_dir(int fd, uid_t uid, bool immediate) {
 // Pin the immediate parent. Walk even the components later canceled by '..',
 // so lexical normalization cannot hide an unsafe directory or a symlink.
 static int session_parent(char joined[PATH_MAX], char normalized[PATH_MAX],
-                          uid_t uid, const char **leaf) {
+                          uid_t uid, bool create, bool *missing_parent, const char **leaf) {
     const int flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    *missing_parent = false;
     int dir = open("/", flags);
     if (dir < 0) return -1;
     size_t used = 1;
@@ -77,6 +78,15 @@ static int session_parent(char joined[PATH_MAX], char normalized[PATH_MAX],
         if (*part && !dot) {
             if (slash) {
                 int next = openat(dir, part, flags);
+                if (next < 0 && errno == ENOENT) {
+                    if (!create) {
+                        *missing_parent = true;
+                        break;
+                    }
+                    if (!up && trusted_dir(dir, uid, true) &&
+                        (mkdirat(dir, part, 0700) == 0 || errno == EEXIST))
+                        next = openat(dir, part, flags);
+                }
                 if (next < 0) break;
                 close(dir);
                 dir = next;
@@ -103,24 +113,36 @@ static int session_parent(char joined[PATH_MAX], char normalized[PATH_MAX],
     return -1;
 }
 
-static bool clear_sidecars(int dir, const char *leaf) {
-    char name[NAME_MAX + 1];
+static bool is_sidecar_leaf(const char *leaf) {
     size_t len = strlen(leaf);
-    if (len > NAME_MAX - (sizeof("-journal") - 1)) return false;
-    memcpy(name, leaf, len);
+    if (len > NAME_MAX - (sizeof("-journal") - 1)) return true;
     for (size_t i = 0; i < sizeof(sidecar_suffixes) / sizeof(sidecar_suffixes[0]); ++i) {
-        if (has_suffix(leaf, sidecar_suffixes[i])) return false;
-        strcpy(name + len, sidecar_suffixes[i]);
-        struct stat st;
-        // Reject even dangling links and special files without opening them.
-        if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) return false;
+        if (has_suffix(leaf, sidecar_suffixes[i])) return true;
     }
-    return true;
+    return false;
 }
 
 static bool private_file(const struct stat *st, uid_t uid) {
     return S_ISREG(st->st_mode) && st->st_uid == uid && st->st_nlink == 1 &&
-           !(st->st_mode & (07777 & ~0600));
+           !(st->st_mode & (07777 & ~0644));
+}
+
+static bool sidecars_safe(int dir, const char *leaf, uid_t uid) {
+    size_t leaf_len = strlen(leaf);
+    char candidate[NAME_MAX + 1];
+    for (size_t i = 0; i < sizeof(sidecar_suffixes) / sizeof(sidecar_suffixes[0]); ++i) {
+        size_t s_len = strlen(sidecar_suffixes[i]);
+        if (leaf_len + s_len > NAME_MAX) return false;
+        memcpy(candidate, leaf, leaf_len);
+        memcpy(candidate + leaf_len, sidecar_suffixes[i], s_len + 1);
+        struct stat st;
+        if (fstatat(dir, candidate, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!private_file(&st, uid)) return false;
+        } else if (errno != ENOENT) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static uint32_t header_u32(const unsigned char *p) {
@@ -162,13 +184,20 @@ int session_prepare(const char *path, bool create, char **absolute, bool *create
 
     uid_t uid = geteuid();
     const char *leaf;
-    int dir = session_parent(joined, normalized, uid, &leaf);
-    if (dir < 0) return -1;
+    bool missing_parent = false;
+    int dir = session_parent(joined, normalized, uid, create, &missing_parent, &leaf);
+    if (dir < 0) {
+        if (missing_parent && !create) {
+            *err = NULL;
+            return 1;
+        }
+        return -1;
+    }
 
     int result = -1;
     char *resolved = NULL;
     struct stat st;
-    if (has_suffix(normalized, "/term-llm/sessions.db") || !clear_sidecars(dir, leaf)) goto done;
+    if (is_sidecar_leaf(leaf) || !sidecars_safe(dir, leaf, uid)) goto done;
     bool exists = fstatat(dir, leaf, &st, AT_SYMLINK_NOFOLLOW) == 0;
     if (exists) {
         if (!private_file(&st, uid) || st.st_size > SESSION_MAX_FILE_BYTES) goto done;

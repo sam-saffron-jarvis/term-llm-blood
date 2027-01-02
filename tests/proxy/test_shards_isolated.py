@@ -40,7 +40,7 @@ def check(binary):
         for side, p in enumerate(proxies):
             assert [json.loads(raw)['marker'] for _, _, _, raw in p.seen] == markers[side]
             assert [(c['id'], c['name']) for c in p.state()['callers']] == [(ids[side], names[side])]
-            uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+            uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 for table in ('requests', 'money_history'):
                     assert db.execute(f'SELECT count(*) FROM {table}').fetchone() == (

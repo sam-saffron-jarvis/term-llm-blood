@@ -37,7 +37,7 @@ p.up.RequestHandlerClass = Up
 with p, ThreadPoolExecutor(2) as pool:
     names = {chat: 'chat-sse', responses: 'responses-sse'}
     tokens = {path: p.issue(name)['token'] for path, name in names.items()}
-    uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+    uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
 
     def pair(path, outcome):
         with closing(sqlite3.connect(uri, uri=True)) as db:

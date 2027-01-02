@@ -15,19 +15,9 @@ FAILED = "Synthetic request that fails"
 RESUMED = ("Prompt after resuming", "Resumed fixture reply")
 
 
-def snapshot(path, go_schema):
+def snapshot(path, _preinit):
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        if not go_schema:
-            (metadata,) = db.execute(
-                "SELECT id, number, provider, provider, model, updated_at FROM blood_sessions"
-            ).fetchall()
-            turns = db.execute(
-                "SELECT session_number, user_text, assistant_text FROM blood_turns ORDER BY seq"
-            ).fetchall()
-            assert all(number == metadata[1] for number, _, _ in turns)
-            return metadata, [message for _, user, assistant in turns
-                              for message in (("user", user), ("assistant", assistant))]
         (metadata,) = db.execute(
             "SELECT id, number, provider, provider_key, model, updated_at FROM sessions"
         ).fetchall()

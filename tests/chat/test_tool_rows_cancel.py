@@ -82,7 +82,13 @@ def run(binary, root):
             # The failed turn remains unsaved. The successful next turn is
             # saved normally, with no carried-over tool names.
             with closing(sqlite3.connect(fixture.db.as_uri() + '?mode=ro', uri=True)) as db:
-                turns = db.execute('SELECT user_text, assistant_text, tools_json FROM blood_turns').fetchall()
+                turns = db.execute(
+                    "SELECT u.text_content, a.text_content, coalesce(mt.value, '[]') "
+                    "FROM sessions s "
+                    "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+                    "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+                    "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1)"
+                ).fetchall()
             assert len(turns) == 1, turns
             user, assistant, tools = turns[0]
             assert (user, assistant, json.loads(tools)) == (DRAFT, ANSWER, []), turns

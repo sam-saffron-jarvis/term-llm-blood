@@ -40,8 +40,8 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
     struct stat s;
     if (!home || *home != '/')
         return NULL;
-    int n = xdg && *xdg == '/' ? snprintf(dir, sizeof dir, "%s/term-llm-blood", xdg)
-                               : snprintf(dir, sizeof dir, "%s/.local/share/term-llm-blood", home);
+    int n = xdg && *xdg == '/' ? snprintf(dir, sizeof dir, "%s/term-llm", xdg)
+                               : snprintf(dir, sizeof dir, "%s/.local/share/term-llm", home);
     if (n < 1 || n >= (int)sizeof dir)
         return NULL;
     for (char *p = dir + 1; *p; p++)
@@ -51,7 +51,7 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
             *p = '/';
         }
     mkdir(dir, 0700);
-    if (lstat(dir, &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077))
+    if (lstat(dir, &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 022))
         return NULL;
     n = snprintf(path, sizeof path, "%s/%s", dir, leaf);
     if (n < 1 || n >= (int)sizeof path)
@@ -63,7 +63,7 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
     int fd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (fd < 0)
         return NULL;
-    if (fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077) ||
+    if (fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 022) ||
         s.st_nlink != 1)
         goto fail;
     // The listener can exit just before its scheduler finishes reaping a
@@ -80,16 +80,20 @@ sqlite3 *js_open_store(const char *leaf, int (*recover)(sqlite3 *)) {
     }
     struct stat locked;
     if (lstat(path, &locked) || locked.st_dev != s.st_dev || locked.st_ino != s.st_ino ||
-        locked.st_nlink != 1 || locked.st_uid != geteuid() || (locked.st_mode & 077))
+        locked.st_nlink != 1 || locked.st_uid != geteuid() || (locked.st_mode & 022))
         goto fail;
     if (sqlite3_open_v2(path, &db,
                         SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
                             SQLITE_OPEN_PRIVATECACHE,
                         NULL) != SQLITE_OK)
         goto fail;
+    sqlite3_busy_timeout(db, 5000);
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 4194304);
+    int persist_wal = 0;
+    sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist_wal);
     if (js_sql(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE") ||
-        db_scheduler(db) || recover(db) || js_sql(db, "COMMIT"))
+        db_scheduler(db) || recover(db) || js_sql(db, "COMMIT") ||
+        js_sql(db, "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL"))
         goto fail;
     // The private scheduler process owns fd until exit. The worker exec does
     // not inherit it, and failed open attempts never retain a lease.
@@ -104,7 +108,7 @@ fail:
     return NULL;
 }
 sqlite3 *js_open(void) {
-    return js_open_store("jobs.sqlite3", js_recover);
+    return js_open_store("jobs_v2.db", js_recover);
 }
 int js_put(sqlite3 *db, const char *table, json_t *doc, time_t due) {
     return !strcmp(table, "jobs") ? db_put_job(db, doc, due) : db_put_run(db, doc);

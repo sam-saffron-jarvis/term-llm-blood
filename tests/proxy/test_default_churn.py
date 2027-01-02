@@ -36,7 +36,7 @@ def check(binary):
             ('GET', '/v1/models'): total,
         }, 'unexpected upstream request count or target'
 
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         deadline = time.monotonic() + 5
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
             while True:

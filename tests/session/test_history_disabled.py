@@ -159,7 +159,7 @@ class DisabledSessionTests(unittest.TestCase):
             messages,
         )
 
-    def test_config_vetoes_explicit_storage_but_never_selects_a_path(self):
+    def test_config_vetoes_explicit_storage_and_selects_configured_path(self):
         with mock_openai_server(
             lambda _index, _request: (200, assistant_text_response(REPLY))
         ) as server:
@@ -189,11 +189,14 @@ class DisabledSessionTests(unittest.TestCase):
             same_config = self.cli("config", "show")
             self.assertEqual(same_config.returncode, 0, same_config.stderr)
             self.assertEqual(same_config.stdout, baseline.stdout)
+            # With sessions.enabled true and sessions.path configured, bare ask writes configured.db.
             self.ask(server, ("ask", PROMPT))
-            self.assertEqual(self.tree(), before)
+            self.assertTrue(configured.is_file())
+            self.assert_no_db_or_sidecars(explicit)
+            self.assert_no_default_trees()
+            # Explicit --session-db overrides sessions.path.
             self.ask(server, ("ask", "--session-db", str(explicit), PROMPT))
             self.assertTrue(explicit.is_file())
-            self.assert_no_db_or_sidecars(configured)
             self.assert_no_default_trees()
 
             # Public config is still read for the veto, but no provider is selected.
@@ -206,30 +209,23 @@ class DisabledSessionTests(unittest.TestCase):
             self.assertIn(REPLY.encode(), result.stdout)
             self.assertEqual(len(server.requests), traffic)
 
-    def test_ask_without_opt_in_creates_no_session_storage(self):
+    def test_ask_defaults_to_xdg_and_home_go_session_store(self):
         with mock_openai_server(
             lambda _index, _request: (200, assistant_text_response(REPLY))
         ) as server:
             self.write_config(server)
-            before = self.tree()
             self.ask(server, ("ask", PROMPT))
-            self.assertEqual(self.tree(), before, "ask created files without session opt-in")
-            self.assert_no_storage()
+            xdg_db = self.data / "term-llm" / "sessions.db"
+            self.assertTrue(xdg_db.is_file(), "ask did not create default XDG sessions.db")
+            self.assert_no_sidecars(xdg_db)
 
-    def test_ask_without_opt_in_without_xdg_data_home_creates_no_go_default_tree(self):
-        env = {key: value for key, value in self.env.items() if key != "XDG_DATA_HOME"}
-        with mock_openai_server(
-            lambda _index, _request: (200, assistant_text_response(REPLY))
-        ) as server:
-            self.write_config(server)
-            before = self.tree()
+            env = {key: value for key, value in self.env.items() if key != "XDG_DATA_HOME"}
             self.ask(server, ("ask", PROMPT), env=env)
-            self.assertEqual(self.tree(), before)
-            self.assertFalse((self.home / ".local").exists(), "created ~/.local/share/term-llm")
-            self.assertFalse((self.home / ".config").exists(), "created ~/.config/term-llm")
-            self.assert_no_storage()
+            home_db = self.home / ".local" / "share" / "term-llm" / "sessions.db"
+            self.assertTrue(home_db.is_file(), "ask did not create default ~/.local/share/term-llm/sessions.db")
+            self.assert_no_sidecars(home_db)
 
-    def test_ask_with_no_session_or_blank_path_creates_no_storage(self):
+    def test_ask_with_no_session_creates_no_storage(self):
         with mock_openai_server(
             lambda _index, _request: (200, assistant_text_response(REPLY))
         ) as server:
@@ -238,9 +234,7 @@ class DisabledSessionTests(unittest.TestCase):
             cases = (
                 ("no-session after command", ("ask", "--no-session", PROMPT)),
                 ("no-session before command", ("--no-session", "ask", PROMPT)),
-                ("no-session false without path", ("ask", "--no-session=false", PROMPT)),
-                ("blank equals path", ("ask", "--session-db=", PROMPT)),
-                ("blank split path", ("ask", "--session-db", "", PROMPT)),
+                ("no-session true", ("ask", "--no-session=true", PROMPT)),
             )
             for label, args in cases:
                 with self.subTest(case=label):
@@ -344,10 +338,6 @@ class DisabledSessionTests(unittest.TestCase):
             before_tree = self.tree()
             before_state = self.sentinel_state(sentinel)
             cases = (
-                ("default list without opt-in", ("sessions",), True),
-                ("list without opt-in", ("sessions", "list"), True),
-                ("show without opt-in", ("sessions", "show", "1"), True),
-                ("search without opt-in", ("sessions", "search", "needle"), True),
                 (
                     "disabled list explicit path",
                     ("sessions", "list", "--session-db", str(sentinel), "--no-session"),
@@ -381,7 +371,6 @@ class DisabledSessionTests(unittest.TestCase):
                     False,
                 ),
                 ("no-session alone", ("sessions", "list", "--no-session"), False),
-                ("blank path", ("sessions", "list", "--session-db="), True),
             )
             for label, args, explain_opt_in in cases:
                 with self.subTest(case=label):
@@ -423,14 +412,14 @@ class DisabledSessionTests(unittest.TestCase):
             self.write_config(server)
             before_tree = self.tree()
             before_state = self.sentinel_state(default_store)
-            self.ask(server, ("ask", PROMPT))
+            self.ask(server, ("ask", "--no-session", PROMPT))
             self.assertEqual(self.sentinel_state(default_store), before_state)
             self.assertEqual(default_store.read_bytes(), SENTINEL)
             self.assertEqual(stat.S_IMODE(default_store.stat().st_mode), 0o600)
             self.assert_no_sidecars(default_store)
             self.assertEqual(self.tree(), before_tree)
             before_requests = len(server.requests)
-            proc = self.cli("sessions", "list")
+            proc = self.cli("sessions", "--no-session", "list")
             self.assertGreater(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout, b"")
             self.assertIn(b"session storage is disabled", proc.stderr)

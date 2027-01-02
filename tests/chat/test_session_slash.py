@@ -35,10 +35,10 @@ def session_journey():
 
         chat.send("/tit Early   Orchard Notes\r")
         chat.expect("Session title set to 'Early   Orchard Notes'")
-        assert db_rows(db, "select name from blood_session_names") == [("Early   Orchard Notes",)]
+        assert db_rows(db, "select name from sessions where coalesce(name,'')<>''") == [("Early   Orchard Notes",)]
         chat.send("/save Orchard Notes\r")
         chat.expect("Saved session as 'Orchard-Notes'")
-        assert db_rows(db, "select name from blood_session_names") == [("Orchard-Notes",)]
+        assert db_rows(db, "select name from sessions where coalesce(name,'')<>''") == [("Orchard-Notes",)]
 
         chat.send("/autotitle\r")
         chat.expect(f"Updated title: {short}")
@@ -46,11 +46,11 @@ def session_journey():
         assert auxiliary["model"] == "title-fixture", auxiliary
         assert "tools" not in auxiliary or not auxiliary["tools"], auxiliary
         assert "User: Plan orchard permits" in auxiliary["messages"][-1]["content"], auxiliary
-        assert db_rows(db, "select name from blood_session_names") == [(short,)]
+        assert db_rows(db, "select name from sessions where coalesce(name,'')<>''") == [(short,)]
         chat.send("/autotitle\r")
         chat.expect("Title generation failed")
-        assert db_rows(db, "select name from blood_session_names") == [(short,)]
-        assert db_rows(db, "select seq from blood_turns") == [(1,)]
+        assert db_rows(db, "select name from sessions where coalesce(name,'')<>''") == [(short,)]
+        assert db_rows(db, "select sequence/2+1 from messages where role='user'") == [(1,)]
 
         chat.send("/export\r")
         chat.expect("Exported conversation to chat-export-")
@@ -70,7 +70,8 @@ def session_journey():
         assert [m["content"] for m in chat.requests[-1]["messages"] if m["role"] == "user"] == ["Renew harbor permits"]
         chat.send("/clear\r")
         chat.expect("Started a new session.")
-        assert db_rows(db, "select session_number,seq from blood_turns order by session_number") == [(1, 1), (2, 1)]
+        assert db_rows(db, "select s.number,m.sequence/2+1 from messages m join sessions s on s.id=m.session_id "
+                       "where m.role='user' order by s.number") == [(1, 1), (2, 1)]
 
         chat.send("/r #1 ignored\r")
         chat.expect("Resumed session #1")
@@ -83,13 +84,13 @@ def session_journey():
         chat.expect("No tool calls")
         chat.send("\x1b[D\t")
         chat.expect("Branched through turn 1")
-        edges = db_rows(db, "select p.number,c.number,b.fork_after_sequence from blood_session_branches b "
-                       "join blood_sessions c on c.id=b.child_session_id join blood_sessions p on p.id=b.parent_session_id")
+        edges = db_rows(db, "select p.number,c.number,b.fork_after_sequence from session_branches b "
+                       "join sessions c on c.id=b.child_session_id join sessions p on p.id=b.parent_session_id")
         assert edges == [(1, 3, 1)], edges
         chat.send("/tree\r")
         chat.expect("Existing paths")
         chat.expect("#1 Orchard Permit Plan")
-        chat.expect("#3 Untitled")
+        chat.expect("#3 Plan orchard permits")
         chat.send("k\r")
         chat.expect("Resumed session #1")
 
@@ -106,7 +107,7 @@ def session_journey():
         chat.send("q")
         chat.expect("Saved sessions")
         chat.send("q")
-        assert db_rows(db, "select count(*) from blood_turns") == [(3,)]
+        assert db_rows(db, "select count(*) from messages where role='user'") == [(3,)]
         assert len(chat.requests) == 4, chat.requests
         assert chat.quit() == 0
 
@@ -123,7 +124,7 @@ def failed_save_keeps_live_turn():
         chat.send(" now")
         chat.expect("Draft awaiting a decision now")
         assert len(chat.requests) == 1
-        assert db_rows(db, "select count(*) from blood_turns") == [(1,)]
+        assert db_rows(db, "select count(*) from messages where role='user'") == [(1,)]
         chat.send("\x1b")
         chat.expect("Type a message")
         original = chat.root / "moved.db"
@@ -132,7 +133,7 @@ def failed_save_keeps_live_turn():
         chat.send("/clear\r")
         chat.expect("A turn is not saved")
         assert not db.exists()
-        assert db_rows(original, "select count(*) from blood_turns") == [(1,)]
+        assert db_rows(original, "select count(*) from messages where role='user'") == [(1,)]
         chat.send("/export recovery.md\r")
         chat.expect("Exported conversation")
         recovered = (chat.root / "recovery.md").read_text()

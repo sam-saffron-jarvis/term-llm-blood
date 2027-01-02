@@ -20,25 +20,23 @@ def snapshot(source,target):
 
 def jobs(first,second):
     with Scheduler(first) as s:
-        paths=[s.root/'data/term-llm-blood/jobs.sqlite3',s.root/'data/term-llm/jobs_v2.db']
-        if first==go:paths.reverse()
+        db_path=s.root/'data/term-llm/jobs_v2.db'
         j=s.create(job('handoff',args=['BUCKET']));rid=s.trigger(j['id'])['id'];assert s.wait(rid)['stdout']=='BUCKET'
-        s.stop();snapshot(*paths);install(second,s.exe);s.start()
+        s.stop();assert db_path.is_file(),db_path;install(second,s.exe);s.start()
         assert s.get('/v2/runs/'+rid)['stdout']=='BUCKET';assert s.get('/v2/runs/'+rid+'/events')['data']
         assert s.get('/v2/jobs/'+j['id'])['name']=='handoff';r2=s.trigger(j['id'])['id'];assert s.wait(r2)['stdout']=='BUCKET'
-        s.stop();snapshot(*paths[::-1]);install(first,s.exe);s.start()
+        s.stop();install(first,s.exe);s.start()
         assert s.get('/v2/runs/'+r2)['stdout']=='BUCKET';assert s.get('/v2/runs')['total']==2
         print('PASS jobs round trip',Path(first).parent)
 
 def proxy(first,second):
     with Proxy(first) as p:
-        paths=[p.root/'state/blood-proxy.sqlite3',p.root/'state/proxy.db']
-        if first==go:paths.reverse()
+        db_path=p.root/'state/proxy.db'
         user=p.issue();token=user['token'];assert p.api('GET','/local/models',token=token)[0]==200
-        p.stop();snapshot(*paths);install(second,p.bin);p.start()
+        p.stop();assert db_path.is_file(),db_path;install(second,p.bin);p.start()
         result=p.api('GET','/local/models',token=token);assert result[0]==200,result[0]
         other=p.issue(name='second');assert p.api('DELETE','/_proxy/api/callers',{'id':user['caller']['id']})[0]==200
-        p.stop();snapshot(*paths[::-1]);install(first,p.bin);p.start()
+        p.stop();install(first,p.bin);p.start()
         assert p.api('GET','/local/models',token=other['token'])[0]==200
         assert p.api('GET','/local/models',token=token)[0] in (401,403)
         print('PASS proxy round trip',Path(first).parent)

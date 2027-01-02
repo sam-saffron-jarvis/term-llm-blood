@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "internal/session/db.h"
+#include "internal/session/migrate/session_migrate.h"
 #include "internal/sqliteutil/store.h"
 
 #include <errno.h>
@@ -12,7 +13,7 @@
 
 #define SESSION_MAX_PATH 4096u
 #define SESSION_MAX_PACKET (256u * 1024u)
-#define SESSION_MAX_ROW (128u * 1024u)
+#define SESSION_MAX_ROW (16u * 1024u * 1024u)
 #define SESSION_STRINGIFY_(x) #x
 #define SESSION_STRINGIFY(x) SESSION_STRINGIFY_(x)
 
@@ -83,38 +84,145 @@ static bool sql(sqlite3 *db, const char *statement) {
     return sqlite3_exec(db, statement, NULL, NULL, NULL) == SQLITE_OK;
 }
 
-static bool open_db(const char *path, bool write, sqlite3 **db) {
-    int flags = SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_PRIVATECACHE |
-                (write ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY);
-    // A checkpointed Go database may still have WAL mode in its header.
-    // A read-only WAL handle otherwise creates -wal and -shm on first read,
-    // preventing the next offline open. Never interpret user URI parameters.
-    char uri[SESSION_MAX_PATH*3+64];const char *name=path;
-    if(!write){
-        if(strlen(path)>SESSION_MAX_PATH)return false;
-        char *to=uri;memcpy(to,"file:",5);to+=5;
-        for(const unsigned char *ch=(const unsigned char*)path;*ch;ch++){
-            if(*ch=='%'||*ch=='?'||*ch=='#'){static const char hex[]="0123456789ABCDEF";*to++='%';*to++=hex[*ch>>4];*to++=hex[*ch&15];}
-            else *to++=*ch;
-        }
-        strcpy(to,"?mode=ro&immutable=1");name=uri;flags|=SQLITE_OPEN_URI;
+static int read_only_main_authorizer(void *ctx, int action, const char *arg1,
+                                     const char *arg2, const char *db_name,
+                                     const char *trigger) {
+    (void)ctx;
+    (void)arg1;
+    (void)arg2;
+    (void)trigger;
+    switch (action) {
+    case SQLITE_SELECT:
+    case SQLITE_READ:
+    case SQLITE_FUNCTION:
+    case SQLITE_TRANSACTION:
+    case SQLITE_SAVEPOINT:
+    case SQLITE_RECURSIVE:
+        return SQLITE_OK;
+    case SQLITE_PRAGMA:
+        /* Allow read-only pragmas and temp_store=MEMORY; block schema/write pragmas. */
+        if (arg1 && (!sqlite3_stricmp(arg1, "temp_store") ||
+                     !sqlite3_stricmp(arg1, "application_id") ||
+                     !sqlite3_stricmp(arg1, "user_version") ||
+                     !sqlite3_stricmp(arg1, "journal_mode") ||
+                     !sqlite3_stricmp(arg1, "table_info") ||
+                     !sqlite3_stricmp(arg1, "table_xinfo") ||
+                     !sqlite3_stricmp(arg1, "index_list") ||
+                     !sqlite3_stricmp(arg1, "index_xinfo") ||
+                     !sqlite3_stricmp(arg1, "foreign_key_list") ||
+                     !sqlite3_stricmp(arg1, "page_count") ||
+                     !sqlite3_stricmp(arg1, "page_size") ||
+                     !sqlite3_stricmp(arg1, "integrity_check") ||
+                     !sqlite3_stricmp(arg1, "foreign_key_check") ||
+                     !sqlite3_stricmp(arg1, "table_list")))
+            return SQLITE_OK;
+        return SQLITE_DENY;
+    case SQLITE_CREATE_TEMP_TABLE:
+    case SQLITE_CREATE_TEMP_VIEW:
+    case SQLITE_CREATE_TEMP_INDEX:
+    case SQLITE_DROP_TEMP_TABLE:
+    case SQLITE_DROP_TEMP_VIEW:
+    case SQLITE_DROP_TEMP_INDEX:
+        return SQLITE_OK;
+    case SQLITE_INSERT:
+    case SQLITE_UPDATE:
+    case SQLITE_DELETE:
+    case SQLITE_REINDEX:
+        return (db_name && !strcmp(db_name, "temp")) ? SQLITE_OK : SQLITE_DENY;
+    default:
+        return SQLITE_DENY;
     }
-    if (sqlite3_open_v2(name, db, flags, NULL) != SQLITE_OK) return false;
+}
+
+static bool has_wal_sidecar(const char *path) {
+    char buf[SESSION_MAX_PATH + 16];
+    struct stat st;
+    if (strlen(path) > SESSION_MAX_PATH) return false;
+    snprintf(buf, sizeof buf, "%s-wal", path);
+    if (lstat(buf, &st) == 0) return true;
+    snprintf(buf, sizeof buf, "%s-shm", path);
+    if (lstat(buf, &st) == 0) return true;
+    return false;
+}
+
+static bool open_db(const char *path, bool write, sqlite3 **db) {
+    int flags = SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_PRIVATECACHE;
+    int ro_fallback = 0;
+    bool use_immutable = !write && !has_wal_sidecar(path);
+    if (use_immutable) {
+        /* Checkpointed snapshot with no -wal/-shm sidecars: open immutable so
+         * reading never creates -wal/-shm sidecars on disk. */
+        if (strlen(path) > SESSION_MAX_PATH) return false;
+        char uri[SESSION_MAX_PATH * 3 + 64];
+        char *to = uri;
+        memcpy(to, "file:", 5);
+        to += 5;
+        for (const unsigned char *ch = (const unsigned char *)path; *ch; ch++) {
+            if (*ch == '%' || *ch == '?' || *ch == '#') {
+                static const char hex[] = "0123456789ABCDEF";
+                *to++ = '%';
+                *to++ = hex[*ch >> 4];
+                *to++ = hex[*ch & 15];
+            } else {
+                *to++ = (char)*ch;
+            }
+        }
+        strcpy(to, "?mode=ro&immutable=1");
+        if (sqlite3_open_v2(uri, db, flags | SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK)
+            return false;
+        ro_fallback = 1;
+    } else {
+        /* Live DB (write or active WAL with -wal/-shm present): open READWRITE
+         * so SQLite reads live WAL frames cleanly, and enforce read_only_main_authorizer
+         * on read operations so main is never modified. */
+        if (sqlite3_open_v2(path, db, flags | SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+            if (*db) {
+                sqlite3_close_v2(*db);
+                *db = NULL;
+            }
+            if (write || sqlite3_open_v2(path, db, flags | SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
+                return false;
+            ro_fallback = 1;
+        }
+        if (!ro_fallback) {
+            int persist_wal = 0;
+            sqlite3_file_control(*db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist_wal);
+        }
+    }
     sqlite3_limit(*db, SQLITE_LIMIT_LENGTH, SESSION_MAX_ROW);
     int trusted = 1, foreign_keys = 0;
-    return sqlite3_db_readonly(*db, "main") == (write ? 0 : 1) &&
-           sqlite3_busy_timeout(*db, 1000) == SQLITE_OK &&
-           db_extensions_off(*db) &&
-           sqlite3_db_config(*db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, &trusted) == SQLITE_OK &&
-           !trusted &&
-           sqlite3_db_config(*db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &foreign_keys) == SQLITE_OK &&
-           foreign_keys && sql(*db, "PRAGMA temp_store=MEMORY");
+    bool ok = (write ? sqlite3_db_readonly(*db, "main") == 0 : true) &&
+              sqlite3_busy_timeout(*db, 5000) == SQLITE_OK &&
+              db_extensions_off(*db) &&
+              sqlite3_db_config(*db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, &trusted) == SQLITE_OK &&
+              !trusted &&
+              sqlite3_db_config(*db, SQLITE_DBCONFIG_ENABLE_FKEY, 1, &foreign_keys) == SQLITE_OK &&
+              foreign_keys && sql(*db, "PRAGMA temp_store=MEMORY");
+    if (ok && !write && !ro_fallback)
+        ok = sqlite3_set_authorizer(*db, read_only_main_authorizer, NULL) == SQLITE_OK;
+    return ok;
 }
 
 static bool private_identity(const char *path, struct stat *st) {
     return lstat(path, st) == 0 && S_ISREG(st->st_mode) &&
-           st->st_uid == geteuid() && st->st_nlink == 1 && !(st->st_mode & (07777 & ~0600)) &&
+           st->st_uid == geteuid() && st->st_nlink == 1 && !(st->st_mode & (07777 & ~0644)) &&
            st->st_size <= SESSION_MAX_FILE_BYTES;
+}
+
+static void ensure_go_wal(sqlite3 *db) {
+    int persist = 0;
+    sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
+    sqlite3_stmt *st = NULL;
+    bool is_wal = false;
+    if (sqlite3_prepare_v2(db, "PRAGMA main.journal_mode", -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const char *mode = (const char *)sqlite3_column_text(st, 0);
+        is_wal = mode && sqlite3_stricmp(mode, "wal") == 0;
+    }
+    sqlite3_finalize(st);
+    if (!is_wal)
+        sql(db, "PRAGMA main.journal_mode=WAL");
+    sql(db, "PRAGMA main.synchronous=NORMAL");
 }
 
 static bool same_file(const char *path, const struct stat *expected) {
@@ -127,6 +235,25 @@ static void close_db(sqlite3 *db) {
         if (!sqlite3_get_autocommit(db)) sql(db, "ROLLBACK");
         sqlite3_close_v2(db);
     }
+}
+
+static bool maybe_migrate_go_sessions(const char *path, const struct stat *identity) {
+    sqlite3 *mig = NULL;
+    bool migrated = false;
+    if (!same_file(path, identity) || !open_db(path, true, &mig) || !same_file(path, identity))
+        goto done;
+    if (db_num(mig, "PRAGMA main.application_id") == 0 &&
+        db_num(mig, "PRAGMA main.user_version") == 0 &&
+        db_table(mig, "sessions") == 1 && db_table(mig, "messages") == 1 &&
+        db_current(mig, "sessions") != 0) {
+        if (session_migrate(mig) == SQLITE_OK) {
+            ensure_go_wal(mig);
+            migrated = true;
+        }
+    }
+done:
+    close_db(mig);
+    return migrated;
 }
 
 static bool column_is(sqlite3_stmt *st, int i, const char *expected) {
@@ -660,16 +787,31 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         struct stat identity;
         bool named = false;
         if (!private_identity(absolute, &identity)) goto done;
-        // Managed child and installed chat state need the canonical Go schema.
-        // Never convert or claim a legacy store implicitly.
-        if (created && (agent || agent_op || child_lifecycle || time_grounded)) go_store = true;
+        // Always create new session databases in canonical Go v87 format so Go
+        // and Blood CLIs are 100% interchangeable. Legacy Blood stores remain readable.
+        if (created) go_store = true;
         if (!created) {
             if (!open_db(absolute, false, &db) || !same_file(absolute, &identity) ||
                 !sql(db, "BEGIN"))
                 goto done;
+            bool is_go_candidate = db_num(db, "PRAGMA main.application_id") == 0 &&
+                db_num(db, "PRAGMA main.user_version") == 0 &&
+                (db_table(db, "schema_version") == 1 ||
+                 (db_table(db, "sessions") == 1 && db_table(db, "messages") == 1));
+            if (is_go_candidate && db_current(db, "sessions") != 0) {
+                sql(db, "COMMIT");
+                close_db(db);
+                db = NULL;
+                if (!maybe_migrate_go_sessions(absolute, &identity)) goto done;
+                if (!open_db(absolute, false, &db) || !same_file(absolute, &identity) ||
+                    !sql(db, "BEGIN"))
+                    goto done;
+            }
             go_store = db_table(db,"schema_version")==1;
+            bool go_search = go_store && !strcmp(operation->name, "search");
             if(go_store){
-                if (db_current(db, "sessions") || (!unsent_op && !worktree_op && !tree_op && !recall && !agent_op && !goal_op && !share_op && !write && !inspect && db_projection(db)))
+                if (db_current(db, "sessions") || db_objects_match(db, "sessions") ||
+                    (!unsent_op && !worktree_op && !tree_op && !recall && !agent_op && !goal_op && !share_op && !write && !inspect && !go_search && db_projection(db)))
                     goto done;
                 named=true;
             }else if(recall || agent_op || !verify_store(db,&named))goto done;
@@ -684,7 +826,8 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             if (!same_file(absolute, &identity) || !open_db(absolute, true, &db) ||
                 !same_file(absolute, &identity) || !sql(db, "BEGIN IMMEDIATE") ||
                 (created && (go_store ? db_fresh(db, "sessions") != 0 : !init_store(db))) ||
-                (go_store ? ((agent_op || goal_op || share_op || worktree_op || unsent_op) ? db_current(db, "sessions") != 0 : db_projection(db) != 0)
+                (go_store ? (db_current(db, "sessions") != 0 || db_shape(db, "sessions") != 0 ||
+                             (!(agent_op || goal_op || share_op || worktree_op || unsent_op) && db_projection(db) != 0))
                           : !verify_store(db, &named)))
                 goto done;
             if (unsent_op) {
@@ -733,6 +876,8 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
             result = session_agent_runs(db, operation->name, in, reply.cap - 1);
         } else if (go_store && inspect) {
             result = session_inspect_go(db, operation->name, in, reply.cap - 1, &err);
+        } else if (go_store && !strcmp(operation->name, "search")) {
+            result = session_inspect_go(db, "inspect_search", in, reply.cap - 1, &err);
         } else {
             if (sqlite3_create_function_v2(db, "blood_goal_present", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY,
                     go_store ? db : NULL, session_goal_present, NULL, NULL, NULL) != SQLITE_OK) goto done;
@@ -763,6 +908,8 @@ uint64_t term_session_db(const uint8_t *op, size_t op_n, const uint8_t *path,
         err = NULL;
         goto done;
     }
+    if (db && write && go_store)
+        ensure_go_wal(db);
     ok = true;
 
 done:

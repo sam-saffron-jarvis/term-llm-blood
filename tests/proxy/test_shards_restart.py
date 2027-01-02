@@ -34,7 +34,7 @@ def check(binary):
     alternate = route.replace('- name: local', '- name: alternate', 1).replace(
         'provider: openai', 'provider: alternate', 1).replace('/local/', '/alternate/', 1)
     p.cfg.write_text(catalog + marker + route + alternate)
-    uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+    uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
     expected = []
     grants = [('openai', 'local'), ('alternate', 'alternate')]
     with p:

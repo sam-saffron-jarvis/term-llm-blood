@@ -29,7 +29,7 @@ def transcript(server, fx, sid):
 
 
 def verify_metadata(fx, sid, rid, ids):
-    db = Path(fx.env['XDG_DATA_HOME']) / 'term-llm-blood' / 'web.sqlite3'
+    db = Path(fx.env['XDG_DATA_HOME']) / 'term-llm' / 'sessions.db'
     with closing(sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=1)) as conn:
         row = conn.execute('SELECT value FROM metadata WHERE key = ?',
                            (f'blood.web.attachments.{sid}.{rid}',)).fetchone()
@@ -43,7 +43,7 @@ def verify_metadata(fx, sid, rid, ids):
     # Inspect SQLite bytes (including sidecars, if any). The synthetic assistant
     # answer legitimately quotes one marker, but never the independent last line
     # or the exact image. User-supplied bytes must not be persisted for replay.
-    for file in db.parent.glob('web.sqlite3*'):
+    for file in db.parent.glob('sessions.db*'):
         raw = file.read_bytes()
         assert fx.text_bytes.splitlines()[-1] not in raw, 'text upload was persisted'
         assert fx.image_bytes not in raw and base64.b64encode(fx.image_bytes) not in raw, 'PNG upload was persisted'

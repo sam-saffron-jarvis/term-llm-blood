@@ -11,7 +11,7 @@ with p:
     token = p.issue()['token']
     path = '/local/chat/completions'
     payload = {'model': 'tiny', 'messages': [{'role': 'user', 'content': 'hello'}]}
-    uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=rw'
+    uri = (p.root / 'state/proxy.db').as_uri() + '?mode=rw'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         def counts():
             return tuple(db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]

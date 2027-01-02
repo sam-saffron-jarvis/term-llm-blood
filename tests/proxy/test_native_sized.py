@@ -46,7 +46,7 @@ def check(binary):
             assert response.headers.get_content_type() == 'application/json'
             assert response.read() == reply, 'proxy changed the response body'
 
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             for _ in range(100):
                 rows = db.execute('SELECT r.outcome, r.data, m.data FROM requests r '

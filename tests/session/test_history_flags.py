@@ -39,7 +39,7 @@ class SessionFlags(unittest.TestCase):
     def ask_baseline(self, fixture):
         fixture.turns = [REPLY] * 40
         before = len(fixture.requests)
-        proc = fixture.run("ask", QUESTION)
+        proc = fixture.run("ask", "--no-session", QUESTION)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(fixture.requests), before + 1, "baseline ask did not complete once")
         self.assertIn(REPLY.encode(), proc.stdout)
@@ -163,7 +163,7 @@ class SessionFlags(unittest.TestCase):
             expected = initial | {db.relative_to(root).as_posix() for _, db, _ in cases}
             self.assertEqual(tree(root), expected, "session flags created spurious files")
 
-            json_base = fixture.run("ask", "--json", QUESTION)
+            json_base = fixture.run("ask", "--no-session", "--json", QUESTION)
             self.assertEqual(json_base.returncode, 0, json_base.stderr)
             json_db = root / "ask-json.db"
             json_saved = fixture.run("ask", "--json", "--session-db", str(json_db), QUESTION)
@@ -252,16 +252,6 @@ class SessionFlags(unittest.TestCase):
                  ("ask", "--session-db", "veto-spell.db", "--no-session=False", "--no-session=TRUE", QUESTION)),
                 ("veto true then path",
                  ("ask", "--no-session=true", "--session-db", "veto-true-path.db", QUESTION)),
-                ("blank equals final",
-                 ("ask", "--session-db=blank-eq.db", "--session-db=", QUESTION)),
-                ("blank split final",
-                 ("ask", "--session-db", "blank-split.db", "--session-db", "", QUESTION)),
-                ("blank whitespace final",
-                 ("ask", "--session-db=blank-space.db", "--session-db", "   ", QUESTION)),
-                ("blank before command",
-                 ("--session-db=", "ask", QUESTION)),
-                ("no-session false without path",
-                 ("ask", "--no-session=false", QUESTION)),
             ]
             for label, args in disabled_cases:
                 with self.subTest(case=label):
@@ -329,14 +319,14 @@ class SessionFlags(unittest.TestCase):
             attach2.write_text("ATTACH-THREE\n", encoding="utf-8")
 
             # A split value of a file or system-message flag is never a session flag.
-            run_without_storage("--file value", ("ask", "--file", "--session-db", QUESTION),
+            run_without_storage("--file value", ("ask", "--no-session", "--file", "--session-db", QUESTION),
                                 "--session-db", "ATTACH-ONE", QUESTION)
-            run_without_storage("-tf value", ("ask", "-tf", "--session-db", QUESTION),
+            run_without_storage("-tf value", ("ask", "--no-session", "-tf", "--session-db", QUESTION),
                                 "--session-db", "ATTACH-ONE", QUESTION)
-            run_without_storage("-m value", ("ask", "-m", "--session-db", QUESTION),
+            run_without_storage("-m value", ("ask", "--no-session", "-m", "--session-db", QUESTION),
                                 "--session-db", QUESTION)
             run_without_storage("--system-message --help",
-                                ("ask", "--system-message", "--help", QUESTION),
+                                ("ask", "--no-session", "--system-message", "--help", QUESTION),
                                 "--help", QUESTION)
 
             before_files = tree(root)
@@ -370,7 +360,7 @@ class SessionFlags(unittest.TestCase):
 
             run_without_storage(
                 "operands after marker",
-                ("ask", "--", "--session-db", "operand.db", "--no-session", "--help"),
+                ("ask", "--no-session", "--", "--session-db", "operand.db", "--no-session", "--help"),
                 "--session-db operand.db --no-session --help",
             )
             self.assertFalse(os.path.lexists(root / "operand.db"))
@@ -464,21 +454,13 @@ class SessionFlags(unittest.TestCase):
             self.assertEqual(tree(root), initial)
 
             disabled_cases = [
-                ("default", ("sessions",), True),
-                ("list", ("sessions", "list"), True),
-                ("show", ("sessions", "show", "1"), True),
-                ("search", ("sessions", "search", "alpha"), True),
-                ("blank equals", ("sessions", "--session-db="), True),
-                ("blank split", ("sessions", "--session-db", ""), True),
-                ("blank whitespace", ("sessions", "--session-db=   "), True),
-                ("no-session false no path", ("--no-session=false", "sessions"), True),
                 ("no-session flag", ("sessions", "--no-session"), False),
                 ("veto after path", ("sessions", "--session-db", "veto.db", "--no-session"), False),
                 ("veto before path", ("--no-session", "sessions", "--session-db", "veto2.db"), False),
                 ("veto final toggle",
                  ("sessions", "--no-session=false", "--no-session=true", "--session-db=veto3.db"),
                  False),
-                ("broken config skipped", ("--config", str(broken), "sessions"), True),
+                ("broken config skipped", ("--config", str(broken), "sessions", "--no-session"), False),
             ]
             for label, args, explain in disabled_cases:
                 with self.subTest(case=label):
@@ -488,11 +470,17 @@ class SessionFlags(unittest.TestCase):
                     self.assertEqual(tree(root), initial, f"{label} created files")
 
             missing_cases = [
+                ("default", ("sessions",), "No sessions found."),
+                ("default list", ("sessions", "list"), "No sessions found."),
+                ("blank equals", ("sessions", "--session-db="), "No sessions found."),
+                ("blank split", ("sessions", "--session-db", ""), "No sessions found."),
+                ("blank whitespace", ("sessions", "--session-db=   "), "No sessions found."),
+                ("no-session false no path", ("--no-session=false", "sessions"), "No sessions found."),
                 ("list after split", ("sessions", "list", "--session-db", "missing.db"),
                  "No sessions found."),
                 ("list before equals", ("--session-db=missing.db", "sessions", "list"),
                  "No sessions found."),
-                ("default list", ("sessions", "--session-db=missing.db"), "No sessions found."),
+                ("default list explicit", ("sessions", "--session-db=missing.db"), "No sessions found."),
                 ("list no-session false",
                  ("sessions", "list", "--session-db", "missing.db", "--no-session=false"),
                  "No sessions found."),
@@ -609,11 +597,6 @@ class SessionFlags(unittest.TestCase):
                 ("veto final flip",
                  ("sessions", "--session-db=seed.db", "--no-session=false", "--no-session=TRUE", "list"),
                  False),
-                ("blank final path",
-                 ("sessions", "list", "--session-db", "seed.db", "--session-db="), True),
-                ("blank whitespace final",
-                 ("sessions", "list", "--session-db=seed.db", "--session-db", "   "), True),
-                ("no path", ("sessions", "--no-session=false", "list"), True),
             ]:
                 with self.subTest(case=label):
                     proc = fixture.run(*args)
@@ -720,8 +703,7 @@ class SessionFlags(unittest.TestCase):
                 self.assertIn("--no-session", text, topic)
                 self.assertRegex(
                     low,
-                    r"opt[- ]?in|off unless|unless you|unless a|no default|requires --session-db"
-                    r"|disabled by default|off by default",
+                    r"sessions\.db|default|override|sessions\.enabled",
                     topic,
                 )
                 self.assertRegex(low, r"completed|successful|finished", topic)
@@ -737,7 +719,7 @@ class SessionFlags(unittest.TestCase):
                     self.assertNotIn("--resume", text, topic)
                 for absent in (
                     "--visibility", "--yes", "--status", "--tag",
-                    "--public", "--no-tools", "--no-images", "sessions.path",
+                    "--public", "--no-tools", "--no-images",
                     "sessions.max_age", "sessions.max_count",
                 ):
                     self.assertNotIn(absent, text, (topic, absent))
@@ -748,7 +730,7 @@ class SessionFlags(unittest.TestCase):
                 self.assertIn(token, sessions_text, token)
             self.assertNotRegex(
                 sessions_text.lower(),
-                r"\b(?:delete|share|reset|browse|gist|untag)\b",
+                r"(?<!\.local/)\b(?:delete|share|reset|browse|gist|untag)\b",
             )
 
             for command, tokens in {
@@ -776,7 +758,8 @@ class SessionFlags(unittest.TestCase):
             self.assertIn("--no-session", root_text)
             self.assertNotIn("--resume", root_text)
             invalid = [
-                (("ask", "--resume=#1", "question"), b"session storage is disabled; cannot resume"),
+                (("ask", "--no-session", "--resume=#1", "question"), b"session storage is disabled; cannot resume"),
+                (("ask", "--resume=#1", "question"), b"session not found"),
                 (("sessions", "export"), b"requires one nonblank selector"),
             ]
             invalid.extend(

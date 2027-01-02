@@ -28,7 +28,7 @@ def check(binary, sharded):
 
     p.up.RequestHandlerClass = Up
     path = '/local/chat/completions'
-    uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+    uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
     with p, ThreadPoolExecutor(max_workers=1) as pool, closing(sqlite3.connect(uri, uri=True)) as db, \
             closing(http.client.HTTPConnection('127.0.0.1', p.port, timeout=5)) as stream:
         callers = [p.issue(name) for name in ('held', 'first-fast', 'second-fast')]

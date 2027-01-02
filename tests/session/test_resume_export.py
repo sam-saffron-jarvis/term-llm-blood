@@ -388,7 +388,8 @@ class SavedMarkdownExport(unittest.TestCase):
 
         missing_db = self.root / "missing-export.db"
         cases = (
-            (("sessions", "export", "#1"), "disabled storage", b"disabled"),
+            (("--no-session", "sessions", "export", "#1"), "disabled storage", b"disabled"),
+            (("sessions", "export", "#1"), "missing default database", b"session not found"),
             (
                 ("--session-db", missing_db, "sessions", "export", "#1"),
                 "missing database",

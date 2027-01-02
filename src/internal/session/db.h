@@ -12,7 +12,7 @@
 #define SESSION_SCHEMA_VERSION 1
 #define SESSION_NAMED_SCHEMA_VERSION 2
 #define SESSION_MAX_NAME 256
-#define SESSION_MAX_FILE_BYTES (256LL * 1024 * 1024)
+#define SESSION_MAX_FILE_BYTES (4LL * 1024 * 1024 * 1024)
 
 /* SQLite stores these declarations (without the trailing semicolon) verbatim. */
 #define SESSION_TABLE_SESSIONS \

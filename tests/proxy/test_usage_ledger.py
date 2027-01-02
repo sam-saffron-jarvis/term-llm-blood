@@ -24,7 +24,7 @@ def check(binary):
         )
         p.stop()
 
-        path = p.root / "state" / "blood-proxy.sqlite3"
+        path = p.root / "state" / "proxy.db"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             assert db.execute("PRAGMA user_version").fetchone() == (17,)
             rows = db.execute(

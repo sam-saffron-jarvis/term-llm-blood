@@ -90,7 +90,7 @@ with Chat(['--session-db', 'share.db'], [['Transcript reply']], config_suffix=CO
     chat.send('q')
     chat.read(.1)
     with sqlite3.connect(db) as conn:
-        row, = conn.execute('SELECT share FROM blood_session_shares').fetchone()
+        row, = conn.execute('SELECT share FROM sessions').fetchone()
     assert json.loads(row)['exclude_tools'] and json.loads(row)['exclude_images'], row
 
     chat.send('/share NEW unlisted\r')

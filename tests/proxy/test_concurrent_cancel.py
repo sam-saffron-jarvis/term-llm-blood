@@ -33,7 +33,7 @@ def main(binary):
     p.up.RequestHandlerClass = GatedUpstream
     with p:
         token = p.issue()['token']
-        wal = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        wal = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(wal, uri=True)) as db:
             with closing(http.client.HTTPConnection('127.0.0.1', p.port, timeout=5)) as c:
                 c.request('POST', stream, '{"stream":true}',

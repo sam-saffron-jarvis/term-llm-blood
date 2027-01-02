@@ -58,9 +58,15 @@ class AskHistoryRoundTrip(unittest.TestCase):
             self.assertEqual(saved.returncode, 0, saved.stderr)
             self.assertEqual(saved.stderr, b"")
             self.assertEqual(saved.stdout, (answer + "\n\n").encode())
-            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
-                self.assertEqual(conn.execute("SELECT user_text,assistant_text FROM blood_turns").fetchall(),
-                                 [("[redacted]", "[redacted]")])
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT u.text_content, a.text_content FROM messages u "
+                        "JOIN messages a ON a.session_id=u.session_id AND a.sequence=u.sequence+1 "
+                        "WHERE u.role='user' AND a.role='assistant'"
+                    ).fetchall(),
+                    [("[redacted]", "[redacted]")],
+                )
             for secret in ("question-canary", "reply-canary"):
                 self.assertNotIn(secret.encode(), db.read_bytes())
                 missing = fixture.run("sessions", "--session-db", db, "search", secret)
@@ -75,9 +81,9 @@ class AskHistoryRoundTrip(unittest.TestCase):
             seeded = fixture.run("ask", "--session-db", db, QUESTION)
             self.assertEqual(seeded.returncode, 0, seeded.stderr)
             original = db.read_bytes()
-            # Sparse extension of a real Blood database: keep its marker and schema.
+            # Sparse extension of a real Go v87 database past the 4 GiB safety cap.
             with db.open("r+b") as file:
-                file.truncate(256 * 1024 * 1024 + 1)
+                file.truncate(4 * 1024 * 1024 * 1024 + 1)
             before = db.stat()
             for query in (("list",), ("show", "#1"), ("search", "pears")):
                 result = fixture.run("--session-db", db, "sessions", *query)
@@ -157,9 +163,9 @@ class AskHistoryRoundTrip(unittest.TestCase):
             self.assertEqual(re.findall(SESSION_ROW, matches), [(number, session_id)], matches)
             self.assertIn("ripe pears", matches)
 
-            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
-                self.assertEqual(conn.execute("PRAGMA application_id").fetchone(), (0x424C4453,))
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (1,))
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+                self.assertEqual(conn.execute("PRAGMA application_id").fetchone(), (0,))
+                self.assertEqual(conn.execute("SELECT version FROM schema_version").fetchone(), (87,))
 
 
 if __name__ == "__main__":

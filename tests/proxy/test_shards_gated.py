@@ -23,7 +23,7 @@ def check(binary):
         payloads = [{'model': 'tiny', 'messages': [{'role': 'user', 'content': text}]}
                     for text in texts]
         bodies = [json.dumps(payload).encode() for payload in payloads]
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=rw'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=rw'
         db = stack.enter_context(closing(sqlite3.connect(uri, uri=True)))
         chats = [stack.enter_context(closing(http.client.HTTPConnection(
             '127.0.0.1', p.port, timeout=10))) for _ in bodies]

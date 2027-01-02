@@ -36,7 +36,7 @@ with Scheduler(sys.argv[1]) as s:
     assert run["status"] == "succeeded" and run["stdout"] == "HELLO", run
     s.stop()
 
-    uri = (s.root / "data/term-llm-blood/jobs.sqlite3").as_uri()
+    uri = (s.root / "data/term-llm/jobs_v2.db").as_uri()
     with closing(sqlite3.connect(uri + "?mode=rw", uri=True)) as db, db:
         assert marker(db) == [(1, 2)]
         assert index_columns(db) == SUMMARY_COLUMNS

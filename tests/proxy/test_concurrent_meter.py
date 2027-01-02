@@ -51,7 +51,7 @@ with p:
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(call, fixtures))
 
-    uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+    uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         rows = db.execute('SELECT r.id, r.outcome, r.data, m.data FROM requests r '
                           'LEFT JOIN money_history m ON m.request_id = r.id').fetchall()

@@ -985,6 +985,66 @@ done:
     return result;
 }
 
+static json_t *inspect_search(sqlite3 *db, json_t *in, size_t budget, const char **err) {
+    /* Search all visible user/assistant message text (and session titles/summaries)
+     * across Go v87 sessions, including sessions with tool calls, reasoning, or compaction. */
+    static const char sql[] =
+        "SELECT " INSPECT_META ","
+        "COALESCE(("
+        "  SELECT m.text_content FROM main.messages m WHERE " INSPECT_SESSION_ID
+        "    AND m.role COLLATE BINARY IN ('user','assistant')"
+        "    AND COALESCE(m.compaction_tail,0)=0"
+        "    AND m.sequence>=COALESCE(s.compaction_seq,0)"
+        "    AND " FIND_TEXT("COALESCE(m.text_content,'')") ">0"
+        "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1"
+        "), COALESCE(NULLIF(s.name,''), NULLIF(s.summary,''), '')),"
+        "COALESCE(("
+        "  SELECT " FIND_TEXT("COALESCE(m.text_content,'')") " FROM main.messages m WHERE " INSPECT_SESSION_ID
+        "    AND m.role COLLATE BINARY IN ('user','assistant')"
+        "    AND COALESCE(m.compaction_tail,0)=0"
+        "    AND m.sequence>=COALESCE(s.compaction_seq,0)"
+        "    AND " FIND_TEXT("COALESCE(m.text_content,'')") ">0"
+        "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1"
+        "), " FIND_TEXT("COALESCE(NULLIF(s.name,''), NULLIF(s.summary,''), '')") ") "
+        "FROM main.sessions s WHERE " INSPECT_ELIGIBLE " AND s.parent_id IS NULL AND ("
+        "  EXISTS(SELECT 1 FROM main.messages m WHERE " INSPECT_SESSION_ID
+        "    AND m.role COLLATE BINARY IN ('user','assistant')"
+        "    AND COALESCE(m.compaction_tail,0)=0"
+        "    AND m.sequence>=COALESCE(s.compaction_seq,0)"
+        "    AND " FIND_TEXT("COALESCE(m.text_content,'')") ">0)"
+        "  OR " FIND_TEXT("COALESCE(s.name,'')") ">0"
+        "  OR " FIND_TEXT("COALESCE(s.summary,'')") ">0"
+        ") ORDER BY 7 DESC,s.number DESC LIMIT 20";
+    sqlite3_stmt *stmt = NULL;
+    json_t *rows = NULL, *result = NULL;
+    const char *query = input_string(in, "query", 512);
+    if (!query || !query[strspn(query, " \t\r\n\v\f")] || budget < 2 ||
+        sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK ||
+        bind_text(stmt, 1, query) != SQLITE_OK)
+        goto done;
+    budget -= 2;
+    rows = json_array();
+    if (!rows) goto done;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        json_t *meta = inspect_meta(stmt);
+        const char *text = (const char *)sqlite3_column_text(stmt, 9);
+        size_t bytes = text ? (size_t)sqlite3_column_bytes(stmt, 9) : 0;
+        sqlite3_int64 pos = sqlite3_column_int64(stmt, 10);
+        if (pos < 1 || (size_t)(pos - 1) >= bytes) pos = 1;
+        json_t *preview = (text && bytes) ? snippet(text, bytes, (size_t)(pos - 1)) : json_string("");
+        json_t *hit = meta && preview ? json_pack("{s:O,s:O}", "session", meta, "snippet", preview) : NULL;
+        json_decref(meta);
+        json_decref(preview);
+        if (!append_bounded(rows, hit, &budget, err)) goto done;
+    }
+    if (rc == SQLITE_DONE) { result = rows; rows = NULL; }
+done:
+    sqlite3_finalize(stmt);
+    json_decref(rows);
+    return result;
+}
+
 json_t *session_inspect_go(sqlite3 *db, const char *op, json_t *in, size_t budget, const char **err) {
     *err = SESSION_ERR_UNAVAILABLE;
     if (db_register_timestamp(db) ||
@@ -1004,6 +1064,7 @@ json_t *session_inspect_go(sqlite3 *db, const char *op, json_t *in, size_t budge
     json_t *result = NULL;
     if (!strcmp(op, "inspect_list")) result = inspect_list(db, in, budget, err);
     if (!strcmp(op, "inspect_show")) result = inspect_show(db, in, budget, err);
+    if (!strcmp(op, "inspect_search")) result = inspect_search(db, in, budget, err);
     if (!result && *err == SESSION_ERR_TOO_LARGE) *err = SESSION_ERR_UNAVAILABLE;
     return result;
 }

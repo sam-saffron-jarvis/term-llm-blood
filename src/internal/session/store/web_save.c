@@ -42,37 +42,30 @@ int db_web_save(sqlite3 *db, json_t *val) {
     if (!user || !answer || !client || !response || web_stamp(json_object_get(turn, "at"), stamp))
         return -1;
 
-    int seq = (int)(2 * (len - 1));
     sqlite3_stmt *stmt = NULL;
     int result = -1;
-    // A leading system message is part of the Go log, not a user turn.
-    if (sqlite3_prepare_v2(
-            db, "SELECT count(*) FROM messages WHERE session_id=?1 AND role='system' AND sequence=0", -1,
-            &stmt, NULL) ||
-        sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) || sqlite3_step(stmt) != SQLITE_ROW)
-        goto done;
-    int prefix = sqlite3_column_int(stmt, 0);
-    sqlite3_finalize(stmt);
-    stmt = NULL;
-    // Check the stored prefix, never replay it from the incoming payload.
+    int next_seq = 0;
     const char *check =
-        "SELECT id=?1 AND number=?2 AND origin='web' AND archived=0, "
-        "(SELECT count(*)=?3 AND count(DISTINCT sequence)=?3 AND "
-        "count(CASE WHEN sequence>=?4 AND sequence<?3+?4 AND NOT compaction_tail "
-        "AND role=CASE (sequence-?4)%2 WHEN 0 THEN 'user' ELSE 'assistant' END THEN 1 END)=?3 "
-        "FROM main.messages WHERE session_id=s.id AND sequence>=?4) "
+        "SELECT id=?1 AND number=?2 AND COALESCE(archived,0)=0, "
+        "(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=s.id) "
         "FROM main.sessions AS s WHERE id=?1 OR number=?2";
     if (sqlite3_prepare_v2(db, check, -1, &stmt, NULL) != SQLITE_OK ||
         sqlite3_bind_text(stmt, 1, id, -1, SQLITE_STATIC) != SQLITE_OK ||
-        sqlite3_bind_int64(stmt, 2, number) != SQLITE_OK ||
-        sqlite3_bind_int(stmt, 3, seq) != SQLITE_OK || sqlite3_bind_int(stmt, 4, prefix) != SQLITE_OK)
+        sqlite3_bind_int64(stmt, 2, number) != SQLITE_OK)
         goto done;
     int rc = sqlite3_step(stmt);
     int fresh = rc == SQLITE_DONE;
-    if (fresh ? seq != 0
-              : (rc != SQLITE_ROW || !sqlite3_column_int(stmt, 0) || !sqlite3_column_int(stmt, 1) ||
-                 sqlite3_step(stmt) != SQLITE_DONE))
-        goto done;
+    if (fresh) {
+        if (len != 1)
+            goto done;
+        next_seq = 0;
+    } else {
+        if (rc != SQLITE_ROW || !sqlite3_column_int(stmt, 0))
+            goto done;
+        next_seq = sqlite3_column_int(stmt, 1);
+        if (next_seq < 0 || sqlite3_step(stmt) != SQLITE_DONE)
+            goto done;
+    }
     sqlite3_finalize(stmt);
     stmt = NULL;
 
@@ -96,10 +89,11 @@ int db_web_save(sqlite3 *db, json_t *val) {
     }
 
     // The caller rolls back the entire save if inserting the pair or updating metadata fails.
-    if (db_pair(db, id, seq + prefix, user, answer, stamp, client, response))
+    // Go's messages_count_ai trigger maintains sessions.message_count automatically.
+    if (db_pair(db, id, next_seq, user, answer, stamp, client, response))
         goto done;
     const char *update = "UPDATE main.sessions SET name=?2,model=?3,updated_at=?4, "
-                         "last_user_message_at=?5,last_message_at=?5,message_count=?6, "
+                         "last_user_message_at=?5,last_message_at=?5, "
                          "user_turns=COALESCE(user_turns,0)+1,llm_turns=COALESCE(llm_turns,0)+1, "
                          "transcript_rev=transcript_rev+2 WHERE id=?1";
     if (sqlite3_prepare_v2(db, update, -1, &stmt, NULL) == SQLITE_OK &&
@@ -108,8 +102,7 @@ int db_web_save(sqlite3 *db, json_t *val) {
         sqlite3_bind_text(stmt, 3, model, -1, SQLITE_STATIC) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 4, updated, -1, SQLITE_STATIC) == SQLITE_OK &&
         sqlite3_bind_text(stmt, 5, stamp, -1, SQLITE_STATIC) == SQLITE_OK &&
-        sqlite3_bind_int(stmt, 6, seq + 2) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE &&
-        sqlite3_changes(db) == 1)
+        sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) == 1)
         result = 0;
 done:
     sqlite3_finalize(stmt);

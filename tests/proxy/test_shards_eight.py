@@ -43,7 +43,7 @@ def main(binary):
                            for batch in payloads for body in batch)
         assert Counter((method, target, raw) for method, target, _, raw in p.seen) == expected
 
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             for table in ('requests', 'money_history'):
                 assert db.execute(f'SELECT count(*) FROM {table}').fetchone() == (count**2,), table

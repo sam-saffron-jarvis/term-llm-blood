@@ -47,7 +47,7 @@ def main():
         ordinary()
         p.stop()
 
-        path = p.root / 'state' / 'blood-proxy.sqlite3'
+        path = p.root / 'state' / 'proxy.db'
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
             rows = db.execute('SELECT method, ltrim(path, ?), outcome FROM requests', ('/',)).fetchall()
             assert rows == [('GET', 'models', 'complete')] * (ROUNDS + 1), rows

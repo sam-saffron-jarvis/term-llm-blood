@@ -97,10 +97,10 @@ class SidecarGuardrails(unittest.TestCase):
         artifact = sidecar(db, suffix)
         canary = None
         canary_payload = None
-        if kind == "regular":
+        if kind == "writable":
             payload = f"SIDECAR-{suffix[1:].upper()}-BYTES-{index}".encode()
             artifact.write_bytes(payload)
-            artifact.chmod(0o600)
+            artifact.chmod(0o660)
         else:
             payload = None
             canary_payload = f"CANARY-{suffix[1:].upper()}-UNTOUCHED-{index}".encode()
@@ -168,7 +168,7 @@ class SidecarGuardrails(unittest.TestCase):
         self.assert_sidecars(db, artifact)
         self.assert_artifacts_unchanged(artifact, artifact_before, canary, canary_before, "save")
         self.assert_db_unchanged(db, digest, state, "save")
-        if kind == "regular":
+        if kind == "writable":
             self.assertEqual(artifact.read_bytes(), payload)
         else:
             self.assertEqual(os.readlink(artifact), str(canary))
@@ -229,7 +229,7 @@ class SidecarGuardrails(unittest.TestCase):
 
             digest = file_digest(db)
             state = db_lstat(db)
-            cases = [(suffix, kind) for suffix in SUFFIXES for kind in ("regular", "symlink")]
+            cases = [(suffix, kind) for suffix in SUFFIXES for kind in ("writable", "symlink")]
             for index, (suffix, kind) in enumerate(cases, 1):
                 with self.subTest(kind=kind, suffix=suffix):
                     self.exercise_sidecar(

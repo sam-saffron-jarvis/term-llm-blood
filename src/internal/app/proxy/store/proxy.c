@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "internal/sqliteutil/store.h"
+#include "internal/app/proxy/legacyconfig/migrate.h"
 #include "internal/app/proxy/proxy.h"
 #include <ctype.h>
 #include <sys/stat.h>
@@ -121,14 +122,13 @@ int db_proxy(sqlite3 *db, json_t *cfg, const char *hash, int64_t *rev) {
             db_exec(db, "UPDATE configuration SET revision=(SELECT rev FROM authority);DROP TABLE "
                          "authority;DROP TABLE old_callers"))
             goto fail;
-    } else if (v == 16) {
-        if (db_exec(db,
-                     "CREATE TABLE spend_rollup (slot INTEGER NOT NULL, owner TEXT NOT NULL, revision "
-                     "INTEGER NOT NULL, caller TEXT NOT NULL, micros INTEGER NOT NULL, unpriced INTEGER "
-                     "NOT NULL, unavailable INTEGER NOT NULL, PRIMARY KEY(slot, owner, revision, "
-                     "caller)) WITHOUT ROWID;INSERT OR IGNORE INTO money_rollup_dirty(slot,revision) "
-                     "SELECT slot,randomblob(16) FROM money_rollup WHERE projection=1 AND slot >= "
-                     "unixepoch('now','-33 days')/900 GROUP BY slot; PRAGMA user_version=17"))
+    } else if (v >= 1 && v < 17) {
+        /* Upgrade any historical Go v1-v16 proxy.db natively to v17.
+         * ROLLBACK drops the temp current_routes table created inside the tx,
+         * so repopulate it once migration commits. */
+        if (db_exec(db, "ROLLBACK") || proxy_migrate(db) != SQLITE_OK ||
+            db_exec(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE") ||
+            db_current_routes(db, cfg))
             goto fail;
     } else if (v != 17)
         goto fail;

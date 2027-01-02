@@ -52,14 +52,17 @@ class AskResumeTest(unittest.TestCase):
         return json.loads(self.read_sessions(fixture, "show", "--json", selector))
 
     def db_rows(self, db) -> tuple[list[tuple], list[tuple]]:
-        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
             sessions = conn.execute(
                 "SELECT number,id,mode,provider,model,created_at "
-                "FROM blood_sessions ORDER BY number"
+                "FROM sessions ORDER BY number"
             ).fetchall()
             turns = conn.execute(
-                "SELECT session_number,seq,user_text,assistant_text "
-                "FROM blood_turns ORDER BY session_number,seq"
+                "SELECT s.number,u.sequence/2+1,u.text_content,a.text_content "
+                "FROM sessions s "
+                "JOIN messages u ON u.session_id=s.id AND u.role='user' "
+                "JOIN messages a ON a.session_id=s.id AND a.sequence=u.sequence+1 AND a.role='assistant' "
+                "ORDER BY s.number,u.sequence"
             ).fetchall()
         return sessions, turns
 

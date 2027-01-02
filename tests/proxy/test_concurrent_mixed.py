@@ -23,7 +23,7 @@ with Proxy(sys.argv[1]) as p, ExitStack() as stack:
     callers = [p.issue(f'mixed-{i}') for i in range(12)]
     ids = [user['caller']['id'] for user in callers]
     path = '/local/chat/completions'
-    dbfile = p.root / 'state/blood-proxy.sqlite3'
+    dbfile = p.root / 'state/proxy.db'
     db = stack.enter_context(closing(sqlite3.connect(dbfile.as_uri() + '?mode=ro', uri=True)))
 
     def history(complete):

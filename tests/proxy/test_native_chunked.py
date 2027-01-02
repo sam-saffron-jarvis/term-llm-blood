@@ -52,7 +52,7 @@ def check(binary):
             assert response.headers.get_content_type() == 'text/event-stream'
             assert response.read() == b''.join(CHUNKS), 'proxy changed the SSE bytes'
 
-        uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
             for _ in range(100):
                 rows = db.execute("SELECT data FROM requests WHERE method='POST' AND route='local'").fetchall()

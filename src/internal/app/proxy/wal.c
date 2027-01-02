@@ -27,5 +27,7 @@ int proxy_wal(sqlite3 *db) {
         return 0;
 
     /* Match Go's default passive auto-checkpoints; do not force a startup checkpoint. */
+    int persist_wal = 0;
+    sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist_wal);
     return sqlite3_wal_autocheckpoint(db, 1000) == SQLITE_OK;
 }

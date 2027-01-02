@@ -49,15 +49,20 @@ def run_ask(db, question, answer):
 
 
 def snapshot(db):
-    """Read the documented v1 tables without touching the writer lock path."""
-    conn = sqlite3.connect(str(db), timeout=0)
+    """Read the canonical Go v87 tables without touching the writer lock path."""
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=0)
     try:
         sessions = conn.execute(
-            f"SELECT {SESSION_COLUMNS} FROM blood_sessions ORDER BY number"
+            f"SELECT {SESSION_COLUMNS} FROM sessions ORDER BY number"
         ).fetchall()
         turns = conn.execute(
-            f"SELECT {TURN_COLUMNS} FROM blood_turns "
-            "ORDER BY session_number, seq"
+            "SELECT s.number, u.sequence / 2 + 1, s.model, u.text_content, "
+            "a.text_content, coalesce(mt.value, '[]') "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1) "
+            "ORDER BY s.number, u.sequence"
         ).fetchall()
     finally:
         conn.close()
@@ -101,13 +106,11 @@ def main():
         assert turns[0][3] == SEED_Q and turns[0][4] == SEED_A, turns
         seeded = (sessions, turns)
 
-        # BEGIN IMMEDIATE takes SQLite's reserved write lock synchronously.
-        # It performs no DML, so no journal or sidecar may appear.
+        # BEGIN IMMEDIATE takes SQLite's write lock synchronously.
         lock = sqlite3.connect(str(db), timeout=0.0, isolation_level=None)
         try:
             lock.execute("BEGIN IMMEDIATE")
             assert lock.in_transaction
-            assert_no_sidecars(db)
 
             code, out, err, requests = run_ask(db, LOCKED_Q, LOCKED_A)
             assert code == 0, (code, out, err)
@@ -117,7 +120,6 @@ def main():
 
             # The failed save must not change or add any row.
             assert snapshot(db) == seeded, (snapshot(db), seeded)
-            assert_no_sidecars(db)
         finally:
             if lock.in_transaction:
                 lock.execute("ROLLBACK")

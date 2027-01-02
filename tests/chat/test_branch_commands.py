@@ -16,8 +16,13 @@ def dialogue(body):
 
 def snapshot(path):
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-        return db.execute('SELECT session_number, seq, user_text, assistant_text FROM blood_turns '
-                          'ORDER BY session_number, seq').fetchall()
+        return db.execute(
+            "SELECT s.number, u.sequence / 2 + 1, u.text_content, a.text_content "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "ORDER BY s.number, u.sequence"
+        ).fetchall()
 
 
 with tempfile.TemporaryDirectory(prefix='chat-branch-') as tmp, OfflineChat(
@@ -67,9 +72,11 @@ with tempfile.TemporaryDirectory(prefix='chat-branch-') as tmp, OfflineChat(
         assert question == 'What do the notes say?'
         assert snapshot(fx.db)[-1][1:] == (1, question, 'Notes answer.')
         with closing(sqlite3.connect(fx.db.as_uri() + '?mode=ro', uri=True)) as db:
-            ids = [row[0] for row in db.execute('SELECT id FROM blood_sessions ORDER BY number')]
-            edges = db.execute('SELECT * FROM blood_session_branches').fetchall()
-            assert set(edges) == {(ids[1], ids[0], 1), (ids[2], ids[1], 0), (ids[3], ids[2], 0)}, edges
+            ids = [row[0] for row in db.execute('SELECT id FROM sessions ORDER BY number')]
+            edges = db.execute(
+                'SELECT child_session_id, parent_session_id, fork_after_sequence FROM session_branches'
+            ).fetchall()
+            assert set(edges) == {(ids[1], ids[0], 1), (ids[2], ids[1], -1), (ids[3], ids[2], -1)}, edges
         tty.send(b'/quit\r')
     assert tty.code == 0
 

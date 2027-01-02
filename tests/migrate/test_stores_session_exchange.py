@@ -12,7 +12,6 @@ def exercise(binary,go):
             assert not r.returncode,(args,r.stderr[:130]);return r.stdout
         for first,other in [(go,binary),(binary,go)]:
             path=h/('go.db' if first==go else 'blood.db');flags=['--session-db',str(path)]
-            if first!=go:run(binary,'db','init','sessions',path)
             for index,writer,reader in [(1,first,other),(2,other,first)]:
                 c.answers=['answer '+str(index)];question='orchard '+str(index)
                 assert 'answer '+str(index) in run(writer,*flags,'ask','--text','-p','ollama:tiny',question)

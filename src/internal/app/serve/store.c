@@ -17,7 +17,6 @@
 #include <time.h>
 #include <unistd.h>
 static sqlite3 *db;
-static int lockfd = -1;
 static int execute(const char *sql) { return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK; }
 static int path_contains(const char *outer, const char *inner) {
     size_t n = strlen(outer);
@@ -27,7 +26,7 @@ static int path_contains(const char *outer, const char *inner) {
 static int paths_overlap(const char *a, const char *b) {
     return path_contains(a, b) || path_contains(b, a);
 }
-static int store_open(int persist, const char *workspace) {
+static int store_open(int persist, const char *workspace, const char *custom_path) {
     if (db)
         return 0;
     char path[4096] = ":memory:";
@@ -36,47 +35,78 @@ static int store_open(int persist, const char *workspace) {
         if (!home || *home != '/')
             return 0;
         char dir[4040];
-        int n = xdg && *xdg == '/' ? snprintf(dir, sizeof dir, "%s/term-llm-blood", xdg)
-                                   : snprintf(dir, sizeof dir, "%s/.local/share/term-llm-blood", home);
-        if (n < 0 || n >= (int)sizeof dir || (workspace && paths_overlap(dir, workspace)))
-            return 0;
-        for (char *p = dir + 1; *p; p++)
-            if (*p == '/') {
-                *p = 0;
-                mkdir(dir, 0700);
-                *p = '/';
+        if (custom_path && *custom_path) {
+            if (!strcmp(custom_path, ":memory:")) {
+                strcpy(path, ":memory:");
+                persist = 0;
+            } else {
+                int n;
+                if (custom_path[0] == '~' && custom_path[1] == '/')
+                    n = snprintf(path, sizeof path, "%s%s", home, custom_path + 1);
+                else if (custom_path[0] == '/')
+                    n = snprintf(path, sizeof path, "%s", custom_path);
+                else
+                    return 0;
+                if (n < 1 || n >= (int)sizeof path || strstr(path, "/../") || strstr(path, "/./"))
+                    return 0;
+                char *slash = strrchr(path, '/');
+                if (!slash || slash == path || (size_t)(slash - path) >= sizeof dir)
+                    return 0;
+                memcpy(dir, path, (size_t)(slash - path));
+                dir[slash - path] = 0;
             }
-        mkdir(dir, 0700);
-        struct stat s;
-        if (lstat(dir, &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077))
-            return 0;
-        if (workspace) {
-            char *physical = realpath(dir, NULL);
-            int separate = physical && !paths_overlap(physical, workspace);
-            free(physical);
-            if (!separate)
+        } else {
+            int n = xdg && *xdg == '/' ? snprintf(dir, sizeof dir, "%s/term-llm", xdg)
+                                       : snprintf(dir, sizeof dir, "%s/.local/share/term-llm", home);
+            if (n < 0 || n >= (int)sizeof dir)
                 return 0;
+            snprintf(path, sizeof path, "%s/sessions.db", dir);
         }
-        snprintf(path, sizeof path, "%s/web.sqlite3", dir);
-        lockfd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-        if (lockfd < 0 || fstat(lockfd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() ||
-            (s.st_mode & 077) || s.st_nlink != 1)
-            return 0;
-#ifdef __APPLE__
-        if (term_mac_store_lock(path) < 0) // held until exit, like lockfd
-            return 0;
-#else
-        if (flock(lockfd, LOCK_EX | LOCK_NB))
-            return 0;
-#endif
+        if (persist) {
+            if (workspace && paths_overlap(dir, workspace))
+                return 0;
+            for (char *p = dir + 1; *p; p++)
+                if (*p == '/') {
+                    *p = 0;
+                    mkdir(dir, 0700);
+                    *p = '/';
+                }
+            mkdir(dir, 0700);
+            struct stat s;
+            if (lstat(dir, &s) || !S_ISDIR(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 022))
+                return 0;
+            if (workspace) {
+                char *physical = realpath(dir, NULL);
+                int separate = physical && !paths_overlap(physical, workspace);
+                free(physical);
+                if (!separate)
+                    return 0;
+            }
+            int fd = open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+            if (fd < 0 || fstat(fd, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() ||
+                (s.st_mode & 022) || s.st_nlink != 1) {
+                if (fd >= 0)
+                    close(fd);
+                return 0;
+            }
+            close(fd);
+        }
     }
     if (sqlite3_open_v2(path, &db,
                         SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
                             SQLITE_OPEN_PRIVATECACHE,
                         NULL) != SQLITE_OK)
         return 0;
-    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 8388608);
-    return db_web_open(db) == 0;
+    sqlite3_busy_timeout(db, 5000);
+    sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16777216);
+    if (db_web_open(db) != 0)
+        return 0;
+    if (persist) {
+        int persist_wal = 0;
+        sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist_wal);
+        sqlite3_exec(db, "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+    }
+    return 1;
 }
 // Immutable startup binding. Keep these out of the public API: only the
 // installed agent label is part of the frontend's session metadata.
@@ -91,13 +121,19 @@ static uint64_t open_store(const uint8_t *data, size_t len) {
     if (db)
         return 0;
     if (!len || (len == 4 && !memcmp(data, "disk", 4)))
-        return store_open(len != 0, NULL);
+        return store_open(len != 0, NULL, NULL);
     json_t *arg = json_loadb((const char *)data, len, JSON_REJECT_DUPLICATES, NULL);
     json_t *persist = json_object_get(arg, "persist");
+    const char *custom_path = getstr(arg, "path");
     const char *agent = getstr(arg, "agent"), *root = getstr(arg, "root"),
                *workspace = getstr(arg, "workspace");
+    if (!agent && !root && !workspace && json_is_boolean(persist)) {
+        int ok = store_open(json_is_true(persist), NULL, custom_path);
+        json_decref(arg);
+        return ok;
+    }
     if (!agent || !*agent || !root || *root != '/' || !workspace || *workspace != '/' ||
-        !json_is_boolean(persist) || !store_open(json_is_true(persist), workspace)) {
+        !json_is_boolean(persist) || !store_open(json_is_true(persist), workspace, custom_path)) {
         json_decref(arg);
         return 0;
     }
@@ -126,10 +162,11 @@ static int owned(const char *id) {
         const char *cwd = (const char *)sqlite3_column_text(s, 1);
         const char *origin = (const char *)sqlite3_column_text(s, 2);
         const char *root = (const char *)sqlite3_column_text(s, 4);
-        if (agent && cwd && origin && root && !strcmp(origin, "web") &&
-            !sqlite3_column_int(s, 3) && !strcmp(agent, bound("agent")) &&
+        if (agent && cwd && origin && root && !sqlite3_column_int(s, 3) &&
+            !strcmp(agent, bound("agent")) &&
             ((!binding && !*root) ||
-             (binding && !strcmp(root, bound("root")) && !strcmp(cwd, bound("workspace")))))
+             (binding && !strcmp(origin, "web") && !strcmp(root, bound("root")) &&
+              !strcmp(cwd, bound("workspace")))))
             result = 1;
     }
 done:

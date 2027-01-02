@@ -334,16 +334,16 @@ class ForeignSessionStoreTests(unittest.TestCase):
                 Path(str(path) + suffix).exists(), f"{label}: sidecar {suffix} appeared"
             )
 
-    def assert_blood_header(self, path):
+    def assert_go_header(self, path):
         st = path.lstat()
         data = path.read_bytes()
         self.assertTrue(stat.S_ISREG(st.st_mode), path)
         self.assertEqual(stat.S_IMODE(st.st_mode), 0o600, path)
         self.assertGreaterEqual(len(data), 100, path)
         self.assertEqual(data[:16], SQLITE_MAGIC, path)
-        self.assertEqual(data[18:20], b"\x01\x01", path)
-        self.assertEqual(header_u32(data, 60), 1, path)
-        self.assertEqual(header_u32(data, 68), BLOOD_MARKER, path)
+        self.assertEqual(data[18:20], b"\x02\x02", path)
+        self.assertEqual(header_u32(data, 60), 0, path)
+        self.assertEqual(header_u32(data, 68), 0, path)
 
     def assert_no_fixture_leak(self, proc, fixture, label):
         diagnostics = proc.stdout + proc.stderr
@@ -383,7 +383,7 @@ class ForeignSessionStoreTests(unittest.TestCase):
             self.assertNotIn(b"warning: session", baseline.stderr.lower(), baseline.stderr)
             self.assertEqual(len(fixture.requests), 1, "baseline ask did not complete once")
             self.assert_no_fixture_leak(baseline, fixture, "baseline")
-            self.assert_blood_header(valid)
+            self.assert_go_header(valid)
             self.assertEqual(sorted(p.name for p in valid_dir.iterdir()), [valid.name])
 
             for label, db, canaries, before in cases:
@@ -413,18 +413,18 @@ class ForeignSessionStoreTests(unittest.TestCase):
             self.assertNotIn(b"warning: session", baseline.stderr.lower(), baseline.stderr)
             self.assertEqual(len(fixture.requests), 1, "baseline ask did not complete once")
             self.assert_no_fixture_leak(baseline, fixture, "baseline")
-            self.assert_blood_header(original)
+            self.assert_go_header(original)
             original_before = snapshot(original)
             self.assertEqual(original_before["entries"], (original.name,))
             original_data = original_before["bytes"]
 
             copies = []
 
-            def check_header(path, version=1, marker=BLOOD_MARKER):
+            def check_header(path, version=0, marker=0):
                 data = path.read_bytes()
                 self.assertGreaterEqual(len(data), 100, path)
                 self.assertEqual(data[:16], SQLITE_MAGIC, path)
-                self.assertEqual(data[18:20], b"\x01\x01", path)
+                self.assertEqual(data[18:20], b"\x02\x02", path)
                 self.assertEqual(header_u32(data, 60), version, path)
                 self.assertEqual(header_u32(data, 68), marker, path)
 
@@ -453,6 +453,7 @@ class ForeignSessionStoreTests(unittest.TestCase):
                     try:
                         for statement in statements:
                             conn.execute(statement)
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
                     finally:
                         conn.close()
                     for suffix in SIDECARS:
@@ -461,9 +462,9 @@ class ForeignSessionStoreTests(unittest.TestCase):
                             leftover.unlink()
                 return build
 
-            register("unsupported-v0", patched(60, 0),
-                     lambda path: check_header(path, version=0))
-            register("unsupported-v2", patched(60, 2),
+            register("future-go-v99", sql_copy(["UPDATE schema_version SET version = 99"]),
+                     lambda path: check_header(path))
+            register("nonzero-user-version", patched(60, 2),
                      lambda path: check_header(path, version=2))
             register("wrong-marker", patched(68, 0x12345678),
                      lambda path: check_header(path, marker=0x12345678))
@@ -473,10 +474,10 @@ class ForeignSessionStoreTests(unittest.TestCase):
                      sql_copy(["CREATE VIEW surprise_view AS SELECT 1 AS x"]),
                      lambda path: check_header(path))
             register("extra-trigger",
-                     sql_copy(["CREATE TRIGGER surprise_trigger AFTER INSERT ON blood_sessions "
+                     sql_copy(["CREATE TRIGGER surprise_trigger AFTER INSERT ON sessions "
                                "BEGIN SELECT 1; END"]),
                      lambda path: check_header(path))
-            register("missing-table", sql_copy(["DROP TABLE blood_turns"]),
+            register("missing-table", sql_copy(["DROP TABLE messages"]),
                      lambda path: check_header(path))
 
             def build_truncated(path):

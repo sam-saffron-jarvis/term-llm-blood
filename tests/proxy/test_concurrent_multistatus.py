@@ -16,7 +16,7 @@ with Proxy(sys.argv[1]) as p:
     attempts = []
     names = [f'multistatus-{i}' for i in range(len(statuses))]
     tokens = [p.issue(name)['token'] for name in names]
-    uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+    uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
 
     def upstream(req):
         if req.headers.get('Authorization') != 'Bearer ' + p.key:

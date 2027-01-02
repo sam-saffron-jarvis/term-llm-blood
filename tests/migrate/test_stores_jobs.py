@@ -20,7 +20,7 @@ with Scheduler(sys.argv[1]) as s:
     assert [e["event_type"] for e in events] == ["queued", "running", "succeeded"], events
 
     s.stop()
-    path = s.root / "data/term-llm-blood/jobs.sqlite3"
+    path = s.root / "data/term-llm/jobs_v2.db"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute("SELECT id, version FROM jobs_v2_schema_version").fetchall() == [(1, 2)]
         tables = db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

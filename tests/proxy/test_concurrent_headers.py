@@ -10,7 +10,7 @@ from proxy_fixture import Proxy
 
 p = Proxy(sys.argv[1])
 admission = Future()
-db_uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+db_uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
 
 
 class Upstream(p.up.RequestHandlerClass):

@@ -195,41 +195,314 @@ static const Handler *parse(Mem *m, json_t *args, json_t *opts, const char **dbp
     }
     return h;
 }
-static int open_store(Mem *m, const char *path, int create, int write) {
-    if (*path != '/' || strstr(path, "/../") || strstr(path, "/./"))
+static int mkdir_p(const char *dir) {
+    char buf[PATH_MAX];
+    size_t len = strlen(dir);
+    if (!len || len >= sizeof buf || dir[0] != '/')
         return -1;
+    memcpy(buf, dir, len + 1);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(buf, 0700) && errno != EEXIST)
+                return -1;
+            *p = '/';
+        }
+    }
+    if (mkdir(buf, 0700) && errno != EEXIST)
+        return -1;
+    return 0;
+}
+static int resolve_db_path(const char *raw, char out[PATH_MAX]) {
+    if (!raw || !*raw) {
+        const char *xdg = getenv("XDG_DATA_HOME");
+        const char *home = getenv("HOME");
+        int n;
+        if (xdg && *xdg == '/')
+            n = snprintf(out, PATH_MAX, "%s/term-llm/memory.db", xdg);
+        else if (home && *home == '/')
+            n = snprintf(out, PATH_MAX, "%s/.local/share/term-llm/memory.db", home);
+        else
+            return -1;
+        return (n > 0 && n < PATH_MAX) ? 0 : -1;
+    }
+    if (!strcmp(raw, ":memory:"))
+        return -1;
+    if (raw[0] == '~' && (raw[1] == '/' || raw[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (!home || *home != '/')
+            return -1;
+        int n = snprintf(out, PATH_MAX, "%s%s", home, raw + 1);
+        if (n <= 0 || n >= PATH_MAX)
+            return -1;
+    } else if (raw[0] == '/') {
+        if (strlen(raw) >= PATH_MAX)
+            return -1;
+        strcpy(out, raw);
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof cwd))
+            return -1;
+        int n = snprintf(out, PATH_MAX, "%s/%s", cwd, raw);
+        if (n <= 0 || n >= PATH_MAX)
+            return -1;
+    }
+    if (strstr(out, "/../") || strstr(out, "/./"))
+        return -1;
+    size_t len = strlen(out);
+    if ((len >= 3 && !strcmp(out + len - 3, "/..")) ||
+        (len >= 2 && !strcmp(out + len - 2, "/.")))
+        return -1;
+    return 0;
+}
+static int mem_col_exists(sqlite3 *db, const char *table, const char *col) {
+    char *sql = sqlite3_mprintf(
+        "SELECT count(*) FROM pragma_table_info(%Q) WHERE name=%Q", table, col);
+    if (!sql)
+        return -1;
+    int n = db_num(db, sql);
+    sqlite3_free(sql);
+    return n;
+}
+static int mem_add_col(sqlite3 *db, const char *table, const char *col, const char *def) {
+    int exists = mem_col_exists(db, table, col);
+    if (exists < 0)
+        return -1;
+    if (exists > 0)
+        return 0;
+    char *sql = sqlite3_mprintf("ALTER TABLE \"%w\" ADD COLUMN \"%w\" %s", table, col, def);
+    if (!sql)
+        return -1;
+    int rc = db_exec(db, sql);
+    sqlite3_free(sql);
+    return rc;
+}
+static int mem_schema_version(sqlite3 *db, int *present, int *version) {
+    *present = 0;
+    *version = 0;
+    if (db_table(db, "memory_meta") != 1)
+        return 0;
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM memory_meta WHERE key='schema_version'", -1, &q,
+                           NULL) != SQLITE_OK)
+        return -1;
+    int rc = sqlite3_step(q);
+    int ok = 0;
+    if (rc == SQLITE_DONE) {
+        ok = 1;
+    } else if (rc == SQLITE_ROW && sqlite3_column_type(q, 0) == SQLITE_TEXT) {
+        const char *s = (const char *)sqlite3_column_text(q, 0);
+        if (s && *s && !s[strspn(s, "0123456789")] && strlen(s) <= 7) {
+            *present = 1;
+            *version = atoi(s);
+            ok = sqlite3_step(q) == SQLITE_DONE;
+        }
+    }
+    return (sqlite3_finalize(q) == SQLITE_OK && ok) ? 0 : -1;
+}
+static int mem_migrate_to_v12(sqlite3 *db, int current) {
+    static const char *const cols[] = {
+        "compact_content",    "search_prefix_0", "search_prefix_1", "search_prefix_2",
+        "search_prefix_3",    "search_prefix_4", "search_prefix_5", "search_prefix_6",
+        "search_prefix_7",    "search_tail_norm", "search_vector_norm",
+    };
+    static const char *const defs[] = {
+        "TEXT NOT NULL DEFAULT ''", "REAL NOT NULL DEFAULT 0", "REAL NOT NULL DEFAULT 0",
+        "REAL NOT NULL DEFAULT 0",  "REAL NOT NULL DEFAULT 0", "REAL NOT NULL DEFAULT 0",
+        "REAL NOT NULL DEFAULT 0",  "REAL NOT NULL DEFAULT 0", "REAL NOT NULL DEFAULT 0",
+        "REAL NOT NULL DEFAULT -1", "REAL NOT NULL DEFAULT -1",
+    };
+    if (current < 0 || current >= 12)
+        return -1;
+    for (int step = current + 1; step <= 11; step++) {
+        const char *tbl = step == 1 ? "memory_insights" : "memory_embeddings";
+        if (db_table(db, tbl) == 1 && mem_add_col(db, tbl, cols[step - 1], defs[step - 1]))
+            return -1;
+    }
+    if (db_exec(db, memory_schema))
+        return -1;
+    static const char canon_v12[] =
+        "DROP INDEX IF EXISTS idx_memory_embeddings_provider_model_dimensions;"
+        "DROP INDEX IF EXISTS idx_memory_embeddings_vector_search_cover;"
+        "ALTER TABLE memory_embeddings RENAME TO memory_embeddings_old;"
+        "CREATE TABLE memory_embeddings ("
+        "    fragment_id         TEXT NOT NULL REFERENCES memory_fragments(id) ON DELETE CASCADE,"
+        "    provider            TEXT NOT NULL,"
+        "    model               TEXT NOT NULL,"
+        "    dimensions          INTEGER NOT NULL,"
+        "    vector              BLOB NOT NULL,"
+        "    search_prefix_0     REAL NOT NULL DEFAULT 0,"
+        "    search_prefix_1     REAL NOT NULL DEFAULT 0,"
+        "    search_prefix_2     REAL NOT NULL DEFAULT 0,"
+        "    search_prefix_3     REAL NOT NULL DEFAULT 0,"
+        "    search_prefix_4     REAL NOT NULL DEFAULT 0,"
+        "    search_prefix_5     REAL NOT NULL DEFAULT 0,"
+        "    search_prefix_6     REAL NOT NULL DEFAULT 0,"
+        "    search_prefix_7     REAL NOT NULL DEFAULT 0,"
+        "    search_tail_norm    REAL NOT NULL DEFAULT -1,"
+        "    search_vector_norm  REAL NOT NULL DEFAULT -1,"
+        "    embedded_at         DATETIME NOT NULL,"
+        "    PRIMARY KEY (fragment_id, provider, model)"
+        ");"
+        "INSERT INTO memory_embeddings(fragment_id,provider,model,dimensions,vector,"
+        "search_prefix_0,search_prefix_1,search_prefix_2,search_prefix_3,"
+        "search_prefix_4,search_prefix_5,search_prefix_6,search_prefix_7,"
+        "search_tail_norm,search_vector_norm,embedded_at) "
+        "SELECT fragment_id,provider,model,dimensions,vector,"
+        "search_prefix_0,search_prefix_1,search_prefix_2,search_prefix_3,"
+        "search_prefix_4,search_prefix_5,search_prefix_6,search_prefix_7,"
+        "search_tail_norm,search_vector_norm,embedded_at FROM memory_embeddings_old;"
+        "DROP TABLE memory_embeddings_old;"
+        "CREATE INDEX idx_memory_embeddings_provider_model_dimensions ON "
+        "memory_embeddings(provider, model, dimensions);"
+        "CREATE INDEX IF NOT EXISTS idx_memory_embeddings_vector_search_cover ON memory_embeddings("
+        "    provider, model, dimensions, fragment_id, search_vector_norm, search_tail_norm,"
+        "    search_prefix_0, search_prefix_1, search_prefix_2, search_prefix_3,"
+        "    search_prefix_4, search_prefix_5, search_prefix_6, search_prefix_7"
+        ");"
+        "DROP INDEX IF EXISTS idx_insights_agent;"
+        "ALTER TABLE memory_insights RENAME TO memory_insights_old;"
+        "CREATE TABLE memory_insights ("
+        "    id                  INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "    agent               TEXT NOT NULL,"
+        "    content             TEXT NOT NULL,"
+        "    compact_content     TEXT NOT NULL DEFAULT '',"
+        "    category            TEXT NOT NULL DEFAULT '',"
+        "    trigger_desc        TEXT NOT NULL DEFAULT '',"
+        "    confidence          REAL NOT NULL DEFAULT 0.5,"
+        "    reinforcement_count INTEGER NOT NULL DEFAULT 1,"
+        "    created_at          DATETIME NOT NULL DEFAULT (datetime('now')),"
+        "    last_reinforced     DATETIME NOT NULL DEFAULT (datetime('now'))"
+        ");"
+        "INSERT INTO memory_insights(id,agent,content,compact_content,category,trigger_desc,"
+        "confidence,reinforcement_count,created_at,last_reinforced) "
+        "SELECT id,agent,content,compact_content,category,trigger_desc,"
+        "confidence,reinforcement_count,created_at,last_reinforced FROM memory_insights_old;"
+        "DROP TABLE memory_insights_old;"
+        "CREATE INDEX idx_insights_agent ON memory_insights(agent);"
+        "INSERT OR REPLACE INTO memory_meta(key,value) VALUES('schema_version','12');";
+    if (db_exec(db, canon_v12))
+        return -1;
+    if (db_num(db, "SELECT count(*) FROM memory_meta WHERE key='fts_initialized' AND value='1'") !=
+        1) {
+        if (db_exec(db, "INSERT INTO memory_fts(memory_fts) VALUES('rebuild');"
+                        "INSERT INTO generated_images_fts(generated_images_fts) VALUES('rebuild');"
+                        "INSERT INTO memory_insights_fts(memory_insights_fts) VALUES('rebuild');"
+                        "INSERT OR REPLACE INTO memory_meta(key,value) VALUES('fts_initialized','1');"))
+            return -1;
+    }
+    return 0;
+}
+static int open_store(Mem *m, const char *raw_path, int create, int write, int *needs_wal) {
+    *needs_wal = 0;
+    char resolved[PATH_MAX];
+    if (resolve_db_path(raw_path, resolved))
+        return -1;
+    const char *path = resolved;
     struct stat st;
     int absent = lstat(path, &st) != 0;
+    int in_memory = 0;
     if (absent) {
         if (errno != ENOENT || (!create && write))
             return -1;
-        if (m->dry || !write)
+        if (m->dry || !write) {
             path = ":memory:";
-        else {
-            int fd = open(path, O_RDWR | O_EXCL | O_CREAT | O_CLOEXEC, 0600);
-            if (fd < 0)
+            in_memory = 1;
+        } else {
+            char dir[PATH_MAX];
+            strcpy(dir, path);
+            char *slash = strrchr(dir, '/');
+            if (!slash || slash == dir)
                 return -1;
-            close(fd);
+            *slash = 0;
+            if (mkdir_p(dir))
+                return -1;
+            int fd = open(path, O_RDWR | O_EXCL | O_CREAT | O_CLOEXEC, 0600);
+            if (fd < 0 && errno != EEXIST)
+                return -1;
+            if (fd >= 0)
+                close(fd);
+            else
+                absent = 0;
         }
-    } else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1)
-        return -1;
-    int mode = write ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY;
-    if (absent && (m->dry || !write))
-        mode = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-    if (sqlite3_open_v2(path, &m->db, mode | SQLITE_OPEN_NOFOLLOW, NULL))
-        return -1;
+    }
+    if (!in_memory && !absent) {
+        if (lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1)
+            return -1;
+    }
+    /* Open READWRITE even for reads so SQLite can read Go-created WAL databases
+     * when -shm is absent, then enforce PRAGMA query_only=ON for read ops. */
+    int open_flags = (in_memory ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+                                : SQLITE_OPEN_READWRITE) |
+                     SQLITE_OPEN_NOFOLLOW;
+    int ro_fallback = 0;
+    if (sqlite3_open_v2(path, &m->db, open_flags, NULL) != SQLITE_OK) {
+        if (m->db) {
+            sqlite3_close(m->db);
+            m->db = NULL;
+        }
+        if (write || in_memory ||
+            sqlite3_open_v2(path, &m->db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, NULL) !=
+                SQLITE_OK)
+            return -1;
+        ro_fallback = 1;
+    }
     sqlite3 *db = m->db;
-    sqlite3_busy_timeout(db, 4000);
+    if (!in_memory && !ro_fallback) {
+        int persist_wal = 0;
+        sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist_wal);
+    }
+    sqlite3_busy_timeout(db, 5000);
     if (db_register_timestamp(db) ||
-        db_exec(db, "PRAGMA foreign_keys=ON;PRAGMA trusted_schema=OFF;") ||
-        db_exec(db, write ? "BEGIN IMMEDIATE" : "BEGIN"))
+        db_exec(db, "PRAGMA foreign_keys=ON;PRAGMA trusted_schema=OFF;"))
+        return -1;
+    if (!write && !in_memory && db_exec(db, "PRAGMA query_only=ON;"))
+        return -1;
+    if (db_exec(db, (write || in_memory) ? "BEGIN IMMEDIATE" : "BEGIN"))
         return -1;
     if ((create || absent) && db_num(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         if (db_exec(db, memory_schema) ||
-            db_exec(
-                db,
-                "INSERT INTO memory_meta VALUES('schema_version','12'),('fts_initialized','1')"))
+            db_exec(db, "INSERT INTO memory_meta VALUES('schema_version','12'),('fts_initialized','1')"))
             return -1;
+        *needs_wal = !in_memory && !m->dry;
+    } else {
+        if (db_num(db, "SELECT count(*) FROM sqlite_schema WHERE type='trigger'") != 0)
+            return -1;
+        int present = 0, version = 0;
+        if (mem_schema_version(db, &present, &version))
+            return -1;
+        if (!present) {
+            /* Legacy unversioned Go memory DB must contain memory_embeddings. */
+            if (db_table(db, "memory_embeddings") != 1 || m->dry || ro_fallback)
+                return -1;
+            if (!write && db_exec(db, "ROLLBACK;PRAGMA query_only=OFF;BEGIN IMMEDIATE"))
+                return -1;
+            if (mem_migrate_to_v12(db, 0))
+                return -1;
+            if (!write) {
+                if (db_exec(db, "COMMIT;PRAGMA query_only=ON;BEGIN"))
+                    return -1;
+            } else {
+                *needs_wal = !in_memory;
+            }
+        } else if (version > 12) {
+            return -1;
+        } else if (version < 12) {
+            if (m->dry || ro_fallback)
+                return -1;
+            if (!write && db_exec(db, "ROLLBACK;PRAGMA query_only=OFF;BEGIN IMMEDIATE"))
+                return -1;
+            if (mem_migrate_to_v12(db, version))
+                return -1;
+            if (!write) {
+                if (db_exec(db, "COMMIT;PRAGMA query_only=ON;BEGIN"))
+                    return -1;
+            } else {
+                *needs_wal = !in_memory;
+            }
+        } else {
+            *needs_wal = write && !in_memory && !m->dry;
+        }
     }
     if (db_num(db, "SELECT count(*) FROM memory_meta WHERE (key='schema_version' AND value='12') "
                     "OR (key='fts_initialized' AND value='1')") != 2 ||
@@ -237,10 +510,25 @@ static int open_store(Mem *m, const char *path, int create, int write) {
         return -1;
     return 0;
 }
+static void ensure_wal(sqlite3 *db) {
+    int persist = 0;
+    sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist);
+    sqlite3_stmt *q = NULL;
+    int is_wal = 0;
+    if (sqlite3_prepare_v2(db, "PRAGMA main.journal_mode", -1, &q, NULL) == SQLITE_OK &&
+        sqlite3_step(q) == SQLITE_ROW) {
+        const char *mode = (const char *)sqlite3_column_text(q, 0);
+        is_wal = mode && sqlite3_stricmp(mode, "wal") == 0;
+    }
+    sqlite3_finalize(q);
+    if (!is_wal)
+        db_exec(db, "PRAGMA journal_mode=WAL;");
+    db_exec(db, "PRAGMA synchronous=NORMAL;");
+}
 uint64_t term_memory_command(const uint8_t *input, size_t len) {
     json_t *args = json_loadb((const char *)input, len, 0, NULL), *opts = json_object(),
            *result = NULL;
-    int rc = 1;
+    int rc = 1, needs_wal = 0;
     Mem m = {0};
     char stamp[48];
     struct timespec t;
@@ -257,11 +545,13 @@ uint64_t term_memory_command(const uint8_t *input, size_t len) {
     if (!h)
         goto out;
     if (open_store(&m, path, h->call == mm_add || h->call == mm_iadd,
-                   h->write || m.touch || m.remove))
+                   h->write || m.touch || m.remove, &needs_wal))
         goto out;
     result = h->call(&m);
     if (!result || db_exec(m.db, m.dry ? "ROLLBACK" : "COMMIT"))
         goto out;
+    if (needs_wal)
+        ensure_wal(m.db);
     if (m.as_json) {
         if (!json_dumpf(result, stdout, JSON_COMPACT | JSON_ENCODE_ANY) && putchar('\n') != EOF)
             rc = 0;

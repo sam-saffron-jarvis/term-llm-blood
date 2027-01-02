@@ -14,7 +14,7 @@ count = 4
 p = Proxy(sys.argv[1])
 p.gate = HeldGate()  # Proxy.__exit__ also releases this on failure.
 p.cfg.write_text(p.cfg.read_text().replace('    enabled: true', '    billing: local\n    enabled: true'))
-uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
 
 
 def pairs(outcome, kind):

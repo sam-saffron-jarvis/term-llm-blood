@@ -76,16 +76,27 @@ def check(binary, root):
     assert DIALOGUE[2][0] in [message["text_content"] for message in messages], shown
     unchanged()
 
-    # An actual default DB remains out of bounds unless named with --session-db.
+    # Default Go location is readable by default and also when named explicitly.
+    listed_default = run("list")
+    assert listed_default.returncode == 0 and NAMES[2] in listed_default.stdout, listed_default
+    shown_default = run("show", "--json", "#2")
+    assert shown_default.returncode == 0, shown_default
+    default_msgs = json.loads(shown_default.stdout)["messages"]
+    assert DIALOGUE[2][0] in [message["text_content"] for message in default_msgs], shown_default
+    listed_explicit_default = run("--session-db", str(default_db), "list")
+    assert listed_explicit_default.returncode == 0 and NAMES[2] in listed_explicit_default.stdout, listed_explicit_default
+    unchanged()
+
+    # --no-session and sessions.enabled: false disable all session reads cleanly.
     commands = (("list",), ("show", "--json", "#2"),
                 ("export", "#2", str(output)))
     for command in commands:
-        denied("opt in with --session-db", *command)
-        denied("session storage unavailable", "--session-db", str(default_db), *command)
+        denied("session storage is disabled", "--no-session", *command)
         denied("session storage is disabled", *explicit, "--no-session", *command)
 
     config.write_text("sessions:\n  enabled: false\n", encoding="utf-8")
     for command in commands:
+        denied("session storage is disabled", *command)
         denied("session storage is disabled", *explicit, *command)
 
     # An explicitly named but absent file is not a veto. Listing is empty;

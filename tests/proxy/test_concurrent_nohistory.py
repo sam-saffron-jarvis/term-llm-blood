@@ -13,7 +13,7 @@ with Proxy(sys.argv[1]) as p, ExitStack() as stack:
     bodies = [f'nohistory-prompt-{i}' for i in range(4)]
     headers = [f'nohistory-header-{i}' for i in range(4)]
     markers = [*bodies, *headers, *tokens, p.key, 'X-Nohistory-Probe']
-    db = stack.enter_context(closing(sqlite3.connect(p.root/'state/blood-proxy.sqlite3')))
+    db = stack.enter_context(closing(sqlite3.connect(p.root/'state/proxy.db')))
     clients = [stack.enter_context(closing(http.client.HTTPConnection(
         '127.0.0.1', p.port, timeout=8))) for _ in tokens]
 

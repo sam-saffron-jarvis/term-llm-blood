@@ -116,11 +116,16 @@ def stored_turns(db):
     uri = db.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         sessions = conn.execute(
-            "SELECT number, id FROM blood_sessions ORDER BY number"
+            "SELECT number, id FROM sessions ORDER BY number"
         ).fetchall()
         turns = conn.execute(
-            "SELECT session_number, seq, user_text, assistant_text, tools_json "
-            "FROM blood_turns ORDER BY session_number, seq"
+            "SELECT s.number, u.sequence / 2 + 1, u.text_content, a.text_content, "
+            "coalesce(mt.value, '[]') "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1) "
+            "ORDER BY s.number, u.sequence"
         ).fetchall()
     return sessions, [
         (number, seq, user, answer, json.loads(tools))

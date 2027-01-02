@@ -10,7 +10,7 @@ from proxy_fixture import Proxy
 with Proxy(sys.argv[1]) as p:
     token = p.issue()['token']
     endpoint = '/local/chat/completions'
-    uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=rw'
+    uri = (p.root / 'state/proxy.db').as_uri() + '?mode=rw'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         counts = 'SELECT (SELECT count(*) FROM requests), (SELECT count(*) FROM money_history)'
         assert db.execute(counts).fetchone() == (0, 0)

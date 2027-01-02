@@ -11,7 +11,7 @@ from proxy_fixture import Proxy
 with Proxy(sys.argv[1]) as p:
     token = p.issue()['token']
     payload = {'model': 'tiny', 'messages': [{'role': 'user', 'content': 'hello'}]}
-    db_uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=rw'
+    db_uri = (p.root / 'state/proxy.db').as_uri() + '?mode=rw'
     with closing(sqlite3.connect(db_uri, uri=True)) as db, closing(
         http.client.HTTPConnection('127.0.0.1', p.port, timeout=10)
     ) as chat:

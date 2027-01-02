@@ -15,7 +15,7 @@ def check(binary):
         assert p.api('GET', route, token=token) == expected
         p.stop()
 
-        path = p.root / 'state/blood-proxy.sqlite3'
+        path = p.root / 'state/proxy.db'
         with closing(sqlite3.connect(f'{path.as_uri()}?mode=rw', uri=True)) as db:
             assert db.execute('PRAGMA user_version').fetchone() == (17,)
             # The pinned Go v17 migration adds this table (and its implicit PK).

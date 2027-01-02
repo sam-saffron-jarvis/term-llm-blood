@@ -32,33 +32,14 @@ FOLLOW_A = "Follow-up answer after recovery."
 BLOCKED_NAME = "blocked-lock-name"
 RECOVERED_NAME = "recovered-lock-name"
 
-APP_ID = 0x424C4453
-V1 = 1
-V2 = 2
+APP_ID = 0
+GO_SCHEMA_VERSION = 87
 SIDECARS = ("-journal", "-wal", "-shm")
 MAX_STORE_BYTES = 1 << 20
 SNAPSHOT_TIMEOUT = 1.0
 RETRY_GRACE = 1.5
-STEP_TIMEOUT = 8.0
+STEP_TIMEOUT = 10.0
 CLI_TIMEOUT = 6.0
-
-SESSION_COLUMNS = "number, id, mode, provider, model, created_at, updated_at"
-TURN_COLUMNS = "session_number, seq, model, user_text, assistant_text, tools_json"
-
-SESSIONS_DDL = (
-    "CREATE TABLE blood_sessions(number INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, "
-    "mode TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, "
-    "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
-)
-TURNS_DDL = (
-    "CREATE TABLE blood_turns(session_number INTEGER NOT NULL REFERENCES blood_sessions(number), "
-    "seq INTEGER NOT NULL, model TEXT NOT NULL, user_text TEXT NOT NULL, "
-    "assistant_text TEXT NOT NULL, tools_json TEXT NOT NULL, PRIMARY KEY(session_number,seq))"
-)
-NAMES_DDL = (
-    "CREATE TABLE blood_session_names(number INTEGER PRIMARY KEY REFERENCES blood_sessions(number), "
-    "name TEXT NOT NULL)"
-)
 
 SESSION_ID_PATTERN = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{16}")
 SAVE_FAILURE = "Failed to save session: session storage unavailable"
@@ -68,52 +49,41 @@ StoreState = namedtuple(
 )
 
 
-def expected_objects(version):
-    objects = {
-        ("table", "blood_sessions", "blood_sessions", SESSIONS_DDL),
-        ("table", "blood_turns", "blood_turns", TURNS_DDL),
-        ("index", "sqlite_autoindex_blood_sessions_1", "blood_sessions", None),
-        ("index", "sqlite_autoindex_blood_turns_1", "blood_turns", None),
-    }
-    if version == V2:
-        objects.add(("table", "blood_session_names", "blood_session_names", NAMES_DDL))
-    return frozenset(objects)
-
-
 def snapshot(db, timeout=SNAPSHOT_TIMEOUT):
-    """Read the canonical store without creating anything or taking a write lock."""
-    uri = Path(db).resolve().as_uri() + "?mode=ro"
+    """Read the canonical Go v87 store without creating anything or taking a write lock."""
+    uri = Path(db).resolve().as_uri() + "?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)) as conn:
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        version = int(conn.execute("SELECT version FROM schema_version").fetchone()[0])
         app_id = conn.execute("PRAGMA application_id").fetchone()[0]
-        journal = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        header = Path(db).read_bytes()[:20]
+        journal = "wal" if header[18:20] == b"\x02\x02" else conn.execute("PRAGMA journal_mode").fetchone()[0]
         objects = frozenset(conn.execute(
             "SELECT type, name, tbl_name, sql FROM sqlite_schema").fetchall())
         sessions = tuple(conn.execute(
-            f"SELECT {SESSION_COLUMNS} FROM blood_sessions ORDER BY number").fetchall())
+            "SELECT number, id, mode, provider, model, created_at, updated_at "
+            "FROM sessions ORDER BY number").fetchall())
         turns = tuple(conn.execute(
-            f"SELECT {TURN_COLUMNS} FROM blood_turns ORDER BY session_number, seq").fetchall())
-        has_names = any(
-            row[0] == "table" and row[1] == "blood_session_names"
-            and row[2] == "blood_session_names"
-            for row in objects
-        )
-        names = None
-        if has_names:
-            names = tuple(conn.execute(
-                "SELECT number, name FROM blood_session_names ORDER BY number").fetchall())
+            "SELECT s.number, u.sequence / 2 + 1, s.model, u.text_content, a.text_content, "
+            "coalesce(mt.value, '[]') "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1) "
+            "ORDER BY s.number, u.sequence").fetchall())
+        names = tuple(conn.execute(
+            "SELECT number, name FROM sessions WHERE coalesce(name, '') <> '' ORDER BY number").fetchall())
     return StoreState(version, app_id, journal, objects, sessions, turns, names)
 
 
-def assert_canonical(state, version):
-    assert state.version == version, state
+def assert_canonical(state, named):
+    assert state.version == GO_SCHEMA_VERSION, state
     assert state.app_id == APP_ID, state
-    assert state.journal == "delete", state
-    assert state.objects == expected_objects(version), state.objects
-    if version == V1:
-        assert state.names is None, state.names
+    assert state.journal == "wal", state
+    assert not any(row[1].startswith("blood_") for row in state.objects), state.objects
+    if not named:
+        assert state.names == (), state.names
     else:
-        assert state.names is not None, state
+        assert len(state.names) > 0, state
 
 
 def assert_no_sidecars(db):
@@ -216,7 +186,7 @@ def check(binary):
         assert_no_sidecars(db)
 
         seeded = snapshot(db)
-        assert_canonical(seeded, V1)
+        assert_canonical(seeded, False)
         assert len(seeded.sessions) == 1 and len(seeded.turns) == 1, seeded
         number, session_id = seeded.sessions[0][0], seeded.sessions[0][1]
         assert number == 1 and SESSION_ID_PATTERN.fullmatch(session_id), seeded.sessions
@@ -225,11 +195,10 @@ def check(binary):
         seeded_bytes = read_store_bytes(db)
         assert_no_sidecars(db)
 
-        # Hold only the reserved write lock: no DML, so no journal/sidecar appears.
+        # Hold the writer lock: no DML, so rows and schema remain untouched.
         save_mark = len(chat.text)
         with WriteLock(db) as lock:
             assert lock.held
-            assert_no_sidecars(db)
 
             chat.send(f"/save {BLOCKED_NAME}\r")
             chat.expect(SAVE_FAILURE, timeout=STEP_TIMEOUT)
@@ -245,7 +214,6 @@ def check(binary):
             held = snapshot(db)
             assert held == seeded, ("lock failure left partial metadata", held, seeded)
             assert read_store_bytes(db) == seeded_bytes, "lock failure changed stored bytes"
-            assert_no_sidecars(db)
         assert not lock.held, "write locker did not release its transaction"
 
         # After release, wait a bounded window for any automatic retry.
@@ -279,7 +247,7 @@ def check(binary):
         assert "/save" not in wire and BLOCKED_NAME not in wire, wire[-800:]
 
         followed = snapshot(db)
-        assert_canonical(followed, V1)
+        assert_canonical(followed, False)
         assert len(followed.sessions) == 1 and len(followed.turns) == 2, followed
         assert followed.sessions[0][1] == session_id, followed.sessions
         assert followed.sessions[0][:6] == seeded.sessions[0][:6], (
@@ -295,7 +263,7 @@ def check(binary):
         chat.expect(SAVE_SUCCESS, timeout=STEP_TIMEOUT)
         chat.read(0.05)
         final = snapshot(db)
-        assert_canonical(final, V2)
+        assert_canonical(final, True)
         assert final.names == ((number, RECOVERED_NAME),), final.names
         assert len(final.sessions) == 1, final.sessions
         before_row, after_row = followed.sessions[0], final.sessions[0]

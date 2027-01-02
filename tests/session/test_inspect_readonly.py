@@ -95,6 +95,7 @@ def exercise(binary, root):
     export_before = file_state(export)
     unchanged(export)
 
+    # Sidecar files cannot be opened directly as a session database.
     for sidecar in sidecars:
         marker = b"SYNTHETIC SIDECAR - DO NOT OPEN"
         sidecar.write_bytes(marker)
@@ -102,11 +103,15 @@ def exercise(binary, root):
         sidecar_before = file_state(sidecar)
         for args in (("list",), ("show", "--json", "#2"),
                      ("export", "#2", str(refused))):
-            result = run(*args)
+            result = subprocess.run(
+                [str(binary), "sessions", "--session-db", str(sidecar), *args],
+                cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, encoding="utf-8", timeout=15,
+            )
             assert result.returncode == 1, (args, result.stdout, result.stderr)
             assert result.stdout == "", (args, result.stdout)
             assert "session storage unavailable" in result.stderr, (args, result.stderr)
-            assert str(db) not in result.stderr, result.stderr
+            assert str(sidecar) not in result.stderr, result.stderr
             assert marker.decode("ascii") not in result.stderr, result.stderr
             assert file_state(sidecar) == sidecar_before, sidecar.name
             assert file_state(export) == export_before, "chosen export changed"

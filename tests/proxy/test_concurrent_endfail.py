@@ -11,7 +11,7 @@ from proxy_fixture import Proxy
 with Proxy(sys.argv[1]) as p:
     token = p.issue()['token']
     p.gate.clear()
-    with closing(sqlite3.connect(p.root / 'state/blood-proxy.sqlite3')) as db:
+    with closing(sqlite3.connect(p.root / 'state/proxy.db')) as db:
         db.execute('''CREATE TRIGGER fail_terminal_money BEFORE UPDATE ON money_history
                       BEGIN SELECT RAISE(ABORT, 'synthetic terminal failure'); END''')
         db.commit()

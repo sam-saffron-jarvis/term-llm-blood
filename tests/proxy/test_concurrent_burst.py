@@ -37,7 +37,7 @@ def check(binary):
 
         # Inspect the live WAL without polling or stopping the proxy: reply EOF
         # must already have a durable completion pair.
-        path = p.root / "state" / "blood-proxy.sqlite3"
+        path = p.root / "state" / "proxy.db"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("BEGIN")
             rows = db.execute("SELECT seq,id,caller,outcome,data FROM requests").fetchall()

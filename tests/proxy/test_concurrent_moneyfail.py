@@ -14,7 +14,7 @@ with Proxy(sys.argv[1]) as p:
     def send(marker):
         return p.api('POST', endpoint, {'model': marker}, token=token)
 
-    path = p.root / 'state/blood-proxy.sqlite3'
+    path = p.root / 'state/proxy.db'
     with closing(sqlite3.connect(path, timeout=5)) as db:
         def snapshot():
             requests = db.execute('SELECT id, outcome, data FROM requests ORDER BY id').fetchall()

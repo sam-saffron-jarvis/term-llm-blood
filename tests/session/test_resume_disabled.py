@@ -217,7 +217,7 @@ class ResumeDisabledTests(unittest.TestCase):
         # The model endpoint and configured MCP server are real loopback
         # targets; silence during a disabled resume therefore means no request.
         before_model = len(self.model.requests)
-        probe = self.run_cli("ask", "Synthetic probe question.")
+        probe = self.run_cli("ask", "--no-session", "Synthetic probe question.")
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual(probe.stderr, b"")
         self.assertEqual(probe.stdout, REPLY.encode("utf-8") + b"\n\n")
@@ -303,65 +303,68 @@ class ResumeDisabledTests(unittest.TestCase):
         )
         return code, output
 
-    def test_ask_without_opt_in_rejects_resume_before_io(self):
+    def test_ask_no_session_rejects_resume_before_io(self):
         self.assert_probes_live()
         self.write_config()
         missing_attachment = self.cwd / "missing-attachment.txt"
         cases = (
-            ("long bare", ("ask", "--resume", PROMPT)),
-            ("short bare", ("ask", "-r", PROMPT)),
-            ("long attached", ("ask", "--resume=#1", PROMPT)),
-            ("short equals", ("ask", "-r=#1", PROMPT)),
-            ("short attached", ("ask", "-r#1", PROMPT)),
-            ("blank selector", ("ask", "--resume=   ", PROMPT)),
-            ("mcp selected", ("ask", "--mcp", "demo", "--resume=#1", PROMPT)),
+            ("long bare", ("ask", "--no-session", "--resume", PROMPT)),
+            ("short bare", ("ask", "--no-session", "-r", PROMPT)),
+            ("long attached", ("ask", "--no-session", "--resume=#1", PROMPT)),
+            ("short equals", ("ask", "--no-session", "-r=#1", PROMPT)),
+            ("short attached", ("ask", "--no-session", "-r#1", PROMPT)),
+            ("blank selector", ("ask", "--no-session", "--resume=   ", PROMPT)),
+            ("mcp selected", ("ask", "--no-session", "--mcp", "demo", "--resume=#1", PROMPT)),
             (
                 "missing attachment",
-                ("ask", "--resume=#1", "-f", str(missing_attachment), PROMPT),
+                ("ask", "--no-session", "--resume=#1", "-f", str(missing_attachment), PROMPT),
             ),
-            ("blank db equals", ("ask", "--session-db=", "--resume=#1", PROMPT)),
-            ("blank db split", ("ask", "--session-db", "", "--resume=#1", PROMPT)),
-            ("last flag occurrence", ("ask", "--resume=#2", "--resume", PROMPT)),
+            ("blank db equals", ("ask", "--no-session", "--session-db=", "--resume=#1", PROMPT)),
+            ("blank db split", ("ask", "--no-session", "--session-db", "", "--resume=#1", PROMPT)),
+            ("last flag occurrence", ("ask", "--no-session", "--resume=#2", "--resume", PROMPT)),
             (
                 "option before resume",
-                ("ask", "-m", "system prompt", "--resume=#1", PROMPT),
+                ("ask", "--no-session", "-m", "system prompt", "--resume=#1", PROMPT),
             ),
         )
         for label, args in cases:
             with self.subTest(case=label):
                 self.assert_disabled_ask(args, label)
 
-    def test_ask_sessions_path_alone_never_confers_access(self):
+    def test_ask_sessions_path_respects_enabled_and_missing_store(self):
         self.assert_probes_live()
         configured = self.cwd / "configured.db"
         self.write_config()
         seeded_state = self.seed_db(configured)
         self.assertEqual(self.path_state(configured), seeded_state)
 
-        variants = (
-            ("path only", self.sessions_yaml(path=configured)),
-            ("enabled true with path", self.sessions_yaml(enabled="true", path=configured)),
-        )
-        cases = (
-            ("explicit selector", ("ask", "--resume=#1", PROMPT)),
-            ("bare with mcp", ("ask", "--mcp", "demo", "--resume", PROMPT)),
-        )
-        for config_label, config in variants:
-            self.write_config(config)
-            for case_label, args in cases:
-                with self.subTest(config=config_label, case=case_label):
-                    self.assert_disabled_ask(
-                        args,
-                        f"{config_label}/{case_label}",
-                        unchanged_paths={configured: seeded_state},
-                    )
+        # sessions.path is honoured when sessions are enabled (the default).
+        self.write_config(self.sessions_yaml(path=configured))
+        before_model = len(self.model.requests)
+        resumed = self.run_cli("ask", "--resume=#1", PROMPT)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(self.model.requests), before_model + 1)
+        wire = json.dumps(self.model.requests[-1].json_body)
+        self.assertIn(SEED_PROMPT, wire)
+        self.assertIn(PROMPT, wire)
+        self.assert_no_default_trees()
 
+        # When sessions.path points to an absent DB, resume fails cleanly without creating it.
         fresh = self.cwd / "path-only-fresh.db"
         self.write_config(self.sessions_yaml(path=fresh))
-        self.assert_disabled_ask(
-            ("ask", "--resume=#1", "--mcp", "demo", PROMPT),
-            "path only fresh",
+        before_model = len(self.model.requests)
+        before_mcp = len(self.mcp.requests)
+        before_tree = self.tree()
+        missing = self.run_cli("ask", "--resume=#1", "--mcp", "demo", PROMPT)
+        self.assertGreater(missing.returncode, 0, missing.stdout)
+        self.assertEqual(missing.stdout, b"")
+        self.assertIn(b"session not found", missing.stderr.lower(), missing.stderr)
+        self.assert_no_side_effects(
+            model_before=before_model,
+            mcp_before=before_mcp,
+            tree_before=before_tree,
             absent_paths=(fresh,),
+            label="path only fresh",
         )
 
     def test_ask_no_session_veto_with_explicit_db_blocks_resume(self):
@@ -537,40 +540,29 @@ class ResumeDisabledTests(unittest.TestCase):
         explicit = self.cwd / "chat-explicit.db"
         configured = self.cwd / "chat-configured.db"
 
-        # Absence of opt-in: no sessions configuration and no --session-db.
+        # Explicit --no-session variants without any DB path.
         self.write_config()
-        absence_cases = (
+        no_session_cases = (
             (
                 "long bare with prompt and mcp",
-                ("chat", "--resume", "--mcp", "demo", "hello"),
+                ("chat", "--no-session", "--resume", "--mcp", "demo", "hello"),
             ),
-            ("explicit selector with mcp", ("chat", "--mcp", "demo", "--resume=#1")),
-            ("short attached with mcp", ("chat", "-r#1", "--mcp", "demo")),
-            ("short bare with prompt", ("chat", "-r", "hello", "--mcp", "demo")),
-            ("blank selector", ("chat", "--resume=   ", "--mcp", "demo")),
+            ("explicit selector with mcp", ("chat", "--no-session", "--mcp", "demo", "--resume=#1")),
+            ("short attached with mcp", ("chat", "--no-session", "-r#1", "--mcp", "demo")),
+            ("short bare with prompt", ("chat", "--no-session", "-r", "hello", "--mcp", "demo")),
+            ("blank selector", ("chat", "--no-session", "--resume=   ", "--mcp", "demo")),
             (
                 "blank session db",
-                ("chat", "--session-db=", "--mcp", "demo", "--resume=#1"),
+                ("chat", "--no-session", "--session-db=", "--mcp", "demo", "--resume=#1"),
             ),
         )
-        for label, args in absence_cases:
-            with self.subTest(case=f"absence/{label}"):
-                self.assert_disabled_chat(args, f"absence/{label}")
+        for label, args in no_session_cases:
+            with self.subTest(case=f"no-session/{label}"):
+                self.assert_disabled_chat(args, f"no-session/{label}")
 
-        # sessions.path alone with an existing valid transcript.
+        # Seed configured DB for sessions.enabled: false checks below.
         self.write_config()
         configured_state = self.seed_db(configured)
-        self.write_config(self.sessions_yaml(path=configured))
-        for label, args in (
-            ("explicit selector", ("chat", "--mcp", "demo", "--resume=#1", "hello")),
-            ("bare resume", ("chat", "--resume", "--mcp", "demo")),
-        ):
-            with self.subTest(case=f"path-only/{label}"):
-                self.assert_disabled_chat(
-                    args,
-                    f"path-only/{label}",
-                    unchanged_paths={configured: configured_state},
-                )
 
         # Explicit --no-session veto with a valid transcript at the explicit path.
         self.write_config()

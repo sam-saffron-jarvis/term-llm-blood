@@ -63,7 +63,7 @@ static int storage(Proxy *p, const char *dir, const char *hash) {
     char path[4096];
     struct stat st;
     int lock;
-    if (!*dir || snprintf(path, sizeof path, "%s/blood-proxy.sqlite3", dir) >= (int)sizeof path)
+    if (!*dir || snprintf(path, sizeof path, "%s/proxy.db", dir) >= (int)sizeof path)
         return 0;
     if (mkdir(dir, 0700) && errno != EEXIST)
         return 0;

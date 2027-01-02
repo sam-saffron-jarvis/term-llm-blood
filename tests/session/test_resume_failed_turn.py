@@ -47,14 +47,19 @@ def db_state(db):
 
 
 def snapshot(db):
-    uri = f"{db.resolve().as_uri()}?mode=ro"
+    uri = f"{db.resolve().as_uri()}?mode=ro&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         sessions = conn.execute(
-            f"SELECT {SESSION_COLUMNS} FROM blood_sessions ORDER BY number"
+            f"SELECT {SESSION_COLUMNS} FROM sessions ORDER BY number"
         ).fetchall()
         turns = conn.execute(
-            f"SELECT {TURN_COLUMNS} FROM blood_turns "
-            "ORDER BY session_number, seq"
+            "SELECT s.number, u.sequence / 2 + 1, s.model, u.text_content, "
+            "a.text_content, coalesce(mt.value, '[]') "
+            "FROM sessions s "
+            "JOIN messages u ON u.session_id = s.id AND u.role = 'user' "
+            "JOIN messages a ON a.session_id = s.id AND a.sequence = u.sequence + 1 AND a.role = 'assistant' "
+            "LEFT JOIN metadata mt ON mt.key = 'blood.tools.' || s.id || '.' || (u.sequence / 2 + 1) "
+            "ORDER BY s.number, u.sequence"
         ).fetchall()
     return sessions, turns
 

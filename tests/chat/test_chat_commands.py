@@ -23,7 +23,7 @@ answers = [
     "Alive reply",
 ]
 
-with Chat(turns=[[answer] for answer in answers], gap=0) as s:
+with Chat(args=("--no-session",), turns=[[answer] for answer in answers], gap=0) as s:
     s.send("hello\r")
     s.expect(answers[0])
     assert len(s.requests) == 1, s.requests

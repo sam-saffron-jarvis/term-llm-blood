@@ -15,7 +15,7 @@ def check_ordering(binary):
     with proxy:
         token = proxy.issue('ordering')['token']
         headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
-        uri = (proxy.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+        uri = (proxy.root / 'state/proxy.db').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db, closing(
             http.client.HTTPConnection('127.0.0.1', proxy.port, timeout=5)
         ) as client:

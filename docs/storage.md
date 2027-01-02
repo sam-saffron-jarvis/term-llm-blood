@@ -2,26 +2,22 @@
 
 ## Save and inspect local history
 
-History is off unless `ask` or `chat` gets `--session-db PATH`. Use an existing directory you own that others cannot write to. `--no-session` and `sessions.enabled: false` disable reading and saving; setting `sessions.path` alone does not opt in. A new ordinary history file is private (`0600`) and uses the port's own format. [Installed profile chats](agents.md#choose-a-profile-and-grant-tools) can create Go-compatible stores instead. To create a Go-format history file explicitly, first run `db init sessions` on a new absolute path, then select it with `--session-db`.
+History is enabled by default and shares Go `term-llm`'s canonical SQLite v87 WAL database at `$XDG_DATA_HOME/term-llm/sessions.db` (default `~/.local/share/term-llm/sessions.db`). Override the path with `sessions.path` in YAML or `--session-db PATH`; disable reading and saving with `--no-session` or `sessions.enabled: false`. New directories are created with mode `0700` and new databases with mode `0600`; historical Go `sessions.db` files (v0–v86) migrate automatically to v87 on open, and legacy private Blood stores remain readable. Go and Blood CLIs can read, search, resume, and append to the same `sessions.db` interchangeably.
 
 ```sh
-term-llm chat --session-db ./history.db
-term-llm sessions --session-db ./history.db list
-term-llm sessions --session-db ./history.db show --json '#1'
-term-llm sessions --session-db ./history.db search example
-term-llm sessions --session-db ./history.db export '#1' ./transcript.md
-term-llm chat --session-db ./history.db --resume='#1'
+term-llm chat
+term-llm sessions list
+term-llm sessions show --json '#1'
+term-llm sessions search example
+term-llm sessions export '#1' ./transcript.md
+term-llm chat --resume='#1'
 ```
 
-Use a session number, `#number`, full ID, or unique ID prefix. Bare `--resume`
-or `-r` picks the most recent session; a failed lookup does not start a new one.
-Ordinary resume restores dialogue under the current policy, not past tool
-calls, results, or approvals. See [agents and continuity](agents.md#resume-a-working-conversation-safely)
-for opt-in operational recovery.
+Use `--session-db PATH` to target an isolated database instead of the default path. Use a session number, `#number`, full ID, or unique ID prefix. Bare `--resume` or `-r` picks the most recent session; a failed lookup does not start a new one. Ordinary resume restores dialogue under the current policy, not past tool calls, results, or approvals. See [agents and continuity](agents.md#resume-a-working-conversation-safely) for opt-in operational recovery.
 
-Local history records bounded visible questions and answers, attempted tool names, and session metadata, not hidden reasoning, attachments, raw tool payloads, or approvals. Redaction is not a guarantee: keep secrets out of prompts and session names. Search is literal and folds only ASCII case. The store is capped at 256 MiB and does not automatically expire old sessions. Exports write visible dialogue to new private files without overwriting; `.html` and `.htm` produce inert HTML.
+Local history records bounded visible questions and answers, attempted tool names, and session metadata, not hidden reasoning, attachments, raw tool payloads, or approvals. Redaction is not a guarantee: keep secrets out of prompts and session names. Search is literal and folds only ASCII case. The store is capped at 4 GiB and does not automatically expire old sessions. Exports write visible dialogue to new private files without overwriting; `.html` and `.htm` produce inert HTML.
 
-You can also use `sessions list`, `show`, and `export` on an explicitly selected, detached Go v87 snapshot, never the default Go database. Inspection uses the saved display text, not provider-expanded prompts; it omits embedded attachment bodies and internal steering and context. It can show unfinished dialogue and name-only tool summaries without making those conversations resumable. The port can continue compatible completed text conversations, not arbitrary Go tool or multimedia history. Records it cannot project are not deleted by inspection.
+`sessions list`, `show`, `search`, and `export` work directly on the shared Go v87 `sessions.db` (including active WAL sidecars) as well as isolated snapshots. Inspection uses the saved display text, not provider-expanded prompts; it omits embedded attachment bodies and internal steering and context. It can show unfinished dialogue and name-only tool summaries without making unfinished conversations resumable. Completed Go sessions (including those with settled tool calls, tool results, reasoning, and system prompts) can be searched, inspected, resumed, and appended cleanly without disturbing existing rows or failing Go's `doctor --only db`. Records that cannot be projected are never deleted by inspection.
 
 ## Chat session controls
 
@@ -119,7 +115,7 @@ The offline upgrade targets Go revision `721c9686607bf9bb97703061be88c7a424c90db
 
 - **Sessions:** Go input needs the baseline `sessions` and `messages` rowid tables and keys, zero application and user-version pragmas, and either no marker for the recognized baseline or the expected `schema_version` layout. An early single-column marker may be empty or repeat the same integer; from v49 onward the marker must be a single valid row with `id=1`. Invalid, conflicting, negative, or future versions and unexpected schema objects are refused. Historical transitions backfill session numbers, counters, and activity timestamps, and the Go migration checks the external-content FTS index against the transcript before publication. It is not a session merge: table rebuilds may not reserve deleted high-water message IDs, retired side sessions and dependent data are removed, competing steering queues are refused rather than merged, and retired push candidates are not delivered. Migrated attribution is not device ownership.
 - **Proxy:** The v2 transition removes **all v1 origin-only grants**. Caller records survive but their former access cannot be inferred safely. Review the intended scope and explicitly regrant through normal proxy approvals only if warranted. The pinned transitions rewrite stored provider and route data where needed and can mark legacy account slots as needing login; they do not convert proxy YAML, contact upstreams, or infer missing policy. Rewrites preserve untouched JSON numeric values, not whitespace or key order. Ambiguous legacy aliases or case variants, duplicate keys in affected legacy JSON, and unsupported numeric ranges can cause refusal.
-- **Jobs and other stores:** Validated jobs data is not permission to run it. Memory is a separate store, not a `db migrate` kind; back up older memory databases and use the matching Go version's upgrade path on a copy. These commands don't migrate unrelated Go stores or reconstruct private proxy grants from application files.
+- **Jobs and other stores:** Validated jobs data is not permission to run it. `memory` uses Go's default `$XDG_DATA_HOME/term-llm/memory.db` (default `~/.local/share/term-llm/memory.db`) in WAL mode and auto-migrates historical Go v0–v11 memory stores to v12 on open. `serve proxy` uses `proxy.db` in its state directory (auto-migrating Go v1–v16 to v17 on startup), and `serve web` shares `$XDG_DATA_HOME/term-llm/sessions.db` (and `jobs_v2.db` for scheduled jobs). `db migrate` handles offline copy-based migration for `sessions`, `proxy`, and `jobs`; it does not migrate unrelated standalone Go stores (`filetrack`, `hub`, `live/classify`, `extensions`).
 
 ## Recover from a refusal or roll back
 
@@ -150,4 +146,4 @@ The corpus has 88 session starts (versionless and v1–v87), 17 proxy starts, an
 
 - For a logical comparison against independently Go-upgraded copies, pass the absolute native executable, original corpus directory, and Go-upgraded directory to the [cross-kind comparison](../tests/parity/proxy_matrix.py) and [session comparison](../tests/parity/sessions_matrix.py), in that order. The cross-kind comparison also accepts `--proxy-fixture NAME` for a populated pair in separate directories. Compare logical data and schema, not raw SQLite bytes.
 - Pass the candidate and corpus directory to the [populated session cases](../tests/parity/sessions_variants.py) for additional historical backfills. The [session data-journey](../tests/migrate/test_sessions_journey.py), [private conversion](../tests/migrate/test_sessions_private.py), [proxy policy](../tests/migrate/test_proxy_policy.py), [proxy precision](../tests/migrate/test_proxy_precision.py), and [copy refusal](../tests/migrate/test_stores_copy.py) regressions take the absolute candidate path as their first argument. The precision test optionally takes `--go-helper` followed by the pinned oracle path.
-- The [session](../tests/parity/sessions_parity.py) and [proxy](../tests/parity/proxy_parity.py) differential drivers describe their candidate, pinned oracle, and older negative-control modes in `--help`. The [session](../tests/migrate/test_stores_session_exchange.py), [Web](../tests/migrate/test_stores_web_exchange.py), and [proxy](../tests/migrate/test_stores_exchange.py) exchange tests use `GO_TERM_LLM` to name the pinned second executable and use synthetic loopback peers for bidirectional checks. No oracle is a runtime dependency.
+- The [session](../tests/parity/sessions_parity.py) and [proxy](../tests/parity/proxy_parity.py) differential drivers describe their candidate, pinned oracle, and older negative-control modes in `--help`. The [Go/Blood interchange](../tests/migrate/test_go_interchange.py), [session](../tests/migrate/test_stores_session_exchange.py), [Web](../tests/migrate/test_stores_web_exchange.py), and [proxy](../tests/migrate/test_stores_exchange.py) exchange tests use `GO_TERM_LLM` to name the pinned second executable and use synthetic loopback peers for bidirectional checks. No oracle is a runtime dependency.

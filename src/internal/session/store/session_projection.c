@@ -1,5 +1,6 @@
 #include "internal/sqliteutil/store.h"
 #include "internal/session/db.h"
+#include "internal/session/migrate/session_migrate.h"
 int db_web_open(sqlite3 *db) {
     if (db_register_timestamp(db) ||
         db_exec(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE"))
@@ -13,8 +14,16 @@ int db_web_open(sqlite3 *db) {
                db_num(db, "PRAGMA user_version") == 0) {
         if (db_fresh(db, "sessions") || db_web_old(db))
             goto fail;
+    } else if (db_current(db, "sessions") != 0 &&
+               db_num(db, "PRAGMA main.application_id") == 0 &&
+               db_num(db, "PRAGMA main.user_version") == 0 &&
+               db_table(db, "sessions") == 1 && db_table(db, "messages") == 1) {
+        /* Upgrade any historical Go v0-v86 sessions.db natively to v87. */
+        if (db_exec(db, "ROLLBACK") || session_migrate(db) != SQLITE_OK ||
+            db_exec(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;BEGIN IMMEDIATE"))
+            goto fail;
     }
-    if (!db_current(db, "sessions") && !db_integrity(db) && !db_exec(db, "COMMIT"))
+    if (!db_current(db, "sessions") && !db_shape(db, "sessions") && !db_integrity(db) && !db_exec(db, "COMMIT"))
         return 0;
 fail:
     db_exec(db, "ROLLBACK");
@@ -106,22 +115,34 @@ int db_flush_with_start(sqlite3 *db, const char *agent, json_t *in, json_t *repl
         return -1;
     if (flush_usage(db))
         return -1;
-    sqlite3_stmt *s = NULL;
+    sqlite3_stmt *s = NULL, *seq_q = NULL;
     int rc;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT id,(seq-1)*2+(SELECT count(*) FROM main.messages m WHERE m.session_id=db_appended_turns.id "
-            "AND m.sequence>=0 AND ((m.sequence=0 AND m.role='system') OR " SESSION_START_ROW("m") ")),"
-            "user_text,assistant_text,updated_at FROM db_appended_turns "
+            "SELECT id,user_text,assistant_text,updated_at FROM db_appended_turns "
             "ORDER BY session_number,seq",
-            -1, &s, NULL))
+            -1, &s, NULL) ||
+        sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(max(sequence),-1)+1 FROM main.messages WHERE session_id=?1",
+            -1, &seq_q, NULL)) {
+        sqlite3_finalize(s);
+        sqlite3_finalize(seq_q);
         return -1;
+    }
     while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
 #define COL(i) ((const char *)sqlite3_column_text(s, i))
-        if (db_pair(db, COL(0), sqlite3_column_int(s, 1), COL(2), COL(3), COL(4), "", ""))
+        const char *sid = COL(0);
+        int next_seq = -1;
+        if (sqlite3_reset(seq_q) == SQLITE_OK &&
+            sqlite3_bind_text(seq_q, 1, sid, -1, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_step(seq_q) == SQLITE_ROW)
+            next_seq = sqlite3_column_int(seq_q, 0);
+        if (next_seq < 0 || db_pair(db, sid, next_seq, COL(1), COL(2), COL(3), "", ""))
             break;
 #undef COL
     }
+    sqlite3_finalize(seq_q);
     if (sqlite3_finalize(s) || rc != SQLITE_DONE)
         return -1;
     return db_exec(

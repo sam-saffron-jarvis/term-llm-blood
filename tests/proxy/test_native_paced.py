@@ -15,7 +15,7 @@ def check(binary):
     with p:
         issued = p.issue(name='paced-sse')
         caller = issued['caller']['id']
-        database = p.root / 'state/blood-proxy.sqlite3'
+        database = p.root / 'state/proxy.db'
         with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
             def rows():
                 return db.execute(

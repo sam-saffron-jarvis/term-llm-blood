@@ -354,7 +354,11 @@ class SessionPathScope(unittest.TestCase):
     def test_unsafe_file_modes_rejected_without_repair(self):
         parent = self.private_dir(self.root / "unsafe-file-mode")
         seed = self.seed_db(parent, "seed.db")
-        for mode in (0o640, 0o604, 0o700):
+        # Go creates 0644 SQLite files, which are readable; group/world-writable
+        # and executable modes must still be rejected without repair.
+        seed.chmod(0o644)
+        self.assert_listing(seed)
+        for mode in (0o660, 0o606, 0o666, 0o700):
             with self.subTest(mode=oct(mode)):
                 seed.chmod(mode)
                 before = self.path_state(seed)
@@ -449,67 +453,49 @@ class SessionPathScope(unittest.TestCase):
         self.assertEqual(self.dir_state(seed_parent), seed_parent_before)
         self.assertEqual(self.path_state(seed), seed_before)
 
-    def assert_reserved_absent(self, db, label, forbidden=()):
-        parent = self.private_dir(Path(db).parent)
-        before = self.dir_state(parent)
-        self.assertFalse(os.path.lexists(db))
-        hidden = [*forbidden, Path(db).name]
-
-        self.assert_read_rejected(db, label, hidden)
-        self.assertFalse(os.path.lexists(db), f"{label}: read created the DB")
-        self.assertEqual(self.dir_state(parent), before)
-
-        self.assert_ask_rejected(db, label, hidden)
-        self.assertFalse(os.path.lexists(db), f"{label}: save created the DB")
-        for suffix in SIDECARS:
-            self.assertFalse(
-                os.path.lexists(str(db) + suffix),
-                f"{label}: save created a sidecar",
-            )
-        self.assertEqual(self.dir_state(parent), before)
-
-    def test_reserved_go_default_session_file_rejected(self):
-        marker = "reserved-canary"
+    def test_go_default_session_file_shared_safely(self):
         xdg_parent = self.private_dir(self.root / "xdg-data" / "term-llm")
         default_db = xdg_parent / "sessions.db"
-        self.assert_reserved_absent(default_db, "XDG default reserved filename")
+        self.assertFalse(os.path.lexists(default_db))
 
-        custom_parent = self.private_dir(self.root / marker / "term-llm")
-        custom_db = custom_parent / "sessions.db"
-        self.assert_reserved_absent(custom_db, "custom reserved filename", [marker])
+        # Reading an absent default DB lists empty without creating any file.
+        empty = self.run_cli("sessions", "list")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(empty.stdout, b"No sessions found.\n")
+        self.assertFalse(os.path.lexists(default_db))
 
-        seed = self.seed_db(custom_parent, "seed-safe.db")
-        os.replace(seed, custom_db)
-        before = self.path_state(custom_db)
-        dir_before = self.dir_state(custom_parent)
-        hidden = [marker, custom_db.name]
+        # Writing to the default Go path creates a 0600 Go v87 store.
+        self.fixture.turns.append(REPLY)
+        proc = self.run_cli("ask", QUESTION)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, b"")
+        self.assertTrue(default_db.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(default_db).st_mode), 0o600)
+        self.assert_listing(default_db)
 
-        self.assert_read_rejected(custom_db, "existing reserved read", hidden)
-        self.assertEqual(self.path_state(custom_db), before)
-        self.assertEqual(self.dir_state(custom_parent), dir_before)
-
-        self.assert_ask_rejected(custom_db, "existing reserved save", hidden)
-        self.assertEqual(self.path_state(custom_db), before)
-        self.assertEqual(self.dir_state(custom_parent), dir_before)
-
-    def test_missing_parents_not_created(self):
+    def test_missing_parents_read_does_not_create_write_creates_private(self):
         base = self.private_dir(self.root / "missing-parents")
         missing = base / "missing-parent-canary" / "nested-canary"
         db = missing / "sessions.db"
         before = self.dir_state(base)
 
         self.assertFalse(os.path.lexists(base / "missing-parent-canary"))
-        self.assert_read_rejected(
-            db, "missing parent read", ["missing-parent-canary", "nested-canary"]
-        )
+        empty = self.run_cli("--session-db", db, "sessions", "list")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(empty.stdout, b"No sessions found.\n")
         self.assertFalse(os.path.lexists(base / "missing-parent-canary"))
         self.assertEqual(self.dir_state(base), before)
 
-        self.assert_ask_rejected(
-            db, "missing parent save", ["missing-parent-canary", "nested-canary"]
-        )
-        self.assertFalse(os.path.lexists(base / "missing-parent-canary"))
-        self.assertEqual(self.dir_state(base), before)
+        # Writes create missing safe user-owned parent dirs with 0700 mode.
+        self.fixture.turns.append(REPLY)
+        proc = self.run_cli("ask", "--session-db", db, QUESTION)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, b"")
+        self.assertTrue(db.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(base / "missing-parent-canary").st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(missing).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.lstat(db).st_mode), 0o600)
+        self.assert_listing(db)
 
 
 if __name__ == "__main__":

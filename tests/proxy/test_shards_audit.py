@@ -15,7 +15,7 @@ def check(binary):
     probes = [f'audit-{i}' for i in range(8)]
     p = Proxy(binary, flags=('--max-concurrent', str(len(probes))))
     p.env['TERM_PROXY_SHARDS'] = '4'
-    db_uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+    db_uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
     arrivals, hold = SimpleQueue(), Barrier(len(probes), timeout=5)
     callers = {}
     query = ('SELECT r.caller,r.id,r.seq,r.outcome FROM requests r '

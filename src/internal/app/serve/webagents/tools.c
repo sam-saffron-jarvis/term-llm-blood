@@ -29,11 +29,10 @@ static bool within(const char *path, const char *root) {
     return !strncmp(path, root, n) && (!path[n] || path[n] == '/');
 }
 
-/* The web DB is under term-llm-blood, not the legacy term-llm roots
- * protected by the reader. Refuse a scope that covers that state tree (or lies
- * inside it), including when XDG introduces an existing path alias. This
- * holds even before the web store creates its directory or opens SQLite. */
-static bool scope_outside_web_state(const char *cwd) {
+/* Refuse a scope that covers either the shared term-llm state tree or the
+ * legacy term-llm-blood state tree (or lies inside either), including when
+ * XDG introduces an existing path alias. */
+static bool scope_outside_state_tree(const char *cwd, const char *name) {
     const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
     const bool use_xdg = xdg && *xdg == '/';
     const char *base = use_xdg ? xdg : home;
@@ -42,8 +41,8 @@ static bool scope_outside_web_state(const char *cwd) {
     size_t len = strlen(base);
     while (len && base[len - 1] == '/') --len;
     if (len >= sizeof state) return false;
-    int n = snprintf(state, sizeof state, "%.*s%s", (int)len, base,
-                     use_xdg ? "/term-llm-blood" : "/.local/share/term-llm-blood");
+    int n = snprintf(state, sizeof state, "%.*s%s%s", (int)len, base,
+                     use_xdg ? "/" : "/.local/share/", name);
     if (n <= 0 || (size_t)n >= sizeof state || strstr(state, "//") ||
         strstr(state, "/./") || strstr(state, "/../") || within(state, cwd) || within(cwd, state))
         return false;
@@ -68,6 +67,11 @@ static bool scope_outside_web_state(const char *cwd) {
     if (used + (size_t)n - split >= sizeof physical) return false;
     strcpy(physical + used, state + split);
     return !within(physical, cwd) && !within(cwd, physical);
+}
+
+static bool scope_outside_web_state(const char *cwd) {
+    return scope_outside_state_tree(cwd, "term-llm") &&
+           scope_outside_state_tree(cwd, "term-llm-blood");
 }
 
 static const char *open_scope(const char *names, json_t *req, const char **err) {

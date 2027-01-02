@@ -22,7 +22,7 @@ p.gate = HeldGate()
 with p, ExitStack() as stack:
     headers = {'Authorization': 'Bearer ' + p.issue()['token'],
                'Content-Type': 'application/json'}
-    db_uri = (p.root / 'state/blood-proxy.sqlite3').as_uri() + '?mode=ro'
+    db_uri = (p.root / 'state/proxy.db').as_uri() + '?mode=ro'
     db = stack.enter_context(closing(sqlite3.connect(db_uri, uri=True)))
 
     def send(i, stream=False):

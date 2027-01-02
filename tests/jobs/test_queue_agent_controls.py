@@ -191,7 +191,7 @@ def assert_admissions(fx, expected):
     # A fast denial could otherwise shut down the worker before an erroneously
     # queued attempt reaches the provider. Read only aggregate counts in the
     # disposable store; terminal data still goes through the real web/tool path.
-    [db] = (fx.home / '.local/share' / 'term-llm-blood').glob('web-jobs-*.sqlite3')
+    [db] = (fx.home / '.local/share' / 'term-llm').glob('web-jobs-*.sqlite3')
     conn = sqlite3.connect(db.as_uri() + '?mode=ro', uri=True, timeout=1)
     try:
         for table in ('b7b_owners', 'jobs_v2', 'job_runs_v2'):

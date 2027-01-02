@@ -69,7 +69,7 @@ def registry_names(text):
 # The only configuration key chat help needs to mention is the existing
 # sessions.enabled veto. In particular there is no YAML storage option for a
 # chat name: naming is a `/save` command on an existing saved conversation.
-ALLOWED_YAML_KEYS = frozenset({"sessions.enabled"})
+ALLOWED_YAML_KEYS = frozenset({"sessions.enabled", "sessions.path"})
 # Dotted code-mode API names are not YAML keys.
 CODE_MODE_API_NAMES = frozenset({"swarm.help", "swarm.run"})
 
