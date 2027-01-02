@@ -22,20 +22,76 @@ pub fn open_store(persist: bool, profile: Option<app.serve.webagents.Profile>, s
     storage(0,if persist { "disk" } else { "" },1) == "ok"
 }
 
+priv fn skill_activation_text(parts_json: str, text_content: str) -> Option<str> {
+    if parts_json.is_empty() { return .None }
+    let has_skill = false
+    let part_text = ""
+    try {
+        let arr = std.json.Cursor.new(parts_json)
+        if arr.kind()? != .Array { return .None }
+        while (arr.next_elem()?) is .Some(part) {
+            let ptype = sql_row_str(part, "Type")
+            if ptype == "skill_activation" {
+                has_skill = true
+            } else if ptype == "text" {
+                let t = sql_row_str(part, "Text")
+                if !t.is_empty() {
+                    if !part_text.is_empty() { part_text.push("\n") }
+                    part_text.push(t)
+                }
+            }
+        }
+    } catch { _ => return .None }
+    if !has_skill { return .None }
+    if !part_text.is_empty() { return .Some(move part_text) }
+    if !text_content.is_empty() { return .Some(text_content.clone()) }
+    .None
+}
+
 priv fn load_turn_skills(mut chat: Chat) needs { image.Native } {
     if chat.id.is_empty() || chat.turns.is_empty() { return }
     let prefix = "blood.web.skill.${chat.id}."
-    let batch = match sql_exec(false, [SqlStmt {
-        sql: "SELECT key, value FROM metadata WHERE key LIKE ?1",
-        params_json: "[${std.json.encode("$prefix%")}]",
-    }]) {
+    let batch = match sql_exec(false, [
+        SqlStmt {
+            sql: "SELECT role, COALESCE(text_content,'') AS text_content, COALESCE(parts,'') AS parts FROM main.messages WHERE session_id = ?1 AND sequence >= COALESCE((SELECT compaction_seq FROM main.sessions WHERE id = ?1), 0) AND COALESCE(compaction_tail, 0) = 0 AND role IN ('user', 'developer') ORDER BY sequence, id",
+            params_json: "[${std.json.encode(chat.id)}]",
+        },
+        SqlStmt {
+            sql: "SELECT key, value FROM metadata WHERE key LIKE ?1",
+            params_json: "[${std.json.encode("$prefix%")}]",
+        },
+    ]) {
         .Ok(b) => move b,
         .Err(_) => return,
     }
-    if batch.results.is_empty() { return }
+    if batch.results.len() >= 1 {
+        let turn_idx: u64 = 0
+        let pending = ""
+        try {
+            let rows = std.json.Cursor.new(batch.results[0].rows_json)
+            while (rows.next_elem()?) is .Some(row) {
+                let role = sql_row_str(row, "role")
+                if role == "developer" {
+                    let text_c = sql_row_str(row, "text_content")
+                    let parts_j = sql_row_str(row, "parts")
+                    if skill_activation_text(parts_j, text_c) is .Some(inst) {
+                        if !pending.is_empty() { pending.push("\n\n") }
+                        pending.push(inst)
+                    }
+                } else if role == "user" {
+                    if turn_idx < chat.turns.len() && !pending.is_empty() {
+                        chat.turns[turn_idx].skill_instructions = pending.clone()
+                    }
+                    pending = ""
+                    turn_idx += 1
+                }
+            }
+        } catch { _ => {} }
+    }
+    if batch.results.len() < 2 { return }
     let by_resp: Map<str, str> = Map.new()
     try {
-        let rows = std.json.Cursor.new(batch.results[0].rows_json)
+        let rows = std.json.Cursor.new(batch.results[1].rows_json)
         while (rows.next_elem()?) is .Some(row) {
             let k = sql_row_str(row, "key")
             let v = sql_row_str(row, "value")
@@ -46,8 +102,10 @@ priv fn load_turn_skills(mut chat: Chat) needs { image.Native } {
     } catch { _ => return }
     if by_resp.is_empty() { return }
     for i in 0..chat.turns.len() {
-        if by_resp.get_cloned(chat.turns[i].response) is .Some(inst) {
-            chat.turns[i].skill_instructions = move inst
+        if chat.turns[i].skill_instructions.is_empty() {
+            if by_resp.get_cloned(chat.turns[i].response) is .Some(inst) {
+                chat.turns[i].skill_instructions = move inst
+            }
         }
     }
 }
@@ -130,4 +188,13 @@ pub fn query(req: app.serve.Request, active: Option<Run> = .None, default_mode: 
         return aux(suffix,summary)
     }
     ""
+}
+
+test "skill_activation_text reads Go developer skill rows and ignores conversation_start" {
+    let conv = r#"[{"Type":"conversation_start","Text":""},{"Type":"text","Text":"Conversation started"}]"#
+    assert skill_activation_text(conv, "Conversation started").is_none()
+    let go_skill = r##"[{"Type":"skill_activation","Text":"","SkillActivation":{"name":"demo"}},{"Type":"text","Text":"# Skill: demo\n\nBody"}]"##
+    assert skill_activation_text(go_skill, "") == .Some("# Skill: demo\n\nBody")
+    let fallback = r#"[{"Type":"skill_activation"}]"#
+    assert skill_activation_text(fallback, "Fallback text") == .Some("Fallback text")
 }
