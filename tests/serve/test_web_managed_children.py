@@ -317,11 +317,79 @@ def check_nonblocking_state_and_cancel_child(binary):
             stop_proc(proc, log_file)
 
 
+def check_parent_model_rules_for_web_children(binary):
+    """Go 3a2892f91: web children inherit parent active provider/model and must
+    obey the parent agent's allowed_models ceiling."""
+    seen_models = []
+
+    def handle(body, _n):
+        msgs = body.get('messages') or []
+        model = body.get('model') or ''
+        user_texts = [m.get('content', '') for m in msgs if m.get('role') == 'user']
+        if any('CHILD_OK_TASK' in str(u) for u in user_texts):
+            seen_models.append(('child_ok', model))
+            return 'CHILD_OK_DONE'
+        if any('CHILD_BLOCKED_TASK' in str(u) for u in user_texts):
+            seen_models.append(('child_blocked', model))
+            return 'SHOULD_NOT_RUN'
+        if not any(m.get('role') == 'tool' for m in msgs):
+            return ('tool', 'call_blocked', 'spawn_agent', {
+                'agent_name': 'codebase',
+                'prompt': 'CHILD_BLOCKED_TASK',
+                'model': 'ollama:blocked-model',
+                'wait': 15,
+            })
+        tool_msgs = [m for m in msgs if m.get('role') == 'tool']
+        if len(tool_msgs) == 1:
+            return ('tool', 'call_ok', 'spawn_agent', {
+                'agent_name': 'developer',
+                'prompt': 'CHILD_OK_TASK',
+                'wait': 15,
+            })
+        return 'PARENT_DONE ' + tool_msgs[0].get('content', '') + ' || ' + tool_msgs[1].get('content', '')
+
+    with ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
+        db_path = fx.root / 'sessions.db'
+        fx.config.write_text(f'''\
+default_provider: ollama
+provider_discovery: config
+sessions:
+  enabled: true
+  path: {db_path}
+providers:
+  ollama:
+    type: openai_compatible
+    base_url: {peer.url}/v1
+    api_key: synthetic-key
+    model: allowed-model
+    allowed_models: [allowed-model, blocked-model]
+agents:
+  preferences:
+    developer:
+      allowed_models: [ollama:allowed-model]
+serve:
+  auto_title: false
+''', encoding='utf-8')
+        proc, log_file, server = launch_unpinned(
+            fx, binary, ['--default-agent', 'developer', '--yolo', '--no-projects'], auth=True,
+        )
+        try:
+            with send_turn(server, 'Test parent model rules.', agent='developer', token=fx.token) as (_, resp):
+                evs = finish(events(resp), 'response.completed')
+            text = ''.join(e.get('delta', '') for e in evs if e.get('type') == 'response.output_text.delta')
+            assert 'CHILD_OK_DONE' in text, text
+            assert 'SHOULD_NOT_RUN' not in text, text
+            assert seen_models == [('child_ok', 'allowed-model')], seen_models
+        finally:
+            stop_proc(proc, log_file)
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     check_spawn_list_wait_and_continue(binary)
     check_child_browser_approval_denial(binary)
     check_nonblocking_state_and_cancel_child(binary)
+    check_parent_model_rules_for_web_children(binary)
     print('web managed children ok')
 
 
