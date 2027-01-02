@@ -220,8 +220,8 @@ def test_name_tag_untag_list_delete_and_reset(binary: str):
         conn.close()
         assert tags == 'bug,ops', tags
 
-        # 3. `sessions list --status` and `--tag`
-        p_err = run_cli(binary, root, 'sessions', 'list', '--session-db', str(db), '--status', 'error')
+        # 3. `sessions list --status` and `--tag` (including --limit 0 = unlimited like Go)
+        p_err = run_cli(binary, root, 'sessions', 'list', '--session-db', str(db), '--limit', '0', '--status', 'error')
         assert 'BetaError' in p_err.stdout and 'Auth refactor' not in p_err.stdout, p_err.stdout
 
         p_tag = run_cli(binary, root, 'sessions', 'list', '--session-db', str(db), '--tag', 'ops')
