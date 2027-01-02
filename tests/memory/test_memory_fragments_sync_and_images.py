@@ -43,6 +43,13 @@ def test_fragments_sync(binary: str) -> None:
         (sync_dir / "prefs" / "ignore.txt").write_text("Not markdown", encoding="utf-8")
         (sync_dir / "project.md").write_text("Porting term-llm to Blood.\n", encoding="utf-8")
 
+        # Linked folders are not followed: not out of the tree, and not in a loop.
+        outside = root / "outside"
+        outside.mkdir()
+        (outside / "private.md").write_text("Not part of the synced folder.\n", encoding="utf-8")
+        (sync_dir / "linked").symlink_to(outside, target_is_directory=True)
+        (sync_dir / "loop").symlink_to(sync_dir, target_is_directory=True)
+
         # 1. Missing required flags fail cleanly.
         r = run_cli(binary, root, ["memory", "fragments", "sync", "--db", str(mem_db), "--dir", str(sync_dir)])
         assert r.returncode != 0 and "--agent is required" in r.stderr, r.stderr
