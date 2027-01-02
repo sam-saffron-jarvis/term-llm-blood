@@ -7,21 +7,16 @@
 #define MP_SCHEMA_MAX (64u * 1024u)
 #define MP_SCHEMA_DEPTH_MAX 64u
 
-static bool ascii_alnum(unsigned char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'); }
-static bool function_char(unsigned char ch) { return ascii_alnum(ch) || ch == '-' || ch == '_'; }
+static bool function_char(unsigned char ch) {
+    return mp_alnum(ch) || ch == '-' || ch == '_';
+}
 
 static size_t server_length(const char *server) {
-    if (!server || !ascii_alnum((unsigned char)server[0])) return 0;
-    size_t len = 0;
-    for (; len < MP_FUNCTION_NAME_MAX - 2 && server[len]; ++len)
-        if (!function_char((unsigned char)server[len])) return 0;
-    if (server[len]) return 0;
-    if (len == sizeof("webmcp") - 1) {
-        size_t i = 0;
-        while (i < len && (server[i] | 0x20) == "webmcp"[i]) ++i;
-        if (i == len) return 0;
-    }
-    return len;
+    size_t len = server ? strlen(server) : 0;
+    if (len > MP_FUNCTION_NAME_MAX - 2 || !mp_name_ok(server) || strchr(server, '.')) return 0;
+    // The first double underscore must be the separator, even if the tool
+    // starts with an underscore. Never normalize, truncate, or hash names.
+    return server[len - 1] == '_' ? 0 : len;
 }
 
 static bool schema_depth_ok(json_t *value, unsigned depth, size_t *nodes) {

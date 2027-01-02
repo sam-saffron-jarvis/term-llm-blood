@@ -22,7 +22,8 @@ static void close_peer(size_t i) {
     Mp *s = &peers[i];
     if (!s->name[0]) return;
     if (!s->http && s->pid > 0) mp_stdio_close(s);
-    json_decref(s->config); json_decref(s->init_result); json_decref(s->raw_tools);
+    json_decref(s->config);
+    json_decref(s->listing);
     free(s->session);
     memset(s, 0, sizeof *s);
 }
@@ -33,9 +34,6 @@ uint64_t term_mcp_close(void) {
     servers=catalog=routes=NULL;
     free(policy_path);policy_path=NULL;
     return 0;
-}
-static bool name_ok(const char *s) {
-    return s && *s && strlen(s)<=64 && strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-. ")==strlen(s) && !strchr(s,' ');
 }
 static const char *getstr(json_t *o,const char *field) {
     return json_string_value(json_object_get(o,field));
@@ -68,7 +66,7 @@ static void disconnect_peer(size_t idx) {
 
 static bool save_tools; // the mcp info and run commands save the tool list
 static int connect_peer(const char *name, json_t *cfg, const char *path, const char **err) {
-    if (!name_ok(name) || !json_is_object(cfg)) { *err = "MCP server not found"; return -1; }
+    if (!mp_name_ok(name) || !json_is_object(cfg)) { *err = "MCP server not found"; return -1; }
     if (peer_index(name) != MP_MAX) return 0;
     size_t idx = 0;
     while (idx < MP_MAX && peers[idx].name[0]) ++idx;
@@ -117,7 +115,7 @@ static int connect_peer(const char *name, json_t *cfg, const char *path, const c
     }
     free(wire);
     if (save_tools) mp_cache_tools(name, raw);
-    s->raw_tools = raw; raw = NULL; rv = 0;
+    rv = json_object_set(s->listing, "tools", raw);
 done:
     json_decref(tools);
     json_decref(raw);
@@ -212,7 +210,7 @@ static char *names(bool connected) {
         json_object_foreach(routes,key,value)fprintf(fp,"  %s\n",key);
     }else{
         const char *key;json_t *cfg;
-        json_object_foreach(servers,key,cfg)if(name_ok(key))fprintf(fp,"%s (%s)\n",key,getstr(cfg,"url")?"http":"stdio");
+        json_object_foreach(servers,key,cfg)if(mp_name_ok(key))fprintf(fp,"%s (%s)\n",key,getstr(cfg,"url")?"http":"stdio");
     }
     fflush(fp);
     if(!len)fputs("No MCP servers\n",fp);
@@ -266,7 +264,7 @@ static char *selectable(json_t *req,const char **err) {
     FILE *fp=all&&copy?open_memstream(&out,&len):NULL;
     while(fp && (name=strsep(&cursor,","))) {
         const char *denied=NULL;
-        if(name_ok(name) && json_is_object(json_object_get(all,name)) && !mp_policy(path?path:"",name,&denied))
+        if(mp_name_ok(name) && json_is_object(json_object_get(all,name)) && !mp_policy(path?path:"",name,&denied))
             fprintf(fp,"%s%s",ftell(fp)>0?",":"",name);
     }
     if(fp)fclose(fp);
@@ -331,7 +329,7 @@ done:
 
 static char *runtime_change(const char *op, json_t *req, const char **err) {
     const char *name = getstr(req, "name");
-    if (!name_ok(name)) { *err = "Invalid MCP server name"; return NULL; }
+    if (!mp_name_ok(name)) { *err = "Invalid MCP server name"; return NULL; }
     size_t idx = peer_index(name);
     if (!strcmp(op, "disable")) {
         if (idx != MP_MAX) disconnect_peer(idx);
@@ -363,14 +361,18 @@ done:
     return out;
 }
 
-static char *catalogue_json(void) {
+static char *catalogue(void) {
     json_t *out = json_array();
-    for (size_t i = 0; out && i < MP_MAX; ++i)
-        if (peers[i].name[0] && peers[i].raw_tools) json_array_append_new(out, json_pack("{s:s,s:O,s:O}", "server", peers[i].name, "init", peers[i].init_result ? peers[i].init_result : json_null(), "tools", peers[i].raw_tools));
-    char *text = out ? json_dumps(out, JSON_COMPACT) : NULL; json_decref(out); return text;
+    for (size_t i = 0; i < MP_MAX; ++i) {
+        if (peers[i].listing) json_array_append(out, peers[i].listing);
+    }
+    char *text = json_dumps(out, JSON_COMPACT);
+    json_decref(out);
+    return text;
 }
+
 static char *dispatch(const char *op,json_t *req,const char **err) {
-    if(!strcmp(op,"catalogue"))return catalogue_json();
+    if(!strcmp(op,"catalogue"))return catalogue();
     if(!strcmp(op,"info"))return names(true);
     if(!strcmp(op,"preview"))return json_dumps(req,JSON_COMPACT|JSON_ENSURE_ASCII);
     if(!strcmp(op,"call"))return invoke(getstr(req,"name"),json_object_get(req,"arguments"),err);

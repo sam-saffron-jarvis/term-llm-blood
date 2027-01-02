@@ -497,7 +497,7 @@ for raw in sys.stdin:
 '''
 
 
-def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(binary: str):
+def test_annotations_exact_names_cutoff_resume_and_config_types(binary: str):
     import sqlite3
 
     script: list = []
@@ -518,7 +518,7 @@ def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(bi
             mcp_cfg = root / "mcp.json"
             mcp_cfg.write_text(json.dumps({
                 "mcpServers": {
-                    "my__srv": {"command": sys.executable, "args": [str(mcp_py), "my__srv"]},
+                    "my-srv": {"command": sys.executable, "args": [str(mcp_py), "my-srv"]},
                     "beta": {"command": sys.executable, "args": [str(mcp_py), "beta"]},
                 }
             }), encoding="utf-8")
@@ -570,19 +570,19 @@ def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(bi
                 )
                 assert p_bad.returncode != 0, (bad_yaml, p_bad.stdout, p_bad.stderr)
 
-            # 2. Rich catalog: server name with __, annotations, title/outputSchema ranking,
+            # 2. Rich catalog: tool name with __, annotations, title/outputSchema ranking,
             #    exact/ambiguous/qualified names, untrusted server summary, and session resume reload!
             write_cfg("tool_discovery:\n  mode: auto\n  threshold: 2\n")
             reqs.clear()
             script[:] = [
                 ("call", "tool_search", {"tool_names": ["create_issue"]}),
                 ("call", "tool_search", {"tool_names": ["nope"]}),
-                ("call", "tool_search", {"tool_names": ["my__srv.delete__item", "my__srv/list_records", "beta.write_note"]}),
+                ("call", "tool_search", {"tool_names": ["my-srv.delete__item", "my-srv/list_records", "beta.write_note"]}),
                 ("call", "tool_search", {"query": "ticket number"}),
                 ("text", "FIRST_SAVED_OK"),
             ]
             p1 = subprocess.run(
-                [binary, "ask", "--text", "--mcp", "my__srv,beta",
+                [binary, "ask", "--text", "--mcp", "my-srv,beta",
                  "--mcp-config", str(mcp_cfg), "--strict-mcp-config", "hello"],
                 cwd=td, env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=20,
@@ -593,12 +593,12 @@ def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(bi
             # Check untrusted server metadata + purpose + example tool names in system prompt
             sys_text = "\n".join(m.get("content", "") for m in reqs[0]["messages"] if m.get("role") == "system")
             assert "untrusted metadata" in sys_text, sys_text
-            assert '- my__srv: 4 tools. Purpose: "Custom purpose for my__srv.". Example tool names: create_issue, delete__item, list_records, write_note' in sys_text, sys_text
+            assert '- my-srv: 4 tools. Purpose: "Custom purpose for my-srv.". Example tool names: create_issue, delete__item, list_records, write_note' in sys_text, sys_text
             assert '- beta: 4 tools. Purpose: "Custom purpose for beta."' in sys_text, sys_text
 
             # Turn 2: ambiguous create_issue error lists both choices
             t1_msg = reqs[1]["messages"][-1]["content"]
-            assert 'Error: tool name "create_issue" is ambiguous; use one of: beta__create_issue, my__srv__create_issue' in t1_msg, t1_msg
+            assert 'Error: tool name "create_issue" is ambiguous; use one of: beta__create_issue, my-srv__create_issue' in t1_msg, t1_msg
 
             # Turn 3: all-unavailable returns error
             t2_msg = reqs[2]["messages"][-1]["content"]
@@ -606,12 +606,12 @@ def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(bi
 
             # Turn 4: qualified server.tool / server/tool with __ in server & tool names + all 3 annotation summaries!
             t3_msg = reqs[3]["messages"][-1]["content"]
-            assert "my__srv__delete__item" in t3_msg and "Potentially destructive write operation." in t3_msg, t3_msg
-            assert "my__srv__list_records" in t3_msg and "Read-only." in t3_msg, t3_msg
+            assert "my-srv__delete__item" in t3_msg and "Potentially destructive write operation." in t3_msg, t3_msg
+            assert "my-srv__list_records" in t3_msg and "Read-only." in t3_msg, t3_msg
             assert "beta__write_note" in t3_msg and "Write operation." in t3_msg, t3_msg
             offered_after_exact = tool_names_in_req(reqs[3])
-            assert "my__srv__delete__item" in offered_after_exact
-            assert "my__srv__list_records" in offered_after_exact
+            assert "my-srv__delete__item" in offered_after_exact
+            assert "my-srv__list_records" in offered_after_exact
             assert "beta__write_note" in offered_after_exact
 
             # Turn 5: outputSchema field `ticketNumber` matched create_issue tools (and reports "Behavior hints unspecified.")
@@ -630,12 +630,12 @@ def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(bi
             con.close()
             assert saved_blob is not None, "loaded-tools.v1 not persisted in session_provider_state"
             saved_names = json.loads(saved_blob[0])
-            assert "my__srv__delete__item" in saved_names and "beta__write_note" in saved_names, saved_names
+            assert "my-srv__delete__item" in saved_names and "beta__write_note" in saved_names, saved_names
 
             reqs.clear()
             script[:] = [("text", "RESUMED_OK")]
             p2 = subprocess.run(
-                [binary, "ask", "--resume", sid, "--text", "--mcp", "my__srv,beta",
+                [binary, "ask", "--resume", sid, "--text", "--mcp", "my-srv,beta",
                  "--mcp-config", str(mcp_cfg), "--strict-mcp-config", "follow up"],
                 cwd=td, env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=20,
@@ -643,7 +643,23 @@ def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(bi
             assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
             assert len(reqs) == 1
             resumed_offered = tool_names_in_req(reqs[0])
-            assert "my__srv__delete__item" in resumed_offered and "beta__write_note" in resumed_offered, resumed_offered
+            assert "my-srv__delete__item" in resumed_offered and "beta__write_note" in resumed_offered, resumed_offered
+
+            # Server `a` with tool `b__c` and server `a__b` with tool `c` would share the
+            # name `a__b__c`, so an approval for one could count for the other.
+            clash = root / "clash.json"
+            clash.write_text(json.dumps({"mcpServers": {
+                name: {"command": sys.executable, "args": [str(mcp_py), name]} for name in ("a", "a__b")
+            }}), encoding="utf-8")
+            for selected in (["--mcp", "a,a__b"], ["--mcp", "a"], []):
+                reqs.clear()
+                refused = subprocess.run(
+                    [binary, "ask", "--no-session", "--text", "--yolo", *selected,
+                     "--mcp-config", str(clash), "--strict-mcp-config", "hi"],
+                    cwd=td, env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=20,
+                )
+                assert refused.returncode != 0 and not reqs, (selected, refused.stdout, refused.stderr)
 
             # 3. Discovery cutoff on --max-turns 3: turn 0 offers tool_search + cutoff notice; turn 1 & 2 omit tool_search.
             reqs.clear()
@@ -654,7 +670,7 @@ def test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(bi
             ]
             p3 = subprocess.run(
                 [binary, "ask", "--no-session", "--text", "--max-turns", "3",
-                 "--mcp", "my__srv,beta", "--mcp-config", str(mcp_cfg), "--strict-mcp-config", "cutoff test"],
+                 "--mcp", "my-srv,beta", "--mcp-config", str(mcp_cfg), "--strict-mcp-config", "cutoff test"],
                 cwd=td, env=env, stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, timeout=20,
             )
@@ -673,5 +689,5 @@ if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     test_deferred_discovery_and_eager_mode(binary)
     test_unreachable_and_rubbish_servers_do_not_stop_ask(binary)
-    test_annotations_exact_names_dunder_server_cutoff_resume_and_config_types(binary)
-    print("OK: deferred MCP tool discovery (annotations, exact/ambiguous/qualified names, __ servers, cutoff, session reload, config validation, best-effort overlay)")
+    test_annotations_exact_names_cutoff_resume_and_config_types(binary)
+    print("OK: deferred MCP tool discovery (annotations, exact/ambiguous/qualified names, refused __ server names, cutoff, session reload, config validation, best-effort overlay)")

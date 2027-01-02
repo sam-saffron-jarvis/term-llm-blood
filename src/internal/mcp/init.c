@@ -40,7 +40,7 @@ int mp_init(Mp *s, uint64_t end, const char **err)
     }
     json_t *capabilities = json_object_get(result, "capabilities");
     bool has_tools = json_is_object(json_object_get(capabilities, "tools"));
-    s->init_result = result;
+    s->listing = json_pack("{s:s,s:o}", "server", s->name, "init", result);
     if (!has_tools) {
         *err = "MCP server does not advertise tools capability";
         return -1;

@@ -148,7 +148,7 @@ def main():
             mcp_cfg = root / "mcp.json"
             mcp_cfg.write_text(json.dumps({
                 "mcpServers": {
-                    "my__srv": {"command": sys.executable, "args": [str(mcp_py), "my__srv"]},
+                    "my-srv": {"command": sys.executable, "args": [str(mcp_py), "my-srv"]},
                     "beta": {"command": sys.executable, "args": [str(mcp_py), "beta"]},
                     "gone": {"command": "/no/such/mcp-binary"},
                 }
@@ -209,13 +209,13 @@ def main():
             # 3. Deferred discovery in saved chat: unloaded refusal, ambiguous error, qualified load, annotations, persistence!
             reqs.clear()
             script[:] = [
-                ("call", "my__srv__delete__item", {"id": "1"}),
+                ("call", "my-srv__delete__item", {"id": "1"}),
                 ("call", "tool_search", {"tool_names": ["create_issue"]}),
-                ("call", "tool_search", {"tool_names": ["my__srv.delete__item", "beta/list_records"]}),
+                ("call", "tool_search", {"tool_names": ["my-srv.delete__item", "beta/list_records"]}),
                 ("text", "CHAT_FIRST_OK"),
             ]
             p1 = subprocess.run(
-                [binary, "chat", "--text", "--tools", "none", "--mcp", "my__srv,beta",
+                [binary, "chat", "--text", "--tools", "none", "--mcp", "my-srv,beta",
                  "--mcp-config", str(mcp_cfg), "--strict-mcp-config", "--auto-send", "start"],
                 cwd=td, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
             )
@@ -226,19 +226,19 @@ def main():
             assert tool_names(reqs[0]) == ["tool_search"], tool_names(reqs[0])
             sys_text = "\n".join(m.get("content", "") for m in reqs[0]["messages"] if m.get("role") == "system")
             assert "untrusted metadata" in sys_text, sys_text
-            assert '- my__srv: 4 tools. Purpose: "Chat purpose for my__srv.". Example tool names: create_issue, delete__item, list_records, write_note' in sys_text, sys_text
+            assert '- my-srv: 4 tools. Purpose: "Chat purpose for my-srv.". Example tool names: create_issue, delete__item, list_records, write_note' in sys_text, sys_text
 
             # Turn 1: unloaded deferred MCP tool refused
             assert "is deferred; call tool_search to load it first" in reqs[1]["messages"][-1]["content"], reqs[1]["messages"][-1]
 
             # Turn 2: ambiguous create_issue error lists choices
             amb_msg = reqs[2]["messages"][-1]["content"]
-            assert 'Error: tool name "create_issue" is ambiguous; use one of: beta__create_issue, my__srv__create_issue' in amb_msg, amb_msg
+            assert 'Error: tool name "create_issue" is ambiguous; use one of: beta__create_issue, my-srv__create_issue' in amb_msg, amb_msg
 
             # Turn 3: qualified load reports annotations and exposes loaded tools
             load_msg = reqs[3]["messages"][-1]["content"]
             assert "Potentially destructive write operation." in load_msg and "Read-only." in load_msg, load_msg
-            assert tool_names(reqs[3]) == ["beta__list_records", "my__srv__delete__item", "tool_search"], tool_names(reqs[3])
+            assert tool_names(reqs[3]) == ["beta__list_records", "my-srv__delete__item", "tool_search"], tool_names(reqs[3])
 
             # 4. Continuing the chat (`chat --resume <sid>`) reloads previously loaded tools immediately!
             db_path = data / "term-llm" / "sessions.db"
@@ -250,18 +250,18 @@ def main():
             ).fetchone()
             con.close()
             assert row is not None, "loaded-tools.v1 missing after chat turn"
-            assert set(json.loads(row[0])) == {"my__srv__delete__item", "beta__list_records"}, row[0]
+            assert set(json.loads(row[0])) == {"my-srv__delete__item", "beta__list_records"}, row[0]
 
             reqs.clear()
             script[:] = [("text", "CHAT_RESUMED_OK")]
             p2 = subprocess.run(
-                [binary, "chat", "--resume", sid, "--text", "--tools", "none", "--mcp", "my__srv,beta",
+                [binary, "chat", "--resume", sid, "--text", "--tools", "none", "--mcp", "my-srv,beta",
                  "--mcp-config", str(mcp_cfg), "--strict-mcp-config", "--auto-send", "continue"],
                 cwd=td, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
             )
             assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
             assert len(reqs) == 1
-            assert tool_names(reqs[0]) == ["beta__list_records", "my__srv__delete__item", "tool_search"], tool_names(reqs[0])
+            assert tool_names(reqs[0]) == ["beta__list_records", "my-srv__delete__item", "tool_search"], tool_names(reqs[0])
 
             # 5. Discovery cutoff with --max-turns 3 in chat!
             reqs.clear()
@@ -272,7 +272,7 @@ def main():
             ]
             p3 = subprocess.run(
                 [binary, "chat", "--no-session", "--text", "--tools", "none", "--max-turns", "3",
-                 "--mcp", "my__srv,beta", "--mcp-config", str(mcp_cfg), "--strict-mcp-config",
+                 "--mcp", "my-srv,beta", "--mcp-config", str(mcp_cfg), "--strict-mcp-config",
                  "--auto-send", "cutoff"],
                 cwd=td, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
             )
