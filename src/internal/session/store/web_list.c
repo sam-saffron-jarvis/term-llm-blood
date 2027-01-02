@@ -669,3 +669,42 @@ json_t *db_web_mutate(sqlite3 *db, int op, json_t *arg) {
         return mutate_pinned_write(db, arg);
     return NULL;
 }
+
+json_t *db_web_session_workspace(sqlite3 *db, json_t *arg, json_t *binding) {
+    const char *id = json_string_value(json_object_get(arg, "id"));
+    if (!id || !*id)
+        return NULL;
+    sqlite3_stmt *s = NULL;
+    const char *sql = binding
+        ? "SELECT COALESCE(s.worktree_dir,''),COALESCE(s.cwd,'') FROM main.sessions s "
+          "WHERE s.id=?1 AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')=?2 "
+          "AND s.origin='web' AND s.agent=?3 AND s.cwd=?4 LIMIT 1"
+        : "SELECT COALESCE(s.worktree_dir,''),COALESCE(s.cwd,'') FROM main.sessions s "
+          "WHERE s.id=?1 AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'')='' LIMIT 1";
+    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+        sqlite3_finalize(s);
+        return NULL;
+    }
+    if (binding) {
+        const char *root = json_string_value(json_object_get(binding, "root"));
+        const char *agent = json_string_value(json_object_get(binding, "agent"));
+        const char *ws = json_string_value(json_object_get(binding, "workspace"));
+        if (sqlite3_bind_text(s, 2, root ? root : "", -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(s, 3, agent ? agent : "", -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(s, 4, ws ? ws : "", -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+            sqlite3_finalize(s);
+            return NULL;
+        }
+    }
+    json_t *out = NULL;
+    if (sqlite3_step(s) == SQLITE_ROW) {
+        out = json_pack("{s:b,s:s,s:s}", "found", 1,
+                        "worktree_dir", web_column_text(s, 0),
+                        "cwd", web_column_text(s, 1));
+    } else {
+        out = json_pack("{s:b,s:s,s:s}", "found", 0, "worktree_dir", "", "cwd", "");
+    }
+    sqlite3_finalize(s);
+    return out;
+}

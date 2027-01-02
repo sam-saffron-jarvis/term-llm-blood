@@ -1,0 +1,213 @@
+namespace mentions
+
+priv const GIT_LS_LIMIT: u64 = 67108864
+priv const GIT_TIMEOUT_NS: u64 = 30000000000
+
+priv struct Collector {
+    entries: std.Map<str, Kind> = std.Map.new(),
+    opts: BuildOptions = BuildOptions {},
+    path_bytes: i64 = 0,
+    truncated: bool = false,
+}
+
+priv fn is_vcs_dir(name: str) -> bool {
+    name == ".git" || name == ".hg" || name == ".svn"
+}
+
+pub fn clean_safe_relative_path(path: str) -> Option<str> {
+    if path.is_empty() || path.starts_with("/") { return .None }
+    let norm = std.path.normalize(path)
+    let clean = if norm.starts_with("./") { norm[2..].clone() } else { norm }
+    if clean.is_empty() || clean == "." || clean == ".." || clean.starts_with("../") || clean.starts_with("/") {
+        return .None
+    }
+    for ch in clean.chars() {
+        let cp: u32 = ch
+        if cp == 0 || cp < 0x20 || cp == 0x7F { return .None }
+    }
+    .Some(move clean)
+}
+
+priv fn collector_add(mut c: Collector, path: str, kind: Kind) -> bool {
+    if (try c.entries.get(path)) is .Ok(existing) {
+        if (existing is .Directory) && (kind is .File) {
+            let _ = c.entries.insert(path.clone(), .File)
+        }
+        return true
+    }
+    let cand = make_candidate(path, kind)
+    let accounted = candidate_accounted_bytes(cand)
+    if c.entries.len() >= c.opts.max_candidates || c.path_bytes + accounted > c.opts.max_path_bytes {
+        c.truncated = true
+        return false
+    }
+    let _ = c.entries.insert(path.clone(), kind.clone())
+    c.path_bytes += accounted
+    true
+}
+
+priv fn parent_rel(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return path[0..i].clone() }
+    }
+    ""
+}
+
+priv fn collector_add_with_parents(mut c: Collector, path: str, kind: Kind) -> bool {
+    let .Some(clean) = clean_safe_relative_path(path) else { return true }
+    let parents: Vec<str> = []
+    let cur = parent_rel(clean)
+    while !cur.is_empty() && cur != "." {
+        parents.push(cur.clone())
+        cur = parent_rel(cur)
+    }
+    let idx = parents.len()
+    while idx > 0 {
+        idx -= 1
+        if !collector_add(mut c, parents[idx], .Directory) { return false }
+    }
+    collector_add(mut c, clean, kind)
+}
+
+priv fn git_marker_exists(root: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.normalize(root)
+    while true {
+        let marker = std.path.join(dir, ".git")
+        let exists = try { let _ = std.sys.Fs.lstat(marker)?; true } catch {
+            std.sys.IoError { kind, .. } => !(kind is .NotFound),
+        }
+        if exists { return true }
+        let next = std.path.parent(dir) ?? dir.clone()
+        if next == dir { return false }
+        dir = move next
+    }
+    false
+}
+
+priv fn run_git_bytes(dir: str, args: [str], limit: u64) -> Result<std.sys.BytesOutput, str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let executable = std.sys.which("git", .BinaryOnly) ?? return .Err("Could not find git")
+    if !executable.starts_with("/") { return .Err("Could not resolve git") }
+    let cmd = std.sys.command(executable)
+    cmd.args = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = GIT_TIMEOUT_NS
+    let entries: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_COMMON_DIR" ||
+            key == "GIT_INDEX_FILE" || key == "GIT_OBJECT_DIRECTORY" || key == "GIT_ALTERNATE_OBJECT_DIRECTORIES" ||
+            key == "GIT_PREFIX" || key == "GIT_OPTIONAL_LOCKS" || key == "GIT_TERMINAL_PROMPT" { continue }
+        entries.push("$key=$value")
+    }
+    entries.push("GIT_OPTIONAL_LOCKS=0")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    cmd.env = .Some(move entries)
+    let out = std.sys.run_bytes(cmd, limit) catch { std.sys.IoError { .. } => return .Err("Could not run git") }
+    .Ok(move out)
+}
+
+// Returns .Ok(true) if git discovery succeeded, .Ok(false) if not a git worktree (fall back to walk),
+// or .Err(msg) on a real git failure.
+priv fn discover_git(root: str, mut c: Collector) -> Result<bool, str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let has_marker = git_marker_exists(root)
+    let probe = match run_git_bytes(root, ["rev-parse", "--is-inside-work-tree"], 4096) {
+        .Ok(o) => move o,
+        .Err(e) => {
+            if has_marker { return .Err("probe git worktree: $e") }
+            return .Ok(false)
+        },
+    }
+    if probe.timed_out || probe.truncated || probe.spawn.is_some() || !(probe.status == .Code(0)) {
+        if has_marker { return .Err("probe git worktree failed") }
+        return .Ok(false)
+    }
+    let out_str = std.text.from_utf8_lossy(probe.stdout.view_of()).trim()
+    if out_str != "true" {
+        if has_marker { return .Err("git metadata found but root is not an accessible worktree") }
+        return .Ok(false)
+    }
+    let ls = run_git_bytes(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", "."], GIT_LS_LIMIT)?
+    if ls.timed_out || ls.spawn.is_some() || !(ls.status == .Code(0)) {
+        return .Err("git ls-files failed")
+    }
+    let bytes = ls.stdout
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes.byte(i) == 0 {
+            if i > start {
+                if (try bytes.to_str_range(start, i)) is .Ok(rel) {
+                    if clean_safe_relative_path(rel) is .Some(clean) {
+                        let full = std.path.join(root, clean)
+                        if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+                            if st.kind is .File {
+                                if !collector_add_with_parents(mut c, clean, .File) { break }
+                            } else if st.kind is .Dir {
+                                let trimmed = if clean.ends_with("/") { clean[0..(clean.len() - 1)].clone() } else { clean }
+                                if !collector_add_with_parents(mut c, trimmed, .Directory) { break }
+                            }
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .Ok(true)
+}
+
+priv fn walk_dir_rec(root: str, rel_dir: str, mut c: Collector) -> bool needs { std.sys.Fs } {
+    let dir_path = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = std.sys.Fs.list(dir_path) catch { _ => return true }
+    let names: Vec<str> = []
+    for entry in entries { names.push(entry.name.clone()) }
+    names.sort()
+    for name in names {
+        if name.is_empty() || name == "." || name == ".." { continue }
+        let rel = if rel_dir.is_empty() { name.clone() } else { "$rel_dir/$name" }
+        let full = std.path.join(root, rel)
+        let st = std.sys.Fs.lstat(full) catch { _ => continue }
+        if st.kind is .Dir {
+            if is_vcs_dir(name) { continue }
+            if !walk_dir_rec(root, rel, mut c) { return false }
+        } else if st.kind is .File {
+            if !collector_add_with_parents(mut c, rel, .File) { return false }
+        }
+    }
+    true
+}
+
+// Build discovers project files and synthesized parent directories.
+pub fn build_snapshot(root: str, opts: BuildOptions = BuildOptions {}) -> Result<Snapshot, str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let eff = if opts.max_candidates == 0 || opts.max_path_bytes <= 0 { BuildOptions {} } else { opts }
+    let abs_root = worktree.absolute(root)
+    let st = std.sys.Fs.stat(abs_root) catch { _ => return .Err("stat mention root failed") }
+    if !(st.kind is .Dir) { return .Err("mention root is not a directory: $abs_root") }
+
+    let c = Collector { opts: eff }
+    let source = "git"
+    let used_git = discover_git(abs_root, mut c)?
+    if !used_git {
+        source = "walk"
+        let _ = walk_dir_rec(abs_root, "", mut c)
+    }
+
+    let paths: Vec<str> = []
+    for p in c.entries.keys_view() { paths.push(p.clone()) }
+    paths.sort()
+    let candidates: Vec<Candidate> = []
+    let path_bytes: i64 = 0
+    for p in paths {
+        let kind = (try c.entries.get(p)).ok() ?? .File
+        let cand = make_candidate(p, kind)
+        path_bytes += candidate_accounted_bytes(cand)
+        candidates.push(move cand)
+    }
+    .Ok(Snapshot { root: abs_root, candidates: move candidates, truncated: c.truncated, source, path_bytes })
+}

@@ -1,0 +1,190 @@
+namespace mentions
+
+pub enum Kind { File, Directory }
+
+pub struct Candidate {
+    path: str,
+    lower_path: str,
+    base_offset: u64,
+    ascii0: u64 = 0,
+    ascii1: u64 = 0,
+    ascii2: u64 = 0,
+    ascii3: u64 = 0,
+    kind: Kind,
+}
+
+pub struct Match {
+    candidate: u64,
+    score: i64,
+    positions: Vec<u64> = [],
+}
+
+pub struct Snapshot {
+    root: str = "",
+    candidates: Vec<Candidate> = [],
+    truncated: bool = false,
+    source: str = "",
+    path_bytes: i64 = 0,
+}
+
+pub struct BuildOptions {
+    max_candidates: u64 = 250000,
+    max_path_bytes: i64 = 67108864,
+}
+
+pub struct ActiveToken {
+    start: u64 = 0,
+    end: u64 = 0,
+    query: str = "",
+    quoted: bool = false,
+    agent: bool = false,
+}
+
+@derive(std.Json)
+pub struct Segment {
+    text: str,
+    matched: bool,
+}
+
+pub struct ModelOption {
+    id: str,
+    name: str = "",
+    alias: bool = false,
+    efforts: Vec<str> = [],
+    default_effort: str = "",
+}
+
+pub struct ModelProvider {
+    id: str,
+    models: Vec<ModelOption> = [],
+}
+
+pub struct ModelRow {
+    label: str,
+    description: str = "",
+    badge: str = "",
+    insert_text: str,
+    continues: bool = false,
+}
+
+pub struct ModelToken {
+    token: ActiveToken,
+    scoped: bool = false,
+    reference: str = "",
+    effort_query: str = "",
+    effort_step: bool = false,
+}
+
+pub fn model_token_owns(t: ModelToken) -> bool {
+    t.scoped || t.effort_step
+}
+
+// EnabledFromEnv reports whether project mentions are enabled for this process.
+pub fn enabled_from_env() -> bool needs { std.sys.Env } {
+    let raw = (std.sys.Env.var("TERM_LLM_AT_MENTIONS") ?? "").trim()
+    raw != "0" && std.text.ascii_lower_str(raw) != "false"
+}
+
+// Translate a UTF-16 code unit offset (browser caret) to a UTF-8 byte offset.
+// Rejects out-of-range offsets and offsets splitting a surrogate pair.
+pub fn utf16_to_byte_offset(value: str, offset: i64) -> Result<u64, str> {
+    if offset < 0 { return .Err("cursor_utf16 is out of range") }
+    let target = offset.to_u64()
+    let units: u64 = 0
+    let pos: u64 = 0
+    while pos < value.len() {
+        if units == target { return .Ok(pos) }
+        let d = std.text.decode_char(value, pos)
+        let cp: u32 = d.c
+        let width: u64 = if cp > 0xFFFF { 2 } else { 1 }
+        if target > units && target < units + width {
+            return .Err("cursor_utf16 splits a surrogate pair")
+        }
+        units += width
+        pos += d.len
+    }
+    if units == target { return .Ok(value.len()) }
+    .Err("cursor_utf16 is out of range")
+}
+
+// Count UTF-16 code units across a valid UTF-8 slice [start..end].
+pub fn utf16_len_range(value: str, start: u64, end: u64) -> u64 {
+    let units: u64 = 0
+    let pos = start
+    while pos < end && pos < value.len() {
+        let d = std.text.decode_char(value, pos)
+        let cp: u32 = d.c
+        units += if cp > 0xFFFF { 2 } else { 1 }
+        pos += d.len
+    }
+    units
+}
+
+// Group contiguous matched/unmatched characters of path into highlight segments.
+pub fn match_segments(path: str, positions: [u64]) -> Vec<Segment> {
+    let segments: Vec<Segment> = []
+    if path.is_empty() { return segments }
+    let run = ""
+    let matched = false
+    let first = true
+    let pos: u64 = 0
+    while pos < path.len() {
+        let d = std.text.decode_char(path, pos)
+        let hit = false
+        let i: u64 = 0
+        while i < d.len {
+            let target = pos + i
+            for p in positions {
+                if p == target { hit = true; break }
+            }
+            if hit { break }
+            i += 1
+        }
+        if !first && hit != matched && !run.is_empty() {
+            segments.push(Segment { text: run.clone(), matched })
+            run = ""
+        }
+        first = false
+        matched = hit
+        run.push(path[pos..(pos + d.len)])
+        pos += d.len
+    }
+    if !run.is_empty() {
+        segments.push(Segment { text: run.clone(), matched })
+    }
+    segments
+}
+
+pub fn lower_ascii(value: str) -> str {
+    std.text.ascii_lower_str(value)
+}
+
+pub fn make_candidate(path: str, kind: Kind) -> Candidate {
+    let lower = lower_ascii(path)
+    let base: u64 = 0
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' { base = i + 1 }
+        i += 1
+    }
+    let a0: u64 = 0
+    let a1: u64 = 0
+    let a2: u64 = 0
+    let a3: u64 = 0
+    let j: u64 = 0
+    while j < lower.len() {
+        let b = lower.byte(j).to_u64()
+        let bit = 1 << (b & 63)
+        let word = b >> 6
+        if word == 0 { a0 = a0 | bit }
+        else if word == 1 { a1 = a1 | bit }
+        else if word == 2 { a2 = a2 | bit }
+        else { a3 = a3 | bit }
+        j += 1
+    }
+    Candidate { path: path.clone(), lower_path: move lower, base_offset: base, ascii0: a0, ascii1: a1, ascii2: a2, ascii3: a3, kind: kind.clone() }
+}
+
+pub fn candidate_accounted_bytes(c: Candidate) -> i64 {
+    c.path.len().to_i64() + c.lower_path.len().to_i64() + 64
+}
