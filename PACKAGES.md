@@ -33,6 +33,7 @@ directory and its row get out of step.
 | `internal/app/serve/sessions` | `internal/app/serve` | Web sessions, runs, replay and recovery |
 | `internal/app/serve/uploads` | `internal/app/serve` | Web attachments |
 | `internal/app/serve/webagents` | Same | Agents in the web UI |
+| `internal/app/sessions` | Same | The `sessions` subcommands (`delete`, `name`, `tag`, `untag`, `reset`, `autotitle`, filtered `list`) |
 | `internal/app/transcribe` | Same | The `transcribe` command |
 | `internal/classify` | Same | Classifier selection and the System One request and response shapes |
 | `internal/classify/transport` | Same | Classification HTTP exchange, credentials and retries |

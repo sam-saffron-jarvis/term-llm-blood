@@ -1,0 +1,285 @@
+namespace app.sessions
+
+// CLI command handlers for `sessions delete`, `name`, `tag`, `untag`, `reset`,
+// and filtered `sessions list --status / --tag`.
+// Mirrors Go internal/app/sessions/commands.go and reset.go.
+
+priv fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+}
+
+pub fn normalize_tag(raw: str) -> str {
+    std.text.lower(raw.trim())
+}
+
+pub fn parse_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    for part in raw.split(",") {
+        let n = normalize_tag(part)
+        if !n.is_empty() { out.push(move n) }
+    }
+    out
+}
+
+priv fn contains_tag(tags: [str], tag: str) -> bool {
+    let target = normalize_tag(tag)
+    for t in tags {
+        if t == target { return true }
+    }
+    false
+}
+
+priv fn open_existing_db(options: session.Options, config_path_arg: str) -> Result<(str, SessionColumns), str>
+needs { app.memory.SqlNative, config.Yaml, std.sys.Env, std.sys.Fs } {
+    let db = resolve_sessions_db_path(options, config_path_arg)?
+    if db == ":memory:" { return .Err("session storage unavailable") }
+    let cols = inspect_columns(db)?
+    .Ok((move db, cols))
+}
+
+pub fn delete_main(args: Vec<str>, options: session.Options, config_path_arg: str) -> u8
+needs { app.memory.SqlNative, config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() { return cmd.cli_error("accepts 1 arg(s), received 0") }
+    let selector = args[0].clone()
+    let (db, cols) = match open_existing_db(options, config_path_arg) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let found = match get_session_by_prefix(db, cols, selector) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return cmd.cli_error("session '$selector' not found"),
+        .Err(e) => return cmd.cli_error("failed to get session: $e"),
+    }
+    if delete_session_row(db, found.id) is .Err(e) {
+        return cmd.cli_error("failed to delete session: $e")
+    }
+    print_out("Deleted session: #${found.number}\n")
+    0u8
+}
+
+pub fn name_main(args: Vec<str>, options: session.Options, config_path_arg: str) -> u8
+needs { app.memory.SqlNative, config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() != 2 { return cmd.cli_error("accepts 2 arg(s), received ${args.len()}") }
+    let selector = args[0].clone()
+    let new_name = args[1].clone()
+    let (db, cols) = match open_existing_db(options, config_path_arg) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let found = match get_session_by_prefix(db, cols, selector) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return cmd.cli_error("session '$selector' not found"),
+        .Err(e) => return cmd.cli_error("failed to get session: $e"),
+    }
+    if update_session_name(db, cols, found.id, new_name) is .Err(e) {
+        return cmd.cli_error("failed to update session: $e")
+    }
+    print_out("Session #${found.number} named: $new_name\n")
+    0u8
+}
+
+pub fn tag_main(args: Vec<str>, options: session.Options, config_path_arg: str) -> u8
+needs { app.memory.SqlNative, config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 2 { return cmd.cli_error("requires at least 2 arg(s), only received ${args.len()}") }
+    let selector = args[0].clone()
+    let (db, cols) = match open_existing_db(options, config_path_arg) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let found = match get_session_by_prefix(db, cols, selector) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return cmd.cli_error("session '$selector' not found"),
+        .Err(e) => return cmd.cli_error("failed to get session: $e"),
+    }
+    let existing = parse_tags(found.tags)
+    let added: Vec<str> = []
+    for i in 1..args.len() {
+        let norm = normalize_tag(args[i])
+        if norm.is_empty() { continue }
+        if !contains_tag(existing.view_of(), norm) {
+            existing.push(norm.clone())
+            added.push(move norm)
+        }
+    }
+    if added.is_empty() {
+        print_out("No new tags to add (all already present or empty).\n")
+        return 0u8
+    }
+    let joined = std.text.join(existing, ",")
+    if update_session_tags(db, cols, found.id, joined) is .Err(e) {
+        return cmd.cli_error("failed to update session: $e")
+    }
+    print_out("Added tags to session #${found.number}: ${std.text.join(added, ", ")}\n")
+    0u8
+}
+
+pub fn untag_main(args: Vec<str>, options: session.Options, config_path_arg: str) -> u8
+needs { app.memory.SqlNative, config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 2 { return cmd.cli_error("requires at least 2 arg(s), only received ${args.len()}") }
+    let selector = args[0].clone()
+    let (db, cols) = match open_existing_db(options, config_path_arg) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let found = match get_session_by_prefix(db, cols, selector) {
+        .Ok(.Some(s)) => s,
+        .Ok(.None) => return cmd.cli_error("session '$selector' not found"),
+        .Err(e) => return cmd.cli_error("failed to get session: $e"),
+    }
+    let existing = parse_tags(found.tags)
+    let to_remove: Vec<str> = []
+    for i in 1..args.len() {
+        let norm = normalize_tag(args[i])
+        if !norm.is_empty() { to_remove.push(move norm) }
+    }
+    let removed: Vec<str> = []
+    let kept: Vec<str> = []
+    for t in existing {
+        if contains_tag(to_remove.view_of(), t) {
+            removed.push(t.clone())
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    if removed.is_empty() {
+        print_out("No tags to remove (none present).\n")
+        return 0u8
+    }
+    let joined = std.text.join(kept, ",")
+    if update_session_tags(db, cols, found.id, joined) is .Err(e) {
+        return cmd.cli_error("failed to update session: $e")
+    }
+    print_out("Removed tags from session #${found.number}: ${std.text.join(removed, ", ")}\n")
+    0u8
+}
+
+priv fn remove_if_exists(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return .Ok(()) }
+    std.sys.Fs.remove(path) catch { e => return .Err("failed to delete $path: $e") }
+    .Ok(())
+}
+
+priv fn env_enabled(raw: str) -> bool {
+    let v = std.text.lower(raw.trim())
+    !v.is_empty() && v != "0" && v != "false" && v != "no" && v != "off" && v != "disabled"
+}
+
+priv fn terminal_interactive() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let ci = std.sys.Env.var("CI") ?? ""
+    let term = std.sys.Env.var("TERM") ?? ""
+    if env_enabled(ci) || term == "dumb" { return false }
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+}
+
+pub fn reset_main(fs: cli.FlagSet, options: session.Options, config_path_arg: str) -> u8
+needs { config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let yes = cmd.flag_bool(fs, "yes")
+    if !yes && !terminal_interactive() {
+        return cmd.cli_error("sessions reset requires an interactive terminal; use --yes to confirm non-interactively")
+    }
+    let db_path = match resolve_sessions_db_path(options, config_path_arg) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if db_path == ":memory:" {
+        print_out("Session database is configured as :memory: (ephemeral), nothing to reset.\n")
+        return 0u8
+    }
+    let exists = std.sys.Fs.exists(db_path) catch { _ => false }
+    if !exists {
+        print_out("No sessions database found.\n")
+        return 0u8
+    }
+    if !yes {
+        print_out("This will delete ALL sessions at:\n  $db_path\n\nType 'yes' to confirm: ")
+        let reader = std.io.StdinLineReader.new(.{})
+        let raw_line = match (reader.next_line() catch { _ => return cmd.cli_error("failed to read response") }) {
+            .Some(line) => line,
+            .None => "",
+        }
+        if raw_line.trim() != "yes" {
+            print_out("Aborted.\n")
+            return 0u8
+        }
+    }
+    for target in [db_path.clone(), "${db_path}-wal", "${db_path}-shm"] {
+        if remove_if_exists(target) is .Err(e) {
+            return cmd.cli_error(e)
+        }
+    }
+    print_out("Sessions database deleted.\n")
+    0u8
+}
+
+priv fn valid_status(s: str) -> bool {
+    match s {
+        "active" | "complete" | "error" | "interrupted" => true,
+        _ => false,
+    }
+}
+
+priv fn valid_mode(m: str) -> bool {
+    match m {
+        "chat" | "ask" | "exec" => true,
+        _ => false,
+    }
+}
+
+pub fn list_filtered_main(fs: cli.FlagSet, options: session.Options, config_path_arg: str) -> u8
+needs { app.memory.SqlNative, config.Yaml, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let status = cmd.flag_string(fs, "status").trim()
+    let tag = cmd.flag_string(fs, "tag").trim()
+    let provider = cmd.flag_string(fs, "provider").trim()
+    let mode = cmd.flag_string(fs, "mode").trim()
+    let limit = if fs.changed("limit") { cmd.flag_int(fs, "limit") } else { 20 }
+
+    if !status.is_empty() && !valid_status(status) {
+        return cmd.cli_error("invalid status \"$status\": must be one of [active complete error interrupted]")
+    }
+    if !mode.is_empty() && !valid_mode(mode) {
+        return cmd.cli_error("invalid mode \"$mode\": must be one of [chat ask exec]")
+    }
+    if limit < 1 || limit > 100 {
+        return cmd.cli_error("--limit must be between 1 and 100")
+    }
+    let db = match resolve_sessions_db_path(options, config_path_arg) {
+        .Ok(v) => v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if db == ":memory:" || !(std.sys.Fs.exists(db) catch { _ => false }) {
+        print_out("No sessions found.\n")
+        return 0u8
+    }
+    let cols = match inspect_columns(db) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error("failed to list sessions: $e"),
+    }
+    let rows = match list_sessions_filtered(db, cols, provider, mode, status, tag, limit) {
+        .Ok(r) => r,
+        .Err(e) => return cmd.cli_error("failed to list sessions: $e"),
+    }
+    if rows.is_empty() {
+        print_out("No sessions found.\n")
+        return 0u8
+    }
+    let out = ""
+    for s in rows {
+        let id = codemode.trace_clip(s.id, 64)
+        let mode_s = codemode.trace_clip(if s.mode.is_empty() { "chat" } else { s.mode.clone() }, 16)
+        let prov_s = codemode.trace_clip(if !s.provider_key.is_empty() { s.provider_key.clone() } else { s.provider.clone() }, 256)
+        let title_raw = preferred_short_title(s)
+        let title = if title_raw.is_empty() { "(untitled)" } else { codemode.trace_clip(title_raw, 256) }
+        out.push("#${s.number} $id $mode_s/$prov_s turns=${s.user_turns} $title\n")
+    }
+    print_out(out)
+    0u8
+}
+
+test "parse_tags normalizes and skips empty items" {
+    let tags = parse_tags(" Bug , FEATURE , , ops ")
+    assert tags.len() == 3
+    assert tags[0] == "bug"
+    assert tags[1] == "feature"
+    assert tags[2] == "ops"
+}
