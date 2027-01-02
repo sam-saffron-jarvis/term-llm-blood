@@ -21,7 +21,6 @@ match yet. Each is described in the guide named here. Close them before they gro
 | `ccfffb0b6` | `serve` agents, `serve api` and named jobs accept a remote provider only when it has an `on_refusal` rule; Go accepts any | [automation](docs/automation.md) |
 | `39788763d` | The proxy's client config editor, preview and export; discovered rules on routes that still use the Go SDK | [automation](docs/automation.md) |
 | `0fe3a3ca3` | Live and saved model lists in [shell completion](docs/cli.md#shell-completion); `ask`, `chat`, `serve` and `serve proxy` still parse their flags a second time behind the command tree | [cli](docs/cli.md#command-tree-coverage) |
-| `3a2892f91` | The parent model rules for child agents in `serve web`, which does not start them through the shared lifecycle yet | [automation](docs/automation.md) |
 | `cd0a17b94` | A web model switch that shortens or hands over the context; Blood always carries the history over as it is | [automation](docs/automation.md) |
 | `f5d7f195b` | Separating retried output in `loop`, which does not stream yet | [cli](docs/cli.md#command-tree-coverage) |
 
