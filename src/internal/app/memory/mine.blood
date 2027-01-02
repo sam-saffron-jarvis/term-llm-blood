@@ -453,6 +453,8 @@ needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.mark
     let total_updated: i64 = 0
     let total_skipped: i64 = 0
     let batch_errors: Vec<str> = []
+    let successful_agents_set: Set<str> = Set.new()
+    let successful_agents: Vec<str> = []
     let summary_stats = MineSummaryStats {}
     let total_sessions = source_sessions.len()
 
@@ -536,6 +538,9 @@ needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.mark
                 let _ = frag_cache.remove(cand_agent.trim())
             }
         }
+        if successful_agents_set.insert(cand_agent.clone()) {
+            successful_agents.push(cand_agent.clone())
+        }
         total_created += extracted.created
         total_updated += extracted.updated
         total_skipped += extracted.skipped
@@ -569,8 +574,54 @@ needs { SqlNative, config.Yaml, image.Native, agents.profile.Native, render.mark
     if opts.embed && opts.dry_run {
         print_out("Dry run mode: skipping EMBED phase.\n")
     }
-    if promote_mode != "never" && opts.dry_run {
-        print_out("Dry run mode: skipping PROMOTE phase.\n")
+    if promote_mode != "never" {
+        if opts.dry_run {
+            print_out("Dry run mode: skipping PROMOTE phase.\n")
+        } else {
+            let promote_agents: Vec<str> = if !agent_filter.is_empty() {
+                [agent_filter.clone()]
+            } else {
+                let sorted = successful_agents.clone()
+                sorted.sort()
+                move sorted
+            }
+            for ag in promote_agents {
+                if promote_mode == "auto" {
+                    match should_run_auto_promote(mem_db, ag, opts.promote_every_ns) {
+                        .Ok(true) => {},
+                        .Ok(false) => continue,
+                        .Err(e) => {
+                            print_err("warning: failed checking auto-promote schedule for $ag: $e\n")
+                            continue
+                        },
+                    }
+                }
+                match run_memory_promote_flow(
+                    cfg,
+                    mem_db,
+                    prot,
+                    watcher,
+                    .Some((model_name.clone(), base.clone())),
+                    MemoryPromoteFlowOptions {
+                        config_path: opts.config_path.clone(),
+                        session_db_path: opts.session_db_path.clone(),
+                        no_session: opts.no_session,
+                        agent: ag.clone(),
+                        since_ns: 0,
+                        recent_max_bytes: DEFAULT_RECENT_MAX_BYTES,
+                        model: opts.model.trim(),
+                        dry_run: false,
+                        quiet_nothing: true,
+                    },
+                ) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        phase_errors.push(e.clone())
+                        print_err("warning: promote failed for $ag: $e\n")
+                    },
+                }
+            }
+        }
     }
 
     print_out("Done. create=$total_created update=$total_updated skip=$total_skipped\n")

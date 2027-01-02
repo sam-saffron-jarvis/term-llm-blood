@@ -157,5 +157,5 @@ The corpus has 88 session starts (versionless and v1–v87), 17 proxy starts, an
 - The [session](../tests/parity/sessions_parity.py) and [proxy](../tests/parity/proxy_parity.py) differential drivers describe their candidate, pinned oracle, and older negative-control modes in `--help`. The [Go/Blood interchange](../tests/migrate/test_go_interchange.py), [session](../tests/migrate/test_stores_session_exchange.py), [Web](../tests/migrate/test_stores_web_exchange.py), and [proxy](../tests/migrate/test_stores_exchange.py) exchange tests use `GO_TERM_LLM` to name the pinned second executable and use synthetic loopback peers for bidirectional checks. No oracle is a runtime dependency.
 
 The port does not yet implement Go's inference-backed `memory freshen` or
-`memory promote` commands. They add no handover path to Blood's existing
+`memory consolidate` commands. They add no handover path to Blood's existing
 local memory-store commands.
