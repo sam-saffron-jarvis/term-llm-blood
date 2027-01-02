@@ -60,12 +60,48 @@ priv fn child_model_rule(rules: Vec<str>, provider: str, model: str) -> Result<b
     agents.builtin.model_check(agents.profile.AgentProfile { source: "builtin", allowed_models: rules.clone() }, provider, model)
 }
 
+// ParentModel captures the live model identity supplied at child admission.
+// Model is empty when the provider manages its own default, as agy-bin does.
+@derive(Eq)
+pub struct ParentModel {
+    pub provider: str = "",
+    pub model: str = "",
+}
+
+// Fill missing fields from fallback without pairing a provider with a model
+// that belongs to a different provider (Go modelpolicy.ParentModel.Or).
+pub fn ParentModel.or(p: ParentModel, fallback: ParentModel) -> ParentModel {
+    if !p.provider.is_empty() && p.provider != fallback.provider {
+        return p.clone()
+    }
+    let model = if !p.model.is_empty() { p.model.clone() } else { fallback.model.clone() }
+    ParentModel { provider: fallback.provider.clone(), model }
+}
+
+// Resolve effective provider/model identity from a runtime's selection, active
+// turn model, and idle session metadata (Go modelswap.Runtime.ParentModel).
+pub fn parent_model_from_runtime(live: ParentModel, active_model: str, meta: ParentModel, has_handover: bool) -> ParentModel {
+    let provider = live.provider.trim()
+    let model = live.model.trim()
+    let active = active_model.trim()
+    if !active.is_empty() {
+        model = move active
+    } else if !has_handover {
+        let m_model = meta.model.trim()
+        if !m_model.is_empty() { model = move m_model }
+        if provider.is_empty() { provider = meta.provider.trim() }
+    }
+    ParentModel { provider, model }
+}
+
 // The parent route is a fallback only when the child has no route of its own
 // and the caller did not override the model (Go runtime.SelectRunModel).
 pub fn select_child(cfg: cmd.CliConfig, profile: agents.profile.AgentProfile, request: ChildRequest) -> Result<ChildSelection,str> {
     let override = request.model.trim()
     let model = if override.is_empty() { profile.model.trim() } else { override }
     let provider = profile.provider.trim()
+    let parent_provider = request.parent_provider.trim()
+    let parent_model = request.parent_model.trim()
     if std.text.lower(model) == "fast" {
         // The configured alias is relative to the child's effective provider,
         // not to the provider of a parent that did not inherit its route.
@@ -82,9 +118,9 @@ pub fn select_child(cfg: cmd.CliConfig, profile: agents.profile.AgentProfile, re
         }
         provider = move target
         model = move fast
-    } else if model.is_empty() && provider.is_empty() && !request.parent_provider.is_empty() {
-        provider = request.parent_provider.clone()
-        model = request.parent_model.clone()
+    } else if model.is_empty() && provider.is_empty() && !parent_provider.is_empty() {
+        provider = move parent_provider
+        model = move parent_model
     } else if model.contains(":") {
         let (key, inline) = app.ask.split_ask_provider_model(model)
         if llm.factory.known(cfg, key) {
@@ -137,6 +173,25 @@ test "child model uses its own provider or inherits the parent only without defa
     request.model = "tagged-model:7b"
     let tagged = select_child(cfg, profile, request).value()?
     assert tagged.provider == "ollama" && tagged.model == "tagged-model:7b"
+}
+
+test "parent model fallback keeps provider and model together and accepts empty provider default" {
+    let stored = ParentModel { provider: "chatgpt", model: "gpt-main" }
+    assert ParentModel {}.or(stored) == stored
+    assert ParentModel { provider: "chatgpt" }.or(stored) == stored
+    assert ParentModel { provider: "chatgpt", model: "gpt-small" }.or(stored) == ParentModel { provider: "chatgpt", model: "gpt-small" }
+    assert ParentModel { provider: "agy-bin" }.or(stored) == ParentModel { provider: "agy-bin", model: "" }
+
+    let meta = ParentModel { provider: "debug", model: "picked-model" }
+    assert parent_model_from_runtime(ParentModel { provider: "debug" }, "", meta, false) == meta
+    assert parent_model_from_runtime(ParentModel { provider: "debug" }, "turn-model", meta, false) == ParentModel { provider: "debug", model: "turn-model" }
+    assert parent_model_from_runtime(ParentModel { provider: "other", model: "handover-model" }, "", meta, true) == ParentModel { provider: "other", model: "handover-model" }
+
+    // Inheriting a parent with an empty model resolves the provider's default model.
+    let cfg = cmd.CliConfig { provider: "ollama", model: "configured", provider_json: CHILD_TEST_PROVIDERS }
+    let req = ChildRequest { parent_provider: " other ", parent_model: "" }
+    let inherited = select_child(cfg, agents.profile.AgentProfile {}, req).value()?
+    assert inherited.provider == "other" && inherited.model == "remote-default"
 }
 
 test "child model admission checks provider child and every ancestor independently" {
