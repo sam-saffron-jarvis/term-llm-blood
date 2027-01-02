@@ -319,24 +319,29 @@ def test_preferences_preserve_yaml_anchors_and_partial_set(binary: str):
         )
         cfg.write_text(rich_cfg, encoding='utf-8')
 
-        # 1. `get` reads preferences even when unrelated YAML anchors/aliases exist
+        # 1. `get` reads preferences even when unrelated YAML anchors/aliases exist,
+        # while `set` / `clear` safely refuse editing files with anchors byte-for-byte unchanged.
         p_get = run_cli(binary, root, 'agents', 'get', 'developer')
         assert '  model: old' in p_get.stdout, p_get.stdout
         assert '  shell_allow: git *, ls' in p_get.stdout, p_get.stdout
+        p_anc_set = run_cli(binary, root, 'agents', 'set', 'developer', 'model=zzz', ok=False)
+        assert 'could not be edited safely' in p_anc_set.stderr, p_anc_set.stderr
+        assert cfg.read_text(encoding='utf-8') == rich_cfg
 
-        # 2. Partial error in `set`: first valid pair is saved & printed, second fails
+        # 2. Partial error in `set`: first valid pair is saved & printed, second fails,
+        # while untouched lines (comments, quoting, flow lists, block scalars) stay verbatim.
+        editable_cfg = rich_cfg.replace('a: &shared\n  k: 1\nb: *shared\n', '')
+        cfg.write_text(editable_cfg, encoding='utf-8')
         p_part = run_cli(binary, root, 'agents', 'set', 'developer', 'model=zzz', 'max_turns=x', ok=False)
         assert 'Set developer.model = zzz' in p_part.stdout, p_part.stdout
         assert 'invalid integer value for max_turns: x' in p_part.stderr, p_part.stderr
         after_part = cfg.read_text(encoding='utf-8')
         assert '      model: zzz # keep me' in after_part, after_part
-        # Untouched lines remain verbatim (comments, quoting, flow lists, anchors, block scalars)
         for intact in (
             '# header comment',
             'default_provider: ollama   # trailing',
             '    model: "quoted model"',
             "    allowed_models: [a, 'b']",
-            'a: &shared\n  k: 1\nb: *shared',
             '# before agents',
             '      shell_allow: ["git *", \'ls\']',
             'multi: |\n  line one\n    indented',
@@ -344,11 +349,10 @@ def test_preferences_preserve_yaml_anchors_and_partial_set(binary: str):
         ):
             assert intact in after_part, (intact, after_part)
 
-        # 3. `clear` preserves anchors/comments and leaves `agents: {}` when empty
+        # 3. `clear` preserves comments and leaves `agents: {}` when empty
         run_cli(binary, root, 'agents', 'clear', 'developer')
         after_clr = cfg.read_text(encoding='utf-8')
         assert '# before agents\nagents: {}\n' in after_clr, after_clr
-        assert 'a: &shared\n  k: 1\nb: *shared' in after_clr, after_clr
         assert '# header comment' in after_clr, after_clr
 
         # 4. `get` reports an error on malformed YAML instead of claiming "No preferences set"
