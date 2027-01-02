@@ -81,8 +81,11 @@ Reload the same chat URL (`/chat/chat/N` with the example mount) to reattach to 
 2. `GET /v1/sessions/{sid}/state` returns `active_response_id`. `GET /v1/responses/{rid}` returns status and a checkpoint; `GET /v1/responses/{rid}/events?after=N` replays events after the given sequence, then follows live. On a replay `409`, fetch a fresh checkpoint.
 3. To stop instead of reattaching, `POST /v1/responses/{rid}/cancel` with an empty body or `{}`. This prevents dispatch of an undecided operation; it cannot undo an operation already performed.
 
-A configured Web Responses handover writes the input, model-switch marker
-and new session identity before sending to the replacement. A client
+A configured Web Responses refusal handover writes the input, model-switch marker
+and new session identity before sending to the replacement. A user-requested model
+switch on an existing session commits the switch and new session model as soon as
+the target's first reply or tool call is saved; failures or cancellations after that
+point end only the turn, while earlier failures keep the previous model. A client
 reconnecting to a running listener can replay the switch and gets the current
 model from its checkpoint. A stored switch survives a target failure or
 cancellation. The replacement does not inherit granted approvals.

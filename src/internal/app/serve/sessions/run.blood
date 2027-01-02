@@ -70,7 +70,7 @@ pub fn text_message(json: str) -> bool {
     } catch { _ => false }
 }
 
-priv fn web_transfer(cfg: cmd.CliConfig, path: str, mut chat: Chat, input: Input, slot: Slot, body: str, mut out: app.ask.Output) -> Result<str,str>
+priv fn web_transfer(cfg: cmd.CliConfig, path: str, mut chat: Chat, exec_chat: Chat, input: Input, slot: Slot, body: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut out: app.ask.Output) -> Result<str,str>
 needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if !tick(mut out) { return .Err("web run interrupted") }
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
@@ -78,11 +78,11 @@ needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Random, std.s
     // The Web listener pins the launch configuration. Keep only that
     // snapshot across llm.factory.open turns, never the previous inference session.
     defer { let _ = image.Native.provider_finish_turn() }
-    let base = open_provider(cfg,path,chat,watcher,mut out)?
+    let base = open_provider(cfg,path,exec_chat,watcher,mut out)?
     if !tick(mut out) { return .Err("web run interrupted") }
     // A Web inline selector retains its original identity. llm.factory.open checked
     // that selection; begin() also checks the normalized wire ID.
-    let wire = if base == llm.factory.ZEN_DIRECT_ROUTE && chat.model != providers.zen.normalize_model(chat.model) {
+    let wire = if base == llm.factory.ZEN_DIRECT_ROUTE && exec_chat.model != providers.zen.normalize_model(exec_chat.model) {
         providers.zen.chat_body(body)?
     } else { body }
     let handover = llm.engine.RefusalHandover.new(cfg,path)
@@ -91,15 +91,17 @@ needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Random, std.s
         .Ok(value) => move value,
         .Err(message) => {
             let .Some(refusal) = out.refused else { return .Err(message.clone()) }
-            let .Some(route) = handover.route(watcher,refusal,chat.provider,model_selector(chat),base)? else { return .Err(message.clone()) }
+            let .Some(route) = handover.route(watcher,refusal,exec_chat.provider,model_selector(exec_chat),base)? else { return .Err(message.clone()) }
+            pending_swap = .None
             let _ = commit_handover(mut chat,input,slot,cfg,route,[],mut out)?
             let next = provider_request(chat,"",false)?
             app.ask.receive(watcher,mut out,route.base,next,0)?
         },
     }
-    if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || reply.content.is_empty() {
+    if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || !app.serve.modelswap.answers(reply.content, 0) {
         return .Err("incomplete response")
     }
+    let _ = commit_answered_switch(mut chat,exec_chat,input,slot,cfg,[],mut pending_swap,mut out)?
     if !ws_delta(mut out,reply.content) { return .Err("web run interrupted") }
     .Ok(reply.content.clone())
 }
@@ -147,6 +149,104 @@ needs { image.Native, std.sys.Clock } {
     }
     out.web_runs = .Some(move runs)
     .Ok(true)
+}
+
+// Go cd0a17b94: commit a pending user model switch in one transaction as soon
+// as the target's first reply or tool call is saved. Later failures end only
+// the turn; earlier failures leave the session on the previous model.
+pub fn commit_answered_switch(mut chat: Chat, exec_chat: Chat, input: Input, slot: Slot, cfg: cmd.CliConfig,
+                              rounds: [app.serve.webagents.HistoryRound], mut pending: Option<app.serve.modelswap.Switch>,
+                              mut out: app.ask.Output) -> Result<bool,str>
+needs { image.Native, std.sys.Clock } {
+    let .Some(sw) = std.mem.replace<Option<app.serve.modelswap.Switch>>(mut pending, .None) else { return .Ok(false) }
+    let .Some((prev_status, prev_strategy)) = sw.begin_commit_answer() else {
+        pending = .Some(move sw)
+        return .Ok(false)
+    }
+    let switched = chat.clone()
+    switched.provider = exec_chat.provider.clone()
+    switched.model = exec_chat.model.clone()
+    switched.effort = exec_chat.effort.clone()
+    switched.display = app.serve.display_name(cfg, exec_chat.provider)
+    turn_input(mut switched, input, slot, "", rounds, sw.marker.marker_json())
+    let ok = save_turn(switched, false)
+    let committed = sw.finish_commit_answer(ok, prev_status, prev_strategy)
+    if committed {
+        chat = move switched
+        let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
+        if (move ledger) is .Some(runs) {
+            if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
+                record_switch_state(mut run, sw.marker, true)
+                runs.active = .Some(move run)
+            }
+            out.web_runs = .Some(move runs)
+        }
+    }
+    pending = .Some(move sw)
+    .Ok(committed)
+}
+
+priv fn open_turn_profile(agents_state: app.serve.webagents.ServerAgents, selector: str) -> Result<app.serve.webagents.Profile, (u64, str)>
+needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Poll, std.os.Libc } {
+    let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg, selector, agents_state.provider_flag) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((400, e)),
+    }
+    selected.tools = match app.serve.webagents.tools_open(selected.names, agents_state.config_file, agents_state.read_dir, selected.provider, selected.model, selected.cfg.base_url) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err((500, e)),
+    }
+    if !selected.run.read_dirs.is_empty() || selected.run.workspace_none || !selected.run.spawn_agents.is_empty() || selected.run.spawn_parallel > 0 {
+        if app.ask.limit_host(agents.profile.AgentProfile { run: selected.run.clone() }) is .Err(e) {
+            let _ = mcp.Native.local_close()
+            return .Err((500, e))
+        }
+    }
+    selected.guard = match guardian.setup("serve", agents_state.approval_flag, selected.names, false, agents_state.config_file) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            let _ = mcp.Native.local_close()
+            return .Err((500, e))
+        },
+    }
+    .Ok(move selected)
+}
+
+priv fn resolve_swap_target(cfg: cmd.CliConfig, profile: Option<app.serve.webagents.Profile>, chat: Chat, input: Input) -> Result<Option<(str, str, str)>, str> {
+    let same_provider = input.provider.trim().is_empty() || input.provider.trim() == chat.provider
+    let same_model = input.model.trim().is_empty() || input.model.trim() == chat.model || input.model.trim() == model_selector(chat)
+    let same_effort = input.effort.is_empty() || input.effort == chat.effort
+    if same_provider && same_model && same_effort { return .Ok(.None) }
+    let req_provider = if !input.provider.trim().is_empty() { input.provider.trim().clone() } else { chat.provider.clone() }
+    let req_model_raw = if !input.model.trim().is_empty() {
+        input.model.trim().clone()
+    } else if req_provider == chat.provider {
+        chat.model.clone()
+    } else {
+        config.resolve_model(cfg, req_provider, "")?
+    }
+    let (req_model, inline_effort) = tui.chat.split_model_effort(cfg, req_provider, req_model_raw)
+    let req_effort = if !input.effort.is_empty() {
+        input.effort.clone()
+    } else if !inline_effort.is_empty() {
+        inline_effort
+    } else if req_provider == chat.provider && req_model == chat.model {
+        chat.effort.clone()
+    } else { "" }
+    let changed = req_provider != chat.provider || req_model != chat.model || req_effort != chat.effort
+    if !changed { return .Ok(.None) }
+    if !input.model_swap { return .Err("Provider and model are fixed at startup") }
+    let mode = std.text.lower(input.swap_mode)
+    if !mode.is_empty() && mode != "auto" && mode != "naive_then_handover" {
+        return .Err("Unsupported model_swap mode")
+    }
+    if !llm.factory.known(cfg, req_provider) { return .Err("Unknown target provider") }
+    if !llm.factory.selector_valid_model(req_model) { return .Err("Invalid target model") }
+    let _ = llm.factory.provider_model(cfg, req_provider, "", req_model)?
+    if profile is .Some(p) {
+        let _ = app.serve.childlifecycle.profile_model_policy(p.policy, req_provider, req_model)?
+    }
+    .Ok(.Some((move req_provider, move req_model, move req_effort)))
 }
 
 priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output) -> bool
@@ -214,57 +314,21 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
         agents_state.pinned.clone()
     } else {
         let requested = input.agent.trim()
-        if chat.id.is_empty() {
-            if requested.is_empty() { .None }
-            else if !app.serve.webagents.selectable_contains(agents_state.selectable.view_of(), requested) {
+        let selector = if chat.id.is_empty() {
+            if !requested.is_empty() && !app.serve.webagents.selectable_contains(agents_state.selectable.view_of(), requested) {
                 error(400,"Unknown agent"); return
-            } else {
-                let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg,requested,agents_state.provider_flag) {
-                    .Ok(v) => move v,
-                    .Err(e) => { error(400,e); return },
-                }
-                selected.tools = match app.serve.webagents.tools_open(selected.names,agents_state.config_file,agents_state.read_dir,selected.provider,selected.model,selected.cfg.base_url) {
-                    .Ok(v) => move v,
-                    .Err(e) => { error(500,e); return },
-                }
-                dynamic_host = true
-                if !selected.run.read_dirs.is_empty() || selected.run.workspace_none || !selected.run.spawn_agents.is_empty() || selected.run.spawn_parallel > 0 {
-                    let _ = match app.ask.limit_host(agents.profile.AgentProfile { run: selected.run.clone() }) {
-                        .Ok(_) => {},
-                        .Err(e) => { error(500,e); return },
-                    }
-                }
-                selected.guard = match guardian.setup("serve",agents_state.approval_flag,selected.names,false,agents_state.config_file) {
-                    .Ok(v) => move v,
-                    .Err(e) => { error(500,e); return },
-                }
-                .Some(move selected)
             }
+            requested.clone()
         } else {
             if !requested.is_empty() && requested != chat.agent {
                 error(409,"Session belongs to another agent or workspace"); return
             }
-            if chat.agent.is_empty() { .None } else {
-                let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg,chat.agent,agents_state.provider_flag) {
-                    .Ok(v) => move v,
-                    .Err(e) => { error(400,e); return },
-                }
-                selected.tools = match app.serve.webagents.tools_open(selected.names,agents_state.config_file,agents_state.read_dir,selected.provider,selected.model,selected.cfg.base_url) {
-                    .Ok(v) => move v,
-                    .Err(e) => { error(500,e); return },
-                }
-                dynamic_host = true
-                if !selected.run.read_dirs.is_empty() || selected.run.workspace_none || !selected.run.spawn_agents.is_empty() || selected.run.spawn_parallel > 0 {
-                    let _ = match app.ask.limit_host(agents.profile.AgentProfile { run: selected.run.clone() }) {
-                        .Ok(_) => {},
-                        .Err(e) => { error(500,e); return },
-                    }
-                }
-                selected.guard = match guardian.setup("serve",agents_state.approval_flag,selected.names,false,agents_state.config_file) {
-                    .Ok(v) => move v,
-                    .Err(e) => { error(500,e); return },
-                }
-                .Some(move selected)
+            chat.agent.clone()
+        }
+        if selector.is_empty() { .None } else {
+            match open_turn_profile(agents_state, selector) {
+                .Ok(selected) => { dynamic_host = true; .Some(move selected) },
+                .Err((code, msg)) => { error(code, msg); return },
             }
         }
     }
@@ -284,8 +348,17 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
         error(409,"Session belongs to another agent or workspace"); return
     }
     if chat.incomplete { error(409,"This session's saved tool steps are missing; start a new chat to continue"); return }
-    if (!input.provider.is_empty() && input.provider != chat.provider) || (!input.model.is_empty() && input.model != chat.model && input.model != model_selector(chat)) {
-        error(400,"Provider and model are fixed at startup"); return
+    let swap_cfg = if profile is .Some(p) { p.cfg.clone() } else { cfg.clone() }
+    let swap_target: Option<(str, str, str)> = if !chat.id.is_empty() {
+        match resolve_swap_target(swap_cfg, profile, chat, input) {
+            .Ok(target) => move target,
+            .Err(reason) => { error(400, reason); return },
+        }
+    } else {
+        if (!input.provider.is_empty() && input.provider != chat.provider) || (!input.model.is_empty() && input.model != chat.model && input.model != model_selector(chat)) {
+            error(400,"Provider and model are fixed at startup"); return
+        }
+        .None
     }
     if ((chat.model != expected_model || chat.provider != expected_provider) && !switched_identity(chat)) ||
         (!input.previous.is_empty() && input.previous != meta(chat).last) {
@@ -294,8 +367,15 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
     if !app.serve.uploads.attachment_history_available(chat) {
         error(410,"Historical attachments are no longer available; start a new chat and upload again"); return
     }
+    let exec_chat = chat.clone()
+    if swap_target is .Some((tp, tm, te)) {
+        exec_chat.provider = tp.clone()
+        exec_chat.model = tm.clone()
+        exec_chat.effort = te.clone()
+        exec_chat.display = app.serve.display_name(swap_cfg, tp)
+    }
     let body = if profile.is_some() { "" } else {
-        let .Ok(value) = provider_request(chat,input.text) else { error(400,"Invalid message history"); return }
+        let .Ok(value) = provider_request(exec_chat,input.text) else { error(400,"Invalid message history"); return }
         move value
     }
     if body.len() > 1048576 || chat.turns.len() >= 256 { error(413,"Conversation limit reached; start a new chat"); return }
@@ -343,6 +423,16 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
     run.fresh_session = chat.id.is_empty()
     run.listeners.push(Listener { handle, after: 0 })
     publish(mut run,web_created(slot.response,chat.model))
+    let pending_swap: Option<app.serve.modelswap.Switch> = if swap_target is .Some((tp, tm, te)) {
+        let sw = app.serve.modelswap.Switch.new(chat.id, llm.core.ModelSwap {
+            from_provider: chat.provider.clone(), from_model: chat.model.clone(), from_effort: chat.effort.clone(),
+            to_provider: tp.clone(), to_model: tm.clone(), to_effort: te.clone(),
+            strategy: "", status: llm.core.MODEL_SWAP_STARTED,
+        }, slot.response)
+        sw.mark_recorded(true)
+        record_switch_state(mut run, sw.marker, false)
+        .Some(move sw)
+    } else { .None }
     runs.active = .Some(move run)
     if profile is .Some(p) {
         runs.approval_effective = if p.guard.yolo { "yolo" } else if guardian.reviewing(p.guard) { "auto" } else { "prompt" }
@@ -359,9 +449,9 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
             chat.number = slot.number
             chat.created = slot.at
         }
-        app.serve.webagents.transfer(p,mut chat,input,slot,path,mut out)
+        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut out)
     } else {
-        match web_transfer(cfg,path,mut chat,input,slot,body,mut out) {
+        match web_transfer(cfg,path,mut chat,exec_chat,input,slot,body,mut pending_swap,mut out) {
             .Ok(answer) => .Ok(app.serve.webagents.TurnResult { answer: move answer }),
             .Err(e) => .Err(move e),
         }
@@ -380,6 +470,17 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
     match move ledger {
         .Some(restored) => {
             runs = move restored
+            // If a pending model switch never received a saved answer before
+            // failure or cancellation, settle its live marker without mutating
+            // the session's persisted model.
+            if !committed && (move pending_swap) is .Some(sw) && sw.stored_and_open() {
+                if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
+                    let outcome = if run.cancelled_requested { llm.core.MODEL_SWAP_CANCELLED } else { llm.core.MODEL_SWAP_FAILED }
+                    sw.resolve(outcome, "naive")
+                    record_switch_state(mut run, sw.marker, false)
+                    runs.active = .Some(move run)
+                }
+            }
             settle(mut runs,committed,std.sys.Clock.now(),failure,err_type)
         },
         .None => {},
@@ -388,7 +489,7 @@ needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yam
 
 pub fn open_provider(cfg: cmd.CliConfig, path: str, chat: Chat, watcher: std.sys.SignalWatcher, mut out: app.ask.Output) -> Result<str,str>
 needs { config.Yaml, image.Native, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
-    if chat.provider == "ollama" {  .Ok(cfg.base_url.clone()) } else if chat.provider == "chatgpt" {
+    if chat.provider == "ollama" && !cfg.base_url.is_empty() { .Ok(cfg.base_url.clone()) } else if chat.provider == "chatgpt" {
         let _ = providers.chatgpt.open(path)?
         let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
         let wait = image.Wait { start: out.start, spin: false, keyboard: false, color: false, tint: "", web_runs: move ledger }

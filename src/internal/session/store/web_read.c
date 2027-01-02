@@ -152,9 +152,9 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
             size_t length = 0;
             if (has_user && !has_assistant && extract_parts(stmt, 1, &piece, &length, NULL) == 0) {
                 json_t *event = json_loadb(piece, length, 0, NULL);
-                const char *strategy = js_text(event, "strategy");
+                const char *status = js_text(event, "status");
                 const char *type = js_text(event, "type");
-                if (type && strategy && !strcmp(type, "model_swap") && !strcmp(strategy, "refusal")) {
+                if (type && !strcmp(type, "model_swap") && (!status || !*status || !strcmp(status, "succeeded"))) {
                     json_decref(marker);
                     marker = json_stringn(piece, length);
                     const char *rid = column_text(stmt, 3);
