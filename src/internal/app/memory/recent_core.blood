@@ -1,0 +1,520 @@
+namespace app.memory
+
+// Pure recent.md model: parses, dates, expires, fits, and renders items.
+// Matches Go internal/app/memory/recent_core.go.
+
+pub const DEFAULT_RECENT_MAX_BYTES: i64 = 10000
+pub const RECENT_RULES_ROOM: i64 = 0
+pub const RECENT_HEADING: str = "## Current state"
+pub const MAX_RECENT_FENCES: u64 = 256
+priv const DAY_NS: i64 = 86400 * 1000000000
+
+pub struct RecentRoom {
+    pub name: str,
+    pub days: i64, // UTC dates an item stays visible, counting its own; 0 never expires
+    pub share: i64, // percent of the byte budget
+}
+
+pub fn recent_rooms() -> Vec<RecentRoom> {
+    [
+        RecentRoom { name: "Rules and preferences", days: 0, share: 20 },
+        RecentRoom { name: "Active work", days: 7, share: 35 },
+        RecentRoom { name: "Waiting on others", days: 21, share: 15 },
+        RecentRoom { name: "Infrastructure and quirks", days: 30, share: 30 },
+    ]
+}
+
+pub fn recent_room_index(name: str) -> i64 {
+    let target = std.text.lower(name.trim())
+    let rooms = recent_rooms()
+    for i in 0..rooms.len() {
+        if std.text.lower(rooms[i].name) == target {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn recent_room_name(room: i64) -> str {
+    let rooms = recent_rooms()
+    if room >= 0 && room.to_u64() < rooms.len() {
+        rooms[room.to_u64()].name.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn recent_room_days(room: i64) -> i64 {
+    let rooms = recent_rooms()
+    if room >= 0 && room.to_u64() < rooms.len() {
+        rooms[room.to_u64()].days
+    } else {
+        0
+    }
+}
+
+pub fn recent_room_share(room: i64) -> i64 {
+    let rooms = recent_rooms()
+    if room >= 0 && room.to_u64() < rooms.len() {
+        rooms[room.to_u64()].share
+    } else {
+        0
+    }
+}
+
+pub struct RecentItem {
+    pub id: i64 = 0, // 1-based position when loaded; 0 for items added by this run
+    pub room: i64 = 0,
+    pub text: str = "",
+    pub day: str = "", // YYYY-MM-DD written on disk; empty when omitted by a person
+    pub at_ns: i64 = 0,
+}
+
+pub struct RecentLoss {
+    pub reason: str,
+    pub item: RecentItem,
+}
+
+pub fn RecentLoss.display(l: RecentLoss) -> str {
+    let key = recent_key(l.item.text)
+    let short_key = if key.len() >= 8 { key[..8].clone() } else { key }
+    "${l.reason} $short_key (${recent_room_name(l.item.room)}, ${l.item.day})"
+}
+
+pub struct RecentFence {
+    pub key: str = "",
+    pub room: i64 = 0,
+    pub at_ns: i64 = 0,
+    pub by: str = "",
+}
+
+pub struct RecentClock {
+    pub room: i64 = 0,
+    pub at_ns: i64 = 0,
+}
+
+pub struct RecentLedger {
+    pub items: Vec<RecentItem> = [],
+    pub fences: Vec<RecentFence> = [],
+    pub lost: Vec<RecentLoss> = [],
+}
+
+pub fn collapse_fields(text: str) -> str {
+    let out = ""
+    let in_word = false
+    for ch in text.chars() {
+        if is_unicode_ws(ch) {
+            in_word = false
+        } else {
+            if !in_word && !out.is_empty() {
+                out.push(" ")
+            }
+            out.push_char(ch)
+            in_word = true
+        }
+    }
+    out
+}
+
+priv fn is_unicode_ws(ch: u32) -> bool {
+    match ch {
+        0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20 | 0x85 | 0xA0 | 0x1680 |
+        0x2000 | 0x2001 | 0x2002 | 0x2003 | 0x2004 | 0x2005 | 0x2006 |
+        0x2007 | 0x2008 | 0x2009 | 0x200A | 0x2028 | 0x2029 | 0x202F |
+        0x205F | 0x3000 => true,
+        _ => false,
+    }
+}
+
+pub fn sha256_hex(text: str) -> str {
+    let sum = std.crypto.sha256(std.bytes.of_str(text))
+    std.enc.hex_str(sum)
+}
+
+pub fn recent_key(text: str) -> str {
+    let h = sha256_hex(collapse_fields(text))
+    if h.len() >= 24 { h[..24].clone() } else { h }
+}
+
+priv fn trim_right_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' { end -= 1 } else { break }
+    }
+    s[..end].clone()
+}
+
+priv fn has_leading_indent(s: str) -> bool {
+    !s.is_empty() && (s.byte(0) == ' ' || s.byte(0) == '\t')
+}
+
+pub fn is_recent_heading(line: str) -> bool {
+    if !line.starts_with(RECENT_HEADING) { return false }
+    let stamp = line[RECENT_HEADING.len()..]
+    if stamp.is_empty() { return true }
+    // Must match " (YYYY-MM-DD HH:MMZ)" exactly (20 bytes).
+    if stamp.len() != 20 { return false }
+    if !stamp.starts_with(" (") || !stamp.ends_with("Z)") { return false }
+    if stamp.byte(12) != ' ' || stamp.byte(15) != ':' { return false }
+    let day = stamp[2..12]
+    let _ = std.time.parse_date(day) catch { _ => return false }
+    let hh = std.text.parse_i64(stamp[13..15]) catch { _ => return false }
+    let mm = std.text.parse_i64(stamp[16..18]) catch { _ => return false }
+    hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59
+}
+
+pub fn split_recent_date(text: str) -> (str, str) {
+    // Matches `\s+\[(\d{4}-\d{2}-\d{2})\]$` when YYYY-MM-DD is a valid date.
+    if text.len() < 13 || text.byte(text.len() - 1) != ']' {
+        return (text.clone(), "")
+    }
+    let bracket_open = text.len() - 12
+    if text.byte(bracket_open) != '[' {
+        return (text.clone(), "")
+    }
+    let day = text[(bracket_open + 1)..(text.len() - 1)]
+    if day.len() != 10 || day.byte(4) != '-' || day.byte(7) != '-' {
+        return (text.clone(), "")
+    }
+    for idx in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
+        if !std.text.is_ascii_digit(day.byte(idx)) {
+            return (text.clone(), "")
+        }
+    }
+    let _ = std.time.parse_date(day) catch { _ => return (text.clone(), "") }
+    // Must have at least one whitespace character before '['.
+    let before = text[..bracket_open]
+    let trimmed = before.trim_end()
+    if trimmed.len() == before.len() {
+        return (text.clone(), "")
+    }
+    (trimmed.clone(), day.clone())
+}
+
+pub fn parse_recent(content: str) -> (Vec<RecentItem>, bool) {
+    let raw = content.clone()
+    if raw.starts_with("\u{feff}") {
+        raw = raw[3..].clone()
+    }
+    let stripped = raw.trim()
+    let room: i64 = -1
+    let bullets: Vec<RecentItem> = []
+    let open = false
+    let i: u64 = 0
+    for raw_line in stripped.split("\n") {
+        let line = trim_right_spaces(raw_line)
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            open = false
+        } else if i == 0 && is_recent_heading(line) {
+            // Valid heading on first line.
+        } else if line.starts_with("### ") {
+            room = recent_room_index(line[4..])
+            if room < 0 { return ([], false) }
+            open = false
+        } else if room >= 0 && (line.starts_with("- ") || line.starts_with("* ")) {
+            let text = line[2..].trim()
+            if text.is_empty() { return ([], false) }
+            bullets.push(RecentItem { room, text })
+            open = true
+        } else if open && has_leading_indent(line) {
+            let last = bullets.len() - 1
+            bullets[last].text.push(" ")
+            bullets[last].text.push(trimmed)
+        } else {
+            return ([], false)
+        }
+        i += 1
+    }
+    for k in 0..bullets.len() {
+        let (t, d) = split_recent_date(bullets[k].text)
+        bullets[k].text = move t
+        bullets[k].day = move d
+    }
+    (move bullets, true)
+}
+
+pub fn render_recent_body(items: [RecentItem]) -> str {
+    let out = ""
+    let rooms = recent_rooms()
+    for r in 0..rooms.len() {
+        let first = true
+        for item in items {
+            if item.room != r.to_i64() { continue }
+            if first {
+                out.push("\n### ${rooms[r].name}\n\n")
+                first = false
+            }
+            out.push("- ${item.text}")
+            if !item.day.is_empty() {
+                out.push(" [${item.day}]")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn render_recent(items: [RecentItem], now_ns: i64) -> str {
+    "$RECENT_HEADING (${format_heading_stamp(now_ns)})\n${render_recent_body(items)}"
+}
+
+pub fn min_recent_bytes() -> i64 {
+    let least: i64 = 0
+    let rooms = recent_rooms()
+    for r in 0..rooms.len() {
+        let sample = render_recent([RecentItem { room: r.to_i64(), text: "x", day: "2006-01-02" }], 0)
+        let n = sample.len().to_i64()
+        if n > least { least = n }
+    }
+    least
+}
+
+pub fn recent_expired(room: i64, at_ns: i64, now_ns: i64) -> bool {
+    let days = recent_room_days(room)
+    days > 0 && utc_day_index(now_ns) >= utc_day_index(at_ns) + days
+}
+
+pub fn open_recent_ledger(items: [RecentItem], clocks: Map<str, RecentClock>, fences: [RecentFence], file_time_ns: i64, now_ns: i64) -> RecentLedger {
+    let ledger = RecentLedger {
+        items: [],
+        fences: fences.to_vec(),
+        lost: [],
+    }
+    let today = format_utc_day(now_ns)
+    for raw_item in items {
+        let item = raw_item.clone()
+        if item.day.is_empty() || item.day > today {
+            item.day = today.clone()
+        }
+        let key = recent_key(item.text)
+        let matched_clock = false
+        if clocks.lookup(key) is .Some(clock) {
+            if format_utc_day(clock.at_ns) == item.day {
+                item.at_ns = clock.at_ns
+                matched_clock = true
+            }
+        }
+        if !matched_clock {
+            let start = parse_utc_day_ns(item.day) ?? (utc_day_index(now_ns) * DAY_NS)
+            let end = start + DAY_NS - 1
+            let clamped = file_time_ns
+            if clamped < start { clamped = start }
+            else if clamped > end { clamped = end }
+            item.at_ns = clamped
+        }
+        let idx = ledger.find(key)
+        if idx >= 0 {
+            ledger.absorb(idx.to_u64(), item)
+        } else {
+            ledger.items.push(move item)
+        }
+    }
+    for (key, clock) in clocks.entries() {
+        if ledger.find(key) < 0 {
+            let at = if clock.at_ns > file_time_ns { clock.at_ns } else { file_time_ns }
+            ledger.retire(key, "", clock.room, at)
+        }
+    }
+    for i in 0..ledger.items.len() {
+        ledger.items[i].id = (i + 1).to_i64()
+        ledger.unfence(recent_key(ledger.items[i].text))
+    }
+    ledger
+}
+
+pub fn RecentLedger.find(l: RecentLedger, key: str) -> i64 {
+    for i in 0..l.items.len() {
+        if recent_key(l.items[i].text) == key {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn RecentLedger.find_by_id(l: RecentLedger, id: i64) -> i64 {
+    for i in 0..l.items.len() {
+        if l.items[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+pub fn RecentLedger.absorb(mut l: RecentLedger, idx: u64, item: RecentItem) {
+    if item.at_ns > l.items[idx].at_ns {
+        l.items[idx].room = item.room
+        l.items[idx].at_ns = item.at_ns
+        l.items[idx].day = item.day.clone()
+    }
+}
+
+pub fn RecentLedger.stamp(mut l: RecentLedger, idx: u64, at_ns: i64) {
+    l.items[idx].at_ns = at_ns
+    l.items[idx].day = format_utc_day(at_ns)
+}
+
+pub fn RecentLedger.release(mut l: RecentLedger, key: str, by: str, at_ns: i64) {
+    for i in 0..l.fences.len() {
+        if l.fences[i].by == key {
+            l.fences[i].by = by.clone()
+            if at_ns > l.fences[i].at_ns {
+                l.fences[i].at_ns = at_ns
+            }
+        }
+    }
+}
+
+pub fn RecentLedger.unfence(mut l: RecentLedger, key: str) {
+    let kept: Vec<RecentFence> = []
+    for f in l.fences {
+        if f.key != key { kept.push(f.clone()) }
+    }
+    l.fences = move kept
+}
+
+pub fn RecentLedger.retire(mut l: RecentLedger, key: str, by: str, room: i64, at_ns: i64) {
+    l.release(key, by, at_ns)
+    l.unfence(key)
+    l.fences.push(RecentFence { key: key.clone(), room, at_ns, by: by.clone() })
+}
+
+pub fn RecentLedger.fenced(l: RecentLedger, key: str, source_at_ns: i64, source_unresolved: bool) -> bool {
+    for f in l.fences {
+        if f.key != key { continue }
+        if source_unresolved || source_at_ns <= f.at_ns {
+            return true
+        }
+        let succ = l.find(f.by)
+        if succ >= 0 && source_at_ns <= l.items[succ.to_u64()].at_ns {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RecentLedger.prune_fences(mut l: RecentLedger, now_ns: i64) {
+    let kept: Vec<RecentFence> = []
+    for f in l.fences {
+        if l.find(f.by) < 0 && recent_expired(f.room, f.at_ns, now_ns) {
+            continue
+        }
+        kept.push(f.clone())
+    }
+    // Sort by (at_ns ASC, key ASC) using insertion sort.
+    for i in 1..kept.len() {
+        let cur = kept[i].clone()
+        let j = i
+        while j > 0 && (kept[j - 1].at_ns > cur.at_ns ||
+            (kept[j - 1].at_ns == cur.at_ns && kept[j - 1].key > cur.key)) {
+            kept[j] = kept[j - 1].clone()
+            j -= 1
+        }
+        kept[j] = move cur
+    }
+    if kept.len() > MAX_RECENT_FENCES {
+        let extra = kept.len() - MAX_RECENT_FENCES
+        let trimmed: Vec<RecentFence> = []
+        for i in extra..kept.len() {
+            trimmed.push(kept[i].clone())
+        }
+        l.fences = move trimmed
+    } else {
+        l.fences = move kept
+    }
+}
+
+pub fn RecentLedger.lose(mut l: RecentLedger, idx: u64, reason: str) {
+    l.lost.push(RecentLoss { reason: reason.clone(), item: l.items[idx].clone() })
+    let next: Vec<RecentItem> = []
+    for i in 0..l.items.len() {
+        if i != idx { next.push(l.items[i].clone()) }
+    }
+    l.items = move next
+}
+
+pub fn RecentLedger.drop_item(mut l: RecentLedger, idx: u64, reason: str) {
+    let key = recent_key(l.items[idx].text)
+    let at_ns = l.items[idx].at_ns
+    l.release(key, "", at_ns)
+    l.lose(idx, reason)
+}
+
+pub fn RecentLedger.expire(mut l: RecentLedger, now_ns: i64) {
+    let i = l.items.len()
+    while i > 0 {
+        i -= 1
+        if recent_expired(l.items[i].room, l.items[i].at_ns, now_ns) {
+            l.drop_item(i, "expired")
+        }
+    }
+}
+
+pub fn RecentLedger.victim(l: RecentLedger, max_bytes: i64) -> u64 {
+    let rooms = recent_rooms()
+    let heaviest: i64 = -1
+    let most: i64 = 0
+    for r in 0..rooms.len() {
+        let room_items: Vec<RecentItem> = []
+        for item in l.items {
+            if item.room == r.to_i64() { room_items.push(item.clone()) }
+        }
+        let used = render_recent_body(room_items.view_of()).len().to_i64()
+        let over = used * 100 - max_bytes * rooms[r].share
+        if r.to_i64() != RECENT_RULES_ROOM && over > most {
+            heaviest = r.to_i64()
+            most = over
+        }
+    }
+    if heaviest >= 0 {
+        let found: i64 = -1
+        for i in 0..l.items.len() {
+            if l.items[i].room == heaviest && (found < 0 || l.items[i].at_ns < l.items[found.to_u64()].at_ns) {
+                found = i.to_i64()
+            }
+        }
+        if found >= 0 { return found.to_u64() }
+    }
+    let found_non_rule: i64 = -1
+    for i in 0..l.items.len() {
+        if l.items[i].room != RECENT_RULES_ROOM && (found_non_rule < 0 || l.items[i].at_ns < l.items[found_non_rule.to_u64()].at_ns) {
+            found_non_rule = i.to_i64()
+        }
+    }
+    if found_non_rule >= 0 { return found_non_rule.to_u64() }
+    let found_any: u64 = 0
+    for i in 1..l.items.len() {
+        if l.items[i].at_ns < l.items[found_any].at_ns {
+            found_any = i
+        }
+    }
+    found_any
+}
+
+pub fn RecentLedger.fit(mut l: RecentLedger, max_bytes: i64, now_ns: i64) {
+    while !l.items.is_empty() && render_recent(l.items.view_of(), now_ns).len().to_i64() > max_bytes {
+        let v = l.victim(max_bytes)
+        l.drop_item(v, "evicted")
+    }
+}
+
+pub fn RecentLedger.clocks(l: RecentLedger) -> Map<str, RecentClock> {
+    let out: Map<str, RecentClock> = Map.new()
+    for item in l.items {
+        out.insert(recent_key(item.text), RecentClock { room: item.room, at_ns: item.at_ns })
+    }
+    out
+}
+
+test "parse_recent handles managed format, hand edits, wrapped bullets, and dates" {
+    let doc = "## Current state (2026-04-02 12:00Z)\n\n### Rules and preferences\n\n- Always run tests [2026-04-01]\n* Wrapped bullet\n  continues here\n\n### Active work\n\n- Shipping update-recent [2026-04-02]\n"
+    let (items, ok) = parse_recent(doc)
+    assert ok
+    assert items.len() == 3
+    assert items[0].room == 0 && items[0].text == "Always run tests" && items[0].day == "2026-04-01"
+    assert items[1].room == 0 && items[1].text == "Wrapped bullet continues here" && items[1].day == ""
+    assert items[2].room == 1 && items[2].text == "Shipping update-recent" && items[2].day == "2026-04-02"
+    let (_, bad) = parse_recent("Freeform paragraph not in managed layout\n")
+    assert !bad
+}
