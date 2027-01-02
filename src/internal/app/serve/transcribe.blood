@@ -1,0 +1,410 @@
+namespace app.serve
+
+// POST /v1/transcribe: multipart/form-data audio upload, filename/Content-Type
+// normalization, PCM WAV silence shortcut, and delegation to app.transcribe.
+// Go: handleTranscribe in internal/app/serve/serve_transcribe.go.
+
+priv const MAX_VOICE_UPLOAD_BYTES: u64 = 8 * 1024 * 1024
+
+priv struct MultipartPart {
+    name: str = "",
+    filename: str = "",
+    content_type: str = "",
+    data: Vec<u8> = [],
+}
+
+// Parse boundary parameter from a Content-Type header like
+// `multipart/form-data; boundary=----abc` or `multipart/form-data; boundary="abc"`.
+pub fn parse_multipart_boundary(content_type: str) -> Option<str> {
+    let parts = std.text.split(content_type, ";")
+    if parts.is_empty() { return .None }
+    let media = std.text.ascii_lower_str(parts[0].trim())
+    if media != "multipart/form-data" { return .None }
+    let i: u64 = 1
+    while i < parts.len() {
+        let param = parts[i].trim()
+        i += 1
+        let .Ok(eq) = (try param.find("=")) else { continue }
+        let key = std.text.ascii_lower_str(param[0..eq].trim())
+        if key != "boundary" { continue }
+        let val = param[eq + 1..].trim()
+        if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+            val = val[1..val.len() - 1].clone()
+        }
+        if val.is_empty() || val.len() > 200 { return .None }
+        return .Some(val)
+    }
+    .None
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || start + needle.len() > hay.len() { return .None }
+    let end = hay.len() - needle.len() + 1
+    let at = start
+    while at < end {
+        at = std.bytes.find_byte(hay, at, end, needle[0])
+        if at >= end { return .None }
+        let j: u64 = 1
+        while j < needle.len() && hay[at + j] == needle[j] { j += 1 }
+        if j == needle.len() { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn extract_disposition_param(header: str, param_name: str) -> str {
+    let want = std.text.ascii_lower_str(param_name)
+    for raw_piece in std.text.split(header, ";") {
+        let piece = raw_piece.trim()
+        let .Ok(eq) = (try piece.find("=")) else { continue }
+        let key = std.text.ascii_lower_str(piece[0..eq].trim())
+        if key != want { continue }
+        let val = piece[eq + 1..].trim()
+        if val.len() >= 2 && val.starts_with("\"") && val.ends_with("\"") {
+            let inner = val[1..val.len() - 1]
+            let out = std.bytes.Bytes.with_capacity(inner.len())
+            let i: u64 = 0
+            while i < inner.len() {
+                let b = std.text.byte(inner, i)
+                if b == '\\' && i + 1 < inner.len() {
+                    out.push_byte(std.text.byte(inner, i + 1))
+                    i += 2
+                } else {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+            return out.to_str_range(0, out.len()) catch { _ => inner.clone() }
+        }
+        return val
+    }
+    ""
+}
+
+// Parse RFC 2046 multipart/form-data body into parts.
+pub fn parse_multipart_form(body: [u8], boundary: str) -> Result<Vec<MultipartPart>, str> {
+    let dash = std.bytes.of_str("--$boundary")
+    let parts: Vec<MultipartPart> = []
+    let .Some(first) = find_subslice(body, dash, 0) else {
+        return .Err("missing multipart boundary")
+    }
+    let pos = first + dash.len()
+    while pos < body.len() {
+        // Check closing `--`
+        if pos + 2 <= body.len() && body[pos] == '-' && body[pos + 1] == '-' {
+            return .Ok(parts)
+        }
+        // Skip optional linear whitespace before CRLF/LF after boundary line.
+        while pos < body.len() && (body[pos] == ' ' || body[pos] == '\t') { pos += 1 }
+        if pos + 2 <= body.len() && body[pos] == '\r' && body[pos + 1] == '\n' {
+            pos += 2
+        } else if pos < body.len() && body[pos] == '\n' {
+            pos += 1
+        } else {
+            return .Err("malformed multipart boundary line")
+        }
+
+        // Find end of part headers (\r\n\r\n or \n\n).
+        let hdr_end: u64 = 0
+        let body_start: u64 = 0
+        let crlf2 = std.bytes.of_str("\r\n\r\n")
+        let lf2 = std.bytes.of_str("\n\n")
+        let c_pos = find_subslice(body, crlf2, pos)
+        let l_pos = find_subslice(body, lf2, pos)
+        match (c_pos, l_pos) {
+            (.Some(ci), .Some(li)) => {
+                if ci <= li { hdr_end = ci; body_start = ci + 4 }
+                else { hdr_end = li; body_start = li + 2 }
+            },
+            (.Some(ci), .None) => { hdr_end = ci; body_start = ci + 4 },
+            (.None, .Some(li)) => { hdr_end = li; body_start = li + 2 },
+            (.None, .None) => return .Err("unterminated multipart headers"),
+        }
+
+        let hdr_text = std.text.from_utf8_slice(body[pos..hdr_end]) catch {
+            _ => return .Err("invalid multipart header encoding"),
+        }
+        let part = MultipartPart {}
+        for raw_line in std.text.split(hdr_text, "\n") {
+            let line = raw_line.trim_end()
+            let .Ok(col) = (try line.find(":")) else { continue }
+            let k = std.text.ascii_lower_str(line[0..col].trim())
+            let v = line[col + 1..].trim()
+            if k == "content-disposition" {
+                part.name = extract_disposition_param(v, "name")
+                part.filename = extract_disposition_param(v, "filename")
+            } else if k == "content-type" {
+                part.content_type = v
+            }
+        }
+
+        // Locate next boundary preceded by \r\n or \n.
+        let search = body_start
+        let found_next: Option<(u64, u64)> = .None
+        while search < body.len() {
+            let .Some(hit) = find_subslice(body, dash, search) else { break }
+            if hit >= body_start + 2 && body[hit - 2] == '\r' && body[hit - 1] == '\n' {
+                found_next = .Some((hit - 2, hit + dash.len()))
+                break
+            }
+            if hit >= body_start + 1 && body[hit - 1] == '\n' {
+                found_next = .Some((hit - 1, hit + dash.len()))
+                break
+            }
+            search = hit + 1
+        }
+        let .Some((data_end, next_pos)) = found_next else {
+            return .Err("unterminated multipart part")
+        }
+        let chunk = std.bytes.Bytes.with_capacity(data_end - body_start)
+        if data_end > body_start { chunk.push_bytes(body[body_start..data_end]) }
+        let vec: Vec<u8> = []
+        let k: u64 = 0
+        while k < chunk.len() { vec.push(chunk.byte(k)); k += 1 }
+        part.data = move vec
+        parts.push(move part)
+        pos = next_pos
+    }
+    .Err("missing closing multipart boundary")
+}
+
+// Match Go audioExtensionForContentType in serve_transcribe.go.
+pub fn audio_extension_for_content_type(content_type: str) -> str {
+    let media = content_type.trim()
+    if (try media.find(";")) is .Ok(semi) { media = media[0..semi].trim() }
+    match std.text.ascii_lower_str(media) {
+        "audio/webm" => ".webm",
+        "audio/ogg" | "application/ogg" => ".ogg",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => ".wav",
+        "audio/mp4" | "audio/m4a" | "video/mp4" => ".m4a",
+        "audio/mpeg" | "audio/mp3" => ".mp3",
+        "audio/flac" | "audio/x-flac" => ".flac",
+        _ => "",
+    }
+}
+
+priv fn basename_only(raw: str) -> str {
+    let trimmed = raw.trim()
+    let cut: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = std.text.byte(trimmed, i)
+        if b == '/' || b == '\\' { cut = i + 1 }
+        i += 1
+    }
+    trimmed[cut..].trim()
+}
+
+priv fn supported_audio_ext(ext: str) -> bool {
+    match ext {
+        ".ogg" | ".mp3" | ".wav" | ".m4a" | ".mp4" | ".flac" | ".webm" => true,
+        _ => false,
+    }
+}
+
+// Match Go normalizeAudioUploadName in serve_transcribe.go.
+pub fn normalize_audio_upload_name(filename: str, content_type: str) -> Result<str, str> {
+    let name = basename_only(filename)
+    if name.is_empty() || name == "." || name == "/" { name = "voice-note" }
+    let orig_ext = file_ext(name)
+    let ext = std.text.ascii_lower_str(orig_ext)
+    let content_ext = audio_extension_for_content_type(content_type)
+    if !content_ext.is_empty() {
+        if ext.is_empty() || ext != content_ext {
+            let stem = name[0..name.len() - orig_ext.len()]
+            name = "$stem$content_ext"
+            ext = content_ext
+        }
+    }
+    if ext.is_empty() {
+        return .Err("unsupported audio content type ${std.json.encode(content_type)}")
+    }
+    if !supported_audio_ext(ext) {
+        return .Err("unsupported audio format: $ext")
+    }
+    .Ok(name)
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1].to_u32() << 8) | (b[off + 2].to_u32() << 16) | (b[off + 3].to_u32() << 24)
+}
+
+// Match Go voicehandover.IsSilentAudioFile + core.IsSilentWAV for valid uncompressed PCM WAV.
+// Returns false for non-WAV or malformed inputs so upstream transcription proceeds normally.
+pub fn is_silent_pcm_wav(raw: [u8]) -> bool {
+    if raw.len() < 44 { return false }
+    if raw[0] != 'R' || raw[1] != 'I' || raw[2] != 'F' || raw[3] != 'F' { return false }
+    if raw[8] != 'W' || raw[9] != 'A' || raw[10] != 'V' || raw[11] != 'E' { return false }
+    let riff_size = read_u32_le(raw, 4).to_u64()
+    if riff_size + 8 != raw.len() { return false }
+
+    let fmt: u16 = 0
+    let channels: u64 = 0
+    let rate: u64 = 0
+    let align: u64 = 0
+    let bits: u64 = 0
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+    let have_fmt = false
+    let have_data = false
+
+    let pos: u64 = 12
+    while pos + 8 <= raw.len() {
+        let sz = read_u32_le(raw, pos + 4).to_u64()
+        let end = pos + 8 + sz + (sz % 2)
+        if end > raw.len() { return false }
+        if raw[pos] == 'f' && raw[pos + 1] == 'm' && raw[pos + 2] == 't' && raw[pos + 3] == ' ' {
+            if sz < 16 { return false }
+            fmt = read_u16_le(raw, pos + 8)
+            channels = read_u16_le(raw, pos + 10).to_u64()
+            rate = read_u32_le(raw, pos + 12).to_u64()
+            align = read_u16_le(raw, pos + 20).to_u64()
+            bits = read_u16_le(raw, pos + 22).to_u64()
+            if fmt == 0xFFFE && sz >= 40 { fmt = read_u16_le(raw, pos + 32) }
+            have_fmt = true
+        } else if raw[pos] == 'd' && raw[pos + 1] == 'a' && raw[pos + 2] == 't' && raw[pos + 3] == 'a' {
+            data_start = pos + 8
+            data_len = sz
+            have_data = true
+        }
+        pos = end
+    }
+    if !have_fmt || !have_data || fmt != 1 || (bits != 16 && bits != 8) { return false }
+    if data_len == 0 || rate == 0 || channels == 0 || align == 0 || (data_len % align) != 0 { return true }
+
+    let bytes_per_sample = bits / 8
+    let frame_stride = channels * bytes_per_sample
+    if bytes_per_sample == 0 || frame_stride == 0 { return true }
+    let total_frames = data_len / frame_stride
+    if total_frames == 0 { return true }
+    let window = rate * 20 / 1000
+    if window == 0 { window = 1 }
+
+    let peak: f64 = 0.0
+    let active_frames: u64 = 0
+    let start: u64 = 0
+    while start < total_frames {
+        let stop = start + window
+        if stop > total_frames { stop = total_frames }
+        let sum_sq: f64 = 0.0
+        let count: u64 = 0
+        let frame = start
+        while frame < stop {
+            let off = data_start + frame * frame_stride
+            let s: f64 = if bits == 16 {
+                let u = read_u16_le(raw, off)
+                let signed: i64 = if u >= 32768 { u.to_i64() - 65536 } else { u.to_i64() }
+                signed.to_f64() / 32768.0
+            } else {
+                (raw[off].to_i64() - 128).to_f64() / 128.0
+            }
+            let a = if s < 0.0 { -s } else { s }
+            if a > peak { peak = a }
+            sum_sq += s * s
+            count += 1
+            frame += 1
+        }
+        if count > 0 && (sum_sq / count.to_f64()) >= 0.000036 {
+            active_frames += 1
+        }
+        start = stop
+    }
+    !(peak >= 0.012 && active_frames >= 3)
+}
+
+pub fn handle_transcribe(req: Request, path: str) needs { image.Native, config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if req.method != "POST" {
+        send_allow("POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+        return
+    }
+    let .Some(boundary) = parse_multipart_boundary(req.content_type) else {
+        send(400, app.serve.sessions.openai_error("invalid_request_error", "request must be multipart/form-data with an audio file"))
+        return
+    }
+    let raw_body: Vec<u8> = if req.body_b64 {
+        std.enc.base64_decode_vec(std.bytes.of_str(req.body), std.enc.Base64.Standard) catch {
+            _ => { send(400, app.serve.sessions.openai_error("invalid_request_error", "request must be multipart/form-data with an audio file")); return }
+        }
+    } else {
+        let out: Vec<u8> = []
+        for b in std.bytes.of_str(req.body) { out.push(b) }
+        out
+    }
+    let .Ok(parts) = parse_multipart_form(raw_body.view_of(), boundary) else {
+        send(400, app.serve.sessions.openai_error("invalid_request_error", "request must be multipart/form-data with an audio file"))
+        return
+    }
+    let found_file = false
+    let file_name = ""
+    let file_ct = ""
+    let file_data: Vec<u8> = []
+    let language = ""
+    for part in parts {
+        if part.name == "file" && !found_file {
+            found_file = true
+            file_name = part.filename.clone()
+            file_ct = part.content_type.clone()
+            file_data = part.data.clone()
+        } else if part.name == "language" && language.is_empty() {
+            language = (std.text.from_utf8_slice(part.data.view_of()) catch { _ => "" }).trim()
+        }
+    }
+    if !found_file {
+        send(400, app.serve.sessions.openai_error("invalid_request_error", "file is required"))
+        return
+    }
+    let filename = match normalize_audio_upload_name(file_name, file_ct) {
+        .Ok(v) => v,
+        .Err(e) => { send(400, app.serve.sessions.openai_error("invalid_request_error", e)); return },
+    }
+    if file_data.len() > MAX_VOICE_UPLOAD_BYTES {
+        send(413, app.serve.sessions.openai_error("invalid_request_error", "audio upload exceeds 8 MiB"))
+        return
+    }
+    if file_data.is_empty() {
+        send(400, app.serve.sessions.openai_error("invalid_request_error", "audio file is empty"))
+        return
+    }
+    if is_silent_pcm_wav(file_data.view_of()) {
+        send(200, "{\"text\":\"\"}")
+        return
+    }
+    match app.transcribe.transcribe_bytes(path, filename, file_data.view_of(), language) {
+        .Ok(text) => send(200, "{\"text\":${std.json.encode(text.trim())}}"),
+        .Err(e) => {
+            if e == "transcription request timed out" {
+                send(504, app.serve.sessions.openai_error("timeout_error", "transcription timed out"))
+            } else {
+                send(400, app.serve.sessions.openai_error("invalid_request_error", e))
+            }
+        },
+    }
+}
+
+test "parse_multipart_boundary and parse_multipart_form decode binary file and language fields" {
+    let ct = "multipart/form-data; boundary=\"abc123\""
+    assert parse_multipart_boundary(ct) == .Some("abc123")
+    assert parse_multipart_boundary("application/json").is_none()
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("--abc123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    body.push_bytes([0x00, 0xFF, 0x01, 0x02])
+    body.push_str("\r\n--abc123\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--abc123--\r\n")
+    let .Ok(parts) = parse_multipart_form(body.view_of(), "abc123") else { assert false; return }
+    assert parts.len() == 2
+    assert parts[0].name == "file" && parts[0].filename == "clip.wav" && parts[0].content_type == "audio/wav"
+    assert parts[0].data.len() == 4 && parts[0].data[0] == 0x00 && parts[0].data[1] == 0xFF
+    assert parts[1].name == "language" && parts[1].data.len() == 2
+}
+
+test "normalize_audio_upload_name follows Go Safari content-type override and rejects unknown types" {
+    assert normalize_audio_upload_name("recording.webm", "audio/mp4; codecs=mp4a") == .Ok("recording.m4a")
+    assert normalize_audio_upload_name("voice-note.webm", "application/octet-stream") == .Ok("voice-note.webm")
+    assert normalize_audio_upload_name("", "audio/ogg") == .Ok("voice-note.ogg")
+    assert normalize_audio_upload_name("voice-note.bin", "application/octet-stream").is_err()
+    assert normalize_audio_upload_name("voice-note", "").is_err()
+}
