@@ -254,6 +254,61 @@ needs { classify.transport.Native, image.Native,render.markdown.Parser,mcp.Nativ
     }
 }
 
+pub fn local_web(watcher: std.sys.SignalWatcher, plan: app.serve.webagents.ToolPlan, mut out: app.ask.Output, id: str = "") -> Result<llm.mockprovider.ReplayOutput,str>
+needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    let watching = watch_shell(watcher, plan.name)?
+    defer { if watching { let _ = local_native("terminal_watch", r#"{"fd":-1}"#) } }
+    let result = local_web_call(watcher, plan, mut out, id)
+    if watching && app.ask.interruption(watcher, out) is .Some(error) { return .Err(error) }
+    result
+}
+
+priv fn local_web_call(watcher: std.sys.SignalWatcher, plan: app.serve.webagents.ToolPlan, mut out: app.ask.Output, id: str) -> Result<llm.mockprovider.ReplayOutput,str>
+needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+    if plan.name == "update_plan" && local_contains(out.flags.local_names, plan.name) {
+        return .Ok(match update_plan_output(plan.arguments) {
+            .Ok(text) => llm.mockprovider.ReplayOutput { text },
+            .Err(error) => llm.mockprovider.replay_tool_error("Error: $error"),
+        })
+    }
+    let args = if plan.name == "shell" { shell_arguments(plan.arguments) } else { plan.arguments.clone() }
+    let req = local_request(plan.name, args, id)
+    let checked = match local_native("check", req) {
+        .Ok(v) => v,
+        .Err(e) => return .Ok(llm.mockprovider.replay_tool_error(e)),
+    }
+    let mode = if !out.flags.guard.yolo && !guardian.reviewing(out.flags.guard) &&
+        (plan.name == "read_file" || plan.name == "glob" || plan.name == "grep") { "confirm" } else { checked }
+    let decision = approval_dispatch(mode, plan.name, args, out.flags.guard, out.flags.shell, out.flags.shell_classify_all)
+    let raw = match decision {
+        .Unreviewed => match guardian.unreviewed(req) {
+            .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
+            .Err(e) => llm.mockprovider.replay_tool_error(e),
+        },
+        .Review => guardian.web(watcher, mut out, req, id)?,
+        .Prompt => {
+            let approved = app.serve.webagents.await_approval(watcher, mut out, plan)?
+            let _ = app.serve.webagents.round_check(watcher, mut out)?
+            if !approved { return .Ok(llm.mockprovider.replay_tool_error("Tool call denied by user")) }
+            match local_native("web_confirmed", req) {
+                .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
+                .Err(e) => llm.mockprovider.replay_tool_error("Tool error: $e"),
+            }
+        },
+        .ShellGrant => match local_native("preapproved", req) {
+            .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
+            .Err(e) => llm.mockprovider.replay_tool_error("Tool error: $e"),
+        },
+        .Call => match local_native("call", req) {
+            .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
+            .Err(e) => llm.mockprovider.replay_tool_error("Tool error: $e"),
+        },
+    }
+    if raw.is_error { return .Ok(move raw) }
+    let failed = plan.name == "shell" && ui.tooldisplay.outcome(plan.name, raw.text) == "failed"
+    .Ok(llm.mockprovider.ReplayOutput { text: apply_tool_output_text_limits(raw.text, out.flags.tool_output_chars, 0), is_error: failed })
+}
+
 pub fn local_script(name: str) -> bool {
     name == "spawn_script" || name == "wait_script" || name == "cancel_script"
 }
