@@ -222,6 +222,12 @@ def main():
             assert st == 200 and body == md_body, (st, body)
             assert hdrs["content-disposition"].startswith("attachment; filename*=utf-8''"), hdrs
 
+            # Long non-ASCII filename (encoded >512 bytes) still downloads as attachment (never dropped to inline)
+            q = urllib.parse.urlencode({"download": ("é" * 90) + ".txt"})
+            st, hdrs, body = w.get(f"/ui/media/{h_txt}?{q}", headers=auth)
+            assert st == 200 and body == txt_body, (st, body)
+            assert hdrs.get("content-disposition", "").startswith("attachment; filename"), hdrs
+
             # --- /media/ interactive HTML: direct, range, HEAD, ?preview=1, ?download=zip ---
             st, hdrs, body = w.get(f"/ui/media/{h_html}", headers=auth)
             assert st == 200 and body == html_body, (st, body)
