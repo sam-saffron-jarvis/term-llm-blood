@@ -28,6 +28,7 @@ json_t *db_web_list_filtered(sqlite3 *, json_t *, json_t *);
 json_t *db_web_search(sqlite3 *, int, json_t *);
 json_t *db_web_mutate(sqlite3 *, int, json_t *);
 json_t *db_web_session_workspace(sqlite3 *, json_t *, json_t *);
+json_t *db_sql_batch(sqlite3 *, json_t *, char *, size_t);
 json_t *db_web_preview(sqlite3 *, const char *id);
 int db_session_rows(sqlite3 *);
 int db_session_rows_for_id(sqlite3 *, const char *id);

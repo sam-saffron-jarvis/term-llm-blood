@@ -132,8 +132,15 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
         " (SELECT m.response_id FROM main.messages AS m WHERE m.session_id=r.id AND (m.role='assistant' OR (m.role='event' AND"
         "  CASE WHEN json_valid(m.text_content) THEN m.text_content->>'strategy' END='refusal'))"
         "  ORDER BY m.sequence DESC,m.id DESC LIMIT 1),r.transcript_rev,"
-        " r.long_title,r.name,r.mode,r.origin,r.pinned,r.pin_order,r.archived,r.activity,r.project_id,r.agent"
-        " FROM recent AS r ORDER BY r.pinned DESC,r.pin_rank ASC,rtrim(r.activity,'Z') DESC,r.number DESC,r.id DESC",
+        " r.long_title,r.name,r.mode,r.origin,r.pinned,r.pin_order,r.archived,r.activity,r.project_id,r.agent,"
+        " COALESCE(a.latest_attention_seq,0),COALESCE(a.response_id,''),COALESCE(a.final_rev,0),"
+        " COALESCE(a.seen_through_seq,0),COALESCE(a.seen_rev,0),COALESCE(a.seen_source,''),"
+        " COALESCE(a.outcome,''),COALESCE(a.terminal_at,0),"
+        " EXISTS(SELECT 1 FROM main.serve_response_lifecycle l WHERE l.session_id=r.id AND l.state='running'"
+        "  AND l.lease_expires_at+5000>CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)),"
+        " COALESCE((SELECT value FROM main.metadata WHERE key='store_instance_id'),'')"
+        " FROM recent AS r LEFT JOIN main.session_attention a ON a.session_id=r.id"
+        " ORDER BY r.pinned DESC,r.pin_rank ASC,rtrim(r.activity,'Z') DESC,r.number DESC,r.id DESC",
         lim);
     sqlite3_stmt *stmt = NULL;
     if (pos >= sizeof sql || sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK)
@@ -145,8 +152,11 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
     int rc = SQLITE_ERROR;
     if (rows) {
         while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            sqlite3_int64 att_seq = sqlite3_column_int64(stmt, 20);
+            const char *store_id = web_column_text(stmt, 29);
             json_t *row =
-                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I,s:s,s:s,s:s,s:s,s:b,s:I,s:b,s:s,s:s,s:s}",
+                json_pack("{s:s,s:I,s:s,s:s,s:s,s:I,s:I,s:I,s:s,s:I,s:s,s:s,s:s,s:s,s:b,s:I,s:b,s:s,s:s,s:s,"
+                          "s:s,s:I,s:s,s:I,s:I,s:I,s:s,s:s,s:I,s:b}",
                           "id", web_column_text(stmt, 0),
                           "number", (json_int_t)sqlite3_column_int64(stmt, 1), "provider",
                           web_column_text(stmt, 2), "model", web_column_text(stmt, 3), "title",
@@ -163,7 +173,17 @@ json_t *db_web_list_filtered(sqlite3 *db, json_t *arg, json_t *binding) {
                           "archived", sqlite3_column_int(stmt, 16),
                           "activity_ts", web_column_text(stmt, 17),
                           "project_id", web_column_text(stmt, 18),
-                          "agent", web_column_text(stmt, 19));
+                          "agent", web_column_text(stmt, 19),
+                          "attention_store_instance_id", att_seq > 0 ? store_id : "",
+                          "attention_seq", (json_int_t)att_seq,
+                          "attention_response_id", web_column_text(stmt, 21),
+                          "attention_final_rev", (json_int_t)sqlite3_column_int64(stmt, 22),
+                          "seen_through_seq", (json_int_t)sqlite3_column_int64(stmt, 23),
+                          "seen_rev", (json_int_t)sqlite3_column_int64(stmt, 24),
+                          "seen_source", web_column_text(stmt, 25),
+                          "attention_outcome", web_column_text(stmt, 26),
+                          "attention_terminal_at", (json_int_t)sqlite3_column_int64(stmt, 27),
+                          "active_run", sqlite3_column_int(stmt, 28));
             if (!row || json_array_append_new(rows, row) != 0) {
                 rc = SQLITE_ERROR;
                 break;

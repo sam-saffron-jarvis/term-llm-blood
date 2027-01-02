@@ -1,0 +1,885 @@
+namespace app.serve.sessions
+
+// GET /v1/attention, POST /v1/sessions/{id}/attention/{seen,unseen}, and durable
+// response run lifecycle tracking (admit, lease renewal, finalization, orphan recovery).
+// All SQLite rules live here in Blood and execute via the shared batch runner (sql_exec).
+// Go: internal/app/serve/serve_attention.go, internal/session/attention.go,
+// internal/session/notification_finalize.go, internal/session/activetimedb/active.go.
+
+priv const RESPONSE_RUN_LEASE_MS: i64 = 30000
+priv const RESPONSE_RUN_ORPHAN_GRACE_MS: i64 = 5000
+priv const SQL_NOW_MS: str = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+
+priv struct AttentionCursor {
+    seq: i64 = 0,
+    started_at: i64 = 0,
+    required_since: i64 = 0,
+    response_id: str = "",
+}
+
+priv struct AttentionRow {
+    session_id: str = "",
+    session_number: i64 = 0,
+    response_id: str = "",
+    lifecycle_state: str = "",
+    attention_seq: i64 = 0,
+    started_rev: i64 = 0,
+    final_rev: i64 = 0,
+    short_title: str = "",
+    long_title: str = "",
+    project_id: str = "",
+    outcome: str = "",
+    started_at: i64 = 0,
+    terminal_at: i64 = 0,
+    lease_expires_at: i64 = 0,
+    pending_interaction_count: i64 = 0,
+    pending_interaction_kinds_json: str = "",
+    interaction_required_since: i64 = 0,
+    interaction_state_rev: i64 = 0,
+    seen_through_seq: i64 = 0,
+    seen_rev: i64 = 0,
+    seen_source: str = "",
+}
+
+priv struct AttentionStateRow {
+    store_instance_id: str = "",
+    session_id: str = "",
+    latest_attention_seq: i64 = 0,
+    response_id: str = "",
+    run_epoch: i64 = 0,
+    outcome: str = "",
+    started_rev: i64 = 0,
+    final_rev: i64 = 0,
+    terminal_at: i64 = 0,
+    seen_through_seq: i64 = 0,
+    seen_rev: i64 = 0,
+    seen_source: str = "",
+    seen_at: i64 = 0,
+    attention_unseen: bool = false,
+}
+
+priv fn format_ms_rfc3339(ms: i64) -> str {
+    if ms <= 0 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+}
+
+pub fn ensure_store_instance_id() -> Result<str, str> needs { image.Native } {
+    let read_batch = sql_exec(false, [
+        SqlStmt { sql: "SELECT value FROM main.metadata WHERE key='store_instance_id' LIMIT 1" },
+    ])?
+    if !read_batch.results.is_empty() {
+        let existing = first_row_str(read_batch.results[0].rows_json, "value")
+        if !existing.trim().is_empty() { return .Ok(existing) }
+    }
+    let write_batch = sql_exec(true, [
+        SqlStmt { sql: "INSERT INTO main.metadata(key, value) VALUES('store_instance_id', 'store_' || lower(hex(randomblob(16)))) ON CONFLICT(key) DO NOTHING" },
+        SqlStmt { sql: "SELECT value FROM main.metadata WHERE key='store_instance_id' LIMIT 1" },
+    ])?
+    if write_batch.results.len() < 2 { return .Err("failed to read store_instance_id") }
+    let val = first_row_str(write_batch.results[1].rows_json, "value")
+    if val.trim().is_empty() { return .Err("empty store_instance_id") }
+    .Ok(val)
+}
+
+priv fn first_row_str(rows_json: str, key: str) -> str {
+    try {
+        let cur = std.json.Cursor.new(rows_json)
+        let .Some(row) = cur.next_elem()? else { return "" }
+        sql_row_str(row, key, "")
+    } catch { _ => "" }
+}
+
+priv fn first_row_i64(rows_json: str, key: str, fallback: i64 = 0) -> i64 {
+    try {
+        let cur = std.json.Cursor.new(rows_json)
+        let .Some(row) = cur.next_elem()? else { return fallback }
+        sql_row_i64(row, key, fallback)
+    } catch { _ => fallback }
+}
+
+priv fn rows_non_empty(rows_json: str) -> bool {
+    try {
+        let cur = std.json.Cursor.new(rows_json)
+        cur.next_elem()?.is_some()
+    } catch { _ => false }
+}
+
+// RecoverExpiredResponseRuns: transition any running row whose lease + orphan grace
+// has elapsed to 'orphaned', emit lifecycle/attention change-log events, and mark
+// session_attention unseen, matching Go's RecoverExpiredResponseRuns.
+pub fn recover_expired_response_runs(limit: i64 = 100) needs { image.Native } {
+    let cap = if limit <= 0 || limit > 1000 { 100 } else { limit }
+    let Ok(expired) = sql_exec(false, [
+        SqlStmt {
+            sql: "SELECT response_id, $SQL_NOW_MS AS db_now FROM main.serve_response_lifecycle WHERE state='running' AND lease_expires_at < ($SQL_NOW_MS - $RESPONSE_RUN_ORPHAN_GRACE_MS) ORDER BY lease_expires_at ASC LIMIT ?1",
+            params_json: "[$cap]",
+        },
+    ]) else { return }
+    if expired.results.is_empty() { return }
+    let ids: Vec<(str, i64)> = []
+    let _ = try {
+        let cur = std.json.Cursor.new(expired.results[0].rows_json)
+        while (cur.next_elem()?) is .Some(row) {
+            let rid = sql_row_str(row, "response_id", "")
+            let db_now = sql_row_i64(row, "db_now", 0)
+            if !rid.is_empty() { ids.push((move rid, db_now)) }
+        }
+    } catch { _ => {} }
+    if ids.is_empty() { return }
+    let _ = ensure_store_instance_id()
+    for pair in ids {
+        let rid_json = std.json.encode(pair.0)
+        let db_now = pair.1
+        let cutoff = db_now - RESPONSE_RUN_ORPHAN_GRACE_MS
+        let _ = sql_exec(true, [
+            SqlStmt {
+                sql: "UPDATE main.serve_response_lifecycle SET state='orphaned', ended_at=$SQL_NOW_MS, updated_at=$SQL_NOW_MS, interaction_required_count=0, interaction_required_kinds='', interaction_required_since=NULL WHERE response_id=?1 AND state='running' AND lease_expires_at < ?2",
+                params_json: "[$rid_json, $cutoff]",
+            },
+            SqlStmt {
+                sql: "INSERT INTO main.session_change_log(kind, session_id, transcript_rev) SELECT 'session.lifecycle_changed', session_id, final_rev FROM main.serve_response_lifecycle WHERE response_id=?1 AND state='orphaned' AND attention_seq=0 AND changes() >= 1",
+                params_json: "[$rid_json]",
+            },
+            SqlStmt {
+                sql: "INSERT INTO main.session_change_log(kind, session_id, transcript_rev) SELECT 'session.attention_changed', session_id, final_rev FROM main.serve_response_lifecycle WHERE response_id=?1 AND state='orphaned' AND attention_seq=0 AND changes() >= 1",
+                params_json: "[$rid_json]",
+            },
+            SqlStmt {
+                sql: "INSERT INTO main.session_attention(session_id, latest_attention_seq, response_id, run_epoch, outcome, started_rev, final_rev, terminal_at, updated_at) SELECT session_id, (SELECT MAX(sequence) FROM main.session_change_log WHERE session_id=serve_response_lifecycle.session_id AND kind='session.attention_changed'), response_id, run_epoch, 'orphaned', started_rev, final_rev, ended_at, ended_at FROM main.serve_response_lifecycle WHERE response_id=?1 AND state='orphaned' AND attention_seq=0 AND changes() >= 1 ON CONFLICT(session_id) DO UPDATE SET latest_attention_seq=excluded.latest_attention_seq, response_id=excluded.response_id, run_epoch=excluded.run_epoch, outcome='orphaned', started_rev=excluded.started_rev, final_rev=excluded.final_rev, terminal_at=excluded.terminal_at, updated_at=excluded.updated_at WHERE excluded.latest_attention_seq > session_attention.latest_attention_seq",
+                params_json: "[$rid_json]",
+            },
+            SqlStmt {
+                sql: "UPDATE main.serve_response_lifecycle SET attention_seq = COALESCE((SELECT latest_attention_seq FROM main.session_attention WHERE session_id=serve_response_lifecycle.session_id AND response_id=serve_response_lifecycle.response_id), 0) WHERE response_id=?1 AND state='orphaned' AND attention_seq=0",
+                params_json: "[$rid_json]",
+            },
+        ])
+    }
+}
+
+// ForeignTurnOwned reports whether another live server process owns an active turn
+// on the session identified by raw_sid (either canonical ID or numeric alias).
+pub fn foreign_turn_owned(raw_sid: str) -> bool needs { image.Native } {
+    let trimmed = raw_sid.trim()
+    if trimmed.is_empty() { return false }
+    let sid_j = std.json.encode(trimmed)
+    let Ok(probe) = sql_exec(false, [SqlStmt { sql: "SELECT 1 AS ok" }]) else { return false }
+    let owner = probe.owner
+    if owner.is_empty() { return false }
+    let owner_j = std.json.encode(owner)
+    let Ok(res) = sql_exec(false, [
+        SqlStmt {
+            sql: "SELECT 1 AS busy FROM main.serve_response_lifecycle l WHERE l.session_id=(SELECT id FROM main.sessions WHERE id=?1 OR CAST(number AS TEXT)=?1 ORDER BY (id=?1) DESC LIMIT 1) AND l.state='running' AND l.owner_instance_id<>?2 AND l.lease_expires_at + $RESPONSE_RUN_ORPHAN_GRACE_MS > $SQL_NOW_MS LIMIT 1",
+            params_json: "[$sid_j, $owner_j]",
+        },
+    ]) else { return false }
+    !res.results.is_empty() && rows_non_empty(res.results[0].rows_json)
+}
+
+// AdmitResponseRun: record a running row in serve_response_lifecycle when the session
+// already exists in SQLite, using this server process's unique owner_instance_id and
+// refusing admission atomically (via INSERT ... WHERE NOT EXISTS) if another live owner
+// holds the session's turn. Returns (fencing_token, owner_instance_id, started_rev, admitted).
+pub fn admit_response_run(session_id: str, response_id: str, started_ms: u64) -> (i64, str, i64, bool) needs { image.Native } {
+    if session_id.is_empty() || response_id.is_empty() { return (0, "", 0, true) }
+    let sid_json = std.json.encode(session_id)
+    let rid_json = std.json.encode(response_id)
+    let started = started_ms.to_i64()
+    let Ok(probe) = sql_exec(false, [
+        SqlStmt { sql: "SELECT COALESCE(transcript_rev, 0) AS rev FROM main.sessions WHERE id=?1 LIMIT 1", params_json: "[$sid_json]" },
+    ]) else { return (0, "", 0, true) }
+    let owner = probe.owner
+    if owner.is_empty() { return (0, "", 0, false) }
+    let owner_json = std.json.encode(owner)
+    if probe.results.is_empty() || !rows_non_empty(probe.results[0].rows_json) {
+        return (0, owner, 0, true)
+    }
+    let started_rev = first_row_i64(probe.results[0].rows_json, "rev", 0)
+    let Ok(admit) = sql_exec(true, [
+        SqlStmt { sql: "INSERT INTO main.metadata(key, value) VALUES('serve_response_fencing_token', '0') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)" },
+        SqlStmt { sql: "SELECT CAST(value AS INTEGER) AS token FROM main.metadata WHERE key='serve_response_fencing_token'" },
+        SqlStmt {
+            sql: "INSERT INTO main.serve_response_lifecycle(response_id, session_id, run_epoch, state, owner_instance_id, fencing_token, lease_expires_at, started_rev, started_at, updated_at) SELECT ?1, ?2, 1, 'running', ?3, CAST(value AS INTEGER), $SQL_NOW_MS + $RESPONSE_RUN_LEASE_MS, ?4, ?5, $SQL_NOW_MS FROM main.metadata WHERE key='serve_response_fencing_token' AND NOT EXISTS(SELECT 1 FROM main.serve_response_lifecycle l WHERE l.session_id=?2 AND l.state='running' AND l.owner_instance_id<>?3 AND l.lease_expires_at + $RESPONSE_RUN_ORPHAN_GRACE_MS > $SQL_NOW_MS)",
+            params_json: "[$rid_json, $sid_json, $owner_json, $started_rev, $started]",
+        },
+        SqlStmt {
+            sql: "INSERT INTO main.session_change_log(kind, session_id, transcript_rev) SELECT 'session.lifecycle_changed', ?1, ?2 WHERE changes() = 1",
+            params_json: "[$sid_json, $started_rev]",
+        },
+    ]) else { return (0, owner, started_rev, false) }
+    if admit.results.len() < 3 || admit.results[2].changes != 1 {
+        return (0, owner, started_rev, false)
+    }
+    let fence = first_row_i64(admit.results[1].rows_json, "token", 0)
+    (fence, owner, started_rev, true)
+}
+
+// RenewResponseRunLease + CheckpointResponseRun: extend lease_expires_at and durable
+// output count while a response is actively running.
+pub fn renew_response_run_lease(run: Run) needs { image.Native } {
+    if run.fencing_token <= 0 || run.slot.response.is_empty() || run.owner_instance_id.is_empty() { return }
+    let rid_json = std.json.encode(run.slot.response)
+    let owner_json = std.json.encode(run.owner_instance_id)
+    let fence = run.fencing_token
+    let out_count: i64 = if !run.text.is_empty() || !run.tools.is_empty() { 1 } else { 0 }
+    let _ = sql_exec(true, [
+        SqlStmt {
+            sql: "UPDATE main.serve_response_lifecycle SET lease_expires_at=MAX(lease_expires_at, $SQL_NOW_MS + $RESPONSE_RUN_LEASE_MS), durable_output_count=MAX(durable_output_count, ?1), updated_at=$SQL_NOW_MS WHERE response_id=?2 AND state='running' AND owner_instance_id=?3 AND fencing_token=?4 AND lease_expires_at + $RESPONSE_RUN_ORPHAN_GRACE_MS > $SQL_NOW_MS",
+            params_json: "[$out_count, $rid_json, $owner_json, $fence]",
+        },
+    ])
+}
+
+priv fn terminal_needs_attention(outcome: str, started_rev: i64, final_rev: i64, output_count: i64) -> bool {
+    if outcome == "completed" || outcome == "failed" || outcome == "orphaned" { return true }
+    if outcome == "cancelled" { return output_count > 0 || final_rev > started_rev }
+    false
+}
+
+// FinalizeResponseRun: called after post() settles a turn into runs.recent.
+// Records terminal serve_response_lifecycle state and upserts session_attention unseen.
+pub fn finalize_recent_attention(mut runs: Runs) needs { image.Native } {
+    for i in 0..runs.recent.len() {
+        if runs.recent[i].attention_finalized { continue }
+        runs.recent[i].attention_finalized = true
+        let run = runs.recent[i].clone()
+        let outcome = if run.status == "completed" { "completed" }
+            else if run.status == "cancelled" { "cancelled" }
+            else { "failed" }
+        if run.slot.id.is_empty() || run.slot.response.is_empty() { continue }
+        let sid_json = std.json.encode(run.slot.id)
+        let rid_json = std.json.encode(run.slot.response)
+        let out_json = std.json.encode(outcome)
+        let Ok(probe) = sql_exec(false, [
+            SqlStmt { sql: "SELECT COALESCE(transcript_rev, 0) AS rev FROM main.sessions WHERE id=?1 LIMIT 1", params_json: "[$sid_json]" },
+        ]) else { continue }
+        if probe.results.is_empty() || !rows_non_empty(probe.results[0].rows_json) {
+            // Fresh session that failed/cancelled before creating a durable session row.
+            continue
+        }
+        let final_rev = first_row_i64(probe.results[0].rows_json, "rev", 0)
+        let output_count: i64 = if !run.text.is_empty() || !run.tools.is_empty() || outcome == "completed" { 1 } else { 0 }
+        let needs_att = terminal_needs_attention(outcome, run.started_rev, final_rev, output_count)
+        let owner = if !run.owner_instance_id.is_empty() { run.owner_instance_id.clone() } else { probe.owner }
+        if owner.is_empty() { continue }
+        let owner_json = std.json.encode(owner)
+        let started_ms = run.slot.at.to_i64()
+        let stmts: Vec<SqlStmt> = []
+        if run.fencing_token > 0 {
+            let fence = run.fencing_token
+            stmts.push(SqlStmt {
+                sql: "UPDATE main.serve_response_lifecycle SET state=?1, final_rev=MAX(final_rev, ?2), durable_output_count=MAX(durable_output_count, ?3), ended_at=$SQL_NOW_MS, updated_at=$SQL_NOW_MS, interaction_required_count=0, interaction_required_kinds='', interaction_required_since=NULL WHERE response_id=?4 AND state='running' AND owner_instance_id=?5 AND fencing_token=?6",
+                params_json: "[$out_json, $final_rev, $output_count, $rid_json, $owner_json, $fence]",
+            })
+        } else {
+            if !run.fresh_session {
+                // Existing session whose admission was refused/never fenced must not write attention.
+                continue
+            }
+            stmts.push(SqlStmt {
+                sql: "INSERT INTO main.metadata(key, value) VALUES('serve_response_fencing_token', '0') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+            })
+            stmts.push(SqlStmt {
+                sql: "INSERT OR IGNORE INTO main.serve_response_lifecycle(response_id, session_id, run_epoch, state, owner_instance_id, fencing_token, lease_expires_at, started_rev, final_rev, durable_output_count, started_at, ended_at, updated_at) SELECT ?1, ?2, 1, ?3, ?4, CAST(value AS INTEGER), $SQL_NOW_MS, ?5, ?6, ?7, ?8, $SQL_NOW_MS, $SQL_NOW_MS FROM main.metadata WHERE key='serve_response_fencing_token'",
+                params_json: "[$rid_json, $sid_json, $out_json, $owner_json, ${run.started_rev}, $final_rev, $output_count, $started_ms]",
+            })
+        }
+        // Only record lifecycle/attention changes when the lifecycle UPDATE/INSERT above actually changed 1 row.
+        stmts.push(SqlStmt {
+            sql: "INSERT INTO main.session_change_log(kind, session_id, transcript_rev) SELECT 'session.lifecycle_changed', ?1, ?2 WHERE changes() = 1",
+            params_json: "[$sid_json, $final_rev]",
+        })
+        if needs_att {
+            stmts.push(SqlStmt {
+                sql: "INSERT INTO main.session_change_log(kind, session_id, transcript_rev) SELECT 'session.attention_changed', ?1, ?2 WHERE changes() = 1",
+                params_json: "[$sid_json, $final_rev]",
+            })
+            stmts.push(SqlStmt {
+                sql: "INSERT INTO main.session_attention(session_id, latest_attention_seq, response_id, run_epoch, outcome, started_rev, final_rev, terminal_at, updated_at) SELECT ?1, (SELECT MAX(sequence) FROM main.session_change_log WHERE session_id=?1 AND kind='session.attention_changed'), ?2, 1, ?3, ?4, ?5, $SQL_NOW_MS, $SQL_NOW_MS WHERE changes() = 1 ON CONFLICT(session_id) DO UPDATE SET latest_attention_seq=excluded.latest_attention_seq, response_id=excluded.response_id, run_epoch=excluded.run_epoch, outcome=excluded.outcome, started_rev=excluded.started_rev, final_rev=excluded.final_rev, terminal_at=excluded.terminal_at, updated_at=excluded.updated_at WHERE excluded.latest_attention_seq > session_attention.latest_attention_seq",
+                params_json: "[$sid_json, $rid_json, $out_json, ${run.started_rev}, $final_rev]",
+            })
+            stmts.push(SqlStmt {
+                sql: "UPDATE main.serve_response_lifecycle SET attention_seq = COALESCE((SELECT latest_attention_seq FROM main.session_attention WHERE session_id=?1 AND response_id=?2), 0) WHERE response_id=?2 AND state=?3 AND attention_seq=0 AND EXISTS(SELECT 1 FROM main.session_attention WHERE session_id=?1 AND response_id=?2)",
+                params_json: "[$sid_json, $rid_json, $out_json]",
+            })
+        }
+        let _ = sql_exec(true, stmts.view_of())
+    }
+}
+
+priv fn encode_attention_cursor(c: AttentionCursor) -> str {
+    let json = "{"
+    let first = true
+    if c.seq != 0 {
+        json.push("\"s\":${c.seq}")
+        first = false
+    }
+    if c.started_at != 0 {
+        if !first { json.push(",") }
+        json.push("\"t\":${c.started_at}")
+        first = false
+    }
+    if c.required_since != 0 {
+        if !first { json.push(",") }
+        json.push("\"u\":${c.required_since}")
+        first = false
+    }
+    if !c.response_id.is_empty() {
+        if !first { json.push(",") }
+        json.push("\"r\":${std.json.encode(c.response_id)}")
+    }
+    json.push("}")
+    std.enc.base64_str(std.bytes.of_str(json), std.enc.Base64.UrlNoPad)
+}
+
+priv fn decode_attention_cursor(raw: str) -> Result<AttentionCursor, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Ok(AttentionCursor {}) }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(trimmed), std.enc.Base64.UrlNoPad) catch {
+        _ => return .Err("conflict")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => return .Err("conflict")
+    }
+    let c = try {
+        let doc = std.json.Cursor.new(text)
+        let seq = doc.i64_or("s", 0)?
+        let started_at = doc.i64_or("t", 0)?
+        let required_since = doc.i64_or("u", 0)?
+        let response_id = doc.str_or("r", "")?
+        AttentionCursor { seq, started_at, required_since, response_id }
+    } catch { _ => return .Err("conflict") }
+    .Ok(move c)
+}
+
+priv fn encode_attention_state_json(s: AttentionStateRow) -> str {
+    let out = "{\"store_instance_id\":${std.json.encode(s.store_instance_id)},\"session_id\":${std.json.encode(s.session_id)},\"latest_attention_seq\":${s.latest_attention_seq}"
+    if !s.response_id.is_empty() { out.push(",\"response_id\":${std.json.encode(s.response_id)}") }
+    if s.run_epoch != 0 { out.push(",\"run_epoch\":${s.run_epoch}") }
+    if !s.outcome.is_empty() { out.push(",\"outcome\":${std.json.encode(s.outcome)}") }
+    if s.started_rev != 0 { out.push(",\"started_rev\":${s.started_rev}") }
+    if s.final_rev != 0 { out.push(",\"final_rev\":${s.final_rev}") }
+    if s.terminal_at > 0 { out.push(",\"terminal_at\":${std.json.encode(format_ms_rfc3339(s.terminal_at))}") }
+    out.push(",\"seen_through_seq\":${s.seen_through_seq},\"seen_rev\":${s.seen_rev}")
+    if !s.seen_source.is_empty() { out.push(",\"seen_source\":${std.json.encode(s.seen_source)}") }
+    if s.seen_at > 0 { out.push(",\"seen_at\":${std.json.encode(format_ms_rfc3339(s.seen_at))}") }
+    out.push(",\"attention_unseen\":${s.attention_unseen}}")
+    out
+}
+
+priv fn encode_attention_item_json(kind: str, r: AttentionRow) -> str {
+    let out = "{\"seen_through_seq\":${r.seen_through_seq},\"seen_rev\":${r.seen_rev}"
+    if !r.seen_source.is_empty() { out.push(",\"seen_source\":${std.json.encode(r.seen_source)}") }
+    out.push(",\"session_id\":${std.json.encode(r.session_id)}")
+    if r.session_number != 0 { out.push(",\"session_number\":${r.session_number}") }
+    out.push(",\"response_id\":${std.json.encode(r.response_id)},\"kind\":${std.json.encode(kind)},\"lifecycle_state\":${std.json.encode(r.lifecycle_state)}")
+    if r.attention_seq != 0 { out.push(",\"attention_seq\":${r.attention_seq}") }
+    if r.started_rev != 0 { out.push(",\"started_rev\":${r.started_rev}") }
+    if r.final_rev != 0 { out.push(",\"final_rev\":${r.final_rev}") }
+    if !r.short_title.is_empty() { out.push(",\"short_title\":${std.json.encode(r.short_title)}") }
+    if !r.long_title.is_empty() { out.push(",\"long_title\":${std.json.encode(r.long_title)}") }
+    if !r.project_id.is_empty() { out.push(",\"project_id\":${std.json.encode(r.project_id)}") }
+    if !r.outcome.is_empty() { out.push(",\"outcome\":${std.json.encode(r.outcome)}") }
+    if r.started_at > 0 { out.push(",\"started_at\":${std.json.encode(format_ms_rfc3339(r.started_at))}") }
+    if r.terminal_at > 0 { out.push(",\"terminal_at\":${std.json.encode(format_ms_rfc3339(r.terminal_at))}") }
+    if r.lease_expires_at > 0 { out.push(",\"lease_expires_at\":${std.json.encode(format_ms_rfc3339(r.lease_expires_at))}") }
+    if r.pending_interaction_count > 0 {
+        out.push(",\"interaction_required\":true")
+    }
+    if r.interaction_state_rev != 0 { out.push(",\"interaction_state_rev\":${r.interaction_state_rev}") }
+    if r.pending_interaction_count != 0 { out.push(",\"pending_interaction_count\":${r.pending_interaction_count}") }
+    if !r.pending_interaction_kinds_json.is_empty() {
+        let kinds = std.json.decode<Vec<str>>(r.pending_interaction_kinds_json) catch { _ => [] }
+        if !kinds.is_empty() {
+            out.push(",\"pending_interaction_kinds\":${std.json.encode(kinds)}")
+        }
+    }
+    if r.interaction_required_since > 0 {
+        out.push(",\"interaction_required_since\":${std.json.encode(format_ms_rfc3339(r.interaction_required_since))}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn decode_attention_write_body(raw: str) -> Result<(str, i64), str> fails { std.json.Bad } {
+    let err = "store_instance_id and a positive through_seq are required"
+    let docs = std.json.Cursor.new(raw)
+    let .Some(root) = docs.next_doc()? else { return .Err(err) }
+    if !docs.at_end() || root.kind()? != .Object { return .Err(err) }
+    let store_id = ""
+    let through_seq: i64 = 0
+    let seen_store = false
+    let seen_seq = false
+    while (root.next_field()?) is .Some(field) {
+        match field.key_str()? {
+            "store_instance_id" => {
+                if seen_store { return .Err(err) }
+                store_id = field.value.as_str()?.clone()
+                seen_store = true
+            },
+            "through_seq" => {
+                if seen_seq { return .Err(err) }
+                through_seq = field.value.as_i64()?
+                seen_seq = true
+            },
+            _ => return .Err(err),
+        }
+    }
+    if store_id.trim().is_empty() || through_seq <= 0 { return .Err(err) }
+    .Ok((store_id, through_seq))
+}
+
+priv fn sanitize_attention_source(raw: str) -> str {
+    match raw {
+        "web" | "tui" | "hub" | "manual" => raw.clone(),
+        _ => "",
+    }
+}
+
+priv fn parse_attention_rows(rows_json: str) -> Vec<AttentionRow> {
+    let out: Vec<AttentionRow> = []
+    let _ = try {
+        let cur = std.json.Cursor.new(rows_json)
+        while (cur.next_elem()?) is .Some(r) {
+            out.push(AttentionRow {
+                session_id: sql_row_str(r, "session_id", ""),
+                session_number: sql_row_i64(r, "session_number", 0),
+                response_id: sql_row_str(r, "response_id", ""),
+                lifecycle_state: sql_row_str(r, "lifecycle_state", ""),
+                attention_seq: sql_row_i64(r, "attention_seq", 0),
+                started_rev: sql_row_i64(r, "started_rev", 0),
+                final_rev: sql_row_i64(r, "final_rev", 0),
+                short_title: sql_row_str(r, "short_title", ""),
+                long_title: sql_row_str(r, "long_title", ""),
+                project_id: sql_row_str(r, "project_id", ""),
+                outcome: sql_row_str(r, "outcome", ""),
+                started_at: sql_row_i64(r, "started_at", 0),
+                terminal_at: sql_row_i64(r, "terminal_at", 0),
+                lease_expires_at: sql_row_i64(r, "lease_expires_at", 0),
+                pending_interaction_count: sql_row_i64(r, "pending_interaction_count", 0),
+                pending_interaction_kinds_json: sql_row_str(r, "pending_interaction_kinds", ""),
+                interaction_required_since: sql_row_i64(r, "interaction_required_since", 0),
+                interaction_state_rev: sql_row_i64(r, "interaction_state_rev", 0),
+                seen_through_seq: sql_row_i64(r, "seen_through_seq", 0),
+                seen_rev: sql_row_i64(r, "seen_rev", 0),
+                seen_source: sql_row_str(r, "seen_source", ""),
+            })
+        }
+    } catch { _ => {} }
+    out
+}
+
+priv fn parse_attention_state_row(rows_json: str, store_id: str) -> Option<AttentionStateRow> {
+    try {
+        let cur = std.json.Cursor.new(rows_json)
+        let .Some(r) = cur.next_elem()? else { return .None }
+        let latest = sql_row_i64(r, "latest_attention_seq", 0)
+        let seen = sql_row_i64(r, "seen_through_seq", 0)
+        .Some(AttentionStateRow {
+            store_instance_id: store_id.clone(),
+            session_id: sql_row_str(r, "session_id", ""),
+            latest_attention_seq: latest,
+            response_id: sql_row_str(r, "response_id", ""),
+            run_epoch: sql_row_i64(r, "run_epoch", 0),
+            outcome: sql_row_str(r, "outcome", ""),
+            started_rev: sql_row_i64(r, "started_rev", 0),
+            final_rev: sql_row_i64(r, "final_rev", 0),
+            terminal_at: sql_row_i64(r, "terminal_at", 0),
+            seen_through_seq: seen,
+            seen_rev: sql_row_i64(r, "seen_rev", 0),
+            seen_source: sql_row_str(r, "seen_source", ""),
+            seen_at: sql_row_i64(r, "seen_at", 0),
+            attention_unseen: latest > seen,
+        })
+    } catch { _ => .None }
+}
+
+// Returns (status, headers, body). Used by both idle dispatch and recover() while run_busy.
+pub fn attention_list_result(req: app.serve.Request, active_run: Option<Run> = .None) -> (u64, Vec<(str, str)>, str) needs { image.Native } {
+    let empty_hdrs: Vec<(str, str)> = []
+    if req.method != "GET" {
+        return (405, [("Allow", "GET")], openai_error("invalid_request_error", "method not allowed"))
+    }
+    let params = std.url.QueryParams.parse(req.query) catch {
+        _ => return (400, empty_hdrs, openai_error("invalid_request_error", "invalid query parameters"))
+    }
+    let kind = param_or(params, "kind").trim()
+    if kind != "unseen" && kind != "running" && kind != "input_required" {
+        return (400, empty_hdrs, openai_error("invalid_request_error", "kind must be unseen, running, or input_required"))
+    }
+    let limit: i64 = 200
+    let limit_raw = param_or(params, "limit").trim()
+    if !limit_raw.is_empty() {
+        let parsed = std.text.parse_i64(limit_raw) catch {
+            _ => return (400, empty_hdrs, openai_error("invalid_request_error", "limit must be between 1 and 500"))
+        }
+        if parsed <= 0 || parsed > 500 {
+            return (400, empty_hdrs, openai_error("invalid_request_error", "limit must be between 1 and 500"))
+        }
+        limit = parsed
+    }
+    let snap_ver: i64 = 0
+    let snap_raw = param_or(params, "snapshot_version").trim()
+    if !snap_raw.is_empty() {
+        let parsed = std.text.parse_i64(snap_raw) catch {
+            _ => return (400, empty_hdrs, openai_error("invalid_request_error", "snapshot_version must be positive"))
+        }
+        if parsed <= 0 {
+            return (400, empty_hdrs, openai_error("invalid_request_error", "snapshot_version must be positive"))
+        }
+        snap_ver = parsed
+    }
+    let raw_cursor = param_or(params, "cursor")
+    let cursor = match decode_attention_cursor(raw_cursor) {
+        .Ok(v) => v,
+        .Err(_) => return (409, empty_hdrs, openai_error("conflict_error", "attention snapshot changed; restart pagination")),
+    }
+    if !raw_cursor.is_empty() {
+        if kind == "unseen" && cursor.seq <= 0 {
+            return (409, empty_hdrs, openai_error("conflict_error", "attention snapshot changed; restart pagination"))
+        }
+        if kind == "running" && (cursor.started_at <= 0 || cursor.response_id.is_empty()) {
+            return (409, empty_hdrs, openai_error("conflict_error", "attention snapshot changed; restart pagination"))
+        }
+        if kind == "input_required" && (cursor.required_since <= 0 || cursor.response_id.is_empty()) {
+            return (409, empty_hdrs, openai_error("conflict_error", "attention snapshot changed; restart pagination"))
+        }
+    }
+
+    // Recover any expired leases before computing the snapshot so crashed runs never
+    // remain stuck in 'running'.
+    recover_expired_response_runs()
+
+    let store_id = match ensure_store_instance_id() {
+        .Ok(v) => move v,
+        .Err(_) => return (500, empty_hdrs, openai_error("server_error", "failed to read attention snapshot")),
+    }
+
+    // First read binding + current snapshot_version in a consistent read txn.
+    let probe = match sql_exec(false, [
+        SqlStmt { sql: "SELECT COALESCE(MAX(sequence), 0) AS ver FROM main.session_change_log" },
+    ]) {
+        .Ok(v) => move v,
+        .Err(_) => return (500, empty_hdrs, openai_error("server_error", "failed to read attention snapshot")),
+    }
+    let current_ver = first_row_i64(probe.results[0].rows_json, "ver", 0)
+    if snap_ver > 0 && current_ver != snap_ver {
+        return (409, empty_hdrs, openai_error("conflict_error", "attention snapshot changed; restart pagination"))
+    }
+
+    let lim_plus = limit + 1
+    let title_cols = "COALESCE(NULLIF(trim(s.name),''),NULLIF(trim(s.generated_short_title),''),NULLIF(trim(s.summary),''),'') AS short_title, COALESCE(NULLIF(trim(s.name),''),NULLIF(trim(s.generated_long_title),''),NULLIF(trim(s.generated_short_title),''),NULLIF(trim(s.summary),''),'') AS long_title"
+    let q_params: Vec<str> = []
+    let sql = ""
+    if kind == "unseen" {
+        let (own_clause, own_params) = ownership_sql(probe.bound, "s", 1)
+        for p in own_params { q_params.push(p.clone()) }
+        let next_p = q_params.len() + 1
+        let cur_clause = if cursor.seq > 0 {
+            q_params.push("${cursor.seq}")
+            " AND a.latest_attention_seq < ?${next_p}"
+        } else { "" }
+        let lim_p = q_params.len() + 1
+        q_params.push("$lim_plus")
+        sql = "SELECT a.session_id, COALESCE(s.number,0) AS session_number, a.response_id, a.outcome AS lifecycle_state, a.latest_attention_seq AS attention_seq, a.started_rev, a.final_rev, $title_cols, COALESCE(s.project_id,'') AS project_id, a.outcome, COALESCE(l.started_at,0) AS started_at, COALESCE(a.terminal_at,0) AS terminal_at, 0 AS lease_expires_at, 0 AS pending_interaction_count, '' AS pending_interaction_kinds, 0 AS interaction_required_since, 0 AS interaction_state_rev, a.seen_through_seq, a.seen_rev, COALESCE(a.seen_source,'') AS seen_source FROM main.session_attention a JOIN main.sessions s ON s.id=a.session_id LEFT JOIN main.serve_response_lifecycle l ON l.response_id=a.response_id WHERE a.latest_attention_seq > a.seen_through_seq AND COALESCE(s.archived,0)=0$own_clause$cur_clause ORDER BY a.latest_attention_seq DESC LIMIT ?${lim_p}"
+    } else if kind == "input_required" {
+        let (own_clause, own_params) = ownership_sql(probe.bound, "s", 1)
+        for p in own_params { q_params.push(p.clone()) }
+        let cur_clause = if cursor.required_since > 0 && !cursor.response_id.is_empty() {
+            let p1 = q_params.len() + 1
+            let p2 = q_params.len() + 2
+            q_params.push("${cursor.required_since}")
+            q_params.push(std.json.encode(cursor.response_id))
+            " AND (COALESCE(l.interaction_required_since, l.started_at) > ?${p1} OR (COALESCE(l.interaction_required_since, l.started_at) = ?${p1} AND l.response_id > ?${p2}))"
+        } else { "" }
+        let lim_p = q_params.len() + 1
+        q_params.push("$lim_plus")
+        sql = "SELECT l.session_id, COALESCE(s.number,0) AS session_number, l.response_id, l.state AS lifecycle_state, COALESCE(a.latest_attention_seq,0) AS attention_seq, l.started_rev, l.final_rev, $title_cols, COALESCE(s.project_id,'') AS project_id, '' AS outcome, l.started_at, 0 AS terminal_at, l.lease_expires_at, l.interaction_required_count AS pending_interaction_count, COALESCE(l.interaction_required_kinds,'') AS pending_interaction_kinds, COALESCE(l.interaction_required_since,0) AS interaction_required_since, l.interaction_state_rev, COALESCE(a.seen_through_seq,0) AS seen_through_seq, COALESCE(a.seen_rev,0) AS seen_rev, COALESCE(a.seen_source,'') AS seen_source FROM main.serve_response_lifecycle l JOIN main.sessions s ON s.id=l.session_id LEFT JOIN main.session_attention a ON a.session_id=l.session_id WHERE l.state='running' AND l.lease_expires_at + $RESPONSE_RUN_ORPHAN_GRACE_MS > $SQL_NOW_MS AND l.interaction_required_count > 0 AND COALESCE(s.archived,0)=0$own_clause$cur_clause ORDER BY COALESCE(l.interaction_required_since, l.started_at) ASC, l.response_id ASC LIMIT ?${lim_p}"
+    } else {
+        let (own_clause, own_params) = ownership_sql(probe.bound, "s", 1)
+        for p in own_params { q_params.push(p.clone()) }
+        let cur_clause = if cursor.started_at > 0 && !cursor.response_id.is_empty() {
+            let p1 = q_params.len() + 1
+            let p2 = q_params.len() + 2
+            q_params.push("${cursor.started_at}")
+            q_params.push(std.json.encode(cursor.response_id))
+            " AND (l.started_at > ?${p1} OR (l.started_at = ?${p1} AND l.response_id > ?${p2}))"
+        } else { "" }
+        let lim_p = q_params.len() + 1
+        q_params.push("$lim_plus")
+        sql = "SELECT l.session_id, COALESCE(s.number,0) AS session_number, l.response_id, l.state AS lifecycle_state, COALESCE(a.latest_attention_seq,0) AS attention_seq, l.started_rev, l.final_rev, $title_cols, COALESCE(s.project_id,'') AS project_id, '' AS outcome, l.started_at, 0 AS terminal_at, l.lease_expires_at, l.interaction_required_count AS pending_interaction_count, COALESCE(l.interaction_required_kinds,'') AS pending_interaction_kinds, COALESCE(l.interaction_required_since,0) AS interaction_required_since, l.interaction_state_rev, COALESCE(a.seen_through_seq,0) AS seen_through_seq, COALESCE(a.seen_rev,0) AS seen_rev, COALESCE(a.seen_source,'') AS seen_source FROM main.serve_response_lifecycle l JOIN main.sessions s ON s.id=l.session_id LEFT JOIN main.session_attention a ON a.session_id=l.session_id WHERE l.state='running' AND l.lease_expires_at + $RESPONSE_RUN_ORPHAN_GRACE_MS > $SQL_NOW_MS AND COALESCE(s.archived,0)=0$own_clause$cur_clause ORDER BY l.started_at ASC, l.response_id ASC LIMIT ?${lim_p}"
+    }
+
+    let data_batch = match sql_exec(false, [
+        SqlStmt { sql: "SELECT COALESCE(MAX(sequence), 0) AS ver FROM main.session_change_log" },
+        SqlStmt { sql, params_json: sql_params_json(q_params.view_of()) },
+    ]) {
+        .Ok(v) => move v,
+        .Err(_) => return (500, empty_hdrs, openai_error("server_error", "failed to read attention snapshot")),
+    }
+    let snapshot_ver = first_row_i64(data_batch.results[0].rows_json, "ver", 0)
+    if snap_ver > 0 && snapshot_ver != snap_ver {
+        return (409, empty_hdrs, openai_error("conflict_error", "attention snapshot changed; restart pagination"))
+    }
+    let rows = parse_attention_rows(data_batch.results[1].rows_json)
+
+    // For a fresh turn-1 session not yet persisted to sessions, project the live
+    // in-memory active run into kind=running (and input_required if approval pending)
+    // so clients polling /v1/attention during the first turn see it immediately.
+    if active_run is .Some(run) && run.status == "in_progress" && raw_cursor.is_empty() {
+        let already = false
+        for r in rows {
+            if r.response_id == run.slot.response { already = true; break }
+        }
+        if !already && (kind == "running" || (kind == "input_required" && run.pending.is_some())) {
+            let live = AttentionRow {
+                session_id: run.slot.id.clone(),
+                session_number: run.slot.number.to_i64(),
+                response_id: run.slot.response.clone(),
+                lifecycle_state: "running",
+                started_rev: run.started_rev,
+                started_at: run.slot.at.to_i64(),
+                lease_expires_at: run.slot.at.to_i64() + RESPONSE_RUN_LEASE_MS,
+                pending_interaction_count: if run.pending.is_some() { 1 } else { 0 },
+                pending_interaction_kinds_json: if run.pending.is_some() { "[\"approval\"]" } else { "" },
+            }
+            let merged: Vec<AttentionRow> = [move live]
+            for r in rows { merged.push(r.clone()) }
+            rows = move merged
+        }
+    }
+
+    let lim_u = limit.to_u64()
+    let has_more = rows.len() > lim_u
+    let take = if has_more { lim_u } else { rows.len() }
+    let next_cursor = ""
+    if has_more && take > 0 {
+        let last = rows[take - 1]
+        if kind == "unseen" {
+            next_cursor = encode_attention_cursor(AttentionCursor { seq: last.attention_seq })
+        } else if kind == "input_required" {
+            let rs = if last.interaction_required_since > 0 { last.interaction_required_since } else { last.started_at }
+            next_cursor = encode_attention_cursor(AttentionCursor { required_since: rs, response_id: last.response_id.clone() })
+        } else {
+            next_cursor = encode_attention_cursor(AttentionCursor { started_at: last.started_at, response_id: last.response_id.clone() })
+        }
+    }
+    let pv: u64 = if kind == "input_required" { 2 } else { 1 }
+    let etag = "\"attention-v$pv-$store_id-$snapshot_ver-$kind-$limit\""
+    let hdrs: Vec<(str, str)> = [
+        ("ETag", etag.clone()),
+        ("Cache-Control", "private, no-cache"),
+    ]
+    if raw_cursor.is_empty() && req.if_none_match == etag && active_run.is_none() {
+        return (304, move hdrs, "")
+    }
+    let body = "{\"protocol_version\":$pv,\"store_instance_id\":${std.json.encode(store_id)},\"snapshot_version\":$snapshot_ver,\"items\":["
+    let i: u64 = 0
+    while i < take {
+        if i > 0 { body.push(",") }
+        body.push(encode_attention_item_json(kind, rows[i]))
+        i += 1
+    }
+    body.push("]")
+    if !next_cursor.is_empty() { body.push(",\"next_cursor\":${std.json.encode(next_cursor)}") }
+    body.push(",\"has_more\":$has_more}")
+    hdrs.push(("Content-Type", "application/json; charset=utf-8"))
+    (200, move hdrs, move body)
+}
+
+pub fn handle_attention(req: app.serve.Request, active_run: Option<Run> = .None) needs { image.Native } {
+    let (code, hdrs, body) = attention_list_result(req, active_run)
+    if hdrs.is_empty() {
+        app.serve.send(code, body)
+    } else if code == 304 {
+        app.serve.send_raw(304, hdrs.view_of(), [])
+    } else {
+        app.serve.send_raw(code, hdrs.view_of(), std.bytes.of_str(body))
+    }
+}
+
+// MarkAttentionSeen / MarkAttentionUnseen: all validation, ownership, marker, and conflict
+// rules live here in Blood; write-time preconditions sit inside UPDATE ... WHERE.
+pub fn attention_write_result(req: app.serve.Request, raw_id: str, unseen: bool) -> (u64, str, str) needs { image.Native, std.sys.Clock } {
+    if req.method != "POST" {
+        return (405, "POST", openai_error("invalid_request_error", "method not allowed"))
+    }
+    if !is_json_content_type(req.content_type) {
+        return (415, "", openai_error("invalid_request_error", "Content-Type must be application/json"))
+    }
+    let (store_id, through_seq) = match (decode_attention_write_body(req.body) catch {
+        _ => .Err("store_instance_id and a positive through_seq are required")
+    }) {
+        .Ok(v) => v,
+        .Err(e) => return (400, "", openai_error("invalid_request_error", e)),
+    }
+    let current_store_id = match ensure_store_instance_id() {
+        .Ok(v) => move v,
+        .Err(_) => return (500, "", openai_error("server_error", "failed to acknowledge attention")),
+    }
+    if !unseen && store_id != current_store_id {
+        return (409, "", openai_error("conflict_error", "attention marker changed; reconcile authoritative session state"))
+    }
+    let is_num = false
+    let num: i64 = 0
+    if parse_positive_number(raw_id) is .Some(parsed) {
+        is_num = true
+        num = parsed
+    }
+
+    // Resolve selector (ID or numeric alias) with ownership check.
+    let probe = match sql_exec(false, [SqlStmt { sql: "SELECT 1 AS ok" }]) {
+        .Ok(v) => move v,
+        .Err(_) => return (500, "", openai_error("server_error", "failed to acknowledge attention")),
+    }
+    let (own_clause, own_params) = ownership_sql(probe.bound, "s", 2)
+    let find_params: Vec<str> = [if is_num { "$num" } else { std.json.encode(raw_id) }]
+    for p in own_params { find_params.push(p.clone()) }
+    let find_sql = if is_num {
+        "SELECT s.id FROM main.sessions s WHERE s.number=?1$own_clause LIMIT 1"
+    } else {
+        "SELECT s.id FROM main.sessions s WHERE s.id=?1$own_clause LIMIT 1"
+    }
+    let find_res = match sql_exec(false, [SqlStmt { sql: find_sql, params_json: sql_params_json(find_params.view_of()) }]) {
+        .Ok(v) => move v,
+        .Err(_) => return (500, "", openai_error("server_error", "failed to acknowledge attention")),
+    }
+    let sid = first_row_str(find_res.results[0].rows_json, "id")
+    if sid.is_empty() {
+        return (404, "", openai_error("not_found_error", "session not found"))
+    }
+    if store_id != current_store_id {
+        return (409, "", openai_error("conflict_error", "attention marker changed; reconcile authoritative session state"))
+    }
+
+    let sid_json = std.json.encode(sid)
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let (own_w, own_w_params) = ownership_sql(probe.bound, "s", 5)
+
+    if unseen {
+        // Unseen: reopen only the latest, already-acknowledged completion atomically.
+        let upd_params: Vec<str> = [sid_json.clone(), "$through_seq", "$now_ms", "1"]
+        for p in own_w_params { upd_params.push(p.clone()) }
+        let res = match sql_exec(true, [
+            SqlStmt {
+                sql: "SELECT s.id FROM main.sessions s WHERE s.id=?1$own_clause LIMIT 1",
+                params_json: sql_params_json({
+                    let fp: Vec<str> = [sid_json.clone()]
+                    for p in own_params { fp.push(p.clone()) }
+                    fp
+                }.view_of()),
+            },
+            SqlStmt {
+                sql: "UPDATE main.session_attention SET seen_through_seq = (SELECT COALESCE(MAX(attention_seq), 0) FROM main.serve_response_lifecycle WHERE session_id=?1 AND attention_seq < ?2), seen_rev = seen_rev + 1, seen_source = 'manual', seen_at = NULL, updated_at = ?3 WHERE session_id=?1 AND EXISTS(SELECT 1 FROM main.sessions s WHERE s.id=?1$own_w) AND ?4 = 1 AND ?2 > 0 AND ?2 = latest_attention_seq AND seen_through_seq >= ?2",
+                params_json: sql_params_json(upd_params.view_of()),
+            },
+            SqlStmt {
+                sql: "INSERT INTO main.session_change_log(kind, session_id, transcript_rev) SELECT 'session.attention_changed', session_id, final_rev FROM main.session_attention WHERE session_id=?1 AND changes() = 1",
+                params_json: "[$sid_json]",
+            },
+            SqlStmt {
+                sql: "SELECT session_id, latest_attention_seq, response_id, run_epoch, outcome, started_rev, final_rev, COALESCE(terminal_at,0) AS terminal_at, seen_through_seq, COALESCE(seen_at,0) AS seen_at, seen_rev, COALESCE(seen_source,'') AS seen_source FROM main.session_attention WHERE session_id=?1 LIMIT 1",
+                params_json: "[$sid_json]",
+            },
+        ]) {
+            .Ok(v) => move v,
+            .Err(_) => return (500, "", openai_error("server_error", "failed to acknowledge attention")),
+        }
+        if !rows_non_empty(res.results[0].rows_json) {
+            return (404, "", openai_error("not_found_error", "session not found"))
+        }
+        if res.results[1].changes != 1 {
+            return (409, "", openai_error("conflict_error", "attention marker changed; reconcile authoritative session state"))
+        }
+        let .Some(state) = parse_attention_state_row(res.results[3].rows_json, current_store_id) else {
+            return (500, "", openai_error("server_error", "failed to acknowledge attention"))
+        }
+        return (200, "", encode_attention_state_json(state))
+    }
+
+    // Seen: advance seen_through_seq atomically when through_seq is a valid unseen marker,
+    // or return 200 idempotently when already seen at >= through_seq.
+    let source = sanitize_attention_source(req.attention_source)
+    let src_json = std.json.encode(source)
+    let upd_params: Vec<str> = ["$through_seq", src_json, "$now_ms", sid_json.clone()]
+    for p in own_w_params { upd_params.push(p.clone()) }
+    let res = match sql_exec(true, [
+        SqlStmt {
+            sql: "SELECT s.id FROM main.sessions s WHERE s.id=?1$own_clause LIMIT 1",
+            params_json: sql_params_json({
+                let fp: Vec<str> = [sid_json.clone()]
+                for p in own_params { fp.push(p.clone()) }
+                fp
+            }.view_of()),
+        },
+        SqlStmt {
+            sql: "SELECT latest_attention_seq, seen_through_seq FROM main.session_attention WHERE session_id=?1 LIMIT 1",
+            params_json: "[$sid_json]",
+        },
+        SqlStmt {
+            sql: "UPDATE main.session_attention SET seen_through_seq=MAX(seen_through_seq, ?1), seen_rev=seen_rev+1, seen_source=?2, seen_at=?3, updated_at=?3 WHERE session_id=?4 AND EXISTS(SELECT 1 FROM main.sessions s WHERE s.id=?4$own_w) AND ?1 > seen_through_seq AND ?1 <= latest_attention_seq AND (?1 = latest_attention_seq OR EXISTS(SELECT 1 FROM main.serve_response_lifecycle l WHERE l.session_id=?4 AND l.attention_seq=?1))",
+            params_json: sql_params_json(upd_params.view_of()),
+        },
+        SqlStmt {
+            sql: "INSERT INTO main.session_change_log(kind, session_id, transcript_rev) SELECT 'session.attention_changed', session_id, final_rev FROM main.session_attention WHERE session_id=?1 AND changes() = 1",
+            params_json: "[$sid_json]",
+        },
+        SqlStmt {
+            sql: "SELECT session_id, latest_attention_seq, response_id, run_epoch, outcome, started_rev, final_rev, COALESCE(terminal_at,0) AS terminal_at, seen_through_seq, COALESCE(seen_at,0) AS seen_at, seen_rev, COALESCE(seen_source,'') AS seen_source FROM main.session_attention WHERE session_id=?1 LIMIT 1",
+            params_json: "[$sid_json]",
+        },
+    ]) {
+        .Ok(v) => move v,
+        .Err(_) => return (500, "", openai_error("server_error", "failed to acknowledge attention")),
+    }
+    if !rows_non_empty(res.results[0].rows_json) {
+        return (404, "", openai_error("not_found_error", "session not found"))
+    }
+    if !rows_non_empty(res.results[1].rows_json) {
+        return (409, "", openai_error("conflict_error", "attention marker changed; reconcile authoritative session state"))
+    }
+    let before_latest = first_row_i64(res.results[1].rows_json, "latest_attention_seq", 0)
+    let before_seen = first_row_i64(res.results[1].rows_json, "seen_through_seq", 0)
+    if res.results[2].changes == 0 {
+        if through_seq > before_latest || through_seq > before_seen {
+            return (409, "", openai_error("conflict_error", "attention marker changed; reconcile authoritative session state"))
+        }
+    }
+    let .Some(state) = parse_attention_state_row(res.results[4].rows_json, current_store_id) else {
+        return (500, "", openai_error("server_error", "failed to acknowledge attention"))
+    }
+    (200, "", encode_attention_state_json(state))
+}
+
+pub fn handle_attention_write(req: app.serve.Request, raw_id: str, unseen: bool) needs { image.Native, std.sys.Clock } {
+    let (code, allow, body) = attention_write_result(req, raw_id, unseen)
+    if code == 405 && !allow.is_empty() {
+        app.serve.send_allow(allow, body)
+    } else {
+        app.serve.send(code, body)
+    }
+}
+
+test "attention cursor round-trips unseen, running, and input_required forms" {
+    let c1 = encode_attention_cursor(AttentionCursor { seq: 42 })
+    let .Ok(d1) = decode_attention_cursor(c1) else { assert false; return }
+    assert d1.seq == 42 && d1.started_at == 0 && d1.response_id == ""
+
+    let c2 = encode_attention_cursor(AttentionCursor { started_at: 1700000000000, response_id: "resp_1" })
+    let .Ok(d2) = decode_attention_cursor(c2) else { assert false; return }
+    assert d2.started_at == 1700000000000 && d2.response_id == "resp_1"
+
+    assert decode_attention_cursor("not-valid-base64!!!").is_err()
+}
+
+test "decode_attention_write_body rejects unknown fields, non-positive seq, and empty store_id" {
+    let .Ok((sid, seq)) = (decode_attention_write_body(r#"{"store_instance_id":"store_1","through_seq":5}"#) catch { _ => .Err("") }) else { assert false; return }
+    assert sid == "store_1" && seq == 5
+    for bad in [
+        r#"{"store_instance_id":"store_1","through_seq":0}"#,
+        r#"{"store_instance_id":"","through_seq":5}"#,
+        r#"{"store_instance_id":"store_1","through_seq":5,"extra":1}"#,
+    ] {
+        let res = decode_attention_write_body(bad) catch { _ => .Err("bad") }
+        assert res.is_err()
+    }
+}
