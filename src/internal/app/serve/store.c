@@ -174,12 +174,19 @@ done:
     return result;
 }
 
-static json_t *list(void) {
-    json_t *rows = db_web_list(db);
+static int owned_search(const char *id, int allow_archived);
+
+static json_t *list(json_t *arg) {
+    json_t *rows = db_web_list_filtered(db, arg);
+    if (!rows)
+        return NULL;
+    int allow_archived = arg && (json_is_true(json_object_get(arg, "archived")) ||
+                                 (getstr(arg, "ids_json") && *getstr(arg, "ids_json")));
     for (size_t i = json_array_size(rows); i > 0; --i) {
         json_t *row = json_array_get(rows, i - 1);
         const char *id = getstr(row, "id");
-        if (!id || owned(id) != 1) {
+        int ok = id && (arg ? owned_search(id, allow_archived) : owned(id) == 1);
+        if (!ok) {
             json_array_remove(rows, i - 1);
         } else if (binding && json_object_set_new(row, "agent", json_string(bound("agent")))) {
             json_decref(rows);
@@ -521,7 +528,7 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
     json_t *v = NULL,
            *arg = len ? json_loadb((const char *)data, len, JSON_REJECT_DUPLICATES, NULL) : NULL;
     if (op == 1)
-        v = list();
+        v = list(arg);
     if (op == 2 && getstr(arg, "id"))
         v = load(getstr(arg, "id"));
     if (op == 3 && arg)
