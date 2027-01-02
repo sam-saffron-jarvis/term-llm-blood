@@ -213,13 +213,13 @@ needs { image.Native, std.sys.Clock } {
     .Ok(committed)
 }
 
-priv fn open_turn_profile(agents_state: app.serve.webagents.ServerAgents, selector: str) -> Result<app.serve.webagents.Profile, (u64, str)>
+priv fn open_turn_profile(agents_state: app.serve.webagents.ServerAgents, selector: str, ws: TurnWorkspace) -> Result<app.serve.webagents.Profile, (u64, str)>
 needs { classify.transport.Native, agents.profile.Native, mcp.Native, config.Yaml, image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Tty, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Poll, std.os.Libc } {
-    let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg, selector, agents_state.provider_flag, false) {
+    let selected = match app.serve.webagents.profile_resolve(agents_state.canonical_cfg, selector, agents_state.provider_flag, false, ws.dir) {
         .Ok(v) => move v,
         .Err(e) => return .Err((400, e)),
     }
-    selected.tools = match app.serve.webagents.tools_open(selected.names, agents_state.config_file, agents_state.read_dir, selected.provider, selected.model, selected.cfg.base_url) {
+    selected.tools = match app.serve.webagents.tools_open(selected.names, agents_state.config_file, agents_state.read_dir, selected.provider, selected.model, selected.cfg.base_url, ws.dir, ws.is_managed_worktree) {
         .Ok(v) => move v,
         .Err(e) => return .Err((500, e)),
     }
@@ -345,6 +345,10 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
 priv fn post_input(req: app.serve.Request, mut input: Input, mut chat: Chat, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs, accept_202: bool)
 needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     let pinned = agents_state.pinned.is_some()
+    let turn_ws = match resolve_turn_workspace(chat, pinned) {
+        .Ok(v) => move v,
+        .Err((code, msg)) => { error(code, msg); return },
+    }
     let dynamic_host = false
     defer { if dynamic_host { let _ = mcp.Native.local_close() } }
     let profile: Option<app.serve.webagents.Profile> = if pinned {
@@ -363,7 +367,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             chat.agent.clone()
         }
         if selector.is_empty() { .None } else {
-            match open_turn_profile(agents_state, selector) {
+            match open_turn_profile(agents_state, selector, turn_ws) {
                 .Ok(selected) => { dynamic_host = true; .Some(move selected) },
                 .Err((code, msg)) => { error(code, msg); return },
             }
@@ -380,6 +384,8 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             chat.root = if pinned { p.root.clone() } else { "" }
             chat.workspace = workspace.clone()
         }
+    } else if !pinned && profile.is_some() {
+        chat.workspace = workspace.clone()
     }
     if (pinned && !app.serve.webagents.profile_binding(profile,chat.agent,chat.root)) || workspace != chat.workspace {
         error(409,"Session belongs to another agent or workspace"); return

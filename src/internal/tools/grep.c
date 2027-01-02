@@ -492,8 +492,8 @@ TOOL_HANDLER(grep) {
 #else
 #define GREP_EXCLUDE "--glob"
 #endif
-    argv[n++] = GREP_EXCLUDE "=!**/" GREP_PROTECTED;
-    argv[n++] = GREP_EXCLUDE "=!**/" GREP_PROTECTED "/**";
+    argv[n++] = tool_workspace_chat_bound() ? GREP_EXCLUDE "=!**/{.git,.ssh,.gnupg,.aws,.config/term-llm,.local/state/term-llm}" : GREP_EXCLUDE "=!**/" GREP_PROTECTED;
+    argv[n++] = tool_workspace_chat_bound() ? GREP_EXCLUDE "=!**/{.git,.ssh,.gnupg,.aws,.config/term-llm,.local/state/term-llm}/**" : GREP_EXCLUDE "=!**/" GREP_PROTECTED "/**";
 #undef GREP_PROTECTED
 #undef GREP_EXCLUDE
     size_t options_end = n;
@@ -509,7 +509,6 @@ TOOL_HANDLER(grep) {
     argv[n] = NULL;
 
     char cwd[PATH_MAX], workdir[PATH_MAX];
-    const char *base = getcwd(cwd, sizeof cwd);
     const char *dir = root;
     if (S_ISREG(st.st_mode)) {
         strcpy(workdir, root);
@@ -517,6 +516,7 @@ TOOL_HANDLER(grep) {
         slash[slash == workdir ? 1 : 0] = '\0';
         dir = workdir;
     }
+    const char *base = tool_workspace_chat_bound() ? dir : getcwd(cwd, sizeof cwd);
     bool fallback = false;
     struct timespec begin;
     bool timed = clock_gettime(CLOCK_MONOTONIC, &begin) == 0;

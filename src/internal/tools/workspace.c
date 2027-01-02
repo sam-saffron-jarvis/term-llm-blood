@@ -101,8 +101,8 @@ static bool protected(const char *path, bool writing)
         if (protected_tree(path, trees[i])) return true;
     const char *p = path;
     while ((p = strchr(p, '/'))) {
-        if (protected_tree(p, "/.config/term-llm") || protected_tree(p, "/.local/share/term-llm") ||
-            protected_tree(p, "/.local/state/term-llm")) return true;
+        if (protected_tree(p, "/.config/term-llm") || protected_tree(p, "/.local/state/term-llm") ||
+            (protected_tree(p, "/.local/share/term-llm") && !(chat_bound && primary.path && within(path, primary.path)))) return true;
         ++p;
     }
     return (writing && component(path, ".git")) || component(path, ".ssh") ||
