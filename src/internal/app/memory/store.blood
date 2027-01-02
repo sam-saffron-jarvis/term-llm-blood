@@ -358,14 +358,39 @@ priv fn decode_fragment(row: std.json.Cursor) -> Fragment {
 
 pub fn list_fragments(db: str, agent: str) -> Result<Vec<Fragment>, str> needs { SqlNative } {
     let ag = agent.trim()
-    let sql = if ag.is_empty() {
-        "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments ORDER BY updated_at DESC, path ASC"
-    } else {
-        "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments WHERE agent = ?1 ORDER BY updated_at DESC, path ASC"
+    let all: Vec<Fragment> = []
+    let last_rowid: i64 = 0
+    let page_limit: i64 = 200
+    while true {
+        let sql = if ag.is_empty() {
+            "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2"
+        } else {
+            "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments WHERE agent = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3"
+        }
+        let params = if ag.is_empty() {
+            "[$last_rowid,$page_limit]"
+        } else {
+            "[${std.json.encode(ag)},$last_rowid,$page_limit]"
+        }
+        let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }], 4 * 1024 * 1024)?
+        let page = (decode_fragments_json(res[0].rows_json) catch { _ => return .Err("decode fragments failed") })?
+        if page.is_empty() { break }
+        let page_len = page.len().to_i64()
+        last_rowid = page[page.len() - 1].rowid
+        for f in page { all.push(f.clone()) }
+        if page_len < page_limit { break }
     }
-    let params = if ag.is_empty() { "[]" } else { "[${std.json.encode(ag)}]" }
-    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
-    decode_fragments_json(res[0].rows_json) catch { _ => .Err("decode fragments failed") }
+    // Preserve Go's ORDER BY path ASC ordering.
+    for i in 1..all.len() {
+        let cur = all[i].clone()
+        let j = i
+        while j > 0 && all[j - 1].path > cur.path {
+            all[j] = all[j - 1].clone()
+            j -= 1
+        }
+        all[j] = move cur
+    }
+    .Ok(move all)
 }
 
 priv fn decode_fragments_json(raw: str) -> Result<Vec<Fragment>, str> fails { std.json.Bad } {
@@ -716,18 +741,29 @@ pub fn search_images(db: str, query: str, agent: str, limit: i64) -> Result<Vec<
 }
 
 pub fn list_images_since(db: str, agent: str, since_rfc3339: str) -> Result<Vec<ImageRecord>, str> needs { SqlNative } {
-    let sql = if since_rfc3339.is_empty() {
-        "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images WHERE agent = ?1 ORDER BY created_at ASC, id ASC"
-    } else {
-        "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images WHERE agent = ?1 AND created_at > ?2 ORDER BY created_at ASC, id ASC"
+    let all: Vec<ImageRecord> = []
+    let offset: i64 = 0
+    let page_limit: i64 = 200
+    while true {
+        let sql = if since_rfc3339.is_empty() {
+            "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images WHERE agent = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2 OFFSET ?3"
+        } else {
+            "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images WHERE agent = ?1 AND created_at > ?2 ORDER BY created_at ASC, id ASC LIMIT ?3 OFFSET ?4"
+        }
+        let params = if since_rfc3339.is_empty() {
+            "[${std.json.encode(agent)},$page_limit,$offset]"
+        } else {
+            "[${std.json.encode(agent)},${std.json.encode(since_rfc3339)},$page_limit,$offset]"
+        }
+        let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }], 4 * 1024 * 1024)?
+        let page = (decode_images_json(res[0].rows_json) catch { _ => return .Err("decode images failed") })?
+        if page.is_empty() { break }
+        let page_len = page.len().to_i64()
+        for img in page { all.push(img.clone()) }
+        offset += page_len
+        if page_len < page_limit { break }
     }
-    let params = if since_rfc3339.is_empty() {
-        "[${std.json.encode(agent)}]"
-    } else {
-        "[${std.json.encode(agent)},${std.json.encode(since_rfc3339)}]"
-    }
-    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
-    decode_images_json(res[0].rows_json) catch { _ => .Err("decode images failed") }
+    .Ok(move all)
 }
 
 priv fn decode_images_json(raw: str) -> Result<Vec<ImageRecord>, str> fails { std.json.Bad } {
@@ -877,9 +913,20 @@ pub fn session_list_sources(db: str, agent: str) -> Result<Vec<SessionSummary>, 
     let has_gst = session_has_column(db, "sessions", "generated_short_title")
     let gst_expr = if has_gst { "COALESCE(generated_short_title, '')" } else { "''" }
     let ag = agent.trim()
-    let sql = "SELECT id, COALESCE(number, 0) AS number, COALESCE(name, '') AS name, $glt_expr AS generated_long_title, $gst_expr AS generated_short_title, COALESCE(summary, '') AS summary, COALESCE(agent, '') AS agent, COALESCE(status, 'active') AS status, COALESCE(mode, 'chat') AS mode, $origin_expr AS origin, COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, COALESCE(tags, '') AS tags, COALESCE(parent_id, '') AS parent_id, $sub_expr AS is_subagent, COALESCE(message_count, 0) AS message_count, COALESCE(created_at, '') AS created_at, COALESCE(updated_at, '') AS updated_at FROM sessions WHERE status IN ('complete', 'active') AND (?1 = '' OR agent = ?1) ORDER BY number DESC, updated_at DESC"
-    let res = sql_batch(db, "session_ro", [SqlStmt { sql, params_json: "[${std.json.encode(ag)}]" }])?
-    decode_sessions_json(res[0].rows_json) catch { _ => .Err("decode sessions failed") }
+    let all: Vec<SessionSummary> = []
+    let offset: i64 = 0
+    let page_limit: i64 = 500
+    while true {
+        let sql = "SELECT id, COALESCE(number, 0) AS number, COALESCE(name, '') AS name, $glt_expr AS generated_long_title, $gst_expr AS generated_short_title, COALESCE(summary, '') AS summary, COALESCE(agent, '') AS agent, COALESCE(status, 'active') AS status, COALESCE(mode, 'chat') AS mode, $origin_expr AS origin, COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, COALESCE(tags, '') AS tags, COALESCE(parent_id, '') AS parent_id, $sub_expr AS is_subagent, COALESCE(message_count, 0) AS message_count, COALESCE(created_at, '') AS created_at, COALESCE(updated_at, '') AS updated_at FROM sessions WHERE status IN ('complete', 'active') AND (?1 = '' OR agent = ?1) ORDER BY number DESC, updated_at DESC LIMIT ?2 OFFSET ?3"
+        let res = sql_batch(db, "session_ro", [SqlStmt { sql, params_json: "[${std.json.encode(ag)},$page_limit,$offset]" }], 4 * 1024 * 1024)?
+        let page = (decode_sessions_json(res[0].rows_json) catch { _ => return .Err("decode sessions failed") })?
+        if page.is_empty() { break }
+        let page_len = page.len().to_i64()
+        for s in page { all.push(s.clone()) }
+        offset += page_len
+        if page_len < page_limit { break }
+    }
+    .Ok(move all)
 }
 
 priv fn decode_sessions_json(raw: str) -> Result<Vec<SessionSummary>, str> fails { std.json.Bad } {
@@ -912,19 +959,31 @@ priv fn decode_sessions_json(raw: str) -> Result<Vec<SessionSummary>, str> fails
 
 pub fn session_max_sequences(db: str) -> Result<Map<str, i64>, str> needs { SqlNative } {
     if !session_has_table(db, "messages") { return .Ok(Map.new()) }
-    let res = sql_batch(db, "session_ro", [SqlStmt {
-        sql: "SELECT session_id, MAX(sequence) AS max_seq FROM messages GROUP BY session_id",
-        params_json: "[]",
-    }])?
-    decode_max_seqs_json(res[0].rows_json) catch { _ => .Err("decode max message sequences failed") }
+    let out: Map<str, i64> = Map.new()
+    let last_sid = ""
+    let page_limit: i64 = 2000
+    while true {
+        let res = sql_batch(db, "session_ro", [SqlStmt {
+            sql: "SELECT session_id, MAX(sequence) AS max_seq FROM messages WHERE session_id > ?1 GROUP BY session_id ORDER BY session_id ASC LIMIT ?2",
+            params_json: "[${std.json.encode(last_sid)},$page_limit]",
+        }], 4 * 1024 * 1024)?
+        let page = (decode_max_seqs_list(res[0].rows_json) catch { _ => return .Err("decode max message sequences failed") })?
+        if page.is_empty() { break }
+        let page_len = page.len().to_i64()
+        last_sid = page[page.len() - 1].0.clone()
+        for (sid, seq) in page {
+            if !sid.is_empty() { out.insert(sid.clone(), seq) }
+        }
+        if page_len < page_limit { break }
+    }
+    .Ok(move out)
 }
 
-priv fn decode_max_seqs_json(raw: str) -> Result<Map<str, i64>, str> fails { std.json.Bad } {
+priv fn decode_max_seqs_list(raw: str) -> Result<Vec<(str, i64)>, str> fails { std.json.Bad } {
     let cur = std.json.Cursor.new(raw)
-    let out: Map<str, i64> = Map.new()
+    let out: Vec<(str, i64)> = []
     while (cur.next_elem()?) is .Some(row) {
-        let sid = json_str_or(row, "session_id")
-        if !sid.is_empty() { out.insert(sid, json_i64_or(row, "max_seq", -1)) }
+        out.push((json_str_or(row, "session_id"), json_i64_or(row, "max_seq", -1)))
     }
     .Ok(move out)
 }
