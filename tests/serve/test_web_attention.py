@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """GET /v1/attention, POST /v1/sessions/{id}/attention/{seen,unseen}, and sidebar/status attention state."""
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import http.client
 import json
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
+import threading
 import time
 
 from web_fixture import Web
@@ -273,6 +277,194 @@ def main():
         assert st == 200
         sb_by_id = {s["id"]: s for s in json.loads(body)["recent_sessions"]}
         assert sb_by_id["s-unseen-2"]["attention_unseen"] is True and sb_by_id["s-unseen-2"]["seen_source"] == "manual"
+
+    # 8. Real turn lifecycle end-to-end + expired lease recovery across restart:
+    #    running during slow stream -> unseen on completion -> disappears when marked seen ->
+    #    stays seen across server restart (and crashed expired running row recovers to orphaned unseen) ->
+    #    second turn on same session goes running -> unseen.
+    turn_started = threading.Event()
+    turn_release = threading.Event()
+
+    class FakeLLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            first = json.dumps({
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello "}, "finish_reason": None}],
+            })
+            self.wfile.write(f"data: {first}\n\n".encode())
+            self.wfile.flush()
+            turn_started.set()
+            turn_release.wait(timeout=10)
+            second = json.dumps({
+                "id": "chatcmpl-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "world!"}, "finish_reason": "stop"}],
+            })
+            self.wfile.write(f"data: {second}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    llm_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeLLMHandler)
+    llm_port = llm_srv.server_address[1]
+    llm_thread = threading.Thread(target=llm_srv.serve_forever, daemon=True)
+    llm_thread.start()
+
+    try:
+        with tempfile.TemporaryDirectory() as shared_xdg:
+            w2 = Web(binary, "--token", token, auth=True, base_url=f"http://127.0.0.1:{llm_port}/v1")
+            w2.env["XDG_DATA_HOME"] = shared_xdg
+
+            def run_streaming_turn(web_inst, prompt, session_id="", client_id=""):
+                result = {}
+
+                def worker():
+                    conn = http.client.HTTPConnection("127.0.0.1", web_inst.port, timeout=15)
+                    try:
+                        hdrs = {**jauth, "Accept": "text/event-stream"}
+                        if session_id:
+                            hdrs["X-Term-LLM-Session-ID"] = session_id
+                        payload = {"input": prompt, "stream": True}
+                        if client_id:
+                            payload["client_message_id"] = client_id
+                        conn.request("POST", "/ui/v1/responses", json.dumps(payload).encode(), hdrs)
+                        resp = conn.getresponse()
+                        result["status"] = resp.status
+                        result["sid"] = resp.getheader("X-Session-ID") or resp.getheader("X-Term-LLM-Session-ID") or session_id
+                        result["body"] = resp.read()
+                    finally:
+                        conn.close()
+
+                t = threading.Thread(target=worker)
+                t.start()
+                return t, result
+
+            with w2:
+                turn_started.clear()
+                turn_release.clear()
+                t1, res1 = run_streaming_turn(w2, "First real prompt", client_id="c-real-1")
+                assert turn_started.wait(timeout=10), "turn 1 did not reach fake LLM"
+
+                # Poll /v1/attention?kind=running while turn 1 is actively streaming.
+                seen_running = []
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    st, _, body = w2.get("/ui/v1/attention?kind=running", headers=auth)
+                    if st == 200:
+                        seen_running = json.loads(body)["items"]
+                        if seen_running:
+                            break
+                    time.sleep(0.05)
+                assert len(seen_running) == 1 and seen_running[0]["lifecycle_state"] == "running", seen_running
+                real_sid = seen_running[0]["session_id"]
+
+                # Let turn 1 complete.
+                turn_release.set()
+                t1.join(timeout=10)
+                assert not t1.is_alive() and res1.get("status") == 200, res1
+
+                # Turn 1 must leave kind=running and appear in kind=unseen.
+                st, _, body = w2.get("/ui/v1/attention?kind=running", headers=auth)
+                assert st == 200 and json.loads(body)["items"] == [], body
+                st, _, body = w2.get("/ui/v1/attention?kind=unseen", headers=auth)
+                assert st == 200
+                unseen1 = json.loads(body)
+                assert len(unseen1["items"]) == 1, unseen1
+                it1 = unseen1["items"][0]
+                assert it1["session_id"] == real_sid and it1["outcome"] == "completed" and it1["attention_seq"] > 0, it1
+                store_id2 = unseen1["store_instance_id"]
+                seq1 = it1["attention_seq"]
+
+                # Mark turn 1 seen -> disappears from kind=unseen.
+                st, _, body = w2.request(
+                    "POST", f"/ui/v1/sessions/{real_sid}/attention/seen",
+                    json.dumps({"store_instance_id": store_id2, "through_seq": seq1}).encode(), jauth,
+                )
+                assert st == 200 and json.loads(body)["attention_unseen"] is False, (st, body)
+                st, _, body = w2.get("/ui/v1/attention?kind=unseen", headers=auth)
+                assert st == 200 and json.loads(body)["items"] == [], body
+
+            # Simulate a crashed server leaving an expired state='running' row in sessions.db
+            # right before restart.
+            shared_db = Path(shared_xdg) / "term-llm" / "sessions.db"
+            now_ms = int(time.time() * 1000)
+            with sqlite3.connect(shared_db) as db:
+                db.execute(
+                    "INSERT INTO sessions(id,number,name,summary,provider,provider_key,model,mode,origin,status,created_at,updated_at,last_message_at,user_turns,transcript_rev) "
+                    "VALUES('s-crashed',20,'Crashed Chat','Crashed Chat','ollama','ollama','tiny','chat','web','active',datetime('now'),datetime('now'),datetime('now'),1,2)"
+                )
+                db.execute(
+                    "INSERT INTO serve_response_lifecycle(response_id,session_id,run_epoch,state,owner_instance_id,fencing_token,lease_expires_at,started_rev,final_rev,durable_output_count,attention_seq,started_at,updated_at) "
+                    "VALUES('resp_crashed','s-crashed',1,'running','dead-owner',999,?,2,2,0,0,?,?)",
+                    (now_ms - 60000, now_ms - 120000, now_ms - 60000),
+                )
+                db.commit()
+
+            # Restart a brand-new server process pointing at the SAME shared_xdg / sessions.db.
+            w3 = Web(binary, "--token", token, auth=True, base_url=f"http://127.0.0.1:{llm_port}/v1")
+            w3.env["XDG_DATA_HOME"] = shared_xdg
+            with w3:
+                # 1) real_sid stays seen after restart!
+                # 2) s-crashed is recovered from expired running -> orphaned unseen (never stuck active_run)!
+                deadline = time.monotonic() + 3
+                running_items = None
+                while time.monotonic() < deadline:
+                    st, _, body = w3.get("/ui/v1/attention?kind=running", headers=auth)
+                    assert st == 200, (st, body)
+                    running_items = json.loads(body)["items"]
+                    if running_items == []:
+                        break
+                    time.sleep(0.05)
+                assert running_items == [], running_items
+
+                st, _, body = w3.get("/ui/v1/attention?kind=unseen", headers=auth)
+                assert st == 200
+                u_after = json.loads(body)
+                assert u_after["store_instance_id"] == store_id2, u_after
+                u_ids = {it["session_id"]: it for it in u_after["items"]}
+                assert real_sid not in u_ids, u_ids
+                assert "s-crashed" in u_ids and u_ids["s-crashed"]["outcome"] == "orphaned", u_ids
+
+                st, _, body = w3.get("/ui/v1/sessions/status", headers=auth)
+                assert st == 200
+                st_map = {s["id"]: s for s in json.loads(body)["sessions"]}
+                assert "s-crashed" in st_map and not st_map["s-crashed"].get("active_run", False), st_map["s-crashed"]
+
+                # Turn 2 on the existing persisted session: durable running row -> unseen on completion.
+                turn_started.clear()
+                turn_release.clear()
+                t2, res2 = run_streaming_turn(w3, "Second real prompt", session_id=real_sid, client_id="c-real-2")
+                assert turn_started.wait(timeout=10), "turn 2 did not reach fake LLM"
+                running2 = []
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    st, _, body = w3.get("/ui/v1/attention?kind=running", headers=auth)
+                    if st == 200:
+                        running2 = json.loads(body)["items"]
+                        if running2:
+                            break
+                    time.sleep(0.05)
+                assert len(running2) == 1 and running2[0]["session_id"] == real_sid and running2[0]["lifecycle_state"] == "running", running2
+                turn_release.set()
+                t2.join(timeout=10)
+                assert not t2.is_alive() and res2.get("status") == 200, res2
+
+                st, _, body = w3.get("/ui/v1/attention?kind=unseen", headers=auth)
+                assert st == 200
+                unseen2 = {it["session_id"]: it for it in json.loads(body)["items"]}
+                assert real_sid in unseen2 and unseen2[real_sid]["attention_seq"] > seq1, unseen2
+    finally:
+        llm_srv.shutdown()
+        llm_srv.server_close()
 
 
 if __name__ == "__main__":

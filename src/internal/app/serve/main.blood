@@ -93,7 +93,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         return
     }
     if req.path == "/v1/attention" {
-        app.serve.sessions.handle_attention(req)
+        app.serve.sessions.handle_attention(req, runs.active)
         return
     }
     if req.path == "/v1/sessions/pinned-order" {
@@ -161,6 +161,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
             return
         }
         app.serve.sessions.post(req,name,model,cfg,path,agents_state,mut runs)
+        app.serve.sessions.finalize_recent_attention(mut runs)
         return
     }
     send(405, app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
@@ -345,6 +346,10 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         if image.Native.js(0,std.bytes.of_str(file),mut init.slice_mut(0,1)) != 1 { return cmd.cli_error("cannot open private scheduler; check storage and active instances") }
     }
     if opts.web && !app.serve.sessions.open_store(cfg.sessions_enabled,profile,cfg.sessions_path) { return cmd.cli_error("cannot open session history database") }
+    if opts.web {
+        let _ = app.serve.sessions.ensure_store_instance_id()
+        app.serve.sessions.recover_expired_response_runs()
+    }
     if profile is .Some(pinned) && !service_endpoint.is_empty() {
         // This runtime-only mode does not set WebConfig.jobs and does not
         // expose any of the public routes or the program runner.
@@ -374,12 +379,19 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         guardian_available,
         response_timeout_ns,
     }
+    let idle_ticks: u64 = 0
     loop {
         let n = image.Native.web_next(mut buf.slice_mut(0,buf.len()))
         if n == 0 { return cmd.cli_error("web listener closed") }
         // Ordinary requests may keep resetting the transport's idle timer.
         if opts.web { app.serve.sessions.prune(mut runs,std.sys.Clock.now()) }
-        if n == std.u64.MAX { continue }
+        if n == std.u64.MAX {
+            idle_ticks += 1
+            if opts.web && (idle_ticks % 5) == 0 {
+                app.serve.sessions.recover_expired_response_runs()
+            }
+            continue
+        }
         let text = buf.to_str_range(0,n) catch { _ => { send(400,"{}"); continue } }
         let req = std.json.decode<Request>(text) catch { _ => { send(400,"{}"); continue } }
         if api {

@@ -432,9 +432,8 @@ static int selected_bootstrap(const struct evkeyvalq *fields){
     return seen==15;
 }
 
-// The embedded client awaits these reads before it can select a session.
-// Projects and author filtering are not advertised by the native web server.
 static int startup_read(const char *path,const char *query,const char *sid){
+    if(!strcmp(path,"/v1/attention")||!strcmp(path,"/v1/sidebar")||!strcmp(path,"/v1/sessions/status"))return 1;
     if(!query||!*query)return !strcmp(path,"/v1/capabilities")||!strcmp(path,"/v1/providers");
     return !sid && !strcmp(path,"/v1/sessions") &&
         (!strcmp(query,"filter=sidebar&limit=30&include_archived=0") ||

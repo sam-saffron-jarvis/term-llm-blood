@@ -522,16 +522,29 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = search_op((int)(op - 7), arg);
     if (op >= 11 && op <= 14 && arg)
         v = mutate_op((int)(op - 10), arg);
-    if (op == 15 && arg)
-        v = db_web_attention_list(db, arg, binding);
-    if (op == 16 && arg)
-        v = db_web_attention_write(db, arg, binding);
     if (op >= 17 && op <= 19 && arg)
         v = db_web_push_sub(db, (int)(op - 16), arg);
     if (op == 20 && arg)
         v = db_web_push_presence(db, arg);
     if (op == 25 && arg)
         v = db_web_session_workspace(db, arg, binding);
+    if (op == 26 && arg) {
+        json_t *stmts = json_object_get(arg, "stmts");
+        int write = json_is_true(json_object_get(arg, "write"));
+        if (json_is_array(stmts) && execute(write ? "BEGIN IMMEDIATE" : "BEGIN")) {
+            char errbuf[512] = "";
+            json_t *res = db_sql_batch(db, stmts, errbuf, sizeof errbuf);
+            if (res && execute(write ? "COMMIT" : "ROLLBACK")) {
+                v = json_pack("{s:b,s:o,s:{s:b,s:s,s:s,s:s}}", "ok", 1, "results", res,
+                              "bound", "active", binding != NULL, "agent", bound("agent"),
+                              "root", bound("root"), "workspace", bound("workspace"));
+            } else {
+                json_decref(res);
+                execute("ROLLBACK");
+                v = json_pack("{s:b,s:s}", "ok", 0, "error", *errbuf ? errbuf : "sqlite batch failed");
+            }
+        }
+    }
     json_decref(arg);
     if (!v)
         return 0;
