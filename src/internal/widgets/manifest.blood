@@ -1,0 +1,271 @@
+namespace widgets
+
+// Widget manifest discovery and validation.
+// Go: internal/widgets/manifest.go.
+
+pub struct Manifest {
+    title: str = "",
+    command: Vec<str> = [],
+    mount: str = "",
+    description: str = "",
+    id: str = "",
+    dir: str = "",
+}
+
+pub fn placeholder_mode(m: Manifest) -> Result<str, str> {
+    let has_socket = false
+    let has_port = false
+    for arg in m.command {
+        if arg.contains("$$SOCKET") { has_socket = true }
+        if arg.contains("$$PORT") { has_port = true }
+    }
+    if has_socket && has_port {
+        return .Err("command must contain $$SOCKET or $$PORT, not both")
+    }
+    if !has_socket && !has_port {
+        return .Err("command must contain exactly one of $$SOCKET or $$PORT")
+    }
+    if has_socket { .Ok("socket") } else { .Ok("port") }
+}
+
+priv fn replace_all_str(s: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() { return s.clone() }
+    let out = ""
+    let rest = s.clone()
+    loop {
+        let .Ok(pos) = (try rest.find(needle)) else {
+            out.push(rest)
+            break
+        }
+        out.push(rest[0..pos])
+        out.push(replacement)
+        rest = rest[pos + needle.len()..].clone()
+    }
+    out
+}
+
+pub fn subst_args(argv: [str], placeholder: str, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in argv {
+        out.push(replace_all_str(a, placeholder, value))
+    }
+    out
+}
+
+pub fn valid_mount(mount: str) -> bool {
+    if mount.is_empty() || mount.len() > 64 { return false }
+    let first = std.text.byte(mount, 0)
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+        return false
+    }
+    let i: u64 = 1
+    while i < mount.len() {
+        let b = std.text.byte(mount, i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn yaml_is_blank(text: str) -> bool {
+    for line in std.text.split(text, "\n") {
+        let t = line.trim()
+        if !t.is_empty() && !t.starts_with("#") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_scalar_to_str(val: std.json.Cursor) -> Result<str, str> {
+    try {
+        match val.kind()? {
+            .Str => .Ok(val.as_str()?),
+            .Number => {
+                let raw = std.text.from_utf8_slice(val.raw()?) catch { _ => return .Err("invalid scalar") }
+                .Ok(raw.trim().clone())
+            },
+            .Bool => .Ok(if val.as_bool()? { "true" } else { "false" }),
+            .Null => .Ok(""),
+            _ => .Err("expected scalar value"),
+        }
+    } catch { _ => .Err("invalid YAML value") }
+}
+
+pub fn parse_manifest_yaml(text: str) -> Result<Manifest, str> needs { agents.profile.Native } {
+    if yaml_is_blank(text) { return .Ok(Manifest {}) }
+    let json = match agents.profile.bundle_yaml("agent", text) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(e),
+    }
+    let m = Manifest {}
+    try {
+        let root = std.json.Cursor.new(json)
+        if root.kind()? != .Object { return .Err("widget.yaml must be a YAML mapping") }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            if val.kind()? == .Null { continue }
+            match key {
+                "title" => {
+                    match json_scalar_to_str(val) {
+                        .Ok(s) => { m.title = move s },
+                        .Err(e) => return .Err(e),
+                    }
+                },
+                "mount" => {
+                    match json_scalar_to_str(val) {
+                        .Ok(s) => { m.mount = move s },
+                        .Err(e) => return .Err(e),
+                    }
+                },
+                "description" => {
+                    match json_scalar_to_str(val) {
+                        .Ok(s) => { m.description = move s },
+                        .Err(e) => return .Err(e),
+                    }
+                },
+                "command" => {
+                    if val.kind()? != .Array { return .Err("command must be a list of strings") }
+                    while (val.next_elem()?) is .Some(el) {
+                        match json_scalar_to_str(el) {
+                            .Ok(s) => m.command.push(move s),
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    } catch { _ => return .Err("invalid widget.yaml structure") }
+    .Ok(move m)
+}
+
+pub fn validate_manifest(mut m: Manifest) -> Result<(), str> {
+    if m.title.trim().is_empty() {
+        return .Err("title is required")
+    }
+    if m.command.is_empty() {
+        return .Err("command is required and must be non-empty")
+    }
+    if m.mount.is_empty() {
+        m.mount = m.id.clone()
+    }
+    if m.mount.contains("/") {
+        return .Err("mount ${std.json.encode(m.mount)} must not contain a slash")
+    }
+    if !valid_mount(m.mount) {
+        return .Err("mount ${std.json.encode(m.mount)} does not match required pattern ^[a-z0-9][a-z0-9-]{0,63}$")
+    }
+    match placeholder_mode(m) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn sort_dir_names(mut names: Vec<str>) {
+    let i: u64 = 1
+    while i < names.len() {
+        let j = i
+        while j > 0 && names[j - 1] > names[j] {
+            let tmp = names[j - 1].clone()
+            names[j - 1] = names[j].clone()
+            names[j] = move tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn io_err_msg(err: std.sys.IoError) -> str {
+    if err.path.is_empty() { "${err.kind}" } else { "${err.kind}: ${err.path}" }
+}
+
+pub fn scan_dir(widgets_dir: str) -> (Vec<Manifest>, Vec<str>) needs { agents.profile.Native, std.sys.Fs } {
+    let entries = std.sys.Fs.list(widgets_dir) catch {
+        err => {
+            if err.kind == .NotFound { return ([], []) }
+            return ([], ["scan widgets dir: ${io_err_msg(err)}"])
+        }
+    }
+    let dir_names: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir {
+            dir_names.push(e.name.clone())
+        }
+    }
+    sort_dir_names(mut dir_names)
+
+    let manifests: Vec<Manifest> = []
+    let errs: Vec<str> = []
+    let seen_mounts: Map<str, str> = Map.new()
+
+    for id in dir_names {
+        let dir = "$widgets_dir/$id"
+        let yaml_path = "$dir/widget.yaml"
+        let raw_bytes = std.sys.Fs.read(yaml_path) catch {
+            err => {
+                if err.kind == .NotFound { continue }
+                errs.push("widget $id: read widget.yaml: ${io_err_msg(err)}")
+                continue
+            }
+        }
+        let text = std.text.from_utf8(raw_bytes) catch {
+            _ => {
+                errs.push("widget $id: parse widget.yaml: invalid UTF-8")
+                continue
+            }
+        }
+        let m = match parse_manifest_yaml(text) {
+            .Ok(v) => move v,
+            .Err(e) => {
+                errs.push("widget $id: parse widget.yaml: $e")
+                continue
+            },
+        }
+        m.id = id.clone()
+        m.dir = move dir
+        match validate_manifest(mut m) {
+            .Ok(_) => {},
+            .Err(e) => {
+                errs.push("widget $id: $e")
+                continue
+            },
+        }
+        if (try seen_mounts.get(m.mount)) is .Ok(prev) {
+            errs.push("widget $id: duplicate mount ${std.json.encode(m.mount)} (already used by $prev), skipping")
+            continue
+        }
+        seen_mounts.insert(m.mount.clone(), id.clone())
+        manifests.push(move m)
+    }
+    (move manifests, move errs)
+}
+
+test "manifest placeholder mode and mount validation match Go" {
+    assert valid_mount("hello")
+    assert valid_mount("a0-b1")
+    assert !valid_mount("")
+    assert !valid_mount("-bad")
+    assert !valid_mount("BadUpper")
+    assert !valid_mount("a/b")
+
+    let m_port = Manifest { title: "Demo", command: ["python3", "app.py", "--port", "$$PORT"], id: "demo" }
+    assert placeholder_mode(m_port) == .Ok("port")
+    assert validate_manifest(mut m_port) == .Ok(())
+    assert m_port.mount == "demo"
+
+    let m_sock = Manifest { title: "Demo", command: ["python3", "app.py", "$$SOCKET"], id: "demo" }
+    assert placeholder_mode(m_sock) == .Ok("socket")
+
+    let m_both = Manifest { title: "Demo", command: ["app", "$$PORT", "$$SOCKET"], id: "demo" }
+    assert placeholder_mode(m_both) is .Err(_)
+
+    let m_none = Manifest { title: "Demo", command: ["app"], id: "demo" }
+    assert placeholder_mode(m_none) is .Err(_)
+
+    let sub = subst_args(["python3", "--port=$$PORT", "$$PORT"], "$$PORT", "9001")
+    assert sub.len() == 3 && sub[1] == "--port=9001" && sub[2] == "9001"
+}

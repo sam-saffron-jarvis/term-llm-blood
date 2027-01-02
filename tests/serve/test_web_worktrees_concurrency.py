@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Concurrent worktree mutations on the same repository (including across two servers) are refused with 409."""
+"""Concurrent worktree mutations on the same repository (including across two servers) are refused with 409.
+
+Note: This test intentionally fails on Go term-llm because Go guards worktree
+mutations with an in-process mutex only, whereas Blood locks
+`<git-common-dir>/term-llm-worktree-mutation.lock` via flock and also refuses a
+second concurrent mutation from another server process.
+"""
 
 import http.client
 import json

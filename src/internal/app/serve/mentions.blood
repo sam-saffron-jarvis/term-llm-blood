@@ -138,11 +138,34 @@ pub fn current_git_root() -> Result<str, str> needs { std.sys.Process, std.sys.E
 
 priv fn session_workspace(sid: str) -> Option<SessionWorkspaceRow> needs { image.Native } {
     if sid.is_empty() { return .None }
-    let raw = app.serve.sessions.storage(25, "{\"id\":${std.json.encode(sid)}}", 16384)
-    if raw.is_empty() { return .None }
-    let row = std.json.decode<SessionWorkspaceRow>(raw) catch { _ => return .None }
-    if !row.found { return .None }
-    .Some(move row)
+    let batch = match app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt {
+        sql: "SELECT COALESCE(s.worktree_dir, '') AS worktree_dir, COALESCE(s.cwd, '') AS cwd, COALESCE(s.origin, '') AS origin, COALESCE(s.agent, '') AS agent, COALESCE((SELECT value FROM main.metadata WHERE key = 'blood.web.root.' || s.id), '') AS root FROM main.sessions s WHERE s.id = ?1 LIMIT 1",
+        params_json: "[${std.json.encode(sid)}]",
+    }]) {
+        .Ok(b) => move b,
+        .Err(_) => return .None,
+    }
+    if batch.results.is_empty() { return .None }
+    let out: Option<SessionWorkspaceRow> = .None
+    try {
+        let rows = std.json.Cursor.new(batch.results[0].rows_json)
+        if (rows.next_elem()?) is .Some(row) {
+            let wt = app.serve.sessions.sql_row_str(row, "worktree_dir")
+            let cwd = app.serve.sessions.sql_row_str(row, "cwd")
+            let origin = app.serve.sessions.sql_row_str(row, "origin")
+            let agent = app.serve.sessions.sql_row_str(row, "agent")
+            let root = app.serve.sessions.sql_row_str(row, "root")
+            let owned = if batch.bound.active {
+                root == batch.bound.root && origin == "web" && agent == batch.bound.agent && cwd == batch.bound.workspace
+            } else {
+                root.is_empty()
+            }
+            if owned {
+                out = .Some(SessionWorkspaceRow { found: true, worktree_dir: move wt, cwd: move cwd })
+            }
+        }
+    } catch { _ => return .None }
+    out
 }
 
 pub fn resolve_mention_search_root(sid: str, requested_worktree: str) -> Result<str, str>

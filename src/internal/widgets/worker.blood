@@ -1,0 +1,248 @@
+namespace widgets
+
+// Pure-Blood widget worker thread and channel protocol.
+// Runs the non-blocking Engine state machine on a dedicated Blood thread so
+// slow widget starts, long responses, SSE streams, and widget callbacks into
+// the main server never block the HTTP loop or running chat turns.
+
+pub enum WidgetCmd {
+    Proxy {
+        handle: u64,
+        mount: str,
+        method: str,
+        widget_path: str,
+        query: str,
+        headers: Vec<(str, str)>,
+        body: Vec<u8>,
+        fallback_host: str,
+    },
+    Index { handle: u64 },
+    AdminStatus { handle: u64 },
+    AdminStopAll { handle: u64 },
+    AdminStopMount { handle: u64, mount: str },
+    AdminSetDisabled { handle: u64, mount: str, disabled: bool },
+    AdminApplyReload {
+        handle: u64,
+        manifests: Vec<Manifest>,
+        load_errors: Vec<str>,
+        settings_ok: bool,
+        disabled_ids: Vec<str>,
+    },
+    ClientGone { handle: u64 },
+    Backpressure { handle: u64, paused: bool },
+    Shutdown,
+}
+
+pub enum WorkerOutput {
+    Event(WidgetEvent),
+    Snapshot { status_json: str, mount_ids: Vec<(str, str)> },
+}
+
+priv struct WorkerArgs {
+    widgets_dir: str,
+    base_path: str,
+    base_env: Vec<(str, str)>,
+    manifests: Vec<Manifest>,
+    load_errors: Vec<str>,
+    disabled_ids: Vec<str>,
+    cmd_rx: std.sync.Channel<WidgetCmd>,
+    out_tx: std.sync.Sink<WorkerOutput>,
+}
+
+priv fn emit_snapshot(e: Engine, out_tx: std.sync.Sink<WorkerOutput>) {
+    let mounts: Vec<(str, str)> = []
+    for entry in e.entries {
+        mounts.push((entry.manifest.mount.clone(), entry.manifest.id.clone()))
+    }
+    let _ = out_tx.try_send(.Snapshot {
+        status_json: encode_status_response(engine_status(e)),
+        mount_ids: move mounts,
+    })
+}
+
+priv fn worker_handle_cmd(
+    cmd: WidgetCmd,
+    mut e: Engine,
+    now: u64,
+    mut events: Vec<WidgetEvent>,
+    out_tx: std.sync.Sink<WorkerOutput>,
+) -> bool
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.os.Libc, UnixNet } {
+    match cmd {
+        .Shutdown => return true,
+        .Proxy { handle, mount, method, widget_path, query, headers, body, fallback_host } => {
+            engine_submit_proxy(mut e, handle, mount, method, widget_path, query, headers, body, fallback_host, now, mut events)
+            emit_snapshot(e, out_tx)
+        },
+        .Index { handle } => {
+            let html = engine_render_index(e)
+            events.push(WidgetEvent.Reply {
+                handle,
+                status: 200,
+                headers_wire: format_headers_wire([("Content-Type", "text/html; charset=utf-8")]),
+                body: std.bytes.of_str(html),
+            })
+        },
+        .AdminStatus { handle } => {
+            let body = encode_status_response(engine_status(e))
+            events.push(WidgetEvent.Reply {
+                handle,
+                status: 200,
+                headers_wire: format_headers_wire([("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store")]),
+                body: std.bytes.of_str(body),
+            })
+        },
+        .AdminStopAll { handle } => {
+            engine_submit_stop_all(mut e, handle, now, mut events)
+            emit_snapshot(e, out_tx)
+        },
+        .AdminStopMount { handle, mount } => {
+            engine_submit_stop_mount(mut e, handle, mount, now, mut events)
+            emit_snapshot(e, out_tx)
+        },
+        .AdminSetDisabled { handle, mount, disabled } => {
+            engine_submit_set_disabled(mut e, handle, mount, disabled, now, mut events)
+            emit_snapshot(e, out_tx)
+        },
+        .AdminApplyReload { handle, manifests, load_errors, settings_ok, disabled_ids } => {
+            engine_apply_reload(mut e, handle, manifests, load_errors, settings_ok, disabled_ids, now, mut events)
+            emit_snapshot(e, out_tx)
+        },
+        .ClientGone { handle } => {
+            engine_client_gone(mut e, handle)
+        },
+        .Backpressure { handle, paused } => {
+            engine_set_backpressure(mut e, handle, paused)
+        },
+    }
+    false
+}
+
+priv fn worker_main(move args: WorkerArgs) -> u64
+needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc, UnixNet } {
+    let WorkerArgs { widgets_dir, base_path, base_env, manifests, load_errors, disabled_ids, cmd_rx, out_tx } = move args
+    let eng = engine_new(widgets_dir, base_path, base_env, manifests, load_errors, disabled_ids, std.sys.Clock.now())
+    emit_snapshot(eng, out_tx)
+    let last_snap_ns = std.sys.Clock.now()
+
+    let stop = false
+    while !stop {
+        let now = std.sys.Clock.now()
+        let events: Vec<WidgetEvent> = []
+
+        // Drain all queued commands without blocking
+        loop {
+            let r = cmd_rx.try_recv()
+            match r {
+                .Ok(cmd) => {
+                    if worker_handle_cmd(cmd, mut eng, now, mut events, out_tx) {
+                        stop = true
+                        break
+                    }
+                },
+                .Err(.Empty) => break,
+                .Err(.Closed) => { stop = true; break },
+            }
+        }
+        if stop { break }
+
+        // Advance all active widget startups, streaming proxy connections, stdout drains, stops, and idle reaper
+        let prev_active = engine_has_active_work(eng)
+        engine_step(mut eng, now, mut events)
+        let still_active = engine_has_active_work(eng)
+
+        for ev in move events {
+            let _ = out_tx.try_send(.Event(move ev))
+        }
+        if (prev_active && !still_active) || (now > last_snap_ns && (now - last_snap_ns) > 500_000_000) {
+            emit_snapshot(eng, out_tx)
+            last_snap_ns = now
+        }
+
+        if still_active {
+            engine_poll_wait(eng, 4)
+        } else {
+            // Completely idle: block on command channel up to 100ms so new commands wake in 0ms
+            // while still checking idle widget reaping and stdout drains periodically.
+            let r2 = cmd_rx.recv_timeout(100_000_000)
+            match r2 {
+                .Ok(cmd) => {
+                    let now2 = std.sys.Clock.now()
+                    let evs2: Vec<WidgetEvent> = []
+                    if worker_handle_cmd(cmd, mut eng, now2, mut evs2, out_tx) {
+                        stop = true
+                    } else {
+                        engine_step(mut eng, now2, mut evs2)
+                        for ev in move evs2 {
+                            let _ = out_tx.try_send(.Event(move ev))
+                        }
+                    }
+                },
+                .Err(.Timeout) => {},
+                .Err(.Closed) => { stop = true },
+            }
+        }
+    }
+
+    engine_shutdown(move eng)
+    out_tx.close()
+    std.sync.Sink.release(move out_tx)
+    std.sync.Channel.release(move cmd_rx)
+    0
+}
+
+pub struct WorkerHandle {
+    cmd_tx: std.sync.Sink<WidgetCmd>,
+    out_rx: std.sync.Channel<WorkerOutput>,
+    thread: std.sys.Thread<u64>,
+}
+
+pub fn spawn_worker(
+    widgets_dir: str,
+    base_path: str,
+    base_env: Vec<(str, str)>,
+    manifests: Vec<Manifest>,
+    load_errors: Vec<str>,
+    disabled_ids: Vec<str>,
+) -> Result<WorkerHandle, str>
+needs { std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.os.Libc, UnixNet } {
+    let cmd_ch = std.sync.Channel.unbounded<WidgetCmd>()
+    let cmd_tx = cmd_ch.sink()
+    let out_ch = std.sync.Channel.unbounded<WorkerOutput>()
+    let out_tx = out_ch.sink()
+
+    let args = WorkerArgs {
+        widgets_dir: widgets_dir.clone(),
+        base_path: base_path.clone(),
+        base_env: base_env.clone(),
+        manifests: manifests.clone(),
+        load_errors: load_errors.clone(),
+        disabled_ids: disabled_ids.clone(),
+        cmd_rx: move cmd_ch,
+        out_tx: move out_tx,
+    }
+    // The thread inherits this hold on termination signals. Without it, a signal
+    // sent during a chat turn lands there and kills the server before it saves.
+    let held = try std.sys.Signals.open([.Int, .Term, .Hup, .Quit])
+    defer { if (move held) is .Ok(watcher) { try std.sys.Signals.close(move watcher) } }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, worker_main) {
+        .Ok(thread) => .Ok(WorkerHandle { cmd_tx: move cmd_tx, out_rx: move out_ch, thread: move thread }),
+        .Err(err) => {
+            let WorkerArgs { cmd_rx, out_tx, .. } = move err.arg
+            std.sync.Sink.release(move cmd_tx)
+            std.sync.Sink.release(move out_tx)
+            std.sync.Channel.release(move cmd_rx)
+            std.sync.Channel.release(move out_ch)
+            .Err("cannot start widget worker thread")
+        },
+    }
+}
+
+pub fn shutdown_worker(move h: WorkerHandle) {
+    let WorkerHandle { cmd_tx, out_rx, thread } = move h
+    let _ = cmd_tx.try_send(.Shutdown)
+    cmd_tx.close()
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move cmd_tx)
+    std.sync.Channel.release(move out_rx)
+}
