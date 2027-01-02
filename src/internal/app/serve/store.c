@@ -175,17 +175,20 @@ done:
 }
 static int owned(const char *id) { return owned_info(id, NULL, 0, NULL, 0); }
 
-static json_t *list(void) {
-    json_t *rows = db_web_list(db);
+static int owned_search(const char *id, int allow_archived);
+
+static json_t *list(json_t *arg) {
+    json_t *rows = db_web_list_filtered(db, arg, binding);
+    if (!rows)
+        return NULL;
+    int allow_archived = arg && (json_is_true(json_object_get(arg, "archived")) ||
+                                 (getstr(arg, "ids_json") && *getstr(arg, "ids_json")));
     for (size_t i = json_array_size(rows); i > 0; --i) {
         json_t *row = json_array_get(rows, i - 1);
         const char *id = getstr(row, "id");
-        char agent[256] = "";
-        if (!id || owned_info(id, agent, sizeof agent, NULL, 0) != 1) {
+        int ok = id && (arg ? owned_search(id, allow_archived) : owned(id) == 1);
+        if (!ok) {
             json_array_remove(rows, i - 1);
-        } else if ((binding || *agent) && json_object_set_new(row, "agent", json_string(binding ? bound("agent") : agent))) {
-            json_decref(rows);
-            return NULL;
         }
     }
     return rows;
@@ -266,7 +269,11 @@ static json_t *load(const char *selector) {
         const char *response = getstr(turn, "response");
         if (!response || sqlite3_bind_text(s, 2, response, -1, SQLITE_TRANSIENT) != SQLITE_OK) goto fail;
         int step = sqlite3_step(s);
-        if (step == SQLITE_DONE && !binding) { if (sqlite3_reset(s) != SQLITE_OK) goto fail; continue; }
+        if (step == SQLITE_DONE && !binding) {
+            // Started elsewhere, or by an older build: its tool steps are unknown.
+            if (sqlite3_reset(s) != SQLITE_OK || json_object_set_new(chat, "incomplete", json_true())) goto fail;
+            continue;
+        }
         if (step != SQLITE_ROW) goto fail;
         const char *data = (const char *)sqlite3_column_text(s, 0);
         size_t bytes = (size_t)sqlite3_column_bytes(s, 0);
@@ -464,6 +471,34 @@ static json_t *search_op(int step, json_t *arg) {
     return rows;
 }
 
+static json_t *mutate_op(int step, json_t *arg) {
+    if (step == 2) {
+        const char *id = getstr(arg, "id");
+        if (!id || !owned_search(id, 1))
+            return json_pack("{s:b}", "not_found", 1);
+    }
+    json_t *out = db_web_mutate(db, step, arg);
+    if (!out)
+        return NULL;
+    if (step == 1 && !json_is_true(json_object_get(out, "not_found"))) {
+        const char *id = getstr(out, "id");
+        if (!id || !owned_search(id, 1)) {
+            json_decref(out);
+            return json_pack("{s:b}", "not_found", 1);
+        }
+    }
+    if (step == 3) {
+        json_t *b = json_pack("{s:b,s:s,s:s,s:s}", "active", binding != NULL,
+                              "agent", bound("agent"), "root", bound("root"), "workspace", bound("workspace"));
+        if (!b || json_object_set_new(out, "bound", b)) {
+            json_decref(b);
+            json_decref(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
 uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *out, size_t cap) {
     if (op == 0)
         return open_store(data, len);
@@ -474,7 +509,7 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
     json_t *v = NULL,
            *arg = len ? json_loadb((const char *)data, len, JSON_REJECT_DUPLICATES, NULL) : NULL;
     if (op == 1)
-        v = list();
+        v = list(arg);
     if (op == 2 && getstr(arg, "id"))
         v = load(getstr(arg, "id"));
     if (op == 3 && arg)
@@ -485,6 +520,8 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = db_web_preview(db, getstr(arg, "id"));
     if (op >= 8 && op <= 10 && arg)
         v = search_op((int)(op - 7), arg);
+    if (op >= 11 && op <= 14 && arg)
+        v = mutate_op((int)(op - 10), arg);
     json_decref(arg);
     if (!v)
         return 0;

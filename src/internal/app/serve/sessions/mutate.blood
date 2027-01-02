@@ -1,0 +1,466 @@
+namespace app.serve.sessions
+
+// Sidebar session mutations (PATCH /v1/sessions/{id}: rename, archive, pin)
+// and PATCH /v1/sessions/pinned-order.
+// Go: handleSessionMetadataPatch in serve_handlers.go, handleSessionsPinnedOrder
+// in serve_pinned_order.go, and explicit_order.go / pinned_order.go in session.
+
+pub const MAX_PINNED_ORDER_IDS: u64 = 1000
+
+@derive(std.Json)
+priv struct MutateGetReq {
+    id: str,
+    is_number: bool,
+    number: i64,
+}
+
+@derive(std.Json)
+priv struct MutateSessionRow {
+    not_found: bool = false,
+    id: str = "",
+    name: str = "",
+    summary: str = "",
+    generated_short_title: str = "",
+    generated_long_title: str = "",
+    title_source: str = "",
+    title_generated_at: str = "",
+    mode: str = "",
+    origin: str = "",
+    archived: bool = false,
+    pinned: bool = false,
+    pin_order: i64 = 0,
+    created_at: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct MutatePatchReq {
+    id: str,
+    name: str,
+    generated_short_title: str,
+    generated_long_title: str,
+    title_source: str,
+    touch_title_generated_at: bool,
+    archived: bool,
+    set_pinned: bool,
+    pinned: bool,
+}
+
+@derive(std.Json)
+priv struct PinnedLoadReq {
+    ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct BindingInfo {
+    active: bool = false,
+    agent: str = "",
+    root: str = "",
+    workspace: str = "",
+}
+
+@derive(std.Json)
+priv struct PinnedLoadRow {
+    id: str,
+    pin_order: i64,
+    agent: str,
+    cwd: str,
+    origin: str,
+    root: str,
+}
+
+@derive(std.Json)
+priv struct PinnedCheckRow {
+    id: str,
+    exists: bool,
+    pinned: bool,
+    agent: str,
+    cwd: str,
+    origin: str,
+    root: str,
+}
+
+@derive(std.Json)
+priv struct PinnedLoadRes {
+    current: Vec<PinnedLoadRow>,
+    checked: Vec<PinnedCheckRow>,
+    bound: BindingInfo,
+}
+
+@derive(std.Json)
+pub struct PinnedPos {
+    pub id: str,
+    pub pin_order: i64,
+}
+
+@derive(std.Json)
+priv struct PinnedWriteItem {
+    id: str,
+    pin_order: i64,
+    changed: bool,
+}
+
+@derive(std.Json)
+priv struct PinnedWriteReq {
+    expected: Vec<PinnedPos>,
+    positions: Vec<PinnedWriteItem>,
+}
+
+priv fn is_owned(b: BindingInfo, agent: str, cwd: str, origin: str, root: str) -> bool {
+    if !b.active { return root.is_empty() }
+    agent == b.agent && origin == "web" && root == b.root && cwd == b.workspace
+}
+
+priv struct MetadataPatchInput {
+    has_name: bool = false,
+    name: str = "",
+    has_short: bool = false,
+    short: str = "",
+    has_long: bool = false,
+    long: str = "",
+    has_archived: bool = false,
+    archived: bool = false,
+    has_pinned: bool = false,
+    pinned: bool = false,
+}
+
+pub fn is_json_content_type(ct: str) -> bool {
+    let trimmed = ct.trim()
+    if trimmed.len() < 16 { return false }
+    if !std.text.eq_ignore_ascii_case(trimmed[0..16], "application/json") { return false }
+    if trimmed.len() == 16 { return true }
+    let rest = trimmed[16..].trim_start()
+    rest.is_empty() || rest.starts_with(";")
+}
+
+priv fn parse_positive_number(selector: str) -> Option<i64> {
+    if selector.is_empty() { return .None }
+    let i: u64 = 0
+    while i < selector.len() {
+        let b = std.text.byte(selector, i)
+        if b < '0' || b > '9' { return .None }
+        i += 1
+    }
+    let n = std.text.parse_i64(selector) catch { _ => return .None }
+    if n > 0 { .Some(n) } else { .None }
+}
+
+priv fn parse_metadata_patch_body(body: str) -> Result<MetadataPatchInput, str> {
+    if body.trim().is_empty() { return .Err("request body is empty") }
+    let docs = std.json.Cursor.new(body)
+    let doc = try {
+        let .Some(d) = docs.next_doc()? else { return .Err("request body is empty") }
+        if !docs.at_end() { return .Err("invalid trailing JSON data") }
+        if d.kind()? != .Object { return .Err("request body must be a JSON object") }
+        d
+    } catch { _ => return .Err("invalid JSON request body") }
+    let out = MetadataPatchInput {}
+    let parse_err = ""
+    let ok = try {
+        while (doc.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let kind = field.value.kind()?
+            if key == "name" {
+                if kind == .Null { continue }
+                out.has_name = true
+                out.name = field.value.as_str()?
+            } else if key == "generated_short_title" {
+                if kind == .Null { continue }
+                out.has_short = true
+                out.short = field.value.as_str()?
+            } else if key == "generated_long_title" {
+                if kind == .Null { continue }
+                out.has_long = true
+                out.long = field.value.as_str()?
+            } else if key == "archived" {
+                if kind == .Null { continue }
+                out.has_archived = true
+                out.archived = field.value.as_bool()?
+            } else if key == "pinned" {
+                if kind == .Null { continue }
+                out.has_pinned = true
+                out.pinned = field.value.as_bool()?
+            } else {
+                parse_err = "json: unknown field \"$key\""
+                return .Err(parse_err)
+            }
+        }
+        true
+    } catch { _ => false }
+    if !ok { return .Err("invalid JSON request body") }
+    .Ok(move out)
+}
+
+priv fn parse_pinned_order_body(body: str) -> Result<Vec<str>, str> {
+    if body.trim().is_empty() { return .Err("request body is empty") }
+    let docs = std.json.Cursor.new(body)
+    let doc = try {
+        let .Some(d) = docs.next_doc()? else { return .Err("request body is empty") }
+        if !docs.at_end() { return .Err("invalid trailing JSON data") }
+        if d.kind()? != .Object { return .Err("request body must be a JSON object") }
+        d
+    } catch { _ => return .Err("invalid JSON request body") }
+    let ids: Vec<str> = []
+    let ok = try {
+        while (doc.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            if key != "session_ids" {
+                return .Err("json: unknown field \"$key\"")
+            }
+            let kind = field.value.kind()?
+            if kind == .Null { continue }
+            if kind != .Array { return .Err("session_ids must be an array of strings") }
+            let arr = field.value
+            while (arr.next_elem()?) is .Some(elem) {
+                ids.push(elem.as_str()?)
+            }
+        }
+        true
+    } catch { _ => false }
+    if !ok { return .Err("invalid JSON request body") }
+    .Ok(move ids)
+}
+
+// Matches Go's normalizeOrderIDs in internal/session/explicit_order.go.
+pub fn normalize_order_ids(ordered_ids: [str]) -> Result<Vec<str>, str> {
+    if ordered_ids.is_empty() {
+        return .Err("session: invalid pinned order: no sessions listed")
+    }
+    if ordered_ids.len() > MAX_PINNED_ORDER_IDS {
+        return .Err("session: invalid pinned order: at most $MAX_PINNED_ORDER_IDS sessions may be ordered at once")
+    }
+    let ids: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for raw in ordered_ids {
+        let id = raw.trim()
+        if id.is_empty() {
+            return .Err("session: invalid pinned order: session id is empty")
+        }
+        if seen.contains(id) {
+            return .Err("session: invalid pinned order: session $id is listed more than once")
+        }
+        seen.insert(id.clone(), true)
+        ids.push(move id)
+    }
+    .Ok(move ids)
+}
+
+// Matches Go's permuteOrder in internal/session/explicit_order.go:
+// places ids, in order, into the positions they currently occupy within current.
+pub fn permute_order(current: [PinnedPos], ids: [str]) -> Vec<PinnedPos> {
+    let pos: Map<str, u64> = Map.new()
+    let next: Vec<str> = []
+    let i: u64 = 0
+    while i < current.len() {
+        pos.insert(current[i].id.clone(), i)
+        next.push(current[i].id.clone())
+        i += 1
+    }
+    let slots: Vec<u64> = []
+    for id in ids {
+        if pos.get_cloned(id) is .Some(idx) { slots.push(idx) }
+    }
+    slots.sort_u64()
+    let k: u64 = 0
+    while k < ids.len() && k < slots.len() {
+        let _ = try next.replace(slots[k], ids[k].clone())
+        k += 1
+    }
+    let out: Vec<PinnedPos> = []
+    let r: u64 = 0
+    while r < next.len() {
+        out.push(PinnedPos { id: next[r].clone(), pin_order: (r + 1).to_i64() })
+        r += 1
+    }
+    out
+}
+
+priv fn load_session_row(selector: str) -> Option<MutateSessionRow> needs { image.Native } {
+    let req = if parse_positive_number(selector) is .Some(num) {
+        MutateGetReq { id: "", is_number: true, number: num }
+    } else {
+        MutateGetReq { id: selector.clone(), is_number: false, number: 0 }
+    }
+    let raw = storage(11, std.json.encode(req), 262144)
+    if raw.is_empty() { return .None }
+    let row = std.json.decode<MutateSessionRow>(raw) catch { _ => return .None }
+    if row.not_found || row.id.is_empty() { return .None }
+    .Some(move row)
+}
+
+// Used to match Go's resolveSessionPathID: numeric selectors not found in the
+// store return 404 before method checks; non-numeric selectors pass through.
+pub fn missing_numeric_session(selector: str) -> bool needs { image.Native } {
+    if parse_positive_number(selector).is_none() { return false }
+    load_session_row(selector).is_none()
+}
+
+priv fn encode_patch_response(row: MutateSessionRow) -> str {
+    let short_title = session.searchrank.preferred_short_title(row.name, row.generated_short_title, row.summary)
+    let long_title = session.searchrank.preferred_long_title(row.name, row.generated_long_title, row.generated_short_title, row.summary)
+    let out = "{\"id\":${std.json.encode(row.id)},\"name\":${std.json.encode(row.name)}"
+    out.push(",\"short_title\":${std.json.encode(short_title)},\"long_title\":${std.json.encode(long_title)}")
+    out.push(",\"generated_short_title\":${std.json.encode(row.generated_short_title)}")
+    out.push(",\"generated_long_title\":${std.json.encode(row.generated_long_title)}")
+    out.push(",\"mode\":${std.json.encode(row.mode)},\"origin\":${std.json.encode(row.origin)}")
+    out.push(",\"archived\":${row.archived},\"pinned\":${row.pinned},\"pin_order\":${row.pin_order}")
+    out.push(",\"created_at\":${row.created_at}}")
+    out
+}
+
+pub fn patch_metadata(req: app.serve.Request, selector: str) -> (u64, str) needs { image.Native } {
+    if missing_numeric_session(selector) {
+        return (404, openai_error("not_found_error", "session not found"))
+    }
+    if !is_json_content_type(req.content_type) {
+        return (415, openai_error("invalid_request_error", "Content-Type must be application/json"))
+    }
+    let patch = match parse_metadata_patch_body(req.body) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let .Some(cur) = load_session_row(selector) else {
+        return (404, openai_error("not_found_error", "session not found"))
+    }
+    let name = if patch.has_name { patch.name.trim() } else { cur.name.clone() }
+    let short_t = if patch.has_short { patch.short.trim() } else { cur.generated_short_title.clone() }
+    let long_t = if patch.has_long { patch.long.trim() } else { cur.generated_long_title.clone() }
+    let source = if patch.has_short || patch.has_long { "generated" } else { cur.title_source.clone() }
+    let touch_gen = patch.has_short || (patch.has_long && cur.title_generated_at.trim().is_empty())
+    let archived = if patch.has_archived { patch.archived } else { cur.archived }
+    let write_req = MutatePatchReq {
+        id: cur.id.clone(),
+        name,
+        generated_short_title: short_t,
+        generated_long_title: long_t,
+        title_source: source,
+        touch_title_generated_at: touch_gen,
+        archived,
+        set_pinned: patch.has_pinned,
+        pinned: if patch.has_pinned { patch.pinned } else { cur.pinned },
+    }
+    let raw = storage(12, std.json.encode(write_req), 262144)
+    if raw.is_empty() {
+        return (500, openai_error("server_error", "failed to update session"))
+    }
+    let updated = std.json.decode<MutateSessionRow>(raw) catch {
+        _ => return (500, openai_error("server_error", "failed to update session"))
+    }
+    if updated.not_found {
+        return (404, openai_error("not_found_error", "session not found"))
+    }
+    (200, encode_patch_response(updated))
+}
+
+pub fn reorder_pinned(req: app.serve.Request) -> (u64, str) needs { image.Native } {
+    if !is_json_content_type(req.content_type) {
+        return (415, openai_error("invalid_request_error", "Content-Type must be application/json"))
+    }
+    let raw_ids = match parse_pinned_order_body(req.body) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let ids = match normalize_order_ids(raw_ids.view_of()) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, openai_error("invalid_request_error", e)),
+    }
+    let load_raw = storage(13, std.json.encode(PinnedLoadReq { ids: ids.clone() }), 2097152)
+    if load_raw.is_empty() {
+        return (500, openai_error("server_error", "failed to save the pinned order"))
+    }
+    let loaded = std.json.decode<PinnedLoadRes>(load_raw) catch {
+        _ => return (500, openai_error("server_error", "failed to save the pinned order"))
+    }
+    let checked_map: Map<str, u64> = Map.new()
+    let ci: u64 = 0
+    while ci < loaded.checked.len() {
+        checked_map.insert(loaded.checked[ci].id.clone(), ci)
+        ci += 1
+    }
+    for id in ids {
+        let .Some(idx) = checked_map.get_cloned(id) else {
+            return (404, openai_error("not_found_error", "a listed session was not found"))
+        }
+        let row = loaded.checked[idx]
+        if !row.exists || !is_owned(loaded.bound, row.agent, row.cwd, row.origin, row.root) {
+            return (404, openai_error("not_found_error", "a listed session was not found"))
+        }
+        if !row.pinned {
+            return (409, openai_error("conflict_error", "a listed session is no longer pinned; refresh and try again"))
+        }
+    }
+    let expected: Vec<PinnedPos> = []
+    let existing_rank: Map<str, i64> = Map.new()
+    let owned_map: Map<str, bool> = Map.new()
+    for row in loaded.current {
+        expected.push(PinnedPos { id: row.id.clone(), pin_order: row.pin_order })
+        existing_rank.insert(row.id.clone(), row.pin_order)
+        if is_owned(loaded.bound, row.agent, row.cwd, row.origin, row.root) {
+            owned_map.insert(row.id.clone(), true)
+        }
+    }
+    let next = permute_order(expected.view_of(), ids.view_of())
+    let writes: Vec<PinnedWriteItem> = []
+    for item in next {
+        let prev = existing_rank.get_cloned(item.id) ?? 0
+        writes.push(PinnedWriteItem { id: item.id.clone(), pin_order: item.pin_order, changed: prev != item.pin_order })
+    }
+    let write_raw = storage(14, std.json.encode(PinnedWriteReq { expected: move expected, positions: move writes }), 65536)
+    if write_raw.is_empty() {
+        return (500, openai_error("server_error", "failed to save the pinned order"))
+    }
+    let conflict = try { std.json.Cursor.new(write_raw).bool_or("conflict", false)? } catch { _ => false }
+    if conflict {
+        return (409, openai_error("conflict_error", "a listed session is no longer pinned; refresh and try again"))
+    }
+    let out = "{\"pinned\":["
+    let first = true
+    for item in next {
+        if !owned_map.contains(item.id) { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"id\":${std.json.encode(item.id)},\"pin_order\":${item.pin_order}}")
+    }
+    out.push("]}")
+    (200, move out)
+}
+
+test "normalize_order_ids enforces Go bounds and uniqueness" {
+    assert normalize_order_ids([]) is .Err(e) && e.contains("no sessions listed")
+    assert normalize_order_ids(["  "]) is .Err(e) && e.contains("session id is empty")
+    assert normalize_order_ids(["a", "a"]) is .Err(e) && e.contains("listed more than once")
+    assert normalize_order_ids([" a ", "b"]) is .Ok(v) && v.len() == 2 && v[0] == "a" && v[1] == "b"
+}
+
+test "permute_order keeps unlisted pinned sessions in their existing slots" {
+    let cur = [
+        PinnedPos { id: "a", pin_order: 1 },
+        PinnedPos { id: "arch", pin_order: 2 },
+        PinnedPos { id: "b", pin_order: 3 },
+        PinnedPos { id: "c", pin_order: 4 },
+    ]
+    // Caller only lists visible pins [c, a, b]; hidden archived pin stays at rank 2.
+    let next = permute_order(cur, ["c", "a", "b"])
+    assert next.len() == 4
+    assert next[0].id == "c" && next[0].pin_order == 1
+    assert next[1].id == "arch" && next[1].pin_order == 2
+    assert next[2].id == "a" && next[2].pin_order == 3
+    assert next[3].id == "b" && next[3].pin_order == 4
+}
+
+test "parse_metadata_patch_body rejects unknown fields and accepts null/empty" {
+    assert parse_metadata_patch_body("{}") is .Ok(_)
+    assert parse_metadata_patch_body(r#"{"name":"  Hi  ","archived":true,"pinned":null}"#) is .Ok(p) && p.has_name && p.has_archived && !p.has_pinned
+    assert parse_metadata_patch_body(r#"{"unknown":1}"#) is .Err(e) && e == "json: unknown field \"unknown\""
+    assert parse_pinned_order_body(r#"{"ids":["a"]}"#) is .Err(e) && e == "json: unknown field \"ids\""
+    assert is_json_content_type("application/json; charset=utf-8")
+    assert !is_json_content_type("text/plain")
+    assert !is_json_content_type("application/jsonp")
+    let unbound = BindingInfo {}
+    assert is_owned(unbound, "", "", "web", "")
+    assert !is_owned(unbound, "demo", "/ws", "web", "/agents")
+    let bound = BindingInfo { active: true, agent: "demo", root: "/agents", workspace: "/ws" }
+    assert is_owned(bound, "demo", "/ws", "web", "/agents")
+    assert !is_owned(bound, "", "", "web", "")
+    assert !is_owned(bound, "other", "/ws", "web", "/agents")
+    assert !is_owned(bound, "demo", "/other", "web", "/agents")
+}

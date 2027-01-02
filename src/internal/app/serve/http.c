@@ -29,7 +29,7 @@ static char expected[64],local[64];
 static const char *setting(const char *k){return json_string_value(json_object_get(config,k));}
 static void reply(struct evhttp_request *r,int status,const char *type,const void *p,size_t n){
     struct evbuffer *b=evbuffer_new();if(!b){evhttp_send_error(r,500,NULL);return;}
-    evhttp_add_header(evhttp_request_get_output_headers(r),"Content-Type",type);
+    if(type)evhttp_add_header(evhttp_request_get_output_headers(r),"Content-Type",type);
     if(evhttp_request_get_command(r)!=EVHTTP_REQ_HEAD)evbuffer_add(b,p,n);
     evhttp_send_reply(r,status,NULL,b);evbuffer_free(b);
 }
@@ -470,6 +470,7 @@ static void receive(struct evhttp_request *r,void *opaque){
     const char *upload_owner=web && *secret && !strcmp(path,"/uploads") &&
         json_is_true(json_object_get(config,"uploads"))?setting("upload_owner"):NULL;
     int recovery=web && (state || approval || !strncmp(path,"/v1/responses/",14));
+    int meta_patch=web && cmd==EVHTTP_REQ_PATCH && (!strcmp(path,"/v1/sessions/pinned-order") || (!strncmp(path,"/v1/sessions/",13) && !strchr(path+13,'/')));
     int priority=recovery && (!state || cmd==EVHTTP_REQ_GET);
     // Reserve extended methods for route-specific Allow responses.
     if(!health && !completion && !metadata && !recovery && !upload_owner && !(cmd&WEB_METHODS) && (web||jobs))return evhttp_send_error(r,501,NULL);
@@ -481,8 +482,9 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(!strcmp(path,"/") || !strcmp(path,"/index.html") || (!strncmp(path,"/s/",3)&&is_session(path+3)) || (!strncmp(path,"/chat/",6)&&is_session(path+6)))return shell(r,auth);
         for(size_t i=0;i<sizeof web_assets/sizeof *web_assets;i++)if(!strcmp(path,web_assets[i].route))return reply(r,200,web_assets[i].mime,web_assets[i].data,web_assets[i].size);
     }
-    if(!health && !jobs && !upload_owner && strncmp(path,"/v1/",4) && strncmp(path,"/admin/",7))return error_json(r,404);
-    if(!health && !auth)return error_json(r,401);
+    int asset=web && (!strncmp(path,"/files/",7)||!strncmp(path,"/images/",8)||!strncmp(path,"/media/",7));
+    if(!health && !jobs && !upload_owner && !asset && strncmp(path,"/v1/",4) && strncmp(path,"/admin/",7))return error_json(r,404);
+    if(!health && !auth && !asset)return error_json(r,401);
     if(upload_owner){
         if(duplicate_header(in,"Authorization"))return error_json(r,401);
         if(cmd!=EVHTTP_REQ_POST)return method_error(r,"POST");
@@ -528,9 +530,8 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(*sid&&(strlen(sid)!=id_len||memcmp(sid,path+13,id_len)))return recovery_missing(r);
         return method_error(r,"GET");
     }
-    if(cmd==EVHTTP_REQ_PUT&&!recovery)return error_json(r,405);
     if(writing && !pending)return error_json(r,503);
-    if((pending||run_busy)&&!read&&!(run_busy&&priority))return error_json(r,409);
+    if((pending||run_busy)&&!read&&!(run_busy&&(priority||meta_patch)))return error_json(r,409);
     if(completion && !completion_json(in))return error_json(r,415);
     struct evbuffer *input=evhttp_request_get_input_buffer(r);size_t len=evbuffer_get_length(input);
     if(approval&&len>4096)return error_json(r,413);
@@ -545,14 +546,11 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(!object)return error_json(r,400);
     }
     const char *method=(cmd==EVHTTP_REQ_GET||(!recovery&&read))?"GET":cmd==EVHTTP_REQ_POST?"POST":
-        cmd==EVHTTP_REQ_PATCH?"PATCH":cmd==EVHTTP_REQ_DELETE?"DELETE":"OTHER";
+        cmd==EVHTTP_REQ_PATCH?"PATCH":cmd==EVHTTP_REQ_DELETE?"DELETE":cmd==EVHTTP_REQ_PUT?"PUT":"OTHER";
     const char *key=recovery&&!approval?NULL:evhttp_find_header(in,"Idempotency-Key");
     if(key&&!is_session(key))return error_json(r,400);
-    if(!recovery&&!completion&&!read&&(!jobs||len)){
-        if(!jobs&&(cmd!=EVHTTP_REQ_POST||strcmp(path,"/v1/responses")))return error_json(r,405);
-        const char *ct=evhttp_find_header(in,"Content-Type");
-        if(!ct || strncasecmp(ct,"application/json",16) || (ct[16] && ct[16]!=';'))return error_json(r,415);
-    }
+    const char *ct=evhttp_find_header(in,"Content-Type"),*rng=evhttp_find_header(in,"Range"),*ck=evhttp_find_header(in,"Cookie"),*ak=evhttp_find_header(in,"x-api-key");
+    if(!recovery&&!completion&&!read&&jobs&&len&&!completion_json(in))return error_json(r,415);
     struct evkeyvalq fields={0};
     int bootstrap=0;
     const char *selected_owner="";
@@ -571,9 +569,9 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(selected&&read)sid=selected;
     }
     int valid=recovery||!sid||!*sid||is_session(sid);
-    json_t *req=valid?json_pack("{s:s,s:s,s:s,s:s%,s:s,s:s,s:i,s:s}","method",method,"path",path,
+    json_t *req=valid?json_pack("{s:s,s:s,s:s,s:s%,s:s,s:s,s:i,s:s,s:s,s:s,s:s,s:s,s:b,s:b}","method",method,"path",path,
         "query",query?query:"","body",body,len,"request_key",key?key:"","sid",sid?sid:"","handle",0,
-        "selected_owner",selected_owner):NULL;
+        "selected_owner",selected_owner,"content_type",ct?ct:"","range",rng?rng:"","cookie",ck?ck:"","api_key",ak?ak:"","auth_ok",auth,"head",cmd==EVHTTP_REQ_HEAD):NULL;
     if(!recovery&&query&&*query)evhttp_clear_headers(&fields);
     if(!req)return error_json(r,400);
     // A waiting approval cannot drain ordinary queued reads after inference:
@@ -582,7 +580,7 @@ static void receive(struct evhttp_request *r,void *opaque){
     // the same run queue (never a second response, mutation, or event feed).
     int metadata_read=web && cmd==EVHTTP_REQ_GET && !len &&
         (startup_read(path,query,sid) || (json_is_true(json_object_get(config,"approvals")) && strcmp(path,"/v1/events") && (strcmp(path,"/v1/sessions") || (query && *query))));
-    if(run_busy&&(priority||bootstrap||metadata_read))return run_enqueue(r,req);
+    if(run_busy&&(priority||bootstrap||metadata_read||meta_patch))return run_enqueue(r,req);
     char *encoded=json_dumps(req,JSON_COMPACT);json_decref(req);
     if(!encoded)return error_json(r,503);
     if(pending||run_busy){
@@ -636,6 +634,7 @@ uint64_t term_web_reply(uint64_t code,const uint8_t *body,size_t len){
     struct evhttp_request *r=take_pending();
     if(!r)return 0;
     if(code==1000)feed_begin(r,body,len);
+    else if(code>=10000){struct evkeyvalq *h=evhttp_request_get_output_headers(r);const uint8_t *p=body,*end=body+len;while(p<end){const uint8_t *nl=memchr(p,'\n',(size_t)(end-p));if(!nl)break;if(nl==p){p=nl+1;break;}const uint8_t *col=memchr(p,':',(size_t)(nl-p));if(col&&col>p){char k[64],v[512];size_t kn=(size_t)(col-p),vn=(size_t)(nl-col-1);const uint8_t *vp=col+1;while(vn&&*vp==' '){vp++;vn--;}if(kn<sizeof k&&vn<sizeof v){memcpy(k,p,kn);k[kn]=0;memcpy(v,vp,vn);v[vn]=0;evhttp_remove_header(h,k);evhttp_add_header(h,k,v);}}p=nl+1;}reply(r,(int)(code-10000),evhttp_find_header(h,"Content-Type")?NULL:"application/json; charset=utf-8",p,(size_t)(end-p));}
     else reply(r,(int)code,"application/json; charset=utf-8",body,len);
     return 1;
 }

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """serve web --default-agent and per-session agent selection including built-in agents."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import secrets
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -70,6 +72,12 @@ def check_invalid_default_agent(binary):
         # web.default_agent in config.yaml is overridden by --default-agent=""
         cfg = fx.config.read_text(encoding='utf-8') + 'web:\n  default_agent: developer\n'
         fx.config.write_text(cfg, encoding='utf-8')
+        proc, log_file, server = launch_unpinned(fx, binary, [])
+        try:
+            with request(server, 'GET', '/') as (_, resp):
+                assert b'TERM_LLM_DEFAULT_AGENT="developer"' in resp.read()
+        finally:
+            stop_proc(proc, log_file)
         proc, log_file, server = launch_unpinned(fx, binary, ['--default-agent='])
         try:
             with request(server, 'GET', '/') as (_, resp):
@@ -180,8 +188,52 @@ def check_per_session_agents_and_builtins(binary):
         fx.assert_clean()
 
 
+def continue_session(server, sid, previous, key):
+    return request(server, 'POST', '/v1/responses', sid=sid, payload={
+        'stream': True, 'agent': 'developer', 'previous_response_id': previous, 'client_message_id': key,
+        'input': [{'type': 'message', 'role': 'user', 'content': 'Go on', 'client_message_id': key}],
+    })
+
+
+def check_refused_continuations(binary):
+    """A session is not continued in another folder, or after losing its tool steps."""
+    with Fixture(lambda _body, _index: 'Hello.') as fx:
+        original = fx.workspace
+        proc, log_file, server = launch_unpinned(fx, binary, ['--yolo'])
+        try:
+            with start(server, 'Hi', agent='developer') as (_, resp):
+                sid, rid = resp.headers['X-Session-ID'], resp.headers['X-Response-ID']
+                finish(events(resp), 'response.completed')
+        finally:
+            stop_proc(proc, log_file)
+
+        fx.workspace = fx.root / 'elsewhere'
+        fx.workspace.mkdir()
+        proc, log_file, server = launch_unpinned(fx, binary, ['--yolo'])
+        try:
+            with continue_session(server, sid, rid, 'moved') as (_, resp):
+                assert resp.status == 409, resp.status
+        finally:
+            stop_proc(proc, log_file)
+        assert fx.posts == 1, 'a refused turn reached the model'
+
+        fx.workspace = original
+        with closing(sqlite3.connect(next(fx.root.rglob('sessions.db')))) as db, db:
+            assert db.execute("DELETE FROM metadata WHERE key LIKE 'blood.web.rounds.%'").rowcount == 1
+        proc, log_file, server = launch_unpinned(fx, binary, ['--yolo'])
+        try:
+            state = json_request(server, 'GET', f'/v1/sessions/{sid}/state', sid=sid)
+            assert state, state
+            with continue_session(server, sid, rid, 'incomplete') as (_, resp):
+                assert resp.status == 409 and b'tool steps' in resp.read(), resp.status
+        finally:
+            stop_proc(proc, log_file)
+        assert fx.posts == 1, 'a refused turn reached the model'
+
+
 if __name__ == '__main__':
     bin_path = Path(sys.argv[1])
     check_invalid_default_agent(bin_path)
     check_per_session_agents_and_builtins(bin_path)
+    check_refused_continuations(bin_path)
     print('OK: serve web --default-agent, built-in agents, and per-session agent selection')
