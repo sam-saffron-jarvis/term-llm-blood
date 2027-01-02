@@ -1,0 +1,308 @@
+namespace doctor
+
+// Repairs for fixable configuration findings (`doctor --fix` and `--yes`).
+// Mirrors Go cmd/doctor.go (doctorConfirmer), internal/doctor/doctor.go (applyFix),
+// and internal/doctor/configyaml.go (commentOutConfigKey, commentOutYAMLKey).
+
+priv struct FixStdinReader {
+    priv buf: std.bytes.Bytes,
+    priv eof: bool,
+}
+
+priv fn fix_read_line(mut r: FixStdinReader) -> (str, bool) needs { std.sys.Stdio } {
+    loop {
+        let view = r.buf.view_of()
+        let nl: i64 = -1
+        for i in 0..view.len() {
+            if view[i] == 10u8 { nl = i.to_i64(); break }
+        }
+        if nl >= 0 {
+            let cut = nl.to_u64()
+            let line = std.text.from_utf8_slice(view[..cut]) catch { _ => "" }
+            let rest = std.bytes.Bytes.new()
+            for k in (cut + 1)..view.len() { rest.push_byte(view[k]) }
+            r.buf = move rest
+            return (line, false)
+        }
+        if r.eof {
+            let line = std.text.from_utf8_slice(view) catch { _ => "" }
+            r.buf.clear()
+            return (line, true)
+        }
+        let n = std.sys.Stdio.read_in(mut r.buf) catch { _ => { r.eof = true; 0 } }
+        if n == 0 { r.eof = true }
+    }
+}
+
+priv fn confirm_fix(mut reader: FixStdinReader, finding: Finding) -> bool needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("Fix: ${finding.title}? [y/N]: ")
+    let (line, hit_eof) = fix_read_line(mut reader)
+    let trimmed = line.trim()
+    if hit_eof && trimmed.is_empty() {
+        let _ = try std.sys.Stdio.write_out("\n")
+        return false
+    }
+    let ans = std.text.lower(trimmed)
+    ans == "y" || ans == "yes"
+}
+
+priv fn leading_spaces(line: str) -> u64 {
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0
+    while i < b.len() && b[i] == 32u8 { i += 1 }
+    i
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") { line[..line.len() - 1].clone() } else { line.clone() }
+}
+
+priv fn is_unindented_seq_item(line: str, indent: u64) -> bool {
+    let trimmed = strip_cr(line)
+    if leading_spaces(trimmed) != indent { return false }
+    let rest = trimmed[indent..].clone()
+    rest == "-" || rest.starts_with("- ") || rest.starts_with("-\t")
+}
+
+/// Mirrors Go's `commentOutYAMLKey`: comments out the block starting at 1-based
+/// `line_num`, preserving CRLF and every other byte of the file.
+pub fn comment_out_yaml_key_at_line(source: str, line_num: u64, key_path: str) -> Result<str, str> {
+    let lines: Vec<str> = []
+    for part in source.split("\n") {
+        lines.push(part.clone())
+    }
+    if line_num == 0 || line_num - 1 >= lines.len() {
+        return .Err("config key \"$key_path\" is outside the file")
+    }
+    let start = line_num - 1
+    let indent = leading_spaces(lines[start])
+    let end = start
+    for i in (start + 1)..lines.len() {
+        if strip_cr(lines[i]).trim().is_empty() { continue }
+        let ind = leading_spaces(lines[i])
+        if ind < indent { break }
+        if ind == indent && !is_unindented_seq_item(lines[i], indent) { break }
+        end = i
+    }
+    let pad = std.text.repeat(" ", indent)
+    let out: Vec<str> = []
+    for i in 0..start {
+        out.push(lines[i].clone())
+    }
+    let note_cr = if lines[start].ends_with("\r") { "\r" } else { "" }
+    out.push("$pad# unknown key commented out by term-llm doctor$note_cr")
+    for i in start..(end + 1) {
+        let line = lines[i]
+        if strip_cr(line).trim().is_empty() {
+            out.push(line.clone())
+            continue
+        }
+        let cr = if line.ends_with("\r") { "\r" } else { "" }
+        let no_cr = strip_cr(line)
+        let body = if no_cr.starts_with(pad) { no_cr[pad.len()..].clone() } else { no_cr }
+        out.push("$pad# $body$cr")
+    }
+    for i in (end + 1)..lines.len() {
+        out.push(lines[i].clone())
+    }
+    let joined = ""
+    for i in 0..out.len() {
+        if i > 0 { joined.push("\n") }
+        joined.push(out[i])
+    }
+    .Ok(move joined)
+}
+
+/// Scans `file` with `config.Yaml.doctor_scan` to get the current 1-based line
+/// number for `target_path` (accounting for lines added by earlier repairs).
+priv fn find_current_key_line(file: str, target_path: str) -> Result<Option<u64>, str>
+needs { config.Yaml } {
+    let out = std.bytes.Bytes.zeroed(2097152)
+    let n = config.Yaml.doctor_scan(std.bytes.of_str(file), mut out.slice_mut(0, out.len()))
+    if n == 0 || n > out.len() { return .Err("read config failed") }
+    let wire = out.to_str_range(0, n) catch { _ => return .Err("invalid config encoding") }
+    if !wire.starts_with("OK\n") || !wire.ends_with("\n") {
+        return .Err("parse config failed")
+    }
+    let records = wire[3..]
+    let paths = Vec.with_capacity<str>(64)
+    let at: u64 = 0
+    while at < records.len() {
+        let end = std.text.find_byte_in(records, at, records.len(), 10)
+        if end == records.len() { break }
+        let first = std.text.find_byte_in(records, at, end, 9)
+        if first == end { break }
+        let second = std.text.find_byte_in(records, first + 1, end, 9)
+        if second == end { break }
+        let absent = first > at && records.byte(at) == '-'
+        let depth_start = if absent { at + 1 } else { at }
+        let depth = std.num.parse_u64(records[depth_start..first]) ?? 64
+        let source_line = std.num.parse_u64(records[first + 1..second]) ?? 0
+        let key = records[second + 1..end]
+        at = end + 1
+        if depth >= 64 { break }
+        while paths.len() > depth { let _ = paths.pop() ?? "" }
+        let path = if depth > 0 { "${paths[depth - 1]}.$key" } else { key.clone() }
+        if path == target_path {
+            return .Ok(.Some(source_line))
+        }
+        paths.push(move path)
+    }
+    .Ok(.None)
+}
+
+priv fn backup_timestamp() -> str needs { std.sys.Clock } {
+    let iso = std.time.format_rfc3339(std.sys.Clock.wall())
+    // Turn "2027-01-03T01:49:48Z" into "20270103-014948".
+    let out = ""
+    let b = std.bytes.of_str(iso)
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 84u8 { out.push("-") }
+        else if c >= 48u8 && c <= 57u8 { out.push(iso[i..i + 1]) }
+        else if c == 90u8 || c == 43u8 || c == 46u8 { break }
+    }
+    if out.is_empty() { "backup" } else { out }
+}
+
+priv fn fix_yaml_equal(a: agents.YamlVal, b: agents.YamlVal) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Float { v: x }, .Float { v: y }) => x == y,
+        (.Str { v: x }, .Str { v: y }) => x == y,
+        (.Seq { items: xs }, .Seq { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !fix_yaml_equal(xs[i].clone(), ys[i].clone()) { return false }
+            }
+            true
+        },
+        (.Map { entries: xs }, .Map { entries: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for e in xs {
+                let matched = false
+                for f in ys {
+                    if e.key == f.key {
+                        if !fix_yaml_equal(e.val.clone(), f.val.clone()) { return false }
+                        matched = true
+                        break
+                    }
+                }
+                if !matched { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn fix_yaml_delete_segments(doc: agents.YamlVal, segs: [str], depth: u64) -> Result<agents.YamlVal, str> {
+    if depth >= segs.len() { return .Ok(doc.clone()) }
+    let target = segs[depth]
+    let .Map { entries } = doc else {
+        return .Err("expected mapping along key path")
+    }
+    let next: Vec<agents.YamlEntry> = []
+    let found = false
+    for e in entries {
+        if e.key == target {
+            found = true
+            if depth + 1 == segs.len() {
+                continue
+            }
+            let updated_child = fix_yaml_delete_segments(e.val.clone(), segs, depth + 1)?
+            let normalized = match updated_child {
+                .Map { entries: ce } => if ce.is_empty() { agents.YamlVal.Null } else { agents.YamlVal.Map { entries: ce.clone() } },
+                other => other.clone(),
+            }
+            next.push(agents.YamlEntry { key: e.key.clone(), val: move normalized })
+        } else {
+            next.push(e.clone())
+        }
+    }
+    if !found { return .Err("key path not present in parsed config") }
+    .Ok(agents.YamlVal.Map { entries: move next })
+}
+
+priv fn verify_comment_out_edit(source: str, updated: str, file: str, key_path: str) -> Result<(), str>
+needs { agents.profile.Native } {
+    let before = match agents.parse_yaml_doc(source, file) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("config file could not be edited safely: $e"),
+    }
+    let segs: Vec<str> = []
+    for s in key_path.split(".") { segs.push(s.clone()) }
+    let expected = fix_yaml_delete_segments(before, segs.view_of(), 0)?
+    let after = match agents.parse_yaml_doc(updated, file) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("config file could not be edited safely: $e"),
+    }
+    if !fix_yaml_equal(after, expected) {
+        return .Err("config file could not be edited safely: commenting out \"$key_path\" would alter other settings")
+    }
+    .Ok(())
+}
+
+priv fn comment_out_config_key(file: str, key_path: str) -> Result<(), str>
+needs { config.Yaml, agents.profile.Native, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let .Some(line_num) = find_current_key_line(file, key_path)? else {
+        return .Ok(())
+    }
+    let raw_bytes = std.sys.Fs.read_regular_bounded(file, 4 * 1024 * 1024) catch {
+        _ => return .Err("read config failed"),
+    }
+    let source = raw_bytes.to_str() catch { _ => return .Err("read config: invalid UTF-8") }
+    let perm: u32 = 0o600u32
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(st) {
+        let bits = (st.mode & 0o777u16).to_u32()
+        if bits != 0u32 { perm = bits }
+    }
+    let updated = comment_out_yaml_key_at_line(source, line_num, key_path)?
+    verify_comment_out_edit(source, updated, file, key_path)?
+    let backup = "$file.doctor-bak-${backup_timestamp()}"
+    if agents.write_file_mode_atomic(backup, source, perm) is .Err(e) {
+        return .Err("write backup: $e")
+    }
+    if agents.write_file_mode_atomic(file, updated, perm) is .Err(e) {
+        return .Err("write config: $e")
+    }
+    .Ok(())
+}
+
+/// Applies confirmed repairs to fixable findings in place, matching Go's `applyFix`.
+pub fn apply_fixes(mut findings: Vec<Finding>, file: str, assume_yes: bool)
+needs { config.Yaml, agents.profile.Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let reader = FixStdinReader { buf: std.bytes.Bytes.new(), eof: false }
+    for i in 0..findings.len() {
+        if !findings[i].fixable || findings[i].key_path.is_empty() { continue }
+        if !assume_yes {
+            if !confirm_fix(mut reader, findings[i]) { continue }
+        }
+        match comment_out_config_key(file, findings[i].key_path) {
+            .Ok(()) => {
+                findings[i].fixed = true
+                findings[i].severity = "ok"
+            },
+            .Err(err) => {
+                findings[i].fix_error = err
+                findings[i].severity = "error"
+            },
+        }
+    }
+}
+
+test "comment_out_yaml_key_at_line comments out key and nested block preserving CRLF" {
+    let src = "default_provider: ollama\nexec:\n  suggestons: 4\n  suggestions: 3\n"
+    let .Ok(out) = comment_out_yaml_key_at_line(src, 3, "exec.suggestons") else {
+        assert false; return
+    }
+    assert out == "default_provider: ollama\nexec:\n  # unknown key commented out by term-llm doctor\n  # suggestons: 4\n  suggestions: 3\n"
+
+    let nested = "default_provider: ollama\nunknown_section:\n  child: 1\n  other: 2\nask:\n  model: x\n"
+    let .Ok(out2) = comment_out_yaml_key_at_line(nested, 2, "unknown_section") else {
+        assert false; return
+    }
+    assert out2 == "default_provider: ollama\n# unknown key commented out by term-llm doctor\n# unknown_section:\n#   child: 1\n#   other: 2\nask:\n  model: x\n"
+}

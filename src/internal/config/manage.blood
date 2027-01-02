@@ -1,0 +1,260 @@
+namespace config
+
+// `config edit`, `config reset`, and `config edit-mcp`.
+// Mirrors Go cmd/config.go, internal/config/config_persistence.go, and internal/mcp/config.go.
+
+priv fn editable_config_path(explicit_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if !explicit_path.is_empty() {
+        return scalar_path_text(explicit_path)
+    }
+    let base = if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        "$xdg/term-llm"
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        "$home/.config/term-llm"
+    } else {
+        return .Err("failed to get config path: cannot determine config directory")
+    }
+    let yaml = scalar_path_text("$base/config.yaml")?
+    let yml = scalar_path_text("$base/config.yml")?
+    if (try std.sys.Fs.lstat(yaml)).is_ok() { return .Ok(move yaml) }
+    if (try std.sys.Fs.lstat(yml)).is_ok() { return .Ok(move yml) }
+    .Ok(move yaml)
+}
+
+priv fn mcp_default_config_path() -> Result<str, str> needs { std.sys.Env } {
+    let base = if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        "$xdg/term-llm"
+    } else if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        "$home/.config/term-llm"
+    } else {
+        return .Err("failed to get MCP config path: cannot determine config directory")
+    }
+    scalar_path_text("$base/mcp.json")
+}
+
+priv fn resolve_final_symlink(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let cur = path.clone()
+    for _ in 0..40u64 {
+        let link = match (try std.sys.Fs.read_link(cur)) {
+            .Ok(l) => l,
+            .Err(_) => return .Ok(move cur),
+        }
+        if link.starts_with("/") {
+            cur = std.path.normalize(link)
+        } else {
+            let parent = std.path.parent(cur) catch { _ => "." }
+            cur = std.path.normalize(std.path.join(parent, link))
+        }
+    }
+    .Err("resolve config path: too many symlink levels")
+}
+
+/// Returns Ok(true) if `target` exists and is a regular file, Ok(false) if missing,
+/// or Err if it is a non-regular file (directory, FIFO, symlink, etc.).
+priv fn check_regular_target(target: str) -> Result<bool, str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(target)) {
+        .Ok(st) => {
+            if st.kind is .File { .Ok(true) }
+            else { .Err("config target $target is not a regular file") }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => .Ok(false),
+        .Err(_) => .Err("stat config failed"),
+    }
+}
+
+priv fn open_private_temp(dir: str, base: str) -> Result<(str, std.os.Fd), str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    for attempt in 0..32u64 {
+        let cand = std.path.join(dir, ".$base.$pid.${nonce + attempt}.tmp")
+        match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cand), .CreateNew, 0o600u32) {
+            .Ok(fd) => return .Ok((move cand, move fd)),
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(_) => return .Err("create temp file failed"),
+        }
+    }
+    .Err("create temp file exhausted attempts")
+}
+
+/// Atomically writes `data` to `target` with mode 0600 without following a final symlink.
+priv fn write_private_target(target: str, data: [u8]) -> Result<(), str>
+needs { std.sys.Fs, std.os.Libc } {
+    let _ = check_regular_target(target)?
+    let dir = std.path.parent(target) catch { _ => "." }
+    if !dir.is_empty() && dir != "." {
+        std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("create config dir failed") }
+    }
+    let base = std.path.file_name(target) catch { _ => "config" }
+    let (tmp_path, fd) = open_private_temp(dir, base)?
+    let raw_fd = fd.borrow().raw_fd()
+    if (try std.sys.Fs.write_all(fd, data)).is_err() {
+        let _ = try std.sys.Fs.close(move fd)
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("write config temp file failed")
+    }
+    let _ = try std.sys.Fs.sync(fd, .Stable)
+    let _ = try std.os.fchmod(raw_fd, 0o600u32)
+    let _ = try std.sys.Fs.close(move fd)
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(target)) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            return .Err("replace config file failed")
+        },
+    }
+    .Ok(())
+}
+
+/// Atomically writes `data` to `path` with mode 0600, following final symlinks so
+/// dotfile-managed configs keep their links. Mirrors Go `WritePrivateConfigFile`.
+pub fn write_private_config_file(path: str, data: [u8]) -> Result<(), str>
+needs { std.sys.Fs, std.os.Libc } {
+    let target = resolve_final_symlink(path)?
+    write_private_target(target, data)
+}
+
+priv fn default_config_content() -> Result<str, str> {
+    let body = output_document(["example"], cmd.CliConfig {})?
+    let body_text = body.to_str() catch { _ => return .Err("encode default config failed") }
+    let out = "# term-llm configuration\n# Run 'term-llm config edit' to modify\n\n"
+    out.push(body_text)
+    .Ok(move out)
+}
+
+priv fn pick_editor() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("EDITOR") ?? std.sys.Env.var_non_empty("VISUAL") ?? "vi"
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv fn run_editor(editor: str, target_path: str) -> Result<u8, str> needs { std.sys.Process } {
+    let raw_cmd = std.sys.RawCommand {
+        argv: [bytes_from_str(editor), bytes_from_str(target_path)],
+        cwd: "",
+        env: .None,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    match (try std.sys.run_raw_inherit(raw_cmd, opts)) {
+        .Ok(.Code { code }) => .Ok(code),
+        .Ok(.Signal { number }) => .Ok(128u8 + number),
+        .Ok(.Unknown) => .Ok(1u8),
+        .Err(_) => .Err("failed to run editor '$editor'"),
+    }
+}
+
+priv fn harden_edited_config(logical_path: str, pinned_target: str) -> Result<(), str>
+needs { std.sys.Fs, std.os.Libc } {
+    let current = match (try std.sys.Fs.resolve(logical_path)) {
+        .Ok(p) => p,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(()),
+        .Err(_) => return .Err("resolve edited config failed"),
+    }
+    if current != pinned_target {
+        return .Err("config path changed during editing; refusing to harden a different target")
+    }
+    let exists = check_regular_target(pinned_target)?
+    if !exists { return .Ok(()) }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(pinned_target, 4 * 1024 * 1024) catch {
+        _ => return .Err("read edited config failed"),
+    }
+    write_private_target(pinned_target, data.view_of())
+}
+
+/// Implements `term-llm config edit`. Mirrors Go `configEdit` + `EditPrivateConfigFile`.
+pub fn edit_main(explicit_path: str) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let path = match editable_config_path(explicit_path) {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let target = match resolve_final_symlink(path) {
+        .Ok(t) => t,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let data: std.bytes.Bytes = match check_regular_target(target) {
+        .Ok(true) => match (try std.sys.Fs.read_regular_bounded_nofollow(target, 4 * 1024 * 1024)) {
+            .Ok(b) => b,
+            .Err(_) => return cmd.cli_error("read config failed"),
+        },
+        .Ok(false) => match default_config_content() {
+            .Ok(s) => bytes_from_str(s),
+            .Err(e) => return cmd.cli_error(e),
+        },
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if write_private_config_file(path, data.view_of()) is .Err(e) {
+        return cmd.cli_error("harden config before editing: $e")
+    }
+    let pinned = std.sys.Fs.resolve(path) catch {
+        _ => return cmd.cli_error("resolve editor config path failed"),
+    }
+    let editor = pick_editor()
+    let ed_res = run_editor(editor, path)
+    let harden_res = harden_edited_config(path, pinned)
+    match (ed_res, harden_res) {
+        (.Ok(0u8), .Ok(())) => 0u8,
+        (.Ok(0u8), .Err(he)) => cmd.cli_error("harden config after editing: $he"),
+        (.Ok(code), .Ok(())) => code,
+        (.Ok(code), .Err(he)) => {
+            let _ = try std.sys.Stdio.write_err_bytes("Error: harden config after editing: $he\n")
+            code
+        },
+        (.Err(ee), .Ok(())) => cmd.cli_error(ee),
+        (.Err(ee), .Err(he)) => cmd.cli_error("$ee\nharden config after editing: $he"),
+    }
+}
+
+/// Implements `term-llm config reset`. Mirrors Go `configReset`.
+pub fn reset_main(explicit_path: str) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let path = match editable_config_path(explicit_path) {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let content = match default_config_content() {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if write_private_config_file(path, std.bytes.of_str(content)) is .Err(e) {
+        return cmd.cli_error("failed to write config file: $e")
+    }
+    cmd.print_cli("Config reset to defaults: $path\n")
+}
+
+/// Implements `term-llm config edit-mcp`. Mirrors Go `configEditMcp`.
+pub fn edit_mcp_main() -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let mcp_path = match mcp_default_config_path() {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let dir = std.path.parent(mcp_path) catch { _ => "." }
+    if !dir.is_empty() && dir != "." {
+        std.sys.Fs.make_dir_all(dir) catch { _ => return cmd.cli_error("failed to create MCP config directory") }
+    }
+    let missing = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(mcp_path))) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    if missing {
+        let initial = "{\n  \"servers\": {}\n}"
+        if write_private_config_file(mcp_path, std.bytes.of_str(initial)) is .Err(e) {
+            return cmd.cli_error("failed to create MCP config file: $e")
+        }
+    }
+    let editor = pick_editor()
+    match run_editor(editor, mcp_path) {
+        .Ok(code) => code,
+        .Err(e) => cmd.cli_error(e),
+    }
+}
