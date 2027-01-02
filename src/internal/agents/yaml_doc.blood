@@ -1,0 +1,1722 @@
+namespace agents
+
+// YAML document values (decoded via libyaml in `agents.profile.bundle_yaml`),
+// line-preserving in-place `config.yaml` editor with pre/post parse verification,
+// Go `yaml.v3`-compatible scalar/document emitter, and symlink-preserving atomic
+// file writer.
+
+pub struct YamlEntry {
+    pub key: str,
+    pub val: YamlVal,
+}
+
+pub enum YamlVal {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    Seq { items: Vec<YamlVal> },
+    Map { entries: Vec<YamlEntry> },
+}
+
+pub fn yaml_map_get(doc: YamlVal, key: str) -> Option<YamlVal> {
+    if doc is .Map { entries } {
+        for e in entries {
+            if e.key == key { return .Some(e.val.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn yaml_map_get_fold(doc: YamlVal, key: str) -> Option<YamlVal> {
+    let want = std.text.lower(key)
+    if doc is .Map { entries } {
+        for e in entries {
+            if std.text.lower(e.key) == want { return .Some(e.val.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn yaml_map_find_fold(doc: YamlVal, key: str) -> Option<(str, YamlVal)> {
+    let want = std.text.lower(key)
+    if doc is .Map { entries } {
+        for e in entries {
+            if std.text.lower(e.key) == want { return .Some((e.key.clone(), e.val.clone())) }
+        }
+    }
+    .None
+}
+
+pub fn yaml_map_set(mut doc: YamlVal, key: str, move val: YamlVal) {
+    let entries: Vec<YamlEntry> = match doc {
+        .Map { entries } => entries.clone(),
+        _ => [],
+    }
+    let replaced = false
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i].val = val.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        entries.push(YamlEntry { key: key.clone(), val: move val })
+    }
+    doc = .Map { entries: move entries }
+}
+
+priv fn yaml_map_set_fold(mut doc: YamlVal, key: str, move val: YamlVal) {
+    let want = std.text.lower(key)
+    let entries: Vec<YamlEntry> = match doc {
+        .Map { entries } => entries.clone(),
+        _ => [],
+    }
+    let replaced = false
+    for i in 0..entries.len() {
+        if std.text.lower(entries[i].key) == want {
+            entries[i].val = val.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        entries.push(YamlEntry { key: key.clone(), val: move val })
+    }
+    doc = .Map { entries: move entries }
+}
+
+pub fn yaml_map_delete(mut doc: YamlVal, key: str) -> bool {
+    let entries: Vec<YamlEntry> = match doc {
+        .Map { entries } => entries.clone(),
+        _ => return false,
+    }
+    let next: Vec<YamlEntry> = []
+    let removed = false
+    for e in entries {
+        if e.key == key {
+            removed = true
+        } else {
+            next.push(e.clone())
+        }
+    }
+    doc = .Map { entries: move next }
+    removed
+}
+
+priv fn yaml_map_delete_fold(mut doc: YamlVal, key: str) -> bool {
+    let want = std.text.lower(key)
+    let entries: Vec<YamlEntry> = match doc {
+        .Map { entries } => entries.clone(),
+        _ => return false,
+    }
+    let next: Vec<YamlEntry> = []
+    let removed = false
+    for e in entries {
+        if std.text.lower(e.key) == want {
+            removed = true
+        } else {
+            next.push(e.clone())
+        }
+    }
+    doc = .Map { entries: move next }
+    removed
+}
+
+pub fn yaml_map_is_empty(doc: YamlVal) -> bool {
+    match doc {
+        .Map { entries } => entries.is_empty(),
+        _ => true,
+    }
+}
+
+priv fn yaml_val_equal(a: YamlVal, b: YamlVal) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Float { v: x }, .Float { v: y }) => x == y,
+        (.Str { v: x }, .Str { v: y }) => x == y,
+        (.Seq { items: xs }, .Seq { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !yaml_val_equal(xs[i].clone(), ys[i].clone()) { return false }
+            }
+            true
+        },
+        (.Map { entries: xs }, .Map { entries: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for e in xs {
+                let .Some(yv) = yaml_map_get(.Map { entries: ys.clone() }, e.key) else { return false }
+                if !yaml_val_equal(e.val, yv) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ── Real libyaml parser via `agents.profile.bundle_yaml` ─────────────────────
+
+priv fn json_cursor_to_yaml(cur: std.json.Cursor, depth: u64) -> Result<YamlVal, str> {
+    if depth > 64 { return .Err("YAML nesting too deep") }
+    let c = cur.clone()
+    let kind = c.kind() catch { _ => return .Err("invalid JSON from YAML parser") }
+    match kind {
+        .Null => .Ok(.Null),
+        .Bool => {
+            let v = c.as_bool() catch { _ => return .Err("invalid JSON bool") }
+            .Ok(.Bool { v: v })
+        },
+        .Number => {
+            let raw = c.raw() catch { _ => return .Err("invalid JSON number") }
+            let is_float = false
+            for byte in raw {
+                if byte == 46u8 || byte == 101u8 || byte == 69u8 {
+                    is_float = true
+                    break
+                }
+            }
+            if !is_float {
+                if (try c.as_i64()) is .Ok(iv) {
+                    return .Ok(.Int { v: iv })
+                }
+            }
+            let fv = c.as_f64() catch { _ => return .Err("invalid JSON float") }
+            .Ok(.Float { v: fv })
+        },
+        .Str => {
+            let s = c.as_str() catch { _ => return .Err("invalid JSON string") }
+            .Ok(.Str { v: move s })
+        },
+        .Array => {
+            let items: Vec<YamlVal> = []
+            while true {
+                let next = c.next_elem() catch { _ => return .Err("invalid JSON array") }
+                let .Some(elem) = next else { break }
+                items.push(json_cursor_to_yaml(elem, depth + 1)?)
+            }
+            .Ok(.Seq { items: move items })
+        },
+        .Object => {
+            let entries: Vec<YamlEntry> = []
+            while true {
+                let next = c.next_field() catch { _ => return .Err("invalid JSON object") }
+                let .Some(field) = next else { break }
+                let k = field.key_str() catch { _ => return .Err("invalid JSON object key") }
+                let v = json_cursor_to_yaml(field.value, depth + 1)?
+                entries.push(YamlEntry { key: move k, val: move v })
+            }
+            .Ok(.Map { entries: move entries })
+        },
+    }
+}
+
+priv fn json_str_to_yaml_map(json: str, file_path: str) -> Result<YamlVal, str> {
+    let doc = json_cursor_to_yaml(std.json.Cursor.new(json), 0)?
+    match doc {
+        .Map { entries } => .Ok(.Map { entries: move entries }),
+        _ => .Err("parse config: top level of $file_path is not a mapping"),
+    }
+}
+
+/// Returns true for empty/comment-only documents and single explicit empty
+/// documents (`---` with optional matching `...`), and false for standalone
+/// `...` (which Go's yaml.v3 rejects) or any document containing content.
+priv fn is_empty_yaml_doc(raw: str) -> bool {
+    let saw_start = false
+    let saw_end = false
+    for part in raw.split("\n") {
+        let line = if part.ends_with("\r") { part[..part.len() - 1].clone() } else { part.clone() }
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if t == "---" {
+            if saw_start || saw_end { return false }
+            saw_start = true
+            continue
+        }
+        if t == "..." {
+            if !saw_start || saw_end { return false }
+            saw_end = true
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Parses the full YAML mapping document using libyaml (`agents.profile.bundle_yaml("agent", ...)`).
+/// Rejects invalid YAML, multi-document streams, non-mapping roots, unknown anchors,
+/// and unsafe/unverifiable YAML constructs (anchors, aliases, explicit tags, duplicate keys).
+pub fn parse_yaml_doc(raw: str, file_path: str = "config.yaml") -> Result<YamlVal, str>
+needs { agents.profile.Native } {
+    if is_empty_yaml_doc(raw) {
+        return .Ok(.Map { entries: [] })
+    }
+    let json = match agents.profile.bundle_yaml("agent", raw) {
+        .Ok(j) => j,
+        .Err(e) => return .Err("parse config: $e"),
+    }
+    json_str_to_yaml_map(json, file_path)
+}
+
+/// Parses the `agents`/`skills` config projection using libyaml (`agents.profile.bundle_yaml("config", ...)`).
+/// Accepts empty configs and unrelated top-level anchors/tags outside `agents`.
+pub fn parse_config_yaml_doc(raw: str, file_path: str = "config.yaml") -> Result<YamlVal, str>
+needs { agents.profile.Native } {
+    let json = match agents.profile.bundle_yaml("config", raw) {
+        .Ok(j) => j,
+        .Err(e) => return .Err("parse config: $e"),
+    }
+    json_str_to_yaml_map(json, file_path)
+}
+
+/// Parses an `agent.yaml` manifest using libyaml.
+pub fn decode_yaml_doc(raw: str) -> Result<YamlVal, str>
+needs { agents.profile.Native } {
+    parse_yaml_doc(raw, "agent.yaml")
+}
+
+// ── Line scanning helpers for the line-preserving editor ─────────────────────
+
+priv fn split_yaml_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() { return out }
+    for part in raw.split("\n") {
+        if part.ends_with("\r") {
+            out.push(part[..part.len() - 1].clone())
+        } else {
+            out.push(part.clone())
+        }
+    }
+    if raw.ends_with("\n") && !out.is_empty() {
+        let _ = try out.pop()
+    }
+    out
+}
+
+priv fn join_yaml_lines(lines: [str]) -> str {
+    if lines.is_empty() { return "" }
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(lines[i])
+    }
+    out.push("\n")
+    out
+}
+
+priv fn line_indent(line: str) -> u64 {
+    let b = std.bytes.of_str(line)
+    let i: u64 = 0
+    while i < b.len() && b[i] == 32u8 { i += 1 }
+    i
+}
+
+priv fn is_blank_or_comment(line: str) -> bool {
+    let t = line.trim()
+    t.is_empty() || t.starts_with("#")
+}
+
+priv fn is_doc_sep(line: str) -> bool {
+    let b = std.bytes.of_str(line)
+    if b.len() < 3 || b[0] != 45u8 || b[1] != 45u8 || b[2] != 45u8 { return false }
+    if b.len() == 3 { return true }
+    b[3] == 32u8 || b[3] == 9u8
+}
+
+priv fn is_doc_end(line: str) -> bool {
+    let b = std.bytes.of_str(line)
+    if b.len() < 3 || b[0] != 46u8 || b[1] != 46u8 || b[2] != 46u8 { return false }
+    if b.len() == 3 { return true }
+    b[3] == 32u8 || b[3] == 9u8
+}
+
+priv fn split_inline_comment(s: str) -> (str, str) {
+    let b = std.bytes.of_str(s)
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == 39u8 {
+                if i + 1 < b.len() && b[i + 1] == 39u8 {
+                    i += 2
+                    continue
+                }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == 92u8 && i + 1 < b.len() {
+                i += 2
+                continue
+            }
+            if c == 34u8 { in_dq = false }
+            i += 1
+            continue
+        }
+        if c == 39u8 { in_sq = true; i += 1; continue }
+        if c == 34u8 { in_dq = true; i += 1; continue }
+        if c == 35u8 {
+            if i == 0 || b[i - 1] == 32u8 || b[i - 1] == 9u8 {
+                return (s[..i].trim(), s[i..].trim_end())
+            }
+        }
+        i += 1
+    }
+    (s.trim(), "")
+}
+
+priv fn unescape_double_quoted(s: str) -> Result<str, str> {
+    let b = std.bytes.of_str(s)
+    if b.len() < 2 || b[0] != 34u8 || b[b.len() - 1] != 34u8 {
+        return .Err("unclosed double-quoted string")
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    let end = b.len() - 1
+    while i < end {
+        if b[i] == 92u8 {
+            if i + 1 >= end { return .Err("trailing escape in double-quoted string") }
+            let next = b[i + 1]
+            match next {
+                110u8 => { out.push_byte(10u8); i += 2 },
+                114u8 => { out.push_byte(13u8); i += 2 },
+                116u8 => { out.push_byte(9u8); i += 2 },
+                34u8 => { out.push_byte(34u8); i += 2 },
+                92u8 => { out.push_byte(92u8); i += 2 },
+                47u8 => { out.push_byte(47u8); i += 2 },
+                48u8 => { out.push_byte(0u8); i += 2 },
+                _ => {
+                    out.push_byte(next)
+                    i += 2
+                },
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    let text = out.to_str() catch { _ => return .Err("invalid UTF-8 in double-quoted string") }
+    .Ok(move text)
+}
+
+priv fn unescape_single_quoted(s: str) -> Result<str, str> {
+    let b = std.bytes.of_str(s)
+    if b.len() < 2 || b[0] != 39u8 || b[b.len() - 1] != 39u8 {
+        return .Err("unclosed single-quoted string")
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    let end = b.len() - 1
+    while i < end {
+        if b[i] == 39u8 {
+            if i + 1 < end && b[i + 1] == 39u8 {
+                out.push_byte(39u8)
+                i += 2
+            } else {
+                return .Err("unescaped single quote")
+            }
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    let text = out.to_str() catch { _ => return .Err("invalid UTF-8 in single-quoted string") }
+    .Ok(move text)
+}
+
+/// Parses a mapping key from the indent-stripped portion of a line.
+/// Returns (decoded_key, raw_key, after_colon).
+priv fn parse_map_key(rest: str) -> Option<(str, str, str)> {
+    if rest.is_empty() || rest.starts_with("#") { return .None }
+    let b = std.bytes.of_str(rest)
+    if b[0] == 45u8 && (b.len() == 1 || b[1] == 32u8 || b[1] == 9u8) {
+        return .None
+    }
+    if b[0] == 63u8 && (b.len() == 1 || b[1] == 32u8 || b[1] == 9u8) {
+        return .None
+    }
+    if b[0] == 91u8 || b[0] == 123u8 || b[0] == 58u8 {
+        return .None
+    }
+    if b[0] == 34u8 {
+        let i: u64 = 1
+        while i < b.len() {
+            if b[i] == 92u8 && i + 1 < b.len() { i += 2; continue }
+            if b[i] == 34u8 {
+                let raw_key = rest[..i + 1].clone()
+                let j = i + 1
+                while j < b.len() && (b[j] == 32u8 || b[j] == 9u8) { j += 1 }
+                if j < b.len() && b[j] == 58u8 && (j + 1 == b.len() || b[j + 1] == 32u8 || b[j + 1] == 9u8) {
+                    let dec = match unescape_double_quoted(raw_key) {
+                        .Ok(k) => k,
+                        .Err(_) => return .None,
+                    }
+                    let after = if j + 1 < b.len() { rest[j + 1..].clone() } else { "" }
+                    return .Some((move dec, move raw_key, move after))
+                }
+                return .None
+            }
+            i += 1
+        }
+        return .None
+    }
+    if b[0] == 39u8 {
+        let i: u64 = 1
+        while i < b.len() {
+            if b[i] == 39u8 {
+                if i + 1 < b.len() && b[i + 1] == 39u8 { i += 2; continue }
+                let raw_key = rest[..i + 1].clone()
+                let j = i + 1
+                while j < b.len() && (b[j] == 32u8 || b[j] == 9u8) { j += 1 }
+                if j < b.len() && b[j] == 58u8 && (j + 1 == b.len() || b[j + 1] == 32u8 || b[j + 1] == 9u8) {
+                    let dec = match unescape_single_quoted(raw_key) {
+                        .Ok(k) => k,
+                        .Err(_) => return .None,
+                    }
+                    let after = if j + 1 < b.len() { rest[j + 1..].clone() } else { "" }
+                    return .Some((move dec, move raw_key, move after))
+                }
+                return .None
+            }
+            i += 1
+        }
+        return .None
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 58u8 && (i + 1 == b.len() || b[i + 1] == 32u8 || b[i + 1] == 9u8) {
+            let raw_key = rest[..i].trim_end()
+            if raw_key.is_empty() { return .None }
+            let after = if i + 1 < b.len() { rest[i + 1..].clone() } else { "" }
+            return .Some((raw_key.clone(), move raw_key, move after))
+        }
+        if b[i] == 35u8 && i > 0 && (b[i - 1] == 32u8 || b[i - 1] == 9u8) {
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_block_scalar_header(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    let b = std.bytes.of_str(t)
+    if b[0] != 124u8 && b[0] != 62u8 { return false }
+    for i in 1..b.len() {
+        let c = b[i]
+        if c == 45u8 || c == 43u8 || (c >= 49u8 && c <= 57u8) { continue }
+        return false
+    }
+    true
+}
+
+priv fn scan_flow_and_quote_state(s: str, start_depth: i64, start_sq: bool, start_dq: bool) -> (i64, bool, bool) {
+    let b = std.bytes.of_str(s)
+    let depth = start_depth
+    let in_sq = start_sq
+    let in_dq = start_dq
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if in_sq {
+            if c == 39u8 {
+                if i + 1 < b.len() && b[i + 1] == 39u8 { i += 2; continue }
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if c == 92u8 && i + 1 < b.len() { i += 2; continue }
+            if c == 34u8 { in_dq = false }
+            i += 1
+            continue
+        }
+        if c == 35u8 && (i == 0 || b[i - 1] == 32u8 || b[i - 1] == 9u8) { break }
+        if c == 39u8 { in_sq = true; i += 1; continue }
+        if c == 34u8 { in_dq = true; i += 1; continue }
+        if c == 91u8 || c == 123u8 { depth += 1 }
+        if c == 93u8 || c == 125u8 { depth -= 1 }
+        i += 1
+    }
+    (depth, in_sq, in_dq)
+}
+
+priv struct MapSpan {
+    priv key: str,
+    priv raw_key: str,
+    priv key_line: u64,
+    priv block_end: u64,
+    priv inline_val: str,
+    priv line_comment: str,
+    priv is_block_scalar: bool,
+}
+
+priv fn scan_mapping_spans(lines: [str], start: u64, end: u64, target_indent: u64) -> Vec<MapSpan> {
+    let spans: Vec<MapSpan> = []
+    let i = start
+    while i < end {
+        let line = lines[i]
+        if is_doc_end(line) && target_indent == 0 {
+            break
+        }
+        if is_blank_or_comment(line) || is_doc_sep(line) || is_doc_end(line) {
+            i += 1
+            continue
+        }
+        let ind = line_indent(line)
+        if ind < target_indent { break }
+        if ind > target_indent {
+            i += 1
+            continue
+        }
+        let rest = line[target_indent..].clone()
+        let .Some((key, raw_key, after)) = parse_map_key(rest) else {
+            i += 1
+            continue
+        }
+        let (inline_val, line_comment) = split_inline_comment(after)
+        let block_scalar = is_block_scalar_header(inline_val)
+        let j = i + 1
+        if block_scalar {
+            while j < end {
+                if lines[j].trim().is_empty() || line_indent(lines[j]) > target_indent {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+        } else {
+            let (flow_depth, in_sq, in_dq) = scan_flow_and_quote_state(inline_val, 0, false, false)
+            while j < end {
+                if flow_depth > 0 || in_sq || in_dq {
+                    let (nd, nsq, ndq) = scan_flow_and_quote_state(lines[j], flow_depth, in_sq, in_dq)
+                    flow_depth = nd
+                    in_sq = nsq
+                    in_dq = ndq
+                    j += 1
+                    continue
+                }
+                let l = lines[j]
+                if is_blank_or_comment(l) {
+                    j += 1
+                    continue
+                }
+                if is_doc_sep(l) || is_doc_end(l) { break }
+                let jind = line_indent(l)
+                if jind > target_indent {
+                    j += 1
+                    continue
+                }
+                if jind == target_indent && inline_val.is_empty() {
+                    let jrest = l[target_indent..].clone()
+                    if jrest == "-" || jrest.starts_with("- ") || jrest.starts_with("-\t") {
+                        j += 1
+                        continue
+                    }
+                }
+                break
+            }
+        }
+        // Trim trailing blank lines and comments at indent <= target_indent (they belong to next sibling).
+        let block_end = j
+        while block_end > i + 1 {
+            let prev = lines[block_end - 1]
+            let t = prev.trim()
+            if t.is_empty() {
+                block_end -= 1
+            } else if t.starts_with("#") && line_indent(prev) <= target_indent {
+                block_end -= 1
+            } else {
+                break
+            }
+        }
+        spans.push(MapSpan {
+            key: move key,
+            raw_key: move raw_key,
+            key_line: i,
+            block_end: block_end,
+            inline_val: move inline_val,
+            line_comment: move line_comment,
+            is_block_scalar: block_scalar,
+        })
+        i = j
+    }
+    spans
+}
+
+priv fn find_span_fold(spans: [MapSpan], key: str) -> Option<MapSpan> {
+    let want = std.text.lower(key)
+    for sp in spans {
+        if std.text.lower(sp.key) == want {
+            return .Some(sp.clone())
+        }
+    }
+    .None
+}
+
+/// Finds the line index of a top-level `...` document-end marker outside block
+/// scalars / multiline quotes / flow collections, or `lines.len()` if none.
+priv fn find_top_level_doc_end(lines: [str]) -> u64 {
+    let spans = scan_mapping_spans(lines, 0, lines.len(), 0)
+    let search_from: u64 = if spans.is_empty() { 0 } else { spans[spans.len() - 1].block_end }
+    for i in search_from..lines.len() {
+        if is_doc_end(lines[i]) {
+            return i
+        }
+    }
+    lines.len()
+}
+
+// ── Go yaml.v3-compatible scalar & block formatting (UTF-8 safe) ─────────────
+
+priv fn is_yaml_reserved_word(s: str) -> bool {
+    match std.text.lower(s) {
+        "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n" |
+        "null" | "~" | ".nan" | ".inf" | "+.inf" | "-.inf" => true,
+        _ => false,
+    }
+}
+
+priv fn looks_like_yaml_number_or_date(s: str) -> bool {
+    if s.is_empty() { return false }
+    if (try std.text.parse_i64(s)).ok().is_some() { return true }
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    if b[0] == 43u8 || b[0] == 45u8 { i = 1 }
+    if i >= b.len() { return false }
+    if b[i] == 46u8 && i + 1 < b.len() && b[i + 1] >= 48u8 && b[i + 1] <= 57u8 {
+        return true
+    }
+    if b[i] >= 48u8 && b[i] <= 57u8 {
+        if i + 2 <= b.len() && b[i] == 48u8 && (b[i + 1] == 120u8 || b[i + 1] == 88u8 || b[i + 1] == 111u8 || b[i + 1] == 79u8 || b[i + 1] == 98u8 || b[i + 1] == 66u8) {
+            return true
+        }
+        let all_num = true
+        for k in i..b.len() {
+            let c = b[k]
+            if !((c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 101u8 || c == 69u8 || c == 43u8 || c == 45u8 || c == 58u8) {
+                all_num = false
+                break
+            }
+        }
+        if all_num { return true }
+    }
+    false
+}
+
+priv fn has_control_or_backslash(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32u8 || b == 127u8 || b == 92u8 { return true }
+    }
+    false
+}
+
+priv fn has_non_newline_control(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if (b < 32u8 && b != 10u8) || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn needs_yaml_syntax_quoting(s: str) -> bool {
+    if s.is_empty() { return true }
+    let b = std.bytes.of_str(s)
+    if b[0] == 32u8 || b[0] == 9u8 || b[b.len() - 1] == 32u8 || b[b.len() - 1] == 9u8 {
+        return true
+    }
+    match b[0] {
+        33u8 | 34u8 | 35u8 | 37u8 | 38u8 | 39u8 | 42u8 | 44u8 |
+        62u8 | 64u8 | 91u8 | 93u8 | 96u8 | 123u8 | 124u8 | 125u8 => return true,
+        _ => {},
+    }
+    if (b[0] == 45u8 || b[0] == 63u8 || b[0] == 58u8) && (b.len() == 1 || b[1] == 32u8 || b[1] == 9u8) {
+        return true
+    }
+    if s == "---" || s == "..." { return true }
+    if b[b.len() - 1] == 58u8 { return true }
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 58u8 && i + 1 < b.len() && (b[i + 1] == 32u8 || b[i + 1] == 9u8) { return true }
+        if c == 35u8 && i > 0 && (b[i - 1] == 32u8 || b[i - 1] == 9u8) { return true }
+    }
+    false
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn yaml_double_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for c in std.bytes.of_str(s) {
+        match c {
+            34u8 => { out.push_byte(92u8); out.push_byte(34u8) },
+            92u8 => { out.push_byte(92u8); out.push_byte(92u8) },
+            10u8 => { out.push_byte(92u8); out.push_byte(110u8) },
+            13u8 => { out.push_byte(92u8); out.push_byte(114u8) },
+            9u8 => { out.push_byte(92u8); out.push_byte(116u8) },
+            _ => {
+                if c < 32u8 || c == 127u8 {
+                    out.push_byte(92u8)
+                    out.push_byte(120u8)
+                    out.push_byte(hex_nibble(c >> 4u8))
+                    out.push_byte(hex_nibble(c & 15u8))
+                } else {
+                    out.push_byte(c)
+                }
+            },
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str() catch { _ => "\"\"" }
+}
+
+priv fn yaml_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(39u8)
+    for c in std.bytes.of_str(s) {
+        if c == 39u8 {
+            out.push_byte(39u8)
+            out.push_byte(39u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(39u8)
+    out.to_str() catch { _ => "''" }
+}
+
+/// Formats a YAML string scalar matching Go's `gopkg.in/yaml.v3` quoting rules.
+pub fn yaml_format_scalar(s: str) -> str {
+    if s.is_empty() { return "\"\"" }
+    if has_control_or_backslash(s) { return yaml_double_quote(s) }
+    if is_yaml_reserved_word(s) || looks_like_yaml_number_or_date(s) {
+        return yaml_double_quote(s)
+    }
+    if needs_yaml_syntax_quoting(s) {
+        if !s.contains("'") { return yaml_single_quote(s) }
+        return yaml_double_quote(s)
+    }
+    s.clone()
+}
+
+priv fn make_indent(n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(" ") }
+    out
+}
+
+priv fn push_indent(mut out: str, indent: u64) {
+    for _ in 0..indent { out.push(" ") }
+}
+
+priv fn format_pref_entry_lines(key_raw: str, val: YamlVal, indent: u64, line_comment: str, step: u64) -> Vec<str> {
+    let ind = make_indent(indent)
+    let comment_suffix = if line_comment.is_empty() { "" } else { " $line_comment" }
+    let lines: Vec<str> = []
+    match val {
+        .Null => lines.push("$ind$key_raw: null$comment_suffix"),
+        .Bool { v } => lines.push("$ind$key_raw: ${if v { "true" } else { "false" }}$comment_suffix"),
+        .Int { v } => lines.push("$ind$key_raw: $v$comment_suffix"),
+        .Float { v } => lines.push("$ind$key_raw: $v$comment_suffix"),
+        .Str { v } => lines.push("$ind$key_raw: ${yaml_format_scalar(v)}$comment_suffix"),
+        .Seq { items } => {
+            if items.is_empty() {
+                lines.push("$ind$key_raw: []$comment_suffix")
+            } else {
+                lines.push("$ind$key_raw:$comment_suffix")
+                let item_ind = make_indent(indent + step)
+                for item in items {
+                    match item {
+                        .Str { v } => lines.push("$item_ind- ${yaml_format_scalar(v)}"),
+                        .Int { v } => lines.push("$item_ind- $v"),
+                        .Float { v } => lines.push("$item_ind- $v"),
+                        .Bool { v } => lines.push("$item_ind- ${if v { "true" } else { "false" }}"),
+                        .Null => lines.push("$item_ind- null"),
+                        _ => {
+                            let sub_text = ""
+                            emit_yaml_val_step(mut sub_text, item.clone(), indent + step + 2, step)
+                            let sub_lines = split_yaml_lines(sub_text)
+                            if sub_lines.is_empty() {
+                                lines.push("$item_ind- null")
+                            } else {
+                                lines.push("$item_ind- ${sub_lines[0].trim_start()}")
+                                for k in 1..sub_lines.len() {
+                                    lines.push(sub_lines[k].clone())
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        },
+        .Map { entries } => {
+            if entries.is_empty() {
+                lines.push("$ind$key_raw: {}$comment_suffix")
+            } else {
+                lines.push("$ind$key_raw:$comment_suffix")
+                for e in entries {
+                    let sub = format_pref_entry_lines(yaml_format_scalar(e.key), e.val.clone(), indent + step, "", step)
+                    for sl in sub { lines.push(sl.clone()) }
+                }
+            }
+        },
+    }
+    lines
+}
+
+// ── Expected-value transformation (Go SetAgentPreference / ClearAgentPreferences) ─
+
+priv fn apply_set_pref_to_val(old_doc: YamlVal, agent_name: str, pairs: Vec<(str, YamlVal)>) -> YamlVal {
+    let doc = old_doc.clone()
+    let (ag_key, ag_map) = match yaml_map_find_fold(doc, "agents") {
+        .Some((k, .Map { entries })) => (k, YamlVal.Map { entries: move entries }),
+        .Some((k, _)) => (k, YamlVal.Map { entries: [] }),
+        .None => ("agents", YamlVal.Map { entries: [] }),
+    }
+    let (pr_key, pr_map) = match yaml_map_find_fold(ag_map, "preferences") {
+        .Some((k, .Map { entries })) => (k, YamlVal.Map { entries: move entries }),
+        .Some((k, _)) => (k, YamlVal.Map { entries: [] }),
+        .None => ("preferences", YamlVal.Map { entries: [] }),
+    }
+    let (agent_key, agent_map) = match yaml_map_find_fold(pr_map, agent_name) {
+        .Some((k, .Map { entries })) => (k, YamlVal.Map { entries: move entries }),
+        .Some((k, _)) => (k, YamlVal.Map { entries: [] }),
+        .None => (agent_name.clone(), YamlVal.Map { entries: [] }),
+    }
+    for pair in pairs {
+        yaml_map_set_fold(mut agent_map, pair.0, pair.1.clone())
+    }
+    yaml_map_set(mut pr_map, agent_key, move agent_map)
+    yaml_map_set(mut ag_map, pr_key, move pr_map)
+    yaml_map_set(mut doc, ag_key, move ag_map)
+    doc
+}
+
+priv fn apply_clear_pref_to_val(old_doc: YamlVal, agent_name: str, keys: Vec<str>) -> (bool, YamlVal) {
+    let doc = old_doc.clone()
+    let .Some((ag_key, ag_val)) = yaml_map_find_fold(doc, "agents") else {
+        return (false, move doc)
+    }
+    if !(ag_val is .Map { .. }) { return (false, move doc) }
+    let .Some((pr_key, pr_val)) = yaml_map_find_fold(ag_val, "preferences") else {
+        return (false, move doc)
+    }
+    if !(pr_val is .Map { .. }) { return (false, move doc) }
+
+    let changed = false
+    if keys.is_empty() {
+        changed = yaml_map_delete_fold(mut pr_val, agent_name)
+    } else {
+        if yaml_map_find_fold(pr_val, agent_name) is .Some((agent_key, agent_val)) {
+            if agent_val is .Map { .. } {
+                for k in keys {
+                    if yaml_map_delete_fold(mut agent_val, k) {
+                        changed = true
+                    }
+                }
+                if changed {
+                    if yaml_map_is_empty(agent_val) {
+                        let _ = yaml_map_delete(mut pr_val, agent_key)
+                    } else {
+                        yaml_map_set(mut pr_val, agent_key, move agent_val)
+                    }
+                }
+            }
+        }
+    }
+    if !changed { return (false, move doc) }
+
+    if yaml_map_is_empty(pr_val) {
+        let _ = yaml_map_delete(mut ag_val, pr_key)
+    } else {
+        yaml_map_set(mut ag_val, pr_key, move pr_val)
+    }
+    yaml_map_set(mut doc, ag_key, move ag_val)
+    (true, move doc)
+}
+
+// ── Line-preserving in-place config.yaml editor ──────────────────────────────
+
+priv fn splice_lines(lines: [str], replace_start: u64, replace_end: u64, insert: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..replace_start { out.push(lines[i].clone()) }
+    for l in insert { out.push(l.clone()) }
+    for i in replace_end..lines.len() { out.push(lines[i].clone()) }
+    out
+}
+
+priv fn child_indent_or(lines: [str], start: u64, end: u64, parent_indent: u64) -> u64 {
+    for i in start..end {
+        if !is_blank_or_comment(lines[i]) {
+            let ind = line_indent(lines[i])
+            if ind > parent_indent { return ind }
+        }
+    }
+    parent_indent + 2
+}
+
+/// If a mapping entry's value is a flow mapping (`{...}`) or non-mapping scalar,
+/// expands ONLY that entry into block mapping lines using the already-parsed
+/// libyaml value `existing_val`, leaving every other line in the file untouched.
+priv fn ensure_block_mapping_at(mut lines: Vec<str>, sp: MapSpan, parent_indent: u64, existing_val: Option<YamlVal>) -> bool {
+    let core = sp.inline_val.trim()
+    if core.is_empty() {
+        return false
+    }
+    let ind = make_indent(parent_indent)
+    let comment_suffix = if sp.line_comment.is_empty() { "" } else { " ${sp.line_comment}" }
+    let header = "$ind${sp.raw_key}:$comment_suffix"
+    if core == "{}" || core == "null" || core == "~" {
+        lines = splice_lines(lines.view_of(), sp.key_line, sp.block_end, [move header])
+        return true
+    }
+    if core.starts_with("{") {
+        let replacement: Vec<str> = [move header]
+        if existing_val is .Some(.Map { entries }) {
+            for e in entries {
+                let sub = format_pref_entry_lines(yaml_format_scalar(e.key), e.val.clone(), parent_indent + 2, "", 2)
+                for sl in sub { replacement.push(sl.clone()) }
+            }
+        }
+        lines = splice_lines(lines.view_of(), sp.key_line, sp.block_end, replacement.view_of())
+        return true
+    }
+    // Non-mapping scalar value replaced by empty mapping (matches Go childMapping).
+    lines = splice_lines(lines.view_of(), sp.key_line, sp.block_end, [move header])
+    true
+}
+
+priv fn ensure_top_level_block(mut lines: Vec<str>, old_doc: YamlVal) {
+    let first: u64 = 0
+    while first < lines.len() && (is_blank_or_comment(lines[first]) || is_doc_sep(lines[first])) {
+        first += 1
+    }
+    if first >= lines.len() || is_doc_end(lines[first]) { return }
+    let (trimmed, _) = split_inline_comment(lines[first])
+    if trimmed == "null" || trimmed == "~" || trimmed == "{}" {
+        lines = splice_lines(lines.view_of(), first, first + 1, [])
+        return
+    }
+    if trimmed.starts_with("{") {
+        let end = first
+        while end < lines.len() && !is_doc_end(lines[end]) { end += 1 }
+        let replacement: Vec<str> = []
+        if old_doc is .Map { entries } {
+            for e in entries {
+                let sub = format_pref_entry_lines(yaml_format_scalar(e.key), e.val.clone(), 0, "", 2)
+                for sl in sub { replacement.push(sl.clone()) }
+            }
+        }
+        lines = splice_lines(lines.view_of(), first, end, replacement.view_of())
+    }
+}
+
+/// Edits `raw` in place to set preference keys for `agent_name`, preserving all
+/// unrelated lines, comments, quoting, list styles, and block scalars verbatim.
+/// Parses both old and edited text with libyaml before returning, refusing the
+/// edit if the resulting values do not exactly equal the old values plus the
+/// requested change.
+pub fn config_edit_set_pref(raw: str, file_path: str, agent_name: str, pairs: Vec<(str, YamlVal)>) -> Result<str, str>
+needs { agents.profile.Native } {
+    let old_doc = match parse_yaml_doc(raw, file_path) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("config file could not be edited safely: $e"),
+    }
+    let expected_doc = apply_set_pref_to_val(old_doc.clone(), agent_name, pairs.clone())
+
+    let lines = split_yaml_lines(raw)
+    ensure_top_level_block(mut lines, old_doc.clone())
+
+    let old_ag_val = yaml_map_get_fold(old_doc, "agents")
+    let old_pr_val: Option<YamlVal> = match old_ag_val {
+        .Some(v) => yaml_map_get_fold(v, "preferences"),
+        .None => .None,
+    }
+    let old_agent_val: Option<YamlVal> = match old_pr_val {
+        .Some(v) => yaml_map_get_fold(v, agent_name),
+        .None => .None,
+    }
+
+    // 1. Locate or append `agents:` at indent 0 (before any trailing `...`).
+    let top_spans = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    if find_span_fold(top_spans.view_of(), "agents") is .None {
+        let block: Vec<str> = [
+            "agents:",
+            "  preferences:",
+            "    ${yaml_format_scalar(agent_name)}:",
+        ]
+        for pair in pairs {
+            let entry_lines = format_pref_entry_lines(yaml_format_scalar(pair.0), pair.1.clone(), 6, "", 2)
+            for l in entry_lines { block.push(l.clone()) }
+        }
+        let insert_at = find_top_level_doc_end(lines.view_of())
+        lines = splice_lines(lines.view_of(), insert_at, insert_at, block.view_of())
+        let updated = join_yaml_lines(lines.view_of())
+        return verify_edited_yaml(updated, expected_doc, file_path)
+    }
+
+    let .Some(agents_sp0) = find_span_fold(top_spans.view_of(), "agents") else {
+        return .Err("config could not be edited safely: internal agents span lookup failed")
+    }
+    let _ = ensure_block_mapping_at(mut lines, agents_sp0, 0, old_ag_val)
+
+    // 2. Locate or insert `preferences:` inside `agents:`.
+    let top_spans2 = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    let .Some(agents_sp) = find_span_fold(top_spans2.view_of(), "agents") else {
+        return .Err("config could not be edited safely: internal agents span lookup failed")
+    }
+    let pref_ind = child_indent_or(lines.view_of(), agents_sp.key_line + 1, agents_sp.block_end, 0)
+    let ag_children = scan_mapping_spans(lines.view_of(), agents_sp.key_line + 1, agents_sp.block_end, pref_ind)
+    if find_span_fold(ag_children.view_of(), "preferences") is .None {
+        let pind = make_indent(pref_ind)
+        let aind = make_indent(pref_ind + 2)
+        let block: Vec<str> = [
+            "${pind}preferences:",
+            "${aind}${yaml_format_scalar(agent_name)}:",
+        ]
+        for pair in pairs {
+            let entry_lines = format_pref_entry_lines(yaml_format_scalar(pair.0), pair.1.clone(), pref_ind + 4, "", 2)
+            for l in entry_lines { block.push(l.clone()) }
+        }
+        lines = splice_lines(lines.view_of(), agents_sp.block_end, agents_sp.block_end, block.view_of())
+        let updated = join_yaml_lines(lines.view_of())
+        return verify_edited_yaml(updated, expected_doc, file_path)
+    }
+
+    let .Some(prefs_sp0) = find_span_fold(ag_children.view_of(), "preferences") else {
+        return .Err("config could not be edited safely: internal preferences span lookup failed")
+    }
+    let _ = ensure_block_mapping_at(mut lines, prefs_sp0, pref_ind, old_pr_val)
+
+    // 3. Locate or insert `<agent_name>:` inside `preferences:`.
+    let top_spans3 = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    let .Some(agents_sp3) = find_span_fold(top_spans3.view_of(), "agents") else {
+        return .Err("config could not be edited safely: internal agents span lookup failed")
+    }
+    let ag_children3 = scan_mapping_spans(lines.view_of(), agents_sp3.key_line + 1, agents_sp3.block_end, pref_ind)
+    let .Some(prefs_sp) = find_span_fold(ag_children3.view_of(), "preferences") else {
+        return .Err("config could not be edited safely: internal preferences span lookup failed")
+    }
+    let agent_ind = child_indent_or(lines.view_of(), prefs_sp.key_line + 1, prefs_sp.block_end, pref_ind)
+    let pref_children = scan_mapping_spans(lines.view_of(), prefs_sp.key_line + 1, prefs_sp.block_end, agent_ind)
+    if find_span_fold(pref_children.view_of(), agent_name) is .None {
+        let aind = make_indent(agent_ind)
+        let block: Vec<str> = ["${aind}${yaml_format_scalar(agent_name)}:"]
+        for pair in pairs {
+            let entry_lines = format_pref_entry_lines(yaml_format_scalar(pair.0), pair.1.clone(), agent_ind + 2, "", 2)
+            for l in entry_lines { block.push(l.clone()) }
+        }
+        lines = splice_lines(lines.view_of(), prefs_sp.block_end, prefs_sp.block_end, block.view_of())
+        let updated = join_yaml_lines(lines.view_of())
+        return verify_edited_yaml(updated, expected_doc, file_path)
+    }
+
+    let .Some(agent_sp0) = find_span_fold(pref_children.view_of(), agent_name) else {
+        return .Err("config could not be edited safely: internal agent span lookup failed")
+    }
+    let _ = ensure_block_mapping_at(mut lines, agent_sp0, agent_ind, old_agent_val)
+
+    // 4. Replace or append each key inside `<agent_name>:`, preserving line comments.
+    for pair in pairs {
+        let ts = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+        let .Some(as_cur) = find_span_fold(ts.view_of(), "agents") else {
+            return .Err("config could not be edited safely: internal agents span lookup failed")
+        }
+        let ac = scan_mapping_spans(lines.view_of(), as_cur.key_line + 1, as_cur.block_end, pref_ind)
+        let .Some(ps_cur) = find_span_fold(ac.view_of(), "preferences") else {
+            return .Err("config could not be edited safely: internal preferences span lookup failed")
+        }
+        let pc = scan_mapping_spans(lines.view_of(), ps_cur.key_line + 1, ps_cur.block_end, agent_ind)
+        let .Some(ag_cur) = find_span_fold(pc.view_of(), agent_name) else {
+            return .Err("config could not be edited safely: internal agent span lookup failed")
+        }
+        let key_ind = child_indent_or(lines.view_of(), ag_cur.key_line + 1, ag_cur.block_end, agent_ind)
+        let key_spans = scan_mapping_spans(lines.view_of(), ag_cur.key_line + 1, ag_cur.block_end, key_ind)
+        if find_span_fold(key_spans.view_of(), pair.0) is .Some(ksp) {
+            let entry_lines = format_pref_entry_lines(ksp.raw_key, pair.1.clone(), key_ind, ksp.line_comment, 2)
+            lines = splice_lines(lines.view_of(), ksp.key_line, ksp.block_end, entry_lines.view_of())
+        } else {
+            let entry_lines = format_pref_entry_lines(yaml_format_scalar(pair.0), pair.1.clone(), key_ind, "", 2)
+            lines = splice_lines(lines.view_of(), ag_cur.block_end, ag_cur.block_end, entry_lines.view_of())
+        }
+    }
+
+    let updated = join_yaml_lines(lines.view_of())
+    verify_edited_yaml(updated, expected_doc, file_path)
+}
+
+/// Edits `raw` in place to clear preference keys (or all preferences) for
+/// `agent_name`, pruning empty preference mappings and converting an empty
+/// `agents` mapping to `agents: {}` (matching Go), while leaving all unrelated
+/// lines and comments untouched. Verified by parsing both old and new text with
+/// libyaml before returning.
+pub fn config_edit_clear_pref(raw: str, file_path: str, agent_name: str, keys: Vec<str>) -> Result<(bool, str), str>
+needs { agents.profile.Native } {
+    let old_doc = match parse_yaml_doc(raw, file_path) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("config file could not be edited safely: $e"),
+    }
+    let (expected_changed, expected_doc) = apply_clear_pref_to_val(old_doc.clone(), agent_name, keys.clone())
+    if !expected_changed {
+        return .Ok((false, raw.clone()))
+    }
+
+    let lines = split_yaml_lines(raw)
+    ensure_top_level_block(mut lines, old_doc.clone())
+
+    let old_ag_val = yaml_map_get_fold(old_doc, "agents")
+    let old_pr_val: Option<YamlVal> = match old_ag_val {
+        .Some(v) => yaml_map_get_fold(v, "preferences"),
+        .None => .None,
+    }
+    let old_agent_val: Option<YamlVal> = match old_pr_val {
+        .Some(v) => yaml_map_get_fold(v, agent_name),
+        .None => .None,
+    }
+
+    let top_spans0 = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    let .Some(agents_sp0) = find_span_fold(top_spans0.view_of(), "agents") else {
+        return .Err("config could not be edited safely: could not locate agents mapping")
+    }
+    let ag_core = agents_sp0.inline_val.trim()
+    if ag_core.starts_with("{") {
+        let _ = ensure_block_mapping_at(mut lines, agents_sp0, 0, old_ag_val)
+    } else if !ag_core.is_empty() {
+        return .Err("config could not be edited safely: unsupported agents mapping style")
+    }
+
+    let top_spans = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    let .Some(agents_sp) = find_span_fold(top_spans.view_of(), "agents") else {
+        return .Err("config could not be edited safely: could not locate agents mapping")
+    }
+    let pref_ind = child_indent_or(lines.view_of(), agents_sp.key_line + 1, agents_sp.block_end, 0)
+    let ag_children0 = scan_mapping_spans(lines.view_of(), agents_sp.key_line + 1, agents_sp.block_end, pref_ind)
+    let .Some(prefs_sp0) = find_span_fold(ag_children0.view_of(), "preferences") else {
+        return .Err("config could not be edited safely: could not locate preferences mapping")
+    }
+    let pr_core = prefs_sp0.inline_val.trim()
+    if pr_core.starts_with("{") {
+        let _ = ensure_block_mapping_at(mut lines, prefs_sp0, pref_ind, old_pr_val)
+    } else if !pr_core.is_empty() {
+        return .Err("config could not be edited safely: unsupported preferences mapping style")
+    }
+
+    let top_spans2 = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    let .Some(agents_sp2) = find_span_fold(top_spans2.view_of(), "agents") else {
+        return .Err("config could not be edited safely: could not locate agents mapping")
+    }
+    let ag_children = scan_mapping_spans(lines.view_of(), agents_sp2.key_line + 1, agents_sp2.block_end, pref_ind)
+    let .Some(prefs_sp) = find_span_fold(ag_children.view_of(), "preferences") else {
+        return .Err("config could not be edited safely: could not locate preferences mapping")
+    }
+    let agent_ind = child_indent_or(lines.view_of(), prefs_sp.key_line + 1, prefs_sp.block_end, pref_ind)
+    let pref_children = scan_mapping_spans(lines.view_of(), prefs_sp.key_line + 1, prefs_sp.block_end, agent_ind)
+    let .Some(agent_sp0) = find_span_fold(pref_children.view_of(), agent_name) else {
+        return .Err("config could not be edited safely: could not locate agent entry")
+    }
+
+    let changed = false
+    if keys.is_empty() {
+        lines = splice_lines(lines.view_of(), agent_sp0.key_line, agent_sp0.block_end, [])
+        changed = true
+    } else {
+        let agent_core = agent_sp0.inline_val.trim()
+        if agent_core.starts_with("{") {
+            let _ = ensure_block_mapping_at(mut lines, agent_sp0, agent_ind, old_agent_val)
+        } else if !agent_core.is_empty() {
+            return .Err("config could not be edited safely: unsupported agent preference style")
+        }
+        for k in keys {
+            let ts = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+            let .Some(as_cur) = find_span_fold(ts.view_of(), "agents") else { break }
+            let ac = scan_mapping_spans(lines.view_of(), as_cur.key_line + 1, as_cur.block_end, pref_ind)
+            let .Some(ps_cur) = find_span_fold(ac.view_of(), "preferences") else { break }
+            let pc = scan_mapping_spans(lines.view_of(), ps_cur.key_line + 1, ps_cur.block_end, agent_ind)
+            let .Some(ag_cur) = find_span_fold(pc.view_of(), agent_name) else { break }
+            let key_ind = child_indent_or(lines.view_of(), ag_cur.key_line + 1, ag_cur.block_end, agent_ind)
+            let key_spans = scan_mapping_spans(lines.view_of(), ag_cur.key_line + 1, ag_cur.block_end, key_ind)
+            if find_span_fold(key_spans.view_of(), k) is .Some(ksp) {
+                lines = splice_lines(lines.view_of(), ksp.key_line, ksp.block_end, [])
+                changed = true
+            }
+        }
+        if changed {
+            let ts = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+            if find_span_fold(ts.view_of(), "agents") is .Some(as_cur) {
+                let ac = scan_mapping_spans(lines.view_of(), as_cur.key_line + 1, as_cur.block_end, pref_ind)
+                if find_span_fold(ac.view_of(), "preferences") is .Some(ps_cur) {
+                    let pc = scan_mapping_spans(lines.view_of(), ps_cur.key_line + 1, ps_cur.block_end, agent_ind)
+                    if find_span_fold(pc.view_of(), agent_name) is .Some(ag_cur) {
+                        let key_ind = child_indent_or(lines.view_of(), ag_cur.key_line + 1, ag_cur.block_end, agent_ind)
+                        let key_spans = scan_mapping_spans(lines.view_of(), ag_cur.key_line + 1, ag_cur.block_end, key_ind)
+                        if key_spans.is_empty() {
+                            lines = splice_lines(lines.view_of(), ag_cur.key_line, ag_cur.block_end, [])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return .Err("config could not be edited safely: expected change could not be applied")
+    }
+
+    // Prune empty `preferences:` mapping, and convert empty `agents:` to `agents: {}` (matching Go).
+    let ts = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    if find_span_fold(ts.view_of(), "agents") is .Some(as_cur) {
+        let ac = scan_mapping_spans(lines.view_of(), as_cur.key_line + 1, as_cur.block_end, pref_ind)
+        if find_span_fold(ac.view_of(), "preferences") is .Some(ps_cur) {
+            let pc = scan_mapping_spans(lines.view_of(), ps_cur.key_line + 1, ps_cur.block_end, agent_ind)
+            if pc.is_empty() {
+                lines = splice_lines(lines.view_of(), ps_cur.key_line, ps_cur.block_end, [])
+            }
+        }
+    }
+    let ts2 = scan_mapping_spans(lines.view_of(), 0, lines.len(), 0)
+    if find_span_fold(ts2.view_of(), "agents") is .Some(as_cur) {
+        let ac = scan_mapping_spans(lines.view_of(), as_cur.key_line + 1, as_cur.block_end, pref_ind)
+        if ac.is_empty() {
+            let comment_suffix = if as_cur.line_comment.is_empty() { "" } else { " ${as_cur.line_comment}" }
+            lines = splice_lines(lines.view_of(), as_cur.key_line, as_cur.block_end, ["${as_cur.raw_key}: {}$comment_suffix"])
+        }
+    }
+
+    let updated = join_yaml_lines(lines.view_of())
+    let verified = verify_edited_yaml(updated, expected_doc, file_path)?
+    .Ok((true, move verified))
+}
+
+priv fn verify_edited_yaml(updated: str, expected_doc: YamlVal, file_path: str) -> Result<str, str>
+needs { agents.profile.Native } {
+    let new_doc = match parse_yaml_doc(updated, file_path) {
+        .Ok(d) => d,
+        .Err(e) => return .Err("config could not be edited safely: $e"),
+    }
+    if !yaml_val_equal(new_doc, expected_doc) {
+        return .Err("config could not be edited safely: edited values do not match expected change")
+    }
+    .Ok(updated.clone())
+}
+
+// ── General YAML emitter & Go Agent struct YAML emitter ──────────────────────
+
+priv fn emit_yaml_val_step(mut out: str, val: YamlVal, indent: u64, step: u64) {
+    match val {
+        .Null => out.push("null\n"),
+        .Bool { v } => out.push(if v { "true\n" } else { "false\n" }),
+        .Int { v } => out.push("$v\n"),
+        .Float { v } => out.push("$v\n"),
+        .Str { v } => {
+            if v.contains("\n") && !has_non_newline_control(v) {
+                let trailing_nl = v.ends_with("\n")
+                let body = if trailing_nl { v[..v.len() - 1].clone() } else { v.clone() }
+                if trailing_nl { out.push("|\n") } else { out.push("|-\n") }
+                for line in body.split("\n") {
+                    if !line.is_empty() {
+                        push_indent(mut out, indent)
+                        out.push(line)
+                    }
+                    out.push("\n")
+                }
+            } else {
+                out.push(yaml_format_scalar(v))
+                out.push("\n")
+            }
+        },
+        .Seq { items } => {
+            if items.is_empty() {
+                out.push("[]\n")
+                return
+            }
+            for item in items {
+                push_indent(mut out, indent)
+                match item {
+                    .Map { entries } => {
+                        if entries.is_empty() {
+                            out.push("- {}\n")
+                        } else {
+                            out.push("- ")
+                            emit_yaml_map_inline_first(mut out, entries.view_of(), indent + 2, step)
+                        }
+                    },
+                    _ => {
+                        out.push("- ")
+                        emit_yaml_val_step(mut out, item.clone(), indent + step, step)
+                    },
+                }
+            }
+        },
+        .Map { entries } => {
+            if entries.is_empty() {
+                out.push("{}\n")
+                return
+            }
+            for e in entries {
+                push_indent(mut out, indent)
+                out.push(yaml_format_scalar(e.key))
+                match e.val {
+                    .Map { entries: child } => {
+                        if child.is_empty() {
+                            out.push(": {}\n")
+                        } else {
+                            out.push(":\n")
+                            emit_yaml_val_step(mut out, .Map { entries: child.clone() }, indent + step, step)
+                        }
+                    },
+                    .Seq { items: child } => {
+                        if child.is_empty() {
+                            out.push(": []\n")
+                        } else {
+                            out.push(":\n")
+                            emit_yaml_val_step(mut out, .Seq { items: child.clone() }, indent + step, step)
+                        }
+                    },
+                    _ => {
+                        out.push(": ")
+                        emit_yaml_val_step(mut out, e.val.clone(), indent + step, step)
+                    },
+                }
+            }
+        },
+    }
+}
+
+priv fn emit_yaml_map_inline_first(mut out: str, entries: [YamlEntry], indent: u64, step: u64) {
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if i > 0 { push_indent(mut out, indent) }
+        out.push(yaml_format_scalar(e.key))
+        match e.val {
+            .Map { entries: child } => {
+                if child.is_empty() {
+                    out.push(": {}\n")
+                } else {
+                    out.push(":\n")
+                    emit_yaml_val_step(mut out, .Map { entries: child.clone() }, indent + step, step)
+                }
+            },
+            .Seq { items: child } => {
+                if child.is_empty() {
+                    out.push(": []\n")
+                } else {
+                    out.push(":\n")
+                    emit_yaml_val_step(mut out, .Seq { items: child.clone() }, indent + step, step)
+                }
+            },
+            _ => {
+                out.push(": ")
+                emit_yaml_val_step(mut out, e.val.clone(), indent + step, step)
+            },
+        }
+    }
+}
+
+pub fn emit_yaml_doc(doc: YamlVal) -> str {
+    let out = ""
+    emit_yaml_val_step(mut out, doc, 0, 2)
+    out
+}
+
+priv fn sort_yaml_entries(entries: [YamlEntry]) -> Vec<YamlEntry> {
+    let keys: Vec<str> = []
+    for e in entries { keys.push(e.key.clone()) }
+    keys.sort()
+    let out: Vec<YamlEntry> = []
+    for k in keys {
+        for e in entries {
+            if e.key == k {
+                out.push(e.clone())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn is_nonempty_yaml_val(v: YamlVal, allow_false_bool: bool, allow_zero_int: bool) -> bool {
+    match v {
+        .Null => false,
+        .Str { v: s } => !s.is_empty(),
+        .Int { v: n } => allow_zero_int || n != 0,
+        .Float { v: f } => f != 0.0,
+        .Bool { v: b } => allow_false_bool || b,
+        .Seq { items } => !items.is_empty(),
+        .Map { entries } => !entries.is_empty(),
+    }
+}
+
+priv fn reorder_map_keys(src: YamlVal, order: [str], sort_rest: bool, ptr_bool_keys: [str], ptr_int_keys: [str]) -> YamlVal {
+    let entries: Vec<YamlEntry> = []
+    for k in order {
+        if yaml_map_get(src, k) is .Some(v) {
+            let allow_false = false
+            for pk in ptr_bool_keys { if pk == k { allow_false = true; break } }
+            let allow_zero = false
+            for pk in ptr_int_keys { if pk == k { allow_zero = true; break } }
+            if is_nonempty_yaml_val(v, allow_false, allow_zero) {
+                entries.push(YamlEntry { key: k.clone(), val: move v })
+            }
+        }
+    }
+    if sort_rest {
+        if src is .Map { entries: all } {
+            let rest: Vec<YamlEntry> = []
+            for e in all {
+                let in_order = false
+                for k in order { if k == e.key { in_order = true; break } }
+                if !in_order { rest.push(e.clone()) }
+            }
+            for e in sort_yaml_entries(rest.view_of()) {
+                entries.push(e.clone())
+            }
+        }
+    }
+    .Map { entries: move entries }
+}
+
+/// Emits an Agent YAML document matching Go's `yaml.Marshal(&agent)` (4-space
+/// indent, exact `agents.Agent` struct field order, sorted map keys, `omitempty`).
+pub fn emit_go_agent_yaml(doc: YamlVal, new_name: str) -> str {
+    let top: Vec<YamlEntry> = []
+    top.push(YamlEntry { key: "name", val: .Str { v: new_name.clone() } })
+    let desc = match yaml_map_get(doc, "description") {
+        .Some(.Str { v }) => v,
+        _ => "",
+    }
+    top.push(YamlEntry { key: "description", val: .Str { v: move desc } })
+
+    let ordered_fields: Vec<str> = [
+        "provider", "model", "allowed_models",
+        "tools", "shell", "read", "spawn",
+        "workspace", "skills",
+        "max_turns", "search", "session_history", "time_grounding",
+        "default_prompt", "output", "output_tool", "on_complete",
+        "include", "agents_md", "memory", "mcp",
+        "enable_handover", "handover_mode", "handover_script",
+        "gist_id", "platform_messages",
+    ]
+    for field in ordered_fields {
+        let .Some(v) = yaml_map_get(doc, field) else { continue }
+        match field {
+            "tools" => {
+                let m = reorder_map_keys(v, ["enabled", "disabled", "custom"], false, [], [])
+                if !yaml_map_is_empty(m) { top.push(YamlEntry { key: "tools", val: move m }) }
+            },
+            "shell" => {
+                let s_entries: Vec<YamlEntry> = []
+                if yaml_map_get(v, "allow") is .Some(av) && is_nonempty_yaml_val(av, false, false) {
+                    s_entries.push(YamlEntry { key: "allow", val: move av })
+                }
+                if yaml_map_get(v, "auto_run") is .Some(.Bool { v: true }) {
+                    s_entries.push(YamlEntry { key: "auto_run", val: .Bool { v: true } })
+                }
+                if yaml_map_get(v, "scripts") is .Some(.Map { entries: sc }) && !sc.is_empty() {
+                    s_entries.push(YamlEntry { key: "scripts", val: .Map { entries: sort_yaml_entries(sc.view_of()) } })
+                }
+                if !s_entries.is_empty() {
+                    top.push(YamlEntry { key: "shell", val: .Map { entries: move s_entries } })
+                }
+            },
+            "read" => {
+                let m = reorder_map_keys(v, ["dirs"], false, [], [])
+                if !yaml_map_is_empty(m) { top.push(YamlEntry { key: "read", val: move m }) }
+            },
+            "spawn" => {
+                let sp_entries: Vec<YamlEntry> = []
+                if yaml_map_get(v, "max_parallel") is .Some(.Int { v: n }) && n != 0 {
+                    sp_entries.push(YamlEntry { key: "max_parallel", val: .Int { v: n } })
+                }
+                if yaml_map_get(v, "max_swarm_parallel") is .Some(.Int { v: n }) {
+                    sp_entries.push(YamlEntry { key: "max_swarm_parallel", val: .Int { v: n } })
+                }
+                if yaml_map_get(v, "max_depth") is .Some(.Int { v: n }) && n != 0 {
+                    sp_entries.push(YamlEntry { key: "max_depth", val: .Int { v: n } })
+                }
+                if yaml_map_get(v, "timeout") is .Some(.Int { v: n }) && n != 0 {
+                    sp_entries.push(YamlEntry { key: "timeout", val: .Int { v: n } })
+                }
+                if yaml_map_get(v, "allowed_agents") is .Some(av) && is_nonempty_yaml_val(av, false, false) {
+                    sp_entries.push(YamlEntry { key: "allowed_agents", val: move av })
+                }
+                if yaml_map_get(v, "agent_models") is .Some(.Map { entries: am }) && !am.is_empty() {
+                    sp_entries.push(YamlEntry { key: "agent_models", val: .Map { entries: sort_yaml_entries(am.view_of()) } })
+                }
+                if !sp_entries.is_empty() {
+                    top.push(YamlEntry { key: "spawn", val: .Map { entries: move sp_entries } })
+                }
+            },
+            "output_tool" => {
+                let ot_entries: Vec<YamlEntry> = []
+                let oname = match yaml_map_get(v, "name") { .Some(x) => yaml_str_value(x), _ => "" }
+                let oparam = match yaml_map_get(v, "param") { .Some(x) => yaml_str_value(x), _ => "" }
+                let odesc = match yaml_map_get(v, "description") { .Some(x) => yaml_str_value(x), _ => "" }
+                let oschema = yaml_map_get(v, "schema") ?? YamlVal.Map { entries: [] }
+                let has_schema = match oschema { .Map { entries: se } => !se.is_empty(), _ => false }
+                if !oname.is_empty() || !oparam.is_empty() || !odesc.is_empty() || has_schema {
+                    ot_entries.push(YamlEntry { key: "name", val: .Str { v: move oname } })
+                    ot_entries.push(YamlEntry { key: "param", val: .Str { v: move oparam } })
+                    ot_entries.push(YamlEntry { key: "description", val: .Str { v: move odesc } })
+                    ot_entries.push(YamlEntry { key: "schema", val: move oschema })
+                    top.push(YamlEntry { key: "output_tool", val: .Map { entries: move ot_entries } })
+                }
+            },
+            "memory" => {
+                let m = reorder_map_keys(v, ["insights_expansion", "insights_max_tokens"], false, [], [])
+                if !yaml_map_is_empty(m) { top.push(YamlEntry { key: "memory", val: move m }) }
+            },
+            "platform_messages" => {
+                let m = reorder_map_keys(v, ["web_developer_message", "telegram_developer_message", "chat_developer_message", "jobs_developer_message"], false, [], [])
+                if !yaml_map_is_empty(m) { top.push(YamlEntry { key: "platform_messages", val: move m }) }
+            },
+            "time_grounding" => {
+                if v is .Bool { v: b } {
+                    top.push(YamlEntry { key: "time_grounding", val: .Bool { v: b } })
+                }
+            },
+            "agents_md" => {
+                match v {
+                    .Str { v: s } if !s.is_empty() => top.push(YamlEntry { key: "agents_md", val: .Str { v: s } }),
+                    .Bool { v: b } => top.push(YamlEntry { key: "agents_md", val: .Str { v: if b { "true" } else { "false" } } }),
+                    _ => {},
+                }
+            },
+            _ => {
+                if is_nonempty_yaml_val(v, false, false) {
+                    top.push(YamlEntry { key: field.clone(), val: move v })
+                }
+            },
+        }
+    }
+    let out = ""
+    emit_yaml_val_step(mut out, .Map { entries: move top }, 0, 4)
+    out
+}
+
+// ── Symlink-preserving atomic file write helpers ─────────────────────────────
+
+priv fn resolve_write_target(target_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let is_link = match (try std.sys.Fs.read_link(target_path)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !is_link {
+        return .Ok(target_path.clone())
+    }
+    match (try std.sys.Fs.resolve(target_path)) {
+        .Ok(resolved) => .Ok(move resolved),
+        .Err(_) => {
+            let cur = target_path.clone()
+            for _ in 0..40u64 {
+                let link = match (try std.sys.Fs.read_link(cur)) {
+                    .Ok(l) => l,
+                    .Err(_) => return .Ok(move cur),
+                }
+                if link.starts_with("/") {
+                    cur = std.path.normalize(link)
+                } else {
+                    let parent = std.path.parent(cur) catch { _ => "." }
+                    cur = std.path.normalize(std.path.join(parent, link))
+                }
+            }
+            .Err("too many symlink levels for $target_path")
+        },
+    }
+}
+
+priv fn open_temp_atomic(dir: str, base: str, perm: u32) -> Result<(str, std.os.Fd), str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    for attempt in 0..32u64 {
+        let cand = std.path.join(dir, ".$base.$pid.${nonce + attempt}.tmp")
+        match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cand), .CreateNew, perm) {
+            .Ok(fd) => return .Ok((move cand, move fd)),
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue,
+            .Err(_) => return .Err("create temp file failed"),
+        }
+    }
+    .Err("create temp file exhausted attempts")
+}
+
+/// Writes `content` to `target_path` atomically, following symlinks so that a
+/// symlinked config file remains a symlink, and preserving existing file mode
+/// (or using `default_mode`).
+pub fn write_file_mode_atomic(target_path: str, content: str, default_mode: u32) -> Result<(), str>
+needs { std.sys.Fs, std.os.Libc } {
+    let write_path = resolve_write_target(target_path)?
+    let dir = std.path.parent(write_path) catch { _ => "." }
+    if !dir.is_empty() && dir != "." {
+        std.sys.Fs.make_dir_all(dir) catch { _ => return .Err("create directory $dir failed") }
+    }
+    let perm = default_mode
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(write_path))) is .Ok(st) {
+        let bits = (st.mode & 0o777u16).to_u32()
+        if bits != 0u32 { perm = bits }
+    }
+    let base = std.path.file_name(write_path) catch { _ => "tmp" }
+    let (tmp_path, fd) = open_temp_atomic(dir, base, perm)?
+    let raw_fd = fd.borrow().raw_fd()
+    if (try std.sys.Fs.write_all(fd, std.bytes.of_str(content))).is_err() {
+        let _ = try std.sys.Fs.close(move fd)
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return .Err("write temp file failed")
+    }
+    let _ = try std.sys.Fs.sync(fd, .Stable)
+    let _ = try std.os.fchmod(raw_fd, perm)
+    let _ = try std.sys.Fs.close(move fd)
+    std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(write_path)) catch {
+        _ => {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            return .Err("rename temp file to $write_path failed")
+        },
+    }
+    .Ok(())
+}
+
+/// Writes `content` to `path` with explicit mode `mode` (e.g., 0644 or 0755).
+pub fn write_file_with_mode(path: str, content: str, mode: u32) -> Result<(), str>
+needs { std.sys.Fs, std.os.Libc } {
+    write_file_mode_atomic(path, content, mode)
+}
+
+test "line-preserving yaml editor handles comments, unindented lists, UTF-8, multiline values, and rejects broken configs" {
+    provide { agents.profile.Native } {
+        let raw = "# my header comment\ndefault_provider: ollama   # trailing\nk:\n- a\n- b: 1\n  c: 2\nq: \"multi\n  line: # not comment\n  end\"\n# before agents\nagents:\n  preferences:\n    developer:\n      model: old   # keep me\n      mcp: [a,\n        b]\nmulti: |\n  line one\n    indented\n\"weird key\": yes\n"
+        let .Ok(after_set) = config_edit_set_pref(raw, "config.yaml", "developer", [
+            ("model", .Str { v: "é: ü" }),
+            ("max_turns", .Int { v: 5 }),
+            ("mcp", .Seq { items: [.Str { v: "x" }, .Str { v: "y" }] }),
+        ]) else {
+            assert false; return
+        }
+        assert after_set.contains("# my header comment")
+        assert after_set.contains("default_provider: ollama   # trailing")
+        assert after_set.contains("k:\n- a\n- b: 1\n  c: 2")
+        assert after_set.contains("# before agents")
+        assert after_set.contains("      model: 'é: ü' # keep me")
+        assert after_set.contains("      max_turns: 5")
+        assert after_set.contains("multi: |\n  line one\n    indented")
+        assert after_set.contains("\"weird key\": yes")
+
+        let .Ok((changed, after_clear)) = config_edit_clear_pref(after_set, "config.yaml", "developer", []) else {
+            assert false; return
+        }
+        assert changed
+        assert after_clear.contains("# before agents\nagents: {}\n")
+
+        // Broken configs must be refused.
+        assert config_edit_set_pref("agents:\n  preferences:\n    developer:\n      <<: *nope\n", "config.yaml", "developer", [("model", .Str { v: "x" })]).is_err()
+        assert config_edit_set_pref("...\n", "config.yaml", "developer", [("model", .Str { v: "x" })]).is_err()
+    }
+}
