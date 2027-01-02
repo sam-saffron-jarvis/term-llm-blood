@@ -26,7 +26,7 @@ needs { image.Native, std.sys.Clock, std.sys.Signals } {
 }
 
 pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut out: app.ask.Output) -> Result<TurnResult,str>
-needs { image.Native, mcp.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+needs { classify.transport.Native, image.Native, mcp.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     // Startup still pins the agent and its exact workspace/tool ceiling.
     // Only a committed session handover may select a different provider.
     let defs = app.serve.childlifecycle.spawn_definitions(profile)?
@@ -34,7 +34,10 @@ needs { image.Native, mcp.Native, config.Yaml, render.markdown.Parser, agents.pr
     let rounds: Vec<HistoryRound> = []
     let ids: Set<str> = Set.new()
     let spawn_attempted = false
-    let limit = if profile.max_turns > 0 && profile.max_turns < 8 { profile.max_turns.to_u64() } else { 8 }
+    let limit = if profile.max_turns > 0 { profile.max_turns.to_u64() } else { 200 }
+    out.flags.local_names = profile.names.clone()
+    out.flags.shell = tools.ShellAllow { patterns: profile.run.shell_allow.clone(), scripts: profile.run.shell_scripts.clone() }
+    out.flags.tool_output_chars = llm.engine.tool_output_limit(profile.cfg.profiles.settings_json)
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
     let base = app.serve.sessions.open_provider(profile.cfg,path,chat,watcher,mut out)?
@@ -102,15 +105,11 @@ needs { image.Native, mcp.Native, config.Yaml, render.markdown.Parser, agents.pr
                 let plan = plans[i]
                 let _ = round_check(watcher,mut out)?
                 if !tool_start(mut out,call.id,call.name,plan.arguments) { return .Err("cannot publish web agent tool activity") }
-                let approved = await_approval(watcher,mut out,plan)?
-                // A disconnected subscriber does not affect this check. An
-                // explicit response cancellation (or deadline) does.
-                let _ = round_check(watcher,mut out)?
-                let result = tools_execute(plan,approved)
-                if !tool_end(mut out,call.id,!result.error) { return .Err("cannot publish web agent tool result") }
+                let result = tools.local_web(watcher,plan,mut out,call.id)?
+                if !tool_end(mut out,call.id,!result.is_error) { return .Err("cannot publish web agent tool result") }
                 pairs.push(HistoryPair {
                     id: call.id.clone(), name: call.name.clone(), arguments: call.arguments.clone(),
-                    result: result.text.clone(), failed: result.error,
+                    result: result.text.clone(), failed: result.is_error,
                 })
             }
         }
