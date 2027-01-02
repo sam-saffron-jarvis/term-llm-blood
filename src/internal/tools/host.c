@@ -8,6 +8,7 @@
 #include "internal/codemode/code.h"
 #include "internal/tools/catalog.inc"
 #include "internal/search/search.h"
+#include "internal/mcp/mcp.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -605,16 +606,15 @@ uint64_t term_local(const uint8_t *operation,size_t olen,const uint8_t *payload,
     if(strcmp(op,"take_file_diff"))free(tool_file_diff_take());
     char *result=NULL; const char *err=NULL;
     int mode=tool_child_mode();
-    if(mode<0) {
-        err="Invalid child launch context";
-    } else if(!strcmp(op,"wire")) {
-        char *body=strndup((const char*)payload,plen);
-        if(body)result=wire(body,&err);
-        free(body);
-    } else if(!strcmp(op,"clear")){local_reset();result=strdup("ok");}
+    if(mode<0) { err="Invalid child launch context"; }
+    else if(!strcmp(op,"wire")) { char *body=strndup((const char*)payload,plen); if(body)result=wire(body,&err); free(body); }
+    else if(!strcmp(op,"clear")){ local_reset(); result=strdup("ok"); }
     else {
+        int cfd=!strncmp(op,"call_fd:",8)?atoi(op+8):-1;
+        if(cfd>=0){ mp_cancel_fd=cfd; strcpy(op,"call"); }
         json_t *req=json_loadb((const char*)payload,plen,JSON_REJECT_DUPLICATES,NULL);
         if(json_is_object(req))result=internal_request(op,req,mode,&err);
+        if(cfd>=0)mp_cancel_fd=-1;
         json_decref(req);
     }
     const char *text=result?result:(err?err:"invalid local tool request");

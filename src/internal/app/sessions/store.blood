@@ -13,6 +13,8 @@ pub struct SessionColumns {
     pub has_origin: bool = false,
     pub has_cache_write_tokens: bool = false,
     pub has_message_count: bool = false,
+    pub has_metadata: bool = false,
+    pub has_client_message_id: bool = false,
 }
 
 pub struct SessionRecord {
@@ -98,11 +100,37 @@ needs { config.Yaml, std.sys.Env, std.sys.Fs } {
 }
 
 pub fn inspect_columns(db_path: str) -> Result<SessionColumns, str> needs { app.memory.SqlNative } {
-    let res = app.memory.sql_batch(db_path, "session_ro", [app.memory.SqlStmt {
-        sql: "PRAGMA table_info(sessions)",
-        params_json: "[]",
-    }], 262144)?
-    decode_columns(res[0].rows_json) catch { _ => .Err("inspect sessions schema failed") }
+    let res = app.memory.sql_batch(db_path, "session_ro", [
+        app.memory.SqlStmt {
+            sql: "PRAGMA table_info(sessions)",
+            params_json: "[]",
+        },
+        app.memory.SqlStmt {
+            sql: "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'metadata'",
+            params_json: "[]",
+        },
+        app.memory.SqlStmt {
+            sql: "PRAGMA table_info(messages)",
+            params_json: "[]",
+        },
+    ], 262144)?
+    let cols = (decode_columns(res[0].rows_json) catch { _ => return .Err("inspect sessions schema failed") })?
+    cols.has_metadata = has_any_row(res[1].rows_json) catch { _ => false }
+    cols.has_client_message_id = has_column_named(res[2].rows_json, "client_message_id") catch { _ => false }
+    .Ok(cols)
+}
+
+priv fn has_any_row(raw: str) -> bool fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    (cur.next_elem()?).is_some()
+}
+
+priv fn has_column_named(raw: str, target: str) -> bool fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    while (cur.next_elem()?) is .Some(row) {
+        if json_str_or(row, "name") == target { return true }
+    }
+    false
 }
 
 priv fn decode_columns(raw: str) -> Result<SessionColumns, str> fails { std.json.Bad } {
@@ -228,12 +256,30 @@ needs { app.memory.SqlNative } {
     query_single_session(db_path, cols, "WHERE s.id LIKE ?1 ORDER BY s.updated_at DESC", "[${std.json.encode(pattern)}]")
 }
 
-pub fn delete_session_row(db_path: str, id: str) -> Result<(), str> needs { app.memory.SqlNative } {
-    let res = app.memory.sql_batch(db_path, "session_rw", [app.memory.SqlStmt {
+pub fn delete_session_row(db_path: str, cols: SessionColumns, id: str) -> Result<(), str> needs { app.memory.SqlNative } {
+    let stmts: Vec<app.memory.SqlStmt> = []
+    if cols.has_metadata {
+        let root_key = "blood.web.root.$id"
+        let rounds_prefix = "blood.web.rounds.$id."
+        let attach_prefix = "blood.web.attachments.$id."
+        let skill_prefix = "blood.web.skill.$id."
+        let meta_sql = "DELETE FROM metadata WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?1) AND (key = ?2 OR (substr(key, 1, length(?3)) = ?3 AND instr(substr(key, length(?3) + 1), '.') = 0) OR (substr(key, 1, length(?4)) = ?4 AND instr(substr(key, length(?4) + 1), '.') = 0) OR (substr(key, 1, length(?5)) = ?5 AND instr(substr(key, length(?5) + 1), '.') = 0)"
+        if cols.has_client_message_id {
+            meta_sql.push(" OR (key IN (SELECT 'blood.web.admit.' || client_message_id FROM messages WHERE session_id = ?1 AND client_message_id <> '') AND NOT EXISTS (SELECT 1 FROM messages m2 WHERE m2.session_id <> ?1 AND m2.client_message_id <> '' AND ('blood.web.admit.' || m2.client_message_id) = metadata.key))")
+        }
+        meta_sql.push(")")
+        stmts.push(app.memory.SqlStmt {
+            sql: move meta_sql,
+            params_json: "[${std.json.encode(id)},${std.json.encode(root_key)},${std.json.encode(rounds_prefix)},${std.json.encode(attach_prefix)},${std.json.encode(skill_prefix)}]",
+        })
+    }
+    let del_idx = stmts.len()
+    stmts.push(app.memory.SqlStmt {
         sql: "DELETE FROM sessions WHERE id = ?1",
         params_json: "[${std.json.encode(id)}]",
-    }], 65536)?
-    if res[0].changes == 0 {
+    })
+    let res = app.memory.sql_batch(db_path, "session_rw", stmts, 65536)?
+    if res[del_idx].changes == 0 {
         return .Err("session not found: $id")
     }
     .Ok(())

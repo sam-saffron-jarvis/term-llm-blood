@@ -254,8 +254,86 @@ needs { classify.transport.Native, image.Native,render.markdown.Parser,mcp.Nativ
     }
 }
 
+priv struct WebCallJob {
+    op: str,
+    req: str,
+}
+
+priv fn web_call_worker(move job: WebCallJob) -> Result<str, str> needs { mcp.Native } {
+    local_native(job.op, job.req)
+}
+
+priv fn await_web_network_tool(watcher: std.sys.SignalWatcher, req: str, mut out: app.ask.Output) -> Result<llm.mockprovider.ReplayOutput, str>
+needs { image.Native, mcp.Native, std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 }) catch {
+        _ => return .Err("cannot open web tool cancel socket"),
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => { std.sys.Net.close_quiet(move listener); return .Err("cannot inspect web tool cancel socket") },
+    }
+    let writer = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.sys.poll_timespec(.Some(1_000_000_000))) catch {
+        _ => { std.sys.Net.close_quiet(move listener); return .Err("cannot connect web tool cancel socket") },
+    }
+    let reader = std.sys.Net.accept(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move listener)
+            return .Err("cannot accept web tool cancel socket")
+        },
+    }
+    std.sys.Net.close_quiet(move listener)
+    let cancel_fd = reader.borrow().raw_fd()
+    let wake = std.bytes.of_str("x")
+    let thread = match std.sys.Thread.spawn(
+        WebCallJob { op: "call_fd:$cancel_fd", req: req.clone() },
+        std.sys.Thread.Options {},
+        web_call_worker,
+    ) {
+        .Ok(t) => move t,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move reader)
+            return .Err("cannot start web tool worker thread")
+        },
+    }
+    let poll = std.sys.Poll.open() catch {
+        _ => {
+            let _ = try std.sys.Net.send(writer, wake.view_of())
+            let _ = std.sys.Thread.join(move thread)
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move reader)
+            return .Err("cannot wait for web tool")
+        },
+    }
+    defer { try std.sys.Poll.close(mut poll) }
+    let interrupted: Option<str> = .None
+    loop {
+        if std.sys.Thread.is_finished(thread) {
+            let res = std.sys.Thread.join(move thread)
+            std.sys.Net.close_quiet(move writer)
+            std.sys.Net.close_quiet(move reader)
+            if interrupted is .Some(reason) { return .Err(move reason) }
+            return .Ok(match move res {
+                .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
+                .Err(e) => llm.mockprovider.replay_tool_error("Tool error: $e"),
+            })
+        }
+        if interrupted.is_none() {
+            if app.serve.webagents.round_check(watcher, mut out) is .Err(reason) {
+                let _ = try std.sys.Net.send(writer, wake.view_of())
+                interrupted = .Some(move reason)
+                app.serve.sessions.tick_aux(mut out)
+            }
+        } else {
+            app.serve.sessions.tick_aux(mut out)
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(15000000)) catch { _ => 0u64 }
+    }
+}
+
 pub fn local_web(watcher: std.sys.SignalWatcher, plan: app.serve.webagents.ToolPlan, mut out: app.ask.Output, id: str = "") -> Result<llm.mockprovider.ReplayOutput,str>
-needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     let async_shell = plan.name == "shell"
     if async_shell { let _ = local_native("shell_arm", r#"{"enabled":true}"#)? }
     defer { if async_shell { let _ = local_native("shell_arm", r#"{"enabled":false}"#) } }
@@ -287,7 +365,7 @@ needs { image.Native, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Signals }
 }
 
 priv fn local_web_call(watcher: std.sys.SignalWatcher, plan: app.serve.webagents.ToolPlan, mut out: app.ask.Output, id: str) -> Result<llm.mockprovider.ReplayOutput,str>
-needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
+needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     if plan.name == "update_plan" && local_contains(out.flags.local_names, plan.name) {
         return .Ok(match update_plan_output(plan.arguments) {
             .Ok(text) => llm.mockprovider.ReplayOutput { text },
@@ -322,9 +400,13 @@ needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Nat
             .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
             .Err(e) => llm.mockprovider.replay_tool_error("Tool error: $e"),
         },
-        .Call => match local_native("call", req) {
-            .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
-            .Err(e) => llm.mockprovider.replay_tool_error("Tool error: $e"),
+        .Call => if plan.name == "web_search" || plan.name == "read_url" {
+            await_web_network_tool(watcher, req, mut out)?
+        } else {
+            match local_native("call", req) {
+                .Ok(v) => llm.mockprovider.ReplayOutput { text: move v },
+                .Err(e) => llm.mockprovider.replay_tool_error("Tool error: $e"),
+            }
         },
     }
     if raw.is_error { return .Ok(move raw) }
