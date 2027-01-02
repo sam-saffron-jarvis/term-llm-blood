@@ -114,4 +114,5 @@ directory and its row get out of step.
 | `internal/ui/info` | `internal/ui` | Scrolling information viewer |
 | `internal/ui/tooldisplay` | `internal/ui` | Tool call and approval summaries |
 | `internal/usage` | Same | The `usage` command |
+| `internal/widgets` | Same | Local widget manifests, settings, process lifecycle and reverse proxy |
 | `internal/worktree` | Same | Git worktrees, previews, and promotion |

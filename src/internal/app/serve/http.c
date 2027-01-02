@@ -336,19 +336,7 @@ uint64_t term_web_stream(uint64_t op,const uint8_t *data,size_t len){
         if(writing!=STATELESS_PENDING && writing!=STATELESS_STREAM)return 0;
         return event_base_loop(loop,EVLOOP_NONBLOCK)>=0 && pending!=NULL;
     }
-    if(op==0){
-        writing=1;
-        json_t *slot=json_loadb((const char*)data,len,JSON_REJECT_DUPLICATES,NULL);
-        if(!slot)return 0;
-        char number[32];snprintf(number,sizeof number,"%lld",(long long)json_integer_value(json_object_get(slot,"number")));
-        struct evkeyvalq *h=evhttp_request_get_output_headers(pending);
-        evhttp_add_header(h,"Content-Type","text/event-stream; charset=utf-8");evhttp_add_header(h,"X-Accel-Buffering","no");
-        evhttp_add_header(h,"X-Session-Id",json_string_value(json_object_get(slot,"id")));
-        evhttp_add_header(h,"X-Response-Id",json_string_value(json_object_get(slot,"response")));
-        evhttp_add_header(h,"X-Session-Number",number);json_decref(slot);
-        evhttp_connection_set_closecb(evhttp_request_get_connection(pending),disconnected,NULL);
-        evhttp_send_reply_start(pending,200,NULL);
-    }else if(op==3){
+    if(op==3){
         if(len || writing!=STATELESS_PENDING)return 0;
         writing=STATELESS_STREAM;
         event_base_loop(loop,EVLOOP_NONBLOCK);if(!pending)return 0;
@@ -481,7 +469,9 @@ static void receive(struct evhttp_request *r,void *opaque){
         if(!strcmp(path,"/") || !strcmp(path,"/index.html") || (!strncmp(path,"/s/",3)&&is_session(path+3)) || (!strncmp(path,"/chat/",6)&&is_session(path+6)))return shell(r,auth);
         for(size_t i=0;i<sizeof web_assets/sizeof *web_assets;i++)if(!strcmp(path,web_assets[i].route))return reply(r,200,web_assets[i].mime,web_assets[i].data,web_assets[i].size);
     }
-    int asset=web && (!strncmp(path,"/files/",7)||!strncmp(path,"/images/",8)||!strncmp(path,"/media/",7));
+    int widget=web && (!strcmp(path,"/widgets")||!strncmp(path,"/widgets/",9));
+    int widget_admin=web && !strncmp(path,"/admin/widgets/",15);
+    int asset=web && (!strncmp(path,"/files/",7)||!strncmp(path,"/images/",8)||!strncmp(path,"/media/",7)||widget||widget_admin);
     if(!health && !jobs && !upload_owner && !asset && strncmp(path,"/v1/",4) && strncmp(path,"/admin/",7))return error_json(r,404);
     if(!health && !auth && !asset)return error_json(r,401);
     if(upload_owner){
@@ -530,9 +520,9 @@ static void receive(struct evhttp_request *r,void *opaque){
     if(writing && !pending)return error_json(r,503);
     if((pending||run_busy)&&!read&&!(run_busy&&(priority||meta_patch)))return error_json(r,409);
     struct evbuffer *input=evhttp_request_get_input_buffer(r);size_t len=evbuffer_get_length(input);
-    if((approval&&len>4096)||(!transcribe&&len>262144))return error_json(r,413);
+    if((approval&&len>4096)||(!transcribe&&!widget&&len>262144))return error_json(r,413);
     const char *body=len?(const char*)evbuffer_pullup(input,-1):"";
-    if(!body || (!transcribe&&memchr(body,0,len)))return error_json(r,400);
+    if(!body || (!transcribe&&!widget&&memchr(body,0,len)))return error_json(r,400);
     if(approval){
         // Keep JSON syntax and duplicate-key handling unambiguous before an
         // approval request enters the auxiliary queue. Blood owns semantics.
@@ -563,15 +553,21 @@ static void receive(struct evhttp_request *r,void *opaque){
                 evhttp_clear_headers(&fields);return recovery_missing(r);
             }
         }
-        if(selected&&read)sid=selected;
+        if(!widget&&selected&&read)sid=selected;
     }
-    int valid=recovery||!sid||!*sid||is_session(sid),b64=transcribe&&len>0;
+    int valid=recovery||widget||!sid||!*sid||is_session(sid),b64=(transcribe||widget)&&len>0;
     char *b64_buf=b64?malloc(4*((len+2)/3)+1):NULL;
     if(b64&&!b64_buf){if(!recovery&&query&&*query)evhttp_clear_headers(&fields);return error_json(r,500);}
     size_t b64_len=b64?(size_t)EVP_EncodeBlock((unsigned char*)b64_buf,(const unsigned char*)body,(int)len):0;
     json_t *req=valid?json_pack("{s:s,s:s,s:s,s:s%,s:b,s:s,s:s,s:s,s:i,s:s,s:s,s:s,s:s,s:s,s:s,s:s,s:b,s:b}","method",method,"path",path,
         "query",query?query:"","body",b64?b64_buf:body,b64?b64_len:len,"body_b64",b64,"request_key",key?key:"","sid",sid?sid:"","draft_id",did?did:"","handle",0,
         "selected_owner",selected_owner,"content_type",ct?ct:"","range",rng?rng:"","cookie",ck?ck:"","api_key",ak?ak:"","if_none_match",inm?inm:"","attention_source",asrc?asrc:"","auth_ok",auth,"head",cmd==EVHTTP_REQ_HEAD):NULL;
+    if(req&&(widget||widget_admin)){
+        json_t *hdrs=json_array();
+        for(const struct evkeyval *kv=in->tqh_first;kv&&hdrs;kv=kv->next.tqe_next)
+            json_array_append_new(hdrs,json_pack("[ss]",kv->key,kv->value));
+        if(hdrs)json_object_set_new(req,"headers",hdrs);
+    }
     free(b64_buf);
     if(!recovery&&query&&*query)evhttp_clear_headers(&fields);
     if(!req)return error_json(r,400);

@@ -1,0 +1,211 @@
+namespace widgets
+
+// Persistent disabled-widget settings stored in <widgetsDir>/widgets.yaml.
+// Go: internal/widgets/settings.go.
+
+pub const SETTINGS_FILE: str = "widgets.yaml"
+pub const MAX_SETTINGS_BYTES: u64 = 65536
+
+priv const SETTINGS_HEADER: str = "# Widgets turned off in term-llm, by directory name. term-llm rewrites this\n# file when a widget is disabled or enabled; to turn one back on by hand,\n# remove its name and reload widgets.\n"
+
+pub struct Settings {
+    disabled: Vec<str> = [],
+}
+
+pub fn settings_disabled_map(s: Settings) -> Map<str, bool> {
+    let ids: Map<str, bool> = Map.new()
+    for id in s.disabled {
+        ids.insert(id.clone(), true)
+    }
+    ids
+}
+
+pub fn with_disabled(ids: [str], id: str, disabled: bool) -> Vec<str> {
+    let next: Vec<str> = []
+    for v in ids {
+        if v != id { next.push(v.clone()) }
+    }
+    if disabled { next.push(id.clone()) }
+    // Insertion sort ascending
+    let i: u64 = 1
+    while i < next.len() {
+        let j = i
+        while j > 0 && next[j - 1] > next[j] {
+            let tmp = next[j - 1].clone()
+            next[j - 1] = next[j].clone()
+            next[j] = move tmp
+            j -= 1
+        }
+        i += 1
+    }
+    // Compact duplicates
+    let out: Vec<str> = []
+    for v in next {
+        if out.is_empty() || out[out.len() - 1] != v {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+pub fn read_settings(dir: str) -> Result<Settings, str> needs { agents.profile.Native, std.sys.Fs } {
+    let dir_stat = std.sys.Fs.stat(dir) catch {
+        err => {
+            if err.kind == .NotFound { return .Ok(Settings {}) }
+            return .Err("stat widgets dir: ${io_err_msg(err)}")
+        }
+    }
+    if dir_stat.kind != .Dir {
+        return .Err("widgets dir is not a directory")
+    }
+    let path = "$dir/$SETTINGS_FILE"
+    let st = std.sys.Fs.stat(path) catch {
+        err => {
+            if err.kind == .NotFound { return .Ok(Settings {}) }
+            return .Err("stat $SETTINGS_FILE: ${io_err_msg(err)}")
+        }
+    }
+    if st.kind != .File {
+        return .Err("$SETTINGS_FILE must be a regular file, not a symlink")
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        err => {
+            if err.kind == .NotFound { return .Ok(Settings {}) }
+            return .Err("$SETTINGS_FILE must be a regular file, not a symlink")
+        }
+    }
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let fstat = std.sys.Fs.stat_fd(fd) catch {
+        err => return .Err("stat $SETTINGS_FILE: ${io_err_msg(err)}")
+    }
+    if fstat.kind != .File {
+        return .Err("$SETTINGS_FILE must be a regular file, not a symlink")
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+            err => return .Err("read $SETTINGS_FILE: ${io_err_msg(err)}")
+        }
+        if n == 0 { break }
+        buf.push_bytes(chunk.view_of())
+        if buf.len() > MAX_SETTINGS_BYTES {
+            return .Err("$SETTINGS_FILE exceeds $MAX_SETTINGS_BYTES bytes")
+        }
+    }
+    let text = std.text.from_utf8_slice(buf.view_of()) catch {
+        _ => return .Err("parse $SETTINGS_FILE: invalid UTF-8")
+    }
+    if yaml_is_blank(text) { return .Ok(Settings {}) }
+    let json = match agents.profile.bundle_yaml("agent", text) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("parse $SETTINGS_FILE: $e"),
+    }
+    let out = Settings {}
+    try {
+        let root = std.json.Cursor.new(json)
+        if root.kind()? != .Object {
+            return .Err("parse $SETTINGS_FILE: expected YAML mapping")
+        }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            if key != "disabled" {
+                return .Err("parse $SETTINGS_FILE: unknown field ${std.json.encode(key)}")
+            }
+            if val.kind()? == .Null { continue }
+            if val.kind()? != .Array {
+                return .Err("parse $SETTINGS_FILE: disabled must be a list of strings")
+            }
+            while (val.next_elem()?) is .Some(el) {
+                if el.kind()? != .Str {
+                    return .Err("parse $SETTINGS_FILE: disabled entries must be strings")
+                }
+                out.disabled.push(el.as_str()?)
+            }
+        }
+    } catch { _ => return .Err("parse $SETTINGS_FILE: invalid structure") }
+    .Ok(move out)
+}
+
+priv fn yaml_quote_if_needed(s: str) -> str {
+    if s.is_empty() { return "\"\"" }
+    let safe = true
+    for b in std.bytes.of_str(s) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') {
+            safe = false
+            break
+        }
+    }
+    if safe && s != "true" && s != "false" && s != "null" && s != "yes" && s != "no" && s != "on" && s != "off" {
+        return s.clone()
+    }
+    std.json.encode(s)
+}
+
+pub fn format_settings_yaml(s: Settings) -> str {
+    let out = SETTINGS_HEADER.clone()
+    if s.disabled.is_empty() {
+        out.push("disabled: []\n")
+        return out
+    }
+    out.push("disabled:\n")
+    for id in s.disabled {
+        out.push("  - ")
+        out.push(yaml_quote_if_needed(id))
+        out.push("\n")
+    }
+    out
+}
+
+pub fn write_settings(dir: str, s: Settings) -> Result<(), str> needs { std.sys.Fs, std.sys.FsSys, std.sys.Random } {
+    let text = format_settings_yaml(s)
+    let raw = std.bytes.of_str(text)
+    if raw.len() > MAX_SETTINGS_BYTES {
+        return .Err("$SETTINGS_FILE exceeds $MAX_SETTINGS_BYTES bytes")
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => return .Err("create widgets dir: ${io_err_msg(err)}")
+    }
+    let pid = std.sys.FsSys.getpid()
+    let rbytes = std.sys.Random.bytes(8) catch { _ => [] }
+    let rnd: u64 = 0
+    for b in rbytes { rnd = (rnd << 8) | b.to_u64() }
+    let tmp = "$dir/.$SETTINGS_FILE.tmp.$pid.$rnd"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600u32) catch {
+        err => return .Err("create temp $SETTINGS_FILE: ${io_err_msg(err)}")
+    }
+    let write_ok = true
+    let write_err = ""
+    std.sys.Fs.write_all(fd, raw) catch {
+        err => { write_ok = false; write_err = "write $SETTINGS_FILE: ${io_err_msg(err)}" }
+    }
+    if write_ok {
+        std.sys.Fs.sync(fd, .Stable) catch {
+            err => { write_ok = false; write_err = "sync $SETTINGS_FILE: ${io_err_msg(err)}" }
+        }
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    if !write_ok {
+        let _ = try std.sys.Fs.remove(tmp)
+        return .Err(write_err)
+    }
+    let final_path = "$dir/$SETTINGS_FILE"
+    std.sys.Fs.rename(tmp, final_path) catch {
+        err => {
+            let _ = try std.sys.Fs.remove(tmp)
+            return .Err("replace $SETTINGS_FILE: ${io_err_msg(err)}")
+        }
+    }
+    .Ok(())
+}
+
+test "with_disabled sorts deduplicates and toggles entries" {
+    let a = with_disabled(["z", "a", "a"], "m", true)
+    assert a.len() == 3 && a[0] == "a" && a[1] == "m" && a[2] == "z"
+    let b = with_disabled(a.view_of(), "m", false)
+    assert b.len() == 2 && b[0] == "a" && b[1] == "z"
+    let y = format_settings_yaml(Settings { disabled: b })
+    assert y.contains("disabled:\n  - a\n  - z\n")
+}

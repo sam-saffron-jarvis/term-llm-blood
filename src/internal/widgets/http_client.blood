@@ -1,0 +1,394 @@
+namespace widgets
+
+// Pure Blood HTTP/1.1 client over loopback TCP and POSIX Unix domain sockets
+// for widget startup probes and reverse proxying.
+
+pub shareable extern service UnixNet {
+    fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
+pub struct ProxyRequest {
+    method: str,
+    target_path: str,
+    host_header: str,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+}
+
+pub struct ProxyResponse {
+    status: u64,
+    headers: Vec<(str, str)>,
+    body: Vec<u8>,
+}
+
+priv const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+
+pub fn free_port() -> Result<u16, str> needs { std.sys.Net } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch {
+        err => return .Err("listen loopback: ${io_err_msg(err)}")
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch {
+        err => return .Err("inspect local port: ${io_err_msg(err)}")
+    }
+    .Ok(port)
+}
+
+priv fn is_hop_by_hop(lower_name: str) -> bool {
+    lower_name == "connection" || lower_name == "keep-alive" || lower_name == "proxy-authenticate" ||
+    lower_name == "proxy-authorization" || lower_name == "te" || lower_name == "trailers" ||
+    lower_name == "transfer-encoding" || lower_name == "upgrade"
+}
+
+priv fn encode_http_request(req: ProxyRequest) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512 + req.body.len())
+    out.push_str(req.method)
+    out.push_byte(' ')
+    out.push_str(if req.target_path.is_empty() { "/" } else { req.target_path })
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(req.host_header)
+    out.push_str("\r\nConnection: close\r\n")
+    for (k, v) in req.headers {
+        let low = std.text.ascii_lower_str(k)
+        if low == "host" || low == "content-length" || is_hop_by_hop(low) { continue }
+        out.push_str(k)
+        out.push_str(": ")
+        out.push_str(v)
+        out.push_str("\r\n")
+    }
+    if !req.body.is_empty() || req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
+        out.push_str("Content-Length: ${req.body.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    if !req.body.is_empty() {
+        out.push_bytes(req.body.view_of())
+    }
+    out
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < buf.len() {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_hex_u64(raw: str) -> Result<u64, str> {
+    let trimmed = raw.trim()
+    let semi = trimmed.find(";") ?? trimmed.len()
+    let hex = trimmed[0..semi].trim()
+    if hex.is_empty() { return .Err("empty chunk length") }
+    let acc: u64 = 0
+    for b in std.bytes.of_str(hex) {
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .Err("invalid chunk hex")
+        }
+        if acc > (std.u64.MAX - digit) / 16 { return .Err("chunk length overflow") }
+        acc = acc * 16 + digit
+    }
+    .Ok(acc)
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Result<(Vec<u8>, bool), str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    loop {
+        let line_end: Option<u64> = .None
+        let i = pos
+        while i + 1 < raw.len() {
+            if raw[i] == 13 && raw[i + 1] == 10 {
+                line_end = .Some(i)
+                break
+            }
+            i += 1
+        }
+        let .Some(le) = line_end else { return .Ok((out.view_of().to_vec(), false)) }
+        let line = std.text.from_utf8_slice(raw[pos..le]) catch { _ => return .Err("invalid chunk size line") }
+        let chunk_len = parse_hex_u64(line)?
+        pos = le + 2
+        if chunk_len == 0 {
+            if pos + 2 <= raw.len() && raw[pos] == 13 && raw[pos + 1] == 10 {
+                return .Ok((out.view_of().to_vec(), true))
+            }
+            // Wait for trailing CRLF after zero chunk (or trailers + CRLFCRLF)
+            if find_crlfcrlf(raw[pos..]).is_some() {
+                return .Ok((out.view_of().to_vec(), true))
+            }
+            return .Ok((out.view_of().to_vec(), false))
+        }
+        if pos + chunk_len + 2 > raw.len() {
+            return .Ok((out.view_of().to_vec(), false))
+        }
+        out.push_bytes(raw[pos..pos + chunk_len])
+        pos += chunk_len
+        if raw[pos] == 13 && raw[pos + 1] == 10 {
+            pos += 2
+        } else {
+            return .Err("missing chunk terminator")
+        }
+    }
+}
+
+priv fn try_parse_http_response(raw: [u8], is_head: bool, eof: bool) -> Result<Option<ProxyResponse>, str> {
+    let .Some(hdr_end) = find_crlfcrlf(raw) else {
+        if eof { return .Err("incomplete HTTP response headers") }
+        return .Ok(.None)
+    }
+    let head_str = std.text.from_utf8_slice(raw[0..hdr_end]) catch {
+        _ => return .Err("invalid UTF-8 in HTTP response headers")
+    }
+    let lines = std.text.split(head_str, "\r\n")
+    if lines.is_empty() { return .Err("empty HTTP response") }
+    let status_line = lines[0]
+    let sp1 = status_line.find(" ") ?? return .Err("malformed HTTP status line")
+    let after_ver = status_line[sp1 + 1..].trim()
+    let sp2 = after_ver.find(" ") ?? after_ver.len()
+    let code_str = after_ver[0..sp2]
+    let status = std.text.parse_u64(code_str) catch { _ => return .Err("invalid HTTP status code") }
+    if status < 100 || status > 599 { return .Err("out-of-range HTTP status code") }
+
+    let headers: Vec<(str, str)> = []
+    let chunked = false
+    let content_length: Option<u64> = .None
+    let idx: u64 = 1
+    while idx < lines.len() {
+        let line = lines[idx]
+        idx += 1
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? continue
+        let k = line[0..colon].trim()
+        let v = line[colon + 1..].trim()
+        if k.is_empty() { continue }
+        let low = std.text.ascii_lower_str(k)
+        if low == "transfer-encoding" && std.text.ascii_lower_str(v).contains("chunked") {
+            chunked = true
+            continue
+        }
+        if low == "content-length" {
+            content_length = (try std.text.parse_u64(v)).ok()
+            continue
+        }
+        if is_hop_by_hop(low) { continue }
+        headers.push((k.clone(), v.clone()))
+    }
+
+    let body_slice = raw[hdr_end + 4..]
+    if is_head || status == 204 || status == 304 || (status >= 100 && status < 200) {
+        return .Ok(.Some(ProxyResponse { status, headers: move headers, body: [] }))
+    }
+    if chunked {
+        let (decoded, done) = decode_chunked_body(body_slice)?
+        if !done && !eof { return .Ok(.None) }
+        return .Ok(.Some(ProxyResponse { status, headers: move headers, body: move decoded }))
+    }
+    if content_length is .Some(cl) {
+        if body_slice.len() < cl && !eof { return .Ok(.None) }
+        let take = if cl < body_slice.len() { cl } else { body_slice.len() }
+        let b = std.bytes.Bytes.with_capacity(take)
+        if take > 0 { b.push_bytes(body_slice[0..take]) }
+        return .Ok(.Some(ProxyResponse { status, headers: move headers, body: b.view_of().to_vec() }))
+    }
+    if !eof { return .Ok(.None) }
+    let b = std.bytes.Bytes.with_capacity(body_slice.len())
+    if !body_slice.is_empty() { b.push_bytes(body_slice) }
+    .Ok(.Some(ProxyResponse { status, headers: move headers, body: b.view_of().to_vec() }))
+}
+
+pub fn parse_http_response(raw: [u8], is_head: bool) -> Result<ProxyResponse, str> {
+    match try_parse_http_response(raw, is_head, true)? {
+        .Some(resp) => .Ok(move resp),
+        .None => .Err("incomplete HTTP response"),
+    }
+}
+
+priv fn poll_fd(fd: i32, events: i16, timeout_ms: i32) -> Result<i16, str> needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd, events)
+    let n = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms) catch {
+        err => return .Err("poll error: ${err.code}")
+    }
+    if n == 0 { return .Err("timeout") }
+    .Ok(batch.items[0].revents)
+}
+
+priv fn raw_fd_exchange(fd: i32, tx: [u8], is_head: bool, timeout_ms: i32) -> Result<ProxyResponse, str>
+needs { std.os.Libc, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return .Err("write timeout") }
+        let rem = ((deadline_ns - now) / 1_000_000).to_i32()
+        let wait = if rem < 1 { 1 } else { rem }
+        let _ = poll_fd(fd, std.os.POLLOUT, wait)?
+        let wrote = std.os.Libc.write(fd, tx[sent..]) catch {
+            err => return .Err("write error: ${err.code}")
+        }
+        if wrote <= 0 { return .Err("short write") }
+        sent += wrote.to_u64()
+    }
+
+    let resp = std.bytes.Bytes.with_capacity(4096)
+    let scratch = std.bytes.Bytes.zeroed(16384)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return .Err("read timeout") }
+        let rem = ((deadline_ns - now) / 1_000_000).to_i32()
+        let wait = if rem < 1 { 1 } else { rem }
+        let rev = poll_fd(fd, std.os.POLLIN, wait)?
+        if (rev & (std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR)) == 0 {
+            continue
+        }
+        let n = std.os.Libc.read(fd, mut scratch.slice_mut(0, scratch.len())) catch {
+            err => return .Err("read error: ${err.code}")
+        }
+        if n <= 0 {
+            return parse_http_response(resp.view_of(), is_head)
+        }
+        resp.push_bytes(scratch.view_of()[0..n.to_u64()])
+        if resp.len() > MAX_RESPONSE_BYTES {
+            return .Err("widget response exceeds size limit")
+        }
+        if try_parse_http_response(resp.view_of(), is_head, false)? is .Some(done) {
+            return .Ok(move done)
+        }
+    }
+}
+
+priv fn wait_poller(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline_ns: u64) -> Result<(), str>
+needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return .Err("timeout") }
+    let wait_ns = deadline_ns - now
+    events.clear()
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns)) catch {
+        err => return .Err("poll wait: ${io_err_msg(err)}")
+    }
+    if n == 0 { return .Err("timeout") }
+    .Ok(())
+}
+
+pub fn send_http_tcp(port: u16, req: ProxyRequest, timeout_ms: i32) -> Result<ProxyResponse, str>
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let wait_ns = timeout_ms.to_u64() * 1_000_000
+    let deadline_ns = std.sys.Clock.now() + wait_ns
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), std.sys.poll_timespec(.Some(wait_ns))) catch {
+        err => return .Err("connect 127.0.0.1:$port: ${io_err_msg(err)}")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        err => return .Err("set nonblocking: ${io_err_msg(err)}")
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        err => return .Err("poll open: ${io_err_msg(err)}")
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let tok = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable)) catch {
+        err => return .Err("poll register: ${io_err_msg(err)}")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+
+    let is_head = req.method == "HEAD"
+    let wire = encode_http_request(req)
+    let sent: u64 = 0
+    while sent < wire.len() {
+        wait_poller(mut poller, mut events, deadline_ns)?
+        sent += std.sys.Net.send_from(fd, wire, sent) catch {
+            err => {
+                if err.kind is .WouldBlock { 0 } else { return .Err("send request: ${io_err_msg(err)}") }
+            }
+        }
+    }
+
+    std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable)) catch {
+        err => return .Err("poll modify: ${io_err_msg(err)}")
+    }
+    let resp = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        wait_poller(mut poller, mut events, deadline_ns)?
+        let n = std.sys.Net.recv_upto(fd, mut resp, 16384) catch {
+            err => {
+                if err.kind is .WouldBlock { continue }
+                return .Err("read response: ${io_err_msg(err)}")
+            }
+        }
+        if resp.len() > MAX_RESPONSE_BYTES {
+            return .Err("widget response exceeds size limit")
+        }
+        if n == 0 {
+            return parse_http_response(resp.view_of(), is_head)
+        }
+        if try_parse_http_response(resp.view_of(), is_head, false)? is .Some(done) {
+            return .Ok(move done)
+        }
+    }
+}
+
+pub fn send_http_unix(sock_path: str, req: ProxyRequest, timeout_ms: i32) -> Result<ProxyResponse, str>
+needs { std.os.Libc, std.sys.Clock, UnixNet } {
+    let path_bytes = std.bytes.of_str(sock_path)
+    let is_macos = std.os.target() is .MacOs
+    let max_path: u64 = if is_macos { 103 } else { 107 }
+    if path_bytes.is_empty() || path_bytes.len() > max_path {
+        return .Err("unix socket path too long")
+    }
+    // AF_UNIX = 1, SOCK_STREAM = 1
+    let fd = std.os.Libc.socket(1, 1, 0) catch {
+        err => return .Err("create unix socket: ${err.code}")
+    }
+    defer { let _ = UnixNet.close(fd) catch { _ => 0 } }
+
+    let total_len: u64 = if is_macos { 106 } else { 110 }
+    let addr = std.bytes.Bytes.zeroed(total_len)
+    let s = addr.slice_mut(0, total_len)
+    if is_macos {
+        s[0] = total_len.to_u8()
+        s[1] = 1u8
+    } else {
+        s[0] = 1u8
+        s[1] = 0u8
+    }
+    let i: u64 = 0
+    while i < path_bytes.len() {
+        s[2 + i] = path_bytes[i]
+        i += 1
+    }
+    let connect_len: u32 = (2 + path_bytes.len() + 1).to_u32()
+    let _ = UnixNet.connect(fd, addr.view_of(), connect_len) catch {
+        err => return .Err("connect unix $sock_path: ${err.code}")
+    }
+
+    let is_head = req.method == "HEAD"
+    let wire = encode_http_request(req)
+    raw_fd_exchange(fd, wire.view_of(), is_head, timeout_ms)
+}
+
+test "parse_http_response handles content-length chunked and 204" {
+    let raw1 = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Demo: yes\r\nContent-Length: 5\r\n\r\nhello")
+    let .Ok(r1) = parse_http_response(raw1, false) else { assert false; return }
+    assert r1.status == 200
+    assert std.text.from_utf8(r1.body)? == "hello"
+    assert r1.headers.len() == 2
+
+    let raw2 = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let .Ok(r2) = parse_http_response(raw2, false) else { assert false; return }
+    assert r2.status == 200
+    assert std.text.from_utf8(r2.body)? == "hello world"
+
+    let raw3 = std.bytes.of_str("HTTP/1.1 204 No Content\r\nX-Empty: 1\r\n\r\n")
+    let .Ok(r3) = parse_http_response(raw3, false) else { assert false; return }
+    assert r3.status == 204 && r3.body.is_empty()
+}

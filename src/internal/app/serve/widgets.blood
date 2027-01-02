@@ -1,0 +1,256 @@
+namespace app.serve
+
+// Web widget routes (/widgets, /widgets/<mount>/..., /admin/widgets/*) and directory resolution.
+// Go: internal/app/serve/serve_widgets.go, internal/app/serve/widgetweb/endpoints.go,
+// internal/app/serve/serve_server_config.go.
+
+pub fn resolve_widgets_dir(flag_val: str, config_val: str) -> Result<str, str> needs { std.sys.Env } {
+    if !flag_val.is_empty() { return .Ok(flag_val.clone()) }
+    if !config_val.is_empty() { return .Ok(config_val.clone()) }
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if !xdg.is_empty() {
+        return .Ok("$xdg/term-llm/widgets")
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        return .Ok("$home/.config/term-llm/widgets")
+    }
+    .Err("resolve widgets dir: HOME is not set")
+}
+
+priv fn has_authorization_header(headers: [Vec<str>]) -> bool {
+    for pair in headers {
+        if pair.len() >= 2 && std.text.ascii_lower_str(pair[0]) == "authorization" {
+            if !pair[1].trim().is_empty() { return true }
+        }
+    }
+    false
+}
+
+pub fn widget_authorized(req: Request, token: str, allow_cookie_write: bool) -> bool {
+    if token.is_empty() { return true }
+    // Explicit invalid Authorization header must never fall back to cookie or X-Api-Key.
+    if has_authorization_header(req.headers.view_of()) {
+        return req.auth_ok
+    }
+    if req.auth_ok { return true }
+    if !req.api_key.is_empty() && constant_time_eq(req.api_key.trim(), token) { return true }
+    if (allow_cookie_write || req.method == "GET") && cookie_token_matches(req.cookie, token) {
+        return true
+    }
+    false
+}
+
+priv fn request_header_pairs(headers: [Vec<str>]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in headers {
+        if pair.len() >= 2 {
+            out.push((pair[0].clone(), pair[1].clone()))
+        }
+    }
+    out
+}
+
+priv fn send_plain(status: u64, message: str, extra_headers: [(str, str)] = []) needs { image.Native } {
+    let hdrs: Vec<(str, str)> = [("Content-Type", "text/plain; charset=utf-8")]
+    for (k, v) in extra_headers { hdrs.push((k.clone(), v.clone())) }
+    send_raw(status, hdrs.view_of(), std.bytes.of_str("$message\n"))
+}
+
+priv fn redirect_location(base_path: str, suffix: str) -> str {
+    let clean_base = base_path.clone()
+    while clean_base.ends_with("/") {
+        clean_base = clean_base[0..clean_base.len() - 1].clone()
+    }
+    "$clean_base$suffix"
+}
+
+pub fn is_widget_route(path: str) -> bool {
+    path == "/widgets" || path.starts_with("/widgets/") || path.starts_with("/admin/widgets/")
+}
+
+pub fn handle_widgets_route(
+    req: Request,
+    mut mgr: widgets.Manager,
+    base_path: str,
+    listen_host: str,
+    token: str,
+) needs { agents.profile.Native, image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, widgets.UnixNet } {
+    if !widgets.is_enabled(mgr) {
+        send(404, "{\"error\":{\"message\":\"Not found\"}}")
+        return
+    }
+
+    let is_widget_app = req.path == "/widgets" || req.path.starts_with("/widgets/")
+    if !widget_authorized(req, token, is_widget_app) {
+        send(401, app.serve.sessions.openai_error("invalid_api_key", "invalid authentication credentials"))
+        return
+    }
+
+    // GET /widgets -> HTML index
+    if req.path == "/widgets" {
+        let html = widgets.render_index(mut mgr)
+        send_raw(200, [("Content-Type", "text/html; charset=utf-8")], std.bytes.of_str(html))
+        return
+    }
+
+    // /widgets/ -> 307 redirect to {base}/widgets
+    if req.path == "/widgets/" {
+        let loc = redirect_location(base_path, "/widgets")
+        send_raw(307, [("Location", loc), ("Content-Type", "text/html; charset=utf-8")], std.bytes.of_str(""))
+        return
+    }
+
+    // /widgets/<mount> or /widgets/<mount>/<rest>
+    if req.path.starts_with("/widgets/") {
+        let rest = req.path[9..]
+        match (try rest.find("/")) {
+            .Err(_) => {
+                if rest.is_empty() {
+                    send_plain(404, "404 page not found")
+                    return
+                }
+                let loc = redirect_location(base_path, "/widgets/$rest/")
+                send_raw(307, [("Location", loc), ("Content-Type", "text/html; charset=utf-8")], std.bytes.of_str(""))
+                return
+            },
+            .Ok(pos) => {
+                let mount = rest[0..pos]
+                if mount.is_empty() {
+                    send_plain(404, "404 page not found")
+                    return
+                }
+                let widget_path = rest[pos..]
+                let raw_body: Vec<u8> = if req.body_b64 {
+                    std.enc.base64_decode_vec(std.bytes.of_str(req.body), std.enc.Base64.Standard) catch {
+                        _ => { send_plain(400, "invalid request body"); return }
+                    }
+                } else {
+                    let out: Vec<u8> = []
+                    for b in std.bytes.of_str(req.body) { out.push(b) }
+                    out
+                }
+                let http_method = if req.head { "HEAD" } else { req.method.clone() }
+                let hdr_pairs = request_header_pairs(req.headers.view_of())
+                match widgets.proxy(mut mgr, mount, http_method, widget_path, req.query, hdr_pairs.view_of(), raw_body.view_of(), listen_host) {
+                    .Ok(resp) => {
+                        send_raw(resp.status, resp.headers.view_of(), resp.body.view_of())
+                    },
+                    .Err((code, msg)) => {
+                        send_plain(code, msg)
+                    },
+                }
+                return
+            },
+        }
+    }
+
+    // GET /admin/widgets/status
+    if req.path == "/admin/widgets/status" {
+        if req.method != "GET" || req.head {
+            send_plain(405, "method not allowed")
+            return
+        }
+        let body = widgets.status_json(mut mgr)
+        send_raw(200, [("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store")], std.bytes.of_str(body))
+        return
+    }
+
+    // POST /admin/widgets/reload
+    if req.path == "/admin/widgets/reload" {
+        if req.method != "POST" {
+            send_plain(405, "method not allowed")
+            return
+        }
+        let errs = widgets.reload(mut mgr)
+        let ok = errs.is_empty()
+        let out = "{\"ok\":$ok"
+        if !errs.is_empty() {
+            out.push(",\"errors\":[")
+            let i: u64 = 0
+            while i < errs.len() {
+                if i > 0 { out.push(",") }
+                out.push(std.json.encode(errs[i]))
+                i += 1
+            }
+            out.push("]")
+        }
+        out.push("}")
+        send(200, out)
+        return
+    }
+
+    // POST /admin/widgets/stop
+    if req.path == "/admin/widgets/stop" {
+        if req.method != "POST" {
+            send_plain(405, "method not allowed")
+            return
+        }
+        widgets.stop_all(mut mgr)
+        send(200, "{\"ok\":true}")
+        return
+    }
+
+    // POST /admin/widgets/<mount>/{stop,enable,disable}
+    if req.path.starts_with("/admin/widgets/") {
+        let tail = req.path[15..]
+        let .Ok(slash) = (try tail.find("/")) else {
+            send_plain(404, "404 page not found")
+            return
+        }
+        let mount = tail[0..slash]
+        let action = tail[slash + 1..]
+        if mount.is_empty() || (action != "stop" && action != "enable" && action != "disable") {
+            send_plain(404, "404 page not found")
+            return
+        }
+        if req.method != "POST" {
+            send_plain(405, "method not allowed", [("Allow", "POST")])
+            return
+        }
+        let action_res: Result<str, str> = if action == "stop" {
+            match widgets.stop_mount(mut mgr, mount) {
+                .Ok(_) => .Ok(""),
+                .Err(e) => .Err(e),
+            }
+        } else {
+            widgets.set_disabled(mut mgr, mount, action == "disable")
+        }
+        match action_res {
+            .Ok(warning) => {
+                let st = widgets.status(mut mgr)
+                send(200, widgets.encode_action_response(st, warning))
+            },
+            .Err(msg) => {
+                if msg.starts_with("widget not found") {
+                    send_plain(404, msg)
+                } else {
+                    send_plain(500, msg)
+                }
+            },
+        }
+        return
+    }
+
+    send(404, "{\"error\":{\"message\":\"Not found\"}}")
+}
+
+test "widget_authorized enforces cookie and invalid bearer rules" {
+    let base = Request { method: "POST", path: "/widgets/demo/act", query: "", sid: "", request_key: "", body: "", cookie: "term_llm_token=secret" }
+    assert widget_authorized(base, "secret", true)
+    assert !widget_authorized(base, "secret", false)
+
+    let bad_bearer = Request {
+        method: "POST", path: "/widgets/demo/act", query: "", sid: "", request_key: "", body: "",
+        cookie: "term_llm_token=secret",
+        headers: [["Authorization", "Bearer wrong"]],
+        auth_ok: false,
+    }
+    assert !widget_authorized(bad_bearer, "secret", true)
+
+    let get_admin_cookie = Request { method: "GET", path: "/admin/widgets/status", query: "", sid: "", request_key: "", body: "", cookie: "term_llm_token=secret" }
+    assert widget_authorized(get_admin_cookie, "secret", false)
+
+    let post_admin_apikey = Request { method: "POST", path: "/admin/widgets/stop", query: "", sid: "", request_key: "", body: "", api_key: "secret" }
+    assert widget_authorized(post_admin_apikey, "secret", false)
+}

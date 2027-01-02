@@ -8,6 +8,9 @@ pub struct Options {
     title: str = "",
     sidebar_sessions: str = "all",
     files_dir: str = "",
+    enable_widgets_set: bool = false,
+    disable_widgets: bool = false,
+    widgets_dir: str = "",
     provider: str = "",
     token: str = "",
     auth: str = "bearer",
@@ -25,7 +28,7 @@ pub struct Options {
 @derive(std.Json)
 priv struct Config { file: str, web: bool, jobs: bool, api: bool, base: str, token: str, title: str, yes: str, no: str, approvals: bool = false, uploads: bool = false, upload_owner: str = "", }
 @derive(std.Json)
-pub struct Request { method: str, path: str, query: str, sid: str, draft_id: str = "", request_key: str, body: str, body_b64: bool = false, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", if_none_match: str = "", attention_source: str = "", auth_ok: bool = false, head: bool = false, }
+pub struct Request { method: str, path: str, query: str, sid: str, draft_id: str = "", request_key: str, body: str, body_b64: bool = false, handle: u64 = 0, selected_owner: str = "", content_type: str = "", range: str = "", cookie: str = "", api_key: str = "", if_none_match: str = "", attention_source: str = "", auth_ok: bool = false, head: bool = false, headers: Vec<Vec<str>> = [], }
 
 @derive(std.Json)
 priv struct QueuedJobServiceStart { file: str, parent: str, workspace: str, endpoint: str }
@@ -70,7 +73,11 @@ pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
     try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
 }
 
-priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, startup_dir: str, startup_git_root: Result<str, str>, projects_enabled: bool, token: str, mut runs: app.serve.sessions.Runs) needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, startup_dir: str, startup_git_root: Result<str, str>, projects_enabled: bool, token: str, base_path: str, listen_host: str, mut widgets_mgr: widgets.Manager, mut runs: app.serve.sessions.Runs) needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, widgets.UnixNet, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    if is_widget_route(req.path) {
+        handle_widgets_route(req, mut widgets_mgr, base_path, listen_host, token)
+        return
+    }
     if req.path.starts_with("/files/") {
         handle_files(req, files_dir, token)
         return
@@ -272,7 +279,8 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         }
         let agent = if agents_state.pinned is .Some(p) { p.key.clone() } else { "" }
         let data = if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" {
-            app.serve.sessions.query(req,.None,runs.approval_default,runs.approval_effective,runs.guardian_available)
+            let ws_json = if req.path == "/v1/sessions" && !req.sid.is_empty() { widgets.status_json(mut widgets_mgr) } else { "" }
+            app.serve.sessions.query(req,.None,runs.approval_default,runs.approval_effective,runs.guardian_available,ws_json)
         } else { agent_read(req.path,name,model,agent,agents_state.pinned.is_some(),runs.display,agents_state.catalog_json,projects_enabled) }
         if !data.is_empty() { send(200,data); return }
         send(404,"{\"error\":{\"message\":\"Not found\"}}")
@@ -294,12 +302,15 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
     send(405, app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
 }
 
-pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, classify.transport.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } {
+pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, classify.transport.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, widgets.UnixNet, std.sys.Threads, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.os.Libc } {
     let opts = match parse(args) {
         .Ok(v) => v,
         .Err(e) => return cmd.cli_error(e),
     }
     if opts.help { return cmd.print_cli(if opts.jobs && !opts.api { app.serve.jobs.help() } else { help() }) }
+    if opts.enable_widgets_set {
+        let _ = std.sys.Stdio.write_err_bytes("Warning: --enable-widgets is deprecated and has no effect; widgets are enabled by default. Use --disable-widgets to opt out.\n") catch { _ => () }
+    }
     if opts.jobs && opts.auth == "none" { return cmd.cli_error("serve jobs requires a bearer token; authorized clients can run local programs") }
     let token = if opts.auth == "none" { "" } else if !opts.token.is_empty() { opts.token.clone() } else { std.sys.Env.var("TERM_LLM_SERVE_TOKEN") ?? "" }
     if !opts.agent.is_empty() && token.trim().is_empty() { return cmd.cli_error("installed web agents require TERM_LLM_SERVE_TOKEN or --token") }
@@ -478,6 +489,21 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
         return cmd.cli_error("--projects requires a writable SQLite session store with project support")
     }
     let startup_dir = std.sys.cwd() ?? ""
+    let widgets_cfg_dir = match config_string(snapshot, "serve", "widgets_dir") {
+        .Ok(value) => move value,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let widgets_mgr = if opts.web && !opts.disable_widgets {
+        let wdir = match resolve_widgets_dir(opts.widgets_dir, widgets_cfg_dir) {
+            .Ok(v) => move v,
+            .Err(e) => return cmd.cli_error(e),
+        }
+        widgets.new_manager(wdir, opts.base)
+    } else {
+        widgets.new_disabled()
+    }
+    defer { widgets.close(move widgets_mgr) }
+    let listen_host = "${opts.host}:${opts.port}"
     if image.Native.web_open(std.bytes.of_str(raw), opts.port) != 1 { return cmd.cli_error("cannot start local web listener") }
     if opts.jobs {
         let init = std.bytes.Bytes.zeroed(1)
@@ -556,6 +582,12 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
         if opts.web { app.serve.sessions.prune(mut runs,std.sys.Clock.now()) }
         if n == std.u64.MAX {
             idle_ticks += 1
+            if opts.web {
+                widgets.reap_exited(mut widgets_mgr)
+                if (idle_ticks % 60) == 0 {
+                    widgets.reap_idle(mut widgets_mgr)
+                }
+            }
             if opts.web && (idle_ticks % 5) == 0 {
                 app.serve.sessions.recover_expired_response_runs()
             }
@@ -596,7 +628,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
             }
         }
         if opts.web || (opts.jobs && req.path.starts_with("/v2/")) {
-            dispatch(req,name,model,cfg,path,agents_state,opts.jobs,files_dir,web_push,startup_dir,startup_git_root,projects_enabled,token,mut runs)
+            dispatch(req,name,model,cfg,path,agents_state,opts.jobs,files_dir,web_push,startup_dir,startup_git_root,projects_enabled,token,opts.base,listen_host,mut widgets_mgr,mut runs)
         } else {
             send(404,"{\"error\":{\"message\":\"Not found\"}}")
         }
