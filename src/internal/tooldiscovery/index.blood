@@ -1,0 +1,414 @@
+namespace tooldiscovery
+
+// Lexical BM25 + field-boosted search index for deferred MCP tool catalogues.
+// Mirrors Go `internal/tooldiscovery/index.go`.
+
+priv const SCHEMA_TRAVERSAL_DEPTH: u64 = 6
+priv const MAX_SCHEMA_TERMS: u64 = 512
+
+pub struct CatalogTool {
+    pub name: str,
+    pub original_name: str,
+    pub server: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub namespace_description: str = "",
+    pub input_schema_json: str = "",
+    pub output_schema_json: str = "",
+    pub raw_tool_json: str = "",
+    pub annotations_present: bool = false,
+    pub read_only: bool = false,
+    pub destructive: bool = false,
+    pub idempotent: bool = false,
+    pub open_world: bool = false,
+    pub schema_hash: str = "",
+}
+
+pub struct SearchResult {
+    pub id: str,
+    pub score: f64,
+}
+
+priv struct IndexEntry {
+    priv id: str,
+    priv name: str,
+    priv original: str,
+    priv server: str,
+    priv name_terms: Vec<str>,
+    priv title_terms: Vec<str>,
+    priv desc_terms: Vec<str>,
+    priv param_terms: Vec<str>,
+    priv output_terms: Vec<str>,
+    priv hints: Vec<str>,
+    priv all: Map<str, u64>,
+    priv length: u64,
+}
+
+pub struct SearchIndex {
+    priv entries: Vec<IndexEntry>,
+    priv doc_freq: Map<str, u64>,
+    priv avg_length: f64,
+}
+
+priv fn is_ascii_upper(c: std.text.Char) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_ascii_lower(c: std.text.Char) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_ascii_digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_token_char(c: std.text.Char) -> bool {
+    is_ascii_lower(c) || is_ascii_upper(c) || is_ascii_digit(c) || c >= 0x80
+}
+
+/// Splits camelCase and non-alphanumeric separators into lowercase tokens,
+/// matching Go's `tokenize`.
+pub fn tokenize(value: str) -> Vec<str> {
+    if value.is_empty() { return [] }
+    let expanded = ""
+    let prev: std.text.Char = '\0'
+    let at: u64 = 0
+    let first = true
+    while at < value.len() {
+        let dec = std.text.decode_char(value, at)
+        let ch = dec.c
+        if !first && is_ascii_upper(ch) && (is_ascii_lower(prev) || is_ascii_digit(prev)) {
+            expanded.push(" ")
+        }
+        if is_token_char(ch) {
+            expanded.push(std.text.lower(value[at..at + dec.len]))
+        } else {
+            expanded.push(" ")
+        }
+        prev = ch
+        first = false
+        at += dec.len
+    }
+    let out: Vec<str> = []
+    for part in expanded.split(" ") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+priv fn push_tokens_bounded(mut terms: Vec<str>, text: str) {
+    if terms.len() >= MAX_SCHEMA_TERMS { return }
+    for t in tokenize(text) {
+        if terms.len() >= MAX_SCHEMA_TERMS { break }
+        terms.push(t.clone())
+    }
+}
+
+priv fn visit_schema_cursor(cur: std.json.Cursor, remaining: i64, mut terms: Vec<str>) fails { std.json.Bad } {
+    if remaining < 0 || terms.len() >= MAX_SCHEMA_TERMS { return }
+    let kind = cur.kind()?
+    if kind == .Object {
+        let obj = cur.clone()
+        while (obj.next_field()?) is .Some(f) {
+            if terms.len() >= MAX_SCHEMA_TERMS { return }
+            let key = f.key_str()?
+            if key == "properties" {
+                if f.value.kind()? == .Object {
+                    let props = f.value.clone()
+                    while (props.next_field()?) is .Some(pf) {
+                        if terms.len() >= MAX_SCHEMA_TERMS { return }
+                        push_tokens_bounded(mut terms, pf.key_str()?)
+                        visit_schema_cursor(pf.value, remaining - 1, mut terms)?
+                    }
+                }
+            } else if key == "description" || key == "title" {
+                if f.value.kind()? == .Str {
+                    push_tokens_bounded(mut terms, f.value.as_str()?)
+                }
+            } else if key == "items" || key == "anyOf" || key == "oneOf" || key == "allOf" || key == "$$defs" || key == "definitions" {
+                visit_schema_cursor(f.value, remaining - 1, mut terms)?
+            }
+        }
+    } else if kind == .Array {
+        let arr = cur.clone()
+        while (arr.next_elem()?) is .Some(elem) {
+            if terms.len() >= MAX_SCHEMA_TERMS { return }
+            visit_schema_cursor(elem, remaining - 1, mut terms)?
+        }
+    }
+}
+
+/// Extracts searchable terms from a JSON Schema string up to depth 6 (max 512 terms).
+pub fn schema_terms(schema_json: str, depth: u64 = SCHEMA_TRAVERSAL_DEPTH) -> Vec<str> {
+    if schema_json.trim().is_empty() { return [] }
+    let terms: Vec<str> = []
+    let _ = visit_schema_cursor(std.json.Cursor.new(schema_json), depth.to_i64(), mut terms) catch { _ => () }
+    terms
+}
+
+priv fn annotation_terms(tool: CatalogTool) -> Vec<str> {
+    if !tool.annotations_present { return [] }
+    let raw = if tool.read_only { "read readonly read-only" } else { "write mutation" }
+    let out = tokenize(raw)
+    if tool.destructive { out.push("destructive") }
+    if tool.idempotent { out.push("idempotent") }
+    if tool.open_world { out.push("external"); out.push("network") }
+    out
+}
+
+priv fn build_term_set(terms: [str]) -> Set<str> {
+    let s: Set<str> = Set.new()
+    for t in terms { let _ = s.insert(t.clone()) }
+    s
+}
+
+/// Builds a BM25 + lexical search index over `tools`.
+pub fn build_index(tools: [CatalogTool]) -> SearchIndex {
+    let entries: Vec<IndexEntry> = []
+    let doc_freq: Map<str, u64> = Map.new()
+    let total_len: f64 = 0.0
+    for tool in tools {
+        let name_terms = tokenize("${tool.name} ${tool.original_name}")
+        let title_terms = tokenize(tool.title)
+        let desc_terms = tokenize("${tool.description} ${tool.namespace_description}")
+        let param_terms = schema_terms(tool.input_schema_json, SCHEMA_TRAVERSAL_DEPTH)
+        let output_terms = schema_terms(tool.output_schema_json, SCHEMA_TRAVERSAL_DEPTH)
+        let hints = annotation_terms(tool)
+        let all: Map<str, u64> = Map.new()
+        let length: u64 = 0
+        for group in [name_terms.view_of(), title_terms.view_of(), desc_terms.view_of(), param_terms.view_of(), output_terms.view_of(), hints.view_of()] {
+            for t in group {
+                let prev = all.lookup(t) ?? 0u64
+                all.insert(t.clone(), prev + 1u64)
+                length += 1
+            }
+        }
+        let seen: Set<str> = Set.new()
+        for group in [name_terms.view_of(), title_terms.view_of(), desc_terms.view_of(), param_terms.view_of(), output_terms.view_of(), hints.view_of()] {
+            for t in group {
+                if !seen.contains_str(t) {
+                    let _ = seen.insert(t.clone())
+                    let prev_df = doc_freq.lookup(t) ?? 0u64
+                    doc_freq.insert(t.clone(), prev_df + 1u64)
+                }
+            }
+        }
+        total_len += length.to_f64()
+        entries.push(IndexEntry {
+            id: tool.name.clone(),
+            name: std.text.lower(tool.name),
+            original: std.text.lower(tool.original_name),
+            server: std.text.lower(tool.server),
+            name_terms: move name_terms,
+            title_terms: move title_terms,
+            desc_terms: move desc_terms,
+            param_terms: move param_terms,
+            output_terms: move output_terms,
+            hints: move hints,
+            all: move all,
+            length,
+        })
+    }
+    let avg_length = if entries.is_empty() { 0.0 } else { total_len / entries.len().to_f64() }
+    // Deterministic ascending order by ID (matching Go)
+    let ids: Vec<str> = []
+    for e in entries { ids.push(e.id.clone()) }
+    ids.sort()
+    let sorted: Vec<IndexEntry> = []
+    for id in ids {
+        for e in entries {
+            if e.id == id { sorted.push(e.clone()); break }
+        }
+    }
+    SearchIndex { entries: move sorted, doc_freq: move doc_freq, avg_length }
+}
+
+priv fn approx_ln(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    // Range-reduce x = m * 2^k with m in [0.5, 1.5) and evaluate atanh series.
+    let v = x
+    let k: i64 = 0
+    while v >= 1.5 { v = v * 0.5; k += 1 }
+    while v < 0.75 { v = v * 2.0; k -= 1 }
+    let y = (v - 1.0) / (v + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = y
+    let d: f64 = 3.0
+    for _ in 0..8u64 {
+        term = term * y2
+        sum = sum + term / d
+        d = d + 2.0
+    }
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+priv fn lexical_score(idx: SearchIndex, entry: IndexEntry, query: str, terms: [str]) -> f64 {
+    let score: f64 = 0.0
+    let matched: Set<str> = Set.new()
+    let query_terms: Set<str> = Set.new()
+    if query == entry.name { score += 1000.0 }
+    if query == entry.original { score += 900.0 }
+    if query == entry.server { score += 80.0 }
+    let name_set = build_term_set(entry.name_terms.view_of())
+    let title_set = build_term_set(entry.title_terms.view_of())
+    let desc_set = build_term_set(entry.desc_terms.view_of())
+    let param_set = build_term_set(entry.param_terms.view_of())
+    let output_set = build_term_set(entry.output_terms.view_of())
+    let n_docs = idx.entries.len().to_f64()
+    for term in terms {
+        let _ = query_terms.insert(term.clone())
+        let tf = entry.all.lookup(term) ?? 0u64
+        if tf > 0 {
+            let _ = matched.insert(term.clone())
+            let df = (idx.doc_freq.lookup(term) ?? 0u64).to_f64()
+            let idf = approx_ln(1.0 + ((n_docs - df) + 0.5) / (df + 0.5))
+            let tf_f = tf.to_f64()
+            let length_norm = if idx.avg_length > 0.0 {
+                1.2 * (1.0 - 0.75 + 0.75 * entry.length.to_f64() / idx.avg_length) + tf_f
+            } else { 1.0 }
+            score += idf * (tf_f * 2.2) / length_norm
+        }
+        if name_set.contains_str(term) { score += 12.0 }
+        for nt in entry.name_terms {
+            if nt.starts_with(term) || term.starts_with(nt) {
+                let _ = matched.insert(term.clone())
+                score += 6.0
+                break
+            }
+        }
+        if entry.server == term {
+            let _ = matched.insert(term.clone())
+            score += 12.0
+        }
+        if title_set.contains_str(term) { score += 8.0 }
+        if desc_set.contains_str(term) { score += 4.0 }
+        if param_set.contains_str(term) { score += 3.0 }
+        if output_set.contains_str(term) { score += 2.0 }
+    }
+    if score > 0.0 && query_terms.len() > 0 {
+        let m_f = matched.len().to_f64()
+        let coverage = m_f / query_terms.len().to_f64()
+        score = score * coverage + 10.0 * m_f
+    }
+    score
+}
+
+/// Searches the index, skipping any tool ID in `skip_ids`, returning up to `limit`
+/// results sorted by descending score then ascending tool ID.
+pub fn search_index(idx: SearchIndex, query: str, limit: u64, skip_ids: Set<str>) -> Vec<SearchResult> {
+    if limit == 0 { return [] }
+    let q_lower = std.text.lower(query.trim())
+    let terms = tokenize(q_lower)
+    if terms.is_empty() { return [] }
+    let results: Vec<SearchResult> = []
+    for entry in idx.entries {
+        if skip_ids.contains_str(entry.id) { continue }
+        let s = lexical_score(idx, entry, q_lower, terms.view_of())
+        if s > 0.0 {
+            results.push(SearchResult { id: entry.id.clone(), score: s })
+        }
+    }
+    // Insertion sort: descending score, tie-break ascending id (matching Go)
+    for i in 1..results.len() {
+        let key = results[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = results[j - 1]
+            let should_swap = key.score > prev.score || (key.score == prev.score && key.id < prev.id)
+            if !should_swap { break }
+            results[j] = prev.clone()
+            j -= 1
+        }
+        results[j] = move key
+    }
+    if results.len() > limit {
+        let cut: Vec<SearchResult> = []
+        for i in 0..limit { cut.push(results[i].clone()) }
+        return cut
+    }
+    results
+}
+
+/// Parses an OpenAI-format MCP tools JSON array (from `mcp.native("definitions", "{}")`)
+/// into `CatalogTool` entries.
+pub fn parse_openai_mcp_catalog(definitions_json: str) -> Result<Vec<CatalogTool>, str> {
+    if definitions_json.trim().is_empty() || definitions_json.trim() == "[]" {
+        return .Ok([])
+    }
+    parse_openai_mcp_catalog_inner(definitions_json) catch {
+        _ => .Err("invalid MCP tool definitions JSON"),
+    }
+}
+
+priv fn parse_openai_mcp_catalog_inner(definitions_json: str) -> Result<Vec<CatalogTool>, str>
+fails { std.json.Bad, std.Malformed } {
+    let cur = std.json.Cursor.new(definitions_json)
+    if cur.kind()? != .Array { return .Err("expected JSON array for MCP tool definitions") }
+    let out: Vec<CatalogTool> = []
+    let arr = cur.clone()
+    while (arr.next_elem()?) is .Some(elem) {
+        if elem.kind()? != .Object { continue }
+        let raw_tool = std.text.from_utf8_slice(elem.raw()?)?
+        let .Some(func) = elem.opt_field("function")? else { continue }
+        if func.kind()? != .Object { continue }
+        let name = ""
+        let desc = ""
+        let params_json = ""
+        let fo = func.clone()
+        while (fo.next_field()?) is .Some(f) {
+            match f.key_str()? {
+                "name" => { if f.value.kind()? == .Str { name = f.value.as_str()? } },
+                "description" => { if f.value.kind()? == .Str { desc = f.value.as_str()? } },
+                "parameters" => { params_json = std.text.from_utf8_slice(f.value.raw()?)? },
+                _ => {},
+            }
+        }
+        if name.is_empty() { continue }
+        let server = ""
+        let orig = name.clone()
+        if (try name.find("__")).ok() is .Some(sep) {
+            server = name[..sep].clone()
+            orig = name[sep + 2..].clone()
+        }
+        let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw_tool)))
+        out.push(CatalogTool {
+            name: move name,
+            original_name: move orig,
+            server: move server,
+            description: move desc,
+            input_schema_json: move params_json,
+            raw_tool_json: move raw_tool,
+            schema_hash: move hash,
+        })
+    }
+    .Ok(move out)
+}
+
+test "tokenize and BM25 lexical search rank exact, parameter, and capability matches" {
+    let toks = tokenize("github__createPullRequest issue_id")
+    assert toks == ["github", "create", "pull", "request", "issue", "id"]
+    let tools: Vec<CatalogTool> = [
+        CatalogTool {
+            name: "github__create_issue",
+            original_name: "create_issue",
+            server: "github",
+            description: "Create a new GitHub issue in a repository",
+            input_schema_json: r#"{"type":"object","properties":{"repo":{"type":"string"},"title":{"type":"string"}}}"#,
+        },
+        CatalogTool {
+            name: "calendar__list_events",
+            original_name: "list_events",
+            server: "calendar",
+            description: "List upcoming calendar meetings and appointments",
+            input_schema_json: r#"{"type":"object","properties":{"startDate":{"type":"string"}}}"#,
+        },
+        CatalogTool {
+            name: "weather__forecast",
+            original_name: "forecast",
+            server: "weather",
+            description: "Get local weather forecast for a city",
+            input_schema_json: r#"{"type":"object","properties":{"city":{"type":"string"}}}"#,
+        },
+    ]
+    let idx = build_index(tools.view_of())
+    let empty: Set<str> = Set.new()
+    let r1 = search_index(idx, "github issue", 5, empty)
+    assert !r1.is_empty() && r1[0].id == "github__create_issue"
+    let r2 = search_index(idx, "startDate meetings", 5, empty)
+    assert !r2.is_empty() && r2[0].id == "calendar__list_events"
+    let r3 = search_index(idx, "forecast", 5, empty)
+    assert !r3.is_empty() && r3[0].id == "weather__forecast"
+}

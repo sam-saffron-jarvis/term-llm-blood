@@ -264,7 +264,12 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
             ""
         },
     }
-    let system_prompt = "$system_prompt$preload_notes"
+    let discovery = flags.discovery.clone()
+    let discovery_note = if discovery is .Some(dp) {
+        let note = tooldiscovery.deferred_system_instruction(dp)
+        if note.is_empty() { "" } else { "\n\n$note" }
+    } else { "" }
+    let system_prompt = "$system_prompt$preload_notes$discovery_note"
     let resuming = !current_session.id.is_empty()
     if flags.json {
         let provider = if current_session.provider == "ollama" { "Ollama ($model)" } else { current_session.provider.clone() }
@@ -359,7 +364,12 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
             body = move wire
         }
         if !flags.mcp.is_empty() {
-            let merged = match mcp.mcp_body(body, flags.mcp) {
+            let mcp_defs = if discovery is .Some(dp) {
+                tooldiscovery.visible_mcp_definitions(dp)
+            } else {
+                flags.mcp.clone()
+            }
+            let merged = match mcp.mcp_body(body, mcp_defs) {
                 .Ok(v) => v,
                 .Err(msg) => return app.ask.ask_fail(out,msg),
             }
@@ -686,9 +696,34 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
                         .Ok(result) => move result,
                         .Err(error) => return app.ask.ask_fail(out,error),
                     }
+                } else if name == tooldiscovery.TOOL_SEARCH_NAME && discovery.is_some() {
+                    if save_session { session.note_tool(mut session_tools, name) }
+                    if discovery is .Some(dp) {
+                        let dpc = dp.clone()
+                        let res = tooldiscovery.execute_tool_search(mut dpc, call.function.arguments)
+                        discovery = .Some(move dpc)
+                        match res {
+                            .Ok(text) => ReplayOutput { text: move text },
+                            .Err(err) => replay_tool_error(err),
+                        }
+                    } else {
+                        ReplayOutput { text: "tool discovery unavailable", is_error: true }
+                    }
                 } else if !flags.mcp.is_empty() && mcp.known(name) {
-                    if save_session { session.note_tool(mut session_tools, "mcp") }
-                    mcp.ask(watcher,name,call.function.arguments)
+                    if discovery is .Some(dp) {
+                        if !tooldiscovery.is_tool_visible(dp, name) {
+                            replay_tool_error("tool ${std.json.encode(name)} is deferred; call tool_search to load it first")
+                        } else {
+                            let dpc = dp.clone()
+                            tooldiscovery.mark_executed(mut dpc, name)
+                            discovery = .Some(move dpc)
+                            if save_session { session.note_tool(mut session_tools, "mcp") }
+                            mcp.ask(watcher,name,call.function.arguments)
+                        }
+                    } else {
+                        if save_session { session.note_tool(mut session_tools, "mcp") }
+                        mcp.ask(watcher,name,call.function.arguments)
+                    }
                 } else if tools.local_contains(flags.local_names,name) {
                     if save_session { session.note_tool(mut session_tools, name) }
                     match tools.local_ask(watcher,name,call.function.arguments,out,call.id) {

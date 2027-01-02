@@ -26,6 +26,51 @@ pub fn run_mcp(op: str, args: Vec<str>, path: str, timeout_ns: i64, dash: i64) -
     }
 }
 
+priv fn is_fatal_mcp_start_error(err: str) -> bool {
+    let low = std.text.lower(err)
+    low.contains("not found") ||
+        low.contains("invalid mcp server name") ||
+        low.contains("denied by access policy") ||
+        low.contains("invalid mcp config") ||
+        low.contains("mcp config") ||
+        low.contains("cancelled") ||
+        low.contains("interrupted")
+}
+
+/// Connects each requested MCP server individually so an unreachable server or
+/// one that answers with rubbish warns on stderr without stopping `ask` from running.
+/// Config errors, unknown server names, access-policy denials, and interruptions still fail closed.
+pub fn start_resilient(mut s: app.chat.State, opts: app.chat.Opts, path: str, cancel_fd: i32 = -1) -> Result<bool, str>
+needs { Native, std.sys.Stdio } {
+    let timeout = if opts.timeout == 0 { 30000 } else { std.num.max(1, opts.timeout / 1000000) }
+    s.mcp_setup = Runtime { sources: opts.mcp_sources.clone(), strict: opts.mcp_strict, yaml: path.clone(), timeout }
+    if opts.mcp.is_empty() { return .Ok(false) }
+    close()
+    let any_ready = false
+    for raw in opts.mcp.split(",") {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        let req = runtime_request(s.mcp_setup, "\"name\":${std.json.encode(name)}")
+        match native("enable", req, cancel_fd) {
+            .Ok(_) => any_ready = true,
+            .Err(err) => {
+                if is_fatal_mcp_start_error(err) {
+                    close()
+                    return .Err(err)
+                }
+                std.sys.Stdio.eprintln("warning: MCP server '$name' unavailable: $err")
+            },
+        }
+    }
+    if !any_ready {
+        s.mcp = ""
+        s.mcp_info = ""
+        s.footer_mcp = ""
+        return .Ok(false)
+    }
+    sync_runtime(mut s)
+}
+
 pub fn start(mut s: app.chat.State, opts: app.chat.Opts, path: str, cancel_fd: i32 = -1) -> Result<bool,str> needs { Native } {
     let timeout = if opts.timeout == 0 { 30000 } else { std.num.max(1,opts.timeout/1000000) }
     s.mcp_setup = Runtime { sources: opts.mcp_sources.clone(), strict: opts.mcp_strict, yaml: path.clone(), timeout }

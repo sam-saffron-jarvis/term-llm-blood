@@ -97,6 +97,7 @@ directory and its row get out of step.
 | `internal/sqliteutil` | Same | SQLite schema, copying and integrity checks; the `db` command |
 | `internal/swarm` | Same | The `swarm` command |
 | `internal/termimage` | Same | Images in the terminal |
+| `internal/tooldiscovery` | Same | Deferred MCP tool search, `tool_search` and surface planning |
 | `internal/tools` | Same | Local tools, their catalog and approvals |
 | `internal/tools/agentdelivery` | Same | Child completion barrier and eager delivery policy |
 | `internal/tools/agentnotice` | Same | Host-authored child lifecycle notices |

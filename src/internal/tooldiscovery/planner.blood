@@ -1,0 +1,440 @@
+namespace tooldiscovery
+
+// Deferred MCP tool surface planner, `tool_search` control-plane tool,
+// working-set admission, and LRU eviction.
+// Mirrors Go `internal/tooldiscovery/planner.go` and `search_tool.go`.
+
+pub struct ActiveTool {
+    pub schema_hash: str,
+    pub activated_by: str,
+    pub last_used: u64,
+    pub pinned: bool,
+    pub executed: bool,
+}
+
+pub struct SearchInput {
+    pub query: str = "",
+    pub tool_names: Vec<str> = [],
+    pub max_results: u64 = 5,
+}
+
+pub struct Planner {
+    pub mode: str,
+    pub strategy: str,
+    pub threshold: i64,
+    pub max_active_tools: i64,
+    pub deferred_active: bool,
+    pub catalog: Vec<CatalogTool>,
+    priv by_name: Map<str, u64>,
+    priv index: SearchIndex,
+    pub active: Map<str, ActiveTool>,
+    pub evicted: Set<str>,
+    priv clock: u64,
+}
+
+/// Returns the OpenAI-compatible function tool specification for `tool_search`.
+pub fn tool_search_spec_json() -> str {
+    let desc = "Search the authorised MCP tool catalogue and load matching tool schemas for the next turn. Use query when the exact tool name is unknown, or tool_names when it is known. Keep semantic queries short and focused on one capability—usually 5–15 words and under 100 Unicode code points; use separate searches for unrelated capabilities. Do not supply both. If both are supplied, tool_names takes precedence. Exact-name batches load valid tools even when another requested name is unavailable. Use this before the final turn when the needed MCP capability is not already available."
+    let q_desc = "Describe one capability with a short focused query when the exact tool name is unknown. Usually use 5–15 words and stay under 100 Unicode code points. The hard limit is 1000. Use separate searches for unrelated capabilities. Omit this when using tool_names. Do not supply both."
+    let n_desc = "Exact available tool names to load. Prefer this when names are known and omit query. Do not supply both."
+    "{\"type\":\"function\",\"function\":{\"name\":\"$TOOL_SEARCH_NAME\",\"description\":${std.json.encode(desc)},\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"maxLength\":1000,\"description\":${std.json.encode(q_desc)}},\"tool_names\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":8,\"description\":${std.json.encode(n_desc)}},\"max_results\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8,\"default\":5}},\"additionalProperties\":false}}}"
+}
+
+pub fn new_planner(cfg: DiscoveryConfig, catalog: Vec<CatalogTool>, always_load: [str] = []) -> Result<Planner, str> {
+    let valid = validate_config(cfg)?
+    let by_name: Map<str, u64> = Map.new()
+    for i in 0..catalog.len() {
+        by_name.insert(catalog[i].name.clone(), i)
+    }
+    let idx = build_index(catalog.view_of())
+    let count = catalog.len().to_i64()
+    let deferred = if catalog.is_empty() {
+        false
+    } else if valid.mode == "eager" {
+        false
+    } else if valid.mode == "deferred" {
+        true
+    } else {
+        count > valid.threshold
+    }
+    let active: Map<str, ActiveTool> = Map.new()
+    let clock: u64 = 0
+    if !deferred {
+        for tool in catalog {
+            clock += 1
+            active.insert(tool.name.clone(), ActiveTool {
+                schema_hash: tool.schema_hash.clone(),
+                activated_by: "eager",
+                last_used: clock,
+                pinned: false,
+                executed: false,
+            })
+        }
+    } else {
+        for name in always_load {
+            let trimmed = name.trim()
+            if by_name.lookup(trimmed) is .Some(i) {
+                clock += 1
+                active.insert(catalog[i].name.clone(), ActiveTool {
+                    schema_hash: catalog[i].schema_hash.clone(),
+                    activated_by: "always_load",
+                    last_used: clock,
+                    pinned: true,
+                    executed: false,
+                })
+            }
+        }
+    }
+    .Ok(Planner {
+        mode: valid.mode,
+        strategy: valid.strategy,
+        threshold: valid.threshold,
+        max_active_tools: valid.max_active_tools,
+        deferred_active: deferred,
+        catalog: catalog.clone(),
+        by_name: move by_name,
+        index: move idx,
+        active: move active,
+        evicted: Set.new(),
+        clock,
+    })
+}
+
+/// Returns the JSON array of currently visible MCP tools (including `tool_search`
+/// when deferred discovery is active).
+pub fn visible_mcp_definitions(p: Planner) -> str {
+    let items: Vec<str> = []
+    if p.deferred_active {
+        items.push(tool_search_spec_json())
+    }
+    let names: Vec<str> = []
+    for tool in p.catalog {
+        if !p.deferred_active || p.active.lookup(tool.name).is_some() {
+            names.push(tool.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        if p.by_name.lookup(name) is .Some(i) {
+            if !p.catalog[i].raw_tool_json.is_empty() {
+                items.push(p.catalog[i].raw_tool_json.clone())
+            }
+        }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// True when `name` is currently authorised and loaded in the visible surface.
+pub fn is_tool_visible(p: Planner, name: str) -> bool {
+    if !p.deferred_active { return p.by_name.lookup(name).is_some() }
+    p.active.lookup(name).is_some()
+}
+
+/// Marks a visible tool as executed to keep it fresh for LRU eviction.
+pub fn mark_executed(mut p: Planner, name: str) {
+    if p.active.lookup(name) is .Some(cur) {
+        p.clock += 1
+        p.active.insert(name.clone(), ActiveTool {
+            schema_hash: cur.schema_hash.clone(),
+            activated_by: cur.activated_by.clone(),
+            last_used: p.clock,
+            pinned: cur.pinned,
+            executed: true,
+        })
+    }
+}
+
+priv fn count_runes(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        n += 1
+        at += dec.len
+    }
+    n
+}
+
+/// Decodes and validates `tool_search` arguments matching Go's `decodeSearchInput`.
+pub fn decode_search_input(args_json: str) -> Result<SearchInput, str> {
+    decode_search_input_inner(args_json) catch {
+        _ => .Err("invalid tool_search input: malformed JSON"),
+    }
+}
+
+priv fn decode_search_input_inner(args_json: str) -> Result<SearchInput, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(args_json)
+    if cur.kind()? != .Object {
+        return .Err("invalid tool_search input: expected JSON object")
+    }
+    let query = ""
+    let tool_names: Vec<str> = []
+    let max_results_i: i64 = 0
+    let max_results_set = false
+    let obj = cur.clone()
+    while (obj.next_field()?) is .Some(f) {
+        let k = f.key_str()?
+        match k {
+            "query" => {
+                if f.value.kind()? == .Null { continue }
+                if f.value.kind()? != .Str { return .Err("invalid tool_search input: query must be a string") }
+                query = f.value.as_str()?.trim().clone()
+            },
+            "tool_names" => {
+                if f.value.kind()? == .Null { continue }
+                if f.value.kind()? != .Array { return .Err("invalid tool_search input: tool_names must be an array") }
+                let arr = f.value.clone()
+                while (arr.next_elem()?) is .Some(elem) {
+                    if elem.kind()? != .Str { return .Err("invalid tool_search input: tool_names items must be strings") }
+                    let n = elem.as_str()?.trim().clone()
+                    if !n.is_empty() { tool_names.push(move n) }
+                }
+            },
+            "max_results" => {
+                if f.value.kind()? == .Null { continue }
+                if f.value.kind()? != .Number { return .Err("invalid tool_search input: max_results must be an integer") }
+                max_results_i = f.value.as_i64()?
+                max_results_set = true
+            },
+            _ => return .Err("invalid tool_search input: unknown field ${std.json.encode(k)}"),
+        }
+    }
+    if !tool_names.is_empty() {
+        // Exact tool_names take precedence over query (matching Go).
+        query = ""
+    } else if query.is_empty() {
+        return .Err("provide a non-empty query or non-empty tool_names")
+    }
+    if count_runes(query) > MAX_SEARCH_QUERY_RUNES {
+        return .Err("query is too long: maximum is 1000 Unicode code points")
+    }
+    if tool_names.len() > 8 {
+        return .Err("too many tool_names: maximum is 8")
+    }
+    let max_results = if !max_results_set || max_results_i == 0 {
+        MAX_SEARCH_RESULTS
+    } else if max_results_i < 1 || max_results_i > 8 {
+        return .Err("max_results must be between 1 and 8")
+    } else {
+        max_results_i.to_u64()
+    }
+    .Ok(SearchInput { query: move query, tool_names: move tool_names, max_results })
+}
+
+priv fn concise_description(desc: str) -> str {
+    let clean = desc.replace("\n", " ").trim().clone()
+    if clean.is_empty() { return "MCP tool" }
+    if clean.len() <= 140 { return clean }
+    let cut = clean.floor_char_boundary(137)
+    "${clean[..cut]}..."
+}
+
+priv fn count_dynamic_active(p: Planner) -> u64 {
+    let n: u64 = 0
+    for tool in p.catalog {
+        if p.active.lookup(tool.name) is .Some(a) && !a.pinned { n += 1 }
+    }
+    n
+}
+
+priv fn evict_lru_dynamic(mut p: Planner, needed: u64, protected: Set<str>) -> Vec<str> {
+    let cap = if p.max_active_tools <= 0 { 0u64 } else { p.max_active_tools.to_u64() }
+    let evicted: Vec<str> = []
+    while count_dynamic_active(p) + needed > cap {
+        let best_name = ""
+        let best_used: u64 = std.u64.MAX
+        let found = false
+        for tool in p.catalog {
+            if protected.contains_str(tool.name) { continue }
+            if p.active.lookup(tool.name) is .Some(a) && !a.pinned {
+                if !found || a.last_used < best_used || (a.last_used == best_used && tool.name < best_name) {
+                    best_name = tool.name.clone()
+                    best_used = a.last_used
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+        let _ = p.active.remove(best_name)
+        let _ = p.evicted.insert(best_name.clone())
+        evicted.push(move best_name)
+    }
+    evicted
+}
+
+/// Executes a `tool_search` call, activating matching tools into the planner's
+/// working set and returning Go's formatted model-facing text result.
+pub fn execute_tool_search(mut p: Planner, args_json: str) -> Result<str, str> {
+    let input = decode_search_input(args_json)?
+    let exact = !input.tool_names.is_empty()
+    let label = if exact { std.text.join(input.tool_names, ", ") } else { input.query.clone() }
+    let candidates: Vec<str> = []
+    let unavailable: Vec<str> = []
+
+    if exact {
+        for req in input.tool_names {
+            if p.by_name.lookup(req).is_some() {
+                candidates.push(req.clone())
+            } else {
+                // Also support unambiguous match by original_name if unique
+                let matched = ""
+                let match_count: u64 = 0
+                for tool in p.catalog {
+                    if tool.original_name == req {
+                        matched = tool.name.clone()
+                        match_count += 1
+                    }
+                }
+                if match_count == 1 {
+                    candidates.push(move matched)
+                } else {
+                    unavailable.push(req.clone())
+                }
+            }
+        }
+    } else {
+        let skip: Set<str> = Set.new()
+        for tool in p.catalog {
+            if p.active.lookup(tool.name).is_some() { let _ = skip.insert(tool.name.clone()) }
+        }
+        let ranked = search_index(p.index, input.query, input.max_results, skip)
+        for r in ranked { candidates.push(r.id.clone()) }
+    }
+
+    let already: Vec<str> = []
+    let to_load: Vec<CatalogTool> = []
+    let protected: Set<str> = Set.new()
+    let seen_cand: Set<str> = Set.new()
+    for cid in candidates {
+        if seen_cand.contains_str(cid) { continue }
+        let _ = seen_cand.insert(cid.clone())
+        if p.active.lookup(cid) is .Some(cur) {
+            already.push(cid.clone())
+            let _ = protected.insert(cid.clone())
+            // Refresh LRU timestamp when explicitly re-requested
+            p.clock += 1
+            p.active.insert(cid.clone(), ActiveTool {
+                schema_hash: cur.schema_hash.clone(),
+                activated_by: cur.activated_by.clone(),
+                last_used: p.clock,
+                pinned: cur.pinned,
+                executed: cur.executed,
+            })
+            continue
+        }
+        if p.by_name.lookup(cid) is .Some(idx) {
+            to_load.push(p.catalog[idx].clone())
+        } else {
+            unavailable.push(cid.clone())
+        }
+    }
+
+    let cap = if p.max_active_tools <= 0 { 0u64 } else { p.max_active_tools.to_u64() }
+    let omitted: u64 = 0
+    if to_load.len() > cap {
+        omitted = to_load.len() - cap
+        let trimmed: Vec<CatalogTool> = []
+        for i in 0..cap { trimmed.push(to_load[i].clone()) }
+        to_load = move trimmed
+    }
+
+    let evicted = evict_lru_dynamic(mut p, to_load.len(), protected)
+    let reason = if exact { "tool_search:exact" } else { "tool_search:query" }
+    for tool in to_load {
+        p.clock += 1
+        let _ = p.evicted.remove(tool.name)
+        p.active.insert(tool.name.clone(), ActiveTool {
+            schema_hash: tool.schema_hash.clone(),
+            activated_by: reason.clone(),
+            last_used: p.clock,
+            pinned: false,
+            executed: false,
+        })
+    }
+
+    if to_load.is_empty() && already.is_empty() {
+        let out = "No available tools matched ${std.json.encode(label)}. Try a broader capability description or a server/tool name."
+        if !unavailable.is_empty() {
+            out.push("\n\nUnavailable or denied requested tool(s): ${std.text.join(unavailable, ", ")}.")
+        }
+        return .Ok(move out)
+    }
+
+    let out = ""
+    if !to_load.is_empty() {
+        out.push("Loaded ${to_load.len()} tools for ${std.json.encode(label)}:\n\n")
+        for tool in to_load {
+            out.push("- ${tool.name} — ${concise_description(tool.description)}\n")
+        }
+        out.push("\nTheir complete schemas are available on the next model turn. Call them directly.")
+    }
+    if !already.is_empty() {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push("Already active: ${std.text.join(already, ", ")}.")
+    }
+    if !unavailable.is_empty() {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push("Unavailable or denied requested tool(s): ${std.text.join(unavailable, ", ")}.")
+    }
+    if !evicted.is_empty() {
+        out.push("\n\nEvicted ${evicted.len()} inactive/LRU tool(s) from the visible working set: ${std.text.join(evicted, ", ")}.")
+    }
+    if omitted > 0 {
+        out.push("\n\n$omitted additional matching tool(s) were not loaded because this single request exceeds the dynamic working-set limit.")
+    }
+    .Ok(move out)
+}
+
+/// Builds the system/developer instruction summarizing deferred MCP servers
+/// when deferred discovery is active.
+pub fn deferred_system_instruction(p: Planner) -> str {
+    if !p.deferred_active { return "" }
+    let servers: Set<str> = Set.new()
+    let server_list: Vec<str> = []
+    for tool in p.catalog {
+        let srv = if tool.server.is_empty() { "mcp" } else { tool.server.clone() }
+        if !servers.contains_str(srv) {
+            let _ = servers.insert(srv.clone())
+            server_list.push(move srv)
+        }
+    }
+    server_list.sort()
+    let out = DEFERRED_INSTRUCTION.clone()
+    if !server_list.is_empty() {
+        out.push("\n\nAvailable deferred MCP servers (${p.catalog.len()} tools total): ${std.text.join(server_list, ", ")}.")
+    }
+    out
+}
+
+test "planner defers above threshold, loads via tool_search, and evicts LRU" {
+    let raw_a = r#"{"type":"function","function":{"name":"srv__alpha","description":"Alpha capability for billing invoices","parameters":{"type":"object"}}}"#
+    let raw_b = r#"{"type":"function","function":{"name":"srv__beta","description":"Beta capability for calendar meetings","parameters":{"type":"object"}}}"#
+    let raw_c = r#"{"type":"function","function":{"name":"srv__gamma","description":"Gamma capability for weather forecast","parameters":{"type":"object"}}}"#
+    let catalog = parse_openai_mcp_catalog("[$raw_a,$raw_b,$raw_c]").value()?
+    let cfg = DiscoveryConfig { mode: "auto", threshold: 2, max_active_tools: 2, mode_explicit: true }
+    let p = new_planner(cfg, catalog).value()?
+    assert p.deferred_active
+    assert !is_tool_visible(p, "srv__alpha")
+    let defs0 = visible_mcp_definitions(p)
+    assert defs0.contains("\"tool_search\"") && !defs0.contains("\"srv__alpha\"")
+
+    // Search for billing invoices -> loads srv__alpha
+    let msg1 = execute_tool_search(mut p, r#"{"query":"billing invoices","max_results":1}"#).value()?
+    assert msg1.contains("Loaded 1 tools") && msg1.contains("srv__alpha")
+    assert is_tool_visible(p, "srv__alpha") && !is_tool_visible(p, "srv__beta")
+
+    // Exact load srv__beta -> now at cap (2)
+    let msg2 = execute_tool_search(mut p, r#"{"tool_names":["srv__beta","srv__missing"]}"#).value()?
+    assert msg2.contains("srv__beta") && msg2.contains("Unavailable or denied requested tool(s): srv__missing")
+    assert is_tool_visible(p, "srv__alpha") && is_tool_visible(p, "srv__beta")
+
+    // Mark srv__alpha executed so srv__beta is oldest LRU, then load srv__gamma -> evicts srv__beta!
+    mark_executed(mut p, "srv__alpha")
+    let msg3 = execute_tool_search(mut p, r#"{"tool_names":["srv__gamma"]}"#).value()?
+    assert msg3.contains("Evicted 1 inactive/LRU tool(s)") && msg3.contains("srv__beta")
+    assert is_tool_visible(p, "srv__alpha") && is_tool_visible(p, "srv__gamma") && !is_tool_visible(p, "srv__beta")
+
+    // Unknown field rejected
+    assert execute_tool_search(mut p, r#"{"query":"x","bogus":1}"#).is_err()
+    assert execute_tool_search(mut p, r#"{}"#).is_err()
+}
