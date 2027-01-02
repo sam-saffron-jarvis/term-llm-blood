@@ -2,7 +2,7 @@
 
 ## Build
 
-Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and
+Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and
 Clang 16 or newer on Linux x86-64. Install the development headers and
 libraries for OpenSSL, libevent 2.1, Jansson 2.14+, libseccomp, libcurl 7.85+,
 libyaml, libpng16, giflib 5, SQLite, and zlib. See [storage requirements](docs/storage.md#supported-inputs-and-intentional-changes)
@@ -30,10 +30,10 @@ stable across builds to avoid invalidating cached objects.
 
 ### Source and artifact provenance
 
-The Linux x86-64 Blood 0.0.28 release archive SHA-256 is
-`6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`.
+The Linux x86-64 Blood 0.0.30 release archive SHA-256 is
+`634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`.
 The five packages in [the lockfile](src/package.lock) use `anomalyco/blood`
-revision `c3b7430d145ebedb7248e0b92a86780d14c8c211`.
+revision `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`.
 
 The port follows the latest upstream Go term-llm, `origin/main`. Compare behavior
 with a Go binary built from it. [Catching up with Go](CATCHING_UP.md) records how
