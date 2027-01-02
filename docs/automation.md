@@ -25,7 +25,7 @@ sessions:
   enabled: true
 ```
 
-The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, projects, and the web shell. A provider's `display_name` is used in the model picker, as in Go.
+The embedded pages are the same as Go's, but this server does not implement everything they can show. Not available yet: **Settings → Providers** (`/admin/providers`) and signing in to providers from the browser, chatting in projects, and the web shell. Projects can be registered, ordered, and browsed through `/v1/projects`, `/v1/projects/order`, and `/v1/project-directories` (with `--projects` or `serve.projects.enabled: true`), but response turns do not honor projects yet, so `/v1/capabilities` keeps `projects.enabled` set to `false` to avoid breaking browser chat. A provider's `display_name` is used in the model picker, as in Go.
 
 ### Work in a folder with an installed agent
 
@@ -51,7 +51,7 @@ term-llm serve web --base-path /chat --auth bearer --agent workspace-reader \
 
 The agent works in the folder you start the server from. Keep that folder separate from the private store. `--read-dir` is optional and, if given, must be that folder's canonical absolute path. Open `http://127.0.0.1:8080/chat/`, connect, and ask the agent to read `observation.txt` (create it with non-sensitive content first).
 
-The profile can enable `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell`, skills (through the `activate_skill` and `search_skills` tools; the browser's skills menu is not available yet), MCP servers (configured in `mcp.json`, selected via `agent.yaml` `mcp:` or `/v1/sessions/:id/mcp`), and (for built-in and per-session agents) managed child agents (`spawn_agent`, `wait_agent`, `continue_agent`, `cancel_agent`, `list_agents`), with the same tool code and checks as `ask`. A child that asks for approval after its chat's reply has ended waits, and the request appears in that chat's next turn that uses a child agent tool (Go denies it at once). File tools stay inside the folder. A shell command does not: it runs as you and can reach anything you can. Web search is not available to a web agent yet. Do not combine installed-agent Web mode with `api` or `jobs`.
+The profile can enable `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `shell`, skills (`activate_skill`, `search_skills`, `/v1/skills`, and `/v1/sessions/<id>/skills/invoke` for `main` execution; isolated skills with `context: fork` and skills with `allowed-tools` are refused), MCP servers (configured in `mcp.json`, selected via `agent.yaml` `mcp:` or `/v1/sessions/:id/mcp`), and (for built-in and per-session agents) managed child agents (`spawn_agent`, `wait_agent`, `continue_agent`, `cancel_agent`, `list_agents`), with the same tool code and checks as `ask`. A child that asks for approval after its chat's reply has ended waits, and the request appears in that chat's next turn that uses a child agent tool (Go denies it at once). File tools stay inside the folder. A shell command does not: it runs as you and can reach anything you can. Web search is not available to a web agent yet. Do not combine installed-agent Web mode with `api` or `jobs`.
 
 Choose who approves actions with `--approval`:
 

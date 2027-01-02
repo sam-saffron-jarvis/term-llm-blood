@@ -1,0 +1,238 @@
+namespace app.serve
+
+// GET /v1/project-directories — constrained filesystem directory browser for project registration.
+// Go: internal/app/serve/serve_projects.go (handleProjectDirectories, listProjectDirectories).
+
+priv const MAX_PROJECT_DIR_ENTRIES: u64 = 500
+priv const MAX_PROJECT_DIR_SCAN: u64 = 5000
+
+priv struct ProjectDirBreadcrumb {
+    label: str,
+    path: str,
+}
+
+priv struct ProjectDirEntry {
+    name: str,
+    path: str,
+    git: bool = false,
+    existing_project_id: str = "",
+}
+
+priv enum BrowseError {
+    BadRequest(str),
+    Forbidden(str),
+    NotFound(str),
+}
+
+priv fn browse_error_status(err: BrowseError) -> (u64, str) {
+    match err {
+        .BadRequest(msg) => (400, msg.clone()),
+        .Forbidden(msg) => (403, msg.clone()),
+        .NotFound(msg) => (404, msg.clone()),
+    }
+}
+
+priv fn browse_io_error(prefix: str, kind: std.sys.IoKind) -> BrowseError {
+    match kind {
+        .NotFound => .NotFound("$prefix: not found"),
+        .Denied => .Forbidden("$prefix: permission denied"),
+        _ => .BadRequest("$prefix: $kind"),
+    }
+}
+
+priv fn canonical_browse_directory(raw_path: str) -> Result<str, BrowseError>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let target = raw_path.trim()
+    if target.is_empty() {
+        target = std.sys.Env.var_non_empty("HOME") ?? (std.sys.cwd() ?? "")
+        if target.is_empty() { return .Err(.BadRequest("find starting directory failed")) }
+    }
+    if project.contains_control(target) {
+        return .Err(.BadRequest("path contains control characters"))
+    }
+    if !target.starts_with("/") {
+        return .Err(.BadRequest("path must be absolute"))
+    }
+    let clean = std.path.normalize(target)
+    let resolved = std.sys.Fs.resolve(clean) catch {
+        std.sys.IoError { kind, .. } => return .Err(browse_io_error("open directory", kind)),
+    }
+    resolved = std.path.normalize(resolved)
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { kind, .. } => return .Err(browse_io_error("inspect directory", kind)),
+    }
+    if st.kind != .Dir {
+        return .Err(.BadRequest("path is not a directory"))
+    }
+    .Ok(resolved)
+}
+
+priv fn project_dir_breadcrumbs(path: str) -> Vec<ProjectDirBreadcrumb> {
+    let clean = std.path.normalize(path)
+    let out: Vec<ProjectDirBreadcrumb> = [ProjectDirBreadcrumb { label: "/", path: "/" }]
+    if clean == "/" { return out }
+    let current = "/"
+    for part in clean.split("/") {
+        if part.is_empty() { continue }
+        current = if current == "/" { "/$part" } else { "$current/$part" }
+        out.push(ProjectDirBreadcrumb { label: part.clone(), path: current.clone() })
+    }
+    out
+}
+
+priv fn project_browse_allowed(requested: str, startup_dir: str, registered: [ProjectRow]) -> bool
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let roots: Vec<str> = []
+    if canonical_browse_directory("") is .Ok(home) { roots.push(home) }
+    if !startup_dir.trim().is_empty() {
+        if canonical_browse_directory(startup_dir) is .Ok(sd) { roots.push(sd) }
+    }
+    for p in registered {
+        let dir = p.canonical_dir.trim()
+        if !dir.is_empty() { roots.push(dir) }
+    }
+    for root in roots {
+        if project.within_dir(requested, root) { return true }
+    }
+    false
+}
+
+priv fn find_existing_project_id(registered: [ProjectRow], canonical_dir: str) -> str {
+    let key = project.canonical_storage_path(canonical_dir)
+    for p in registered {
+        if project.canonical_storage_path(p.canonical_dir) == key {
+            return p.id.clone()
+        }
+    }
+    ""
+}
+
+priv fn encode_project_dir_response(
+    path: str,
+    parent: str,
+    home: str,
+    breadcrumbs: [ProjectDirBreadcrumb],
+    entries: [ProjectDirEntry],
+    truncated: bool,
+) -> str {
+    let out = "{\"path\":${std.json.encode(path)}"
+    if !parent.is_empty() { out.push(",\"parent\":${std.json.encode(parent)}") }
+    if !home.is_empty() { out.push(",\"home\":${std.json.encode(home)}") }
+    out.push(",\"breadcrumbs\":[")
+    for i in 0..breadcrumbs.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"label\":${std.json.encode(breadcrumbs[i].label)},\"path\":${std.json.encode(breadcrumbs[i].path)}}")
+    }
+    out.push("],\"entries\":[")
+    for i in 0..entries.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":${std.json.encode(entries[i].name)},\"path\":${std.json.encode(entries[i].path)}")
+        if entries[i].git { out.push(",\"git\":true") }
+        if !entries[i].existing_project_id.is_empty() {
+            out.push(",\"existing_project_id\":${std.json.encode(entries[i].existing_project_id)}")
+        }
+        out.push("}")
+    }
+    out.push("]")
+    if truncated { out.push(",\"truncated\":true") }
+    out.push("}")
+    out
+}
+
+pub fn handle_project_directories(req: Request, projects_enabled: bool, sessions_enabled: bool, startup_dir: str)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    if !projects_enabled {
+        write_project_error(404, "projects_disabled", "project mode is disabled")
+        return
+    }
+    if req.method != "GET" || req.head {
+        write_project_allow("GET")
+        return
+    }
+    let registered: Vec<ProjectRow> = if sessions_enabled {
+        list_projects_db(true).ok() ?? []
+    } else {
+        []
+    }
+    let path_vals = query_values(req.query, "path")
+    let raw_path = if path_vals.is_empty() { "" } else { path_vals[0].clone() }
+    let requested = match canonical_browse_directory(raw_path) {
+        .Ok(v) => move v,
+        .Err(err) => {
+            let (code, msg) = browse_error_status(err)
+            write_project_error(code, "directory_unavailable", msg)
+            return
+        },
+    }
+    if !project_browse_allowed(requested, startup_dir, registered.view_of()) {
+        write_project_error(403, "directory_unavailable", "directory is outside the allowed browse roots")
+        return
+    }
+    let hidden_vals = query_values(req.query, "show_hidden")
+    let show_hidden = !hidden_vals.is_empty() && hidden_vals[0] == "1"
+    let dir_entries = std.sys.Fs.list(requested) catch {
+        std.sys.IoError { kind, .. } => {
+            let (code, msg) = browse_error_status(browse_io_error("read directory", kind))
+            write_project_error(code, "directory_unavailable", msg)
+            return
+        },
+    }
+    let entries: Vec<ProjectDirEntry> = []
+    let scanned: u64 = 0
+    let truncated = false
+    for de in dir_entries {
+        scanned += 1
+        if scanned > MAX_PROJECT_DIR_SCAN {
+            truncated = true
+            break
+        }
+        if !show_hidden && de.name.starts_with(".") { continue }
+        let full_path = std.path.join(requested, de.name)
+        let is_dir = de.kind == .Dir
+        if de.kind == .Symlink {
+            if (try std.sys.Fs.resolve(full_path)) is .Ok(target) {
+                if (try std.sys.Fs.stat(target)) is .Ok(st) {
+                    is_dir = st.kind == .Dir
+                }
+            }
+        }
+        if !is_dir { continue }
+        let is_git = (std.sys.Fs.exists(std.path.join(full_path, ".git")) catch { _ => false })
+        let identity = std.sys.Fs.resolve(full_path) ?? full_path.clone()
+        let existing_id = find_existing_project_id(registered.view_of(), identity)
+        entries.push(ProjectDirEntry {
+            name: de.name.clone(),
+            path: full_path,
+            git: is_git,
+            existing_project_id: existing_id,
+        })
+        if entries.len() == MAX_PROJECT_DIR_ENTRIES {
+            truncated = true
+            break
+        }
+    }
+    if scanned >= MAX_PROJECT_DIR_SCAN { truncated = true }
+    entries.sort_by { a, b =>
+        if a.git != b.git {
+            if a.git { .Less } else { .Greater }
+        } else {
+            let la = std.text.lower(a.name)
+            let lb = std.text.lower(b.name)
+            if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+        }
+    }
+    let parent_raw = std.path.parent(requested) ?? requested.clone()
+    let parent = if parent_raw != requested { parent_raw } else { "" }
+    let home = canonical_browse_directory("").ok() ?? ""
+    let breadcrumbs = project_dir_breadcrumbs(requested)
+    send(200, encode_project_dir_response(requested, parent, home, breadcrumbs.view_of(), entries.view_of(), truncated))
+}
+
+test "project_dir_breadcrumbs builds cumulative paths from root" {
+    let crumbs = project_dir_breadcrumbs("/tmp/work/app")
+    assert crumbs.len() == 4
+    assert crumbs[0].label == "/" && crumbs[0].path == "/"
+    assert crumbs[1].label == "tmp" && crumbs[1].path == "/tmp"
+    assert crumbs[2].label == "work" && crumbs[2].path == "/tmp/work"
+    assert crumbs[3].label == "app" && crumbs[3].path == "/tmp/work/app"
+}

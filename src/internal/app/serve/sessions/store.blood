@@ -22,11 +22,42 @@ pub fn open_store(persist: bool, profile: Option<app.serve.webagents.Profile>, s
     storage(0,if persist { "disk" } else { "" },1) == "ok"
 }
 
+priv fn load_turn_skills(mut chat: Chat) needs { image.Native } {
+    if chat.id.is_empty() || chat.turns.is_empty() { return }
+    let prefix = "blood.web.skill.${chat.id}."
+    let batch = match sql_exec(false, [SqlStmt {
+        sql: "SELECT key, value FROM metadata WHERE key LIKE ?1",
+        params_json: "[${std.json.encode("$prefix%")}]",
+    }]) {
+        .Ok(b) => move b,
+        .Err(_) => return,
+    }
+    if batch.results.is_empty() { return }
+    let by_resp: Map<str, str> = Map.new()
+    try {
+        let rows = std.json.Cursor.new(batch.results[0].rows_json)
+        while (rows.next_elem()?) is .Some(row) {
+            let k = sql_row_str(row, "key")
+            let v = sql_row_str(row, "value")
+            if k.starts_with(prefix) && !v.is_empty() {
+                by_resp.insert(k[prefix.len()..].clone(), move v)
+            }
+        }
+    } catch { _ => return }
+    if by_resp.is_empty() { return }
+    for i in 0..chat.turns.len() {
+        if by_resp.get_cloned(chat.turns[i].response) is .Some(inst) {
+            chat.turns[i].skill_instructions = move inst
+        }
+    }
+}
+
 priv fn load(id: str) -> Option<Chat> needs { image.Native } {
     if id.is_empty() { return .None }
     let key = std.json.encode(id)
     let doc = storage(2,"{\"id\":$key}",4194304)
     let chat = std.json.decode<Chat>(doc) catch { _ => return .None }
+    load_turn_skills(mut chat)
     .Some(move chat)
 }
 
@@ -94,6 +125,7 @@ pub fn query(req: app.serve.Request, active: Option<Run> = .None, default_mode: 
             return app.serve.webagents.approval_policy(true, default_mode, default_mode, effective_mode, guardian_available)
         }
         if suffix == "/state" { return web_state(summary, .None, default_mode, effective_mode, guardian_available) }
+        if suffix == "/messages" { return web_bodies(chat, tools.jobtools.queued_job_history_notices(chat).view_of()) }
         if suffix == "" { return web_summary(summary) }
         return aux(suffix,summary)
     }

@@ -39,6 +39,20 @@ pub fn pump(mut runs: Runs) -> bool needs { image.Native, std.sys.Clock } {
     running(runs)
 }
 
+/// Pump auxiliary HTTP requests while the server is preparing a turn (before
+/// SSE admission and `runs.active`), so read endpoints stay non-blocking.
+pub fn pump_aux(mut runs: Runs) needs { image.Native, std.sys.Clock } {
+    prune(mut runs, std.sys.Clock.now())
+    let buf = std.bytes.Bytes.zeroed(AUX_CAP)
+    for _ in 0..8 {
+        let n = image.Native.web_run_ctl(2, mut buf.slice_mut(0, buf.len()))
+        if n == 0 { break }
+        let raw = buf.to_str_range(0, n) catch { _ => continue }
+        let req = std.json.decode<app.serve.Request>(raw) catch { _ => continue }
+        recover(req, req.handle, mut runs)
+    }
+}
+
 pub fn ws_delta(mut out: app.ask.Output, text: str) -> bool needs { image.Native } {
     let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
     let .Some(runs) = move ledger else { return false }
@@ -111,19 +125,32 @@ priv fn turn_input(mut chat: Chat, input: Input, slot: Slot, answer: str, rounds
     chat.updated = slot.at
     chat.turns.push(Turn { user: input.text.clone(), answer: answer.clone(), rounds: app.serve.webagents.history_retain(rounds, chat.workspace),
         attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index, client: slot.client.clone(),
-        response: slot.response.clone(), at: slot.at, marker: marker.clone(), pending_answer: !marker.is_empty() })
+        response: slot.response.clone(), at: slot.at, marker: marker.clone(), pending_answer: !marker.is_empty(),
+        skill_instructions: input.skill_instructions.clone() })
 }
 
 priv fn save_turn(chat: Chat, finish_switch: bool) -> bool needs { image.Native } {
     // Only references and display metadata cross the durable store boundary.
     let saved = chat.clone()
     for i in 0..saved.turns.len() {
+        saved.turns[i].skill_instructions = ""
         for j in 0..saved.turns[i].attachments.len() { saved.turns[i].attachments[j].data = "" }
     }
     let history = std.json.encode(saved)
     if history.len() > 4000000 { return false }
     let summary = std.json.encode(meta(saved))
-    storage(4,"{\"chat\":$history,\"summary\":$summary,\"finish_switch\":$finish_switch}",32) == "{}"
+    if storage(4,"{\"chat\":$history,\"summary\":$summary,\"finish_switch\":$finish_switch}",32) != "{}" { return false }
+    if !chat.id.is_empty() && !chat.turns.is_empty() {
+        let last = chat.turns[chat.turns.len() - 1]
+        if !last.skill_instructions.is_empty() && !last.response.is_empty() {
+            let key = "blood.web.skill.${chat.id}.${last.response}"
+            if sql_exec(true, [SqlStmt {
+                sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params_json: "[${std.json.encode(key)},${std.json.encode(last.skill_instructions)}]",
+            }]) is .Err(_) { return false }
+        }
+    }
+    true
 }
 
 // Publish only after both the input and the switch are durable. A failed
@@ -249,8 +276,11 @@ priv fn resolve_swap_target(cfg: cmd.CliConfig, profile: Option<app.serve.webage
     .Ok(.Some((move req_provider, move req_model, move req_effort)))
 }
 
-priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output) -> bool
+priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output, skill_prepersisted: bool = false) -> bool
 needs { image.Native, std.sys.Clock } {
+    if skill_prepersisted {
+        return tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && persist_skill_answer(chat, slot, result.answer, result.rounds.view_of())
+    }
     let switched = !chat.turns.is_empty() && chat.turns[chat.turns.len() - 1].response == slot.response
     if switched {
         let i = chat.turns.len() - 1
@@ -289,6 +319,7 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err
     finish_listeners(mut run)
     runs.active = .Some(move run)
     terminal(mut runs,now)
+    finalize_recent_attention(mut runs)
 }
 
 pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs)
@@ -308,6 +339,12 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         let .Some(prior) = load(req.sid) else { error(404,"Session not found"); return }
         move prior
     }
+    post_input(req, mut input, mut chat, name, model, cfg, path, agents_state, mut runs, false)
+}
+
+priv fn post_input(req: app.serve.Request, mut input: Input, mut chat: Chat, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs, accept_202: bool)
+needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    let pinned = agents_state.pinned.is_some()
     let dynamic_host = false
     defer { if dynamic_host { let _ = mcp.Native.local_close() } }
     let profile: Option<app.serve.webagents.Profile> = if pinned {
@@ -375,7 +412,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         exec_chat.display = app.serve.display_name(swap_cfg, tp)
     }
     let body = if profile.is_some() { "" } else {
-        let .Ok(value) = provider_request(exec_chat,input.text) else { error(400,"Invalid message history"); return }
+        let .Ok(value) = provider_request(exec_chat,input.text,true,input.skill_instructions) else { error(400,"Invalid message history"); return }
         move value
     }
     if body.len() > 1048576 || chat.turns.len() >= 256 { error(413,"Conversation limit reached; start a new chat"); return }
@@ -401,7 +438,14 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     let sid = std.json.encode(chat.id)
     let number = chat.number
     let raw = storage(3,"{\"id\":$sid,\"number\":$number,\"client\":$client}",4096)
-    if raw == "{}" { recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}"); return }
+    if raw == "{}" {
+        if accept_202 && !input.client.is_empty() {
+            recover_reply(handle,409,"",openai_error("client_message_already_committed","response client message is already committed: ${std.json.encode(input.client)}"))
+        } else {
+            recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}")
+        }
+        return
+    }
     let slot = std.json.decode<Slot>(raw) catch { _ => {
         recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
         return
@@ -424,16 +468,44 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             },
         }
     } else { ("", false) }
+    let mcp_opened = false
+    defer { if mcp_opened { mcp.close() } }
+    let mcp_defs = if !mcp_servers.is_empty() {
+        let mcp_cfg = if !path.is_empty() { path.clone() } else { agents_state.config_file.clone() }
+        match app.serve.webagents.mcp_open_for_turn(mcp_servers, mcp_cfg, mut runs) {
+            .Ok(defs) => { mcp_opened = true; move defs },
+            .Err(msg) => {
+                recover_reply(handle, 400, "", openai_error("invalid_request_error", msg))
+                return
+            },
+        }
+    } else { "" }
+    let skill_prepersisted = false
+    let anchor_row_id: i64 = 0
+    if accept_202 && !input.skill_instructions.is_empty() && !chat.id.is_empty() {
+        match persist_skill_input(chat.id, slot, input.skill_name, input.text, input.skill_instructions) {
+            .Ok(row_id) => { skill_prepersisted = true; anchor_row_id = row_id },
+            .Err(e) => {
+                recover_reply(handle, 500, "", openai_error("server_error", e))
+                return
+            },
+        }
+    }
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
-    if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
     let run = begin(slot,chat.provider,chat.model,input.previous)
     run.effort = chat.effort.clone()
     run.agent = chat.agent.clone()
     run.root = chat.root.clone()
     run.workspace = chat.workspace.clone()
     run.fresh_session = chat.id.is_empty()
-    run.listeners.push(Listener { handle, after: 0 })
+    run.idempotency_key = req.request_key.clone()
+    run.skill_invoke = accept_202
+    run.anchor_row_id = anchor_row_id
+    if accept_202 {
+        recover_reply(handle, 202, "", skill_accepted_json(run))
+    } else if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
+    if !accept_202 { run.listeners.push(Listener { handle, after: 0 }) }
     publish(mut run,web_created(slot.response,chat.model))
     let pending_swap: Option<app.serve.modelswap.Switch> = if swap_target is .Some((tp, tm, te)) {
         let sw = app.serve.modelswap.Switch.new(chat.id, llm.core.ModelSwap {
@@ -455,6 +527,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     let children = runs.children.remove(session_key) ?? app.serve.childlifecycle.Lifecycle.new()
     let ledger = std.mem.replace<Runs>(mut runs,Runs {})
     let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
+    if accept_202 { let _ = tick(mut out) }
     let transfer: Result<app.serve.webagents.TurnResult,str> = if profile is .Some(p) {
         // The reserved session, not a provider-supplied ID, owns jobs or
         // managed children launched during the first turn before commit.
@@ -463,7 +536,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             chat.number = slot.number
             chat.created = slot.at
         }
-        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut children,store_path,agents_state.config_file,mut out,mcp_servers)
+        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut children,store_path,agents_state.config_file,mut out,mcp_defs)
     } else {
         match web_transfer(cfg,path,mut chat,exec_chat,input,slot,body,mut pending_swap,mut out) {
             .Ok(answer) => .Ok(app.serve.webagents.TurnResult { answer: move answer }),
@@ -473,11 +546,11 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     let err_msg = transfer.error() ?? ""
     let timed_out = transfer.is_err() && err_msg == "ask timeout: deadline exceeded"
     let failure = if timed_out { app.serve.response_timeout_message(timeout_ns) }
-        else if transfer.is_err() && out.refused.is_some() { err_msg }
+        else if transfer.is_err() && (out.refused.is_some() || err_msg.starts_with("MCP ")) { err_msg }
         else { "" }
     let err_type = if timed_out { "timeout_error" } else { "server_error" }
     let committed = match move transfer {
-        .Ok(result) => commit(mut chat,input,slot,result,mut out),
+        .Ok(result) => commit(mut chat,input,slot,result,mut out,skill_prepersisted),
         .Err(_) => { let _ = tick(mut out); false },
     }
     let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)

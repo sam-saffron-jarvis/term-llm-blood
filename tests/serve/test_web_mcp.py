@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -14,36 +15,14 @@ import urllib.error
 import urllib.request
 
 from web_agent_fixture import Fixture, tool_names
-from test_web_agent_controls import json_request, text_of
+from test_web_agent_controls import events, json_request, text_of
 from test_web_default_and_session_agents import launch_unpinned, stop_proc
 from test_web_managed_children import ScriptedProvider, write_provider_config
 from test_web_model_switch_first_answer import send_turn
 
 
-def read_sse_events(resp):
-    """Parse SSE frames from both Go (`event:` + `data:`) and Blood (`data:` with `type`)."""
-    out = []
-    cur_event = ''
-    while True:
-        raw = resp.readline(65536)
-        if not raw:
-            break
-        line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
-        if line == '':
-            cur_event = ''
-            continue
-        if line.startswith('event:'):
-            cur_event = line[6:].strip()
-        elif line.startswith('data:'):
-            payload = line[5:].strip()
-            if payload == '[DONE]':
-                break
-            ev = json.loads(payload)
-            if isinstance(ev, dict):
-                if 'type' not in ev and cur_event:
-                    ev['type'] = cur_event
-                out.append(ev)
-    return out
+def sse_dicts(resp):
+    return [ev for ev in events(resp) if isinstance(ev, dict)]
 
 
 class FakeMcpHttpServer:
@@ -242,7 +221,7 @@ def check_agent_session_and_restart_persistence(binary: str):
             # 1. Agent with `mcp: [{name: greeter}]` starts greeter and executes greeter__greet.
             with send_turn(server, 'Greet Sam', agent='mcp-agent', token=fx.token) as (_, resp):
                 sid1 = resp.headers['X-Session-ID']
-                evs1 = read_sse_events(resp)
+                evs1 = sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs1), evs1
             assert 'MCP_GREET_OK' in text_of(evs1), evs1
             assert mcp_srv.calls == [('greet', {'name': 'Sam'})], mcp_srv.calls
@@ -278,7 +257,7 @@ def check_agent_session_and_restart_persistence(binary: str):
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 sid2 = resp.headers['X-Session-ID']
-                evs2 = read_sse_events(resp)
+                evs2 = sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs2), evs2
             assert 'DRAFT_MCP_OK' in text_of(evs2), evs2
         finally:
@@ -293,7 +272,7 @@ def check_agent_session_and_restart_persistence(binary: str):
             assert code_r == 200 and state_r.get('enabled') == ['greeter'], (code_r, state_r)
 
             with send_turn(server2, 'Greet after restart', sid=sid2, token=fx.token) as (_, resp):
-                evs_r = read_sse_events(resp)
+                evs_r = sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs_r), evs_r
             assert 'RESTART_MCP_OK' in text_of(evs_r), evs_r
             assert ('greet', {'name': 'AfterRestart'}) in mcp_srv.calls, mcp_srv.calls
@@ -303,7 +282,7 @@ def check_agent_session_and_restart_persistence(binary: str):
             assert dis_code == 200 and dis_body.get('enabled') == [], (dis_code, dis_body)
 
             with send_turn(server2, 'Now without MCP', sid=sid2, token=fx.token) as (_, resp):
-                evs3 = read_sse_events(resp)
+                evs3 = sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs3), evs3
             assert 'DISABLED_MCP_OK' in text_of(evs3), evs3
         finally:
@@ -331,7 +310,7 @@ def check_slow_mcp_nonblocking_and_cancellable(binary: str):
                 with send_turn(server, 'Slow MCP call', agent='mcp-agent', token=fx.token) as (_, resp):
                     holder['sid'] = resp.headers['X-Session-ID']
                     holder['rid'] = resp.headers['X-Response-ID']
-                    evs.extend(read_sse_events(resp))
+                    evs.extend(sse_dicts(resp))
 
             t = threading.Thread(target=run_turn, daemon=True)
             t.start()
@@ -376,7 +355,7 @@ def check_denied_mcp_policy_and_cleanup(binary: str):
         try:
             with send_turn(server1, 'Init session', agent='developer', token=fx.token) as (_, resp):
                 sid = resp.headers['X-Session-ID']
-                evs0 = read_sse_events(resp)
+                evs0 = sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs0), evs0
             p_code, p_body = http_json('PATCH', f'{server1.url}/v1/sessions/{sid}/mcp', fx.token, {'enabled': ['greeter']})
             assert p_code == 200 and p_body.get('enabled') == ['greeter'], (p_code, p_body)
@@ -402,13 +381,13 @@ def check_denied_mcp_policy_and_cleanup(binary: str):
 
             # A later turn in that previously-enabled session succeeds and drops greeter cleanly!
             with send_turn(server2, 'Continue after policy denial', sid=sid, token=fx.token) as (_, resp):
-                evs1 = read_sse_events(resp)
+                evs1 = sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs1), evs1
             assert 'DENIED_POLICY_OK' in text_of(evs1), evs1
 
             # Fresh agent with `mcp: [{name: greeter}]` also succeeds with greeter dropped.
             with send_turn(server2, 'Try greeter', agent='mcp-agent', token=fx.token) as (_, resp):
-                evs2 = read_sse_events(resp)
+                evs2 = sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs2), evs2
             assert 'DENIED_POLICY_OK' in text_of(evs2), evs2
             assert mcp_srv.calls == [], f'denied MCP server was invoked: {mcp_srv.calls}'
@@ -437,7 +416,7 @@ def check_slow_mcp_init_nonblocking_and_cancellable(binary: str):
                 with send_turn(server, 'Slow MCP init', agent='mcp-agent', token=fx.token) as (_, resp):
                     holder['sid'] = resp.headers['X-Session-ID']
                     holder['rid'] = resp.headers['X-Response-ID']
-                    evs.extend(read_sse_events(resp))
+                    evs.extend(sse_dicts(resp))
 
             t = threading.Thread(target=run_turn, daemon=True)
             t.start()
@@ -467,12 +446,59 @@ def check_slow_mcp_init_nonblocking_and_cancellable(binary: str):
             stop_proc(proc, log_file)
 
 
+def check_unreachable_mcp_error_no_secrets(binary: str):
+    """When an MCP server is not running, return 400 with server name and reason, without leaking headers/credentials."""
+    probe = socket.socket()
+    probe.bind(('127.0.0.1', 0))
+    dead_port = probe.getsockname()[1]
+    probe.close()
+
+    secret_token = 'SECRET_MCP_HEADER_TOKEN_9481'
+    secret_env = 'SECRET_MCP_ENV_VAL_7312'
+
+    with ScriptedProvider(lambda b, i: 'SHOULD_NOT_RUN') as peer, Fixture(enabled=('read_file',)) as fx:
+        write_provider_config(fx, peer)
+        write_mcp_json(fx, {
+            'greeter': {
+                'type': 'http',
+                'url': f'http://127.0.0.1:{dead_port}/mcp',
+                'headers': {'Authorization': f'Bearer {secret_token}'},
+                'env': {'API_KEY': secret_env},
+            },
+        })
+        install_mcp_agent(fx, 'mcp-agent')
+
+        proc, log_file, server = launch_unpinned(
+            fx, binary, ['--yolo', '--no-projects'], auth=True,
+        )
+        try:
+            with send_turn(server, 'Call dead MCP', agent='mcp-agent', token=fx.token) as (_, resp):
+                status = resp.status
+                raw = resp.read().decode('utf-8', errors='replace')
+            assert status == 400, (status, raw)
+            body = json.loads(raw)
+            err = body.get('error', {})
+            assert err.get('type') == 'invalid_request_error', body
+            msg = err.get('message', '')
+            assert 'MCP servers failed to start:' in msg, body
+            assert 'greeter (' in msg and ')' in msg.split('greeter (', 1)[1], body
+            reason = msg.split('greeter (', 1)[1].split(')', 1)[0].strip()
+            assert reason, body
+            assert secret_token not in raw, f'secret header leaked: {raw}'
+            assert secret_env not in raw, f'secret env leaked: {raw}'
+            assert 'Authorization' not in raw, f'header name leaked: {raw}'
+            assert peer.requests == [], f'provider called despite failed MCP startup: {peer.requests}'
+        finally:
+            stop_proc(proc, log_file)
+
+
 def main():
     binary = sys.argv[1]
     check_agent_session_and_restart_persistence(binary)
     check_slow_mcp_nonblocking_and_cancellable(binary)
     check_slow_mcp_init_nonblocking_and_cancellable(binary)
     check_denied_mcp_policy_and_cleanup(binary)
+    check_unreachable_mcp_error_no_secrets(binary)
     print('PASS: test_web_mcp')
 
 

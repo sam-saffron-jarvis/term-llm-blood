@@ -103,7 +103,59 @@ needs { mcp.Native, image.Native, std.sys.Threads, std.sys.Net, std.sys.Poll, st
     }
 }
 
-pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut children: app.serve.childlifecycle.Lifecycle, store_path: str, config_file: str, mut out: app.ask.Output, mcp_servers: str = "") -> Result<TurnResult,str>
+/// Run an MCP native operation before SSE admission while keeping auxiliary
+/// HTTP reads responsive via `pump_aux`.
+priv fn mcp_async_pre(op: str, payload: str, mut runs: app.serve.sessions.Runs) -> Result<str, str>
+needs { mcp.Native, image.Native, std.sys.Threads, std.sys.Poll, std.sys.Clock } {
+    let thread = match std.sys.Thread.spawn(
+        McpAsyncJob { op: op.clone(), payload: payload.clone(), cancel_fd: -1 },
+        std.sys.Thread.Options {},
+        mcp_async_worker,
+    ) {
+        .Ok(t) => move t,
+        .Err(_) => return .Err("cannot start MCP worker thread"),
+    }
+    let poll = std.sys.Poll.open() catch {
+        _ => return std.sys.Thread.join(move thread),
+    }
+    defer { try std.sys.Poll.close(mut poll) }
+    loop {
+        if std.sys.Thread.is_finished(thread) {
+            return std.sys.Thread.join(move thread)
+        }
+        app.serve.sessions.pump_aux(mut runs)
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(15000000)) catch { _ => 0u64 }
+    }
+}
+
+/// Connect each selected MCP server individually so failures identify the
+/// server name and reason (without exposing headers or credentials).
+pub fn mcp_open_for_turn(mcp_servers: str, mcp_cfg_path: str, mut runs: app.serve.sessions.Runs) -> Result<str, str>
+needs { mcp.Native, image.Native, std.sys.Threads, std.sys.Poll, std.sys.Clock } {
+    mcp.close()
+    let failed: Vec<str> = []
+    for raw in mcp_servers.split(",") {
+        let name = raw.trim()
+        if name.is_empty() { continue }
+        let req = "{\"name\":${std.json.encode(name)},\"sources\":[],\"strict\":false,\"yaml\":${std.json.encode(mcp_cfg_path)},\"timeout\":30000}"
+        if mcp_async_pre("enable", req, mut runs) is .Err(reason) {
+            let clean = if reason.trim().is_empty() { "unknown error" } else { reason.trim().clone() }
+            failed.push("$name ($clean)")
+        }
+    }
+    if !failed.is_empty() {
+        mcp.close()
+        return .Err("MCP servers failed to start: ${std.text.join(failed, "; ")}")
+    }
+    let raw_defs = match mcp.native("definitions", "{}") {
+        .Ok(v) => move v,
+        .Err(e) => { mcp.close(); return .Err(e) },
+    }
+    .Ok(if raw_defs == "[]" { "" } else { move raw_defs })
+}
+
+pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut children: app.serve.childlifecycle.Lifecycle, store_path: str, config_file: str, mut out: app.ask.Output, mcp_defs: str = "") -> Result<TurnResult,str>
 needs { classify.transport.Native, image.Native, mcp.Native, session.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Threads, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     // Startup still pins the agent and its exact workspace/tool ceiling.
     // A user model switch or committed refusal handover may select another route.
@@ -122,16 +174,6 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
     out.flags.tool_output_chars = llm.engine.tool_output_limit(profile.cfg.profiles.settings_json)
     let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
-    let mcp_opened = false
-    let mcp_defs = ""
-    if !mcp_servers.is_empty() {
-        let mcp_cfg_path = if !path.is_empty() { path.clone() } else { config_file.clone() }
-        let open_req = "{\"sources\":[],\"strict\":false,\"yaml\":${std.json.encode(mcp_cfg_path)},\"timeout\":30000,\"servers\":${std.json.encode(mcp_servers)}}"
-        let raw_defs = (mcp_async(watcher, "open", open_req, mut out)?)?
-        mcp_opened = true
-        mcp_defs = if raw_defs == "[]" { "" } else { move raw_defs }
-    }
-    defer { if mcp_opened { mcp.close() } }
     let active_chat = exec_chat.clone()
     let lifecycle_ctx: Option<app.serve.childlifecycle.LifecycleContext> = if profile.managed_children && !profile.spawn {
         let req = app.serve.childlifecycle.ChildRequest {
