@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Task 8b: skills in serve web agent turns (/v1/skills, activate_skill, search_skills, inline /skill-name)."""
+"""Task 8b: skills in serve web agent turns (/v1/skills, activate_skill, search_skills)."""
 
 import json
 from pathlib import Path
@@ -78,9 +78,9 @@ def check_web_skills_end_to_end(binary: str):
         if isinstance(last_user, list):
             last_user = ' '.join(p.get('text', '') for p in last_user if isinstance(p, dict))
         if '/demo-skill' in last_user:
-            joined = json.dumps(messages)
-            assert skill_secret in joined, f'inline /demo-skill did not preload body: {joined}'
-            return 'INLINE_PRELOAD_CONFIRMED'
+            last = json.dumps(user_msgs[-1])
+            assert '/demo-skill please help' in last and skill_secret not in last, last
+            return 'TEXT_SENT_UNCHANGED'
 
         step['n'] += 1
         if step['n'] == 1:
@@ -149,11 +149,11 @@ def check_web_skills_end_to_end(binary: str):
             missing, body = http_get_json(f'{server.url}/v1/sessions/no-such/skills', fx.token, 'no-such')
             assert missing == 404, (missing, body)
 
-            # 4. Turn 2: inline /demo-skill preloads the skill body into the request context.
+            # 4. Turn 2: a typed /demo-skill is plain text, as in Go; the browser invokes skills by endpoint.
             with send_turn(server, '/demo-skill please help', sid=sid, token=fx.token) as (_, resp):
                 evs2 = read_sse_dicts(resp)
             assert any(e['type'] == 'response.completed' for e in evs2), evs2
-            assert 'INLINE_PRELOAD_CONFIRMED' in text_of(evs2), evs2
+            assert 'TEXT_SENT_UNCHANGED' in text_of(evs2), evs2
         finally:
             stop_proc(proc, log_file)
 
