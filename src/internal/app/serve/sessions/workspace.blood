@@ -1,13 +1,37 @@
 namespace app.serve.sessions
 
-// Resolve and validate a serve web session's effective execution workspace.
-// Go: internal/app/serve/worktree_binding.go (RestoreWorktreeBinding / BindRootSession)
-// and internal/app/serve/serve_handlers.go (ensureRuntimeBaseDirForSession).
+// Resolve, validate, and persist a serve web session's execution workspace
+// (startup directory, managed worktree, or registered project + project worktree).
+// Go: internal/app/serve/serve_workspace_resolver.go, worktree_binding.go.
 
 pub struct TurnWorkspace {
     pub dir: str = "",
+    pub project_id: str = "",
+    pub worktree_dir: str = "",
     pub is_managed_worktree: bool = false,
     pub cleared_missing_worktree: bool = false,
+    pub fresh_binding: bool = false,
+}
+
+pub struct WorkspaceErr {
+    pub status: u64,
+    pub code: str = "",
+    pub message: str = "",
+}
+
+pub fn send_workspace_error(err: WorkspaceErr) needs { image.Native } {
+    if !err.code.is_empty() {
+        app.serve.send(
+            err.status,
+            "{\"error\":{\"code\":${std.json.encode(err.code)},\"message\":${std.json.encode(err.message)}}}",
+        )
+    } else {
+        error(err.status, err.message)
+    }
+}
+
+priv fn ws_err(status: u64, message: str, code: str = "") -> WorkspaceErr {
+    WorkspaceErr { status, code: code.clone(), message: message.clone() }
 }
 
 priv struct SavedWorkspaceRow {
@@ -79,102 +103,382 @@ priv fn clear_missing_worktree_db(sid: str, root_dir: str) -> Result<bool, str> 
     .Ok(true)
 }
 
-priv fn resolve_saved_workspace(sid: str, persist_fallback: bool) -> Result<TurnWorkspace, (u64, str)>
-needs { image.Native, mcp.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
-    let launch_dir = match app.serve.childlifecycle.working_directory() {
-        .Ok(v) => move v,
-        .Err(e) => return .Err((500, e)),
+priv fn resolve_persisted_project_binding(
+    proj: app.serve.ProjectRow,
+    st: app.serve.ProjectRow,
+    row: SavedWorkspaceRow,
+    requested_worktree: str,
+    persist_touch: bool,
+) -> Result<TurnWorkspace, WorkspaceErr>
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let proj_phys = std.sys.Fs.resolve(proj.canonical_dir) catch {
+        _ => return .Err(ws_err(409, "project directory is unavailable", "project_unavailable")),
     }
-    if sid.trim().is_empty() {
-        return .Ok(TurnWorkspace { dir: move launch_dir })
+    let saved_cwd = row.cwd.trim()
+    let saved_wt = row.worktree_dir.trim()
+    if !saved_wt.is_empty() && (saved_cwd.is_empty() || !app.serve.same_serve_path(saved_cwd, saved_wt)) {
+        return .Err(ws_err(409, "the persisted worktree and execution directory no longer describe the same immutable workspace", "project_unavailable"))
     }
-    let row = match load_saved_workspace(sid) {
-        .Ok(v) => move v,
-        .Err(_) => return .Err((500, "Failed to load session workspace")),
+    let runtime_dir = proj_phys.clone()
+    let is_managed_wt = false
+    if !saved_wt.is_empty() {
+        let missing = match path_is_missing(saved_wt) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(ws_err(409, "the persisted worktree cannot be validated", "project_unavailable")),
+        }
+        if missing {
+            if !st.git || !is_vanished_managed_worktree(proj.canonical_dir, saved_wt) {
+                return .Err(ws_err(409, "the persisted conversation workspace no longer matches its project", "project_unavailable"))
+            }
+            runtime_dir = proj_phys.clone()
+        } else {
+            if !st.git {
+                return .Err(ws_err(409, "the persisted conversation workspace no longer matches its project", "project_unavailable"))
+            }
+            let wt = match app.serve.managed_worktree_for_root(proj.canonical_dir, saved_wt) {
+                .Ok(v) => move v,
+                .Err(_) => return .Err(ws_err(409, "the persisted worktree is no longer a managed worktree of this project", "project_unavailable")),
+            }
+            runtime_dir = std.sys.Fs.resolve(wt.dir) catch {
+                _ => return .Err(ws_err(409, "the persisted worktree cannot be validated", "project_unavailable")),
+            }
+            is_managed_wt = true
+            if persist_touch { let _ = worktree.touch(wt) }
+        }
+    } else if !saved_cwd.is_empty() {
+        if !app.serve.same_serve_path(saved_cwd, proj.canonical_dir) {
+            if st.git && app.serve.managed_worktree_for_root(proj.canonical_dir, saved_cwd) is .Ok(wt) {
+                runtime_dir = std.sys.Fs.resolve(wt.dir) catch {
+                    _ => return .Err(ws_err(409, "the persisted worktree cannot be validated", "project_unavailable")),
+                }
+                is_managed_wt = true
+                if persist_touch { let _ = worktree.touch(wt) }
+            } else {
+                return .Err(ws_err(409, "the persisted conversation workspace no longer matches its project", "project_unavailable"))
+            }
+        }
     }
-    if !row.found {
-        return .Ok(TurnWorkspace { dir: move launch_dir })
+    let req_wt = requested_worktree.trim()
+    if !req_wt.is_empty() && !app.serve.same_serve_path(req_wt, saved_wt) {
+        return .Err(ws_err(409, "this conversation is already bound to another worktree", "workspace_conflict"))
     }
+    .Ok(TurnWorkspace {
+        dir: move runtime_dir,
+        project_id: proj.id.clone(),
+        worktree_dir: saved_wt.clone(),
+        is_managed_worktree: is_managed_wt,
+    })
+}
+
+priv fn resolve_project_workspace(
+    req_project_id: str,
+    requested_worktree: str,
+    row: SavedWorkspaceRow,
+    fresh: bool,
+    sessions_enabled: bool,
+    persist_touch: bool,
+) -> Result<TurnWorkspace, WorkspaceErr>
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if !fresh && !row.project_id.is_empty() && row.project_id != req_project_id {
+        return .Err(ws_err(409, "this conversation is already bound to another project", "workspace_conflict"))
+    }
+    if !sessions_enabled {
+        return .Err(ws_err(503, "project storage is unavailable", "projects_unavailable"))
+    }
+    let proj = match app.serve.get_project_db(req_project_id) {
+        .Ok(.Some(p)) => move p,
+        .Ok(.None) => return .Err(ws_err(404, "this project no longer exists", "project_not_found")),
+        .Err(_) => return .Err(ws_err(500, "could not bind the project workspace", "workspace_error")),
+    }
+    let st = app.serve.full_project_status(proj)
+    if !st.available {
+        let reason = if st.unavailable_reason.is_empty() { "project directory is unavailable" } else { st.unavailable_reason.clone() }
+        return .Err(ws_err(409, reason, "project_unavailable"))
+    }
+    if !proj.archived_at.is_empty() && fresh {
+        return .Err(ws_err(409, "archived projects cannot start new conversations", "project_archived"))
+    }
+    if !fresh {
+        if !row.project_id.is_empty() {
+            return resolve_persisted_project_binding(proj, st, row, requested_worktree, persist_touch)
+        }
+        return .Err(ws_err(409, "assign historical conversations through the dedicated project assignment action before resuming them", "workspace_conflict"))
+    }
+    let proj_phys = std.sys.Fs.resolve(proj.canonical_dir) catch {
+        _ => return .Err(ws_err(409, "project directory is unavailable", "project_unavailable")),
+    }
+    let req_wt = requested_worktree.trim()
+    if !req_wt.is_empty() {
+        if !st.git {
+            return .Err(ws_err(409, "worktrees unavailable — not a Git repository", "worktrees_unavailable"))
+        }
+        if !app.serve.same_serve_path(req_wt, proj.canonical_dir) {
+            let wt = match app.serve.managed_worktree_for_root(proj.canonical_dir, req_wt) {
+                .Ok(v) => move v,
+                .Err(msg) => return .Err(ws_err(409, msg, "workspace_conflict")),
+            }
+            let main_root = worktree.main_root(wt.dir).ok() ?? ""
+            if main_root.is_empty() || !app.serve.same_serve_path(main_root, proj.canonical_dir) {
+                return .Err(ws_err(409, "worktree does not belong to the selected project", "workspace_conflict"))
+            }
+            let wt_phys = std.sys.Fs.resolve(wt.dir) catch {
+                _ => return .Err(ws_err(409, "worktree directory is unavailable", "workspace_conflict")),
+            }
+            if persist_touch { let _ = worktree.touch(wt) }
+            return .Ok(TurnWorkspace {
+                dir: wt_phys.clone(),
+                project_id: proj.id.clone(),
+                worktree_dir: wt_phys,
+                is_managed_worktree: true,
+                fresh_binding: true,
+            })
+        }
+    }
+    .Ok(TurnWorkspace {
+        dir: move proj_phys,
+        project_id: proj.id.clone(),
+        worktree_dir: "",
+        is_managed_worktree: false,
+        fresh_binding: true,
+    })
+}
+
+priv fn resolve_legacy_saved(
+    sid: str,
+    row: SavedWorkspaceRow,
+    requested_worktree: str,
+    launch_dir: str,
+    persist_fallback: bool,
+) -> Result<TurnWorkspace, WorkspaceErr>
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
     let git_root = app.serve.current_git_root()
+    if !row.found {
+        let req_wt = requested_worktree.trim()
+        if !req_wt.is_empty() {
+            let .Ok(root) = git_root else {
+                return .Err(ws_err(409, "not a git repository", "worktrees_unavailable"))
+            }
+            if app.serve.same_serve_path(req_wt, root) {
+                let root_phys = if app.serve.same_serve_path(launch_dir, root) {
+                    launch_dir.clone()
+                } else {
+                    std.sys.Fs.resolve(root) catch { _ => return .Err(ws_err(500, "Failed to resolve repository root")) }
+                }
+                return .Ok(TurnWorkspace { dir: move root_phys, fresh_binding: true })
+            }
+            let wt = match app.serve.managed_worktree_for_root(root, req_wt) {
+                .Ok(v) => move v,
+                .Err(msg) => return .Err(ws_err(400, msg, "invalid_worktree")),
+            }
+            let wt_phys = std.sys.Fs.resolve(wt.dir) catch {
+                _ => return .Err(ws_err(400, "resolve worktree dir failed", "invalid_worktree")),
+            }
+            if persist_fallback { let _ = worktree.touch(wt) }
+            return .Ok(TurnWorkspace {
+                dir: wt_phys.clone(),
+                worktree_dir: wt_phys,
+                is_managed_worktree: true,
+                fresh_binding: true,
+            })
+        }
+        return .Ok(TurnWorkspace { dir: launch_dir.clone(), fresh_binding: true })
+    }
     if !row.worktree_dir.is_empty() {
         let .Ok(root) = git_root else {
-            return .Err((409, "Session belongs to another agent or workspace"))
+            return .Err(ws_err(409, "Session belongs to another agent or workspace"))
         }
         let missing = match path_is_missing(row.worktree_dir) {
             .Ok(v) => v,
-            .Err(_) => return .Err((409, "Session belongs to another agent or workspace")),
+            .Err(_) => return .Err(ws_err(409, "Session belongs to another agent or workspace")),
         }
         if missing {
             let cwd_ok = row.cwd.is_empty() ||
                 app.serve.same_serve_path(row.cwd, row.worktree_dir) ||
                 app.serve.same_serve_path(row.cwd, root)
             if !cwd_ok || !is_vanished_managed_worktree(root, row.worktree_dir) {
-                return .Err((409, "Session belongs to another agent or workspace"))
+                return .Err(ws_err(409, "Session belongs to another agent or workspace"))
             }
             let root_phys = if app.serve.same_serve_path(launch_dir, root) {
                 launch_dir.clone()
             } else {
-                std.sys.Fs.resolve(root) catch { _ => return .Err((500, "Failed to resolve repository root")) }
+                std.sys.Fs.resolve(root) catch { _ => return .Err(ws_err(500, "Failed to resolve repository root")) }
             }
             if persist_fallback {
                 if clear_missing_worktree_db(sid, root_phys) is .Err(_) {
-                    return .Err((500, "Failed to update session workspace"))
+                    return .Err(ws_err(500, "Failed to update session workspace"))
                 }
             }
             return .Ok(TurnWorkspace { dir: move root_phys, is_managed_worktree: false, cleared_missing_worktree: true })
         }
         let wt = match app.serve.managed_worktree_for_root(root, row.worktree_dir) {
             .Ok(v) => move v,
-            .Err(_) => return .Err((409, "Session belongs to another agent or workspace")),
+            .Err(_) => return .Err(ws_err(409, "Session belongs to another agent or workspace")),
         }
         if !row.cwd.is_empty() && !app.serve.same_serve_path(row.cwd, wt.dir) {
-            return .Err((409, "Session belongs to another agent or workspace"))
+            return .Err(ws_err(409, "Session belongs to another agent or workspace"))
         }
         let wt_phys = std.sys.Fs.resolve(wt.dir) catch {
-            _ => return .Err((409, "Session belongs to another agent or workspace")),
+            _ => return .Err(ws_err(409, "Session belongs to another agent or workspace")),
         }
-        if persist_fallback {
-            let _ = worktree.touch(wt)
-        }
-        return .Ok(TurnWorkspace { dir: move wt_phys, is_managed_worktree: true })
+        if persist_fallback { let _ = worktree.touch(wt) }
+        return .Ok(TurnWorkspace { dir: wt_phys.clone(), worktree_dir: wt_phys, is_managed_worktree: true })
     }
     if row.cwd.is_empty() || app.serve.same_serve_path(row.cwd, launch_dir) {
-        return .Ok(TurnWorkspace { dir: move launch_dir })
+        return .Ok(TurnWorkspace { dir: launch_dir.clone() })
     }
     if git_root is .Ok(root) {
         if app.serve.same_serve_path(row.cwd, root) {
             let root_phys = std.sys.Fs.resolve(root) catch {
-                _ => return .Err((500, "Failed to resolve repository root")),
+                _ => return .Err(ws_err(500, "Failed to resolve repository root")),
             }
             return .Ok(TurnWorkspace { dir: move root_phys })
         }
         if app.serve.managed_worktree_for_root(root, row.cwd) is .Ok(wt) {
             let wt_phys = std.sys.Fs.resolve(wt.dir) catch {
-                _ => return .Err((409, "Session belongs to another agent or workspace")),
+                _ => return .Err(ws_err(409, "Session belongs to another agent or workspace")),
             }
-            if persist_fallback {
-                let _ = worktree.touch(wt)
-            }
-            return .Ok(TurnWorkspace { dir: move wt_phys, is_managed_worktree: true })
+            if persist_fallback { let _ = worktree.touch(wt) }
+            return .Ok(TurnWorkspace { dir: wt_phys.clone(), worktree_dir: wt_phys, is_managed_worktree: true })
         }
     }
-    .Err((409, "Session belongs to another agent or workspace"))
+    .Err(ws_err(409, "Session belongs to another agent or workspace"))
 }
 
-pub fn resolve_turn_workspace(chat: Chat, pinned: bool) -> Result<TurnWorkspace, (u64, str)>
+priv fn resolve_workspace_core(
+    sid: str,
+    req_project_id: str,
+    no_project: bool,
+    requested_worktree: str,
+    projects_enabled: bool,
+    sessions_enabled: bool,
+    persist_mutations: bool,
+) -> Result<TurnWorkspace, WorkspaceErr>
+needs { image.Native, mcp.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let launch_dir = match app.serve.childlifecycle.working_directory() {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(ws_err(500, e)),
+    }
+    let pid = req_project_id.trim()
+    let wt_req = requested_worktree.trim()
+    if no_project && !pid.is_empty() {
+        return .Err(ws_err(400, "no_project and project_id are mutually exclusive", "invalid_project_selection"))
+    }
+    let row = if sid.trim().is_empty() {
+        SavedWorkspaceRow {}
+    } else {
+        match load_saved_workspace(sid) {
+            .Ok(v) => move v,
+            .Err(_) => return .Err(ws_err(500, "Failed to load session workspace", if projects_enabled { "workspace_error" } else { "" })),
+        }
+    }
+    let fresh = !row.found
+    if !projects_enabled {
+        if !pid.is_empty() {
+            return .Err(ws_err(400, "project_id is not accepted while project mode is disabled", "projects_disabled"))
+        }
+        if !fresh && !row.project_id.is_empty() {
+            return resolve_project_workspace(row.project_id, wt_req, row, false, sessions_enabled, persist_mutations)
+        }
+        return resolve_legacy_saved(sid, row, wt_req, launch_dir, persist_mutations)
+    }
+    let effective_pid = if !pid.is_empty() {
+        pid.clone()
+    } else if !fresh && !row.project_id.is_empty() {
+        row.project_id.clone()
+    } else { "" }
+    if effective_pid.is_empty() {
+        if fresh && !no_project {
+            return .Err(ws_err(400, "choose a project before starting a conversation", "project_required"))
+        }
+        if fresh && !wt_req.is_empty() {
+            return .Err(ws_err(400, "worktree_dir requires project_id", "project_required"))
+        }
+        if !fresh && !wt_req.is_empty() && !app.serve.same_serve_path(wt_req, row.worktree_dir) {
+            return .Err(ws_err(409, "this conversation is already bound to another worktree", "workspace_conflict"))
+        }
+        return resolve_legacy_saved(sid, row, "", launch_dir, persist_mutations)
+    }
+    if no_project {
+        return .Err(ws_err(409, "this conversation is already bound to a project", "workspace_conflict"))
+    }
+    resolve_project_workspace(effective_pid, wt_req, row, fresh, sessions_enabled, persist_mutations)
+}
+
+pub fn resolve_turn_workspace(
+    chat: Chat,
+    input: Input,
+    pinned: bool,
+    projects_enabled: bool,
+    sessions_enabled: bool,
+) -> Result<TurnWorkspace, WorkspaceErr>
 needs { image.Native, mcp.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
     if pinned {
+        if !input.project_id.trim().is_empty() {
+            return .Err(ws_err(400, "project_id is not accepted while project mode is disabled", "projects_disabled"))
+        }
+        if !input.worktree_dir.trim().is_empty() {
+            return .Err(ws_err(400, "workspace is fixed at startup", "invalid_worktree"))
+        }
         let launch_dir = match app.serve.childlifecycle.working_directory() {
             .Ok(v) => move v,
-            .Err(e) => return .Err((500, e)),
+            .Err(e) => return .Err(ws_err(500, e)),
         }
         return .Ok(TurnWorkspace { dir: move launch_dir })
     }
-    resolve_saved_workspace(chat.id, true)
+    resolve_workspace_core(chat.id, input.project_id, input.no_project, input.worktree_dir, projects_enabled, sessions_enabled, true)
 }
 
-pub fn resolve_session_skills_dir(sid: str) -> Result<str, (u64, str)>
+pub fn resolve_workspace_readonly(
+    sid: str,
+    project_id: str,
+    no_project: bool,
+    worktree_dir: str,
+    projects_enabled: bool,
+    sessions_enabled: bool,
+) -> Result<TurnWorkspace, WorkspaceErr>
 needs { image.Native, mcp.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
-    let ws = resolve_saved_workspace(sid, false)?
+    resolve_workspace_core(sid, project_id, no_project, worktree_dir, projects_enabled, sessions_enabled, false)
+}
+
+pub fn resolve_session_skills_dir(chat: Chat, projects_enabled: bool, sessions_enabled: bool) -> Result<str, WorkspaceErr>
+needs { image.Native, mcp.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let pid = if projects_enabled { chat.project_id.clone() } else { "" }
+    let no_proj = projects_enabled && pid.is_empty()
+    let wt = if projects_enabled { chat.worktree_dir.clone() } else { "" }
+    let ws = resolve_workspace_core(chat.id, pid, no_proj, wt, projects_enabled, sessions_enabled, false)?
     .Ok(move ws.dir)
+}
+
+pub fn persist_session_workspace(sid: str, ws: TurnWorkspace) -> bool needs { image.Native } {
+    if sid.trim().is_empty() { return true }
+    let stmts: Vec<SqlStmt> = []
+    let check_session_update = ws.fresh_binding && (!ws.project_id.is_empty() || !ws.worktree_dir.is_empty())
+    if check_session_update {
+        let params = sql_params_json([
+            std.json.encode(ws.project_id),
+            std.json.encode(ws.dir),
+            std.json.encode(ws.worktree_dir),
+            std.json.encode(sid),
+        ])
+        stmts.push(SqlStmt {
+            sql: "UPDATE main.sessions SET project_id = ?1, cwd = ?2, worktree_dir = ?3 WHERE id = ?4",
+            params_json: params,
+        })
+    }
+    if !ws.project_id.is_empty() {
+        stmts.push(SqlStmt {
+            sql: "UPDATE main.projects SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?1",
+            params_json: "[${std.json.encode(ws.project_id)}]",
+        })
+    }
+    if stmts.is_empty() { return true }
+    match sql_exec(true, stmts.view_of(), 4096) {
+        .Ok(batch) => {
+            if check_session_update && (batch.results.is_empty() || batch.results[0].changes != 1) {
+                return false
+            }
+            true
+        },
+        .Err(_) => false,
+    }
 }

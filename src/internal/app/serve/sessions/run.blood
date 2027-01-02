@@ -304,10 +304,12 @@ priv fn resolve_swap_target(cfg: cmd.CliConfig, profile: Option<app.serve.webage
     .Ok(.Some((move req_provider, move req_model, move req_effort)))
 }
 
-priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output, skill_prepersisted: bool = false) -> bool
+priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output, turn_ws: TurnWorkspace, skill_prepersisted: bool = false) -> bool
 needs { image.Native, std.sys.Clock } {
     if skill_prepersisted {
-        return tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && persist_skill_answer(chat, slot, result.answer, result.rounds.view_of())
+        let ok = tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && persist_skill_answer(chat, slot, result.answer, result.rounds.view_of())
+        if !ok { return false }
+        return chat.id.is_empty() || persist_session_workspace(chat.id, turn_ws)
     }
     let switched = !chat.turns.is_empty() && chat.turns[chat.turns.len() - 1].response == slot.response
     if switched {
@@ -316,7 +318,9 @@ needs { image.Native, std.sys.Clock } {
         chat.turns[i].rounds = app.serve.webagents.history_retain(result.rounds.view_of(), chat.workspace)
         chat.turns[i].pending_answer = false
     } else { turn_input(mut chat,input,slot,result.answer,result.rounds.view_of()) }
-    tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && save_turn(chat,switched)
+    let ok = tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && save_turn(chat,switched)
+    if !ok { return false }
+    chat.id.is_empty() || persist_session_workspace(chat.id, turn_ws)
 }
 
 priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err_type: str = "server_error") needs { image.Native, std.sys.Clock } {
@@ -373,9 +377,9 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
 priv fn post_input(req: app.serve.Request, mut input: Input, mut chat: Chat, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs, accept_202: bool)
 needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     let pinned = agents_state.pinned.is_some()
-    let turn_ws = match resolve_turn_workspace(chat, pinned) {
+    let turn_ws = match resolve_turn_workspace(chat, input, pinned, runs.projects_enabled, runs.sessions_enabled) {
         .Ok(v) => move v,
-        .Err((code, msg)) => { error(code, msg); return },
+        .Err(werr) => { send_workspace_error(werr); return },
     }
     let dynamic_host = false
     defer { if dynamic_host { let _ = mcp.Native.local_close() } }
@@ -542,6 +546,8 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     run.agent = chat.agent.clone()
     run.root = chat.root.clone()
     run.workspace = chat.workspace.clone()
+    run.project_id = turn_ws.project_id.clone()
+    run.worktree_dir = turn_ws.worktree_dir.clone()
     run.fresh_session = chat.id.is_empty()
     run.idempotency_key = req.request_key.clone()
     run.skill_invoke = accept_202
@@ -594,7 +600,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         else { "" }
     let err_type = if timed_out { "timeout_error" } else { "server_error" }
     let committed = match move transfer {
-        .Ok(result) => commit(mut chat,input,slot,result,mut out,skill_prepersisted),
+        .Ok(result) => commit(mut chat,input,slot,result,mut out,turn_ws,skill_prepersisted),
         .Err(_) => { let _ = tick(mut out); false },
     }
     let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)

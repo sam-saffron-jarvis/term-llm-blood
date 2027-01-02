@@ -85,5 +85,10 @@ for key in keys:
         lines += ['            run: agents.profile.RunSettings {',
                   *[f'                {field},' for field in run], '            },']
     lines += ['        }),']
+lines += ['        _ => .None,', '    }', '}', '',
+          'pub fn builtin_raw_yaml(key: str) -> Option<str> {', '    match key {']
+for key in keys:
+    raw_yaml = (root / 'builtin' / key / 'agent.yaml').read_text()
+    lines.append(f'        {quote(key)} => .Some({quote(raw_yaml)}),')
 lines += ['        _ => .None,', '    }', '}', '']
 (src / 'agents/builtin/data.blood').write_text('\n'.join(lines))
