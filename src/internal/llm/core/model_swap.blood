@@ -3,7 +3,13 @@ namespace llm.core
 // Go: internal/llm/core/model_swap_marker.go. The port records only switches
 // made after a refusal; /model changes have their own history notice.
 
-/// One provider taking over from another after a refusal.
+pub const MODEL_SWAP_STARTED: str = "started"
+pub const MODEL_SWAP_SUCCEEDED: str = "succeeded"
+pub const MODEL_SWAP_FAILED: str = "failed"
+pub const MODEL_SWAP_CANCELLED: str = "cancelled"
+pub const MODEL_SWAP_INTERRUPTED: str = "interrupted"
+
+/// One provider or model taking over from another (after a refusal or a user switch).
 pub struct ModelSwap {
     pub from_provider: str = "",
     pub from_model: str = "",
@@ -12,6 +18,8 @@ pub struct ModelSwap {
     pub to_model: str = "",
     pub to_effort: str = "",
     pub boundary_id: str = "",
+    pub strategy: str = "refusal",
+    pub status: str = "succeeded",
     pub kind: str = "",
     pub code: str = "",
     pub message: str = "",
@@ -20,8 +28,13 @@ pub struct ModelSwap {
 pub fn ModelSwap.after_refusal(refusal: Refusal, from: (str,str), to: (str,str), boundary_id: str) -> ModelSwap {
     ModelSwap {
         from_provider: from.0.clone(), from_model: from.1.clone(), to_provider: to.0.clone(), to_model: to.1.clone(),
-        boundary_id: boundary_id.clone(), kind: refusal.kind.clone(), code: refusal.code.clone(), message: refusal.explanation.clone(),
+        boundary_id: boundary_id.clone(), strategy: "refusal", status: MODEL_SWAP_SUCCEEDED,
+        kind: refusal.kind.clone(), code: refusal.code.clone(), message: refusal.explanation.clone(),
     }
+}
+
+pub fn ModelSwap.is_refusal(change: ModelSwap) -> bool {
+    change.strategy == "refusal"
 }
 
 priv fn swap_model(provider: str, model: str, missing: str) -> str {
@@ -45,13 +58,26 @@ pub fn ModelSwap.notice(change: ModelSwap) -> str {
     "${change.refused()} → ${swap_identity(change.to_provider, change.to_model, change.to_effort, "target model")}"
 }
 
-/// The transcript form: why the first model refused, then the switch.
+/// The transcript form matching Go's FormatModelSwapMarker.
 pub fn ModelSwap.display(change: ModelSwap) -> str {
-    let why = swap_reason(change.message)
-    let reason = if why.is_empty() { "" } else { ": $why" }
     let from = swap_identity(change.from_provider, change.from_model, change.from_effort, "previous model")
     let to = swap_identity(change.to_provider, change.to_model, change.to_effort, "target model")
-    "${change.refused()}$reason\n↔ Model switch: $from → $to (after refusal)"
+    let status = change.status.trim()
+    if status == MODEL_SWAP_FAILED || status == MODEL_SWAP_CANCELLED || status == MODEL_SWAP_INTERRUPTED {
+        return "↔ Model switch $status: $from → $to; restored $from"
+    }
+    if status == MODEL_SWAP_STARTED {
+        return "↔ Model switch: $from → $to"
+    }
+    if change.is_refusal() {
+        let why = swap_reason(change.message)
+        let reason = if why.is_empty() { "" } else { ": $why" }
+        return "${change.refused()}$reason\n↔ Model switch: $from → $to (after refusal)"
+    }
+    if change.strategy.trim() == "handover" {
+        return "↔ Model switch: $from → $to (handover)"
+    }
+    "↔ Model switch: $from → $to"
 }
 
 // At most 120 characters on one line.
@@ -105,11 +131,11 @@ pub fn ModelSwap.marker_json(change: ModelSwap) -> str {
     swap_member(mut out, "to_provider", change.to_provider)
     swap_member(mut out, "to_model", change.to_model)
     swap_member(mut out, "to_effort", change.to_effort)
-    swap_member(mut out, "strategy", "refusal")
-    swap_member(mut out, "status", "succeeded")
+    swap_member(mut out, "strategy", change.strategy)
+    swap_member(mut out, "status", change.status)
     swap_member(mut out, "boundary_id", change.boundary_id)
     swap_member(mut out, "display_text", change.display())
-    "$out,\"refusal\":${change.refusal_json()}}"
+    if change.is_refusal() { "$out,\"refusal\":${change.refusal_json()}}" } else { "$out}" }
 }
 
 /// Read a committed refusal boundary from a local transcript event.
@@ -146,17 +172,23 @@ test "a long refusal explanation is cut to 120 characters" {
     assert fits.display().contains("${std.text.repeat("é", 120)}\n")
 }
 
-/// Decode the transcript marker without treating unrelated display events as switches.
+/// Decode a committed model-swap transcript marker (refusal or user switch).
 pub fn ModelSwap.from_marker(raw: str) -> Option<ModelSwap> {
     let doc = std.json.Cursor.new(raw)
     (try {
-        if doc.field("type")?.as_str()? != "model_swap" || doc.field("strategy")?.as_str()? != "refusal" ||
-            doc.field("status")?.as_str()? != "succeeded" { return .None }
-        let refusal = doc.field("refusal")?
+        if doc.field("type")?.as_str()? != "model_swap" { return .None }
+        let status = doc.str_or("status", "")?
+        if !status.is_empty() && status != MODEL_SWAP_SUCCEEDED { return .None }
+        let strategy = doc.str_or("strategy", "")?
+        let (kind, code, message) = if doc.opt_field("refusal")? is .Some(refusal) {
+            if refusal.kind()? == .Object {
+                (refusal.str_or("type","")?, refusal.str_or("code","")?, refusal.str_or("message","")?)
+            } else { ("", "", "") }
+        } else { ("", "", "") }
         ModelSwap { from_provider: doc.str_or("from_provider","")?, from_model: doc.str_or("from_model","")?,
             to_provider: doc.str_or("to_provider","")?, to_model: doc.str_or("to_model","")?,
             from_effort: doc.str_or("from_effort","")?, to_effort: doc.str_or("to_effort","")?,
-            boundary_id: doc.str_or("boundary_id","")?, kind: refusal.str_or("type","")?,
-            code: refusal.str_or("code","")?, message: refusal.str_or("message","")? }
+            boundary_id: doc.str_or("boundary_id","")?, strategy, status: if status.is_empty() { MODEL_SWAP_SUCCEEDED } else { status },
+            kind, code, message }
     }).ok()
 }
