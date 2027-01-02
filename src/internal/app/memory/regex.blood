@@ -438,7 +438,7 @@ priv fn ReParser.parse_group_header(mut p: ReParser) -> Result<(bool, ReFlags), 
     .Err("unterminated (?...) group")
 }
 
-priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
+priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<(ReFrag, bool)>, str> {
     if p.pos >= p.src.len() { return .Ok(.None) }
     let b = p.src.byte(p.pos)
     match b {
@@ -447,22 +447,22 @@ priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
         '^' => {
             p.pos += 1
             let idx = p.emit(ReInst.AnchorStart { multiline: p.flags.multiline })
-            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+            return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
         },
         '$' => {
             p.pos += 1
             let idx = p.emit(ReInst.AnchorEnd { multiline: p.flags.multiline })
-            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+            return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
         },
         '.' => {
             p.pos += 1
             let idx = p.emit(ReInst.Any { dotall: p.flags.dotall })
-            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+            return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
         },
         '[' => {
             p.pos += 1
             let frag = p.parse_class()?
-            return .Ok(.Some(frag))
+            return .Ok(.Some((frag, true)))
         },
         '(' => {
             p.pos += 1
@@ -471,9 +471,9 @@ priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
                 p.pos += 1
                 let (flags_only, prev_flags) = p.parse_group_header()?
                 if flags_only {
-                    // Pure inline flag change `(?i)` produces an empty zero-width fragment.
+                    // Pure inline flag change `(?i)` is not repeatable in RE2.
                     let here = p.insts.len()
-                    return .Ok(.Some(ReFrag { start: here, end: here }))
+                    return .Ok(.Some((ReFrag { start: here, end: here }, false)))
                 }
                 saved = prev_flags
             }
@@ -483,7 +483,7 @@ priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
                 return .Err("unclosed '(' group")
             }
             p.pos += 1
-            return .Ok(.Some(inner))
+            return .Ok(.Some((inner, true)))
         },
         '\\' => {
             p.pos += 1
@@ -491,9 +491,11 @@ priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
             let eb = p.src.byte(p.pos)
             match eb {
                 'Q' => {
-                    // Literal quote `\Q...\E`
+                    // Literal quote `\Q...\E`: in RE2, a following quantifier applies
+                    // ONLY to the final quoted character (and `\Q\E+` is an error).
                     p.pos += 1
-                    let start = p.insts.len()
+                    let count: u64 = 0
+                    let last_pc: u64 = p.insts.len()
                     while p.pos < p.src.len() {
                         if p.src.byte(p.pos) == '\\' && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == 'E' {
                             p.pos += 2
@@ -502,65 +504,70 @@ priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
                         let (cp, clen) = decode_utf8_at(p.src, p.pos)
                         let _ = check_nocase_cp(cp, p.flags.nocase)?
                         p.pos += clen
-                        let _ = p.emit(ReInst.Lit { ch: cp, nocase: p.flags.nocase })
+                        last_pc = p.emit(ReInst.Lit { ch: cp, nocase: p.flags.nocase })
+                        count += 1
                     }
-                    return .Ok(.Some(ReFrag { start, end: p.insts.len() }))
+                    if count == 0 {
+                        let here = p.insts.len()
+                        return .Ok(.Some((ReFrag { start: here, end: here }, false)))
+                    }
+                    return .Ok(.Some((ReFrag { start: last_pc, end: last_pc + 1 }, true)))
                 },
                 'd' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.Class { items: [ReClassAtom.Digit], neg: false, nocase: false })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'D' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.Class { items: [ReClassAtom.NotDigit], neg: false, nocase: false })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'w' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.Class { items: [ReClassAtom.Word], neg: false, nocase: false })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'W' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.Class { items: [ReClassAtom.NotWord], neg: false, nocase: false })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 's' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.Class { items: [ReClassAtom.Space], neg: false, nocase: false })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'S' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.Class { items: [ReClassAtom.NotSpace], neg: false, nocase: false })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'b' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.WordBound { neg: false })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'B' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.WordBound { neg: true })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'A' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.AnchorTextStart)
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 'z' => {
                     p.pos += 1
                     let idx = p.emit(ReInst.AnchorTextEnd)
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
                 _ => {
                     let cp = p.parse_escape_char(false)?
                     let _ = check_nocase_cp(cp, p.flags.nocase)?
                     let idx = p.emit(ReInst.Lit { ch: cp, nocase: p.flags.nocase })
-                    return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+                    return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
                 },
             }
         },
@@ -569,7 +576,7 @@ priv fn ReParser.parse_atom(mut p: ReParser) -> Result<Option<ReFrag>, str> {
             let _ = check_nocase_cp(cp, p.flags.nocase)?
             p.pos += clen
             let idx = p.emit(ReInst.Lit { ch: cp, nocase: p.flags.nocase })
-            return .Ok(.Some(ReFrag { start: idx, end: idx + 1 }))
+            return .Ok(.Some((ReFrag { start: idx, end: idx + 1 }, true)))
         },
     }
 }
@@ -615,106 +622,94 @@ priv fn ReParser.try_parse_brace_quantifier(mut p: ReParser) -> Result<Option<(u
     .Ok(.None)
 }
 
+priv fn ReParser.emit_relocated(mut p: ReParser, body_insts: [ReInst], orig_start: u64) -> u64 {
+    let cur = p.insts.len()
+    let delta: i64 = cur.to_i64() - orig_start.to_i64()
+    for inst in body_insts {
+        let reloc = match inst {
+            .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
+            .Any { dotall } => ReInst.Any { dotall },
+            .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
+            .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
+            .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
+            .AnchorTextStart => ReInst.AnchorTextStart,
+            .AnchorTextEnd => ReInst.AnchorTextEnd,
+            .WordBound { neg } => ReInst.WordBound { neg },
+            .Split { a, b } => ReInst.Split {
+                a: (a.to_i64() + delta).to_u64(),
+                b: (b.to_i64() + delta).to_u64(),
+            },
+            .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
+            .Match => ReInst.Match,
+        }
+        p.insts.push(move reloc)
+    }
+    cur
+}
+
 priv fn ReParser.apply_quantifier(mut p: ReParser, frag: ReFrag, min_rep: u64, max_rep: u64, unbounded: bool, lazy: bool) -> Result<ReFrag, str> {
-    // Wrap `frag` (which sits at the tail of `p.insts`, [frag.start, frag.end)) according to quantifier.
-    // Note: save a copy of frag's instructions and rewrite from `frag.start` so jumps stay simple.
     let body_insts: Vec<ReInst> = []
     for i in frag.start..frag.end {
         body_insts.push(p.insts[i].clone())
     }
-    // Truncate p.insts back to frag.start.
     while p.insts.len() > frag.start {
         let _ = try p.insts.pop()
     }
     let out_start = p.insts.len()
 
-    // Helper: append one copy of body_insts relocated to current end of p.insts.
-    // Emit `min_rep` mandatory copies.
-    for _ in 0..min_rep {
-        let cur = p.insts.len()
-        let delta: i64 = cur.to_i64() - frag.start.to_i64()
-        for inst in body_insts {
-            let reloc = match inst {
-                .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
-                .Any { dotall } => ReInst.Any { dotall },
-                .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
-                .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
-                .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
-                .AnchorTextStart => ReInst.AnchorTextStart,
-                .AnchorTextEnd => ReInst.AnchorTextEnd,
-                .WordBound { neg } => ReInst.WordBound { neg },
-                .Split { a, b } => ReInst.Split {
-                    a: (a.to_i64() + delta).to_u64(),
-                    b: (b.to_i64() + delta).to_u64(),
-                },
-                .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
-                .Match => ReInst.Match,
-            }
-            p.insts.push(move reloc)
-        }
-    }
-
     if unbounded {
-        // Zero-or-more loop: Split(body, exit) [or Split(exit, body) if lazy], body, Jmp(split)
-        let split_pc = p.emit(ReInst.Split { a: 0, b: 0 })
-        let body_start = p.insts.len()
-        let delta: i64 = body_start.to_i64() - frag.start.to_i64()
-        for inst in body_insts {
-            let reloc = match inst {
-                .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
-                .Any { dotall } => ReInst.Any { dotall },
-                .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
-                .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
-                .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
-                .AnchorTextStart => ReInst.AnchorTextStart,
-                .AnchorTextEnd => ReInst.AnchorTextEnd,
-                .WordBound { neg } => ReInst.WordBound { neg },
-                .Split { a, b } => ReInst.Split {
-                    a: (a.to_i64() + delta).to_u64(),
-                    b: (b.to_i64() + delta).to_u64(),
-                },
-                .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
-                .Match => ReInst.Match,
-            }
-            p.insts.push(move reloc)
-        }
-        let _ = p.emit(ReInst.Jmp { to: split_pc })
-        let exit_pc = p.insts.len()
-        p.insts[split_pc] = if lazy {
-            ReInst.Split { a: exit_pc, b: body_start }
-        } else {
-            ReInst.Split { a: body_start, b: exit_pc }
-        }
-    } else if max_rep > min_rep {
-        let opt_count = max_rep - min_rep
-        for _ in 0..opt_count {
-            let split_pc = p.emit(ReInst.Split { a: 0, b: 0 })
-            let body_start = p.insts.len()
-            let delta: i64 = body_start.to_i64() - frag.start.to_i64()
-            for inst in body_insts {
-                let reloc = match inst {
-                    .Lit { ch, nocase } => ReInst.Lit { ch, nocase },
-                    .Any { dotall } => ReInst.Any { dotall },
-                    .Class { items, neg, nocase } => ReInst.Class { items: items.clone(), neg, nocase },
-                    .AnchorStart { multiline } => ReInst.AnchorStart { multiline },
-                    .AnchorEnd { multiline } => ReInst.AnchorEnd { multiline },
-                    .AnchorTextStart => ReInst.AnchorTextStart,
-                    .AnchorTextEnd => ReInst.AnchorTextEnd,
-                    .WordBound { neg } => ReInst.WordBound { neg },
-                    .Split { a, b } => ReInst.Split {
-                        a: (a.to_i64() + delta).to_u64(),
-                        b: (b.to_i64() + delta).to_u64(),
-                    },
-                    .Jmp { to } => ReInst.Jmp { to: (to.to_i64() + delta).to_u64() },
-                    .Match => ReInst.Match,
-                }
-                p.insts.push(move reloc)
-            }
+        if min_rep == 0 {
+            // Match Go regexp/syntax/compile.go star():
+            // entry: Split(body, exit); body; tail: Split(body, exit)
+            // Having a distinct tail Split ensures a nullable ungreedy body
+            // exits to `exit` before backtracking into its non-empty branch.
+            let entry_split = p.emit(ReInst.Split { a: 0, b: 0 })
+            let body_start = p.emit_relocated(body_insts.view_of(), frag.start)
+            let tail_split = p.emit(ReInst.Split { a: 0, b: 0 })
             let exit_pc = p.insts.len()
-            p.insts[split_pc] = if lazy {
+            let sp = if lazy {
                 ReInst.Split { a: exit_pc, b: body_start }
             } else {
                 ReInst.Split { a: body_start, b: exit_pc }
+            }
+            p.insts[entry_split] = sp.clone()
+            p.insts[tail_split] = move sp
+        } else {
+            // `e{min,}` = (min - 1) mandatory copies + `e+` (body followed by tail Split(body, exit)).
+            for _ in 0..(min_rep - 1) {
+                let _ = p.emit_relocated(body_insts.view_of(), frag.start)
+            }
+            let body_start = p.emit_relocated(body_insts.view_of(), frag.start)
+            let tail_split = p.emit(ReInst.Split { a: 0, b: 0 })
+            let exit_pc = p.insts.len()
+            p.insts[tail_split] = if lazy {
+                ReInst.Split { a: exit_pc, b: body_start }
+            } else {
+                ReInst.Split { a: body_start, b: exit_pc }
+            }
+        }
+    } else {
+        for _ in 0..min_rep {
+            let _ = p.emit_relocated(body_insts.view_of(), frag.start)
+        }
+        if max_rep > min_rep {
+            // Nested optional copies matching Go Simplify(): (?:e(?:e)?)?
+            let opt_count = max_rep - min_rep
+            let split_pcs: Vec<u64> = []
+            let body_starts: Vec<u64> = []
+            for _ in 0..opt_count {
+                let sp = p.emit(ReInst.Split { a: 0, b: 0 })
+                let bs = p.emit_relocated(body_insts.view_of(), frag.start)
+                split_pcs.push(sp)
+                body_starts.push(bs)
+            }
+            let exit_pc = p.insts.len()
+            for i in 0..split_pcs.len() {
+                p.insts[split_pcs[i]] = if lazy {
+                    ReInst.Split { a: exit_pc, b: body_starts[i] }
+                } else {
+                    ReInst.Split { a: body_starts[i], b: exit_pc }
+                }
             }
         }
     }
@@ -725,7 +720,7 @@ priv fn ReParser.apply_quantifier(mut p: ReParser, frag: ReFrag, min_rep: u64, m
 }
 
 priv fn ReParser.parse_piece(mut p: ReParser) -> Result<Option<ReFrag>, str> {
-    let .Some(atom) = p.parse_atom()? else { return .Ok(.None) }
+    let .Some((atom, repeatable)) = p.parse_atom()? else { return .Ok(.None) }
     if p.pos < p.src.len() {
         let b = p.src.byte(p.pos)
         let has_q = false
@@ -744,6 +739,9 @@ priv fn ReParser.parse_piece(mut p: ReParser) -> Result<Option<ReFrag>, str> {
             }
         }
         if has_q {
+            if !repeatable {
+                return .Err("missing argument to repetition operator")
+            }
             let lazy = p.flags.ungreedy
             if p.pos < p.src.len() && p.src.byte(p.pos) == '?' {
                 p.pos += 1
@@ -765,13 +763,13 @@ priv fn ReParser.parse_seq(mut p: ReParser) -> Result<ReFrag, str> {
 }
 
 priv fn ReParser.parse_alt(mut p: ReParser) -> Result<ReFrag, str> {
-    let saved_flags = p.flags
     let branches: Vec<ReFrag> = []
     let first = p.parse_seq()?
     branches.push(first)
     while p.pos < p.src.len() && p.src.byte(p.pos) == '|' {
         p.pos += 1
-        p.flags = saved_flags
+        // In Go RE2, inline flags (?i)/(?m)/(?s)/(?U) persist across `|`
+        // until the enclosing group closes (or end of pattern).
         let next = p.parse_seq()?
         branches.push(next)
     }
