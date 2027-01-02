@@ -13,7 +13,10 @@ the latest Go when you get to them.
 
 **Ported ahead of it:**
 
-Nothing.
+- `3a2892f91`: Blood highlighting in Markdown and `/file` fences, and the web UI.
+  Its parent model changes apply once web agents start child agents.
+- `f5d7f195b`: clean chat exports, `jobs --token=`, and the `exec` example. Its
+  retry output applies once `loop` streams.
 
 **Still open at or before it:** parts of these commits that the port could not
 match yet. Each is described in the guide named here. Close them before they grow.
