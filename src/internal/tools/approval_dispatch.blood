@@ -6,14 +6,44 @@ priv enum ApprovalDispatch {
     Review,
     Unreviewed,
     ShellGrant,
+    WriteGrant,
+}
+
+/// Extracts the `"path"` string field from tool arguments JSON for `--write-dir` checks.
+priv fn write_path_arg(args: str) -> Option<str> {
+    extract_write_path(args) catch { _ => .None }
+}
+
+priv fn extract_write_path(args: str) -> Option<str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(args)
+    if cur.kind()? != .Object { return .None }
+    if cur.opt_field("path")? is .Some(pv) && pv.kind()? == .Str {
+        let p = pv.as_str()?
+        if !p.is_empty() { return .Some(move p) }
+    }
+    .None
+}
+
+/// Asks C to resolve `path` without following symlinks and report which configured
+/// `--write-dir` contains it; Blood decides whether that grants `write_file`/`edit_file`.
+priv fn write_dir_preapproved(name: str, args: str) -> bool needs { mcp.Native } {
+    if name != "write_file" && name != "edit_file" { return false }
+    let .Some(path) = write_path_arg(args) else { return false }
+    match local_native("write_grant", "{\"path\":${std.json.encode(path)}}") {
+        .Ok(dir) => !dir.is_empty(),
+        .Err(_) => false,
+    }
 }
 
 // Only consult discretionary policy after the native registry validates the
 // invocation. Profile consent and delegated-agent checks run before this.
 priv fn approval_dispatch(mode: str, name: str, args: str, guard: guardian.State,
-    allow: ShellAllow, classify_all: bool) -> ApprovalDispatch {
+    allow: ShellAllow, classify_all: bool, write_dir_granted: bool = false) -> ApprovalDispatch {
     if mode != "confirm" { return .Call }
     if guard.yolo && guardian.unattended(name) { return .Unreviewed }
+    if (name == "write_file" || name == "edit_file") && write_dir_granted {
+        return .WriteGrant
+    }
     let review = guardian.reviewing(guard)
     if name == "shell" && shell_preapproved(allow, args, review || guard.warning, classify_all) {
         return .ShellGrant
@@ -22,17 +52,26 @@ priv fn approval_dispatch(mode: str, name: str, args: str, guard: guardian.State
     .Prompt
 }
 
-test "approval dispatch never lets a shell grant admit other tools or compound mutations" {
+test "approval dispatch admits write_file/edit_file on write-dir grant and never admits other tools" {
     let allow = ShellAllow { patterns: ["pwd"] }
     let review = guardian.State { base: "fixture" }
     let prompt = guardian.State {}
     let yolo = guardian.State { yolo: true }
     let pwd = r#"{"command":"pwd"}"#
     let compound = r#"{"command":"pwd && touch denied.marker"}"#
+    let write_args = r#"{"path":"/tmp/allowed/out.txt","content":"hi"}"#
     assert approval_dispatch("confirm", "shell", pwd, review, allow, false) is .ShellGrant
     assert approval_dispatch("confirm", "shell", pwd, review, allow, true) is .Review
     assert approval_dispatch("confirm", "shell", compound, review, allow, false) is .Review
     assert approval_dispatch("confirm", "shell", compound, prompt, allow, false) is .Prompt
     assert approval_dispatch("confirm", "spawn_agent", pwd, yolo, allow, false) is .Prompt
     assert approval_dispatch("confirm", "shell", pwd, yolo, allow, false) is .Unreviewed
+    assert approval_dispatch("confirm", "write_file", write_args, prompt, allow, false, true) is .WriteGrant
+    assert approval_dispatch("confirm", "edit_file", write_args, prompt, allow, false, true) is .WriteGrant
+    assert approval_dispatch("confirm", "write_file", write_args, review, allow, false, true) is .WriteGrant
+    assert approval_dispatch("confirm", "write_file", write_args, prompt, allow, false, false) is .Prompt
+    assert approval_dispatch("confirm", "shell", pwd, prompt, allow, false, true) is .ShellGrant
+    assert approval_dispatch("confirm", "spawn_agent", write_args, prompt, allow, false, true) is .Prompt
+    assert write_path_arg(write_args) == .Some("/tmp/allowed/out.txt")
+    assert write_path_arg("{}").is_none()
 }

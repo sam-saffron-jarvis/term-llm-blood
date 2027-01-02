@@ -1,0 +1,136 @@
+namespace tools
+
+// Wire-level projection for pending tool image attachments and installed-profile
+// system prompt overrides. Replaces C `tool_enrich` and `wire()`.
+
+/// Projects any pending tool image attachments and system prompt override onto
+/// a fresh request JSON body without mutating conversation history.
+pub fn local_wire(body: str) -> Result<str, str> needs { mcp.Native } {
+    let state = local_native("wire_state", "{}")?
+    if state == "{}" || state.is_empty() { return .Ok(body.clone()) }
+    project_wire_body(body, state) catch {
+        _ => .Err("Cannot project tool image attachments"),
+    }
+}
+
+priv fn project_wire_body(body: str, state_json: str) -> Result<str, str>
+fails { std.json.Bad, std.Malformed } {
+    let st = std.json.Cursor.new(state_json)
+    if st.kind()? != .Object { return .Ok(body.clone()) }
+    let system = ""
+    if st.opt_field("system")? is .Some(sv) && sv.kind()? == .Str {
+        system = sv.as_str()?
+    }
+    let images: Map<str, Vec<str>> = Map.new()
+    if st.opt_field("images")? is .Some(iv) && iv.kind()? == .Object {
+        let obj = iv.clone()
+        while (obj.next_field()?) is .Some(f) {
+            let id = f.key_str()?
+            if f.value.kind()? != .Array { continue }
+            let parts: Vec<str> = []
+            let arr = f.value.clone()
+            while (arr.next_elem()?) is .Some(part) {
+                if part.kind()? != .Object { continue }
+                if part.opt_field("image_url")? is .Some(img) {
+                    let raw_img = std.text.from_utf8_slice(img.raw()?)?
+                    parts.push("{\"type\":\"image_url\",\"image_url\":$raw_img}")
+                }
+            }
+            if !parts.is_empty() { images.insert(move id, move parts) }
+        }
+    }
+    if images.is_empty() && system.is_empty() { return .Ok(body.clone()) }
+
+    let root = std.json.Cursor.new(body)
+    if root.kind()? != .Object { return .Err("Invalid request for tool image attachments") }
+    let out = "{"
+    let first_field = true
+    let fields = root.clone()
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        if !first_field { out.push(",") }
+        first_field = false
+        out.push(std.json.encode(key))
+        out.push(":")
+        if key == "messages" && field.value.kind()? == .Array {
+            out.push(project_messages(field.value, images, system)?)
+        } else {
+            out.push(std.text.from_utf8_slice(field.value.raw()?)?)
+        }
+    }
+    out.push("}")
+    .Ok(move out)
+}
+
+priv fn project_messages(messages_cur: std.json.Cursor, images: Map<str, Vec<str>>, system: str) -> str
+fails { std.json.Bad, std.Malformed } {
+    let raw_msgs: Vec<str> = []
+    let roles: Vec<str> = []
+    let call_ids: Vec<str> = []
+    let latest: Map<str, u64> = Map.new()
+
+    let arr = messages_cur.clone()
+    let idx: u64 = 0
+    while (arr.next_elem()?) is .Some(msg) {
+        let raw = std.text.from_utf8_slice(msg.raw()?)?
+        let role = ""
+        let cid = ""
+        if msg.kind()? == .Object {
+            if msg.opt_field("role")? is .Some(rv) && rv.kind()? == .Str { role = rv.as_str()? }
+            if msg.opt_field("tool_call_id")? is .Some(cv) && cv.kind()? == .Str { cid = cv.as_str()? }
+        }
+        if role == "tool" && !cid.is_empty() && images.lookup(cid).is_some() {
+            latest.insert(cid.clone(), idx)
+        }
+        raw_msgs.push(move raw)
+        roles.push(move role)
+        call_ids.push(move cid)
+        idx += 1
+    }
+
+    let projected: Vec<str> = []
+    let group: Vec<str> = []
+    for i in 0..raw_msgs.len() {
+        let is_tool = roles[i] == "tool"
+        if !is_tool && !group.is_empty() {
+            projected.push("{\"role\":\"user\",\"content\":[${std.text.join(group, ",")}]}")
+            group.clear()
+        }
+        projected.push(raw_msgs[i].clone())
+        if is_tool && !call_ids[i].is_empty() {
+            if latest.lookup(call_ids[i]) is .Some(last_idx) && last_idx == i {
+                if images.lookup(call_ids[i]) is .Some(parts) {
+                    for p in parts { group.push(p.clone()) }
+                }
+            }
+        }
+    }
+    if !group.is_empty() {
+        projected.push("{\"role\":\"user\",\"content\":[${std.text.join(group, ",")}]}")
+    }
+
+    if !system.is_empty() {
+        let sys_msg = "{\"role\":\"system\",\"content\":${std.json.encode(system)}}"
+        let start_idx: u64 = if !projected.is_empty() && !roles.is_empty() && roles[0] == "system" { 1 } else { 0 }
+        let final_msgs: Vec<str> = [move sys_msg]
+        for i in start_idx..projected.len() { final_msgs.push(projected[i].clone()) }
+        return "[${std.text.join(final_msgs, ",")}]"
+    }
+    "[${std.text.join(projected, ",")}]"
+}
+
+test "project_wire_body attaches tool images only to latest matching id and updates system prompt" {
+    let body = r#"{"model":"m","messages":[{"role":"system","content":"old"},{"role":"tool","tool_call_id":"c1","content":"first"},{"role":"tool","tool_call_id":"c1","content":"second"},{"role":"user","content":"next"}]}"#
+    let state = r#"{"images":{"c1":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA==","detail":"auto"}}]},"system":"new sys"}"#
+    let out = (project_wire_body(body, state)?).value()?
+    let root = std.json.Cursor.new(out)
+    let msgs = root.field("messages")?
+    assert msgs.index(0)?.field("role")?.as_str()? == "system"
+    assert msgs.index(0)?.field("content")?.as_str()? == "new sys"
+    assert msgs.index(1)?.field("content")?.as_str()? == "first"
+    assert msgs.index(2)?.field("content")?.as_str()? == "second"
+    assert msgs.index(3)?.field("role")?.as_str()? == "user"
+    assert msgs.index(3)?.field("content")?.index(0)?.field("type")?.as_str()? == "image_url"
+    assert msgs.index(4)?.field("content")?.as_str()? == "next"
+    assert (project_wire_body(body, r#"{"images":null,"system":""}"#)?) == .Ok(body.clone())
+}
