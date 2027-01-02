@@ -124,7 +124,7 @@ class HelpTests(unittest.TestCase):
     def test_version_aliases(self):
         version = self.stdout("--version")
         self.assertEqual(self.stdout("version"), version)
-        self.assertEqual(version, b"term-llm version blood (commit: 0fe3a3ca3, built: unknown)\n")
+        self.assertEqual(version, b"term-llm version blood (commit: f3e656eb6, built: unknown)\n")
 
     def test_unknown_command_and_help_topic(self):
         unknown = "unsupported-help-test-command"
