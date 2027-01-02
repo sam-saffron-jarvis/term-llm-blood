@@ -1,0 +1,379 @@
+namespace app.memory
+
+// `memory search` command with hybrid BM25 + vector + MMR and `--embed-provider`.
+// Matches Go internal/app/memory/search.go.
+
+priv const MEMORY_SEARCH_CANDIDATE_LIMIT: i64 = 24
+priv const MEMORY_SEARCH_VECTOR_WEIGHT: f64 = 0.7
+priv const MEMORY_SEARCH_BM25_WEIGHT: f64 = 0.3
+priv const MEMORY_SEARCH_MMR_LAMBDA: f64 = 0.5
+priv const MEMORY_SEARCH_MIN_SCORE: f64 = 0.35
+priv const MEMORY_SEARCH_MIN_SCORE_BM25_ONLY: f64 = 0.10
+
+pub struct SearchOptions {
+    pub config_path: str = "",
+    pub db_path: str = "",
+    pub agent: str = "",
+    pub limit: i64 = 6,
+    pub as_json: bool = false,
+    pub embed_provider: str = "",
+    pub apply_decay: bool = false,
+    pub freshness: bool = false,
+    pub freshness_half_life: f64 = DEFAULT_DECAY_HALF_LIFE_DAYS,
+    pub bm25_only: bool = false,
+    pub touch: bool = false,
+}
+
+priv struct HybridCandidate {
+    fragment: ScoredFragment,
+    vector_score: f64 = 0.0,
+    bm25_score: f64 = 0.0,
+    merged_score: f64 = 0.0,
+}
+
+priv fn one_line(s: str) -> str {
+    s.replace("\n", " ").replace("\t", " ").trim()
+}
+
+priv fn truncate_ellipsis(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0 || s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 3 { return safe_utf8_prefix(s, max_bytes) }
+    "${safe_utf8_prefix(s, max_bytes - 3)}..."
+}
+
+priv fn snippet_from_content(content: str) -> str {
+    truncate_ellipsis(one_line(content), 140)
+}
+
+priv fn normalize_cosine_score(raw: f64) -> f64 {
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+priv fn normalize_bm25_scores(candidates: [ScoredFragment]) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    if candidates.is_empty() { return out }
+    let min_s = candidates[0].score
+    let max_s = candidates[0].score
+    for c in candidates {
+        if c.score < min_s { min_s = c.score }
+        if c.score > max_s { max_s = c.score }
+    }
+    if max_s - min_s < 1e-9 {
+        for c in candidates { out.insert(c.id.clone(), 0.5) }
+        return out
+    }
+    for c in candidates {
+        let norm = (c.score - min_s) / (max_s - min_s)
+        let clamped = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+        out.insert(c.id.clone(), clamped)
+    }
+    out
+}
+
+priv fn apply_search_modifiers(opts: SearchOptions, score_in: f64, frag: ScoredFragment, now_ns: i64) -> f64 {
+    let score = score_in
+    if opts.apply_decay {
+        let d = if frag.decay_score <= 0.0 { 1.0 } else { frag.decay_score }
+        score *= d
+    }
+    if opts.freshness {
+        let updated_ns = parse_timestamp_ns(frag.updated_at) ?? 0
+        let accessed_ns = parse_timestamp_ns(frag.accessed_at) ?? 0
+        score *= compute_decay_score(updated_ns, accessed_ns, opts.freshness_half_life, now_ns)
+    }
+    score
+}
+
+priv fn candidate_similarity(a: ScoredFragment, b: ScoredFragment) -> f64 {
+    if a.vector.is_empty() || b.vector.is_empty() { return 0.0 }
+    let sim = cosine_similarity(a.vector.view_of(), b.vector.view_of())
+    if sim < 0.0 { 0.0 } else if sim > 1.0 { 1.0 } else { sim }
+}
+
+priv fn rerank_mmr(candidates: [HybridCandidate]) -> Vec<HybridCandidate> {
+    let remaining = candidates.to_vec()
+    let selected: Vec<HybridCandidate> = []
+    while !remaining.is_empty() {
+        let best_idx: u64 = 0
+        let best_score = std.f64.NEG_INFINITY
+        for i in 0..remaining.len() {
+            let max_sim = 0.0
+            for picked in selected {
+                let sim = candidate_similarity(remaining[i].fragment, picked.fragment)
+                if sim > max_sim { max_sim = sim }
+            }
+            let mmr = MEMORY_SEARCH_MMR_LAMBDA * remaining[i].merged_score - (1.0 - MEMORY_SEARCH_MMR_LAMBDA) * max_sim
+            if mmr > best_score {
+                best_score = mmr
+                best_idx = i
+            }
+        }
+        selected.push(remaining[best_idx].clone())
+        let next_rem: Vec<HybridCandidate> = []
+        for i in 0..remaining.len() {
+            if i != best_idx { next_rem.push(remaining[i].clone()) }
+        }
+        remaining = move next_rem
+    }
+    selected
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let i = s.len()
+    while i < width {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+priv fn encode_search_results_json(results: [ScoredFragment]) -> str {
+    if results.is_empty() { return "[]\n" }
+    let out = "[\n"
+    for i in 0..results.len() {
+        let r = results[i]
+        let snip = if r.snippet.is_empty() { snippet_from_content(r.content) } else { r.snippet.clone() }
+        out.push("  {\n")
+        out.push("    \"agent\": ${std.json.encode(r.agent)},\n")
+        out.push("    \"path\": ${std.json.encode(r.path)},\n")
+        out.push("    \"snippet\": ${std.json.encode(snip)},\n")
+        out.push("    \"score\": ${r.score}\n")
+        if i + 1 < results.len() { out.push("  },\n") } else { out.push("  }\n") }
+    }
+    out.push("]\n")
+    out
+}
+
+priv fn print_search_results(agent_filter: str, results: [ScoredFragment], as_json: bool) needs { std.sys.Stdio } {
+    if as_json {
+        print_out(encode_search_results_json(results))
+        return
+    }
+    if results.is_empty() {
+        print_out("No memory fragments found.\n")
+        return
+    }
+    if agent_filter.trim().is_empty() {
+        print_out("${pad_right("AGENT", 14)} ${pad_right("PATH", 36)} SNIPPET\n")
+        let rule = ""
+        for _ in 0..108u64 { rule.push("-") }
+        print_out("$rule\n")
+        for r in results {
+            let snip = if r.snippet.is_empty() { snippet_from_content(r.content) } else { r.snippet.clone() }
+            print_out("${pad_right(r.agent, 14)} ${pad_right(truncate_ellipsis(r.path, 36), 36)} ${one_line(truncate_ellipsis(snip, 64))}\n")
+        }
+        return
+    }
+    print_out("${pad_right("PATH", 36)} SNIPPET\n")
+    let rule = ""
+    for _ in 0..96u64 { rule.push("-") }
+    print_out("$rule\n")
+    for r in results {
+        let snip = if r.snippet.is_empty() { snippet_from_content(r.content) } else { r.snippet.clone() }
+        print_out("${pad_right(truncate_ellipsis(r.path, 36), 36)} ${one_line(truncate_ellipsis(snip, 64))}\n")
+    }
+}
+
+priv fn filter_flags_without_embed_provider(fs: cli.FlagSet) -> cli.FlagSet {
+    let out = cli.FlagSet.new()
+    for flag in fs.flags {
+        if flag.name != "embed-provider" {
+            out.flags.push(flag.clone())
+        }
+    }
+    out
+}
+
+priv fn run_hybrid_search_with_vec(
+    opts: SearchOptions,
+    query: str,
+    info: EmbedRouteInfo,
+    query_vec: [f64],
+    model_name: str,
+) -> Result<Vec<ScoredFragment>, str>
+needs { SqlNative, std.sys.Env, std.sys.Clock } {
+    let mem_db = resolve_db_path(opts.db_path, "")
+    let bm25 = search_bm25_scored(mem_db, query, MEMORY_SEARCH_CANDIDATE_LIMIT, opts.agent)?
+    let vec_cands = vector_search(mem_db, opts.agent, info.provider_name, model_name, query_vec, MEMORY_SEARCH_CANDIDATE_LIMIT)?
+
+    // Merge vector and BM25 candidates by fragment ID.
+    let bm25_norm = normalize_bm25_scores(bm25.view_of())
+    let merged_order: Vec<str> = []
+    let merged_map: Map<str, HybridCandidate> = Map.new()
+
+    for c in vec_cands {
+        let vscore = normalize_cosine_score(c.score)
+        if merged_map.lookup(c.id) is .Some(existing) {
+            let entry = existing.clone()
+            if vscore > entry.vector_score { entry.vector_score = vscore }
+            if entry.fragment.snippet.is_empty() { entry.fragment.snippet = snippet_from_content(c.content) }
+            merged_map.insert(c.id.clone(), move entry)
+        } else {
+            let frag = c.clone()
+            if frag.snippet.is_empty() { frag.snippet = snippet_from_content(c.content) }
+            merged_order.push(c.id.clone())
+            merged_map.insert(c.id.clone(), HybridCandidate { fragment: move frag, vector_score: vscore })
+        }
+    }
+
+    for c in bm25 {
+        let bscore = bm25_norm.lookup(c.id) ?? 0.0
+        if merged_map.lookup(c.id) is .Some(existing) {
+            let entry = existing.clone()
+            if bscore > entry.bm25_score { entry.bm25_score = bscore }
+            if entry.fragment.snippet.is_empty() { entry.fragment.snippet = c.snippet.clone() }
+            merged_map.insert(c.id.clone(), move entry)
+        } else {
+            merged_order.push(c.id.clone())
+            merged_map.insert(c.id.clone(), HybridCandidate { fragment: c.clone(), bm25_score: bscore })
+        }
+    }
+
+    // Backfill vectors for BM25-only hits so MMR diversity works across all candidates.
+    if !info.provider_name.is_empty() && !model_name.is_empty() {
+        let missing: Vec<str> = []
+        for id in merged_order {
+            if merged_map.lookup(id) is .Some(entry) && entry.fragment.vector.is_empty() {
+                missing.push(id.clone())
+            }
+        }
+        if !missing.is_empty() {
+            if get_embeddings_by_ids(mem_db, missing.view_of(), info.provider_name, model_name) is .Ok(vecs) {
+                for (id, vec) in vecs.entries() {
+                    if merged_map.lookup(id) is .Some(existing) && existing.fragment.vector.is_empty() && !vec.is_empty() {
+                        let entry = existing.clone()
+                        entry.fragment.vector = vec.clone()
+                        merged_map.insert(id.clone(), move entry)
+                    }
+                }
+            }
+        }
+    }
+
+    let now_ns = now_epoch_ns()
+    let list: Vec<HybridCandidate> = []
+    for id in merged_order {
+        if merged_map.lookup(id) is .Some(existing) {
+            let entry = existing.clone()
+            let score = if entry.vector_score > 0.0 {
+                MEMORY_SEARCH_VECTOR_WEIGHT * entry.vector_score + MEMORY_SEARCH_BM25_WEIGHT * entry.bm25_score
+            } else {
+                entry.bm25_score
+            }
+            score = apply_search_modifiers(opts, score, entry.fragment, now_ns)
+            entry.merged_score = score
+            entry.fragment.score = score
+            if entry.fragment.snippet.is_empty() {
+                entry.fragment.snippet = snippet_from_content(entry.fragment.content)
+            }
+            list.push(move entry)
+        }
+    }
+
+    if list.is_empty() { return .Ok([]) }
+    let reranked = rerank_mmr(list.view_of())
+    let out: Vec<ScoredFragment> = []
+    let lim = if opts.limit <= 0 { 6 } else { opts.limit }
+    for c in reranked {
+        let threshold = if c.vector_score == 0.0 { MEMORY_SEARCH_MIN_SCORE_BM25_ONLY } else { MEMORY_SEARCH_MIN_SCORE }
+        if c.merged_score < threshold { continue }
+        out.push(c.fragment.clone())
+        if out.len().to_i64() >= lim { break }
+    }
+    .Ok(move out)
+}
+
+pub fn search_main(args: Vec<str>, fs: cli.FlagSet, config_path: str) -> u8
+needs { SqlNative, config.Yaml, agents.profile.Native, image.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bm25_only = flag_bool(fs, "bm25-only")
+    let embed_provider = flag_str(fs, "embed-provider").trim()
+    let fallback_flags = filter_flags_without_embed_provider(fs)
+
+    if bm25_only {
+        return memory.memory_main("search", args, fallback_flags)
+    }
+
+    let query = std.text.join(args.clone(), " ").trim()
+    if query.is_empty() {
+        return cmd.cli_error("query cannot be empty")
+    }
+    let half_life = search_flag_float64(fs, "freshness-half-life", DEFAULT_DECAY_HALF_LIFE_DAYS)
+    if half_life <= 0.0 {
+        return cmd.cli_error("--freshness-half-life must be > 0")
+    }
+
+    let route_opt = match resolve_embed_route(config_path, embed_provider) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            if !embed_provider.is_empty() {
+                return cmd.cli_error(e)
+            }
+            print_err("warning: embedding provider initialization failed ($e), falling back to BM25-only search\n")
+            return memory.memory_main("search", args, fallback_flags)
+        },
+    }
+    let .Some(info) = route_opt else {
+        print_err("warning: embedding provider unavailable, falling back to BM25-only search\n")
+        return memory.memory_main("search", args, fallback_flags)
+    }
+
+    let opts = SearchOptions {
+        config_path: config_path.clone(),
+        db_path: flag_str(fs, "db"),
+        agent: flag_str(fs, "agent"),
+        limit: flag_int(fs, "limit", 6),
+        as_json: flag_bool(fs, "json"),
+        embed_provider: embed_provider.clone(),
+        apply_decay: flag_bool(fs, "decay"),
+        freshness: flag_bool(fs, "freshness"),
+        freshness_half_life: half_life,
+        bm25_only: false,
+        touch: flag_bool(fs, "touch"),
+    }
+
+    let emb_res = match embedding.request(info.route, [query.clone()], 0, "RETRIEVAL_QUERY") {
+        .Ok(r) => move r,
+        .Err(e) => {
+            if !embed_provider.is_empty() {
+                return cmd.cli_error(e)
+            }
+            print_err("warning: query embedding failed ($e), falling back to BM25-only search\n")
+            return memory.memory_main("search", args, fallback_flags)
+        },
+    }
+    if emb_res.embeddings.is_empty() || emb_res.embeddings[0].vector.is_empty() {
+        print_err("warning: empty query embedding result, falling back to BM25-only search\n")
+        return memory.memory_main("search", args, fallback_flags)
+    }
+    let query_vec = emb_res.embeddings[0].vector.clone()
+    let model_name = if !info.model_name.is_empty() { info.model_name.clone() } else { emb_res.model.trim() }
+
+    let results = match run_hybrid_search_with_vec(opts, query, info, query_vec.view_of(), model_name) {
+        .Ok(v) => move v,
+        .Err(e) => return cmd.cli_error(e),
+    }
+
+    if opts.touch && !results.is_empty() {
+        let mem_db = resolve_db_path(opts.db_path, "")
+        for r in results {
+            if !r.id.is_empty() {
+                if bump_fragment_access(mem_db, r.id) is .Err(e) {
+                    print_err("warning: failed to bump access for fragment ${r.id}: $e\n")
+                }
+            }
+        }
+    }
+
+    print_search_results(opts.agent, results.view_of(), opts.as_json)
+    0u8
+}
+
+priv fn search_flag_float64(fs: cli.FlagSet, name: str, fallback: f64) -> f64 {
+    for flag in fs.flags {
+        if flag.name == name {
+            if flag.value is .Float64(v) { return v }
+        }
+    }
+    fallback
+}
