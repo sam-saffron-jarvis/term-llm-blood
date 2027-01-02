@@ -526,6 +526,10 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = db_web_attention_list(db, arg, binding);
     if (op == 16 && arg)
         v = db_web_attention_write(db, arg, binding);
+    if (op >= 17 && op <= 19 && arg)
+        v = db_web_push_sub(db, (int)(op - 16), arg);
+    if (op == 20 && arg)
+        v = db_web_push_presence(db, arg);
     json_decref(arg);
     if (!v)
         return 0;
