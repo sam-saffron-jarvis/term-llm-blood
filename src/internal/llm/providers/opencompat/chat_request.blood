@@ -1,0 +1,562 @@
+namespace providers.opencompat
+
+// OpenAI-compatible & vLLM Chat Completions request validator/transformer.
+// Preserves exact top-level key order and untouched body fields while applying
+// model/effort/cap/vLLM/streaming controls using only allowlisted entry fields.
+
+// `rewritten` is the configured ID or stripped base that replaced the caller's
+// model. The caller must still check it against the provider's allowed models.
+pub struct ChatRequestWire {
+    pub wire: std.bytes.Bytes
+    pub rewritten: Option<str>
+}
+
+priv struct ObjPatch {
+    key: str
+    value_json: Option<str>
+    applied: bool = false
+}
+
+priv fn patch_set(mut patches: Vec<ObjPatch>, key: str, raw_json: str) {
+    for i in 0..patches.len() {
+        if patches[i].key == key {
+            patches[i].value_json = .Some(raw_json.clone())
+            return
+        }
+    }
+    patches.push(ObjPatch { key: key.clone(), value_json: .Some(raw_json.clone()), applied: false })
+}
+
+priv fn patch_del(mut patches: Vec<ObjPatch>, key: str) {
+    for i in 0..patches.len() {
+        if patches[i].key == key {
+            patches[i].value_json = .None
+            return
+        }
+    }
+    patches.push(ObjPatch { key: key.clone(), value_json: .None, applied: false })
+}
+
+priv fn json_str_encoded(bytes: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(bytes.len + 16)
+    providers.responses.push_json_str(mut b, bytes)
+    b.into_str() catch { _ => "\"\"" }
+}
+
+// The native YAML snapshot keeps non-boolean scalars as strings.
+priv fn positive_cap(block_opt: Option<std.json.DocNode>) -> i64 {
+    let .Some(block) = block_opt else { return 0 }
+    if block.kind() != .Object { return 0 }
+    let .Some(raw) = providers.responses.field_str_bytes(block, "max_output_tokens") else { return 0 }
+    if raw.len == 0 || raw[0] < '0' || raw[0] > '9' { return 0 }
+    let n: i64 = 0
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c < '0' || c > '9' { return 0 }
+        let d = (c - '0').to_i64()
+        if n > (std.i64.MAX - d) / 10 { return 0 }
+        n = n * 10 + d
+    }
+    if n > 0 { n } else { 0 }
+}
+
+priv fn model_named(row: std.json.DocNode, model: [u8]) -> bool {
+    if row.kind() != .Object { return false }
+    if providers.responses.field_str_bytes(row, "id") is .Some(id) &&
+        providers.responses.bytes_eq(id, model) {
+        return true
+    }
+    if providers.responses.field_str_bytes(row, "alias") is .Some(al) &&
+        providers.responses.bytes_eq(al, model) {
+        return true
+    }
+    false
+}
+
+priv fn effort_suffix(model: [u8], effort: [u8]) -> Option<u64> {
+    let n = model.len
+    let m = effort.len
+    if m == 0 || n <= m + 1 || model[n - m - 1] != '-' { return .None }
+    if !providers.responses.bytes_eq(model[n - m..n], effort) { return .None }
+    .Some(n - m - 1)
+}
+
+priv struct CustomModelMatch {
+    pub row: Option<std.json.DocNode>
+    pub wire_id: Option<str>
+    pub suffix: Option<str>
+    pub base_size: u64
+}
+
+// Return the configured row, canonical wire ID, and selected effort. Exact
+// configured names take precedence over suffix interpretation, as in Go.
+priv fn custom_model(models_opt: Option<std.json.DocNode>, model: [u8]) -> CustomModelMatch {
+    if models_opt is .Some(models) && models.kind() == .Array {
+        let rows1 = models.elems()
+        while (rows1.next(models)) is .Some(row) {
+            if model_named(row, model) {
+                let wid: Option<str> = if providers.responses.field_str_bytes(row, "id") is .Some(idb) && idb.len > 0 {
+                    let s = std.text.from_utf8_slice(idb) catch { _ => "" }
+                    if s.is_empty() { .None } else { .Some(s.clone()) }
+                } else {
+                    .None
+                }
+                return CustomModelMatch { row: .Some(row), wire_id: move wid, suffix: .None, base_size: 0 }
+            }
+        }
+        let rows2 = models.elems()
+        while (rows2.next(models)) is .Some(row) {
+            if row.kind() != .Object { continue }
+            let .Some(efforts) = row.get("reasoning_efforts") else { continue }
+            if efforts.kind() != .Array { continue }
+            let efs = efforts.elems()
+            while (efs.next(efforts)) is .Some(eff_node) {
+                let .Some(eff_b) = providers.responses.node_str_bytes(eff_node) else { continue }
+                let .Some(base_sz) = effort_suffix(model, eff_b) else { continue }
+                let base_slice = model[0..base_sz]
+                let id_match = providers.responses.field_str_bytes(row, "id") is .Some(idb) &&
+                    providers.responses.bytes_eq(idb, base_slice)
+                let alias_match = providers.responses.field_str_bytes(row, "alias") is .Some(alb) &&
+                    providers.responses.bytes_eq(alb, base_slice)
+                if id_match || alias_match {
+                    let wid: Option<str> = if providers.responses.field_str_bytes(row, "id") is .Some(idb) && idb.len > 0 {
+                        let s = std.text.from_utf8_slice(idb) catch { _ => "" }
+                        if s.is_empty() { .None } else { .Some(s.clone()) }
+                    } else {
+                        .None
+                    }
+                    let suf = std.text.from_utf8_slice(eff_b) catch { _ => "" }
+                    return CustomModelMatch {
+                        row: .Some(row),
+                        wire_id: move wid,
+                        suffix: .Some(suf.clone()),
+                        base_size: base_sz,
+                    }
+                }
+            }
+        }
+    }
+
+    let standard = ["minimal", "medium", "xhigh", "high", "low", "max"]
+    for std_eff in standard {
+        let sb: [u8] = std_eff
+        let .Some(base_sz) = effort_suffix(model, sb) else { continue }
+        let base_slice = model[0..base_sz]
+        // A configured base with no matching advertised effort stays literal.
+        if models_opt is .Some(models) && models.kind() == .Array {
+            let rows = models.elems()
+            while (rows.next(models)) is .Some(row) {
+                if row.kind() != .Object { continue }
+                let id_hit = providers.responses.field_str_bytes(row, "id") is .Some(idb) &&
+                    providers.responses.bytes_eq(idb, base_slice)
+                let al_hit = providers.responses.field_str_bytes(row, "alias") is .Some(alb) &&
+                    providers.responses.bytes_eq(alb, base_slice)
+                if id_hit || al_hit {
+                    return CustomModelMatch { row: .None, wire_id: .None, suffix: .None, base_size: base_sz }
+                }
+            }
+        }
+        return CustomModelMatch {
+            row: .None,
+            wire_id: .None,
+            suffix: .Some(std_eff.clone()),
+            base_size: base_sz,
+        }
+    }
+
+    CustomModelMatch { row: .None, wire_id: .None, suffix: .None, base_size: 0 }
+}
+
+priv fn effort_is_opt(effort: Option<str>, name: str) -> bool {
+    let .Some(e) = effort else { return false }
+    let eb: [u8] = e
+    providers.responses.ascii_eq_fold(eb, name)
+}
+
+priv fn effort_is_bytes(b_opt: Option<[u8]>, name: str) -> bool {
+    let .Some(b) = b_opt else { return false }
+    providers.responses.ascii_eq_fold(b, name)
+}
+
+priv fn contains_deepseek_fold(model: [u8]) -> bool {
+    if model.len < 8 { return false }
+    for i in 0..(model.len - 7) {
+        if providers.responses.ascii_eq_fold(model[i..i + 8], "deepseek") { return true }
+    }
+    false
+}
+
+priv fn apply_vllm_controls(
+    mut patches: Vec<ObjPatch>,
+    current_model: [u8],
+    entry_opt: Option<std.json.DocNode>,
+    model_config: Option<std.json.DocNode>,
+    effort: Option<str>,
+) {
+    let override_opt: Option<[u8]> = if entry_opt is .Some(entry) && entry.kind() == .Object {
+        providers.responses.field_str_bytes(entry, "vllm_thinking_param")
+    } else {
+        .None
+    }
+    let deepseek = effort_is_bytes(override_opt, "thinking") ||
+        effort_is_bytes(override_opt, "think") ||
+        effort_is_bytes(override_opt, "deepseek")
+    if !deepseek &&
+        !effort_is_bytes(override_opt, "enable_thinking") &&
+        !effort_is_bytes(override_opt, "enable-thinking") &&
+        !effort_is_bytes(override_opt, "qwen") {
+        deepseek = contains_deepseek_fold(current_model)
+    }
+    let advertised = if model_config is .Some(mc) && mc.kind() == .Object {
+        mc.get("reasoning_efforts") is .Some(re) && re.kind() == .Array && re.len() > 0
+    } else {
+        false
+    }
+    let has_nonempty_effort = if effort is .Some(e) { !e.is_empty() } else { false }
+    let enabled = has_nonempty_effort &&
+        !effort_is_opt(effort, "default") &&
+        !effort_is_opt(effort, "none") &&
+        !effort_is_opt(effort, "off") &&
+        !effort_is_opt(effort, "false") &&
+        (!effort_is_opt(effort, "minimal") || (deepseek && advertised))
+
+    let kwargs_json = if deepseek {
+        if enabled { "{\"thinking\":true}" } else { "{\"thinking\":false}" }
+    } else {
+        if enabled { "{\"enable_thinking\":true}" } else { "{\"enable_thinking\":false}" }
+    }
+    patch_set(mut patches, "chat_template_kwargs", kwargs_json)
+    if !enabled {
+        patch_del(mut patches, "reasoning_effort")
+        return
+    }
+    let high = effort_is_opt(effort, "high")
+    let is_max = effort_is_opt(effort, "max") || effort_is_opt(effort, "xhigh")
+    if deepseek {
+        let wire: str = if advertised {
+            if effort is .Some(e) { e.clone() } else { "high".clone() }
+        } else if is_max {
+            "max".clone()
+        } else {
+            "high".clone()
+        }
+        let wb: [u8] = wire
+        patch_set(mut patches, "reasoning_effort", json_str_encoded(wb))
+        return
+    }
+    let budget: i64 = if high || is_max {
+        10000
+    } else if effort_is_opt(effort, "medium") {
+        4096
+    } else if effort_is_opt(effort, "low") {
+        1024
+    } else {
+        0
+    }
+    patch_del(mut patches, "reasoning_effort")
+    if budget != 0 {
+        patch_set(mut patches, "thinking_token_budget", "${budget}")
+    }
+}
+
+priv fn apply_custom_controls(
+    body: std.json.DocNode,
+    model_bytes: [u8],
+    entry_opt: Option<std.json.DocNode>,
+    provider_type: [u8],
+    mut patches: Vec<ObjPatch>,
+    mut rewritten: Option<str>,
+) -> bool {
+    let is_oai_compat = providers.responses.bytes_eq(provider_type, "openai_compatible")
+    let is_vllm = providers.responses.bytes_eq(provider_type, "vllm")
+    if !is_oai_compat && !is_vllm { return true }
+
+    let models_opt: Option<std.json.DocNode> = if entry_opt is .Some(entry) && entry.kind() == .Object {
+        entry.get("models")
+    } else {
+        .None
+    }
+    let cm = custom_model(models_opt, model_bytes)
+    let effective_model = std.text.from_utf8_slice(model_bytes) catch { _ => return false }
+    let current_model = effective_model.clone()
+
+    if cm.wire_id is .Some(wid) && !wid.is_empty() {
+        let wb: [u8] = wid
+        rewritten = .Some(wid.clone())
+        patch_set(mut patches, "model", json_str_encoded(wb))
+        current_model = wid.clone()
+    } else if cm.suffix.is_some() {
+        let base_slice = model_bytes[0..cm.base_size]
+        patch_set(mut patches, "model", json_str_encoded(base_slice))
+        let bs = std.text.from_utf8_slice(base_slice) catch { _ => return false }
+        rewritten = .Some(bs.clone())
+        current_model = bs.clone()
+    }
+
+    let cap = positive_cap(cm.row)
+    if cap == 0 { cap = positive_cap(entry_opt) }
+    let requested: i64 = if body.get("max_tokens") is .Some(mt) {
+        providers.responses.node_int(mt) ?? 0
+    } else {
+        0
+    }
+    if cap > 0 && (requested <= 0 || requested > cap) {
+        patch_set(mut patches, "max_tokens", "${cap}")
+    }
+
+    let default_effort: Option<str> = if cm.row is .Some(mc) && mc.kind() == .Object {
+        if providers.responses.field_str_bytes(mc, "default_reasoning_effort") is .Some(deb) {
+            let s = std.text.from_utf8_slice(deb) catch { _ => "" }
+            .Some(s.clone())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let chosen_opt = body.get("reasoning_effort")
+    let effort: Option<str> = if cm.suffix is .Some(s) {
+        .Some(s.clone())
+    } else {
+        move default_effort
+    }
+    if chosen_opt is .Some(ch) {
+        if providers.responses.node_str_bytes(ch) is .Some(chb) && chb.len > 0 {
+            let s = std.text.from_utf8_slice(chb) catch { _ => return false }
+            effort = .Some(s.clone())
+        }
+    }
+
+    if is_vllm {
+        let cmb: [u8] = current_model
+        apply_vllm_controls(mut patches, cmb, entry_opt, cm.row, effort)
+        return true
+    }
+    if effort is .Some(ef) && !ef.is_empty() {
+        let chosen_absent_or_empty = if chosen_opt is .Some(ch) {
+            providers.responses.node_str_eq(ch, "")
+        } else {
+            true
+        }
+        if chosen_absent_or_empty {
+            let efb: [u8] = ef
+            patch_set(mut patches, "reasoning_effort", json_str_encoded(efb))
+        }
+    }
+    true
+}
+
+pub fn encode_provider_chat_request(
+    body: std.json.DocNode,
+    entry_opt: Option<std.json.DocNode>,
+    provider_type: [u8],
+) -> Option<ChatRequestWire> {
+    if body.kind() != .Object || !bounded_json(body) { return .None }
+    let .Some(model_bytes) = providers.responses.field_str_bytes(body, "model") else { return .None }
+    if model_bytes.len == 0 { return .None }
+    let .Some(messages) = body.get("messages") else { return .None }
+    if messages.kind() != .Array || messages.len() == 0 { return .None }
+
+    let tools_opt = body.get("tools")
+    if present(tools_opt) {
+        let .Some(ta) = tools_opt else { return .None }
+        if ta.kind() != .Array { return .None }
+    }
+    if body.get("n") is .Some(n_node) {
+        if providers.responses.node_int(n_node) != .Some(1) { return .None }
+    }
+
+    let omit_usage_opt: Option<std.json.DocNode> = if entry_opt is .Some(entry) && entry.kind() == .Object {
+        entry.get("no_stream_options")
+    } else {
+        .None
+    }
+    if present(omit_usage_opt) {
+        let .Some(ou) = omit_usage_opt else { return .None }
+        if ou.kind() != .Bool { return .None }
+    }
+    let omit_usage_true = if omit_usage_opt is .Some(ou) && ou.kind() == .Bool {
+        ou.as_bool() ?? false
+    } else {
+        false
+    }
+
+    let msgs = messages.elems()
+    while (msgs.next(messages)) is .Some(message) {
+        if message.kind() != .Object { return .None }
+        let .Some(role_bytes) = providers.responses.field_str_bytes(message, "role") else { return .None }
+        if role_bytes.len == 0 { return .None }
+        let content_opt = message.get("content")
+        if present(content_opt) {
+            let .Some(c) = content_opt else { return .None }
+            if c.kind() != .Str && c.kind() != .Array { return .None }
+        } else if !providers.responses.bytes_eq(role_bytes, "assistant") {
+            return .None
+        }
+        if providers.responses.bytes_eq(role_bytes, "tool") {
+            let .Some(tcid) = providers.responses.field_str_bytes(message, "tool_call_id") else { return .None }
+            if tcid.len == 0 { return .None }
+        }
+        if content_opt is .Some(c_arr) && c_arr.kind() == .Array {
+            let parts = c_arr.elems()
+            while (parts.next(c_arr)) is .Some(part) {
+                if part.kind() != .Object { return .None }
+                let .Some(pt) = providers.responses.field_str_bytes(part, "type") else { return .None }
+                if pt.len == 0 { return .None }
+            }
+        }
+    }
+
+    if tools_opt is .Some(ta) && ta.kind() == .Array {
+        let elems = ta.elems()
+        while (elems.next(ta)) is .Some(tool) {
+            if tool.kind() != .Object { return .None }
+            let .Some(kind) = providers.responses.field_str_bytes(tool, "type") else { return .None }
+            if kind.len == 0 { return .None }
+            if providers.responses.bytes_eq(kind, "function") {
+                let .Some(func) = tool.get("function") else { return .None }
+                if func.kind() != .Object { return .None }
+                let .Some(fname) = providers.responses.field_str_bytes(func, "name") else { return .None }
+                if fname.len == 0 { return .None }
+            }
+        }
+    }
+
+    let patches: Vec<ObjPatch> = []
+    let rewritten: Option<str> = .None
+    if !apply_custom_controls(body, model_bytes, entry_opt, provider_type, mut patches, mut rewritten) {
+        return .None
+    }
+    patch_set(mut patches, "stream", "true")
+    if !omit_usage_true {
+        patch_set(mut patches, "stream_options", "{\"include_usage\":true}")
+    } else {
+        patch_del(mut patches, "stream_options")
+    }
+
+    // Serialize `body` in exact original key order, applying updates in-place,
+    // omitting deleted keys, and appending newly added keys in chronological order.
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    let wrote = false
+    let fields = body.fields()
+    while (fields.next(body)) is .Some(f) {
+        let k = f.key()
+        let handled = false
+        for i in 0..patches.len() {
+            let pk: [u8] = patches[i].key
+            if providers.responses.bytes_eq(k, pk) {
+                patches[i].applied = true
+                if patches[i].value_json is .Some(raw) {
+                    if wrote { out.push_byte(',') }
+                    providers.responses.push_json_str(mut out, k)
+                    out.push_byte(':')
+                    out.push_str(raw)
+                    wrote = true
+                }
+                handled = true
+                break
+            }
+        }
+        if !handled {
+            if wrote { out.push_byte(',') }
+            providers.responses.push_json_str(mut out, k)
+            out.push_byte(':')
+            providers.responses.push_json_node(mut out, f.value, false)
+            wrote = true
+        }
+    }
+    for i in 0..patches.len() {
+        if !patches[i].applied {
+            if patches[i].value_json is .Some(raw) {
+                if wrote { out.push_byte(',') }
+                let pk: [u8] = patches[i].key
+                providers.responses.push_json_str(mut out, pk)
+                out.push_byte(':')
+                out.push_str(raw)
+                wrote = true
+            }
+        }
+    }
+    out.push_byte('}')
+    .Some(ChatRequestWire { wire: move out, rewritten: move rewritten })
+}
+
+// Defense-in-depth check at the FFI boundary: reject any provider config entry
+// containing non-allowlisted keys (such as api_key, headers, token, or proxy).
+priv fn chat_entry_is_allowlisted(entry: std.json.DocNode) -> bool {
+    if entry.kind() != .Object { return false }
+    let fields = entry.fields()
+    while (fields.next(entry)) is .Some(f) {
+        let k = f.key()
+        if providers.responses.bytes_eq(k, "models") {
+            if f.value.kind() != .Array { return false }
+            let rows = f.value.elems()
+            while (rows.next(f.value)) is .Some(row) {
+                if row.kind() != .Object { return false }
+                let rfields = row.fields()
+                while (rfields.next(row)) is .Some(rf) {
+                    let rk = rf.key()
+                    if !providers.responses.bytes_eq(rk, "id") &&
+                        !providers.responses.bytes_eq(rk, "alias") &&
+                        !providers.responses.bytes_eq(rk, "reasoning_efforts") &&
+                        !providers.responses.bytes_eq(rk, "max_output_tokens") &&
+                        !providers.responses.bytes_eq(rk, "default_reasoning_effort") {
+                        return false
+                    }
+                }
+            }
+        } else if !providers.responses.bytes_eq(k, "no_stream_options") &&
+            !providers.responses.bytes_eq(k, "max_output_tokens") &&
+            !providers.responses.bytes_eq(k, "vllm_thinking_param") {
+            return false
+        }
+    }
+    true
+}
+
+pub fn provider_chat_request_checked(
+    body_json: [u8],
+    entry_json: [u8],
+    provider_type: [u8],
+) -> Option<ChatRequestWire> {
+    let .Some(bdoc) = providers.responses.parse_json(body_json, true) else { return .None }
+    if entry_json.len > 0 {
+        let .Some(edoc) = providers.responses.parse_json(entry_json, true) else { return .None }
+        if !chat_entry_is_allowlisted(edoc.root()) { return .None }
+        encode_provider_chat_request(bdoc.root(), .Some(edoc.root()), provider_type)
+    } else {
+        encode_provider_chat_request(bdoc.root(), .None, provider_type)
+    }
+}
+
+// Encode an OpenAI-compatible/vLLM Chat Completions request from JSON bytes and an
+// allowlisted entry JSON. Returns 0 on failure; >0 = exact wire byte length.
+// `out_model` receives the NUL-terminated rewritten model, or an empty string.
+// The C caller must refuse the request unless provider_allowed accepts it.
+@export("term_provider_chat_request")
+pub fn provider_chat_request_ffi(
+    body_json: [u8],
+    entry_json: [u8],
+    provider_type: [u8],
+    mut out_model: [u8],
+    mut out: [u8],
+) -> i64 {
+    if out_model.len == 0 { return 0 }
+    out_model[0] = 0
+    let .Some(request) = provider_chat_request_checked(body_json, entry_json, provider_type) else { return 0 }
+    if request.rewritten is .Some(name) {
+        let id: [u8] = name
+        // No valid model ID is too long for the caller's buffer.
+        if id.len == 0 || id.len >= out_model.len || providers.responses.has_nul(id) { return 0 }
+        for i in 0..id.len { out_model[i] = id[i] }
+        out_model[id.len] = 0
+    }
+    let n = request.wire.len()
+    if n == 0 { return 0 }
+    if n <= out.len {
+        let v = request.wire.view_of()
+        for i in 0..n { out[i] = v[i] }
+    }
+    n.to_i64()
+}

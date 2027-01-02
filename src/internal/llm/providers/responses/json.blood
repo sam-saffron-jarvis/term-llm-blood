@@ -1,0 +1,453 @@
+namespace providers.responses
+
+// Strict jansson-compatible JSON parsing, validation, and compact serialization
+// shared by all provider response/stream decoders.
+
+pub const GPT_LIMIT: u64 = 8 * 1024 * 1024
+pub const JANSSON_MAX_DEPTH: u64 = 2048
+
+pub fn is_json_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn has_nul(bytes: [u8]) -> bool {
+    std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len
+}
+
+// Byte width of a leading Go strings.TrimSpace UTF-8 rune, or 0.
+// Operates safely on arbitrary (possibly non-UTF-8) byte slices.
+pub fn go_space_at(bytes: [u8], pos: u64) -> u64 {
+    if pos >= bytes.len { return 0 }
+    let b0 = bytes[pos]
+    if b0 == ' ' || (b0 >= '\t' && b0 <= '\r') { return 1 }
+    if b0 == 0xc2 {
+        if pos + 1 < bytes.len {
+            let b1 = bytes[pos + 1]
+            if b1 == 0x85 || b1 == 0xa0 { return 2 }
+        }
+        return 0
+    }
+    if pos + 2 < bytes.len {
+        let b1 = bytes[pos + 1]
+        let b2 = bytes[pos + 2]
+        if b0 == 0xe1 && b1 == 0x9a && b2 == 0x80 { return 3 }
+        if b0 == 0xe2 && b1 == 0x80 &&
+            ((b2 >= 0x80 && b2 <= 0x8a) || b2 == 0xa8 || b2 == 0xa9 || b2 == 0xaf) {
+            return 3
+        }
+        if b0 == 0xe2 && b1 == 0x81 && b2 == 0x9f { return 3 }
+        if b0 == 0xe3 && b1 == 0x80 && b2 == 0x80 { return 3 }
+    }
+    0
+}
+
+// Whether every byte in `bytes` is Go Unicode whitespace.
+pub fn is_go_blank(bytes: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < bytes.len {
+        let w = go_space_at(bytes, pos)
+        if w == 0 { return false }
+        pos += w
+    }
+    true
+}
+
+// Trim leading and trailing Go Unicode whitespace from `bytes`.
+pub fn trim_go_space(bytes: [u8]) -> [u8] {
+    let start: u64 = 0
+    while start < bytes.len {
+        let w = go_space_at(bytes, start)
+        if w == 0 { break }
+        start += w
+    }
+    let end = start
+    let pos = start
+    while pos < bytes.len {
+        let w = go_space_at(bytes, pos)
+        if w > 0 {
+            pos += w
+        } else {
+            pos += 1
+            end = pos
+        }
+    }
+    bytes[start..end]
+}
+
+// Byte equality on two slices.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// Unsigned lexicographical byte comparison (matches C strcmp on UTF-8 without NUL).
+pub fn bytes_lt(a: [u8], b: [u8]) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len < b.len
+}
+
+// Whether a JSON number lexeme contains a decimal point or exponent (i.e. real in jansson).
+pub fn lexeme_is_real(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c == '.' || c == 'e' || c == 'E' { return true }
+    }
+    false
+}
+
+// Strict jansson `json_is_integer` + `json_integer_value`: returns `.Some(v)`
+// ONLY for JSON integer tokens (no '.', 'e', 'E') fitting in signed i64.
+pub fn node_int(n: std.json.DocNode) -> Option<i64> {
+    if n.kind() != .Number { return .None }
+    if lexeme_is_real(n.raw_bytes()) { return .None }
+    n.as_i64()
+}
+
+pub fn node_str_bytes(n: std.json.DocNode) -> Option<[u8]> from n {
+    if n.kind() != .Str { return .None }
+    n.as_str_bytes()
+}
+
+pub fn node_str_eq(n: std.json.DocNode, literal: str) -> bool {
+    let .Some(bs) = node_str_bytes(n) else { return false }
+    let lit: [u8] = literal
+    bytes_eq(bs, lit)
+}
+
+pub fn field_str_bytes(obj: std.json.DocNode, key: str) -> Option<[u8]> from obj {
+    let .Some(v) = obj.get(key) else { return .None }
+    node_str_bytes(v)
+}
+
+pub fn field_str_eq(obj: std.json.DocNode, key: str, literal: str) -> bool {
+    let .Some(v) = obj.get(key) else { return false }
+    node_str_eq(v, literal)
+}
+
+pub fn field_str_or_empty(obj: std.json.DocNode, key: str) -> str {
+    let .Some(v) = obj.get(key) else { return "" }
+    let .Some(s) = v.as_str() else { return "" }
+    if has_nul(s) { return "" }
+    move s
+}
+
+// Validate a parsed std.json.Doc against jansson's json_loadb rules:
+// - Root must be an object or array (no JSON_DECODE_ANY).
+// - No NUL bytes (\u0000) in any key or string value (no JSON_ALLOW_NUL).
+// - When reject_duplicates is true, no duplicate keys in any object at any depth.
+// - Every integer token must fit in signed i64 (no fallback to float).
+// - Every real token must parse to a finite f64 (no overflow to +/-Inf).
+// Iterative stack walk so nesting up to 2048 never risks call-stack overflow.
+priv fn validate_jansson_doc(doc: std.json.Doc, reject_duplicates: bool) -> bool {
+    let root = doc.root()
+    let rk = root.kind()
+    if rk != .Object && rk != .Array { return false }
+    let stack: Vec<std.json.DocNode> = []
+    stack.push(root)
+    let small_keys: Vec<[u8]> = []
+    while !stack.is_empty() {
+        let node = stack.pop() catch { std.NotFound { .. } => break }
+        match node.kind() {
+            .Null | .Bool => {},
+            .Str => {
+                let .Some(bs) = node.as_str_bytes() else { return false }
+                if has_nul(bs) { return false }
+            },
+            .Number => {
+                let raw = node.raw_bytes()
+                if lexeme_is_real(raw) {
+                    let .Some(fv) = node.as_f64() else { return false }
+                    if fv.is_nan() || fv.is_infinite() { return false }
+                } else {
+                    if node.as_i64().is_none() { return false }
+                }
+            },
+            .Array => {
+                let elems = node.elems()
+                while (elems.next(node)) is .Some(child) {
+                    stack.push(child)
+                }
+            },
+            .Object => {
+                let count = node.len()
+                let fields = node.fields()
+                if reject_duplicates && count > 1 {
+                    if count <= 12 {
+                        small_keys.clear()
+                        while (fields.next(node)) is .Some(f) {
+                            let k = f.key()
+                            if has_nul(k) { return false }
+                            for prev in small_keys {
+                                if bytes_eq(prev, k) { return false }
+                            }
+                            small_keys.push(k)
+                            stack.push(f.value)
+                        }
+                    } else {
+                        let seen: Map<str, bool> = Map.with_capacity(count)
+                        while (fields.next(node)) is .Some(f) {
+                            let k = f.key()
+                            if has_nul(k) { return false }
+                            if seen.contains_bytes(k) { return false }
+                            let _ = seen.insert(f.key_str(), true)
+                            stack.push(f.value)
+                        }
+                    }
+                } else {
+                    while (fields.next(node)) is .Some(f) {
+                        if has_nul(f.key()) { return false }
+                        stack.push(f.value)
+                    }
+                }
+            },
+        }
+    }
+    true
+}
+
+// Parse `bytes` with exact jansson `json_loadb` semantics.
+// When `reject_duplicates` is true, matches `JSON_REJECT_DUPLICATES`; otherwise flags=0.
+pub fn parse_json(bytes: [u8], reject_duplicates: bool) -> Option<std.json.Doc> from bytes {
+    if bytes.len == 0 { return .None }
+    let opts = std.json.ParseOptions {
+        max_depth: JANSSON_MAX_DEPTH,
+        surrogates: .Reject,
+    }
+    let doc = std.json.Doc.parse_bytes_with(bytes, opts) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !validate_jansson_doc(doc, reject_duplicates) { return .None }
+    .Some(move doc)
+}
+
+// Write a JSON-escaped string matching jansson's `JSON_COMPACT` byte-for-byte
+// (including uppercase hex `\u00XX` for control characters < 0x20).
+pub fn push_json_str(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('"')
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == '"' || c == '\\' || c < 0x20 {
+            if i > start {
+                out.push_bytes(bytes[start..i])
+            }
+            if c == '"' {
+                out.push_str("\\\"")
+            } else if c == '\\' {
+                out.push_str("\\\\")
+            } else if c == 0x08 {
+                out.push_str("\\b")
+            } else if c == 0x0c {
+                out.push_str("\\f")
+            } else if c == 0x0a {
+                out.push_str("\\n")
+            } else if c == 0x0d {
+                out.push_str("\\r")
+            } else if c == 0x09 {
+                out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+                out.push_byte(std.enc.hex_digit_upper((c & 0x0f).to_u64()))
+            }
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < bytes.len {
+        out.push_bytes(bytes[start..bytes.len])
+    }
+    out.push_byte('"')
+}
+
+// Format a finite f64 matching jansson 2.15's jsonp_dtostr byte-for-byte:
+// shortest roundtrip decimal, plain in [1e-4, 1e16), scientific without '+'
+// exponent sign otherwise, '.0' suffix for whole numbers in plain range.
+pub fn push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    let buf: [u8; 40] = [0; 40]
+    let at: u64 = 0
+    std.json.put_f64(mut buf, mut at, x)
+    // std.json.put_f64 uses zmij/dragonbox with plain_max=16, zeros_max=4, exp_plus=true.
+    // Jansson uses plain_max=16, zeros_max=3, exp_plus=false.
+    // Check for [-]0.0000<digits> (1e-5 <= |x| < 1e-4) -> [-]d(.rest)e-5.
+    let neg = at > 0 && buf[0] == '-'
+    let off: u64 = if neg { 1 } else { 0 }
+    if at > off + 6 &&
+        buf[off] == '0' && buf[off + 1] == '.' &&
+        buf[off + 2] == '0' && buf[off + 3] == '0' &&
+        buf[off + 4] == '0' && buf[off + 5] == '0' {
+        if neg { out.push_byte('-') }
+        out.push_byte(buf[off + 6])
+        if at > off + 7 {
+            out.push_byte('.')
+            out.push_bytes(buf[off + 7..at])
+        }
+        out.push_str("e-5")
+        return
+    }
+    // Strip '+' immediately after 'e'.
+    for i in 0..at {
+        if i > 0 && buf[i] == '+' && buf[i - 1] == 'e' { continue }
+        out.push_byte(buf[i])
+    }
+}
+
+priv const DUMP_VALUE: u8 = 0
+priv const DUMP_KEY: u8 = 1
+priv const DUMP_COMMA: u8 = 2
+priv const DUMP_RBRACK: u8 = 3
+priv const DUMP_RBRACE: u8 = 4
+
+// Serialize any jansson-validated DocNode in compact JSON (insertion order or
+// unsigned UTF-8 byte-sorted keys). Iterative so depth 2048 never overflows.
+pub fn push_json_node(mut out: std.bytes.Bytes, root: std.json.DocNode, sort_keys: bool) {
+    let ops: Vec<u8> = []
+    let nodes: Vec<std.json.DocNode> = []
+    let keys: Vec<str> = []
+    ops.push(DUMP_VALUE)
+    nodes.push(root)
+    while !ops.is_empty() {
+        let op = ops.pop() catch { std.NotFound { .. } => break }
+        if op == DUMP_COMMA {
+            out.push_byte(',')
+            continue
+        }
+        if op == DUMP_RBRACK {
+            out.push_byte(']')
+            continue
+        }
+        if op == DUMP_RBRACE {
+            out.push_byte('}')
+            continue
+        }
+        if op == DUMP_KEY {
+            let k = keys.pop() catch { std.NotFound { .. } => break }
+            push_json_str(mut out, k)
+            out.push_byte(':')
+            continue
+        }
+        let node = nodes.pop() catch { std.NotFound { .. } => break }
+        match node.kind() {
+            .Null => out.push_str("null"),
+            .Bool => {
+                if node.as_bool() ?? false { out.push_str("true") } else { out.push_str("false") }
+            },
+            .Str => push_json_str(mut out, node.as_str_bytes() ?? []),
+            .Number => {
+                if node_int(node) is .Some(iv) {
+                    out.push_i64(iv)
+                } else {
+                    push_json_f64(mut out, node.as_f64() ?? 0.0)
+                }
+            },
+            .Array => {
+                out.push_byte('[')
+                ops.push(DUMP_RBRACK)
+                let base = nodes.len()
+                let elems = node.elems()
+                while (elems.next(node)) is .Some(el) {
+                    nodes.push(el)
+                }
+                let count = nodes.len() - base
+                // Reverse the newly pushed slice of `nodes` in-place so LIFO pops in order.
+                let lo = base
+                let hi = nodes.len()
+                while lo + 1 < hi {
+                    hi -= 1
+                    nodes.swap(lo, hi)
+                    lo += 1
+                }
+                for i in 0..count {
+                    if i > 0 { ops.push(DUMP_COMMA) }
+                    ops.push(DUMP_VALUE)
+                }
+            },
+            .Object => {
+                out.push_byte('{')
+                ops.push(DUMP_RBRACE)
+                let kbase = keys.len()
+                let nbase = nodes.len()
+                let fields = node.fields()
+                while (fields.next(node)) is .Some(f) {
+                    keys.push(f.key_str())
+                    nodes.push(f.value)
+                }
+                let count = keys.len() - kbase
+                if sort_keys && count > 1 {
+                    sort_key_node_range(mut keys, mut nodes, kbase, nbase, count)
+                }
+                // Reverse ranges in-place so LIFO pops in forward (or sorted) order.
+                let i: u64 = 0
+                while i * 2 + 1 < count {
+                    let j = count - 1 - i
+                    keys.swap(kbase + i, kbase + j)
+                    nodes.swap(nbase + i, nbase + j)
+                    i += 1
+                }
+                for idx in 0..count {
+                    if idx > 0 { ops.push(DUMP_COMMA) }
+                    ops.push(DUMP_VALUE)
+                    ops.push(DUMP_KEY)
+                }
+            },
+        }
+    }
+}
+
+priv fn sort_key_node_range(mut keys: Vec<str>, mut nodes: Vec<std.json.DocNode>, kbase: u64, nbase: u64, count: u64) {
+    if count <= 32 {
+        for i in 1..count {
+            let j = i
+            while j > 0 && bytes_lt(keys[kbase + j], keys[kbase + j - 1]) {
+                keys.swap(kbase + j, kbase + j - 1)
+                nodes.swap(nbase + j, nbase + j - 1)
+                j -= 1
+            }
+        }
+        return
+    }
+    let start = count / 2
+    while start > 0 {
+        start -= 1
+        sift_down_key_nodes(mut keys, mut nodes, kbase, nbase, start, count)
+    }
+    let end = count
+    while end > 1 {
+        end -= 1
+        keys.swap(kbase, kbase + end)
+        nodes.swap(nbase, nbase + end)
+        sift_down_key_nodes(mut keys, mut nodes, kbase, nbase, 0, end)
+    }
+}
+
+priv fn sift_down_key_nodes(mut keys: Vec<str>, mut nodes: Vec<std.json.DocNode>, kbase: u64, nbase: u64, root: u64, end: u64) {
+    let cur = root
+    loop {
+        let left = cur * 2 + 1
+        if left >= end { break }
+        let swap = if bytes_lt(keys[kbase + cur], keys[kbase + left]) { left } else { cur }
+        let right = left + 1
+        if right < end && bytes_lt(keys[kbase + swap], keys[kbase + right]) {
+            swap = right
+        }
+        if swap == cur { break }
+        keys.swap(kbase + cur, kbase + swap)
+        nodes.swap(nbase + cur, nbase + swap)
+        cur = swap
+    }
+}
+
+pub fn dump_json_node(root: std.json.DocNode, sort_keys: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_json_node(mut out, root, sort_keys)
+    move out
+}

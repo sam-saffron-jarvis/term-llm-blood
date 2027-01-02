@@ -1,0 +1,72 @@
+namespace providers.opencompat
+
+priv fn call_chat_request(body: str, entry: str, ptype: str) -> Option<str> {
+    let .Some(request) = provider_chat_request_checked(body, entry, ptype) else { return .None }
+    let s = request.wire.into_str() catch { _ => return .None }
+    .Some(move s)
+}
+
+priv fn rewritten_model(model: str, entry: str) -> Option<str> {
+    let body = "{\"model\":\"${model}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let .Some(request) = provider_chat_request_checked(body, entry, "openai_compatible") else { return .Some("refused") }
+    request.rewritten.clone()
+}
+
+test "provider_chat_request reports the model that replaced the caller's" {
+    let entry = "{\"models\":[{\"id\":\"real\",\"alias\":\"fast\",\"reasoning_efforts\":[\"high\"]}]}"
+    assert rewritten_model("fast", entry) == .Some("real")
+    assert rewritten_model("fast-high", entry) == .Some("real")
+    assert rewritten_model("base-high", "{}") == .Some("base")
+    assert rewritten_model("plain", "{}").is_none()
+}
+
+test "provider_chat_request preserves key order, controls, vLLM thinking, and allowlist security" {
+    // Key order preservation + in-place stream update + stream_options append
+    let b1 = "{\"stream\":false,\"extra\":1e-5,\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    assert call_chat_request(b1, "{}", "openai") ==
+        .Some("{\"stream\":true,\"extra\":1e-5,\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":{\"include_usage\":true}}")
+
+    // no_stream_options: true deletes existing stream_options
+    let b2 = "{\"model\":\"m1\",\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    assert call_chat_request(b2, "{\"no_stream_options\":true}", "openai") ==
+        .Some("{\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}")
+
+    // openai_compatible alias + advertised effort + max_output_tokens cap
+    let entry_compat = "{\"max_output_tokens\":\"4096\",\"models\":[{\"id\":\"real_id\",\"alias\":\"myalias\",\"reasoning_efforts\":[\"custom\"],\"max_output_tokens\":\"1024\",\"default_reasoning_effort\":\"low\"}]}"
+    let b3 = "{\"model\":\"myalias-custom\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":9999}"
+    assert call_chat_request(b3, entry_compat, "openai_compatible") ==
+        .Some("{\"model\":\"real_id\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1024,\"reasoning_effort\":\"custom\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
+
+    // vLLM DeepSeek thinking + advertised minimal effort
+    let entry_ds = "{\"models\":[{\"id\":\"DeepSeek-R1\",\"reasoning_efforts\":[\"minimal\",\"high\"]}]}"
+    let b_ds = "{\"model\":\"DeepSeek-R1-minimal\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    assert call_chat_request(b_ds, entry_ds, "vllm") ==
+        .Some("{\"model\":\"DeepSeek-R1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"thinking\":true},\"reasoning_effort\":\"minimal\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
+
+    // vLLM Qwen deletes reasoning_effort and maps thinking_token_budget
+    let b_qwen = "{\"model\":\"Qwen3-medium\",\"reasoning_effort\":\"medium\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    assert call_chat_request(b_qwen, "{}", "vllm") ==
+        .Some("{\"model\":\"Qwen3\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":true},\"thinking_token_budget\":4096,\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
+
+    // Model policy stays in C, so its fields are not part of the allowlist.
+    assert call_chat_request("{\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", "{\"allowed_models\":[\"m1\"]}", "openai_compatible").is_none()
+
+    // Defense-in-depth: fake api_key / headers / proxy in entry JSON MUST be rejected at FFI boundary
+    let ok_body = "{\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    assert call_chat_request(ok_body, "{\"api_key\":\"sk-fake-never-cross\"}", "openai_compatible").is_none()
+    assert call_chat_request(ok_body, "{\"headers\":{\"Authorization\":\"Bearer sk-fake\"}}", "vllm").is_none()
+    assert call_chat_request(ok_body, "{\"proxy\":{\"token\":\"sk-fake\"}}", "openai").is_none()
+    assert call_chat_request(ok_body, "{\"models\":[{\"id\":\"m1\",\"api_key\":\"sk-fake\"}]}", "openai_compatible").is_none()
+
+    // Exercise FFI export directly too
+    let fbuf = std.bytes.Bytes.zeroed(4096)
+    let model = std.bytes.Bytes.zeroed(257)
+    let fn_len = provider_chat_request_ffi(ok_body, "{}", "openai", mut model.slice_mut(0, 257), mut fbuf.slice_mut(0, 4096))
+    assert fn_len > 0
+    assert provider_chat_request_ffi(ok_body, "{\"api_key\":\"sk-fake\"}", "openai", mut model.slice_mut(0, 257), mut fbuf.slice_mut(0, 4096)) == 0
+    // A rewritten model that does not fit must fail, not go unchecked.
+    let suffixed = "{\"model\":\"base-high\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    assert provider_chat_request_ffi(suffixed, "{}", "openai_compatible", mut model.slice_mut(0, 257), mut fbuf.slice_mut(0, 4096)) > 0
+    assert providers.responses.bytes_eq(model.view_of()[0..4], "base") && model.view_of()[4] == 0
+    assert provider_chat_request_ffi(suffixed, "{}", "openai_compatible", mut model.slice_mut(0, 4), mut fbuf.slice_mut(0, 4096)) == 0
+}

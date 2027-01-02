@@ -1,0 +1,129 @@
+namespace providers.responses
+
+// ChatGPT model selector validation, effort suffix splitting, and shared ASCII/model helpers.
+
+pub const GPT_MODEL_MAX: u64 = 256
+
+pub struct GptModel {
+    pub model: str
+    pub effort: Option<str>
+}
+
+pub fn ascii_alnum(ch: u8) -> bool {
+    (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+}
+
+pub fn ascii_lower(ch: u8) -> u8 {
+    if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+}
+
+pub fn ascii_eq_fold_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+pub fn ascii_eq_fold(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    ascii_eq_fold_bytes(a, b)
+}
+
+// Matches factory/policy.c's provider_valid_model:
+// len 1..=256, first byte ASCII alnum, remaining bytes ASCII alnum or one of "-_./:".
+pub fn provider_valid_model(s: [u8]) -> bool {
+    if s.len == 0 || s.len > 256 || !ascii_alnum(s[0]) { return false }
+    for i in 1..s.len {
+        let c = s[i]
+        if !ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != '/' && c != ':' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn model_supports_effort(base: [u8], effort: [u8]) -> bool {
+    let common = bytes_eq(effort, "low") || bytes_eq(effort, "medium") || bytes_eq(effort, "high")
+    // Go's legacy ChatGPT selection records these efforts for this model.
+    if ascii_eq_fold(base, "gpt-6.2-sol") { return common }
+    // Codex's reviewer model. Go splits this from the proxy's live catalog,
+    // which is not read here, so its efforts are listed.
+    if ascii_eq_fold(base, "codex-auto-review") { return common || bytes_eq(effort, "xhigh") }
+    if !common && !bytes_eq(effort, "xhigh") && !bytes_eq(effort, "max") { return false }
+
+    // Match Go's delegated static ChatGPT catalog where it specifies efforts.
+    // Do not infer support by prefix: unknown or literal IDs may end in an effort.
+    ascii_eq_fold(base, "gpt-6.3-astra") ||
+        ascii_eq_fold(base, "gpt-6-astra") ||
+        ascii_eq_fold(base, "gpt-6.1-sol") ||
+        ascii_eq_fold(base, "gpt-6-luna") ||
+        ascii_eq_fold(base, "gpt-5.6-sol") ||
+        ascii_eq_fold(base, "gpt-5.6-terra") ||
+        ascii_eq_fold(base, "gpt-5.6-luna")
+}
+
+pub fn parse_gpt_model(name: [u8]) -> Result<GptModel, str> {
+    if name.len == 0 || name.len > GPT_MODEL_MAX || !ascii_alnum(name[0]) {
+        return .Err("invalid ChatGPT model")
+    }
+    let last_dash: Option<u64> = .None
+    for i in 1..name.len {
+        let ch = name[i]
+        if !ascii_alnum(ch) && ch != '-' && ch != '.' && ch != '_' {
+            return .Err("invalid ChatGPT model")
+        }
+        if ch == '-' { last_dash = .Some(i) }
+    }
+    if last_dash is .Some(dash) {
+        let base = name[0..dash]
+        let effort = name[dash + 1..name.len]
+        if model_supports_effort(base, effort) {
+            let model_str = std.text.from_utf8_slice(base) catch { _ => return .Err("invalid ChatGPT model") }
+            let effort_str = std.text.from_utf8_slice(effort) catch { _ => return .Err("invalid ChatGPT model") }
+            return .Ok(GptModel { model: model_str.clone(), effort: .Some(effort_str.clone()) })
+        }
+    }
+    let full_str = std.text.from_utf8_slice(name) catch { _ => return .Err("invalid ChatGPT model") }
+    .Ok(GptModel { model: full_str.clone(), effort: .None })
+}
+
+pub fn encode_gpt_model(name: [u8]) -> Result<std.bytes.Bytes, str> {
+    let parsed = parse_gpt_model(name)?
+    let out = std.bytes.Bytes.with_capacity(parsed.model.len() + 48)
+    out.push_str("{\"model\":")
+    push_json_str(mut out, parsed.model)
+    if parsed.effort is .Some(ef) {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        push_json_str(mut out, ef)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    .Ok(move out)
+}
+
+// Writes '+' + JSON on success or '-' + error message on failure.
+// Returns 1 + payload_len (if > out.len, out is untouched and caller retries).
+@export("term_gpt_model")
+pub fn gpt_model_ffi(name: [u8], mut out: [u8]) -> i64 {
+    match encode_gpt_model(name) {
+        .Ok(wire) => {
+            let need = 1 + wire.len()
+            if need <= out.len {
+                out[0] = '+'
+                let v = wire.view_of()
+                for i in 0..v.len { out[1 + i] = v[i] }
+            }
+            need.to_i64()
+        },
+        .Err(err) => {
+            let eb: [u8] = err
+            let need = 1 + eb.len
+            if need <= out.len {
+                out[0] = '-'
+                for i in 0..eb.len { out[1 + i] = eb[i] }
+            }
+            need.to_i64()
+        },
+    }
+}

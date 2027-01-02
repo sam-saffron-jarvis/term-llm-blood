@@ -1,0 +1,465 @@
+namespace providers.anthropic
+
+// Anthropic Messages streaming and unary event decoder, plus strict gating for
+// Bedrock Messages and OpenCode Messages streams.
+
+priv enum Block {
+    NonTool
+    Tool {
+        dense_index: i64
+        input_json: Option<str>
+        closed: bool
+    }
+}
+
+pub struct State {
+    pub started: bool = false
+    pub stop_reason: Option<str> = .None
+    pub stop_details_category: Option<str> = .None
+    pub stop_details_explanation: Option<str> = .None
+    pub next_tool: i64 = 0
+    pub has_next_tool: bool = false
+    priv blocks: Vec<Block> = []
+    priv block_index: Map<i64, u64> = Map.new()
+    pub has_usage: bool = false
+    pub input_tokens: Option<i64> = .None
+    pub cache_read_input_tokens: Option<i64> = .None
+    pub cache_creation_input_tokens: Option<i64> = .None
+    pub output_tokens: Option<i64> = .None
+}
+
+pub fn State.new() -> State {
+    State {}
+}
+
+pub fn State.reset(mut st: State) {
+    st.started = false
+    st.stop_reason = .None
+    st.stop_details_category = .None
+    st.stop_details_explanation = .None
+    st.next_tool = 0
+    st.has_next_tool = false
+    st.blocks.clear()
+    st.block_index.clear()
+    st.has_usage = false
+    st.input_tokens = .None
+    st.cache_read_input_tokens = .None
+    st.cache_creation_input_tokens = .None
+    st.output_tokens = .None
+}
+
+priv fn event_str_bytes(opt: Option<std.json.DocNode>) -> Option<[u8]> from opt {
+    let .Some(n) = opt else { return .None }
+    let .Some(bs) = providers.responses.node_str_bytes(n) else { return .None }
+    if bs.len > providers.responses.GPT_LIMIT || providers.responses.has_nul(bs) { return .None }
+    .Some(bs)
+}
+
+priv fn emit_text(mut s: providers.responses.Stream, opt: Option<std.json.DocNode>, thinking: bool) -> bool {
+    let .Some(text) = event_str_bytes(opt) else { return false }
+    if text.len == 0 { return true }
+    let used = if thinking { s.reasoning_bytes } else { s.text_bytes }
+    if used > providers.responses.GPT_LIMIT || text.len > providers.responses.GPT_LIMIT - used {
+        return false
+    }
+    let delta = std.bytes.Bytes.with_capacity(text.len + 32)
+    delta.push_byte('{')
+    providers.responses.push_json_str(mut delta, if thinking { "reasoning_content" } else { "content" })
+    delta.push_byte(':')
+    providers.responses.push_json_str(mut delta, text)
+    delta.push_byte('}')
+    let delta_str = delta.into_str() catch { _ => return false }
+    if !s.emit(delta_str, .None, .None) { return false }
+    if thinking { s.reasoning_bytes += text.len } else { s.text_bytes += text.len }
+    true
+}
+
+priv fn emit_tool_start(mut s: providers.responses.Stream, dense: i64, id: [u8], name: [u8]) -> bool {
+    let delta = std.bytes.Bytes.with_capacity(id.len + name.len + 96)
+    delta.push_str("{\"tool_calls\":[{\"index\":")
+    delta.push_i64(dense)
+    delta.push_str(",\"id\":")
+    providers.responses.push_json_str(mut delta, id)
+    delta.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    providers.responses.push_json_str(mut delta, name)
+    delta.push_str("}}]}")
+    let delta_str = delta.into_str() catch { _ => return false }
+    s.emit(delta_str, .None, .None)
+}
+
+priv fn emit_tool_args(mut s: providers.responses.Stream, dense: i64, args: [u8]) -> bool {
+    let delta = std.bytes.Bytes.with_capacity(args.len + 64)
+    delta.push_str("{\"tool_calls\":[{\"index\":")
+    delta.push_i64(dense)
+    delta.push_str(",\"function\":{\"arguments\":")
+    providers.responses.push_json_str(mut delta, args)
+    delta.push_str("}}]}")
+    let delta_str = delta.into_str() catch { _ => return false }
+    s.emit(delta_str, .None, .None)
+}
+
+priv fn block_index_of(opt: Option<std.json.DocNode>) -> Option<i64> {
+    let .Some(n) = opt else { return .None }
+    let .Some(idx) = providers.responses.node_int(n) else { return .None }
+    if idx < 0 { .None } else { .Some(idx) }
+}
+
+priv fn block_start(mut s: providers.responses.Stream, key: i64, block_opt: Option<std.json.DocNode>) -> bool {
+    let .Some(block) = block_opt else { return false }
+    if block.kind() != .Object { return false }
+    let .Some(tb) = event_str_bytes(block.get("type")) else { return false }
+    if tb.len == 0 { return false }
+    if s.anth.block_index.contains(key) || s.anth.blocks.len() >= 65536 { return false }
+
+    if !providers.responses.bytes_eq(tb, "tool_use") {
+        // Server tool blocks may also receive input_json_delta, but are not local calls.
+        let slot = s.anth.blocks.len()
+        s.anth.blocks.push(.NonTool)
+        let _ = s.anth.block_index.insert(key, slot)
+        if providers.responses.bytes_eq(tb, "text") {
+            return emit_text(mut s, block.get("text"), false)
+        }
+        if providers.responses.bytes_eq(tb, "thinking") {
+            return emit_text(mut s, block.get("thinking"), true)
+        }
+        return true
+    }
+
+    let .Some(id) = event_str_bytes(block.get("id")) else { return false }
+    let .Some(name) = event_str_bytes(block.get("name")) else { return false }
+    if id.len == 0 || name.len == 0 { return false }
+    let input_opt = block.get("input")
+    if input_opt is .Some(inp) && inp.kind() != .Object { return false }
+
+    let input_json: str = if input_opt is .Some(inp) {
+        providers.responses.dump_json_node(inp, false).into_str() catch { _ => return false }
+    } else {
+        "{}".clone()
+    }
+    let dense = s.anth.next_tool
+    let slot = s.anth.blocks.len()
+    s.anth.blocks.push(.Tool { dense_index: dense, input_json: .Some(move input_json), closed: false })
+    let _ = s.anth.block_index.insert(key, slot)
+    s.anth.next_tool = dense + 1
+    s.anth.has_next_tool = true
+    emit_tool_start(mut s, dense, id, name)
+}
+
+priv fn block_stop_slot(mut s: providers.responses.Stream, slot: u64) -> bool {
+    let args_opt: Option<(i64, str)> = match s.anth.blocks[slot] {
+        .NonTool => .None,
+        .Tool { dense_index, input_json, closed: _ } => {
+            if input_json is .Some(args) { .Some((dense_index, args.clone())) } else { .None }
+        },
+    }
+    let .Some((dense, args)) = args_opt else { return true }
+    // The initial input is usually an empty placeholder. Use it only if no
+    // argument fragments were sent (also how whole Messages JSON is represented).
+    if args.len() > providers.responses.GPT_LIMIT { return false }
+    if !emit_tool_args(mut s, dense, args) { return false }
+    match s.anth.blocks[slot] {
+        .NonTool => {},
+        .Tool { dense_index, input_json: _, closed } => {
+            s.anth.blocks[slot] = .Tool { dense_index, input_json: .None, closed }
+        },
+    }
+    true
+}
+
+priv fn block_delta(mut s: providers.responses.Stream, event: std.json.DocNode) -> bool {
+    let .Some(delta) = event.get("delta") else { return false }
+    if delta.kind() != .Object { return false }
+    let .Some(tb) = event_str_bytes(delta.get("type")) else { return false }
+    if tb.len == 0 { return false }
+    if providers.responses.bytes_eq(tb, "text_delta") {
+        return emit_text(mut s, delta.get("text"), false)
+    }
+    if providers.responses.bytes_eq(tb, "thinking_delta") {
+        return emit_text(mut s, delta.get("thinking"), true)
+    }
+    if !providers.responses.bytes_eq(tb, "input_json_delta") { return true }
+
+    let .Some(key) = block_index_of(event.get("index")) else { return false }
+    let .Some(slot) = s.anth.block_index.lookup(key) else { return false }
+    let tool_info: Option<(i64, bool)> = match s.anth.blocks[slot] {
+        .NonTool => return true,
+        .Tool { dense_index, input_json: _, closed } => .Some((dense_index, closed)),
+    }
+    let .Some((dense, closed)) = tool_info else { return true }
+    let .Some(frag) = event_str_bytes(delta.get("partial_json")) else { return false }
+    if closed { return false }
+    if frag.len == 0 { return true }
+    if !emit_tool_args(mut s, dense, frag) { return false }
+    s.anth.blocks[slot] = .Tool { dense_index: dense, input_json: .None, closed: false }
+    true
+}
+
+priv fn cyber_refusal(category: [u8]) -> bool {
+    let trimmed = providers.responses.trim_go_space(category)
+    if trimmed.len != 5 { return false }
+    let want: [u8] = "cyber"
+    for i in 0..5 {
+        let c = trimmed[i]
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != want[i] { return false }
+    }
+    true
+}
+
+priv fn update_max_opt(mut slot: Option<i64>, val: i64) {
+    if slot is .Some(prev) {
+        if val > prev { slot = .Some(val) }
+    } else {
+        slot = .Some(val)
+    }
+}
+
+priv fn record_message(mut s: providers.responses.Stream, msg: Option<std.json.DocNode>, usage_opt: Option<std.json.DocNode>) -> bool {
+    if msg is .Some(m) && m.kind() == .Object {
+        if m.get("stop_reason") is .Some(r) && r.kind() != .Null {
+            let .Some(rb) = event_str_bytes(.Some(r)) else { return false }
+            if rb.len > 0 {
+                s.anth.stop_reason = r.as_str()
+            }
+            if m.get("stop_details") is .Some(d) && d.kind() != .Null {
+                if d.kind() == .Object {
+                    s.anth.stop_details_category = if event_str_bytes(d.get("category")) is .Some(cb) {
+                        try { .Some(std.text.from_utf8_slice(cb)?) } catch { std.Malformed { .. } => .None }
+                    } else { .None }
+                    s.anth.stop_details_explanation = if event_str_bytes(d.get("explanation")) is .Some(eb) {
+                        try { .Some(std.text.from_utf8_slice(eb)?) } catch { std.Malformed { .. } => .None }
+                    } else { .None }
+                } else {
+                    s.anth.stop_details_category = .None
+                    s.anth.stop_details_explanation = .None
+                }
+            }
+        }
+    }
+    let .Some(usage) = usage_opt else { return true }
+    if usage.kind() == .Null { return true }
+    if usage.kind() != .Object { return false }
+    s.anth.has_usage = true
+
+    if usage.get("input_tokens") is .Some(v) && v.kind() != .Null {
+        let .Some(n) = providers.responses.node_int(v) else { return false }
+        if n < 0 { return false }
+        update_max_opt(mut s.anth.input_tokens, n)
+    }
+    if usage.get("cache_read_input_tokens") is .Some(v) && v.kind() != .Null {
+        let .Some(n) = providers.responses.node_int(v) else { return false }
+        if n < 0 { return false }
+        update_max_opt(mut s.anth.cache_read_input_tokens, n)
+    }
+    if usage.get("cache_creation_input_tokens") is .Some(v) && v.kind() != .Null {
+        let .Some(n) = providers.responses.node_int(v) else { return false }
+        if n < 0 { return false }
+        update_max_opt(mut s.anth.cache_creation_input_tokens, n)
+    }
+    if usage.get("output_tokens") is .Some(v) && v.kind() != .Null {
+        let .Some(n) = providers.responses.node_int(v) else { return false }
+        if n < 0 { return false }
+        // Updates are cumulative; output_tokens always takes the latest value.
+        s.anth.output_tokens = .Some(n)
+    }
+    true
+}
+
+priv fn normalized_usage(st: State) -> Option<str> {
+    let prompt: i64 = st.input_tokens ?? 0
+    let output: i64 = st.output_tokens ?? 0
+    let cached: i64 = st.cache_read_input_tokens ?? 0
+    let created: i64 = st.cache_creation_input_tokens ?? 0
+    // Anthropic separates cached tokens from input_tokens; ChatCompletions includes them.
+    if cached > std.i64.MAX - prompt || created > std.i64.MAX - prompt - cached { return .None }
+    prompt += cached + created
+    if output > std.i64.MAX - prompt { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"total_tokens\":")
+    out.push_i64(prompt + output)
+    if st.input_tokens.is_some() || st.cache_read_input_tokens.is_some() || st.cache_creation_input_tokens.is_some() {
+        out.push_str(",\"prompt_tokens\":")
+        out.push_i64(prompt)
+    }
+    if st.output_tokens.is_some() {
+        out.push_str(",\"completion_tokens\":")
+        out.push_i64(output)
+    }
+    if st.cache_read_input_tokens.is_some() || st.cache_creation_input_tokens.is_some() {
+        out.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+        out.push_i64(cached)
+        out.push_str(",\"cache_write_tokens\":")
+        out.push_i64(created)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    let text = out.into_str() catch { _ => return .None }
+    .Some(move text)
+}
+
+priv fn message_stop(mut s: providers.responses.Stream) -> bool {
+    if s.anth.stop_reason is .Some(reason) && reason == "refusal" {
+        let cat: [u8] = if s.anth.stop_details_category is .Some(c) { c } else { [] }
+        let exp: [u8] = if s.anth.stop_details_explanation is .Some(e) { e } else { [] }
+        let kind = if cyber_refusal(cat) { "cyber" } else { "" }
+        let any_closed = false
+        for blk in s.anth.blocks {
+            if blk is .Tool { closed: true, .. } { any_closed = true }
+        }
+        let u_opt: Option<str> = if s.anth.has_usage { normalized_usage(s.anth) } else { .None }
+        s.refusal = .Some(providers.responses.build_refusal_json(
+            "Claude", kind, "refusal", cat, exp, any_closed, u_opt,
+        ))
+        s.failed = true
+        return false
+    }
+
+    let finish = if s.anth.stop_reason is .Some(r) {
+        if r == "max_tokens" || r == "model_context_window_exceeded" {
+            "length"
+        } else if r == "tool_use" {
+            "tool_calls"
+        } else {
+            "stop"
+        }
+    } else if s.anth.next_tool != 0 {
+        "tool_calls"
+    } else {
+        "stop"
+    }
+
+    // Iterate blocks in insertion order (matching jansson json_object_foreach).
+    for slot in 0..s.anth.blocks.len() {
+        if !block_stop_slot(mut s, slot) { return false }
+    }
+    let usage_opt: Option<str> = if s.anth.has_usage {
+        let .Some(u) = normalized_usage(s.anth) else { return false }
+        .Some(move u)
+    } else {
+        .None
+    }
+    if !s.emit("{}", .Some(finish), usage_opt) { return false }
+    s.completed = true
+    true
+}
+
+// Strict gating for Bedrock Messages and OpenCode Messages before delegating
+// to the Anthropic Messages event decoder.
+pub fn scoped_messages_event(mut s: providers.responses.Stream, event: std.json.DocNode, bedrock: bool) -> bool {
+    let kind_opt = providers.responses.field_str_bytes(event, "type")
+    if s.anth.stop_reason is .Some(stop) && stop == "refusal" {
+        let ok_kind = if kind_opt is .Some(k) {
+            providers.responses.bytes_eq(k, "message_stop") || providers.responses.bytes_eq(k, "ping")
+        } else { false }
+        if !ok_kind { return false }
+    }
+    // A unary Messages object cannot replace a streamed message_stop.
+    if bedrock {
+        let .Some(k) = kind_opt else { return false }
+        if providers.responses.bytes_eq(k, "message") || event.get("error").is_some() { return false }
+        if !providers.responses.bytes_eq(k, "message_start") &&
+            !providers.responses.bytes_eq(k, "ping") &&
+            !s.anth.started {
+            let is_cb = k.len >= 14 && providers.responses.bytes_eq(k[0..14], "content_block_")
+            if is_cb || providers.responses.bytes_eq(k, "message_delta") { return false }
+        }
+    }
+    if kind_opt is .Some(k) {
+        if providers.responses.bytes_eq(k, "message_start") {
+            if s.anth.started { return false }
+            s.anth.started = true
+        } else if providers.responses.bytes_eq(k, "message_stop") {
+            if !s.anth.started { return false }
+            if bedrock && s.anth.has_next_tool {
+                let allowed = if s.anth.stop_reason is .Some(sr) {
+                    sr == "tool_use" || sr == "refusal"
+                } else { false }
+                if !allowed { return false }
+            }
+            for blk in s.anth.blocks {
+                if blk is .Tool { closed: false, .. } { return false }
+            }
+        }
+    }
+    handle_event(mut s, event)
+}
+
+pub fn handle_event(mut s: providers.responses.Stream, event: std.json.DocNode) -> bool {
+    if event.kind() != .Object || s.failed { return false }
+    let kind_opt = event.get("type")
+    let type_bytes = event_str_bytes(kind_opt)
+    if kind_opt.is_some() {
+        let .Some(tb) = type_bytes else { return false }
+        if tb.len == 0 { return false }
+    }
+    if type_bytes is .Some(tb) && providers.responses.bytes_eq(tb, "error") {
+        s.error = .Some("Anthropic: API error")
+        s.failed = true
+        return false
+    }
+    if type_bytes is .Some(tb) && providers.responses.bytes_eq(tb, "ping") { return true }
+    if s.completed { return false }
+
+    let is_unary = if type_bytes is .Some(tb) {
+        providers.responses.bytes_eq(tb, "message")
+    } else {
+        true
+    }
+    if is_unary {
+        let .Some(content) = event.get("content") else { return false }
+        if content.kind() != .Array || content.len() > 65536 { return false }
+        if !record_message(mut s, .Some(event), event.get("usage")) { return false }
+        let elems = content.elems()
+        let i: i64 = 0
+        while (elems.next(content)) is .Some(blk) {
+            if !block_start(mut s, i, .Some(blk)) { return false }
+            if s.anth.block_index.lookup(i) is .Some(slot) {
+                if !block_stop_slot(mut s, slot) { return false }
+            }
+            i += 1
+        }
+        return message_stop(mut s)
+    }
+
+    let .Some(tb) = type_bytes else { return false }
+    if providers.responses.bytes_eq(tb, "message_start") {
+        let .Some(msg) = event.get("message") else { return false }
+        if msg.kind() != .Object { return false }
+        return record_message(mut s, .Some(msg), msg.get("usage"))
+    }
+    if providers.responses.bytes_eq(tb, "message_delta") {
+        let delta_opt = event.get("delta")
+        if delta_opt is .Some(d) && d.kind() != .Object { return false }
+        return record_message(mut s, delta_opt, event.get("usage"))
+    }
+    if providers.responses.bytes_eq(tb, "message_stop") {
+        return message_stop(mut s)
+    }
+    if providers.responses.bytes_eq(tb, "content_block_delta") {
+        return block_delta(mut s, event)
+    }
+    if providers.responses.bytes_eq(tb, "content_block_start") ||
+        providers.responses.bytes_eq(tb, "content_block_stop") {
+        let .Some(key) = block_index_of(event.get("index")) else { return false }
+        if providers.responses.bytes_eq(tb, "content_block_start") {
+            return block_start(mut s, key, event.get("content_block"))
+        }
+        let .Some(slot) = s.anth.block_index.lookup(key) else { return true }
+        let is_tool = match s.anth.blocks[slot] {
+            .NonTool => false,
+            .Tool { .. } => true,
+        }
+        if !is_tool { return true }
+        if !block_stop_slot(mut s, slot) { return false }
+        let dense_opt: Option<i64> = match s.anth.blocks[slot] {
+            .NonTool => .None,
+            .Tool { dense_index, .. } => .Some(dense_index),
+        }
+        if dense_opt is .Some(dense_index) {
+            s.anth.blocks[slot] = .Tool { dense_index, input_json: .None, closed: true }
+        }
+        return true
+    }
+    true
+}

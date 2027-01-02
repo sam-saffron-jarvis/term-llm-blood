@@ -1,0 +1,508 @@
+namespace providers.responses
+
+// Shared stream state, protocol dispatch, normalized output queue, drain,
+// and std.hot handle-backed FFI exports for all provider response/stream codecs.
+
+pub struct Stream {
+    pub protocol: Option<str> = .None
+    pub replay_stream: bool = false
+    pub replay_refusal: bool = false
+    pub tool_finish: bool = false
+    pub binary_stream: bool = false
+    pub bedrock_messages: bool = false
+    pub scoped_worker: bool = false
+    pub worker_refusal: bool = false
+    pub keep_streamed_arguments: bool = false
+
+    // SSE / JSON framing state
+    pub feed_mode: FeedMode = .Unknown
+    pub seen_bytes: bool = false
+    pub pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub event_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub bedrock_event: BedrockSseEvent = .Data
+
+    // Responses tool call state
+    pub resp_calls: Vec<PendingCall> = []
+    pub resp_call_index: Map<i64, u64> = Map.new()
+
+    // Per-protocol states
+    pub anth: providers.anthropic.State = providers.anthropic.State.new()
+    pub gemini: providers.gemini.State = providers.gemini.State.new()
+    pub chat: providers.opencompat.ChatStreamState = providers.opencompat.ChatStreamState.new()
+    pub bedrock: providers.bedrock.EventStreamState = providers.bedrock.EventStreamState.new()
+
+    // Normalized output queue (compact JSON lines) and stream outcomes
+    pub queue: Vec<str> = []
+    pub text_bytes: u64 = 0
+    pub reasoning_bytes: u64 = 0
+    pub completed: bool = false
+    pub failed: bool = false
+    pub refusal: Option<str> = .None
+    pub error: Option<str> = .None
+    pub failure: Option<str> = .None
+    pub consumed: u64 = 0
+}
+
+pub fn Stream.new() -> Stream {
+    Stream {}
+}
+
+pub fn Stream.reset(mut s: Stream) {
+    s.protocol = .None
+    s.replay_stream = false
+    s.replay_refusal = false
+    s.tool_finish = false
+    s.binary_stream = false
+    s.bedrock_messages = false
+    s.scoped_worker = false
+    s.worker_refusal = false
+    s.keep_streamed_arguments = false
+    s.feed_mode = .Unknown
+    s.seen_bytes = false
+    s.pending.clear()
+    s.event_data.clear()
+    s.bedrock_event = .Data
+    s.resp_calls.clear()
+    s.resp_call_index.clear()
+    s.anth.reset()
+    s.gemini.reset()
+    s.chat.reset()
+    s.bedrock.reset()
+    s.queue.clear()
+    s.text_bytes = 0
+    s.reasoning_bytes = 0
+    s.completed = false
+    s.failed = false
+    s.refusal = .None
+    s.error = .None
+    s.failure = .None
+    s.consumed = 0
+}
+
+pub fn Stream.start_provider(mut s: Stream, wire: str) {
+    s.reset()
+    s.replay_stream = wire == "grok-responses" || wire == "scoped-responses"
+    s.keep_streamed_arguments = s.replay_stream || wire == "opencode-responses"
+    s.binary_stream = wire == "bedrock-eventstream"
+    s.bedrock_messages = s.binary_stream || wire == "bedrock-messages"
+    s.protocol = .Some(if s.keep_streamed_arguments { "responses".clone() } else { wire.clone() })
+}
+
+pub fn Stream.prepare_state(mut s: Stream, scoped_worker: bool) {
+    s.reset()
+    s.scoped_worker = scoped_worker
+}
+
+pub fn Stream.rewind(mut s: Stream) {
+    s.consumed = 0
+}
+
+pub fn Stream.fail_with(mut s: Stream, message: str) {
+    if s.failure.is_some() { return }
+    // Match C's char reason[320] truncation (at most 319 bytes), clipped at a UTF-8 char boundary.
+    if message.len() > 319 {
+        let bytes: [u8] = message
+        let end: u64 = 319
+        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1
+        }
+        s.failure = .Some(message[0..end].clone())
+    } else {
+        s.failure = .Some(message.clone())
+    }
+}
+
+pub fn Stream.uses_responses(s: Stream) -> bool {
+    if s.protocol is .Some(p) { p == "responses" } else { true }
+}
+
+pub fn Stream.grok_calls_pending(s: Stream) -> bool {
+    s.completed && !s.failed && !s.resp_calls.is_empty()
+}
+
+pub fn Stream.tool_batch_complete(s: Stream) -> bool {
+    s.tool_finish && s.completed && !s.failed && s.failure.is_none()
+}
+
+// Enqueue one normalized ChatCompletions chunk.
+// Exact key order: {"choices":[{"index":0,"delta":<delta>(,"finish_reason":<finish>)?}](,"usage":<usage>)?}
+pub fn Stream.emit(mut s: Stream, delta_json: str, finish: Option<str>, usage_json: Option<str>) -> bool {
+    if s.queue.len() > 65535 { return false }
+    let extra: u64 = if usage_json is .Some(u) { u.len() + 16 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(delta_json.len() + extra + 64)
+    out.push_str("{\"choices\":[{\"index\":0,\"delta\":")
+    out.push_str(delta_json)
+    if finish is .Some(f) {
+        out.push_str(",\"finish_reason\":")
+        push_json_str(mut out, f)
+    }
+    out.push_str("}]")
+    if usage_json is .Some(u) {
+        out.push_str(",\"usage\":")
+        out.push_str(u)
+    }
+    out.push_byte('}')
+    let chunk = out.into_str() catch { _ => return false }
+    s.queue.push(move chunk)
+    if finish is .Some(f) {
+        s.tool_finish = f == "tool_calls"
+    }
+    true
+}
+
+priv fn replay_event_via_handle(replay_handle: u64, event: std.json.DocNode) -> bool {
+    if replay_handle == 0 { return false }
+    std.hot.try_with_box_mut<ReplayState, bool>(replay_handle) { mut st =>
+        replay_event(mut st, event)
+    } ?? false
+}
+
+priv fn replay_event_completed_unary_via_handle(replay_handle: u64, response: std.json.DocNode) -> bool {
+    if replay_handle == 0 { return false }
+    std.hot.try_with_box_mut<ReplayState, bool>(replay_handle) { mut st =>
+        replay_completed_response(mut st, response)
+    } ?? false
+}
+
+priv fn replay_seal_via_handle(replay_handle: u64, calls: [AssembledCall]) -> bool {
+    if replay_handle == 0 { return false }
+    std.hot.try_with_box_mut<ReplayState, bool>(replay_handle) { mut st =>
+        replay_seal(mut st, calls)
+    } ?? false
+}
+
+priv fn finish_responses_completed(mut s: Stream, replay_handle: u64, response: std.json.DocNode) -> bool {
+    if response.kind() != .Object { return false }
+    if field_str_bytes(response, "status") is .Some(sb) && !bytes_eq(sb, "completed") {
+        return false
+    }
+    if s.worker_refusal {
+        if !s.emit("{\"refusal\":\"provider refused\"}", .Some("stop"), .None) { return false }
+        s.completed = true
+        return true
+    }
+    if !emit_final_text(mut s, response) { return false }
+    let .Some(calls) = assemble_calls(mut s, response) else { return false }
+    if s.replay_stream && !calls.is_empty() {
+        if s.replay_refusal || !replay_seal_via_handle(replay_handle, calls.view_of()) {
+            return false
+        }
+    }
+    let usage_opt = match normalize_usage(response) {
+        .Ok(u) => u,
+        .Err(_) => return false,
+    }
+    let tools = !calls.is_empty()
+    let delta_json = encode_calls_delta(calls.view_of())
+    let finish = if tools { "tool_calls" } else { "stop" }
+    if !s.emit(delta_json, .Some(finish), usage_opt) { return false }
+    s.completed = true
+    true
+}
+
+// Dispatch unary Responses JSON response (synthesizing "response.completed").
+pub fn dispatch_responses_completed_unary(mut s: Stream, replay_handle: u64, response: std.json.DocNode) -> bool {
+    if s.failed || s.completed { return false }
+    let has_refusal = response_has_refusal(response)
+    if s.replay_stream {
+        if !replay_event_completed_unary_via_handle(replay_handle, response) { return false }
+        if has_refusal { s.replay_refusal = true }
+    }
+    if s.scoped_worker && has_refusal { s.worker_refusal = true }
+    finish_responses_completed(mut s, replay_handle, response)
+}
+
+pub fn dispatch_event(mut s: Stream, replay_handle: u64, event: std.json.DocNode) -> bool
+needs { providers.gemini.OcNative } {
+    if s.protocol is .Some(proto) {
+        let bedrock = s.bedrock_messages
+        if bedrock || proto == "opencode-messages" {
+            return providers.anthropic.scoped_messages_event(mut s, event, bedrock)
+        }
+        if proto == "chat" { return providers.opencompat.handle_chat_event(mut s, event) }
+        if proto == "anthropic" { return providers.anthropic.handle_event(mut s, event) }
+        if proto == "gemini" { return providers.gemini.handle_event(mut s, event) }
+    }
+
+    let .Some(tb) = field_str_bytes(event, "type") else { return false }
+    if s.failed { return false }
+    if bytes_eq(tb, "response.failed") || bytes_eq(tb, "error") || bytes_eq(tb, "response.incomplete") {
+        if !bytes_eq(tb, "response.incomplete") && s.refusal.is_none() {
+            s.refusal = responses_event_refusal(event)
+        }
+        s.error = .Some(sse_failure(event))
+        s.failed = true
+        return false
+    }
+    if s.completed { return false }
+    if s.replay_stream {
+        if !replay_event_via_handle(replay_handle, event) { return false }
+        if is_refusal_event(event) { s.replay_refusal = true }
+    }
+    if s.scoped_worker && is_refusal_event(event) { s.worker_refusal = true }
+    // A refusal supersedes tentative text and any collected calls. Do not
+    // expose the provider's refusal body or dispatch a partial tool batch.
+    if s.worker_refusal && !bytes_eq(tb, "response.completed") { return true }
+    if bytes_eq(tb, "response.completed") {
+        let .Some(response) = event.get("response") else { return false }
+        return finish_responses_completed(mut s, replay_handle, response)
+    }
+    if (tb.len >= 21 && bytes_eq(tb[0..21], "response.output_item.")) ||
+        (tb.len >= 33 && bytes_eq(tb[0..33], "response.function_call_arguments.")) {
+        return handle_call_event(mut s, event)
+    }
+    if bytes_eq(tb, "response.output_text.delta") ||
+        bytes_eq(tb, "response.refusal.delta") ||
+        bytes_eq(tb, "response.reasoning_summary_text.delta") ||
+        bytes_eq(tb, "response.reasoning_text.delta") {
+        return handle_text_event(mut s, event)
+    }
+    true
+}
+
+// Feed any new bytes past `s.consumed` and drain queued normalized chunks or
+// refusal/failure into `out`.
+// Return convention (matches C gpt_drain):
+//   0         : nothing to emit yet, or error message didn't fit `out.len`
+//   1..=cap   : exact number of bytes written to `out` (prefixed '-', '+', or '!')
+//   cap + 1   : refusal or queued events exceed `out.len`; queue preserved for retry
+pub fn drain(
+    mut s: Stream,
+    replay_handle: u64,
+    data: [u8],
+    data_null_len: u64,
+    status: u32,
+    mut out: [u8],
+) -> u64 needs { providers.gemini.OcNative } {
+    let cap = out.len
+    if cap == 0 { return 0 }
+    let total_len = if data_null_len > 0 { data_null_len } else { data.len }
+    if status != 200 && status != 3 && status != 4 {
+        // 0 to 2 are transport outcomes of the event loop, not HTTP statuses.
+        if s.failure.is_none() {
+            let msg = if status == 0 {
+                "ChatGPT connection failed or was cut off. Check the proxy URL, network and TLS."
+            } else if status == 1 {
+                "ChatGPT request timed out."
+            } else if status == 2 {
+                "ChatGPT response is too large"
+            } else {
+                http_error(status)
+            }
+            s.failure = .Some(msg)
+        }
+    } else if s.failure.is_none() {
+        let bad = if total_len < s.consumed {
+            true
+        } else {
+            let eof = status == 200
+            if data_null_len > 0 {
+                let rem_len = total_len - s.consumed
+                if s.binary_stream {
+                    !providers.bedrock.event_feed(mut s, replay_handle, [], eof)
+                } else {
+                    !feed_bytes(mut s, replay_handle, [], rem_len > 0, eof)
+                }
+            } else {
+                let slice = data[s.consumed..total_len]
+                if s.binary_stream {
+                    !providers.bedrock.event_feed(mut s, replay_handle, slice, eof)
+                } else {
+                    !feed_bytes(mut s, replay_handle, slice, false, eof)
+                }
+            }
+        }
+        if bad {
+            let err_msg = if s.error is .Some(e) { e.clone() } else { "ChatGPT: invalid or incomplete response".clone() }
+            s.failure = .Some(move err_msg)
+        }
+    }
+    s.consumed = total_len
+    if status == 200 && !s.completed && s.failure.is_none() {
+        s.failure = .Some("ChatGPT: incomplete response")
+    }
+    if s.failure is .Some(fail_msg) && s.refusal.is_none() {
+        let fb: [u8] = fail_msg
+        if fb.len >= cap { return 0 }
+        out[0] = '-'
+        for i in 0..fb.len { out[1 + i] = fb[i] }
+        return 1 + fb.len
+    }
+    if s.refusal.is_none() && s.queue.is_empty() { return 0 }
+
+    let pos: u64 = 1
+    out[0] = if s.refusal.is_some() { '!' } else { '+' }
+    if s.refusal is .Some(ref_json) {
+        let rb: [u8] = ref_json
+        if rb.len == 0 || rb.len >= cap - pos { return cap + 1 }
+        for i in 0..rb.len { out[pos + i] = rb[i] }
+        pos += rb.len
+        out[pos] = '\n'
+        pos += 1
+    }
+    for ev in s.queue {
+        let eb: [u8] = ev
+        if eb.len == 0 || eb.len >= cap - pos { return cap + 1 }
+        for i in 0..eb.len { out[pos + i] = eb[i] }
+        pos += eb.len
+        out[pos] = '\n'
+        pos += 1
+    }
+    s.queue.clear()
+    pos
+}
+
+// ---------- FFI Exports ----------
+
+@export("term_gpt_open")
+pub fn gpt_open_ffi() -> u64 {
+    match std.hot.try_box_new_shared(Stream.new()) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+@export("term_gpt_drop")
+pub fn gpt_drop_ffi(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_box_drop<Stream>(handle)
+}
+
+@export("term_gpt_reset")
+pub fn gpt_reset_ffi(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box_mut<Stream, ()>(handle) { mut s => s.reset() }
+}
+
+@export("term_gpt_rewind")
+pub fn gpt_rewind_ffi(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box_mut<Stream, ()>(handle) { mut s => s.rewind() }
+}
+
+@export("term_gpt_fail")
+pub fn gpt_fail_ffi(handle: u64, msg: [u8]) {
+    if handle == 0 { return }
+    let text = std.text.from_utf8_slice(msg) catch { _ => return }
+    let _ = std.hot.try_with_box_mut<Stream, ()>(handle) { mut s => s.fail_with(text) }
+}
+
+@export("term_gpt_start_provider")
+pub fn gpt_start_provider_ffi(handle: u64, wire: [u8]) {
+    if handle == 0 { return }
+    let text = std.text.from_utf8_slice(wire) catch { _ => return }
+    let _ = std.hot.try_with_box_mut<Stream, ()>(handle) { mut s => s.start_provider(text) }
+}
+
+@export("term_gpt_uses_responses")
+pub fn gpt_uses_responses_ffi(handle: u64) -> i32 {
+    if handle == 0 { return 1 }
+    std.hot.try_with_box<Stream, i32>(handle) { s =>
+        if s.uses_responses() { 1 } else { 0 }
+    } ?? 1
+}
+
+@export("term_gpt_grok_calls_pending")
+pub fn gpt_grok_calls_pending_ffi(handle: u64) -> i32 {
+    if handle == 0 { return 0 }
+    std.hot.try_with_box<Stream, i32>(handle) { s =>
+        if s.grok_calls_pending() { 1 } else { 0 }
+    } ?? 0
+}
+
+@export("term_gpt_tool_batch_complete")
+pub fn gpt_tool_batch_complete_ffi(handle: u64) -> i32 {
+    if handle == 0 { return 0 }
+    std.hot.try_with_box<Stream, i32>(handle) { s =>
+        if s.tool_batch_complete() { 1 } else { 0 }
+    } ?? 0
+}
+
+// Store an already-redacted refusal JSON object (with "error" field attached on the C side)
+// into stream state. Credentials never enter Blood.
+@export("term_gpt_set_refusal")
+pub fn gpt_set_refusal_ffi(handle: u64, refusal_json: [u8]) -> i32 {
+    if handle == 0 || refusal_json.len == 0 { return 0 }
+    let text = std.text.from_utf8_slice(refusal_json) catch { _ => return 0 }
+    std.hot.try_with_box_mut<Stream, i32>(handle) { mut s =>
+        s.refusal = .Some(text.clone())
+        1
+    } ?? 0
+}
+
+@export("term_gpt_drain")
+pub fn gpt_drain_ffi(
+    handle: u64,
+    replay_handle: u64,
+    data: [u8],
+    data_null_len: u64,
+    status: u32,
+    mut out: [u8],
+) -> u64 {
+    if handle == 0 { return 0 }
+    let .Some(s) = std.hot.try_box_take<Stream>(handle) else { return 0 }
+    defer { let _ = std.hot.try_box_put(handle, move s) }
+    provide { providers.gemini.OcNative } {
+        drain(mut s, replay_handle, data, data_null_len, status, mut out)
+    }
+}
+
+// Classify an HTTP error body as a Responses API refusal.
+// Return convention:
+//   0      : not a refusal (or invalid/oversize JSON)
+//   >0     : byte length of compact refusal JSON. If <= out.len, written to out;
+//            if > out.len, nothing written (caller retries with a buffer of this size).
+@export("term_gpt_responses_http_refusal")
+pub fn gpt_responses_http_refusal_ffi(body: [u8], mut out: [u8]) -> u64 {
+    let .Some(ref_json) = responses_http_refusal(body) else { return 0 }
+    let rb: [u8] = ref_json
+    if rb.len <= out.len {
+        for i in 0..rb.len { out[i] = rb[i] }
+    }
+    rb.len
+}
+
+// Write a NUL-terminated C string into `out` matching snprintf(out, cap, "%s", text).
+priv fn write_cstr(text: str, mut out: [u8]) {
+    if out.len == 0 { return }
+    let tb: [u8] = text
+    let n = if tb.len < out.len - 1 { tb.len } else { out.len - 1 }
+    for i in 0..n { out[i] = tb[i] }
+    out[n] = 0
+}
+
+@export("term_gpt_http_header")
+pub fn gpt_http_header_ffi(mut headers: HttpHeaders, line: [u8], now_sec: i64) {
+    http_header(mut headers, line, now_sec)
+}
+
+@export("term_gpt_retryable_status")
+pub fn gpt_retryable_status_ffi(status: u32) -> i32 {
+    if retryable_status(status) { 1 } else { 0 }
+}
+
+@export("term_gpt_retry_after")
+pub fn gpt_retry_after_ffi(headers: HttpHeaders, status: u32, body: [u8], now_sec: i64) -> u64 {
+    retry_after(headers, status, body, now_sec)
+}
+
+@export("term_gpt_retry_backoff")
+pub fn gpt_retry_backoff_ffi(attempt: u32, random: u32) -> u64 {
+    retry_backoff(attempt, random)
+}
+
+@export("term_gpt_duration")
+pub fn gpt_duration_ffi(ms: u64, mut out: [u8]) {
+    write_cstr(format_duration(ms), mut out)
+}
+
+@export("term_gpt_status_message")
+pub fn gpt_status_message_ffi(
+    status: u32,
+    headers: HttpHeaders,
+    body: [u8],
+    now_sec: i64,
+    mut out: [u8],
+) {
+    write_cstr(status_message(status, headers, body, now_sec), mut out)
+}

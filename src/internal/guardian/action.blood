@@ -1,0 +1,209 @@
+namespace guardian
+
+// Exact action description and argument validation (ported from action.c).
+// Uses borrowed views (Option<view JsonValue>, Option<view str>) so large
+// write_file (1 MiB) and edit_file (8 MiB) payloads are never cloned during
+// validation or canonical JSON emission.
+
+priv fn action_string_val(v: JsonValue, min_len: u64, max_len: u64, allow_nul: bool) -> bool {
+    let .Some(s) = json_as_str_view(v) else { return false }
+    let n = s.len()
+    n >= min_len && n <= max_len && (allow_nul || !has_nul_str(s))
+}
+
+priv fn action_string_ok(value: Option<view JsonValue>, min_len: u64, max_len: u64, allow_nul: bool) -> bool {
+    let .Some(v) = value else { return false }
+    action_string_val(v, min_len, max_len, allow_nul)
+}
+
+priv fn shell_metadata_ok(key: str, value: JsonValue) -> bool {
+    if key == "description" {
+        return action_string_val(value, 0, 4096, false)
+    }
+    let claims = key == "output_claims"
+    if !claims && key != "affected_paths" { return false }
+    let items = match value {
+        .Array { items } => items,
+        _ => return false,
+    }
+    if items.len() > 128 { return false }
+    for entry in items {
+        if !claims {
+            if !action_string_val(entry, 1, 4096, false) { return false }
+        } else {
+            if !json_is_object(entry) || json_obj_len(entry) != 2 { return false }
+            if !action_string_ok(json_obj_get(entry, "path"), 1, 4096, false) { return false }
+            if !action_string_ok(json_obj_get(entry, "kind"), 1, 11, false) { return false }
+            let kind_opt: Option<view str> = match json_obj_get(entry, "kind") {
+                .Some(v) => json_as_str_view(v),
+                .None => .None,
+            }
+            let .Some(kind) = kind_opt else { return false }
+            if kind != "transform" && kind != "generate" && kind != "materialize" { return false }
+        }
+    }
+    true
+}
+
+priv fn shell_arguments_ok(args: JsonValue) -> bool {
+    if !action_string_ok(json_obj_get(args, "command"), 1, 65536, false) { return false }
+    match args {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let value = values[i]
+                if has_nul_str(key) { return false }
+                if key == "command" { continue }
+                if key == "working_dir" {
+                    if !action_string_val(value, 0, 4096, false) { return false }
+                } else if key == "timeout_seconds" {
+                    let .Some(t) = json_as_int(value) else { return false }
+                    if t < 1 || t > 3600 { return false }
+                } else if !shell_metadata_ok(key, value) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv struct ResolvedScope {
+    workdir: str,
+    scope: str,
+}
+
+priv struct BuiltAction {
+    kind: str,
+    tool: str,
+    scope: str,
+    workdir: str,
+    command: str,
+    path: str,
+    json: str,
+}
+
+// Validates tool arguments via borrowed views and emits the canonical action
+// JSON directly without deep-cloning `args`.
+priv fn build_action_with(
+    name: str,
+    args: JsonValue,
+    resolve_scope: (bool, bool, str) -> Result<ResolvedScope, str>,
+) -> Result<BuiltAction, str> {
+    let is_shell = name == "shell"
+    let is_write = name == "write_file"
+    let is_edit = name == "edit_file"
+    if !is_shell && !is_write && !is_edit {
+        return .Err("guardian does not support this tool")
+    }
+    if !json_is_object(args) {
+        return .Err("invalid guardian action arguments")
+    }
+
+    let path_arg = ""
+    let command = ""
+    if is_shell {
+        if json_obj_has(args, "env") {
+            return .Err("guardian does not review shell env overrides")
+        }
+        if !shell_arguments_ok(args) {
+            return .Err("invalid guardian action arguments")
+        }
+        if json_obj_get(args, "working_dir") is .Some(wd) {
+            if json_as_str_view(wd) is .Some(s) { path_arg = s.to_owned() }
+        }
+        if json_obj_get(args, "command") is .Some(cmd) {
+            if json_as_str_view(cmd) is .Some(s) { command = s.to_owned() }
+        }
+    } else {
+        if !action_string_ok(json_obj_get(args, "path"), 1, std.u64.MAX, false) {
+            return .Err("invalid guardian action arguments")
+        }
+        if is_write && !action_string_ok(json_obj_get(args, "content"), 0, 1048576, true) {
+            return .Err("invalid guardian action arguments")
+        }
+        if is_edit && (!action_string_ok(json_obj_get(args, "old_text"), 1, 262144, false) ||
+                       !action_string_ok(json_obj_get(args, "new_text"), 0, 8388608, false)) {
+            return .Err("invalid guardian action arguments")
+        }
+        if json_obj_get(args, "path") is .Some(p) {
+            if json_as_str_view(p) is .Some(s) { path_arg = s.to_owned() }
+        }
+    }
+
+    let resolved = resolve_scope(is_shell, is_write, path_arg)?
+    let kind = if is_shell { "shell" } else { "file" }
+    let workdir_val = if is_shell { resolved.scope.clone() } else { resolved.workdir }
+    let path_val = if is_shell { "" } else { resolved.scope.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes("{\"type\":\"$kind\",\"tool\":")
+    jansson_push_str(mut out, name, false)
+    out.push_bytes(",\"arguments\":")
+    let _ = jansson_dump_into(mut out, args, false, false, 0, 0)
+    out.push_bytes(",\"scope\":")
+    jansson_push_str(mut out, resolved.scope, false)
+    out.push_bytes(",\"workdir\":")
+    jansson_push_str(mut out, workdir_val, false)
+    if is_shell {
+        out.push_bytes(",\"command\":")
+        jansson_push_str(mut out, command, false)
+    } else {
+        out.push_bytes(",\"path\":")
+        jansson_push_str(mut out, path_val, false)
+    }
+    out.push_byte('}')
+
+    let json = out.into_str() catch {
+        std.Malformed { .. } => return .Err("guardian could not build the proposed action"),
+    }
+    .Ok(BuiltAction {
+        kind: kind,
+        tool: name.clone(),
+        scope: move resolved.scope,
+        workdir: move workdir_val,
+        command: move command,
+        path: move path_val,
+        json: move json,
+    })
+}
+
+priv fn stub_scope_for_test(is_shell: bool, _is_write: bool, path_arg: str) -> Result<ResolvedScope, str> {
+    if is_shell {
+        let s = if path_arg.is_empty() { "/cwd" } else { path_arg.clone() }
+        .Ok(ResolvedScope { workdir: "/cwd", scope: move s })
+    } else {
+        .Ok(ResolvedScope { workdir: "/cwd", scope: "/cwd/$path_arg" })
+    }
+}
+
+test "action validates shell, write_file (with NUL content), and edit_file arguments" {
+    let shell_args = json_parse_strict(r#"{"command":"ls","timeout_seconds":30,"affected_paths":["a"],"output_claims":[{"path":"b","kind":"generate"}]}"#, true, false)?
+    let built = build_action_with("shell", shell_args) { sh, wr, p => stub_scope_for_test(sh, wr, p) }.value()?
+    assert built.json == r#"{"type":"shell","tool":"shell","arguments":{"command":"ls","timeout_seconds":30,"affected_paths":["a"],"output_claims":[{"path":"b","kind":"generate"}]},"scope":"/cwd","workdir":"/cwd","command":"ls"}"#
+
+    let env_args = json_parse_strict(r#"{"command":"ls","env":null}"#, true, false)?
+    assert build_action_with("shell", env_args) { sh, wr, p => stub_scope_for_test(sh, wr, p) } is .Err(e) && e == "guardian does not review shell env overrides"
+
+    let empty_obj = json_parse_strict("{}", true, false)?
+    assert build_action_with("read_file", empty_obj) { sh, wr, p => stub_scope_for_test(sh, wr, p) } is .Err(e) && e == "guardian does not support this tool"
+
+    for bad in [
+        r#"{"command":"ls","extra":"x"}"#,
+        r#"{"command":"ls","timeout_seconds":1.0}"#,
+        r#"{"command":"ls","timeout_seconds":0}"#,
+        r#"{"command":"ls","timeout_seconds":3601}"#,
+        r#"{"command":"ls","output_claims":[{"path":"a","kind":"other"}]}"#,
+    ] {
+        let a = json_parse_strict(bad, true, false)?
+        assert build_action_with("shell", a) { sh, wr, p => stub_scope_for_test(sh, wr, p) } is .Err(e) && e == "invalid guardian action arguments"
+    }
+
+    let write_nul = json_parse_strict(r#"{"path":"out.bin","content":"a\u0000b"}"#, true, true)?
+    let wbuilt = build_action_with("write_file", write_nul) { sh, wr, p => stub_scope_for_test(sh, wr, p) }.value()?
+    assert wbuilt.json == r#"{"type":"file","tool":"write_file","arguments":{"path":"out.bin","content":"a\u0000b"},"scope":"/cwd/out.bin","workdir":"/cwd","path":"/cwd/out.bin"}"#
+
+    let path_nul = json_parse_strict(r#"{"path":"a\u0000b","content":""}"#, true, true)?
+    assert build_action_with("write_file", path_nul) { sh, wr, p => stub_scope_for_test(sh, wr, p) } is .Err(e) && e == "invalid guardian action arguments"
+}

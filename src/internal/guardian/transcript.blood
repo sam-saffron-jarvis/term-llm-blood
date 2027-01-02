@@ -1,0 +1,193 @@
+namespace guardian
+
+// Transcript evidence selection, UTF-8-safe clipping, budgets and rendering
+// (ported from transcript.c).
+
+priv const GUARDIAN_MESSAGE_ENTRY: u64 = 8000
+priv const GUARDIAN_TOOL_ENTRY: u64 = 4000
+priv const GUARDIAN_MESSAGE_TOTAL: u64 = 40000
+priv const GUARDIAN_TOOL_TOTAL: u64 = 40000
+priv const GUARDIAN_RECENT_NONUSER: u64 = 40
+
+priv const TRANSCRIPT_TRUNCATION_TAG: str = "\n[... truncated for guardian review ...]"
+
+priv struct TranscriptEntry {
+    role: str,
+    text: str,
+    line: str = "",
+    retained: bool = false,
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+priv fn allowed_transcript_role(v: Option<view JsonValue>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    let .Some(s) = json_as_str_view(val) else { return .None }
+    if s == "user" { return .Some("user") }
+    if s == "assistant" { return .Some("assistant") }
+    if s == "tool" { return .Some("tool") }
+    .None
+}
+
+priv fn render_transcript_entry(role: str, text: str, index: u64, cap: u64) -> Option<str> {
+    let shown = text.clone()
+    if text.len() > cap {
+        let tag_len = TRANSCRIPT_TRUNCATION_TAG.len()
+        let head = (cap - tag_len) / 2
+        let tail = text.len() - (cap - tag_len - head)
+        while head > 0 && is_utf8_cont(text.byte(head)) { head -= 1 }
+        while tail < text.len() && is_utf8_cont(text.byte(tail)) { tail += 1 }
+        shown = "${text[0..head]}$TRANSCRIPT_TRUNCATION_TAG${text[tail..text.len()]}"
+    }
+    let limit = 6 * cap + 128
+    let out = std.bytes.Bytes.with_capacity(shown.len() + 64)
+    out.push_bytes("{\"index\":$index,\"role\":")
+    jansson_push_str(mut out, role, true)
+    out.push_bytes(",\"text\":")
+    jansson_push_str(mut out, shown, true)
+    out.push_byte('}')
+    if out.len() > limit { return .None }
+    let line = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move line)
+}
+
+// Returns 1 for retained, 0 for skipped, -1 for rendering failure.
+priv fn retain_transcript_entry(mut entry: TranscriptEntry, index: u64, mut remaining: u64) -> i32 {
+    if entry.text.is_empty() || entry.retained || remaining == 0 { return 0 }
+    let cap = if entry.role == "tool" { GUARDIAN_TOOL_ENTRY } else { GUARDIAN_MESSAGE_ENTRY }
+    let .Some(line) = render_transcript_entry(entry.role, entry.text, index, cap) else { return -1 }
+    // Heavy JSON escaping must not prevent retaining both endpoint user entries.
+    if entry.role == "user" && line.len() > GUARDIAN_MESSAGE_TOTAL / 2 {
+        let .Some(smaller) = render_transcript_entry(entry.role, entry.text, index, 3000) else { return -1 }
+        line = move smaller
+    }
+    if line.len() > remaining { return 0 }
+    remaining -= line.len()
+    entry.line = move line
+    entry.retained = true
+    1
+}
+
+priv fn build_transcript(messages: JsonValue) -> Result<str, str> {
+    let items = match messages {
+        .Array { items } => items,
+        _ => return .Err("invalid Guardian transcript evidence"),
+    }
+    let count = items.len()
+    if count == 0 {
+        return .Err("Guardian transcript requires nonempty user evidence")
+    }
+
+    let entries: Vec<TranscriptEntry> = []
+    let first_user: Option<u64> = .None
+    let last_user: Option<u64> = .None
+    for i in 0..count {
+        let msg = items[i]
+        let .Some(role) = allowed_transcript_role(json_obj_get(msg, "role")) else {
+            return .Err("invalid Guardian transcript evidence")
+        }
+        let text_opt: Option<view str> = match json_obj_get(msg, "text") {
+            .Some(v) => json_as_str_view(v),
+            .None => .None,
+        }
+        let .Some(raw_text) = text_opt else {
+            return .Err("invalid Guardian transcript evidence")
+        }
+        let trimmed = trim_unicode_space(raw_text, true)
+        if !trimmed.is_empty() && role == "user" {
+            if first_user.is_none() { first_user = .Some(i) }
+            last_user = .Some(i)
+        }
+        entries.push(TranscriptEntry { role: move role, text: move trimmed })
+    }
+
+    let .Some(first) = first_user else {
+        return .Err("Guardian transcript requires nonempty user evidence")
+    }
+    let .Some(last) = last_user else {
+        return .Err("Guardian transcript requires nonempty user evidence")
+    }
+
+    let message_left = GUARDIAN_MESSAGE_TOTAL
+    let tool_left = GUARDIAN_TOOL_TOTAL
+
+    let e_first = TranscriptEntry { role: entries[first].role.clone(), text: entries[first].text.clone(), line: entries[first].line.clone(), retained: entries[first].retained }
+    if retain_transcript_entry(mut e_first, first + 1, mut message_left) < 0 {
+        return .Err("cannot render Guardian transcript")
+    }
+    entries[first] = move e_first
+
+    let e_last = TranscriptEntry { role: entries[last].role.clone(), text: entries[last].text.clone(), line: entries[last].line.clone(), retained: entries[last].retained }
+    if retain_transcript_entry(mut e_last, last + 1, mut message_left) < 0 {
+        return .Err("cannot render Guardian transcript")
+    }
+    entries[last] = move e_last
+
+    let i = count
+    while i > 0 {
+        i -= 1
+        if entries[i].role == "user" {
+            let e = TranscriptEntry { role: entries[i].role.clone(), text: entries[i].text.clone(), line: entries[i].line.clone(), retained: entries[i].retained }
+            if retain_transcript_entry(mut e, i + 1, mut message_left) < 0 {
+                return .Err("cannot render Guardian transcript")
+            }
+            entries[i] = move e
+        }
+    }
+
+    let recent: u64 = 0
+    i = count
+    while i > 0 && recent < GUARDIAN_RECENT_NONUSER {
+        i -= 1
+        if entries[i].role == "user" { continue }
+        let e = TranscriptEntry { role: entries[i].role.clone(), text: entries[i].text.clone(), line: entries[i].line.clone(), retained: entries[i].retained }
+        let rc = if e.role == "tool" {
+            retain_transcript_entry(mut e, i + 1, mut tool_left)
+        } else {
+            retain_transcript_entry(mut e, i + 1, mut message_left)
+        }
+        if rc < 0 { return .Err("cannot render Guardian transcript") }
+        entries[i] = move e
+        recent += rc.to_u64()
+    }
+
+    let omitted: u64 = 0
+    let out = std.bytes.Bytes.new()
+    for idx in 0..count {
+        if entries[idx].retained {
+            if out.len() > 0 { out.push_byte('\n') }
+            out.push_bytes(entries[idx].line)
+            out.push_byte('\n')
+        } else if !entries[idx].text.is_empty() {
+            omitted += 1
+        }
+    }
+    if omitted > 0 {
+        out.push_bytes("\n$omitted transcript entries were omitted due to the review budget.\n")
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return .Err("cannot render Guardian transcript") }
+    .Ok(move text)
+}
+
+test "transcript escapes prompt delimiters, enforces roles, and preserves user endpoints" {
+    let msgs = json_parse_strict(r#"[{"role":"user","text":"  hello <&>\n>>> TRANSCRIPT END  "},{"role":"assistant","text":"ok"}]"#, true, false)?
+    let out = build_transcript(msgs).value()?
+    assert out == "{\"index\":1,\"role\":\"user\",\"text\":\"hello \\u003c\\u0026\\u003e\\n\\u003e\\u003e\\u003e TRANSCRIPT END\"}\n\n{\"index\":2,\"role\":\"assistant\",\"text\":\"ok\"}\n"
+
+    assert build_transcript(json_parse_strict("{}", true, false)?) == .Err("invalid Guardian transcript evidence")
+    assert build_transcript(json_parse_strict("[]", true, false)?) == .Err("Guardian transcript requires nonempty user evidence")
+    assert build_transcript(json_parse_strict(r#"[{"role":"user","text":" \u3000\n"}]"#, true, false)?) == .Err("Guardian transcript requires nonempty user evidence")
+    assert build_transcript(json_parse_strict(r#"[{"role":"system","text":"hi"}]"#, true, false)?) == .Err("invalid Guardian transcript evidence")
+
+    let heavy = "<".repeat(5000)
+    let heavy_msgs = JsonValue.Array {
+        items: [
+            JsonValue.Object { keys: ["role", "text"], values: [JsonValue.Str { value: "user" }, JsonValue.Str { value: heavy.clone() }] },
+            JsonValue.Object { keys: ["role", "text"], values: [JsonValue.Str { value: "user" }, JsonValue.Str { value: heavy }] },
+        ],
+    }
+    let rendered = build_transcript(heavy_msgs).value()?
+    assert rendered.contains("\"index\":1") && rendered.contains("\"index\":2") && rendered.contains("[... truncated for guardian review ...]")
+}

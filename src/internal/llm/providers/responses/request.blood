@@ -1,0 +1,191 @@
+namespace providers.responses
+
+// ChatGPT Responses API request envelope encoder and gpt_prepare FFI boundary.
+
+priv fn node_is_true(opt: Option<std.json.DocNode>) -> bool {
+    if opt is .Some(v) && v.kind() == .Bool {
+        v.as_bool() ?? false
+    } else {
+        false
+    }
+}
+
+priv fn push_gpt_tool_choice(mut out: std.bytes.Bytes, choice_opt: Option<std.json.DocNode>) -> Result<(), str> {
+    let .Some(choice) = choice_opt else { return .Ok(()) }
+    if node_str_eq(choice, "auto") || node_str_eq(choice, "none") || node_str_eq(choice, "required") {
+        let .Some(cb) = node_str_bytes(choice) else { return .Err("Invalid ChatGPT tool choice") }
+        out.push_str(",\"tool_choice\":")
+        push_json_str(mut out, cb)
+        return .Ok(())
+    }
+    if choice.kind() != .Object || !field_str_eq(choice, "type", "function") {
+        return .Err("Invalid ChatGPT tool choice")
+    }
+    let .Some(func) = choice.get("function") else { return .Err("Invalid ChatGPT tool choice") }
+    if func.kind() != .Object { return .Err("Invalid ChatGPT tool choice") }
+    let .Some(name_node) = func.get("name") else { return .Err("Invalid ChatGPT tool choice") }
+    let .Some(name_bytes) = node_str_bytes(name_node) else { return .Err("Invalid ChatGPT tool choice") }
+    if name_bytes.len == 0 { return .Err("Invalid ChatGPT tool choice") }
+    out.push_str(",\"tool_choice\":{\"type\":\"function\",\"name\":")
+    push_json_str(mut out, name_bytes)
+    out.push_byte('}')
+    .Ok(())
+}
+
+priv fn is_gpt_reasoning_effort(b: [u8]) -> bool {
+    bytes_eq(b, "none") || bytes_eq(b, "minimal") || bytes_eq(b, "low") ||
+        bytes_eq(b, "medium") || bytes_eq(b, "high") || bytes_eq(b, "xhigh") ||
+        bytes_eq(b, "max")
+}
+
+// As in Go, every ChatGPT turn asks for reasoning summaries. The effort is left
+// out when neither the request nor the model selects one.
+priv fn push_gpt_reasoning(
+    mut out: std.bytes.Bytes,
+    model_effort: Option<str>,
+    explicit_opt: Option<std.json.DocNode>,
+) -> Result<(), str> {
+    let effort: Option<str> = if model_effort is .Some(e) { .Some(e.clone()) } else { .None }
+    if explicit_opt is .Some(ev) && !node_str_eq(ev, "") {
+        let .Some(eb) = node_str_bytes(ev) else { return .Err("Invalid ChatGPT reasoning effort") }
+        if !is_gpt_reasoning_effort(eb) { return .Err("Invalid ChatGPT reasoning effort") }
+        let s = std.text.from_utf8_slice(eb) catch { _ => return .Err("Invalid ChatGPT reasoning effort") }
+        effort = .Some(s.clone())
+    }
+    out.push_str(",\"reasoning\":{")
+    if effort is .Some(ef) {
+        out.push_str("\"effort\":")
+        push_json_str(mut out, ef)
+        out.push_str(",\"summary\":\"auto\"}")
+    } else {
+        out.push_str("\"summary\":\"auto\"}")
+    }
+    .Ok(())
+}
+
+priv fn push_gpt_speed(mut out: std.bytes.Bytes, body: std.json.DocNode) -> Result<(), str> {
+    let .Some(tier) = body.get("service_tier") else { return .Ok(()) }
+    if node_str_eq(tier, "") { return .Ok(()) }
+    if node_str_eq(tier, "priority") {
+        out.push_str(",\"service_tier\":\"priority\"")
+        return .Ok(())
+    }
+    if node_str_eq(tier, "ultrafast") {
+        out.push_str(",\"service_tier\":\"ultrafast\"")
+        return .Ok(())
+    }
+    .Err("Cannot build ChatGPT request")
+}
+
+pub fn encode_gpt_request(body: std.json.DocNode) -> Result<std.bytes.Bytes, str> {
+    if body.kind() != .Object { return .Err("Invalid ChatGPT request") }
+    let .Some(model_node) = body.get("model") else { return .Err("Invalid ChatGPT request") }
+    let .Some(name_bytes) = node_str_bytes(model_node) else { return .Err("Invalid ChatGPT request") }
+    let .Some(messages) = body.get("messages") else { return .Err("Invalid ChatGPT request") }
+    if name_bytes.len == 0 || messages.kind() != .Array {
+        return .Err("Invalid ChatGPT request")
+    }
+
+    let model = parse_gpt_model(name_bytes)?
+    let input = encode_input(messages, false, 0)?
+    let defs = body.get("tools")
+    let search = node_is_true(body.get("term_native_search"))
+    let tools_opt: Option<EncodedTools> = if defs.is_some() || search {
+        let ws: Option<str> = if search { .Some("web_search".clone()) } else { .None }
+        .Some(encode_tools(defs, false, ws)?)
+    } else {
+        .None
+    }
+
+    // Build an allowlisted envelope, not a copy of the Chat Completions body.
+    // The ChatGPT backend does not use sampling, token caps, or cache controls here.
+    // System text travels as developer input items: top-level instructions are
+    // billed uncached, so Go never sends them to this backend.
+    let cap = input.json.len() + 256
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"model\":")
+    push_json_str(mut out, model.model)
+    out.push_str(",\"input\":")
+    out.push_bytes(input.json.view_of())
+    out.push_str(",\"include\":[\"reasoning.encrypted_content\"],\"stream\":true,\"store\":false")
+
+    if tools_opt is .Some(t) && t.count > 0 {
+        out.push_str(",\"tools\":")
+        out.push_bytes(t.json.view_of())
+    }
+    push_gpt_tool_choice(mut out, body.get("tool_choice"))?
+    push_gpt_reasoning(mut out, model.effort, body.get("reasoning_effort"))?
+    push_gpt_speed(mut out, body)?
+    if node_is_true(body.get("parallel_tool_calls")) {
+        out.push_str(",\"parallel_tool_calls\":true")
+    }
+    out.push_byte('}')
+    .Ok(move out)
+}
+
+// Writes '+' + JSON on success or '-' + error message on failure.
+// Returns 1 + payload_len (if > out.len, out is untouched and caller retries).
+@export("term_gpt_request")
+pub fn gpt_request_ffi(body_json: [u8], mut out: [u8]) -> i64 {
+    let res: Result<std.bytes.Bytes, str> = match parse_json(body_json, true) {
+        .Some(doc) => encode_gpt_request(doc.root()),
+        .None => .Err("Invalid ChatGPT request"),
+    }
+    match res {
+        .Ok(wire) => {
+            let need = 1 + wire.len()
+            if need <= out.len {
+                out[0] = '+'
+                let v = wire.view_of()
+                for i in 0..v.len { out[1 + i] = v[i] }
+            }
+            need.to_i64()
+        },
+        .Err(err) => {
+            let eb: [u8] = err
+            let need = 1 + eb.len
+            if need <= out.len {
+                out[0] = '-'
+                for i in 0..eb.len { out[1 + i] = eb[i] }
+            }
+            need.to_i64()
+        },
+    }
+}
+
+// Full gpt_prepare in Blood: resets stream state, sets scoped_worker, parses and encodes
+// body directly to wire bytes, and records any gpt_request error into Stream.failure.
+// Returns 0 on failure (matching C gpt_prepare returning NULL); otherwise exact wire byte
+// length (writes into `out` if <= out.len, else leaves `out` untouched for caller retry).
+@export("term_gpt_prepare")
+pub fn gpt_prepare_ffi(
+    handle: u64,
+    scoped_worker: u32,
+    body_json: [u8],
+    body_is_null: u32,
+    mut out: [u8],
+) -> i64 {
+    if handle == 0 { return 0 }
+    let .Some(st) = std.hot.try_box_take<Stream>(handle) else { return 0 }
+    defer { let _ = std.hot.try_box_put(handle, move st) }
+
+    st.prepare_state(scoped_worker != 0)
+    if body_is_null != 0 || body_json.len > GPT_LIMIT { return 0 }
+    let .Some(doc) = parse_json(body_json, true) else { return 0 }
+    if doc.root().kind() != .Object { return 0 }
+    match encode_gpt_request(doc.root()) {
+        .Ok(wire) => {
+            let n = wire.len()
+            if n == 0 { return 0 }
+            if n <= out.len {
+                let v = wire.view_of()
+                for i in 0..n { out[i] = v[i] }
+            }
+            n.to_i64()
+        },
+        .Err(err) => {
+            st.fail_with(err)
+            0
+        },
+    }
+}

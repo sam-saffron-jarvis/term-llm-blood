@@ -1,0 +1,273 @@
+namespace providers.responses
+
+// Go's providerhttp.RetryableStatus and ChatGPT rate-limit parsing.
+// Provider text is read only for numbers and a plan name; it is never repeated.
+
+@repr(C) @derive(Copy)
+pub struct HttpHeaders {
+    pub retry_after_ms: u64 = 0
+    pub retry_after: u64 = 0
+    pub codex_reset: u64 = 0
+    pub primary_used: u32 = 0
+    pub secondary_used: u32 = 0
+}
+
+pub fn retryable_status(status: u32) -> bool {
+    status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)
+}
+
+// Saturate instead of wrapping a large server delay into an earlier retry.
+priv fn scaled(value: u64, unit: u64) -> u64 {
+    if value > std.u64.MAX / unit { std.u64.MAX } else { value * unit }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+// Match HTTP header name case-insensitively followed by ':', trim leading SP/HTAB
+// and trailing CR/LF/SP, require length < 128 (matching C char value[128]).
+priv fn header_value(line: [u8], name: str) -> Option<[u8]> from line {
+    let want: [u8] = name
+    if line.len <= want.len || line[want.len] != ':' { return .None }
+    for i in 0..want.len {
+        if ascii_lower_byte(line[i]) != ascii_lower_byte(want[i]) { return .None }
+    }
+    let start = want.len + 1
+    let end = line.len
+    while start < end && (line[start] == ' ' || line[start] == '\t') { start += 1 }
+    while end > start && (line[end - 1] == '\r' || line[end - 1] == '\n' || line[end - 1] == ' ') {
+        end -= 1
+    }
+    if end - start >= 128 { return .None }
+    .Some(line[start..end])
+}
+
+// A positive integer first token, as Go's ParseRetryAfterValue and C's strtoull read it.
+// Stops at embedded NUL (matching C string semantics) and saturates to u64::MAX on overflow.
+priv fn header_count(raw: [u8]) -> u64 {
+    let n = std.bytes.find_byte(raw, 0, raw.len, 0)
+    if n == 0 { return 0 }
+    let b0 = raw[0]
+    if b0 < '0' || b0 > '9' { return 0 }
+    let val: u64 = 0
+    let overflow = false
+    let i: u64 = 0
+    while i < n && raw[i] >= '0' && raw[i] <= '9' {
+        let d = (raw[i] - '0').to_u64()
+        if !overflow {
+            if val > (std.u64.MAX - d) / 10 {
+                overflow = true
+                val = std.u64.MAX
+            } else {
+                val = val * 10 + d
+            }
+        }
+        i += 1
+    }
+    if i < n {
+        let c = raw[i]
+        if c != ' ' && c != ',' && c != ';' && c != '.' { return 0 }
+    }
+    val
+}
+
+// Parse an HTTP-date (RFC 1123 IMF-fixdate, RFC 850, or ANSI C asctime) into Unix seconds.
+// Keeping all three RFC formats deliberately follows Go's http.ParseTime.
+priv fn parse_http_date_sec(raw: [u8], now_sec: i64) -> Option<i64> {
+    let n = std.bytes.find_byte(raw, 0, raw.len, 0)
+    if n == 0 { return .None }
+    let text = std.text.from_utf8_slice(raw[0..n]) catch { _ => return .None }
+    // Anchor RFC 850 2-digit years at now_sec when it fits in Timestamp (1677..2262).
+    let ts_opt = if now_sec >= -9_000_000_000 && now_sec <= 9_000_000_000 {
+        http.parse_date_at(text, std.time.Timestamp { ns: now_sec * 1_000_000_000 })
+    } else {
+        http.parse_date(text)
+    }
+    if ts_opt is .Some(ts) {
+        return .Some(ts.ns / 1_000_000_000)
+    }
+    // Fallback for valid IMF-fixdate years beyond std.time.Timestamp's 2262 ceiling.
+    parse_imf_far_future(raw[0..n])
+}
+
+priv fn parse_2digits(b: [u8], pos: u64) -> Option<u32> {
+    if pos + 2 > b.len { return .None }
+    let d0 = b[pos]
+    let d1 = b[pos + 1]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' { return .None }
+    .Some(((d0 - '0') * 10 + (d1 - '0')).to_u32())
+}
+
+priv fn parse_4digits(b: [u8], pos: u64) -> Option<i32> {
+    let hi = parse_2digits(b, pos)?
+    let lo = parse_2digits(b, pos + 2)?
+    .Some((hi * 100 + lo).to_i32())
+}
+
+priv fn parse_month_abbr(b: [u8], pos: u64) -> Option<u8> {
+    if pos + 3 > b.len { return .None }
+    let m = b[pos..pos + 3]
+    if bytes_eq(m, "Jan") { .Some(1) }
+    else if bytes_eq(m, "Feb") { .Some(2) }
+    else if bytes_eq(m, "Mar") { .Some(3) }
+    else if bytes_eq(m, "Apr") { .Some(4) }
+    else if bytes_eq(m, "May") { .Some(5) }
+    else if bytes_eq(m, "Jun") { .Some(6) }
+    else if bytes_eq(m, "Jul") { .Some(7) }
+    else if bytes_eq(m, "Aug") { .Some(8) }
+    else if bytes_eq(m, "Sep") { .Some(9) }
+    else if bytes_eq(m, "Oct") { .Some(10) }
+    else if bytes_eq(m, "Nov") { .Some(11) }
+    else if bytes_eq(m, "Dec") { .Some(12) }
+    else { .None }
+}
+
+// Parse "Day, DD Mon YYYY HH:MM:SS GMT" for any 4-digit year (e.g. > 2262).
+priv fn parse_imf_far_future(b: [u8]) -> Option<i64> {
+    if b.len != 29 { return .None }
+    if b[3] != ',' || b[4] != ' ' || b[7] != ' ' || b[11] != ' ' ||
+        b[16] != ' ' || b[19] != ':' || b[22] != ':' || !bytes_eq(b[25..29], " GMT") {
+        return .None
+    }
+    let day_u = parse_2digits(b, 5)?
+    let month_u = parse_month_abbr(b, 8)?
+    let year = parse_4digits(b, 12)?
+    let hour = parse_2digits(b, 17)?
+    let min = parse_2digits(b, 20)?
+    let sec = parse_2digits(b, 23)?
+    if day_u < 1 || day_u > 31 || hour > 23 || min > 59 || sec > 59 { return .None }
+    let month = std.time.Month.check(month_u)?
+    let day = std.time.Day.check(day_u.to_u8())?
+    let date = std.time.date(year, month, day) catch { _ => return .None }
+    let days = std.time.days_from_civil(date)
+    .Some(days * 86400 + hour.to_i64() * 3600 + min.to_i64() * 60 + sec.to_i64())
+}
+
+pub fn http_header(mut headers: HttpHeaders, line: [u8], now_sec: i64) {
+    if header_value(line, "Retry-After-Ms") is .Some(v) {
+        headers.retry_after_ms = header_count(v)
+    } else if header_value(line, "Retry-After") is .Some(v) {
+        headers.retry_after = scaled(header_count(v), 1000)
+        if headers.retry_after == 0 {
+            if parse_http_date_sec(v, now_sec) is .Some(when) && when > now_sec {
+                headers.retry_after = scaled((when - now_sec).to_u64(), 1000)
+            }
+        }
+    } else if header_value(line, "X-Codex-Primary-Reset-After-Seconds") is .Some(v) {
+        headers.codex_reset = scaled(header_count(v), 1000)
+    } else if header_value(line, "X-Codex-Primary-Used-Percent") is .Some(v) {
+        headers.primary_used = (header_count(v) % 1000).to_u32()
+    } else if header_value(line, "X-Codex-Secondary-Used-Percent") is .Some(v) {
+        headers.secondary_used = (header_count(v) % 1000).to_u32()
+    }
+}
+
+pub fn retry_after(headers: HttpHeaders, status: u32, body: [u8], now_sec: i64) -> u64 {
+    let hdr = if headers.retry_after_ms != 0 { headers.retry_after_ms } else { headers.retry_after }
+    if hdr != 0 || status != 429 { return hdr }
+    if headers.codex_reset != 0 { return headers.codex_reset }
+    let seconds: i64 = 0
+    let at: i64 = 0
+    if body.len > 0 {
+        if parse_json(body, false) is .Some(doc) {
+            if doc.root().get("error") is .Some(err) {
+                if err.get("resets_in_seconds") is .Some(v) {
+                    seconds = node_int(v) ?? 0
+                }
+                if err.get("resets_at") is .Some(v) {
+                    at = node_int(v) ?? 0
+                }
+            }
+        }
+    }
+    if seconds <= 0 && at > now_sec {
+        seconds = at - now_sec
+    }
+    if seconds > 0 { scaled(seconds.to_u64(), 1000) } else { 0 }
+}
+
+// Go's fallback: 1s doubling with jitter in [0.5, 1.5], capped at 30s.
+pub fn retry_backoff(attempt: u32, random: u32) -> u64 {
+    let shift: u64 = if attempt > 6 { 5 } else if attempt > 0 { (attempt - 1).to_u64() } else { 0 }
+    let base: u64 = 1000 << shift
+    let wait = base / 2 + base * (random.to_u64() % 1001) / 1000
+    if wait > 30000 { 30000 } else { wait }
+}
+
+// Go's formatDuration.
+pub fn format_duration(ms: u64) -> str {
+    let seconds = ms / 1000
+    if seconds < 60 {
+        "$seconds seconds"
+    } else if seconds < 3600 && seconds % 60 != 0 {
+        "${seconds / 60}m ${seconds % 60}s"
+    } else if seconds < 3600 {
+        "${seconds / 60} minutes"
+    } else if (seconds % 3600) / 60 != 0 {
+        "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+    } else {
+        "${seconds / 3600} hours"
+    }
+}
+
+priv fn valid_plan_name(s: [u8]) -> bool {
+    if s.len == 0 || s.len > 24 { return false }
+    for i in 0..s.len {
+        let c = s[i]
+        if !((c >= 'a' && c <= 'z') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 { return true }
+    std.bytes.find(haystack, 0, haystack.len, needle) < haystack.len
+}
+
+priv fn is_overloaded(err: std.json.DocNode) -> bool {
+    let needle: [u8] = "overloaded"
+    if err.get("code") is .Some(c) && node_str_bytes(c) is .Some(cb) && bytes_contains(cb, needle) {
+        return true
+    }
+    if err.get("type") is .Some(t) && node_str_bytes(t) is .Some(tb) && bytes_contains(tb, needle) {
+        return true
+    }
+    false
+}
+
+pub fn status_message(status: u32, headers: HttpHeaders, body: [u8], now_sec: i64) -> str {
+    let doc_opt: Option<std.json.Doc> = if body.len > 0 { parse_json(body, false) } else { .None }
+    let wait = retry_after(headers, status, body, now_sec)
+    let reset = format_duration(wait)
+
+    let overloaded = if doc_opt is .Some(doc) {
+        if doc.root().get("error") is .Some(err) { is_overloaded(err) } else { false }
+    } else { false }
+
+    if status == 529 || (status >= 400 && overloaded) {
+        return "ChatGPT is overloaded (HTTP $status). Try again shortly."
+    }
+    if status == 429 && wait != 0 {
+        let plan: str = ""
+        if doc_opt is .Some(doc) {
+            if doc.root().get("error") is .Some(err) {
+                if err.get("plan_type") is .Some(p) && node_str_bytes(p) is .Some(pb) && valid_plan_name(pb) {
+                    plan = p.as_str() ?? ""
+                }
+            }
+        }
+        let used = if headers.primary_used != 0 && headers.secondary_used != 0 {
+            " (usage: primary ${headers.primary_used}%, weekly ${headers.secondary_used}%)"
+        } else if headers.primary_used != 0 {
+            " (usage: primary ${headers.primary_used}%)"
+        } else if headers.secondary_used != 0 {
+            " (usage: weekly ${headers.secondary_used}%)"
+        } else {
+            ""
+        }
+        let plan_part = if !plan.is_empty() { ", $plan plan" } else { "" }
+        return "ChatGPT usage limit reached (HTTP 429$plan_part). Resets in $reset$used."
+    }
+    http_error(status)
+}

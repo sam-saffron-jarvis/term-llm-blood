@@ -1,0 +1,108 @@
+namespace providers.bedrock
+
+// Bedrock Messages request encoder (ported from bedrock/messages_encode.c).
+// Pure adapter with no provider config, bearer, URL or I/O: reuses
+// providers.anthropic's Messages encoder directly in Blood.
+
+priv fn is_missing(opt: Option<std.json.DocNode>) -> bool {
+    match opt {
+        .None => true,
+        .Some(n) => n.kind() == .Null,
+    }
+}
+
+// Compute the Anthropic leaf model ID without letting the codec reinterpret
+// ARNs (which contain '/'). Matches strstr(model, "anthropic.claude-") + !strchr(model, '/').
+priv fn bedrock_leaf_model(id: [u8]) -> [u8] from id {
+    if std.bytes.find_byte(id, 0, id.len, '/') < id.len {
+        return id
+    }
+    let needle: [u8] = "anthropic.claude-"
+    let at = std.bytes.find(id, 0, id.len, needle)
+    if at < id.len {
+        id[at + 10..id.len]
+    } else {
+        id
+    }
+}
+
+pub fn encode_messages_bytes(
+    body: [u8],
+    id: [u8],
+    engine_turn: u64,
+    output_limit: u64,
+) -> Option<std.bytes.Bytes> {
+    let limit_max = providers.responses.GPT_LIMIT
+    if body.len == 0 || body.len > limit_max || id.len == 0 || id.len > 256 ||
+        providers.responses.has_nul(id) || engine_turn > 1 {
+        return .None
+    }
+    if !providers.anthropic.is_valid_model_id(id) { return .None }
+
+    let .Some(doc) = providers.responses.parse_json(body, true) else { return .None }
+    let source = doc.root()
+    if source.kind() != .Object { return .None }
+
+    let leaf = bedrock_leaf_model(id)
+
+    let has_choice = source.get("tool_choice").is_some()
+    let has_tools = match source.get("tools") {
+        .Some(tn) => tn.kind() == .Array && tn.len() > 0,
+        .None => false,
+    }
+    let force_parallel = engine_turn != 0 && !has_choice && has_tools
+
+    let max_tokens_opt = source.get("max_tokens")
+    let completion_opt = source.get("max_completion_tokens")
+    let completion_present = !is_missing(completion_opt)
+    let eff_limit = if completion_present { completion_opt } else { max_tokens_opt }
+    if !is_missing(eff_limit) {
+        let .Some(ln) = eff_limit else { return .None }
+        let .Some(iv) = providers.responses.node_int(ln) else { return .None }
+        if iv < 0 { return .None }
+    }
+    let drop_max_tokens = if completion_present {
+        match completion_opt {
+            .Some(cn) => match providers.responses.node_int(cn) {
+                .Some(iv) => iv == 0,
+                .None => false,
+            },
+            .None => false,
+        }
+    } else {
+        false
+    }
+
+    let opts = providers.anthropic.EncodeOptions {
+        has_model_override: true,
+        force_parallel_tool_calls: force_parallel,
+        drop_max_tokens: drop_max_tokens,
+        bedrock_mode: true,
+        bedrock_output_limit: output_limit,
+    }
+    let .Some(encoded) = providers.anthropic.encode_request_with_doc(source, leaf, opts) else {
+        return .None
+    }
+    if encoded.len() > limit_max { return .None }
+    .Some(move encoded)
+}
+
+// Writes encoded Bedrock Messages JSON to `out` if it fits and returns total
+// byte length (matching jansson json_dumpb), or 0 on error / size > GPT_LIMIT.
+@export("term_bedrock_messages_encode")
+pub fn encode_messages_into(
+    body: [u8],
+    id: [u8],
+    engine_turn: u64,
+    output_limit: u64,
+    mut out: [u8],
+) -> u64 {
+    let .Some(encoded) = encode_messages_bytes(body, id, engine_turn, output_limit) else {
+        return 0
+    }
+    let bs = encoded.view_of()
+    if bs.len <= out.len {
+        for i in 0..bs.len { out[i] = bs[i] }
+    }
+    bs.len
+}

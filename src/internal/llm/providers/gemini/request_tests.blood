@@ -1,0 +1,111 @@
+namespace providers.gemini
+
+// Committed unit tests for Gemini request encoding and delegated thinkingConfig.
+// All assertions compare against literal expected JSON bytes.
+
+priv fn encode_str(body: str, thinking: str = "") -> Option<str> {
+    let .Some(b) = encode_request(body, thinking) else { return .None }
+    let s = b.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(move s)
+}
+
+test "gemini contents, systemInstruction, images, parallel tool calls, and thoughtSignature" {
+    // System + developer -> systemInstruction; user image with underscore subtype; parallel calls + reversed tool results.
+    let req = r#"{"messages":[{"role":"system","content":"sys"},{"role":"developer","content":[{"type":"text","text":"dev"}]},{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/x_1.2-3;base64,AA=="}}]},{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"a","thoughtSignature":"sigA","function":{"name":"f1","arguments":"{\"k\":1}"}},{"type":"function","id":"b","thought_signature":"sigB","function":{"name":"f2","arguments":""}}]},{"role":"tool","tool_call_id":"b","thought_signature":"rsigB","content":"okB"},{"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"ok"},{"type":"text","text":"A"}]}]}"#
+    assert encode_str(req) ==
+        .Some(r#"{"contents":[{"role":"user","parts":[{"text":"hi"},{"inlineData":{"mimeType":"image/x_1.2-3","data":"AA=="}}]},{"role":"model","parts":[{"functionCall":{"id":"a","name":"f1","args":{"k":1}},"thoughtSignature":"sigA"},{"functionCall":{"id":"b","name":"f2","args":{}},"thoughtSignature":"sigB"}]},{"role":"user","parts":[{"functionResponse":{"id":"b","name":"f2","response":{"output":"okB"}},"thoughtSignature":"rsigB"},{"functionResponse":{"id":"a","name":"f1","response":{"output":"okA"}}}]}],"systemInstruction":{"parts":[{"text":"sys"},{"text":"dev"}]}}"#)
+
+    // Explicit thoughtSignature: null does NOT fall back to thought_signature.
+    let req_null_sig = r#"{"messages":[{"role":"assistant","tool_calls":[{"type":"function","id":"1","thoughtSignature":null,"thought_signature":"ignored","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"1","content":""}]}"#
+    assert encode_str(req_null_sig) ==
+        .Some(r#"{"contents":[{"role":"model","parts":[{"functionCall":{"id":"1","name":"f","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"id":"1","name":"f","response":{"output":""}}}]}]}"#)
+}
+
+test "gemini tools, generationConfig, native search, and delegated thinking key order" {
+    // No declarations + generationConfig + native search + thinking -> contents, generationConfig (with thinkingConfig), tools.
+    assert encode_str(
+        r#"{"messages":[{"role":"user","content":"hi"}],"temperature":0.5,"top_p":1e-5,"max_completion_tokens":100,"stop":"END","term_native_search":true}"#,
+        r#"{"thinkingBudget":1024}"#,
+    ) == .Some(r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"temperature":0.5,"topP":1e-5,"maxOutputTokens":100,"stopSequences":["END"],"thinkingConfig":{"thinkingBudget":1024}},"tools":[{"googleSearch":{}}]}"#)
+
+    // No declarations + no generationConfig + native search + thinking -> contents, tools, generationConfig.
+    assert encode_str(
+        r#"{"messages":[{"role":"user","content":"hi"}],"term_native_search":true}"#,
+        r#"{"thinkingLevel":"HIGH"}"#,
+    ) == .Some(r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"googleSearch":{}}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}"#)
+
+    // Declarations + native search + named tool_choice -> googleSearch prepended to tools, includeServerSideToolInvocations added to toolConfig.
+    assert encode_str(
+        r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","description":"","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"f"}},"term_native_search":true}"#,
+        r#"{"thinkingBudget":-1}"#,
+    ) == .Some(r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"tools":[{"googleSearch":{}},{"functionDeclarations":[{"name":"f","description":"","parametersJsonSchema":{"type":"object"}}]}],"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["f"]},"includeServerSideToolInvocations":true},"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}"#)
+}
+
+test "gemini rejections, depth cap, thinking validation, and short-buffer contract" {
+    let bads = [
+        "",
+        "[]",
+        r#"{"messages":[]}"#,
+        // Unpaired tool call
+        r#"{"messages":[{"role":"assistant","tool_calls":[{"type":"function","id":"1","function":{"name":"f","arguments":"{}"}}]}]}"#,
+        // Duplicate tool call id
+        r#"{"messages":[{"role":"assistant","tool_calls":[{"type":"function","id":"1","function":{"name":"f","arguments":"{}"}},{"type":"function","id":"1","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"1","content":"x"}]}"#,
+        // Image in system/assistant or '+' in mime subtype
+        r#"{"messages":[{"role":"system","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},{"role":"user","content":"hi"}]}"#,
+        r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/svg+xml;base64,AAAA"}}]}]}"#,
+        // Out of range generation params / stop / max_completion_tokens=0 (no fallback!)
+        r#"{"messages":[{"role":"user","content":"hi"}],"temperature":2.1}"#,
+        r#"{"messages":[{"role":"user","content":"hi"}],"top_p":1.1}"#,
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0,"max_tokens":10}"#,
+        r#"{"messages":[{"role":"user","content":"hi"}],"stop":""}"#,
+        r#"{"messages":[{"role":"user","content":"hi"}],"stop":["a","b","c","d","e","f"]}"#,
+        // Required choice with 0 tools or unknown named tool
+        r#"{"messages":[{"role":"user","content":"hi"}],"tools":[],"tool_choice":"required"}"#,
+        r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}"#,
+        // Duplicate keys & embedded NUL
+        r#"{"messages":[{"role":"user","content":"hi"}],"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"messages":[{"role":"user","content":"a\u0000b"}]}"#,
+    ]
+    for bad in bads {
+        assert encode_str(bad).is_none()
+    }
+
+    // Invalid delegated thinking configs rejected.
+    let ok_body = r#"{"messages":[{"role":"user","content":"hi"}]}"#
+    for bad_think in [
+        "{}",
+        "[]",
+        "not json",
+        r#"{"thinkingBudget":-2}"#,
+        r#"{"thinkingBudget":2147483648}"#,
+        r#"{"thinkingBudget":1.0}"#,
+        r#"{"thinkingLevel":"low"}"#,
+        r#"{"thinkingLevel":"NONE"}"#,
+        r#"{"thinkingBudget":0,"extra":1}"#,
+        r#"{"thinkingBudget":0,"thinkingBudget":1}"#,
+    ] {
+        assert encode_str(ok_body, bad_think).is_none()
+    }
+
+    // Depth 64 passes, depth 65 fails.
+    let d64 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"x\":"
+    d64.push("[".repeat(63))
+    d64.push("1")
+    d64.push("]".repeat(63))
+    d64.push("}")
+    assert encode_str(d64).is_some()
+
+    let d65 = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"x\":"
+    d65.push("[".repeat(64))
+    d65.push("1")
+    d65.push("]".repeat(64))
+    d65.push("}")
+    assert encode_str(d65).is_none()
+
+    // Short buffer returns -2 with required length on both exports.
+    let tiny = std.bytes.Bytes.zeroed(4)
+    let out_len: u64 = 0
+    assert native_encode_request(ok_body, mut tiny.slice_mut(0, 4), mut out_len) == -2 && out_len == 54
+    let out_len2: u64 = 0
+    assert native_delegated_body(ok_body, r#"{"thinkingLevel":"LOW"}"#, mut tiny.slice_mut(0, 4), mut out_len2) == -2 && out_len2 == 116
+}

@@ -1,0 +1,264 @@
+namespace providers.responses
+
+// Chat Completions message history projection to Responses API `input` items,
+// with optional inline encrypted reasoning replay attachment.
+
+pub struct EncodedInput {
+    pub json: std.bytes.Bytes
+    pub item_count: u64
+}
+
+@derive(Copy)
+pub enum InputError {
+    History,
+    Replay,
+}
+
+priv fn push_input_function_call(
+    mut out: std.bytes.Bytes,
+    mut wrote: bool,
+    mut item_count: u64,
+    replay_opt: Option<view ReplayState>,
+    mut matched_replay: u64,
+    call_id_bytes: [u8],
+    name_bytes: [u8],
+    args_bytes: [u8],
+) -> bool {
+    let matched: Option<view ReplayRecord> = if replay_opt is .Some(st) {
+        let cid = std.text.from_utf8_slice(call_id_bytes) catch { _ => "" }
+        st.pairs.get_view_str(cid)
+    } else {
+        .None
+    }
+    if matched is .Some(rec) {
+        let fn_b: [u8] = rec.fn_name
+        let fa_b: [u8] = rec.fn_arguments
+        if !bytes_eq(name_bytes, fn_b) || !bytes_eq(args_bytes, fa_b) {
+            return false
+        }
+        for reason in rec.before {
+            if wrote { out.push_byte(',') }
+            out.push_str(reason)
+            wrote = true
+            item_count += 1
+        }
+        if wrote { out.push_byte(',') }
+        out.push_str("{\"type\":\"function_call\",\"call_id\":")
+        push_json_str(mut out, call_id_bytes)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, name_bytes)
+        out.push_str(",\"arguments\":")
+        push_json_str(mut out, args_bytes)
+        if !rec.id.is_empty() {
+            out.push_str(",\"id\":")
+            push_json_str(mut out, rec.id)
+        }
+        if !rec.status.is_empty() {
+            out.push_str(",\"status\":")
+            push_json_str(mut out, rec.status)
+        }
+        out.push_byte('}')
+        wrote = true
+        item_count += 1
+        matched_replay += 1
+    } else {
+        if wrote { out.push_byte(',') }
+        out.push_str("{\"type\":\"function_call\",\"call_id\":")
+        push_json_str(mut out, call_id_bytes)
+        out.push_str(",\"name\":")
+        push_json_str(mut out, name_bytes)
+        out.push_str(",\"arguments\":")
+        push_json_str(mut out, args_bytes)
+        out.push_byte('}')
+        wrote = true
+        item_count += 1
+    }
+    true
+}
+
+priv fn encode_input_with_replay(
+    messages: std.json.DocNode,
+    add_image_detail: bool,
+    replay_opt: Option<view ReplayState>,
+) -> Result<EncodedInput, InputError> {
+    if messages.kind() != .Array { return .Err(.History) }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let wrote = false
+    let item_count: u64 = 0
+    let matched_replay: u64 = 0
+    let pending: Map<str, bool> = Map.new()
+
+    let msgs = messages.elems()
+    while (msgs.next(messages)) is .Some(message) {
+        if message.kind() != .Object { return .Err(.History) }
+        let role_opt = message.get("role")
+        let content_opt = message.get("content")
+        let .Some(role_node) = role_opt else { return .Err(.History) }
+        let .Some(role_bytes) = node_str_bytes(role_node) else { return .Err(.History) }
+
+        if bytes_eq(role_bytes, "tool") {
+            let .Some(id_node) = message.get("tool_call_id") else { return .Err(.History) }
+            let .Some(id_bytes) = node_str_bytes(id_node) else { return .Err(.History) }
+            if id_bytes.len == 0 { return .Err(.History) }
+            let .Some(c_node) = content_opt else { return .Err(.History) }
+            let .Some(c_bytes) = node_str_bytes(c_node) else { return .Err(.History) }
+            let id_str = std.text.from_utf8_slice(id_bytes) catch { _ => return .Err(.History) }
+            if pending.remove(id_str).is_none() { return .Err(.History) }
+            if wrote { out.push_byte(',') }
+            out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+            push_json_str(mut out, id_bytes)
+            out.push_str(",\"output\":")
+            push_json_str(mut out, c_bytes)
+            out.push_byte('}')
+            wrote = true
+            item_count += 1
+            continue
+        }
+
+        // The Chat Completions history builder emits each set of tool results
+        // immediately after its assistant turn. Never send an unpaired set.
+        if !pending.is_empty() { return .Err(.History) }
+        let assistant = bytes_eq(role_bytes, "assistant")
+        let is_user = bytes_eq(role_bytes, "user")
+        let wire_role = if assistant {
+            "assistant"
+        } else if is_user {
+            "user"
+        } else if bytes_eq(role_bytes, "system") || bytes_eq(role_bytes, "developer") {
+            "developer"
+        } else {
+            return .Err(.History)
+        }
+
+        // Only the local attachment adapter emits user content arrays.
+        if is_user && content_opt is .Some(c_arr) && c_arr.kind() == .Array {
+            if wrote { out.push_byte(',') }
+            out.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
+            let p_wrote = false
+            let parts = c_arr.elems()
+            while (parts.next(c_arr)) is .Some(part) {
+                if part.kind() != .Object || !field_str_eq(part, "type", "image_url") {
+                    return .Err(.History)
+                }
+                let .Some(iu) = part.get("image_url") else { return .Err(.History) }
+                if iu.kind() != .Object { return .Err(.History) }
+                let .Some(url_node) = iu.get("url") else { return .Err(.History) }
+                let .Some(url_bytes) = node_str_bytes(url_node) else { return .Err(.History) }
+                if url_bytes.len < 11 || !bytes_eq(url_bytes[0..11], "data:image/") {
+                    return .Err(.History)
+                }
+                if p_wrote { out.push_byte(',') }
+                out.push_str("{\"type\":\"input_image\",\"image_url\":")
+                push_json_str(mut out, url_bytes)
+                if add_image_detail {
+                    out.push_str(",\"detail\":\"auto\"")
+                }
+                out.push_byte('}')
+                p_wrote = true
+            }
+            out.push_str("]}")
+            wrote = true
+            item_count += 1
+            continue
+        }
+
+        // Only visible text is projected, even when reasoning_content exists.
+        if content_opt is .Some(c_node) {
+            if c_node.kind() == .Str {
+                let .Some(cb) = node_str_bytes(c_node) else { return .Err(.History) }
+                if cb.len > 0 {
+                    if wrote { out.push_byte(',') }
+                    out.push_str("{\"type\":\"message\",\"role\":")
+                    push_json_str(mut out, wire_role)
+                    out.push_str(",\"content\":")
+                    push_json_str(mut out, cb)
+                    out.push_byte('}')
+                    wrote = true
+                    item_count += 1
+                }
+            } else if !(assistant && c_node.kind() == .Null) {
+                return .Err(.History)
+            }
+        } else if !assistant {
+            return .Err(.History)
+        }
+
+        if !assistant { continue }
+
+        let calls_opt = message.get("tool_calls")
+        let .Some(calls_node) = calls_opt else { continue }
+        if calls_node.kind() == .Null { continue }
+        if calls_node.kind() != .Array { return .Err(.History) }
+
+        let calls = calls_node.elems()
+        while (calls.next(calls_node)) is .Some(call) {
+            if call.kind() != .Object || !field_str_eq(call, "type", "function") {
+                return .Err(.History)
+            }
+            let .Some(id_node) = call.get("id") else { return .Err(.History) }
+            let .Some(id_bytes) = node_str_bytes(id_node) else { return .Err(.History) }
+            if id_bytes.len == 0 { return .Err(.History) }
+            let .Some(func_node) = call.get("function") else { return .Err(.History) }
+            if func_node.kind() != .Object { return .Err(.History) }
+            let .Some(name_node) = func_node.get("name") else { return .Err(.History) }
+            let .Some(name_bytes) = node_str_bytes(name_node) else { return .Err(.History) }
+            if name_bytes.len == 0 { return .Err(.History) }
+            let .Some(args_node) = func_node.get("arguments") else { return .Err(.History) }
+            let .Some(args_bytes) = node_str_bytes(args_node) else { return .Err(.History) }
+
+            let id_str = std.text.from_utf8_slice(id_bytes) catch { _ => return .Err(.History) }
+            if pending.contains_str(id_str) { return .Err(.History) }
+            let _ = pending.insert(id_str.clone(), true)
+
+            if !push_input_function_call(
+                mut out, mut wrote, mut item_count, replay_opt, mut matched_replay,
+                id_bytes, name_bytes, args_bytes,
+            ) {
+                return .Err(.Replay)
+            }
+        }
+    }
+
+    if !pending.is_empty() { return .Err(.History) }
+    if replay_opt is .Some(st) {
+        if !st.pairs.is_empty() && matched_replay != st.pairs.len() {
+            return .Err(.Replay)
+        }
+    }
+    out.push_byte(']')
+    .Ok(EncodedInput { json: move out, item_count: item_count })
+}
+
+pub fn encode_input_detailed(
+    messages: std.json.DocNode,
+    add_image_detail: bool,
+    replay_handle: u64,
+) -> Result<EncodedInput, InputError> {
+    if replay_handle == 0 {
+        return encode_input_with_replay(messages, add_image_detail, .None)
+    }
+    match std.hot.try_box_take<ReplayState>(replay_handle) {
+        .Some(st) => {
+            defer { let _ = std.hot.try_box_put(replay_handle, move st) }
+            if st.pairs.is_empty() {
+                encode_input_with_replay(messages, add_image_detail, .None)
+            } else {
+                encode_input_with_replay(messages, add_image_detail, .Some(st))
+            }
+        },
+        .None => .Err(.Replay),
+    }
+}
+
+pub fn encode_input(
+    messages: std.json.DocNode,
+    add_image_detail: bool,
+    replay_handle: u64,
+) -> Result<EncodedInput, str> {
+    match encode_input_detailed(messages, add_image_detail, replay_handle) {
+        .Ok(v) => .Ok(move v),
+        .Err(_) => .Err("Invalid ChatGPT message history"),
+    }
+}

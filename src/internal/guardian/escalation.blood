@@ -51,3 +51,183 @@ priv fn escalate(using: Classifier, trace: Trace, second: Second) -> str needs {
         .Err(_) => "",
     }
 }
+
+// Escalation log path selection, UTC record assembly, strict JSON verification,
+// and warn-once message formatting (ported from escalation.c). The safe POSIX
+// O_NOFOLLOW|O_NONBLOCK|O_APPEND|0600 single-write append stays in io.c.
+
+priv enum EscalationTarget {
+    Off,
+    Path { path: str },
+    Error { reason: str },
+}
+
+priv fn escalation_location(configured: str, home: str, xdg_data_home: str, path_max: u64) -> EscalationTarget {
+    let start = trim_ascii_space(configured)
+    if start.len() == 3 && ascii_ieq(start, "off") { return EscalationTarget.Off }
+
+    let path = ""
+    if start.is_empty() {
+        let data = skip_leading_ascii_space(xdg_data_home)
+        if data.starts_with("/") {
+            path = "$data/term-llm/guardian/escalations.jsonl"
+        } else if home.starts_with("/") {
+            path = "$home/.local/share/term-llm/guardian/escalations.jsonl"
+        } else {
+            return EscalationTarget.Error { reason: "cannot determine home directory" }
+        }
+    } else if start.starts_with("~") {
+        if (start.len() == 1 || start.byte(1) == '/') && home.starts_with("/") {
+            path = "$home${start[1..start.len()]}"
+        } else {
+            return EscalationTarget.Error { reason: "cannot expand ~" }
+        }
+    } else if start.starts_with("/") {
+        path = move start
+    } else {
+        return EscalationTarget.Error { reason: "guardian.fallback.log_path must be absolute" }
+    }
+
+    if path_max == 0 || path.len() >= path_max {
+        return EscalationTarget.Error { reason: "path is too long" }
+    }
+    EscalationTarget.Path { path: move path }
+}
+
+priv fn push_2d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(('0' + (v / 10) % 10).to_u8())
+    out.push_byte(('0' + v % 10).to_u8())
+}
+
+priv fn push_4d(mut out: std.bytes.Bytes, v: i32) {
+    let n = if v < 0 { 0 - v } else { v }
+    if v < 0 { out.push_byte('-') }
+    let u = n.to_u64()
+    out.push_byte(('0' + (u / 1000) % 10).to_u8())
+    out.push_byte(('0' + (u / 100) % 10).to_u8())
+    out.push_byte(('0' + (u / 10) % 10).to_u8())
+    out.push_byte(('0' + u % 10).to_u8())
+}
+
+// Formats a Unix timestamp (seconds) as UTC %Y-%m-%dT%H:%M:%SZ matching gmtime_r + strftime.
+priv fn format_utc_stamp(unix_sec: i64) -> Option<str> {
+    let secs_per_day: i64 = 86400
+    let days = unix_sec / secs_per_day
+    let rem = unix_sec % secs_per_day
+    if rem < 0 {
+        rem += secs_per_day
+        days -= 1
+    }
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY { return .None }
+    let date = std.time.civil_from_days(days)
+    if date.year < 0 || date.year > 9999 { return .None }
+    let urem = rem.to_u64()
+    let hour = urem / 3600
+    let minute = (urem % 3600) / 60
+    let second = urem % 60
+    let out = std.bytes.Bytes.with_capacity(20)
+    push_4d(mut out, date.year)
+    out.push_byte('-')
+    push_2d(mut out, date.month.to_u64())
+    out.push_byte('-')
+    push_2d(mut out, date.day.to_u64())
+    out.push_byte('T')
+    push_2d(mut out, hour)
+    out.push_byte(':')
+    push_2d(mut out, minute)
+    out.push_byte(':')
+    push_2d(mut out, second)
+    out.push_byte('Z')
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move text)
+}
+
+priv fn append_error_message(code: i32) -> str {
+    match code {
+        1 => "create directory failed",
+        2 => "not a regular file",
+        3 => "inspect path failed",
+        4 => "open failed",
+        5 => "write failed",
+        6 => "close failed",
+        _ => "write failed",
+    }
+}
+
+priv struct EscalationOutcome {
+    reply: str,
+    warned_now: bool,
+}
+
+// Runs escalation logging logic, calling `append_fn(path, line)` which returns
+// 0 on success or 1..6 for the matching append failure.
+priv fn log_escalation_with(
+    configured: str,
+    fields: str,
+    home: str,
+    xdg_data_home: str,
+    unix_sec: i64,
+    path_max: u64,
+    already_warned: bool,
+    append_fn: (str, str) -> i32,
+) -> EscalationOutcome {
+    let why = ""
+    let path = ""
+    match escalation_location(configured, home, xdg_data_home, path_max) {
+        .Off => return EscalationOutcome { reply: "ok", warned_now: false },
+        .Error { reason } => why = move reason,
+        .Path { path: resolved } => path = move resolved,
+    }
+    let line = ""
+    if why.is_empty() {
+        match format_utc_stamp(unix_sec) {
+            .None => why = "clock unavailable",
+            .Some(stamp) => {
+                line = "{\"schema_version\":1,\"timestamp\":\"$stamp\",$fields}\n"
+                let check = try json_parse_strict(line, true, false)
+                if check.is_err() { why = "encode record failed" }
+            },
+        }
+    }
+    if why.is_empty() {
+        let rc = append_fn(path, line)
+        if rc != 0 { why = append_error_message(rc) }
+    }
+    if why.is_empty() || already_warned {
+        return EscalationOutcome { reply: "ok", warned_now: false }
+    }
+    EscalationOutcome { reply: "warning: guardian: escalation log: $why", warned_now: true }
+}
+
+test "escalation log resolves paths, validates JSONL strictly, and warns once" {
+    assert escalation_location("  OfF\t", "/h", "", 1024) is .Off
+    assert escalation_location("", "/h", "  /xdg", 1024) is .Path { path } &&
+        path == "/xdg/term-llm/guardian/escalations.jsonl"
+    assert escalation_location("", "/h", "rel/xdg", 1024) is .Path { path } &&
+        path == "/h/.local/share/term-llm/guardian/escalations.jsonl"
+    assert escalation_location("", "", "", 1024) is .Error { reason } &&
+        reason == "cannot determine home directory"
+    assert escalation_location("~/logs/g.jsonl", "/h", "", 1024) is .Path { path } &&
+        path == "/h/logs/g.jsonl"
+    assert escalation_location("~user/g.jsonl", "/h", "", 1024) is .Error { reason } &&
+        reason == "cannot expand ~"
+    assert escalation_location("relative.jsonl", "/h", "", 1024) is .Error { reason } &&
+        reason == "guardian.fallback.log_path must be absolute"
+    assert escalation_location("/too/long", "/h", "", 9) is .Error { reason } &&
+        reason == "path is too long"
+
+    assert format_utc_stamp(0) == .Some("1970-01-01T00:00:00Z")
+    assert format_utc_stamp(1700000000) == .Some("2023-11-14T22:13:20Z")
+
+    // Invalid JSON fields (including duplicate keys!) fail with "encode record failed".
+    let bad_dup = log_escalation_with("/tmp/a.jsonl", r#""a":1,"a":2"#, "/h", "", 0, 1024, false) { _, _ => 0 }
+    assert bad_dup.reply == "warning: guardian: escalation log: encode record failed" && bad_dup.warned_now
+
+    // Second failure is suppressed when already_warned is true.
+    let quiet = log_escalation_with("/tmp/a.jsonl", r#""a":1"#, "/h", "", 0, 1024, true) { _, _ => 2 }
+    assert quiet.reply == "ok" && !quiet.warned_now
+
+    // Symlink / non-regular file error message preserved.
+    let nonreg = log_escalation_with("/tmp/a.jsonl", r#""a":1"#, "/h", "", 0, 1024, false) { _, _ => 2 }
+    assert nonreg.reply == "warning: guardian: escalation log: not a regular file" && nonreg.warned_now
+}

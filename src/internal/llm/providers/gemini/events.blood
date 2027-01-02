@@ -1,0 +1,324 @@
+namespace providers.gemini
+
+// Gemini streaming response event decoder.
+
+extern service OcNative {
+    fn call_index(fallback: u64) -> u64 = "term_oc_call_index"
+    fn save_signature(id: [u8], name: [u8], args: [u8], sig: [u8]) -> i32 = "term_oc_signature"
+}
+
+priv enum SeenCall {
+    Anonymous
+    Native { name: str, arguments: str }
+}
+
+pub struct State {
+    priv ids: Map<str, SeenCall> = Map.new()
+    pub last_signature: Option<str> = .None
+    pub length: bool = false
+    pub last_usage: Option<str> = .None
+}
+
+pub fn State.new() -> State {
+    State {}
+}
+
+pub fn State.reset(mut st: State) {
+    st.ids.clear()
+    st.last_signature = .None
+    st.length = false
+    st.last_usage = .None
+}
+
+priv fn gemini_str_bytes(opt: Option<std.json.DocNode>, limit: u64) -> Option<[u8]> from opt {
+    let .Some(n) = opt else { return .None }
+    let .Some(bs) = providers.responses.node_str_bytes(n) else { return .None }
+    if bs.len > limit || providers.responses.has_nul(bs) { return .None }
+    .Some(bs)
+}
+
+priv fn gemini_text(mut s: providers.responses.Stream, text_node: std.json.DocNode, thought: bool) -> bool {
+    let .Some(text) = gemini_str_bytes(.Some(text_node), providers.responses.GPT_LIMIT) else { return false }
+    if text.len == 0 { return true }
+    let used = if thought { s.reasoning_bytes } else { s.text_bytes }
+    if used > providers.responses.GPT_LIMIT - text.len { return false }
+    let delta = std.bytes.Bytes.with_capacity(text.len + 32)
+    delta.push_byte('{')
+    providers.responses.push_json_str(mut delta, if thought { "reasoning_content" } else { "content" })
+    delta.push_byte(':')
+    providers.responses.push_json_str(mut delta, text)
+    delta.push_byte('}')
+    let delta_str = delta.into_str() catch { _ => return false }
+    if !s.emit(delta_str, .None, .None) { return false }
+    if thought { s.reasoning_bytes += text.len } else { s.text_bytes += text.len }
+    true
+}
+
+priv fn gemini_call(
+    mut s: providers.responses.Stream,
+    call: std.json.DocNode,
+    signature: [u8],
+    next_index: u64 -> u64,
+    on_sig: ([u8], [u8], [u8], [u8]) -> bool,
+) -> bool {
+    if call.kind() != .Object { return false }
+    let .Some(name_b) = gemini_str_bytes(call.get("name"), 64) else { return false }
+    if name_b.len == 0 { return false }
+    let id_val = call.get("id")
+    let id_b: [u8] = if id_val.is_some() {
+        let .Some(ib) = gemini_str_bytes(id_val, 128) else { return false }
+        ib
+    } else {
+        []
+    }
+    let args_opt = call.get("args")
+    if args_opt is .Some(a) && a.kind() != .Object { return false }
+    if call.get("partialArgs") is .Some(p) && (p.kind() != .Array || p.len() != 0) { return false }
+    if call.get("willContinue") is .Some(c) && (c.kind() != .Bool || (c.as_bool() ?? true)) { return false }
+
+    let index = s.gemini.ids.len()
+    let native = id_b.len > 0
+    let id_str: str = if native {
+        std.text.from_utf8_slice(id_b) catch { _ => return false }
+    } else {
+        // Native IDs stay intact for function responses. Skip any already used ID.
+        let serial = next_index(index)
+        let candidate = "call_gemini_$serial"
+        let suffix: u64 = 1
+        while s.gemini.ids.contains_str(candidate) {
+            candidate = "call_gemini_${index}_${suffix}"
+            suffix += 1
+        }
+        move candidate
+    }
+
+    let previous = s.gemini.ids.get_view_str(id_str)
+    if previous.is_none() && index >= 65536 { return false }
+
+    let args_str: str = if args_opt is .Some(a) {
+        let dumped = providers.responses.dump_json_node(a, true)
+        if dumped.len() > providers.responses.GPT_LIMIT { return false }
+        dumped.into_str() catch { _ => return false }
+    } else {
+        "{}".clone()
+    }
+    let name_str = std.text.from_utf8_slice(name_b) catch { _ => return false }
+
+    if previous is .Some(prev) {
+        // Only a native ID identifies a replay; identical anonymous calls may be distinct.
+        return match prev {
+            .Anonymous => false,
+            .Native { name, arguments } => name == name_str && arguments == args_str,
+        }
+    }
+
+    if !on_sig(id_str, name_str, args_str, signature) { return false }
+    let entry = if native {
+        SeenCall.Native { name: name_str.clone(), arguments: args_str.clone() }
+    } else {
+        SeenCall.Anonymous
+    }
+    let _ = s.gemini.ids.insert(id_str.clone(), move entry)
+
+    let delta = std.bytes.Bytes.with_capacity(id_str.len() + name_str.len() + args_str.len() + 96)
+    delta.push_str("{\"tool_calls\":[{\"index\":")
+    delta.push_u64(index)
+    delta.push_str(",\"id\":")
+    providers.responses.push_json_str(mut delta, id_str)
+    delta.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    providers.responses.push_json_str(mut delta, name_str)
+    delta.push_str(",\"arguments\":")
+    providers.responses.push_json_str(mut delta, args_str)
+    delta.push_str("}}]}")
+    let delta_str = delta.into_str() catch { _ => return false }
+    s.emit(delta_str, .None, .None)
+}
+
+priv fn gemini_count(meta: std.json.DocNode, key: str) -> i64 {
+    let .Some(v) = meta.get(key) else { return 0 }
+    providers.responses.node_int(v) ?? -1
+}
+
+priv fn gemini_usage(meta: std.json.DocNode) -> Option<str> {
+    if meta.kind() != .Object { return .None }
+    let prompt = gemini_count(meta, "promptTokenCount")
+    let candidates = gemini_count(meta, "candidatesTokenCount")
+    let thoughts = gemini_count(meta, "thoughtsTokenCount")
+    let total = gemini_count(meta, "totalTokenCount")
+    let cached = gemini_count(meta, "cachedContentTokenCount")
+    if prompt < 0 || candidates < 0 || thoughts < 0 || total < 0 || cached < 0 ||
+        candidates > std.i64.MAX - thoughts {
+        return .None
+    }
+    let completion = candidates + thoughts
+    if meta.get("totalTokenCount").is_none() {
+        if prompt > std.i64.MAX - completion { return .None }
+        total = prompt + completion
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"total_tokens\":")
+    out.push_i64(total)
+    if meta.get("promptTokenCount").is_some() {
+        out.push_str(",\"prompt_tokens\":")
+        out.push_i64(prompt)
+    }
+    if meta.get("candidatesTokenCount").is_some() || meta.get("thoughtsTokenCount").is_some() {
+        out.push_str(",\"completion_tokens\":")
+        out.push_i64(completion)
+    }
+    if meta.get("cachedContentTokenCount").is_some() {
+        out.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+        out.push_i64(cached)
+        out.push_byte('}')
+    }
+    if meta.get("thoughtsTokenCount").is_some() {
+        out.push_str(",\"completion_tokens_details\":{\"reasoning_tokens\":")
+        out.push_i64(thoughts)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    let text = out.into_str() catch { _ => return .None }
+    .Some(move text)
+}
+
+priv fn gemini_fail(mut s: providers.responses.Stream) -> bool {
+    if s.error.is_none() { s.error = .Some("Gemini: invalid or unsuccessful response") }
+    s.failed = true
+    false
+}
+
+pub fn handle_event_with(
+    mut s: providers.responses.Stream,
+    event: std.json.DocNode,
+    next_index: u64 -> u64,
+    on_sig: ([u8], [u8], [u8], [u8]) -> bool,
+) -> bool {
+    if s.failed { return false }
+    if event.kind() != .Object { return gemini_fail(mut s) }
+    if event.get("error") is .Some(err) && err.kind() != .Null { return gemini_fail(mut s) }
+    if event.get("promptFeedback") is .Some(fb) && fb.kind() == .Object {
+        if fb.get("blockReason") is .Some(bv) {
+            let .Some(bb) = gemini_str_bytes(.Some(bv), 64) else { return gemini_fail(mut s) }
+            if bb.len > 0 && !providers.responses.bytes_eq(bb, "BLOCK_REASON_UNSPECIFIED") {
+                return gemini_fail(mut s)
+            }
+        }
+    }
+
+    let candidates_opt = event.get("candidates")
+    if candidates_opt is .Some(cands) && (cands.kind() != .Array || cands.len() > 1) {
+        return gemini_fail(mut s)
+    }
+    let candidate_opt: Option<std.json.DocNode> = if candidates_opt is .Some(cands) {
+        cands.at(0)
+    } else { .None }
+    if candidate_opt is .Some(cand) && cand.kind() != .Object {
+        return gemini_fail(mut s)
+    }
+    let reason_val: Option<std.json.DocNode> = if candidate_opt is .Some(cand) {
+        cand.get("finishReason")
+    } else { .None }
+    let reason_b: [u8] = if reason_val.is_some() {
+        let .Some(rb) = gemini_str_bytes(reason_val, 64) else { return gemini_fail(mut s) }
+        rb
+    } else { [] }
+    let stop = providers.responses.bytes_eq(reason_b, "STOP")
+    let length = providers.responses.bytes_eq(reason_b, "MAX_TOKENS")
+    if reason_b.len > 0 && !stop && !length &&
+        !providers.responses.bytes_eq(reason_b, "FINISH_REASON_UNSPECIFIED") {
+        return gemini_fail(mut s)
+    }
+
+    let usage_opt: Option<str> = if event.get("usageMetadata") is .Some(meta) {
+        let .Some(u) = gemini_usage(meta) else { return gemini_fail(mut s) }
+        .Some(move u)
+    } else { .None }
+
+    let content_opt: Option<std.json.DocNode> = if candidate_opt is .Some(cand) {
+        cand.get("content")
+    } else { .None }
+    if content_opt is .Some(c) && c.kind() != .Object { return gemini_fail(mut s) }
+    let parts_opt: Option<std.json.DocNode> = if content_opt is .Some(c) {
+        c.get("parts")
+    } else { .None }
+    if parts_opt is .Some(p) && p.kind() != .Array { return gemini_fail(mut s) }
+
+    if !s.completed {
+        if parts_opt is .Some(parts) {
+            let elems = parts.elems()
+            while (elems.next(parts)) is .Some(part) {
+                if part.kind() != .Object { return gemini_fail(mut s) }
+                let text_opt = part.get("text")
+                let thought_opt = part.get("thought")
+                let call_opt = part.get("functionCall")
+                let sig_opt = part.get("thoughtSignature")
+                let sig_b: [u8] = if sig_opt.is_some() {
+                    let .Some(sb) = gemini_str_bytes(sig_opt, providers.responses.GPT_LIMIT) else {
+                        return gemini_fail(mut s)
+                    }
+                    sb
+                } else { [] }
+                if thought_opt is .Some(th) && th.kind() != .Bool {
+                    return gemini_fail(mut s)
+                }
+                let is_thought = thought_opt is .Some(th) && (th.as_bool() ?? false)
+                if is_thought && sig_b.len > 0 {
+                    let sig_str = std.text.from_utf8_slice(sig_b) catch { _ => return gemini_fail(mut s) }
+                    s.gemini.last_signature = .Some(move sig_str)
+                }
+                let eff_sig: [u8] = if sig_b.len > 0 {
+                    sig_b
+                } else if s.gemini.last_signature is .Some(ls) {
+                    ls
+                } else {
+                    []
+                }
+                if text_opt is .Some(t) && !gemini_text(mut s, t, is_thought) {
+                    return gemini_fail(mut s)
+                }
+                if call_opt is .Some(c) && !gemini_call(mut s, c, eff_sig, next_index, on_sig) {
+                    return gemini_fail(mut s)
+                }
+            }
+        }
+    } else if stop || length {
+        // A repeated terminal frame may contain already-emitted parts.
+        if length != s.gemini.length { return gemini_fail(mut s) }
+    } else if parts_opt is .Some(parts) && parts.len() > 0 {
+        return gemini_fail(mut s)
+    }
+
+    let finish: Option<str> = .None
+    if !s.completed {
+        if length {
+            finish = .Some("length")
+            s.gemini.length = true
+        } else if stop {
+            finish = .Some(if s.gemini.ids.len() > 0 { "tool_calls" } else { "stop" })
+        }
+    }
+
+    // Usage is cumulative. A trailing usage-only frame may update the totals.
+    let changed = if usage_opt is .Some(u) {
+        if s.gemini.last_usage is .Some(prev) { u != prev } else { true }
+    } else { false }
+    if changed {
+        if usage_opt is .Some(u) { s.gemini.last_usage = .Some(u.clone()) }
+    }
+    if finish.is_some() || changed {
+        let emit_u: Option<str> = if changed { usage_opt } else { .None }
+        if !s.emit("{}", finish, emit_u) { return gemini_fail(mut s) }
+    }
+    if finish.is_some() { s.completed = true }
+    true
+}
+
+pub fn handle_event(mut s: providers.responses.Stream, event: std.json.DocNode) -> bool
+needs { OcNative } {
+    handle_event_with(
+        mut s,
+        event,
+        { fb => OcNative.call_index(fb) },
+        { id, name, args, sig => OcNative.save_signature(id, name, args, sig) == 0 },
+    )
+}

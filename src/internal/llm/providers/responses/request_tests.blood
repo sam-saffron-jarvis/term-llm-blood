@@ -1,0 +1,147 @@
+namespace providers.responses
+
+priv fn call_gpt_model_tagged(name: str) -> str {
+    match encode_gpt_model(name) {
+        .Ok(wire) => {
+            let s = wire.into_str() catch { _ => "" }
+            "+${s}"
+        },
+        .Err(err) => "-${err}",
+    }
+}
+
+priv fn call_gpt_request_tagged(body: str) -> str {
+    let res: Result<std.bytes.Bytes, str> = match parse_json(body, true) {
+        .Some(doc) => encode_gpt_request(doc.root()),
+        .None => .Err("Invalid ChatGPT request"),
+    }
+    match res {
+        .Ok(wire) => {
+            let s = wire.into_str() catch { _ => "" }
+            "+${s}"
+        },
+        .Err(err) => "-${err}",
+    }
+}
+
+priv fn call_provider_responses(body: str, entry: str, replay_handle: u64 = 0) -> Option<str> {
+    let .Some(wire) = provider_responses_request_checked(body, entry, replay_handle) else { return .None }
+    let s = wire.into_str() catch { _ => return .None }
+    .Some(move s)
+}
+
+test "gpt_model encodes exact JSON and preserves every validation error" {
+    assert call_gpt_model_tagged("gpt-6.2-sol-high") == "+{\"model\":\"gpt-6.2-sol\",\"reasoning\":{\"effort\":\"high\"}}"
+    assert call_gpt_model_tagged("GPT-6.2-SOL-low") == "+{\"model\":\"GPT-6.2-SOL\",\"reasoning\":{\"effort\":\"low\"}}"
+    assert call_gpt_model_tagged("gpt-6.2-sol-xhigh") == "+{\"model\":\"gpt-6.2-sol-xhigh\"}"
+    assert call_gpt_model_tagged("codex-auto-review-xhigh") == "+{\"model\":\"codex-auto-review\",\"reasoning\":{\"effort\":\"xhigh\"}}"
+    assert call_gpt_model_tagged("codex-auto-review-max") == "+{\"model\":\"codex-auto-review-max\"}"
+    assert call_gpt_model_tagged("gpt-6.3-astra-max") == "+{\"model\":\"gpt-6.3-astra\",\"reasoning\":{\"effort\":\"max\"}}"
+    assert call_gpt_model_tagged("gpt-5.6-luna-medium") == "+{\"model\":\"gpt-5.6-luna\",\"reasoning\":{\"effort\":\"medium\"}}"
+    assert call_gpt_model_tagged("gpt-4o") == "+{\"model\":\"gpt-4o\"}"
+
+    assert call_gpt_model_tagged("") == "-invalid ChatGPT model"
+    assert call_gpt_model_tagged("-bad") == "-invalid ChatGPT model"
+    assert call_gpt_model_tagged("bad/model") == "-invalid ChatGPT model"
+    assert call_gpt_model_tagged("bad model") == "-invalid ChatGPT model"
+
+    let m256 = "".clone()
+    for _ in 0..256 { m256.push("a") }
+    assert call_gpt_model_tagged(m256) == "+{\"model\":\"${m256}\"}"
+    let m257 = "${m256}a"
+    assert call_gpt_model_tagged(m257) == "-invalid ChatGPT model"
+
+    // Exercise the FFI wrapper directly too
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = gpt_model_ffi("gpt-6.2-sol-low", mut buf.slice_mut(0, 256))
+    assert n > 0 && buf.view_range(0, n.to_u64()).to_str()? == "+{\"model\":\"gpt-6.2-sol\",\"reasoning\":{\"effort\":\"low\"}}"
+}
+
+test "gpt_request preserves exact envelope, key order, tool history checks, and error strings" {
+    let body = "{\"model\":\"gpt-6.2-sol-low\",\"messages\":[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}},{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"pwd\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"/tmp\"},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"a\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ls\",\"description\":\"list\",\"strict\":true,\"parameters\":{\"type\":\"object\"}}}],\"term_native_search\":true,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"ls\"}},\"service_tier\":\"priority\",\"parallel_tool_calls\":true}"
+    let expected = "+{\"model\":\"gpt-6.2-sol\",\"input\":[{\"type\":\"message\",\"role\":\"developer\",\"content\":\"sys\"},{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"ls\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"pwd\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"/tmp\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"a\"}],\"include\":[\"reasoning.encrypted_content\"],\"stream\":true,\"store\":false,\"tools\":[{\"type\":\"web_search\"},{\"type\":\"function\",\"name\":\"ls\",\"parameters\":{\"type\":\"object\"},\"description\":\"list\",\"strict\":true}],\"tool_choice\":{\"type\":\"function\",\"name\":\"ls\"},\"reasoning\":{\"effort\":\"low\",\"summary\":\"auto\"},\"service_tier\":\"priority\",\"parallel_tool_calls\":true}"
+    assert call_gpt_request_tagged(body) == expected
+
+    // User image attachment projection
+    let img_req = "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA\"}}]}]}"
+    assert call_gpt_request_tagged(img_req) ==
+        "+{\"model\":\"gpt-4o\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA\"}]}],\"include\":[\"reasoning.encrypted_content\"],\"stream\":true,\"store\":false,\"reasoning\":{\"summary\":\"auto\"}}"
+
+    // Exact error strings for every failure mode
+    assert call_gpt_request_tagged("{}") == "-Invalid ChatGPT request"
+    assert call_gpt_request_tagged("{\"model\":\"bad/model\",\"messages\":[]}") == "-invalid ChatGPT model"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"y\"}]}") == "-Invalid ChatGPT message history"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]}") == "-Invalid ChatGPT message history"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"tools\":null}") == "-invalid ChatGPT tools array"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"tools\":[{\"type\":\"other\"}]}") == "-unsupported ChatGPT tool type"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bad name\",\"parameters\":{}}}]}") == "-invalid ChatGPT function definition"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ok\",\"parameters\":[]}}]}") == "-invalid ChatGPT function parameters schema"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"dup\",\"parameters\":{}}},{\"type\":\"function\",\"function\":{\"name\":\"dup\",\"parameters\":{}}}]}") == "-duplicate ChatGPT function name"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"tool_choice\":null}") == "-Invalid ChatGPT tool choice"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"reasoning_effort\":\"bogus\"}") == "-Invalid ChatGPT reasoning effort"
+    assert call_gpt_request_tagged("{\"model\":\"gpt-4o\",\"messages\":[],\"service_tier\":\"fast\"}") == "-Cannot build ChatGPT request"
+}
+
+test "gpt_prepare records request error in Stream.failure but leaves invalid JSON silent" {
+    let h = gpt_open_ffi()
+    assert h != 0
+    defer { gpt_drop_ffi(h) }
+
+    provide { providers.gemini.OcNative } {
+        let out = std.bytes.Bytes.zeroed(4096)
+        let drain_buf = std.bytes.Bytes.zeroed(4096)
+        // Invalid JSON -> 0 and no failure recorded
+        assert gpt_prepare_ffi(h, 1, "{bad", 0, mut out.slice_mut(0, 4096)) == 0
+        assert gpt_drain_ffi(h, 0, [], 0, 3, mut drain_buf.slice_mut(0, 4096)) == 0
+
+        // Valid JSON object with invalid tool -> 0 and exact error recorded
+        let bad_tool = "{\"model\":\"gpt-4o\",\"messages\":[],\"tools\":[{\"type\":\"nope\"}]}"
+        assert gpt_prepare_ffi(h, 0, bad_tool, 0, mut out.slice_mut(0, 4096)) == 0
+        let dn = gpt_drain_ffi(h, 0, [], 0, 3, mut drain_buf.slice_mut(0, 4096))
+        assert drain_buf.view_range(0, dn).to_str()? == "-unsupported ChatGPT tool type"
+    }
+}
+
+test "provider_responses_request matches OpenAI Responses wire format, controls, and inline replay" {
+    let body = "{\"model\":\"org/gpt-5.6-sol-none\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA\"}}]}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"type\":\"object\"}}}],\"term_native_search\":true,\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"f\"}},\"reasoning_mode\":\"pro\",\"service_tier\":\" FAST \",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"out_1\",\"schema\":{\"type\":\"object\"},\"strict\":true}},\"temperature\":0.00001,\"max_tokens\":256}"
+    let expected = "{\"model\":\"org/gpt-5.6-sol\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA\",\"detail\":\"auto\"}]}],\"stream\":true,\"store\":false,\"tools\":[{\"type\":\"web_search_preview\"},{\"type\":\"function\",\"name\":\"f\",\"parameters\":{\"type\":\"object\"},\"strict\":false}],\"parallel_tool_calls\":false,\"tool_choice\":{\"type\":\"function\",\"name\":\"f\"},\"reasoning\":{\"mode\":\"pro\",\"effort\":\"none\"},\"service_tier\":\"priority\",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"out_1\",\"schema\":{\"type\":\"object\"},\"strict\":true}},\"temperature\":1e-5,\"max_output_tokens\":256,\"include\":[\"reasoning.encrypted_content\"]}"
+    assert call_provider_responses(body, "{}") == .Some(expected)
+
+    // request_encrypted_reasoning: false omits include
+    let simple = "{\"model\":\"gpt-4.1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    assert call_provider_responses(simple, "{\"request_encrypted_reasoning\":false}") ==
+        .Some("{\"model\":\"gpt-4.1\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"store\":false}")
+
+    // Empty projected input rejected
+    assert call_provider_responses("{\"model\":\"gpt-4.1\",\"messages\":[{\"role\":\"user\",\"content\":\"\"}]}", "{}").is_none()
+
+    // Defense-in-depth: fake api_key or headers in entry JSON MUST be rejected at FFI boundary
+    assert call_provider_responses(simple, "{\"api_key\":\"sk-fake-never-cross\"}").is_none()
+    assert call_provider_responses(simple, "{\"headers\":{\"Authorization\":\"Bearer sk-fake\"}}").is_none()
+    assert call_provider_responses(simple, "{\"models\":[{\"id\":\"m1\",\"api_key\":\"sk-fake\"}]}").is_none()
+    assert openai_scoped_wire_len_ffi("gpt-5-high", "{\"api_key\":\"sk-fake\"}") == 0
+    assert openai_scoped_wire_len_ffi("gpt-5-high", "{}") == 5
+
+    // Inline replay attachment via replay_handle matches replay_attach_request byte-for-byte
+    let rh = replay_open_ffi()
+    assert rh != 0
+    defer { replay_drop_ffi(rh) }
+    let sh = gpt_open_ffi()
+    assert sh != 0
+    defer { gpt_drop_ffi(sh) }
+    provide { providers.gemini.OcNative } {
+        let turn1 = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"completed\",\"encrypted_content\":\"ENC_SECRET\",\"summary\":[]}}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"status\":\"completed\",\"name\":\"ls\",\"arguments\":\"{}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+        gpt_start_provider_ffi(sh, "scoped-responses")
+        let dbuf = std.bytes.Bytes.zeroed(4096)
+        let _ = gpt_drain_ffi(sh, rh, turn1, 0, 200, mut dbuf.slice_mut(0, 4096))
+    }
+    let followup = "{\"model\":\"gpt-5-high\",\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"ok\"}]}"
+    let .Some(inline_wire) = call_provider_responses(followup, "{}", rh) else { assert false; return }
+    let .Some(plain_wire) = call_provider_responses(followup, "{}", 0) else { assert false; return }
+    let rbuf = std.bytes.Bytes.zeroed(16384)
+    let rn = replay_attach_request_ffi(rh, plain_wire, mut rbuf.slice_mut(0, 16384))
+    assert rn > 0
+    assert rbuf.view_range(0, rn.to_u64()).to_str()? == inline_wire
+    assert inline_wire.contains("\"encrypted_content\":\"ENC_SECRET\"")
+    assert inline_wire.contains("\"id\":\"fc_1\",\"status\":\"completed\"")
+}

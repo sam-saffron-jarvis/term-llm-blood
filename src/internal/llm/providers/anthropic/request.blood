@@ -1,0 +1,942 @@
+namespace providers.anthropic
+
+// Anthropic Messages request encoder (ported from anthropic/provider.c).
+// Also exposes internal entrypoints reused by providers.bedrock so Bedrock
+// Messages encoding runs natively in Blood without C round-trips.
+//
+// FFI return codes for term_anthropic_request:
+//   1  = encoded compact JSON written to out[0..out_len]
+//  -1  = invalid request (out_len = 0)
+//  -2  = output buffer too small (out_len = required byte length)
+//   0  = trap / unexpected failure (fail closed)
+
+pub fn is_valid_model_id(bytes: [u8]) -> bool {
+    if bytes.len == 0 || bytes.len > 256 { return false }
+    let c0 = bytes[0]
+    let alnum0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')
+    if !alnum0 { return false }
+    for i in 1..bytes.len {
+        let c = bytes[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '/' || c == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || (c >= 0x09 && c <= 0x0d)
+}
+
+priv fn is_missing(opt: Option<std.json.DocNode>) -> bool {
+    match opt {
+        .None => true,
+        .Some(n) => n.kind() == .Null,
+    }
+}
+
+priv fn an_str_bytes(opt: Option<std.json.DocNode>) -> Option<[u8]> from opt {
+    let .Some(n) = opt else { return .None }
+    let .Some(bs) = providers.responses.node_str_bytes(n) else { return .None }
+    if providers.responses.has_nul(bs) { return .None }
+    .Some(bs)
+}
+
+priv fn an_is(opt: Option<std.json.DocNode>, lit: str) -> bool {
+    let .Some(bs) = an_str_bytes(opt) else { return false }
+    let expected: [u8] = lit
+    providers.responses.bytes_eq(bs, expected)
+}
+
+priv fn bytes_starts_with(haystack: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if haystack.len < p.len { return false }
+    providers.responses.bytes_eq(haystack[0..p.len], p)
+}
+
+priv fn bytes_ends_with(haystack: [u8], suffix: str) -> bool {
+    let s: [u8] = suffix
+    if haystack.len <= s.len { return false }
+    providers.responses.bytes_eq(haystack[haystack.len - s.len..haystack.len], s)
+}
+
+priv fn strip_suffix(bs: [u8], suffix: str) -> (bool, [u8]) from bs {
+    if bytes_ends_with(bs, suffix) {
+        let s: [u8] = suffix
+        (true, bs[0..bs.len - s.len])
+    } else {
+        (false, bs)
+    }
+}
+
+// Parse base-10 integer matching C strtol(s, &end, 10) semantics on ASCII model IDs.
+// Returns (value, consumed_bytes, overflow).
+priv fn parse_strtol_10(bs: [u8]) -> (i64, u64, bool) {
+    let i: u64 = 0
+    while i < bs.len && is_ascii_space(bs[i]) { i += 1 }
+    let start = i
+    let neg = false
+    if i < bs.len && (bs[i] == '+' || bs[i] == '-') {
+        neg = bs[i] == '-'
+        i += 1
+    }
+    let digits_start = i
+    let acc: u64 = 0
+    let overflow = false
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    while i < bs.len && bs[i] >= '0' && bs[i] <= '9' {
+        let d = (bs[i] - '0').to_u64()
+        if acc > (limit - d) / 10 {
+            overflow = true
+        } else {
+            acc = acc * 10 + d
+        }
+        i += 1
+    }
+    if i == digits_start {
+        return (0, 0, false)
+    }
+    let val: i64 = if overflow {
+        if neg { -9223372036854775807 - 1 } else { 9223372036854775807 }
+    } else if neg {
+        if acc == 9223372036854775808 { -9223372036854775807 - 1 } else { -(acc.to_i64()) }
+    } else {
+        acc.to_i64()
+    }
+    let _ = start
+    (val, i, overflow)
+}
+
+priv fn parse_version(wire_model: [u8]) -> (i64, i64) {
+    let families = ["claude-opus-", "claude-sonnet-", "claude-haiku-", "claude-fable-", "claude-mythos-"]
+    for fam in families {
+        if !bytes_starts_with(wire_model, fam) { continue }
+        let rest = wire_model[fam.len()..wire_model.len]
+        let (v1, n1, ov1) = parse_strtol_10(rest)
+        if n1 > 0 && !ov1 && v1 > 0 && v1 < 100 && (n1 == rest.len || rest[n1] == '-') {
+            let major = v1
+            let minor: i64 = 0
+            if n1 < rest.len && rest[n1] == '-' {
+                let rest2 = rest[n1 + 1..rest.len]
+                let (v2, n2, ov2) = parse_strtol_10(rest2)
+                if !ov2 && v2 >= 0 && v2 < 100 && (n2 == rest2.len || rest2[n2] == '-') {
+                    minor = v2
+                }
+            }
+            return (major, minor)
+        }
+        return (0, 0)
+    }
+    (0, 0)
+}
+
+priv fn push_cache_control(mut out: std.bytes.Bytes, long_cache: bool) {
+    if long_cache {
+        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}")
+    } else {
+        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+    }
+}
+
+priv enum ContentBlock {
+    Text { text: std.bytes.Bytes }
+    Image { media_type: std.bytes.Bytes, data: std.bytes.Bytes }
+    ToolUse { id: std.bytes.Bytes, name: std.bytes.Bytes, input_json: std.bytes.Bytes }
+    ToolResult { tool_use_id: std.bytes.Bytes, is_error: bool, content: Vec<ContentBlock> }
+}
+
+priv struct Turn {
+    role_assistant: bool
+    blocks: Vec<ContentBlock>
+}
+
+priv fn copy_bytes(xs: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(xs.len)
+    b.push_bytes(xs)
+    move b
+}
+
+priv fn parse_image_block(part: std.json.DocNode) -> Option<ContentBlock> {
+    let .Some(iu) = part.get("image_url") else { return .None }
+    if iu.kind() != .Object { return .None }
+    let .Some(url) = an_str_bytes(iu.get("url")) else { return .None }
+    if !bytes_starts_with(url, "data:image/") { return .None }
+    let sep = std.bytes.find_byte(url, 5, url.len, ';')
+    if sep >= url.len || sep <= 11 { return .None }
+    let mime_len = sep - 5
+    if mime_len > 64 { return .None }
+    if sep + 8 > url.len || !bytes_starts_with(url[sep..url.len], ";base64,") { return .None }
+    let data = url[sep + 8..url.len]
+    if data.len == 0 || (data.len & 3) != 0 { return .None }
+    for i in 11..sep {
+        let c = url[i]
+        if !is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return .None }
+    }
+    for i in 0..data.len {
+        let c = data[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' {
+            continue
+        }
+        if c != '=' || i < data.len - 2 || (i == data.len - 2 && data[i + 1] != '=') {
+            return .None
+        }
+    }
+    .Some(ContentBlock.Image {
+        media_type: copy_bytes(url[5..sep]),
+        data: copy_bytes(data),
+    })
+}
+
+// Extract content into either `blocks` (when !text_only) or `text_out` (when text_only).
+// `has_text` tracks whether any non-empty text was appended (distinguishing NULL vs ""
+// for system/developer joining semantics).
+priv fn parse_content(
+    content_opt: Option<std.json.DocNode>,
+    text_only: bool,
+    mut blocks: Vec<ContentBlock>,
+    mut text_out: std.bytes.Bytes,
+    mut has_text: bool,
+) -> bool {
+    if is_missing(content_opt) { return true }
+    let .Some(content) = content_opt else { return true }
+    if content.kind() == .Str {
+        let .Some(s) = an_str_bytes(.Some(content)) else { return false }
+        if s.len == 0 { return true }
+        if text_only {
+            text_out.push_bytes(s)
+            has_text = true
+        } else {
+            blocks.push(ContentBlock.Text { text: copy_bytes(s) })
+        }
+        return true
+    }
+    if content.kind() != .Array { return false }
+    let elems = content.elems()
+    while (elems.next(content)) is .Some(part) {
+        if part.kind() != .Object { return false }
+        let ptype = part.get("type")
+        if an_is(ptype, "text") {
+            let .Some(s) = an_str_bytes(part.get("text")) else { return false }
+            if s.len > 0 {
+                if text_only {
+                    text_out.push_bytes(s)
+                    has_text = true
+                } else {
+                    blocks.push(ContentBlock.Text { text: copy_bytes(s) })
+                }
+            }
+        } else if an_is(ptype, "image_url") {
+            if !text_only {
+                let .Some(img) = parse_image_block(part) else { return false }
+                blocks.push(move img)
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_tool_calls(calls_opt: Option<std.json.DocNode>, mut blocks: Vec<ContentBlock>) -> bool {
+    if is_missing(calls_opt) { return true }
+    let .Some(calls) = calls_opt else { return true }
+    if calls.kind() != .Array { return false }
+    let elems = calls.elems()
+    while (elems.next(calls)) is .Some(call) {
+        if call.kind() != .Object { return false }
+        let ctype = call.get("type")
+        if ctype.is_some() && !an_is(ctype, "function") { return false }
+        let .Some(id) = an_str_bytes(call.get("id")) else { return false }
+        if id.len == 0 { return false }
+        let .Some(f) = call.get("function") else { return false }
+        if f.kind() != .Object { return false }
+        let .Some(name) = an_str_bytes(f.get("name")) else { return false }
+        if name.len == 0 { return false }
+        let args_opt = f.get("arguments")
+        let input_json = std.bytes.Bytes.new()
+        let parsed_ok = false
+        if args_opt is .Some(args_node) {
+            if args_node.kind() == .Str {
+                let .Some(raw) = an_str_bytes(.Some(args_node)) else { return false }
+                if providers.responses.parse_json(raw, true) is .Some(doc) {
+                    let root = doc.root()
+                    if root.kind() == .Object {
+                        providers.responses.push_json_node(mut input_json, root, false)
+                        parsed_ok = true
+                    }
+                }
+            }
+        }
+        if !parsed_ok {
+            input_json.push_str("{}")
+        }
+        blocks.push(ContentBlock.ToolUse {
+            id: copy_bytes(id),
+            name: copy_bytes(name),
+            input_json: move input_json,
+        })
+    }
+    true
+}
+
+priv fn parse_tool_result(msg: std.json.DocNode, mut blocks: Vec<ContentBlock>) -> bool {
+    let .Some(id) = an_str_bytes(msg.get("tool_call_id")) else { return false }
+    if id.len == 0 { return false }
+    let is_error = false
+    if msg.get("is_error") is .Some(err_node) {
+        if err_node.kind() != .Bool { return false }
+        is_error = err_node.as_bool() ?? false
+    }
+    let inner: Vec<ContentBlock> = []
+    let dummy_text = std.bytes.Bytes.new()
+    let dummy_has = false
+    if !parse_content(msg.get("content"), false, mut inner, mut dummy_text, mut dummy_has) {
+        return false
+    }
+    blocks.push(ContentBlock.ToolResult {
+        tool_use_id: copy_bytes(id),
+        is_error: is_error,
+        content: move inner,
+    })
+    true
+}
+
+priv fn block_is_tool_result(b: ContentBlock) -> bool {
+    match b {
+        .ToolResult { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn block_is_tool_use(b: ContentBlock) -> bool {
+    match b {
+        .ToolUse { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn block_is_text(b: ContentBlock) -> bool {
+    match b {
+        .Text { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn vec_insert_block(mut vec: Vec<ContentBlock>, pos: u64, move block: ContentBlock) {
+    vec.push(move block)
+    let i = vec.len() - 1
+    while i > pos {
+        vec.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn append_turn(mut turns: Vec<Turn>, role_assistant: bool, move blocks: Vec<ContentBlock>, tool_result: bool) {
+    if blocks.is_empty() { return }
+    if turns.is_empty() || turns[turns.len() - 1].role_assistant != role_assistant {
+        turns.push(Turn { role_assistant: role_assistant, blocks: move blocks })
+        return
+    }
+    let .Some(last) = turns.try_pop() else { return }
+    // Reverse `blocks` in-place so `try_pop` moves each owned block in forward order.
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo + 1 < hi {
+        hi -= 1
+        blocks.swap(lo, hi)
+        lo += 1
+    }
+    if !tool_result {
+        while (blocks.try_pop()) is .Some(b) {
+            last.blocks.push(move b)
+        }
+    } else {
+        // Anthropic requires tool_result blocks before any user text in the same turn.
+        let pos: u64 = 0
+        while pos < last.blocks.len() && block_is_tool_result(last.blocks[pos]) {
+            pos += 1
+        }
+        while (blocks.try_pop()) is .Some(b) {
+            if block_is_tool_result(b) {
+                vec_insert_block(mut last.blocks, pos, move b)
+                pos += 1
+            } else {
+                last.blocks.push(move b)
+            }
+        }
+    }
+    turns.push(move last)
+}
+
+priv fn apply_developer(mut blocks: Vec<ContentBlock>, developer: [u8], prepend: bool) {
+    let text = std.bytes.Bytes.with_capacity(developer.len + 32)
+    text.push_str("<developer>\n")
+    text.push_bytes(developer)
+    text.push_str("\n</developer>")
+    if !prepend {
+        blocks.push(ContentBlock.Text { text: move text })
+        return
+    }
+    text.push_str("\n\n")
+    let found_idx: Option<u64> = .None
+    for i in 0..blocks.len() {
+        if block_is_text(blocks[i]) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(idx) {
+        match blocks[idx] {
+            .Text { text: existing } => text.push_bytes(existing.view_of()),
+            _ => {},
+        }
+        blocks[idx] = ContentBlock.Text { text: move text }
+        return
+    }
+    let pos: u64 = 0
+    while pos < blocks.len() && block_is_tool_result(blocks[pos]) {
+        pos += 1
+    }
+    vec_insert_block(mut blocks, pos, ContentBlock.Text { text: move text })
+}
+
+priv fn flush_developer(mut turns: Vec<Turn>, developer: [u8]) {
+    let blocks: Vec<ContentBlock> = []
+    apply_developer(mut blocks, developer, false)
+    append_turn(mut turns, false, move blocks, false)
+}
+
+priv fn push_content_block(mut out: std.bytes.Bytes, block: ContentBlock, with_cache: bool, long_cache: bool) {
+    match block {
+        .Text { text } => {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            providers.responses.push_json_str(mut out, text.view_of())
+            if with_cache { push_cache_control(mut out, long_cache) }
+            out.push_byte('}')
+        },
+        .Image { media_type, data } => {
+            out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+            providers.responses.push_json_str(mut out, media_type.view_of())
+            out.push_str(",\"data\":")
+            providers.responses.push_json_str(mut out, data.view_of())
+            out.push_byte('}')
+            if with_cache { push_cache_control(mut out, long_cache) }
+            out.push_byte('}')
+        },
+        .ToolUse { id, name, input_json } => {
+            out.push_str("{\"type\":\"tool_use\",\"id\":")
+            providers.responses.push_json_str(mut out, id.view_of())
+            out.push_str(",\"name\":")
+            providers.responses.push_json_str(mut out, name.view_of())
+            out.push_str(",\"input\":")
+            out.push_bytes(input_json.view_of())
+            out.push_byte('}')
+        },
+        .ToolResult { tool_use_id, is_error, content } => {
+            out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+            providers.responses.push_json_str(mut out, tool_use_id.view_of())
+            out.push_str(if is_error { ",\"is_error\":true" } else { ",\"is_error\":false" })
+            if !content.is_empty() {
+                out.push_str(",\"content\":[")
+                for i in 0..content.len() {
+                    if i > 0 { out.push_byte(',') }
+                    push_content_block(mut out, content[i], false, false)
+                }
+                out.push_byte(']')
+            }
+            if with_cache { push_cache_control(mut out, long_cache) }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn push_messages_section(mut out: std.bytes.Bytes, messages_opt: Option<std.json.DocNode>, long_cache: bool) -> bool {
+    let .Some(messages) = messages_opt else { return false }
+    if messages.kind() != .Array { return false }
+    let turns: Vec<Turn> = []
+    let has_system = false
+    let system = std.bytes.Bytes.new()
+    let has_developer = false
+    let developer = std.bytes.Bytes.new()
+    let assistant_ended = false
+
+    let elems = messages.elems()
+    while (elems.next(messages)) is .Some(msg) {
+        if msg.kind() != .Object { return false }
+        let .Some(role) = an_str_bytes(msg.get("role")) else { return false }
+        let content_opt = msg.get("content")
+        let is_assistant = providers.responses.bytes_eq(role, "assistant")
+        let is_system = providers.responses.bytes_eq(role, "system")
+        let is_developer = providers.responses.bytes_eq(role, "developer")
+        assistant_ended = is_assistant
+
+        if is_system || is_developer {
+            let dummy_blocks: Vec<ContentBlock> = []
+            let piece = std.bytes.Bytes.new()
+            let has_piece = false
+            if !parse_content(content_opt, true, mut dummy_blocks, mut piece, mut has_piece) {
+                return false
+            }
+            if is_system {
+                if has_system { system.push_str("\n\n") }
+                if has_piece { system.push_bytes(piece.view_of()) }
+                has_system = true
+            } else if has_piece {
+                if has_developer { developer.push_str("\n\n") }
+                developer.push_bytes(piece.view_of())
+                has_developer = true
+            }
+            continue
+        }
+
+        let is_tool = providers.responses.bytes_eq(role, "tool")
+        let is_user = providers.responses.bytes_eq(role, "user")
+        if !is_assistant && !is_tool && !is_user { return false }
+
+        let blocks: Vec<ContentBlock> = []
+        if is_tool {
+            if !parse_tool_result(msg, mut blocks) { return false }
+        } else {
+            let dummy_text = std.bytes.Bytes.new()
+            let dummy_has = false
+            if !parse_content(content_opt, false, mut blocks, mut dummy_text, mut dummy_has) {
+                return false
+            }
+        }
+        if is_assistant {
+            if !parse_tool_calls(msg.get("tool_calls"), mut blocks) { return false }
+        }
+        if has_developer {
+            if is_assistant {
+                flush_developer(mut turns, developer.view_of())
+            } else {
+                apply_developer(mut blocks, developer.view_of(), true)
+            }
+            developer.clear()
+            has_developer = false
+        }
+        append_turn(mut turns, is_assistant, move blocks, is_tool)
+    }
+
+    if has_developer {
+        flush_developer(mut turns, developer.view_of())
+    }
+    if assistant_ended {
+        let cont: Vec<ContentBlock> = [
+            ContentBlock.Text { text: copy_bytes("Continue from the conversation state above.") },
+        ]
+        append_turn(mut turns, false, move cont, false)
+    }
+    if turns.is_empty() { return false }
+
+    if has_system && system.len() > 0 {
+        out.push_str(",\"system\":[{\"type\":\"text\",\"text\":")
+        providers.responses.push_json_str(mut out, system.view_of())
+        push_cache_control(mut out, long_cache)
+        out.push_str("}]")
+    }
+
+    out.push_str(",\"messages\":[")
+    let last_turn = turns.len() - 1
+    for ti in 0..turns.len() {
+        if ti > 0 { out.push_byte(',') }
+        let t = turns[ti]
+        out.push_str(if t.role_assistant { "{\"role\":\"assistant\",\"content\":[" } else { "{\"role\":\"user\",\"content\":[" })
+        let last_block = t.blocks.len() - 1
+        for bi in 0..t.blocks.len() {
+            if bi > 0 { out.push_byte(',') }
+            let cache_here = ti == last_turn && bi == last_block && !block_is_tool_use(t.blocks[bi])
+            push_content_block(mut out, t.blocks[bi], cache_here, long_cache)
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+    true
+}
+
+// Iterative schema validation matching an_schema_strings(props, 0):
+// fails at depth == 128 or on any string containing embedded NUL.
+priv fn validate_schema_strings(root: std.json.DocNode) -> bool {
+    let nodes: Vec<std.json.DocNode> = []
+    let depths: Vec<u64> = []
+    nodes.push(root)
+    depths.push(0)
+    while !nodes.is_empty() {
+        let node = nodes.pop() catch { std.NotFound { .. } => break }
+        let depth = depths.pop() catch { std.NotFound { .. } => break }
+        if depth == 128 { return false }
+        match node.kind() {
+            .Object => {
+                let fields = node.fields()
+                while (fields.next(node)) is .Some(f) {
+                    nodes.push(f.value)
+                    depths.push(depth + 1)
+                }
+            },
+            .Array => {
+                let elems = node.elems()
+                while (elems.next(node)) is .Some(el) {
+                    nodes.push(el)
+                    depths.push(depth + 1)
+                }
+            },
+            .Str => {
+                if an_str_bytes(.Some(node)).is_none() { return false }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn push_single_tool(mut out: std.bytes.Bytes, tool: std.json.DocNode, with_cache: bool, long_cache: bool) -> bool {
+    if tool.kind() != .Object { return false }
+    if !an_is(tool.get("type"), "function") { return false }
+    let .Some(f) = tool.get("function") else { return false }
+    if f.kind() != .Object { return false }
+    let .Some(name) = an_str_bytes(f.get("name")) else { return false }
+    if name.len == 0 { return false }
+
+    let desc_opt = f.get("description")
+    let desc_bytes: Option<[u8]> = .None
+    if desc_opt.is_some() {
+        let .Some(db) = an_str_bytes(desc_opt) else { return false }
+        desc_bytes = .Some(db)
+    }
+
+    let params_opt = f.get("parameters")
+    if !is_missing(params_opt) {
+        let .Some(pn) = params_opt else { return false }
+        if pn.kind() != .Object { return false }
+    }
+    let props_opt: Option<std.json.DocNode> = match params_opt {
+        .Some(pn) if pn.kind() == .Object => pn.get("properties"),
+        _ => .None,
+    }
+    let req_opt: Option<std.json.DocNode> = match params_opt {
+        .Some(pn) if pn.kind() == .Object => pn.get("required"),
+        _ => .None,
+    }
+    if !is_missing(props_opt) {
+        let .Some(pr) = props_opt else { return false }
+        if pr.kind() != .Object || !validate_schema_strings(pr) { return false }
+    }
+    if !is_missing(req_opt) {
+        let .Some(rq) = req_opt else { return false }
+        if rq.kind() != .Array { return false }
+        let elems = rq.elems()
+        while (elems.next(rq)) is .Some(field) {
+            if an_str_bytes(.Some(field)).is_none() { return false }
+        }
+    }
+
+    out.push_str("{\"name\":")
+    providers.responses.push_json_str(mut out, name)
+    out.push_str(",\"input_schema\":{\"type\":\"object\"")
+    if !is_missing(props_opt) {
+        if props_opt is .Some(pr) {
+            out.push_str(",\"properties\":")
+            providers.responses.push_json_node(mut out, pr, false)
+        }
+    }
+    if !is_missing(req_opt) {
+        if req_opt is .Some(rq) {
+            out.push_str(",\"required\":")
+            providers.responses.push_json_node(mut out, rq, false)
+        }
+    }
+    out.push_byte('}')
+    if desc_bytes is .Some(db) {
+        if db.len > 0 {
+            out.push_str(",\"description\":")
+            providers.responses.push_json_str(mut out, db)
+        }
+    }
+    if with_cache { push_cache_control(mut out, long_cache) }
+    out.push_byte('}')
+    true
+}
+
+priv fn push_tool_choice(mut out: std.bytes.Bytes, body: std.json.DocNode, force_parallel: bool) -> bool {
+    let choice_opt = body.get("tool_choice")
+    if an_is(choice_opt, "none") {
+        out.push_str(",\"tool_choice\":{\"type\":\"none\"}")
+        return true
+    }
+    if an_is(choice_opt, "required") {
+        out.push_str(",\"tool_choice\":{\"type\":\"any\"}")
+        return true
+    }
+    if is_missing(choice_opt) || an_is(choice_opt, "auto") {
+        let parallel_true = if force_parallel {
+            true
+        } else if body.get("parallel_tool_calls") is .Some(p) {
+            if p.kind() != .Bool { return false }
+            p.as_bool() ?? false
+        } else {
+            false
+        }
+        out.push_str(if parallel_true {
+            ",\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":false}"
+        } else {
+            ",\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}"
+        })
+        return true
+    }
+    let .Some(choice) = choice_opt else { return false }
+    if choice.kind() != .Object { return false }
+    if !an_is(choice.get("type"), "function") { return false }
+    let .Some(f) = choice.get("function") else { return false }
+    if f.kind() != .Object { return false }
+    let .Some(name) = an_str_bytes(f.get("name")) else { return false }
+    if name.len == 0 { return false }
+    out.push_str(",\"tool_choice\":{\"type\":\"tool\",\"name\":")
+    providers.responses.push_json_str(mut out, name)
+    out.push_byte('}')
+    true
+}
+
+priv fn push_tools_section(
+    mut out: std.bytes.Bytes,
+    body: std.json.DocNode,
+    thinking_active: bool,
+    long_cache: bool,
+    force_parallel: bool,
+) -> bool {
+    let specs_opt = body.get("tools")
+    let search = match body.get("term_native_search") {
+        .Some(v) => v.kind() == .Bool && (v.as_bool() ?? false),
+        .None => false,
+    }
+    if !is_missing(specs_opt) {
+        let .Some(sn) = specs_opt else { return false }
+        if sn.kind() != .Array { return false }
+    }
+    let specs_count: u64 = match specs_opt {
+        .Some(sn) if sn.kind() == .Array => sn.len(),
+        _ => 0,
+    }
+    if !search && specs_count == 0 { return true }
+
+    out.push_str(",\"tools\":[")
+    let emitted: u64 = 0
+    if search {
+        out.push_str("{\"type\":\"web_search_20250305\",\"name\":\"web_search\",\"max_uses\":5},{\"type\":\"web_fetch_20250910\",\"name\":\"web_fetch\",\"max_uses\":3")
+        if specs_count == 0 {
+            push_cache_control(mut out, long_cache)
+        }
+        out.push_byte('}')
+        emitted = 2
+    }
+    if specs_count > 0 {
+        if specs_opt is .Some(sn) {
+            let elems = sn.elems()
+            let idx: u64 = 0
+            while (elems.next(sn)) is .Some(spec) {
+                if emitted > 0 || idx > 0 { out.push_byte(',') }
+                let is_last = idx + 1 == specs_count
+                if !push_single_tool(mut out, spec, is_last, long_cache) { return false }
+                idx += 1
+            }
+        }
+    }
+    out.push_byte(']')
+
+    if !thinking_active && specs_count > 0 {
+        if search {
+            // Matches Go internal/llm/providers/anthropic/anthropic.go:351-355
+            // (original C provider.c:327 omitted the "disable_parallel_tool_use" key
+            // in json_pack, causing varargs UB/SIGSEGV).
+            let parallel_true = if force_parallel {
+                true
+            } else {
+                match body.get("parallel_tool_calls") {
+                    .Some(p) => p.kind() == .Bool && (p.as_bool() ?? false),
+                    .None => false,
+                }
+            }
+            out.push_str(if parallel_true {
+                ",\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":false}"
+            } else {
+                ",\"tool_choice\":{\"type\":\"auto\",\"disable_parallel_tool_use\":true}"
+            })
+        } else if !push_tool_choice(mut out, body, force_parallel) {
+            return false
+        }
+    }
+    true
+}
+
+pub struct EncodeOptions {
+    pub has_model_override: bool = false
+    pub force_parallel_tool_calls: bool = false
+    pub drop_max_tokens: bool = false
+    pub bedrock_mode: bool = false
+    pub bedrock_output_limit: u64 = 0
+}
+
+// Core Anthropic Messages encoder (also used directly by Bedrock Messages).
+pub fn encode_request_with_doc(
+    body: std.json.DocNode,
+    model_override: [u8],
+    opts: EncodeOptions,
+) -> Option<std.bytes.Bytes> {
+    if body.kind() != .Object { return .None }
+    let model: [u8] = if opts.has_model_override {
+        model_override
+    } else {
+        let .Some(m) = an_str_bytes(body.get("model")) else { return .None }
+        m
+    }
+    if model.len == 0 || !is_valid_model_id(model) { return .None }
+
+    let wire_model = model
+    let suffix_effort: Option<std.bytes.Bytes> = .None
+    if bytes_starts_with(model, "claude-") {
+        let efforts = ["-low", "-medium", "-high", "-xhigh", "-max"]
+        for eff in efforts {
+            let (matched, rest) = strip_suffix(wire_model, eff)
+            if matched {
+                wire_model = rest
+                suffix_effort = .Some(copy_bytes(eff[1..eff.len()]))
+                break
+            }
+        }
+    }
+    let (thinking, after_think) = strip_suffix(wire_model, "-thinking")
+    wire_model = after_think
+    let (_, after_1m) = strip_suffix(wire_model, "-1m")
+    wire_model = after_1m
+
+    let (major, minor) = parse_version(wire_model)
+    let adaptive = thinking && !bytes_starts_with(wire_model, "claude-3") &&
+        (major == 0 || major > 4 || (major == 4 && minor >= 6))
+    let budget: i64 = if thinking && !adaptive { 10000 } else { 0 }
+
+    let has_thinking_field = adaptive || major >= 5
+    // Bedrock rejects any model suffix rewrite (wire_model != leaf) or thinking mode.
+    if opts.bedrock_mode {
+        if !providers.responses.bytes_eq(wire_model, model) { return .None }
+    }
+
+    let limit_opt = body.get("max_completion_tokens")
+    let limit_val: i64 = 0
+    if !is_missing(limit_opt) {
+        let .Some(ln) = limit_opt else { return .None }
+        let .Some(iv) = providers.responses.node_int(ln) else { return .None }
+        limit_val = iv
+    }
+    if limit_val <= 0 {
+        if opts.drop_max_tokens {
+            limit_val = 0
+        } else {
+            let mt_opt = body.get("max_tokens")
+            if !is_missing(mt_opt) {
+                let .Some(mn) = mt_opt else { return .None }
+                let .Some(iv) = providers.responses.node_int(mn) else { return .None }
+                limit_val = iv
+            } else {
+                limit_val = 0
+            }
+        }
+    }
+    let max = limit_val
+    if max > 0 && budget >= max {
+        budget = max - 1
+    }
+    if max <= 0 {
+        max = if adaptive || budget > 0 { 16000 } else { 4096 }
+    }
+
+    let emits_thinking = has_thinking_field || budget > 0
+    if opts.bedrock_mode {
+        if emits_thinking { return .None }
+        if opts.bedrock_output_limit > 0 && max > 0 && max.to_u64() > opts.bedrock_output_limit {
+            max = opts.bedrock_output_limit.to_i64()
+        }
+    }
+
+    let long_cache = an_is(body.get("_term_chat_cache_ttl"), "1h")
+    let out = std.bytes.Bytes.with_capacity(512)
+    if opts.bedrock_mode {
+        out.push_str("{\"max_tokens\":")
+        out.push_i64(max)
+    } else {
+        out.push_str("{\"model\":")
+        providers.responses.push_json_str(mut out, wire_model)
+        out.push_str(",\"max_tokens\":")
+        out.push_i64(max)
+        out.push_str(",\"stream\":true")
+    }
+
+    if !push_messages_section(mut out, body.get("messages"), long_cache) {
+        return .None
+    }
+    if !push_tools_section(mut out, body, budget > 0 || adaptive, long_cache, opts.force_parallel_tool_calls) {
+        return .None
+    }
+
+    if has_thinking_field {
+        if major >= 5 || (major == 4 && minor >= 7) {
+            out.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}")
+        } else {
+            out.push_str(",\"thinking\":{\"type\":\"adaptive\"}")
+        }
+    } else if budget > 0 {
+        out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+        out.push_i64(budget)
+        out.push_byte('}')
+    }
+
+    let req_eff_opt = body.get("reasoning_effort")
+    if !is_missing(req_eff_opt) {
+        let .Some(raw) = an_str_bytes(req_eff_opt) else { return .None }
+        let s: u64 = 0
+        while s < raw.len && is_ascii_space(raw[s]) { s += 1 }
+        let e = raw.len
+        while e > s && is_ascii_space(raw[e - 1]) { e -= 1 }
+        if e > s {
+            let lowered = std.bytes.Bytes.with_capacity(e - s)
+            for i in s..e {
+                let c = raw[i]
+                let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+                lowered.push_byte(lc)
+            }
+            suffix_effort = .Some(move lowered)
+        }
+    }
+    if suffix_effort is .Some(eff) {
+        out.push_str(",\"output_config\":{\"effort\":")
+        providers.responses.push_json_str(mut out, eff.view_of())
+        out.push_byte('}')
+    }
+
+    if opts.bedrock_mode {
+        out.push_str(",\"anthropic_version\":\"bedrock-2023-05-31\"")
+    }
+    out.push_byte('}')
+    .Some(move out)
+}
+
+pub fn encode_request(body_bytes: [u8]) -> Option<std.bytes.Bytes> {
+    let .Some(doc) = providers.responses.parse_json(body_bytes, true) else { return .None }
+    encode_request_with_doc(doc.root(), [], EncodeOptions {})
+}
+
+@export("term_anthropic_request")
+pub fn native_encode_request(body: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    let .Some(encoded) = encode_request(body) else { return -1 }
+    let bs = encoded.view_of()
+    if bs.len > out.len {
+        out_len = bs.len
+        return -2
+    }
+    for i in 0..bs.len { out[i] = bs[i] }
+    out_len = bs.len
+    1
+}

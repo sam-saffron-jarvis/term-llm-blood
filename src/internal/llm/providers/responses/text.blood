@@ -1,0 +1,139 @@
+namespace providers.responses
+
+// Responses text/refusal/reasoning deltas, refusal event detection, and final_text fallback.
+
+pub fn handle_text_event(mut s: Stream, event: std.json.DocNode) -> bool {
+    let .Some(tb) = field_str_bytes(event, "type") else { return true }
+    let is_output = bytes_eq(tb, "response.output_text.delta")
+    let is_refusal = bytes_eq(tb, "response.refusal.delta")
+    let is_summary = bytes_eq(tb, "response.reasoning_summary_text.delta")
+    let is_reasoning = bytes_eq(tb, "response.reasoning_text.delta")
+    if !is_output && !is_refusal && !is_summary && !is_reasoning {
+        // Ignore terminal snapshots: they repeat text already streamed.
+        return true
+    }
+
+    let key = if is_output {
+        "content"
+    } else if is_refusal {
+        "refusal"
+    } else {
+        "reasoning_content"
+    }
+    let reasoning = is_summary || is_reasoning
+
+    let .Some(val) = event.get("delta") else {
+        s.error = .Some("Invalid ChatGPT text delta")
+        return false
+    }
+    let .Some(text) = node_str_bytes(val) else {
+        s.error = .Some("Invalid ChatGPT text delta")
+        return false
+    }
+    let len = text.len
+    if len == 0 { return true }
+    let used = if reasoning { s.reasoning_bytes } else { s.text_bytes }
+    if len > GPT_LIMIT || used > GPT_LIMIT - len {
+        s.error = .Some("ChatGPT streamed text exceeds size limit")
+        return false
+    }
+
+    let delta = std.bytes.Bytes.with_capacity(len + 64)
+    delta.push_byte('{')
+    push_json_str(mut delta, key)
+    delta.push_byte(':')
+    push_json_str(mut delta, text)
+    if is_summary {
+        delta.push_str(",\"reasoning_kind\":\"summary\"")
+    }
+    delta.push_byte('}')
+    let delta_str = delta.into_str() catch {
+        _ => {
+            s.error = .Some("Could not allocate ChatGPT text delta")
+            return false
+        },
+    }
+    if !s.emit(delta_str, .None, .None) { return false }
+    if reasoning { s.reasoning_bytes += len } else { s.text_bytes += len }
+    true
+}
+
+priv fn refusal_message(item: std.json.DocNode) -> bool {
+    if !field_str_eq(item, "type", "message") { return false }
+    let .Some(content) = item.get("content") else { return false }
+    if content.kind() != .Array { return false }
+    let elems = content.elems()
+    while (elems.next(content)) is .Some(part) {
+        if field_str_eq(part, "type", "refusal") { return true }
+    }
+    false
+}
+
+pub fn response_has_refusal(response: std.json.DocNode) -> bool {
+    if response.get("output") is .Some(out) && out.kind() == .Array {
+        let elems = out.elems()
+        while (elems.next(out)) is .Some(item) {
+            if refusal_message(item) { return true }
+        }
+    }
+    false
+}
+
+// Worker policy must see the refusal even when text has already streamed,
+// when a message snapshot is the only signal, or when calls accompany it.
+pub fn is_refusal_event(event: std.json.DocNode) -> bool {
+    if field_str_eq(event, "type", "response.refusal.delta") ||
+        field_str_eq(event, "type", "response.refusal.done") {
+        return true
+    }
+    if field_str_eq(event, "type", "response.content_part.added") ||
+        field_str_eq(event, "type", "response.content_part.done") {
+        return if event.get("part") is .Some(p) { field_str_eq(p, "type", "refusal") } else { false }
+    }
+    if field_str_eq(event, "type", "response.output_item.added") ||
+        field_str_eq(event, "type", "response.output_item.done") {
+        return if event.get("item") is .Some(item) { refusal_message(item) } else { false }
+    }
+    if field_str_eq(event, "type", "response.completed") {
+        if event.get("response") is .Some(resp) {
+            return response_has_refusal(resp)
+        }
+    }
+    false
+}
+
+pub fn emit_final_text(mut s: Stream, response: std.json.DocNode) -> bool {
+    // Final output repeats streamed deltas; use it only as a fallback.
+    if s.text_bytes != 0 { return true }
+    let .Some(output) = response.get("output") else { return true }
+    if output.kind() != .Array { return true }
+
+    let items = output.elems()
+    while (items.next(output)) is .Some(item) {
+        if !field_str_eq(item, "type", "message") { continue }
+        let .Some(content) = item.get("content") else { continue }
+        if content.kind() != .Array { continue }
+        let parts = content.elems()
+        while (parts.next(content)) is .Some(part) {
+            let text_node: Option<std.json.DocNode> = if field_str_eq(part, "type", "output_text") {
+                part.get("text")
+            } else if field_str_eq(part, "type", "refusal") {
+                part.get("refusal")
+            } else {
+                continue
+            }
+            let .Some(tn) = text_node else { continue }
+            let .Some(text) = node_str_bytes(tn) else { continue }
+            if text.len == 0 { continue }
+            if text.len > GPT_LIMIT - s.text_bytes { return false }
+            let delta = std.bytes.Bytes.with_capacity(text.len + 16)
+            delta.push_str("{\"content\":")
+            push_json_str(mut delta, text)
+            delta.push_byte('}')
+            let delta_str = delta.into_str() catch { _ => return false }
+            if !s.emit(delta_str, .None, .None) { return false }
+            s.text_bytes += text.len
+        }
+    }
+    true
+}

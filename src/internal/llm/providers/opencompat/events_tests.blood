@@ -1,0 +1,66 @@
+namespace providers.opencompat
+
+priv fn cat(parts: [str]) -> str {
+    let out = "".clone()
+    for p in parts { out.push(p) }
+    move out
+}
+
+priv fn run_chat(raw: [u8]) -> (str, bool) needs { providers.gemini.OcNative } {
+    let s = providers.responses.Stream.new()
+    s.start_provider("chat")
+    let out = std.bytes.Bytes.zeroed(65536)
+    let n = providers.responses.drain(mut s, 0, raw, 0, 200, mut out.slice_mut(0, 65536))
+    let text = out.to_str_range(0, n) catch { _ => "" }
+    (move text, s.tool_batch_complete())
+}
+
+test "opencompat chat streams deltas, array content, reasoning precedence, tools, and trailing usage" {
+    provide { providers.gemini.OcNative } {
+        let raw = cat([
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"r1\",\"reasoning_content\":\"r2\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image_url\",\"url\":\"u\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
+            "data: [DONE]\n\n",
+        ])
+        let (out, tb) = run_chat(raw)
+        assert out == cat([
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"r1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n",
+        ])
+        assert tb
+    }
+}
+
+test "opencompat chat enforces depth 64 limit and rejects invalid choice/message shapes" {
+    provide { providers.gemini.OcNative } {
+        let ok64 = std.bytes.Bytes.new()
+        ok64.push_str("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"x\":")
+        for _ in 0..63 { ok64.push_byte('[') }
+        ok64.push_byte('1')
+        for _ in 0..63 { ok64.push_byte(']') }
+        ok64.push_str("}\n\n")
+        let (o64, _) = run_chat(ok64.view_of())
+        assert o64 == "+{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n"
+
+        let bad65 = std.bytes.Bytes.new()
+        bad65.push_str("data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"x\":")
+        for _ in 0..64 { bad65.push_byte('[') }
+        bad65.push_byte('1')
+        for _ in 0..64 { bad65.push_byte(']') }
+        bad65.push_str("}\n\n")
+        let (o65, _) = run_chat(bad65.view_of())
+        assert o65 == "-Invalid ChatGPT event"
+
+        let (wbad, _) = run_chat(cat([
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"b\"}}]}\n\n",
+        ]))
+        assert wbad == "-Invalid ChatGPT event"
+        let (fbad, _) = run_chat("data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"x\"}},\"finish_reason\":\"stop\"}]}\n\n")
+        assert fbad == "-Invalid ChatGPT event"
+        let (ebad, _) = run_chat("data: {\"choices\":[]}\n\n")
+        assert ebad == "-Invalid ChatGPT event"
+    }
+}

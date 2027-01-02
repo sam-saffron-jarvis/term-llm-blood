@@ -1,0 +1,308 @@
+namespace providers.responses
+
+// Collect, validate, and assemble Responses API function_call tool items.
+// Fragments accumulate linearly in a Bytes buffer (no quadratic string copying).
+
+pub struct PendingCall {
+    pub index: i64
+    pub call_id: Option<str> = .None
+    pub item_id: Option<str> = .None
+    pub name: Option<str> = .None
+    pub arguments: Option<str> = .None
+    pub parts: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct AssembledCall {
+    pub index: i64
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+priv fn valid_call_string(n: std.json.DocNode) -> bool {
+    let .Some(bs) = node_str_bytes(n) else { return false }
+    bs.len <= GPT_LIMIT && !has_nul(bs)
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0b || b == 0x0c
+}
+
+priv fn valid_identity_bytes(bs: [u8]) -> bool {
+    if bs.len > GPT_LIMIT || has_nul(bs) { return false }
+    for i in 0..bs.len {
+        if !is_ascii_space(bs[i]) { return true }
+    }
+    false
+}
+
+priv fn valid_identity_node(n: std.json.DocNode) -> Option<str> {
+    let .Some(bs) = node_str_bytes(n) else { return .None }
+    if !valid_identity_bytes(bs) { return .None }
+    n.as_str()
+}
+
+priv fn merge_identity(mut slot: Option<str>, opt_node: Option<std.json.DocNode>) -> bool {
+    let .Some(node) = opt_node else { return true }
+    let .Some(val) = valid_identity_node(node) else { return false }
+    if slot is .Some(old) {
+        old == val
+    } else {
+        slot = .Some(move val)
+        true
+    }
+}
+
+priv fn ensure_pending_call(mut s: Stream, index: i64) -> u64 {
+    if s.resp_call_index.lookup(index) is .Some(slot) {
+        return slot
+    }
+    let slot = s.resp_calls.len()
+    s.resp_calls.push(PendingCall { index })
+    let _ = s.resp_call_index.insert(index, slot)
+    slot
+}
+
+priv fn add_fragment(mut call: PendingCall, opt_val: Option<std.json.DocNode>) -> bool {
+    let .Some(val) = opt_val else { return false }
+    if !valid_call_string(val) { return false }
+    let .Some(bs) = node_str_bytes(val) else { return false }
+    if bs.len == 0 || call.arguments.is_some() { return true }
+    if bs.len > GPT_LIMIT - call.parts.len() { return false }
+    call.parts.push_bytes(bs)
+    true
+}
+
+priv fn set_arguments(keep_streamed: bool, mut call: PendingCall, opt_val: Option<std.json.DocNode>) -> bool {
+    let .Some(val) = opt_val else { return false }
+    if !valid_call_string(val) { return false }
+    let .Some(bs) = node_str_bytes(val) else { return false }
+    // Match Go FinishCall: empty snapshots do not erase earlier deltas.
+    if keep_streamed && bs.len == 0 { return true }
+    // Done and completed contain whole snapshots, not additional fragments.
+    let .Some(s) = val.as_str() else { return false }
+    call.arguments = .Some(move s)
+    call.parts.clear()
+    true
+}
+
+priv fn merge_item(mut s: Stream, index: i64, item: std.json.DocNode, done: bool) -> bool {
+    let slot = ensure_pending_call(mut s, index)
+    let keep = s.keep_streamed_arguments
+    if !merge_identity(mut s.resp_calls[slot].call_id, item.get("call_id")) ||
+        !merge_identity(mut s.resp_calls[slot].item_id, item.get("id")) ||
+        !merge_identity(mut s.resp_calls[slot].name, item.get("name")) {
+        return false
+    }
+    let .Some(args) = item.get("arguments") else { return true }
+    if done {
+        set_arguments(keep, mut s.resp_calls[slot], .Some(args))
+    } else {
+        add_fragment(mut s.resp_calls[slot], .Some(args))
+    }
+}
+
+pub fn handle_call_event(mut s: Stream, event: std.json.DocNode) -> bool {
+    let added = field_str_eq(event, "type", "response.output_item.added")
+    let item_done = field_str_eq(event, "type", "response.output_item.done")
+    let delta = field_str_eq(event, "type", "response.function_call_arguments.delta")
+    let args_done = field_str_eq(event, "type", "response.function_call_arguments.done")
+    let item_opt = event.get("item")
+    if added || item_done {
+        let .Some(item) = item_opt else { return true }
+        if !field_str_eq(item, "type", "function_call") { return true }
+    } else if !delta && !args_done {
+        return true
+    }
+
+    // As in the Go adapter, an omitted output_index defaults to zero.
+    let index: i64 = if event.get("output_index") is .Some(wi) {
+        let .Some(n) = node_int(wi) else {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return false
+        }
+        if n < 0 {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return false
+        }
+        n
+    } else {
+        0
+    }
+
+    if added || item_done {
+        let .Some(item) = item_opt else {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return false
+        }
+        if !merge_item(mut s, index, item, item_done) {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return false
+        }
+    } else {
+        let slot = ensure_pending_call(mut s, index)
+        let keep = s.keep_streamed_arguments
+        if !merge_identity(mut s.resp_calls[slot].item_id, event.get("item_id")) ||
+            !merge_identity(mut s.resp_calls[slot].name, event.get("name")) {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return false
+        }
+        let ok = if delta {
+            add_fragment(mut s.resp_calls[slot], event.get("delta"))
+        } else {
+            set_arguments(keep, mut s.resp_calls[slot], event.get("arguments"))
+        }
+        if !ok {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return false
+        }
+    }
+    true
+}
+
+priv fn sort_slots_by_index(calls: [PendingCall], mut slots: Vec<u64>) {
+    let n = slots.len()
+    if n <= 1 { return }
+    // Heapsort O(n log n) by ascending calls[slot].index.
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        sift_down_slots(calls, mut slots, start, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let tmp = slots[0]
+        slots[0] = slots[end]
+        slots[end] = tmp
+        sift_down_slots(calls, mut slots, 0, end)
+    }
+}
+
+priv fn sift_down_slots(calls: [PendingCall], mut slots: Vec<u64>, root: u64, end: u64) {
+    let cur = root
+    loop {
+        let left = cur * 2 + 1
+        if left >= end { break }
+        let swap = if calls[slots[cur]].index < calls[slots[left]].index { left } else { cur }
+        let right = left + 1
+        if right < end && calls[slots[swap]].index < calls[slots[right]].index {
+            swap = right
+        }
+        if swap == cur { break }
+        let tmp = slots[cur]
+        slots[cur] = slots[swap]
+        slots[swap] = tmp
+        cur = swap
+    }
+}
+
+pub fn assemble_calls(mut s: Stream, response: std.json.DocNode) -> Option<Vec<AssembledCall>> {
+    if response.get("output") is .Some(output) {
+        if output.kind() != .Array {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return .None
+        }
+        let elems = output.elems()
+        let i: i64 = 0
+        while (elems.next(output)) is .Some(item) {
+            if field_str_eq(item, "type", "function_call") {
+                if !merge_item(mut s, i, item, true) {
+                    s.error = .Some("Invalid ChatGPT tool call")
+                    return .None
+                }
+            }
+            i += 1
+        }
+    }
+
+    let count = s.resp_calls.len()
+    let result: Vec<AssembledCall> = []
+    if count == 0 { return .Some(move result) }
+
+    let slots: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { slots.push(i) }
+    sort_slots_by_index(s.resp_calls.view_of(), mut slots)
+
+    let seen_ids: Map<str, bool> = Map.with_capacity(count)
+    let remaining = GPT_LIMIT
+    for slot in slots {
+        let call = s.resp_calls[slot]
+        let .Some(id) = call.call_id else {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return .None
+        }
+        let .Some(name) = call.name else {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return .None
+        }
+        if !valid_identity_bytes(id) || !valid_identity_bytes(name) {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return .None
+        }
+        if seen_ids.contains_str(id) {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return .None
+        }
+        let _ = seen_ids.insert(id.clone(), true)
+
+        let args_str: str = if call.arguments is .Some(a) {
+            if a.len() == 0 || a.len() > remaining {
+                s.error = .Some("Invalid ChatGPT tool call")
+                return .None
+            }
+            a.clone()
+        } else {
+            let sz = call.parts.len()
+            if sz == 0 || sz > remaining {
+                s.error = .Some("Invalid ChatGPT tool call")
+                return .None
+            }
+            call.parts.to_str() catch {
+                _ => {
+                    s.error = .Some("Invalid ChatGPT tool call")
+                    return .None
+                },
+            }
+        }
+
+        // Strict jansson check: must parse as JSON object with no duplicate keys.
+        let parsed = parse_json(args_str, true)
+        let ok = if parsed is .Some(doc) { doc.root().kind() == .Object } else { false }
+        if !ok {
+            s.error = .Some("Invalid ChatGPT tool call")
+            return .None
+        }
+        remaining -= args_str.len()
+        result.push(AssembledCall {
+            index: call.index,
+            id: id.clone(),
+            name: name.clone(),
+            arguments: move args_str,
+        })
+    }
+    .Some(move result)
+}
+
+// Serialize assembled calls as ChatCompletions delta JSON:
+// {"tool_calls":[{"index":...,"id":...,"type":"function","function":{"name":...,"arguments":...}},...]}
+pub fn encode_calls_delta(calls: [AssembledCall]) -> str {
+    if calls.len == 0 { return "{}".clone() }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"tool_calls\":[")
+    for i in 0..calls.len {
+        if i > 0 { out.push_byte(',') }
+        let c = calls[i]
+        out.push_str("{\"index\":")
+        out.push_i64(c.index)
+        out.push_str(",\"id\":")
+        push_json_str(mut out, c.id)
+        out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+        push_json_str(mut out, c.name)
+        out.push_str(",\"arguments\":")
+        push_json_str(mut out, c.arguments)
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+    out.into_str() catch { _ => "{}" }
+}

@@ -1,0 +1,416 @@
+namespace providers.responses
+
+priv fn cat(parts: [str]) -> str {
+    let out = "".clone()
+    for p in parts { out.push(p) }
+    move out
+}
+
+priv fn drain_all_chunks(
+    wire: Option<str>,
+    scoped_worker: bool,
+    replay_handle: u64,
+    input: [u8],
+    chunk_size: u64,
+    init_cap: u64,
+    use_rewind: bool,
+) -> (str, bool, bool) needs { providers.gemini.OcNative } {
+    let s = Stream.new()
+    if wire is .Some(w) {
+        s.start_provider(w)
+    } else {
+        s.prepare_state(scoped_worker)
+    }
+    let acc = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let failed = false
+    while pos < input.len && !failed {
+        let take = if pos + chunk_size <= input.len { chunk_size } else { input.len - pos }
+        let slice = if use_rewind { input[pos..pos + take] } else { input[0..pos + take] }
+        let cap = init_cap
+        loop {
+            let buf = std.bytes.Bytes.zeroed(cap)
+            let n = drain(mut s, replay_handle, slice, 0, 3, mut buf.slice_mut(0, cap))
+            if n > cap {
+                cap = cap * 2 + 128
+                continue
+            }
+            if n > 0 {
+                acc.push_bytes(buf.view_range(0, n))
+                if buf.byte(0) == '-' { failed = true }
+            }
+            break
+        }
+        if use_rewind { s.rewind() }
+        pos += take
+    }
+    if !failed {
+        let final_slice: [u8] = if use_rewind { [] } else { input }
+        let cap = init_cap
+        loop {
+            let buf = std.bytes.Bytes.zeroed(cap)
+            let n = drain(mut s, replay_handle, final_slice, 0, 200, mut buf.slice_mut(0, cap))
+            if n > cap {
+                cap = cap * 2 + 128
+                continue
+            }
+            if n > 0 { acc.push_bytes(buf.view_range(0, n)) }
+            break
+        }
+    }
+    let text = acc.into_str() catch { _ => "" }
+    (move text, s.grok_calls_pending(), s.tool_batch_complete())
+}
+
+test "strict jansson JSON parser enforces duplicate keys, NUL, surrogates, int64, reals, and depth 2048" {
+    assert parse_json("{\"a\":1,\"a\":2}", true).is_none()
+    assert parse_json("{\"x\":{\"a\":1,\"a\":2}}", true).is_none()
+    assert parse_json("{\"a\":1,\"a\":2}", false).is_some()
+    assert parse_json("{\"a\":\"x\\u0000y\"}", true).is_none()
+    assert parse_json("{\"a\\u0000b\":1}", true).is_none()
+    assert parse_json("{\"a\":\"\\ud800\"}", true).is_none()
+    assert parse_json("{\"a\":\"\\udc00\"}", true).is_none()
+    assert parse_json("{\"a\":\"\\ud83d\\ude00\"}", true).is_some()
+    assert parse_json("{\"a\":9223372036854775807}", true).is_some()
+    assert parse_json("{\"a\":9223372036854775808}", true).is_none()
+    assert parse_json("{\"a\":-9223372036854775808}", true).is_some()
+    assert parse_json("{\"a\":-9223372036854775809}", true).is_none()
+    assert parse_json("{\"a\":1e309}", true).is_none()
+    assert parse_json("{\"a\":1e-400}", true).is_some()
+    assert parse_json("{\"a\":1} trailing", true).is_none()
+    assert parse_json("\"scalar\"", true).is_none()
+
+    let .Some(doc) = parse_json("{\"z\":-0,\"f\":1.0,\"e\":1e0}", true) else { assert false; return }
+    let .Some(z) = doc.root().get("z") else { assert false; return }
+    let .Some(f) = doc.root().get("f") else { assert false; return }
+    let .Some(e) = doc.root().get("e") else { assert false; return }
+    assert node_int(z) == .Some(0)
+    assert node_int(f) == .None
+    assert node_int(e) == .None
+
+    let d2048 = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..2048 { d2048.push_byte('[') }
+    for _ in 0..2048 { d2048.push_byte(']') }
+    assert parse_json(d2048.view_of(), true).is_some()
+
+    let d2049 = std.bytes.Bytes.with_capacity(4098)
+    for _ in 0..2049 { d2049.push_byte('[') }
+    for _ in 0..2049 { d2049.push_byte(']') }
+    assert parse_json(d2049.view_of(), true).is_none()
+
+    let .Some(fdoc) = parse_json("{\"s\":\"\\u0001\\u001f\",\"a\":1e-5,\"b\":0.0001,\"c\":1e16,\"d\":-0.0}", true) else { assert false; return }
+    let dumped = dump_json_node(fdoc.root(), false).into_str()?
+    assert dumped == "{\"s\":\"\\u0001\\u001F\",\"a\":1e-5,\"b\":0.0001,\"c\":1e16,\"d\":-0.0}"
+}
+
+test "responses arbitrary chunking across UTF-8, CRLF, and data prefix produces identical bytes" {
+    let raw = cat([
+        "\r\n  \r\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi 🚀\"}\r\n\r\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}\r\n\r\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\r\n\r\n",
+    ])
+    let expected = cat([
+        "+{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi 🚀\"}}]}\n",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\",\"reasoning_kind\":\"summary\"}}]}\n",
+        "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":6,\"prompt_tokens\":4,\"completion_tokens\":2}}\n",
+    ])
+
+    provide { providers.gemini.OcNative } {
+        let (whole, gp, tb) = drain_all_chunks(.Some("responses"), false, 0, raw, raw.len(), 65536, false)
+        assert whole == expected
+        assert !gp
+        assert !tb
+
+        let (by1, gp1, tb1) = drain_all_chunks(.Some("responses"), false, 0, raw, 1, 8, true)
+        assert by1 == cat([
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi 🚀\"}}]}\n",
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\",\"reasoning_kind\":\"summary\"}}]}\n",
+            "+{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":6,\"prompt_tokens\":4,\"completion_tokens\":2}}\n",
+        ])
+        assert !gp1
+        assert !tb1
+
+        let bytes: [u8] = raw
+        for cut in 1..bytes.len {
+            let s = Stream.new()
+            s.start_provider("responses")
+            let out = std.bytes.Bytes.zeroed(4096)
+            let got = std.bytes.Bytes.new()
+            let n1 = drain(mut s, 0, bytes[0..cut], 0, 3, mut out.slice_mut(0, 4096))
+            if n1 > 0 { got.push_bytes(out.view_range(1, n1)) }
+            let n2 = drain(mut s, 0, bytes, 0, 200, mut out.slice_mut(0, 4096))
+            if n2 > 0 { got.push_bytes(out.view_range(1, n2)) }
+            assert got.to_str()? == expected[1..]
+        }
+    }
+}
+
+test "responses truncation, repeated EOF, cap+1 retry, and events after completion" {
+    provide { providers.gemini.OcNative } {
+        let (trunc, _, _) = drain_all_chunks(.Some("responses"), false, 0,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n", 1024, 1024, false)
+        assert trunc == "+{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n-ChatGPT response did not complete"
+
+        let (mid, _, _) = drain_all_chunks(.Some("responses"), false, 0, "data: {\"type\":\"x\"", 1024, 1024, false)
+        assert mid == "-Truncated ChatGPT response stream"
+
+        let late_raw = cat([
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n",
+        ])
+        let (late, _, _) = drain_all_chunks(.Some("responses"), false, 0, late_raw, 1024, 1024, false)
+        assert late == "-Invalid ChatGPT event"
+
+        let s = Stream.new()
+        s.start_provider("responses")
+        let raw_str = cat([
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let raw: [u8] = raw_str
+        let tiny = std.bytes.Bytes.zeroed(16)
+        let big = std.bytes.Bytes.zeroed(4096)
+        let r1 = drain(mut s, 0, raw, 0, 200, mut tiny.slice_mut(0, 16))
+        assert r1 == 17
+        let r2 = drain(mut s, 0, raw, 0, 200, mut big.slice_mut(0, 4096))
+        assert big.to_str_range(0, r2)? == cat([
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+        ])
+        let r3 = drain(mut s, 0, raw, 0, 200, mut big.slice_mut(0, 4096))
+        assert r3 == 0
+        let extra: [u8] = "x"
+        s.rewind()
+        let r4 = drain(mut s, 0, extra, 0, 200, mut big.slice_mut(0, 4096))
+        assert big.to_str_range(0, r4)? == "-Unexpected ChatGPT response bytes after EOF"
+    }
+}
+
+test "responses tool calls validate IDs, duplicates, index conflicts, arguments JSON, and flags" {
+    provide { providers.gemini.OcNative } {
+        let valid_call = cat([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_0\",\"call_id\":\"c1\",\"name\":\"read\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"p\\\":\\\"x\\\"}\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (out, gp, tb) = drain_all_chunks(.Some("responses"), false, 0, valid_call, 1024, 4096, false)
+        assert out == "+{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n"
+        assert gp
+        assert tb
+
+        let partial = cat([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\" }}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (p_out, p_gp, p_tb) = drain_all_chunks(.Some("responses"), false, 0, partial, 1024, 4096, false)
+        assert p_out == "-Invalid ChatGPT tool call"
+        assert !p_gp
+        assert !p_tb
+
+        let dup_arg = cat([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{\\\"a\\\":1,\\\"a\\\":2}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (da_out, _, _) = drain_all_chunks(.Some("responses"), false, 0, dup_arg, 1024, 4096, false)
+        assert da_out == "-Invalid ChatGPT tool call"
+
+        let dup_id = cat([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"a\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"b\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (di_out, _, _) = drain_all_chunks(.Some("responses"), false, 0, dup_id, 1024, 4096, false)
+        assert di_out == "-Invalid ChatGPT tool call"
+
+        let conflict = cat([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"a\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"a\",\"arguments\":\"{}\"}}\n\n",
+        ])
+        let (cf_out, _, _) = drain_all_chunks(.Some("responses"), false, 0, conflict, 1024, 4096, false)
+        assert cf_out == "-Invalid ChatGPT tool call"
+
+        let empty_snap = cat([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"k\\\":1}\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (es_def, _, _) = drain_all_chunks(.Some("responses"), false, 0, empty_snap, 1024, 4096, false)
+        assert es_def == "-Invalid ChatGPT tool call"
+        let (es_oc, _, es_tb) = drain_all_chunks(.Some("opencode-responses"), false, 0, empty_snap, 1024, 4096, false)
+        assert es_oc == "+{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"k\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n"
+        assert es_tb
+    }
+}
+
+test "refusals classify cyber_policy, flagged_prompt, worker_refusal, and replay_refusal" {
+    assert responses_http_refusal("{\"error\":{\"code\":\"cyber_policy\",\"message\":\"  blocked  \"}}") ==
+        .Some("{\"provider\":\"Responses API\",\"type\":\"cyber\",\"code\":\"cyber_policy\",\"category\":\"\",\"explanation\":\"blocked\"}")
+    assert responses_http_refusal("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Your prompt was flagged as unsafe.\"}}") ==
+        .Some("{\"provider\":\"Responses API\",\"type\":\"policy\",\"code\":\"invalid_prompt\",\"category\":\"\",\"explanation\":\"Your prompt was flagged as unsafe.\"}")
+    assert responses_http_refusal("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"thi\u{017f} input ha\u{017f} been flagged\"}}") ==
+        .Some("{\"provider\":\"Responses API\",\"type\":\"policy\",\"code\":\"invalid_prompt\",\"category\":\"\",\"explanation\":\"thi\u{017f} input ha\u{017f} been flagged\"}")
+    assert responses_http_refusal("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Your prompt was not flagged.\"}}") == .None
+    assert responses_http_refusal("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"flagged_field invalid\"}}") == .None
+    assert responses_http_refusal("{\"code\":\"cyber_policy\",\"detail\":\"from detail\"}") ==
+        .Some("{\"provider\":\"Responses API\",\"type\":\"cyber\",\"code\":\"cyber_policy\",\"category\":\"\",\"explanation\":\"from detail\"}")
+
+    provide { providers.gemini.OcNative } {
+        let stream = cat([
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"tentative\"}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"sh\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.refusal.delta\",\"delta\":\"secret provider text\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (wout, _, wtb) = drain_all_chunks(.None, true, 0, stream, 1024, 4096, false)
+        assert wout == cat([
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tentative\"}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"provider refused\"},\"finish_reason\":\"stop\"}]}\n",
+        ])
+        assert !wtb
+    }
+}
+
+test "encrypted reasoning replay stays out of deltas and attaches only to matching continuation" {
+    let rh = replay_open_ffi()
+    assert rh != 0
+    defer { replay_drop_ffi(rh) }
+
+    provide { providers.gemini.OcNative } {
+        let turn1 = cat([
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"completed\",\"encrypted_content\":\"ENCRYPTED_BLOB_XYZ\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"s\"}]}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"status\":\"completed\",\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\\\"a\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (out, gp, tb) = drain_all_chunks(.Some("grok-responses"), false, rh, turn1, 64, 4096, false)
+        assert !out.contains("ENCRYPTED_BLOB_XYZ")
+        assert gp
+        assert tb
+        assert replay_has_pairs_ffi(rh) == 1
+
+        let next_input = "[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\\\"a\\\"}\"}]"
+        let attached = std.bytes.Bytes.zeroed(4096)
+        let n = replay_attach_ffi(rh, next_input, mut attached.slice_mut(0, 4096))
+        assert n > 0
+        assert attached.to_str_range(0, n.to_u64())? == cat([
+            "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"ENCRYPTED_BLOB_XYZ\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"s\"}]},",
+            "{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\\\"a\\\"}\",\"id\":\"fc_1\",\"status\":\"completed\"}]",
+        ])
+
+        let bad_input = "[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"}]"
+        assert replay_attach_ffi(rh, bad_input, mut attached.slice_mut(0, 4096)) == -1
+
+        let rh2 = replay_open_ffi()
+        defer { replay_drop_ffi(rh2) }
+        let ref_turn = cat([
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.refusal.delta\",\"delta\":\"no\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n",
+        ])
+        let (rout, rgp, rtb) = drain_all_chunks(.Some("scoped-responses"), false, rh2, ref_turn, 256, 4096, false)
+        assert rout == "+{\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"}}]}\n-Invalid ChatGPT event"
+        assert !rgp
+        assert !rtb
+
+        let rh3 = replay_open_ffi()
+        defer { replay_drop_ffi(rh3) }
+        let over_idx = "data: {\"type\":\"response.output_item.done\",\"output_index\":1024,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"e\"}}\n\n"
+        let (oi_out, _, _) = drain_all_chunks(.Some("grok-responses"), false, rh3, over_idx, 256, 4096, false)
+        assert oi_out == "-Invalid ChatGPT event"
+    }
+}
+
+test "retry-after parsing, backoff numbers, duration formatting, and status messages match exact literals" {
+    assert retryable_status(408)
+    assert retryable_status(425)
+    assert retryable_status(429)
+    assert retryable_status(500)
+    assert retryable_status(599)
+    assert !retryable_status(400)
+    assert !retryable_status(401)
+    assert !retryable_status(600)
+
+    assert retry_backoff(0, 0) == 500
+    assert retry_backoff(1, 0) == 500
+    assert retry_backoff(1, 500) == 1000
+    assert retry_backoff(1, 1000) == 1500
+    assert retry_backoff(2, 500) == 2000
+    assert retry_backoff(5, 1000) == 24000
+    assert retry_backoff(6, 500) == 30000
+    assert retry_backoff(99, 1000) == 30000
+
+    assert format_duration(0) == "0 seconds"
+    assert format_duration(59999) == "59 seconds"
+    assert format_duration(60000) == "1 minutes"
+    assert format_duration(61000) == "1m 1s"
+    assert format_duration(3599000) == "59m 59s"
+    assert format_duration(3600000) == "1 hours"
+    assert format_duration(3660000) == "1h 1m"
+    assert format_duration(7200000) == "2 hours"
+
+    let hdr = HttpHeaders {}
+    http_header(mut hdr, "Retry-After-Ms: 1250\r\n", 1700000000)
+    assert hdr.retry_after_ms == 1250
+    http_header(mut hdr, "Retry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\n", 1700000000)
+    assert hdr.retry_after == 0
+    http_header(mut hdr, "Retry-After: Thu, 01 Jan 2037 00:00:00 GMT\r\n", 2114380700)
+    assert hdr.retry_after == 100000
+    http_header(mut hdr, "X-Codex-Primary-Used-Percent: 100\r\n", 1700000000)
+    http_header(mut hdr, "X-Codex-Secondary-Used-Percent: 40\r\n", 1700000000)
+    assert hdr.primary_used == 100
+    assert hdr.secondary_used == 40
+
+    let h2 = HttpHeaders { primary_used: 100, secondary_used: 40 }
+    let body = "{\"error\":{\"plan_type\":\"plus\",\"resets_in_seconds\":7200}}"
+    assert status_message(429, h2, body, 1700000000) ==
+        "ChatGPT usage limit reached (HTTP 429, plus plan). Resets in 2 hours (usage: primary 100%, weekly 40%)."
+    assert status_message(529, HttpHeaders {}, "", 1700000000) ==
+        "ChatGPT is overloaded (HTTP 529). Try again shortly."
+    assert status_message(400, HttpHeaders {}, "{\"error\":{\"code\":\"server_is_overloaded\"}}", 1700000000) ==
+        "ChatGPT is overloaded (HTTP 400). Try again shortly."
+    assert retry_after(HttpHeaders {}, 429, "{\"error\":{\"resets_in_seconds\":10,\"resets_in_seconds\":90}}", 1700000000) == 90000
+}
+
+test "Stream.fail_with clips multibyte UTF-8 messages on character boundaries" {
+    // 318 ASCII bytes + 4-byte emoji ("🚀" = bytes 318..322) => clips to 318 bytes.
+    let prefix318 = "".clone()
+    for _ in 0..318 { prefix318.push("a") }
+    let msg4 = cat([prefix318.clone(), "🚀tail"])
+    let s1 = Stream.new()
+    s1.fail_with(msg4)
+    assert s1.failure == .Some(prefix318.clone())
+
+    // 317 ASCII bytes + 3-byte char ("€" = bytes 317..320) => byte 319 is continuation => clips to 317 bytes.
+    let prefix317 = "".clone()
+    for _ in 0..317 { prefix317.push("b") }
+    let msg3 = cat([prefix317.clone(), "€tail"])
+    let s2 = Stream.new()
+    s2.fail_with(msg3)
+    assert s2.failure == .Some(prefix317.clone())
+
+    // 318 ASCII bytes + 2-byte char ("é" = bytes 318..320) => byte 319 is continuation => clips to 318 bytes.
+    let msg2 = cat([prefix318.clone(), "étail"])
+    let s3 = Stream.new()
+    s3.fail_with(msg2)
+    assert s3.failure == .Some(prefix318.clone())
+
+    // 315 ASCII bytes + 4-byte emoji (bytes 315..319) + "!" (byte 319) => exact 319-byte boundary kept.
+    let prefix315 = "".clone()
+    for _ in 0..315 { prefix315.push("c") }
+    let exact319 = cat([prefix315.clone(), "🚀"])
+    let msg_exact = cat([exact319.clone(), "!extra"])
+    let s4 = Stream.new()
+    s4.fail_with(msg_exact)
+    assert s4.failure == .Some(exact319)
+
+    // Pure multibyte (100 x 4-byte = 400 bytes) => clips to 79 x 4 = 316 bytes.
+    let emojis = "".clone()
+    for _ in 0..100 { emojis.push("🚀") }
+    let expected79 = "".clone()
+    for _ in 0..79 { expected79.push("🚀") }
+    let s5 = Stream.new()
+    s5.fail_with(emojis)
+    assert s5.failure == .Some(expected79)
+}
+

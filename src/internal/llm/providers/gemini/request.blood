@@ -1,0 +1,667 @@
+namespace providers.gemini
+
+// Gemini generateContent request encoder and delegated thinkingConfig wrapper
+// (ported from gemini/provider.c and gemini/delegated_body.c).
+//
+// FFI return codes for term_gemini_request / term_gemini_delegated_body:
+//   1  = encoded compact JSON written to out[0..out_len]
+//  -1  = invalid request (out_len = 0)
+//  -2  = output buffer too small (out_len = required byte length)
+//   0  = trap / unexpected failure (fail closed)
+
+priv const GEMINI_MAX_DEPTH: u64 = 64
+priv const INT32_MAX_I64: i64 = 2147483647
+
+priv fn is_missing(opt: Option<std.json.DocNode>) -> bool {
+    match opt {
+        .None => true,
+        .Some(n) => n.kind() == .Null,
+    }
+}
+
+priv fn str_bytes(opt: Option<std.json.DocNode>) -> Option<[u8]> from opt {
+    let .Some(n) = opt else { return .None }
+    providers.responses.node_str_bytes(n)
+}
+
+priv fn nonempty_str(opt: Option<std.json.DocNode>) -> Option<[u8]> from opt {
+    let .Some(bs) = str_bytes(opt) else { return .None }
+    if bs.len == 0 { return .None }
+    .Some(bs)
+}
+
+priv fn is_str(opt: Option<std.json.DocNode>, expected: str) -> bool {
+    let .Some(bs) = str_bytes(opt) else { return false }
+    let lit: [u8] = expected
+    providers.responses.bytes_eq(bs, lit)
+}
+
+priv fn copy_bytes(xs: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(xs.len)
+    b.push_bytes(xs)
+    move b
+}
+
+// Iterative validation matching gemini/provider.c validate_json(value, 0, &GPT_LIMIT):
+// depth > 64 rejected, total node + key + string byte budget <= GPT_LIMIT, no embedded NUL.
+priv fn validate_json_budget(root: std.json.DocNode) -> bool {
+    let remaining = providers.responses.GPT_LIMIT
+    let nodes: Vec<std.json.DocNode> = []
+    let depths: Vec<u64> = []
+    nodes.push(root)
+    depths.push(0)
+    while !nodes.is_empty() {
+        let node = nodes.pop() catch { std.NotFound { .. } => break }
+        let depth = depths.pop() catch { std.NotFound { .. } => break }
+        if depth > GEMINI_MAX_DEPTH || remaining == 0 { return false }
+        remaining -= 1
+        match node.kind() {
+            .Str => {
+                let .Some(bs) = node.as_str_bytes() else { return false }
+                if bs.len > remaining || providers.responses.has_nul(bs) { return false }
+                remaining -= bs.len
+            },
+            .Array => {
+                let elems = node.elems()
+                while (elems.next(node)) is .Some(el) {
+                    nodes.push(el)
+                    depths.push(depth + 1)
+                }
+            },
+            .Object => {
+                let fields = node.fields()
+                while (fields.next(node)) is .Some(f) {
+                    let k = f.key()
+                    if k.len > remaining || providers.responses.has_nul(k) { return false }
+                    remaining -= k.len
+                    nodes.push(f.value)
+                    depths.push(depth + 1)
+                }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+priv fn is_base64_char(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+}
+
+priv fn bytes_starts_with(haystack: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if haystack.len < p.len { return false }
+    providers.responses.bytes_eq(haystack[0..p.len], p)
+}
+
+priv fn append_text_part(mut parts: Vec<std.bytes.Bytes>, text_opt: Option<std.json.DocNode>) -> bool {
+    let .Some(bs) = str_bytes(text_opt) else { return false }
+    if bs.len == 0 { return true }
+    let out = std.bytes.Bytes.with_capacity(bs.len + 16)
+    out.push_str("{\"text\":")
+    providers.responses.push_json_str(mut out, bs)
+    out.push_byte('}')
+    parts.push(move out)
+    true
+}
+
+priv fn append_image_part(mut parts: Vec<std.bytes.Bytes>, img_opt: Option<std.json.DocNode>) -> bool {
+    let .Some(iu) = img_opt else { return false }
+    if iu.kind() != .Object { return false }
+    let .Some(url) = str_bytes(iu.get("url")) else { return false }
+    if !bytes_starts_with(url, "data:image/") { return false }
+    let sep = std.bytes.find_byte(url, 5, url.len, ';')
+    if sep >= url.len || sep == 11 || sep - 5 > 64 { return false }
+    if sep + 8 > url.len || !bytes_starts_with(url[sep..url.len], ";base64,") { return false }
+    for i in 11..sep {
+        let c = url[i]
+        let subtype_ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+        if !subtype_ok { return false }
+    }
+    let data = url[sep + 8..url.len]
+    if data.len == 0 || (data.len % 4) != 0 { return false }
+    let n = data.len
+    if data[n - 1] == '=' { n -= 1 }
+    if data[n - 1] == '=' { n -= 1 }
+    for i in 0..n {
+        if !is_base64_char(data[i]) { return false }
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len + 64)
+    out.push_str("{\"inlineData\":{\"mimeType\":")
+    providers.responses.push_json_str(mut out, url[5..sep])
+    out.push_str(",\"data\":")
+    providers.responses.push_json_str(mut out, data)
+    out.push_str("}}")
+    parts.push(move out)
+    true
+}
+
+priv fn append_content_parts(mut parts: Vec<std.bytes.Bytes>, content_opt: Option<std.json.DocNode>, allow_images: bool) -> bool {
+    let .Some(content) = content_opt else { return false }
+    if content.kind() == .Str {
+        return append_text_part(mut parts, .Some(content))
+    }
+    if content.kind() != .Array { return false }
+    let elems = content.elems()
+    while (elems.next(content)) is .Some(part) {
+        if part.kind() != .Object { return false }
+        let ptype = part.get("type")
+        if is_str(ptype, "text") {
+            if !append_text_part(mut parts, part.get("text")) { return false }
+        } else if allow_images && is_str(ptype, "image_url") {
+            if !append_image_part(mut parts, part.get("image_url")) { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Extracts optional thoughtSignature (or fallback thought_signature only when
+// thoughtSignature key is absent). Returns (ok, has_sig, sig_bytes).
+priv fn extract_signature(source: std.json.DocNode) -> (bool, bool, [u8]) from source {
+    let sig_opt = match source.get("thoughtSignature") {
+        .Some(v) => Option.Some(v),
+        .None => source.get("thought_signature"),
+    }
+    if is_missing(sig_opt) { return (true, false, []) }
+    let .Some(bs) = nonempty_str(sig_opt) else { return (false, false, []) }
+    (true, true, bs)
+}
+
+priv struct PendingCall {
+    id: std.bytes.Bytes
+    name: std.bytes.Bytes
+}
+
+priv fn pending_find(pending: [PendingCall], id: [u8]) -> Option<u64> {
+    for i in 0..pending.len {
+        if providers.responses.bytes_eq(pending[i].id.view_of(), id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pending_remove(mut pending: Vec<PendingCall>, idx: u64) {
+    let last = pending.len() - 1
+    if idx != last {
+        pending.swap(idx, last)
+    }
+    let _ = pending.try_pop()
+}
+
+priv fn append_calls(mut parts: Vec<std.bytes.Bytes>, calls_opt: Option<std.json.DocNode>, mut pending: Vec<PendingCall>) -> bool {
+    if is_missing(calls_opt) { return true }
+    let .Some(calls) = calls_opt else { return true }
+    if calls.kind() != .Array { return false }
+    let elems = calls.elems()
+    while (elems.next(calls)) is .Some(call) {
+        if call.kind() != .Object { return false }
+        if !is_str(call.get("type"), "function") { return false }
+        let .Some(id) = nonempty_str(call.get("id")) else { return false }
+        let .Some(fn_node) = call.get("function") else { return false }
+        if fn_node.kind() != .Object { return false }
+        let .Some(name) = nonempty_str(fn_node.get("name")) else { return false }
+        let .Some(raw_args) = str_bytes(fn_node.get("arguments")) else { return false }
+        if pending_find(pending.view_of(), id).is_some() { return false }
+        pending.push(PendingCall { id: copy_bytes(id), name: copy_bytes(name) })
+
+        let args_out = std.bytes.Bytes.new()
+        if raw_args.len == 0 {
+            args_out.push_str("{}")
+        } else {
+            let .Some(doc) = providers.responses.parse_json(raw_args, true) else { return false }
+            let root = doc.root()
+            if root.kind() != .Object || !validate_json_budget(root) { return false }
+            providers.responses.push_json_node(mut args_out, root, false)
+        }
+
+        let (sig_ok, has_sig, sig_bs) = extract_signature(call)
+        if !sig_ok { return false }
+
+        let out = std.bytes.Bytes.with_capacity(id.len + name.len + args_out.len() + 64)
+        out.push_str("{\"functionCall\":{\"id\":")
+        providers.responses.push_json_str(mut out, id)
+        out.push_str(",\"name\":")
+        providers.responses.push_json_str(mut out, name)
+        out.push_str(",\"args\":")
+        out.push_bytes(args_out.view_of())
+        out.push_byte('}')
+        if has_sig {
+            out.push_str(",\"thoughtSignature\":")
+            providers.responses.push_json_str(mut out, sig_bs)
+        }
+        out.push_byte('}')
+        parts.push(move out)
+    }
+    true
+}
+
+priv fn build_result_text(content_opt: Option<std.json.DocNode>) -> Option<std.bytes.Bytes> {
+    let .Some(content) = content_opt else { return .None }
+    if content.kind() == .Str {
+        let .Some(bs) = content.as_str_bytes() else { return .None }
+        return .Some(copy_bytes(bs))
+    }
+    if content.kind() != .Array { return .None }
+    let limit = providers.responses.GPT_LIMIT
+    let total: u64 = 0
+    let elems1 = content.elems()
+    while (elems1.next(content)) is .Some(part) {
+        if part.kind() != .Object { return .None }
+        if !is_str(part.get("type"), "text") { return .None }
+        let .Some(t) = str_bytes(part.get("text")) else { return .None }
+        if t.len > limit - total { return .None }
+        total += t.len
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    let elems2 = content.elems()
+    while (elems2.next(content)) is .Some(part) {
+        let .Some(t) = str_bytes(part.get("text")) else { return .None }
+        out.push_bytes(t)
+    }
+    .Some(move out)
+}
+
+priv fn append_result(mut parts: Vec<std.bytes.Bytes>, msg: std.json.DocNode, mut pending: Vec<PendingCall>) -> bool {
+    let .Some(id) = nonempty_str(msg.get("tool_call_id")) else { return false }
+    let .Some(idx) = pending_find(pending.view_of(), id) else { return false }
+    let .Some(text) = build_result_text(msg.get("content")) else { return false }
+    let (sig_ok, has_sig, sig_bs) = extract_signature(msg)
+    if !sig_ok { return false }
+
+    let out = std.bytes.Bytes.with_capacity(id.len + pending[idx].name.len() + text.len() + 64)
+    out.push_str("{\"functionResponse\":{\"id\":")
+    providers.responses.push_json_str(mut out, id)
+    out.push_str(",\"name\":")
+    providers.responses.push_json_str(mut out, pending[idx].name.view_of())
+    out.push_str(",\"response\":{\"output\":")
+    providers.responses.push_json_str(mut out, text.view_of())
+    out.push_str("}}")
+    if has_sig {
+        out.push_str(",\"thoughtSignature\":")
+        providers.responses.push_json_str(mut out, sig_bs)
+    }
+    out.push_byte('}')
+    parts.push(move out)
+    pending_remove(mut pending, idx)
+    true
+}
+
+priv struct ContentTurn {
+    role_model: bool
+    parts: Vec<std.bytes.Bytes>
+}
+
+priv struct ContentsResult {
+    contents_json: std.bytes.Bytes
+    has_system: bool
+    system_json: std.bytes.Bytes
+}
+
+priv fn build_contents(messages_opt: Option<std.json.DocNode>) -> Option<ContentsResult> {
+    let .Some(messages) = messages_opt else { return .None }
+    if messages.kind() != .Array { return .None }
+    let turns: Vec<ContentTurn> = []
+    let system_parts: Vec<std.bytes.Bytes> = []
+    let pending: Vec<PendingCall> = []
+    let open_tool_turn = false
+
+    let elems = messages.elems()
+    while (elems.next(messages)) is .Some(msg) {
+        if msg.kind() != .Object { return .None }
+        let role_opt = msg.get("role")
+        let content_opt = msg.get("content")
+        if is_str(role_opt, "tool") {
+            if !open_tool_turn {
+                turns.push(ContentTurn { role_model: false, parts: [] })
+                open_tool_turn = true
+            }
+            let .Some(cur) = turns.try_pop() else { return .None }
+            let ok = append_result(mut cur.parts, msg, mut pending)
+            turns.push(move cur)
+            if !ok { return .None }
+            continue
+        }
+        if !pending.is_empty() { return .None }
+        open_tool_turn = false
+        if is_str(role_opt, "system") || is_str(role_opt, "developer") {
+            if !append_content_parts(mut system_parts, content_opt, false) { return .None }
+            continue
+        }
+        let assistant = is_str(role_opt, "assistant")
+        if !assistant && !is_str(role_opt, "user") { return .None }
+        let parts: Vec<std.bytes.Bytes> = []
+        if !assistant || !is_missing(content_opt) {
+            if !append_content_parts(mut parts, content_opt, !assistant) { return .None }
+        }
+        if assistant {
+            if !append_calls(mut parts, msg.get("tool_calls"), mut pending) { return .None }
+        }
+        if !parts.is_empty() {
+            turns.push(ContentTurn { role_model: assistant, parts: move parts })
+        }
+    }
+    if !pending.is_empty() || turns.is_empty() { return .None }
+
+    let contents_json = std.bytes.Bytes.with_capacity(256)
+    contents_json.push_byte('[')
+    for ti in 0..turns.len() {
+        if ti > 0 { contents_json.push_byte(',') }
+        let t = turns[ti]
+        contents_json.push_str(if t.role_model { "{\"role\":\"model\",\"parts\":[" } else { "{\"role\":\"user\",\"parts\":[" })
+        for pi in 0..t.parts.len() {
+            if pi > 0 { contents_json.push_byte(',') }
+            contents_json.push_bytes(t.parts[pi].view_of())
+        }
+        contents_json.push_str("]}")
+    }
+    contents_json.push_byte(']')
+
+    let has_system = !system_parts.is_empty()
+    let system_json = std.bytes.Bytes.new()
+    if has_system {
+        system_json.push_str("{\"parts\":[")
+        for i in 0..system_parts.len() {
+            if i > 0 { system_json.push_byte(',') }
+            system_json.push_bytes(system_parts[i].view_of())
+        }
+        system_json.push_str("]}")
+    }
+    .Some(ContentsResult {
+        contents_json: move contents_json,
+        has_system: has_system,
+        system_json: move system_json,
+    })
+}
+
+priv struct ToolsResult {
+    has_declarations: bool
+    declarations_json: std.bytes.Bytes
+    mode: str
+    has_name_choice: bool
+    name_choice: std.bytes.Bytes
+}
+
+priv fn build_tools(tools_opt: Option<std.json.DocNode>, choice_opt: Option<std.json.DocNode>) -> Option<ToolsResult> {
+    if !is_missing(tools_opt) {
+        let .Some(tn) = tools_opt else { return .None }
+        if tn.kind() != .Array { return .None }
+    }
+    let mode = ""
+    let has_name_choice = false
+    let name_choice = std.bytes.Bytes.new()
+    if !is_missing(choice_opt) {
+        let .Some(ch) = choice_opt else { return .None }
+        if is_str(.Some(ch), "auto") {
+            mode = "AUTO"
+        } else if is_str(.Some(ch), "none") {
+            mode = "NONE"
+        } else if is_str(.Some(ch), "required") {
+            mode = "ANY"
+        } else if ch.kind() == .Object && is_str(ch.get("type"), "function") {
+            let .Some(fn_obj) = ch.get("function") else { return .None }
+            if fn_obj.kind() != .Object { return .None }
+            let .Some(nc) = nonempty_str(fn_obj.get("name")) else { return .None }
+            has_name_choice = true
+            name_choice = copy_bytes(nc)
+            mode = "ANY"
+        } else {
+            return .None
+        }
+    }
+
+    let decls = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let found = false
+    if tools_opt is .Some(tn) {
+        if tn.kind() == .Array {
+            let elems = tn.elems()
+            while (elems.next(tn)) is .Some(tool) {
+                if tool.kind() != .Object { return .None }
+                if !is_str(tool.get("type"), "function") { return .None }
+                let .Some(fn_obj) = tool.get("function") else { return .None }
+                if fn_obj.kind() != .Object { return .None }
+                let .Some(name) = nonempty_str(fn_obj.get("name")) else { return .None }
+
+                let desc_opt = fn_obj.get("description")
+                if desc_opt.is_some() {
+                    if str_bytes(desc_opt).is_none() { return .None }
+                }
+                let schema_opt = fn_obj.get("parameters")
+                if !is_missing(schema_opt) {
+                    let .Some(sn) = schema_opt else { return .None }
+                    if sn.kind() != .Object { return .None }
+                }
+                if has_name_choice && providers.responses.bytes_eq(name_choice.view_of(), name) {
+                    found = true
+                }
+                if count > 0 { decls.push_byte(',') }
+                decls.push_str("{\"name\":")
+                providers.responses.push_json_str(mut decls, name)
+                if desc_opt is .Some(dn) {
+                    if str_bytes(.Some(dn)) is .Some(db) {
+                        decls.push_str(",\"description\":")
+                        providers.responses.push_json_str(mut decls, db)
+                    }
+                }
+                if schema_opt is .Some(sn) {
+                    if sn.kind() == .Object {
+                        decls.push_str(",\"parametersJsonSchema\":")
+                        providers.responses.push_json_node(mut decls, sn, false)
+                    }
+                }
+                decls.push_byte('}')
+                count += 1
+            }
+        }
+    }
+    if (has_name_choice && !found) || (mode == "ANY" && count == 0) {
+        return .None
+    }
+    let final_mode = if mode.is_empty() { "AUTO" } else { mode }
+    .Some(ToolsResult {
+        has_declarations: count > 0,
+        declarations_json: move decls,
+        mode: final_mode,
+        has_name_choice: has_name_choice,
+        name_choice: move name_choice,
+    })
+}
+
+priv fn build_generation_fields(body: std.json.DocNode) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let fields: u64 = 0
+
+    let temp_opt = body.get("temperature")
+    if !is_missing(temp_opt) {
+        let .Some(tn) = temp_opt else { return .None }
+        if tn.kind() != .Number { return .None }
+        let .Some(tv) = tn.as_f64() else { return .None }
+        if tv < 0.0 || tv > 2.0 { return .None }
+        out.push_str("\"temperature\":")
+        providers.responses.push_json_node(mut out, tn, false)
+        fields += 1
+    }
+
+    let top_p_opt = body.get("top_p")
+    if !is_missing(top_p_opt) {
+        let .Some(pn) = top_p_opt else { return .None }
+        if pn.kind() != .Number { return .None }
+        let .Some(pv) = pn.as_f64() else { return .None }
+        if pv < 0.0 || pv > 1.0 { return .None }
+        if fields > 0 { out.push_byte(',') }
+        out.push_str("\"topP\":")
+        providers.responses.push_json_node(mut out, pn, false)
+        fields += 1
+    }
+
+    let tokens_opt = body.get("max_completion_tokens")
+    if is_missing(tokens_opt) {
+        tokens_opt = body.get("max_tokens")
+    }
+    if !is_missing(tokens_opt) {
+        let .Some(mn) = tokens_opt else { return .None }
+        let .Some(mv) = providers.responses.node_int(mn) else { return .None }
+        if mv <= 0 || mv > INT32_MAX_I64 { return .None }
+        if fields > 0 { out.push_byte(',') }
+        out.push_str("\"maxOutputTokens\":")
+        out.push_i64(mv)
+        fields += 1
+    }
+
+    let stop_opt = body.get("stop")
+    if !is_missing(stop_opt) {
+        let .Some(sn) = stop_opt else { return .None }
+        if nonempty_str(.Some(sn)) is .Some(sb) {
+            if fields > 0 { out.push_byte(',') }
+            out.push_str("\"stopSequences\":[")
+            providers.responses.push_json_str(mut out, sb)
+            out.push_byte(']')
+            fields += 1
+        } else if sn.kind() == .Array {
+            if sn.len() > 5 { return .None }
+            let elems = sn.elems()
+            while (elems.next(sn)) is .Some(item) {
+                if nonempty_str(.Some(item)).is_none() { return .None }
+            }
+            if sn.len() > 0 {
+                if fields > 0 { out.push_byte(',') }
+                out.push_str("\"stopSequences\":")
+                providers.responses.push_json_node(mut out, sn, false)
+                fields += 1
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(move out)
+}
+
+// Validates and serializes delegated thinkingConfig JSON (from delegated_body.c).
+priv fn parse_thinking_config(thinking: [u8]) -> Option<std.bytes.Bytes> {
+    let .Some(doc) = providers.responses.parse_json(thinking, true) else { return .None }
+    let root = doc.root()
+    if root.kind() != .Object || root.len() != 1 { return .None }
+    if root.get("thinkingBudget") is .Some(bn) {
+        let .Some(n) = providers.responses.node_int(bn) else { return .None }
+        if n < -1 || n > INT32_MAX_I64 { return .None }
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("{\"thinkingBudget\":")
+        out.push_i64(n)
+        out.push_byte('}')
+        return .Some(move out)
+    }
+    let .Some(level) = str_bytes(root.get("thinkingLevel")) else { return .None }
+    let valid = providers.responses.bytes_eq(level, "MINIMAL") ||
+        providers.responses.bytes_eq(level, "LOW") ||
+        providers.responses.bytes_eq(level, "MEDIUM") ||
+        providers.responses.bytes_eq(level, "HIGH") ||
+        providers.responses.bytes_eq(level, "XHIGH")
+    if !valid { return .None }
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("{\"thinkingLevel\":")
+    providers.responses.push_json_str(mut out, level)
+    out.push_byte('}')
+    .Some(move out)
+}
+
+pub fn encode_request(body_bytes: [u8], thinking_bytes: [u8]) -> Option<std.bytes.Bytes> {
+    let thinking_json: Option<std.bytes.Bytes> = if thinking_bytes.len > 0 {
+        let .Some(tc) = parse_thinking_config(thinking_bytes) else { return .None }
+        .Some(move tc)
+    } else {
+        .None
+    }
+
+    let .Some(doc) = providers.responses.parse_json(body_bytes, true) else { return .None }
+    let body = doc.root()
+    if body.kind() != .Object || !validate_json_budget(body) { return .None }
+
+    let .Some(contents_res) = build_contents(body.get("messages")) else { return .None }
+    let .Some(tools_res) = build_tools(body.get("tools"), body.get("tool_choice")) else { return .None }
+    let .Some(gen_fields) = build_generation_fields(body) else { return .None }
+
+    let search = match body.get("term_native_search") {
+        .Some(v) => v.kind() == .Bool && (v.as_bool() ?? false),
+        .None => false,
+    }
+    let has_gen = gen_fields.len() > 0
+
+    let out = std.bytes.Bytes.with_capacity(contents_res.contents_json.len() + 256)
+    out.push_str("{\"contents\":")
+    out.push_bytes(contents_res.contents_json.view_of())
+    if contents_res.has_system {
+        out.push_str(",\"systemInstruction\":")
+        out.push_bytes(contents_res.system_json.view_of())
+    }
+    if tools_res.has_declarations {
+        out.push_str(",\"tools\":[")
+        if search {
+            out.push_str("{\"googleSearch\":{}},")
+        }
+        out.push_str("{\"functionDeclarations\":[")
+        out.push_bytes(tools_res.declarations_json.view_of())
+        out.push_str("]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"")
+        out.push_str(tools_res.mode)
+        out.push_byte('"')
+        if tools_res.has_name_choice {
+            out.push_str(",\"allowedFunctionNames\":[")
+            providers.responses.push_json_str(mut out, tools_res.name_choice.view_of())
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+        if search {
+            out.push_str(",\"includeServerSideToolInvocations\":true")
+        }
+        out.push_byte('}')
+    }
+    if has_gen {
+        out.push_str(",\"generationConfig\":{")
+        out.push_bytes(gen_fields.view_of())
+        if thinking_json is .Some(tc) {
+            out.push_str(",\"thinkingConfig\":")
+            out.push_bytes(tc.view_of())
+        }
+        out.push_byte('}')
+    }
+    if !tools_res.has_declarations && search {
+        out.push_str(",\"tools\":[{\"googleSearch\":{}}]")
+    }
+    if !has_gen {
+        if thinking_json is .Some(tc) {
+            out.push_str(",\"generationConfig\":{\"thinkingConfig\":")
+            out.push_bytes(tc.view_of())
+            out.push_byte('}')
+        }
+    }
+    out.push_byte('}')
+    .Some(move out)
+}
+
+priv fn write_encoded(encoded: std.bytes.Bytes, mut out: [u8], mut out_len: u64) -> i32 {
+    let bs = encoded.view_of()
+    if bs.len > out.len {
+        out_len = bs.len
+        return -2
+    }
+    for i in 0..bs.len { out[i] = bs[i] }
+    out_len = bs.len
+    1
+}
+
+@export("term_gemini_request")
+pub fn native_encode_request(body: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    let .Some(encoded) = encode_request(body, []) else { return -1 }
+    write_encoded(encoded, mut out, mut out_len)
+}
+
+@export("term_gemini_delegated_body")
+pub fn native_delegated_body(body: [u8], thinking: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    let .Some(encoded) = encode_request(body, thinking) else { return -1 }
+    write_encoded(encoded, mut out, mut out_len)
+}

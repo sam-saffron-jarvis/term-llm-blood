@@ -1,0 +1,388 @@
+namespace providers.responses
+
+// Responses stateless tool turns can include provider-only encrypted items.
+// Keep those out of all normalized deltas, tool arguments, UI and storage.
+// Only the still-active, discovery-bound continuation can consume a record.
+
+pub struct ReplayItem {
+    pub kind: str
+    pub call_id: str
+    pub id: str
+    pub status: str
+    pub encrypted_content: str
+    pub summary_json: str
+}
+
+pub struct ReplayRecord {
+    pub fn_name: str
+    pub fn_arguments: str
+    pub before: Vec<str>
+    pub id: str
+    pub status: str
+}
+
+pub struct ReplayState {
+    pub items: Vec<Option<ReplayItem>> = []
+    pub pairs: Map<str, ReplayRecord> = Map.new()
+    pub bytes: u64 = 0
+}
+
+pub fn ReplayState.new() -> ReplayState {
+    ReplayState {}
+}
+
+pub fn ReplayState.clear_items(mut st: ReplayState) {
+    st.items.clear()
+}
+
+pub fn ReplayState.clear_all(mut st: ReplayState) {
+    st.items.clear()
+    st.pairs.clear()
+    st.bytes = 0
+}
+
+// Remember only terminal snapshots; an added item alone is not a tool call.
+priv fn save_item(mut state: ReplayState, item: std.json.DocNode, index: i64) -> bool {
+    if item.kind() != .Object { return true }
+    let kind = field_str_or_empty(item, "type")
+    if kind != "function_call" && kind != "reasoning" { return true }
+    if index < 0 || index >= 1024 { return false }
+    let status = field_str_or_empty(item, "status")
+    if item.get("status").is_some() && status != "completed" { return false }
+    let idx = index.to_u64()
+    while state.items.len() <= idx {
+        state.items.push(.None)
+    }
+    if state.items[idx] is .Some(old) {
+        return old.kind == kind
+    }
+    let summary_json = if item.get("summary") is .Some(s) && s.kind() == .Array {
+        dump_json_node(s, false).into_str() catch { _ => return false }
+    } else {
+        "[]".clone()
+    }
+    state.items[idx] = .Some(ReplayItem {
+        kind: move kind,
+        call_id: field_str_or_empty(item, "call_id"),
+        id: field_str_or_empty(item, "id"),
+        status: move status,
+        encrypted_content: field_str_or_empty(item, "encrypted_content"),
+        summary_json: move summary_json,
+    })
+    true
+}
+
+pub fn replay_completed_response(mut state: ReplayState, response: std.json.DocNode) -> bool {
+    if response.kind() != .Object { return true }
+    if response.get("error") is .Some(err) && err.kind() != .Null { return false }
+    if response.get("status").is_some() && field_str_or_empty(response, "status") != "completed" {
+        return false
+    }
+    if response.get("output") is .Some(output) && output.kind() == .Array {
+        let elems = output.elems()
+        let i: i64 = 0
+        while (elems.next(output)) is .Some(item) {
+            if !save_item(mut state, item, i) { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+pub fn replay_event(mut state: ReplayState, event: std.json.DocNode) -> bool {
+    let kind = field_str_or_empty(event, "type")
+    if kind == "response.output_item.done" {
+        let index: i64 = if event.get("output_index") is .Some(v) {
+            let .Some(n) = node_int(v) else { return false }
+            n
+        } else { 0 }
+        let .Some(item) = event.get("item") else { return true }
+        return save_item(mut state, item, index)
+    }
+    if kind == "response.completed" {
+        let .Some(response) = event.get("response") else { return true }
+        return replay_completed_response(mut state, response)
+    }
+    true
+}
+
+// Compute the exact compact JSON byte length matching replay.inc's `record` layout:
+// {"function":{"name":...,"arguments":...},"before":[...](,"id":...)?(,"status":...)?}
+priv fn record_wire_size(rec: ReplayRecord) -> u64 {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"function\":{\"name\":")
+    push_json_str(mut out, rec.fn_name)
+    out.push_str(",\"arguments\":")
+    push_json_str(mut out, rec.fn_arguments)
+    out.push_str("},\"before\":[")
+    for i in 0..rec.before.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(rec.before[i])
+    }
+    out.push_byte(']')
+    if !rec.id.is_empty() {
+        out.push_str(",\"id\":")
+        push_json_str(mut out, rec.id)
+    }
+    if !rec.status.is_empty() {
+        out.push_str(",\"status\":")
+        push_json_str(mut out, rec.status)
+    }
+    out.push_byte('}')
+    out.len()
+}
+
+// Anchor each group of preceding reasoning items to a verified call ID.
+pub fn replay_seal(mut state: ReplayState, calls: [AssembledCall]) -> bool {
+    let cursor: u64 = 0
+    for call in calls {
+        if call.index < 0 { return false }
+        let idx = call.index.to_u64()
+        if idx >= state.items.len() { return false }
+        let .Some(item) = state.items[idx] else { return false }
+        if item.kind != "function_call" || item.call_id != call.id { return false }
+        if state.pairs.contains_str(call.id) || state.pairs.len() >= 1024 { return false }
+
+        let before: Vec<str> = []
+        while cursor < idx {
+            if state.items[cursor] is .Some(row) {
+                if row.kind == "reasoning" && !row.encrypted_content.is_empty() {
+                    let r = std.bytes.Bytes.with_capacity(128 + row.encrypted_content.len() + row.summary_json.len())
+                    r.push_str("{\"type\":\"reasoning\",\"id\":")
+                    push_json_str(mut r, row.id)
+                    r.push_str(",\"encrypted_content\":")
+                    push_json_str(mut r, row.encrypted_content)
+                    r.push_str(",\"summary\":")
+                    r.push_str(row.summary_json)
+                    r.push_byte('}')
+                    let reason_str = r.into_str() catch { _ => return false }
+                    before.push(move reason_str)
+                }
+            }
+            cursor += 1
+        }
+
+        let rec = ReplayRecord {
+            fn_name: call.name.clone(),
+            fn_arguments: call.arguments.clone(),
+            before: move before,
+            id: item.id.clone(),
+            status: item.status.clone(),
+        }
+        let bytes = record_wire_size(rec)
+        if bytes == 0 || bytes > GPT_LIMIT - state.bytes { return false }
+        state.bytes += bytes
+        let _ = state.pairs.insert(call.id.clone(), move rec)
+    }
+    true
+}
+
+// Rewrite a parsed JSON array `input` to attach sealed reasoning items and id/status
+// before matching function_call rows. Returns .Ok(.None) if no pairs exist.
+pub fn replay_attach_input_node(
+    state: ReplayState,
+    input: std.json.DocNode,
+    size_hint: u64,
+) -> Result<Option<std.bytes.Bytes>, ()> {
+    if state.pairs.is_empty() { return .Ok(.None) }
+    if input.kind() != .Array { return .Err(()) }
+
+    let out = std.bytes.Bytes.with_capacity(size_hint + state.bytes + 64)
+    out.push_byte('[')
+    let wrote = false
+    let count: u64 = 0
+    let elems = input.elems()
+    while (elems.next(input)) is .Some(row) {
+        let matched: Option<view ReplayRecord> = if row.kind() == .Object && field_str_eq(row, "type", "function_call") {
+            let cid = field_str_or_empty(row, "call_id")
+            state.pairs.get_view_str(cid)
+        } else {
+            .None
+        }
+        if matched is .Some(rec) {
+            // Verify name and arguments are exact matching strings (jansson json_equal).
+            let .Some(rn) = row.get("name") else { return .Err(()) }
+            let .Some(ra) = row.get("arguments") else { return .Err(()) }
+            if !node_str_eq(rn, rec.fn_name) || !node_str_eq(ra, rec.fn_arguments) {
+                return .Err(())
+            }
+            for reason in rec.before {
+                if wrote { out.push_byte(',') }
+                out.push_str(reason)
+                wrote = true
+            }
+            if wrote { out.push_byte(',') }
+            push_row_with_id_status(mut out, row, rec.id, rec.status)
+            wrote = true
+            count += 1
+        } else {
+            if wrote { out.push_byte(',') }
+            push_json_node(mut out, row, false)
+            wrote = true
+        }
+    }
+    if count != state.pairs.len() { return .Err(()) }
+    out.push_byte(']')
+    .Ok(.Some(move out))
+}
+
+// Rewrite a JSON array `input` to attach sealed reasoning items and id/status
+// before matching function_call rows. Returns .Ok(.None) if no pairs exist.
+pub fn replay_attach(state: ReplayState, input_bytes: [u8]) -> Result<Option<std.bytes.Bytes>, ()> {
+    if state.pairs.is_empty() { return .Ok(.None) }
+    let .Some(doc) = parse_json(input_bytes, true) else { return .Err(()) }
+    replay_attach_input_node(state, doc.root(), input_bytes.len)
+}
+
+// Rewrite an entire Responses request JSON object, updating `"input"` in-place
+// with sealed replay items while preserving exact key order of all other fields.
+pub fn replay_attach_request(state: ReplayState, req_bytes: [u8]) -> Result<Option<std.bytes.Bytes>, ()> {
+    if state.pairs.is_empty() { return .Ok(.None) }
+    let .Some(doc) = parse_json(req_bytes, true) else { return .Err(()) }
+    let root = doc.root()
+    if root.kind() != .Object { return .Err(()) }
+    let .Some(input) = root.get("input") else { return .Err(()) }
+    let .Some(new_input) = replay_attach_input_node(state, input, req_bytes.len)? else {
+        return .Ok(.None)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(req_bytes.len + state.bytes + 64)
+    out.push_byte('{')
+    let wrote = false
+    let input_key: [u8] = "input"
+    let fields = root.fields()
+    while (fields.next(root)) is .Some(f) {
+        if wrote { out.push_byte(',') }
+        let k = f.key()
+        push_json_str(mut out, k)
+        out.push_byte(':')
+        if bytes_eq(k, input_key) {
+            out.push_bytes(new_input.view_of())
+        } else {
+            push_json_node(mut out, f.value, false)
+        }
+        wrote = true
+    }
+    out.push_byte('}')
+    .Ok(.Some(move out))
+}
+
+// Serialize object `row`, replacing or appending "id" and "status" when non-empty
+// (matching jansson's json_object_set insertion-order semantics).
+priv fn push_row_with_id_status(mut out: std.bytes.Bytes, row: std.json.DocNode, new_id: str, new_status: str) {
+    out.push_byte('{')
+    let wrote = false
+    let saw_id = false
+    let saw_status = false
+    let id_key: [u8] = "id"
+    let status_key: [u8] = "status"
+    let fields = row.fields()
+    while (fields.next(row)) is .Some(f) {
+        if wrote { out.push_byte(',') }
+        let k = f.key()
+        push_json_str(mut out, k)
+        out.push_byte(':')
+        if !new_id.is_empty() && bytes_eq(k, id_key) {
+            push_json_str(mut out, new_id)
+            saw_id = true
+        } else if !new_status.is_empty() && bytes_eq(k, status_key) {
+            push_json_str(mut out, new_status)
+            saw_status = true
+        } else {
+            push_json_node(mut out, f.value, false)
+        }
+        wrote = true
+    }
+    if !new_id.is_empty() && !saw_id {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"id\":")
+        push_json_str(mut out, new_id)
+        wrote = true
+    }
+    if !new_status.is_empty() && !saw_status {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"status\":")
+        push_json_str(mut out, new_status)
+    }
+    out.push_byte('}')
+}
+
+// Opaque handle management for ReplayState via std.hot (shared across threads).
+@export("term_responses_replay_open")
+pub fn replay_open_ffi() -> u64 {
+    match std.hot.try_box_new_shared(ReplayState.new()) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+@export("term_responses_replay_drop")
+pub fn replay_drop_ffi(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_box_drop<ReplayState>(handle)
+}
+
+@export("term_responses_replay_clear_items")
+pub fn replay_clear_items_ffi(handle: u64) {
+    if handle == 0 { return }
+    let _ = std.hot.try_with_box_mut<ReplayState, ()>(handle) { mut st =>
+        st.clear_items()
+    }
+}
+
+@export("term_responses_replay_has_pairs")
+pub fn replay_has_pairs_ffi(handle: u64) -> i32 {
+    if handle == 0 { return 0 }
+    std.hot.try_with_box<ReplayState, i32>(handle) { st =>
+        if st.pairs.is_empty() { 0 } else { 1 }
+    } ?? 0
+}
+
+// Attach replay items to `input_json`.
+// Return convention:
+//   -1 : invalid handle or replay attachment error (mismatch / missing call / bad JSON)
+//    0 : no replay pairs present (caller keeps input unchanged)
+//   >0 : byte length of rewritten input JSON. If > out.len, out is not filled (caller retries with larger buffer).
+@export("term_responses_replay_attach")
+pub fn replay_attach_ffi(handle: u64, input_json: [u8], mut out: [u8]) -> i64 {
+    if handle == 0 { return 0 }
+    let .Some(st) = std.hot.try_box_take<ReplayState>(handle) else { return -1 }
+    defer { let _ = std.hot.try_box_put(handle, move st) }
+    match replay_attach(st, input_json) {
+        .Err(_) => -1,
+        .Ok(.None) => 0,
+        .Ok(.Some(rewritten)) => {
+            let n = rewritten.len()
+            if n == 0 { return -1 }
+            if n <= out.len {
+                let src = rewritten.view_of()
+                for i in 0..n { out[i] = src[i] }
+            }
+            n.to_i64()
+        },
+    }
+}
+
+// Attach replay items directly into a full Responses request JSON object,
+// avoiding an extra input-only encode/parse round-trip through C.
+// Return convention matches term_responses_replay_attach (-1 err, 0 no pairs, >0 byte len).
+@export("term_responses_replay_attach_request")
+pub fn replay_attach_request_ffi(handle: u64, req_json: [u8], mut out: [u8]) -> i64 {
+    if handle == 0 { return 0 }
+    let .Some(st) = std.hot.try_box_take<ReplayState>(handle) else { return -1 }
+    defer { let _ = std.hot.try_box_put(handle, move st) }
+    match replay_attach_request(st, req_json) {
+        .Err(_) => -1,
+        .Ok(.None) => 0,
+        .Ok(.Some(rewritten)) => {
+            let n = rewritten.len()
+            if n == 0 { return -1 }
+            if n <= out.len {
+                let src = rewritten.view_of()
+                for i in 0..n { out[i] = src[i] }
+            }
+            n.to_i64()
+        },
+    }
+}
+

@@ -1,0 +1,131 @@
+namespace guardian
+
+// Request body construction and OpenAI-compatible developer-turn folding
+// (ported from body.c).
+
+priv const GUARDIAN_BODY_LIMIT: u64 = 1048576
+
+priv const BODY_INSTRUCTIONS: str = "\n\nReturn strict JSON only, with no markdown fences or commentary. Fields: risk_level, user_authorization, outcome, rationale. risk_level must be one of low, medium, high, critical. user_authorization must be one of high, medium, low, unknown. outcome must be allow or deny."
+
+priv fn body_text_size(text: str) -> u64 {
+    let bytes: [u8] = text
+    if bytes.len == 0 || bytes.len > GUARDIAN_BODY_LIMIT || has_nul_bytes(bytes) { return 0 }
+    if is_blank_ascii(text) { return 0 }
+    bytes.len
+}
+
+priv fn build_body(model: str, policy: str, prompt: str) -> Option<str> {
+    let model_len = body_text_size(model)
+    let policy_len = body_text_size(policy)
+    let prompt_len = body_text_size(prompt)
+    if model_len == 0 || policy_len == 0 || prompt_len == 0 { return .None }
+    if model_len + policy_len + prompt_len + BODY_INSTRUCTIONS.len() > GUARDIAN_BODY_LIMIT {
+        return .None
+    }
+
+    let trimmed_policy = trim_unicode_space(policy, true)
+    let system = "$trimmed_policy$BODY_INSTRUCTIONS"
+
+    let out = std.bytes.Bytes.with_capacity(model_len + system.len() + prompt_len + 128)
+    out.push_bytes("{\"model\":")
+    jansson_push_str(mut out, model, false)
+    out.push_bytes(",\"messages\":[{\"role\":\"developer\",\"content\":")
+    jansson_push_str(mut out, system, false)
+    out.push_bytes("},{\"role\":\"user\",\"content\":")
+    jansson_push_str(mut out, prompt, false)
+    out.push_bytes("}],\"stream\":true,\"max_tokens\":2000}")
+    if out.len() > GUARDIAN_BODY_LIMIT { return .None }
+    let body = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move body)
+}
+
+priv enum CompatResult {
+    Unchanged,
+    Folded { messages_json: str },
+    Invalid,
+}
+
+// Go's OpenAI-compatible providers fold developer text into the user turn.
+priv fn compat_fold_messages(messages_bytes: [u8]) -> CompatResult {
+    let msgs = json_parse_strict(messages_bytes, false, true) catch { BadJson {} => return CompatResult.Unchanged }
+    match msgs {
+        .Array { items } => {
+            if items.is_empty() { return CompatResult.Unchanged }
+            let role: Option<view str> = match json_obj_get(items[0], "role") {
+                .Some(r) => json_as_str_view(r),
+                .None => .None,
+            }
+            match role {
+                .Some(r) if r == "developer" => {},
+                _ => return CompatResult.Unchanged,
+            }
+            if items.len() < 2 { return CompatResult.Invalid }
+            let dev_opt: Option<view str> = match json_obj_get(items[0], "content") { .Some(v) => json_as_str_view(v), .None => .None }
+            let .Some(dev_content) = dev_opt else { return CompatResult.Invalid }
+            let user_opt: Option<view str> = match json_obj_get(items[1], "content") { .Some(v) => json_as_str_view(v), .None => .None }
+            let .Some(user_content) = user_opt else { return CompatResult.Invalid }
+            // Match C's json_sprintf("%s", ...) which stops at NUL if present.
+            let p_nul = std.bytes.find_byte(dev_content, 0, dev_content.len(), 0)
+            let u_nul = std.bytes.find_byte(user_content, 0, user_content.len(), 0)
+            let folded = "<developer>\n${dev_content[0..p_nul]}\n</developer>\n\n${user_content[0..u_nul]}"
+
+            // Serialize updated messages[1..] directly without deep-cloning items.
+            let out = std.bytes.Bytes.with_capacity(messages_bytes.len + 64)
+            out.push_byte('[')
+            match items[1] {
+                .Object { keys, values } => {
+                    out.push_byte('{')
+                    let replaced = false
+                    for i in 0..keys.len() {
+                        if i > 0 { out.push_byte(',') }
+                        jansson_push_str(mut out, keys[i], false)
+                        out.push_byte(':')
+                        if keys[i] == "content" {
+                            jansson_push_str(mut out, folded, false)
+                            replaced = true
+                        } else {
+                            let _ = jansson_dump_into(mut out, values[i], false, false, 0, 0)
+                        }
+                    }
+                    if !replaced {
+                        if !keys.is_empty() { out.push_byte(',') }
+                        out.push_bytes("\"content\":")
+                        jansson_push_str(mut out, folded, false)
+                    }
+                    out.push_byte('}')
+                },
+                _ => return CompatResult.Invalid,
+            }
+            for i in 2..items.len() {
+                out.push_byte(',')
+                let _ = jansson_dump_into(mut out, items[i], false, false, 0, 0)
+            }
+            out.push_byte(']')
+            CompatResult.Folded { messages_json: std.text.from_utf8_lossy(out.view_of()) }
+        },
+        _ => CompatResult.Unchanged,
+    }
+}
+
+test "body builds compact jansson-exact review request and enforces 1 MiB limit" {
+    let .Some(body) = build_body("gpt-5", "  \u{3000}rule\n ", "prompt\u{000b}text") else {
+        assert false; return
+    }
+    assert body == "{\"model\":\"gpt-5\",\"messages\":[{\"role\":\"developer\",\"content\":\"rule\\n\\nReturn strict JSON only, with no markdown fences or commentary. Fields: risk_level, user_authorization, outcome, rationale. risk_level must be one of low, medium, high, critical. user_authorization must be one of high, medium, low, unknown. outcome must be allow or deny.\"},{\"role\":\"user\",\"content\":\"prompt\\u000Btext\"}],\"stream\":true,\"max_tokens\":2000}"
+
+    assert build_body("", "policy", "prompt").is_none()
+    assert build_body("m", " \t\r\n\u{000b}\u{000c}", "prompt").is_none()
+    assert build_body("m", "policy", "   ").is_none()
+    let .Some(nbsp_body) = build_body("m", "\u{00a0}", "p") else { assert false; return }
+    assert nbsp_body.contains("\"content\":\"\\n\\nReturn strict JSON only")
+    let big_quotes = "\"".repeat(600000)
+    assert build_body("m", "p", big_quotes).is_none()
+}
+
+test "compat_fold_messages folds developer role into user message" {
+    let msgs = r#"[{"role":"developer","content":"pol"},{"role":"user","content":"usr"}]"#
+    assert compat_fold_messages(msgs) is .Folded { messages_json } &&
+        messages_json == r#"[{"role":"user","content":"<developer>\npol\n</developer>\n\nusr"}]"#
+    assert compat_fold_messages(r#"[{"role":"user","content":"usr"}]"#) is .Unchanged
+    assert compat_fold_messages(r#"[{"role":"developer","content":"pol"}]"#) is .Invalid
+}

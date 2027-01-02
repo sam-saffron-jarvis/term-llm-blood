@@ -1,0 +1,457 @@
+namespace guardian
+
+// Control-plane decision logic and fail-closed FFI boundary for Guardian.
+//
+// Production export return-code contract (all @export functions fail closed):
+//   1  = success (or ALLOW for decision); output written to out[0..out_len]
+//   2  = secondary valid state (DENY for decision, UNCHANGED for compat_body,
+//        first-time warning for log); output written to out[0..out_len]
+//  -1  = logical/validation error; safe error message (or empty) in out[0..out_len]
+//  -2  = output buffer too small (out_len = 0); never looks like success
+//   0  = trap / unexpected failure; C callers MUST treat 0 as fail-closed error
+
+extern service GuardianNative {
+    fn valid_name(name: [u8]) -> i32 = "term_guardian_valid_name"
+    fn valid_model(model: [u8]) -> i32 = "term_guardian_valid_model"
+    fn has_spec(name: [u8]) -> i32 = "term_guardian_has_spec"
+    fn provider_allowed(entry_json: [u8], model: [u8]) -> i32 = "term_guardian_provider_allowed"
+    fn gpt_base_model(model: [u8], mut out: [u8]) -> i64 = "term_guardian_gpt_base_model"
+    fn resolve_scope(is_shell: i32, is_write: i32, path: [u8], mut out: [u8], mut out_len: u64) -> i32 = "term_guardian_resolve_scope"
+    fn read_policy_raw(path: [u8], mut out: [u8]) -> i64 = "term_guardian_read_policy_raw"
+    fn append_record(path: [u8], line: [u8]) -> i32 = "term_guardian_append_record"
+    fn probe_reviewer(provider: [u8], model: [u8]) -> i32 = "term_guardian_probe_reviewer"
+    fn select_reviewer(provider: [u8], model: [u8]) -> i32 = "term_guardian_select_reviewer"
+}
+
+priv fn write_reply(text: [u8], code: i32, mut out: [u8], mut out_len: u64) -> i32 {
+    if text.len > out.len {
+        out_len = 0
+        return -2
+    }
+    for i in 0..text.len { out[i] = text[i] }
+    out_len = text.len
+    code
+}
+
+// Parses raw "workdir\0scope" returned by term_guardian_resolve_scope, retrying
+// once with the exact required size when C returns -2 (handles arbitrarily long
+// paths and paths full of control characters without JSON escaping overhead).
+priv fn parse_resolved_scope_raw(raw: [u8]) -> Result<ResolvedScope, str> {
+    let sep = std.bytes.find_byte(raw, 0, raw.len, 0)
+    if sep >= raw.len {
+        return .Err("guardian could not build the proposed action")
+    }
+    let workdir = std.text.from_utf8_slice(raw[0..sep]) catch {
+        std.Malformed { .. } => return .Err("guardian could not build the proposed action"),
+    }
+    let scope = std.text.from_utf8_slice(raw[sep + 1..raw.len]) catch {
+        std.Malformed { .. } => return .Err("guardian could not build the proposed action"),
+    }
+    .Ok(ResolvedScope { workdir: move workdir, scope: move scope })
+}
+
+priv fn resolve_scope_with_call(
+    is_shell: bool,
+    is_write: bool,
+    path_arg: str,
+    call: (i32, i32, [u8], mut [u8], mut u64) -> i32,
+) -> Result<ResolvedScope, str> {
+    let sh = if is_shell { 1 } else { 0 }
+    let wr = if is_write { 1 } else { 0 }
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let written: u64 = 0
+    let rc = call(sh, wr, path_arg, mut buf.slice_mut(0, buf.len()), mut written)
+    if rc == -2 && written > buf.len() && written <= 1048576 {
+        buf = std.bytes.Bytes.zeroed(written)
+        written = 0
+        rc = call(sh, wr, path_arg, mut buf.slice_mut(0, buf.len()), mut written)
+    }
+    if rc == 1 && written <= buf.len() {
+        return parse_resolved_scope_raw(buf.view_range(0, written))
+    }
+    if rc == -1 && written > 0 && written <= buf.len() {
+        let msg = std.text.from_utf8_slice(buf.view_range(0, written)) catch {
+            std.Malformed { .. } => "guardian could not build the proposed action",
+        }
+        return .Err(move msg)
+    }
+    .Err("guardian could not build the proposed action")
+}
+
+priv fn native_resolve_scope(is_shell: bool, is_write: bool, path_arg: str) -> Result<ResolvedScope, str> needs { GuardianNative } {
+    resolve_scope_with_call(is_shell, is_write, path_arg) { sh, wr, p, mut out, mut n =>
+        GuardianNative.resolve_scope(sh, wr, p, mut out, mut n)
+    }
+}
+
+priv fn native_gpt_base(model: str) -> Option<str> needs { GuardianNative } {
+    let buf = std.bytes.Bytes.zeroed(512)
+    let got = GuardianNative.gpt_base_model(model, mut buf.slice_mut(0, buf.len()))
+    if got <= 0 || got.to_u64() > buf.len() { return .None }
+    let base = std.text.from_utf8_slice(buf.view_range(0, got.to_u64())) catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(move base)
+}
+
+priv fn resolve_target_native(root: JsonValue) -> Result<JsonValue, str> needs { GuardianNative } {
+    resolve_target_with(
+        root,
+        { s => GuardianNative.valid_name(s) == 1 },
+        { s => GuardianNative.valid_model(s) == 1 },
+        { s => GuardianNative.has_spec(s) == 1 },
+        { entry_json, model => GuardianNative.provider_allowed(entry_json, model) == 1 },
+        { m => native_gpt_base(m) },
+    )
+}
+
+priv fn load_policy_native(path: str) -> Result<str, str> needs { GuardianNative } {
+    load_policy_with(path) { p, mut buf => GuardianNative.read_policy_raw(p, mut buf) }
+}
+
+priv fn build_action_native(name: str, args: JsonValue) -> Result<BuiltAction, str> needs { GuardianNative } {
+    build_action_with(name, args) { sh, wr, p => native_resolve_scope(sh, wr, p) }
+}
+
+// Formats "route\nms\nclassify" for runtime.blood.
+priv fn describe_route(provider: str, delegated: bool, timeout_ms: i64, classify: Option<view JsonValue>, tool_base: str) -> str {
+    let has_reviewer = !provider.is_empty()
+    let route = if !has_reviewer {
+        ""
+    } else if !delegated {
+        "native:/guardian"
+    } else if tool_base.starts_with("chatgpt:/") {
+        tool_base.clone()
+    } else {
+        "discover"
+    }
+    let settings = match classify {
+        .Some(c) => jansson_dump_compact(c),
+        .None => "",
+    }
+    "$route\n$timeout_ms\n$settings"
+}
+
+// Formats the classify action view JSON appended after the LLM body.
+priv fn format_review_request_built(move body: Option<str>, built: BuiltAction, has_classify: bool) -> Option<str> {
+    if !has_classify { return body }
+    let is_shell = built.kind == "shell"
+    let out = std.bytes.Bytes.with_capacity(256)
+    if body is .Some(b) { out.push_bytes(b) }
+    out.push_bytes("\n{\"type\":")
+    jansson_push_str(mut out, built.kind, false)
+    out.push_bytes(",\"tool\":")
+    jansson_push_str(mut out, if is_shell { "" } else { built.tool }, false)
+    out.push_bytes(",\"command\":")
+    jansson_push_str(mut out, if is_shell { built.command } else { "" }, false)
+    out.push_bytes(",\"path\":")
+    jansson_push_str(mut out, if is_shell { "" } else { built.path }, false)
+    out.push_bytes(",\"workdir\":")
+    jansson_push_str(mut out, if is_shell { built.workdir } else { "" }, false)
+    out.push_byte('}')
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move text)
+}
+
+// Full guard_setup decision logic (ported from control.c setup()).
+priv fn run_setup(req: JsonValue) -> Result<JsonValue, str> needs { GuardianNative } {
+    let has_config = match json_obj_get(req, "has_config") { .Some(v) => json_is_true(v), .None => false }
+    let has_surface = match json_obj_get(req, "has_surface") { .Some(v) => json_is_true(v), .None => false }
+    let has_cli = match json_obj_get(req, "has_cli") { .Some(v) => json_is_true(v), .None => false }
+    if !has_config || !has_surface || !has_cli {
+        return .Err("cannot verify approval configuration")
+    }
+    let root_opt = json_obj_get(req, "config")
+    let surface_opt: Option<str> = match json_obj_get(req, "surface") { .Some(v) => json_as_str(v), .None => .None }
+    let cli_opt: Option<str> = match json_obj_get(req, "cli") { .Some(v) => json_as_str(v), .None => .None }
+    let resume = match json_obj_get(req, "resume") { .Some(v) => json_is_true(v), .None => false }
+    let needed = match json_obj_get(req, "needed") { .Some(v) => json_is_true(v), .None => false }
+    let interactive = match json_obj_get(req, "interactive") { .Some(v) => json_is_true(v), .None => false }
+    let has_tool_base = match json_obj_get(req, "has_tool_base") { .Some(v) => json_is_true(v), .None => false }
+    let tool_base = match json_obj_get(req, "tool_base") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+
+    let mode = resolve_mode(root_opt, surface_opt, cli_opt, resume)?
+    if mode == "yolo" {
+        return .Ok(JsonValue.Object {
+            keys: ["kind", "reply"],
+            values: [JsonValue.Str { value: "yolo" }, JsonValue.Str { value: "yolo" }],
+        })
+    }
+    if mode != "auto" || !needed {
+        return .Ok(JsonValue.Object {
+            keys: ["kind", "reply"],
+            values: [JsonValue.Str { value: "prompt" }, JsonValue.Str { value: "prompt" }],
+        })
+    }
+
+    let ok = false
+    let provider = ""
+    let model = ""
+    let policy = ""
+    let delegated = false
+    let timeout_ms: i64 = 0
+    let classify_json = ""
+    let has_classify = false
+    let log_path = ""
+
+    if root_opt is .Some(cfg_root) {
+        match resolve_target_native(cfg_root) {
+            .Ok(target) => {
+                provider = match json_obj_get(target, "provider") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                model = match json_obj_get(target, "model") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                let policy_path = match json_obj_get(target, "policy_path") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                timeout_ms = match json_obj_get(target, "timeout_ms") { .Some(v) => json_as_int(v) ?? 0, .None => 0 }
+                if json_obj_get(target, "classify") is .Some(cobj) {
+                    has_classify = true
+                    classify_json = jansson_dump_compact(cobj)
+                    log_path = match json_obj_get(cobj, "log_path") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+                }
+                delegated = provider == "chatgpt"
+                match load_policy_native(policy_path) {
+                    .Ok(loaded) => {
+                        policy = move loaded
+                        let probe_ok = if !has_tool_base {
+                            false
+                        } else if provider.is_empty() || delegated {
+                            true
+                        } else {
+                            GuardianNative.probe_reviewer(provider, model) == 1
+                        }
+                        ok = probe_ok
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+
+    if !ok {
+        if interactive {
+            return .Ok(JsonValue.Object {
+                keys: ["kind", "reply"],
+                values: [JsonValue.Str { value: "warn" }, JsonValue.Str { value: "warn" }],
+            })
+        }
+        return .Err("auto approval unavailable: check Guardian provider and policy")
+    }
+
+    let has_reviewer = !provider.is_empty()
+    let route = if !has_reviewer {
+        ""
+    } else if !delegated {
+        "native:/guardian"
+    } else if tool_base.starts_with("chatgpt:/") {
+        tool_base.clone()
+    } else {
+        "discover"
+    }
+    let reply = "$route\n$timeout_ms\n$classify_json"
+    .Ok(JsonValue.Object {
+        keys: ["kind", "reply", "provider", "model", "policy", "delegated", "has_classify", "log_path"],
+        values: [
+            JsonValue.Str { value: "auto" },
+            JsonValue.Str { value: move reply },
+            JsonValue.Str { value: move provider },
+            JsonValue.Str { value: move model },
+            JsonValue.Str { value: move policy },
+            JsonValue.Bool { value: delegated },
+            JsonValue.Bool { value: has_classify },
+            JsonValue.Str { value: move log_path },
+        ],
+    })
+}
+
+priv struct StartOutcome {
+    reply: str,
+    action_json: str,
+}
+
+// Full guard_start decision logic (ported from control.c start_review()).
+priv fn run_start(req: JsonValue) -> Result<StartOutcome, str> needs { GuardianNative } {
+    let name_opt: Option<str> = match json_obj_get(req, "name") { .Some(v) => json_as_str(v), .None => .None }
+    let .Some(name) = name_opt else { return .Err("") }
+    let provider = match json_obj_get(req, "provider") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+    let model = match json_obj_get(req, "model") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+    let policy = match json_obj_get(req, "policy") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+    let delegated = match json_obj_get(req, "delegated") { .Some(v) => json_is_true(v), .None => false }
+    let has_classify = match json_obj_get(req, "has_classify") { .Some(v) => json_is_true(v), .None => false }
+    let has_tool_base = match json_obj_get(req, "has_tool_base") { .Some(v) => json_is_true(v), .None => false }
+
+    let built = match json_obj_get(req, "args") {
+        .Some(a) => build_action_native(name, a)?,
+        .None => build_action_native(name, JsonValue.Null)?,
+    }
+    let body: Option<str> = .None
+    if !provider.is_empty() {
+        let tr = match json_obj_get(req, "messages") {
+            .Some(m) => build_transcript(m),
+            .None => build_transcript(JsonValue.Null),
+        }
+        match tr {
+            .Ok(transcript) => {
+                if build_prompt_for_built(transcript, built) is .Some(prompt) {
+                    if build_body(model, policy, prompt) is .Some(built_body) {
+                        let select_ok = if !has_tool_base {
+                            false
+                        } else if delegated {
+                            true
+                        } else {
+                            GuardianNative.select_reviewer(provider, model) == 1
+                        }
+                        if select_ok { body = .Some(move built_body) }
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+
+    let reply: Option<str> = if body.is_some() || has_classify {
+        format_review_request_built(move body, built, has_classify)
+    } else {
+        .None
+    }
+    let .Some(final_reply) = reply else {
+        return .Err("Guardian could not review this exact action")
+    }
+    .Ok(StartOutcome { reply: move final_reply, action_json: move built.json })
+}
+
+priv fn slices_equal(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+// --- Production @export entrypoints called by control.c ---
+
+@export("term_guardian_action")
+pub fn native_action(req_bytes: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    let req = json_parse_strict(req_bytes, true, true) catch {
+        BadJson {} => return write_reply("invalid guardian action arguments", -1, mut out, mut out_len),
+    }
+    let has_name = match json_obj_get(req, "has_name") { .Some(v) => json_is_true(v), .None => false }
+    if !has_name {
+        return write_reply("guardian does not support this tool", -1, mut out, mut out_len)
+    }
+    let name_opt: Option<str> = match json_obj_get(req, "name") { .Some(v) => json_as_str(v), .None => .None }
+    let .Some(name) = name_opt else {
+        return write_reply("guardian does not support this tool", -1, mut out, mut out_len)
+    }
+    let has_args = match json_obj_get(req, "has_args") { .Some(v) => json_is_true(v), .None => false }
+    provide { GuardianNative } {
+        let res = if has_args {
+            match json_obj_get(req, "args") {
+                .Some(a) => build_action_native(name, a),
+                .None => build_action_native(name, JsonValue.Null),
+            }
+        } else {
+            build_action_native(name, JsonValue.Null)
+        }
+        match res {
+            .Ok(built) => write_reply(built.json, 1, mut out, mut out_len),
+            .Err(err) => write_reply(err, -1, mut out, mut out_len),
+        }
+    }
+}
+
+@export("term_guardian_action_equal")
+pub fn native_action_equal(a_bytes: [u8], b_bytes: [u8]) -> i32 {
+    let a = json_parse_strict(a_bytes, true, true) catch { BadJson {} => return -1 }
+    if slices_equal(a_bytes, b_bytes) { return 1 }
+    let b = json_parse_strict(b_bytes, true, true) catch { BadJson {} => return -1 }
+    if json_equal(a, b) { 1 } else { -1 }
+}
+
+@export("term_guardian_compat_body")
+pub fn native_compat_body(messages_bytes: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    match compat_fold_messages(messages_bytes) {
+        .Unchanged => 2,
+        .Folded { messages_json } => write_reply(messages_json, 1, mut out, mut out_len),
+        .Invalid => -1,
+    }
+}
+
+@export("term_guardian_decision")
+pub fn native_decision(content: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    match evaluate_decision(content) {
+        .Allow { json } => write_reply(json, 1, mut out, mut out_len),
+        .Deny { json } => write_reply(json, 2, mut out, mut out_len),
+        .Invalid => -1,
+    }
+}
+
+@export("term_guardian_log")
+pub fn native_log(req_bytes: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    let req = json_parse_strict(req_bytes, true, false) catch { BadJson {} => return -1 }
+    let configured = match json_obj_get(req, "configured") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+    let fields = match json_obj_get(req, "fields") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+    let home = match json_obj_get(req, "home") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+    let xdg = match json_obj_get(req, "xdg") { .Some(v) => json_as_str(v) ?? "", .None => "" }
+    let now = match json_obj_get(req, "now") { .Some(v) => json_as_int(v) ?? 0, .None => 0 }
+    let path_max_i = match json_obj_get(req, "path_max") { .Some(v) => json_as_int(v) ?? 0, .None => 0 }
+    let warned = match json_obj_get(req, "warned") { .Some(v) => json_is_true(v), .None => false }
+    let path_max: u64 = if path_max_i > 0 { path_max_i.to_u64() } else { 0 }
+
+    provide { GuardianNative } {
+        let outcome = log_escalation_with(configured, fields, home, xdg, now, path_max, warned) { p, line =>
+            GuardianNative.append_record(p, line)
+        }
+        let code: i32 = if outcome.warned_now { 2 } else { 1 }
+        write_reply(outcome.reply, code, mut out, mut out_len)
+    }
+}
+
+@export("term_guardian_unattended")
+pub fn native_unattended(name_bytes: [u8]) -> i32 {
+    if has_nul_bytes(name_bytes) { return -1 }
+    let name = std.text.from_utf8_slice(name_bytes) catch { std.Malformed { .. } => return -1 }
+    if unattended(name) { 1 } else { -1 }
+}
+
+@export("term_guardian_setup")
+pub fn native_setup(req_bytes: [u8], mut out: [u8], mut out_len: u64) -> i32 {
+    out_len = 0
+    let req = json_parse_strict(req_bytes, true, true) catch {
+        BadJson {} => return write_reply("cannot verify approval configuration", -1, mut out, mut out_len),
+    }
+    provide { GuardianNative } {
+        match run_setup(req) {
+            .Ok(result) => write_reply(jansson_dump_compact(result), 1, mut out, mut out_len),
+            .Err(err) => write_reply(err, -1, mut out, mut out_len),
+        }
+    }
+}
+
+// Writes `reply` to out[0..reply_len] and canonical `action_json` to
+// out[reply_len..out_len], avoiding C JSON round-tripping on large edits.
+@export("term_guardian_start")
+pub fn native_start(req_bytes: [u8], mut out: [u8], mut out_len: u64, mut reply_len: u64) -> i32 {
+    out_len = 0
+    reply_len = 0
+    let req = json_parse_strict(req_bytes, true, true) catch {
+        BadJson {} => return -1,
+    }
+    provide { GuardianNative } {
+        match run_start(req) {
+            .Ok(outcome) => {
+                let rb: [u8] = outcome.reply
+                let ab: [u8] = outcome.action_json
+                if rb.len > out.len || ab.len > out.len - rb.len {
+                    out_len = 0
+                    reply_len = 0
+                    return -2
+                }
+                for i in 0..rb.len { out[i] = rb[i] }
+                for i in 0..ab.len { out[rb.len + i] = ab[i] }
+                reply_len = rb.len
+                out_len = rb.len + ab.len
+                1
+            },
+            .Err(err) => write_reply(err, -1, mut out, mut out_len),
+        }
+    }
+}

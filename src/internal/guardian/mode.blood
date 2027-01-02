@@ -1,0 +1,126 @@
+namespace guardian
+
+// Approval mode resolution (ported from mode.c).
+// Validates all 8 configured surface/default mode fields before resolving
+// precedence: CLI override -> legacy resume (prompt) -> surface -> default -> auto.
+
+priv struct ModeField {
+    section: str,
+    subsection: str,
+    key: str,
+    error: str,
+}
+
+priv fn mode_fields() -> Vec<ModeField> {
+    [
+        ModeField { section: "approval", subsection: "", key: "default_mode", error: "invalid approval.default_mode: expected prompt or auto" },
+        ModeField { section: "chat", subsection: "", key: "approval_mode", error: "invalid chat.approval_mode: expected prompt or auto" },
+        ModeField { section: "ask", subsection: "", key: "approval_mode", error: "invalid ask.approval_mode: expected prompt or auto" },
+        ModeField { section: "edit", subsection: "", key: "approval_mode", error: "invalid edit.approval_mode: expected prompt or auto" },
+        ModeField { section: "exec", subsection: "", key: "approval_mode", error: "invalid exec.approval_mode: expected prompt or auto" },
+        ModeField { section: "loop", subsection: "", key: "approval_mode", error: "invalid loop.approval_mode: expected prompt or auto" },
+        ModeField { section: "serve", subsection: "", key: "approval_mode", error: "invalid serve.approval_mode: expected prompt or auto" },
+        ModeField { section: "serve", subsection: "mcp", key: "approval_mode", error: "invalid serve.mcp.approval_mode: expected prompt or auto" },
+    ]
+}
+
+priv fn configured_mode(value: Option<view JsonValue>) -> Result<Option<str>, ()> {
+    let .Some(v) = value else { return .Ok(.None) }
+    let .Some(text) = json_as_str_view(v) else { return .Err(()) }
+    let trimmed = trim_unicode_space(text, true)
+    if trimmed.is_empty() { return .Ok(.None) }
+    if ascii_ieq(trimmed, "prompt") { return .Ok(.Some("prompt")) }
+    if ascii_ieq(trimmed, "auto") { return .Ok(.Some("auto")) }
+    .Err(())
+}
+
+// Resolves approval mode from a public (non-secret) config JSON value.
+priv fn resolve_mode(root: Option<view JsonValue>, surface: Option<str>, cli: Option<str>, resume: bool) -> Result<str, str> {
+    if root is .Some(r) && !json_is_object(r) {
+        return .Err("invalid approval configuration: expected a mapping")
+    }
+    let .Some(surf) = surface else {
+        return .Err("unknown approval surface: expected chat or ask")
+    }
+    if surf != "chat" && surf != "ask" {
+        return .Err("unknown approval surface: expected chat or ask")
+    }
+    let explicit_mode: Option<str> = .None
+    if cli is .Some(c) && !c.is_empty() {
+        if c == "prompt" { explicit_mode = .Some("prompt") }
+        else if c == "auto" { explicit_mode = .Some("auto") }
+        else if c == "yolo" { explicit_mode = .Some("yolo") }
+        else { return .Err("invalid CLI approval mode: expected prompt, auto or yolo") }
+    }
+
+    let global: Option<str> = .None
+    let local: Option<str> = .None
+    let fields = mode_fields()
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let section: Option<view JsonValue> = match root {
+            .Some(r) => json_obj_get(r, f.section),
+            .None => .None,
+        }
+        if section is .Some(s) && !json_is_object(s) {
+            return .Err(f.error.clone())
+        }
+        if !f.subsection.is_empty() {
+            section = match section {
+                .Some(s) => json_obj_get(s, f.subsection),
+                .None => .None,
+            }
+            if section is .Some(sub) && !json_is_object(sub) {
+                return .Err(f.error.clone())
+            }
+        }
+        let leaf: Option<view JsonValue> = match section {
+            .Some(s) => json_obj_get(s, f.key),
+            .None => .None,
+        }
+        let parsed = match configured_mode(leaf) {
+            .Ok(m) => m,
+            .Err(_) => return .Err(f.error.clone()),
+        }
+        if i == 0 {
+            global = parsed
+        } else if surf == f.section {
+            local = parsed
+        }
+    }
+
+    if explicit_mode is .Some(m) { return .Ok(m.clone()) }
+    if resume { return .Ok("prompt") }
+    if local is .Some(m) { return .Ok(m.clone()) }
+    match global {
+        .Some(m) => .Ok(m.clone()),
+        .None => .Ok("auto"),
+    }
+}
+
+test "mode resolution follows precedence and validates all eight fields" {
+    let empty = json_parse_strict("{}", true, false)?
+    assert resolve_mode(.Some(empty), .Some("ask"), .None, false) == .Ok("auto")
+    assert resolve_mode(.Some(empty), .Some("chat"), .None, true) == .Ok("prompt")
+    assert resolve_mode(.Some(empty), .Some("ask"), .Some("yolo"), true) == .Ok("yolo")
+    assert resolve_mode(.None, .Some("ask"), .None, false) == .Ok("auto")
+
+    let cfg = json_parse_strict(r#"{"approval":{"default_mode":"  \u3000PrOmPt\u00a0"},"ask":{"approval_mode":" AUTO "}}"#, true, false)?
+    assert resolve_mode(.Some(cfg), .Some("chat"), .None, false) == .Ok("prompt")
+    assert resolve_mode(.Some(cfg), .Some("ask"), .None, false) == .Ok("auto")
+    assert resolve_mode(.Some(cfg), .Some("ask"), .None, true) == .Ok("prompt")
+    assert resolve_mode(.Some(cfg), .Some("ask"), .Some("prompt"), false) == .Ok("prompt")
+
+    let bad_mcp = json_parse_strict(r#"{"serve":{"mcp":{"approval_mode":"yolo"}}}"#, true, false)?
+    assert resolve_mode(.Some(bad_mcp), .Some("ask"), .Some("prompt"), false) ==
+        .Err("invalid serve.mcp.approval_mode: expected prompt or auto")
+
+    let null_sec = json_parse_strict(r#"{"approval":null}"#, true, false)?
+    assert resolve_mode(.Some(null_sec), .Some("ask"), .None, false) ==
+        .Err("invalid approval.default_mode: expected prompt or auto")
+
+    assert resolve_mode(.Some(empty), .Some("ask"), .Some("AUTO"), false) ==
+        .Err("invalid CLI approval mode: expected prompt, auto or yolo")
+    assert resolve_mode(.Some(empty), .Some("exec"), .None, false) ==
+        .Err("unknown approval surface: expected chat or ask")
+}

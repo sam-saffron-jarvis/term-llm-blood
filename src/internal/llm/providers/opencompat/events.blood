@@ -1,0 +1,372 @@
+namespace providers.opencompat
+
+// OpenAI-compatible Chat Completions streaming and unary event decoder.
+
+pub struct ChatStreamState {
+    pub chat_delta: bool = false
+}
+
+pub fn ChatStreamState.new() -> ChatStreamState {
+    ChatStreamState {}
+}
+
+pub fn ChatStreamState.reset(mut st: ChatStreamState) {
+    st.chat_delta = false
+}
+
+priv fn present(opt: Option<std.json.DocNode>) -> bool {
+    opt is .Some(n) && n.kind() != .Null
+}
+
+priv fn string_ok_bytes(opt: Option<std.json.DocNode>) -> Option<[u8]> from opt {
+    let .Some(n) = opt else { return .None }
+    let .Some(bs) = providers.responses.node_str_bytes(n) else { return .None }
+    if providers.responses.has_nul(bs) { return .None }
+    .Some(bs)
+}
+
+priv fn string_is(opt: Option<std.json.DocNode>, literal: str) -> bool {
+    let .Some(bs) = string_ok_bytes(opt) else { return false }
+    providers.responses.bytes_eq(bs, literal)
+}
+
+priv struct DepthNode {
+    node: std.json.DocNode
+    depth: u64
+}
+
+// Bound nesting (depth <= 64) and total node + string + key byte budget (GPT_LIMIT).
+priv fn bounded_json(root: std.json.DocNode) -> bool {
+    let budget = providers.responses.GPT_LIMIT
+    let stack: Vec<DepthNode> = []
+    stack.push(DepthNode { node: root, depth: 0 })
+    while !stack.is_empty() {
+        let item = stack.pop() catch { std.NotFound { .. } => break }
+        if item.depth > 64 || budget == 0 { return false }
+        budget -= 1
+        match item.node.kind() {
+            .Null | .Bool | .Number => {},
+            .Str => {
+                let .Some(bs) = item.node.as_str_bytes() else { return false }
+                if bs.len > budget || providers.responses.has_nul(bs) { return false }
+                budget -= bs.len
+            },
+            .Array => {
+                let elems = item.node.elems()
+                while (elems.next(item.node)) is .Some(child) {
+                    stack.push(DepthNode { node: child, depth: item.depth + 1 })
+                }
+            },
+            .Object => {
+                let fields = item.node.fields()
+                while (fields.next(item.node)) is .Some(f) {
+                    let k = f.key()
+                    if k.len > budget || providers.responses.has_nul(k) { return false }
+                    budget -= k.len
+                    stack.push(DepthNode { node: f.value, depth: item.depth + 1 })
+                }
+            },
+        }
+    }
+    true
+}
+
+priv fn push_field_sep(mut out: std.bytes.Bytes, mut wrote: bool) {
+    if wrote { out.push_byte(',') }
+    wrote = true
+}
+
+priv fn add_text(mut out: std.bytes.Bytes, mut wrote: bool, key: str, opt: Option<std.json.DocNode>, mut bytes: u64) -> bool {
+    if !present(opt) { return true }
+    let .Some(bs) = string_ok_bytes(opt) else { return false }
+    if bs.len > providers.responses.GPT_LIMIT - bytes { return false }
+    bytes += bs.len
+    if bs.len > 0 {
+        push_field_sep(mut out, mut wrote)
+        providers.responses.push_json_str(mut out, key)
+        out.push_byte(':')
+        providers.responses.push_json_str(mut out, bs)
+    }
+    true
+}
+
+priv fn add_content(mut out: std.bytes.Bytes, mut wrote: bool, opt: Option<std.json.DocNode>, mut bytes: u64) -> bool {
+    let is_arr = opt is .Some(n) && n.kind() == .Array
+    if !is_arr {
+        return add_text(mut out, mut wrote, "content", opt, mut bytes)
+    }
+    let .Some(arr) = opt else { return true }
+    let parts = std.bytes.Bytes.new()
+    let part_count: u64 = 0
+    let elems = arr.elems()
+    while (elems.next(arr)) is .Some(part) {
+        if part.kind() != .Object { return false }
+        let .Some(tb) = string_ok_bytes(part.get("type")) else { return false }
+        if tb.len == 0 { return false }
+        if !providers.responses.bytes_eq(tb, "text") { continue }
+        let .Some(text) = string_ok_bytes(part.get("text")) else { return false }
+        if text.len > providers.responses.GPT_LIMIT - bytes { return false }
+        bytes += text.len
+        if text.len > 0 {
+            if part_count > 0 { parts.push_byte(',') }
+            parts.push_str("{\"type\":\"text\",\"text\":")
+            providers.responses.push_json_str(mut parts, text)
+            parts.push_byte('}')
+            part_count += 1
+        }
+    }
+    if part_count > 0 {
+        push_field_sep(mut out, mut wrote)
+        out.push_str("\"content\":[")
+        out.push_bytes(parts.view_of())
+        out.push_byte(']')
+    }
+    true
+}
+
+priv fn add_call(mut calls_out: std.bytes.Bytes, call_index_in_arr: u64, item: std.json.DocNode, whole: bool) -> bool {
+    if item.kind() != .Object { return false }
+    let index_opt = item.get("index")
+    let id_opt = item.get("id")
+    let type_opt = item.get("type")
+    let fn_opt = item.get("function")
+    let name_opt: Option<std.json.DocNode> = if fn_opt is .Some(f) && f.kind() == .Object { f.get("name") } else { .None }
+    let args_opt: Option<std.json.DocNode> = if fn_opt is .Some(f) && f.kind() == .Object { f.get("arguments") } else { .None }
+
+    let parsed_index: Option<i64> = if present(index_opt) {
+        let .Some(in_node) = index_opt else { return false }
+        let .Some(iv) = providers.responses.node_int(in_node) else { return false }
+        if iv < 0 { return false }
+        .Some(iv)
+    } else { .None }
+
+    if present(type_opt) && !string_is(type_opt, "function") { return false }
+    if present(fn_opt) {
+        let .Some(f) = fn_opt else { return false }
+        if f.kind() != .Object { return false }
+    }
+    let id_bytes: Option<[u8]> = if present(id_opt) {
+        let .Some(b) = string_ok_bytes(id_opt) else { return false }
+        .Some(b)
+    } else { .None }
+    let name_bytes: Option<[u8]> = if present(name_opt) {
+        let .Some(b) = string_ok_bytes(name_opt) else { return false }
+        .Some(b)
+    } else { .None }
+    let args_bytes: Option<[u8]> = if present(args_opt) {
+        let .Some(b) = string_ok_bytes(args_opt) else { return false }
+        .Some(b)
+    } else { .None }
+
+    let id_nonempty = id_bytes is .Some(b) && b.len > 0
+    let name_nonempty = name_bytes is .Some(b) && b.len > 0
+    let args_is_str = args_bytes.is_some()
+    if whole && (!id_nonempty || !name_nonempty || !args_is_str) { return false }
+    if !id_nonempty && !name_nonempty && !args_is_str { return false }
+
+    // Exact key order: index, id, type, function { name, arguments }.
+    if call_index_in_arr > 0 { calls_out.push_byte(',') }
+    calls_out.push_byte('{')
+    let wrote = false
+    if parsed_index is .Some(iv) {
+        push_field_sep(mut calls_out, mut wrote)
+        calls_out.push_str("\"index\":")
+        calls_out.push_i64(iv)
+    } else if whole {
+        push_field_sep(mut calls_out, mut wrote)
+        calls_out.push_str("\"index\":")
+        calls_out.push_u64(call_index_in_arr)
+    }
+    if id_bytes is .Some(ib) {
+        push_field_sep(mut calls_out, mut wrote)
+        calls_out.push_str("\"id\":")
+        providers.responses.push_json_str(mut calls_out, ib)
+    }
+    if present(type_opt) {
+        push_field_sep(mut calls_out, mut wrote)
+        calls_out.push_str("\"type\":\"function\"")
+    }
+    if name_bytes.is_some() || args_bytes.is_some() {
+        push_field_sep(mut calls_out, mut wrote)
+        calls_out.push_str("\"function\":{")
+        let fw = false
+        if name_bytes is .Some(nb) {
+            push_field_sep(mut calls_out, mut fw)
+            calls_out.push_str("\"name\":")
+            providers.responses.push_json_str(mut calls_out, nb)
+        }
+        if args_bytes is .Some(ab) {
+            push_field_sep(mut calls_out, mut fw)
+            calls_out.push_str("\"arguments\":")
+            providers.responses.push_json_str(mut calls_out, ab)
+        }
+        calls_out.push_byte('}')
+    }
+    calls_out.push_byte('}')
+    true
+}
+
+priv fn add_calls(mut out: std.bytes.Bytes, mut wrote: bool, opt: Option<std.json.DocNode>, whole: bool) -> bool {
+    if !present(opt) { return true }
+    let .Some(arr) = opt else { return true }
+    if arr.kind() != .Array { return false }
+    if arr.len() == 0 { return true }
+    let calls_out = std.bytes.Bytes.new()
+    let elems = arr.elems()
+    let i: u64 = 0
+    while (elems.next(arr)) is .Some(item) {
+        if !add_call(mut calls_out, i, item, whole) { return false }
+        i += 1
+    }
+    push_field_sep(mut out, mut wrote)
+    out.push_str("\"tool_calls\":[")
+    out.push_bytes(calls_out.view_of())
+    out.push_byte(']')
+    true
+}
+
+priv fn copy_counts(mut out: std.bytes.Bytes, mut wrote: bool, src: std.json.DocNode, keys: [str]) -> bool {
+    for key in keys {
+        let opt = src.get(key)
+        if !present(opt) { continue }
+        let .Some(v) = opt else { continue }
+        let .Some(n) = providers.responses.node_int(v) else { return false }
+        if n < 0 { return false }
+        push_field_sep(mut out, mut wrote)
+        providers.responses.push_json_str(mut out, key)
+        out.push_byte(':')
+        out.push_i64(n)
+    }
+    true
+}
+
+priv fn copy_details(mut out: std.bytes.Bytes, mut wrote: bool, src: std.json.DocNode, key: str, keys: [str]) -> bool {
+    let opt = src.get(key)
+    if !present(opt) { return true }
+    let .Some(details) = opt else { return true }
+    if details.kind() != .Object { return false }
+    let inner = std.bytes.Bytes.new()
+    let inner_wrote = false
+    if !copy_counts(mut inner, mut inner_wrote, details, keys) { return false }
+    if inner_wrote {
+        push_field_sep(mut out, mut wrote)
+        providers.responses.push_json_str(mut out, key)
+        out.push_str(":{")
+        out.push_bytes(inner.view_of())
+        out.push_byte('}')
+    }
+    true
+}
+
+priv fn copy_usage(opt: Option<std.json.DocNode>) -> Result<Option<str>, ()> {
+    if !present(opt) { return .Ok(.None) }
+    let .Some(src) = opt else { return .Ok(.None) }
+    if src.kind() != .Object { return .Err(()) }
+    let out = std.bytes.Bytes.new()
+    let wrote = false
+    let tokens: [str; 4] = ["prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"]
+    let prompt_keys: [str; 3] = ["cached_tokens", "cache_creation_input_tokens", "audio_tokens"]
+    let completion_keys: [str; 4] = [
+        "reasoning_tokens", "audio_tokens", "accepted_prediction_tokens", "rejected_prediction_tokens",
+    ]
+    if !copy_counts(mut out, mut wrote, src, tokens) ||
+        !copy_details(mut out, mut wrote, src, "prompt_tokens_details", prompt_keys) ||
+        !copy_details(mut out, mut wrote, src, "completion_tokens_details", completion_keys) {
+        return .Err(())
+    }
+    if !wrote { return .Ok(.None) }
+    let full = std.bytes.Bytes.with_capacity(out.len() + 2)
+    full.push_byte('{')
+    full.push_bytes(out.view_of())
+    full.push_byte('}')
+    let text = full.into_str() catch { _ => return .Err(()) }
+    .Ok(.Some(move text))
+}
+
+pub fn handle_chat_event(mut s: providers.responses.Stream, event: std.json.DocNode) -> bool {
+    if s.failed || event.kind() != .Object || !bounded_json(event) || present(event.get("error")) {
+        return false
+    }
+    let choices_opt = event.get("choices")
+    if choices_opt is .Some(ch) && (ch.kind() != .Array || ch.len() > 1) { return false }
+
+    let usage_opt = match copy_usage(event.get("usage")) {
+        .Ok(u) => u,
+        .Err(_) => return false,
+    }
+
+    let delta_buf = std.bytes.Bytes.new()
+    let delta_wrote = false
+    let finish: Option<str> = .None
+    let text_bytes = s.text_bytes
+    let reasoning_bytes = s.reasoning_bytes
+
+    let choice_opt: Option<std.json.DocNode> = if choices_opt is .Some(ch) { ch.at(0) } else { .None }
+    if choice_opt is .Some(choice) {
+        if s.completed || choice.kind() != .Object { return false }
+        let idx_opt = choice.get("index")
+        if present(idx_opt) {
+            let .Some(idx_node) = idx_opt else { return false }
+            let .Some(iv) = providers.responses.node_int(idx_node) else { return false }
+            if iv != 0 { return false }
+        }
+        let reason_opt = choice.get("finish_reason")
+        if present(reason_opt) {
+            let .Some(rb) = string_ok_bytes(reason_opt) else { return false }
+            if rb.len > 0 {
+                if providers.responses.bytes_eq(rb, "stop") { finish = .Some("stop") }
+                else if providers.responses.bytes_eq(rb, "tool_calls") { finish = .Some("tool_calls") }
+                else if providers.responses.bytes_eq(rb, "length") { finish = .Some("length") }
+                else if providers.responses.bytes_eq(rb, "content_filter") { finish = .Some("content_filter") }
+                else { return false }
+            }
+        }
+
+        let delta_opt = choice.get("delta")
+        let msg_opt = choice.get("message")
+        let whole = present(msg_opt)
+        if whole && (finish.is_none() || present(delta_opt) || s.chat.chat_delta) { return false }
+        let payload_opt = if whole { msg_opt } else { delta_opt }
+        if present(payload_opt) {
+            let .Some(payload) = payload_opt else { return false }
+            if payload.kind() != .Object || present(payload.get("function_call")) { return false }
+            let role_opt = payload.get("role")
+            if present(role_opt) && !string_is(role_opt, "assistant") { return false }
+            let primary = payload.get("reasoning")
+            let alternate = payload.get("reasoning_content")
+            let primary_b: Option<[u8]> = if present(primary) {
+                let .Some(pb) = string_ok_bytes(primary) else { return false }
+                .Some(pb)
+            } else { .None }
+            if present(alternate) && string_ok_bytes(alternate).is_none() { return false }
+            let chosen_reasoning = if primary_b is .Some(pb) && pb.len > 0 { primary } else { alternate }
+            if !add_text(mut delta_buf, mut delta_wrote, "reasoning_content", chosen_reasoning, mut reasoning_bytes) ||
+                !add_content(mut delta_buf, mut delta_wrote, payload.get("content"), mut text_bytes) ||
+                !add_text(mut delta_buf, mut delta_wrote, "refusal", payload.get("refusal"), mut text_bytes) ||
+                !add_calls(mut delta_buf, mut delta_wrote, payload.get("tool_calls"), whole) {
+                return false
+            }
+        } else if finish.is_none() {
+            return false
+        }
+    } else if usage_opt.is_none() && event.get("usage").is_none() {
+        return false
+    }
+
+    // finish_reason completes the choice, not the SSE transport.
+    if delta_wrote && finish.is_none() {
+        s.chat.chat_delta = true
+    }
+    if delta_wrote || usage_opt.is_some() || finish.is_some() {
+        let full = std.bytes.Bytes.with_capacity(delta_buf.len() + 2)
+        full.push_byte('{')
+        full.push_bytes(delta_buf.view_of())
+        full.push_byte('}')
+        let delta_str = full.into_str() catch { _ => return false }
+        if !s.emit(delta_str, finish, usage_opt) { return false }
+    }
+    s.text_bytes = text_bytes
+    s.reasoning_bytes = reasoning_bytes
+    if finish.is_some() { s.completed = true }
+    true
+}

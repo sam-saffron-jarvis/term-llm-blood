@@ -54,8 +54,7 @@ static struct ProviderState {
         size_t signature_bytes, call_serial;
         uint64_t deadline;
     } oc;
-    json_t *grok_items, *grok_pairs;
-    size_t grok_bytes;
+    uint64_t replay_handle;
     char grok_launch[257], grok_mount[513], grok_session[33];
     struct {
         char root[2048], token[8192], model[257], provider[256];
@@ -110,7 +109,54 @@ static const char *field(json_t *obj,const char *key) {
     json_t *v=json_object_get(obj,key);const char *s=json_string_value(v);
     return s && strlen(s)==json_string_length(v) ? s : "";
 }
-#include "internal/llm/providers/responses/replay.inc"
+extern uint64_t term_responses_replay_open(void);
+extern void term_responses_replay_drop(uint64_t);
+extern void term_responses_replay_clear_items(uint64_t);
+extern int32_t term_responses_replay_has_pairs(uint64_t);
+extern int64_t term_responses_replay_attach(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
+extern int64_t term_responses_replay_attach_request(uint64_t, const uint8_t *, size_t, uint8_t *, size_t);
+extern int64_t term_openai_scoped_request(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t, uint8_t *, size_t, uint8_t *, size_t);
+
+uint64_t responses_replay_active_handle(void) { return pv.replay_handle; }
+void responses_replay_ensure(void) {
+    if (!pv.replay_handle) pv.replay_handle = term_responses_replay_open();
+}
+static void responses_replay_clear_items(void) {
+    if (pv.replay_handle) term_responses_replay_clear_items(pv.replay_handle);
+}
+static void responses_replay_clear(void) {
+    if (pv.replay_handle) {
+        term_responses_replay_drop(pv.replay_handle);
+        pv.replay_handle = 0;
+    }
+}
+static int responses_replay_attach(json_t *request) {
+    if (!pv.replay_handle || !term_responses_replay_has_pairs(pv.replay_handle)) return 0;
+    json_t *input = json_object_get(request, "input");
+    char *raw = input ? json_dumps(input, JSON_COMPACT) : NULL;
+    if (!raw) return -1;
+    size_t raw_len = strlen(raw);
+    size_t cap = raw_len + 4096;
+    uint8_t *buf = malloc(cap);
+    int64_t need = buf ? term_responses_replay_attach(pv.replay_handle, (const uint8_t *)raw, raw_len, buf, cap) : -1;
+    if (need > (int64_t)cap) {
+        explicit_bzero(buf, cap);
+        free(buf);
+        cap = (size_t)need;
+        buf = malloc(cap);
+        need = buf ? term_responses_replay_attach(pv.replay_handle, (const uint8_t *)raw, raw_len, buf, cap) : -1;
+    }
+    free(raw);
+    if (need <= 0) {
+        if (buf) { explicit_bzero(buf, cap); free(buf); }
+        return need == 0 ? 0 : -1;
+    }
+    json_t *out = json_loadb((const char *)buf, (size_t)need, JSON_REJECT_DUPLICATES, NULL);
+    explicit_bzero(buf, cap);
+    free(buf);
+    if (!out) return -1;
+    return json_object_set_new(request, "input", out);
+}
 static size_t reply(uint8_t *out, size_t cap, int ok, const char *s) {
     if(!s || !cap || strlen(s)>=cap)return 0;
     size_t n=strlen(s);out[0]=ok?'+':'-';memcpy(out+1,s,n);return n+1;
@@ -154,7 +200,7 @@ void provider_cancel(void) {
     if(pv.claude_live){if(!claude_is_parked())claude_stop();pv.claude_live=0;}
     if((pv.cli_delegated || pv.copilot.stage) && pv.bytes)explicit_bzero(pv.bytes,pv.length);
     if(pv.running && pv.sdk)provider_sdk_stop();
-    json_decref(pv.grok_items);pv.grok_items=NULL;
+    responses_replay_clear_items();
     if(!pv.grok_replay.phase && !pv.copilot_replay.phase)responses_replay_clear();
     if(pv.copilot.attempted && !pv.copilot_replay.phase)scoped_http_clear_turn();
     pv.copilot.stage=SCOPED_HTTP_IDLE;pv.copilot.get_complete=0;
@@ -714,13 +760,15 @@ static const char *begin(json_t *body,uint64_t ms){
     char *url=provider_endpoint(pv.spec,pv.entry,model,0);
     if(!url)return "invalid or missing provider endpoint";
     json_t *data=NULL;
+    char *encoded=NULL;
     if(pv.spec==&zen_chat)data=delegated_body(pv.spec,pv.entry,body,"");
     else if(!strcmp(wire,"chat") && (!reviewing || guardian_compat_body(body)==0))
-        data=provider_chat_request(body,pv.entry,pv.spec->name);
+        encoded=provider_chat_request_wire(body,pv.entry,pv.spec->name);
     else if(!strcmp(wire,"anthropic"))data=provider_anthropic_request(body,pv.entry);
     else if(!strcmp(wire,"gemini"))data=provider_gemini_request(body,pv.entry);
-    else if(!strcmp(wire,"responses"))data=provider_responses_request(body,pv.entry);
-    char *encoded=data?json_dumps(data,JSON_COMPACT):NULL;json_decref(data);
+    else if(!strcmp(wire,"responses"))encoded=provider_responses_request_wire(body,pv.entry,0);
+    if(!encoded && data)encoded=json_dumps(data,JSON_COMPACT);
+    json_decref(data);
     int rc=encoded?http_start(url,encoded,ms):-1;free(url);free(encoded);
     if(rc)return "could not prepare provider request; check credentials, headers and request capabilities";
     return NULL;
@@ -932,6 +980,24 @@ int provider_oc_signature(const char *id, json_t *fn, json_t *signature) {
     if (!record || json_object_set_new(pv.oc.signatures,id,record)) return -1;
     pv.oc.signature_bytes += size;
     return 0;
+}
+uint64_t term_oc_call_index(uint64_t fallback) {
+    return (uint64_t)provider_oc_call_index((size_t)fallback);
+}
+int32_t term_oc_signature(const uint8_t *id, size_t id_len, const uint8_t *name, size_t name_len,
+                          const uint8_t *args, size_t args_len, const uint8_t *sig, size_t sig_len) {
+    if (!opencode_is_google() || !sig_len) return 0;
+    char id_buf[129];
+    if (!id_len || id_len >= sizeof id_buf || memchr(id, 0, id_len)) return -1;
+    memcpy(id_buf, id, id_len);
+    id_buf[id_len] = 0;
+    json_t *fn = json_pack("{s:s#,s:s#}", "name", (const char *)name, name_len,
+                           "arguments", (const char *)args, args_len);
+    json_t *signature = json_stringn((const char *)sig, sig_len);
+    int rc = fn && signature ? provider_oc_signature(id_buf, fn, signature) : -1;
+    json_decref(fn);
+    json_decref(signature);
+    return rc ? -1 : 0;
 }
 static int opencode_bind_signatures(char **wire) {
     json_t *root = json_loads(*wire, JSON_REJECT_DUPLICATES, NULL);

@@ -1,0 +1,266 @@
+namespace providers.responses
+
+// Bounded SSE and unary JSON response framing.
+// Work per chunk is linear in the chunk; partial lines and multi-line records
+// accumulate in reusable Bytes buffers.
+
+@derive(Copy, Eq)
+pub enum FeedMode {
+    Unknown
+    Sse
+    Json
+    Eof
+}
+
+@derive(Copy, Eq)
+pub enum BedrockSseEvent {
+    Data
+    Ignore
+    Error
+}
+
+priv fn feed_error(mut s: Stream, message: str) -> bool {
+    s.failed = true
+    if s.error.is_none() { s.error = .Some(message.clone()) }
+    false
+}
+
+priv fn append_pending(mut s: Stream, data: [u8]) -> bool {
+    if data.len > GPT_LIMIT - s.pending.len() {
+        return feed_error(mut s, "ChatGPT response is too large")
+    }
+    if data.len > 0 {
+        s.pending.push_bytes(data)
+    }
+    true
+}
+
+priv fn dispatch_parsed(mut s: Stream, replay_handle: u64, doc: std.json.Doc) -> bool
+needs { providers.gemini.OcNative } {
+    let ok = dispatch_event(mut s, replay_handle, doc.root())
+    if !ok || s.failed {
+        return feed_error(mut s, "Invalid ChatGPT event")
+    }
+    true
+}
+
+priv fn feed_record(mut s: Stream, replay_handle: u64) -> bool
+needs { providers.gemini.OcNative } {
+    let event_type = s.bedrock_event
+    s.bedrock_event = .Data
+    if s.event_data.is_empty() { return true }
+
+    // Swap out event_data so dispatch/callbacks can safely borrow without copying,
+    // then clear and restore capacity on exit.
+    let buf = std.mem.replace(mut s.event_data, std.bytes.Bytes.new())
+    defer {
+        buf.clear()
+        s.event_data = move buf
+    }
+
+    // Every data line appended one LF. SSE removes the final one on dispatch.
+    let raw_all = buf.view_range(0, buf.len() - 1)
+    if s.bedrock_messages {
+        // Go skips whitespace-only SSE records before interpreting event names.
+        if is_go_blank(raw_all) { return true }
+    }
+
+    let start: u64 = 0
+    let end = raw_all.len
+    while start < end && is_json_space(raw_all[start]) { start += 1 }
+    while end > start && is_json_space(raw_all[end - 1]) { end -= 1 }
+    let trimmed = raw_all[start..end]
+
+    // The sentinel is not a Responses completion event.
+    if bytes_eq(trimmed, "[DONE]") {
+        if s.bedrock_messages && !s.completed {
+            return feed_error(mut s, "Bedrock: missing message_stop")
+        }
+        return true
+    }
+    if event_type == .Ignore { return true }
+    if event_type == .Error { return feed_error(mut s, "Bedrock: SSE provider error") }
+
+    let .Some(doc) = parse_json(trimmed, true) else {
+        return feed_error(mut s, "Invalid ChatGPT event JSON")
+    }
+    if doc.root().kind() != .Object {
+        return feed_error(mut s, "Invalid ChatGPT event JSON")
+    }
+    dispatch_parsed(mut s, replay_handle, doc)
+}
+
+priv fn is_bedrock_allowed_sse_name(name: [u8]) -> bool {
+    bytes_eq(name, "message_start") ||
+    bytes_eq(name, "message_delta") ||
+    bytes_eq(name, "message_stop") ||
+    bytes_eq(name, "content_block_start") ||
+    bytes_eq(name, "content_block_delta") ||
+    bytes_eq(name, "content_block_stop")
+}
+
+priv fn feed_line(mut s: Stream, replay_handle: u64, raw_line: [u8]) -> bool
+needs { providers.gemini.OcNative } {
+    let n = raw_line.len
+    if n > 0 && raw_line[n - 1] == '\r' { n -= 1 }
+    if n == 0 { return feed_record(mut s, replay_handle) }
+    let line = raw_line[0..n]
+
+    // Bedrock's SSE source uses the named event before inspecting JSON.
+    // In particular a ping/extension cannot smuggle a terminal or tool call.
+    if s.bedrock_messages && n >= 6 && bytes_eq(line[0..6], "event:") {
+        let start: u64 = if n > 6 && line[6] == ' ' { 7 } else { 6 }
+        let name = line[start..n]
+        if name.len == 0 || is_bedrock_allowed_sse_name(name) {
+            s.bedrock_event = .Data
+        } else if bytes_eq(name, "error") {
+            s.bedrock_event = .Error
+        } else {
+            s.bedrock_event = .Ignore
+        }
+        return true
+    }
+
+    if n < 4 || !bytes_eq(line[0..4], "data") || (n > 4 && line[4] != ':') {
+        return true
+    }
+    let value: u64 = if n > 4 { 5 } else { 4 }
+    if value < n && line[value] == ' ' { value += 1 }
+    let len = n - value
+    if len >= GPT_LIMIT - s.event_data.len() {
+        return feed_error(mut s, "ChatGPT event is too large")
+    }
+    s.event_data.push_bytes(line[value..n])
+    s.event_data.push_byte('\n')
+    true
+}
+
+priv fn feed_sse(mut s: Stream, replay_handle: u64, data: [u8]) -> bool
+needs { providers.gemini.OcNative } {
+    let pos: u64 = 0
+    while pos < data.len {
+        let lf = std.bytes.find_byte(data, pos, data.len, '\n')
+        let has_lf = lf < data.len
+        let len = if has_lf { lf - pos } else { data.len - pos }
+        if !has_lf || !s.pending.is_empty() {
+            if !append_pending(mut s, data[pos..pos + len]) { return false }
+            if !has_lf { break }
+            let buf = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
+            let ok = feed_line(mut s, replay_handle, buf.view_of())
+            buf.clear()
+            s.pending = move buf
+            if !ok { return false }
+        } else {
+            if len > GPT_LIMIT {
+                return feed_error(mut s, "ChatGPT response line is too large")
+            }
+            if !feed_line(mut s, replay_handle, data[pos..pos + len]) { return false }
+        }
+        pos = lf + 1
+    }
+    true
+}
+
+priv fn feed_json(mut s: Stream, replay_handle: u64) -> bool
+needs { providers.gemini.OcNative } {
+    let buf = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
+    defer {
+        s.pending = move buf
+    }
+    let .Some(doc) = parse_json(buf.view_of(), true) else {
+        if !s.uses_responses() { return false }
+        return feed_error(mut s, "Invalid or incomplete ChatGPT JSON response")
+    }
+    let response = doc.root()
+    if !s.uses_responses() {
+        if response.kind() != .Object { return false }
+        return dispatch_parsed(mut s, replay_handle, doc)
+    }
+    if response.kind() != .Object {
+        return feed_error(mut s, "Invalid or incomplete ChatGPT JSON response")
+    }
+    let err = response.get("error")
+    let out = response.get("output")
+    let has_status = field_str_eq(response, "status", "completed")
+    let has_output = out is .Some(o) && o.kind() == .Array
+    let has_err = err is .Some(e) && e.kind() != .Null
+    if !has_status || !has_output || has_err {
+        return feed_error(mut s, "Invalid or incomplete ChatGPT JSON response")
+    }
+    // Dispatch synthetic {"type":"response.completed","response":response} directly.
+    let ok = dispatch_responses_completed_unary(mut s, replay_handle, response)
+    if !ok || s.failed {
+        return feed_error(mut s, "Invalid ChatGPT event")
+    }
+    true
+}
+
+pub fn feed_bytes(mut s: Stream, replay_handle: u64, data: [u8], data_is_null: bool, eof: bool) -> bool
+needs { providers.gemini.OcNative } {
+    if s.failed { return false }
+    if (data.len > 0 || data_is_null) && (data_is_null || has_nul(data)) {
+        return feed_error(mut s, "Invalid ChatGPT response bytes")
+    }
+    if data.len > 0 { s.seen_bytes = true }
+    // The reader can retry EOF with a larger output buffer. Do not dispatch twice.
+    if s.feed_mode == .Eof {
+        return if data.len > 0 {
+            feed_error(mut s, "Unexpected ChatGPT response bytes after EOF")
+        } else {
+            true
+        }
+    }
+
+    let pos: u64 = 0
+    if data.len > 0 && s.feed_mode == .Unknown {
+        while pos < data.len && is_json_space(data[pos]) { pos += 1 }
+        if !append_pending(mut s, data[0..pos]) { return false }
+        if pos < data.len {
+            if data[pos] == '{' {
+                s.feed_mode = .Json
+            } else {
+                s.feed_mode = .Sse
+                // Leading whitespace can include empty records but no data.
+                let used = s.pending.len()
+                let start = used
+                while start > 0 && s.pending.byte(start - 1) != '\n' { start -= 1 }
+                if start > 0 {
+                    let keep = used - start
+                    if keep > 0 {
+                        s.pending.copy_within(0, start, keep)
+                    }
+                    s.pending.truncate(keep)
+                }
+            }
+        }
+    }
+
+    let rest = data[pos..data.len]
+    if s.feed_mode == .Json {
+        if !append_pending(mut s, rest) { return false }
+        if eof && !feed_json(mut s, replay_handle) { return false }
+    } else {
+        if rest.len > 0 && !feed_sse(mut s, replay_handle, rest) { return false }
+        if eof && s.bedrock_messages && s.seen_bytes {
+            // Go dispatches the last SSE record at a clean HTTP EOF even
+            // without the final blank line. An incomplete JSON event fails.
+            if !s.pending.is_empty() {
+                let buf = std.mem.replace(mut s.pending, std.bytes.Bytes.new())
+                let ok = feed_line(mut s, replay_handle, buf.view_of())
+                buf.clear()
+                s.pending = move buf
+                if !ok { return false }
+            }
+            if !feed_record(mut s, replay_handle) { return false }
+        }
+        if eof && (!s.pending.is_empty() || !s.event_data.is_empty()) {
+            return feed_error(mut s, "Truncated ChatGPT response stream")
+        }
+    }
+
+    if eof {
+        if !s.completed { return feed_error(mut s, "ChatGPT response did not complete") }
+        s.feed_mode = .Eof
+    }
+    true
+}

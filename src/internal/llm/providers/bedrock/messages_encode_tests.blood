@@ -1,0 +1,59 @@
+namespace providers.bedrock
+
+// Committed unit tests for Bedrock Messages request encoding.
+// All assertions compare against literal expected JSON bytes.
+
+priv fn encode_br(body: str, id: str, engine_turn: u64, output_limit: u64) -> Option<str> {
+    let .Some(b) = encode_messages_bytes(body, id, engine_turn, output_limit) else { return .None }
+    let s = b.into_str() catch { std.Malformed { .. } => return .None }
+    .Some(move s)
+}
+
+test "bedrock leaf model extraction, engine_turn parallel tools, output_limit clamping, and version field" {
+    let base = r#"{"model":"ignored","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}]}"#
+
+    // engine_turn=1 with absent tool_choice enables parallel_tool_calls -> disable_parallel_tool_use: false.
+    assert encode_br(base, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", 1, 0) ==
+        .Some(r#"{"max_tokens":4096,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"f","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":false},"anthropic_version":"bedrock-2023-05-31"}"#)
+
+    // engine_turn=0 keeps default serial tool policy.
+    assert encode_br(base, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", 0, 0) ==
+        .Some(r#"{"max_tokens":4096,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"f","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"anthropic_version":"bedrock-2023-05-31"}"#)
+
+    // Explicit tool_choice: null is present, so engine_turn=1 does NOT override parallel_tool_calls.
+    let null_choice = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":null}"#
+    assert encode_br(null_choice, "anthropic.claude-haiku-4-5-20251001-v1:0", 1, 0) ==
+        .Some(r#"{"max_tokens":4096,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"f","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"anthropic_version":"bedrock-2023-05-31"}"#)
+
+    // output_limit clamps max_tokens; ARN with '/' is preserved verbatim without leaf stripping.
+    let big_max = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":10000}"#
+    assert encode_br(big_max, "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6", 0, 2048) ==
+        .Some(r#"{"max_tokens":2048,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"anthropic_version":"bedrock-2023-05-31"}"#)
+
+    // max_completion_tokens=0 deletes max_tokens (even if invalid) and uses default 4096.
+    assert encode_br(r#"{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0,"max_tokens":"ignored"}"#, "us.anthropic.claude-sonnet-4-5", 0, 0) ==
+        .Some(r#"{"max_tokens":4096,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"anthropic_version":"bedrock-2023-05-31"}"#)
+}
+
+test "bedrock rejects suffixes, thinking models, invalid limits, bad ids, and reports size on short buffer" {
+    let ok = r#"{"messages":[{"role":"user","content":"hi"}]}"#
+    assert encode_br(ok, "us.anthropic.claude-opus-4-6-thinking", 0, 0).is_none()
+    assert encode_br(ok, "us.anthropic.claude-opus-4-6-high", 0, 0).is_none()
+    assert encode_br(ok, "us.anthropic.claude-opus-4-6-1m", 0, 0).is_none()
+    assert encode_br(ok, "us.anthropic.claude-opus-5-0", 0, 0).is_none()
+    assert encode_br(ok, "", 0, 0).is_none()
+    assert encode_br(ok, "bad id!", 0, 0).is_none()
+    assert encode_br(ok, "us.anthropic.claude-sonnet-4-5", 2, 0).is_none()
+    assert encode_br(r#"{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":-1}"#, "us.anthropic.claude-sonnet-4-5", 0, 0).is_none()
+    assert encode_br(r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":-1}"#, "us.anthropic.claude-sonnet-4-5", 0, 0).is_none()
+    assert encode_br(r#"{"messages":[{"role":"user","content":"hi"}],"messages":[]}"#, "us.anthropic.claude-sonnet-4-5", 0, 0).is_none()
+
+    // Export buffer sizing convention: returns full required length even when cap < size.
+    let tiny = std.bytes.Bytes.zeroed(8)
+    let need = encode_messages_into(ok, "us.anthropic.claude-sonnet-4-5", 0, 0, mut tiny.slice_mut(0, 8))
+    assert need == 166
+    let exact = std.bytes.Bytes.zeroed(need)
+    assert encode_messages_into(ok, "us.anthropic.claude-sonnet-4-5", 0, 0, mut exact.slice_mut(0, need)) == need
+    assert std.text.from_utf8_slice(exact.view_of())? ==
+        r#"{"max_tokens":4096,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"anthropic_version":"bedrock-2023-05-31"}"#
+}

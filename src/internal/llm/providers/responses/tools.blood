@@ -1,0 +1,114 @@
+namespace providers.responses
+
+// Chat Completions tool definitions projection to Responses API flat `tools` array.
+
+pub struct EncodedTools {
+    pub json: std.bytes.Bytes
+    pub count: u64
+    pub names: Vec<str>
+}
+
+pub fn valid_tool_name(bytes: [u8]) -> bool {
+    if bytes.len == 0 || bytes.len > 64 { return false }
+    for i in 0..bytes.len {
+        let c = bytes[i]
+        if !ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+pub fn encode_tools(
+    tools_opt: Option<std.json.DocNode>,
+    default_strict_false: bool,
+    prepend_web_search: Option<str>,
+) -> Result<EncodedTools, str> {
+    if tools_opt is .Some(t) && t.kind() != .Array {
+        return .Err("invalid ChatGPT tools array")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let wrote = false
+    let count: u64 = 0
+    let names_set: Map<str, bool> = Map.new()
+    let names: Vec<str> = []
+
+    if prepend_web_search is .Some(ws_type) {
+        out.push_str("{\"type\":")
+        push_json_str(mut out, ws_type)
+        out.push_byte('}')
+        wrote = true
+        count += 1
+    }
+
+    if tools_opt is .Some(tools) {
+        let elems = tools.elems()
+        while (elems.next(tools)) is .Some(tool) {
+            if tool.kind() != .Object || !field_str_eq(tool, "type", "function") {
+                return .Err("unsupported ChatGPT tool type")
+            }
+            let func_opt = tool.get("function")
+            let .Some(func) = func_opt else {
+                return .Err("invalid ChatGPT function definition")
+            }
+            if func.kind() != .Object {
+                return .Err("invalid ChatGPT function definition")
+            }
+            let .Some(name_node) = func.get("name") else {
+                return .Err("invalid ChatGPT function definition")
+            }
+            let .Some(name_bytes) = node_str_bytes(name_node) else {
+                return .Err("invalid ChatGPT function definition")
+            }
+            let desc_opt = func.get("description")
+            let params_opt = func.get("parameters")
+            let strict_opt = func.get("strict")
+
+            if !valid_tool_name(name_bytes) ||
+                (desc_opt is .Some(d) && d.kind() != .Str) ||
+                (strict_opt is .Some(st) && st.kind() != .Bool) {
+                return .Err("invalid ChatGPT function definition")
+            }
+            // Validate the schema envelope; leave JSON Schema keywords and values intact.
+            let .Some(params) = params_opt else {
+                return .Err("invalid ChatGPT function parameters schema")
+            }
+            if params.kind() != .Object {
+                return .Err("invalid ChatGPT function parameters schema")
+            }
+            let name_str = std.text.from_utf8_slice(name_bytes) catch {
+                _ => return .Err("invalid ChatGPT function definition"),
+            }
+            if names_set.contains_str(name_str) {
+                return .Err("duplicate ChatGPT function name")
+            }
+            let _ = names_set.insert(name_str.clone(), true)
+            names.push(name_str.clone())
+
+            if wrote { out.push_byte(',') }
+            out.push_str("{\"type\":\"function\",\"name\":")
+            push_json_str(mut out, name_bytes)
+            out.push_str(",\"parameters\":")
+            push_json_node(mut out, params, false)
+            if desc_opt is .Some(d) {
+                let .Some(db) = node_str_bytes(d) else { return .Err("invalid ChatGPT function definition") }
+                out.push_str(",\"description\":")
+                push_json_str(mut out, db)
+            }
+            if strict_opt is .Some(st) {
+                let b = st.as_bool() ?? false
+                out.push_str(if b { ",\"strict\":true" } else { ",\"strict\":false" })
+            } else if default_strict_false {
+                // Responses can otherwise normalize omitted strictness into strict
+                // schemas. Local tools may have optional parameters.
+                out.push_str(",\"strict\":false")
+            }
+            out.push_byte('}')
+            wrote = true
+            count += 1
+        }
+    }
+
+    out.push_byte(']')
+    .Ok(EncodedTools { json: move out, count: count, names: move names })
+}

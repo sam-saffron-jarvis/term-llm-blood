@@ -1,0 +1,92 @@
+namespace providers.anthropic
+
+priv fn cat(parts: [str]) -> str {
+    let out = "".clone()
+    for p in parts { out.push(p) }
+    move out
+}
+
+priv fn run_anth(wire: str, raw: [u8]) -> (str, bool) needs { providers.gemini.OcNative } {
+    let s = providers.responses.Stream.new()
+    s.start_provider(wire)
+    let out = std.bytes.Bytes.zeroed(65536)
+    let n = providers.responses.drain(mut s, 0, raw, 0, 200, mut out.slice_mut(0, 65536))
+    let text = out.to_str_range(0, n) catch { _ => "" }
+    (move text, s.tool_batch_complete())
+}
+
+test "anthropic messages streaming text, thinking, tools, usage, and post-stop ping" {
+    provide { providers.gemini.OcNative } {
+        let raw = cat([
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":2}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"t\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"f\",\"input\":{\"a\":1}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":7}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+            "data: {\"type\":\"ping\"}\n\n",
+        ])
+        let (out, tb) = run_anth("anthropic", raw)
+        assert out == cat([
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"t\"}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tu_1\",\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"a\\\":1}\"}}]}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"total_tokens\":22,\"prompt_tokens\":15,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":3,\"cache_write_tokens\":2}}}\n",
+        ])
+        assert tb
+    }
+}
+
+test "anthropic refusal reports cyber type, closed tools, and usage" {
+    provide { providers.gemini.OcNative } {
+        let raw = cat([
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"  CyBeR\\u00a0\",\"explanation\":\"no\"}},\"usage\":{\"output_tokens\":3}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        let (out, tb) = run_anth("bedrock-messages", raw)
+        assert out == cat([
+            "!{\"provider\":\"Claude\",\"type\":\"cyber\",\"code\":\"refusal\",\"category\":\"  CyBeR\u{00a0}\",\"explanation\":\"no\",\"tools\":true,\"usage\":{\"total_tokens\":13,\"prompt_tokens\":10,\"completion_tokens\":3}}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"f\"}}]}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]}}]}\n",
+        ])
+        assert !tb
+    }
+}
+
+test "bedrock and opencode messages enforce strict lifecycle and SSE event gating" {
+    provide { providers.gemini.OcNative } {
+        let (unclosed, tb1) = run_anth("bedrock-messages", cat([
+            "data: {\"type\":\"message_start\",\"message\":{}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"f\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ]))
+        assert unclosed == "-Invalid ChatGPT event"
+        assert !tb1
+
+        let (ok, _) = run_anth("bedrock-messages", cat([
+            "event: ping\ndata: {\"type\":\"message_stop\"}\n\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n",
+            "event: error\ndata:  \u{00a0} \n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}",
+        ]))
+        assert ok == "+{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n"
+
+        let (early_done, _) = run_anth("bedrock-messages",
+            "data: {\"type\":\"message_start\",\"message\":{}}\n\ndata: [DONE]\n\n")
+        assert early_done == "-Bedrock: missing message_stop"
+
+        let (post_ref, _) = run_anth("bedrock-messages", cat([
+            "data: {\"type\":\"message_start\",\"message\":{}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n",
+        ]))
+        assert post_ref == "-Invalid ChatGPT event"
+    }
+}

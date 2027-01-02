@@ -44,24 +44,50 @@ uint64_t term_copilot_catalog(const uint8_t *mount, size_t n) {
     return 0;
 }
 
-static uint64_t scoped_http_request(const uint8_t *id, size_t n, uint64_t responses,
-                                   json_t *request, const uint8_t *effort,
-                                   size_t el, uint64_t output_limit) {
+static int scoped_http_validate_head(const uint8_t *id, size_t n, uint64_t responses,
+                                     const uint8_t *effort, size_t el, uint64_t output_limit,
+                                     char model[sizeof pv.copilot.id], char url[2700]) {
     if (pv.copilot.stage!=SCOPED_HTTP_READY || pv.delegated.phase!=DELEGATED_READY || !delegated_provider_active() || pv.running ||
-        !n || n>=sizeof pv.copilot.id || memchr(id,0,n) || responses>1 || !request ||
+        !n || n>=sizeof pv.copilot.id || memchr(id,0,n) || responses>1 ||
         el>=sizeof pv.copilot.effort || (el && memchr(effort,0,el)) || output_limit>INT64_MAX) return 0;
-    char model[sizeof pv.copilot.id], url[2700];
     memcpy(model,id,n);model[n]=0;
     const int bedrock = delegated_codec_is("bedrock");
     const char *suffix = bedrock ? "/openai/v1/responses" : responses ? "/responses" : "/chat/completions";
     if (!provider_allowed(pv.entry,model) || !provider_allowed(pv.entry,pv.delegated.model) ||
-        !scoped_http_url(url,sizeof url,pv.copilot.mount,suffix)) return 0;
+        !scoped_http_url(url,2700,pv.copilot.mount,suffix)) return 0;
     // A continuation may not change the admitted model, family or settings.
     if (*pv.copilot.id && strcmp(model,pv.copilot.id)) return 0;
     if (*pv.copilot.id && (!bedrock || pv.copilot.responses) && (responses!=(uint64_t)pv.copilot.responses ||
         el!=strlen(pv.copilot.effort) || (el && memcmp(effort,pv.copilot.effort,el)) ||
         output_limit!=pv.copilot.output_limit)) return 0;
+    return 1;
+}
 
+static uint64_t scoped_http_send_wire(const uint8_t *id, size_t n, uint64_t responses,
+                                      const char *wire, size_t wire_len, const json_t *request,
+                                      const uint8_t *effort, size_t el, uint64_t output_limit) {
+    char model[sizeof pv.copilot.id], url[2700];
+    if (!wire || !scoped_http_validate_head(id,n,responses,effort,el,output_limit,model,url)) return 0;
+    int ok=0;
+    if (wire_len<=GPT_LIMIT) {
+        strcpy(pv.copilot.id,model);
+        if (el) memcpy(pv.copilot.effort,effort,el);
+        pv.copilot.effort[el]=0;
+        pv.copilot.responses=(int)responses;
+        pv.copilot.output_limit=output_limit;
+        pv.copilot.stage=SCOPED_HTTP_POST;
+        ok=delegated_http_request(DELEGATED_STREAM,url,wire,request);
+    }
+    if (!ok) provider_cancel();
+    return ok;
+}
+
+static uint64_t scoped_http_request_impl(const uint8_t *id, size_t n, uint64_t responses,
+                                         json_t *request, int replay_attached, const uint8_t *effort,
+                                         size_t el, uint64_t output_limit) {
+    char model[sizeof pv.copilot.id], url[2700];
+    if (!request || !scoped_http_validate_head(id,n,responses,effort,el,output_limit,model,url)) return 0;
+    const int bedrock = delegated_codec_is("bedrock");
     char *wire=NULL;
     int ok=0;
     if (strcmp(field(request,"model"),model) || !json_is_true(json_object_get(request,"stream")) ||
@@ -72,7 +98,7 @@ static uint64_t scoped_http_request(const uint8_t *id, size_t n, uint64_t respon
         // OpenAI uses the stateless envelope from the Responses codec.
         const int openai_alias=delegated_codec_is("openai");
         if ((bedrock || openai_alias) && !json_is_false(json_object_get(request,"store"))) goto done;
-        if (json_object_get(request,"previous_response_id") || responses_replay_attach(request)) goto done;
+        if (json_object_get(request,"previous_response_id") || (!replay_attached && responses_replay_attach(request))) goto done;
         if (!openai_alias) {
             const char *session=scoped_http_session();
             if (!session || json_object_set_new(request,"prompt_cache_key",json_string(session))) goto done;
@@ -93,12 +119,46 @@ done:
     return ok;
 }
 
+static uint64_t scoped_http_request(const uint8_t *id, size_t n, uint64_t responses,
+                                   json_t *request, const uint8_t *effort,
+                                   size_t el, uint64_t output_limit) {
+    return scoped_http_request_impl(id,n,responses,request,0,effort,el,output_limit);
+}
+
 static uint64_t scoped_http_submit(const uint8_t *id, size_t n, uint64_t responses,
                                   const uint8_t *body, size_t len, const uint8_t *effort,
                                   size_t el, uint64_t output_limit) {
     if (!len || len>GPT_LIMIT) return 0;
+    // When Blood already built the Responses request bytes and replay pairs exist,
+    // attach replay directly on the request bytes in Blood to avoid an extra
+    // C input-dump / reparse round-trip while keeping prompt_cache_key in C.
+    if (responses==1 && pv.replay_handle && term_responses_replay_has_pairs(pv.replay_handle)) {
+        char model[sizeof pv.copilot.id], url[2700];
+        if (!scoped_http_validate_head(id,n,responses,effort,el,output_limit,model,url)) return 0;
+        size_t cap=len+4096;
+        uint8_t *buf=malloc(cap);
+        int64_t need=buf ? term_responses_replay_attach_request(pv.replay_handle,body,len,buf,cap) : -1;
+        if (need>(int64_t)cap) {
+            explicit_bzero(buf,cap);
+            free(buf);
+            cap=(size_t)need;
+            buf=malloc(cap);
+            need=buf ? term_responses_replay_attach_request(pv.replay_handle,body,len,buf,cap) : -1;
+        }
+        if (need<0) {
+            if (buf) { explicit_bzero(buf,cap); free(buf); }
+            provider_cancel();
+            return 0;
+        }
+        json_t *request=need>0 ? json_loadb((const char *)buf,(size_t)need,JSON_REJECT_DUPLICATES,NULL)
+                               : json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
+        if (buf) { explicit_bzero(buf,cap); free(buf); }
+        uint64_t ok=scoped_http_request_impl(id,n,responses,request,1,effort,el,output_limit);
+        json_decref(request);
+        return ok;
+    }
     json_t *request=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
-    uint64_t ok=scoped_http_request(id,n,responses,request,effort,el,output_limit);
+    uint64_t ok=scoped_http_request_impl(id,n,responses,request,0,effort,el,output_limit);
     json_decref(request);
     return ok;
 }

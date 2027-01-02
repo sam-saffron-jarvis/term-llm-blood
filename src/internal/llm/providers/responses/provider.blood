@@ -1,0 +1,543 @@
+namespace providers.responses
+
+// Direct OpenAI / scoped Responses API request codec and openai_scoped_wire_len.
+// Entry config is always an allowlisted non-secret projection (models, model,
+// service_tier, request_encrypted_reasoning) — never credentials or headers.
+
+priv fn is_ascii_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0c || c == 0x0b
+}
+
+priv fn is_token(s: [u8]) -> bool {
+    if s.len == 0 || s.len > 64 { return false }
+    for i in 0..s.len {
+        let c = s[i]
+        if !ascii_alnum(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn gpt5(s: [u8]) -> bool {
+    s.len >= 5 && ascii_eq_fold(s[0..5], "gpt-5")
+}
+
+priv fn gpt56(s: [u8]) -> bool {
+    ascii_eq_fold(s, "gpt-5.6-sol") ||
+        ascii_eq_fold(s, "gpt-5.6-terra") ||
+        ascii_eq_fold(s, "gpt-5.6-luna")
+}
+
+priv fn model_leaf_offset(s: [u8]) -> u64 {
+    let off: u64 = 0
+    for i in 0..s.len {
+        if s[i] == '/' { off = i + 1 }
+    }
+    off
+}
+
+// Bound traversal to depth < max_depth (provider.c checks `depth == 128`).
+// Embedded NULs in keys and strings are already rejected by parse_json.
+pub fn valid_json_depth(root: std.json.DocNode, max_depth: u64) -> bool {
+    let nodes: Vec<std.json.DocNode> = [root]
+    let depths: Vec<u64> = [0]
+    while !nodes.is_empty() {
+        let node = nodes.pop() catch { std.NotFound { .. } => break }
+        let depth = depths.pop() catch { std.NotFound { .. } => break }
+        if depth == max_depth { return false }
+        match node.kind() {
+            .Object => {
+                let fields = node.fields()
+                while (fields.next(node)) is .Some(f) {
+                    nodes.push(f.value)
+                    depths.push(depth + 1)
+                }
+            },
+            .Array => {
+                let elems = node.elems()
+                while (elems.next(node)) is .Some(el) {
+                    nodes.push(el)
+                    depths.push(depth + 1)
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+// This is the direct OpenAI table, not the ChatGPT/Codex account catalog.
+pub fn split_effort(model: [u8], entry_opt: Option<std.json.DocNode>) -> (u64, Option<str>) {
+    if entry_opt is .Some(entry) && entry.kind() == .Object {
+        if entry.get("models") is .Some(models) && models.kind() == .Array {
+            // Exact configured model with advertised efforts stays literal.
+            let rows1 = models.elems()
+            while (rows1.next(models)) is .Some(row) {
+                if row.kind() != .Object { continue }
+                if field_str_bytes(row, "id") is .Some(id) && ascii_eq_fold_bytes(model, id) {
+                    if row.get("reasoning_efforts") is .Some(re) && re.kind() == .Array && re.len() > 0 {
+                        return (model.len, .None)
+                    }
+                }
+            }
+            // Suffix match against configured model's advertised reasoning_efforts.
+            let rows2 = models.elems()
+            while (rows2.next(models)) is .Some(row) {
+                if row.kind() != .Object { continue }
+                let .Some(id) = field_str_bytes(row, "id") else { continue }
+                let base = id.len
+                if model.len <= base || model[base] != '-' || !ascii_eq_fold_bytes(model[0..base], id) {
+                    continue
+                }
+                if row.get("reasoning_efforts") is .Some(efforts) && efforts.kind() == .Array {
+                    let efs = efforts.elems()
+                    while (efs.next(efforts)) is .Some(val) {
+                        if node_str_bytes(val) is .Some(ef) && is_token(ef) && bytes_eq(model[base + 1..model.len], ef) {
+                            let ef_s = std.text.from_utf8_slice(ef) catch { _ => return (model.len, .None) }
+                            return (base, .Some(ef_s.clone()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let leaf_off = model_leaf_offset(model)
+    let leaf = model[leaf_off..model.len]
+    let last_dash: Option<u64> = .None
+    for i in 0..leaf.len {
+        if leaf[i] == '-' { last_dash = .Some(i) }
+    }
+    let .Some(n) = last_dash else { return (model.len, .None) }
+    if n == 0 { return (model.len, .None) }
+    let prefix = leaf[0..n]
+    let effort = leaf[n + 1..leaf.len]
+    let common = bytes_eq(effort, "low") || bytes_eq(effort, "medium") ||
+        bytes_eq(effort, "high") || bytes_eq(effort, "xhigh")
+    let is_max = bytes_eq(effort, "max")
+    let is_none = bytes_eq(effort, "none")
+
+    if gpt56(prefix) || ascii_eq_fold(prefix, "gpt-6-luna") {
+        if !common && !is_max && !is_none { return (model.len, .None) }
+    } else if ascii_eq_fold(prefix, "gpt-6.3-astra") || ascii_eq_fold(prefix, "gpt-6.1-sol") {
+        if !common && !is_max { return (model.len, .None) }
+    } else if !gpt5(prefix) ||
+        (n >= 10 && ascii_eq_fold(prefix[n - 10..n], "-codex-max")) ||
+        (!common && !bytes_eq(effort, "minimal")) {
+        return (model.len, .None)
+    }
+
+    let ef_s = std.text.from_utf8_slice(effort) catch { _ => return (model.len, .None) }
+    (leaf_off + n, .Some(ef_s.clone()))
+}
+
+priv fn push_provider_tool_choice(
+    mut out: std.bytes.Bytes,
+    choice_opt: Option<std.json.DocNode>,
+    tool_names: [str],
+) -> bool {
+    let .Some(choice) = choice_opt else { return true }
+    if node_str_eq(choice, "auto") || node_str_eq(choice, "none") || node_str_eq(choice, "required") {
+        let .Some(cb) = node_str_bytes(choice) else { return false }
+        out.push_str(",\"tool_choice\":")
+        push_json_str(mut out, cb)
+        return true
+    }
+    if choice.kind() != .Object || !field_str_eq(choice, "type", "function") { return false }
+    let .Some(func) = choice.get("function") else { return false }
+    if func.kind() != .Object { return false }
+    let .Some(name_node) = func.get("name") else { return false }
+    let .Some(name_bytes) = node_str_bytes(name_node) else { return false }
+    if !is_token(name_bytes) { return false }
+    for tn in tool_names {
+        let tnb: [u8] = tn
+        if bytes_eq(tnb, name_bytes) {
+            out.push_str(",\"tool_choice\":{\"type\":\"function\",\"name\":")
+            push_json_str(mut out, name_bytes)
+            out.push_byte('}')
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_provider_reasoning(
+    mut out: std.bytes.Bytes,
+    body: std.json.DocNode,
+    leaf: [u8],
+    init_effort: Option<str>,
+    mut out_effort: str,
+) -> bool {
+    let effort: Option<str> = if init_effort is .Some(e) { .Some(e.clone()) } else { .None }
+    if body.get("reasoning_effort") is .Some(val) && !node_str_eq(val, "") {
+        let .Some(eb) = node_str_bytes(val) else { return false }
+        if !is_token(eb) { return false }
+        let s = std.text.from_utf8_slice(eb) catch { _ => return false }
+        effort = .Some(s.clone())
+    }
+    let known = gpt5(leaf) ||
+        (leaf.len >= 5 && bytes_eq(leaf[0..5], "gpt-6")) ||
+        (leaf.len >= 2 && leaf[0] == 'o' && leaf[1] >= '1' && leaf[1] <= '9' &&
+            (leaf.len == 2 || leaf[2] == '-'))
+    if !known && effort.is_none() { return true }
+
+    // Request summaries for reasoning-capable models, not arbitrary API IDs
+    // (e.g. GPT-4.1 rejects reasoning parameters).
+    let mode_opt = body.get("reasoning_mode")
+    if mode_opt is .Some(mode) {
+        if !node_str_eq(mode, "pro") || !gpt56(leaf) { return false }
+        out.push_str(",\"reasoning\":{\"mode\":\"pro\"")
+        if effort is .Some(ef) {
+            out.push_str(",\"effort\":")
+            push_json_str(mut out, ef)
+            out_effort = ef.clone()
+        }
+        out.push_byte('}')
+        return true
+    }
+    out.push_str(",\"reasoning\":{\"summary\":\"auto\"")
+    if effort is .Some(ef) {
+        out.push_str(",\"effort\":")
+        push_json_str(mut out, ef)
+        out_effort = ef.clone()
+    }
+    out.push_byte('}')
+    true
+}
+
+priv fn push_provider_service_tier(
+    mut out: std.bytes.Bytes,
+    body: std.json.DocNode,
+    entry_opt: Option<std.json.DocNode>,
+) -> bool {
+    let val_opt: Option<std.json.DocNode> = if body.get("service_tier") is .Some(v) {
+        .Some(v)
+    } else if entry_opt is .Some(entry) && entry.kind() == .Object {
+        entry.get("service_tier")
+    } else {
+        .None
+    }
+    let .Some(val) = val_opt else { return true }
+    let .Some(raw) = node_str_bytes(val) else { return false }
+    let start: u64 = 0
+    let end = raw.len
+    while start < end && is_ascii_ws(raw[start]) { start += 1 }
+    while end > start && is_ascii_ws(raw[end - 1]) { end -= 1 }
+    if start == end { return true }
+    let trimmed = raw[start..end]
+    if ascii_eq_fold(trimmed, "fast") || ascii_eq_fold(trimmed, "priority") {
+        out.push_str(",\"service_tier\":\"priority\"")
+        return true
+    }
+    if ascii_eq_fold(trimmed, "ultrafast") {
+        out.push_str(",\"service_tier\":\"ultrafast\"")
+        return true
+    }
+    if trimmed.len > 64 { return false }
+    out.push_str(",\"service_tier\":")
+    push_json_str(mut out, trimmed)
+    true
+}
+
+priv fn push_provider_format(mut out: std.bytes.Bytes, rf_opt: Option<std.json.DocNode>) -> bool {
+    let .Some(rf) = rf_opt else { return true }
+    if rf.kind() == .Null { return true }
+    if rf.kind() != .Object { return false }
+    let .Some(ty) = rf.get("type") else { return false }
+    if node_str_eq(ty, "text") || node_str_eq(ty, "json_object") {
+        let .Some(tb) = node_str_bytes(ty) else { return false }
+        out.push_str(",\"text\":{\"format\":{\"type\":")
+        push_json_str(mut out, tb)
+        out.push_str("}}")
+        return true
+    }
+    if node_str_eq(ty, "json_schema") {
+        let .Some(spec) = rf.get("json_schema") else { return false }
+        if spec.kind() != .Object { return false }
+        let .Some(name_node) = spec.get("name") else { return false }
+        let .Some(name_bytes) = node_str_bytes(name_node) else { return false }
+        let .Some(schema) = spec.get("schema") else { return false }
+        let desc_opt = spec.get("description")
+        let strict_opt = spec.get("strict")
+        if !is_token(name_bytes) || schema.kind() != .Object ||
+            (desc_opt is .Some(d) && d.kind() != .Str) ||
+            (strict_opt is .Some(st) && st.kind() != .Bool) {
+            return false
+        }
+        out.push_str(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":")
+        push_json_str(mut out, name_bytes)
+        out.push_str(",\"schema\":")
+        push_json_node(mut out, schema, false)
+        if desc_opt is .Some(d) {
+            let .Some(db) = node_str_bytes(d) else { return false }
+            out.push_str(",\"description\":")
+            push_json_str(mut out, db)
+        }
+        if strict_opt is .Some(st) {
+            let b = st.as_bool() ?? false
+            out.push_str(if b { ",\"strict\":true" } else { ",\"strict\":false" })
+        }
+        out.push_str("}}")
+        return true
+    }
+    false
+}
+
+priv fn push_provider_generation(mut out: std.bytes.Bytes, body: std.json.DocNode) -> bool {
+    if body.get("temperature") is .Some(v) {
+        if v.kind() != .Number { return false }
+        out.push_str(",\"temperature\":")
+        push_json_node(mut out, v, false)
+    }
+    if body.get("top_p") is .Some(v) {
+        if v.kind() != .Number { return false }
+        out.push_str(",\"top_p\":")
+        push_json_node(mut out, v, false)
+    }
+    let cap_opt: Option<std.json.DocNode> = if body.get("max_output_tokens") is .Some(v) {
+        .Some(v)
+    } else if body.get("max_completion_tokens") is .Some(v) {
+        .Some(v)
+    } else {
+        body.get("max_tokens")
+    }
+    let .Some(cap) = cap_opt else { return true }
+    let .Some(n) = node_int(cap) else { return false }
+    if n < 0 { return false }
+    if n > 0 {
+        out.push_str(",\"max_output_tokens\":")
+        push_json_node(mut out, cap, false)
+    }
+    true
+}
+
+pub struct EncodedResponsesRequest {
+    pub wire: std.bytes.Bytes
+    pub wire_model: str
+    pub effort: str
+}
+
+// Defense-in-depth check at the FFI boundary: reject any provider config entry
+// containing non-allowlisted keys (such as api_key, headers, token, or proxy).
+priv fn responses_entry_is_allowlisted(entry: std.json.DocNode) -> bool {
+    if entry.kind() != .Object { return false }
+    let fields = entry.fields()
+    while (fields.next(entry)) is .Some(f) {
+        let k = f.key()
+        if bytes_eq(k, "models") {
+            if f.value.kind() != .Array { return false }
+            let rows = f.value.elems()
+            while (rows.next(f.value)) is .Some(row) {
+                if row.kind() != .Object { return false }
+                let rfields = row.fields()
+                while (rfields.next(row)) is .Some(rf) {
+                    let rk = rf.key()
+                    if !bytes_eq(rk, "id") && !bytes_eq(rk, "reasoning_efforts") { return false }
+                }
+            }
+        } else if !bytes_eq(k, "model") &&
+            !bytes_eq(k, "service_tier") &&
+            !bytes_eq(k, "request_encrypted_reasoning") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn encode_provider_responses_request_detailed(
+    body: std.json.DocNode,
+    entry_opt: Option<std.json.DocNode>,
+    replay_handle: u64,
+) -> Result<EncodedResponsesRequest, bool> {
+    if body.kind() != .Object { return .Err(false) }
+    let .Some(model_bytes) = field_str_bytes(body, "model") else { return .Err(false) }
+    if model_bytes.len == 0 || !provider_valid_model(model_bytes) || !valid_json_depth(body, 128) {
+        return .Err(false)
+    }
+
+    let (wire_len, effort) = split_effort(model_bytes, entry_opt)
+    if effort.is_none() {
+        if entry_opt is .Some(entry) && entry.kind() == .Object {
+            if field_str_bytes(entry, "model") is .Some(configured) && provider_valid_model(configured) {
+                let (_, eff2) = split_effort(configured, entry_opt)
+                effort = move eff2
+            }
+        }
+    }
+
+    // Reuse the ChatGPT history/tool projections, not its model validation or
+    // envelope. Do not forward response IDs, arbitrary include, or store flags.
+    let .Some(messages) = body.get("messages") else { return .Err(false) }
+    let input_res = encode_input_detailed(messages, true, replay_handle)
+    if input_res is .Err(.Replay) { return .Err(true) }
+    let .Ok(input) = move input_res else { return .Err(false) }
+    if input.item_count == 0 { return .Err(false) }
+
+    let ws: Option<str> = if body.get("term_native_search") is .Some(v) && v.kind() == .Bool && (v.as_bool() ?? false) {
+        .Some("web_search_preview".clone())
+    } else {
+        .None
+    }
+    let .Ok(tools) = encode_tools(body.get("tools"), true, ws) else { return .Err(false) }
+
+    let parallel_opt = body.get("parallel_tool_calls")
+    if parallel_opt is .Some(p) && p.kind() != .Bool { return .Err(false) }
+
+    let wire_model_bytes = model_bytes[0..wire_len]
+    let wire_model_str = std.text.from_utf8_slice(wire_model_bytes) catch { _ => return .Err(false) }
+
+    let out = std.bytes.Bytes.with_capacity(input.json.len() + tools.json.len() + 256)
+    out.push_str("{\"model\":")
+    push_json_str(mut out, wire_model_bytes)
+    out.push_str(",\"input\":")
+    out.push_bytes(input.json.view_of())
+    out.push_str(",\"stream\":true,\"store\":false")
+
+    if tools.count > 0 {
+        out.push_str(",\"tools\":")
+        out.push_bytes(tools.json.view_of())
+        let par_val = if parallel_opt is .Some(p) { p.as_bool() ?? false } else { false }
+        out.push_str(if par_val { ",\"parallel_tool_calls\":true" } else { ",\"parallel_tool_calls\":false" })
+    }
+
+    if !push_provider_tool_choice(mut out, body.get("tool_choice"), tools.names.view_of()) {
+        return .Err(false)
+    }
+    let leaf = wire_model_bytes[model_leaf_offset(wire_model_bytes)..wire_model_bytes.len]
+    let out_effort = "".clone()
+    if !push_provider_reasoning(mut out, body, leaf, effort, mut out_effort) {
+        return .Err(false)
+    }
+    if !push_provider_service_tier(mut out, body, entry_opt) { return .Err(false) }
+    if !push_provider_format(mut out, body.get("response_format")) { return .Err(false) }
+    if !push_provider_generation(mut out, body) { return .Err(false) }
+
+    let disable_enc = if entry_opt is .Some(entry) && entry.kind() == .Object {
+        if entry.get("request_encrypted_reasoning") is .Some(v) && v.kind() == .Bool {
+            !(v.as_bool() ?? true)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !disable_enc {
+        out.push_str(",\"include\":[\"reasoning.encrypted_content\"]")
+    }
+    out.push_byte('}')
+    .Ok(EncodedResponsesRequest {
+        wire: move out,
+        wire_model: wire_model_str.clone(),
+        effort: move out_effort,
+    })
+}
+
+pub fn encode_provider_responses_request(
+    body: std.json.DocNode,
+    entry_opt: Option<std.json.DocNode>,
+    replay_handle: u64,
+) -> Option<EncodedResponsesRequest> {
+    match encode_provider_responses_request_detailed(body, entry_opt, replay_handle) {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+@export("term_openai_scoped_wire_len")
+pub fn openai_scoped_wire_len_ffi(model: [u8], entry_json: [u8]) -> u64 {
+    if entry_json.len > 0 {
+        let .Some(edoc) = parse_json(entry_json, true) else { return 0 }
+        if !responses_entry_is_allowlisted(edoc.root()) { return 0 }
+        let (n, _) = split_effort(model, .Some(edoc.root()))
+        return n
+    }
+    let (n, _) = split_effort(model, .None)
+    n
+}
+
+pub fn provider_responses_request_checked(
+    body_json: [u8],
+    entry_json: [u8],
+    replay_handle: u64,
+) -> Option<std.bytes.Bytes> {
+    let .Some(bdoc) = parse_json(body_json, true) else { return .None }
+    let encoded_opt: Option<EncodedResponsesRequest> = if entry_json.len > 0 {
+        let .Some(edoc) = parse_json(entry_json, true) else { return .None }
+        if !responses_entry_is_allowlisted(edoc.root()) { return .None }
+        encode_provider_responses_request(bdoc.root(), .Some(edoc.root()), replay_handle)
+    } else {
+        encode_provider_responses_request(bdoc.root(), .None, replay_handle)
+    }
+    let .Some(enc) = encoded_opt else { return .None }
+    .Some(move enc.wire)
+}
+
+// Encode a direct/scoped Responses API request from JSON bytes and an allowlisted entry JSON.
+// If replay_handle != 0, attaches encrypted reasoning replay directly while emitting `input`.
+// Returns 0 on failure; >0 = exact wire byte length (writes into `out` if <= out.len).
+@export("term_provider_responses_request")
+pub fn provider_responses_request_ffi(
+    body_json: [u8],
+    entry_json: [u8],
+    replay_handle: u64,
+    mut out: [u8],
+) -> i64 {
+    let .Some(wire) = provider_responses_request_checked(body_json, entry_json, replay_handle) else { return 0 }
+    let n = wire.len()
+    if n == 0 { return 0 }
+    if n <= out.len {
+        let v = wire.view_of()
+        for i in 0..n { out[i] = v[i] }
+    }
+    n.to_i64()
+}
+
+// Single-pass OpenAI scoped Responses request builder with inline replay attachment:
+// verifies body.model == expected_model and wire_model == expected_wire_model,
+// writes NUL-terminated effort into `out_effort`, and writes final wire bytes into `out_wire`.
+// Return convention:
+//    0 : request/model/schema validation failed (caller does NOT cancel provider)
+//   -1 : replay attachment failed or wire exceeds GPT_LIMIT (caller cancels provider)
+//   >0 : exact wire byte length (if > out_wire.len, caller retries)
+@export("term_openai_scoped_request")
+pub fn openai_scoped_request_ffi(
+    body_json: [u8],
+    expected_model: [u8],
+    expected_wire_model: [u8],
+    entry_json: [u8],
+    replay_handle: u64,
+    mut out_effort: [u8],
+    mut out_wire: [u8],
+) -> i64 {
+    let .Some(bdoc) = parse_json(body_json, true) else { return 0 }
+    let body = bdoc.root()
+    if body.kind() != .Object { return 0 }
+    let .Some(model_b) = field_str_bytes(body, "model") else { return 0 }
+    if !bytes_eq(model_b, expected_model) { return 0 }
+
+    let res: Result<EncodedResponsesRequest, bool> = if entry_json.len > 0 {
+        let .Some(edoc) = parse_json(entry_json, true) else { return 0 }
+        if !responses_entry_is_allowlisted(edoc.root()) { return 0 }
+        encode_provider_responses_request_detailed(body, .Some(edoc.root()), replay_handle)
+    } else {
+        encode_provider_responses_request_detailed(body, .None, replay_handle)
+    }
+    let enc = match res {
+        .Ok(v) => move v,
+        .Err(is_replay) => return if is_replay { -1 } else { 0 },
+    }
+    let wm_b: [u8] = enc.wire_model
+    if !bytes_eq(wm_b, expected_wire_model) { return 0 }
+
+    let ef_b: [u8] = enc.effort
+    if out_effort.len == 0 || ef_b.len >= out_effort.len { return -1 }
+    for i in 0..ef_b.len { out_effort[i] = ef_b[i] }
+    out_effort[ef_b.len] = 0
+
+    let n = enc.wire.len()
+    if n == 0 || n > GPT_LIMIT { return -1 }
+    if n <= out_wire.len {
+        let v = enc.wire.view_of()
+        for i in 0..n { out_wire[i] = v[i] }
+    }
+    n.to_i64()
+}

@@ -1,0 +1,122 @@
+namespace providers.bedrock
+
+priv fn cat(parts: [str]) -> str {
+    let out = "".clone()
+    for p in parts { out.push(p) }
+    move out
+}
+
+priv fn push_str_hdr(mut out: std.bytes.Bytes, name: str, val: str) {
+    let nb: [u8] = name
+    let vb: [u8] = val
+    out.push_byte(nb.len.to_u8())
+    out.push_bytes(nb)
+    out.push_byte(7)
+    out.push_u16_be(vb.len.to_u16())
+    out.push_bytes(vb)
+}
+
+priv fn make_frame(hdrs: [u8], payload: [u8]) -> std.bytes.Bytes {
+    let total = (12 + hdrs.len + payload.len + 4).to_u32()
+    let f = std.bytes.Bytes.with_capacity(total.to_u64())
+    f.push_u32_be(total)
+    f.push_u32_be(hdrs.len.to_u32())
+    let pre_crc = std.hash.crc32(f.view_range(0, 8))
+    f.push_u32_be(pre_crc)
+    f.push_bytes(hdrs)
+    f.push_bytes(payload)
+    let msg_crc = std.hash.crc32(f.view_of())
+    f.push_u32_be(msg_crc)
+    move f
+}
+
+priv fn make_chunk_frame(inner_json: str) -> std.bytes.Bytes {
+    let b64 = std.enc.base64_str(inner_json, .Standard)
+    let payload = "{\"bytes\":\"$b64\"}"
+    let hdrs = std.bytes.Bytes.new()
+    push_str_hdr(mut hdrs, ":message-type", "event")
+    push_str_hdr(mut hdrs, ":event-type", "chunk")
+    make_frame(hdrs.view_of(), payload)
+}
+
+priv fn run_binary(data: [u8], chunk_sz: u64) -> str needs { providers.gemini.OcNative } {
+    let s = providers.responses.Stream.new()
+    s.start_provider("bedrock-eventstream")
+    let acc = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.zeroed(65536)
+    let pos: u64 = 0
+    let failed = false
+    while pos < data.len && !failed {
+        let take = if pos + chunk_sz <= data.len { chunk_sz } else { data.len - pos }
+        let n = providers.responses.drain(mut s, 0, data[pos..pos + take], 0, 3, mut out.slice_mut(0, 65536))
+        s.rewind()
+        if n > 0 {
+            acc.push_bytes(out.view_range(0, n))
+            if out.byte(0) == '-' { failed = true }
+        }
+        pos += take
+    }
+    if !failed {
+        let n = providers.responses.drain(mut s, 0, [], 0, 200, mut out.slice_mut(0, 65536))
+        if n > 0 { acc.push_bytes(out.view_range(0, n)) }
+    }
+    acc.into_str() catch { _ => "" }
+}
+
+test "bedrock binary eventstream decodes 1-byte chunks identically to whole stream" {
+    provide { providers.gemini.OcNative } {
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(make_chunk_frame("{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}").view_of())
+        wire.push_bytes(make_chunk_frame("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}").view_of())
+        wire.push_bytes(make_chunk_frame("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok ✅\"}}").view_of())
+        wire.push_bytes(make_chunk_frame("{\"type\":\"content_block_stop\",\"index\":0}").view_of())
+        wire.push_bytes(make_chunk_frame("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}").view_of())
+        wire.push_bytes(make_chunk_frame("{\"type\":\"message_stop\"}").view_of())
+
+        let whole = run_binary(wire.view_of(), wire.len())
+        assert whole == cat([
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok ✅\"}}]}\n",
+            "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7,\"prompt_tokens\":5,\"completion_tokens\":2}}\n",
+        ])
+
+        let by1 = run_binary(wire.view_of(), 1)
+        assert by1 == cat([
+            "+{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok ✅\"}}]}\n",
+            "+{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":7,\"prompt_tokens\":5,\"completion_tokens\":2}}\n",
+        ])
+    }
+}
+
+test "bedrock binary eventstream rejects bad CRCs, lengths, exceptions, errors, and truncation" {
+    provide { providers.gemini.OcNative } {
+        let f = make_chunk_frame("{\"type\":\"message_start\",\"message\":{}}")
+        let bad_pre = std.bytes.Bytes.new()
+        bad_pre.push_bytes(f.view_of())
+        bad_pre.set(8, bad_pre.byte(8) ^ 1)
+        assert run_binary(bad_pre.view_of(), bad_pre.len()) == "-Bedrock: event stream prelude CRC mismatch"
+
+        let bad_msg = std.bytes.Bytes.new()
+        bad_msg.push_bytes(f.view_of())
+        let last = bad_msg.len() - 1
+        bad_msg.set(last, bad_msg.byte(last) ^ 1)
+        assert run_binary(bad_msg.view_of(), bad_msg.len()) == "-Bedrock: event stream message CRC mismatch"
+
+        assert run_binary(f.view_range(0, f.len() - 3), f.len()) == "-Bedrock: truncated event stream frame"
+
+        let h_exc = std.bytes.Bytes.new()
+        push_str_hdr(mut h_exc, ":message-type", "exception")
+        push_str_hdr(mut h_exc, ":exception-type", "throttlingException")
+        let f_exc = make_frame(h_exc.view_of(), "{}")
+        assert run_binary(f_exc.view_of(), f_exc.len()) == "-Bedrock: event stream provider exception"
+
+        let h_exc_no = std.bytes.Bytes.new()
+        push_str_hdr(mut h_exc_no, ":message-type", "exception")
+        let f_exc_no = make_frame(h_exc_no.view_of(), "{}")
+        assert run_binary(f_exc_no.view_of(), f_exc_no.len()) == "-Bedrock: invalid event stream exception header"
+
+        let h_err = std.bytes.Bytes.new()
+        push_str_hdr(mut h_err, ":message-type", "error")
+        let f_err = make_frame(h_err.view_of(), "{}")
+        assert run_binary(f_err.view_of(), f_err.len()) == "-Bedrock: event stream provider error"
+    }
+}

@@ -34,10 +34,6 @@ json_t *provider_chat_request(json_t *body,json_t *entry,const char *type);
 json_t *provider_anthropic_request(json_t *body,json_t *entry);
 json_t *provider_gemini_request(json_t *body,json_t *entry);
 json_t *provider_responses_request(json_t *body,json_t *entry);
-// input normal Chat Completions object; SSE events decoded by gpt_feed then dispatched below. 0 success, -1 reject. Set s->completed on terminal frame. Use gpt_emit, no direct output. s->calls object available for per-stream state.
-int provider_chat_event(Gpt *s,json_t *event);
-int provider_anthropic_event(Gpt *s,json_t *event);
-int provider_gemini_event(Gpt *s,json_t *event);
 json_t *provider_models_decode(const char *type,json_t *payload); // array of strings
 char *provider_catalog(json_t *index,const char *name,int builtin,int configured,int as_json); // providers command
 char *provider_model_output(const char *name,json_t *ids,int as_json);

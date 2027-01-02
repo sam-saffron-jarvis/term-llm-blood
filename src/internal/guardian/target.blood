@@ -1,0 +1,528 @@
+namespace guardian
+
+// Guardian reviewer and classifier target selection (ported from target.c).
+// Uses borrowed views (Option<view JsonValue>, Option<view str>) and calls
+// existing C validators (provider_valid_name, provider_valid_model,
+// provider_spec, provider_allowed, gpt_model) through narrow callbacks without
+// duplicating provider policy logic or exposing config secrets to Blood.
+
+priv const TARGET_UNAVAILABLE: str = "guardian reviewer unavailable"
+
+priv fn target_id_with(
+    obj: Option<view JsonValue>,
+    key: str,
+    cap: u64,
+    valid: (str) -> bool,
+) -> Result<str, ()> {
+    let .Some(parent) = obj else { return .Ok("") }
+    let .Some(v) = json_obj_get(parent, key) else { return .Ok("") }
+    let .Some(raw) = json_as_str_view(v) else { return .Err(()) }
+    if has_nul_str(raw) { return .Err(()) }
+    let trimmed = trim_ascii_spaces_only(raw)
+    if trimmed.len() >= cap { return .Err(()) }
+    if !trimmed.is_empty() && !valid(trimmed) { return .Err(()) }
+    .Ok(move trimmed)
+}
+
+priv fn target_enabled(obj: Option<view JsonValue>) -> bool {
+    let .Some(parent) = obj else { return true }
+    let .Some(v) = json_obj_get(parent, "enabled") else { return true }
+    json_is_true(v)
+}
+
+priv fn target_timeout(guardian_obj: Option<view JsonValue>) -> Option<i64> {
+    let .Some(parent) = guardian_obj else { return .Some(90000) }
+    let .Some(v) = json_obj_get(parent, "timeout_seconds") else { return .Some(90000) }
+    let max_seconds: i64 = std.i64.MAX / 1000
+    let seconds: i64 = match v {
+        .Int { value } => value,
+        .Str { value } => {
+            if value.is_empty() { return .None }
+            let acc: i64 = 0
+            for i in 0..value.len() {
+                let c = value.byte(i)
+                if c < '0' || c > '9' { return .None }
+                let digit = (c - '0').to_i64()
+                if acc > (max_seconds - digit) / 10 { return .None }
+                acc = acc * 10 + digit
+            }
+            acc
+        },
+        _ => return .None,
+    }
+    if seconds <= 0 || seconds > max_seconds { return .None }
+    .Some(seconds * 1000)
+}
+
+// A string setting, or "" when absent or null. Anything else is malformed.
+priv fn optional_text(obj: Option<view JsonValue>, key: str) -> Option<str> {
+    let .Some(parent) = obj else { return .Some("") }
+    let .Some(v) = json_obj_get(parent, key) else { return .Some("") }
+    if json_is_null(v) { return .Some("") }
+    let .Some(s) = json_as_str_view(v) else { return .None }
+    if has_nul_str(s) { return .None }
+    .Some(s.to_owned())
+}
+
+priv fn optional_object(v: Option<view JsonValue>) -> bool {
+    match v {
+        .None => true,
+        .Some(val) => json_is_null(val) || json_is_object(val),
+    }
+}
+
+priv fn spelled_word(s: str, word: str) -> bool {
+    let trimmed = skip_leading_ascii_space(s)
+    if !trimmed.starts_with(word) { return false }
+    is_blank_ascii(trimmed[word.len()..trimmed.len()])
+}
+
+priv fn parse_hex_float(s: str) -> Option<f64> {
+    let i: u64 = 0
+    let neg = false
+    if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    if i + 2 > s.len() || s.byte(i) != '0' || (s.byte(i + 1) != 'x' && s.byte(i + 1) != 'X') {
+        return .None
+    }
+    i += 2
+    let mant: f64 = 0.0
+    let digits: u64 = 0
+    let frac_bits: i64 = 0
+    let seen_dot = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '.' && !seen_dot {
+            seen_dot = true
+            i += 1
+            continue
+        }
+        let .Some(h) = hex_val(b) else { break }
+        digits += 1
+        mant = mant * 16.0 + h.to_f64()
+        if seen_dot { frac_bits -= 4 }
+        i += 1
+    }
+    if digits == 0 { return .None }
+    let exp: i64 = 0
+    if i < s.len() && (s.byte(i) == 'p' || s.byte(i) == 'P') {
+        i += 1
+        let exp_neg = false
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+            exp_neg = s.byte(i) == '-'
+            i += 1
+        }
+        let exp_digits: u64 = 0
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            exp_digits += 1
+            if exp < 100000 { exp = exp * 10 + (s.byte(i) - '0').to_i64() }
+            i += 1
+        }
+        if exp_digits == 0 { return .None }
+        if exp_neg { exp = 0 - exp }
+    }
+    if i != s.len() { return .None }
+    let total_exp = exp + frac_bits
+    let val = mant
+    if val != 0.0 {
+        let k = total_exp
+        while k > 0 && std.f64.is_finite(val) {
+            val = val * 2.0
+            k -= 1
+        }
+        while k < 0 && val != 0.0 {
+            val = val * 0.5
+            k += 1
+        }
+    }
+    .Some(if neg { 0.0 - val } else { val })
+}
+
+// Matches C strtod(s, &end) with *end == '\0' and range [0, 1].
+priv fn parse_c_confidence_str(s: str) -> Option<f64> {
+    if s.is_empty() || has_nul_str(s) { return .None }
+    let body = skip_leading_ascii_space(s)
+    if body.is_empty() { return .None }
+    let hex_off: u64 = if body.byte(0) == '+' || body.byte(0) == '-' { 1 } else { 0 }
+    if hex_off + 2 <= body.len() && body.byte(hex_off) == '0' &&
+       (body.byte(hex_off + 1) == 'x' || body.byte(hex_off + 1) == 'X') {
+        return parse_hex_float(body)
+    }
+    let val = std.num.parse_f64_bytes(body) catch { std.Malformed { .. } => return .None }
+    .Some(val)
+}
+
+priv fn parse_min_confidence(local_classify: Option<view JsonValue>) -> Option<f64> {
+    let .Some(parent) = local_classify else { return .Some(0.15) }
+    let .Some(v) = json_obj_get(parent, "min_confidence") else { return .Some(0.15) }
+    if json_is_null(v) { return .Some(0.15) }
+    let val = match v {
+        .Int { value } => value.to_f64(),
+        .Real { value } => value,
+        .Str { value } => {
+            let .Some(parsed) = parse_c_confidence_str(value) else { return .None }
+            parsed
+        },
+        _ => return .None,
+    }
+    if val >= 0.0 && val <= 1.0 { .Some(val) } else { .None }
+}
+
+priv fn string_list_ok(v: JsonValue) -> bool {
+    match v {
+        .Array { items } => {
+            for item in items {
+                if json_as_str_view(item).is_none() { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn local_classifiers_of(classify_obj: Option<view JsonValue>) -> Option<JsonValue> {
+    let providers_opt: Option<view JsonValue> = match classify_obj {
+        .Some(c) => json_obj_get(c, "providers"),
+        .None => .None,
+    }
+    if !optional_object(providers_opt) { return .None }
+    let out: Vec<JsonValue> = []
+    if providers_opt is .Some(provs) {
+        match provs {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let name = keys[i]
+                    let entry = values[i]
+                    if !json_is_null(entry) && !json_is_object(entry) { return .None }
+                    let entry_opt: Option<view JsonValue> = if json_is_object(entry) { .Some(entry) } else { .None }
+                    let .Some(kind) = optional_text(entry_opt, "type") else { return .None }
+                    let .Some(model) = optional_text(entry_opt, "model") else { return .None }
+                    let .Some(images) = optional_text(entry_opt, "images") else { return .None }
+                    let seconds: i64 = 0
+                    if entry_opt is .Some(eobj) {
+                        if json_obj_get(eobj, "timeout_seconds") is .Some(tval) {
+                            if !json_is_null(tval) {
+                                match tval {
+                                    .Int { value } => seconds = value,
+                                    .Str { value } => {
+                                        let nul = std.bytes.find_byte(value, 0, value.len(), 0)
+                                        let s = value[0..nul]
+                                        if s.is_empty() || s.len() > 9 { return .None }
+                                        let acc: i64 = 0
+                                        for k in 0..s.len() {
+                                            let c = s.byte(k)
+                                            if c < '0' || c > '9' { return .None }
+                                            acc = acc * 10 + (c - '0').to_i64()
+                                        }
+                                        seconds = acc
+                                    },
+                                    _ => return .None,
+                                }
+                            }
+                        }
+                    }
+                    if seconds < 0 { return .None }
+                    out.push(JsonValue.Object {
+                        keys: ["name", "kind", "model", "images", "timeout_seconds"],
+                        values: [
+                            JsonValue.Str { value: name.clone() },
+                            JsonValue.Str { value: move kind },
+                            JsonValue.Str { value: move model },
+                            JsonValue.Str { value: move images },
+                            JsonValue.Int { value: seconds },
+                        ],
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+    .Some(JsonValue.Array { items: move out })
+}
+
+priv fn build_classify_settings(root: JsonValue, guardian_obj: Option<view JsonValue>) -> Result<JsonValue, str> {
+    let classify_opt = json_obj_get(root, "classify")
+    let proxy_opt = json_obj_get(root, "proxy")
+    let local_opt: Option<view JsonValue> = match guardian_obj {
+        .Some(g) => json_obj_get(g, "classify"),
+        .None => .None,
+    }
+    if !optional_object(classify_opt) || !optional_object(proxy_opt) || !optional_object(local_opt) {
+        return .Err(TARGET_UNAVAILABLE)
+    }
+    let .Some(threshold) = parse_min_confidence(local_opt) else {
+        return .Err("guardian.classify.min_confidence must be between 0 and 1")
+    }
+    let .Some(selected) = optional_text(local_opt, "provider") else { return .Err(TARGET_UNAVAILABLE) }
+
+    // Proxy URL never needs to cross FFI: C allowlist provides `url_state`
+    // (0=blank/absent, 1=nonblank, -1=malformed). Fall back to `url` for unit tests.
+    let has_proxy = false
+    if proxy_opt is .Some(pobj) && json_is_object(pobj) {
+        if json_obj_get(pobj, "url_state") is .Some(st) {
+            let .Some(code) = json_as_int(st) else { return .Err(TARGET_UNAVAILABLE) }
+            if code < 0 { return .Err(TARGET_UNAVAILABLE) }
+            has_proxy = code > 0
+        } else {
+            let .Some(url) = optional_text(proxy_opt, "url") else { return .Err(TARGET_UNAVAILABLE) }
+            has_proxy = !is_blank_ascii(url)
+        }
+    }
+
+    let fallback_default_present = match classify_opt {
+        .Some(c) => json_obj_has(c, "default_provider"),
+        .None => false,
+    }
+    let .Some(chosen) = optional_text(classify_opt, "default_provider") else { return .Err(TARGET_UNAVAILABLE) }
+
+    let requested_opt: Option<view JsonValue> = match proxy_opt {
+        .Some(p) => json_obj_get(p, "providers"),
+        .None => .None,
+    }
+    let direct_opt: Option<view JsonValue> = match proxy_opt {
+        .Some(p) => json_obj_get(p, "direct"),
+        .None => .None,
+    }
+    if requested_opt is .Some(req_v) && !string_list_ok(req_v) { return .Err(TARGET_UNAVAILABLE) }
+    if direct_opt is .Some(dir_v) && !json_is_null(dir_v) && !string_list_ok(dir_v) { return .Err(TARGET_UNAVAILABLE) }
+
+    let .Some(providers) = local_classifiers_of(classify_opt) else { return .Err(TARGET_UNAVAILABLE) }
+
+    let def_val = if fallback_default_present { JsonValue.Str { value: move chosen } } else { JsonValue.Null }
+    let req_val = match requested_opt {
+        .Some(r) => json_clone(r),
+        .None => JsonValue.Null,
+    }
+    let dir_val = match direct_opt {
+        .Some(d) if json_is_array(d) => json_clone(d),
+        _ => JsonValue.Array { items: [] },
+    }
+    .Ok(JsonValue.Object {
+        keys: ["selected", "providers", "proxy", "min_confidence", "default_provider", "requested", "direct"],
+        values: [
+            JsonValue.Str { value: move selected },
+            move providers,
+            JsonValue.Bool { value: has_proxy },
+            JsonValue.Real { value: threshold },
+            move def_val,
+            move req_val,
+            move dir_val,
+        ],
+    })
+}
+
+priv struct ReviewerChoice {
+    provider: str,
+    model: str,
+}
+
+// Serializes ONLY `{enabled, allowed_models}` from a provider entry (zero secrets)
+// to pass to C `provider_allowed`. Returns "" if `entry` is absent.
+priv fn provider_policy_json(entry: Option<view JsonValue>) -> str {
+    let .Some(obj) = entry else { return "" }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('{')
+    let first = true
+    if json_obj_get(obj, "enabled") is .Some(v) {
+        out.push_bytes("\"enabled\":")
+        let _ = jansson_dump_into(mut out, v, false, false, 0, 0)
+        first = false
+    }
+    if json_obj_get(obj, "allowed_models") is .Some(v) {
+        if !first { out.push_byte(',') }
+        out.push_bytes("\"allowed_models\":")
+        let _ = jansson_dump_into(mut out, v, false, false, 0, 0)
+    }
+    out.push_byte('}')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn resolve_reviewer_with(
+    root: JsonValue,
+    overrides: Option<view JsonValue>,
+    valid_name: (str) -> bool,
+    valid_model: (str) -> bool,
+    has_spec: (str) -> bool,
+    allowed_fn: (str, str) -> bool,
+    gpt_base: (str) -> Option<str>,
+) -> Result<ReviewerChoice, str> {
+    let providers_opt = json_obj_get(root, "providers")
+    let provider = match target_id_with(overrides, "provider", 129, valid_name) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(TARGET_UNAVAILABLE),
+    }
+    let model = match target_id_with(overrides, "model", 257, valid_model) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(TARGET_UNAVAILABLE),
+    }
+    let pinned = !provider.is_empty()
+    if !pinned {
+        provider = match target_id_with(.Some(root), "default_provider", 129, valid_name) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(TARGET_UNAVAILABLE),
+        }
+    }
+    if provider.is_empty() { return .Err(TARGET_UNAVAILABLE) }
+
+    let entry: Option<view JsonValue> = match providers_opt {
+        .Some(provs) => json_obj_get(provs, provider),
+        .None => .None,
+    }
+    if entry is .Some(e) && !json_is_object(e) { return .Err(TARGET_UNAVAILABLE) }
+
+    if model.is_empty() {
+        let fast = match target_id_with(entry, "fast_provider", 129, valid_name) {
+            .Ok(v) => v,
+            .Err(_) => return .Err(TARGET_UNAVAILABLE),
+        }
+        let redirect = !fast.is_empty() && fast != provider
+        if !pinned || !redirect {
+            model = match target_id_with(entry, "fast_model", 257, valid_model) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(TARGET_UNAVAILABLE),
+            }
+            if redirect {
+                let dest: Option<view JsonValue> = match providers_opt {
+                    .Some(provs) => json_obj_get(provs, fast),
+                    .None => .None,
+                }
+                if dest is .Some(d) && !json_is_object(d) { return .Err(TARGET_UNAVAILABLE) }
+                if model.is_empty() {
+                    let next = match target_id_with(dest, "fast_provider", 129, valid_name) {
+                        .Ok(v) => v,
+                        .Err(_) => return .Err(TARGET_UNAVAILABLE),
+                    }
+                    if next.is_empty() {
+                        model = match target_id_with(dest, "fast_model", 257, valid_model) {
+                            .Ok(v) => v,
+                            .Err(_) => return .Err(TARGET_UNAVAILABLE),
+                        }
+                    }
+                }
+                if !model.is_empty() {
+                    provider = move fast
+                    entry = dest
+                }
+            }
+        }
+        if model.is_empty() {
+            model = match target_id_with(entry, "model", 257, valid_model) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(TARGET_UNAVAILABLE),
+            }
+        }
+    }
+
+    if model.is_empty() || (entry.is_none() && (!has_spec(provider) || provider == "openai_compatible")) {
+        return .Err(TARGET_UNAVAILABLE)
+    }
+    if !target_enabled(entry) {
+        return .Err("guardian provider is disabled")
+    }
+    let policy_str = provider_policy_json(entry)
+    if !allowed_fn(policy_str, model) {
+        if provider != "chatgpt" { return .Err(TARGET_UNAVAILABLE) }
+        let .Some(base) = gpt_base(model) else { return .Err(TARGET_UNAVAILABLE) }
+        if base == model || !allowed_fn(policy_str, base) { return .Err(TARGET_UNAVAILABLE) }
+    }
+    .Ok(ReviewerChoice { provider: move provider, model: move model })
+}
+
+priv fn resolve_target_with(
+    root: JsonValue,
+    valid_name: (str) -> bool,
+    valid_model: (str) -> bool,
+    has_spec: (str) -> bool,
+    allowed_fn: (str, str) -> bool,
+    gpt_base: (str) -> Option<str>,
+) -> Result<JsonValue, str> {
+    if !json_is_object(root) { return .Err(TARGET_UNAVAILABLE) }
+    let guardian_opt = json_obj_get(root, "guardian")
+    let providers_opt = json_obj_get(root, "providers")
+    if guardian_opt is .Some(g) && !json_is_object(g) { return .Err(TARGET_UNAVAILABLE) }
+    if providers_opt is .Some(p) && !json_is_object(p) { return .Err(TARGET_UNAVAILABLE) }
+    if !target_enabled(guardian_opt) { return .Err("guardian reviewer is disabled") }
+
+    let .Some(backend) = optional_text(guardian_opt, "backend") else {
+        return .Err("unsupported guardian backend")
+    }
+    let is_classify = spelled_word(backend, "classify")
+    if !is_classify && !is_blank_ascii(backend) && !spelled_word(backend, "llm") {
+        return .Err("unsupported guardian backend")
+    }
+
+    let fallback_opt: Option<view JsonValue> = match guardian_opt {
+        .Some(g) => json_obj_get(g, "fallback"),
+        .None => .None,
+    }
+    if !optional_object(fallback_opt) { return .Err(TARGET_UNAVAILABLE) }
+    let .Some(second) = optional_text(fallback_opt, "provider") else { return .Err(TARGET_UNAVAILABLE) }
+    let .Some(second_model) = optional_text(fallback_opt, "model") else { return .Err(TARGET_UNAVAILABLE) }
+    let .Some(log_path) = optional_text(fallback_opt, "log_path") else { return .Err(TARGET_UNAVAILABLE) }
+    let fb_enabled = !is_blank_ascii(second) || !is_blank_ascii(second_model)
+    if !is_blank_ascii(log_path) && !fb_enabled {
+        return .Err("guardian.fallback.log_path requires guardian.fallback.provider or guardian.fallback.model")
+    }
+    if !is_classify && (fb_enabled || !is_blank_ascii(log_path)) {
+        return .Err("guardian.fallback requires guardian.backend: classify")
+    }
+    let trim_idx: u64 = 0
+    while trim_idx < log_path.len() && log_path.byte(trim_idx) == ' ' { trim_idx += 1 }
+    let trimmed_log = log_path[trim_idx..log_path.len()]
+    if !is_blank_ascii(log_path) && !trimmed_log.starts_with("/") && !trimmed_log.starts_with("~") &&
+       !ascii_ieq(trimmed_log, "off") {
+        return .Err("guardian.fallback.log_path must be absolute, start with ~, or be off")
+    }
+
+    let .Some(timeout_ms) = target_timeout(guardian_opt) else {
+        return .Err("invalid guardian timeout")
+    }
+
+    let policy_path = ""
+    if guardian_opt is .Some(g) {
+        if json_obj_get(g, "policy_path") is .Some(pv) {
+            let .Some(ps) = json_as_str_view(pv) else { return .Err(TARGET_UNAVAILABLE) }
+            if has_nul_str(ps) { return .Err(TARGET_UNAVAILABLE) }
+            policy_path = ps.to_owned()
+        }
+    }
+
+    let provider = ""
+    let model = ""
+    if !is_classify || fb_enabled {
+        let overrides = if is_classify { fallback_opt } else { guardian_opt }
+        let choice = resolve_reviewer_with(
+            root, overrides, valid_name, valid_model, has_spec, allowed_fn, gpt_base,
+        )?
+        provider = move choice.provider
+        model = move choice.model
+    }
+
+    let out_keys: Vec<str> = ["provider", "model", "policy_path", "timeout_ms"]
+    let out_vals: Vec<JsonValue> = [
+        JsonValue.Str { value: provider.clone() },
+        JsonValue.Str { value: model.clone() },
+        JsonValue.Str { value: move policy_path },
+        JsonValue.Int { value: timeout_ms },
+    ]
+    if is_classify {
+        let settings = build_classify_settings(root, guardian_opt)?
+        match settings {
+            .Object { keys, values } => {
+                keys.push("log_path")
+                values.push(JsonValue.Str { value: move log_path })
+                keys.push("fallback_provider")
+                values.push(JsonValue.Str { value: move provider })
+                keys.push("fallback_model")
+                values.push(JsonValue.Str { value: move model })
+                out_keys.push("classify")
+                out_vals.push(JsonValue.Object { keys: move keys, values: move values })
+            },
+            _ => return .Err(TARGET_UNAVAILABLE),
+        }
+    }
+
+    .Ok(JsonValue.Object { keys: move out_keys, values: move out_vals })
+}

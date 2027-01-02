@@ -1,0 +1,66 @@
+namespace providers.gemini
+
+priv fn cat(parts: [str]) -> str {
+    let out = "".clone()
+    for p in parts { out.push(p) }
+    move out
+}
+
+test "gemini sorts args keys, handles native replays and anonymous ID collisions, and propagates thoughtSignature" {
+    let s = providers.responses.Stream.new()
+    s.start_provider("gemini")
+    let serial: u64 = 10
+    let saved_ids: Vec<str> = []
+    let saved_sigs: Vec<str> = []
+
+    let raw = cat([
+        "{\"candidates\":[{\"content\":{\"parts\":[",
+        "{\"text\":\"thinking\",\"thought\":true,\"thoughtSignature\":\"sig_A\"},",
+        "{\"functionCall\":{\"id\":\"cid1\",\"name\":\"f\",\"args\":{\"z\":1,\"a\":1e-5}}},",
+        "{\"functionCall\":{\"id\":\"cid1\",\"name\":\"f\",\"args\":{\"a\":1e-5,\"z\":1}}},",
+        "{\"functionCall\":{\"name\":\"anon\"}}",
+        "]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":4,\"thoughtsTokenCount\":2,\"cachedContentTokenCount\":3}}",
+    ])
+    let .Some(doc) = providers.responses.parse_json(raw, true) else { assert false; return }
+    let ok = handle_event_with(
+        mut s,
+        doc.root(),
+        { _ => { let n = serial; serial += 1; n } },
+        { id, _, _, sig => {
+            saved_ids.push(std.text.from_utf8_slice(id) catch { _ => "" })
+            saved_sigs.push(std.text.from_utf8_slice(sig) catch { _ => "" })
+            true
+        } },
+    )
+    assert ok
+    assert s.completed
+    assert s.tool_batch_complete()
+    assert saved_ids.len() == 2
+    assert saved_ids[0] == "cid1"
+    assert saved_ids[1] == "call_gemini_10"
+    assert saved_sigs[0] == "sig_A"
+    assert saved_sigs[1] == "sig_A"
+    assert s.queue.len() == 4
+    assert s.queue[0] == "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"}}]}"
+    assert s.queue[1] == "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cid1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":1e-5,\\\"z\\\":1}\"}}]}}]}"
+    assert s.queue[2] == "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_gemini_10\",\"type\":\"function\",\"function\":{\"name\":\"anon\",\"arguments\":\"{}\"}}]}}]}"
+    assert s.queue[3] == "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"total_tokens\":16,\"prompt_tokens\":10,\"completion_tokens\":6,\"prompt_tokens_details\":{\"cached_tokens\":3},\"completion_tokens_details\":{\"reasoning_tokens\":2}}}"
+}
+
+test "gemini rejects mismatched replay, partialArgs, willContinue, blockReason, and bad post-completion frames" {
+    let bads: [str; 5] = [
+        "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"f\",\"partialArgs\":[1]}}]}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"f\",\"willContinue\":true}}]}}]}",
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"x\",\"name\":\"f\",\"args\":{\"a\":1}}},{\"functionCall\":{\"id\":\"x\",\"name\":\"f\",\"args\":{\"a\":2}}}]}}]}",
+        "{\"error\":{\"code\":500}}",
+    ]
+    for raw in bads {
+        let s = providers.responses.Stream.new()
+        s.start_provider("gemini")
+        let .Some(doc) = providers.responses.parse_json(raw, true) else { assert false; return }
+        assert !handle_event_with(mut s, doc.root(), { fb => fb }, { _, _, _, _ => true })
+        assert s.failed
+        assert s.error == .Some("Gemini: invalid or unsuccessful response")
+    }
+}

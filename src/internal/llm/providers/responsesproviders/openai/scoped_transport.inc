@@ -36,25 +36,41 @@ static uint64_t openai_scoped_submit(const uint8_t *mount, size_t n, const uint8
         memcpy(pv.copilot.mount,mount,n);pv.copilot.mount[n]=0;
         pv.copilot.stage=SCOPED_HTTP_READY;
     } else if (pv.copilot.stage!=SCOPED_HTTP_READY || n || !pv.copilot.responses || !*pv.copilot.mount) return 0;
-    json_t *envelope=json_loadb((const char *)body,len,JSON_REJECT_DUPLICATES,NULL);
-    json_t *request=NULL;
-    if (!strcmp(field(envelope,"model"),pv.delegated.model)) {
-        // Go instantiates the adapter with the startup override as its
-        // configured model. Never let a displaced default supply its effort.
-        json_t *entry=json_copy(pv.entry);
-        if (entry) {
-            json_object_del(entry,"model");
-            request=delegated_body(pv.spec,entry,envelope,"");
-            json_decref(entry);
-        }
-    }
-    json_decref(envelope);
-    const char *id=field(request,"model");
-    const char *effort=field(json_object_get(request,"reasoning"),"effort");
+    // Encode the Responses request and attach any sealed replay items in a
+    // single Blood pass, omitting entry.model so a displaced default never
+    // supplies its effort and avoiding C JSON round-trips.
     size_t wire_len=openai_scoped_wire_len(pv.delegated.model,pv.entry);
+    if (!wire_len || wire_len>=sizeof pv.copilot.id) return 0;
+    char *proj=gpt_project_responses_entry(pv.entry,true);
+    if (!proj) return 0;
+    size_t proj_len=strlen(proj);
+    char effort[sizeof pv.copilot.effort];
+    effort[0]=0;
+    size_t cap=len+4096;
+    char *wire=malloc(cap+1);
+    int64_t wn=wire ? term_openai_scoped_request(
+        body,len,(const uint8_t *)pv.delegated.model,strlen(pv.delegated.model),
+        (const uint8_t *)pv.delegated.model,wire_len,(const uint8_t *)proj,proj_len,
+        pv.replay_handle,(uint8_t *)effort,sizeof effort,(uint8_t *)wire,cap) : 0;
+    if (wn>(int64_t)cap) {
+        explicit_bzero(wire,cap);
+        free(wire);
+        cap=(size_t)wn;
+        wire=malloc(cap+1);
+        wn=wire ? term_openai_scoped_request(
+            body,len,(const uint8_t *)pv.delegated.model,strlen(pv.delegated.model),
+            (const uint8_t *)pv.delegated.model,wire_len,(const uint8_t *)proj,proj_len,
+            pv.replay_handle,(uint8_t *)effort,sizeof effort,(uint8_t *)wire,cap) : 0;
+    }
+    free(proj);
     uint64_t ok=0;
-    if (strlen(id)==wire_len && !memcmp(id,pv.delegated.model,wire_len))
-        ok=scoped_http_request((const uint8_t *)id,wire_len,1,request,(const uint8_t *)effort,strlen(effort),0);
-    json_decref(request);
+    if (wn<0) {
+        provider_cancel();
+    } else if (wire && wn>0 && wn<=(int64_t)cap) {
+        wire[wn]=0;
+        ok=scoped_http_send_wire((const uint8_t *)pv.delegated.model,wire_len,1,
+                                 wire,(size_t)wn,NULL,(const uint8_t *)effort,strlen(effort),0);
+    }
+    if (wire) { explicit_bzero(wire,cap); free(wire); }
     return ok;
 }

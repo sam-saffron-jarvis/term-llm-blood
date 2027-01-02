@@ -1,0 +1,866 @@
+namespace guardian
+
+// Strict JSON parsing/serialization matching libjansson (JSON_REJECT_DUPLICATES,
+// JSON_COMPACT, JSON_INDENT(2) | JSON_SORT_KEYS) plus the shared Go-compatible
+// Unicode whitespace helper used across Guardian.
+// Uses borrowed views (Option<view JsonValue>, Option<view str>) for zero-copy
+// lookups on large tool payloads (up to 8 MiB edit_file arguments).
+
+priv const JSON_MAX_DEPTH: u64 = 2048
+
+// Single shared Unicode White_Space predicate matching Go strings.TrimSpace.
+// When `allow_controls` is false, ASCII control whitespace (\t..\r) and NEL
+// (U+0085) are excluded (used for verdict enum fields).
+priv fn is_unicode_space(c: std.text.Char, allow_controls: bool) -> bool {
+    if !allow_controls && ((c >= 0x09 && c <= 0x0D) || c == 0x85) { return false }
+    app.ask.flag_is_space(c)
+}
+
+priv fn trim_unicode_space(text: str, allow_controls: bool = true) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    while start < end {
+        let ch = std.text.decode_char(text, start)
+        if !is_unicode_space(ch.c, allow_controls) { break }
+        start += ch.len
+    }
+    while end > start {
+        let last = text.floor_char_boundary(end - 1)
+        if !is_unicode_space(std.text.decode_char(text, last).c, allow_controls) { break }
+        end = last
+    }
+    text[start..end].clone()
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || (b >= '\t' && b <= '\r')
+}
+
+priv fn is_blank_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_space(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn trim_ascii_space(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && is_ascii_space(s.byte(start)) { start += 1 }
+    while end > start && is_ascii_space(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn skip_leading_ascii_space(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && is_ascii_space(s.byte(start)) { start += 1 }
+    s[start..s.len()].clone()
+}
+
+priv fn trim_ascii_spaces_only(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == ' ' { start += 1 }
+    while end > start && s.byte(end - 1) == ' ' { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn has_nul_bytes(bytes: [u8]) -> bool {
+    std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len
+}
+
+priv fn has_nul_str(s: str) -> bool {
+    let bytes: [u8] = s
+    has_nul_bytes(bytes)
+}
+
+priv fn ascii_ieq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv enum JsonValue {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Real { value: f64 },
+    Str { value: str },
+    Array { items: Vec<JsonValue> },
+    Object { keys: Vec<str>, values: Vec<JsonValue> },
+}
+
+priv fn json_clone(v: JsonValue) -> JsonValue {
+    match v {
+        .Null => JsonValue.Null,
+        .Bool { value } => JsonValue.Bool { value },
+        .Int { value } => JsonValue.Int { value },
+        .Real { value } => JsonValue.Real { value },
+        .Str { value } => JsonValue.Str { value: value.clone() },
+        .Array { items } => {
+            let out: Vec<JsonValue> = []
+            for item in items { out.push(json_clone(item)) }
+            JsonValue.Array { items: move out }
+        },
+        .Object { keys, values } => {
+            let out_keys: Vec<str> = []
+            let out_vals: Vec<JsonValue> = []
+            for i in 0..keys.len() {
+                out_keys.push(keys[i].clone())
+                out_vals.push(json_clone(values[i]))
+            }
+            JsonValue.Object { keys: move out_keys, values: move out_vals }
+        },
+    }
+}
+
+priv fn json_is_object(v: JsonValue) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn json_is_array(v: JsonValue) -> bool {
+    match v {
+        .Array { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn json_is_null(v: JsonValue) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn json_is_true(v: JsonValue) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+// Zero-copy borrowed string view when `v` is JsonValue.Str.
+priv fn json_as_str_view(v: JsonValue) -> Option<view str> {
+    match v {
+        .Str { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn json_as_str(v: JsonValue) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_as_int(v: JsonValue) -> Option<i64> {
+    match v {
+        .Int { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+// Zero-copy borrowed lookup on a JsonValue.Object.
+priv fn json_obj_get(obj: JsonValue, key: str) -> Option<view JsonValue> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i]) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_obj_has(obj: JsonValue, key: str) -> bool {
+    match obj {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn json_obj_len(obj: JsonValue) -> u64 {
+    match obj {
+        .Object { keys, .. } => keys.len(),
+        _ => 0,
+    }
+}
+
+priv fn json_equal(a: JsonValue, b: JsonValue) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: av } => match b { .Bool { value: bv } => av == bv, _ => false },
+        .Int { value: av } => match b { .Int { value: bv } => av == bv, _ => false },
+        .Real { value: av } => match b { .Real { value: bv } => av == bv, _ => false },
+        .Str { value: av } => match b { .Str { value: bv } => av == bv, _ => false },
+        .Array { items: ai } => match b {
+            .Array { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    if !json_equal(ai[i], bi[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: ak, values: av } => match b {
+            .Object { keys: bk, values: bv } => {
+                if ak.len() != bk.len() { return false }
+                for i in 0..ak.len() {
+                    let found = for j in 0..bk.len() {
+                        if bk[j] == ak[i] {
+                            if !json_equal(av[i], bv[j]) { return false }
+                            break true
+                        }
+                    } else { false }
+                    if !found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+@derive(Copy)
+priv struct BadJson {}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn skip_json_ws(bytes: [u8], mut at: u64) {
+    while at < bytes.len && is_json_ws(bytes[at]) { at += 1 }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u32()) }
+    .None
+}
+
+priv fn parse_hex4(bytes: [u8], at: u64) -> u32 fails { BadJson } {
+    if at + 4 > bytes.len { fail BadJson {} }
+    let .Some(h0) = hex_val(bytes[at]) else { fail BadJson {} }
+    let .Some(h1) = hex_val(bytes[at + 1]) else { fail BadJson {} }
+    let .Some(h2) = hex_val(bytes[at + 2]) else { fail BadJson {} }
+    let .Some(h3) = hex_val(bytes[at + 3]) else { fail BadJson {} }
+    (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn parse_json_string(bytes: [u8], mut at: u64, allow_nul: bool) -> str fails { BadJson } {
+    if at >= bytes.len || bytes[at] != '"' { fail BadJson {} }
+    at += 1
+    // Fast path: plain ASCII string with no escapes or multibyte UTF-8.
+    let plain_start = at
+    while at < bytes.len {
+        let b = bytes[at]
+        if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' { break }
+        at += 1
+    }
+    if at < bytes.len && bytes[at] == '"' {
+        let s = std.text.from_utf8_slice(bytes[plain_start..at]) catch { std.Malformed { .. } => fail BadJson {} }
+        at += 1
+        return s
+    }
+
+    let out = std.bytes.Bytes.with_capacity(at - plain_start + 32)
+    if at > plain_start { out.push_bytes(bytes[plain_start..at]) }
+    loop {
+        if at >= bytes.len { fail BadJson {} }
+        let b = bytes[at]
+        if b == '"' {
+            at += 1
+            break
+        }
+        if b < 0x20 { fail BadJson {} }
+        if b == '\\' {
+            at += 1
+            if at >= bytes.len { fail BadJson {} }
+            let esc = bytes[at]
+            at += 1
+            match esc {
+                '"' => out.push_byte('"'),
+                '\\' => out.push_byte('\\'),
+                '/' => out.push_byte('/'),
+                'b' => out.push_byte(0x08),
+                'f' => out.push_byte(0x0C),
+                'n' => out.push_byte(0x0A),
+                'r' => out.push_byte(0x0D),
+                't' => out.push_byte(0x09),
+                'u' => {
+                    let u1 = parse_hex4(bytes, at)?
+                    at += 4
+                    if u1 == 0 {
+                        if !allow_nul { fail BadJson {} }
+                        out.push_byte(0)
+                    } else if u1 >= 0xD800 && u1 <= 0xDBFF {
+                        if at + 6 > bytes.len || bytes[at] != '\\' || bytes[at + 1] != 'u' { fail BadJson {} }
+                        let u2 = parse_hex4(bytes, at + 2)?
+                        if u2 < 0xDC00 || u2 > 0xDFFF { fail BadJson {} }
+                        at += 6
+                        let cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                        push_utf8_scalar(mut out, cp)
+                    } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                        fail BadJson {}
+                    } else {
+                        push_utf8_scalar(mut out, u1)
+                    }
+                },
+                _ => fail BadJson {},
+            }
+        } else if b < 0x80 {
+            let run = at
+            at += 1
+            while at < bytes.len {
+                let c = bytes[at]
+                if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' { break }
+                at += 1
+            }
+            out.push_bytes(bytes[run..at])
+        } else {
+            // Strict RFC 3629 UTF-8 sequence validation (matches jansson).
+            let seq_len: u64 = if b >= 0xC2 && b <= 0xDF { 2 }
+                else if b >= 0xE0 && b <= 0xEF { 3 }
+                else if b >= 0xF0 && b <= 0xF4 { 4 }
+                else { fail BadJson {} }
+            if at + seq_len > bytes.len { fail BadJson {} }
+            let cp: u32 = if seq_len == 2 { (b & 0x1F).to_u32() }
+                else if seq_len == 3 { (b & 0x0F).to_u32() }
+                else { (b & 0x07).to_u32() }
+            let min_cp: u32 = if seq_len == 2 { 0x80 } else if seq_len == 3 { 0x800 } else { 0x10000 }
+            for k in 1..seq_len {
+                let c = bytes[at + k]
+                if (c & 0xC0) != 0x80 { fail BadJson {} }
+                cp = (cp << 6) | (c & 0x3F).to_u32()
+            }
+            if cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { fail BadJson {} }
+            out.push_bytes(bytes[at..at + seq_len])
+            at += seq_len
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail BadJson {} }
+}
+
+priv fn parse_json_number(bytes: [u8], mut at: u64) -> JsonValue fails { BadJson } {
+    let start = at
+    if at < bytes.len && bytes[at] == '-' { at += 1 }
+    if at >= bytes.len { fail BadJson {} }
+    if bytes[at] == '0' {
+        at += 1
+        if at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { fail BadJson {} }
+    } else if bytes[at] >= '1' && bytes[at] <= '9' {
+        while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+    } else {
+        fail BadJson {}
+    }
+    let is_real = false
+    if at < bytes.len && bytes[at] == '.' {
+        is_real = true
+        at += 1
+        if at >= bytes.len || bytes[at] < '0' || bytes[at] > '9' { fail BadJson {} }
+        while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+    }
+    if at < bytes.len && (bytes[at] == 'e' || bytes[at] == 'E') {
+        is_real = true
+        at += 1
+        if at < bytes.len && (bytes[at] == '+' || bytes[at] == '-') { at += 1 }
+        if at >= bytes.len || bytes[at] < '0' || bytes[at] > '9' { fail BadJson {} }
+        while at < bytes.len && bytes[at] >= '0' && bytes[at] <= '9' { at += 1 }
+    }
+    let slice = bytes[start..at]
+    if !is_real {
+        if slice.len == 2 && slice[0] == '-' && slice[1] == '0' {
+            return JsonValue.Int { value: 0 }
+        }
+        let n = std.num.parse_i64_bytes(slice) catch {
+            std.Malformed { .. } => fail BadJson {},
+            std.Overflow { .. } => fail BadJson {},
+        }
+        return JsonValue.Int { value: n }
+    }
+    let f = std.num.parse_f64_bytes(slice) catch {
+        std.Malformed { .. } => fail BadJson {},
+    }
+    if !std.f64.is_finite(f) { fail BadJson {} }
+    JsonValue.Real { value: f }
+}
+
+priv enum ParseFrame {
+    Array { items: Vec<JsonValue> },
+    Object { keys: Vec<str>, values: Vec<JsonValue>, seen: Set<str>, pending_key: str },
+}
+
+priv fn expect_literal(bytes: [u8], mut at: u64, lit: str) fails { BadJson } {
+    if at + lit.len() > bytes.len { fail BadJson {} }
+    for i in 0..lit.len() {
+        if bytes[at + i] != lit.byte(i) { fail BadJson {} }
+    }
+    at += lit.len()
+}
+
+// Non-recursive strict JSON parser matching jansson's json_loadb with
+// JSON_REJECT_DUPLICATES: rejects duplicate keys at every depth, invalid UTF-8,
+// lone surrogates, \u0000 (when !allow_nul), integers outside i64, real overflow,
+// trailing non-whitespace bytes, and nesting deeper than 2048.
+priv fn json_parse_strict(bytes: [u8], container_only: bool, allow_nul: bool) -> JsonValue fails { BadJson } {
+    let at: u64 = 0
+    skip_json_ws(bytes, mut at)
+    if at >= bytes.len { fail BadJson {} }
+    if container_only && bytes[at] != '{' && bytes[at] != '[' { fail BadJson {} }
+
+    let stack: Vec<ParseFrame> = []
+    let result: Option<JsonValue> = .None
+    let expect_value = true
+
+    loop {
+        if expect_value {
+            skip_json_ws(bytes, mut at)
+            if at >= bytes.len { fail BadJson {} }
+            let b = bytes[at]
+            if b == '{' {
+                if stack.len() >= JSON_MAX_DEPTH { fail BadJson {} }
+                at += 1
+                skip_json_ws(bytes, mut at)
+                if at < bytes.len && bytes[at] == '}' {
+                    at += 1
+                    let val = JsonValue.Object { keys: [], values: [] }
+                    if !finish_parsed_value(mut stack, move val, mut result) {
+                        expect_value = false
+                    } else {
+                        break
+                    }
+                } else {
+                    let key = parse_json_string(bytes, mut at, allow_nul)?
+                    skip_json_ws(bytes, mut at)
+                    if at >= bytes.len || bytes[at] != ':' { fail BadJson {} }
+                    at += 1
+                    let seen: Set<str> = Set.new()
+                    let _ = seen.insert(key.clone())
+                    stack.push(ParseFrame.Object { keys: [], values: [], seen: move seen, pending_key: move key })
+                    expect_value = true
+                }
+            } else if b == '[' {
+                if stack.len() >= JSON_MAX_DEPTH { fail BadJson {} }
+                at += 1
+                skip_json_ws(bytes, mut at)
+                if at < bytes.len && bytes[at] == ']' {
+                    at += 1
+                    let val = JsonValue.Array { items: [] }
+                    if !finish_parsed_value(mut stack, move val, mut result) {
+                        expect_value = false
+                    } else {
+                        break
+                    }
+                } else {
+                    stack.push(ParseFrame.Array { items: [] })
+                    expect_value = true
+                }
+            } else {
+                let val = if b == '"' {
+                    JsonValue.Str { value: parse_json_string(bytes, mut at, allow_nul)? }
+                } else if b == 't' {
+                    expect_literal(bytes, mut at, "true")?
+                    JsonValue.Bool { value: true }
+                } else if b == 'f' {
+                    expect_literal(bytes, mut at, "false")?
+                    JsonValue.Bool { value: false }
+                } else if b == 'n' {
+                    expect_literal(bytes, mut at, "null")?
+                    JsonValue.Null
+                } else if b == '-' || (b >= '0' && b <= '9') {
+                    parse_json_number(bytes, mut at)?
+                } else {
+                    fail BadJson {}
+                }
+                if !finish_parsed_value(mut stack, move val, mut result) {
+                    expect_value = false
+                } else {
+                    break
+                }
+            }
+        } else {
+            skip_json_ws(bytes, mut at)
+            if at >= bytes.len { fail BadJson {} }
+            let b = bytes[at]
+            let top = stack.len() - 1
+            match stack[top] {
+                .Array { .. } => {
+                    if b == ',' {
+                        at += 1
+                        expect_value = true
+                    } else if b == ']' {
+                        at += 1
+                        let .Some(frame) = stack.try_pop() else { fail BadJson {} }
+                        let val = match frame {
+                            .Array { items } => JsonValue.Array { items: move items },
+                            .Object { .. } => fail BadJson {},
+                        }
+                        if finish_parsed_value(mut stack, move val, mut result) { break }
+                    } else {
+                        fail BadJson {}
+                    }
+                },
+                .Object { .. } => {
+                    if b == ',' {
+                        at += 1
+                        skip_json_ws(bytes, mut at)
+                        let key = parse_json_string(bytes, mut at, allow_nul)?
+                        skip_json_ws(bytes, mut at)
+                        if at >= bytes.len || bytes[at] != ':' { fail BadJson {} }
+                        at += 1
+                        let .Some(frame) = stack.try_pop() else { fail BadJson {} }
+                        match frame {
+                            .Object { keys, values, seen, .. } => {
+                                if !seen.insert(key.clone()) { fail BadJson {} }
+                                stack.push(ParseFrame.Object {
+                                    keys: move keys, values: move values,
+                                    seen: move seen, pending_key: move key,
+                                })
+                            },
+                            .Array { .. } => fail BadJson {},
+                        }
+                        expect_value = true
+                    } else if b == '}' {
+                        at += 1
+                        let .Some(frame) = stack.try_pop() else { fail BadJson {} }
+                        let val = match frame {
+                            .Object { keys, values, .. } => JsonValue.Object { keys: move keys, values: move values },
+                            .Array { .. } => fail BadJson {},
+                        }
+                        if finish_parsed_value(mut stack, move val, mut result) { break }
+                    } else {
+                        fail BadJson {}
+                    }
+                },
+            }
+        }
+    }
+
+    skip_json_ws(bytes, mut at)
+    if at != bytes.len { fail BadJson {} }
+    let .Some(root) = result else { fail BadJson {} }
+    root
+}
+
+priv fn finish_parsed_value(mut stack: Vec<ParseFrame>, move val: JsonValue, mut result: Option<JsonValue>) -> bool {
+    if stack.is_empty() {
+        result = .Some(move val)
+        return true
+    }
+    let .Some(frame) = stack.try_pop() else { return true }
+    match frame {
+        .Array { items } => {
+            items.push(move val)
+            stack.push(ParseFrame.Array { items: move items })
+        },
+        .Object { keys, values, seen, pending_key } => {
+            keys.push(move pending_key)
+            values.push(move val)
+            stack.push(ParseFrame.Object { keys: move keys, values: move values, seen: move seen, pending_key: "" })
+        },
+    }
+    false
+}
+
+// Jansson-exact JSON string encoding with bulk-copy for plain spans.
+priv fn push_hex_u00(mut out: std.bytes.Bytes, b: u8, uppercase: bool) {
+    let digits = if uppercase { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    out.push_bytes(r"\u00")
+    out.push_byte(digits.byte((b >> 4).to_u64()))
+    out.push_byte(digits.byte((b & 0x0F).to_u64()))
+}
+
+priv fn jansson_push_str(mut out: std.bytes.Bytes, s: str, html_escape: bool) {
+    let bytes: [u8] = s
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < bytes.len {
+        let run = i
+        while i < bytes.len {
+            let c = bytes[i]
+            if c < 0x20 || c == '"' || c == '\\' ||
+               (html_escape && (c == '<' || c == '>' || c == '&' || c == 0xE2)) {
+                break
+            }
+            i += 1
+        }
+        if i > run { out.push_bytes(bytes[run..i]) }
+        if i >= bytes.len { break }
+        let b = bytes[i]
+        if b == '"' {
+            out.push_bytes(r#"\""#)
+            i += 1
+        } else if b == '\\' {
+            out.push_bytes(r"\\")
+            i += 1
+        } else if b == 0x08 {
+            out.push_bytes(r"\b")
+            i += 1
+        } else if b == 0x0C {
+            out.push_bytes(r"\f")
+            i += 1
+        } else if b == 0x0A {
+            out.push_bytes(r"\n")
+            i += 1
+        } else if b == 0x0D {
+            out.push_bytes(r"\r")
+            i += 1
+        } else if b == 0x09 {
+            out.push_bytes(r"\t")
+            i += 1
+        } else if b < 0x20 {
+            push_hex_u00(mut out, b, !html_escape)
+            i += 1
+        } else if html_escape && b == '<' {
+            out.push_bytes(r"\u003c")
+            i += 1
+        } else if html_escape && b == '>' {
+            out.push_bytes(r"\u003e")
+            i += 1
+        } else if html_escape && b == '&' {
+            out.push_bytes(r"\u0026")
+            i += 1
+        } else if html_escape && b == 0xE2 && i + 2 < bytes.len && bytes[i + 1] == 0x80 &&
+                  (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) {
+            out.push_bytes(if bytes[i + 2] == 0xA8 { r"\u2028" } else { r"\u2029" })
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn jansson_str(s: str, html_escape: bool = false) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    jansson_push_str(mut out, s, html_escape)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Formats finite f64 identically to libjansson's jsonp_dtostr:
+// shortest round-trip decimal, plain in [1e-4, 1e16), scientific outside with no '+' in exponent.
+priv fn jansson_push_f64(mut out: std.bytes.Bytes, v: f64) {
+    let scratch: [u8; 32] = [0u8; 32]
+    let at: u64 = 0
+    std.json.put_f64(mut scratch, mut at, v)
+    let raw = std.text.from_utf8_slice(scratch[0..at]) catch { std.Malformed { .. } => "0.0" }
+    let neg = raw.starts_with("-")
+    let mag = if neg { raw[1..raw.len()] } else { raw[0..raw.len()] }
+    if mag.starts_with("0.0000") {
+        let idx: u64 = 2
+        while idx < mag.len() && mag.byte(idx) == '0' { idx += 1 }
+        if idx < mag.len() {
+            let exp = idx - 1
+            if neg { out.push_byte('-') }
+            out.push_byte(mag.byte(idx))
+            if idx + 1 < mag.len() {
+                out.push_byte('.')
+                out.push_bytes(mag[idx + 1..mag.len()])
+            }
+            out.push_bytes("e-")
+            out.push_bytes("$exp")
+            return
+        }
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == '+' && i > 0 && (raw.byte(i - 1) == 'e' || raw.byte(i - 1) == 'E') {
+            continue
+        }
+        out.push_byte(raw.byte(i))
+    }
+}
+
+priv fn sorted_key_order(keys: Vec<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by_key { idx => keys[idx].clone() }
+    order
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count { out.push_byte(' ') }
+}
+
+priv fn jansson_dump_into(mut out: std.bytes.Bytes, v: JsonValue, indent_sort: bool,
+                          html_escape: bool, depth: u64, limit: u64) -> bool {
+    if limit > 0 && out.len() > limit { return false }
+    match v {
+        .Null => out.push_bytes("null"),
+        .Bool { value } => out.push_bytes(if value { "true" } else { "false" }),
+        .Int { value } => out.push_bytes("$value"),
+        .Real { value } => jansson_push_f64(mut out, value),
+        .Str { value } => jansson_push_str(mut out, value, html_escape),
+        .Array { items } => {
+            if items.is_empty() {
+                out.push_bytes("[]")
+            } else if !indent_sort {
+                out.push_byte('[')
+                for i in 0..items.len() {
+                    if i > 0 { out.push_byte(',') }
+                    if !jansson_dump_into(mut out, items[i], false, html_escape, depth + 1, limit) { return false }
+                }
+                out.push_byte(']')
+            } else {
+                out.push_bytes("[\n")
+                for i in 0..items.len() {
+                    if i > 0 { out.push_bytes(",\n") }
+                    push_spaces(mut out, (depth + 1) * 2)
+                    if !jansson_dump_into(mut out, items[i], true, html_escape, depth + 1, limit) { return false }
+                }
+                out.push_byte('\n')
+                push_spaces(mut out, depth * 2)
+                out.push_byte(']')
+            }
+        },
+        .Object { keys, values } => {
+            if keys.is_empty() {
+                out.push_bytes("{}")
+            } else if !indent_sort {
+                out.push_byte('{')
+                for i in 0..keys.len() {
+                    if i > 0 { out.push_byte(',') }
+                    jansson_push_str(mut out, keys[i], html_escape)
+                    out.push_byte(':')
+                    if !jansson_dump_into(mut out, values[i], false, html_escape, depth + 1, limit) { return false }
+                }
+                out.push_byte('}')
+            } else {
+                let order = sorted_key_order(keys)
+                out.push_bytes("{\n")
+                for i in 0..order.len() {
+                    let idx = order[i]
+                    if i > 0 { out.push_bytes(",\n") }
+                    push_spaces(mut out, (depth + 1) * 2)
+                    jansson_push_str(mut out, keys[idx], html_escape)
+                    out.push_bytes(": ")
+                    if !jansson_dump_into(mut out, values[idx], true, html_escape, depth + 1, limit) { return false }
+                }
+                out.push_byte('\n')
+                push_spaces(mut out, depth * 2)
+                out.push_byte('}')
+            }
+        },
+    }
+    limit == 0 || out.len() <= limit
+}
+
+priv fn jansson_dump_compact(v: JsonValue) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = jansson_dump_into(mut out, v, false, false, 0, 0)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn guardian_prompt_json_value(v: JsonValue, indent_sort: bool, limit: u64) -> Option<str> {
+    if limit == 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    if !jansson_dump_into(mut out, v, indent_sort, true, 0, limit) { return .None }
+    if out.len() > limit { return .None }
+    let text = out.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(move text)
+}
+
+test "strict JSON parser matches jansson JSON_REJECT_DUPLICATES rejections" {
+    let ok_cases = [
+        r#"{"a":1}"#,
+        r#"{"a":"\uD83D\uDE00"}"#,
+        r#"{"a":9223372036854775807,"b":-9223372036854775808,"c":-0}"#,
+        r#"{"a":1e-400}"#,
+        "{\"a\":1} \t\r\n",
+        "[]",
+    ]
+    for s in ok_cases {
+        let parsed = try json_parse_strict(s, true, false)
+        assert parsed.is_ok()
+    }
+    let bad_cases = [
+        "",
+        "\"hi\"",
+        "123",
+        r#"{"a":"\u0000"}"#,
+        r#"{"\u0000":1}"#,
+        r#"{"a":"\uD800"}"#,
+        r#"{"a":"\uDC00"}"#,
+        r#"{"a":1,"a":2}"#,
+        r#"{"a":1,"\u0061":2}"#,
+        r#"{"x":{"a":1,"a":2}}"#,
+        r#"{"a":9223372036854775808}"#,
+        r#"{"a":-9223372036854775809}"#,
+        r#"{"a":1e309}"#,
+        "{\"a\":1}\u{000b}",
+        "{\"a\":1}x",
+        r#"{"a":01}"#,
+        r#"{"a":+1}"#,
+    ]
+    for s in bad_cases {
+        let parsed = try json_parse_strict(s, true, false)
+        assert parsed.is_err()
+    }
+    let d2048 = "[".repeat(2048)
+    d2048.push("]".repeat(2048))
+    let p2048 = try json_parse_strict(d2048, true, false)
+    assert p2048.is_ok()
+    let d2049 = "[".repeat(2049)
+    d2049.push("]".repeat(2049))
+    let p2049 = try json_parse_strict(d2049, true, false)
+    assert p2049.is_err()
+}
+
+test "jansson string and float formatting stay byte-identical" {
+    assert jansson_str("a\u{000b}\u{001f}<>&/", false) == r#""a\u000B\u001F<>&/""#
+    assert jansson_str("a\u{000b}\u{001f}<>&\u{2028}\u{2029}/", true) == r#""a\u000b\u001f\u003c\u003e\u0026\u2028\u2029/""#
+    let cases: [(f64, str)] = [
+        (0.0, "0.0"), (0.15, "0.15"), (1.0, "1.0"),
+        (0.0001, "0.0001"), (0.00001, "1e-5"), (0.00009, "9e-5"),
+        (1e16, "1e16"), (1e-10, "1e-10"),
+    ]
+    for (v, expected) in cases {
+        let out = std.bytes.Bytes.new()
+        jansson_push_f64(mut out, v)
+        let s = out.to_str()?
+        assert s == expected
+    }
+}
+
+test "shared Unicode whitespace helper handles controls toggle" {
+    assert trim_unicode_space(" \t\r\n\u{0085}\u{00a0}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}ok\u{3000}\n ", true) == "ok"
+    assert trim_unicode_space("\u{00a0}\u{3000}low\u{2000}", false) == "low"
+    assert trim_unicode_space("\tlow", false) == "\tlow"
+    assert trim_unicode_space("\u{0085}low", false) == "\u{0085}low"
+}

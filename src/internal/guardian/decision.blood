@@ -1,0 +1,142 @@
+namespace guardian
+
+// Strict verdict parsing and allow/deny enforcement (ported from decision.c).
+// Fail closed: any parse error, oversize, duplicate key, unknown enum, missing
+// field, control character in an enum, or NUL byte returns Error (distinct
+// from both Deny and Allow).
+
+priv const MAX_DECISION_BYTES: u64 = 16384
+priv const MAX_ENUM_BYTES: u64 = 32
+priv const MAX_RATIONALE_BYTES: u64 = 2048
+
+priv enum DecisionResult {
+    Allow { json: str },
+    Deny { json: str },
+    Invalid,
+}
+
+priv fn trim_enum_field(value: Option<view JsonValue>, choices: [str]) -> Option<str> {
+    let .Some(v) = value else { return .None }
+    let .Some(raw) = json_as_str_view(v) else { return .None }
+    if raw.is_empty() || raw.len() > MAX_ENUM_BYTES { return .None }
+    // Never trim controls (\t..\r, U+0085) from enum fields.
+    let trimmed = trim_unicode_space(raw, false)
+    if trimmed.is_empty() { return .None }
+    let lower = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc < 'a' || lc > 'z' { return .None }
+        lower.push_byte(lc)
+    }
+    let normalized = lower.to_str() catch { std.Malformed { .. } => return .None }
+    for choice in choices {
+        if normalized == choice { return .Some(choice.clone()) }
+    }
+    .None
+}
+
+// Parse and normalize a reviewer verdict from raw bytes.
+priv fn evaluate_decision(content: [u8]) -> DecisionResult {
+    if content.len > MAX_DECISION_BYTES || has_nul_bytes(content) {
+        return DecisionResult.Invalid
+    }
+    // Match Go's first-open/last-close extraction. Ambiguous duplicate keys
+    // and multiple JSON objects remain invalid at the native action gate.
+    let slice = content
+    let first = std.bytes.find_byte(content, 0, content.len, '{')
+    if first < content.len {
+        let last = content.len
+        let i = content.len
+        while i > first {
+            i -= 1
+            if content[i] == '}' {
+                last = i
+                break
+            }
+        }
+        if last < content.len && first <= last {
+            slice = content[first..last + 1]
+        }
+    }
+
+    let input = json_parse_strict(slice, true, false) catch { BadJson {} => return DecisionResult.Invalid }
+    if !json_is_object(input) { return DecisionResult.Invalid }
+
+    let .Some(risk) = trim_enum_field(json_obj_get(input, "risk_level"), ["low", "medium", "high", "critical"]) else {
+        return DecisionResult.Invalid
+    }
+    let .Some(auth) = trim_enum_field(json_obj_get(input, "user_authorization"), ["high", "medium", "low", "unknown"]) else {
+        return DecisionResult.Invalid
+    }
+    let .Some(outcome) = trim_enum_field(json_obj_get(input, "outcome"), ["allow", "deny"]) else {
+        return DecisionResult.Invalid
+    }
+
+    let rationale = "no rationale provided"
+    if json_obj_get(input, "rationale") is .Some(reason) {
+        if !json_is_null(reason) {
+            let .Some(raw_reason) = json_as_str_view(reason) else { return DecisionResult.Invalid }
+            if raw_reason.len() > MAX_RATIONALE_BYTES { return DecisionResult.Invalid }
+            let trimmed = trim_unicode_space(raw_reason, true)
+            if !trimmed.is_empty() { rationale = move trimmed }
+        }
+    }
+
+    let allow = outcome == "allow" &&
+                (risk == "low" || risk == "medium") &&
+                (auth == "high" || auth == "medium")
+    let out_outcome = if allow { "allow" } else { "deny" }
+    let normalized = "{\"risk_level\":${jansson_str(risk)},\"user_authorization\":${jansson_str(auth)},\"outcome\":\"$out_outcome\",\"rationale\":${jansson_str(rationale)}}"
+    if allow {
+        DecisionResult.Allow { json: move normalized }
+    } else {
+        DecisionResult.Deny { json: move normalized }
+    }
+}
+
+test "decision allows only low/medium risk with high/medium authorization and allow outcome" {
+    let ok = evaluate_decision(r#"{"risk_level":" LOW ","user_authorization":"\u00a0Medium\u3000","outcome":"Allow","rationale":"  safe  "}"#)
+    assert ok is .Allow { json } && json == r#"{"risk_level":"low","user_authorization":"medium","outcome":"allow","rationale":"safe"}"#
+
+    for (r, a, o) in [
+        ("high", "high", "allow"),
+        ("critical", "high", "allow"),
+        ("low", "low", "allow"),
+        ("low", "unknown", "allow"),
+        ("low", "high", "deny"),
+    ] {
+        let raw = "{\"risk_level\":\"$r\",\"user_authorization\":\"$a\",\"outcome\":\"$o\"}"
+        let res = evaluate_decision(raw)
+        assert res is .Deny { json } && json == "{\"risk_level\":\"$r\",\"user_authorization\":\"$a\",\"outcome\":\"deny\",\"rationale\":\"no rationale provided\"}"
+    }
+}
+
+test "decision fails closed on hostile, duplicate, control-padded, and oversize inputs" {
+    let valid_base = r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"ok"}"#
+    let bad_inputs = [
+        "",
+        "not json",
+        "[]",
+        "{}",
+        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","outcome":"allow"}"#,
+        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","x":{"a":1,"a":2}}"#,
+        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","x":{"a":1,"\u0061":2}}"#,
+        r#"{"risk_level":"\tlow","user_authorization":"high","outcome":"allow"}"#,
+        r#"{"risk_level":"\u0085low","user_authorization":"high","outcome":"allow"}"#,
+        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"\u0000"}"#,
+        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"\uD800"}"#,
+        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":123}"#,
+        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","extra":9223372036854775808}"#,
+        "$valid_base $valid_base",
+    ]
+    for raw in bad_inputs {
+        assert evaluate_decision(raw) is .Invalid
+    }
+    let long_reason = " ".repeat(2049)
+    assert evaluate_decision("{\"risk_level\":\"low\",\"user_authorization\":\"high\",\"outcome\":\"allow\",\"rationale\":\"$long_reason\"}") is .Invalid
+    let huge = " ".repeat(16385)
+    assert evaluate_decision(huge) is .Invalid
+    let wrapped = "Verdict:\n$valid_base\nThanks."
+    assert evaluate_decision(wrapped) is .Allow { .. }
+}

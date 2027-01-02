@@ -1,0 +1,253 @@
+namespace providers.bedrock
+
+// AWS EventStream binary framing for the delegated Bedrock Messages transport.
+// This decoder is selected by HTTP media type, never by payload sniffing.
+
+priv const PRELUDE: u64 = 12
+priv const OVERHEAD: u64 = 16
+priv const HEADERS_MAX: u64 = 128 * 1024
+priv const PAYLOAD_MAX: u64 = 16 * 1024 * 1024
+
+pub struct EventStreamState {
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub total: u64 = 0
+    pub headers: u64 = 0
+    pub eof: bool = false
+}
+
+pub fn EventStreamState.new() -> EventStreamState {
+    EventStreamState {}
+}
+
+pub fn EventStreamState.reset(mut st: EventStreamState) {
+    st.buf.clear()
+    st.total = 0
+    st.headers = 0
+    st.eof = false
+}
+
+priv fn frame_error(mut s: providers.responses.Stream, message: str) -> bool {
+    if s.error.is_none() { s.error = .Some(message.clone()) }
+    s.failed = true
+    false
+}
+
+priv fn be32(b: [u8], pos: u64) -> u32 {
+    (b[pos].to_u32() << 24) |
+    (b[pos + 1].to_u32() << 16) |
+    (b[pos + 2].to_u32() << 8) |
+    b[pos + 3].to_u32()
+}
+
+priv struct ParsedHeaders {
+    msg_type_seen: bool = false
+    msg_type_start: u64 = 0
+    msg_type_len: u64 = 0
+    msg_type_has_val: bool = false
+    event_type_seen: bool = false
+    event_type_start: u64 = 0
+    event_type_len: u64 = 0
+    event_type_has_val: bool = false
+    exc_type_seen: bool = false
+    exc_type_has_val: bool = false
+}
+
+// Parse AWS EventStream headers; returns .None on malformed encoding.
+// Only the first matching value per routing header counts, and only
+// type 6 (byte array) and type 7 (string) supply routing values.
+priv fn read_headers(hbytes: [u8]) -> Option<ParsedHeaders> {
+    let widths: [u64; 10] = [0, 0, 1, 2, 4, 8, 0, 0, 8, 16]
+    let out = ParsedHeaders {}
+    let pos: u64 = 0
+    let left = hbytes.len
+    while left > 0 {
+        let name_len = hbytes[pos].to_u64()
+        pos += 1
+        left -= 1
+        if name_len >= left { return .None }
+        let name = hbytes[pos..pos + name_len]
+        pos += name_len
+        let htype = hbytes[pos].to_u64()
+        pos += 1
+        left -= name_len + 1
+        if htype >= 10 { return .None }
+        let variable = htype == 6 || htype == 7
+        let width = widths[htype]
+        if variable {
+            if left < 2 { return .None }
+            width = hbytes[pos].to_u64() * 256 + hbytes[pos + 1].to_u64()
+            pos += 2
+            left -= 2
+        }
+        if width > left { return .None }
+
+        if !out.msg_type_seen && providers.responses.bytes_eq(name, ":message-type") {
+            out.msg_type_seen = true
+            if variable {
+                out.msg_type_has_val = true
+                out.msg_type_start = pos
+                out.msg_type_len = width
+            }
+        } else if !out.event_type_seen && providers.responses.bytes_eq(name, ":event-type") {
+            out.event_type_seen = true
+            if variable {
+                out.event_type_has_val = true
+                out.event_type_start = pos
+                out.event_type_len = width
+            }
+        } else if !out.exc_type_seen && providers.responses.bytes_eq(name, ":exception-type") {
+            out.exc_type_seen = true
+            if variable {
+                out.exc_type_has_val = true
+            }
+        }
+        pos += width
+        left -= width
+    }
+    .Some(move out)
+}
+
+priv fn is_base64_char(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+}
+
+// Decode a Bedrock chunk payload {"bytes": "<base64 JSON>"} and dispatch its event.
+priv fn decode_and_dispatch_chunk(mut s: providers.responses.Stream, replay_handle: u64, payload: [u8]) -> bool
+needs { providers.gemini.OcNative } {
+    let .Some(env_doc) = providers.responses.parse_json(payload, true) else { return false }
+    let env = env_doc.root()
+    if env.kind() != .Object { return false }
+    let .Some(raw_b64) = providers.responses.field_str_bytes(env, "bytes") else { return false }
+    if raw_b64.len == 0 { return false }
+
+    // Go's StdEncoding ignores CR and LF only. Normalize before validating and decoding.
+    let unwrapped = std.bytes.Bytes.new()
+    let has_crlf = std.bytes.find_byte(raw_b64, 0, raw_b64.len, '\r') < raw_b64.len ||
+        std.bytes.find_byte(raw_b64, 0, raw_b64.len, '\n') < raw_b64.len
+    if has_crlf {
+        unwrapped.reserve(raw_b64.len)
+        for i in 0..raw_b64.len {
+            let c = raw_b64[i]
+            if c != '\r' && c != '\n' { unwrapped.push_byte(c) }
+        }
+    }
+    let encoded: [u8] = if has_crlf { unwrapped.view_of() } else { raw_b64 }
+    let len = encoded.len
+    if len == 0 || len % 4 != 0 { return false }
+    let symbols: u64 = 0
+    while symbols < len && is_base64_char(encoded[symbols]) { symbols += 1 }
+    let padding = len - symbols
+    if padding > 2 { return false }
+    for i in symbols..len {
+        if encoded[i] != '=' { return false }
+    }
+
+    // Lenient mode matches OpenSSL EVP_DecodeBlock and Go base64.StdEncoding
+    // (does not reject non-zero trailing bits in the final padded quantum).
+    let decoded = std.enc.base64_decode_vec_with(encoded, .Standard, .Lenient) catch {
+        std.Malformed { .. } => return false,
+    }
+    let want_len = (len / 4) * 3 - padding
+    if decoded.len() != want_len { return false }
+
+    let .Some(ev_doc) = providers.responses.parse_json(decoded.view_of(), true) else { return false }
+    let ev = ev_doc.root()
+    if ev.kind() != .Object { return false }
+    providers.responses.dispatch_event(mut s, replay_handle, ev)
+}
+
+priv fn decode_frame(mut s: providers.responses.Stream, replay_handle: u64, bytes: [u8], headers_len: u64) -> bool
+needs { providers.gemini.OcNative } {
+    let checksum = bytes.len - 4
+    if std.hash.crc32(bytes[0..checksum]) != be32(bytes, checksum) {
+        return frame_error(mut s, "Bedrock: event stream message CRC mismatch")
+    }
+    let hbytes = bytes[PRELUDE..PRELUDE + headers_len]
+    let .Some(hdrs) = read_headers(hbytes) else {
+        return frame_error(mut s, "Bedrock: invalid event stream headers")
+    }
+    if !hdrs.msg_type_has_val {
+        return frame_error(mut s, "Bedrock: invalid event stream headers")
+    }
+    let msg_type = hbytes[hdrs.msg_type_start..hdrs.msg_type_start + hdrs.msg_type_len]
+    if providers.responses.bytes_eq(msg_type, "exception") {
+        if !hdrs.exc_type_has_val {
+            return frame_error(mut s, "Bedrock: invalid event stream exception header")
+        }
+        return frame_error(mut s, "Bedrock: event stream provider exception")
+    }
+    if providers.responses.bytes_eq(msg_type, "error") {
+        return frame_error(mut s, "Bedrock: event stream provider error")
+    }
+    if !providers.responses.bytes_eq(msg_type, "event") { return true }
+    if !hdrs.event_type_has_val {
+        return frame_error(mut s, "Bedrock: invalid event stream event header")
+    }
+    let ev_type = hbytes[hdrs.event_type_start..hdrs.event_type_start + hdrs.event_type_len]
+    if !providers.responses.bytes_eq(ev_type, "chunk") { return true }
+
+    let start = PRELUDE + headers_len
+    let ok = decode_and_dispatch_chunk(mut s, replay_handle, bytes[start..checksum])
+    if !ok || s.failed {
+        return frame_error(mut s, "Bedrock: invalid event stream chunk")
+    }
+    true
+}
+
+pub fn event_feed(mut s: providers.responses.Stream, replay_handle: u64, data: [u8], eof: bool) -> bool
+needs { providers.gemini.OcNative } {
+    if s.failed { return false }
+    if s.bedrock.eof {
+        return if data.len > 0 {
+            frame_error(mut s, "Bedrock: unexpected bytes after event stream EOF")
+        } else {
+            true
+        }
+    }
+
+    let pos: u64 = 0
+    while pos < data.len {
+        let target = if s.bedrock.total != 0 { s.bedrock.total } else { PRELUDE }
+        let avail = target - s.bedrock.buf.len()
+        let rem = data.len - pos
+        let take = if rem < avail { rem } else { avail }
+        s.bedrock.buf.push_bytes(data[pos..pos + take])
+        pos += take
+        if s.bedrock.buf.len() != target { continue }
+
+        if s.bedrock.total == 0 {
+            let p = s.bedrock.buf.view_of()
+            if std.hash.crc32(p[0..8]) != be32(p, 8) {
+                return frame_error(mut s, "Bedrock: event stream prelude CRC mismatch")
+            }
+            let total = be32(p, 0).to_u64()
+            let headers = be32(p, 4).to_u64()
+            if total < OVERHEAD || headers > HEADERS_MAX || headers > total - OVERHEAD ||
+                total - OVERHEAD - headers > PAYLOAD_MAX {
+                return frame_error(mut s, "Bedrock: invalid event stream frame lengths")
+            }
+            s.bedrock.total = total
+            s.bedrock.headers = headers
+        } else {
+            let headers_len = s.bedrock.headers
+            let buf = std.mem.replace(mut s.bedrock.buf, std.bytes.Bytes.new())
+            let ok = decode_frame(mut s, replay_handle, buf.view_of(), headers_len)
+            buf.clear()
+            s.bedrock.buf = move buf
+            s.bedrock.total = 0
+            s.bedrock.headers = 0
+            if !ok { return false }
+        }
+    }
+
+    if eof {
+        if !s.bedrock.buf.is_empty() {
+            return frame_error(mut s, "Bedrock: truncated event stream frame")
+        }
+        if !s.completed {
+            return frame_error(mut s, "Bedrock: event stream did not complete")
+        }
+        s.bedrock.eof = true
+    }
+    true
+}

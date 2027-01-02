@@ -1,0 +1,98 @@
+namespace providers.responses
+
+// Normalize a Responses API response.usage object into ChatCompletions usage JSON.
+// Returns .Ok(.None) when usage is absent/null, .Ok(.Some(json)) when valid, .Err(()) when invalid.
+
+priv fn usage_count(obj: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(v) = obj.get(key) else { return .None }
+    let .Some(n) = node_int(v) else { return .None }
+    if n >= 0 { .Some(n) } else { .None }
+}
+
+priv fn push_usage_details(
+    mut out: std.bytes.Bytes,
+    key: str,
+    first: Option<i64>,
+    first_key: str,
+    second: Option<i64>,
+    second_key: str,
+) {
+    if first.is_none() && second.is_none() { return }
+    out.push_byte(',')
+    push_json_str(mut out, key)
+    out.push_str(":{")
+    let wrote = false
+    if first is .Some(v) {
+        push_json_str(mut out, first_key)
+        out.push_byte(':')
+        out.push_i64(v)
+        wrote = true
+    }
+    if second is .Some(v) {
+        if wrote { out.push_byte(',') }
+        push_json_str(mut out, second_key)
+        out.push_byte(':')
+        out.push_i64(v)
+    }
+    out.push_byte('}')
+}
+
+pub fn normalize_usage(response: std.json.DocNode) -> Result<Option<str>, ()> {
+    let .Some(usage) = response.get("usage") else { return .Ok(.None) }
+    if usage.kind() == .Null { return .Ok(.None) }
+    if usage.kind() != .Object { return .Err(()) }
+
+    // Responses input includes cached tokens; ChatCompletions prompt does too.
+    let input_raw = usage.get("input_tokens")
+    let output_raw = usage.get("output_tokens")
+    let has_input = input_raw is .Some(v) && v.kind() != .Null
+    let has_output = output_raw is .Some(v) && v.kind() != .Null
+
+    let prompt: i64 = 0
+    if has_input {
+        let .Some(v) = usage_count(usage, "input_tokens") else { return .Err(()) }
+        prompt = v
+    }
+    let completion: i64 = 0
+    if has_output {
+        let .Some(v) = usage_count(usage, "output_tokens") else { return .Err(()) }
+        completion = v
+    }
+
+    let reported_total = usage_count(usage, "total_tokens")
+    let total: i64 = if reported_total is .Some(t) {
+        t
+    } else {
+        if prompt > std.i64.MAX - completion { return .Err(()) }
+        prompt + completion
+    }
+
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"total_tokens\":")
+    out.push_i64(total)
+    if has_input {
+        out.push_str(",\"prompt_tokens\":")
+        out.push_i64(prompt)
+    }
+    if has_output {
+        out.push_str(",\"completion_tokens\":")
+        out.push_i64(completion)
+    }
+
+    let cached: Option<i64> = if usage.get("input_tokens_details") is .Some(inp) {
+        usage_count(inp, "cached_tokens")
+    } else { .None }
+    let cache_write: Option<i64> = if usage.get("input_tokens_details") is .Some(inp) {
+        usage_count(inp, "cache_write_tokens")
+    } else { .None }
+    push_usage_details(mut out, "prompt_tokens_details", cached, "cached_tokens", cache_write, "cache_write_tokens")
+
+    let reasoning: Option<i64> = if usage.get("output_tokens_details") is .Some(outd) {
+        usage_count(outd, "reasoning_tokens")
+    } else { .None }
+    push_usage_details(mut out, "completion_tokens_details", reasoning, "reasoning_tokens", .None, "")
+
+    out.push_byte('}')
+    let text = out.into_str() catch { _ => return .Err(()) }
+    .Ok(.Some(move text))
+}
