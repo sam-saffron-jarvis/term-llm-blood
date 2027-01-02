@@ -1,0 +1,103 @@
+namespace app.serve.sessions
+
+// Thin Blood client for the shared SQLite transaction batch runner (op 26 -> db_sql_batch).
+// All query construction, write-time conditions, and HTTP status decisions stay in Blood.
+
+pub struct SqlStmt {
+    pub sql: str,
+    pub params_json: str = "[]",
+}
+
+pub struct SqlResult {
+    pub rows_json: str = "[]",
+    pub changes: i64 = 0,
+    pub last_id: i64 = 0,
+}
+
+pub struct SqlBinding {
+    pub active: bool = false,
+    pub agent: str = "",
+    pub root: str = "",
+    pub workspace: str = "",
+}
+
+pub struct SqlBatch {
+    pub results: Vec<SqlResult> = [],
+    pub owner: str = "",
+    pub bound: SqlBinding = SqlBinding {},
+}
+
+pub fn sql_exec(write: bool, stmts: [SqlStmt], cap: u64 = 2097152) -> Result<SqlBatch, str> needs { image.Native } {
+    let req = "{\"write\":${if write { "true" } else { "false" }},\"stmts\":["
+    for i in 0..stmts.len() {
+        if i > 0 { req.push(",") }
+        req.push("{\"sql\":${std.json.encode(stmts[i].sql)},\"params\":${stmts[i].params_json}}")
+    }
+    req.push("]}")
+    let raw = storage(26, req, cap)
+    if raw.is_empty() { return .Err("sqlite batch bridge failed") }
+    parse_sql_batch(raw) catch { _ => .Err("malformed sqlite batch response") }
+}
+
+priv fn parse_sql_batch(raw: str) -> Result<SqlBatch, str> fails { std.json.Bad, std.Malformed } {
+    let doc = std.json.Cursor.new(raw)
+    if !doc.bool_or("ok", false)? {
+        return .Err(doc.str_or("error", "sqlite batch failed")?)
+    }
+    let out = SqlBatch { owner: doc.str_or("owner", "")? }
+    if doc.opt_field("bound")? is .Some(b) {
+        out.bound = SqlBinding {
+            active: b.bool_or("active", false)?,
+            agent: b.str_or("agent", "")?,
+            root: b.str_or("root", "")?,
+            workspace: b.str_or("workspace", "")?,
+        }
+    }
+    let res = doc.field("results")?
+    while (res.next_elem()?) is .Some(elem) {
+        let rows_raw = std.text.from_utf8_slice(elem.field("rows")?.raw()?)?
+        let changes = elem.field("changes")?.as_i64()?
+        let last_id = elem.field("last_id")?.as_i64()?
+        out.results.push(SqlResult { rows_json: move rows_raw, changes, last_id })
+    }
+    .Ok(move out)
+}
+
+pub fn sql_row_str(row: std.json.Cursor, key: str, fallback: str = "") -> str {
+    let val = (row.opt_field(key) catch { _ => return fallback.clone() }) ?? return fallback.clone()
+    let kind = val.kind() catch { _ => return fallback.clone() }
+    if kind == .Null { return fallback.clone() }
+    val.as_str() catch { _ => fallback.clone() }
+}
+
+pub fn sql_row_i64(row: std.json.Cursor, key: str, fallback: i64 = 0) -> i64 {
+    let val = (row.opt_field(key) catch { _ => return fallback }) ?? return fallback
+    let kind = val.kind() catch { _ => return fallback }
+    if kind == .Null { return fallback }
+    val.as_i64() catch { _ => fallback }
+}
+
+// Ownership predicate for sessions alias `s`. When a pinned installed agent
+// owns this server, filter to its (root, agent, workspace); otherwise exclude
+// sessions belonging to any pinned installed agent.
+pub fn ownership_sql(bound: SqlBinding, alias: str, first_param: u64) -> (str, Vec<str>) {
+    if bound.active {
+        let p1 = first_param
+        let p2 = first_param + 1
+        let p3 = first_param + 2
+        let clause = " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||${alias}.id),'')=?${p1} AND ${alias}.origin='web' AND ${alias}.agent=?${p2} AND ${alias}.cwd=?${p3}"
+        return (clause, [std.json.encode(bound.root), std.json.encode(bound.agent), std.json.encode(bound.workspace)])
+    }
+    let clause = " AND COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||${alias}.id),'')=''"
+    (clause, [])
+}
+
+pub fn sql_params_json(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}

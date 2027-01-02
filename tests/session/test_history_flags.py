@@ -636,8 +636,8 @@ class SessionFlags(unittest.TestCase):
                  ("sessions", "search", "--session-db", "seed.db"), r"requires at least|query|search|session"),
                 ("search blank query",
                  ("sessions", "search", "--session-db", "seed.db", "   "), r"requires at least|query|search|session"),
-                ("delete unsupported",
-                 ("sessions", "delete", "--session-db", "seed.db", "1"), r"unknown command"),
+                ("share unsupported",
+                 ("sessions", "share", "--session-db", "seed.db", "1"), r"unknown command"),
             ]
             for label, args, pattern in errors:
                 with self.subTest(case=label):
@@ -726,18 +726,20 @@ class SessionFlags(unittest.TestCase):
                 expected[topic] = proc.stdout
 
             sessions_text = expected["sessions"].decode("utf-8")
-            for token in ("list", "show", "search", "export"):
+            for token in ("list", "show", "search", "export", "delete", "name", "tag", "untag", "reset", "autotitle"):
                 self.assertIn(token, sessions_text, token)
-            for missing in ("delete", "share", "reset", "browse", "gist", "untag"):
+            for missing in ("share", "browse", "gist"):
                 self.assertNotIn(f"\n  {missing} ", sessions_text)
                 self.assertNotIn(f"term-llm sessions {missing} ", sessions_text)
 
             for command, tokens in {
-                "list": ("--limit", "--provider", "--mode"),
+                "list": ("--limit", "--provider", "--mode", "--status", "--tag"),
                 "show": ("--json",),
                 "search": ("search",),
                 "export": ("--include-system", "--include-reasoning",
                            "--include-raw-reasoning", "--include-audio"),
+                "reset": ("--yes",),
+                "autotitle": ("--limit", "--dry-run", "--force", "--min-age", "--verbose"),
             }.items():
                 proc = fixture.run("sessions", command, "--help")
                 self.assertEqual(proc.returncode, 0, (command, proc.stderr))

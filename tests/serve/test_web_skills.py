@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Task 8b: skills in serve web turns (/v1/skills, /v1/sessions/:id/skills,
-POST /v1/sessions/:id/skills/invoke, activate_skill, search_skills, user-invocable: false).
-Runs identically against both Blood and Go binaries."""
+"""Skills in serve web turns (/v1/skills, /v1/sessions/:id/skills,
+POST /v1/sessions/:id/skills/invoke, activate_skill, search_skills,
+user-invocable: false, isolated skill refusal).
+"""
 
 import json
 from pathlib import Path
@@ -11,10 +12,10 @@ import urllib.error
 import urllib.request
 
 from web_agent_fixture import Fixture, tool_names
-from test_web_agent_controls import events, text_of
+from test_web_agent_controls import events, finish, text_of
 from test_web_default_and_session_agents import launch_unpinned, stop_proc
 from test_web_managed_children import ScriptedProvider, write_provider_config
-from test_web_model_switch_first_answer import read_sse_dicts, send_turn
+from test_web_model_switch_first_answer import send_turn
 
 
 def install_skill(fx: Fixture, name: str, description: str, body: str, extra: str = '') -> Path:
@@ -75,7 +76,7 @@ def read_events_url(server, events_url: str, sid: str, token: str):
         headers={'Authorization': f'Bearer {token}', 'X-Term-LLM-Session-ID': sid},
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
-        return read_sse_dicts(resp)
+        return [e for e in events(resp) if isinstance(e, dict)]
 
 
 def check_web_skills_end_to_end(binary: str):
@@ -90,6 +91,8 @@ def check_web_skills_end_to_end(binary: str):
             last_user = ' '.join(p.get('text', '') for p in last_user if isinstance(p, dict))
         if '/demo-skill plain text' in last_user:
             # Typed /demo-skill in a normal message must NOT expand the skill body!
+            last = json.dumps(user_msgs[-1])
+            assert '/demo-skill plain text' in last and skill_secret not in last, last
             non_tool = [m for m in messages if m.get('role') != 'tool' and not (
                 m.get('role') == 'assistant' and skill_secret in str(m.get('content', ''))
             )]
@@ -131,11 +134,12 @@ def check_web_skills_end_to_end(binary: str):
             'Hidden from direct user invoke.\n',
             extra='user-invocable: false',
         )
+        install_skill(fx, 'undo', 'Shares a name with a slash command', 'Body.\n')
         proc, log_file, server = launch_unpinned(
             fx, binary, ['--default-agent', 'developer', '--yolo', '--no-projects'], auth=True,
         )
         try:
-            # 1. GET /v1/skills lists demo-skill with Go's UserCatalogEntry fields; omits hidden-user; POST is 405.
+            # 1. GET /v1/skills lists demo-skill & undo with Go's UserCatalogEntry fields; omits hidden-user; POST is 405.
             status, catalog, _ = http_req('GET', f'{server.url}/v1/skills', fx.token)
             assert status == 200, (status, catalog)
             entries = {e['name']: e for e in catalog.get('skills', [])}
@@ -145,6 +149,7 @@ def check_web_skills_end_to_end(binary: str):
             assert entry['argument_hint'] == '<topic>', entry
             assert entry['execution'] == 'main', entry
             assert entry['collides_with_builtin'] is False, entry
+            assert entries['undo']['collides_with_builtin'] is True, entries['undo']
             assert catalog.get('diagnostics') == [], catalog
             assert catalog.get('runs') == [], catalog
 
@@ -155,8 +160,7 @@ def check_web_skills_end_to_end(binary: str):
             # 2. Turn 1: developer agent sees <available_skills>, search_skills & activate_skill tools.
             with send_turn(server, 'Use demo skill', agent='developer', token=fx.token) as (_, resp):
                 sid = resp.headers['X-Session-ID']
-                evs1 = read_sse_dicts(resp)
-            assert any(e['type'] == 'response.completed' for e in evs1), evs1
+                evs1 = finish(events(resp), 'response.completed')
             assert skill_secret in text_of(evs1), evs1
 
             first_req = peer.requests[0]
@@ -167,16 +171,17 @@ def check_web_skills_end_to_end(binary: str):
             offered = set(tool_names(first_req))
             assert {'activate_skill', 'search_skills'} <= offered, offered
 
-            # 3. GET /v1/sessions/<sid>/skills requires matching session header (403 on mismatch, 200 on match).
-            bad_s, _, _ = http_req('GET', f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid='wrong-session')
-            assert bad_s == 403, bad_s
+            # 3. GET /v1/sessions/<sid>/skills requires matching session header (403 on mismatch, 404 on missing, 200 on match).
+            bad_s, bad_b, _ = http_req('GET', f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid='wrong-session')
+            assert bad_s == 403 and bad_b.get('error', {}).get('type') == 'permission_error', (bad_s, bad_b)
+            miss_s, _, _ = http_req('GET', f'{server.url}/v1/sessions/no-such/skills', fx.token, sid='no-such')
+            assert miss_s == 404, miss_s
             s_code, s_cat, _ = http_req('GET', f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid=sid)
             assert s_code == 200 and any(e['name'] == 'demo-skill' for e in s_cat.get('skills', [])), s_cat
 
             # 4. Typed /demo-skill in a normal message is sent unchanged (no inline expansion).
             with send_turn(server, '/demo-skill plain text', sid=sid, token=fx.token) as (_, resp):
-                evs2 = read_sse_dicts(resp)
-            assert any(e['type'] == 'response.completed' for e in evs2), evs2
+                evs2 = finish(events(resp), 'response.completed')
             assert 'TYPED_SLASH_UNCHANGED' in text_of(evs2), evs2
 
             # 5. POST /v1/sessions/<sid>/skills/invoke validation: 403, 415, 400, 404, 403 user-invocable: false.
@@ -213,6 +218,41 @@ def check_web_skills_end_to_end(binary: str):
             stop_proc(proc, log_file)
 
 
+def check_isolated_skill_refused(binary: str):
+    def handle(body, _idx):
+        return 'PLAIN_OK'
+
+    with ScriptedProvider(handle) as peer, Fixture(enabled=('read_file',)) as fx:
+        write_provider_config(fx, peer)
+        install_skill(
+            fx,
+            'forked-skill',
+            'Isolated fork skill',
+            'Should not execute in main context.\n',
+            extra='context: fork\nagent: developer',
+        )
+        proc, log_file, server = launch_unpinned(
+            fx, binary, ['--default-agent', 'developer', '--yolo', '--no-projects'], auth=True,
+        )
+        try:
+            with send_turn(server, 'Hello', agent='developer', token=fx.token) as (_, resp):
+                sid = resp.headers['X-Session-ID']
+                finish(events(resp), 'response.completed')
+            before = len(peer.requests)
+
+            code, body, _ = http_req(
+                'POST', f'{server.url}/v1/sessions/{sid}/skills/invoke',
+                fx.token, sid=sid, payload={'name': 'forked-skill', 'client_message_id': 'iso-1'},
+            )
+            # Blood clearly refuses isolated skills (only main execution is implemented).
+            assert code == 400, (code, body)
+            msg = body.get('error', {}).get('message', '')
+            assert 'context' in msg.lower() and 'main' in msg.lower(), body
+            assert len(peer.requests) == before, 'refused isolated skill must not call provider'
+        finally:
+            stop_proc(proc, log_file)
+
+
 def check_skills_none_agent(binary: str):
     def handle(body, _idx):
         return 'PLAIN_OK'
@@ -228,8 +268,7 @@ def check_skills_none_agent(binary: str):
         try:
             with send_turn(server, 'Hello silent', agent='silent-agent', token=fx.token) as (_, resp):
                 sid = resp.headers['X-Session-ID']
-                evs = read_sse_dicts(resp)
-            assert any(e['type'] == 'response.completed' for e in evs), evs
+                finish(events(resp), 'response.completed')
 
             req = peer.requests[0]
             sys_text = '\n'.join(m.get('content', '') for m in req.get('messages', []) if m.get('role') == 'system')
@@ -261,8 +300,7 @@ def check_skills_disabled_in_config(binary: str):
         try:
             with send_turn(server, 'Hello disabled', agent='developer', token=fx.token) as (_, resp):
                 sid = resp.headers['X-Session-ID']
-                evs = read_sse_dicts(resp)
-            assert any(e['type'] == 'response.completed' for e in evs), evs
+                finish(events(resp), 'response.completed')
 
             s_code, s_cat, _ = http_req('GET', f'{server.url}/v1/sessions/{sid}/skills', fx.token, sid=sid)
             assert s_code == 200 and s_cat.get('skills') == [], s_cat
@@ -281,6 +319,7 @@ def main():
     check_web_skills_end_to_end(binary)
     check_skills_none_agent(binary)
     check_skills_disabled_in_config(binary)
+    check_isolated_skill_refused(binary)
     print('PASS: test_web_skills')
 
 
@@ -288,5 +327,5 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        print(f'FAIL: {exc}', file=sys.stderr)
+        print(f'FAIL: test_web_skills: {exc}', file=sys.stderr)
         raise

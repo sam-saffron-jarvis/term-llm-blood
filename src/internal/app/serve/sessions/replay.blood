@@ -32,6 +32,11 @@ pub struct Run {
     effort: str = "",
     swap_sequence: u64 = 0,
     swap_segment: u64 = 0,
+    fencing_token: i64 = 0,
+    owner_instance_id: str = "",
+    started_rev: i64 = 0,
+    last_lease_renew_ns: u64 = 0,
+    attention_finalized: bool = false,
 }
 
 pub struct Runs {
@@ -42,6 +47,8 @@ pub struct Runs {
     pub approval_effective: str = "prompt",
     pub guardian_available: bool = false,
     pub response_timeout_ns: u64 = 1_800_000_000_000,
+    pub sessions_enabled: bool = true,
+    pub web_push_key_id: str = "",
     pub store_path: str = "",
     pub children: Map<str, app.serve.childlifecycle.Lifecycle> = Map.new(),
     pub mcp_selections: Map<str, Vec<str>> = Map.new(),
@@ -49,8 +56,15 @@ pub struct Runs {
     recent: Vec<Run> = [],
 }
 
-priv fn begin(slot: Slot, provider: str, model: str, previous: str) -> Run {
-    Run { slot: slot.clone(), provider: provider.clone(), model: model.clone(), previous: previous.clone() }
+priv const LEASE_RENEW_INTERVAL_NS: u64 = 10_000_000_000
+
+priv fn begin(slot: Slot, provider: str, model: str, previous: str) -> Run needs { image.Native } {
+    let (fence, owner, started_rev, admitted) = admit_response_run(slot.id, slot.response, slot.at)
+    Run {
+        slot: slot.clone(), provider: provider.clone(), model: model.clone(), previous: previous.clone(),
+        cancelled_requested: !admitted,
+        fencing_token: fence, owner_instance_id: move owner, started_rev,
+    }
 }
 
 pub fn web_seq(run: Run) -> u64 {
@@ -106,7 +120,7 @@ priv fn drop_recent(mut runs: Runs, count: u64) {
 
 // The caller assigns the final status/frame and closes listeners first.
 // Both clocks at this seam are monotonic nanoseconds, not slot.at (wall time).
-priv fn terminal(mut runs: Runs, now: u64) {
+priv fn terminal(mut runs: Runs, now: u64) needs { image.Native } {
     let active = std.mem.replace<Option<Run>>(mut runs.active,.None)
     let .Some(run) = move active else { return }
     prune(mut runs, now)
@@ -115,7 +129,7 @@ priv fn terminal(mut runs: Runs, now: u64) {
     runs.recent.push(move run)
 }
 
-pub fn prune(mut runs: Runs, now: u64) {
+pub fn prune(mut runs: Runs, now: u64) needs { image.Native } {
     let expired: u64 = 0
     while expired < runs.recent.len() {
         let at = runs.recent[expired].terminal_at
@@ -123,10 +137,24 @@ pub fn prune(mut runs: Runs, now: u64) {
         expired += 1
     }
     drop_recent(mut runs, expired)
+    if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(active) {
+        if active.fencing_token > 0 && active.status == "in_progress" {
+            if active.last_lease_renew_ns == 0 {
+                active.last_lease_renew_ns = now
+            } else if now >= active.last_lease_renew_ns && now - active.last_lease_renew_ns >= LEASE_RENEW_INTERVAL_NS {
+                renew_response_run_lease(active)
+                active.last_lease_renew_ns = now
+            }
+        }
+        runs.active = .Some(move active)
+    }
 }
 
 pub fn test_run(id: str) -> Run {
-    begin(Slot { id: "sid", number: 1, client: "client", response: id.clone(), at: 1234 }, "fixture", "tiny", "")
+    Run {
+        slot: Slot { id: "sid", number: 1, client: "client", response: id.clone(), at: 1234 },
+        provider: "fixture", model: "tiny", previous: "",
+    }
 }
 
 test "web replay floor tracks count eviction, never changing checkpoint text" {
@@ -162,27 +190,29 @@ test "web replay enforces byte and count pressure together using whole encoded f
 }
 
 test "web terminal runs evict FIFO and expire at monotonic TTL without pruning the live run" {
-    let runs = Runs {}
-    assert runs.active.is_none() && runs.recent.is_empty()
-    for index in 0..(RECENT_COUNT + 1) {
-        let run = test_run("run-$index")
-        run.status = "completed"
-        append(mut run, "final")
-        runs.active = .Some(move run)
-        terminal(mut runs, index)
-        assert runs.active.is_none()
+    provide { image.Native } {
+        let runs = Runs {}
+        assert runs.active.is_none() && runs.recent.is_empty()
+        for index in 0..(RECENT_COUNT + 1) {
+            let run = test_run("run-$index")
+            run.status = "completed"
+            append(mut run, "final")
+            runs.active = .Some(move run)
+            terminal(mut runs, index)
+            assert runs.active.is_none()
+        }
+        assert runs.recent.len() == RECENT_COUNT
+        assert runs.recent[0].slot.response == "run-1"
+        assert runs.recent[RECENT_COUNT - 1].slot.response == "run-8"
+        assert runs.recent[0].status == "completed" && runs.recent[0].frames[0].wire == "final"
+        runs.active = .Some(test_run("live"))
+        prune(mut runs, RECENT_TTL_NS)
+        assert runs.recent.len() == RECENT_COUNT
+        prune(mut runs, RECENT_TTL_NS + 1)
+        assert runs.recent.len() == RECENT_COUNT - 1 && runs.recent[0].slot.response == "run-2"
+        prune(mut runs, RECENT_TTL_NS + RECENT_COUNT)
+        assert runs.recent.is_empty()
+        let .Some(live) = runs.active else { assert false; return }
+        assert live.slot.response == "live" && live.status == "in_progress"
     }
-    assert runs.recent.len() == RECENT_COUNT
-    assert runs.recent[0].slot.response == "run-1"
-    assert runs.recent[RECENT_COUNT - 1].slot.response == "run-8"
-    assert runs.recent[0].status == "completed" && runs.recent[0].frames[0].wire == "final"
-    runs.active = .Some(test_run("live"))
-    prune(mut runs, RECENT_TTL_NS)
-    assert runs.recent.len() == RECENT_COUNT
-    prune(mut runs, RECENT_TTL_NS + 1)
-    assert runs.recent.len() == RECENT_COUNT - 1 && runs.recent[0].slot.response == "run-2"
-    prune(mut runs, RECENT_TTL_NS + RECENT_COUNT)
-    assert runs.recent.is_empty()
-    let .Some(live) = runs.active else { assert false; return }
-    assert live.slot.response == "live" && live.status == "in_progress"
 }
