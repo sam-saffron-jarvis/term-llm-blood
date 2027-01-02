@@ -126,6 +126,7 @@ bool cm_shell_ready(const struct cm_shell_job *job);
 const char *cm_shell_reply(const struct cm_shell_job *job);
 void cm_shell_cancel(struct cm_shell_job *job);
 void cm_shell_close(struct cm_shell_job *job);
+char *tool_shell_async(const char *op, json_t *req, const char **err);
 // multimodal: append one image to pending tool result (MIME type + bytes copied). Returns 0 on success.
 int tool_attach(const char *mime,const unsigned char *data,size_t len,const char **err);
 // Named local profiles: builtin 'developer','default' or ~/.config/term-llm/agents/NAME/system.md only.

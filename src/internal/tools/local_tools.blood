@@ -73,7 +73,7 @@ pub fn local_child_opt_in(value: str) -> bool {
 }
 
 pub fn local_native(op: str,payload: str) -> Result<str,str> needs { mcp.Native } {
-    let limit: u64 = if op == "check" || op == "turn" || op == "clear" ||
+    let limit: u64 = if op == "check" || op == "turn" || op == "clear" || op == "shell_arm" ||
         op == "child_mode" || op == "agent_scope" || op == "agent_note" || op == "agent_forget" || op == "agent_name" || op == "agent_idle" || op == "profile_forget" { 4096 } else { 4*1024*1024 }
     let buffer = std.bytes.Bytes.zeroed(limit)
     let n = mcp.Native.local(std.bytes.of_str(op),std.bytes.of_str(payload),mut buffer.slice_mut(0,limit))
@@ -256,11 +256,34 @@ needs { classify.transport.Native, image.Native,render.markdown.Parser,mcp.Nativ
 
 pub fn local_web(watcher: std.sys.SignalWatcher, plan: app.serve.webagents.ToolPlan, mut out: app.ask.Output, id: str = "") -> Result<llm.mockprovider.ReplayOutput,str>
 needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.sys.Signals, std.sys.Tty, std.os.Libc } {
-    let watching = watch_shell(watcher, plan.name)?
-    defer { if watching { let _ = local_native("terminal_watch", r#"{"fd":-1}"#) } }
-    let result = local_web_call(watcher, plan, mut out, id)
-    if watching && app.ask.interruption(watcher, out) is .Some(error) { return .Err(error) }
-    result
+    let async_shell = plan.name == "shell"
+    if async_shell { let _ = local_native("shell_arm", r#"{"enabled":true}"#)? }
+    defer { if async_shell { let _ = local_native("shell_arm", r#"{"enabled":false}"#) } }
+    local_web_call(watcher, plan, mut out, id)
+}
+
+priv fn await_web_shell(watcher: std.sys.SignalWatcher, mut out: app.ask.Output) -> Result<llm.mockprovider.ReplayOutput,str>
+needs { image.Native, mcp.Native, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    let poll = std.sys.Poll.open() catch { _ => return .Err("cannot wait for shell") }
+    defer { try std.sys.Poll.close(mut poll) }
+    loop {
+        let _ = app.serve.webagents.round_check(watcher, mut out)?
+        match local_native("shell_poll", "{}") {
+            .Ok(done) => {
+                if done.starts_with("+") {
+                    return .Ok(llm.mockprovider.ReplayOutput { text: done[1..].clone() })
+                }
+                let err = if done.starts_with("-") { done[1..].clone() } else { done.clone() }
+                return .Ok(llm.mockprovider.replay_tool_error("Tool error: $err"))
+            },
+            .Err(e) if e == "pending" => {},
+            .Err(e) => return .Ok(llm.mockprovider.replay_tool_error("Tool error: $e")),
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(15000000)) catch { _ => {
+            return .Err("web run interrupted")
+        } }
+    }
 }
 
 priv fn local_web_call(watcher: std.sys.SignalWatcher, plan: app.serve.webagents.ToolPlan, mut out: app.ask.Output, id: str) -> Result<llm.mockprovider.ReplayOutput,str>
@@ -305,6 +328,10 @@ needs { classify.transport.Native, image.Native, render.markdown.Parser, mcp.Nat
         },
     }
     if raw.is_error { return .Ok(move raw) }
+    if plan.name == "shell" {
+        raw = await_web_shell(watcher, mut out)?
+        if raw.is_error { return .Ok(move raw) }
+    }
     let failed = plan.name == "shell" && ui.tooldisplay.outcome(plan.name, raw.text) == "failed"
     .Ok(llm.mockprovider.ReplayOutput { text: apply_tool_output_text_limits(raw.text, out.flags.tool_output_chars, 0), is_error: failed })
 }

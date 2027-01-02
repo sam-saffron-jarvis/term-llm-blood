@@ -29,23 +29,22 @@ static bool shell_env(json_t *env) {
     return true;
 }
 
-// These fields are descriptive only. They grant no permissions and do not
-// make the subprocess confined or attribute its filesystem effects.
-static bool shell_metadata(const char *key, json_t *value) {
-    if (!strcmp(key, "description")) return shell_string(value, 0, 4096);
-    if (!json_is_array(value) || json_array_size(value) > 128) return false;
+static bool shell_metadata(json_t *args) {
+    json_t *desc = json_object_get(args, "description"), *aff = json_object_get(args, "affected_paths"),
+           *claims = json_object_get(args, "output_claims"), *entry;
+    if (desc && !json_is_null(desc) && !shell_string(desc, 0, 4096)) return false;
     size_t i;
-    json_t *entry;
-    json_array_foreach(value, i, entry) {
-        if (!strcmp(key, "affected_paths")) {
-            if (!shell_string(entry, 1, 4096)) return false;
-        } else {
-            if (!json_is_object(entry) || json_object_size(entry) != 2 ||
-                !shell_string(json_object_get(entry, "path"), 1, 4096) ||
-                !shell_string(json_object_get(entry, "kind"), 1, 11)) return false;
+    if (aff && !json_is_null(aff)) {
+        if (!json_is_array(aff) || json_array_size(aff) > 128) return false;
+        json_array_foreach(aff, i, entry) if (!shell_string(entry, 1, 4096)) return false;
+    }
+    if (claims && !json_is_null(claims)) {
+        if (!json_is_array(claims) || json_array_size(claims) > 128) return false;
+        json_array_foreach(claims, i, entry) {
             const char *kind = tool_str(entry, "kind");
-            if (strcmp(kind, "transform") && strcmp(kind, "generate") &&
-                strcmp(kind, "materialize")) return false;
+            if (!json_is_object(entry) || json_object_size(entry) != 2 ||
+                !shell_string(json_object_get(entry, "path"), 1, 4096) || !kind ||
+                (strcmp(kind, "transform") && strcmp(kind, "generate") && strcmp(kind, "materialize"))) return false;
         }
     }
     return true;
@@ -67,10 +66,8 @@ static char *shell_format(const ToolShellCapture *capture, const char **err) {
         result = NULL;
         *err = "could not format shell output";
     }
-    free(out);
-    free(errors);
+    free(out); free(errors);
     return result;
-
 }
 
 // Only the validated command, cwd and environment cross into this worker.
@@ -78,19 +75,17 @@ static char *shell_format(const ToolShellCapture *capture, const char **err) {
 // run on the foreground thread. No UI or approval state is shared.
 struct cm_shell_job {
     pthread_t thread;
-    _Atomic bool done;
-    _Atomic bool stop;
+    _Atomic bool done, stop;
+    bool raw, ok;
     uint64_t deadline;
-    char *command;
-    char *cwd;
+    char *command, *cwd, *wire;
     json_t *env;
     int seconds;
-    char *wire;
 };
 
 static void *shell_worker(void *opaque) {
     struct cm_shell_job *job = opaque;
-    cm_local_begin(job->deadline);
+    if (job->deadline) cm_local_begin(job->deadline);
     cm_local_bind_cancel(&job->stop);
     ToolShellCapture capture;
     const char *error = NULL;
@@ -99,60 +94,61 @@ static void *shell_worker(void *opaque) {
     char *text = rc ? NULL : shell_format(&capture,&error);
     bool stopped = cm_local_stop();
     cm_local_end();
-    job->wire = cm_tool_reply(text ? text : error ? error : "Shell capture failed",!text,stopped);
-    free(text);
+    const char *msg = text ? text : error ? error : "Shell capture failed";
+    if (job->raw) { job->ok = text != NULL; job->wire = text ? text : strdup(msg); }
+    else { job->wire = cm_tool_reply(msg,!text,stopped); free(text); }
     atomic_store_explicit(&job->done,true,memory_order_release);
     return NULL;
 }
 
 static void shell_free(struct cm_shell_job *job) {
-    free(job->command);
-    free(job->cwd);
-    json_decref(job->env);
-    free(job->wire);
-    free(job);
+    free(job->command); free(job->cwd); json_decref(job->env); free(job->wire); free(job);
 }
 
-bool cm_shell_ready(const struct cm_shell_job *job) {
-    return atomic_load_explicit(&job->done,memory_order_acquire);
-}
-
+bool cm_shell_ready(const struct cm_shell_job *job) { return atomic_load_explicit(&job->done,memory_order_acquire); }
 const char *cm_shell_reply(const struct cm_shell_job *job) {
     return cm_shell_ready(job) && job->wire ? job->wire : "{\"error\":\"outcome_unknown\"}";
 }
+void cm_shell_cancel(struct cm_shell_job *job) { if (job) atomic_store_explicit(&job->stop,true,memory_order_release); }
+void cm_shell_close(struct cm_shell_job *job) { if (!job) return; pthread_join(job->thread,NULL); shell_free(job); }
 
-void cm_shell_cancel(struct cm_shell_job *job) {
-    if (job) atomic_store_explicit(&job->stop,true,memory_order_release);
-}
+static struct cm_shell_job *async_shell = NULL;
+static bool async_armed = false;
 
-void cm_shell_close(struct cm_shell_job *job) {
-    if (!job) return;
-    pthread_join(job->thread,NULL);
-    shell_free(job);
+char *tool_shell_async(const char *op, json_t *req, const char **err) {
+    if (!op || !strcmp(op, "shell_arm")) {
+        if (async_shell) { cm_shell_cancel(async_shell); cm_shell_close(async_shell); async_shell = NULL; }
+        async_armed = op && json_is_true(json_object_get(req, "enabled"));
+        return op ? strdup("ok") : NULL;
+    }
+    if (!async_shell) { *err = "idle"; return NULL; }
+    if (!cm_shell_ready(async_shell)) { *err = "pending"; return NULL; }
+    char *wire = async_shell->wire, *out = NULL;
+    bool ok = async_shell->ok;
+    async_shell->wire = NULL;
+    cm_shell_close(async_shell); async_shell = NULL;
+    if (!wire || asprintf(&out, "%c%s", ok ? '+' : '-', wire) < 0) { free(wire); *err = "out of memory"; return NULL; }
+    free(wire);
+    return out;
 }
 
 static char *shell_start(struct cm_shell_job **slot, const char *command,
-                         char *cwd, json_t *env, int seconds, const char **err) {
+                         char *cwd, json_t *env, int seconds, bool raw, const char **err) {
     struct cm_shell_job *job = calloc(1,sizeof *job);
     char *accepted = strdup("");
     if (!job) { free(cwd); goto fail; }
-    job->cwd = cwd;
-    job->command = strdup(command);
-    job->env = json_deep_copy(env);
-    job->seconds = seconds;
-    job->deadline = cm_local_deadline_ms();
-    atomic_init(&job->done,false);
-    atomic_init(&job->stop,false);
+    job->cwd = cwd; job->command = strdup(command); job->env = json_deep_copy(env);
+    job->seconds = seconds; job->raw = raw; job->deadline = raw ? 0 : cm_local_deadline_ms();
+    atomic_init(&job->done,false); atomic_init(&job->stop,false);
     if (*slot || !accepted || !job->command || (env && !job->env) || cm_local_stop() ||
         pthread_create(&job->thread,NULL,shell_worker,job) != 0) {
-        shell_free(job);
-        goto fail;
+        shell_free(job); goto fail;
     }
     *slot = job;
     return accepted;
 fail:
     free(accepted);
-    *err = "Cannot start Code Mode shell capture";
+    *err = raw ? "Cannot start shell capture" : "Cannot start Code Mode shell capture";
     return NULL;
 }
 
@@ -162,38 +158,24 @@ TOOL_HANDLER(shell) {
         return NULL;
     }
     int seconds = 30;
-    const char *dir = NULL;
-    json_t *env = NULL;
-    for (void *it = json_object_iter(args); it; it = json_object_iter_next(args, it)) {
-        const char *key = json_object_iter_key(it);
-        json_t *value = json_object_iter_value(it);
-        if (strlen(key) != json_object_iter_key_len(it)) goto invalid;
-        if (!strcmp(key, "command")) continue;
-        if (!strcmp(key, "timeout_seconds")) {
-            if (!json_is_integer(value) || json_integer_value(value) < 1 ||
-                json_integer_value(value) > 3600) {
-                *err = "shell timeout_seconds must be an integer from 1 to 3600";
-                return NULL;
-            }
-            seconds = (int)json_integer_value(value);
-        } else if (!strcmp(key, "working_dir")) {
-            if (!shell_string(value, 0, 4096)) {
-                *err = "invalid shell working_dir";
-                return NULL;
-            }
-            dir = json_string_value(value);
-        } else if (!strcmp(key, "env")) {
-            if (json_is_null(value)) continue; // Go's nil map has no overrides.
-            if (!shell_env(value)) {
-                *err = "invalid shell env";
-                return NULL;
-            }
-            env = value;
-        } else if ((strcmp(key, "description") && strcmp(key, "affected_paths") &&
-                    strcmp(key, "output_claims")) || !shell_metadata(key, value)) {
-            goto invalid;
+    json_t *ts = json_object_get(args, "timeout_seconds"), *wd = json_object_get(args, "working_dir"),
+           *env = json_object_get(args, "env");
+    if (ts && !json_is_null(ts)) {
+        if (!json_is_integer(ts) || json_integer_value(ts) < 1 || json_integer_value(ts) > 3600) {
+            *err = "shell timeout_seconds must be an integer from 1 to 3600";
+            return NULL;
         }
+        seconds = (int)json_integer_value(ts);
     }
+    const char *dir = NULL;
+    if (wd && !json_is_null(wd)) {
+        if (!shell_string(wd, 0, 4096)) { *err = "invalid shell working_dir"; return NULL; }
+        dir = json_string_value(wd);
+    }
+    if (env && !json_is_null(env)) {
+        if (!shell_env(env)) { *err = "invalid shell env"; return NULL; }
+    } else env = NULL;
+    if (!shell_metadata(args)) { *err = "invalid shell arguments"; return NULL; }
 
     char *cwd = NULL;
     if ((dir && *dir) || tool_workspace_chat_bound()) {
@@ -209,16 +191,11 @@ TOOL_HANDLER(shell) {
 
     // The host has already confirmed the exact arguments. This is not a sandbox.
     struct cm_shell_job **slot = cm_bridge_shell_slot();
-    if (slot) return shell_start(slot,tool_str(args,"command"),cwd,env,seconds,err);
+    if (slot) return shell_start(slot,tool_str(args,"command"),cwd,env,seconds,false,err);
+    if (async_armed) return shell_start(&async_shell,tool_str(args,"command"),cwd,env,seconds,true,err);
     ToolShellCapture capture;
     int rc = tool_exec_capture_shell(tool_str(args, "command"), cwd, env, seconds,
                                      50 * 1024, &capture, err);
     free(cwd);
-    if (rc) return NULL;
-
-    return shell_format(&capture, err);
-
-invalid:
-    *err = "invalid shell arguments";
-    return NULL;
+    return rc ? NULL : shell_format(&capture, err);
 }
