@@ -2,6 +2,7 @@
 """CLI tests for `sessions delete`, `name`, `tag`, `untag`, `reset`, `autotitle`, and `list --status/--tag`."""
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
@@ -21,15 +22,27 @@ from session_inspect_fixture import create_v87
 
 
 def make_env(root: Path) -> dict[str, str]:
+    tmp = root / 'tmp'
+    tmp.mkdir(parents=True, exist_ok=True)
     return {
         'PATH': '/usr/bin:/bin',
         'HOME': str(root),
         'XDG_CONFIG_HOME': str(root / 'cfg'),
         'XDG_DATA_HOME': str(root / 'data'),
+        'XDG_STATE_HOME': str(root / 'state'),
+        'TMPDIR': str(tmp),
         'TERM_LLM_SKIP_UPDATE_CHECK': '1',
         'TERM': 'dumb',
         'LC_ALL': 'C.UTF-8',
     }
+
+
+def go_scratch_dir(root: Path, db: Path, session_id: str) -> Path:
+    tmp_base = (root / 'tmp').resolve()
+    user_root = tmp_base / f'term-llm-{os.getuid()}'
+    store_id = str(db.parent.resolve() / db.name)
+    h = hashlib.sha256(b'term-llm-scratch-v1\x00' + store_id.encode('utf-8') + b'\x00' + session_id.encode('utf-8')).hexdigest()[:32]
+    return user_root / h
 
 
 def make_sessions_db(path: Path) -> None:
@@ -217,14 +230,66 @@ def test_name_tag_untag_list_delete_and_reset(binary: str):
         # Invalid status fails
         run_cli(binary, root, 'sessions', 'list', '--session-db', str(db), '--status', 'bogus', ok=False)
 
-        # 4. `sessions delete` cascades messages
+        # 4. `sessions delete` cascades messages, deletes session scratch dir & agy state,
+        #    and NEVER follows symlinks or touches other sessions' scratch/agy data.
+        sid1 = '20260601-100000-0000000000000001'
+        sid2 = '20260601-110000-0000000000000002'
+        sid3 = '20260601-120000-0000000000000003'
+        scratch1 = go_scratch_dir(root, db, sid1)
+        scratch2 = go_scratch_dir(root, db, sid2)
+        scratch3 = go_scratch_dir(root, db, sid3)
+        user_root = scratch1.parent
+        user_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(user_root, 0o700)
+
+        # Session #1 scratch (must survive deleting #2 and #3)
+        scratch1.mkdir(mode=0o700)
+        os.chmod(scratch1, 0o700)
+        (scratch1 / 'keep.txt').write_text('keep-1', encoding='utf-8')
+
+        # Session #2 scratch with nested auto/ spill file + internal symlink to external file
+        outside_file = root / 'outside_preserved.txt'
+        outside_file.write_text('must-not-delete', encoding='utf-8')
+        scratch2.mkdir(mode=0o700)
+        os.chmod(scratch2, 0o700)
+        (scratch2 / 'auto').mkdir(mode=0o700)
+        (scratch2 / 'auto' / 'spill-1.txt').write_text('tool-output', encoding='utf-8')
+        os.symlink(outside_file, scratch2 / 'link-out')
+
+        # Session #3 scratch replaced with a symlink to an external directory (must NOT follow!)
+        outside_dir = root / 'outside_target_dir'
+        outside_dir.mkdir(mode=0o700)
+        (outside_dir / 'secret.txt').write_text('survive', encoding='utf-8')
+        os.symlink(outside_dir, scratch3)
+
+        # Native agy-safe state dirs for #1 and #2
+        agy_sessions = root / 'state' / 'term-llm' / 'agy-safe' / 'sessions'
+        agy_p1 = agy_sessions / 'profile-1'
+        agy_p2 = agy_sessions / 'profile-2'
+        agy_p1.mkdir(parents=True, mode=0o700)
+        agy_p2.mkdir(parents=True, mode=0o700)
+        (agy_p1 / 'term-llm-state.json').write_text(json.dumps({'owner': sid1, 'sessionID': 'native-1'}), encoding='utf-8')
+        (agy_p2 / 'term-llm-state.json').write_text(json.dumps({'owner': sid2, 'sessionID': 'native-2'}), encoding='utf-8')
+
         p_del = run_cli(binary, root, 'sessions', 'delete', '--session-db', str(db), '#2')
         assert 'Deleted session: #2' in p_del.stdout, p_del.stdout
         conn = sqlite3.connect(str(db))
         cnt_s = conn.execute('SELECT COUNT(*) FROM sessions WHERE number = 2').fetchone()[0]
-        cnt_m = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = '20260601-110000-0000000000000002'").fetchone()[0]
+        cnt_m = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (sid2,)).fetchone()[0]
         conn.close()
         assert cnt_s == 0 and cnt_m == 0, (cnt_s, cnt_m)
+        assert not os.path.lexists(scratch2), 'session #2 scratch dir must be deleted'
+        assert outside_file.read_text(encoding='utf-8') == 'must-not-delete', 'symlink target inside scratch must survive'
+        assert (scratch1 / 'keep.txt').read_text(encoding='utf-8') == 'keep-1', 'other session scratch must survive'
+        assert not os.path.lexists(agy_p2), 'owned agy-safe session dir must be deleted'
+        assert (agy_p1 / 'term-llm-state.json').exists(), 'other session agy-safe dir must survive'
+
+        # Deleting #3 where scratch path is a symlink must NOT delete outside_dir or its contents!
+        p_del3 = run_cli(binary, root, 'sessions', 'delete', '--session-db', str(db), '#3')
+        assert 'Deleted session: #3' in p_del3.stdout, p_del3.stdout
+        assert (outside_dir / 'secret.txt').read_text(encoding='utf-8') == 'survive', 'symlinked scratch target must not be deleted'
+        assert os.path.islink(scratch3), 'symlink at scratch path must be refused, not followed'
+
         run_cli(binary, root, 'sessions', 'delete', '--session-db', str(db), '#2', ok=False)
 
         # 5. `sessions reset`: non-interactive denied -> DB preserved!

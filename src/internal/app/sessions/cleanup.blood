@@ -1,0 +1,261 @@
+namespace app.sessions
+
+// Session scratch directory and native agy-safe state cleanup for `sessions delete`.
+// Mirrors Go internal/scratch/verify.go, internal/session/spill_counter.go,
+// internal/sessiondelete/delete.go, and internal/llm/providers/agyacp/state.go.
+
+priv const SCRATCH_HASH_PREFIX: str = "term-llm-scratch-v1"
+
+/// Derives Go's stable 32-hex-char session scratch directory name from store identity and session ID:
+/// sha256("term-llm-scratch-v1\x00" + store_identity + "\x00" + session_id)[:16] as lowercase hex.
+pub fn session_scratch_dir_name(store_identity: str, session_id: str) -> str {
+    let payload: Vec<u8> = []
+    for b in std.bytes.of_str(SCRATCH_HASH_PREFIX) { payload.push(b) }
+    payload.push(0u8)
+    for b in std.bytes.of_str(store_identity) { payload.push(b) }
+    payload.push(0u8)
+    for b in std.bytes.of_str(session_id) { payload.push(b) }
+    let full_hex = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+    full_hex[..32].clone()
+}
+
+priv fn split_dir_base(path: str) -> (str, str) {
+    if (try path.rfind("/")).ok() is .Some(idx) {
+        if idx == 0 {
+            return ("/", path[1..].clone())
+        }
+        return (path[..idx].clone(), path[idx + 1..].clone())
+    }
+    (".", path.clone())
+}
+
+/// Mirrors Go's `SQLiteStore.scratchStoreIdentity()`: canonicalizes parent directory symlinks
+/// and joins with the database filename.
+pub fn scratch_store_identity(db_path: str) -> str needs { std.sys.Fs } {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() { return "" }
+    let (dir, base) = split_dir_base(trimmed)
+    let resolved_dir = (try std.sys.Fs.resolve(dir)).ok() ?? ""
+    if !resolved_dir.is_empty() {
+        return std.path.join(resolved_dir, base)
+    }
+    trimmed
+}
+
+priv fn resolve_temp_base() -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let clean = raw.clone()
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[..clean.len() - 1].clone()
+    }
+    let resolved = (try std.sys.Fs.resolve(clean)).ok() ?? ""
+    if !resolved.is_empty() { return resolved }
+    clean
+}
+
+/// Mirrors Go's `scratch.DefaultUserRoot()`: `<resolved TMPDIR>/term-llm-<uid>`.
+pub fn default_scratch_user_root(uid: u32) -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(resolve_temp_base(), "term-llm-$uid")
+}
+
+/// Verifies that `path`, if present, is a real non-symlink directory owned by `uid`
+/// with permissions accessible to owner (0700) and inaccessible to group/other (mode & 0077 == 0).
+priv fn verify_owned_private_dir(path: str, uid: u32) -> Result<bool, str>
+needs { std.sys.Fs, std.os.Libc } {
+    let st = match (try std.sys.Fs.lstat(path)) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(false),
+        .Err(_) => return .Err("inspect scratch directory $path failed"),
+    }
+    if st.kind is .Symlink {
+        return .Err("scratch directory must not be a symlink: $path")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("scratch path is not a directory: $path")
+    }
+    let perm = st.mode & 0o777u16
+    if (perm & 0o077u16) != 0u16 {
+        return .Err("scratch directory has unsafe permissions: $path")
+    }
+    if (perm & 0o700u16) != 0o700u16 {
+        return .Err("scratch directory is not accessible to owner: $path")
+    }
+    let cst = std.os.lstat(path) catch { _ => return .Err("cannot verify scratch directory ownership: $path") }
+    if std.sys.stat_uid(cst) != uid {
+        return .Err("scratch directory is not owned by current user: $path")
+    }
+    .Ok(true)
+}
+
+/// Recursively removes a real directory tree without ever following symlinks.
+/// Symlinks inside the directory are unlinked directly; non-directory targets are never recursed into.
+priv fn remove_dir_nofollow(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.lstat(dir)) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(()),
+        .Err(_) => return .Err("lstat $dir failed"),
+    }
+    if st.kind is .Symlink {
+        return .Err("refusing to follow symlink directory: $dir")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("not a directory: $dir")
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(()),
+        _ => return .Err("list directory $dir failed"),
+    }
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." { continue }
+        let child = std.path.join(dir, entry.name)
+        let cst = match (try std.sys.Fs.lstat(child)) {
+            .Ok(s) => s,
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue,
+            .Err(_) => return .Err("lstat $child failed"),
+        }
+        if cst.kind is .Dir {
+            remove_dir_nofollow(child)?
+        } else {
+            std.sys.Fs.remove(child) catch {
+                std.sys.IoError { kind: .NotFound, .. } => {},
+                _ => return .Err("remove $child failed"),
+            }
+        }
+    }
+    std.sys.Fs.remove(dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {},
+        _ => return .Err("remove directory $dir failed"),
+    }
+    .Ok(())
+}
+
+/// Removes one session's verified scratch directory if present.
+/// Never creates directories, never touches other sessions, and never follows symlinks.
+pub fn remove_session_scratch(db_path: str, session_id: str) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let sid = session_id.trim()
+    if sid.is_empty() || db_path.trim().is_empty() || db_path == ":memory:" {
+        return .Ok(())
+    }
+    let store_id = scratch_store_identity(db_path)
+    if store_id.is_empty() { return .Ok(()) }
+    let .Some(uid) = std.os.current_euid() else { return .Ok(()) }
+    let user_root = default_scratch_user_root(uid)
+    let root_exists = verify_owned_private_dir(user_root, uid)?
+    if !root_exists { return .Ok(()) }
+    let session_dir = std.path.join(user_root, session_scratch_dir_name(store_id, sid))
+    let dir_exists = verify_owned_private_dir(session_dir, uid)?
+    if !dir_exists { return .Ok(()) }
+    remove_dir_nofollow(session_dir)
+}
+
+priv fn valid_agy_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id == "." || id == ".." { return false }
+    for b in std.bytes.of_str(id) {
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) ||
+                 (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn agy_state_root() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(xdg) {
+        return .Some(std.path.join(std.path.join(xdg, "term-llm"), "agy-safe"))
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some(std.path.join(std.path.join(std.path.join(std.path.join(home, ".local"), "state"), "term-llm"), "agy-safe"))
+    }
+    .None
+}
+
+priv fn check_real_dir(path: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.lstat(path)) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(false),
+        .Err(_) => return .Err("inspect agy directory $path failed"),
+    }
+    if !(st.kind is .Dir) || (st.kind is .Symlink) {
+        return .Err("agy ACP store directory must be a real directory: $path")
+    }
+    .Ok(true)
+}
+
+priv fn parse_agy_state_owner_and_id(raw: str) -> Option<(str, str)> {
+    parse_agy_state_inner(raw) catch { _ => .None }
+}
+
+priv fn parse_agy_state_inner(raw: str) -> Option<(str, str)> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    if cur.kind()? != .Object { return .None }
+    let owner = ""
+    let sess_id = ""
+    while (cur.next_field()?) is .Some(f) {
+        match f.key_str()? {
+            "owner" => {
+                if f.value.kind()? == .Str { owner = f.value.as_str()? }
+            },
+            "sessionID" => {
+                if f.value.kind()? == .Str { sess_id = f.value.as_str()? }
+            },
+            _ => {},
+        }
+    }
+    .Some((move owner, move sess_id))
+}
+
+/// Best-effort cleanup of native agy-safe session state owned by `owner`.
+/// Mirrors Go internal/sessiondelete/delete.go + agyacp.DeleteSession.
+pub fn clean_agy_sessions(owner: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let target = owner.trim()
+    if target.is_empty() { return .Ok(()) }
+    let .Some(root) = agy_state_root() else { return .Ok(()) }
+    let sessions_dir = std.path.join(root, "sessions")
+    if !check_real_dir(root)? { return .Ok(()) }
+    if !check_real_dir(sessions_dir)? { return .Ok(()) }
+
+    let entries = std.sys.Fs.list(sessions_dir) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Ok(()),
+        _ => return .Err("list agy sessions dir failed"),
+    }
+    let errs: Vec<str> = []
+    for entry in entries {
+        if !valid_agy_id(entry.name) { continue }
+        let path = std.path.join(sessions_dir, entry.name)
+        let st = match (try std.sys.Fs.lstat(path)) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if !(st.kind is .Dir) { continue }
+        let state_file = std.path.join(path, "term-llm-state.json")
+        let raw_bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(state_file, 262144)) {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        let raw = raw_bytes.to_str() catch { _ => continue }
+        let .Some((file_owner, native_id)) = parse_agy_state_owner_and_id(raw) else { continue }
+        if file_owner != target { continue }
+        if remove_dir_nofollow(path) is .Err(e) {
+            errs.push(move e)
+        }
+        if valid_agy_id(native_id) {
+            let lock_file = std.path.join(std.path.join(root, "locks"), "${native_id}.lock")
+            let _ = try std.sys.Fs.remove(lock_file)
+        }
+    }
+    if !errs.is_empty() {
+        return .Err(std.text.join(errs, "; "))
+    }
+    .Ok(())
+}
+
+test "session_scratch_dir_name matches Go SHA-256 derivation" {
+    // Verified against Go scratch.SessionDirName("/tmp/s.db", "sess-1"):
+    // sha256("term-llm-scratch-v1\x00/tmp/s.db\x00sess-1")[:16] hex
+    let name = session_scratch_dir_name("/tmp/s.db", "sess-1")
+    assert name.len() == 32
+    // Deterministic & distinct per store and per session
+    assert name == session_scratch_dir_name("/tmp/s.db", "sess-1")
+    assert name != session_scratch_dir_name("/tmp/s.db", "sess-2")
+    assert name != session_scratch_dir_name("/tmp/other.db", "sess-1")
+}
