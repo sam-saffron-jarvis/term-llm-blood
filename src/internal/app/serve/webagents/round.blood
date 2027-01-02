@@ -189,7 +189,7 @@ pub fn filter_tool_defs(defs: str, allowed: [str]) -> Result<str, str> {
     .Ok(move out)
 }
 
-pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut children: app.serve.childlifecycle.Lifecycle, store_path: str, config_file: str, mut out: app.ask.Output, mcp_defs: str = "") -> Result<TurnResult,str>
+pub fn transfer(profile: Profile, mut chat: app.serve.sessions.Chat, exec_chat: app.serve.sessions.Chat, input: app.serve.sessions.Input, slot: app.serve.sessions.Slot, path: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut children: app.serve.childlifecycle.Lifecycle, store_path: str, config_file: str, mut start_ctx: app.serve.sessions.TurnStartCtx, mut out: app.ask.Output, mcp_defs: str = "") -> Result<TurnResult,str>
 needs { classify.transport.Native, image.Native, mcp.Native, session.Native, config.Yaml, render.markdown.Parser, agents.profile.Native, std.sys.Threads, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     // Startup still pins the agent and its exact workspace/tool ceiling.
     // A user model switch or committed refusal handover may select another route.
@@ -210,7 +210,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
     out.flags.shell = tools.ShellAllow { patterns: profile.run.shell_allow.clone(), scripts: profile.run.shell_scripts.clone() }
     out.flags.shell_classify_all = tools.classify_all_shell(profile.cfg.profiles.settings_json)
     out.flags.tool_output_chars = llm.engine.tool_output_limit(profile.cfg.profiles.settings_json)
-    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
     let active_chat = exec_chat.clone()
     let lifecycle_ctx: Option<app.serve.childlifecycle.LifecycleContext> = if profile.managed_children && !profile.spawn {
@@ -233,8 +233,14 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
     } else { .None }
     let base = app.serve.sessions.open_provider(profile.cfg,path,active_chat,watcher,mut out)?
     defer { let _ = image.Native.provider_finish_turn() }
+    let _ = app.serve.sessions.ensure_turn_started(mut chat, input, slot, profile.cfg, mut start_ctx, mut out)?
+    if std.mem.replace<Option<app.serve.childlifecycle.LifecycleContext>>(mut lifecycle_ctx, .None) is .Some(ctx) {
+        if ctx.request.parent_session.is_empty() { ctx.request.parent_session = chat.id.clone() }
+        lifecycle_ctx = .Some(move ctx)
+    }
     let handover = llm.engine.RefusalHandover.new(profile.cfg,path)
     out.web_agent = true
+    let seg_ordinal: i64 = 0
     loop {
         let wire = request(prepared.history,app.serve.sessions.model_selector(active_chat),defs,prepared.users.view_of())?
         let wire = if effective_mcp_defs.is_empty() || effective_mcp_defs == "[]" { move wire } else { mcp.mcp_body(wire, effective_mcp_defs)? }
@@ -249,7 +255,7 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
                 let .Some(refusal) = out.refused else { return .Err(message.clone()) }
                 let .Some(route) = handover.route(watcher,refusal,active_chat.provider,app.serve.sessions.model_selector(active_chat),base)? else { return .Err(message.clone()) }
                 pending_swap = .None
-                let _ = app.serve.sessions.commit_handover(mut chat,input,slot,profile.cfg,route,rounds.view_of(),mut out)?
+                let _ = app.serve.sessions.persist_handover_switch(mut chat,slot,profile.cfg,route,mut out)?
                 active_chat = chat.clone()
                 if std.mem.replace<Option<app.serve.childlifecycle.LifecycleContext>>(mut lifecycle_ctx, .None) is .Some(ctx) {
                     ctx.request.parent_provider = active_chat.provider.clone()
@@ -264,7 +270,16 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
         // Match Go's refreshResponseTimeout: each completed LLM response starts a fresh window.
         out.start = std.sys.Clock.now()
         if reply.finish_reason == "stop" && reply.tool_calls.is_empty() && app.serve.modelswap.answers(reply.content, 0) {
-            let _ = app.serve.sessions.commit_answered_switch(mut chat,active_chat,input,slot,profile.cfg,rounds.view_of(),mut pending_swap,mut out)?
+            let _ = round_check(watcher, mut out)?
+            let _ = app.serve.sessions.persist_assistant_reply(mut chat,active_chat,slot,profile.cfg,reply.content,seg_ordinal,mut pending_swap,mut out)?
+            seg_ordinal += 1
+            let more = app.serve.sessions.drain_and_persist_steering(mut chat, mut out)?
+            if !more.is_empty() && rounds.len() < limit {
+                prepared.history.push_text("assistant", reply.content)
+                for s in more { prepared.history.push_text("user", s.text) }
+                if !next_segment(mut out) { return .Err("cannot advance web agent response") }
+                continue
+            }
             // app.ask.receive has already emitted each complete text delta live.
             return .Ok(TurnResult { answer: reply.content.clone(), rounds: move rounds })
         }
@@ -378,12 +393,12 @@ needs { classify.transport.Native, image.Native, mcp.Native, session.Native, con
         // call ID in the next native provider POST, never in a fake answer.
         let round = HistoryRound { content: reply.content.clone(), pairs: move pairs }
         history_round(mut prepared.history,round)
-        rounds.push(move round)
-        // Go cd0a17b94: commit a pending model switch as soon as the target's
-        // first reply/tool call is saved, before any later tool round runs.
-        if app.serve.modelswap.answers(reply.content, calls.len()) {
-            let _ = app.serve.sessions.commit_answered_switch(mut chat,active_chat,input,slot,profile.cfg,rounds.view_of(),mut pending_swap,mut out)?
-        }
+        rounds.push(round.clone())
+        let _ = round_check(watcher, mut out)?
+        let _ = app.serve.sessions.persist_tool_round(mut chat,active_chat,slot,profile.cfg,round,rounds.view_of(),seg_ordinal,mut pending_swap,mut out)?
+        seg_ordinal += 1
+        let more = app.serve.sessions.drain_and_persist_steering(mut chat, mut out)?
+        for s in more { prepared.history.push_text("user", s.text) }
         if !next_segment(mut out) { return .Err("cannot advance web agent response") }
     }
 }

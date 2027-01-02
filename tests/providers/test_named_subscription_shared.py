@@ -256,6 +256,7 @@ def web_journey(fx):
                 fx.take(WEB, posted=False)
                 fx.grants[WEB.name] = WEB.allowed
                 fx.revision += 1
+                history.append(('user', 'Do not send after revocation.'))
             fx.replies.append((WEB, resp(reply)))
             with post(prompt, provider=WEB.name if previous else None) as response:
                 done = finish(events(response), 'response.completed')

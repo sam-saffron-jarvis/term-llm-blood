@@ -202,6 +202,7 @@ def web_journey(fx):
                 fx.no_secrets(json.dumps(denied))
                 fx.take(inference=False)
                 fx.granted, fx.revision = fx.allowed[:], fx.revision + 1
+                history.append(('user', 'Do not send this turn after revocation.'))
 
             fx.replies.append(resp(reply))
             with post(prompt, {} if previous else None) as response:

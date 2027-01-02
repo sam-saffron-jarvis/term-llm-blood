@@ -1,0 +1,608 @@
+namespace app.serve.sessions
+
+// Interrupt, steer, and queued/unsent message handling for serve web turns.
+// Mirrors Go internal/app/serve/serve_handlers.go (handleSessionInterrupt,
+// handleSessionSteeringCancel), serve_stop.go (handleSessionStop),
+// wire/unsent.go (UnsentSteering), and session/sqlite_pending_steering.go.
+
+pub struct QueuedSteering {
+    pub id: str,
+    pub text: str,
+    pub consumed: bool = false,
+}
+
+pub struct SteeringRecord {
+    pub id: str,
+    pub text: str,
+    pub action: str,
+}
+
+priv struct InterruptInput {
+    message: str = "",
+    delivery: str = "",
+    client_message_id: str = "",
+    steering_id: str = "",
+    expected_response_id: str = "",
+    expected_run_epoch: i64 = 0,
+}
+
+priv struct StopInput {
+    expected_response_id: str = "",
+    expected_run_epoch: i64 = 0,
+}
+
+priv fn steering_classify_immediate(msg: str) -> str {
+    let norm = std.text.lower(msg.trim())
+    if norm == "/stop" || norm == "/cancel" { "cancel" } else { "steer" }
+}
+
+priv fn parse_content_text(val: std.json.Cursor) -> Result<str, str> fails { std.json.Bad } {
+    match val.kind()? {
+        .Null => .Ok(""),
+        .Str => .Ok(val.as_str()?.trim().clone()),
+        .Array => {
+            let out = ""
+            let cur = val.clone()
+            while (cur.next_elem()?) is .Some(item) {
+                if item.kind()? != .Object { continue }
+                let part_text = match item.opt_field("text")? {
+                    .Some(t) => if t.kind()? == .Str { t.as_str()?.clone() } else { "" },
+                    _ => "",
+                }
+                if !part_text.is_empty() {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push(part_text)
+                }
+            }
+            .Ok(out.trim().clone())
+        },
+        _ => .Err("invalid content field"),
+    }
+}
+
+priv fn parse_interrupt_body(body: str) -> Result<InterruptInput, str> fails { std.json.Bad } {
+    if body.trim().is_empty() { return .Err("request body is empty") }
+    let docs = std.json.Cursor.new(body)
+    let .Some(doc) = docs.next_doc()? else { return .Err("request body is empty") }
+    if !docs.at_end() { return .Err("invalid trailing JSON data") }
+    if doc.kind()? != .Object { return .Err("request body must be a JSON object") }
+    let out = InterruptInput {}
+    let content_text = ""
+    while (doc.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let val = field.value
+        match key {
+            "message" => { if val.kind()? != .Null { out.message = val.as_str()?.trim().clone() } },
+            "content" => {
+                match parse_content_text(val)? {
+                    .Ok(v) => content_text = move v,
+                    .Err(e) => return .Err(e),
+                }
+            },
+            "delivery" => { if val.kind()? != .Null { out.delivery = std.text.lower(val.as_str()?.trim()) } },
+            "client_message_id" => { if val.kind()? != .Null { out.client_message_id = val.as_str()?.trim().clone() } },
+            "steering_id" | "interjection_id" => { if val.kind()? != .Null { out.steering_id = val.as_str()?.trim().clone() } },
+            "expected_response_id" => { if val.kind()? != .Null { out.expected_response_id = val.as_str()?.trim().clone() } },
+            "expected_run_epoch" => { if val.kind()? != .Null { out.expected_run_epoch = val.as_i64()? } },
+            _ => {},
+        }
+    }
+    if out.message.is_empty() && !content_text.is_empty() {
+        out.message = move content_text
+    }
+    .Ok(move out)
+}
+
+priv fn parse_stop_body(body: str) -> Result<StopInput, str> fails { std.json.Bad } {
+    if body.trim().is_empty() { return .Ok(StopInput {}) }
+    let docs = std.json.Cursor.new(body)
+    let .Some(doc) = docs.next_doc()? else { return .Ok(StopInput {}) }
+    if !docs.at_end() { return .Err("invalid trailing JSON data") }
+    if doc.kind()? != .Object { return .Err("request body must be a JSON object") }
+    let out = StopInput {}
+    while (doc.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let val = field.value
+        match key {
+            "expected_response_id" => { if val.kind()? != .Null { out.expected_response_id = val.as_str()?.trim().clone() } },
+            "expected_run_epoch" => { if val.kind()? != .Null { out.expected_run_epoch = val.as_i64()? } },
+            "rush_id" => {},
+            _ => {},
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn query_param_str(query: str, wanted: str) -> str {
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let cut = pair.find("=") ?? pair.len()
+        let raw_k = pair[0..cut]
+        let raw_v = if cut == pair.len() { "" } else { pair[cut + 1..] }
+        let .Ok(k) = mcp.manage_url_unescape(raw_k.clone(), false) else { continue }
+        if k != wanted { continue }
+        let .Ok(v) = mcp.manage_url_unescape(raw_v.clone(), false) else { return "" }
+        return move v
+    }
+    ""
+}
+
+priv fn parse_positive_i64(raw: str) -> Option<i64> {
+    if raw.is_empty() { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let v = std.text.parse_i64(raw) catch { _ => return .None }
+    if v > 0 { .Some(v) } else { .None }
+}
+
+priv fn go_steering_message_json(id: str, text: str) -> str {
+    "{\"Role\":\"user\",\"Parts\":[{\"Type\":\"text\",\"Text\":${std.json.encode(text)}}],\"ClientMessageID\":${std.json.encode(id)}}"
+}
+
+/// On server startup, promote any leftover active-queued steering rows
+/// (`owner_kind = ''`) from a crashed/restarted process to `'unsent'` so the
+/// browser can recover or discard them cleanly. Another server may share this
+/// database, so a session whose run still holds a live lease is left alone.
+pub fn recover_orphaned_steering() needs { image.Native } {
+    let _ = sql_exec(true, [SqlStmt {
+        sql: "UPDATE main.session_pending_steering SET owner_kind = 'unsent', owner_id = '', owner_fence = 0 WHERE owner_kind = '' AND NOT EXISTS(SELECT 1 FROM main.serve_response_lifecycle l WHERE l.session_id = main.session_pending_steering.session_id AND l.state = 'running' AND l.lease_expires_at + $RESPONSE_RUN_ORPHAN_GRACE_MS > $SQL_NOW_MS)",
+        params_json: "[]",
+    }])
+}
+
+/// Park any unconsumed queued steering for a session as `'unsent'` (on Stop or failure).
+pub fn steering_park_unsent(sid: str) needs { image.Native } {
+    if sid.is_empty() { return }
+    let _ = sql_exec(true, [SqlStmt {
+        sql: "UPDATE main.session_pending_steering SET owner_kind = 'unsent', owner_id = '', owner_fence = 0 WHERE session_id = ?1 AND owner_kind = ''",
+        params_json: "[${std.json.encode(sid)}]",
+    }])
+}
+
+priv fn steering_persist_queued(sid: str, id: str, text: str) -> Result<bool, str> needs { image.Native } {
+    if sid.is_empty() || id.is_empty() { return .Err("missing session or steering id") }
+    let msg_json = go_steering_message_json(id, text)
+    let sid_j = std.json.encode(sid)
+    let id_j = std.json.encode(id)
+    let msg_j = std.json.encode(msg_json)
+    let txt_j = std.json.encode(text)
+    let batch = sql_exec(true, [
+        SqlStmt {
+            sql: "INSERT INTO main.session_steering_sequence(session_id, sequence) SELECT id, 1 FROM main.sessions WHERE id = ?1 ON CONFLICT(session_id) DO UPDATE SET sequence = sequence + 1",
+            params_json: "[$sid_j]",
+        },
+        SqlStmt {
+            sql: "INSERT OR IGNORE INTO main.session_pending_steering(session_id, id, message, display_text, attachment_summary, acceptance_sequence, origin, owner_kind) SELECT ?1, ?2, ?3, ?4, '', sequence, 'user', '' FROM main.session_steering_sequence WHERE session_id = ?1",
+            params_json: "[$sid_j,$id_j,$msg_j,$txt_j]",
+        },
+    ])?
+    if batch.results.len() < 2 || batch.results[0].changes < 1 {
+        return .Err("session does not exist for queued steering")
+    }
+    .Ok(true)
+}
+
+priv fn steering_delete_queued(sid: str, id: str) -> bool needs { image.Native } {
+    if sid.is_empty() || id.is_empty() { return false }
+    match sql_exec(true, [SqlStmt {
+        sql: "DELETE FROM main.session_pending_steering WHERE session_id = ?1 AND id = ?2 AND owner_kind = ''",
+        params_json: "[${std.json.encode(sid)},${std.json.encode(id)}]",
+    }]) {
+        .Ok(b) => !b.results.is_empty() && b.results[0].changes > 0,
+        .Err(_) => false,
+    }
+}
+
+priv fn extract_steering_text(message_json: str, display_text: str) -> str {
+    if !display_text.is_empty() { return display_text.clone() }
+    try {
+        let doc = std.json.Cursor.new(message_json)
+        let .Some(parts) = doc.opt_field("Parts")? else { return "" }
+        let out = ""
+        let cur = parts.clone()
+        while (cur.next_elem()?) is .Some(part) {
+            if sql_row_str(part, "Type") == "text" {
+                let t = sql_row_str(part, "Text")
+                if !t.is_empty() {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push(t)
+                }
+            }
+        }
+        out
+    } catch { _ => "" }
+}
+
+priv fn steering_item_json(id: str, text: str, origin: str, status: str) -> str {
+    "{\"id\":${std.json.encode(id)},\"text\":${std.json.encode(text)},\"origin\":${std.json.encode(origin)},\"status\":${std.json.encode(status)}}"
+}
+
+/// Build `(pending_steering_json, unsent_steering_json, can_steer)` for `/v1/sessions/:id/state`.
+pub fn steering_state_json(sid: str, active: Option<Run>) -> (str, str, bool) needs { image.Native } {
+    let pending = "["
+    let p_count: u64 = 0
+    let unsent = "["
+    let u_count: u64 = 0
+    let seen_pending: Set<str> = Set.new()
+    if !sid.is_empty() {
+        if sql_exec(false, [SqlStmt {
+            sql: "SELECT id, COALESCE(display_text,'') AS display_text, COALESCE(message,'') AS message, COALESCE(origin,'user') AS origin, COALESCE(owner_kind,'') AS owner_kind FROM main.session_pending_steering WHERE session_id = ?1 AND owner_kind IN ('', 'unsent') ORDER BY acceptance_sequence ASC",
+            params_json: "[${std.json.encode(sid)}]",
+        }]) is .Ok(batch) && !batch.results.is_empty() {
+            try {
+                let rows = std.json.Cursor.new(batch.results[0].rows_json)
+                while (rows.next_elem()?) is .Some(row) {
+                    let id = sql_row_str(row, "id")
+                    let text = extract_steering_text(sql_row_str(row, "message"), sql_row_str(row, "display_text"))
+                    let origin = sql_row_str(row, "origin")
+                    let owner = sql_row_str(row, "owner_kind")
+                    if owner == "unsent" {
+                        if u_count > 0 { unsent.push(",") }
+                        unsent.push(steering_item_json(id, text, origin, "unsent"))
+                        u_count += 1
+                    } else if owner.is_empty() {
+                        let _ = seen_pending.insert(id.clone())
+                        if p_count > 0 { pending.push(",") }
+                        pending.push(steering_item_json(id, text, origin, "queued"))
+                        p_count += 1
+                    }
+                }
+            } catch { _ => {} }
+        }
+    }
+    let can_steer = false
+    if active is .Some(run) && run.slot.id == sid && run.status == "in_progress" && !run.cancelled_requested {
+        can_steer = run.can_steer
+        for item in run.pending_steering {
+            if item.consumed || seen_pending.contains(item.id) { continue }
+            let _ = seen_pending.insert(item.id.clone())
+            if p_count > 0 { pending.push(",") }
+            pending.push(steering_item_json(item.id, item.text, "user", "queued"))
+            p_count += 1
+        }
+    }
+    pending.push("]")
+    unsent.push("]")
+    (move pending, move unsent, can_steer)
+}
+
+priv fn steering_run_matches(run: Run, sid: str) -> bool {
+    let number = run.slot.number
+    run.slot.id == sid || sid == "$number"
+}
+
+priv fn owner_conflict_body(current_rid: str) -> str {
+    "{\"error\":{\"type\":\"response_owner_conflict\",\"message\":\"the active response changed\"},\"current_response_id\":${std.json.encode(current_rid)}}"
+}
+
+priv fn generate_steering_id(run: Run) -> str {
+    let n = run.steering_history.len() + 1
+    "steer_${run.slot.response}_$n"
+}
+
+pub fn steering_handle_interrupt(req: app.serve.Request, sid: str, canonical: bool, mut runs: Runs) -> (u64, str, str)
+needs { image.Native } {
+    if req.method != "POST" {
+        return (405, "POST", openai_error("invalid_request_error", "method not allowed"))
+    }
+    if !is_json_content_type(req.content_type) {
+        return (415, "", openai_error("invalid_request_error", "Content-Type must be application/json"))
+    }
+    let parsed = match (parse_interrupt_body(req.body) catch { _ => .Err("invalid JSON body") }) {
+        .Ok(v) => move v,
+        .Err(e) => return (400, "", openai_error("invalid_request_error", e)),
+    }
+    if canonical {
+        if parsed.expected_response_id.is_empty() || parsed.expected_run_epoch <= 0 ||
+            (parsed.steering_id.is_empty() && parsed.client_message_id.is_empty()) {
+            return (400, "", openai_error("invalid_request_error", "message ID, expected_response_id and positive expected_run_epoch are required"))
+        }
+        if !parsed.delivery.is_empty() && parsed.delivery != "steer" {
+            return (400, "", openai_error("invalid_request_error", "canonical steering requires steer delivery"))
+        }
+        parsed.delivery = "steer"
+    }
+    let delivery = if parsed.delivery.is_empty() { "auto" } else { parsed.delivery.clone() }
+    if delivery != "auto" && delivery != "steer" {
+        return (400, "", openai_error("invalid_request_error", "unsupported interrupt delivery \"$delivery\""))
+    }
+    if parsed.message.is_empty() {
+        return (400, "", openai_error("invalid_request_error", "message or content is required"))
+    }
+
+    let current_rid = if runs.active is .Some(run) && steering_run_matches(run, sid) && run.status == "in_progress" {
+        run.slot.response.clone()
+    } else { "" }
+
+    if !parsed.expected_response_id.is_empty() && parsed.expected_response_id != current_rid {
+        return (409, "", owner_conflict_body(current_rid))
+    }
+    if parsed.expected_run_epoch > 0 && (current_rid.is_empty() || parsed.expected_run_epoch != 1) {
+        return (409, "", owner_conflict_body(current_rid))
+    }
+
+    let active_opt = std.mem.replace<Option<Run>>(mut runs.active, .None)
+    let .Some(run) = move active_opt else {
+        return (409, "", openai_error("conflict_error", "session has no active stream"))
+    }
+    if !steering_run_matches(run, sid) || run.status != "in_progress" {
+        runs.active = .Some(move run)
+        return (409, "", openai_error("conflict_error", "session has no active stream"))
+    }
+
+    let canonical_sid = run.slot.id.clone()
+    let rid = run.slot.response.clone()
+    let cid = if !parsed.client_message_id.is_empty() {
+        parsed.client_message_id.clone()
+    } else if !parsed.steering_id.is_empty() {
+        parsed.steering_id.clone()
+    } else {
+        generate_steering_id(run)
+    }
+
+    // Deduplication / replay check for repeated steering_id/client_message_id.
+    for rec in run.steering_history {
+        if rec.id == cid {
+            if rec.text != parsed.message {
+                runs.active = .Some(move run)
+                return (409, "", openai_error("conflict_error", "steering id \"$cid\" was already used for different content"))
+            }
+            let act = rec.action.clone()
+            runs.active = .Some(move run)
+            return (200, "", "{\"action\":${std.json.encode(act)},\"replayed\":true,\"steering_id\":${std.json.encode(parsed.steering_id)},\"current_response_id\":${std.json.encode(rid)}}")
+        }
+    }
+
+    let action = if delivery == "auto" { steering_classify_immediate(parsed.message) } else { "steer" }
+    if action == "cancel" {
+        steering_park_unsent(canonical_sid)
+        run.pending_steering.clear()
+        run.cancelled_requested = true
+        run.steering_history.push(SteeringRecord { id: cid.clone(), text: parsed.message.clone(), action: "cancel" })
+        runs.active = .Some(move run)
+        return (200, "", "{\"action\":\"cancel\",\"replayed\":false,\"steering_id\":${std.json.encode(parsed.steering_id)},\"current_response_id\":${std.json.encode(rid)}}")
+    }
+
+    if !run.can_steer {
+        runs.active = .Some(move run)
+        return (409, "", openai_error("conflict_error", "active response cannot accept steering"))
+    }
+
+    if steering_persist_queued(canonical_sid, cid, parsed.message) is .Err(_) {
+        runs.active = .Some(move run)
+        return (500, "", openai_error("server_error", "could not persist queued steering"))
+    }
+    run.pending_steering.push(QueuedSteering { id: cid.clone(), text: parsed.message.clone(), consumed: false })
+    run.steering_history.push(SteeringRecord { id: cid.clone(), text: parsed.message.clone(), action: "steer" })
+    let rid_j = std.json.encode(rid)
+    let cid_j = std.json.encode(cid)
+    let txt_j = std.json.encode(parsed.message)
+    publish(mut run, web_frame("response.steering.queued", web_seq(run), "{\"response_id\":$rid_j,\"text\":$txt_j,\"client_message_id\":$cid_j,\"steering_id\":$cid_j,\"status\":\"queued\"}"))
+    runs.active = .Some(move run)
+    (200, "", "{\"action\":\"steer\",\"replayed\":false,\"steering_id\":${std.json.encode(parsed.steering_id)},\"current_response_id\":$rid_j}")
+}
+
+pub fn steering_handle_cancel(req: app.serve.Request, sid: str, steering_id: str, canonical: bool, mut runs: Runs) -> (u64, str, str)
+needs { image.Native } {
+    if req.method != "DELETE" && req.method != "POST" {
+        return (405, "DELETE, POST", openai_error("invalid_request_error", "method not allowed"))
+    }
+    let clean_id = steering_id.trim().clone()
+    if clean_id.is_empty() {
+        return (400, "", openai_error("invalid_request_error", "steering id is required"))
+    }
+    let active_matches = runs.active is .Some(r) && steering_run_matches(r, sid) && r.status == "in_progress"
+    if canonical && active_matches {
+        let exp_rid = query_param_str(req.query, "expected_response_id")
+        let exp_epoch = parse_positive_i64(query_param_str(req.query, "expected_run_epoch"))
+        if exp_rid.is_empty() || exp_epoch.is_none() {
+            return (400, "", openai_error("invalid_request_error", "expected response and positive run epoch are required"))
+        }
+        let active_rid = if runs.active is .Some(r) { r.slot.response.clone() } else { "" }
+        if exp_rid != active_rid || (exp_epoch ?? 0) != 1 {
+            return (409, "", owner_conflict_body(active_rid))
+        }
+    }
+
+    let removed = false
+    let canonical_sid = sid.clone()
+    if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
+        if steering_run_matches(run, sid) {
+            canonical_sid = run.slot.id.clone()
+            let kept: Vec<QueuedSteering> = []
+            for item in run.pending_steering {
+                if !removed && item.id == clean_id && !item.consumed {
+                    removed = true
+                } else {
+                    kept.push(item.clone())
+                }
+            }
+            run.pending_steering = move kept
+        }
+        runs.active = .Some(move run)
+    } else if bootstrap_chat(sid, .None, true) is .Some(chat) {
+        canonical_sid = chat.id.clone()
+    }
+    if steering_delete_queued(canonical_sid, clean_id) {
+        removed = true
+    }
+    if !removed {
+        return (409, "", openai_error("conflict_error", "steering is not queued or has already been committed"))
+    }
+    (200, "", "{\"cancelled\":true,\"steering_id\":${std.json.encode(clean_id)}}")
+}
+
+pub fn steering_handle_stop(req: app.serve.Request, sid: str, mut runs: Runs) -> (u64, str, str)
+needs { image.Native } {
+    if req.method != "POST" {
+        return (405, "POST", openai_error("invalid_request_error", "POST required"))
+    }
+    if !is_json_content_type(req.content_type) {
+        return (400, "", openai_error("invalid_request_error", "provide the source response and run epoch or an empty idle stop"))
+    }
+    let parsed = match (parse_stop_body(req.body) catch { _ => .Err("invalid JSON") }) {
+        .Ok(v) => move v,
+        .Err(_) => return (400, "", openai_error("invalid_request_error", "provide the source response and run epoch or an empty idle stop")),
+    }
+    let has_target = !parsed.expected_response_id.is_empty() || parsed.expected_run_epoch != 0
+    if has_target && (parsed.expected_response_id.is_empty() || parsed.expected_run_epoch <= 0) {
+        return (400, "", openai_error("invalid_request_error", "provide the source response and run epoch or an empty idle stop"))
+    }
+
+    if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
+        if steering_run_matches(run, sid) && run.status == "in_progress" {
+            let rid = run.slot.response.clone()
+            if has_target && (parsed.expected_response_id != rid || parsed.expected_run_epoch != 1) {
+                runs.active = .Some(move run)
+                return (409, "", owner_conflict_body(rid))
+            }
+            steering_park_unsent(run.slot.id)
+            run.pending_steering.clear()
+            run.cancelled_requested = true
+            runs.active = .Some(move run)
+            return (200, "", "{\"id\":${std.json.encode(rid)},\"object\":\"response.cancel\",\"status\":\"cancelling\",\"replayed\":false}")
+        }
+        runs.active = .Some(move run)
+    }
+
+    if has_target {
+        return (409, "", owner_conflict_body(""))
+    }
+    let canonical_sid = if bootstrap_chat(sid, .None, true) is .Some(c) { c.id.clone() } else { sid.clone() }
+    steering_park_unsent(canonical_sid)
+    (200, "", "{\"id\":\"\",\"object\":\"response.cancel\",\"status\":\"cancelling\",\"replayed\":false}")
+}
+
+pub fn steering_handle_unsent(req: app.serve.Request, sid: str, steering_id: str) -> (u64, str, str)
+needs { image.Native } {
+    if req.method != "GET" && req.method != "DELETE" {
+        return (405, "GET, DELETE", openai_error("invalid_request_error", "GET or DELETE required"))
+    }
+    let clean_id = steering_id.trim().clone()
+    if clean_id.is_empty() {
+        return (404, "", openai_error("not_found_error", "Not found"))
+    }
+    let canonical_sid = if bootstrap_chat(sid, .None, true) is .Some(c) { c.id.clone() } else { sid.clone() }
+    if req.method == "DELETE" {
+        match sql_exec(true, [SqlStmt {
+            sql: "DELETE FROM main.session_pending_steering WHERE session_id = ?1 AND id = ?2 AND owner_kind = 'unsent'",
+            params_json: "[${std.json.encode(canonical_sid)},${std.json.encode(clean_id)}]",
+        }]) {
+            .Ok(b) if !b.results.is_empty() && b.results[0].changes > 0 => return (200, "", "{\"discarded\":true}"),
+            .Ok(_) => return (404, "", openai_error("not_found_error", "Not found")),
+            .Err(_) => return (500, "", openai_error("server_error", "could not discard unsent guidance")),
+        }
+    }
+    match sql_exec(false, [SqlStmt {
+        sql: "SELECT COALESCE(display_text,'') AS display_text, COALESCE(message,'') AS message FROM main.session_pending_steering WHERE session_id = ?1 AND id = ?2 AND owner_kind = 'unsent' LIMIT 1",
+        params_json: "[${std.json.encode(canonical_sid)},${std.json.encode(clean_id)}]",
+    }]) {
+        .Ok(b) if !b.results.is_empty() => {
+            try {
+                let rows = std.json.Cursor.new(b.results[0].rows_json)
+                let .Some(row) = rows.next_elem()? else { return (404, "", openai_error("not_found_error", "Not found")) }
+                let text = extract_steering_text(sql_row_str(row, "message"), sql_row_str(row, "display_text"))
+                let txt_j = std.json.encode(text)
+                return (200, "", "{\"text\":$txt_j,\"content\":[{\"type\":\"input_text\",\"text\":$txt_j}]}")
+            } catch { _ => return (500, "", openai_error("server_error", "could not load unsent guidance")) }
+        },
+        .Ok(_) => (404, "", openai_error("not_found_error", "Not found")),
+        .Err(_) => (500, "", openai_error("server_error", "could not load unsent guidance")),
+    }
+}
+
+/// Dispatch any steering/interrupt/stop/unsent session route. Returns `.None` if
+/// the path is not a steering route.
+pub fn steering_route(req: app.serve.Request, mut runs: Runs) -> Option<(u64, str, str)>
+needs { image.Native } {
+    if !req.path.starts_with("/v1/sessions/") { return .None }
+    let rest = req.path[13..]
+    let cut = rest.find("/") ?? return .None
+    let sid = rest[0..cut]
+    if sid.is_empty() { return .None }
+    let suffix = rest[cut + 1..]
+    if suffix == "interrupt" {
+        return .Some(steering_handle_interrupt(req, sid, false, mut runs))
+    }
+    if suffix == "steering" {
+        return .Some(steering_handle_interrupt(req, sid, true, mut runs))
+    }
+    if suffix == "stop" {
+        return .Some(steering_handle_stop(req, sid, mut runs))
+    }
+    if suffix.starts_with("steering/unsent/") {
+        let uid = suffix[16..]
+        if uid.is_empty() || uid.contains("/") { return .None }
+        return .Some(steering_handle_unsent(req, sid, uid))
+    }
+    if suffix.starts_with("steering/") {
+        let tail = suffix[9..]
+        let id = if (try tail.strip_suffix("/cancel")) is .Ok(v) { v } else { tail }
+        if id.is_empty() || id.contains("/") { return .None }
+        return .Some(steering_handle_cancel(req, sid, id, true, mut runs))
+    }
+    if suffix.starts_with("interjections/") {
+        let tail = suffix[14..]
+        let id = if (try tail.strip_suffix("/cancel")) is .Ok(v) { v } else { tail }
+        if id.is_empty() || id.contains("/") { return .None }
+        return .Some(steering_handle_cancel(req, sid, id, false, mut runs))
+    }
+    .None
+}
+
+/// Atomically claim and persist all queued steering messages at a legal turn
+/// boundary (right after saving a finished assistant reply or tool round).
+/// Guidance leaves `session_pending_steering` in the same SQLite transaction
+/// that saves it as a `user` row in `main.messages`; any SQL error fails the
+/// call without clearing queued state.
+pub fn drain_and_persist_steering(mut chat: Chat, mut out: app.ask.Output) -> Result<Vec<QueuedSteering>, str>
+needs { image.Native, std.sys.Clock } {
+    let items: Vec<QueuedSteering> = []
+    let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
+    let .Some(runs) = move ledger else { return .Ok(items) }
+    if runs.active is .Some(run) {
+        if !run.cancelled_requested {
+            for item in run.pending_steering {
+                if !item.consumed { items.push(item.clone()) }
+            }
+        }
+    }
+    out.web_runs = .Some(move runs)
+    if items.is_empty() { return .Ok(items) }
+
+    // Atomic SQLite transaction: DELETE from session_pending_steering + INSERT into messages + UPDATE sessions.
+    let _ = persist_and_claim_steerings(mut chat, items.view_of())?
+
+    // Only after the DB transaction commits: mark consumed, clear queue, and emit SSE events.
+    let ledger2 = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
+    if (move ledger2) is .Some(runs2) {
+        if std.mem.replace<Option<Run>>(mut runs2.active, .None) is .Some(run) {
+            let rid_j = std.json.encode(run.slot.response)
+            for item in items {
+                let cid_j = std.json.encode(item.id)
+                let txt_j = std.json.encode(item.text)
+                publish(mut run, web_frame("response.steering", web_seq(run), "{\"response_id\":$rid_j,\"text\":$txt_j,\"client_message_id\":$cid_j,\"status\":\"committed\"}"))
+            }
+            run.pending_steering.clear()
+            runs2.active = .Some(move run)
+        }
+        out.web_runs = .Some(move runs2)
+    }
+    .Ok(move items)
+}
+
+test "steering_classify_immediate matches Go heuristic for /stop and /cancel" {
+    assert steering_classify_immediate("/stop") == "cancel"
+    assert steering_classify_immediate("  /CANCEL \n") == "cancel"
+    assert steering_classify_immediate("please also check tests") == "steer"
+    assert steering_classify_immediate("") == "steer"
+}
+
+test "parse_interrupt_body accepts message and content array formats" {
+    let p1 = parse_interrupt_body(r#"{"message":"focus on tests","delivery":"steer","steering_id":"s1","expected_response_id":"resp_1","expected_run_epoch":1}"#) catch { _ => .Err("bad") }
+    assert p1 is .Ok(v) && v.message == "focus on tests" && v.delivery == "steer" && v.steering_id == "s1" && v.expected_run_epoch == 1
+    let p2 = parse_interrupt_body(r#"{"content":[{"type":"input_text","text":"part one"},{"type":"input_text","text":"part two"}]}"#) catch { _ => .Err("bad") }
+    assert p2 is .Ok(v) && v.message == "part one\npart two"
+}

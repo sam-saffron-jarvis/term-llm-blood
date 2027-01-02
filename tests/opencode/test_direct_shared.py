@@ -215,16 +215,19 @@ def check_web(f, port):
             f.config.write_text(config.replace('/v1', '/trap').replace(KEY, 'synthetic-trap-key')
                                 .replace(f'[{MODEL}]', '[blocked]'), encoding='utf-8')
             # Fail an intervening lookup. That turn must neither fall back nor
-            # be committed; the next request still uses the original snapshot
-            # and previous_response_id, with no failed prompt in its history.
+            # reach inference; matching Go's incremental persistence, the user
+            # message with its own client_message_id stays in history while the
+            # next request still uses the original snapshot and previous_response_id.
             f.catalog_status = 503
-            status, _, failed = post(port, payload('Do not retain this failed turn.'), sid=sid)
+            failed_prompt = 'Do not retain this failed turn.'
+            status, _, failed = post(port, payload(failed_prompt), sid=sid)
             assert status == 200 and b'event: response.failed' in failed
             assert b'event: response.completed' not in failed
             assert [(r['method'], r['path']) for r in f.requests] == [('GET', '/v1/models')]
             assert f.requests[0]['headers']['authorization'] == 'Bearer ' + KEY and not f.posts
             f.requests.clear()
             f.catalog_status = 200
+            history.append(('user', failed_prompt))
 
     f.turns = [call('read_file', {'path': TARGET})]
     status, _, raw = post(port, payload('Reject unsolicited tools.'), sid=sid)

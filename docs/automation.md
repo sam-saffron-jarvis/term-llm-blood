@@ -79,7 +79,8 @@ Reload the same chat URL (`/chat/chat/N` with the example mount) to reattach to 
 
 1. `GET /v1/sessions?selected_only=1&include_transcript=1&include_widget_status=1&selected_session=N` resolves the page number to `selected_session.id`.
 2. `GET /v1/sessions/{sid}/state` returns `active_response_id`. `GET /v1/responses/{rid}` returns status and a checkpoint; `GET /v1/responses/{rid}/events?after=N` replays events after the given sequence, then follows live. On a replay `409`, fetch a fresh checkpoint.
-3. To stop instead of reattaching, `POST /v1/responses/{rid}/cancel` with an empty body or `{}`. This prevents dispatch of an undecided operation; it cannot undo an operation already performed.
+3. To stop instead of reattaching, `POST /v1/responses/{rid}/cancel` with an empty body or `{}` (or `POST /v1/sessions/{sid}/stop` with `expected_response_id` and `expected_run_epoch`). This prevents dispatch of an undecided operation; it cannot undo an operation already performed.
+4. While a turn is running, `POST /v1/sessions/{sid}/steering` (or `/interrupt`) queues guidance to inject at the next tool or reply boundary (`DELETE /v1/sessions/{sid}/steering/{id}` cancels before delivery; `/stop` or `/cancel` via `/interrupt` stops the turn). Unconsumed queued guidance is parked as `unsent_steering` in `/state` on Stop, failure, or server restart and can be fetched or discarded via `GET`/`DELETE /v1/sessions/{sid}/steering/unsent/{id}`.
 
 A configured Web Responses refusal handover writes the input, model-switch marker
 and new session identity before sending to the replacement. A user-requested model

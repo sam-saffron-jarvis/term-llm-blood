@@ -22,7 +22,7 @@ pub fn open_store(persist: bool, profile: Option<app.serve.webagents.Profile>, s
     storage(0,if persist { "disk" } else { "" },1) == "ok"
 }
 
-priv fn skill_activation_text(parts_json: str, text_content: str) -> Option<str> {
+pub fn skill_activation_text(parts_json: str, text_content: str) -> Option<str> {
     if parts_json.is_empty() { return .None }
     let has_skill = false
     let part_text = ""
@@ -48,102 +48,356 @@ priv fn skill_activation_text(parts_json: str, text_content: str) -> Option<str>
     .None
 }
 
-priv fn load_turn_skills(mut chat: Chat) needs { image.Native } {
-    if chat.id.is_empty() || chat.turns.is_empty() { return }
-    let prefix = "blood.web.skill.${chat.id}."
-    let batch = match sql_exec(false, [
-        SqlStmt {
-            sql: "SELECT role, COALESCE(text_content,'') AS text_content, COALESCE(parts,'') AS parts FROM main.messages WHERE session_id = ?1 AND sequence >= COALESCE((SELECT compaction_seq FROM main.sessions WHERE id = ?1), 0) AND COALESCE(compaction_tail, 0) = 0 AND role IN ('user', 'developer') ORDER BY sequence, id",
-            params_json: "[${std.json.encode(chat.id)}]",
-        },
-        SqlStmt {
-            sql: "SELECT key, value FROM metadata WHERE key LIKE ?1",
-            params_json: "[${std.json.encode("$prefix%")}]",
-        },
-    ]) {
-        .Ok(b) => move b,
-        .Err(_) => return,
-    }
-    if batch.results.len() >= 1 {
-        let turn_idx: u64 = 0
-        let pending = ""
-        try {
-            let rows = std.json.Cursor.new(batch.results[0].rows_json)
-            while (rows.next_elem()?) is .Some(row) {
-                let role = sql_row_str(row, "role")
-                if role == "developer" {
-                    let text_c = sql_row_str(row, "text_content")
-                    let parts_j = sql_row_str(row, "parts")
-                    if skill_activation_text(parts_j, text_c) is .Some(inst) {
-                        if !pending.is_empty() { pending.push("\n\n") }
-                        pending.push(inst)
-                    }
-                } else if role == "user" {
-                    if turn_idx < chat.turns.len() && !pending.is_empty() {
-                        chat.turns[turn_idx].skill_instructions = pending.clone()
-                    }
-                    pending = ""
-                    turn_idx += 1
+pub fn extract_parts_text(parts_json: str, fallback: str = "") -> str {
+    if parts_json.is_empty() { return fallback.clone() }
+    let out = ""
+    let ok = try {
+        let arr = std.json.Cursor.new(parts_json)
+        if arr.kind()? != .Array { return fallback.clone() }
+        while (arr.next_elem()?) is .Some(part) {
+            if sql_row_str(part, "Type") == "text" {
+                let t = sql_row_str(part, "Text")
+                if !t.is_empty() {
+                    if !out.is_empty() { out.push("\n") }
+                    out.push(t)
                 }
             }
-        } catch { _ => {} }
-    }
-    if batch.results.len() < 2 { return }
-    let by_resp: Map<str, str> = Map.new()
-    try {
-        let rows = std.json.Cursor.new(batch.results[1].rows_json)
-        while (rows.next_elem()?) is .Some(row) {
-            let k = sql_row_str(row, "key")
-            let v = sql_row_str(row, "value")
-            if k.starts_with(prefix) && !v.is_empty() {
-                by_resp.insert(k[prefix.len()..].clone(), move v)
-            }
         }
-    } catch { _ => return }
-    if by_resp.is_empty() { return }
-    for i in 0..chat.turns.len() {
-        if chat.turns[i].skill_instructions.is_empty() {
-            if by_resp.get_cloned(chat.turns[i].response) is .Some(inst) {
-                chat.turns[i].skill_instructions = move inst
-            }
-        }
-    }
+        true
+    } catch { _ => false }
+    if ok { out } else { fallback.clone() }
 }
 
-priv fn load_chat_workspace(mut chat: Chat) needs { image.Native } {
-    if chat.id.is_empty() { return }
-    let batch = match sql_exec(false, [SqlStmt {
-        sql: "SELECT COALESCE(project_id, '') AS project_id, COALESCE(cwd, '') AS cwd, COALESCE(worktree_dir, '') AS worktree_dir FROM main.sessions WHERE id = ?1 LIMIT 1",
-        params_json: "[${std.json.encode(chat.id)}]",
-    }], 16384) {
-        .Ok(b) => move b,
-        .Err(_) => return,
-    }
-    if batch.results.is_empty() { return }
+priv fn parts_has_tool_call(parts_json: str) -> bool {
     try {
-        let rows = std.json.Cursor.new(batch.results[0].rows_json)
-        let .Some(row) = rows.next_elem()? else { return }
-        chat.project_id = sql_row_str(row, "project_id")
-        chat.worktree_dir = sql_row_str(row, "worktree_dir")
-        chat.saved_cwd = sql_row_str(row, "cwd")
+        let arr = std.json.Cursor.new(parts_json)
+        if arr.kind()? != .Array { return false }
+        while (arr.next_elem()?) is .Some(part) {
+            if sql_row_str(part, "Type") == "tool_call" { return true }
+        }
+        false
+    } catch { _ => false }
+}
+
+priv fn parse_attachment_packet(raw: str) -> (Vec<Attachment>, u64) {
+    let atts: Vec<Attachment> = []
+    let idx: u64 = 0
+    try {
+        let doc = std.json.Cursor.new(raw)
+        idx = doc.u64_or("prompt_index", 0)?
+        if doc.opt_field("attachments")? is .Some(raw_arr) {
+            let arr = raw_arr
+            while (arr.next_elem()?) is .Some(item) {
+                atts.push(Attachment {
+                    upload_id: sql_row_str(item, "upload_id"),
+                    filename: sql_row_str(item, "filename"),
+                    media_type: sql_row_str(item, "media_type"),
+                    size_bytes: (item.u64_or("size_bytes", 0) catch { _ => 0 }),
+                    data: "",
+                })
+            }
+        }
     } catch { _ => {} }
+    (move atts, idx)
+}
+
+priv fn load_chat_sql(selector: str) -> Option<Chat> needs { image.Native } {
+    if selector.is_empty() { return .None }
+    let sess_batch = match sql_exec(false, [SqlStmt {
+        sql: "SELECT s.id,s.number,COALESCE(NULLIF(s.provider_key,''),s.provider) AS provider,s.model,COALESCE(NULLIF(s.name,''),NULLIF(s.generated_short_title,''),s.summary,'') AS title,CAST(round(unixepoch(db_timestamp(s.created_at),'subsec')*1000) AS INTEGER) AS created_ms,CAST(round(unixepoch(db_timestamp(s.updated_at),'subsec')*1000) AS INTEGER) AS updated_ms,COALESCE(s.compaction_seq,0) AS compaction_seq,COALESCE(s.reasoning_effort,'') AS effort,COALESCE(s.agent,'') AS agent,COALESCE(s.cwd,'') AS cwd,COALESCE(s.project_id,'') AS project_id,COALESCE(s.worktree_dir,'') AS worktree_dir,COALESCE(s.origin,'') AS origin,COALESCE(s.transcript_rev,0) AS transcript_rev,COALESCE((SELECT value FROM main.metadata WHERE key='blood.web.root.'||s.id),'') AS root FROM main.sessions s WHERE COALESCE(s.archived,0)=0 AND s.parent_id IS NULL AND (s.id=?1 OR CAST(s.number AS TEXT)=?1) ORDER BY (s.id=?1) DESC LIMIT 1",
+        params_json: "[${std.json.encode(selector)}]",
+    }], 32768) {
+        .Ok(b) => move b,
+        .Err(_) => return .None,
+    }
+    if sess_batch.results.is_empty() { return .None }
+    let sid = ""
+    let number: u64 = 0
+    let provider = ""
+    let model = ""
+    let title = ""
+    let created: u64 = 0
+    let updated: u64 = 0
+    let compaction_seq: i64 = 0
+    let effort = ""
+    let agent = ""
+    let saved_cwd = ""
+    let project_id = ""
+    let worktree_dir = ""
+    let origin = ""
+    let transcript_rev: i64 = 0
+    let root = ""
+    let found = try {
+        let rows = std.json.Cursor.new(sess_batch.results[0].rows_json)
+        let .Some(row) = rows.next_elem()? else { return .None }
+        sid = sql_row_str(row, "id")
+        number = sql_row_i64(row, "number", 0).to_u64()
+        provider = sql_row_str(row, "provider")
+        model = sql_row_str(row, "model")
+        title = sql_row_str(row, "title")
+        let cms = sql_row_i64(row, "created_ms", 0)
+        let ums = sql_row_i64(row, "updated_ms", 0)
+        created = if cms > 0 { cms.to_u64() } else { 0 }
+        updated = if ums > 0 { ums.to_u64() } else { 0 }
+        compaction_seq = sql_row_i64(row, "compaction_seq", 0)
+        effort = sql_row_str(row, "effort")
+        agent = sql_row_str(row, "agent")
+        saved_cwd = sql_row_str(row, "cwd")
+        project_id = sql_row_str(row, "project_id")
+        worktree_dir = sql_row_str(row, "worktree_dir")
+        origin = sql_row_str(row, "origin")
+        transcript_rev = sql_row_i64(row, "transcript_rev", 0)
+        root = sql_row_str(row, "root")
+        !sid.is_empty()
+    } catch { _ => false }
+    if !found { return .None }
+    let bound = sess_batch.bound
+    if bound.active {
+        if origin != "web" || agent != bound.agent || root != bound.root || saved_cwd != bound.workspace {
+            return .None
+        }
+    } else if !root.is_empty() {
+        return .None
+    }
+
+    let rounds_prefix = "blood.web.rounds.$sid."
+    let att_prefix = "blood.web.attachments.$sid."
+    let skill_prefix = "blood.web.skill.$sid."
+    let detail_batch = match sql_exec(false, [
+        SqlStmt {
+            sql: "SELECT id,sequence,role,COALESCE(parts,'[]') AS parts,COALESCE(text_content,'') AS text_content,CAST(round(unixepoch(db_timestamp(created_at),'subsec')*1000) AS INTEGER) AS created_ms,COALESCE(client_message_id,'') AS client_message_id,COALESCE(response_id,'') AS response_id,COALESCE(assistant_segment_ordinal,-1) AS assistant_segment_ordinal FROM main.messages WHERE session_id=?1 AND sequence>=?2 AND COALESCE(compaction_tail,0)=0 ORDER BY sequence,id",
+            params_json: "[${std.json.encode(sid)},$compaction_seq]",
+        },
+        SqlStmt {
+            sql: "SELECT key,value FROM main.metadata WHERE key LIKE ?1 OR key LIKE ?2 OR key LIKE ?3",
+            params_json: sql_params_json([
+                std.json.encode("$rounds_prefix%"),
+                std.json.encode("$att_prefix%"),
+                std.json.encode("$skill_prefix%"),
+            ]),
+        },
+    ], 4194304) {
+        .Ok(b) => move b,
+        .Err(_) => return .None,
+    }
+    if detail_batch.results.len() < 2 { return .None }
+
+    let rounds_by_resp: Map<str, Vec<app.serve.webagents.HistoryRound>> = Map.new()
+    let att_raw_by_resp: Map<str, str> = Map.new()
+    let skill_by_resp: Map<str, str> = Map.new()
+    try {
+        let mrows = std.json.Cursor.new(detail_batch.results[1].rows_json)
+        while (mrows.next_elem()?) is .Some(row) {
+            let k = sql_row_str(row, "key")
+            let v = sql_row_str(row, "value")
+            if k.starts_with(rounds_prefix) {
+                let rid = k[rounds_prefix.len()..].clone()
+                let parsed = std.json.decode<Vec<app.serve.webagents.HistoryRound>>(v) catch { _ => [] }
+                rounds_by_resp.insert(move rid, move parsed)
+            } else if k.starts_with(att_prefix) {
+                att_raw_by_resp.insert(k[att_prefix.len()..].clone(), move v)
+            } else if k.starts_with(skill_prefix) && !v.is_empty() {
+                skill_by_resp.insert(k[skill_prefix.len()..].clone(), move v)
+            }
+        }
+    } catch { _ => {} }
+
+    // Hydrate live attachment payload bytes via op 2 when pinned uploads exist.
+    let hydrated_atts_by_resp: Map<str, (Vec<Attachment>, u64)> = Map.new()
+    let hydrated_atts_by_idx: Vec<(Vec<Attachment>, u64)> = []
+    if bound.active && !att_raw_by_resp.is_empty() {
+        let doc = storage(2, "{\"id\":${std.json.encode(sid)}}", 4194304)
+        if (try { std.json.decode<Chat>(doc)? }) is .Ok(legacy) {
+            for t in legacy.turns {
+                if !t.attachments.is_empty() {
+                    if !t.response.is_empty() {
+                        hydrated_atts_by_resp.insert(t.response.clone(), (t.attachments.clone(), t.attachment_prompt_index))
+                    }
+                    hydrated_atts_by_idx.push((t.attachments.clone(), t.attachment_prompt_index))
+                } else {
+                    hydrated_atts_by_idx.push(([], 0))
+                }
+            }
+        }
+    }
+
+    let msg_rows: Vec<MessageRow> = []
+    let pending_skill = ""
+    try {
+        let rows = std.json.Cursor.new(detail_batch.results[0].rows_json)
+        while (rows.next_elem()?) is .Some(row) {
+            let id = sql_row_i64(row, "id", 0)
+            let seq = sql_row_i64(row, "sequence", 0)
+            let role = sql_row_str(row, "role")
+            let parts = sql_row_str(row, "parts", "[]")
+            let text_c = sql_row_str(row, "text_content")
+            let cms = sql_row_i64(row, "created_ms", 0)
+            let cat = if cms > 0 { cms.to_u64() } else { 0 }
+            let cid = sql_row_str(row, "client_message_id")
+            let rid = sql_row_str(row, "response_id")
+            let ord = sql_row_i64(row, "assistant_segment_ordinal", -1)
+            let skill_inst = ""
+            if role == "developer" {
+                if skill_activation_text(parts, text_c) is .Some(inst) {
+                    if !pending_skill.is_empty() { pending_skill.push("\n\n") }
+                    pending_skill.push(inst)
+                }
+            } else if role == "user" {
+                skill_inst = pending_skill.clone()
+                pending_skill = ""
+            }
+            msg_rows.push(MessageRow {
+                id, sequence: seq, role, parts_json: parts, text_content: text_c,
+                created_at: cat, client_message_id: cid, response_id: rid,
+                assistant_segment_ordinal: ord, skill_instructions: skill_inst,
+            })
+        }
+    } catch { _ => return .None }
+
+    // Pair user rows with their following response_id (for attachments / legacy skill metadata)
+    // and build compatibility turns alongside canonical rows.
+    let turns: Vec<Turn> = []
+    let user_row_indices: Vec<u64> = []
+    let incomplete = false
+    let effective_agent = if bound.active { bound.agent.clone() } else { agent.clone() }
+    for i in 0..msg_rows.len() {
+        let row = msg_rows[i]
+        if row.role == "user" {
+            let u_text = extract_parts_text(row.parts_json, row.text_content)
+            user_row_indices.push(i)
+            turns.push(Turn {
+                user: move u_text, answer: "", client: row.client_message_id.clone(),
+                response: row.response_id.clone(), at: row.created_at,
+                pending_answer: true, skill_instructions: row.skill_instructions.clone(),
+            })
+        } else if row.role == "event" && !turns.is_empty() {
+            let raw = extract_parts_text(row.parts_json, row.text_content)
+            if llm.core.ModelSwap.from_marker(raw).is_some() {
+                let ti = turns.len() - 1
+                turns[ti].marker = raw
+                if !row.response_id.is_empty() && turns[ti].response.is_empty() {
+                    turns[ti].response = row.response_id.clone()
+                }
+            }
+        } else if row.role == "assistant" {
+            if !effective_agent.is_empty() && !bound.active && !row.response_id.is_empty() {
+                if rounds_by_resp.get_cloned(row.response_id).is_none() {
+                    incomplete = true
+                }
+            }
+            if !turns.is_empty() {
+                let ti = turns.len() - 1
+                if !row.response_id.is_empty() {
+                    turns[ti].response = row.response_id.clone()
+                }
+                let piece = extract_parts_text(row.parts_json, row.text_content)
+                if !parts_has_tool_call(row.parts_json) {
+                    if !piece.is_empty() {
+                        if !turns[ti].answer.is_empty() { turns[ti].answer.push("\n") }
+                        turns[ti].answer.push(piece)
+                    }
+                    turns[ti].pending_answer = false
+                }
+            }
+        }
+    }
+
+    // Attach rounds, legacy skill instructions, and attachments onto turns and user rows.
+    for ti in 0..turns.len() {
+        let rid = turns[ti].response.clone()
+        if !rid.is_empty() {
+            if rounds_by_resp.get_cloned(rid) is .Some(r) {
+                turns[ti].rounds = move r
+            }
+            if turns[ti].skill_instructions.is_empty() {
+                if skill_by_resp.get_cloned(rid) is .Some(inst) {
+                    turns[ti].skill_instructions = inst.clone()
+                    let row_i = user_row_indices[ti]
+                    msg_rows[row_i].skill_instructions = move inst
+                }
+            }
+            if hydrated_atts_by_resp.get_cloned(rid) is .Some((atts, pidx)) {
+                turns[ti].attachments = atts.clone()
+                turns[ti].attachment_prompt_index = pidx
+                let row_i = user_row_indices[ti]
+                msg_rows[row_i].attachments = move atts
+                msg_rows[row_i].attachment_prompt_index = pidx
+            } else if att_raw_by_resp.get_cloned(rid) is .Some(raw_pkt) {
+                let (atts, pidx) = parse_attachment_packet(raw_pkt)
+                turns[ti].attachments = atts.clone()
+                turns[ti].attachment_prompt_index = pidx
+                let row_i = user_row_indices[ti]
+                msg_rows[row_i].attachments = move atts
+                msg_rows[row_i].attachment_prompt_index = pidx
+            }
+        } else if ti < hydrated_atts_by_idx.len() && !hydrated_atts_by_idx[ti].0.is_empty() {
+            let (atts, pidx) = hydrated_atts_by_idx[ti].clone()
+            turns[ti].attachments = atts.clone()
+            turns[ti].attachment_prompt_index = pidx
+            let row_i = user_row_indices[ti]
+            msg_rows[row_i].attachments = move atts
+            msg_rows[row_i].attachment_prompt_index = pidx
+        }
+    }
+
+    // A turn saved as a single assistant row keeps its tool rounds only in metadata.
+    let responses_with_calls: Map<str, bool> = Map.new()
+    for row in msg_rows {
+        if row.role == "assistant" && parts_has_tool_call(row.parts_json) {
+            responses_with_calls.insert(row.response_id.clone(), true)
+        }
+    }
+    for i in 0..msg_rows.len() {
+        let rid = msg_rows[i].response_id.clone()
+        if msg_rows[i].role != "assistant" || rid.is_empty() || responses_with_calls.contains(rid) { continue }
+        if rounds_by_resp.remove(rid) is .Some(saved) { msg_rows[i].rounds = move saved }
+    }
+
+    // Compute lastResponseId: latest visible user/assistant row's response_id if set,
+    // otherwise Go's durable resp_msg_<id>.
+    let last_resp = ""
+    let ri = msg_rows.len()
+    while ri > 0 {
+        ri -= 1
+        let r = msg_rows[ri]
+        if r.role == "assistant" {
+            last_resp = if !r.response_id.is_empty() { r.response_id.clone() } else if r.id > 0 { "resp_msg_${r.id}" } else { "" }
+            break
+        } else if r.role == "user" {
+            last_resp = if r.id > 0 { "resp_msg_${r.id}" } else { "" }
+            break
+        }
+    }
+
+    .Some(Chat {
+        id: move sid, number, provider: move provider, model: move model, title: move title,
+        created, updated, turns: move turns,
+        agent: move effective_agent,
+        root: if bound.active { bound.root.clone() } else { "" },
+        workspace: if bound.active { bound.workspace.clone() } else { saved_cwd.clone() },
+        saved_cwd: move saved_cwd,
+        project_id: move project_id,
+        worktree_dir: move worktree_dir,
+        effort: move effort,
+        incomplete,
+        rows: move msg_rows,
+        transcript_rev,
+        last_response_id: move last_resp,
+    })
 }
 
 priv fn load(id: str) -> Option<Chat> needs { image.Native } {
-    if id.is_empty() { return .None }
-    let key = std.json.encode(id)
-    let doc = storage(2,"{\"id\":$key}",4194304)
-    let chat = std.json.decode<Chat>(doc) catch { _ => return .None }
-    load_turn_skills(mut chat)
-    load_chat_workspace(mut chat)
-    .Some(move chat)
+    load_chat_sql(id)
 }
 
 priv fn meta(c: Chat) -> Summary {
     let count = c.turns.len()
-    let last = if count == 0 { "" } else { c.turns[count - 1].response.clone() }
+    let last = if !c.last_response_id.is_empty() { c.last_response_id.clone() }
+        else if count == 0 { "" }
+        else { c.turns[count - 1].response.clone() }
     let cwd = if !c.saved_cwd.is_empty() { c.saved_cwd.clone() } else { c.workspace.clone() }
-    Summary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone(), revision: .Some(chat_revision(c)), effort: c.effort.clone(), project_id: c.project_id.clone(), cwd: move cwd, worktree_dir: c.worktree_dir.clone() }
+    let rev = if c.transcript_rev >= 0 { c.transcript_rev.to_u64() } else { chat_revision(c) }
+    Summary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone(), revision: .Some(rev), effort: c.effort.clone(), project_id: c.project_id.clone(), cwd: move cwd, worktree_dir: c.worktree_dir.clone() }
 }
 
 pub fn bootstrap_chat(selector: str, active: Option<Run>, allow_number: bool = false) -> Option<Chat> needs { image.Native } {
@@ -203,7 +457,7 @@ pub fn query(req: app.serve.Request, active: Option<Run> = .None, default_mode: 
             if default_mode == "yolo" { return "" }
             return app.serve.webagents.approval_policy(true, default_mode, default_mode, effective_mode, guardian_available)
         }
-        if suffix == "/state" { return web_state(summary, .None, default_mode, effective_mode, guardian_available) }
+        if suffix == "/state" { return state_for(chat.id, active, default_mode, effective_mode, guardian_available) }
         if suffix == "/messages" { return web_bodies(chat, tools.jobtools.queued_job_history_notices(chat).view_of()) }
         if suffix == "" { return web_summary(summary) }
         return aux(suffix,summary)

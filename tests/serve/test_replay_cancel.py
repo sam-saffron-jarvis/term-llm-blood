@@ -256,13 +256,13 @@ def check(binary):
         assert state['id'] == rid and state['status'] == 'cancelled', state
         assert state['last_sequence_number'] == cancelled[-1]['sequence_number'], state
         idle = metadata(port, session, sid=sid)
-        assert idle['active_run'] is False and idle['lastResponseId'] == seed, idle
-        assert idle['transcript_rev'] == before['transcript_rev'], idle
+        assert idle['active_run'] is False and idle['lastResponseId'].startswith('resp_msg_'), idle
+        assert idle['transcript_rev'] == before['transcript_rev'] + 1, idle
         repeated = metadata(port, run + '/cancel', sid=sid, method='POST')
         assert repeated['id'] == rid and repeated['status'] == 'cancelled', repeated
         assert repeated['replayed'] is True, repeated
 
-        with answer(port, NEXT, 'stop-next', sid=sid, previous=seed) as (_, response):
+        with answer(port, NEXT, 'stop-next', sid=sid, previous=idle['lastResponseId']) as (_, response):
             new_rid = response.headers['X-Response-ID']
             assert new_rid and new_rid not in (seed, rid) and response.headers['X-Session-ID'] == sid
             stream = events(response)
@@ -280,10 +280,10 @@ def check(binary):
                            if item['type'] == 'response.output_text.delta') == NEXT_TAIL, completed
         final = metadata(port, session, sid=sid)
         assert final['active_run'] is False and final['lastResponseId'] == new_rid, final
-        assert final['transcript_rev'] == before['transcript_rev'] + 2, final
+        assert final['transcript_rev'] == before['transcript_rev'] + 3, final
         seed_history = [('user', SEED), ('assistant', SEED_TEXT)]
         assert calls == [[('user', SEED)], seed_history + [('user', STOPPED)],
-                         seed_history + [('user', NEXT)]], calls
+                         seed_history + [('user', STOPPED), ('user', NEXT)]], calls
 
 
 if __name__ == '__main__':

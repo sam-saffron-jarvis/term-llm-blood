@@ -1,6 +1,6 @@
 namespace app.serve.sessions
 
-priv const AUX_CAP: u64 = 8192
+priv const AUX_CAP: u64 = 65536
 priv const DONE: str = "data: [DONE]\n\n"
 
 pub fn error(status: u64, message: str) needs { image.Native } {
@@ -91,133 +91,70 @@ pub fn text_message(json: str) -> bool {
     } catch { _ => false }
 }
 
-priv fn web_transfer(cfg: cmd.CliConfig, path: str, mut chat: Chat, exec_chat: Chat, input: Input, slot: Slot, body: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut out: app.ask.Output) -> Result<str,str>
+priv fn web_transfer(cfg: cmd.CliConfig, path: str, mut chat: Chat, exec_chat: Chat, input: Input, slot: Slot, body: str, mut pending_swap: Option<app.serve.modelswap.Switch>, mut start_ctx: TurnStartCtx, mut out: app.ask.Output) -> Result<str,str>
 needs { config.Yaml, image.Native, render.markdown.Parser, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if !tick(mut out) { return .Err("web run interrupted") }
-    let watcher = std.sys.Signals.open([.Hup, .Quit]) catch { _ => return .Err("signals") }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch { _ => return .Err("signals") }
     defer { try std.sys.Signals.close(move watcher) }
     // The Web listener pins the launch configuration. Keep only that
     // snapshot across llm.factory.open turns, never the previous inference session.
     defer { let _ = image.Native.provider_finish_turn() }
-    let base = open_provider(cfg,path,exec_chat,watcher,mut out)?
+    let active_chat = exec_chat.clone()
+    let active_base = open_provider(cfg,path,active_chat,watcher,mut out)?
     if !tick(mut out) { return .Err("web run interrupted") }
-    // A Web inline selector retains its original identity. llm.factory.open checked
-    // that selection; begin() also checks the normalized wire ID.
-    let wire = if base == llm.factory.ZEN_DIRECT_ROUTE && exec_chat.model != providers.zen.normalize_model(exec_chat.model) {
-        providers.zen.chat_body(body)?
-    } else { body }
+    let history = app.serve.webagents.agent_history(chat, "You are a helpful assistant.", input.text, input.skill_instructions, input.client, true)
+    let _ = ensure_turn_started(mut chat, input, slot, cfg, mut start_ctx, mut out)?
     let handover = llm.engine.RefusalHandover.new(cfg,path)
-    let initial = app.ask.receive(watcher,mut out,base,wire,0)
-    let reply = match move initial {
-        .Ok(value) => move value,
-        .Err(message) => {
-            let .Some(refusal) = out.refused else { return .Err(message.clone()) }
-            let .Some(route) = handover.route(watcher,refusal,exec_chat.provider,model_selector(exec_chat),base)? else { return .Err(message.clone()) }
-            pending_swap = .None
-            let _ = commit_handover(mut chat,input,slot,cfg,route,[],mut out)?
-            let next = provider_request(chat,"",false)?
-            app.ask.receive(watcher,mut out,route.base,next,0)?
-        },
-    }
-    if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || !app.serve.modelswap.answers(reply.content, 0) {
-        return .Err("incomplete response")
-    }
-    let _ = commit_answered_switch(mut chat,exec_chat,input,slot,cfg,[],mut pending_swap,mut out)?
-    if !ws_delta(mut out,reply.content) { return .Err("web run interrupted") }
-    .Ok(reply.content.clone())
-}
-
-priv fn turn_input(mut chat: Chat, input: Input, slot: Slot, answer: str, rounds: [app.serve.webagents.HistoryRound], marker: str = "") {
-    if chat.id.is_empty() { chat.id = slot.id.clone(); chat.number = slot.number; chat.created = slot.at }
-    chat.updated = slot.at
-    chat.turns.push(Turn { user: input.text.clone(), answer: answer.clone(), rounds: app.serve.webagents.history_retain(rounds, chat.workspace),
-        attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index, client: slot.client.clone(),
-        response: slot.response.clone(), at: slot.at, marker: marker.clone(), pending_answer: !marker.is_empty(),
-        skill_instructions: input.skill_instructions.clone() })
-}
-
-priv fn save_turn(chat: Chat, finish_switch: bool) -> bool needs { image.Native } {
-    // Only references and display metadata cross the durable store boundary.
-    let saved = chat.clone()
-    for i in 0..saved.turns.len() {
-        saved.turns[i].skill_instructions = ""
-        for j in 0..saved.turns[i].attachments.len() { saved.turns[i].attachments[j].data = "" }
-    }
-    let history = std.json.encode(saved)
-    if history.len() > 4000000 { return false }
-    let summary = std.json.encode(meta(saved))
-    if storage(4,"{\"chat\":$history,\"summary\":$summary,\"finish_switch\":$finish_switch}",32) != "{}" { return false }
-    if !chat.id.is_empty() && !chat.turns.is_empty() {
-        let last = chat.turns[chat.turns.len() - 1]
-        if !last.skill_instructions.is_empty() && !last.response.is_empty() {
-            let key = "blood.web.skill.${chat.id}.${last.response}"
-            if sql_exec(true, [SqlStmt {
-                sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params_json: "[${std.json.encode(key)},${std.json.encode(last.skill_instructions)}]",
-            }]) is .Err(_) { return false }
+    let seg_ordinal: i64 = 0
+    let steer_rounds: u64 = 0
+    let current_body = body.clone()
+    loop {
+        if !tick(mut out) { return .Err("web run interrupted") }
+        // A Web inline selector retains its original identity. llm.factory.open checked
+        // that selection; begin() also checks the normalized wire ID.
+        let wire = if active_base == llm.factory.ZEN_DIRECT_ROUTE && active_chat.model != providers.zen.normalize_model(active_chat.model) {
+            providers.zen.chat_body(current_body)?
+        } else { current_body.clone() }
+        let initial = app.ask.receive(watcher,mut out,active_base,wire,steer_rounds)
+        let reply = match move initial {
+            .Ok(value) => move value,
+            .Err(message) => {
+                if steer_rounds > 0 { return .Err(message.clone()) }
+                let .Some(refusal) = out.refused else { return .Err(message.clone()) }
+                let .Some(route) = handover.route(watcher,refusal,active_chat.provider,model_selector(active_chat),active_base)? else { return .Err(message.clone()) }
+                pending_swap = .None
+                let _ = persist_handover_switch(mut chat,slot,cfg,route,mut out)?
+                active_chat = chat.clone()
+                active_base = route.base.clone()
+                let next = provider_request(chat,input.text,true,input.skill_instructions,input.client)?
+                app.ask.receive(watcher,mut out,active_base,next,0)?
+            },
         }
-    }
-    true
-}
-
-// Publish only after both the input and the switch are durable. A failed
-// transaction must not send any of the conversation to the target.
-pub fn commit_handover(mut chat: Chat, input: Input, slot: Slot, cfg: cmd.CliConfig, route: llm.engine.HandoverRoute,
-                       rounds: [app.serve.webagents.HistoryRound], mut out: app.ask.Output) -> Result<bool,str>
-needs { image.Native, std.sys.Clock } {
-    if !tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout { return .Err("web run interrupted") }
-    let switched = chat.clone()
-    switched.provider = route.provider.clone()
-    let change = web_change(cfg,route.change)
-    switched.model = change.to_model.clone()
-    switched.effort = change.to_effort.clone()
-    switched.display = app.serve.display_name(cfg,route.provider)
-    turn_input(mut switched,input,slot,"",rounds,change.marker_json())
-    if !save_turn(switched,false) { return .Err("model switch boundary was not durably persisted") }
-    chat = move switched
-    let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
-    let .Some(runs) = move ledger else { return .Err("web run interrupted") }
-    if std.mem.replace<Option<Run>>(mut runs.active,.None) is .Some(run) {
-        record_switch(mut run,change)
-        runs.active = .Some(move run)
-    }
-    out.web_runs = .Some(move runs)
-    .Ok(true)
-}
-
-// Go cd0a17b94: commit a pending user model switch in one transaction as soon
-// as the target's first reply or tool call is saved. Later failures end only
-// the turn; earlier failures leave the session on the previous model.
-pub fn commit_answered_switch(mut chat: Chat, exec_chat: Chat, input: Input, slot: Slot, cfg: cmd.CliConfig,
-                              rounds: [app.serve.webagents.HistoryRound], mut pending: Option<app.serve.modelswap.Switch>,
-                              mut out: app.ask.Output) -> Result<bool,str>
-needs { image.Native, std.sys.Clock } {
-    let .Some(sw) = std.mem.replace<Option<app.serve.modelswap.Switch>>(mut pending, .None) else { return .Ok(false) }
-    let .Some((prev_status, prev_strategy)) = sw.begin_commit_answer() else {
-        pending = .Some(move sw)
-        return .Ok(false)
-    }
-    let switched = chat.clone()
-    switched.provider = exec_chat.provider.clone()
-    switched.model = exec_chat.model.clone()
-    switched.effort = exec_chat.effort.clone()
-    switched.display = app.serve.display_name(cfg, exec_chat.provider)
-    turn_input(mut switched, input, slot, "", rounds, sw.marker.marker_json())
-    let ok = save_turn(switched, false)
-    let committed = sw.finish_commit_answer(ok, prev_status, prev_strategy)
-    if committed {
-        chat = move switched
-        let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs, .None)
-        if (move ledger) is .Some(runs) {
-            if std.mem.replace<Option<Run>>(mut runs.active, .None) is .Some(run) {
-                record_switch_state(mut run, sw.marker, true)
-                runs.active = .Some(move run)
+        if !reply.tool_calls.is_empty() || reply.finish_reason != "stop" || !app.serve.modelswap.answers(reply.content, 0) {
+            return .Err("incomplete response")
+        }
+        if !tick(mut out) || std.sys.Clock.now() - out.start >= out.timeout { return .Err("web run interrupted") }
+        let _ = persist_assistant_reply(mut chat,active_chat,slot,cfg,reply.content,seg_ordinal,mut pending_swap,mut out)?
+        seg_ordinal += 1
+        if !ws_delta(mut out,reply.content) { return .Err("web run interrupted") }
+        let more = drain_and_persist_steering(mut chat, mut out)?
+        if !more.is_empty() && steer_rounds < 32 {
+            history.push_text("assistant", reply.content)
+            for s in more { history.push_text("user", s.text) }
+            if !app.serve.webagents.next_segment(mut out) { return .Err("web run interrupted") }
+            let messages = providers.opencompat.message_fragments(history.messages_json(), false, []) catch {
+                _ => return .Err("cannot encode web chat request"),
             }
-            out.web_runs = .Some(move runs)
+            current_body = providers.opencompat.encode_openai_chat_request(providers.opencompat.ChatRequest {
+                model: model_selector(active_chat), messages, tools: [], max_output_tokens: 0,
+                stream: true, include_usage: .None,
+            }) catch { _ => return .Err("cannot encode web chat request") }
+            steer_rounds += 1
+            out.start = std.sys.Clock.now()
+            continue
         }
+        return .Ok(reply.content.clone())
     }
-    pending = .Some(move sw)
-    .Ok(committed)
 }
 
 priv fn open_turn_profile(agents_state: app.serve.webagents.ServerAgents, selector: str, ws: TurnWorkspace) -> Result<app.serve.webagents.Profile, (u64, str)>
@@ -304,25 +241,6 @@ priv fn resolve_swap_target(cfg: cmd.CliConfig, profile: Option<app.serve.webage
     .Ok(.Some((move req_provider, move req_model, move req_effort)))
 }
 
-priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output, turn_ws: TurnWorkspace, skill_prepersisted: bool = false) -> bool
-needs { image.Native, std.sys.Clock } {
-    if skill_prepersisted {
-        let ok = tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && persist_skill_answer(chat, slot, result.answer, result.rounds.view_of())
-        if !ok { return false }
-        return chat.id.is_empty() || persist_session_workspace(chat.id, turn_ws)
-    }
-    let switched = !chat.turns.is_empty() && chat.turns[chat.turns.len() - 1].response == slot.response
-    if switched {
-        let i = chat.turns.len() - 1
-        chat.turns[i].answer = result.answer.clone()
-        chat.turns[i].rounds = app.serve.webagents.history_retain(result.rounds.view_of(), chat.workspace)
-        chat.turns[i].pending_answer = false
-    } else { turn_input(mut chat,input,slot,result.answer,result.rounds.view_of()) }
-    let ok = tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && save_turn(chat,switched)
-    if !ok { return false }
-    chat.id.is_empty() || persist_session_workspace(chat.id, turn_ws)
-}
-
 priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err_type: str = "server_error") needs { image.Native, std.sys.Clock } {
     let active = std.mem.replace<Option<Run>>(mut runs.active,.None)
     let .Some(run) = move active else { return }
@@ -366,8 +284,23 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     if !input.upload_ids.is_empty() && !pinned { error(400,"Uploads require an installed web agent"); return }
     if pinned && !app.serve.webagents.profile_request(agents_state.pinned,input.agent) { error(400,"Agent is fixed at startup"); return }
     let chat = if req.sid.is_empty() {
-        Chat { id: "", number: 0, provider: name.clone(), model: model.clone(), title: web_title(input.text), created: 0, updated: 0, turns: [] }
+        if !input.previous.is_empty() && parse_durable_msg_id(input.previous).is_some() {
+            let .Some(resolved_sid) = resolve_session_by_previous(input.previous) else {
+                error(400, "previous_response_id not found"); return
+            }
+            let .Some(prior) = load(resolved_sid) else { error(404, "Session not found"); return }
+            move prior
+        } else {
+            Chat { id: "", number: 0, provider: name.clone(), model: model.clone(), title: web_title(input.text), created: 0, updated: 0, turns: [] }
+        }
     } else {
+        if !input.previous.is_empty() && parse_durable_msg_id(input.previous).is_some() {
+            if resolve_session_by_previous(input.previous) is .Some(resolved_sid) {
+                if resolved_sid != req.sid {
+                    error(409, "session_id conflicts with previous_response_id session"); return
+                }
+            }
+        }
         let .Some(prior) = load(req.sid) else { error(404,"Session not found"); return }
         move prior
     }
@@ -442,8 +375,16 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         .None
     }
     if ((chat.model != expected_model || chat.provider != expected_provider) && !switched_identity(chat)) ||
-        (!input.previous.is_empty() && input.previous != meta(chat).last) {
+        (!input.previous.is_empty() && !previous_response_matches(chat, input.previous)) {
         error(409,"Stale session or changed provider; reload or start a new chat"); return
+    }
+    if !chat.id.is_empty() && !input.client.is_empty() && client_message_committed(chat.id, input.client) {
+        if accept_202 {
+            app.serve.send(409, openai_error("client_message_already_committed", "response client message is already committed: ${std.json.encode(input.client)}"))
+        } else {
+            error(409, "Message already submitted")
+        }
+        return
     }
     if !app.serve.uploads.attachment_history_available(chat) {
         error(410,"Historical attachments are no longer available; start a new chat and upload again"); return
@@ -456,7 +397,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         exec_chat.display = app.serve.display_name(swap_cfg, tp)
     }
     let body = if profile.is_some() { "" } else {
-        let .Ok(value) = provider_request(exec_chat,input.text,true,input.skill_instructions) else { error(400,"Invalid message history"); return }
+        let .Ok(value) = provider_request(exec_chat,input.text,true,input.skill_instructions,input.client) else { error(400,"Invalid message history"); return }
         move value
     }
     if body.len() > 1048576 || chat.turns.len() >= 256 { error(413,"Conversation limit reached; start a new chat"); return }
@@ -528,11 +469,12 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     if chat.id.is_empty() && !session_key.is_empty() && !mcp_servers.is_empty() {
         mcp_remember_selection(mut runs, session_key, mcp_servers)
     }
-    let skill_prepersisted = false
+    let turn_started = false
     let anchor_row_id: i64 = 0
-    if accept_202 && !input.skill_instructions.is_empty() && !chat.id.is_empty() {
-        match persist_skill_input(chat.id, slot, input.skill_name, input.text, input.skill_instructions, input.allowed_tools_present, input.allowed_tools.view_of()) {
-            .Ok(row_id) => { skill_prepersisted = true; anchor_row_id = row_id },
+    let pre_rev: i64 = (meta(chat).revision ?? 0).to_i64()
+    if accept_202 {
+        match persist_turn_start(mut chat, input, slot, swap_cfg, turn_ws, req.request_key) {
+            .Ok(row_id) => { turn_started = true; anchor_row_id = row_id },
             .Err(e) => {
                 recover_reply(handle, 500, "", openai_error("server_error", e))
                 return
@@ -542,6 +484,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
     let run = begin(slot,chat.provider,chat.model,input.previous)
+    if accept_202 { run.started_rev = pre_rev }
     run.effort = chat.effort.clone()
     run.agent = chat.agent.clone()
     run.root = chat.root.clone()
@@ -552,6 +495,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     run.idempotency_key = req.request_key.clone()
     run.skill_invoke = accept_202
     run.anchor_row_id = anchor_row_id
+    run.can_steer = turn_started
     if accept_202 {
         recover_reply(handle, 202, "", skill_accepted_json(run))
     } else if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
@@ -572,6 +516,17 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         runs.approval_effective = if p.guard.yolo { "yolo" } else if guardian.reviewing(p.guard) { "auto" } else { "prompt" }
         runs.guardian_available = guardian.reviewing(p.guard)
     }
+    let start_ctx = TurnStartCtx {
+        turn_ws: turn_ws.clone(),
+        idempotency_key: req.request_key.clone(),
+        pre_rev,
+        persist_mcp,
+        mcp_servers: mcp_servers.clone(),
+        started: turn_started,
+    }
+    if turn_started && persist_mcp && !runs.store_path.is_empty() && !chat.id.is_empty() {
+        let _ = mcp_db_write(runs.store_path, chat.id, mcp_servers)
+    }
     let timeout_ns = if runs.response_timeout_ns > 0 { runs.response_timeout_ns } else { app.serve.DEFAULT_RESPONSE_TIMEOUT_NS }
     let store_path = runs.store_path.clone()
     let children = runs.children.remove(session_key) ?? app.serve.childlifecycle.Lifecycle.new()
@@ -579,28 +534,23 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
     if accept_202 { let _ = tick(mut out) }
     let transfer: Result<app.serve.webagents.TurnResult,str> = if profile is .Some(p) {
-        // The reserved session, not a provider-supplied ID, owns jobs or
-        // managed children launched during the first turn before commit.
-        if (p.queue || p.managed_children) && chat.id.is_empty() {
-            chat.id = slot.id.clone()
-            chat.number = slot.number
-            chat.created = slot.at
-        }
-        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut children,store_path,agents_state.config_file,mut out,mcp_defs)
+        app.serve.webagents.transfer(p,mut chat,exec_chat,input,slot,path,mut pending_swap,mut children,store_path,agents_state.config_file,mut start_ctx,mut out,mcp_defs)
     } else {
-        match web_transfer(cfg,path,mut chat,exec_chat,input,slot,body,mut pending_swap,mut out) {
+        match web_transfer(cfg,path,mut chat,exec_chat,input,slot,body,mut pending_swap,mut start_ctx,mut out) {
             .Ok(answer) => .Ok(app.serve.webagents.TurnResult { answer: move answer }),
             .Err(e) => .Err(move e),
         }
     }
+    turn_started = start_ctx.started
     let err_msg = transfer.error() ?? ""
+    let signal_stop = transfer.is_err() && err_msg == "interrupted"
     let timed_out = transfer.is_err() && err_msg == "ask timeout: deadline exceeded"
     let failure = if timed_out { app.serve.response_timeout_message(timeout_ns) }
         else if transfer.is_err() && (out.refused.is_some() || err_msg.starts_with("MCP ")) { err_msg }
         else { "" }
     let err_type = if timed_out { "timeout_error" } else { "server_error" }
     let committed = match move transfer {
-        .Ok(result) => commit(mut chat,input,slot,result,mut out,turn_ws,skill_prepersisted),
+        .Ok(_) => tick(mut out) && std.sys.Clock.now() - out.start < out.timeout,
         .Err(_) => { let _ = tick(mut out); false },
     }
     let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)
@@ -619,9 +569,21 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             if !session_key.is_empty() {
                 runs.children.insert(session_key.clone(), move children)
             }
-            if committed && persist_mcp && !runs.store_path.is_empty() && !chat.id.is_empty() {
+            if turn_started && persist_mcp && !runs.store_path.is_empty() && !chat.id.is_empty() {
                 let _ = mcp_db_write(runs.store_path, chat.id, mcp_servers)
             }
+            if !committed && turn_started && !chat.id.is_empty() {
+                steering_park_unsent(chat.id)
+                if explicit_stop {
+                    persist_turn_outcome(chat.id, slot.response, "interrupted", "", "")
+                } else if timed_out {
+                    persist_turn_outcome(chat.id, slot.response, "interrupted", "timeout_error", failure)
+                } else {
+                    let stored_err = if failure.is_empty() { "Upstream request failed" } else { failure }
+                    persist_turn_outcome(chat.id, slot.response, "error", err_type, stored_err)
+                }
+            }
+            if signal_stop { runs.shutdown_requested = true }
             // If a pending model switch never received a saved answer before
             // failure or cancellation, settle its live marker without mutating
             // the session's persisted model.
