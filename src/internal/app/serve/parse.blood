@@ -1,5 +1,44 @@
 namespace app.serve
 
+pub const DEFAULT_RESPONSE_TIMEOUT_NS: u64 = 1_800_000_000_000
+
+pub fn resolve_response_timeout(flag_set: bool, flag_val: str, config_val: str) -> Result<u64, str> {
+    if flag_set {
+        let trimmed = flag_val.trim()
+        let ns = app.ask.deadline(trimmed).ok() ?? 0
+        if ns == 0 { return .Err("invalid --response-timeout $flag_val (must be > 0)") }
+        return .Ok(ns)
+    }
+    let cfg_trimmed = config_val.trim()
+    if cfg_trimmed.is_empty() { return .Ok(DEFAULT_RESPONSE_TIMEOUT_NS) }
+    let ns = match app.ask.deadline(cfg_trimmed) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("invalid serve.response_timeout ${std.json.encode(config_val)} (use a Go duration like 30m or 1h)"),
+    }
+    if ns == 0 { return .Err("invalid serve.response_timeout ${std.json.encode(config_val)} (must be > 0)") }
+    .Ok(ns)
+}
+
+// Go's responseRunTimeoutMessage, which the browser shows as the run's error.
+pub fn response_timeout_message(ns: u64) -> str {
+    "Timed out because no LLM response completed within ${human_duration(ns)}. Continue to resume from saved progress, or move long-running investigations to a background job."
+}
+
+priv fn human_duration(ns: u64) -> str {
+    let minutes = ns / 60_000_000_000
+    if ns % 60_000_000_000 != 0 { return cli.duration_text(ns.to_i64()) }
+    if minutes % 60 == 0 { return counted(minutes / 60, "hour") }
+    counted(minutes, "minute")
+}
+
+priv fn counted(n: u64, unit: str) -> str { if n == 1 { "1 $unit" } else { "$n ${unit}s" } }
+
+test "response timeout message names the limit as Go does" {
+    assert human_duration(3_600_000_000_000) == "1 hour" && human_duration(7_200_000_000_000) == "2 hours"
+    assert human_duration(60_000_000_000) == "1 minute" && human_duration(DEFAULT_RESPONSE_TIMEOUT_NS) == "30 minutes"
+    assert human_duration(400_000_000) == "400ms" && human_duration(90_000_000_000) == "1m30s"
+}
+
 pub fn parse(args: [str]) -> Result<Options, str> {
     let out = Options {}
     let explicit_base = false
@@ -23,7 +62,7 @@ pub fn parse(args: [str]) -> Result<Options, str> {
         let eq = arg.find("=") ?? end
         let flag = arg[0..eq]
         match flag {
-            "--help" | "-h" | "--no-auth" | "--no-search" => {
+            "--help" | "-h" | "--no-auth" | "--no-search" | "--auto" | "--yolo" => {
                 let enabled = if eq == end { true } else {
                     match arg[eq + 1..end] {
                         "1" | "t" | "T" | "true" | "TRUE" | "True" => true,
@@ -36,10 +75,20 @@ pub fn parse(args: [str]) -> Result<Options, str> {
                     no_auth_set = true
                     no_auth = enabled
                 }
+                if flag == "--auto" {
+                    if !out.approval.is_empty() { return .Err("approval flags are mutually exclusive") }
+                    if !enabled { return .Err("use --approval prompt") }
+                    out.approval = "auto"
+                }
+                if flag == "--yolo" {
+                    if !out.approval.is_empty() { return .Err("approval flags are mutually exclusive") }
+                    if !enabled { return .Err("--yolo=false is not supported; use --approval prompt") }
+                    out.approval = "yolo"
+                }
                 // Search is always off for the native web foundation.
             },
             "--platform" | "--host" | "--port" | "--base-path" | "--title" | "--sidebar-sessions" | "--files-dir" |
-            "-p" | "--provider" | "--token" | "--auth" | "--agent" | "--approval" | "--read-dir" => {
+            "-p" | "--provider" | "--token" | "--auth" | "--agent" | "--approval" | "--read-dir" | "--response-timeout" => {
                 let value = if eq < end { arg[eq + 1..end].clone() } else {
                     if i == args.len() { return .Err("flag needs an argument: $flag") }
                     let next = args[i].clone()
@@ -84,9 +133,13 @@ pub fn parse(args: [str]) -> Result<Options, str> {
                         out.agent = value
                     },
                     "--approval" => {
-                        if !out.approval.is_empty() { return .Err("duplicate --approval") }
-                        if value != "prompt" { return .Err("--approval supports only prompt for installed web agents") }
-                        out.approval = value
+                        if !out.approval.is_empty() { return .Err("approval flags are mutually exclusive") }
+                        out.approval = guardian.flag(value)?
+                    },
+                    "--response-timeout" => {
+                        let _ = resolve_response_timeout(true, value, "")?
+                        out.response_timeout = value
+                        out.response_timeout_set = true
                     },
                     "--read-dir" => {
                         if !out.read_dir.is_empty() { return .Err("only one --read-dir is supported") }
@@ -180,4 +233,17 @@ test "web parse rejects unsupported platform, listener, paths, ports and auth co
         return
     }
     assert message == "unknown serve argument"
+}
+
+test "serve response-timeout defaults to 30m, honors flag over config, and rejects non-positive durations" {
+    assert resolve_response_timeout(false, "", "") == .Ok(DEFAULT_RESPONSE_TIMEOUT_NS)
+    assert resolve_response_timeout(false, "", "45m") == .Ok(2_700_000_000_000)
+    assert resolve_response_timeout(true, "500ms", "45m") == .Ok(500_000_000)
+    assert resolve_response_timeout(true, "0s", "").is_err()
+    assert resolve_response_timeout(true, "-1s", "").is_err()
+    assert resolve_response_timeout(false, "", "0s").is_err()
+    assert resolve_response_timeout(false, "", "bogus").is_err()
+    let .Ok(opts) = parse(["web", "--response-timeout", "5s", "--no-auth"]) else { assert false; return }
+    assert opts.response_timeout_set && opts.response_timeout == "5s"
+    assert parse(["web", "--response-timeout=0s", "--no-auth"]).is_err()
 }

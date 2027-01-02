@@ -293,8 +293,8 @@ static char *invoke_checked(const char *op,json_t *req,int mode,const char **err
             if(action && (!strcmp(action,"list") || !strcmp(action,"revoke")))confirm=false;
         }
         if(!strcmp(op,"check"))return strdup(confirm?"confirm":"ready");
-        // Issued by the CLI only, after an agent's shell allow list matched.
-        bool preapproved=!strcmp(op,"preapproved") && !strcmp(name,"shell");
+        // Issued by the CLI/web host only, after shell allow list or browser approval.
+        bool preapproved=(!strcmp(op,"preapproved") && !strcmp(name,"shell")) || (!strcmp(op,"web_confirmed") && !mode && !ordinary_launch);
         // The managed-child operation consumes a one-shot decision for this
         // exact call. It never substitutes for a dedicated delegation grant.
         bool delegated_confirm = !strcmp(op,"child_confirmed") && confirm && !ordinary_launch &&
