@@ -172,7 +172,11 @@ priv fn recover_cancel(handle: u64, body: str, mut run: Run) needs { image.Nativ
         return
     }
     let terminal = run.status != "in_progress"
-    if !terminal { run.cancelled_requested = true }
+    if !terminal {
+        steering_park_unsent(run.slot.id)
+        run.pending_steering.clear()
+        run.cancelled_requested = true
+    }
     let status = if terminal { std.json.encode(run.status) } else { "\"cancelling\"" }
     let replayed = if terminal { "true" } else { "false" }
     let id = std.json.encode(run.slot.response)
@@ -202,6 +206,10 @@ pub fn recover(req: app.serve.Request, handle: u64, mut runs: Runs) needs { imag
     if req.method == "GET" && (req.path == "/v1/sidebar" || req.path == "/v1/sessions/status") {
         let (code, body) = list_endpoint(req)
         recover_reply(handle, code, "", body)
+        return
+    }
+    if steering_route(req, mut runs) is .Some((code, allow, body)) {
+        recover_reply(handle, code, allow, body)
         return
     }
     // During inference, the transport also queues the client's exact startup
@@ -281,7 +289,14 @@ pub fn recover(req: app.serve.Request, handle: u64, mut runs: Runs) needs { imag
         if body.is_empty() { recover_missing(handle) } else { recover_reply(handle, 200, "", body) }
         return
     }
-    if !req.path.starts_with("/v1/responses/") { recover_missing(handle); return }
+    if !req.path.starts_with("/v1/responses/") {
+        if req.method != "GET" && req.path.starts_with("/v1/sessions/") {
+            recover_reply(handle, 409, "", r#"{"error":{"message":"Request refused or not supported by this local server"}}"#)
+            return
+        }
+        recover_missing(handle)
+        return
+    }
     let path = req.path[14..]
     let cut = path.find("/") ?? path.len()
     let suffix = path[cut..]
