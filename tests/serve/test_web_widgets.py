@@ -434,6 +434,11 @@ def main():
             assert echoed["env"]["base_path_short"] == "/ui/widgets/echo-port", echoed["env"]
             assert echoed["env"]["host"] == "127.0.0.1" and int(echoed["env"]["port"]) > 0, echoed["env"]
             port_pid_1 = echoed["pid"]
+            # The widget must be able to receive SIGTERM: nothing blocked in it.
+            widget_proc = Path(f"/proc/{port_pid_1}/status")
+            if widget_proc.exists():
+                blocked = [l for l in widget_proc.read_text().splitlines() if l.startswith("SigBlk:")][0]
+                assert int(blocked.split()[1], 16) == 0, blocked
 
             # Cookie auth works for POST on /widgets/<mount>/... (same-origin)
             st, _, body = req(port, "POST", "/ui/widgets/echo-port/cookie-post", body=b"ok", headers=cookie_hdr)
