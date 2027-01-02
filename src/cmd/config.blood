@@ -3,7 +3,7 @@ namespace cmd
 priv fn add_config(mut tree: cli.Tree) {
     let spec = cli.CommandSpec.new("config")
     spec.short = "Manage term-llm configuration"
-    spec.long = "View or edit your term-llm configuration.\n\nExamples:\n  term-llm config                     # show current config"
+    spec.long = "View or edit your term-llm configuration.\n\nExamples:\n  term-llm config                     # show current config\n  term-llm config completion fish     # generate Fish shell completions"
     spec.group_id = "config"
     spec.run = "config"
     spec.args_rules = [.Check(unported_command)]
@@ -24,16 +24,91 @@ priv fn add_config(mut tree: cli.Tree) {
     spec.short = "Print configuration file path"
     spec.run = "config path"
     let _ = tree.add_command(command_id(tree, "config"), move spec)
+    let spec = cli.CommandSpec.new("completion [bash|zsh|fish|powershell]")
+    spec.short = "Generate shell completion script"
+    spec.long = "Generate shell completion script and print setup instructions.\n\nExamples:\n  term-llm config completion bash\n  term-llm config completion zsh\n  term-llm config completion fish\n  term-llm config completion powershell"
+    spec.valid_args = ["bash", "zsh", "fish", "powershell"]
+    spec.args_rules = [.Exact(1), .OnlyValid]
+    spec.run = "config completion"
+    add_flag(mut spec.local, "install", "", "Install completions to standard location", .Bool(false))
+    let _ = tree.add_command(command_id(tree, "config"), move spec)
     let spec = cli.CommandSpec.new("set <key> <value>")
     spec.short = "Set a configuration value"
     spec.long = "Set a configuration value while preserving comments.\n\nExamples:\n  term-llm config set default_provider openai\n  term-llm config set default_provider gemini\n  term-llm config set providers.anthropic.model claude-opus-4-6\n  term-llm config set exec.suggestions 5\n  term-llm config set image.provider flux"
     spec.args_rules = [.Exact(2)]
     spec.run = "config set"
+    spec.completion = "config-value"
     let _ = tree.add_command(command_id(tree, "config"), move spec)
     let spec = cli.CommandSpec.new("get <key>")
     spec.short = "Get a configuration value"
     spec.long = "Get a configuration value.\n\nExamples:\n  term-llm config get default_provider\n  term-llm config get providers.anthropic.model"
     spec.args_rules = [.Exact(1)]
     spec.run = "config get"
+    spec.completion = "config-key"
     let _ = tree.add_command(command_id(tree, "config"), move spec)
+}
+
+priv fn completion_script(shell: str) -> str {
+    match shell {
+        "bash" => cli.gen_bash_completion("term-llm"),
+        "zsh" => cli.gen_zsh_completion("term-llm"),
+        "fish" => cli.gen_fish_completion("term-llm", true),
+        _ => cli.gen_powershell_completion_with_desc("term-llm"),
+    }
+}
+
+// The XDG specification ignores a relative base directory.
+priv fn completion_base(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var(name) ?? ""
+    if dir.starts_with("/") { dir } else { fallback.clone() }
+}
+
+priv fn completion_path(shell: str, home: str) -> str needs { std.sys.Env } {
+    match shell {
+        "bash" => "$home/.bash_completion.d/term-llm",
+        "zsh" => "${completion_base("XDG_DATA_HOME", "$home/.local/share")}/zsh/site-functions/_term-llm",
+        "fish" => "${completion_base("XDG_CONFIG_HOME", "$home/.config")}/fish/completions/term-llm.fish",
+        _ => "${completion_base("XDG_CONFIG_HOME", "$home/.config")}/powershell/completions/term-llm.ps1",
+    }
+}
+
+priv fn completion_setup(shell: str, path: str, dir: str) -> str {
+    match shell {
+        "bash" => "Add to ~/.bashrc:\n  source $path\n",
+        "zsh" => "Ensure ~/.zshrc has (before compinit):\n  fpath+=($dir)\n  autoload -U compinit && compinit\n\nThen restart your shell\n",
+        "fish" => "Completions will be loaded automatically.\nRestart your shell or run: exec fish\n",
+        _ => "Add to your PowerShell profile:\n  . $path\n",
+    }
+}
+
+// Replace the file in one step. A symlink keeps its target, and an existing
+// file keeps its mode; a new one is readable whatever the umask says.
+priv fn write_completion(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let linked = try { std.sys.Fs.read_link(path)?; true } catch { _ => false }
+    let target = if linked { std.sys.Fs.resolve(path)? } else { path.clone() }
+    let fresh = !std.sys.Fs.exists(target)?
+    std.os.replace_file_bytes_with_mode(std.bytes.of_str(target), std.bytes.of_str(text), .Synced, 0o644)?
+    if fresh {
+        let fd = std.sys.Fs.open(target, .Read)?
+        defer { try std.sys.Fs.close(move fd) }
+        std.sys.set_file_mode(fd, 0o644)?
+    }
+}
+
+priv fn config_completion(shell: str, install: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let script = completion_script(shell)
+    if !install { return print_cli(script) }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        return cli_error("failed to get home directory: $$HOME is not defined")
+    }
+    while home.len() > 1 && home.ends_with("/") { home = home[..home.len() - 1].clone() }
+    let path = completion_path(shell, home)
+    let dir = path[..path.rfind("/") ?? 0].clone()
+    std.os.mkdir_all(dir) catch { e => return cli_error("failed to create directory $dir: ${e.message()}") }
+    write_completion(path, script) catch {
+        std.os.Errno { code } => return cli_error("failed to write completion file: ${std.os.Errno { code }.message()}"),
+        std.sys.IoError { kind, .. } => return cli_error("failed to write completion file: ${std.text.show(kind)}"),
+    }
+    std.sys.Stdio.write_err_bytes("Installed completions to $path\n\n${completion_setup(shell, path, dir)}") catch { std.sys.IoError { .. } => () }
+    0
 }

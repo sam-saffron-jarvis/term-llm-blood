@@ -1,0 +1,76 @@
+namespace mcp
+
+priv fn sorted_fields(object: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let doc = object.clone()
+    let out: Vec<str> = []
+    while (doc.next_field()?) is .Some(field) { out.push(field.key_str()?) }
+    out.sort()
+    out
+}
+
+/// Configured server names, sorted; none if mcp.json is missing or unusable.
+pub fn server_names() -> Vec<str> needs { CatalogNative } {
+    let buffer = std.bytes.Bytes.zeroed(CATALOG_CAP)
+    let n = CatalogNative.read(0, mut buffer.slice_mut(0, buffer.len()))
+    if n <= 0 || n.to_u64() > buffer.len() { return [] }
+    try {
+        let doc = std.json.Cursor.new(buffer.to_str_range(0, n.to_u64())?)
+        let .Some(servers) = doc.opt_field("servers")? else { return [] }
+        sorted_fields(servers)?
+    } catch { _ => [] }
+}
+
+priv fn tool_cache_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? ""
+    if base.is_empty() {
+        let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return "" }
+        base = "$home/.config"
+    }
+    "$base/term-llm/mcp-tools-cache.json"
+}
+
+// Tool names, and the parameters of the selected tool, for one server.
+priv fn cached_choices(text: str, server: str, selected: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let .Some(servers) = std.json.Cursor.new(text).opt_field("servers")? else { return .None }
+    let .Some(tools) = servers.opt_field(server)? else { return .None }
+    if tools.kind()? == .Null { return .None }
+    let out: Vec<str> = []
+    while (tools.next_elem()?) is .Some(tool) {
+        let name = tool.field("Name")?.as_str()?
+        if name == selected {
+            if (tool.opt_field("Schema")?) is .Some(schema) {
+                if schema.kind()? == .Object {
+                    if (schema.opt_field("properties")?) is .Some(properties) {
+                        if properties.kind()? == .Object { for key in sorted_fields(properties)? { out.push("$key=") } }
+                    }
+                }
+            }
+        }
+        out.push(move name)
+    }
+    .Some(out)
+}
+
+/// Tools and key= parameters for "mcp run". They come from the cache that
+/// "mcp info" and "mcp run" save; completion never starts a server.
+pub fn complete_run(args: Vec<str>, prefix: str) -> (Vec<str>,u64) needs { std.sys.Env, std.sys.Fs } {
+    let path = tool_cache_path()
+    let text = if path.is_empty() { "" } else { std.sys.Fs.read_text(path) catch { _ => "" } }
+    let selected = ""
+    for arg in args[1..] { if !arg.contains("=") && !arg.starts_with("{") { selected = arg.clone() } }
+    let found: Option<Vec<str>> = if text.is_empty() { .None } else { cached_choices(text, args[0], selected) catch { _ => .None } }
+    let out: Vec<str> = []
+    let .Some(choices) = found else { return (move out, cli.COMP_NO_FILE) }
+    if !prefix.contains("=") {
+        for choice in choices { if choice.starts_with(prefix) { out.push(choice.clone()) } }
+        out.sort()
+    }
+    (move out, cli.COMP_NO_FILE | cli.COMP_NO_SPACE)
+}
+
+test "run completion offers tools and the selected tool's parameters" {
+    let cache = r#"{"servers":{"fs":[{"Name":"read","Schema":{"properties":{"path":{},"limit":{}}}},{"Name":"write","Schema":null}]}}"#
+    assert (cached_choices(cache, "fs", "")? ?? []) == ["read", "write"]
+    assert (cached_choices(cache, "fs", "read")? ?? []) == ["limit=", "path=", "read", "write"]
+    assert cached_choices(cache, "other", "")?.is_none()
+}

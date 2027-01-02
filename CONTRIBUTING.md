@@ -85,6 +85,8 @@ make && make test ARGS="tests/serve"        # rebuild ./term-llm and run web/ser
 ```
 
 To refresh the other generated artifacts, run
+`python3 scripts/generate/completion_tables.py "$GO_CHECKOUT"` (config keys,
+curated models and tool names for shell completion; requires Go),
 `python3 scripts/generate/builtin_agents.py "$GO_CHECKOUT"` (requires PyYAML),
 `python3 scripts/generate/codemode_prelude.py` (from
 `src/internal/codemode/prelude.js`), or

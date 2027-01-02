@@ -474,6 +474,34 @@ static void ensure_wal(sqlite3 *db) {
         db_exec(db, "PRAGMA journal_mode=WAL;");
     db_exec(db, "PRAGMA synchronous=NORMAL;");
 }
+// Agents, or the fragment paths of one agent ("" for all), as a JSON array for
+// shell completion. Returns 0 if the database cannot be read.
+uint64_t term_memory_names(const uint8_t *input, size_t len, uint8_t *out, size_t cap) {
+    json_t *args = json_loadb((const char *)input, len, 0, NULL), *rows = NULL, *names = NULL, *row;
+    Mem m = {.now = "", .op = "", .agent = mm_s(args, "agent")};
+    int needs_wal = 0;
+    size_t size = 0, i;
+    if (!json_is_object(args) || open_store(&m, mm_s(args, "db"), 0, 0, &needs_wal))
+        goto out;
+    if (json_is_true(json_object_get(args, "paths")))
+        rows = mm_rows(&m, "SELECT DISTINCT path AS name FROM memory_fragments WHERE (?1='' OR agent=?1) ORDER BY path",
+                       "s", m.agent);
+    else
+        rows = mm_rows(&m, "SELECT DISTINCT agent AS name FROM memory_fragments ORDER BY agent", "");
+    names = rows ? json_array() : NULL;
+    if (!names)
+        goto out;
+    json_array_foreach(rows, i, row)
+        json_array_append(names, json_object_get(row, "name"));
+    size = json_dumpb(names, (char *)out, cap, JSON_COMPACT);
+out:
+    if (m.db)
+        sqlite3_close(m.db);
+    json_decref(names);
+    json_decref(rows);
+    json_decref(args);
+    return size <= cap ? size : 0;
+}
 uint64_t term_memory_command(const uint8_t *input, size_t len) {
     json_t *args = json_loadb((const char *)input, len, 0, NULL), *result = NULL;
     json_t *opts = json_object_get(args, "flags");

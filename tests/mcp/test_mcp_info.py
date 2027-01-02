@@ -104,6 +104,11 @@ class McpInfoTests(unittest.TestCase):
         self.assertIsInstance(cursor, str, second_params)
         self.assertTrue(cursor, second_params)
 
+        # Shell completion for "mcp run" reads the saved tool list.
+        saved = json.loads(next(self.root.rglob("mcp-tools-cache.json")).read_text(encoding="utf-8"))
+        self.assertEqual([tool.keys() for tool in saved["servers"]["demo"]],
+                         [{"Name", "Description", "Schema"}] * 3)
+
         stdout = proc.stdout.decode("utf-8")
         self.assertIn("MCP server 'demo'", stdout)
         self.assertIn("Available tools (3)", stdout)

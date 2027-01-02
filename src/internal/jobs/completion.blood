@@ -1,0 +1,46 @@
+namespace jobs
+
+// A shell waits for completion, so an unavailable server gets half a second.
+priv fn completion_rows(server: str, token: str, path: str) -> str needs { image.Native, std.sys.Env } {
+    let o = Opts { server: server.trim().clone(), token: token.clone(), timeout: 500 }
+    if o.server.is_empty() { o.server = std.sys.Env.var_non_empty("TERM_LLM_JOBS_SERVER") ?? "http://127.0.0.1:8080" }
+    if o.token.is_empty() { o.token = std.sys.Env.var("TERM_LLM_JOBS_TOKEN") ?? "" }
+    while o.server.ends_with("/") { o.server = o.server[..o.server.len() - 1].clone() }
+    match jobs_http(o, Route { method: "GET", path: path.clone() }, "") {
+        .Ok(raw) => match jobs_data(raw) { .Ok(rows) => rows, .Err(_) => "[]" },
+        .Err(_) => "[]",
+    }
+}
+
+priv fn job_choices(data: str, prefix: str, runs: bool) -> Vec<str> {
+    let typed = std.text.lower(prefix)
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let rows = std.json.Cursor.new(data)
+    while (rows.next_elem() catch { _ => .None }) is .Some(row) {
+        let id = jobs_value(row, "id")
+        let name = if runs { "" } else { jobs_value(row, "name") }
+        let about = if runs { "${jobs_value(row, "status")} ${jobs_value(row, "job_id")}" } else { name.clone() }
+        if std.text.lower(id).starts_with(typed) && seen.insert("$id\t$about") { out.push("$id\t$about") }
+        if !name.is_empty() && std.text.lower(name).starts_with(typed) && seen.insert("$name\t$id") { out.push("$name\t$id") }
+    }
+    out.sort()
+    out
+}
+
+/// Job IDs and names, each described by the other.
+pub fn complete_jobs(server: str, token: str, prefix: str) -> Vec<str> needs { image.Native, std.sys.Env } {
+    job_choices(completion_rows(server, token, "/v2/jobs?limit=500"), prefix, false)
+}
+
+/// Run IDs, described by status and job.
+pub fn complete_runs(server: str, token: str, prefix: str) -> Vec<str> needs { image.Native, std.sys.Env } {
+    job_choices(completion_rows(server, token, "/v2/runs?limit=200&offset=0&summary=true"), prefix, true)
+}
+
+test "job completion matches either identifier without regard to case" {
+    let jobs = r#"[{"id":"job_2","name":"Nightly"},{"id":"job_1","name":""},{"id":"job_2","name":"Nightly"}]"#
+    assert job_choices(jobs, "", false) == ["Nightly\tjob_2", "job_1\t", "job_2\tNightly"]
+    assert job_choices(jobs, "NIGHT", false) == ["Nightly\tjob_2"]
+    assert job_choices(r#"[{"id":"run_1","status":"running","job_id":"job_2"}]"#, "run", true) == ["run_1\trunning job_2"]
+}

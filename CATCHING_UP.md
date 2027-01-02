@@ -24,7 +24,7 @@ match yet. Each is described in the guide named here. Close them before they gro
 | `ccfffb0b6` | Chat saves a handover when the turn ends, not when it happens; web restart recovery; usage split by provider | [storage](docs/storage.md), [automation](docs/automation.md) |
 | `ccfffb0b6` | `serve` agents, `serve api` and named jobs accept a remote provider only when it has an `on_refusal` rule; Go accepts any | [automation](docs/automation.md) |
 | `39788763d` | The proxy's client config editor, preview and export; discovered rules on routes that still use the Go SDK | [automation](docs/automation.md) |
-| `0fe3a3ca3` | Shell completion; `ask`, `chat`, `serve` and `serve proxy` still parse their flags a second time behind the command tree | [cli](docs/cli.md#command-tree-coverage) |
+| `0fe3a3ca3` | Live and saved model lists in [shell completion](docs/cli.md#shell-completion); `ask`, `chat`, `serve` and `serve proxy` still parse their flags a second time behind the command tree | [cli](docs/cli.md#command-tree-coverage) |
 
 ## See what is new
 

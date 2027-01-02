@@ -264,6 +264,97 @@ static int index_refusal(json_t *root, json_t *entry, const char *name, json_t *
     return json_object_set_new(entry, "refusal", info);
 }
 
+// What shell completion needs from Go's loaded provider config. Every field is
+// left out unless it applies, so the index of a plain config does not change.
+static bool index_blank(json_t *value)
+{
+    const char *s = json_string_value(value);
+    size_t width;
+    while (s && (width = provider_go_space((const unsigned char *)s)) != 0) s += width;
+    return !s || !*s;
+}
+
+// Go UsesEndpointModelCatalog: a custom endpoint defines its own model list.
+static bool index_endpoint_catalog(const ProviderSpec *spec, json_t *block)
+{
+    const char *base = json_string_value(json_object_get(block, "base_url")), *public = NULL;
+    bool headers = json_object_size(json_object_get(block, "headers")) > 0, blank = index_blank(json_object_get(block, "base_url"));
+    if (!strcmp(spec->name, generic_type) || !strcmp(spec->name, "vllm")) return true;
+    if (!strcmp(spec->name, "opencode-go")) return headers;
+    if (!strcmp(spec->name, "openai")) {
+        public = "https://api.openai.com/v1";
+        if (blank) base = getenv("OPENAI_BASE_URL");
+    } else if (!strcmp(spec->name, "anthropic")) {
+        public = "https://api.anthropic.com";
+        if (blank) base = getenv("ANTHROPIC_BASE_URL");
+    } else if (!strcmp(spec->name, "openrouter")) {
+        if (headers) return true;
+        public = "https://openrouter.ai/api/v1";
+    } else {
+        static const char *const scoped[] = {"venice", "zen", "xai", "nearai", "sambanova", "obscurify"};
+        for (size_t i = 0; i < sizeof scoped / sizeof *scoped; ++i)
+            if (!strcmp(spec->name, scoped[i])) return headers || !blank;
+        return false;
+    }
+    size_t n = base ? strlen(base) : 0;
+    while (n && base[n - 1] == '/') --n;
+    return n && (n != strlen(public) || memcmp(base, public, n));
+}
+
+// Go lists every entry by its alias or ID, then each declared effort variant.
+// Aliases map to the ID the provider receives.
+static void index_model_names(json_t *entry, json_t *block)
+{
+    json_t *rows = json_object_get(block, "models"), *names = json_array(), *upstream = json_object();
+    size_t count = json_array_size(rows);
+    bool objects = false;
+    if (count > INDEX_MODELS_MAX) count = INDEX_MODELS_MAX;
+    for (size_t i = 0; names && upstream && i < 2 * count; ++i) {
+        json_t *row = json_array_get(rows, i % count);
+        bool object = json_is_object(row);
+        const char *id = index_model(object ? json_object_get(row, "id") : row);
+        const char *alias = object ? index_model(json_object_get(row, "alias")) : NULL;
+        const char *name = alias ? alias : id;
+        if (!name) continue;
+        if (i < count) {
+            json_array_append_new(names, json_string(name));
+            if (alias && id) json_object_set_new(upstream, alias, json_string(id));
+            objects = objects || object;
+            continue;
+        }
+        json_t *efforts = object ? json_object_get(row, "reasoning_efforts") : NULL;
+        for (size_t j = 0; j < json_array_size(efforts) && j < 16; ++j) {
+            const char *level = index_model(json_array_get(efforts, j));
+            char full[INDEX_MODEL_MAX + 32], target[INDEX_MODEL_MAX + 32];
+            if (!level || strlen(level) > 24) continue;
+            snprintf(full, sizeof full, "%s-%s", name, level);
+            snprintf(target, sizeof target, "%s-%s", id ? id : name, level);
+            json_array_append_new(names, json_string(full));
+            if (alias && id) json_object_set_new(upstream, full, json_string(target));
+        }
+    }
+    if (objects) json_object_set(entry, "model_names", names);
+    if (json_object_size(upstream)) json_object_set(entry, "upstream", upstream);
+    json_decref(names);
+    json_decref(upstream);
+}
+
+static void index_completion(json_t *entry, json_t *block, const ProviderSpec *spec, bool builtin)
+{
+    if (index_endpoint_catalog(spec, block)) json_object_set_new(entry, "endpoint_catalog", json_true());
+    // Go gives no default model to these built-ins or to a named provider.
+    bool bare = !strcmp(spec->name, "ollama") || !strcmp(spec->name, "agy-bin") || !strcmp(spec->name, "copilot");
+    if ((!builtin || bare) && index_blank(json_object_get(block, "model")))
+        json_object_set_new(entry, "model_unset", json_true());
+    if (!block) return;
+    if (!index_blank(json_object_get(block, "base_url"))) json_object_set_new(entry, "custom_base", json_true());
+    if (json_object_size(json_object_get(block, "headers"))) json_object_set_new(entry, "custom_headers", json_true());
+    const char *reasoning = index_string(json_object_get(block, "reasoning"), 16);
+    if (json_is_true(json_object_get(block, "reasoning"))) reasoning = "true";
+    if (reasoning && *reasoning) json_object_set_new(entry, "reasoning", json_string(reasoning));
+    index_model_names(entry, block);
+}
+
 static int index_add(json_t *index, const char *name, json_t *block, const ProviderSpec *spec,
                      const ProviderSpec *named_direct, bool named_scoped)
 {
@@ -304,6 +395,7 @@ static int index_add(json_t *index, const char *name, json_t *block, const Provi
     }
     if (index_fast_target(entry, block, spec)) { json_decref(entry); return -1; }
     if (block) index_model_controls(entry, block);
+    index_completion(entry, block, spec, provider_spec(name) != NULL);
     if (block && strcmp(spec->wire, "chatgpt")) index_budgets(entry, block);
     return json_object_set_new(index, name, entry);
 }
@@ -350,6 +442,15 @@ json_t *provider_index(json_t *root)
             json_t *scope=names?names:json_object_get(proxy,"direct"),*v;size_t i;int listed=0;
             json_array_foreach(scope,i,v)if(json_is_string(v)&&!strcmp(json_string_value(v),key))listed=1;
             if(names?listed:!listed)json_object_set_new(item,"configured",json_true());
+        }
+    }
+    const char *mode = index_string(json_object_get(root, "provider_discovery"), 64);
+    if (mode && *mode) {
+        const char *name;
+        json_t *entry;
+        json_object_foreach(index, name, entry) {
+            json_object_set_new(entry, "discovery", json_string(mode));
+            if (json_object_get(providers, name)) json_object_set_new(entry, "declared", json_true());
         }
     }
     if (refusal_rules(root)) {

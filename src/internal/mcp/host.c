@@ -66,6 +66,7 @@ static void disconnect_peer(size_t idx) {
     close_peer(idx);
 }
 
+static bool save_tools; // the mcp info and run commands save the tool list
 static int connect_peer(const char *name, json_t *cfg, const char *path, const char **err) {
     if (!name_ok(name) || !json_is_object(cfg)) { *err = "MCP server not found"; return -1; }
     if (peer_index(name) != MP_MAX) return 0;
@@ -115,6 +116,7 @@ static int connect_peer(const char *name, json_t *cfg, const char *path, const c
         goto done;
     }
     free(wire);
+    if (save_tools) mp_cache_tools(name, raw);
     rv = 0;
 done:
     json_decref(tools);
@@ -220,6 +222,7 @@ static char *direct(json_t *argv,const char *path,const char **err) {
     const char *op=json_string_value(json_array_get(argv,0)),*name=json_string_value(json_array_get(argv,1));
     if(!op)return NULL;
     if(!strcmp(op,"list"))return names(false);
+    save_tools=!strcmp(op,"info")||!strcmp(op,"run");
     if(!strcmp(op,"info")) {
         if(connect_peer(name,json_object_get(servers,name),path,err))return NULL;
         char *info=NULL;size_t len=0;

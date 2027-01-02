@@ -70,9 +70,11 @@ goals conflict the earlier one wins.
 
 Generated files are `internal/agents/builtin/data.blood`, `internal/serveui/assets.inc`,
 `internal/codemode/prelude.h`, `internal/live/page.inc`,
-`internal/sqliteutil/schema.inc`, `internal/tools/catalog.inc` and OpenCode Go's
-`rules.blood`. Change the source and rerun the generator in `scripts/generate/`
-(`tests/oracle/generate.py` for the schema) instead of editing them.
+`internal/sqliteutil/schema.inc`, `internal/tools/catalog.inc`,
+`internal/config/key_specs.blood`, `internal/llm/model_tables.blood`,
+`internal/tools/names.blood` and OpenCode Go's `rules.blood`. Change the source
+and rerun the generator in `scripts/generate/` (`tests/oracle/generate.py` for
+the schema) instead of editing them.
 
 ## Build and test
 

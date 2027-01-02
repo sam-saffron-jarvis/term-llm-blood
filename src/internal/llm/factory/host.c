@@ -194,6 +194,31 @@ uint64_t term_provider_finish_turn(void) {
 
 // Public metadata is used for pure model resolution in Blood. Hold the same
 // snapshot for native requests rather than re-reading YAML per tool round.
+// Names that shell completion offers from sections other than providers.
+uint64_t term_completion_names(const uint8_t *data,size_t len,uint8_t *out,size_t cap) {
+    json_t *root=provider_yaml(data,len),*names=json_object(),*section,*value;
+    uint64_t size=0;
+    if(json_is_object(root) && names){
+        const char *key,*sections[]={"classify","embed"};
+        for(size_t i=0;i<2;i++){
+            json_t *list=json_array();
+            section=json_object_get(json_object_get(root,sections[i]),"providers");
+            json_object_foreach(section,key,value)
+                if(strlen(key)<=128) json_array_append_new(list,json_string(key));
+            json_object_set_new(names,sections[i],list);
+        }
+        section=json_object_get(json_object_get(root,"image"),"venice");
+        const char *fields[]={"model","edit_model"};
+        for(size_t i=0;i<2;i++){
+            value=json_object_get(section,fields[i]);
+            if(json_is_string(value) && json_string_length(value)<=256) json_object_set(names,fields[i],value);
+        }
+        size=json_dumpb(names,(char*)out,cap,JSON_COMPACT);
+    }
+    json_decref(names);json_decref(root);
+    return size<=cap?size:0;
+}
+
 uint64_t term_provider_index(const uint8_t *data,size_t len,uint8_t *out,size_t cap) {
     provider_close();pv.root=provider_yaml(data,len);
     if(!json_is_object(pv.root))return 0;

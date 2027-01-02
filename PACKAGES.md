@@ -48,6 +48,7 @@ directory and its row get out of step.
 | `internal/jobs` | Same | The `jobs` client command |
 | `internal/jobs/store` | `internal/jobs` | Jobs database |
 | `internal/live` | Same | Browser voice calls |
+| `internal/llm` | Same | Provider and model choices for shell completion |
 | `internal/llm/core` | Same | Types and rules shared by every provider |
 | `internal/llm/engine` | Same | Turn limits, tool-call assembly and finish reasons |
 | `internal/llm/factory` | Same | Provider and model selection |

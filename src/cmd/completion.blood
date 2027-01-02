@@ -1,0 +1,422 @@
+namespace cmd
+
+// Shell completion callbacks from Go's cmd/completion.go and the ValidArgs and
+// flag completion functions beside each command. Callbacks read local state
+// only, except the jobs callbacks, which ask the jobs server.
+priv fn with_prefix(items: Vec<str>, prefix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { if item.starts_with(prefix) { out.push(item.clone()) } }
+    out
+}
+
+priv fn only(items: Vec<str>, prefix: str) -> (Vec<str>,u64) { (with_prefix(items, prefix), cli.COMP_NO_FILE) }
+
+priv fn completion_config_path(flags: cli.FlagSet) -> str needs { std.sys.Env } {
+    if flags.changed("config") { flag_string(flags, "config") } else { std.sys.Env.var("TERM_LLM_CONFIG") ?? "" }
+}
+
+// Names taken straight from the config file. A missing or unreadable file
+// leaves the built-in choices.
+priv struct CompletionConfig {
+    providers: llm.CompletionCatalog,
+    classify: Vec<str> = [],
+    embed: Vec<str> = [],
+    venice_model: str = "nano-banana-pro",
+    venice_edit_model: str = "",
+}
+
+priv fn completion_names(text: str, mut out: CompletionConfig) needs { config.Yaml } {
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = config.Yaml.completion_names(std.bytes.of_str(text), mut buf.slice_mut(0, buf.len()))
+    if n == 0 || n > buf.len() { return }
+    try {
+        let doc = std.json.Cursor.new(buf.to_str_range(0, n)?)
+        while (doc.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            if key == "model" { out.venice_model = field.value.as_str()? }
+            else if key == "edit_model" { out.venice_edit_model = field.value.as_str()? }
+            else {
+                let names: Vec<str> = []
+                let items = field.value.clone()
+                while (items.next_elem()?) is .Some(item) { names.push(item.as_str()?) }
+                names.sort()
+                if key == "classify" { out.classify = move names } else { out.embed = move names }
+            }
+        }
+    } catch { _ => () }
+}
+
+priv fn completion_config(flags: cli.FlagSet) -> CompletionConfig needs { config.Yaml, std.sys.Env, std.sys.Fs } {
+    let explicit = completion_config_path(flags)
+    let path = config.config_path(explicit)
+    let text: Option<str> = if path.is_empty() { .Some("") } else {
+        match config.read_file(path, !explicit.is_empty()) { .Ok(value) => .Some(value ?? ""), .Err(_) => .None }
+    }
+    if text is .Some(source) {
+        // An empty index means the provider section was rejected.
+        if config.parse_config(source) is .Ok(cfg) && !cfg.provider_json.is_empty() {
+            let out = CompletionConfig { providers: llm.completion_catalog(cfg.provider_json, true) }
+            completion_names(source, mut out)
+            return out
+        }
+    }
+    let builtin = match config.provider_attach(CliConfig {}, "") { .Ok(cfg) => cfg.provider_json.clone(), .Err(_) => "" }
+    CompletionConfig { providers: llm.completion_catalog(builtin, false) }
+}
+
+priv fn venice_images(cfg: CompletionConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for model in [cfg.venice_model.clone(), cfg.venice_edit_model.clone()] {
+        if !model.is_empty() && !out.contains(model) { out.push(model.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn embed_providers(cfg: CompletionConfig) -> Vec<str> {
+    let out: Vec<str> = ["gemini", "openai", "chatgpt", "venice", "jina", "voyage", "ollama"]
+    for name in cfg.embed { out.push(name.clone()) }
+    out
+}
+
+priv fn classify_providers(cfg: CompletionConfig) -> Vec<str> {
+    let out = config.classify_provider_types()
+    for name in cfg.classify { if !out.contains(name) { out.push(name.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn config_keys(cfg: CompletionConfig, prefix: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let keys = config.key_paths()
+    let typed = "classify.providers.typesafe."
+    let fields: Vec<str> = []
+    for key in keys { if key.starts_with(typed) { fields.push(key[typed.len()..].clone()) } }
+    for name in cfg.classify { for field in fields { keys.push("classify.providers.$name.$field") } }
+    for name in cfg.embed {
+        for field in ["type", "base_url", "api_key", "model", "headers"] { keys.push("embed.providers.$name.$field") }
+    }
+    let names = config.default_provider_names()
+    for name in llm.completion_provider_names(cfg.providers) { names.push(name.clone()) }
+    let paths = config.provider_key_paths()
+    for name in names { for path in paths { keys.push("providers.$name.$path") } }
+    let out: Vec<str> = []
+    for key in keys { if key.starts_with(prefix) && seen.insert(key.clone()) { out.push(key.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn config_values(cfg: CompletionConfig, key: str) -> Vec<str> {
+    match key {
+        "approval.default_mode" | "chat.approval_mode" | "ask.approval_mode" | "edit.approval_mode" | "exec.approval_mode" |
+        "loop.approval_mode" | "serve.approval_mode" | "serve.mcp.approval_mode" => return ["prompt", "auto"],
+        "live.control_plane" => return ["off", "agent", "classify"],
+        "provider_discovery" => return ["auto", "env", "config"],
+        "default_provider" | "exec.provider" | "ask.provider" | "chat.provider" | "edit.provider" | "guardian.provider" |
+        "guardian.fallback.provider" => return llm.completion_provider_names(cfg.providers),
+        "image.provider" => return llm.completion_image_providers(cfg.providers),
+        "search.provider" => return ["duckduckgo", "exa", "exa_mcp", "perplexity", "parallel", "tavily", "brave", "google", "youcom", "keenable", "sofya", "specstream"],
+        "search.fetch_provider" => return ["jina", "exa_mcp", "none"],
+        "edit.diff_format" => return ["auto", "udiff", "replace"],
+        "guardian.backend" => return ["llm", "classify"],
+        "classify.default_provider" | "guardian.classify.provider" | "live.classify.provider" | "tools.grep_rerank.provider" => return classify_providers(cfg),
+        "embed.provider" => return embed_providers(cfg),
+        "image.venice.model" => return if cfg.venice_model.is_empty() { [] } else { [cfg.venice_model.clone()] },
+        "image.venice.edit_model" => return if cfg.venice_edit_model.is_empty() { [] } else { [cfg.venice_edit_model.clone()] },
+        "image.gemini.model" | "image.openai.model" | "image.chatgpt.model" | "image.flux.model" => return llm.image_models(key[6..key.len() - 6]),
+        _ => (),
+    }
+    if config.boolean_key(key) { return ["true", "false"] }
+    if key.starts_with("classify.providers.") && key.ends_with(".type") { return config.classify_provider_types() }
+    if !key.starts_with("providers.") { return [] }
+    if key.ends_with(".fast_provider") { return llm.completion_provider_names(cfg.providers) }
+    if key.ends_with(".reasoning") { return ["auto", "enabled", "disabled"] }
+    let path = key[10..].clone()
+    let (provider, field, _) = cli.split_first(path, ".")
+    match field {
+        "model" => llm.completion_config_models(cfg.providers, provider),
+        "fast_model" => llm.completion_config_models(cfg.providers, llm.completion_fast_provider(cfg.providers, provider)),
+        "credentials" => if provider == "anthropic" { ["api_key", "claude"] } else { ["api_key"] },
+        _ => [],
+    }
+}
+
+priv fn agent_path(value: str) -> bool {
+    if value.contains("/") || value.contains("\\") { return true }
+    if value.len() < 3 || value.byte(1) != ':' { return false }
+    let drive = value.byte(0)
+    (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
+}
+
+// An unreadable config fails the whole callback, as it does in Go.
+priv fn agent_choices(flags: cli.FlagSet, prefix: str) -> (Vec<str>,u64)
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let names: Result<Vec<str>,str> = match config.load_config(completion_config_path(flags), true, true) {
+        .Ok(cfg) => agents.names(cfg),
+        .Err(message) => .Err(message),
+    }
+    match names { .Ok(found) => only(found, prefix), .Err(_) => ([], cli.COMP_ERROR) }
+}
+
+priv fn skill_choices(flags: cli.FlagSet, prefix: str) -> (Vec<str>,u64)
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs } {
+    let docs: Result<Vec<agents.profile.SkillDoc>,str> = match config.load_config(completion_config_path(flags), true, true) {
+        .Ok(cfg) => skills.skill_catalog(cfg, false),
+        .Err(message) => .Err(message),
+    }
+    let names: Vec<str> = []
+    match docs {
+        .Ok(found) => { for doc in found { names.push(doc.name.clone()) } },
+        .Err(_) => return ([], cli.COMP_ERROR),
+    }
+    only(names, prefix)
+}
+
+// Complete the last item of a comma-separated value, keeping the items before
+// it and leaving out the ones already present.
+priv fn list_choices(items: Vec<str>, prefix: str, first: str = "") -> (Vec<str>,u64) {
+    // The separator belongs to the kept text.
+    let at = if prefix.contains(",") { (prefix.rfind(",") ?? 0) + 1 } else { 0 }
+    let entered = Set.new<str>()
+    let kept = ""
+    if at > 0 {
+        let before = prefix[..at - 1].clone()
+        for item in before.split(",") { let _ = entered.insert(item.trim().clone()) }
+        if at > 1 { kept = prefix[..at].clone() }
+    }
+    let typed = prefix[at..].clone()
+    let out: Vec<str> = []
+    if at == 0 && !first.is_empty() && first.starts_with(typed) { out.push(first.clone()) }
+    for item in items {
+        if !entered.contains(item) && item.starts_with(typed) { out.push("$kept$item") }
+    }
+    (move out, cli.COMP_NO_FILE | cli.COMP_NO_SPACE)
+}
+
+priv fn transcribe_models(provider: str) -> (Vec<str>,u64) {
+    match if provider.is_empty() { "venice" } else { provider.clone() } {
+        "venice" => (["nvidia/parakeet-tdt-0.6b-v3", "openai/whisper-large-v3", "fal-ai/wizper", "elevenlabs/scribe-v2", "stt-xai-v1"], cli.COMP_NO_FILE),
+        "elevenlabs" => (["scribe_v2", "scribe_v1"], cli.COMP_NO_FILE),
+        "mistral" => (["voxtral-mini-latest", "voxtral-small-latest"], cli.COMP_NO_FILE),
+        "chatgpt" => ([], cli.COMP_NO_FILE),
+        "whisper-cli" => ([], cli.COMP_DEFAULT),
+        _ => (["whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"], cli.COMP_NO_FILE),
+    }
+}
+
+priv fn serve_choices(args: Vec<str>, prefix: str) -> (Vec<str>,u64) {
+    let out: Vec<str> = []
+    for (name, about) in [("web", "HTTP server with chat UI"), ("api", "HTTP server with API endpoints only (no UI)"),
+        ("jobs", "Async job runner with HTTP management API"), ("telegram", "Telegram bot")] {
+        if !args.contains(name) && name.starts_with(prefix) { out.push("$name\t$about") }
+    }
+    (move out, cli.COMP_NO_FILE)
+}
+
+/// Run the callback the parser asked for.
+priv fn completion_choices(req: cli.CompletionRequest) -> (Vec<str>,u64)
+needs { config.Yaml, agents.profile.Native, image.Native, mcp.CatalogNative, std.sys.Env, std.sys.Fs } {
+    let prefix = req.prefix
+    let flags = req.flags
+    let none: (Vec<str>,u64) = ([], cli.COMP_NO_FILE)
+    match req.key {
+        "provider" => llm.complete_provider(completion_config(flags).providers, prefix),
+        "image-provider" => {
+            let cfg = completion_config(flags)
+            llm.complete_image_provider(cfg.providers, venice_images(cfg), prefix)
+        },
+        "embed-provider" => {
+            let directive = if prefix.contains(":") { cli.COMP_NO_FILE } else { cli.COMP_NO_FILE | cli.COMP_NO_SPACE }
+            (with_prefix(embed_providers(completion_config(flags)), prefix), directive)
+        },
+        "usage-provider" => only(["agy-bin", "chatgpt", "grok", "claude-bin", "cursor-bin", "opencode-go", "openrouter",
+            "claude-code", "claude", "copilot", "term-llm", "all"], prefix),
+        // Go returns these lists whole and leaves the filtering to the shell.
+        "image-size" => (["1K", "2K", "4K", "native"], cli.COMP_NO_FILE),
+        "embed-format" => (["json", "array", "plain"], cli.COMP_NO_FILE),
+        "embed-task" => (["RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT", "SEMANTIC_SIMILARITY", "CLASSIFICATION", "CLUSTERING",
+            "CODE_RETRIEVAL_QUERY", "QUESTION_ANSWERING", "FACT_VERIFICATION"], cli.COMP_NO_FILE),
+        "transcribe-provider" => (["openai", "chatgpt", "mistral", "venice", "elevenlabs", "local", "whisper-cli"], cli.COMP_NO_FILE),
+        "transcribe-model" => transcribe_models(flag_string(flags, "provider").trim()),
+        "approval" => only(["prompt", "auto", "yolo"], prefix),
+        "tools" => list_choices(tools.valid_tool_names(), prefix, "all"),
+        "mcp" => {
+            let servers = mcp.server_names()
+            if servers.is_empty() { none } else { list_choices(servers, prefix) }
+        },
+        "skills" => {
+            let (names, directive) = skill_choices(flags, prefix)
+            let out: Vec<str> = ["all", "none"]
+            for name in names { out.push(name.clone()) }
+            (move out, directive)
+        },
+        "agent" => if agent_path(prefix) { ([], cli.COMP_FILTER_DIRS) } else { agent_choices(flags, prefix) },
+        "at-agent" => {
+            if !prefix.starts_with("@") { return ([], cli.COMP_DEFAULT) }
+            let (names, directive) = agent_choices(flags, prefix[1..])
+            let out: Vec<str> = []
+            for name in names { out.push("@$name") }
+            (move out, directive)
+        },
+        "agent-name" => if req.args.is_empty() { agent_choices(flags, prefix) } else { none },
+        "skill-name" => if req.args.is_empty() { skill_choices(flags, prefix) } else { none },
+        "serve" => serve_choices(req.args, prefix),
+        "mcp-server" => if req.args.is_empty() { only(mcp.server_names(), prefix) } else { none },
+        "mcp-run" => if req.args.is_empty() { only(mcp.server_names(), prefix) } else { mcp.complete_run(req.args, prefix) },
+        "jobs" => (jobs.complete_jobs(flag_string(flags, "server"), flag_string(flags, "token"), prefix), cli.COMP_NO_FILE),
+        "job-runs" => (jobs.complete_runs(flag_string(flags, "server"), flag_string(flags, "token"), prefix), cli.COMP_NO_FILE),
+        "memory-agent" => match memory.stored_names(flag_string(flags, "db")) {
+            .Some(names) => only(names, prefix),
+            .None => ([], cli.COMP_ERROR),
+        },
+        "memory-path" => {
+            if !req.args.is_empty() { return none }
+            match memory.stored_names(flag_string(flags, "db"), true, flag_string(flags, "agent").trim()) {
+                .Some(names) => only(names, prefix),
+                .None => ([], cli.COMP_ERROR),
+            }
+        },
+        "config-key" => if req.args.is_empty() { only(config_keys(completion_config(flags), prefix), prefix) } else { none },
+        "config-value" => {
+            if req.args.len() > 1 { return none }
+            let cfg = completion_config(flags)
+            if req.args.is_empty() { only(config_keys(cfg, prefix), prefix) } else { only(config_values(cfg, req.args[0]), prefix) }
+        },
+        _ => ([], cli.COMP_DEFAULT),
+    }
+}
+
+priv fn print_completion(output: str, stderr: str) -> u8 needs { std.sys.Stdio } {
+    let code = print_cli(output)
+    std.sys.Stdio.write_err_bytes(stderr) catch { std.sys.IoError { .. } => () }
+    code
+}
+
+/// Finish a completion request the tree could not answer by itself.
+priv fn run_completion(mut result: cli.CompletionResult) -> u8
+needs { config.Yaml, agents.profile.Native, image.Native, mcp.CatalogNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if result.request is .Some(req) {
+        let (candidates, directive) = completion_choices(req)
+        result.finish(candidates, directive)
+    }
+    let shown = result.render()
+    print_completion(shown.output, shown.stderr)
+}
+
+priv fn is_completion(args: Vec<str>) -> bool {
+    !args.is_empty() && (args[0] == cli.COMPLETE_REQUEST || args[0] == cli.COMPLETE_NO_DESC_REQUEST)
+}
+
+/// Move common flags behind the command they precede, for the command line
+/// itself or the one a shell asks to complete.
+priv fn normalize_args(tree: cli.Tree, args: Vec<str>) -> Vec<str> {
+    if !is_completion(args) { return normalize_precommand(tree, args) }
+    let out: Vec<str> = [args[0].clone()]
+    for word in normalize_precommand(tree, args.slice(1, args.len())) { out.push(word.clone()) }
+    out
+}
+
+priv fn commands_supporting(tree: cli.Tree, names: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in tree.sorted_children(0) {
+        if !normalizes_common(tree.commands[id].name()) { continue }
+        let all = true
+        for name in names { if tree.commands[id].local.lookup(name).is_none() { all = false } }
+        if all { out.push(id) }
+    }
+    out
+}
+
+// The common flags before the cursor, or none once a command, an unknown word
+// or a flag without its value is there.
+priv fn precommand_names(tree: cli.Tree, common: cli.FlagSet, args: Vec<str>) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i]
+        if token == "--" || tree.find_child(0, token).is_some() { return .None }
+        let found = precommand_flag(common, token)
+        let root = tree.commands[0].persistent
+        let flag = if found is .Some(f) { common.flags[f] } else if precommand_flag(root, token) is .Some(r) { root.flags[r] } else { return .None }
+        i += 1
+        if !token.contains("=") && flag.value.kind() != "bool" && flag.no_opt_def_val == "" { i += 1 }
+        if i > args.len() { return .None }
+        if found.is_some() { names.push(flag.name.clone()) }
+    }
+    .Some(names)
+}
+
+priv fn precommand_result(candidates: Vec<str>, directive: u64, no_desc: bool) -> str {
+    let out = ""
+    for item in candidates {
+        let (line, _, _) = cli.split_first(item, "\n")
+        let (name, _, _) = cli.split_first(line, "\t")
+        out.push(if no_desc { name.trim() } else { line.trim() })
+        out.push("\n")
+    }
+    out.push(":$directive\n")
+    out
+}
+
+// The tree cannot route "-p openai <tab>": the command is not there yet. Answer
+// flag values, flag names and the commands that accept the flags given so far.
+priv fn precommand_completion(tree: cli.Tree, args: Vec<str>) -> Option<(str,u64)>
+needs { config.Yaml, agents.profile.Native, image.Native, mcp.CatalogNative, std.sys.Env, std.sys.Fs } {
+    if args.len() < 2 || !is_completion(args) { return .None }
+    let no_desc = args[0] == cli.COMPLETE_NO_DESC_REQUEST
+    let words = args.slice(1, args.len() - 1)
+    let typed = args[args.len() - 1].clone()
+    let common = precommand_flags()
+
+    let inline = typed.starts_with("-") && typed.contains("=")
+    let token = if inline { typed.clone() } else if words.is_empty() { "" } else { words[words.len() - 1].clone() }
+    if precommand_flag(common, token) is .Some(f) && common.flags[f].value.kind() != "bool" && (inline || !token.contains("=")) {
+        let before = if inline { words.clone() } else { words.slice(0, words.len() - 1) }
+        if precommand_names(tree, common, before) is .Some(names) {
+            names.push(common.flags[f].name.clone())
+            let owners = commands_supporting(tree, names)
+            if !owners.is_empty() {
+                let owner = commands_supporting(tree, [common.flags[f].name.clone()])[0]
+                let local = tree.commands[owner].local
+                let .Some(i) = local.lookup(common.flags[f].name) else { return .None }
+                let key = local.flags[i].completion.clone()
+                let (candidates, directive): (Vec<str>,u64) = if key.is_empty() { ([], cli.COMP_NO_FILE) } else {
+                    completion_choices(cli.CompletionRequest { key, command: 0, flag: .None, args: [],
+                        prefix: if inline { typed[(typed.find("=") ?? 0) + 1..].clone() } else { typed.clone() }, flags: cli.FlagSet.new() })
+                }
+                return .Some((precommand_result(candidates, directive, no_desc), directive))
+            }
+        }
+    }
+    if inline { return .None }
+
+    let .Some(names) = precommand_names(tree, common, words) else { return .None }
+    let out: Vec<str> = []
+    if typed.starts_with("-") {
+        let seen = Set.new<str>()
+        let root = tree.flag_views(0, true).merged
+        for i in root.sorted_indices() { precommand_flag_name(mut out, mut seen, root.flags[i], typed) }
+        for flag in common.flags {
+            let wanted = names.clone()
+            wanted.push(flag.name.clone())
+            if commands_supporting(tree, wanted).is_empty() { continue }
+            let owner = commands_supporting(tree, [flag.name.clone()])[0]
+            if tree.commands[owner].local.lookup(flag.name) is .Some(i) {
+                precommand_flag_name(mut out, mut seen, tree.commands[owner].local.flags[i], typed)
+            }
+        }
+    } else {
+        if names.is_empty() { return .None }
+        for id in commands_supporting(tree, names) {
+            let child = tree.commands[id]
+            if tree.available(id) && child.name().starts_with(typed) { out.push(cli.completion_with_desc(child.name(), child.short)) }
+        }
+    }
+    .Some((precommand_result(out, cli.COMP_NO_FILE, no_desc), cli.COMP_NO_FILE))
+}
+
+priv fn precommand_flag_name(mut out: Vec<str>, mut seen: Set<str>, flag: cli.Flag, typed: str) {
+    for name in ["--${flag.name}", "-${flag.shorthand}"] {
+        if name != "-" && name.starts_with(typed) && seen.insert(name.clone()) { out.push(cli.completion_with_desc(name, flag.usage)) }
+    }
+}

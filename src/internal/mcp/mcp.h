@@ -22,6 +22,7 @@ json_t *mp_http_decode(const char *data,size_t len,json_t *id,const char **err);
 json_t *mp_rpc(Mp *s,const char *method,json_t *params,bool notify,uint64_t end,const char **err); // result or json_null() on notification
 int mp_init(Mp *s,uint64_t end,const char **err);
 json_t *mp_tools(Mp *s,uint64_t end,const char **err); // raw tools/list merged array
+void mp_cache_tools(const char *server,json_t *tools); // save a raw tools/list for shell completion
 json_t *mp_catalog(const char *server,json_t *tools,const char **err); // OpenAI tools array server__tool
 char *mp_result(json_t *result,bool *failed,const char **err); // plain textual output, structured fallback
 json_t *mp_parse_run(json_t *args,const char **err); // [tool, key=value,...] -> [{name,arguments},...]

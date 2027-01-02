@@ -442,6 +442,32 @@ copying. A still is PNG; edit one local PNG, JPEG or WebP up to 20 MiB, or use
 size or aspect ratio. A timeout or interruption doesn't cancel remote work;
 check the outcome before submitting again.
 
+## Shell completion
+
+```sh
+term-llm config completion fish             # print the script
+term-llm config completion zsh --install    # write it and show the setup step
+```
+
+Bash, zsh, fish and PowerShell are supported. `--install` writes to
+`~/.bash_completion.d`, `zsh/site-functions` under `$XDG_DATA_HOME`, or the fish
+or PowerShell completions directory under `$XDG_CONFIG_HOME`. The scripts ask the
+binary for commands, flags and values, so they also offer your own providers,
+models, agents, skills, MCP servers, config keys, jobs and memory fragments.
+`mcp run` offers the tools saved by the last `mcp info` or `mcp run`. Job names
+need a running jobs server; completion waits at most half a second for it.
+
+Some choices differ from Go until the port catches up:
+
+- Model names come only from the config and the built-in lists. Go also refreshes
+  and reads saved live lists, so it can offer more models for providers such as
+  Ollama, OpenCode Go, Copilot and Antigravity, and speed variants for ChatGPT.
+- Providers routed through a credential proxy are treated as ordinary ones, and
+  models or embedding and classification providers granted only by the proxy are missing.
+- At most 64 models per provider are offered.
+- Agent and skill names are offered without a config file. Go requires its setup
+  wizard to have run.
+
 ## Command tree coverage
 
 The CLI parses public invocations before loading configuration, opening stores,
@@ -462,7 +488,7 @@ safety checks or change which operations require approval.
 | `image` and `models` | Image: `--operation`, `--edit-model`, `--width`, `--height`, `--steps`, `--cfg-scale`, `--negative-prompt`, `--safe-mode`, `--scale`, `--enhance`, `--enhance-prompt`, `--enhance-creativity`, `--replication`. Models: `--type`. |
 | `serve` | `hub`, `mcp`, and the `telegram` platform. Web/API flags not registered: `--identity-header`, `--identity-name-header`, `--identity-email-header`, `--public-url`, `--disable-location-sharing`, `--cors-origin`, `--session-ttl`, `--session-max`, `--setup`, `--telegram-carryover-chars`, `--jobs-server`, `--jobs-workers`, `--sidebar-sessions`, `--verbose`, `--tool-map`, `--suppress-server-tool-calls`, `--files-dir`, `--enable-widgets`, `--disable-widgets`, `--widgets-dir`, `--extensions`, `--extensions-dir`, `--disable-extensions`, `--csp`, `--response-timeout`, `--enable-file-tracking`, `--default-agent` / `--default_agent`, `--projects`, `--no-projects`, `--hub-url`, `--hub-node-id`, `--hub-node-name`, `--hub-connect`, `--hub-register`, `--hub-registration-token`, `--passkey-auth-file`, `--passkey-bootstrap-token-file`, `--passkey-recovery-token-file`, `--print-passkey-bootstrap-token`, `--passkey-trusted-proxy`, `--passkey-session-idle`, `--passkey-session-max-age`, `--debug`, `--search`, `--native-search`, `--no-native-search`, `--mcp`, `--max-turns`, `--tools`, `--write-dir`, `--shell-allow`, `--system-message`, `--yolo`, `--auto`, `--allow-project-skill-tools`. |
 | `serve proxy` | `--debug-payload-dir`, `--debug-payload-max-bytes`, `--debug-payload-max-total-bytes`, `--passkey-bootstrap-token-file`, `--passkey-recovery-token-file`, `--public-url`. |
-| `config`, `agents`, `skills` | Config: `edit`, `reset`, `edit-mcp`; `completion` and dynamic shell completion are deferred to a separate change. Agents: `new`, `edit`, `copy`, `path`, `get`, `set`, `clear`, `export`, `import` and `--local`. Skills: `new`, `edit`, `copy`, `path`, `validate`, `browse`, `update`, `add` and `--local`, `--source`. |
+| `config`, `agents`, `skills` | Config: `edit`, `reset`, `edit-mcp`. Agents: `new`, `edit`, `copy`, `path`, `get`, `set`, `clear`, `export`, `import` and `--local`. Skills: `new`, `edit`, `copy`, `path`, `validate`, `browse`, `update`, `add` and `--local`, `--source`. |
 | `sessions`, `mcp` | Sessions: `delete`, `share`, `reset`, `name`, `tag`, `untag`, `browse`, `autotitle`, `export gist`, and `list --status` / `--tag`. MCP: `browse`, `login`, `logout`, upstream OAuth `status`, and registry resolution in `add`. |
 | `memory` | `mine`, `update-recent`, `promote`, `consolidate`, `images`, `fragments sync`; `search --embed-provider`. |
 | `usage`, `doctor` | Usage: `--days`, `--daily`, `--copilot-scope`, `--copilot-entity`, `--year`, `--month`, `--day`, `--copilot-model`, `--copilot-product`, `--copilot-user`, `--copilot-org`, `--copilot-enterprise`, `--copilot-cost-center`. Doctor: `--fix`, `--yes` (`-y`). |
