@@ -1,6 +1,243 @@
 namespace app.serve.sessions
 
+priv fn tool_error_key(response_id: str, call_id: str) -> str {
+    "$response_id\x1f$call_id"
+}
+
+priv fn collect_tool_errors(rows: [MessageRow]) -> Map<str, bool> {
+    let errors: Map<str, bool> = Map.new()
+    for row in rows {
+        if row.role != "tool" { continue }
+        try {
+            let arr = std.json.Cursor.new(row.parts_json)
+            if arr.kind()? != .Array { continue }
+            while (arr.next_elem()?) is .Some(part) {
+                if sql_row_str(part, "Type") != "tool_result" { continue }
+                if part.opt_field("ToolResult")? is .Some(tr) {
+                    let cid = sql_row_str(tr, "ID")
+                    let is_err = tr.bool_or("IsError", false)?
+                    if !cid.is_empty() && is_err {
+                        errors.insert(tool_error_key(row.response_id, cid), true)
+                    }
+                }
+            }
+        } catch { _ => {} }
+    }
+    move errors
+}
+
+priv fn collect_spawn_receipts(turns: [Turn]) -> Map<str, app.serve.webagents.HistoryPair> {
+    let out: Map<str, app.serve.webagents.HistoryPair> = Map.new()
+    for turn in turns {
+        for round in turn.rounds {
+            for pair in round.pairs {
+                if pair.name == "spawn_agent" && pair.spawn.is_some() {
+                    out.insert(tool_error_key(turn.response, pair.id), pair.clone())
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn push_round_parts(mut out: str, rounds: [app.serve.webagents.HistoryRound]) -> u64 {
+    let part_count: u64 = 0
+    for round in rounds {
+        if !round.content.is_empty() {
+            if part_count > 0 { out.push(",") }
+            let content = std.json.encode(round.content)
+            out.push("{\"type\":\"text\",\"text\":$content}")
+            part_count += 1
+        }
+        for pair in round.pairs {
+            if part_count > 0 { out.push(",") }
+            if pair.name == "spawn_agent" && pair.spawn.is_some() {
+                let tmp = ""
+                app.serve.childlifecycle.history_transcript(mut tmp,pair)
+                if tmp.ends_with(",") { out.push(tmp[..tmp.len() - 1]) } else { out.push(tmp) }
+                part_count += 1
+                continue
+            }
+            let id = std.json.encode(pair.id)
+            let name = std.json.encode(pair.name)
+            let arguments = std.json.encode(pair.arguments)
+            let status = if pair.failed { "error" } else { "done" }
+            // Canonical frontend summary only; provider result bodies and
+            // reasoning never become transcript tool parts.
+            out.push("{\"type\":\"tool_activity\",\"tool_call_id\":$id,\"tool_name\":$name,\"tool_arguments\":$arguments,\"tool_status\":\"$status\"}")
+            part_count += 1
+        }
+    }
+    part_count
+}
+
+priv fn render_assistant_row_parts(row: MessageRow, tool_errors: Map<str, bool>) -> str {
+    let out = "["
+    let count = push_round_parts(mut out, row.rounds.view_of())
+    try {
+        let arr = std.json.Cursor.new(row.parts_json)
+        if arr.kind()? == .Array {
+            while (arr.next_elem()?) is .Some(part) {
+                let ptype = sql_row_str(part, "Type")
+                if ptype == "text" {
+                    let t = sql_row_str(part, "Text")
+                    if !t.is_empty() {
+                        if count > 0 { out.push(",") }
+                        out.push("{\"type\":\"text\",\"text\":${std.json.encode(t)}}")
+                        count += 1
+                    }
+                } else if ptype == "tool_call" {
+                    if part.opt_field("ToolCall")? is .Some(tc) {
+                        let cid = sql_row_str(tc, "ID")
+                        let name = sql_row_str(tc, "Name")
+                        let args_str = if tc.opt_field("Arguments")? is .Some(av) {
+                            if av.kind()? == .Str { av.as_str()?.clone() }
+                            else { std.text.from_utf8_slice(av.raw()?)? }
+                        } else { "{}" }
+                        let failed = tool_errors.get_cloned(tool_error_key(row.response_id, cid)) ?? false
+                        if count > 0 { out.push(",") }
+                        out.push("{\"type\":\"tool_call\",\"tool_call_id\":${std.json.encode(cid)},\"tool_name\":${std.json.encode(name)},\"tool_arguments\":${std.json.encode(args_str)}")
+                        if failed { out.push(",\"tool_error\":true") }
+                        out.push("}")
+                        count += 1
+                    }
+                }
+            }
+        }
+    } catch { _ => {} }
+    if count == 0 {
+        out.push("{\"type\":\"text\",\"text\":${std.json.encode(row.text_content)}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn render_tool_row_parts(row: MessageRow, spawns: Map<str, app.serve.webagents.HistoryPair>) -> str {
+    let out = "["
+    let count: u64 = 0
+    try {
+        let arr = std.json.Cursor.new(row.parts_json)
+        if arr.kind()? == .Array {
+            while (arr.next_elem()?) is .Some(part) {
+                if sql_row_str(part, "Type") != "tool_result" { continue }
+                if part.opt_field("ToolResult")? is .Some(tr) {
+                    let cid = sql_row_str(tr, "ID")
+                    let name = sql_row_str(tr, "Name")
+                    if name == "spawn_agent" {
+                        if spawns.get_cloned(tool_error_key(row.response_id, cid)) is .Some(pair) {
+                            if pair.spawn is .Some(receipt) {
+                                if count > 0 { out.push(",") }
+                                let id = std.json.encode(pair.id)
+                                let failed = if pair.failed { "true" } else { "false" }
+                                out.push("{\"type\":\"tool_result\",\"tool_call_id\":$id,\"tool_name\":\"spawn_agent\",\"tool_error\":$failed")
+                                if receipt.started {
+                                    let calls = receipt.calls_started
+                                    out.push(",\"spawn_agent\":${app.serve.childlifecycle.spawn_result(receipt)},\"spawn_agent_tool_calls\":$calls")
+                                }
+                                if pair.failed { out.push(",\"tool_info\":${std.json.encode(receipt.error)}") }
+                                out.push("}")
+                                count += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch { _ => {} }
+    out.push("]")
+    out
+}
+
+priv fn web_bodies_from_rows(chat: Chat, notices: [tools.jobtools.QueuedJobHistoryNotice]) -> str {
+    let tool_errors = collect_tool_errors(chat.rows.view_of())
+    let spawns = collect_spawn_receipts(chat.turns.view_of())
+    let out = "{\"messages\":["
+    let emitted: u64 = 0
+    let idx: u64 = 0
+    let user_turn_no: u64 = 0
+    for row in chat.rows.view_of() {
+        if row.role == "system" || row.role == "developer" { continue }
+        if row.role == "user" && user_turn_no > 0 {
+            while idx < notices.len() && notices[idx].after_turn == user_turn_no {
+                let nseq = (row.sequence + 1).to_u64()
+                out.push(tools.jobtools.queued_job_history_card(notices[idx], nseq))
+                emitted += 1
+                idx += 1
+            }
+        }
+        let seq = if row.sequence >= 0 { (row.sequence + 1).to_u64() } else { emitted + 1 }
+        let at = row.created_at
+        if row.role == "user" {
+            user_turn_no += 1
+            if emitted > 0 { out.push(",") }
+            let u_text = extract_parts_text(row.parts_json, row.text_content)
+            let parts = if row.attachments.is_empty() {
+                "[{\"type\":\"text\",\"text\":${std.json.encode(u_text)}}]"
+            } else {
+                app.serve.uploads.attachment_history_user_parts(Turn {
+                    user: move u_text, answer: "", client: "", response: "", at,
+                    attachments: row.attachments.clone(), attachment_prompt_index: row.attachment_prompt_index,
+                })
+            }
+            out.push("{\"id\":${row.id},\"sequence\":$seq,\"created_at\":$at,\"role\":\"user\",\"parts\":$parts")
+            if !row.client_message_id.is_empty() {
+                out.push(",\"client_message_id\":${std.json.encode(row.client_message_id)}")
+            }
+            out.push("}")
+            emitted += 1
+        } else if row.role == "event" {
+            let raw = extract_parts_text(row.parts_json, row.text_content)
+            let parts = if llm.core.ModelSwap.from_marker(raw) is .Some(c) {
+                "[{\"type\":\"model_swap\",\"text\":${std.json.encode(c.display())},\"model_swap\":$raw}]"
+            } else if parse_run_error_marker(raw) is .Some((err_type, err_msg)) {
+                "[{\"type\":\"error\",\"text\":${std.json.encode(err_msg)},\"kind\":${std.json.encode(err_type)}}]"
+            } else { "[]" }
+            if emitted > 0 { out.push(",") }
+            out.push("{\"id\":${row.id},\"sequence\":$seq,\"created_at\":$at,\"role\":\"event\"")
+            if !row.response_id.is_empty() {
+                out.push(",\"response_id\":${std.json.encode(row.response_id)}")
+            }
+            out.push(",\"parts\":$parts}")
+            emitted += 1
+        } else if row.role == "assistant" {
+            let ord = if row.assistant_segment_ordinal >= 0 { row.assistant_segment_ordinal } else { 0 }
+            let parts = render_assistant_row_parts(row, tool_errors)
+            if emitted > 0 { out.push(",") }
+            out.push("{\"id\":${row.id},\"sequence\":$seq,\"created_at\":$at,\"role\":\"assistant\"")
+            if !row.response_id.is_empty() {
+                out.push(",\"response_id\":${std.json.encode(row.response_id)},\"assistant_segment_ordinal\":$ord")
+            }
+            out.push(",\"parts\":$parts}")
+            emitted += 1
+        } else if row.role == "tool" {
+            let parts = render_tool_row_parts(row, spawns)
+            if emitted > 0 { out.push(",") }
+            out.push("{\"id\":${row.id},\"sequence\":$seq,\"created_at\":$at,\"role\":\"tool\"")
+            if !row.response_id.is_empty() {
+                out.push(",\"response_id\":${std.json.encode(row.response_id)}")
+            }
+            out.push(",\"parts\":$parts}")
+            emitted += 1
+        }
+    }
+    while idx < notices.len() {
+        emitted += 1
+        out.push(tools.jobtools.queued_job_history_card(notices[idx], emitted))
+        idx += 1
+    }
+    let rev = if chat.transcript_rev >= 0 { chat.transcript_rev.to_u64() } else { emitted }
+    out.push("],\"rev\":$rev")
+    if !chat.last_response_id.is_empty() {
+        out.push(",\"lastResponseId\":${std.json.encode(chat.last_response_id)}")
+    }
+    out.push("}")
+    out
+}
+
 pub fn web_bodies(chat: Chat, notices: [tools.jobtools.QueuedJobHistoryNotice] = []) -> str {
+    if !chat.rows.is_empty() {
+        return web_bodies_from_rows(chat, notices)
+    }
     let out = "{\"messages\":["
     let seq: u64 = 1
     let idx: u64 = 0
@@ -29,32 +266,7 @@ pub fn web_bodies(chat: Chat, notices: [tools.jobtools.QueuedJobHistoryNotice] =
         if !turn_has_assistant(turn) { out.push("}") } else {
             out.push("},{\"id\":$aid,\"sequence\":$seq,\"created_at\":$at,\"role\":\"assistant\",\"response_id\":$response,\"assistant_segment_ordinal\":0,\"parts\":[")
             let part_count: u64 = 0
-            for round in turn.rounds {
-                if !round.content.is_empty() {
-                    if part_count > 0 { out.push(",") }
-                    let content = std.json.encode(round.content)
-                    out.push("{\"type\":\"text\",\"text\":$content}")
-                    part_count += 1
-                }
-                for pair in round.pairs {
-                    if part_count > 0 { out.push(",") }
-                    if pair.name == "spawn_agent" && pair.spawn.is_some() {
-                        let tmp = ""
-                        app.serve.childlifecycle.history_transcript(mut tmp,pair)
-                        if tmp.ends_with(",") { out.push(tmp[..tmp.len() - 1]) } else { out.push(tmp) }
-                        part_count += 1
-                        continue
-                    }
-                    let id = std.json.encode(pair.id)
-                    let name = std.json.encode(pair.name)
-                    let arguments = std.json.encode(pair.arguments)
-                    let status = if pair.failed { "error" } else { "done" }
-                    // Canonical frontend summary only; provider result bodies and
-                    // reasoning never become transcript tool parts.
-                    out.push("{\"type\":\"tool_activity\",\"tool_call_id\":$id,\"tool_name\":$name,\"tool_arguments\":$arguments,\"tool_status\":\"$status\"}")
-                    part_count += 1
-                }
-            }
+            part_count = push_round_parts(mut out, turn.rounds.view_of())
             if !turn.pending_answer || part_count == 0 {
                 if part_count > 0 { out.push(",") }
                 out.push("{\"type\":\"text\",\"text\":$answer}")

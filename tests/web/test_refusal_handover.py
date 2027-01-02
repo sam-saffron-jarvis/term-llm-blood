@@ -128,7 +128,9 @@ providers:
                         assert "synthetic refusal" in events[-1]["error"]["message"], events
                         assert ("refusal handover failed" in events[-1]["error"]["message"]) == (rule == "backup"), events
                     with sqlite3.connect(root / "sessions.db") as db:
-                        assert db.execute("SELECT provider_key,model FROM sessions").fetchall() == []
+                        # Matching Go, the first turn's user message and session persist on primary/old
+                        # before the refusal; a failed/blocked switch never mutates it to backup/new.
+                        assert db.execute("SELECT provider_key,model FROM sessions").fetchall() == [("primary", "old")]
                     assert [side for side, _ in sent] == ["source"], sent
                     assert not any(event["type"] == "response.model_switch" for event in events), events
                     return
@@ -148,8 +150,10 @@ providers:
                 assert switch["refusal"] == {"type": "cyber", "code": "cyber_policy", "message": "synthetic refusal"}, switch
                 selected = urlencode(dict(selected_only=1, include_transcript=1, selected_session=sid))
                 rows = get(f"/v1/sessions?{selected}")["selected_transcript"]["bodies"]["messages"]
-                assert [row["role"] for row in rows] == (["user", "event"] if outcome == "target_refused" else ["user", "event", "assistant"]), rows
+                assert [row["role"] for row in rows] == (["user", "event", "event"] if outcome == "target_refused" else ["user", "event", "assistant"]), rows
                 assert rows[1]["parts"][0]["model_swap"]["boundary_id"] == switch["boundary_id"], rows
+                if outcome == "target_refused":
+                    assert rows[2]["parts"][0]["type"] == "error", rows
                 if outcome == "completed":
                     assert rows[2]["parts"][0]["text"] == "target answer", rows
                 with sqlite3.connect(root / "sessions.db") as db:
