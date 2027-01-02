@@ -33,16 +33,18 @@ pub fn send_allow(allow: str, body: str) needs { image.Native } {
     send_raw(405, [("Allow", allow.clone())], std.bytes.of_str(body))
 }
 
-priv fn config_serve_string(snapshot: Option<str>, section: str, key: str) -> str needs { agents.profile.Native } {
-    let .Some(text) = snapshot else { return "" }
-    let json = match agents.profile.bundle_yaml("config", text) {
-        .Ok(v) => v,
-        .Err(_) => return "",
-    }
+// One string setting from the owner's config. The "config" reader keeps only the
+// sections agents need, so read the whole document here. A file this reader
+// cannot parse is an error only if it mentions the setting: never ignore one.
+priv fn config_string(snapshot: Option<str>, section: str, key: str) -> Result<str, str> needs { agents.profile.Native } {
+    let .Some(text) = snapshot else { return .Ok("") }
+    if !text.contains(key) { return .Ok("") }
+    let invalid = "invalid $section.$key in config"
+    let .Ok(json) = agents.profile.bundle_yaml("agent", text) else { return .Err(invalid) }
     try {
-        let .Some(sec) = std.json.Cursor.new(json).opt_field(section)? else { return "" }
-        sec.str_or(key, "")?
-    } catch { _ => "" }
+        let .Some(settings) = std.json.Cursor.new(json).opt_field(section)? else { return .Ok("") }
+        .Ok(settings.str_or(key, "")?)
+    } catch { _ => .Err(invalid) }
 }
 
 // `providers.NAME.display_name`: the web UI shows it instead of the key.
@@ -236,7 +238,12 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
         .Ok(v) => move v,
         .Err(e) => return cmd.cli_error(e),
     }
-    let files_dir = if !opts.files_dir.is_empty() { opts.files_dir.clone() } else { config_serve_string(snapshot, "serve", "files_dir") }
+    let files_dir = if !opts.files_dir.is_empty() { opts.files_dir.clone() } else {
+        match config_string(snapshot, "serve", "files_dir") {
+            .Ok(value) => move value,
+            .Err(e) => return cmd.cli_error(e),
+        }
+    }
     let approval_default = if profile is .Some(p) { p.approval_default.clone() } else if !opts.approval.is_empty() { opts.approval.clone() } else { "auto" }
     let approval_effective = if profile is .Some(p) {
         if p.guard.yolo { "yolo" } else if guardian.reviewing(p.guard) { "auto" } else { "prompt" }
@@ -267,8 +274,12 @@ pub fn web_main(args: [str], path: str) -> u8 needs { classify.transport.Native,
     }
     let buf = std.bytes.Bytes.zeroed(1048576)
     let serial: u64 = 0
+    let configured_timeout = match config_string(snapshot, "serve", "response_timeout") {
+        .Ok(value) => move value,
+        .Err(e) => return cmd.cli_error(e),
+    }
     let response_timeout_ns = match resolve_response_timeout(
-        opts.response_timeout_set, opts.response_timeout, config_serve_string(snapshot, "serve", "response_timeout"),
+        opts.response_timeout_set, opts.response_timeout, configured_timeout,
     ) {
         .Ok(value) => value,
         .Err(e) => return cmd.cli_error(e),

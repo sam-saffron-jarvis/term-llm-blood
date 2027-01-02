@@ -21,13 +21,20 @@ def check_invalid_flags(binary):
         assert proc.returncode != 0, (bad, proc.returncode, proc.stderr)
 
 
-def check_stalled_llm_times_out(binary):
+def check_stalled_llm_times_out(binary, configured):
+    """A limit from the flag, or from serve.response_timeout alone, ends a stalled turn."""
     def slow_peer(body, index):
         time.sleep(1.5)
         return 'too late'
 
     with Fixture(slow_peer, enabled=('read_file',)) as fx:
-        proc, log_file, server = serve_with_flags(fx, binary, ['--yolo', '--response-timeout', '400ms'])
+        flags = ['--yolo']
+        if configured:
+            text = fx.config.read_text(encoding='utf-8')
+            fx.config.write_text(text.replace('serve:\n', 'serve:\n  response_timeout: 400ms\n', 1), encoding='utf-8')
+        else:
+            flags += ['--response-timeout', '400ms']
+        proc, log_file, server = serve_with_flags(fx, binary, flags)
         try:
             started = time.monotonic()
             with start(server, 'Wait forever.', agent=fx.agent, token=fx.token) as (_, resp):
@@ -104,7 +111,8 @@ def check_refresh_per_llm_round(binary):
 if __name__ == '__main__':
     bin_path = Path(sys.argv[1])
     check_invalid_flags(bin_path)
-    check_stalled_llm_times_out(bin_path)
+    check_stalled_llm_times_out(bin_path, configured=False)
+    check_stalled_llm_times_out(bin_path, configured=True)
     check_config_timeout_and_pause_during_approval(bin_path)
     check_refresh_per_llm_round(bin_path)
     print('OK: serve web --response-timeout expires stalls, pauses during approval, and refreshes per LLM round')
