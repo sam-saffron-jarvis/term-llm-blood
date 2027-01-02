@@ -28,6 +28,119 @@ priv fn parse_skill_invoke(body: str) -> Result<SkillInvokeReq, str> fails { std
     .Ok(move out)
 }
 
+pub fn skill_accepted_json(run: Run) -> str {
+    "{\"execution\":\"main\",\"response_id\":${std.json.encode(run.slot.response)},\"run_epoch\":1,\"started_rev\":${run.started_rev},\"client_message_id\":${std.json.encode(run.slot.client)},\"anchor_row_id\":${run.anchor_row_id},\"events_url\":${std.json.encode("/v1/responses/${run.slot.response}/events")}}"
+}
+
+/// Persist the skill's developer activation message and user display message
+/// before dispatching to the provider (matching Go's startServeMainSkill +
+/// openInputBoundary so failed or cancelled turns retain both).
+pub fn persist_skill_input(chat_id: str, slot: Slot, skill_name: str, display: str, instructions: str) -> Result<i64, str> needs { image.Native } {
+    if chat_id.is_empty() || slot.response.is_empty() { return .Ok(0) }
+    let dev_parts = "[{\"Type\":\"skill_activation\",\"SkillActivation\":{\"name\":${std.json.encode(skill_name)},\"origin\":\"user\",\"execution\":\"main\",\"status\":\"running\"}},{\"Type\":\"text\",\"Text\":${std.json.encode(instructions)}}]"
+    let user_parts = "[{\"Type\":\"text\",\"Text\":${std.json.encode(display)}}]"
+    let rounds_key = "blood.web.rounds.$chat_id.${slot.response}"
+    let skill_key = "blood.web.skill.$chat_id.${slot.response}"
+    let at_ms = slot.at
+    let batch = sql_exec(true, [
+        SqlStmt {
+            sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'developer',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?5,-1)",
+            params_json: "[${std.json.encode(chat_id)},${std.json.encode(dev_parts)},${std.json.encode(instructions)},$at_ms,${std.json.encode(slot.response)}]",
+        },
+        SqlStmt {
+            sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'user',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,?5,?6,-1)",
+            params_json: "[${std.json.encode(chat_id)},${std.json.encode(user_parts)},${std.json.encode(display)},$at_ms,${std.json.encode(slot.client)},${std.json.encode(slot.response)}]",
+        },
+        SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES(?1,'[]') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params_json: "[${std.json.encode(rounds_key)}]",
+        },
+        SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params_json: "[${std.json.encode(skill_key)},${std.json.encode(instructions)}]",
+        },
+        SqlStmt {
+            sql: "UPDATE main.sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_user_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),user_turns=COALESCE(user_turns,0)+1,transcript_rev=transcript_rev+2 WHERE id=?1",
+            params_json: "[${std.json.encode(chat_id)},$at_ms]",
+        },
+    ])?
+    let anchor = if batch.results.len() >= 2 { batch.results[1].last_id } else { 0 }
+    .Ok(anchor)
+}
+
+/// Append only the assistant reply and screened tool rounds for a skill turn
+/// whose developer + user input rows were already persisted at turn start.
+pub fn persist_skill_answer(chat: Chat, slot: Slot, answer: str, rounds: [app.serve.webagents.HistoryRound]) -> bool needs { image.Native } {
+    if chat.id.is_empty() || slot.response.is_empty() { return false }
+    let kept = app.serve.webagents.history_retain(rounds, chat.workspace)
+    let rounds_json = std.json.encode(kept)
+    if rounds_json.len() > 32800 { return false }
+    let asst_parts = "[{\"Type\":\"text\",\"Text\":${std.json.encode(answer)}}]"
+    let rounds_key = "blood.web.rounds.${chat.id}.${slot.response}"
+    let at_ms = slot.at
+    sql_exec(true, [
+        SqlStmt {
+            sql: "INSERT INTO main.messages(session_id,role,parts,text_content,duration_ms,created_at,sequence,compaction_tail,client_message_id,response_id,assistant_segment_ordinal) VALUES(?1,'assistant',?2,?3,0,strftime('%Y-%m-%dT%H:%M:%S',?4/1000,'unixepoch')||printf('.%03dZ',?4%1000),(SELECT COALESCE(MAX(sequence),-1)+1 FROM main.messages WHERE session_id=?1),0,'',?5,0)",
+            params_json: "[${std.json.encode(chat.id)},${std.json.encode(asst_parts)},${std.json.encode(answer)},$at_ms,${std.json.encode(slot.response)}]",
+        },
+        SqlStmt {
+            sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params_json: "[${std.json.encode(rounds_key)},${std.json.encode(rounds_json)}]",
+        },
+        SqlStmt {
+            sql: "UPDATE main.sessions SET updated_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),last_message_at=strftime('%Y-%m-%dT%H:%M:%S',?2/1000,'unixepoch')||printf('.%03dZ',?2%1000),llm_turns=COALESCE(llm_turns,0)+1,transcript_rev=transcript_rev+1 WHERE id=?1",
+            params_json: "[${std.json.encode(chat.id)},$at_ms]",
+        },
+    ]).is_ok()
+}
+
+priv fn skill_run_matches(run: Run, sid: str, key: str) -> bool {
+    if key.is_empty() || !run.skill_invoke || run.idempotency_key != key { return false }
+    let number = run.slot.number
+    run.slot.id == sid || sid == "$number"
+}
+
+priv fn find_idempotent_skill_run(runs: Runs, sid: str, key: str) -> Option<Run> {
+    if key.is_empty() { return .None }
+    if runs.active is .Some(run) && skill_run_matches(run, sid, key) {
+        return .Some(run.clone())
+    }
+    let i = runs.recent.len()
+    while i > 0 {
+        i -= 1
+        if skill_run_matches(runs.recent[i], sid, key) {
+            return .Some(runs.recent[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn recover_skill_invoke(req: app.serve.Request, handle: u64, sid: str, runs: Runs) needs { image.Native } {
+    if !req.request_key.is_empty() {
+        if find_idempotent_skill_run(runs, sid, req.request_key) is .Some(existing) {
+            if req.sid.is_empty() || (req.sid != existing.slot.id && req.sid != sid) {
+                recover_reply(handle, 403, "", openai_error("permission_error", "session_id header does not match the requested session"))
+                return
+            }
+            if !is_json_content_type(req.content_type) {
+                recover_reply(handle, 415, "", openai_error("invalid_request_error", "Content-Type must be application/json"))
+                return
+            }
+            recover_reply(handle, 202, "", skill_accepted_json(existing))
+            return
+        }
+    }
+    if req.sid.is_empty() || (req.sid != sid && !(runs.active is .Some(active) && req.sid == active.slot.id)) {
+        recover_reply(handle, 403, "", openai_error("permission_error", "session_id header does not match the requested session"))
+        return
+    }
+    if !is_json_content_type(req.content_type) {
+        recover_reply(handle, 415, "", openai_error("invalid_request_error", "Content-Type must be application/json"))
+        return
+    }
+    recover_reply(handle, 409, "", openai_error("conflict_error", "a response is already active for this session"))
+}
+
 pub fn invoke_skill(req: app.serve.Request, sid: str, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs)
 needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     prune(mut runs, std.sys.Clock.now())
@@ -64,11 +177,6 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         app.serve.send(400, openai_error("invalid_request_error", "client_message_id is too long"))
         return
     }
-    let skill_name = parsed.name.trim().clone()
-    if skill_name.is_empty() {
-        app.serve.send(400, openai_error("invalid_request_error", "skill name is required"))
-        return
-    }
     let skill_run = match skills.setup(agents_state.canonical_cfg, .None, "", true) {
         .Ok(v) => move v,
         .Err(e) => {
@@ -78,6 +186,11 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     }
     if !skill_run.enabled {
         app.serve.send(404, openai_error("not_found_error", "skills are not enabled for this session"))
+        return
+    }
+    let skill_name = parsed.name.trim().clone()
+    if skill_name.is_empty() {
+        app.serve.send(404, openai_error("not_found_error", "activate skill \"\": skill not found"))
         return
     }
     let found: Option<agents.profile.SkillDoc> = .None
@@ -106,14 +219,18 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             return
         },
     }
+    if find_idempotent_skill_run(runs, chat.id, req.request_key) is .Some(existing) {
+        app.serve.send(202, skill_accepted_json(existing))
+        return
+    }
     if runs.active.is_some() {
         app.serve.send(409, openai_error("conflict_error", "a response is already active for this session"))
         return
     }
-    let display = if parsed.arguments.trim().is_empty() {
+    let display = if parsed.arguments.is_empty() {
         "/$skill_name"
     } else {
-        "/$skill_name ${parsed.arguments.trim()}"
+        "/$skill_name ${parsed.arguments}"
     }
     let input = Input {
         text: move display,
@@ -123,6 +240,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         model: "",
         agent: chat.agent.clone(),
         skill_instructions: move instructions,
+        skill_name: move skill_name,
     }
     post_input(req, mut input, mut chat, name, model, cfg, path, agents_state, mut runs, true)
 }

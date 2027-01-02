@@ -172,15 +172,12 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
             continue;
         if (!strcmp(role, "user")) {
             if (has_user) {
-                if ((!has_assistant && !marker) || pending_tool)
-                    goto fail;
+                if (pending_tool) goto fail;
                 json_t *turn = json_pack("{s:s#,s:s#,s:O,s:s,s:I}", "user", u_text ? u_text : "",
                                          u_len, "answer", a_text ? a_text : "", a_len, "client",
                                          client, "response", last_resp ? last_resp : "", "at", at);
-                if (turn && marker) {
-                    json_object_set(turn, "marker", marker);
-                    json_object_set_new(turn, "pending_answer", json_boolean(!has_assistant));
-                }
+                if (turn && marker) json_object_set(turn, "marker", marker);
+                if (turn && !has_assistant) json_object_set_new(turn, "pending_answer", json_true());
                 if (!turn || json_array_append_new(turns, turn)) {
                     json_decref(turn);
                     goto fail;
@@ -197,10 +194,11 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
                 goto fail;
             if (extract_parts(stmt, 1, &u_text, &u_len, NULL) != 0)
                 goto fail;
-            const char *cid = column_text(stmt, 2);
+            const char *cid = column_text(stmt, 2), *urid = column_text(stmt, 3);
             client = cid ? json_stringn(cid, (size_t)sqlite3_column_bytes(stmt, 2)) : json_string("");
             if (!client)
                 goto fail;
+            if (urid && *urid && !(last_resp = strdup(urid))) goto fail;
             at = (json_int_t)sqlite3_column_int64(stmt, 4);
             has_user = 1;
         } else if (!strcmp(role, "assistant")) {
@@ -237,15 +235,12 @@ json_t *db_web_read(sqlite3 *db, const char *selector) {
     if (rc != SQLITE_DONE)
         goto fail;
     if (has_user) {
-        if ((!has_assistant && !marker) || pending_tool)
-            goto fail;
+        if (pending_tool) goto fail;
         json_t *turn = json_pack("{s:s#,s:s#,s:O,s:s,s:I}", "user", u_text ? u_text : "", u_len,
                                  "answer", a_text ? a_text : "", a_len, "client", client,
                                  "response", last_resp ? last_resp : "", "at", at);
-        if (turn && marker) {
-            json_object_set(turn, "marker", marker);
-            json_object_set_new(turn, "pending_answer", json_boolean(!has_assistant));
-        }
+        if (turn && marker) json_object_set(turn, "marker", marker);
+        if (turn && !has_assistant) json_object_set_new(turn, "pending_answer", json_true());
         if (!turn || json_array_append_new(turns, turn)) {
             json_decref(turn);
             goto fail;

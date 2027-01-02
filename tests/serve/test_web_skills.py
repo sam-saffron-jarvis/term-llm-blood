@@ -4,15 +4,19 @@ POST /v1/sessions/:id/skills/invoke, activate_skill, search_skills,
 user-invocable: false, isolated skill refusal).
 """
 
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import secrets
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 
 from web_agent_fixture import Fixture, tool_names
-from test_web_agent_controls import events, finish, text_of
+from test_web_agent_controls import events, finish, json_request, request, text_of
 from test_web_default_and_session_agents import launch_unpinned, stop_proc
 from test_web_managed_children import ScriptedProvider, write_provider_config
 from test_web_model_switch_first_answer import send_turn
@@ -45,11 +49,13 @@ def install_no_skills_agent(fx: Fixture, name: str = 'silent-agent') -> None:
     (agent_dir / 'system.md').write_text('No skills allowed here.\n', encoding='utf-8')
 
 
-def http_req(method: str, url: str, token: str, *, sid: str = '', payload=None, content_type: str = 'application/json'):
+def http_req(method: str, url: str, token: str, *, sid: str = '', payload=None, content_type: str = 'application/json', idempotency_key: str = ''):
     data = None
     headers = {'Authorization': f'Bearer {token}'}
     if sid:
         headers['X-Term-LLM-Session-ID'] = sid
+    if idempotency_key:
+        headers['Idempotency-Key'] = idempotency_key
     if payload is not None:
         data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         if content_type:
@@ -314,9 +320,208 @@ def check_skills_disabled_in_config(binary: str):
             stop_proc(proc, log_file)
 
 
+def send_followup(server, sid: str, token: str, text: str, prev_id: str):
+    last = prev_id
+    for _ in range(2):
+        cid = 'f-' + secrets.token_hex(4)
+        payload = {
+            'stream': True,
+            'include_server_tools': True,
+            'client_message_id': cid,
+            'input': [{'type': 'message', 'role': 'user', 'content': text, 'client_message_id': cid}],
+        }
+        if last:
+            payload['previous_response_id'] = last
+        try:
+            with request(server, 'POST', '/v1/responses', token=token, sid=sid, payload=payload) as (_, resp):
+                return finish(events(resp), 'response.completed')
+        except AssertionError as exc:
+            match = re.search(r'latest is \\+"(\w+)', str(exc))
+            if not match:
+                raise
+            last = match.group(1)
+    raise AssertionError('follow-up failed after stale previous_response_id retry')
+
+
+class ErrorableProvider:
+    """Minimal Chat Completions provider that supports slow replies and real HTTP errors."""
+
+    def __init__(self, mode: dict):
+        self.requests = []
+        self._lock = threading.Lock()
+        peer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                with peer._lock:
+                    peer.requests.append(body)
+                if mode.get('slow'):
+                    time.sleep(1.5)
+                if mode.get('fail'):
+                    raw = json.dumps({'error': {'message': 'upstream bad request'}}).encode()
+                    self.send_response(400)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(raw)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
+                chunk = 'data: ' + json.dumps({
+                    'id': 'ok-1', 'object': 'chat.completion.chunk', 'created': 1700000000,
+                    'model': body.get('model', 'test-model'),
+                    'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': 'OK'}, 'finish_reason': 'stop'}],
+                }) + '\n\ndata: [DONE]\n\n'
+                raw = chunk.encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                try:
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self._server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self._server.server_port}'
+        self._thread = threading.Thread(target=self._server.serve_forever, args=(0.02,), daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._server.shutdown()
+        self._thread.join(timeout=3)
+        self._server.server_close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def check_skill_invoke_retry_and_persistence(binary: str):
+    """Idempotency-Key retries (active & done), untrimmed args, empty-name 404,
+    follow-up & post-restart persistence without a developer chat bubble, and
+    failed/cancelled turn parity with Go."""
+    mode = {'slow': False, 'fail': False}
+
+    with ErrorableProvider(mode) as peer, Fixture(enabled=('read_file',)) as fx:
+        write_provider_config(fx, peer)
+        install_skill(fx, 'demo', 'Demo skill', 'MARK_BODY_PERSIST Topic=$ARGUMENTS\n')
+        proc, log_file, server = launch_unpinned(
+            fx, binary, ['--default-agent', 'developer', '--yolo', '--no-projects'], auth=True,
+        )
+        try:
+            with send_turn(server, 'hi', agent='developer', token=fx.token) as (_, resp):
+                sid = resp.headers['X-Session-ID']
+                finish(events(resp), 'response.completed')
+            inv_url = f'{server.url}/v1/sessions/{sid}/skills/invoke'
+
+            # Empty skill name returns 404 not_found_error (matching Go).
+            e_code, e_body, _ = http_req('POST', inv_url, fx.token, sid=sid, payload={'name': '', 'client_message_id': 'e1'})
+            assert e_code == 404 and e_body.get('error', {}).get('type') == 'not_found_error', (e_code, e_body)
+
+            # Idempotency-Key retry while active -> same 202 + response_id; different key -> 409 conflict_error.
+            mode['slow'] = True
+            p1 = {'name': 'demo', 'arguments': '  two  words ', 'client_message_id': 'skill_k1'}
+            c1, b1, _ = http_req('POST', inv_url, fx.token, sid=sid, payload=p1, idempotency_key='skill_k1')
+            assert c1 == 202 and b1.get('execution') == 'main', (c1, b1)
+            c2, b2, _ = http_req('POST', inv_url, fx.token, sid=sid, payload=p1, idempotency_key='skill_k1')
+            assert c2 == 202 and b2.get('response_id') == b1['response_id'], (c2, b2, b1)
+            c3, b3, _ = http_req('POST', inv_url, fx.token, sid=sid, payload={'name': 'demo', 'arguments': 'x', 'client_message_id': 'skill_k2'}, idempotency_key='skill_k2')
+            assert c3 == 409 and b3.get('error', {}).get('type') == 'conflict_error', (c3, b3)
+            assert 'already active' in b3.get('error', {}).get('message', ''), b3
+
+            evs = read_events_url(server, b1['events_url'], sid, fx.token)
+            assert any(e['type'] == 'response.completed' for e in evs), evs
+            mode['slow'] = False
+
+            # Retry with same Idempotency-Key after completion -> same 202 + response_id, no second provider call!
+            c4, b4, _ = http_req('POST', inv_url, fx.token, sid=sid, payload=p1, idempotency_key='skill_k1')
+            assert c4 == 202 and b4.get('response_id') == b1['response_id'], (c4, b4, b1)
+            assert len(peer.requests) == 2, f'expected 2 provider calls (hi + 1 skill), got {len(peer.requests)}'
+
+            # Repeating committed client_message_id without Idempotency-Key -> 409 client_message_already_committed.
+            c5, b5, _ = http_req('POST', inv_url, fx.token, sid=sid, payload=p1)
+            assert c5 == 409 and b5.get('error', {}).get('type') == 'client_message_already_committed', (c5, b5)
+
+            # Follow-up turn still sends persisted skill instructions right before /demo   two  words !
+            send_followup(server, sid, fx.token, 'follow up 1', b1['response_id'])
+            fu_msgs = peer.requests[-1]['messages']
+            skill_entries = [m for m in fu_msgs if 'MARK_BODY_PERSIST' in json.dumps(m)]
+            assert len(skill_entries) == 1 and skill_entries[0]['role'] == 'user', fu_msgs
+            assert '/demo   two  words ' in json.dumps(skill_entries[0]), skill_entries[0]
+
+            # Real failed skill turn (400) AND cancelled skill turn retain input + skill instructions, matching Go.
+            mode['fail'] = True
+            cf, bf, _ = http_req('POST', inv_url, fx.token, sid=sid, payload={'name': 'demo', 'arguments': 'FAILED_TURN_ARG', 'client_message_id': 'skill_fail'})
+            assert cf == 202, (cf, bf)
+            evs_f = read_events_url(server, bf['events_url'], sid, fx.token)
+            assert any(e['type'] == 'response.failed' for e in evs_f), evs_f
+            mode['fail'] = False
+
+            mode['slow'] = True
+            cc, bc, _ = http_req('POST', inv_url, fx.token, sid=sid, payload={'name': 'demo', 'arguments': 'CANCELLED_TURN_ARG', 'client_message_id': 'skill_canc'})
+            assert cc == 202, (cc, bc)
+            time.sleep(0.2)
+            json_request(server, 'POST', f"/v1/responses/{bc['response_id']}/cancel", payload={}, sid=sid, token=fx.token)
+            evs_c = read_events_url(server, bc['events_url'], sid, fx.token)
+            assert any(e['type'] == 'response.cancelled' for e in evs_c), evs_c
+            mode['slow'] = False
+            time.sleep(0.1)
+        finally:
+            stop_proc(proc, log_file)
+
+        # Restart server and verify reload UI has no developer chat bubble + follow-up includes persisted skill instructions!
+        proc2, log_file2, server2 = launch_unpinned(
+            fx, binary, ['--default-agent', 'developer', '--yolo', '--no-projects'], auth=True,
+        )
+        try:
+            mc, mb, _ = http_req('GET', f'{server2.url}/v1/sessions/{sid}/messages', fx.token, sid=sid)
+            assert mc == 200, (mc, mb)
+            ui_msgs = mb.get('messages', [])
+            assert not any(m.get('role') == 'developer' for m in ui_msgs), ui_msgs
+            assert not any('MARK_BODY_PERSIST' in json.dumps(m) for m in ui_msgs), ui_msgs
+            user_texts = [p.get('text', '') for m in ui_msgs if m.get('role') == 'user' for p in m.get('parts', []) if p.get('type') == 'text']
+            assert '/demo   two  words ' in user_texts, user_texts
+            assert '/demo FAILED_TURN_ARG' in user_texts, user_texts
+            assert '/demo CANCELLED_TURN_ARG' in user_texts, user_texts
+
+            sc, sb, _ = http_req('GET', f'{server2.url}/v1/sessions/{sid}/state', fx.token, sid=sid)
+            assert sc == 200, (sc, sb)
+            last_msg = ui_msgs[-1]
+            # Blood exposes lastResponseId from /state; Go uses resp_msg_<id> after restart.
+            prev_candidates = [sb.get('lastResponseId') or sb.get('last_response_id', ''), f"resp_msg_{last_msg['id']}"]
+            sent = False
+            for cand in prev_candidates:
+                if not cand:
+                    continue
+                try:
+                    send_followup(server2, sid, fx.token, 'follow up after restart', cand)
+                    sent = True
+                    break
+                except AssertionError as exc:
+                    if '(400,' in str(exc) or '(409,' in str(exc):
+                        continue
+                    raise
+            assert sent, f'follow-up after restart rejected all prev candidates: {prev_candidates}'
+            restarted_msgs = peer.requests[-1]['messages']
+            joined = json.dumps(restarted_msgs)
+            assert 'MARK_BODY_PERSIST' in joined and '/demo   two  words ' in joined, restarted_msgs
+            assert 'FAILED_TURN_ARG' in joined and 'CANCELLED_TURN_ARG' in joined, restarted_msgs
+        finally:
+            stop_proc(proc2, log_file2)
+
+
 def main():
     binary = sys.argv[1]
     check_web_skills_end_to_end(binary)
+    check_skill_invoke_retry_and_persistence(binary)
     check_skills_none_agent(binary)
     check_skills_disabled_in_config(binary)
     check_isolated_skill_refused(binary)

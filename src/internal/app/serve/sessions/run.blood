@@ -125,19 +125,32 @@ priv fn turn_input(mut chat: Chat, input: Input, slot: Slot, answer: str, rounds
     chat.updated = slot.at
     chat.turns.push(Turn { user: input.text.clone(), answer: answer.clone(), rounds: app.serve.webagents.history_retain(rounds, chat.workspace),
         attachments: input.attachments.clone(), attachment_prompt_index: input.attachment_prompt_index, client: slot.client.clone(),
-        response: slot.response.clone(), at: slot.at, marker: marker.clone(), pending_answer: !marker.is_empty() })
+        response: slot.response.clone(), at: slot.at, marker: marker.clone(), pending_answer: !marker.is_empty(),
+        skill_instructions: input.skill_instructions.clone() })
 }
 
 priv fn save_turn(chat: Chat, finish_switch: bool) -> bool needs { image.Native } {
     // Only references and display metadata cross the durable store boundary.
     let saved = chat.clone()
     for i in 0..saved.turns.len() {
+        saved.turns[i].skill_instructions = ""
         for j in 0..saved.turns[i].attachments.len() { saved.turns[i].attachments[j].data = "" }
     }
     let history = std.json.encode(saved)
     if history.len() > 4000000 { return false }
     let summary = std.json.encode(meta(saved))
-    storage(4,"{\"chat\":$history,\"summary\":$summary,\"finish_switch\":$finish_switch}",32) == "{}"
+    if storage(4,"{\"chat\":$history,\"summary\":$summary,\"finish_switch\":$finish_switch}",32) != "{}" { return false }
+    if !chat.id.is_empty() && !chat.turns.is_empty() {
+        let last = chat.turns[chat.turns.len() - 1]
+        if !last.skill_instructions.is_empty() && !last.response.is_empty() {
+            let key = "blood.web.skill.${chat.id}.${last.response}"
+            if sql_exec(true, [SqlStmt {
+                sql: "INSERT INTO metadata(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params_json: "[${std.json.encode(key)},${std.json.encode(last.skill_instructions)}]",
+            }]) is .Err(_) { return false }
+        }
+    }
+    true
 }
 
 // Publish only after both the input and the switch are durable. A failed
@@ -263,8 +276,11 @@ priv fn resolve_swap_target(cfg: cmd.CliConfig, profile: Option<app.serve.webage
     .Ok(.Some((move req_provider, move req_model, move req_effort)))
 }
 
-priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output) -> bool
+priv fn commit(mut chat: Chat, input: Input, slot: Slot, result: app.serve.webagents.TurnResult, mut out: app.ask.Output, skill_prepersisted: bool = false) -> bool
 needs { image.Native, std.sys.Clock } {
+    if skill_prepersisted {
+        return tick(mut out) && std.sys.Clock.now() - out.start < out.timeout && persist_skill_answer(chat, slot, result.answer, result.rounds.view_of())
+    }
     let switched = !chat.turns.is_empty() && chat.turns[chat.turns.len() - 1].response == slot.response
     if switched {
         let i = chat.turns.len() - 1
@@ -303,6 +319,7 @@ priv fn settle(mut runs: Runs, committed: bool, now: u64, failure: str = "", err
     finish_listeners(mut run)
     runs.active = .Some(move run)
     terminal(mut runs,now)
+    finalize_recent_attention(mut runs)
 }
 
 pub fn post(req: app.serve.Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs)
@@ -395,13 +412,8 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         exec_chat.display = app.serve.display_name(swap_cfg, tp)
     }
     let body = if profile.is_some() { "" } else {
-        let .Ok(value) = provider_request(exec_chat,input.text) else { error(400,"Invalid message history"); return }
-        if input.skill_instructions.is_empty() { move value } else {
-            match app.chat.skill_wire(value, input.skill_instructions) {
-                .Ok(v) => move v,
-                .Err(e) => { error(400, e); return },
-            }
-        }
+        let .Ok(value) = provider_request(exec_chat,input.text,true,input.skill_instructions) else { error(400,"Invalid message history"); return }
+        move value
     }
     if body.len() > 1048576 || chat.turns.len() >= 256 { error(413,"Conversation limit reached; start a new chat"); return }
     // The composer keeps its completed uploads after a rejected send. Check
@@ -426,7 +438,14 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     let sid = std.json.encode(chat.id)
     let number = chat.number
     let raw = storage(3,"{\"id\":$sid,\"number\":$number,\"client\":$client}",4096)
-    if raw == "{}" { recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}"); return }
+    if raw == "{}" {
+        if accept_202 && !input.client.is_empty() {
+            recover_reply(handle,409,"",openai_error("client_message_already_committed","response client message is already committed: ${std.json.encode(input.client)}"))
+        } else {
+            recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}")
+        }
+        return
+    }
     let slot = std.json.decode<Slot>(raw) catch { _ => {
         recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
         return
@@ -461,18 +480,31 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             },
         }
     } else { "" }
+    let skill_prepersisted = false
+    let anchor_row_id: i64 = 0
+    if accept_202 && !input.skill_instructions.is_empty() && !chat.id.is_empty() {
+        match persist_skill_input(chat.id, slot, input.skill_name, input.text, input.skill_instructions) {
+            .Ok(row_id) => { skill_prepersisted = true; anchor_row_id = row_id },
+            .Err(e) => {
+                recover_reply(handle, 500, "", openai_error("server_error", e))
+                return
+            },
+        }
+    }
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
-    if accept_202 {
-        let accepted = "{\"execution\":\"main\",\"response_id\":${std.json.encode(slot.response)},\"run_epoch\":1,\"started_rev\":0,\"client_message_id\":${std.json.encode(slot.client)},\"anchor_row_id\":0,\"events_url\":${std.json.encode("/v1/responses/${slot.response}/events")}}"
-        recover_reply(handle, 202, "", accepted)
-    } else if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
     let run = begin(slot,chat.provider,chat.model,input.previous)
     run.effort = chat.effort.clone()
     run.agent = chat.agent.clone()
     run.root = chat.root.clone()
     run.workspace = chat.workspace.clone()
     run.fresh_session = chat.id.is_empty()
+    run.idempotency_key = req.request_key.clone()
+    run.skill_invoke = accept_202
+    run.anchor_row_id = anchor_row_id
+    if accept_202 {
+        recover_reply(handle, 202, "", skill_accepted_json(run))
+    } else if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
     if !accept_202 { run.listeners.push(Listener { handle, after: 0 }) }
     publish(mut run,web_created(slot.response,chat.model))
     let pending_swap: Option<app.serve.modelswap.Switch> = if swap_target is .Some((tp, tm, te)) {
@@ -518,7 +550,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         else { "" }
     let err_type = if timed_out { "timeout_error" } else { "server_error" }
     let committed = match move transfer {
-        .Ok(result) => commit(mut chat,input,slot,result,mut out),
+        .Ok(result) => commit(mut chat,input,slot,result,mut out,skill_prepersisted),
         .Err(_) => { let _ = tick(mut out); false },
     }
     let ledger = std.mem.replace<Option<Runs>>(mut out.web_runs,.None)

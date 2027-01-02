@@ -469,7 +469,7 @@ static void receive(struct evhttp_request *r,void *opaque){
     int recovery=web && (state || approval || !strncmp(path,"/v1/responses/",14));
     int meta_patch=web && ((cmd==EVHTTP_REQ_PATCH && (!strcmp(path,"/v1/sessions/pinned-order") || (!strncmp(path,"/v1/sessions/",13) && !strchr(path+13,'/')))) ||
         (cmd==EVHTTP_REQ_POST && (session_suffix(path,"/attention/seen") || session_suffix(path,"/attention/unseen") ||
-                                  !strcmp(path,"/v1/push/presence"))));
+                                  !strcmp(path,"/v1/push/presence") || session_suffix(path,"/skills/invoke"))));
     int priority=recovery && (!state || cmd==EVHTTP_REQ_GET);
     // Reserve extended methods for route-specific Allow responses.
     if(!health && !api_route && !transcribe && !recovery && !upload_owner && !(cmd&WEB_METHODS) && (web||jobs))return evhttp_send_error(r,501,NULL);
