@@ -1,0 +1,323 @@
+namespace agents
+
+// `agents get`, `agents set`, and `agents clear` preference commands.
+// Mirrors Go cmd/agents.go, cmd/agents_preferences.go, internal/app/agent/preferences.go,
+// internal/config/config.go (SetAgentPreference), and internal/config/agent_preferences_clear.go.
+
+pub fn known_preference_key(key: str) -> bool {
+    match key {
+        "provider" | "model" | "max_turns" | "search" |
+        "tools_enabled" | "tools_disabled" | "mcp" |
+        "shell_allow" | "shell_auto_run" |
+        "spawn_max_parallel" | "spawn_max_swarm_parallel" | "spawn_max_depth" | "spawn_timeout" |
+        "spawn_allowed_agents" | "allowed_models" => true,
+        _ => false,
+    }
+}
+
+priv fn split_provider_model_pref(raw: str) -> (str, str) {
+    if (try raw.find(":")).ok() is .Some(idx) {
+        return (raw[..idx].trim(), raw[idx + 1..].trim())
+    }
+    (raw.trim(), "")
+}
+
+priv fn parse_non_neg_int(key: str, raw: str) -> Result<i64, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("invalid integer value for $key: $raw") }
+    let v = std.text.parse_i64(s) catch { _ => return .Err("invalid integer value for $key: $raw") }
+    if v < 0 { return .Err("negative value not allowed for $key: $v") }
+    .Ok(v)
+}
+
+priv fn parse_pref_bool(raw: str) -> bool {
+    let low = std.text.lower(raw)
+    low == "true" || raw == "1" || low == "yes"
+}
+
+priv fn parse_pref_csv(raw: str) -> Vec<YamlVal> {
+    let items: Vec<YamlVal> = []
+    if raw.is_empty() { return items }
+    for part in raw.split(",") {
+        items.push(.Str { v: part.trim() })
+    }
+    items
+}
+
+priv fn pref_values_for(key: str, value: str) -> Result<Vec<(str, YamlVal)>, str> {
+    if !known_preference_key(key) {
+        return .Err("unknown agent preference key: $key")
+    }
+    match key {
+        "provider" => {
+            if value.contains(":") {
+                let (prov, mod) = split_provider_model_pref(value)
+                return .Ok([("provider", .Str { v: prov }), ("model", .Str { v: mod })])
+            }
+            .Ok([("provider", .Str { v: value.clone() })])
+        },
+        "max_turns" | "spawn_max_parallel" | "spawn_max_swarm_parallel" | "spawn_max_depth" | "spawn_timeout" => {
+            let iv = parse_non_neg_int(key, value)?
+            .Ok([(key.clone(), .Int { v: iv })])
+        },
+        "search" | "shell_auto_run" => {
+            .Ok([(key.clone(), .Bool { v: parse_pref_bool(value) })])
+        },
+        "tools_enabled" | "tools_disabled" | "shell_allow" | "spawn_allowed_agents" | "allowed_models" | "mcp" => {
+            .Ok([(key.clone(), .Seq { items: parse_pref_csv(value) })])
+        },
+        _ => .Ok([(key.clone(), .Str { v: value.clone() })]),
+    }
+}
+
+priv fn resolve_effective_config_path(config_path_arg: str) -> Result<str, str> needs { config.Yaml, std.sys.Env } {
+    let p = config.config_path(config_path_arg)
+    if p.is_empty() { return .Err("cannot resolve configuration path") }
+    .Ok(move p)
+}
+
+priv fn read_config_yaml_doc(file: str) -> Result<(bool, YamlVal), str>
+needs { agents.profile.Native, std.sys.Fs } {
+    let .Some(raw) = config.read_file(file, false)? else {
+        return .Ok((false, .Map { entries: [] }))
+    }
+    let doc = decode_yaml_doc(raw)?
+    .Ok((true, move doc))
+}
+
+priv fn save_config_yaml_doc(file: str, doc: YamlVal) -> Result<(), str>
+needs { agents.profile.Native, std.sys.Fs, std.os.Libc } {
+    let emitted = emit_yaml_doc(doc)
+    // Verify emitted YAML parses cleanly through libyaml before writing.
+    let _ = decode_yaml_doc(emitted)?
+    write_file_mode_atomic(file, emitted, 0o600u32)
+}
+
+priv fn yaml_str_list(v: YamlVal) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Seq { items } {
+        for item in items {
+            if item is .Str { v: s } { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn format_preferences(agent_name: str, pref: YamlVal) -> str {
+    let out = "Preferences for '$agent_name':\n"
+    if yaml_map_get(pref, "provider") is .Some(.Str { v }) && !v.is_empty() {
+        out.push("  provider: $v\n")
+    }
+    if yaml_map_get(pref, "model") is .Some(.Str { v }) && !v.is_empty() {
+        out.push("  model: $v\n")
+    }
+    if yaml_map_get(pref, "tools_enabled") is .Some(tv) {
+        let xs = yaml_str_list(tv)
+        if !xs.is_empty() { out.push("  tools_enabled: ${std.text.join(xs, ", ")}\n") }
+    }
+    if yaml_map_get(pref, "tools_disabled") is .Some(tv) {
+        let xs = yaml_str_list(tv)
+        if !xs.is_empty() { out.push("  tools_disabled: ${std.text.join(xs, ", ")}\n") }
+    }
+    if yaml_map_get(pref, "mcp") is .Some(mv) {
+        let xs = yaml_str_list(mv)
+        if xs.is_empty() {
+            out.push("  mcp: []\n")
+        } else {
+            out.push("  mcp: ${std.text.join(xs, ", ")}\n")
+        }
+    }
+    if yaml_map_get(pref, "shell_allow") is .Some(sv) {
+        let xs = yaml_str_list(sv)
+        if !xs.is_empty() { out.push("  shell_allow: ${std.text.join(xs, ", ")}\n") }
+    }
+    if yaml_map_get(pref, "shell_auto_run") is .Some(.Bool { v }) {
+        out.push("  shell_auto_run: ${if v { "true" } else { "false" }}\n")
+    }
+    if yaml_map_get(pref, "spawn_max_parallel") is .Some(.Int { v }) {
+        out.push("  spawn_max_parallel: $v\n")
+    }
+    if yaml_map_get(pref, "spawn_max_swarm_parallel") is .Some(.Int { v }) {
+        out.push("  spawn_max_swarm_parallel: $v\n")
+    }
+    if yaml_map_get(pref, "spawn_max_depth") is .Some(.Int { v }) {
+        out.push("  spawn_max_depth: $v\n")
+    }
+    if yaml_map_get(pref, "spawn_timeout") is .Some(.Int { v }) {
+        out.push("  spawn_timeout: $v\n")
+    }
+    if yaml_map_get(pref, "spawn_allowed_agents") is .Some(sv) {
+        let xs = yaml_str_list(sv)
+        if !xs.is_empty() { out.push("  spawn_allowed_agents: ${std.text.join(xs, ", ")}\n") }
+    }
+    if yaml_map_get(pref, "allowed_models") is .Some(av) {
+        let xs = yaml_str_list(av)
+        if !xs.is_empty() { out.push("  allowed_models: ${std.text.join(xs, ", ")}\n") }
+    }
+    if yaml_map_get(pref, "max_turns") is .Some(.Int { v }) {
+        out.push("  max_turns: $v\n")
+    }
+    if yaml_map_get(pref, "search") is .Some(.Bool { v }) {
+        out.push("  search: ${if v { "true" } else { "false" }}\n")
+    }
+    out
+}
+
+pub fn pref_get_main(args: Vec<str>, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
+    let agent_name = args[0].clone()
+    let file = match resolve_effective_config_path(config_path_arg) {
+        .Ok(p) => p,
+        .Err(_) => return cmd.print_cli("No preferences set for agent '$agent_name'\n"),
+    }
+    let (exists, doc) = match read_config_yaml_doc(file) {
+        .Ok(pair) => pair,
+        .Err(_) => return cmd.print_cli("No preferences set for agent '$agent_name'\n"),
+    }
+    if !exists {
+        return cmd.print_cli("No preferences set for agent '$agent_name'\n")
+    }
+    let .Some(agents_node) = yaml_map_get(doc, "agents") else {
+        return cmd.print_cli("No preferences set for agent '$agent_name'\n")
+    }
+    let .Some(prefs_node) = yaml_map_get(agents_node, "preferences") else {
+        return cmd.print_cli("No preferences set for agent '$agent_name'\n")
+    }
+    let .Some(pref) = yaml_map_get(prefs_node, agent_name) else {
+        return cmd.print_cli("No preferences set for agent '$agent_name'\n")
+    }
+    cmd.print_cli(format_preferences(agent_name, pref))
+}
+
+pub fn pref_set_main(args: Vec<str>, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if args.len() < 2 { return cmd.cli_error("requires at least 2 arg(s), only received ${args.len()}") }
+    let agent_name = args[0].clone()
+
+    // Warn on stderr if the agent does not exist (matching Go runAgentsPrefSet).
+    if config.load_config(config_path_arg, true, true, false, false) is .Ok(cfg) {
+        if find_ask(cfg, agent_name, false).is_err() {
+            let _ = try std.sys.Stdio.write_err_bytes("Warning: agent '$agent_name' does not exist\n")
+        }
+    }
+
+    let file = match resolve_effective_config_path(config_path_arg) {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error(e),
+    }
+
+    let (_, doc) = match read_config_yaml_doc(file) {
+        .Ok(pair) => pair,
+        .Err(e) => return cmd.cli_error(e),
+    }
+
+    let agents_node = yaml_map_get(doc, "agents") ?? YamlVal.Map { entries: [] }
+    let prefs_node = yaml_map_get(agents_node, "preferences") ?? YamlVal.Map { entries: [] }
+    let entry_node = yaml_map_get(prefs_node, agent_name) ?? YamlVal.Map { entries: [] }
+
+    let outputs: Vec<str> = []
+    for i in 1..args.len() {
+        let kv = args[i]
+        let .Some(eq_idx) = (try kv.find("=")).ok() else {
+            return cmd.cli_error("invalid key=value pair: $kv")
+        }
+        let key = kv[..eq_idx].clone()
+        let value = kv[eq_idx + 1..].clone()
+        let pairs = match pref_values_for(key, value) {
+            .Ok(p) => p,
+            .Err(e) => return cmd.cli_error("set $key: $e"),
+        }
+        for (pk, pv) in pairs {
+            yaml_map_set(mut entry_node, pk, pv.clone())
+        }
+        if pairs.len() > 1 {
+            let (prov, mod) = split_provider_model_pref(value)
+            outputs.push("Set $agent_name.provider = $prov\n")
+            outputs.push("Set $agent_name.model = $mod\n")
+        } else {
+            outputs.push("Set $agent_name.$key = $value\n")
+        }
+    }
+
+    yaml_map_set(mut prefs_node, agent_name, move entry_node)
+    yaml_map_set(mut agents_node, "preferences", move prefs_node)
+    yaml_map_set(mut doc, "agents", move agents_node)
+
+    if save_config_yaml_doc(file, doc) is .Err(e) {
+        return cmd.cli_error("save config: $e")
+    }
+    let out = ""
+    for line in outputs { out.push(line) }
+    cmd.print_cli(out)
+}
+
+pub fn pref_clear_main(args: Vec<str>, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if args.is_empty() { return cmd.cli_error("requires at least 1 arg(s), only received 0") }
+    let agent_name = args[0].clone()
+    let keys: Vec<str> = []
+    for i in 1..args.len() {
+        let k = args[i].clone()
+        if !known_preference_key(k) {
+            return cmd.cli_error("clear preferences: unknown agent preference key: $k")
+        }
+        keys.push(move k)
+    }
+
+    let file = match resolve_effective_config_path(config_path_arg) {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error("clear preferences: $e"),
+    }
+    let (exists, doc) = match read_config_yaml_doc(file) {
+        .Ok(pair) => pair,
+        .Err(e) => return cmd.cli_error("clear preferences: $e"),
+    }
+    if exists {
+        let changed = false
+        if yaml_map_get(doc, "agents") is .Some(agents_node) {
+            let mut_agents = move agents_node
+            if yaml_map_get(mut_agents, "preferences") is .Some(prefs_node) {
+                let mut_prefs = move prefs_node
+                if keys.is_empty() {
+                    changed = yaml_map_delete(mut mut_prefs, agent_name)
+                } else if yaml_map_get(mut_prefs, agent_name) is .Some(entry_node) {
+                    let mut_entry = move entry_node
+                    for k in keys {
+                        if yaml_map_delete(mut mut_entry, k) { changed = true }
+                    }
+                    if changed {
+                        if yaml_map_is_empty(mut_entry) {
+                            let _ = yaml_map_delete(mut mut_prefs, agent_name)
+                        } else {
+                            yaml_map_set(mut mut_prefs, agent_name, move mut_entry)
+                        }
+                    }
+                }
+                if changed {
+                    if yaml_map_is_empty(mut_prefs) {
+                        let _ = yaml_map_delete(mut mut_agents, "preferences")
+                    } else {
+                        yaml_map_set(mut mut_agents, "preferences", move mut_prefs)
+                    }
+                    if yaml_map_is_empty(mut_agents) {
+                        let _ = yaml_map_delete(mut doc, "agents")
+                    } else {
+                        yaml_map_set(mut doc, "agents", move mut_agents)
+                    }
+                }
+            }
+        }
+        if changed {
+            if save_config_yaml_doc(file, doc) is .Err(e) {
+                return cmd.cli_error("clear preferences: $e")
+            }
+        }
+    }
+
+    if keys.is_empty() {
+        cmd.print_cli("Cleared preferences for '$agent_name'\n")
+    } else {
+        cmd.print_cli("Cleared preferences for '$agent_name': ${std.text.join(keys, ", ")}\n")
+    }
+}

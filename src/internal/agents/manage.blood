@@ -1,0 +1,617 @@
+namespace agents
+
+// `agents new`, `copy`, `path`, `edit`, `export gist`, `import gist`, and `--local`.
+// Mirrors Go cmd/agents.go, internal/agents/name.go, registry.go, embedded.go, and gist/client.go.
+
+pub const MAX_LOOKUP_NAME_RUNES: u64 = 64
+
+priv fn is_lookup_atom(cp: u32) -> bool {
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 95 {
+        return true
+    }
+    // Non-ASCII letters/digits (exclude controls, whitespace, punctuation ranges).
+    if cp >= 0xC0 && cp != 0xD7 && cp != 0xF7 && !(cp >= 0x2000 && cp <= 0x206F) {
+        return true
+    }
+    false
+}
+
+priv fn is_lookup_sep(c: u32) -> bool {
+    c == 45u32 || c == 46u32 || c == 32u32
+}
+
+/// Mirrors Go's `agents.IsLookupName`.
+pub fn is_lookup_name(name: str) -> bool {
+    if name.is_empty() || name.trim() != name { return false }
+    let count: u64 = 0
+    let prev_atom = false
+    for c in name.chars() {
+        count += 1
+        if count > MAX_LOOKUP_NAME_RUNES { return false }
+        if is_lookup_atom(c) {
+            prev_atom = true
+            continue
+        }
+        if !is_lookup_sep(c) || !prev_atom { return false }
+        prev_atom = false
+    }
+    prev_atom
+}
+
+priv fn get_user_agents_dir() -> Result<str, str> needs { std.sys.Env } {
+    let root = registry_user_root()
+    if root.is_empty() { return .Err("cannot resolve user agents directory") }
+    .Ok(move root)
+}
+
+priv fn get_local_agents_dir() -> Result<str, str> needs { std.sys.Fs } {
+    let cwd = std.sys.Fs.resolve(".") catch { _ => return .Err("cannot determine working directory") }
+    .Ok(std.path.join(cwd, "term-llm-agents"))
+}
+
+priv fn created_agent_usage(name: str, dir: str, local: bool) -> str {
+    if local {
+        return "\nEdit files in: $dir\nUse with: term-llm ask --agent \"./term-llm-agents/$name\" ...\n"
+    }
+    "\nEdit with: term-llm agents edit $name\nUse with:  term-llm ask --agent $name ...\n"
+}
+
+priv fn template_agent_yaml(name: str) -> str {
+    "name: $name\ndescription: \"Description of what this agent does\"\n\n# Model preferences (optional)\n# provider: anthropic\n# model: claude-sonnet-4-5\n\n# Tool configuration\ntools:\n  enabled: [read, glob, grep]    # Explicit allow list\n  # OR\n  # disabled: [write, shell]     # Deny list (all others enabled)\n\n# Tool-specific settings\n# shell:\n#   allow: [\"git *\"]\n#   auto_run: false\n# read:\n#   dirs: [\".\"]\n\n# Behavior\n# max_turns: 10\n# time_grounding: true  # Add an immutable conversation-start timestamp\n# session_history: true # Personal stores only; enable session_search and session_read too\n\n# MCP servers to auto-connect\n# mcp:\n#   - name: filesystem\n"
+}
+
+priv fn template_system_md() -> str {
+    "You are a helpful assistant for the {{git_repo}} project.\n\nUse relative paths; the working directory may change. Do not rely on old absolute paths.\n\n## Your Role\n\nDescribe the agent's purpose and behavior here.\n\n## Guidelines\n\n- Add specific instructions for this agent\n- Include any domain-specific knowledge\n- Define output format expectations\n"
+}
+
+pub fn new_main(args: Vec<str>, local: bool) -> u8
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
+    let name = args[0].clone()
+    if !is_lookup_name(name) {
+        return cmd.cli_error("invalid agent name \"$name\": use at most $MAX_LOOKUP_NAME_RUNES letters, digits, underscores, or non-trailing spaces, dots, and hyphens")
+    }
+    let base_dir = match (if local { get_local_agents_dir() } else { get_user_agents_dir() }) {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("get agents dir: $e"),
+    }
+    let agent_dir = std.path.join(base_dir, name)
+    if (std.sys.Fs.exists(agent_dir) catch { _ => false }) {
+        return cmd.cli_error("agent already exists: $agent_dir")
+    }
+    std.sys.Fs.make_dir_all(agent_dir) catch { _ => return cmd.cli_error("create agent: create directory failed") }
+    if write_file_with_mode(std.path.join(agent_dir, "agent.yaml"), template_agent_yaml(name), 0o644u32) is .Err(e) {
+        return cmd.cli_error("create agent: write agent.yaml: $e")
+    }
+    if write_file_with_mode(std.path.join(agent_dir, "system.md"), template_system_md(), 0o644u32) is .Err(e) {
+        return cmd.cli_error("create agent: write system.md: $e")
+    }
+    let out = "Created agent: $agent_dir\n\nFiles created:\n  agent.yaml  - Agent configuration\n  system.md   - System prompt template\n${created_agent_usage(name, agent_dir, local)}"
+    cmd.print_cli(out)
+}
+
+priv fn find_filesystem_agent_dir(cfg: cmd.CliConfig, key: str) -> Result<Option<(str, str)>, str>
+needs { std.sys.Env, std.sys.Fs } {
+    let roots = registry_roots(cfg)?
+    for root in roots {
+        let candidate = std.path.join(root.path, key)
+        let manifest = std.path.join(candidate, "agent.yaml")
+        if (try std.sys.Fs.lstat(manifest)) is .Ok(st) {
+            if st.kind is .File {
+                return .Ok(.Some((move candidate, root.source.clone())))
+            }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn serialize_builtin_agent_yaml(p: agents.profile.AgentProfile, new_name: str) -> str {
+    let doc = YamlVal.Map { entries: [] }
+    yaml_map_set(mut doc, "name", .Str { v: new_name.clone() })
+    if !p.description.is_empty() { yaml_map_set(mut doc, "description", .Str { v: p.description.clone() }) }
+    if !p.provider.is_empty() { yaml_map_set(mut doc, "provider", .Str { v: p.provider.clone() }) }
+    if !p.model.is_empty() { yaml_map_set(mut doc, "model", .Str { v: p.model.clone() }) }
+    if !p.default_prompt.is_empty() { yaml_map_set(mut doc, "default_prompt", .Str { v: p.default_prompt.clone() }) }
+    if p.max_turns > 0 { yaml_map_set(mut doc, "max_turns", .Int { v: p.max_turns }) }
+    if p.time_grounding { yaml_map_set(mut doc, "time_grounding", .Bool { v: true }) }
+    if !p.agents_md.is_empty() {
+        if p.agents_md == "true" { yaml_map_set(mut doc, "agents_md", .Bool { v: true }) }
+        else if p.agents_md == "false" { yaml_map_set(mut doc, "agents_md", .Bool { v: false }) }
+        else { yaml_map_set(mut doc, "agents_md", .Str { v: p.agents_md.clone() }) }
+    }
+    if !p.enabled.is_empty() || !p.disabled.is_empty() {
+        let tools_map = YamlVal.Map { entries: [] }
+        if !p.enabled.is_empty() {
+            let items: Vec<YamlVal> = []
+            for t in p.enabled { items.push(.Str { v: t.clone() }) }
+            yaml_map_set(mut tools_map, "enabled", .Seq { items: move items })
+        }
+        if !p.disabled.is_empty() {
+            let items: Vec<YamlVal> = []
+            for t in p.disabled { items.push(.Str { v: t.clone() }) }
+            yaml_map_set(mut tools_map, "disabled", .Seq { items: move items })
+        }
+        yaml_map_set(mut doc, "tools", move tools_map)
+    }
+    if !p.run.shell_allow.is_empty() {
+        let shell_map = YamlVal.Map { entries: [] }
+        let items: Vec<YamlVal> = []
+        for s in p.run.shell_allow { items.push(.Str { v: s.clone() }) }
+        yaml_map_set(mut shell_map, "allow", .Seq { items: move items })
+        yaml_map_set(mut doc, "shell", move shell_map)
+    }
+    if !p.run.spawn_agents.is_empty() || p.run.spawn_parallel > 0 || p.run.spawn_depth > 0 || p.run.spawn_timeout > 0 {
+        let spawn_map = YamlVal.Map { entries: [] }
+        if !p.run.spawn_agents.is_empty() {
+            let items: Vec<YamlVal> = []
+            for a in p.run.spawn_agents { items.push(.Str { v: a.clone() }) }
+            yaml_map_set(mut spawn_map, "allowed_agents", .Seq { items: move items })
+        }
+        if p.run.spawn_parallel > 0 { yaml_map_set(mut spawn_map, "max_parallel", .Int { v: p.run.spawn_parallel }) }
+        if p.run.spawn_depth > 0 { yaml_map_set(mut spawn_map, "max_depth", .Int { v: p.run.spawn_depth }) }
+        if p.run.spawn_timeout > 0 { yaml_map_set(mut spawn_map, "timeout", .Int { v: p.run.spawn_timeout }) }
+        yaml_map_set(mut doc, "spawn", move spawn_map)
+    }
+    emit_yaml_doc(doc)
+}
+
+pub fn copy_main(args: Vec<str>, local: bool, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if args.len() != 2 { return cmd.cli_error("accepts 2 arg(s), received ${args.len()}") }
+    let src_name = args[0].clone()
+    let dest_name = args[1].clone()
+    if !is_lookup_name(dest_name) {
+        return cmd.cli_error("invalid agent name \"$dest_name\": use at most $MAX_LOOKUP_NAME_RUNES letters, digits, underscores, or non-trailing spaces, dots, and hyphens")
+    }
+    let cfg = match config.load_config(config_path_arg, true, true, false, false) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let src_profile = match find_ask(cfg, src_name, false) {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let dest_base = match (if local { get_local_agents_dir() } else { get_user_agents_dir() }) {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("get agents dir: $e"),
+    }
+    let dest_dir = std.path.join(dest_base, dest_name)
+    if (std.sys.Fs.exists(dest_dir) catch { _ => false }) {
+        return cmd.cli_error("agent already exists: $dest_dir")
+    }
+    std.sys.Fs.make_dir_all(dest_dir) catch { _ => return cmd.cli_error("copy agent: create directory failed") }
+
+    if src_profile.source != "builtin" {
+        let .Ok(.Some((src_dir, _))) = find_filesystem_agent_dir(cfg, src_name) else {
+            return cmd.cli_error("copy agent: source directory not found for '$src_name'")
+        }
+        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(src_dir, "agent.yaml"), 1048576)) is .Ok(raw_b) {
+            let s = raw_b.to_str() catch { _ => "" }
+            if !s.is_empty() {
+                if write_file_with_mode(std.path.join(dest_dir, "agent.yaml"), s, 0o644u32) is .Err(e) {
+                    return cmd.cli_error("copy agent: write agent.yaml: $e")
+                }
+            }
+        }
+        if (try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(src_dir, "system.md"), 4194304)) is .Ok(raw_b) {
+            let s = raw_b.to_str() catch { _ => "" }
+            if !s.is_empty() {
+                if write_file_with_mode(std.path.join(dest_dir, "system.md"), s, 0o644u32) is .Err(e) {
+                    return cmd.cli_error("copy agent: write system.md: $e")
+                }
+            }
+        }
+    } else {
+        let raw_builtin = agents.builtin.builtin_raw(src_name) ?? src_profile
+        let yaml_text = serialize_builtin_agent_yaml(raw_builtin, dest_name)
+        if write_file_with_mode(std.path.join(dest_dir, "agent.yaml"), yaml_text, 0o644u32) is .Err(e) {
+            return cmd.cli_error("copy agent: write agent.yaml: $e")
+        }
+        if !raw_builtin.system.is_empty() {
+            if write_file_with_mode(std.path.join(dest_dir, "system.md"), raw_builtin.system, 0o644u32) is .Err(e) {
+                return cmd.cli_error("copy agent: write system.md: $e")
+            }
+        }
+    }
+    cmd.print_cli("Copied '$src_name' to '$dest_dir'\n${created_agent_usage(dest_name, dest_dir, local)}")
+}
+
+pub fn path_main(config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let use_builtin = true
+    let search_paths: Vec<str> = []
+    match config.load_config(config_path_arg, true, true, false, false) {
+        .Ok(cfg) => {
+            if builtin_enabled(cfg) is .Ok(b) { use_builtin = b }
+            if registry_roots(cfg) is .Ok(roots) {
+                for r in roots {
+                    if r.source == "search-path" { search_paths.push(r.path.clone()) }
+                }
+            }
+        },
+        .Err(e) => {
+            let _ = try std.sys.Stdio.write_err_bytes("Warning: could not load configured agent paths; showing defaults: $e\n")
+        },
+    }
+    let user_dir = match get_user_agents_dir() {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("get agents dir: $e"),
+    }
+    let out = "Agent directories (searched in order):\n  user: $user_dir\n"
+    for p in search_paths {
+        out.push("  configured: $p\n")
+    }
+    if use_builtin {
+        out.push("  builtin: (embedded in binary)\n")
+    }
+    out.push("Project agents are not auto-discovered; use --agent ./path/to/agent explicitly.\n")
+    cmd.print_cli(out)
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+pub fn edit_main(args: Vec<str>, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
+    let name = args[0].clone()
+    let cfg = match config.load_config(config_path_arg, true, true, false, false) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let prof = match find_ask(cfg, name, false) {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if prof.source == "builtin" {
+        return cmd.cli_error("cannot edit built-in agent '$name'. Copy it first: term-llm agents copy $name my-$name")
+    }
+    let .Ok(.Some((agent_dir, _))) = find_filesystem_agent_dir(cfg, name) else {
+        return cmd.cli_error("agent directory not found for '$name'")
+    }
+    let editor = std.sys.Env.var_non_empty("EDITOR") ?? "vi"
+    let yaml_path = std.path.join(agent_dir, "agent.yaml")
+    let raw_cmd = std.sys.RawCommand {
+        argv: [bytes_from_str(editor), bytes_from_str(yaml_path)],
+        cwd: "",
+        env: .None,
+        raw_win_args: .None,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    match (try std.sys.run_raw_inherit(raw_cmd, opts)) {
+        .Ok(.Code { code }) => code,
+        .Ok(.Signal { number }) => (128u8 + number),
+        .Ok(.Unknown) => 1u8,
+        .Err(_) => cmd.cli_error("failed to run editor '$editor'"),
+    }
+}
+
+// ── GitHub Gist export / import via `gh` CLI ─────────────────────────────────
+
+priv fn is_hex_lower(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+/// Mirrors Go's `gist.ParseGistRef`.
+pub fn parse_gist_ref(raw: str) -> Result<str, str> {
+    let s = raw.trim()
+    if is_hex_lower(s) { return .Ok(move s) }
+    let work = s.clone()
+    if work.starts_with("https://") { work = work[8..].clone() }
+    else if work.starts_with("http://") { work = work[7..].clone() }
+    if work.starts_with("gist.github.com/") {
+        let rest = work[16..].clone()
+        // Expect <user>/<hex_id>[...]
+        if (try rest.find("/")).ok() is .Some(slash) {
+            let after = rest[slash + 1..].clone()
+            let end: u64 = 0
+            let bytes = std.bytes.of_str(after)
+            while end < bytes.len() && ((bytes[end] >= 48u8 && bytes[end] <= 57u8) || (bytes[end] >= 97u8 && bytes[end] <= 102u8)) {
+                end += 1
+            }
+            if end > 0 { return .Ok(after[..end].clone()) }
+        }
+    }
+    .Err("invalid gist reference: $raw")
+}
+
+priv fn run_gh(args: Vec<str>) -> Result<(u8, str, str), str> needs { std.sys.Process } {
+    let cmd_spec = std.sys.Command {
+        program: "gh",
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 60000000000u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.run_bytes(cmd_spec, 16 * 1024 * 1024) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Err("gist dependency missing: gh CLI not found. Install from: https://cli.github.com"),
+        _ => return .Err("gist provider error: failed to execute gh"),
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+    let stdout_s = out.stdout.to_str() catch { _ => "" }
+    let stderr_s = out.stderr.to_str() catch { _ => "" }
+    .Ok((code, move stdout_s, move stderr_s))
+}
+
+priv fn check_gh_auth() -> Result<(), str> needs { std.sys.Process } {
+    let (code, _, _) = run_gh(["api", "user", "--silent"])?
+    if code != 0u8 {
+        return .Err("gist authentication required: gh CLI not authenticated. Run: gh auth login --hostname github.com")
+    }
+    .Ok(())
+}
+
+priv fn save_gist_id_to_agent_yaml(yaml_path: str, gist_id: str) -> Result<(), str>
+needs { agents.profile.Native, std.sys.Fs, std.os.Libc } {
+    let .Some(raw) = config.read_file(yaml_path, true)? else { return .Err("agent.yaml missing") }
+    let doc = decode_yaml_doc(raw)?
+    yaml_map_set(mut doc, "gist_id", .Str { v: gist_id.clone() })
+    let emitted = emit_yaml_doc(doc)
+    let _ = decode_yaml_doc(emitted)?
+    write_file_mode_atomic(yaml_path, emitted, 0o644u32)
+}
+
+priv fn remove_temp_dir(dir: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for e in entries {
+            if e.name != "." && e.name != ".." {
+                let _ = try std.sys.Fs.remove(std.path.join(dir, e.name))
+            }
+        }
+    }
+    let _ = try std.sys.Fs.remove(dir)
+}
+
+priv fn make_temp_gist_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let (pid, nonce) = std.sys.Fs.temp_seed("gist")
+    for attempt in 0..32u64 {
+        let dir = std.path.join(tmp, "gist-$pid-${nonce + attempt}")
+        if (try std.sys.Fs.create_dir(dir)) is .Ok(()) {
+            return .Ok(move dir)
+        }
+    }
+    .Err("create temp dir failed")
+}
+
+pub fn export_gist_main(args: Vec<str>, is_public: bool, config_path_arg: str) -> u8
+needs { config.Yaml, agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
+    let name = args[0].clone()
+    let cfg = match config.load_config(config_path_arg, true, true, false, false) {
+        .Ok(c) => c,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    let prof = match find_ask(cfg, name, false) {
+        .Ok(p) => p,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if prof.source == "builtin" {
+        return cmd.cli_error("cannot export built-in agent '$name'. Copy it first: term-llm agents copy $name my-$name")
+    }
+    let .Ok(.Some((agent_dir, _))) = find_filesystem_agent_dir(cfg, name) else {
+        return cmd.cli_error("agent directory not found for '$name'")
+    }
+    if check_gh_auth() is .Err(e) { return cmd.cli_error(e) }
+
+    let yaml_path = std.path.join(agent_dir, "agent.yaml")
+    let gist_id = ""
+    if config.read_file(yaml_path, false) is .Ok(.Some(raw)) {
+        if decode_yaml_doc(raw) is .Ok(doc) {
+            if yaml_map_get(doc, "gist_id") is .Some(.Str { v }) { gist_id = v.trim() }
+        }
+    }
+
+    let entries = std.sys.Fs.list(agent_dir) catch { _ => return cmd.cli_error("read agent directory failed") }
+    let file_names: Vec<str> = []
+    let file_contents: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join(agent_dir, entry.name)
+        let st = match (try std.sys.Fs.lstat(full)) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if !(st.kind is .File) { continue }
+        let raw_b = match (try std.sys.Fs.read_regular_bounded_nofollow(full, 4 * 1024 * 1024)) {
+            .Ok(b) => b,
+            .Err(_) => {
+                let _ = try std.sys.Stdio.write_err_bytes("warning: could not read ${entry.name}\n")
+                continue
+            },
+        }
+        let text = raw_b.to_str() catch { _ => continue }
+        file_names.push(entry.name.clone())
+        file_contents.push(move text)
+    }
+    if file_names.is_empty() { return cmd.cli_error("no files to upload") }
+
+    let tmp_dir = match make_temp_gist_dir() {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    defer { remove_temp_dir(tmp_dir) }
+
+    let file_paths: Vec<str> = []
+    for i in 0..file_names.len() {
+        let fp = std.path.join(tmp_dir, file_names[i])
+        if write_file_with_mode(fp, file_contents[i], 0o600u32) is .Err(e) {
+            return cmd.cli_error("write temp file ${file_names[i]}: $e")
+        }
+        file_paths.push(move fp)
+    }
+
+    let description = if prof.description.is_empty() {
+        "term-llm agent: ${prof.name}"
+    } else {
+        "term-llm agent: ${prof.name} - ${prof.description}"
+    }
+
+    let gist_url = ""
+    if !gist_id.is_empty() {
+        let _ = try std.sys.Stdio.write_out("Updating gist $gist_id...\n")
+        for i in 0..file_paths.len() {
+            let (code, _, _) = match run_gh(["gist", "edit", gist_id.clone(), "--add", file_paths[i].clone()]) {
+                .Ok(r) => r,
+                .Err(e) => return cmd.cli_error("update gist: $e"),
+            }
+            if code != 0u8 {
+                return cmd.cli_error("update gist: gist provider error: gh gist edit failed for ${file_names[i]}")
+            }
+        }
+        gist_url = "https://gist.github.com/$gist_id"
+        let _ = try std.sys.Stdio.write_out("Updated: $gist_url\n")
+    } else {
+        let _ = try std.sys.Stdio.write_out("Creating gist...\n")
+        let gh_args: Vec<str> = ["gist", "create", "--desc", description]
+        if is_public { gh_args.push("--public") }
+        for fp in file_paths { gh_args.push(fp.clone()) }
+        let (code, stdout_s, _) = match run_gh(gh_args) {
+            .Ok(r) => r,
+            .Err(e) => return cmd.cli_error("create gist: $e"),
+        }
+        if code != 0u8 {
+            return cmd.cli_error("create gist: gist provider error: gh gist create failed")
+        }
+        gist_url = stdout_s.trim()
+        gist_id = match parse_gist_ref(gist_url) {
+            .Ok(id) => id,
+            .Err(e) => return cmd.cli_error("create gist: parse gist URL from output: $e"),
+        }
+        if save_gist_id_to_agent_yaml(yaml_path, gist_id) is .Err(e) {
+            let _ = try std.sys.Stdio.write_err_bytes("warning: could not save gist_id to agent.yaml: $e\n")
+        }
+        let _ = try std.sys.Stdio.write_out("Created: $gist_url\n")
+    }
+
+    cmd.print_cli("\nShare with:\n  term-llm agents import gist $gist_url\n")
+}
+
+priv fn parse_gist_api_files(raw: str) -> Result<Vec<(str, str)>, str> fails { std.json.Bad, std.Malformed } {
+    let cur = std.json.Cursor.new(raw)
+    let .Some(root) = cur.next_doc()? else { return .Err("empty gist response") }
+    if root.kind()? != .Object { return .Err("invalid gist response") }
+    let .Some(files_obj) = root.opt_field("files")? else { return .Ok([]) }
+    if files_obj.kind()? != .Object { return .Err("invalid gist files object") }
+    let out: Vec<(str, str)> = []
+    let mut_f = files_obj.clone()
+    while (mut_f.next_field()?) is .Some(entry) {
+        if entry.value.kind()? != .Object { continue }
+        let fname = ""
+        let fcontent = ""
+        let inner = entry.value.clone()
+        while (inner.next_field()?) is .Some(ff) {
+            match ff.key_str()? {
+                "filename" => { if ff.value.kind()? == .Str { fname = ff.value.as_str()? } },
+                "content" => { if ff.value.kind()? == .Str { fcontent = ff.value.as_str()? } },
+                _ => {},
+            }
+        }
+        if !fname.is_empty() { out.push((move fname, move fcontent)) }
+    }
+    .Ok(move out)
+}
+
+pub fn import_gist_main(args: Vec<str>, local: bool) -> u8
+needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    if args.len() != 1 { return cmd.cli_error("accepts 1 arg(s), received ${args.len()}") }
+    let gist_id = match parse_gist_ref(args[0]) {
+        .Ok(id) => id,
+        .Err(e) => return cmd.cli_error(e),
+    }
+    if check_gh_auth() is .Err(e) { return cmd.cli_error(e) }
+    let _ = try std.sys.Stdio.write_out("Fetching gist $gist_id...\n")
+    let (code, stdout_s, _) = match run_gh(["api", "/gists/$gist_id"]) {
+        .Ok(r) => r,
+        .Err(e) => return cmd.cli_error("fetch gist: $e"),
+    }
+    if code != 0u8 { return cmd.cli_error("fetch gist: gist provider error: gh api failed") }
+    let files = match (parse_gist_api_files(stdout_s) catch { _ => .Err("parse gist response failed") }) {
+        .Ok(f) => f,
+        .Err(e) => return cmd.cli_error("fetch gist: $e"),
+    }
+
+    let agent_yaml_opt: Option<str> = .None
+    for (fname, content) in files {
+        if fname == "agent.yaml" {
+            agent_yaml_opt = .Some(content.clone())
+            break
+        }
+    }
+    let .Some(agent_yaml) = agent_yaml_opt else {
+        return cmd.cli_error("invalid agent gist: missing agent.yaml")
+    }
+    let parsed_doc = match decode_yaml_doc(agent_yaml) {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("parse agent.yaml: $e"),
+    }
+    let agent_name = match yaml_map_get(parsed_doc, "name") {
+        .Some(.Str { v }) => v,
+        _ => "",
+    }
+    if !is_lookup_name(agent_name) {
+        return cmd.cli_error("invalid agent gist: agent name \"$agent_name\" is not a valid registry lookup name")
+    }
+
+    let base_dir = match (if local { get_local_agents_dir() } else { get_user_agents_dir() }) {
+        .Ok(d) => d,
+        .Err(e) => return cmd.cli_error("get agents dir: $e"),
+    }
+    let agent_dir = std.path.join(base_dir, agent_name)
+    if (std.sys.Fs.exists(agent_dir) catch { _ => false }) {
+        return cmd.cli_error("agent already exists: $agent_dir\nUse a different name or delete existing agent first")
+    }
+    std.sys.Fs.make_dir_all(agent_dir) catch { _ => return cmd.cli_error("create agent directory failed") }
+
+    for (fname, content) in files {
+        if fname.contains("..") || fname.contains("/") || fname.contains("\\") {
+            let _ = try std.sys.Stdio.write_err_bytes("warning: skipping unsafe filename: $fname\n")
+            continue
+        }
+        let is_script = fname.ends_with(".sh") || fname.ends_with(".py") || fname.ends_with(".rb")
+        let mode = if is_script { 0o755u32 } else { 0o644u32 }
+        if write_file_with_mode(std.path.join(agent_dir, fname), content, mode) is .Err(e) {
+            return cmd.cli_error("write $fname: $e")
+        }
+    }
+
+    if save_gist_id_to_agent_yaml(std.path.join(agent_dir, "agent.yaml"), gist_id) is .Err(e) {
+        let _ = try std.sys.Stdio.write_err_bytes("warning: could not save gist_id: $e\n")
+    }
+    cmd.print_cli("Imported agent '$agent_name' to $agent_dir\n${created_agent_usage(agent_name, agent_dir, local)}")
+}
+
+test "is_lookup_name and parse_gist_ref match Go" {
+    assert is_lookup_name("my-agent")
+    assert is_lookup_name("agent_1.2")
+    assert is_lookup_name("My Agent")
+    assert !is_lookup_name("")
+    assert !is_lookup_name("-bad")
+    assert !is_lookup_name("bad-")
+    assert !is_lookup_name("a/b")
+    assert !is_lookup_name("..")
+    assert parse_gist_ref("abc123def456") == .Ok("abc123def456")
+    assert parse_gist_ref("https://gist.github.com/alice/deadbeef01") == .Ok("deadbeef01")
+    assert parse_gist_ref("not a gist").is_err()
+}
