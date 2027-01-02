@@ -1,0 +1,698 @@
+namespace app.serve
+
+// Project registry endpoints:
+//   GET  /v1/projects[?include_archived=1]
+//   POST /v1/projects[?dry_run=1]
+//   GET  /v1/projects/{id}
+//   PATCH /v1/projects/{id}
+//   GET  /v1/projects/{id}/worktrees
+//   GET  /v1/projects/{id}/worktrees/diff?dir=...
+// Go: internal/app/serve/serve_projects.go, internal/session/sqlite_projects.go.
+
+priv const MAX_PROJECT_REQUEST_BYTES: u64 = 65536
+priv const MAX_EAGER_PROJECT_STATUS_CHECKS: u64 = 64
+priv const UNRANKED_PROJECT_KEY: str = "9223372036854775807"
+
+pub struct ProjectRow {
+    pub id: str = "",
+    pub name: str = "",
+    pub canonical_dir: str = "",
+    pub is_bootstrap: bool = false,
+    pub created_at: str = "",
+    pub updated_at: str = "",
+    pub last_used_at: str = "",
+    pub archived_at: str = "",
+    pub sort_order: i64 = 0,
+    pub conversation_count: i64 = 0,
+    pub available: bool = false,
+    pub git: bool = false,
+    pub unavailable_reason: str = "",
+}
+
+pub fn write_project_error(status: u64, code: str, message: str) needs { image.Native } {
+    send(status, "{\"error\":{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}")
+}
+
+priv fn write_project_duplicate_error(existing_id: str) needs { image.Native } {
+    let out = "{\"error\":{\"code\":\"project_duplicate\",\"message\":\"this directory is already registered\"}"
+    if !existing_id.is_empty() {
+        out.push(",\"existing_project_id\":${std.json.encode(existing_id)}")
+    }
+    out.push("}")
+    send(409, out)
+}
+
+pub fn write_project_allow(allow: str) needs { image.Native } {
+    let body = "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"method not allowed\"}}"
+    send_allow(allow, body)
+}
+
+priv fn project_now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn new_project_id() -> Result<str, str> needs { std.sys.Random } {
+    let bits = std.sys.Random.bytes(16) catch { _ => return .Err("generate project id failed") }
+    .Ok("prj_${std.enc.hex_str(bits.view_of())}")
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn project_select_sql() -> str {
+    "SELECT p.id, p.name, p.canonical_dir, COALESCE(p.is_bootstrap, 0) AS is_bootstrap, COALESCE(db_timestamp(p.created_at), '') AS created_at, COALESCE(db_timestamp(p.updated_at), '') AS updated_at, COALESCE(db_timestamp(p.last_used_at), '') AS last_used_at, COALESCE(db_timestamp(p.archived_at), '') AS archived_at, COALESCE(p.sort_order, 0) AS sort_order, COUNT(s.id) AS conversation_count FROM main.projects p LEFT JOIN main.sessions s ON s.project_id = p.id AND COALESCE(s.archived, 0) = 0 AND s.parent_id IS NULL"
+}
+
+priv fn decode_project_rows(rows_json: str) -> Vec<ProjectRow> {
+    let out: Vec<ProjectRow> = []
+    try {
+        let arr = std.json.Cursor.new(rows_json)
+        while (arr.next_elem()?) is .Some(row) {
+            let sort_raw = app.serve.sessions.sql_row_i64(row, "sort_order")
+            out.push(ProjectRow {
+                id: app.serve.sessions.sql_row_str(row, "id"),
+                name: app.serve.sessions.sql_row_str(row, "name"),
+                canonical_dir: app.serve.sessions.sql_row_str(row, "canonical_dir"),
+                is_bootstrap: app.serve.sessions.sql_row_i64(row, "is_bootstrap") != 0,
+                created_at: app.serve.sessions.sql_row_str(row, "created_at"),
+                updated_at: app.serve.sessions.sql_row_str(row, "updated_at"),
+                last_used_at: app.serve.sessions.sql_row_str(row, "last_used_at"),
+                archived_at: app.serve.sessions.sql_row_str(row, "archived_at"),
+                sort_order: if sort_raw > 0 { sort_raw } else { 0 },
+                conversation_count: app.serve.sessions.sql_row_i64(row, "conversation_count"),
+            })
+        }
+    } catch { _ => {} }
+    out
+}
+
+pub fn list_projects_db(include_archived: bool) -> Result<Vec<ProjectRow>, str> needs { image.Native } {
+    let where_clause = if include_archived { "" } else { " WHERE p.archived_at IS NULL" }
+    let sql = "${project_select_sql()}${where_clause} GROUP BY p.id ORDER BY p.archived_at IS NOT NULL, COALESCE(p.sort_order, $UNRANKED_PROJECT_KEY), db_timestamp(p.last_used_at) DESC, LOWER(p.name), p.id"
+    let batch = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql }])?
+    if batch.results.is_empty() { return .Ok([]) }
+    .Ok(decode_project_rows(batch.results[0].rows_json))
+}
+
+priv fn get_project_db(id: str) -> Result<Option<ProjectRow>, str> needs { image.Native } {
+    let sql = "${project_select_sql()} WHERE p.id = ?1 GROUP BY p.id"
+    let batch = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt {
+        sql,
+        params_json: "[${std.json.encode(id)}]",
+    }])?
+    if batch.results.is_empty() { return .Ok(.None) }
+    let rows = decode_project_rows(batch.results[0].rows_json)
+    if rows.is_empty() { return .Ok(.None) }
+    .Ok(.Some(rows[0].clone()))
+}
+
+priv fn get_project_by_dir_db(canonical_dir: str) -> Result<Option<ProjectRow>, str> needs { image.Native } {
+    let sql = "${project_select_sql()} WHERE p.canonical_dir = ?1 GROUP BY p.id"
+    let batch = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt {
+        sql,
+        params_json: "[${std.json.encode(canonical_dir)}]",
+    }])?
+    if batch.results.is_empty() { return .Ok(.None) }
+    let rows = decode_project_rows(batch.results[0].rows_json)
+    if rows.is_empty() { return .Ok(.None) }
+    .Ok(.Some(rows[0].clone()))
+}
+
+priv fn cheap_project_status(p: ProjectRow) -> ProjectRow needs { std.sys.Fs } {
+    let out = p.clone()
+    let resolved = std.sys.Fs.resolve(p.canonical_dir) catch {
+        _ => {
+            out.available = false
+            out.unavailable_reason = "Project directory is missing or its canonical identity changed"
+            return out
+        },
+    }
+    if !project.same_identity(resolved, p.canonical_dir) {
+        out.available = false
+        out.unavailable_reason = "Project directory is missing or its canonical identity changed"
+        return out
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        _ => {
+            out.available = false
+            out.unavailable_reason = "Project directory is missing or its canonical identity changed"
+            return out
+        },
+    }
+    if st.kind != .Dir {
+        out.available = false
+        out.unavailable_reason = "Project directory is missing or its canonical identity changed"
+        return out
+    }
+    out.available = true
+    let git_path = std.path.join(resolved, ".git")
+    if (try std.sys.Fs.stat(git_path)) is .Ok(gst) {
+        out.git = gst.kind == .Dir || gst.kind == .File
+    }
+    out
+}
+
+priv fn full_project_status(p: ProjectRow) -> ProjectRow
+needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let out = p.clone()
+    match project.resolve(p.canonical_dir) {
+        .Ok(resolved) => {
+            if !project.same_identity(resolved.canonical_dir, p.canonical_dir) {
+                out.available = false
+                out.unavailable_reason = "Project directory is missing or its canonical identity changed"
+            } else {
+                out.available = true
+                out.git = resolved.git
+                out.unavailable_reason = ""
+            }
+        },
+        .Err(_) => {
+            out.available = false
+            out.unavailable_reason = "Project directory is missing or its canonical identity changed"
+        },
+    }
+    out
+}
+
+priv fn encode_project(p: ProjectRow) -> str {
+    let out = "{\"id\":${std.json.encode(p.id)},\"name\":${std.json.encode(p.name)},\"canonical_dir\":${std.json.encode(p.canonical_dir)}"
+    if p.is_bootstrap { out.push(",\"is_bootstrap\":true") }
+    out.push(",\"created_at\":${std.json.encode(rfc3339_or_zero(p.created_at))}")
+    out.push(",\"updated_at\":${std.json.encode(rfc3339_or_zero(p.updated_at))}")
+    out.push(",\"last_used_at\":${std.json.encode(rfc3339_or_zero(p.last_used_at))}")
+    if !p.archived_at.is_empty() { out.push(",\"archived_at\":${std.json.encode(p.archived_at)}") }
+    if p.sort_order > 0 { out.push(",\"sort_order\":${p.sort_order}") }
+    out.push(",\"conversation_count\":${p.conversation_count}")
+    out.push(",\"available\":${if p.available { "true" } else { "false" }}")
+    out.push(",\"git\":${if p.git { "true" } else { "false" }}")
+    if !p.unavailable_reason.is_empty() {
+        out.push(",\"unavailable_reason\":${std.json.encode(p.unavailable_reason)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn claim_matching_sessions(project_id: str, resolved: project.Resolved)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let batch = match app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt {
+        sql: "SELECT id, COALESCE(cwd, '') AS cwd, COALESCE(worktree_dir, '') AS worktree_dir FROM main.sessions WHERE COALESCE(project_id, '') = '' AND (COALESCE(cwd, '') != '' OR COALESCE(worktree_dir, '') != '') LIMIT 10000",
+    }]) {
+        .Ok(b) => move b,
+        .Err(_) => return,
+    }
+    if batch.results.is_empty() { return }
+    let stmts: Vec<app.serve.sessions.SqlStmt> = []
+    let pid_json = std.json.encode(project_id)
+    try {
+        let arr = std.json.Cursor.new(batch.results[0].rows_json)
+        while (arr.next_elem()?) is .Some(row) {
+            let sid = app.serve.sessions.sql_row_str(row, "id")
+            let cwd = app.serve.sessions.sql_row_str(row, "cwd")
+            let wt = app.serve.sessions.sql_row_str(row, "worktree_dir")
+            if sid.is_empty() { continue }
+            if project.matches_workspace(cwd, wt, resolved) {
+                stmts.push(app.serve.sessions.SqlStmt {
+                    sql: "UPDATE main.sessions SET project_id = ?1 WHERE id = ?2 AND COALESCE(project_id, '') = ''",
+                    params_json: "[$pid_json, ${std.json.encode(sid)}]",
+                })
+            }
+        }
+    } catch { _ => return }
+    if !stmts.is_empty() {
+        let _ = app.serve.sessions.sql_exec(true, stmts.view_of())
+    }
+}
+
+pub fn resolve_serve_projects_requested(
+    projects_set: bool,
+    projects_value: bool,
+    no_projects: bool,
+    config_enabled: bool,
+    has_web: bool,
+) -> (bool, bool) {
+    if !has_web || no_projects { return (false, false) }
+    if projects_set { return (projects_value, projects_value) }
+    (config_enabled, false)
+}
+
+pub fn initialize_serve_projects(
+    startup_dir: str,
+    sessions_enabled: bool,
+    requested: bool,
+    strict: bool,
+) -> Result<(bool, str), str>
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !requested { return .Ok((false, "")) }
+    if !sessions_enabled {
+        if strict {
+            return .Err("--projects requires a writable SQLite session store with project support")
+        }
+        return .Ok((false, ""))
+    }
+    let existing = match list_projects_db(true) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            if strict { return .Err("initialize projects: $e") }
+            return .Ok((false, ""))
+        },
+    }
+    for p in existing {
+        if p.is_bootstrap { return .Ok((true, p.id.clone())) }
+    }
+    if !existing.is_empty() {
+        return .Ok((true, ""))
+    }
+    let resolved = match project.resolve(startup_dir) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            if strict { return .Err("initialize bootstrap project: $e") }
+            return .Ok((false, ""))
+        },
+    }
+    let id = match new_project_id() {
+        .Ok(v) => move v,
+        .Err(e) => {
+            if strict { return .Err("bootstrap project: $e") }
+            return .Ok((false, ""))
+        },
+    }
+    let ts = project_now_rfc3339()
+    let ins_params = app.serve.sessions.sql_params_json([
+        std.json.encode(id),
+        std.json.encode(resolved.default_name),
+        std.json.encode(resolved.canonical_dir),
+        std.json.encode(ts),
+    ])
+    let ins_sql = "INSERT INTO main.projects(id, name, canonical_dir, is_bootstrap, created_at, updated_at, last_used_at, archived_at, sort_order) VALUES(?1, ?2, ?3, 1, ?4, ?4, ?4, NULL, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM main.projects))"
+    if app.serve.sessions.sql_exec(true, [app.serve.sessions.SqlStmt { sql: ins_sql, params_json: ins_params }]) is .Err(e) {
+        if strict { return .Err("bootstrap project: $e") }
+        return .Ok((false, ""))
+    }
+    claim_matching_sessions(id, resolved)
+    .Ok((true, id))
+}
+
+priv struct ProjectCreateReq {
+    name: str = "",
+    path: str = "",
+}
+
+priv fn decode_project_create(body: str) -> Result<ProjectCreateReq, str> {
+    if body.len() > MAX_PROJECT_REQUEST_BYTES { return .Err("request body too large") }
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err("EOF") }
+    let out = ProjectCreateReq {}
+    try {
+        let docs = std.json.Cursor.new(trimmed)
+        let .Some(root) = docs.next_doc()? else { return .Err("EOF") }
+        if !docs.at_end() { return .Err("request body must contain one JSON object") }
+        if root.kind()? != .Object { return .Err("request body must be a JSON object") }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            match key {
+                "name" => { if val.kind()? != .Null { out.name = val.as_str()? } },
+                "path" => { if val.kind()? != .Null { out.path = val.as_str()? } },
+                _ => return .Err("json: unknown field ${std.json.encode(key)}"),
+            }
+        }
+        .Ok(move out)
+    } catch {
+        _ => .Err("invalid JSON")
+    }
+}
+
+priv struct ProjectPatchReq {
+    has_name: bool = false,
+    name: str = "",
+    has_archived: bool = false,
+    archived: bool = false,
+    has_disallowed: bool = false,
+}
+
+priv fn decode_project_patch(body: str) -> Result<ProjectPatchReq, str> {
+    if body.len() > MAX_PROJECT_REQUEST_BYTES { return .Err("request body too large") }
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return .Err("EOF") }
+    let out = ProjectPatchReq {}
+    try {
+        let docs = std.json.Cursor.new(trimmed)
+        let .Some(root) = docs.next_doc()? else { return .Err("EOF") }
+        if !docs.at_end() { return .Err("request body must contain one JSON object") }
+        if root.kind()? != .Object { return .Err("request body must be a JSON object") }
+        while (root.next_field()?) is .Some(field) {
+            let key = field.key_str()?
+            let val = field.value
+            match key {
+                "name" => {
+                    if val.kind()? != .Null {
+                        out.has_name = true
+                        out.name = val.as_str()?
+                    }
+                },
+                "archived" => {
+                    if val.kind()? != .Null {
+                        out.has_archived = true
+                        out.archived = val.as_bool()?
+                    }
+                },
+                "path" => {
+                    if val.kind()? != .Null {
+                        let _ = val.as_str()?
+                        out.has_disallowed = true
+                    }
+                },
+                "project_id" => {
+                    if val.kind()? != .Null {
+                        let _ = val.as_str()?
+                        out.has_disallowed = true
+                    }
+                },
+                _ => return .Err("json: unknown field ${std.json.encode(key)}"),
+            }
+        }
+        .Ok(move out)
+    } catch {
+        _ => .Err("invalid JSON")
+    }
+}
+
+priv fn encode_project_create_response(
+    proj: Option<ProjectRow>,
+    resolved: project.Resolved,
+    duplicate: bool,
+    existing_id: str,
+    restored: bool,
+) -> str {
+    let out = "{"
+    let first = true
+    if proj is .Some(p) {
+        out.push("\"project\":${encode_project(p)}")
+        first = false
+    }
+    if !first { out.push(",") }
+    out.push("\"canonical_dir\":${std.json.encode(resolved.canonical_dir)}")
+    out.push(",\"default_name\":${std.json.encode(resolved.default_name)}")
+    out.push(",\"git\":${if resolved.git { "true" } else { "false" }}")
+    if duplicate { out.push(",\"duplicate\":true") }
+    if !existing_id.is_empty() { out.push(",\"existing_project_id\":${std.json.encode(existing_id)}") }
+    if restored { out.push(",\"restored\":true") }
+    out.push("}")
+    out
+}
+
+pub fn handle_projects(req: Request, projects_enabled: bool, sessions_enabled: bool)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !projects_enabled {
+        write_project_error(404, "projects_disabled", "project mode is disabled")
+        return
+    }
+    if !sessions_enabled {
+        write_project_error(503, "projects_unavailable", "project storage is unavailable")
+        return
+    }
+    if req.method == "GET" && !req.head {
+        let inc_vals = query_values(req.query, "include_archived")
+        let include_archived = !inc_vals.is_empty() && inc_vals[0] == "1"
+        let list = match list_projects_db(include_archived) {
+            .Ok(v) => move v,
+            .Err(_) => {
+                write_project_error(500, "projects_unavailable", "could not load projects")
+                return
+            },
+        }
+        let out = "{\"data\":["
+        for i in 0..list.len() {
+            if i > 0 { out.push(",") }
+            let row = if i < MAX_EAGER_PROJECT_STATUS_CHECKS {
+                full_project_status(list[i])
+            } else {
+                cheap_project_status(list[i])
+            }
+            out.push(encode_project(row))
+        }
+        out.push("]}")
+        send(200, out)
+        return
+    }
+    if req.method == "POST" {
+        let parsed = match decode_project_create(req.body) {
+            .Ok(v) => move v,
+            .Err(msg) => {
+                write_project_error(400, "invalid_project", "invalid project request: $msg")
+                return
+            },
+        }
+        let resolved = match project.resolve(parsed.path) {
+            .Ok(v) => move v,
+            .Err(msg) => {
+                write_project_error(400, "invalid_project_path", msg)
+                return
+            },
+        }
+        let name = parsed.name.trim()
+        if name.is_empty() { name = resolved.default_name.clone() }
+        let name_len = utf8_char_count(name)
+        if name.is_empty() || name_len > 120 {
+            write_project_error(400, "invalid_project", "project name must contain 1 to 120 characters")
+            return
+        }
+        let existing = match get_project_by_dir_db(resolved.canonical_dir) {
+            .Ok(v) => move v,
+            .Err(_) => {
+                write_project_error(500, "projects_unavailable", "could not check project")
+                return
+            },
+        }
+        let duplicate = existing.is_some()
+        let existing_id = if existing is .Some(e) { e.id.clone() } else { "" }
+        let dry_vals = query_values(req.query, "dry_run")
+        let dry_run = !dry_vals.is_empty() && dry_vals[0] == "1"
+        if dry_run {
+            let proj_opt: Option<ProjectRow> = if existing is .Some(e) {
+                .Some(full_project_status(e))
+            } else { .None }
+            send(200, encode_project_create_response(proj_opt, resolved, duplicate, existing_id, false))
+            return
+        }
+        let ts = project_now_rfc3339()
+        let was_archived = false
+        let final_id = ""
+        if existing is .Some(e) {
+            if e.archived_at.is_empty() {
+                write_project_duplicate_error(e.id)
+                return
+            }
+            was_archived = true
+            final_id = e.id.clone()
+            let upd_params = app.serve.sessions.sql_params_json([
+                std.json.encode(name),
+                std.json.encode(ts),
+                std.json.encode(e.id),
+            ])
+            if app.serve.sessions.sql_exec(true, [app.serve.sessions.SqlStmt {
+                sql: "UPDATE main.projects SET name = ?1, archived_at = NULL, updated_at = ?2, last_used_at = ?2 WHERE id = ?3",
+                params_json: upd_params,
+            }]) is .Err(msg) {
+                write_project_error(400, "invalid_project", msg)
+                return
+            }
+        } else {
+            final_id = match new_project_id() {
+                .Ok(v) => move v,
+                .Err(msg) => {
+                    write_project_error(500, "projects_unavailable", msg)
+                    return
+                },
+            }
+            let ins_params = app.serve.sessions.sql_params_json([
+                std.json.encode(final_id),
+                std.json.encode(name),
+                std.json.encode(resolved.canonical_dir),
+                std.json.encode(ts),
+            ])
+            let ins_sql = "INSERT INTO main.projects(id, name, canonical_dir, is_bootstrap, created_at, updated_at, last_used_at, archived_at, sort_order) VALUES(?1, ?2, ?3, 0, ?4, ?4, ?4, NULL, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM main.projects))"
+            if app.serve.sessions.sql_exec(true, [app.serve.sessions.SqlStmt { sql: ins_sql, params_json: ins_params }]) is .Err(msg) {
+                if get_project_by_dir_db(resolved.canonical_dir) is .Ok(.Some(dup)) {
+                    write_project_duplicate_error(dup.id)
+                    return
+                }
+                write_project_error(400, "invalid_project", msg)
+                return
+            }
+        }
+        claim_matching_sessions(final_id, resolved)
+        let saved = match get_project_db(final_id) {
+            .Ok(.Some(p)) => full_project_status(p),
+            _ => {
+                write_project_error(500, "projects_unavailable", "could not reload project")
+                return
+            },
+        }
+        send(201, encode_project_create_response(.Some(saved), resolved, duplicate, existing_id, was_archived))
+        return
+    }
+    write_project_allow("GET, POST")
+}
+
+priv fn project_id_from_path(path: str) -> (str, str) {
+    let rest = path.strip_prefix("/v1/projects/") ?? ""
+    if (try rest.find("/")) is .Ok(idx) {
+        let id = rest[0..idx].clone()
+        let suffix = rest[idx + 1..].clone()
+        return (id, suffix)
+    }
+    (rest, "")
+}
+
+priv fn handle_project_worktrees(req: Request, project_id: str, suffix: str, sessions_enabled: bool)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if !sessions_enabled {
+        write_project_error(503, "projects_unavailable", "project storage is unavailable")
+        return
+    }
+    let proj = match get_project_db(project_id) {
+        .Ok(.Some(p)) => move p,
+        _ => {
+            write_project_error(404, "project_not_found", "project not found")
+            return
+        },
+    }
+    let st = full_project_status(proj)
+    if !st.available {
+        write_project_error(409, "project_unavailable", st.unavailable_reason)
+        return
+    }
+    if !st.git {
+        write_project_error(409, "worktrees_unavailable", "worktrees unavailable — not a Git repository")
+        return
+    }
+    if suffix.is_empty() || suffix == "/" {
+        handle_worktrees_for_root(req, .Ok(st.canonical_dir), sessions_enabled, false)
+        return
+    }
+    if suffix == "/diff" {
+        handle_worktree_diff_for_root(req, .Ok(st.canonical_dir), false)
+        return
+    }
+    write_project_error(404, "project_not_found", "project worktree route not found")
+}
+
+pub fn handle_project_by_id(req: Request, projects_enabled: bool, sessions_enabled: bool)
+needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    if !projects_enabled {
+        write_project_error(404, "projects_disabled", "project mode is disabled")
+        return
+    }
+    let (id, suffix) = project_id_from_path(req.path)
+    if id.is_empty() {
+        write_project_error(404, "project_not_found", "project not found")
+        return
+    }
+    if suffix.starts_with("worktrees") {
+        let wt_suffix = suffix.strip_prefix("worktrees") ?? ""
+        handle_project_worktrees(req, id, wt_suffix, sessions_enabled)
+        return
+    }
+    if !suffix.is_empty() {
+        write_project_error(404, "project_not_found", "project route not found")
+        return
+    }
+    if !sessions_enabled {
+        write_project_error(503, "projects_unavailable", "project storage is unavailable")
+        return
+    }
+    let existing = match get_project_db(id) {
+        .Ok(.Some(p)) => move p,
+        _ => {
+            write_project_error(404, "project_not_found", "project not found")
+            return
+        },
+    }
+    if req.method == "GET" && !req.head {
+        send(200, encode_project(full_project_status(existing)))
+        return
+    }
+    if req.method == "PATCH" {
+        let parsed = match decode_project_patch(req.body) {
+            .Ok(v) => move v,
+            .Err(msg) => {
+                write_project_error(400, "invalid_project", msg)
+                return
+            },
+        }
+        if parsed.has_disallowed || (!parsed.has_name && !parsed.has_archived) {
+            write_project_error(400, "invalid_project", "only name and archived may be changed")
+            return
+        }
+        let sets: Vec<str> = []
+        let params: Vec<str> = []
+        let p_idx: u64 = 1
+        if parsed.has_name {
+            let trimmed = parsed.name.trim()
+            let nlen = utf8_char_count(trimmed)
+            if trimmed.is_empty() || nlen > 120 {
+                write_project_error(400, "invalid_project", "project name must contain 1 to 120 characters")
+                return
+            }
+            sets.push("name = ?$p_idx")
+            params.push(std.json.encode(trimmed))
+            p_idx += 1
+        }
+        let ts = project_now_rfc3339()
+        if parsed.has_archived {
+            if parsed.archived {
+                sets.push("archived_at = ?$p_idx")
+                params.push(std.json.encode(ts))
+                p_idx += 1
+            } else {
+                sets.push("archived_at = NULL")
+            }
+        }
+        sets.push("updated_at = ?$p_idx")
+        params.push(std.json.encode(ts))
+        p_idx += 1
+        params.push(std.json.encode(id))
+        let set_sql = ""
+        for i in 0..sets.len() {
+            if i > 0 { set_sql.push(", ") }
+            set_sql.push(sets[i])
+        }
+        let upd_sql = "UPDATE main.projects SET $set_sql WHERE id = ?$p_idx"
+        if app.serve.sessions.sql_exec(true, [app.serve.sessions.SqlStmt {
+            sql: upd_sql,
+            params_json: app.serve.sessions.sql_params_json(params.view_of()),
+        }]) is .Err(msg) {
+            write_project_error(400, "invalid_project", msg)
+            return
+        }
+        let was_archived = !existing.archived_at.is_empty()
+        if was_archived && parsed.has_archived && !parsed.archived {
+            if project.resolve(existing.canonical_dir) is .Ok(resolved) {
+                claim_matching_sessions(id, resolved)
+            }
+        }
+        let updated = match get_project_db(id) {
+            .Ok(.Some(p)) => full_project_status(p),
+            _ => {
+                write_project_error(404, "project_not_found", "project not found")
+                return
+            },
+        }
+        send(200, encode_project(updated))
+        return
+    }
+    write_project_allow("GET, PATCH")
+}
+
+test "resolve_serve_projects_requested matches Go flag precedence" {
+    assert resolve_serve_projects_requested(false, false, true, true, true) == (false, false)
+    assert resolve_serve_projects_requested(true, true, true, false, true) == (false, false)
+    assert resolve_serve_projects_requested(true, true, false, false, true) == (true, true)
+    assert resolve_serve_projects_requested(true, false, false, true, true) == (false, false)
+    assert resolve_serve_projects_requested(false, false, false, true, true) == (true, false)
+    assert resolve_serve_projects_requested(true, true, false, true, false) == (false, false)
+}
