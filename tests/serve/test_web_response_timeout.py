@@ -36,6 +36,8 @@ def check_stalled_llm_times_out(binary):
             assert elapsed < 2.5, f'stalled LLM took too long to time out: {elapsed:.2f}s'
             terminal = done[-1]
             assert terminal['error']['type'] == 'timeout_error', terminal
+            assert terminal['error']['message'].startswith(
+                'Timed out because no LLM response completed within 400ms. Continue to resume'), terminal
         finally:
             stop_proc(proc, log_file)
 
