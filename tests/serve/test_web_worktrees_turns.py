@@ -243,6 +243,19 @@ def main():
             assert any("wt-skill" in s for s in sys_msgs), sys_msgs
             assert not any("root-skill" in s for s in sys_msgs), sys_msgs
 
+            # The checkout lives under ~/.local/share/term-llm, but that only opens the
+            # checkout itself: a private data folder inside it stays protected.
+            nested = wt / ".local/share/term-llm"
+            nested.mkdir(parents=True)
+            (nested / "private.txt").write_text("NESTED_PRIVATE\n")
+            for name, args in (
+                ("read_file", {"path": ".local/share/term-llm/private.txt"}),
+                ("grep", {"pattern": "NESTED_PRIVATE", "path": "."}),
+            ):
+                _, _, outs, _ = run_turn([(name, args)], sid=sid, allow_fail=True)
+                assert not any("NESTED_PRIVATE\n" in o or "private.txt:" in o for o in outs), (name, outs)
+            (nested / "private.txt").unlink()
+
             # Cross-boundary isolation: worktree chat must not write root, read root, or touch sessions.db.
             run_turn(
                 [("write_file", {"path": str(ws / "escape_from_wt.txt"), "content": "nope\n"})],
