@@ -1,0 +1,91 @@
+namespace app.serve.childlifecycle
+
+// Web bridge for the shared managed-child lifecycle (`spawn_agent`,
+// `wait_agent`, `continue_agent`, `cancel_agent`, `list_agents`).
+// Keeps all polling in Blood so HTTP state, page reloads, cancellation, and
+// browser approvals stay live while managed children execute.
+
+priv fn web_child_plan(name: str, raw_args: str, agent: str, cwd: str) -> app.serve.webagents.ToolPlan {
+    let args = if name == "shell" { tools.shell_arguments(raw_args) } else { raw_args.clone() }
+    let is_shell = name == "shell"
+    let is_write = name == "write_file" || name == "edit_file"
+    let path = if is_shell {
+        std.json.Cursor.new(args).str_or("command", "") catch { _ => args.clone() }
+    } else {
+        let rel = std.json.Cursor.new(args).str_or("path", ".") catch { _ => "." }
+        if rel.starts_with("/") { rel } else if rel == "." { cwd.clone() } else { "$cwd/$rel" }
+    }
+    let work_dir = if is_shell {
+        let wd = std.json.Cursor.new(args).str_or("working_dir", "") catch { _ => "" }
+        if wd.is_empty() { cwd.clone() } else if wd.starts_with("/") { wd } else { "$cwd/$wd" }
+    } else { cwd.clone() }
+    app.serve.webagents.ToolPlan {
+        name: name.clone(),
+        arguments: move args,
+        workspace: cwd.clone(),
+        is_write,
+        is_shell,
+        path: move path,
+        work_dir: move work_dir,
+        child: agent.clone(),
+        model: "managed",
+    }
+}
+
+/// Forward one pending child-process approval request (if any) to the browser.
+pub fn web_child_approval(watcher: std.sys.SignalWatcher, mut out: app.ask.Output) -> Result<bool,str>
+needs { mcp.Native, image.Native, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
+    let wire = process("approval_next", "", 32 * 1024)?
+    if wire.is_empty() { return .Ok(false) }
+    let pending = std.json.Cursor.new(wire)
+    let id = pending.str_or("id", "") catch { _ => "" }
+    if id.is_empty() { return .Err("Invalid private approval ID") }
+    let allow = false
+    defer { let _ = process("approval_reply", "{\"id\":${std.json.encode(id)},\"allow\":$allow}") }
+    let call = pending.field("call") catch { _ => return .Ok(true) }
+    let name = call.str_or("name", "") catch { _ => "" }
+    let raw = approval_raw(call, "arguments")
+    let agent = pending.str_or("agent", "") catch { _ => "" }
+    let cwd = pending.str_or("cwd", "") catch { _ => "" }
+    if name.is_empty() || agent.is_empty() || cwd.is_empty() { return .Ok(true) }
+    let plan = web_child_plan(name, raw, agent, cwd)
+    let approved = app.serve.webagents.await_approval(watcher, mut out, plan)?
+    if approved && process("approval_live", id).is_ok() { allow = true }
+    .Ok(true)
+}
+
+/// Execute one managed-child lifecycle tool (`spawn_agent`, `wait_agent`,
+/// `continue_agent`, `cancel_agent`, `list_agents`) non-blockingly in Blood.
+pub fn web_lifecycle_call(watcher: std.sys.SignalWatcher, mut host: Lifecycle, cfg: cmd.CliConfig,
+    ctx: LifecycleContext, call: codemode.Call, mut out: app.ask.Output) -> Result<llm.mockprovider.ReplayOutput,str>
+needs { mcp.Native, agents.profile.Native, session.Native, image.Native, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Poll, std.sys.Stdio, std.sys.Tty, std.os.Libc } {
+    let key = "web:${call.id}"
+    let timeout_ns = if out.timeout > 0 { out.timeout } else { 1_800_000_000_000 }
+    let wall_ms = (out.start + timeout_ns) / 1000000
+    let poll = std.sys.Poll.open() catch { _ => return .Err("cannot wait for child agent") }
+    defer { try std.sys.Poll.close(mut poll) }
+    let resumed = false
+    loop {
+        match app.serve.webagents.round_check(watcher, mut out) {
+            .Err(reason) => {
+                lifecycle_bridge_forget(mut host, "web:")
+                lifecycle_stop(mut host, ctx, true)
+                return .Err(move reason)
+            },
+            .Ok(_) => {},
+        }
+        let _ = web_child_approval(watcher, mut out)?
+        let step = lifecycle_bridge_call(watcher, mut host, cfg, ctx, call.name, call.arguments, key, resumed, wall_ms)
+        match step {
+            .Ok(.Some(receipt)) => return .Ok(llm.mockprovider.ReplayOutput { text: move receipt }),
+            .Ok(.None) => { resumed = true },
+            .Err(message) => return .Ok(llm.mockprovider.replay_tool_error(message)),
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(15000000)) catch { _ => {
+            lifecycle_bridge_forget(mut host, "web:")
+            lifecycle_stop(mut host, ctx, true)
+            return .Err("web run interrupted")
+        } }
+    }
+}
