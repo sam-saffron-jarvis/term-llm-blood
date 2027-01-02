@@ -1,0 +1,120 @@
+namespace app.serve.modelswap
+
+// Go: internal/app/serve/modelswap/answer.go and switch.go.
+// A model switch commits with the target's first saved answer (non-blank text,
+// tool call, image or file), rather than waiting until the whole turn ends.
+// Failures after that point end only the turn; earlier failures keep the
+// previous model.
+
+pub struct Switch {
+    pub session_id: str = "",
+    pub marker: llm.core.ModelSwap = llm.core.ModelSwap { strategy: "", status: llm.core.MODEL_SWAP_STARTED },
+    pub recorded: bool = false,
+    pub stored: bool = false,
+    pub committed: bool = false,
+    pub context_pending: bool = false,
+    pub briefing_pending: bool = false,
+    pub mid_turn: bool = false,
+}
+
+/// Reports whether a target reply holds more than reasoning: non-blank text,
+/// any tool call/activity, or media output. Matches Go's modelswap.Answers.
+pub fn answers(text: str, tool_calls_len: u64, has_media: bool = false) -> bool {
+    !text.trim().is_empty() || tool_calls_len > 0 || has_media
+}
+
+pub fn Switch.new(session_id: str, marker: llm.core.ModelSwap, response_id: str = "") -> Switch {
+    let m = marker.clone()
+    if m.boundary_id.is_empty() && !response_id.is_empty() {
+        m.boundary_id = "$response_id:model-swap"
+    }
+    if m.status.is_empty() { m.status = llm.core.MODEL_SWAP_STARTED }
+    Switch { session_id: session_id.clone(), marker: move m }
+}
+
+pub fn Switch.mark_recorded(mut s: Switch, stored: bool) {
+    s.recorded = true
+    s.stored = stored
+}
+
+pub fn Switch.stored_and_open(s: Switch) -> bool {
+    s.stored && s.marker.status == llm.core.MODEL_SWAP_STARTED
+}
+
+pub fn Switch.is_committed(s: Switch) -> bool {
+    s.committed || s.marker.status == llm.core.MODEL_SWAP_SUCCEEDED
+}
+
+pub fn Switch.resolve(mut s: Switch, status: str, strategy: str) {
+    s.marker.status = status.clone()
+    if !strategy.is_empty() { s.marker.strategy = strategy.clone() }
+    if status == llm.core.MODEL_SWAP_SUCCEEDED { s.committed = true }
+}
+
+pub fn Switch.end_pending_context(mut s: Switch) {
+    s.context_pending = false
+    s.briefing_pending = false
+}
+
+/// Prepare to commit the switch mid-turn on the target's first saved answer.
+/// Returns Some((prev_status, prev_strategy)) when the caller should persist
+/// the resolved switch now, or None if the switch is not open/stored.
+pub fn Switch.begin_commit_answer(mut s: Switch) -> Option<(str, str)> {
+    if !s.stored_and_open() { return .None }
+    let prev_status = s.marker.status.clone()
+    let prev_strategy = s.marker.strategy.clone()
+    let strategy = if prev_strategy.is_empty() { "naive" } else { prev_strategy.clone() }
+    s.marker.status = llm.core.MODEL_SWAP_SUCCEEDED
+    s.marker.strategy = move strategy
+    s.mid_turn = true
+    .Some((move prev_status, move prev_strategy))
+}
+
+/// Complete a mid-turn commit attempt. On error, restores the switch's previous
+/// status and strategy so a later answer or turn completion may retry (or roll back).
+pub fn Switch.finish_commit_answer(mut s: Switch, ok: bool, prev_status: str, prev_strategy: str) -> bool {
+    s.mid_turn = false
+    if ok {
+        s.committed = true
+        s.end_pending_context()
+        return true
+    }
+    s.marker.status = prev_status.clone()
+    s.marker.strategy = prev_strategy.clone()
+    false
+}
+
+test "answers requires non-blank text, tool calls, or media" {
+    assert !answers("", 0)
+    assert !answers("   \n\t  ", 0)
+    assert answers("hello", 0)
+    assert answers("", 1)
+    assert answers("", 0, true)
+}
+
+test "commit_answer commits once on stored open switch and restores state on failure" {
+    let sw = Switch.new("sess-1", llm.core.ModelSwap {
+        from_provider: "old", from_model: "m1",
+        to_provider: "new", to_model: "m2",
+        strategy: "", status: llm.core.MODEL_SWAP_STARTED,
+    }, "resp_1")
+    assert sw.marker.boundary_id == "resp_1:model-swap"
+    // Not stored yet: begin_commit_answer is a no-op.
+    assert sw.begin_commit_answer().is_none()
+
+    sw.mark_recorded(true)
+    assert sw.stored_and_open()
+
+    // Simulated store error restores status and strategy.
+    let .Some((ps, pst)) = sw.begin_commit_answer() else { assert false; return }
+    assert sw.mid_turn && sw.marker.status == "succeeded" && sw.marker.strategy == "naive"
+    assert !sw.finish_commit_answer(false, ps, pst)
+    assert !sw.mid_turn && !sw.is_committed()
+    assert sw.marker.status == "started" && sw.marker.strategy == ""
+
+    // Retry succeeds and marks switch committed; second attempt is a no-op.
+    let .Some((ps2, pst2)) = sw.begin_commit_answer() else { assert false; return }
+    assert sw.finish_commit_answer(true, ps2, pst2)
+    assert sw.is_committed() && sw.marker.status == "succeeded" && sw.marker.strategy == "naive"
+    assert sw.begin_commit_answer().is_none()
+}

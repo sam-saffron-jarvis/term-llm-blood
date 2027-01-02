@@ -6,7 +6,7 @@ The Web UI, headless API, Jobs API, and static credential proxy bind only to `12
 
 ## Open a browser chat
 
-Set `TERM_LLM_SERVE_TOKEN` privately; the server does not generate a token. With a configured text provider, run `term-llm serve web` and open `http://127.0.0.1:8080/ui/`. Enter the bearer in **Server token**. The provider and model are selected at startup; `--provider NAME[:MODEL]` overrides that selection. Plain Web chat is text-only. Use `--no-auth` only for trusted local use; it is not available with installed agents or Jobs. The embedded frontend comes from Go term-llm at `0fe3a3ca3` ([notices](../licenses/WEB-NOTICES.md)); this listener does not require a Go server.
+Set `TERM_LLM_SERVE_TOKEN` privately; the server does not generate a token. With a configured text provider, run `term-llm serve web` and open `http://127.0.0.1:8080/ui/`. Enter the bearer in **Server token**. The provider and model are selected at startup; `--provider NAME[:MODEL]` overrides that selection. Plain Web chat is text-only. Use `--no-auth` only for trusted local use; it is not available with installed agents or Jobs. The embedded frontend comes from Go term-llm at `f3e656eb6` ([notices](../licenses/WEB-NOTICES.md)); this listener does not require a Go server.
 
 For a local Chat Completions peer at port `19001`, the following Go-format configuration also works for the named-agent and headless examples. Point `TERM_LLM_CONFIG` at its private absolute path. This example assumes the peer already serves the two named models; the tests provide synthetic peers, with no model accounts needed.
 
@@ -81,8 +81,11 @@ Reload the same chat URL (`/chat/chat/N` with the example mount) to reattach to 
 2. `GET /v1/sessions/{sid}/state` returns `active_response_id`. `GET /v1/responses/{rid}` returns status and a checkpoint; `GET /v1/responses/{rid}/events?after=N` replays events after the given sequence, then follows live. On a replay `409`, fetch a fresh checkpoint.
 3. To stop instead of reattaching, `POST /v1/responses/{rid}/cancel` with an empty body or `{}`. This prevents dispatch of an undecided operation; it cannot undo an operation already performed.
 
-A configured Web Responses handover writes the input, model-switch marker
-and new session identity before sending to the replacement. A client
+A configured Web Responses refusal handover writes the input, model-switch marker
+and new session identity before sending to the replacement. A user-requested model
+switch on an existing session commits the switch and new session model as soon as
+the target's first reply or tool call is saved; failures or cancellations after that
+point end only the turn, while earlier failures keep the previous model. A client
 reconnecting to a running listener can replay the switch and gets the current
 model from its checkpoint. A stored switch survives a target failure or
 cancellation. The replacement does not inherit granted approvals.
