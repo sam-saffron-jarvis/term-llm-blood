@@ -1,0 +1,119 @@
+namespace app.serve.sessions
+
+priv struct SkillInvokeReq {
+    name: str = "",
+    arguments: str = "",
+    client_message_id: str = "",
+}
+
+priv fn parse_skill_invoke(body: str) -> Result<SkillInvokeReq, str> fails { std.json.Bad, providers.opencompat.ChatEncodeError } {
+    if providers.opencompat.chat_check_fragment(body)? != .Object {
+        return .Err("expected a JSON object")
+    }
+    let fields = std.json.Cursor.new(body)
+    if !providers.opencodego.assistant_unique(fields)? {
+        return .Err("duplicate field")
+    }
+    let out = SkillInvokeReq {}
+    while (fields.next_field()?) is .Some(field) {
+        let key = field.key_str()?
+        let val = field.value
+        match key {
+            "name" => { if val.kind()? != .Null { out.name = val.as_str()?.clone() } },
+            "arguments" => { if val.kind()? != .Null { out.arguments = val.as_str()?.clone() } },
+            "client_message_id" => { if val.kind()? != .Null { out.client_message_id = val.as_str()?.clone() } },
+            _ => return .Err("unknown field \"$key\""),
+        }
+    }
+    .Ok(move out)
+}
+
+pub fn invoke_skill(req: app.serve.Request, sid: str, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs)
+needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    prune(mut runs, std.sys.Clock.now())
+    let .Some(chat) = bootstrap_chat(sid, runs.active, true) else {
+        app.serve.send(404, openai_error("not_found_error", "session not found"))
+        return
+    }
+    if req.sid.is_empty() || (req.sid != chat.id && req.sid != sid) {
+        app.serve.send(403, openai_error("permission_error", "session_id header does not match the requested session"))
+        return
+    }
+    if !is_json_content_type(req.content_type) {
+        app.serve.send(415, openai_error("invalid_request_error", "Content-Type must be application/json"))
+        return
+    }
+    let parsed = match (parse_skill_invoke(req.body) catch { _ => .Err("malformed JSON") }) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            app.serve.send(400, openai_error("invalid_request_error", "invalid skill invocation: $e"))
+            return
+        },
+    }
+    let client_id = parsed.client_message_id.trim().clone()
+    if client_id.len() > 128 || client_id.contains("\0") {
+        app.serve.send(400, openai_error("invalid_request_error", "client_message_id is too long"))
+        return
+    }
+    let skill_name = parsed.name.trim().clone()
+    if skill_name.is_empty() {
+        app.serve.send(400, openai_error("invalid_request_error", "skill name is required"))
+        return
+    }
+    let skill_run = match skills.setup(agents_state.canonical_cfg, .None, "", true) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            app.serve.send(500, openai_error("server_error", e))
+            return
+        },
+    }
+    if !skill_run.enabled {
+        app.serve.send(404, openai_error("not_found_error", "skills are not enabled for this session"))
+        return
+    }
+    let found: Option<agents.profile.SkillDoc> = .None
+    for doc in skill_run.catalog {
+        if doc.name == skill_name {
+            found = .Some(doc.clone())
+            break
+        }
+    }
+    let .Some(doc) = found else {
+        app.serve.send(404, openai_error("not_found_error", "skill not found: $skill_name"))
+        return
+    }
+    if !doc.unsupported.is_empty() {
+        app.serve.send(400, openai_error("invalid_request_error", doc.unsupported))
+        return
+    }
+    if !doc.user_invocable {
+        app.serve.send(403, openai_error("permission_error", "skill ${std.json.encode(skill_name)} cannot be invoked by user (user-invocable: false)"))
+        return
+    }
+    let instructions = match skills.activation(doc, parsed.arguments, false) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            app.serve.send(400, openai_error("invalid_request_error", e))
+            return
+        },
+    }
+    if runs.active.is_some() {
+        app.serve.send(409, openai_error("conflict_error", "a response is already active for this session"))
+        return
+    }
+    let display = if parsed.arguments.trim().is_empty() {
+        "/$skill_name"
+    } else {
+        "/$skill_name ${parsed.arguments.trim()}"
+    }
+    let input = Input {
+        text: move display,
+        client: move client_id,
+        previous: "",
+        provider: "",
+        model: "",
+        agent: chat.agent.clone(),
+        skill_instructions: move instructions,
+    }
+    post_input(req, mut input, mut chat, name, model, cfg, path, agents_state, mut runs, true)
+}

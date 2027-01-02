@@ -308,6 +308,12 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
         let .Some(prior) = load(req.sid) else { error(404,"Session not found"); return }
         move prior
     }
+    post_input(req, mut input, mut chat, name, model, cfg, path, agents_state, mut runs, false)
+}
+
+priv fn post_input(req: app.serve.Request, mut input: Input, mut chat: Chat, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, mut runs: Runs, accept_202: bool)
+needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+    let pinned = agents_state.pinned.is_some()
     let dynamic_host = false
     defer { if dynamic_host { let _ = mcp.Native.local_close() } }
     let profile: Option<app.serve.webagents.Profile> = if pinned {
@@ -376,7 +382,12 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     }
     let body = if profile.is_some() { "" } else {
         let .Ok(value) = provider_request(exec_chat,input.text) else { error(400,"Invalid message history"); return }
-        move value
+        if input.skill_instructions.is_empty() { move value } else {
+            match app.chat.skill_wire(value, input.skill_instructions) {
+                .Ok(v) => move v,
+                .Err(e) => { error(400, e); return },
+            }
+        }
     }
     if body.len() > 1048576 || chat.turns.len() >= 256 { error(413,"Conversation limit reached; start a new chat"); return }
     // The composer keeps its completed uploads after a rejected send. Check
@@ -426,14 +437,17 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     } else { ("", false) }
     // No event-loop pump between transport reservation and starting the POST.
     // A disconnect observed after start only removes this subscriber.
-    if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
+    if accept_202 {
+        let accepted = "{\"execution\":\"main\",\"response_id\":${std.json.encode(slot.response)},\"run_epoch\":1,\"started_rev\":0,\"client_message_id\":${std.json.encode(slot.client)},\"anchor_row_id\":0,\"events_url\":${std.json.encode("/v1/responses/${slot.response}/events")}}"
+        recover_reply(handle, 202, "", accepted)
+    } else if image.Native.web_run_sse(handle,0,std.bytes.of_str(raw)) != 1 { return }
     let run = begin(slot,chat.provider,chat.model,input.previous)
     run.effort = chat.effort.clone()
     run.agent = chat.agent.clone()
     run.root = chat.root.clone()
     run.workspace = chat.workspace.clone()
     run.fresh_session = chat.id.is_empty()
-    run.listeners.push(Listener { handle, after: 0 })
+    if !accept_202 { run.listeners.push(Listener { handle, after: 0 }) }
     publish(mut run,web_created(slot.response,chat.model))
     let pending_swap: Option<app.serve.modelswap.Switch> = if swap_target is .Some((tp, tm, te)) {
         let sw = app.serve.modelswap.Switch.new(chat.id, llm.core.ModelSwap {
@@ -455,6 +469,7 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     let children = runs.children.remove(session_key) ?? app.serve.childlifecycle.Lifecycle.new()
     let ledger = std.mem.replace<Runs>(mut runs,Runs {})
     let out = app.ask.Output { flags: app.ask.Flags {}, start: std.sys.Clock.now(), timeout: timeout_ns, rich: false, color: false, interactive: false, spinner: false, quiet_reply: true, web_rid: slot.response.clone(), web_runs: .Some(move ledger) }
+    if accept_202 { let _ = tick(mut out) }
     let transfer: Result<app.serve.webagents.TurnResult,str> = if profile is .Some(p) {
         // The reserved session, not a provider-supplied ID, owns jobs or
         // managed children launched during the first turn before commit.
