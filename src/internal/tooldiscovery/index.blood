@@ -322,8 +322,176 @@ pub fn search_index(idx: SearchIndex, query: str, limit: u64, skip_ids: Set<str>
     results
 }
 
+/// Builds a map of canonical tool name -> OpenAI raw tool JSON object from `definitions_json`.
+priv fn index_openai_definitions(definitions_json: str) -> Map<str, str> fails { std.json.Bad, std.Malformed } {
+    let defs: Map<str, str> = Map.new()
+    if definitions_json.trim().is_empty() || definitions_json.trim() == "[]" { return defs }
+    let cur = std.json.Cursor.new(definitions_json)
+    if cur.kind()? != .Array { return defs }
+    let arr = cur.clone()
+    while (arr.next_elem()?) is .Some(elem) {
+        if elem.kind()? != .Object { continue }
+        let raw_tool = std.text.from_utf8_slice(elem.raw()?)?
+        let .Some(func) = elem.opt_field("function")? else { continue }
+        if func.kind()? != .Object { continue }
+        if func.opt_field("name")? is .Some(nv) && nv.kind()? == .Str {
+            let name = nv.as_str()?
+            if !name.is_empty() { defs.insert(move name, move raw_tool) }
+        }
+    }
+    defs
+}
+
+priv fn extract_namespace_description(init: std.json.Cursor, server: str) -> str fails { std.json.Bad } {
+    let desc = ""
+    if init.kind()? == .Object {
+        if init.opt_field("instructions")? is .Some(iv) && iv.kind()? == .Str {
+            desc = iv.as_str()?.trim().clone()
+        }
+        if desc.is_empty() {
+            if init.opt_field("serverInfo")? is .Some(si) && si.kind()? == .Object {
+                let label = ""
+                if si.opt_field("title")? is .Some(tv) && tv.kind()? == .Str {
+                    label = tv.as_str()?.trim().clone()
+                }
+                if label.is_empty() {
+                    if si.opt_field("name")? is .Some(nv) && nv.kind()? == .Str {
+                        label = nv.as_str()?.trim().clone()
+                    }
+                }
+                if !label.is_empty() {
+                    desc = "Tools provided by $label."
+                }
+            }
+        }
+    }
+    if desc.is_empty() {
+        desc = "Tools provided by the $server MCP server."
+    }
+    if desc.len() > 4096 {
+        let cut = desc.floor_char_boundary(4096)
+        desc = desc[..cut].clone()
+    }
+    desc
+}
+
+/// Parses the rich MCP client catalogue (`mcp.native("catalogue", "{}")`) paired with
+/// OpenAI tool definitions (`mcp.native("definitions", "{}")`). Server and tool names
+/// come directly from the MCP client's peer table rather than splitting on `__`.
+pub fn parse_mcp_catalogue(catalogue_json: str, definitions_json: str) -> Result<Vec<CatalogTool>, str> {
+    if catalogue_json.trim().is_empty() || catalogue_json.trim() == "[]" {
+        return parse_openai_mcp_catalog(definitions_json)
+    }
+    parse_mcp_catalogue_inner(catalogue_json, definitions_json) catch {
+        _ => .Err("invalid MCP tool catalogue JSON"),
+    }
+}
+
+priv fn parse_mcp_catalogue_inner(catalogue_json: str, definitions_json: str) -> Result<Vec<CatalogTool>, str>
+fails { std.json.Bad, std.Malformed } {
+    let defs = index_openai_definitions(definitions_json)?
+    let cur = std.json.Cursor.new(catalogue_json)
+    if cur.kind()? != .Array { return .Err("expected JSON array for MCP catalogue") }
+    let out: Vec<CatalogTool> = []
+    let arr = cur.clone()
+    while (arr.next_elem()?) is .Some(peer) {
+        if peer.kind()? != .Object { continue }
+        let server = ""
+        if peer.opt_field("server")? is .Some(sv) && sv.kind()? == .Str {
+            server = sv.as_str()?
+        }
+        if server.is_empty() { continue }
+        let ns_desc = if peer.opt_field("init")? is .Some(init_cur) {
+            extract_namespace_description(init_cur, server)?
+        } else {
+            "Tools provided by the $server MCP server."
+        }
+        let .Some(tools_cur) = peer.opt_field("tools")? else { continue }
+        if tools_cur.kind()? != .Array { continue }
+        let tarr = tools_cur.clone()
+        while (tarr.next_elem()?) is .Some(item) {
+            if item.kind()? != .Object { continue }
+            let orig = ""
+            let title = ""
+            let raw_desc = ""
+            let input_schema = ""
+            let output_schema = ""
+            let ann_present = false
+            let ann_title = ""
+            let read_only = false
+            let destructive = false
+            let idempotent = false
+            let open_world = false
+            let obj = item.clone()
+            while (obj.next_field()?) is .Some(f) {
+                match f.key_str()? {
+                    "name" => { if f.value.kind()? == .Str { orig = f.value.as_str()? } },
+                    "title" => { if f.value.kind()? == .Str { title = f.value.as_str()? } },
+                    "description" => { if f.value.kind()? == .Str { raw_desc = f.value.as_str()? } },
+                    "inputSchema" => {
+                        if f.value.kind()? == .Object {
+                            input_schema = std.text.from_utf8_slice(f.value.raw()?)?
+                        }
+                    },
+                    "outputSchema" => {
+                        if f.value.kind()? == .Object {
+                            output_schema = std.text.from_utf8_slice(f.value.raw()?)?
+                        }
+                    },
+                    "annotations" => {
+                        if f.value.kind()? == .Object {
+                            ann_present = true
+                            let aobj = f.value.clone()
+                            while (aobj.next_field()?) is .Some(af) {
+                                match af.key_str()? {
+                                    "title" => { if af.value.kind()? == .Str { ann_title = af.value.as_str()? } },
+                                    "readOnlyHint" => { if af.value.kind()? == .Bool { read_only = af.value.as_bool()? } },
+                                    "destructiveHint" => { if af.value.kind()? == .Bool { destructive = af.value.as_bool()? } },
+                                    "idempotentHint" => { if af.value.kind()? == .Bool { idempotent = af.value.as_bool()? } },
+                                    "openWorldHint" => { if af.value.kind()? == .Bool { open_world = af.value.as_bool()? } },
+                                    _ => {},
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if orig.is_empty() { continue }
+            if title.is_empty() { title = ann_title.clone() }
+            let full_name = "${server}__${orig}"
+            let raw_tool = defs.lookup(full_name) ?? ""
+            let desc = if !raw_desc.is_empty() {
+                "[$server] $raw_desc"
+            } else {
+                "[$server] MCP tool $orig"
+            }
+            let hash_src = "$raw_tool|$output_schema|$title|${if ann_present { "1" } else { "0" }}|${if read_only { "1" } else { "0" }}|${if destructive { "1" } else { "0" }}"
+            let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(hash_src)))
+            out.push(CatalogTool {
+                name: move full_name,
+                original_name: move orig,
+                server: server.clone(),
+                title: move title,
+                description: move desc,
+                namespace_description: ns_desc.clone(),
+                input_schema_json: move input_schema,
+                output_schema_json: move output_schema,
+                raw_tool_json: move raw_tool,
+                annotations_present: ann_present,
+                read_only,
+                destructive,
+                idempotent,
+                open_world,
+                schema_hash: move hash,
+            })
+        }
+    }
+    .Ok(move out)
+}
+
 /// Parses an OpenAI-format MCP tools JSON array (from `mcp.native("definitions", "{}")`)
-/// into `CatalogTool` entries.
+/// into `CatalogTool` entries (used for unit tests or fallback when rich catalogue is absent).
 pub fn parse_openai_mcp_catalog(definitions_json: str) -> Result<Vec<CatalogTool>, str> {
     if definitions_json.trim().is_empty() || definitions_json.trim() == "[]" {
         return .Ok([])

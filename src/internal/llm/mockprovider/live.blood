@@ -363,17 +363,20 @@ needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Nati
             let wire = match tools.local_native("wire",body) { .Ok(v) => v, .Err(e) => return app.ask.ask_fail(out,e) }
             body = move wire
         }
+        let offer_tool_search = discovery.is_some() && tooldiscovery.search_allowed_at(turn, limit)
         if !flags.mcp.is_empty() {
             let mcp_defs = if discovery is .Some(dp) {
-                tooldiscovery.visible_mcp_definitions(dp)
+                tooldiscovery.visible_mcp_definitions(dp, offer_tool_search)
             } else {
                 flags.mcp.clone()
             }
-            let merged = match mcp.mcp_body(body, mcp_defs) {
-                .Ok(v) => v,
-                .Err(msg) => return app.ask.ask_fail(out,msg),
+            if !mcp_defs.is_empty() && mcp_defs != "[]" {
+                let merged = match mcp.mcp_body(body, mcp_defs) {
+                    .Ok(v) => v,
+                    .Err(msg) => return app.ask.ask_fail(out,msg),
+                }
+                body = move merged
             }
-            body = move merged
         }
         let recall_defs = tools.sessionrecall.offer(mut recall_run)
         if !recall_defs.is_empty() {
@@ -406,6 +409,12 @@ needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Nati
             .Ok(v) => v,
             .Err(e) => return app.ask.ask_fail(out, e),
         }
+        let wire = if offer_tool_search && tooldiscovery.needs_cutoff_notice(turn, limit) {
+            match llm.engine.append_developer_hint(wire, tooldiscovery.CUTOFF_NOTICE, !base_url.starts_with("chatgpt:")) {
+                .Ok(v) => v,
+                .Err(e) => return app.ask.ask_fail(out, e),
+            }
+        } else { move wire }
         let wire = match llm.engine.final_turn_body(wire, turn, limit, !base_url.starts_with("chatgpt:")) {
             .Ok(v) => v,
             .Err(e) => return app.ask.ask_fail(out, e),
@@ -555,7 +564,8 @@ needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Nati
                 if status == 0 && save_session && !app.ask.input_is_blank(app.ask.ask_clean(final_text)) {
                     live_provider_save_session(current_session, model, final_text, session_tools.view_of(),
                                      out.input, out.output, out.usage_measured,
-                                     if resuming { "" } else { developer.start.clone() })
+                                     if resuming { "" } else { developer.start.clone() },
+                                     discovery)
                 }
                 if status == 0 && managed_history.is_none() {
                     if codemode.ask_child_boundary(watcher,mut code_host,lifecycle_ctx,false,false,child_deadline) is .Err(error) {
@@ -700,11 +710,16 @@ needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Nati
                     if save_session { session.note_tool(mut session_tools, name) }
                     if discovery is .Some(dp) {
                         let dpc = dp.clone()
-                        let res = tooldiscovery.execute_tool_search(mut dpc, call.function.arguments)
+                        let res = tooldiscovery.execute_tool_search_with_count(mut dpc, call.function.arguments)
+                        if res is .Ok((_, loaded_n)) && loaded_n > 0 && save_session && !current_session.id.is_empty() {
+                            if session.session_path(current_session.db) is .Ok(db_path) {
+                                tooldiscovery.save_session_tools(db_path, current_session.id, dpc)
+                            }
+                        }
                         discovery = .Some(move dpc)
                         match res {
-                            .Ok(text) => ReplayOutput { text: move text },
-                            .Err(err) => replay_tool_error(err),
+                            .Ok((text, _)) => ReplayOutput { text: move text },
+                            .Err(err) => replay_tool_error("Error: $err"),
                         }
                     } else {
                         ReplayOutput { text: "tool discovery unavailable", is_error: true }
@@ -800,7 +815,8 @@ needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Nati
 }
 
 priv fn live_provider_save_session(current_session: session.AskSession, model: str, answer: str, tools: [str],
-                         input_tokens: u64, output_tokens: u64, usage_measured: bool, start: str)
+                         input_tokens: u64, output_tokens: u64, usage_measured: bool, start: str,
+                         discovery: Option<tooldiscovery.Planner> = .None)
 needs { app.memory.SqlNative, session.Native, std.sys.Env, std.sys.Stdio } {
     let path = match session.session_path(current_session.db) {
         .Ok(value) => value,
@@ -815,6 +831,9 @@ needs { app.memory.SqlNative, session.Native, std.sys.Env, std.sys.Stdio } {
                      current_session.switched) {
         .Ok(saved) => {
             app.sessions.stamp_session_metadata(path, saved.id, was_new, current_session.origin, current_session.author)
+            if discovery is .Some(dp) {
+                tooldiscovery.save_session_tools(path, saved.id, dp)
+            }
         },
         .Err(_) => {
             std.sys.Stdio.eprintln("warning: session could not be saved")

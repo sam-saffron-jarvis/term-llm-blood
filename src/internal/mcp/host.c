@@ -22,7 +22,7 @@ static void close_peer(size_t i) {
     Mp *s = &peers[i];
     if (!s->name[0]) return;
     if (!s->http && s->pid > 0) mp_stdio_close(s);
-    json_decref(s->config);
+    json_decref(s->config); json_decref(s->init_result); json_decref(s->raw_tools);
     free(s->session);
     memset(s, 0, sizeof *s);
 }
@@ -117,7 +117,7 @@ static int connect_peer(const char *name, json_t *cfg, const char *path, const c
     }
     free(wire);
     if (save_tools) mp_cache_tools(name, raw);
-    rv = 0;
+    s->raw_tools = raw; raw = NULL; rv = 0;
 done:
     json_decref(tools);
     json_decref(raw);
@@ -363,7 +363,14 @@ done:
     return out;
 }
 
+static char *catalogue_json(void) {
+    json_t *out = json_array();
+    for (size_t i = 0; out && i < MP_MAX; ++i)
+        if (peers[i].name[0] && peers[i].raw_tools) json_array_append_new(out, json_pack("{s:s,s:O,s:O}", "server", peers[i].name, "init", peers[i].init_result ? peers[i].init_result : json_null(), "tools", peers[i].raw_tools));
+    char *text = out ? json_dumps(out, JSON_COMPACT) : NULL; json_decref(out); return text;
+}
 static char *dispatch(const char *op,json_t *req,const char **err) {
+    if(!strcmp(op,"catalogue"))return catalogue_json();
     if(!strcmp(op,"info"))return names(true);
     if(!strcmp(op,"preview"))return json_dumps(req,JSON_COMPACT|JSON_ENSURE_ASCII);
     if(!strcmp(op,"call"))return invoke(getstr(req,"name"),json_object_get(req,"arguments"),err);

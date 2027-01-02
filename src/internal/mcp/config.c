@@ -46,7 +46,7 @@ static bool alnum(unsigned char c) {
 
 static bool name_ok(const char *name) {
     size_t n = strlen(name);
-    if (!n || n > 64 || !alnum(*name) || strstr(name, "__")) return false;
+    if (!n || n > 64 || !alnum(*name)) return false;
     for (size_t i = 1; i < n; ++i) {
         unsigned char c = name[i];
         if (!alnum(c) && c != '_' && c != '-' && c != '.') return false;
