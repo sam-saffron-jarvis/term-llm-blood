@@ -1,0 +1,775 @@
+namespace app.memory
+
+extern service SqlNative {
+    fn sql(req: [u8], mut out: [u8]) -> u64 = "term_memory_sql";
+}
+
+pub struct SqlStmt {
+    pub sql: str,
+    pub params_json: str = "[]",
+}
+
+pub struct SqlResult {
+    pub rows_json: str = "[]",
+    pub changes: i64 = 0,
+    pub last_id: i64 = 0,
+}
+
+pub struct Fragment {
+    pub rowid: i64 = 0,
+    pub id: str = "",
+    pub agent: str = "",
+    pub path: str = "",
+    pub content: str = "",
+    pub source: str = "mine",
+    pub created_at: str = "",
+    pub updated_at: str = "",
+    pub accessed_at: str = "",
+    pub access_count: i64 = 0,
+    pub decay_score: f64 = 1.0,
+    pub pinned: bool = false,
+}
+
+pub struct SearchHit {
+    pub id: str = "",
+    pub agent: str = "",
+    pub path: str = "",
+    pub snippet: str = "",
+    pub score: f64 = 0.0,
+}
+
+pub struct MiningState {
+    pub session_id: str = "",
+    pub agent: str = "",
+    pub last_mined_offset: i64 = 0,
+    pub mined_at: str = "",
+}
+
+pub struct ImageRecord {
+    pub id: str = "",
+    pub agent: str = "",
+    pub session_id: str = "",
+    pub prompt: str = "",
+    pub output_path: str = "",
+    pub mime_type: str = "image/png",
+    pub provider: str = "",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+    pub file_size: i64 = 0,
+    pub created_at: str = "",
+}
+
+pub struct Insight {
+    pub id: i64 = 0,
+    pub agent: str = "",
+    pub content: str = "",
+    pub compact_content: str = "",
+    pub category: str = "",
+    pub trigger_desc: str = "",
+    pub confidence: f64 = 0.5,
+    pub reinforcement_count: i64 = 1,
+    pub created_at: str = "",
+    pub last_reinforced: str = "",
+}
+
+pub struct SessionSummary {
+    pub id: str = "",
+    pub number: i64 = 0,
+    pub name: str = "",
+    pub summary: str = "",
+    pub agent: str = "",
+    pub status: str = "",
+    pub mode: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub tags: str = "",
+    pub parent_id: str = "",
+    pub is_subagent: bool = false,
+    pub message_count: i64 = 0,
+    pub created_at: str = "",
+    pub updated_at: str = "",
+}
+
+pub struct ToolCallInfo {
+    pub name: str = "",
+    pub tool_info: str = "",
+}
+
+pub struct ToolResultInfo {
+    pub name: str = "",
+    pub is_error: bool = false,
+}
+
+pub struct SessionMessage {
+    pub id: i64 = 0,
+    pub session_id: str = "",
+    pub sequence: i64 = 0,
+    pub role: str = "",
+    pub text_content: str = "",
+    pub parts_json: str = "",
+    pub compaction_tail: bool = false,
+    pub created_at: str = "",
+    pub tool_calls: Vec<ToolCallInfo> = [],
+    pub tool_results: Vec<ToolResultInfo> = [],
+}
+
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var_non_empty("XDG_DATA_HOME") ??
+        "${std.sys.Env.var_non_empty("HOME") ?? "~"}/.local/share"
+    std.path.join(dir, "term-llm/memory.db")
+}
+
+pub fn resolve_db_path(flag_value: str, default_value: str) -> str needs { std.sys.Env } {
+    let def = if default_value.is_empty() { default_db_path() } else { default_value.clone() }
+    if std.sys.Env.var_non_empty("TERM_LLM_MEMORY_DB") is .Some(env_db) && (flag_value.is_empty() || flag_value == def) {
+        return move env_db
+    }
+    if flag_value.is_empty() { def } else { flag_value.clone() }
+}
+
+priv const DEFAULT_SQL_BUF: u64 = 4194304
+
+pub fn sql_batch(db_path: str, mode: str, stmts: [SqlStmt], buf_cap: u64 = DEFAULT_SQL_BUF) -> Result<Vec<SqlResult>, str> needs { SqlNative } {
+    let req = "{\"db\":${std.json.encode(db_path)},\"mode\":${std.json.encode(mode)},\"stmts\":["
+    for i in 0..stmts.len() {
+        if i > 0 { req.push(",") }
+        req.push("{\"sql\":${std.json.encode(stmts[i].sql)},\"params\":${stmts[i].params_json}}")
+    }
+    req.push("]}")
+    let out = std.bytes.Bytes.zeroed(buf_cap)
+    let n = SqlNative.sql(std.bytes.of_str(req), mut out.slice_mut(0, out.len()))
+    if n <= 1 || n > out.len() { return .Err("sqlite native bridge failed") }
+    let status = out.view_of()[0]
+    let body = out.to_str_range(1, n) catch { std.Malformed { .. } => return .Err("invalid sqlite utf8 response") }
+    if status == 45u8 { return .Err(body) }
+    if status != 43u8 { return .Err("unexpected sqlite response prefix") }
+    parse_sql_results(body) catch { _ => .Err("malformed sqlite response json") }
+}
+
+priv fn parse_sql_results(body: str) -> Result<Vec<SqlResult>, str> fails { std.json.Bad, std.Malformed } {
+    let cur = std.json.Cursor.new(body)
+    let out: Vec<SqlResult> = []
+    while (cur.next_elem()?) is .Some(elem) {
+        let rows_raw = std.text.from_utf8_slice(elem.field("rows")?.raw()?)?
+        let changes = elem.field("changes")?.as_i64()?
+        let last_id = elem.field("last_id")?.as_i64()?
+        out.push(SqlResult { rows_json: move rows_raw, changes, last_id })
+    }
+    .Ok(move out)
+}
+
+pub fn json_str_or(row: std.json.Cursor, key: str, fallback: str = "") -> str {
+    let val = (row.opt_field(key) catch { _ => return fallback.clone() }) ?? return fallback.clone()
+    let kind = val.kind() catch { _ => return fallback.clone() }
+    if kind == .Null { return fallback.clone() }
+    val.as_str() catch { _ => fallback.clone() }
+}
+
+pub fn json_i64_or(row: std.json.Cursor, key: str, fallback: i64 = 0) -> i64 {
+    let val = (row.opt_field(key) catch { _ => return fallback }) ?? return fallback
+    let kind = val.kind() catch { _ => return fallback }
+    if kind == .Null { return fallback }
+    val.as_i64() catch { _ => fallback }
+}
+
+pub fn json_f64_or(row: std.json.Cursor, key: str, fallback: f64 = 0.0) -> f64 {
+    let val = (row.opt_field(key) catch { _ => return fallback }) ?? return fallback
+    let kind = val.kind() catch { _ => return fallback }
+    if kind == .Null { return fallback }
+    val.as_f64() catch { _ => fallback }
+}
+
+pub fn json_bool_or(row: std.json.Cursor, key: str, fallback: bool = false) -> bool {
+    let val = (row.opt_field(key) catch { _ => return fallback }) ?? return fallback
+    let kind = val.kind() catch { _ => return fallback }
+    if kind == .Null { return fallback }
+    if kind == .Bool { return val.as_bool() catch { _ => fallback } }
+    if kind == .Number { return (val.as_i64() catch { _ => 0 }) != 0 }
+    fallback
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    std.time.format_rfc3339(ts)
+}
+
+pub fn now_epoch_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+pub fn new_uuid() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) catch { _ => return "00000000-0000-4000-8000-000000000000" }
+    b[6] = (b[6] & 0x0fu8) | 0x40u8
+    b[8] = (b[8] & 0x3fu8) | 0x80u8
+    let h = std.enc.hex_str(b.view_of())
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Parse RFC3339 or SQLite 'YYYY-MM-DD HH:MM:SS[.fff]' timestamp into epoch nanoseconds.
+pub fn parse_timestamp_ns(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let ts = std.time.parse_rfc3339(s) catch { _ => {
+        // Handle SQLite CURRENT_TIMESTAMP "YYYY-MM-DD HH:MM:SS" or "+00:00" space-separated Go timestamps.
+        let norm = s.replace(" ", "T")
+        if norm.ends_with("UTC") { norm = "${norm[..norm.len() - 3].trim()}Z" }
+        let has_tz = norm.ends_with("Z") || norm.ends_with("z") ||
+            (norm.len() >= 19 && (norm[19..].contains("+") || norm[19..].contains("-")))
+        if !has_tz { norm.push("Z") }
+        // Handle "+0000" -> "+00:00"
+        if norm.len() >= 24 {
+            let tail = norm[norm.len() - 5..]
+            if (tail.byte(0) == '+' || tail.byte(0) == '-') &&
+                std.text.is_ascii_digit(tail.byte(1)) && std.text.is_ascii_digit(tail.byte(2)) &&
+                std.text.is_ascii_digit(tail.byte(3)) && std.text.is_ascii_digit(tail.byte(4)) {
+                norm = "${norm[..norm.len() - 2]}:${norm[norm.len() - 2..]}"
+            }
+        }
+        std.time.parse_rfc3339(norm) catch { _ => return .None }
+    } }
+    .Some(ts.ns)
+}
+
+// ── Memory DB operations ──────────────────────────────────────────────────────
+
+priv fn decode_fragment(row: std.json.Cursor) -> Fragment {
+    Fragment {
+        rowid: json_i64_or(row, "rowid", 0),
+        id: json_str_or(row, "id"),
+        agent: json_str_or(row, "agent"),
+        path: json_str_or(row, "path"),
+        content: json_str_or(row, "content"),
+        source: json_str_or(row, "source", "mine"),
+        created_at: json_str_or(row, "created_at"),
+        updated_at: json_str_or(row, "updated_at"),
+        accessed_at: json_str_or(row, "accessed_at"),
+        access_count: json_i64_or(row, "access_count", 0),
+        decay_score: json_f64_or(row, "decay_score", 1.0),
+        pinned: json_bool_or(row, "pinned", false),
+    }
+}
+
+pub fn list_fragments(db: str, agent: str) -> Result<Vec<Fragment>, str> needs { SqlNative } {
+    let ag = agent.trim()
+    let sql = if ag.is_empty() {
+        "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments ORDER BY updated_at DESC, path ASC"
+    } else {
+        "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments WHERE agent = ?1 ORDER BY updated_at DESC, path ASC"
+    }
+    let params = if ag.is_empty() { "[]" } else { "[${std.json.encode(ag)}]" }
+    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
+    decode_fragments_json(res[0].rows_json) catch { _ => .Err("decode fragments failed") }
+}
+
+priv fn decode_fragments_json(raw: str) -> Result<Vec<Fragment>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<Fragment> = []
+    while (cur.next_elem()?) is .Some(row) { out.push(decode_fragment(row)) }
+    .Ok(move out)
+}
+
+pub fn list_fragment_paths(db: str, agent: str, prefix: str, limit: i64) -> Result<Vec<str>, str> needs { SqlNative } {
+    let ag = agent.trim()
+    let pre = prefix.trim()
+    let lim = if limit <= 0 { 20 } else { limit }
+    let sql = if pre.is_empty() {
+        "SELECT path FROM memory_fragments WHERE (?1 = '' OR agent = ?1) ORDER BY updated_at DESC, path ASC LIMIT ?2"
+    } else {
+        "SELECT path FROM memory_fragments WHERE (?1 = '' OR agent = ?1) AND path LIKE ?2 ESCAPE '\\' ORDER BY updated_at DESC, path ASC LIMIT ?3"
+    }
+    let escaped = pre.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    let params = if pre.is_empty() {
+        "[${std.json.encode(ag)},$lim]"
+    } else {
+        "[${std.json.encode(ag)},${std.json.encode("${escaped}%")},$lim]"
+    }
+    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
+    decode_paths_json(res[0].rows_json) catch { _ => .Err("decode fragment paths failed") }
+}
+
+priv fn decode_paths_json(raw: str) -> Result<Vec<str>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<str> = []
+    while (cur.next_elem()?) is .Some(row) { out.push(json_str_or(row, "path")) }
+    .Ok(move out)
+}
+
+pub fn get_fragment(db: str, agent: str, path: str) -> Result<Option<Fragment>, str> needs { SqlNative } {
+    let ag = agent.trim()
+    let p = path.trim()
+    let sql = "SELECT rowid, id, agent, path, content, source, created_at, updated_at, COALESCE(accessed_at,'') AS accessed_at, access_count, decay_score, pinned FROM memory_fragments WHERE agent = ?1 AND path = ?2 LIMIT 1"
+    let params = "[${std.json.encode(ag)},${std.json.encode(p)}]"
+    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
+    let frags = (decode_fragments_json(res[0].rows_json) catch { _ => return .Err("decode fragment failed") })?
+    if frags.is_empty() { return .Ok(.None) }
+    .Ok(.Some(frags[0].clone()))
+}
+
+pub fn create_fragment(db: str, agent: str, path: str, content: str, source: str) -> Result<str, str>
+needs { SqlNative, std.sys.Clock, std.sys.Random } {
+    let ag = agent.trim()
+    let p = path.trim()
+    let src = if source.trim().is_empty() { "mine" } else { source.trim() }
+    let id = new_uuid()
+    let ts = now_rfc3339()
+    let s1 = SqlStmt {
+        sql: "INSERT INTO memory_fragments(id, agent, path, content, source, created_at, updated_at, decay_score, pinned) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1.0, 0)",
+        params_json: "[${std.json.encode(id)},${std.json.encode(ag)},${std.json.encode(p)},${std.json.encode(content)},${std.json.encode(src)},${std.json.encode(ts)},${std.json.encode(ts)}]",
+    }
+    let s2 = SqlStmt {
+        sql: "INSERT INTO memory_fts(rowid, id, agent, path, content) SELECT rowid, id, agent, path, content FROM memory_fragments WHERE id = ?1",
+        params_json: "[${std.json.encode(id)}]",
+    }
+    let _ = sql_batch(db, "memory_rw", [s1, s2], 65536)?
+    .Ok(move id)
+}
+
+/// Update an existing fragment by (agent, path). Returns (id, updated).
+/// Empty id means fragment does not exist. updated=false with non-empty id means no-op (unchanged).
+pub fn update_fragment_with_id(db: str, agent: str, path: str, content: str) -> Result<(str, bool), str>
+needs { SqlNative, std.sys.Clock } {
+    let existing = get_fragment(db, agent, path)?
+    let .Some(old) = existing else { return .Ok(("", false)) }
+    if old.content == content { return .Ok((old.id.clone(), false)) }
+    let ts = now_rfc3339()
+    let s1 = SqlStmt {
+        sql: "INSERT INTO memory_fts(memory_fts, rowid, id, agent, path, content) VALUES('delete', ?1, ?2, ?3, ?4, ?5)",
+        params_json: "[${old.rowid},${std.json.encode(old.id)},${std.json.encode(old.agent)},${std.json.encode(old.path)},${std.json.encode(old.content)}]",
+    }
+    let s2 = SqlStmt {
+        sql: "UPDATE memory_fragments SET content = ?1, updated_at = ?2 WHERE rowid = ?3 AND id = ?4",
+        params_json: "[${std.json.encode(content)},${std.json.encode(ts)},${old.rowid},${std.json.encode(old.id)}]",
+    }
+    let s3 = SqlStmt {
+        sql: "DELETE FROM memory_embeddings WHERE fragment_id = ?1",
+        params_json: "[${std.json.encode(old.id)}]",
+    }
+    let s4 = SqlStmt {
+        sql: "INSERT INTO memory_fts(rowid, id, agent, path, content) VALUES(?1, ?2, ?3, ?4, ?5)",
+        params_json: "[${old.rowid},${std.json.encode(old.id)},${std.json.encode(old.agent)},${std.json.encode(old.path)},${std.json.encode(content)}]",
+    }
+    let _ = sql_batch(db, "memory_rw", [s1, s2, s3, s4], 65536)?
+    .Ok((old.id.clone(), true))
+}
+
+pub fn delete_fragment(db: str, agent: str, path: str) -> Result<bool, str> needs { SqlNative } {
+    let existing = get_fragment(db, agent, path)?
+    let .Some(old) = existing else { return .Ok(false) }
+    let s1 = SqlStmt {
+        sql: "INSERT INTO memory_fts(memory_fts, rowid, id, agent, path, content) VALUES('delete', ?1, ?2, ?3, ?4, ?5)",
+        params_json: "[${old.rowid},${std.json.encode(old.id)},${std.json.encode(old.agent)},${std.json.encode(old.path)},${std.json.encode(old.content)}]",
+    }
+    let s2 = SqlStmt {
+        sql: "DELETE FROM memory_fragments WHERE rowid = ?1 AND id = ?2",
+        params_json: "[${old.rowid},${std.json.encode(old.id)}]",
+    }
+    let _ = sql_batch(db, "memory_rw", [s1, s2], 65536)?
+    .Ok(true)
+}
+
+/// Build an FTS5 MATCH query from user text (tokenizing alphanumeric runs and quoting terms).
+pub fn build_fts_query(input: str) -> str {
+    let terms: Vec<str> = []
+    let cur = ""
+    for ch in input.chars() {
+        if std.text.is_alphanumeric(ch) || ch == '_' {
+            cur.push_char(ch)
+        } else if !cur.is_empty() {
+            terms.push(move cur)
+            cur = ""
+        }
+    }
+    if !cur.is_empty() { terms.push(move cur) }
+    if terms.is_empty() { return "" }
+    let out = ""
+    for i in 0..terms.len() {
+        if i > 0 { out.push(" OR ") }
+        out.push("\"")
+        out.push(terms[i].replace("\"", "\"\""))
+        out.push("\"")
+    }
+    out
+}
+
+pub fn search_fragments_bm25(db: str, agent: str, query: str, limit: i64) -> Result<Vec<SearchHit>, str> needs { SqlNative } {
+    let fts = build_fts_query(query)
+    if fts.is_empty() { return .Ok([]) }
+    let ag = agent.trim()
+    let lim = if limit <= 0 { 5 } else { limit }
+    let sql = "SELECT f.id, f.agent, f.path, snippet(memory_fts, 3, '', '', '...', 32) AS snippet, (-bm25(memory_fts)) AS score FROM memory_fts JOIN memory_fragments f ON f.rowid = memory_fts.rowid WHERE memory_fts MATCH ?1 AND (?2 = '' OR f.agent = ?2) ORDER BY bm25(memory_fts) ASC LIMIT ?3"
+    let params = "[${std.json.encode(fts)},${std.json.encode(ag)},$lim]"
+    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
+    decode_search_hits_json(res[0].rows_json) catch { _ => .Err("decode search hits failed") }
+}
+
+priv fn decode_search_hits_json(raw: str) -> Result<Vec<SearchHit>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<SearchHit> = []
+    while (cur.next_elem()?) is .Some(row) {
+        out.push(SearchHit {
+            id: json_str_or(row, "id"),
+            agent: json_str_or(row, "agent"),
+            path: json_str_or(row, "path"),
+            snippet: json_str_or(row, "snippet"),
+            score: json_f64_or(row, "score", 0.0),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn add_fragment_source_for_id(db: str, agent: str, path: str, fragment_id: str, session_id: str, turn_start: i64, turn_end: i64) -> Result<(), str> needs { SqlNative } {
+    let ag = agent.trim()
+    let p = path.trim()
+    let sid = session_id.trim()
+    if fragment_id.is_empty() { return .Err("fragment ID is required") }
+    if ag.is_empty() || p.is_empty() || sid.is_empty() { return .Err("agent, path, and session_id are required") }
+    let sql = "INSERT INTO memory_fragment_sources (agent, path, session_id, turn_start, turn_end) SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM memory_fragments WHERE id = ?6 AND agent = ?7 AND path = ?8) AND NOT EXISTS (SELECT 1 FROM memory_fragment_sources WHERE agent = ?9 AND path = ?10 AND session_id = ?11 AND turn_start = ?12 AND turn_end = ?13)"
+    let e_ag = std.json.encode(ag)
+    let e_p = std.json.encode(p)
+    let e_sid = std.json.encode(sid)
+    let e_fid = std.json.encode(fragment_id)
+    let params = "[$e_ag,$e_p,$e_sid,$turn_start,$turn_end,$e_fid,$e_ag,$e_p,$e_ag,$e_p,$e_sid,$turn_start,$turn_end]"
+    let _ = sql_batch(db, "memory_rw", [SqlStmt { sql, params_json: params }], 65536)?
+    .Ok(())
+}
+
+pub fn list_mining_states(db: str) -> Result<Vec<MiningState>, str> needs { SqlNative } {
+    let res = sql_batch(db, "memory_ro", [SqlStmt {
+        sql: "SELECT session_id, agent, last_mined_offset, mined_at FROM memory_mining_state",
+        params_json: "[]",
+    }])?
+    decode_states_json(res[0].rows_json) catch { _ => .Err("decode mining states failed") }
+}
+
+pub fn get_mining_state(db: str, session_id: str) -> Result<Option<MiningState>, str> needs { SqlNative } {
+    let res = sql_batch(db, "memory_ro", [SqlStmt {
+        sql: "SELECT session_id, agent, last_mined_offset, mined_at FROM memory_mining_state WHERE session_id = ?1",
+        params_json: "[${std.json.encode(session_id)}]",
+    }], 65536)?
+    let rows = (decode_states_json(res[0].rows_json) catch { _ => return .Err("decode mining state failed") })?
+    if rows.is_empty() { return .Ok(.None) }
+    .Ok(.Some(rows[0].clone()))
+}
+
+priv fn decode_states_json(raw: str) -> Result<Vec<MiningState>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<MiningState> = []
+    while (cur.next_elem()?) is .Some(row) {
+        out.push(MiningState {
+            session_id: json_str_or(row, "session_id"),
+            agent: json_str_or(row, "agent"),
+            last_mined_offset: json_i64_or(row, "last_mined_offset", 0),
+            mined_at: json_str_or(row, "mined_at"),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn upsert_mining_state(db: str, session_id: str, agent: str, last_mined_offset: i64) -> Result<(), str>
+needs { SqlNative, std.sys.Clock } {
+    let ts = now_rfc3339()
+    let sql = "INSERT INTO memory_mining_state(session_id, agent, last_mined_offset, mined_at) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(session_id) DO UPDATE SET agent = CASE WHEN excluded.last_mined_offset > memory_mining_state.last_mined_offset THEN excluded.agent ELSE memory_mining_state.agent END, last_mined_offset = MAX(memory_mining_state.last_mined_offset, excluded.last_mined_offset), mined_at = CASE WHEN excluded.last_mined_offset > memory_mining_state.last_mined_offset THEN excluded.mined_at ELSE memory_mining_state.mined_at END"
+    let params = "[${std.json.encode(session_id)},${std.json.encode(agent)},$last_mined_offset,${std.json.encode(ts)}]"
+    let _ = sql_batch(db, "memory_rw", [SqlStmt { sql, params_json: params }], 65536)?
+    .Ok(())
+}
+
+pub fn get_meta(db: str, key: str) -> Result<str, str> needs { SqlNative } {
+    let res = sql_batch(db, "memory_ro", [SqlStmt {
+        sql: "SELECT value FROM memory_meta WHERE key = ?1",
+        params_json: "[${std.json.encode(key)}]",
+    }], 65536)?
+    let cur = std.json.Cursor.new(res[0].rows_json)
+    let row = (cur.next_elem() catch { _ => return .Ok("") }) ?? return .Ok("")
+    .Ok(json_str_or(row, "value"))
+}
+
+pub fn set_meta(db: str, key: str, value: str) -> Result<(), str> needs { SqlNative } {
+    let _ = sql_batch(db, "memory_rw", [SqlStmt {
+        sql: "INSERT INTO memory_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params_json: "[${std.json.encode(key)},${std.json.encode(value)}]",
+    }], 65536)?
+    .Ok(())
+}
+
+pub fn list_image_agents(db: str) -> Result<Vec<str>, str> needs { SqlNative } {
+    let res = sql_batch(db, "memory_ro", [SqlStmt {
+        sql: "SELECT DISTINCT agent FROM generated_images ORDER BY agent ASC",
+        params_json: "[]",
+    }], 262144)?
+    decode_col_str(res[0].rows_json, "agent") catch { _ => .Err("decode image agents failed") }
+}
+
+priv fn decode_col_str(raw: str, col: str) -> Result<Vec<str>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<str> = []
+    while (cur.next_elem()?) is .Some(row) { out.push(json_str_or(row, col)) }
+    .Ok(move out)
+}
+
+pub fn list_images_since(db: str, agent: str, since_rfc3339: str) -> Result<Vec<ImageRecord>, str> needs { SqlNative } {
+    let sql = if since_rfc3339.is_empty() {
+        "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images WHERE agent = ?1 ORDER BY created_at ASC, id ASC"
+    } else {
+        "SELECT id, agent, session_id, prompt, output_path, mime_type, provider, width, height, file_size, created_at FROM generated_images WHERE agent = ?1 AND created_at > ?2 ORDER BY created_at ASC, id ASC"
+    }
+    let params = if since_rfc3339.is_empty() {
+        "[${std.json.encode(agent)}]"
+    } else {
+        "[${std.json.encode(agent)},${std.json.encode(since_rfc3339)}]"
+    }
+    let res = sql_batch(db, "memory_ro", [SqlStmt { sql, params_json: params }])?
+    decode_images_json(res[0].rows_json) catch { _ => .Err("decode images failed") }
+}
+
+priv fn decode_images_json(raw: str) -> Result<Vec<ImageRecord>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<ImageRecord> = []
+    while (cur.next_elem()?) is .Some(row) {
+        out.push(ImageRecord {
+            id: json_str_or(row, "id"),
+            agent: json_str_or(row, "agent"),
+            session_id: json_str_or(row, "session_id"),
+            prompt: json_str_or(row, "prompt"),
+            output_path: json_str_or(row, "output_path"),
+            mime_type: json_str_or(row, "mime_type", "image/png"),
+            provider: json_str_or(row, "provider"),
+            width: json_i64_or(row, "width", 0),
+            height: json_i64_or(row, "height", 0),
+            file_size: json_i64_or(row, "file_size", 0),
+            created_at: json_str_or(row, "created_at"),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn insight_mined_at(db: str, session_id: str) -> Result<str, str> needs { SqlNative } {
+    let res = sql_batch(db, "memory_ro", [SqlStmt {
+        sql: "SELECT mined_at FROM memory_insight_mining_state WHERE session_id = ?1",
+        params_json: "[${std.json.encode(session_id)}]",
+    }], 65536)?
+    let cur = std.json.Cursor.new(res[0].rows_json)
+    let row = (cur.next_elem() catch { _ => return .Ok("") }) ?? return .Ok("")
+    .Ok(json_str_or(row, "mined_at"))
+}
+
+pub fn mark_insight_mined(db: str, session_id: str, agent: str) -> Result<(), str> needs { SqlNative, std.sys.Clock } {
+    let ts = now_rfc3339()
+    let _ = sql_batch(db, "memory_rw", [SqlStmt {
+        sql: "INSERT INTO memory_insight_mining_state(session_id, agent, mined_at) VALUES(?1, ?2, ?3) ON CONFLICT(session_id) DO UPDATE SET agent = excluded.agent, mined_at = excluded.mined_at",
+        params_json: "[${std.json.encode(session_id)},${std.json.encode(agent)},${std.json.encode(ts)}]",
+    }], 65536)?
+    .Ok(())
+}
+
+pub fn list_insights(db: str, agent: str, limit: i64) -> Result<Vec<Insight>, str> needs { SqlNative } {
+    let ag = agent.trim()
+    let lim = if limit <= 0 { 50 } else { limit }
+    let res = sql_batch(db, "memory_ro", [SqlStmt {
+        sql: "SELECT id, agent, content, compact_content, category, trigger_desc, confidence, reinforcement_count, created_at, last_reinforced FROM memory_insights WHERE (?1 = '' OR agent = ?1) ORDER BY last_reinforced DESC, id DESC LIMIT ?2",
+        params_json: "[${std.json.encode(ag)},$lim]",
+    }])?
+    decode_insights_json(res[0].rows_json) catch { _ => .Err("decode insights failed") }
+}
+
+priv fn decode_insights_json(raw: str) -> Result<Vec<Insight>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<Insight> = []
+    while (cur.next_elem()?) is .Some(row) {
+        out.push(Insight {
+            id: json_i64_or(row, "id", 0),
+            agent: json_str_or(row, "agent"),
+            content: json_str_or(row, "content"),
+            compact_content: json_str_or(row, "compact_content"),
+            category: json_str_or(row, "category"),
+            trigger_desc: json_str_or(row, "trigger_desc"),
+            confidence: json_f64_or(row, "confidence", 0.5),
+            reinforcement_count: json_i64_or(row, "reinforcement_count", 1),
+            created_at: json_str_or(row, "created_at"),
+            last_reinforced: json_str_or(row, "last_reinforced"),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn add_insight(db: str, agent: str, content: str, compact: str, category: str, trigger: str, confidence: f64) -> Result<i64, str>
+needs { SqlNative, std.sys.Clock } {
+    let ts = now_rfc3339()
+    let s1 = SqlStmt {
+        sql: "INSERT INTO memory_insights(agent, content, compact_content, category, trigger_desc, confidence, reinforcement_count, created_at, last_reinforced) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+        params_json: "[${std.json.encode(agent)},${std.json.encode(content)},${std.json.encode(compact)},${std.json.encode(category)},${std.json.encode(trigger)},$confidence,${std.json.encode(ts)},${std.json.encode(ts)}]",
+    }
+    let s2 = SqlStmt {
+        sql: "INSERT INTO memory_insights_fts(rowid, agent, content, category, trigger_desc) VALUES(last_insert_rowid(), ?1, ?2, ?3, ?4)",
+        params_json: "[${std.json.encode(agent)},${std.json.encode(content)},${std.json.encode(category)},${std.json.encode(trigger)}]",
+    }
+    let res = sql_batch(db, "memory_rw", [s1, s2], 65536)?
+    .Ok(res[0].last_id)
+}
+
+// ── Read-only Session DB operations ───────────────────────────────────────────
+
+priv fn session_has_column(db: str, table: str, col: str) -> bool needs { SqlNative } {
+    let .Ok(list) = sql_batch(db, "session_ro", [SqlStmt {
+        sql: "SELECT count(*) AS n FROM pragma_table_info(?1) WHERE name = ?2",
+        params_json: "[${std.json.encode(table)},${std.json.encode(col)}]",
+    }], 65536) else { return false }
+    let cur = std.json.Cursor.new(list[0].rows_json)
+    let row = (cur.next_elem() catch { _ => return false }) ?? return false
+    json_i64_or(row, "n", 0) > 0
+}
+
+priv fn session_has_table(db: str, table: str) -> bool needs { SqlNative } {
+    let .Ok(list) = sql_batch(db, "session_ro", [SqlStmt {
+        sql: "SELECT count(*) AS n FROM sqlite_schema WHERE type='table' AND name=?1",
+        params_json: "[${std.json.encode(table)}]",
+    }], 65536) else { return false }
+    let cur = std.json.Cursor.new(list[0].rows_json)
+    let row = (cur.next_elem() catch { _ => return false }) ?? return false
+    json_i64_or(row, "n", 0) > 0
+}
+
+pub fn session_current_id(db: str) -> Result<str, str> needs { SqlNative } {
+    if !session_has_table(db, "metadata") { return .Ok("") }
+    let res = sql_batch(db, "session_ro", [SqlStmt {
+        sql: "SELECT value FROM metadata WHERE key = 'current_session' LIMIT 1",
+        params_json: "[]",
+    }], 65536)?
+    let cur = std.json.Cursor.new(res[0].rows_json)
+    let row = (cur.next_elem() catch { _ => return .Ok("") }) ?? return .Ok("")
+    .Ok(json_str_or(row, "value"))
+}
+
+pub fn session_list_sources(db: str, agent: str) -> Result<Vec<SessionSummary>, str> needs { SqlNative } {
+    if !session_has_table(db, "sessions") { return .Ok([]) }
+    let has_sub = session_has_column(db, "sessions", "is_subagent")
+    let sub_expr = if has_sub { "COALESCE(is_subagent, 0)" } else { "0" }
+    let ag = agent.trim()
+    let sql = "SELECT id, COALESCE(number, 0) AS number, COALESCE(name, '') AS name, COALESCE(summary, '') AS summary, COALESCE(agent, '') AS agent, COALESCE(status, 'active') AS status, COALESCE(mode, 'chat') AS mode, COALESCE(provider, '') AS provider, COALESCE(model, '') AS model, COALESCE(tags, '') AS tags, COALESCE(parent_id, '') AS parent_id, $sub_expr AS is_subagent, COALESCE(message_count, 0) AS message_count, COALESCE(created_at, '') AS created_at, COALESCE(updated_at, '') AS updated_at FROM sessions WHERE status IN ('complete', 'active') AND (?1 = '' OR agent = ?1) ORDER BY number DESC, updated_at DESC"
+    let res = sql_batch(db, "session_ro", [SqlStmt { sql, params_json: "[${std.json.encode(ag)}]" }])?
+    decode_sessions_json(res[0].rows_json) catch { _ => .Err("decode sessions failed") }
+}
+
+priv fn decode_sessions_json(raw: str) -> Result<Vec<SessionSummary>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<SessionSummary> = []
+    while (cur.next_elem()?) is .Some(row) {
+        out.push(SessionSummary {
+            id: json_str_or(row, "id"),
+            number: json_i64_or(row, "number", 0),
+            name: json_str_or(row, "name"),
+            summary: json_str_or(row, "summary"),
+            agent: json_str_or(row, "agent"),
+            status: json_str_or(row, "status"),
+            mode: json_str_or(row, "mode"),
+            provider: json_str_or(row, "provider"),
+            model: json_str_or(row, "model"),
+            tags: json_str_or(row, "tags"),
+            parent_id: json_str_or(row, "parent_id"),
+            is_subagent: json_bool_or(row, "is_subagent", false),
+            message_count: json_i64_or(row, "message_count", 0),
+            created_at: json_str_or(row, "created_at"),
+            updated_at: json_str_or(row, "updated_at"),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn session_max_sequences(db: str) -> Result<Map<str, i64>, str> needs { SqlNative } {
+    if !session_has_table(db, "messages") { return .Ok(Map.new()) }
+    let res = sql_batch(db, "session_ro", [SqlStmt {
+        sql: "SELECT session_id, MAX(sequence) AS max_seq FROM messages GROUP BY session_id",
+        params_json: "[]",
+    }])?
+    decode_max_seqs_json(res[0].rows_json) catch { _ => .Err("decode max message sequences failed") }
+}
+
+priv fn decode_max_seqs_json(raw: str) -> Result<Map<str, i64>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Map<str, i64> = Map.new()
+    while (cur.next_elem()?) is .Some(row) {
+        let sid = json_str_or(row, "session_id")
+        if !sid.is_empty() { out.insert(sid, json_i64_or(row, "max_seq", -1)) }
+    }
+    .Ok(move out)
+}
+
+pub fn session_messages_from(db: str, session_id: str, offset: i64, limit: i64) -> Result<Vec<SessionMessage>, str> needs { SqlNative } {
+    if !session_has_table(db, "messages") { return .Ok([]) }
+    let has_tail = session_has_column(db, "messages", "compaction_tail")
+    let tail_expr = if has_tail { "COALESCE(compaction_tail, 0)" } else { "0" }
+    let lim = if limit <= 0 { 10 } else { limit }
+    let sql = "SELECT id, session_id, sequence, role, COALESCE(text_content, '') AS text_content, COALESCE(parts, '[]') AS parts, $tail_expr AS compaction_tail, COALESCE(created_at, '') AS created_at FROM messages WHERE session_id = ?1 AND sequence >= ?2 ORDER BY sequence ASC LIMIT ?3"
+    let params = "[${std.json.encode(session_id)},$offset,$lim]"
+    let res = sql_batch(db, "session_ro", [SqlStmt { sql, params_json: params }], 8 * 1024 * 1024)?
+    decode_messages_json(res[0].rows_json) catch { _ => .Err("decode session messages failed") }
+}
+
+priv fn decode_messages_json(raw: str) -> Result<Vec<SessionMessage>, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    let out: Vec<SessionMessage> = []
+    while (cur.next_elem()?) is .Some(row) {
+        let parts_raw = json_str_or(row, "parts", "[]")
+        let empty_calls: Vec<ToolCallInfo> = []
+        let empty_results: Vec<ToolResultInfo> = []
+        let (calls, results) = parse_message_parts(parts_raw) catch { _ => (move empty_calls, move empty_results) }
+        out.push(SessionMessage {
+            id: json_i64_or(row, "id", 0),
+            session_id: json_str_or(row, "session_id"),
+            sequence: json_i64_or(row, "sequence", 0),
+            role: json_str_or(row, "role"),
+            text_content: json_str_or(row, "text_content"),
+            parts_json: move parts_raw,
+            compaction_tail: json_bool_or(row, "compaction_tail", false),
+            created_at: json_str_or(row, "created_at"),
+            tool_calls: move calls,
+            tool_results: move results,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn parse_message_parts(raw: str) -> (Vec<ToolCallInfo>, Vec<ToolResultInfo>) fails { std.json.Bad } {
+    let calls: Vec<ToolCallInfo> = []
+    let results: Vec<ToolResultInfo> = []
+    if raw.trim().is_empty() || !raw.trim().starts_with("[") { return (move calls, move results) }
+    let cur = std.json.Cursor.new(raw)
+    while (cur.next_elem()?) is .Some(part) {
+        let ptype = json_str_or(part, "Type")
+        if ptype.is_empty() { ptype = json_str_or(part, "type") }
+        if ptype == "tool_call" {
+            let tc_opt: Option<std.json.Cursor> = if (part.opt_field("ToolCall")?) is .Some(v) { .Some(v) } else { part.opt_field("tool_call")? }
+            if tc_opt is .Some(tc) && tc.kind()? == .Object {
+                let name = json_str_or(tc, "Name")
+                if name.is_empty() { name = json_str_or(tc, "name") }
+                let info = json_str_or(tc, "ToolInfo")
+                if info.is_empty() { info = json_str_or(tc, "tool_info") }
+                calls.push(ToolCallInfo { name: move name, tool_info: move info })
+            }
+        } else if ptype == "tool_result" {
+            let tr_opt: Option<std.json.Cursor> = if (part.opt_field("ToolResult")?) is .Some(v) { .Some(v) } else { part.opt_field("tool_result")? }
+            if tr_opt is .Some(tr) && tr.kind()? == .Object {
+                let name = json_str_or(tr, "Name")
+                if name.is_empty() { name = json_str_or(tr, "name") }
+                let is_err = json_bool_or(tr, "IsError", false) || json_bool_or(tr, "is_error", false)
+                results.push(ToolResultInfo { name: move name, is_error: is_err })
+            }
+        }
+    }
+    (move calls, move results)
+}
+
+test "parse_timestamp_ns handles RFC3339 and SQLite timestamps" {
+    assert parse_timestamp_ns("2026-03-01T12:00:00Z").is_some()
+    assert parse_timestamp_ns("2026-03-01 12:00:00").is_some()
+    assert parse_timestamp_ns("2026-03-01 12:00:00+00:00").is_some()
+    assert parse_timestamp_ns("").is_none()
+    let a = parse_timestamp_ns("2026-03-01T12:00:00Z") ?? 0
+    let b = parse_timestamp_ns("2026-03-01T12:00:01Z") ?? 0
+    assert b - a == 1000000000
+}
+
+test "build_fts_query quotes alphanumeric tokens" {
+    assert build_fts_query("retry policy") == "\"retry\" OR \"policy\""
+    assert build_fts_query("   ---   ") == ""
+}

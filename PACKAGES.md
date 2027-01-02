@@ -14,6 +14,7 @@ directory and its row get out of step.
 | `internal/agents/profile` | `internal/agents` | Installed agent profiles: YAML, scripts, tools and consent |
 | `internal/app/ask` | Same | The `ask` command |
 | `internal/app/chat` | Same | The `chat` command: startup, turns and session wiring |
+| `internal/app/memory` | Same | Memory mining, promotion, consolidation, freshening, sync and images |
 | `internal/app/providers` | Same | The `providers` command |
 | `internal/app/proxy` | Same | Credential proxy: policy, callers, grants, forwarding and admin |
 | `internal/app/proxy/ledger` | Same | Proxy request and charge records |
