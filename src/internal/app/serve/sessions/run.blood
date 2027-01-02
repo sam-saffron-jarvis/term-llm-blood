@@ -434,33 +434,10 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
     if handle == 0 { return }
     defer { let _ = image.Native.web_run_ctl(3,mut ctl.slice_mut(0,1)) }
 
-    let client = std.json.encode(if input.client.is_empty() { req.request_key } else { input.client })
-    let sid = std.json.encode(chat.id)
-    let number = chat.number
-    let raw = storage(3,"{\"id\":$sid,\"number\":$number,\"client\":$client}",4096)
-    if raw == "{}" {
-        if accept_202 && !input.client.is_empty() {
-            recover_reply(handle,409,"",openai_error("client_message_already_committed","response client message is already committed: ${std.json.encode(input.client)}"))
-        } else {
-            recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}")
-        }
-        return
-    }
-    let slot = std.json.decode<Slot>(raw) catch { _ => {
-        recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
-        return
-    } }
-    // Recheck and consume once, after preflight. As with the client ID, an
-    // admitted upload remains consumed on cancellation or provider failure.
-    if !app.serve.uploads.attachment_input_claim(slot.id,input) {
-        recover_reply(handle,410,"",r#"{"error":{"message":"Upload expired before admission; upload again"}}"#)
-        return
-    }
-    let session_key = if chat.id.is_empty() { slot.id.clone() } else { chat.id.clone() }
     let draft_id = if !req.draft_id.is_empty() { req.draft_id.clone() } else { input.draft_id.clone() }
     let (mcp_servers, persist_mcp) = if profile is .Some(p) {
         let mcp_cfg = if !path.is_empty() { path.clone() } else { agents_state.config_file.clone() }
-        match session_mcp_servers(mut runs, session_key, draft_id, chat.id.is_empty(), p, mcp_cfg) {
+        match session_mcp_servers(mut runs, chat.id, draft_id, chat.id.is_empty(), p, mcp_cfg) {
             .Ok(v) => move v,
             .Err(e) => {
                 recover_reply(handle, 500, "", openai_error("server_error", e))
@@ -480,6 +457,33 @@ needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, 
             },
         }
     } else { "" }
+
+    let client = std.json.encode(if input.client.is_empty() { req.request_key } else { input.client })
+    let sid = std.json.encode(chat.id)
+    let number = chat.number
+    let raw = storage(3,"{\"id\":$sid,\"number\":$number,\"client\":$client}",4096)
+    if raw == "{}" {
+        if accept_202 && !input.client.is_empty() {
+            recover_reply(handle,409,"",openai_error("client_message_already_committed","response client message is already committed: ${std.json.encode(input.client)}"))
+        } else {
+            recover_reply(handle,409,"","{\"error\":{\"message\":\"Message already submitted\"}}")
+        }
+        return
+    }
+    let slot = std.json.decode<Slot>(raw) catch { _ => {
+        recover_reply(handle,500,"","{\"error\":{\"message\":\"Could not reserve a message\"}}")
+        return
+    } }
+    // Recheck and consume once, after preflight and MCP startup. As with the
+    // client ID, an admitted upload remains consumed on cancellation or provider failure.
+    if !app.serve.uploads.attachment_input_claim(slot.id,input) {
+        recover_reply(handle,410,"",r#"{"error":{"message":"Upload expired before admission; upload again"}}"#)
+        return
+    }
+    let session_key = if chat.id.is_empty() { slot.id.clone() } else { chat.id.clone() }
+    if chat.id.is_empty() && !session_key.is_empty() && !mcp_servers.is_empty() {
+        mcp_remember_selection(mut runs, session_key, mcp_servers)
+    }
     let skill_prepersisted = false
     let anchor_row_id: i64 = 0
     if accept_202 && !input.skill_instructions.is_empty() && !chat.id.is_empty() {

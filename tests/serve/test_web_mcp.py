@@ -447,7 +447,8 @@ def check_slow_mcp_init_nonblocking_and_cancellable(binary: str):
 
 
 def check_unreachable_mcp_error_no_secrets(binary: str):
-    """When an MCP server is not running, return 400 with server name and reason, without leaking headers/credentials."""
+    """When an MCP server is not running, return 400 with server name and reason,
+    without leaking headers/credentials, and without consuming client_message_id or uploads."""
     probe = socket.socket()
     probe.bind(('127.0.0.1', 0))
     dead_port = probe.getsockname()[1]
@@ -456,7 +457,7 @@ def check_unreachable_mcp_error_no_secrets(binary: str):
     secret_token = 'SECRET_MCP_HEADER_TOKEN_9481'
     secret_env = 'SECRET_MCP_ENV_VAL_7312'
 
-    with ScriptedProvider(lambda b, i: 'SHOULD_NOT_RUN') as peer, Fixture(enabled=('read_file',)) as fx:
+    with ScriptedProvider(lambda b, i: 'RESEND_AFTER_FIX_OK') as peer, Fixture(enabled=('read_file',)) as fx:
         write_provider_config(fx, peer)
         write_mcp_json(fx, {
             'greeter': {
@@ -472,9 +473,26 @@ def check_unreachable_mcp_error_no_secrets(binary: str):
             fx, binary, ['--yolo', '--no-projects'], auth=True,
         )
         try:
-            with send_turn(server, 'Call dead MCP', agent='mcp-agent', token=fx.token) as (_, resp):
-                status = resp.status
-                raw = resp.read().decode('utf-8', errors='replace')
+            same_cid = 'mcp-retry-' + secrets.token_hex(6)
+            req_body = json.dumps({
+                'stream': True,
+                'include_server_tools': True,
+                'agent': 'mcp-agent',
+                'client_message_id': same_cid,
+                'input': [{'type': 'message', 'role': 'user', 'content': 'Call dead MCP', 'client_message_id': same_cid}],
+            }).encode()
+            headers = {
+                'Authorization': f'Bearer {fx.token}',
+                'Content-Type': 'application/json',
+                'Idempotency-Key': same_cid,
+                'X-Term-LLM-UI-Version': '1',
+            }
+            req = urllib.request.Request(f'{server.url}/v1/responses', data=req_body, method='POST', headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    status, raw = resp.status, resp.read().decode('utf-8', errors='replace')
+            except urllib.error.HTTPError as exc:
+                status, raw = exc.code, exc.read().decode('utf-8', errors='replace')
             assert status == 400, (status, raw)
             body = json.loads(raw)
             err = body.get('error', {})
@@ -488,6 +506,94 @@ def check_unreachable_mcp_error_no_secrets(binary: str):
             assert secret_env not in raw, f'secret env leaked: {raw}'
             assert 'Authorization' not in raw, f'header name leaked: {raw}'
             assert peer.requests == [], f'provider called despite failed MCP startup: {peer.requests}'
+
+            # Fix config and resend with the EXACT SAME client_message_id and Idempotency-Key -> 200 OK!
+            write_mcp_json(fx, {})
+            req2 = urllib.request.Request(f'{server.url}/v1/responses', data=req_body, method='POST', headers=headers)
+            with urllib.request.urlopen(req2, timeout=15) as resp2:
+                assert resp2.status == 200, resp2.status
+                evs2 = sse_dicts(resp2)
+            assert any(e['type'] == 'response.completed' for e in evs2), evs2
+            assert 'RESEND_AFTER_FIX_OK' in text_of(evs2), evs2
+        finally:
+            stop_proc(proc, log_file)
+
+    # Also verify an attached upload survives a failed MCP start and succeeds on retry with the same IDs.
+    with ScriptedProvider(lambda b, i: 'UPLOAD_RETRY_OK') as peer, Fixture(enabled=('read_file',)) as fx:
+        data_dir = Path(fx.env['XDG_DATA_HOME']) / 'term-llm'
+        data_dir.mkdir(parents=True, exist_ok=True)
+        fx.config.write_text(
+            f'default_provider: ollama\n'
+            f'provider_discovery: config\n'
+            f'sessions:\n'
+            f'  enabled: true\n'
+            f'  path: {data_dir / "sessions.db"}\n'
+            f'providers:\n'
+            f'  ollama:\n'
+            f'    type: openai_compatible\n'
+            f'    model: test-model\n'
+            f'    base_url: {peer.url}/v1\n'
+            f'    api_key: fixture-key\n',
+            encoding='utf-8',
+        )
+        write_mcp_json(fx, {'greeter': {'type': 'http', 'url': f'http://127.0.0.1:{dead_port}/mcp'}})
+        install_mcp_agent(fx, 'mcp-agent')
+        proc, log_file, server = launch_unpinned(
+            fx, binary, ['--agent', 'mcp-agent', '--approval', 'prompt', '--no-projects'], auth=True,
+        )
+        try:
+            up_req = urllib.request.Request(
+                f'{server.url}/uploads',
+                data=b'ATTACHMENT_SURVIVES_MCP_400',
+                method='POST',
+                headers={
+                    'Authorization': f'Bearer {fx.token}',
+                    'Content-Type': 'text/plain',
+                    'X-Term-LLM-Upload-Filename': 'note.txt',
+                },
+            )
+            try:
+                with urllib.request.urlopen(up_req, timeout=10) as uresp:
+                    upload_id = json.loads(uresp.read().decode())['upload_id']
+            except urllib.error.HTTPError as exc:
+                # Go does not mount /uploads without --uploads; only assert when /uploads is available.
+                assert exc.code in (404, 405), (exc.code, exc.read())
+                return
+            cid = 'mcp-upl-' + secrets.token_hex(6)
+            req_body = json.dumps({
+                'stream': True,
+                'include_server_tools': True,
+                'agent': 'mcp-agent',
+                'client_message_id': cid,
+                'input': [{
+                    'type': 'message', 'role': 'user', 'client_message_id': cid,
+                    'content': [
+                        {'type': 'input_upload', 'upload_id': upload_id},
+                        {'type': 'input_text', 'text': 'Inspect attachment'},
+                    ],
+                }],
+            }).encode()
+            headers = {
+                'Authorization': f'Bearer {fx.token}',
+                'Content-Type': 'application/json',
+                'Idempotency-Key': cid,
+                'X-Term-LLM-UI-Version': '1',
+            }
+            r1 = urllib.request.Request(f'{server.url}/v1/responses', data=req_body, method='POST', headers=headers)
+            try:
+                with urllib.request.urlopen(r1, timeout=15) as resp1:
+                    s1 = resp1.status
+            except urllib.error.HTTPError as exc:
+                s1 = exc.code
+            assert s1 == 400, s1
+
+            write_mcp_json(fx, {})
+            r2 = urllib.request.Request(f'{server.url}/v1/responses', data=req_body, method='POST', headers=headers)
+            with urllib.request.urlopen(r2, timeout=15) as resp2:
+                assert resp2.status == 200, resp2.status
+                evs = sse_dicts(resp2)
+            assert any(e['type'] == 'response.completed' for e in evs), evs
+            assert 'ATTACHMENT_SURVIVES_MCP_400' in json.dumps(peer.requests[-1]), peer.requests[-1]
         finally:
             stop_proc(proc, log_file)
 
