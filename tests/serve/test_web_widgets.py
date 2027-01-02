@@ -2,6 +2,7 @@
 """Widgets: --enable-widgets, --disable-widgets, --widgets-dir, /widgets/ proxying ($PORT & $SOCKET), and /admin/widgets/*."""
 
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,12 @@ import socket
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
+import urllib.request
 
-from web_fixture import setup
+from web_fixture import Web, setup
 
 
 WIDGET_SERVER_PY = r'''
@@ -21,8 +25,13 @@ import os
 import socket
 import socketserver
 import sys
+import time
+import urllib.parse
+import urllib.request
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
         pass
 
@@ -42,6 +51,77 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(raw)
+            return
+        if self.path == "/cookies":
+            raw = b"cookies-ok"
+            self.send_response(200)
+            self.send_header("Set-Cookie", "a=1; Path=/")
+            self.send_header("Set-Cookie", "b=2; HttpOnly")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+            return
+        if self.path == "/slow":
+            time.sleep(2.0)
+            raw = b"slow-ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+            return
+        if self.path == "/sse":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            for i in range(5):
+                try:
+                    self.wfile.write(f"data: {i}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    return
+                time.sleep(0.6)
+            return
+        if self.path == "/big":
+            total = 20 * 1024 * 1024
+            chunk = b"x" * (256 * 1024)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            if self.command != "HEAD":
+                rem = total
+                while rem > 0:
+                    part = chunk if rem >= len(chunk) else chunk[:rem]
+                    self.wfile.write(part)
+                    rem -= len(part)
+            return
+        if self.path.startswith("/callback?"):
+            qs = urllib.parse.parse_qs(self.path.split("?", 1)[1])
+            url = qs["url"][0]
+            tok = qs["tok"][0]
+            r = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+            try:
+                with urllib.request.urlopen(r, timeout=5) as resp:
+                    raw = f"cb {resp.status}".encode("utf-8")
+            except Exception as e:
+                raw = f"err {e}".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if self.path == "/biglen":
+            self.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\nConnection: close\r\n\r\nhi")
+            self.close_connection = True
+            return
+        if self.path == "/badchunk":
+            self.connection.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffff\r\nabc")
+            self.close_connection = True
             return
         payload = {
             "method": self.command,
@@ -75,9 +155,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_PATCH = _handle
     do_DELETE = _handle
     do_HEAD = _handle
+    do_OPTIONS = _handle
 
 
-class UnixHTTPServer(socketserver.UnixStreamServer):
+class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
     def get_request(self):
         req, _ = super().get_request()
         return req, ("unix", 0)
@@ -85,6 +168,10 @@ class UnixHTTPServer(socketserver.UnixStreamServer):
 
 mode = sys.argv[1]
 target = sys.argv[2]
+if mode == "slowport":
+    time.sleep(0.8)
+    mode = "port"
+print(f"WIDGET_STDOUT_READY:{os.environ.get('TERM_LLM_WIDGET_ID', '')}", flush=True)
 if mode == "port":
     server = http.server.ThreadingHTTPServer(("127.0.0.1", int(target)), Handler)
     server.serve_forever()
@@ -133,14 +220,19 @@ def stop_server(proc):
     return proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
 
 
-def req(port: int, method: str, path: str, body: bytes = b"", headers: dict | None = None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+def req_raw(port: int, method: str, path: str, body: bytes = b"", headers: dict | None = None, timeout: float = 20):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request(method, path, body, headers or {})
         resp = conn.getresponse()
-        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        return resp.status, resp.headers, resp.read()
     finally:
         conn.close()
+
+
+def req(port: int, method: str, path: str, body: bytes = b"", headers: dict | None = None, timeout: float = 20):
+    st, msg, raw = req_raw(port, method, path, body, headers, timeout=timeout)
+    return st, {k.lower(): v for k, v in msg.items()}, raw
 
 
 def write_widget(widgets_dir: Path, widget_id: str, yaml_text: str):
@@ -216,6 +308,12 @@ def main():
             "crasher",
             f'title: Crasher\ncommand: ["{py}", "-c", "import sys; sys.exit(1)", "$PORT"]\n',
         )
+        # Widget that takes ~0.8s to start (tests non-blocking startup & shared startup wait)
+        write_widget(
+            widgets_dir,
+            "slow-start",
+            f'title: Slow Start\ncommand: ["{py}", "{script}", "slowport", "$PORT"]\n',
+        )
         # Directory without widget.yaml (silently skipped, no load error)
         (widgets_dir / "ignored-dir").mkdir()
 
@@ -275,7 +373,7 @@ def main():
             assert "no-store" in hdrs.get("cache-control", ""), hdrs
             status_data = json.loads(body)
             by_mount = {w["mount"]: w for w in status_data["widgets"]}
-            assert set(by_mount.keys()) == {"echo-port", "beta-sock", "crasher"}, by_mount
+            assert set(by_mount.keys()) == {"echo-port", "beta-sock", "crasher", "slow-start"}, by_mount
             assert by_mount["echo-port"]["id"] == "alpha"
             assert by_mount["echo-port"]["title"] == "Alpha Port"
             assert by_mount["echo-port"]["description"] == "Port echo widget"
@@ -351,6 +449,92 @@ def main():
 
             st, hdrs, body = req(port, "GET", "/ui/widgets/echo-port/binary", headers=auth)
             assert st == 200 and body == bytes([0, 1, 2, 3, 255, 128, 42]), (st, body)
+
+            # Case 5: Raw query strings with spaces/flag-only params pass through unchanged
+            st, _, body = req(port, "GET", "/ui/widgets/echo-port/?a=%20b&c", headers=auth)
+            assert st == 200 and json.loads(body)["path"] == "/?a=%20b&c", (st, body)
+
+            # Case 6: Repeated Set-Cookie headers are preserved and no X-Frame-Options: DENY is injected
+            st, msg, body = req_raw(port, "GET", "/ui/widgets/echo-port/cookies", headers=auth)
+            assert st == 200 and body == b"cookies-ok", (st, body)
+            cookies = msg.get_all("Set-Cookie") or []
+            assert cookies == ["a=1; Path=/", "b=2; HttpOnly"], f"repeated Set-Cookie lost: {cookies!r}"
+            assert msg.get("X-Frame-Options") is None, f"unexpected X-Frame-Options: {msg.get('X-Frame-Options')!r}"
+
+            # Case 7: OPTIONS passes through and X-Forwarded-For is set
+            st, _, body = req(port, "OPTIONS", "/ui/widgets/echo-port/preflight", headers=auth)
+            assert st == 200, (st, body)
+            opt_echo = json.loads(body)
+            assert opt_echo["method"] == "OPTIONS", opt_echo
+            assert opt_echo["headers"].get("x-forwarded-for"), opt_echo["headers"]
+
+            # Case 1: Overflowing Content-Length and chunk length must never crash server
+            st, _, body = req(port, "GET", "/ui/widgets/echo-port/biglen", headers=auth)
+            assert st == 502, f"biglen -> {st}, want 502 ({body!r})"
+            try:
+                st, _, body = req(port, "GET", "/ui/widgets/echo-port/badchunk", headers=auth)
+                assert st == 502, f"badchunk -> {st}, want 502 ({body!r})"
+            except (http.client.IncompleteRead, http.client.HTTPException, OSError):
+                pass
+            # Server must still be alive and healthy after malformed widget replies
+            st, _, _ = req(port, "GET", "/ui/v1/sessions", headers=auth)
+            assert st == 200, f"server unhealthy after badchunk: {st}"
+            st, _, body = req(port, "GET", "/ui/widgets/echo-port/after-bad", headers=auth)
+            assert st == 200 and json.loads(body)["path"] == "/after-bad", (st, body)
+
+            # Case 2: Non-blocking concurrency (slow request, callback into server, shared slow startup)
+            slow_res = {}
+            def run_slow_widget():
+                slow_res["res"] = req(port, "GET", "/ui/widgets/echo-port/slow", headers=auth)
+            t_slow = threading.Thread(target=run_slow_widget)
+            t_slow.start()
+            time.sleep(0.15)
+            t0 = time.monotonic()
+            st_s, _, _ = req(port, "GET", "/ui/v1/sessions", headers=auth)
+            st_w, _, _ = req(port, "GET", "/ui/widgets/echo-port/fast-during-slow", headers=auth)
+            dt = time.monotonic() - t0
+            assert st_s == 200 and st_w == 200 and dt < 1.2, (st_s, st_w, dt)
+            t_slow.join(timeout=10)
+            assert not t_slow.is_alive() and slow_res["res"][0] == 200 and slow_res["res"][2] == b"slow-ok", slow_res
+
+            cb_qs = urllib.parse.urlencode({"url": f"http://127.0.0.1:{port}/ui/v1/sessions", "tok": token})
+            st, _, body = req(port, "GET", f"/ui/widgets/echo-port/callback?{cb_qs}", headers=auth)
+            assert st == 200 and body == b"cb 200", f"widget callback failed: {st} {body!r}"
+
+            # Two concurrent requests to a slow-starting widget share one startup and don't block /v1/sessions
+            ss_res = {}
+            def run_ss(key: str):
+                ss_res[key] = req(port, "GET", f"/ui/widgets/slow-start/{key}", headers=auth)
+            t_ss1 = threading.Thread(target=run_ss, args=("one",))
+            t_ss2 = threading.Thread(target=run_ss, args=("two",))
+            t_ss1.start()
+            time.sleep(0.05)
+            t_ss2.start()
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            st_s, _, _ = req(port, "GET", "/ui/v1/sessions", headers=auth)
+            dt = time.monotonic() - t0
+            assert st_s == 200 and dt < 0.6, f"/v1/sessions blocked during widget start: {st_s} ({dt:.2f}s)"
+            t_ss1.join(timeout=10)
+            t_ss2.join(timeout=10)
+            assert ss_res["one"][0] == 200 and ss_res["two"][0] == 200, ss_res
+            assert json.loads(ss_res["one"][2])["pid"] == json.loads(ss_res["two"][2])["pid"], "duplicate widget start"
+
+            # Case 3: Streaming SSE arrives immediately & 20 MiB response streams cleanly
+            t0 = time.monotonic()
+            sse_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                sse_conn.request("GET", "/ui/widgets/echo-port/sse", headers=auth)
+                sse_resp = sse_conn.getresponse()
+                assert sse_resp.status == 200, sse_resp.status
+                first_line = sse_resp.readline()
+                first_dt = time.monotonic() - t0
+                assert first_line == b"data: 0\n" and first_dt < 1.5, (first_line, first_dt)
+            finally:
+                sse_conn.close()
+
+            st, _, big_body = req(port, "GET", "/ui/widgets/echo-port/big", headers=auth)
+            assert st == 200 and len(big_body) == 20 * 1024 * 1024, (st, len(big_body))
 
             # Status now shows echo-port running with its port
             st, _, body = req(port, "GET", "/ui/admin/widgets/status", headers=auth)
@@ -470,6 +654,7 @@ def main():
         finally:
             out = stop_server(proc)
         assert "--enable-widgets is deprecated" in out, f"missing deprecation warning in stderr: {out!r}"
+        assert "WIDGET_STDOUT_READY:alpha" in out, f"widget stdout missing from server stderr: {out!r}"
 
         # 2. --disable-widgets disables widget routes
         proc2, port2 = start_server(
@@ -514,6 +699,96 @@ def main():
             req(port3, "POST", "/ui/admin/widgets/stop", headers=auth)
         finally:
             stop_server(proc3)
+
+        # 4. Case 4: GET and POST to a widget succeed during a blocked running chat turn
+        turn_started = threading.Event()
+        turn_release = threading.Event()
+
+        class SlowLLMHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                c1 = json.dumps({
+                    "id": "chatcmpl-widget-turn",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Working... "}, "finish_reason": None}],
+                })
+                self.wfile.write(f"data: {c1}\n\n".encode())
+                self.wfile.flush()
+                turn_started.set()
+                turn_release.wait(timeout=10)
+                c2 = json.dumps({
+                    "id": "chatcmpl-widget-turn",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "done."}, "finish_reason": "stop"}],
+                })
+                self.wfile.write(f"data: {c2}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        llm_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowLLMHandler)
+        llm_port = llm_srv.server_address[1]
+        threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+        try:
+            w_turn = Web(
+                str(binary),
+                "--token",
+                token,
+                "--widgets-dir",
+                str(cfg_widgets),
+                auth=True,
+                base_url=f"http://127.0.0.1:{llm_port}/v1",
+            )
+            with w_turn:
+                turn_res = {}
+                jauth = {**auth, "Content-Type": "application/json"}
+
+                def run_turn():
+                    conn = http.client.HTTPConnection("127.0.0.1", w_turn.port, timeout=15)
+                    try:
+                        conn.request(
+                            "POST",
+                            "/ui/v1/responses",
+                            json.dumps({"input": "Hold turn open", "stream": True, "client_message_id": "c-wturn"}).encode(),
+                            {**jauth, "Accept": "text/event-stream"},
+                        )
+                        r = conn.getresponse()
+                        turn_res["status"] = r.status
+                        turn_res["body"] = r.read()
+                    finally:
+                        conn.close()
+
+                t_turn = threading.Thread(target=run_turn)
+                t_turn.start()
+                assert turn_started.wait(timeout=10), "slow chat turn did not start"
+                try:
+                    st, _, body = req(w_turn.port, "GET", "/ui/widgets/from-cfg/during-turn", headers=auth)
+                    assert st == 200 and json.loads(body)["path"] == "/during-turn", (st, body)
+                    st, _, body = req(
+                        w_turn.port,
+                        "POST",
+                        "/ui/widgets/from-cfg/during-turn-post",
+                        body=b'{"during":"turn"}',
+                        headers={**auth, "Content-Type": "application/json"},
+                    )
+                    assert st == 200, (st, body)
+                    posted = json.loads(body)
+                    assert posted["method"] == "POST" and posted["body"] == '{"during":"turn"}', posted
+                finally:
+                    turn_release.set()
+                t_turn.join(timeout=10)
+                assert not t_turn.is_alive() and turn_res.get("status") == 200, turn_res
+                req(w_turn.port, "POST", "/ui/admin/widgets/stop", headers=auth)
+        finally:
+            llm_srv.shutdown()
+            llm_srv.server_close()
 
     print("ok: web widgets")
 

@@ -1,6 +1,7 @@
 namespace app.serve
 
-// Web widget routes (/widgets, /widgets/<mount>/..., /admin/widgets/*) and directory resolution.
+// Web widget routes (/widgets, /widgets/<mount>/..., /admin/widgets/*) backed by
+// the non-blocking pure-Blood widget worker and streaming HTTP reply handles.
 // Go: internal/app/serve/serve_widgets.go, internal/app/serve/widgetweb/endpoints.go,
 // internal/app/serve/serve_server_config.go.
 
@@ -51,12 +52,6 @@ priv fn request_header_pairs(headers: [Vec<str>]) -> Vec<(str, str)> {
     out
 }
 
-priv fn send_plain(status: u64, message: str, extra_headers: [(str, str)] = []) needs { image.Native } {
-    let hdrs: Vec<(str, str)> = [("Content-Type", "text/plain; charset=utf-8")]
-    for (k, v) in extra_headers { hdrs.push((k.clone(), v.clone())) }
-    send_raw(status, hdrs.view_of(), std.bytes.of_str("$message\n"))
-}
-
 priv fn redirect_location(base_path: str, suffix: str) -> str {
     let clean_base = base_path.clone()
     while clean_base.ends_with("/") {
@@ -65,174 +60,592 @@ priv fn redirect_location(base_path: str, suffix: str) -> str {
     "$clean_base$suffix"
 }
 
+priv fn collapse_double_slashes(path: str) -> str {
+    let out = ""
+    let prev_slash = false
+    for b in std.bytes.of_str(path) {
+        if b == '/' {
+            if !prev_slash { out.push("/") }
+            prev_slash = true
+        } else {
+            prev_slash = false
+            let single: Vec<u8> = [b]
+            out.push(std.text.from_utf8(single) catch { _ => "" })
+        }
+    }
+    out
+}
+
 pub fn is_widget_route(path: str) -> bool {
     path == "/widgets" || path.starts_with("/widgets/") || path.starts_with("/admin/widgets/")
 }
 
-pub fn handle_widgets_route(
-    req: Request,
-    mut mgr: widgets.Manager,
+priv struct WidgetBridge {
+    enabled: bool = false,
+    widgets_dir: str = "",
+    base_path: str = "",
+    listen_host: str = "",
+    token: str = "",
+    worker: Option<widgets.WorkerHandle>,
+    latest_status_json: str = "{\"widgets\":[]}",
+    latest_mount_ids: Vec<(str, str)> = [],
+    active_handles: Vec<u64> = [],
+    streaming_handles: Vec<u64> = [],
+    deferred: Vec<widgets.WidgetEvent> = [],
+    paused_handles: Vec<u64> = [],
+    fast_on: bool = false,
+}
+
+priv fn capture_env_pairs() -> Vec<(str, str)> needs { std.sys.Env } {
+    let env: Vec<(str, str)> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_slice(entry.key.view_of()) catch { _ => continue }
+        let v = std.text.from_utf8_slice(entry.value.view_of()) catch { _ => continue }
+        env.push((move k, move v))
+    }
+    env
+}
+
+pub fn widgets_open(
+    enabled: bool,
+    widgets_dir: str,
     base_path: str,
     listen_host: str,
     token: str,
-) needs { agents.profile.Native, image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, widgets.UnixNet } {
-    if !widgets.is_enabled(mgr) {
-        send(404, "{\"error\":{\"message\":\"Not found\"}}")
-        return
-    }
-
-    let is_widget_app = req.path == "/widgets" || req.path.starts_with("/widgets/")
-    if !widget_authorized(req, token, is_widget_app) {
-        send(401, app.serve.sessions.openai_error("invalid_api_key", "invalid authentication credentials"))
-        return
-    }
-
-    // GET /widgets -> HTML index
-    if req.path == "/widgets" {
-        let html = widgets.render_index(mut mgr)
-        send_raw(200, [("Content-Type", "text/html; charset=utf-8")], std.bytes.of_str(html))
-        return
-    }
-
-    // /widgets/ -> 307 redirect to {base}/widgets
-    if req.path == "/widgets/" {
-        let loc = redirect_location(base_path, "/widgets")
-        send_raw(307, [("Location", loc), ("Content-Type", "text/html; charset=utf-8")], std.bytes.of_str(""))
-        return
-    }
-
-    // /widgets/<mount> or /widgets/<mount>/<rest>
-    if req.path.starts_with("/widgets/") {
-        let rest = req.path[9..]
-        match (try rest.find("/")) {
-            .Err(_) => {
-                if rest.is_empty() {
-                    send_plain(404, "404 page not found")
-                    return
-                }
-                let loc = redirect_location(base_path, "/widgets/$rest/")
-                send_raw(307, [("Location", loc), ("Content-Type", "text/html; charset=utf-8")], std.bytes.of_str(""))
-                return
-            },
-            .Ok(pos) => {
-                let mount = rest[0..pos]
-                if mount.is_empty() {
-                    send_plain(404, "404 page not found")
-                    return
-                }
-                let widget_path = rest[pos..]
-                let raw_body: Vec<u8> = if req.body_b64 {
-                    std.enc.base64_decode_vec(std.bytes.of_str(req.body), std.enc.Base64.Standard) catch {
-                        _ => { send_plain(400, "invalid request body"); return }
-                    }
-                } else {
-                    let out: Vec<u8> = []
-                    for b in std.bytes.of_str(req.body) { out.push(b) }
-                    out
-                }
-                let http_method = if req.head { "HEAD" } else { req.method.clone() }
-                let hdr_pairs = request_header_pairs(req.headers.view_of())
-                match widgets.proxy(mut mgr, mount, http_method, widget_path, req.query, hdr_pairs.view_of(), raw_body.view_of(), listen_host) {
-                    .Ok(resp) => {
-                        send_raw(resp.status, resp.headers.view_of(), resp.body.view_of())
-                    },
-                    .Err((code, msg)) => {
-                        send_plain(code, msg)
-                    },
-                }
-                return
+) -> Result<u64, str>
+needs { agents.profile.Native, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.os.Libc, widgets.UnixNet } {
+    if !enabled {
+        let bridge = WidgetBridge {
+            enabled: false,
+            widgets_dir: "",
+            base_path: base_path.clone(),
+            listen_host: listen_host.clone(),
+            token: token.clone(),
+            worker: .None,
+        }
+        return match std.hot.try_box_new<WidgetBridge>(move bridge) {
+            .Ok(id) => .Ok(id),
+            .Err(b) => {
+                let WidgetBridge { worker, .. } = move b
+                if move worker is .Some(w) { widgets.shutdown_worker(move w) }
+                .Err("cannot allocate widget bridge")
             },
         }
     }
 
-    // GET /admin/widgets/status
-    if req.path == "/admin/widgets/status" {
-        if req.method != "GET" || req.head {
-            send_plain(405, "method not allowed")
-            return
-        }
-        let body = widgets.status_json(mut mgr)
-        send_raw(200, [("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store")], std.bytes.of_str(body))
-        return
+    let (manifests, errs) = widgets.scan_dir(widgets_dir)
+    let disabled_ids: Vec<str> = []
+    match widgets.read_settings(widgets_dir) {
+        .Ok(s) => { disabled_ids = s.disabled },
+        .Err(e) => { errs.push("settings: $e") },
     }
+    let mount_ids: Vec<(str, str)> = []
+    for mf in manifests { mount_ids.push((mf.mount.clone(), mf.id.clone())) }
+    let base_env = capture_env_pairs()
+    let wh = widgets.spawn_worker(widgets_dir.clone(), base_path.clone(), base_env, manifests, errs, disabled_ids)?
 
-    // POST /admin/widgets/reload
-    if req.path == "/admin/widgets/reload" {
-        if req.method != "POST" {
-            send_plain(405, "method not allowed")
-            return
+    let bridge = WidgetBridge {
+        enabled: true,
+        widgets_dir: widgets_dir.clone(),
+        base_path: base_path.clone(),
+        listen_host: listen_host.clone(),
+        token: token.clone(),
+        worker: .Some(move wh),
+        latest_mount_ids: move mount_ids,
+    }
+    match std.hot.try_box_new<WidgetBridge>(move bridge) {
+        .Ok(id) => .Ok(id),
+        .Err(b) => {
+            let WidgetBridge { worker, .. } = move b
+            if move worker is .Some(w) { widgets.shutdown_worker(move w) }
+            .Err("cannot allocate widget bridge")
+        },
+    }
+}
+
+pub fn widgets_close(box_id: u64) {
+    if box_id == 0 { return }
+    if std.hot.try_box_into_inner<WidgetBridge>(box_id) is .Some(b) {
+        let WidgetBridge { worker, .. } = move b
+        if move worker is .Some(w) {
+            widgets.shutdown_worker(move w)
         }
-        let errs = widgets.reload(mut mgr)
-        let ok = errs.is_empty()
-        let out = "{\"ok\":$ok"
-        if !errs.is_empty() {
-            out.push(",\"errors\":[")
-            let i: u64 = 0
-            while i < errs.len() {
-                if i > 0 { out.push(",") }
-                out.push(std.json.encode(errs[i]))
-                i += 1
+    }
+}
+
+priv fn add_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for x in xs { if x == v { return } }
+    xs.push(v)
+}
+
+priv fn remove_u64(mut xs: Vec<u64>, v: u64) {
+    let next: Vec<u64> = []
+    for x in xs { if x != v { next.push(x) } }
+    xs = move next
+}
+
+priv fn has_u64(xs: [u64], v: u64) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+priv fn send_handle_reply(handle: u64, status: u64, headers_wire: [u8], body: [u8]) needs { image.Native } {
+    let _ = image.Native.web_run_reply(handle, 10000 + status, headers_wire, body)
+}
+
+priv fn send_handle_plain(handle: u64, status: u64, message: str, extra: [(str, str)] = []) needs { image.Native } {
+    let hdrs: Vec<(str, str)> = [("Content-Type", "text/plain; charset=utf-8")]
+    for (k, v) in extra { hdrs.push((k.clone(), v.clone())) }
+    let wire = widgets.format_headers_wire(hdrs.view_of())
+    send_handle_reply(handle, status, wire.view_of(), std.bytes.of_str("$message\n"))
+}
+
+priv fn send_handle_json(handle: u64, status: u64, body: str) needs { image.Native } {
+    let wire = widgets.format_headers_wire([("Content-Type", "application/json; charset=utf-8")])
+    send_handle_reply(handle, status, wire.view_of(), std.bytes.of_str(body))
+}
+
+priv fn set_fast_tick(mut b: WidgetBridge, on: bool) needs { image.Native } {
+    if b.fast_on == on { return }
+    let ctl = std.bytes.Bytes.zeroed(1)
+    let _ = image.Native.web_run_ctl(if on { 6 } else { 7 }, mut ctl.slice_mut(0, 1))
+    b.fast_on = on
+}
+
+priv fn notify_client_gone(mut b: WidgetBridge, handle: u64) {
+    remove_u64(mut b.active_handles, handle)
+    remove_u64(mut b.streaming_handles, handle)
+    remove_u64(mut b.paused_handles, handle)
+    if b.worker is .Some(w) {
+        let _ = w.cmd_tx.try_send(.ClientGone { handle })
+    }
+}
+
+priv fn deliver_event(mut b: WidgetBridge, move ev: widgets.WidgetEvent) -> Option<widgets.WidgetEvent>
+needs { image.Native } {
+    match move ev {
+        .Reply { handle, status, headers_wire, body } => {
+            let _ = image.Native.web_run_reply(handle, 10000 + status, headers_wire.view_of(), body.view_of())
+            remove_u64(mut b.active_handles, handle)
+            remove_u64(mut b.streaming_handles, handle)
+            remove_u64(mut b.paused_handles, handle)
+            .None
+        },
+        .StreamStart { handle, status, headers_wire } => {
+            let rc = image.Native.web_run_reply(handle, 20000 + status, headers_wire.view_of(), [])
+            if rc == 0 {
+                notify_client_gone(mut b, handle)
+            } else {
+                add_unique_u64(mut b.streaming_handles, handle)
             }
-            out.push("]")
+            .None
+        },
+        .StreamChunk { handle, data } => {
+            if !has_u64(b.streaming_handles.view_of(), handle) {
+                return .None
+            }
+            let rc = image.Native.web_run_sse(handle, 1, data.view_of())
+            if rc == 0 {
+                notify_client_gone(mut b, handle)
+                return .None
+            }
+            if rc == 2 {
+                // Outbox backpressure: pause upstream reads and retry this chunk on next tick
+                if !has_u64(b.paused_handles.view_of(), handle) {
+                    add_unique_u64(mut b.paused_handles, handle)
+                    if b.worker is .Some(w) {
+                        let _ = w.cmd_tx.try_send(.Backpressure { handle, paused: true })
+                    }
+                }
+                return .Some(.StreamChunk { handle, data: move data })
+            }
+            .None
+        },
+        .StreamEnd { handle } => {
+            let _ = image.Native.web_run_sse(handle, 2, [])
+            remove_u64(mut b.active_handles, handle)
+            remove_u64(mut b.streaming_handles, handle)
+            remove_u64(mut b.paused_handles, handle)
+            .None
+        },
+        .StreamAbort { handle } => {
+            let _ = image.Native.web_run_sse(handle, 3, [])
+            remove_u64(mut b.active_handles, handle)
+            remove_u64(mut b.streaming_handles, handle)
+            remove_u64(mut b.paused_handles, handle)
+            .None
+        },
+    }
+}
+
+pub fn widgets_pump(box_id: u64) needs { image.Native } {
+    if box_id == 0 { return }
+    let _ = std.hot.try_with_box_mut<WidgetBridge, ()>(box_id, |mut b| {
+        if !b.enabled { return }
+        if !b.active_handles.is_empty() {
+            let ctl = std.bytes.Bytes.zeroed(1)
+            let _ = image.Native.web_run_ctl(5, mut ctl.slice_mut(0, 1))
         }
-        out.push("}")
-        send(200, out)
+
+        // 1. Retry deferred backpressured chunks first
+        if !b.deferred.is_empty() {
+            let prev = std.mem.replace<Vec<widgets.WidgetEvent>>(mut b.deferred, [])
+            let next: Vec<widgets.WidgetEvent> = []
+            for ev in move prev {
+                if deliver_event(mut b, move ev) is .Some(retry) {
+                    next.push(move retry)
+                }
+            }
+            b.deferred = move next
+            // Unpause handles that have no remaining deferred events
+            let still_paused: Vec<u64> = []
+            for ph in b.paused_handles {
+                let has_def = false
+                for ev in b.deferred {
+                    let h = match ev {
+                        .Reply { handle, .. } => handle,
+                        .StreamStart { handle, .. } => handle,
+                        .StreamChunk { handle, .. } => handle,
+                        .StreamEnd { handle } => handle,
+                        .StreamAbort { handle } => handle,
+                    }
+                    if h == ph { has_def = true; break }
+                }
+                if has_def {
+                    still_paused.push(ph)
+                } else if b.worker is .Some(w) {
+                    let _ = w.cmd_tx.try_send(.Backpressure { handle: ph, paused: false })
+                }
+            }
+            b.paused_handles = move still_paused
+        }
+
+        // 2. Drain worker outputs without blocking
+        let drained: Vec<widgets.WorkerOutput> = []
+        if b.worker is .Some(w) {
+            for _ in 0..256 {
+                match w.out_rx.try_recv() {
+                    .Ok(item) => drained.push(move item),
+                    .Err(_) => break,
+                }
+            }
+        }
+        for item in move drained {
+            match move item {
+                .Snapshot { status_json, mount_ids } => {
+                    b.latest_status_json = move status_json
+                    b.latest_mount_ids = move mount_ids
+                },
+                .Event(ev) => {
+                    let ev_handle = match ev {
+                        .Reply { handle, .. } => handle,
+                        .StreamStart { handle, .. } => handle,
+                        .StreamChunk { handle, .. } => handle,
+                        .StreamEnd { handle } => handle,
+                        .StreamAbort { handle } => handle,
+                    }
+                    // Preserve strict per-handle ordering when that handle already has deferred events
+                    let queued_behind = false
+                    for d in b.deferred {
+                        let dh = match d {
+                            .Reply { handle, .. } => handle,
+                            .StreamStart { handle, .. } => handle,
+                            .StreamChunk { handle, .. } => handle,
+                            .StreamEnd { handle } => handle,
+                            .StreamAbort { handle } => handle,
+                        }
+                        if dh == ev_handle { queued_behind = true; break }
+                    }
+                    if queued_behind {
+                        b.deferred.push(move ev)
+                    } else if deliver_event(mut b, move ev) is .Some(retry) {
+                        b.deferred.push(move retry)
+                    }
+                },
+            }
+        }
+
+        // 3. Probe liveness on active streaming handles so browser disconnect closes upstream quickly
+        let gone: Vec<u64> = []
+        for sh in b.streaming_handles {
+            if image.Native.web_run_sse(sh, 1, []) == 0 {
+                gone.push(sh)
+            }
+        }
+        for gh in gone {
+            notify_client_gone(mut b, gh)
+        }
+
+        // 4. Keep 10ms fast timer active only while widget requests are in flight
+        set_fast_tick(mut b, !b.active_handles.is_empty())
+    })
+}
+
+pub fn widgets_status_cached(box_id: u64) -> str {
+    if box_id == 0 { return "{\"widgets\":[]}" }
+    std.hot.try_with_box<WidgetBridge, str>(box_id, |b| {
+        if !b.enabled { "{\"widgets\":[]}" } else { b.latest_status_json.clone() }
+    }) ?? "{\"widgets\":[]}"
+}
+
+priv fn claim_pending_handle() -> u64 needs { image.Native } {
+    let ctl = std.bytes.Bytes.zeroed(1)
+    image.Native.web_run_ctl(0, mut ctl.slice_mut(0, 1))
+}
+
+// Dispatches any widget route on an already-claimed handle (works BOTH on main.blood
+// AND inside sessions/recover.blood during a running chat turn!).
+pub fn widgets_dispatch_async(req: Request, handle: u64, box_id: u64) needs { image.Native } {
+    if handle == 0 { return }
+    if box_id == 0 {
+        send_handle_json(handle, 404, "{\"error\":{\"message\":\"Not found\"}}")
         return
     }
-
-    // POST /admin/widgets/stop
-    if req.path == "/admin/widgets/stop" {
-        if req.method != "POST" {
-            send_plain(405, "method not allowed")
+    let _ = std.hot.try_with_box_mut<WidgetBridge, ()>(box_id, |mut b| {
+        if !b.enabled {
+            send_handle_json(handle, 404, "{\"error\":{\"message\":\"Not found\"}}")
             return
         }
-        widgets.stop_all(mut mgr)
-        send(200, "{\"ok\":true}")
+        let is_widget_app = req.path == "/widgets" || req.path.starts_with("/widgets/")
+        if !widget_authorized(req, b.token, is_widget_app) {
+            send_handle_json(handle, 401, app.serve.sessions.openai_error("invalid_api_key", "invalid authentication credentials"))
+            return
+        }
+
+        if req.path == "/widgets" {
+            add_unique_u64(mut b.active_handles, handle)
+            if b.worker is .Some(w) { let _ = w.cmd_tx.try_send(.Index { handle }) }
+            set_fast_tick(mut b, true)
+            return
+        }
+
+        if req.path == "/widgets/" {
+            let loc = redirect_location(b.base_path, "/widgets")
+            let wire = widgets.format_headers_wire([("Location", loc), ("Content-Type", "text/html; charset=utf-8")])
+            send_handle_reply(handle, 307, wire.view_of(), [])
+            return
+        }
+
+        if req.path.starts_with("/widgets/") {
+            // Match Go http.ServeMux double-slash canonical redirect (/a//b -> 307 /a/b)
+            if req.path.contains("//") {
+                let clean = collapse_double_slashes(req.path)
+                let loc = redirect_location(b.base_path, clean)
+                let wire = widgets.format_headers_wire([("Location", loc.clone()), ("Content-Type", "text/html; charset=utf-8")])
+                send_handle_reply(handle, 307, wire.view_of(), std.bytes.of_str("<a href=\"$loc\">Temporary Redirect</a>.\n\n"))
+                return
+            }
+            let rest = req.path[9..]
+            match (try rest.find("/")) {
+                .Err(_) => {
+                    if rest.is_empty() {
+                        send_handle_plain(handle, 404, "404 page not found")
+                        return
+                    }
+                    let loc = redirect_location(b.base_path, "/widgets/$rest/")
+                    let wire = widgets.format_headers_wire([("Location", loc), ("Content-Type", "text/html; charset=utf-8")])
+                    send_handle_reply(handle, 307, wire.view_of(), [])
+                    return
+                },
+                .Ok(pos) => {
+                    let mount = rest[0..pos]
+                    if mount.is_empty() {
+                        send_handle_plain(handle, 404, "404 page not found")
+                        return
+                    }
+                    let widget_path = rest[pos..]
+                    let raw_body: Vec<u8> = if req.body_b64 {
+                        std.enc.base64_decode_vec(std.bytes.of_str(req.body), std.enc.Base64.Standard) catch {
+                            _ => { send_handle_plain(handle, 400, "invalid request body"); return }
+                        }
+                    } else {
+                        std.bytes.of_str(req.body)
+                    }
+                    let http_method = if req.head { "HEAD" } else { req.method.clone() }
+                    let hdr_pairs = request_header_pairs(req.headers.view_of())
+                    add_unique_u64(mut b.active_handles, handle)
+                    if b.worker is .Some(w) {
+                        let _ = w.cmd_tx.try_send(.Proxy {
+                            handle,
+                            mount: mount.clone(),
+                            method: move http_method,
+                            widget_path: widget_path.clone(),
+                            query: req.query.clone(),
+                            headers: move hdr_pairs,
+                            body: move raw_body,
+                            fallback_host: b.listen_host.clone(),
+                        })
+                    }
+                    set_fast_tick(mut b, true)
+                    return
+                },
+            }
+        }
+
+        if req.path == "/admin/widgets/status" {
+            if req.method != "GET" || req.head {
+                send_handle_plain(handle, 405, "method not allowed")
+                return
+            }
+            add_unique_u64(mut b.active_handles, handle)
+            if b.worker is .Some(w) { let _ = w.cmd_tx.try_send(.AdminStatus { handle }) }
+            set_fast_tick(mut b, true)
+            return
+        }
+
+        if req.path == "/admin/widgets/stop" {
+            if req.method != "POST" {
+                send_handle_plain(handle, 405, "method not allowed")
+                return
+            }
+            add_unique_u64(mut b.active_handles, handle)
+            if b.worker is .Some(w) { let _ = w.cmd_tx.try_send(.AdminStopAll { handle }) }
+            set_fast_tick(mut b, true)
+            return
+        }
+
+        if req.path.starts_with("/admin/widgets/") {
+            let tail = req.path[15..]
+            let .Ok(slash) = (try tail.find("/")) else {
+                send_handle_plain(handle, 404, "404 page not found")
+                return
+            }
+            let mount = tail[0..slash]
+            let action = tail[slash + 1..]
+            if mount.is_empty() || (action != "stop" && action != "enable" && action != "disable") {
+                send_handle_plain(handle, 404, "404 page not found")
+                return
+            }
+            if req.method != "POST" {
+                send_handle_plain(handle, 405, "method not allowed", [("Allow", "POST")])
+                return
+            }
+            if action == "stop" {
+                add_unique_u64(mut b.active_handles, handle)
+                if b.worker is .Some(w) { let _ = w.cmd_tx.try_send(.AdminStopMount { handle, mount: mount.clone() }) }
+                set_fast_tick(mut b, true)
+                return
+            }
+            // enable/disable during an active chat turn is refused with 503 if not on main thread
+            send_handle_plain(handle, 503, "widget settings update unavailable during active run")
+            return
+        }
+
+        send_handle_json(handle, 404, "{\"error\":{\"message\":\"Not found\"}}")
+    })
+}
+
+// Main-thread entry point: handles reload & enable/disable (which need YAML + Fs),
+// and delegates all other widget routes to widgets_dispatch_async.
+pub fn widgets_dispatch_main(req: Request, box_id: u64)
+needs { agents.profile.Native, image.Native, std.sys.Fs, std.sys.FsSys, std.sys.Random } {
+    let handle = claim_pending_handle()
+    if handle == 0 {
+        send(503, "{\"error\":{\"message\":\"Request refused or not supported by this local server\"}}")
+        return
+    }
+    if req.path == "/admin/widgets/reload" {
+        let info = std.hot.try_with_box<WidgetBridge, (bool, str, str)>(box_id, |b| {
+            (b.enabled, b.token.clone(), b.widgets_dir.clone())
+        })
+        let .Some((enabled, tok, wdir)) = info else {
+            send_handle_json(handle, 404, "{\"error\":{\"message\":\"Not found\"}}")
+            return
+        }
+        if !enabled {
+            send_handle_json(handle, 404, "{\"error\":{\"message\":\"Not found\"}}")
+            return
+        }
+        if !widget_authorized(req, tok, false) {
+            send_handle_json(handle, 401, app.serve.sessions.openai_error("invalid_api_key", "invalid authentication credentials"))
+            return
+        }
+        if req.method != "POST" {
+            send_handle_plain(handle, 405, "method not allowed")
+            return
+        }
+        let (manifests, errs) = widgets.scan_dir(wdir)
+        let settings_ok = true
+        let disabled_ids: Vec<str> = []
+        match widgets.read_settings(wdir) {
+            .Ok(s) => { disabled_ids = s.disabled },
+            .Err(e) => {
+                settings_ok = false
+                errs.push("settings: $e")
+            },
+        }
+        let _ = std.hot.try_with_box_mut<WidgetBridge, ()>(box_id, |mut b| {
+            add_unique_u64(mut b.active_handles, handle)
+            if b.worker is .Some(w) {
+                let _ = w.cmd_tx.try_send(.AdminApplyReload {
+                    handle,
+                    manifests: move manifests,
+                    load_errors: move errs,
+                    settings_ok,
+                    disabled_ids: move disabled_ids,
+                })
+            }
+            set_fast_tick(mut b, true)
+        })
         return
     }
 
-    // POST /admin/widgets/<mount>/{stop,enable,disable}
     if req.path.starts_with("/admin/widgets/") {
         let tail = req.path[15..]
-        let .Ok(slash) = (try tail.find("/")) else {
-            send_plain(404, "404 page not found")
-            return
-        }
-        let mount = tail[0..slash]
-        let action = tail[slash + 1..]
-        if mount.is_empty() || (action != "stop" && action != "enable" && action != "disable") {
-            send_plain(404, "404 page not found")
-            return
-        }
-        if req.method != "POST" {
-            send_plain(405, "method not allowed", [("Allow", "POST")])
-            return
-        }
-        let action_res: Result<str, str> = if action == "stop" {
-            match widgets.stop_mount(mut mgr, mount) {
-                .Ok(_) => .Ok(""),
-                .Err(e) => .Err(e),
-            }
-        } else {
-            widgets.set_disabled(mut mgr, mount, action == "disable")
-        }
-        match action_res {
-            .Ok(warning) => {
-                let st = widgets.status(mut mgr)
-                send(200, widgets.encode_action_response(st, warning))
-            },
-            .Err(msg) => {
-                if msg.starts_with("widget not found") {
-                    send_plain(404, msg)
-                } else {
-                    send_plain(500, msg)
+        if (try tail.find("/")) is .Ok(slash) {
+            let mount = tail[0..slash]
+            let action = tail[slash + 1..]
+            if !mount.is_empty() && (action == "enable" || action == "disable") {
+                let info = std.hot.try_with_box<WidgetBridge, (bool, str, str, Option<str>)>(box_id, |b| {
+                    let found_id: Option<str> = .None
+                    for (m, id) in b.latest_mount_ids {
+                        if m == mount { found_id = .Some(id.clone()); break }
+                    }
+                    (b.enabled, b.token.clone(), b.widgets_dir.clone(), move found_id)
+                })
+                let .Some((enabled, tok, wdir, found_id)) = info else {
+                    send_handle_json(handle, 404, "{\"error\":{\"message\":\"Not found\"}}")
+                    return
                 }
-            },
+                if !enabled {
+                    send_handle_json(handle, 404, "{\"error\":{\"message\":\"Not found\"}}")
+                    return
+                }
+                if !widget_authorized(req, tok, false) {
+                    send_handle_json(handle, 401, app.serve.sessions.openai_error("invalid_api_key", "invalid authentication credentials"))
+                    return
+                }
+                if req.method != "POST" {
+                    send_handle_plain(handle, 405, "method not allowed", [("Allow", "POST")])
+                    return
+                }
+                let .Some(widget_id) = found_id else {
+                    send_handle_plain(handle, 404, "widget not found: ${std.json.encode(mount)}")
+                    return
+                }
+                let disabled = action == "disable"
+                let cur = match widgets.read_settings(wdir) {
+                    .Ok(s) => move s,
+                    .Err(e) => { send_handle_plain(handle, 500, e); return },
+                }
+                let next_ids = widgets.with_disabled(cur.disabled.view_of(), widget_id, disabled)
+                if widgets.write_settings(wdir, widgets.Settings { disabled: move next_ids }) is .Err(e) {
+                    send_handle_plain(handle, 500, e)
+                    return
+                }
+                let _ = std.hot.try_with_box_mut<WidgetBridge, ()>(box_id, |mut b| {
+                    add_unique_u64(mut b.active_handles, handle)
+                    if b.worker is .Some(w) {
+                        let _ = w.cmd_tx.try_send(.AdminSetDisabled { handle, mount: mount.clone(), disabled })
+                    }
+                    set_fast_tick(mut b, true)
+                })
+                return
+            }
         }
-        return
     }
 
-    send(404, "{\"error\":{\"message\":\"Not found\"}}")
+    widgets_dispatch_async(req, handle, box_id)
 }
 
 test "widget_authorized enforces cookie and invalid bearer rules" {

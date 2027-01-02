@@ -74,9 +74,40 @@ pub fn display_name(cfg: cmd.CliConfig, name: str) -> str {
     try { std.json.Cursor.new(cfg.provider_json).field(name)?.str_or("display_name","")? } catch { _ => "" }
 }
 
-priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, startup_dir: str, startup_git_root: Result<str, str>, projects_enabled: bool, token: str, base_path: str, listen_host: str, mut widgets_mgr: widgets.Manager, mut runs: app.serve.sessions.Runs) needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, widgets.UnixNet, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
+priv fn open_event_feed(mut feeds: Vec<(u64, u64)>, now: u64) needs { image.Native } {
+    let ctl = std.bytes.Bytes.zeroed(1)
+    let handle = image.Native.web_run_ctl(0, mut ctl.slice_mut(0, 1))
+    if handle == 0 {
+        send(503, "{\"error\":{\"message\":\"Request refused or not supported by this local server\"}}")
+        return
+    }
+    let hdr = std.bytes.of_str("Content-Type: text/event-stream\n")
+    if image.Native.web_run_reply(handle, 20200, hdr, []) != 1 { return }
+    let ready = std.bytes.of_str("id: 0\nevent: ready\ndata: {\"v\":1,\"instance_id\":\"local\",\"latest_sequence\":0,\"heartbeat_ms\":10000,\"replay_limit\":0}\n\n")
+    if image.Native.web_run_sse(handle, 1, ready) == 1 {
+        feeds.push((handle, now))
+    }
+}
+
+priv fn pump_event_feeds(mut feeds: Vec<(u64, u64)>, now: u64) needs { image.Native } {
+    if feeds.is_empty() { return }
+    let next: Vec<(u64, u64)> = []
+    for (h, last_ns) in feeds {
+        if now >= last_ns && now - last_ns >= 10_000_000_000 {
+            if image.Native.web_run_sse(h, 1, std.bytes.of_str(": heartbeat\n\n")) == 1 {
+                next.push((h, now))
+            }
+        } else {
+            next.push((h, last_ns))
+        }
+    }
+    feeds = move next
+}
+
+priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: str, agents_state: app.serve.webagents.ServerAgents, jobs: bool, files_dir: str, web_push: WebPushConfig, startup_dir: str, startup_git_root: Result<str, str>, projects_enabled: bool, token: str, mut event_feeds: Vec<(u64, u64)>, mut runs: app.serve.sessions.Runs) needs { app.memory.SqlNative, classify.transport.Native, agents.profile.Native, mcp.Native, session.Native, config.Yaml, image.Native, render.markdown.Parser, std.sys.Threads, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.os.Libc } {
     if is_widget_route(req.path) {
-        handle_widgets_route(req, mut widgets_mgr, base_path, listen_host, token)
+        widgets_dispatch_main(req, runs.widget_box)
+        widgets_pump(runs.widget_box)
         return
     }
     if req.path.starts_with("/files/") {
@@ -245,7 +276,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
     }
     if req.method == "GET" {
         if req.path == "/v1/health" { send(200,"{\"status\":\"ok\"}"); return }
-        if req.path == "/v1/events" { send(1000,"id: 0\nevent: ready\ndata: {\"v\":1,\"instance_id\":\"local\",\"latest_sequence\":0,\"heartbeat_ms\":10000,\"replay_limit\":0}\n\n"); return }
+        if req.path == "/v1/events" { open_event_feed(mut event_feeds, std.sys.Clock.now()); return }
         if req.path == "/v1/capabilities" && agents_state.pinned.is_some() { send(200,app.serve.uploads.capabilities(projects_enabled)); return }
         if req.path.starts_with("/v1/sessions/") && req.path.ends_with("/skills") {
             let sid = req.path[13..req.path.len() - 7]
@@ -280,7 +311,7 @@ priv fn dispatch(req: Request, name: str, model: str, cfg: cmd.CliConfig, path: 
         }
         let agent = if agents_state.pinned is .Some(p) { p.key.clone() } else { "" }
         let data = if req.path.starts_with("/v1/sessions") || req.path == "/v1/sidebar" {
-            let ws_json = if req.path == "/v1/sessions" && !req.sid.is_empty() { widgets.status_json(mut widgets_mgr) } else { "" }
+            let ws_json = if req.path == "/v1/sessions" && !req.sid.is_empty() { widgets_status_cached(runs.widget_box) } else { "" }
             app.serve.sessions.query(req,.None,runs.approval_default,runs.approval_effective,runs.guardian_available,ws_json)
         } else { agent_read(req.path,name,model,agent,agents_state.pinned.is_some(),runs.display,agents_state.catalog_json,projects_enabled) }
         if !data.is_empty() { send(200,data); return }
@@ -498,17 +529,19 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
         .Ok(value) => move value,
         .Err(e) => return cmd.cli_error(e),
     }
-    let widgets_mgr = if opts.web && !opts.disable_widgets {
-        let wdir = match resolve_widgets_dir(opts.widgets_dir, widgets_cfg_dir) {
+    let listen_host = "${opts.host}:${opts.port}"
+    let widgets_enabled = opts.web && !opts.disable_widgets
+    let widgets_dir = if widgets_enabled {
+        match resolve_widgets_dir(opts.widgets_dir, widgets_cfg_dir) {
             .Ok(v) => move v,
             .Err(e) => return cmd.cli_error(e),
         }
-        widgets.new_manager(wdir, opts.base)
-    } else {
-        widgets.new_disabled()
+    } else { "" }
+    let widget_box = match widgets_open(widgets_enabled, widgets_dir, opts.base, listen_host, token) {
+        .Ok(id) => id,
+        .Err(e) => return cmd.cli_error(e),
     }
-    defer { widgets.close(move widgets_mgr) }
-    let listen_host = "${opts.host}:${opts.port}"
+    defer { widgets_close(widget_box) }
     if image.Native.web_open(std.bytes.of_str(raw), opts.port) != 1 { return cmd.cli_error("cannot start local web listener") }
     if opts.jobs {
         let init = std.bytes.Bytes.zeroed(1)
@@ -561,6 +594,7 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
         projects_enabled,
         web_push_key_id: if web_push.public_key.is_empty() { "" } else { web_push_key_id(web_push.public_key) },
         store_path: store_path.clone(),
+        widget_box,
     }
     defer {
         let sids: Vec<str> = []
@@ -579,22 +613,23 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
             }
         }
     }
-    let idle_ticks: u64 = 0
+    let event_feeds: Vec<(u64, u64)> = []
+    let last_recover_ns = std.sys.Clock.now()
+    let exit_code: u8 = 0
     loop {
         let n = image.Native.web_next(mut buf.slice_mut(0,buf.len()))
-        if n == 0 { return cmd.cli_error("web listener closed") }
+        if n == std.u64.MAX - 1 { break }
+        if n == 0 { exit_code = cmd.cli_error("web listener closed"); break }
+        let now = std.sys.Clock.now()
         // Ordinary requests may keep resetting the transport's idle timer.
-        if opts.web { app.serve.sessions.prune(mut runs,std.sys.Clock.now()) }
+        if opts.web {
+            app.serve.sessions.prune(mut runs, now)
+            pump_event_feeds(mut event_feeds, now)
+        }
         if n == std.u64.MAX {
-            idle_ticks += 1
-            if opts.web {
-                widgets.reap_exited(mut widgets_mgr)
-                if (idle_ticks % 60) == 0 {
-                    widgets.reap_idle(mut widgets_mgr)
-                }
-            }
-            if opts.web && (idle_ticks % 5) == 0 {
+            if opts.web && now >= last_recover_ns && now - last_recover_ns >= 5_000_000_000 {
                 app.serve.sessions.recover_expired_response_runs()
+                last_recover_ns = now
             }
             continue
         }
@@ -633,9 +668,10 @@ pub fn web_main(args: [str], path: str) -> u8 needs { app.memory.SqlNative, clas
             }
         }
         if opts.web || (opts.jobs && req.path.starts_with("/v2/")) {
-            dispatch(req,name,model,cfg,path,agents_state,opts.jobs,files_dir,web_push,startup_dir,startup_git_root,projects_enabled,token,opts.base,listen_host,mut widgets_mgr,mut runs)
+            dispatch(req,name,model,cfg,path,agents_state,opts.jobs,files_dir,web_push,startup_dir,startup_git_root,projects_enabled,token,mut event_feeds,mut runs)
         } else {
             send(404,"{\"error\":{\"message\":\"Not found\"}}")
         }
     }
+    exit_code
 }
