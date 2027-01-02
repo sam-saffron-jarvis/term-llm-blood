@@ -32,26 +32,30 @@ priv fn web_child_plan(name: str, raw_args: str, agent: str, cwd: str) -> app.se
     }
 }
 
-/// Forward one pending child-process approval request (if any) to the browser.
-pub fn web_child_approval(watcher: std.sys.SignalWatcher, mut out: app.ask.Output) -> Result<bool,str>
+/// Forward one pending child-process approval request owned by `host` (if any)
+/// to the browser. Children belonging to other sessions are never read or denied.
+pub fn web_child_approval(watcher: std.sys.SignalWatcher, host: Lifecycle, mut out: app.ask.Output) -> Result<bool,str>
 needs { mcp.Native, image.Native, std.sys.Clock, std.sys.Poll, std.sys.Signals } {
-    let wire = process("approval_next", "", 32 * 1024)?
-    if wire.is_empty() { return .Ok(false) }
-    let pending = std.json.Cursor.new(wire)
-    let id = pending.str_or("id", "") catch { _ => "" }
-    if id.is_empty() { return .Err("Invalid private approval ID") }
-    let allow = false
-    defer { let _ = process("approval_reply", "{\"id\":${std.json.encode(id)},\"allow\":$allow}") }
-    let call = pending.field("call") catch { _ => return .Ok(true) }
-    let name = call.str_or("name", "") catch { _ => "" }
-    let raw = approval_raw(call, "arguments")
-    let agent = pending.str_or("agent", "") catch { _ => "" }
-    let cwd = pending.str_or("cwd", "") catch { _ => "" }
-    if name.is_empty() || agent.is_empty() || cwd.is_empty() { return .Ok(true) }
-    let plan = web_child_plan(name, raw, agent, cwd)
-    let approved = app.serve.webagents.await_approval(watcher, mut out, plan)?
-    if approved && process("approval_live", id).is_ok() { allow = true }
-    .Ok(true)
+    for handle_id in lifecycle_active_handle_ids(host) {
+        let wire = process("approval_next", handle_id, 32 * 1024)?
+        if wire.is_empty() { continue }
+        let pending = std.json.Cursor.new(wire)
+        let id = pending.str_or("id", "") catch { _ => "" }
+        if id.is_empty() { return .Err("Invalid private approval ID") }
+        let allow = false
+        defer { let _ = process("approval_reply", "{\"id\":${std.json.encode(id)},\"allow\":$allow}") }
+        let call = pending.field("call") catch { _ => return .Ok(true) }
+        let name = call.str_or("name", "") catch { _ => "" }
+        let raw = approval_raw(call, "arguments")
+        let agent = pending.str_or("agent", "") catch { _ => "" }
+        let cwd = pending.str_or("cwd", "") catch { _ => "" }
+        if name.is_empty() || agent.is_empty() || cwd.is_empty() { return .Ok(true) }
+        let plan = web_child_plan(name, raw, agent, cwd)
+        let approved = app.serve.webagents.await_approval(watcher, mut out, plan)?
+        if approved && process("approval_live", id).is_ok() { allow = true }
+        return .Ok(true)
+    }
+    .Ok(false)
 }
 
 /// Execute one managed-child lifecycle tool (`spawn_agent`, `wait_agent`,
@@ -69,12 +73,16 @@ needs { mcp.Native, agents.profile.Native, session.Native, image.Native, std.sys
         match app.serve.webagents.round_check(watcher, mut out) {
             .Err(reason) => {
                 lifecycle_bridge_forget(mut host, "web:")
-                lifecycle_stop(mut host, ctx, true)
+                // Match Go's signalStoppedChildren: only explicit parent stop
+                // kills detached children, never a parent inactivity timeout.
+                if reason != "ask timeout: deadline exceeded" {
+                    lifecycle_stop(mut host, ctx, true)
+                }
                 return .Err(move reason)
             },
             .Ok(_) => {},
         }
-        let _ = web_child_approval(watcher, mut out)?
+        let _ = web_child_approval(watcher, host, mut out)?
         let step = lifecycle_bridge_call(watcher, mut host, cfg, ctx, call.name, call.arguments, key, resumed, wall_ms)
         match step {
             .Ok(.Some(receipt)) => return .Ok(llm.mockprovider.ReplayOutput { text: move receipt }),
