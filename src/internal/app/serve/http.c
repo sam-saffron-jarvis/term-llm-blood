@@ -435,7 +435,7 @@ static int selected_bootstrap(const struct evkeyvalq *fields){
 // The embedded client awaits these reads before it can select a session.
 // Projects and author filtering are not advertised by the native web server.
 static int startup_read(const char *path,const char *query,const char *sid){
-    if(!query||!*query)return !strcmp(path,"/v1/capabilities")||!strcmp(path,"/v1/providers");
+    if(!query||!*query)return !strcmp(path,"/v1/capabilities")||!strcmp(path,"/v1/providers")||!strcmp(path,"/v1/sessions");
     return !sid && !strcmp(path,"/v1/sessions") &&
         (!strcmp(query,"filter=sidebar&limit=30&include_archived=0") ||
          !strcmp(query,"filter=sidebar&limit=30&include_archived=1"));
@@ -544,7 +544,7 @@ static void receive(struct evhttp_request *r,void *opaque){
         cmd==EVHTTP_REQ_PATCH?"PATCH":cmd==EVHTTP_REQ_DELETE?"DELETE":cmd==EVHTTP_REQ_PUT?"PUT":"OTHER";
     const char *key=recovery&&!approval?NULL:evhttp_find_header(in,"Idempotency-Key");
     if(key&&!is_session(key))return error_json(r,400);
-    const char *ct=evhttp_find_header(in,"Content-Type"),*rng=evhttp_find_header(in,"Range"),*ck=evhttp_find_header(in,"Cookie"),*ak=evhttp_find_header(in,"x-api-key");
+    const char *ct=evhttp_find_header(in,"Content-Type"),*rng=evhttp_find_header(in,"Range"),*ck=evhttp_find_header(in,"Cookie"),*ak=evhttp_find_header(in,"x-api-key"),*did=evhttp_find_header(in,"X-Term-LLM-Draft-ID");
     if(jobs&&!read&&len&&!completion_json(in))return error_json(r,415);
     struct evkeyvalq fields={0};
     int bootstrap=0;
@@ -567,8 +567,8 @@ static void receive(struct evhttp_request *r,void *opaque){
     char *b64_buf=b64?malloc(4*((len+2)/3)+1):NULL;
     if(b64&&!b64_buf){if(!recovery&&query&&*query)evhttp_clear_headers(&fields);return error_json(r,500);}
     size_t b64_len=b64?(size_t)EVP_EncodeBlock((unsigned char*)b64_buf,(const unsigned char*)body,(int)len):0;
-    json_t *req=valid?json_pack("{s:s,s:s,s:s,s:s%,s:b,s:s,s:s,s:i,s:s,s:s,s:s,s:s,s:s,s:b,s:b}","method",method,"path",path,
-        "query",query?query:"","body",b64?b64_buf:body,b64?b64_len:len,"body_b64",b64,"request_key",key?key:"","sid",sid?sid:"","handle",0,
+    json_t *req=valid?json_pack("{s:s,s:s,s:s,s:s%,s:b,s:s,s:s,s:s,s:i,s:s,s:s,s:s,s:s,s:s,s:b,s:b}","method",method,"path",path,
+        "query",query?query:"","body",b64?b64_buf:body,b64?b64_len:len,"body_b64",b64,"request_key",key?key:"","sid",sid?sid:"","draft_id",did?did:"","handle",0,
         "selected_owner",selected_owner,"content_type",ct?ct:"","range",rng?rng:"","cookie",ck?ck:"","api_key",ak?ak:"","auth_ok",auth,"head",cmd==EVHTTP_REQ_HEAD):NULL;
     free(b64_buf);
     if(!recovery&&query&&*query)evhttp_clear_headers(&fields);

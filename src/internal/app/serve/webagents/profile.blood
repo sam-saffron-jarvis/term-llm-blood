@@ -20,6 +20,7 @@ pub struct Profile {
     queue: bool = false,
     wait: bool = false,
     policy: app.serve.childlifecycle.ProfilePolicy = app.serve.childlifecycle.ProfilePolicy {},
+    skill_run: agents.profile.SkillRun = agents.profile.SkillRun {},
 }
 
 // Reuse the installed CLI registry projection from the already parsed YAML
@@ -116,7 +117,7 @@ needs { agents.profile.Native, std.sys.Env } {
 }
 
 pub fn profile_resolve(source: cmd.CliConfig, selector: str, provider_selector: str, pinned: bool = true) -> Result<Profile,str>
-needs { agents.profile.Native, std.sys.Env } {
+needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } {
     // Reject directory selectors before the CLI lookup can interpret them.
     if !agents.registry_name(selector) { return .Err("serve web requires a named installed or built-in agent") }
     let cfg = config.config_command(source,"chat")
@@ -141,7 +142,7 @@ needs { agents.profile.Native, std.sys.Env } {
 }
 
 priv fn profile_project_general(cfg: cmd.CliConfig, source: agents.profile.AgentProfile, provider_selector: str) -> Result<Profile,str>
-needs { agents.profile.Native, std.sys.Env } {
+needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } {
     let profile = source.clone()
     let choice = agents.ask_tools_for(profile)
     let (limited, _) = agents.limit_tools(profile, choice.names, false)
@@ -173,18 +174,20 @@ needs { agents.profile.Native, std.sys.Env } {
     }
     let key = if !profile.key.is_empty() { profile.key.clone() } else { profile.name.clone() }
     let root = if profile.source == "builtin" { "builtin" } else { profile.bundle_root.clone() }
-    let system = if app.ask.input_is_blank(profile.system) {
+    let base_system = if app.ask.input_is_blank(profile.system) {
         effective.chat_instructions.clone()
     } else {
         app.chat.agent_prompt(profile.system,"",root,key,"$provider:$model")?
     }
+    let skill_run = skills.setup(effective, .None, profile.skills, true)?
+    let system = app.serve.sessioninputs.finalize_skill_prompt(base_system, skill_run)
     .Ok(Profile { key, root, system, names: allowed_names,
         provider, model, max_turns: effective.chat_max_turns, cfg: move effective,
-        run: profile.run.clone(), managed_children })
+        run: profile.run.clone(), managed_children, skill_run: move skill_run })
 }
 
 priv fn profile_project(cfg: cmd.CliConfig, source: agents.profile.AgentProfile, provider_selector: str) -> Result<Profile,str>
-needs { agents.profile.Native, std.sys.Env } {
+needs { agents.profile.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } {
 let profile = source.clone()
     let _ = agents.profile.eligible(profile)?
     // Project the profile's tool list via the shared ask tool resolver and user preferences.
@@ -196,7 +199,7 @@ let profile = source.clone()
         if !allowed_names.is_empty() { allowed_names.push(",") }
         allowed_names.push(name)
     }
-    if allowed_names.is_empty() { return .Err("serve web agent has no permitted tools") }
+    if allowed_names.is_empty() && profile.run.mcp.is_empty() { return .Err("serve web agent has no permitted tools") }
 
     // Keep CLI chat precedence: an explicit provider replaces the entire
     // profile route; an omitted one allows the installed profile defaults.
@@ -220,13 +223,16 @@ let profile = source.clone()
     } else if provider == "ollama" || !llm.engine.refusal_provisional(effective,provider,model) {
         return .Err("serve web agent requires an Ollama Chat Completions route")
     }
-    let system = if app.ask.input_is_blank(profile.system) {
+    let base_system = if app.ask.input_is_blank(profile.system) {
         app.chat.agent_context(effective.chat_instructions,profile.chat_developer)?
     } else {
         app.chat.agent_prompt(profile.system,profile.chat_developer,profile.chat_root,profile.key,"$provider:$model")?
     }
+    let skill_run = skills.setup(effective, .None, profile.skills, true)?
+    let system = app.serve.sessioninputs.finalize_skill_prompt(base_system, skill_run)
     .Ok(Profile { key: profile.key.clone(), root: profile.chat_root.clone(), system, names: allowed_names,
-        provider, model, max_turns: effective.chat_max_turns, cfg: move effective, run: profile.run.clone() })
+        provider, model, max_turns: effective.chat_max_turns, cfg: move effective, run: profile.run.clone(),
+        skill_run: move skill_run })
 }
 
 // The unmodified Web frontend omits the selector for a pinned launch. An
@@ -243,8 +249,8 @@ pub fn profile_binding(profile: Option<Profile>, key: str, root: str) -> bool {
 }
 
 test "only projects explicitly selected native workspace readers" {
-    provide { config.Yaml, agents.profile.Native, std.sys.SystemEnv } {
-        let text = "default_provider: ollama\nproviders:\n  ollama:\n    type: openai_compatible\n    model: hosted\n    allowed_models: [hosted, pinned]\nchat:\n  instructions: fixture fallback\n  max_turns: 2\nagents:\n  preferences:\n    fixture:\n      tools_enabled: [read_file, shell]\n"
+    provide { config.Yaml, agents.profile.Native, std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let text = "default_provider: ollama\nproviders:\n  ollama:\n    type: openai_compatible\n    model: hosted\n    allowed_models: [hosted, pinned]\nskills:\n  enabled: false\nchat:\n  instructions: fixture fallback\n  max_turns: 2\nagents:\n  preferences:\n    fixture:\n      tools_enabled: [read_file, shell]\n"
         let cfg = config.config_command(profile_config(config.parse_config(text).value()?, .Some(text)).value()?, "chat")
         let p = agents.decode_chat("fixture", r#"{"tools":{"enabled":["read_file","glob","grep","shell"]},"model":"pinned"}"#, "Fixture {{provider_model}}.").value()?
         p.chat_root = "/synthetic/agents"
