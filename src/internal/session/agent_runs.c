@@ -340,10 +340,12 @@ static json_t *watches(sqlite3 *db, const char *op, json_t *in, const char *pare
     const char *sql = NULL;
     if (!strcmp(op, "agent_watch_list")) {
         sqlite3_stmt *stmt = NULL;
+        // SQLite can drop the JSON subtype of a subquery result, which would
+        // quote targets as a string. json() restores it.
         sql = "SELECT json_group_array(json_object('watch_id',watch_id,'parent_session_id',parent_session_id,"
             "'mode',mode,'fail_fast',json(CASE WHEN fail_fast THEN 'true' ELSE 'false' END),'note',note,'targets',"
-            "(SELECT json_group_array(json_object('agent_id',child_session_id,'run_generation',run_generation)) FROM "
-            "(SELECT * FROM main.session_agent_watch_targets t WHERE t.watch_id=w.watch_id ORDER BY position)))) "
+            "json((SELECT json_group_array(json_object('agent_id',child_session_id,'run_generation',run_generation)) FROM "
+            "(SELECT * FROM main.session_agent_watch_targets t WHERE t.watch_id=w.watch_id ORDER BY position))))) "
             "FROM (SELECT * FROM main.session_agent_watches WHERE parent_session_id=?1 AND state='pending' "
             "AND wake_suppressed=0 ORDER BY created_at,watch_id) w "
             "WHERE EXISTS(SELECT 1 FROM main.sessions WHERE id=?1 AND NOT archived)";
