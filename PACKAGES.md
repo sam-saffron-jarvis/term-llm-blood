@@ -85,6 +85,7 @@ directory and its row get out of step.
 | `internal/session/migrate` | `internal/session` | Session schema upgrades |
 | `internal/session/recall` | Same | Bounded current-session conversation recall |
 | `internal/session/promptnav` | Same | Reply excerpts for the web sidebar |
+| `internal/session/searchrank` | Same | Title and message search tokenization and ranking |
 | `internal/session/store` | `internal/session` | Session database reads and writes |
 | `internal/share` | Same | Session sharing provider protocol |
 | `internal/skills` | Same | Skills and the `skills` command |

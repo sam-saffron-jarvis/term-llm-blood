@@ -1,0 +1,266 @@
+namespace session.searchrank
+
+// Title and message search ranking matching Go's internal/session/searchrank/rank.go.
+
+pub const MAX_RANKED_TERMS: u64 = 12
+pub const USER_MESSAGE_WEIGHT: f64 = 1.2
+
+pub struct Term {
+    pub text: str,  // normalized title tokens, separated and surrounded by spaces
+    pub match_expr: str, // escaped FTS phrase, optionally with a final-token prefix
+}
+
+pub struct Query {
+    pub terms: Vec<Term>,
+    pub highlight: str,
+    pub strict: bool,
+    pub prefix: bool,
+    pub phrase: str,
+}
+
+pub struct Candidate {
+    pub session_id: str,
+    pub message_id: i64 = 0,
+    pub title: str = "",
+    pub activity: i64 = 0,
+    pub coverage: u64 = 0,
+    pub title_bits: u64 = 0,
+    pub phrase: bool = false,
+    pub best_terms: u64 = 0,
+    pub best_score: f64 = 0.0,
+}
+
+pub fn quote_fts_string(s: str) -> str {
+    "\"${s.replace("\"", "\"\"")}\""
+}
+
+pub fn popcount64(v: u64) -> u64 {
+    let x = v
+    let n: u64 = 0
+    while x != 0 {
+        x = x & (x - 1)
+        n += 1
+    }
+    n
+}
+
+priv fn has_trailing_space(text: str) -> bool {
+    if text.is_empty() { return false }
+    let start = std.text.char_start_before(text, text.len())
+    let d = std.text.decode_char(text, start)
+    std.text.is_whitespace(d.c)
+}
+
+priv fn is_prefix_eligible_word(active_term: str, normalized_word: str) -> bool {
+    if std.text.char_count(normalized_word) < 4 { return false }
+    let i: u64 = 0
+    while i < active_term.len() {
+        let d = std.text.decode_char(active_term, i)
+        i += d.len
+        if !std.text.is_alphabetic(d.c) && !is_diacritic(d.c) { return false }
+    }
+    true
+}
+
+pub fn parse(text: str, allow_prefix: bool) -> Query {
+    let terms: Vec<Term> = []
+    let seen: Map<str, bool> = Map.new()
+    let active_term = ""
+    let ordered = ""
+    let fields = std.text.split_whitespace(text)
+    for field in fields {
+        active_term = ""
+        let words = title_tokens(field)
+        if words.is_empty() { continue }
+        let literal = std.text.join(words, " ")
+        let term = " $literal "
+        if !seen.contains(term) {
+            seen.insert(term.clone(), true)
+            active_term = field.clone()
+            ordered.push(" $literal")
+            terms.push(Term { text: move term, match_expr: quote_fts_string(literal) })
+        }
+    }
+    if terms.len() > MAX_RANKED_TERMS {
+        let fts: Vec<str> = []
+        for t in terms { fts.push(t.match_expr.clone()) }
+        let highlight = std.text.join(fts, " ")
+        ordered.push(" ")
+        return Query { terms: move terms, highlight, strict: true, prefix: false, phrase: move ordered }
+    }
+    let prefix = false
+    let n = terms.len()
+    if allow_prefix && n > 1 && !active_term.is_empty() && !has_trailing_space(text) {
+        let last = terms[n - 1]
+        let word = last.text.trim()
+        if is_prefix_eligible_word(active_term, word) {
+            prefix = true
+            let next_expr = "${last.match_expr}*"
+            let _ = try terms.replace(n - 1, Term { text: last.text.clone(), match_expr: move next_expr })
+        }
+    }
+    let fts: Vec<str> = []
+    for t in terms { fts.push(t.match_expr.clone()) }
+    let highlight = std.text.join(fts, " OR ")
+    if !prefix { ordered.push(" ") }
+    Query { terms: move terms, highlight, strict: false, prefix, phrase: move ordered }
+}
+
+pub fn minimum(q: Query) -> u64 {
+    if q.strict { return 1 }
+    if q.terms.len() > 2 { return q.terms.len() - 1 }
+    q.terms.len()
+}
+
+pub fn title_match(q: Query, title: str) -> (u64, bool) {
+    if q.terms.is_empty() || title.is_empty() { return (0, false) }
+    let words = title_tokens(title)
+    let tokens = " ${std.text.join(words, " ")} "
+    let coverage: u64 = 0
+    let last_idx = q.terms.len() - 1
+    let i: u64 = 0
+    while i < q.terms.len() {
+        let term = q.terms[i]
+        let needle = if q.prefix && i == last_idx {
+            term.text.strip_suffix(" ") catch { _ => term.text.clone() }
+        } else {
+            term.text.clone()
+        }
+        if tokens.contains(needle) {
+            if !q.strict {
+                coverage = coverage | (1 << i)
+            }
+        } else if q.strict {
+            return (0, false)
+        }
+        i += 1
+    }
+    if q.strict { coverage = 1 }
+    (coverage, tokens.contains(q.phrase))
+}
+
+pub fn preferred_short_title(name: str, generated_short: str, summary: str) -> str {
+    let a = name.trim()
+    if !a.is_empty() { return a }
+    let b = generated_short.trim()
+    if !b.is_empty() { return b }
+    summary.trim()
+}
+
+pub fn preferred_long_title(name: str, generated_long: str, generated_short: str, summary: str) -> str {
+    let a = name.trim()
+    if !a.is_empty() { return a }
+    let b = generated_long.trim()
+    if !b.is_empty() { return b }
+    let c = generated_short.trim()
+    if !c.is_empty() { return c }
+    summary.trim()
+}
+
+pub fn candidate_from_titles(q: Query, session_id: str, name: str, summary: str, generated_short: str, generated_long: str, activity: i64) -> Candidate {
+    let short = preferred_short_title(name, generated_short, summary)
+    let long = preferred_long_title(name, generated_long, generated_short, summary)
+    let (short_bits, short_phrase) = title_match(q, short)
+    let chosen = short.clone()
+    let title_bits = short_bits
+    let phrase = short_phrase
+    if long != short {
+        let (long_bits, long_phrase) = title_match(q, long)
+        if (long_phrase && !short_phrase) || popcount64(long_bits) > popcount64(short_bits) {
+            chosen = long.clone()
+        }
+        title_bits = title_bits | long_bits
+        phrase = phrase || long_phrase
+    }
+    Candidate {
+        session_id: session_id.clone(),
+        title: chosen,
+        activity,
+        coverage: title_bits,
+        title_bits,
+        phrase,
+    }
+}
+
+pub fn consider(mut c: Candidate, id: i64, terms: u64, score: f64) {
+    if terms > c.best_terms || (terms == c.best_terms && (c.message_id == 0 || score > c.best_score || (score == c.best_score && id < c.message_id))) {
+        c.best_terms = terms
+        c.best_score = score
+        c.message_id = id
+    }
+}
+
+priv fn cmp_u64_desc(a: u64, b: u64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64_asc(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64_desc(a: i64, b: i64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+priv fn cmp_candidate(a: Candidate, b: Candidate, order: str) -> Ordering {
+    if order == "newest" {
+        let o = cmp_i64_desc(a.activity, b.activity)
+        if o != .Equal { return o }
+        return std.text.cmp(a.session_id, b.session_id)
+    }
+    if order == "oldest" {
+        let o = cmp_i64_asc(a.activity, b.activity)
+        if o != .Equal { return o }
+        return std.text.cmp(a.session_id, b.session_id)
+    }
+    let o1 = cmp_u64_desc(popcount64(a.coverage), popcount64(b.coverage))
+    if o1 != .Equal { return o1 }
+    let ap: u64 = if a.phrase { 1 } else { 0 }
+    let bp: u64 = if b.phrase { 1 } else { 0 }
+    let o2 = cmp_u64_desc(ap, bp)
+    if o2 != .Equal { return o2 }
+    let o3 = cmp_u64_desc(popcount64(a.title_bits), popcount64(b.title_bits))
+    if o3 != .Equal { return o3 }
+    let o4 = cmp_u64_desc(a.best_terms, b.best_terms)
+    if o4 != .Equal { return o4 }
+    let o5 = cmp_f64_desc(a.best_score, b.best_score)
+    if o5 != .Equal { return o5 }
+    let o6 = cmp_i64_asc(a.message_id, b.message_id)
+    if o6 != .Equal { return o6 }
+    std.text.cmp(a.session_id, b.session_id)
+}
+
+pub fn rank(q: Query, candidates: Vec<Candidate>, order: str, limit: u64) -> Vec<Candidate> {
+    let min_cov = minimum(q)
+    let matches: Vec<Candidate> = []
+    for c in candidates {
+        if popcount64(c.coverage) >= min_cov {
+            matches.push(c.clone())
+        }
+    }
+    matches.sort_by { a, b => cmp_candidate(a, b, order) }
+    let out: Vec<Candidate> = []
+    let cap = if limit < matches.len() { limit } else { matches.len() }
+    let i: u64 = 0
+    while i < cap {
+        let c = matches[i]
+        let title = if c.message_id != 0 { "" } else { c.title.clone() }
+        out.push(Candidate {
+            session_id: c.session_id.clone(),
+            message_id: c.message_id,
+            title,
+            activity: c.activity,
+            coverage: c.coverage,
+            title_bits: c.title_bits,
+            phrase: c.phrase,
+            best_terms: c.best_terms,
+            best_score: c.best_score,
+        })
+        i += 1
+    }
+    out
+}
