@@ -1,0 +1,618 @@
+namespace app.serve
+
+// Saved session image and published media serving (/images/, /media/).
+// Go: handleImage in internal/app/serve/serve_handlers.go,
+// handleMedia in internal/app/serve/serve_media.go,
+// ServePublishedMedia in internal/app/serve/server/published_media.go,
+// and PublishedMediaType/OpenMedia in internal/app/serve/servepath/media.go.
+
+pub const INTERACTIVE_HTML_CSP: str = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data:; font-src data:; connect-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+priv const MAX_PUBLISHED_HTML_BYTES: u64 = 4 * 1024 * 1024
+
+// Exact match for Go's internal/app/serve/server/preview_snapshot.js wrapped in <script>...</script>.
+priv const PREVIEW_SNAPSHOT_JS: str = r#"// Appended only to the script-enabled, opaque preview. Keep the document and
+// its serialized SVG here: only a bounded PNG may cross back into chat.
+(() => {
+  document.currentScript.remove();
+  if (parent === window) return;
+
+  function viewportCopy() {
+    // An inert document avoids running custom element constructors or changing
+    // the live page. XML serialization alone loses form, scroll and canvas state.
+    const inert = document.implementation.createHTMLDocument();
+    const root = inert.importNode(document.documentElement, true);
+    const live = document.documentElement.querySelectorAll('*');
+    const copies = root.querySelectorAll('*');
+    // Don't encode unbounded canvas backing stores into the intermediate SVG.
+    let canvasPixels = 4000000;
+    for (let i = 0; i < live.length; i++) {
+      const node = live[i];
+      const copy = copies[i];
+      if (node.localName === 'script') {
+        copy.remove();
+        continue;
+      }
+      if (node instanceof HTMLInputElement) {
+        copy.toggleAttribute('checked', node.checked);
+        copy.setAttribute(
+          'value',
+          node.type === 'password' || node.type === 'file' ? '' : node.value,
+        );
+      } else if (node instanceof HTMLTextAreaElement) {
+        copy.textContent = node.value;
+      } else if (node instanceof HTMLOptionElement) {
+        copy.toggleAttribute('selected', node.selected);
+      } else if (node instanceof HTMLCanvasElement && node.width && node.height) {
+        const rect = node.getBoundingClientRect();
+        if (
+          rect.bottom <= 0 ||
+          rect.top >= innerHeight ||
+          rect.right <= 0 ||
+          rect.left >= innerWidth
+        )
+          continue;
+        canvasPixels -= node.width * node.height;
+        if (canvasPixels < 0) throw new Error('Canvas budget exceeded');
+        const image = inert.createElement('img');
+        image.src = node.toDataURL();
+        const style = getComputedStyle(node);
+        // The clone simulates scrolling with translations, which would move a
+        // pinned canvas offscreen. Preserve its layout slot, but paint the bitmap
+        // at its live viewport coordinates outside the translated subtree.
+        if (style.position === 'sticky' || style.position === 'fixed') {
+          copy.style.visibility = 'hidden';
+          image.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px`;
+          root.append(image);
+        } else {
+          image.style.cssText = copy.style.cssText;
+          image.style.width = style.width;
+          image.style.height = style.height;
+          image.style.display = style.display;
+          copy.replaceWith(image);
+        }
+      }
+      // Nested scrollports retain their own clipping box. Move only the
+      // contents; the root below offsets the page but not fixed headers.
+      if (node !== document.scrollingElement && (node.scrollLeft || node.scrollTop)) {
+        copy.style.setProperty('scrollbar-width', 'none', 'important');
+        for (const child of copy.children) {
+          child.style.setProperty(
+            'translate',
+            `${-node.scrollLeft}px ${-node.scrollTop}px`,
+            'important',
+          );
+        }
+      }
+    }
+    if (scrollX || scrollY) {
+      root.style.position = 'relative';
+      root.style.left = `${-scrollX}px`;
+      root.style.top = `${-scrollY}px`;
+    }
+    return new XMLSerializer().serializeToString(root);
+  }
+
+  async function render({ maxWidth, maxHeight, maxBytes }) {
+    const width = innerWidth;
+    const height = innerHeight;
+    if (!width || !height) return;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+      <foreignObject width="${width}" height="${height}" style="overflow:visible">
+        ${viewportCopy()}
+      </foreignObject></svg>`;
+    const image = new Image();
+    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    // Shrink busy previews rather than sending an oversized reply. Never
+    // allocate a backing canvas based on the document's scroll dimensions.
+    let scale = Math.min(1, maxWidth / width, maxHeight / height);
+    for (let attempt = 0; attempt < 4; attempt++, scale *= 0.75) {
+      canvas.width = Math.max(1, Math.floor(width * scale));
+      canvas.height = Math.max(1, Math.floor(height * scale));
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+      if (blob && blob.size <= maxBytes) return blob.arrayBuffer();
+    }
+  }
+
+  addEventListener('message', async ({ source, origin, data }) => {
+    if (
+      source !== parent ||
+      origin !== location.origin ||
+      data?.type !== 'term-llm:render-viewport'
+    )
+      return;
+    const { id, maxWidth, maxHeight, maxBytes } = data;
+    if (
+      typeof id !== 'string' ||
+      !/^[a-f0-9]{32}$/.test(id) ||
+      ![maxWidth, maxHeight, maxBytes].every((n) => Number.isSafeInteger(n) && n > 0) ||
+      Math.max(maxWidth, maxHeight) > 1536 ||
+      maxWidth * maxHeight > 1000000 ||
+      maxBytes > 1048576
+    )
+      return;
+    try {
+      const png = await render(data);
+      if (png)
+        source.postMessage({ type: 'term-llm:frame-snapshot-response', id, png }, origin, [png]);
+    } catch {
+      // Unsupported or tainted content: let the host offer a screenshot.
+    }
+  });
+})();
+"#
+
+pub fn image_output_dir(cfg: cmd.CliConfig) -> str needs { std.sys.Env } {
+    let configured = expand_home_dir(cfg.image_dir)
+    if !configured.is_empty() { return configured }
+    expand_home_dir("~/Pictures/term-llm")
+}
+
+pub fn media_store_dir() -> str needs { std.sys.Env } {
+    let xdg = (std.sys.Env.var("XDG_DATA_HOME") ?? "").trim()
+    if !xdg.is_empty() { return "$xdg/term-llm/media" }
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    if !home.is_empty() { return "$home/.local/share/term-llm/media" }
+    ""
+}
+
+pub fn handle_images(req: Request, cfg: cmd.CliConfig, token: str) needs { image.Native, std.sys.Fs, std.sys.Env } {
+    if !asset_authorized(req, token) {
+        send(401, app.serve.sessions.openai_error("invalid_api_key", "invalid authentication credentials"))
+        return
+    }
+    if req.method != "GET" {
+        send_allow("GET, HEAD", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+        return
+    }
+    let output_dir = image_output_dir(cfg)
+    let .Some(abs_file) = resolve_serve_request_path(output_dir, req.path, "/images/") else {
+        send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+        return
+    }
+    serve_resolved_file(req, abs_file)
+}
+
+// Match Go servepath.IsCanonicalMediaName: ^[0-9a-f]{32}\.[a-z0-9]+$
+pub fn is_canonical_media_name(name: str) -> bool {
+    if name.len() < 34 { return false }
+    if std.text.byte(name, 32) != '.' { return false }
+    let i: u64 = 0
+    while i < 32 {
+        let b = std.text.byte(name, i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+        i += 1
+    }
+    let j: u64 = 33
+    while j < name.len() {
+        let b = std.text.byte(name, j)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z')) { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn file_ext(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        let b = std.text.byte(name, i)
+        if b == '/' || b == '\\' { return "" }
+        if b == '.' { return name[i..].clone() }
+    }
+    ""
+}
+
+// Match Go servepath.PublishedMediaType.
+pub fn published_media_type(name: str) -> Option<str> {
+    if name.is_empty() || name.contains("/") || name.contains("\\") { return .None }
+    let ext = file_ext(name)
+    if is_canonical_media_name(name) {
+        if ext == ".html" { return .Some("text/html") }
+        if ext == ".md" { return .Some("text/markdown") }
+        if ext == ".txt" { return .Some("text/plain") }
+    }
+    match std.text.ascii_lower_str(ext) {
+        ".png" => .Some("image/png"),
+        ".jpg" => .Some("image/jpeg"),
+        ".gif" => .Some("image/gif"),
+        ".webp" => .Some("image/webp"),
+        ".bmp" => .Some("image/bmp"),
+        ".mp4" => .Some("video/mp4"),
+        ".webm" => .Some("video/webm"),
+        ".mp3" => .Some("audio/mpeg"),
+        ".wav" => .Some("audio/wav"),
+        ".ogg" => .Some("audio/ogg"),
+        ".flac" => .Some("audio/flac"),
+        ".m4a" => .Some("audio/mp4"),
+        ".weba" => .Some("audio/webm"),
+        _ => .None,
+    }
+}
+
+priv fn decode_media_direct_name(req_path: str) -> Option<str> {
+    let .Ok(raw) = (try req_path.strip_prefix("/media/")) else { return .None }
+    if raw.is_empty() { return .None }
+    let low = std.text.ascii_lower_str(raw)
+    if low.contains("%2f") || low.contains("%5c") || low.contains("%00") { return .None }
+    if raw.contains("/") || raw.contains("\\") { return .None }
+    let decoded_bytes = std.enc.percent_decode_bytes(std.bytes.of_str(raw)) catch { _ => return .None }
+    for b in decoded_bytes { if b == 0 { return .None } }
+    let name = std.text.from_utf8(decoded_bytes) catch { _ => return .None }
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        return .None
+    }
+    .Some(name)
+}
+
+priv fn query_values(query: str, target_key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if query.is_empty() { return out }
+    for part in std.text.split(query, "&") {
+        if part.is_empty() { continue }
+        let eq = (try part.find("=")).ok()
+        let raw_k = if eq is .Some(idx) { part[0..idx] } else { part }
+        let raw_v = if eq is .Some(idx) { part[idx + 1..] } else { "" }
+        let k_bytes = std.enc.percent_decode_form_bytes(std.bytes.of_str(raw_k)) catch { _ => continue }
+        let k = std.text.from_utf8(k_bytes) catch { _ => continue }
+        if k != target_key { continue }
+        let v_bytes = std.enc.percent_decode_form_bytes(std.bytes.of_str(raw_v)) catch { _ => continue }
+        let v = std.text.from_utf8(v_bytes) catch { _ => continue }
+        out.push(v)
+    }
+    out
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F) { return true }
+    }
+    false
+}
+
+priv fn is_known_text_suffix(suffix: str) -> bool {
+    match suffix {
+        ".txt" | ".md" | ".markdown" | ".go" | ".ts" | ".tsx" | ".json" |
+        ".yaml" | ".yml" | ".toml" | ".css" | ".sql" | ".rs" | ".blood" |
+        ".c" | ".h" | ".cpp" | ".csv" | ".log" | ".diff" | ".patch" => true,
+        _ => false,
+    }
+}
+
+// Match Go server.safePassiveDownloadName.
+pub fn safe_passive_download_name(download: str, media_type: str, ext: str) -> str {
+    let fallback = "media$ext"
+    let name = download.trim()
+    if name.is_empty() || name.len() > 255 || !std.bytes.is_valid_utf8(std.bytes.of_str(name)) ||
+        name.contains("/") || name.contains("\\") || name.contains(":") || has_control_char(download) {
+        return fallback
+    }
+    let original_suffix = file_ext(name)
+    let suffix = std.text.ascii_lower_str(original_suffix)
+    if name == original_suffix { return fallback }
+    if suffix == ext { return name }
+    if media_type.starts_with("text/") && is_known_text_suffix(suffix) {
+        return name
+    }
+    if name.len() + ext.len() > 255 { return fallback }
+    "$name$ext"
+}
+
+priv fn is_http_token_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+    b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+    b == '`' || b == '|' || b == '~'
+}
+
+priv fn is_rfc5987_attr_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+    b == '!' || b == '#' || b == '$' || b == '&' || b == '+' || b == '-' ||
+    b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn hex_upper_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+// Match Go mime.FormatMediaType("attachment", map[string]string{"filename": name}).
+pub fn format_attachment_disposition(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let all_ascii = true
+    let all_token = !bytes.is_empty()
+    for b in bytes {
+        if b < 0x20 || b > 0x7E {
+            all_ascii = false
+            all_token = false
+            break
+        }
+        if !is_http_token_byte(b) { all_token = false }
+    }
+    if all_token { return "attachment; filename=$name" }
+    if all_ascii {
+        let out = std.bytes.Bytes.with_capacity(bytes.len() + 32)
+        out.push_str("attachment; filename=\"")
+        for b in bytes {
+            if b == '"' || b == '\\' { out.push_byte('\\') }
+            out.push_byte(b)
+        }
+        out.push_byte('"')
+        return out.to_str_range(0, out.len()) catch { _ => "attachment; filename=\"media\"" }
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 3 + 32)
+    out.push_str("attachment; filename*=utf-8''")
+    for b in bytes {
+        if is_rfc5987_attr_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_digit(b >> 4))
+            out.push_byte(hex_upper_digit(b & 0x0F))
+        }
+    }
+    out.to_str_range(0, out.len()) catch { _ => "attachment; filename=\"media\"" }
+}
+
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    for b in data {
+        crc = crc ^ b.to_u32()
+        let bit: u64 = 0
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+priv fn push_u16_le(mut buf: std.bytes.Bytes, v: u16) {
+    buf.push_byte((v & 0xFF).to_u8())
+    buf.push_byte(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 0xFF).to_u8())
+    buf.push_byte(((v >> 8) & 0xFF).to_u8())
+    buf.push_byte(((v >> 16) & 0xFF).to_u8())
+    buf.push_byte(((v >> 24) & 0xFF).to_u8())
+}
+
+// Build a valid single-entry stored ZIP archive containing `entry_name` with `content`.
+pub fn build_single_file_zip(entry_name: str, content: [u8]) -> std.bytes.Bytes {
+    let name_bytes = std.bytes.of_str(entry_name)
+    let crc = crc32_ieee(content)
+    let size_u32 = content.len().to_u32()
+    let name_len = name_bytes.len().to_u16()
+    let local_len = 30 + name_bytes.len() + content.len()
+    let cd_len = 46 + name_bytes.len()
+    let out = std.bytes.Bytes.with_capacity(local_len + cd_len + 22)
+
+    // Local File Header
+    push_u32_le(mut out, 0x0403_4B50)
+    push_u16_le(mut out, 20)        // version needed: 2.0
+    push_u16_le(mut out, 0)         // flags
+    push_u16_le(mut out, 0)         // compression: store (0)
+    push_u16_le(mut out, 0)         // mod time
+    push_u16_le(mut out, 0)         // mod date
+    push_u32_le(mut out, crc)
+    push_u32_le(mut out, size_u32)
+    push_u32_le(mut out, size_u32)
+    push_u16_le(mut out, name_len)
+    push_u16_le(mut out, 0)         // extra len
+    out.push_bytes(name_bytes)
+    if !content.is_empty() { out.push_bytes(content) }
+
+    // Central Directory Header
+    let cd_offset = local_len.to_u32()
+    push_u32_le(mut out, 0x0201_4B50)
+    push_u16_le(mut out, 20)        // version made by
+    push_u16_le(mut out, 20)        // version needed
+    push_u16_le(mut out, 0)         // flags
+    push_u16_le(mut out, 0)         // compression: store (0)
+    push_u16_le(mut out, 0)         // mod time
+    push_u16_le(mut out, 0)         // mod date
+    push_u32_le(mut out, crc)
+    push_u32_le(mut out, size_u32)
+    push_u32_le(mut out, size_u32)
+    push_u16_le(mut out, name_len)
+    push_u16_le(mut out, 0)         // extra len
+    push_u16_le(mut out, 0)         // comment len
+    push_u16_le(mut out, 0)         // disk start
+    push_u16_le(mut out, 0)         // internal attrs
+    push_u32_le(mut out, 0)         // external attrs
+    push_u32_le(mut out, 0)         // local header offset
+    out.push_bytes(name_bytes)
+
+    // End of Central Directory Record
+    push_u32_le(mut out, 0x0605_4B50)
+    push_u16_le(mut out, 0)         // disk number
+    push_u16_le(mut out, 0)         // cd start disk
+    push_u16_le(mut out, 1)         // entries on disk
+    push_u16_le(mut out, 1)         // total entries
+    push_u32_le(mut out, cd_len.to_u32())
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0)         // comment len
+    out
+}
+
+pub fn handle_media(req: Request, token: str) needs { image.Native, std.sys.Fs, std.sys.Env } {
+    if !asset_authorized(req, token) {
+        send(401, app.serve.sessions.openai_error("invalid_api_key", "invalid authentication credentials"))
+        return
+    }
+    if req.method != "GET" {
+        send_allow("GET, HEAD", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
+        return
+    }
+    let dir = media_store_dir()
+    if dir.is_empty() {
+        send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+        return
+    }
+    let .Some(name) = decode_media_direct_name(req.path) else {
+        send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+        return
+    }
+    let .Some(media_type) = published_media_type(name) else {
+        send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+        return
+    }
+    let abs_dir = std.sys.Fs.resolve(dir) catch {
+        _ => { send(404, app.serve.sessions.openai_error("not_found_error", "Not found")); return }
+    }
+    let full_path = if abs_dir == "/" { "/$name" } else { "$abs_dir/$name" }
+    // O_NOFOLLOW atomically refuses symlinks in the publication store.
+    let fd = std.sys.Fs.open(full_path, .ReadNonBlockNoFollow) catch {
+        _ => { send(404, app.serve.sessions.openai_error("not_found_error", "Not found")); return }
+    }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        _ => { std.sys.Fs.close_quiet(move fd); send(404, app.serve.sessions.openai_error("not_found_error", "Not found")); return }
+    }
+    if st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+        return
+    }
+    let size = st.len
+    let downloads = query_values(req.query, "download")
+    let previews = query_values(req.query, "preview")
+    let download = if downloads.len() == 1 { downloads[0].clone() } else { "" }
+    let ext = file_ext(name)
+
+    if media_type == "text/html" {
+        if download == "zip" {
+            if size == 0 || size > MAX_PUBLISHED_HTML_BYTES {
+                std.sys.Fs.close_quiet(move fd)
+                send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+                return
+            }
+            let zip_payload = std.bytes.Bytes.new()
+            let hdrs: Vec<(str, str)> = [
+                ("Content-Type", "application/zip"),
+                ("Content-Disposition", "attachment; filename=\"preview.zip\""),
+                ("Cache-Control", "private, no-store"),
+                ("Referrer-Policy", "no-referrer"),
+                ("X-DNS-Prefetch-Control", "off"),
+                ("Content-Security-Policy", PASSIVE_FILE_CSP),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Vary", "Authorization, Cookie"),
+            ]
+            if !req.head {
+                let raw_html = std.sys.Fs.read_exact_at(fd, 0, size) catch {
+                    _ => { std.sys.Fs.close_quiet(move fd); send(500, app.serve.sessions.openai_error("server_error", "could not create ZIP download")); return }
+                }
+                zip_payload = build_single_file_zip("index.html", raw_html.view_of())
+                hdrs.push(("Content-Length", "${zip_payload.len()}"))
+            }
+            std.sys.Fs.close_quiet(move fd)
+            send_raw(200, hdrs.view_of(), zip_payload.view_of())
+            return
+        }
+        if downloads.is_empty() && previews.len() == 1 && previews[0] == "1" {
+            if size == 0 || size > MAX_PUBLISHED_HTML_BYTES {
+                std.sys.Fs.close_quiet(move fd)
+                send(404, app.serve.sessions.openai_error("not_found_error", "Not found"))
+                return
+            }
+            let script = "<script>$PREVIEW_SNAPSHOT_JS</script>"
+            let total = size + script.len()
+            let body = std.bytes.Bytes.new()
+            if !req.head {
+                let raw_html = std.sys.Fs.read_exact_at(fd, 0, size) catch {
+                    _ => { std.sys.Fs.close_quiet(move fd); send(500, app.serve.sessions.openai_error("server_error", "read failed")); return }
+                }
+                body = std.bytes.Bytes.with_capacity(total)
+                body.push_bytes(raw_html.view_of())
+                body.push_str(script)
+            }
+            std.sys.Fs.close_quiet(move fd)
+            let hdrs: Vec<(str, str)> = [
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Content-Disposition", "inline; filename=\"media.html\""),
+                ("Content-Length", "$total"),
+                ("Cache-Control", "private, no-store"),
+                ("Referrer-Policy", "no-referrer"),
+                ("X-DNS-Prefetch-Control", "off"),
+                ("Content-Security-Policy", INTERACTIVE_HTML_CSP),
+                ("X-Content-Type-Options", "nosniff"),
+                ("Vary", "Authorization, Cookie"),
+            ]
+            send_raw(200, hdrs.view_of(), body.view_of())
+            return
+        }
+        let extra: Vec<(str, str)> = [
+            ("Content-Disposition", "inline; filename=\"media.html\""),
+            ("Referrer-Policy", "no-referrer"),
+            ("X-DNS-Prefetch-Control", "off"),
+        ]
+        serve_opened_file(req, move fd, name, "text/html; charset=utf-8", "private, no-store", extra.view_of(), INTERACTIVE_HTML_CSP)
+        return
+    }
+
+    let content_type = if media_type.starts_with("text/") { "$media_type; charset=utf-8" } else { media_type.clone() }
+    let disposition = "inline; filename=\"media$ext\""
+    if !downloads.is_empty() && is_canonical_media_name(name) {
+        let safe = safe_passive_download_name(download, media_type, ext)
+        disposition = format_attachment_disposition(safe)
+    }
+    let extra: Vec<(str, str)> = [
+        ("Content-Disposition", disposition),
+    ]
+    serve_opened_file(req, move fd, name, content_type, "private, max-age=86400", extra.view_of(), PASSIVE_FILE_CSP)
+}
+
+test "published_media_type enforces canonical names for documents and allowlist for binaries" {
+    let hash = "0123456789abcdef0123456789abcdef"
+    assert is_canonical_media_name("$hash.html")
+    assert !is_canonical_media_name("demo.html")
+    assert !is_canonical_media_name("${hash}.HTML")
+    assert published_media_type("$hash.html") == .Some("text/html")
+    assert published_media_type("$hash.md") == .Some("text/markdown")
+    assert published_media_type("$hash.txt") == .Some("text/plain")
+    assert published_media_type("demo.html").is_none()
+    assert published_media_type("notes.md").is_none()
+    assert published_media_type("file.txt").is_none()
+    assert published_media_type("legacy.mp4") == .Some("video/mp4")
+    assert published_media_type("clip.MP3") == .Some("audio/mpeg")
+    assert published_media_type("pic.png") == .Some("image/png")
+    assert published_media_type("nested/pic.png").is_none()
+    assert published_media_type("script.js").is_none()
+}
+
+test "safe_passive_download_name and attachment disposition match Go rules" {
+    assert safe_passive_download_name("script.rb", "text/plain", ".txt") == "script.rb.txt"
+    assert safe_passive_download_name("main.go", "text/plain", ".txt") == "main.go"
+    assert safe_passive_download_name("spoof.HTML", "text/plain", ".txt") == "spoof.HTML.txt"
+    assert safe_passive_download_name("../secret.rb", "text/plain", ".txt") == "media.txt"
+    assert safe_passive_download_name("C:\\priv\\a.rb", "text/plain", ".txt") == "media.txt"
+    assert safe_passive_download_name(".txt", "text/plain", ".txt") == "media.txt"
+    assert safe_passive_download_name("movie.html", "video/mp4", ".mp4") == "movie.html.mp4"
+    assert safe_passive_download_name("original clip.mp4", "video/mp4", ".mp4") == "original clip.mp4"
+    assert format_attachment_disposition("script.rb.txt") == "attachment; filename=script.rb.txt"
+    assert format_attachment_disposition("original clip.mp4") == "attachment; filename=\"original clip.mp4\""
+    assert format_attachment_disposition("Résumé \"notes\".markdown").starts_with("attachment; filename*=utf-8''")
+}
+
+test "preview snapshot js preserves javascript template literals verbatim" {
+    assert PREVIEW_SNAPSHOT_JS.contains(r#"${rect.left}"#)
+    assert PREVIEW_SNAPSHOT_JS.contains(r#"${-scrollX}"#)
+    assert PREVIEW_SNAPSHOT_JS.contains("term-llm:render-viewport")
+}
+
+test "build_single_file_zip produces valid zip signatures and crc32" {
+    assert crc32_ieee(std.bytes.of_str("123456789")) == 0xCBF4_3926
+    let z = build_single_file_zip("index.html", std.bytes.of_str("<h1>hi</h1>"))
+    assert z.len() == 30 + 10 + 11 + 46 + 10 + 22
+    assert z.byte(0) == 0x50 && z.byte(1) == 0x4B && z.byte(2) == 0x03 && z.byte(3) == 0x04
+}
