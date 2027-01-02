@@ -52,19 +52,40 @@ priv fn load_turn_skills(mut chat: Chat) needs { image.Native } {
     }
 }
 
+priv fn load_chat_workspace(mut chat: Chat) needs { image.Native } {
+    if chat.id.is_empty() { return }
+    let batch = match sql_exec(false, [SqlStmt {
+        sql: "SELECT COALESCE(project_id, '') AS project_id, COALESCE(cwd, '') AS cwd, COALESCE(worktree_dir, '') AS worktree_dir FROM main.sessions WHERE id = ?1 LIMIT 1",
+        params_json: "[${std.json.encode(chat.id)}]",
+    }], 16384) {
+        .Ok(b) => move b,
+        .Err(_) => return,
+    }
+    if batch.results.is_empty() { return }
+    try {
+        let rows = std.json.Cursor.new(batch.results[0].rows_json)
+        let .Some(row) = rows.next_elem()? else { return }
+        chat.project_id = sql_row_str(row, "project_id")
+        chat.worktree_dir = sql_row_str(row, "worktree_dir")
+        chat.saved_cwd = sql_row_str(row, "cwd")
+    } catch { _ => {} }
+}
+
 priv fn load(id: str) -> Option<Chat> needs { image.Native } {
     if id.is_empty() { return .None }
     let key = std.json.encode(id)
     let doc = storage(2,"{\"id\":$key}",4194304)
     let chat = std.json.decode<Chat>(doc) catch { _ => return .None }
     load_turn_skills(mut chat)
+    load_chat_workspace(mut chat)
     .Some(move chat)
 }
 
 priv fn meta(c: Chat) -> Summary {
     let count = c.turns.len()
     let last = if count == 0 { "" } else { c.turns[count - 1].response.clone() }
-    Summary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone(), revision: .Some(chat_revision(c)), effort: c.effort.clone() }
+    let cwd = if !c.saved_cwd.is_empty() { c.saved_cwd.clone() } else { c.workspace.clone() }
+    Summary { id: c.id.clone(), number: c.number, provider: c.provider.clone(), model: c.model.clone(), title: c.title.clone(), created: c.created, updated: c.updated, count, last, agent: c.agent.clone(), revision: .Some(chat_revision(c)), effort: c.effort.clone(), project_id: c.project_id.clone(), cwd: move cwd, worktree_dir: c.worktree_dir.clone() }
 }
 
 pub fn bootstrap_chat(selector: str, active: Option<Run>, allow_number: bool = false) -> Option<Chat> needs { image.Native } {
@@ -73,7 +94,7 @@ pub fn bootstrap_chat(selector: str, active: Option<Run>, allow_number: bool = f
         if run.fresh_session && run.swap.is_none() && (run.slot.id == selector || (allow_number && selector == "$number")) {
             // The first turn is not durable yet. Project canonical metadata only;
             // the response checkpoint, not session history, holds the partial text.
-            return .Some(Chat { id: run.slot.id.clone(), number, provider: run.provider.clone(), model: run.model.clone(), title: "", created: run.slot.at, updated: run.slot.at, turns: [], agent: run.agent.clone(), root: run.root.clone(), workspace: run.workspace.clone() })
+            return .Some(Chat { id: run.slot.id.clone(), number, provider: run.provider.clone(), model: run.model.clone(), title: "", created: run.slot.at, updated: run.slot.at, turns: [], agent: run.agent.clone(), root: run.root.clone(), workspace: run.workspace.clone(), project_id: run.project_id.clone(), worktree_dir: run.worktree_dir.clone() })
         }
     }
     load(selector)

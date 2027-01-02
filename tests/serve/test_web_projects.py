@@ -160,10 +160,9 @@ def main():
                 st, _, _ = request(port, method, path, b"{}" if method != "GET" else b"")
                 assert st == 401, (method, path, st)
 
-            # Capabilities keeps projects.enabled=false until response turns honor project_id
-            # so browser chat does not break.
+            # Capabilities advertises projects.enabled=true when --projects is active.
             st, _, body = request(port, "GET", "/ui/v1/capabilities", headers=auth)
-            assert st == 200 and json.loads(body)["projects"]["enabled"] is False, body
+            assert st == 200 and json.loads(body)["projects"]["enabled"] is True, body
 
             # Bootstrap project exists automatically.
             st, _, body = request(port, "GET", "/ui/v1/projects", headers=auth)
