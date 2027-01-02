@@ -272,8 +272,8 @@ def test_basic_dry_run_and_idle_idempotency(binary: str) -> None:
             sess_db,
             [{"id": "s1", "number": 1, "agent": "jarvis", "status": "complete", "name": "Deploy prep", "updated_at": t2}],
             [
-                {"session_id": "s1", "sequence": 0, "role": "user", "text": "Always run make layout before submitting.", "created_at": t1},
-                {"session_id": "s1", "sequence": 1, "role": "assistant", "text": "Got it, and the token sk-testsecret1234567890 must stay out of memory.", "created_at": t2},
+                {"session_id": "s1", "sequence": 0, "role": "user", "text": "Always run make layout before submitting (naïve café).", "created_at": t1},
+                {"session_id": "s1", "sequence": 1, "role": "assistant", "text": "Got it, ticket CORP-9876 and token sk-testsecret1234567890 must stay out of memory.", "created_at": t2},
             ],
         )
 
@@ -285,13 +285,14 @@ def test_basic_dry_run_and_idle_idempotency(binary: str) -> None:
                     "edits": [
                         {"op": "add", "section": "Rules and preferences", "text": "Always run make layout before submitting", "source": 1},
                         {"op": "add", "section": "Active work", "text": "Leaked key sk-secretvalue12345678", "source": 2},
+                        {"op": "add", "section": "Active work", "text": "Leaked ticket CORP-1234", "source": 2},
                     ]
                 },
             )
 
         srv = FakeProviderServer(handler)
         try:
-            write_config(root, srv.base_url())
+            write_config(root, srv.base_url(), 'memory: {secrets: {patterns: ["CORP-[0-9]{4}"]}}\n')
 
             # 1. Dry run previews output, touches neither recent.md nor DB checkpoints.
             res = run_cli(
@@ -310,11 +311,15 @@ def test_basic_dry_run_and_idle_idempotency(binary: str) -> None:
             assert "## Current state (" in res.stdout, res.stdout
             assert "Always run make layout before submitting" in res.stdout, res.stdout
             assert "sk-secretvalue" not in res.stdout, res.stdout
-            assert "rejected edits: secret:provider-key=1" in res.stderr, res.stderr
+            assert "CORP-1234" not in res.stdout, res.stdout
+            assert "secret:provider-key=1" in res.stderr, res.stderr
+            assert "secret:pattern #1=1" in res.stderr, res.stderr
             assert not recent_path.exists(), "dry-run must not create recent.md"
-            # Verify raw secret was redacted before reaching the provider.
+            # Verify raw secret AND custom owner pattern were redacted before reaching the provider.
             user_msg = srv.requests[0]["messages"][-1]["content"]
             assert "sk-testsecret1234567890" not in user_msg, f"secret leaked to prompt: {user_msg}"
+            assert "CORP-9876" not in user_msg, f"custom pattern leaked to prompt: {user_msg}"
+            assert "naïve café" in user_msg, user_msg
             assert "[redacted]" in user_msg, user_msg
 
             # 2. Real run writes recent.md with private 0600 permissions and advances checkpoints.

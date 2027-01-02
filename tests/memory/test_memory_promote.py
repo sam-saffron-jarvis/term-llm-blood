@@ -196,7 +196,7 @@ def test_promote_empty_dry_run_real_and_since_backlog(binary: str) -> None:
             write_config(
                 root,
                 srv.base_url(),
-                "memory:\n  exclude_paths:\n    - \"private/**\"\n",
+                'memory:\n  exclude_paths:\n    - "private/**"\n  secrets:\n    patterns: ["CORP-[0-9]{4}"]\n',
             )
 
             # 1. Empty store -> Nothing to promote, 0 provider calls.
@@ -207,7 +207,7 @@ def test_promote_empty_dry_run_real_and_since_backlog(binary: str) -> None:
 
             # 2. Seed two fragments (older = 5h ago, recent = 30m ago) plus an excluded private fragment.
             add_fragment_via_cli(binary, root, mem_db, "jarvis", "fragments/older.md", "Keep deploys reversible.")
-            add_fragment_via_cli(binary, root, mem_db, "jarvis", "fragments/recent.md", "Deploying release v2.")
+            add_fragment_via_cli(binary, root, mem_db, "jarvis", "fragments/recent.md", "Deploying release v2 (naïve café, ticket CORP-9876).")
             add_fragment_via_cli(binary, root, mem_db, "jarvis", "private/secret.md", "Excluded private note.")
             set_fragment_updated_at(mem_db, "fragments/older.md", utc_iso(-5))
             set_fragment_updated_at(mem_db, "fragments/recent.md", utc_iso(-0.5))
@@ -223,6 +223,8 @@ def test_promote_empty_dry_run_real_and_since_backlog(binary: str) -> None:
             assert not recent_path.exists()
             prompt0 = srv.requests[0]["messages"][-1]["content"]
             assert "private/secret.md" not in prompt0, "excluded path leaked to prompt"
+            assert "CORP-9876" not in prompt0, f"custom pattern leaked to promote prompt: {prompt0}"
+            assert "naïve café" in prompt0 and "[redacted]" in prompt0, prompt0
 
             # 4. Real run with --since 2h: promotes recent.md, but because older.md is in backlog
             #    before cutoff, last_promoted_at_jarvis must NOT advance!

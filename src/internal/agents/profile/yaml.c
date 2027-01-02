@@ -235,7 +235,7 @@ static bool profile_select(struct profile_yaml *p, enum profile_scope scope,
     switch (scope) {
     case PROFILE_FULL: return true;
     case PROFILE_CONFIG:
-        if (!strcmp(key, "agents") || !strcmp(key, "skills") || !strcmp(key, "memory")) return true;
+        if (!strcmp(key, "agents") || !strcmp(key, "skills")) return true;
         if (!p->swarm_config && !strcmp(key, "guardian")) {
             *child = PROFILE_GUARDIAN; // only what shell pre-approval reads
             return true;
