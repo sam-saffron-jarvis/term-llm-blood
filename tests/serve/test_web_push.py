@@ -52,9 +52,9 @@ def main():
     with w:
         db_path = Path(w.env["XDG_DATA_HOME"]) / "term-llm" / "sessions.db"
 
-        # Shell advertises push support and public key.
+        # Shell keeps push unadvertised while delivery is parked (no false promises to the browser).
         st, _, html = w.get("/ui/", headers=auth)
-        assert st == 200 and b"TERM_LLM_PUSH_SUPPORTED=true" in html and vapid_pub.encode() in html, st
+        assert st == 200 and b"TERM_LLM_PUSH_SUPPORTED=false" in html and b"TERM_LLM_VAPID_PUBLIC_KEY" not in html, st
 
         # Unauthorized denied without modifying DB.
         st, _, _ = w.request(
