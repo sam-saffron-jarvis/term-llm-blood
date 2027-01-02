@@ -522,10 +522,6 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = search_op((int)(op - 7), arg);
     if (op >= 11 && op <= 14 && arg)
         v = mutate_op((int)(op - 10), arg);
-    if (op >= 17 && op <= 19 && arg)
-        v = db_web_push_sub(db, (int)(op - 16), arg);
-    if (op == 20 && arg)
-        v = db_web_push_presence(db, arg);
     if (op == 25 && arg)
         v = db_web_session_workspace(db, arg, binding);
     if (op == 26 && arg) {

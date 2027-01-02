@@ -2,6 +2,8 @@ namespace app.serve
 
 // Web Push subscription lifecycle (/v1/push/subscribe) and window presence
 // heartbeats (/v1/push/presence).
+// All SQLite rules live here in Blood and execute via the shared batch runner
+// (app.serve.sessions.sql_exec -> db_sql_batch).
 // Go: internal/app/serve/serve_push_subscriptions.go,
 // internal/app/serve/notification/origin.go, and
 // internal/session/notificationdb/presence.go.
@@ -10,40 +12,6 @@ pub struct WebPushConfig {
     pub public_key: str = "",
     pub private_key: str = "",
     pub subject: str = "",
-}
-
-@derive(std.Json)
-priv struct PushUpsertReq {
-    endpoint: str,
-    p256dh: str,
-    auth: str,
-    vapid_key_id: str,
-    client_kind: str,
-}
-
-@derive(std.Json)
-priv struct PushDeleteReq {
-    id: str,
-    endpoint: str,
-}
-
-@derive(std.Json)
-priv struct PushValidateReq {
-    id: str,
-    vapid_key_id: str,
-}
-
-@derive(std.Json)
-priv struct PushPresenceReq {
-    window_id: str,
-    document_id: str,
-    previous_document_id: str,
-    subscription_id: str,
-    source: str,
-    sequence: i64,
-    active: bool,
-    expires_ms: i64,
-    now_ms: i64,
 }
 
 priv fn resolve_env_value(raw: str) -> str needs { std.sys.Env } {
@@ -88,11 +56,19 @@ pub fn web_push_key_id(public_key: str) -> str {
     digest[0..16].clone()
 }
 
-priv fn push_store_call(op: u64, payload: str) -> str needs { image.Native } {
-    let out = std.bytes.Bytes.zeroed(65536)
-    let n = image.Native.web_store(op, std.bytes.of_str(payload), mut out.slice_mut(0, out.len()))
-    if n == 0 { return "" }
-    out.to_str_range(0, n) catch { _ => "" }
+priv fn first_row_str(rows_json: str, key: str) -> str {
+    try {
+        let cur = std.json.Cursor.new(rows_json)
+        let .Some(row) = cur.next_elem()? else { return "" }
+        app.serve.sessions.sql_row_str(row, key, "")
+    } catch { _ => "" }
+}
+
+priv fn rows_non_empty(rows_json: str) -> bool {
+    try {
+        let cur = std.json.Cursor.new(rows_json)
+        cur.next_elem()?.is_some()
+    } catch { _ => false }
 }
 
 priv fn decode_push_sub_post(raw: str) -> Result<(str, str, str, str), str> fails { std.json.Bad } {
@@ -141,11 +117,7 @@ priv fn decode_push_sub_delete(raw: str) -> Result<(str, str), str> fails { std.
 }
 
 pub fn handle_push_subscribe(req: Request, sessions_enabled: bool, wp: WebPushConfig) needs { image.Native } {
-    if !sessions_enabled {
-        send(503, app.serve.sessions.openai_error("unsupported_error", "persistent push subscription storage is unavailable"))
-        return
-    }
-    if wp.public_key.is_empty() {
+    if !sessions_enabled || !web_push_configured(wp) {
         send(503, app.serve.sessions.openai_error("unsupported_error", "web push is not configured"))
         return
     }
@@ -177,14 +149,32 @@ pub fn handle_push_subscribe(req: Request, sessions_enabled: bool, wp: WebPushCo
             send(400, app.serve.sessions.openai_error("invalid_request_error", "subscription fields are too large"))
             return
         }
-        let res = push_store_call(17, std.json.encode(PushUpsertReq {
-            endpoint, p256dh, auth, vapid_key_id, client_kind: kind,
-        }))
-        if res.is_empty() {
+        let ep_j = std.json.encode(endpoint)
+        let p256_j = std.json.encode(p256dh)
+        let auth_j = std.json.encode(auth)
+        let vk_j = std.json.encode(vapid_key_id)
+        let kind_j = std.json.encode(kind)
+        let batch = match app.serve.sessions.sql_exec(true, [
+            app.serve.sessions.SqlStmt {
+                sql: "INSERT INTO main.push_subscriptions(id,endpoint,key_p256dh,key_auth,status,vapid_key_id,updated_at,last_used_at,client_kind) VALUES(lower(hex(randomblob(16))),?1,?2,?3,'active',?4,datetime('now'),datetime('now'),?5) ON CONFLICT(endpoint) DO UPDATE SET key_p256dh=excluded.key_p256dh,key_auth=excluded.key_auth,status='active',vapid_key_id=excluded.vapid_key_id,client_kind=excluded.client_kind,updated_at=datetime('now'),last_used_at=datetime('now'),last_failure_code='',last_failure='',last_failure_at=NULL",
+                params_json: "[$ep_j,$p256_j,$auth_j,$vk_j,$kind_j]",
+            },
+            app.serve.sessions.SqlStmt {
+                sql: "SELECT id,status,vapid_key_id FROM main.push_subscriptions WHERE endpoint=?1 LIMIT 1",
+                params_json: "[$ep_j]",
+            },
+        ]) {
+            .Ok(v) => move v,
+            .Err(_) => { send(500, app.serve.sessions.openai_error("server_error", "failed to save subscription")); return },
+        }
+        if batch.results.len() < 2 || !rows_non_empty(batch.results[1].rows_json) {
             send(500, app.serve.sessions.openai_error("server_error", "failed to save subscription"))
             return
         }
-        send(201, res)
+        let id = first_row_str(batch.results[1].rows_json, "id")
+        let state = first_row_str(batch.results[1].rows_json, "status")
+        let vkid = first_row_str(batch.results[1].rows_json, "vapid_key_id")
+        send(201, "{\"id\":${std.json.encode(id)},\"state\":${std.json.encode(state)},\"vapid_key_id\":${std.json.encode(vkid)}}")
         return
     }
     if req.method == "DELETE" {
@@ -204,10 +194,16 @@ pub fn handle_push_subscribe(req: Request, sessions_enabled: bool, wp: WebPushCo
             send(400, app.serve.sessions.openai_error("invalid_request_error", "subscription id is required"))
             return
         }
-        let res = push_store_call(18, std.json.encode(PushDeleteReq { id, endpoint }))
-        if res.is_empty() {
-            send(500, app.serve.sessions.openai_error("server_error", "failed to delete subscription"))
-            return
+        let (sql, val_j) = if !id.is_empty() {
+            ("DELETE FROM main.push_subscriptions WHERE id=?1", std.json.encode(id))
+        } else {
+            ("DELETE FROM main.push_subscriptions WHERE endpoint=?1", std.json.encode(endpoint))
+        }
+        let _ = match app.serve.sessions.sql_exec(true, [
+            app.serve.sessions.SqlStmt { sql, params_json: "[$val_j]" },
+        ]) {
+            .Ok(v) => move v,
+            .Err(_) => { send(500, app.serve.sessions.openai_error("server_error", "failed to delete subscription")); return },
         }
         send(200, "{\"ok\":true}")
         return
@@ -280,68 +276,111 @@ priv fn decode_presence_body(raw: str) -> Result<DecodedPresence, str> fails { s
     .Ok(move p)
 }
 
-pub fn handle_push_presence(req: Request, sessions_enabled: bool, wp: WebPushConfig) needs { image.Native, std.sys.Clock } {
+// Pure Blood presence handler returning (status, allow, body) so both idle dispatch
+// and recover() during run_busy execute the exact same rules.
+pub fn push_presence_result(req: Request, sessions_enabled: bool, vapid_key_id: str) -> (u64, str, str) needs { image.Native, std.sys.Clock } {
     if req.method != "POST" {
-        send_allow("POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
-        return
+        return (405, "POST", app.serve.sessions.openai_error("invalid_request_error", "method not allowed"))
     }
     if !app.serve.sessions.is_json_content_type(req.content_type) {
-        send(415, app.serve.sessions.openai_error("invalid_request_error", "Content-Type must be application/json"))
-        return
+        return (415, "", app.serve.sessions.openai_error("invalid_request_error", "Content-Type must be application/json"))
     }
     if !sessions_enabled {
-        send(503, app.serve.sessions.openai_error("unsupported_error", "notification ownership unavailable"))
-        return
+        return (503, "", app.serve.sessions.openai_error("unsupported_error", "notification ownership unavailable"))
     }
     let p = match (decode_presence_body(req.body) catch { _ => .Err("invalid notification presence") }) {
         .Ok(v) => move v,
-        .Err(e) => { send(400, app.serve.sessions.openai_error("invalid_request_error", e)); return },
+        .Err(e) => return (400, "", app.serve.sessions.openai_error("invalid_request_error", e)),
     }
+    let sub_id = p.subscription_id.trim()
     if p.version != 2 || !valid_presence_source(p.source) || !valid_presence_id(p.window_id) ||
-        !valid_presence_id(p.document_id) || p.subscription_id.trim().is_empty() ||
+        !valid_presence_id(p.document_id) || sub_id.is_empty() ||
         p.subscription_id.len() > 100 || p.previous_document_id.len() > 256 || p.sequence <= 0 {
-        send(400, app.serve.sessions.openai_error("invalid_request_error", "invalid notification presence"))
-        return
+        return (400, "", app.serve.sessions.openai_error("invalid_request_error", "invalid notification presence"))
     }
     let exp_ts = std.time.parse_rfc3339(p.expires_at) catch {
-        _ => { send(400, app.serve.sessions.openai_error("invalid_request_error", "invalid notification presence")); return }
+        _ => return (400, "", app.serve.sessions.openai_error("invalid_request_error", "invalid notification presence"))
     }
-    if wp.public_key.is_empty() {
-        send(409, app.serve.sessions.openai_error("notification_origin_conflict", "notification enrollment changed"))
-        return
+    if vapid_key_id.is_empty() {
+        return (409, "", app.serve.sessions.openai_error("notification_origin_conflict", "notification enrollment changed"))
     }
-    let vres = push_store_call(19, std.json.encode(PushValidateReq {
-        id: p.subscription_id.trim(),
-        vapid_key_id: web_push_key_id(wp.public_key),
-    }))
-    let valid = try { std.json.Cursor.new(vres).bool_or("valid", false)? } catch { _ => false }
-    if !valid {
-        send(409, app.serve.sessions.openai_error("notification_origin_conflict", "notification enrollment changed"))
-        return
+
+    // 1. Validate subscription status and detect VAPID key rotation in one atomic transaction.
+    let sub_j = std.json.encode(sub_id)
+    let vk_j = std.json.encode(vapid_key_id)
+    let vbatch = match app.serve.sessions.sql_exec(true, [
+        app.serve.sessions.SqlStmt {
+            sql: "SELECT status, COALESCE(vapid_key_id,'') AS vapid_key_id FROM main.push_subscriptions WHERE id=?1 LIMIT 1",
+            params_json: "[$sub_j]",
+        },
+        app.serve.sessions.SqlStmt {
+            sql: "UPDATE main.push_subscriptions SET status='stale', last_failure_code='vapid_key_mismatch', last_failure='VAPID public key rotated', last_failure_at=datetime('now'), updated_at=datetime('now') WHERE id=?1 AND status='active' AND COALESCE(vapid_key_id,'')<>?2",
+            params_json: "[$sub_j,$vk_j]",
+        },
+    ]) {
+        .Ok(v) => move v,
+        .Err(_) => return (500, "", app.serve.sessions.openai_error("server_error", "failed to validate push subscription")),
     }
+    if vbatch.results.is_empty() || !rows_non_empty(vbatch.results[0].rows_json) {
+        return (409, "", app.serve.sessions.openai_error("notification_origin_conflict", "notification enrollment changed"))
+    }
+    let sub_status = first_row_str(vbatch.results[0].rows_json, "status")
+    let sub_vkid = first_row_str(vbatch.results[0].rows_json, "vapid_key_id")
+    if sub_status != "active" || sub_vkid != vapid_key_id {
+        return (409, "", app.serve.sessions.openai_error("notification_origin_conflict", "notification enrollment changed"))
+    }
+
     let now_ms = std.time.wall_ns() / 1_000_000
     let exp_ms = exp_ts.ns / 1_000_000
     if exp_ms <= now_ms || exp_ms > now_ms + 65_000 {
-        send(409, app.serve.sessions.openai_error("notification_origin_conflict", "notification document binding changed"))
-        return
+        return (409, "", app.serve.sessions.openai_error("notification_origin_conflict", "notification document binding changed"))
     }
-    let pres = push_store_call(20, std.json.encode(PushPresenceReq {
-        window_id: p.window_id,
-        document_id: p.document_id,
-        previous_document_id: p.previous_document_id,
-        subscription_id: p.subscription_id.trim(),
-        source: p.source,
-        sequence: p.sequence,
-        active: p.active,
-        expires_ms: exp_ms,
-        now_ms,
-    }))
-    let ok = try { std.json.Cursor.new(pres).bool_or("ok", false)? } catch { _ => false }
-    if !ok {
-        send(409, app.serve.sessions.openai_error("notification_origin_conflict", "notification document binding changed"))
-        return
+
+    // 2. Enforce window, document, sequence, subscription, and previous_document_id CAS rules
+    //    atomically inside SQL write preconditions; Blood reads row count to decide 200 vs 409.
+    let win_j = std.json.encode(p.window_id)
+    let doc_j = std.json.encode(p.document_id)
+    let prev_j = std.json.encode(p.previous_document_id)
+    let src_j = std.json.encode(p.source)
+    let act_i: i64 = if p.active { 1 } else { 0 }
+    let seq = p.sequence
+
+    // Parameters for guard predicates: ?1=doc, ?2=win, ?3=sub, ?4=seq, ?5=prev, ?6=now_ms
+    let guard = "EXISTS(SELECT 1 FROM main.push_subscriptions WHERE id=?3 AND status='active')"
+    guard.push(" AND NOT EXISTS(SELECT 1 FROM main.notification_documents d WHERE d.document_id=?1 AND (d.retired<>0 OR d.window_id<>?2 OR d.sequence>=?4 OR (d.subscription_id<>?3 AND EXISTS(SELECT 1 FROM main.push_subscriptions ps WHERE ps.id=d.subscription_id AND ps.status='active'))))")
+    guard.push(" AND NOT EXISTS(SELECT 1 FROM main.notification_presence np WHERE np.window_id=?2 AND np.document_id<>?1 AND ((?5<>'' AND ?5<>np.document_id) OR (np.active<>0 AND np.expires_at>?6 AND ?5<>np.document_id)))")
+
+    let pbatch = match app.serve.sessions.sql_exec(true, [
+        app.serve.sessions.SqlStmt {
+            sql: "UPDATE main.notification_documents SET retired=1 WHERE document_id=(SELECT document_id FROM main.notification_presence WHERE window_id=?2 AND document_id<>?1) AND $guard",
+            params_json: "[$doc_j,$win_j,$sub_j,$seq,$prev_j,$now_ms]",
+        },
+        app.serve.sessions.SqlStmt {
+            sql: "INSERT INTO main.notification_documents(document_id,window_id,subscription_id,sequence) SELECT ?1,?2,?3,?4 WHERE $guard ON CONFLICT(document_id) DO UPDATE SET sequence=excluded.sequence,subscription_id=excluded.subscription_id",
+            params_json: "[$doc_j,$win_j,$sub_j,$seq,$prev_j,$now_ms]",
+        },
+        app.serve.sessions.SqlStmt {
+            sql: "INSERT INTO main.notification_presence(window_id,document_id,subscription_id,sequence,active,expires_at,source) SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE changes()=1 ON CONFLICT(window_id) DO UPDATE SET document_id=excluded.document_id,subscription_id=excluded.subscription_id,sequence=excluded.sequence,active=excluded.active,expires_at=excluded.expires_at,source=excluded.source",
+            params_json: "[$win_j,$doc_j,$sub_j,$seq,$act_i,$exp_ms,$src_j]",
+        },
+    ]) {
+        .Ok(v) => move v,
+        .Err(_) => return (500, "", app.serve.sessions.openai_error("server_error", "failed to save presence")),
     }
-    send(200, "{\"ok\":true,\"version\":2}")
+    if pbatch.results.len() < 3 || pbatch.results[1].changes != 1 {
+        return (409, "", app.serve.sessions.openai_error("notification_origin_conflict", "notification document binding changed"))
+    }
+    (200, "", "{\"ok\":true,\"version\":2}")
+}
+
+pub fn handle_push_presence(req: Request, sessions_enabled: bool, wp: WebPushConfig) needs { image.Native, std.sys.Clock } {
+    let vkid = if wp.public_key.is_empty() { "" } else { web_push_key_id(wp.public_key) }
+    let (code, allow, body) = push_presence_result(req, sessions_enabled, vkid)
+    if code == 405 && !allow.is_empty() {
+        send_allow(allow, body)
+    } else {
+        send(code, body)
+    }
 }
 
 test "web_push_key_id and presence validators match Go rules" {
