@@ -1,0 +1,518 @@
+namespace app.memory
+
+pub const DEFAULT_MINE_PROMPT_MAX_TOKENS: i64 = 12000
+pub const DEFAULT_MINE_TAXONOMY_MAX_TOKENS: i64 = 1000
+pub const DEFAULT_MINE_TOOL_MAX_TURNS: i64 = 10
+pub const DEFAULT_MINE_MAX_OUTPUT_TOKENS: i64 = 2048
+pub const DEFAULT_MINE_READ_BYTES: i64 = 8192
+pub const MINE_FRAGMENT_SEARCH_LIMIT: i64 = 8
+pub const MINE_FRAGMENT_LIST_LIMIT: i64 = 20
+pub const MINE_FRAGMENT_SNIPPET_CHARS: u64 = 320
+pub const MINE_TRUNCATE_MARKER: str = "... [truncated for memory mining budget]"
+
+pub const MEMORY_EXTRACTION_SYSTEM_PROMPT: str = "You are a strict memory extraction engine.\n\nGoal: extract durable long-term memory from the provided transcript.\nFocus on stable facts, decisions, preferences, and technical details worth remembering.\nIgnore ephemeral details such as transient errors, one-off debugging steps, and conversational filler.\nStore credential locations, never credential values. A rejected write names its detector; retry corrected content at the same path to resolve it.\n\nUse the provided memory tools to inspect existing fragments and to create or update memory directly.\nPrefer updating existing fragments over creating duplicates.\nWhen finished, reply briefly with plain text like \"done\"."
+
+pub struct MineCandidate {
+    pub summary: SessionSummary,
+    pub agent: str,
+}
+
+pub struct EvidenceRange {
+    pub start: i64,
+    pub end: i64,
+}
+
+pub struct MineLoadResult {
+    pub skipped_before: i64 = 0,
+    pub upper_boundary: bool = false,
+    pub evidence_ranges: Vec<EvidenceRange> = [],
+    pub messages: Vec<SessionMessage> = [],
+    pub next_offset: i64 = 0,
+    pub truncated_messages: i64 = 0,
+    pub assistant_messages_cut: i64 = 0,
+    pub user_messages_cut: i64 = 0,
+    pub prompt_budget_hit: bool = false,
+    pub single_message_clipped: bool = false,
+}
+
+pub struct PromptParts {
+    pub metadata: str,
+    pub taxonomy_map: str,
+    pub transcript: str,
+    pub instructions: str,
+    pub prompt: str,
+}
+
+pub struct TranscriptFitResult {
+    pub messages: Vec<SessionMessage>,
+    pub truncated_messages: i64 = 0,
+    pub assistant_messages_cut: i64 = 0,
+    pub user_messages_cut: i64 = 0,
+    pub single_message_clipped: bool = false,
+}
+
+pub struct ExtractionStats {
+    pub session_id: str = "",
+    pub session_number: i64 = 0,
+    pub agent: str = "",
+    pub start_offset: i64 = 0,
+    pub end_offset: i64 = 0,
+    pub existing_fragments: i64 = 0,
+    pub transcript_messages: i64 = 0,
+    pub prompt_max_tokens: i64 = 0,
+    pub prompt_estimated_tokens: i64 = 0,
+    pub system_tokens: i64 = 0,
+    pub metadata_tokens: i64 = 0,
+    pub taxonomy_tokens: i64 = 0,
+    pub transcript_tokens: i64 = 0,
+    pub transcript_user_tokens: i64 = 0,
+    pub transcript_assistant_tokens: i64 = 0,
+    pub instructions_tokens: i64 = 0,
+    pub tool_turns: i64 = 0,
+    pub tool_calls: i64 = 0,
+    pub tool_names: Vec<str> = [],
+    pub input_tokens: i64 = 0,
+    pub cached_input_tokens: i64 = 0,
+    pub cache_write_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub truncated_messages: i64 = 0,
+    pub assistant_messages_cut: i64 = 0,
+    pub user_messages_cut: i64 = 0,
+    pub prompt_budget_hit: bool = false,
+    pub single_message_clipped: bool = false,
+    pub duration_ms: u64 = 0,
+}
+
+pub struct MineSummaryStats {
+    pub batches: i64 = 0,
+    pub total_duration_ms: u64 = 0,
+    pub total_prompt_tokens: i64 = 0,
+    pub total_tool_calls: i64 = 0,
+    pub total_tool_turns: i64 = 0,
+    pub total_input_tokens: i64 = 0,
+    pub total_output_tokens: i64 = 0,
+    pub slowest: Vec<ExtractionStats> = [],
+}
+
+pub fn estimate_tokens(text: str) -> i64 {
+    ((text.len() + 3) / 4).to_i64()
+}
+
+pub fn fragment_read_limit(read_bytes: i64) -> u64 {
+    if read_bytes > 0 {
+        std.num.min(read_bytes.to_u64(), MAX_FRAGMENT_WRITE_BYTES)
+    } else {
+        MAX_FRAGMENT_WRITE_BYTES
+    }
+}
+
+pub fn excluded_memory_evidence(msg: SessionMessage) -> bool {
+    msg.compaction_tail || msg.role == "system" || msg.role == "developer" || msg.role == "event"
+}
+
+pub fn has_text_evidence(messages: [SessionMessage]) -> bool {
+    for msg in messages {
+        if !excluded_memory_evidence(msg) && msg.role != "tool" && !msg.text_content.trim().is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_tool_call_names(msg: SessionMessage) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for tc in msg.tool_calls {
+        let name = tc.name.trim()
+        if !name.is_empty() && seen.insert(name.clone()) {
+            out.push(move name)
+        }
+    }
+    out
+}
+
+pub fn build_transcript_json(messages: [SessionMessage]) -> str {
+    let items: Vec<str> = []
+    for msg in messages {
+        if excluded_memory_evidence(msg) { continue }
+        let text = if msg.role != "tool" { msg.text_content.trim() } else { "" }
+        let calls = collect_tool_call_names(msg)
+        if text.is_empty() && calls.is_empty() && msg.role == "tool" { continue }
+        let entry = "  {\n    \"role\": ${std.json.encode(msg.role)}"
+        if !text.is_empty() {
+            entry.push(",\n    \"text\": ${std.json.encode(text)}")
+        }
+        if !calls.is_empty() {
+            entry.push(",\n    \"tool_calls\": [\n")
+            for i in 0..calls.len() {
+                if i > 0 { entry.push(",\n") }
+                entry.push("      ${std.json.encode(calls[i])}")
+            }
+            entry.push("\n    ]")
+        }
+        entry.push("\n  }")
+        items.push(move entry)
+    }
+    if items.is_empty() { return "[]" }
+    "[\n${std.text.join(items, ",\n")}\n]"
+}
+
+pub fn build_extraction_prompt_parts(candidate: MineCandidate, start_offset: i64, end_offset: i64, messages: [SessionMessage], taxonomy_map: str) -> PromptParts {
+    let transcript = build_transcript_json(messages)
+    let metadata = "Session metadata:\n- session_id: ${candidate.summary.id}\n- session_number: ${candidate.summary.number}\n- agent: ${candidate.agent}\n- mined_message_range: [$start_offset, $end_offset)\n- transcript_message_count: ${messages.len()}"
+    let instructions = "Instructions:\n- Extract only durable facts, decisions, preferences, and technical details worth remembering long-term.\n- Skip ephemeral content like specific transient errors, one-off debugging output, and conversational filler.\n- The fragment map is intentionally compact and may omit exact duplicates or existing content details.\n- Use lookup tools when you need to confirm whether related memory already exists, inspect exact fragment content, or browse likely paths.\n- Use memory_create_fragment for genuinely new memory.\n- Use memory_update_fragment when an existing fragment should be revised.\n- Avoid duplicate fragments.\n- Fragment content must stay <= 8192 bytes.\n- Paths must be relative and must not contain ../ or be absolute.\n- You may apply multiple create/update tool calls in one extraction batch.\n- When finished, reply with plain text such as \"done\". Do not return JSON."
+    let prompt = "$metadata\n\nExisting fragment map (compact, partial by design):\n$taxonomy_map\n\nTranscript (role + text + tool call names only):\n$transcript\n\n$instructions"
+    PromptParts {
+        metadata: move metadata,
+        taxonomy_map: taxonomy_map.clone(),
+        transcript: move transcript,
+        instructions: move instructions,
+        prompt: move prompt,
+    }
+}
+
+pub fn build_taxonomy_map(fragments: [Fragment], max_tokens: i64) -> str {
+    if max_tokens <= 0 { return "(omitted)" }
+    if fragments.len() == 0 {
+        let base = "Memory fragment map:\n- total_fragments: 0\n- no existing fragments"
+        if estimate_tokens(base) <= max_tokens { return move base }
+        return "fragment_count=0; use lookup tools"
+    }
+    let sorted = fragments.to_vec()
+    // Sort recent-first by updated_at DESC, path ASC.
+    for i in 1..sorted.len() {
+        let cur = sorted[i].clone()
+        let cur_ns = parse_timestamp_ns(cur.updated_at) ?? 0
+        let j = i
+        while j > 0 {
+            let prev = sorted[j - 1]
+            let prev_ns = parse_timestamp_ns(prev.updated_at) ?? 0
+            let swap = if prev_ns == cur_ns { prev.path > cur.path } else { prev_ns < cur_ns }
+            if !swap { break }
+            sorted[j] = sorted[j - 1].clone()
+            j -= 1
+        }
+        sorted[j] = move cur
+    }
+
+    let dir_counts: Map<str, i64> = Map.new()
+    for frag in sorted {
+        let d = path_dir(frag.path)
+        let dir = if d == "." { "(root)" } else { d }
+        let prev = dir_counts.get_cloned(dir) ?? 0
+        dir_counts.insert(dir, prev + 1)
+    }
+    let dirs: Vec<(str, i64)> = []
+    for (k, v) in dir_counts.entries() { dirs.push((k.clone(), v)) }
+    for i in 1..dirs.len() {
+        let cur = dirs[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = dirs[j - 1]
+            let swap = if prev.1 == cur.1 { prev.0 > cur.0 } else { prev.1 < cur.1 }
+            if !swap { break }
+            dirs[j] = dirs[j - 1].clone()
+            j -= 1
+        }
+        dirs[j] = move cur
+    }
+
+    let out = "Memory fragment map:\n- total_fragments: ${sorted.len()}\n- note: compact map only; use lookup tools for exact duplicate checks or content inspection\n"
+    if estimate_tokens(out) > max_tokens {
+        return "fragment_count=${sorted.len()}; use lookup tools"
+    }
+    let dir_budget = max_tokens / 3
+    if dir_budget < 150 { dir_budget = 150 }
+    out.push("Directories:\n")
+    let dir_lines: i64 = 0
+    for (dir_path, cnt) in dirs {
+        let line = "- $dir_path ($cnt)\n"
+        if estimate_tokens("$out$line") > dir_budget { break }
+        out.push(line)
+        dir_lines += 1
+    }
+    if dir_lines == 0 {
+        out.push("- (directory summary omitted for budget)\n")
+    }
+    out.push("Known fragment paths (recent-first, partial if needed):\n")
+    let added: u64 = 0
+    for frag in sorted {
+        let line = "- ${frag.path}\n"
+        if estimate_tokens("$out$line") > max_tokens { break }
+        out.push(line)
+        added += 1
+    }
+    if sorted.len() > added {
+        let omitted = sorted.len() - added
+        let line = "- ... $omitted more path(s) omitted from map; use lookup tools\n"
+        if estimate_tokens("$out$line") <= max_tokens { out.push(line) }
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() { "(omitted)" } else { trimmed }
+}
+
+pub fn protected_taxonomy(p: MemoryProtection, fragments: [Fragment], max_tokens: i64) -> str {
+    let safe: Vec<Fragment> = []
+    for frag in fragments {
+        if protection_excluded(p, frag.path) { continue }
+        let f = frag.clone()
+        f.path = sanitize(p, frag.path)
+        safe.push(move f)
+    }
+    build_taxonomy_map(safe.view_of(), max_tokens)
+}
+
+pub fn truncate_text_to_chars(text: str, limit: u64) -> (str, bool) {
+    let t = text.trim()
+    let total = std.text.char_count(t)
+    if total <= limit { return (t, false) }
+    let byte_end: u64 = 0
+    let count: u64 = 0
+    for (idx, _) in t.char_indices() {
+        if count == limit { byte_end = idx; break }
+        count += 1
+    }
+    let base = t[..byte_end].trim()
+    if base.is_empty() { return (MINE_TRUNCATE_MARKER, true) }
+    ("$base$MINE_TRUNCATE_MARKER", true)
+}
+
+pub fn assistant_message_priority(text: str) -> i64 {
+    let lower = std.text.lower(text.trim())
+    if lower.is_empty() { return 0 }
+    let score: i64 = 0
+    for needle in [
+        "changed", "updated", "configured", "deployed", "restart", "merged", "commit",
+        "pr ", "issue", "path", "url", "http", "https", "provider", "model", "token",
+        "budget", "cache", "fragment", "memory", "version", "tool", "agent", "prompt",
+    ] {
+        if lower.contains(needle) { score += 2 }
+    }
+    for needle in [
+        "- ", "* ", "1. ", "2. ", "##", "```", "/", ".md", ".go", ".rb",
+        "postgres", "redis", "docker", "system", "config",
+    ] {
+        if lower.contains(needle) { score += 1 }
+    }
+    let newlines: i64 = 0
+    for i in 0..lower.len() {
+        if lower.byte(i) == '\n' { newlines += 1 }
+    }
+    if newlines >= 3 { score += 2 }
+    if std.text.char_count(lower) >= 1000 { score += 1 }
+    if score >= 5 { return 2 }
+    if score >= 2 { return 1 }
+    0
+}
+
+priv fn assistant_target_chars(text: str, high: u64, med: u64, low: u64) -> u64 {
+    match assistant_message_priority(text) {
+        2 => high,
+        1 => med,
+        _ => low,
+    }
+}
+
+pub fn estimate_extraction_prompt_tokens(candidate: MineCandidate, start_offset: i64, end_offset: i64, messages: [SessionMessage], taxonomy_map: str) -> i64 {
+    let parts = build_extraction_prompt_parts(candidate, start_offset, end_offset, messages, taxonomy_map)
+    estimate_tokens(MEMORY_EXTRACTION_SYSTEM_PROMPT) + estimate_tokens(parts.prompt)
+}
+
+priv fn slice_first_chars(text: str, count: u64) -> str {
+    if count == 0 { return "" }
+    let seen: u64 = 0
+    for (idx, _) in text.char_indices() {
+        if seen == count { return text[..idx].clone() }
+        seen += 1
+    }
+    text.clone()
+}
+
+priv fn truncate_single_message_for_budget(candidate: MineCandidate, start_offset: i64, next_offset: i64, taxonomy_map: str, msg: SessionMessage, prompt_max_tokens: i64) -> Option<SessionMessage> {
+    let text = msg.text_content.trim()
+    if text.is_empty() {
+        if estimate_extraction_prompt_tokens(candidate, start_offset, next_offset, [msg.clone()], taxonomy_map) <= prompt_max_tokens {
+            return .Some(msg.clone())
+        }
+        return .None
+    }
+    let total = std.text.char_count(text)
+    let lo: u64 = 0
+    let hi: u64 = total
+    let best: Option<u64> = .None
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let cand_text = slice_first_chars(text, mid)
+        if mid < total { cand_text = "${cand_text.trim()}$MINE_TRUNCATE_MARKER" }
+        let clone = msg.clone()
+        clone.text_content = move cand_text
+        if estimate_extraction_prompt_tokens(candidate, start_offset, next_offset, [clone], taxonomy_map) <= prompt_max_tokens {
+            best = .Some(mid)
+            lo = mid + 1
+        } else {
+            if mid == 0 { break }
+            hi = mid - 1
+        }
+    }
+    let .Some(keep) = best else { return .None }
+    let out = msg.clone()
+    let base = slice_first_chars(text, keep).trim()
+    out.text_content = if keep < total { "$base$MINE_TRUNCATE_MARKER" } else { base }
+    .Some(move out)
+}
+
+pub fn fit_messages_for_prompt_budget(candidate: MineCandidate, start_offset: i64, next_offset: i64, messages: [SessionMessage], taxonomy_map: str, prompt_max_tokens: i64) -> (TranscriptFitResult, bool) {
+    let res = TranscriptFitResult { messages: messages.to_vec() }
+    if estimate_extraction_prompt_tokens(candidate, start_offset, next_offset, res.messages.view_of(), taxonomy_map) <= prompt_max_tokens {
+        return (move res, true)
+    }
+    for (high, med, low) in [(1200u64, 600u64, 160u64), (800u64, 320u64, 80u64), (500u64, 180u64, 0u64)] {
+        for i in 0..res.messages.len() {
+            if res.messages[i].role != "assistant" || res.messages[i].text_content.trim().is_empty() { continue }
+            let target = assistant_target_chars(res.messages[i].text_content, high, med, low)
+            let (trimmed, changed) = truncate_text_to_chars(res.messages[i].text_content, target)
+            if !changed { continue }
+            res.messages[i].text_content = move trimmed
+            res.truncated_messages += 1
+            res.assistant_messages_cut += 1
+            if estimate_extraction_prompt_tokens(candidate, start_offset, next_offset, res.messages.view_of(), taxonomy_map) <= prompt_max_tokens {
+                return (move res, true)
+            }
+        }
+    }
+    for i in 0..res.messages.len() {
+        if res.messages[i].role != "user" || res.messages[i].text_content.trim().is_empty() { continue }
+        let (trimmed, changed) = truncate_text_to_chars(res.messages[i].text_content, 4000)
+        if !changed { continue }
+        res.messages[i].text_content = move trimmed
+        res.truncated_messages += 1
+        res.user_messages_cut += 1
+        res.single_message_clipped = true
+        if estimate_extraction_prompt_tokens(candidate, start_offset, next_offset, res.messages.view_of(), taxonomy_map) <= prompt_max_tokens {
+            return (move res, true)
+        }
+    }
+    if res.messages.len() == 1 {
+        if truncate_single_message_for_budget(candidate, start_offset, next_offset, taxonomy_map, res.messages[0], prompt_max_tokens) is .Some(clipped) {
+            res.messages[0] = move clipped
+            res.truncated_messages += 1
+            if res.messages[0].role == "assistant" { res.assistant_messages_cut += 1 }
+            else if res.messages[0].role == "user" { res.user_messages_cut += 1 }
+            res.single_message_clipped = true
+            return (move res, true)
+        }
+    }
+    (move res, false)
+}
+
+pub fn note_stats_tool_call(mut stats: ExtractionStats, name: str) {
+    stats.tool_calls += 1
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return }
+    for existing in stats.tool_names {
+        if existing == trimmed { return }
+    }
+    stats.tool_names.push(trimmed.clone())
+    // Keep sorted
+    for i in 1..stats.tool_names.len() {
+        let cur = stats.tool_names[i].clone()
+        let j = i
+        while j > 0 && stats.tool_names[j - 1] > cur {
+            stats.tool_names[j] = stats.tool_names[j - 1].clone()
+            j -= 1
+        }
+        stats.tool_names[j] = move cur
+    }
+}
+
+pub fn new_extraction_stats(candidate: MineCandidate, start_offset: i64, end_offset: i64, existing_fragments: i64, load: MineLoadResult, parts: PromptParts, prompt_max_tokens: i64) -> ExtractionStats {
+    let user_tokens: i64 = 0
+    let assistant_tokens: i64 = 0
+    for msg in load.messages {
+        let t = msg.text_content.trim()
+        if t.is_empty() { continue }
+        let tok = estimate_tokens(t)
+        if msg.role == "user" { user_tokens += tok }
+        else if msg.role == "assistant" { assistant_tokens += tok }
+    }
+    let sys_t = estimate_tokens(MEMORY_EXTRACTION_SYSTEM_PROMPT)
+    let prompt_t = estimate_tokens(parts.prompt)
+    ExtractionStats {
+        session_id: candidate.summary.id.clone(),
+        session_number: candidate.summary.number,
+        agent: candidate.agent.clone(),
+        start_offset,
+        end_offset,
+        existing_fragments,
+        transcript_messages: load.messages.len().to_i64(),
+        prompt_max_tokens,
+        prompt_estimated_tokens: sys_t + prompt_t,
+        system_tokens: sys_t,
+        metadata_tokens: estimate_tokens(parts.metadata),
+        taxonomy_tokens: estimate_tokens(parts.taxonomy_map),
+        transcript_tokens: estimate_tokens(parts.transcript),
+        transcript_user_tokens: user_tokens,
+        transcript_assistant_tokens: assistant_tokens,
+        instructions_tokens: estimate_tokens(parts.instructions),
+        truncated_messages: load.truncated_messages,
+        assistant_messages_cut: load.assistant_messages_cut,
+        user_messages_cut: load.user_messages_cut,
+        prompt_budget_hit: load.prompt_budget_hit,
+        single_message_clipped: load.single_message_clipped,
+    }
+}
+
+pub fn stats_one_line(s: ExtractionStats) -> str {
+    let tools = if s.tool_names.is_empty() { "-" } else { std.text.join(s.tool_names, ",") }
+    "stats: wall=${s.duration_ms}ms prompt≈${s.prompt_estimated_tokens}t/${s.prompt_max_tokens}t system=${s.system_tokens}t meta=${s.metadata_tokens}t taxonomy=${s.taxonomy_tokens}t transcript=${s.transcript_tokens}t(user=${s.transcript_user_tokens}t assistant=${s.transcript_assistant_tokens}t) instr=${s.instructions_tokens}t existing=${s.existing_fragments} msgs=${s.transcript_messages} turns=${s.tool_turns} tool_calls=${s.tool_calls} tools=$tools usage[in=${s.input_tokens} cached=${s.cached_input_tokens} out=${s.output_tokens} write=${s.cache_write_tokens}] truncated_msgs=${s.truncated_messages} assistant_cut=${s.assistant_messages_cut} user_cut=${s.user_messages_cut} budget_hit=${s.prompt_budget_hit} single_clip=${s.single_message_clipped}"
+}
+
+pub fn summary_stats_add(mut m: MineSummaryStats, s: ExtractionStats) {
+    m.batches += 1
+    m.total_duration_ms += s.duration_ms
+    m.total_prompt_tokens += s.prompt_estimated_tokens
+    m.total_tool_calls += s.tool_calls
+    m.total_tool_turns += s.tool_turns
+    m.total_input_tokens += s.input_tokens + s.cached_input_tokens
+    m.total_output_tokens += s.output_tokens
+    m.slowest.push(s.clone())
+    for i in 1..m.slowest.len() {
+        let cur = m.slowest[i].clone()
+        let j = i
+        while j > 0 && m.slowest[j - 1].duration_ms < cur.duration_ms {
+            m.slowest[j] = m.slowest[j - 1].clone()
+            j -= 1
+        }
+        m.slowest[j] = move cur
+    }
+    if m.slowest.len() > 5 { let _ = m.slowest.pop() catch { _ => ExtractionStats {} } }
+}
+
+pub fn format_summary_stats(m: MineSummaryStats) -> str {
+    if m.batches == 0 { return "" }
+    let avg_prompt = m.total_prompt_tokens / m.batches
+    let avg_ms = m.total_duration_ms / m.batches.to_u64()
+    let out = "\n--- MEMORY MINE STATS ---\nbatches=${m.batches} total_wall=${m.total_duration_ms}ms avg_wall=${avg_ms}ms avg_prompt≈${avg_prompt}t total_tool_calls=${m.total_tool_calls} total_tool_turns=${m.total_tool_turns} total_input=${m.total_input_tokens} total_output=${m.total_output_tokens}\n"
+    if !m.slowest.is_empty() {
+        out.push("slowest batches:\n")
+        for s in m.slowest {
+            out.push("- #${s.session_number} [${s.start_offset},${s.end_offset}) wall=${s.duration_ms}ms prompt≈${s.prompt_estimated_tokens}t tools=${s.tool_calls} (${std.text.join(s.tool_names, ",")}) budget_hit=${s.prompt_budget_hit}\n")
+        }
+    }
+    out
+}
+
+test "taxonomy map groups directories and respects token budget" {
+    let frags: Vec<Fragment> = [
+        Fragment { path: "notes/a.md", updated_at: "2026-03-01T10:00:00Z" },
+        Fragment { path: "notes/b.md", updated_at: "2026-03-02T10:00:00Z" },
+        Fragment { path: "root.md", updated_at: "2026-03-03T10:00:00Z" },
+    ]
+    let m = build_taxonomy_map(frags.view_of(), 1000)
+    assert m.contains("total_fragments: 3")
+    assert m.contains("- notes (2)")
+    assert m.contains("- (root) (1)")
+    assert m.contains("- root.md")
+    let tiny = build_taxonomy_map(frags.view_of(), 10)
+    assert tiny == "fragment_count=3; use lookup tools"
+}

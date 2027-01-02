@@ -1,0 +1,195 @@
+namespace app.memory
+
+// File canonicalization, locking, backup, and atomic replacement for recent.md.
+// Matches Go internal/app/memory/recent_file.go and recent_lock_unix.go.
+
+pub struct RecentFile {
+    pub content: str = "",
+    pub exists: bool = false,
+    pub mod_ns: i64 = 0,
+}
+
+pub fn RecentFile.identity(f: RecentFile) -> str {
+    if !f.exists { return "missing" }
+    sha256_hex(f.content)
+}
+
+pub fn recent_file_eq(a: RecentFile, b: RecentFile) -> bool {
+    a.exists == b.exists && a.content == b.content && a.mod_ns == b.mod_ns
+}
+
+/// Resolves every alias (including symlinks to missing files) to one canonical path.
+pub fn canonical_recent_path(raw_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    canonical_recent_path_depth(raw_path, 0)
+}
+
+priv fn canonical_recent_path_depth(raw_path: str, depth: i64) -> Result<str, str> needs { std.sys.Fs } {
+    if depth > 40 { return .Err("too many symlink levels") }
+    let resolved = std.sys.Fs.resolve(raw_path) catch {
+        std.sys.IoError { .. } => return .Err("resolve path $raw_path failed"),
+    }
+    // Check if the final component itself is a dangling symlink (std.sys.Fs.resolve may leave it or resolve it).
+    let st_opt = try std.sys.Fs.lstat(resolved)
+    if st_opt is .Ok(st) {
+        if st.kind == .Symlink {
+            let target = std.sys.Fs.read_link(resolved) catch {
+                std.sys.IoError { .. } => return .Err("readlink $resolved failed"),
+            }
+            let next = if std.path.is_abs(target) {
+                move target
+            } else {
+                let parent = std.path.parent(resolved) catch { _ => "." }
+                std.path.join(parent, target)
+            }
+            return canonical_recent_path_depth(next, depth + 1)
+        }
+    }
+    .Ok(move resolved)
+}
+
+pub fn read_recent_file(path: str) -> Result<RecentFile, str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Ok(RecentFile {}) }
+            return .Err("read current recent.md: I/O error")
+        },
+    }
+    let content = std.text.from_utf8_slice(bytes.view_of()) catch {
+        _ => return .Err("read current recent.md: invalid UTF-8"),
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .Err("stat current recent.md: I/O error"),
+    }
+    .Ok(RecentFile { content: move content, exists: true, mod_ns: st.modified.ns })
+}
+
+/// Keeps a private copy (0600, O_EXCL) without overwriting an earlier one.
+/// Reuses only a private regular file (not a symlink or group/world readable).
+pub fn backup_recent_file(path: str, content: str, now_ns: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let names = ["$path.bak", "$path${format_backup_stamp(now_ns)}.bak"]
+    for name in names {
+        let lstat_res = try std.sys.Fs.lstat(name)
+        if lstat_res is .Ok(st) {
+            if st.kind == .File && ((st.mode & 0o077u16) == 0u16) {
+                let existing_res = try std.sys.Fs.read(name)
+                if existing_res is .Ok(eb) {
+                    let existing_str = std.text.from_utf8_slice(eb.view_of()) catch { _ => "" }
+                    if existing_str == content {
+                        return .Ok(())
+                    }
+                }
+            }
+        }
+        let open_res = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name), .CreateNew, 0o600u32)
+        match open_res {
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Exists { continue }
+                return .Err("create backup $name failed")
+            },
+            .Ok(fd) => {
+                let w = try std.sys.Fs.write_all(fd, std.bytes.of_str(content))
+                let s_ok = if w.is_ok() { (try std.sys.Fs.sync(fd, .Stable)).is_ok() } else { false }
+                let c = try std.sys.Fs.close(move fd)
+                if w.is_err() || !s_ok || c.is_err() {
+                    let _ = try std.sys.Fs.remove(name)
+                    return .Err("write backup $name failed")
+                }
+                let dir = std.path.parent(name) catch { _ => "." }
+                let _ = std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => () }
+                return .Ok(())
+            },
+        }
+    }
+    .Err("no free backup name")
+}
+
+/// Locks `recent_path + ".lock"` exclusively with flock, creating parent directories if needed.
+pub fn acquire_recent_lock(recent_path: str) -> Result<std.os.Fd, str> needs { std.sys.Fs, std.os.Libc } {
+    let dir = std.path.parent(recent_path) catch { _ => "." }
+    if !dir.is_empty() && dir != "." {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => return .Err("create memory directory: I/O error"),
+        }
+    }
+    let lock_path = "$recent_path.lock"
+    let fd = std.os.lock_file_blocking(lock_path) catch {
+        std.os.Errno { .. } => return .Err("lock recent.md: I/O error"),
+    }
+    .Ok(move fd)
+}
+
+priv fn open_temp_recent_file(dir: str, base: str) -> Result<(str, std.os.Fd), str> needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(base)
+    for attempt in 0..32u64 {
+        let candidate = std.path.join(dir, ".$base.$pid.${nonce + attempt}.tmp")
+        match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, 0o600u32) {
+            .Ok(fd) => return .Ok((move candidate, move fd)),
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .Exists { continue }
+                return .Err("create temp file: I/O error")
+            },
+        }
+    }
+    .Err("create temp file: exhausted attempts")
+}
+
+/// Replaces `recent_path` durably, preserving existing permissions (0600 for new files).
+/// Runs `verify` right before the atomic rename and aborts if it returns Err.
+pub fn write_recent_file_atomically(
+    recent_path: str,
+    content: str,
+    verify: || -> Result<(), str>,
+) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let perm: u32 = 0o600u32
+    let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(recent_path))
+    match st_res {
+        .Ok(st) => {
+            let bits = (st.mode & 0o777u16).to_u32()
+            if bits != 0u32 { perm = bits }
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            if !(kind is .NotFound) { return .Err("stat recent.md: I/O error") }
+        },
+    }
+    let dir = std.path.parent(recent_path) catch { _ => "." }
+    let base = std.path.file_name(recent_path) catch { _ => "recent.md" }
+    let (temp_path, fd) = open_temp_recent_file(dir, base)?
+    let raw_fd = fd.borrow().raw_fd()
+    let write_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(content))
+    if write_res.is_err() {
+        let _ = try std.sys.Fs.close(move fd)
+        let _ = try std.sys.Fs.remove(temp_path)
+        return .Err("write temp file: I/O error")
+    }
+    let sync_res = try std.sys.Fs.sync(fd, .Stable)
+    if sync_res.is_err() {
+        let _ = try std.sys.Fs.close(move fd)
+        let _ = try std.sys.Fs.remove(temp_path)
+        return .Err("sync temp file: I/O error")
+    }
+    let chmod_res = try std.os.fchmod(raw_fd, perm)
+    if chmod_res.is_err() {
+        let _ = try std.sys.Fs.close(move fd)
+        let _ = try std.sys.Fs.remove(temp_path)
+        return .Err("set temp file permissions: chmod failed")
+    }
+    let close_res = try std.sys.Fs.close(move fd)
+    if close_res.is_err() {
+        let _ = try std.sys.Fs.remove(temp_path)
+        return .Err("close temp file: I/O error")
+    }
+    match verify() {
+        .Err(msg) => {
+            let _ = try std.sys.Fs.remove(temp_path)
+            return .Err(msg)
+        },
+        .Ok(_) => {},
+    }
+    let rename_res = try std.sys.Fs.rename_os(std.path.OsPath.from_str(temp_path), std.path.OsPath.from_str(recent_path))
+    if rename_res.is_err() {
+        let _ = try std.sys.Fs.remove(temp_path)
+        return .Err("replace recent.md: rename failed")
+    }
+    let _ = std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => () }
+    .Ok(())
+}

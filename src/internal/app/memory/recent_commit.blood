@@ -1,0 +1,461 @@
+namespace app.memory
+
+// Durable recent.md editor with 3-step pending intent recovery, lock, backup, and verify.
+// Matches Go internal/app/memory/recent_commit.go.
+
+pub fn recent_budget(flag: str, value: i64, bytes_per_unit: i64) -> Result<i64, str> {
+    if value <= 0 {
+        return .Err("$flag must be > 0")
+    }
+    if value > 2147483647 / bytes_per_unit {
+        return .Err("$flag is too large")
+    }
+    let min_b = min_recent_bytes()
+    if value * bytes_per_unit < min_b {
+        return .Err("$flag is too small: recent.md needs at least $min_b bytes")
+    }
+    .Ok(value * bytes_per_unit)
+}
+
+pub struct RecentInput {
+    pub evidence: str = "",
+    pub sources: Vec<RecentSource> = [],
+    pub checkpoints: Vec<MetaUpdate> = [],
+}
+
+pub struct RecentState {
+    pub clocks: Map<str, RecentClock> = Map.new(),
+    pub fences: Vec<RecentFence> = [],
+}
+
+pub struct RecentPending {
+    pub old_id: str = "",
+    pub new_id: str = "",
+    pub updates: Vec<MetaUpdate> = [],
+}
+
+pub struct RecentEditor {
+    pub mem_db: str = "",
+    pub agent: str = "",
+    pub path: str = "",
+    pub max_bytes: i64 = DEFAULT_RECENT_MAX_BYTES,
+    pub dry_run: bool = false,
+    pub protection: MemoryProtection = default_protection(),
+}
+
+pub struct RecentRun {
+    pub disk: RecentFile = RecentFile {},
+    pub on_disk: Vec<RecentItem> = [],
+    pub managed: bool = true,
+    pub now_ns: i64 = 0,
+    pub ledger: RecentLedger = RecentLedger {},
+    pub applied: Map<str, i64> = Map.new(),
+    pub rejected: Map<str, i64> = Map.new(),
+}
+
+pub fn recent_editor_meta_key(agent: str, canonical_path: str, kind: str) -> str {
+    let payload = "$agent\0$canonical_path"
+    "recent_${kind}_v1_${sha256_hex(payload)}"
+}
+
+// ── State & pending JSON codecs (100% wire-compatible with Go) ────────────────
+
+pub fn encode_recent_state(clocks: Map<str, RecentClock>, fences: [RecentFence]) -> str {
+    if clocks.is_empty() && fences.is_empty() {
+        return "{}"
+    }
+    let out = "{"
+    let need_comma = false
+    if !clocks.is_empty() {
+        // Sort keys for deterministic comparison with stored JSON.
+        let keys: Vec<str> = []
+        for (k, _) in clocks.entries() { keys.push(k.clone()) }
+        keys.sort()
+        out.push("\"clocks\":{")
+        for i in 0..keys.len() {
+            if i > 0 { out.push(",") }
+            let k = keys[i]
+            if clocks.lookup(k) is .Some(c) {
+                out.push("${std.json.encode(k)}:{\"r\":${c.room},\"t\":${std.json.encode(format_rfc3339_ns(c.at_ns))}}")
+            }
+        }
+        out.push("}")
+        need_comma = true
+    }
+    if !fences.is_empty() {
+        if need_comma { out.push(",") }
+        out.push("\"fences\":[")
+        for i in 0..fences.len() {
+            if i > 0 { out.push(",") }
+            let f = fences[i]
+            out.push("{\"k\":${std.json.encode(f.key)},\"r\":${f.room},\"t\":${std.json.encode(format_rfc3339_ns(f.at_ns))}")
+            if !f.by.is_empty() {
+                out.push(",\"by\":${std.json.encode(f.by)}")
+            }
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+pub fn decode_recent_state(raw: str) -> Result<RecentState, str> {
+    decode_recent_state_inner(raw) catch { _ => .Err("invalid recent state json") }
+}
+
+priv fn decode_recent_state_inner(raw: str) -> Result<RecentState, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    if cur.kind()? != .Object { return .Err("not an object") }
+    let state = RecentState {}
+    if (cur.opt_field("clocks")?) is .Some(cc) && cc.kind()? == .Object {
+        let mut_cc = cc
+        while (mut_cc.next_field()?) is .Some(f) {
+            if f.value.kind()? != .Object { return .Err("bad clock") }
+            let r = json_i64_or(f.value, "r", 0)
+            let t_str = json_str_or(f.value, "t")
+            let t_ns = parse_timestamp_ns(t_str) ?? 0
+            let key_s = f.key_str()?
+            state.clocks.insert(move key_s, RecentClock { room: r, at_ns: t_ns })
+        }
+    }
+    if (cur.opt_field("fences")?) is .Some(fc) && fc.kind()? == .Array {
+        let mut_fc = fc
+        while (mut_fc.next_elem()?) is .Some(elem) {
+            if elem.kind()? != .Object { return .Err("bad fence") }
+            let k = json_str_or(elem, "k")
+            let r = json_i64_or(elem, "r", 0)
+            let t_str = json_str_or(elem, "t")
+            let t_ns = parse_timestamp_ns(t_str) ?? 0
+            let by = json_str_or(elem, "by")
+            state.fences.push(RecentFence { key: move k, room: r, at_ns: t_ns, by: move by })
+        }
+    }
+    .Ok(move state)
+}
+
+priv fn meta_merge_str(m: MetaMerge) -> str {
+    match m {
+        .Replace => "",
+        .MaxInt => "int",
+        .MaxTime => "time",
+    }
+}
+
+priv fn parse_meta_merge(s: str) -> MetaMerge {
+    match s {
+        "int" => .MaxInt,
+        "time" => .MaxTime,
+        _ => .Replace,
+    }
+}
+
+pub fn encode_recent_pending(p: RecentPending) -> str {
+    let out = "{\"old\":${std.json.encode(p.old_id)},\"new\":${std.json.encode(p.new_id)},\"updates\":["
+    for i in 0..p.updates.len() {
+        if i > 0 { out.push(",") }
+        let u = p.updates[i]
+        out.push("{\"k\":${std.json.encode(u.key)}")
+        if !u.value.is_empty() {
+            out.push(",\"v\":${std.json.encode(u.value)}")
+        }
+        let ms = meta_merge_str(u.merge)
+        if !ms.is_empty() {
+            out.push(",\"m\":${std.json.encode(ms)}")
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn decode_recent_pending(raw: str) -> Result<RecentPending, str> {
+    decode_recent_pending_inner(raw) catch { _ => .Err("invalid pending json") }
+}
+
+priv fn decode_recent_pending_inner(raw: str) -> Result<RecentPending, str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw)
+    if cur.kind()? != .Object { return .Err("not object") }
+    let out = RecentPending {
+        old_id: json_str_or(cur, "old"),
+        new_id: json_str_or(cur, "new"),
+        updates: [],
+    }
+    if (cur.opt_field("updates")?) is .Some(uc) && uc.kind()? == .Array {
+        let mut_uc = uc
+        while (mut_uc.next_elem()?) is .Some(elem) {
+            if elem.kind()? != .Object { return .Err("bad update") }
+            out.updates.push(MetaUpdate {
+                key: json_str_or(elem, "k"),
+                value: json_str_or(elem, "v"),
+                merge: parse_meta_merge(json_str_or(elem, "m")),
+            })
+        }
+    }
+    .Ok(move out)
+}
+
+// ── Editor lifecycle ──────────────────────────────────────────────────────────
+
+pub fn recent_editor_verify(path: str, disk: RecentFile) -> Result<(), str> needs { std.sys.Fs } {
+    let current = read_recent_file(path)?
+    if current.identity() != disk.identity() {
+        return .Err("recent.md changed while it was being updated; checkpoints are unchanged; retry the update")
+    }
+    .Ok(())
+}
+
+pub fn recent_editor_finish(ed: RecentEditor, updates: [MetaUpdate]) -> Result<(), str> needs { SqlNative } {
+    let all = updates.to_vec()
+    all.push(MetaUpdate { key: recent_editor_meta_key(ed.agent, ed.path, "pending"), value: "", merge: .Replace })
+    match commit_meta(ed.mem_db, all) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("commit recent.md checkpoints (the next run finishes this): $e"),
+    }
+}
+
+pub fn recent_editor_recover_pending(ed: RecentEditor, disk: RecentFile) -> Result<bool, str> needs { SqlNative, std.sys.Stdio } {
+    let raw = match get_meta(ed.mem_db, recent_editor_meta_key(ed.agent, ed.path, "pending")) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("read recent.md intent: $e"),
+    }
+    if raw.is_empty() { return .Ok(false) }
+    let parsed = decode_recent_pending(raw)
+    let landed = match parsed {
+        .Ok(p) => p.new_id == disk.identity(),
+        .Err(_) => false,
+    }
+    if ed.dry_run {
+        if landed {
+            print_err("memory: the last recent.md update still needs its checkpoints recorded; run once without --dry-run\n")
+        }
+        return .Ok(landed)
+    }
+    if landed {
+        let p = match parsed {
+            .Ok(v) => v,
+            .Err(_) => RecentPending {},
+        }
+        let _ = recent_editor_finish(ed, p.updates.view_of())?
+        return .Ok(false)
+    }
+    let old_matches = match parsed {
+        .Ok(p) => p.old_id == disk.identity(),
+        .Err(_) => false,
+    }
+    if !old_matches {
+        print_err("warning: recent.md changed after an interrupted update; continuing from the current file\n")
+    }
+    let _ = recent_editor_finish(ed, [])?
+    .Ok(false)
+}
+
+pub fn recent_editor_open(ed: RecentEditor, disk: RecentFile, state_in: RecentState, mut input: RecentInput, now_ns: i64) -> RecentRun {
+    let run = RecentRun {
+        disk: disk.clone(),
+        on_disk: [],
+        managed: true,
+        now_ns,
+        ledger: RecentLedger {},
+        applied: Map.new(),
+        rejected: Map.new(),
+    }
+    let file_time = if disk.mod_ns > now_ns { now_ns } else { disk.mod_ns }
+    let (on_disk, managed) = parse_recent(disk.content)
+    run.on_disk = move on_disk
+    run.managed = managed
+    if !run.managed {
+        let ev = RecentEvidence { text: input.evidence.clone(), sources: input.sources.clone() }
+        ev.add(
+            RecentSource { at_ns: file_time, unresolved: file_time <= 0 },
+            "Existing recent.md to convert (add every fact that still matters)",
+            sanitize(ed.protection, disk.content),
+        )
+        input.evidence = move ev.text
+        input.sources = move ev.sources
+    }
+    let clocks = if !run.managed || !disk.exists { Map.new<str, RecentClock>() } else { state_in.clocks.clone() }
+    for i in 0..input.sources.len() {
+        if input.sources[i].at_ns <= 0 {
+            input.sources[i].unresolved = true
+        }
+        if input.sources[i].at_ns <= 0 || input.sources[i].at_ns > now_ns {
+            input.sources[i].at_ns = now_ns
+        }
+    }
+    run.ledger = open_recent_ledger(run.on_disk.view_of(), clocks, state_in.fences.view_of(), file_time, now_ns)
+    let redacted_n = run.ledger.redact(ed.protection)
+    if redacted_n > 0 {
+        run.applied.insert("redacted", redacted_n)
+    }
+    run.ledger.expire(now_ns)
+    run
+}
+
+pub fn recent_run_render(ed: RecentEditor, run: RecentRun, asked: bool) -> Result<RecentFile, str> {
+    let undated: Vec<RecentItem> = []
+    for item in run.ledger.items {
+        let copy = item.clone()
+        copy.day = ""
+        undated.push(move copy)
+    }
+    if check_text(ed.protection, render_recent_body(undated.view_of())) is .Err(dets) {
+        return .Err("check recent.md: ${detector_rejection_message(dets.view_of())}")
+    }
+    if run.managed &&
+        render_recent_body(run.ledger.items.view_of()) == render_recent_body(run.on_disk.view_of()) &&
+        (!asked || (run.disk.exists && run.disk.content.len().to_i64() <= ed.max_bytes)) {
+        return .Ok(run.disk.clone())
+    }
+    .Ok(RecentFile {
+        content: render_recent(run.ledger.items.view_of(), run.now_ns),
+        exists: true,
+        mod_ns: 0,
+    })
+}
+
+pub fn recent_run_report(run: RecentRun) needs { std.sys.Stdio } {
+    for loss in run.ledger.lost {
+        print_err("memory: recent.md ${loss.display()}\n")
+    }
+    if !run.applied.is_empty() {
+        print_err("memory: recent.md ${recent_tally_string(run.applied)}\n")
+    }
+    if !run.rejected.is_empty() {
+        print_err("memory: recent.md rejected edits: ${recent_tally_string(run.rejected)}\n")
+    }
+}
+
+pub fn recent_editor_replace(ed: RecentEditor, disk: RecentFile, next: RecentFile, updates: [MetaUpdate]) -> Result<(), str>
+needs { SqlNative, std.sys.Fs, std.os.Libc } {
+    let pending_json = encode_recent_pending(RecentPending {
+        old_id: disk.identity(),
+        new_id: next.identity(),
+        updates: updates.to_vec(),
+    })
+    let record_res = commit_meta(ed.mem_db, [MetaUpdate {
+        key: recent_editor_meta_key(ed.agent, ed.path, "pending"),
+        value: move pending_json,
+        merge: .Replace,
+    }])
+    if record_res is .Err(e) {
+        return .Err("record recent.md intent: $e")
+    }
+    let path_copy = ed.path.clone()
+    let disk_copy = disk.clone()
+    let write_res = write_recent_file_atomically(ed.path, next.content) {
+        recent_editor_verify(path_copy, disk_copy)
+    }
+    if write_res is .Err(e) {
+        if read_recent_file(ed.path) is .Ok(cur) && cur.identity() != next.identity() {
+            let _ = recent_editor_finish(ed, [])
+        }
+        return .Err("write recent.md: $e")
+    }
+    recent_editor_finish(ed, updates)
+}
+
+pub fn recent_editor_publish(ed: RecentEditor, run: RecentRun, next: RecentFile, updates: [MetaUpdate]) -> Result<(), str>
+needs { SqlNative, std.sys.Fs, std.os.Libc } {
+    let _ = recent_editor_verify(ed.path, run.disk)?
+    if recent_file_eq(next, run.disk) {
+        return commit_meta(ed.mem_db, updates.to_vec())
+    }
+    if !run.managed {
+        if backup_recent_file(ed.path, run.disk.content, run.now_ns) is .Err(e) {
+            return .Err("back up recent.md before converting it: $e")
+        }
+    }
+    recent_editor_replace(ed, run.disk, next, updates)
+}
+
+/// Runs the full recentEditor lifecycle under canonical path resolution and optional lock.
+pub fn run_recent_editor(
+    mut ed: RecentEditor,
+    collect_fn: |i64, bool| -> Result<RecentInput, str>,
+    propose_fn: |str| -> Result<Vec<str>, str>,
+) -> Result<(), str>
+needs { SqlNative, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let canonical = match canonical_recent_path(ed.path) {
+        .Ok(p) => move p,
+        .Err(e) => return .Err("resolve recent.md: $e"),
+    }
+    ed.path = move canonical
+    if ed.dry_run {
+        return run_recent_editor_update(ed, collect_fn, propose_fn)
+    }
+    let lock_fd = acquire_recent_lock(ed.path)?
+    let res = run_recent_editor_update(ed, collect_fn, propose_fn)
+    let _ = try std.sys.Fs.close(move lock_fd)
+    res
+}
+
+priv fn run_recent_editor_update(
+    ed: RecentEditor,
+    collect_fn: |i64, bool| -> Result<RecentInput, str>,
+    propose_fn: |str| -> Result<Vec<str>, str>,
+) -> Result<(), str>
+needs { SqlNative, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let disk = read_recent_file(ed.path)?
+    let unrecorded = recent_editor_recover_pending(ed, disk)?
+    if unrecorded { return .Ok(()) }
+
+    let stored = match get_meta(ed.mem_db, recent_editor_meta_key(ed.agent, ed.path, "state")) {
+        .Ok(v) => move v,
+        .Err(e) => return .Err("read recent.md state: $e"),
+    }
+    let state = RecentState {}
+    if !stored.is_empty() {
+        match decode_recent_state(stored) {
+            .Ok(s) => state = move s,
+            .Err(_) => print_err("warning: recent.md clocks are unreadable; using the dates in the file\n"),
+        }
+    }
+
+    let now_ns = now_epoch_ns()
+    let input = collect_fn(now_ns, !disk.exists)?
+    let run = recent_editor_open(ed, disk, state, mut input, now_ns)
+
+    let has_sources = !input.sources.is_empty()
+    if has_sources {
+        let prompt = recent_user_prompt(run.ledger.items.view_of(), input.evidence)
+        let edits = propose_fn(prompt)?
+        let (applied, rejected) = run.ledger.apply(edits.view_of(), input.sources.view_of(), run.now_ns, ed.protection)
+        for (k, v) in applied.entries() {
+            run.applied.insert(k.clone(), v)
+        }
+        run.rejected = move rejected
+        run.ledger.fit(ed.max_bytes, run.now_ns)
+        if !run.managed && run.ledger.items.is_empty() {
+            return .Err("convert recent.md: the response kept no usable item (rejected: ${recent_tally_string(run.rejected)}); the file and checkpoints are unchanged; the file was last changed on ${format_utc_day(run.disk.mod_ns)}, so if its facts have expired, rewrite those that still matter as \"- fact\" lines under \"### ${recent_room_name(RECENT_RULES_ROOM)}\" or another section, or move the file to an archive, then retry")
+        }
+    }
+
+    let next = recent_run_render(ed, run, has_sources)?
+    if ed.dry_run {
+        if has_sources || !recent_file_eq(next, run.disk) {
+            let trimmed = if next.content.ends_with("\n") {
+                next.content[..(next.content.len() - 1)].clone()
+            } else {
+                next.content.clone()
+            }
+            print_out("${sanitize(ed.protection, trimmed)}\n")
+        }
+        recent_run_report(run)
+        return .Ok(())
+    }
+
+    run.ledger.prune_fences(now_ns)
+    let encoded = encode_recent_state(run.ledger.clocks(), run.ledger.fences.view_of())
+    let updates = input.checkpoints.clone()
+    if encoded != stored && (!stored.is_empty() || encoded != "{}") {
+        updates.push(MetaUpdate {
+            key: recent_editor_meta_key(ed.agent, ed.path, "state"),
+            value: move encoded,
+            merge: .Replace,
+        })
+    }
+    let _ = recent_editor_publish(ed, run, next, updates.view_of())?
+    recent_run_report(run)
+    .Ok(())
+}

@@ -1,0 +1,146 @@
+namespace app.memory
+
+// Evidence builder and fragment dating for recent.md updates.
+// Matches Go internal/app/memory/recent_evidence.go.
+
+priv const MAX_RECENT_FRAGMENT_LINKS: u64 = 8
+priv const RECENT_SPAN_TAIL_MESSAGES: i64 = 50
+
+pub struct RecentSource {
+    pub at_ns: i64 = 0,
+    pub unresolved: bool = false,
+}
+
+pub fn RecentSource.label(s: RecentSource, number: u64) -> str {
+    if s.unresolved || s.at_ns <= 0 {
+        "[$number date unknown, add only]"
+    } else {
+        "[$number ${format_rfc3339_sec(s.at_ns)}]"
+    }
+}
+
+pub struct RecentEvidence {
+    pub text: str = "",
+    pub sources: Vec<RecentSource> = [],
+}
+
+pub fn indent_evidence(text: str) -> str {
+    text.trim().replace("\n", "\n  ")
+}
+
+pub fn RecentEvidence.add(mut e: RecentEvidence, source: RecentSource, title: str, body: str) {
+    if !e.text.is_empty() {
+        e.text.push("\n\n")
+    }
+    e.sources.push(source.clone())
+    let lbl = source.label(e.sources.len())
+    e.text.push("$lbl $title:\n  ${indent_evidence(body)}")
+}
+
+pub fn RecentEvidence.add_fragments(
+    mut e: RecentEvidence,
+    mem_db: str,
+    sess_db: str,
+    fragments: [Fragment],
+    max_chars: i64,
+    protection: MemoryProtection,
+) -> Result<(), str> needs { SqlNative } {
+    let used: i64 = 0
+    for frag in fragments {
+        let title = "Fragment ${sanitize(protection, frag.path)}"
+        let body = sanitize(protection, frag.content)
+        let add_len = title.len().to_i64() + body.len().to_i64()
+        if used + add_len > max_chars {
+            continue
+        }
+        let source = recent_fragment_source(mem_db, sess_db, frag)?
+        used += add_len
+        e.add(source, title, body)
+    }
+    .Ok(())
+}
+
+pub fn recent_fragment_source(mem_db: str, sess_db: str, frag: Fragment) -> Result<RecentSource, str> needs { SqlNative } {
+    let frag_updated = parse_timestamp_ns(frag.updated_at) ?? 0
+    let source = RecentSource { at_ns: frag_updated, unresolved: false }
+    let links = match get_fragment_sources(mem_db, frag.agent, frag.path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("date fragment for recent.md: $e"),
+    }
+    let edited = truncate_to_sec_ns(frag_updated)
+    let current: Vec<FragmentSource> = []
+    for link in links {
+        let created = parse_timestamp_ns(link.created_at) ?? 0
+        if created >= edited {
+            current.push(link.clone())
+        }
+    }
+    if current.is_empty() {
+        source.unresolved = links.is_empty() && frag.source == "mine"
+        return .Ok(move source)
+    }
+    let start_idx: u64 = if current.len() > MAX_RECENT_FRAGMENT_LINKS {
+        current.len() - MAX_RECENT_FRAGMENT_LINKS
+    } else {
+        0
+    }
+    let newest: i64 = 0
+    for i in start_idx..current.len() {
+        let at = last_message_time(sess_db, current[i])
+        if at > newest { newest = at }
+    }
+    if newest <= 0 {
+        source.unresolved = true
+        return .Ok(move source)
+    }
+    source.at_ns = newest
+    .Ok(move source)
+}
+
+priv fn last_message_time(sess_db: str, link: FragmentSource) -> i64 needs { SqlNative } {
+    if sess_db.is_empty() { return 0 }
+    let offset = link.turn_end - RECENT_SPAN_TAIL_MESSAGES
+    let start = if link.turn_start > offset { link.turn_start } else { offset }
+    let msgs = match session_messages_from(sess_db, link.session_id, start, RECENT_SPAN_TAIL_MESSAGES) {
+        .Ok(v) => v,
+        .Err(_) => return 0,
+    }
+    let best: i64 = 0
+    for msg in msgs {
+        if msg.sequence < link.turn_end {
+            let t = parse_timestamp_ns(msg.created_at) ?? 0
+            if t > best { best = t }
+        }
+    }
+    best
+}
+
+pub fn list_recent_fragments(mem_db: str, agent: str, protection: MemoryProtection) -> Result<Vec<Fragment>, str> needs { SqlNative } {
+    let raw = match list_fragments(mem_db, agent) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("list fragments for recent.md: $e"),
+    }
+    let frags: Vec<Fragment> = []
+    for f in raw {
+        if !protection_excluded(protection, f.path) {
+            frags.push(f.clone())
+        }
+    }
+    // Sort most recently updated first (stable).
+    for i in 1..frags.len() {
+        let cur = frags[i].clone()
+        let cur_ns = parse_timestamp_ns(cur.updated_at) ?? 0
+        let j = i
+        while j > 0 {
+            let prev_ns = parse_timestamp_ns(frags[j - 1].updated_at) ?? 0
+            if prev_ns < cur_ns {
+                frags[j] = frags[j - 1].clone()
+                j -= 1
+            } else {
+                break
+            }
+        }
+        frags[j] = move cur
+    }
+    .Ok(move frags)
+}

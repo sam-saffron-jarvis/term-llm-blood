@@ -4,19 +4,12 @@ Go term-llm changes daily. Catch up **before** starting new porting work, so you
 don't port code that has already been replaced or build on behavior Go has since
 changed.
 
-**Caught up to:** `0fe3a3ca396b4286024e3c093683e00cabe89c3c` (two commits after v0.9.175)
+**Caught up to:** `f3e656eb6b30320556959d1ac8222736dbc56125` (seven commits after v0.9.175)
 
 Every Go change up to and including that commit has been checked, and ported if
 it affects a command or area this port has, including anything new Go added there.
 Whole commands and areas the port doesn't have yet don't count: port those from
 the latest Go when you get to them.
-
-**Ported ahead of it:**
-
-- `3a2892f91`: Blood highlighting in Markdown and `/file` fences, and the web UI.
-  Its parent model changes apply once web agents start child agents.
-- `f5d7f195b`: clean chat exports, `jobs --token=`, and the `exec` example. Its
-  retry output applies once `loop` streams.
 
 **Still open at or before it:** parts of these commits that the port could not
 match yet. Each is described in the guide named here. Close them before they grow.
@@ -28,6 +21,9 @@ match yet. Each is described in the guide named here. Close them before they gro
 | `ccfffb0b6` | `serve` agents, `serve api` and named jobs accept a remote provider only when it has an `on_refusal` rule; Go accepts any | [automation](docs/automation.md) |
 | `39788763d` | The proxy's client config editor, preview and export; discovered rules on routes that still use the Go SDK | [automation](docs/automation.md) |
 | `0fe3a3ca3` | Live and saved model lists in [shell completion](docs/cli.md#shell-completion); `ask`, `chat`, `serve` and `serve proxy` still parse their flags a second time behind the command tree | [cli](docs/cli.md#command-tree-coverage) |
+| `3a2892f91` | The parent model rules for child agents in `serve web`, which does not start them through the shared lifecycle yet | [automation](docs/automation.md) |
+| `cd0a17b94` | A web model switch that shortens or hands over the context; Blood always carries the history over as it is | [automation](docs/automation.md) |
+| `f5d7f195b` | Separating retried output in `loop`, which does not stream yet | [cli](docs/cli.md#command-tree-coverage) |
 
 ## See what is new
 
