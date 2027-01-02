@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 static sqlite3 *db;
+static char process_owner[32];
 static int execute(const char *sql) { return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK; }
 static int path_contains(const char *outer, const char *inner) {
     size_t n = strlen(outer);
@@ -106,6 +107,12 @@ static int store_open(int persist, const char *workspace, const char *custom_pat
         sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist_wal);
         sqlite3_exec(db, "PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
     }
+    unsigned char ob[9];
+    if (getrandom(ob, sizeof ob, 0) != sizeof ob)
+        return 0;
+    memcpy(process_owner, "owner_", 6);
+    for (int i = 0; i < 9; i++)
+        snprintf(process_owner + 6 + i * 2, 3, "%02x", ob[i]);
     return 1;
 }
 // Immutable startup binding. Keep these out of the public API: only the
@@ -531,7 +538,8 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
             char errbuf[512] = "";
             json_t *res = db_sql_batch(db, stmts, errbuf, sizeof errbuf);
             if (res && execute(write ? "COMMIT" : "ROLLBACK")) {
-                v = json_pack("{s:b,s:o,s:{s:b,s:s,s:s,s:s}}", "ok", 1, "results", res,
+                v = json_pack("{s:b,s:o,s:s,s:{s:b,s:s,s:s,s:s}}", "ok", 1, "results", res,
+                              "owner", process_owner,
                               "bound", "active", binding != NULL, "agent", bound("agent"),
                               "root", bound("root"), "workspace", bound("workspace"));
             } else {

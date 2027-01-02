@@ -284,12 +284,14 @@ def main():
     #    second turn on same session goes running -> unseen.
     turn_started = threading.Event()
     turn_release = threading.Event()
+    llm_calls = [0]
 
     class FakeLLMHandler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_POST(self):
+            llm_calls[0] += 1
             n = int(self.headers.get("Content-Length") or 0)
             if n:
                 self.rfile.read(n)
@@ -321,7 +323,7 @@ def main():
 
     try:
         with tempfile.TemporaryDirectory() as shared_xdg:
-            w2 = Web(binary, "--token", token, auth=True, base_url=f"http://127.0.0.1:{llm_port}/v1")
+            w2 = Web(binary, "--token", token, "--no-projects", auth=True, base_url=f"http://127.0.0.1:{llm_port}/v1")
             w2.env["XDG_DATA_HOME"] = shared_xdg
 
             def run_streaming_turn(web_inst, prompt, session_id="", client_id=""):
@@ -410,7 +412,7 @@ def main():
                 db.commit()
 
             # Restart a brand-new server process pointing at the SAME shared_xdg / sessions.db.
-            w3 = Web(binary, "--token", token, auth=True, base_url=f"http://127.0.0.1:{llm_port}/v1")
+            w3 = Web(binary, "--token", token, "--no-projects", auth=True, base_url=f"http://127.0.0.1:{llm_port}/v1")
             w3.env["XDG_DATA_HOME"] = shared_xdg
             with w3:
                 # 1) real_sid stays seen after restart!
@@ -462,6 +464,51 @@ def main():
                 assert st == 200
                 unseen2 = {it["session_id"]: it for it in json.loads(body)["items"]}
                 assert real_sid in unseen2 and unseen2[real_sid]["attention_seq"] > seq1, unseen2
+
+                # Verify per-process owner_instance_id: must start with "owner_", differ from
+                # store_instance_id, and differ between server process w2 (turn 1) and w3 (turn 2).
+                with sqlite3.connect(shared_db) as db:
+                    owners = [
+                        row[0]
+                        for row in db.execute(
+                            "SELECT owner_instance_id FROM serve_response_lifecycle WHERE session_id=? ORDER BY started_at ASC",
+                            (real_sid,),
+                        ).fetchall()
+                    ]
+                assert len(owners) == 2, owners
+                assert all(o.startswith("owner_") and o != store_id2 for o in owners), (owners, store_id2)
+                assert owners[0] != owners[1], f"expected distinct per-process owners, got {owners}"
+
+                # Foreign-owner admission refusal: insert a live running row owned by another
+                # process, then post a turn. Must be refused (409), provider must NOT be called,
+                # and the foreign lifecycle row must be completely unchanged.
+                now_ms = int(time.time() * 1000)
+                foreign_exp = now_ms + 60000
+                with sqlite3.connect(shared_db) as db:
+                    db.execute(
+                        "INSERT INTO serve_response_lifecycle(response_id,session_id,run_epoch,state,owner_instance_id,fencing_token,lease_expires_at,started_rev,final_rev,durable_output_count,attention_seq,started_at,updated_at) "
+                        "VALUES('resp_foreign_live',?,2,'running','owner_other_proc',7777,?,4,4,0,0,?,?)",
+                        (real_sid, foreign_exp, now_ms, now_ms),
+                    )
+                    db.commit()
+
+                before_calls = llm_calls[0]
+                st, _, body = w3.request(
+                    "POST",
+                    "/ui/v1/responses",
+                    json.dumps({"input": "Must be refused", "stream": True, "client_message_id": "c-foreign-refuse"}).encode(),
+                    {**jauth, "X-Term-LLM-Session-ID": real_sid, "X-Term-LLM-UI-Version": "test"},
+                )
+                assert st == 409, (st, body)
+                assert llm_calls[0] == before_calls, f"provider was called despite foreign owner ({before_calls} -> {llm_calls[0]})"
+
+                with sqlite3.connect(shared_db) as db:
+                    rows = db.execute(
+                        "SELECT response_id, state, owner_instance_id, fencing_token, lease_expires_at "
+                        "FROM serve_response_lifecycle WHERE session_id=? AND state='running'",
+                        (real_sid,),
+                    ).fetchall()
+                assert rows == [("resp_foreign_live", "running", "owner_other_proc", 7777, foreign_exp)], rows
     finally:
         llm_srv.shutdown()
         llm_srv.server_close()
