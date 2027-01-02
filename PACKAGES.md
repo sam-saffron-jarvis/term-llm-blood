@@ -28,6 +28,7 @@ directory and its row get out of step.
 | `internal/app/serve/completions` | `internal/app/serve` | The `/v1/chat/completions` endpoint |
 | `internal/app/serve/jobs` | Same | Jobs server, scheduler and API |
 | `internal/app/serve/jobs/runner` | `internal/app/serve/jobs` | Runs jobs that use a named agent |
+| `internal/app/serve/modelswap` | Same | Model and provider switching in web sessions |
 | `internal/app/serve/sessioninputs` | Same | Shared session prompt resolution |
 | `internal/app/serve/sessions` | `internal/app/serve` | Web sessions, runs, replay and recovery |
 | `internal/app/serve/uploads` | `internal/app/serve` | Web attachments |
