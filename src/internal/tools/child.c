@@ -483,7 +483,7 @@ struct runtime_child {
     char *agent, *cwd, *approval_buf;
     size_t approval_used;
     uint64_t approval_expires_ms;
-    bool approval_pending;
+    bool approval_pending, approval_web;
     bool started, done, cancelled, complete, line_overflow;
     background_steer *steer;
     size_t used, allocated, text_len;
@@ -670,7 +670,8 @@ static struct runtime_child *runtime_start(const char *wire, const char **error)
     child = calloc(1,sizeof(*child));
     if (!child) goto done;
     child->ready = child->output = child->approval = -1;
-    if (approval_terminal()) {
+    child->approval_web = json_is_true(json_object_get(request, "web_approval"));
+    if (approval_terminal() || child->approval_web) {
         // No named endpoint or environment token. Only this fork inherits one
         // endpoint; all unrelated descriptors are closed before exec.
         if (approval_budget) {
@@ -978,7 +979,7 @@ static const char *approval_read(void)
 static bool approval_endpoint(struct runtime_child *child)
 {
     if (child->approval < 0 || child->cancelled || child->done) return false;
-    if (!approval_terminal() || (child->approval_expires_ms && approval_now_ms() >= child->approval_expires_ms)) {
+    if ((!approval_terminal() && !child->approval_web) || (child->approval_expires_ms && approval_now_ms() >= child->approval_expires_ms)) {
         runtime_close_fd(&child->approval);
         return false;
     }
@@ -1005,7 +1006,6 @@ static bool approval_live(struct runtime_child *child)
 
 static uint64_t approval_next(uint8_t *out, size_t cap)
 {
-    if (!approval_terminal()) return runtime_reply(true,"",out,cap);
     for (struct runtime_child *child = runtime_children; child; child = child->next) {
         if (!approval_endpoint(child) || child->approval_pending) continue;
         ssize_t n = recv(child->approval,child->approval_buf + child->approval_used,
