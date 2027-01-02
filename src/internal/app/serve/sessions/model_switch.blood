@@ -24,12 +24,16 @@ priv fn switched_identity(chat: Chat) -> bool {
     false
 }
 
+priv fn turn_has_assistant(turn: Turn) -> bool {
+    !turn.pending_answer || !turn.rounds.is_empty()
+}
+
 priv fn chat_revision(chat: Chat) -> u64 {
     let count: u64 = 0
     for turn in chat.turns {
         count += 1
         if !turn.marker.is_empty() { count += 1 }
-        if !turn.pending_answer { count += 1 }
+        if turn_has_assistant(turn) { count += 1 }
     }
     count
 }
@@ -43,24 +47,33 @@ priv fn switch_fields(change: llm.core.ModelSwap) -> str {
     let message = std.json.encode(change.display())
     let from_effort = std.json.encode(change.from_effort)
     let to_effort = std.json.encode(change.to_effort)
-    "\"model\":$model,\"reasoning_effort\":$to_effort,\"from_provider\":$from,\"from_model\":$old,\"from_reasoning_effort\":$from_effort,\"to_provider\":$to,\"to_model\":$model,\"to_reasoning_effort\":$to_effort,\"boundary_id\":$id,\"swap_status\":\"succeeded\",\"swap_strategy\":\"refusal\",\"message\":$message,\"refusal\":${change.refusal_json()}"
+    let status = std.json.encode(if change.status.is_empty() { llm.core.MODEL_SWAP_SUCCEEDED } else { change.status })
+    let strategy = std.json.encode(change.strategy)
+    let out = "\"model\":$model,\"reasoning_effort\":$to_effort,\"from_provider\":$from,\"from_model\":$old,\"from_reasoning_effort\":$from_effort,\"to_provider\":$to,\"to_model\":$model,\"to_reasoning_effort\":$to_effort,\"boundary_id\":$id,\"swap_status\":$status,\"swap_strategy\":$strategy,\"message\":$message"
+    if change.is_refusal() { "$out,\"refusal\":${change.refusal_json()}" } else { out }
 }
 
-priv fn record_switch(mut run: Run, change: llm.core.ModelSwap) needs { image.Native } {
+priv fn record_switch_state(mut run: Run, change: llm.core.ModelSwap, apply_identity: bool) needs { image.Native } {
     let id = std.json.encode(run.slot.response)
     let segment = run.segments.len()
-    if !run.text.is_empty() {
+    if apply_identity && !run.text.is_empty() && change.is_refusal() {
         run.text = ""
         publish(mut run,web_frame("response.attempt.discard",web_seq(run),"{\"response_id\":$id,\"output_index\":$segment,\"provider_turn_index\":$segment}"))
     }
-    run.provider = change.to_provider.clone()
-    run.model = change.to_model.clone()
-    run.effort = change.to_effort.clone()
-    run.fresh_session = false
+    if apply_identity {
+        run.provider = change.to_provider.clone()
+        run.model = change.to_model.clone()
+        run.effort = change.to_effort.clone()
+        run.fresh_session = false
+    }
     run.swap = .Some(change.clone())
     run.swap_sequence = web_seq(run)
     run.swap_segment = segment
     publish(mut run,web_frame("response.model_switch",run.swap_sequence,"{\"response_id\":$id,\"provider_turn_index\":$segment,${switch_fields(change)}}"))
+}
+
+priv fn record_switch(mut run: Run, change: llm.core.ModelSwap) needs { image.Native } {
+    record_switch_state(mut run, change, true)
 }
 
 pub fn switch_checkpoint(run: Run, change: llm.core.ModelSwap) -> str {
@@ -76,7 +89,10 @@ pub fn switch_checkpoint(run: Run, change: llm.core.ModelSwap) -> str {
     let boundary = std.json.encode(change.boundary_id)
     let from_effort = std.json.encode(change.from_effort)
     let to_effort = std.json.encode(change.to_effort)
-    "{\"id\":$id,\"role\":\"model-swap\",\"responseId\":$rid,\"response_id\":$rid,\"created\":$at,\"content\":$content,\"event_sequence\":$seq,\"boundary_id\":$boundary,\"from_provider\":$from,\"from_model\":$old,\"from_reasoning_effort\":$from_effort,\"to_provider\":$to,\"to_model\":$model,\"to_reasoning_effort\":$to_effort,\"swap_status\":\"succeeded\",\"swap_strategy\":\"refusal\",\"refusal\":${change.refusal_json()}}"
+    let status = std.json.encode(if change.status.is_empty() { llm.core.MODEL_SWAP_SUCCEEDED } else { change.status })
+    let strategy = std.json.encode(change.strategy)
+    let out = "{\"id\":$id,\"role\":\"model-swap\",\"responseId\":$rid,\"response_id\":$rid,\"created\":$at,\"content\":$content,\"event_sequence\":$seq,\"boundary_id\":$boundary,\"from_provider\":$from,\"from_model\":$old,\"from_reasoning_effort\":$from_effort,\"to_provider\":$to,\"to_model\":$model,\"to_reasoning_effort\":$to_effort,\"swap_status\":$status,\"swap_strategy\":$strategy"
+    if change.is_refusal() { "$out,\"refusal\":${change.refusal_json()}}" } else { "$out}" }
 }
 
 test "web refusal change exposes wire fields and a matching durable event" {
