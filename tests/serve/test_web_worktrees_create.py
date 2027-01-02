@@ -194,6 +194,56 @@ def main():
             proc.terminate()
             proc.wait(timeout=5)
 
+        # 4. Submodule initialization on create AND rollback on broken submodule fetch.
+        sub_env = dict(
+            env,
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0="protocol.file.allow",
+            GIT_CONFIG_VALUE_0="always",
+        )
+        sub_src = tmp / "sub-src"
+        sub_src.mkdir()
+        run_git(sub_src, sub_env, "init", "-b", "main")
+        (sub_src / "lib.txt").write_text("submodule content\n")
+        run_git(sub_src, sub_env, "add", "lib.txt")
+        run_git(sub_src, sub_env, "commit", "-m", "sub init")
+
+        super_repo = tmp / "super-repo"
+        super_repo.mkdir()
+        run_git(super_repo, sub_env, "init", "-b", "main")
+        (super_repo / "top.txt").write_text("top base\n")
+        run_git(super_repo, sub_env, "submodule", "add", str(sub_src), "submod")
+        run_git(super_repo, sub_env, "add", ".")
+        run_git(super_repo, sub_env, "commit", "-m", "super init")
+
+        proc, port = start_server(exe, super_repo, sub_env, ["--no-projects", "--token", token])
+        try:
+            # Healthy submodule is populated in the new worktree.
+            st, _, body = post_json(port, "/ui/v1/worktrees", {"name": "sub-ok", "clean": True}, jauth)
+            assert st == 200, (st, body)
+            wt_sub_ok = Path(json.loads(body)["worktree"]["dir"])
+            assert (wt_sub_ok / "submod" / "lib.txt").read_text() == "submodule content\n"
+
+            # Break submodule source so submodule update fails during a move-changes create.
+            import shutil
+            shutil.rmtree(sub_src)
+            (super_repo / "top.txt").write_text("top dirty\n")
+            (super_repo / "untracked.txt").write_text("must survive rollback\n")
+
+            before_wts = json.loads(request(port, "GET", "/ui/v1/worktrees", headers=auth)[2])["worktrees"]
+            st, _, body = post_json(port, "/ui/v1/worktrees", {"name": "sub-fail", "clean": False}, jauth)
+            assert st == 500, (st, body)
+            # Failed worktree is gone and root has ALL its dirty changes back!
+            assert not (wt_sub_ok.parent / "sub-fail").exists()
+            after_wts = json.loads(request(port, "GET", "/ui/v1/worktrees", headers=auth)[2])["worktrees"]
+            assert len(after_wts) == len(before_wts), after_wts
+            assert (super_repo / "top.txt").read_text() == "top dirty\n"
+            assert (super_repo / "untracked.txt").read_text() == "must survive rollback\n"
+            assert run_git(super_repo, sub_env, "stash", "list").strip() == ""
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
 
 if __name__ == "__main__":
     main()

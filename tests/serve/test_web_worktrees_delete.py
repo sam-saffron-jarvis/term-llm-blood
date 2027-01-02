@@ -164,6 +164,28 @@ def main():
             st, hdrs, body = request(port, "DELETE", f"/ui/v1/worktrees?dir={quote(str(wt_busy), safe='')}&force=1", headers=auth)
             assert st == 200 and json.loads(body) == {"ok": True}, (st, body)
             assert not wt_busy.exists()
+
+            # Fail-closed check: if the in-use DB lookup fails, DELETE must return 500 and keep the worktree!
+            st, _, b3 = request(port, "POST", "/ui/v1/worktrees", b'{"name":"fail-closed","clean":true}', jauth)
+            assert st == 200, (st, b3)
+            wt_fc = Path(json.loads(b3)["worktree"]["dir"])
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("ALTER TABLE sessions RENAME COLUMN worktree_dir TO worktree_dir_broken")
+                conn.commit()
+            finally:
+                conn.close()
+            try:
+                st, _, body = request(port, "DELETE", f"/ui/v1/worktrees?dir={quote(str(wt_fc), safe='')}", headers=auth)
+                assert st == 500, (st, body)
+                assert wt_fc.exists() and (wt_fc / "file.txt").read_text() == "hello\n"
+            finally:
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    conn.execute("ALTER TABLE sessions RENAME COLUMN worktree_dir_broken TO worktree_dir")
+                    conn.commit()
+                finally:
+                    conn.close()
         finally:
             proc.terminate()
             proc.wait(timeout=5)

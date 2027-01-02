@@ -113,25 +113,20 @@ priv fn encode_diff_result(res: worktree.DiffResult) -> str {
     out
 }
 
-priv fn load_in_use_by_item(items: [worktree.CheckoutDetails]) -> Vec<Vec<WorktreeInUseSession>>
+priv fn load_in_use_by_item(items: [worktree.CheckoutDetails]) -> Result<Vec<Vec<WorktreeInUseSession>>, str>
 needs { image.Native, std.sys.Fs, std.sys.FsSys } {
     let per_item: Vec<Vec<WorktreeInUseSession>> = []
     for _ in 0..items.len() { per_item.push([]) }
-    if items.is_empty() { return per_item }
-    let probe = match app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql: "SELECT 1" }], 4096) {
-        .Ok(b) => move b,
-        .Err(_) => return per_item,
-    }
+    if items.is_empty() { return .Ok(move per_item) }
+    let probe = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql: "SELECT 1" }], 4096)?
     let (own_clause, own_params) = app.serve.sessions.ownership_sql(probe.bound, "s", 1)
     let sql = "SELECT s.id, COALESCE(s.number, 0) AS number, COALESCE(s.name, '') AS name, COALESCE(s.generated_short_title, '') AS short_title, COALESCE(s.summary, '') AS summary, COALESCE(s.status, 'active') AS status, COALESCE(s.worktree_dir, '') AS worktree_dir, COALESCE(db_timestamp(s.updated_at), '') AS updated_at FROM main.sessions s WHERE COALESCE(s.archived, 0) = 0 AND COALESCE(s.status, 'active') = 'active' AND COALESCE(s.worktree_dir, '') != ''${own_clause} ORDER BY db_timestamp(s.updated_at) DESC, s.number DESC LIMIT 10000"
     let params_json = app.serve.sessions.sql_params_json(own_params.view_of())
-    let batch = match app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql, params_json }]) {
-        .Ok(b) => move b,
-        .Err(_) => return per_item,
-    }
-    if batch.results.is_empty() { return per_item }
+    let batch = app.serve.sessions.sql_exec(false, [app.serve.sessions.SqlStmt { sql, params_json }])?
+    if batch.results.is_empty() { return .Err("query sessions returned no result") }
     try {
         let arr = std.json.Cursor.new(batch.results[0].rows_json)
+        if arr.kind()? != .Array { return .Err("decode in_use sessions: expected array") }
         while (arr.next_elem()?) is .Some(row) {
             let wt_dir = app.serve.sessions.sql_row_str(row, "worktree_dir")
             if wt_dir.trim().is_empty() { continue }
@@ -157,8 +152,10 @@ needs { image.Native, std.sys.Fs, std.sys.FsSys } {
                 }
             }
         }
-    } catch { _ => {} }
-    per_item
+        .Ok(move per_item)
+    } catch {
+        _ => .Err("decode in_use sessions failed")
+    }
 }
 
 pub fn handle_worktrees(req: Request, startup_git_root: Result<str, str>, active_sid: str, sessions_enabled: bool)
@@ -209,7 +206,7 @@ needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, s
         },
     }
     let in_use_by_item: Vec<Vec<WorktreeInUseSession>> = if sessions_enabled && !items.is_empty() {
-        load_in_use_by_item(items.view_of())
+        load_in_use_by_item(items.view_of()).ok() ?? []
     } else {
         []
     }
