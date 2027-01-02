@@ -1,0 +1,78 @@
+namespace app.serve
+
+// DELETE /v1/worktrees?dir=... and DELETE /v1/projects/{id}/worktrees?dir=...
+// Go: internal/app/serve/serve_worktrees.go (handleWorktreeDelete).
+
+priv fn encode_in_use_list(items: [WorktreeInUseSession]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(encode_in_use_session(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn load_in_use_for_dir(dir: str, sessions_enabled: bool) -> Result<Vec<WorktreeInUseSession>, str>
+needs { image.Native, std.sys.Fs, std.sys.FsSys } {
+    if !sessions_enabled || dir.trim().is_empty() { return .Ok([]) }
+    let items: Vec<worktree.CheckoutDetails> = [worktree.CheckoutDetails { dir: dir.clone() }]
+    let grouped = load_in_use_by_item(items.view_of())?
+    if grouped.is_empty() { return .Ok([]) }
+    .Ok(grouped[0].clone())
+}
+
+pub fn handle_worktree_delete_for_root(
+    req: Request,
+    root_res: Result<str, str>,
+    active_sid: str,
+    sessions_enabled: bool,
+    legacy: bool,
+) needs { image.Native, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Clock } {
+    let .Ok(root) = root_res else {
+        send_worktree_json(409, app.serve.sessions.openai_error("invalid_request_error", "not a git repository"), legacy)
+        return
+    }
+    let dirs = query_values(req.query, "dir")
+    let dir = if dirs.is_empty() { "" } else { dirs[0].clone() }
+    let wt = match managed_worktree_for_root(root, dir) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_worktree_json(400, app.serve.sessions.openai_error("invalid_request_error", msg), legacy)
+            return
+        },
+    }
+    let active = match active_root_runs_for_worktree(root, active_sid, sessions_enabled) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_worktree_json(500, app.serve.sessions.openai_error("server_error", msg), legacy)
+            return
+        },
+    }
+    if !active.is_empty() {
+        send_active_root_run_conflict(active.view_of(), legacy)
+        return
+    }
+    let force_vals = query_values(req.query, "force")
+    let force = !force_vals.is_empty() && (force_vals[0] == "1" || std.text.eq_ignore_ascii_case(force_vals[0], "true"))
+    let in_use = match load_in_use_for_dir(wt.dir, sessions_enabled) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            send_worktree_json(500, app.serve.sessions.openai_error("server_error", msg), legacy)
+            return
+        },
+    }
+    if !in_use.is_empty() && !force {
+        send_worktree_json(409, "{\"error\":\"worktree in use\",\"in_use\":${encode_in_use_list(in_use.view_of())}}", legacy)
+        return
+    }
+    if worktree.remove(wt, force) is .Err(msg) {
+        if msg == worktree.DIRTY {
+            send_worktree_json(409, app.serve.sessions.openai_error("invalid_request_error", "worktree has uncommitted changes"), legacy)
+            return
+        }
+        send_worktree_json(500, app.serve.sessions.openai_error("server_error", msg), legacy)
+        return
+    }
+    send_worktree_json(200, "{\"ok\":true}", legacy)
+}
