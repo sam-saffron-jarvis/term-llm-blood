@@ -204,9 +204,104 @@ priv fn parse_agy_state_inner(raw: str) -> Option<(str, str)> fails { std.json.B
     .Some((move owner, move sess_id))
 }
 
+priv fn ensure_private_real_dir(path: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    if check_real_dir(path)? { return .Ok(()) }
+    std.sys.Fs.make_dir_all(path) catch { _ => return .Err("create directory $path failed") }
+    if !check_real_dir(path)? {
+        return .Err("agy ACP store directory must be a real directory: $path")
+    }
+    .Ok(())
+}
+
+priv fn env_with_replaced_home(new_home: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let saw_home = false
+    for (k, v) in std.sys.Env.vars() {
+        if k == "HOME" {
+            out.push("HOME=$new_home")
+            saw_home = true
+        } else {
+            out.push("$k=$v")
+        }
+    }
+    if !saw_home { out.push("HOME=$new_home") }
+    out
+}
+
+priv fn run_agy_clean_conversation(root: str, native_id: str) -> Result<(), str>
+needs { std.sys.Env, std.sys.Process } {
+    if !valid_agy_id(native_id) {
+        return .Err("invalid agy conversation ID")
+    }
+    let home_dir = std.path.join(root, "home")
+    let cmd_spec = std.sys.Command {
+        program: "agy",
+        args: ["conversations", "clean", "-y", native_id.clone()],
+        cwd: "",
+        env: .Some(env_with_replaced_home(home_dir)),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 15000000000u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.run_bytes(cmd_spec, 65536) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Err("agy conversations clean: agy CLI not found"),
+        std.sys.IoError { kind: .TimedOut, .. } => return .Err("agy conversations clean: timed out"),
+        _ => return .Err("agy conversations clean: execution failed"),
+    }
+    match out.status {
+        .Code { code: 0u8 } => .Ok(()),
+        .Code { code } => .Err("agy conversations clean: exit status $code"),
+        .Signal { number } => .Err("agy conversations clean: signal $number"),
+        .Unknown => .Err("agy conversations clean: unknown exit status"),
+    }
+}
+
+priv fn remove_agy_profile_dir(root: str, path: str, native_id: str) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
+    let st = match (try std.sys.Fs.lstat(path)) {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(()),
+        .Err(_) => return .Err("inspect agy profile $path failed"),
+    }
+    if !(st.kind is .Dir) || (st.kind is .Symlink) {
+        return .Err("agy ACP session path must be a real directory: $path")
+    }
+    let owner_lock_path = std.path.join(path, "owner.lock")
+    let owner_lock = std.os.lock_file(owner_lock_path) catch {
+        _ => return .Err("stop the active agy safe-mode profile before deleting: lock held"),
+    }
+    let lock_path = ""
+    if valid_agy_id(native_id) {
+        let locks_dir = std.path.join(root, "locks")
+        if ensure_private_real_dir(locks_dir) is .Err(e) {
+            let _ = try std.sys.Fs.close(move owner_lock)
+            return .Err(move e)
+        }
+        lock_path = std.path.join(locks_dir, "${native_id}.lock")
+        let native_lock = match (try std.os.lock_file(lock_path)) {
+            .Ok(fd) => move fd,
+            .Err(_) => {
+                let _ = try std.sys.Fs.close(move owner_lock)
+                return .Err("stop the active agy safe-mode conversation before deleting: lock held")
+            },
+        }
+        if run_agy_clean_conversation(root, native_id) is .Err(e) {
+            print_err("warning: could not clean agy conversation; removing term-llm state anyway: $e\n")
+        }
+        let _ = try std.sys.Fs.close(move native_lock)
+    }
+    let _ = try std.sys.Fs.close(move owner_lock)
+    if !lock_path.is_empty() {
+        let _ = try std.sys.Fs.remove(lock_path)
+    }
+    remove_dir_nofollow(path)
+}
+
 /// Best-effort cleanup of native agy-safe session state owned by `owner`.
-/// Mirrors Go internal/sessiondelete/delete.go + agyacp.DeleteSession.
-pub fn clean_agy_sessions(owner: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+/// Mirrors Go internal/sessiondelete/delete.go + agyacp.DeleteSession / removeSessionDirWithPolicy.
+pub fn clean_agy_sessions(owner: str) -> Result<(), str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     let target = owner.trim()
     if target.is_empty() { return .Ok(()) }
     let .Some(root) = agy_state_root() else { return .Ok(()) }
@@ -235,12 +330,8 @@ pub fn clean_agy_sessions(owner: str) -> Result<(), str> needs { std.sys.Env, st
         let raw = raw_bytes.to_str() catch { _ => continue }
         let .Some((file_owner, native_id)) = parse_agy_state_owner_and_id(raw) else { continue }
         if file_owner != target { continue }
-        if remove_dir_nofollow(path) is .Err(e) {
+        if remove_agy_profile_dir(root, path, native_id) is .Err(e) {
             errs.push(move e)
-        }
-        if valid_agy_id(native_id) {
-            let lock_file = std.path.join(std.path.join(root, "locks"), "${native_id}.lock")
-            let _ = try std.sys.Fs.remove(lock_file)
         }
     }
     if !errs.is_empty() {

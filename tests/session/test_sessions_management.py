@@ -2,6 +2,7 @@
 """CLI tests for `sessions delete`, `name`, `tag`, `untag`, `reset`, `autotitle`, and `list --status/--tag`."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.server
 import json
@@ -402,8 +403,100 @@ def test_autotitle(binary: str):
             assert 'Saved titles for 2 sessions.' in p_force.stdout, p_force.stdout
 
 
+def test_delete_agy_lock_and_clean(binary: str):
+    """Verify `sessions delete` invokes `agy conversations clean -y <id>` with agy-safe/home HOME
+    when unlocked, and preserves the profile + warns when owner.lock or native lock is held."""
+    sid = '20260601-110000-0000000000000002'
+
+    # Case 1: Profile free -> invokes `agy conversations clean -y native-2` with HOME=.../agy-safe/home, then removes profile.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        db = root / 'sessions.db'
+        make_sessions_db(db)
+        fake_bin = root / 'bin'
+        fake_bin.mkdir()
+        agy_log = root / 'agy.log'
+        fake_agy = fake_bin / 'agy'
+        fake_agy.write_text(f'#!/bin/sh\nprintf "%s|%s\\n" "$HOME" "$*" >> "{agy_log}"\n', encoding='utf-8')
+        fake_agy.chmod(0o755)
+        env = make_env(root)
+        env['PATH'] = f'{fake_bin}:/usr/bin:/bin'
+
+        agy_root = root / 'state' / 'term-llm' / 'agy-safe'
+        prof = agy_root / 'sessions' / 'prof2'
+        prof.mkdir(parents=True, mode=0o700)
+        (prof / 'term-llm-state.json').write_text(json.dumps({'owner': sid, 'sessionID': 'native-2'}), encoding='utf-8')
+        (prof / 'owner.lock').write_text('', encoding='utf-8')
+
+        p = subprocess.run([binary, 'sessions', 'delete', '--session-db', str(db), '#2'],
+                           env=env, cwd=root, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30)
+        assert p.returncode == 0 and 'Deleted session: #2' in p.stdout, (p.returncode, p.stdout, p.stderr)
+        assert not prof.exists(), 'unlocked agy profile must be removed'
+        assert agy_log.exists(), 'fake agy must have been invoked'
+        logged = agy_log.read_text(encoding='utf-8').strip()
+        expected_home = str(agy_root / 'home')
+        assert logged == f'{expected_home}|conversations clean -y native-2', logged
+
+    # Case 2: owner.lock held by another process -> keeps profile, skips agy, warns, still deletes session row.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        db = root / 'sessions.db'
+        make_sessions_db(db)
+        fake_bin = root / 'bin'
+        fake_bin.mkdir()
+        agy_log = root / 'agy.log'
+        fake_agy = fake_bin / 'agy'
+        fake_agy.write_text(f'#!/bin/sh\necho "$@" >> "{agy_log}"\n', encoding='utf-8')
+        fake_agy.chmod(0o755)
+        env = make_env(root)
+        env['PATH'] = f'{fake_bin}:/usr/bin:/bin'
+
+        agy_root = root / 'state' / 'term-llm' / 'agy-safe'
+        prof = agy_root / 'sessions' / 'prof2'
+        prof.mkdir(parents=True, mode=0o700)
+        (prof / 'term-llm-state.json').write_text(json.dumps({'owner': sid, 'sessionID': 'native-2'}), encoding='utf-8')
+        with open(prof / 'owner.lock', 'w') as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            p = subprocess.run([binary, 'sessions', 'delete', '--session-db', str(db), '#2'],
+                               env=env, cwd=root, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30)
+        assert p.returncode == 0 and 'Deleted session: #2' in p.stdout, (p.returncode, p.stdout, p.stderr)
+        assert prof.exists() and (prof / 'term-llm-state.json').exists(), 'locked agy profile MUST NOT be removed'
+        assert not agy_log.exists(), 'agy must NOT be invoked while owner.lock is held'
+        assert p.stderr.strip(), 'warning expected on stderr when owner.lock is held'
+
+    # Case 3: locks/<native-id>.lock held -> keeps profile, skips agy, warns, still deletes session row.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        db = root / 'sessions.db'
+        make_sessions_db(db)
+        fake_bin = root / 'bin'
+        fake_bin.mkdir()
+        agy_log = root / 'agy.log'
+        fake_agy = fake_bin / 'agy'
+        fake_agy.write_text(f'#!/bin/sh\necho "$@" >> "{agy_log}"\n', encoding='utf-8')
+        fake_agy.chmod(0o755)
+        env = make_env(root)
+        env['PATH'] = f'{fake_bin}:/usr/bin:/bin'
+
+        agy_root = root / 'state' / 'term-llm' / 'agy-safe'
+        prof = agy_root / 'sessions' / 'prof2'
+        locks = agy_root / 'locks'
+        prof.mkdir(parents=True, mode=0o700)
+        locks.mkdir(parents=True, mode=0o700)
+        (prof / 'term-llm-state.json').write_text(json.dumps({'owner': sid, 'sessionID': 'native-2'}), encoding='utf-8')
+        with open(locks / 'native-2.lock', 'w') as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            p = subprocess.run([binary, 'sessions', 'delete', '--session-db', str(db), '#2'],
+                               env=env, cwd=root, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30)
+        assert p.returncode == 0 and 'Deleted session: #2' in p.stdout, (p.returncode, p.stdout, p.stderr)
+        assert prof.exists(), 'profile with held native conversation lock MUST NOT be removed'
+        assert not agy_log.exists(), 'agy must NOT be invoked while native lock is held'
+        assert p.stderr.strip(), 'warning expected on stderr when native lock is held'
+
+
 if __name__ == '__main__':
     binary = str(Path(sys.argv[1]).resolve())
     test_name_tag_untag_list_delete_and_reset(binary)
+    test_delete_agy_lock_and_clean(binary)
     test_autotitle(binary)
     print('OK: sessions delete, name, tag, untag, reset, autotitle, and list --status/--tag')
