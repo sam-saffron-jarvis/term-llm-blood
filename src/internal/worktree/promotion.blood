@@ -15,6 +15,42 @@ pub struct Promotion {
     cleanup_error: str = "",
 }
 
+pub struct MergeResult {
+    pub applied: bool = false,
+    pub committed: bool = false,
+    pub snapshot_commit: str = "",
+    pub conflicts: Vec<str> = [],
+    pub message: str = "",
+    pub worktree_dir: str = "",
+    pub root_dir: str = "",
+    pub worktree_name: str = "",
+    pub base: str = "",
+    pub worktree_head: str = "",
+    pub root_head: str = "",
+    pub root_status: str = "",
+    pub changed_files: Vec<str> = [],
+    pub conflict_reset: bool = false,
+    pub conflict_cleanup_error: str = "",
+    pub dirty_root: bool = false,
+    pub conflict: bool = false,
+}
+
+pub struct PromoteResult {
+    pub branch: str = "",
+    pub root_dir: str = "",
+    pub worktree_dir: str = "",
+    pub worktree_name: str = "",
+    pub worktree_head: str = "",
+    pub previous_root_ref: str = "",
+    pub previous_root_branch: str = "",
+    pub snapshot_commit: str = "",
+    pub changed_files: Vec<str> = [],
+    pub applied: bool = false,
+    pub root_status: str = "",
+    pub original_worktree_still_exists: bool = false,
+    pub dirty_root: bool = false,
+}
+
 priv fn snapshot(wt: Checkout, parent: str, message: str) -> Result<str,str>
 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let temp = std.r#test.TempDir.with_prefix("term-llm-index-") catch { _ => return .Err("worktree: create snapshot index") }
@@ -84,6 +120,172 @@ needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
         }
     } else { res.applied = true }
     res.root_status = status(root)?
+    .Ok(move res)
+}
+
+priv fn trim_trailing_newlines(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '\n' { end -= 1 }
+    raw[0..end].clone()
+}
+
+/// Snapshot the worktree against its base and cherry-pick into the root checkout
+/// (staged and uncommitted unless `do_commit` is true). Matches Go's MergeBack.
+pub fn merge_back(wt: Checkout, do_commit: bool, message: str) -> Result<MergeResult, str>
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let root = wt.repo_root.clone()
+    let base = if wt.base.trim().is_empty() { "HEAD" } else { wt.base.trim().clone() }
+    let root_head = rev(root, "HEAD").unwrap_or("")
+    let wt_head = if wt.head.trim().is_empty() { rev(wt.dir, "HEAD").unwrap_or("") } else { wt.head.trim().clone() }
+    let root_st = trim_trailing_newlines(status(root)?)
+    let res = MergeResult {
+        worktree_dir: wt.dir.clone(),
+        root_dir: root.clone(),
+        worktree_name: wt.name.clone(),
+        base: base.clone(),
+        worktree_head: move wt_head,
+        root_head: move root_head,
+        root_status: root_st.clone(),
+    }
+    if !root_st.trim().is_empty() {
+        res.dirty_root = true
+        return .Ok(move res)
+    }
+    let msg = if message.trim().is_empty() { "Merge term-llm worktree ${wt.name}" } else { message.trim().clone() }
+    let snap = snapshot(wt, base, msg)?
+    res.snapshot_commit = snap.clone()
+    let changed = nonempty_lines(git(root, ["diff-tree", "--no-commit-id", "--name-status", "-r", "--find-renames", snap.clone()])?)
+    res.changed_files = if changed.len() > 50 { changed.slice(0, 50) } else { move changed }
+    if res.changed_files.is_empty() {
+        res.message = "No worktree changes to merge."
+        res.root_status = trim_trailing_newlines(status(root)?)
+        return .Ok(move res)
+    }
+    if git_combined(root, ["cherry-pick", "-n", snap]) is .Err(e) {
+        res.conflicts = pending_conflicts(root)
+        res.conflict = true
+        res.applied = false
+        res.message = e.trim().clone()
+        match cleanup_pick(root) {
+            .Ok(_) => { res.conflict_reset = true },
+            .Err(ce) => { res.conflict_cleanup_error = move ce },
+        }
+        res.root_status = trim_trailing_newlines(status(root)?)
+        return .Ok(move res)
+    }
+    res.applied = true
+    res.root_status = trim_trailing_newlines(status(root)?)
+    if do_commit {
+        if git(root, ["commit", "-m", msg], [], GIT_TIMEOUT, true) is .Err(e) {
+            return .Err("worktree: commit merged changes: $e")
+        }
+        res.committed = true
+        res.root_status = trim_trailing_newlines(status(root)?)
+    }
+    .Ok(move res)
+}
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+priv fn promote_rollback(root: str, prior_branch: str, prior_head: str, branch: str, branch_created: bool)
+needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let _ = cleanup_pick(root)
+    if !prior_branch.is_empty() {
+        if git(root, ["checkout", prior_branch.clone()]).is_err() && !prior_head.is_empty() {
+            let _ = git(root, ["checkout", prior_head.clone()])
+        }
+    } else if !prior_head.is_empty() {
+        let _ = git(root, ["checkout", prior_head.clone()])
+    }
+    if branch_created {
+        let _ = git(root, ["branch", "-D", branch.clone()])
+    }
+}
+
+/// Create a branch from the worktree HEAD, check it out in the root checkout,
+/// and apply any dirty worktree changes there staged and uncommitted. Rolls back
+/// completely if any step fails half way. Matches Go's PromoteToRoot.
+pub fn promote_to_root(wt: Checkout, branch_arg: str, message: str = "") -> Result<PromoteResult, str>
+needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = wt.repo_root.clone()
+    let name = branch_arg.trim().clone()
+    if name.is_empty() {
+        name = if wt.name.trim().is_empty() { basename(wt.dir) } else { wt.name.trim().clone() }
+    }
+    if name.is_empty() { return .Err("branch is required") }
+    let wt_head = if wt.head.trim().is_empty() { rev(wt.dir, "HEAD").unwrap_or("") } else { wt.head.trim().clone() }
+    let root_st = trim_trailing_newlines(status(root)?)
+    let res = PromoteResult {
+        branch: name.clone(),
+        root_dir: root.clone(),
+        worktree_dir: wt.dir.clone(),
+        worktree_name: wt.name.clone(),
+        worktree_head: wt_head.clone(),
+        root_status: root_st.clone(),
+        original_worktree_still_exists: dir_exists(wt.dir),
+    }
+    if git(root, ["check-ref-format", "--branch", name.clone()]) is .Err(e) {
+        return .Err("worktree: invalid branch ${std.json.encode(name)}: $e")
+    }
+    let exists = run("git", root, ["show-ref", "--verify", "--quiet", "refs/heads/$name"], 65536, GIT_TIMEOUT)?
+    if output_ok(exists) { return .Err("branch ${std.json.encode(name)} already exists") }
+    if exists.status != .Code(1) { return .Err("worktree: check branch exists: ${diagnostic(exists)}") }
+    if !root_st.trim().is_empty() {
+        res.dirty_root = true
+        return .Ok(move res)
+    }
+    let prior_head = rev(root, "HEAD").unwrap_or("")
+    let prior_branch = branch_name(root)
+    res.previous_root_ref = prior_head.clone()
+    res.previous_root_branch = prior_branch.clone()
+    if git(root, ["branch", name.clone(), wt_head.clone()]) is .Err(e) {
+        return .Err("worktree: create root branch: $e")
+    }
+    if git(root, ["checkout", name.clone()]) is .Err(e) {
+        promote_rollback(root, prior_branch, prior_head, name, true)
+        return .Err("worktree: checkout root branch: $e")
+    }
+    let wt_dirty = match status(wt.dir) {
+        .Ok(s) => !s.trim().is_empty(),
+        .Err(e) => {
+            promote_rollback(root, prior_branch, prior_head, name, true)
+            return .Err("worktree: inspect dirty changes: $e")
+        },
+    }
+    if wt_dirty {
+        let msg = if message.trim().is_empty() {
+            "Promote term-llm worktree ${wt.name} dirty changes"
+        } else {
+            message.trim().clone()
+        }
+        let snap = match snapshot(wt, wt_head, msg) {
+            .Ok(s) => move s,
+            .Err(e) => {
+                promote_rollback(root, prior_branch, prior_head, name, true)
+                return .Err(e)
+            },
+        }
+        res.snapshot_commit = snap.clone()
+        let changed = match git(root, ["diff-tree", "--no-commit-id", "--name-status", "-r", "--find-renames", snap.clone()]) {
+            .Ok(raw) => nonempty_lines(raw),
+            .Err(e) => {
+                promote_rollback(root, prior_branch, prior_head, name, true)
+                return .Err("worktree: inspect promoted diff: $e")
+            },
+        }
+        res.changed_files = if changed.len() > 50 { changed.slice(0, 50) } else { move changed }
+        if !res.changed_files.is_empty() {
+            if git(root, ["cherry-pick", "-n", snap]) is .Err(e) {
+                promote_rollback(root, prior_branch, prior_head, name, true)
+                return .Err("worktree: apply promoted dirty changes: $e")
+            }
+            res.applied = true
+        }
+    }
+    res.root_status = trim_trailing_newlines(status(root)?)
+    res.original_worktree_still_exists = dir_exists(wt.dir)
     .Ok(move res)
 }
 
