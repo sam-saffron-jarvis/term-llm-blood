@@ -291,9 +291,9 @@ static char *invoke_checked(const char *op,json_t *req,int mode,const char **err
         bool confirm=b->confirm || workspace_pending;
         if(!strcmp(name,"manage_workspace")) {
             const char *action=tool_str(args,"action");
-            // Listing grants and revoking access do not add any authority.
             if(action && (!strcmp(action,"list") || !strcmp(action,"revoke")))confirm=false;
         }
+        if((!strcmp(name,"write_file") || !strcmp(name,"edit_file")) && tool_workspace_write_approved(tool_str(args,"path")))confirm=false;
         if(!strcmp(op,"check"))return strdup(confirm?"confirm":"ready");
         // Issued by the CLI/web host only, after shell allow list or browser approval.
         bool preapproved=(!strcmp(op,"preapproved") && !strcmp(name,"shell")) || (!strcmp(op,"web_confirmed") && !mode && !ordinary_launch);
@@ -404,7 +404,7 @@ static char *agent_limits(const char *op,json_t *req,int mode,const char **err) 
     size_t i;json_t *dir;
     json_array_foreach(json_object_get(req,"dirs"),i,dir) {
         const char *why=NULL,*path=json_string_value(dir);
-        if(!path || !failed || (!tool_workspace_read_grant(path,&why) && json_array_append(failed,dir))) {
+        if(!path || !failed || (!tool_workspace_read_grant(path,json_is_true(json_object_get(req,"write")),&why) && json_array_append(failed,dir))) {
             json_decref(failed);return NULL;
         }
     }

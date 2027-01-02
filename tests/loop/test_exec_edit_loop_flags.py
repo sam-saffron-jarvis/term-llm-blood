@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """Tests for newly registered and implemented flags on `exec`, `edit`, and `loop`."""
 
+import fcntl
 import http.server
 import json
 import os
 from pathlib import Path
+import pty
+import select
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
+import time
 
 
 def start_fake_ollama(reply_fn):
@@ -190,13 +197,116 @@ def test_exec_and_edit_debug_skills_and_yolo(binary: str):
             edit_user = " ".join(m["content"] for m in reqs[-1]["messages"] if m["role"] == "user")
             assert "UNIQUE_PRELOADED_SKILL_BODY" in edit_user, edit_user
 
-            # 3. `edit --yolo` applies without interactive prompt
+            # 3. `edit --yolo` without TTY previews and does NOT modify file (matching safer non-TTY rule).
             p_ed_yolo = subprocess.run(
                 [binary, "edit", "--yolo", "-f", "sample.txt", "change old to new"],
                 cwd=td, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
             )
             assert p_ed_yolo.returncode == 0, (p_ed_yolo.returncode, p_ed_yolo.stdout, p_ed_yolo.stderr)
-            assert target.read_text(encoding="utf-8") == "new\n", "--yolo should apply edit"
+            assert "preview only" in p_ed_yolo.stderr, p_ed_yolo.stderr
+            assert target.read_text(encoding="utf-8") == "old\n", "non-TTY edit --yolo must not write file"
+
+            # 4. `edit --yolo` on a real PTY still prompts for confirmation and does NOT write when declined ('n').
+            master, slave = pty.openpty()
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                tty_env = dict(env, TERM="xterm-256color")
+                proc = subprocess.Popen(
+                    [binary, "edit", "--yolo", "-f", "sample.txt", "change old to new"],
+                    cwd=td, env=tty_env, stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                )
+                os.close(slave)
+                slave = -1
+                captured = b""
+                deadline = time.time() + 10
+                sent_no = False
+                while time.time() < deadline and proc.poll() is None:
+                    r, _, _ = select.select([master], [], [], 0.1)
+                    if r:
+                        try:
+                            chunk = os.read(master, 65536)
+                            if chunk:
+                                captured += chunk
+                        except OSError:
+                            break
+                    if not sent_no and (b"sample.txt" in captured or b"+new" in captured or len(captured) > 40):
+                        # File must still be untouched while waiting for review confirmation!
+                        assert target.read_text(encoding="utf-8") == "old\n", "edit --yolo must wait for review confirmation"
+                        os.write(master, b"n")
+                        sent_no = True
+                proc.wait(timeout=5)
+                assert sent_no, f"edit --yolo did not show interactive review prompt: {captured!r}"
+                assert proc.returncode == 2, (proc.returncode, captured)
+                assert target.read_text(encoding="utf-8") == "old\n", "declined edit --yolo must not modify file"
+            finally:
+                if slave >= 0:
+                    os.close(slave)
+                os.close(master)
+
+            # 5. `exec --approval/--auto/--yolo` fail closed (local tools not wired in exec).
+            before_reqs = len(reqs)
+            for flag_args in (["--yolo"], ["--auto"], ["--approval", "yolo"]):
+                p_ex_bad = subprocess.run(
+                    [binary, "exec", "--print-only", *flag_args, "list files"],
+                    cwd=td, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                )
+                assert p_ex_bad.returncode != 0, (flag_args, p_ex_bad.stdout, p_ex_bad.stderr)
+                assert "exec approval flags" in p_ex_bad.stderr, (flag_args, p_ex_bad.stderr)
+            assert len(reqs) == before_reqs, "exec approval rejection must not contact provider"
+    finally:
+        srv.shutdown()
+
+
+def test_loop_done_ctrl_c_reaps_children(binary: str):
+    """Ctrl-C while `loop --done` runs must exit promptly and leave no background child behind."""
+    srv, _ = start_fake_ollama(lambda idx, body: sse_text("unused"))
+    try:
+        with tempfile.TemporaryDirectory(prefix="loop-done-sigint-") as td:
+            root = Path(td)
+            env = make_env(root, f"http://127.0.0.1:{srv.server_port}/v1")
+            pid_file = root / "child.pid"
+            done_cmd = f'sleep 60 & echo $! > "{pid_file}"; wait'
+            proc = subprocess.Popen(
+                [binary, "loop", "--no-session", "--no-search", "--done", done_cmd, "go"],
+                cwd=td, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            # Wait until background sleep writes its PID.
+            deadline = time.time() + 10
+            child_pid = 0
+            while time.time() < deadline:
+                if pid_file.exists():
+                    txt = pid_file.read_text(encoding="utf-8").strip()
+                    if txt.isdigit():
+                        child_pid = int(txt)
+                        break
+                time.sleep(0.05)
+            assert child_pid > 0, "done command did not start background child"
+            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=10)
+            # Verify the background child process is dead (reaped or zombie Z/X).
+            def proc_alive(pid: int) -> bool:
+                try:
+                    stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    return False
+                end = stat_txt.rfind(")")
+                if end < 0:
+                    return False
+                fields = stat_txt[end + 1:].split()
+                return bool(fields) and fields[0] not in ("Z", "X")
+
+            alive = True
+            for _ in range(40):
+                if not proc_alive(child_pid):
+                    alive = False
+                    break
+                time.sleep(0.05)
+            if alive:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            assert not alive, f"background child PID {child_pid} survived Ctrl-C during loop --done"
     finally:
         srv.shutdown()
 
@@ -206,4 +316,5 @@ if __name__ == "__main__":
     test_help_surfaces(binary)
     test_loop_done_agent_and_debug(binary)
     test_exec_and_edit_debug_skills_and_yolo(binary)
+    test_loop_done_ctrl_c_reaps_children(binary)
     print("OK: exec, edit, and loop flags")

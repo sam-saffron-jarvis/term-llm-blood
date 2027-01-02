@@ -55,9 +55,10 @@ needs { render.markdown.Parser, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.o
 }
 
 priv fn save_exchange(mut s: app.chat.State, line: str) -> Result<bool,str>
-needs { session.Native, std.sys.Env } {
+needs { app.memory.SqlNative, session.Native, std.sys.Env } {
     let path = session.session_path(s.session_db)?
     let last = s.history.len() - 1
+    let was_new = s.session_id.is_empty()
     // A resume alone does not replace the saved provider. Only an explicit
     // cross-provider switch updates it, atomically with a completed exchange.
     let reply = if s.history[last].failed { session.REFUSAL_NO_ANSWER } else { s.history[last].text.clone() }
@@ -65,6 +66,7 @@ needs { session.Native, std.sys.Env } {
         line, reply, s.session_tools.view_of(), s.session_provider_changed,
         0, 0, false, s.session_agent, s.developer_context.start, s.history[last].switched)?
     s.session_id = saved.id.clone()
+    app.sessions.stamp_session_metadata(path, s.session_id, was_new, "", s.user)
     if !s.runtime_cwd.is_empty() { let _ = session.set_worktree_directory(path, s.session_id, s.runtime_cwd, s.runtime_worktree)? }
     s.session_provider_changed = false
     s.history[last - 1].saved_user = session.safe_text(line, session.STORE_VISIBLE_LIMIT)
@@ -78,7 +80,7 @@ priv fn submit(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.C
                     event: Option<tools.agentrun.BackgroundEvent> = .None,
                     lifecycle: Option<app.serve.childlifecycle.LifecycleNotice> = .None,
                     draft_pos: u64 = std.u64.MAX) -> Result<bool,str>
-needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     let waking = event.is_some() || lifecycle.is_some()
     let accepted = false
     let fenced = false
@@ -260,6 +262,10 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
         if session.continuity.save_exchange(mut s,line,exclude || s.history[s.history.len() - 1].failed,previous_events).is_err() {
             s.continuity_state.fault = true
             s.notice = session.continuity.DISK_WARNING
+        } else if !s.user.is_empty() && !s.session_id.is_empty() {
+            if session.session_path(s.session_db) is .Ok(path) {
+                app.sessions.stamp_session_metadata(path, s.session_id, false, "", s.user)
+            }
         }
     } else if save {
         // Keep storage errors separate from inference and the in-memory history.
@@ -273,28 +279,36 @@ needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemo
     .Ok(true)
 }
 
-pub fn chat_auto_send(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, _path: str, messages: [str]) -> Result<bool,str>
-needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
+pub fn chat_auto_send(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, _path: str, messages: [str]) -> Result<bool, str>
+needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     for raw in messages {
         let msg = raw.trim()
         if msg.is_empty() { continue }
         let before = s.history.len()
         let ok = submit(watcher, mut s, cfg, msg, "", true)?
-        if !ok { return .Ok(false) }
-        if s.history.len() > before {
-            let last = s.history[s.history.len() - 1]
-            if last.role == "assistant" {
-                if last.failed { return .Err(last.text.clone()) }
-                let out = "${last.text}\n"
-                let _ = try std.sys.Stdio.write_out(out)
-            }
+        if !ok {
+            let reason = if !s.notice.is_empty() { s.notice.clone() } else { "auto-send aborted before completion" }
+            return .Err(reason)
+        }
+        if s.history.len() <= before {
+            let reason = if !s.notice.is_empty() { s.notice.clone() } else { "auto-send message was not sent" }
+            return .Err(reason)
+        }
+        let last = s.history[s.history.len() - 1]
+        if last.role == "assistant" {
+            if last.failed { return .Err(last.text.clone()) }
+            let out = "${last.text}\n"
+            let _ = try std.sys.Stdio.write_out(out)
+        } else {
+            let reason = if !s.notice.is_empty() { s.notice.clone() } else { "auto-send received no assistant reply" }
+            return .Err(reason)
         }
     }
     .Ok(true)
 }
 
 pub fn chat_loop(watcher: std.sys.SignalWatcher, mut s: app.chat.State, cfg: cmd.CliConfig, path: str, initial: str) -> Result<bool,str>
-needs { classify.transport.Native, config.Yaml, image.Native, mcp.Native, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native,std.sys.Fs,std.sys.Env,std.sys.Stdio,std.sys.Poll,std.sys.Clock,std.sys.Random,std.sys.Net,std.sys.Tty,std.sys.Signals, std.sys.Process, std.sys.FsSys, mcp.CatalogNative, std.os.Libc } {
+needs { app.memory.SqlNative, classify.transport.Native, config.Yaml, image.Native, mcp.Native, mcp.CatalogNative, codemode.Native, render.markdown.Parser, session.Native, swarm.Native, agents.profile.Native, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.os.Libc } {
     defer {
         agents.profile.off(mut s)
         // No editor ticks remain to reap cancelled bridged teams on exit.

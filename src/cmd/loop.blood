@@ -50,28 +50,50 @@ priv fn loop_signal(watcher: std.sys.SignalWatcher) -> Result<bool,str> needs { 
     .Ok(pending.is_some())
 }
 
-priv fn loop_done_cmd_check(done_cmd: str) -> bool needs { std.sys.Process } {
-    if done_cmd.is_empty() { return false }
-    let sh_b = std.bytes.Bytes.new(); sh_b.push_str("/bin/sh")
-    let c_b = std.bytes.Bytes.new(); c_b.push_str("-c")
-    let cmd_b = std.bytes.Bytes.new(); cmd_b.push_str(done_cmd)
-    let raw_cmd = std.sys.RawCommand {
-        argv: [move sh_b, move c_b, move cmd_b],
-        cwd: "",
-        env: .None,
-        raw_win_args: .None,
-    }
+priv fn loop_done_cmd_check(watcher: std.sys.SignalWatcher, done_cmd: str) -> Result<Option<bool>, str>
+needs { std.sys.Process, std.sys.Signals } {
+    if done_cmd.is_empty() { return .Ok(.Some(false)) }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", done_cmd.clone()]
     let opts = std.sys.SpawnOptions {
         stdin: .Null,
         stdout: .Null,
         stderr: .Null,
-        own_group: false,
+        own_group: true,
         reset_sigpipe: true,
         detached: false,
     }
-    match (try std.sys.run_raw_inherit(raw_cmd, opts)) {
-        .Ok(.Code { code: 0u8 }) => true,
-        _ => false,
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .Ok(.Some(false)),
+    }
+    loop {
+        match loop_signal(watcher) {
+            .Ok(true) => {
+                child.abort()
+                return .Ok(.None)
+            },
+            .Ok(false) => {},
+            .Err(e) => {
+                child.abort()
+                return .Err(e.clone())
+            },
+        }
+        let waited = child.wait_within(25_000_000) catch {
+            std.sys.IoError { .. } => {
+                child.abort()
+                return .Ok(.Some(false))
+            },
+        }
+        if waited is .Some(exit) {
+            let ok = match exit {
+                .Code(0) => true,
+                _ => false,
+            }
+            // abort() reaps if needed and kills any lingering background process
+            // left in the command's process group.
+            child.abort()
+            return .Ok(.Some(ok))
+        }
     }
 }
 
@@ -79,8 +101,11 @@ priv fn loop_stop(watcher: std.sys.SignalWatcher, opts: LoopOptions, attempted: 
 needs { LoopFileNative, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.os.Libc } {
     if loop_signal(watcher)? { return .Ok(true) }
     let done = false
-    if !opts.done_cmd.is_empty() && loop_done_cmd_check(opts.done_cmd) {
-        done = true
+    if !opts.done_cmd.is_empty() {
+        match loop_done_cmd_check(watcher, opts.done_cmd)? {
+            .None => return .Ok(true),
+            .Some(v) => done = v,
+        }
     }
     if !done && !opts.done_path.is_empty() {
         done = loop_done(opts.done_path, opts.marker)?

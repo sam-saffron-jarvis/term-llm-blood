@@ -516,44 +516,40 @@ bool tool_workspace_child_pending(const char *input, bool writing)
 
 void tool_workspace_child_exact(bool enabled) { exact_child_call = enabled; }
 
-// The profile names this directory, so resolve its symlinks once here. Later
-// paths are still walked without following any.
-bool tool_workspace_read_grant(const char *dir, const char **err)
-{
+// Configured read/write grant (resolve root symlinks once; walks stay no-follow).
+bool tool_workspace_read_grant(const char *dir, bool write, const char **err) {
     char joined[PATH_MAX], real[PATH_MAX], path[PATH_MAX];
     struct stat st;
     if (!init_primary(err)) return false;
     *err = "read directory is missing, protected or inaccessible";
     if (!normalize(dir, primary.path, joined) || !realpath(joined, real) ||
-        !normalize(real, NULL, path) || protected(path, false)) return false;
-    if (!strcmp(path, "/")) {
-        if (stat(path, &st)) return false;
-    } else if (!walk(path, NULL, false, true, &st, NULL)) {
-        return false;
-    }
+        !normalize(real, NULL, path) || (write && !strcmp(path, "/")) || protected(path, write)) return false;
+    if (!strcmp(path, "/")) { if (stat(path, &st)) return false; }
+    else if (!walk(path, NULL, false, true, &st, NULL)) return false;
     for (size_t i = 0; i < WORKSPACE_LIMIT; ++i) {
         if (grants[i].path) continue;
-        grants[i] = (Workspace){.path = strdup(path), .identity = st, .configured_read = true};
+        grants[i] = (Workspace){.path = strdup(path), .identity = st, .write = write, .configured_read = true};
         if (!grants[i].path) break;
         return true;
     }
     *err = "too many read directories";
     return false;
 }
-
-static void workspace_id(const Workspace *w, char out[32])
-{
-    if (!w->id) strcpy(out, "primary");
-    else snprintf(out, 32, "workspace-%u", w->id);
+bool tool_workspace_write_approved(const char *input) {
+    const char *err = NULL;
+    char *resolved = input ? tool_path(input, true, true, &err) : NULL;
+    if (!resolved) return false;
+    bool ok = false;
+    for (size_t i = 0; i < WORKSPACE_LIMIT; ++i)
+        if (grants[i].path && grants[i].write && grants[i].configured_read && within(resolved, grants[i].path)) { ok = true; break; }
+    free(resolved); return ok;
 }
 
-static const char *access_name(const Workspace *w)
-{
-    return w->write ? "write" : "read";
+static void workspace_id(const Workspace *w, char out[32]) {
+    if (!w->id) strcpy(out, "primary"); else snprintf(out, 32, "workspace-%u", w->id);
 }
-
-static int compare_workspace_path(const void *a, const void *b)
-{
+static const char *access_name(const Workspace *w) { return w->write ? "write" : "read"; }
+static int compare_workspace_path(const void *a, const void *b) {
     const Workspace *const *left = a, *const *right = b;
     return strcmp((*left)->path, (*right)->path);
 }

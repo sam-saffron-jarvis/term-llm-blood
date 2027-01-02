@@ -47,9 +47,9 @@ char *tool_file_diff_take(void);
 void tool_file_diff_set(const char *path,const char *before,size_t before_n,
                         const char *after,size_t after_n,size_t line,bool created);
 bool tool_edit_missing(const char *absolute); // requires successful write-scoped path resolution
-// Read-only scope an agent profile declares (read.dirs), and `workspace: none`,
-// which stops the current directory being readable by itself.
-bool tool_workspace_read_grant(const char *dir,const char **err);
+// Configured read/write grants and workspace: none.
+bool tool_workspace_read_grant(const char *dir,bool write,const char **err);
+bool tool_workspace_write_approved(const char *input);
 void tool_workspace_hide_cwd(void);
 bool tool_workspace_chat_bind(const char *dir, const char **err);
 bool tool_workspace_chat_bound(void);
