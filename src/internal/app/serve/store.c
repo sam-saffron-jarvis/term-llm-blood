@@ -428,6 +428,45 @@ static json_t *save(json_t *val) {
     execute("ROLLBACK");
     return NULL;
 }
+static int owned_search(const char *id, int allow_archived) {
+    static const char query[] =
+        "SELECT COALESCE(agent,''),COALESCE(cwd,''),origin,COALESCE(archived,0),"
+        "COALESCE((SELECT value FROM metadata WHERE key='blood.web.root.'||s.id),'') "
+        "FROM sessions s WHERE id=?1";
+    sqlite3_stmt *s = NULL;
+    int result = 0;
+    if (sqlite3_prepare_v2(db, query, -1, &s, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(s, 1, id, -1, SQLITE_TRANSIENT) != SQLITE_OK)
+        goto done;
+    if (sqlite3_step(s) == SQLITE_ROW) {
+        const char *agent = (const char *)sqlite3_column_text(s, 0);
+        const char *cwd = (const char *)sqlite3_column_text(s, 1);
+        const char *origin = (const char *)sqlite3_column_text(s, 2);
+        const char *root = (const char *)sqlite3_column_text(s, 4);
+        if (agent && cwd && origin && root && (allow_archived || !sqlite3_column_int(s, 3)) &&
+            ((!binding && !*root) ||
+             (binding && !strcmp(agent, bound("agent")) && !strcmp(origin, "web") &&
+              !strcmp(root, bound("root")) && !strcmp(cwd, bound("workspace")))))
+            result = 1;
+    }
+done:
+    sqlite3_finalize(s);
+    return result;
+}
+
+static json_t *search_op(int step, json_t *arg) {
+    json_t *rows = db_web_search(db, step, arg);
+    if (!rows || step != 1)
+        return rows;
+    int archived = json_is_true(json_object_get(arg, "archived"));
+    for (size_t i = json_array_size(rows); i > 0; --i) {
+        const char *id = getstr(json_array_get(rows, i - 1), "id");
+        if (!id || !owned_search(id, archived))
+            json_array_remove(rows, i - 1);
+    }
+    return rows;
+}
+
 uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *out, size_t cap) {
     if (op == 0)
         return open_store(data, len);
@@ -447,6 +486,8 @@ uint64_t term_web_store(uint64_t op, const uint8_t *data, size_t len, uint8_t *o
         v = save(arg);
     if (op == 7 && getstr(arg, "id") && owned(getstr(arg, "id")) == 1)
         v = db_web_preview(db, getstr(arg, "id"));
+    if (op >= 8 && op <= 10 && arg)
+        v = search_op((int)(op - 7), arg);
     json_decref(arg);
     if (!v)
         return 0;
